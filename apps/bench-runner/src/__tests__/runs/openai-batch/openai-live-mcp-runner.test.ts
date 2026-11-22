@@ -1,0 +1,289 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+const isolation = await (async () => {
+  const { installProviderFreeBoundary } = await import("../../../../../../scripts/test-support/provider-free/provider-free-boundary.js");
+  return installProviderFreeBoundary({ ownedTemporaryFixtures: true });
+})();
+process.env.NODE_ENV = "test";
+process.env.ALAYA_ALLOW_PRIVATE_PROVIDER_URL = "true";
+
+import { createServer } from "node:http";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AddressInfo } from "node:net";
+import { TEXT_MCP_CONSUMER_PAID_READINESS } from "../../../runs/recall-measurement/text-mcp-consumer/contract.js";
+import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mcp-consumer/execute.js";
+import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
+import { createOpenAiBatchHttp } from "../../../runs/openai-batch/http.js";
+import { executeOfficialJudgeBatch, parseJudgeInputJsonl, prepareOfficialJudgeBatchWorkset } from "../../../runs/openai-batch/codecs/official-judge.js";
+import { runOpenAiLiveMcpCohort, type OpenAiLiveMcpItem } from "../../../runs/openai-batch/live-mcp/runner.js";
+import type { OpenAiLiveMcpSpendCap } from "../../../runs/openai-batch/live-mcp/openai-chat-port.js";
+import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../recall-measurement/ordinary-indexed-snapshot.test-support.js";
+
+const PROJECTS = ["Aster", "Birch", "Cedar", "Dock"] as const;
+const SECRET_KEY = "sk-live-mcp-loopback";
+
+let base: Awaited<ReturnType<typeof ordinaryIndexedSnapshot>>;
+let preparation: ReturnType<typeof simulateIndexedQueryPreparation>;
+let recallArgs: Record<string, unknown>;
+let server: ReturnType<typeof createServer>;
+let endpoint = "";
+let workRoot = "";
+
+let chatCalls = 0;
+let inject429Once = false;
+const files = new Map<string, string>();
+const batches = new Map<string, unknown>();
+
+beforeAll(async () => {
+  preparation = simulateIndexedQueryPreparation();
+  base = await ordinaryIndexedSnapshot(PROJECTS.map((name) => `Project ${name} was mentioned.`));
+  const mapped = mapOrdinaryRecallScope(base.config.authorized_scopes);
+  if (mapped.status !== "mapped") throw new Error(mapped.reason);
+  recallArgs = buildOrdinaryRecallRequest({
+    query: base.queries[0]!.original_query,
+    scope_class: mapped.scope_class,
+    source_observed_at: base.config.interpretation_clock
+  }) as Record<string, unknown>;
+
+  server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const bodyText = Buffer.concat(chunks).toString("utf8");
+    const url = req.url ?? "";
+    const method = req.method ?? "GET";
+
+    if (method === "POST" && url === "/v1/chat/completions") {
+      chatCalls += 1;
+      if (inject429Once) {
+        inject429Once = false;
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "0" });
+        res.end(JSON.stringify({ error: { message: "rate limited" } }));
+        return;
+      }
+      const parsed = JSON.parse(bodyText) as { messages: Array<{ role: string; content: string }> };
+      const userPrompt = parsed.messages.find((m) => m.role === "user")?.content ?? "";
+      const hasMcpCall = userPrompt.includes("mcp_response_state: received");
+      const action = hasMcpCall
+        ? { action: "answer", text: "Project Aster was mentioned." }
+        : { action: "read", tool: "soul.recall", arguments: recallArgs };
+      res.writeHead(200, { "content-type": "application/json", connection: "close" });
+      res.end(
+        JSON.stringify({
+          id: `cmpl_${chatCalls}`,
+          object: "chat.completion",
+          choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(action) }, finish_reason: "stop" }],
+          usage: {
+            prompt_tokens: 500,
+            completion_tokens: 40,
+            total_tokens: 540,
+            prompt_tokens_details: { cached_tokens: hasMcpCall ? 300 : 0 }
+          }
+        })
+      );
+      return;
+    }
+
+    // Minimal Batch endpoints for piping Track 2 answered.jsonl into Codec C
+    if (method === "POST" && url === "/v1/files") {
+      const m = bodyText.match(/name="file"[^\r\n]*\r\nContent-Type:[^\r\n]*\r\n\r\n([\s\S]*?)\r\n--/u);
+      files.set("file-in-1", m?.[1] ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "file-in-1" }));
+      return;
+    }
+    if (method === "POST" && url === "/v1/batches") {
+      const parsed = JSON.parse(bodyText) as { input_file_id: string; endpoint: string; metadata: Record<string, string> };
+      const inLines = (files.get(parsed.input_file_id) ?? "").trim().split("\n").filter(Boolean);
+      const outLines = inLines.map((raw, idx) => {
+        const line = JSON.parse(raw) as { custom_id: string };
+        return JSON.stringify({
+          id: `r_${idx}`,
+          custom_id: line.custom_id,
+          response: {
+            status_code: 200,
+            body: {
+              choices: [{ index: 0, message: { role: "assistant", content: "yes" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 80, completion_tokens: 2, total_tokens: 82 }
+            }
+          },
+          error: null
+        });
+      });
+      files.set("file-out-1", outLines.join("\n") + "\n");
+      const batch = { id: "batch_judge_1", input_file_id: parsed.input_file_id, endpoint: parsed.endpoint, status: "completed", metadata: parsed.metadata, output_file_id: "file-out-1" };
+      batches.set(batch.id, batch);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(batch));
+      return;
+    }
+    const g = url.match(/^\/v1\/batches\/([^/]+)$/u);
+    if (method === "GET" && g) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(batches.get(decodeURIComponent(g[1]!))));
+      return;
+    }
+    const f = url.match(/^\/v1\/files\/([^/]+)\/content$/u);
+    if (method === "GET" && f) {
+      res.writeHead(200, { "content-type": "application/jsonl" });
+      res.end(files.get(decodeURIComponent(f[1]!)) ?? "");
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+}, 120_000);
+
+afterAll(() => {
+  preparation?.mockRestore();
+  server.closeAllConnections();
+  server.close();
+  if (base !== undefined) rmSync(base.root, { recursive: true, force: true });
+  isolation.restore();
+  expect(isolation.violations).toEqual([]);
+});
+
+afterEach(() => {
+  chatCalls = 0;
+  inject429Once = false;
+  files.clear();
+  batches.clear();
+  if (workRoot) {
+    rmSync(workRoot, { recursive: true, force: true });
+    workRoot = "";
+  }
+});
+
+describe("OpenAI Live MCP Runner for Track 2", () => {
+  it("preserves TEXT_MCP_CONSUMER_PAID_READINESS untouched", async () => {
+    expect(TEXT_MCP_CONSUMER_PAID_READINESS.status).toBe("blocked_without_separate_grant");
+    await expect(
+      executeTextMcpConsumer({
+        config: base.config,
+        root: join(base.root, "blocked-remote"),
+        query: { query_key: base.queries[0]!.query_key, original_query: base.queries[0]!.original_query },
+        host_issued_initial_recall: false,
+        model_kind: "remote",
+        ceilings: { max_model_turns: 2, max_tool_calls: 2, max_input_bytes: 500_000, max_output_bytes: 64_000, wall_ms: 30_000 }
+      })
+    ).rejects.toThrow(/blocked_without_separate_grant/);
+  });
+
+  it("runs text-mcp-consumer with 429 backoff, resumes checkpoint.jsonl, enforces maxUsd, and pipes to Codec C", async () => {
+    workRoot = mkdtempSync(join(tmpdir(), "alaya-live-mcp-"));
+    const items: OpenAiLiveMcpItem[] = [
+      {
+        question_id: "q_plain",
+        question_type: "single-session-user",
+        is_abstention: false,
+        question: base.queries[0]!.original_query,
+        question_date: "2023/08/01",
+        gold_answer: "Aster",
+        config: base.config,
+        caller_capability_profile: "plain_query",
+        host_issued_initial_recall: false,
+        ceilings: { max_model_turns: 4, max_tool_calls: 2, max_input_bytes: 1_500_000, max_output_bytes: 64_000, wall_ms: 60_000 },
+        cohort: "track2"
+      },
+      {
+        question_id: "q_coords",
+        question_type: "single-session-user",
+        is_abstention: false,
+        question: base.queries[0]!.original_query,
+        question_date: "2023/08/01",
+        gold_answer: "Aster",
+        config: base.config,
+        caller_capability_profile: "caller_coordinates",
+        host_issued_initial_recall: false,
+        ceilings: { max_model_turns: 4, max_tool_calls: 2, max_input_bytes: 1_500_000, max_output_bytes: 64_000, wall_ms: 60_000 },
+        cohort: "track2"
+      }
+    ];
+
+    const spendCap: OpenAiLiveMcpSpendCap = {
+      model: "gpt-4o-mini",
+      endpoint,
+      maxUsd: 1.0,
+      inputUsdPerMillion: 0.15,
+      cachedInputUsdPerMillion: 0.075,
+      outputUsdPerMillion: 0.6,
+      maxOutputTokens: 256,
+      requestTimeoutMs: 5_000,
+      maxRetries: 3,
+      retryBaseMs: 5
+    };
+
+    // Run first item with 429 injection -> backoff retry succeeds.
+    inject429Once = true;
+    const firstRun = await runOpenAiLiveMcpCohort({
+      items: items.slice(0, 1),
+      workRoot,
+      spendCap,
+      apiKey: SECRET_KEY
+    });
+    expect(firstRun.rows).toHaveLength(1);
+    expect(firstRun.rows[0]!.status).toBe("answered");
+    expect(firstRun.rows[0]!.mcp_dispatches).toBe(1);
+    expect(firstRun.rows[0]!.prompt_tokens).toBe(1000);
+    expect(firstRun.rows[0]!.cached_tokens).toBe(300);
+    expect(firstRun.rows[0]!.completion_tokens).toBe(80);
+    expect(chatCalls).toBe(3); // 1x 429 + 2x 200
+
+    // Resume with both items -> first item is skipped from checkpoint, only second item calls model.
+    const callsBeforeResume = chatCalls;
+    const resumed = await runOpenAiLiveMcpCohort({
+      items,
+      workRoot,
+      spendCap,
+      apiKey: SECRET_KEY
+    });
+    expect(resumed.rows).toHaveLength(2);
+    expect(chatCalls - callsBeforeResume).toBe(2);
+
+    // Pipe Track 2 answered.jsonl directly into Codec C (official-judge Batch).
+    const judgeRoot = join(workRoot, "judge");
+    const judgeRows = parseJudgeInputJsonl(readFileSync(resumed.answeredPath, "utf8"));
+    const judgeWorkset = prepareOfficialJudgeBatchWorkset({
+      rows: judgeRows,
+      limits: {
+        maxJobs: 2,
+        maxRequestsPerJob: 10,
+        maxFileBytes: 1_000_000,
+        maxInputTokensPerJob: 100_000,
+        maxEnqueuedTokens: 100_000,
+        maxOutputTokens: 16,
+        maxUsd: 1.0,
+        inputUsdPerMillion: 1.25,
+        outputUsdPerMillion: 5.0,
+        deadlineMs: 60_000,
+        requestTimeoutMs: 5_000,
+        maxPolls: 3
+      }
+    });
+    const http = createOpenAiBatchHttp({ apiKey: SECRET_KEY, endpoint, timeoutMs: 5_000 });
+    await executeOfficialJudgeBatch({ operation: "prepare", workRoot: judgeRoot, workset: judgeWorkset, http });
+    await executeOfficialJudgeBatch({ operation: "submit", workRoot: judgeRoot, workset: judgeWorkset, http });
+    const judged = await executeOfficialJudgeBatch({ operation: "resume", workRoot: judgeRoot, workset: judgeWorkset, http });
+    expect(judged.summary.overall.qa_correct).toBe(2);
+    expect(judged.summary.overall.qa_accuracy).toBe(1);
+
+    // Tight maxUsd stops cleanly without exceeding cap.
+    const tightRoot = mkdtempSync(join(tmpdir(), "alaya-live-mcp-cap-"));
+    try {
+      const capped = await runOpenAiLiveMcpCohort({
+        items,
+        workRoot: tightRoot,
+        spendCap: { ...spendCap, maxUsd: 0.00001 },
+        apiKey: SECRET_KEY
+      });
+      expect(capped.budgetStopped).toBe(true);
+      expect(capped.rows).toHaveLength(0);
+    } finally {
+      rmSync(tightRoot, { recursive: true, force: true });
+    }
+  }, 120_000);
+});

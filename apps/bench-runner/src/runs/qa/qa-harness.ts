@@ -404,6 +404,34 @@ function buildStandardJudgeInstruction(questionType: string): string {
   return base + extra;
 }
 
+/** LongMemEval answer prompt: per-type system instruction plus dated memory context user prompt. */
+export function buildAnswerPrompt(input: Readonly<{
+  questionType: string;
+  isAbstention: boolean;
+  questionDate: string;
+  context: string;
+  question: string;
+}>): Readonly<{ system: string; user: string }> {
+  return {
+    system: answerSystemFor(input.questionType, input.isAbstention),
+    // question date = "now"; temporal Qs anchor elapsed-day math against it.
+    user: `Current date: ${input.questionDate}\n\nMemory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:`
+  };
+}
+
+/** Parse raw judge verdict text into typed validity and correctness. */
+export function parseJudgeVerdict(judgeVerdict: string): Readonly<{
+  correct: boolean | null;
+  evaluatorValidity: "valid" | "empty" | "malformed";
+}> {
+  const evaluatorValidity = judgeVerdict.trim().length === 0 ? "empty"
+    : /\b(?:yes|no)\b/iu.test(judgeVerdict) ? "valid" : "malformed";
+  return {
+    correct: evaluatorValidity === "valid" ? judgeIsCorrect(judgeVerdict) : null,
+    evaluatorValidity
+  };
+}
+
 /**
  * Score one question end-to-end: answer over delivered context, then an
  * LLM-judge with the per-type template. Pure aside from the two injected chat
@@ -417,29 +445,29 @@ export async function scoreQaQuestion(
   judgeChat: QaChatFn = chat
 ): Promise<QaQuestionVerdict> {
   const { context, exposures, clipped } = buildQaAnswerContextReceipt(input.delivered);
-  const modelAnswer = await chat(
-    answerSystemFor(input.questionType, input.isAbstention),
-    // question date = "now"; temporal Qs anchor elapsed-day math against it.
-    `Current date: ${input.questionDate}\n\nMemory context:\n${context}\n\nQuestion: ${input.question}\nAnswer:`
-  );
-  const judgeVerdict = await judgeChat(
-    JUDGE_SYSTEM,
-    buildJudgeUser(
-      input.questionType,
-      input.isAbstention,
-      input.question,
-      input.goldAnswer,
-      modelAnswer
-    )
-  );
-  const evaluatorValidity = judgeVerdict.trim().length === 0 ? "empty"
-    : /\b(?:yes|no)\b/iu.test(judgeVerdict) ? "valid" : "malformed";
+  const answerPrompt = buildAnswerPrompt({
+    questionType: input.questionType,
+    isAbstention: input.isAbstention,
+    questionDate: input.questionDate,
+    context,
+    question: input.question
+  });
+  const modelAnswer = await chat(answerPrompt.system, answerPrompt.user);
+  const judgePrompt = buildJudgePrompt({
+    questionType: input.questionType,
+    isAbstention: input.isAbstention,
+    question: input.question,
+    goldAnswer: input.goldAnswer,
+    modelAnswer
+  });
+  const judgeVerdict = await judgeChat(judgePrompt.system, judgePrompt.user);
+  const parsedVerdict = parseJudgeVerdict(judgeVerdict);
   return {
     questionId: input.questionId,
     questionType: input.questionType,
     isAbstention: input.isAbstention,
-    correct: evaluatorValidity === "valid" ? judgeIsCorrect(judgeVerdict) : null,
-    evaluatorValidity,
+    correct: parsedVerdict.correct,
+    evaluatorValidity: parsedVerdict.evaluatorValidity,
     modelAnswer,
     judgeVerdict,
     contextChars: context.length,

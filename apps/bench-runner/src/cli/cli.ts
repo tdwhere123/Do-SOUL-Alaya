@@ -11,6 +11,7 @@ import { runProviderPreflightCommand } from "./provider-preflight/command.js";
 import { peelExtractionFillLazyFlags } from "./extraction-fill/lazy-field-flags.js";
 import { peelExtractionBatchFlags } from "./extraction-fill/batch-flags.js";
 import { runBatchCampaignCommand } from "./extraction-fill/campaign-command.js";
+import { runOpenAiBatchCommand } from "./openai-batch/command.js";
 import {
   runExtractionFillCommand,
   runFetchLocomoCommand,
@@ -60,6 +61,8 @@ Usage:
     Retired packet/open-semantic generations allow only acknowledged-job status/cancel/recover. Other operations are rejected. Retained prices, input/output caps and root spending remain receipt-bound.
   alaya-bench-runner extraction-fill --batch-campaign <manifest.json>
     Runs durable bounded windows until shared scope coverage is complete or a failure needs inspection. Restart uses the same current window. Run as an ordinary foreground process; its state reports the next check time.
+  alaya-bench-runner openai-batch --workload source-statements|single-round-qa|official-judge --operation prepare|submit|status|resume|import|cancel|reconcile --work-root <dir> --limits <json> --input <path> [--dataset-kind longmemeval|locomo] [--model <id>] [--endpoint <url>] [--window <name>] [--offset N] [--limit N] [--request-limit N] [--local-job <id> --remote-job <batch_id>] [--output <path>] [--summary-out <path>]
+  alaya-bench-runner openai-batch --workload live-mcp --work-root <dir> --spend-cap <json> --input <jsonl> [--output <answered.jsonl>] [--offset N] [--limit N] [--retry-incomplete]
   alaya-bench-runner --help
 
 Variants:
@@ -101,6 +104,9 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
   if (command === "extraction-fill") {
     return dispatchExtractionFill(rest);
+  }
+  if (command === "openai-batch") {
+    return runOpenAiBatchCommand(rest);
   }
   if (command === "source-snapshot") return runSourceSnapshotCommand(rest);
   const opts = parseCommandFlags(rest);
