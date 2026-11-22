@@ -747,6 +747,7 @@ function nextExtensionDependenciesSafe(
     return false;
   }
   if (exposure.roots.some(r => r.dependencies === undefined
+    || r.utf8_span[1] <= r.utf8_span[0]
     || r.utf8_span[0] < intervalStart || r.utf8_span[1] > nextEnd)
     || !exposure.roots.some(r => r.utf8_span[1] === nextEnd)) {
     return false;

@@ -100,7 +100,22 @@ class DependencyDeliveryRead {
   /** False preserves the partial roots already observed when a continuation
    * occurrence lies outside its previously delivered source interval. */
   private captureRoots(own: ReadyDependencyRead): boolean {
-    for (const occurrence of own.inventory.occurrences) {
+    const [spanStart, spanEnd] = this.input.span;
+    const occurrences = own.inventory.occurrences;
+    // Include zero-width occurrences inside [spanStart, spanEnd) (e.g. at spanStart)
+    // and any preceding zero-width occurrence at spanEnd before the interval's last match.
+    const overlapsSpan = (start: number, end: number) => start < end
+      ? end > spanStart && start < spanEnd
+      : start >= spanStart && start < spanEnd;
+    let lastSpanIndex = -1;
+    if (this.input.continuation === undefined) {
+      for (let i = 0; i < occurrences.length; i++) {
+        const [start, end] = occurrences[i]!.utf8_span;
+        if (overlapsSpan(start, end)) lastSpanIndex = i;
+      }
+    }
+    for (let i = 0; i < occurrences.length; i++) {
+      const occurrence = occurrences[i]!;
       this.meter.charge(1, 0, "host dependency source extent");
       const [start, end] = occurrence.utf8_span;
       if (this.input.continuation !== undefined) {
@@ -109,7 +124,7 @@ class DependencyDeliveryRead {
           this.status = "partial";
           return false;
         }
-      } else if (end <= this.input.span[0] || start >= this.input.span[1]) continue;
+      } else if (!overlapsSpan(start, end) && !(start === end && start === spanEnd && i < lastSpanIndex)) continue;
       const dependencies = occurrence.semantic_dependencies;
       this.meter.retain(occurrence, "host dependency source declaration");
       this.roots.push({ occurrence_id: occurrence.occurrence_id, utf8_span: occurrence.utf8_span,
@@ -120,7 +135,8 @@ class DependencyDeliveryRead {
         this.incompleteOccurrences = true;
       }
       if (dependencies === undefined) {
-        this.status = this.roots.length === 1 && this.prerequisites.length === 0 ? "unknown" : "partial";
+        this.status = !this.incompleteOccurrences && this.roots.length === 1 && this.prerequisites.length === 0
+          ? "unknown" : "partial";
         continue;
       }
       const self = canonicalJson({ source_id: own.source.source_id, root_id: this.input.target.root_id,
@@ -184,7 +200,8 @@ class DependencyDeliveryRead {
       }
     }
     if (this.roots.length === 0) this.status = "unknown";
-    else if (this.prerequisites.length === 0 && this.roots.every(row => row.dependencies === undefined)) this.status = "unknown";
+    else if (!this.incompleteOccurrences && this.prerequisites.length === 0
+      && this.roots.every(row => row.dependencies === undefined)) this.status = "unknown";
     if (!reached) {
       this.status = "partial";
       if (this.prerequisites.length < HOST_DEPENDENCY_EXPOSURE_LIMIT) this.prerequisites.push({ status: "invalid" });

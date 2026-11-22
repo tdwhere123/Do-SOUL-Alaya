@@ -6,11 +6,14 @@ import {
   SoulMemorySearchResponseWireSchema,
   sourceDisclosure,
   sourceGoldRootIdentity,
+  sourceIndexTarget,
   sourceRecallTarget,
   type HostDependencyExposure,
+  type HostOccurrence,
   type SourceDeliveryBoundaries
 } from "@do-soul/alaya-protocol";
 import { BoundedIndexPayload } from "../../../recall/runtime/index-payload.js";
+import { readSourceDependencyDelivery } from "../../../recall/runtime/source-dependency-delivery.js";
 import {
   captureIndexPreviews,
   captureIndexSourceMetadata
@@ -634,5 +637,98 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     if (heavyNextCalls > 0 && observedFitAllowance !== undefined) {
       expect(observedFitAllowance).toBeLessThan(70);
     }
+  });
+
+  it("blocks extendNextMessageBoundary across a zero-width [400, 400] excerpt while allowing a trailing [900, 900] excerpt", () => {
+    const m1 = `prompt ${"p".repeat(393)}`;   // 400 B
+    const m2 = `reply ${"r".repeat(494)}`;    // 500 B -> end 900
+    const m3 = `tail ${"t".repeat(1995)}`;    // 2000 B -> end 2900
+    const body = `${m1}${m2}${m3}`;
+    const b1 = Buffer.byteLength(m1, "utf8");
+    const b2 = b1 + Buffer.byteLength(m2, "utf8");
+    const b3 = b2 + Buffer.byteLength(m3, "utf8");
+
+    const mkOcc = (id: string, utf8_span: readonly [number, number], completeness: "complete" | "excerpt",
+      deps?: readonly never[]): HostOccurrence => ({
+      occurrence_id: id, utf8_span, role: "user", channel: null, author_ref: null, container_ref: null,
+      upstream_message_ref: null, upstream_position: null, completeness, fidelity: "original_bytes",
+      ...(deps === undefined ? {} : { semantic_dependencies: deps })
+    });
+    const runWithOccurrences = (id: string, occurrences: readonly HostOccurrence[]) => {
+      const baseReaders = makeReaders([{ id, body, messages: [b1, b2, b3] }], {
+        payloadRange: () => ({ start_byte: 0, end_byte: b1 })
+      });
+      const rootTarget = sourceRecallTarget({
+        workspace_id: WS,
+        root_kind: "source_record",
+        root_id: id,
+        source_version: "1",
+        content_digest: sha(body),
+        evidence_object_id: null
+      });
+      const readers: ObserverReaders = {
+        ...baseReaders,
+        sourceDependencies: depInput => readSourceDependencyDelivery({
+          readHostDependency: workspace => ({
+            status: "ready",
+            source: sourceIndexTarget(rootTarget, id, Buffer.byteLength(body, "utf8")),
+            occurrence: occurrences[0],
+            text: body,
+            content_span: [0, Buffer.byteLength(body, "utf8")],
+            content_complete: true,
+            resources: { work: 1, native_bytes: 0, memory_bytes: 0, sql_internal_work: "unknown" },
+            inventory: {
+              contract: "host-occurrence-v1",
+              issuer: { namespace: "fixture", workspace_id: workspace, producer: "fixture", basis: "pinned_dataset" },
+              occurrences
+            }
+          })
+        }, depInput)
+      };
+      return runConditionalFieldRecallWithReceipt(makeRequest(readers, {
+        budget: defaultBudget({ page_budget: 1 })
+      }));
+    };
+
+    const blockedPage = runWithOccurrences("zw-blocked", [
+      mkOcc("occ-m1", [0, b1], "complete", []),
+      mkOcc("occ-empty", [b1, b1], "excerpt"),
+      mkOcc("occ-m2", [b1, b2], "complete", []),
+      mkOcc("occ-m3", [b2, b3], "complete", [])
+    ]);
+    expect(blockedPage.index.entries[0]!.target).toMatchObject({
+      span: { content_start: 0, content_end: b1, content_complete: false }
+    });
+
+    const trailingPage = runWithOccurrences("zw-trailing", [
+      mkOcc("occ-m1", [0, b1], "complete", []),
+      mkOcc("occ-m2", [b1, b2], "complete", []),
+      mkOcc("occ-empty", [b2, b2], "excerpt"),
+      mkOcc("occ-m3", [b2, b3], "complete", [])
+    ]);
+    expect(trailingPage.index.entries[0]!.target).toMatchObject({
+      span: { content_start: 0, content_end: b2, content_complete: false }
+    });
+
+    // Defense in depth: nextExtensionDependenciesSafe also rejects a zero-width root if incomplete_occurrences is omitted.
+    const forgedZeroWidthReaders = makeReaders([{
+      id: "zw-forged",
+      body,
+      messages: [b1, b2, b3],
+      dependency: span => ({
+        status: "complete",
+        roots: [
+          { occurrence_id: "occ-empty", utf8_span: [span[0], span[0]], dependencies: [] },
+          { occurrence_id: "occ-m2", utf8_span: [span[0], span[1]], dependencies: [] }
+        ],
+        prerequisites: []
+      })
+    }], { payloadRange: () => ({ start_byte: 0, end_byte: b1 }) });
+    const forgedZeroWidthPage = runConditionalFieldRecallWithReceipt(makeRequest(forgedZeroWidthReaders, {
+      budget: defaultBudget({ page_budget: 1 })
+    }));
+    expect(forgedZeroWidthPage.index.entries[0]!.target).toMatchObject({
+      span: { content_start: 0, content_end: b1, content_complete: false }
+    });
   });
 });

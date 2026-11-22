@@ -744,4 +744,149 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
       }
     });
   }, 30_000);
+
+  it("blocks Next across a zero-width [400, 400] excerpt while allowing [0, 400] -> [0, 900] with a trailing [900, 900] excerpt", async () => {
+    const env = await createEnvironment();
+    const m1 = `amber zircon beryl ${"a".repeat(381)}`; // 400 B
+    const m2 = `reply two ${"b".repeat(490)}`;          // 500 B -> end 900
+    const m3 = `tail three ${"c".repeat(1989)}`;        // 2000 B -> end 2900
+    const b1 = Buffer.byteLength(m1, "utf8");
+    const b2 = b1 + Buffer.byteLength(m2, "utf8");
+    const b3 = b2 + Buffer.byteLength(m3, "utf8");
+    expect(b1).toBe(400);
+    expect(b2).toBe(900);
+
+    const admitWithZeroWidth = async (
+      sourceId: string,
+      firstMessage: string,
+      emptyOffset: number
+    ) => {
+      const contentBytes = `${firstMessage}${m2}${m3}`;
+      const occurrences = emptyOffset === b1
+        ? [
+          {
+            occurrence_id: `${sourceId}-m1`, utf8_span: [0, b1] as const, role: "user", channel: null,
+            author_ref: null, container_ref: null, upstream_message_ref: null, upstream_position: 0,
+            completeness: "complete" as const, fidelity: "original_bytes" as const, semantic_dependencies: []
+          },
+          {
+            occurrence_id: `${sourceId}-empty`, utf8_span: [b1, b1] as const, role: "assistant", channel: null,
+            author_ref: null, container_ref: null, upstream_message_ref: null, upstream_position: 1,
+            completeness: "excerpt" as const, fidelity: "normalized" as const
+          },
+          {
+            occurrence_id: `${sourceId}-m2`, utf8_span: [b1, b2] as const, role: "assistant", channel: null,
+            author_ref: null, container_ref: null, upstream_message_ref: null, upstream_position: 2,
+            completeness: "complete" as const, fidelity: "original_bytes" as const, semantic_dependencies: []
+          },
+          {
+            occurrence_id: `${sourceId}-m3`, utf8_span: [b2, b3] as const, role: "user", channel: null,
+            author_ref: null, container_ref: null, upstream_message_ref: null, upstream_position: 3,
+            completeness: "complete" as const, fidelity: "original_bytes" as const, semantic_dependencies: []
+          }
+        ]
+        : [
+          {
+            occurrence_id: `${sourceId}-m1`, utf8_span: [0, b1] as const, role: "user", channel: null,
+            author_ref: null, container_ref: null, upstream_message_ref: null, upstream_position: 0,
+            completeness: "complete" as const, fidelity: "original_bytes" as const, semantic_dependencies: []
+          },
+          {
+            occurrence_id: `${sourceId}-m2`, utf8_span: [b1, b2] as const, role: "assistant", channel: null,
+            author_ref: null, container_ref: null, upstream_message_ref: null, upstream_position: 1,
+            completeness: "complete" as const, fidelity: "original_bytes" as const, semantic_dependencies: []
+          },
+          {
+            occurrence_id: `${sourceId}-empty`, utf8_span: [b2, b2] as const, role: "assistant", channel: null,
+            author_ref: null, container_ref: null, upstream_message_ref: null, upstream_position: 2,
+            completeness: "excerpt" as const, fidelity: "normalized" as const
+          },
+          {
+            occurrence_id: `${sourceId}-m3`, utf8_span: [b2, b3] as const, role: "user", channel: null,
+            author_ref: null, container_ref: null, upstream_message_ref: null, upstream_position: 3,
+            completeness: "complete" as const, fidelity: "original_bytes" as const, semantic_dependencies: []
+          }
+        ];
+      return env.admission.admit(
+        {
+          workspace_id: WORKSPACE,
+          source_id: sourceId,
+          source_version: "1",
+          content_bytes: contentBytes,
+          evidence_object_id: null,
+          recorded_at: NOW,
+          event_time: NOW,
+          valid_from: null,
+          valid_to: null,
+          speaker: "user",
+          scope_class: "project",
+          source_representation: { kind: "original_body" },
+          spans: [],
+          host_occurrences: occurrences
+        },
+        {
+          workspaceId: WORKSPACE,
+          hostCapture: () => ({ namespace: "test", workspace_id: WORKSPACE, producer: "test", basis: "pinned_dataset" })
+        }
+      );
+    };
+
+    const blockedText = `amber zircon blocked ${"a".repeat(379)}`;
+    expect(Buffer.byteLength(blockedText, "utf8")).toBe(b1);
+    const blockedAdmitted = await admitWithZeroWidth("zw-blocked", blockedText, b1);
+    const trailingAdmitted = await admitWithZeroWidth("zw-trailing", m1, b2);
+
+    const client = prepareLexicalAndOpenClient(env);
+    await client.ready();
+    const handler = createWireRecallHandler(client);
+    const context = { workspaceId: WORKSPACE, runId: RUN, agentTarget: "codex", sessionId: "session-zw" };
+
+    const blockedRes = await handler(SoulMemorySearchRequestSchema.parse({
+      query: "amber zircon blocked",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "amber zircon blocked", speaker: "user", anchors: ["amber"] }]
+      },
+      max_results: 1,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context);
+    expect(blockedRes.results).toHaveLength(1);
+    expect(blockedRes.results[0]!.content_preview).toBe(blockedText);
+    expect(blockedRes.results[0]!.target).toMatchObject({
+      kind: "source_evidence",
+      root_id: blockedAdmitted.record.identity,
+      span: { content_start: 0, content_end: b1, content_complete: false }
+    });
+
+    const trailingRes = await handler(SoulMemorySearchRequestSchema.parse({
+      query: "amber zircon beryl",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "amber zircon beryl", speaker: "user", anchors: ["amber"] }]
+      },
+      max_results: 1,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context);
+    expect(trailingRes.results).toHaveLength(1);
+    expect(trailingRes.results[0]!.content_preview).toBe(`${m1}${m2}`);
+    expect(trailingRes.results[0]!.target).toMatchObject({
+      kind: "source_evidence",
+      root_id: trailingAdmitted.record.identity,
+      span: { content_start: 0, content_end: b2, content_complete: false }
+    });
+  }, 30_000);
 });

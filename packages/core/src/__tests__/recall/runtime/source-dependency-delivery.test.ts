@@ -120,3 +120,61 @@ it("preserves unknown root absence without fabricating a prerequisite failure", 
     resources: resources(5)
   });
 });
+
+it("flags zero-width excerpt at extension start as incomplete while ignoring trailing zero-width excerpt at span end", () => {
+  const mkOcc = (id: string, utf8_span: readonly [number, number], completeness: "complete" | "excerpt",
+    deps?: readonly HostSourceDependency[]): HostOccurrence => ({
+    occurrence_id: id, utf8_span, role: "user", channel: null, author_ref: null, container_ref: null,
+    upstream_message_ref: null, upstream_position: null, completeness, fidelity: "original_bytes",
+    ...(deps === undefined ? {} : { semantic_dependencies: deps })
+  });
+  const makeRepo = (occurrences: readonly HostOccurrence[]): Pick<SourceIndexQueryRepository, "readHostDependency"> => ({
+    readHostDependency: (workspace) => ({
+      status: "ready",
+      source: source("root"),
+      occurrence: occurrences[0],
+      text: "x".repeat(900),
+      content_span: [0, 900],
+      content_complete: true,
+      resources: resources(10),
+      inventory: {
+        contract: "host-occurrence-v1",
+        issuer: { namespace: "fixture", workspace_id: workspace, producer: "fixture", basis: "pinned_dataset" },
+        occurrences
+      }
+    })
+  });
+
+  const startExcerptOccurrences = [
+    mkOcc("m1", [0, 400], "complete", []),
+    mkOcc("empty-mid", [400, 400], "excerpt"),
+    mkOcc("m2", [400, 900], "complete", [])
+  ];
+  const blocked = readSourceDependencyDelivery(makeRepo(startExcerptOccurrences), {
+    ...input(), span: [400, 900]
+  });
+  expect(blocked.incomplete_occurrences).toBe(true);
+  expect(blocked.exposure.status).toBe("partial");
+  expect(blocked.exposure.roots.map(r => r.occurrence_id)).toEqual(["empty-mid", "m2"]);
+
+  // Initial [0, 400] interval excludes the subsequent zero-width occurrence at [400, 400].
+  const initial = readSourceDependencyDelivery(makeRepo(startExcerptOccurrences), {
+    ...input(), span: [0, 400]
+  });
+  expect(initial.incomplete_occurrences).toBeUndefined();
+  expect(initial.exposure.status).toBe("complete");
+  expect(initial.exposure.roots.map(r => r.occurrence_id)).toEqual(["m1"]);
+
+  // Trailing [900, 900] excerpt after [400, 900] sits outside [400, 900) and does not block extension.
+  const trailingExcerptOccurrences = [
+    mkOcc("m1", [0, 400], "complete", []),
+    mkOcc("m2", [400, 900], "complete", []),
+    mkOcc("empty-tail", [900, 900], "excerpt")
+  ];
+  const allowed = readSourceDependencyDelivery(makeRepo(trailingExcerptOccurrences), {
+    ...input(), span: [400, 900]
+  });
+  expect(allowed.incomplete_occurrences).toBeUndefined();
+  expect(allowed.exposure.status).toBe("complete");
+  expect(allowed.exposure.roots.map(r => r.occurrence_id)).toEqual(["m2"]);
+});
