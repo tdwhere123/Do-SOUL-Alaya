@@ -42,7 +42,8 @@ function nativeSession(sampleId: string, session: LocomoSession) {
   const conversation = buildLocomoSessionMessages(session, timestamp);
   const messages = conversation.map((message, position): HostSessionMessage => ({
     message_id: message.message_id, role: "user", position, content: message.content,
-    completeness: "complete", fidelity: "original_bytes", host_reported_at: timestamp
+    completeness: "complete", fidelity: "original_bytes", host_reported_at: timestamp,
+    semantic_dependencies: []
   }));
   const { rounds, pendingFrom } = pairHostSessionRounds(messages, true);
   if (pendingFrom !== null || rounds.length !== messages.length ||

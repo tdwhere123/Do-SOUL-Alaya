@@ -1,13 +1,42 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
-import { BoundSourceStatementSchema, type HostSessionMessage } from "@do-soul/alaya-protocol";
-import { fieldContractSha256 } from "@do-soul/alaya-core";
-import { SqliteFieldSourceRecordRepo } from "@do-soul/alaya-storage";
+import {
+  BoundSourceStatementSchema,
+  SoulMemorySearchRequestSchema,
+  SoulMemorySearchResponseSchema,
+  sourceIndexTarget,
+  type HostSessionMessage
+} from "@do-soul/alaya-protocol";
+import { RecallService, fieldContractSha256 } from "@do-soul/alaya-core";
+import {
+  SqliteFieldSourceRecordRepo,
+  SqliteSourceIndexRepository,
+  prepareIndexedRecallProjection
+} from "@do-soul/alaya-storage";
+import {
+  createDaemonHostSessionCapture
+} from "../../../../../core-daemon/src/garden/host-session/host-session-capture.js";
 import {
   STATEMENT_SESSION_IDLE_MS
 } from "../../../../../core-daemon/src/garden/statement-session/statement-session-closure.js";
 import {
+  createRecallHandler
+} from "../../../../../core-daemon/src/mcp-memory/recall/recall-usage-handlers.js";
+import {
+  createRecallReadWorkerClient
+} from "../../../../../core-daemon/src/runtime/recall/recall-read-worker-client.js";
+import {
   RUN, WORKSPACE, createStatementSessionEnvironment
 } from "../../../../../core-daemon/src/__tests__/garden/statement-session-fixture.js";
+import {
+  createDeps
+} from "../../../../../core-daemon/src/__tests__/mcp-memory/tool/mcp-memory-tool-handler-fixture.js";
+import {
+  assertBuiltWorker, builtWorkerUrl
+} from "../../../../../core-daemon/src/__tests__/runtime/recall/recall-read-worker-client-fixture.js";
+import {
+  createDependencies
+} from "../../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
 import { buildOfficialApiSourceCorpus } from "@do-soul/alaya-soul";
 import {
   buildLongMemEvalRoundMessages, pairSessionIntoRounds, type LongMemEvalQuestion
@@ -130,10 +159,198 @@ it("imports a session larger than one request window and an over-limit message a
     role: index % 2 === 0 ? "user" : "assistant", content: index === 3 ? "x".repeat(20_000) : `Message ${index}.` }))] };
   const [session] = longMemEvalHostSessionRequests({ ...long, haystack_dates: [question.haystack_dates[0]!] });
   expect(session!.requests.map(request => [request.messages.length, request.closes_tail ?? false])).toEqual([[64, false], [6, true]]);
+  const completeMessages = session!.requests.flatMap(request => request.messages).filter((_, index) => index !== 3);
+  expect(completeMessages.every(message => message.completeness === "complete"
+    && Array.isArray(message.semantic_dependencies) && message.semantic_dependencies.length === 0)).toBe(true);
   const excerpt = session!.requests[0]!.messages[3]!;
   expect(excerpt).toMatchObject({ completeness: "excerpt", fidelity: "original_bytes" });
+  expect("semantic_dependencies" in excerpt).toBe(false);
+  expect(excerpt.semantic_dependencies).toBeUndefined();
   expect(Buffer.byteLength(excerpt.content, "utf8")).toBe(16_384);
 });
+
+it("extends Page 1 into the assistant reply via extendNextMessageBoundary for imported LongMemEval rounds, and refuses excerpt rounds without semantic_dependencies", async () => {
+  assertBuiltWorker();
+  const env = await environment();
+  const hostCapture = createDaemonHostSessionCapture({
+    stores: env.field.stores,
+    eventLogRepo: env.eventLogRepo,
+    runtimeNotifier: { notifyEntry: async () => undefined },
+    gardenTaskRepo: env.gardenTaskRepo,
+    now: env.now,
+    warn: () => undefined
+  });
+
+  const userText = `amber zircon lmecomplete ${"u".repeat(850)}`;
+  const assistantText = `assistant reply gold-answer-42 ${"a".repeat(300)}`;
+  const boundaryQuestion: LongMemEvalQuestion = {
+    question_id: "boundary-q",
+    question_type: "single-session-assistant",
+    question: "What is the gold answer?",
+    answer: "gold-answer-42",
+    question_date: "2023/09/13 (Wed) 09:00",
+    answer_session_ids: ["s-boundary"],
+    haystack_session_ids: ["s-boundary"],
+    haystack_dates: ["2023/09/11 (Mon) 08:30"],
+    haystack_sessions: [[
+      { role: "user", content: userText },
+      { role: "assistant", content: assistantText }
+    ]]
+  };
+  const boundaryDataset = {
+    questions: [boundaryQuestion],
+    sha256,
+    checksumSource: "authored-fixture",
+    sourcePath: "authored-fixture",
+    promotionAuthority: createTestLongMemEvalDatasetAuthority({
+      datasetSha256: sha256,
+      questionInputs: [boundaryQuestion],
+      assignments: [{ question_id: boundaryQuestion.question_id, dataset_cohort: "answerable" }]
+    })
+  };
+  const issuer = createLongMemEvalHostSessionIssuer(boundaryDataset);
+  await importLongMemEvalQuestion(
+    (request, named) => hostCapture.capture({ workspaceId: WORKSPACE, runId: RUN, request, issuer: named }),
+    boundaryQuestion,
+    issuer
+  );
+
+  // Also capture a (complete user, excerpt assistant) round where semantic_dependencies is omitted on the excerpt.
+  const excerptUser = `quartz topaz lmeexcerpt ${"x".repeat(500)}`;
+  const excerptAssistant = `truncated assistant reply ${"y".repeat(250)}`;
+  await hostCapture.capture({
+    workspaceId: WORKSPACE,
+    runId: RUN,
+    issuer,
+    request: {
+      container: { scope: "longmemeval_s", id: "boundary-excerpt:s0" },
+      messages: [
+        {
+          message_id: "boundary-excerpt:s0:m0",
+          position: 0,
+          role: "user",
+          content: excerptUser,
+          completeness: "complete",
+          fidelity: "original_bytes",
+          host_reported_at: "2023-09-11T08:30:00.000Z",
+          semantic_dependencies: []
+        },
+        {
+          message_id: "boundary-excerpt:s0:m1",
+          position: 1,
+          role: "assistant",
+          content: excerptAssistant,
+          completeness: "excerpt",
+          fidelity: "original_bytes",
+          host_reported_at: "2023-09-11T08:30:00.000Z"
+        }
+      ],
+      closes_tail: true
+    }
+  });
+
+  const records = new SqliteFieldSourceRecordRepo(env.database, fieldContractSha256);
+  const repository = new SqliteSourceIndexRepository(env.database, fieldContractSha256);
+  for (const row of records.listByWorkspace(WORKSPACE)) {
+    const target = {
+      kind: "source_evidence" as const,
+      workspace_id: WORKSPACE,
+      root_kind: "source_record" as const,
+      root_id: row.record_id,
+      source_version: row.source_version,
+      content_digest: row.content_digest,
+      evidence_object_id: row.evidence_object_id
+    };
+    const native = sourceIndexTarget(target, row.source_id, Buffer.byteLength(row.source_body!, "utf8"));
+    expect(repository.writeLexical(native, row.source_body!, { work: 100_000, native_bytes: 1_000_000 }).status).toBe("accepted");
+  }
+  prepareIndexedRecallProjection(env.database);
+
+  const client = createRecallReadWorkerClient({
+    databaseFilename: env.filename,
+    workerUrl: builtWorkerUrl,
+    workerCount: 1
+  })!;
+  try {
+    await client.ready();
+    const service = new RecallService({
+      ...createDependencies().dependencies,
+      now: env.now,
+      conditionalFieldPort: client.conditionalFieldPort,
+      activeConstraintsPort: client.activeConstraintsPort,
+      readSnapshot: client.readSnapshot
+    });
+    const handler = createRecallHandler({
+      deps: { ...createDeps(), recallService: service },
+      now: env.now,
+      generateId: randomUUID,
+      warn: () => undefined
+    });
+    const context = { workspaceId: WORKSPACE, runId: RUN, agentTarget: "codex", sessionId: "session-lme-boundary" };
+
+    const extendedPage = SoulMemorySearchResponseSchema.parse(await handler(SoulMemorySearchRequestSchema.parse({
+      query: "amber zircon lmecomplete",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "amber zircon lmecomplete", speaker: "user", anchors: ["amber"] }]
+      },
+      max_results: 4,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context));
+    const expectedFullBody = `User: ${userText}\nAssistant: ${assistantText}`;
+    expect(extendedPage.results).toHaveLength(1);
+    expect(extendedPage.results[0]!.content_preview).toBe(expectedFullBody);
+    expect(extendedPage.results[0]!.content_preview).toContain("assistant reply gold-answer-42");
+    expect(extendedPage.results[0]!.target).toMatchObject({
+      kind: "source_evidence",
+      span: {
+        content_start: 0,
+        content_end: Buffer.byteLength(expectedFullBody, "utf8"),
+        content_complete: true,
+        original_complete: false
+      }
+    });
+
+    const excerptPage = SoulMemorySearchResponseSchema.parse(await handler(SoulMemorySearchRequestSchema.parse({
+      query: "quartz topaz lmeexcerpt",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "quartz topaz lmeexcerpt", speaker: "user", anchors: ["quartz"] }]
+      },
+      max_results: 4,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context));
+    const expectedFirstMessage = `User: ${excerptUser}`;
+    expect(excerptPage.results).toHaveLength(1);
+    expect(excerptPage.results[0]!.content_preview).toBe(expectedFirstMessage);
+    expect(excerptPage.results[0]!.content_preview).not.toContain("truncated assistant reply");
+    expect(excerptPage.results[0]!.target).toMatchObject({
+      kind: "source_evidence",
+      span: {
+        content_start: 0,
+        content_end: Buffer.byteLength(expectedFirstMessage, "utf8"),
+        content_complete: false,
+        original_complete: false
+      }
+    });
+  } finally {
+    await client.close();
+  }
+}, 30_000);
 
 it("finishes all source rounds in a captured window before returning publication readiness", async () => {
   const env = await environment();

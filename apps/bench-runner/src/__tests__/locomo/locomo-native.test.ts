@@ -86,6 +86,11 @@ it("binds statement chunks to the pinned source and refuses changed cache reques
   const dataset = await loadNativeLocomo(datasetOptions);
   const workset = locomoStatementWorkset(dataset);
   expect(workset.map(row => row.session_index)).toEqual([7, 8]);
+  const importedMessages = dataset.conversations.flatMap(conversation =>
+    conversation.sessions.flatMap(session => session.captures.flatMap(capture => capture.messages)));
+  expect(importedMessages.length).toBeGreaterThan(0);
+  expect(importedMessages.every(message => message.completeness === "complete"
+    && Array.isArray(message.semantic_dependencies) && message.semantic_dependencies.length === 0)).toBe(true);
   const request = workset[0]!.requests[0]!.source;
   expect(request.messages[0]).toMatchObject({ message_id: "D8:6", role: "user", recorded_at: "2023-05-08T13:56:00.000Z",
     text: "Avery: Look at the lapwing photo. [image: a lapwing with a purple crest] [image query: lapwing at dusk]" });
@@ -159,8 +164,10 @@ function assertSnapshotRoots(path: string, dataset: Awaited<ReturnType<typeof lo
   const photo = roots.get("D8:6")!, reserve = roots.get("D9:17")!;
   expect(photo.source_version).toBe("host-session-v1");
   expect(photo.occurrences).toHaveLength(1);
+  expect(photo.occurrences[0]).toMatchObject({ semantic_dependencies: [] });
   expect(reserve.occurrences[0]).toMatchObject({ occurrence_id: "D9:17", role: "user",
-    host_reported_at: "2023-05-09T15:40:00.000Z", container_ref: { id: "conv-fixture:s9" } });
+    host_reported_at: "2023-05-09T15:40:00.000Z", container_ref: { id: "conv-fixture:s9" },
+    semantic_dependencies: [] });
   const occurrence = photo.occurrences[0]!;
   expect({ message_id: occurrence.occurrence_id, role: occurrence.role, recorded_at: occurrence.host_reported_at,
     text: Buffer.from(photo.content).subarray(...occurrence.utf8_span).toString("utf8") }).toEqual(request.messages[0]);

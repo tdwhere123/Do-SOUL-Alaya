@@ -43,8 +43,9 @@ export function longMemEvalHostSessionRequests(question: LongMemEvalQuestion):
     const container = longMemEvalSessionContainer(question.question_id, sessionIndex);
     const messages = session.map((message, position) => {
       const content = boundedContent(message.content);
+      const completeness = content === message.content ? "complete" as const : "excerpt" as const;
       return { message_id: `${question.question_id}:s${sessionIndex}:m${position}`, position, role: conversationRole(message.role),
-        content, completeness: content === message.content ? "complete" as const : "excerpt" as const,
+        content, completeness, ...(completeness === "complete" ? { semantic_dependencies: [] } : {}),
         fidelity: "original_bytes" as const, host_reported_at: hostReportedAt };
     });
     const requests: HostSessionCaptureRequest[] = [];
