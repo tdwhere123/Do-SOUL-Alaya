@@ -218,6 +218,15 @@ describe("caller query_coordinates and open_pointer schemas", () => {
       expect(SoulOpenPointerRequestSchema.safeParse({ source_target }).success).toBe(false);
     }
     expect(SoulOpenPointerRequestSchema.safeParse({ object_id: "mem-1", source_target: echoed }).success).toBe(false);
+    expect(
+      SoulOpenPointerRequestSchema.parse({ object_id: sourceTarget.root_id, source_target: echoed, start_offset: 64, byte_budget: 2048 })
+    ).toEqual({ source_target: sourceTarget, start_offset: 64, byte_budget: 2048 });
+    expect(
+      SoulOpenPointerRequestSchema.safeParse({
+        object_id: sourceTarget.root_id,
+        source_target: { ...echoed, workspace_id: "ws-foreign" }
+      }).success
+    ).toBe(false);
     expect(soulToolJsonSchemas["soul.open_pointer"].properties).toHaveProperty("source_target", deriveJsonSchema(SourceOpenTargetSchema));
   });
 

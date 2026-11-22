@@ -92,6 +92,7 @@ function createMcpMemoryToolHandlerInput(input: FinalizeDaemonRuntimeWiringInput
         database: input.eventLogRepo.getStorageConnectionIdentity(),
         assertionService: input.relationAssertionService,
         ...evt,
+        ...(input.hostSessionReceiptTime === undefined ? {} : { admittedAt: input.hostSessionReceiptTime }),
         warn: input.warnLogger.warn
       })
     },

@@ -133,6 +133,7 @@ describe("mcp server", () => {
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("start_offset: span.content_end");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("query_coordinates");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("source_target");
+    expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("source_disclosure[5].at");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).not.toContain("for each source result");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("soul.emit_candidate_signal");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("accepted proposal apply");

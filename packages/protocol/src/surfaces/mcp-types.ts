@@ -141,18 +141,20 @@ export {
   SoulReportContextUsageResponseSchema
 } from "./mcp-context-usage-types.js";
 
+function isPlainOwnRecord(raw: unknown): raw is Record<string, unknown> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const proto: unknown = Object.getPrototypeOf(raw);
+  return proto === Object.prototype || proto === null;
+}
+
 // workspace_id is intentionally omitted from source_target: the daemon binds
 // workspace from the trusted MCP call context per invariants §29 Default Scope.
-export const SoulOpenPointerRequestSchema = z
+const SoulOpenPointerRequestShape = z
   .object({
     object_id: BoundedIdSchema.optional(),
     source_target: z.preprocess((raw: unknown) => {
-      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
-      const prototype: unknown = Object.getPrototypeOf(raw);
-      if (prototype !== Object.prototype && prototype !== null) return raw;
-      const record = raw as Record<string, unknown>;
-      if (!Object.hasOwn(record, "kind") || record.kind !== "source_evidence") return raw;
-      const { kind, ...target } = record;
+      if (!isPlainOwnRecord(raw) || !Object.hasOwn(raw, "kind") || raw.kind !== "source_evidence") return raw;
+      const { kind, ...target } = raw;
       return target;
     }, SourceOpenTargetSchema).optional(),
     start_offset: NonNegativeIntSchema.optional(),
@@ -160,8 +162,7 @@ export const SoulOpenPointerRequestSchema = z
   })
   .strict()
   .superRefine((value, context) => {
-    const hasObjectId = value.object_id !== undefined;
-    const hasSourceTarget = value.source_target !== undefined;
+    const hasObjectId = value.object_id !== undefined, hasSourceTarget = value.source_target !== undefined;
     if (hasObjectId === hasSourceTarget) {
       context.addIssue({
         code: "custom",
@@ -179,6 +180,20 @@ export const SoulOpenPointerRequestSchema = z
     }
   })
   .readonly();
+
+// Normalize callers that redundantly echo source_target.root_id in object_id
+// while keeping distinct object_id + source_target requests strictly rejected.
+export const SoulOpenPointerRequestSchema = z.preprocess<
+  unknown,
+  typeof SoulOpenPointerRequestShape,
+  z.input<typeof SoulOpenPointerRequestShape>
+>((raw: unknown) => {
+  if (!isPlainOwnRecord(raw) || !Object.hasOwn(raw, "object_id") || !Object.hasOwn(raw, "source_target")) return raw;
+  if (typeof raw.object_id !== "string" || !isPlainOwnRecord(raw.source_target)) return raw;
+  if (!Object.hasOwn(raw.source_target, "root_id") || raw.object_id !== raw.source_target.root_id) return raw;
+  const { object_id: _redundantRootId, ...normalized } = raw;
+  return normalized;
+}, SoulOpenPointerRequestShape);
 
 // Public projection: only the fields agents may read. MemoryEntry internals
 // (lifecycle_state, created_by, storage_tier, workspace_id, ...) are not

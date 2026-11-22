@@ -118,14 +118,21 @@ describe("soul.open_pointer source_target boundary", () => {
     const nextOffset = firstParsed.content.span!.content_end;
     const second = await handler.call({
       toolName: "soul.open_pointer",
-      arguments: { source_target: { ...target, kind: "source_evidence" }, start_offset: nextOffset, byte_budget: 65536 },
+      arguments: { object_id: target.root_id, source_target: { ...target, kind: "source_evidence" }, start_offset: nextOffset, byte_budget: 65536 },
       context: ctx
     });
     expect(second.ok).toBe(true);
     if (!second.ok) return;
     const secondParsed = SoulOpenPointerResponseSchema.parse(second.output);
+    expect(secondParsed.object_id).toBeUndefined();
     expect(secondParsed.content.span?.content_start).toBe(nextOffset);
     expect(secondParsed.content.span?.content_end).toBeGreaterThan(nextOffset);
+    const conflictingIds = await handler.call({
+      toolName: "soul.open_pointer",
+      arguments: { object_id: "mem-different", source_target: target },
+      context: ctx
+    });
+    expect(conflictingIds).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
   });
 
   it("denies foreign-workspace reads, rejects caller workspace_id, refuses non-current and erased roots", async () => {
