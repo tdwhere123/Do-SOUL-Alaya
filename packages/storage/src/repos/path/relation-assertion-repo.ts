@@ -20,7 +20,8 @@ import {
   findProjectionByWorkspaceAtAsOf,
   readActiveProjectionGeneration,
   readCurrentHistoryDigest,
-  readReadableProjectionHistoryDigest
+  readReadableProjectionHistoryDigest,
+  readVerifiedProjectionGenerationAtAsOf
 } from "./reads/relation-assertion/projection-reader.js";
 import type { RelationAssertionProjectionGeneration } from "./relation-assertion/projection-types.js";
 import {
@@ -38,6 +39,7 @@ export type { RelationAssertionProjectionGeneration } from "./relation-assertion
 export interface RelationAssertionRepo {
   getStorageConnectionIdentity(): object;
   readActiveProjectionGenerationInCurrentTransaction(): string | null;
+  readVerifiedProjectionGenerationInCurrentTransaction(asOf: string): string | null;
   readCurrentHistoryDigestInCurrentTransaction(): string | null;
   readReadableProjectionHistoryDigest(): string | null;
   getByIdInCurrentTransaction(assertionId: string): Readonly<RelationAssertion> | null;
@@ -84,6 +86,10 @@ export class SqliteRelationAssertionRepo implements RelationAssertionRepo {
 
   public readActiveProjectionGenerationInCurrentTransaction(): string | null {
     return readActiveProjectionGeneration(this.db);
+  }
+
+  public readVerifiedProjectionGenerationInCurrentTransaction(asOf: string): string | null {
+    return readVerifiedProjectionGenerationAtAsOf(this.db, asOf);
   }
 
   public readCurrentHistoryDigestInCurrentTransaction(): string | null {

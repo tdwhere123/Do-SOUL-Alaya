@@ -169,6 +169,19 @@ export function readReadableProjectionHistoryDigest(db: StorageDatabase): string
   return row?.history_digest ?? null;
 }
 
+export function readVerifiedProjectionGenerationAtAsOf(
+  db: StorageDatabase,
+  asOf: string
+): string | null {
+  try {
+    if (!readCurrentProjectionStatus(db)) return null;
+    return findVerifiedGenerationAtAsOf(db, asOf);
+  } catch (error) {
+    if (error instanceof StorageError) throw error;
+    throw wrapRelationAssertionStorageError("read verified projection generation at as-of", error);
+  }
+}
+
 export async function findActiveProjectionByWorkspace(
   db: StorageDatabase,
   workspaceId: string

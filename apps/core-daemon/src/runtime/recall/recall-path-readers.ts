@@ -21,20 +21,23 @@ export function createRecallTemporalProjectionEnsurer(input: Readonly<{
     readonly nextProjectionRefreshAt: string | null;
   }>>;
   readActiveProjectionGeneration?(): string | null | undefined;
+  readVerifiedProjectionGeneration?(asOf: string): string | null | undefined;
   readonly clock?: () => number;
 }>): RecallTemporalProjectionEnsurer {
   const state: CurrentProjectionEnsureState = {
     pending: false,
     nextRefreshAtMs: null
   };
+  const historicalByAsOf = new Map<string, HistoricalProjectionEnsureState>();
   const now = input.clock ?? Date.now;
   return async (options: RecallPathProjectionReadOptions = {}) => {
     if (options.asOf !== undefined) {
-      await input.verifyAndRebuild(options.asOf);
+      await ensureHistoricalProjection(options.asOf, historicalByAsOf, input);
       return;
     }
     const activeGeneration = input.readActiveProjectionGeneration?.();
     if (shouldRefreshCurrentProjection(state, now(), activeGeneration)) {
+      pruneHistoricalEnsureCache(historicalByAsOf, activeGeneration);
       state.pending = true;
       state.promise = Promise.resolve()
         .then(async () => {
@@ -60,6 +63,68 @@ type CurrentProjectionEnsureState = {
   projectionGeneration?: string;
   nextRefreshAtMs: number | null;
 };
+
+type HistoricalProjectionEnsureState = {
+  promise: Promise<void>;
+  pending: boolean;
+  activeGeneration?: string;
+  projectionGeneration?: string;
+};
+
+async function ensureHistoricalProjection(
+  asOf: string,
+  historicalByAsOf: Map<string, HistoricalProjectionEnsureState>,
+  input: Readonly<{
+    verifyAndRebuild(asOf?: string): Promise<Readonly<{ readonly projectionGeneration: string }>>;
+    readActiveProjectionGeneration?(): string | null | undefined;
+    readVerifiedProjectionGeneration?(asOf: string): string | null | undefined;
+  }>
+): Promise<void> {
+  const existing = historicalByAsOf.get(asOf);
+  if (existing?.pending === true) {
+    await existing.promise;
+    return;
+  }
+  const activeGeneration = input.readActiveProjectionGeneration?.();
+  const verifiedGeneration = input.readVerifiedProjectionGeneration?.(asOf);
+  if (
+    existing !== undefined &&
+    activeGeneration != null &&
+    verifiedGeneration != null &&
+    existing.activeGeneration === activeGeneration &&
+    existing.projectionGeneration === verifiedGeneration
+  ) {
+    return;
+  }
+  pruneHistoricalEnsureCache(historicalByAsOf, activeGeneration);
+  const entry: HistoricalProjectionEnsureState = { promise: Promise.resolve(), pending: true };
+  entry.promise = Promise.resolve()
+    .then(async () => {
+      const result = await input.verifyAndRebuild(asOf);
+      entry.projectionGeneration = result.projectionGeneration;
+      entry.activeGeneration = input.readActiveProjectionGeneration?.() ?? undefined;
+    })
+    .catch((error: unknown) => {
+      historicalByAsOf.delete(asOf);
+      throw error;
+    })
+    .finally(() => {
+      entry.pending = false;
+    });
+  historicalByAsOf.set(asOf, entry);
+  await entry.promise;
+}
+
+function pruneHistoricalEnsureCache(
+  historicalByAsOf: Map<string, HistoricalProjectionEnsureState>,
+  activeGeneration: string | null | undefined
+): void {
+  for (const [key, value] of historicalByAsOf) {
+    if (!value.pending && (activeGeneration == null || value.activeGeneration !== activeGeneration)) {
+      historicalByAsOf.delete(key);
+    }
+  }
+}
 
 function shouldRefreshCurrentProjection(
   state: Readonly<CurrentProjectionEnsureState>,

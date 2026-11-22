@@ -11,6 +11,7 @@ import type { LocomoSample } from "../../../datasets/locomo/dataset.js";
 import type { OpenAiBatchLimits } from "../../../runs/openai-batch/contract.js";
 import { createOpenAiBatchHttp } from "../../../runs/openai-batch/http.js";
 import {
+  buildSourceStatementsChunkJsonSchema,
   executeSourceStatementsBatch,
   locomoSourceOccurrences,
   longMemEvalSourceOccurrences,
@@ -196,17 +197,32 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
     for (const line of workset.plan.lines) {
       expect(line.body.model).toBe("gpt-4o-mini");
       expect(line.body.messages[0]!.content).toBe(SOURCE_STATEMENTS_PROMPT);
-      expect(line.body.response_format).toMatchObject({ type: "json_schema" });
+      expect(line.body.response_format).toMatchObject({
+        type: "json_schema",
+        json_schema: { name: "source_statements_by_target_v2", strict: true }
+      });
     }
+    const sampleChunk = [...workset.chunksByCustomId.values()].find((c) => c.source.messages.length === 2)!;
+    expect(buildSourceStatementsChunkJsonSchema(sampleChunk.source)).toMatchObject({
+      type: "object",
+      required: ["by_target"],
+      properties: {
+        by_target: {
+          required: ["t0", "t1"]
+        }
+      }
+    });
 
     responder = (reqLine) => {
       const parsed = JSON.parse(reqLine.body.messages[1]!.content) as { messages: Array<{ message_id: string; text: string }> };
-      return JSON.stringify({
-        messages: parsed.messages.map((m) => ({
+      const byTarget: Record<string, unknown> = {};
+      parsed.messages.forEach((m, idx) => {
+        byTarget[`t${idx}`] = {
           message_id: m.message_id,
           statements: [{ text: m.text, relation: "personal experience" }]
-        }))
+        };
       });
+      return JSON.stringify({ by_target: byTarget });
     };
 
     const http = createOpenAiBatchHttp({ apiKey: SECRET_KEY, endpoint: baseUrl, timeoutMs: 5_000 });

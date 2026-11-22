@@ -26,6 +26,7 @@ export type RelationAssertionProjectionGenerationInput = Readonly<{
 export interface RelationAssertionAtomicRepoPort {
   getStorageConnectionIdentity?(): object;
   readActiveProjectionGenerationInCurrentTransaction?(): string | null;
+  readVerifiedProjectionGenerationInCurrentTransaction?(asOf: string): string | null;
   readCurrentHistoryDigestInCurrentTransaction?(): string | null;
   getByIdInCurrentTransaction(assertionId: string): Readonly<RelationAssertion> | null;
   findByIdentityKeyInCurrentTransaction(identityKey: string): Readonly<RelationAssertion> | null;

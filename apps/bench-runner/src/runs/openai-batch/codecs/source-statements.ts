@@ -28,36 +28,67 @@ import type {
 import { runOpenAiBatchOperation } from "../executor.js";
 import { openAiBatchDigest } from "../plan.js";
 
-export const SOURCE_STATEMENTS_RESPONSE_JSON_SCHEMA: Readonly<Record<string, unknown>> = Object.freeze({
-  type: "object",
-  additionalProperties: false,
-  required: ["messages"],
-  properties: {
-    messages: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["message_id", "statements"],
-        properties: {
-          message_id: { type: "string" },
-          statements: {
-            type: "array",
-            items: {
-              type: "object",
-              additionalProperties: false,
-              required: ["text", "relation"],
-              properties: {
-                text: { type: "string" },
-                relation: { type: "string" }
-              }
+export function buildSourceStatementsChunkJsonSchema(
+  request: SourceStatementRequest
+): Readonly<Record<string, unknown>> {
+  const keys = request.messages.map((_, idx) => `t${idx}`);
+  const properties: Record<string, unknown> = {};
+  request.messages.forEach((msg, idx) => {
+    properties[`t${idx}`] = {
+      type: "object",
+      additionalProperties: false,
+      required: ["message_id", "statements"],
+      properties: {
+        message_id: { type: "string", enum: [msg.message_id] },
+        statements: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["text", "relation"],
+            properties: {
+              text: { type: "string" },
+              relation: { type: "string" }
             }
           }
         }
       }
+    };
+  });
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["by_target"],
+    properties: {
+      by_target: {
+        type: "object",
+        additionalProperties: false,
+        required: keys,
+        properties
+      }
     }
+  };
+}
+
+function normalizeSourceStatementsWireJson(request: SourceStatementRequest, content: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return content;
   }
-});
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return content;
+  const record = parsed as Record<string, unknown>;
+  if (Array.isArray(record.messages)) return content;
+  const byTarget = record.by_target;
+  if (byTarget === null || typeof byTarget !== "object" || Array.isArray(byTarget)) return content;
+  const targetMap = byTarget as Record<string, unknown>;
+  const messages = request.messages.flatMap((_, idx) => {
+    const slot = targetMap[`t${idx}`];
+    return slot !== null && typeof slot === "object" && !Array.isArray(slot) ? [slot] : [];
+  });
+  return JSON.stringify({ messages });
+}
 
 export interface SourceStatementOccurrenceInput {
   readonly occurrenceId: string;
@@ -242,9 +273,9 @@ export function prepareSourceStatementsBatchWorkset(input: {
           : {
               type: "json_schema",
               json_schema: {
-                name: "source_statements_v1",
+                name: "source_statements_by_target_v2",
                 strict: true,
-                schema: { ...SOURCE_STATEMENTS_RESPONSE_JSON_SCHEMA }
+                schema: buildSourceStatementsChunkJsonSchema(chunk.source)
               }
             },
       messages: [
@@ -259,6 +290,7 @@ export function prepareSourceStatementsBatchWorkset(input: {
       window: input.window ?? "default",
       model,
       format,
+      schemaVersion: format === "json_schema" ? "by_target_v2" : "json_object",
       limits: input.limits,
       customIds: lines.map((l) => l.customId),
       requestHashes: lines.map((l) => l.requestSha256)
@@ -311,7 +343,8 @@ export async function executeSourceStatementsBatch(input: {
       if (chunk === undefined) {
         throw new AlayaError("CONFLICT", `source-statements import lost chunk ${line.customId}`);
       }
-      const inspected = inspectStatementResponse(chunk.source, content);
+      const normalized = normalizeSourceStatementsWireJson(chunk.source, content);
+      const inspected = inspectStatementResponse(chunk.source, normalized);
       if (inspected.status === "unclassified_empty") {
         return {
           status: "quarantined",
@@ -325,7 +358,7 @@ export async function executeSourceStatementsBatch(input: {
         chunk_index: chunk.chunkIndex,
         request: chunk.source,
         source_statement: { request: chunk.source },
-        raw_json: content,
+        raw_json: normalized,
         receipt: inspected.receipt,
         admitted_statements: inspected.admitted,
         status: inspected.status,

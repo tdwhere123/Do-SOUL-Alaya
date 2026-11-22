@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { AlayaError } from "@do-soul/alaya-protocol";
+import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
+import { readBenchMcpToolOutput } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
+import { SemanticChainConfigSchema } from "../../recall-measurement/contract.js";
 import {
   TextMcpCallerCapabilityProfileSchema,
-  TextMcpCeilingsSchema,
-  TextMcpRecallDispatchDefaultsSchema
+  TextMcpCeilingsSchema
 } from "../../recall-measurement/text-mcp-consumer/contract.js";
 import { executeTextMcpConsumer } from "../../recall-measurement/text-mcp-consumer/execute.js";
 import { openAiBatchDigest } from "../plan.js";
@@ -16,6 +17,13 @@ import {
   type OpenAiTurnUsageReceipt
 } from "./openai-chat-port.js";
 
+const StrictLiveMcpRecallDefaultsSchema = z
+  .object({
+    result_kind_view: z.literal("source_only").optional(),
+    source_observed_at: IsoDatetimeStringSchema.optional()
+  })
+  .strict();
+
 export const OpenAiLiveMcpItemSchema = z
   .object({
     question_id: z.string().min(1),
@@ -24,7 +32,7 @@ export const OpenAiLiveMcpItemSchema = z
     question: z.string().min(1),
     question_date: z.string().default(""),
     gold_answer: z.string().default(""),
-    config: z.unknown(),
+    config: SemanticChainConfigSchema,
     caller_capability_profile: TextMcpCallerCapabilityProfileSchema.default("plain_query"),
     host_issued_initial_recall: z.boolean().default(false),
     ceilings: TextMcpCeilingsSchema.default({
@@ -34,7 +42,7 @@ export const OpenAiLiveMcpItemSchema = z
       max_output_bytes: 64_000,
       wall_ms: 180_000
     }),
-    recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional(),
+    recall_dispatch_defaults: StrictLiveMcpRecallDefaultsSchema.optional(),
     interpretation_proposal: z.unknown().optional(),
     cohort: z.string().optional(),
     category: z.union([z.number().int(), z.string()]).optional()
@@ -56,6 +64,12 @@ export interface OpenAiLiveMcpCheckpointRow {
   readonly status: "answered" | "incomplete";
   readonly consumer_model_calls: number;
   readonly mcp_dispatches: number;
+  readonly soul_recall_calls: number;
+  readonly open_pointer_calls: number;
+  readonly payload_continuation_calls: number;
+  readonly public_errors: number;
+  readonly ranked_results_gt0: number;
+  readonly coordinates_supplied: number;
   readonly prompt_tokens: number;
   readonly cached_tokens: number;
   readonly completion_tokens: number;
@@ -134,6 +148,10 @@ export async function runOpenAiLiveMcpCohort(input: {
 
     let row: OpenAiLiveMcpCheckpointRow;
     try {
+      const effectiveDefaults = item.recall_dispatch_defaults ?? {
+        result_kind_view: "source_only" as const,
+        source_observed_at: item.config.interpretation_clock
+      };
       const execution = await executeTextMcpConsumer(
         {
           config: item.config,
@@ -150,13 +168,12 @@ export async function runOpenAiLiveMcpCohort(input: {
           ceilings: item.ceilings,
           caller_capability_profile: item.caller_capability_profile,
           ...(item.question_date.length > 0 ? { question_date: item.question_date } : {}),
-          ...(item.recall_dispatch_defaults === undefined
-            ? {}
-            : { recall_dispatch_defaults: item.recall_dispatch_defaults })
+          recall_dispatch_defaults: effectiveDefaults
         },
         port
       );
-
+      writeFileSync(join(sessionDir, "execution.json"), `${JSON.stringify(execution)}\n`, "utf8");
+      const telemetry = summarizeLiveMcpEvents(execution.events);
       const answered = execution.terminal.outcome === "answered";
       row = {
         question_id: item.question_id,
@@ -171,6 +188,7 @@ export async function runOpenAiLiveMcpCohort(input: {
         status: answered ? "answered" : "incomplete",
         consumer_model_calls: execution.consumer_model_calls,
         mcp_dispatches: execution.mcp_dispatches,
+        ...telemetry,
         prompt_tokens: turnAccumulator.promptTokens,
         cached_tokens: turnAccumulator.cachedTokens,
         completion_tokens: turnAccumulator.completionTokens,
@@ -225,4 +243,51 @@ function loadCheckpointRows(path: string): OpenAiLiveMcpCheckpointRow[] {
     rows.push(JSON.parse(line) as OpenAiLiveMcpCheckpointRow);
   }
   return rows;
+}
+
+function summarizeLiveMcpEvents(events: readonly Record<string, unknown>[]) {
+  let soul_recall_calls = 0;
+  let open_pointer_calls = 0;
+  let payload_continuation_calls = 0;
+  let public_errors = 0;
+  let ranked_results_gt0 = 0;
+  let coordinates_supplied = 0;
+  for (const event of events) {
+    if (event.kind !== "mcp_call" && event.kind !== "host_setup") continue;
+    if (event.response_state === "public_error") public_errors += 1;
+    const args = isRecord(event.arguments) ? event.arguments : {};
+    if (event.tool === "soul.recall") {
+      soul_recall_calls += 1;
+      if (args.continuation !== undefined) payload_continuation_calls += 1;
+      if (args.query_coordinates !== undefined || args.interpretation_proposal !== undefined) {
+        coordinates_supplied += 1;
+      }
+      if (event.response_state === "received" && countRecallResults(event.envelope) > 0) {
+        ranked_results_gt0 += 1;
+      }
+    } else if (event.tool === "soul.open_pointer") {
+      open_pointer_calls += 1;
+    }
+  }
+  return {
+    soul_recall_calls,
+    open_pointer_calls,
+    payload_continuation_calls,
+    public_errors,
+    ranked_results_gt0,
+    coordinates_supplied
+  };
+}
+
+function countRecallResults(envelope: unknown): number {
+  try {
+    const output = readBenchMcpToolOutput<{ readonly results?: readonly unknown[] }>("soul.recall", envelope);
+    return Array.isArray(output?.results) ? output.results.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }

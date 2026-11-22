@@ -16,7 +16,7 @@ import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mc
 import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import { createOpenAiBatchHttp } from "../../../runs/openai-batch/http.js";
 import { executeOfficialJudgeBatch, parseJudgeInputJsonl, prepareOfficialJudgeBatchWorkset } from "../../../runs/openai-batch/codecs/official-judge.js";
-import { runOpenAiLiveMcpCohort, type OpenAiLiveMcpItem } from "../../../runs/openai-batch/live-mcp/runner.js";
+import { parseOpenAiLiveMcpItemsJsonl, runOpenAiLiveMcpCohort, type OpenAiLiveMcpItem } from "../../../runs/openai-batch/live-mcp/runner.js";
 import type { OpenAiLiveMcpSpendCap } from "../../../runs/openai-batch/live-mcp/openai-chat-port.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../recall-measurement/ordinary-indexed-snapshot.test-support.js";
 
@@ -228,10 +228,23 @@ describe("OpenAI Live MCP Runner for Track 2", () => {
     expect(firstRun.rows).toHaveLength(1);
     expect(firstRun.rows[0]!.status).toBe("answered");
     expect(firstRun.rows[0]!.mcp_dispatches).toBe(1);
+    expect(firstRun.rows[0]!.soul_recall_calls).toBe(1);
+    expect(firstRun.rows[0]!.public_errors).toBe(0);
+    expect(firstRun.rows[0]!.ranked_results_gt0).toBe(1);
     expect(firstRun.rows[0]!.prompt_tokens).toBe(1000);
     expect(firstRun.rows[0]!.cached_tokens).toBe(300);
     expect(firstRun.rows[0]!.completion_tokens).toBe(80);
     expect(chatCalls).toBe(3); // 1x 429 + 2x 200
+
+    // Reject non-ISO recall_dispatch_defaults.source_observed_at at $0 parse time before any API call.
+    expect(() =>
+      parseOpenAiLiveMcpItemsJsonl(
+        JSON.stringify({
+          ...items[0],
+          recall_dispatch_defaults: { result_kind_view: "source_only", source_observed_at: "2023/05/30 (Tue) 21:36" }
+        })
+      )
+    ).toThrow();
 
     // Resume with both items -> first item is skipped from checkpoint, only second item calls model.
     const callsBeforeResume = chatCalls;

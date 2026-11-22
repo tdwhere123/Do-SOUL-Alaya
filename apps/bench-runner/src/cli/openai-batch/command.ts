@@ -23,6 +23,7 @@ import {
 } from "../../runs/openai-batch/codecs/official-judge.js";
 import { OpenAiLiveMcpSpendCapSchema } from "../../runs/openai-batch/live-mcp/openai-chat-port.js";
 import { parseOpenAiLiveMcpItemsJsonl, runOpenAiLiveMcpCohort } from "../../runs/openai-batch/live-mcp/runner.js";
+import { runBenchDaemonOperation } from "../../harness/daemon-task.js";
 import { parseOpenAiBatchCliArgs, type OpenAiBatchCliOptions } from "./flags.js";
 
 const OFFLINE_OPERATIONS = new Set<OpenAiBatchOperation>(["prepare"]);
@@ -160,15 +161,17 @@ async function runLiveMcp(opts: OpenAiBatchCliOptions, fetchImpl?: typeof fetch)
   const apiKey = resolveOpenAiApiKey(process.env);
   const items = parseOpenAiLiveMcpItemsJsonl(readFileSync(opts.inputPath!, "utf8"));
   const sliced = sliceArray(items, opts.offset, opts.limit);
-  const res = await runOpenAiLiveMcpCohort({
-    items: sliced,
-    workRoot: opts.workRoot,
-    spendCap,
-    apiKey,
-    ...(fetchImpl === undefined ? {} : { fetch: fetchImpl }),
-    ...(opts.outputPath === undefined ? {} : { answeredPath: opts.outputPath }),
-    ...(opts.retryIncomplete === undefined ? {} : { retryIncomplete: opts.retryIncomplete })
-  });
+  const res = await runBenchDaemonOperation(() =>
+    runOpenAiLiveMcpCohort({
+      items: sliced,
+      workRoot: opts.workRoot,
+      spendCap,
+      apiKey,
+      ...(fetchImpl === undefined ? {} : { fetch: fetchImpl }),
+      ...(opts.outputPath === undefined ? {} : { answeredPath: opts.outputPath }),
+      ...(opts.retryIncomplete === undefined ? {} : { retryIncomplete: opts.retryIncomplete })
+    })
+  );
   process.stdout.write(
     JSON.stringify({
       workload: "live-mcp",
