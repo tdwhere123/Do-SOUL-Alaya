@@ -20,7 +20,7 @@ import { semanticChainCacheInputPaths } from "../inputs.js";
 import { OrdinaryRecallEnvelopeSchema, OrdinaryRecallRequestRecordSchema, type OrdinaryRecallEnvelope } from "./ordinary-recall-contract.js";
 import type { CapturedOrdinaryRecallCall } from "./ordinary-recall.js";
 import { verifyExposure } from "./ordinary-recall-delivery.js";
-import { admitOrdinaryEntryCursor, ordinaryEntryStopCause, type OrdinaryEntryCursorSeen } from "./ordinary-entry-policy.js";
+import { admitOrdinaryEntryCursor, ordinaryEntryStopCause, ordinaryEntryStatusReason, pageUnobservedReason, type OrdinaryEntryCursorSeen } from "./ordinary-entry-policy.js";
 import { admittedSourceDeliveryTail } from "../../measurement/source-delivery-visibility.js";
 import { observeOrdinaryEntry, type CaptureOrdinaryEntryObservation } from "./ordinary-entry-observation.js";
 import { readCutSlotsAtEnd } from "./ordinary-end-continuation.js";
@@ -60,7 +60,8 @@ export async function executeOrdinaryRecallEntry(value: unknown, capture?: Captu
       const mapped = mapConfig(config);
       // The current reader keeps its historical identity; only a declared other reader binds.
       const reader = input.reader ?? "current", identity = chainIdentity({ contract: ORDINARY_RECALL_ENTRY_CONTRACT,
-        config, mapping: mapped, queries: input.queries, ...(reader === "current" ? {} : { reader }) });
+        config, mapping: mapped, queries: input.queries, ...(reader === "current" ? {} : { reader }),
+        ...(input.measure_first_page_latency === true ? { measure_first_page_latency: true } : {}) });
       const retained = readChainArtifact(output);
       if (retained !== undefined) {
         if (capture !== undefined) throw new AlayaError("CONFLICT", "observation requires a fresh ordinary entry root");
@@ -75,7 +76,7 @@ export async function executeOrdinaryRecallEntry(value: unknown, capture?: Captu
       }
       const execution = freezeOrdinaryArtifact(OrdinaryRecallExecutionSchema, mapped.status === "not_run"
         ? notRunExecution(config, mapped, identity, input.queries)
-        : await runMappedOrdinaryRecall(config, input.root, input.queries, mapped, identity, reader, capture));
+        : await runMappedOrdinaryRecall(config, input, mapped, identity, reader, capture));
       refuseBenchWorkAfterCancel();
       writeChainArtifact(output, execution);
       return execution;
@@ -108,8 +109,7 @@ function notRunExecution(
 }
 
 async function runMappedOrdinaryRecall(
-  config: SemanticChainConfig, root: string,
-  queries: readonly { query_key: string; original_query: string }[],
+  config: SemanticChainConfig, { root, queries, measure_first_page_latency }: OrdinaryRecallEntryInput,
   mapping: Extract<OrdinaryRecallMapping, { status: "mapped" }>, identity: string,
   reader: OrdinaryRecallReader, capture?: CaptureOrdinaryEntryObservation
 ): Promise<OrdinaryRecallExecution> {
@@ -134,7 +134,8 @@ async function runMappedOrdinaryRecall(
         throw new AlayaError("CONFLICT", "ordinary public first exposure is unresolved after interruption; retained reservation forbids re-exposure");
       }
       writeChainArtifact(reservation, { entry_identity: identity, query_key: query.query_key });
-      const membership = await observeOrdinaryEntry(daemon, query.query_key, () => executeOrdinaryQuery(daemon, config, mapping, query), capture);
+      const membership = await observeOrdinaryEntry(daemon, query.query_key,
+        () => executeOrdinaryQuery(daemon, config, mapping, query, measure_first_page_latency === true), capture);
       const row = reader === "end_continuation"
         ? { ...membership, end_continuation: await readCutSlotsAtEnd(daemon, membership) } : membership;
       const frozen = freezeOrdinaryArtifact(OrdinaryRecallQueryRowSchema, row);
@@ -151,7 +152,8 @@ async function runMappedOrdinaryRecall(
 async function executeOrdinaryQuery(
   daemon: BenchDaemonHandle, config: SemanticChainConfig,
   mapping: Extract<OrdinaryRecallMapping, { status: "mapped" }>,
-  query: { query_key: string; original_query: string; interpretation_proposal?: OrdinaryRecallPublicRequest["interpretation_proposal"] }
+  query: { query_key: string; original_query: string; interpretation_proposal?: OrdinaryRecallPublicRequest["interpretation_proposal"] },
+  measureFirstPageLatency: boolean
 ): Promise<OrdinaryRecallQueryRow> {
   const firstRequest = buildOrdinaryRecallRequest({
     query: query.original_query, scope_class: mapping.scope_class, source_observed_at: config.interpretation_clock,
@@ -172,8 +174,10 @@ async function executeOrdinaryQuery(
     for (let ordinal = 1; ordinal <= ORDINARY_RECALL_PUBLIC_PAGE_LIMIT; ordinal += 1) {
       refuseBenchWorkAfterCancel();
       const started = performance.now();
-      const page = await recallPublicMembershipPage(daemon, request, ordinal, session, firstExposure);
-      elapsedMs += performance.now() - started;
+      const recalled = await recallPublicMembershipPage(daemon, request, ordinal, session, firstExposure);
+      const elapsed = performance.now() - started;
+      const page = measureFirstPageLatency && ordinal === 1 ? { ...recalled, client_elapsed_ms: elapsed } : recalled;
+      elapsedMs += elapsed;
       elapsedCalls += 1;
       pages.push(page);
       if (page.observation !== "observed" || page.output?.index === undefined) {
@@ -412,44 +416,6 @@ function decideStatus(
   return stopCause === "observed_ten_slot_prefix" || stopCause === "occupancy_tail_exhausted" ? "complete" : "partial";
 }
 
-/** Status text follows the structured stop and last page; it must not claim a continuation was issued. */
-export function ordinaryEntryStatusReason(
-  status: OrdinaryRecallQueryRow["status"], stopCause: OrdinaryRecallQueryRow["stop_cause"],
-  last: Readonly<{
-    observation: OrdinaryRecallQueryRow["pages"][number]["observation"];
-    response_state: OrdinaryRecallQueryRow["pages"][number]["response_state"];
-    reason: string | null;
-  }> | undefined
-): string {
-  if (status === "complete") {
-    return stopCause === "occupancy_tail_exhausted"
-      ? "ordinary public occupancy tail exhausted" : "ordinary public membership window captured";
-  }
-  if (status === "partial") return partialStatusReason(stopCause, last);
-  if (status === "failed") return last?.reason ?? pageUnobservedReason(last?.response_state ?? "unknown");
-  if (last?.response_state === "transport_error") return "ordinary public soul.recall transport did not yield an envelope";
-  return "ordinary public soul.recall did not supply required first-exposure or source-interval evidence";
-}
-
-function partialStatusReason(
-  stopCause: OrdinaryRecallQueryRow["stop_cause"],
-  last: Readonly<{ observation: EntryPage["observation"]; response_state: EntryPage["response_state"]; reason: string | null }> | undefined
-): string {
-  if (stopCause === "no_issued_continuation") {
-    return "ordinary public membership issued no continuation before ten occupied slots";
-  }
-  if (stopCause === "membership_page_bound") {
-    return "ordinary public membership reached the page bound before ten occupied slots";
-  }
-  if (stopCause === "terminal_index") {
-    return "ordinary public membership stopped at a terminal index before ten occupied slots";
-  }
-  if (last?.observation !== "observed") {
-    return last?.reason ?? pageUnobservedReason(last?.response_state ?? "unknown");
-  }
-  return last.reason ?? "ordinary public membership repeated a cursor or delivery position";
-}
-
 function emptyRow(
   query: { query_key: string; original_query: string }, status: OrdinaryRecallQueryRow["status"], reason: string
 ): OrdinaryRecallQueryRow {
@@ -459,13 +425,6 @@ function emptyRow(
     first_exposure: null, source_intervals: [], unobserved_counters: [...UNOBSERVED_ORDINARY_COUNTERS],
     costs: ordinaryCosts(0, 0)
   };
-}
-
-function pageUnobservedReason(responseState: EntryPage["response_state"]): string {
-  if (responseState === "invalid_response") return "ordinary public soul.recall captured an invalid envelope or output";
-  if (responseState === "public_error") return "ordinary public soul.recall returned an error envelope";
-  if (responseState === "transport_error") return "ordinary public soul.recall transport did not yield an envelope";
-  return "ordinary public soul.recall did not supply required first-exposure or source-interval evidence";
 }
 
 function ordinaryCosts(elapsedCalls: number, elapsedMs: number): OrdinaryRecallQueryRow["costs"] {

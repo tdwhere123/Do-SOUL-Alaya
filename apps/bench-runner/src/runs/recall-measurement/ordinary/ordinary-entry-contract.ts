@@ -44,7 +44,8 @@ export const ORDINARY_END_CONTINUATION_CALL_LIMIT = 12 as const;
 export const OrdinaryRecallEntryInputSchema = z.object({
   config: z.unknown(), root: z.string().min(1),
   queries: z.array(OrdinaryRecallEntryQuerySchema).min(1),
-  reader: z.enum(ORDINARY_RECALL_READERS).optional()
+  reader: z.enum(ORDINARY_RECALL_READERS).optional(),
+  measure_first_page_latency: z.literal(true).optional()
 }).strict();
 
 export const OrdinaryRecallSourceIntervalSchema = z.object({
@@ -82,6 +83,7 @@ export const OrdinaryRecallEntryPageSchema = z.object({
   /** Invalid captured envelopes/outputs are failures, not valid responses with unobserved metadata. */
   response_state: z.enum(["success", "public_error", "transport_error", "invalid_response", "unknown"]),
   observation: z.enum(["observed", "unobserved"]),
+  client_elapsed_ms: z.number().finite().nonnegative().optional(),
   /** Admitted delivery slots on this page, including non-body results. Not source_intervals.length. */
   occupied_slots: z.number().int().nonnegative(),
   source_intervals: z.array(OrdinaryRecallSourceIntervalSchema),
