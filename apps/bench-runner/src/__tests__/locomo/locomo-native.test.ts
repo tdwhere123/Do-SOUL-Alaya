@@ -300,6 +300,118 @@ it("verifies sealed locomo10-native-snapshots-v1 snapshots without semantic_depe
   })).rejects.toMatchObject({ name: "AlayaError", code: "CONFLICT" });
 }, 60_000);
 
+it("evaluates a sealed v1 snapshot from an older producer only under a matching consumerRevision", async () => {
+  const { root, datasetOptions } = seedFixture();
+  const dataset = await loadNativeLocomo(datasetOptions);
+  const conversation = dataset.conversations[0]!;
+  const current = readCurrentExtractionAuthorityRevision();
+  const producer = `git-worktree-v1:${"a".repeat(40)}:${"b".repeat(64)}`;
+  const otherConsumer = `git-worktree-v1:${"c".repeat(40)}:${"d".repeat(64)}`;
+  const sealedConfig = await sealV1FixtureSnapshot(root, dataset);
+  const manifestBase = {
+    contract: "locomo10-native-snapshots-v1" as const,
+    dataset_sha256: dataset.sha256,
+    schema_version: 52 as const,
+    conversations: [{
+      sample_id: conversation.sample.sample_id,
+      config: { ...sealedConfig, implementation_revision: producer },
+      host_rounds: 22,
+      statements: { status: "not_requested" as const, map_sha256: null, requests: 0, matched: 0, incomplete: 0, statements: 0 },
+      relation_vectors: 0
+    }]
+  };
+  const manifestPath = join(root, "v1-producer-manifest.json");
+  writeChainArtifact(manifestPath, manifestBase);
+
+  await expect(evaluateLocomoSnapshots(dataset, {
+    manifestPath, out: join(root, "eval-strict"), reader: "end_continuation"
+  })).rejects.toMatchObject({ name: "AlayaError", code: "CONFLICT", message: expect.stringMatching(/semantic chain implementation changed/u) });
+
+  await expect(evaluateLocomoSnapshots(dataset, {
+    manifestPath, out: join(root, "eval-mismatch-consumer"), reader: "end_continuation", consumerRevision: otherConsumer
+  })).rejects.toMatchObject({ name: "AlayaError", code: "CONFLICT", message: expect.stringMatching(/semantic chain implementation changed/u) });
+
+  const boundManifestPath = join(root, "v1-bound-manifest.json");
+  writeChainArtifact(boundManifestPath, {
+    ...manifestBase,
+    conversations: [{ ...manifestBase.conversations[0]!, config: { ...manifestBase.conversations[0]!.config, consumer_revision: current } }]
+  });
+  await expect(evaluateLocomoSnapshots(dataset, {
+    manifestPath: boundManifestPath, out: join(root, "eval-overwrite-consumer"), reader: "end_continuation", consumerRevision: otherConsumer
+  })).rejects.toMatchObject({ name: "AlayaError", code: "CONFLICT" });
+
+  const badDigest = sealedConfig.snapshot_sha256.startsWith("0")
+    ? `1${sealedConfig.snapshot_sha256.slice(1)}` : `0${sealedConfig.snapshot_sha256.slice(1)}`;
+  const badDigestManifestPath = join(root, "v1-bad-digest-manifest.json");
+  writeChainArtifact(badDigestManifestPath, {
+    ...manifestBase,
+    conversations: [{ ...manifestBase.conversations[0]!, config: { ...manifestBase.conversations[0]!.config, snapshot_sha256: badDigest } }]
+  });
+  await expect(evaluateLocomoSnapshots(dataset, {
+    manifestPath: badDigestManifestPath, out: join(root, "eval-bad-digest"), reader: "end_continuation", consumerRevision: current
+  })).rejects.toMatchObject({ name: "AlayaError", code: "CONFLICT", message: expect.stringMatching(/semantic chain snapshot changed/u) });
+
+  const out = join(root, "eval-consumer-ok");
+  const summary = await evaluateLocomoSnapshots(dataset, {
+    manifestPath, out, reader: "end_continuation", consumerRevision: current
+  });
+  expect(summary).toMatchObject({ consumer_revision: current, producer_revisions: [producer] });
+  expect(JSON.parse(readFileSync(join(out, "summary.json"), "utf8"))).toMatchObject({
+    consumer_revision: current, producer_revisions: [producer]
+  });
+  const track2 = readRows(out, "track2-questions.jsonl");
+  expect(track2).toHaveLength(8);
+  for (const descriptor of track2) {
+    expect(descriptor.snapshot_sha256).toBe(sealedConfig.snapshot_sha256);
+    expect(descriptor.config).toMatchObject({
+      implementation_revision: producer,
+      consumer_revision: current,
+      snapshot_sha256: sealedConfig.snapshot_sha256
+    });
+  }
+}, 60_000);
+
+async function sealV1FixtureSnapshot(root: string, dataset: Awaited<ReturnType<typeof loadNativeLocomo>>) {
+  const conversation = dataset.conversations[0]!;
+  const folder = join(root, "v1-producer-snapshot", conversation.sample.sample_id);
+  const staging = join(folder, "capture");
+  const raw = join(staging, "host-sources.sqlite");
+  mkdirSync(join(staging, "config"), { recursive: true });
+  const issuer: HostSessionIssuer = {
+    producer: "locomo10-structured-source",
+    binding: request => ({
+      namespace: `locomo10:${dataset.sha256}`, workspace_id: request.workspace_id,
+      producer: "locomo10-structured-source", basis: "pinned_dataset"
+    })
+  };
+  await runBenchDaemonOperation(() => captureHostSessionSnapshot({
+    dataDirRoot: join(staging, "runtime"), snapshotPath: raw, recordedAt: conversation.questionDate,
+    workspaceId: conversation.workspaceId, runId: conversation.workspaceId,
+    captures: conversation.sessions.map(session => ({
+      issuer, requests: session.captures.map(request => ({ ...request, messages: request.messages.map(({ semantic_dependencies: _, ...legacy }) => legacy) }))
+    })),
+    importEffects: { configDirectoryRoot: join(staging, "config"), sqliteWriteQueue: "disabled", embeddingStartupProbe: "omit", gardenCompute: "disabled" }
+  }));
+  bindHashEmbeddings();
+  const config = SemanticChainConfigSchema.parse({
+    snapshot_path: raw, snapshot_sha256: hashRegularFileNoFollow(raw),
+    implementation_revision: readCurrentExtractionAuthorityRevision(), interpretation_clock: conversation.questionDate,
+    workspace_id: conversation.workspaceId, run_id: conversation.workspaceId,
+    query_workset: { contract: SEMANTIC_PROPOSAL_WORKSET_CONTRACT, kind: "query", model: "provider-free",
+      provider_url: "provider-free", request_profile: "provider-free",
+      items: conversation.sample.qa.map(qa => ({ original_query: qa.question })) },
+    query_cache_root: join(folder, "query-cache"), correspondence_cache_root: join(folder, "correspondence-cache"),
+    max_output_tokens: 16384, discovery_page_cap: 4, correspondence_pair_cap: 0, access_policy: "query-conditioned-v1",
+    budget: { schema_version: 1, work_units: 10_000_000, memory_bytes: 60_000_000, page_budget: 10_000, finalization_reserve: 50_000, min_envelope: 10 },
+    authorized_scopes: { mode: "named", scopes: ["project"] }, output_byte_limit: 1_000_000
+  });
+  const prepared = await prepareSemanticChainSourceIndex(
+    config, { cache_root: join(root, "model"), model_id: "fixture-local-model", windowing: "utf8-byte-windows.v1" },
+    join(folder, "index"), undefined, { maxPasses: 1024, producerPassLimits: { modelInputs: 96, maxRootsPerPass: 96, maxCapturePages: 48 } }
+  );
+  return prepared.config!;
+}
+
 function writeOverlay(root: string, request: ReturnType<typeof locomoStatementWorkset>[number]["requests"][number]["source"]) {
   const raw = { messages: request.messages.map(message => ({ message_id: message.message_id,
     statements: message.message_id === "D8:6" ? [{ text: "The photo depicts a purple crested lapwing.", relation: "lapwing color" }] : [] })) };
