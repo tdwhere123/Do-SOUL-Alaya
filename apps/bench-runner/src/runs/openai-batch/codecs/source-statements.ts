@@ -31,40 +31,36 @@ import { openAiBatchDigest } from "../plan.js";
 export function buildSourceStatementsChunkJsonSchema(
   request: SourceStatementRequest
 ): Readonly<Record<string, unknown>> {
-  const keys = request.messages.map((_, idx) => `t${idx}`);
-  const properties: Record<string, unknown> = {};
-  request.messages.forEach((msg, idx) => {
-    properties[`t${idx}`] = {
-      type: "object",
-      additionalProperties: false,
-      required: ["message_id", "statements"],
-      properties: {
-        message_id: { type: "string", enum: [msg.message_id] },
-        statements: {
-          type: "array",
-          items: {
-            type: "object",
-            additionalProperties: false,
-            required: ["text", "relation"],
-            properties: {
-              text: { type: "string" },
-              relation: { type: "string" }
-            }
-          }
-        }
-      }
-    };
-  });
   return {
     type: "object",
     additionalProperties: false,
-    required: ["by_target"],
+    required: ["messages"],
     properties: {
-      by_target: {
-        type: "object",
-        additionalProperties: false,
-        required: keys,
-        properties
+      messages: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["message_id", "statements"],
+          properties: {
+            message_id: {
+              type: "string",
+              enum: request.messages.map((msg) => msg.message_id)
+            },
+            statements: {
+              type: "array",
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["text", "relation"],
+                properties: {
+                  text: { type: "string" },
+                  relation: { type: "string" }
+                }
+              }
+            }
+          }
+        }
       }
     }
   };
@@ -273,7 +269,7 @@ export function prepareSourceStatementsBatchWorkset(input: {
           : {
               type: "json_schema",
               json_schema: {
-                name: "source_statements_by_target_v2",
+                name: "source_statements_v1",
                 strict: true,
                 schema: buildSourceStatementsChunkJsonSchema(chunk.source)
               }
@@ -290,7 +286,7 @@ export function prepareSourceStatementsBatchWorkset(input: {
       window: input.window ?? "default",
       model,
       format,
-      schemaVersion: format === "json_schema" ? "by_target_v2" : "json_object",
+      schemaVersion: format === "json_schema" ? "messages_enum_v1" : "json_object",
       limits: input.limits,
       customIds: lines.map((l) => l.customId),
       requestHashes: lines.map((l) => l.requestSha256)

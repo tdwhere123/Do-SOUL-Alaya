@@ -199,30 +199,33 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
       expect(line.body.messages[0]!.content).toBe(SOURCE_STATEMENTS_PROMPT);
       expect(line.body.response_format).toMatchObject({
         type: "json_schema",
-        json_schema: { name: "source_statements_by_target_v2", strict: true }
+        json_schema: { name: "source_statements_v1", strict: true }
       });
     }
     const sampleChunk = [...workset.chunksByCustomId.values()].find((c) => c.source.messages.length === 2)!;
     expect(buildSourceStatementsChunkJsonSchema(sampleChunk.source)).toMatchObject({
       type: "object",
-      required: ["by_target"],
+      required: ["messages"],
       properties: {
-        by_target: {
-          required: ["t0", "t1"]
+        messages: {
+          type: "array",
+          items: {
+            properties: {
+              message_id: { enum: sampleChunk.source.messages.map((m) => m.message_id) }
+            }
+          }
         }
       }
     });
 
     responder = (reqLine) => {
       const parsed = JSON.parse(reqLine.body.messages[1]!.content) as { messages: Array<{ message_id: string; text: string }> };
-      const byTarget: Record<string, unknown> = {};
-      parsed.messages.forEach((m, idx) => {
-        byTarget[`t${idx}`] = {
+      return JSON.stringify({
+        messages: parsed.messages.map((m) => ({
           message_id: m.message_id,
           statements: [{ text: m.text, relation: "personal experience" }]
-        };
+        }))
       });
-      return JSON.stringify({ by_target: byTarget });
     };
 
     const http = createOpenAiBatchHttp({ apiKey: SECRET_KEY, endpoint: baseUrl, timeoutMs: 5_000 });

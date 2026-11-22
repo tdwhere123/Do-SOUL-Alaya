@@ -62,12 +62,16 @@ describe("SqliteRelationRecallReader cursor", () => {
     expect(read("2026-09-09T00:00:00.000200Z")?.resolutionKind).toBe("retracted");
   });
 
-  it("uses the prepared subject index without requiring it in SQL", () => {
+  it("uses the prepared subject and bridged statement indexes without requiring them in SQL", () => {
     const database = openDatabase();
     plantAssertions(database, 3);
     const reader = new SqliteRelationRecallReader(database);
     reader.prepareIndex();
     expect(JSON.stringify(reader.explain("workspace-1", "vega", "owns"))).toContain("idx_relation_recall_subject");
+    const planText = JSON.stringify(reader.explainBridged("workspace-1", "rec-1", "owns"));
+    expect(planText).toContain("idx_source_statement_record_lower");
+    expect(planText).toContain("idx_statement_memory_binding_artifact");
+    expect(planText).toContain("idx_relation_recall_subject");
   });
 
   it("reads and advances a query-only snapshot without optional recall indexes", () => {

@@ -25,6 +25,12 @@ CREATE INDEX IF NOT EXISTS idx_relation_recall_predicate
   ON relation_assertions(workspace_id, relation_kind, assertion_id);
 CREATE INDEX IF NOT EXISTS idx_relation_recall_subject
   ON relation_assertions(workspace_id, lower(json_extract(anchors_json, '$.source_anchor.object_id')), relation_kind, assertion_id);
+CREATE INDEX IF NOT EXISTS idx_source_statement_record_lower
+  ON source_statement_artifacts(workspace_id, lower(record_id), artifact_id);
+CREATE INDEX IF NOT EXISTS idx_statement_memory_binding_artifact
+  ON source_statement_memory_bindings(workspace_id, artifact_id, memory_id);
+CREATE INDEX IF NOT EXISTS idx_statement_memory_binding_memory_lower
+  ON source_statement_memory_bindings(workspace_id, lower(memory_id), artifact_id);
 `;
 
 const READ_SQL = `
@@ -108,25 +114,25 @@ SELECT a.assertion_id, a.workspace_id, a.relation_kind,
        ) AS target_id,
        json_extract(a.formation_receipt_json, '$.parameters.result_object_id') AS result_id,
        a.formation_receipt_json, a.validity_json, e.evidence_id, e.source_event_id, e.source_event_type, e.source_occurred_at, r.resolved_at, r.resolution_kind
-FROM relation_assertions a
+FROM source_statement_artifacts ssa
+CROSS JOIN source_statement_memory_bindings ssmb
+  ON ssmb.workspace_id = ssa.workspace_id
+ AND ssmb.artifact_id = ssa.artifact_id
+CROSS JOIN relation_assertions a
+  ON a.workspace_id = ssa.workspace_id
+ AND lower(json_extract(a.anchors_json, '$.source_anchor.object_id')) = lower(ssmb.memory_id)
 JOIN relation_assertion_evidence e ON e.assertion_id = a.assertion_id
-JOIN source_statement_artifacts ssa
-  ON ssa.workspace_id = a.workspace_id
- AND lower(ssa.record_id) = ?
 JOIN evidence_capsules ec
   ON ec.object_id = ssa.artifact_id
  AND ec.workspace_id = ssa.workspace_id
  AND ec.lifecycle_state = 'active'
-JOIN source_statement_memory_bindings ssmb
-  ON ssmb.workspace_id = ssa.workspace_id
- AND ssmb.artifact_id = ssa.artifact_id
- AND lower(ssmb.memory_id) = lower(json_extract(a.anchors_json, '$.source_anchor.object_id'))
 JOIN memory_entries
   ON memory_entries.workspace_id = ssmb.workspace_id
  AND memory_entries.object_id = ssmb.memory_id
  AND memory_entries.lifecycle_state = 'active'
 LEFT JOIN relation_assertion_resolution_current r ON r.assertion_id = a.assertion_id AND r.workspace_id = a.workspace_id
-WHERE a.workspace_id = ?
+WHERE ssa.workspace_id = ?
+  AND lower(ssa.record_id) = ?
   AND a.relation_kind = ?
   AND NOT ${erasedAssertionSql("a.workspace_id", "a.assertion_id")}
   AND NOT EXISTS (
@@ -182,6 +188,10 @@ export class SqliteRelationRecallReader {
 
   public explain(workspaceId: string, subject: string, predicate: string) {
     return this.db.connection.prepare(`EXPLAIN QUERY PLAN ${READ_SQL}`).all(workspaceId, subject.toLowerCase(), predicate, "", "", "", 1);
+  }
+
+  public explainBridged(workspaceId: string, subject: string, predicate: string) {
+    return this.db.connection.prepare(`EXPLAIN QUERY PLAN ${BRIDGED_READ_SQL}`).all(subject, workspaceId, subject.toLowerCase(), predicate, "", "", "", 1);
   }
 
   public read(
@@ -285,7 +295,7 @@ export class SqliteRelationRecallReader {
       BRIDGED_READ_SQL.replace("AND a.assertion_id >= ? AND (a.assertion_id > ? OR e.evidence_id > ?)", cursor.sql),
       asOf
     );
-    const params = [subject, subject.toLowerCase(), workspaceId, predicate, ...cursor.params, fetchLimit];
+    const params = [subject, workspaceId, subject.toLowerCase(), predicate, ...cursor.params, fetchLimit];
     return cachedReadStatement(this.db, bridgedSql).all(...(asOf === undefined ? params : [{ asOf }, ...params])) as readonly Record<string, unknown>[];
   }
 }
