@@ -184,7 +184,7 @@ async function prepared(question, index, arm) {
       pinnedMetaRoot: pinnedMeta,
       questionWindow: { offset: index, limit: 1 }, model: "gemini-3.1-flash-lite",
       requestProfile: "gemini-3.1-minimal-v1", cacheRoots: [] }],
-    recordedAt: "2026-10-26T00:00:00.000Z", producerCommit: revision.split(":")[1], workspaceId: workspace, runId: workspace,
+    recordedAt: clockOf(question.question_date), producerCommit: revision.split(":")[1], workspaceId: workspace, runId: workspace,
     importEffects: { configDirectoryRoot: dir, sqliteWriteQueue: "disabled", embeddingStartupProbe: "omit", gardenCompute: "disabled" } });
   if (publication.admitted_count !== publication.census_count) throw new AlayaError("CONFLICT", `publication admitted ${publication.admitted_count}/${publication.census_count}`);
   rmSync(join(dir, "publish"), { recursive: true, force: true });

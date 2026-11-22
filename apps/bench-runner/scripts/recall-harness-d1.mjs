@@ -259,18 +259,19 @@ async function prepared(question, index, arm) {
   mkdirSync(dir, { recursive: true });
   const workspace = `harness-${question.question_id}`;
   const snapshot = join(dir, "source.sqlite");
+  const clock = clockOf(question.question_date);
   const publication = await publishSourceSemanticSnapshot({ snapshotPath: snapshot, dataDirRoot: join(dir, "publish"),
     populations: [{ name: "longmemeval_s", dataDir: dirname(datasetPath),
       pinnedMetaRoot: pinnedMeta,
       questionWindow: { offset: index, limit: 1 }, model: "gemini-3.1-flash-lite",
       requestProfile: "gemini-3.1-minimal-v1", cacheRoots: [] }],
-    recordedAt: "2026-10-26T00:00:00.000Z", producerCommit: revision.split(":")[1], workspaceId: workspace, runId: workspace,
+    recordedAt: clock, producerCommit: revision.split(":")[1], workspaceId: workspace, runId: workspace,
     importEffects: { configDirectoryRoot: dir, sqliteWriteQueue: "disabled", embeddingStartupProbe: "omit", gardenCompute: "disabled" } });
   if (publication.admitted_count !== publication.census_count) throw new AlayaError("CONFLICT", `publication admitted ${publication.admitted_count}/${publication.census_count}`);
   rmSync(join(dir, "publish"), { recursive: true, force: true });
   // Statements enter the sealed snapshot before preparation, so SourceIndex captures them.
   const { publishStatementKeys } = await import("./recall-statement-keys.mjs");
-  const statements = await publishStatementKeys({ snapshot, workspace, question, publication });
+  const statements = await publishStatementKeys({ snapshot, workspace, question, publication, recordedAt: clock });
   writeFileSync(join(dir, "d1-statements.json"), JSON.stringify(statements, null, 2));
   const snapshotSha = statements.db_sha256 ?? publication.db_sha256;
   const caches = { query: join(dir, "empty-query-cache"), correspondence: join(dir, "empty-correspondence-cache") };
