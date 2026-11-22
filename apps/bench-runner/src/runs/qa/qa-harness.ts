@@ -31,6 +31,20 @@ import { buildQaAnswerContextReceipt, type QaContextExposure } from "./qa-answer
 const ANSWER_SYSTEM_DEFAULT =
   "Answer the user's question using ONLY the provided memory context. Be concise; if the answer is genuinely not in the context, say you don't know.";
 /**
+ * Universal question-only answer discipline (dataset-agnostic, independent of
+ * questionType / category / isAbstention / gold). Matches Track 2's core
+ * answering discipline so Track 1 and Track 2 can be compared under identical
+ * question-only instructions.
+ */
+export const ANSWER_SYSTEM_UNIVERSAL =
+  "Answer the user's question grounded strictly in the provided sources.\n" +
+  "Rules:\n" +
+  "1. Verify exact speaker, entity, and person attribution. If the provided evidence does not support the asked fact or person, clearly say you don't know or that it is not mentioned rather than guessing or substituting another person.\n" +
+  "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's recorded event time (its `recorded=` / `source_time.at` timestamp), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.\n" +
+  "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.";
+
+export type QaPromptMode = "legacy_typed" | "universal";
+/**
  * Preference answer口径: the gold is a personalization rubric, not a fact in the
  * context. The model must turn the user's stated history/preferences into a
  * concrete tailored recommendation instead of abstaining for lack of a literal
@@ -404,16 +418,20 @@ function buildStandardJudgeInstruction(questionType: string): string {
   return base + extra;
 }
 
-/** LongMemEval answer prompt: per-type system instruction plus dated memory context user prompt. */
+/** LongMemEval answer prompt: per-type system instruction (or universal question-only when `promptMode === "universal"`) plus dated memory context user prompt. */
 export function buildAnswerPrompt(input: Readonly<{
   questionType: string;
   isAbstention: boolean;
   questionDate: string;
   context: string;
   question: string;
+  promptMode?: QaPromptMode;
 }>): Readonly<{ system: string; user: string }> {
   return {
-    system: answerSystemFor(input.questionType, input.isAbstention),
+    system:
+      input.promptMode === "universal"
+        ? ANSWER_SYSTEM_UNIVERSAL
+        : answerSystemFor(input.questionType, input.isAbstention),
     // question date = "now"; temporal Qs anchor elapsed-day math against it.
     user: `Current date: ${input.questionDate}\n\nMemory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:`
   };

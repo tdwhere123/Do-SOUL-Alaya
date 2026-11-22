@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ANSWER_SYSTEM_UNIVERSAL,
   aggregateQaVerdicts,
+  buildAnswerPrompt,
   judgeIsCorrect,
   scoreQaQuestion,
   type QaQuestionVerdict
@@ -393,3 +395,28 @@ function qaChatResponse(content: string): Response {
     choices: [{ message: { content }, finish_reason: "stop" }]
   }), { headers: { "content-type": "application/json" } });
 }
+
+describe("buildAnswerPrompt universal mode", () => {
+  it("defaults to legacy_typed and produces byte-identical question-only prompts under universal across questionType/isAbstention", () => {
+    const base = {
+      questionDate: "2023/08/10",
+      context: "[Memory 1 | recorded=2023-05-08T13:56:00.000Z | rank=1]\nCaroline went yesterday.",
+      question: "When did Caroline go?"
+    };
+    const legacyTemp = buildAnswerPrompt({ ...base, questionType: "temporal-reasoning", isAbstention: false });
+    const legacyAbs = buildAnswerPrompt({ ...base, questionType: "temporal-reasoning", isAbstention: true });
+    expect(legacyTemp.system).not.toBe(legacyAbs.system);
+    expect(legacyTemp.system).not.toBe(ANSWER_SYSTEM_UNIVERSAL);
+
+    const variants = [
+      buildAnswerPrompt({ ...base, questionType: "temporal-reasoning", isAbstention: false, promptMode: "universal" }),
+      buildAnswerPrompt({ ...base, questionType: "single-session-preference", isAbstention: false, promptMode: "universal" }),
+      buildAnswerPrompt({ ...base, questionType: "multi-session", isAbstention: true, promptMode: "universal" }),
+      buildAnswerPrompt({ ...base, questionType: "knowledge-update", isAbstention: false, promptMode: "universal" })
+    ];
+    for (const v of variants) {
+      expect(v.system).toBe(ANSWER_SYSTEM_UNIVERSAL);
+      expect(v.user).toBe(variants[0]!.user);
+    }
+  });
+});

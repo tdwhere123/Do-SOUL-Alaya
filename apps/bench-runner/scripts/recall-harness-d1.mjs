@@ -355,7 +355,9 @@ for (const id of ids) {
       if (values["capture-first-page"]) {
         const first = query.pages[0]?.output;
         row.first_page = first == null ? null : { results: first.results.map(result => ({ target: result.target,
-          object_kind: result.object_kind, content_preview: result.content_preview, payload_available: result.payload_available })),
+          object_kind: result.object_kind, content_preview: result.content_preview, payload_available: result.payload_available,
+          ...(result.source_time === undefined ? {} : { source_time: result.source_time }),
+          ...(result.source_disclosure === undefined ? {} : { source_disclosure: result.source_disclosure }) })),
           member_index: first.member_index ?? [] };
       }
       if (captureRecallPool !== undefined) {

@@ -64,8 +64,23 @@ const SoulOpenPointerRequestShape = z
   })
   .readonly();
 
-// Normalize callers that redundantly echo source_target.root_id in object_id
-// while keeping distinct object_id + source_target requests strictly rejected.
+// Normalize callers that redundantly echo one of source_target's own identity fields
+// (root_id, content_digest, or non-null evidence_object_id) in object_id while keeping
+// distinct/ambiguous object_id + source_target requests and foreign workspace_id strictly rejected.
+function matchesRedundantSourceTargetId(objectId: string, target: Record<string, unknown>): boolean {
+  if (objectId.length === 0) return false;
+  if (Object.hasOwn(target, "root_id") && typeof target.root_id === "string" && objectId === target.root_id) return true;
+  if (Object.hasOwn(target, "content_digest") && typeof target.content_digest === "string" && objectId === target.content_digest) return true;
+  if (
+    Object.hasOwn(target, "evidence_object_id") &&
+    typeof target.evidence_object_id === "string" &&
+    objectId === target.evidence_object_id
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export const SoulOpenPointerRequestSchema = z.preprocess<
   unknown,
   typeof SoulOpenPointerRequestShape,
@@ -73,8 +88,8 @@ export const SoulOpenPointerRequestSchema = z.preprocess<
 >((raw: unknown) => {
   if (!isPlainOwnRecord(raw) || !Object.hasOwn(raw, "object_id") || !Object.hasOwn(raw, "source_target")) return raw;
   if (typeof raw.object_id !== "string" || !isPlainOwnRecord(raw.source_target)) return raw;
-  if (!Object.hasOwn(raw.source_target, "root_id") || raw.object_id !== raw.source_target.root_id) return raw;
-  const { object_id: _redundantRootId, ...normalized } = raw;
+  if (!matchesRedundantSourceTargetId(raw.object_id, raw.source_target)) return raw;
+  const { object_id: _redundantTargetId, ...normalized } = raw;
   return normalized;
 }, SoulOpenPointerRequestShape);
 

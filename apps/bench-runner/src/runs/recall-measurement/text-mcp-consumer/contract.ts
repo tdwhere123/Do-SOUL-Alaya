@@ -31,6 +31,14 @@ export const TEXT_MCP_ACTION_PROTOCOL = [
   "Pass tool arguments unchanged. Do not summarize, relabel, or clip MCP envelopes."
 ].join(" ");
 
+export const TEXT_MCP_ANSWER_DISCIPLINE = [
+  "Answer the user's question grounded strictly in the recalled sources.",
+  "1. Verify exact speaker, entity, and person attribution; if the recalled evidence does not support the asked fact or person, clearly say you don't know or that it is not mentioned rather than guessing or substituting another person.",
+  "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `source_time.at` (its recorded event time), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.",
+  "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.",
+  "4. Before giving up or answering from a truncated preview or incomplete clue, inspect `member_index` (`R06..R32`), open relevant lines or `adjacent_turns` via `soul.open_pointer`, or run a focused follow-up `soul.recall` for a missing bridge clue."
+].join("\n");
+
 /** Frozen-answer grants cover static windows. Adaptive MCP turns have no grant in this slice. */
 export const TEXT_MCP_WALL_MS_MEANING = "admission_and_model_wait_budget" as const;
 export const TEXT_MCP_MODEL_WORK_STATUSES = [

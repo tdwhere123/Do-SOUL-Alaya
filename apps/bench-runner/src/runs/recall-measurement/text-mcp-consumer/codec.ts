@@ -1,7 +1,7 @@
 import { canonicalJson } from "@do-soul/alaya-protocol";
 import { buildProviderChatRequestBody } from "@do-soul/alaya-engine-gateway";
 import {
-  TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_CONSUMER_CATALOG_SCOPED_RESTRICTION,
+  TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_ANSWER_DISCIPLINE, TEXT_MCP_CONSUMER_CATALOG_SCOPED_RESTRICTION,
   TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION, TEXT_MCP_PLAIN_QUERY_RESTRICTION, TEXT_MCP_SCRIPTED_MODEL, isAllowedTextMcpReadTool,
   type TextMcpCallerCapabilityProfile, type TextMcpDecodedAction,
   type TextMcpEncodedRequest, type TextMcpLiveSurface
@@ -57,6 +57,8 @@ export function encodeTextMcpRequest(input: Readonly<{
       : surface === input.surface
         ? TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION
         : TEXT_MCP_CONSUMER_CATALOG_SCOPED_RESTRICTION,
+    "ANSWER_DISCIPLINE:",
+    TEXT_MCP_ANSWER_DISCIPLINE,
     "TEXT_ACTION_PROTOCOL:",
     TEXT_MCP_ACTION_PROTOCOL
   ].join("\n");

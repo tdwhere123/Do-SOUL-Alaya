@@ -114,8 +114,8 @@ function firstPageQaInput(metadata: ReturnType<typeof questionInput>["metadata"]
     return { ...base, pageStatus: "unavailable", renderedContext: null, delivered: [], memberIndex: [], member_index: [], disclosureCodec: null };
   }
   const wire = SoulMemorySearchResponseWireSchema.parse(readBenchMcpToolOutput("soul.recall", page.public_call.response));
-  const delivered = output.results.map(({ target, content_preview, source_disclosure }, index) => {
-    const time = source_disclosure === undefined ? undefined : sourceDisclosure(source_disclosure).source_time;
+  const delivered = output.results.map(({ target, content_preview, source_disclosure, source_time }, index) => {
+    const time = source_time ?? (source_disclosure === undefined ? undefined : sourceDisclosure(source_disclosure).source_time);
     return { objectId: target.kind === "source_evidence" ? target.root_id : target.object_id,
       content: content_preview, sourceRank: index + 1, ...(time?.kind === "known" ? { eventDate: time.at } : {}) };
   });

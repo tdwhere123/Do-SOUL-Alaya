@@ -690,3 +690,55 @@ it("handles 24-level diamond DAG metadata in O(V+E) without exponential expansio
   expect(Object.is(matchedOut._meta.a, matchedOut._meta.b)).toBe(true);
   expect(matchedMs).toBeLessThan(50);
 });
+
+it("includes question-only grounding/date/navigation discipline and is byte-identical across hidden metadata", () => {
+  const baseSurface = {
+    instructions_status: "present" as const,
+    instructions: ALAYA_MCP_SERVER_INSTRUCTIONS,
+    version: { name: "do-soul-alaya", version: "test" },
+    capabilities: { tools: {} },
+    tools: soulToolDefs.map((t) => ({ name: t.name, description: t.description }))
+  };
+  const publicQuery = "When did Caroline go to the LGBTQ support group?";
+  const publicEvents = [{
+    kind: "host_setup",
+    generated_by: "host_controlled_setup",
+    tool: "soul.recall",
+    arguments: { query: publicQuery },
+    response_state: "received",
+    envelope: {
+      results: [{
+        content_preview: "Caroline: I went to a LGBTQ support group yesterday.",
+        source_time: { kind: "known", at: "2023-05-08T13:56:00.000Z" }
+      }]
+    }
+  }];
+
+  // Simulate distinct question rows carrying different hidden evaluation metadata.
+  const hiddenVariants = [
+    { question_type: "temporal-reasoning", category: 2, is_abstention: false, gold_answer: "7 May 2023" },
+    { question_type: "single-session-user", category: 5, is_abstention: true, gold_answer: "Not mentioned" },
+    { question_type: "knowledge-update", category: 1, is_abstention: false, gold_answer: "Yesterday" },
+    { question_type: "single-session-preference", category: 4, is_abstention: false, gold_answer: "Rubric" }
+  ] as const;
+
+  const encodedVariants = hiddenVariants.map((_hidden) =>
+    encodeTextMcpRequest({
+      surface: baseSurface,
+      query: publicQuery,
+      events: publicEvents,
+      caller_capability_profile: "plain_query",
+      question_date: "2023-10-22T09:55:00.000Z"
+    })
+  );
+
+  for (const encoded of encodedVariants) {
+    expect(encoded.systemPrompt).toBe(encodedVariants[0]!.systemPrompt);
+    expect(encoded.userPrompt).toBe(encodedVariants[0]!.userPrompt);
+    expect(encoded.systemPrompt).toContain("ANSWER_DISCIPLINE:");
+    expect(encoded.systemPrompt).toContain("source_time.at");
+    expect(encoded.systemPrompt).toContain("adjacent_turns");
+    expect(encoded.systemPrompt).toContain("member_index");
+    expect(encoded.systemPrompt).not.toMatch(/gold|question_type|EVALUATOR_ONLY/u);
+  }
+});

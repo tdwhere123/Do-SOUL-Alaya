@@ -232,6 +232,60 @@ describe("caller query_coordinates and open_pointer schemas", () => {
     expect(soulToolJsonSchemas["soul.open_pointer"].properties).toHaveProperty("source_target", deriveJsonSchema(SourceOpenTargetSchema));
   });
 
+  it("handles all 7 historical conv-26 invalid shapes plus evidence_object_id normalization and strict rejections", () => {
+    const baseTarget = {
+      root_kind: "source_record" as const,
+      root_id: "root-conv26-1",
+      source_version: "v1",
+      content_digest: DIGEST
+    };
+    const targetWithEvidence = { ...baseTarget, evidence_object_id: "ev-conv26-1" };
+
+    // 4x object_id === source_target.content_digest -> now normalize cleanly (including with optional fields)
+    const digestEchoShapes = [
+      { object_id: DIGEST, source_target: baseTarget },
+      { object_id: DIGEST, source_target: { ...baseTarget, kind: "source_evidence" } },
+      { object_id: DIGEST, source_target: baseTarget, start_offset: 512, byte_budget: 4096 },
+      { object_id: DIGEST, source_target: targetWithEvidence, adjacent_turns: 1 }
+    ];
+    expect(digestEchoShapes).toHaveLength(4);
+    for (const shape of digestEchoShapes) {
+      const parsed = SoulOpenPointerRequestSchema.parse(shape);
+      expect(parsed).not.toHaveProperty("object_id");
+      expect(parsed.source_target).toMatchObject(baseTarget);
+    }
+
+    // evidence_object_id echo also normalizes when non-null string; null evidence_object_id never strips "null"
+    expect(
+      SoulOpenPointerRequestSchema.parse({ object_id: "ev-conv26-1", source_target: targetWithEvidence })
+    ).toEqual({ source_target: targetWithEvidence });
+    expect(
+      SoulOpenPointerRequestSchema.safeParse({
+        object_id: "null",
+        source_target: { ...baseTarget, evidence_object_id: null }
+      }).success
+    ).toBe(false);
+
+    // 1x distinct mismatched object_id -> strictly rejected
+    expect(
+      SoulOpenPointerRequestSchema.safeParse({ object_id: "unrelated-other-id", source_target: baseTarget }).success
+    ).toBe(false);
+
+    // 1x workspace_id inside source_target -> strictly rejected with unrecognized_keys
+    const foreignWorkspace = SoulOpenPointerRequestSchema.safeParse({
+      source_target: { ...baseTarget, workspace_id: "ws-foreign" }
+    });
+    expect(foreignWorkspace.success).toBe(false);
+    expect(foreignWorkspace.error?.issues.some((issue) => issue.code === "unrecognized_keys")).toBe(true);
+
+    // 1x {object_id, start_offset: 0} without source_target -> strictly rejected
+    const offsetWithoutTarget = SoulOpenPointerRequestSchema.safeParse({
+      object_id: "mem-conv26-1",
+      start_offset: 0
+    });
+    expect(offsetWithoutTarget.success).toBe(false);
+  });
+
   it("forbids minted object_id on source_evidence open_pointer responses", () => {
     const validDisclosure = [
       1,

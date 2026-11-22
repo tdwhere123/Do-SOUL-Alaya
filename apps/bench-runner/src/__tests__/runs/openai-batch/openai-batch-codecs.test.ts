@@ -21,6 +21,7 @@ import {
 import {
   executeSingleRoundQaBatch,
   formatSingleRoundRecallContext,
+  parseSingleRoundDeliveryJsonl,
   prepareSingleRoundQaBatchWorkset,
   type SingleRoundDeliveryRow
 } from "../../../runs/openai-batch/codecs/single-round-qa.js";
@@ -29,7 +30,7 @@ import {
   prepareOfficialJudgeBatchWorkset,
   type JudgeInputRow
 } from "../../../runs/openai-batch/codecs/official-judge.js";
-import { buildJudgePrompt, scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
+import { ANSWER_SYSTEM_UNIVERSAL, buildJudgePrompt, scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
 
 const SECRET_KEY = "sk-codecs-loopback-test";
 
@@ -511,5 +512,169 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
       if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = prevKey;
     }
+  });
+
+  it("restores known recorded= dates across LME and LoCoMo single-round row shapes while leaving unknown dates omitted", () => {
+    const knownDisclosure = [
+      1,
+      "original_body",
+      "checked_record",
+      null,
+      "2023-08-10T00:00:00.000Z",
+      { kind: "known", at: "2023-04-02T11:00:00.000Z" },
+      { kind: "open", from: "2023-04-02T11:00:00.000Z" },
+      "within_interval",
+      { kind: "source_only", qualification: "not_current_proof" }
+    ] as const;
+    const unknownDisclosureDelta = {
+      v: 2 as const,
+      "5": { kind: "unknown" as const, reason: "not_recorded" as const },
+      "6": { kind: "unknown" as const, reason: "not_recorded" as const },
+      "7": "unknown" as const
+    };
+    const inheritedKnownDelta = { v: 2 as const };
+
+    const jsonl = [
+      // LME page1 shape with source_time known/unknown, source_disclosure v1 + v2 delta, recorded_at, and undisclosed
+      JSON.stringify({
+        question_id: "lme_dates_1",
+        question_type: "temporal-reasoning",
+        is_abstention: false,
+        question: "How many weeks ago?",
+        question_date: "2023/08/10 (Thu) 10:00",
+        gold_answer: "18 weeks",
+        page1: [
+          {
+            objectId: "root-st-known",
+            content: "known via source_time",
+            source_time: { kind: "known", at: "2023-03-15T09:30:00.000Z" },
+            sourceRank: 1
+          },
+          {
+            objectId: "root-sd-known",
+            content: "known via source_disclosure",
+            source_disclosure: knownDisclosure,
+            sourceRank: 2
+          },
+          {
+            objectId: "root-sd-delta-known",
+            content: "known via delta inheriting anchor source_time",
+            source_disclosure: inheritedKnownDelta,
+            sourceRank: 3
+          },
+          {
+            objectId: "root-sd-delta-unknown",
+            content: "unknown via delta source_time",
+            source_disclosure: unknownDisclosureDelta,
+            recorded_at: "2023-08-10T00:00:00.000Z",
+            sourceRank: 4
+          },
+          {
+            objectId: "root-st-unknown",
+            content: "unknown via source_time",
+            source_time: { kind: "unknown", reason: "not_recorded" },
+            recorded_at: "2023-08-10T00:00:00.000Z",
+            sourceRank: 5
+          },
+          {
+            objectId: "root-recorded-at",
+            content: "known via recorded_at",
+            recorded_at: "2023-05-01T08:00:00.000Z",
+            sourceRank: 6
+          },
+          {
+            objectId: "root-undisclosed",
+            content: "genuinely undisclosed",
+            sourceRank: 7
+          }
+        ]
+      }),
+      // LME raw first_page.results shape (as captured by recall-harness-d1)
+      JSON.stringify({
+        question_id: "lme_first_page_1",
+        question_type: "temporal-reasoning",
+        is_abstention: false,
+        question: "When did I go?",
+        question_date: "2023/08/10",
+        gold_answer: "March 15",
+        first_page: {
+          results: [
+            {
+              target: { kind: "source_evidence", root_id: "fp-root-1" },
+              object_kind: "source_evidence",
+              content_preview: "first_page known date",
+              source_time: { kind: "known", at: "2023-03-15T00:00:00.000Z" },
+              source_disclosure: knownDisclosure
+            },
+            {
+              target: { kind: "source_evidence", root_id: "fp-root-2" },
+              object_kind: "source_evidence",
+              content_preview: "first_page unknown date",
+              source_time: { kind: "unknown", reason: "unbound" }
+            }
+          ]
+        }
+      }),
+      // LoCoMo delivered shape with eventDate already populated + undated memory
+      JSON.stringify({
+        question_id: "conv-26:1",
+        question_type: "temporal-reasoning",
+        is_abstention: false,
+        question: "When did Caroline go?",
+        question_date: "2023-10-22T09:55:00.000Z",
+        gold_answer: "7 May 2023",
+        cohort: "locomo",
+        category: 2,
+        delivered: [
+          {
+            objectId: "locomo-1",
+            content: "Caroline: I went yesterday.",
+            eventDate: "2023-05-08T13:56:00.000Z",
+            sourceRank: 1
+          },
+          {
+            objectId: "locomo-2",
+            content: "Undated snippet.",
+            sourceRank: 2
+          }
+        ]
+      })
+    ].join("\n");
+
+    const rows = parseSingleRoundDeliveryJsonl(jsonl);
+    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, promptMode: "universal" });
+    expect(workset.plan.lines).toHaveLength(3);
+
+    const lmeUser = workset.plan.lines[0]!.body.messages[1]!.content;
+    expect(lmeUser).toContain("[Memory 1 | recorded=2023-03-15T09:30:00.000Z | rank=1]");
+    expect(lmeUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z | rank=2]");
+    expect(lmeUser).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z | rank=3]");
+    expect(lmeUser).toContain("[Memory 4 | rank=4]\nunknown via delta source_time");
+    expect(lmeUser).toContain("[Memory 5 | rank=5]\nunknown via source_time");
+    expect(lmeUser).toContain("[Memory 6 | recorded=2023-05-01T08:00:00.000Z | rank=6]");
+    expect(lmeUser).toContain("[Memory 7 | rank=7]\ngenuinely undisclosed");
+    // Must never substitute question_date for unknown/undisclosed memories
+    expect(lmeUser).not.toContain("recorded=2023/08/10");
+    expect(lmeUser).not.toContain("recorded=2023-08-10");
+
+    const fpUser = workset.plan.lines[1]!.body.messages[1]!.content;
+    expect(fpUser).toContain("[Memory 1 | recorded=2023-03-15T00:00:00.000Z | rank=1]");
+    expect(fpUser).toContain("[Memory 2 | rank=2]\nfirst_page unknown date");
+
+    const locomoUser = workset.plan.lines[2]!.body.messages[1]!.content;
+    expect(locomoUser).toContain("[Memory 1 | recorded=2023-05-08T13:56:00.000Z | rank=1]");
+    expect(locomoUser).toContain("[Memory 2 | rank=2]\nUndated snippet.");
+
+    // Universal promptMode produces identical question-only systemPrompt regardless of questionType/isAbstention
+    for (const line of workset.plan.lines) {
+      expect(line.body.messages[0]!.content).toBe(ANSWER_SYSTEM_UNIVERSAL);
+    }
+    const universalAbstention = prepareSingleRoundQaBatchWorkset({
+      rows: [{ ...rows[0]!, question_type: "single-session-preference", is_abstention: true }],
+      limits: LIMITS_MINI,
+      promptMode: "universal"
+    });
+    expect(universalAbstention.plan.lines[0]!.body.messages[0]!.content).toBe(ANSWER_SYSTEM_UNIVERSAL);
+    expect(universalAbstention.plan.lines[0]!.body.messages[1]!.content).toBe(lmeUser);
   });
 });

@@ -1,9 +1,16 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { AlayaError } from "@do-soul/alaya-protocol";
+import {
+  AlayaError,
+  SOURCE_DISCLOSURE_CODEC_VERSION,
+  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION,
+  SourceDisclosureSchema,
+  sourceDisclosure,
+  type SourceDisclosure
+} from "@do-soul/alaya-protocol";
 import { buildQaAnswerContextReceipt } from "../../qa/qa-answer-context.js";
-import { buildAnswerPrompt, type QaDeliveredCandidate } from "../../qa/qa-harness.js";
+import { buildAnswerPrompt, type QaDeliveredCandidate, type QaPromptMode } from "../../qa/qa-harness.js";
 import type {
   OpenAiBatchHttp,
   OpenAiBatchLimits,
@@ -27,6 +34,27 @@ const MemberIndexItemSchema = z
   })
   .passthrough();
 
+const SourceTimeEntrySchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("known"), at: z.string() }).strict(),
+  z.object({ kind: z.literal("unknown"), reason: z.string() }).strict()
+]);
+
+const SourceDisclosureDeltaSlotSchema = z
+  .object({
+    v: z.literal(SOURCE_DISCLOSURE_DELTA_CODEC_VERSION),
+    "1": z.unknown().optional(),
+    "2": z.unknown().optional(),
+    "3": z.unknown().optional(),
+    "4": z.unknown().optional(),
+    "5": z.unknown().optional(),
+    "6": z.unknown().optional(),
+    "7": z.unknown().optional(),
+    "8": z.unknown().optional()
+  })
+  .strict();
+
+const SourceDisclosureSlotSchema = z.union([SourceDisclosureSchema, SourceDisclosureDeltaSlotSchema]);
+
 const DeliveredCandidateSchema = z
   .object({
     objectId: z.string(),
@@ -34,7 +62,24 @@ const DeliveredCandidateSchema = z
     content: z.string(),
     eventDate: z.string().optional(),
     sessionId: z.string().nullable().optional(),
-    sourceRank: z.number().int().positive().optional()
+    sourceRank: z.number().int().positive().optional(),
+    source_time: SourceTimeEntrySchema.optional(),
+    source_disclosure: SourceDisclosureSlotSchema.optional(),
+    recorded_at: z.string().nullable().optional()
+  })
+  .passthrough();
+
+const FirstPageResultSchema = z
+  .object({
+    target: z.union([
+      z.object({ kind: z.literal("source_evidence"), root_id: z.string().min(1) }).passthrough(),
+      z.object({ kind: z.string().min(1), object_id: z.string().min(1) }).passthrough()
+    ]),
+    object_kind: z.string().optional(),
+    content_preview: z.string(),
+    source_time: SourceTimeEntrySchema.optional(),
+    source_disclosure: SourceDisclosureSlotSchema.optional(),
+    recorded_at: z.string().nullable().optional()
   })
   .passthrough();
 
@@ -48,6 +93,14 @@ export const SingleRoundDeliveryRowSchema = z
     gold_answer: z.string().default(""),
     delivered: z.array(DeliveredCandidateSchema).optional(),
     page1: z.array(DeliveredCandidateSchema).optional(),
+    first_page: z
+      .object({
+        results: z.array(FirstPageResultSchema),
+        member_index: z.array(MemberIndexItemSchema).optional()
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
     member_index: z.array(MemberIndexItemSchema).optional(),
     cohort: z.string().optional(),
     category: z.union([z.number().int(), z.string()]).optional()
@@ -87,12 +140,128 @@ export interface PreparedSingleRoundQaWorkset {
   >;
 }
 
+type SingleRoundCandidateInput = z.infer<typeof DeliveredCandidateSchema>;
+type FirstPageResultInput = z.infer<typeof FirstPageResultSchema>;
+
+function mapFirstPageResultsToCandidates(
+  results: readonly FirstPageResultInput[] | undefined
+): SingleRoundCandidateInput[] {
+  if (results === undefined) return [];
+  return results.map((result, index) => {
+    const objectId = result.target.kind === "source_evidence"
+      ? String((result.target as { readonly root_id: string }).root_id)
+      : String((result.target as { readonly object_id: string }).object_id);
+    const objectKind =
+      result.object_kind === "memory_entry" ||
+      result.object_kind === "synthesis_capsule" ||
+      result.object_kind === "evidence_capsule"
+        ? result.object_kind
+        : undefined;
+    return {
+      objectId,
+      ...(objectKind === undefined ? {} : { objectKind }),
+      content: result.content_preview,
+      sourceRank: index + 1,
+      ...(result.source_time === undefined ? {} : { source_time: result.source_time }),
+      ...(result.source_disclosure === undefined ? {} : { source_disclosure: result.source_disclosure }),
+      ...(result.recorded_at === undefined ? {} : { recorded_at: result.recorded_at })
+    };
+  });
+}
+
+function decodeDisclosureSlot(
+  rawSlot: unknown,
+  anchor: SourceDisclosure | undefined
+): SourceDisclosure | undefined {
+  if (Array.isArray(rawSlot)) {
+    const parsed = SourceDisclosureSchema.safeParse(rawSlot);
+    return parsed.success ? parsed.data : undefined;
+  }
+  const deltaParsed = SourceDisclosureDeltaSlotSchema.safeParse(rawSlot);
+  if (!deltaParsed.success || anchor === undefined) return undefined;
+  const delta = deltaParsed.data;
+  const tuple = [
+    SOURCE_DISCLOSURE_CODEC_VERSION,
+    Object.hasOwn(delta, "1") && delta["1"] !== undefined ? delta["1"] : anchor[1],
+    Object.hasOwn(delta, "2") && delta["2"] !== undefined ? delta["2"] : anchor[2],
+    Object.hasOwn(delta, "3") && delta["3"] !== undefined ? delta["3"] : anchor[3],
+    Object.hasOwn(delta, "4") && delta["4"] !== undefined ? delta["4"] : anchor[4],
+    Object.hasOwn(delta, "5") && delta["5"] !== undefined ? delta["5"] : anchor[5],
+    Object.hasOwn(delta, "6") && delta["6"] !== undefined ? delta["6"] : anchor[6],
+    Object.hasOwn(delta, "7") && delta["7"] !== undefined ? delta["7"] : anchor[7],
+    Object.hasOwn(delta, "8") && delta["8"] !== undefined ? delta["8"] : anchor[8]
+  ];
+  const parsed = SourceDisclosureSchema.safeParse(tuple);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function resolveCandidateEventDate(
+  candidate: QaDeliveredCandidate & Partial<SingleRoundCandidateInput>,
+  anchor: SourceDisclosure | undefined
+): { readonly eventDate: string | undefined; readonly nextAnchor: SourceDisclosure | undefined } {
+  let nextAnchor = anchor;
+  if (typeof candidate.eventDate === "string" && candidate.eventDate.trim().length > 0) {
+    return { eventDate: candidate.eventDate, nextAnchor };
+  }
+  if (candidate.source_time !== undefined) {
+    const parsedTime = SourceTimeEntrySchema.safeParse(candidate.source_time);
+    if (parsedTime.success) {
+      return {
+        eventDate: parsedTime.data.kind === "known" && parsedTime.data.at.trim().length > 0
+          ? parsedTime.data.at
+          : undefined,
+        nextAnchor
+      };
+    }
+  }
+  if (candidate.source_disclosure !== undefined) {
+    const decoded = decodeDisclosureSlot(candidate.source_disclosure, nextAnchor);
+    if (decoded !== undefined) {
+      nextAnchor ??= decoded;
+      const disclosedTime = sourceDisclosure(decoded).source_time;
+      return {
+        eventDate: disclosedTime?.kind === "known" && disclosedTime.at.trim().length > 0
+          ? disclosedTime.at
+          : undefined,
+        nextAnchor
+      };
+    }
+  }
+  if (typeof candidate.recorded_at === "string" && candidate.recorded_at.trim().length > 0) {
+    return { eventDate: candidate.recorded_at, nextAnchor };
+  }
+  return { eventDate: undefined, nextAnchor };
+}
+
+/**
+ * Resolve every known source timestamp (`eventDate`, `source_time`, `source_disclosure`,
+ * or `recorded_at`) onto `QaDeliveredCandidate.eventDate`, leaving unknown/undisclosed times omitted.
+ */
+export function normalizeSingleRoundDeliveredCandidates(
+  delivered: readonly (QaDeliveredCandidate & Partial<SingleRoundCandidateInput>)[]
+): QaDeliveredCandidate[] {
+  let anchor: SourceDisclosure | undefined;
+  return delivered.map((candidate) => {
+    const { eventDate, nextAnchor } = resolveCandidateEventDate(candidate, anchor);
+    anchor = nextAnchor;
+    return {
+      objectId: candidate.objectId,
+      ...(candidate.objectKind === undefined ? {} : { objectKind: candidate.objectKind }),
+      content: candidate.content,
+      ...(candidate.sessionId === undefined ? {} : { sessionId: candidate.sessionId }),
+      ...(candidate.sourceRank === undefined ? {} : { sourceRank: candidate.sourceRank }),
+      ...(eventDate === undefined ? {} : { eventDate })
+    };
+  });
+}
+
 /** Format `page1` slots + optional `member_index` lines into the single-round QA memory context. */
 export function formatSingleRoundRecallContext(
-  delivered: readonly QaDeliveredCandidate[],
+  delivered: readonly (QaDeliveredCandidate & Partial<SingleRoundCandidateInput>)[],
   memberIndex?: readonly z.infer<typeof MemberIndexItemSchema>[]
 ): { readonly context: string; readonly contextChars: number; readonly clipped: boolean } {
-  const base = buildQaAnswerContextReceipt(delivered);
+  const normalized = normalizeSingleRoundDeliveredCandidates(delivered);
+  const base = buildQaAnswerContextReceipt(normalized);
   if (memberIndex === undefined || memberIndex.length === 0) {
     return { context: base.context, contextChars: base.context.length, clipped: base.clipped };
   }
@@ -126,6 +295,7 @@ export function prepareSingleRoundQaBatchWorkset(input: {
   readonly window?: string;
   readonly offset?: number;
   readonly requestLimit?: number;
+  readonly promptMode?: QaPromptMode;
 }): PreparedSingleRoundQaWorkset {
   const model = input.model ?? "gpt-4o-mini";
   const start = input.offset ?? 0;
@@ -137,14 +307,16 @@ export function prepareSingleRoundQaBatchWorkset(input: {
   const lines: OpenAiBatchLine[] = [];
 
   for (const row of sliced) {
-    const delivered = row.delivered ?? row.page1 ?? [];
-    const formatted = formatSingleRoundRecallContext(delivered, row.member_index);
+    const delivered = row.delivered ?? row.page1 ?? mapFirstPageResultsToCandidates(row.first_page?.results);
+    const memberIndex = row.member_index ?? row.first_page?.member_index;
+    const formatted = formatSingleRoundRecallContext(delivered, memberIndex);
     const prompt = buildAnswerPrompt({
       questionType: row.question_type,
       isAbstention: row.is_abstention,
       questionDate: row.question_date,
       context: formatted.context,
-      question: row.question
+      question: row.question,
+      ...(input.promptMode === undefined ? {} : { promptMode: input.promptMode })
     });
     const customId = `qa_${openAiBatchDigest(`${row.cohort ?? ""}:${row.question_id}`).slice(0, 48)}`;
     if (rowsByCustomId.has(customId)) {
@@ -177,6 +349,7 @@ export function prepareSingleRoundQaBatchWorkset(input: {
       workload: "single-round-qa",
       window: input.window ?? "default",
       model,
+      ...(input.promptMode === undefined ? {} : { promptMode: input.promptMode }),
       limits: input.limits,
       requests: lines.map((l) => [l.customId, l.requestSha256])
     })
