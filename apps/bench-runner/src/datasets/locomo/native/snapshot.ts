@@ -19,8 +19,10 @@ import { publishLocomoStatements, type LocomoStatementOverlay } from "./statemen
 const WINDOW_BYTES = 504;
 const SCHEMA_VERSION = 52;
 const PRODUCER = "locomo10-structured-source";
+const LOCOMO_SNAPSHOT_MANIFEST_V1 = "locomo10-native-snapshots-v1" as const;
+const LOCOMO_SNAPSHOT_MANIFEST_V2 = "locomo10-native-snapshots-v2" as const;
 const SnapshotManifest = z.object({
-  contract: z.literal("locomo10-native-snapshots-v1"),
+  contract: z.enum([LOCOMO_SNAPSHOT_MANIFEST_V1, LOCOMO_SNAPSHOT_MANIFEST_V2]),
   dataset_sha256: z.string().regex(/^[a-f0-9]{64}$/u), schema_version: z.literal(SCHEMA_VERSION),
   conversations: z.array(z.object({ sample_id: z.string(), config: SemanticChainConfigSchema,
     host_rounds: z.number().int().positive(),
@@ -29,6 +31,7 @@ const SnapshotManifest = z.object({
       incomplete: z.number(), statements: z.number() }).strict(),
     relation_vectors: z.number().int().nonnegative() }).strict()).min(1)
 }).strict();
+type LocomoSnapshotContract = z.infer<typeof SnapshotManifest>["contract"];
 
 export function readLocomoSnapshotManifest(path: string, dataset: NativeLocomoDataset) {
   const manifest = SnapshotManifest.parse(readChainArtifact(path));
@@ -48,7 +51,7 @@ export function readLocomoSnapshotManifest(path: string, dataset: NativeLocomoDa
   return manifest;
 }
 
-export function readLocomoRoots(path: string, conversation: NativeLocomoConversation) {
+export function readLocomoRoots(path: string, conversation: NativeLocomoConversation, contract: LocomoSnapshotContract) {
   const database = openReadOnlyDatabase(path);
   try {
     const { workspaceId } = conversation;
@@ -56,7 +59,7 @@ export function readLocomoRoots(path: string, conversation: NativeLocomoConversa
     const count = database.connection.prepare("SELECT COUNT(*) AS n FROM source_records").get() as { n: number };
     const sources = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
     const roots = new Map(conversation.sessions.flatMap(session => session.roots.map(expected =>
-      [expected.occurrences[0]!.occurrence_id, readPinnedRound(sources, conversation, expected)] as const)));
+      [expected.occurrences[0]!.occurrence_id, readPinnedRound(sources, conversation, expected, contract)] as const)));
     if (version.version !== SCHEMA_VERSION || count.n !== roots.size) {
       throw new AlayaError("CONFLICT", "LoCoMo snapshot schema or isolated host round count changed");
     }
@@ -69,7 +72,7 @@ export function readLocomoRoots(path: string, conversation: NativeLocomoConversa
 }
 
 function readPinnedRound(sources: SqliteFieldSourceRecordRepo, conversation: NativeLocomoConversation,
-  expected: HostSessionRoundSource): StatementSessionRoot {
+  expected: HostSessionRoundSource, contract: LocomoSnapshotContract): StatementSessionRoot {
   const workspaceId = conversation.workspaceId;
   const row = sources.findCurrent(workspaceId, expected.source_id);
   const conflict = () => new AlayaError("CONFLICT", `LoCoMo host round differs from pinned source: ${expected.source_id}`);
@@ -79,8 +82,11 @@ function readPinnedRound(sources: SqliteFieldSourceRecordRepo, conversation: Nat
     sourceVersion: row.source_version, contentDigest: row.content_digest, authorizedScopes: ["project"],
     nativeByteLimit: 512 * 1024, memoryLimit: 2 * 1024 * 1024, workLimit: 2 * 1024 * 1024 });
   const occurrences = fromHost.inventory?.occurrences;
+  const expectedOccurrences = contract === LOCOMO_SNAPSHOT_MANIFEST_V1
+    ? expected.occurrences.map(({ semantic_dependencies: _, ...legacy }) => legacy)
+    : expected.occurrences;
   if (fromHost.status !== "captured" || occurrences === undefined ||
-      canonicalJson(occurrences) !== canonicalJson(expected.occurrences)) throw conflict();
+      canonicalJson(occurrences) !== canonicalJson(expectedOccurrences)) throw conflict();
   return { workspace_id: workspaceId, root_id: row.record_id, source_id: row.source_id, source_version: row.source_version,
     content_digest: row.content_digest, content: row.source_body, recorded_at: row.recorded_at, occurrences };
 }
@@ -101,7 +107,7 @@ export async function prepareLocomoSnapshots(dataset: NativeLocomoDataset, optio
   for (const conversation of dataset.conversations) {
     conversations.push(await prepareConversation(conversation, dataset.sha256, revision, { ...options, out, modelCache }));
   }
-  const manifest = SnapshotManifest.parse({ contract: "locomo10-native-snapshots-v1",
+  const manifest = SnapshotManifest.parse({ contract: LOCOMO_SNAPSHOT_MANIFEST_V2,
     dataset_sha256: dataset.sha256, schema_version: SCHEMA_VERSION, conversations });
   writeChainArtifact(join(out, "manifest.json"), manifest);
   return manifest;
@@ -126,7 +132,7 @@ async function prepareConversation(conversation: NativeLocomoConversation, sha25
         embeddingStartupProbe: "omit", gardenCompute: "disabled" },
       afterCapture: async (daemon, failures) => {
         if (failures.size > 0) throw new AlayaError("UNAVAILABLE", `LoCoMo host capture failed: ${[...failures.values()][0]}`);
-        const { roots } = readLocomoRoots(join(daemon.dataDir, "alaya.db"), conversation);
+        const { roots } = readLocomoRoots(join(daemon.dataDir, "alaya.db"), conversation, LOCOMO_SNAPSHOT_MANIFEST_V2);
         statements = await publishLocomoStatements({ conversation, daemon, overlay: options.overlay, roots });
       }
     }));
@@ -139,7 +145,7 @@ async function prepareConversation(conversation: NativeLocomoConversation, sha25
     if (prepared.config === null) throw new AlayaError("UNAVAILABLE", `LoCoMo SourceIndex preparation: ${prepared.report.reason}`);
     const profile = prepared.config.source_index?.index.configuration.profile;
     if (profile?.window_bytes !== WINDOW_BYTES) throw new AlayaError("CONFLICT", "LoCoMo profile requires 504-byte raw windows");
-    const { roots, relationVectors } = readLocomoRoots(prepared.config.snapshot_path, conversation);
+    const { roots, relationVectors } = readLocomoRoots(prepared.config.snapshot_path, conversation, LOCOMO_SNAPSHOT_MANIFEST_V2);
     chmodSync(prepared.config.snapshot_path, 0o444);
     return { sample_id: sample.sample_id, config: prepared.config, host_rounds: roots.size,
       statements, relation_vectors: relationVectors };

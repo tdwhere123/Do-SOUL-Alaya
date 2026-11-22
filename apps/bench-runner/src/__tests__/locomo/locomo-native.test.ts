@@ -3,19 +3,25 @@ const boundary = await vi.hoisted(async () => {
   const { installProviderFreeBoundary } = await import("../../../../../scripts/test-support/provider-free/provider-free-boundary.js");
   return installProviderFreeBoundary({ ownedTemporaryFixtures: true });
 });
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LocalOnnxEmbeddingClient, fieldContractSha256 } from "@do-soul/alaya-core";
-import { SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, sourceIndexProfileId } from "@do-soul/alaya-protocol";
+import { AlayaError, SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, sourceIndexProfileId } from "@do-soul/alaya-protocol";
 import { openReadOnlyDatabase } from "@do-soul/alaya-storage";
+import type { HostSessionIssuer } from "../../../../core-daemon/src/garden/host-session/host-session-capture.js";
+import { runBenchDaemonOperation } from "../../harness/daemon-task.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
+import { readCurrentExtractionAuthorityRevision } from "../../runs/extraction/authority/inspection.js";
 import { hashRegularFileNoFollow, sha256Buffer } from "../../runs/snapshot/bound-file.js";
-import { withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
+import { captureHostSessionSnapshot } from "../../runs/snapshot/source-records/host-session-publication.js";
+import { SemanticChainConfigSchema, withSemanticChainDaemon, writeChainArtifact } from "../../runs/recall-measurement/contract.js";
+import { prepareSemanticChainSourceIndex } from "../../runs/recall-measurement/source-index-binding.js";
 import { buildOrdinaryRecallRequest } from "../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
+import { SEMANTIC_PROPOSAL_WORKSET_CONTRACT } from "../../runs/semantic-cache/workset.js";
 import { evaluateLocomoSnapshots } from "../../datasets/locomo/native/evaluate.js";
 import { loadNativeLocomo, locomoStatementWorkset, parseLocomoSessionDateTime } from "../../datasets/locomo/native/host-session-import.js";
-import { prepareLocomoSnapshots, readLocomoRoots } from "../../datasets/locomo/native/snapshot.js";
+import { prepareLocomoSnapshots, readLocomoRoots, readLocomoSnapshotManifest } from "../../datasets/locomo/native/snapshot.js";
 import { loadLocomoStatementOverlay } from "../../datasets/locomo/native/statement-overlay.js";
 import { configuration } from "../../../../../packages/storage/src/__tests__/repos/source-index/source-index-fixture.js";
 
@@ -110,12 +116,16 @@ it("seals host round roots, publishes relation vectors and emits QA inputs from 
   const snapshotRoot = join(root, "snapshots");
   const manifest = await prepareLocomoSnapshots(dataset, { out: snapshotRoot, modelCache: join(root, "model"),
     model: "fixture-local-model", overlay });
+  expect(manifest.contract).toBe("locomo10-native-snapshots-v2");
+  expect(readLocomoSnapshotManifest(join(snapshotRoot, "manifest.json"), dataset).contract).toBe("locomo10-native-snapshots-v2");
   const snapshot = manifest.conversations[0]!;
   expect(snapshot).toMatchObject({ host_rounds: 22, relation_vectors: 1,
     statements: { status: "mapped", matched: 1, incomplete: 0, statements: 1 } });
   expect(snapshot.config.source_index?.index.configuration.profile).toMatchObject({ windowing: "utf8-byte-windows.v1", window_bytes: 504 });
   expect(statSync(snapshot.config.snapshot_path).mode & 0o222).toBe(0);
-  assertSnapshotRoots(snapshot.config.snapshot_path, dataset, request);
+  assertSnapshotRoots(snapshot.config.snapshot_path, dataset, request, manifest.contract);
+  expect(() => readLocomoRoots(snapshot.config.snapshot_path, dataset.conversations[0]!, "locomo10-native-snapshots-v1"))
+    .toThrow(AlayaError);
 
   const out = join(root, "evaluation");
   const summary = await evaluateLocomoSnapshots(dataset, { manifestPath: join(snapshotRoot, "manifest.json"), out, reader: "end_continuation" });
@@ -158,8 +168,9 @@ it("seals host round roots, publishes relation vectors and emits QA inputs from 
 }, 60_000);
 
 function assertSnapshotRoots(path: string, dataset: Awaited<ReturnType<typeof loadNativeLocomo>>,
-  request: ReturnType<typeof locomoStatementWorkset>[number]["requests"][number]["source"]) {
-  const { roots } = readLocomoRoots(path, dataset.conversations[0]!);
+  request: ReturnType<typeof locomoStatementWorkset>[number]["requests"][number]["source"],
+  contract: ReturnType<typeof readLocomoSnapshotManifest>["contract"]) {
+  const { roots } = readLocomoRoots(path, dataset.conversations[0]!, contract);
   expect(roots.size).toBe(22);
   const photo = roots.get("D8:6")!, reserve = roots.get("D9:17")!;
   expect(photo.source_version).toBe("host-session-v1");
@@ -178,6 +189,116 @@ function assertSnapshotRoots(path: string, dataset: Awaited<ReturnType<typeof lo
     expect(database.connection.prepare("SELECT COUNT(*) AS n FROM source_statement_artifacts").get()).toEqual({ n: 1 });
   } finally { database.close({ optimize: false }); }
 }
+
+it("verifies sealed locomo10-native-snapshots-v1 snapshots without semantic_dependencies and rejects mismatched v1/v2 labels", async () => {
+  const { root, datasetOptions } = seedFixture();
+  const dataset = await loadNativeLocomo(datasetOptions);
+  const conversation = dataset.conversations[0]!;
+  const v1Root = join(root, "v1-snapshot");
+  const folder = join(v1Root, conversation.sample.sample_id);
+  const staging = join(folder, "capture");
+  const raw = join(staging, "host-sources.sqlite");
+  mkdirSync(join(staging, "config"), { recursive: true });
+  const issuer: HostSessionIssuer = {
+    producer: "locomo10-structured-source",
+    binding: request => ({
+      namespace: `locomo10:${dataset.sha256}`,
+      workspace_id: request.workspace_id,
+      producer: "locomo10-structured-source",
+      basis: "pinned_dataset"
+    })
+  };
+  await runBenchDaemonOperation(() => captureHostSessionSnapshot({
+    dataDirRoot: join(staging, "runtime"),
+    snapshotPath: raw,
+    recordedAt: conversation.questionDate,
+    workspaceId: conversation.workspaceId,
+    runId: conversation.workspaceId,
+    captures: conversation.sessions.map(session => ({
+      issuer,
+      requests: session.captures.map(request => ({
+        ...request,
+        messages: request.messages.map(({ semantic_dependencies: _, ...legacy }) => legacy)
+      }))
+    })),
+    importEffects: {
+      configDirectoryRoot: join(staging, "config"),
+      sqliteWriteQueue: "disabled",
+      embeddingStartupProbe: "omit",
+      gardenCompute: "disabled"
+    }
+  }));
+  bindHashEmbeddings();
+  const config = SemanticChainConfigSchema.parse({
+    snapshot_path: raw,
+    snapshot_sha256: hashRegularFileNoFollow(raw),
+    implementation_revision: readCurrentExtractionAuthorityRevision(),
+    interpretation_clock: conversation.questionDate,
+    workspace_id: conversation.workspaceId,
+    run_id: conversation.workspaceId,
+    query_workset: {
+      contract: SEMANTIC_PROPOSAL_WORKSET_CONTRACT,
+      kind: "query",
+      model: "provider-free",
+      provider_url: "provider-free",
+      request_profile: "provider-free",
+      items: conversation.sample.qa.map(qa => ({ original_query: qa.question }))
+    },
+    query_cache_root: join(folder, "query-cache"),
+    correspondence_cache_root: join(folder, "correspondence-cache"),
+    max_output_tokens: 16384,
+    discovery_page_cap: 4,
+    correspondence_pair_cap: 0,
+    access_policy: "query-conditioned-v1",
+    budget: {
+      schema_version: 1,
+      work_units: 10_000_000,
+      memory_bytes: 60_000_000,
+      page_budget: 10_000,
+      finalization_reserve: 50_000,
+      min_envelope: 10
+    },
+    authorized_scopes: { mode: "named", scopes: ["project"] },
+    output_byte_limit: 1_000_000
+  });
+  const prepared = await prepareSemanticChainSourceIndex(
+    config,
+    { cache_root: join(root, "model"), model_id: "fixture-local-model", windowing: "utf8-byte-windows.v1" },
+    join(folder, "index"),
+    undefined,
+    { maxPasses: 1024, producerPassLimits: { modelInputs: 96, maxRootsPerPass: 96, maxCapturePages: 48 } }
+  );
+  expect(prepared.config).not.toBeNull();
+  const sealedConfig = prepared.config!;
+  const baseManifest = {
+    dataset_sha256: dataset.sha256,
+    schema_version: 52 as const,
+    conversations: [{
+      sample_id: conversation.sample.sample_id,
+      config: sealedConfig,
+      host_rounds: 22,
+      statements: { status: "not_requested" as const, map_sha256: null, requests: 0, matched: 0, incomplete: 0, statements: 0 },
+      relation_vectors: 0
+    }]
+  };
+
+  const v1ManifestPath = join(v1Root, "manifest.json");
+  writeChainArtifact(v1ManifestPath, { contract: "locomo10-native-snapshots-v1", ...baseManifest });
+  expect(readLocomoSnapshotManifest(v1ManifestPath, dataset).contract).toBe("locomo10-native-snapshots-v1");
+  const { roots } = readLocomoRoots(sealedConfig.snapshot_path, conversation, "locomo10-native-snapshots-v1");
+  expect(roots.size).toBe(22);
+  expect("semantic_dependencies" in roots.get("D8:6")!.occurrences[0]!).toBe(false);
+  expect(() => readLocomoRoots(sealedConfig.snapshot_path, conversation, "locomo10-native-snapshots-v2"))
+    .toThrow(AlayaError);
+
+  const mismatchedManifestPath = join(v1Root, "manifest-mismatched-v2.json");
+  writeChainArtifact(mismatchedManifestPath, { contract: "locomo10-native-snapshots-v2", ...baseManifest });
+  await expect(evaluateLocomoSnapshots(dataset, {
+    manifestPath: mismatchedManifestPath,
+    out: join(root, "eval-mismatched"),
+    reader: "end_continuation"
+  })).rejects.toMatchObject({ name: "AlayaError", code: "CONFLICT" });
+}, 60_000);
 
 function writeOverlay(root: string, request: ReturnType<typeof locomoStatementWorkset>[number]["requests"][number]["source"]) {
   const raw = { messages: request.messages.map(message => ({ message_id: message.message_id,

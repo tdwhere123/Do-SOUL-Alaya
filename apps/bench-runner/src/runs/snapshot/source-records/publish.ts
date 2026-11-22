@@ -285,6 +285,12 @@ function copyAdmittedNativeSources(sourceSnapshotPath: string, outputPath: strin
   });
 }
 
+/**
+ * Enforces fresh isolated publication on a clean directory and snapshot path.
+ * Upgrading legacy pre-dependency captures (`semantic_dependencies_digest = NULL`) to
+ * `semantic_dependencies: []` must use a new isolated directory rather than replaying onto an
+ * existing ledger.
+ */
 function bindIsolatedSnapshot(dataDirRoot: string, snapshotPath: string): void {
   if (existsSync(join(dataDirRoot, BENCH_DAEMON_DB_FILENAME)) || existsSync(snapshotPath)) {
     throw new AlayaError("CONFLICT", "source semantic publication requires an isolated directory");

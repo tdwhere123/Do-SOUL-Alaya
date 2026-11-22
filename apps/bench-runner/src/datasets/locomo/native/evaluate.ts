@@ -30,7 +30,7 @@ export async function evaluateLocomoSnapshots(dataset: NativeLocomoDataset, inpu
   mkdirSync(out);
   const rows = [];
   for (const [index, conversation] of dataset.conversations.entries()) {
-    rows.push(...await evaluateConversation(conversation, manifest.conversations[index]!, out, input.reader));
+    rows.push(...await evaluateConversation(conversation, manifest.conversations[index]!, manifest.contract, out, input.reader));
   }
   const scores = rows.map(row => row.score);
   const summary = { contract: "locomo10-native-retrieval-v1", dataset_sha256: dataset.sha256,
@@ -45,11 +45,13 @@ export async function evaluateLocomoSnapshots(dataset: NativeLocomoDataset, inpu
   return summary;
 }
 
-async function evaluateConversation(conversation: NativeLocomoConversation, snapshot: Snapshot, out: string,
-  reader: "current" | "end_continuation") {
+type SnapshotContract = ReturnType<typeof readLocomoSnapshotManifest>["contract"];
+
+async function evaluateConversation(conversation: NativeLocomoConversation, snapshot: Snapshot,
+  contract: SnapshotContract, out: string, reader: "current" | "end_continuation") {
   const { config } = snapshot;
   assertChainSnapshot(config);
-  const { roots, relationVectors } = readLocomoRoots(config.snapshot_path, conversation);
+  const { roots, relationVectors } = readLocomoRoots(config.snapshot_path, conversation, contract);
   if (roots.size !== snapshot.host_rounds || relationVectors !== snapshot.relation_vectors) {
     throw new AlayaError("CONFLICT", "LoCoMo snapshot inventory differs from its manifest");
   }

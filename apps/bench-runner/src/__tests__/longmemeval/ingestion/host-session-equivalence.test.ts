@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
 import {
+  AlayaError,
   BoundSourceStatementSchema,
   SoulMemorySearchRequestSchema,
   SoulMemorySearchResponseSchema,
@@ -11,6 +12,8 @@ import { RecallService, fieldContractSha256 } from "@do-soul/alaya-core";
 import {
   SqliteFieldSourceRecordRepo,
   SqliteSourceIndexRepository,
+  SqliteSourceRootRecallReader,
+  SqliteEvidenceCapsuleRepo,
   prepareIndexedRecallProjection
 } from "@do-soul/alaya-storage";
 import {
@@ -169,7 +172,7 @@ it("imports a session larger than one request window and an over-limit message a
   expect(Buffer.byteLength(excerpt.content, "utf8")).toBe(16_384);
 });
 
-it("extends Page 1 into the assistant reply via extendNextMessageBoundary for imported LongMemEval rounds, and refuses excerpt rounds without semantic_dependencies", async () => {
+it("extends Page 1 into the assistant reply via extendNextMessageBoundary for imported LongMemEval rounds, and refuses excerpt rounds or complete rounds without semantic_dependencies", async () => {
   assertBuiltWorker();
   const env = await environment();
   const hostCapture = createDaemonHostSessionCapture({
@@ -249,6 +252,42 @@ it("extends Page 1 into the assistant reply via extendNextMessageBoundary for im
     }
   });
 
+  // Also capture a (complete user, complete assistant) round with semantic_dependencies omitted
+  // so source-admission emits a message boundary and extendNextMessageBoundary reaches nextExtensionDependenciesSafe.
+  const noDepUser = `cobalt beryl lmenodep ${"u".repeat(500)}`;
+  const noDepAssistant = `complete assistant reply without deps ${"a".repeat(250)}`;
+  const noDepCapture = await hostCapture.capture({
+    workspaceId: WORKSPACE,
+    runId: RUN,
+    issuer,
+    request: {
+      container: { scope: "longmemeval_s", id: "boundary-complete-no-dep:s0" },
+      messages: [
+        {
+          message_id: "boundary-complete-no-dep:s0:m0",
+          position: 0,
+          role: "user",
+          content: noDepUser,
+          completeness: "complete",
+          fidelity: "original_bytes",
+          host_reported_at: "2023-09-11T08:30:00.000Z"
+        },
+        {
+          message_id: "boundary-complete-no-dep:s0:m1",
+          position: 1,
+          role: "assistant",
+          content: noDepAssistant,
+          completeness: "complete",
+          fidelity: "original_bytes",
+          host_reported_at: "2023-09-11T08:30:00.000Z"
+        }
+      ],
+      closes_tail: true
+    }
+  });
+  const noDepSource = noDepCapture.message_sources?.[0]?.source;
+  expect(noDepSource).toBeDefined();
+
   const records = new SqliteFieldSourceRecordRepo(env.database, fieldContractSha256);
   const repository = new SqliteSourceIndexRepository(env.database, fieldContractSha256);
   for (const row of records.listByWorkspace(WORKSPACE)) {
@@ -265,6 +304,31 @@ it("extends Page 1 into the assistant reply via extendNextMessageBoundary for im
     expect(repository.writeLexical(native, row.source_body!, { work: 100_000, native_bytes: 1_000_000 }).status).toBe("accepted");
   }
   prepareIndexedRecallProjection(env.database);
+
+  const expectedNoDepFirstMessage = `User: ${noDepUser}`;
+  const expectedNoDepFullBody = `User: ${noDepUser}\nAssistant: ${noDepAssistant}`;
+  const rootReader = new SqliteSourceRootRecallReader(records, new SqliteEvidenceCapsuleRepo(env.database));
+  const noDepBoundaries = rootReader.hydrate(
+    WORKSPACE,
+    {
+      kind: "source_evidence",
+      workspace_id: WORKSPACE,
+      root_kind: "source_record",
+      root_id: noDepSource!.root_id,
+      source_version: noDepSource!.source_version,
+      content_digest: noDepSource!.content_digest,
+      evidence_object_id: null
+    },
+    65536,
+    Buffer.byteLength(expectedNoDepFirstMessage, "utf8"),
+    500_000,
+    10_000,
+    true
+  );
+  expect(noDepBoundaries.row?.delivery_boundaries).toEqual({
+    status: "available",
+    spans: [{ purpose: "message", end_offset: Buffer.byteLength(expectedNoDepFullBody, "utf8") }]
+  });
 
   const client = createRecallReadWorkerClient({
     databaseFilename: env.filename,
@@ -347,10 +411,77 @@ it("extends Page 1 into the assistant reply via extendNextMessageBoundary for im
         original_complete: false
       }
     });
+
+    const noDepPage = SoulMemorySearchResponseSchema.parse(await handler(SoulMemorySearchRequestSchema.parse({
+      query: "cobalt beryl lmenodep",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "cobalt beryl lmenodep", speaker: "user", anchors: ["cobalt"] }]
+      },
+      max_results: 4,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context));
+    expect(noDepPage.results).toHaveLength(1);
+    expect(noDepPage.results[0]!.content_preview).toBe(expectedNoDepFirstMessage);
+    expect(noDepPage.results[0]!.content_preview).not.toContain("complete assistant reply without deps");
+    expect(noDepPage.results[0]!.target).toMatchObject({
+      kind: "source_evidence",
+      span: {
+        content_start: 0,
+        content_end: Buffer.byteLength(expectedNoDepFirstMessage, "utf8"),
+        content_complete: false,
+        original_complete: false
+      }
+    });
   } finally {
     await client.close();
   }
 }, 30_000);
+
+it("rejects replaying semantic_dependencies: [] onto an existing pre-dependency ledger while allowing fresh isolated capture", async () => {
+  const legacyEnv = await environment();
+  const container = { scope: "longmemeval_s", id: "upgrade-contract:s0" };
+  const legacyMessage = {
+    message_id: "upgrade-contract:s0:m0",
+    position: 0,
+    role: "user" as const,
+    content: "Legacy message captured before semantic_dependencies was populated.",
+    completeness: "complete" as const,
+    fidelity: "original_bytes" as const,
+    host_reported_at: "2023-09-11T08:30:00.000Z"
+  };
+  await expect(legacyEnv.capture({ container, messages: [legacyMessage], closes_tail: true })).resolves.toMatchObject({
+    admitted_message_count: 1,
+    replayed_message_count: 0
+  });
+
+  const upgradedRequest = {
+    container,
+    messages: [{ ...legacyMessage, semantic_dependencies: [] }],
+    closes_tail: true
+  };
+  await expect(legacyEnv.capture(upgradedRequest)).rejects.toMatchObject({
+    name: "AlayaError",
+    code: "CONFLICT"
+  });
+
+  const freshEnv = await environment();
+  await expect(freshEnv.capture(upgradedRequest)).resolves.toMatchObject({
+    admitted_message_count: 1,
+    replayed_message_count: 0
+  });
+  expect(observe(freshEnv).occurrences[0]?.[0]).toMatchObject({
+    occurrence_id: "upgrade-contract:s0:m0",
+    semantic_dependencies: []
+  });
+});
 
 it("finishes all source rounds in a captured window before returning publication readiness", async () => {
   const env = await environment();
