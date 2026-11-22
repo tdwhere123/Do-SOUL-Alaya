@@ -30,10 +30,10 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
   const relations = new SqliteRelationRecallReader(database);
   const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
   const ledger = new SourceSemanticResourceLedger({ work_units: 2048, memory_bytes: 2 * 1024 * 1024 });
-  const best = new Map<string, number>();
+  const best = new Map<string, { readonly grade: number; readonly anchorRank: number }>();
   const neighbors: SourceIndexTarget[] = [];
   try {
-    for (const anchor of [...new Set(input.anchors)].slice(0, ANCHOR_CAP)) {
+    for (const [anchorRank, anchor] of [...new Set(input.anchors)].slice(0, ANCHOR_CAP).entries()) {
       ledger.charge(1, 0, "member structural anchor currentness");
       if (records.readTargetAvailability(input.workspaceId, anchor) !== "ok") continue;
       for (const [kind, grade] of sessionGrades) {
@@ -42,11 +42,15 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
         for (const row of page.observations) {
           if (input.exclude.has(row.targetObjectId) || row.resolvedAt !== null || row.resolutionKind !== null ||
               !isRelationValidityActiveAt(row.validity, input.asOf, NO_TIMELESS_POLICIES)) continue;
-          best.set(row.targetObjectId, Math.max(best.get(row.targetObjectId) ?? 0, grade));
+          const prev = best.get(row.targetObjectId);
+          if (prev === undefined || grade > prev.grade || (grade === prev.grade && anchorRank < prev.anchorRank)) {
+            best.set(row.targetObjectId, { grade, anchorRank });
+          }
         }
       }
     }
-    for (const [root] of [...best].sort(([a, left], [b, right]) => right - left || (a < b ? -1 : 1))) {
+    for (const [root] of [...best].sort(([a, left], [b, right]) =>
+      right.grade - left.grade || left.anchorRank - right.anchorRank || (a < b ? -1 : 1))) {
       const source = readNeighbor(records, input, root, ledger);
       if (source !== null) neighbors.push(source);
       if (neighbors.length === NEIGHBOR_CAP) break;

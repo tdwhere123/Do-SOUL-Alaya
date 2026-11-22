@@ -120,10 +120,14 @@ describe("recall page encoding UTF-8 byte charges", () => {
     expect(encoded).toHaveLength(1);
     expect(encoded[0]!.content_preview).toBe(text);
     expect(encoded[0]!.source_disclosure).toBeDefined();
+    expect(encoded[0]!.source_time).toEqual({ kind: "unknown", reason: "unbound" });
     const previewBytes = Buffer.byteLength(text);
     expect(encoded[0]!.budget_state.token_estimate).toBeGreaterThan(previewBytes);
     expect(encoded[0]!.budget_state.token_estimate - previewBytes).toBe(
-      Buffer.byteLength(JSON.stringify({ source_disclosure: encoded[0]!.source_disclosure }))
+      Buffer.byteLength(JSON.stringify({
+        source_disclosure: encoded[0]!.source_disclosure,
+        source_time: encoded[0]!.source_time
+      }))
     );
     expect(encoded[0]!.budget_state.remaining_tokens).toBe(
       2_000 - encoded[0]!.budget_state.token_estimate

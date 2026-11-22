@@ -62,7 +62,7 @@ describe("source structural membership fitting", () => {
 
   it("keeps UTF-8 progress without recorded structural boundaries", () => {
     const { index, previews, metadata } = sourcePage([first, second], false);
-    const encoded = encodeIndexResults(index, previews, 800, metadata);
+    const encoded = encodeIndexResults(index, previews, 904, metadata);
     expect(encoded).toHaveLength(2);
     expect(encoded[0]!.content_preview).toBe(first);
     expect(encoded[1]!.content_preview.length).toBeGreaterThan(0);
@@ -74,7 +74,7 @@ describe("source structural membership fitting", () => {
     metadata[indexEntryCacheKey(index.entries[1]!)] = { delivery_boundaries: {
       status: "available", spans: [{ purpose: "message", end_offset: 5 }, { purpose: "message", end_offset: 300 }]
     } };
-    const encoded = encodeIndexResults(index, previews, 800, metadata);
+    const encoded = encodeIndexResults(index, previews, 904, metadata);
     expect(encoded).toHaveLength(2);
     expect(encoded[1]!.content_preview).toBe("bbbbb");
   });

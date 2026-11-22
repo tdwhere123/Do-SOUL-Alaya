@@ -253,3 +253,50 @@ it("exposes a Soft-grade non-pool graph neighbor in member_index with an openabl
     expect(parsed.content.content).toContain("third vault");
   });
 });
+
+it("orders equal-grade structural neighbors by earliest anchor rank instead of SHA hex order", async () => {
+  const sources = [
+    ...Array.from({ length: 16 }, (_, index) => ({
+      id: `host-session:rank-conv-${index}:r0`,
+      text: `User: Anchor ${index} visited Lantern Archive.`,
+      eventTime: `2026-09-10T10:${String(index).padStart(2, "0")}:00.000Z`,
+      vector: [1, 0, 0] as const
+    })),
+    ...Array.from({ length: 8 }, (_, index) => ({
+      id: `host-session:cand-${index}:r1`,
+      text: `Assistant: Candidate neighbor ${index} follow-up details.`,
+      eventTime: `2026-09-10T11:${String(index).padStart(2, "0")}:00.000Z`,
+      vector: [0, 1, 0] as const
+    }))
+  ];
+  await withIndexedSources(sources, async (fixture) => {
+    const { database } = fixture;
+    const anchorIds = Array.from({ length: 16 }, (_, index) =>
+      fixture.targets.find(row => row.source_id === `host-session:rank-conv-${index}:r0`)!.target.root_id
+    );
+    const candidateIds = Array.from({ length: 8 }, (_, index) =>
+      fixture.targets.find(row => row.source_id === `host-session:cand-${index}:r1`)!.target.root_id
+    ).sort();
+    // Pick the lexicographically largest candidate for Rank 1 and the 6 smallest for Rank 15.
+    const rank1Neighbor = candidateIds[7]!;
+    const rank15Neighbors = candidateIds.slice(0, 6);
+    const insertMsg = database.connection.prepare(
+      `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+       VALUES (?, ?, ?, ?, 'session', 'conv', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
+    );
+    insertMsg.run(WS, "conv-r1", "m-r1-0", 0, "2026-09-10T10:01:00.000Z", sha256Hex(anchorIds[1]!), CLOCK, 0, anchorIds[1]!);
+    insertMsg.run(WS, "conv-r1", "m-r1-1", 1, "2026-09-10T11:07:00.000Z", sha256Hex(rank1Neighbor), CLOCK, 1, rank1Neighbor);
+    for (const [idx, lowSha] of rank15Neighbors.entries()) {
+      insertMsg.run(WS, `conv-r15-${idx}`, `m-r15-${idx}-0`, 0, "2026-09-10T10:15:00.000Z", sha256Hex(anchorIds[15]!), CLOCK, 0, anchorIds[15]!);
+      insertMsg.run(WS, `conv-r15-${idx}`, `m-r15-${idx}-1`, 1, "2026-09-10T11:00:00.000Z", sha256Hex(lowSha), CLOCK, 1, lowSha);
+    }
+    const { assertionService } = createAssertionService(database);
+    await materializeWorkspaceSessionStructuralRelations({ database, assertionService, workspaceId: WS, admittedAt: CLOCK });
+    const neighbors = collectSoftStructuralNeighbors(database, {
+      workspaceId: WS, asOf: CLOCK, authorizedScopes: ["project"], anchors: anchorIds, exclude: new Set(anchorIds)
+    });
+    expect(neighbors).toHaveLength(6);
+    expect(neighbors[0]?.target.root_id).toBe(rank1Neighbor);
+    expect(neighbors.slice(1).map(n => n.target.root_id)).toEqual(rank15Neighbors.slice(0, 5));
+  });
+});

@@ -46,10 +46,10 @@ export function createMcpMemoryToolHandler(deps: McpMemoryToolHandlerDependencie
     now,
     warn
   });
-  const operations = createMcpMemoryToolOperations({ deps, now, generateId, warn });
   const surfaceRegistrar = createAgentSurfaceRegistrar({ deps, warn });
   const interpretationClock = deps.sourceSemanticInterpretationClock === undefined ? undefined
     : new Date(deps.sourceSemanticInterpretationClock).toISOString();
+  const operations = createMcpMemoryToolOperations({ deps, now, generateId, warn, interpretationClock });
   const interpretation = createSourceSemanticInterpretationHandler({
     now,
     ...(interpretationClock === undefined ? {} : { interpretationClock }),

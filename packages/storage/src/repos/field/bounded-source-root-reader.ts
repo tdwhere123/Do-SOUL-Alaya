@@ -1,3 +1,5 @@
+import { readAdjacentSourceRoots } from "./adjacent-source-root-reader.js";
+import type { SqliteRelationRecallReader } from "../path/reads/relation-assertion/bounded-reader.js";
 import {
   type SourceEvidenceTarget, type SourceRepresentation
 } from "@do-soul/alaya-protocol";
@@ -90,7 +92,8 @@ export class SqliteSourceRootRecallReader {
 
   public constructor(
     records: SqliteFieldSourceRecordRepo,
-    capsules: SqliteEvidenceCapsuleRepo
+    capsules: SqliteEvidenceCapsuleRepo,
+    private readonly relations?: SqliteRelationRecallReader
   ) {
     this.records = records;
     this.boundedCapsules = capsules.boundedSourceReader();
@@ -161,6 +164,11 @@ export class SqliteSourceRootRecallReader {
       const page = this.read(workspaceId, target, 1, offset);
       return !page.unavailable && page.row !== null;
     });
+  }
+
+  public readAdjacentSourceTargets(input: { workspaceId: string; rootId: string; steps: 1 | 2; asOf: string; byteBudgetPerTurn: number }) {
+    return readAdjacentSourceRoots({ ...input, records: this.records, relations: this.relations,
+      openCurrent: this.openCurrentSourceTarget.bind(this) });
   }
 
   public openCurrentSourceTarget(

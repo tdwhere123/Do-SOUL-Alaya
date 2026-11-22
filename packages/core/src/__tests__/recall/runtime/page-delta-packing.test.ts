@@ -170,11 +170,11 @@ function encodeEnvelope(
 
 describe("Page-1 fixed-fragment Delta + Next packing", () => {
   it("widens Page 1 from 3 literal slots to 4 Delta slots under 2,000 B, preserves reframing, and resumes at slot 5", () => {
-    // Each message is 340 B; with ~290 B literal SourceDisclosure, each slot is ~630 B.
-    // Literally 3 slots = ~1,890 B <= 2,000 B < 4 slots (~2,520 B).
-    // With Codec v2 page_delta saving ~260 B per slot after anchor, 4 slots = ~1,740 B <= 2,000 B.
+    // Each message is 290 B; with ~350 B literal SourceDisclosure + source_time, each slot is ~640 B.
+    // Literally 3 slots = ~1,920 B <= 2,000 B < 4 slots (~2,560 B).
+    // With Codec v2 page_delta saving ~240 B per slot after anchor, 4 slots = ~1,840 B <= 2,000 B < 5 slots (~2,240 B).
     const roots: MockRoot[] = Array.from({ length: 6 }, (_, idx) => {
-      const m1 = `needle r${idx} ${"a".repeat(330)}`;
+      const m1 = `needle r${idx} ${"a".repeat(280)}`;
       const m2 = `tail r${idx} ${"b".repeat(1691)}`;
       return {
         id: `root-${idx}`,

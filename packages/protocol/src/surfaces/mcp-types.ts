@@ -1,13 +1,11 @@
 import { z } from "zod";
-import { EvidenceTextDisclosuresSchema, SourceDisclosureSchema } from "../recall/source-disclosure.js";
-import { RecallTargetRefSchema, SourceDeliveredSpanSchema } from "../recall/conditional-field/product-identity.js";
+import { SoulOpenPointerRequestSchema } from "./mcp-open-pointer-types.js";
 import {
   EmitCandidateSignalResponseSchema,
   McpEmitCandidateSignalRequestSchema
 } from "../signals/candidate-memory-signal.js";
 import {
   BOUNDED_EVIDENCE_ARRAY_MAX,
-  BoundedContentSchema,
   BoundedIdSchema,
   BoundedReasonSchema,
   IsoDatetimeStringSchema,
@@ -59,8 +57,7 @@ import { deriveJsonSchema } from "./mcp-json-schema.js";
 import {
   SoulMemorySearchRequestSchema,
   SoulMemorySearchResponseSchema,
-  SoulMemorySearchResponseWireSchema,
-  SourceOpenTargetSchema
+  SoulMemorySearchResponseWireSchema
 } from "./mcp-memory-search-types.js";
 import { SoulInterpretationRequestSchema } from "./mcp-interpretation-types.js";
 
@@ -141,121 +138,7 @@ export {
   SoulReportContextUsageResponseSchema
 } from "./mcp-context-usage-types.js";
 
-function isPlainOwnRecord(raw: unknown): raw is Record<string, unknown> {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const proto: unknown = Object.getPrototypeOf(raw);
-  return proto === Object.prototype || proto === null;
-}
-
-// workspace_id is intentionally omitted from source_target: the daemon binds
-// workspace from the trusted MCP call context per invariants §29 Default Scope.
-const SoulOpenPointerRequestShape = z
-  .object({
-    object_id: BoundedIdSchema.optional(),
-    source_target: z.preprocess((raw: unknown) => {
-      if (!isPlainOwnRecord(raw) || !Object.hasOwn(raw, "kind") || raw.kind !== "source_evidence") return raw;
-      const { kind, ...target } = raw;
-      return target;
-    }, SourceOpenTargetSchema).optional(),
-    start_offset: NonNegativeIntSchema.optional(),
-    byte_budget: z.number().int().min(1).max(65536).optional()
-  })
-  .strict()
-  .superRefine((value, context) => {
-    const hasObjectId = value.object_id !== undefined, hasSourceTarget = value.source_target !== undefined;
-    if (hasObjectId === hasSourceTarget) {
-      context.addIssue({
-        code: "custom",
-        path: [hasObjectId ? "source_target" : "object_id"],
-        message: "soul.open_pointer requires exactly one of object_id or source_target"
-      });
-      return;
-    }
-    if (hasObjectId && (value.start_offset !== undefined || value.byte_budget !== undefined)) {
-      context.addIssue({
-        code: "custom",
-        path: [value.start_offset !== undefined ? "start_offset" : "byte_budget"],
-        message: "start_offset and byte_budget are only valid with source_target"
-      });
-    }
-  })
-  .readonly();
-
-// Normalize callers that redundantly echo source_target.root_id in object_id
-// while keeping distinct object_id + source_target requests strictly rejected.
-export const SoulOpenPointerRequestSchema = z.preprocess<
-  unknown,
-  typeof SoulOpenPointerRequestShape,
-  z.input<typeof SoulOpenPointerRequestShape>
->((raw: unknown) => {
-  if (!isPlainOwnRecord(raw) || !Object.hasOwn(raw, "object_id") || !Object.hasOwn(raw, "source_target")) return raw;
-  if (typeof raw.object_id !== "string" || !isPlainOwnRecord(raw.source_target)) return raw;
-  if (!Object.hasOwn(raw.source_target, "root_id") || raw.object_id !== raw.source_target.root_id) return raw;
-  const { object_id: _redundantRootId, ...normalized } = raw;
-  return normalized;
-}, SoulOpenPointerRequestShape);
-
-// Public projection: only the fields agents may read. MemoryEntry internals
-// (lifecycle_state, created_by, storage_tier, workspace_id, ...) are not
-// exposed (invariants §29 Default Scope). EvidenceCapsule projection adds
-// gist / excerpt so attached agents can inspect retained evidence reductions.
-// Source_evidence reads stay bounded and never mint a memory or capsule object_id.
-export const SoulOpenPointerContentSchema = z
-  .object({
-    object_id: NonEmptyStringSchema.optional(),
-    object_kind: NonEmptyStringSchema,
-    schema_version: z.number().int().min(1),
-    content: BoundedContentSchema.nullable(),
-    domain_tags: z.array(NonEmptyStringSchema).readonly(),
-    evidence_refs: z.array(NonEmptyStringSchema).readonly(),
-    gist: BoundedContentSchema.nullable().optional(),
-    excerpt: BoundedContentSchema.nullable().optional(),
-    text_disclosures: EvidenceTextDisclosuresSchema.optional(),
-    source_disclosure: SourceDisclosureSchema.optional(),
-    span: SourceDeliveredSpanSchema.optional()
-  })
-  .strict()
-  .superRefine((value, context) => {
-    if (value.object_kind === "evidence_capsule" && value.text_disclosures === undefined) {
-      context.addIssue({ code: "custom", path: ["text_disclosures"], message: "evidence pointer requires text disclosure" });
-    }
-    if (value.object_kind === "source_evidence") {
-      if (value.object_id !== undefined) {
-        context.addIssue({ code: "custom", path: ["object_id"], message: "source_evidence must not fill object_id" });
-      }
-      if (value.text_disclosures === undefined && value.source_disclosure === undefined) {
-        context.addIssue({ code: "custom", path: ["text_disclosures"], message: "source_evidence pointer requires disclosure" });
-      }
-      if (value.span === undefined) {
-        context.addIssue({ code: "custom", path: ["span"], message: "source_evidence pointer requires span" });
-      }
-    } else if (value.object_id === undefined) {
-      context.addIssue({ code: "custom", path: ["object_id"], message: "memory or capsule pointer requires object_id" });
-    }
-  })
-  .readonly();
-
-export const SoulOpenPointerResponseSchema = z
-  .object({
-    object_id: NonEmptyStringSchema.optional(),
-    object_kind: NonEmptyStringSchema,
-    target: RecallTargetRefSchema.optional(),
-    content: SoulOpenPointerContentSchema
-  })
-  .strict()
-  .superRefine((value, context) => {
-    if (value.object_kind === "source_evidence") {
-      if (value.object_id !== undefined) {
-        context.addIssue({ code: "custom", path: ["object_id"], message: "source_evidence must not fill object_id" });
-      }
-      if (value.target?.kind !== "source_evidence") {
-        context.addIssue({ code: "custom", path: ["target"], message: "source_evidence pointer requires target" });
-      }
-    } else if (value.object_id === undefined) {
-      context.addIssue({ code: "custom", path: ["object_id"], message: "memory or capsule pointer requires object_id" });
-    }
-  })
-  .readonly();
+export * from "./mcp-open-pointer-types.js";
 
 export const SoulExploreGraphRequestSchema = z
   .object({
@@ -401,8 +284,6 @@ export const SoulApplyOverrideResponseSchema = z
   .strict()
   .readonly();
 
-export type SoulOpenPointerRequest = z.infer<typeof SoulOpenPointerRequestSchema>;
-export type SoulOpenPointerResponse = z.infer<typeof SoulOpenPointerResponseSchema>;
 export type SoulExploreGraphRequest = z.infer<typeof SoulExploreGraphRequestSchema>;
 export type SoulExploreGraphResponse = z.infer<typeof SoulExploreGraphResponseSchema>;
 export type SoulProposeMemoryUpdateRequest = z.infer<typeof SoulProposeMemoryUpdateRequestSchema>;

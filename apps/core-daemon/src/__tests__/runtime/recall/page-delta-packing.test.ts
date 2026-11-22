@@ -22,6 +22,7 @@ import {
   hashSourceRecordId,
   sourceIndexTarget,
   type HostSourceDependency,
+  type SourceRepresentation,
   type SoulMemorySearchResponseWire
 } from "@do-soul/alaya-protocol";
 import { digestOriginalQuery } from "../../../../../../packages/core/src/recall/conditional-field/query/compile-query-identity.js";
@@ -184,17 +185,18 @@ async function admitMessageRecord(
       source_version: string;
       content_digest: string;
     }) => readonly HostSourceDependency[];
-  }>[]
+  }>[],
+  representation: SourceRepresentation = { kind: "original_body" }
 ) {
   const contentBytes = segments.map(segment => segment.text).join("");
-  const sourceVersion = "1";
+  const sourceVersion = representation.kind === "canonical_projection" ? "host-session-v1" : "1";
   const contentDigest = hashContentDigest(contentBytes, fieldContractSha256);
   const rootId = hashSourceRecordId(
     {
       source_id: sourceId,
       source_version: sourceVersion,
       content_digest: contentDigest,
-      source_representation: { kind: "original_body" }
+      source_representation: representation
     },
     fieldContractSha256
   );
@@ -238,7 +240,7 @@ async function admitMessageRecord(
       valid_to: null,
       speaker: "user",
       scope_class: "project",
-      source_representation: { kind: "original_body" },
+      source_representation: representation,
       spans: [],
       host_occurrences: hostOccurrences
     },
@@ -291,6 +293,12 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
       expect((slot.source_disclosure as { v: number }).v).toBe(SOURCE_DISCLOSURE_DELTA_CODEC_VERSION);
     }
 
+    for (const index of [0, 1]) {
+      expect(wirePage1.results[index]?.source_time).toEqual({ kind: "known", at: NOW });
+      const mismatched = wirePage1.results.map((row, i) => index === i
+        ? { ...row, source_time: { kind: "unknown", reason: "not_recorded" } } : row);
+      expect(SoulMemorySearchResponseSchema.safeParse({ ...wirePage1, results: mismatched }).success).toBe(false);
+    }
     const decodedPage1 = SoulMemorySearchResponseSchema.parse(wirePage1);
     expect(decodedPage1.results).toHaveLength(wirePage1.results.length);
     for (const row of decodedPage1.results) {
@@ -317,6 +325,9 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
     const m1 = `needle user prompt ${"p".repeat(381)}`; // 400 B: [0, 400)
     const m2 = `assistant reply ${"r".repeat(484)}`;    // 500 B: [400, 900)
     const m3 = `later turn ${"l".repeat(1989)}`;        // 2000 B: [900, 2900)
+    const basis = await admitMessageRecord(env, "captured-message", [
+      { occurrenceId: "captured", role: "user", text: "archived input" }
+    ]);
     const allowed = await admitMessageRecord(env, "next-allowed", [
       { occurrenceId: "occ-m1", role: "user", text: m1 },
       {
@@ -326,7 +337,13 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
         semanticDependencies: self => [{ ...self, occurrence_id: "occ-m1" }]
       },
       { occurrenceId: "occ-m3", role: "user", text: m3 }
-    ]);
+    ], { kind: "canonical_projection", source_record_ids: [basis.rootId] });
+
+    const excerpt = await admitMessageRecord(env, "excerpt", [
+      { occurrenceId: "ex-user", role: "user", text: m1.replace("needle", "quartz") },
+      { occurrenceId: "ex-assistant", role: "assistant", text: m2 },
+      { occurrenceId: "ex-tail", role: "user", text: m3 }
+    ], { kind: "retained_excerpt" });
 
     const protectedBody = "classified prerequisite outside project scope";
     const protectedDigest = hashContentDigest(protectedBody, fieldContractSha256);
@@ -421,7 +438,7 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
     const allowedEntry = allowedRes.index.entries[0]!;
     expect(allowedEntry.target).toMatchObject({
       root_id: allowed.rootId,
-      span: { content_start: 0, content_end: 900, content_complete: false }
+      span: { content_start: 0, content_end: 900, content_complete: false, original_complete: false }
     });
     const allowedPreviewKey = Object.keys(allowedRes.previews)[0]!;
     expect(allowedRes.previews[allowedPreviewKey]).toBe(`${m1}${m2}`);
@@ -442,6 +459,10 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
     const continuedKey = Object.keys(continuedRes.previews)[0]!;
     expect(continuedRes.previews[continuedKey]).toBe(m3.slice(0, 512));
 
+    const excerptRes = await readersPort.recall(makeWorkerRequest("quartz user prompt"));
+    expect(excerptRes.index.entries[0]?.target).toMatchObject({
+      root_id: excerpt.rootId, span: { content_end: 400, content_complete: false, original_complete: false }
+    });
     const rejectedRes = await readersPort.recall(makeWorkerRequest("obsidian primary prompt"));
     expect(rejectedRes.index.entries).toHaveLength(1);
     const rejectedEntry = rejectedRes.index.entries[0]!;

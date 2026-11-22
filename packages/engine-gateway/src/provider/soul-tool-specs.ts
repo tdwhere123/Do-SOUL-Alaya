@@ -39,7 +39,9 @@ export const SOUL_RECALL_CALLER_GUIDANCE = Object.freeze([
     'Optional caller coordinates on soul.recall use `{"query": "...", "query_coordinates": {"question_time": {"intervals": [{"start": "YYYY-MM-DD", "end": "YYYY-MM-DD"}]}, "evidence_conditions": [{"statement": "...", "speaker": "user", "anchors": ["..."]}], "evidence_relation": "derived"}}`.',
     "Include `question_time` (up to 32 closed UTC date intervals as soft preferences on source event time) when dated, and `evidence_conditions` (1–4 independent fact demands with `speaker` `\"user\"` or `\"assistant\"` and up to 8 verbatim substring `anchors` from `query`, adding `\"evidence_relation\": \"derived\"` when combining multiple facts for multi-fact, comparison, or aggregation questions) when the question depends on specific facts; keep `query` close to the user's original wording so anchors match verbatim.",
     "`interpretation_proposal` is host replay only. Callers must never pass `interpretation_proposal`, place `question_time` at top level, or place `interpretation_clock` inside `query_coordinates`. The daemon binds the query digest and clock."
-  ].join(" ")
+  ].join(" "),
+  "Check source_time on source results and opened pointers. For target.span.content_complete false, continue with soul.open_pointer and start_offset: target.span.content_end. For context around a short turn, request adjacent_turns: 1 (or 2) for checked preceding and succeeding rounds in the same session.",
+  "When a listed line (R06..R32) has a needed date, item, or detail, open member_index[i].source_target. When a source reveals a bridge clue or entity, or coverage across sessions is incomplete, keep earlier evidence and issue a focused follow-up soul.recall."
 ]);
 
 export const soulToolDefs: readonly SoulToolSpec[] = [
@@ -47,14 +49,14 @@ export const soulToolDefs: readonly SoulToolSpec[] = [
     name: "soul.recall",
     description: [
       ...SOUL_RECALL_CALLER_GUIDANCE,
-      "Use at the start of any turn that may benefit from prior memory. Recall a structured information index with association milligrades, completeness dimensions, unknown-cause claims, and a delivery id. `max_results` defaults to 10 and sets the page budget. Send `index.continuation` back as `continuation` for the next page. Optional `since` / `until` remain hard time filters. `recent_turn` is ignored for extraction. The first page may add `member_index` summaries of further members. `in_pool` members arrive on later pages, and listed `statement_ids` or `source_target` open with soul.open_pointer."
+      "Use at the start of any turn that may benefit from prior memory. Recall a structured information index with association milligrades, completeness dimensions, unknown-cause claims, and a delivery id. `max_results` defaults to 10 and sets the page budget. Send `index.continuation` back as `continuation` for the next page. Optional `since` / `until` remain hard time filters. `recent_turn` is ignored for extraction. The first page may add `member_index` summaries of further members. `in_pool` members arrive on later pages, and `statement_ids` are optional."
     ].join("\n"),
     parametersSchema: SoulMemorySearchRequestSchema
   },
   {
     name: "soul.open_pointer",
     description:
-      "Open a recalled memory or evidence object by `object_id` before citing it. For a source root, pass `member_index[i].source_target` directly or construct `source_target: { root_kind, root_id, source_version, content_digest, evidence_object_id }` from a ranked `source_evidence` target. Omit `workspace_id`, `kind`, and `span`. When `target.span.content_complete === false`, pass `target.span.content_end` as top-level `start_offset` instead of rereading from `0`; do not reopen an already-read range or a ranked result whose `target.span.content_start === 0` and `target.span.content_complete === true`. Never put a source `root_id` in `object_id`. Optional `byte_budget` is at most 65536 bytes. Read-only.",
+      "Open a recalled memory or evidence object by `object_id` before citing it. For a source root, pass `member_index[i].source_target` directly or construct `source_target: { root_kind, root_id, source_version, content_digest, evidence_object_id }` from a ranked `source_evidence` target. Omit `workspace_id`, `kind`, and `span`. When `target.span.content_complete === false`, pass `target.span.content_end` as top-level `start_offset` instead of rereading from `0`; do not reopen an already-read range or a ranked result whose `target.span.content_start === 0` and `target.span.content_complete === true`. Never put a source `root_id` in `object_id`. Use `adjacent_turns: 1` or `2` with a source target to inspect surrounding rounds. Check each source_time. Keep earlier evidence when using a bridge clue in a follow-up soul.recall. Optional `byte_budget` is at most 65536 bytes. Read-only.",
     parametersSchema: SoulOpenPointerRequestSchema
   },
   {

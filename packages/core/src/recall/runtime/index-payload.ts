@@ -6,6 +6,7 @@ import {
   indexEntryCacheKey,
   indexMemoryObjectId,
   sameSourceEvidenceRoot,
+  sourceDisclosure,
   sourceEvidenceRootKey,
   sourceRecallTarget,
   type HostDependencyExposure,
@@ -355,10 +356,14 @@ export class BoundedIndexPayload {
     const cacheKey = indexEntryCacheKey(entry);
     const span = this.deliveredSpans.get(rootKey) ?? entry.target.span;
     const existingPreview = this.previews.get(cacheKey);
-    const boundaries = this.sourceMetadata[cacheKey]?.delivery_boundaries;
+    const meta = this.sourceMetadata[cacheKey];
+    const boundaries = meta?.delivery_boundaries;
+    const bodyExtensible = span?.original_complete === true
+      || (meta?.source_disclosure !== undefined
+        && sourceDisclosure(meta.source_disclosure).source_representation?.kind === "canonical_projection");
     const reader = this.input.readers.sourceRoot;
     if (span === undefined || span.content_complete !== false || span.retained_extent !== "body"
-      || span.original_complete !== true || existingPreview === undefined || reader === undefined
+      || !bodyExtensible || existingPreview === undefined || reader === undefined
       || this.input.readers.sourceDependencies === undefined || this.input.authorizedScopes === undefined
       || boundaries?.status !== "available"
       || (!boundaries.spans.some(s => s.purpose === "message")

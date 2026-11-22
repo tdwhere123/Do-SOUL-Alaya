@@ -1,6 +1,6 @@
 import { AlayaError, MILLIGRADE_TOP, ORDINARY_NATIVE_FIELD_RESULT_VERSION, SoulMemorySearchResponseWireSchema,
   encodePageSourceDisclosure, indexEntryCacheKey, indexEntryObjectKind, indexMemoryObjectId,
-  sourceDisclosureFieldByteSavings,
+  sourceDisclosure, sourceDisclosureFieldByteSavings,
   type InformationIndex, type MemorySearchResult, type RecallCandidate, type SourceDisclosure,
   type SoulMemorySearchResponseWire, type StagedWarningArray } from "@do-soul/alaya-protocol";
 import { RECALL_CONSUMER_PROTOCOL_VERSION } from "./recall-consumer-compatibility.js";
@@ -81,7 +81,8 @@ export function encodeIndexResults(index: InformationIndex, previews: ReadonlyMa
     const disclosure = entry.target.kind !== "source_evidence" ? undefined : metadata?.source_disclosure
       ?? projectSourceDisclosure({ material_kind: entry.target.root_kind === "source_record" ? "original_body"
         : entry.target.span?.retained_extent === "gist" ? "retained_gist" : "retained_excerpt", evaluated_as_of: sourceClock(index) });
-    let disclosureBytes = disclosure === undefined ? 0 : Buffer.byteLength(JSON.stringify({ source_disclosure: disclosure }));
+    const disclosedTime = disclosure === undefined ? undefined : sourceDisclosure(disclosure).source_time;
+    let disclosureBytes = disclosure === undefined ? 0 : Buffer.byteLength(JSON.stringify({ source_disclosure: disclosure, source_time: disclosedTime }));
     if (usePageDelta && disclosure !== undefined) {
       if (anchorDisclosure === undefined) {
         anchorDisclosure = disclosure;
@@ -96,7 +97,7 @@ export function encodeIndexResults(index: InformationIndex, previews: ReadonlyMa
     const span = entry.target.kind === "source_evidence" ? entry.target.span : undefined;
     const boundaryEnds = span === undefined || retainedPreview === undefined ? undefined
       : sourceDeliveryEnds(metadata?.delivery_boundaries, span.content_start);
-    return { entry, objectId, retainedPreview, preview, evidencePointers, stagedWarnings, reasons, disclosure,
+    return { entry, objectId, retainedPreview, preview, evidencePointers, stagedWarnings, reasons, disclosure, disclosedTime,
       essentialBytes, reasonedBytes, boundaryEnds };
   });
   let optionalAllowance = Math.max(0, maxTotalTokens - rows.reduce((sum, row) =>
@@ -105,7 +106,7 @@ export function encodeIndexResults(index: InformationIndex, previews: ReadonlyMa
   let usedBytes = 0;
   let metadataBlock: RecallResultEncodingObservation["metadata_block"] = null;
   for (const row of rows) {
-    const { entry, objectId, retainedPreview, preview, evidencePointers, stagedWarnings, reasons, disclosure,
+    const { entry, objectId, retainedPreview, preview, evidencePointers, stagedWarnings, reasons, disclosure, disclosedTime,
       essentialBytes, reasonedBytes, boundaryEnds } = row;
     const score = entry.association_milligrades / MILLIGRADE_TOP;
     const optionalBytes = reasonedBytes - essentialBytes;
@@ -134,7 +135,8 @@ export function encodeIndexResults(index: InformationIndex, previews: ReadonlyMa
       target,
       relevance_score: score, content_preview: content,
       payload_available: fitted !== null,
-      ...(disclosure === undefined ? {} : { source_disclosure: disclosure }), evidence_pointers: evidencePointers,
+      ...(disclosure === undefined ? {} : { source_disclosure: disclosure }),
+      ...(disclosedTime === undefined ? {} : { source_time: disclosedTime }), evidence_pointers: evidencePointers,
       ...(stagedWarnings === undefined ? {} : { staged_warnings: stagedWarnings }),
       ...(retainedReasons === undefined ? {} : { source_lookup_reasons: retainedReasons }),
       hypothesis_id: entry.hypothesis_id, program_state: entry.program_state, time_state: entry.time_state, output_binding: entry.output_binding,

@@ -2,6 +2,7 @@ import {
   AlayaError,
   EvidenceTextDisclosuresSchema,
   SoulOpenPointerResponseSchema,
+  sourceDisclosure,
   sourceRecallTarget,
   type EvidenceTextDisclosures,
   type SourceEvidenceTarget,
@@ -31,6 +32,12 @@ type OpenSourceRootRow = Readonly<{
   readonly valid_to?: string | null;
 }>;
 
+type AdjacentSourceRootEntry = Readonly<{
+  readonly relation: "prev_round_in_session" | "next_round_in_session";
+  readonly step: 1 | 2;
+  readonly row: OpenSourceRootRow;
+}>;
+
 type OpenCurrentSourceTargetResult =
   | { readonly status: "ok"; readonly row: OpenSourceRootRow }
   | { readonly status: "not_found" }
@@ -44,6 +51,13 @@ export type SourceTargetOpenPort = Readonly<{
     byteLimit?: number,
     offset?: number
   ): OpenCurrentSourceTargetResult | Promise<OpenCurrentSourceTargetResult>;
+  readAdjacentSourceTargets?(input: Readonly<{
+    readonly workspaceId: string;
+    readonly rootId: string;
+    readonly steps: 1 | 2;
+    readonly asOf: string;
+    readonly byteBudgetPerTurn: number;
+  }>): readonly AdjacentSourceRootEntry[] | Promise<readonly AdjacentSourceRootEntry[]>;
   isCurrentTarget(
     workspaceId: string,
     target: SourceEvidenceTarget
@@ -78,6 +92,7 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
   readonly sourceTarget: SourceOpenTarget;
   readonly startOffset?: number;
   readonly byteBudget?: number;
+  readonly adjacentTurns?: number;
   readonly evaluatedAsOf: string;
 }>): Promise<SoulOpenPointerResponse> {
   const byteBudget = input.byteBudget ?? DEFAULT_OPEN_SOURCE_BYTE_BUDGET;
@@ -104,7 +119,18 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
   if (!outcome.row.content_complete && outcome.row.content_end === startOffset) {
     throw new AlayaError("VALIDATION", "byte_budget cannot fit the UTF-8 character at start_offset.");
   }
-  return buildSourceOpenPointerResponse(outcome.row, input.workspaceId, input.evaluatedAsOf);
+  const steps = input.adjacentTurns === 1 || input.adjacentTurns === 2 ? input.adjacentTurns : 0;
+  const adjacentEntries =
+    (steps === 1 || steps === 2) && outcome.row.kind === "source_record" && input.reader.readAdjacentSourceTargets !== undefined
+      ? await input.reader.readAdjacentSourceTargets({
+          workspaceId: input.workspaceId,
+          rootId: outcome.row.root_id,
+          steps,
+          asOf: input.evaluatedAsOf,
+          byteBudgetPerTurn: Math.min(byteBudget, 4096)
+        })
+      : [];
+  return buildSourceOpenPointerResponse(outcome.row, input.workspaceId, input.evaluatedAsOf, adjacentEntries);
 }
 
 async function readCurrentTarget(
@@ -141,8 +167,26 @@ async function readCurrentTarget(
 function buildSourceOpenPointerResponse(
   row: OpenSourceRootRow,
   workspaceId: string,
-  evaluatedAsOf: string
+  evaluatedAsOf: string,
+  adjacentEntries: readonly AdjacentSourceRootEntry[]
 ): SoulOpenPointerResponse {
+  const { target, ...projection } = projectOpenedRow(row, workspaceId, evaluatedAsOf);
+  const textDisclosures = buildTextDisclosures(row, projection.source_disclosure, evaluatedAsOf);
+  const adjacentContext = adjacentEntries.map(({ row: adjacent, relation, step }) => ({
+    relation, step, ...projectOpenedRow(adjacent, workspaceId, evaluatedAsOf)
+  }));
+  return SoulOpenPointerResponseSchema.parse({
+    object_kind: "source_evidence",
+    target,
+    content: {
+      object_kind: "source_evidence", schema_version: 1, domain_tags: [], evidence_refs: [],
+      text_disclosures: textDisclosures, ...projection
+    },
+    ...(adjacentContext.length === 0 ? {} : { adjacent_context: adjacentContext })
+  });
+}
+
+function projectOpenedRow(row: OpenSourceRootRow, workspaceId: string, evaluatedAsOf: string) {
   const span = {
     content_start: row.content_start,
     content_end: row.content_end,
@@ -174,22 +218,11 @@ function buildSourceOpenPointerResponse(
     },
     proof_use: "source_only"
   });
-  const textDisclosures = buildTextDisclosures(row, disclosure, evaluatedAsOf);
-  const contentText = row.content !== undefined && row.content.length > 0 ? row.content : null;
-  return SoulOpenPointerResponseSchema.parse({
-    object_kind: "source_evidence",
-    target,
-    content: {
-      object_kind: "source_evidence",
-      schema_version: 1,
-      content: contentText,
-      domain_tags: [],
-      evidence_refs: [],
-      text_disclosures: textDisclosures,
-      source_disclosure: disclosure,
-      span
-    }
-  });
+  const disclosedTime = sourceDisclosure(disclosure).source_time;
+  return {
+    target, span, content: row.content || null, source_disclosure: disclosure,
+    ...(disclosedTime === undefined ? {} : { source_time: disclosedTime })
+  };
 }
 
 function buildTextDisclosures(

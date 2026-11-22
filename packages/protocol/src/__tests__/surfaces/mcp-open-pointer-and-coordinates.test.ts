@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   CallerQueryCoordinatesSchema,
+  MemorySearchResultSchema,
   RecallMemberIndexLineSchema,
   SoulMemorySearchRequestSchema,
+  SoulMemorySearchResponseWireSchema,
   SoulOpenPointerRequestSchema,
   SoulOpenPointerResponseSchema,
   SourceOpenTargetSchema,
@@ -276,6 +278,186 @@ describe("caller query_coordinates and open_pointer schemas", () => {
     expect(SoulOpenPointerResponseSchema.parse(response).object_id).toBeUndefined();
     expect(
       SoulOpenPointerResponseSchema.safeParse({ ...response, object_id: "minted-1" }).success
+    ).toBe(false);
+  });
+
+  it("validates adjacent_turns bounds, compact member_index, and literal/wire source_time consistency", () => {
+    const sourceTarget = {
+      root_kind: "source_record" as const,
+      root_id: "rec-1",
+      source_version: "v1",
+      content_digest: DIGEST,
+      evidence_object_id: null
+    };
+    expect(SoulOpenPointerRequestSchema.parse({ source_target: sourceTarget, adjacent_turns: 2 }).adjacent_turns).toBe(2);
+    expect(SoulOpenPointerRequestSchema.safeParse({ object_id: "mem-1", adjacent_turns: 1 }).success).toBe(false);
+    expect(SoulOpenPointerRequestSchema.safeParse({ source_target: sourceTarget, adjacent_turns: 3 }).success).toBe(false);
+    expect(SoulOpenPointerRequestSchema.safeParse({ source_target: sourceTarget, adjacent_turns: -1 }).success).toBe(false);
+
+    const compactLine = {
+      label: "R06",
+      root_id: "rec-1",
+      date: "2026-05-01",
+      line: "Alice visited Café Lumière",
+      producer: "source-statements-v1" as const,
+      in_pool: false,
+      source_target: sourceTarget
+    };
+    expect(RecallMemberIndexLineSchema.parse(compactLine)).not.toHaveProperty("statement_ids");
+
+    const knownTime = { kind: "known" as const, at: "2026-05-01T10:00:00.000Z" };
+    const knownDisclosure = [
+      1,
+      "original_body",
+      "checked_record",
+      { kind: "original_body" },
+      "2026-05-01T12:00:00.000Z",
+      knownTime,
+      { kind: "open", from: "2026-05-01T10:00:00.000Z" },
+      "within_interval",
+      { kind: "source_only", qualification: "not_current_proof" }
+    ] as const;
+    const span = {
+      content_start: 0,
+      content_end: 12,
+      retained_extent: "body" as const,
+      content_complete: true,
+      original_complete: true
+    };
+    const target = {
+      kind: "source_evidence" as const,
+      workspace_id: "ws-1",
+      root_kind: "source_record" as const,
+      root_id: "rec-1",
+      source_version: "v1",
+      content_digest: DIGEST,
+      evidence_object_id: null,
+      span
+    };
+
+    const searchRow = {
+      object_kind: "source_evidence",
+      target,
+      relevance_score: 0.9,
+      content_preview: "hello source",
+      payload_available: true,
+      source_disclosure: knownDisclosure,
+      source_time: knownTime,
+      evidence_pointers: [],
+      hypothesis_id: "h0",
+      program_state: "accepting",
+      time_state: "as_of",
+      output_binding: "default",
+      selection_reason: "Associated at 900 milligrades; claim unknown.",
+      source_channels: ["conditional_field"],
+      score_factors: { activation: 0.9, relevance: 0.9 },
+      budget_state: {
+        token_estimate: 64,
+        max_entries: 5,
+        max_total_tokens: 2000,
+        remaining_entries: 4,
+        remaining_tokens: 1936,
+        within_budget: true
+      }
+    };
+    expect(MemorySearchResultSchema.parse(searchRow).source_time).toEqual(knownTime);
+    expect(
+      MemorySearchResultSchema.safeParse({
+        ...searchRow,
+        source_time: { kind: "unknown", reason: "not_recorded" }
+      }).success
+    ).toBe(false);
+
+    const literalWire = {
+      protocol_version: 1,
+      delivery_id: "del-1",
+      total_count: 1,
+      active_constraints: [],
+      active_constraints_count: null,
+      degradation_reason: null,
+      index: {
+        schema_version: 1,
+        query_id: "q-1",
+        snapshot_id: DIGEST,
+        result_version: "ordinary-native-field.v1",
+        entries: [{
+          schema_version: 1,
+          target,
+          hypothesis_id: "h0",
+          output_binding: "default",
+          role: "associated",
+          association_milligrades: 900,
+          claim: "unknown",
+          explanation_ids: [],
+          program_state: "accepting",
+          time_state: "as_of"
+        }],
+        completeness: {
+          schema_version: 1,
+          logical_index: "complete",
+          observed_coverage: "complete",
+          transport: "complete",
+          payload: "complete",
+          representation: "complete"
+        },
+        continuation: null,
+        representation: {
+          schema_version: 1,
+          policy: "construct_index_then_page_then_payload",
+          page_budget: 5,
+          identity_tie_break: "serialization",
+          disclosure_codec: "literal"
+        }
+      },
+      results: [searchRow]
+    };
+    expect(SoulMemorySearchResponseWireSchema.parse(literalWire).results[0]?.source_time).toEqual(knownTime);
+    expect(
+      SoulMemorySearchResponseWireSchema.safeParse({
+        ...literalWire,
+        results: [{ ...searchRow, source_time: { kind: "known", at: "2026-05-02T10:00:00.000Z" } }]
+      }).success
+    ).toBe(false);
+
+    const openResponse = {
+      object_kind: "source_evidence",
+      target,
+      content: {
+        object_kind: "source_evidence",
+        schema_version: 1,
+        content: "hello source",
+        domain_tags: [],
+        evidence_refs: [],
+        text_disclosures: { content: knownDisclosure, gist: knownDisclosure },
+        source_disclosure: knownDisclosure,
+        source_time: knownTime,
+        span
+      },
+      adjacent_context: [{
+        relation: "next_round_in_session" as const,
+        step: 1,
+        target,
+        content: "next turn",
+        span,
+        source_disclosure: knownDisclosure,
+        source_time: knownTime
+      }]
+    };
+    expect(SoulOpenPointerResponseSchema.parse(openResponse).adjacent_context?.[0]?.source_time).toEqual(knownTime);
+    expect(
+      SoulOpenPointerResponseSchema.safeParse({
+        ...openResponse,
+        content: { ...openResponse.content, source_time: { kind: "unknown", reason: "not_recorded" } }
+      }).success
+    ).toBe(false);
+    expect(
+      SoulOpenPointerResponseSchema.safeParse({
+        ...openResponse,
+        adjacent_context: [{
+          ...openResponse.adjacent_context[0],
+          source_time: { kind: "unknown", reason: "not_recorded" }
+        }]
+      }).success
     ).toBe(false);
   });
 });

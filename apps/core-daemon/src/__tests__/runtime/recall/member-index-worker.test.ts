@@ -58,7 +58,7 @@ it("lists further members once on the first page through real SQLite, built Work
       const id = sourceOf.get(line.root_id)!, message = sources.find(source => source.id === id)!.message;
       expect(line.line).toBe(clipUtf8(message, 218));
       expect(line.producer).toBe(withStatement(id) ? "source-statements-v1" : "first-message");
-      expect(line.statement_ids).toHaveLength(withStatement(id) ? 1 : 0);
+      expect(line).not.toHaveProperty("statement_ids");
       expect(line.date).toBe(sources.find(source => source.id === id)!.eventTime.slice(0, 10));
       expect(line.source_target).toMatchObject({
         root_kind: "source_record",

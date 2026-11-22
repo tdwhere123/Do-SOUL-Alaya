@@ -63,6 +63,19 @@ export type SourceDisclosureSemantic = z.infer<typeof SourceDisclosureSemanticSc
 /** Independent of library/result versions: Protocol 19's only live disclosure wire format. */
 export const SOURCE_DISCLOSURE_CODEC_VERSION = 1 as const;
 const fields = SourceDisclosureSemanticSchema.unwrap().shape;
+export const SourceDisclosedTimeSchema = fields.source_time.unwrap();
+export type SourceDisclosedTime = z.infer<typeof SourceDisclosedTimeSchema>;
+
+export function validateDisclosedSourceTime(
+  time: SourceDisclosedTime | undefined, disclosed: SourceDisclosedTime | undefined,
+  context: z.RefinementCtx, path: (string | number)[] = ["source_time"]
+): void {
+  if (time === undefined) return;
+  const matches = time.kind === "known"
+    ? disclosed?.kind === "known" && disclosed.at === time.at
+    : disclosed?.kind === "unknown" && disclosed.reason === time.reason;
+  if (!matches) context.addIssue({ code: "custom", path, message: "source_time must match source_disclosure" });
+}
 
 /** Positional layout derives every value schema and semantic constraint from the named authority. */
 const SourceDisclosureTupleSchema = z.tuple([

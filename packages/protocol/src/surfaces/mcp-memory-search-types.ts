@@ -15,6 +15,8 @@ import { MemoryDimensionSchema } from "../memory/memory-entry.js";
 import { ScopeClassSchema } from "../memory/object-kind.js";
 import { ClaimLifecycleStateSchema } from "../memory/claim-form.js";
 import {
+  SourceDisclosedTimeSchema,
+  validateDisclosedSourceTime,
   SourceDisclosurePageSlotSchema,
   SourceDisclosureSchema,
   decodePageSourceDisclosure,
@@ -99,7 +101,8 @@ const memorySearchResultFields = {
   // Health Inbox branch on the listed kind / severity / policy.
   // see also: staged-warning.ts (schema),
   // recall-candidate.ts (producer-side field).
-  staged_warnings: StagedWarningArraySchema.optional()
+  staged_warnings: StagedWarningArraySchema.optional(),
+  source_time: SourceDisclosedTimeSchema.optional()
 } as const;
 
 function refineMemorySearchResultTarget(
@@ -153,11 +156,19 @@ export const MemorySearchResultSchema = z
   .strict()
   .superRefine((value, context) => {
     const kind = refineMemorySearchResultTarget(value, context);
-    if (kind !== "source_evidence") return;
+    if (kind !== "source_evidence") {
+      validateDisclosedSourceTime(value.source_time,
+        value.source_disclosure === undefined ? undefined : sourceDisclosure(value.source_disclosure).source_time, context);
+      return;
+    }
     if (value.source_disclosure === undefined) {
       context.addIssue({ code: "custom", path: ["source_disclosure"], message: "source result requires disclosure" });
-    } else if (sourceDisclosure(value.source_disclosure).proof_use.kind !== (value.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND ? "conditional_support" : "source_only")) {
-      context.addIssue({ code: "custom", path: ["source_disclosure", "proof_use"], message: "disclosure must match delivered proof kind" });
+    } else {
+      const decoded = sourceDisclosure(value.source_disclosure);
+      if (decoded.proof_use.kind !== (value.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND ? "conditional_support" : "source_only")) {
+        context.addIssue({ code: "custom", path: ["source_disclosure", "proof_use"], message: "disclosure must match delivered proof kind" });
+      }
+      validateDisclosedSourceTime(value.source_time, decoded.source_time, context);
     }
   })
   .readonly();
@@ -395,7 +406,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 /** First page only: one source-bound line per further member after the ranked results (pool members
  * not on this page, then roots refused only by the nomination limit). A line is an interpretation of the
- * listed statements, never ranking evidence; `statement_ids` or `source_target` open with soul.open_pointer. */
+ * listed statements, never ranking evidence; `source_target` opens with soul.open_pointer. */
 export const RecallMemberIndexLineSchema = z
   .object({
     label: z.string().regex(/^R\d{2,3}$/u),
@@ -403,7 +414,7 @@ export const RecallMemberIndexLineSchema = z
     date: z.string().max(64).nullable(),
     line: z.string().max(4096),
     producer: z.enum(["source-statements-v1", "first-message"]),
-    statement_ids: z.array(NonEmptyStringSchema).max(64).readonly(),
+    statement_ids: z.array(NonEmptyStringSchema).max(64).readonly().optional(),
     in_pool: z.boolean(),
     source_target: SourceOpenTargetSchema.optional()
   })
@@ -460,7 +471,10 @@ export const SoulMemorySearchResponseWireSchema = z
     for (let index = 0; index < response.results.length; index++) {
       const row = response.results[index]!;
       const slot = row.source_disclosure;
-      if (slot === undefined) continue;
+      if (slot === undefined) {
+        validateDisclosedSourceTime(row.source_time, undefined, context, ["results", index, "source_time"]);
+        continue;
+      }
       if (!deltaAllowed && !Array.isArray(slot)) {
         context.addIssue({
           code: "custom",
@@ -480,11 +494,13 @@ export const SoulMemorySearchResponseWireSchema = z
       try {
         const decoded = decodePageSourceDisclosure(slot, anchor);
         anchor ??= decoded;
+        const semantic = sourceDisclosure(decoded);
+        validateDisclosedSourceTime(row.source_time, semantic.source_time, context, ["results", index, "source_time"]);
         if (row.target.kind === "source_evidence") {
           const expected = row.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND
             ? "conditional_support"
             : "source_only";
-          if (sourceDisclosure(decoded).proof_use.kind !== expected) {
+          if (semantic.proof_use.kind !== expected) {
             context.addIssue({
               code: "custom",
               path: ["results", index, "source_disclosure", "proof_use"],

@@ -66,6 +66,7 @@ export type GardenTaskOperations = Readonly<{
 }>;
 
 type McpMemoryOperationFactoryInput = Readonly<{
+  readonly interpretationClock: string | undefined;
   readonly deps: McpMemoryToolHandlerDependencies;
   readonly now: () => string;
   readonly generateId: () => string;
@@ -116,7 +117,7 @@ export function createAgentSurfaceRegistrar(
 
 export function createMcpMemoryToolOperations(input: McpMemoryOperationFactoryInput): McpMemoryToolOperations {
   return {
-    openPointer: (request, context) => openPointer(input.deps, request, context, input.now),
+    openPointer: (request, context) => openPointer(input.deps, request, context, () => input.interpretationClock ?? input.now()),
     emitCandidateSignal: (request, context) => emitCandidateSignal(input, request, context),
     proposeMemoryUpdate: (request, context) => proposeMemoryUpdate(input.deps, request, context),
     reviewMemoryProposal: (request, context) => reviewMemoryProposal(input.deps, request, context),
@@ -146,6 +147,7 @@ async function openPointer(
       sourceTarget: request.source_target,
       ...(request.start_offset === undefined ? {} : { startOffset: request.start_offset }),
       ...(request.byte_budget === undefined ? {} : { byteBudget: request.byte_budget }),
+      ...(request.adjacent_turns === undefined ? {} : { adjacentTurns: request.adjacent_turns }),
       evaluatedAsOf: now()
     });
   }

@@ -1,7 +1,7 @@
 import { createSourceSemanticPublication } from "../../field/source-semantic-publication.js";
 import { createSourceReplacementAdmissionIntents, withSourceReplacementAdmissionRecovery } from "../../field/admission-checkpoint.js";
 import type { AlayaDaemonRuntime } from "./daemon-runtime-types.js";
-import { SqliteSourceRootRecallReader } from "@do-soul/alaya-storage";
+import { SqliteRelationRecallReader, SqliteSourceRootRecallReader } from "@do-soul/alaya-storage";
 import type { MemoryEntry } from "@do-soul/alaya-protocol";
 import { finalizeAlayaDaemonRuntime } from "./daemon-runtime-finalization.js";
 import { createOptionalMemoryHqRepo } from "./daemon-runtime-support.js";
@@ -79,7 +79,8 @@ function createMcpMemoryToolHandlerInput(input: FinalizeDaemonRuntimeWiringInput
     },
     memoryEntryRepo: input.memoryEntryRepo,
     evidenceService: input.evidenceService,
-    fieldSource: new SqliteSourceRootRecallReader(input.fieldComposition.fieldRepos.records, input.evidenceCapsuleRepo),
+    fieldSource: new SqliteSourceRootRecallReader(input.fieldComposition.fieldRepos.records, input.evidenceCapsuleRepo,
+      new SqliteRelationRecallReader(input.eventLogRepo.getStorageConnectionIdentity())),
     ...(hostSessionCapture === undefined ? {} : { hostSessionCapture }),
     objectAnchorGate: input.pathRelationProposalService,
     synthesisEvidenceReader: createSynthesisEvidenceReader(input),

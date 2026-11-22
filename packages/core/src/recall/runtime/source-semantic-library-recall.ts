@@ -10,7 +10,7 @@ import {
   type SourceSemanticWorkerResult, type SoulInterpretationResponse,
   type SourceSemanticReasoningResult, type SourceSemanticLibraryProof, type SourceSemanticQuery,
   type SourceSemanticCorrespondence, type SourceSemanticAccessPolicy, type SourceSemanticQueryStatus, type RequestBudget,
-  type SourceDisclosure, sourceGoldRootIdentity, proofForLibraryEntry, sourceSemanticProofQualifier,
+  type SourceDisclosure, sourceDisclosure, sourceGoldRootIdentity, proofForLibraryEntry, sourceSemanticProofQualifier,
   verifySourceSemanticLibraryDelivery, SourceSemanticAccessProfileSchema, type SourceSemanticAccessProfile,
   SourceSemanticComparisonResponseSchema, type SourceSemanticComparisonResponse, type SourceSemanticComparisonWorkerResult,
   type SourceSemanticReadableWorkerResult
@@ -237,6 +237,7 @@ export function encodeSourceSemanticLibraryResults(
       material_kind: "original_body", evaluated_as_of: sourceClock(index),
       proof_use: proof ? "conditional_support" : "source_only"
     });
+    const disclosedTime = sourceDisclosure(disclosure).source_time;
     const prefix = payload.available ? atomic || proof ? payload.text
       : sourceDeliveryPrefix(payload.text, text => estimator.estimate(text) <= allowances[offset]!) : "";
     const content = prefix.length === 0 ? "[payload omitted]" : prefix;
@@ -250,6 +251,7 @@ export function encodeSourceSemanticLibraryResults(
       content_preview: content,
       payload_available: payload.available && prefix.length > 0,
       source_disclosure: disclosure,
+      ...(disclosedTime === undefined ? {} : { source_time: disclosedTime }),
       evidence_pointers: [],
       hypothesis_id: entry.hypothesis_id,
       program_state: entry.program_state ?? "accepting",

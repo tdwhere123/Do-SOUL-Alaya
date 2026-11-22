@@ -2,22 +2,27 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { fieldContractSha256 } from "@do-soul/alaya-core";
+import { EventPublisher, RelationAssertionService, fieldContractSha256 } from "@do-soul/alaya-core";
 import {
   SoulOpenPointerResponseSchema,
   UNKNOWN_UTTERANCE_ATTRIBUTION,
   hashContentDigest,
   hashLabeledIdentity,
-  hashSourceRecordId
+  hashSourceRecordId,
+  sourceDisclosure
 } from "@do-soul/alaya-protocol";
 import {
+  SqliteEventLogRepo,
   SqliteEvidenceCapsuleRepo,
   SqliteFieldEraseBarrierRepo,
   SqliteFieldSourceRecordRepo,
+  SqliteRelationAssertionRepo,
+  SqliteRelationRecallReader,
   SqliteSourceRootRecallReader,
   initDatabase,
   type StorageDatabase
 } from "@do-soul/alaya-storage";
+import { materializeWorkspaceSessionStructuralRelations } from "../../../runtime/garden-wiring/session-structural-relations.js";
 import { createMcpMemoryToolHandler } from "../../../mcp-memory/tool/tool-handler.js";
 import { createDeps } from "./mcp-memory-tool-handler-fixture.js";
 
@@ -48,13 +53,25 @@ function setupDb() {
   const records = new SqliteFieldSourceRecordRepo(db, fieldContractSha256);
   const capsules = new SqliteEvidenceCapsuleRepo(db);
   const erase = new SqliteFieldEraseBarrierRepo(db, fieldContractSha256);
-  const fieldSource = new SqliteSourceRootRecallReader(records, capsules);
+  const relations = new SqliteRelationRecallReader(db);
+  const fieldSource = new SqliteSourceRootRecallReader(records, capsules, relations);
+  const eventLogRepo = new SqliteEventLogRepo(db);
+  const eventPublisher = new EventPublisher({
+    eventLogRepo,
+    runtimeNotifier: { notify: async () => undefined, notifyEntry: async () => undefined },
+    runHotStateService: { apply: () => undefined }
+  });
+  const assertionService = new RelationAssertionService({
+    repo: new SqliteRelationAssertionRepo(db),
+    eventPublisher,
+    eventHistory: eventLogRepo
+  });
   const handler = createMcpMemoryToolHandler({
     ...createDeps(),
     now: () => CLOCK,
     fieldSource
   });
-  return { db, records, erase, handler };
+  return { db, records, erase, fieldSource, eventLogRepo, assertionService, handler };
 }
 
 function insertSourceRecord(
@@ -112,6 +129,8 @@ describe("soul.open_pointer source_target boundary", () => {
     if (!first.ok) return;
     const firstParsed = SoulOpenPointerResponseSchema.parse(first.output);
     expect(firstParsed.object_id).toBeUndefined();
+    expect(firstParsed.content.source_time).toEqual({ kind: "known", at: CLOCK });
+    expect(firstParsed.content.source_time).toEqual(sourceDisclosure(firstParsed.content.source_disclosure!).source_time);
     expect(Buffer.byteLength(firstParsed.content.content ?? "", "utf8")).toBeLessThanOrEqual(2048);
     expect(firstParsed.content.span?.content_complete).toBe(false);
 
@@ -201,5 +220,167 @@ describe("soul.open_pointer source_target boundary", () => {
       context: ctxA
     });
     expect(postErase).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+  });
+
+  it("reads bounded adjacent_turns with asOf, erase-barrier, workspace, and validation guards", async () => {
+    const { db, records, erase, fieldSource, eventLogRepo, assertionService, handler } = setupDb();
+    const times = [
+      "2026-09-01T10:00:00.000Z",
+      "2026-09-02T10:00:00.000Z",
+      "2026-09-03T10:00:00.000Z",
+      "2026-09-04T10:00:00.000Z",
+      "2026-09-05T10:00:00.000Z"
+    ] as const;
+    const bodies = [
+      "Round 0 earliest session prompt",
+      "Round 1 preceding context",
+      "Round 2 anchor turn",
+      "Round 3 succeeding answer",
+      "Round 4 furthest follow-up"
+    ] as const;
+    const inserted = await Promise.all(
+      times.map(async (ts, index) => {
+        const rec = insertSourceRecord(records, WORKSPACE_A, `sess-adj:r${index}`, "v1", ts, bodies[index]!);
+        await eventLogRepo.append({
+          event_type: "soul.field.source_record.admitted",
+          entity_type: "source_record",
+          entity_id: rec.record_id,
+          workspace_id: WORKSPACE_A,
+          run_id: "run-adj",
+          caused_by: "test",
+          payload_json: {
+            record_id: rec.record_id,
+            source_id: rec.source_id,
+            source_version: rec.source_version,
+            content_digest: rec.content_digest,
+            recorded_at: ts,
+            event_time: ts
+          }
+        });
+        db.connection
+          .prepare(
+            `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+             VALUES (?, 'sess-adj', ?, ?, 'session', 'sess-adj', 'user', 'complete', 'original_bytes', ?, ?, 'run-adj', 'test', ?, NULL, ?, ?)`
+          )
+          .run(WORKSPACE_A, `msg-${index}`, index, ts, rec.content_digest.replace(/^sha256:/u, ""), ts, index, rec.record_id);
+        return rec;
+      })
+    );
+
+    await materializeWorkspaceSessionStructuralRelations({
+      database: db,
+      assertionService,
+      workspaceId: WORKSPACE_A,
+      useSourceRecordedTime: true
+    });
+
+    // Also link a foreign-workspace record directly in SQLite to ensure workspace isolation holds.
+    const foreignRec = insertSourceRecord(records, WORKSPACE_B, "sess-adj:foreign", "v1", times[2], "Foreign workspace secret");
+    expect(foreignRec.workspace_id).toBe(WORKSPACE_B);
+
+    const anchor = inserted[2]!;
+    const anchorTarget = {
+      root_kind: "source_record" as const,
+      root_id: anchor.record_id,
+      source_version: anchor.source_version,
+      content_digest: anchor.content_digest,
+      evidence_object_id: null
+    };
+    const ctxA = { workspaceId: WORKSPACE_A, runId: "run-adj", agentTarget: "codex", sessionId: "s-adj" };
+
+    // 1. Validation rejection when adjacent_turns is paired with object_id
+    const invalidWithObjectId = await handler.call({
+      toolName: "soul.open_pointer",
+      arguments: { object_id: "mem-1", adjacent_turns: 1 },
+      context: ctxA
+    });
+    expect(invalidWithObjectId).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
+
+    // 2. adjacent_turns: 1 returns immediate prev and next turns with independent metadata
+    const oneStep = await handler.call({
+      toolName: "soul.open_pointer",
+      arguments: { source_target: anchorTarget, adjacent_turns: 1 },
+      context: ctxA
+    });
+    expect(oneStep.ok).toBe(true);
+    if (!oneStep.ok) return;
+    const parsedOne = SoulOpenPointerResponseSchema.parse(oneStep.output);
+    expect(parsedOne.object_id).toBeUndefined();
+    expect(parsedOne.adjacent_context?.map(t => [t.relation, t.step, t.content, t.source_time])).toEqual([
+      ["prev_round_in_session", 1, bodies[1], { kind: "known", at: times[1] }],
+      ["next_round_in_session", 1, bodies[3], { kind: "known", at: times[3] }]
+    ]);
+
+    // 3. adjacent_turns: 2 returns chronological [prev(2), prev(1), next(1), next(2)]
+    const twoSteps = await handler.call({
+      toolName: "soul.open_pointer",
+      arguments: { source_target: anchorTarget, adjacent_turns: 2, byte_budget: 10 },
+      context: ctxA
+    });
+    expect(twoSteps.ok).toBe(true);
+    if (!twoSteps.ok) return;
+    const parsedTwo = SoulOpenPointerResponseSchema.parse(twoSteps.output);
+    const rootIdOf = (t: NonNullable<typeof parsedTwo.adjacent_context>[number]) =>
+      t.target.kind === "source_evidence" ? t.target.root_id : undefined;
+    expect(parsedTwo.adjacent_context?.map(t => [t.relation, t.step, rootIdOf(t)])).toEqual([
+      ["prev_round_in_session", 2, inserted[0]!.record_id],
+      ["prev_round_in_session", 1, inserted[1]!.record_id],
+      ["next_round_in_session", 1, inserted[3]!.record_id],
+      ["next_round_in_session", 2, inserted[4]!.record_id]
+    ]);
+    for (const turn of parsedTwo.adjacent_context ?? []) {
+      expect(Buffer.byteLength(turn.content ?? "", "utf8")).toBeLessThanOrEqual(10);
+      expect(turn.span.content_complete).toBe(false);
+    }
+
+    // 4. asOf gating: interpretationClock at times[2] hides round 3 & 4 admitted at times[3]/times[4]
+    const pastClockHandler = createMcpMemoryToolHandler({
+      ...createDeps(),
+      now: () => CLOCK,
+      fieldSource,
+      sourceSemanticInterpretationClock: times[2]
+    });
+    const gated = await pastClockHandler.call({
+      toolName: "soul.open_pointer",
+      arguments: { source_target: anchorTarget, adjacent_turns: 2 },
+      context: ctxA
+    });
+    expect(gated.ok).toBe(true);
+    if (!gated.ok) return;
+    const parsedGated = SoulOpenPointerResponseSchema.parse(gated.output);
+    expect(parsedGated.adjacent_context?.map(rootIdOf)).toEqual([
+      inserted[0]!.record_id,
+      inserted[1]!.record_id
+    ]);
+
+    // 5. Foreign-workspace caller cannot read WORKSPACE_A anchor or adjacent turns
+    const foreignCall = await handler.call({
+      toolName: "soul.open_pointer",
+      arguments: { source_target: anchorTarget, adjacent_turns: 2 },
+      context: { workspaceId: WORKSPACE_B, runId: "run-b", agentTarget: "codex", sessionId: "s-b" }
+    });
+    expect(foreignCall).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+
+    // 6. Erase-barrier exclusion on adjacent round 1 excludes prev_round_in_session without breaking next
+    erase.apply({
+      identity: hashLabeledIdentity("erase_barrier", [WORKSPACE_A, "source_record", inserted[1]!.record_id, ""], fieldContractSha256),
+      barrier_id: "erase-adj-r1",
+      workspace_id: WORKSPACE_A,
+      generation_id: null,
+      subject_kind: "source_record",
+      subject_id: inserted[1]!.record_id,
+      erased_at: CLOCK
+    });
+    const postErase = await handler.call({
+      toolName: "soul.open_pointer",
+      arguments: { source_target: anchorTarget, adjacent_turns: 2 },
+      context: ctxA
+    });
+    expect(postErase.ok).toBe(true);
+    if (!postErase.ok) return;
+    expect(SoulOpenPointerResponseSchema.parse(postErase.output).adjacent_context?.map(rootIdOf)).toEqual([
+      inserted[3]!.record_id,
+      inserted[4]!.record_id
+    ]);
   });
 });

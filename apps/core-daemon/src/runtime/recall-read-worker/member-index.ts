@@ -64,26 +64,24 @@ function renderLine(listing: Listing, inputs: MemberIndexInputs, source: SourceI
     const rows = listing.statements.map(statement => ({ statement, score: score(statement, inputs.conditions) }));
     rows.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity)
       || (a.statement.message_id < b.statement.message_id ? -1 : a.statement.message_id > b.statement.message_id ? 1 : 0));
-    const parts: string[] = [], shown = new Set<string>(), ids: string[] = [];
+    const parts: string[] = [], shown = new Set<string>();
     for (const { statement } of rows) {
       const text = (statement.role === "assistant" ? "assistant said " : "") + statement.text.trim();
       if (text.length === 0 || shown.has(text)) continue;
       shown.add(text); parts.push(text);
-      const id = statement.source.auxiliary?.artifact_id;
-      if (id !== undefined && ids.length < 64) ids.push(id);
     }
     const statements = parts.length > 0;
     const text = statements ? parts.join("; ") : listing.first_message?.trim();
     if (text) {
       return { label, root_id: source.target.root_id, date: listing.event_time === null ? null : listing.event_time.slice(0, 10),
         line: clipUtf8(text, MEMBER_INDEX_LINE_BYTES), producer: statements ? "source-statements-v1" : "first-message",
-        statement_ids: ids, in_pool: inPool, source_target: memberSourceTarget(source) };
+        in_pool: inPool, source_target: memberSourceTarget(source) };
     }
   }
   const fallback = retainedSourceText(inputs.database, source, ledger);
   if (fallback.length === 0) return null;
   return { label, root_id: source.target.root_id, date: null, line: clipUtf8(fallback, MEMBER_INDEX_LINE_BYTES),
-    producer: "first-message", statement_ids: [], in_pool: inPool, source_target: memberSourceTarget(source) };
+    producer: "first-message", in_pool: inPool, source_target: memberSourceTarget(source) };
 }
 
 /** Members after the delivered page: remaining pool, then Soft 1-hop neighbors, then overflow. */
