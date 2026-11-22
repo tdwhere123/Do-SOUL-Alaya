@@ -334,11 +334,11 @@ it("evaluates a sealed v1 snapshot from an older producer only under a matching 
   const boundManifestPath = join(root, "v1-bound-manifest.json");
   writeChainArtifact(boundManifestPath, {
     ...manifestBase,
-    conversations: [{ ...manifestBase.conversations[0]!, config: { ...manifestBase.conversations[0]!.config, consumer_revision: current } }]
+    conversations: [{ ...manifestBase.conversations[0]!, config: { ...manifestBase.conversations[0]!.config, consumer_revision: otherConsumer } }]
   });
   await expect(evaluateLocomoSnapshots(dataset, {
-    manifestPath: boundManifestPath, out: join(root, "eval-overwrite-consumer"), reader: "end_continuation", consumerRevision: otherConsumer
-  })).rejects.toMatchObject({ name: "AlayaError", code: "CONFLICT" });
+    manifestPath: boundManifestPath, out: join(root, "eval-overwrite-consumer"), reader: "end_continuation", consumerRevision: current
+  })).rejects.toMatchObject({ name: "AlayaError", code: "CONFLICT", message: expect.stringMatching(/already binds a different consumer revision/u) });
 
   const badDigest = sealedConfig.snapshot_sha256.startsWith("0")
     ? `1${sealedConfig.snapshot_sha256.slice(1)}` : `0${sealedConfig.snapshot_sha256.slice(1)}`;
