@@ -20,7 +20,11 @@ import {
   SoulMemorySearchResponseSchema,
   hashContentDigest,
   hashSourceRecordId,
+  hostSessionContainerKey,
+  hostSessionRoundSource,
+  sourceDisclosure,
   sourceIndexTarget,
+  type HostSessionMessage,
   type HostSourceDependency,
   type SourceRepresentation,
   type SoulMemorySearchResponseWire
@@ -28,6 +32,7 @@ import {
 import { digestOriginalQuery } from "../../../../../../packages/core/src/recall/conditional-field/query/compile-query-identity.js";
 import { QUERY_PROPOSAL_CORE_PRODUCER_ID } from "../../../../../../packages/core/src/recall/conditional-field/query/query-proposal-producer-registry.js";
 import {
+  EventPublisher,
   RecallService,
   createAuditedSourceAdmission,
   fieldContractSha256,
@@ -37,6 +42,7 @@ import { createConditionalFieldObserverReaders } from "../../../runtime/recall-r
 import {
   SqliteEventLogRepo,
   SqliteFieldSourceRecordRepo,
+  SqliteGardenTaskRepo,
   SqliteRunRepo,
   SqliteSourceIndexRepository,
   SqliteWorkspaceRepo,
@@ -45,6 +51,7 @@ import {
   prepareIndexedRecallProjection,
   type StorageDatabase
 } from "@do-soul/alaya-storage";
+import { createDaemonHostSessionCapture, MCP_HOST_SESSION_ISSUER } from "../../../garden/host-session/host-session-capture.js";
 import { createRecallHandler } from "../../../mcp-memory/recall/recall-usage-handlers.js";
 import { createDaemonFieldComposition } from "../../../runtime/field/field-composition.js";
 import { createRecallReadWorkerClient } from "../../../runtime/recall/recall-read-worker-client.js";
@@ -473,5 +480,268 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
     const rejectedPreviewKey = Object.keys(rejectedRes.previews)[0]!;
     expect(rejectedRes.previews[rejectedPreviewKey]).toBe(r1);
     await readersPort.acknowledge!(rejectedRes.preparation_id!, rejectedRes.index, new Map(Object.entries(rejectedRes.previews)));
+  }, 30_000);
+
+  it("extends live createDaemonHostSessionCapture 2-message host-session-v1 rounds across the user->assistant boundary on Page 1", async () => {
+    const env = await createEnvironment();
+    const eventLogRepo = new SqliteEventLogRepo(env.database);
+    const field = createDaemonFieldComposition({ database: env.database, eventLogRepo });
+    const notifier = { notifyEntry: async () => undefined, notify: async () => undefined };
+    const eventPublisher = new EventPublisher({
+      eventLogRepo,
+      runtimeNotifier: notifier,
+      runHotStateService: { apply: async () => undefined }
+    });
+    const gardenTaskRepo = new SqliteGardenTaskRepo(env.database.connection, eventPublisher);
+    const hostCapture = createDaemonHostSessionCapture({
+      stores: field.stores,
+      eventLogRepo,
+      runtimeNotifier: notifier,
+      gardenTaskRepo,
+      now: () => NOW,
+      warn: () => undefined
+    });
+
+    const userText = `needle daemon user prompt ${"u".repeat(374)}`;
+    const assistantText = `daemon assistant answer ${"a".repeat(426)}`;
+    const captured = await hostCapture.capture({
+      workspaceId: WORKSPACE,
+      runId: RUN,
+      issuer: MCP_HOST_SESSION_ISSUER,
+      request: {
+        container: { scope: "session", id: "live-host-session-complete" },
+        messages: [
+          {
+            message_id: "hs-u0",
+            position: 0,
+            role: "user",
+            content: userText,
+            completeness: "complete",
+            fidelity: "original_bytes",
+            host_reported_at: NOW,
+            semantic_dependencies: []
+          },
+          {
+            message_id: "hs-a1",
+            position: 1,
+            role: "assistant",
+            content: assistantText,
+            completeness: "complete",
+            fidelity: "original_bytes",
+            host_reported_at: NOW,
+            semantic_dependencies: []
+          }
+        ],
+        closes_tail: true
+      }
+    });
+    expect(captured.admitted_round_count).toBe(1);
+
+    const client = prepareLexicalAndOpenClient(env);
+    await client.ready();
+    const handler = createWireRecallHandler(client);
+    const context = { workspaceId: WORKSPACE, runId: RUN, agentTarget: "codex", sessionId: "session-live-hs" };
+    const response = await handler(SoulMemorySearchRequestSchema.parse({
+      query: "needle daemon user prompt",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "needle daemon user prompt", speaker: "user", anchors: ["needle"] }]
+      },
+      max_results: 4,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context);
+
+    expect(response.results).toHaveLength(1);
+    const expectedBody = `User: ${userText}\nAssistant: ${assistantText}`;
+    const expectedBytes = Buffer.byteLength(expectedBody, "utf8");
+    const row = response.results[0]!;
+    expect(row.content_preview).toBe(expectedBody);
+    expect(row.source_time).toEqual({ kind: "known", at: NOW });
+    expect(row.target).toMatchObject({
+      kind: "source_evidence",
+      span: {
+        content_start: 0,
+        content_end: expectedBytes,
+        retained_extent: "body",
+        original_complete: false
+      }
+    });
+    const decoded = SoulMemorySearchResponseSchema.parse(response);
+    expect(sourceDisclosure(decoded.results[0]!.source_disclosure!).source_representation).toBeUndefined();
+  }, 30_000);
+
+  it("refuses Next extension across a middle excerpt occurrence in host-session-v1 rounds", async () => {
+    const env = await createEnvironment();
+    const eventLogRepo = new SqliteEventLogRepo(env.database);
+    const field = createDaemonFieldComposition({ database: env.database, eventLogRepo });
+    const notifier = { notifyEntry: async () => undefined, notify: async () => undefined };
+    const eventPublisher = new EventPublisher({
+      eventLogRepo,
+      runtimeNotifier: notifier,
+      runHotStateService: { apply: async () => undefined }
+    });
+    const gardenTaskRepo = new SqliteGardenTaskRepo(env.database.connection, eventPublisher);
+    const hostCapture = createDaemonHostSessionCapture({
+      stores: field.stores,
+      eventLogRepo,
+      runtimeNotifier: notifier,
+      gardenTaskRepo,
+      now: () => NOW,
+      warn: () => undefined
+    });
+
+    // 1. Live createDaemonHostSessionCapture with [complete user, excerpt assistant] refuses to extend to the excerpt.
+    const capUser = `topaz amethyst quartz ${"u".repeat(378)}`;
+    const capExcerpt = `excerpt assistant reply ${"e".repeat(250)}`;
+    await hostCapture.capture({
+      workspaceId: WORKSPACE,
+      runId: RUN,
+      issuer: MCP_HOST_SESSION_ISSUER,
+      request: {
+        container: { scope: "session", id: "live-host-session-excerpt-pair" },
+        messages: [
+          {
+            message_id: "ex-pair-u0",
+            position: 0,
+            role: "user",
+            content: capUser,
+            completeness: "complete",
+            fidelity: "original_bytes",
+            host_reported_at: NOW,
+            semantic_dependencies: []
+          },
+          {
+            message_id: "ex-pair-a1",
+            position: 1,
+            role: "assistant",
+            content: capExcerpt,
+            completeness: "excerpt",
+            fidelity: "normalized",
+            host_reported_at: NOW,
+            semantic_dependencies: []
+          }
+        ],
+        closes_tail: true
+      }
+    });
+
+    // 2. A 3-message [complete user, excerpt assistant, complete user] host-session-v1 round
+    //    must refuse to jump from occ[0] across occ[1] (excerpt) to occ[2].end.
+    const container = { scope: "session", id: "live-host-session-3msg-excerpt" };
+    const containerKey = hostSessionContainerKey(container, fieldContractSha256);
+    const m0 = `beryl jasper cobalt ${"z".repeat(380)}`;
+    const m1 = `middle excerpt one ${"m".repeat(200)}`;
+    const m2 = `final complete two ${"f".repeat(220)}`;
+    const messages: readonly HostSessionMessage[] = [
+      {
+        message_id: "m3-0",
+        position: 0,
+        role: "user",
+        content: m0,
+        completeness: "complete",
+        fidelity: "original_bytes",
+        host_reported_at: NOW,
+        semantic_dependencies: []
+      },
+      {
+        message_id: "m3-1",
+        position: 1,
+        role: "assistant",
+        content: m1,
+        completeness: "excerpt",
+        fidelity: "normalized",
+        host_reported_at: NOW,
+        semantic_dependencies: []
+      },
+      {
+        message_id: "m3-2",
+        position: 2,
+        role: "user",
+        content: m2,
+        completeness: "complete",
+        fidelity: "original_bytes",
+        host_reported_at: NOW,
+        semantic_dependencies: []
+      }
+    ];
+    const rendered = hostSessionRoundSource(container, containerKey, 0, messages);
+    const admittedThree = await env.admission.admit(
+      {
+        workspace_id: WORKSPACE,
+        source_id: rendered.source_id,
+        source_version: rendered.source_version,
+        content_bytes: rendered.content,
+        evidence_object_id: null,
+        recorded_at: NOW,
+        event_time: rendered.event_time,
+        valid_from: null,
+        valid_to: null,
+        scope_class: "project",
+        spans: [],
+        host_occurrences: rendered.occurrences
+      },
+      { workspaceId: WORKSPACE, hostCapture: MCP_HOST_SESSION_ISSUER.binding }
+    );
+
+    const client = prepareLexicalAndOpenClient(env);
+    await client.ready();
+    const handler = createWireRecallHandler(client);
+    const context = { workspaceId: WORKSPACE, runId: RUN, agentTarget: "codex", sessionId: "session-excerpt-hs" };
+
+    const pairRes = await handler(SoulMemorySearchRequestSchema.parse({
+      query: "topaz amethyst quartz",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "topaz amethyst quartz", speaker: "user", anchors: ["topaz"] }]
+      },
+      max_results: 4,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context);
+    expect(pairRes.results).toHaveLength(1);
+    expect(pairRes.results[0]!.content_preview).toBe(`User: ${capUser}`);
+
+    const threeRes = await handler(SoulMemorySearchRequestSchema.parse({
+      query: "beryl jasper cobalt",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "beryl jasper cobalt", speaker: "user", anchors: ["beryl"] }]
+      },
+      max_results: 4,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context);
+    expect(threeRes.results).toHaveLength(1);
+    const expectedPrefix = `User: ${m0}`;
+    expect(threeRes.results[0]!.content_preview).toBe(expectedPrefix);
+    expect(threeRes.results[0]!.target).toMatchObject({
+      kind: "source_evidence",
+      root_id: admittedThree.record.identity,
+      span: {
+        content_start: 0,
+        content_end: Buffer.byteLength(expectedPrefix, "utf8"),
+        content_complete: false,
+        original_complete: false
+      }
+    });
   }, 30_000);
 });

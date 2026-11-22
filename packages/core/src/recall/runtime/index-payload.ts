@@ -358,9 +358,14 @@ export class BoundedIndexPayload {
     const existingPreview = this.previews.get(cacheKey);
     const meta = this.sourceMetadata[cacheKey];
     const boundaries = meta?.delivery_boundaries;
-    const bodyExtensible = span?.original_complete === true
-      || (meta?.source_disclosure !== undefined
-        && sourceDisclosure(meta.source_disclosure).source_representation?.kind === "canonical_projection");
+    const repKind = meta?.source_disclosure === undefined
+      ? undefined
+      : sourceDisclosure(meta.source_disclosure).source_representation?.kind;
+    const bodyExtensible = repKind !== "retained_excerpt" && (
+      span?.original_complete === true
+      || (boundaries?.status === "available" && (boundaries.spans.some(s => s.purpose === "message")
+        || (boundaries.spans.length === 0 && boundaries.first_end_offset !== undefined)))
+    );
     const reader = this.input.readers.sourceRoot;
     if (span === undefined || span.content_complete !== false || span.retained_extent !== "body"
       || !bodyExtensible || existingPreview === undefined || reader === undefined
@@ -439,7 +444,10 @@ export class BoundedIndexPayload {
     this.nativeVisits += depRead.resources.work;
     this.nativeBytes += depRead.resources.native_bytes;
     this.consumeSourceMemory(depRead.resources.memory_bytes, cacheKey);
-    return { safe: nextExtensionDependenciesSafe(depRead.exposure, target, span.content_start, nextEnd),
+    if (depRead.incomplete_occurrences === true) {
+      return { safe: false, work: depRead.resources.work };
+    }
+    return { safe: nextExtensionDependenciesSafe(depRead.exposure, target, span.content_start, span.content_end, nextEnd),
       work: depRead.resources.work };
   }
 
@@ -731,6 +739,7 @@ function nextExtensionDependenciesSafe(
   exposure: HostDependencyExposure,
   target: SourceEvidenceTarget,
   contentStart: number,
+  intervalStart: number,
   nextEnd: number
 ): boolean {
   if (exposure.status === "unknown" || exposure.roots.length === 0
@@ -738,7 +747,8 @@ function nextExtensionDependenciesSafe(
     return false;
   }
   if (exposure.roots.some(r => r.dependencies === undefined
-    || r.utf8_span[0] < contentStart || r.utf8_span[1] > nextEnd)) {
+    || r.utf8_span[0] < intervalStart || r.utf8_span[1] > nextEnd)
+    || !exposure.roots.some(r => r.utf8_span[1] === nextEnd)) {
     return false;
   }
   if (exposure.prerequisites.some(p => (p.status !== "delivered" && p.status !== "partial")

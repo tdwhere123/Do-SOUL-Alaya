@@ -80,7 +80,8 @@ function insertSourceRecord(
   sourceId: string,
   version: string,
   recordedAt: string,
-  body: string
+  body: string,
+  scopeClass: "project" | "global_domain" | "global_core" = "project"
 ) {
   const digest = hashContentDigest(body, fieldContractSha256);
   return records.insert({
@@ -100,7 +101,7 @@ function insertSourceRecord(
     valid_to: null,
     operator_id: "op-1",
     speaker: "user",
-    scope_class: "project",
+    scope_class: scopeClass,
     attribution_context: UNKNOWN_UTTERANCE_ATTRIBUTION,
     source_body: body
   });
@@ -311,10 +312,23 @@ describe("soul.open_pointer source_target boundary", () => {
       ["next_round_in_session", 1, bodies[3], { kind: "known", at: times[3] }]
     ]);
 
-    // 3. adjacent_turns: 2 returns chronological [prev(2), prev(1), next(1), next(2)]
-    const twoSteps = await handler.call({
+    // 3. Shared byte_budget enforcement: byte_budget=10 is exhausted by the 19 B anchor, yielding no adjacent turns.
+    const exhaustedBudget = await handler.call({
       toolName: "soul.open_pointer",
       arguments: { source_target: anchorTarget, adjacent_turns: 2, byte_budget: 10 },
+      context: ctxA
+    });
+    expect(exhaustedBudget.ok).toBe(true);
+    if (!exhaustedBudget.ok) return;
+    const parsedExhausted = SoulOpenPointerResponseSchema.parse(exhaustedBudget.output);
+    expect(Buffer.byteLength(parsedExhausted.content.content ?? "", "utf8")).toBeLessThanOrEqual(10);
+    expect(parsedExhausted.adjacent_context).toBeUndefined();
+
+    // 3b. adjacent_turns: 2 with byte_budget=60 returns chronological [prev(2), prev(1), next(1), next(2)]
+    // within aggregate byte_budget (primaryBytes + sum(adjacentBytes) <= 60).
+    const twoSteps = await handler.call({
+      toolName: "soul.open_pointer",
+      arguments: { source_target: anchorTarget, adjacent_turns: 2, byte_budget: 60 },
       context: ctxA
     });
     expect(twoSteps.ok).toBe(true);
@@ -328,10 +342,12 @@ describe("soul.open_pointer source_target boundary", () => {
       ["next_round_in_session", 1, inserted[3]!.record_id],
       ["next_round_in_session", 2, inserted[4]!.record_id]
     ]);
+    let totalTwoBytes = Buffer.byteLength(parsedTwo.content.content ?? "", "utf8");
     for (const turn of parsedTwo.adjacent_context ?? []) {
-      expect(Buffer.byteLength(turn.content ?? "", "utf8")).toBeLessThanOrEqual(10);
+      totalTwoBytes += Buffer.byteLength(turn.content ?? "", "utf8");
       expect(turn.span.content_complete).toBe(false);
     }
+    expect(totalTwoBytes).toBeLessThanOrEqual(60);
 
     // 4. asOf gating: interpretationClock at times[2] hides round 3 & 4 admitted at times[3]/times[4]
     const pastClockHandler = createMcpMemoryToolHandler({
@@ -382,5 +398,130 @@ describe("soul.open_pointer source_target boundary", () => {
       inserted[3]!.record_id,
       inserted[4]!.record_id
     ]);
+
+    // 7. Explicitly linked foreign-workspace and mismatched-scope_class records are excluded from adjacent_context.
+    const mismatchedScopeRec = insertSourceRecord(
+      records,
+      WORKSPACE_A,
+      "sess-adj:core-scope",
+      "v1",
+      times[2],
+      "Global core secret turn",
+      "global_core"
+    );
+    const linkHostileAdjacent = (assertionId: string, targetId: string) => {
+      db.connection.prepare(`
+        INSERT INTO relation_assertions (
+          assertion_id, workspace_id, admission_event_id, identity_key, anchors_json,
+          relation_kind, validity_json, admitted_at, formation_receipt_json
+        ) VALUES (?, ?, ?, ?, ?, 'prev_round_in_session', ?, ?, NULL)
+      `).run(
+        assertionId,
+        WORKSPACE_A,
+        `evt-${assertionId}`,
+        `key-${assertionId}`,
+        JSON.stringify({
+          source_anchor: { kind: "object", object_id: anchor.record_id },
+          target_anchor: { kind: "object", object_id: targetId }
+        }),
+        JSON.stringify({ kind: "open", valid_from: times[2] }),
+        times[2]
+      );
+      db.connection.prepare(`
+        INSERT INTO relation_assertion_evidence (
+          assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at
+        ) VALUES (?, ?, 'soul.field.source_record.admitted', ?, ?)
+      `).run(assertionId, `ev-${assertionId}`, `evt-src-${assertionId}`, times[2]);
+    };
+    linkHostileAdjacent("0000-hostile-scope", mismatchedScopeRec.record_id);
+    linkHostileAdjacent("0000-hostile-foreign", foreignRec.record_id);
+    const afterHostileLinks = await handler.call({
+      toolName: "soul.open_pointer",
+      arguments: { source_target: anchorTarget, adjacent_turns: 2 },
+      context: ctxA
+    });
+    expect(afterHostileLinks.ok).toBe(true);
+    if (!afterHostileLinks.ok) return;
+    const hostileContextIds = SoulOpenPointerResponseSchema.parse(afterHostileLinks.output).adjacent_context?.map(rootIdOf) ?? [];
+    expect(hostileContextIds).not.toContain(mismatchedScopeRec.record_id);
+    expect(hostileContextIds).not.toContain(foreignRec.record_id);
+    expect(hostileContextIds).toContain(inserted[3]!.record_id);
+  });
+
+  it("shares byte_budget across primary and multibyte UTF-8 adjacent_turns (1 and 2)", async () => {
+    const { db, records, eventLogRepo, assertionService, handler } = setupDb();
+    const times = [
+      "2026-09-01T10:00:00.000Z",
+      "2026-09-02T10:00:00.000Z",
+      "2026-09-03T10:00:00.000Z",
+      "2026-09-04T10:00:00.000Z",
+      "2026-09-05T10:00:00.000Z"
+    ] as const;
+    const anchorBody = "😀".repeat(120); // 480 B
+    const neighborBody = "😀".repeat(600); // 2400 B each
+    const inserted = await Promise.all(
+      times.map(async (ts, index) => {
+        const body = index === 2 ? anchorBody : neighborBody;
+        const rec = insertSourceRecord(records, WORKSPACE_A, `sess-utf8:r${index}`, "v1", ts, body);
+        await eventLogRepo.append({
+          event_type: "soul.field.source_record.admitted",
+          entity_type: "source_record",
+          entity_id: rec.record_id,
+          workspace_id: WORKSPACE_A,
+          run_id: "run-utf8",
+          caused_by: "test",
+          payload_json: {
+            record_id: rec.record_id,
+            source_id: rec.source_id,
+            source_version: rec.source_version,
+            content_digest: rec.content_digest,
+            recorded_at: ts,
+            event_time: ts
+          }
+        });
+        db.connection
+          .prepare(
+            `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+             VALUES (?, 'sess-utf8', ?, ?, 'session', 'sess-utf8', 'user', 'complete', 'original_bytes', ?, ?, 'run-utf8', 'test', ?, NULL, ?, ?)`
+          )
+          .run(WORKSPACE_A, `utf8-msg-${index}`, index, ts, rec.content_digest.replace(/^sha256:/u, ""), ts, index, rec.record_id);
+        return rec;
+      })
+    );
+    await materializeWorkspaceSessionStructuralRelations({
+      database: db,
+      assertionService,
+      workspaceId: WORKSPACE_A,
+      useSourceRecordedTime: true
+    });
+
+    const anchor = inserted[2]!;
+    const anchorTarget = {
+      root_kind: "source_record" as const,
+      root_id: anchor.record_id,
+      source_version: anchor.source_version,
+      content_digest: anchor.content_digest,
+      evidence_object_id: null
+    };
+    const ctx = { workspaceId: WORKSPACE_A, runId: "run-utf8", agentTarget: "codex", sessionId: "s-utf8" };
+
+    for (const adjacentTurns of [1, 2] as const) {
+      const res = await handler.call({
+        toolName: "soul.open_pointer",
+        arguments: { source_target: anchorTarget, adjacent_turns: adjacentTurns, byte_budget: 2048 },
+        context: ctx
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) continue;
+      const parsed = SoulOpenPointerResponseSchema.parse(res.output);
+      expect(parsed.content.content).not.toContain("\uFFFD");
+      let totalBytes = Buffer.byteLength(parsed.content.content ?? "", "utf8");
+      for (const turn of parsed.adjacent_context ?? []) {
+        expect(turn.content).not.toContain("\uFFFD");
+        totalBytes += Buffer.byteLength(turn.content ?? "", "utf8");
+      }
+      expect(totalBytes).toBeLessThanOrEqual(2048);
+      expect(parsed.adjacent_context?.length).toBeGreaterThan(0);
+    }
   });
 });

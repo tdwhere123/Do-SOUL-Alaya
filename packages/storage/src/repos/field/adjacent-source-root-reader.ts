@@ -9,6 +9,7 @@ import type { SourceRootRow, SqliteSourceRootRecallReader } from "./bounded-sour
 
 const NO_TIMELESS_POLICIES = new Set<string>();
 const RELATION_READ_LIMIT = 8;
+const MAX_ADJACENT_BYTES_PER_TURN = 4096;
 
 type AdjacentSourceRootEntry = Readonly<{
   readonly relation: "prev_round_in_session" | "next_round_in_session";
@@ -24,19 +25,38 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly rootId: string;
   readonly steps: 1 | 2;
   readonly asOf: string;
-  readonly byteBudgetPerTurn: number;
+  readonly remainingByteBudget: number;
+  readonly anchorScopeClass?: string | null;
 }>): readonly AdjacentSourceRootEntry[] {
-  const { relations, workspaceId, rootId, steps, asOf, byteBudgetPerTurn } = input;
-  if (relations === undefined) return [];
+  const { relations, workspaceId, rootId, steps, asOf, remainingByteBudget } = input;
+  if (relations === undefined || remainingByteBudget < 1) return [];
+  let resolvedScopeClass: string | null;
+  if (input.anchorScopeClass !== undefined) {
+    resolvedScopeClass = input.anchorScopeClass;
+  } else {
+    const anchorHead = input.records.findByIdBounded(workspaceId, rootId, 1, 0);
+    if (anchorHead === null || anchorHead.resourceLimited || anchorHead.record === null) return [];
+    resolvedScopeClass = anchorHead.record.scope_class ?? null;
+  }
   const seen = new Set<string>([rootId]);
+  let remainingBytes = Math.max(0, remainingByteBudget);
   const walkDirection = (
-    relation: "prev_round_in_session" | "next_round_in_session"
+    relation: "prev_round_in_session" | "next_round_in_session",
+    trailingSlots: number
   ): AdjacentSourceRootEntry[] => {
     const collected: AdjacentSourceRootEntry[] = [];
     let currentAnchor = rootId;
     for (let step = 1; step <= steps; step += 1) {
+      if (remainingBytes < 1) break;
+      const potentialSlots = (steps - step + 1) + trailingSlots;
+      const turnBudget = Math.min(
+        MAX_ADJACENT_BYTES_PER_TURN,
+        remainingBytes,
+        Math.max(1, Math.floor(remainingBytes / Math.max(1, potentialSlots)))
+      );
       const page = relations.read(workspaceId, currentAnchor, relation, RELATION_READ_LIMIT, RELATION_READ_LIMIT, null, asOf);
       let matched: AdjacentSourceRootEntry | null = null;
+      let budgetExhausted = false;
       for (const obs of page.observations) {
         const candidateId = obs.targetObjectId;
         if (
@@ -54,6 +74,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
           head.resourceLimited ||
           raw === null ||
           raw.source_body === null ||
+          (raw.scope_class ?? null) !== resolvedScopeClass ||
           (raw.valid_from !== null && (compareUtcInstants(raw.valid_from, asOf) ?? 1) > 0) ||
           (raw.valid_to !== null && (compareUtcInstants(asOf, raw.valid_to) ?? 0) >= 0)
         ) {
@@ -67,19 +88,25 @@ export function readAdjacentSourceRoots(input: Readonly<{
           content_digest: raw.content_digest,
           evidence_object_id: raw.evidence_object_id
         });
-        const opened = input.openCurrent(workspaceId, target, byteBudgetPerTurn, 0);
+        const opened = input.openCurrent(workspaceId, target, turnBudget, 0);
         if (opened.status !== "ok") continue;
+        if (!opened.row.content_complete && opened.row.content_end === 0) {
+          budgetExhausted = true;
+          break;
+        }
+        const usedBytes = Buffer.byteLength(opened.row.content ?? "", "utf8");
+        remainingBytes = Math.max(0, remainingBytes - usedBytes);
         seen.add(candidateId);
         matched = { relation, step: step as 1 | 2, row: opened.row };
         currentAnchor = candidateId;
         break;
       }
-      if (matched === null) break;
+      if (budgetExhausted || matched === null) break;
       collected.push(matched);
     }
     return collected;
   };
-  const previous = walkDirection("prev_round_in_session").reverse();
-  const next = walkDirection("next_round_in_session");
+  const previous = walkDirection("prev_round_in_session", steps).reverse();
+  const next = walkDirection("next_round_in_session", 0);
   return [...previous, ...next];
 }

@@ -166,7 +166,14 @@ export class SqliteSourceRootRecallReader {
     });
   }
 
-  public readAdjacentSourceTargets(input: { workspaceId: string; rootId: string; steps: 1 | 2; asOf: string; byteBudgetPerTurn: number }) {
+  public readAdjacentSourceTargets(input: {
+    workspaceId: string;
+    rootId: string;
+    steps: 1 | 2;
+    asOf: string;
+    remainingByteBudget: number;
+    anchorScopeClass?: string | null;
+  }) {
     return readAdjacentSourceRoots({ ...input, records: this.records, relations: this.relations,
       openCurrent: this.openCurrentSourceTarget.bind(this) });
   }

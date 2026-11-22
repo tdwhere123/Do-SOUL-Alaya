@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   ORDINARY_NATIVE_FIELD_RESULT_VERSION,
+  SourceSemanticResourceLedger,
   indexEntryCacheKey,
   memoryIndexEntry,
   sourceIndexEntry,
   type InformationIndex
 } from "@do-soul/alaya-protocol";
-import { encodeIndexResults } from "../../../recall/runtime/recall-page-encoding.js";
+import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "../../../recall/runtime/recall-page-encoding.js";
+import { preparedDeliveryId } from "../../../recall/runtime/index-continuation.js";
+import { fitProjectedRecallPage } from "../../../recall/runtime/recall-page-fit.js";
+import { defaultBudget, FAR_FUTURE_EXPIRY } from "../conditional-field/reference/deployment.fixture.js";
 
 function memoryPage(texts: readonly string[]) {
   const entries = texts.map((_text, index) => memoryIndexEntry({
@@ -124,13 +128,67 @@ describe("recall page encoding UTF-8 byte charges", () => {
     const previewBytes = Buffer.byteLength(text);
     expect(encoded[0]!.budget_state.token_estimate).toBeGreaterThan(previewBytes);
     expect(encoded[0]!.budget_state.token_estimate - previewBytes).toBe(
-      Buffer.byteLength(JSON.stringify({
-        source_disclosure: encoded[0]!.source_disclosure,
-        source_time: encoded[0]!.source_time
-      }))
+      Buffer.byteLength(JSON.stringify({ source_disclosure: encoded[0]!.source_disclosure }))
     );
     expect(encoded[0]!.budget_state.remaining_tokens).toBe(
       2_000 - encoded[0]!.budget_state.token_estimate
     );
+  });
+
+  it("enforces outer fitProjectedRecallPage max_encoded_bytes with source_time serialized", () => {
+    const text = "hello outer envelope";
+    const { index, previews } = sourcePage(text);
+    const request = {
+      workspace_id: "workspace",
+      query_text: "hello",
+      budget: defaultBudget(),
+      snapshot_id: index.snapshot_id,
+      interpretation_clock: index.as_of!,
+      as_of: index.as_of!,
+      expires_at: FAR_FUTURE_EXPIRY,
+      readers: {},
+      authorized_scopes: null
+    };
+    const encoded = encodeIndexResults(index, previews, 2_000);
+    const reframed = frameEncodedIndex(index, encoded);
+    const wire = encodeRecallPageResponse({
+      delivery_id: `delivery_${preparedDeliveryId("outer-source-time", reframed)}`,
+      index: reframed,
+      results: encoded,
+      active_constraints: [],
+      active_constraints_count: null,
+      active_constraints_completeness: "incomplete",
+      degradation_reason: null
+    });
+    expect(wire.results[0]?.source_time).toEqual({ kind: "unknown", reason: "unbound" });
+    const exactBytes = Buffer.byteLength(JSON.stringify(wire), "utf8");
+    const withoutSourceTime = {
+      ...wire,
+      results: wire.results.map(({ source_time: _omitted, ...rest }) => rest)
+    };
+    const withoutSourceTimeBytes = Buffer.byteLength(JSON.stringify(withoutSourceTime), "utf8");
+    expect(exactBytes).toBeGreaterThan(withoutSourceTimeBytes);
+
+    const fitsExact = fitProjectedRecallPage({
+      index,
+      previews,
+      metadata: {},
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 1_000_000 }),
+      request_digest: "outer-source-time",
+      request: { ...request, delivery_budget: { max_total_tokens: 2_000, max_encoded_bytes: exactBytes } }
+    });
+    expect(fitsExact.fits).toBe(true);
+    expect(fitsExact.bytes).toBe(exactBytes);
+    expect(fitsExact.bytes).toBeGreaterThan(encoded[0]!.budget_state.token_estimate);
+
+    const failsAtUnserializedMargin = fitProjectedRecallPage({
+      index,
+      previews,
+      metadata: {},
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 1_000_000 }),
+      request_digest: "outer-source-time",
+      request: { ...request, delivery_budget: { max_total_tokens: 2_000, max_encoded_bytes: withoutSourceTimeBytes } }
+    });
+    expect(failsAtUnserializedMargin.fits).toBe(false);
   });
 });

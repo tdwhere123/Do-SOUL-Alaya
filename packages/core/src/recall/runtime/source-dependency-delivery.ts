@@ -9,6 +9,7 @@ import { authorizeSourceIndexScope } from "./source-semantic-access.js";
 export type SourceDependencyDeliveryRead = Readonly<{
   exposure: HostDependencyExposure;
   resources: import("@do-soul/alaya-protocol").SourceIndexQueryResources;
+  incomplete_occurrences?: true;
 }>;
 
 type DependencyDeliveryInput = Readonly<{
@@ -42,6 +43,7 @@ class DependencyDeliveryRead {
   private readonly prerequisites: HostDependencyExposure["prerequisites"][number][] = [];
   private readonly pending: DependencyVisit[] = [];
   private status: HostDependencyExposure["status"] = "complete";
+  private incompleteOccurrences = false;
   private readonly admit: SourceIndexScopeAdmission = (scope, source) => {
     try { authorizeSourceIndexScope(scope, source, this.input.authorizedScopes); return "admitted"; }
     catch { return "denied"; }
@@ -76,10 +78,14 @@ class DependencyDeliveryRead {
   }
 
   private result(): SourceDependencyDeliveryRead {
-    return { exposure: { status: this.status, roots: this.roots, prerequisites: this.prerequisites }, resources: {
-      work: this.meter.spentWork, native_bytes: this.nativeBytes,
-      memory_bytes: this.meter.spentBytes, sql_internal_work: "unknown"
-    } };
+    return {
+      exposure: { status: this.status, roots: this.roots, prerequisites: this.prerequisites },
+      resources: {
+        work: this.meter.spentWork, native_bytes: this.nativeBytes,
+        memory_bytes: this.meter.spentBytes, sql_internal_work: "unknown"
+      },
+      ...(this.incompleteOccurrences ? { incomplete_occurrences: true as const } : {})
+    };
   }
 
   private readNative(reference: Parameters<NativeDependencyReader>[1], id: string | null,
@@ -109,7 +115,10 @@ class DependencyDeliveryRead {
       this.roots.push({ occurrence_id: occurrence.occurrence_id, utf8_span: occurrence.utf8_span,
         ...(this.input.continuation === undefined ? {} : { previously_delivered: true as const }),
         ...(dependencies === undefined ? {} : { dependencies }) });
-      if (!hostOccurrenceIsMessage(occurrence) || start < this.input.span[0] || end > this.input.span[1]) this.status = "partial";
+      if (!hostOccurrenceIsMessage(occurrence) || start < this.input.span[0] || end > this.input.span[1]) {
+        this.status = "partial";
+        this.incompleteOccurrences = true;
+      }
       if (dependencies === undefined) {
         this.status = this.roots.length === 1 && this.prerequisites.length === 0 ? "unknown" : "partial";
         continue;

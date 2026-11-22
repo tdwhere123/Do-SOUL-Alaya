@@ -82,7 +82,7 @@ export type {
   RecallExecutionParams
 } from "./recall-service-runner-types.js";
 
-const DEFAULT_WORK_UNITS = 10_000;
+const DEFAULT_WORK_UNITS = 200_000;
 const DEFAULT_MEMORY_BYTES = 1_000_000;
 const DEFAULT_RESERVE = 100;
 const DEFAULT_MIN_ENVELOPE = 10;

@@ -117,7 +117,7 @@ export function createAgentSurfaceRegistrar(
 
 export function createMcpMemoryToolOperations(input: McpMemoryOperationFactoryInput): McpMemoryToolOperations {
   return {
-    openPointer: (request, context) => openPointer(input.deps, request, context, () => input.interpretationClock ?? input.now()),
+    openPointer: (request, context) => openPointer(input.deps, request, context, input.now, input.interpretationClock),
     emitCandidateSignal: (request, context) => emitCandidateSignal(input, request, context),
     proposeMemoryUpdate: (request, context) => proposeMemoryUpdate(input.deps, request, context),
     reviewMemoryProposal: (request, context) => reviewMemoryProposal(input.deps, request, context),
@@ -135,7 +135,8 @@ async function openPointer(
   deps: McpMemoryToolHandlerDependencies,
   request: SoulOpenPointerRequest,
   context: McpMemoryToolCallContext,
-  now: () => string
+  now: () => string,
+  interpretationClock?: string
 ): Promise<SoulOpenPointerResponse> {
   if (request.source_target !== undefined) {
     if (deps.fieldSource === undefined) {
@@ -148,7 +149,7 @@ async function openPointer(
       ...(request.start_offset === undefined ? {} : { startOffset: request.start_offset }),
       ...(request.byte_budget === undefined ? {} : { byteBudget: request.byte_budget }),
       ...(request.adjacent_turns === undefined ? {} : { adjacentTurns: request.adjacent_turns }),
-      evaluatedAsOf: now()
+      evaluatedAsOf: interpretationClock ?? now()
     });
   }
   const objectId = request.object_id!;

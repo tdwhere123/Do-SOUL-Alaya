@@ -82,7 +82,7 @@ export function encodeIndexResults(index: InformationIndex, previews: ReadonlyMa
       ?? projectSourceDisclosure({ material_kind: entry.target.root_kind === "source_record" ? "original_body"
         : entry.target.span?.retained_extent === "gist" ? "retained_gist" : "retained_excerpt", evaluated_as_of: sourceClock(index) });
     const disclosedTime = disclosure === undefined ? undefined : sourceDisclosure(disclosure).source_time;
-    let disclosureBytes = disclosure === undefined ? 0 : Buffer.byteLength(JSON.stringify({ source_disclosure: disclosure, source_time: disclosedTime }));
+    let disclosureBytes = disclosure === undefined ? 0 : Buffer.byteLength(JSON.stringify({ source_disclosure: disclosure }));
     if (usePageDelta && disclosure !== undefined) {
       if (anchorDisclosure === undefined) {
         anchorDisclosure = disclosure;

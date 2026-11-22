@@ -28,6 +28,7 @@ type OpenSourceRootRow = Readonly<{
   readonly original_complete: boolean;
   readonly retained_extent: "body" | "excerpt" | "gist";
   readonly source_representation?: SourceRepresentation;
+  readonly scope_class?: string;
   readonly valid_from?: string | null;
   readonly valid_to?: string | null;
 }>;
@@ -56,7 +57,8 @@ export type SourceTargetOpenPort = Readonly<{
     readonly rootId: string;
     readonly steps: 1 | 2;
     readonly asOf: string;
-    readonly byteBudgetPerTurn: number;
+    readonly remainingByteBudget: number;
+    readonly anchorScopeClass?: string | null;
   }>): readonly AdjacentSourceRootEntry[] | Promise<readonly AdjacentSourceRootEntry[]>;
   isCurrentTarget(
     workspaceId: string,
@@ -119,15 +121,18 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
   if (!outcome.row.content_complete && outcome.row.content_end === startOffset) {
     throw new AlayaError("VALIDATION", "byte_budget cannot fit the UTF-8 character at start_offset.");
   }
+  const primaryBytes = Buffer.byteLength(outcome.row.content ?? "", "utf8");
+  const remainingBytes = Math.max(0, byteBudget - primaryBytes);
   const steps = input.adjacentTurns === 1 || input.adjacentTurns === 2 ? input.adjacentTurns : 0;
   const adjacentEntries =
-    (steps === 1 || steps === 2) && outcome.row.kind === "source_record" && input.reader.readAdjacentSourceTargets !== undefined
+    (steps === 1 || steps === 2) && remainingBytes > 0 && outcome.row.kind === "source_record" && input.reader.readAdjacentSourceTargets !== undefined
       ? await input.reader.readAdjacentSourceTargets({
           workspaceId: input.workspaceId,
           rootId: outcome.row.root_id,
           steps,
           asOf: input.evaluatedAsOf,
-          byteBudgetPerTurn: Math.min(byteBudget, 4096)
+          remainingByteBudget: remainingBytes,
+          ...(outcome.row.scope_class === undefined ? {} : { anchorScopeClass: outcome.row.scope_class })
         })
       : [];
   return buildSourceOpenPointerResponse(outcome.row, input.workspaceId, input.evaluatedAsOf, adjacentEntries);
