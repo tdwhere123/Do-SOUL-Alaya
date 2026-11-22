@@ -99,12 +99,13 @@ export async function runOpenAiLiveMcpCohort(input: {
   const answeredPath = input.answeredPath ?? join(input.workRoot, "answered.jsonl");
 
   const priorRows = loadCheckpointRows(checkpointPath);
-  const completedById = new Map<string, OpenAiLiveMcpCheckpointRow>();
+  const completedByKey = new Map<string, OpenAiLiveMcpCheckpointRow>();
+  const itemKey = (profile: string, id: string) => `${profile}:${id}`;
   let priorSpentUsd = 0;
   for (const row of priorRows) {
     priorSpentUsd += row.usd;
     if (row.status === "answered" || input.retryIncomplete !== true) {
-      completedById.set(row.question_id, row);
+      completedByKey.set(itemKey(row.caller_capability_profile, row.question_id), row);
     }
   }
 
@@ -124,10 +125,11 @@ export async function runOpenAiLiveMcpCohort(input: {
 
   let budgetStopped = false;
   for (const item of input.items) {
-    if (completedById.has(item.question_id)) continue;
+    const key = itemKey(item.caller_capability_profile, item.question_id);
+    if (completedByKey.has(key)) continue;
     turnAccumulator = { promptTokens: 0, cachedTokens: 0, completionTokens: 0, usd: 0 };
     const started = performance.now();
-    const sessionDir = join(input.workRoot, "sessions", openAiBatchDigest(item.question_id).slice(0, 24));
+    const sessionDir = join(input.workRoot, "sessions", openAiBatchDigest(key).slice(0, 24));
     mkdirSync(sessionDir, { recursive: true });
 
     let row: OpenAiLiveMcpCheckpointRow;
@@ -190,12 +192,12 @@ export async function runOpenAiLiveMcpCohort(input: {
     }
 
     appendFileSync(checkpointPath, `${JSON.stringify(row)}\n`, "utf8");
-    completedById.set(item.question_id, row);
+    completedByKey.set(key, row);
     if (budgetStopped) break;
   }
 
   const orderedRows = input.items
-    .map((item) => completedById.get(item.question_id))
+    .map((item) => completedByKey.get(itemKey(item.caller_capability_profile, item.question_id)))
     .filter((row): row is OpenAiLiveMcpCheckpointRow => row !== undefined);
   writeFileSync(
     answeredPath,

@@ -83,6 +83,7 @@ async function runBatchWorkload(
         plan_identity: workset.plan.identity,
         jobs: res.state.jobs.map((j) => ({ id: j.id, status: j.status, remoteJob: j.remoteJob, actualUsd: j.actualUsd })),
         session_map: res.sessionMapPath,
+        overlay_session_map: res.overlaySessionMapPath,
         receipts_dir: res.receiptsDir
       }) + "\n"
     );

@@ -178,7 +178,7 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
         conversation: {
           speaker_a: "Alice",
           speaker_b: "Bob",
-          session_1_date_time: "2023-06-01T12:00:00Z",
+          session_1_date_time: "12:00 pm on 1 June, 2023",
           session_1: [{ speaker: "Alice", dia_id: "D1:1", text: "I love hiking in Yosemite." }]
         },
         qa: [{ question: "Where does Alice love hiking?", answer: "Yosemite", evidence: ["D1:1"], category: 1 }]

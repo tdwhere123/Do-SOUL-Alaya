@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import {
   AlayaError,
@@ -11,6 +11,7 @@ import {
 import { SOURCE_STATEMENTS_PROMPT, assertSourceStatementSessionReceipt } from "@do-soul/alaya-soul";
 import { buildLongMemEvalSessionMessages, type LongMemEvalQuestion } from "../../../datasets/longmemeval/ingestion/dataset.js";
 import { extractSessions, type LocomoSample } from "../../../datasets/locomo/dataset.js";
+import { parseLocomoSessionDateTime } from "../../../datasets/locomo/native/host-session-import.js";
 import { buildLocomoSessionMessages } from "../../../datasets/locomo/runner-utils.js";
 import { inspectStatementResponse, sourceStatementRequests, sourceStatementSession } from "../../extraction/source-statement-request.js";
 import { replaceBytesDurable } from "../../extraction/fill/manifest/durable-exclusive-publication.js";
@@ -107,6 +108,7 @@ const ChunkReceiptSchema = z
     session_id: z.string(),
     chunk_index: z.number().int().nonnegative(),
     request: z.unknown(),
+    source_statement: z.object({ request: z.unknown() }).optional(),
     raw_json: z.string(),
     receipt: z.unknown(),
     admitted_statements: z.number().int().nonnegative(),
@@ -148,14 +150,21 @@ export function locomoSourceOccurrences(conversations: readonly LocomoSample[]):
   const out: SourceStatementOccurrenceInput[] = [];
   for (const conv of conversations) {
     const sessions = extractSessions(conv.conversation);
-    for (let sessionIndex = 0; sessionIndex < sessions.length; sessionIndex += 1) {
-      const session = sessions[sessionIndex]!;
-      const messages = buildLocomoSessionMessages(session);
+    for (const session of sessions) {
+      if (session.date_time === null) {
+        throw new AlayaError("VALIDATION", "missing LoCoMo session timestamp");
+      }
+      const timestamp = parseLocomoSessionDateTime(session.date_time);
+      const ordinal = Number(session.session_id.slice("session_".length));
+      if (!Number.isSafeInteger(ordinal) || ordinal < 1) {
+        throw new AlayaError("VALIDATION", "invalid LoCoMo session ordinal");
+      }
+      const messages = buildLocomoSessionMessages(session, timestamp);
       if (messages.length === 0) continue;
       out.push({
         occurrenceId: `${conv.sample_id}:${session.session_id}`,
         sampleId: conv.sample_id,
-        sessionIndex,
+        sessionIndex: ordinal - 1,
         sessionKey: session.session_id,
         messages
       });
@@ -273,6 +282,7 @@ export async function executeSourceStatementsBatch(input: {
 }): Promise<{
   readonly state: OpenAiBatchState;
   readonly sessionMapPath: string;
+  readonly overlaySessionMapPath: string;
   readonly receiptsDir: string;
 }> {
   const receiptsDir = join(input.workRoot, "receipts");
@@ -281,6 +291,7 @@ export async function executeSourceStatementsBatch(input: {
   mkdirSync(chunksDir, { recursive: true });
   mkdirSync(sessionsDir, { recursive: true });
   const sessionMapPath = join(input.workRoot, "session-map.jsonl");
+  const overlaySessionMapPath = join(input.workRoot, "overlay-session-map.jsonl");
   writeFileSync(
     sessionMapPath,
     input.workset.sessionMap.map((entry) => JSON.stringify(entry)).join("\n") +
@@ -313,6 +324,7 @@ export async function executeSourceStatementsBatch(input: {
         session_id: chunk.sessionId,
         chunk_index: chunk.chunkIndex,
         request: chunk.source,
+        source_statement: { request: chunk.source },
         raw_json: content,
         receipt: inspected.receipt,
         admitted_statements: inspected.admitted,
@@ -335,7 +347,22 @@ export async function executeSourceStatementsBatch(input: {
     }
   });
 
-  return { state, sessionMapPath, receiptsDir };
+  if (input.operation === "import" || input.operation === "resume") {
+    const overlayLines: string[] = [];
+    for (const entry of input.workset.sessionMap) {
+      const qid = entry.question_id ?? entry.sample_id;
+      if (qid === undefined || entry.session_index === undefined) continue;
+      for (const cid of entry.custom_ids) {
+        const chunkFile = resolve(chunksDir, `${cid}.json`);
+        if (existsSync(chunkFile)) {
+          overlayLines.push(JSON.stringify({ question_id: qid, session_index: entry.session_index, cache_file: chunkFile }));
+        }
+      }
+    }
+    writeFileSync(overlaySessionMapPath, overlayLines.join("\n") + (overlayLines.length > 0 ? "\n" : ""), "utf8");
+  }
+
+  return { state, sessionMapPath, overlaySessionMapPath, receiptsDir };
 }
 
 function maybeSealSessionReceipt(input: {

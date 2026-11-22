@@ -80,10 +80,18 @@ function questionInput({ questionDate, sample }: NativeLocomoConversation, qa: L
 }
 
 function firstPageQaInput(metadata: ReturnType<typeof questionInput>["metadata"], row: OrdinaryRecallQueryRow) {
+  const base = {
+    ...metadata,
+    question_id: metadata.questionId,
+    question_type: metadata.questionType,
+    is_abstention: metadata.isAbstention,
+    question_date: metadata.questionDate,
+    gold_answer: metadata.goldAnswer
+  };
   const page = row.pages[0];
   const output = page?.observation === "observed" ? page.output : null;
   if (output === null || page?.public_call === null || page?.public_call === undefined) {
-    return { ...metadata, pageStatus: "unavailable", renderedContext: null, delivered: [], memberIndex: [], disclosureCodec: null };
+    return { ...base, pageStatus: "unavailable", renderedContext: null, delivered: [], memberIndex: [], member_index: [], disclosureCodec: null };
   }
   const wire = SoulMemorySearchResponseWireSchema.parse(readBenchMcpToolOutput("soul.recall", page.public_call.response));
   const delivered = output.results.map(({ target, content_preview, source_disclosure }, index) => {
@@ -93,7 +101,7 @@ function firstPageQaInput(metadata: ReturnType<typeof questionInput>["metadata"]
   });
   const memberIndex = output.member_index ?? [];
   const renderedContext = [buildQaAnswerContext(delivered), `Member index:\n${JSON.stringify(memberIndex)}`].join("\n\n");
-  return { ...metadata, pageStatus: "observed", renderedContext, delivered, memberIndex,
+  return { ...base, pageStatus: "observed", renderedContext, delivered, memberIndex, member_index: memberIndex,
     disclosureCodec: wire.index?.representation?.disclosure_codec ?? null };
 }
 
@@ -102,8 +110,9 @@ function textMcpQuestionDescriptors(question: ReturnType<typeof questionInput>, 
   return TextMcpCallerCapabilityProfileSchema.options.map(caller_capability_profile => ({
     contract: TEXT_MCP_CONSUMER_CONTRACT, caller_capability_profile, question_id: question.metadata.questionId,
     question_type: question.metadata.questionType, is_abstention: question.metadata.isAbstention,
-    question_date: question.metadata.questionDate, category: question.metadata.category,
-    snapshot_path: config.snapshot_path, snapshot_sha256: config.snapshot_sha256, workspace_id: config.workspace_id,
+    question: question.metadata.question, question_date: question.metadata.questionDate,
+    gold_answer: question.metadata.goldAnswer, category: question.metadata.category,
+    config, snapshot_path: config.snapshot_path, snapshot_sha256: config.snapshot_sha256, workspace_id: config.workspace_id,
     chain_config: join(dirname(config.snapshot_path), "chain-config.json"), query: question.query,
     host_issued_initial_recall: false,
     recall_dispatch_defaults: { result_kind_view: "source_only", source_observed_at: question.metadata.questionDate }

@@ -32,6 +32,7 @@ export const JudgeInputRowSchema = z
     context_chars: z.number().int().nonnegative().optional(),
     context_clipped: z.boolean().optional(),
     cohort: z.string().optional(),
+    caller_capability_profile: z.string().optional(),
     category: z.union([z.number().int(), z.string()]).optional(),
     status: z.string().optional()
   })
@@ -47,6 +48,7 @@ export interface JudgeInputRow {
   readonly context_chars?: number;
   readonly context_clipped?: boolean;
   readonly cohort?: string;
+  readonly caller_capability_profile?: string;
   readonly category?: number | string;
   readonly status?: string;
 }
@@ -103,7 +105,8 @@ export function prepareOfficialJudgeBatchWorkset(input: {
       goldAnswer: row.gold_answer,
       modelAnswer: row.model_answer
     });
-    const customId = `judge_${openAiBatchDigest(`${row.cohort ?? ""}:${row.question_id}`).slice(0, 48)}`;
+    const profileTag = row.caller_capability_profile ? `${row.caller_capability_profile}:` : "";
+    const customId = `judge_${openAiBatchDigest(`${row.cohort ?? ""}:${profileTag}${row.question_id}`).slice(0, 48)}`;
     if (rowsByCustomId.has(customId)) {
       throw new AlayaError("VALIDATION", `duplicate official-judge question_id ${row.question_id}`);
     }
@@ -119,7 +122,7 @@ export function prepareOfficialJudgeBatchWorkset(input: {
     };
     lines.push({
       customId,
-      unitKeys: [`judge:${row.cohort ?? "default"}:${row.question_id}`],
+      unitKeys: [`judge:${row.cohort ?? "default"}:${profileTag}${row.question_id}`],
       requestSha256: openAiBatchDigest(JSON.stringify(body)),
       body
     });
