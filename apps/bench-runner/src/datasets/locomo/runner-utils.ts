@@ -40,11 +40,11 @@ export function buildLocomoSeedContent(turn: LocomoTurn): string {
     .join(" ");
 }
 
-/** Both named participants are humans; their original speaker names stay in source text.
- * Non-ISO session dates remain sidecar provenance, not invented timestamp precision.
+/** Both named participants are humans; their names stay in source text.
+ * The native importer supplies its normalized source clock. Legacy callers retain their ISO-only input.
  */
-export function buildLocomoSessionMessages(session: LocomoSession): readonly ConversationMessage[] {
-  const recorded = IsoDatetimeStringSchema.safeParse(session.date_time);
+export function buildLocomoSessionMessages(session: LocomoSession, recordedAt = session.date_time): readonly ConversationMessage[] {
+  const recorded = IsoDatetimeStringSchema.safeParse(recordedAt);
   return session.turns.map(turn => ({ message_id: turn.dia_id, role: "user", content: buildLocomoSeedContent(turn),
     ...(recorded.success ? { created_at: recorded.data } : {}) }));
 }

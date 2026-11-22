@@ -18,8 +18,9 @@ import {
   buildOrdinaryRecallRequest, mapOrdinaryRecallScope
 } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import {
-  executeOrdinaryRecallEntry, ordinaryEntryStatusReason
+  executeOrdinaryRecallEntry
 } from "../../../runs/recall-measurement/ordinary/ordinary-entry-execution.js";
+import { ordinaryEntryStatusReason } from "../../../runs/recall-measurement/ordinary/ordinary-entry-policy.js";
 import { admitOrdinaryEntryCursor, type OrdinaryEntryCursorSeen }
   from "../../../runs/recall-measurement/ordinary/ordinary-entry-policy.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";

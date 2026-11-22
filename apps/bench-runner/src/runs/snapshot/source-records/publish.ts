@@ -4,22 +4,22 @@ import { z } from "zod";
 import { fieldContractSha256, type FieldFormationStores } from "@do-soul/alaya-core";
 import type { SourceSemanticHostPreparation } from "@do-soul/alaya-soul";
 import { AlayaError, HOST_SESSION_CONTRACT, IsoDatetimeStringSchema, canonicalJson,
-  sourceSemanticInterpretationIdentity, type HostScopedReference,
+  sourceSemanticInterpretationIdentity,
   SourceRecordIdentitySchema, SourceSemanticInterpretationSchema } from "@do-soul/alaya-protocol";
 import {
   closeCachedDatabase, initDatabase, openReadOnlyDatabase, sourceRecordFromRow,
   SqliteFieldSourceRecordRepo
 } from "@do-soul/alaya-storage";
-import { startBenchDaemon } from "../../../harness/daemon.js";
 import type { ExtractionRequestProfile } from "../../extraction/request-profile.js";
 import { hashRegularFileNoFollow } from "../bound-file.js";
-import { currentBenchScope, trackBenchBody, trackBenchOperation, refuseBenchWorkAfterCancel } from "../../../harness/daemon-task.js";
-import { checkpointAndCopyBenchDb, cloneCachedSealedSnapshot } from "../freeze/db-copy.js";
+import { currentBenchScope, trackBenchOperation, refuseBenchWorkAfterCancel } from "../../../harness/daemon-task.js";
+import { cloneCachedSealedSnapshot } from "../freeze/db-copy.js";
 import { withSnapshotPublishLock } from "../freeze/publish-lock.js";
 import { atomicWriteJson, BENCH_DAEMON_DB_FILENAME } from "../materialize.js";
 import { censusCompleteSourceRecords, censusNativeSourceRecords, type SourceCensus, type SourceCensusRecord } from "./census.js";
 import { readVerifiedNativeSourceSnapshot } from "./native.js";
-import { captureLongMemEvalWindow, longMemEvalSessionContainer } from "../../../datasets/longmemeval/ingestion/host-session-import.js";
+import { longMemEvalSessionContainer } from "../../../datasets/longmemeval/ingestion/host-session-import.js";
+import { captureHostSessionSnapshot, hostSessionPublicationContainer } from "./host-session-publication.js";
 import { resolveSourceRecordsImportEffects, type SourceRecordsImportEffects } from "./import-effects.js";
 import { readBoundedCanonicalUtf8Artifact } from "../../extraction/cache-audit/bounded-artifact-reader.js";
 import { EXTRACTION_OPEN_SEMANTICS_GENERATION, sourceSemanticArtifactPreparations,
@@ -297,44 +297,10 @@ async function admitCensusSources(
   preparations: ReadonlyMap<string, HostPreparation>,
   input: Readonly<{ recordedAt: string; workspaceId: string; runId: string; importEffects: SourceRecordsImportEffects | undefined }>
 ): Promise<SourcePublicationDisposition[]> {
-  const daemon = await startBenchDaemon({
-    ...input.importEffects, dataDirRoot, workspaceId: input.workspaceId, runId: input.runId,
-    embeddingMode: "disabled", fieldProjectionAdmissionMode: "explicit_checkpoint", hostSessionReceiptTime: input.recordedAt
-  });
-  const failures = new Map<string, string>();
-  try {
-    const admit = async () => {
-      refuseBenchWorkAfterCancel();
-      for (const capture of census.flatMap(population => population.host_sessions ?? [])) {
-        for (const request of capture.requests) {
-          const container = containerLabel(request.container);
-          // A failed window may retain pending intents; later windows would leave a publication gap.
-          if (failures.has(container)) continue;
-          try {
-            await captureLongMemEvalWindow(() => daemon.captureHostSession(request, capture.issuer), refuseBenchWorkAfterCancel);
-          } catch (error) {
-            refuseBenchWorkAfterCancel();
-            if (error instanceof AlayaError && error.code === "CANCELLED") throw error;
-            failures.set(container, error instanceof Error ? error.message.slice(0, 300) : String(error));
-          }
-          refuseBenchWorkAfterCancel();
-        }
-      }
-      await daemon.checkpointFieldProjection();
-      refuseBenchWorkAfterCancel();
-    };
-    const scope = currentBenchScope();
-    await (scope === undefined ? admit() : trackBenchBody(scope, admit));
-  } finally {
-    await daemon.shutdown();
-  }
-  refuseBenchWorkAfterCancel();
-  checkpointAndCopyBenchDb(join(dataDirRoot, BENCH_DAEMON_DB_FILENAME), snapshotPath);
+  const failures = await captureHostSessionSnapshot({ dataDirRoot, snapshotPath, recordedAt: input.recordedAt,
+    workspaceId: input.workspaceId, runId: input.runId, importEffects: input.importEffects,
+    captures: census.flatMap(population => population.host_sessions ?? []) });
   return capturedDispositions(snapshotPath, census, preparations, input.workspaceId, failures);
-}
-
-function containerLabel(container: HostScopedReference): string {
-  return canonicalJson([container.scope, container.id]);
 }
 
 /** Each census round is the captured root of its session, or rejected with that session's capture failure. */
@@ -351,7 +317,7 @@ function capturedDispositions(snapshotPath: string, census: readonly SourceCensu
         source_interpretation: "absent" as const, publication: "not_attempted" as const };
       const row = records.findCurrent(workspaceId, source.source_id);
       if (row === null) {
-        return { ...base, admission: "rejected", admission_reason: failures.get(containerLabel(
+        return { ...base, admission: "rejected", admission_reason: failures.get(hostSessionPublicationContainer(
           longMemEvalSessionContainer(source.question_id!, source.session_index!))) ?? "host session capture admitted no round root" };
       }
       const record = sourceRecordFromRow(row);

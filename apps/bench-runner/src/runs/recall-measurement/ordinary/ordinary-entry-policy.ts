@@ -56,3 +56,48 @@ export function admitOrdinaryEntryCursor(
   if (facts.issued_continuation != null) seen.continuations.add(canonicalJson(facts.issued_continuation));
   return null;
 }
+
+/** Status text follows the structured stop and last page; it must not claim a continuation was issued. */
+export function ordinaryEntryStatusReason(
+  status: OrdinaryRecallQueryRow["status"], stopCause: OrdinaryRecallQueryRow["stop_cause"],
+  last: Readonly<{
+    observation: OrdinaryRecallQueryRow["pages"][number]["observation"];
+    response_state: OrdinaryRecallQueryRow["pages"][number]["response_state"];
+    reason: string | null;
+  }> | undefined
+): string {
+  if (status === "complete") {
+    return stopCause === "occupancy_tail_exhausted"
+      ? "ordinary public occupancy tail exhausted" : "ordinary public membership window captured";
+  }
+  if (status === "partial") return partialStatusReason(stopCause, last);
+  if (status === "failed") return last?.reason ?? pageUnobservedReason(last?.response_state ?? "unknown");
+  if (last?.response_state === "transport_error") return "ordinary public soul.recall transport did not yield an envelope";
+  return "ordinary public soul.recall did not supply required first-exposure or source-interval evidence";
+}
+
+function partialStatusReason(
+  stopCause: OrdinaryRecallQueryRow["stop_cause"],
+  last: Readonly<{ observation: OrdinaryRecallQueryRow["pages"][number]["observation"]; response_state: OrdinaryRecallQueryRow["pages"][number]["response_state"]; reason: string | null }> | undefined
+): string {
+  if (stopCause === "no_issued_continuation") {
+    return "ordinary public membership issued no continuation before ten occupied slots";
+  }
+  if (stopCause === "membership_page_bound") {
+    return "ordinary public membership reached the page bound before ten occupied slots";
+  }
+  if (stopCause === "terminal_index") {
+    return "ordinary public membership stopped at a terminal index before ten occupied slots";
+  }
+  if (last?.observation !== "observed") {
+    return last?.reason ?? pageUnobservedReason(last?.response_state ?? "unknown");
+  }
+  return last.reason ?? "ordinary public membership repeated a cursor or delivery position";
+}
+
+export function pageUnobservedReason(responseState: OrdinaryRecallQueryRow["pages"][number]["response_state"]): string {
+  if (responseState === "invalid_response") return "ordinary public soul.recall captured an invalid envelope or output";
+  if (responseState === "public_error") return "ordinary public soul.recall returned an error envelope";
+  if (responseState === "transport_error") return "ordinary public soul.recall transport did not yield an envelope";
+  return "ordinary public soul.recall did not supply required first-exposure or source-interval evidence";
+}

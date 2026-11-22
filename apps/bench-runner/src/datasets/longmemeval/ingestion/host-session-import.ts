@@ -1,11 +1,14 @@
 import {
-  AlayaError, HOST_SESSION_LIMITS, HostSessionCaptureRequestSchema, type HostScopedReference, type HostSessionCaptureRequest,
+  HOST_SESSION_LIMITS, HostSessionCaptureRequestSchema, type HostScopedReference, type HostSessionCaptureRequest,
   type HostSessionCaptureResponse
 } from "@do-soul/alaya-protocol";
 import type { HostSessionIssuer } from "../../../../../core-daemon/src/garden/host-session/host-session-capture.js";
 import { assertVerifiedLongMemEvalDatasetMembership, type LoadedLongMemEvalDataset } from "./fetch.js";
 import { conversationRole, type LongMemEvalQuestion } from "./dataset.js";
 import { requireLongMemEvalTimestamp } from "./source-time.js";
+import { captureHostSessionWindow } from "../../../runs/snapshot/source-records/host-session-publication.js";
+
+export { captureHostSessionWindow as captureLongMemEvalWindow };
 
 export const LONGMEMEVAL_HOST_SESSION_PRODUCER = "longmemeval-structured-source";
 const UNVERIFIED_LONGMEMEVAL_HOST_SESSION_PRODUCER = "longmemeval-unverified-source";
@@ -61,27 +64,9 @@ export async function importLongMemEvalQuestion(
 ): Promise<readonly HostSessionCaptureResponse[]> {
   const responses: HostSessionCaptureResponse[] = [];
   for (const session of longMemEvalHostSessionRequests(question)) {
-    for (const request of session.requests) responses.push(await captureLongMemEvalWindow(() => capture(request, issuer)));
+    for (const request of session.requests) responses.push(await captureHostSessionWindow(() => capture(request, issuer)));
   }
   return responses;
-}
-
-/** Publication consumers finish each accepted window before checkpointing its sources. */
-export async function captureLongMemEvalWindow(capture: () => Promise<HostSessionCaptureResponse>,
-  checkCancellation: () => void = () => undefined): Promise<HostSessionCaptureResponse> {
-  checkCancellation();
-  const first = await capture();
-  let result = first, admitted = first.admitted_round_count;
-  while ((result.pending_round_count ?? 0) > 0) {
-    checkCancellation();
-    const previous = result.pending_round_count!;
-    result = await capture();
-    if ((result.pending_round_count ?? 0) >= previous) {
-      throw new AlayaError("UNAVAILABLE", "host session publication made no recovery progress");
-    }
-    admitted += result.admitted_round_count;
-  }
-  return { ...first, admitted_round_count: admitted, pending_round_count: result.pending_round_count };
 }
 
 /** A message over the capture limit is retained as an honest leading excerpt, never silently dropped. */
