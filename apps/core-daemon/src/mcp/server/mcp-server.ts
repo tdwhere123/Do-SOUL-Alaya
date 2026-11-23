@@ -14,8 +14,11 @@ import {
   type Tool
 } from "@modelcontextprotocol/sdk/types.js";
 import {
+  SoulOpenPointerPassageResponseSchema,
+  SoulRecallPassageResponseSchema,
   isPassageToolOutput,
-  renderPassageToolOutputText
+  renderPassageOpenPointerText,
+  renderPassageRecallText
 } from "@do-soul/alaya-protocol";
 import {
   SOUL_RECALL_CALLER_GUIDANCE,
@@ -191,20 +194,57 @@ export async function callAlayaMcpMemoryTool(
     };
   }
 
-  const payload = {
-    ok: true,
-    tool_name: result.tool_name,
-    output: result.output
-  };
-  const text =
-    (result.tool_name === "soul.recall" || result.tool_name === "soul.open_pointer") &&
-    isPassageToolOutput(result.output)
-      ? renderPassageToolOutputText(result.output)
-      : JSON.stringify(payload);
-  return {
-    content: [{ type: "text", text }],
-    structuredContent: payload
-  };
+  try {
+    let output: unknown = result.output;
+    let text: string;
+    if (result.tool_name === "soul.recall" && isPassageEnvelopeCandidate(output)) {
+      const validated = SoulRecallPassageResponseSchema.parse(output);
+      output = validated;
+      text = renderPassageRecallText(validated);
+    } else if (result.tool_name === "soul.open_pointer" && isPassageEnvelopeCandidate(output)) {
+      const validated = SoulOpenPointerPassageResponseSchema.parse(output);
+      output = validated;
+      text = renderPassageOpenPointerText(validated);
+    } else {
+      text = JSON.stringify({
+        ok: true,
+        tool_name: result.tool_name,
+        output
+      });
+    }
+    const payload = {
+      ok: true,
+      tool_name: result.tool_name,
+      output
+    };
+    return {
+      content: [{ type: "text", text }],
+      structuredContent: payload
+    };
+  } catch (error) {
+    options.warn?.("MCP passage response formatting failed", {
+      error: error instanceof Error ? error.message : String(error),
+      toolName: result.tool_name
+    });
+    const payload = {
+      ok: false as const,
+      error: {
+        code: "INTERNAL" as const,
+        message: "Unexpected MCP tool failure"
+      }
+    };
+    return {
+      isError: true,
+      content: [{ type: "text", text: JSON.stringify(payload) }],
+      structuredContent: payload
+    };
+  }
+}
+
+function isPassageEnvelopeCandidate(output: unknown): boolean {
+  if (output === null || typeof output !== "object" || Array.isArray(output)) return false;
+  if (isPassageToolOutput(output)) return true;
+  return (output as { readonly response_view?: unknown }).response_view === "passage";
 }
 
 export async function runAlayaMcpStdioServer(

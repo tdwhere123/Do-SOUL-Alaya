@@ -14,7 +14,6 @@ import {
   buildIndexEntryLookup,
   CompactByteSpanSchema,
   consumeMatchingIndexEntry,
-  projectCompactProductUpdate,
   toCompactSourceTarget
 } from "./mcp-memory-search-compact.js";
 import {
@@ -26,12 +25,11 @@ import { type SoulOpenPointerResponse } from "./mcp-open-pointer-types.js";
 import {
   SoulOpenPointerPassageResponseSchema, SoulRecallPassageResponseSchema,
   type PassageCoverage, type PassageDependencyExposure, type PassageFragment, type PassageGovernedItem,
-  type PassageItem, type PassageSharedQualifiers, type PassageSourceDisclosure, type PassageSourceItem,
-  type PassageSourceLookupReason, type SoulOpenPointerPassageResponse, type SoulRecallPassageResponse
+  type PassageItem, type PassageProductUpdate, type PassageSharedQualifiers, type PassageSourceDisclosure,
+  type PassageSourceItem, type PassageSourceLookupReason, type SoulOpenPointerPassageResponse,
+  type SoulRecallPassageResponse
 } from "./mcp-passage.js";
 
-const PAYLOAD_OMITTED_MARKER = "[payload omitted]";
-const EMPTY_SOURCE_MARKER = "[empty source]";
 const DISCLOSURE_FIELDS = [
   "material_kind", "source_binding", "source_representation",
   "evaluated_as_of", "validity", "temporal_state", "proof_use"
@@ -52,6 +50,7 @@ export function projectPassageRecallResponse(wire: SoulMemorySearchResponseWire)
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
   const indexLookup = buildIndexEntryLookup(wire.index?.entries);
   const decodedDisclosures = decodeRowDisclosures(wire.results);
+  const sourceLabels = buildVisibleSourceLabelLookup(wire);
   const rawItems = wire.results.map((row, offset) =>
     projectRecallPassageItem(row, decodedDisclosures[offset], consumeMatchingIndexEntry(row, indexLookup), offset + 1)
   );
@@ -76,7 +75,7 @@ export function projectPassageRecallResponse(wire: SoulMemorySearchResponseWire)
       continuation: wire.index.continuation
     }),
     ...(wire.product_updates === undefined ? {} : {
-      product_updates: wire.product_updates.map(projectCompactProductUpdate)
+      product_updates: wire.product_updates.map((update) => projectPassageProductUpdate(update, sourceLabels))
     }),
     ...(shared_qualifiers === undefined ? {} : { shared_qualifiers }),
     items,
@@ -123,8 +122,7 @@ export function projectPassageOpenPointerResponse(
     payloadAvailable: response.content.content !== null || response.content.span?.content_complete === true,
     span: response.content.span,
     sourceTime: response.content.source_time,
-    disclosure,
-    preserveEmptyRequestedOffset: true
+    disclosure
   });
   const adjacent = (response.adjacent_context ?? []).map((adj, idx) => {
     const binding = isLabelMode ? options.adjacent_bindings?.[idx] : undefined;
@@ -143,8 +141,7 @@ export function projectPassageOpenPointerResponse(
         payloadAvailable: adj.content !== null || adj.span.content_complete === true,
         span: adj.span,
         sourceTime: adj.source_time,
-        disclosure: adjDisclosure,
-        preserveEmptyRequestedOffset: true
+        disclosure: adjDisclosure
       })
     };
   });
@@ -184,12 +181,14 @@ function projectRecallPassageItem(
   rank: number
 ): PassageItem {
   if (row.target.kind !== "source_evidence") {
+    const payloadUnavailable = row.payload_available === false;
     return {
       kind: governedKind(row.object_kind),
       rank,
       object_id: row.object_id ?? row.target.object_id,
       object_kind: row.object_kind,
-      text: row.content_preview,
+      ...(row.payload_available === undefined ? {} : { payload_available: row.payload_available }),
+      text: payloadUnavailable ? null : row.content_preview,
       ...(row.pending_incomplete === undefined ? {} : { pending_incomplete: row.pending_incomplete }),
       ...(row.staged_warnings === undefined || row.staged_warnings.length === 0
         ? {} : { staged_warnings: sanitizeWarnings(row.staged_warnings) }),
@@ -199,26 +198,29 @@ function projectRecallPassageItem(
       ...(row.evidence_pointers.length === 0 ? {} : { evidence_pointers: row.evidence_pointers })
     };
   }
-  const hasPayload = row.payload_available !== false &&
-    row.content_preview !== PAYLOAD_OMITTED_MARKER &&
-    row.target.span !== undefined;
-  const text = row.content_preview === EMPTY_SOURCE_MARKER ? null : row.content_preview;
+  const span = row.target.span;
+  const payloadAvailable = row.payload_available !== false && span !== undefined;
+  const text = span !== undefined && span.content_end > span.content_start ? row.content_preview : null;
   return projectSourceSliceItem({
     rank,
     label: `R${String(rank).padStart(2, "0")}`,
     text,
-    payloadAvailable: hasPayload,
-    span: row.target.span,
+    payloadAvailable,
+    span,
     sourceTime: row.source_time,
     disclosure: disclosure === undefined ? undefined : toPassageDisclosure(disclosure),
     match: indexEntry?.navigation?.location,
     support: indexEntry?.navigation?.evidence_variant?.support_span,
     dependencies: sanitizeDependencyExposure(row.semantic_dependencies),
     pendingIncomplete: row.pending_incomplete,
-    warnings: sanitizeWarnings(row.staged_warnings, row.target.root_id),
+    warnings: sanitizeWarnings(
+      row.staged_warnings,
+      row.target.root_id,
+      row.target.content_digest,
+      row.target.workspace_id
+    ),
     lookupReasons: row.source_lookup_reasons?.map(sanitizeLookupReason),
-    evidencePointers: row.evidence_pointers,
-    preserveEmptyRequestedOffset: row.content_preview === EMPTY_SOURCE_MARKER
+    evidencePointers: row.evidence_pointers
   });
 }
 
@@ -253,7 +255,6 @@ function projectSourceSliceItem(input: Readonly<{
   readonly warnings?: StagedWarningArray;
   readonly lookupReasons?: readonly PassageSourceLookupReason[];
   readonly evidencePointers?: readonly string[];
-  readonly preserveEmptyRequestedOffset: boolean;
 }>): PassageSourceItem {
   const coverageAndFragments = deriveCoverageAndFragments(input);
   return {
@@ -281,7 +282,6 @@ function deriveCoverageAndFragments(input: Readonly<{
   readonly text: string | null;
   readonly payloadAvailable: boolean;
   readonly span?: SourceDeliveredSpan;
-  readonly preserveEmptyRequestedOffset: boolean;
 }>): { readonly payload_available: boolean; readonly fragments: readonly PassageFragment[]; readonly coverage: PassageCoverage } {
   const span = input.span;
   const fidelity: PassageCoverage["original_fidelity"] = span === undefined
@@ -302,7 +302,8 @@ function deriveCoverageAndFragments(input: Readonly<{
     }
   });
   if (!input.payloadAvailable || span === undefined) return unavailable(span?.retained_extent ?? "unknown");
-  if (span.content_end === span.content_start && span.content_complete) {
+  if (span.content_end === span.content_start) {
+    if (!span.content_complete) return unavailable(span.retained_extent);
     const moreBefore = span.content_start > 0;
     return {
       payload_available: true,
@@ -314,11 +315,11 @@ function deriveCoverageAndFragments(input: Readonly<{
         more_after: false,
         next_offset: moreBefore ? 0 : null,
         original_fidelity: fidelity,
-        ...(input.preserveEmptyRequestedOffset ? { requested_offset: span.content_start } : {})
+        requested_offset: span.content_start
       }
     };
   }
-  if (span.content_end <= span.content_start || input.text === null || input.text.length === 0) {
+  if (span.content_end < span.content_start || input.text === null || input.text.length === 0) {
     return unavailable(span.retained_extent);
   }
   const moreBefore = span.content_start > 0;
@@ -331,7 +332,7 @@ function deriveCoverageAndFragments(input: Readonly<{
       retained_extent: span.retained_extent,
       more_before: moreBefore,
       more_after: moreAfter,
-      next_offset: moreAfter ? span.content_end : moreBefore ? 0 : null,
+      next_offset: moreBefore ? 0 : moreAfter ? span.content_end : null,
       original_fidelity: fidelity
     }
   };
@@ -472,11 +473,21 @@ function sanitizeDependencyExposure(
   };
 }
 
-function sanitizeWarnings(warnings: StagedWarningArray | undefined, rootId?: string): StagedWarningArray | undefined {
+function sanitizeWarnings(
+  warnings: StagedWarningArray | undefined,
+  rootId?: string,
+  contentDigest?: string,
+  workspaceId?: string
+): StagedWarningArray | undefined {
   if (warnings === undefined) return undefined;
   return warnings.map((warning) => {
     const targetId = warning.target_object_id;
-    const hideTarget = targetId !== undefined && (targetId === rootId || targetId.startsWith("sha256:"));
+    const hideTarget = targetId !== undefined && (
+      targetId === rootId ||
+      targetId === contentDigest ||
+      targetId === workspaceId ||
+      targetId.startsWith("sha256:")
+    );
     if (!hideTarget) return warning;
     const { target_object_id: _omitted, ...rest } = warning;
     return rest;
@@ -491,5 +502,73 @@ function sanitizeLookupReason(
     predicate_key: reason.predicate_key,
     arguments: reason.arguments,
     qualifiers: reason.qualifiers
+  };
+}
+
+function buildVisibleSourceLabelLookup(wire: SoulMemorySearchResponseWire): ReadonlyMap<string, string> {
+  const labels = new Map<string, string>();
+  for (let offset = 0; offset < wire.results.length; offset += 1) {
+    const row = wire.results[offset]!;
+    if (row.target.kind !== "source_evidence") continue;
+    const key = sourceUpdateLookupKey(row.target);
+    if (!labels.has(key)) {
+      labels.set(key, `R${String(offset + 1).padStart(2, "0")}`);
+    }
+  }
+  for (const line of wire.member_index ?? []) {
+    if (line.source_target === undefined) continue;
+    const key = sourceUpdateLookupKey(line.source_target);
+    if (!labels.has(key)) {
+      labels.set(key, line.label);
+    }
+  }
+  return labels;
+}
+
+function sourceUpdateLookupKey(target: Readonly<{
+  readonly root_kind: string;
+  readonly root_id: string;
+  readonly source_version: string;
+  readonly content_digest: string;
+  readonly evidence_object_id?: string | null;
+}>): string {
+  return stableCanonicalStringify({
+    root_kind: target.root_kind,
+    root_id: target.root_id,
+    source_version: target.source_version,
+    content_digest: target.content_digest,
+    evidence_object_id: target.evidence_object_id ?? null
+  });
+}
+
+function projectPassageProductUpdate(
+  update: NonNullable<SoulMemorySearchResponseWire["product_updates"]>[number],
+  sourceLabels: ReadonlyMap<string, string>
+): PassageProductUpdate {
+  const target = update.product.target;
+  if (target.kind === "memory_entry") {
+    return {
+      ...update,
+      product: {
+        ...update.product,
+        target: {
+          kind: target.kind,
+          object_id: target.object_id,
+          source_revision: target.source_revision
+        }
+      }
+    };
+  }
+  const label = sourceLabels.get(sourceUpdateLookupKey(target));
+  return {
+    ...update,
+    product: {
+      ...update.product,
+      target: {
+        kind: "source_evidence",
+        ...(label === undefined ? {} : { label }),
+        ...(target.evidence_object_id === undefined ? {} : { evidence_object_id: target.evidence_object_id })
+      }
+    }
   };
 }

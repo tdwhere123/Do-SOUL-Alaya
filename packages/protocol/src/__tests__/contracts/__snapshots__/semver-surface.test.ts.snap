@@ -74,9 +74,10 @@ soul:mcp-types.ts#PassageDependencyExposureSchema(prerequisites,roots,status)#1d
 soul:mcp-types.ts#PassageDirectoryAttributionSchema(end_byte,opening_quote,recorded_role,start_byte,status)#5e9f293
 soul:mcp-types.ts#PassageDirectoryEntrySchema(attribution,continuity,date,in_pool,kind,label,line,producer,statement_ids)#9333998
 soul:mcp-types.ts#PassageFragmentSchema(end_byte,opening_quote,recorded_role,start_byte,text)#b730d3a
-soul:mcp-types.ts#PassageGovernedItemSchema(domain_tags,evidence_pointers,evidence_refs,excerpt,gist,kind,object_id,object_kind,pending_incomplete,rank,source_lookup_reasons,staged_warnings,text,text_disclosures)#532eb8c
-soul:mcp-types.ts#PassageItemSchema()#a3e8034
+soul:mcp-types.ts#PassageGovernedItemSchema(domain_tags,evidence_pointers,evidence_refs,excerpt,gist,kind,object_id,object_kind,payload_available,pending_incomplete,rank,source_lookup_reasons,staged_warnings,text,text_disclosures)#0e208db
+soul:mcp-types.ts#PassageItemSchema()#cde2c9a
 soul:mcp-types.ts#PassageOriginalFidelitySchema()#c08f56d|enum=original_body|reduced|unknown
+soul:mcp-types.ts#PassageProductUpdateSchema(previous_revision,product,revision,schema_version,update_kind)#55be989
 soul:mcp-types.ts#PassageRetainedExtentSchema()#0fe11de|enum=body|excerpt|gist|none|unknown
 soul:mcp-types.ts#PassageSharedQualifiersSchema(semantic_dependencies,source_disclosure)#e67f5b6
 soul:mcp-types.ts#PassageSourceDependencyRefSchema(occurrence_id,source_id)#7f30e5c
@@ -84,6 +85,7 @@ soul:mcp-types.ts#PassageSourceDisclosureSchema(evaluated_as_of,material_kind,pr
 soul:mcp-types.ts#PassageSourceItemSchema(continuity,coverage,evidence_pointers,fragments,kind,label,match,open_at,payload_available,pending_incomplete,rank,recorded_role,semantic_dependencies,source_disclosure,source_lookup_reasons,source_target,source_time,staged_warnings,support)#e595975
 soul:mcp-types.ts#PassageSourceLookupReasonSchema(arguments,kind,predicate_key,qualifiers)#77f8d8d
 soul:mcp-types.ts#PassageSourceLookupReasonsSchema()#80b90c7
+soul:mcp-types.ts#PassageSourceProductTargetSchema(evidence_object_id,kind,label)#b4693a2
 soul:mcp-types.ts#PassageSourceRepresentationSchema()#ed74423
 soul:mcp-types.ts#PassageTriStateBoolSchema()#fa10811
 soul:mcp-types.ts#RecallLabelSchema()#40f1f7c
@@ -134,7 +136,7 @@ soul:mcp-types.ts#SoulMemorySearchResponseSchema(active_constraints,active_const
 soul:mcp-types.ts#SoulMemorySearchResponseWireSchema(active_constraints,active_constraints_completeness,active_constraints_count,capture_execution,capture_identity,degradation_reason,delivery_id,delivery_path,index,member_index,order_status,page_purpose,product_updates,protocol_version,ranking_authority,results,total_count)#2b17f5c
 soul:mcp-types.ts#SoulOpenPointerAdjacentTurnSchema(content,relation,source_disclosure,source_time,span,step,target)#9fe4ea2
 soul:mcp-types.ts#SoulOpenPointerContentSchema(content,domain_tags,evidence_refs,excerpt,gist,object_id,object_kind,schema_version,source_disclosure,source_time,span,text_disclosures)#f156bc2
-soul:mcp-types.ts#SoulOpenPointerPassageResponseSchema(adjacent,as_of,delivery_id,item,label,passage_kind,passage_version,response_view)#c43d6cc
+soul:mcp-types.ts#SoulOpenPointerPassageResponseSchema(adjacent,as_of,delivery_id,item,label,passage_kind,passage_version,response_view)#09d73d2
 soul:mcp-types.ts#SoulOpenPointerRequestSchema(adjacent_turns,byte_budget,delivery_id,label,object_id,response_view,source_target,start_offset)#c7e58e3
 soul:mcp-types.ts#SoulOpenPointerResponseSchema(adjacent_context,content,object_id,object_kind,target)#e844db5
 soul:mcp-types.ts#SoulPendingProposalSummarySchema(assigned_at,assigned_reviewer_identity,created_at,deadline_at,is_overdue,proposal_id,proposal_operation,proposed_change_summary,proposed_changes,target_object_id,target_object_kind)#33cd2a2
@@ -143,7 +145,7 @@ soul:mcp-types.ts#SoulProposeEdgeResponseSchema(proposal_id,status)#6b20a6f
 soul:mcp-types.ts#SoulProposeMemoryUpdateRequestSchema()#c8985c0
 soul:mcp-types.ts#SoulProposeMemoryUpdateResponseSchema(proposal_id,status)#9fc8076
 soul:mcp-types.ts#SoulRecallHostContextSchema(tokenizer_hint)#378010f
-soul:mcp-types.ts#SoulRecallPassageResponseSchema(active_constraints,active_constraints_completeness,active_constraints_count,as_of,completeness,continuation,degradation_reason,delivery_id,directory,items,order_status,page_purpose,passage_kind,passage_version,product_updates,protocol_version,response_view,shared_qualifiers,total_count)#2943b24
+soul:mcp-types.ts#SoulRecallPassageResponseSchema(active_constraints,active_constraints_completeness,active_constraints_count,as_of,completeness,continuation,degradation_reason,delivery_id,directory,items,order_status,page_purpose,passage_kind,passage_version,product_updates,protocol_version,response_view,shared_qualifiers,total_count)#c0b6cc8
 soul:mcp-types.ts#SoulRecallPayloadContinuationSchema()#98eb8df
 soul:mcp-types.ts#SoulRecallTokenizerHintSchema()#affc1f5|enum=approx_chars_per_token|cl100k|o200k
 soul:mcp-types.ts#SoulReportContextUsageRequestSchema(delivered_objects,delivery_id,per_anchor_usage,reason,source_observed_at,turn_digest,turn_index,usage_state,used_object_ids,witness_reports)#a9131c4

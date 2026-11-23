@@ -393,7 +393,7 @@ function projectCompactProductTarget(
   return projectCompactSourceEvidenceTarget(target);
 }
 
-export function projectCompactProductUpdate(
+function projectCompactProductUpdate(
   update: NonNullable<SoulMemorySearchResponseWire["product_updates"]>[number]
 ): z.infer<typeof CompactProductUpdateSchema> {
   return {

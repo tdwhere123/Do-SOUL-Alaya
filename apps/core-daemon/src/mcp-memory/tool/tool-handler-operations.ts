@@ -282,16 +282,14 @@ function bindAdjacentPassageNeighbors(input: Readonly<{
     }
   }
   if (offPage.length > 0) {
-    const childDeliveryId = `delivery_${input.generateId()}`;
-    input.deliveryLabelStore.recordChildDelivery({
+    const child = input.deliveryLabelStore.recordChildDelivery({
       workspaceId: input.workspaceId,
       parentDeliveryId: input.parentDeliveryId,
-      childDeliveryId,
-      asOf: input.asOf,
+      createChildDeliveryId: () => `delivery_${input.generateId()}`,
       entries: offPage.map((entry) => ({ label: entry.label, sourceTarget: entry.sourceTarget }))
     });
     for (const entry of offPage) {
-      bindings[entry.idx] = { delivery_id: childDeliveryId, label: entry.label };
+      bindings[entry.idx] = { delivery_id: child.deliveryId, label: entry.label };
     }
   }
   return bindings.filter((b): b is { readonly delivery_id: string; readonly label: string } => b !== undefined);

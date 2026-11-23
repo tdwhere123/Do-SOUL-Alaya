@@ -714,4 +714,90 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
       })
     ).toThrow(/Duplicate label R01/u);
   });
+
+  it("reuses identical child deliveries across 255+ repeated off-page reads without evicting unrelated deliveries and enforces parent clock", () => {
+    const store = createRecallDeliveryLabelStore({ maxDeliveries: 256 });
+    const makeTarget = (id: string) => ({
+      kind: "source_evidence" as const,
+      workspace_id: "ws-1",
+      root_kind: "source_record" as const,
+      root_id: id,
+      source_version: "v1",
+      content_digest: sha256Hex(id),
+      evidence_object_id: null
+    });
+    const wireRow = (target: ReturnType<typeof makeTarget>) => ({
+      object_kind: "source_evidence",
+      target,
+      relevance_score: 0.9,
+      content_preview: "preview",
+      evidence_pointers: [],
+      selection_reason: "Requested",
+      source_channels: ["conditional_field"],
+      score_factors: { activation: 0.9, relevance: 0.9 },
+      budget_state: {
+        token_estimate: 10, max_entries: 10, max_total_tokens: 2000,
+        remaining_entries: 9, remaining_tokens: 1990, within_budget: true
+      }
+    });
+
+    const unrelatedTarget = makeTarget("root-unrelated");
+    const parentTarget = makeTarget("root-parent");
+    const offPageTarget = makeTarget("root-offpage");
+    store.record({ workspaceId: "ws-1", deliveryId: "d-unrelated", asOf: CLOCK, results: [wireRow(unrelatedTarget)] });
+    store.record({ workspaceId: "ws-1", deliveryId: "d-parent", asOf: CLOCK, results: [wireRow(parentTarget)] });
+
+    let seq = 0;
+    const firstChild = store.recordChildDelivery({
+      workspaceId: "ws-1",
+      parentDeliveryId: "d-parent",
+      createChildDeliveryId: () => `child_${++seq}`,
+      entries: [{ label: "R01", sourceTarget: offPageTarget }]
+    });
+    expect(firstChild.deliveryId).toBe("child_1");
+    expect(firstChild.asOf).toBe(CLOCK);
+
+    for (let i = 0; i < 300; i += 1) {
+      const reused = store.recordChildDelivery({
+        workspaceId: "ws-1",
+        parentDeliveryId: "d-parent",
+        createChildDeliveryId: () => `child_${++seq}`,
+        entries: [{ label: "R01", sourceTarget: offPageTarget }]
+      });
+      expect(reused.deliveryId).toBe("child_1");
+    }
+    expect(seq).toBe(1);
+    expect(store.resolve("ws-1", "d-unrelated", "R01")).toMatchObject({
+      status: "found",
+      sourceTarget: { root_id: "root-unrelated" }
+    });
+    expect(store.resolve("ws-1", "child_1", "R01")).toMatchObject({
+      status: "found",
+      sourceTarget: { root_id: "root-offpage" },
+      asOf: CLOCK
+    });
+
+    // Missing parent fails with NOT_FOUND; mismatched clock fails with CONFLICT.
+    expect(() =>
+      store.recordChildDelivery({
+        workspaceId: "ws-1",
+        parentDeliveryId: "d-missing",
+        createChildDeliveryId: () => "child_missing",
+        entries: [{ label: "R01", sourceTarget: offPageTarget }]
+      })
+    ).toThrow(expect.objectContaining({ code: "NOT_FOUND" }));
+
+    expect(() =>
+      store.recordChildDelivery({
+        workspaceId: "ws-1",
+        parentDeliveryId: "d-parent",
+        createChildDeliveryId: () => "child_clock_mismatch",
+        asOf: "2026-09-12T10:00:00.000Z",
+        entries: [{ label: "R01", sourceTarget: offPageTarget }]
+      })
+    ).toThrow(expect.objectContaining({
+      code: "CONFLICT",
+      message: "Child delivery clock must match parent delivery clock"
+    }));
+  });
 });

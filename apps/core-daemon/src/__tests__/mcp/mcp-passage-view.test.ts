@@ -1,8 +1,17 @@
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { access, constants as fsConstants, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createBenchDaemonConfigDirectoryLease,
+  planBenchDaemonConfigDirectory
+} from "../../../../bench-runner/src/harness/daemon/daemon-config-directory.js";
 
 const isolation = await vi.hoisted(async () => {
   const { installProviderFreeBoundary } = await import("../../../../../scripts/test-support/provider-free/provider-free-boundary.js");
@@ -277,8 +286,52 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
         expect((followAdj.content as Array<{ type: string; text: string }>)[0]!.text)
           .toBe(renderPassageToolOutputText(followAdjParsed));
 
-        // 3. Empty-at-end open read preserves requested_offset and more_after: false.
+        // 2b. Real stdio pipe byte-limited partial read (byte_budget: 24) + follow-up read completing the body.
+        const partialCall = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: {
+            delivery_id: passagePage.delivery_id,
+            label: "R01",
+            byte_budget: 24,
+            response_view: "passage"
+          }
+        });
+        expect(partialCall.isError).toBeUndefined();
+        const partialPassage = SoulOpenPointerPassageResponseSchema.parse(
+          (partialCall.structuredContent as { ok: true; output: unknown }).output
+        );
+        if (partialPassage.item.kind !== "source_passage") throw new Error("expected source_passage");
+        expect(partialPassage.item.coverage.more_before).toBe(false);
+        expect(partialPassage.item.coverage.more_after).toBe(true);
+        const splitOffset = partialPassage.item.coverage.next_offset!;
+        expect(splitOffset).toBeGreaterThan(0);
+        expect(splitOffset).toBeLessThanOrEqual(24);
+        expect(partialPassage.item.coverage.covered_intervals).toEqual([{ start_byte: 0, end_byte: splitOffset }]);
+        expect((partialCall.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toContain(`[GAP | bytes ${splitOffset}.. | unread suffix; next_offset=${splitOffset}]`);
+
+        const tailCall = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: {
+            delivery_id: passagePage.delivery_id,
+            label: "R01",
+            start_offset: splitOffset,
+            response_view: "passage"
+          }
+        });
+        expect(tailCall.isError).toBeUndefined();
+        const tailPassage = SoulOpenPointerPassageResponseSchema.parse(
+          (tailCall.structuredContent as { ok: true; output: unknown }).output
+        );
+        if (tailPassage.item.kind !== "source_passage") throw new Error("expected source_passage");
+        expect(tailPassage.item.coverage.more_before).toBe(true);
+        expect(tailPassage.item.coverage.more_after).toBe(false);
+        expect(tailPassage.item.coverage.next_offset).toBe(0);
         if (openPassage.item.kind !== "source_passage") throw new Error("expected source_passage");
+        expect(`${partialPassage.item.fragments[0]!.text}${tailPassage.item.fragments[0]!.text}`)
+          .toBe(openPassage.item.fragments[0]!.text);
+
+        // 3. Empty-at-end open read preserves requested_offset and more_after: false.
         const endOffset = openPassage.item.coverage.covered_intervals[0]!.end_byte;
         const emptyEndCall = await client.callTool({
           name: "soul.open_pointer",
@@ -350,7 +403,7 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
         expect((legacyOpen.content as Array<{ type: string; text: string }>)[0]!.text)
           .toBe(JSON.stringify(legacyOpen.structuredContent));
 
-        // 6. Error paths (unknown/cross-workspace label) stay JSON + isError: true.
+        // 6. Error paths (unknown label + real cross-workspace invocation) stay JSON + isError: true.
         const errCall = await client.callTool({
           name: "soul.open_pointer",
           arguments: { delivery_id: passagePage.delivery_id, label: "R99", response_view: "passage" }
@@ -358,6 +411,36 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
         expect(errCall.isError).toBe(true);
         expect((errCall.content as Array<{ type: string; text: string }>)[0]!.text)
           .toBe(JSON.stringify(errCall.structuredContent));
+
+        const foreignServer = createAlayaMcpServer({
+          memoryToolHandler: handler,
+          contextProvider: () => ({
+            workspaceId: "ws-foreign",
+            runId: null,
+            agentTarget: "codex",
+            sessionId: "foreign-session"
+          })
+        });
+        const foreignClient = new Client({ name: "foreign-client", version: "test" }, { capabilities: {} });
+        const [foreignClientTransport, foreignServerTransport] = InMemoryTransport.createLinkedPair();
+        await foreignServer.connect(foreignServerTransport);
+        await foreignClient.connect(foreignClientTransport);
+        try {
+          const crossWorkspaceCall = await foreignClient.callTool({
+            name: "soul.open_pointer",
+            arguments: { delivery_id: passagePage.delivery_id, label: "R01", response_view: "passage" }
+          });
+          expect(crossWorkspaceCall.isError).toBe(true);
+          expect(crossWorkspaceCall.structuredContent).toMatchObject({
+            ok: false,
+            error: { code: "NOT_FOUND" }
+          });
+          expect((crossWorkspaceCall.content as Array<{ type: string; text: string }>)[0]!.text)
+            .toBe(JSON.stringify(crossWorkspaceCall.structuredContent));
+        } finally {
+          await foreignClient.close();
+          await foreignServer.close();
+        }
 
         // 7. CLI `alaya tools call` emits valid machine-readable JSON on stdout even for response_view: "passage".
         const cli = createCliBridgeForTest(handler, WS);
@@ -530,4 +613,98 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
       }
     });
   }, 30_000);
+
+  it("emits valid machine-readable passage JSON on stdout from the real built CLI subprocess (bin/alaya.mjs)", async () => {
+    const binPath = fileURLToPath(new URL("../../../../../bin/alaya.mjs", import.meta.url));
+    const bridgeDistPath = fileURLToPath(
+      new URL("../../../../../apps/core-daemon/dist/cli/bridge.js", import.meta.url)
+    );
+    await access(bridgeDistPath, fsConstants.R_OK);
+
+    const tempRoot = await mkdtemp(join(tmpdir(), "alaya-passage-cli-"));
+    const configLease = createBenchDaemonConfigDirectoryLease(planBenchDaemonConfigDirectory(tempRoot));
+    await configLease.prepare();
+
+    const runCli = (args: readonly string[], env: NodeJS.ProcessEnv) =>
+      new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [binPath, ...args], {
+          cwd: tempRoot,
+          env,
+          stdio: ["ignore", "pipe", "pipe"]
+        });
+        let stdout = "";
+        let stderr = "";
+        const timeout = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error(`Built CLI timed out: node bin/alaya.mjs ${args.join(" ")}`));
+        }, 45_000);
+        child.stdout.on("data", (chunk: Buffer | string) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on("data", (chunk: Buffer | string) => {
+          stderr += chunk.toString();
+        });
+        child.on("error", (error) => {
+          clearTimeout(timeout);
+          reject(error);
+        });
+        child.on("close", (code) => {
+          clearTimeout(timeout);
+          resolve({ exitCode: code ?? -1, stdout, stderr });
+        });
+      });
+
+    try {
+      const homeDir = join(tempRoot, "home");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        ALAYA_CONFIG_DIR: configLease.path,
+        DATA_DIR: join(tempRoot, "data"),
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        XDG_CONFIG_HOME: join(tempRoot, "xdg-config"),
+        CODEX_HOME: join(tempRoot, "codex-home"),
+        ALAYA_ENABLE_EMBEDDING_SUPPLEMENT: "false"
+      };
+      const install = await runCli(
+        [
+          "install",
+          "--non-interactive",
+          JSON.stringify({
+            db_path: join(tempRoot, "data", "alaya.db"),
+            embedding_enabled: false,
+            default_workspace: "workspace-passage-cli",
+            worktree_enabled: false
+          }),
+          "--json"
+        ],
+        env
+      );
+      expect(install.exitCode, install.stderr).toBe(0);
+
+      const recall = await runCli(
+        [
+          "tools",
+          "call",
+          "soul.recall",
+          JSON.stringify({
+            ...capableRecallConsumerDeclaration(),
+            query: "Lantern Archive",
+            scope_class: "project",
+            dimension: null,
+            domain_tags: null,
+            max_results: 3,
+            response_view: "passage"
+          })
+        ],
+        env
+      );
+      expect(recall.exitCode, recall.stderr).toBe(0);
+      const parsed = SoulRecallPassageResponseSchema.parse(JSON.parse(recall.stdout));
+      expect(parsed.response_view).toBe("passage");
+      expect(parsed.passage_kind).toBe("page");
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

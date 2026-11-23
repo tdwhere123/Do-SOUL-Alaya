@@ -91,6 +91,7 @@ export {
   PassageGovernedItemSchema,
   PassageItemSchema,
   PassageOriginalFidelitySchema,
+  PassageProductUpdateSchema,
   PassageRetainedExtentSchema,
   PassageSharedQualifiersSchema,
   PassageSourceDependencyRefSchema,
@@ -98,6 +99,7 @@ export {
   PassageSourceItemSchema,
   PassageSourceLookupReasonSchema,
   PassageSourceLookupReasonsSchema,
+  PassageSourceProductTargetSchema,
   PassageSourceRepresentationSchema,
   PassageTriStateBoolSchema,
   SoulOpenPointerPassageResponseSchema,
@@ -113,10 +115,12 @@ export {
   type PassageFragment,
   type PassageGovernedItem,
   type PassageItem,
+  type PassageProductUpdate,
   type PassageSharedQualifiers,
   type PassageSourceDisclosure,
   type PassageSourceItem,
   type PassageSourceLookupReason,
+  type PassageSourceProductTarget,
   type SoulOpenPointerPassageResponse,
   type SoulRecallPassageResponse
 } from "./mcp-passage.js";

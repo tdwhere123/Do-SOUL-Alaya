@@ -263,4 +263,91 @@ describe("mcp server", () => {
     });
     expect(writes).toEqual([]);
   });
+
+  it("rejects malformed passage-tagged output and mismatched passage_kind inside the MCP error boundary", async () => {
+    const warn = vi.fn();
+    const malformedHandler = {
+      call: async () => ({
+        ok: true,
+        tool_name: "soul.recall",
+        output: {
+          response_view: "passage",
+          passage_version: 1,
+          passage_kind: "page",
+          delivery_id: "d1"
+          // missing required total_count & items
+        }
+      })
+    } as unknown as McpMemoryToolHandler;
+
+    const malformedResult = await callAlayaMcpMemoryTool(
+      {
+        memoryToolHandler: malformedHandler,
+        contextProvider: () => ({ workspaceId: "ws1", runId: null, agentTarget: "codex", sessionId: "session-1" }),
+        warn
+      },
+      "soul.recall",
+      {}
+    );
+    expect(malformedResult.isError).toBe(true);
+    expect(malformedResult.structuredContent).toEqual({
+      ok: false,
+      error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+    });
+    expect(malformedResult.content).toEqual([
+      {
+        type: "text",
+        text: JSON.stringify({
+          ok: false,
+          error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+        })
+      }
+    ]);
+    expect(warn).toHaveBeenCalledWith(
+      "MCP passage response formatting failed",
+      expect.objectContaining({ toolName: "soul.recall" })
+    );
+
+    const mismatchedKindHandler = {
+      call: async () => ({
+        ok: true,
+        tool_name: "soul.recall",
+        output: {
+          response_view: "passage",
+          passage_version: 1,
+          passage_kind: "read",
+          item: {
+            kind: "memory_entry",
+            object_id: "mem1",
+            object_kind: "memory_entry",
+            text: "Remember coffee"
+          }
+        }
+      })
+    } as unknown as McpMemoryToolHandler;
+
+    const mismatchedResult = await callAlayaMcpMemoryTool(
+      {
+        memoryToolHandler: mismatchedKindHandler,
+        contextProvider: () => ({ workspaceId: "ws1", runId: null, agentTarget: "codex", sessionId: "session-1" }),
+        warn
+      },
+      "soul.recall",
+      {}
+    );
+    expect(mismatchedResult.isError).toBe(true);
+    expect(mismatchedResult.structuredContent).toEqual({
+      ok: false,
+      error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+    });
+    expect(mismatchedResult.content).toEqual([
+      {
+        type: "text",
+        text: JSON.stringify({
+          ok: false,
+          error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+        })
+      }
+    ]);
+  });
 });

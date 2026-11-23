@@ -1,11 +1,17 @@
 import { z } from "zod";
 import { StagedWarningArraySchema } from "../governance/staged-warning.js";
 import {
+  ConditionalFieldIdSchema,
+  SchemaVersionSchema
+} from "../recall/conditional-field/common.js";
+import {
   CompletenessReportSchema,
   ContinuationSchema,
   OrderStatusSchema,
-  PagePurposeSchema
+  PagePurposeSchema,
+  ProductUpdateSchema
 } from "../recall/conditional-field/index-view.js";
+import { InterpretationNodeCoordinateSchema } from "../recall/conditional-field/interpretation-coordinate.js";
 import { stableCanonicalStringify } from "../recall/conditional-field/product-identity.js";
 import {
   EvidenceTextDisclosuresSchema,
@@ -20,7 +26,7 @@ import {
   NonEmptyStringSchema,
   NonNegativeIntSchema
 } from "../shared/schema-primitives.js";
-import { CompactByteSpanSchema, CompactProductUpdateSchema } from "./mcp-memory-search-compact.js";
+import { CompactByteSpanSchema, CompactMemoryEntryTargetSchema } from "./mcp-memory-search-compact.js";
 import {
   RecallLabelSchema,
   SoulActiveConstraintSchema,
@@ -28,6 +34,12 @@ import {
   SourceOpenTargetSchema,
   type SourceOpenTarget
 } from "./mcp-memory-search-types.js";
+
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).length;
+}
 
 export const PassageByteIntervalSchema = z
   .object({
@@ -49,8 +61,22 @@ export const PassageFragmentSchema = z
     opening_quote: NonEmptyStringSchema.optional()
   })
   .strict()
-  .refine((value) => value.end_byte > value.start_byte, {
-    message: "passage fragment must satisfy end_byte > start_byte"
+  .superRefine((value, context) => {
+    if (value.end_byte <= value.start_byte) {
+      context.addIssue({
+        code: "custom",
+        path: ["end_byte"],
+        message: "passage fragment must satisfy end_byte > start_byte"
+      });
+      return;
+    }
+    if (utf8ByteLength(value.text) !== value.end_byte - value.start_byte) {
+      context.addIssue({
+        code: "custom",
+        path: ["text"],
+        message: "passage fragment UTF-8 byte length must equal end_byte - start_byte"
+      });
+    }
   })
   .readonly();
 
@@ -240,6 +266,7 @@ export const PassageGovernedItemSchema = z
     rank: z.number().int().positive().optional(),
     object_id: NonEmptyStringSchema,
     object_kind: NonEmptyStringSchema,
+    payload_available: z.boolean().optional(),
     text: z.string().max(65536).nullable().optional(),
     gist: z.string().max(65536).nullable().optional(),
     excerpt: z.string().max(65536).nullable().optional(),
@@ -255,6 +282,50 @@ export const PassageGovernedItemSchema = z
   .readonly();
 
 export const PassageItemSchema = z.union([PassageSourceItemSchema, PassageGovernedItemSchema]);
+
+export const PassageSourceProductTargetSchema = z
+  .object({
+    kind: z.literal("source_evidence"),
+    label: RecallLabelSchema.optional(),
+    evidence_object_id: ConditionalFieldIdSchema.nullable().optional()
+  })
+  .strict()
+  .readonly();
+
+const PassageProductTargetSchema = z.discriminatedUnion("kind", [
+  CompactMemoryEntryTargetSchema,
+  PassageSourceProductTargetSchema
+]);
+
+const PassageProductStateKeySchema = z
+  .object({
+    schema_version: SchemaVersionSchema,
+    target: PassageProductTargetSchema,
+    program_state: ConditionalFieldIdSchema,
+    hypothesis_id: ConditionalFieldIdSchema,
+    binding_context: ConditionalFieldIdSchema,
+    time_state: ConditionalFieldIdSchema,
+    interpretation_node: InterpretationNodeCoordinateSchema.optional()
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (
+      value.interpretation_node !== undefined &&
+      (value.target.kind !== "source_evidence" ||
+        value.hypothesis_id !== value.interpretation_node.hypothesis_id)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "interpretation node requires its source target and matching hypothesis"
+      });
+    }
+  })
+  .readonly();
+
+export const PassageProductUpdateSchema = ProductUpdateSchema.unwrap()
+  .extend({ product: PassageProductStateKeySchema })
+  .strict()
+  .readonly();
 
 export const PassageDirectoryEntrySchema = z
   .object({
@@ -288,13 +359,13 @@ export const SoulRecallPassageResponseSchema = z
     active_constraints_completeness: z.enum(["complete", "incomplete"]).optional(),
     completeness: CompletenessReportSchema.optional(),
     continuation: ContinuationSchema.nullable().optional(),
-    product_updates: z.array(CompactProductUpdateSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
+    product_updates: z.array(PassageProductUpdateSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
     shared_qualifiers: PassageSharedQualifiersSchema.optional(),
     items: z.array(PassageItemSchema).readonly(),
     directory: z.array(PassageDirectoryEntrySchema).max(128).readonly().optional()
   })
   .strict()
-  .superRefine(validateUniquePassageLabels)
+  .superRefine(validateRecallPassageResponse)
   .readonly();
 
 export const PassageAdjacentItemSchema = z
@@ -320,6 +391,7 @@ export const SoulOpenPointerPassageResponseSchema = z
     adjacent: z.array(PassageAdjacentItemSchema).max(4).readonly().optional()
   })
   .strict()
+  .superRefine(validateOpenPointerPassageResponse)
   .readonly();
 
 export type PassageByteInterval = z.infer<typeof PassageByteIntervalSchema>;
@@ -334,6 +406,8 @@ export type PassageSharedQualifiers = z.infer<typeof PassageSharedQualifiersSche
 export type PassageSourceItem = z.infer<typeof PassageSourceItemSchema>;
 export type PassageGovernedItem = z.infer<typeof PassageGovernedItemSchema>;
 export type PassageItem = z.infer<typeof PassageItemSchema>;
+export type PassageSourceProductTarget = z.infer<typeof PassageSourceProductTargetSchema>;
+export type PassageProductUpdate = z.infer<typeof PassageProductUpdateSchema>;
 export type PassageDirectoryEntry = z.infer<typeof PassageDirectoryEntrySchema>;
 export type SoulRecallPassageResponse = z.infer<typeof SoulRecallPassageResponseSchema>;
 export type PassageAdjacentItem = z.infer<typeof PassageAdjacentItemSchema>;
@@ -361,6 +435,7 @@ function validatePassageCoverage(
     readonly more_before: boolean | "unknown";
     readonly more_after: boolean | "unknown";
     readonly next_offset: number | null;
+    readonly requested_offset?: number;
   }>,
   context: z.RefinementCtx
 ): void {
@@ -378,18 +453,52 @@ function validatePassageCoverage(
       });
     }
   }
-  if (intervals.length > 0 && coverage.more_before !== (intervals[0]!.start_byte > 0)) {
+  if (intervals.length === 0) {
+    if (coverage.requested_offset === undefined) {
+      if (coverage.more_before !== "unknown") {
+        context.addIssue({ code: "custom", path: ["more_before"], message: "unavailable empty coverage requires more_before: 'unknown'" });
+      }
+      if (coverage.more_after !== "unknown") {
+        context.addIssue({ code: "custom", path: ["more_after"], message: "unavailable empty coverage requires more_after: 'unknown'" });
+      }
+      if (coverage.next_offset !== null) {
+        context.addIssue({ code: "custom", path: ["next_offset"], message: "unavailable empty coverage requires next_offset: null" });
+      }
+      return;
+    }
+    const expectedMoreBefore = coverage.requested_offset > 0;
+    const expectedNext = expectedMoreBefore ? 0 : null;
+    if (coverage.more_before !== expectedMoreBefore) {
+      context.addIssue({ code: "custom", path: ["more_before"], message: "empty read more_before must match requested_offset > 0" });
+    }
+    if (coverage.more_after !== false) {
+      context.addIssue({ code: "custom", path: ["more_after"], message: "empty read at retained end must have more_after: false" });
+    }
+    if (coverage.next_offset !== expectedNext) {
+      context.addIssue({ code: "custom", path: ["next_offset"], message: "empty read next_offset must match requested_offset > 0 ? 0 : null" });
+    }
+    return;
+  }
+  if (coverage.more_before !== (intervals[0]!.start_byte > 0)) {
     context.addIssue({ code: "custom", path: ["more_before"], message: "more_before must match first covered interval" });
   }
-  const expectedNext = coverage.more_after === true && intervals.length > 0
-    ? intervals[intervals.length - 1]!.end_byte
-    : coverage.more_before === "unknown" || coverage.more_after === "unknown"
-      ? null
-      : coverage.more_before === true
-        ? 0
+  let interiorGapEnd: number | undefined;
+  for (let i = 0; i + 1 < intervals.length; i += 1) {
+    if (intervals[i + 1]!.start_byte > intervals[i]!.end_byte) {
+      interiorGapEnd = intervals[i]!.end_byte;
+      break;
+    }
+  }
+  const last = intervals[intervals.length - 1]!;
+  const expectedNext = intervals[0]!.start_byte > 0
+    ? 0
+    : interiorGapEnd !== undefined
+      ? interiorGapEnd
+      : coverage.more_after === true
+        ? last.end_byte
         : null;
   if (coverage.next_offset !== expectedNext) {
-    context.addIssue({ code: "custom", path: ["next_offset"], message: "next_offset must match coverage edges" });
+    context.addIssue({ code: "custom", path: ["next_offset"], message: "next_offset must point to the first unread byte or null" });
   }
 }
 
@@ -398,9 +507,14 @@ function validatePassageSourceItem(
     readonly label?: string;
     readonly source_target?: SourceOpenTarget;
     readonly payload_available: boolean;
+    readonly open_at?: number;
     readonly fragments: readonly { readonly start_byte: number; readonly end_byte: number }[];
     readonly coverage: Readonly<{
       readonly covered_intervals: readonly { readonly start_byte: number; readonly end_byte: number }[];
+      readonly more_before: boolean | "unknown";
+      readonly more_after: boolean | "unknown";
+      readonly next_offset: number | null;
+      readonly requested_offset?: number;
     }>;
   }>,
   context: z.RefinementCtx
@@ -408,8 +522,36 @@ function validatePassageSourceItem(
   if (item.label !== undefined && item.source_target !== undefined) {
     context.addIssue({ code: "custom", path: ["source_target"], message: "passage source item cannot carry both label and source_target" });
   }
-  if (!item.payload_available && (item.fragments.length > 0 || item.coverage.covered_intervals.length > 0)) {
-    context.addIssue({ code: "custom", path: ["fragments"], message: "unavailable payload cannot carry fragments or intervals" });
+  if (!item.payload_available) {
+    if (item.fragments.length > 0 || item.coverage.covered_intervals.length > 0) {
+      context.addIssue({ code: "custom", path: ["fragments"], message: "unavailable payload cannot carry fragments or intervals" });
+    }
+    if (
+      item.coverage.more_before !== "unknown" ||
+      item.coverage.more_after !== "unknown" ||
+      item.coverage.next_offset !== null ||
+      item.coverage.requested_offset !== undefined
+    ) {
+      context.addIssue({ code: "custom", path: ["coverage"], message: "unavailable payload coverage must have unknown bounds, next_offset: null, and no requested_offset" });
+    }
+  } else if (item.coverage.covered_intervals.length === 0) {
+    const reqOffset = item.coverage.requested_offset;
+    if (
+      reqOffset === undefined ||
+      item.coverage.more_after !== false ||
+      item.coverage.more_before !== (reqOffset > 0) ||
+      item.coverage.next_offset !== (reqOffset > 0 ? 0 : null)
+    ) {
+      context.addIssue({ code: "custom", path: ["coverage"], message: "available empty-range coverage must carry requested_offset, more_after: false, and consistent bounds" });
+    }
+  }
+  if (item.open_at !== undefined) {
+    const insideCovered = item.coverage.covered_intervals.some(
+      (iv) => item.open_at! >= iv.start_byte && item.open_at! < iv.end_byte
+    );
+    if (insideCovered) {
+      context.addIssue({ code: "custom", path: ["open_at"], message: "open_at must not fall strictly inside covered_intervals" });
+    }
   }
   for (let i = 1; i < item.fragments.length; i += 1) {
     if (item.fragments[i - 1]!.end_byte > item.fragments[i]!.start_byte) {
@@ -434,25 +576,95 @@ function validatePassageSourceItem(
   }
 }
 
-function validateUniquePassageLabels(
+function validateRecallPassageResponse(
   response: Readonly<{
-    readonly items: readonly { readonly kind: string; readonly label?: string }[];
+    readonly items: readonly { readonly kind: string; readonly label?: string; readonly source_target?: SourceOpenTarget }[];
     readonly directory?: readonly { readonly label: string }[];
   }>,
   context: z.RefinementCtx
 ): void {
   const seen = new Set<string>();
   for (let i = 0; i < response.items.length; i += 1) {
-    const label = response.items[i]?.label;
-    if (label === undefined) continue;
-    if (seen.has(label)) {
-      context.addIssue({ code: "custom", path: ["items", i, "label"], message: `duplicate passage label ${label}` });
-    } else seen.add(label);
+    const item = response.items[i]!;
+    if (item.kind === "source_passage") {
+      if (item.source_target !== undefined) {
+        context.addIssue({
+          code: "custom",
+          path: ["items", i, "source_target"],
+          message: "recall passage page items cannot carry raw source_target in label mode"
+        });
+      }
+      if (item.label === undefined) {
+        context.addIssue({
+          code: "custom",
+          path: ["items", i, "label"],
+          message: "recall passage source item requires label"
+        });
+      } else if (seen.has(item.label)) {
+        context.addIssue({ code: "custom", path: ["items", i, "label"], message: `duplicate passage label ${item.label}` });
+      } else seen.add(item.label);
+    }
   }
   for (let i = 0; i < (response.directory?.length ?? 0); i += 1) {
     const label = response.directory![i]!.label;
     if (seen.has(label)) {
       context.addIssue({ code: "custom", path: ["directory", i, "label"], message: `duplicate passage label ${label}` });
     } else seen.add(label);
+  }
+}
+
+function validateOpenPointerPassageResponse(
+  response: Readonly<{
+    readonly delivery_id?: string;
+    readonly label?: string;
+    readonly item: { readonly kind: string; readonly source_target?: SourceOpenTarget };
+    readonly adjacent?: readonly {
+      readonly delivery_id?: string;
+      readonly label?: string;
+      readonly passage: { readonly source_target?: SourceOpenTarget };
+    }[];
+  }>,
+  context: z.RefinementCtx
+): void {
+  const isLabelMode = response.delivery_id !== undefined || response.label !== undefined;
+  if (isLabelMode) {
+    if (response.delivery_id === undefined) {
+      context.addIssue({ code: "custom", path: ["delivery_id"], message: "label-addressed passage read requires delivery_id" });
+    }
+    if (response.label === undefined) {
+      context.addIssue({ code: "custom", path: ["label"], message: "label-addressed passage read requires label" });
+    }
+    if (response.item.kind !== "source_passage") {
+      context.addIssue({ code: "custom", path: ["item", "kind"], message: "label-addressed passage read requires source_passage item" });
+    } else if (response.item.source_target !== undefined) {
+      context.addIssue({ code: "custom", path: ["item", "source_target"], message: "label-addressed passage read cannot carry raw source_target" });
+    }
+    for (let i = 0; i < (response.adjacent?.length ?? 0); i += 1) {
+      if (response.adjacent![i]!.passage.source_target !== undefined) {
+        context.addIssue({
+          code: "custom",
+          path: ["adjacent", i, "passage", "source_target"],
+          message: "label-addressed adjacent passage cannot carry raw source_target"
+        });
+      }
+    }
+    return;
+  }
+
+  if (response.item.kind === "source_passage") {
+    if (response.item.source_target === undefined) {
+      context.addIssue({ code: "custom", path: ["item", "source_target"], message: "source_target passage read requires item.source_target" });
+    }
+    for (let i = 0; i < (response.adjacent?.length ?? 0); i += 1) {
+      const adj = response.adjacent![i]!;
+      if (adj.delivery_id !== undefined || adj.label !== undefined) {
+        context.addIssue({ code: "custom", path: ["adjacent", i], message: "source_target passage read cannot carry delivery_id or label on adjacent items" });
+      }
+      if (adj.passage.source_target === undefined) {
+        context.addIssue({ code: "custom", path: ["adjacent", i, "passage", "source_target"], message: "source_target passage read requires source_target on adjacent passages" });
+      }
+    }
+  } else if (response.adjacent !== undefined && response.adjacent.length > 0) {
+    context.addIssue({ code: "custom", path: ["adjacent"], message: "adjacent passages are only valid for source_passage reads" });
   }
 }

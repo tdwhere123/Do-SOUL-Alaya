@@ -1,11 +1,15 @@
+import { AlayaError } from "../shared/alaya-error.js";
+import { sourceDisclosure } from "../recall/source-disclosure.js";
 import {
   SoulOpenPointerPassageResponseSchema,
   SoulRecallPassageResponseSchema,
   type PassageContinuity,
   type PassageCoverage,
+  type PassageDependencyExposure,
   type PassageDirectoryEntry,
   type PassageGovernedItem,
   type PassageItem,
+  type PassageProductUpdate,
   type PassageSharedQualifiers,
   type PassageSourceDisclosure,
   type PassageSourceItem,
@@ -13,7 +17,7 @@ import {
   type SoulRecallPassageResponse
 } from "./mcp-passage.js";
 
-const UNSAFE_LINE_AND_BIDI_RE = /[\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/gu;
+const UNSAFE_LINE_AND_BIDI_RE = /[\u0085\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/gu;
 const SAFE_HEADER_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/u;
 
 /** JSON-quotes text and escapes Unicode line separators and bidi control characters. */
@@ -33,17 +37,19 @@ export function renderPassageRecallText(response: SoulRecallPassageResponse): st
   const validated = SoulRecallPassageResponseSchema.parse(response);
   const lines: string[] = [formatRecallHeader(validated)];
   appendRecallMetaLines(lines, validated);
-  if (validated.items.length === 0) {
+  const hasDirectory = validated.directory !== undefined && validated.directory.length > 0;
+  const hasUpdates = validated.product_updates !== undefined && validated.product_updates.length > 0;
+  if (validated.items.length === 0 && !hasDirectory && !hasUpdates) {
     lines.push(`  ! ${quotePassageText("empty recall page: no matching items")}`);
   }
   for (const item of validated.items) {
     appendPassageItemLines(lines, item);
   }
-  if (validated.directory !== undefined && validated.directory.length > 0) {
+  if (hasDirectory) {
     lines.push(
-      `[DIRECTORY | count=${validated.directory.length} | note="derived navigation summaries; open with soul.open_pointer"]`
+      `[DIRECTORY | count=${validated.directory!.length} | note="derived navigation summaries; open with soul.open_pointer"]`
     );
-    for (const entry of validated.directory) {
+    for (const entry of validated.directory!) {
       appendDirectoryLines(lines, entry);
     }
   }
@@ -63,6 +69,9 @@ export function renderPassageOpenPointerText(response: SoulOpenPointerPassageRes
     const adjParts = [`ADJ ${adj.relation}`, `step=${adj.step}`];
     if (adj.delivery_id !== undefined) adjParts.push(`delivery_id=${headerToken(adj.delivery_id)}`);
     if (adj.label !== undefined) adjParts.push(`label=${adj.label}`);
+    if (adj.passage.source_target !== undefined) {
+      adjParts.push(`source_target=${quotePassageText(JSON.stringify(adj.passage.source_target))}`);
+    }
     lines.push(`[${adjParts.join(" | ")}]`);
     appendPassageItemLines(lines, adj.passage);
   }
@@ -73,9 +82,9 @@ export function renderPassageOpenPointerText(response: SoulOpenPointerPassageRes
 export function renderPassageToolOutputText(
   output: SoulRecallPassageResponse | SoulOpenPointerPassageResponse
 ): string {
-  return output.passage_kind === "page"
-    ? renderPassageRecallText(output)
-    : renderPassageOpenPointerText(output);
+  if (output.passage_kind === "page") return renderPassageRecallText(output);
+  if (output.passage_kind === "read") return renderPassageOpenPointerText(output);
+  throw new AlayaError("VALIDATION", "Unexpected passage_kind");
 }
 
 function formatRecallHeader(response: SoulRecallPassageResponse): string {
@@ -116,11 +125,44 @@ function appendRecallMetaLines(lines: string[], response: SoulRecallPassageRespo
   }
   if (response.shared_qualifiers !== undefined) {
     lines.push(formatSharedQualifiers(response.shared_qualifiers));
+    if (response.shared_qualifiers.semantic_dependencies !== undefined) {
+      appendDependencyLines(lines, response.shared_qualifiers.semantic_dependencies, "shared ");
+    }
+  }
+  if (response.product_updates !== undefined && response.product_updates.length > 0) {
+    appendProductUpdateLines(lines, response.product_updates);
   }
   if (response.continuation !== undefined && response.continuation !== null) {
     lines.push(
-      `[CONTINUATION | next_page=true | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)}]`
+      `[CONTINUATION | next_page=true | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)} | continuation_json=${quotePassageText(JSON.stringify(response.continuation))}]`
     );
+  }
+}
+
+function appendProductUpdateLines(lines: string[], updates: readonly PassageProductUpdate[]): void {
+  for (const update of updates) {
+    const target = update.product.target;
+    const targetParts = target.kind === "memory_entry"
+      ? [`target=memory_entry:${headerToken(target.object_id)}@${headerToken(target.source_revision)}`]
+      : [
+          "target=source_evidence",
+          ...(target.label === undefined ? [] : [`label=${target.label}`]),
+          ...(target.evidence_object_id == null ? [] : [`evidence_object_id=${headerToken(target.evidence_object_id)}`])
+        ];
+    const parts = [
+      `UPDATE ${update.update_kind}`,
+      ...targetParts,
+      `revision=${headerToken(update.revision)}`,
+      ...(update.previous_revision === undefined ? [] : [`previous_revision=${headerToken(update.previous_revision)}`]),
+      `hypothesis=${headerToken(update.product.hypothesis_id)}`,
+      `program_state=${headerToken(update.product.program_state)}`,
+      `binding=${headerToken(update.product.binding_context)}`,
+      `time_state=${headerToken(update.product.time_state)}`,
+      ...(update.product.interpretation_node === undefined
+        ? []
+        : [`node=${headerToken(update.product.interpretation_node.packet_id)}/${headerToken(update.product.interpretation_node.hypothesis_id)}/${headerToken(update.product.interpretation_node.node_id)}`])
+    ];
+    lines.push(`[${parts.join(" | ")}]`);
   }
 }
 
@@ -176,9 +218,7 @@ function appendSourceItemLines(lines: string[], item: PassageSourceItem): void {
   appendCommonAnnotations(lines, item);
   if (item.semantic_dependencies !== undefined &&
       (item.semantic_dependencies.status !== "complete" || item.semantic_dependencies.prerequisites.length > 0)) {
-    lines.push(
-      `  ! ${quotePassageText(`semantic_dependencies: ${item.semantic_dependencies.status} (prerequisites=${item.semantic_dependencies.prerequisites.length})`)}`
-    );
+    appendDependencyLines(lines, item.semantic_dependencies);
   }
   if (!item.payload_available) {
     lines.push(`  ! ${quotePassageText("payload_available: false (source bytes omitted; open via soul.open_pointer)")}`);
@@ -194,6 +234,33 @@ function appendSourceItemLines(lines: string[], item: PassageSourceItem): void {
   appendFragmentLines(lines, item);
 }
 
+function appendDependencyLines(
+  lines: string[],
+  exposure: PassageDependencyExposure,
+  prefix = ""
+): void {
+  lines.push(
+    `  ! ${quotePassageText(`${prefix}semantic_dependencies: ${exposure.status} (roots=${exposure.roots.length}, prerequisites=${exposure.prerequisites.length})`)}`
+  );
+  const maxPrereqs = 16;
+  for (const prereq of exposure.prerequisites.slice(0, maxPrereqs)) {
+    const ref = prereq.reference === undefined
+      ? "unknown"
+      : prereq.reference.source_id === undefined
+        ? prereq.reference.occurrence_id
+        : `${prereq.reference.source_id}:${prereq.reference.occurrence_id}`;
+    const details = [`status=${prereq.status}`];
+    if (prereq.utf8_span !== undefined) details.push(`utf8_span=${prereq.utf8_span[0]}..${prereq.utf8_span[1]}`);
+    if (prereq.content_span !== undefined) details.push(`content_span=${prereq.content_span[0]}..${prereq.content_span[1]}`);
+    if (prereq.next_offset !== undefined) details.push(`next_offset=${prereq.next_offset}`);
+    if (prereq.content !== undefined) details.push(`content=${JSON.stringify(prereq.content)}`);
+    lines.push(`  ! ${quotePassageText(`dep[${ref}] ${details.join(" | ")}`)}`);
+  }
+  if (exposure.prerequisites.length > maxPrereqs) {
+    lines.push(`  ! ${quotePassageText(`... ${exposure.prerequisites.length - maxPrereqs} additional prerequisites omitted`)}`);
+  }
+}
+
 function formatSourceItemHeader(item: PassageSourceItem): string {
   const head = item.label ?? (item.rank !== undefined ? `#${item.rank}` : "SOURCE");
   const parts = [head];
@@ -205,6 +272,7 @@ function formatSourceItemHeader(item: PassageSourceItem): string {
   if (item.open_at !== undefined) parts.push(`open_at=${item.open_at}`);
   if (item.match !== undefined) parts.push(`match=${item.match.start_byte}..${item.match.end_byte}`);
   if (item.support !== undefined) parts.push(`support=${item.support.start_byte}..${item.support.end_byte}`);
+  if (item.source_target !== undefined) parts.push(`source_target=${quotePassageText(JSON.stringify(item.source_target))}`);
   parts.push(...continuityParts(item.continuity));
   return `[${parts.join(" | ")}]`;
 }
@@ -231,7 +299,8 @@ function appendFragmentLines(lines: string[], item: PassageSourceItem): void {
   }
   if (item.coverage.more_after === true) {
     const lastEnd = item.fragments[item.fragments.length - 1]!.end_byte;
-    lines.push(`[GAP | bytes ${lastEnd}.. | unread suffix; next_offset=${item.coverage.next_offset ?? lastEnd}]`);
+    const suffix = item.coverage.next_offset === lastEnd ? `; next_offset=${lastEnd}` : "";
+    lines.push(`[GAP | bytes ${lastEnd}.. | unread suffix${suffix}]`);
   }
 }
 
@@ -239,7 +308,34 @@ function appendGovernedItemLines(lines: string[], item: PassageGovernedItem): vo
   const parts = [`OBJ ${headerToken(item.object_id)}`, `kind=${headerToken(item.object_kind)}`];
   if (item.rank !== undefined) parts.push(`rank=${item.rank}`);
   lines.push(`[${parts.join(" | ")}]`);
-  if (item.text !== undefined && item.text !== null) {
+  if (item.text_disclosures !== undefined) {
+    for (const slot of ["content", "gist", "excerpt"] as const) {
+      const encoded = item.text_disclosures[slot];
+      if (encoded === undefined) continue;
+      const decoded = sourceDisclosure(encoded);
+      const rep = decoded.source_representation;
+      const dParts = disclosureParts({
+        material_kind: decoded.material_kind,
+        source_binding: decoded.source_binding,
+        ...(rep === undefined
+          ? {}
+          : {
+              source_representation: rep.kind === "canonical_projection"
+                ? { kind: "canonical_projection", source_record_count: rep.source_record_ids.length }
+                : rep
+            }),
+        evaluated_as_of: decoded.evaluated_as_of,
+        validity: decoded.validity,
+        temporal_state: decoded.temporal_state,
+        proof_use: decoded.proof_use
+      });
+      if (decoded.source_time !== undefined) dParts.push(`time=${formatDisclosedTime(decoded.source_time)}`);
+      lines.push(`[TEXT DISCLOSURE ${slot} | ${dParts.join(" | ")}]`);
+    }
+  }
+  if (item.payload_available === false) {
+    lines.push(`  ! ${quotePassageText("payload_available: false [payload unavailable]")}`);
+  } else if (item.text !== undefined && item.text !== null) {
     for (const line of item.text.split("\n")) {
       lines.push(`  | ${quotePassageText(line)}`);
     }
