@@ -10,6 +10,7 @@ export type SourceDependencyDeliveryRead = Readonly<{
   exposure: HostDependencyExposure;
   resources: import("@do-soul/alaya-protocol").SourceIndexQueryResources;
   incomplete_occurrences?: true;
+  resource_limited?: true;
 }>;
 
 type DependencyDeliveryInput = Readonly<{
@@ -44,6 +45,7 @@ class DependencyDeliveryRead {
   private readonly pending: DependencyVisit[] = [];
   private status: HostDependencyExposure["status"] = "complete";
   private incompleteOccurrences = false;
+  private resourceLimited = false;
   private readonly admit: SourceIndexScopeAdmission = (scope, source) => {
     try { authorizeSourceIndexScope(scope, source, this.input.authorizedScopes); return "admitted"; }
     catch { return "denied"; }
@@ -65,12 +67,14 @@ class DependencyDeliveryRead {
       const own = this.readNative({ root_id: this.input.target.root_id,
         source_version: this.input.target.source_version, content_digest: this.input.target.content_digest }, null);
       if (own.status !== "ready") {
+        if (own.status === "resource_limited") this.resourceLimited = true;
         this.status = own.status === "unknown" ? "unknown" : "partial";
         return this.result();
       }
       if (this.captureRoots(own)) this.traversePrerequisites();
     } catch (error) {
       this.status = "partial";
+      if (error instanceof SourceSemanticResourceExhausted) this.resourceLimited = true;
       if (this.prerequisites.length < HOST_DEPENDENCY_EXPOSURE_LIMIT) this.prerequisites.push({
         status: error instanceof SourceSemanticResourceExhausted ? "resource_limited" : "invalid" });
     }
@@ -84,7 +88,8 @@ class DependencyDeliveryRead {
         work: this.meter.spentWork, native_bytes: this.nativeBytes,
         memory_bytes: this.meter.spentBytes, sql_internal_work: "unknown"
       },
-      ...(this.incompleteOccurrences ? { incomplete_occurrences: true as const } : {})
+      ...(this.incompleteOccurrences ? { incomplete_occurrences: true as const } : {}),
+      ...(this.resourceLimited ? { resource_limited: true as const } : {})
     };
   }
 
@@ -176,6 +181,7 @@ class DependencyDeliveryRead {
         ...(requested !== undefined && key === requested ? { start_offset: this.input.continuation!.start_offset } : {}),
         metadata_only: !selected });
       if (value.status !== "ready" || value.occurrence === undefined) {
+        if (value.status === "resource_limited") this.resourceLimited = true;
         this.prerequisites.push({ ...(value.status === "denied" ? {} : { reference }),
           status: value.status === "ready" || value.status === "unknown" ? "unavailable" : value.status });
         this.status = "partial";

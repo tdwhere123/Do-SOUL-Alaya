@@ -420,7 +420,9 @@ export class BoundedIndexPayload {
     this.consumeSourceMemory(extPage.bytesRead + (extPage.metadataBytes ?? 0), cacheKey);
     if (extPage.unavailable || extPage.row?.content === undefined
       || extPage.row.delivery_boundaries?.status !== "available") {
-      return { extendedBytes: 0, spentWork: readWork, ...(extPage.resourceLimited === true ? { reason: "budget_deferred" as const } : {}) };
+      const deferred = extPage.resourceLimited === true
+        || (extPage.row?.delivery_boundaries?.status === "unavailable" && extPage.row.delivery_boundaries.reason === "resource_limited");
+      return { extendedBytes: 0, spentWork: readWork, ...(deferred ? { reason: "budget_deferred" as const } : {}) };
     }
     const nextEnd = extPage.row.delivery_boundaries.spans.find(
       s => s.purpose === "message" && s.end_offset > span.content_end
@@ -432,32 +434,24 @@ export class BoundedIndexPayload {
     }
     const depCheck = this.verifyNextExtensionDependencies(entry.target, cacheKey, span, nextEnd,
       input.availableWork - readWork - input.framingReserve - 2, input.retentionBytes);
-    if (!depCheck.safe) return { extendedBytes: 0, spentWork: readWork + depCheck.work };
+    if (!depCheck.safe) {
+      return { extendedBytes: 0, spentWork: readWork + depCheck.work, ...(depCheck.budgetDeferred ? { reason: "budget_deferred" as const } : {}) };
+    }
     this.applyNextMessageExtension({ rootKey, cacheKey, span, existingPreview, nextEnd, extraBytes, extContent: extPage.row.content,
       extComplete: extPage.row.content_complete === true && extraBytes === extContentBytes, hasEvidenceVariant: entry.navigation?.evidence_variant !== undefined });
     return { extendedBytes: extraBytes, spentWork: readWork + depCheck.work };
   }
 
   private verifyNextExtensionDependencies(
-    target: SourceEvidenceTarget,
-    cacheKey: string,
-    span: SourceDeliveredSpan,
-    nextEnd: number,
-    workLimit: number,
-    retentionBytes: number
-  ): Readonly<{ safe: boolean; work: number }> {
+    target: SourceEvidenceTarget, cacheKey: string, span: SourceDeliveredSpan,
+    nextEnd: number, workLimit: number, retentionBytes: number
+  ): Readonly<{ safe: boolean; work: number; budgetDeferred?: boolean }> {
     if (this.input.readers.sourceDependencies === undefined || this.input.authorizedScopes === undefined) {
       return { safe: false, work: 0 };
     }
     const depRead = this.input.readers.sourceDependencies({
-      target,
-      span: [span.content_end, nextEnd],
-      authorizedScopes: this.input.authorizedScopes,
-      byteLimit: 0,
-      budget: {
-        work_units: Math.max(0, workLimit),
-        memory_bytes: Math.max(0, this.remainingMemoryBytes - retentionBytes)
-      }
+      target, span: [span.content_end, nextEnd], authorizedScopes: this.input.authorizedScopes, byteLimit: 0,
+      budget: { work_units: Math.max(0, workLimit), memory_bytes: Math.max(0, this.remainingMemoryBytes - retentionBytes) }
     });
     this.nativeVisits += depRead.resources.work;
     this.nativeBytes += depRead.resources.native_bytes;
@@ -465,8 +459,10 @@ export class BoundedIndexPayload {
     if (depRead.incomplete_occurrences === true) {
       return { safe: false, work: depRead.resources.work };
     }
+    const budgetDeferred = depRead.resource_limited === true
+      || depRead.exposure.prerequisites.some(p => p.status === "resource_limited");
     return { safe: nextExtensionDependenciesSafe(depRead.exposure, target, span.content_start, span.content_end, nextEnd),
-      work: depRead.resources.work };
+      work: depRead.resources.work, ...(budgetDeferred ? { budgetDeferred: true } : {}) };
   }
 
   private applyNextMessageExtension(input: Readonly<{

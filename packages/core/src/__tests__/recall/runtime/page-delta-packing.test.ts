@@ -1278,18 +1278,81 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
       content_start: 0, content_end: b2, content_complete: false
     });
 
-    // Bounded snapshotDeliveredFragments: restoring a subset restores touched keys without clobbering unrelated entries.
+    // Also verify SQLite-style boundary resource_limited and dependency resource_limited during core pass
+    // are treated as budget_deferred so Residual Next retries under the freed narrowed allowance.
+    for (const mode of ["boundary_limited", "dependency_limited"] as const) {
+      const modeEvents: string[] = [];
+      let extAttempts = 0;
+      const modeReaders: ObserverReaders = {
+        ...readers,
+        sourceRoot: input => {
+          const page = readers.sourceRoot!(input);
+          if (input.rootId === "deferred-match" && (input.offset ?? 0) === b1) {
+            extAttempts += 1;
+            modeEvents.push(`ext:${extAttempts}`);
+            if (mode === "boundary_limited" && extAttempts === 1 && page.row !== null) {
+              return { ...page, resourceLimited: false, row: { ...page.row, delivery_boundaries: { status: "unavailable", reason: "resource_limited" } } };
+            }
+          }
+          return page;
+        },
+        sourceDependencies: input => {
+          if (mode === "dependency_limited" && input.target.root_id === "deferred-match" && extAttempts === 1) {
+            modeEvents.push("dep:limited");
+            return {
+              exposure: { status: "partial", roots: [], prerequisites: [] },
+              resources: { work: 1, native_bytes: 0, memory_bytes: 64, sql_internal_work: "unknown" as const },
+              resource_limited: true
+            };
+          }
+          return readers.sourceDependencies!(input);
+        }
+      };
+      const modePayload = new BoundedIndexPayload({
+        readers: modeReaders, workspaceId: WS, authorizedScopes: ["project"],
+        asOf: CLOCK, remainingMemoryBytes: 1_000_000, manifestationFor: () => "excerpt"
+      });
+      modePayload.finalize(stampedMatchIndex.entries, 500);
+      const makeModeCand = (idx: typeof stampedMatchIndex, work: number) => ({
+        index: idx, payload: modePayload, framing: 10,
+        retained: { remaining_reserve: Math.min(10, work), remaining_exploration: Math.max(0, work - Math.min(10, work)) } as never,
+        first_retention: true
+      });
+      const modePacked = prepareInitialPageDeltaPacking({
+        input: makeRequest(modeReaders, { budget: defaultBudget({ page_budget: 16 }), delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 } }),
+        projectionProgress: { offset: 0, delivered_entries: [] } as never,
+        candidate: makeModeCand(stampedMatchIndex, 200),
+        cost: new RequestCostLedger(),
+        remainingWorkFields: (_state, total) => ({ remaining_reserve: Math.min(10, total), remaining_exploration: Math.max(0, total - Math.min(10, total)) }),
+        projectAtWidth: (nextWork, _nextMem, width) => {
+          modeEvents.push(`reproject:${width}`);
+          return makeModeCand({ ...stampedMatchIndex, entries: stampedMatchIndex.entries.slice(0, width),
+            representation: { ...stampedMatchIndex.representation, page_budget: width } }, Math.max(0, nextWork - 10));
+        }
+      });
+      expect(modePacked.packed).toBe(true);
+      expect(modeEvents).toEqual(mode === "boundary_limited"
+        ? ["ext:1", "reproject:2", "ext:2"]
+        : ["ext:1", "dep:limited", "reproject:2", "ext:2"]);
+      expect(modePayload.deliveredSpanFor(stampedMatchIndex.entries[0]!)).toMatchObject({
+        content_start: 0, content_end: b2, content_complete: false
+      });
+    }
+
+    // Bounded snapshotDeliveredFragments: hydrate an unrelated key AFTER the snapshot so full-set restore would fail
+    // by wiping its sourcePreviewKeys membership before releaseSourceHydration().
     const [firstEntry, secondEntry] = fullPage.index.entries;
     const snapPayload = new BoundedIndexPayload({
       readers: baseReaders, workspaceId: WS, authorizedScopes: ["project"],
       asOf: CLOCK, remainingMemoryBytes: 1_000_000, manifestationFor: () => "excerpt"
     });
-    snapPayload.finalize([secondEntry!], 100);
     const restoreFirst = snapPayload.snapshotDeliveredFragments([firstEntry!]);
+    snapPayload.finalize([secondEntry!], 100);
     snapPayload.finalize([firstEntry!], 100);
     restoreFirst();
+    expect(snapPayload.previews.size).toBe(1);
     snapPayload.releaseSourceHydration();
-    // secondEntry's hydrated source preview was preserved in sourcePreviewKeys and released cleanly; firstEntry was rolled back.
+    // Under scoped restore, secondEntry stayed in sourcePreviewKeys and releaseSourceHydration removes its preview.
     expect(snapPayload.previews.size).toBe(0);
   });
 });
