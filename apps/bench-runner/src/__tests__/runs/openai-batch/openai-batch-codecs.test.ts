@@ -677,4 +677,116 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
     expect(universalAbstention.plan.lines[0]!.body.messages[0]!.content).toBe(ANSWER_SYSTEM_UNIVERSAL);
     expect(universalAbstention.plan.lines[0]!.body.messages[1]!.content).toBe(lmeUser);
   });
+
+  it("captures the page source_disclosure anchor even when result 0 carries eventDate or source_time so v2 deltas inherit recorded=", () => {
+    const anchorDisclosure = [
+      1,
+      "original_body",
+      "checked_record",
+      null,
+      "2023-08-10T00:00:00.000Z",
+      { kind: "known", at: "2023-04-02T11:00:00.000Z" },
+      { kind: "open", from: "2023-04-02T11:00:00.000Z" },
+      "within_interval",
+      { kind: "source_only", qualification: "not_current_proof" }
+    ] as const;
+    const deltaOmittingSlot5 = { v: 2 as const };
+
+    const rows = parseSingleRoundDeliveryJsonl([
+      // Case A: result 0 has BOTH eventDate and a full v1 9-tuple source_disclosure; result 1 has only { v: 2 }.
+      JSON.stringify({
+        question_id: "anchor_event_date",
+        question_type: "temporal-reasoning",
+        is_abstention: false,
+        question: "When did that happen?",
+        question_date: "2023-08-10T00:00:00.000Z",
+        gold_answer: "April 2",
+        delivered: [
+          {
+            objectId: "r0-eventdate",
+            content: "result 0 with eventDate + v1 disclosure",
+            eventDate: "2023-04-01T08:00:00.000Z",
+            source_disclosure: anchorDisclosure,
+            sourceRank: 1
+          },
+          {
+            objectId: "r1-delta",
+            content: "result 1 with only v2 delta",
+            source_disclosure: deltaOmittingSlot5,
+            sourceRank: 2
+          }
+        ]
+      }),
+      // Case B: result 0 has BOTH source_time and a full v1 9-tuple source_disclosure; result 1 has only { v: 2 }.
+      JSON.stringify({
+        question_id: "anchor_source_time",
+        question_type: "temporal-reasoning",
+        is_abstention: false,
+        question: "When did that happen?",
+        question_date: "2023-08-10T00:00:00.000Z",
+        gold_answer: "April 2",
+        first_page: {
+          results: [
+            {
+              target: { kind: "source_evidence", root_id: "fp-r0" },
+              object_kind: "source_evidence",
+              content_preview: "first_page result 0 with source_time + v1 disclosure",
+              source_time: { kind: "known", at: "2023-04-02T11:00:00.000Z" },
+              source_disclosure: anchorDisclosure
+            },
+            {
+              target: { kind: "source_evidence", root_id: "fp-r1" },
+              object_kind: "source_evidence",
+              content_preview: "first_page result 1 with only v2 delta",
+              source_disclosure: deltaOmittingSlot5
+            }
+          ]
+        }
+      })
+    ].join("\n"));
+
+    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, promptMode: "universal" });
+    expect(workset.plan.lines).toHaveLength(2);
+
+    const caseAUser = workset.plan.lines[0]!.body.messages[1]!.content;
+    expect(caseAUser).toContain("[Memory 1 | recorded=2023-04-01T08:00:00.000Z | rank=1]\nresult 0 with eventDate + v1 disclosure");
+    expect(caseAUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z | rank=2]\nresult 1 with only v2 delta");
+
+    const caseBUser = workset.plan.lines[1]!.body.messages[1]!.content;
+    expect(caseBUser).toContain("[Memory 1 | recorded=2023-04-02T11:00:00.000Z | rank=1]\nfirst_page result 0 with source_time + v1 disclosure");
+    expect(caseBUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z | rank=2]\nfirst_page result 1 with only v2 delta");
+  });
+
+  it("preserves historical batch plan identity when promptMode is omitted or legacy_typed while distinguishing universal", () => {
+    const rows: SingleRoundDeliveryRow[] = [
+      {
+        question_id: "plan_compat_1",
+        question_type: "temporal-reasoning",
+        is_abstention: false,
+        question: "How many days ago?",
+        question_date: "2023/08/10",
+        gold_answer: "9 days",
+        delivered: [{ objectId: "m1", content: "Visited Paris.", eventDate: "2023/08/01", sourceRank: 1 }],
+        cohort: "lme"
+      }
+    ];
+
+    const omitted = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, window: "w1" });
+    const explicitLegacy = prepareSingleRoundQaBatchWorkset({
+      rows,
+      limits: LIMITS_MINI,
+      window: "w1",
+      promptMode: "legacy_typed"
+    });
+    const universal = prepareSingleRoundQaBatchWorkset({
+      rows,
+      limits: LIMITS_MINI,
+      window: "w1",
+      promptMode: "universal"
+    });
+
+    expect(explicitLegacy.plan.identity).toBe(omitted.plan.identity);
+    expect(explicitLegacy.plan.lines).toEqual(omitted.plan.lines);
+    expect(universal.plan.identity).not.toBe(omitted.plan.identity);
+  });
 });

@@ -5,10 +5,14 @@ const isolation = await vi.hoisted(async () => {
 });
 afterAll(() => { expect(isolation.violations).toEqual([]); isolation.restore(); });
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { ALAYA_MCP_SERVER_INSTRUCTIONS } from "@do-soul/alaya/mcp-server";
 import { SOUL_RECALL_CALLER_GUIDANCE, soulToolDefs } from "@do-soul/alaya-engine-gateway";
 import { canonicalJson } from "@do-soul/alaya-protocol";
+import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import { projectLiveSurfaceForCaller } from "../../../runs/recall-measurement/text-mcp-consumer/caller-capability-profile.js";
 import {
   TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION,
@@ -20,8 +24,10 @@ import {
 } from "../../../runs/recall-measurement/text-mcp-consumer/codec.js";
 import { projectSingleCopyToolResult } from "../../../runs/recall-measurement/text-mcp-consumer/single-copy-projection.js";
 import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mcp-consumer/execute.js";
+import { runOpenAiLiveMcpCohort, type OpenAiLiveMcpItem } from "../../../runs/openai-batch/live-mcp/runner.js";
 import { prepareSemanticProviderRequest } from "../../../runs/compile-seed/http/semantic-provider-http.js";
 import { sessionProviderConfig } from "../../support/text-mcp-provider-session-fixture.js";
+import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
 
 const surface = {
   instructions_status: "present" as const,
@@ -691,54 +697,132 @@ it("handles 24-level diamond DAG metadata in O(V+E) without exponential expansio
   expect(matchedMs).toBeLessThan(50);
 });
 
-it("includes question-only grounding/date/navigation discipline and is byte-identical across hidden metadata", () => {
-  const baseSurface = {
-    instructions_status: "present" as const,
-    instructions: ALAYA_MCP_SERVER_INSTRUCTIONS,
-    version: { name: "do-soul-alaya", version: "test" },
-    capabilities: { tools: {} },
-    tools: soulToolDefs.map((t) => ({ name: t.name, description: t.description }))
-  };
-  const publicQuery = "When did Caroline go to the LGBTQ support group?";
-  const publicEvents = [{
-    kind: "host_setup",
-    generated_by: "host_controlled_setup",
-    tool: "soul.recall",
-    arguments: { query: publicQuery },
-    response_state: "received",
-    envelope: {
-      results: [{
-        content_preview: "Caroline: I went to a LGBTQ support group yesterday.",
-        source_time: { kind: "known", at: "2023-05-08T13:56:00.000Z" }
-      }]
-    }
-  }];
+it("sends byte-identical outgoing provider requests across hidden metadata at the live-mcp runner boundary", async () => {
+  const preparation = simulateIndexedQueryPreparation();
+  const base = await ordinaryIndexedSnapshot([
+    "Caroline: I went to a LGBTQ support group on May 7, 2023.",
+    "Melanie: That sounds meaningful!"
+  ]);
+  const workRoot = mkdtempSync(join(tmpdir(), "alaya-track2-invariance-"));
+  try {
+    const mapped = mapOrdinaryRecallScope(base.config.authorized_scopes);
+    if (mapped.status !== "mapped") throw new Error(mapped.reason);
+    const recallArgs = buildOrdinaryRecallRequest({
+      query: base.queries[0]!.original_query,
+      scope_class: mapped.scope_class,
+      source_observed_at: base.config.interpretation_clock
+    }) as Record<string, unknown>;
 
-  // Simulate distinct question rows carrying different hidden evaluation metadata.
-  const hiddenVariants = [
-    { question_type: "temporal-reasoning", category: 2, is_abstention: false, gold_answer: "7 May 2023" },
-    { question_type: "single-session-user", category: 5, is_abstention: true, gold_answer: "Not mentioned" },
-    { question_type: "knowledge-update", category: 1, is_abstention: false, gold_answer: "Yesterday" },
-    { question_type: "single-session-preference", category: 4, is_abstention: false, gold_answer: "Rubric" }
-  ] as const;
+    // Vary ALL 4 hidden evaluation fields while keeping every public input identical.
+    const hiddenVariants = [
+      { question_type: "temporal-reasoning", category: 2, is_abstention: false, gold_answer: "7 May 2023" },
+      { question_type: "single-session-user", category: 5, is_abstention: true, gold_answer: "Not mentioned" },
+      { question_type: "knowledge-update", category: 1, is_abstention: false, gold_answer: "Yesterday" },
+      { question_type: "single-session-preference", category: 4, is_abstention: false, gold_answer: "Rubric" }
+    ] as const;
 
-  const encodedVariants = hiddenVariants.map((_hidden) =>
-    encodeTextMcpRequest({
-      surface: baseSurface,
-      query: publicQuery,
-      events: publicEvents,
+    const items: OpenAiLiveMcpItem[] = hiddenVariants.map((hidden, idx) => ({
+      question_id: `track2_invariance_${idx}`,
+      question_type: hidden.question_type,
+      category: hidden.category,
+      is_abstention: hidden.is_abstention,
+      gold_answer: hidden.gold_answer,
+      question: base.queries[0]!.original_query,
+      question_date: "2023-10-22T09:55:00.000Z",
+      config: base.config,
       caller_capability_profile: "plain_query",
-      question_date: "2023-10-22T09:55:00.000Z"
-    })
-  );
+      host_issued_initial_recall: false,
+      ceilings: {
+        max_model_turns: 4,
+        max_tool_calls: 2,
+        max_input_bytes: 1_500_000,
+        max_output_bytes: 64_000,
+        wall_ms: 60_000
+      }
+    }));
 
-  for (const encoded of encodedVariants) {
-    expect(encoded.systemPrompt).toBe(encodedVariants[0]!.systemPrompt);
-    expect(encoded.userPrompt).toBe(encodedVariants[0]!.userPrompt);
-    expect(encoded.systemPrompt).toContain("ANSWER_DISCIPLINE:");
-    expect(encoded.systemPrompt).toContain("source_time.at");
-    expect(encoded.systemPrompt).toContain("adjacent_turns");
-    expect(encoded.systemPrompt).toContain("member_index");
-    expect(encoded.systemPrompt).not.toMatch(/gold|question_type|EVALUATOR_ONLY/u);
+    const capturedRequestBodies: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      capturedRequestBodies.push(bodyText);
+      const parsed = JSON.parse(bodyText) as { messages: Array<{ role: string; content: string }> };
+      const userPrompt = parsed.messages.find((m) => m.role === "user")?.content ?? "";
+      const hasMcpCall = userPrompt.includes("mcp_response_state: received");
+      const action = hasMcpCall
+        ? { action: "answer", text: "Caroline went on May 7, 2023." }
+        : { action: "read", tool: "soul.recall", arguments: recallArgs };
+      return new Response(
+        JSON.stringify({
+          id: `cmpl_${capturedRequestBodies.length}`,
+          object: "chat.completion",
+          choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(action) }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+
+    const result = await runOpenAiLiveMcpCohort({
+      items,
+      workRoot,
+      apiKey: "sk-local-invariance-test",
+      fetch: mockFetch,
+      spendCap: {
+        model: "gpt-4o-mini",
+        endpoint: "http://127.0.0.1:9/v1",
+        maxUsd: 1.0,
+        inputUsdPerMillion: 0.15,
+        outputUsdPerMillion: 0.6,
+        maxOutputTokens: 256,
+        requestTimeoutMs: 5_000,
+        maxRetries: 0,
+        retryBaseMs: 1
+      }
+    });
+
+    expect(result.rows).toHaveLength(4);
+    expect(capturedRequestBodies).toHaveLength(8);
+    // Separate daemon sessions mint fresh per-delivery/continuation tokens and TTLs on soul.recall.
+    const normalizeEphemeralRecallHandles = (body: string): string => {
+      expect(body).toMatch(/\\"delivery_id\\":\\"delivery_[0-9a-f]+\\"/u);
+      expect(body).toMatch(/\\"continuation_id\\":\\"[0-9a-f-]+\\"/u);
+      expect(body).toMatch(/\\"capability\\":\\"[0-9a-f]+\\"/u);
+      expect(body).toMatch(/\\"expires_at\\":\\"\d{4}-\d{2}-\d{2}T[^"\\]+Z\\"/u);
+      return body
+        .replace(/\\"delivery_id\\":\\"delivery_[0-9a-f]+\\"/gu, '\\"delivery_id\\":\\"<DELIVERY>\\"')
+        .replace(/\\"continuation_id\\":\\"[0-9a-f-]+\\"/gu, '\\"continuation_id\\":\\"<CONTINUATION>\\"')
+        .replace(/\\"capability\\":\\"[0-9a-f]+\\"/gu, '\\"capability\\":\\"<CAPABILITY>\\"')
+        .replace(/\\"expires_at\\":\\"\d{4}-\d{2}-\d{2}T[^"\\]+Z\\"/gu, '\\"expires_at\\":\\"<TTL>\\"');
+    };
+    const baselineTurn1Body = capturedRequestBodies[0]!;
+    const baselineTurn2Body = normalizeEphemeralRecallHandles(capturedRequestBodies[1]!);
+    const baselineTurn2Parsed = JSON.parse(capturedRequestBodies[1]!) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    const baselineTurn2System = baselineTurn2Parsed.messages.find((m) => m.role === "system")!.content;
+
+    for (let i = 0; i < hiddenVariants.length; i += 1) {
+      const turn1Body = capturedRequestBodies[i * 2]!;
+      const turn2RawBody = capturedRequestBodies[i * 2 + 1]!;
+      const turn2NormalizedBody = normalizeEphemeralRecallHandles(turn2RawBody);
+      expect(turn1Body).toBe(baselineTurn1Body);
+      expect(turn2NormalizedBody).toBe(baselineTurn2Body);
+
+      const parsedTurn2 = JSON.parse(turn2RawBody) as { messages: Array<{ role: string; content: string }> };
+      const systemPrompt = parsedTurn2.messages.find((m) => m.role === "system")?.content ?? "";
+      const userPrompt = parsedTurn2.messages.find((m) => m.role === "user")?.content ?? "";
+      expect(systemPrompt).toBe(baselineTurn2System);
+      expect(systemPrompt).toContain("ANSWER_DISCIPLINE:");
+      expect(systemPrompt).toContain("source_time.at");
+      expect(systemPrompt).toContain("adjacent_turns");
+      expect(systemPrompt).toContain("member_index");
+      expect(userPrompt).toContain("mcp_response_state: received");
+      expect(turn1Body).not.toMatch(/gold|question_type|EVALUATOR_ONLY|temporal-reasoning|knowledge-update|single-session-preference|7 May 2023|Not mentioned|Rubric/u);
+      expect(turn2RawBody).not.toMatch(/gold|question_type|EVALUATOR_ONLY|temporal-reasoning|knowledge-update|single-session-preference|7 May 2023|Not mentioned|Rubric/u);
+    }
+  } finally {
+    preparation.mockRestore();
+    rmSync(workRoot, { recursive: true, force: true });
+    rmSync(base.root, { recursive: true, force: true });
   }
-});
+}, 120_000);

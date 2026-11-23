@@ -195,42 +195,45 @@ function decodeDisclosureSlot(
   return parsed.success ? parsed.data : undefined;
 }
 
+function decodePageDisclosures(
+  delivered: readonly (QaDeliveredCandidate & Partial<SingleRoundCandidateInput>)[]
+): (SourceDisclosure | undefined)[] {
+  let anchor: SourceDisclosure | undefined;
+  return delivered.map((candidate) => {
+    if (candidate.source_disclosure === undefined) return undefined;
+    const decoded = decodeDisclosureSlot(candidate.source_disclosure, anchor);
+    if (decoded !== undefined) {
+      anchor ??= decoded;
+    }
+    return decoded;
+  });
+}
+
 function resolveCandidateEventDate(
   candidate: QaDeliveredCandidate & Partial<SingleRoundCandidateInput>,
-  anchor: SourceDisclosure | undefined
-): { readonly eventDate: string | undefined; readonly nextAnchor: SourceDisclosure | undefined } {
-  let nextAnchor = anchor;
+  decodedDisclosure: SourceDisclosure | undefined
+): string | undefined {
   if (typeof candidate.eventDate === "string" && candidate.eventDate.trim().length > 0) {
-    return { eventDate: candidate.eventDate, nextAnchor };
+    return candidate.eventDate;
   }
   if (candidate.source_time !== undefined) {
     const parsedTime = SourceTimeEntrySchema.safeParse(candidate.source_time);
     if (parsedTime.success) {
-      return {
-        eventDate: parsedTime.data.kind === "known" && parsedTime.data.at.trim().length > 0
-          ? parsedTime.data.at
-          : undefined,
-        nextAnchor
-      };
+      return parsedTime.data.kind === "known" && parsedTime.data.at.trim().length > 0
+        ? parsedTime.data.at
+        : undefined;
     }
   }
-  if (candidate.source_disclosure !== undefined) {
-    const decoded = decodeDisclosureSlot(candidate.source_disclosure, nextAnchor);
-    if (decoded !== undefined) {
-      nextAnchor ??= decoded;
-      const disclosedTime = sourceDisclosure(decoded).source_time;
-      return {
-        eventDate: disclosedTime?.kind === "known" && disclosedTime.at.trim().length > 0
-          ? disclosedTime.at
-          : undefined,
-        nextAnchor
-      };
-    }
+  if (decodedDisclosure !== undefined) {
+    const disclosedTime = sourceDisclosure(decodedDisclosure).source_time;
+    return disclosedTime?.kind === "known" && disclosedTime.at.trim().length > 0
+      ? disclosedTime.at
+      : undefined;
   }
   if (typeof candidate.recorded_at === "string" && candidate.recorded_at.trim().length > 0) {
-    return { eventDate: candidate.recorded_at, nextAnchor };
+    return candidate.recorded_at;
   }
-  return { eventDate: undefined, nextAnchor };
+  return undefined;
 }
 
 /**
@@ -240,10 +243,11 @@ function resolveCandidateEventDate(
 export function normalizeSingleRoundDeliveredCandidates(
   delivered: readonly (QaDeliveredCandidate & Partial<SingleRoundCandidateInput>)[]
 ): QaDeliveredCandidate[] {
-  let anchor: SourceDisclosure | undefined;
-  return delivered.map((candidate) => {
-    const { eventDate, nextAnchor } = resolveCandidateEventDate(candidate, anchor);
-    anchor = nextAnchor;
+  // Decode the full page's source_disclosure sequence first so earlier results carrying
+  // eventDate or source_time never skip capturing the page anchor for later v2 deltas.
+  const decodedDisclosures = decodePageDisclosures(delivered);
+  return delivered.map((candidate, index) => {
+    const eventDate = resolveCandidateEventDate(candidate, decodedDisclosures[index]);
     return {
       objectId: candidate.objectId,
       ...(candidate.objectKind === undefined ? {} : { objectKind: candidate.objectKind }),
@@ -349,7 +353,9 @@ export function prepareSingleRoundQaBatchWorkset(input: {
       workload: "single-round-qa",
       window: input.window ?? "default",
       model,
-      ...(input.promptMode === undefined ? {} : { promptMode: input.promptMode }),
+      ...(input.promptMode === undefined || input.promptMode === "legacy_typed"
+        ? {}
+        : { promptMode: input.promptMode }),
       limits: input.limits,
       requests: lines.map((l) => [l.customId, l.requestSha256])
     })
