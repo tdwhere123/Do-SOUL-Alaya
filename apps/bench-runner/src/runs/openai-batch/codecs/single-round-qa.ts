@@ -53,8 +53,6 @@ const SourceDisclosureDeltaSlotSchema = z
   })
   .strict();
 
-const SourceDisclosureSlotSchema = z.union([SourceDisclosureSchema, SourceDisclosureDeltaSlotSchema]);
-
 const DeliveredCandidateSchema = z
   .object({
     objectId: z.string(),
@@ -64,7 +62,7 @@ const DeliveredCandidateSchema = z
     sessionId: z.string().nullable().optional(),
     sourceRank: z.number().int().positive().optional(),
     source_time: SourceTimeEntrySchema.optional(),
-    source_disclosure: SourceDisclosureSlotSchema.optional(),
+    source_disclosure: z.unknown().optional(),
     recorded_at: z.string().nullable().optional()
   })
   .passthrough();
@@ -78,7 +76,7 @@ const FirstPageResultSchema = z
     object_kind: z.string().optional(),
     content_preview: z.string(),
     source_time: SourceTimeEntrySchema.optional(),
-    source_disclosure: SourceDisclosureSlotSchema.optional(),
+    source_disclosure: z.unknown().optional(),
     recorded_at: z.string().nullable().optional()
   })
   .passthrough();

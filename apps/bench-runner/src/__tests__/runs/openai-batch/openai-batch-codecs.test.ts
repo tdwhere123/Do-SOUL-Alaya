@@ -757,6 +757,95 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
     expect(caseBUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z | rank=2]\nfirst_page result 1 with only v2 delta");
   });
 
+  it("tolerates malformed source_disclosure slots on JSONL intake without losing later valid anchor or delta inheritance", () => {
+    const validAnchorDisclosure = [
+      1,
+      "original_body",
+      "checked_record",
+      null,
+      "2023-08-10T00:00:00.000Z",
+      { kind: "known", at: "2023-04-02T11:00:00.000Z" },
+      { kind: "open", from: "2023-04-02T11:00:00.000Z" },
+      "within_interval",
+      { kind: "source_only", qualification: "not_current_proof" }
+    ] as const;
+    const deltaOmittingSlot5 = { v: 2 as const };
+
+    const rows = parseSingleRoundDeliveryJsonl([
+      JSON.stringify({
+        question_id: "malformed_array_slot",
+        question_type: "temporal-reasoning",
+        is_abstention: false,
+        question: "When did that happen?",
+        question_date: "2023-08-10T00:00:00.000Z",
+        gold_answer: "April 2",
+        delivered: [
+          {
+            objectId: "r0-malformed",
+            content: "result 0 malformed array slot",
+            source_disclosure: [1],
+            sourceRank: 1
+          },
+          {
+            objectId: "r1-anchor",
+            content: "result 1 valid full anchor",
+            source_disclosure: validAnchorDisclosure,
+            sourceRank: 2
+          },
+          {
+            objectId: "r2-delta",
+            content: "result 2 v2 delta inheriting anchor",
+            source_disclosure: deltaOmittingSlot5,
+            sourceRank: 3
+          }
+        ]
+      }),
+      JSON.stringify({
+        question_id: "malformed_delta_version_slot",
+        question_type: "temporal-reasoning",
+        is_abstention: false,
+        question: "When did that happen?",
+        question_date: "2023-08-10T00:00:00.000Z",
+        gold_answer: "April 2",
+        first_page: {
+          results: [
+            {
+              target: { kind: "source_evidence", root_id: "fp-malformed" },
+              object_kind: "source_evidence",
+              content_preview: "first_page result 0 malformed delta v3",
+              source_disclosure: { v: 3 }
+            },
+            {
+              target: { kind: "source_evidence", root_id: "fp-anchor" },
+              object_kind: "source_evidence",
+              content_preview: "first_page result 1 valid full anchor",
+              source_disclosure: validAnchorDisclosure
+            },
+            {
+              target: { kind: "source_evidence", root_id: "fp-delta" },
+              object_kind: "source_evidence",
+              content_preview: "first_page result 2 v2 delta inheriting anchor",
+              source_disclosure: deltaOmittingSlot5
+            }
+          ]
+        }
+      })
+    ].join("\n"));
+
+    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, promptMode: "universal" });
+    expect(workset.plan.lines).toHaveLength(2);
+
+    const arrayUser = workset.plan.lines[0]!.body.messages[1]!.content;
+    expect(arrayUser).toContain("[Memory 1 | rank=1]\nresult 0 malformed array slot");
+    expect(arrayUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z | rank=2]\nresult 1 valid full anchor");
+    expect(arrayUser).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z | rank=3]\nresult 2 v2 delta inheriting anchor");
+
+    const v3User = workset.plan.lines[1]!.body.messages[1]!.content;
+    expect(v3User).toContain("[Memory 1 | rank=1]\nfirst_page result 0 malformed delta v3");
+    expect(v3User).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z | rank=2]\nfirst_page result 1 valid full anchor");
+    expect(v3User).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z | rank=3]\nfirst_page result 2 v2 delta inheriting anchor");
+  });
+
   it("preserves historical batch plan identity when promptMode is omitted or legacy_typed while distinguishing universal", () => {
     const rows: SingleRoundDeliveryRow[] = [
       {

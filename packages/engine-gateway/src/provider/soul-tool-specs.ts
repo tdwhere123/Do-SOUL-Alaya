@@ -41,7 +41,7 @@ export const SOUL_RECALL_CALLER_GUIDANCE = Object.freeze([
     "`interpretation_proposal` is host replay only. Callers must never pass `interpretation_proposal`, place `question_time` at top level, or place `interpretation_clock` inside `query_coordinates`. The daemon binds the query digest and clock."
   ].join(" "),
   "Check source_time on source results and opened pointers. For target.span.content_complete false, continue with soul.open_pointer and start_offset: target.span.content_end. For context around a short turn, request adjacent_turns: 1 (or 2) for checked preceding and succeeding rounds in the same session.",
-  "When a listed line (R06..R32) has a needed date, item, or detail, open member_index[i].source_target. When a source reveals a bridge clue or entity, or coverage across sessions is incomplete, keep earlier evidence and issue a focused follow-up soul.recall."
+  "When a listed member_index entry has a needed date, item, or detail, open member_index[i].source_target. When a source reveals a bridge clue or entity, or coverage across sessions is incomplete, keep earlier evidence and issue a focused follow-up soul.recall."
 ]);
 
 export const soulToolDefs: readonly SoulToolSpec[] = [

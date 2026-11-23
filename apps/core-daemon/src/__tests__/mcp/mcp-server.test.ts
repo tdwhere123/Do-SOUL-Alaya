@@ -134,6 +134,7 @@ describe("mcp server", () => {
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("adjacent_turns: 1 | 2");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("listed member_index entries beyond the first page");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).not.toContain("member_index (R06..R32)");
+    expect(ALAYA_MCP_SERVER_INSTRUCTIONS).not.toMatch(/R06\.\.R32/u);
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("member_index[i].source_target");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("focused follow-up soul.recall");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("start_offset: span.content_end");
