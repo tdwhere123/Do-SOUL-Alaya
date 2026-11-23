@@ -6,7 +6,7 @@ import {
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { CoreError } from "../../shared/errors.js";
 import { quoteIndexDeliveryRetention, type ProjectionProgress } from "./index-continuation.js";
-import type { BoundedIndexPayload } from "./index-payload.js";
+import { MEMORY_PAYLOAD_READ_RESERVE, type BoundedIndexPayload } from "./index-payload.js";
 import { encodeIndexResults } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, framingReserve } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
@@ -89,13 +89,15 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
     unreachedMatchStart(stampedIndex.entries[i]!, frag.target.kind === "source_evidence" ? frag.target.span : undefined) !== undefined
   );
   const packedPlan = hasCoreUnreachedMatch
-    ? prepareMatchReachingPlan({ candidate, stampedEntries: stampedIndex.entries, partitioned, core, postStage1Work,
+    ? prepareMatchReachingPlan({ candidate, stampedEntries: stampedIndex.entries, partitioned, prefixLimit, core, postStage1Work,
       deliveredEntries: projectionProgress.delivered_entries, cost, remainingWorkFields, projectAtWidth })
-    : prepareFastPathPlan({ candidate, partitioned, maxTotalTokens, postStage1Work, withStage1Spend, projectAtWidth });
+    : prepareFastPathPlan({ candidate, partitioned, prefixLimit, maxTotalTokens, postStage1Work, withStage1Spend,
+      remainingWorkFields, projectAtWidth });
   if (!packedPlan.ok) return { candidate: packedPlan.candidate, packed: false };
 
   const nextOutcome = runResidualNextCompletions({
     candidate: packedPlan.candidate, j: packedPlan.widenedJ, initialResidualBytes: packedPlan.widenedResidualBytes,
+    initialStopped: packedPlan.rejectedCoreSlots,
     deliveredEntries: projectionProgress.delivered_entries, cost, remainingWorkFields
   });
   const anyExtended = packedPlan.anyCoreExtended || nextOutcome.anyNextExtended;
@@ -112,21 +114,51 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
 type PlanOutcome<TCandidate extends PackableMembershipCandidate> =
   | Readonly<{ ok: false; candidate: TCandidate }>
   | Readonly<{ ok: true; candidate: TCandidate; widenedJ: number; widenedResidualBytes: number;
-    widenedTotalSavings: number; anyCoreExtended: boolean; restoreFragments: () => void }>;
+    widenedTotalSavings: number; anyCoreExtended: boolean; rejectedCoreSlots?: ReadonlySet<number>;
+    restoreFragments: () => void }>;
+
+function totalWorkOf(candidate: PackableMembershipCandidate): number {
+  return candidate.retained.remaining_exploration + candidate.retained.remaining_reserve + candidate.framing;
+}
+
+function withRemainingWork<TCandidate extends PackableMembershipCandidate>(
+  candidate: TCandidate,
+  remainingTotalWork: number,
+  remainingWorkFields: (state: FieldEngineState, total: number) => Pick<FieldEngineState, "remaining_reserve" | "remaining_exploration">
+): TCandidate {
+  const total = Math.max(0, remainingTotalWork);
+  const nextFraming = Math.min(candidate.framing, total);
+  return {
+    ...candidate,
+    framing: nextFraming,
+    retained: { ...candidate.retained, ...remainingWorkFields(candidate.retained, Math.max(0, total - nextFraming)) }
+  };
+}
 
 function prepareFastPathPlan<TCandidate extends PackableMembershipCandidate>(params: Readonly<{
   candidate: TCandidate; partitioned: NonNullable<ReturnType<typeof partitionVirtualLiteralPages>>;
-  maxTotalTokens: number; postStage1Work: number; withStage1Spend: (target: TCandidate) => TCandidate;
+  prefixLimit: number; maxTotalTokens: number; postStage1Work: number;
+  withStage1Spend: (target: TCandidate) => TCandidate;
+  remainingWorkFields: (state: FieldEngineState, total: number) => Pick<FieldEngineState, "remaining_reserve" | "remaining_exploration">;
   projectAtWidth: (nextAvailableWork: number, nextMemoryBytes: number, width: number) => TCandidate;
 }>): PlanOutcome<TCandidate> {
-  const { partitioned, maxTotalTokens, postStage1Work, withStage1Spend, projectAtWidth } = params;
+  const { partitioned, prefixLimit, maxTotalTokens, postStage1Work, withStage1Spend, remainingWorkFields, projectAtWidth } = params;
   let candidate = params.candidate;
   const widened = selectWidenedDeltaPrefix(partitioned.fragments, maxTotalTokens);
   if (widened.j < partitioned.firstVirtualWidth || widened.j === 0) return { ok: false, candidate: withStage1Spend(candidate) };
   const originalEntries = candidate.index.entries;
   if (widened.j < originalEntries.length) {
-    candidate = projectAtWidth(postStage1Work + candidate.framing, candidate.payload.remainingMemoryBytes, widened.j);
-    if (!matchesPrefixIdentity(candidate.index.entries, originalEntries, widened.j)) return { ok: false, candidate };
+    const preReprojectRestore = candidate.payload.snapshotDeliveredFragments(originalEntries.slice(0, prefixLimit));
+    const inputWork = postStage1Work + candidate.framing;
+    const reprojected = projectAtWidth(inputWork, candidate.payload.remainingMemoryBytes, widened.j);
+    if (!matchesPrefixIdentity(reprojected.index.entries, originalEntries, widened.j)) {
+      preReprojectRestore();
+      return {
+        ok: false,
+        candidate: withRemainingWork(candidate, Math.min(inputWork, totalWorkOf(reprojected)), remainingWorkFields)
+      };
+    }
+    candidate = reprojected;
   } else {
     candidate = withStage1Spend(candidate);
   }
@@ -141,18 +173,23 @@ function prepareFastPathPlan<TCandidate extends PackableMembershipCandidate>(par
 function prepareMatchReachingPlan<TCandidate extends PackableMembershipCandidate>(params: Readonly<{
   candidate: TCandidate; stampedEntries: readonly IndexEntry[];
   partitioned: NonNullable<ReturnType<typeof partitionVirtualLiteralPages>>;
-  core: ReturnType<typeof selectWidenedDeltaPrefix>; postStage1Work: number;
+  prefixLimit: number; core: ReturnType<typeof selectWidenedDeltaPrefix>; postStage1Work: number;
   deliveredEntries: ProjectionProgress["delivered_entries"]; cost: RequestCostLedger;
   remainingWorkFields: (state: FieldEngineState, total: number) => Pick<FieldEngineState, "remaining_reserve" | "remaining_exploration">;
   projectAtWidth: (nextAvailableWork: number, nextMemoryBytes: number, width: number) => TCandidate;
 }>): PlanOutcome<TCandidate> {
-  const { stampedEntries, partitioned, core, postStage1Work, deliveredEntries, cost, remainingWorkFields, projectAtWidth } = params;
+  const { stampedEntries, partitioned, prefixLimit, core, postStage1Work, deliveredEntries, cost, remainingWorkFields, projectAtWidth } = params;
   let candidate = params.candidate;
   const originalEntries = candidate.index.entries;
-  const preCoreRestore = candidate.payload.snapshotDeliveredFragments(originalEntries);
+  // Snapshot only the <=16 prefix entries that match-reaching or widening can touch.
+  const preCoreRestore = candidate.payload.snapshotDeliveredFragments(originalEntries.slice(0, prefixLimit));
+  const reprojectWidth = originalEntries.length > core.j ? Math.min(prefixLimit, originalEntries.length) : 0;
+  // Reserve framing + per-entry projection/payload hold for widened reprojection so optional match-reaching cannot starve it.
+  const reprojectWorkHold = reprojectWidth * (1 + MEMORY_PAYLOAD_READ_RESERVE);
   const coreReach = runCoreMatchReaching({
     candidate, stampedEntries, fragments: partitioned.fragments, coreJ: core.j,
-    coreResidualBytes: core.residualBytes, initialWork: postStage1Work + candidate.framing, deliveredEntries, cost
+    coreResidualBytes: core.residualBytes, initialWork: postStage1Work + candidate.framing,
+    reprojectWidth, reprojectWorkHold, deliveredEntries, cost
   });
   const tail = selectWidenedDeltaPrefix(
     partitioned.fragments.slice(core.j), Math.max(0, core.residualBytes - coreReach.extendedCoreBytes), core.anchorDisclosure
@@ -161,8 +198,15 @@ function prepareMatchReachingPlan<TCandidate extends PackableMembershipCandidate
   let restoreFragments = preCoreRestore;
   if (widenedJ < originalEntries.length) {
     preCoreRestore();
-    candidate = projectAtWidth(coreReach.currentWork, candidate.payload.remainingMemoryBytes, widenedJ);
-    if (!matchesPrefixIdentity(candidate.index.entries, originalEntries, widenedJ)) return { ok: false, candidate };
+    const reprojected = projectAtWidth(coreReach.currentWork, candidate.payload.remainingMemoryBytes, widenedJ);
+    if (!matchesPrefixIdentity(reprojected.index.entries, originalEntries, widenedJ)) {
+      preCoreRestore();
+      return {
+        ok: false,
+        candidate: withRemainingWork(candidate, Math.min(coreReach.currentWork, totalWorkOf(reprojected)), remainingWorkFields)
+      };
+    }
+    candidate = reprojected;
     restoreFragments = candidate.payload.snapshotDeliveredFragments(candidate.index.entries);
     lockFragmentsRange(candidate.payload, candidate.index.entries, partitioned.fragments, 0, widenedJ);
     for (const ext of coreReach.verifiedExtensions) {
@@ -170,16 +214,12 @@ function prepareMatchReachingPlan<TCandidate extends PackableMembershipCandidate
     }
   } else {
     lockFragmentsRange(candidate.payload, candidate.index.entries, partitioned.fragments, core.j, widenedJ);
-    const nextFraming = Math.min(candidate.framing, coreReach.currentWork);
-    candidate = {
-      ...candidate, framing: nextFraming,
-      retained: { ...candidate.retained, ...remainingWorkFields(candidate.retained, coreReach.currentWork - nextFraming) }
-    };
+    candidate = withRemainingWork(candidate, coreReach.currentWork, remainingWorkFields);
   }
   return {
     ok: true, candidate, widenedJ, widenedResidualBytes: tail.residualBytes,
     widenedTotalSavings: core.totalSavings + tail.totalSavings,
-    anyCoreExtended: coreReach.extendedCoreBytes > 0, restoreFragments
+    anyCoreExtended: coreReach.extendedCoreBytes > 0, rejectedCoreSlots: coreReach.rejectedSlots, restoreFragments
   };
 }
 
@@ -310,16 +350,20 @@ function tryExtendSlot(params: Readonly<{
 function runCoreMatchReaching<TCandidate extends PackableMembershipCandidate>(params: Readonly<{
   candidate: TCandidate; stampedEntries: readonly IndexEntry[]; fragments: readonly MemorySearchResult[];
   coreJ: number; coreResidualBytes: number; initialWork: number;
+  reprojectWidth: number; reprojectWorkHold: number;
   deliveredEntries: ProjectionProgress["delivered_entries"]; cost: RequestCostLedger;
-}>): Readonly<{ extendedCoreBytes: number; currentWork: number; verifiedExtensions: readonly VerifiedCoreExtension[] }> {
+}>): Readonly<{
+  extendedCoreBytes: number; currentWork: number;
+  verifiedExtensions: readonly VerifiedCoreExtension[]; rejectedSlots: ReadonlySet<number>;
+}> {
   const { candidate, stampedEntries, fragments, coreJ, deliveredEntries, cost } = params;
   lockFragmentsRange(candidate.payload, candidate.index.entries, fragments, 0, coreJ);
   let residualBytes = params.coreResidualBytes, currentWork = params.initialWork, extendedCoreBytes = 0;
   const retentionBytes = quoteIndexDeliveryRetention(
     deliveredEntries, candidate.index.entries.slice(0, fragments.length), candidate.first_retention
   );
-  const framingHold = framingReserve(fragments.length);
-  const extendedSlots = new Set<number>(), stoppedSlots = new Set<number>();
+  const framingHold = framingReserve(Math.max(fragments.length, params.reprojectWidth)) + params.reprojectWorkHold;
+  const extendedSlots = new Set<number>(), stoppedSlots = new Set<number>(), rejectedSlots = new Set<number>();
   for (let pass = 0; pass < MAX_MATCH_REACH_PASSES && residualBytes > 0; pass++) {
     let passExtended = false, failed = false;
     for (let i = 0; i < coreJ && residualBytes > 0; i++) {
@@ -332,12 +376,12 @@ function runCoreMatchReaching<TCandidate extends PackableMembershipCandidate>(pa
         payload: candidate.payload, entry, residualBytes, currentWork, framingHold, retentionBytes, cost
       });
       currentWork = attempt.nextWork;
-      if (attempt.failed) { failed = true; break; }
+      if (attempt.failed) { rejectedSlots.add(i); failed = true; break; }
       if (attempt.extendedBytes > 0) {
         residualBytes -= attempt.extendedBytes; extendedCoreBytes += attempt.extendedBytes;
         extendedSlots.add(i); passExtended = true;
         if (unreachedMatchStart(stamped, candidate.payload.deliveredSpanFor(entry)) === undefined) stoppedSlots.add(i);
-      } else { stoppedSlots.add(i); }
+      } else { stoppedSlots.add(i); rejectedSlots.add(i); }
     }
     if (failed || !passExtended) break;
   }
@@ -351,20 +395,21 @@ function runCoreMatchReaching<TCandidate extends PackableMembershipCandidate>(pa
       });
     }
   }
-  return { extendedCoreBytes, currentWork, verifiedExtensions };
+  return { extendedCoreBytes, currentWork, verifiedExtensions, rejectedSlots };
 }
 
 function runResidualNextCompletions<TCandidate extends PackableMembershipCandidate>(params: Readonly<{
   candidate: TCandidate; j: number; initialResidualBytes: number;
+  initialStopped?: ReadonlySet<number>;
   deliveredEntries: ProjectionProgress["delivered_entries"]; cost: RequestCostLedger;
   remainingWorkFields: (state: FieldEngineState, total: number) => Pick<FieldEngineState, "remaining_reserve" | "remaining_exploration">;
 }>): Readonly<{ candidate: TCandidate; anyNextExtended: boolean }> {
   const { candidate, j, deliveredEntries, cost, remainingWorkFields } = params;
   let residualBytes = params.initialResidualBytes, anyNextExtended = false;
   if (residualBytes <= 0) return { candidate, anyNextExtended };
-  let currentWork = candidate.retained.remaining_exploration + candidate.retained.remaining_reserve + candidate.framing;
+  let currentWork = totalWorkOf(candidate);
   const retentionBytes = quoteIndexDeliveryRetention(deliveredEntries, candidate.index.entries, candidate.first_retention);
-  const framingHold = framingReserve(j), stoppedSlots = new Set<number>();
+  const framingHold = framingReserve(j), stoppedSlots = new Set<number>(params.initialStopped);
   for (let pass = 0; pass < MAX_RESIDUAL_NEXT_PASSES && residualBytes > 0; pass++) {
     const unreachedOrder: number[] = [], fallbackOrder: number[] = [];
     for (let i = 0; i < j; i++) {
@@ -389,12 +434,8 @@ function runResidualNextCompletions<TCandidate extends PackableMembershipCandida
     }
     if (failed || !passExtended) break;
   }
-  const nextFraming = Math.min(candidate.framing, currentWork);
   return {
-    candidate: {
-      ...candidate, framing: nextFraming,
-      retained: { ...candidate.retained, ...remainingWorkFields(candidate.retained, currentWork - nextFraming) }
-    },
+    candidate: withRemainingWork(candidate, currentWork, remainingWorkFields),
     anyNextExtended
   };
 }

@@ -34,6 +34,9 @@ import { QUERY_PROPOSAL_CORE_PRODUCER_ID } from "../../../../../../packages/core
 import {
   EventPublisher,
   RecallService,
+  SourceIndexAcquisition,
+  SourceIndexBackfill,
+  SourceIndexLifecycle,
   createAuditedSourceAdmission,
   fieldContractSha256,
   snapshotIdFromPin
@@ -58,7 +61,12 @@ import { createRecallReadWorkerClient } from "../../../runtime/recall/recall-rea
 import { createDeps } from "../../mcp-memory/tool/mcp-memory-tool-handler-fixture.js";
 import { createDependencies } from "../../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
 import { assertBuiltWorker, builtWorkerUrl } from "./recall-read-worker-client-fixture.js";
-import { PROVIDER_FREE_WORKER_IMPORT } from "./source-semantic-index-acquisition.test-support.js";
+import {
+  INDEX_BUDGET,
+  PROVIDER_FREE_WORKER_IMPORT,
+  SIMULATED_CONFIGURATION,
+  digest
+} from "./source-semantic-index-acquisition.test-support.js";
 
 const WORKSPACE = "workspace-page-delta";
 const RUN = "run-page-delta";
@@ -888,5 +896,172 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
       root_id: trailingAdmitted.record.identity,
       span: { content_start: 0, content_end: b2, content_complete: false }
     });
+  }, 30_000);
+
+  it("preserves extended text, target.span, and navigation.evidence_variant.support_span across narrowed reprojection in the built worker", async () => {
+    const env = await createEnvironment();
+    const m1 = `needle lead ${"a".repeat(244)}`;   // 256 B: [0, 256)
+    const m2 = `HIT target ${"b".repeat(373)}`;    // 384 B: [256, 640)
+    const m3 = `later tail ${"c".repeat(1989)}`;   // 2000 B: [640, 2640)
+    expect(Buffer.byteLength(m1, "utf8")).toBe(256);
+    expect(Buffer.byteLength(m2, "utf8")).toBe(384);
+
+    const coreHit = await admitMessageRecord(env, "reproj-core-hit", [
+      { occurrenceId: "occ-core-m1", role: "user", text: m1 },
+      { occurrenceId: "occ-core-m2", role: "assistant", text: m2 },
+      { occurrenceId: "occ-core-m3", role: "user", text: m3 }
+    ]);
+
+    for (let i = 0; i < 9; i += 1) {
+      const f1 = `needle filler ${i} ${"f".repeat(303)}`; // 320 B
+      const f2 = `tail filler ${i} ${"t".repeat(1985)}`;
+      await admitMessageRecord(env, `reproj-filler-${i}`, [
+        { occurrenceId: `occ-f-${i}-0`, role: "user", text: f1 },
+        { occurrenceId: `occ-f-${i}-1`, role: "assistant", text: f2 }
+      ]);
+    }
+
+    const records = new SqliteFieldSourceRecordRepo(env.database, fieldContractSha256);
+    const repository = new SqliteSourceIndexRepository(env.database, fieldContractSha256);
+    for (const row of records.listByWorkspace(WORKSPACE)) {
+      const target = {
+        kind: "source_evidence" as const,
+        workspace_id: WORKSPACE,
+        root_kind: "source_record" as const,
+        root_id: row.record_id,
+        source_version: row.source_version,
+        content_digest: row.content_digest,
+        evidence_object_id: row.evidence_object_id
+      };
+      const native = sourceIndexTarget(target, row.source_id, Buffer.byteLength(row.source_body!, "utf8"));
+      expect(repository.writeLexical(native, row.source_body!, { work: 100_000, native_bytes: 1_000_000 }).status).toBe("accepted");
+    }
+
+    const config = {
+      ...SIMULATED_CONFIGURATION,
+      profile: { ...SIMULATED_CONFIGURATION.profile, window_bytes: 128 }
+    };
+    const lifecycle = new SourceIndexLifecycle(repository, fieldContractSha256);
+    const selection = lifecycle.select(WORKSPACE, config);
+    const generation = lifecycle.begin(selection);
+    const captured = lifecycle.capture(WORKSPACE, generation.generation_id, 128, INDEX_BUDGET);
+    expect(captured.generation.enumeration_complete).toBe(true);
+    const targets = repository.listTargets(WORKSPACE, generation.generation_id, null, 128);
+    expect(targets).toHaveLength(10);
+
+    const backfill = new SourceIndexBackfill(lifecycle);
+    const backfillBinding = {
+      status: "ready" as const,
+      profile: selection.configuration.profile,
+      profile_id: selection.profile_id,
+      embedInputs: async (inputs: readonly { input_id: string; text: string; role: "query" | "passage" }[]) =>
+        inputs.map(input => ({
+          status: "embedded" as const,
+          input_id: input.input_id,
+          input_digest: digest(input.text),
+          vector: new Float32Array(input.text.startsWith("HIT target ") ? [1, 0, 0] : [0, 1, 0]),
+          token_count: 2,
+          truncated: false as const
+        }))
+    };
+    for (const target of targets) {
+      const step = await backfill.step({
+        selection,
+        generation_id: generation.generation_id,
+        binding: backfillBinding,
+        budget: { ...INDEX_BUDGET, model_inputs: 128, input_bytes: 1_000_000, max_body_bytes: 1_000_000 },
+        deadline_ms: Date.now() + 60_000,
+        signal: new AbortController().signal,
+        root_key: target.root_key
+      });
+      expect(step.status).toBe("root_complete");
+    }
+    expect(lifecycle.publish(WORKSPACE, generation.generation_id)).toEqual({ status: "accepted" });
+    prepareIndexedRecallProjection(env.database);
+
+    const prepareSourceQuery = async (input: {
+      navigation: string;
+      supplemental_navigation?: string;
+      signal: AbortSignal;
+      remainingMs: () => number;
+    }) => {
+      const state = repository.state(WORKSPACE);
+      return SourceIndexAcquisition.prepareQuery({
+        ...input,
+        selection: "selection" in state ? state.selection : null,
+        bind: async () => ({
+          status: "ready" as const,
+          profile: selection.configuration.profile,
+          profile_id: selection.profile_id,
+          embedInputs: async inputs => inputs.map(item => ({
+            status: "embedded" as const,
+            input_id: item.input_id,
+            input_digest: digest(item.text),
+            vector: new Float32Array([1, 0, 0]),
+            token_count: 2,
+            truncated: false as const
+          }))
+        })
+      });
+    };
+
+    process.execArgv.push(PROVIDER_FREE_WORKER_IMPORT);
+    let client;
+    try {
+      client = createRecallReadWorkerClient({
+        databaseFilename: env.filename,
+        workerUrl: builtWorkerUrl,
+        workerCount: 1,
+        prepareSourceQuery
+      })!;
+    } finally {
+      process.execArgv.splice(process.execArgv.lastIndexOf(PROVIDER_FREE_WORKER_IMPORT), 1);
+    }
+    cleanups.push(async () => {
+      await client.close();
+    });
+    await client.ready();
+
+    const handler = createWireRecallHandler(client);
+    const context = { workspaceId: WORKSPACE, runId: RUN, agentTarget: "codex", sessionId: "session-reproj-m2" };
+    const response = await handler(SoulMemorySearchRequestSchema.parse({
+      query: "needle",
+      query_coordinates: {
+        evidence_conditions: [{ statement: "needle", speaker: "user", anchors: ["needle"] }]
+      },
+      max_results: 10,
+      scope_class: "project",
+      dimension: null,
+      domain_tags: null,
+      result_kind_view: "source_only",
+      enumeration_policy: "native_query",
+      protocol_version: 1,
+      supported_result_kinds: ["memory_entry", "source_evidence"],
+      supports_source_evidence: true,
+      supports_product_updates: true
+    }), context);
+
+    expect(response.index?.representation.disclosure_codec).toBe("page_delta");
+    expect(response.results.length).toBeGreaterThan(4);
+    expect(response.results.length).toBeLessThan(10);
+
+    const coreResult = response.results.find(r => r.target.kind === "source_evidence" && r.target.root_id === coreHit.rootId);
+    const coreEntry = response.index?.entries.find(e => e.target.kind === "source_evidence" && e.target.root_id === coreHit.rootId);
+    expect(coreResult?.content_preview).toBe(`${m1}${m2}`);
+    expect(coreResult?.target).toMatchObject({
+      kind: "source_evidence",
+      root_id: coreHit.rootId,
+      span: { content_start: 0, content_end: 640, content_complete: false }
+    });
+    expect(coreEntry?.target).toMatchObject({
+      kind: "source_evidence",
+      root_id: coreHit.rootId,
+      span: { content_start: 0, content_end: 640, content_complete: false }
+    });
+    expect(coreEntry?.navigation?.evidence_variant?.support_span).toEqual({
+      start_byte: 0,
+      end_byte: 640
+    });
+    SoulMemorySearchResponseSchema.parse(response);
   }, 30_000);
 });

@@ -928,4 +928,243 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     const rolledBackWire = encodeEnvelope(tightOuterReq, rolledBackPage);
     expect(rolledBackWire.results[0]!.content_preview).toBe(m1);
   });
+
+  it("never shrinks Page 1 below firstVirtualWidth when work_units is tight during core match-reaching", () => {
+    const m1 = `needle lead ${"a".repeat(338)}`; // 350 B
+    const m2 = `target match ${"b".repeat(487)}`; // 500 B -> end 850
+    const b1 = Buffer.byteLength(m1, "utf8");
+    const b2 = b1 + Buffer.byteLength(m2, "utf8");
+    const matchBody = `${m1}${m2}`;
+
+    const matchRoot: MockRoot = {
+      id: "tight-core-match",
+      body: matchBody,
+      messages: [b1, b2],
+      dependency: span => ({
+        status: "complete",
+        roots: [{ occurrence_id: "occ-m2", utf8_span: [span[0], span[1]], dependencies: [] }],
+        prerequisites: []
+      })
+    };
+    const fillers: MockRoot[] = Array.from({ length: 7 }, (_, idx) => {
+      const text = `needle filler ${idx} ${"f".repeat(333)}`; // ~350 B
+      return { id: `tight-filler-${idx}`, body: text, messages: [Buffer.byteLength(text, "utf8")] };
+    });
+    const allRoots = [fillers[0]!, matchRoot, ...fillers.slice(1)];
+    const baseReaders = makeReaders(allRoots, {
+      payloadRange: target => target.root_id === "tight-core-match" ? { start_byte: 0, end_byte: b1 } : undefined
+    });
+    const heavyReaders: ObserverReaders = {
+      ...baseReaders,
+      nominateSources: input => {
+        const nom = baseReaders.nominateSources!(input);
+        return {
+          ...nom,
+          navigation_digests: { original: sha("nav-tight") },
+          witness: [{
+            reference: "occ-tight-match",
+            attempt: 1,
+            source: sourceIndexTarget(nom.admitted_roots![1]!, "tight-core-match", Buffer.byteLength(matchBody, "utf8")),
+            view: "original",
+            route: {
+              kind: "vector",
+              native_rank: 1,
+              cosine: 0.9,
+              window: {
+                status: "available",
+                window: { window_id: sha("win-tight"), start_byte: b1 + 10, end_byte: b1 + 20, content_digest: sha(matchBody) }
+              }
+            }
+          }]
+        };
+      },
+      sourceRoot: input => {
+        const base = baseReaders.sourceRoot!(input);
+        if (input.rootId === "tight-core-match" && (input.offset ?? 0) > 0) {
+          return { ...base, nativeWork: 16 };
+        }
+        return base;
+      }
+    };
+
+    // Baseline literal width under generous budget: 4 entries (~630 B each -> 4 fit in 3,000 B, 5 overflow).
+    const generous = runConditionalFieldRecallWithReceipt(makeRequest(baseReaders, {
+      budget: defaultBudget({ page_budget: 10 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    }));
+    expect(generous.index.entries.length).toBeGreaterThanOrEqual(4);
+
+    // Sweep tight work_units across the boundary where initial 8-entry projection succeeds,
+    // verifying Page 1 never shrinks below firstVirtualWidth (= 4).
+    let succeededCount = 0;
+    for (let work = 180; work <= 450; work += 8) {
+      let res;
+      try {
+        res = runConditionalFieldRecallWithReceipt(makeRequest(heavyReaders, {
+          budget: defaultBudget({ page_budget: 10, work_units: work, finalization_reserve: 100 }),
+          delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+        }));
+      } catch {
+        continue;
+      }
+      if (res.index.completeness.transport === "interrupted") continue;
+      succeededCount += 1;
+      expect(res.index.entries.length).toBeGreaterThanOrEqual(4);
+    }
+    expect(succeededCount).toBeGreaterThan(5);
+  });
+
+  it("skips already-failed core slots in residual Next without repeating SQLite reads or dependency checks, while extending succeeded core slots", () => {
+    const m0 = `prior prompt ${"q".repeat(287)}`;       // [0, 300)
+    const m1 = `needle lead ${"a".repeat(288)}`;        // [300, 600)
+    const m2 = `target blocked ${"b".repeat(285)}`;     // [600, 900)
+    const m3 = `tail ${"c".repeat(1995)}`;              // [900, 2900)
+    const b0 = Buffer.byteLength(m0, "utf8");
+    const b1 = b0 + Buffer.byteLength(m1, "utf8");
+    const b2 = b1 + Buffer.byteLength(m2, "utf8");
+    const b3 = b2 + Buffer.byteLength(m3, "utf8");
+    const depFailBody = `${m0}${m1}${m2}${m3}`;
+
+    const depFailRoot: MockRoot = {
+      id: "core-dep-fail",
+      body: depFailBody,
+      messages: [b0, b1, b2, b3],
+      dependency: span => ({
+        status: "partial",
+        roots: [{
+          occurrence_id: "occ-m2",
+          utf8_span: [span[0], span[1]],
+          dependencies: [{
+            source_id: "core-dep-fail",
+            root_id: "core-dep-fail",
+            source_version: "1",
+            content_digest: sha(depFailBody),
+            occurrence_id: "occ-m0"
+          }]
+        }],
+        prerequisites: [{
+          reference: {
+            source_id: "core-dep-fail",
+            root_id: "core-dep-fail",
+            source_version: "1",
+            content_digest: sha(depFailBody),
+            occurrence_id: "occ-m0"
+          },
+          status: "partial",
+          utf8_span: [0, b0],
+          content_span: [0, 0]
+        }]
+      })
+    };
+
+    // Second core slot succeeds in reaching M2 during core pass AND still has M3 to extend in residual Next.
+    const okM1 = `needle ok ${"k".repeat(290)}`;   // [0, 300)
+    const okM2 = `ok target ${"m".repeat(290)}`;   // [300, 600)
+    const okM3 = `ok more ${"n".repeat(292)}`;     // [600, 900)
+    const okM4 = `ok tail ${"z".repeat(1992)}`;    // [900, 2900)
+    const okB1 = Buffer.byteLength(okM1, "utf8");
+    const okB2 = okB1 + Buffer.byteLength(okM2, "utf8");
+    const okB3 = okB2 + Buffer.byteLength(okM3, "utf8");
+    const okB4 = okB3 + Buffer.byteLength(okM4, "utf8");
+    const okBody = `${okM1}${okM2}${okM3}${okM4}`;
+    const okRoot: MockRoot = {
+      id: "core-ok-then-more",
+      body: okBody,
+      messages: [okB1, okB2, okB3, okB4],
+      dependency: span => ({
+        status: "complete",
+        roots: [{ occurrence_id: "occ-ok", utf8_span: [span[0], span[1]], dependencies: [] }],
+        prerequisites: []
+      })
+    };
+
+    const fillers: MockRoot[] = Array.from({ length: 4 }, (_, idx) => {
+      const text = `needle filler ${idx} ${"f".repeat(233)}`; // ~250 B
+      return { id: `dup-filler-${idx}`, body: text, messages: [Buffer.byteLength(text, "utf8")] };
+    });
+
+    const allRoots = [depFailRoot, okRoot, ...fillers];
+    const baseReaders = makeReaders(allRoots, {
+      payloadRange: target => {
+        if (target.root_id === "core-dep-fail") return { start_byte: b0, end_byte: b1 };
+        if (target.root_id === "core-ok-then-more") return { start_byte: 0, end_byte: okB1 };
+        return undefined;
+      }
+    });
+
+    let failExtReads = 0;
+    let failExtDepChecks = 0;
+    let failDeliveredDepChecks = 0;
+    const countingReaders: ObserverReaders = {
+      ...baseReaders,
+      nominateSources: input => {
+        const nom = baseReaders.nominateSources!(input);
+        return {
+          ...nom,
+          navigation_digests: { original: sha("nav-dup") },
+          witness: [
+            {
+              reference: "occ-fail-match",
+              attempt: 1,
+              source: sourceIndexTarget(nom.admitted_roots![0]!, "core-dep-fail", b3),
+              view: "original",
+              route: {
+                kind: "vector",
+                native_rank: 1,
+                cosine: 0.95,
+                window: {
+                  status: "available",
+                  window: { window_id: sha("win-fail"), start_byte: b1 + 10, end_byte: b1 + 20, content_digest: sha(depFailBody) }
+                }
+              }
+            },
+            {
+              reference: "occ-ok-match",
+              attempt: 2,
+              source: sourceIndexTarget(nom.admitted_roots![1]!, "core-ok-then-more", okB4),
+              view: "original",
+              route: {
+                kind: "vector",
+                native_rank: 2,
+                cosine: 0.9,
+                window: {
+                  status: "available",
+                  window: { window_id: sha("win-ok"), start_byte: okB1 + 10, end_byte: okB1 + 20, content_digest: sha(okBody) }
+                }
+              }
+            }
+          ]
+        };
+      },
+      sourceRoot: input => {
+        if (input.rootId === "core-dep-fail" && (input.offset ?? 0) > b0) failExtReads += 1;
+        return baseReaders.sourceRoot!(input);
+      },
+      sourceDependencies: input => {
+        if (input.target.root_id === "core-dep-fail") {
+          if (input.span[1] > b1) failExtDepChecks += 1;
+          else failDeliveredDepChecks += 1;
+        }
+        return baseReaders.sourceDependencies!(input);
+      }
+    };
+
+    const req = makeRequest(countingReaders, {
+      budget: defaultBudget({ page_budget: 6 }),
+      delivery_budget: { max_total_tokens: 3_500, max_encoded_bytes: 1_000_000 }
+    });
+    const page1 = runConditionalFieldRecallWithReceipt(req);
+    expect(failExtReads).toBe(1);
+    expect(failExtDepChecks).toBe(1);
+    expect(failDeliveredDepChecks).toBe(1);
+
+    const failEntry = page1.index.entries.find(e => e.target.kind === "source_evidence" && e.target.root_id === "core-dep-fail");
+    expect(failEntry?.target).toMatchObject({
+      span: { content_start: b0, content_end: b1, content_complete: false }
+    });
+    const okEntry = page1.index.entries.find(e => e.target.kind === "source_evidence" && e.target.root_id === "core-ok-then-more");
+    expect(okEntry?.target).toMatchObject({
+      span: { content_start: 0, content_end: okB3, content_complete: false }
+    });
+  });
 });

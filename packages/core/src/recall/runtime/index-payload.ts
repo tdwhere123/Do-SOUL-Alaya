@@ -292,7 +292,7 @@ export class BoundedIndexPayload {
     const rootKey = sourceEvidenceRootKey(entry.target), cacheKey = indexEntryCacheKey(entry);
     rememberPreview(this.previews, cacheKey, undefined, preview); this.sourcePreviewKeys.add(cacheKey);
     this.deliveredSpans.set(rootKey, span);
-    if (this.deliveryUnits.has(rootKey)) this.deliveryUnits.set(rootKey, { start_byte: span.content_start, end_byte: span.content_end });
+    if (this.deliveryUnits.has(rootKey) || entry.navigation?.evidence_variant !== undefined) this.deliveryUnits.set(rootKey, { start_byte: span.content_start, end_byte: span.content_end });
     if (deliveryBoundaries !== undefined && this.sourceMetadata[cacheKey] !== undefined)
       this.sourceMetadata[cacheKey] = { ...this.sourceMetadata[cacheKey], delivery_boundaries: deliveryBoundaries };
   }
@@ -431,8 +431,8 @@ export class BoundedIndexPayload {
     const depCheck = this.verifyNextExtensionDependencies(entry.target, cacheKey, span, nextEnd,
       input.availableWork - readWork - input.framingReserve - 2, input.retentionBytes);
     if (!depCheck.safe) return { extendedBytes: 0, spentWork: readWork + depCheck.work };
-    this.applyNextMessageExtension({ rootKey, cacheKey, span, existingPreview, nextEnd, extraBytes,
-      extContent: extPage.row.content, extComplete: extPage.row.content_complete === true && extraBytes === extContentBytes });
+    this.applyNextMessageExtension({ rootKey, cacheKey, span, existingPreview, nextEnd, extraBytes, extContent: extPage.row.content,
+      extComplete: extPage.row.content_complete === true && extraBytes === extContentBytes, hasEvidenceVariant: entry.navigation?.evidence_variant !== undefined });
     return { extendedBytes: extraBytes, spentWork: readWork + depCheck.work };
   }
 
@@ -474,8 +474,7 @@ export class BoundedIndexPayload {
     existingPreview: string;
     nextEnd: number;
     extraBytes: number;
-    extContent: string;
-    extComplete: boolean;
+    extContent: string; extComplete: boolean; hasEvidenceVariant: boolean;
   }>): void {
     const extraText = Buffer.from(input.extContent, "utf8").subarray(0, input.extraBytes).toString("utf8");
     rememberPreview(this.previews, input.cacheKey, undefined, input.existingPreview + extraText);
@@ -484,7 +483,7 @@ export class BoundedIndexPayload {
       content_end: input.nextEnd,
       content_complete: input.extComplete
     });
-    if (this.deliveryUnits.has(input.rootKey)) {
+    if (this.deliveryUnits.has(input.rootKey) || input.hasEvidenceVariant) {
       this.deliveryUnits.set(input.rootKey, { start_byte: input.span.content_start, end_byte: input.nextEnd });
     }
     const existingMeta = this.sourceMetadata[input.cacheKey];
@@ -605,7 +604,7 @@ export class BoundedIndexPayload {
     const unit = this.deliveryUnits.get(sourceEvidenceRootKey(entry.target));
     const next = { ...entry, target: stamped,
       ...(unit === undefined || entry.navigation === undefined ? {} : {
-        navigation: { ...entry.navigation, evidence_variant: { support_span: unit } } }) };
+        navigation: { ...entry.navigation, evidence_variant: { ...entry.navigation.evidence_variant, support_span: unit } } }) };
     const previousKey = indexEntryCacheKey(entry);
     const nextKey = indexEntryCacheKey(next);
     if (previousKey !== nextKey) {
