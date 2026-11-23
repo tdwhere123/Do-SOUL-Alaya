@@ -13,6 +13,8 @@ import {
   type SourceDeliveryBoundaries
 } from "@do-soul/alaya-protocol";
 import { BoundedIndexPayload } from "../../../recall/runtime/index-payload.js";
+import { prepareInitialPageDeltaPacking } from "../../../recall/runtime/page-delta-packing.js";
+import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
 import { readSourceDependencyDelivery } from "../../../recall/runtime/source-dependency-delivery.js";
 import {
   captureIndexPreviews,
@@ -997,7 +999,7 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     // Sweep tight work_units across the boundary where initial 8-entry projection succeeds,
     // verifying Page 1 never shrinks below firstVirtualWidth (= 4).
     let succeededCount = 0;
-    for (let work = 180; work <= 450; work += 8) {
+    for (let work = 180; work <= 470; work += 8) {
       let res;
       try {
         res = runConditionalFieldRecallWithReceipt(makeRequest(heavyReaders, {
@@ -1166,5 +1168,128 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     expect(okEntry?.target).toMatchObject({
       span: { content_start: 0, content_end: okB3, content_complete: false }
     });
+  });
+
+  it("lets Residual Next deliver a matched M2 that core match-reaching deferred only due to temporary reprojectWorkHold, and bounds snapshot rollback to touched keys", () => {
+    const m1 = `user prompt ${"p".repeat(388)}`; // 400 B
+    const m2 = `matched assistant ${"m".repeat(382)}`; // 400 B -> end 800
+    const m3 = `tail ${"t".repeat(3000)}`; // 3005 B
+    const body = `${m1}${m2}${m3}`;
+    const b1 = Buffer.byteLength(m1), b2 = b1 + Buffer.byteLength(m2), b3 = b2 + Buffer.byteLength(m3);
+    const filler = `long unrelated ${"u".repeat(1600)}`;
+    const roots: MockRoot[] = [
+      {
+        id: "deferred-match", body, messages: [b1, b2, b3],
+        dependency: span => ({ status: "complete", roots: [{ occurrence_id: "occ-m2", utf8_span: [span[0], span[1]], dependencies: [] }], prerequisites: [] })
+      },
+      ...Array.from({ length: 15 }, (_, idx) => ({ id: `filler-${idx}`, body: `${filler} ${idx}`, messages: [Buffer.byteLength(`${filler} ${idx}`)] }))
+    ];
+    const baseReaders = makeReaders(roots, {
+      payloadRange: target => target.root_id === "deferred-match" ? { start_byte: 0, end_byte: b1 } : undefined
+    });
+    const readers: ObserverReaders = {
+      ...baseReaders,
+      nominateSources: input => {
+        const nom = baseReaders.nominateSources!(input);
+        return {
+          ...nom,
+          navigation_digests: { original: sha("nav-deferred") },
+          witness: [{
+            reference: "occ-deferred-match",
+            attempt: 1,
+            source: sourceIndexTarget(nom.admitted_roots![0]!, "deferred-match", b3),
+            view: "original",
+            route: {
+              kind: "vector", native_rank: 1, cosine: 0.99,
+              window: { status: "available", window: { window_id: sha("win-deferred"), start_byte: b1 + 10, end_byte: b1 + 30, content_digest: sha(body) } }
+            }
+          }]
+        };
+      }
+    };
+    // Deterministic test: give available work below core framingHold + 7 (framingReserve(16) + 16*4 + 7 = 89)
+    // so core match-reaching defers M2 with reason="budget_deferred" before any extension read;
+    // narrowed reprojection to j=2 drops framingHold to framingReserve(2)=4, letting Residual Next deliver M2 once.
+    const events: string[] = [];
+    const trackingReaders: ObserverReaders = {
+      ...readers,
+      sourceRoot: input => {
+        if (input.rootId === "deferred-match" && (input.offset ?? 0) === b1) events.push("extend_m2");
+        return readers.sourceRoot!(input);
+      }
+    };
+    const fullPage = runConditionalFieldRecallWithReceipt(makeRequest(baseReaders, {
+      budget: defaultBudget({ page_budget: 16 }),
+      delivery_budget: { max_total_tokens: 100_000, max_encoded_bytes: 1_000_000 }
+    }));
+    expect(fullPage.index.entries).toHaveLength(16);
+    const stampedMatchIndex = {
+      ...fullPage.index,
+      entries: fullPage.index.entries.map((entry, idx) => idx !== 0 ? entry : {
+        ...entry,
+        navigation: {
+          contract: "native-query-navigation.v1" as const,
+          query_digest: sha("nav-deferred"),
+          view: "original" as const,
+          operator: "source_vector" as const,
+          ordinal: 0,
+          reference: "occ-deferred-match",
+          access_ordinal: 0,
+          location: { start_byte: b1 + 10, end_byte: b1 + 30 }
+        }
+      })
+    };
+    const payload = new BoundedIndexPayload({
+      readers: trackingReaders, workspaceId: WS, authorizedScopes: ["project"],
+      asOf: CLOCK, remainingMemoryBytes: 1_000_000, manifestationFor: () => "excerpt"
+    });
+    payload.finalize(stampedMatchIndex.entries, 500);
+    const makeCandidate = (idx: typeof stampedMatchIndex, work: number) => ({
+      index: idx,
+      payload,
+      framing: 10,
+      retained: {
+        remaining_reserve: Math.min(10, work),
+        remaining_exploration: Math.max(0, work - Math.min(10, work))
+      } as never,
+      first_retention: true
+    });
+    const packed = prepareInitialPageDeltaPacking({
+      input: makeRequest(trackingReaders, {
+        budget: defaultBudget({ page_budget: 16 }),
+        delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+      }),
+      projectionProgress: { offset: 0, delivered_entries: [] } as never,
+      candidate: makeCandidate(stampedMatchIndex, 70),
+      cost: new RequestCostLedger(),
+      remainingWorkFields: (_state, total) => ({ remaining_reserve: Math.min(10, total), remaining_exploration: Math.max(0, total - Math.min(10, total)) }),
+      projectAtWidth: (nextAvailableWork, _nextMemoryBytes, width) => {
+        events.push(`reproject:${width}`);
+        return makeCandidate({
+          ...stampedMatchIndex,
+          entries: stampedMatchIndex.entries.slice(0, width),
+          representation: { ...stampedMatchIndex.representation, page_budget: width }
+        }, Math.max(0, nextAvailableWork - 10));
+      }
+    });
+    expect(packed.packed).toBe(true);
+    expect(events).toEqual(["reproject:2", "extend_m2"]);
+    expect(payload.deliveredSpanFor(stampedMatchIndex.entries[0]!)).toMatchObject({
+      content_start: 0, content_end: b2, content_complete: false
+    });
+
+    // Bounded snapshotDeliveredFragments: restoring a subset restores touched keys without clobbering unrelated entries.
+    const [firstEntry, secondEntry] = fullPage.index.entries;
+    const snapPayload = new BoundedIndexPayload({
+      readers: baseReaders, workspaceId: WS, authorizedScopes: ["project"],
+      asOf: CLOCK, remainingMemoryBytes: 1_000_000, manifestationFor: () => "excerpt"
+    });
+    snapPayload.finalize([secondEntry!], 100);
+    const restoreFirst = snapPayload.snapshotDeliveredFragments([firstEntry!]);
+    snapPayload.finalize([firstEntry!], 100);
+    restoreFirst();
+    snapPayload.releaseSourceHydration();
+    // secondEntry's hydrated source preview was preserved in sourcePreviewKeys and released cleanly; firstEntry was rolled back.
+    expect(snapPayload.previews.size).toBe(0);
   });
 });

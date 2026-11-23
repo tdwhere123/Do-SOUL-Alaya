@@ -327,24 +327,26 @@ function selectWidenedDeltaPrefix(
 function tryExtendSlot(params: Readonly<{
   payload: BoundedIndexPayload; entry: IndexEntry; residualBytes: number; currentWork: number;
   framingHold: number; retentionBytes: number; cost: RequestCostLedger;
-}>): Readonly<{ extendedBytes: number; nextWork: number; failed: boolean }> {
-  let failed = false, spentWork = 0, extendedBytes = 0, nextWork = params.currentWork;
+}>): Readonly<{ extendedBytes: number; nextWork: number; failed: boolean; budgetDeferred: boolean }> {
+  let failed = false, budgetDeferred = false, spentWork = 0, extendedBytes = 0, nextWork = params.currentWork;
   try {
     const ext = params.cost.time("payload", () => params.payload.extendNextMessageBoundary({
       entry: params.entry, residualBytes: params.residualBytes, availableWork: params.currentWork,
       framingReserve: params.framingHold, retentionBytes: params.retentionBytes
     }));
     spentWork = ext.spentWork; extendedBytes = ext.extendedBytes;
+    budgetDeferred = ext.reason === "budget_deferred";
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted) && !(error instanceof CoreError)) throw error;
     failed = true;
+    budgetDeferred = error instanceof SourceSemanticResourceExhausted;
   } finally {
     const work = params.payload.takeWork();
     params.cost.add("payload", work);
     const deducted = failed ? Math.max(spentWork, work.native_visits) : spentWork;
     nextWork = Math.max(0, params.currentWork - deducted);
   }
-  return { extendedBytes, nextWork, failed };
+  return { extendedBytes, nextWork, failed, budgetDeferred };
 }
 
 function runCoreMatchReaching<TCandidate extends PackableMembershipCandidate>(params: Readonly<{
@@ -376,12 +378,12 @@ function runCoreMatchReaching<TCandidate extends PackableMembershipCandidate>(pa
         payload: candidate.payload, entry, residualBytes, currentWork, framingHold, retentionBytes, cost
       });
       currentWork = attempt.nextWork;
-      if (attempt.failed) { rejectedSlots.add(i); failed = true; break; }
+      if (attempt.failed) { if (!attempt.budgetDeferred) rejectedSlots.add(i); failed = true; break; }
       if (attempt.extendedBytes > 0) {
         residualBytes -= attempt.extendedBytes; extendedCoreBytes += attempt.extendedBytes;
         extendedSlots.add(i); passExtended = true;
         if (unreachedMatchStart(stamped, candidate.payload.deliveredSpanFor(entry)) === undefined) stoppedSlots.add(i);
-      } else { stoppedSlots.add(i); rejectedSlots.add(i); }
+      } else { stoppedSlots.add(i); if (!attempt.budgetDeferred) rejectedSlots.add(i); }
     }
     if (failed || !passExtended) break;
   }

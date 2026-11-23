@@ -319,10 +319,11 @@ export class BoundedIndexPayload {
     const savedSpans = new Map<string, SourceDeliveredSpan | undefined>();
     const savedUnits = new Map<string, Readonly<{ start_byte: number; end_byte: number }> | undefined>();
     const savedMetadata = new Map<string, RecallSourceMetadata | undefined>();
-    const savedSourceKeys = new Set(this.sourcePreviewKeys);
+    const savedSourceKeys = new Map<string, boolean>();
     for (const entry of entries) {
       const cacheKey = indexEntryCacheKey(entry);
       const objectId = indexMemoryObjectId(entry);
+      savedSourceKeys.set(cacheKey, this.sourcePreviewKeys.has(cacheKey));
       savedPreviews.set(cacheKey, this.previews.get(cacheKey));
       savedMetadata.set(cacheKey, this.sourceMetadata[cacheKey]);
       if (objectId !== undefined) {
@@ -352,8 +353,9 @@ export class BoundedIndexPayload {
         if (unit === undefined) this.deliveryUnits.delete(rootKey);
         else this.deliveryUnits.set(rootKey, unit);
       }
-      this.sourcePreviewKeys.clear();
-      for (const key of savedSourceKeys) this.sourcePreviewKeys.add(key);
+      for (const [key, present] of savedSourceKeys) {
+        if (present) this.sourcePreviewKeys.add(key); else this.sourcePreviewKeys.delete(key);
+      }
     };
   }
 
@@ -363,7 +365,7 @@ export class BoundedIndexPayload {
     availableWork: number;
     framingReserve: number;
     retentionBytes: number;
-  }>): Readonly<{ extendedBytes: number; spentWork: number }> {
+  }>): Readonly<{ extendedBytes: number; spentWork: number; reason?: "budget_deferred" }> {
     const { entry } = input;
     if (entry.target.kind !== "source_evidence" || entry.target.root_kind !== "source_record") {
       return { extendedBytes: 0, spentWork: 0 };
@@ -394,7 +396,7 @@ export class BoundedIndexPayload {
     const availMem = this.remainingMemoryBytes - input.retentionBytes;
     const metadataReserve = this.input.readers.sourceRootMetadataByteLimit ?? 0;
     if (input.residualBytes < 1 || availMem <= metadataReserve || input.availableWork - input.framingReserve < 7) {
-      return { extendedBytes: 0, spentWork: 0 };
+      return { extendedBytes: 0, spentWork: 0, reason: "budget_deferred" };
     }
     const extPage = reader({
       purpose: "payload",
@@ -418,7 +420,7 @@ export class BoundedIndexPayload {
     this.consumeSourceMemory(extPage.bytesRead + (extPage.metadataBytes ?? 0), cacheKey);
     if (extPage.unavailable || extPage.row?.content === undefined
       || extPage.row.delivery_boundaries?.status !== "available") {
-      return { extendedBytes: 0, spentWork: readWork };
+      return { extendedBytes: 0, spentWork: readWork, ...(extPage.resourceLimited === true ? { reason: "budget_deferred" as const } : {}) };
     }
     const nextEnd = extPage.row.delivery_boundaries.spans.find(
       s => s.purpose === "message" && s.end_offset > span.content_end
