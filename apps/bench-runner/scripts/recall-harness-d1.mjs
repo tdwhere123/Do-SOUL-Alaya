@@ -46,7 +46,7 @@ process.on("exit", () => {
 
 const { AlayaError, captureSourceIndexLexicalPreparationAllocation } = await import("@do-soul/alaya-protocol");
 const { loadRecallVectorCache } = await import("./recall-vector-cache.mjs");
-const { recallExecutionIdentity, recallPreparationKey, assertRecallCachedPreparation } = await import("./recall-harness-selection.mjs");
+const { recallExecutionIdentity, recallPreparationKey, assertRecallCachedPreparation, parseRecallMaxResults } = await import("./recall-harness-selection.mjs");
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dist = join(here, "../dist");
@@ -61,11 +61,12 @@ const { values } = parseArgs({ options: {
   "warm-memory": { type: "boolean", default: false },
   "capture-pool": { type: "boolean", default: false }, "diagnostic-vectors": { type: "string" },
   "capture-first-page": { type: "boolean", default: false },
-  reader: { type: "string", default: "current" }
+  reader: { type: "string", default: "current" }, "max-results": { type: "string" }
 } });
 if (!values.out || !values.arms) throw new AlayaError("VALIDATION", "--out and --arms are required");
 const producerPassLimits = values["source-pass-limits"] === undefined ? undefined : JSON.parse(values["source-pass-limits"]);
 if (!["current", "end_continuation"].includes(values.reader)) throw new AlayaError("VALIDATION", "--reader must be current or end_continuation");
+const maxResults = parseRecallMaxResults(values["max-results"]);
 if (values["diagnostic-vectors"] && !values["capture-pool"]) throw new AlayaError("VALIDATION", "--diagnostic-vectors requires --capture-pool");
 const lexicalPreparation = values["source-lexical-work"] === undefined ? undefined
   : captureSourceIndexLexicalPreparationAllocation({ work: Number(values["source-lexical-work"]) });
@@ -159,12 +160,13 @@ writeChainArtifact(join(out, "runtime.json"), runtime);
 writeChainArtifact(join(out, `isolation-${providerFree.evidence.member}.json`), providerFree.evidence);
 writeChainArtifact(join(out, "invocation.json"), { runtime_identity: runtimeIdentity, question_ids: ids, arms,
   dataset_sha256: datasetSha, reader: values.reader, capture_pool: values["capture-pool"],
+  ...(maxResults === undefined ? {} : { max_results: maxResults }),
   coordinates_sha256: values.coordinates === undefined ? null : sha256(readFileSync(values.coordinates)),
   producer_revision: preparationRevision, historical_preparation: historical ?? null });
 const rowsPath = join(out, "rows.jsonl");
 const previous = existsSync(rowsPath) ? readFileSync(rowsPath, "utf8").split("\n").filter(Boolean).map(JSON.parse) : [];
 const executionIdentity = recallExecutionIdentity(values, execution, revision, chainIdentity);
-const preparationIdentity = recallExecutionIdentity(values, execution, preparationRevision, chainIdentity);
+const preparationIdentity = recallExecutionIdentity({ ...values, "max-results": undefined }, execution, preparationRevision, chainIdentity);
 if (previous.some(row => (row.consumer_revision !== undefined) !== consumer)) {
   throw new AlayaError("CONFLICT", "existing rows use a different preparation ownership");
 }
@@ -176,6 +178,9 @@ if (previous.some(row => (row.capture_requested === true) !== values["capture-po
 }
 if (previous.some(row => (row.reader ?? "current") !== values.reader)) {
   throw new AlayaError("CONFLICT", "existing rows use a different reader");
+}
+if (previous.some(row => row.max_results !== maxResults)) {
+  throw new AlayaError("CONFLICT", "existing rows use a different max_results");
 }
 const done = new Set(previous.map(row => `${row.question_id}:${row.arm}`));
 
@@ -310,6 +315,7 @@ for (const id of ids) {
       ...(consumer ? { consumer_revision: revision } : {}),
       ...(values["capture-pool"] ? { capture_requested: true } : {}),
       ...(values.reader === "current" ? {} : { reader: values.reader }),
+      ...(maxResults === undefined ? {} : { max_results: maxResults }),
       formation: { question_time: { status: arm.question_time === true ? "unavailable" : "not_requested" },
         statements: { status: "unavailable", reason: "preparation_not_read" } } };
     try {
@@ -338,7 +344,8 @@ for (const id of ids) {
         result = await executeOrdinaryRecallEntry({ config, root,
           queries: [{ query_key: sha256(question.question), original_query: question.question,
             ...(proposal === undefined ? {} : { interpretation_proposal: proposal }) }],
-          ...(values.reader === "current" ? {} : { reader: values.reader }) },
+          ...(values.reader === "current" ? {} : { reader: values.reader }),
+          ...(maxResults === undefined ? {} : { max_results: maxResults }) },
           captureRecallPool === undefined ? undefined : (_key, captured) => { observation = captured; });
       } finally {
         for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

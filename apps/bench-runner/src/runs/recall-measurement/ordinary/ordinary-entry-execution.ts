@@ -57,7 +57,7 @@ export async function executeOrdinaryRecallEntry(value: unknown, capture?: Captu
     assertOrdinaryEntryOutputRoot(input.root, config);
     const output = join(input.root, "ordinary-entry.json");
     return withSnapshotPublishLock(output, async () => {
-      const mapped = mapConfig(config);
+      const mapped = mapConfig(config, input.max_results);
       // The current reader keeps its historical identity; only a declared other reader binds.
       const reader = input.reader ?? "current", identity = chainIdentity({ contract: ORDINARY_RECALL_ENTRY_CONTRACT,
         config, mapping: mapped, queries: input.queries, ...(reader === "current" ? {} : { reader }),
@@ -85,13 +85,13 @@ export async function executeOrdinaryRecallEntry(value: unknown, capture?: Captu
   return scope === undefined ? operation() : trackBenchOperation(scope, operation);
 }
 
-function mapConfig(config: SemanticChainConfig): OrdinaryRecallMapping {
+function mapConfig(config: SemanticChainConfig, maxResults?: number): OrdinaryRecallMapping {
   const scope = mapOrdinaryRecallScope(config.authorized_scopes);
   const unmapped_dimensions = [...ORDINARY_RECALL_UNMAPPED_DIMENSIONS];
   if (scope.status === "not_run") return { status: "not_run", reason: scope.reason, unmapped_dimensions };
   return {
     status: "mapped", scope_class: scope.scope_class,
-    max_results: ORDINARY_RECALL_PUBLIC_PAGE_SLOTS,
+    max_results: maxResults ?? ORDINARY_RECALL_PUBLIC_PAGE_SLOTS,
     observed_slot_target: ORDINARY_RECALL_OBSERVED_SLOT_TARGET, unmapped_dimensions
   };
 }
@@ -157,6 +157,7 @@ async function executeOrdinaryQuery(
 ): Promise<OrdinaryRecallQueryRow> {
   const firstRequest = buildOrdinaryRecallRequest({
     query: query.original_query, scope_class: mapping.scope_class, source_observed_at: config.interpretation_clock,
+    max_results: mapping.max_results,
     ...(query.interpretation_proposal === undefined ? {} : { interpretation_proposal: query.interpretation_proposal })
   });
   // Session refuses a replacement initial; replayed cursors/positions fail closed below.

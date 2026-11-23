@@ -45,7 +45,8 @@ export const OrdinaryRecallEntryInputSchema = z.object({
   config: z.unknown(), root: z.string().min(1),
   queries: z.array(OrdinaryRecallEntryQuerySchema).min(1),
   reader: z.enum(ORDINARY_RECALL_READERS).optional(),
-  measure_first_page_latency: z.literal(true).optional()
+  measure_first_page_latency: z.literal(true).optional(),
+  max_results: z.number().int().min(1).max(1000).optional()
 }).strict();
 
 export const OrdinaryRecallSourceIntervalSchema = z.object({
@@ -127,7 +128,7 @@ export const OrdinaryRecallQueryRowSchema = z.object({
 export const OrdinaryRecallMappingSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("mapped"), scope_class: ScopeClassSchema.nullable(),
-    max_results: z.literal(ORDINARY_RECALL_PUBLIC_PAGE_SLOTS),
+    max_results: z.number().int().min(1).max(1000),
     observed_slot_target: z.literal(ORDINARY_RECALL_OBSERVED_SLOT_TARGET),
     unmapped_dimensions: z.array(z.string()).readonly()
   }).strict(),
@@ -182,11 +183,13 @@ export function mapOrdinaryRecallScope(admission: AuthorizedScopesAdmission): Or
 export type OrdinaryRecallPublicRequest = z.output<typeof SoulMemorySearchRequestSchema>;
 export function buildOrdinaryRecallRequest(input: Readonly<{
   query: string; scope_class: ScopeClass | null; source_observed_at: string;
+  max_results?: number;
   interpretation_proposal?: OrdinaryRecallPublicRequest["interpretation_proposal"];
 }>): OrdinaryRecallPublicRequest {
   return SoulMemorySearchRequestSchema.parse({
     query: input.query, scope_class: input.scope_class, dimension: null, domain_tags: null,
-    max_results: ORDINARY_RECALL_PUBLIC_PAGE_SLOTS, source_observed_at: input.source_observed_at,
+    max_results: input.max_results ?? ORDINARY_RECALL_PUBLIC_PAGE_SLOTS,
+    source_observed_at: input.source_observed_at,
     enumeration_policy: "native_query", result_kind_view: "source_only", protocol_version: 1,
     supports_source_evidence: true,
     ...(input.interpretation_proposal === undefined ? {} : { interpretation_proposal: input.interpretation_proposal })

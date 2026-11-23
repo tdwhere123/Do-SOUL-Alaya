@@ -263,8 +263,8 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
   it("delivers Codec v2 page_delta slots over MCP soul.recall and decodes losslessly through SoulMemorySearchResponseSchema", async () => {
     const env = await createEnvironment();
     for (let i = 0; i < 6; i += 1) {
-      const m1 = `needle r${i} ${"a".repeat(330)}`;
-      const m2 = `tail r${i} ${"b".repeat(1691)}`;
+      const m1 = `needle r${i} ${"a".repeat(490)}`;
+      const m2 = `tail r${i} ${"b".repeat(2691)}`;
       await admitMessageRecord(env, `delta-source-${i}`, [
         { occurrenceId: `occ-${i}-0`, role: "user", text: m1 },
         { occurrenceId: `occ-${i}-1`, role: "assistant", text: m2 }
@@ -291,7 +291,7 @@ describe("daemon SQLite + built-worker Page-1 Delta + Next packing", () => {
 
     const wirePage1: SoulMemorySearchResponseWire = await handler(baseRequest, context);
     expect(wirePage1.index?.representation.disclosure_codec).toBe("page_delta");
-    // Literally 3 slots fit in max_total_tokens=2,000 (~630 B/slot); page_delta widens Page 1 to 4 slots.
+    // Literally 3 slots fit in max_total_tokens=3,000 (~790 B/slot); page_delta widens Page 1 to 5 slots.
     expect(wirePage1.results.length).toBeGreaterThanOrEqual(4);
     expect(Array.isArray(wirePage1.results[0]?.source_disclosure)).toBe(true);
     expect(wirePage1.results[0]?.source_disclosure).toHaveLength(9);

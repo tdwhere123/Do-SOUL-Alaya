@@ -731,4 +731,201 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
       span: { content_start: 0, content_end: b1, content_complete: false }
     });
   });
+
+  it("widens Page 1 to 10 and 16 short turns under 3,000 B with Page-2 resumption, and stays literal at 17 tiny entries", () => {
+    const shortRoots = (count: number, padLen: number): MockRoot[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const m1 = `needle s${String(idx).padStart(2, "0")} ${"a".repeat(padLen)}`;
+        return { id: `short-${idx}`, body: m1, messages: [Buffer.byteLength(m1)] };
+      });
+
+    // 12 roots x ~200 B body: literal fits ~6, Delta under 3,000 B widens to 10, Page 2 resumes cleanly with remaining 2.
+    const roots12 = shortRoots(12, 188);
+    const req12 = makeRequest(makeReaders(roots12), {
+      budget: defaultBudget({ page_budget: 16 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const page1_10 = runConditionalFieldRecallWithReceipt(req12);
+    expect(page1_10.index.representation.disclosure_codec).toBe("page_delta");
+    expect(page1_10.index.entries.length).toBeGreaterThanOrEqual(10);
+    expect(page1_10.index.entries.length).toBeLessThan(12);
+    const ids10 = page1_10.index.entries.map(e => e.target.kind === "source_evidence" ? e.target.root_id : null);
+    const page2_10 = runConditionalFieldRecallWithReceipt({ ...req12, continuation: page1_10.index.continuation });
+    const ids10p2 = page2_10.index.entries.map(e => e.target.kind === "source_evidence" ? e.target.root_id : null);
+    expect(new Set([...ids10, ...ids10p2])).toEqual(new Set(roots12.map(r => r.id)));
+    expect(ids10.length + ids10p2.length).toBe(12);
+
+    // 18 roots x ~120 B body: Delta under 3,000 B widens all the way to the 16-slot prefix cap, Page 2 delivers 2.
+    const roots18 = shortRoots(18, 108);
+    const req18 = makeRequest(makeReaders(roots18), {
+      budget: defaultBudget({ page_budget: 20 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const page1_16 = runConditionalFieldRecallWithReceipt(req18);
+    expect(page1_16.index.representation.disclosure_codec).toBe("page_delta");
+    expect(page1_16.index.entries).toHaveLength(16);
+    const page2_16 = runConditionalFieldRecallWithReceipt({ ...req18, continuation: page1_16.index.continuation });
+    expect(page2_16.index.entries).toHaveLength(2);
+    expect(new Set([
+      ...page1_16.index.entries.map(e => e.target.kind === "source_evidence" ? e.target.root_id : null),
+      ...page2_16.index.entries.map(e => e.target.kind === "source_evidence" ? e.target.root_id : null)
+    ])).toEqual(new Set(roots18.map(r => r.id)));
+
+    // 17 tiny entries fitting literally within max_total_tokens trigger exceedsPrefixLimit and stay literal.
+    const tinyRoots = shortRoots(17, 1);
+    const tinyReq = makeRequest(makeReaders(tinyRoots), {
+      budget: defaultBudget({ page_budget: 20 }),
+      delivery_budget: { max_total_tokens: 6_000, max_encoded_bytes: 1_000_000 }
+    });
+    const tinyPage1 = runConditionalFieldRecallWithReceipt(tinyReq);
+    expect(tinyPage1.index.representation.disclosure_codec).toBeUndefined();
+    expect(tinyPage1.index.entries).toHaveLength(17);
+  });
+
+  it("prioritizes core match-reaching before widening slots 6..16 without double-reading SQLite, and leaves complete roots untouched", () => {
+    const m1 = `needle lead ${"a".repeat(288)}`; // 300 B
+    const m2 = `target match ${"b".repeat(487)}`; // 500 B -> end 800
+    const b1 = Buffer.byteLength(m1, "utf8");
+    const b2 = b1 + Buffer.byteLength(m2, "utf8");
+    const body = `${m1}${m2}`;
+
+    const matchRoot: MockRoot = {
+      id: "core-match",
+      body,
+      messages: [b1, b2],
+      dependency: span => ({
+        status: "complete",
+        roots: [{ occurrence_id: "occ-m2", utf8_span: [span[0], span[1]], dependencies: [] }],
+        prerequisites: []
+      })
+    };
+    const shortFillers: MockRoot[] = Array.from({ length: 9 }, (_, idx) => {
+      const text = `needle filler ${idx} ${"f".repeat(203)}`; // ~220 B
+      return { id: `filler-${idx}`, body: text, messages: [Buffer.byteLength(text, "utf8")] };
+    });
+    const allRoots = [shortFillers[0]!, matchRoot, ...shortFillers.slice(1)];
+
+    let extReadsForMatch = 0;
+    const baseReaders = makeReaders(allRoots, {
+      payloadRange: target => target.root_id === "core-match" ? { start_byte: 0, end_byte: b1 } : undefined
+    });
+    const countingReaders: ObserverReaders = {
+      ...baseReaders,
+      nominateSources: input => {
+        const nom = baseReaders.nominateSources!(input);
+        return {
+          ...nom,
+          navigation_digests: { original: sha("nav") },
+          witness: [{
+            reference: "occ-match",
+            attempt: 1,
+            source: sourceIndexTarget(nom.admitted_roots![1]!, "core-match", Buffer.byteLength(body, "utf8")),
+            view: "original",
+            route: {
+              kind: "vector",
+              native_rank: 1,
+              cosine: 0.9,
+              window: {
+                status: "available",
+                window: { window_id: sha("win"), start_byte: b1 + 10, end_byte: b1 + 20, content_digest: sha(body) }
+              }
+            }
+          }]
+        };
+      },
+      sourceRoot: input => {
+        if (input.rootId === "core-match" && (input.offset ?? 0) > 0) extReadsForMatch += 1;
+        return baseReaders.sourceRoot!(input);
+      }
+    };
+
+    const req = makeRequest(countingReaders, {
+      budget: defaultBudget({ page_budget: 10 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const page1 = runConditionalFieldRecallWithReceipt(req);
+    expect(page1.index.representation.disclosure_codec).toBe("page_delta");
+    // Core match-reaching extended core-match to M2 (only once!) AND still widened beyond 5 slots.
+    expect(extReadsForMatch).toBe(1);
+    expect(page1.index.entries.length).toBeGreaterThan(5);
+    expect(page1.index.entries.length).toBeLessThan(10);
+    const enc = encodeIndexResults(
+      page1.index,
+      captureIndexPreviews(page1.index, countingReaders, WS),
+      3_000,
+      captureIndexSourceMetadata(page1.index)
+    );
+    const deliveredMatch = enc.find(r => r.target.kind === "source_evidence" && r.target.root_id === "core-match");
+    expect(deliveredMatch?.content_preview).toBe(`${m1}${m2}`);
+    expect(deliveredMatch?.target).toMatchObject({ span: { content_start: 0, content_end: b2, content_complete: true } });
+
+    // Complete single-turn roots: zero extension reads, full 3,000 B widens beyond 5 slots.
+    let completeExtReads = 0;
+    const completeRoots: MockRoot[] = Array.from({ length: 12 }, (_, idx) => {
+      const text = `needle complete ${String(idx).padStart(2, "0")} ${"c".repeat(179)}`; // ~200 B
+      return { id: `complete-${idx}`, body: text, messages: [Buffer.byteLength(text, "utf8")] };
+    });
+    const completeBase = makeReaders(completeRoots);
+    const completeReaders: ObserverReaders = {
+      ...completeBase,
+      sourceRoot: input => {
+        if ((input.offset ?? 0) > 0) completeExtReads += 1;
+        return completeBase.sourceRoot!(input);
+      }
+    };
+    const completePage1 = runConditionalFieldRecallWithReceipt(makeRequest(completeReaders, {
+      budget: defaultBudget({ page_budget: 16 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    }));
+    expect(completeExtReads).toBe(0);
+    expect(completePage1.index.entries.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it("extends multiple message boundaries (M1 -> M2 -> M3) via multi-pass residual Next and rolls back cleanly on outer max_encoded_bytes overflow", () => {
+    const m1 = `needle m1 ${"a".repeat(290)}`; // 300 B
+    const m2 = `m2 ${"b".repeat(297)}`;        // 300 B -> end 600
+    const m3 = `m3 ${"c".repeat(297)}`;        // 300 B -> end 900
+    const m4 = `m4 ${"d".repeat(2497)}`;       // 2500 B -> end 3400
+    const b1 = Buffer.byteLength(m1, "utf8");
+    const b2 = b1 + Buffer.byteLength(m2, "utf8");
+    const b3 = b2 + Buffer.byteLength(m3, "utf8");
+    const b4 = b3 + Buffer.byteLength(m4, "utf8");
+    const body = `${m1}${m2}${m3}${m4}`;
+
+    const multiRoot: MockRoot = {
+      id: "multi-hop",
+      body,
+      messages: [b1, b2, b3, b4],
+      dependency: span => ({
+        status: "complete",
+        roots: [{ occurrence_id: "occ", utf8_span: [span[0], span[1]], dependencies: [] }],
+        prerequisites: []
+      })
+    };
+    const readers = makeReaders([multiRoot], { payloadRange: () => ({ start_byte: 0, end_byte: b1 }) });
+    const req = makeRequest(readers, {
+      budget: defaultBudget({ page_budget: 1 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const extendedPage = runConditionalFieldRecallWithReceipt(req);
+    expect(extendedPage.index.entries[0]!.target).toMatchObject({
+      span: { content_start: 0, content_end: b3, content_complete: false }
+    });
+    const extendedWire = encodeEnvelope(req, extendedPage);
+    expect(extendedWire.results[0]!.content_preview).toBe(`${m1}${m2}${m3}`);
+
+    // Outer max_encoded_bytes tighter than extended envelope forces restoreFragments() rollback to M1 only.
+    const extendedBytes = Buffer.byteLength(JSON.stringify(extendedWire.wire), "utf8");
+    const tightOuterReq = makeRequest(readers, {
+      budget: defaultBudget({ page_budget: 1 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: extendedBytes - 100 }
+    });
+    const rolledBackPage = runConditionalFieldRecallWithReceipt(tightOuterReq);
+    expect(rolledBackPage.index.representation.disclosure_codec).toBeUndefined();
+    expect(rolledBackPage.index.entries[0]!.target).toMatchObject({
+      span: { content_start: 0, content_end: b1, content_complete: false }
+    });
+    const rolledBackWire = encodeEnvelope(tightOuterReq, rolledBackPage);
+    expect(rolledBackWire.results[0]!.content_preview).toBe(m1);
+  });
 });

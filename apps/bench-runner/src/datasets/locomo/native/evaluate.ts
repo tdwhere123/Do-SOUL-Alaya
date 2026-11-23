@@ -18,7 +18,7 @@ import { aggregateLocomoRetrieval, scoreLocomoRetrieval } from "./retrieval-scor
 type Snapshot = ReturnType<typeof readLocomoSnapshotManifest>["conversations"][number];
 
 export async function evaluateLocomoSnapshots(dataset: NativeLocomoDataset, input: Readonly<{
-  manifestPath: string; out: string; reader: "current" | "end_continuation"; consumerRevision?: string;
+  manifestPath: string; out: string; reader: "current" | "end_continuation"; consumerRevision?: string; maxResults?: number;
 }>) {
   const manifest = readLocomoSnapshotManifest(resolve(input.manifestPath), dataset);
   const out = resolve(input.out);
@@ -31,12 +31,13 @@ export async function evaluateLocomoSnapshots(dataset: NativeLocomoDataset, inpu
   const rows = [];
   for (const [index, conversation] of dataset.conversations.entries()) {
     rows.push(...await evaluateConversation(conversation, manifest.conversations[index]!, manifest.contract, out,
-      input.reader, input.consumerRevision));
+      input.reader, input.consumerRevision, input.maxResults));
   }
   const scores = rows.map(row => row.score);
   const producerRevisions = [...new Set(manifest.conversations.map(item => item.config.implementation_revision))];
   const summary = { contract: "locomo10-native-retrieval-v1", dataset_sha256: dataset.sha256,
     snapshot_manifest: resolve(input.manifestPath), reader: input.reader,
+    ...(input.maxResults === undefined ? {} : { max_results: input.maxResults }),
     ...(input.consumerRevision === undefined ? {} : {
       consumer_revision: input.consumerRevision, producer_revisions: producerRevisions
     }),
@@ -67,7 +68,8 @@ function bindEvaluationConfig(config: Snapshot["config"], consumerRevision?: str
 }
 
 async function evaluateConversation(conversation: NativeLocomoConversation, snapshot: Snapshot,
-  contract: SnapshotContract, out: string, reader: "current" | "end_continuation", consumerRevision?: string) {
+  contract: SnapshotContract, out: string, reader: "current" | "end_continuation",
+  consumerRevision?: string, maxResults?: number) {
   const boundConfig = bindEvaluationConfig(snapshot.config, consumerRevision);
   const { roots, relationVectors } = readLocomoRoots(boundConfig.snapshot_path, conversation, contract);
   if (roots.size !== snapshot.host_rounds || relationVectors !== snapshot.relation_vectors) {
@@ -77,7 +79,8 @@ async function evaluateConversation(conversation: NativeLocomoConversation, snap
   if (questions.length === 0) return [];
   const warmup = { ...questions[0]!.query, query_key: chainIdentity([questions[0]!.query.query_key, "warmup"]) };
   const execution = await executeOrdinaryRecallEntry({ config: boundConfig, root: join(out, conversation.sample.sample_id),
-    queries: [warmup, ...questions.map(question => question.query)], reader, measure_first_page_latency: true });
+    queries: [warmup, ...questions.map(question => question.query)], reader, measure_first_page_latency: true,
+    ...(maxResults === undefined ? {} : { max_results: maxResults }) });
   const [warming, ...measured] = execution.rows;
   if (measured.length !== questions.length || warming?.pages[0]?.observation !== "observed") {
     throw new AlayaError("UNAVAILABLE", `LoCoMo warm-up or execution failed for ${snapshot.sample_id}: ${warming?.reason ?? "missing rows"}`);

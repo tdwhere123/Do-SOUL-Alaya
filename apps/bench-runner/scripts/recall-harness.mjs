@@ -25,7 +25,7 @@ import { parseArgs } from "node:util";
 import { AlayaError, captureSourceIndexLexicalPreparationAllocation } from "@do-soul/alaya-protocol";
 import { installProviderFreeBoundary } from "../../../scripts/test-support/provider-free/provider-free-boundary.ts";
 import { loadRecallVectorCache } from "./recall-vector-cache.mjs";
-import { recallExecutionIdentity, recallPreparationKey, assertRecallCachedPreparation } from "./recall-harness-selection.mjs";
+import { recallExecutionIdentity, recallPreparationKey, assertRecallCachedPreparation, parseRecallMaxResults } from "./recall-harness-selection.mjs";
 
 // Install before runtime imports: only local inference and loopback transport are authorized.
 const providerFree = installProviderFreeBoundary({
@@ -48,10 +48,11 @@ const { values } = parseArgs({ options: {
   "source-model": { type: "string" }, "source-cache": { type: "string" },
   "source-artifact-digest": { type: "string" }, "source-lexical-work": { type: "string" }, "warm-memory": { type: "boolean", default: false },
   "capture-pool": { type: "boolean", default: false }, "diagnostic-vectors": { type: "string" },
-  reader: { type: "string", default: "current" }
+  reader: { type: "string", default: "current" }, "max-results": { type: "string" }
 } });
 if (!values.out || !values.arms) throw new AlayaError("VALIDATION", "--out and --arms are required");
 if (!["current", "end_continuation"].includes(values.reader)) throw new AlayaError("VALIDATION", "--reader must be current or end_continuation");
+const maxResults = parseRecallMaxResults(values["max-results"]);
 if (values["diagnostic-vectors"] && !values["capture-pool"]) throw new AlayaError("VALIDATION", "--diagnostic-vectors requires --capture-pool");
 const lexicalPreparation = values["source-lexical-work"] === undefined ? undefined
   : captureSourceIndexLexicalPreparationAllocation({ work: Number(values["source-lexical-work"]) });
@@ -126,6 +127,7 @@ mkdirSync(out, { recursive: true });
 const rowsPath = join(out, "rows.jsonl");
 const previous = existsSync(rowsPath) ? readFileSync(rowsPath, "utf8").split("\n").filter(Boolean).map(JSON.parse) : [];
 const executionIdentity = recallExecutionIdentity(values, execution, revision, chainIdentity);
+const preparationIdentity = recallExecutionIdentity({ ...values, "max-results": undefined }, execution, revision, chainIdentity);
 if (previous.some(row => row.source_execution_identity !== executionIdentity)) {
   throw new AlayaError("CONFLICT", "existing rows use a different Source or Memory execution");
 }
@@ -134,6 +136,9 @@ if (previous.some(row => (row.capture_requested === true) !== values["capture-po
 }
 if (previous.some(row => (row.reader ?? "current") !== values.reader)) {
   throw new AlayaError("CONFLICT", "existing rows use a different reader");
+}
+if (previous.some(row => row.max_results !== maxResults)) {
+  throw new AlayaError("CONFLICT", "existing rows use a different max_results");
 }
 const done = new Set(previous.map(row => `${row.question_id}:${row.arm}`));
 
@@ -163,7 +168,7 @@ function baseConfig({ question, snapshot, snapshotSha, workspace, caches }) {
 }
 
 function prepKey(arm) {
-  return recallPreparationKey(revision, executionIdentity, execution, arm, lexicalPreparation);
+  return recallPreparationKey(revision, preparationIdentity, execution, arm, lexicalPreparation);
 }
 
 /** Returns a prepared chain config, reusing a cached preparation for the same inputs. */
@@ -210,7 +215,8 @@ for (const id of ids) {
       arm_identity: chainIdentity(arm),
       ...(executionIdentity === undefined ? {} : { source_execution_identity: executionIdentity }),
       ...(values["capture-pool"] ? { capture_requested: true } : {}),
-      ...(values.reader === "current" ? {} : { reader: values.reader }) };
+      ...(values.reader === "current" ? {} : { reader: values.reader }),
+      ...(maxResults === undefined ? {} : { max_results: maxResults }) };
     try {
       const frozen = coordinates.get(id);
       if (arm.question_time === true && frozen === undefined) throw new AlayaError("VALIDATION", `missing frozen coordinates for ${id}`);
@@ -229,7 +235,8 @@ for (const id of ids) {
         result = await executeOrdinaryRecallEntry({ config, root,
           queries: [{ query_key: sha256(question.question), original_query: question.question,
             ...(proposal === undefined ? {} : { interpretation_proposal: proposal }) }],
-          ...(values.reader === "current" ? {} : { reader: values.reader }) },
+          ...(values.reader === "current" ? {} : { reader: values.reader }),
+          ...(maxResults === undefined ? {} : { max_results: maxResults }) },
           captureRecallPool === undefined ? undefined : (_key, captured) => { observation = captured; });
       } finally {
         for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

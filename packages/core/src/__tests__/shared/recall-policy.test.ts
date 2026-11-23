@@ -149,6 +149,7 @@ describe("buildMemorySearchRecallPolicy", () => {
       embedding_enabled: false,
       max_supplement: 100
     });
+    expect(policy.fine_assessment.budgets.max_total_tokens).toBe(3_000);
     expect(policy.fine_assessment).not.toHaveProperty("max_candidates");
   });
 });

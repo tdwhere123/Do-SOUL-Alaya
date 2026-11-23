@@ -2,10 +2,21 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { AlayaError } from "@do-soul/alaya-protocol";
 
+export function parseRecallMaxResults(raw) {
+  if (raw === undefined) return undefined;
+  if (!/^[1-9]\d*$/u.test(raw)) throw new AlayaError("VALIDATION", "--max-results must be an integer from 1 to 1000");
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 1000) {
+    throw new AlayaError("VALIDATION", "--max-results must be an integer from 1 to 1000");
+  }
+  return value;
+}
+
 export function recallExecutionIdentity(values, execution, revision, chainIdentity) {
-  const explicit = ["model", "model-cache", "model-artifact-digest", "source-model", "source-cache", "source-artifact-digest"]
+  const maxResults = parseRecallMaxResults(values["max-results"]);
+  const explicit = ["model", "model-cache", "model-artifact-digest", "source-model", "source-cache", "source-artifact-digest", "max-results"]
     .some(name => values[name] !== undefined) || values["warm-memory"] === true;
-  return explicit ? chainIdentity({ revision, execution }) : undefined;
+  return explicit ? chainIdentity({ revision, execution, ...(maxResults === undefined ? {} : { max_results: maxResults }) }) : undefined;
 }
 
 export function recallPreparationKey(revision, executionIdentity, execution, arm, lexicalPreparation, statementMap) {

@@ -15,7 +15,7 @@ import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js"
 import { readCurrentExtractionAuthorityRevision } from "../../runs/extraction/authority/inspection.js";
 import { hashRegularFileNoFollow, sha256Buffer } from "../../runs/snapshot/bound-file.js";
 import { captureHostSessionSnapshot } from "../../runs/snapshot/source-records/host-session-publication.js";
-import { SemanticChainConfigSchema, withSemanticChainDaemon, writeChainArtifact } from "../../runs/recall-measurement/contract.js";
+import { SemanticChainConfigSchema, readChainArtifact, withSemanticChainDaemon, writeChainArtifact } from "../../runs/recall-measurement/contract.js";
 import { prepareSemanticChainSourceIndex } from "../../runs/recall-measurement/source-index-binding.js";
 import { buildOrdinaryRecallRequest } from "../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import { SEMANTIC_PROPOSAL_WORKSET_CONTRACT } from "../../runs/semantic-cache/workset.js";
@@ -129,6 +129,18 @@ it("seals host round roots, publishes relation vectors and emits QA inputs from 
 
   const out = join(root, "evaluation");
   const summary = await evaluateLocomoSnapshots(dataset, { manifestPath: join(snapshotRoot, "manifest.json"), out, reader: "end_continuation" });
+  expect(summary).not.toHaveProperty("max_results");
+  const out16 = join(root, "evaluation-16");
+  const summary16 = await evaluateLocomoSnapshots(dataset, {
+    manifestPath: join(snapshotRoot, "manifest.json"), out: out16, reader: "end_continuation", maxResults: 16
+  });
+  expect(summary16).toMatchObject({ max_results: 16 });
+  const entry16 = readChainArtifact(join(out16, "conv-fixture", "ordinary-entry.json")) as {
+    mapping: { max_results: number };
+    rows: Array<{ pages: Array<{ request: { max_results: number } }> }>;
+  };
+  expect(entry16.mapping.max_results).toBe(16);
+  expect(entry16.rows[0]!.pages[0]!.request.max_results).toBe(16);
   expect(summary.groups.cat_3).toMatchObject({ qa_n: 1, retrieval_n: 0, gold_zero_n: 1 });
   expect(summary.groups.cat_5).toMatchObject({ qa_n: 2, retrieval_n: 2 });
   expect(summary.groups.full).toMatchObject({ qa_n: 4, retrieval_n: 3, warm_first_page_ms: { n: 4 },

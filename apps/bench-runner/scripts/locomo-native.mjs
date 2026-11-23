@@ -20,12 +20,12 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   "pinned-meta-root": { type: "string" }, "model-cache": { type: "string" }, model: { type: "string" },
   "model-artifact-digest": { type: "string" },
   "statement-map": { type: "string" }, manifest: { type: "string" }, reader: { type: "string", default: "end_continuation" },
-  "consumer-revision": { type: "string" }
+  "consumer-revision": { type: "string" }, "max-results": { type: "string" }
 } });
 const usage = `Usage: node apps/bench-runner/scripts/locomo-native.mjs <operation>
   workset  --out <fresh-dir>
   prepare  --out <fresh-dir> --model-cache <dir> --model <id> [--model-artifact-digest <sha256:digest>] [--statement-map <session-map.jsonl>]
-  evaluate --out <fresh-dir> --manifest <prepare-dir/manifest.json> [--reader current|end_continuation] [--consumer-revision <revision|current>]
+  evaluate --out <fresh-dir> --manifest <prepare-dir/manifest.json> [--reader current|end_continuation] [--consumer-revision <revision|current>] [--max-results <1..1000>]
 All operations accept --data-dir <locomo10.json parent> and --pinned-meta-root <pin parent>.
 The statement map has one {question_id, session_index, cache_file} row per available request chunk.
 The question_id is the LoCoMo sample_id, session_index is zero-based and cache paths are relative to the map.
@@ -64,13 +64,16 @@ async function run() {
     process.stdout.write(`Sealed ${result.conversations.length} SQLite snapshots in ${out}\n`);
   } else {
     const { evaluateLocomoSnapshots } = await import("../dist/datasets/locomo/native/evaluate.js");
+    const { parseRecallMaxResults } = await import("./recall-harness-selection.mjs");
+    const maxResults = parseRecallMaxResults(values["max-results"]);
     const consumerRevision = values["consumer-revision"] === undefined
       ? undefined
       : values["consumer-revision"] === "current"
         ? (await import("../dist/runs/extraction/authority/inspection.js")).readCurrentExtractionAuthorityRevision()
         : values["consumer-revision"];
     const summary = await evaluateLocomoSnapshots(dataset, { out, manifestPath: values.manifest, reader: values.reader,
-      ...(consumerRevision === undefined ? {} : { consumerRevision }) });
+      ...(consumerRevision === undefined ? {} : { consumerRevision }),
+      ...(maxResults === undefined ? {} : { maxResults }) });
     process.stdout.write(JSON.stringify(summary) + "\n");
   }
   boundary.assertSafe(true);

@@ -54,7 +54,8 @@ export function buildMemorySearchRecallPolicy(
   const policy = buildRecallPolicy({
     ...input,
     conflictAwareness: true,
-    maxTotalTokens: 2_000
+    // 3,000 B UTF-8 is the tight-budget Page-1 cap (~750 tokens).
+    maxTotalTokens: 3_000
   });
   return applyRecallPolicyEmbeddingState(policy, { embeddingEnabled: false });
 }

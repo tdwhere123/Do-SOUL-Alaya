@@ -281,6 +281,22 @@ export class BoundedIndexPayload {
     rememberPreview(this.previews, cacheKey, objectId, contentPreview);
   }
 
+  public deliveredSpanFor(entry: IndexEntry): SourceDeliveredSpan | undefined {
+    return entry.target.kind !== "source_evidence" ? undefined
+      : this.deliveredSpans.get(sourceEvidenceRootKey(entry.target)) ?? entry.target.span;
+  }
+
+  public applyVerifiedExtension(entry: IndexEntry, preview: string, span: SourceDeliveredSpan,
+    deliveryBoundaries?: RecallSourceMetadata["delivery_boundaries"]): void {
+    if (entry.target.kind !== "source_evidence") return;
+    const rootKey = sourceEvidenceRootKey(entry.target), cacheKey = indexEntryCacheKey(entry);
+    rememberPreview(this.previews, cacheKey, undefined, preview); this.sourcePreviewKeys.add(cacheKey);
+    this.deliveredSpans.set(rootKey, span);
+    if (this.deliveryUnits.has(rootKey)) this.deliveryUnits.set(rootKey, { start_byte: span.content_start, end_byte: span.content_end });
+    if (deliveryBoundaries !== undefined && this.sourceMetadata[cacheKey] !== undefined)
+      this.sourceMetadata[cacheKey] = { ...this.sourceMetadata[cacheKey], delivery_boundaries: deliveryBoundaries };
+  }
+
   public omitDeliveredFragment(entry: IndexEntry): void {
     const cacheKey = indexEntryCacheKey(entry);
     const objectId = indexMemoryObjectId(entry);
