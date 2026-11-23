@@ -114,6 +114,7 @@ export function fitProjectedRecallPage(input: Readonly<{
   request: ConditionalFieldRecallRequest; request_digest: string; meter: SourceSemanticResourceLedger;
   /** A measured ordinary envelope may be reused while adding optional prerequisites. */
   ordinary_fit?: RecallPageFit;
+  first_recorded_message_only?: boolean;
 }>): RecallPageFit {
   const budget = deliveryBudgetOf(input.request);
   let codecInvocations = 0;
@@ -156,11 +157,12 @@ export function fitProjectedRecallPage(input: Readonly<{
     }
   });
   try {
+    const firstMsgOpt = input.first_recorded_message_only === true ? { first_recorded_message_only: true } : {};
     let results: ReturnType<typeof encodeIndexResults> = [];
     if (input.ordinary_fit === undefined) {
       framing.begin();
       results = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, input.metadata,
-        () => framing.entry(), observation => { encoding = observation; }, { dependency_byte_limit: 0 });
+        () => framing.entry(), observation => { encoding = observation; }, { dependency_byte_limit: 0, ...firstMsgOpt });
     }
     const index = input.ordinary_fit?.index ?? frameEncodedIndex(input.index, results);
     // Availability comes from hydration and fitting, never from source text.
@@ -188,7 +190,7 @@ export function fitProjectedRecallPage(input: Readonly<{
     if (surplus > 0 && Object.values(input.metadata).some(row => row.semantic_dependencies !== undefined)) {
       try {
         const optional = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, input.metadata,
-          () => framing.entry(), undefined, { dependency_byte_limit: surplus });
+          () => framing.entry(), undefined, { dependency_byte_limit: surplus, ...firstMsgOpt });
         if (optional.some(row => row.semantic_dependencies !== undefined)) {
           const fittedMetadata = encodedDependencyMetadata(input.metadata, input.index, optional);
           const optionalFraming = new RecallEnvelopeFraming(input.meter);

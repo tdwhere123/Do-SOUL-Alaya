@@ -1,13 +1,13 @@
 import {
   SourceSemanticResourceExhausted, SourceSemanticResourceLedger, canonicalIndexEntryIdentity,
-  indexEntryCacheKey, sourceDisclosureFieldByteSavings, type IndexEntry, type InformationIndex,
+  indexEntryCacheKey, indexMemoryObjectId, sourceDisclosureFieldByteSavings, type IndexEntry, type InformationIndex,
   type MemorySearchResult, type SourceDeliveredSpan, type SourceDisclosure
 } from "@do-soul/alaya-protocol";
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { CoreError } from "../../shared/errors.js";
 import { quoteIndexDeliveryRetention, type ProjectionProgress } from "./index-continuation.js";
 import { MEMORY_PAYLOAD_READ_RESERVE, type BoundedIndexPayload } from "./index-payload.js";
-import { encodeIndexResults } from "./recall-page-encoding.js";
+import { encodeIndexResults, firstRecordedMessageCapEnd } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, framingReserve } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
@@ -30,7 +30,7 @@ export interface PackableMembershipCandidate {
 
 export type PageDeltaPackingResult<TCandidate extends PackableMembershipCandidate> =
   | Readonly<{ candidate: TCandidate; packed: false }>
-  | Readonly<{ candidate: TCandidate; packed: true; j: number; anyNextExtended: boolean; restoreFragments: () => void }>;
+  | Readonly<{ candidate: TCandidate; packed: true; j: number; anyNextExtended: boolean; anyMessageCapped: boolean; restoreFragments: () => void }>;
 
 function isInitialOrdinaryMembershipPage(input: ConditionalFieldRecallRequest, progress: ProjectionProgress): boolean {
   return input.continuation == null && progress.offset === 0
@@ -42,6 +42,13 @@ function unreachedMatchStart(entry: IndexEntry, span: SourceDeliveredSpan | unde
   if (span?.content_complete !== false) return undefined;
   const startByte = entry.navigation?.location?.start_byte;
   return startByte !== undefined && startByte >= span.content_end ? startByte : undefined;
+}
+
+function isEntryMessageCapped(entry: IndexEntry, payload: BoundedIndexPayload): boolean {
+  const cacheKey = indexEntryCacheKey(entry), objectId = indexMemoryObjectId(entry);
+  const retainedPreview = payload.previews.get(cacheKey) ?? (objectId === undefined ? undefined : payload.previews.get(objectId));
+  const metadata = payload.sourceMetadata[cacheKey] ?? (objectId === undefined ? undefined : payload.sourceMetadata[objectId]);
+  return firstRecordedMessageCapEnd(entry, retainedPreview, metadata) !== undefined;
 }
 
 function lockFragmentsRange(
@@ -84,6 +91,10 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
   const coreLimit = Math.max(partitioned.firstVirtualWidth, Math.min(CORE_MATCH_PRIORITY_SLOTS, partitioned.fragments.length));
   const core = selectWidenedDeltaPrefix(partitioned.fragments.slice(0, coreLimit), maxTotalTokens);
   if (core.j < partitioned.firstVirtualWidth || core.j === 0) return { candidate: withStage1Spend(candidate), packed: false };
+  const cappedMask = stampedIndex.entries.slice(0, partitioned.fragments.length)
+    .map(entry => stampedIndex.entries.length > 1 && isEntryMessageCapped(entry, candidate.payload));
+  // If multi-candidate capping still narrows Page 1 to one row, drop the cap immediately so the outer uncapped fit delivers all hydrated messages that fit.
+  if (core.j === 1 && cappedMask[0] === true) return { candidate: withStage1Spend(candidate), packed: false };
 
   const hasCoreUnreachedMatch = partitioned.fragments.slice(0, core.j).some((frag, i) =>
     unreachedMatchStart(stampedIndex.entries[i]!, frag.target.kind === "source_evidence" ? frag.target.span : undefined) !== undefined
@@ -101,20 +112,14 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
     deliveredEntries: projectionProgress.delivered_entries, cost, remainingWorkFields
   });
   const anyExtended = packedPlan.anyCoreExtended || nextOutcome.anyNextExtended;
-  const anyMessageCapped = stampedIndex.entries.length > 1
-    && partitioned.fragments.slice(0, packedPlan.widenedJ).some((frag, i) => {
-      const orig = stampedIndex.entries[i]?.target;
-      return frag.target.kind === "source_evidence" && orig?.kind === "source_evidence"
-        && frag.target.span !== undefined && orig.span !== undefined
-        && frag.target.span.content_end < orig.span.content_end;
-    });
+  const anyMessageCapped = packedPlan.widenedJ > 1 && cappedMask.slice(0, packedPlan.widenedJ).some(Boolean);
   if (packedPlan.widenedJ === partitioned.firstVirtualWidth && !anyExtended && packedPlan.widenedTotalSavings === 0 && !anyMessageCapped) {
     packedPlan.restoreFragments();
     return { candidate: nextOutcome.candidate, packed: false };
   }
   return {
     candidate: nextOutcome.candidate, packed: true, j: packedPlan.widenedJ,
-    anyNextExtended: anyExtended, restoreFragments: packedPlan.restoreFragments
+    anyNextExtended: anyExtended, anyMessageCapped, restoreFragments: packedPlan.restoreFragments
   };
 }
 

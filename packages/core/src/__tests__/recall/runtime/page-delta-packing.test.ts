@@ -1564,4 +1564,99 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     expect(lineEnc[0]!.content_preview).toBe(lineDoc);
     expect(lineEnc[1]!.content_preview).toBe(lineDoc);
   });
+
+  it("restores full M1+M2 when a multi-candidate Page 1 narrows to 1 row without dependencies, and preserves M1 capping on multi-row max_encoded_bytes retries", () => {
+    // Case A: Multi-candidate Page 1 narrows to 1 row (second root's M1 cannot fit alongside even root 0's M1)
+    // -> must drop M1 capping immediately without wasting payloadRange extension reads and deliver full M1+M2+M3.
+    const aM1 = `needle r0 m1 ${"a".repeat(387)}`; // 400 B
+    const aM2 = `r0 m2 ${"b".repeat(794)}`;       // 800 B
+    const aM3 = `r0 m3 ${"d".repeat(994)}`;       // 1000 B -> total 2200 B <= 3000 B
+    const aBody = `${aM1}${aM2}${aM3}`;
+    const aB1 = Buffer.byteLength(aM1, "utf8");
+    const aB2 = Buffer.byteLength(`${aM1}${aM2}`, "utf8");
+    const aB3 = Buffer.byteLength(aBody, "utf8");
+    const bigM1 = `needle r1 big m1 ${"c".repeat(2483)}`; // 2500 B (fits fresh <= 3000 B, overflows alongside aM1)
+    let nextExtensionReads = 0;
+    const baseNarrowReaders = makeReaders([
+      { id: "narrow-r0", body: aBody, messages: [aB1, aB2, aB3] },
+      { id: "narrow-r1", body: bigM1, messages: [Buffer.byteLength(bigM1, "utf8")] }
+    ]);
+    const narrowReaders: ObserverReaders = {
+      ...baseNarrowReaders,
+      sourceRoot: input => {
+        if ((input.offset ?? 0) > 0) nextExtensionReads++;
+        return baseNarrowReaders.sourceRoot!(input);
+      }
+    };
+    const narrowReq = makeRequest(narrowReaders, {
+      budget: defaultBudget({ page_budget: 10 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const narrowPage = runConditionalFieldRecallWithReceipt(narrowReq);
+    expect(narrowPage.index.entries).toHaveLength(1);
+    expect(narrowPage.index.representation.disclosure_codec).toBeUndefined();
+    expect(nextExtensionReads).toBe(0);
+    const narrowEnc = encodeIndexResults(
+      narrowPage.index,
+      captureIndexPreviews(narrowPage.index, narrowReaders, WS),
+      3_000,
+      captureIndexSourceMetadata(narrowPage.index)
+    );
+    expect(narrowEnc).toHaveLength(1);
+    expect(narrowEnc[0]!.content_preview).toBe(aBody);
+    expect(narrowEnc[0]!.target).toMatchObject({
+      root_id: "narrow-r0",
+      span: { content_start: 0, content_end: aB3, content_complete: true }
+    });
+
+    // Case B: 3 capped multi-message rows overflow max_encoded_bytes; narrower 2-row retry must keep M1 capping
+    // so 2 rows fit instead of letting root 0 reclaim M1+M2 and collapsing the page to 1 row.
+    const capM1 = `needle cap m1 ${"x".repeat(186)}`; // 200 B
+    const capM2 = `cap m2 essay ${"y".repeat(2387)}`; // 2400 B -> total 2600 B
+    const capBody = `${capM1}${capM2}`;
+    const capB1 = Buffer.byteLength(capM1, "utf8");
+    const capB2 = Buffer.byteLength(capBody, "utf8");
+    const threeReaders = makeReaders([
+      { id: "cap-r0", body: capBody, messages: [capB1, capB2] },
+      { id: "cap-r1", body: capBody, messages: [capB1, capB2] },
+      { id: "cap-r2", body: capBody, messages: [capB1, capB2] }
+    ]);
+    // Measure exact literal 2-capped-row envelope bytes vs 3-delta-capped-row envelope bytes cleanly.
+    let twoCappedBytes = 0;
+    let threeCappedBytes = 0;
+    const probeTwo = runConditionalFieldRecallWithReceipt(makeRequest(threeReaders, {
+      budget: defaultBudget({ page_budget: 2 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 },
+      observe_page_fit: fit => { twoCappedBytes = fit.bytes; }
+    }));
+    expect(probeTwo.index.entries).toHaveLength(2);
+    const probeThree = runConditionalFieldRecallWithReceipt(makeRequest(threeReaders, {
+      budget: defaultBudget({ page_budget: 3 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 },
+      observe_page_fit: fit => { threeCappedBytes = fit.bytes; }
+    }));
+    expect(probeThree.index.entries).toHaveLength(3);
+    // Literal 2-row envelope adds ~260 B over 2-row page_delta (disclosure delta), still well below 3-row envelope.
+    const capLimit = Math.floor((twoCappedBytes + 500 + threeCappedBytes) / 2);
+    expect(capLimit).toBeLessThan(threeCappedBytes);
+
+    const retryReq = makeRequest(threeReaders, {
+      budget: defaultBudget({ page_budget: 3 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: capLimit }
+    });
+    const retryPage = runConditionalFieldRecallWithReceipt(retryReq);
+    expect(retryPage.index.entries).toHaveLength(2);
+    expect(retryPage.index.representation.disclosure_codec).toBeUndefined();
+    const retryEnc = encodeIndexResults(
+      retryPage.index,
+      captureIndexPreviews(retryPage.index, threeReaders, WS),
+      3_000,
+      captureIndexSourceMetadata(retryPage.index)
+    );
+    expect(retryEnc).toHaveLength(2);
+    for (const row of retryEnc) {
+      expect(row.content_preview).toBe(capM1);
+      expect(row.target).toMatchObject({ span: { content_start: 0, content_end: capB1, content_complete: false } });
+    }
+  });
 });

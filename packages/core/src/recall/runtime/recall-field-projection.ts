@@ -245,7 +245,7 @@ function fitPageEnvelope(context: ProjectionContext, assembled: InformationIndex
  * Its exact commit reservation remains unavailable to dependency reads and codecs.
  */
 function fitOptionalDependencies(context: Pick<ProjectionContext, "input" | "requestDigest" | "cost">,
-  payload: BoundedIndexPayload, ordinary: RecallPageFit, allowance: number, retentionBytes = 0) {
+  payload: BoundedIndexPayload, ordinary: RecallPageFit, allowance: number, retentionBytes = 0, firstMessageOnly = false) {
   let remaining = allowance;
   let failed = false;
   try { remaining = context.cost.time("payload", () => payload.prepareDependencies(ordinary.index.entries, remaining, retentionBytes)); }
@@ -267,7 +267,8 @@ function fitOptionalDependencies(context: Pick<ProjectionContext, "input" | "req
   try {
     optional = context.cost.time("index", () => fitProjectedRecallPage({ index: ordinary.index,
       previews: ordinary.previews, metadata: payload.sourceMetadata, request: context.input,
-      request_digest: context.requestDigest, meter, ordinary_fit: ordinary }));
+      request_digest: context.requestDigest, meter, ordinary_fit: ordinary,
+      ...(firstMessageOnly ? { first_recorded_message_only: true } : {}) }));
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted) && !(error instanceof CoreError)) throw error;
     optional = ordinary;
@@ -294,6 +295,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
   let droppedNonEmpty = false;
   let refusedMembershipFit: RecallPageFitObservation | undefined;
   let allowPageDelta = true;
+  let capRetryMessages = false;
   for (;;) {
     let candidate = projectMembershipCandidate({ ...current,
       input: { ...current.input, budget: { ...current.input.budget, page_budget: width } } });
@@ -355,11 +357,13 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     const meter = new SourceSemanticResourceLedger({ work_units: available + candidate.framing,
       memory_bytes: candidate.payload.remainingMemoryBytes - prepared.retention_bytes });
     const allowance = { work_units: meter.work, memory_bytes: meter.bytes };
+    const firstMessageOnly = !packing.packed && capRetryMessages && indexForFit.entries.length > 1;
     let fitted: RecallPageFit;
     try {
       fitted = context.cost.time("index", () => fitProjectedRecallPage({ index: indexForFit,
         previews: candidate.payload.previews, metadata: candidate.payload.sourceMetadata,
-        request: current.input, request_digest: context.requestDigest, meter }));
+        request: current.input, request_digest: context.requestDigest, meter,
+        ...(firstMessageOnly ? { first_recorded_message_only: true } : {}) }));
     } finally {
       context.cost.add("index", { budget_work: meter.spentWork, charged_retained_bytes: meter.spentBytes });
     }
@@ -371,7 +375,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     candidate.payload.sourceMetadata = { ...fitted.metadata };
     let remaining = meter.work;
     if (fitted.fits && fitted.interruption === undefined) {
-      const optional = fitOptionalDependencies(current, candidate.payload, fitted, remaining, prepared.retention_bytes);
+      const optional = fitOptionalDependencies(current, candidate.payload, fitted, remaining, prepared.retention_bytes, firstMessageOnly);
       fitted = optional.fit; remaining = optional.remaining;
     }
     // A refused fit is never a committed delivery, including an empty membership.
@@ -388,7 +392,10 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
       context.retain?.(committed.retained);
       return committed.index;
     }
-    if (packing.packed) packing.restoreFragments();
+    if (packing.packed) {
+      packing.restoreFragments();
+      if (packing.anyMessageCapped) capRetryMessages = true;
+    }
     if (candidate.index.entries.length > 0) {
       droppedNonEmpty = true;
       refusedMembershipFit = fitted.observation;

@@ -50,6 +50,28 @@ export type RecallResultEncodingObservation = Readonly<{
   metadata_block: Readonly<{ essential_bytes: number; remaining_tokens: number }> | null;
 }>;
 
+/** Single semantic authority for whether `first_recorded_message_only` caps an entry to its first complete message. */
+export function firstRecordedMessageCapEnd(
+  entry: InformationIndex["entries"][number],
+  retainedPreview: string | undefined,
+  metadata: RecallPageSourceMetadata[string] | undefined,
+  rawBoundaryEnds?: readonly number[]
+): number | undefined {
+  if (retainedPreview === undefined || retainedPreview.length === 0) return undefined;
+  if (metadata?.delivery_boundaries?.status !== "available") return undefined;
+  if (!metadata.delivery_boundaries.spans.some(s => s.purpose === "message")) return undefined;
+  if (entry.navigation?.task_observation?.conditional_binding !== undefined) return undefined;
+  if (entry.navigation?.evidence_variant?.condition !== undefined) return undefined;
+  const span = entry.target.kind === "source_evidence" ? entry.target.span : undefined;
+  const ends = rawBoundaryEnds ?? (span === undefined ? undefined
+    : sourceDeliveryEnds(metadata.delivery_boundaries, span.content_start));
+  const firstMsgEnd = ends?.find(end => end > 0);
+  if (firstMsgEnd === undefined || !Number.isSafeInteger(firstMsgEnd)) return undefined;
+  const previewBuf = Buffer.from(retainedPreview, "utf8");
+  if (firstMsgEnd >= previewBuf.length || (previewBuf[firstMsgEnd]! & 0xc0) === 0x80) return undefined;
+  return firstMsgEnd;
+}
+
 /** The field and its public adapter use this exact codec. Recorded structural
  * ends shorten literal previews only; unavailable boundaries retain UTF-8 prefixes.
  * `maxTotalTokens` is a UTF-8 byte cap; `budget_state` and encoding diagnostics
@@ -97,20 +119,11 @@ export function encodeIndexResults(index: InformationIndex, previews: ReadonlyMa
     const span = entry.target.kind === "source_evidence" ? entry.target.span : undefined;
     const rawBoundaryEnds = span === undefined || retainedPreview === undefined ? undefined
       : sourceDeliveryEnds(metadata?.delivery_boundaries, span.content_start);
-    const firstMsgEnd = rawBoundaryEnds?.find(end => end > 0);
-    const previewBuf = retainedPreview === undefined || retainedPreview.length === 0 ? undefined : Buffer.from(rawPreview, "utf8");
-    const capToFirstMsg = options.first_recorded_message_only === true
-      && metadata?.delivery_boundaries?.status === "available"
-      && metadata.delivery_boundaries.spans.some(s => s.purpose === "message")
-      && entry.navigation?.task_observation?.conditional_binding === undefined
-      && entry.navigation?.evidence_variant?.condition === undefined
-      && previewBuf !== undefined
-      && firstMsgEnd !== undefined
-      && Number.isSafeInteger(firstMsgEnd)
-      && firstMsgEnd < previewBuf.length
-      && (previewBuf[firstMsgEnd]! & 0xc0) !== 0x80;
-    const preview = capToFirstMsg ? previewBuf.subarray(0, firstMsgEnd).toString("utf8") : rawPreview;
-    const boundaryEnds = capToFirstMsg ? [firstMsgEnd] : rawBoundaryEnds;
+    const capEnd = options.first_recorded_message_only === true
+      ? firstRecordedMessageCapEnd(entry, retainedPreview, metadata, rawBoundaryEnds)
+      : undefined;
+    const preview = capEnd !== undefined ? Buffer.from(rawPreview, "utf8").subarray(0, capEnd).toString("utf8") : rawPreview;
+    const boundaryEnds = capEnd !== undefined ? [capEnd] : rawBoundaryEnds;
     return { entry, objectId, retainedPreview, preview, evidencePointers, stagedWarnings, reasons, disclosure, disclosedTime,
       essentialBytes, reasonedBytes, boundaryEnds };
   });
