@@ -834,7 +834,10 @@ it("sends byte-identical outgoing provider requests across hidden metadata at th
   }
 }, 120_000);
 
-it("preserves byte-identical legacy prompts for tool_catalog_view undefined and full while using callable_read_only discipline only for callable_read_only", () => {
+// Fixed-surface parity: omitted and "full" views keep legacy wrapper/discipline/protocol bytes
+// unchanged for a fixed surface (live daemon 47.0.0 surface upgrades intentionally flow into
+// live prompt bytes and request cache identity without being rewritten by the encoder).
+it("preserves byte-identical fixed-surface legacy prompts for tool_catalog_view undefined and full while using callable_read_only discipline only for callable_read_only", () => {
   const fixedSurface = {
     instructions_status: "present" as const,
     instructions: "Fixed server instructions.",

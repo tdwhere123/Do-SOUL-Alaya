@@ -660,12 +660,16 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
     expect(store.resolve("ws-2", "d1", "R01")).toEqual({ status: "delivery_not_found" });
     expect(store.resolve("ws-1", "d1", "R09")).toEqual({ status: "label_not_found" });
 
-    // Idempotent re-record succeeds and refreshes LRU position.
-    expect(() => store.record({ workspaceId: "ws-1", deliveryId: "d1", asOf: CLOCK, results: [wireRow(targetA)] })).not.toThrow();
-    // Recording d4 evicts d3 (since d1 was refreshed by idempotent re-record), keeping d1 intact.
-    store.record({ workspaceId: "ws-1", deliveryId: "d4", asOf: CLOCK, results: [wireRow(targetB)] });
-    expect(store.resolve("ws-1", "d3", "R01")).toEqual({ status: "delivery_not_found" });
-    expect(store.resolve("ws-1", "d1", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-a" } });
+    // Dedicated 2-slot store proves idempotent re-record itself refreshes LRU recency without any prior resolve().
+    const replayStore = createRecallDeliveryLabelStore({ maxDeliveries: 2 });
+    replayStore.record({ workspaceId: "ws-1", deliveryId: "r1", asOf: CLOCK, results: [wireRow(targetA)] });
+    replayStore.record({ workspaceId: "ws-1", deliveryId: "r2", asOf: CLOCK, results: [wireRow(targetB)] });
+    // r1 is currently oldest; idempotent re-record must promote r1 ahead of r2 so recording r3 evicts r2.
+    expect(() => replayStore.record({ workspaceId: "ws-1", deliveryId: "r1", asOf: CLOCK, results: [wireRow(targetA)] })).not.toThrow();
+    replayStore.record({ workspaceId: "ws-1", deliveryId: "r3", asOf: CLOCK, results: [wireRow(targetC)] });
+    expect(replayStore.resolve("ws-1", "r2", "R01")).toEqual({ status: "delivery_not_found" });
+    expect(replayStore.resolve("ws-1", "r1", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-a" } });
+    expect(replayStore.resolve("ws-1", "r3", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-c" } });
 
     // Mismatched re-record (target mismatch or asOf mismatch) throws AlayaError("CONFLICT") and preserves original binding.
     expect(() =>
