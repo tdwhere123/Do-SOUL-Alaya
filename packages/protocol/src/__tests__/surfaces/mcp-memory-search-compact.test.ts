@@ -464,28 +464,62 @@ describe("compact soul.recall protocol contract", () => {
       }
     }).success).toBe(false);
 
-    // Rejects dependency paired with start_offset or end_offset.
-    expect(SoulMemorySearchRequestSchema.safeParse({
+    // Valid dependency without top-level offsets parses cleanly first.
+    const validDependency = {
+      reference: {
+        source_id: "src-dep-1",
+        root_id: "root-dep-1",
+        source_version: "v1",
+        content_digest: DIGEST_B,
+        occurrence_id: "occ-dep-1"
+      },
+      start_offset: 0,
+      source_occurrence_id: "occ-1"
+    };
+    const dependencyOnlyReq = SoulMemorySearchRequestSchema.safeParse({
       query: "hello",
+      continuation: CONTINUATION,
       payload_continuation: {
         schema_version: 1,
         purpose: "payload_expansion",
         source_target: sourceTarget,
-        start_offset: 10,
-        dependency: {
-          reference: {
-            kind: "host_session_message",
-            occurrence_id: "occ-1",
-            container_scope: "session",
-            container_id: "conv-1",
-            message_id: "m-1",
-            position: 0
-          },
-          start_offset: 0,
-          source_occurrence_id: "occ-1"
-        }
+        dependency: validDependency
       }
-    }).success).toBe(false);
+    });
+    expect(dependencyOnlyReq.success).toBe(true);
+
+    // Rejects dependency paired with start_offset or end_offset with the exact refinement message.
+    for (const badOffset of [{ start_offset: 10 }, { end_offset: 20 }] as const) {
+      const compactContinuationBad = CompactPayloadContinuationRequestSchema.safeParse({
+        schema_version: 1,
+        purpose: "payload_expansion",
+        source_target: sourceTarget,
+        ...badOffset,
+        dependency: validDependency
+      });
+      expect(compactContinuationBad.success).toBe(false);
+      if (!compactContinuationBad.success) {
+        expect(compactContinuationBad.error.issues.map((issue) => issue.message).join(" | "))
+          .toContain("dependency continuation uses its own offset");
+      }
+
+      const fullReqBad = SoulMemorySearchRequestSchema.safeParse({
+        query: "hello",
+        continuation: CONTINUATION,
+        payload_continuation: {
+          schema_version: 1,
+          purpose: "payload_expansion",
+          source_target: sourceTarget,
+          ...badOffset,
+          dependency: validDependency
+        }
+      });
+      expect(fullReqBad.success).toBe(false);
+      if (!fullReqBad.success) {
+        expect(JSON.stringify(fullReqBad.error.issues))
+          .toContain("dependency continuation uses its own offset");
+      }
+    }
   });
 
   it("rejects compact source_evidence rows missing source_disclosure or carrying contradicting proof_use", () => {
@@ -673,5 +707,311 @@ describe("compact soul.recall protocol contract", () => {
     expect(compact.results[1]!.source_target?.root_id).toBe("root-a");
     expect(compact.results[1]!.match).toEqual({ start_byte: 5, end_byte: 15 });
     expect(compact.results[1]!.support).toEqual({ start_byte: 100, end_byte: 140 });
+  });
+
+  it("omits workspace_id from nested source_lookup_reasons and product_updates while preserving all non-workspace target fields", () => {
+    const sourceSpan = {
+      content_start: 10,
+      content_end: 55,
+      retained_extent: "excerpt" as const,
+      content_complete: false,
+      original_complete: true
+    };
+    const wireSourceTarget = {
+      kind: "source_evidence" as const,
+      workspace_id: "ws-secret",
+      root_kind: "source_record" as const,
+      root_id: "root-a",
+      source_version: "v2",
+      content_digest: DIGEST_A,
+      evidence_object_id: "ev-a",
+      span: sourceSpan
+    };
+    const wireMemoryTarget = {
+      kind: "memory_entry" as const,
+      workspace_id: "ws-secret",
+      object_id: "mem-42",
+      source_revision: "rev-7"
+    };
+
+    const wire = SoulMemorySearchResponseWireSchema.parse({
+      delivery_id: "delivery_nested_targets",
+      total_count: 1,
+      product_updates: [
+        {
+          schema_version: 1,
+          product: {
+            schema_version: 1,
+            target: wireSourceTarget,
+            program_state: "accepting",
+            hypothesis_id: "h0",
+            binding_context: "default",
+            time_state: CLOCK,
+            interpretation_node: {
+              packet_id: "pkt-1",
+              hypothesis_id: "h0",
+              node_id: "node-1"
+            }
+          },
+          update_kind: "proof",
+          revision: "rev-2",
+          previous_revision: "rev-1"
+        },
+        {
+          schema_version: 1,
+          product: {
+            schema_version: 1,
+            target: wireMemoryTarget,
+            program_state: "accepting",
+            hypothesis_id: "h0",
+            binding_context: "default",
+            time_state: CLOCK
+          },
+          update_kind: "claim",
+          revision: "rev-7"
+        }
+      ],
+      results: [
+        {
+          object_kind: "source_evidence",
+          target: wireSourceTarget,
+          relevance_score: 0.9,
+          content_preview: "User: Lantern Archive note.",
+          payload_available: true,
+          evidence_pointers: [],
+          source_lookup_reasons: [
+            {
+              kind: "proposal",
+              predicate_key: "visited(user, place)",
+              arguments: [{ role: "agent", phrase: "User" }],
+              qualifiers: [{ role: "time", phrase: "May" }],
+              candidate_id: "cand-1",
+              context_id: "ctx-1",
+              source_target: wireSourceTarget
+            }
+          ],
+          selection_reason: "Associated",
+          source_channels: ["conditional_field"],
+          score_factors: { activation: 0.9, relevance: 0.9 },
+          budget_state: {
+            token_estimate: 32,
+            max_entries: 10,
+            max_total_tokens: 2000,
+            remaining_entries: 9,
+            remaining_tokens: 1968,
+            within_budget: true
+          },
+          source_time: TIME_A,
+          source_disclosure: FULL_DISCLOSURE_A
+        }
+      ]
+    });
+
+    const compact = projectCompactRecallResponse(wire);
+    const parsed = SoulMemorySearchCompactResponseSchema.parse(compact);
+
+    expect(JSON.stringify(parsed)).not.toContain("workspace_id");
+    expect(parsed.product_updates?.[0]?.product.target).toEqual({
+      kind: "source_evidence",
+      root_kind: "source_record",
+      root_id: "root-a",
+      source_version: "v2",
+      content_digest: DIGEST_A,
+      evidence_object_id: "ev-a",
+      span: sourceSpan
+    });
+    expect(parsed.product_updates?.[1]?.product.target).toEqual({
+      kind: "memory_entry",
+      object_id: "mem-42",
+      source_revision: "rev-7"
+    });
+    expect(parsed.results[0]?.source_lookup_reasons?.[0]?.source_target).toEqual({
+      kind: "source_evidence",
+      root_kind: "source_record",
+      root_id: "root-a",
+      source_version: "v2",
+      content_digest: DIGEST_A,
+      evidence_object_id: "ev-a",
+      span: sourceSpan
+    });
+
+    // Compact schema strictly rejects workspace_id on nested targets as well.
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      ...parsed,
+      product_updates: [
+        {
+          ...parsed.product_updates![0]!,
+          product: {
+            ...parsed.product_updates![0]!.product,
+            target: { ...parsed.product_updates![0]!.product.target, workspace_id: "ws-leak" }
+          }
+        }
+      ]
+    }).success).toBe(false);
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      ...parsed,
+      results: [
+        {
+          ...parsed.results[0]!,
+          source_lookup_reasons: [
+            {
+              ...parsed.results[0]!.source_lookup_reasons![0]!,
+              source_target: {
+                ...parsed.results[0]!.source_lookup_reasons![0]!.source_target,
+                workspace_id: "ws-leak"
+              }
+            }
+          ]
+        }
+      ]
+    }).success).toBe(false);
+  });
+
+  it("leaves match and support undefined when memory_entry source_revision or single-candidate qualifiers do not match", () => {
+    const wire = SoulMemorySearchResponseWireSchema.parse({
+      delivery_id: "delivery_revision_mismatch",
+      total_count: 2,
+      index: {
+        schema_version: 1,
+        query_id: "q-rev-mismatch",
+        snapshot_id: SNAPSHOT,
+        result_version: "ordinary-native-field.v16",
+        as_of: CLOCK,
+        entries: [
+          {
+            schema_version: 1,
+            target: {
+              kind: "memory_entry",
+              workspace_id: "ws-secret",
+              object_id: "mem-1",
+              source_revision: "rev-B"
+            },
+            object_id: "mem-1",
+            hypothesis_id: "h0",
+            output_binding: "default",
+            role: "requested",
+            association_milligrades: 900,
+            claim: "unknown",
+            explanation_ids: [],
+            navigation: {
+              contract: "native-query-navigation.v1",
+              query_digest: DIGEST_A,
+              view: "original",
+              operator: "source_lexical",
+              ordinal: 0,
+              reference: "ref-rev-b",
+              location: { start_byte: 12, end_byte: 24 },
+              evidence_variant: { condition: 0, support_span: { start_byte: 120, end_byte: 240 } }
+            }
+          },
+          {
+            schema_version: 1,
+            target: {
+              kind: "source_evidence",
+              workspace_id: "ws-secret",
+              root_kind: "source_record",
+              root_id: "root-a",
+              source_version: "v1",
+              content_digest: DIGEST_A,
+              evidence_object_id: null
+            },
+            hypothesis_id: "h0",
+            output_binding: "default",
+            role: "associated",
+            association_milligrades: 700,
+            claim: "unknown",
+            explanation_ids: [],
+            navigation: {
+              contract: "native-query-navigation.v1",
+              query_digest: DIGEST_B,
+              view: "original",
+              operator: "source_lexical",
+              ordinal: 1,
+              reference: "ref-h0",
+              location: { start_byte: 30, end_byte: 45 },
+              evidence_variant: { condition: 0, support_span: { start_byte: 300, end_byte: 360 } }
+            }
+          }
+        ],
+        completeness: {
+          schema_version: 1,
+          logical_index: "complete",
+          observed_coverage: "complete",
+          transport: "complete",
+          payload: "complete",
+          representation: "complete"
+        },
+        continuation: null,
+        representation: {
+          schema_version: 1,
+          policy: "construct_index_then_page_then_payload",
+          page_budget: 10,
+          identity_tie_break: "serialization",
+          disclosure_codec: "literal"
+        }
+      },
+      results: [
+        {
+          object_id: "mem-1",
+          object_kind: "memory_entry",
+          target: {
+            kind: "memory_entry",
+            workspace_id: "ws-secret",
+            object_id: "mem-1",
+            source_revision: "rev-A"
+          },
+          relevance_score: 0.9,
+          content_preview: "Memory row rev-A",
+          evidence_pointers: [],
+          hypothesis_id: "h0",
+          output_binding: "default",
+          selection_reason: "Requested",
+          source_channels: ["conditional_field"],
+          score_factors: { activation: 0.9, relevance: 0.9 },
+          budget_state: {
+            token_estimate: 10, max_entries: 10, max_total_tokens: 2000,
+            remaining_entries: 9, remaining_tokens: 1990, within_budget: true
+          }
+        },
+        {
+          object_kind: "source_evidence",
+          target: {
+            kind: "source_evidence",
+            workspace_id: "ws-secret",
+            root_kind: "source_record",
+            root_id: "root-a",
+            source_version: "v1",
+            content_digest: DIGEST_A,
+            evidence_object_id: null
+          },
+          relevance_score: 0.7,
+          content_preview: "Source row h1",
+          evidence_pointers: [],
+          hypothesis_id: "h1",
+          output_binding: "default",
+          selection_reason: "Associated",
+          source_channels: ["conditional_field"],
+          score_factors: { activation: 0.7, relevance: 0.7 },
+          budget_state: {
+            token_estimate: 10, max_entries: 10, max_total_tokens: 2000,
+            remaining_entries: 8, remaining_tokens: 1980, within_budget: true
+          },
+          source_time: TIME_A,
+          source_disclosure: FULL_DISCLOSURE_A
+        }
+      ]
+    });
+
+    const compact = projectCompactRecallResponse(wire);
+    expect(compact.results[0]!.target).toEqual({
+      kind: "memory_entry",
+      object_id: "mem-1",
+      source_revision: "rev-A"
+    });
+    expect(compact.results[0]!.match).toBeUndefined();
+    expect(compact.results[0]!.support).toBeUndefined();
+
+    expect(compact.results[1]!.match).toBeUndefined();
+    expect(compact.results[1]!.support).toBeUndefined();
   });
 });

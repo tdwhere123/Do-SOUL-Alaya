@@ -1,7 +1,10 @@
 import { z } from "zod";
 import { HostDependencyExposureSchema } from "../conversation/host-dependency-exposure.js";
 import { StagedWarningArraySchema } from "../governance/staged-warning.js";
-import { ConditionalFieldIdSchema } from "../recall/conditional-field/common.js";
+import {
+  ConditionalFieldIdSchema,
+  SchemaVersionSchema
+} from "../recall/conditional-field/common.js";
 import {
   CompletenessReportSchema,
   ContinuationSchema,
@@ -12,6 +15,7 @@ import {
   type IndexEntry,
   type RecallTargetRef
 } from "../recall/conditional-field/index-view.js";
+import { InterpretationNodeCoordinateSchema } from "../recall/conditional-field/interpretation-coordinate.js";
 import {
   SourceDeliveredSpanSchema,
   stableCanonicalStringify
@@ -56,6 +60,59 @@ export const CompactMemoryEntryTargetSchema = z
   .strict()
   .readonly();
 
+const CompactSourceEvidenceTargetSchema = SourceOpenTargetSchema.unwrap()
+  .extend({
+    kind: z.literal("source_evidence"),
+    span: SourceDeliveredSpanSchema.optional()
+  })
+  .strict()
+  .readonly();
+
+const CompactProductTargetSchema = z.discriminatedUnion("kind", [
+  CompactMemoryEntryTargetSchema,
+  CompactSourceEvidenceTargetSchema
+]);
+
+const CompactProductStateKeySchema = z
+  .object({
+    schema_version: SchemaVersionSchema,
+    target: CompactProductTargetSchema,
+    program_state: ConditionalFieldIdSchema,
+    hypothesis_id: ConditionalFieldIdSchema,
+    binding_context: ConditionalFieldIdSchema,
+    time_state: ConditionalFieldIdSchema,
+    interpretation_node: InterpretationNodeCoordinateSchema.optional()
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (
+      value.interpretation_node !== undefined &&
+      (value.target.kind !== "source_evidence" ||
+        value.hypothesis_id !== value.interpretation_node.hypothesis_id)
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "interpretation node requires its source target and matching hypothesis"
+      });
+    }
+  })
+  .readonly();
+
+const CompactProductUpdateSchema = ProductUpdateSchema.unwrap()
+  .extend({ product: CompactProductStateKeySchema })
+  .strict()
+  .readonly();
+
+const CompactSourceLookupReasonSchema = SourceLookupReasonsSchema.unwrap().element.unwrap()
+  .extend({ source_target: CompactSourceEvidenceTargetSchema })
+  .strict()
+  .readonly();
+
+const CompactSourceLookupReasonsSchema = z
+  .array(CompactSourceLookupReasonSchema)
+  .max(8)
+  .readonly();
+
 export const CompactMemorySearchResultSchema = z
   .object({
     rank: z.number().int().positive(),
@@ -71,7 +128,7 @@ export const CompactMemorySearchResultSchema = z
     semantic_dependencies: HostDependencyExposureSchema.optional(),
     pending_incomplete: z.boolean().optional(),
     staged_warnings: StagedWarningArraySchema.optional(),
-    source_lookup_reasons: SourceLookupReasonsSchema.optional(),
+    source_lookup_reasons: CompactSourceLookupReasonsSchema.optional(),
     evidence_pointers: z.array(NonEmptyStringSchema).min(1).readonly().optional(),
     match: CompactByteSpanSchema.optional(),
     support: CompactByteSpanSchema.optional()
@@ -124,7 +181,7 @@ export const SoulMemorySearchCompactResponseSchema = z
     degradation_reason: SoulMemorySearchDegradationReasonSchema.nullable().optional(),
     order_status: OrderStatusSchema.optional(),
     page_purpose: PagePurposeSchema.optional(),
-    product_updates: z.array(ProductUpdateSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
+    product_updates: z.array(CompactProductUpdateSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
     as_of: NonEmptyStringSchema.optional(),
     completeness: CompletenessReportSchema.optional(),
     continuation: ContinuationSchema.nullable().optional(),
@@ -161,7 +218,9 @@ export function projectCompactRecallResponse(wire: SoulMemorySearchResponseWire)
     ...(wire.degradation_reason === undefined ? {} : { degradation_reason: wire.degradation_reason }),
     ...(wire.order_status === undefined ? {} : { order_status: wire.order_status }),
     ...(wire.page_purpose === undefined ? {} : { page_purpose: wire.page_purpose }),
-    ...(wire.product_updates === undefined ? {} : { product_updates: wire.product_updates }),
+    ...(wire.product_updates === undefined ? {} : {
+      product_updates: wire.product_updates.map(projectCompactProductUpdate)
+    }),
     ...(asOf === undefined ? {} : { as_of: asOf }),
     ...(wire.index === undefined ? {} : {
       completeness: wire.index.completeness,
@@ -180,6 +239,7 @@ function compactIndexLookupKey(target: RecallTargetRef): string {
   if (target.kind === "source_evidence") {
     return stableCanonicalStringify({
       kind: target.kind,
+      workspace_id: target.workspace_id,
       root_kind: target.root_kind,
       root_id: target.root_id,
       source_version: target.source_version,
@@ -189,7 +249,9 @@ function compactIndexLookupKey(target: RecallTargetRef): string {
   }
   return stableCanonicalStringify({
     kind: target.kind,
-    object_id: target.object_id
+    workspace_id: target.workspace_id,
+    object_id: target.object_id,
+    source_revision: target.source_revision
   });
 }
 
@@ -227,9 +289,9 @@ function consumeMatchingIndexEntry(
 ): IndexEntry | undefined {
   const queue = lookup.get(compactIndexLookupKey(row.target));
   if (queue === undefined || queue.length === 0) return undefined;
-  if (queue.length === 1) return queue.shift();
   const matchedIdx = queue.findIndex((entry) => entryMatchesRowQualifiers(row, entry));
-  return queue.splice(matchedIdx >= 0 ? matchedIdx : 0, 1)[0];
+  if (matchedIdx < 0) return undefined;
+  return queue.splice(matchedIdx, 1)[0];
 }
 
 function projectCompactResult(
@@ -264,7 +326,9 @@ function projectCompactResult(
     ...(row.pending_incomplete === undefined ? {} : { pending_incomplete: row.pending_incomplete }),
     ...(row.staged_warnings === undefined || row.staged_warnings.length === 0
       ? {} : { staged_warnings: row.staged_warnings }),
-    ...(row.source_lookup_reasons === undefined ? {} : { source_lookup_reasons: row.source_lookup_reasons }),
+    ...(row.source_lookup_reasons === undefined ? {} : {
+      source_lookup_reasons: row.source_lookup_reasons.map(projectCompactSourceLookupReason)
+    }),
     ...(row.evidence_pointers.length === 0 ? {} : { evidence_pointers: row.evidence_pointers }),
     ...(match === undefined ? {} : { match }),
     ...(support === undefined ? {} : { support })
@@ -300,6 +364,54 @@ function toCompactSourceTarget(target: Readonly<{
     source_version: target.source_version,
     content_digest: target.content_digest,
     ...(target.evidence_object_id == null ? {} : { evidence_object_id: target.evidence_object_id })
+  };
+}
+
+function projectCompactSourceEvidenceTarget(
+  target: Extract<RecallTargetRef, { readonly kind: "source_evidence" }>
+): z.infer<typeof CompactSourceEvidenceTargetSchema> {
+  return {
+    kind: target.kind,
+    root_kind: target.root_kind,
+    root_id: target.root_id,
+    source_version: target.source_version,
+    content_digest: target.content_digest,
+    evidence_object_id: target.evidence_object_id,
+    ...(target.span === undefined ? {} : { span: target.span })
+  };
+}
+
+function projectCompactProductTarget(
+  target: RecallTargetRef
+): z.infer<typeof CompactProductTargetSchema> {
+  if (target.kind === "memory_entry") {
+    return {
+      kind: target.kind,
+      object_id: target.object_id,
+      source_revision: target.source_revision
+    };
+  }
+  return projectCompactSourceEvidenceTarget(target);
+}
+
+function projectCompactProductUpdate(
+  update: NonNullable<SoulMemorySearchResponseWire["product_updates"]>[number]
+): z.infer<typeof CompactProductUpdateSchema> {
+  return {
+    ...update,
+    product: {
+      ...update.product,
+      target: projectCompactProductTarget(update.product.target)
+    }
+  };
+}
+
+function projectCompactSourceLookupReason(
+  reason: NonNullable<MemorySearchPageResultWire["source_lookup_reasons"]>[number]
+): z.infer<typeof CompactSourceLookupReasonSchema> {
+  return {
+    ...reason,
+    source_target: projectCompactSourceEvidenceTarget(reason.source_target)
   };
 }
 
