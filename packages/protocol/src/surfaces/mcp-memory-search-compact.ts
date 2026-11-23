@@ -18,6 +18,7 @@ import {
 import { InterpretationNodeCoordinateSchema } from "../recall/conditional-field/interpretation-coordinate.js";
 import {
   SourceDeliveredSpanSchema,
+  SourceEvidenceTargetSchema,
   stableCanonicalStringify
 } from "../recall/conditional-field/product-identity.js";
 import { SourceLookupReasonsSchema } from "../recall/recall-candidate.js";
@@ -60,11 +61,8 @@ export const CompactMemoryEntryTargetSchema = z
   .strict()
   .readonly();
 
-const CompactSourceEvidenceTargetSchema = SourceOpenTargetSchema.unwrap()
-  .extend({
-    kind: z.literal("source_evidence"),
-    span: SourceDeliveredSpanSchema.optional()
-  })
+const CompactSourceEvidenceTargetSchema = SourceEvidenceTargetSchema.unwrap()
+  .omit({ workspace_id: true })
   .strict()
   .readonly();
 
@@ -236,23 +234,7 @@ export function projectCompactRecallResponse(wire: SoulMemorySearchResponseWire)
 }
 
 function compactIndexLookupKey(target: RecallTargetRef): string {
-  if (target.kind === "source_evidence") {
-    return stableCanonicalStringify({
-      kind: target.kind,
-      workspace_id: target.workspace_id,
-      root_kind: target.root_kind,
-      root_id: target.root_id,
-      source_version: target.source_version,
-      content_digest: target.content_digest,
-      evidence_object_id: target.evidence_object_id ?? null
-    });
-  }
-  return stableCanonicalStringify({
-    kind: target.kind,
-    workspace_id: target.workspace_id,
-    object_id: target.object_id,
-    source_revision: target.source_revision
-  });
+  return stableCanonicalStringify(target);
 }
 
 function buildIndexEntryLookup(entries: readonly IndexEntry[] | undefined): Map<string, IndexEntry[]> {
