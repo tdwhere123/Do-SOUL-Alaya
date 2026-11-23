@@ -376,8 +376,11 @@ it("binds a raw observation outside the nominated statement and delivers it thro
     expect(observation.source_excerpt.end_byte).toBeLessThan(nominated!.auxiliary!.source_span[0]);
     expect(events.map(event => event.data)).toContainEqual(expect.objectContaining({ kind: "source_task_observation",
       observation: expect.objectContaining({ status: "applied", observed: 1, preferred: 1 }) }));
+    const baselineNext = await call(baselineProposal, { continuation: baseline.index!.continuation });
     expect(ids(delivered)[0]).toBe(source.target.root_id);
-    expect(ids(delivered).slice(1)).toEqual(ids(baseline).slice(0, 4));
+    // With 3,000 B Page-1 budget all 5 slots fit on delivered; applyAgreedHeadPrefix keeps baseline's slot-4 agreed head at delivered[4].
+    expect(ids(delivered).slice(1, 4)).toEqual(ids(baseline).slice(0, 3));
+    expect(ids(delivered)[4]).toBe(ids(baselineNext)[0]);
     expect(delivered.index!.entries[0]!.navigation?.task_observation).toMatchObject({ semantic_status: "unreviewed",
       world_claim: "unknown", temporal_relation: "unavailable", observation: { source: source.target,
         source_observed_at: originals[15]!.eventTime, source_excerpt: observation.source_excerpt } });

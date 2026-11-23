@@ -29,7 +29,7 @@ const sources = ["first", "second"].map(id => ({ id, text, vector: [1, 0, 0], sp
 ] }));
 
 it("defers a partial recorded line to the next membership page without skipping it or changing replay", async () => {
-  const message = `needle ${"é".repeat(600)}\n`;
+  const message = `needle ${"é".repeat(900)}\n`;
   const body = `${message}${"tail ".repeat(600)}`;
   const roots = ["first-line", "next-line"].map(id => ({ id, text: body, vector: [1, 0, 0], spans: [
     { start_offset: 0, end_offset: Buffer.byteLength(message), purpose: "line" as const },

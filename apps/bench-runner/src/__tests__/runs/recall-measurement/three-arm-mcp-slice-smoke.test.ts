@@ -58,7 +58,7 @@ const server = createServer(async (req, res) => {
 beforeAll(async () => {
   preparation = simulateIndexedQueryPreparation();
   const sources = NAMES.map(name =>
-    `Project ${name} was mentioned. ${`${name} context continues here. `.repeat(80)}${name} closing line.`);
+    `Project ${name} was mentioned. ${`${name} context continues here. `.repeat(120)}${name} closing line.`);
   base = await ordinaryIndexedSnapshot(sources);
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
   const address = server.address() as AddressInfo;
