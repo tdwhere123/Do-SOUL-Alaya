@@ -127,6 +127,36 @@ export function createRecallDeliveryLabelStore(
       for (const item of canonicalEntries) {
         bindLabel(targetsByLabel, item.label, item.sourceTarget, input.childDeliveryId ?? input.parentDeliveryId);
       }
+      if (input.childDeliveryId !== undefined) {
+        if (input.childDeliveryId.length === 0) {
+          throw new AlayaError("VALIDATION", "Child delivery id must be non-empty");
+        }
+        if (input.childDeliveryId === rootDeliveryId) {
+          throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
+        }
+        const explicitKey = deliveryKey(input.workspaceId, input.childDeliveryId);
+        const existingById = entries.get(explicitKey);
+        if (existingById !== undefined) {
+          if (existingById.rootDeliveryId !== rootDeliveryId) {
+            throw new AlayaError(
+              "CONFLICT",
+              "Recall delivery label binding already exists under a different parent family"
+            );
+          }
+          if (!sameDeliveryEntry(existingById, rootDeliveryId, effectiveAsOf, targetsByLabel)) {
+            throw new AlayaError(
+              "CONFLICT",
+              "Recall delivery label binding already exists with different targets or clock"
+            );
+          }
+          refreshRecency(entries, explicitKey, existingById);
+          return {
+            deliveryId: input.childDeliveryId,
+            asOf: existingById.asOf,
+            targetsByLabel: existingById.targetsByLabel
+          };
+        }
+      }
       const dedupeKey = stableCanonicalStringify({
         workspaceId: input.workspaceId,
         rootDeliveryId,
