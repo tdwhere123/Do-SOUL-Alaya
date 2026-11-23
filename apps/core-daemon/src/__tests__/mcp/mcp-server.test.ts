@@ -407,5 +407,74 @@ describe("mcp server", () => {
       ok: false,
       error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
     });
+
+    // Handler failure reported under a mismatched tool_name returns INTERNAL, not the spoofed error code.
+    const spoofedFailureHandler = {
+      call: async () => ({
+        ok: false,
+        tool_name: "soul.open_pointer",
+        error: { code: "NOT_FOUND", message: "missing" }
+      })
+    } as unknown as McpMemoryToolHandler;
+    const spoofedFail = await callAlayaMcpMemoryTool(
+      {
+        memoryToolHandler: spoofedFailureHandler,
+        contextProvider: () => ({ workspaceId: "ws1", runId: null, agentTarget: "codex", sessionId: "session-1" }),
+        warn
+      },
+      "soul.recall",
+      {}
+    );
+    expect(spoofedFail.isError).toBe(true);
+    expect(spoofedFail.structuredContent).toEqual({
+      ok: false,
+      error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+    });
+
+    // Passage-shaped response missing response_view must not fall through to JSON success.
+    const missingViewHandler = {
+      call: async () => ({
+        ok: true,
+        tool_name: "soul.recall",
+        output: { passage_version: 1, passage_kind: "page", delivery_id: "d1", total_count: 0, items: [] }
+      })
+    } as unknown as McpMemoryToolHandler;
+    const missingView = await callAlayaMcpMemoryTool(
+      {
+        memoryToolHandler: missingViewHandler,
+        contextProvider: () => ({ workspaceId: "ws1", runId: null, agentTarget: "codex", sessionId: "session-1" }),
+        warn
+      },
+      "soul.recall",
+      {}
+    );
+    expect(missingView.isError).toBe(true);
+    expect(missingView.structuredContent).toEqual({
+      ok: false,
+      error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+    });
+
+    // Explicit response_view: "passage" request receiving unvalidated plain JSON must fail closed.
+    const nonPassageForPassageReqHandler = {
+      call: async () => ({
+        ok: true,
+        tool_name: "soul.recall",
+        output: { delivery_id: "d1", total_count: 0, results: [] }
+      })
+    } as unknown as McpMemoryToolHandler;
+    const wrongView = await callAlayaMcpMemoryTool(
+      {
+        memoryToolHandler: nonPassageForPassageReqHandler,
+        contextProvider: () => ({ workspaceId: "ws1", runId: null, agentTarget: "codex", sessionId: "session-1" }),
+        warn
+      },
+      "soul.recall",
+      { query: "hi", response_view: "passage" }
+    );
+    expect(wrongView.isError).toBe(true);
+    expect(wrongView.structuredContent).toEqual({
+      ok: false,
+      error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+    });
   });
 });

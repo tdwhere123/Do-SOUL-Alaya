@@ -1323,7 +1323,7 @@ describe("passage response_view protocol contract", () => {
     });
     const rendered = renderPassageRecallText(page);
     expect(rendered).toContain(`continuation_json=${quotePassageText(JSON.stringify(CONTINUATION))}`);
-    expect(rendered).toContain("dep[sess-1:occ-0] status=partial | utf8_span=0..20 | content_span=0..10 | next_offset=10");
+    expect(rendered).toContain(quotePassageText('dep[{"source_id":"sess-1","occurrence_id":"occ-0"}] status=partial | utf8_span=0..20 | content_span=0..10 | next_offset=10 | deps=unknown | content="prereq text"'));
     expect(rendered).toContain("payload_available: false [payload unavailable]");
     expect(rendered).not.toContain('"[payload omitted]"');
 
@@ -1470,12 +1470,17 @@ describe("passage response_view protocol contract", () => {
       })
     ).toThrow(/before the known retained end/u);
 
-    // 4. All 17 prerequisites plus root occurrences and dependency edges are rendered losslessly.
+    // 4. All 17 prerequisites plus root occurrences, injective colon-containing IDs, and known-empty vs unknown deps render losslessly.
     const seventeen = Array.from({ length: 17 }, (_, idx) => ({
-      reference: { source_id: "sess-1", occurrence_id: `occ-${idx + 1}` },
+      reference: idx === 0
+        ? { source_id: "a:b", occurrence_id: "c" }
+        : idx === 1
+          ? { source_id: "a", occurrence_id: "b:c" }
+          : { source_id: "sess-1", occurrence_id: `occ-${idx + 1}` },
       status: "delivered" as const,
       utf8_span: [idx * 10, idx * 10 + 5] as const,
       content: `payload-${idx + 1}`,
+      ...(idx === 0 ? { dependencies: [] } : {}),
       ...(idx === 16 ? { dependencies: [{ source_id: "sess-1", occurrence_id: "occ-0" }] } : {})
     }));
     const depPage = SoulRecallPassageResponseSchema.parse({
@@ -1511,8 +1516,10 @@ describe("passage response_view protocol contract", () => {
       }]
     });
     const depRendered = renderPassageRecallText(depPage);
-    expect(depRendered).toContain(quotePassageText("dep_root[root-occ-1] utf8_span=0..2 | previously_delivered=true | deps=[sess-1:occ-1]"));
-    expect(depRendered).toContain(quotePassageText('dep[sess-1:occ-17] status=delivered | utf8_span=160..165 | deps=[sess-1:occ-0] | content="payload-17"'));
+    expect(depRendered).toContain(quotePassageText('dep_root["root-occ-1"] utf8_span=0..2 | previously_delivered=true | deps=[{"source_id":"sess-1","occurrence_id":"occ-1"}]'));
+    expect(depRendered).toContain(quotePassageText('dep[{"source_id":"a:b","occurrence_id":"c"}] status=delivered | utf8_span=0..5 | deps=[] | content="payload-1"'));
+    expect(depRendered).toContain(quotePassageText('dep[{"source_id":"a","occurrence_id":"b:c"}] status=delivered | utf8_span=10..15 | deps=unknown | content="payload-2"'));
+    expect(depRendered).toContain(quotePassageText('dep[{"source_id":"sess-1","occurrence_id":"occ-17"}] status=delivered | utf8_span=160..165 | deps=[{"source_id":"sess-1","occurrence_id":"occ-0"}] | content="payload-17"'));
     expect(depRendered).not.toContain("additional prerequisites omitted");
   });
 });

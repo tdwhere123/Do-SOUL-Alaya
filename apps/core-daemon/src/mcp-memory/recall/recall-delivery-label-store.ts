@@ -268,7 +268,13 @@ function storeEntry(
 ): void {
   const existing = entries.get(key);
   if (existing !== undefined) {
-    if (!sameDeliveryEntry(existing, asOf, targetsByLabel)) {
+    if (existing.rootDeliveryId !== rootDeliveryId) {
+      throw new AlayaError(
+        "CONFLICT",
+        "Recall delivery label binding already exists under a different parent family"
+      );
+    }
+    if (!sameDeliveryEntry(existing, rootDeliveryId, asOf, targetsByLabel)) {
       throw new AlayaError(
         "CONFLICT",
         "Recall delivery label binding already exists with different targets or clock"
@@ -325,10 +331,17 @@ function normalizeSourceTarget(target: Readonly<{
 
 function sameDeliveryEntry(
   existing: StoredDeliveryEntry,
+  rootDeliveryId: string,
   asOf: string,
   nextLabels: ReadonlyMap<string, SourceOpenTarget>
 ): boolean {
-  if (existing.asOf !== asOf || existing.targetsByLabel.size !== nextLabels.size) return false;
+  if (
+    existing.rootDeliveryId !== rootDeliveryId ||
+    existing.asOf !== asOf ||
+    existing.targetsByLabel.size !== nextLabels.size
+  ) {
+    return false;
+  }
   for (const [label, target] of nextLabels) {
     const prior = existing.targetsByLabel.get(label);
     if (prior === undefined || stableCanonicalStringify(prior) !== stableCanonicalStringify(target)) {

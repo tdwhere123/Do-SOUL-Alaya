@@ -835,5 +835,17 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
     }
     expect(store.resolve("ws-1", "d-unrelated", "R01")).toMatchObject({ status: "found" });
     expect(store.resolve("ws-1", "d-parent", "R01")).toMatchObject({ status: "found" });
+
+    // Reusing an existing childDeliveryId under a second unrelated root must throw CONFLICT, never cross-link families.
+    store.record({ workspaceId: "ws-1", deliveryId: "d-parent-2", asOf: CLOCK, results: [wireRow(makeTarget("root-parent-2"))] });
+    expect(() =>
+      store.recordChildDelivery({
+        workspaceId: "ws-1",
+        parentDeliveryId: "d-parent-2",
+        childDeliveryId: firstChild.deliveryId,
+        entries: [{ label: "R01", sourceTarget: offPageTarget }]
+      })
+    ).toThrow(expect.objectContaining({ code: "CONFLICT" }));
+    expect(store.findBindingInFamily("ws-1", "d-parent-2", parentTarget)).toBeUndefined();
   });
 });

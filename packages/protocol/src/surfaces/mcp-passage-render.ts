@@ -237,13 +237,16 @@ function appendSourceItemLines(lines: string[], item: PassageSourceItem): void {
 }
 
 function formatDependencyRef(ref: { readonly occurrence_id: string; readonly source_id?: string }): string {
-  return ref.source_id === undefined ? ref.occurrence_id : `${ref.source_id}:${ref.occurrence_id}`;
+  return ref.source_id === undefined
+    ? JSON.stringify({ occurrence_id: ref.occurrence_id })
+    : JSON.stringify({ source_id: ref.source_id, occurrence_id: ref.occurrence_id });
 }
 
 function formatDependencyEdges(
   deps: readonly { readonly occurrence_id: string; readonly source_id?: string }[] | undefined
-): string | undefined {
-  if (deps === undefined || deps.length === 0) return undefined;
+): string {
+  if (deps === undefined) return "deps=unknown";
+  if (deps.length === 0) return "deps=[]";
   return `deps=[${deps.map(formatDependencyRef).join(", ")}]`;
 }
 
@@ -258,9 +261,8 @@ function appendDependencyLines(
   for (const root of exposure.roots) {
     const details = [`utf8_span=${root.utf8_span[0]}..${root.utf8_span[1]}`];
     if (root.previously_delivered === true) details.push("previously_delivered=true");
-    const edges = formatDependencyEdges(root.dependencies);
-    if (edges !== undefined) details.push(edges);
-    lines.push(`  ! ${quotePassageText(`dep_root[${root.occurrence_id}] ${details.join(" | ")}`)}`);
+    details.push(formatDependencyEdges(root.dependencies));
+    lines.push(`  ! ${quotePassageText(`dep_root[${JSON.stringify(root.occurrence_id)}] ${details.join(" | ")}`)}`);
   }
   for (const prereq of exposure.prerequisites) {
     const ref = prereq.reference === undefined ? "unknown" : formatDependencyRef(prereq.reference);
@@ -268,8 +270,7 @@ function appendDependencyLines(
     if (prereq.utf8_span !== undefined) details.push(`utf8_span=${prereq.utf8_span[0]}..${prereq.utf8_span[1]}`);
     if (prereq.content_span !== undefined) details.push(`content_span=${prereq.content_span[0]}..${prereq.content_span[1]}`);
     if (prereq.next_offset !== undefined) details.push(`next_offset=${prereq.next_offset}`);
-    const edges = formatDependencyEdges(prereq.dependencies);
-    if (edges !== undefined) details.push(edges);
+    details.push(formatDependencyEdges(prereq.dependencies));
     if (prereq.content !== undefined) details.push(`content=${JSON.stringify(prereq.content)}`);
     lines.push(`  ! ${quotePassageText(`dep[${ref}] ${details.join(" | ")}`)}`);
   }

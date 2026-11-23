@@ -182,6 +182,14 @@ export async function callAlayaMcpMemoryTool(
     };
   }
 
+  if (result.tool_name !== toolName) {
+    return internalPassageFailure(
+      options,
+      toolName,
+      `Handler returned tool_name ${result.tool_name} for requested tool ${toolName}`
+    );
+  }
+
   if (!result.ok) {
     const payload = {
       ok: false,
@@ -194,23 +202,16 @@ export async function callAlayaMcpMemoryTool(
     };
   }
 
-  if (result.tool_name !== toolName) {
-    return internalPassageFailure(
-      options,
-      toolName,
-      `Handler returned tool_name ${result.tool_name} for requested tool ${toolName}`
-    );
-  }
-
   try {
     let output: unknown = result.output;
     let text: string;
+    const requestedPassage = isPassageViewRequested(toolName, rawArguments);
     const isPassageCandidate = isPassageEnvelopeCandidate(output);
-    if (toolName === "soul.recall" && isPassageCandidate) {
+    if (toolName === "soul.recall" && (requestedPassage || isPassageCandidate)) {
       const validated = SoulRecallPassageResponseSchema.parse(output);
       output = validated;
       text = renderPassageRecallText(validated);
-    } else if (toolName === "soul.open_pointer" && isPassageCandidate) {
+    } else if (toolName === "soul.open_pointer" && (requestedPassage || isPassageCandidate)) {
       const validated = SoulOpenPointerPassageResponseSchema.parse(output);
       output = validated;
       text = renderPassageOpenPointerText(validated);
@@ -265,10 +266,25 @@ function internalPassageFailure(
   };
 }
 
+function isPassageViewRequested(toolName: string, rawArguments: unknown): boolean {
+  if (toolName !== "soul.recall" && toolName !== "soul.open_pointer") return false;
+  if (rawArguments === null || typeof rawArguments !== "object" || Array.isArray(rawArguments)) return false;
+  return (rawArguments as { readonly response_view?: unknown }).response_view === "passage";
+}
+
 function isPassageEnvelopeCandidate(output: unknown): boolean {
   if (output === null || typeof output !== "object" || Array.isArray(output)) return false;
   if (isPassageToolOutput(output)) return true;
-  return (output as { readonly response_view?: unknown }).response_view === "passage";
+  const candidate = output as {
+    readonly response_view?: unknown;
+    readonly passage_kind?: unknown;
+    readonly passage_version?: unknown;
+  };
+  return (
+    candidate.response_view === "passage" ||
+    candidate.passage_kind !== undefined ||
+    candidate.passage_version !== undefined
+  );
 }
 
 export async function runAlayaMcpStdioServer(
