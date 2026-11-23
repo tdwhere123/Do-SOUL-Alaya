@@ -208,8 +208,14 @@ it("uses unkeyed physical messages for prompt openings and ordinary roots throug
     .get(root) as { source_body: string }).source_body;
   const messages = (root: string) => (env.database.connection.prepare("SELECT canonical_inventory FROM source_host_inventories WHERE record_id=?")
     .get(root) as { canonical_inventory: string }).canonical_inventory;
-  for (const row of sourceDelivery(env, createConditionalFieldObserverReaders(env.database, [], bare.vector))) {
-    expect(row.span).toEqual([0, Buffer.byteLength(body(row.root))]);
+  const bareDelivered = sourceDelivery(env, createConditionalFieldObserverReaders(env.database, [], bare.vector));
+  expect(bareDelivered).toHaveLength(ROUNDS);
+  for (const [index, row] of bareDelivered.entries()) {
+    const occurrences = JSON.parse(messages(row.root)).occurrences as { utf8_span: [number, number] }[];
+    const expectedEnd = index < PRODUCTION_BUDGET.page_budget
+      ? occurrences[0]!.utf8_span[1]
+      : Buffer.byteLength(body(row.root));
+    expect(row.span).toEqual([0, expectedEnd]);
   }
   const units = new Map(roots.map((root, index) => {
     const occurrences = JSON.parse(messages(root)).occurrences as { utf8_span: [number, number] }[];

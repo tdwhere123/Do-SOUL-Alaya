@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { ALAYA_MCP_SERVER_INSTRUCTIONS, createAlayaMcpToolsResult } from "@do-soul/alaya/mcp-server";
 import { SOUL_RECALL_CALLER_GUIDANCE, soulToolDefs } from "@do-soul/alaya-engine-gateway";
-import { SoulMemorySearchCompactResponseSchema, canonicalJson } from "@do-soul/alaya-protocol";
+import { SoulMemorySearchCompactResponseSchema, canonicalJson, soulToolJsonSchemas } from "@do-soul/alaya-protocol";
 import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import {
   applyRecallDispatchDefaults,
@@ -19,9 +19,11 @@ import {
   resolveTextMcpRecallDispatch
 } from "../../../runs/recall-measurement/text-mcp-consumer/caller-capability-profile.js";
 import {
-  TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION,
-  TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION, TEXT_MCP_CONSUMER_REMOTE_BLOCKED_MESSAGE,
-  TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION, TextMcpConsumerInputSchema
+  TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_ANSWER_DISCIPLINE,
+  TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL, TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE,
+  TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION, TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION,
+  TEXT_MCP_CONSUMER_REMOTE_BLOCKED_MESSAGE, TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION,
+  TextMcpConsumerInputSchema
 } from "../../../runs/recall-measurement/text-mcp-consumer/contract.js";
 import {
   bindTextMcpGatewayBody, decodeTextMcpAction, encodeTextMcpRequest,
@@ -832,7 +834,69 @@ it("sends byte-identical outgoing provider requests across hidden metadata at th
   }
 }, 120_000);
 
-it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable_read_only, reducing system prompt >= 25 KB", () => {
+it("preserves byte-identical legacy prompts for tool_catalog_view undefined and full while using callable_read_only discipline only for callable_read_only", () => {
+  const fixedSurface = {
+    instructions_status: "present" as const,
+    instructions: "Fixed server instructions.",
+    version: { name: "do-soul-alaya", version: "pinned" },
+    capabilities: { tools: {} },
+    tools: [{
+      name: "soul.recall",
+      description: "Fixed recall description.",
+      inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] }
+    }]
+  };
+
+  const legacyDisciplineBytes = [
+    "Answer the user's question grounded strictly in the recalled sources.",
+    "1. Verify exact speaker, entity, and person attribution; if the recalled evidence does not support the asked fact or person, clearly say you don't know or that it is not mentioned rather than guessing or substituting another person.",
+    "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `source_time.at` (its recorded event time), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.",
+    "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.",
+    "4. Before giving up or answering from a truncated preview or incomplete clue, inspect listed `member_index` entries, open relevant lines or `adjacent_turns` via `soul.open_pointer`, or run a focused follow-up `soul.recall` for a missing bridge clue."
+  ].join("\n");
+  const legacyProtocolBytes = [
+    "Return only a JSON object, one of:",
+    '{"action":"read","tool":"soul.recall"|"soul.open_pointer","arguments":{...}}',
+    '{"action":"answer","text":"..."}',
+    "Pass tool arguments unchanged. Do not summarize, relabel, or clip MCP envelopes."
+  ].join(" ");
+
+  expect(TEXT_MCP_ANSWER_DISCIPLINE).toBe(legacyDisciplineBytes);
+  expect(TEXT_MCP_ACTION_PROTOCOL).toBe(legacyProtocolBytes);
+
+  const omitted = encodeTextMcpRequest({
+    surface: fixedSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "plain_query"
+  });
+  const full = encodeTextMcpRequest({
+    surface: fixedSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "plain_query",
+    tool_catalog_view: "full"
+  });
+  expect(full).toEqual(omitted);
+  expect(bindTextMcpGatewayBody(full)).toEqual(bindTextMcpGatewayBody(omitted));
+  expect(omitted.systemPrompt).toContain(`ANSWER_DISCIPLINE:\n${legacyDisciplineBytes}`);
+  expect(omitted.systemPrompt).toContain(`TEXT_ACTION_PROTOCOL:\n${legacyProtocolBytes}`);
+  expect(omitted.systemPrompt).not.toContain(TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE);
+  expect(omitted.systemPrompt).not.toContain(TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL);
+
+  const callableReadOnly = encodeTextMcpRequest({
+    surface: fixedSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "plain_query",
+    tool_catalog_view: "callable_read_only"
+  });
+  expect(callableReadOnly.systemPrompt).toContain(`ANSWER_DISCIPLINE:\n${TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE}`);
+  expect(callableReadOnly.systemPrompt).toContain(`TEXT_ACTION_PROTOCOL:\n${TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL}`);
+  expect(callableReadOnly.systemPrompt).not.toMatch(/questionType|category|isAbstention|gold/u);
+});
+
+it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable_read_only with verbatim strict subschemas and slashes system prompt >= 25 KB", () => {
   const hiddenFromConsumers = new Set(["soul.review_memory_proposal", "soul.batch_review_edge_proposals", "soul.interpretation"]);
   const fullDaemonTools = createAlayaMcpToolsResult().tools.filter((tool) => !hiddenFromConsumers.has(tool.name));
   expect(fullDaemonTools).toHaveLength(15);
@@ -870,6 +934,7 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
   const projectedRecall = projected.tools[0] as { description: string; inputSchema: { properties: Record<string, unknown> } };
   const projectedOpenPointer = projected.tools[1] as { description: string; inputSchema: { properties: Record<string, unknown> } };
   expect(Object.keys(projectedRecall.inputSchema.properties).sort()).toEqual([
+    "continuation",
     "max_results",
     "query",
     "query_coordinates",
@@ -878,6 +943,12 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
     "until"
   ]);
   expect(projectedRecall.inputSchema.properties).not.toHaveProperty("interpretation_proposal");
+  expect(projectedRecall.inputSchema.properties.query_coordinates).toEqual(
+    (soulToolJsonSchemas["soul.recall"].properties as Record<string, unknown>).query_coordinates
+  );
+  expect(projectedRecall.inputSchema.properties.continuation).toEqual(
+    (soulToolJsonSchemas["soul.recall"].properties as Record<string, unknown>).continuation
+  );
   expect(Object.keys(projectedOpenPointer.inputSchema.properties).sort()).toEqual([
     "adjacent_turns",
     "byte_budget",
@@ -887,10 +958,24 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
     "source_target",
     "start_offset"
   ]);
+  const realSourceTargetSchema = (soulToolJsonSchemas["soul.open_pointer"].properties as Record<string, unknown>).source_target;
+  expect(projectedOpenPointer.inputSchema.properties.source_target).toEqual(realSourceTargetSchema);
+  const validateSourceTarget = new Ajv2020({ strict: false }).compile(
+    projectedOpenPointer.inputSchema.properties.source_target as object
+  );
+  expect(validateSourceTarget({})).toBe(false);
+  expect(validateSourceTarget({
+    root_kind: "source_record",
+    root_id: "r1",
+    source_version: "v1",
+    content_digest: `sha256:${"a".repeat(64)}`,
+    extra_field: true
+  })).toBe(false);
 
   const plainProjected = projectLiveSurfaceForCaller(fullSurface, "plain_query", "callable_read_only");
   const plainRecall = plainProjected.tools[0] as { inputSchema: { properties: Record<string, unknown> } };
   expect(Object.keys(plainRecall.inputSchema.properties).sort()).toEqual([
+    "continuation",
     "max_results",
     "query",
     "response_view",
@@ -901,11 +986,13 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
   expect(plainRecall.inputSchema.properties).not.toHaveProperty("query_coordinates");
 
   expect(readOnlyEncoded.systemPrompt).toContain(TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION);
+  expect(readOnlyEncoded.systemPrompt).toContain(TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE);
+  expect(readOnlyEncoded.systemPrompt).toContain(TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL);
   expect(plainReadOnlyEncoded.systemPrompt).toContain(TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION);
   expect(plainReadOnlyEncoded.systemPrompt).not.toContain("query_coordinates");
 
   for (const prompt of [readOnlyEncoded.systemPrompt, plainReadOnlyEncoded.systemPrompt]) {
-    expect(prompt.length).toBeLessThan(6500);
+    expect(Buffer.byteLength(prompt, "utf8")).toBeLessThan(15_000);
     for (const forbidden of [
       "interpretation_proposal",
       "payload_continuation",
@@ -923,6 +1010,8 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
   // Legacy full/omitted tool_catalog_view remains unchanged and retains full tool schemas.
   expect(legacyEncoded.systemPrompt).toContain("soul.capture_host_session");
   expect(legacyEncoded.systemPrompt).toContain("interpretation_proposal");
+  expect(legacyEncoded.systemPrompt).toContain(TEXT_MCP_ANSWER_DISCIPLINE);
+  expect(legacyEncoded.systemPrompt).toContain(TEXT_MCP_ACTION_PROTOCOL);
 
   const savingsBytes =
     Buffer.byteLength(legacyEncoded.systemPrompt, "utf8") -

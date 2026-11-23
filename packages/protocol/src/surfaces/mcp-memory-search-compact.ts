@@ -32,6 +32,7 @@ import {
   NonNegativeIntSchema
 } from "../shared/schema-primitives.js";
 import {
+  RecallLabelSchema,
   SoulActiveConstraintSchema,
   SoulMemorySearchDegradationReasonSchema,
   SourceOpenTargetSchema,
@@ -114,7 +115,7 @@ const CompactSourceLookupReasonsSchema = z
 export const CompactMemorySearchResultSchema = z
   .object({
     rank: z.number().int().positive(),
-    label: z.string().regex(/^R\d{2,3}$/u).optional(),
+    label: RecallLabelSchema.optional(),
     object_kind: NonEmptyStringSchema,
     object_id: NonEmptyStringSchema.optional(),
     text: NonEmptyStringSchema,
@@ -140,7 +141,7 @@ export const CompactMemorySearchResultSchema = z
 
 export const CompactRecallMemberIndexLineSchema = z
   .object({
-    label: z.string().regex(/^R\d{2,3}$/u),
+    label: RecallLabelSchema,
     root_id: NonEmptyStringSchema.optional(),
     date: z.string().max(64).nullable(),
     line: z.string().max(4096),
@@ -184,6 +185,7 @@ export const SoulMemorySearchCompactResponseSchema = z
   .strict()
   .superRefine((response, context) => {
     validateCompactPageDisclosures(response, context);
+    validateUniqueCompactLabels(response, context);
   })
   .readonly();
 
@@ -434,6 +436,9 @@ function validateCompactResultShape(
 ): void {
   const isSource = isCompactSourceResult(value);
   const addIssue = (path: [string], message: string) => context.addIssue({ code: "custom", path, message });
+  if (value.label !== undefined && value.source_target !== undefined) {
+    addIssue(["source_target"], "compact source result cannot carry both label and source_target");
+  }
   if (value.label !== undefined && !isSource) {
     addIssue(["label"], "compact label requires object_kind source_evidence or semantic_proof");
   }
@@ -480,4 +485,40 @@ function validateCompactPageDisclosures(
       isSource: isCompactSourceResult(row)
     }))
   }, context);
+}
+
+function validateUniqueCompactLabels(
+  response: Readonly<{
+    results: readonly { readonly label?: string }[];
+    member_index?: readonly { readonly label: string }[];
+  }>,
+  context: z.RefinementCtx
+): void {
+  const seen = new Set<string>();
+  for (let index = 0; index < response.results.length; index++) {
+    const label = response.results[index]?.label;
+    if (label === undefined) continue;
+    if (seen.has(label)) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "label"],
+        message: `duplicate compact label ${label}`
+      });
+    } else {
+      seen.add(label);
+    }
+  }
+  const members = response.member_index ?? [];
+  for (let index = 0; index < members.length; index++) {
+    const label = members[index]!.label;
+    if (seen.has(label)) {
+      context.addIssue({
+        code: "custom",
+        path: ["member_index", index, "label"],
+        message: `duplicate compact label ${label}`
+      });
+    } else {
+      seen.add(label);
+    }
+  }
 }

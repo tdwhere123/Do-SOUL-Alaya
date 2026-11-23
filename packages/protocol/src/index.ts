@@ -273,7 +273,7 @@ export * from "./garden/identity-observation.js";
 export * from "./garden/source-interpretation.js";
 export * from "./garden/source-interpretation-packet.js";
 export * from "./recall/conditional-field/interpretation-coordinate.js";
-export { retargetInterpretationProduct, productEndpointId, sourceGoldRootIdentity } from "./recall/conditional-field/product-identity.js";
+export { retargetInterpretationProduct, productEndpointId, sourceGoldRootIdentity, stableCanonicalStringify } from "./recall/conditional-field/product-identity.js";
 export * from "./garden/locate-source-interpretation.js";
 export * from "./evidence/source-selection.js";
 export * from "./evidence/source-reference.js";

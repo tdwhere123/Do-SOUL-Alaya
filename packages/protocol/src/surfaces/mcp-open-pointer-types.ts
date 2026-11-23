@@ -13,7 +13,7 @@ import {
   NonEmptyStringSchema,
   NonNegativeIntSchema
 } from "../shared/schema-primitives.js";
-import { SourceOpenTargetSchema } from "./mcp-memory-search-types.js";
+import { RecallLabelSchema, SourceOpenTargetSchema } from "./mcp-memory-search-types.js";
 
 function isPlainOwnRecord(raw: unknown): raw is Record<string, unknown> {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
@@ -32,7 +32,7 @@ const SoulOpenPointerRequestShape = z
       return target;
     }, SourceOpenTargetSchema).optional(),
     delivery_id: BoundedIdSchema.optional(),
-    label: z.string().regex(/^R\d{2,3}$/u).optional(),
+    label: RecallLabelSchema.optional(),
     start_offset: NonNegativeIntSchema.optional(),
     byte_budget: z.number().int().min(1).max(65536).optional(),
     adjacent_turns: z.number().int().min(0).max(2).optional()

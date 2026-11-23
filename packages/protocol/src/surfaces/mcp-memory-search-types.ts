@@ -4,6 +4,7 @@ import { QuestionTimeIntervalSchema } from "../recall/conditional-field/question
 import { CaptureExecutionSchema } from "../recall/selection/capture/capture-execution.js";
 import {
   BOUNDED_DEFAULT_ARRAY_MAX,
+  BoundedIdSchema,
   BoundedLabelSchema,
   BoundedQuerySchema,
   BoundedReasonSchema,
@@ -270,6 +271,8 @@ export const CallerQueryCoordinatesSchema = z
   .readonly();
 export type CallerQueryCoordinates = z.infer<typeof CallerQueryCoordinatesSchema>;
 
+export const RecallLabelSchema = z.string().regex(/^R\d{2,4}$/u);
+
 /** Workspace-omitted source target handle for opening a member_index root via soul.open_pointer. */
 export const SourceOpenTargetSchema = z
   .object({
@@ -307,9 +310,35 @@ export const CompactPayloadContinuationRequestSchema = z
   .readonly();
 export type CompactPayloadContinuationRequest = z.infer<typeof CompactPayloadContinuationRequestSchema>;
 
+/** Compact delivery-label payload expansion request using `{ delivery_id, label }`. */
+export const DeliveryLabelPayloadContinuationRequestSchema = z
+  .object({
+    schema_version: payloadContinuationSharedFields.schema_version,
+    purpose: payloadContinuationSharedFields.purpose,
+    delivery_id: BoundedIdSchema,
+    label: RecallLabelSchema,
+    span: SourceDeliveredSpanSchema.optional(),
+    start_offset: payloadContinuationSharedFields.start_offset,
+    end_offset: payloadContinuationSharedFields.end_offset,
+    byte_budget: payloadContinuationSharedFields.byte_budget,
+    dependency: payloadContinuationSharedFields.dependency
+  })
+  .strict()
+  .superRefine((value, context) => {
+    refinePayloadContinuationRequest({
+      isSourceTarget: true,
+      ...(value.start_offset === undefined ? {} : { start_offset: value.start_offset }),
+      ...(value.end_offset === undefined ? {} : { end_offset: value.end_offset }),
+      ...(value.dependency === undefined ? {} : { dependency: value.dependency })
+    }, context);
+  })
+  .readonly();
+export type DeliveryLabelPayloadContinuationRequest = z.infer<typeof DeliveryLabelPayloadContinuationRequestSchema>;
+
 export const SoulRecallPayloadContinuationSchema = z.union([
   PayloadContinuationRequestSchema,
-  CompactPayloadContinuationRequestSchema
+  CompactPayloadContinuationRequestSchema,
+  DeliveryLabelPayloadContinuationRequestSchema
 ]);
 export type SoulRecallPayloadContinuation = z.infer<typeof SoulRecallPayloadContinuationSchema>;
 
@@ -443,7 +472,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  * listed statements, never ranking evidence; `source_target` opens with soul.open_pointer. */
 export const RecallMemberIndexLineSchema = z
   .object({
-    label: z.string().regex(/^R\d{2,3}$/u),
+    label: RecallLabelSchema,
     root_id: NonEmptyStringSchema,
     date: z.string().max(64).nullable(),
     line: z.string().max(4096),

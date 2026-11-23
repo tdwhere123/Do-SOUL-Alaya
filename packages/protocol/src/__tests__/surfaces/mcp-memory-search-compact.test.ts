@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   CompactPayloadContinuationRequestSchema,
+  DeliveryLabelPayloadContinuationRequestSchema,
+  RecallMemberIndexLineSchema,
   SoulMemorySearchCompactResponseSchema,
   SoulMemorySearchRequestSchema,
   SoulMemorySearchResponseWireSchema,
@@ -355,6 +357,8 @@ describe("compact soul.recall protocol contract", () => {
       label: parsed.member_index?.[0]?.label
     })).toEqual({ delivery_id: parsed.delivery_id, label: "R04" });
     expect(parsed.member_index?.[1]?.root_id).toBe("root-m2");
+    // In ordinary label mode without provenance diagnostics, top-level addressing omits source_target digests
+    // (while optional source_lookup_reasons and semantic_dependencies contracts remain intact).
     expect(JSON.stringify(parsed.results)).not.toContain("sha256:");
     expect(JSON.stringify(parsed.member_index)).not.toContain("sha256:");
 
@@ -1321,6 +1325,184 @@ describe("compact soul.recall protocol contract", () => {
         text: "Label on memory_entry"
       }]
     }).success).toBe(false);
+    // Rejects duplicate labels and colliding labels, rows with both label and source_target,
+    // and accepts a 1,000-row wire page projecting R01..R1000.
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_label_and_source_target",
+      total_count: 1,
+      results: [{
+        rank: 1,
+        label: "R01",
+        object_kind: "source_evidence",
+        text: "Both label and source_target",
+        source_target: {
+          root_kind: "source_record",
+          root_id: "root-a",
+          source_version: "v1",
+          content_digest: DIGEST_A
+        },
+        source_time: TIME_A,
+        source_disclosure: FULL_DISCLOSURE_A
+      }]
+    }).success).toBe(false);
+
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_dup_results_label",
+      total_count: 2,
+      results: [
+        {
+          rank: 1,
+          label: "R01",
+          object_kind: "source_evidence",
+          text: "First",
+          source_time: TIME_A,
+          source_disclosure: FULL_DISCLOSURE_A
+        },
+        {
+          rank: 2,
+          label: "R01",
+          object_kind: "source_evidence",
+          text: "Second duplicate",
+          source_time: TIME_A,
+          source_disclosure: FULL_DISCLOSURE_A
+        }
+      ]
+    }).success).toBe(false);
+
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_colliding_member_label",
+      total_count: 2,
+      results: [{
+        rank: 1,
+        label: "R01",
+        object_kind: "source_evidence",
+        text: "Ranked",
+        source_time: TIME_A,
+        source_disclosure: FULL_DISCLOSURE_A
+      }],
+      member_index: [{
+        label: "R01",
+        date: null,
+        line: "Colliding member_index label",
+        producer: "first-message",
+        in_pool: true
+      }]
+    }).success).toBe(false);
+
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_dup_member_label",
+      total_count: 0,
+      results: [],
+      member_index: [
+        { label: "R10", date: null, line: "M1", producer: "first-message", in_pool: true },
+        { label: "R10", date: null, line: "M2", producer: "first-message", in_pool: false }
+      ]
+    }).success).toBe(false);
+
+    // 1,000-row wire page projects R01..R1000 and validates cleanly.
+    const thousandWire = SoulMemorySearchResponseWireSchema.parse({
+      delivery_id: "delivery_1000",
+      total_count: 1000,
+      results: Array.from({ length: 1000 }, (_, i) => ({
+        object_kind: "source_evidence",
+        target: {
+          kind: "source_evidence" as const,
+          workspace_id: "ws-secret",
+          root_kind: "source_record" as const,
+          root_id: `root-${i + 1}`,
+          source_version: "v1",
+          content_digest: DIGEST_A,
+          evidence_object_id: null
+        },
+        relevance_score: 0.5,
+        content_preview: `Preview ${i + 1}`,
+        evidence_pointers: [],
+        selection_reason: "Requested",
+        source_channels: ["conditional_field"],
+        score_factors: { activation: 0.5, relevance: 0.5 },
+        budget_state: {
+          token_estimate: 10, max_entries: 1000, max_total_tokens: 100000,
+          remaining_entries: 999 - i, remaining_tokens: 90000, within_budget: true
+        },
+        source_time: TIME_A,
+        source_disclosure: FULL_DISCLOSURE_A
+      }))
+    });
+    const compactThousand = projectCompactRecallResponse(thousandWire);
+    expect(compactThousand.results).toHaveLength(1000);
+    expect(compactThousand.results[999]!.label).toBe("R1000");
+    expect(SoulOpenPointerRequestSchema.parse({
+      delivery_id: compactThousand.delivery_id,
+      label: "R1000"
+    })).toEqual({ delivery_id: compactThousand.delivery_id, label: "R1000" });
+    expect(RecallMemberIndexLineSchema.parse({
+      label: "R1001",
+      root_id: "root-1001",
+      date: null,
+      line: "Member 1001",
+      producer: "first-message",
+      in_pool: false
+    }).label).toBe("R1001");
+
+    // Delivery-label payload_continuation mode validation & mutual exclusion.
+    const labelCont = SoulMemorySearchRequestSchema.parse({
+      query: "hello",
+      continuation: CONTINUATION,
+      response_view: "compact",
+      payload_continuation: {
+        schema_version: 1,
+        purpose: "payload_expansion",
+        delivery_id: "delivery_1000",
+        label: "R1000",
+        start_offset: 12,
+        byte_budget: 256
+      }
+    });
+    expect(DeliveryLabelPayloadContinuationRequestSchema.parse(labelCont.payload_continuation)).toEqual({
+      schema_version: 1,
+      purpose: "payload_expansion",
+      delivery_id: "delivery_1000",
+      label: "R1000",
+      start_offset: 12,
+      byte_budget: 256
+    });
+    for (const invalidLabelCont of [
+      { schema_version: 1, purpose: "payload_expansion", delivery_id: "delivery_1", start_offset: 0 },
+      { schema_version: 1, purpose: "payload_expansion", label: "R01", start_offset: 0 },
+      {
+        schema_version: 1,
+        purpose: "payload_expansion",
+        delivery_id: "delivery_1",
+        label: "R01",
+        source_target: { root_kind: "source_record", root_id: "r1", source_version: "v1", content_digest: DIGEST_A }
+      },
+      {
+        schema_version: 1,
+        purpose: "payload_expansion",
+        delivery_id: "delivery_1",
+        label: "R01",
+        target: {
+          kind: "source_evidence",
+          workspace_id: "ws-1",
+          root_kind: "source_record",
+          root_id: "r1",
+          source_version: "v1",
+          content_digest: DIGEST_A,
+          evidence_object_id: null
+        }
+      }
+    ]) {
+      expect(SoulMemorySearchRequestSchema.safeParse({
+        query: "hello",
+        continuation: CONTINUATION,
+        payload_continuation: invalidLabelCont
+      }).success).toBe(false);
+    }
+
     expect(SoulMemorySearchCompactResponseSchema.safeParse({
       response_view: "compact",
       delivery_id: "delivery_label_ws",

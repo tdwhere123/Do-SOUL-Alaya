@@ -67,7 +67,7 @@ function createAssertionService(database: StorageDatabase) {
 }
 
 describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
-  it("returns zero-hash label-addressed compact soul.recall and opens both ranked and member_index labels via { delivery_id, label } byte-identically to source_target", async () => {
+  it("returns label-addressed compact soul.recall omitting top-level source_target and member_index root_id/source_target, and opens both ranked and member_index labels via { delivery_id, label } byte-identically to source_target", async () => {
     const sources = [
       {
         id: "host-session:conv:r0",
@@ -174,6 +174,7 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         expect(compactOutput.member_index?.length).toBeGreaterThan(0);
         expect(compactOutput.member_index![0]!.source_target).toBeUndefined();
         expect(compactOutput.member_index![0]!).not.toHaveProperty("root_id");
+        // In ordinary label mode without provenance diagnostics, top-level addressing omits source_target digests.
         expect(JSON.stringify(compactOutput.results)).not.toContain("sha256:");
         expect(JSON.stringify(compactOutput.member_index)).not.toContain("sha256:");
 
@@ -294,7 +295,7 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
     });
   }, 30_000);
 
-  it("replays payload expansion via full-wire target and keeps replayed compact deliveries resolvable by { delivery_id, label } while rejecting membership misuse with CONFLICT", async () => {
+  it("replays payload expansion via { delivery_id, label } in compact-only mode without full-view soul.recall while rejecting unknown/foreign deliveries with NOT_FOUND and membership misuse with CONFLICT", async () => {
     const slice = await openSourceSlice(() => undefined);
     try {
       const prefix = "needle first segment ";
@@ -422,24 +423,6 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         );
         expect(prepCompact.continuation).not.toBeNull();
 
-        const firstFullCall = await client.callTool({
-          name: "soul.recall",
-          arguments: { ...baseArgs, response_view: "full", continuation: prepCompact.continuation }
-        });
-        expect(firstFullCall.isError, JSON.stringify(firstFullCall.content)).toBeUndefined();
-        const firstFullOutput = SoulMemorySearchResponseSchema.parse(
-          (firstFullCall.structuredContent as { ok: true; output: unknown }).output
-        );
-        const firstTarget = firstFullOutput.results[0]!.target;
-        if (firstTarget.kind !== "source_evidence") throw new Error("expected source_evidence");
-        const firstSourceTarget = {
-          root_kind: firstTarget.root_kind,
-          root_id: firstTarget.root_id,
-          source_version: firstTarget.source_version,
-          content_digest: firstTarget.content_digest,
-          ...(firstTarget.evidence_object_id === null ? {} : { evidence_object_id: firstTarget.evidence_object_id })
-        };
-
         const firstCall = await client.callTool({
           name: "soul.recall",
           arguments: { ...baseArgs, continuation: prepCompact.continuation }
@@ -472,7 +455,67 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         ) as { ok: false; error: { code: string } };
         expect(conflictPayload.error.code).toBe("CONFLICT");
 
-        // Passing source_target via payload_continuation expands the body cleanly,
+        // Rejects unknown delivery_id, unknown label, and foreign workspace (§29) on payload_continuation.
+        const unknownDeliveryExpand = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseArgs,
+            continuation: firstCompact.continuation,
+            payload_continuation: {
+              schema_version: 1,
+              purpose: "payload_expansion",
+              delivery_id: "delivery_missing",
+              label: "R01",
+              start_offset: 0,
+              byte_budget: 1024
+            }
+          }
+        });
+        expect(unknownDeliveryExpand.isError).toBe(true);
+        expect(unknownDeliveryExpand.structuredContent).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+
+        const unknownLabelExpand = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseArgs,
+            continuation: firstCompact.continuation,
+            payload_continuation: {
+              schema_version: 1,
+              purpose: "payload_expansion",
+              delivery_id: firstCompact.delivery_id,
+              label: "R99",
+              start_offset: 0,
+              byte_budget: 1024
+            }
+          }
+        });
+        expect(unknownLabelExpand.isError).toBe(true);
+        expect(unknownLabelExpand.structuredContent).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+
+        const foreignWorkspaceExpand = await handler.call({
+          toolName: "soul.recall",
+          arguments: {
+            ...baseArgs,
+            continuation: firstCompact.continuation,
+            payload_continuation: {
+              schema_version: 1,
+              purpose: "payload_expansion",
+              delivery_id: firstCompact.delivery_id,
+              label: "R01",
+              start_offset: 0,
+              byte_budget: 1024
+            }
+          },
+          context: {
+            workspaceId: "ws-foreign",
+            runId: null,
+            agentTarget: "codex",
+            sessionId: "foreign-session"
+          }
+        });
+        expect(foreignWorkspaceExpand).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+
+        // Passing { delivery_id, label } via payload_continuation expands the body cleanly,
         // and both initial and replayed compact deliveries remain openable via { delivery_id, label }.
         const expandArgs = {
           ...baseArgs,
@@ -480,7 +523,8 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
           payload_continuation: {
             schema_version: 1,
             purpose: "payload_expansion",
-            source_target: firstSourceTarget,
+            delivery_id: firstCompact.delivery_id,
+            label: firstCompact.results[0]!.label!,
             start_offset: 0,
             byte_budget: 1024
           }
@@ -532,7 +576,7 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
             .toString("utf8")
         );
 
-        // Continuing past content_end using the same source_target advances into the tail bytes.
+        // Continuing past content_end using { delivery_id, label } advances into the tail bytes.
         const tailCall = await client.callTool({
           name: "soul.recall",
           arguments: {
@@ -541,7 +585,8 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
             payload_continuation: {
               schema_version: 1,
               purpose: "payload_expansion",
-              source_target: firstSourceTarget,
+              delivery_id: firstCompact.delivery_id,
+              label: "R01",
               start_offset: expandedSpan.content_end,
               byte_budget: 1024
             }
@@ -614,6 +659,32 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
     expect(store.resolve("ws-1", "d3", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-c" } });
     expect(store.resolve("ws-2", "d1", "R01")).toEqual({ status: "delivery_not_found" });
     expect(store.resolve("ws-1", "d1", "R09")).toEqual({ status: "label_not_found" });
+
+    // Idempotent re-record succeeds and refreshes LRU position.
+    expect(() => store.record({ workspaceId: "ws-1", deliveryId: "d1", asOf: CLOCK, results: [wireRow(targetA)] })).not.toThrow();
+    // Recording d4 evicts d3 (since d1 was refreshed by idempotent re-record), keeping d1 intact.
+    store.record({ workspaceId: "ws-1", deliveryId: "d4", asOf: CLOCK, results: [wireRow(targetB)] });
+    expect(store.resolve("ws-1", "d3", "R01")).toEqual({ status: "delivery_not_found" });
+    expect(store.resolve("ws-1", "d1", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-a" } });
+
+    // Mismatched re-record (target mismatch or asOf mismatch) throws AlayaError("CONFLICT") and preserves original binding.
+    expect(() =>
+      store.record({ workspaceId: "ws-1", deliveryId: "d1", asOf: CLOCK, results: [wireRow(targetB)] })
+    ).toThrow(expect.objectContaining({
+      code: "CONFLICT",
+      message: "Recall delivery label binding already exists with different targets or clock"
+    }));
+    expect(() =>
+      store.record({ workspaceId: "ws-1", deliveryId: "d1", asOf: "2026-09-12T10:00:00.000Z", results: [wireRow(targetA)] })
+    ).toThrow(expect.objectContaining({
+      code: "CONFLICT",
+      message: "Recall delivery label binding already exists with different targets or clock"
+    }));
+    expect(store.resolve("ws-1", "d1", "R01")).toMatchObject({
+      status: "found",
+      sourceTarget: { root_id: "root-a" },
+      asOf: CLOCK
+    });
 
     // Conflicting member_index label throws AlayaError("CONFLICT").
     expect(() =>

@@ -2,6 +2,7 @@ import { canonicalJson } from "@do-soul/alaya-protocol";
 import { buildProviderChatRequestBody } from "@do-soul/alaya-engine-gateway";
 import {
   TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_ANSWER_DISCIPLINE,
+  TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL, TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE,
   TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION, TEXT_MCP_CONSUMER_CATALOG_SCOPED_RESTRICTION,
   TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION, TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION,
   TEXT_MCP_PLAIN_QUERY_RESTRICTION, TEXT_MCP_SCRIPTED_MODEL, isAllowedTextMcpReadTool,
@@ -52,6 +53,7 @@ export function encodeTextMcpRequest(input: Readonly<{
     input.caller_capability_profile,
     input.tool_catalog_view
   );
+  const isCallableReadOnly = input.tool_catalog_view === "callable_read_only";
   const systemPrompt = [
     formatLiveInstructions(surface),
     "LIVE_MCP_SERVER:",
@@ -61,9 +63,9 @@ export function encodeTextMcpRequest(input: Readonly<{
     "DIAGNOSTIC_RESTRICTION:",
     selectDiagnosticRestriction(input, surface),
     "ANSWER_DISCIPLINE:",
-    TEXT_MCP_ANSWER_DISCIPLINE,
+    isCallableReadOnly ? TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE : TEXT_MCP_ANSWER_DISCIPLINE,
     "TEXT_ACTION_PROTOCOL:",
-    TEXT_MCP_ACTION_PROTOCOL
+    isCallableReadOnly ? TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL : TEXT_MCP_ACTION_PROTOCOL
   ].join("\n");
   const dated = input.question_date === undefined ? [] : [`Current date: ${input.question_date}`];
   const toolBudget = input.remaining_tool_calls === 0

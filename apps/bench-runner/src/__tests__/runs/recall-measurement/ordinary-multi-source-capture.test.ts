@@ -153,9 +153,10 @@ it("rejects a payload response for another indexed source instead of the request
   const requestedRootId = (call: (typeof calls)[number]) => {
     const payload = call.request.arguments.payload_continuation;
     if (payload === undefined) return undefined;
-    return "target" in payload
-      ? (payload.target.kind === "source_evidence" ? payload.target.root_id : undefined)
-      : payload.source_target.root_id;
+    if ("target" in payload) {
+      return payload.target.kind === "source_evidence" ? payload.target.root_id : undefined;
+    }
+    return "source_target" in payload ? payload.source_target.root_id : undefined;
   };
   const requested = calls.find(call => call.request.phase === "payload")!;
   const rootId = requestedRootId(requested);

@@ -1,11 +1,14 @@
 import {
+  AlayaError,
   PayloadContinuationRequestSchema,
   sameRecallTarget,
   type PayloadContinuationRequest,
   type RecallPolicy,
   type RecallTargetRef,
   type SoulContextObjectIdentity,
-  type SoulMemorySearchRequest
+  type SoulMemorySearchRequest,
+  type SourceDeliveredSpan,
+  type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
 import {
   buildMemorySearchRecallPolicy,
@@ -62,6 +65,36 @@ export function buildRecallPolicy(
   });
 }
 
+/** Binds trusted context.workspaceId to a compact SourceOpenTarget continuation (§29). */
+export function buildSourceTargetPayloadContinuation(
+  rest: Readonly<{
+    readonly schema_version: 1;
+    readonly purpose: "payload_expansion";
+    readonly span?: SourceDeliveredSpan;
+    readonly start_offset?: number;
+    readonly end_offset?: number;
+    readonly byte_budget?: number;
+    readonly dependency?: PayloadContinuationRequest["dependency"];
+  }>,
+  sourceTarget: SourceOpenTarget,
+  workspaceId: string
+): PayloadContinuationRequest {
+  const { span, ...continuationRest } = rest;
+  return PayloadContinuationRequestSchema.parse({
+    ...continuationRest,
+    target: {
+      kind: "source_evidence",
+      workspace_id: workspaceId,
+      root_kind: sourceTarget.root_kind,
+      root_id: sourceTarget.root_id,
+      source_version: sourceTarget.source_version,
+      content_digest: sourceTarget.content_digest,
+      evidence_object_id: sourceTarget.evidence_object_id ?? null,
+      ...(span === undefined ? {} : { span })
+    }
+  });
+}
+
 /** Binds trusted context.workspaceId when expanding a compact source_target continuation (§29). */
 export function normalizeRecallPayloadContinuation(
   payloadContinuation: SoulMemorySearchRequest["payload_continuation"],
@@ -71,18 +104,12 @@ export function normalizeRecallPayloadContinuation(
   if ("target" in payloadContinuation) {
     return PayloadContinuationRequestSchema.parse(payloadContinuation);
   }
-  const { source_target, span, ...rest } = payloadContinuation;
-  return PayloadContinuationRequestSchema.parse({
-    ...rest,
-    target: {
-      kind: "source_evidence",
-      workspace_id: workspaceId,
-      root_kind: source_target.root_kind,
-      root_id: source_target.root_id,
-      source_version: source_target.source_version,
-      content_digest: source_target.content_digest,
-      evidence_object_id: source_target.evidence_object_id ?? null,
-      ...(span === undefined ? {} : { span })
-    }
-  });
+  if ("delivery_id" in payloadContinuation) {
+    throw new AlayaError(
+      "VALIDATION",
+      "delivery_id payload_continuation must be resolved via RecallDeliveryLabelStore before recall execution"
+    );
+  }
+  const { source_target, ...rest } = payloadContinuation;
+  return buildSourceTargetPayloadContinuation(rest, source_target, workspaceId);
 }

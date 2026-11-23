@@ -369,6 +369,7 @@ describe("caller query_coordinates and open_pointer schemas", () => {
       adjacent_turns: 2
     });
     expect(SoulOpenPointerRequestSchema.parse({ delivery_id: "delivery_1", label: "R100" }).label).toBe("R100");
+    expect(SoulOpenPointerRequestSchema.parse({ delivery_id: "delivery_1", label: "R1000" }).label).toBe("R1000");
 
     // Half-specified, mixed, and malformed (delivery_id, label) requests must fail strictly.
     for (const bad of [
@@ -382,7 +383,7 @@ describe("caller query_coordinates and open_pointer schemas", () => {
       { delivery_id: "delivery_1", label: "R1" },
       { delivery_id: "delivery_1", label: "r01" },
       { delivery_id: "delivery_1", label: "M01" },
-      { delivery_id: "delivery_1", label: "R1000" },
+      { delivery_id: "delivery_1", label: "R10000" },
       { delivery_id: "", label: "R01" }
     ]) {
       expect(SoulOpenPointerRequestSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);

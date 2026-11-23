@@ -1,6 +1,6 @@
 import {
   AlayaError,
-  canonicalJson,
+  stableCanonicalStringify,
   type MemorySearchPageResultWire,
   type RecallMemberIndexLine,
   type SourceOpenTarget
@@ -54,7 +54,19 @@ export function createRecallDeliveryLabelStore(
       }
 
       const key = deliveryKey(input.workspaceId, input.deliveryId);
-      if (entries.has(key)) entries.delete(key);
+      const existing = entries.get(key);
+      if (existing !== undefined) {
+        if (!sameDeliveryEntry(existing, input.asOf, targetsByLabel)) {
+          throw new AlayaError(
+            "CONFLICT",
+            "Recall delivery label binding already exists with different targets or clock"
+          );
+        }
+        // Idempotent replay: refresh LRU position without mutating original binding.
+        entries.delete(key);
+        entries.set(key, existing);
+        return;
+      }
       entries.set(key, { asOf: input.asOf, targetsByLabel });
       while (entries.size > maxDeliveries) {
         const oldestKey = entries.keys().next().value;
@@ -97,6 +109,21 @@ function normalizeSourceTarget(target: Readonly<{
   };
 }
 
+function sameDeliveryEntry(
+  existing: StoredDeliveryEntry,
+  asOf: string,
+  nextLabels: ReadonlyMap<string, SourceOpenTarget>
+): boolean {
+  if (existing.asOf !== asOf || existing.targetsByLabel.size !== nextLabels.size) return false;
+  for (const [label, target] of nextLabels) {
+    const prior = existing.targetsByLabel.get(label);
+    if (prior === undefined || stableCanonicalStringify(prior) !== stableCanonicalStringify(target)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function bindLabel(
   targetsByLabel: Map<string, SourceOpenTarget>,
   label: string,
@@ -105,7 +132,7 @@ function bindLabel(
 ): void {
   const existing = targetsByLabel.get(label);
   if (existing !== undefined) {
-    if (canonicalJson(existing) === canonicalJson(target)) return;
+    if (stableCanonicalStringify(existing) === stableCanonicalStringify(target)) return;
     throw new AlayaError(
       "CONFLICT",
       `Duplicate label ${label} in delivery ${deliveryId} maps to conflicting source targets`

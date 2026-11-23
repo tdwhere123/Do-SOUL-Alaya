@@ -9,7 +9,7 @@ import {
 
 const COORDINATE_FIELDS = ["query_coordinates", "interpretation_proposal"] as const;
 const MISPLACED_COORDINATE_FIELDS = ["question_time", "evidence_conditions", "evidence_relation"] as const;
-const CALLABLE_RECALL_BASE_FIELDS = ["query", "max_results", "since", "until", "response_view"] as const;
+const CALLABLE_RECALL_BASE_FIELDS = ["query", "max_results", "since", "until", "response_view", "continuation"] as const;
 const CALLABLE_RECALL_COORDINATE_FIELDS = [...CALLABLE_RECALL_BASE_FIELDS, "query_coordinates"] as const;
 const CALLABLE_OPEN_POINTER_FIELDS = [
   "delivery_id",
@@ -134,57 +134,15 @@ function projectCallableReadOnlyTool(
       ? CALLABLE_RECALL_BASE_FIELDS
       : CALLABLE_RECALL_COORDINATE_FIELDS;
     next.description = profile === "plain_query"
-      ? 'Start with soul.recall {"query": "..."}. Parameters: query (string), max_results (int, default 10), since/until (ISO UTC), response_view ("compact"|"full"). Returns ranked results and optional member_index with delivery_id and R-labels.'
-      : 'Start with soul.recall {"query": "..."}. Optional query_coordinates: {"question_time":{"intervals":[{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]},"evidence_conditions":[{"statement":"...","speaker":"user"|"assistant","anchors":["..."]}],"evidence_relation":"derived"}. Parameters: query, max_results (default 10), since/until (ISO UTC), response_view ("compact"|"full").';
-    retainSchemaProperties(next, keepFields, {
-      since: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
-      until: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
-      ...(profile === "plain_query" ? {} : {
-        query_coordinates: {
-          type: "object",
-          properties: {
-            question_time: {
-              type: "object",
-              properties: {
-                intervals: {
-                  type: "array",
-                  items: { type: "object", properties: { start: { type: "string" }, end: { type: "string" } } }
-                }
-              }
-            },
-            evidence_conditions: {
-              type: "array",
-              items: {
-                type: "object",
-                properties: {
-                  statement: { type: "string" },
-                  speaker: { enum: ["user", "assistant"], type: "string" },
-                  anchors: { type: "array", items: { type: "string" } }
-                }
-              }
-            },
-            evidence_relation: { enum: ["derived"], type: "string" }
-          }
-        }
-      })
-    });
+      ? 'Start with soul.recall {"query": "..."}. Parameters: query (string), max_results (int, default 10), since/until (ISO UTC), response_view ("compact"|"full"), continuation (from prior page for next page). Returns ranked results and optional member_index with delivery_id and R-labels.'
+      : 'Start with soul.recall {"query": "..."}. Optional query_coordinates: {"question_time":{"intervals":[{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]},"evidence_conditions":[{"statement":"...","speaker":"user"|"assistant","anchors":["..."]}],"evidence_relation":"derived"}. Parameters: query, max_results (default 10), since/until (ISO UTC), response_view ("compact"|"full"), continuation (from prior page for next page).';
+    retainSchemaProperties(next, keepFields);
     return next;
   }
   if (tool.name === "soul.open_pointer") {
     next.description =
       'Open a recalled passage or member_index entry via {"delivery_id": "...", "label": "R01"} (or "R17" from member_index), or source_target / object_id. When span.content_complete is false, pass start_offset: span.content_end. Use adjacent_turns: 1 | 2 for nearby turns. Read-only.';
-    retainSchemaProperties(next, CALLABLE_OPEN_POINTER_FIELDS, {
-      source_target: {
-        type: "object",
-        properties: {
-          root_kind: { enum: ["source_record", "evidence_capsule"], type: "string" },
-          root_id: { type: "string" },
-          source_version: { type: "string" },
-          content_digest: { type: "string" },
-          evidence_object_id: { type: "string", nullable: true }
-        }
-      }
-    });
+    retainSchemaProperties(next, CALLABLE_OPEN_POINTER_FIELDS);
     return next;
   }
   return next;
@@ -192,8 +150,7 @@ function projectCallableReadOnlyTool(
 
 function retainSchemaProperties(
   tool: Record<string, unknown>,
-  allowedFields: readonly string[],
-  compactOverrides: Readonly<Record<string, unknown>>
+  allowedFields: readonly string[]
 ): void {
   const schema = isPlainObject(tool.inputSchema)
     ? tool.inputSchema
@@ -206,8 +163,6 @@ function retainSchemaProperties(
     for (const key of Object.keys(schema.properties)) {
       if (!allowed.has(key)) {
         delete schema.properties[key];
-      } else if (Object.hasOwn(compactOverrides, key)) {
-        schema.properties[key] = compactOverrides[key];
       }
     }
   }

@@ -188,7 +188,10 @@ function requestedSourceRootId(
   if ("target" in payload) {
     return payload.target.kind === "source_evidence" ? payload.target.root_id : undefined;
   }
-  return payload.source_target.root_id;
+  if ("source_target" in payload) {
+    return payload.source_target.root_id;
+  }
+  return undefined;
 }
 
 function same(actual: unknown, expected: unknown, message: string): void { if (canonicalJson(actual) !== canonicalJson(expected)) conflict(message); }

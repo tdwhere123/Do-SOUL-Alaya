@@ -463,11 +463,21 @@ function payloadContinuationRef(
       byte_budget: payload.byte_budget ?? "unavailable"
     };
   }
+  if ("source_target" in payload) {
+    return {
+      target_kind: "source_evidence",
+      root_id: payload.source_target.root_id,
+      source_version: payload.source_target.source_version,
+      content_digest: payload.source_target.content_digest,
+      start_offset: payload.start_offset ?? "unavailable",
+      byte_budget: payload.byte_budget ?? "unavailable"
+    };
+  }
   return {
     target_kind: "source_evidence",
-    root_id: payload.source_target.root_id,
-    source_version: payload.source_target.source_version,
-    content_digest: payload.source_target.content_digest,
+    root_id: "unavailable",
+    source_version: "unavailable",
+    content_digest: "unavailable",
     start_offset: payload.start_offset ?? "unavailable",
     byte_budget: payload.byte_budget ?? "unavailable"
   };

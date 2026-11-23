@@ -39,9 +39,15 @@ import {
   selectRecallMcpHonestyDiagnostics,
   type RecallMcpHonestyDiagnostics
 } from "./recall-result.js";
-import { buildRecallPolicy, dedupeDeliveredObjectIdentities, uniqueObjectIds } from "./recall-usage-recall-support.js";
+import {
+  buildRecallPolicy,
+  buildSourceTargetPayloadContinuation,
+  dedupeDeliveredObjectIdentities,
+  uniqueObjectIds
+} from "./recall-usage-recall-support.js";
 import { runProductionBoundRecall } from "./recall-bound-service.js";
 import type { RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
+import { ToolNotFoundError } from "../tool/mcp-tool-error.js";
 import {
   emitContextUsageReportedTelemetry,
   emitRecallDeliveredTelemetry
@@ -191,11 +197,16 @@ async function executeRecall(
   context: RecallUsageToolCallContext
 ): Promise<SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse> {
   const recallStartedAt = Date.now();
-  const taskSurface = buildTaskSurface(request, params.generateId);
-  const policyOverride = buildRecallPolicy(request, taskSurface.runtime_id, params.generateId());
+  const resolvedRequest = resolveRecallPayloadContinuation(
+    request,
+    context.workspaceId,
+    params.deliveryLabelStore
+  );
+  const taskSurface = buildTaskSurface(resolvedRequest, params.generateId);
+  const policyOverride = buildRecallPolicy(resolvedRequest, taskSurface.runtime_id, params.generateId());
   const recallResult = await runProductionBoundRecall({
     deps: params.deps,
-    request,
+    request: resolvedRequest,
     context,
     taskSurface,
     policyOverride,
@@ -242,6 +253,29 @@ async function executeRecall(
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
     throw error;
   }
+}
+
+function resolveRecallPayloadContinuation(
+  request: SoulMemorySearchRequest,
+  workspaceId: string,
+  deliveryLabelStore?: RecallDeliveryLabelStore
+): SoulMemorySearchRequest {
+  const cont = request.payload_continuation;
+  if (cont === undefined || !("delivery_id" in cont)) return request;
+  const resolved =
+    deliveryLabelStore?.resolve(workspaceId, cont.delivery_id, cont.label) ??
+    ({ status: "delivery_not_found" } as const);
+  if (resolved.status === "delivery_not_found") {
+    throw new ToolNotFoundError(`Recall delivery not found or expired: ${cont.delivery_id}`);
+  }
+  if (resolved.status === "label_not_found") {
+    throw new ToolNotFoundError(`Recall label not found in delivery ${cont.delivery_id}: ${cont.label}`);
+  }
+  const { delivery_id: _deliveryId, label: _label, ...rest } = cont;
+  return {
+    ...request,
+    payload_continuation: buildSourceTargetPayloadContinuation(rest, resolved.sourceTarget, workspaceId)
+  };
 }
 
 function recordDeliveryPinCost(result: RecallServiceResult): void {
