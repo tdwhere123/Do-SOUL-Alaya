@@ -7,9 +7,12 @@ import {
   type Continuation,
   type BoundedActiveConstraintsResult,
   type InformationIndex,
+  type PassageContinuity,
+  type PassageDirectoryAttribution,
   type QueryInterpretation,
   type RecallMemberIndexLine
 } from "@do-soul/alaya-protocol";
+import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import {
   compileConditionalFieldQuery,
   continuationViewMismatch,
@@ -40,6 +43,7 @@ import {
   assertMembershipContinuation
 } from "./index-continuation.js";
 import {
+  captureIndexPassageEnrichment,
   captureIndexPreviews,
   captureIndexSourceMetadata,
   issueRetainedIndex,
@@ -95,6 +99,9 @@ export type ConditionalFieldRecallResult = RecallResult & Readonly<{
   readonly garden_enqueue: 0;
   readonly issued_delivery_id?: string;
   readonly member_index?: readonly RecallMemberIndexLine[];
+  readonly passage_enrichment?: Readonly<Record<string, PassageItemEnrichment>>;
+  readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
+  readonly directory_attribution_by_label?: Readonly<Record<string, PassageDirectoryAttribution>>;
   readonly acknowledge_delivery?: (index: InformationIndex, previews: ReadonlyMap<string, string>) => Promise<void>;
   readonly discard_delivery?: () => Promise<void>;
 }>;
@@ -107,6 +114,9 @@ export type ConditionalFieldRecallPortResult = Readonly<{
   readonly issued_delivery_id?: string;
   readonly preparation_id?: string;
   readonly member_index?: readonly RecallMemberIndexLine[];
+  readonly passage_enrichment?: Readonly<Record<string, PassageItemEnrichment>>;
+  readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
+  readonly directory_attribution_by_label?: Readonly<Record<string, PassageDirectoryAttribution>>;
 }>;
 
 export type ConditionalFieldRecallPort = Readonly<{
@@ -161,6 +171,9 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
   let acknowledge: ConditionalFieldRecallResult["acknowledge_delivery"];
   let discard: ConditionalFieldRecallResult["discard_delivery"];
   let memberIndex: ConditionalFieldRecallResult["member_index"];
+  let passageEnrichment: ConditionalFieldRecallResult["passage_enrichment"];
+  let continuityByLabel: ConditionalFieldRecallResult["continuity_by_label"];
+  let directoryAttributionByLabel: ConditionalFieldRecallResult["directory_attribution_by_label"];
   try {
     const index = await withRecallReadSnapshot(context.readSnapshot, async () => {
       const port = fieldDeps(context).conditionalFieldPort;
@@ -187,6 +200,9 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         previews = recalled.previews;
         sourceMetadata = recalled.source_metadata;
         memberIndex = response.member_index;
+        passageEnrichment = response.passage_enrichment;
+        continuityByLabel = response.continuity_by_label;
+        directoryAttributionByLabel = response.directory_attribution_by_label;
         executionReceipt = recalled.execution_receipt;
         return recalled.index;
       }
@@ -197,12 +213,14 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       preparedId = executed.delivery_id;
       previews = captureIndexPreviews(recalled, request.readers, request.workspace_id);
       sourceMetadata = captureIndexSourceMetadata(recalled);
+      passageEnrichment = captureIndexPassageEnrichment(recalled);
       return recalled;
     }, params.continuation?.continuation_id);
     const encoded = encodeRecallResult(index, previews, governance, sourceMetadata);
     acknowledge ??= async (issued, captured) => {
       params.abortSignal?.throwIfAborted();
-      issueDeferred?.({ index: issued, previews: captured, metadata: sourceMetadata });
+      issueDeferred?.({ index: issued, previews: captured, metadata: sourceMetadata,
+        ...(passageEnrichment === undefined ? {} : { passageEnrichment }) });
     };
     if (!params.defer_delivery) await acknowledge(encoded.index, previews);
     const issuedDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
@@ -213,7 +231,10 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       execution_receipt: executionReceipt,
       ...(params.defer_delivery ? { acknowledge_delivery: acknowledge, discard_delivery: discard ?? (async () => {}) } : {}),
       ...(issuedDeliveryId === undefined ? {} : { issued_delivery_id: issuedDeliveryId }),
-      ...(memberIndex === undefined ? {} : { member_index: memberIndex })
+      ...(memberIndex === undefined ? {} : { member_index: memberIndex }),
+      ...(passageEnrichment === undefined ? {} : { passage_enrichment: passageEnrichment }),
+      ...(continuityByLabel === undefined ? {} : { continuity_by_label: continuityByLabel }),
+      ...(directoryAttributionByLabel === undefined ? {} : { directory_attribution_by_label: directoryAttributionByLabel })
     };
   } catch (error) {
     try { await discard?.(); } catch { /* Preserve the original delivery failure. */ }
@@ -487,7 +508,7 @@ function projectMeasuredField(state: FieldEngineState, input: ConditionalFieldRe
 
 export { encodeRecallResult } from "./recall-result-encoding.js";
 
-export { captureIndexPreviews, captureIndexSourceMetadata };
+export { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata };
 
 function portIndexAndPreviews(
   recalled: ConditionalFieldRecallPortResult
@@ -597,7 +618,8 @@ function buildRecallRequest(
       : { supports_source_evidence: extra.supports_source_evidence }),
     ...(extra.supports_product_updates === undefined
       ? {}
-      : { supports_product_updates: extra.supports_product_updates })
+      : { supports_product_updates: extra.supports_product_updates }),
+    ...(extra.response_view === undefined ? {} : { response_view: extra.response_view })
   };
 }
 

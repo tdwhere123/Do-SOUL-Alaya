@@ -19,6 +19,7 @@ import { deliveredPayloadEntry, recallDeliveryIdentity, issuedContinuationForSta
   observationSettled, facetIndexStillOpen, quoteIndexDeliveryRetention, type ProjectionProgress } from "./index-continuation.js";
 import { attachIndexSurfaces, commitPreparedIndex, prepareIndexCommit, prepareFittedProgressCommit, replayIssuedSurfaces,
   stageIssuedDelivery } from "./recall-index-commit.js";
+import { enrichSettledPassagePage, type PassageEnrichmentCapture } from "./passage-match-enrichment.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
 import { rolesFrom } from "./semantic-attribution.js";
@@ -101,7 +102,7 @@ export function projectFromField(
       throw pageResourceRefusal({ message: "Recall replay cannot fit its unchanged public envelope",
         fit: fitted.observation });
     }
-    attachIndexSurfaces(replayed, fitted.previews, fitted.metadata);
+    attachIndexSurfaces(replayed, fitted.previews, fitted.metadata, surface?.passageEnrichment);
     retain?.({ ...retained, remaining_memory_bytes: meter.bytes, ...remainingWorkFields(retained, meter.work) });
     return replayed;
   }
@@ -369,11 +370,16 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     } finally {
       context.cost.add("index", { budget_work: meter.spentWork, charged_retained_bytes: meter.spentBytes });
     }
-    try { current.input.observe_page_attempt?.(() => captureRecallPageAttempt({ index: indexForFit,
-      previews: candidate.payload.previews, metadata: candidate.payload.sourceMetadata, request: current.input,
-      request_digest: context.requestDigest, allowance, fit: fitted,
-      ...(firstMessageOnly ? { first_recorded_message_only: true } : {}) })); }
-    catch { /* Diagnostic consumers cannot change fitting or issuance. */ }
+    const isPassage = current.input.response_view === "passage";
+    const emitPageAttempt = (fitForAttempt: RecallPageFit, enrichment?: PassageEnrichmentCapture) => {
+      try { current.input.observe_page_attempt?.(() => captureRecallPageAttempt({ index: indexForFit,
+        previews: candidate.payload.previews, metadata: candidate.payload.sourceMetadata, request: current.input,
+        request_digest: context.requestDigest, allowance, fit: fitForAttempt,
+        ...(firstMessageOnly ? { first_recorded_message_only: true } : {}),
+        ...(enrichment === undefined ? {} : { passage_enrichment: enrichment }) })); }
+      catch { /* Diagnostic consumers cannot change fitting or issuance. */ }
+    };
+    if (!isPassage) emitPageAttempt(fitted);
     candidate.payload.remainingMemoryBytes = meter.bytes + prepared.retention_bytes;
     candidate.payload.sourceMetadata = { ...fitted.metadata };
     let remaining = meter.work;
@@ -384,17 +390,28 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     // A refused fit is never a committed delivery, including an empty membership.
     // Resource interruption is separate from a measured oversized envelope.
     if (fitted.interruption !== undefined) {
+      if (isPassage) emitPageAttempt(fitted);
       return commitInterruptedMembership(current, candidate, remaining, fitted.interruption, fitted.observation);
     }
     // Dropping every member of a nonempty page is a resource refusal, not a
     // valid-empty delivery: the field still holds undelivered membership.
     if (fitted.fits && !(droppedNonEmpty && indexForFit.entries.length === 0)) {
+      const enriched = isPassage
+        ? enrichSettledPassagePage({ fitted, request: current.input, requestDigest: context.requestDigest,
+          retentionBytes: prepared.retention_bytes, remainingWork: remaining,
+          remainingMemoryBytes: candidate.payload.remainingMemoryBytes,
+          onWork: work => context.cost.add("payload", work) })
+        : undefined;
+      if (enriched !== undefined) remaining = enriched.remainingWork;
+      if (isPassage) emitPageAttempt(fitted, enriched?.capture);
       const committed = commitPreparedIndex({ prepared: { ...prepared, retained: {
         ...prepared.retained, ...remainingWorkFields(prepared.retained, remaining) } },
-        index: fitted.index, previews: fitted.previews, payload: candidate.payload, cost: context.cost });
+        index: fitted.index, previews: fitted.previews, payload: candidate.payload, cost: context.cost,
+        ...(enriched === undefined ? {} : { passageEnrichment: enriched.enrichmentByEntryKey }) });
       context.retain?.(committed.retained);
       return committed.index;
     }
+    if (isPassage) emitPageAttempt(fitted);
     if (packing.packed) {
       packing.restoreFragments();
       if (packing.anyMessageCapped) capRetryMessages = true;

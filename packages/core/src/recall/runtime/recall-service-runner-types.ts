@@ -72,6 +72,7 @@ export type ConditionalFieldRecallRequest = Readonly<{
   readonly supported_result_kinds?: readonly RecallTargetKind[];
   readonly supports_source_evidence?: boolean;
   readonly supports_product_updates?: boolean;
+  readonly response_view?: "full" | "compact" | "passage";
 }>;
 
 export interface RecallExecutionParams {
@@ -107,6 +108,7 @@ export interface RecallExecutionParams {
   readonly supported_result_kinds?: readonly RecallTargetKind[];
   readonly supports_source_evidence?: boolean;
   readonly supports_product_updates?: boolean;
+  readonly response_view?: "full" | "compact" | "passage";
 }
 
 export interface RecallExecutionContext {

@@ -1,0 +1,185 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { WorkspaceKind, WorkspaceState } from "@do-soul/alaya-protocol";
+import { initDatabase, type StorageDatabase } from "../../../../../sqlite/db.js";
+import { SqliteRelationRecallReader } from "../../../../../repos/path/reads/relation-assertion/bounded-reader.js";
+import { SqliteWorkspaceRepo } from "../../../../../repos/runtime/workspace-repo.js";
+
+const databases = new Set<StorageDatabase>();
+const WS = "workspace-batch";
+const T1 = "2026-01-01T00:00:00.000Z";
+const T2 = "2026-02-01T00:00:00.000Z";
+const T3 = "2026-03-01T00:00:00.000Z";
+
+afterEach(() => {
+  for (const database of databases) database.close();
+  databases.clear();
+});
+
+function openDatabase(): StorageDatabase {
+  const database = initDatabase({ filename: ":memory:" });
+  databases.add(database);
+  new SqliteWorkspaceRepo(database).create({
+    workspace_id: WS,
+    name: "batch workspace",
+    root_path: "/tmp/ws-batch",
+    workspace_kind: WorkspaceKind.LOCAL_REPO,
+    default_engine_binding: null,
+    workspace_state: WorkspaceState.ACTIVE
+  });
+  return database;
+}
+
+function insertDirectAssertion(
+  db: StorageDatabase,
+  input: Readonly<{
+    readonly assertionId: string;
+    readonly sourceId: string;
+    readonly targetId: string;
+    readonly kind: string;
+    readonly admittedAt?: string;
+    readonly receipt?: unknown;
+  }>
+): void {
+  const at = input.admittedAt ?? T1;
+  db.connection.prepare(`
+    INSERT INTO relation_assertions (
+      assertion_id, workspace_id, admission_event_id, identity_key,
+      anchors_json, relation_kind, validity_json, formation_receipt_json, admitted_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    input.assertionId,
+    WS,
+    `evt-${input.assertionId}`,
+    `key-${input.assertionId}`,
+    JSON.stringify({
+      source_anchor: { kind: "object", object_id: input.sourceId },
+      target_anchor: { kind: "object", object_id: input.targetId }
+    }),
+    input.kind,
+    JSON.stringify({ kind: "open", valid_from: at }),
+    input.receipt === undefined ? null : JSON.stringify(input.receipt),
+    at
+  );
+  db.connection.prepare(`
+    INSERT INTO relation_assertion_evidence (
+      assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at
+    ) VALUES (?, ?, 'soul.signal.emitted', ?, ?)
+  `).run(input.assertionId, `ev-${input.assertionId}`, `evt-src-${input.assertionId}`, at);
+}
+
+describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
+  it("matches per-subject read() across direct edges, bridged statement edges, asOf clock, resolutions, and erase barriers", () => {
+    const db = openDatabase();
+    insertDirectAssertion(db, {
+      assertionId: "a-01",
+      sourceId: "rec-01",
+      targetId: "rec-02",
+      kind: "next_round_in_session",
+      admittedAt: T1,
+      receipt: { operator_id: "session_structural_relation_v1", parameters: { container_key: "c1", prev_round: 0, next_round: 1 } }
+    });
+    insertDirectAssertion(db, {
+      assertionId: "a-02",
+      sourceId: "rec-02",
+      targetId: "rec-01",
+      kind: "prev_round_in_session",
+      admittedAt: T1
+    });
+    insertDirectAssertion(db, {
+      assertionId: "a-03",
+      sourceId: "rec-02",
+      targetId: "rec-03",
+      kind: "next_round_in_session",
+      admittedAt: T3
+    });
+    insertDirectAssertion(db, {
+      assertionId: "a-erased",
+      sourceId: "rec-01",
+      targetId: "rec-erased",
+      kind: "next_round_in_session",
+      admittedAt: T1
+    });
+    db.connection.prepare(`
+      INSERT INTO projection_erase_barriers (barrier_id, workspace_id, receipt_identity, subject_kind, subject_id, erased_at)
+      VALUES ('b-1', ?, 'receipt-erase-1', 'source_record', 'rec-erased', ?)
+    `).run(WS, T1);
+
+    // Resolution history for a-02 at T2
+    db.connection.prepare(`
+      INSERT INTO event_log (event_id, event_type, entity_type, entity_id, workspace_id, run_id, caused_by, payload_json, created_at, revision)
+      VALUES ('res-1', 'relation.assertion_resolved', 'relation_assertion', 'a-02', ?, NULL, 'test', ?, ?, 1)
+    `).run(WS, JSON.stringify({ assertion_id: "a-02", resolution_kind: "retracted", resolved_at: T2 }), T2);
+
+    // Bridged statement edge on rec-04 -> mem-src -> mem-tgt -> rec-05
+    db.connection.prepare(`
+      INSERT INTO source_records (record_id, workspace_id, source_id, source_version, content_digest, evidence_object_id, recorded_at, event_time, scope_class, operator_id, source_body, retained_content_bytes)
+      VALUES ('rec-04', ?, 'src-4', 'v1', ?, NULL, ?, ?, 'project', 'op-test', 'body 4', 6),
+             ('rec-05', ?, 'src-5', 'v1', ?, NULL, ?, ?, 'project', 'op-test', 'body 5', 6)
+    `).run(WS, `sha256:${"4".repeat(64)}`, T1, T1, WS, `sha256:${"5".repeat(64)}`, T1, T1);
+    db.connection.prepare(`
+      INSERT INTO evidence_capsules (object_id, lifecycle_state, created_at, updated_at, created_by, evidence_kind, semantic_anchor, event_anchor, gist, run_id, workspace_id)
+      VALUES ('art-4', 'active', ?, ?, 'test', 'explicit', 'statement', '{}', 'g4', 'run-test', ?),
+             ('art-5', 'active', ?, ?, 'test', 'explicit', 'statement', '{}', 'g5', 'run-test', ?)
+    `).run(T1, T1, WS, T1, T1, WS);
+    db.connection.prepare(`
+      INSERT INTO memory_entries (object_id, lifecycle_state, created_at, updated_at, created_by, dimension, source_kind, formation_kind, scope_class, content, evidence_refs, run_id, workspace_id)
+      VALUES ('mem-4', 'active', ?, ?, 'test', 'observation', 'compiler', 'extracted', 'project', 'm4', '["art-4"]', 'run-test', ?),
+             ('mem-5', 'active', ?, ?, 'test', 'observation', 'compiler', 'extracted', 'project', 'm5', '["art-5"]', 'run-test', ?)
+    `).run(T1, T1, WS, T1, T1, WS);
+    db.connection.prepare(`
+      INSERT INTO source_statement_artifacts (workspace_id, artifact_id, record_id, source_id, target_json, key_text)
+      VALUES (?, 'art-4', 'rec-04', 'src-4', '{}', 'k4'),
+             (?, 'art-5', 'rec-05', 'src-5', '{}', 'k5')
+    `).run(WS, WS);
+    db.connection.prepare(`
+      INSERT INTO source_statement_dependencies (workspace_id, artifact_id, record_id, source_id)
+      VALUES (?, 'art-4', 'rec-04', 'src-4'), (?, 'art-5', 'rec-05', 'src-5')
+    `).run(WS, WS);
+    db.connection.prepare(`
+      INSERT INTO source_statement_memory_bindings (workspace_id, memory_id, artifact_id)
+      VALUES (?, 'mem-4', 'art-4'), (?, 'mem-5', 'art-5')
+    `).run(WS, WS);
+    insertDirectAssertion(db, {
+      assertionId: "a-bridged",
+      sourceId: "mem-4",
+      targetId: "mem-5",
+      kind: "next_round_in_session",
+      admittedAt: T1
+    });
+
+    const reader = new SqliteRelationRecallReader(db);
+    reader.prepareIndex();
+
+    const subjects = ["rec-01", "rec-02", "rec-04", "rec-01", "rec-missing"];
+    const predicates = ["prev_round_in_session", "next_round_in_session"] as const;
+
+    for (const asOf of [undefined, T1, T2, T3]) {
+      const batch = reader.readBatchBySubjects(WS, subjects, predicates, 8, asOf);
+      expect([...batch.keys()]).toEqual(["rec-01", "rec-02", "rec-04", "rec-missing"]);
+      for (const subject of ["rec-01", "rec-02", "rec-04", "rec-missing"]) {
+        for (const predicate of predicates) {
+          const single = reader.read(WS, subject, predicate, 8, 8, null, asOf);
+          const batched = batch.get(subject)?.get(predicate);
+          expect(batched).toEqual(single);
+        }
+      }
+    }
+  });
+
+  it("enforces subject, predicate, and limitPerPair bounds and handles empty/zero inputs", () => {
+    const db = openDatabase();
+    const reader = new SqliteRelationRecallReader(db);
+    expect(reader.readBatchBySubjects(WS, [], ["next_round_in_session"], 8).size).toBe(0);
+    expect(reader.readBatchBySubjects(WS, ["rec-01"], [], 8).size).toBe(0);
+    const zeroLimit = reader.readBatchBySubjects(WS, ["rec-01"], ["next_round_in_session"], 0);
+    expect(zeroLimit.get("rec-01")?.get("next_round_in_session")).toMatchObject({
+      observations: [],
+      truncated: true,
+      rowsRead: 0
+    });
+    expect(() => reader.readBatchBySubjects(WS, Array.from({ length: 65 }, (_, i) => `r-${i}`), ["next_round_in_session"], 8)).toThrow();
+    expect(() => reader.readBatchBySubjects(WS, ["rec-01"], Array.from({ length: 9 }, (_, i) => `p-${i}`), 8)).toThrow();
+    expect(() => reader.readBatchBySubjects(WS, ["rec-01"], ["next_round_in_session"], 65)).toThrow();
+    expect(() => reader.readBatchBySubjects(WS, ["rec-01"], ["next_round_in_session"], -1)).toThrow();
+  });
+});

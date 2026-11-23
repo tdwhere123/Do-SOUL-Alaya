@@ -1,7 +1,7 @@
 import { fieldContractSha256, statementKeyCosine } from "@do-soul/alaya-core";
 import {
   SourceSemanticResourceExhausted, SourceSemanticResourceLedger,
-  type RecallMemberIndexLine, type SourceIndexTarget, type SourceSemanticResourceBudget
+  type PassageDirectoryAttribution, type RecallMemberIndexLine, type SourceIndexTarget, type SourceSemanticResourceBudget
 } from "@do-soul/alaya-protocol";
 import { SqliteFieldSourceRecordRepo, type SqliteSourceIndexRepository, type StorageDatabase } from "@do-soul/alaya-storage";
 import { collectSoftStructuralNeighbors, type StructuralMemberScope } from "./member-index-neighbors.js";
@@ -56,37 +56,95 @@ function memberSourceTarget(source: SourceIndexTarget): RecallMemberIndexLine["s
   };
 }
 
+type RenderedMemberLineResult = Readonly<{
+  readonly line: RecallMemberIndexLine;
+  readonly attribution: PassageDirectoryAttribution;
+}>;
+
 /** Prefer condition-scored statements, then the first message or a guarded source prefix. */
-function renderLine(listing: Listing, inputs: MemberIndexInputs, source: SourceIndexTarget, label: string,
-  inPool: boolean, ledger: SourceSemanticResourceLedger): RecallMemberIndexLine | null {
+function renderLineWithAttribution(listing: Listing, inputs: MemberIndexInputs, source: SourceIndexTarget, label: string,
+  inPool: boolean, ledger: SourceSemanticResourceLedger): RenderedMemberLineResult | null {
   if (source.target.kind !== "source_evidence") return null;
   if (listing.status === "ready") {
     const rows = listing.statements.map(statement => ({ statement, score: score(statement, inputs.conditions) }));
     rows.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity)
       || (a.statement.message_id < b.statement.message_id ? -1 : a.statement.message_id > b.statement.message_id ? 1 : 0));
     const parts: string[] = [], shown = new Set<string>();
+    let topStatement: Statement | undefined;
     for (const { statement } of rows) {
       const text = (statement.role === "assistant" ? "assistant said " : "") + statement.text.trim();
       if (text.length === 0 || shown.has(text)) continue;
       shown.add(text); parts.push(text);
+      topStatement ??= statement;
     }
     const statements = parts.length > 0;
     const text = statements ? parts.join("; ") : listing.first_message?.trim();
     if (text) {
-      return { label, root_id: source.target.root_id, date: listing.event_time === null ? null : listing.event_time.slice(0, 10),
-        line: clipUtf8(text, MEMBER_INDEX_LINE_BYTES), producer: statements ? "source-statements-v1" : "first-message",
-        in_pool: inPool, source_target: memberSourceTarget(source) };
+      const stmtAttr = topStatement !== undefined && topStatement.opening_quote.length > 0
+        ? {
+            status: "quoted" as const,
+            ...(topStatement.role === null ? {} : { recorded_role: topStatement.role }),
+            opening_quote: topStatement.opening_quote,
+            start_byte: topStatement.start_byte,
+            end_byte: topStatement.end_byte
+          }
+        : undefined;
+      const firstAttr = "first_message_attribution" in listing && listing.first_message_attribution !== undefined
+        ? {
+            status: "quoted" as const,
+            ...(listing.first_message_attribution.recorded_role == null
+              ? {}
+              : { recorded_role: listing.first_message_attribution.recorded_role }),
+            opening_quote: listing.first_message_attribution.opening_quote,
+            start_byte: listing.first_message_attribution.start_byte,
+            end_byte: listing.first_message_attribution.end_byte
+          }
+        : undefined;
+      return {
+        line: {
+          label,
+          root_id: source.target.root_id,
+          date: listing.event_time === null ? null : listing.event_time.slice(0, 10),
+          line: clipUtf8(text, MEMBER_INDEX_LINE_BYTES),
+          producer: statements ? "source-statements-v1" : "first-message",
+          in_pool: inPool,
+          source_target: memberSourceTarget(source)
+        },
+        attribution: (statements ? stmtAttr ?? firstAttr : firstAttr) ?? { status: "unavailable" }
+      };
     }
   }
   const fallback = retainedSourceText(inputs.database, source, ledger);
   if (fallback.length === 0) return null;
-  return { label, root_id: source.target.root_id, date: null, line: clipUtf8(fallback, MEMBER_INDEX_LINE_BYTES),
-    producer: "first-message", in_pool: inPool, source_target: memberSourceTarget(source) };
+  return {
+    line: {
+      label,
+      root_id: source.target.root_id,
+      date: null,
+      line: clipUtf8(fallback, MEMBER_INDEX_LINE_BYTES),
+      producer: "first-message",
+      in_pool: inPool,
+      source_target: memberSourceTarget(source)
+    },
+    attribution: { status: "unavailable" }
+  };
 }
 
 /** Members after the delivered page: remaining pool, then Soft 1-hop neighbors, then overflow. */
 export function renderMemberIndex(repository: Pick<SqliteSourceIndexRepository, "readMemberListing">, inputs: MemberIndexInputs,
   delivered: ReadonlySet<string>, shown: number): readonly RecallMemberIndexLine[] {
+  return renderMemberIndexWithAttribution(repository, inputs, delivered, shown).lines;
+}
+
+export function renderMemberIndexWithAttribution(
+  repository: Pick<SqliteSourceIndexRepository, "readMemberListing">,
+  inputs: MemberIndexInputs,
+  delivered: ReadonlySet<string>,
+  shown: number
+): Readonly<{
+  readonly lines: readonly RecallMemberIndexLine[];
+  readonly attributionByLabel: Readonly<Record<string, PassageDirectoryAttribution>>;
+}> {
   const ledger = new SourceSemanticResourceLedger(MEMBER_INDEX_BUDGET);
   const rootOf = (source: SourceIndexTarget) => source.target.kind === "source_evidence" ? source.target.root_id : null;
   const members: { source: SourceIndexTarget; pool: boolean }[] = [], seen = new Set(delivered);
@@ -101,6 +159,7 @@ export function renderMemberIndex(repository: Pick<SqliteSourceIndexRepository, 
   }
   const listingVectors = inputs.conditions.length > 0 ? inputs.vectors : null;
   const lines: RecallMemberIndexLine[] = [];
+  const attributionByLabel: Record<string, PassageDirectoryAttribution> = {};
   for (const member of members) {
     if (shown + lines.length >= MEMBER_INDEX_ROOTS) break;
     const listing = repository.readMemberListing(member.source, listingVectors,
@@ -109,15 +168,18 @@ export function renderMemberIndex(repository: Pick<SqliteSourceIndexRepository, 
       ledger.charge(listing.resources.work, listing.resources.memory_bytes, "member index listing");
       if (listing.status === "resource_limited") break;
       const label = `R${String(shown + lines.length + 1).padStart(2, "0")}`;
-      const line = renderLine(listing, inputs, member.source, label, member.pool, ledger);
-      if (line !== null) lines.push(line);
+      const rendered = renderLineWithAttribution(listing, inputs, member.source, label, member.pool, ledger);
+      if (rendered !== null) {
+        lines.push(rendered.line);
+        attributionByLabel[label] = rendered.attribution;
+      }
     }
     catch (error) {
       if (error instanceof SourceSemanticResourceExhausted) break;
       throw error;
     }
   }
-  return lines;
+  return { lines, attributionByLabel };
 }
 
 function retainedSourceText(database: StorageDatabase | undefined, source: SourceIndexTarget,
@@ -142,6 +204,17 @@ export function renderPageMemberIndex(
   database: StorageDatabase,
   input: StructuralMemberScope & Readonly<{ delivered: ReadonlySet<string>; shown: number; memberInputs: MemberIndexInputs }>
 ): readonly RecallMemberIndexLine[] {
+  return renderPageMemberIndexWithAttribution(repository, database, input).lines;
+}
+
+export function renderPageMemberIndexWithAttribution(
+  repository: Pick<SqliteSourceIndexRepository, "readMemberListing">,
+  database: StorageDatabase,
+  input: StructuralMemberScope & Readonly<{ delivered: ReadonlySet<string>; shown: number; memberInputs: MemberIndexInputs }>
+): Readonly<{
+  readonly lines: readonly RecallMemberIndexLine[];
+  readonly attributionByLabel: Readonly<Record<string, PassageDirectoryAttribution>>;
+}> {
   const poolRoots = input.memberInputs.pool.flatMap(source =>
     source.target.kind === "source_evidence" ? [source.target.root_id] : []);
   const exclude = new Set([...input.delivered, ...poolRoots]);
@@ -149,6 +222,6 @@ export function renderPageMemberIndex(
     database.connection.inTransaction ? fn() : database.connection.transaction(fn)();
   return inReadSnapshot(() => {
     const neighbors = collectSoftStructuralNeighbors(database, { ...input, anchors: [...exclude], exclude });
-    return renderMemberIndex(repository, { ...input.memberInputs, neighbors, database }, input.delivered, input.shown);
+    return renderMemberIndexWithAttribution(repository, { ...input.memberInputs, neighbors, database }, input.delivered, input.shown);
   });
 }

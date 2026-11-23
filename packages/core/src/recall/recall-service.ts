@@ -53,6 +53,7 @@ export type ConditionalFieldRecallParams = RecallExecutionParams & Readonly<{
   readonly supported_result_kinds?: readonly RecallTargetKind[];
   readonly supports_source_evidence?: boolean;
   readonly supports_product_updates?: boolean;
+  readonly response_view?: "full" | "compact" | "passage";
 }>;
 
 export type { NativeSourceNomination, ObserverReaders, StoredEmbeddingVector, StoredPairMeasurement } from "./conditional-field/observers/observe.js";
@@ -63,6 +64,7 @@ export {
   toSourceRootObserverRow
 } from "./conditional-field/observers/observe.js";
 export {
+  captureIndexPassageEnrichment,
   captureIndexPreviews,
   captureIndexSourceMetadata,
   encodeRecallResult,

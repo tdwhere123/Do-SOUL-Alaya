@@ -66,6 +66,7 @@ export type IssuedDelivery = Readonly<{
   readonly surfaces?: Readonly<{
     readonly previews: ReadonlyMap<string, string>;
     readonly metadata: Readonly<Record<string, RecallSourceMetadata>>;
+    readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>;
   }>;
 }>;
 

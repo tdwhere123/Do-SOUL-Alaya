@@ -179,6 +179,42 @@ GROUP BY a.assertion_id, e.evidence_id
 ORDER BY a.assertion_id, e.evidence_id
 LIMIT ?`;
 
+const HAS_BOUND_STATEMENTS_SQL = `SELECT 1 FROM source_statement_artifacts
+  WHERE workspace_id = ? AND lower(record_id) = ?
+  LIMIT 1`;
+
+const BATCH_MAX_SUBJECTS = 64;
+const BATCH_MAX_PREDICATES = 8;
+const BATCH_MAX_LIMIT_PER_PAIR = 64;
+
+const BATCH_ROW_COLUMNS = [
+  "assertion_id",
+  "workspace_id",
+  "relation_kind",
+  "source_id",
+  "target_id",
+  "result_id",
+  "formation_receipt_json",
+  "validity_json",
+  "evidence_id",
+  "source_event_id",
+  "source_event_type",
+  "source_occurred_at",
+  "resolved_at",
+  "resolution_kind"
+] as const;
+
+export type RelationReadResult = Readonly<{
+  nativeVisits: number;
+  nativeBytes: number;
+  rawRows: readonly Record<string, unknown>[];
+  observations: readonly RecallAssertionObservation[];
+  rowsRead: number;
+  bytesRead: number;
+  truncated: boolean;
+  committedThrough: string | null;
+}>;
+
 export class SqliteRelationRecallReader {
   public constructor(private readonly db: StorageDatabase) {}
 
@@ -202,9 +238,7 @@ export class SqliteRelationRecallReader {
     nativeLimit = limit,
     afterAssertionId: string | null = null,
     asOf?: string
-  ): Readonly<{
-    nativeVisits: number; nativeBytes: number; rawRows: readonly Record<string, unknown>[]; observations: readonly RecallAssertionObservation[]; rowsRead: number; bytesRead: number; truncated: boolean; committedThrough: string | null;
-  }> {
+  ): RelationReadResult {
     if (!Number.isSafeInteger(limit) || limit < 0 || limit > 512 || !Number.isSafeInteger(nativeLimit) || nativeLimit < 0 || nativeLimit > 512) throw new Error("invalid assertion row limit");
     const fetchLimit = Math.min(limit, nativeLimit);
     if (!fetchLimit) {
@@ -229,6 +263,85 @@ export class SqliteRelationRecallReader {
           this.readBridged(workspaceId, subject, predicate, cursor, fetchLimit, asOf),
           fetchLimit
         );
+    return this.buildReadResult(fetched, fetchLimit, afterAssertionId);
+  }
+
+  public readBatchBySubjects(
+    workspaceId: string,
+    subjects: readonly string[],
+    predicates: readonly string[],
+    limitPerPair: number,
+    asOf?: string
+  ): ReadonlyMap<string, ReadonlyMap<string, RelationReadResult>> {
+    if (subjects.length > BATCH_MAX_SUBJECTS) {
+      throw new StorageError("VALIDATION_FAILED", `batch relation read exceeds max ${BATCH_MAX_SUBJECTS} subjects`);
+    }
+    if (predicates.length > BATCH_MAX_PREDICATES) {
+      throw new StorageError("VALIDATION_FAILED", `batch relation read exceeds max ${BATCH_MAX_PREDICATES} predicates`);
+    }
+    if (!Number.isSafeInteger(limitPerPair) || limitPerPair < 0 || limitPerPair > BATCH_MAX_LIMIT_PER_PAIR) {
+      throw new StorageError("VALIDATION_FAILED", "invalid batch assertion row limit");
+    }
+    const dedupedSubjects: string[] = [];
+    const seenSubjects = new Set<string>();
+    for (const subject of subjects) {
+      const lower = subject.toLowerCase();
+      if (seenSubjects.has(lower)) continue;
+      seenSubjects.add(lower);
+      dedupedSubjects.push(subject);
+    }
+    const dedupedPredicates = [...new Set(predicates)];
+    const bySubject = new Map<string, Map<string, RelationReadResult>>();
+    if (dedupedSubjects.length === 0 || dedupedPredicates.length === 0) {
+      return bySubject;
+    }
+    if (limitPerPair === 0) {
+      const empty = Object.freeze({
+        nativeVisits: 0, nativeBytes: 0, rawRows: [], observations: [], rowsRead: 0, bytesRead: 0, truncated: true,
+        committedThrough: null
+      });
+      for (const subject of dedupedSubjects) {
+        const byPredicate = new Map<string, RelationReadResult>();
+        for (const predicate of dedupedPredicates) byPredicate.set(predicate, empty);
+        bySubject.set(subject, byPredicate);
+      }
+      return bySubject;
+    }
+    const batchSql = buildBatchRelationSql(asOf);
+    const params: Record<string, unknown> = {
+      workspaceId,
+      subjects: JSON.stringify(dedupedSubjects),
+      predicates: JSON.stringify(dedupedPredicates),
+      limitPerPair,
+      ...(asOf === undefined ? {} : { asOf })
+    };
+    const rows = cachedReadStatement(this.db, batchSql).all(params) as readonly {
+      readonly subject: string;
+      readonly predicate: string;
+      readonly direct: string;
+      readonly bridged: string;
+    }[];
+    for (const row of rows) {
+      const directRows = JSON.parse(row.direct) as readonly Record<string, unknown>[];
+      const bridgedRows = JSON.parse(row.bridged) as readonly Record<string, unknown>[];
+      const fetched = bridgedRows.length === 0
+        ? directRows
+        : mergeRelationPages(directRows, bridgedRows, limitPerPair);
+      let byPredicate = bySubject.get(row.subject);
+      if (byPredicate === undefined) {
+        byPredicate = new Map<string, RelationReadResult>();
+        bySubject.set(row.subject, byPredicate);
+      }
+      byPredicate.set(row.predicate, this.buildReadResult(fetched, limitPerPair, null));
+    }
+    return bySubject;
+  }
+
+  private buildReadResult(
+    fetched: readonly Record<string, unknown>[],
+    fetchLimit: number,
+    afterAssertionId: string | null
+  ): RelationReadResult {
     // A full page retains an open cursor; exhaustion needs its own bounded read.
     const truncated = fetched.length === fetchLimit;
     const pageRows = fetched;
@@ -278,9 +391,7 @@ export class SqliteRelationRecallReader {
   }
 
   private hasBoundStatements(workspaceId: string, subject: string): boolean {
-    return cachedReadStatement(this.db, `SELECT 1 FROM source_statement_artifacts
-      WHERE workspace_id = ? AND lower(record_id) = ?
-      LIMIT 1`).get(workspaceId, subject.toLowerCase()) !== undefined;
+    return cachedReadStatement(this.db, HAS_BOUND_STATEMENTS_SQL).get(workspaceId, subject.toLowerCase()) !== undefined;
   }
 
   private readBridged(
@@ -298,6 +409,39 @@ export class SqliteRelationRecallReader {
     const params = [subject, workspaceId, subject.toLowerCase(), predicate, ...cursor.params, fetchLimit];
     return cachedReadStatement(this.db, bridgedSql).all(...(asOf === undefined ? params : [{ asOf }, ...params])) as readonly Record<string, unknown>[];
   }
+}
+
+function buildBatchRelationSql(asOf: string | undefined): string {
+  const rowFields = BATCH_ROW_COLUMNS.map((col) => `'${col}', s.${col}`).join(", ");
+  const directBranch = applyAsOfSql(READ_SQL, asOf)
+    .replace("WHERE a.workspace_id = ?", "WHERE a.workspace_id = @workspaceId")
+    .replace("AND lower(json_extract(a.anchors_json, '$.source_anchor.object_id')) = ?", "AND lower(json_extract(a.anchors_json, '$.source_anchor.object_id')) = v.subject")
+    .replace("AND a.relation_kind = ?", "AND a.relation_kind = k.kind")
+    .replace("AND a.assertion_id >= ? AND (a.assertion_id > ? OR e.evidence_id > ?)", "AND a.assertion_id >= '' AND (a.assertion_id > '' OR e.evidence_id > '')")
+    .replace("LIMIT ?", "LIMIT @limitPerPair");
+  const hasBoundBranch = HAS_BOUND_STATEMENTS_SQL
+    .replace("WHERE workspace_id = ? AND lower(record_id) = ?", "WHERE workspace_id = @workspaceId AND lower(record_id) = v.subject");
+  const bridgedBranch = applyAsOfSql(BRIDGED_READ_SQL, asOf)
+    .replace("? AS source_id,", "v.raw_subject AS source_id,")
+    .replace("WHERE ssa.workspace_id = ?", "WHERE ssa.workspace_id = @workspaceId")
+    .replace("AND lower(ssa.record_id) = ?", "AND lower(ssa.record_id) = v.subject")
+    .replace("AND a.relation_kind = ?", "AND a.relation_kind = k.kind")
+    .replace("AND a.assertion_id >= ? AND (a.assertion_id > ? OR e.evidence_id > ?)", "AND a.assertion_id >= '' AND (a.assertion_id > '' OR e.evidence_id > '')")
+    .replace("LIMIT ?", "LIMIT @limitPerPair");
+  return `
+WITH v(raw_subject, subject) AS (
+  SELECT value, lower(value) FROM json_each(@subjects)
+), k(kind) AS (
+  SELECT value FROM json_each(@predicates)
+)
+SELECT v.raw_subject AS subject,
+       k.kind AS predicate,
+       (SELECT json_group_array(json_object(${rowFields})) FROM (${directBranch}) AS s) AS direct,
+       CASE WHEN EXISTS(${hasBoundBranch})
+         THEN (SELECT json_group_array(json_object(${rowFields})) FROM (${bridgedBranch}) AS s)
+         ELSE '[]'
+       END AS bridged
+FROM v CROSS JOIN k`;
 }
 
 function applyAsOfSql(sql: string, asOf: string | undefined): string {

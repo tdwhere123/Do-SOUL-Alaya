@@ -9,6 +9,7 @@ import {
   readSourceDependencyDelivery,
   assertRecallConsumerCompatibility,
   authorizedScopesFromAdmission,
+  captureIndexPassageEnrichment,
   captureIndexPreviews,
   captureIndexSourceMetadata,
   fieldContractSha256,
@@ -35,7 +36,8 @@ import { sourceRootReaders } from "./source-root-readers.js";
 import type { ConditionalFieldRecallWorkerPayload } from "./protocol.js";
 import type { RecallReadWorkerRuntime } from "./runtime.js";
 import { prepareWorkerDelivery } from "./prepared-delivery.js";
-import { MEMBER_INDEX_OVERFLOW, renderPageMemberIndex, type MemberIndexInputs } from "./member-index.js";
+import { MEMBER_INDEX_OVERFLOW, renderPageMemberIndexWithAttribution, type MemberIndexInputs } from "./member-index.js";
+import { resolveVisibleMemberContinuity } from "./member-index-continuity.js";
 import { sourceSemanticAcquisitionOutcome } from "./source-semantic-index-acquisition.js";
 import { taskInterpretationReader } from "./source-semantic-discovery.js";
 import type { SourceSemanticObserver } from "./source-semantic-observation.js";
@@ -163,24 +165,51 @@ export function runConditionalFieldWorkerRecall(
       : { supports_source_evidence: payload.supports_source_evidence }),
     ...(payload.supports_product_updates === undefined
       ? {}
-      : { supports_product_updates: payload.supports_product_updates })
+      : { supports_product_updates: payload.supports_product_updates }),
+    ...(payload.response_view === undefined ? {} : { response_view: payload.response_view })
   }, { issue: "defer", capture_budget_work: adapters.capture_budget_work,
     structural_discovery: adapters.structural_discovery }));
   const index = executed.index;
   const previews = captureIndexPreviews(executed.index, readers, workspaceId);
   const source_metadata = captureIndexSourceMetadata(executed.index);
+  const passage_enrichment = payload.response_view === "passage"
+    ? captureIndexPassageEnrichment(executed.index)
+    : undefined;
   observer?.event("field_page_metadata", "index", () => ({ entries: index.entries.map(entry => ({
     entry, metadata: source_metadata[indexEntryCacheKey(entry)] ?? null })) }));
   const issuedDeliveryId = executed.delivery_id ?? issuedDeliveryIdOf(executed.index);
   const preparationId = prepareWorkerDelivery(runtime, executed, source_metadata);
   const memberInputs = firstPage ? assembled?.memberInputs() : undefined;
-  const member_index = memberInputs === undefined ? undefined
-    : renderPageMemberIndex(new SqliteSourceIndexRepository(runtime.database, fieldContractSha256), runtime.database, {
-      workspaceId, asOf: payload.as_of, sourceId: payload.source_id,
-      authorizedScopes: authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes,
-      delivered: new Set(index.entries.flatMap(entry => entry.target.kind === "source_evidence" ? [entry.target.root_id] : [])),
-      shown: index.entries.length, memberInputs
-    });
+  const authorizedScopes = authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes;
+  const inReadSnapshot = <T>(fn: () => T): T =>
+    runtime.database.connection.inTransaction ? fn() : runtime.database.connection.transaction(fn)();
+  const { member_index, directory_attribution_by_label, continuity_by_label } = inReadSnapshot(() => {
+    const renderedMembers = memberInputs === undefined ? undefined
+      : renderPageMemberIndexWithAttribution(new SqliteSourceIndexRepository(runtime.database, fieldContractSha256), runtime.database, {
+        workspaceId, asOf: payload.as_of, sourceId: payload.source_id,
+        authorizedScopes,
+        delivered: new Set(index.entries.flatMap(entry => entry.target.kind === "source_evidence" ? [entry.target.root_id] : [])),
+        shown: index.entries.length, memberInputs
+      });
+    const lines = renderedMembers?.lines;
+    const isPassage = payload.response_view === "passage";
+    const visibleEntries = !isPassage ? [] : [
+      ...index.entries.flatMap((entry, offset) => entry.target.kind === "source_evidence"
+        ? [{ label: `R${String(offset + 1).padStart(2, "0")}`, rootId: entry.target.root_id }]
+        : []),
+      ...(lines ?? []).map((line) => ({ label: line.label, rootId: line.root_id }))
+    ];
+    const continuity = isPassage && visibleEntries.length > 0
+      ? resolveVisibleMemberContinuity(runtime.database, {
+        workspaceId, asOf: payload.as_of, authorizedScopes, visibleEntries
+      })
+      : undefined;
+    return {
+      member_index: lines,
+      directory_attribution_by_label: isPassage ? renderedMembers?.attributionByLabel : undefined,
+      continuity_by_label: continuity
+    };
+  });
   return {
     execution_receipt: executed.execution_receipt,
     index,
@@ -188,7 +217,11 @@ export function runConditionalFieldWorkerRecall(
     source_metadata,
     preparation_id: preparationId,
     ...(issuedDeliveryId === undefined ? {} : { issued_delivery_id: issuedDeliveryId }),
-    ...(member_index === undefined || member_index.length === 0 ? {} : { member_index })
+    ...(member_index === undefined || member_index.length === 0 ? {} : { member_index }),
+    ...(passage_enrichment === undefined || Object.keys(passage_enrichment).length === 0 ? {} : { passage_enrichment }),
+    ...(continuity_by_label === undefined || Object.keys(continuity_by_label).length === 0 ? {} : { continuity_by_label }),
+    ...(directory_attribution_by_label === undefined || Object.keys(directory_attribution_by_label).length === 0
+      ? {} : { directory_attribution_by_label })
   };
 }
 

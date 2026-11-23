@@ -19,6 +19,8 @@ import {
   projectPassageRecallResponse,
   type ContextDeliveryRecord,
   type MemoryEntry,
+  type PassageContinuity,
+  type PassageDirectoryAttribution,
   type RecallCandidate,
   type RecallPolicy,
   type SoulActiveConstraint,
@@ -90,6 +92,9 @@ export interface RecallUsageHandlerDependencies {
       readonly hostContext?: Readonly<SoulRecallHostContext>;
       readonly activeConstraintsCap?: number | null;
       readonly pageBudget?: number;
+      readonly supports_source_evidence?: boolean;
+      readonly supports_product_updates?: boolean;
+      readonly response_view?: "full" | "compact" | "passage";
       readonly queryText?: string;
       readonly interpretationClock?: string;
       readonly since?: string;
@@ -114,6 +119,9 @@ export interface RecallUsageHandlerDependencies {
       readonly garden_enqueue?: 0;
       readonly issued_delivery_id?: string;
       readonly member_index?: readonly import("@do-soul/alaya-protocol").RecallMemberIndexLine[];
+      readonly passage_enrichment?: NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>["enrichmentByEntryKey"];
+      readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
+      readonly directory_attribution_by_label?: Readonly<Record<string, PassageDirectoryAttribution>>;
       readonly execution_receipt?: import("@do-soul/alaya-core").ConditionalFieldExecutionReceipt;
       readonly acknowledge_delivery?: (index: import("@do-soul/alaya-protocol").InformationIndex, previews: ReadonlyMap<string, string>) => Promise<void>;
       readonly discard_delivery?: () => Promise<void>;
@@ -255,7 +263,14 @@ async function executeRecall(
       context
     });
     if (request.response_view === "compact") return projectCompactRecallResponse(response);
-    if (request.response_view === "passage") return projectPassageRecallResponse(response);
+    if (request.response_view === "passage") {
+      return projectPassageRecallResponse(response, {
+        ...(recallResult.continuity_by_label === undefined ? {} : { continuityByLabel: recallResult.continuity_by_label }),
+        ...(recallResult.directory_attribution_by_label === undefined ? {}
+          : { directoryAttributionByLabel: recallResult.directory_attribution_by_label }),
+        ...(recallResult.passage_enrichment === undefined ? {} : { enrichmentByEntryKey: recallResult.passage_enrichment })
+      });
+    }
     return response;
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }

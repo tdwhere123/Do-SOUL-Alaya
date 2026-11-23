@@ -27,6 +27,7 @@ import { recallExecutionRetention, recallRetentionBytes } from "./recall-executi
 
 const INDEX_PREVIEWS = new WeakMap<InformationIndex, ReadonlyMap<string, string>>();
 const INDEX_SOURCE_METADATA = new WeakMap<InformationIndex, Readonly<Record<string, RecallSourceMetadata>>>();
+const INDEX_PASSAGE_ENRICHMENT = new WeakMap<InformationIndex, Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>>();
 const PENDING_ISSUE = new WeakMap<InformationIndex, PendingIssuedDelivery>();
 const PREPARED_FIELD = new WeakMap<InformationIndex, () => void>();
 const PREPARED_BYTES = new WeakMap<InformationIndex, number>();
@@ -40,6 +41,7 @@ export function issueRetainedIndex(
     readonly index: InformationIndex;
     readonly previews: ReadonlyMap<string, string>;
     readonly metadata: Readonly<Record<string, RecallSourceMetadata>>;
+    readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>;
   }>
 ): string | undefined {
   VALIDATE_SOURCE.get(retained)?.();
@@ -62,7 +64,8 @@ export function issueRetainedIndex(
       deadline: PREPARED_DEADLINE.get(retained),
       index,
       previews: issued?.previews ?? captureIndexPreviews(retained, {}, ""),
-      metadata: issued?.metadata ?? captureIndexSourceMetadata(retained)
+      metadata: issued?.metadata ?? captureIndexSourceMetadata(retained),
+      passageEnrichment: issued?.passageEnrichment ?? captureIndexPassageEnrichment(retained)
     });
     commitIndexField(retained);
     return id;
@@ -127,10 +130,17 @@ export function captureIndexSourceMetadata(
   return INDEX_SOURCE_METADATA.get(index) ?? {};
 }
 
+export function captureIndexPassageEnrichment(
+  index: InformationIndex
+): Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>> | undefined {
+  return INDEX_PASSAGE_ENRICHMENT.get(index);
+}
+
 export function attachIndexSurfaces(
   index: InformationIndex,
   previews: ReadonlyMap<string, string>,
-  metadata: Readonly<Record<string, RecallSourceMetadata>>
+  metadata: Readonly<Record<string, RecallSourceMetadata>>,
+  passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>
 ): void {
   const pagePreviews = new Map<string, string>();
   const pageMetadata: Record<string, RecallSourceMetadata> = {};
@@ -148,11 +158,15 @@ export function attachIndexSurfaces(
   }
   INDEX_PREVIEWS.set(index, pagePreviews);
   INDEX_SOURCE_METADATA.set(index, pageMetadata);
+  if (passageEnrichment !== undefined && Object.keys(passageEnrichment).length > 0) {
+    INDEX_PASSAGE_ENRICHMENT.set(index, passageEnrichment);
+  }
 }
 
 export function replayIssuedSurfaces(requestDigest: string): Readonly<{
   readonly previews: ReadonlyMap<string, string>;
   readonly metadata: Readonly<Record<string, RecallSourceMetadata>>;
+  readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>;
 }> | undefined {
   return replayIssuedDelivery(requestDigest)?.surfaces;
 }
@@ -174,7 +188,9 @@ export function commitIssuedDelivery(input: Readonly<{
   readonly request?: Continuation | null;
   readonly previews?: ReadonlyMap<string, string>;
   readonly metadata?: Readonly<Record<string, RecallSourceMetadata>>;
+  readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>;
 }>): string {
+  const passageEnrichment = input.passageEnrichment ?? INDEX_PASSAGE_ENRICHMENT.get(input.index);
   // Selected rows must already have survived encode/preview; retain only stages this.
   const deliveryId = rememberIssuedDelivery({
     query_key: input.query_key,
@@ -185,7 +201,8 @@ export function commitIssuedDelivery(input: Readonly<{
     request: input.request,
     surfaces: {
       previews: input.previews ?? INDEX_PREVIEWS.get(input.index) ?? new Map(),
-      metadata: input.metadata ?? INDEX_SOURCE_METADATA.get(input.index) ?? {}
+      metadata: input.metadata ?? INDEX_SOURCE_METADATA.get(input.index) ?? {},
+      ...(passageEnrichment === undefined ? {} : { passageEnrichment })
     }
   });
   return deliveryId;
@@ -294,6 +311,7 @@ export function commitPreparedIndex(input: Readonly<{
   readonly previews: ReadonlyMap<string, string>;
   readonly payload: BoundedIndexPayload;
   readonly cost: RequestCostLedger;
+  readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>;
 }>): Readonly<{ readonly index: InformationIndex; readonly retained: FieldEngineState }> {
   const { prepared } = input;
   input.payload.releaseSourceHydration();
@@ -307,7 +325,7 @@ export function commitPreparedIndex(input: Readonly<{
   // The fitted previews are exactly what the public surface displays for this page;
   // the payload retains the full hydrated previews so a later page never reuses a
   // shortened preview as complete content.
-  attachIndexSurfaces(input.index, input.previews, input.payload.sourceMetadata);
+  attachIndexSurfaces(input.index, input.previews, input.payload.sourceMetadata, input.passageEnrichment);
   return { index: input.index, retained: {
     ...prepared.retained,
     preview_cache: Object.fromEntries(input.payload.previews),

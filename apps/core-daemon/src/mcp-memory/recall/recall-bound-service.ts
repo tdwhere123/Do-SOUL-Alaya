@@ -81,7 +81,10 @@ export async function runProductionBoundRecall(input: Readonly<{
       : { supports_source_evidence: input.request.supports_source_evidence }),
     ...(input.request.supports_product_updates === undefined
       ? {}
-      : { supports_product_updates: input.request.supports_product_updates })
+      : { supports_product_updates: input.request.supports_product_updates }),
+    ...(input.request.response_view === undefined
+      ? {}
+      : { response_view: input.request.response_view })
   });
 }
 

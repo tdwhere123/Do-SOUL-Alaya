@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type StagedWarningArray } from "../governance/staged-warning.js";
-import { type IndexEntry } from "../recall/conditional-field/index-view.js";
+import { indexEntryCacheKey, type IndexEntry } from "../recall/conditional-field/index-view.js";
 import {
   stableCanonicalStringify,
   type SourceDeliveredSpan
@@ -24,7 +24,8 @@ import {
 import { type SoulOpenPointerResponse } from "./mcp-open-pointer-types.js";
 import {
   SoulOpenPointerPassageResponseSchema, SoulRecallPassageResponseSchema,
-  type PassageCoverage, type PassageDependencyExposure, type PassageFragment, type PassageGovernedItem,
+  type PassageByteInterval, type PassageContinuity, type PassageCoverage, type PassageDependencyExposure,
+  type PassageDirectoryAttribution, type PassageFragment, type PassageGovernedItem,
   type PassageItem, type PassageProductUpdate, type PassageSharedQualifiers, type PassageSourceDisclosure,
   type PassageSourceItem, type PassageSourceLookupReason, type SoulOpenPointerPassageResponse,
   type SoulRecallPassageResponse
@@ -34,6 +35,25 @@ const DISCLOSURE_FIELDS = [
   "material_kind", "source_binding", "source_representation",
   "evaluated_as_of", "validity", "temporal_state", "proof_use"
 ] as const;
+
+type PassageItemEnrichmentFragment = Readonly<{
+  readonly start_byte: number;
+  readonly end_byte: number;
+  readonly text: string;
+  readonly recorded_role?: string;
+}>;
+
+type PassageItemEnrichment = Readonly<{
+  readonly open_at?: number;
+  readonly extra_fragments?: readonly PassageItemEnrichmentFragment[];
+}>;
+
+export type ProjectPassageRecallOptions = Readonly<{
+  readonly continuityByLabel?: Readonly<Record<string, PassageContinuity>>;
+  readonly directoryAttributionByLabel?: Readonly<Record<string, PassageDirectoryAttribution>>;
+  readonly enrichmentByEntryKey?: Readonly<Record<string, PassageItemEnrichment>>;
+  readonly enrichmentByLabel?: Readonly<Record<string, PassageItemEnrichment>>;
+}>;
 
 export type ProjectPassageOpenPointerOptions =
   | Readonly<{
@@ -46,13 +66,16 @@ export type ProjectPassageOpenPointerOptions =
   | Readonly<{ readonly address_mode: "source_target" | "object_id"; readonly as_of?: string }>;
 
 /** Lossless reading projection of a full `soul.recall` wire response into `passage` view. */
-export function projectPassageRecallResponse(wire: SoulMemorySearchResponseWire): SoulRecallPassageResponse {
+export function projectPassageRecallResponse(
+  wire: SoulMemorySearchResponseWire,
+  options?: ProjectPassageRecallOptions
+): SoulRecallPassageResponse {
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
   const indexLookup = buildIndexEntryLookup(wire.index?.entries);
   const decodedDisclosures = decodeRowDisclosures(wire.results);
   const sourceLabels = buildVisibleSourceLabelLookup(wire);
   const rawItems = wire.results.map((row, offset) =>
-    projectRecallPassageItem(row, decodedDisclosures[offset], consumeMatchingIndexEntry(row, indexLookup), offset + 1)
+    projectRecallPassageItem(row, decodedDisclosures[offset], consumeMatchingIndexEntry(row, indexLookup), offset + 1, options)
   );
   const { shared_qualifiers, items } = hoistSharedQualifiers(rawItems);
   return SoulRecallPassageResponseSchema.parse({
@@ -80,15 +103,21 @@ export function projectPassageRecallResponse(wire: SoulMemorySearchResponseWire)
     ...(shared_qualifiers === undefined ? {} : { shared_qualifiers }),
     items,
     ...(wire.member_index === undefined ? {} : {
-      directory: wire.member_index.map((line) => ({
-        kind: "directory_statement" as const,
-        label: line.label,
-        date: line.date,
-        line: line.line,
-        producer: line.producer,
-        in_pool: line.in_pool,
-        ...(line.statement_ids === undefined ? {} : { statement_ids: line.statement_ids })
-      }))
+      directory: wire.member_index.map((line) => {
+        const attribution = options?.directoryAttributionByLabel?.[line.label];
+        const continuity = options?.continuityByLabel?.[line.label];
+        return {
+          kind: "directory_statement" as const,
+          label: line.label,
+          date: line.date,
+          line: line.line,
+          producer: line.producer,
+          in_pool: line.in_pool,
+          ...(line.statement_ids === undefined ? {} : { statement_ids: line.statement_ids }),
+          ...(attribution === undefined ? {} : { attribution }),
+          ...(continuity === undefined ? {} : { continuity })
+        };
+      })
     })
   });
 }
@@ -178,7 +207,8 @@ function projectRecallPassageItem(
   row: MemorySearchPageResultWire,
   disclosure: SourceDisclosureSemantic | undefined,
   indexEntry: IndexEntry | undefined,
-  rank: number
+  rank: number,
+  options?: ProjectPassageRecallOptions
 ): PassageItem {
   if (row.target.kind !== "source_evidence") {
     const payloadUnavailable = row.payload_available === false;
@@ -198,12 +228,15 @@ function projectRecallPassageItem(
       ...(row.evidence_pointers.length === 0 ? {} : { evidence_pointers: row.evidence_pointers })
     };
   }
+  const label = `R${String(rank).padStart(2, "0")}`;
   const span = row.target.span;
   const payloadAvailable = row.payload_available !== false && span !== undefined;
   const text = span !== undefined && span.content_end > span.content_start ? row.content_preview : null;
+  const enrichment = (indexEntry === undefined ? undefined : options?.enrichmentByEntryKey?.[indexEntryCacheKey(indexEntry)])
+    ?? options?.enrichmentByLabel?.[label];
   return projectSourceSliceItem({
     rank,
-    label: `R${String(rank).padStart(2, "0")}`,
+    label,
     text,
     payloadAvailable,
     span,
@@ -211,6 +244,9 @@ function projectRecallPassageItem(
     disclosure: disclosure === undefined ? undefined : toPassageDisclosure(disclosure),
     match: indexEntry?.navigation?.location,
     support: indexEntry?.navigation?.evidence_variant?.support_span,
+    openAt: enrichment?.open_at,
+    extraFragments: enrichment?.extra_fragments,
+    continuity: options?.continuityByLabel?.[label],
     dependencies: sanitizeDependencyExposure(row.semantic_dependencies),
     pendingIncomplete: row.pending_incomplete,
     warnings: sanitizeWarnings(
@@ -250,6 +286,9 @@ function projectSourceSliceItem(input: Readonly<{
   readonly disclosure?: PassageSourceDisclosure;
   readonly match?: z.infer<typeof CompactByteSpanSchema>;
   readonly support?: z.infer<typeof CompactByteSpanSchema>;
+  readonly openAt?: number;
+  readonly extraFragments?: readonly PassageItemEnrichmentFragment[];
+  readonly continuity?: PassageContinuity;
   readonly dependencies?: PassageDependencyExposure;
   readonly pendingIncomplete?: boolean;
   readonly warnings?: StagedWarningArray;
@@ -257,6 +296,7 @@ function projectSourceSliceItem(input: Readonly<{
   readonly evidencePointers?: readonly string[];
 }>): PassageSourceItem {
   const coverageAndFragments = deriveCoverageAndFragments(input);
+  const openAt = resolveValidOpenAt(input.openAt, coverageAndFragments.coverage);
   return {
     kind: "source_passage",
     ...(input.rank === undefined ? {} : { rank: input.rank }),
@@ -266,8 +306,10 @@ function projectSourceSliceItem(input: Readonly<{
     payload_available: coverageAndFragments.payload_available,
     fragments: coverageAndFragments.fragments,
     coverage: coverageAndFragments.coverage,
+    ...(openAt === undefined ? {} : { open_at: openAt }),
     ...(input.match === undefined ? {} : { match: input.match }),
     ...(input.support === undefined ? {} : { support: input.support }),
+    ...(input.continuity === undefined ? {} : { continuity: input.continuity }),
     ...(input.disclosure === undefined ? {} : { source_disclosure: input.disclosure }),
     ...(input.dependencies === undefined ? {} : { semantic_dependencies: input.dependencies }),
     ...(input.pendingIncomplete === undefined ? {} : { pending_incomplete: input.pendingIncomplete }),
@@ -278,10 +320,51 @@ function projectSourceSliceItem(input: Readonly<{
   };
 }
 
+function resolveValidOpenAt(openAt: number | undefined, coverage: PassageCoverage): number | undefined {
+  if (openAt === undefined) return undefined;
+  const insideCovered = coverage.covered_intervals.some(
+    (iv) => openAt >= iv.start_byte && openAt < iv.end_byte
+  );
+  if (insideCovered) return undefined;
+  if (coverage.more_after === false) {
+    const lastInterval = coverage.covered_intervals[coverage.covered_intervals.length - 1];
+    const knownRetainedEnd = lastInterval !== undefined ? lastInterval.end_byte : coverage.requested_offset;
+    if (knownRetainedEnd !== undefined && openAt >= knownRetainedEnd) return undefined;
+  }
+  return openAt;
+}
+
+function mergeSortedFragments(
+  base: PassageFragment,
+  extras: readonly PassageItemEnrichmentFragment[] | undefined
+): readonly PassageFragment[] {
+  if (extras === undefined || extras.length === 0) return [base];
+  const candidates: PassageFragment[] = [base];
+  for (const extra of extras) {
+    if (extra.end_byte <= extra.start_byte) continue;
+    if (extra.start_byte < base.end_byte && extra.end_byte > base.start_byte) continue;
+    candidates.push({
+      start_byte: extra.start_byte,
+      end_byte: extra.end_byte,
+      text: extra.text,
+      ...(extra.recorded_role === undefined ? {} : { recorded_role: extra.recorded_role })
+    });
+  }
+  candidates.sort((left, right) => left.start_byte - right.start_byte || left.end_byte - right.end_byte);
+  const nonOverlapping: PassageFragment[] = [];
+  for (const frag of candidates) {
+    const prev = nonOverlapping[nonOverlapping.length - 1];
+    if (prev !== undefined && frag.start_byte < prev.end_byte) continue;
+    nonOverlapping.push(frag);
+  }
+  return nonOverlapping;
+}
+
 function deriveCoverageAndFragments(input: Readonly<{
   readonly text: string | null;
   readonly payloadAvailable: boolean;
   readonly span?: SourceDeliveredSpan;
+  readonly extraFragments?: readonly PassageItemEnrichmentFragment[];
 }>): { readonly payload_available: boolean; readonly fragments: readonly PassageFragment[]; readonly coverage: PassageCoverage } {
   const span = input.span;
   const fidelity: PassageCoverage["original_fidelity"] = span === undefined
@@ -322,17 +405,41 @@ function deriveCoverageAndFragments(input: Readonly<{
   if (span.content_end < span.content_start || input.text === null || input.text.length === 0) {
     return unavailable(span.retained_extent);
   }
-  const moreBefore = span.content_start > 0;
+  const fragments = mergeSortedFragments(
+    { start_byte: span.content_start, end_byte: span.content_end, text: input.text },
+    input.extraFragments
+  );
+  const coveredIntervals: PassageByteInterval[] = [];
+  for (const frag of fragments) {
+    const prev = coveredIntervals[coveredIntervals.length - 1];
+    if (prev !== undefined && prev.end_byte === frag.start_byte) {
+      coveredIntervals[coveredIntervals.length - 1] = { start_byte: prev.start_byte, end_byte: frag.end_byte };
+    } else {
+      coveredIntervals.push({ start_byte: frag.start_byte, end_byte: frag.end_byte });
+    }
+  }
+  const moreBefore = coveredIntervals[0]!.start_byte > 0;
   const moreAfter = !span.content_complete;
+  const firstInteriorGap = coveredIntervals.find((iv, idx) =>
+    idx + 1 < coveredIntervals.length && coveredIntervals[idx + 1]!.start_byte > iv.end_byte
+  );
+  const lastInterval = coveredIntervals[coveredIntervals.length - 1]!;
+  const nextOffset = moreBefore
+    ? 0
+    : firstInteriorGap !== undefined
+      ? firstInteriorGap.end_byte
+      : moreAfter
+        ? lastInterval.end_byte
+        : null;
   return {
     payload_available: true,
-    fragments: [{ start_byte: span.content_start, end_byte: span.content_end, text: input.text }],
+    fragments,
     coverage: {
-      covered_intervals: [{ start_byte: span.content_start, end_byte: span.content_end }],
+      covered_intervals: coveredIntervals,
       retained_extent: span.retained_extent,
       more_before: moreBefore,
       more_after: moreAfter,
-      next_offset: moreBefore ? 0 : moreAfter ? span.content_end : null,
+      next_offset: nextOffset,
       original_fidelity: fidelity
     }
   };
