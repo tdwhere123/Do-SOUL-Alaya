@@ -1349,4 +1349,170 @@ describe("passage response_view protocol contract", () => {
     expect(capsuleRendered).toContain("[TEXT DISCLOSURE gist | material=retained_excerpt");
     expect(capsuleRendered).toContain("[TEXT DISCLOSURE excerpt | material=original_body");
   });
+
+  it("rejects raw sha256 warning targets, mismatched/missing label-mode handles, and open_at past known retained end; renders all dependency roots, edges, and >16 prerequisites", () => {
+    // 1. Raw sha256 target_object_id in label-mode recall page warning is rejected by schema.
+    expect(() =>
+      SoulRecallPassageResponseSchema.parse({
+        response_view: "passage",
+        passage_version: 1,
+        passage_kind: "page",
+        delivery_id: "delivery_warn",
+        total_count: 1,
+        items: [{
+          kind: "source_passage",
+          rank: 1,
+          label: "R01",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 2, text: "hi" }],
+          coverage: {
+            covered_intervals: [{ start_byte: 0, end_byte: 2 }],
+            retained_extent: "body",
+            more_before: false,
+            more_after: false,
+            next_offset: null,
+            original_fidelity: "original_body"
+          },
+          staged_warnings: [{
+            kind: "contradiction_pending",
+            severity: "warning",
+            policy: "p1",
+            summary: "Needs review",
+            target_object_id: DIGEST_A,
+            resolution_options: ["defer"]
+          }]
+        }]
+      })
+    ).toThrow(/sha256/iu);
+
+    // 2. Mismatched header/item label and unlabeled adjacent item in label-mode read are rejected.
+    expect(() =>
+      SoulOpenPointerPassageResponseSchema.parse({
+        response_view: "passage",
+        passage_version: 1,
+        passage_kind: "read",
+        delivery_id: "delivery_r",
+        label: "R01",
+        item: {
+          kind: "source_passage",
+          label: "R02",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 2, text: "hi" }],
+          coverage: {
+            covered_intervals: [{ start_byte: 0, end_byte: 2 }],
+            retained_extent: "body",
+            more_before: false,
+            more_after: false,
+            next_offset: null,
+            original_fidelity: "original_body"
+          }
+        }
+      })
+    ).toThrow(/item\.label must match header label/u);
+
+    expect(() =>
+      SoulOpenPointerPassageResponseSchema.parse({
+        response_view: "passage",
+        passage_version: 1,
+        passage_kind: "read",
+        delivery_id: "delivery_r",
+        label: "R01",
+        item: {
+          kind: "source_passage",
+          label: "R01",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 2, text: "hi" }],
+          coverage: {
+            covered_intervals: [{ start_byte: 0, end_byte: 2 }],
+            retained_extent: "body",
+            more_before: false,
+            more_after: false,
+            next_offset: null,
+            original_fidelity: "original_body"
+          }
+        },
+        adjacent: [{
+          relation: "next_round_in_session",
+          step: 1,
+          passage: {
+            kind: "source_passage",
+            payload_available: true,
+            fragments: [{ start_byte: 0, end_byte: 2, text: "ok" }],
+            coverage: {
+              covered_intervals: [{ start_byte: 0, end_byte: 2 }],
+              retained_extent: "body",
+              more_before: false,
+              more_after: false,
+              next_offset: null,
+              original_fidelity: "original_body"
+            }
+          }
+        }]
+      })
+    ).toThrow(/adjacent passage requires delivery_id/u);
+
+    // 3. open_at past known retained end on a complete 2-byte source is rejected.
+    expect(() =>
+      PassageSourceItemSchema.parse({
+        kind: "source_passage",
+        label: "R01",
+        payload_available: true,
+        fragments: [{ start_byte: 0, end_byte: 2, text: "hi" }],
+        coverage: {
+          covered_intervals: [{ start_byte: 0, end_byte: 2 }],
+          retained_extent: "body",
+          more_before: false,
+          more_after: false,
+          next_offset: null,
+          original_fidelity: "original_body"
+        },
+        open_at: 100
+      })
+    ).toThrow(/before the known retained end/u);
+
+    // 4. All 17 prerequisites plus root occurrences and dependency edges are rendered losslessly.
+    const seventeen = Array.from({ length: 17 }, (_, idx) => ({
+      reference: { source_id: "sess-1", occurrence_id: `occ-${idx + 1}` },
+      status: "delivered" as const,
+      utf8_span: [idx * 10, idx * 10 + 5] as const,
+      content: `payload-${idx + 1}`,
+      ...(idx === 16 ? { dependencies: [{ source_id: "sess-1", occurrence_id: "occ-0" }] } : {})
+    }));
+    const depPage = SoulRecallPassageResponseSchema.parse({
+      response_view: "passage",
+      passage_version: 1,
+      passage_kind: "page",
+      delivery_id: "delivery_deps17",
+      total_count: 1,
+      items: [{
+        kind: "source_passage",
+        rank: 1,
+        label: "R01",
+        payload_available: true,
+        fragments: [{ start_byte: 0, end_byte: 2, text: "hi" }],
+        coverage: {
+          covered_intervals: [{ start_byte: 0, end_byte: 2 }],
+          retained_extent: "body",
+          more_before: false,
+          more_after: false,
+          next_offset: null,
+          original_fidelity: "original_body"
+        },
+        semantic_dependencies: {
+          status: "complete",
+          roots: [{
+            occurrence_id: "root-occ-1",
+            utf8_span: [0, 2],
+            previously_delivered: true,
+            dependencies: [{ source_id: "sess-1", occurrence_id: "occ-1" }]
+          }],
+          prerequisites: seventeen
+        }
+      }]
+    });
+    const depRendered = renderPassageRecallText(depPage);
+    expect(depRendered).toContain(quotePassageText("dep_root[root-occ-1] utf8_span=0..2 | previously_delivered=true | deps=[sess-1:occ-1]"));
+    expect(depRendered).toContain(quotePassageText('dep[sess-1:occ-17] status=delivered | utf8_span=160..165 | deps=[sess-1:occ-0] | content="payload-17"'));
+    expect(depRendered).not.toContain("additional prerequisites omitted");
+  });
 });

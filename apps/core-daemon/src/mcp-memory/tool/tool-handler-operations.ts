@@ -269,13 +269,13 @@ function bindAdjacentPassageNeighbors(input: Readonly<{
       content_digest: target.content_digest,
       ...(target.evidence_object_id === null ? {} : { evidence_object_id: target.evidence_object_id })
     };
-    const existingLabel = input.deliveryLabelStore.findLabelForTarget(
+    const existingBinding = input.deliveryLabelStore.findBindingInFamily(
       input.workspaceId,
       input.parentDeliveryId,
       sourceTarget
     );
-    if (existingLabel !== undefined) {
-      bindings[idx] = { delivery_id: input.parentDeliveryId, label: existingLabel };
+    if (existingBinding !== undefined) {
+      bindings[idx] = { delivery_id: existingBinding.deliveryId, label: existingBinding.label };
     } else {
       childSeq += 1;
       offPage.push({ idx, label: `R${String(childSeq).padStart(2, "0")}`, sourceTarget });

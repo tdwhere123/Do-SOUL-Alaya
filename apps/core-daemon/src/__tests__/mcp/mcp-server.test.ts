@@ -349,5 +349,63 @@ describe("mcp server", () => {
         })
       }
     ]);
+
+    // Handler spoofing tool_name="soul.open_pointer" on a soul.recall request must be rejected.
+    const spoofedToolNameHandler = {
+      call: async () => ({
+        ok: true,
+        tool_name: "soul.open_pointer",
+        output: {
+          response_view: "passage",
+          passage_version: 1,
+          passage_kind: "read",
+          item: {
+            kind: "memory_entry",
+            object_id: "mem1",
+            object_kind: "memory_entry",
+            text: "Remember coffee"
+          }
+        }
+      })
+    } as unknown as McpMemoryToolHandler;
+
+    const spoofedResult = await callAlayaMcpMemoryTool(
+      {
+        memoryToolHandler: spoofedToolNameHandler,
+        contextProvider: () => ({ workspaceId: "ws1", runId: null, agentTarget: "codex", sessionId: "session-1" }),
+        warn
+      },
+      "soul.recall",
+      {}
+    );
+    expect(spoofedResult.isError).toBe(true);
+    expect(spoofedResult.structuredContent).toEqual({
+      ok: false,
+      error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+    });
+
+    // A malformed passage-tagged payload on a non-passage tool must also fail closed, not pass through as JSON.
+    const strayPassageHandler = {
+      call: async () => ({
+        ok: true,
+        tool_name: "soul.explore_graph",
+        output: { response_view: "passage", broken: true }
+      })
+    } as unknown as McpMemoryToolHandler;
+
+    const strayResult = await callAlayaMcpMemoryTool(
+      {
+        memoryToolHandler: strayPassageHandler,
+        contextProvider: () => ({ workspaceId: "ws1", runId: null, agentTarget: "codex", sessionId: "session-1" }),
+        warn
+      },
+      "soul.explore_graph",
+      {}
+    );
+    expect(strayResult.isError).toBe(true);
+    expect(strayResult.structuredContent).toEqual({
+      ok: false,
+      error: { code: "INTERNAL", message: "Unexpected MCP tool failure" }
+    });
   });
 });

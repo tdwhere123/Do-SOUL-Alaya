@@ -551,6 +551,16 @@ function validatePassageSourceItem(
     );
     if (insideCovered) {
       context.addIssue({ code: "custom", path: ["open_at"], message: "open_at must not fall strictly inside covered_intervals" });
+    } else if (item.coverage.more_after === false) {
+      const lastInterval = item.coverage.covered_intervals[item.coverage.covered_intervals.length - 1];
+      const knownRetainedEnd = lastInterval !== undefined ? lastInterval.end_byte : item.coverage.requested_offset;
+      if (knownRetainedEnd !== undefined && item.open_at >= knownRetainedEnd) {
+        context.addIssue({
+          code: "custom",
+          path: ["open_at"],
+          message: "open_at must point before the known retained end when more_after is false"
+        });
+      }
     }
   }
   for (let i = 1; i < item.fragments.length; i += 1) {
@@ -576,9 +586,32 @@ function validatePassageSourceItem(
   }
 }
 
+function validateLabelSafeWarnings(
+  warnings: readonly { readonly target_object_id?: string }[] | undefined,
+  pathPrefix: readonly (string | number)[],
+  context: z.RefinementCtx
+): void {
+  if (warnings === undefined) return;
+  for (let i = 0; i < warnings.length; i += 1) {
+    const targetId = warnings[i]!.target_object_id;
+    if (targetId !== undefined && /sha256:/iu.test(targetId)) {
+      context.addIssue({
+        code: "custom",
+        path: [...pathPrefix, "staged_warnings", i, "target_object_id"],
+        message: "label-mode staged warning cannot expose raw sha256 source digest"
+      });
+    }
+  }
+}
+
 function validateRecallPassageResponse(
   response: Readonly<{
-    readonly items: readonly { readonly kind: string; readonly label?: string; readonly source_target?: SourceOpenTarget }[];
+    readonly items: readonly {
+      readonly kind: string;
+      readonly label?: string;
+      readonly source_target?: SourceOpenTarget;
+      readonly staged_warnings?: readonly { readonly target_object_id?: string }[];
+    }[];
     readonly directory?: readonly { readonly label: string }[];
   }>,
   context: z.RefinementCtx
@@ -586,6 +619,7 @@ function validateRecallPassageResponse(
   const seen = new Set<string>();
   for (let i = 0; i < response.items.length; i += 1) {
     const item = response.items[i]!;
+    validateLabelSafeWarnings(item.staged_warnings, ["items", i], context);
     if (item.kind === "source_passage") {
       if (item.source_target !== undefined) {
         context.addIssue({
@@ -617,11 +651,20 @@ function validateOpenPointerPassageResponse(
   response: Readonly<{
     readonly delivery_id?: string;
     readonly label?: string;
-    readonly item: { readonly kind: string; readonly source_target?: SourceOpenTarget };
+    readonly item: {
+      readonly kind: string;
+      readonly label?: string;
+      readonly source_target?: SourceOpenTarget;
+      readonly staged_warnings?: readonly { readonly target_object_id?: string }[];
+    };
     readonly adjacent?: readonly {
       readonly delivery_id?: string;
       readonly label?: string;
-      readonly passage: { readonly source_target?: SourceOpenTarget };
+      readonly passage: {
+        readonly label?: string;
+        readonly source_target?: SourceOpenTarget;
+        readonly staged_warnings?: readonly { readonly target_object_id?: string }[];
+      };
     }[];
   }>,
   context: z.RefinementCtx
@@ -634,13 +677,29 @@ function validateOpenPointerPassageResponse(
     if (response.label === undefined) {
       context.addIssue({ code: "custom", path: ["label"], message: "label-addressed passage read requires label" });
     }
+    validateLabelSafeWarnings(response.item.staged_warnings, ["item"], context);
     if (response.item.kind !== "source_passage") {
       context.addIssue({ code: "custom", path: ["item", "kind"], message: "label-addressed passage read requires source_passage item" });
-    } else if (response.item.source_target !== undefined) {
-      context.addIssue({ code: "custom", path: ["item", "source_target"], message: "label-addressed passage read cannot carry raw source_target" });
+    } else {
+      if (response.item.source_target !== undefined) {
+        context.addIssue({ code: "custom", path: ["item", "source_target"], message: "label-addressed passage read cannot carry raw source_target" });
+      }
+      if (response.label !== undefined && response.item.label !== response.label) {
+        context.addIssue({ code: "custom", path: ["item", "label"], message: "label-addressed passage read item.label must match header label" });
+      }
     }
     for (let i = 0; i < (response.adjacent?.length ?? 0); i += 1) {
-      if (response.adjacent![i]!.passage.source_target !== undefined) {
+      const adj = response.adjacent![i]!;
+      validateLabelSafeWarnings(adj.passage.staged_warnings, ["adjacent", i, "passage"], context);
+      if (adj.delivery_id === undefined) {
+        context.addIssue({ code: "custom", path: ["adjacent", i, "delivery_id"], message: "label-addressed adjacent passage requires delivery_id" });
+      }
+      if (adj.label === undefined) {
+        context.addIssue({ code: "custom", path: ["adjacent", i, "label"], message: "label-addressed adjacent passage requires label" });
+      } else if (adj.passage.label !== adj.label) {
+        context.addIssue({ code: "custom", path: ["adjacent", i, "passage", "label"], message: "label-addressed adjacent passage.label must match adjacent label" });
+      }
+      if (adj.passage.source_target !== undefined) {
         context.addIssue({
           code: "custom",
           path: ["adjacent", i, "passage", "source_target"],

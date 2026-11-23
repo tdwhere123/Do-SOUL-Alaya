@@ -19,6 +19,11 @@ export type RecordedChildDelivery = Readonly<{
   readonly targetsByLabel: ReadonlyMap<string, SourceOpenTarget>;
 }>;
 
+export type FamilyTargetBinding = Readonly<{
+  readonly deliveryId: string;
+  readonly label: string;
+}>;
+
 export interface RecallDeliveryLabelStore {
   record(input: Readonly<{
     readonly workspaceId: string;
@@ -40,10 +45,18 @@ export interface RecallDeliveryLabelStore {
     deliveryId: string,
     target: SourceOpenTarget
   ): string | undefined;
+  findBindingInFamily(
+    workspaceId: string,
+    deliveryId: string,
+    target: SourceOpenTarget
+  ): FamilyTargetBinding | undefined;
   resolve(workspaceId: string, deliveryId: string, label: string): RecallDeliveryLabelResolution;
 }
 
 type StoredDeliveryEntry = Readonly<{
+  readonly workspaceId: string;
+  readonly deliveryId: string;
+  readonly rootDeliveryId: string;
   readonly asOf: string;
   readonly targetsByLabel: ReadonlyMap<string, SourceOpenTarget>;
   readonly childDedupeKey?: string;
@@ -59,6 +72,7 @@ export function createRecallDeliveryLabelStore(
   }
   const entries = new Map<string, StoredDeliveryEntry>();
   const childIdByDedupeKey = new Map<string, string>();
+  const childIdsByRootKey = new Map<string, Set<string>>();
 
   return {
     record(input) {
@@ -75,14 +89,26 @@ export function createRecallDeliveryLabelStore(
       }
 
       const key = deliveryKey(input.workspaceId, input.deliveryId);
-      storeEntry(entries, childIdByDedupeKey, maxDeliveries, key, input.asOf, targetsByLabel);
+      storeEntry(
+        entries,
+        childIdByDedupeKey,
+        childIdsByRootKey,
+        maxDeliveries,
+        input.workspaceId,
+        key,
+        input.deliveryId,
+        input.deliveryId,
+        input.asOf,
+        targetsByLabel
+      );
     },
 
     recordChildDelivery(input) {
       if (input.childDeliveryId !== undefined && input.childDeliveryId === input.parentDeliveryId) {
         throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
       }
-      const parentEntry = entries.get(deliveryKey(input.workspaceId, input.parentDeliveryId));
+      const parentKey = deliveryKey(input.workspaceId, input.parentDeliveryId);
+      const parentEntry = entries.get(parentKey);
       if (parentEntry === undefined) {
         throw new AlayaError("NOT_FOUND", `Recall delivery not found or expired: ${input.parentDeliveryId}`);
       }
@@ -90,17 +116,20 @@ export function createRecallDeliveryLabelStore(
         throw new AlayaError("CONFLICT", "Child delivery clock must match parent delivery clock");
       }
       const effectiveAsOf = parentEntry.asOf;
-      const canonicalEntries = input.entries.map((item) => ({
-        label: item.label,
-        sourceTarget: normalizeSourceTarget(item.sourceTarget)
-      }));
+      const rootDeliveryId = parentEntry.rootDeliveryId;
+      const canonicalEntries = input.entries
+        .map((item) => ({
+          label: item.label,
+          sourceTarget: normalizeSourceTarget(item.sourceTarget)
+        }))
+        .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
       const targetsByLabel = new Map<string, SourceOpenTarget>();
       for (const item of canonicalEntries) {
         bindLabel(targetsByLabel, item.label, item.sourceTarget, input.childDeliveryId ?? input.parentDeliveryId);
       }
       const dedupeKey = stableCanonicalStringify({
         workspaceId: input.workspaceId,
-        parentDeliveryId: input.parentDeliveryId,
+        rootDeliveryId,
         entries: canonicalEntries
       });
       const existingChildId = childIdByDedupeKey.get(dedupeKey);
@@ -108,8 +137,7 @@ export function createRecallDeliveryLabelStore(
         const existingKey = deliveryKey(input.workspaceId, existingChildId);
         const existingEntry = entries.get(existingKey);
         if (existingEntry !== undefined && existingEntry.asOf === effectiveAsOf) {
-          entries.delete(existingKey);
-          entries.set(existingKey, existingEntry);
+          refreshRecency(entries, existingKey, existingEntry);
           return {
             deliveryId: existingChildId,
             asOf: existingEntry.asOf,
@@ -123,12 +151,31 @@ export function createRecallDeliveryLabelStore(
       if (childDeliveryId === undefined || childDeliveryId.length === 0) {
         throw new AlayaError("VALIDATION", "Child delivery id generator is required");
       }
-      if (childDeliveryId === input.parentDeliveryId) {
+      if (childDeliveryId === input.parentDeliveryId || childDeliveryId === rootDeliveryId) {
         throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
       }
       const childKey = deliveryKey(input.workspaceId, childDeliveryId);
-      storeEntry(entries, childIdByDedupeKey, maxDeliveries, childKey, effectiveAsOf, targetsByLabel, dedupeKey);
+      storeEntry(
+        entries,
+        childIdByDedupeKey,
+        childIdsByRootKey,
+        maxDeliveries,
+        input.workspaceId,
+        childKey,
+        childDeliveryId,
+        rootDeliveryId,
+        effectiveAsOf,
+        targetsByLabel,
+        dedupeKey
+      );
       childIdByDedupeKey.set(dedupeKey, childDeliveryId);
+      const rootKey = deliveryKey(input.workspaceId, rootDeliveryId);
+      let familyChildren = childIdsByRootKey.get(rootKey);
+      if (familyChildren === undefined) {
+        familyChildren = new Set<string>();
+        childIdsByRootKey.set(rootKey, familyChildren);
+      }
+      familyChildren.add(childDeliveryId);
       return {
         deliveryId: childDeliveryId,
         asOf: effectiveAsOf,
@@ -139,9 +186,44 @@ export function createRecallDeliveryLabelStore(
     findLabelForTarget(workspaceId, deliveryId, target) {
       const entry = entries.get(deliveryKey(workspaceId, deliveryId));
       if (entry === undefined) return undefined;
+      return findTargetLabelInEntry(entry, stableCanonicalStringify(normalizeSourceTarget(target)));
+    },
+
+    findBindingInFamily(workspaceId, deliveryId, target) {
+      const currentKey = deliveryKey(workspaceId, deliveryId);
+      const currentEntry = entries.get(currentKey);
+      if (currentEntry === undefined) return undefined;
       const targetKey = stableCanonicalStringify(normalizeSourceTarget(target));
-      for (const [label, bound] of entry.targetsByLabel) {
-        if (stableCanonicalStringify(bound) === targetKey) return label;
+      const directLabel = findTargetLabelInEntry(currentEntry, targetKey);
+      if (directLabel !== undefined) {
+        refreshRecency(entries, currentKey, currentEntry);
+        return { deliveryId, label: directLabel };
+      }
+      const rootId = currentEntry.rootDeliveryId;
+      const rootKey = deliveryKey(workspaceId, rootId);
+      if (rootId !== deliveryId) {
+        const rootEntry = entries.get(rootKey);
+        if (rootEntry !== undefined && rootEntry.asOf === currentEntry.asOf) {
+          const rootLabel = findTargetLabelInEntry(rootEntry, targetKey);
+          if (rootLabel !== undefined) {
+            refreshRecency(entries, rootKey, rootEntry);
+            return { deliveryId: rootId, label: rootLabel };
+          }
+        }
+      }
+      const familyChildren = childIdsByRootKey.get(rootKey);
+      if (familyChildren !== undefined) {
+        for (const childId of familyChildren) {
+          if (childId === deliveryId) continue;
+          const childKey = deliveryKey(workspaceId, childId);
+          const childEntry = entries.get(childKey);
+          if (childEntry === undefined || childEntry.asOf !== currentEntry.asOf) continue;
+          const childLabel = findTargetLabelInEntry(childEntry, targetKey);
+          if (childLabel !== undefined) {
+            refreshRecency(entries, childKey, childEntry);
+            return { deliveryId: childId, label: childLabel };
+          }
+        }
       }
       return undefined;
     },
@@ -151,8 +233,7 @@ export function createRecallDeliveryLabelStore(
       const entry = entries.get(key);
       if (entry === undefined) return { status: "delivery_not_found" };
       // Refresh recency on read so actively navigated deliveries are retained.
-      entries.delete(key);
-      entries.set(key, entry);
+      refreshRecency(entries, key, entry);
       const sourceTarget = entry.targetsByLabel.get(label);
       if (sourceTarget === undefined) return { status: "label_not_found" };
       return { status: "found", sourceTarget, asOf: entry.asOf };
@@ -160,11 +241,27 @@ export function createRecallDeliveryLabelStore(
   };
 }
 
+function findTargetLabelInEntry(entry: StoredDeliveryEntry, targetKey: string): string | undefined {
+  for (const [label, bound] of entry.targetsByLabel) {
+    if (stableCanonicalStringify(bound) === targetKey) return label;
+  }
+  return undefined;
+}
+
+function refreshRecency(entries: Map<string, StoredDeliveryEntry>, key: string, entry: StoredDeliveryEntry): void {
+  entries.delete(key);
+  entries.set(key, entry);
+}
+
 function storeEntry(
   entries: Map<string, StoredDeliveryEntry>,
   childIdByDedupeKey: Map<string, string>,
+  childIdsByRootKey: Map<string, Set<string>>,
   maxDeliveries: number,
+  workspaceId: string,
   key: string,
+  deliveryId: string,
+  rootDeliveryId: string,
   asOf: string,
   targetsByLabel: ReadonlyMap<string, SourceOpenTarget>,
   childDedupeKey?: string
@@ -178,11 +275,13 @@ function storeEntry(
       );
     }
     // Idempotent replay: refresh LRU position without mutating original binding.
-    entries.delete(key);
-    entries.set(key, existing);
+    refreshRecency(entries, key, existing);
     return;
   }
   entries.set(key, {
+    workspaceId,
+    deliveryId,
+    rootDeliveryId,
     asOf,
     targetsByLabel,
     ...(childDedupeKey === undefined ? {} : { childDedupeKey })
@@ -194,6 +293,12 @@ function storeEntry(
     entries.delete(oldestKey);
     if (oldestEntry.childDedupeKey !== undefined) {
       childIdByDedupeKey.delete(oldestEntry.childDedupeKey);
+    }
+    const oldestRootKey = deliveryKey(oldestEntry.workspaceId, oldestEntry.rootDeliveryId);
+    const family = childIdsByRootKey.get(oldestRootKey);
+    if (family !== undefined) {
+      family.delete(oldestEntry.deliveryId);
+      if (family.size === 0) childIdsByRootKey.delete(oldestRootKey);
     }
   }
 }

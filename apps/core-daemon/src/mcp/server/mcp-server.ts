@@ -194,27 +194,42 @@ export async function callAlayaMcpMemoryTool(
     };
   }
 
+  if (result.tool_name !== toolName) {
+    return internalPassageFailure(
+      options,
+      toolName,
+      `Handler returned tool_name ${result.tool_name} for requested tool ${toolName}`
+    );
+  }
+
   try {
     let output: unknown = result.output;
     let text: string;
-    if (result.tool_name === "soul.recall" && isPassageEnvelopeCandidate(output)) {
+    const isPassageCandidate = isPassageEnvelopeCandidate(output);
+    if (toolName === "soul.recall" && isPassageCandidate) {
       const validated = SoulRecallPassageResponseSchema.parse(output);
       output = validated;
       text = renderPassageRecallText(validated);
-    } else if (result.tool_name === "soul.open_pointer" && isPassageEnvelopeCandidate(output)) {
+    } else if (toolName === "soul.open_pointer" && isPassageCandidate) {
       const validated = SoulOpenPointerPassageResponseSchema.parse(output);
       output = validated;
       text = renderPassageOpenPointerText(validated);
+    } else if (isPassageCandidate) {
+      return internalPassageFailure(
+        options,
+        toolName,
+        `Unexpected passage envelope returned for tool ${toolName}`
+      );
     } else {
       text = JSON.stringify({
         ok: true,
-        tool_name: result.tool_name,
+        tool_name: toolName,
         output
       });
     }
     const payload = {
       ok: true,
-      tool_name: result.tool_name,
+      tool_name: toolName,
       output
     };
     return {
@@ -222,23 +237,32 @@ export async function callAlayaMcpMemoryTool(
       structuredContent: payload
     };
   } catch (error) {
-    options.warn?.("MCP passage response formatting failed", {
-      error: error instanceof Error ? error.message : String(error),
-      toolName: result.tool_name
-    });
-    const payload = {
-      ok: false as const,
-      error: {
-        code: "INTERNAL" as const,
-        message: "Unexpected MCP tool failure"
-      }
-    };
-    return {
-      isError: true,
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      structuredContent: payload
-    };
+    return internalPassageFailure(
+      options,
+      toolName,
+      error instanceof Error ? error.message : String(error)
+    );
   }
+}
+
+function internalPassageFailure(
+  options: Pick<AlayaMcpServerOptions, "warn">,
+  toolName: string,
+  error: string
+): CallToolResult {
+  options.warn?.("MCP passage response formatting failed", { error, toolName });
+  const payload = {
+    ok: false as const,
+    error: {
+      code: "INTERNAL" as const,
+      message: "Unexpected MCP tool failure"
+    }
+  };
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload
+  };
 }
 
 function isPassageEnvelopeCandidate(output: unknown): boolean {

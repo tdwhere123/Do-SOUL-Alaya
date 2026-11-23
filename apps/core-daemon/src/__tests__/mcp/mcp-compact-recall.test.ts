@@ -799,5 +799,41 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
       code: "CONFLICT",
       message: "Child delivery clock must match parent delivery clock"
     }));
+
+    // Order-independent deduplication for reversed label-to-target entries.
+    const offPageTarget2 = makeTarget("root-offpage-2");
+    const pair1 = store.recordChildDelivery({
+      workspaceId: "ws-1",
+      parentDeliveryId: "d-parent",
+      createChildDeliveryId: () => `child_${++seq}`,
+      entries: [
+        { label: "R01", sourceTarget: offPageTarget },
+        { label: "R02", sourceTarget: offPageTarget2 }
+      ]
+    });
+    const pair2 = store.recordChildDelivery({
+      workspaceId: "ws-1",
+      parentDeliveryId: "d-parent",
+      createChildDeliveryId: () => `child_${++seq}`,
+      entries: [
+        { label: "R02", sourceTarget: offPageTarget2 },
+        { label: "R01", sourceTarget: offPageTarget }
+      ]
+    });
+    expect(pair2.deliveryId).toBe(pair1.deliveryId);
+
+    // Ping-pong family navigation between parent and child reuses existing family bindings without LRU churn.
+    for (let i = 0; i < 260; i += 1) {
+      expect(store.findBindingInFamily("ws-1", firstChild.deliveryId, parentTarget)).toEqual({
+        deliveryId: "d-parent",
+        label: "R01"
+      });
+      expect(store.findBindingInFamily("ws-1", "d-parent", offPageTarget)).toEqual({
+        deliveryId: firstChild.deliveryId,
+        label: "R01"
+      });
+    }
+    expect(store.resolve("ws-1", "d-unrelated", "R01")).toMatchObject({ status: "found" });
+    expect(store.resolve("ws-1", "d-parent", "R01")).toMatchObject({ status: "found" });
   });
 });
