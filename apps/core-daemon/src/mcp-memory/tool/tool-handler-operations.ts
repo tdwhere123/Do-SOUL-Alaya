@@ -57,6 +57,7 @@ import type {
   McpMemoryToolHandlerDependencies
 } from "./tool-handler-types.js";
 import { throwIfAborted } from "@do-soul/alaya-engine-gateway";
+import type { RecallDeliveryLabelStore } from "../recall/recall-delivery-label-store.js";
 import { createVerifiedDeliverySourceObservation } from "../../runtime/recall-materialization/recall-materialization-source-receipt.js";
 
 export type GardenTaskOperations = Readonly<{
@@ -71,6 +72,7 @@ type McpMemoryOperationFactoryInput = Readonly<{
   readonly now: () => string;
   readonly generateId: () => string;
   readonly warn: (message: string, meta: Record<string, unknown>) => void;
+  readonly deliveryLabelStore?: RecallDeliveryLabelStore;
 }>;
 
 export type McpMemoryToolOperations = Readonly<{
@@ -117,7 +119,8 @@ export function createAgentSurfaceRegistrar(
 
 export function createMcpMemoryToolOperations(input: McpMemoryOperationFactoryInput): McpMemoryToolOperations {
   return {
-    openPointer: (request, context) => openPointer(input.deps, request, context, input.now, input.interpretationClock),
+    openPointer: (request, context) =>
+      openPointer(input.deps, request, context, input.now, input.interpretationClock, input.deliveryLabelStore),
     emitCandidateSignal: (request, context) => emitCandidateSignal(input, request, context),
     proposeMemoryUpdate: (request, context) => proposeMemoryUpdate(input.deps, request, context),
     reviewMemoryProposal: (request, context) => reviewMemoryProposal(input.deps, request, context),
@@ -136,8 +139,32 @@ async function openPointer(
   request: SoulOpenPointerRequest,
   context: McpMemoryToolCallContext,
   now: () => string,
-  interpretationClock?: string
+  interpretationClock?: string,
+  deliveryLabelStore?: RecallDeliveryLabelStore
 ): Promise<SoulOpenPointerResponse> {
+  if (request.delivery_id !== undefined && request.label !== undefined) {
+    if (deps.fieldSource === undefined) {
+      throw new ToolUnavailableError("Source target reader is not available.");
+    }
+    const resolved =
+      deliveryLabelStore?.resolve(context.workspaceId, request.delivery_id, request.label) ??
+      ({ status: "delivery_not_found" } as const);
+    if (resolved.status === "delivery_not_found") {
+      throw new ToolNotFoundError(`Recall delivery not found or expired: ${request.delivery_id}`);
+    }
+    if (resolved.status === "label_not_found") {
+      throw new ToolNotFoundError(`Recall label not found in delivery ${request.delivery_id}: ${request.label}`);
+    }
+    return await openWorkspaceSourceTarget({
+      reader: deps.fieldSource,
+      workspaceId: context.workspaceId,
+      sourceTarget: resolved.sourceTarget,
+      ...(request.start_offset === undefined ? {} : { startOffset: request.start_offset }),
+      ...(request.byte_budget === undefined ? {} : { byteBudget: request.byte_budget }),
+      ...(request.adjacent_turns === undefined ? {} : { adjacentTurns: request.adjacent_turns }),
+      evaluatedAsOf: resolved.asOf
+    });
+  }
   if (request.source_target !== undefined) {
     if (deps.fieldSource === undefined) {
       throw new ToolUnavailableError("Source target reader is not available.");

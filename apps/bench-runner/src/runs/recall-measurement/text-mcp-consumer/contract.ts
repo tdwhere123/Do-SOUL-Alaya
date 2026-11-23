@@ -25,26 +25,28 @@ export const TEXT_MCP_PLAIN_QUERY_RESTRICTION = [
 ].join(" ");
 export const TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION = [
   ...READ_TOOL_RESTRICTIONS,
-  "LIVE_TOOLS is projected to the callable read tools (soul.recall, soul.open_pointer) with unmodified instructions and read-tool schemas."
+  "LIVE_INSTRUCTIONS and LIVE_TOOLS are projected to the callable read-only subset (soul.recall, soul.open_pointer)."
 ].join(" ");
 export const TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION = [
   ...READ_TOOL_RESTRICTIONS,
-  "LIVE_TOOLS is projected to the callable read tools (soul.recall, soul.open_pointer). The displayed Recall instructions and schema reflect the plain-query capability profile."
+  "LIVE_INSTRUCTIONS and LIVE_TOOLS are projected to the callable read-only subset (soul.recall, soul.open_pointer) for the plain-query capability profile."
 ].join(" ");
 
 export const TEXT_MCP_ACTION_PROTOCOL = [
-  "Return only a JSON object, one of:",
-  '{"action":"read","tool":"soul.recall"|"soul.open_pointer","arguments":{...}}',
+  "Return ONLY one JSON object, either:",
+  '{"action":"read","tool":"soul.recall","arguments":{"query":"..."}}',
+  '{"action":"read","tool":"soul.open_pointer","arguments":{"delivery_id":"...","label":"R01","start_offset":171}} (or {"delivery_id":"...","label":"R17","adjacent_turns":2})',
   '{"action":"answer","text":"..."}',
-  "Pass tool arguments unchanged. Do not summarize, relabel, or clip MCP envelopes."
-].join(" ");
+  'Always wrap tool calls in {"action":"read","tool":...,"arguments":...}. Pass tool arguments unchanged. Do not summarize, relabel, or clip MCP envelopes.'
+].join("\n");
 
 export const TEXT_MCP_ANSWER_DISCIPLINE = [
   "Answer the user's question grounded strictly in the recalled sources.",
-  "1. Verify exact speaker, entity, and person attribution; if the recalled evidence does not support the asked fact or person, clearly say you don't know or that it is not mentioned rather than guessing or substituting another person.",
+  '1. Verify exact speaker, entity, and person attribution. For factual questions about an event, attribute, or specific person not supported by the sources (or attributed to a different person), clearly say you don\'t know rather than guessing or substituting another person. When the question explicitly asks what a person would likely think, prefer, or do (e.g., "would ... likely", preferences, or recommendations), give a concise inference grounded strictly in THAT specific person\'s stated traits, interests, or experiences in the sources.',
   "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `source_time.at` (its recorded event time), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.",
   "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.",
-  "4. Before giving up or answering from a truncated preview or incomplete clue, inspect listed `member_index` entries, open relevant lines or `adjacent_turns` via `soul.open_pointer`, or run a focused follow-up `soul.recall` for a missing bridge clue."
+  "4. Always call `soul.recall` first before answering. When a relevant result is truncated (`span.content_complete: false`, for example showing only the user's question without the assistant's reply, or `match.start_byte >= span.content_end`), do NOT answer \"I don't know\" yet — call `soul.open_pointer` with `{\"delivery_id\":\"<delivery_id>\",\"label\":\"<label>\",\"start_offset\":<span.content_end>}` to read the rest.",
+  "5. Before giving up on missing details or multi-hop clues, inspect listed `member_index` entries and open the best matching `label` via `soul.open_pointer` (using `\"adjacent_turns\": 2` when nearby rounds in the same session may hold the answer), or run a focused follow-up `soul.recall` using a bridge entity or clue from the recalled text."
 ].join("\n");
 
 /** Frozen-answer grants cover static windows. Adaptive MCP turns have no grant in this slice. */

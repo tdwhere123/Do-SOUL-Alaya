@@ -39,7 +39,7 @@ const ANSWER_SYSTEM_DEFAULT =
 export const ANSWER_SYSTEM_UNIVERSAL =
   "Answer the user's question grounded strictly in the provided sources.\n" +
   "Rules:\n" +
-  "1. Verify exact speaker, entity, and person attribution. If the provided evidence does not support the asked fact or person, clearly say you don't know or that it is not mentioned rather than guessing or substituting another person.\n" +
+  '1. Verify exact speaker, entity, and person attribution. For factual questions about an event, attribute, or specific person not supported by the sources (or attributed to a different person), clearly say you don\'t know rather than guessing or substituting another person. When the question explicitly asks what a person would likely think, prefer, or do (e.g., "would ... likely", preferences, or recommendations), give a concise inference grounded strictly in THAT specific person\'s stated traits, interests, or experiences in the sources.\n' +
   "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's recorded event time (its `recorded=` / `source_time.at` timestamp), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.\n" +
   "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.";
 

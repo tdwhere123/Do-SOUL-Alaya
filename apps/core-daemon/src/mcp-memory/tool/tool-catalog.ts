@@ -57,7 +57,7 @@ const loopSuffixByName: Readonly<Record<AlayaMemoryToolName, string>> = Object.f
   "soul.recall":
     "Use `result_kind_view: \"memory_only\"` if the consumer cannot parse `source_evidence`. The default `mixed` view supports both result kinds. For replayable expansion of a cut source, repeat the request with the returned `index.continuation` (or top-level `continuation` in compact view) and `payload_continuation` {schema_version:1, purpose:\"payload_expansion\", target: its index entry target (or source_target: results[i].source_target in compact view), start_offset: span.content_end} until `content_complete` is true. Retry the same continuation to replay its `delivery_id`. Use the returned `delivery_id` in soul.report_context_usage.",
   "soul.open_pointer":
-    "Use each adjacent_context entry’s own target, span, and source_time when citing surrounding dialogue.",
+    "Prefer { delivery_id, label } from the compact response; use each adjacent_context entry’s own target, span, and source_time when citing surrounding dialogue.",
   "soul.emit_candidate_signal":
     "This records candidate intent only; it does not create or mutate durable memory entries.",
   "soul.propose_memory_update":

@@ -348,6 +348,46 @@ describe("caller query_coordinates and open_pointer schemas", () => {
     expect(SoulOpenPointerRequestSchema.safeParse({ source_target: sourceTarget, adjacent_turns: 3 }).success).toBe(false);
     expect(SoulOpenPointerRequestSchema.safeParse({ source_target: sourceTarget, adjacent_turns: -1 }).success).toBe(false);
 
+    // Mode 3: delivery_id + label addressing (allows start_offset, byte_budget, adjacent_turns)
+    expect(SoulOpenPointerRequestSchema.parse({ delivery_id: "delivery_1", label: "R01" })).toEqual({
+      delivery_id: "delivery_1",
+      label: "R01"
+    });
+    expect(
+      SoulOpenPointerRequestSchema.parse({
+        delivery_id: "delivery_1",
+        label: "R17",
+        start_offset: 171,
+        byte_budget: 2048,
+        adjacent_turns: 2
+      })
+    ).toEqual({
+      delivery_id: "delivery_1",
+      label: "R17",
+      start_offset: 171,
+      byte_budget: 2048,
+      adjacent_turns: 2
+    });
+    expect(SoulOpenPointerRequestSchema.parse({ delivery_id: "delivery_1", label: "R100" }).label).toBe("R100");
+
+    // Half-specified, mixed, and malformed (delivery_id, label) requests must fail strictly.
+    for (const bad of [
+      { delivery_id: "delivery_1" },
+      { label: "R01" },
+      { delivery_id: "delivery_1", label: "R01", object_id: "mem-1" },
+      { delivery_id: "delivery_1", label: "R01", source_target: sourceTarget },
+      { delivery_id: "delivery_1", label: "R01", object_id: sourceTarget.root_id, source_target: sourceTarget },
+      { delivery_id: "delivery_1", object_id: "mem-1" },
+      { label: "R01", source_target: sourceTarget },
+      { delivery_id: "delivery_1", label: "R1" },
+      { delivery_id: "delivery_1", label: "r01" },
+      { delivery_id: "delivery_1", label: "M01" },
+      { delivery_id: "delivery_1", label: "R1000" },
+      { delivery_id: "", label: "R01" }
+    ]) {
+      expect(SoulOpenPointerRequestSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+    }
+
     const compactLine = {
       label: "R06",
       root_id: "rec-1",

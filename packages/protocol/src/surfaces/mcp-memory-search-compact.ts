@@ -114,6 +114,7 @@ const CompactSourceLookupReasonsSchema = z
 export const CompactMemorySearchResultSchema = z
   .object({
     rank: z.number().int().positive(),
+    label: z.string().regex(/^R\d{2,3}$/u).optional(),
     object_kind: NonEmptyStringSchema,
     object_id: NonEmptyStringSchema.optional(),
     text: NonEmptyStringSchema,
@@ -150,13 +151,6 @@ export const CompactRecallMemberIndexLineSchema = z
   })
   .strict()
   .superRefine((value, context) => {
-    if (value.source_target === undefined && value.root_id === undefined) {
-      context.addIssue({
-        code: "custom",
-        path: ["root_id"],
-        message: "compact member_index line requires root_id when source_target is absent"
-      });
-    }
     if (value.source_target !== undefined && value.root_id === value.source_target.root_id) {
       context.addIssue({
         code: "custom",
@@ -199,8 +193,14 @@ export type CompactMemorySearchResult = z.infer<typeof CompactMemorySearchResult
 export type CompactRecallMemberIndexLine = z.infer<typeof CompactRecallMemberIndexLineSchema>;
 export type SoulMemorySearchCompactResponse = z.infer<typeof SoulMemorySearchCompactResponseSchema>;
 
+type CompactRecallAddressMode = "label" | "source_target";
+
 /** Lossless reading projection of a full `soul.recall` wire response. Never mutates `wire`. */
-export function projectCompactRecallResponse(wire: SoulMemorySearchResponseWire): SoulMemorySearchCompactResponse {
+export function projectCompactRecallResponse(
+  wire: SoulMemorySearchResponseWire,
+  options?: Readonly<{ readonly address_mode?: CompactRecallAddressMode }>
+): SoulMemorySearchCompactResponse {
+  const addressMode = options?.address_mode ?? "label";
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
   const disclosureCodec = wire.index?.representation.disclosure_codec;
   const indexLookup = buildIndexEntryLookup(wire.index?.entries);
@@ -226,9 +226,9 @@ export function projectCompactRecallResponse(wire: SoulMemorySearchResponseWire)
       ...(disclosureCodec === undefined ? {} : { disclosure_codec: disclosureCodec })
     }),
     results: wire.results.map((row, offset) =>
-      projectCompactResult(row, consumeMatchingIndexEntry(row, indexLookup), offset + 1)),
+      projectCompactResult(row, consumeMatchingIndexEntry(row, indexLookup), offset + 1, addressMode)),
     ...(wire.member_index === undefined ? {} : {
-      member_index: wire.member_index.map(projectCompactMemberLine)
+      member_index: wire.member_index.map((line) => projectCompactMemberLine(line, addressMode))
     })
   });
 }
@@ -279,20 +279,22 @@ function consumeMatchingIndexEntry(
 function projectCompactResult(
   row: MemorySearchPageResultWire,
   indexEntry: IndexEntry | undefined,
-  rank: number
+  rank: number,
+  addressMode: CompactRecallAddressMode
 ): CompactMemorySearchResult {
   const isSource = row.target.kind === "source_evidence";
   const match = indexEntry?.navigation?.location;
   const support = indexEntry?.navigation?.evidence_variant?.support_span;
   return {
     rank,
+    ...(isSource && addressMode === "label" ? { label: `R${String(rank).padStart(2, "0")}` } : {}),
     object_kind: row.object_kind,
     ...(isSource || row.object_id === undefined ? {} : { object_id: row.object_id }),
     text: row.content_preview,
     ...(row.payload_available === undefined ? {} : { payload_available: row.payload_available }),
     ...(row.target.kind === "source_evidence"
       ? {
-          source_target: toCompactSourceTarget(row.target),
+          ...(addressMode === "source_target" ? { source_target: toCompactSourceTarget(row.target) } : {}),
           ...(row.target.span === undefined ? {} : { span: row.target.span })
         }
       : {
@@ -318,9 +320,21 @@ function projectCompactResult(
 }
 
 function projectCompactMemberLine(
-  line: NonNullable<SoulMemorySearchResponseWire["member_index"]>[number]
+  line: NonNullable<SoulMemorySearchResponseWire["member_index"]>[number],
+  addressMode: CompactRecallAddressMode
 ): CompactRecallMemberIndexLine {
   const sourceTarget = line.source_target === undefined ? undefined : toCompactSourceTarget(line.source_target);
+  if (addressMode === "label") {
+    return {
+      label: line.label,
+      ...(sourceTarget === undefined ? { root_id: line.root_id } : {}),
+      date: line.date,
+      line: line.line,
+      producer: line.producer,
+      ...(line.statement_ids === undefined ? {} : { statement_ids: line.statement_ids }),
+      in_pool: line.in_pool
+    };
+  }
   return {
     label: line.label,
     ...(sourceTarget !== undefined && sourceTarget.root_id === line.root_id ? {} : { root_id: line.root_id }),
@@ -397,8 +411,17 @@ function projectCompactSourceLookupReason(
   };
 }
 
+function isCompactSourceResult(
+  value: Readonly<{ object_kind: string; source_target?: SourceOpenTarget; label?: string }>
+): boolean {
+  if (value.source_target !== undefined) return true;
+  return value.label !== undefined
+    && (value.object_kind === "source_evidence" || value.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND);
+}
+
 function validateCompactResultShape(
   value: Readonly<{
+    label?: string;
     object_kind: string;
     source_target?: SourceOpenTarget;
     target?: CompactMemoryEntryTarget;
@@ -409,48 +432,28 @@ function validateCompactResultShape(
   }>,
   context: z.RefinementCtx
 ): void {
-  const isSource = value.source_target !== undefined;
-  if (isSource && value.target !== undefined) {
-    context.addIssue({ code: "custom", path: ["target"], message: "compact source result cannot carry target" });
+  const isSource = isCompactSourceResult(value);
+  const addIssue = (path: [string], message: string) => context.addIssue({ code: "custom", path, message });
+  if (value.label !== undefined && !isSource) {
+    addIssue(["label"], "compact label requires object_kind source_evidence or semantic_proof");
   }
-  if (!isSource && value.target === undefined) {
-    context.addIssue({ code: "custom", path: ["target"], message: "compact result requires source_target or target" });
-  }
-  if (isSource && value.object_id !== undefined) {
-    context.addIssue({ code: "custom", path: ["object_id"], message: "compact source result omits object_id" });
-  }
+  if (isSource && value.target !== undefined) addIssue(["target"], "compact source result cannot carry target");
+  if (!isSource && value.target === undefined) addIssue(["target"], "compact result requires source_target, label, or target");
+  if (isSource && value.object_id !== undefined) addIssue(["object_id"], "compact source result omits object_id");
   if (isSource && value.object_kind !== "source_evidence" && value.object_kind !== SOURCE_SEMANTIC_PROOF_OBJECT_KIND) {
-    context.addIssue({
-      code: "custom",
-      path: ["object_kind"],
-      message: "source_evidence target requires object_kind source_evidence or semantic_proof"
-    });
+    addIssue(["object_kind"], "source_evidence target requires object_kind source_evidence or semantic_proof");
   }
-  if (isSource && value.source_disclosure === undefined) {
-    context.addIssue({ code: "custom", path: ["source_disclosure"], message: "source result requires disclosure" });
-  }
-  if (!isSource && value.object_id === undefined) {
-    context.addIssue({ code: "custom", path: ["object_id"], message: "compact non-source result requires object_id" });
-  }
+  if (isSource && value.source_disclosure === undefined) addIssue(["source_disclosure"], "source result requires disclosure");
+  if (!isSource && value.object_id === undefined) addIssue(["object_id"], "compact non-source result requires object_id");
   if (!isSource && value.target !== undefined && value.object_id !== value.target.object_id) {
-    context.addIssue({
-      code: "custom",
-      path: ["object_id"],
-      message: "memory_entry object_id must match target.object_id"
-    });
+    addIssue(["object_id"], "memory_entry object_id must match target.object_id");
   }
   if (!isSource && value.target !== undefined && value.object_kind !== "memory_entry") {
-    context.addIssue({
-      code: "custom",
-      path: ["object_kind"],
-      message: "memory_entry target requires object_kind memory_entry"
-    });
+    addIssue(["object_kind"], "memory_entry target requires object_kind memory_entry");
   }
-  if (!isSource && value.span !== undefined) {
-    context.addIssue({ code: "custom", path: ["span"], message: "compact non-source result omits span" });
-  }
+  if (!isSource && value.span !== undefined) addIssue(["span"], "compact non-source result omits span");
   if (value.staged_warnings !== undefined && value.staged_warnings.length === 0) {
-    context.addIssue({ code: "custom", path: ["staged_warnings"], message: "compact result omits empty staged_warnings" });
+    addIssue(["staged_warnings"], "compact result omits empty staged_warnings");
   }
 }
 
@@ -461,6 +464,7 @@ function validateCompactPageDisclosures(
       source_disclosure?: z.infer<typeof SourceDisclosurePageSlotSchema>;
       source_time?: z.infer<typeof SourceDisclosedTimeSchema>;
       source_target?: SourceOpenTarget;
+      label?: string;
       object_kind: string;
     }[];
   }>,
@@ -473,7 +477,7 @@ function validateCompactPageDisclosures(
       source_disclosure: row.source_disclosure,
       source_time: row.source_time,
       object_kind: row.object_kind,
-      isSource: row.source_target !== undefined
+      isSource: isCompactSourceResult(row)
     }))
   }, context);
 }

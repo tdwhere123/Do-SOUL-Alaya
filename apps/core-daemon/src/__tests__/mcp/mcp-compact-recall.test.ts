@@ -33,10 +33,12 @@ import {
   SqliteEvidenceCapsuleRepo,
   SqliteFieldSourceRecordRepo,
   SqliteRelationAssertionRepo,
+  SqliteRelationRecallReader,
   SqliteSourceRootRecallReader,
   type StorageDatabase
 } from "@do-soul/alaya-storage";
 import { createMcpMemoryToolHandler } from "../../mcp-memory/tool/tool-handler.js";
+import { createRecallDeliveryLabelStore } from "../../mcp-memory/recall/recall-delivery-label-store.js";
 import { createAlayaMcpServer } from "../../mcp/server/mcp-server.js";
 import { materializeWorkspaceSessionStructuralRelations } from "../../runtime/garden-wiring/session-structural-relations.js";
 import { createDependencies } from "../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
@@ -65,7 +67,7 @@ function createAssertionService(database: StorageDatabase) {
 }
 
 describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
-  it("returns lossless compact soul.recall and passes results[0].source_target and member_index[0].source_target directly to soul.open_pointer", async () => {
+  it("returns zero-hash label-addressed compact soul.recall and opens both ranked and member_index labels via { delivery_id, label } byte-identically to source_target", async () => {
     const sources = [
       {
         id: "host-session:conv:r0",
@@ -78,6 +80,12 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         text: "Assistant: The third vault at Lantern Archive stays locked overnight.",
         eventTime: "2026-09-11T10:00:00.000Z",
         vector: [1, 0, 0]
+      },
+      {
+        id: "host-session:conv:r2",
+        text: "User: Ask the archivist at Lantern Archive before sunrise.",
+        eventTime: "2026-09-12T10:00:00.000Z",
+        vector: [1, 0, 0]
       }
     ];
 
@@ -85,12 +93,14 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
       const { database } = fixture;
       const r0 = fixture.targets.find((row) => row.source_id === sources[0]!.id)!.target.root_id;
       const r1 = fixture.targets.find((row) => row.source_id === sources[1]!.id)!.target.root_id;
+      const r2 = fixture.targets.find((row) => row.source_id === sources[2]!.id)!.target.root_id;
       const insertMsg = database.connection.prepare(
         `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
          VALUES (?, 'conv-key', ?, ?, 'session', 'conv', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
       );
       insertMsg.run(WS, "m-0", 0, sources[0]!.eventTime, sha256Hex("r0"), CLOCK, 0, r0);
       insertMsg.run(WS, "m-1", 1, sources[1]!.eventTime, sha256Hex("r1"), CLOCK, 1, r1);
+      insertMsg.run(WS, "m-2", 2, sources[2]!.eventTime, sha256Hex("r2"), CLOCK, 2, r2);
       await materializeWorkspaceSessionStructuralRelations({
         database,
         assertionService: createAssertionService(database),
@@ -104,7 +114,8 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         now: () => CLOCK,
         fieldSource: new SqliteSourceRootRecallReader(
           new SqliteFieldSourceRecordRepo(database, fieldContractSha256),
-          new SqliteEvidenceCapsuleRepo(database)
+          new SqliteEvidenceCapsuleRepo(database),
+          new SqliteRelationRecallReader(database)
         ),
         recallService: new RecallService({
           ...createDependencies().dependencies,
@@ -157,33 +168,125 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         expect(compactOutput.response_view).toBe("compact");
         expect(compactOutput).not.toHaveProperty("index");
         expect(compactOutput.results.length).toBeGreaterThan(0);
+        expect(compactOutput.results[0]!.label).toBe("R01");
         expect(compactOutput.results[0]!.text).toContain("Lantern Archive");
-        expect(compactOutput.results[0]!.source_target).toBeDefined();
-        expect(compactOutput.results[0]!.source_target).not.toHaveProperty("workspace_id");
+        expect(compactOutput.results[0]!.source_target).toBeUndefined();
         expect(compactOutput.member_index?.length).toBeGreaterThan(0);
-        expect(compactOutput.member_index![0]!.source_target).toBeDefined();
+        expect(compactOutput.member_index![0]!.source_target).toBeUndefined();
         expect(compactOutput.member_index![0]!).not.toHaveProperty("root_id");
+        expect(JSON.stringify(compactOutput.results)).not.toContain("sha256:");
+        expect(JSON.stringify(compactOutput.member_index)).not.toContain("sha256:");
 
-        const openRanked = await client.callTool({
+        const fullRankedTarget = fullOutput.results[0]!.target;
+        if (fullRankedTarget.kind !== "source_evidence") throw new Error("expected source_evidence target");
+        const compatRankedSourceTarget = {
+          root_kind: fullRankedTarget.root_kind,
+          root_id: fullRankedTarget.root_id,
+          source_version: fullRankedTarget.source_version,
+          content_digest: fullRankedTarget.content_digest,
+          ...(fullRankedTarget.evidence_object_id === null ? {} : { evidence_object_id: fullRankedTarget.evidence_object_id })
+        };
+
+        const openRankedByLabel = await client.callTool({
           name: "soul.open_pointer",
-          arguments: { source_target: compactOutput.results[0]!.source_target }
+          arguments: { delivery_id: compactOutput.delivery_id, label: compactOutput.results[0]!.label!, start_offset: 6 }
         });
-        expect(openRanked.isError).toBeUndefined();
+        expect(openRankedByLabel.isError).toBeUndefined();
+        const openRankedByTarget = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { source_target: compatRankedSourceTarget, start_offset: 6 }
+        });
+        expect(openRankedByTarget.isError).toBeUndefined();
         const rankedOpened = SoulOpenPointerResponseSchema.parse(
-          (openRanked.structuredContent as { ok: true; output: unknown }).output
+          (openRankedByLabel.structuredContent as { ok: true; output: unknown }).output
         );
+        expect(openRankedByLabel.structuredContent).toEqual(openRankedByTarget.structuredContent);
         expect(rankedOpened.content.content).toContain("Lantern Archive");
 
-        const openMember = await client.callTool({
+        const fullMemberTarget = fullOutput.member_index![0]!.source_target!;
+        const openMemberByLabel = await client.callTool({
           name: "soul.open_pointer",
-          arguments: { source_target: compactOutput.member_index![0]!.source_target }
+          arguments: {
+            delivery_id: compactOutput.delivery_id,
+            label: compactOutput.member_index![0]!.label,
+            adjacent_turns: 2
+          }
         });
-        expect(openMember.isError).toBeUndefined();
+        expect(openMemberByLabel.isError).toBeUndefined();
+        const openMemberByTarget = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { source_target: fullMemberTarget, adjacent_turns: 2 }
+        });
+        expect(openMemberByTarget.isError).toBeUndefined();
         const memberOpened = SoulOpenPointerResponseSchema.parse(
-          (openMember.structuredContent as { ok: true; output: unknown }).output
+          (openMemberByLabel.structuredContent as { ok: true; output: unknown }).output
         );
+        expect(openMemberByLabel.structuredContent).toEqual(openMemberByTarget.structuredContent);
         expect(memberOpened.content.content).toContain("Lantern Archive");
-        expect(memberOpened.content.content).not.toBe(rankedOpened.content.content);
+        expect(memberOpened.adjacent_context?.length).toBeGreaterThan(0);
+
+        // Full view delivery_id + label also resolves cleanly.
+        const openFromFullDelivery = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: fullOutput.delivery_id, label: "R01" }
+        });
+        expect(openFromFullDelivery.isError).toBeUndefined();
+
+        // Unknown label -> NOT_FOUND, stale/unknown delivery_id -> NOT_FOUND.
+        const badLabel = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: compactOutput.delivery_id, label: "R99" }
+        });
+        expect(badLabel.isError).toBe(true);
+        expect(badLabel.structuredContent).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+
+        const badDelivery = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: "delivery_missing", label: "R01" }
+        });
+        expect(badDelivery.isError).toBe(true);
+        expect(badDelivery.structuredContent).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+
+        // Wrong workspaceId (§29 Default Scope) -> NOT_FOUND.
+        const foreignCall = await handler.call({
+          toolName: "soul.open_pointer",
+          arguments: { delivery_id: compactOutput.delivery_id, label: "R01" },
+          context: {
+            workspaceId: "ws-foreign",
+            runId: null,
+            agentTarget: "codex",
+            sessionId: "foreign-session"
+          }
+        });
+        expect(foreignCall).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+
+        // Second delivery in the same session with its own R01 resolves independently.
+        const secondRecall = await client.callTool({
+          name: "soul.recall",
+          arguments: { ...baseArgs, query: "third vault", response_view: "compact" }
+        });
+        expect(secondRecall.isError).toBeUndefined();
+        const secondCompact = SoulMemorySearchCompactResponseSchema.parse(
+          (secondRecall.structuredContent as { ok: true; output: unknown }).output
+        );
+        expect(secondCompact.delivery_id).not.toBe(compactOutput.delivery_id);
+        const openFirstAgain = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: compactOutput.delivery_id, label: "R01" }
+        });
+        const openSecond = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: secondCompact.delivery_id, label: "R01" }
+        });
+        expect(openFirstAgain.isError).toBeUndefined();
+        expect(openSecond.isError).toBeUndefined();
+        const firstText = SoulOpenPointerResponseSchema.parse(
+          (openFirstAgain.structuredContent as { ok: true; output: unknown }).output
+        ).content.content;
+        const secondText = SoulOpenPointerResponseSchema.parse(
+          (openSecond.structuredContent as { ok: true; output: unknown }).output
+        ).content.content;
+        expect(firstText).not.toBe(secondText);
       } finally {
         await client.close();
         await server.close();
@@ -191,7 +294,7 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
     });
   }, 30_000);
 
-  it("replays payload expansion directly from compact results[0].source_target on a payload_only continuation while rejecting membership use with CONFLICT", async () => {
+  it("replays payload expansion via full-wire target and keeps replayed compact deliveries resolvable by { delivery_id, label } while rejecting membership misuse with CONFLICT", async () => {
     const slice = await openSourceSlice(() => undefined);
     try {
       const prefix = "needle first segment ";
@@ -254,9 +357,14 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
       };
 
       const deps = createDependencies().dependencies;
+      const reader = new SqliteSourceRootRecallReader(
+        new SqliteFieldSourceRecordRepo(slice.database, fieldContractSha256),
+        new SqliteEvidenceCapsuleRepo(slice.database)
+      );
       const handler = createMcpMemoryToolHandler({
         ...createDeps(),
         now: () => NOW,
+        fieldSource: reader,
         recallService: new RecallService({
           ...deps,
           now: () => NOW,
@@ -314,6 +422,24 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         );
         expect(prepCompact.continuation).not.toBeNull();
 
+        const firstFullCall = await client.callTool({
+          name: "soul.recall",
+          arguments: { ...baseArgs, response_view: "full", continuation: prepCompact.continuation }
+        });
+        expect(firstFullCall.isError, JSON.stringify(firstFullCall.content)).toBeUndefined();
+        const firstFullOutput = SoulMemorySearchResponseSchema.parse(
+          (firstFullCall.structuredContent as { ok: true; output: unknown }).output
+        );
+        const firstTarget = firstFullOutput.results[0]!.target;
+        if (firstTarget.kind !== "source_evidence") throw new Error("expected source_evidence");
+        const firstSourceTarget = {
+          root_kind: firstTarget.root_kind,
+          root_id: firstTarget.root_id,
+          source_version: firstTarget.source_version,
+          content_digest: firstTarget.content_digest,
+          ...(firstTarget.evidence_object_id === null ? {} : { evidence_object_id: firstTarget.evidence_object_id })
+        };
+
         const firstCall = await client.callTool({
           name: "soul.recall",
           arguments: { ...baseArgs, continuation: prepCompact.continuation }
@@ -328,8 +454,8 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         })).toBe("resource_rejected");
         expect(firstCompact.continuation).not.toBeNull();
         expect(firstCompact.results).toHaveLength(1);
-        expect(firstCompact.results[0]!.source_target).toBeDefined();
-        expect(firstCompact.results[0]!.source_target).not.toHaveProperty("workspace_id");
+        expect(firstCompact.results[0]!.label).toBe("R01");
+        expect(firstCompact.results[0]!.source_target).toBeUndefined();
         expect(firstCompact.results[0]!.span).toBeUndefined();
 
         // Using the payload_only continuation without payload_continuation must fail with CONFLICT.
@@ -346,14 +472,15 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         ) as { ok: false; error: { code: string } };
         expect(conflictPayload.error.code).toBe("CONFLICT");
 
-        // Passing results[0].source_target directly via payload_continuation expands the body cleanly.
+        // Passing source_target via payload_continuation expands the body cleanly,
+        // and both initial and replayed compact deliveries remain openable via { delivery_id, label }.
         const expandArgs = {
           ...baseArgs,
           continuation: firstCompact.continuation,
           payload_continuation: {
             schema_version: 1,
             purpose: "payload_expansion",
-            source_target: firstCompact.results[0]!.source_target,
+            source_target: firstSourceTarget,
             start_offset: 0,
             byte_budget: 1024
           }
@@ -384,6 +511,27 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
         expect(replayedCompact.page_purpose).toBe("retry");
         expect(replayedCompact.results).toEqual(expandedCompact.results);
 
+        // Replayed delivery stays resolvable via { delivery_id, label, start_offset }.
+        const openReplayedByLabel = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: {
+            delivery_id: replayedCompact.delivery_id,
+            label: replayedCompact.results[0]!.label!,
+            start_offset: expandedSpan.content_end,
+            byte_budget: 1024
+          }
+        });
+        expect(openReplayedByLabel.isError).toBeUndefined();
+        const openedTail = SoulOpenPointerResponseSchema.parse(
+          (openReplayedByLabel.structuredContent as { ok: true; output: unknown }).output
+        );
+        expect(openedTail.content.span?.content_start).toBe(expandedSpan.content_end);
+        expect(openedTail.content.content).toBe(
+          Buffer.from(body, "utf8")
+            .subarray(openedTail.content.span!.content_start, openedTail.content.span!.content_end)
+            .toString("utf8")
+        );
+
         // Continuing past content_end using the same source_target advances into the tail bytes.
         const tailCall = await client.callTool({
           name: "soul.recall",
@@ -393,7 +541,7 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
             payload_continuation: {
               schema_version: 1,
               purpose: "payload_expansion",
-              source_target: firstCompact.results[0]!.source_target,
+              source_target: firstSourceTarget,
               start_offset: expandedSpan.content_end,
               byte_budget: 1024
             }
@@ -418,4 +566,77 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
       slice.database.close();
     }
   }, 30_000);
+
+  it("enforces LRU eviction, workspace isolation, and label collision checks in RecallDeliveryLabelStore", () => {
+    const store = createRecallDeliveryLabelStore({ maxDeliveries: 2 });
+    const targetA = {
+      kind: "source_evidence" as const,
+      workspace_id: "ws-1",
+      root_kind: "source_record" as const,
+      root_id: "root-a",
+      source_version: "v1",
+      content_digest: sha256Hex("a"),
+      evidence_object_id: null
+    };
+    const targetB = {
+      ...targetA,
+      root_id: "root-b",
+      content_digest: sha256Hex("b")
+    };
+    const targetC = {
+      ...targetA,
+      root_id: "root-c",
+      content_digest: sha256Hex("c")
+    };
+    const wireRow = (target: typeof targetA) => ({
+      object_kind: "source_evidence",
+      target,
+      relevance_score: 0.9,
+      content_preview: "preview",
+      evidence_pointers: [],
+      selection_reason: "Requested",
+      source_channels: ["conditional_field"],
+      score_factors: { activation: 0.9, relevance: 0.9 },
+      budget_state: {
+        token_estimate: 10, max_entries: 10, max_total_tokens: 2000,
+        remaining_entries: 9, remaining_tokens: 1990, within_budget: true
+      }
+    });
+
+    store.record({ workspaceId: "ws-1", deliveryId: "d1", asOf: CLOCK, results: [wireRow(targetA)] });
+    store.record({ workspaceId: "ws-1", deliveryId: "d2", asOf: CLOCK, results: [wireRow(targetB)] });
+    // Refresh d1 via resolve so d2 becomes the oldest.
+    expect(store.resolve("ws-1", "d1", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-a" } });
+    // Recording d3 evicts d2, keeping d1 and d3.
+    store.record({ workspaceId: "ws-1", deliveryId: "d3", asOf: CLOCK, results: [wireRow(targetC)] });
+    expect(store.resolve("ws-1", "d2", "R01")).toEqual({ status: "delivery_not_found" });
+    expect(store.resolve("ws-1", "d1", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-a" } });
+    expect(store.resolve("ws-1", "d3", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-c" } });
+    expect(store.resolve("ws-2", "d1", "R01")).toEqual({ status: "delivery_not_found" });
+    expect(store.resolve("ws-1", "d1", "R09")).toEqual({ status: "label_not_found" });
+
+    // Conflicting member_index label throws AlayaError("CONFLICT").
+    expect(() =>
+      store.record({
+        workspaceId: "ws-1",
+        deliveryId: "d-conflict",
+        asOf: CLOCK,
+        results: [wireRow(targetA)],
+        memberIndex: [{
+          label: "R01",
+          root_id: "root-b",
+          date: null,
+          line: "Conflicting label",
+          producer: "first-message",
+          in_pool: true,
+          source_target: {
+            root_kind: "source_record",
+            root_id: "root-b",
+            source_version: "v1",
+            content_digest: sha256Hex("b")
+          }
+        }]
+      })
+    ).toThrow(/Duplicate label R01/u);
+  });
 });

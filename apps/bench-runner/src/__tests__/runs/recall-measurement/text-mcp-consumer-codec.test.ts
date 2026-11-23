@@ -867,12 +867,62 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
 
   const projected = projectLiveSurfaceForCaller(fullSurface, "caller_coordinates", "callable_read_only");
   expect(projected.tools.map((t) => (t as { name: string }).name)).toEqual(["soul.recall", "soul.open_pointer"]);
-  expect(projected.tools[0]).toEqual(fullDaemonTools.find((t) => t.name === "soul.recall"));
-  expect(projected.tools[1]).toEqual(fullDaemonTools.find((t) => t.name === "soul.open_pointer"));
+  const projectedRecall = projected.tools[0] as { description: string; inputSchema: { properties: Record<string, unknown> } };
+  const projectedOpenPointer = projected.tools[1] as { description: string; inputSchema: { properties: Record<string, unknown> } };
+  expect(Object.keys(projectedRecall.inputSchema.properties).sort()).toEqual([
+    "max_results",
+    "query",
+    "query_coordinates",
+    "response_view",
+    "since",
+    "until"
+  ]);
+  expect(projectedRecall.inputSchema.properties).not.toHaveProperty("interpretation_proposal");
+  expect(Object.keys(projectedOpenPointer.inputSchema.properties).sort()).toEqual([
+    "adjacent_turns",
+    "byte_budget",
+    "delivery_id",
+    "label",
+    "object_id",
+    "source_target",
+    "start_offset"
+  ]);
+
+  const plainProjected = projectLiveSurfaceForCaller(fullSurface, "plain_query", "callable_read_only");
+  const plainRecall = plainProjected.tools[0] as { inputSchema: { properties: Record<string, unknown> } };
+  expect(Object.keys(plainRecall.inputSchema.properties).sort()).toEqual([
+    "max_results",
+    "query",
+    "response_view",
+    "since",
+    "until"
+  ]);
+  expect(plainRecall.inputSchema.properties).not.toHaveProperty("interpretation_proposal");
+  expect(plainRecall.inputSchema.properties).not.toHaveProperty("query_coordinates");
 
   expect(readOnlyEncoded.systemPrompt).toContain(TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION);
   expect(plainReadOnlyEncoded.systemPrompt).toContain(TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION);
   expect(plainReadOnlyEncoded.systemPrompt).not.toContain("query_coordinates");
+
+  for (const prompt of [readOnlyEncoded.systemPrompt, plainReadOnlyEncoded.systemPrompt]) {
+    expect(prompt.length).toBeLessThan(6500);
+    for (const forbidden of [
+      "interpretation_proposal",
+      "payload_continuation",
+      "soul.capture_host_session",
+      "soul.emit_candidate_signal",
+      "soul.propose_memory_update",
+      "GARDEN HOST-WORKER LOOP",
+      "garden.list_pending_tasks",
+      "soul.report_context_usage"
+    ]) {
+      expect(prompt).not.toContain(forbidden);
+    }
+  }
+
+  // Legacy full/omitted tool_catalog_view remains unchanged and retains full tool schemas.
+  expect(legacyEncoded.systemPrompt).toContain("soul.capture_host_session");
+  expect(legacyEncoded.systemPrompt).toContain("interpretation_proposal");
 
   const savingsBytes =
     Buffer.byteLength(legacyEncoded.systemPrompt, "utf8") -

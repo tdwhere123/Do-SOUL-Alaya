@@ -9,6 +9,33 @@ import {
 
 const COORDINATE_FIELDS = ["query_coordinates", "interpretation_proposal"] as const;
 const MISPLACED_COORDINATE_FIELDS = ["question_time", "evidence_conditions", "evidence_relation"] as const;
+const CALLABLE_RECALL_BASE_FIELDS = ["query", "max_results", "since", "until", "response_view"] as const;
+const CALLABLE_RECALL_COORDINATE_FIELDS = [...CALLABLE_RECALL_BASE_FIELDS, "query_coordinates"] as const;
+const CALLABLE_OPEN_POINTER_FIELDS = [
+  "delivery_id",
+  "label",
+  "start_offset",
+  "adjacent_turns",
+  "byte_budget",
+  "source_target",
+  "object_id"
+] as const;
+
+const NON_CALLABLE_INSTRUCTION_PATTERNS = [
+  "soul.capture_host_session",
+  "soul.emit_candidate_signal",
+  "soul.propose_memory_update",
+  "Durable memory mutates",
+  "GARDEN HOST-WORKER LOOP",
+  "garden.list_pending_tasks",
+  "Only the agent target that claimed",
+  "soul.report_context_usage",
+  "payload_continuation",
+  "source_disclosure[5]",
+  "Optional caller coordinates on soul.recall "
+] as const;
+const FILTER_OR_COORDINATE_INSTRUCTION_RE = /\b(?:dimension|domain_tags)\b/u;
+const PLAIN_QUERY_COORDINATE_INSTRUCTION_RE = /\b(?:query_coordinates|evidence_conditions|evidence_relation|question_time|interpretation_proposal)\b/u;
 
 export type TextMcpPromptOptions = Readonly<{
   caller_capability_profile?: TextMcpCallerCapabilityProfile;
@@ -48,9 +75,16 @@ export function projectLiveSurfaceForCaller(
   const projectCallableReadOnly = toolCatalogView === "callable_read_only";
   if (profile !== "plain_query" && !hasHostInterpretation && !projectCallableReadOnly) return surface;
   const projected = structuredClone(surface) as TextMcpLiveSurface & { tools: unknown[] };
-  projected.tools = projectCallableReadOnly
-    ? projected.tools.filter(isCallableReadTool)
-    : projected.tools.filter((tool) => !isHostInterpretationTool(tool));
+  if (projectCallableReadOnly) {
+    projected.tools = projected.tools
+      .filter(isCallableReadTool)
+      .map((tool) => projectCallableReadOnlyTool(tool, profile));
+    if (typeof projected.instructions === "string") {
+      projected.instructions = projectCallableReadOnlyInstructions(projected.instructions, profile);
+    }
+    return projected;
+  }
+  projected.tools = projected.tools.filter((tool) => !isHostInterpretationTool(tool));
   if (profile === "plain_query") {
     if (typeof projected.instructions === "string") {
       projected.instructions = stripCallerCoordinateGuidance(projected.instructions);
@@ -70,6 +104,116 @@ function isHostInterpretationTool(tool: unknown): boolean {
 
 function stripCallerCoordinateGuidance(text: string): string {
   return text.split("\n").filter(line => !line.startsWith("Optional caller coordinates on soul.recall ")).join("\n");
+}
+
+function projectCallableReadOnlyInstructions(
+  text: string,
+  profile: TextMcpCallerCapabilityProfile | undefined
+): string {
+  return text
+    .split("\n")
+    .filter((line) => {
+      if (NON_CALLABLE_INSTRUCTION_PATTERNS.some((pattern) => line.includes(pattern))) return false;
+      if (FILTER_OR_COORDINATE_INSTRUCTION_RE.test(line)) return false;
+      if (line.startsWith('Start with soul.recall `{"query"')) return false;
+      if (line.startsWith("You SHOULD call soul.recall ")) return false;
+      if (profile === "plain_query" && PLAIN_QUERY_COORDINATE_INSTRUCTION_RE.test(line)) return false;
+      return true;
+    })
+    .join("\n");
+}
+
+function projectCallableReadOnlyTool(
+  tool: unknown,
+  profile: TextMcpCallerCapabilityProfile | undefined
+): unknown {
+  if (!isPlainObject(tool) || typeof tool.name !== "string") return tool;
+  const next = structuredClone(tool);
+  if (tool.name === "soul.recall") {
+    const keepFields = profile === "plain_query"
+      ? CALLABLE_RECALL_BASE_FIELDS
+      : CALLABLE_RECALL_COORDINATE_FIELDS;
+    next.description = profile === "plain_query"
+      ? 'Start with soul.recall {"query": "..."}. Parameters: query (string), max_results (int, default 10), since/until (ISO UTC), response_view ("compact"|"full"). Returns ranked results and optional member_index with delivery_id and R-labels.'
+      : 'Start with soul.recall {"query": "..."}. Optional query_coordinates: {"question_time":{"intervals":[{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]},"evidence_conditions":[{"statement":"...","speaker":"user"|"assistant","anchors":["..."]}],"evidence_relation":"derived"}. Parameters: query, max_results (default 10), since/until (ISO UTC), response_view ("compact"|"full").';
+    retainSchemaProperties(next, keepFields, {
+      since: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+      until: { anyOf: [{ type: "string", format: "date-time" }, { type: "null" }] },
+      ...(profile === "plain_query" ? {} : {
+        query_coordinates: {
+          type: "object",
+          properties: {
+            question_time: {
+              type: "object",
+              properties: {
+                intervals: {
+                  type: "array",
+                  items: { type: "object", properties: { start: { type: "string" }, end: { type: "string" } } }
+                }
+              }
+            },
+            evidence_conditions: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  statement: { type: "string" },
+                  speaker: { enum: ["user", "assistant"], type: "string" },
+                  anchors: { type: "array", items: { type: "string" } }
+                }
+              }
+            },
+            evidence_relation: { enum: ["derived"], type: "string" }
+          }
+        }
+      })
+    });
+    return next;
+  }
+  if (tool.name === "soul.open_pointer") {
+    next.description =
+      'Open a recalled passage or member_index entry via {"delivery_id": "...", "label": "R01"} (or "R17" from member_index), or source_target / object_id. When span.content_complete is false, pass start_offset: span.content_end. Use adjacent_turns: 1 | 2 for nearby turns. Read-only.';
+    retainSchemaProperties(next, CALLABLE_OPEN_POINTER_FIELDS, {
+      source_target: {
+        type: "object",
+        properties: {
+          root_kind: { enum: ["source_record", "evidence_capsule"], type: "string" },
+          root_id: { type: "string" },
+          source_version: { type: "string" },
+          content_digest: { type: "string" },
+          evidence_object_id: { type: "string", nullable: true }
+        }
+      }
+    });
+    return next;
+  }
+  return next;
+}
+
+function retainSchemaProperties(
+  tool: Record<string, unknown>,
+  allowedFields: readonly string[],
+  compactOverrides: Readonly<Record<string, unknown>>
+): void {
+  const schema = isPlainObject(tool.inputSchema)
+    ? tool.inputSchema
+    : isPlainObject(tool.input_schema)
+      ? tool.input_schema
+      : null;
+  if (schema === null) return;
+  const allowed = new Set(allowedFields);
+  if (isPlainObject(schema.properties)) {
+    for (const key of Object.keys(schema.properties)) {
+      if (!allowed.has(key)) {
+        delete schema.properties[key];
+      } else if (Object.hasOwn(compactOverrides, key)) {
+        schema.properties[key] = compactOverrides[key];
+      }
+    }
+  }
+  if (Array.isArray(schema.required)) {
+    schema.required = schema.required.filter((key) => typeof key === "string" && allowed.has(key));
+  }
 }
 
 export function resolveTextMcpRecallDispatch(input: Readonly<{

@@ -41,6 +41,7 @@ import {
 } from "./recall-result.js";
 import { buildRecallPolicy, dedupeDeliveredObjectIdentities, uniqueObjectIds } from "./recall-usage-recall-support.js";
 import { runProductionBoundRecall } from "./recall-bound-service.js";
+import type { RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
 import {
   emitContextUsageReportedTelemetry,
   emitRecallDeliveredTelemetry
@@ -170,6 +171,7 @@ export function createRecallHandler(params: Readonly<{
   readonly now: () => string;
   readonly warn: WarnPort;
   readonly generateId: () => string;
+  readonly deliveryLabelStore?: RecallDeliveryLabelStore;
 }>): RecallHandler {
   return (async function recall(
     request: SoulMemorySearchRequest,
@@ -221,6 +223,13 @@ async function executeRecall(
           onSnapshotChecked: () => recordDeliveryPinCost(recallResult)
         });
     }
+    params.deliveryLabelStore?.record({
+      workspaceId: context.workspaceId,
+      deliveryId: delivery.deliveryId,
+      asOf: response.index?.as_of ?? response.results[0]?.time_state ?? params.now(),
+      results: response.results,
+      ...(response.member_index === undefined ? {} : { memberIndex: response.member_index })
+    });
     await emitRecallDeliveredTelemetry(params, {
       deliveryId: delivery.deliveryId,
       query: request.query,

@@ -31,18 +31,33 @@ const SoulOpenPointerRequestShape = z
       const { kind, ...target } = raw;
       return target;
     }, SourceOpenTargetSchema).optional(),
+    delivery_id: BoundedIdSchema.optional(),
+    label: z.string().regex(/^R\d{2,3}$/u).optional(),
     start_offset: NonNegativeIntSchema.optional(),
     byte_budget: z.number().int().min(1).max(65536).optional(),
     adjacent_turns: z.number().int().min(0).max(2).optional()
   })
   .strict()
   .superRefine((value, context) => {
-    const hasObjectId = value.object_id !== undefined, hasSourceTarget = value.source_target !== undefined;
-    if (hasObjectId === hasSourceTarget) {
+    const hasObjectId = value.object_id !== undefined;
+    const hasSourceTarget = value.source_target !== undefined;
+    const hasDeliveryId = value.delivery_id !== undefined;
+    const hasLabel = value.label !== undefined;
+    if (hasDeliveryId !== hasLabel) {
       context.addIssue({
         code: "custom",
-        path: [hasObjectId ? "source_target" : "object_id"],
-        message: "soul.open_pointer requires exactly one of object_id or source_target"
+        path: [hasDeliveryId ? "label" : "delivery_id"],
+        message: "delivery_id and label must be provided together"
+      });
+      return;
+    }
+    const hasDeliveryLabel = hasDeliveryId && hasLabel;
+    const modeCount = Number(hasObjectId) + Number(hasSourceTarget) + Number(hasDeliveryLabel);
+    if (modeCount !== 1) {
+      context.addIssue({
+        code: "custom",
+        path: [modeCount === 0 ? "object_id" : hasSourceTarget ? "source_target" : "delivery_id"],
+        message: "soul.open_pointer requires exactly one of object_id, source_target, or (delivery_id and label)"
       });
       return;
     }
@@ -58,7 +73,7 @@ const SoulOpenPointerRequestShape = z
       context.addIssue({
         code: "custom",
         path: [invalidField],
-        message: "start_offset, byte_budget, and adjacent_turns are only valid with source_target"
+        message: "start_offset, byte_budget, and adjacent_turns require source_target or (delivery_id and label)"
       });
     }
   })
@@ -87,6 +102,7 @@ export const SoulOpenPointerRequestSchema = z.preprocess<
   z.input<typeof SoulOpenPointerRequestShape>
 >((raw: unknown) => {
   if (!isPlainOwnRecord(raw) || !Object.hasOwn(raw, "object_id") || !Object.hasOwn(raw, "source_target")) return raw;
+  if (raw.delivery_id !== undefined || raw.label !== undefined) return raw;
   if (typeof raw.object_id !== "string" || !isPlainOwnRecord(raw.source_target)) return raw;
   if (!matchesRedundantSourceTargetId(raw.object_id, raw.source_target)) return raw;
   const { object_id: _redundantTargetId, ...normalized } = raw;

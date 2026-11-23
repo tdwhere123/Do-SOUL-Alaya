@@ -310,17 +310,12 @@ describe("compact soul.recall protocol contract", () => {
 
     const r0 = parsed.results[0]!;
     expect(r0.rank).toBe(1);
+    expect(r0.label).toBe("R01");
     expect(r0.text).toBe("User: We visited Lantern Archive.");
-    expect(r0.source_target).toEqual({
-      root_kind: "source_record",
-      root_id: "root-a",
-      source_version: "v1",
-      content_digest: DIGEST_A,
-      evidence_object_id: "ev-a"
-    });
-    expect(r0.source_target).not.toHaveProperty("workspace_id");
-    expect(SoulOpenPointerRequestSchema.parse({ source_target: r0.source_target })).toEqual({
-      source_target: r0.source_target
+    expect(r0.source_target).toBeUndefined();
+    expect(SoulOpenPointerRequestSchema.parse({ delivery_id: parsed.delivery_id, label: r0.label })).toEqual({
+      delivery_id: parsed.delivery_id,
+      label: "R01"
     });
     expect(r0.span).toEqual(targetA.span);
     expect(r0.match).toEqual({ start_byte: 10, end_byte: 25 });
@@ -331,40 +326,61 @@ describe("compact soul.recall protocol contract", () => {
     expect(r0).not.toHaveProperty("evidence_pointers");
     for (const omitted of [
       "budget_state", "program_state", "output_binding", "score_factors",
-      "hypothesis_id", "source_channels", "selection_reason", "time_state"
+      "hypothesis_id", "source_channels", "selection_reason", "time_state", "source_target"
     ]) {
       expect(r0).not.toHaveProperty(omitted);
     }
 
     const r1 = parsed.results[1]!;
-    expect(r1.source_target).toEqual({
-      root_kind: "source_record",
-      root_id: "root-b",
-      source_version: "v1",
-      content_digest: DIGEST_B
-    });
-    expect(r1.source_target).not.toHaveProperty("evidence_object_id");
+    expect(r1.label).toBe("R02");
+    expect(r1.source_target).toBeUndefined();
     expect(r1.source_disclosure).toEqual(deltaB);
     expect(r1.evidence_pointers).toEqual(["ptr-1"]);
-    expect(SoulOpenPointerRequestSchema.parse({ source_target: r1.source_target })).toEqual({
-      source_target: r1.source_target
+    expect(SoulOpenPointerRequestSchema.parse({ delivery_id: parsed.delivery_id, label: r1.label })).toEqual({
+      delivery_id: parsed.delivery_id,
+      label: "R02"
     });
 
     const r2 = parsed.results[2]!;
+    expect(r2.label).toBeUndefined();
     expect(r2.object_id).toBe("mem-1");
     expect(r2.target).toEqual({ kind: "memory_entry", object_id: "mem-1", source_revision: "rev-1" });
     expect(r2.target).not.toHaveProperty("workspace_id");
 
     expect(parsed.member_index?.[0]).not.toHaveProperty("root_id");
-    expect(parsed.member_index?.[0]?.source_target).toEqual({
+    expect(parsed.member_index?.[0]).not.toHaveProperty("source_target");
+    expect(parsed.member_index?.[0]?.label).toBe("R04");
+    expect(SoulOpenPointerRequestSchema.parse({
+      delivery_id: parsed.delivery_id,
+      label: parsed.member_index?.[0]?.label
+    })).toEqual({ delivery_id: parsed.delivery_id, label: "R04" });
+    expect(parsed.member_index?.[1]?.root_id).toBe("root-m2");
+    expect(JSON.stringify(parsed.results)).not.toContain("sha256:");
+    expect(JSON.stringify(parsed.member_index)).not.toContain("sha256:");
+
+    // Explicit compatibility mode preserves source_target on results and member_index.
+    const sourceTargetCompat = projectCompactRecallResponse(wire, { address_mode: "source_target" });
+    expect(sourceTargetCompat.results[0]!.source_target).toEqual({
+      root_kind: "source_record",
+      root_id: "root-a",
+      source_version: "v1",
+      content_digest: DIGEST_A,
+      evidence_object_id: "ev-a"
+    });
+    expect(sourceTargetCompat.results[0]!.label).toBeUndefined();
+    expect(sourceTargetCompat.results[1]!.source_target).toEqual({
+      root_kind: "source_record",
+      root_id: "root-b",
+      source_version: "v1",
+      content_digest: DIGEST_B
+    });
+    expect(sourceTargetCompat.member_index?.[0]).not.toHaveProperty("root_id");
+    expect(sourceTargetCompat.member_index?.[0]?.source_target).toEqual({
       root_kind: "source_record",
       root_id: "root-m1",
       source_version: "v1",
       content_digest: DIGEST_C
     });
-    expect(SoulOpenPointerRequestSchema.parse({ source_target: parsed.member_index?.[0]?.source_target }))
-      .toBeDefined();
-    expect(parsed.member_index?.[1]?.root_id).toBe("root-m2");
   });
 
   it("accepts compact source_target payload_continuation on SoulMemorySearchRequestSchema without workspace_id and enforces strict mutual exclusion and span/dependency rules", () => {
@@ -701,12 +717,18 @@ describe("compact soul.recall protocol contract", () => {
     });
 
     const compact = projectCompactRecallResponse(wire);
-    expect(compact.results[0]!.source_target?.root_id).toBe("root-b");
+    expect(compact.results[0]!.label).toBe("R01");
+    expect(compact.results[0]!.source_target).toBeUndefined();
     expect(compact.results[0]!.match).toEqual({ start_byte: 25, end_byte: 40 });
     expect(compact.results[0]!.support).toEqual({ start_byte: 200, end_byte: 260 });
-    expect(compact.results[1]!.source_target?.root_id).toBe("root-a");
+    expect(compact.results[1]!.label).toBe("R02");
+    expect(compact.results[1]!.source_target).toBeUndefined();
     expect(compact.results[1]!.match).toEqual({ start_byte: 5, end_byte: 15 });
     expect(compact.results[1]!.support).toEqual({ start_byte: 100, end_byte: 140 });
+
+    const compactCompat = projectCompactRecallResponse(wire, { address_mode: "source_target" });
+    expect(compactCompat.results[0]!.source_target?.root_id).toBe("root-b");
+    expect(compactCompat.results[1]!.source_target?.root_id).toBe("root-a");
   });
 
   it("omits workspace_id from nested source_lookup_reasons and product_updates while preserving all non-workspace target fields", () => {
@@ -1177,5 +1199,141 @@ describe("compact soul.recall protocol contract", () => {
     const compact = projectCompactRecallResponse(wire);
     expect(compact.results[0]!.match).toBeUndefined();
     expect(compact.results[0]!.support).toBeUndefined();
+  });
+
+  it("strictly validates label-addressed compact source results and member_index lines while rejecting invalid shapes", () => {
+    const conditionalSupportDisclosure = [
+      1, "original_body", "checked_record", null, CLOCK, TIME_A,
+      { kind: "open", from: TIME_A.at }, "within_interval",
+      { kind: "conditional_support", qualification: "not_world_claim" }
+    ] as const;
+
+    const validLabelCompact = SoulMemorySearchCompactResponseSchema.parse({
+      response_view: "compact",
+      delivery_id: "delivery_label_only",
+      total_count: 2,
+      results: [
+        {
+          rank: 1,
+          label: "R01",
+          object_kind: "source_evidence",
+          text: "User: We visited Lantern Archive.",
+          source_time: TIME_A,
+          source_disclosure: FULL_DISCLOSURE_A
+        },
+        {
+          rank: 2,
+          label: "R02",
+          object_kind: "semantic_proof",
+          text: "Assistant: Vault 3.",
+          source_time: TIME_A,
+          source_disclosure: conditionalSupportDisclosure
+        }
+      ],
+      member_index: [
+        {
+          label: "R03",
+          date: "2026-05-03",
+          line: "Next round summary",
+          producer: "source-statements-v1",
+          in_pool: true
+        }
+      ]
+    });
+    expect(validLabelCompact.results[0]!.label).toBe("R01");
+    expect(validLabelCompact.member_index?.[0]?.label).toBe("R03");
+
+    // Rejects missing source_disclosure on label-addressed source_evidence.
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_label_no_disc",
+      total_count: 1,
+      results: [{ rank: 1, label: "R01", object_kind: "source_evidence", text: "No disclosure" }]
+    }).success).toBe(false);
+
+    // Rejects contradicting proof_use on label-addressed source_evidence and semantic_proof.
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_label_bad_proof",
+      total_count: 1,
+      results: [{
+        rank: 1,
+        label: "R01",
+        object_kind: "source_evidence",
+        text: "Bad proof_use",
+        source_time: TIME_A,
+        source_disclosure: conditionalSupportDisclosure
+      }]
+    }).success).toBe(false);
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_label_bad_sem_proof",
+      total_count: 1,
+      results: [{
+        rank: 1,
+        label: "R01",
+        object_kind: "semantic_proof",
+        text: "Bad source_only on semantic_proof",
+        source_time: TIME_A,
+        source_disclosure: FULL_DISCLOSURE_A
+      }]
+    }).success).toBe(false);
+
+    // Rejects object_id on label-addressed source result, target mixing, label on memory_entry, and workspace_id.
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_label_obj_id",
+      total_count: 1,
+      results: [{
+        rank: 1,
+        label: "R01",
+        object_id: "minted-1",
+        object_kind: "source_evidence",
+        text: "Bad object_id",
+        source_time: TIME_A,
+        source_disclosure: FULL_DISCLOSURE_A
+      }]
+    }).success).toBe(false);
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_label_mem_target",
+      total_count: 1,
+      results: [{
+        rank: 1,
+        label: "R01",
+        object_kind: "source_evidence",
+        target: { kind: "memory_entry", object_id: "mem-1", source_revision: "rev-1" },
+        text: "Mixed target",
+        source_time: TIME_A,
+        source_disclosure: FULL_DISCLOSURE_A
+      }]
+    }).success).toBe(false);
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_label_on_mem",
+      total_count: 1,
+      results: [{
+        rank: 1,
+        label: "R01",
+        object_id: "mem-1",
+        object_kind: "memory_entry",
+        target: { kind: "memory_entry", object_id: "mem-1", source_revision: "rev-1" },
+        text: "Label on memory_entry"
+      }]
+    }).success).toBe(false);
+    expect(SoulMemorySearchCompactResponseSchema.safeParse({
+      response_view: "compact",
+      delivery_id: "delivery_label_ws",
+      total_count: 0,
+      results: [],
+      member_index: [{
+        label: "R03",
+        workspace_id: "ws-leak",
+        date: null,
+        line: "Leak",
+        producer: "first-message",
+        in_pool: false
+      }]
+    }).success).toBe(false);
   });
 });
