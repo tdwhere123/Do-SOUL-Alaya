@@ -7,7 +7,8 @@ import { readBenchMcpToolOutput } from "../../../harness/daemon/runtime/daemon-m
 import { SemanticChainConfigSchema } from "../../recall-measurement/contract.js";
 import {
   TextMcpCallerCapabilityProfileSchema,
-  TextMcpCeilingsSchema
+  TextMcpCeilingsSchema,
+  TextMcpToolCatalogViewSchema
 } from "../../recall-measurement/text-mcp-consumer/contract.js";
 import { executeTextMcpConsumer } from "../../recall-measurement/text-mcp-consumer/execute.js";
 import { openAiBatchDigest } from "../plan.js";
@@ -20,7 +21,8 @@ import {
 const StrictLiveMcpRecallDefaultsSchema = z
   .object({
     result_kind_view: z.literal("source_only").optional(),
-    source_observed_at: IsoDatetimeStringSchema.optional()
+    source_observed_at: IsoDatetimeStringSchema.optional(),
+    response_view: z.enum(["full", "compact"]).optional()
   })
   .strict();
 
@@ -34,6 +36,7 @@ export const OpenAiLiveMcpItemSchema = z
     gold_answer: z.string().default(""),
     config: SemanticChainConfigSchema,
     caller_capability_profile: TextMcpCallerCapabilityProfileSchema.default("plain_query"),
+    tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
     host_issued_initial_recall: z.boolean().default(false),
     ceilings: TextMcpCeilingsSchema.default({
       max_model_turns: 6,
@@ -69,6 +72,7 @@ export interface OpenAiLiveMcpCheckpointRow {
   readonly payload_continuation_calls: number;
   readonly public_errors: number;
   readonly ranked_results_gt0: number;
+  readonly member_index_entries?: number;
   readonly coordinates_supplied: number;
   readonly prompt_tokens: number;
   readonly cached_tokens: number;
@@ -167,6 +171,7 @@ export async function runOpenAiLiveMcpCohort(input: {
           model_kind: "scripted",
           ceilings: item.ceilings,
           caller_capability_profile: item.caller_capability_profile,
+          ...(item.tool_catalog_view === undefined ? {} : { tool_catalog_view: item.tool_catalog_view }),
           ...(item.question_date.length > 0 ? { question_date: item.question_date } : {}),
           recall_dispatch_defaults: effectiveDefaults
         },
@@ -245,12 +250,13 @@ function loadCheckpointRows(path: string): OpenAiLiveMcpCheckpointRow[] {
   return rows;
 }
 
-function summarizeLiveMcpEvents(events: readonly Record<string, unknown>[]) {
+export function summarizeLiveMcpEvents(events: readonly Record<string, unknown>[]) {
   let soul_recall_calls = 0;
   let open_pointer_calls = 0;
   let payload_continuation_calls = 0;
   let public_errors = 0;
   let ranked_results_gt0 = 0;
+  let member_index_entries = 0;
   let coordinates_supplied = 0;
   for (const event of events) {
     if (event.kind !== "mcp_call" && event.kind !== "host_setup") continue;
@@ -262,8 +268,14 @@ function summarizeLiveMcpEvents(events: readonly Record<string, unknown>[]) {
       if (args.query_coordinates !== undefined || args.interpretation_proposal !== undefined) {
         coordinates_supplied += 1;
       }
-      if (event.response_state === "received" && countRecallResults(event.envelope) > 0) {
-        ranked_results_gt0 += 1;
+      if (event.response_state === "received") {
+        const output = readRecallOutput(event.envelope);
+        if (Array.isArray(output?.results) && output.results.length > 0) {
+          ranked_results_gt0 += 1;
+        }
+        if (Array.isArray(output?.member_index)) {
+          member_index_entries += output.member_index.length;
+        }
       }
     } else if (event.tool === "soul.open_pointer") {
       open_pointer_calls += 1;
@@ -275,16 +287,32 @@ function summarizeLiveMcpEvents(events: readonly Record<string, unknown>[]) {
     payload_continuation_calls,
     public_errors,
     ranked_results_gt0,
+    member_index_entries,
     coordinates_supplied
   };
 }
 
-function countRecallResults(envelope: unknown): number {
+type RecallTelemetryOutput = Readonly<{
+  readonly results?: readonly unknown[];
+  readonly member_index?: readonly unknown[];
+}>;
+
+function readRecallOutput(envelope: unknown): RecallTelemetryOutput | undefined {
   try {
-    const output = readBenchMcpToolOutput<{ readonly results?: readonly unknown[] }>("soul.recall", envelope);
-    return Array.isArray(output?.results) ? output.results.length : 0;
+    return readBenchMcpToolOutput<RecallTelemetryOutput>("soul.recall", envelope);
   } catch {
-    return 0;
+    if (!isRecord(envelope) || !Array.isArray(envelope.content)) return undefined;
+    const first = envelope.content[0];
+    if (!isRecord(first) || first.type !== "text" || typeof first.text !== "string") return undefined;
+    try {
+      const parsed = JSON.parse(first.text) as unknown;
+      if (isRecord(parsed) && parsed.ok === true && isRecord(parsed.output)) {
+        return parsed.output as RecallTelemetryOutput;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
   }
 }
 

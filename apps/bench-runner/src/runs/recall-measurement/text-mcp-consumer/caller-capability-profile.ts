@@ -1,6 +1,10 @@
 import { canonicalJson } from "@do-soul/alaya-protocol";
-import type {
-  TextMcpCallerCapabilityProfile, TextMcpLiveSurface, TextMcpRecallDispatchDefaults
+import {
+  isAllowedTextMcpReadTool,
+  type TextMcpCallerCapabilityProfile,
+  type TextMcpLiveSurface,
+  type TextMcpRecallDispatchDefaults,
+  type TextMcpToolCatalogView
 } from "./contract.js";
 
 const COORDINATE_FIELDS = ["query_coordinates", "interpretation_proposal"] as const;
@@ -8,6 +12,7 @@ const MISPLACED_COORDINATE_FIELDS = ["question_time", "evidence_conditions", "ev
 
 export type TextMcpPromptOptions = Readonly<{
   caller_capability_profile?: TextMcpCallerCapabilityProfile;
+  tool_catalog_view?: TextMcpToolCatalogView;
   question_date?: string;
   recall_dispatch_defaults?: TextMcpRecallDispatchDefaults;
 }>;
@@ -26,6 +31,8 @@ export function textMcpPromptOptions(value: TextMcpPromptOptions): TextMcpPrompt
   return {
     ...(value.caller_capability_profile === undefined
       ? {} : { caller_capability_profile: value.caller_capability_profile }),
+    ...(value.tool_catalog_view === undefined
+      ? {} : { tool_catalog_view: value.tool_catalog_view }),
     ...(value.question_date === undefined ? {} : { question_date: value.question_date }),
     ...(value.recall_dispatch_defaults === undefined
       ? {} : { recall_dispatch_defaults: value.recall_dispatch_defaults })
@@ -33,12 +40,17 @@ export function textMcpPromptOptions(value: TextMcpPromptOptions): TextMcpPrompt
 }
 
 export function projectLiveSurfaceForCaller(
-  surface: TextMcpLiveSurface, profile: TextMcpCallerCapabilityProfile | undefined
+  surface: TextMcpLiveSurface,
+  profile: TextMcpCallerCapabilityProfile | undefined,
+  toolCatalogView?: TextMcpToolCatalogView
 ): TextMcpLiveSurface {
   const hasHostInterpretation = surface.tools.some(isHostInterpretationTool);
-  if (profile !== "plain_query" && !hasHostInterpretation) return surface;
+  const projectCallableReadOnly = toolCatalogView === "callable_read_only";
+  if (profile !== "plain_query" && !hasHostInterpretation && !projectCallableReadOnly) return surface;
   const projected = structuredClone(surface) as TextMcpLiveSurface & { tools: unknown[] };
-  projected.tools = projected.tools.filter((tool) => !isHostInterpretationTool(tool));
+  projected.tools = projectCallableReadOnly
+    ? projected.tools.filter(isCallableReadTool)
+    : projected.tools.filter((tool) => !isHostInterpretationTool(tool));
   if (profile === "plain_query") {
     if (typeof projected.instructions === "string") {
       projected.instructions = stripCallerCoordinateGuidance(projected.instructions);
@@ -46,6 +58,10 @@ export function projectLiveSurfaceForCaller(
     projected.tools = projected.tools.map(projectRecallTool);
   }
   return projected;
+}
+
+function isCallableReadTool(tool: unknown): boolean {
+  return isPlainObject(tool) && typeof tool.name === "string" && isAllowedTextMcpReadTool(tool.name);
 }
 
 function isHostInterpretationTool(tool: unknown): boolean {
@@ -85,6 +101,9 @@ export function applyRecallDispatchDefaults(
   }
   if (defaults.source_observed_at !== undefined) {
     effective.source_observed_at = effective.source_observed_at ?? defaults.source_observed_at;
+  }
+  if (defaults.response_view !== undefined && effective.response_view === undefined) {
+    effective.response_view = defaults.response_view;
   }
   return effective;
 }

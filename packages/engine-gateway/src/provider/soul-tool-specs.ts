@@ -49,7 +49,7 @@ export const soulToolDefs: readonly SoulToolSpec[] = [
     name: "soul.recall",
     description: [
       ...SOUL_RECALL_CALLER_GUIDANCE,
-      "Use at the start of any turn that may benefit from prior memory. Recall a structured information index with association milligrades, completeness dimensions, unknown-cause claims, and a delivery id. `max_results` defaults to 10 and sets the page budget. Send `index.continuation` back as `continuation` for the next page. Optional `since` / `until` remain hard time filters. `recent_turn` is ignored for extraction. The first page may add `member_index` summaries of further members. `in_pool` members arrive on later pages, and `statement_ids` are optional."
+      "Use at the start of any turn that may benefit from prior memory. Recall a structured information index with association milligrades, completeness dimensions, unknown-cause claims, and a delivery id. `max_results` defaults to 10 and sets the page budget. Pass `response_view: \"compact\"` for the lossless compact response view (omits diagnostic index scaffolding while preserving text, timestamps, continuations, warnings, and openable source targets). Send `index.continuation` (or top-level `continuation` in compact view) back as `continuation` for the next page. Optional `since` / `until` remain hard time filters. `recent_turn` is ignored for extraction. The first page may add `member_index` summaries of further members. `in_pool` members arrive on later pages, and `statement_ids` are optional."
     ].join("\n"),
     parametersSchema: SoulMemorySearchRequestSchema
   },

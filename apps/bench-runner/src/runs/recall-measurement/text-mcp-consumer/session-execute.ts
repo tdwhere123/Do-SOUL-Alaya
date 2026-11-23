@@ -15,7 +15,7 @@ import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../ordinary/
 import { decodeTextMcpAction, TEXT_MCP_ACTION_SCHEMA_NAME } from "./codec.js";
 import {
   TextMcpCallerCapabilityProfileSchema, TextMcpCeilingsSchema, TextMcpConsumerQuerySchema, TextMcpLiveSurfaceSchema,
-  TextMcpRecallDispatchDefaultsSchema, isUnresolvedTextMcpDelivery
+  TextMcpRecallDispatchDefaultsSchema, TextMcpToolCatalogViewSchema, isUnresolvedTextMcpDelivery
 } from "./contract.js";
 import {
   recallDispatchEventFields, resolveTextMcpRecallDispatch, textMcpPromptOptions, type TextMcpPromptOptions
@@ -169,6 +169,7 @@ function parseConsumer(value: unknown, grant: TextMcpProviderSessionGrant): Sess
     config: z.unknown(), root: z.string().min(1), query: TextMcpConsumerQuerySchema,
     host_issued_initial_recall: z.boolean(), ceilings: TextMcpCeilingsSchema,
     caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+    tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
     question_date: z.string().min(1).optional(),
     recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional(),
     shared_initial_turn1: SharedInitialTurnSchema

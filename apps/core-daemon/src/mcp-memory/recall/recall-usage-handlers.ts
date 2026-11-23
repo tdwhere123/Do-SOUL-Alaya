@@ -15,11 +15,13 @@ import {
   TaskObjectSurfaceSchema,
   UsageReportSchema,
   indexEntryCacheKey,
+  projectCompactRecallResponse,
   type ContextDeliveryRecord,
   type MemoryEntry,
   type RecallCandidate,
   type RecallPolicy,
   type SoulActiveConstraint,
+  type SoulMemorySearchCompactResponse,
   type SoulMemorySearchDegradationReason,
   type SoulMemorySearchRequest,
   type SoulMemorySearchResponse,
@@ -152,18 +154,29 @@ export interface RecallUsageHandlerDependencies {
 
 export type WarnPort = (message: string, meta: Record<string, unknown>) => void;
 
+export interface RecallHandler {
+  (
+    request: SoulMemorySearchRequest & { readonly response_view: "compact" },
+    context: RecallUsageToolCallContext
+  ): Promise<SoulMemorySearchCompactResponse>;
+  (
+    request: SoulMemorySearchRequest,
+    context: RecallUsageToolCallContext
+  ): Promise<SoulMemorySearchResponseWire>;
+}
+
 export function createRecallHandler(params: Readonly<{
   readonly deps: RecallUsageHandlerDependencies;
   readonly now: () => string;
   readonly warn: WarnPort;
   readonly generateId: () => string;
-}>) {
-  return async function recall(
+}>): RecallHandler {
+  return (async function recall(
     request: SoulMemorySearchRequest,
     context: RecallUsageToolCallContext
   ) {
     return await executeRecall(params, request, context);
-  };
+  }) as RecallHandler;
 }
 
 type RecallHandlerParams = Parameters<typeof createRecallHandler>[0];
@@ -174,7 +187,7 @@ async function executeRecall(
   params: RecallHandlerParams,
   request: SoulMemorySearchRequest,
   context: RecallUsageToolCallContext
-): Promise<SoulMemorySearchResponseWire> {
+): Promise<SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse> {
   const recallStartedAt = Date.now();
   const taskSurface = buildTaskSurface(request, params.generateId);
   const policyOverride = buildRecallPolicy(request, taskSurface.runtime_id, params.generateId());
@@ -215,7 +228,7 @@ async function executeRecall(
       latencyMs: Date.now() - recallStartedAt,
       context
     });
-    return response;
+    return request.response_view === "compact" ? projectCompactRecallResponse(response) : response;
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
     throw error;

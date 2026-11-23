@@ -56,7 +56,7 @@ async function runTextMcpConsumer(
   const mapping = mapOrdinaryRecallScope(config.authorized_scopes);
   if (input.host_issued_initial_recall && mapping.status === "not_run") {
     return freezeExecution(emptyExecution(config, { outcome: "not_run", reason: mapping.reason }, false, "idle",
-      input.caller_capability_profile));
+      input.caller_capability_profile, input.tool_catalog_view));
   }
   const started = performance.now();
   return withSemanticChainDaemon(config, input.root, async daemon => {
@@ -72,7 +72,7 @@ async function runTextMcpConsumer(
           ? { outcome: "time_ceiling" as const, model_work: "idle" as const } : blocked;
         return freezeExecution(completeExecution(config, surface, false, {
           events, modelCalls: 0, mcpDispatches, terminal, modelWork: "idle"
-        }, input.caller_capability_profile));
+        }, input.caller_capability_profile, input.tool_catalog_view));
       }
       const args = structuredClone(buildOrdinaryRecallRequest({
         query: input.query.original_query, scope_class: mapping.scope_class,
@@ -88,7 +88,7 @@ async function runTextMcpConsumer(
         return freezeExecution(completeExecution(config, surface, false, {
           events, modelCalls: 0, mcpDispatches, modelWork: "idle",
           terminal: { outcome: "host_policy_refusal", tool: resolved.tool, reason: resolved.reason }
-        }, input.caller_capability_profile));
+        }, input.caller_capability_profile, input.tool_catalog_view));
       }
       const dispatched = await dispatchTextMcpRead(daemon.mcpClient, "soul.recall", resolved.arguments);
       mcpDispatches += 1;
@@ -108,7 +108,9 @@ async function runTextMcpConsumer(
     const loop = await runTextMcpLoop({
       daemon, complete, input, surface, events, started, mcpDispatches
     });
-    return freezeExecution(completeExecution(config, surface, hostSetup, loop, input.caller_capability_profile));
+    return freezeExecution(completeExecution(
+      config, surface, hostSetup, loop, input.caller_capability_profile, input.tool_catalog_view
+    ));
   });
 }
 
@@ -360,10 +362,11 @@ function completeExecution(
     events: Record<string, unknown>[]; modelCalls: number; mcpDispatches: number;
     terminal: TextMcpConsumerTerminal; modelWork: TextMcpModelWorkStatus;
   },
-  profile?: TextMcpConsumerInput["caller_capability_profile"]
+  profile?: TextMcpConsumerInput["caller_capability_profile"],
+  toolCatalogView?: TextMcpConsumerInput["tool_catalog_view"]
 ): TextMcpConsumerExecution {
   return {
-    ...baseExecution(config, hostSetup, loop.modelWork, profile), live_surface: surface,
+    ...baseExecution(config, hostSetup, loop.modelWork, profile, toolCatalogView), live_surface: surface,
     consumer_model_calls: loop.modelCalls, mcp_dispatches: loop.mcpDispatches,
     events: loop.events, terminal: loop.terminal
   };
@@ -372,17 +375,19 @@ function completeExecution(
 function emptyExecution(
   config: SemanticChainConfig, terminal: TextMcpConsumerTerminal, hostSetup: boolean,
   modelWork: TextMcpModelWorkStatus,
-  profile?: TextMcpConsumerInput["caller_capability_profile"]
+  profile?: TextMcpConsumerInput["caller_capability_profile"],
+  toolCatalogView?: TextMcpConsumerInput["tool_catalog_view"]
 ): TextMcpConsumerExecution {
   return {
-    ...baseExecution(config, hostSetup, modelWork, profile), live_surface: null, consumer_model_calls: 0,
+    ...baseExecution(config, hostSetup, modelWork, profile, toolCatalogView), live_surface: null, consumer_model_calls: 0,
     mcp_dispatches: 0, events: [], terminal
   };
 }
 
 function baseExecution(
   config: SemanticChainConfig, hostSetup: boolean, modelWork: TextMcpModelWorkStatus,
-  profile?: TextMcpConsumerInput["caller_capability_profile"]
+  profile?: TextMcpConsumerInput["caller_capability_profile"],
+  toolCatalogView?: TextMcpConsumerInput["tool_catalog_view"]
 ) {
   return {
     contract: TEXT_MCP_CONSUMER_CONTRACT, consumer_kind: "text_mediated_mcp" as const, model_kind: "scripted" as const,
@@ -394,7 +399,8 @@ function baseExecution(
     diagnostic_restriction: TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION,
     host_setup: hostSetup, original_snapshot_sha256: config.snapshot_sha256,
     model_work: { status: modelWork, wall_ms_meaning: TEXT_MCP_WALL_MS_MEANING },
-    ...(profile === undefined ? {} : { caller_capability_profile: profile })
+    ...(profile === undefined ? {} : { caller_capability_profile: profile }),
+    ...(toolCatalogView === undefined ? {} : { tool_catalog_view: toolCatalogView })
   };
 }
 

@@ -15,6 +15,7 @@ import {
   type SoulListPendingEdgeProposalsRequest,
   type SoulListPendingProposalsRequest,
   type SoulMemorySearchRequest,
+  type SoulMemorySearchCompactResponse,
   type SoulMemorySearchResponseWire,
   type SoulOpenPointerRequest,
   type SoulProposeEdgeRequest,
@@ -51,7 +52,7 @@ export function createMcpMemoryToolDispatcher(input: Readonly<{
   readonly recall: (
     request: SoulMemorySearchRequest,
     context: McpMemoryToolCallContext
-  ) => Promise<SoulMemorySearchResponseWire>;
+  ) => Promise<SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse>;
   readonly reportContextUsage: (
     request: SoulReportContextUsageRequest,
     context: McpMemoryToolCallContext

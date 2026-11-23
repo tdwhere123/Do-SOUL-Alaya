@@ -16,7 +16,12 @@ import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mc
 import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import { createOpenAiBatchHttp } from "../../../runs/openai-batch/http.js";
 import { executeOfficialJudgeBatch, parseJudgeInputJsonl, prepareOfficialJudgeBatchWorkset } from "../../../runs/openai-batch/codecs/official-judge.js";
-import { parseOpenAiLiveMcpItemsJsonl, runOpenAiLiveMcpCohort, type OpenAiLiveMcpItem } from "../../../runs/openai-batch/live-mcp/runner.js";
+import {
+  parseOpenAiLiveMcpItemsJsonl,
+  runOpenAiLiveMcpCohort,
+  summarizeLiveMcpEvents,
+  type OpenAiLiveMcpItem
+} from "../../../runs/openai-batch/live-mcp/runner.js";
 import type { OpenAiLiveMcpSpendCap } from "../../../runs/openai-batch/live-mcp/openai-chat-port.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../recall-measurement/ordinary-indexed-snapshot.test-support.js";
 
@@ -299,4 +304,80 @@ describe("OpenAI Live MCP Runner for Track 2", () => {
       rmSync(tightRoot, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it("summarizes both full and compact soul.recall events and accepts callable_read_only + response_view: compact on OpenAiLiveMcpItemSchema", () => {
+    const parsedItems = parseOpenAiLiveMcpItemsJsonl(
+      JSON.stringify({
+        question_id: "q_compact_item",
+        question_type: "single-session-user",
+        question: base.queries[0]!.original_query,
+        config: base.config,
+        tool_catalog_view: "callable_read_only",
+        recall_dispatch_defaults: {
+          result_kind_view: "source_only",
+          response_view: "compact"
+        }
+      })
+    );
+    expect(parsedItems[0]!.tool_catalog_view).toBe("callable_read_only");
+    expect(parsedItems[0]!.recall_dispatch_defaults?.response_view).toBe("compact");
+
+    const telemetry = summarizeLiveMcpEvents([
+      {
+        kind: "host_setup",
+        tool: "soul.recall",
+        arguments: { query: "q1" },
+        response_state: "received",
+        envelope: {
+          structuredContent: {
+            ok: true,
+            tool_name: "soul.recall",
+            output: {
+              delivery_id: "d1",
+              total_count: 1,
+              index: { entries: [{}] },
+              results: [{ content_preview: "full result" }],
+              member_index: [{ label: "R02" }, { label: "R03" }]
+            }
+          }
+        }
+      },
+      {
+        kind: "mcp_call",
+        tool: "soul.recall",
+        arguments: { query: "q1", continuation: { cursor: "c1" }, response_view: "compact" },
+        response_state: "received",
+        envelope: {
+          structuredContent: {
+            ok: true,
+            tool_name: "soul.recall",
+            output: {
+              response_view: "compact",
+              delivery_id: "d2",
+              total_count: 1,
+              results: [{ rank: 1, text: "compact result" }],
+              member_index: [{ label: "R04" }]
+            }
+          }
+        }
+      },
+      {
+        kind: "mcp_call",
+        tool: "soul.open_pointer",
+        arguments: { source_target: {} },
+        response_state: "public_error",
+        envelope: { isError: true, content: [{ type: "text", text: "error" }] }
+      }
+    ]);
+
+    expect(telemetry).toEqual({
+      soul_recall_calls: 2,
+      open_pointer_calls: 1,
+      payload_continuation_calls: 1,
+      public_errors: 1,
+      ranked_results_gt0: 2,
+      member_index_entries: 3,
+      coordinates_supplied: 0
+    });
+  });
 });

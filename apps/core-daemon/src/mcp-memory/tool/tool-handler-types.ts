@@ -26,6 +26,7 @@ import {
   type SoulExploreGraphResponse,
   type SoulListPendingEdgeProposalsResponse,
   type SoulListPendingProposalsResponse,
+  type SoulMemorySearchCompactResponse,
   type SoulMemorySearchResponseWire,
   type SoulOpenPointerResponse,
   type SoulProposeEdgeResponse,
@@ -321,7 +322,7 @@ export interface McpMemoryToolHandlerDependencies {
 }
 
 export type McpMemoryToolResponseByName = {
-  readonly "soul.recall": SoulMemorySearchResponseWire;
+  readonly "soul.recall": SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse;
   readonly "soul.open_pointer": SoulOpenPointerResponse;
   readonly "soul.emit_candidate_signal": SoulEmitCandidateSignalResponse;
   readonly "soul.propose_memory_update": SoulProposeMemoryUpdateResponse;

@@ -1,0 +1,328 @@
+import { z } from "zod";
+import { HostDependencyExposureSchema } from "../conversation/host-dependency-exposure.js";
+import { StagedWarningArraySchema } from "../governance/staged-warning.js";
+import { ConditionalFieldIdSchema } from "../recall/conditional-field/common.js";
+import {
+  CompletenessReportSchema,
+  ContinuationSchema,
+  OrderStatusSchema,
+  PagePurposeSchema,
+  ProductUpdateSchema,
+  type IndexEntry
+} from "../recall/conditional-field/index-view.js";
+import { SourceDeliveredSpanSchema } from "../recall/conditional-field/product-identity.js";
+import { SourceLookupReasonsSchema } from "../recall/recall-candidate.js";
+import {
+  SourceDisclosedTimeSchema,
+  SourceDisclosurePageSlotSchema,
+  decodePageSourceDisclosure,
+  sourceDisclosure,
+  validateDisclosedSourceTime,
+  type SourceDisclosure
+} from "../recall/source-disclosure.js";
+import {
+  BOUNDED_DEFAULT_ARRAY_MAX,
+  NonEmptyStringSchema,
+  NonNegativeIntSchema
+} from "../shared/schema-primitives.js";
+import {
+  SoulActiveConstraintSchema,
+  SoulMemorySearchDegradationReasonSchema,
+  SourceOpenTargetSchema,
+  type MemorySearchPageResultWire,
+  type SoulMemorySearchResponseWire,
+  type SourceOpenTarget
+} from "./mcp-memory-search-types.js";
+
+export const CompactByteSpanSchema = z
+  .object({
+    start_byte: z.number().int().nonnegative(),
+    end_byte: z.number().int().positive()
+  })
+  .strict()
+  .refine(value => value.end_byte > value.start_byte, {
+    message: "byte span must satisfy end_byte > start_byte"
+  })
+  .readonly();
+
+export const CompactMemoryEntryTargetSchema = z
+  .object({
+    kind: z.literal("memory_entry"),
+    object_id: ConditionalFieldIdSchema,
+    source_revision: ConditionalFieldIdSchema
+  })
+  .strict()
+  .readonly();
+
+export const CompactMemorySearchResultSchema = z
+  .object({
+    rank: z.number().int().positive(),
+    object_kind: NonEmptyStringSchema,
+    object_id: NonEmptyStringSchema.optional(),
+    text: NonEmptyStringSchema,
+    payload_available: z.boolean().optional(),
+    source_target: SourceOpenTargetSchema.optional(),
+    span: SourceDeliveredSpanSchema.optional(),
+    target: CompactMemoryEntryTargetSchema.optional(),
+    source_time: SourceDisclosedTimeSchema.optional(),
+    source_disclosure: SourceDisclosurePageSlotSchema.optional(),
+    semantic_dependencies: HostDependencyExposureSchema.optional(),
+    pending_incomplete: z.boolean().optional(),
+    staged_warnings: StagedWarningArraySchema.optional(),
+    source_lookup_reasons: SourceLookupReasonsSchema.optional(),
+    evidence_pointers: z.array(NonEmptyStringSchema).min(1).readonly().optional(),
+    match: CompactByteSpanSchema.optional(),
+    support: CompactByteSpanSchema.optional()
+  })
+  .strict()
+  .superRefine((value, context) => {
+    validateCompactResultShape(value, context);
+  })
+  .readonly();
+
+export const CompactRecallMemberIndexLineSchema = z
+  .object({
+    label: z.string().regex(/^R\d{2,3}$/u),
+    root_id: NonEmptyStringSchema.optional(),
+    date: z.string().max(64).nullable(),
+    line: z.string().max(4096),
+    producer: z.enum(["source-statements-v1", "first-message"]),
+    statement_ids: z.array(NonEmptyStringSchema).max(64).readonly().optional(),
+    in_pool: z.boolean(),
+    source_target: SourceOpenTargetSchema.optional()
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (value.source_target === undefined && value.root_id === undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["root_id"],
+        message: "compact member_index line requires root_id when source_target is absent"
+      });
+    }
+    if (value.source_target !== undefined && value.root_id === value.source_target.root_id) {
+      context.addIssue({
+        code: "custom",
+        path: ["root_id"],
+        message: "compact member_index line omits redundant root_id matching source_target.root_id"
+      });
+    }
+  })
+  .readonly();
+
+export const SoulMemorySearchCompactResponseSchema = z
+  .object({
+    response_view: z.literal("compact"),
+    delivery_id: NonEmptyStringSchema,
+    protocol_version: NonNegativeIntSchema.min(1).optional(),
+    active_constraints: z.array(SoulActiveConstraintSchema).readonly().optional(),
+    active_constraints_count: NonNegativeIntSchema.nullable().optional(),
+    active_constraints_completeness: z.enum(["complete", "incomplete"]).optional(),
+    total_count: NonNegativeIntSchema,
+    degradation_reason: SoulMemorySearchDegradationReasonSchema.nullable().optional(),
+    order_status: OrderStatusSchema.optional(),
+    page_purpose: PagePurposeSchema.optional(),
+    product_updates: z.array(ProductUpdateSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
+    as_of: NonEmptyStringSchema.optional(),
+    completeness: CompletenessReportSchema.optional(),
+    continuation: ContinuationSchema.nullable().optional(),
+    disclosure_codec: z.enum(["literal", "page_delta"]).optional(),
+    results: z.array(CompactMemorySearchResultSchema).readonly(),
+    member_index: z.array(CompactRecallMemberIndexLineSchema).max(128).readonly().optional()
+  })
+  .strict()
+  .superRefine((response, context) => {
+    validateCompactPageDisclosures(response, context);
+  })
+  .readonly();
+
+export type CompactByteSpan = z.infer<typeof CompactByteSpanSchema>;
+export type CompactMemoryEntryTarget = z.infer<typeof CompactMemoryEntryTargetSchema>;
+export type CompactMemorySearchResult = z.infer<typeof CompactMemorySearchResultSchema>;
+export type CompactRecallMemberIndexLine = z.infer<typeof CompactRecallMemberIndexLineSchema>;
+export type SoulMemorySearchCompactResponse = z.infer<typeof SoulMemorySearchCompactResponseSchema>;
+
+/** Lossless reading projection of a full `soul.recall` wire response. Never mutates `wire`. */
+export function projectCompactRecallResponse(wire: SoulMemorySearchResponseWire): SoulMemorySearchCompactResponse {
+  const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
+  const disclosureCodec = wire.index?.representation.disclosure_codec;
+  return SoulMemorySearchCompactResponseSchema.parse({
+    response_view: "compact",
+    delivery_id: wire.delivery_id,
+    ...(wire.protocol_version === undefined ? {} : { protocol_version: wire.protocol_version }),
+    ...(wire.active_constraints === undefined ? {} : { active_constraints: wire.active_constraints }),
+    ...(wire.active_constraints_count === undefined ? {} : { active_constraints_count: wire.active_constraints_count }),
+    ...(wire.active_constraints_completeness === undefined
+      ? {} : { active_constraints_completeness: wire.active_constraints_completeness }),
+    total_count: wire.total_count,
+    ...(wire.degradation_reason === undefined ? {} : { degradation_reason: wire.degradation_reason }),
+    ...(wire.order_status === undefined ? {} : { order_status: wire.order_status }),
+    ...(wire.page_purpose === undefined ? {} : { page_purpose: wire.page_purpose }),
+    ...(wire.product_updates === undefined ? {} : { product_updates: wire.product_updates }),
+    ...(asOf === undefined ? {} : { as_of: asOf }),
+    ...(wire.index === undefined ? {} : {
+      completeness: wire.index.completeness,
+      continuation: wire.index.continuation,
+      ...(disclosureCodec === undefined ? {} : { disclosure_codec: disclosureCodec })
+    }),
+    results: wire.results.map((row, offset) =>
+      projectCompactResult(row, wire.index?.entries[offset], offset + 1)),
+    ...(wire.member_index === undefined ? {} : {
+      member_index: wire.member_index.map(projectCompactMemberLine)
+    })
+  });
+}
+
+function projectCompactResult(
+  row: MemorySearchPageResultWire,
+  indexEntry: IndexEntry | undefined,
+  rank: number
+): CompactMemorySearchResult {
+  const isSource = row.target.kind === "source_evidence";
+  const match = indexEntry?.navigation?.location;
+  const support = indexEntry?.navigation?.evidence_variant?.support_span;
+  return {
+    rank,
+    object_kind: row.object_kind,
+    ...(isSource || row.object_id === undefined ? {} : { object_id: row.object_id }),
+    text: row.content_preview,
+    ...(row.payload_available === undefined ? {} : { payload_available: row.payload_available }),
+    ...(row.target.kind === "source_evidence"
+      ? {
+          source_target: toCompactSourceTarget(row.target),
+          ...(row.target.span === undefined ? {} : { span: row.target.span })
+        }
+      : {
+          target: {
+            kind: row.target.kind,
+            object_id: row.target.object_id,
+            source_revision: row.target.source_revision
+          }
+        }),
+    ...(row.source_time === undefined ? {} : { source_time: row.source_time }),
+    ...(row.source_disclosure === undefined ? {} : { source_disclosure: row.source_disclosure }),
+    ...(row.semantic_dependencies === undefined ? {} : { semantic_dependencies: row.semantic_dependencies }),
+    ...(row.pending_incomplete === undefined ? {} : { pending_incomplete: row.pending_incomplete }),
+    ...(row.staged_warnings === undefined || row.staged_warnings.length === 0
+      ? {} : { staged_warnings: row.staged_warnings }),
+    ...(row.source_lookup_reasons === undefined ? {} : { source_lookup_reasons: row.source_lookup_reasons }),
+    ...(row.evidence_pointers.length === 0 ? {} : { evidence_pointers: row.evidence_pointers }),
+    ...(match === undefined ? {} : { match }),
+    ...(support === undefined ? {} : { support })
+  };
+}
+
+function projectCompactMemberLine(
+  line: NonNullable<SoulMemorySearchResponseWire["member_index"]>[number]
+): CompactRecallMemberIndexLine {
+  const sourceTarget = line.source_target === undefined ? undefined : toCompactSourceTarget(line.source_target);
+  return {
+    label: line.label,
+    ...(sourceTarget !== undefined && sourceTarget.root_id === line.root_id ? {} : { root_id: line.root_id }),
+    date: line.date,
+    line: line.line,
+    producer: line.producer,
+    ...(line.statement_ids === undefined ? {} : { statement_ids: line.statement_ids }),
+    in_pool: line.in_pool,
+    ...(sourceTarget === undefined ? {} : { source_target: sourceTarget })
+  };
+}
+
+function toCompactSourceTarget(target: Readonly<{
+  root_kind: SourceOpenTarget["root_kind"];
+  root_id: string;
+  source_version: string;
+  content_digest: string;
+  evidence_object_id?: string | null;
+}>): SourceOpenTarget {
+  return {
+    root_kind: target.root_kind,
+    root_id: target.root_id,
+    source_version: target.source_version,
+    content_digest: target.content_digest,
+    ...(target.evidence_object_id == null ? {} : { evidence_object_id: target.evidence_object_id })
+  };
+}
+
+function validateCompactResultShape(
+  value: Readonly<{
+    source_target?: SourceOpenTarget;
+    target?: CompactMemoryEntryTarget;
+    object_id?: string;
+    span?: z.infer<typeof SourceDeliveredSpanSchema>;
+    staged_warnings?: z.infer<typeof StagedWarningArraySchema>;
+  }>,
+  context: z.RefinementCtx
+): void {
+  const isSource = value.source_target !== undefined;
+  if (isSource && value.target !== undefined) {
+    context.addIssue({ code: "custom", path: ["target"], message: "compact source result cannot carry target" });
+  }
+  if (!isSource && value.target === undefined) {
+    context.addIssue({ code: "custom", path: ["target"], message: "compact result requires source_target or target" });
+  }
+  if (isSource && value.object_id !== undefined) {
+    context.addIssue({ code: "custom", path: ["object_id"], message: "compact source result omits object_id" });
+  }
+  if (!isSource && value.object_id === undefined) {
+    context.addIssue({ code: "custom", path: ["object_id"], message: "compact non-source result requires object_id" });
+  }
+  if (!isSource && value.span !== undefined) {
+    context.addIssue({ code: "custom", path: ["span"], message: "compact non-source result omits span" });
+  }
+  if (value.staged_warnings !== undefined && value.staged_warnings.length === 0) {
+    context.addIssue({ code: "custom", path: ["staged_warnings"], message: "compact result omits empty staged_warnings" });
+  }
+}
+
+function validateCompactPageDisclosures(
+  response: Readonly<{
+    disclosure_codec?: "literal" | "page_delta";
+    results: readonly {
+      source_disclosure?: z.infer<typeof SourceDisclosurePageSlotSchema>;
+      source_time?: z.infer<typeof SourceDisclosedTimeSchema>;
+      source_target?: SourceOpenTarget;
+      object_kind: string;
+    }[];
+  }>,
+  context: z.RefinementCtx
+): void {
+  const deltaAllowed = response.disclosure_codec === undefined || response.disclosure_codec === "page_delta";
+  let anchor: SourceDisclosure | undefined;
+  for (let index = 0; index < response.results.length; index++) {
+    const row = response.results[index]!;
+    const slot = row.source_disclosure;
+    if (slot === undefined) {
+      validateDisclosedSourceTime(row.source_time, undefined, context, ["results", index, "source_time"]);
+      continue;
+    }
+    if (!deltaAllowed && !Array.isArray(slot)) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: "source disclosure delta requires disclosure_codec === 'page_delta'"
+      });
+      return;
+    }
+    if (anchor === undefined && !Array.isArray(slot)) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: "first disclosed row on page must carry a full source disclosure tuple"
+      });
+      return;
+    }
+    try {
+      const decoded = decodePageSourceDisclosure(slot, anchor);
+      anchor ??= decoded;
+      const semantic = sourceDisclosure(decoded);
+      validateDisclosedSourceTime(row.source_time, semantic.source_time, context, ["results", index, "source_time"]);
+    } catch (error) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: error instanceof Error ? error.message : "invalid page source disclosure"
+      });
+    }
+  }
+}

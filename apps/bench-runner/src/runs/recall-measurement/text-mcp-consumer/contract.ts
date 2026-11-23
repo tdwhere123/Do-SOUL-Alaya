@@ -23,6 +23,14 @@ export const TEXT_MCP_PLAIN_QUERY_RESTRICTION = [
   ...READ_TOOL_RESTRICTIONS,
   "The displayed Recall instructions and schema reflect the plain-query capability profile."
 ].join(" ");
+export const TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION = [
+  ...READ_TOOL_RESTRICTIONS,
+  "LIVE_TOOLS is projected to the callable read tools (soul.recall, soul.open_pointer) with unmodified instructions and read-tool schemas."
+].join(" ");
+export const TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION = [
+  ...READ_TOOL_RESTRICTIONS,
+  "LIVE_TOOLS is projected to the callable read tools (soul.recall, soul.open_pointer). The displayed Recall instructions and schema reflect the plain-query capability profile."
+].join(" ");
 
 export const TEXT_MCP_ACTION_PROTOCOL = [
   "Return only a JSON object, one of:",
@@ -89,9 +97,12 @@ export const TextMcpCeilingsSchema = z.object({
 export const TextMcpConsumerQuerySchema = OrdinaryRecallEntryQuerySchema;
 export const TextMcpCallerCapabilityProfileSchema = z.enum(["plain_query", "caller_coordinates"]);
 export type TextMcpCallerCapabilityProfile = z.infer<typeof TextMcpCallerCapabilityProfileSchema>;
+export const TextMcpToolCatalogViewSchema = z.enum(["full", "callable_read_only"]);
+export type TextMcpToolCatalogView = z.infer<typeof TextMcpToolCatalogViewSchema>;
 export const TextMcpRecallDispatchDefaultsSchema = z.object({
   result_kind_view: z.literal("source_only").optional(),
-  source_observed_at: z.string().min(1).optional()
+  source_observed_at: z.string().min(1).optional(),
+  response_view: z.enum(["full", "compact"]).optional()
 }).strict();
 export type TextMcpRecallDispatchDefaults = z.infer<typeof TextMcpRecallDispatchDefaultsSchema>;
 export const TextMcpConsumerInputSchema = z.object({
@@ -99,6 +110,7 @@ export const TextMcpConsumerInputSchema = z.object({
   host_issued_initial_recall: z.boolean(), model_kind: z.enum(["scripted", "remote"]),
   ceilings: TextMcpCeilingsSchema,
   caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+  tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
   question_date: z.string().min(1).optional(),
   recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional()
 }).strict();
@@ -168,7 +180,8 @@ export const TextMcpConsumerExecutionSchema = z.object({
   events: z.array(z.record(z.string(), z.unknown())),
   terminal: TextMcpConsumerTerminalSchema,
   original_snapshot_sha256: Digest,
-  caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional()
+  caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+  tool_catalog_view: TextMcpToolCatalogViewSchema.optional()
 }).strict();
 export type TextMcpConsumerExecution = z.infer<typeof TextMcpConsumerExecutionSchema>;
 

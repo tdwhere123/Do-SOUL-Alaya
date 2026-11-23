@@ -64,6 +64,20 @@ import { SoulInterpretationRequestSchema } from "./mcp-interpretation-types.js";
 export { SoulMemorySearchResponseSchema, SoulMemorySearchResponseWireSchema };
 
 export {
+  CompactByteSpanSchema,
+  CompactMemoryEntryTargetSchema,
+  CompactMemorySearchResultSchema,
+  CompactRecallMemberIndexLineSchema,
+  SoulMemorySearchCompactResponseSchema,
+  projectCompactRecallResponse,
+  type CompactByteSpan,
+  type CompactMemoryEntryTarget,
+  type CompactMemorySearchResult,
+  type CompactRecallMemberIndexLine,
+  type SoulMemorySearchCompactResponse
+} from "./mcp-memory-search-compact.js";
+
+export {
   SOUL_INTERPRETATION_TOOL_NAME,
   SoulInterpretationRequestSchema,
   SoulInterpretationResponseSchema,

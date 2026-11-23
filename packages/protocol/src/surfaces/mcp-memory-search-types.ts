@@ -288,6 +288,7 @@ const SoulMemorySearchRequestShape = z
     domain_tags: z.array(BoundedLabelSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().nullable().default(null),
     // Page budget for the information index, not a ranking tau.
     max_results: NonNegativeIntSchema.max(1000).default(10),
+    response_view: z.enum(["full", "compact"]).optional(),
     // Compiler hints for the ordinary-language query; not global associated-item predicates.
     since: IsoDatetimeStringSchema.nullable().optional(),
     until: IsoDatetimeStringSchema.nullable().optional(),

@@ -1,10 +1,12 @@
 import { canonicalJson } from "@do-soul/alaya-protocol";
 import { buildProviderChatRequestBody } from "@do-soul/alaya-engine-gateway";
 import {
-  TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_ANSWER_DISCIPLINE, TEXT_MCP_CONSUMER_CATALOG_SCOPED_RESTRICTION,
-  TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION, TEXT_MCP_PLAIN_QUERY_RESTRICTION, TEXT_MCP_SCRIPTED_MODEL, isAllowedTextMcpReadTool,
+  TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_ANSWER_DISCIPLINE,
+  TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION, TEXT_MCP_CONSUMER_CATALOG_SCOPED_RESTRICTION,
+  TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION, TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION,
+  TEXT_MCP_PLAIN_QUERY_RESTRICTION, TEXT_MCP_SCRIPTED_MODEL, isAllowedTextMcpReadTool,
   type TextMcpCallerCapabilityProfile, type TextMcpDecodedAction,
-  type TextMcpEncodedRequest, type TextMcpLiveSurface
+  type TextMcpEncodedRequest, type TextMcpLiveSurface, type TextMcpToolCatalogView
 } from "./contract.js";
 import { projectLiveSurfaceForCaller } from "./caller-capability-profile.js";
 import { projectSingleCopyToolResult } from "./single-copy-projection.js";
@@ -41,10 +43,15 @@ export function encodeTextMcpRequest(input: Readonly<{
   query: string;
   events: readonly Record<string, unknown>[];
   caller_capability_profile?: TextMcpCallerCapabilityProfile;
+  tool_catalog_view?: TextMcpToolCatalogView;
   question_date?: string;
   remaining_tool_calls?: number;
 }>): TextMcpEncodedRequest {
-  const surface = projectLiveSurfaceForCaller(input.surface, input.caller_capability_profile);
+  const surface = projectLiveSurfaceForCaller(
+    input.surface,
+    input.caller_capability_profile,
+    input.tool_catalog_view
+  );
   const systemPrompt = [
     formatLiveInstructions(surface),
     "LIVE_MCP_SERVER:",
@@ -52,11 +59,7 @@ export function encodeTextMcpRequest(input: Readonly<{
     "LIVE_TOOLS:",
     canonicalJson(surface.tools),
     "DIAGNOSTIC_RESTRICTION:",
-    input.caller_capability_profile === "plain_query"
-      ? TEXT_MCP_PLAIN_QUERY_RESTRICTION
-      : surface === input.surface
-        ? TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION
-        : TEXT_MCP_CONSUMER_CATALOG_SCOPED_RESTRICTION,
+    selectDiagnosticRestriction(input, surface),
     "ANSWER_DISCIPLINE:",
     TEXT_MCP_ANSWER_DISCIPLINE,
     "TEXT_ACTION_PROTOCOL:",
@@ -142,6 +145,25 @@ function formatEvent(event: Record<string, unknown>, ordinal: number): string {
     ].join("\n");
   }
   return `--- ${kind} ordinal=${ordinal}\n${canonicalJson(event)}`;
+}
+
+function selectDiagnosticRestriction(
+  input: Readonly<{
+    surface: TextMcpLiveSurface;
+    caller_capability_profile?: TextMcpCallerCapabilityProfile;
+    tool_catalog_view?: TextMcpToolCatalogView;
+  }>,
+  projectedSurface: TextMcpLiveSurface
+): string {
+  if (input.tool_catalog_view === "callable_read_only") {
+    return input.caller_capability_profile === "plain_query"
+      ? TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION
+      : TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION;
+  }
+  if (input.caller_capability_profile === "plain_query") return TEXT_MCP_PLAIN_QUERY_RESTRICTION;
+  return projectedSurface === input.surface
+    ? TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION
+    : TEXT_MCP_CONSUMER_CATALOG_SCOPED_RESTRICTION;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

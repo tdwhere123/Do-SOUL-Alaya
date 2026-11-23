@@ -10,7 +10,7 @@ import { bindSemanticProviderRequest, semanticProviderRequestCacheKey } from "..
 import { TEXT_MCP_ACTION_RESPONSE_JSON_SCHEMA, TEXT_MCP_ACTION_SCHEMA_NAME, encodeTextMcpRequest, textMcpUtf8Bytes } from "./codec.js";
 import {
   TextMcpCallerCapabilityProfileSchema, TextMcpLiveSurfaceSchema, TextMcpRecallDispatchDefaultsSchema,
-  type TextMcpLiveSurface
+  TextMcpToolCatalogViewSchema, type TextMcpLiveSurface
 } from "./contract.js";
 import { textMcpPromptOptions, type TextMcpPromptOptions } from "./caller-capability-profile.js";
 import {
@@ -41,6 +41,7 @@ const Transcript = z.object({
   host_setup: z.boolean(),
   events: z.array(z.record(z.string(), z.unknown())),
   caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+  tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
   question_date: z.string().min(1).optional(),
   recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional()
 }).strict();
