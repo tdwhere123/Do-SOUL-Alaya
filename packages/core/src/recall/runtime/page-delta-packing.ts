@@ -101,7 +101,14 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
     deliveredEntries: projectionProgress.delivered_entries, cost, remainingWorkFields
   });
   const anyExtended = packedPlan.anyCoreExtended || nextOutcome.anyNextExtended;
-  if (packedPlan.widenedJ === partitioned.firstVirtualWidth && !anyExtended && packedPlan.widenedTotalSavings === 0) {
+  const anyMessageCapped = stampedIndex.entries.length > 1
+    && partitioned.fragments.slice(0, packedPlan.widenedJ).some((frag, i) => {
+      const orig = stampedIndex.entries[i]?.target;
+      return frag.target.kind === "source_evidence" && orig?.kind === "source_evidence"
+        && frag.target.span !== undefined && orig.span !== undefined
+        && frag.target.span.content_end < orig.span.content_end;
+    });
+  if (packedPlan.widenedJ === partitioned.firstVirtualWidth && !anyExtended && packedPlan.widenedTotalSavings === 0 && !anyMessageCapped) {
     packedPlan.restoreFragments();
     return { candidate: nextOutcome.candidate, packed: false };
   }
@@ -269,7 +276,8 @@ function partitionVirtualLiteralPages(
         for (;;) {
           const enc = encodeIndexResults(
             virtualIndexSlice(stampedIndex, slice.slice(0, w)), payload.previews, maxTotalTokens, payload.sourceMetadata,
-            () => ledger.charge(1, 0, "virtual page fragment partition"), undefined, { dependency_byte_limit: 0 }
+            () => ledger.charge(1, 0, "virtual page fragment partition"), undefined,
+            { dependency_byte_limit: 0, first_recorded_message_only: entries.length > 1 }
           );
           if (enc.length === w || w <= 1) { fittedSlice = enc; break; }
           const nextW = Math.min(w - 1, enc.length, slice.length - 1);

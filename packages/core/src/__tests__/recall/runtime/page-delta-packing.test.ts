@@ -1371,4 +1371,197 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     // Under scoped restore, secondEntry stayed in sourcePreviewKeys and releaseSourceHydration removes its preview.
     expect(snapPayload.previews.size).toBe(0);
   });
+
+  it("caps multi-entry Page 1 to first recorded message so rank-1 M1+M2 cannot evict slots 2..5, triggers core match-reaching, keeps single-entry uncapped, and never caps line boundaries", () => {
+    const r0m1 = `needle r0 m1 ${"a".repeat(187)}`; // 200 B
+    const r0m2 = `unrelated r0 essay ${"b".repeat(2381)}`; // 2,400 B -> total 2,600 B <= 3,000 B
+    const r0Body = `${r0m1}${r0m2}`;
+    const r0B1 = Buffer.byteLength(r0m1, "utf8");
+    const r0B2 = r0B1 + Buffer.byteLength(r0m2, "utf8");
+
+    const r1m1 = `lead r1 m1 ${"c".repeat(189)}`; // 200 B
+    const r1m2 = `matched r1 m2 ${"d".repeat(486)}`; // 500 B -> total 700 B
+    const r1Body = `${r1m1}${r1m2}`;
+    const r1B1 = Buffer.byteLength(r1m1, "utf8");
+    const r1B2 = r1B1 + Buffer.byteLength(r1m2, "utf8");
+
+    const makeTailRoot = (idx: number): MockRoot => {
+      const m1 = `needle r${idx} m1 ${"e".repeat(187)}`; // 200 B
+      const m2 = `tail r${idx} m2 ${"f".repeat(1987)}`; // 2,000 B
+      const b1 = Buffer.byteLength(m1, "utf8");
+      const b2 = b1 + Buffer.byteLength(m2, "utf8");
+      return { id: `tail-${idx}`, body: `${m1}${m2}`, messages: [b1, b2] };
+    };
+
+    const roots: MockRoot[] = [
+      { id: "rank-0", body: r0Body, messages: [r0B1, r0B2] },
+      {
+        id: "rank-1-match-m2",
+        body: r1Body,
+        messages: [r1B1, r1B2],
+        dependency: span => ({
+          status: "complete",
+          roots: [{ occurrence_id: "occ-r1-m2", utf8_span: [span[0], span[1]], dependencies: [] }],
+          prerequisites: []
+        })
+      },
+      makeTailRoot(2),
+      makeTailRoot(3),
+      makeTailRoot(4),
+      makeTailRoot(5)
+    ];
+
+    const baseReaders = makeReaders(roots);
+    const readers: ObserverReaders = {
+      ...baseReaders,
+      nominateSources: input => {
+        const nom = baseReaders.nominateSources!(input);
+        return {
+          ...nom,
+          navigation_digests: { original: sha("nav-c53-3b") },
+          witness: [
+            {
+              reference: "occ-r0-m1",
+              attempt: 1,
+              source: sourceIndexTarget(nom.admitted_roots![0]!, "rank-0", r0B2),
+              view: "original",
+              route: {
+                kind: "vector",
+                native_rank: 1,
+                cosine: 0.99,
+                window: {
+                  status: "available",
+                  window: { window_id: sha("win-r0"), start_byte: 10, end_byte: 20, content_digest: sha(r0Body) }
+                }
+              }
+            },
+            {
+              reference: "occ-r1-m2",
+              attempt: 2,
+              source: sourceIndexTarget(nom.admitted_roots![1]!, "rank-1-match-m2", r1B2),
+              view: "original",
+              route: {
+                kind: "vector",
+                native_rank: 2,
+                cosine: 0.95,
+                window: {
+                  status: "available",
+                  window: { window_id: sha("win-r1"), start_byte: r1B1 + 10, end_byte: r1B1 + 25, content_digest: sha(r1Body) }
+                }
+              }
+            }
+          ]
+        };
+      }
+    };
+
+    const req = makeRequest(readers, {
+      budget: defaultBudget({ page_budget: 10 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const page1 = runConditionalFieldRecallWithReceipt(req);
+    expect(page1.index.representation.disclosure_codec).toBe("page_delta");
+    expect(page1.index.entries.length).toBeGreaterThanOrEqual(5);
+
+    const enc1 = encodeIndexResults(
+      page1.index,
+      captureIndexPreviews(page1.index, readers, WS),
+      3_000,
+      captureIndexSourceMetadata(page1.index)
+    );
+    // 1. Root 0 delivers M1 (200 B), not full 2,600 B, so Roots 0..4 all remain on Page 1.
+    expect(enc1[0]!.content_preview).toBe(r0m1);
+    expect(enc1[0]!.target).toMatchObject({
+      root_id: "rank-0",
+      span: { content_start: 0, content_end: r0B1, content_complete: false }
+    });
+    // 2. Root 1 (match inside M2) is extended by runCoreMatchReaching to M1 + M2 (700 B, content_complete: true).
+    expect(enc1[1]!.content_preview).toBe(r1Body);
+    expect(enc1[1]!.target).toMatchObject({
+      root_id: "rank-1-match-m2",
+      span: { content_start: 0, content_end: r1B2, content_complete: true }
+    });
+
+    // 3. Single-entry Page 1 (page_budget: 1 or sole matching root) delivers M1 + M2 (2,600 B) directly.
+    const singleBudgetReq = makeRequest(readers, {
+      budget: defaultBudget({ page_budget: 1 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const singleBudgetPage = runConditionalFieldRecallWithReceipt(singleBudgetReq);
+    const singleBudgetEnc = encodeIndexResults(
+      singleBudgetPage.index,
+      captureIndexPreviews(singleBudgetPage.index, readers, WS),
+      3_000,
+      captureIndexSourceMetadata(singleBudgetPage.index)
+    );
+    expect(singleBudgetEnc).toHaveLength(1);
+    expect(singleBudgetEnc[0]!.content_preview).toBe(r0Body);
+    expect(singleBudgetEnc[0]!.target).toMatchObject({
+      root_id: "rank-0",
+      span: { content_start: 0, content_end: r0B2, content_complete: true }
+    });
+
+    const soleReaders = makeReaders([roots[0]!]);
+    const soleReq = makeRequest(soleReaders, {
+      budget: defaultBudget({ page_budget: 10 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const solePage = runConditionalFieldRecallWithReceipt(soleReq);
+    const soleEnc = encodeIndexResults(
+      solePage.index,
+      captureIndexPreviews(solePage.index, soleReaders, WS),
+      3_000,
+      captureIndexSourceMetadata(solePage.index)
+    );
+    expect(soleEnc).toHaveLength(1);
+    expect(soleEnc[0]!.content_preview).toBe(r0Body);
+    expect(soleEnc[0]!.target).toMatchObject({
+      root_id: "rank-0",
+      span: { content_start: 0, content_end: r0B2, content_complete: true }
+    });
+
+    // 4. purpose: "line" multi-line plain-text documents are NOT capped to 1 line.
+    const line1 = "line one needle\n";
+    const line2 = "line two detail\n";
+    const lineDoc = `${line1}${line2}`;
+    const line1End = Buffer.byteLength(line1, "utf8");
+    const line2End = Buffer.byteLength(lineDoc, "utf8");
+    const lineBase = makeReaders([
+      { id: "line-0", body: lineDoc, messages: [] },
+      { id: "line-1", body: lineDoc, messages: [] }
+    ]);
+    const lineReaders: ObserverReaders = {
+      ...lineBase,
+      sourceRoot: input => {
+        const res = lineBase.sourceRoot!(input);
+        if (res.row === null) return res;
+        return {
+          ...res,
+          row: {
+            ...res.row,
+            delivery_boundaries: {
+              status: "available",
+              spans: [
+                { purpose: "line", end_offset: line1End },
+                { purpose: "line", end_offset: line2End }
+              ]
+            }
+          }
+        };
+      }
+    };
+    const lineReq = makeRequest(lineReaders, {
+      budget: defaultBudget({ page_budget: 10 }),
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
+    });
+    const linePage = runConditionalFieldRecallWithReceipt(lineReq);
+    const linePreviews = captureIndexPreviews(linePage.index, lineReaders, WS);
+    const lineMetadata = captureIndexSourceMetadata(linePage.index);
+    const lineEnc = encodeIndexResults(linePage.index, linePreviews, 3_000, lineMetadata, undefined, undefined, {
+      first_recorded_message_only: true
+    });
+    expect(lineEnc).toHaveLength(2);
+    expect(lineEnc[0]!.content_preview).toBe(lineDoc);
+    expect(lineEnc[1]!.content_preview).toBe(lineDoc);
+  });
 });
