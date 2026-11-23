@@ -7,10 +7,11 @@ process.env.NODE_ENV = "test";
 process.env.ALAYA_ALLOW_PRIVATE_PROVIDER_URL = "true";
 
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
+import { AlayaError } from "@do-soul/alaya-protocol";
 import { TEXT_MCP_CONSUMER_PAID_READINESS } from "../../../runs/recall-measurement/text-mcp-consumer/contract.js";
 import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mcp-consumer/execute.js";
 import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
@@ -322,7 +323,7 @@ describe("OpenAI Live MCP Runner for Track 2", () => {
     expect(parsedItems[0]!.tool_catalog_view).toBe("callable_read_only");
     expect(parsedItems[0]!.recall_dispatch_defaults?.response_view).toBe("compact");
 
-    const telemetry = summarizeLiveMcpEvents([
+    const events = [
       {
         kind: "host_setup",
         tool: "soul.recall",
@@ -368,16 +369,166 @@ describe("OpenAI Live MCP Runner for Track 2", () => {
         response_state: "public_error",
         envelope: { isError: true, content: [{ type: "text", text: "error" }] }
       }
-    ]);
+    ];
 
-    expect(telemetry).toEqual({
+    expect(summarizeLiveMcpEvents(events)).toEqual({
       soul_recall_calls: 2,
       open_pointer_calls: 1,
-      payload_continuation_calls: 1,
+      payload_continuation_calls: 0,
       public_errors: 1,
       ranked_results_gt0: 2,
       member_index_entries: 3,
       coordinates_supplied: 0
     });
+
+    const withPayloadContinuation = [
+      ...events,
+      {
+        kind: "mcp_call",
+        tool: "soul.recall",
+        arguments: {
+          query: "q1",
+          continuation: { cursor: "c2" },
+          payload_continuation: {
+            schema_version: 1,
+            purpose: "payload_expansion",
+            source_target: {
+              root_kind: "source_record",
+              root_id: "r1",
+              source_version: "1",
+              content_digest: `sha256:${"a".repeat(64)}`
+            },
+            start_offset: 64
+          },
+          response_view: "compact"
+        },
+        response_state: "received",
+        envelope: {
+          structuredContent: {
+            ok: true,
+            tool_name: "soul.recall",
+            output: {
+              response_view: "compact",
+              delivery_id: "d3",
+              total_count: 1,
+              results: [{ rank: 1, text: "continued bytes" }]
+            }
+          }
+        }
+      }
+    ];
+    expect(summarizeLiveMcpEvents(withPayloadContinuation)).toEqual({
+      soul_recall_calls: 3,
+      open_pointer_calls: 1,
+      payload_continuation_calls: 1,
+      public_errors: 1,
+      ranked_results_gt0: 3,
+      member_index_entries: 3,
+      coordinates_supplied: 0
+    });
   });
+
+  it("reuses checkpoint rows when surface variant matches and throws CONFLICT when tool_catalog_view or response_view mismatches", async () => {
+    workRoot = mkdtempSync(join(tmpdir(), "alaya-live-mcp-variant-"));
+    const spendCap: OpenAiLiveMcpSpendCap = {
+      model: "gpt-4o-mini",
+      endpoint,
+      maxUsd: 1.0,
+      inputUsdPerMillion: 0.15,
+      cachedInputUsdPerMillion: 0.075,
+      outputUsdPerMillion: 0.6,
+      maxOutputTokens: 256,
+      requestTimeoutMs: 5_000,
+      maxRetries: 1,
+      retryBaseMs: 5
+    };
+    const compactItem: OpenAiLiveMcpItem = {
+      question_id: "q_var",
+      question_type: "single-session-user",
+      is_abstention: false,
+      question: base.queries[0]!.original_query,
+      question_date: "2023/08/01",
+      gold_answer: "Aster",
+      config: base.config,
+      caller_capability_profile: "plain_query",
+      tool_catalog_view: "callable_read_only",
+      host_issued_initial_recall: false,
+      ceilings: { max_model_turns: 4, max_tool_calls: 2, max_input_bytes: 1_500_000, max_output_bytes: 64_000, wall_ms: 60_000 },
+      recall_dispatch_defaults: { result_kind_view: "source_only", response_view: "compact" }
+    };
+
+    const initial = await runOpenAiLiveMcpCohort({
+      items: [compactItem],
+      workRoot,
+      spendCap,
+      apiKey: SECRET_KEY
+    });
+    expect(initial.rows).toHaveLength(1);
+    expect(initial.rows[0]!.tool_catalog_view).toBe("callable_read_only");
+    expect(initial.rows[0]!.response_view).toBe("compact");
+
+    // Same variant resumes cleanly with zero extra model calls.
+    const callsBeforeSameResume = chatCalls;
+    const sameResume = await runOpenAiLiveMcpCohort({
+      items: [compactItem],
+      workRoot,
+      spendCap,
+      apiKey: SECRET_KEY
+    });
+    expect(sameResume.rows).toHaveLength(1);
+    expect(chatCalls).toBe(callsBeforeSameResume);
+
+    // Changing tool_catalog_view throws CONFLICT.
+    await expect(
+      runOpenAiLiveMcpCohort({
+        items: [{ ...compactItem, tool_catalog_view: "full" }],
+        workRoot,
+        spendCap,
+        apiKey: SECRET_KEY
+      })
+    ).rejects.toMatchObject({ code: "CONFLICT" } satisfies Partial<AlayaError>);
+
+    // Changing response_view throws CONFLICT.
+    await expect(
+      runOpenAiLiveMcpCohort({
+        items: [{ ...compactItem, recall_dispatch_defaults: { result_kind_view: "source_only", response_view: "full" } }],
+        workRoot,
+        spendCap,
+        apiKey: SECRET_KEY
+      })
+    ).rejects.toMatchObject({ code: "CONFLICT" } satisfies Partial<AlayaError>);
+
+    // Legacy checkpoint omitting variant fields is treated as ("full", "full").
+    const legacyRoot = mkdtempSync(join(tmpdir(), "alaya-live-mcp-legacy-"));
+    try {
+      const legacyRow = { ...initial.rows[0]! };
+      delete (legacyRow as { tool_catalog_view?: unknown }).tool_catalog_view;
+      delete (legacyRow as { response_view?: unknown }).response_view;
+      writeFileSync(join(legacyRoot, "checkpoint.jsonl"), `${JSON.stringify(legacyRow)}\n`, "utf8");
+
+      const legacyFullItem: OpenAiLiveMcpItem = {
+        ...compactItem,
+        tool_catalog_view: undefined,
+        recall_dispatch_defaults: { result_kind_view: "source_only" }
+      };
+      const legacyOk = await runOpenAiLiveMcpCohort({
+        items: [legacyFullItem],
+        workRoot: legacyRoot,
+        spendCap,
+        apiKey: SECRET_KEY
+      });
+      expect(legacyOk.rows).toHaveLength(1);
+
+      await expect(
+        runOpenAiLiveMcpCohort({
+          items: [compactItem],
+          workRoot: legacyRoot,
+          spendCap,
+          apiKey: SECRET_KEY
+        })
+      ).rejects.toMatchObject({ code: "CONFLICT" } satisfies Partial<AlayaError>);
+    } finally {
+      rmSync(legacyRoot, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

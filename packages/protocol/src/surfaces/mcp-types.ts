@@ -101,6 +101,7 @@ export {
   CallerQueryCoordinatesSchema,
   CallerQuestionTimeIntervalSchema,
   CallerQuestionTimeSchema,
+  CompactPayloadContinuationRequestSchema,
   SoulMemorySearchDegradationReasonSchema,
   MemorySearchResultSchema,
   MemorySearchPageResultWireSchema,
@@ -110,9 +111,11 @@ export {
   SoulRecallTokenizerHintSchema,
   SoulRecallHostContextSchema,
   SoulMemorySearchRequestSchema,
+  SoulRecallPayloadContinuationSchema,
   RecallMemberIndexLineSchema,
   SourceOpenTargetSchema,
   type CallerQueryCoordinates,
+  type CompactPayloadContinuationRequest,
   type RecallMemberIndexLine,
   type MemorySearchResult,
   type MemorySearchPageResultWire,
@@ -124,6 +127,7 @@ export {
   type SoulMemorySearchRequest,
   type SoulMemorySearchResponseWire,
   type SoulMemorySearchResponse,
+  type SoulRecallPayloadContinuation,
   type SourceOpenTarget
 } from "./mcp-memory-search-types.js";
 

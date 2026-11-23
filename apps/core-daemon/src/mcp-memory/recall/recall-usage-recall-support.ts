@@ -1,5 +1,7 @@
 import {
+  PayloadContinuationRequestSchema,
   sameRecallTarget,
+  type PayloadContinuationRequest,
   type RecallPolicy,
   type RecallTargetRef,
   type SoulContextObjectIdentity,
@@ -57,5 +59,30 @@ export function buildRecallPolicy(
     maxResults: request.max_results,
     filters,
     ...(deliveryPath === undefined ? {} : { deliveryPath })
+  });
+}
+
+/** Binds trusted context.workspaceId when expanding a compact source_target continuation (§29). */
+export function normalizeRecallPayloadContinuation(
+  payloadContinuation: SoulMemorySearchRequest["payload_continuation"],
+  workspaceId: string
+): PayloadContinuationRequest | undefined {
+  if (payloadContinuation === undefined) return undefined;
+  if ("target" in payloadContinuation) {
+    return PayloadContinuationRequestSchema.parse(payloadContinuation);
+  }
+  const { source_target, span, ...rest } = payloadContinuation;
+  return PayloadContinuationRequestSchema.parse({
+    ...rest,
+    target: {
+      kind: "source_evidence",
+      workspace_id: workspaceId,
+      root_kind: source_target.root_kind,
+      root_id: source_target.root_id,
+      source_version: source_target.source_version,
+      content_digest: source_target.content_digest,
+      evidence_object_id: source_target.evidence_object_id ?? null,
+      ...(span === undefined ? {} : { span })
+    }
   });
 }

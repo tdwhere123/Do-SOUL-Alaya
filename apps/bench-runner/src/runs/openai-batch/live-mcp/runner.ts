@@ -63,6 +63,8 @@ export interface OpenAiLiveMcpCheckpointRow {
   readonly gold_answer: string;
   readonly model_answer: string;
   readonly caller_capability_profile: "plain_query" | "caller_coordinates";
+  readonly tool_catalog_view?: "full" | "callable_read_only";
+  readonly response_view?: "full" | "compact";
   readonly terminal: unknown;
   readonly status: "answered" | "incomplete";
   readonly consumer_model_calls: number;
@@ -119,11 +121,32 @@ export async function runOpenAiLiveMcpCohort(input: {
   const priorRows = loadCheckpointRows(checkpointPath);
   const completedByKey = new Map<string, OpenAiLiveMcpCheckpointRow>();
   const itemKey = (profile: string, id: string) => `${profile}:${id}`;
+  const itemByKey = new Map<string, OpenAiLiveMcpItem>();
+  for (const item of input.items) {
+    const key = itemKey(item.caller_capability_profile, item.question_id);
+    const existing = itemByKey.get(key);
+    if (existing !== undefined && !variantsEqual(normalizeItemVariant(existing), normalizeItemVariant(item))) {
+      throw new AlayaError("CONFLICT", `Duplicate item key ${key} requests conflicting surface variants`);
+    }
+    itemByKey.set(key, item);
+  }
   let priorSpentUsd = 0;
   for (const row of priorRows) {
     priorSpentUsd += row.usd;
+    const key = itemKey(row.caller_capability_profile, row.question_id);
+    const requested = itemByKey.get(key);
+    if (requested !== undefined) {
+      const requestedVariant = normalizeItemVariant(requested);
+      const rowVariant = normalizeCheckpointVariant(row);
+      if (!variantsEqual(rowVariant, requestedVariant)) {
+        throw new AlayaError(
+          "CONFLICT",
+          `Checkpoint variant mismatch for ${key}: checkpoint has (${rowVariant.tool_catalog_view}, ${rowVariant.response_view}), requested (${requestedVariant.tool_catalog_view}, ${requestedVariant.response_view})`
+        );
+      }
+    }
     if (row.status === "answered" || input.retryIncomplete !== true) {
-      completedByKey.set(itemKey(row.caller_capability_profile, row.question_id), row);
+      completedByKey.set(key, row);
     }
   }
 
@@ -180,6 +203,7 @@ export async function runOpenAiLiveMcpCohort(input: {
       writeFileSync(join(sessionDir, "execution.json"), `${JSON.stringify(execution)}\n`, "utf8");
       const telemetry = summarizeLiveMcpEvents(execution.events);
       const answered = execution.terminal.outcome === "answered";
+      const variant = normalizeItemVariant(item);
       row = {
         question_id: item.question_id,
         question_type: item.question_type,
@@ -189,6 +213,8 @@ export async function runOpenAiLiveMcpCohort(input: {
         gold_answer: item.gold_answer,
         model_answer: execution.terminal.outcome === "answered" ? execution.terminal.text : "",
         caller_capability_profile: item.caller_capability_profile,
+        tool_catalog_view: variant.tool_catalog_view,
+        response_view: variant.response_view,
         terminal: execution.terminal,
         status: answered ? "answered" : "incomplete",
         consumer_model_calls: execution.consumer_model_calls,
@@ -264,7 +290,7 @@ export function summarizeLiveMcpEvents(events: readonly Record<string, unknown>[
     const args = isRecord(event.arguments) ? event.arguments : {};
     if (event.tool === "soul.recall") {
       soul_recall_calls += 1;
-      if (args.continuation !== undefined) payload_continuation_calls += 1;
+      if (args.payload_continuation !== undefined) payload_continuation_calls += 1;
       if (args.query_coordinates !== undefined || args.interpretation_proposal !== undefined) {
         coordinates_supplied += 1;
       }
@@ -318,4 +344,31 @@ function readRecallOutput(envelope: unknown): RecallTelemetryOutput | undefined 
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+type LiveMcpSurfaceVariant = Readonly<{
+  readonly tool_catalog_view: "full" | "callable_read_only";
+  readonly response_view: "full" | "compact";
+}>;
+
+function normalizeItemVariant(
+  item: Pick<OpenAiLiveMcpItem, "tool_catalog_view" | "recall_dispatch_defaults">
+): LiveMcpSurfaceVariant {
+  return {
+    tool_catalog_view: item.tool_catalog_view ?? "full",
+    response_view: item.recall_dispatch_defaults?.response_view ?? "full"
+  };
+}
+
+function normalizeCheckpointVariant(
+  row: Pick<OpenAiLiveMcpCheckpointRow, "tool_catalog_view" | "response_view">
+): LiveMcpSurfaceVariant {
+  return {
+    tool_catalog_view: row.tool_catalog_view ?? "full",
+    response_view: row.response_view ?? "full"
+  };
+}
+
+function variantsEqual(left: LiveMcpSurfaceVariant, right: LiveMcpSurfaceVariant): boolean {
+  return left.tool_catalog_view === right.tool_catalog_view && left.response_view === right.response_view;
 }

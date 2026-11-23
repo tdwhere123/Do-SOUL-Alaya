@@ -150,11 +150,17 @@ it("shares payload and total call allowances across all indexed sources", () => 
 
 it("rejects a payload response for another indexed source instead of the requested source", () => {
   const calls = capturedCalls(large), first = calls[0]!;
+  const requestedRootId = (call: (typeof calls)[number]) => {
+    const payload = call.request.arguments.payload_continuation;
+    if (payload === undefined) return undefined;
+    return "target" in payload
+      ? (payload.target.kind === "source_evidence" ? payload.target.root_id : undefined)
+      : payload.source_target.root_id;
+  };
   const requested = calls.find(call => call.request.phase === "payload")!;
-  const target = requested.request.arguments.payload_continuation!.target;
+  const rootId = requestedRootId(requested);
   const other = calls.find(call => call.request.phase === "payload" &&
-    call.request.arguments.payload_continuation!.target.kind === "source_evidence" && target.kind === "source_evidence" &&
-    call.request.arguments.payload_continuation!.target.root_id !== target.root_id)!;
+    rootId !== undefined && requestedRootId(call) !== undefined && requestedRootId(call) !== rootId)!;
   expect(other).toBeDefined();
   const output = { ...requested.output!, index: { ...requested.output!.index!, entries: other.output!.index!.entries }, results: other.output!.results };
   const exposures = new FirstExposureSession(), initial = { ...first, firstExposure: exposures.record(first.output!) };

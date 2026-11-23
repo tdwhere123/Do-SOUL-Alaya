@@ -1,12 +1,12 @@
 import { assertRecallConsumerCompatibility, bindCallerQueryCoordinates } from "@do-soul/alaya-core";
 import {
   ContinuationSchema,
-  PayloadContinuationRequestSchema,
   QueryInterpretationProposalSchema,
   type RecallPolicy,
   type SoulMemorySearchRequest,
   type TaskObjectSurface
 } from "@do-soul/alaya-protocol";
+import { normalizeRecallPayloadContinuation } from "./recall-usage-recall-support.js";
 import type {
   RecallUsageHandlerDependencies,
   RecallUsageToolCallContext
@@ -37,6 +37,10 @@ export async function runProductionBoundRecall(input: Readonly<{
     : boundProposal;
   const interpretationClock = input.request.source_observed_at
     ?? (boundProposal !== undefined ? resolvedClock : undefined);
+  const normalizedPayloadContinuation = normalizeRecallPayloadContinuation(
+    input.request.payload_continuation,
+    input.context.workspaceId
+  );
   return await input.deps.recallService.recall({
     defer_delivery: true,
     ...(input.context.abortSignal === undefined ? {} : { abortSignal: input.context.abortSignal }),
@@ -63,9 +67,9 @@ export async function runProductionBoundRecall(input: Readonly<{
     enumeration_policy: input.request.enumeration_policy,
     result_kind_view: input.request.result_kind_view,
     ...(proposal === undefined ? {} : { interpretation_proposal: proposal }),
-    ...(input.request.payload_continuation === undefined
+    ...(normalizedPayloadContinuation === undefined
       ? {}
-      : { payload_continuation: PayloadContinuationRequestSchema.parse(input.request.payload_continuation) }),
+      : { payload_continuation: normalizedPayloadContinuation }),
     ...(input.request.cap_contracts === undefined ? {} : { cap_contracts: input.request.cap_contracts }),
     ...(input.request.claim_demands === undefined ? {} : { claim_demands: input.request.claim_demands }),
     ...(input.request.protocol_version === undefined ? {} : { protocol_version: input.request.protocol_version }),

@@ -214,33 +214,59 @@ export const ProductUpdateSchema = z
   .strict()
   .readonly();
 
+export const payloadContinuationSharedFields = {
+  schema_version: SchemaVersionSchema,
+  purpose: z.literal("payload_expansion"),
+  start_offset: z.number().int().nonnegative().optional(),
+  end_offset: z.number().int().nonnegative().optional(),
+  byte_budget: NonNegativeIntSchema.optional(),
+  /** Contextual prerequisite reached from this already-delivered, version-bound source member. */
+  dependency: z.object({ reference: HostSourceDependencySchema, start_offset: NonNegativeIntSchema,
+    source_occurrence_id: HostSourceDependencySchema.unwrap().shape.occurrence_id })
+    .strict().readonly().optional()
+} as const;
+
+export function refinePayloadContinuationRequest(
+  value: Readonly<{
+    readonly isSourceTarget: boolean;
+    readonly start_offset?: number;
+    readonly end_offset?: number;
+    readonly dependency?: unknown;
+  }>,
+  context: z.RefinementCtx
+): void {
+  if (value.dependency !== undefined && (!value.isSourceTarget
+    || value.start_offset !== undefined || value.end_offset !== undefined)) {
+    context.addIssue({ code: "custom", message: "dependency continuation uses its own offset and a source member target" });
+  }
+  if (value.end_offset !== undefined && value.start_offset !== undefined
+    && value.end_offset <= value.start_offset) {
+    context.addIssue({
+      code: "custom",
+      path: ["end_offset"],
+      message: "payload continuation span must be half-open and non-empty"
+    });
+  }
+}
+
 export const PayloadContinuationRequestSchema = z
   .object({
-    schema_version: SchemaVersionSchema,
-    purpose: z.literal("payload_expansion"),
+    schema_version: payloadContinuationSharedFields.schema_version,
+    purpose: payloadContinuationSharedFields.purpose,
     target: RecallTargetRefSchema,
-    start_offset: z.number().int().nonnegative().optional(),
-    end_offset: z.number().int().nonnegative().optional(),
-    byte_budget: NonNegativeIntSchema.optional(),
-    /** Contextual prerequisite reached from this already-delivered, version-bound source member. */
-    dependency: z.object({ reference: HostSourceDependencySchema, start_offset: NonNegativeIntSchema,
-      source_occurrence_id: HostSourceDependencySchema.unwrap().shape.occurrence_id })
-      .strict().readonly().optional()
+    start_offset: payloadContinuationSharedFields.start_offset,
+    end_offset: payloadContinuationSharedFields.end_offset,
+    byte_budget: payloadContinuationSharedFields.byte_budget,
+    dependency: payloadContinuationSharedFields.dependency
   })
   .strict()
   .superRefine((value, context) => {
-    if (value.dependency !== undefined && (value.target.kind !== "source_evidence"
-      || value.start_offset !== undefined || value.end_offset !== undefined)) {
-      context.addIssue({ code: "custom", message: "dependency continuation uses its own offset and a source member target" });
-    }
-    if (value.end_offset !== undefined && value.start_offset !== undefined
-      && value.end_offset <= value.start_offset) {
-      context.addIssue({
-        code: "custom",
-        path: ["end_offset"],
-        message: "payload continuation span must be half-open and non-empty"
-      });
-    }
+    refinePayloadContinuationRequest({
+      isSourceTarget: value.target.kind === "source_evidence",
+      ...(value.start_offset === undefined ? {} : { start_offset: value.start_offset }),
+      ...(value.end_offset === undefined ? {} : { end_offset: value.end_offset }),
+      ...(value.dependency === undefined ? {} : { dependency: value.dependency })
+    }, context);
   })
   .readonly();
 

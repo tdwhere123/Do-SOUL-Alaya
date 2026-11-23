@@ -37,7 +37,9 @@ import {
   OrderStatusSchema,
   PagePurposeSchema,
   PayloadContinuationRequestSchema,
-  ProductUpdateSchema
+  ProductUpdateSchema,
+  payloadContinuationSharedFields,
+  refinePayloadContinuationRequest
 } from "../recall/conditional-field/index-view.js";
 import {
   AssociationCapContractSchema,
@@ -55,6 +57,7 @@ import {
 import {
   RecallTargetKindSchema,
   RecallTargetRefSchema,
+  SourceDeliveredSpanSchema,
   SourceEvidenceRootKindSchema
 } from "../recall/conditional-field/product-identity.js";
 
@@ -280,6 +283,36 @@ export const SourceOpenTargetSchema = z
   .readonly();
 export type SourceOpenTarget = z.infer<typeof SourceOpenTargetSchema>;
 
+/** Compact workspace-omitted payload expansion request using `results[i].source_target`. */
+export const CompactPayloadContinuationRequestSchema = z
+  .object({
+    schema_version: payloadContinuationSharedFields.schema_version,
+    purpose: payloadContinuationSharedFields.purpose,
+    source_target: SourceOpenTargetSchema,
+    span: SourceDeliveredSpanSchema.optional(),
+    start_offset: payloadContinuationSharedFields.start_offset,
+    end_offset: payloadContinuationSharedFields.end_offset,
+    byte_budget: payloadContinuationSharedFields.byte_budget,
+    dependency: payloadContinuationSharedFields.dependency
+  })
+  .strict()
+  .superRefine((value, context) => {
+    refinePayloadContinuationRequest({
+      isSourceTarget: true,
+      ...(value.start_offset === undefined ? {} : { start_offset: value.start_offset }),
+      ...(value.end_offset === undefined ? {} : { end_offset: value.end_offset }),
+      ...(value.dependency === undefined ? {} : { dependency: value.dependency })
+    }, context);
+  })
+  .readonly();
+export type CompactPayloadContinuationRequest = z.infer<typeof CompactPayloadContinuationRequestSchema>;
+
+export const SoulRecallPayloadContinuationSchema = z.union([
+  PayloadContinuationRequestSchema,
+  CompactPayloadContinuationRequestSchema
+]);
+export type SoulRecallPayloadContinuation = z.infer<typeof SoulRecallPayloadContinuationSchema>;
+
 const SoulMemorySearchRequestShape = z
   .object({
     query: BoundedQuerySchema,
@@ -307,7 +340,7 @@ const SoulMemorySearchRequestShape = z
     result_kind_view: ResultKindViewSchema.default("mixed"),
     query_coordinates: CallerQueryCoordinatesSchema.optional(),
     interpretation_proposal: QueryInterpretationProposalSchema.optional(),
-    payload_continuation: PayloadContinuationRequestSchema.optional(),
+    payload_continuation: SoulRecallPayloadContinuationSchema.optional(),
     protocol_version: NonNegativeIntSchema.min(1).optional(),
     supported_result_kinds: z.array(RecallTargetKindSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
     supports_source_evidence: z.boolean().optional(),
@@ -459,6 +492,70 @@ const DecodedSoulMemorySearchResponseSchema = z
   .strict()
   .readonly();
 
+export function validateRecallPageDisclosures(
+  input: Readonly<{
+    readonly deltaAllowed: boolean;
+    readonly deltaRequiredMessage: string;
+    readonly results: readonly {
+      readonly source_disclosure?: z.infer<typeof SourceDisclosurePageSlotSchema>;
+      readonly source_time?: z.infer<typeof SourceDisclosedTimeSchema>;
+      readonly object_kind: string;
+      readonly isSource: boolean;
+    }[];
+  }>,
+  context: z.RefinementCtx
+): void {
+  let anchor: SourceDisclosure | undefined;
+  for (let index = 0; index < input.results.length; index++) {
+    const row = input.results[index]!;
+    const slot = row.source_disclosure;
+    if (slot === undefined) {
+      validateDisclosedSourceTime(row.source_time, undefined, context, ["results", index, "source_time"]);
+      continue;
+    }
+    if (!input.deltaAllowed && !Array.isArray(slot)) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: input.deltaRequiredMessage
+      });
+      return;
+    }
+    if (anchor === undefined && !Array.isArray(slot)) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: "first disclosed row on page must carry a full source disclosure tuple"
+      });
+      return;
+    }
+    try {
+      const decoded = decodePageSourceDisclosure(slot, anchor);
+      anchor ??= decoded;
+      const semantic = sourceDisclosure(decoded);
+      validateDisclosedSourceTime(row.source_time, semantic.source_time, context, ["results", index, "source_time"]);
+      if (row.isSource) {
+        const expected = row.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND
+          ? "conditional_support"
+          : "source_only";
+        if (semantic.proof_use.kind !== expected) {
+          context.addIssue({
+            code: "custom",
+            path: ["results", index, "source_disclosure", "proof_use"],
+            message: "disclosure must match delivered proof kind"
+          });
+        }
+      }
+    } catch (error) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: error instanceof Error ? error.message : "invalid page source disclosure"
+      });
+    }
+  }
+}
+
 export const SoulMemorySearchResponseWireSchema = z
   .object({
     ...soulMemorySearchResponseCommonFields,
@@ -466,57 +563,17 @@ export const SoulMemorySearchResponseWireSchema = z
   })
   .strict()
   .superRefine((response, context) => {
-    const deltaAllowed = response.index === undefined
-      || response.index.representation.disclosure_codec === "page_delta";
-    let anchor: SourceDisclosure | undefined;
-    for (let index = 0; index < response.results.length; index++) {
-      const row = response.results[index]!;
-      const slot = row.source_disclosure;
-      if (slot === undefined) {
-        validateDisclosedSourceTime(row.source_time, undefined, context, ["results", index, "source_time"]);
-        continue;
-      }
-      if (!deltaAllowed && !Array.isArray(slot)) {
-        context.addIssue({
-          code: "custom",
-          path: ["results", index, "source_disclosure"],
-          message: "source disclosure delta requires representation.disclosure_codec === 'page_delta'"
-        });
-        return;
-      }
-      if (anchor === undefined && !Array.isArray(slot)) {
-        context.addIssue({
-          code: "custom",
-          path: ["results", index, "source_disclosure"],
-          message: "first disclosed row on page must carry a full source disclosure tuple"
-        });
-        return;
-      }
-      try {
-        const decoded = decodePageSourceDisclosure(slot, anchor);
-        anchor ??= decoded;
-        const semantic = sourceDisclosure(decoded);
-        validateDisclosedSourceTime(row.source_time, semantic.source_time, context, ["results", index, "source_time"]);
-        if (row.target.kind === "source_evidence") {
-          const expected = row.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND
-            ? "conditional_support"
-            : "source_only";
-          if (semantic.proof_use.kind !== expected) {
-            context.addIssue({
-              code: "custom",
-              path: ["results", index, "source_disclosure", "proof_use"],
-              message: "disclosure must match delivered proof kind"
-            });
-          }
-        }
-      } catch (error) {
-        context.addIssue({
-          code: "custom",
-          path: ["results", index, "source_disclosure"],
-          message: error instanceof Error ? error.message : "invalid page source disclosure"
-        });
-      }
-    }
+    validateRecallPageDisclosures({
+      deltaAllowed: response.index === undefined
+        || response.index.representation.disclosure_codec === "page_delta",
+      deltaRequiredMessage: "source disclosure delta requires representation.disclosure_codec === 'page_delta'",
+      results: response.results.map((row) => ({
+        source_disclosure: row.source_disclosure,
+        source_time: row.source_time,
+        object_kind: row.object_kind,
+        isSource: row.target.kind === "source_evidence"
+      }))
+    }, context);
   })
   .readonly();
 

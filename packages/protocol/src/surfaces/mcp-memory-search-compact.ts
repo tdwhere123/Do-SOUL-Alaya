@@ -8,17 +8,18 @@ import {
   OrderStatusSchema,
   PagePurposeSchema,
   ProductUpdateSchema,
-  type IndexEntry
+  SOURCE_SEMANTIC_PROOF_OBJECT_KIND,
+  type IndexEntry,
+  type RecallTargetRef
 } from "../recall/conditional-field/index-view.js";
-import { SourceDeliveredSpanSchema } from "../recall/conditional-field/product-identity.js";
+import {
+  SourceDeliveredSpanSchema,
+  stableCanonicalStringify
+} from "../recall/conditional-field/product-identity.js";
 import { SourceLookupReasonsSchema } from "../recall/recall-candidate.js";
 import {
   SourceDisclosedTimeSchema,
-  SourceDisclosurePageSlotSchema,
-  decodePageSourceDisclosure,
-  sourceDisclosure,
-  validateDisclosedSourceTime,
-  type SourceDisclosure
+  SourceDisclosurePageSlotSchema
 } from "../recall/source-disclosure.js";
 import {
   BOUNDED_DEFAULT_ARRAY_MAX,
@@ -29,6 +30,7 @@ import {
   SoulActiveConstraintSchema,
   SoulMemorySearchDegradationReasonSchema,
   SourceOpenTargetSchema,
+  validateRecallPageDisclosures,
   type MemorySearchPageResultWire,
   type SoulMemorySearchResponseWire,
   type SourceOpenTarget
@@ -146,6 +148,7 @@ export type SoulMemorySearchCompactResponse = z.infer<typeof SoulMemorySearchCom
 export function projectCompactRecallResponse(wire: SoulMemorySearchResponseWire): SoulMemorySearchCompactResponse {
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
   const disclosureCodec = wire.index?.representation.disclosure_codec;
+  const indexLookup = buildIndexEntryLookup(wire.index?.entries);
   return SoulMemorySearchCompactResponseSchema.parse({
     response_view: "compact",
     delivery_id: wire.delivery_id,
@@ -166,11 +169,67 @@ export function projectCompactRecallResponse(wire: SoulMemorySearchResponseWire)
       ...(disclosureCodec === undefined ? {} : { disclosure_codec: disclosureCodec })
     }),
     results: wire.results.map((row, offset) =>
-      projectCompactResult(row, wire.index?.entries[offset], offset + 1)),
+      projectCompactResult(row, consumeMatchingIndexEntry(row, indexLookup), offset + 1)),
     ...(wire.member_index === undefined ? {} : {
       member_index: wire.member_index.map(projectCompactMemberLine)
     })
   });
+}
+
+function compactIndexLookupKey(target: RecallTargetRef): string {
+  if (target.kind === "source_evidence") {
+    return stableCanonicalStringify({
+      kind: target.kind,
+      root_kind: target.root_kind,
+      root_id: target.root_id,
+      source_version: target.source_version,
+      content_digest: target.content_digest,
+      evidence_object_id: target.evidence_object_id ?? null
+    });
+  }
+  return stableCanonicalStringify({
+    kind: target.kind,
+    object_id: target.object_id
+  });
+}
+
+function buildIndexEntryLookup(entries: readonly IndexEntry[] | undefined): Map<string, IndexEntry[]> {
+  const queues = new Map<string, IndexEntry[]>();
+  if (entries === undefined) return queues;
+  for (const entry of entries) {
+    const key = compactIndexLookupKey(entry.target);
+    const queue = queues.get(key);
+    if (queue === undefined) queues.set(key, [entry]);
+    else queue.push(entry);
+  }
+  return queues;
+}
+
+function entryMatchesRowQualifiers(row: MemorySearchPageResultWire, entry: IndexEntry): boolean {
+  if (row.target.kind === "memory_entry" && entry.target.kind === "memory_entry"
+    && row.target.source_revision !== entry.target.source_revision) {
+    return false;
+  }
+  if (row.hypothesis_id !== undefined && row.hypothesis_id !== entry.hypothesis_id) return false;
+  if (row.output_binding !== undefined && row.output_binding !== entry.output_binding) return false;
+  if (row.program_state !== undefined && entry.program_state !== undefined && row.program_state !== entry.program_state) {
+    return false;
+  }
+  if (row.time_state !== undefined && entry.time_state !== undefined && row.time_state !== entry.time_state) {
+    return false;
+  }
+  return true;
+}
+
+function consumeMatchingIndexEntry(
+  row: MemorySearchPageResultWire,
+  lookup: Map<string, IndexEntry[]>
+): IndexEntry | undefined {
+  const queue = lookup.get(compactIndexLookupKey(row.target));
+  if (queue === undefined || queue.length === 0) return undefined;
+  if (queue.length === 1) return queue.shift();
+  const matchedIdx = queue.findIndex((entry) => entryMatchesRowQualifiers(row, entry));
+  return queue.splice(matchedIdx >= 0 ? matchedIdx : 0, 1)[0];
 }
 
 function projectCompactResult(
@@ -246,9 +305,11 @@ function toCompactSourceTarget(target: Readonly<{
 
 function validateCompactResultShape(
   value: Readonly<{
+    object_kind: string;
     source_target?: SourceOpenTarget;
     target?: CompactMemoryEntryTarget;
     object_id?: string;
+    source_disclosure?: z.infer<typeof SourceDisclosurePageSlotSchema>;
     span?: z.infer<typeof SourceDeliveredSpanSchema>;
     staged_warnings?: z.infer<typeof StagedWarningArraySchema>;
   }>,
@@ -264,8 +325,32 @@ function validateCompactResultShape(
   if (isSource && value.object_id !== undefined) {
     context.addIssue({ code: "custom", path: ["object_id"], message: "compact source result omits object_id" });
   }
+  if (isSource && value.object_kind !== "source_evidence" && value.object_kind !== SOURCE_SEMANTIC_PROOF_OBJECT_KIND) {
+    context.addIssue({
+      code: "custom",
+      path: ["object_kind"],
+      message: "source_evidence target requires object_kind source_evidence or semantic_proof"
+    });
+  }
+  if (isSource && value.source_disclosure === undefined) {
+    context.addIssue({ code: "custom", path: ["source_disclosure"], message: "source result requires disclosure" });
+  }
   if (!isSource && value.object_id === undefined) {
     context.addIssue({ code: "custom", path: ["object_id"], message: "compact non-source result requires object_id" });
+  }
+  if (!isSource && value.target !== undefined && value.object_id !== value.target.object_id) {
+    context.addIssue({
+      code: "custom",
+      path: ["object_id"],
+      message: "memory_entry object_id must match target.object_id"
+    });
+  }
+  if (!isSource && value.target !== undefined && value.object_kind !== "memory_entry") {
+    context.addIssue({
+      code: "custom",
+      path: ["object_kind"],
+      message: "memory_entry target requires object_kind memory_entry"
+    });
   }
   if (!isSource && value.span !== undefined) {
     context.addIssue({ code: "custom", path: ["span"], message: "compact non-source result omits span" });
@@ -287,42 +372,14 @@ function validateCompactPageDisclosures(
   }>,
   context: z.RefinementCtx
 ): void {
-  const deltaAllowed = response.disclosure_codec === undefined || response.disclosure_codec === "page_delta";
-  let anchor: SourceDisclosure | undefined;
-  for (let index = 0; index < response.results.length; index++) {
-    const row = response.results[index]!;
-    const slot = row.source_disclosure;
-    if (slot === undefined) {
-      validateDisclosedSourceTime(row.source_time, undefined, context, ["results", index, "source_time"]);
-      continue;
-    }
-    if (!deltaAllowed && !Array.isArray(slot)) {
-      context.addIssue({
-        code: "custom",
-        path: ["results", index, "source_disclosure"],
-        message: "source disclosure delta requires disclosure_codec === 'page_delta'"
-      });
-      return;
-    }
-    if (anchor === undefined && !Array.isArray(slot)) {
-      context.addIssue({
-        code: "custom",
-        path: ["results", index, "source_disclosure"],
-        message: "first disclosed row on page must carry a full source disclosure tuple"
-      });
-      return;
-    }
-    try {
-      const decoded = decodePageSourceDisclosure(slot, anchor);
-      anchor ??= decoded;
-      const semantic = sourceDisclosure(decoded);
-      validateDisclosedSourceTime(row.source_time, semantic.source_time, context, ["results", index, "source_time"]);
-    } catch (error) {
-      context.addIssue({
-        code: "custom",
-        path: ["results", index, "source_disclosure"],
-        message: error instanceof Error ? error.message : "invalid page source disclosure"
-      });
-    }
-  }
+  validateRecallPageDisclosures({
+    deltaAllowed: response.disclosure_codec === undefined || response.disclosure_codec === "page_delta",
+    deltaRequiredMessage: "source disclosure delta requires disclosure_codec === 'page_delta'",
+    results: response.results.map((row) => ({
+      source_disclosure: row.source_disclosure,
+      source_time: row.source_time,
+      object_kind: row.object_kind,
+      isSource: row.source_target !== undefined
+    }))
+  }, context);
 }

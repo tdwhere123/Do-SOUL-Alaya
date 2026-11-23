@@ -2,8 +2,8 @@ import BetterSqlite3 from "better-sqlite3";
 import { sqliteHostFilename } from "@do-soul/alaya-storage/sqlite/open-sqlite-connection";
 import { z } from "zod";
 import { StorageDatabase } from "@do-soul/alaya-storage";
-import { AlayaError, canonicalJson, sourceEvidenceRootTarget, type SoulMemorySearchResponse,
-  type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
+import { AlayaError, canonicalJson, sourceEvidenceRootTarget, type SoulMemorySearchRequest,
+  type SoulMemorySearchResponse, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
 import { sourceLookupStores } from "../../snapshot/source-records/publish.js";
 import { withCachedSqliteSnapshot } from "../../snapshot/bound-file.js";
 import type { FirstExposurePage } from "../../measurement/first-exposure-session.js";
@@ -92,6 +92,9 @@ class MultiSourceDelivery {
       if (call.request.phase !== "membership" || this.membershipComplete) conflict("membership continued after its complete public page");
       return;
     }
+    if (!("target" in payload_continuation)) {
+      conflict("payload request must provide target");
+    }
     const target = payload_continuation.target;
     if (target.kind !== "source_evidence" || !this.issuedTargets.has(canonicalJson(target))) conflict("payload request lacks a public issued source target");
     const state = this.states.get(target.root_id);
@@ -110,9 +113,9 @@ class MultiSourceDelivery {
         (index.page_purpose ?? "membership") !== call.request.phase) conflict("public page purpose differs from its reserved request");
     if (call.request.phase === "membership") this.membershipComplete = !terminal(index) &&
       index.completeness.logical_index === "complete" && index.completeness.transport === "complete";
-    const requested = call.request.arguments.payload_continuation?.target;
-    if (requested !== undefined && !terminal(index) && !index.entries.some(entry => entry.target.kind === "source_evidence" &&
-        requested.kind === "source_evidence" && entry.target.root_id === requested.root_id)) conflict("payload response omitted its requested source member");
+    const requestedRootId = requestedSourceRootId(call.request.arguments.payload_continuation);
+    if (requestedRootId !== undefined && !terminal(index) && !index.entries.some(entry => entry.target.kind === "source_evidence" &&
+        entry.target.root_id === requestedRootId)) conflict("payload response omitted its requested source member");
     let resultPosition = 0;
     const entries = index.entries.map(entry => {
       const target = entry.target, next = output.results[resultPosition];
@@ -140,8 +143,8 @@ class MultiSourceDelivery {
     const span = row === undefined ? undefined : target.span;
     const usable = !terminal(index) && span !== undefined && row !== undefined && hasDeliveredSourcePayload(row);
     const accepted = usable && (span.content_end > state.contiguous_delivered_bytes || size === 0 && !state.source_complete);
-    const requested = call.request.arguments.payload_continuation;
-    if (usable && requested?.target.kind === "source_evidence" && requested.target.root_id === target.root_id &&
+    const requestedRootId = requestedSourceRootId(call.request.arguments.payload_continuation);
+    if (usable && requestedRootId === target.root_id &&
         (span.content_start !== state.contiguous_delivered_bytes || span.content_end - span.content_start > this.config.bounds.payload_byte_budget)) {
       conflict("targeted payload did not honor its requested offset or byte allowance");
     }
@@ -176,6 +179,16 @@ class MultiSourceDelivery {
     return { complete, successfulExposures: this.successfulExposures, firstExposure: this.firstExposure, sources,
       membershipComplete: this.membershipComplete };
   }
+}
+
+function requestedSourceRootId(
+  payload: SoulMemorySearchRequest["payload_continuation"]
+): string | undefined {
+  if (payload === undefined) return undefined;
+  if ("target" in payload) {
+    return payload.target.kind === "source_evidence" ? payload.target.root_id : undefined;
+  }
+  return payload.source_target.root_id;
 }
 
 function same(actual: unknown, expected: unknown, message: string): void { if (canonicalJson(actual) !== canonicalJson(expected)) conflict(message); }

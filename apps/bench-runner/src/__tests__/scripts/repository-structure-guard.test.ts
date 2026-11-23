@@ -459,7 +459,7 @@ describe("repository structure guard", () => {
       path.join(repoRoot, "scripts/ci/repository-structure-policy.json")
     );
     const digest = createHash("sha256").update(canonicalizeLf(policyBytes)).digest("hex");
-    const pinned = "5bd855001b85b89793aa92700415a2f009244fd47bdd0d57e0b13e408a8c7dde";
+    const pinned = "9bc462caee76c19461ecf378d9790bc2a12bce4b5a4a5da91c1d7f3a0af072a3";
     expect(
       digest,
       `repository-structure-policy.json digest changed (${pinned} -> ${digest}). ` +
