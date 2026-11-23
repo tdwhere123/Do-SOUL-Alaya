@@ -97,10 +97,11 @@ const CompactProductStateKeySchema = z
   })
   .readonly();
 
-const CompactProductUpdateSchema = ProductUpdateSchema.unwrap()
+export const CompactProductUpdateSchema = ProductUpdateSchema.unwrap()
   .extend({ product: CompactProductStateKeySchema })
   .strict()
   .readonly();
+export type CompactProductUpdate = z.infer<typeof CompactProductUpdateSchema>;
 
 const CompactSourceLookupReasonSchema = SourceLookupReasonsSchema.unwrap().element.unwrap()
   .extend({ source_target: CompactSourceEvidenceTargetSchema })
@@ -239,7 +240,7 @@ function compactIndexLookupKey(target: RecallTargetRef): string {
   return stableCanonicalStringify(target);
 }
 
-function buildIndexEntryLookup(entries: readonly IndexEntry[] | undefined): Map<string, IndexEntry[]> {
+export function buildIndexEntryLookup(entries: readonly IndexEntry[] | undefined): Map<string, IndexEntry[]> {
   const queues = new Map<string, IndexEntry[]>();
   if (entries === undefined) return queues;
   for (const entry of entries) {
@@ -267,7 +268,7 @@ function entryMatchesRowQualifiers(row: MemorySearchPageResultWire, entry: Index
   return true;
 }
 
-function consumeMatchingIndexEntry(
+export function consumeMatchingIndexEntry(
   row: MemorySearchPageResultWire,
   lookup: Map<string, IndexEntry[]>
 ): IndexEntry | undefined {
@@ -349,7 +350,7 @@ function projectCompactMemberLine(
   };
 }
 
-function toCompactSourceTarget(target: Readonly<{
+export function toCompactSourceTarget(target: Readonly<{
   root_kind: SourceOpenTarget["root_kind"];
   root_id: string;
   source_version: string;
@@ -392,7 +393,7 @@ function projectCompactProductTarget(
   return projectCompactSourceEvidenceTarget(target);
 }
 
-function projectCompactProductUpdate(
+export function projectCompactProductUpdate(
   update: NonNullable<SoulMemorySearchResponseWire["product_updates"]>[number]
 ): z.infer<typeof CompactProductUpdateSchema> {
   return {

@@ -21,6 +21,18 @@ export interface RecallDeliveryLabelStore {
     readonly results: readonly MemorySearchPageResultWire[];
     readonly memberIndex?: readonly RecallMemberIndexLine[];
   }>): void;
+  recordChildDelivery(input: Readonly<{
+    readonly workspaceId: string;
+    readonly parentDeliveryId: string;
+    readonly childDeliveryId: string;
+    readonly asOf?: string;
+    readonly entries: readonly Readonly<{ readonly label: string; readonly sourceTarget: SourceOpenTarget }>[];
+  }>): void;
+  findLabelForTarget(
+    workspaceId: string,
+    deliveryId: string,
+    target: SourceOpenTarget
+  ): string | undefined;
   resolve(workspaceId: string, deliveryId: string, label: string): RecallDeliveryLabelResolution;
 }
 
@@ -54,25 +66,33 @@ export function createRecallDeliveryLabelStore(
       }
 
       const key = deliveryKey(input.workspaceId, input.deliveryId);
-      const existing = entries.get(key);
-      if (existing !== undefined) {
-        if (!sameDeliveryEntry(existing, input.asOf, targetsByLabel)) {
-          throw new AlayaError(
-            "CONFLICT",
-            "Recall delivery label binding already exists with different targets or clock"
-          );
-        }
-        // Idempotent replay: refresh LRU position without mutating original binding.
-        entries.delete(key);
-        entries.set(key, existing);
-        return;
+      storeEntry(entries, maxDeliveries, key, input.asOf, targetsByLabel);
+    },
+
+    recordChildDelivery(input) {
+      if (input.childDeliveryId === input.parentDeliveryId) {
+        throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
       }
-      entries.set(key, { asOf: input.asOf, targetsByLabel });
-      while (entries.size > maxDeliveries) {
-        const oldestKey = entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        entries.delete(oldestKey);
+      const parentEntry = entries.get(deliveryKey(input.workspaceId, input.parentDeliveryId));
+      if (parentEntry === undefined) {
+        throw new AlayaError("NOT_FOUND", `Recall delivery not found or expired: ${input.parentDeliveryId}`);
       }
+      const targetsByLabel = new Map<string, SourceOpenTarget>();
+      for (const item of input.entries) {
+        bindLabel(targetsByLabel, item.label, normalizeSourceTarget(item.sourceTarget), input.childDeliveryId);
+      }
+      const childKey = deliveryKey(input.workspaceId, input.childDeliveryId);
+      storeEntry(entries, maxDeliveries, childKey, input.asOf ?? parentEntry.asOf, targetsByLabel);
+    },
+
+    findLabelForTarget(workspaceId, deliveryId, target) {
+      const entry = entries.get(deliveryKey(workspaceId, deliveryId));
+      if (entry === undefined) return undefined;
+      const targetKey = stableCanonicalStringify(normalizeSourceTarget(target));
+      for (const [label, bound] of entry.targetsByLabel) {
+        if (stableCanonicalStringify(bound) === targetKey) return label;
+      }
+      return undefined;
     },
 
     resolve(workspaceId, deliveryId, label) {
@@ -87,6 +107,34 @@ export function createRecallDeliveryLabelStore(
       return { status: "found", sourceTarget, asOf: entry.asOf };
     }
   };
+}
+
+function storeEntry(
+  entries: Map<string, StoredDeliveryEntry>,
+  maxDeliveries: number,
+  key: string,
+  asOf: string,
+  targetsByLabel: ReadonlyMap<string, SourceOpenTarget>
+): void {
+  const existing = entries.get(key);
+  if (existing !== undefined) {
+    if (!sameDeliveryEntry(existing, asOf, targetsByLabel)) {
+      throw new AlayaError(
+        "CONFLICT",
+        "Recall delivery label binding already exists with different targets or clock"
+      );
+    }
+    // Idempotent replay: refresh LRU position without mutating original binding.
+    entries.delete(key);
+    entries.set(key, existing);
+    return;
+  }
+  entries.set(key, { asOf, targetsByLabel });
+  while (entries.size > maxDeliveries) {
+    const oldestKey = entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    entries.delete(oldestKey);
+  }
 }
 
 function deliveryKey(workspaceId: string, deliveryId: string): string {

@@ -16,6 +16,7 @@ import {
   UsageReportSchema,
   indexEntryCacheKey,
   projectCompactRecallResponse,
+  projectPassageRecallResponse,
   type ContextDeliveryRecord,
   type MemoryEntry,
   type RecallCandidate,
@@ -27,6 +28,7 @@ import {
   type SoulMemorySearchResponse,
   type SoulMemorySearchResponseWire,
   type SoulRecallHostContext,
+  type SoulRecallPassageResponse,
   type SoulReportContextUsageRequest,
   type UsageProofRecord,
   type UsageReport
@@ -167,6 +169,10 @@ export interface RecallHandler {
     context: RecallUsageToolCallContext
   ): Promise<SoulMemorySearchCompactResponse>;
   (
+    request: SoulMemorySearchRequest & { readonly response_view: "passage" },
+    context: RecallUsageToolCallContext
+  ): Promise<SoulRecallPassageResponse>;
+  (
     request: SoulMemorySearchRequest,
     context: RecallUsageToolCallContext
   ): Promise<SoulMemorySearchResponseWire>;
@@ -195,7 +201,7 @@ async function executeRecall(
   params: RecallHandlerParams,
   request: SoulMemorySearchRequest,
   context: RecallUsageToolCallContext
-): Promise<SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse> {
+): Promise<SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse | SoulRecallPassageResponse> {
   const recallStartedAt = Date.now();
   const resolvedRequest = resolveRecallPayloadContinuation(
     request,
@@ -248,7 +254,9 @@ async function executeRecall(
       latencyMs: Date.now() - recallStartedAt,
       context
     });
-    return request.response_view === "compact" ? projectCompactRecallResponse(response) : response;
+    if (request.response_view === "compact") return projectCompactRecallResponse(response);
+    if (request.response_view === "passage") return projectPassageRecallResponse(response);
+    return response;
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
     throw error;

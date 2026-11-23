@@ -35,7 +35,8 @@ const SoulOpenPointerRequestShape = z
     label: RecallLabelSchema.optional(),
     start_offset: NonNegativeIntSchema.optional(),
     byte_budget: z.number().int().min(1).max(65536).optional(),
-    adjacent_turns: z.number().int().min(0).max(2).optional()
+    adjacent_turns: z.number().int().min(0).max(2).optional(),
+    response_view: z.enum(["full", "passage"]).optional()
   })
   .strict()
   .superRefine((value, context) => {

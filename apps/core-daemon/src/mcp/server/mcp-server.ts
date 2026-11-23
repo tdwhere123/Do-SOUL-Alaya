@@ -14,6 +14,10 @@ import {
   type Tool
 } from "@modelcontextprotocol/sdk/types.js";
 import {
+  isPassageToolOutput,
+  renderPassageToolOutputText
+} from "@do-soul/alaya-protocol";
+import {
   SOUL_RECALL_CALLER_GUIDANCE,
   isHandlerTimeoutError,
   resolveMcpToolTimeoutMs,
@@ -57,6 +61,7 @@ export const ALAYA_MCP_SERVER_INSTRUCTIONS = [
   ...SOUL_RECALL_CALLER_GUIDANCE,
   "You SHOULD call soul.recall when the user message touches: personal preferences, working style, or past corrections; prior decisions, architecture choices, or project context; or any \"do you remember / last time / we agreed\" reference.",
   "Workflow: soul.recall -> post-recall inspection: (1) for cut passages (span.content_complete: false, or target.span.content_complete in full view), continue with soul.open_pointer({\"delivery_id\": \"...\", \"label\": \"R01\", \"start_offset\": span.content_end}) (or payload_continuation), or expand short turns (adjacent_turns: 1 | 2), (2) open listed member_index entries beyond the first page via soul.open_pointer({\"delivery_id\": \"...\", \"label\": \"R17\", \"adjacent_turns\": 2}) (or member_index[i].source_target when present), (3) run a focused follow-up soul.recall when an opened source reveals a bridge clue or missing premise -> answer -> soul.report_context_usage -> soul.capture_host_session.",
+  "Opt-in passage view: pass response_view: \"passage\" on soul.recall and soul.open_pointer (for example {\"delivery_id\": \"...\", \"label\": \"R01\", \"start_offset\": 0, \"response_view\": \"passage\"}) for deterministic passage text backed by structured coverage, gaps, and checked adjacent bindings.",
   "For replayable passage expansion, repeat soul.recall with the returned index.continuation (or top-level continuation in compact view) and payload_continuation {schema_version:1, purpose:\"payload_expansion\", delivery_id:\"...\", label:\"R01\", start_offset: span.content_end} (or target: that source's index entry target in full view, or source_target when present).",
   "Source timestamps: source_time is optional; when present, {kind:\"known\",at} carries at and {kind:\"unknown\",reason} carries reason (on soul.open_pointer, at content.source_time and adjacent_context[i].source_time). On soul.recall, source_disclosure[5] (or delta key \"5\"; {\"v\":2} omitting slot \"5\" inherits from the first full disclosure on the page) is the underlying compact disclosure, and time_state is the query evaluation clock, not the event date.",
   "After each turn, call soul.capture_host_session with the turn's messages (stable message_id, container scope/id, position, role, content, completeness, fidelity) so Alaya retains the conversation as source. soul.report_context_usage is usage feedback only; ordinary soul.recall does not enqueue extraction; recent_turn is ignored.",
@@ -191,8 +196,13 @@ export async function callAlayaMcpMemoryTool(
     tool_name: result.tool_name,
     output: result.output
   };
+  const text =
+    (result.tool_name === "soul.recall" || result.tool_name === "soul.open_pointer") &&
+    isPassageToolOutput(result.output)
+      ? renderPassageToolOutputText(result.output)
+      : JSON.stringify(payload);
   return {
-    content: [{ type: "text", text: JSON.stringify(payload) }],
+    content: [{ type: "text", text }],
     structuredContent: payload
   };
 }

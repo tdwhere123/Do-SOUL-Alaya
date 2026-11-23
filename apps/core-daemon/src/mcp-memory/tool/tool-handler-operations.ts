@@ -12,6 +12,7 @@ import {
   SoulProposeEdgeResponseSchema,
   SoulProposeMemoryUpdateResponseSchema,
   SoulReviewMemoryProposalResponseSchema,
+  projectPassageOpenPointerResponse,
   type CandidateMemorySignal,
   type ContextDeliveryRecord,
   type GardenClaimTaskRequest,
@@ -33,7 +34,9 @@ import {
   type SoulListPendingProposalsRequest,
   type SoulListPendingProposalsResponse,
   type SoulOpenPointerRequest,
+  type SoulOpenPointerPassageResponse,
   type SoulOpenPointerResponse,
+  type SourceOpenTarget,
   type EvidenceTextDisclosures,
   type SoulProposeEdgeRequest,
   type SoulProposeEdgeResponse,
@@ -76,7 +79,10 @@ type McpMemoryOperationFactoryInput = Readonly<{
 }>;
 
 export type McpMemoryToolOperations = Readonly<{
-  openPointer(request: SoulOpenPointerRequest, context: McpMemoryToolCallContext): Promise<SoulOpenPointerResponse>;
+  openPointer(
+    request: SoulOpenPointerRequest,
+    context: McpMemoryToolCallContext
+  ): Promise<SoulOpenPointerResponse | SoulOpenPointerPassageResponse>;
   emitCandidateSignal(request: SoulEmitCandidateSignalRequest, context: McpMemoryToolCallContext): Promise<SoulEmitCandidateSignalResponse>;
   proposeMemoryUpdate(request: SoulProposeMemoryUpdateRequest, context: McpMemoryToolCallContext): Promise<SoulProposeMemoryUpdateResponse>;
   reviewMemoryProposal(request: SoulReviewMemoryProposalRequest, context: McpMemoryToolCallContext): Promise<SoulReviewMemoryProposalResponse>;
@@ -120,7 +126,15 @@ export function createAgentSurfaceRegistrar(
 export function createMcpMemoryToolOperations(input: McpMemoryOperationFactoryInput): McpMemoryToolOperations {
   return {
     openPointer: (request, context) =>
-      openPointer(input.deps, request, context, input.now, input.interpretationClock, input.deliveryLabelStore),
+      openPointer(
+        input.deps,
+        request,
+        context,
+        input.now,
+        input.generateId,
+        input.interpretationClock,
+        input.deliveryLabelStore
+      ),
     emitCandidateSignal: (request, context) => emitCandidateSignal(input, request, context),
     proposeMemoryUpdate: (request, context) => proposeMemoryUpdate(input.deps, request, context),
     reviewMemoryProposal: (request, context) => reviewMemoryProposal(input.deps, request, context),
@@ -139,52 +153,148 @@ async function openPointer(
   request: SoulOpenPointerRequest,
   context: McpMemoryToolCallContext,
   now: () => string,
+  generateId: () => string,
   interpretationClock?: string,
   deliveryLabelStore?: RecallDeliveryLabelStore
-): Promise<SoulOpenPointerResponse> {
+): Promise<SoulOpenPointerResponse | SoulOpenPointerPassageResponse> {
   if (request.delivery_id !== undefined && request.label !== undefined) {
-    if (deps.fieldSource === undefined) {
-      throw new ToolUnavailableError("Source target reader is not available.");
-    }
-    const resolved =
-      deliveryLabelStore?.resolve(context.workspaceId, request.delivery_id, request.label) ??
-      ({ status: "delivery_not_found" } as const);
-    if (resolved.status === "delivery_not_found") {
-      throw new ToolNotFoundError(`Recall delivery not found or expired: ${request.delivery_id}`);
-    }
-    if (resolved.status === "label_not_found") {
-      throw new ToolNotFoundError(`Recall label not found in delivery ${request.delivery_id}: ${request.label}`);
-    }
-    return await openWorkspaceSourceTarget({
-      reader: deps.fieldSource,
-      workspaceId: context.workspaceId,
-      sourceTarget: resolved.sourceTarget,
-      ...(request.start_offset === undefined ? {} : { startOffset: request.start_offset }),
-      ...(request.byte_budget === undefined ? {} : { byteBudget: request.byte_budget }),
-      ...(request.adjacent_turns === undefined ? {} : { adjacentTurns: request.adjacent_turns }),
-      evaluatedAsOf: resolved.asOf
-    });
+    return await openLabelPointer(deps, request, context, generateId, deliveryLabelStore);
   }
   if (request.source_target !== undefined) {
     if (deps.fieldSource === undefined) {
       throw new ToolUnavailableError("Source target reader is not available.");
     }
-    return await openWorkspaceSourceTarget({
+    const evaluatedAsOf = interpretationClock ?? now();
+    const opened = await openWorkspaceSourceTarget({
       reader: deps.fieldSource,
       workspaceId: context.workspaceId,
       sourceTarget: request.source_target,
       ...(request.start_offset === undefined ? {} : { startOffset: request.start_offset }),
       ...(request.byte_budget === undefined ? {} : { byteBudget: request.byte_budget }),
       ...(request.adjacent_turns === undefined ? {} : { adjacentTurns: request.adjacent_turns }),
-      evaluatedAsOf: interpretationClock ?? now()
+      evaluatedAsOf
     });
+    return request.response_view === "passage"
+      ? projectPassageOpenPointerResponse(opened, { address_mode: "source_target", as_of: evaluatedAsOf })
+      : opened;
   }
   const objectId = request.object_id!;
   const memory = await deps.memoryService.findByIdScoped(objectId, context.workspaceId);
-  if (memory !== null) return memoryPointerResponse(memory);
+  if (memory !== null) {
+    const full = memoryPointerResponse(memory);
+    return request.response_view === "passage"
+      ? projectPassageOpenPointerResponse(full, { address_mode: "object_id", as_of: now() })
+      : full;
+  }
   const evidence = await deps.evidenceService?.findByIdScoped?.(objectId, context.workspaceId);
-  if (evidence !== undefined && evidence !== null) return evidencePointerResponse(projectEvidenceRead(evidence, now()));
+  if (evidence !== undefined && evidence !== null) {
+    const full = evidencePointerResponse(projectEvidenceRead(evidence, now()));
+    return request.response_view === "passage"
+      ? projectPassageOpenPointerResponse(full, { address_mode: "object_id", as_of: now() })
+      : full;
+  }
   throw new ToolNotFoundError(`Pointer object not found: ${objectId}`);
+}
+
+async function openLabelPointer(
+  deps: McpMemoryToolHandlerDependencies,
+  request: SoulOpenPointerRequest,
+  context: McpMemoryToolCallContext,
+  generateId: () => string,
+  deliveryLabelStore?: RecallDeliveryLabelStore
+): Promise<SoulOpenPointerResponse | SoulOpenPointerPassageResponse> {
+  if (deps.fieldSource === undefined) {
+    throw new ToolUnavailableError("Source target reader is not available.");
+  }
+  const deliveryId = request.delivery_id!;
+  const label = request.label!;
+  const resolved =
+    deliveryLabelStore?.resolve(context.workspaceId, deliveryId, label) ??
+    ({ status: "delivery_not_found" } as const);
+  if (resolved.status === "delivery_not_found") {
+    throw new ToolNotFoundError(`Recall delivery not found or expired: ${deliveryId}`);
+  }
+  if (resolved.status === "label_not_found") {
+    throw new ToolNotFoundError(`Recall label not found in delivery ${deliveryId}: ${label}`);
+  }
+  const opened = await openWorkspaceSourceTarget({
+    reader: deps.fieldSource,
+    workspaceId: context.workspaceId,
+    sourceTarget: resolved.sourceTarget,
+    ...(request.start_offset === undefined ? {} : { startOffset: request.start_offset }),
+    ...(request.byte_budget === undefined ? {} : { byteBudget: request.byte_budget }),
+    ...(request.adjacent_turns === undefined ? {} : { adjacentTurns: request.adjacent_turns }),
+    evaluatedAsOf: resolved.asOf
+  });
+  if (request.response_view !== "passage") return opened;
+  const adjacentBindings = bindAdjacentPassageNeighbors({
+    adjacentContext: opened.adjacent_context,
+    workspaceId: context.workspaceId,
+    parentDeliveryId: deliveryId,
+    asOf: resolved.asOf,
+    generateId,
+    deliveryLabelStore
+  });
+  return projectPassageOpenPointerResponse(opened, {
+    address_mode: "label",
+    delivery_id: deliveryId,
+    label,
+    as_of: resolved.asOf,
+    ...(adjacentBindings === undefined ? {} : { adjacent_bindings: adjacentBindings })
+  });
+}
+
+function bindAdjacentPassageNeighbors(input: Readonly<{
+  readonly adjacentContext: SoulOpenPointerResponse["adjacent_context"];
+  readonly workspaceId: string;
+  readonly parentDeliveryId: string;
+  readonly asOf: string;
+  readonly generateId: () => string;
+  readonly deliveryLabelStore?: RecallDeliveryLabelStore;
+}>): readonly Readonly<{ readonly delivery_id: string; readonly label: string }>[] | undefined {
+  const adjacent = input.adjacentContext;
+  if (adjacent === undefined || adjacent.length === 0 || input.deliveryLabelStore === undefined) {
+    return undefined;
+  }
+  const bindings: Array<{ readonly delivery_id: string; readonly label: string } | undefined> = [];
+  const offPage: Array<{ readonly idx: number; readonly label: string; readonly sourceTarget: SourceOpenTarget }> = [];
+  let childSeq = 0;
+  for (let idx = 0; idx < adjacent.length; idx += 1) {
+    const target = adjacent[idx]!.target;
+    if (target.kind !== "source_evidence") continue;
+    const sourceTarget: SourceOpenTarget = {
+      root_kind: target.root_kind,
+      root_id: target.root_id,
+      source_version: target.source_version,
+      content_digest: target.content_digest,
+      ...(target.evidence_object_id === null ? {} : { evidence_object_id: target.evidence_object_id })
+    };
+    const existingLabel = input.deliveryLabelStore.findLabelForTarget(
+      input.workspaceId,
+      input.parentDeliveryId,
+      sourceTarget
+    );
+    if (existingLabel !== undefined) {
+      bindings[idx] = { delivery_id: input.parentDeliveryId, label: existingLabel };
+    } else {
+      childSeq += 1;
+      offPage.push({ idx, label: `R${String(childSeq).padStart(2, "0")}`, sourceTarget });
+    }
+  }
+  if (offPage.length > 0) {
+    const childDeliveryId = `delivery_${input.generateId()}`;
+    input.deliveryLabelStore.recordChildDelivery({
+      workspaceId: input.workspaceId,
+      parentDeliveryId: input.parentDeliveryId,
+      childDeliveryId,
+      asOf: input.asOf,
+      entries: offPage.map((entry) => ({ label: entry.label, sourceTarget: entry.sourceTarget }))
+    });
+    for (const entry of offPage) {
+      bindings[entry.idx] = { delivery_id: childDeliveryId, label: entry.label };
+    }
+  }
+  return bindings.filter((b): b is { readonly delivery_id: string; readonly label: string } => b !== undefined);
 }
 
 function memoryPointerResponse(memory: Awaited<ReturnType<McpMemoryToolHandlerDependencies["memoryService"]["findByIdScoped"]>>) {

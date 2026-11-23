@@ -67,15 +67,72 @@ export {
   CompactByteSpanSchema,
   CompactMemoryEntryTargetSchema,
   CompactMemorySearchResultSchema,
+  CompactProductUpdateSchema,
   CompactRecallMemberIndexLineSchema,
   SoulMemorySearchCompactResponseSchema,
   projectCompactRecallResponse,
   type CompactByteSpan,
   type CompactMemoryEntryTarget,
   type CompactMemorySearchResult,
+  type CompactProductUpdate,
   type CompactRecallMemberIndexLine,
   type SoulMemorySearchCompactResponse
 } from "./mcp-memory-search-compact.js";
+
+export {
+  PassageAdjacentItemSchema,
+  PassageByteIntervalSchema,
+  PassageContinuitySchema,
+  PassageCoverageSchema,
+  PassageDependencyExposureSchema,
+  PassageDirectoryAttributionSchema,
+  PassageDirectoryEntrySchema,
+  PassageFragmentSchema,
+  PassageGovernedItemSchema,
+  PassageItemSchema,
+  PassageOriginalFidelitySchema,
+  PassageRetainedExtentSchema,
+  PassageSharedQualifiersSchema,
+  PassageSourceDependencyRefSchema,
+  PassageSourceDisclosureSchema,
+  PassageSourceItemSchema,
+  PassageSourceLookupReasonSchema,
+  PassageSourceLookupReasonsSchema,
+  PassageSourceRepresentationSchema,
+  PassageTriStateBoolSchema,
+  SoulOpenPointerPassageResponseSchema,
+  SoulRecallPassageResponseSchema,
+  isPassageToolOutput,
+  type PassageAdjacentItem,
+  type PassageByteInterval,
+  type PassageContinuity,
+  type PassageCoverage,
+  type PassageDependencyExposure,
+  type PassageDirectoryAttribution,
+  type PassageDirectoryEntry,
+  type PassageFragment,
+  type PassageGovernedItem,
+  type PassageItem,
+  type PassageSharedQualifiers,
+  type PassageSourceDisclosure,
+  type PassageSourceItem,
+  type PassageSourceLookupReason,
+  type SoulOpenPointerPassageResponse,
+  type SoulRecallPassageResponse
+} from "./mcp-passage.js";
+
+export {
+  projectPassageOpenPointerResponse,
+  projectPassageRecallResponse,
+  type ProjectPassageOpenPointerOptions
+} from "./mcp-passage-projection.js";
+
+export {
+  quotePassageText,
+  renderPassageOpenPointerText,
+  renderPassageRecallText,
+  renderPassageToolOutputText
+} from "./mcp-passage-render.js";
 
 export {
   SOUL_INTERPRETATION_TOOL_NAME,

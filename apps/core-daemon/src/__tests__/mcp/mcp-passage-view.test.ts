@@ -1,0 +1,533 @@
+import { createHash } from "node:crypto";
+import { PassThrough } from "node:stream";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+
+const isolation = await vi.hoisted(async () => {
+  const { installProviderFreeBoundary } = await import("../../../../../scripts/test-support/provider-free/provider-free-boundary.js");
+  return installProviderFreeBoundary();
+});
+afterEach(() => {
+  expect(isolation.violations).toEqual([]);
+  vi.restoreAllMocks();
+});
+afterAll(() => isolation.restore());
+
+import {
+  SoulMemorySearchCompactResponseSchema,
+  SoulMemorySearchResponseSchema,
+  SoulOpenPointerPassageResponseSchema,
+  SoulOpenPointerResponseSchema,
+  SoulRecallPassageResponseSchema,
+  renderPassageToolOutputText
+} from "@do-soul/alaya-protocol";
+import {
+  EventPublisher,
+  RecallService,
+  RelationAssertionService,
+  capableRecallConsumerDeclaration,
+  fieldContractSha256
+} from "@do-soul/alaya-core";
+import {
+  SqliteEventLogRepo,
+  SqliteEvidenceCapsuleRepo,
+  SqliteFieldSourceRecordRepo,
+  SqliteRelationAssertionRepo,
+  SqliteRelationRecallReader,
+  SqliteSourceRootRecallReader,
+  type StorageDatabase
+} from "@do-soul/alaya-storage";
+import { ALAYA_SYSEXITS, createAlayaCliBridge } from "../../cli/bridge.js";
+import { createToolsCommand } from "../../cli/tools.js";
+import { createMcpMemoryToolHandler } from "../../mcp-memory/tool/tool-handler.js";
+import { createAlayaMcpServer, runAlayaMcpStdioServer } from "../../mcp/server/mcp-server.js";
+import { materializeWorkspaceSessionStructuralRelations } from "../../runtime/garden-wiring/session-structural-relations.js";
+import { createDependencies } from "../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
+import { createDeps } from "../mcp-memory/tool/mcp-memory-tool-handler-fixture.js";
+import { CLOCK, WS, withIndexedSources } from "../runtime/recall/source-semantic-index-acquisition.test-support.js";
+
+class PipeClientTransport {
+  public onclose?: () => void;
+  public onerror?: (error: Error) => void;
+  public onmessage?: (message: unknown) => void;
+  private buffer = "";
+
+  public constructor(
+    private readonly readable: PassThrough,
+    private readonly writable: PassThrough
+  ) {}
+
+  public async start(): Promise<void> {
+    this.readable.on("data", (chunk: Buffer | string) => {
+      this.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      let newline = this.buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = this.buffer.slice(0, newline).replace(/\r$/, "");
+        this.buffer = this.buffer.slice(newline + 1);
+        if (line.length > 0) this.onmessage?.(JSON.parse(line) as unknown);
+        newline = this.buffer.indexOf("\n");
+      }
+    });
+  }
+
+  public async send(message: unknown): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      this.writable.write(`${JSON.stringify(message)}\n`, (error) => {
+        if (error !== undefined && error !== null) reject(error);
+        else resolve();
+      });
+    });
+  }
+
+  public async close(): Promise<void> {
+    this.readable.destroy();
+    this.writable.end();
+    this.onclose?.();
+  }
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function createAssertionService(database: StorageDatabase) {
+  const eventLogRepo = new SqliteEventLogRepo(database);
+  const eventPublisher = new EventPublisher({
+    eventLogRepo,
+    runtimeNotifier: { notify: async () => undefined, notifyEntry: async () => undefined },
+    runHotStateService: { apply: () => undefined }
+  });
+  return new RelationAssertionService({
+    repo: new SqliteRelationAssertionRepo(database),
+    eventPublisher,
+    eventHistory: eventLogRepo
+  });
+}
+
+function createCliBridgeForTest(
+  handler: ReturnType<typeof createMcpMemoryToolHandler>,
+  workspaceId: string
+) {
+  const stdoutStream = new PassThrough();
+  const chunks: string[] = [];
+  stdoutStream.on("data", (chunk: Buffer | string) => {
+    chunks.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+  });
+  const bridge = createAlayaCliBridge(
+    { startupSteps: [] },
+    { stdin: new PassThrough(), stdout: stdoutStream, stderr: new PassThrough(), env: {} }
+  );
+  bridge.registerSubcommand(createToolsCommand({
+    handler,
+    defaultWorkspaceId: workspaceId,
+    defaultRunId: null,
+    defaultAgentTarget: "codex"
+  }));
+  return { bridge, readStdout: () => chunks.join("") };
+}
+
+describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
+  it("delivers validated passage structuredContent and protocol-rendered text over real stdio pipe, reuses/issues adjacent child labels, and preserves legacy JSON & CLI JSON", async () => {
+    const sources = [
+      {
+        id: "host-session:conv:r0",
+        text: "User: We visited Lantern Archive for the rare atlas.",
+        eventTime: "2026-09-10T10:00:00.000Z",
+        vector: [1, 0, 0]
+      },
+      {
+        id: "host-session:conv:r1",
+        text: "Assistant: The third vault at Lantern Archive stays locked overnight.",
+        eventTime: "2026-09-11T10:00:00.000Z",
+        vector: [1, 0, 0]
+      },
+      {
+        id: "host-session:conv:r2",
+        text: "User: Check the archivist logbook at dawn.",
+        eventTime: "2026-09-12T10:00:00.000Z",
+        vector: [0.2, 0.98, 0]
+      }
+    ];
+
+    await withIndexedSources(sources, async (fixture) => {
+      const { database } = fixture;
+      const r0 = fixture.targets.find((row) => row.source_id === sources[0]!.id)!.target.root_id;
+      const r1 = fixture.targets.find((row) => row.source_id === sources[1]!.id)!.target.root_id;
+      const r2 = fixture.targets.find((row) => row.source_id === sources[2]!.id)!.target.root_id;
+      const insertMsg = database.connection.prepare(
+        `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+         VALUES (?, 'conv-key', ?, ?, 'session', 'conv', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
+      );
+      insertMsg.run(WS, "m-0", 0, sources[0]!.eventTime, sha256Hex("r0"), CLOCK, 0, r0);
+      insertMsg.run(WS, "m-1", 1, sources[1]!.eventTime, sha256Hex("r1"), CLOCK, 1, r1);
+      insertMsg.run(WS, "m-2", 2, sources[2]!.eventTime, sha256Hex("r2"), CLOCK, 2, r2);
+      await materializeWorkspaceSessionStructuralRelations({
+        database,
+        assertionService: createAssertionService(database),
+        workspaceId: WS,
+        useSourceRecordedTime: true
+      });
+
+      const snapshotClient = await fixture.openClient();
+      const baseDeps = createDeps();
+      const handler = createMcpMemoryToolHandler({
+        ...baseDeps,
+        memoryService: {
+          ...baseDeps.memoryService,
+          findByIdScoped: async (objectId, workspaceId) =>
+            workspaceId === WS
+              ? await baseDeps.memoryService.findByIdScoped(objectId, "ws1")
+              : await baseDeps.memoryService.findByIdScoped(objectId, workspaceId)
+        },
+        now: () => CLOCK,
+        fieldSource: new SqliteSourceRootRecallReader(
+          new SqliteFieldSourceRecordRepo(database, fieldContractSha256),
+          new SqliteEvidenceCapsuleRepo(database),
+          new SqliteRelationRecallReader(database)
+        ),
+        recallService: new RecallService({
+          ...createDependencies().dependencies,
+          now: () => CLOCK,
+          readSnapshot: snapshotClient.readSnapshot,
+          conditionalFieldPort: snapshotClient.conditionalFieldPort,
+          activeConstraintsPort: snapshotClient.activeConstraintsPort
+        })
+      });
+
+      const clientToServer = new PassThrough();
+      const serverToClient = new PassThrough();
+      const server = await runAlayaMcpStdioServer({
+        memoryToolHandler: handler,
+        contextProvider: () => ({
+          workspaceId: WS,
+          runId: null,
+          agentTarget: "codex",
+          sessionId: "passage-stdio-pipe"
+        }),
+        stdin: clientToServer,
+        stdout: serverToClient
+      });
+      const client = new Client({ name: "passage-stdio-client", version: "test" }, { capabilities: {} });
+
+      try {
+        await client.connect(new PipeClientTransport(serverToClient, clientToServer));
+
+        const baseArgs = {
+          ...capableRecallConsumerDeclaration(),
+          query: "Lantern Archive",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 1,
+          result_kind_view: "source_only"
+        };
+
+        // 1. Passage soul.recall over real stdio pipe.
+        const passageCall = await client.callTool({
+          name: "soul.recall",
+          arguments: { ...baseArgs, response_view: "passage" }
+        });
+        expect(passageCall.isError).toBeUndefined();
+        const passageStructured = passageCall.structuredContent as { ok: true; tool_name: string; output: unknown };
+        const passagePage = SoulRecallPassageResponseSchema.parse(passageStructured.output);
+        expect((passageCall.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(renderPassageToolOutputText(passagePage));
+        expect(JSON.stringify({
+          items: passagePage.items,
+          directory: passagePage.directory,
+          shared_qualifiers: passagePage.shared_qualifiers
+        })).not.toContain("sha256:");
+        expect(passagePage.items.length).toBeGreaterThan(0);
+
+        // 2. Open R01 with adjacent_turns: 2 in passage view -> reuses parent delivery label for on-page neighbor.
+        const openPassageCall = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: {
+            delivery_id: passagePage.delivery_id,
+            label: "R01",
+            adjacent_turns: 2,
+            response_view: "passage"
+          }
+        });
+        expect(openPassageCall.isError).toBeUndefined();
+        const openStructured = openPassageCall.structuredContent as { ok: true; tool_name: string; output: unknown };
+        const openPassage = SoulOpenPointerPassageResponseSchema.parse(openStructured.output);
+        expect((openPassageCall.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(renderPassageToolOutputText(openPassage));
+        expect(JSON.stringify(openPassage)).not.toContain("sha256:");
+        expect(openPassage.adjacent?.length).toBeGreaterThan(0);
+
+        // On-page adjacent neighbor reuses parent delivery_id and directory label.
+        const firstAdj = openPassage.adjacent![0]!;
+        expect(firstAdj.delivery_id).toBe(passagePage.delivery_id);
+        expect(firstAdj.label).toBe("R02");
+        const followAdj = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: {
+            delivery_id: firstAdj.delivery_id!,
+            label: firstAdj.label!,
+            response_view: "passage"
+          }
+        });
+        expect(followAdj.isError).toBeUndefined();
+        const followAdjParsed = SoulOpenPointerPassageResponseSchema.parse(
+          (followAdj.structuredContent as { ok: true; output: unknown }).output
+        );
+        expect((followAdj.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(renderPassageToolOutputText(followAdjParsed));
+
+        // 3. Empty-at-end open read preserves requested_offset and more_after: false.
+        if (openPassage.item.kind !== "source_passage") throw new Error("expected source_passage");
+        const endOffset = openPassage.item.coverage.covered_intervals[0]!.end_byte;
+        const emptyEndCall = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: {
+            delivery_id: passagePage.delivery_id,
+            label: "R01",
+            start_offset: endOffset,
+            response_view: "passage"
+          }
+        });
+        expect(emptyEndCall.isError).toBeUndefined();
+        const emptyEndPassage = SoulOpenPointerPassageResponseSchema.parse(
+          (emptyEndCall.structuredContent as { ok: true; output: unknown }).output
+        );
+        if (emptyEndPassage.item.kind !== "source_passage") throw new Error("expected source_passage");
+        expect(emptyEndPassage.item.coverage).toMatchObject({
+          covered_intervals: [],
+          more_before: true,
+          more_after: false,
+          next_offset: 0,
+          requested_offset: endOffset
+        });
+        expect((emptyEndCall.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toContain(`empty read at offset ${endOffset}; retained end reached`);
+
+        // 4. Governed object_id open with response_view: "passage" works and rejects response_view: "compact".
+        const memPassageCall = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { object_id: "mem1", response_view: "passage" }
+        });
+        expect(memPassageCall.isError).toBeUndefined();
+        const memPassage = SoulOpenPointerPassageResponseSchema.parse(
+          (memPassageCall.structuredContent as { ok: true; output: unknown }).output
+        );
+        expect(memPassage.item.kind).toBe("memory_entry");
+        expect((memPassageCall.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(renderPassageToolOutputText(memPassage));
+
+        const invalidCompactOpen = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { object_id: "mem1", response_view: "compact" }
+        });
+        expect(invalidCompactOpen.isError).toBe(true);
+        expect((invalidCompactOpen.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(JSON.stringify(invalidCompactOpen.structuredContent));
+
+        // 5. Legacy full and compact views stay JSON.stringify(structuredContent).
+        const legacyFull = await client.callTool({ name: "soul.recall", arguments: baseArgs });
+        expect(legacyFull.isError).toBeUndefined();
+        SoulMemorySearchResponseSchema.parse((legacyFull.structuredContent as { output: unknown }).output);
+        expect((legacyFull.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(JSON.stringify(legacyFull.structuredContent));
+
+        const legacyCompact = await client.callTool({
+          name: "soul.recall",
+          arguments: { ...baseArgs, response_view: "compact" }
+        });
+        expect(legacyCompact.isError).toBeUndefined();
+        SoulMemorySearchCompactResponseSchema.parse((legacyCompact.structuredContent as { output: unknown }).output);
+        expect((legacyCompact.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(JSON.stringify(legacyCompact.structuredContent));
+
+        const legacyOpen = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: passagePage.delivery_id, label: "R01", response_view: "full" }
+        });
+        expect(legacyOpen.isError).toBeUndefined();
+        SoulOpenPointerResponseSchema.parse((legacyOpen.structuredContent as { output: unknown }).output);
+        expect((legacyOpen.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(JSON.stringify(legacyOpen.structuredContent));
+
+        // 6. Error paths (unknown/cross-workspace label) stay JSON + isError: true.
+        const errCall = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: passagePage.delivery_id, label: "R99", response_view: "passage" }
+        });
+        expect(errCall.isError).toBe(true);
+        expect((errCall.content as Array<{ type: string; text: string }>)[0]!.text)
+          .toBe(JSON.stringify(errCall.structuredContent));
+
+        // 7. CLI `alaya tools call` emits valid machine-readable JSON on stdout even for response_view: "passage".
+        const cli = createCliBridgeForTest(handler, WS);
+        const cliResult = await cli.bridge.dispatch([
+          "tools",
+          "call",
+          "soul.recall",
+          JSON.stringify({ ...baseArgs, response_view: "passage" })
+        ]);
+        expect(cliResult.exitCode).toBe(ALAYA_SYSEXITS.OK);
+        const cliParsed = SoulRecallPassageResponseSchema.parse(JSON.parse(cli.readStdout()));
+        expect(cliParsed.response_view).toBe("passage");
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+  }, 30_000);
+
+  it("issues bounded child delivery for off-page adjacent turn without mutating parent delivery labels", async () => {
+    const filler = Array.from({ length: 34 }, (_, idx) => ({
+      id: `host-session:filler:${idx}`,
+      text: `User: Filler Lantern Archive note ${idx}.`,
+      eventTime: `2026-09-0${(idx % 8) + 1}T10:00:00.000Z`,
+      vector: [0.95, 0.05, 0]
+    }));
+    const sources = [
+      {
+        id: "host-session:conv:turn-0",
+        text: "User: First turn about UniqueBeacon Lantern Archive.",
+        eventTime: "2026-09-10T10:00:00.000Z",
+        vector: [1, 0, 0]
+      },
+      {
+        id: "host-session:conv:turn-1",
+        text: "Assistant: Middle turn in session.",
+        eventTime: "2026-09-11T10:00:00.000Z",
+        vector: [0.5, 0.5, 0]
+      },
+      {
+        id: "host-session:conv:turn-2",
+        text: "User: Off-page two-hop reply about oolong tea.",
+        eventTime: "2026-09-12T10:00:00.000Z",
+        vector: [0, 1, 0]
+      },
+      ...filler
+    ];
+
+    await withIndexedSources(sources, async (fixture) => {
+      const { database } = fixture;
+      const r0 = fixture.targets.find((row) => row.source_id === sources[0]!.id)!.target.root_id;
+      const r1 = fixture.targets.find((row) => row.source_id === sources[1]!.id)!.target.root_id;
+      const r2 = fixture.targets.find((row) => row.source_id === sources[2]!.id)!.target.root_id;
+      const insertMsg = database.connection.prepare(
+        `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+         VALUES (?, 'conv-offpage', ?, ?, 'session', 'conv-offpage', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
+      );
+      insertMsg.run(WS, "m-0", 0, sources[0]!.eventTime, sha256Hex("r0"), CLOCK, 0, r0);
+      insertMsg.run(WS, "m-1", 1, sources[1]!.eventTime, sha256Hex("r1"), CLOCK, 1, r1);
+      insertMsg.run(WS, "m-2", 2, sources[2]!.eventTime, sha256Hex("r2"), CLOCK, 2, r2);
+      await materializeWorkspaceSessionStructuralRelations({
+        database,
+        assertionService: createAssertionService(database),
+        workspaceId: WS,
+        useSourceRecordedTime: true
+      });
+
+      const snapshotClient = await fixture.openClient();
+      const baseDeps = createDeps();
+      const handler = createMcpMemoryToolHandler({
+        ...baseDeps,
+        memoryService: {
+          ...baseDeps.memoryService,
+          findByIdScoped: async (objectId, workspaceId) =>
+            workspaceId === WS
+              ? await baseDeps.memoryService.findByIdScoped(objectId, "ws1")
+              : await baseDeps.memoryService.findByIdScoped(objectId, workspaceId)
+        },
+        now: () => CLOCK,
+        fieldSource: new SqliteSourceRootRecallReader(
+          new SqliteFieldSourceRecordRepo(database, fieldContractSha256),
+          new SqliteEvidenceCapsuleRepo(database),
+          new SqliteRelationRecallReader(database)
+        ),
+        recallService: new RecallService({
+          ...createDependencies().dependencies,
+          now: () => CLOCK,
+          readSnapshot: snapshotClient.readSnapshot,
+          conditionalFieldPort: snapshotClient.conditionalFieldPort,
+          activeConstraintsPort: snapshotClient.activeConstraintsPort
+        })
+      });
+
+      const server = createAlayaMcpServer({
+        memoryToolHandler: handler,
+        contextProvider: () => ({
+          workspaceId: WS,
+          runId: null,
+          agentTarget: "codex",
+          sessionId: "passage-offpage-child"
+        })
+      });
+      const client = new Client({ name: "passage-offpage-client", version: "test" }, { capabilities: {} });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+
+      try {
+        const recallCall = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...capableRecallConsumerDeclaration(),
+            query: "UniqueBeacon Lantern Archive",
+            scope_class: "project",
+            dimension: null,
+            domain_tags: null,
+            max_results: 1,
+            result_kind_view: "source_only",
+            response_view: "passage"
+          }
+        });
+        const page = SoulRecallPassageResponseSchema.parse(
+          (recallCall.structuredContent as { output: unknown }).output
+        );
+        expect(page.items).toHaveLength(1);
+        expect((page.directory ?? []).some((d) => d.line.includes("oolong tea"))).toBe(false);
+
+        const openWithAdj = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: {
+            delivery_id: page.delivery_id,
+            label: "R01",
+            adjacent_turns: 2,
+            response_view: "passage"
+          }
+        });
+        const opened = SoulOpenPointerPassageResponseSchema.parse(
+          (openWithAdj.structuredContent as { output: unknown }).output
+        );
+        expect(opened.adjacent).toHaveLength(2);
+        const childAdj = opened.adjacent!.find((adj) => adj.step === 2)!;
+        expect(childAdj.delivery_id).toBeDefined();
+        expect(childAdj.delivery_id).not.toBe(page.delivery_id);
+        expect(childAdj.label).toBe("R01");
+
+        // Parent delivery's R01 still resolves to turn-0, NOT mutated to turn-2.
+        const parentR01 = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: page.delivery_id, label: "R01", response_view: "passage" }
+        });
+        const parentItem = SoulOpenPointerPassageResponseSchema.parse(
+          (parentR01.structuredContent as { output: unknown }).output
+        ).item;
+        if (parentItem.kind !== "source_passage") throw new Error("expected source_passage");
+        expect(parentItem.fragments[0]!.text).toContain("UniqueBeacon");
+
+        // Child delivery's R01 resolves to turn-2.
+        const childR01 = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: childAdj.delivery_id!, label: childAdj.label!, response_view: "passage" }
+        });
+        const childItem = SoulOpenPointerPassageResponseSchema.parse(
+          (childR01.structuredContent as { output: unknown }).output
+        ).item;
+        if (childItem.kind !== "source_passage") throw new Error("expected source_passage");
+        expect(childItem.fragments[0]!.text).toContain("oolong tea");
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+  }, 30_000);
+});
