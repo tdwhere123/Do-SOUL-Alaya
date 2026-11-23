@@ -1279,8 +1279,9 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     });
 
     // Also verify SQLite-style boundary resource_limited and dependency resource_limited during core pass
-    // are treated as budget_deferred so Residual Next retries under the freed narrowed allowance.
-    for (const mode of ["boundary_limited", "dependency_limited"] as const) {
+    // are treated as budget_deferred so Residual Next retries under the freed narrowed allowance, while a
+    // confirmed unsafe dependency (cycle + resource_limited) stays terminal and is NOT retried by Residual Next.
+    for (const mode of ["boundary_limited", "dependency_limited", "cycle_plus_limited"] as const) {
       const modeEvents: string[] = [];
       let extAttempts = 0;
       const modeReaders: ObserverReaders = {
@@ -1301,6 +1302,19 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
             modeEvents.push("dep:limited");
             return {
               exposure: { status: "partial", roots: [], prerequisites: [] },
+              resources: { work: 1, native_bytes: 0, memory_bytes: 64, sql_internal_work: "unknown" as const },
+              resource_limited: true
+            };
+          }
+          if (mode === "cycle_plus_limited" && input.target.root_id === "deferred-match" && extAttempts === 1) {
+            modeEvents.push("dep:cycle+limited");
+            const cycleRef = { source_id: "deferred-match", root_id: "deferred-match", source_version: "1", content_digest: sha(body), occurrence_id: "occ-m2" };
+            return {
+              exposure: {
+                status: "partial",
+                roots: [{ occurrence_id: "occ-m2", utf8_span: [b1, b2], dependencies: [cycleRef] }],
+                prerequisites: [{ reference: cycleRef, status: "cycle" }, { status: "resource_limited" }]
+              },
               resources: { work: 1, native_bytes: 0, memory_bytes: 64, sql_internal_work: "unknown" as const },
               resource_limited: true
             };
@@ -1333,9 +1347,11 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
       expect(modePacked.packed).toBe(true);
       expect(modeEvents).toEqual(mode === "boundary_limited"
         ? ["ext:1", "reproject:2", "ext:2"]
-        : ["ext:1", "dep:limited", "reproject:2", "ext:2"]);
+        : mode === "dependency_limited"
+          ? ["ext:1", "dep:limited", "reproject:2", "ext:2"]
+          : ["ext:1", "dep:cycle+limited", "reproject:2"]);
       expect(modePayload.deliveredSpanFor(stampedMatchIndex.entries[0]!)).toMatchObject({
-        content_start: 0, content_end: b2, content_complete: false
+        content_start: 0, content_end: mode === "cycle_plus_limited" ? b1 : b2, content_complete: false
       });
     }
 

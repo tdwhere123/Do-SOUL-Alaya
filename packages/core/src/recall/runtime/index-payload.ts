@@ -9,7 +9,6 @@ import {
   sourceDisclosure,
   sourceEvidenceRootKey,
   sourceRecallTarget,
-  type HostDependencyExposure,
   type IndexEntry,
   type InformationIndex,
   type ManifestationState,
@@ -456,13 +455,9 @@ export class BoundedIndexPayload {
     this.nativeVisits += depRead.resources.work;
     this.nativeBytes += depRead.resources.native_bytes;
     this.consumeSourceMemory(depRead.resources.memory_bytes, cacheKey);
-    if (depRead.incomplete_occurrences === true) {
-      return { safe: false, work: depRead.resources.work };
-    }
-    const budgetDeferred = depRead.resource_limited === true
-      || depRead.exposure.prerequisites.some(p => p.status === "resource_limited");
-    return { safe: nextExtensionDependenciesSafe(depRead.exposure, target, span.content_start, span.content_end, nextEnd),
-      work: depRead.resources.work, ...(budgetDeferred ? { budgetDeferred: true } : {}) };
+    const outcome = classifyNextExtensionDependencies(depRead, target, span.content_start, span.content_end, nextEnd);
+    return { safe: outcome === "safe", work: depRead.resources.work,
+      ...(outcome === "budget_deferred" ? { budgetDeferred: true } : {}) };
   }
 
   private applyNextMessageExtension(input: Readonly<{
@@ -748,48 +743,40 @@ function retainedExtentFromHydrate(
   return originalComplete ? "body" : "excerpt";
 }
 
-function nextExtensionDependenciesSafe(
-  exposure: HostDependencyExposure,
+function classifyNextExtensionDependencies(
+  depRead: import("./source-dependency-delivery.js").SourceDependencyDeliveryRead,
   target: SourceEvidenceTarget,
   contentStart: number,
   intervalStart: number,
   nextEnd: number
-): boolean {
+): "safe" | "unsafe" | "budget_deferred" {
+  if (depRead.incomplete_occurrences === true) return "unsafe";
+  const { exposure } = depRead;
+  const sameRoot = (ref: { root_id: string; source_version: string; content_digest: string }) =>
+    ref.root_id === target.root_id && ref.source_version === target.source_version && ref.content_digest === target.content_digest;
+  const badRoot = exposure.roots.some(r => r.dependencies === undefined || r.utf8_span[1] <= r.utf8_span[0]
+    || r.utf8_span[0] < intervalStart || r.utf8_span[1] > nextEnd || r.dependencies.some(ref => !sameRoot(ref)));
+  const badPrereq = exposure.prerequisites.some(p => p.status !== "resource_limited" && (
+    (p.status !== "delivered" && p.status !== "partial") || p.dependencies === undefined || p.reference === undefined
+    || !sameRoot(p.reference) || p.utf8_span === undefined || p.utf8_span[0] < contentStart || p.utf8_span[1] > nextEnd
+    || p.dependencies.some(ref => !sameRoot(ref))
+  ));
+  if (badRoot || badPrereq) return "unsafe";
+  if (depRead.resource_limited === true || exposure.prerequisites.some(p => p.status === "resource_limited")) {
+    return "budget_deferred";
+  }
   if (exposure.status === "unknown" || exposure.roots.length === 0
-    || exposure.prerequisites.length >= HOST_DEPENDENCY_EXPOSURE_LIMIT) {
-    return false;
-  }
-  if (exposure.roots.some(r => r.dependencies === undefined
-    || r.utf8_span[1] <= r.utf8_span[0]
-    || r.utf8_span[0] < intervalStart || r.utf8_span[1] > nextEnd)
+    || exposure.prerequisites.length >= HOST_DEPENDENCY_EXPOSURE_LIMIT
     || !exposure.roots.some(r => r.utf8_span[1] === nextEnd)) {
-    return false;
+    return "unsafe";
   }
-  if (exposure.prerequisites.some(p => (p.status !== "delivered" && p.status !== "partial")
-    || p.dependencies === undefined
-    || p.reference === undefined
-    || p.reference.root_id !== target.root_id
-    || p.reference.source_version !== target.source_version
-    || p.reference.content_digest !== target.content_digest
-    || p.utf8_span === undefined
-    || p.utf8_span[0] < contentStart
-    || p.utf8_span[1] > nextEnd)) {
-    return false;
-  }
-  const verifyRefs = (refs: readonly NonNullable<typeof exposure.roots[number]["dependencies"]>[number][]): boolean => {
-    for (const ref of refs) {
-      if (ref.root_id !== target.root_id || ref.source_version !== target.source_version
-        || ref.content_digest !== target.content_digest) {
-        return false;
-      }
+  const verifyRefs = (refs: readonly NonNullable<typeof exposure.roots[number]["dependencies"]>[number][]): boolean =>
+    refs.every(ref => {
       const refKey = canonicalJson(ref);
       const prereq = exposure.prerequisites.find(p => p.reference !== undefined && canonicalJson(p.reference) === refKey);
-      const rootMatch = exposure.roots.find(r => r.occurrence_id === ref.occurrence_id);
-      const depSpan = prereq?.utf8_span ?? rootMatch?.utf8_span;
-      if (depSpan === undefined || depSpan[0] < contentStart || depSpan[1] > nextEnd) return false;
-    }
-    return true;
-  };
-  return exposure.roots.every(rootOcc => verifyRefs(rootOcc.dependencies!))
-    && exposure.prerequisites.every(prereq => verifyRefs(prereq.dependencies!));
+      const depSpan = prereq?.utf8_span ?? exposure.roots.find(r => r.occurrence_id === ref.occurrence_id)?.utf8_span;
+      return depSpan !== undefined && depSpan[0] >= contentStart && depSpan[1] <= nextEnd;
+    });
+  return exposure.roots.every(r => verifyRefs(r.dependencies!))
+    && exposure.prerequisites.every(p => verifyRefs(p.dependencies!)) ? "safe" : "unsafe";
 }
