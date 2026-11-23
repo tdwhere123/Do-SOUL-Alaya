@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   ORDINARY_NATIVE_FIELD_RESULT_VERSION,
+  SourceSemanticResourceLedger,
   SoulMemorySearchResponseSchema,
   SoulMemorySearchResponseWireSchema,
   sourceDisclosure,
@@ -14,6 +15,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { BoundedIndexPayload } from "../../../recall/runtime/index-payload.js";
 import { prepareInitialPageDeltaPacking } from "../../../recall/runtime/page-delta-packing.js";
+import { fitProjectedRecallPage, type RecallPageAttempt } from "../../../recall/runtime/recall-page-fit.js";
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
 import { readSourceDependencyDelivery } from "../../../recall/runtime/source-dependency-delivery.js";
 import {
@@ -1640,9 +1642,11 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     const capLimit = Math.floor((twoCappedBytes + 500 + threeCappedBytes) / 2);
     expect(capLimit).toBeLessThan(threeCappedBytes);
 
+    const retryAttempts: RecallPageAttempt[] = [];
     const retryReq = makeRequest(threeReaders, {
       budget: defaultBudget({ page_budget: 3 }),
-      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: capLimit }
+      delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: capLimit },
+      observe_page_attempt: capture => { retryAttempts.push(capture()); }
     });
     const retryPage = runConditionalFieldRecallWithReceipt(retryReq);
     expect(retryPage.index.entries).toHaveLength(2);
@@ -1658,5 +1662,126 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
       expect(row.content_preview).toBe(capM1);
       expect(row.target).toMatchObject({ span: { content_start: 0, content_end: capB1, content_complete: false } });
     }
+    // Every captured attempt replays identically when honoring first_recorded_message_only,
+    // while omitting it (legacy capture default) would fail to fit both rows on the capped retry.
+    expect(retryAttempts).toHaveLength(2);
+    expect(retryAttempts[0]!.first_recorded_message_only).toBeUndefined();
+    expect(retryAttempts[1]!.first_recorded_message_only).toBe(true);
+    for (const attempt of retryAttempts) {
+      const replayed = fitProjectedRecallPage({
+        index: attempt.index,
+        previews: new Map(attempt.previews),
+        metadata: attempt.metadata,
+        request: { ...retryReq, ...attempt.request },
+        request_digest: attempt.request_digest,
+        meter: new SourceSemanticResourceLedger(attempt.allowance),
+        ...(attempt.first_recorded_message_only === true ? { first_recorded_message_only: true } : {})
+      });
+      expect({
+        fits: replayed.fits, bytes: replayed.bytes, result_count: replayed.result_count,
+        interruption: replayed.interruption ?? null, observation: replayed.observation
+      }).toEqual(attempt.outcome);
+    }
+    const legacyReplay = fitProjectedRecallPage({
+      index: retryAttempts[1]!.index,
+      previews: new Map(retryAttempts[1]!.previews),
+      metadata: retryAttempts[1]!.metadata,
+      request: { ...retryReq, ...retryAttempts[1]!.request },
+      request_digest: retryAttempts[1]!.request_digest,
+      meter: new SourceSemanticResourceLedger(retryAttempts[1]!.allowance)
+    });
+    expect(legacyReplay.fits).toBe(false);
+    expect(legacyReplay.result_count).toBe(1);
+  });
+
+  it("applies first_recorded_message_only consistently to the 17-row probe and wider literal fallback while keeping single-row uncapped", () => {
+    const m1 = `needle short m1 ${"m".repeat(44)}`; // 60 B
+    const m2 = `long second message ${"z".repeat(1980)}`; // 2000 B -> 17 full rows (~35 KB) cannot fit 6000 B, but 17 M1s do
+    const body = `${m1}${m2}`;
+    const b1 = Buffer.byteLength(m1, "utf8");
+    const b2 = Buffer.byteLength(body, "utf8");
+    const roots17: MockRoot[] = Array.from({ length: 17 }, (_, i) => ({
+      id: `wide-${String(i).padStart(2, "0")}`,
+      body,
+      messages: [b1, b2]
+    }));
+    const wideReaders = makeReaders(roots17);
+    const wideAttempts: RecallPageAttempt[] = [];
+    const wideReq = makeRequest(wideReaders, {
+      budget: defaultBudget({ page_budget: 20 }),
+      delivery_budget: { max_total_tokens: 7_000, max_encoded_bytes: 1_000_000 },
+      observe_page_attempt: capture => { wideAttempts.push(capture()); }
+    });
+    const widePage = runConditionalFieldRecallWithReceipt(wideReq);
+    // All 17 capped rows fit literally (past the 16-slot page_delta prefix cap) with literal codec.
+    expect(widePage.index.entries).toHaveLength(17);
+    expect(widePage.index.representation.disclosure_codec).toBeUndefined();
+    const wideEnc = encodeIndexResults(
+      widePage.index,
+      captureIndexPreviews(widePage.index, wideReaders, WS),
+      7_000,
+      captureIndexSourceMetadata(widePage.index)
+    );
+    expect(wideEnc).toHaveLength(17);
+    for (const row of wideEnc) {
+      expect(row.content_preview).toBe(m1);
+      expect(row.target).toMatchObject({ span: { content_start: 0, content_end: b1, content_complete: false } });
+    }
+    expect(wideAttempts).toHaveLength(1);
+    expect(wideAttempts[0]!.first_recorded_message_only).toBe(true);
+    const replayedWide = fitProjectedRecallPage({
+      index: wideAttempts[0]!.index,
+      previews: new Map(wideAttempts[0]!.previews),
+      metadata: wideAttempts[0]!.metadata,
+      request: { ...wideReq, ...wideAttempts[0]!.request },
+      request_digest: wideAttempts[0]!.request_digest,
+      meter: new SourceSemanticResourceLedger(wideAttempts[0]!.allowance),
+      first_recorded_message_only: wideAttempts[0]!.first_recorded_message_only
+    });
+    expect({
+      fits: replayedWide.fits, bytes: replayedWide.bytes, result_count: replayedWide.result_count,
+      interruption: replayedWide.interruption ?? null, observation: replayedWide.observation
+    }).toEqual(wideAttempts[0]!.outcome);
+
+    // When max_encoded_bytes forces that wider literal fallback down to 1 row, single-row fallback stays uncapped (M1+M2).
+    // Use a 2-message size where 1 uncapped row fits strictly below 2 capped rows so shrinking from 17 -> 1 lands on 1 uncapped row.
+    const smallM2 = `m2 ${"q".repeat(17)}`; // 20 B -> total 80 B (1 uncapped row < 2 capped rows)
+    const smallBody = `${m1}${smallM2}`;
+    const sb2 = Buffer.byteLength(smallBody, "utf8");
+    const smallReaders = makeReaders(Array.from({ length: 17 }, (_, i) => ({
+      id: `wide-small-${String(i).padStart(2, "0")}`,
+      body: smallBody,
+      messages: [b1, sb2]
+    })));
+    let smallOneBytes = 0;
+    let smallTwoBytes = 0;
+    runConditionalFieldRecallWithReceipt(makeRequest(smallReaders, {
+      budget: defaultBudget({ page_budget: 1 }),
+      delivery_budget: { max_total_tokens: 7_000, max_encoded_bytes: 1_000_000 },
+      observe_page_fit: fit => { smallOneBytes = fit.bytes; }
+    }));
+    runConditionalFieldRecallWithReceipt(makeRequest(smallReaders, {
+      budget: defaultBudget({ page_budget: 2 }),
+      delivery_budget: { max_total_tokens: 7_000, max_encoded_bytes: 1_000_000 },
+      observe_page_fit: fit => { smallTwoBytes = fit.bytes; }
+    }));
+    expect(smallOneBytes).toBeLessThan(smallTwoBytes);
+    const singleFallbackAttempts: RecallPageAttempt[] = [];
+    const singleFallback = runConditionalFieldRecallWithReceipt(makeRequest(smallReaders, {
+      budget: defaultBudget({ page_budget: 20 }),
+      delivery_budget: { max_total_tokens: 7_000, max_encoded_bytes: smallOneBytes + 64 },
+      observe_page_attempt: capture => { singleFallbackAttempts.push(capture()); }
+    }));
+    expect(singleFallback.index.entries).toHaveLength(1);
+    const lastAttempt = singleFallbackAttempts.at(-1)!;
+    expect(lastAttempt.first_recorded_message_only).toBeUndefined();
+    const singleEnc = encodeIndexResults(
+      singleFallback.index,
+      captureIndexPreviews(singleFallback.index, smallReaders, WS),
+      7_000,
+      captureIndexSourceMetadata(singleFallback.index)
+    );
+    expect(singleEnc[0]!.content_preview).toBe(smallBody);
+    expect(singleEnc[0]!.target).toMatchObject({ span: { content_start: 0, content_end: sb2, content_complete: true } });
   });
 });

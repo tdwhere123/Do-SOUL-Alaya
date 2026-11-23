@@ -29,7 +29,7 @@ export interface PackableMembershipCandidate {
 }
 
 export type PageDeltaPackingResult<TCandidate extends PackableMembershipCandidate> =
-  | Readonly<{ candidate: TCandidate; packed: false }>
+  | Readonly<{ candidate: TCandidate; packed: false; capFallbackMessages?: boolean }>
   | Readonly<{ candidate: TCandidate; packed: true; j: number; anyNextExtended: boolean; anyMessageCapped: boolean; restoreFragments: () => void }>;
 
 function isInitialOrdinaryMembershipPage(input: ConditionalFieldRecallRequest, progress: ProjectionProgress): boolean {
@@ -85,8 +85,15 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
   const withStage1Spend = (target: TCandidate): TCandidate => ({
     ...target, retained: { ...target.retained, ...remainingWorkFields(target.retained, postStage1Work) }
   });
-  if (partitioned === null || partitioned.fragments.length === 0 || partitioned.firstVirtualWidth === 0 || partitioned.exceedsPrefixLimit) {
+  if (partitioned === null || partitioned.fragments.length === 0 || partitioned.firstVirtualWidth === 0) {
     return { candidate: withStage1Spend(candidate), packed: false };
+  }
+  if (partitioned.exceedsPrefixLimit) {
+    return {
+      candidate: withStage1Spend(candidate), packed: false,
+      capFallbackMessages: stampedIndex.entries.length > 1
+        && stampedIndex.entries.some(entry => isEntryMessageCapped(entry, candidate.payload))
+    };
   }
   const coreLimit = Math.max(partitioned.firstVirtualWidth, Math.min(CORE_MATCH_PRIORITY_SLOTS, partitioned.fragments.length));
   const core = selectWidenedDeltaPrefix(partitioned.fragments.slice(0, coreLimit), maxTotalTokens);
@@ -302,7 +309,8 @@ function partitionVirtualLiteralPages(
         const probeWidth = PAGE_DELTA_PREFIX_LIMIT + 1;
         const probe = encodeIndexResults(
           virtualIndexSlice(stampedIndex, entries.slice(0, probeWidth)), payload.previews, maxTotalTokens,
-          payload.sourceMetadata, () => ledger.charge(1, 0, "virtual page prefix limit probe"), undefined, { dependency_byte_limit: 0 }
+          payload.sourceMetadata, () => ledger.charge(1, 0, "virtual page prefix limit probe"), undefined,
+          { dependency_byte_limit: 0, first_recorded_message_only: entries.length > 1 }
         );
         exceedsPrefixLimit = probe.length === probeWidth;
       }

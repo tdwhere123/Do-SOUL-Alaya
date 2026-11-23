@@ -29,11 +29,15 @@ function replayAttempt(attempt) {
   if (![work_units, memory_bytes].every(value => Number.isSafeInteger(value) && value >= 0)) {
     throw new AlayaError("UNAVAILABLE", "native page fit allowance unavailable");
   }
+  if (attempt.first_recorded_message_only !== undefined && typeof attempt.first_recorded_message_only !== "boolean") {
+    throw new AlayaError("UNAVAILABLE", "native page fit option unavailable");
+  }
   const previews = new Map(attempt.previews);
   if (previews.size !== attempt.previews.length) throw new AlayaError("CONFLICT", "ambiguous native page preview keys");
   const fit = fitProjectedRecallPage({ index: attempt.index, previews, metadata: attempt.metadata,
     request: attempt.request, request_digest: attempt.request_digest,
-    meter: new SourceSemanticResourceLedger({ work_units, memory_bytes }) });
+    meter: new SourceSemanticResourceLedger({ work_units, memory_bytes }),
+    ...(attempt.first_recorded_message_only === true ? { first_recorded_message_only: true } : {}) });
   const outcome = { fits: fit.fits, bytes: fit.bytes, result_count: fit.result_count,
     interruption: fit.interruption ?? null, observation: fit.observation };
   if (!isDeepStrictEqual(outcome, attempt.outcome)) throw new AlayaError("CONFLICT", "native page fit replay differs from observed attempt");

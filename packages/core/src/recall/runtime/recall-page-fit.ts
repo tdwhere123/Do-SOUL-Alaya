@@ -92,6 +92,7 @@ export type RecallPageAttempt = Readonly<{
   readonly request: Pick<ConditionalFieldRecallRequest, "budget" | "requested_budget" | "delivery_budget" | "governance">;
   readonly request_digest: string;
   readonly codec: "default" | "custom";
+  readonly first_recorded_message_only?: boolean;
   readonly allowance: Readonly<{ work_units: number; memory_bytes: number }>;
   readonly outcome: Readonly<{ fits: boolean; bytes: number; result_count: number;
     interruption: RecallPageInterruption | null; observation: RecallPageFitObservation }>;
@@ -248,6 +249,7 @@ export function captureRecallPageAttempt(input: Readonly<{
   index: InformationIndex; previews: ReadonlyMap<string, string>; metadata: Readonly<Record<string, RecallSourceMetadata>>;
   request: ConditionalFieldRecallRequest; request_digest: string;
   allowance: RecallPageAttempt["allowance"]; fit: RecallPageFit;
+  first_recorded_message_only?: boolean;
 }>): RecallPageAttempt {
   const keys = new Set(input.index.entries.flatMap(entry => {
     const objectId = indexMemoryObjectId(entry);
@@ -260,6 +262,7 @@ export function captureRecallPageAttempt(input: Readonly<{
     request: { budget: input.request.budget, requested_budget: input.request.requested_budget,
       delivery_budget: input.request.delivery_budget, governance: input.request.governance },
     request_digest: input.request_digest, codec: input.request.encode_page === undefined ? "default" : "custom",
+    ...(input.first_recorded_message_only === true ? { first_recorded_message_only: true } : {}),
     allowance: input.allowance, outcome: { fits: input.fit.fits, bytes: input.fit.bytes, result_count: input.fit.result_count,
       interruption: input.fit.interruption ?? null, observation: input.fit.observation } });
 }

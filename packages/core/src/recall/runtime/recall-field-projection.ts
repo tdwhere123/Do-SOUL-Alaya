@@ -329,6 +329,8 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     candidate = packing.candidate;
     if (packing.packed) {
       width = packing.j;
+    } else if (packing.capFallbackMessages === true) {
+      capRetryMessages = true;
     }
     // Assemble the final page (continuation, sealed token, hydrated visible spans)
     // before measuring it, so the fit sees exactly what the caller would receive.
@@ -369,7 +371,8 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     }
     try { current.input.observe_page_attempt?.(() => captureRecallPageAttempt({ index: indexForFit,
       previews: candidate.payload.previews, metadata: candidate.payload.sourceMetadata, request: current.input,
-      request_digest: context.requestDigest, allowance, fit: fitted })); }
+      request_digest: context.requestDigest, allowance, fit: fitted,
+      ...(firstMessageOnly ? { first_recorded_message_only: true } : {}) })); }
     catch { /* Diagnostic consumers cannot change fitting or issuance. */ }
     candidate.payload.remainingMemoryBytes = meter.bytes + prepared.retention_bytes;
     candidate.payload.sourceMetadata = { ...fitted.metadata };
