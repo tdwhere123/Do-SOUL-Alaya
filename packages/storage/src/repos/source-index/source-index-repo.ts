@@ -70,8 +70,8 @@ export class SqliteSourceIndexRepository implements SourceIndexRepository, Sourc
   }
 
   public readMemberListing(source: SourceIndexTarget, vectors: Readonly<{ generation_id: string; dimensions: number }> | null,
-    budget: SourceSemanticResourceBudget) {
-    return this.atomic(() => readMemberListing(this.database, this.records, source, vectors, budget, this.sha256), "read");
+    budget: SourceSemanticResourceBudget, options?: Readonly<{ includeAttribution?: boolean }>) {
+    return this.atomic(() => readMemberListing(this.database, this.records, source, vectors, budget, this.sha256, options), "read");
   }
   public readStatementWitnesses(source: SourceIndexTarget, keys: readonly SourceIndexTarget[], anchors: readonly string[], budget: SourceSemanticResourceBudget) {
     return this.atomic(() => readStatementWitnesses(this.database, this.records, source, keys, anchors, budget, this.sha256), "read");

@@ -22,6 +22,8 @@ import {
   canonicalJson,
   renderPassageToolOutputText,
   sourceStatementArtifact,
+  hashContentDigest,
+  hashSourceRecordId,
   type BoundSourceStatement
 } from "@do-soul/alaya-protocol";
 import {
@@ -45,6 +47,7 @@ import {
 } from "@do-soul/alaya-storage";
 import { createMcpMemoryToolHandler } from "../../mcp-memory/tool/tool-handler.js";
 import { runAlayaMcpStdioServer } from "../../mcp/server/mcp-server.js";
+import { resolveVisibleMemberContinuity } from "../../runtime/recall-read-worker/member-index-continuity.js";
 import { createDaemonFieldRepos } from "../../runtime/field/field-repos.js";
 import { createSqliteFieldFormationStores } from "../../runtime/field/sqlite-field-formation-stores.js";
 import { materializeWorkspaceSessionStructuralRelations } from "../../runtime/garden-wiring/session-structural-relations.js";
@@ -144,24 +147,36 @@ function createHandler(
       new SqliteEvidenceCapsuleRepo(database),
       new SqliteRelationRecallReader(database)
     ),
-    recallService: new RecallService({
-      ...createDependencies().dependencies,
-      ...(maxTotalTokens === undefined
-        ? {}
-        : {
-            defaultPolicyDecorator: (policy) => ({
-              ...policy,
-              fine_assessment: {
-                ...policy.fine_assessment,
-                budgets: { ...policy.fine_assessment.budgets, max_total_tokens: maxTotalTokens }
-              }
-            })
-          }),
-      now: () => CLOCK,
-      readSnapshot: snapshotClient.readSnapshot,
-      conditionalFieldPort: snapshotClient.conditionalFieldPort as never,
-      activeConstraintsPort: snapshotClient.activeConstraintsPort
-    })
+    recallService: (() => {
+      const inner = new RecallService({
+        ...createDependencies().dependencies,
+        now: () => CLOCK,
+        readSnapshot: snapshotClient.readSnapshot,
+        conditionalFieldPort: snapshotClient.conditionalFieldPort as never,
+        activeConstraintsPort: snapshotClient.activeConstraintsPort
+      });
+      if (maxTotalTokens === undefined) return inner;
+      return {
+        recall: async (recallParams: Parameters<RecallService["recall"]>[0]) =>
+          await inner.recall({
+            ...recallParams,
+            ...(recallParams.policyOverride === undefined
+              ? {}
+              : {
+                  policyOverride: {
+                    ...recallParams.policyOverride,
+                    fine_assessment: {
+                      ...recallParams.policyOverride.fine_assessment,
+                      budgets: {
+                        ...recallParams.policyOverride.fine_assessment.budgets,
+                        max_total_tokens: maxTotalTokens
+                      }
+                    }
+                  }
+                })
+          })
+      };
+    })()
   });
 }
 
@@ -511,11 +526,12 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       ],
       async (fixture) => {
         const snapshotClient = await fixture.openClient();
-        const handler = createHandler(fixture.database, snapshotClient as never, 720);
+        const tightHandler = createHandler(fixture.database, snapshotClient as never, 448);
+        const generousHandler = createHandler(fixture.database, snapshotClient as never);
         const clientToServer = new PassThrough();
         const serverToClient = new PassThrough();
         const server = await runAlayaMcpStdioServer({
-          memoryToolHandler: handler,
+          memoryToolHandler: tightHandler,
           contextProvider: () => ({
             workspaceId: WS,
             runId: null,
@@ -550,24 +566,19 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           const item = page.items[0]!;
           expect(item.kind).toBe("source_passage");
           if (item.kind !== "source_passage") throw new Error("expected source_passage");
-          expect(item.fragments.length).toBeGreaterThanOrEqual(1);
+          expect(item.fragments).toHaveLength(1);
           expect(item.fragments[0]!.start_byte).toBe(0);
           expect(item.fragments[0]!.end_byte).toBe(m1Bytes);
-          // Match is at 271..542; either open_at: 271 is emitted or the 3B fragment opens a disjoint match window (> 171) covering 271+.
-          const openOffset = item.open_at ?? item.fragments[1]?.start_byte;
-          expect(openOffset).toBeDefined();
-          expect(openOffset!).toBeGreaterThan(m1Bytes);
-          expect(openOffset!).toBeLessThanOrEqual(m2Start);
-          if (item.fragments[1] !== undefined) {
-            expect(item.fragments[1].text).toContain("Melanie: Clay throwing");
-          }
+          const openAt = item.open_at;
+          expect(openAt).toBeDefined();
+          expect(openAt).toBe(m2Start);
 
           const openCall = await client.callTool({
             name: "soul.open_pointer",
             arguments: {
               delivery_id: page.delivery_id,
               label: item.label!,
-              start_offset: m2Start,
+              start_offset: openAt!,
               byte_budget: 120,
               response_view: "passage"
             }
@@ -577,8 +588,34 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
             (openCall.structuredContent as { output: unknown }).output
           );
           if (opened.item.kind !== "source_passage") throw new Error("expected source_passage");
-          expect(opened.item.fragments[0]!.start_byte).toBe(m2Start);
+          expect(opened.item.fragments[0]!.start_byte).toBe(openAt);
           expect(opened.item.fragments[0]!.text).toContain("Melanie: Clay throwing");
+
+          // Generous budget emits 3B inline match fragment bounded to M2 with recorded_role: "assistant".
+          const generousResult = await generousHandler.call({
+            toolName: "soul.recall",
+            arguments: {
+              ...capableRecallConsumerDeclaration(),
+              query: "kiln ceramic workshop",
+              scope_class: "project",
+              dimension: null,
+              domain_tags: null,
+              max_results: 1,
+              result_kind_view: "source_only",
+              response_view: "passage"
+            },
+            context: { workspaceId: WS, runId: null, agentTarget: "codex", sessionId: "slice-b-open-at-gen" }
+          });
+          expect(generousResult.ok).toBe(true);
+          if (generousResult.ok) {
+            const genPage = SoulRecallPassageResponseSchema.parse(generousResult.output);
+            const genItem = genPage.items[0]!;
+            if (genItem.kind !== "source_passage") throw new Error("expected source_passage");
+            expect(genItem.fragments).toHaveLength(2);
+            expect(genItem.fragments[1]!.start_byte).toBe(m2Start);
+            expect(genItem.fragments[1]!.recorded_role).toBe("assistant");
+            expect(genItem.fragments[1]!.text).toContain("Melanie: Clay throwing");
+          }
         } finally {
           await client.close();
           await server.close();
@@ -649,4 +686,145 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       }
     );
   }, 45_000);
+
+  it("handles truncated relation pages, forward forks without S-alias leakage, off-page probe caps before fallback lookups, and strict immediate adjacent selection", async () => {
+    const { database } = await createRecallRealStorage(() => undefined, ":memory:");
+    try {
+      const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
+      const mkRec = (id: string, body: string, scope: "project" | "global_core" = "project") => {
+        const digest = hashContentDigest(body, fieldContractSha256);
+        const base = {
+          workspace_id: WS,
+          source_id: `src-${id}`,
+          source_version: "1",
+          content_digest: digest,
+          evidence_object_id: null,
+          recorded_at: CLOCK,
+          event_time: CLOCK,
+          valid_from: null,
+          valid_to: null,
+          operator_id: "test",
+          speaker: "user" as const,
+          scope_class: scope,
+          attribution_context: null,
+          source_representation: { kind: "original_body" as const },
+          source_body: body
+        };
+        const recordId = hashSourceRecordId(base, fieldContractSha256);
+        records.insert({ record_id: recordId, ...base });
+        return recordId;
+      };
+      const insertEdge = (assertionId: string, src: string, tgt: string, kind: "prev_round_in_session" | "next_round_in_session", receipt: unknown) => {
+        database.connection.prepare(
+          `INSERT INTO relation_assertions (assertion_id, workspace_id, admission_event_id, identity_key, anchors_json, relation_kind, validity_json, formation_receipt_json, admitted_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          assertionId,
+          WS,
+          `evt-${assertionId}`,
+          `key-${assertionId}`,
+          JSON.stringify({ source_anchor: { kind: "object", object_id: src }, target_anchor: { kind: "object", object_id: tgt } }),
+          kind,
+          JSON.stringify({ kind: "open", valid_from: CLOCK }),
+          receipt === null ? null : JSON.stringify(receipt),
+          CLOCK
+        );
+        database.connection.prepare(
+          `INSERT INTO relation_assertion_evidence (assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at)
+           VALUES (?, ?, 'soul.field.source_record.admitted', ?, ?)`
+        ).run(assertionId, `ev-${assertionId}`, `evt-src-${assertionId}`, CLOCK);
+      };
+      const sessionReceipt = (kind: "prev_round_in_session" | "next_round_in_session", src: string, tgt: string, prevRound: number, nextRound: number) => ({
+        operator_id: "session_structural_relation_v1",
+        parameters: { container_key: "sess-1", prev_round: prevRound, next_round: nextRound },
+        decision: { relation_kind: kind, source_object_id: src, target_object_id: tgt },
+        source_observations: [{ source_kind: "event_log_entry", source_id: src, source_sha256: "0".repeat(64) }]
+      });
+
+      // (a) 8-row truncated relation page returns "unknown" with no next_label / session_alias
+      const truncA = mkRec("trunc-a", "A body");
+      const truncTargets = Array.from({ length: 8 }, (_, i) => mkRec(`trunc-t${i}`, `Target ${i}`));
+      for (let i = 0; i < 8; i += 1) {
+        insertEdge(`a-trunc-${i}`, truncA, truncTargets[i]!, "next_round_in_session", sessionReceipt("next_round_in_session", truncA, truncTargets[i]!, 0, 1));
+      }
+      insertEdge("a-trunc-rev", truncTargets[0]!, truncA, "prev_round_in_session", sessionReceipt("prev_round_in_session", truncTargets[0]!, truncA, 0, 1));
+      const truncRes = resolveVisibleMemberContinuity(database, {
+        workspaceId: WS,
+        asOf: CLOCK,
+        authorizedScopes: ["project"],
+        visibleEntries: [
+          { label: "R01", rootId: truncA },
+          { label: "R02", rootId: truncTargets[0]! }
+        ]
+      });
+      expect(truncRes.R01).toEqual({ has_prev_turn: "unknown", has_next_turn: "unknown" });
+      expect(truncRes.R02?.session_alias).toBeUndefined();
+
+      // (b) Forward fork A -> {B, C} where B -> prev: A MUST NOT publish an S alias linking A and B
+      const forkA = mkRec("fork-a", "Fork A");
+      const forkB = mkRec("fork-b", "Fork B");
+      const forkC = mkRec("fork-c", "Fork C");
+      insertEdge("a-fork-ab", forkA, forkB, "next_round_in_session", sessionReceipt("next_round_in_session", forkA, forkB, 0, 1));
+      insertEdge("a-fork-ac", forkA, forkC, "next_round_in_session", sessionReceipt("next_round_in_session", forkA, forkC, 0, 1));
+      insertEdge("a-fork-ba", forkB, forkA, "prev_round_in_session", sessionReceipt("prev_round_in_session", forkB, forkA, 0, 1));
+      const forkRes = resolveVisibleMemberContinuity(database, {
+        workspaceId: WS,
+        asOf: CLOCK,
+        authorizedScopes: ["project"],
+        visibleEntries: [
+          { label: "R01", rootId: forkA },
+          { label: "R02", rootId: forkB }
+        ]
+      });
+      expect(forkRes.R01?.has_next_turn).toBe("unknown");
+      expect(forkRes.R01?.next_label).toBeUndefined();
+      expect(forkRes.R01?.session_alias).toBeUndefined();
+      expect(forkRes.R02?.session_alias).toBeUndefined();
+
+      // (c) Off-page target probe cap (8 distinct probes) enforced BEFORE host-session fallback lookup
+      const insertHostMsg = database.connection.prepare(
+        `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+         VALUES (?, ?, ?, ?, 'session', ?, 'user', 'complete', 'original_bytes', ?, ?, 'run-cap', 'test', ?, NULL, ?, ?)`
+      );
+      const visibleAnchors = Array.from({ length: 10 }, (_, i) => mkRec(`cap-src-${i}`, `Cap src ${i}`));
+      const offPageTargets = Array.from({ length: 10 }, (_, i) => mkRec(`cap-tgt-${i}`, `Cap tgt ${i}`));
+      for (let i = 0; i < 10; i += 1) {
+        const container = `cap-c-${i}`;
+        insertHostMsg.run(WS, container, `m-s-${i}`, 0, container, CLOCK, sha256Hex(`s${i}`), CLOCK, 0, visibleAnchors[i]!);
+        insertHostMsg.run(WS, container, `m-t-${i}`, 1, container, CLOCK, sha256Hex(`t${i}`), CLOCK, 1, offPageTargets[i]!);
+        insertEdge(`a-cap-${i}`, visibleAnchors[i]!, offPageTargets[i]!, "next_round_in_session", null);
+      }
+      const hasConsecutiveSpy = vi.spyOn(SqliteRelationRecallReader.prototype, "hasConsecutiveHostSessionRounds");
+      const capRes = resolveVisibleMemberContinuity(database, {
+        workspaceId: WS,
+        asOf: CLOCK,
+        authorizedScopes: ["project"],
+        visibleEntries: visibleAnchors.map((rootId, i) => ({ label: `R${String(i + 1).padStart(2, "0")}`, rootId }))
+      });
+      // Only the first 8 off-page targets trigger fallback host-session lookup; 9th and 10th are blocked before fallback runs!
+      expect(hasConsecutiveSpy).toHaveBeenCalledTimes(8);
+      expect(capRes.R08?.has_next_turn).toBe(true);
+      expect(capRes.R09?.has_next_turn).toBe("unknown");
+      expect(capRes.R10?.has_next_turn).toBe("unknown");
+
+      // (d) Shared adjacent reader does NOT skip past an off-scope immediate attested neighbor
+      const adjSrc = mkRec("adj-src", "Anchor body", "project");
+      const adjOffScope = mkRec("adj-off", "Secret core body", "global_core");
+      const adjOther = mkRec("adj-other", "Other project body", "project");
+      insertEdge("a-adj-off", adjSrc, adjOffScope, "next_round_in_session", sessionReceipt("next_round_in_session", adjSrc, adjOffScope, 0, 1));
+      insertEdge("a-adj-other", adjSrc, adjOther, "next_round_in_session", sessionReceipt("next_round_in_session", adjSrc, adjOther, 0, 1));
+      const rootReader = new SqliteSourceRootRecallReader(records, new SqliteEvidenceCapsuleRepo(database), new SqliteRelationRecallReader(database));
+      const adj = rootReader.readAdjacentSourceTargets({
+        workspaceId: WS,
+        rootId: adjSrc,
+        steps: 1,
+        asOf: CLOCK,
+        remainingByteBudget: 2048,
+        anchorScopeClass: "project"
+      });
+      expect(adj).toEqual([]);
+    } finally {
+      database.close();
+    }
+  });
 });

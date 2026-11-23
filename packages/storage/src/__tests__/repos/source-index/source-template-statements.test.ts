@@ -293,16 +293,24 @@ describe("member listing reads", () => {
       statement: { text: "Wonderful celebration.", relation: "reported event" }
     });
     const bounded = vi.spyOn(SqliteFieldSourceRecordRepo.prototype, "findByIdBounded");
-    const listing = environment.index.readMemberListing(input.source, null, QUERY_BUDGET);
+    const defaultListing = environment.index.readMemberListing(input.source, null, QUERY_BUDGET);
+    expect(defaultListing.status).toBe("ready");
+    if (defaultListing.status !== "ready") throw new Error("expected ready listing");
+    expect(defaultListing.first_message_attribution).toBeUndefined();
+    expect("opening_quote" in defaultListing.statements[0]!).toBe(false);
+    bounded.mockClear();
+
+    const listing = environment.index.readMemberListing(input.source, null, QUERY_BUDGET, { includeAttribution: true });
     expect(listing.status).toBe("ready");
     if (listing.status !== "ready") throw new Error("expected ready listing");
     // Exact zero additional SQLite reads beyond message verification (1 read per unique message span).
     expect(bounded.mock.calls.length).toBe(2);
     const userStmt = listing.statements.find(s => s.role === "user")!;
     const assistantStmt = listing.statements.find(s => s.role === "assistant")!;
-    expect(userStmt.opening_quote.startsWith("Melanie: Marrying my partner")).toBe(true);
-    expect(Buffer.byteLength(userStmt.opening_quote, "utf8")).toBeLessThanOrEqual(99);
-    expect(userStmt.opening_quote.endsWith("…")).toBe(true);
+    expect(userStmt.opening_quote).toBeDefined();
+    expect(userStmt.opening_quote!.startsWith("Melanie: Marrying my partner")).toBe(true);
+    expect(Buffer.byteLength(userStmt.opening_quote!, "utf8")).toBeLessThanOrEqual(96);
+    expect(userStmt.opening_quote!.endsWith("…")).toBe(true);
     expect([userStmt.start_byte, userStmt.end_byte]).toEqual(input.inventory.occurrences[0]!.utf8_span);
     expect(assistantStmt.opening_quote).toBe("That sounds like a wonderful celebration together!");
     expect([assistantStmt.start_byte, assistantStmt.end_byte]).toEqual(input.inventory.occurrences[1]!.utf8_span);

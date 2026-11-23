@@ -110,7 +110,7 @@ describe("Alaya MCP stdio pipe", () => {
       const update = listed.tools.find(tool => tool.name === "soul.propose_memory_update")!;
       expect(update.inputSchema.anyOf).toEqual(expect.any(Array));
       expect(listed.tools.find(tool => tool.name === "soul.recall")?.description)
-        .toContain("`recent_turn` is ignored for extraction");
+        .toContain("`recent_turn` is ignored");
 
       const invalid = await client.callTool({
         name: "soul.interpretation", arguments: { operation: "not-an-operation" }

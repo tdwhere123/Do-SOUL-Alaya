@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { sourceIndexTarget, sourceRecallTarget } from "@do-soul/alaya-protocol";
-import { renderMemberIndex } from "../../../runtime/recall-read-worker/member-index.js";
+import { renderMemberIndex, renderMemberIndexWithAttribution } from "../../../runtime/recall-read-worker/member-index.js";
 
 const member = (root: string) => sourceIndexTarget(sourceRecallTarget({ workspace_id: "workspace-render", root_kind: "source_record",
   root_id: root, source_version: "v1", content_digest: `sha256:${"0".repeat(64)}`, evidence_object_id: null }), "source", 16);
@@ -61,4 +61,107 @@ it("passes null vectors to readMemberListing when conditions are empty and prese
     pool: [member("root-1")], overflow: [], conditions: [Float32Array.of(1, 0)], vectors
   }, new Set(), 0);
   expect(seen).toEqual([null, vectors]);
+});
+
+it("binds directory attribution strictly to a single verified occurrence and never falls back to first_message_attribution when statements are displayed", () => {
+  const mkStmt = (id: string, msgId: string, start: number, end: number, quote: string, role = "user") => ({
+    source: member("root-mix"),
+    text: `fact ${id}`,
+    role,
+    message_id: msgId,
+    opening_quote: quote,
+    start_byte: start,
+    end_byte: end,
+    embedding: null
+  });
+  const firstAttr = { recorded_role: "user", opening_quote: "First message quote", start_byte: 0, end_byte: 25 };
+
+  // 1. Multiple distinct occurrences joined into one line -> attribution MUST be unavailable!
+  const multiOcc = renderMemberIndexWithAttribution(
+    {
+      readMemberListing: () => ({
+        status: "ready" as const,
+        statements: [
+          mkStmt("1", "m1", 0, 25, "User: first", "user"),
+          mkStmt("2", "m2", 30, 60, "Assistant: second", "assistant")
+        ],
+        event_time: "2026-09-10T10:00:00.000Z",
+        first_message: "User: first",
+        first_message_attribution: firstAttr,
+        resources
+      }) as never
+    },
+    { pool: [member("root-mix")], overflow: [], conditions: [], vectors: null, includeAttribution: true },
+    new Set(),
+    0
+  );
+  expect(multiOcc.attributionByLabel.R01).toEqual({ status: "unavailable" });
+
+  // 2. Displayed statement missing opening_quote MUST NOT fall back to first_message_attribution!
+  const missingStmtQuote = renderMemberIndexWithAttribution(
+    {
+      readMemberListing: () => ({
+        status: "ready" as const,
+        statements: [mkStmt("1", "m2", 30, 60, "", "assistant")],
+        event_time: "2026-09-10T10:00:00.000Z",
+        first_message: "User: first",
+        first_message_attribution: firstAttr,
+        resources
+      }) as never
+    },
+    { pool: [member("root-no-quote")], overflow: [], conditions: [], vectors: null, includeAttribution: true },
+    new Set(),
+    0
+  );
+  expect(missingStmtQuote.attributionByLabel.R01).toEqual({ status: "unavailable" });
+
+  // 3. Multiple statements sharing the SAME verified occurrence -> quoted with exact occurrence span!
+  const singleOcc = renderMemberIndexWithAttribution(
+    {
+      readMemberListing: () => ({
+        status: "ready" as const,
+        statements: [
+          mkStmt("1", "m2", 30, 60, "Assistant: second", "assistant"),
+          mkStmt("2", "m2", 30, 60, "Assistant: second", "assistant")
+        ],
+        event_time: "2026-09-10T10:00:00.000Z",
+        first_message: "User: first",
+        first_message_attribution: firstAttr,
+        resources
+      }) as never
+    },
+    { pool: [member("root-single")], overflow: [], conditions: [], vectors: null, includeAttribution: true },
+    new Set(),
+    0
+  );
+  expect(singleOcc.attributionByLabel.R01).toEqual({
+    status: "quoted",
+    recorded_role: "assistant",
+    opening_quote: "Assistant: second",
+    start_byte: 30,
+    end_byte: 60
+  });
+
+  // 4. Non-passage (includeAttribution omitted/false) skips attribution work entirely.
+  const seenOpts: unknown[] = [];
+  const legacy = renderMemberIndexWithAttribution(
+    {
+      readMemberListing: (_s, _v, _b, opts) => {
+        seenOpts.push(opts);
+        return {
+          status: "ready" as const,
+          statements: [],
+          event_time: null,
+          first_message: "First message",
+          first_message_attribution: firstAttr,
+          resources
+        } as never;
+      }
+    },
+    { pool: [member("root-legacy")], overflow: [], conditions: [], vectors: null },
+    new Set(),
+    0
+  );
+  expect(seenOpts).toEqual([undefined]);
+  expect(legacy.attributionByLabel).toEqual({});
 });

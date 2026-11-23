@@ -264,6 +264,7 @@ export function runConditionalFieldRecallWithReceipt(
     readonly index: InformationIndex;
     readonly previews: ReadonlyMap<string, string>;
     readonly metadata: Readonly<Record<string, RecallSourceMetadata>>;
+    readonly passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>>;
   }>) => string | undefined;
 }> {
   // Capture the caller's domain request and authorization before validation, identity

@@ -17,6 +17,7 @@ import {
   indexEntryCacheKey,
   projectCompactRecallResponse,
   projectPassageRecallResponse,
+  renderPassageRecallText,
   type ContextDeliveryRecord,
   type MemoryEntry,
   type PassageContinuity,
@@ -231,8 +232,21 @@ async function executeRecall(
     const encoded = encodeRecallHandlerResults(recallResult, policyOverride);
     assertRecallProductUpdateCompatibility(request, encoded.index.product_updates);
     const delivery = buildRecallDelivery(params, context, encoded.results, { ...recallResult, index: encoded.index });
-    const response = buildRecallResponse(delivery.deliveryId, encoded.results,
-      { ...recallResult, index: encoded.index }, encoded.explainabilityPartial);
+    const preparedPassage = request.response_view === "passage"
+      ? prepareFinalPassageResponse({
+          deliveryId: delivery.deliveryId,
+          encodedResults: encoded.results,
+          encodedIndex: encoded.index,
+          recallResult,
+          explainabilityPartial: encoded.explainabilityPartial,
+          policyOverride
+        })
+      : undefined;
+    const effectiveRecallResult = preparedPassage === undefined
+      ? recallResult
+      : { ...recallResult, ...(preparedPassage.includeDirectory ? {} : { member_index: undefined }) };
+    const response = preparedPassage?.wire ?? buildRecallResponse(delivery.deliveryId, encoded.results,
+      { ...effectiveRecallResult, index: encoded.index }, encoded.explainabilityPartial);
     throwIfAborted(context.abortSignal);
     await recallResult.acknowledge_delivery?.(encoded.index, new Map(encoded.index.entries.flatMap((entry, offset) => {
       const result = encoded.results[offset];
@@ -263,14 +277,7 @@ async function executeRecall(
       context
     });
     if (request.response_view === "compact") return projectCompactRecallResponse(response);
-    if (request.response_view === "passage") {
-      return projectPassageRecallResponse(response, {
-        ...(recallResult.continuity_by_label === undefined ? {} : { continuityByLabel: recallResult.continuity_by_label }),
-        ...(recallResult.directory_attribution_by_label === undefined ? {}
-          : { directoryAttributionByLabel: recallResult.directory_attribution_by_label }),
-        ...(recallResult.passage_enrichment === undefined ? {} : { enrichmentByEntryKey: recallResult.passage_enrichment })
-      });
-    }
+    if (preparedPassage !== undefined) return preparedPassage.passage;
     return response;
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
@@ -417,6 +424,108 @@ function buildRecallResponse(
     index: recallResult.index,
     ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
   });
+}
+
+function filterPassageEnrichment(
+  enrichment: RecallServiceResult["passage_enrichment"],
+  includeFragments: boolean,
+  includeOpenAt: boolean
+): RecallServiceResult["passage_enrichment"] {
+  if (enrichment === undefined || (!includeFragments && !includeOpenAt)) return undefined;
+  const filtered: Record<string, NonNullable<RecallServiceResult["passage_enrichment"]>[string]> = {};
+  for (const [key, item] of Object.entries(enrichment)) {
+    const next = {
+      ...(includeOpenAt && item.open_at !== undefined ? { open_at: item.open_at } : {}),
+      ...(includeFragments && item.extra_fragments !== undefined && item.extra_fragments.length > 0
+        ? { extra_fragments: item.extra_fragments }
+        : {})
+    };
+    if (next.open_at !== undefined || next.extra_fragments !== undefined) {
+      filtered[key] = next;
+    }
+  }
+  return Object.keys(filtered).length === 0 ? undefined : filtered;
+}
+
+function prepareFinalPassageResponse(input: Readonly<{
+  readonly deliveryId: string;
+  readonly encodedResults: readonly RecallSearchResult[];
+  readonly encodedIndex: NonNullable<RecallServiceResult["index"]>;
+  readonly recallResult: RecallServiceResult;
+  readonly explainabilityPartial: boolean;
+  readonly policyOverride: RecallPolicy;
+}>): Readonly<{
+  readonly wire: SoulMemorySearchResponseWire;
+  readonly passage: SoulRecallPassageResponse;
+  readonly includeDirectory: boolean;
+}> {
+  const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, policyOverride } = input;
+  const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
+  const maxTotalTokens = compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens;
+  const maxEncodedBytes = compileBudget?.max_encoded_bytes ?? 1_000_000;
+  const baseUsedRowBytes = encodedResults.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
+  const remainingRowBytes = Math.max(0, maxTotalTokens - baseUsedRowBytes);
+
+  const wireWithoutDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex, member_index: undefined }, explainabilityPartial);
+  const wireWithDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex }, explainabilityPartial);
+
+  const measure = (opts: Readonly<{
+    readonly includeDirectory: boolean;
+    readonly includeContinuity: boolean;
+    readonly includeAttribution: boolean;
+    readonly includeOpenAt: boolean;
+    readonly includeFragments: boolean;
+  }>): Readonly<{ readonly wire: SoulMemorySearchResponseWire; readonly passage: SoulRecallPassageResponse; readonly jsonBytes: number; readonly textBytes: number }> | undefined => {
+    try {
+      const wire = opts.includeDirectory ? wireWithDir : wireWithoutDir;
+      const enrichment = filterPassageEnrichment(recallResult.passage_enrichment, opts.includeFragments, opts.includeOpenAt);
+      const passage = projectPassageRecallResponse(wire, {
+        ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
+          ? { continuityByLabel: recallResult.continuity_by_label } : {}),
+        ...(opts.includeAttribution && recallResult.directory_attribution_by_label !== undefined
+          ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
+        ...(enrichment === undefined ? {} : { enrichmentByEntryKey: enrichment })
+      });
+      const jsonBytes = Buffer.byteLength(JSON.stringify(passage), "utf8");
+      const textBytes = Buffer.byteLength(renderPassageRecallText(passage), "utf8");
+      if (jsonBytes > maxEncodedBytes || textBytes > maxEncodedBytes) return undefined;
+      if (enrichment !== undefined) {
+        const noEnrichPassage = projectPassageRecallResponse(wire, {
+          ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
+            ? { continuityByLabel: recallResult.continuity_by_label } : {}),
+          ...(opts.includeAttribution && recallResult.directory_attribution_by_label !== undefined
+            ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {})
+        });
+        const noEnrichJsonBytes = Buffer.byteLength(JSON.stringify(noEnrichPassage), "utf8");
+        const fragBytes = Object.values(enrichment).reduce(
+          (sum, entry) => sum + (entry.extra_fragments?.reduce((s, f) => s + (f.end_byte - f.start_byte), 0) ?? 0),
+          0
+        );
+        const enrichRowCharge = Math.max(fragBytes, Math.max(0, jsonBytes - noEnrichJsonBytes));
+        if (enrichRowCharge > remainingRowBytes) return undefined;
+      }
+      return { wire, passage, jsonBytes, textBytes };
+    } catch {
+      return undefined;
+    }
+  };
+
+  const ladder: readonly Parameters<typeof measure>[0][] = [
+    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: true, includeFragments: true },
+    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: true, includeFragments: false },
+    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: false, includeFragments: false },
+    { includeDirectory: true, includeContinuity: false, includeAttribution: false, includeOpenAt: false, includeFragments: false },
+    { includeDirectory: false, includeContinuity: false, includeAttribution: false, includeOpenAt: false, includeFragments: false }
+  ];
+  for (const step of ladder) {
+    const measured = measure(step);
+    if (measured !== undefined) {
+      return { wire: measured.wire, passage: measured.passage, includeDirectory: step.includeDirectory };
+    }
+  }
+  const basePassage = projectPassageRecallResponse(wireWithoutDir);
+  renderPassageRecallText(basePassage);
+  return { wire: wireWithoutDir, passage: basePassage, includeDirectory: false };
 }
 
 export function createReportContextUsageHandler(params: Readonly<{

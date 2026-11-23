@@ -182,4 +182,27 @@ describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
     expect(() => reader.readBatchBySubjects(WS, ["rec-01"], ["next_round_in_session"], 65)).toThrow();
     expect(() => reader.readBatchBySubjects(WS, ["rec-01"], ["next_round_in_session"], -1)).toThrow();
   });
+
+  it("matches read() for non-ASCII subject case-folding (e.g. É-root vs é-root)", () => {
+    const db = openDatabase();
+    insertDirectAssertion(db, {
+      assertionId: "a-nonascii-1",
+      sourceId: "é-root",
+      targetId: "rec-target-1",
+      kind: "next_round_in_session",
+      admittedAt: T1
+    });
+    const reader = new SqliteRelationRecallReader(db);
+    reader.prepareIndex();
+
+    const batchUpper = reader.readBatchBySubjects(WS, ["É-root"], ["next_round_in_session"], 8);
+    const singleUpper = reader.read(WS, "É-root", "next_round_in_session", 8, 8, null);
+    expect(batchUpper.get("É-root")?.get("next_round_in_session")).toEqual(singleUpper);
+    expect(singleUpper.observations).toHaveLength(1);
+
+    const batchLower = reader.readBatchBySubjects(WS, ["é-root"], ["next_round_in_session"], 8);
+    const singleLower = reader.read(WS, "é-root", "next_round_in_session", 8, 8, null);
+    expect(batchLower.get("é-root")?.get("next_round_in_session")).toEqual(singleLower);
+    expect(singleLower.observations).toHaveLength(1);
+  });
 });

@@ -214,6 +214,14 @@ function instrumentObserverReaders(
         return read;
       }
     }),
+    ...(readers.sourceHostInventory === undefined ? {} : {
+      sourceHostInventory: input => {
+        const read = readers.sourceHostInventory!(input);
+        counters.native_visits = addKnownCounter(counters.native_visits, read.work);
+        counters.bytes_read = addKnownCounter(counters.bytes_read, read.nativeBytes);
+        return read;
+      }
+    }),
     ...(readers.relation === undefined ? {} : {
       relation: (input) => chargeNativePage(counters, readers.relation!(input))
     }),

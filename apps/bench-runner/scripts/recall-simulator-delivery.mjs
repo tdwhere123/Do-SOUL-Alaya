@@ -1,6 +1,7 @@
 // Replay the actual pre-commit page attempts through the production fit owner.
 import { isDeepStrictEqual } from "node:util";
 import { AlayaError, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
+import { verifyPassageEnrichmentReplay } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
 import { fitProjectedRecallPage } from "../../../packages/core/dist/recall/runtime/recall-page-fit.js";
 import { ordinaryEntryStopCause } from "../dist/runs/recall-measurement/ordinary/ordinary-entry-policy.js";
 import { withRecallSnapshot } from "./recall-bound-snapshot.mjs";
@@ -42,6 +43,12 @@ function replayAttempt(attempt) {
     interruption: fit.interruption ?? null, observation: fit.observation };
   if (!isDeepStrictEqual(outcome, attempt.outcome)) throw new AlayaError("CONFLICT", "native page fit replay differs from observed attempt");
   if (fit.interruption !== undefined) throw new AlayaError("UNAVAILABLE", `native page fit interrupted: ${fit.interruption}`);
+  if (attempt.passage_enrichment !== undefined) {
+    const verified = verifyPassageEnrichmentReplay(attempt.passage_enrichment, attempt.request, attempt.request_digest);
+    if (!verified.valid) {
+      throw new AlayaError("CONFLICT", `passage_enrichment replay differs: ${verified.reason}`);
+    }
+  }
   return fit;
 }
 
@@ -56,19 +63,21 @@ export function simulateRecallDelivery(row, order, display = {}) {
   }
   return withRecallSnapshot(row, () => {
     const intervals = [];
-    let occupied = 0, previous = null, stop = null;
+    let occupied = 0, previous = null, stop = null, lastPassageEnrichment = undefined;
     for (let pageIndex = 0; pageIndex < frames.length; pageIndex++) {
       const frame = frames[pageIndex], page = pages[pageIndex], metadata = capture.page_metadata?.[pageIndex];
       if (!Array.isArray(frame.attempts) || frame.attempts.length === 0 || frame.request_id !== metadata?.request_id
         || !isDeepStrictEqual(page.request?.continuation ?? null, previous)) throw new AlayaError("UNAVAILABLE", "native page attempt sequence unavailable");
-      let fit;
+      let fit, finalAttempt;
       frame.attempts.forEach((attempt, attemptIndex) => {
         fit = replayAttempt(attempt);
+        finalAttempt = attempt;
         if (fit.fits !== (attemptIndex === frame.attempts.length - 1)) throw new AlayaError("CONFLICT", "native page fit commit sequence unavailable");
       });
       if (!fit || fit.result_count !== fit.index.entries.length
         || !isDeepStrictEqual(fit.index.entries, metadata.entries.map(item => item.entry))
         || fit.result_count !== page.occupied_slots) throw new AlayaError("CONFLICT", "native fitted membership is not bound to its page");
+      if (finalAttempt?.passage_enrichment !== undefined) lastPassageEnrichment = finalAttempt.passage_enrichment;
       fit.index.entries.forEach((entry, offset) => {
         if (rootId(entry.target) !== null) intervals.push({ slot_index: occupied + offset,
           target: entry.target, span: entry.target.span ?? null });
@@ -81,6 +90,11 @@ export function simulateRecallDelivery(row, order, display = {}) {
     if (!["observed_ten_slot_prefix", "occupancy_tail_exhausted"].includes(stop) || stop !== row.stop_cause) {
       throw new AlayaError("CONFLICT", "native page sequence has no matching completed stop");
     }
-    return { pages: frames.length, metadata_scope: "captured_native", intervals };
+    return {
+      pages: frames.length,
+      metadata_scope: "captured_native",
+      intervals,
+      ...(lastPassageEnrichment === undefined ? {} : { passage_enrichment: lastPassageEnrichment })
+    };
   });
 }

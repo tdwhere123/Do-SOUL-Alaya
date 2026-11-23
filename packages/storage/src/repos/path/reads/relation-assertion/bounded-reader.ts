@@ -308,9 +308,13 @@ export class SqliteRelationRecallReader {
       return bySubject;
     }
     const batchSql = buildBatchRelationSql(asOf);
+    const subjectEntries = dedupedSubjects.map((subject) => ({
+      raw: subject,
+      lower: subject.toLowerCase()
+    }));
     const params: Record<string, unknown> = {
       workspaceId,
-      subjects: JSON.stringify(dedupedSubjects),
+      subjects: JSON.stringify(subjectEntries),
       predicates: JSON.stringify(dedupedPredicates),
       limitPerPair,
       ...(asOf === undefined ? {} : { asOf })
@@ -390,6 +394,35 @@ export class SqliteRelationRecallReader {
     return Object.freeze([...grouped.values()]);
   }
 
+  public hasConsecutiveHostSessionRounds(
+    workspaceId: string,
+    sourceRootId: string,
+    targetRootId: string,
+    direction: "prev_round_in_session" | "next_round_in_session"
+  ): boolean {
+    const expectedDelta = direction === "next_round_in_session" ? 1 : -1;
+    try {
+      const row = cachedReadStatement(
+        this.db,
+        `SELECT 1 AS ok
+         FROM host_session_messages src
+         JOIN host_session_messages tgt
+           ON tgt.workspace_id = src.workspace_id
+          AND tgt.container_key = src.container_key
+         WHERE src.workspace_id = ?
+           AND src.round_root_id = ?
+           AND tgt.round_root_id = ?
+           AND src.round_index IS NOT NULL
+           AND tgt.round_index IS NOT NULL
+           AND tgt.round_index = src.round_index + ?
+         LIMIT 1`
+      ).get(workspaceId, sourceRootId, targetRootId, expectedDelta);
+      return row !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
   private hasBoundStatements(workspaceId: string, subject: string): boolean {
     return cachedReadStatement(this.db, HAS_BOUND_STATEMENTS_SQL).get(workspaceId, subject.toLowerCase()) !== undefined;
   }
@@ -430,7 +463,7 @@ function buildBatchRelationSql(asOf: string | undefined): string {
     .replace("LIMIT ?", "LIMIT @limitPerPair");
   return `
 WITH v(raw_subject, subject) AS (
-  SELECT value, lower(value) FROM json_each(@subjects)
+  SELECT json_extract(value, '$.raw'), json_extract(value, '$.lower') FROM json_each(@subjects)
 ), k(kind) AS (
   SELECT value FROM json_each(@predicates)
 )

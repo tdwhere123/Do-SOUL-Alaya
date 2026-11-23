@@ -1,5 +1,4 @@
 import {
-  isRelationValidityActiveAt,
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   type PassageContinuity
@@ -17,13 +16,13 @@ import {
   type RelationReadResult,
   type StorageDatabase
 } from "@do-soul/alaya-storage";
+import { selectUnambiguousAdjacentCandidate } from "@do-soul/alaya-storage/adjacent-source-root-reader";
 
 const CONTINUITY_PREDICATES = ["prev_round_in_session", "next_round_in_session"] as const;
 const RELATION_BATCH_LIMIT_PER_PAIR = 8;
 const MAX_OFF_PAGE_TARGET_PROBES = 8;
 const PROBE_BYTE_BUDGET = Math.max(ADJACENT_PROBE_MIN_BYTES, 64);
 const CONTINUITY_LEDGER_BUDGET = { work_units: 4096, memory_bytes: 2 * 1024 * 1024 } as const;
-const NO_TIMELESS_POLICIES = new Set<string>();
 
 export type VisibleContinuityEntry = Readonly<{
   readonly label: string;
@@ -38,11 +37,11 @@ type DirectionResolution = Readonly<{
 }>;
 
 type ContinuityProbeEnv = Readonly<{
-  readonly database: StorageDatabase;
   readonly workspaceId: string;
   readonly asOf: string;
   readonly authorizedScopes: readonly string[] | null;
   readonly records: SqliteFieldSourceRecordRepo;
+  readonly relations: SqliteRelationRecallReader;
   readonly sourceRoots: SqliteSourceRootRecallReader;
   readonly ledger: SourceSemanticResourceLedger;
   readonly anchorScopeCache: Map<string, string | null | "ineligible">;
@@ -75,24 +74,42 @@ export function resolveVisibleMemberContinuity(
       visibleRoots.push(entry.rootId);
     }
   }
+  const ledger = new SourceSemanticResourceLedger(CONTINUITY_LEDGER_BUDGET);
   const relations = new SqliteRelationRecallReader(database);
-  const batch = relations.readBatchBySubjects(
-    input.workspaceId,
-    visibleRoots,
-    CONTINUITY_PREDICATES,
-    RELATION_BATCH_LIMIT_PER_PAIR,
-    input.asOf
-  );
+  let batch: ReadonlyMap<string, ReadonlyMap<string, RelationReadResult>>;
+  try {
+    ledger.charge(visibleRoots.length, visibleRoots.length * 256, "continuity batch relation lookup");
+    batch = relations.readBatchBySubjects(
+      input.workspaceId,
+      visibleRoots,
+      CONTINUITY_PREDICATES,
+      RELATION_BATCH_LIMIT_PER_PAIR,
+      input.asOf
+    );
+    let totalVisits = 0;
+    let totalBytes = 0;
+    for (const byPred of batch.values()) {
+      for (const read of byPred.values()) {
+        totalVisits += read.nativeVisits;
+        totalBytes += read.bytesRead;
+      }
+    }
+    ledger.charge(Math.max(1, totalVisits), totalBytes, "continuity batch relation read");
+  } catch (error) {
+    if (error instanceof SourceSemanticResourceExhausted) return {};
+    throw error;
+  }
+
   const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
   const sourceRoots = new SqliteSourceRootRecallReader(records, new SqliteEvidenceCapsuleRepo(database), relations);
   const env: ContinuityProbeEnv = {
-    database,
     workspaceId: input.workspaceId,
     asOf: input.asOf,
     authorizedScopes: input.authorizedScopes,
     records,
+    relations,
     sourceRoots,
-    ledger: new SourceSemanticResourceLedger(CONTINUITY_LEDGER_BUDGET),
+    ledger,
     anchorScopeCache: new Map(),
     targetProbeCache: new Map(),
     probedOffPageTargets: new Set()
@@ -129,23 +146,64 @@ function resolveDirection(
   read: RelationReadResult | undefined,
   labelByRoot: ReadonlyMap<string, string>
 ): DirectionResolution {
-  if (read === undefined || read.observations.length === 0) return { available: false };
+  if (read === undefined || read.truncated || read.observations.length === 0) return { available: false };
   const anchorScope = cachedAnchorScope(env, entry.rootId);
   if (anchorScope === "ineligible") return { available: false };
-  const candidates = selectUnambiguousCandidate(env, read, direction, entry.rootId);
-  if (candidates === null) return { available: false };
-  const visibleLabel = labelByRoot.get(candidates.targetObjectId);
+  const candidate = selectUnambiguousAdjacentCandidate({
+    workspaceId: env.workspaceId,
+    read,
+    direction,
+    sourceRootId: entry.rootId,
+    asOf: env.asOf,
+    hasConsecutiveHostSessionRounds: (src, tgt, dir) =>
+      env.relations.hasConsecutiveHostSessionRounds(env.workspaceId, src, tgt, dir),
+    canAttestFallback: (obs) => canRunHostSessionFallback(env, entry.label, obs, labelByRoot)
+  });
+  if (candidate === null) return { available: false };
+  const visibleLabel = labelByRoot.get(candidate.targetObjectId);
   if (visibleLabel !== undefined && visibleLabel !== entry.label) {
-    const status = probeTargetEligibility(env, candidates, anchorScope, false);
+    const status = probeTargetEligibility(env, candidate, anchorScope, false);
     return status === "eligible" ? { available: true, visibleLabel } : { available: false };
   }
-  const status = probeTargetEligibility(env, candidates, anchorScope, true);
+  const status = probeTargetEligibility(env, candidate, anchorScope, true);
   return status === "eligible" ? { available: true } : { available: false };
+}
+
+function canRunHostSessionFallback(
+  env: ContinuityProbeEnv,
+  entryLabel: string,
+  obs: RecallAssertionObservation,
+  labelByRoot: ReadonlyMap<string, string>
+): boolean {
+  const visibleLabel = labelByRoot.get(obs.targetObjectId);
+  const offPage = visibleLabel === undefined || visibleLabel === entryLabel;
+  if (offPage) {
+    if (!env.probedOffPageTargets.has(obs.targetObjectId) && env.probedOffPageTargets.size >= MAX_OFF_PAGE_TARGET_PROBES) {
+      return false;
+    }
+    env.probedOffPageTargets.add(obs.targetObjectId);
+  }
+  try {
+    env.ledger.charge(4, 1024, "continuity host-session fallback lookup");
+    return true;
+  } catch (error) {
+    if (error instanceof SourceSemanticResourceExhausted) return false;
+    throw error;
+  }
 }
 
 function cachedAnchorScope(env: ContinuityProbeEnv, rootId: string): string | null | "ineligible" {
   const existing = env.anchorScopeCache.get(rootId);
   if (existing !== undefined) return existing;
+  try {
+    env.ledger.charge(5, 8192, "continuity anchor scope currentness");
+  } catch (error) {
+    if (error instanceof SourceSemanticResourceExhausted) {
+      env.anchorScopeCache.set(rootId, "ineligible");
+      return "ineligible";
+    }
+    throw error;
+  }
   const resolved = resolveAnchorScopeClass(env.records, env.workspaceId, rootId);
   const eligible = resolved.ok &&
     resolved.scopeClass !== null &&
@@ -153,100 +211,6 @@ function cachedAnchorScope(env: ContinuityProbeEnv, rootId: string): string | nu
   const value = eligible ? resolved.scopeClass : ("ineligible" as const);
   env.anchorScopeCache.set(rootId, value);
   return value;
-}
-
-function selectUnambiguousCandidate(
-  env: ContinuityProbeEnv,
-  read: RelationReadResult,
-  direction: ContinuityDirection,
-  sourceRootId: string
-): RecallAssertionObservation | null {
-  const rawByAssertionId = new Map<string, Record<string, unknown>>();
-  for (const row of read.rawRows) {
-    const id = String(row.assertion_id);
-    if (!rawByAssertionId.has(id)) rawByAssertionId.set(id, row);
-  }
-  const byTarget = new Map<string, RecallAssertionObservation>();
-  for (const obs of read.observations) {
-    if (obs.targetObjectId === sourceRootId) continue;
-    if (
-      obs.resolvedAt !== null ||
-      obs.resolutionKind !== null ||
-      !isRelationValidityActiveAt(obs.validity, env.asOf, NO_TIMELESS_POLICIES)
-    ) {
-      continue;
-    }
-    if (!isAttestedSessionRoundEdge(env, obs, direction, rawByAssertionId.get(obs.assertionId))) continue;
-    if (!byTarget.has(obs.targetObjectId)) byTarget.set(obs.targetObjectId, obs);
-  }
-  if (byTarget.size !== 1) return null;
-  return byTarget.values().next().value ?? null;
-}
-
-function isAttestedSessionRoundEdge(
-  env: ContinuityProbeEnv,
-  obs: RecallAssertionObservation,
-  direction: ContinuityDirection,
-  rawRow: Record<string, unknown> | undefined
-): boolean {
-  const rawReceipt = rawRow?.formation_receipt_json;
-  if (rawReceipt !== null && rawReceipt !== undefined) {
-    try {
-      const parsed = JSON.parse(String(rawReceipt)) as {
-        readonly operator_id?: unknown;
-        readonly parameters?: { readonly container_key?: unknown; readonly prev_round?: unknown; readonly next_round?: unknown };
-        readonly decision?: { readonly relation_kind?: unknown; readonly source_object_id?: unknown; readonly target_object_id?: unknown };
-      };
-      if (parsed.operator_id === "session_structural_relation_v1") {
-        const params = parsed.parameters;
-        const decision = parsed.decision;
-        return (
-          typeof params?.container_key === "string" &&
-          params.container_key.length > 0 &&
-          Number.isSafeInteger(params.prev_round) &&
-          Number.isSafeInteger(params.next_round) &&
-          Number(params.next_round) === Number(params.prev_round) + 1 &&
-          decision?.relation_kind === direction &&
-          decision?.source_object_id === obs.sourceObjectId &&
-          decision?.target_object_id === obs.targetObjectId &&
-          obs.sourceObservations.length > 0
-        );
-      }
-    } catch {
-      return false;
-    }
-  }
-  return hasConsecutiveHostSessionRounds(env, obs.sourceObjectId, obs.targetObjectId, direction);
-}
-
-function hasConsecutiveHostSessionRounds(
-  env: ContinuityProbeEnv,
-  sourceRootId: string,
-  targetRootId: string,
-  direction: ContinuityDirection
-): boolean {
-  const expectedDelta = direction === "next_round_in_session" ? 1 : -1;
-  try {
-    const row = env.database.connection
-      .prepare(
-        `SELECT 1 AS ok
-         FROM host_session_messages src
-         JOIN host_session_messages tgt
-           ON tgt.workspace_id = src.workspace_id
-          AND tgt.container_key = src.container_key
-         WHERE src.workspace_id = ?
-           AND src.round_root_id = ?
-           AND tgt.round_root_id = ?
-           AND src.round_index IS NOT NULL
-           AND tgt.round_index IS NOT NULL
-           AND tgt.round_index = src.round_index + ?
-         LIMIT 1`
-      )
-      .get(env.workspaceId, sourceRootId, targetRootId, expectedDelta);
-    return row !== undefined;
-  } catch {
-    return false;
-  }
 }
 
 function probeTargetEligibility(
@@ -259,14 +223,16 @@ function probeTargetEligibility(
   const cached = env.targetProbeCache.get(cacheKey);
   if (cached !== undefined) return cached;
   if (offPage) {
-    if (env.probedOffPageTargets.size >= MAX_OFF_PAGE_TARGET_PROBES) return "budget_exhausted";
-    try {
-      env.ledger.charge(16, 16_384, "continuity off-page target probe");
-    } catch (error) {
-      if (error instanceof SourceSemanticResourceExhausted) return "budget_exhausted";
-      throw error;
+    if (!env.probedOffPageTargets.has(obs.targetObjectId) && env.probedOffPageTargets.size >= MAX_OFF_PAGE_TARGET_PROBES) {
+      return "budget_exhausted";
     }
     env.probedOffPageTargets.add(obs.targetObjectId);
+  }
+  try {
+    env.ledger.charge(16, 16_384, offPage ? "continuity off-page target probe" : "continuity visible target probe");
+  } catch (error) {
+    if (error instanceof SourceSemanticResourceExhausted) return "budget_exhausted";
+    throw error;
   }
   const verified = verifyEligibleAdjacentTarget({
     records: env.records,
@@ -297,9 +263,14 @@ function assignSessionAliases(
     setB.add(a);
   };
   for (const entry of visibleEntries) {
-    const dirs = resolvedByLabel.get(entry.label);
-    if (dirs?.prev.visibleLabel !== undefined) addEdge(entry.label, dirs.prev.visibleLabel);
-    if (dirs?.next.visibleLabel !== undefined) addEdge(entry.label, dirs.next.visibleLabel);
+    const u = entry.label;
+    const uDirs = resolvedByLabel.get(u);
+    const v = uDirs?.next.visibleLabel;
+    if (v === undefined || v === u || !uDirs?.next.available) continue;
+    const vDirs = resolvedByLabel.get(v);
+    if (vDirs?.prev.available && vDirs.prev.visibleLabel === u) {
+      addEdge(u, v);
+    }
   }
   const aliases = new Map<string, string>();
   const visited = new Set<string>();

@@ -3,7 +3,11 @@ import {
   isRelationValidityActiveAt,
   sourceRecallTarget
 } from "@do-soul/alaya-protocol";
-import type { RecallAssertionObservation, SqliteRelationRecallReader } from "../path/reads/relation-assertion/bounded-reader.js";
+import type {
+  RecallAssertionObservation,
+  RelationReadResult,
+  SqliteRelationRecallReader
+} from "../path/reads/relation-assertion/bounded-reader.js";
 import type { BoundedSourceRecordRead, SqliteFieldSourceRecordRepo } from "./source-repo.js";
 import type { SourceRootRow, SqliteSourceRootRecallReader } from "./bounded-source-root-reader.js";
 
@@ -153,6 +157,79 @@ export function readAdjacentSourceRoots(input: Readonly<{
   return [...previous, ...next];
 }
 
+export function selectUnambiguousAdjacentCandidate(input: Readonly<{
+  readonly workspaceId: string;
+  readonly read: RelationReadResult | undefined;
+  readonly direction: "prev_round_in_session" | "next_round_in_session";
+  readonly sourceRootId: string;
+  readonly asOf: string;
+  readonly hasConsecutiveHostSessionRounds: (sourceRootId: string, targetRootId: string, direction: "prev_round_in_session" | "next_round_in_session") => boolean;
+  readonly canAttestFallback?: (obs: RecallAssertionObservation) => boolean;
+}>): RecallAssertionObservation | null {
+  const { read, sourceRootId, asOf } = input;
+  if (read === undefined || read.truncated || read.observations.length === 0) return null;
+  const rawByAssertionId = new Map<string, Record<string, unknown>>();
+  for (const row of read.rawRows) {
+    const id = String(row.assertion_id);
+    if (!rawByAssertionId.has(id)) rawByAssertionId.set(id, row);
+  }
+  const byTarget = new Map<string, RecallAssertionObservation>();
+  for (const obs of read.observations) {
+    if (obs.targetObjectId === sourceRootId) continue;
+    if (
+      obs.resolvedAt !== null ||
+      obs.resolutionKind !== null ||
+      !isRelationValidityActiveAt(obs.validity, asOf, NO_TIMELESS_POLICIES)
+    ) {
+      continue;
+    }
+    if (!isAttestedSessionRoundEdge(input, obs, rawByAssertionId.get(obs.assertionId))) continue;
+    if (!byTarget.has(obs.targetObjectId)) byTarget.set(obs.targetObjectId, obs);
+  }
+  if (byTarget.size !== 1) return null;
+  return byTarget.values().next().value ?? null;
+}
+
+function isAttestedSessionRoundEdge(
+  input: Readonly<{
+    readonly direction: "prev_round_in_session" | "next_round_in_session";
+    readonly hasConsecutiveHostSessionRounds: (sourceRootId: string, targetRootId: string, direction: "prev_round_in_session" | "next_round_in_session") => boolean;
+    readonly canAttestFallback?: (obs: RecallAssertionObservation) => boolean;
+  }>,
+  obs: RecallAssertionObservation,
+  rawRow: Record<string, unknown> | undefined
+): boolean {
+  const rawReceipt = rawRow?.formation_receipt_json;
+  if (rawReceipt !== null && rawReceipt !== undefined) {
+    try {
+      const parsed = JSON.parse(String(rawReceipt)) as {
+        readonly operator_id?: unknown;
+        readonly parameters?: { readonly container_key?: unknown; readonly prev_round?: unknown; readonly next_round?: unknown };
+        readonly decision?: { readonly relation_kind?: unknown; readonly source_object_id?: unknown; readonly target_object_id?: unknown };
+      };
+      if (parsed.operator_id === "session_structural_relation_v1") {
+        const params = parsed.parameters;
+        const decision = parsed.decision;
+        return (
+          typeof params?.container_key === "string" &&
+          params.container_key.length > 0 &&
+          Number.isSafeInteger(params.prev_round) &&
+          Number.isSafeInteger(params.next_round) &&
+          Number(params.next_round) === Number(params.prev_round) + 1 &&
+          decision?.relation_kind === input.direction &&
+          decision?.source_object_id === obs.sourceObjectId &&
+          decision?.target_object_id === obs.targetObjectId &&
+          obs.sourceObservations.length > 0
+        );
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (input.canAttestFallback !== undefined && !input.canAttestFallback(obs)) return false;
+  return input.hasConsecutiveHostSessionRounds(obs.sourceObjectId, obs.targetObjectId, input.direction);
+}
+
 function walkAdjacentDirection(
   input: AdjacentWalkInput,
   relation: "prev_round_in_session" | "next_round_in_session",
@@ -166,33 +243,32 @@ function walkAdjacentDirection(
     const turnBudget = Math.min(MAX_ADJACENT_BYTES_PER_TURN, state.remainingBytes,
       Math.max(1, Math.floor(state.remainingBytes / Math.max(1, potentialSlots))));
     const page = input.relations.read(input.workspaceId, currentAnchor, relation, RELATION_READ_LIMIT, RELATION_READ_LIMIT, null, input.asOf);
-    let matched: AdjacentSourceRootEntry | null = null;
-    let budgetExhausted = false;
-    for (const obs of page.observations) {
-      const candidateId = obs.targetObjectId;
-      if (state.seen.has(candidateId)) continue;
-      const verified = verifyEligibleAdjacentTarget({
-        records: input.records,
-        openCurrent: input.openCurrent,
-        workspaceId: input.workspaceId,
-        observation: obs,
-        asOf: input.asOf,
-        anchorScopeClass: input.resolvedScopeClass,
-        byteBudget: turnBudget
-      });
-      if (verified.status === "budget_exhausted") {
-        budgetExhausted = true;
-        break;
-      }
-      if (verified.status !== "eligible") continue;
-      state.remainingBytes = Math.max(0, state.remainingBytes - Buffer.byteLength(verified.row.content ?? "", "utf8"));
-      state.seen.add(candidateId);
-      matched = { relation, step: step as 1 | 2, row: verified.row };
-      currentAnchor = candidateId;
-      break;
-    }
-    if (budgetExhausted || matched === null) break;
-    collected.push(matched);
+    const obs = selectUnambiguousAdjacentCandidate({
+      workspaceId: input.workspaceId,
+      read: page,
+      direction: relation,
+      sourceRootId: currentAnchor,
+      asOf: input.asOf,
+      hasConsecutiveHostSessionRounds: (src, tgt, dir) =>
+        input.relations.hasConsecutiveHostSessionRounds(input.workspaceId, src, tgt, dir)
+    });
+    if (obs === null) break;
+    const candidateId = obs.targetObjectId;
+    if (state.seen.has(candidateId)) break;
+    const verified = verifyEligibleAdjacentTarget({
+      records: input.records,
+      openCurrent: input.openCurrent,
+      workspaceId: input.workspaceId,
+      observation: obs,
+      asOf: input.asOf,
+      anchorScopeClass: input.resolvedScopeClass,
+      byteBudget: turnBudget
+    });
+    if (verified.status !== "eligible") break;
+    state.remainingBytes = Math.max(0, state.remainingBytes - Buffer.byteLength(verified.row.content ?? "", "utf8"));
+    state.seen.add(candidateId);
+    currentAnchor = candidateId;
+    collected.push({ relation, step: step as 1 | 2, row: verified.row });
   }
   return collected;
 }

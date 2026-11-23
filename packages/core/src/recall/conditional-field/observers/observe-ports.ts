@@ -247,6 +247,22 @@ export type ObserverReaders = Readonly<{
     continuation?: Readonly<{ reference: import("@do-soul/alaya-protocol").HostSourceDependency;
       start_offset: number; source_occurrence_id: string; source_span: readonly [number, number] }>;
   }>) => import("../../runtime/source-dependency-delivery.js").SourceDependencyDeliveryRead;
+  readonly sourceHostInventory?: (input: Readonly<{
+    readonly workspaceId: string;
+    readonly rootId: string;
+    readonly sourceVersion: string;
+    readonly contentDigest: string;
+    readonly authorizedScopes: readonly import("@do-soul/alaya-protocol").SourceScopeClass[] | null | undefined;
+    readonly workLimit: number;
+    readonly nativeByteLimit: number;
+    readonly memoryLimit: number;
+  }>) => Readonly<{
+    readonly status: "unknown" | "captured" | "unavailable" | "resource_limited" | "invalid";
+    readonly inventory?: import("@do-soul/alaya-protocol").HostOccurrenceInventory;
+    readonly nativeBytes: number;
+    readonly work: number;
+    readonly memory: number;
+  }>;
   readonly relation?: (input: Readonly<{
     readonly workspaceId: string;
     readonly subject: string | null;

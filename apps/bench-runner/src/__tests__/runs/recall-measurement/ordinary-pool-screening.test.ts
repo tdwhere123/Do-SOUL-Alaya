@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import BetterSqlite3 from "better-sqlite3";
-import { fieldContractSha256 } from "@do-soul/alaya-core";
+import { encodeIndexResults, encodeRecallPageResponse, fieldContractSha256 } from "@do-soul/alaya-core";
 import { closeCachedDatabase, initDatabase } from "@do-soul/alaya-storage";
 import { warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
 import { hashContentDigest, indexEntryCacheKey } from "@do-soul/alaya-protocol";
@@ -360,4 +360,74 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(replay.intervals).toEqual(plain.source_intervals);
   expect(replay.intervals.length).toBeGreaterThan(10);
   expect(poolCapture).toEqual(original);
+
+  // Simulator replay validates `passage_enrichment` when present and rejects tampered enrichment parity.
+  const firstAttempt = poolCapture.page_attempts[0]!.attempts.at(-1)!;
+  const { verifyPassageEnrichmentReplay } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
+  const { preparedDeliveryId } = await import("../../../../../../packages/core/dist/recall/runtime/index-continuation.js");
+  const { projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
+  const baseResults = encodeIndexResults(
+    firstAttempt.index,
+    new Map(firstAttempt.previews),
+    firstAttempt.request.delivery_budget.max_total_tokens,
+    firstAttempt.metadata,
+    undefined,
+    undefined,
+    {
+      dependency_byte_limit: Number.MAX_SAFE_INTEGER,
+      ...(firstAttempt.first_recorded_message_only ? { first_recorded_message_only: true } : {})
+    }
+  );
+  const usedRowBytes = baseResults.reduce((sum: number, r: { budget_state: { token_estimate: number } }) => sum + r.budget_state.token_estimate, 0);
+  const baseWire = encodeRecallPageResponse({
+    delivery_id: `delivery_${preparedDeliveryId(firstAttempt.request_digest, firstAttempt.index)}`,
+    index: firstAttempt.index,
+    results: baseResults,
+    active_constraints: firstAttempt.request.governance?.constraints ?? [],
+    active_constraints_count: firstAttempt.request.governance?.total_count ?? null,
+    active_constraints_completeness: firstAttempt.request.governance?.completeness ?? "incomplete",
+    degradation_reason: null
+  });
+  const basePassage = projectPassageRecallResponse(baseWire);
+  const baseJsonBytes = Buffer.byteLength(JSON.stringify(basePassage), "utf8");
+  const baseTextBytes = Buffer.byteLength(renderPassageRecallText(basePassage), "utf8");
+  const withEnrichmentCapture = structuredClone(poolCapture);
+  const targetAttempt = withEnrichmentCapture.page_attempts[0]!.attempts.at(-1)!;
+  targetAttempt.passage_enrichment = {
+    settled_base: {
+      index: firstAttempt.index,
+      previews: firstAttempt.previews,
+      metadata: firstAttempt.metadata,
+      bytes: firstAttempt.outcome.bytes,
+      result_count: firstAttempt.outcome.result_count,
+      used_row_bytes: usedRowBytes,
+      base_passage_json_bytes: baseJsonBytes,
+      base_passage_text_bytes: baseTextBytes
+    },
+    allowance: {
+      max_total_tokens: firstAttempt.request.delivery_budget.max_total_tokens,
+      max_encoded_bytes: firstAttempt.request.delivery_budget.max_encoded_bytes,
+      remaining_work: firstAttempt.allowance.work_units,
+      remaining_memory_bytes: firstAttempt.allowance.memory_bytes,
+      retention_bytes: 0
+    },
+    by_entry_key: {},
+    attempts: [],
+    representation: {
+      response_view: "passage",
+      disclosure_codec: firstAttempt.index.representation.disclosure_codec ?? "default",
+      page_budget: firstAttempt.index.representation.page_budget,
+      first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
+      final_passage_json_bytes: baseJsonBytes,
+      final_passage_text_bytes: baseTextBytes,
+      enrichment_retention_bytes: 0
+    }
+  };
+  expect(verifyPassageEnrichmentReplay(targetAttempt.passage_enrichment, firstAttempt.request, firstAttempt.request_digest).valid).toBe(true);
+  const replayWithEnrichment = delivery.simulateRecallDelivery({ ...row, pool_capture: withEnrichmentCapture }, order);
+  expect(replayWithEnrichment.passage_enrichment).toEqual(targetAttempt.passage_enrichment);
+
+  const tamperedCapture = structuredClone(withEnrichmentCapture);
+  tamperedCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.representation.final_passage_json_bytes += 99;
+  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: tamperedCapture }, order)).toThrow("passage_enrichment replay differs");
 }, 120000);

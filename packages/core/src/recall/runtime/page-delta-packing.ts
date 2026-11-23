@@ -32,7 +32,7 @@ export type PageDeltaPackingResult<TCandidate extends PackableMembershipCandidat
   | Readonly<{ candidate: TCandidate; packed: false; capFallbackMessages?: boolean }>
   | Readonly<{ candidate: TCandidate; packed: true; j: number; anyNextExtended: boolean; anyMessageCapped: boolean; restoreFragments: () => void }>;
 
-function isInitialOrdinaryMembershipPage(input: ConditionalFieldRecallRequest, progress: ProjectionProgress): boolean {
+export function isInitialOrdinaryMembershipPage(input: ConditionalFieldRecallRequest, progress: ProjectionProgress): boolean {
   return input.continuation == null && progress.offset === 0
     && input.payload_continuation === undefined && input.encode_page === undefined;
 }

@@ -24,6 +24,7 @@ import {
   type ObserverReaders
 } from "@do-soul/alaya-core";
 import {
+  SqliteFieldSourceRecordRepo,
   SqliteSourceIndexRepository,
   SqliteIndexedRecallProjection,
   SqliteMemoryRecallReader,
@@ -183,16 +184,17 @@ export function runConditionalFieldWorkerRecall(
   const authorizedScopes = authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes;
   const inReadSnapshot = <T>(fn: () => T): T =>
     runtime.database.connection.inTransaction ? fn() : runtime.database.connection.transaction(fn)();
+  const isPassage = payload.response_view === "passage";
   const { member_index, directory_attribution_by_label, continuity_by_label } = inReadSnapshot(() => {
     const renderedMembers = memberInputs === undefined ? undefined
       : renderPageMemberIndexWithAttribution(new SqliteSourceIndexRepository(runtime.database, fieldContractSha256), runtime.database, {
         workspaceId, asOf: payload.as_of, sourceId: payload.source_id,
         authorizedScopes,
         delivered: new Set(index.entries.flatMap(entry => entry.target.kind === "source_evidence" ? [entry.target.root_id] : [])),
-        shown: index.entries.length, memberInputs
+        shown: index.entries.length,
+        memberInputs: isPassage ? { ...memberInputs, includeAttribution: true } : memberInputs
       });
     const lines = renderedMembers?.lines;
-    const isPassage = payload.response_view === "passage";
     const visibleEntries = !isPassage ? [] : [
       ...index.entries.flatMap((entry, offset) => entry.target.kind === "source_evidence"
         ? [{ label: `R${String(offset + 1).padStart(2, "0")}`, rootId: entry.target.root_id }]
@@ -480,6 +482,21 @@ export function createConditionalFieldObserverReaders(database: StorageDatabase,
   return {
     permittedTimelessPolicyIds: () => permittedTimelessPolicyIds,
     sourceDependencies: input => readSourceDependencyDelivery(new SqliteSourceIndexRepository(database, fieldContractSha256), input),
+    sourceHostInventory: input => {
+      if (input.authorizedScopes === undefined) {
+        return { status: "unavailable", nativeBytes: 0, work: 0, memory: 0 };
+      }
+      return new SqliteFieldSourceRecordRepo(database, fieldContractSha256).readHostInventory({
+        workspaceId: input.workspaceId,
+        recordId: input.rootId,
+        sourceVersion: input.sourceVersion,
+        contentDigest: input.contentDigest,
+        authorizedScopes: input.authorizedScopes,
+        workLimit: input.workLimit,
+        nativeByteLimit: input.nativeByteLimit,
+        memoryLimit: input.memoryLimit
+      });
+    },
     nominateSources: input => nominateNativeSources(database, input, queryVector, observer, acquisitionFunding, evidence, onMemberIndex),
     lexical: (input) => memory.lexical(
       input.workspaceId,

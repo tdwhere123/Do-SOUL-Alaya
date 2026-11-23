@@ -138,15 +138,18 @@ export function readStatementWitnesses(database: StorageDatabase, records: Sqlit
 }
 
 const OPENING_QUOTE_MAX_BYTES = 96;
+const OPENING_QUOTE_ELLIPSIS = "…";
+const OPENING_QUOTE_ELLIPSIS_BYTES = Buffer.byteLength(OPENING_QUOTE_ELLIPSIS, "utf8");
 
 function clipOpeningQuoteUtf8(text: string, maxBytes = OPENING_QUOTE_MAX_BYTES): string {
   const trimmed = text.trim();
   if (trimmed.length === 0) return "";
   const encoded = Buffer.from(trimmed, "utf8");
   if (encoded.length <= maxBytes) return trimmed;
-  let end = maxBytes;
+  const maxBody = Math.max(0, maxBytes - OPENING_QUOTE_ELLIPSIS_BYTES);
+  let end = maxBody;
   while (end > 0 && (encoded[end]! & 0xc0) === 0x80) end -= 1;
-  return encoded.subarray(0, end).toString("utf8").trimEnd() + "…";
+  return encoded.subarray(0, end).toString("utf8").trimEnd() + OPENING_QUOTE_ELLIPSIS;
 }
 
 /** Listing material for one admitted member: its owned statements (stored leading key-window vector of the bound
@@ -155,23 +158,25 @@ function clipOpeningQuoteUtf8(text: string, maxBytes = OPENING_QUOTE_MAX_BYTES):
  * resource_limited, never an empty listing. */
 export function readMemberListing(database: StorageDatabase, records: SqliteFieldSourceRecordRepo, source: SourceIndexTarget,
   vectors: Readonly<{ generation_id: string; dimensions: number }> | null, budget: SourceSemanticResourceBudget,
-  sha256: FieldContractSha256) {
+  sha256: FieldContractSha256, options?: Readonly<{ includeAttribution?: boolean }>) {
   const meter = new QueryReadMeter(budget), context = listingContext(database, records, source, meter, sha256);
+  const includeAttribution = options?.includeAttribution === true;
   try {
     const template = enumerateTemplateStatements(context);
-    const statements = template.statements.map(row => {
-      const openingQuote = clipOpeningQuoteUtf8(row.bound.message.text);
-      return {
-        source: row.source,
-        text: row.bound.statement.text,
-        role: row.bound.message.role,
-        message_id: row.bound.message.message_id,
-        opening_quote: openingQuote,
-        start_byte: row.bound.source_span[0],
-        end_byte: row.bound.source_span[1],
-        embedding: vectors === null ? null : readStatementVector(context, row.source, vectors)
-      };
-    });
+    const statements = template.statements.map(row => ({
+      source: row.source,
+      text: row.bound.statement.text,
+      role: row.bound.message.role,
+      message_id: row.bound.message.message_id,
+      ...(includeAttribution
+        ? {
+            opening_quote: clipOpeningQuoteUtf8(row.bound.message.text),
+            start_byte: row.bound.source_span[0],
+            end_byte: row.bound.source_span[1]
+          }
+        : {}),
+      embedding: vectors === null ? null : readStatementVector(context, row.source, vectors)
+    }));
     const inventory = template.inventory ?? (source.target.root_kind === "source_record" ? readInventory(context) : undefined);
     const first = inventory?.occurrences.find(row => hostOccurrenceIsMessage(row));
     type FirstMessageAttribution = { recorded_role?: string; opening_quote: string; start_byte: number; end_byte: number };
@@ -184,6 +189,7 @@ export function readMemberListing(database: StorageDatabase, records: SqliteFiel
     if (first === undefined) return readyListing(null, null, undefined);
     const part = readMessagePart(context, first.utf8_span[0], first.utf8_span[1]);
     const firstMessage = part.text.trim();
+    if (!includeAttribution) return readyListing(part.eventTime, firstMessage, undefined);
     const firstOpeningQuote = clipOpeningQuoteUtf8(firstMessage);
     const firstMessageAttribution: FirstMessageAttribution | undefined = firstOpeningQuote.length === 0 ? undefined : {
       ...(first.role === null ? {} : { recorded_role: first.role }),

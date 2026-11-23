@@ -8,6 +8,7 @@ import {
   sourceGoldRootIdentity,
   sourceIndexTarget,
   sourceRecallTarget,
+  type HostOccurrence,
   type SourceDeliveryBoundaries
 } from "@do-soul/alaya-protocol";
 import {
@@ -21,6 +22,7 @@ import {
   type ConditionalFieldRecallRequest,
   type ObserverReaders
 } from "@do-soul/alaya-core";
+import { rememberIssuedDelivery } from "../../../recall/runtime/index-continuation.js";
 import type { RecallPageAttempt } from "../../../recall/runtime/recall-page-fit.js";
 import type { SourceRootHydrateObserverPage } from "../../../recall/conditional-field/observers/observe-ports.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY } from "../conditional-field/reference/deployment.fixture.js";
@@ -36,8 +38,26 @@ type MockDoc = Readonly<{
   readonly id: string;
   readonly body: string;
   readonly messageEnds: readonly number[];
+  readonly occurrences?: readonly Readonly<{ readonly start: number; readonly end: number; readonly role: string | null }>[];
   readonly match: Readonly<{ readonly start_byte: number; readonly end_byte: number }>;
+  readonly inventoryStatus?: "captured" | "unavailable" | "unknown";
+  readonly failNonBaseRead?: boolean;
 }>;
+
+function makeOccurrence(index: number, start: number, end: number, role: string | null): HostOccurrence {
+  return {
+    occurrence_id: `occ-${index}`,
+    utf8_span: [start, end],
+    role,
+    channel: null,
+    author_ref: null,
+    container_ref: null,
+    upstream_message_ref: null,
+    upstream_position: index,
+    completeness: "complete",
+    fidelity: "original_bytes"
+  };
+}
 
 function makeB3Readers(doc: MockDoc): ObserverReaders {
   const rootId = sha(doc.id);
@@ -52,6 +72,13 @@ function makeB3Readers(doc: MockDoc): ObserverReaders {
     evidence_object_id: null
   });
   const indexTarget = sourceIndexTarget(target, doc.id, bodyBytes);
+  const occurrences: HostOccurrence[] = doc.occurrences
+    ? doc.occurrences.map((occ, idx) => makeOccurrence(idx, occ.start, occ.end, occ.role))
+    : doc.messageEnds.map((end, idx) => {
+        const start = idx === 0 ? 0 : doc.messageEnds[idx - 1]!;
+        return makeOccurrence(idx, start, end, idx === 0 ? "user" : "assistant");
+      });
+
   return {
     nominateSources: () => ({
       result: null,
@@ -81,10 +108,32 @@ function makeB3Readers(doc: MockDoc): ObserverReaders {
       catalog_positions: { [sourceGoldRootIdentity(target)]: 0 },
       navigation_digests: { original: sha("q") }
     }),
+    sourceHostInventory: (input) => {
+      if (input.rootId !== rootId || input.authorizedScopes === undefined) {
+        return { status: "unavailable", nativeBytes: 64, work: 4, memory: 128 };
+      }
+      if (doc.inventoryStatus === "unavailable" || doc.inventoryStatus === "unknown") {
+        return { status: doc.inventoryStatus, nativeBytes: 64, work: 4, memory: 128 };
+      }
+      return {
+        status: "captured",
+        inventory: {
+          contract: "host-occurrence-v1",
+          issuer: { namespace: "test", workspace_id: WS, producer: "test", basis: "pinned_dataset" },
+          occurrences
+        },
+        nativeBytes: 256,
+        work: 12,
+        memory: 512
+      };
+    },
     sourceRoot: (input): SourceRootHydrateObserverPage => {
       if (input.rootId !== rootId) return { row: null, rowsRead: 1, bytesRead: 0, unavailable: true };
-      const buf = Buffer.from(doc.body, "utf8");
       const offset = input.offset ?? 0;
+      if (doc.failNonBaseRead && offset > 0) {
+        return { row: null, rowsRead: 1, bytesRead: 0, unavailable: true };
+      }
+      const buf = Buffer.from(doc.body, "utf8");
       if (offset > buf.length || (offset < buf.length && (buf[offset]! & 0xc0) === 0x80)) {
         return { row: null, rowsRead: 1, bytesRead: 0, unavailable: true };
       }
@@ -156,7 +205,7 @@ function makeRequest(
 }
 
 describe("passage match enrichment (open_at + 3B inline ladder)", () => {
-  it("emits open_at: 183 with zero base displacement when page slack is 31 B, and adds 3B inline fragment with interior hole when slack permits", () => {
+  it("emits open_at: 183 with zero base displacement when page slack is 31 B, adds occurrence-bounded 3B fragment with recorded_role, and refits on issued-page replay", () => {
     const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
     expect(Buffer.byteLength(m1, "utf8")).toBe(171);
     const gap = "0123456789ab"; // 12 bytes -> 171..183
@@ -169,10 +218,13 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       id: "b759caee-doc",
       body,
       messageEnds: [m1End, bodyBytes],
+      occurrences: [
+        { start: 0, end: m1End, role: "user" },
+        { start: m2Start, end: bodyBytes, role: "assistant" }
+      ],
       match: { start_byte: m2Start, end_byte: bodyBytes }
     };
 
-    // Estimate base row charge first so we can pin exact 31 B slack and exact 250 B slack.
     const probeReq = makeRequest(doc, { delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 500_000 } });
     const probeExecuted = runConditionalFieldRecallWithReceipt(probeReq);
     const probePreviews = captureIndexPreviews(probeExecuted.index, probeReq.readers, WS);
@@ -180,7 +232,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const baseEncoded = encodeIndexResults(probeExecuted.index, probePreviews, 3000, probeMeta);
     const baseTokens = baseEncoded[0]!.budget_state.token_estimate;
 
-    // 1. Tight 31 B slack: cannot afford even 96 B cap step -> open_at: 183 only, zero base span widening!
+    // 1. Tight 31 B slack: open_at: 183 fits, 96 B fragment does not -> open_at: 183 only, zero base span widening!
     const tightAttempts: RecallPageAttempt[] = [];
     const tightReq = makeRequest(doc, {
       delivery_budget: { max_total_tokens: baseTokens + 31, max_encoded_bytes: 500_000 },
@@ -195,7 +247,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     expect(tightEnrichment?.[tightKey]).toEqual({ open_at: 183 });
     expect(tightAttempts[0]?.passage_enrichment?.attempts[0]).toMatchObject({
       open_at: 183,
-      tried_caps: [768, 384, 192, 96]
+      tried_caps: [768, 384, 192, 96],
+      verified_occurrence: { occurrence_id: "occ-1", start_byte: m2Start, end_byte: bodyBytes, recorded_role: "assistant" }
     });
 
     const tightWire = encodeRecallPageResponse({
@@ -218,7 +271,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       next_offset: 171
     });
 
-    // 2. Generous 250 B slack: 768 and 384 fail, 192 or 96 succeeds with disjoint interior hole [171, 183)!
+    // 2. Generous 250 B slack: accepts 3B fragment bounded inside M2 with verified recorded_role: "assistant"
     const generousAttempts: RecallPageAttempt[] = [];
     const generousReq = makeRequest(doc, {
       delivery_budget: { max_total_tokens: baseTokens + 250, max_encoded_bytes: 500_000 },
@@ -229,8 +282,9 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const generousKey = indexEntryCacheKey(generousOut.index.entries[0]!);
     const extraFrag = generousEnrichment?.[generousKey]?.extra_fragments?.[0];
     expect(extraFrag).toBeDefined();
-    expect(extraFrag!.start_byte).toBe(183);
+    expect(extraFrag!.start_byte).toBe(m2Start);
     expect(extraFrag!.end_byte - extraFrag!.start_byte).toBeLessThanOrEqual(192);
+    expect(extraFrag!.recorded_role).toBe("assistant");
     expect(Buffer.byteLength(extraFrag!.text, "utf8")).toBe(extraFrag!.end_byte - extraFrag!.start_byte);
     expect(generousEnrichment?.[generousKey]?.open_at).toBeUndefined();
     expect(generousAttempts[0]?.passage_enrichment?.attempts[0]?.accepted_fragment).toBeDefined();
@@ -249,6 +303,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const generousItem = generousPassage.items[0]!;
     if (generousItem.kind !== "source_passage") throw new Error("expected source_passage");
     expect(generousItem.fragments).toHaveLength(2);
+    expect(generousItem.fragments[1]?.recorded_role).toBe("assistant");
     expect(generousItem.coverage.covered_intervals).toEqual([
       { start_byte: 0, end_byte: 171 },
       { start_byte: extraFrag!.start_byte, end_byte: extraFrag!.end_byte }
@@ -257,12 +312,107 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     expect(generousItem.open_at).toBeUndefined();
     expect(renderPassageRecallText(generousPassage)).toContain("[GAP | bytes 171..183 | unread interior]");
 
-    // 3. Replay parity: replaying the issued Page-1 request retains identical passage_enrichment.
-    const replayedOut = runConditionalFieldRecallWithReceipt(generousReq);
-    expect(captureIndexPassageEnrichment(replayedOut.index)).toEqual(generousEnrichment);
+    // 3. Real issued-page continuation/replay branch (`recall-field-projection.ts:74`):
+    //    (a) Replaying an issued Page-2 continuation returns `page_purpose: "retry"` with zero enrichment (not an initial ordinary page).
+    const page2Req = makeRequest(doc, { continuation: generousOut.index.continuation });
+    const page2Out = runConditionalFieldRecallWithReceipt(page2Req);
+    expect(captureIndexPassageEnrichment(page2Out.index)).toBeUndefined();
+    const page2Retry = runConditionalFieldRecallWithReceipt(page2Req);
+    expect(page2Retry.index.page_purpose).toBe("retry");
+    expect(captureIndexPassageEnrichment(page2Retry.index)).toBeUndefined();
+
+    //    (b) Replaying an issued passage page stored at a continuation token honors retained enrichment at matching allowance
+    //        and refits (drops oversized fragment) cleanly when replayed under a tighter allowance!
+    const contToken = generousOut.index.continuation!;
+    rememberIssuedDelivery({
+      query_key: "replay-enrichment-test",
+      request_digest: contToken.continuation_id,
+      index: generousOut.index,
+      request: contToken,
+      surfaces: {
+        previews: captureIndexPreviews(generousOut.index, generousReq.readers, WS),
+        metadata: captureIndexSourceMetadata(generousOut.index),
+        passageEnrichment: generousEnrichment
+      }
+    });
+    const replayedSameBudget = runConditionalFieldRecallWithReceipt(
+      makeRequest(doc, {
+        continuation: contToken,
+        delivery_budget: { max_total_tokens: baseTokens + 250, max_encoded_bytes: 500_000 }
+      })
+    );
+    expect(replayedSameBudget.index.page_purpose).toBe("retry");
+    expect(captureIndexPassageEnrichment(replayedSameBudget.index)).toEqual(generousEnrichment);
+
+    const replayedTightBudget = runConditionalFieldRecallWithReceipt(
+      makeRequest(doc, {
+        continuation: contToken,
+        delivery_budget: { max_total_tokens: baseTokens + 16, max_encoded_bytes: 500_000 }
+      })
+    );
+    expect(replayedTightBudget.index.page_purpose).toBe("retry");
+    expect(captureIndexPassageEnrichment(replayedTightBudget.index)).toBeUndefined();
   });
 
-  it("omits open_at when match overlaps delivered interval or falls past retained end, and preserves multibyte UTF-8 scalar boundaries", () => {
+  it("rejects inter-message gap matches, unavailable host inventories, and failed source reads", () => {
+    const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
+    const gap = "0123456789ab"; // 12 bytes -> [171, 183)
+    const m2 = "Melanie: Found key pottery fact here with enough text! " + "x".repeat(3500);
+    const body = m1 + gap + m2;
+    const m1End = 171;
+    const m2Start = 183;
+    const bodyBytes = Buffer.byteLength(body, "utf8");
+    const occurrences = [
+      { start: 0, end: m1End, role: "user" },
+      { start: m2Start, end: bodyBytes, role: "assistant" }
+    ];
+
+    // 1. Inter-message gap match [172, 182) -> NO open_at, NO fragment!
+    const gapAttempts: RecallPageAttempt[] = [];
+    const gapOut = runConditionalFieldRecallWithReceipt(makeRequest({
+      id: "gap-doc",
+      body,
+      messageEnds: [m1End, bodyBytes],
+      occurrences,
+      match: { start_byte: 172, end_byte: 182 }
+    }, {
+      observe_page_attempt: (cap) => { gapAttempts.push(cap()); }
+    }));
+    expect(captureIndexPassageEnrichment(gapOut.index)).toBeUndefined();
+    expect(gapAttempts[0]?.passage_enrichment?.attempts[0]?.rejected_reasons).toEqual(["match_outside_message_occurrence"]);
+
+    // 2. Unavailable host inventory -> NO open_at, NO fragment (never trusts raw delivery_boundaries)!
+    const noInvAttempts: RecallPageAttempt[] = [];
+    const noInvOut = runConditionalFieldRecallWithReceipt(makeRequest({
+      id: "no-inv-doc",
+      body,
+      messageEnds: [m1End, bodyBytes],
+      occurrences,
+      match: { start_byte: m2Start, end_byte: bodyBytes },
+      inventoryStatus: "unavailable"
+    }, {
+      observe_page_attempt: (cap) => { noInvAttempts.push(cap()); }
+    }));
+    expect(captureIndexPassageEnrichment(noInvOut.index)).toBeUndefined();
+    expect(noInvAttempts[0]?.passage_enrichment?.attempts[0]?.rejected_reasons).toEqual(["host_inventory_unavailable"]);
+
+    // 3. Source read failure on non-base offset -> NO open_at, NO fragment!
+    const readFailAttempts: RecallPageAttempt[] = [];
+    const readFailOut = runConditionalFieldRecallWithReceipt(makeRequest({
+      id: "read-fail-doc",
+      body,
+      messageEnds: [m1End, bodyBytes],
+      occurrences,
+      match: { start_byte: m2Start, end_byte: bodyBytes },
+      failNonBaseRead: true
+    }, {
+      observe_page_attempt: (cap) => { readFailAttempts.push(cap()); }
+    }));
+    expect(captureIndexPassageEnrichment(readFailOut.index)).toBeUndefined();
+    expect(readFailAttempts[0]?.passage_enrichment?.attempts[0]?.rejected_reasons).toEqual(["source_read_unavailable"]);
+  });
+
+  it("omits open_at when open_at-only exceeds budget or match overlaps delivered interval, and snaps mid-UTF-8 boundaries", () => {
     const m1 = "User: Overlap already covered here.";
     const m1Bytes = Buffer.byteLength(m1, "utf8");
     const m2 = " €€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€" + "x".repeat(2500);
@@ -270,13 +420,12 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const totalBytes = Buffer.byteLength(body, "utf8");
 
     // Overlapping match -> no open_at, no extra fragment.
-    const overlapDoc: MockDoc = {
+    const overlapOut = runConditionalFieldRecallWithReceipt(makeRequest({
       id: "overlap-doc",
       body,
       messageEnds: [m1Bytes, totalBytes],
       match: { start_byte: 6, end_byte: 25 }
-    };
-    const overlapOut = runConditionalFieldRecallWithReceipt(makeRequest(overlapDoc));
+    }));
     expect(captureIndexPassageEnrichment(overlapOut.index)).toBeUndefined();
 
     // Mid-UTF-8 start byte -> snaps forward to whole scalar boundary, never splits €!
@@ -295,6 +444,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       600,
       captureIndexSourceMetadata(utf8Probe.index)
     )[0]!.budget_state.token_estimate;
+
     const utf8Out = runConditionalFieldRecallWithReceipt(makeRequest(utf8Doc, {
       delivery_budget: { max_total_tokens: utf8BaseTokens + 31, max_encoded_bytes: 500_000 }
     }));
@@ -304,6 +454,151 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const utf8Key = indexEntryCacheKey(utf8Out.index.entries[0]!);
     const utf8Enrich = captureIndexPassageEnrichment(utf8Out.index)?.[utf8Key];
     expect(utf8Enrich?.open_at).toBe(m1Bytes + 4);
+
+    // Zero slack (0 B above baseTokens) -> even open_at-only is omitted cleanly!
+    const zeroSlackOut = runConditionalFieldRecallWithReceipt(makeRequest(utf8Doc, {
+      delivery_budget: { max_total_tokens: utf8BaseTokens, max_encoded_bytes: 500_000 }
+    }));
+    expect(captureIndexPassageEnrichment(zeroSlackOut.index)).toBeUndefined();
+  });
+
+  it("enforces at most 1 extra fragment per root across multiple entries for the same root and computes per-root delivered interval union", async () => {
+    const { enrichSettledPassagePage } = await import("../../../recall/runtime/passage-match-enrichment.js");
+    const m1 = "User: First turn text here. " + "a".repeat(1200);
+    const m2 = "Assistant: Second turn pottery kiln clue! " + "b".repeat(1200);
+    const m3 = "User: Third turn ceramic glaze clue! " + "c".repeat(1200);
+    const body = m1 + m2 + m3;
+    const m1End = Buffer.byteLength(m1, "utf8");
+    const m2End = m1End + Buffer.byteLength(m2, "utf8");
+    const totalBytes = Buffer.byteLength(body, "utf8");
+    const baseDoc: MockDoc = {
+      id: "multi-entry-root",
+      body,
+      messageEnds: [m1End, m2End, totalBytes],
+      occurrences: [
+        { start: 0, end: m1End, role: "user" },
+        { start: m1End, end: m2End, role: "assistant" },
+        { start: m2End, end: totalBytes, role: "user" }
+      ],
+      match: { start_byte: m1End, end_byte: m2End }
+    };
+    const req = makeRequest(baseDoc, {
+      budget: { ...defaultBudget(), page_budget: 2 },
+      delivery_budget: { max_total_tokens: 4000, max_encoded_bytes: 500_000 }
+    });
+    const probe = runConditionalFieldRecallWithReceipt(makeRequest(baseDoc));
+    const entry1Base = probe.index.entries[0]!;
+    if (entry1Base.target.kind !== "source_evidence") throw new Error("expected source_evidence");
+    // Case A: Both entries deliver M1 [0, m1End); entry1 matches M2, entry2 matches M3 -> at most 1 extra fragment per root!
+    const entry1 = {
+      ...entry1Base,
+      target: {
+        ...entry1Base.target,
+        span: { ...entry1Base.target.span!, content_start: 0, content_end: m1End, content_complete: false }
+      },
+      navigation: { ...entry1Base.navigation!, location: { start_byte: m1End, end_byte: m2End } }
+    };
+    const entry2 = {
+      ...entry1Base,
+      hypothesis_id: "h-2",
+      output_binding: "b-2",
+      target: {
+        ...entry1Base.target,
+        span: { ...entry1Base.target.span!, content_start: 0, content_end: m1End, content_complete: false }
+      },
+      navigation: { ...entry1Base.navigation!, location: { start_byte: m2End, end_byte: totalBytes } }
+    };
+    const index = { ...probe.index, representation: { ...probe.index.representation, page_budget: 2 }, entries: [entry1, entry2] };
+    const previews = new Map<string, string>([
+      [indexEntryCacheKey(entry1), m1],
+      [indexEntryCacheKey(entry2), m1]
+    ]);
+    const meta1 = captureIndexSourceMetadata(probe.index)[indexEntryCacheKey(entry1Base)]!;
+    const metadata = {
+      [indexEntryCacheKey(entry1)]: meta1,
+      [indexEntryCacheKey(entry2)]: meta1
+    };
+    const enriched = enrichSettledPassagePage({
+      fitted: {
+        index,
+        previews,
+        metadata,
+        bytes: 1600,
+        result_count: 2,
+        fits: true,
+        observation: {
+          measurement: "complete",
+          expected_result_count: 2,
+          representation_page_budget: 2,
+          max_total_tokens: 4000,
+          max_encoded_bytes: 500_000,
+          measured_bytes: 1600,
+          byte_overflow: false,
+          encoding: null,
+          codec_invocations: 1,
+          spent_work: 10,
+          spent_memory_bytes: 0
+        }
+      },
+      request: req,
+      requestDigest: "digest-multi-entry",
+      retentionBytes: 0,
+      remainingWork: 50_000,
+      remainingMemoryBytes: 500_000
+    });
+    const totalExtraFrags = Object.values(enriched.enrichmentByEntryKey)
+      .reduce((sum, item) => sum + (item.extra_fragments?.length ?? 0), 0);
+    expect(totalExtraFrags).toBe(1);
+    const e1Enrich = enriched.enrichmentByEntryKey[indexEntryCacheKey(entry1)];
+    const e2Enrich = enriched.enrichmentByEntryKey[indexEntryCacheKey(entry2)];
+    expect(e1Enrich?.extra_fragments).toHaveLength(1);
+    expect(e2Enrich?.extra_fragments).toBeUndefined();
+    expect(e2Enrich?.open_at).toBe(m2End);
+
+    // Case B: Per-root delivered interval union: entryB delivers M2 [m1End, m2End), so entry1's match in M2 is ALREADY covered by the union!
+    const entryB = {
+      ...entry2,
+      target: {
+        ...entry2.target,
+        span: { ...entry2.target.span, content_start: m1End, content_end: m2End, content_complete: false }
+      }
+    };
+    const unionEnriched = enrichSettledPassagePage({
+      fitted: {
+        index: { ...probe.index, representation: { ...probe.index.representation, page_budget: 2 }, entries: [entry1, entryB] },
+        previews: new Map<string, string>([
+          [indexEntryCacheKey(entry1), m1],
+          [indexEntryCacheKey(entryB), m2]
+        ]),
+        metadata: {
+          [indexEntryCacheKey(entry1)]: meta1,
+          [indexEntryCacheKey(entryB)]: meta1
+        },
+        bytes: 1600,
+        result_count: 2,
+        fits: true,
+        observation: {
+          measurement: "complete",
+          expected_result_count: 2,
+          representation_page_budget: 2,
+          max_total_tokens: 4000,
+          max_encoded_bytes: 500_000,
+          measured_bytes: 1600,
+          byte_overflow: false,
+          encoding: null,
+          codec_invocations: 1,
+          spent_work: 10,
+          spent_memory_bytes: 0
+        }
+      },
+      request: req,
+      requestDigest: "digest-multi-union",
+      retentionBytes: 0,
+      remainingWork: 50_000,
+      remainingMemoryBytes: 500_000
+    });
+    expect(unionEnriched.enrichmentByEntryKey[indexEntryCacheKey(entry1)]).toBeUndefined();
+    expect(unionEnriched.enrichmentByEntryKey[indexEntryCacheKey(entryB)]?.extra_fragments?.[0]?.start_byte).toBe(m2End);
   });
 
   it("does not run passage enrichment when response_view is omitted, full, or compact", () => {

@@ -21,6 +21,7 @@ export type MemberIndexInputs = Readonly<{
   conditions: readonly Float32Array[];
   vectors: Readonly<{ generation_id: string; dimensions: number }> | null;
   database?: StorageDatabase;
+  includeAttribution?: boolean;
 }>;
 
 type Listing = ReturnType<SqliteSourceIndexRepository["readMemberListing"]>;
@@ -65,41 +66,37 @@ type RenderedMemberLineResult = Readonly<{
 function renderLineWithAttribution(listing: Listing, inputs: MemberIndexInputs, source: SourceIndexTarget, label: string,
   inPool: boolean, ledger: SourceSemanticResourceLedger): RenderedMemberLineResult | null {
   if (source.target.kind !== "source_evidence") return null;
+  const includeAttribution = inputs.includeAttribution === true;
   if (listing.status === "ready") {
     const rows = listing.statements.map(statement => ({ statement, score: score(statement, inputs.conditions) }));
     rows.sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity)
       || (a.statement.message_id < b.statement.message_id ? -1 : a.statement.message_id > b.statement.message_id ? 1 : 0));
-    const parts: string[] = [], shown = new Set<string>();
-    let topStatement: Statement | undefined;
+    const parts: string[] = [], shown = new Set<string>(), displayedStatements: Statement[] = [];
     for (const { statement } of rows) {
       const text = (statement.role === "assistant" ? "assistant said " : "") + statement.text.trim();
       if (text.length === 0 || shown.has(text)) continue;
       shown.add(text); parts.push(text);
-      topStatement ??= statement;
+      displayedStatements.push(statement);
     }
     const statements = parts.length > 0;
     const text = statements ? parts.join("; ") : listing.first_message?.trim();
     if (text) {
-      const stmtAttr = topStatement !== undefined && topStatement.opening_quote.length > 0
-        ? {
-            status: "quoted" as const,
-            ...(topStatement.role === null ? {} : { recorded_role: topStatement.role }),
-            opening_quote: topStatement.opening_quote,
-            start_byte: topStatement.start_byte,
-            end_byte: topStatement.end_byte
-          }
-        : undefined;
-      const firstAttr = "first_message_attribution" in listing && listing.first_message_attribution !== undefined
-        ? {
-            status: "quoted" as const,
+      let attribution: PassageDirectoryAttribution = { status: "unavailable" };
+      if (includeAttribution) {
+        if (statements) {
+          attribution = resolveStatementsAttribution(displayedStatements);
+        } else if ("first_message_attribution" in listing && listing.first_message_attribution !== undefined) {
+          attribution = {
+            status: "quoted",
             ...(listing.first_message_attribution.recorded_role == null
               ? {}
               : { recorded_role: listing.first_message_attribution.recorded_role }),
             opening_quote: listing.first_message_attribution.opening_quote,
             start_byte: listing.first_message_attribution.start_byte,
             end_byte: listing.first_message_attribution.end_byte
-          }
-        : undefined;
+          };
+        }
+      }
       return {
         line: {
           label,
@@ -110,7 +107,7 @@ function renderLineWithAttribution(listing: Listing, inputs: MemberIndexInputs, 
           in_pool: inPool,
           source_target: memberSourceTarget(source)
         },
-        attribution: (statements ? stmtAttr ?? firstAttr : firstAttr) ?? { status: "unavailable" }
+        attribution
       };
     }
   }
@@ -127,6 +124,36 @@ function renderLineWithAttribution(listing: Listing, inputs: MemberIndexInputs, 
       source_target: memberSourceTarget(source)
     },
     attribution: { status: "unavailable" }
+  };
+}
+
+function resolveStatementsAttribution(displayedStatements: readonly Statement[]): PassageDirectoryAttribution {
+  if (displayedStatements.length === 0) return { status: "unavailable" };
+  const first = displayedStatements[0]!;
+  if (
+    !("opening_quote" in first) ||
+    typeof first.opening_quote !== "string" ||
+    first.opening_quote.length === 0 ||
+    typeof first.start_byte !== "number" ||
+    typeof first.end_byte !== "number"
+  ) {
+    return { status: "unavailable" };
+  }
+  const singleOccurrence = displayedStatements.every(
+    (s) =>
+      "start_byte" in s &&
+      "end_byte" in s &&
+      s.start_byte === first.start_byte &&
+      s.end_byte === first.end_byte &&
+      s.message_id === first.message_id
+  );
+  if (!singleOccurrence) return { status: "unavailable" };
+  return {
+    status: "quoted",
+    ...(first.role === null ? {} : { recorded_role: first.role }),
+    opening_quote: first.opening_quote,
+    start_byte: first.start_byte,
+    end_byte: first.end_byte
   };
 }
 
@@ -158,12 +185,23 @@ export function renderMemberIndexWithAttribution(
     }
   }
   const listingVectors = inputs.conditions.length > 0 ? inputs.vectors : null;
+  const includeAttribution = inputs.includeAttribution === true;
   const lines: RecallMemberIndexLine[] = [];
   const attributionByLabel: Record<string, PassageDirectoryAttribution> = {};
   for (const member of members) {
     if (shown + lines.length >= MEMBER_INDEX_ROOTS) break;
-    const listing = repository.readMemberListing(member.source, listingVectors,
-      { work_units: ledger.work, memory_bytes: ledger.bytes });
+    const listing = includeAttribution
+      ? repository.readMemberListing(
+          member.source,
+          listingVectors,
+          { work_units: ledger.work, memory_bytes: ledger.bytes },
+          { includeAttribution: true }
+        )
+      : repository.readMemberListing(
+          member.source,
+          listingVectors,
+          { work_units: ledger.work, memory_bytes: ledger.bytes }
+        );
     try {
       ledger.charge(listing.resources.work, listing.resources.memory_bytes, "member index listing");
       if (listing.status === "resource_limited") break;
@@ -171,7 +209,7 @@ export function renderMemberIndexWithAttribution(
       const rendered = renderLineWithAttribution(listing, inputs, member.source, label, member.pool, ledger);
       if (rendered !== null) {
         lines.push(rendered.line);
-        attributionByLabel[label] = rendered.attribution;
+        if (includeAttribution) attributionByLabel[label] = rendered.attribution;
       }
     }
     catch (error) {
