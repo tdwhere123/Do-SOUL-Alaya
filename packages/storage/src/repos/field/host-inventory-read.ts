@@ -50,16 +50,16 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
         `CASE WHEN (${metadataSize}) <= (SELECT max_bytes FROM _inv_limit) THEN ${value(column)} END AS ${column}`).join(",")},
       (${metadataSize}) AS metadata_bytes, source_body IS NOT NULL AS retained,
       CASE WHEN (${metadataSize}) <= (SELECT max_bytes FROM _inv_limit) THEN (
-        SELECT CASE WHEN octet_length(record_id) <= 71 THEN record_id END FROM source_records current INDEXED BY idx_source_records_current
+        SELECT current.record_id = source_records.record_id FROM source_records current INDEXED BY idx_source_records_current
           WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
           ORDER BY alaya_utc_order_key(current.recorded_at) DESC, current.record_id DESC LIMIT 1
-      ) END AS current_id
+      ) END AS is_current
       FROM source_records WHERE workspace_id = ? AND record_id = ?`).get(admissibleMetadataMax, input.workspaceId, input.recordId) as
       Record<string, unknown> | undefined;
     work += 10;
     if (row === undefined) return result("unavailable");
     rowsRead++;
-    const quoteBytes = (typeof row.current_id === "string" ? Buffer.byteLength(row.current_id) : 0) + 24;
+    const quoteBytes = 24;
     if (typeof row.metadata_bytes !== "number" || row.metadata_bytes > METADATA_MAX) {
       nativeBytes += quoteBytes; memory += 3 * quoteBytes; work += 2 * quoteBytes;
       return result("invalid");
@@ -70,7 +70,7 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
     }
     const headerBytes = row.metadata_bytes + quoteBytes;
     nativeBytes += headerBytes; memory += 3 * headerBytes; work += 2 * headerBytes;
-    if (row.current_id !== input.recordId || row.retained !== 1 || row.source_version !== input.sourceVersion ||
+    if (row.is_current !== 1 || row.retained !== 1 || row.source_version !== input.sourceVersion ||
         row.content_digest !== input.contentDigest || (input.authorizedScopes !== null &&
         !input.authorizedScopes.includes(row.scope_class as SourceScopeClass))) return result("unavailable");
     try {

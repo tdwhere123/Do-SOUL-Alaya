@@ -267,5 +267,35 @@ describe("guarded statement and host-inventory compiled reads", () => {
       expect(oversized.work).toBeLessThanOrEqual(limits.workLimit);
     }
     expect(prepares.total()).toBe(compiledAfterTestUpdate);
+    // Reading an older record when a newer current row has a malformed 71-byte non-UTF-8 record_id
+    // must return unavailable without expanding or exceeding exact tight header limits.
+    const olderEnv = setup();
+    try {
+      const olderInput = publishMessages(olderEnv);
+      const olderBaseline = olderEnv.records.readHostInventory(hostInput(olderInput));
+      const invBytes = (olderEnv.database.connection.prepare(
+        "SELECT octet_length(canonical_inventory) AS n FROM source_host_inventories WHERE workspace_id = ? AND record_id = ?"
+      ).get(WORKSPACE, olderInput.record.record_id) as { n: number }).n;
+      const olderMetadataBytes = olderBaseline.nativeBytes - 24 - 8 - invBytes;
+      olderEnv.database.connection.prepare(
+        `INSERT INTO source_records (record_id, workspace_id, source_id, source_version, content_digest, recorded_at, operator_id, speaker, scope_class)
+         SELECT ?, workspace_id, source_id, 'v-newer', content_digest, '2099-01-01T00:00:00.000Z', operator_id, speaker, scope_class
+         FROM source_records WHERE workspace_id = ? AND record_id = ?`
+      ).run(Buffer.alloc(71, 0xff), WORKSPACE, olderInput.record.record_id);
+      const exactHeaderAllowance = olderMetadataBytes + 128;
+      const tightLimits = {
+        nativeByteLimit: exactHeaderAllowance,
+        memoryLimit: 3 * exactHeaderAllowance,
+        workLimit: 10 + 2 * exactHeaderAllowance
+      };
+      const staleWithMalformedCurrent = olderEnv.records.readHostInventory(hostInput(olderInput, tightLimits));
+      expect(staleWithMalformedCurrent.status).toBe("unavailable");
+      expect(staleWithMalformedCurrent.rowsRead).toBe(1);
+      expect(staleWithMalformedCurrent.nativeBytes).toBeLessThanOrEqual(tightLimits.nativeByteLimit);
+      expect(staleWithMalformedCurrent.memory).toBeLessThanOrEqual(tightLimits.memoryLimit);
+      expect(staleWithMalformedCurrent.work).toBeLessThanOrEqual(tightLimits.workLimit);
+    } finally {
+      olderEnv.database.close({ optimize: false });
+    }
   });
 });
