@@ -49,6 +49,9 @@ export const NATIVE_SOURCE_NOMINATION_ALLOWANCE = Object.freeze({
   max_attempts: 128, max_roots: 16, max_vector_windows: 4096
 } as const);
 
+/** Structural discovery policy shared between live worker dispatch and passage-fit replay. */
+export const WORKER_STRUCTURAL_DISCOVERY = "member_index" as const;
+
 const RELATION_KINDS_SQL = `SELECT relation_kind AS kind FROM relation_assertions
      WHERE workspace_id = ? AND relation_kind > ?
        AND NOT EXISTS (

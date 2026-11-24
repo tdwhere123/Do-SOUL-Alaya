@@ -18,7 +18,9 @@ import { closeCachedDatabase, initDatabase, StorageDatabase } from "@do-soul/ala
 import { warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
 import { hashContentDigest, indexEntryCacheKey } from "@do-soul/alaya-protocol";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
+import { withHistoricalGraph } from "./paired-mcp-graph.test-support.js";
 import { executeOrdinaryRecallEntry } from "../../../runs/recall-measurement/ordinary/ordinary-entry-execution.js";
+import { queryProposalFromCoordinates } from "../../../runs/recall-measurement/ordinary/query-coordinate-proposal.js";
 import type { OrdinaryEntryObservation } from "../../../runs/recall-measurement/ordinary/ordinary-entry-observation.js";
 import { observeOrdinaryEntry } from "../../../runs/recall-measurement/ordinary/ordinary-entry-observation.js";
 import { sourceRootReaders } from "../../../../../core-daemon/src/runtime/recall-read-worker/source-root-readers.js";
@@ -815,4 +817,99 @@ it("replays multiple native membership windows and keeps the final page past ten
   });
   expect(driftedPool.status).toBe("partial");
   expect(driftedPool.issues).toContain("passage_live_output_mismatch");
+}, 120000);
+
+it("replays live passage captures cleanly when the snapshot has structural relations and an admitted evidence condition", async () => {
+  const texts = ["Aster", "Birch", "Cedar", "Dock", "Elm", "Fir", "Gum", "Hickory", "Iris", "Juniper", "Kite", "Larch"]
+    .map(name => `Project ${name} was mentioned.`);
+  const fixture = await ordinaryIndexedSnapshot(texts);
+  roots.push(fixture.root);
+  const graph = await withHistoricalGraph(
+    fixture.config,
+    fixture.root,
+    "Project Aster was mentioned.",
+    "Follow-up authored neighbor note."
+  );
+  const query = fixture.queries[0]!;
+  const interpretation_proposal = queryProposalFromCoordinates(
+    query.original_query,
+    graph.graph.interpretation_clock,
+    {
+      status: "formed",
+      coordinates: {
+        time: { kind: "absent" },
+        evidence_conditions: [{ statement: "Project Aster was mentioned.", speaker: "user", anchors: ["project"] }]
+      }
+    }
+  )!;
+  expect(interpretation_proposal).toBeDefined();
+  const input = {
+    config: graph.graph,
+    max_results: 16,
+    response_view: "passage" as const,
+    queries: [{ query_key: query.query_key, original_query: query.original_query, interpretation_proposal }]
+  };
+  const observations: OrdinaryEntryObservation[] = [];
+  const prepare = simulateIndexedQueryPreparation();
+  const [capturedExecution, plainExecution] = await (async () => {
+    const captured = await executeOrdinaryRecallEntry(
+      { ...input, root: join(fixture.root, "structural-passage-capture") },
+      (_key, obs) => { observations.push(obs); }
+    );
+    const plain = await executeOrdinaryRecallEntry({ ...input, root: join(fixture.root, "structural-passage-plain") });
+    return [captured, plain] as const;
+  })().finally(() => prepare.mockRestore());
+
+  const captured = capturedExecution.rows[0]!, plain = plainExecution.rows[0]!;
+  expect(captured.status, JSON.stringify({
+    stop: captured.stop_cause, reason: captured.reason,
+    pages: captured.pages.map(p => ({ obs: p.observation, occ: p.occupied_slots, comp: p.passage_output?.completeness, dir: p.passage_output?.directory?.length }))
+  })).toBe("complete");
+  expect(plain.status).toBe("complete");
+  expect(captured.pages[0]?.passage_output?.completeness?.interpretation_coverage).toBe("open");
+  expect(captured.pages[0]?.passage_output?.directory?.some(
+    entry => entry.in_pool === false && entry.line.includes("Follow-up authored neighbor note.")
+  )).toBe(true);
+
+  const pool = await import(pathToFileURL(fileURLToPath(new URL("../../../../scripts/recall-harness-pool.mjs", import.meta.url))).href);
+  const delivery = await loadSimulatorDelivery();
+  const { passageParity } = await import(pathToFileURL(fileURLToPath(
+    new URL("../../../../scripts/recall-passage-parity.mjs", import.meta.url))).href);
+  const baseRow = (rowQuery: typeof captured, input_identity: string) => ({
+    question_id: "project-structural", question_type: "fixture", arm: "capture",
+    response_view: "passage", status: rowQuery.status, stop_cause: rowQuery.stop_cause,
+    snapshot: graph.graph.snapshot_path, snapshot_sha256: graph.graph.snapshot_sha256,
+    workspace: graph.graph.workspace_id, intervals: null, arm_identity: "same-arm",
+    input_identity, initial_request: rowQuery.pages[0]?.request, snapshot_identity: rowQuery.snapshot_identity,
+    ...passageParity(rowQuery.pages.map(page => ({ passage: page.passage_output, text: page.envelope?.content[0]?.text })))
+  });
+  const capturedRow = baseRow(captured, capturedExecution.input_identity);
+  const poolCapture = await pool.captureRecallPool({ row: capturedRow, query: captured, observation: observations[0]! });
+  expect(poolCapture.issues).toEqual([]);
+  expect(poolCapture.status).toBe("captured");
+
+  const replay = delivery.simulateRecallDelivery(
+    { ...capturedRow, pool_capture: poolCapture },
+    delivery.observedAccessOrder(poolCapture)
+  );
+  expect(replay.pages).toBe(captured.pages.length);
+  expect(replay.passage_enrichment?.settled_surface?.delivery_id).toBe(captured.pages.at(-1)?.passage_output?.delivery_id);
+
+  const capturePath = join(fixture.root, "structural-capture.jsonl");
+  const baselinePath = join(fixture.root, "structural-baseline.jsonl");
+  const out = join(fixture.root, "structural-verify");
+  writeFileSync(capturePath, JSON.stringify({
+    ...capturedRow, capture_requested: true, pool_capture: poolCapture,
+    passage_outputs: captured.pages.map(page => page.passage_output)
+  }) + "\n");
+  writeFileSync(baselinePath, JSON.stringify({
+    ...baseRow(plain, plainExecution.input_identity),
+    passage_outputs: plain.pages.map(page => page.passage_output)
+  }) + "\n");
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL("../../../../scripts/recall-harness-simulator.mjs", import.meta.url)),
+    "--mode", "verify", "--expected-count", "1", "--capture", capturePath, "--baseline", baselinePath, "--out", out
+  ]);
+  expect(JSON.parse(readFileSync(join(out, "parity.json"), "utf8")).rows)
+    .toEqual([{ question_id: "project-structural", status: "matched" }]);
 }, 120000);

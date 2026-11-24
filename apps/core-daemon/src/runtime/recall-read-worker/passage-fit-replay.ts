@@ -1,6 +1,6 @@
 import { AlayaError, indexEntryCacheKey, type Continuation } from "@do-soul/alaya-protocol";
 import { recallExecutionRetention, type ConditionalFieldRecallRequest } from "@do-soul/alaya-core";
-import { runConditionalFieldWorkerRecall } from "./observer-operations.js";
+import { runConditionalFieldWorkerRecall, WORKER_STRUCTURAL_DISCOVERY } from "./observer-operations.js";
 import { createRecallReadWorkerRuntime } from "./runtime.js";
 import { acknowledgeWorkerDelivery } from "./prepared-delivery.js";
 import { restorePassageFitRequest, type capturePassageFitRequest } from "./passage-fit-request.js";
@@ -24,6 +24,7 @@ export function createPassageFitReplay(database: StorageDatabase, workspaceId: s
       const observer = new SourceSemanticObserver(0, { max_events: 0, max_bytes: 0 });
       const result = database.connection.transaction(() =>
         runConditionalFieldWorkerRecall(runtime, { ...request, continuation }, {
+          structural_discovery: WORKER_STRUCTURAL_DISCOVERY,
           observer, observe_page_attempt: capture => { attempts.push(capture()); }
         }))();
       const id = result.preparation_id;
