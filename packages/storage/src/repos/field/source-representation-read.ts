@@ -10,7 +10,9 @@ export const SOURCE_RECORD_METADATA_COLUMNS = ["record_id", "workspace_id", "sou
 export const CURRENT_SOURCE_RECORD_ORDER = "alaya_utc_order_key(source_records.recorded_at) DESC, source_records.record_id DESC";
 
 export type SourceRecordReadAllowance = Readonly<{ workLimit?: number; nativeByteLimit?: number }>;
-export const SOURCE_DEPENDENCY_METADATA_RESERVATION = 1024;
+// Worst-case UTF-8 byte length of JSON.stringify(row) for one dependency lookup:
+// 5 bounded text columns (71+256+32+32+71 = 462 stored bytes) * 6 B/byte JSON control-char escape + 128 B framing = 2,900 B <= 3,072 B.
+export const SOURCE_DEPENDENCY_METADATA_RESERVATION = 3072;
 
 /** SQLite supplies bounded facts; the shared source contract owns dependency eligibility. */
 export function readSourceProjectionDependencies(database: Pick<StorageDatabase, "connection">, source: Pick<SourceRecordIdentity,

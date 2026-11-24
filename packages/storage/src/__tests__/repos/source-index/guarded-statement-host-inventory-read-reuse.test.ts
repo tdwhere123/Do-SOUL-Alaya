@@ -13,6 +13,7 @@ import type { StorageDatabase } from "../../../sqlite/db.js";
 import {
   eraseSource, fieldSha256, publishSource, WORKSPACE, type Fixture
 } from "./source-index-fixture.js";
+import { seedWorkspaces } from "../field/field-contract-fixture.js";
 import { QUERY_BUDGET, fixture } from "./source-index-query-fixture.js";
 import { contextOf, publishMessages, publishStatement } from "./source-template-fixture.js";
 
@@ -267,7 +268,7 @@ describe("guarded statement and host-inventory compiled reads", () => {
       expect(oversized.work).toBeLessThanOrEqual(limits.workLimit);
     }
     expect(prepares.total()).toBe(compiledAfterTestUpdate);
-    // Reading an older record when a newer current row has a malformed 71-byte non-UTF-8 record_id
+    // Reading an older record when a newer current row has a malformed 71-byte non-UTF-8 TEXT record_id
     // must return unavailable without expanding or exceeding exact tight header limits.
     const olderEnv = setup();
     try {
@@ -279,9 +280,13 @@ describe("guarded statement and host-inventory compiled reads", () => {
       const olderMetadataBytes = olderBaseline.nativeBytes - 24 - 8 - invBytes;
       olderEnv.database.connection.prepare(
         `INSERT INTO source_records (record_id, workspace_id, source_id, source_version, content_digest, recorded_at, operator_id, speaker, scope_class)
-         SELECT ?, workspace_id, source_id, 'v-newer', content_digest, '2099-01-01T00:00:00.000Z', operator_id, speaker, scope_class
+         SELECT CAST(? AS TEXT), workspace_id, source_id, 'v-newer', content_digest, '2099-01-01T00:00:00.000Z', operator_id, speaker, scope_class
          FROM source_records WHERE workspace_id = ? AND record_id = ?`
       ).run(Buffer.alloc(71, 0xff), WORKSPACE, olderInput.record.record_id);
+      const storedMalformed = olderEnv.database.connection.prepare(
+        "SELECT typeof(record_id) AS kind, octet_length(record_id) AS bytes FROM source_records WHERE workspace_id = ? AND source_version = 'v-newer'"
+      ).get(WORKSPACE) as { kind: string; bytes: number };
+      expect(storedMalformed).toEqual({ kind: "text", bytes: 71 });
       const exactHeaderAllowance = olderMetadataBytes + 128;
       const tightLimits = {
         nativeByteLimit: exactHeaderAllowance,
@@ -297,5 +302,54 @@ describe("guarded statement and host-inventory compiled reads", () => {
     } finally {
       olderEnv.database.close({ optimize: false });
     }
+
+    // Canonical projection dependency with control-character-escaped 192-byte workspace_id must never exceed memoryLimit.
+    const projEnv = setup();
+    const ctrlWorkspace = "\u0001".repeat(192);
+    seedWorkspaces(projEnv.database, [ctrlWorkspace]);
+    const origin = publishSource(projEnv, "Origin body text", "origin-source", { workspace_id: ctrlWorkspace });
+    const projRecord = publishSource(projEnv, "Origin body text", "proj-source", {
+      workspace_id: ctrlWorkspace,
+      recorded_at: "2026-08-17T00:00:01.000Z",
+      source_representation: { kind: "canonical_projection", source_record_ids: [origin.record_id] }
+    });
+    const projFull = projEnv.records.readHostInventory({
+      workspaceId: ctrlWorkspace,
+      recordId: projRecord.record_id,
+      sourceVersion: projRecord.source_version,
+      contentDigest: projRecord.content_digest,
+      authorizedScopes: null,
+      nativeByteLimit: 100_000,
+      workLimit: 100_000,
+      memoryLimit: 100_000
+    });
+    expect(projFull.status).toBe("unknown");
+    const headerMem = 3 * ((projFull.memory - projFull.nativeBytes) / 2);
+    const depBytes = projFull.memory - headerMem;
+    expect(depBytes).toBeGreaterThan(1024);
+    expect(depBytes).toBeLessThanOrEqual(3072);
+    // Tight memory leaving only 1,024 B after header must refuse cleanly instead of overrunning by JSON escapes.
+    const tightDepLimits = {
+      workspaceId: ctrlWorkspace,
+      recordId: projRecord.record_id,
+      sourceVersion: projRecord.source_version,
+      contentDigest: projRecord.content_digest,
+      authorizedScopes: null,
+      nativeByteLimit: 100_000,
+      workLimit: 100_000,
+      memoryLimit: headerMem + 1024
+    };
+    const depLimited = projEnv.records.readHostInventory(tightDepLimits);
+    expect(depLimited.status).toBe("resource_limited");
+    expect(depLimited.memory).toBeLessThanOrEqual(tightDepLimits.memoryLimit);
+    expect(depLimited.nativeBytes).toBeLessThanOrEqual(tightDepLimits.nativeByteLimit);
+    expect(depLimited.work).toBeLessThanOrEqual(tightDepLimits.workLimit);
+    // At the exact 3,072 B dependency reservation, the dependency is admitted and stays strictly within memoryLimit.
+    const exactDepLimits = { ...tightDepLimits, memoryLimit: headerMem + 3072 };
+    const depAdmitted = projEnv.records.readHostInventory(exactDepLimits);
+    expect(depAdmitted.status).toBe("unknown");
+    expect(depAdmitted.memory).toBeLessThanOrEqual(exactDepLimits.memoryLimit);
+    expect(depAdmitted.nativeBytes).toBeLessThanOrEqual(exactDepLimits.nativeByteLimit);
+    expect(depAdmitted.work).toBeLessThanOrEqual(exactDepLimits.workLimit);
   });
 });
