@@ -76,16 +76,15 @@ const RESOLUTION_FIELDS_SQL = "r.resolved_at, r.resolution_kind";
 const RESULT_ID_SQL = "json_extract(a.formation_receipt_json, '$.parameters.result_object_id') AS result_id";
 const RELATION_FIELDS_SQL = "a.assertion_id, a.workspace_id, a.relation_kind";
 
-function relationProjection(sourceId: string, targetId: string, asOf?: string): string {
+function relationProjection(sourceId: string, targetId: string, asOf?: string,
+  receiptFields = `${RESULT_ID_SQL}, a.formation_receipt_json`): string {
   return `${RELATION_FIELDS_SQL}, ${sourceId} AS source_id, ${targetId} AS target_id,
-         ${RESULT_ID_SQL}, a.formation_receipt_json, a.validity_json,
+         ${receiptFields}, a.validity_json,
          e.evidence_id, e.source_event_id, e.source_event_type, e.source_occurred_at,
          ${asOf === undefined ? RESOLUTION_FIELDS_SQL : AS_OF_RESOLUTION_FIELDS_SQL}`;
 }
 
-const READ_SQL = `
-SELECT ${relationProjection(DIRECT_SOURCE_ID_SQL, TARGET_ANCHOR_ID_SQL)}
-FROM relation_assertions a
+const DIRECT_SELECTION_SQL = `FROM relation_assertions a
 JOIN relation_assertion_evidence e ON e.assertion_id = a.assertion_id
 LEFT JOIN relation_assertion_resolution_current r ON r.assertion_id = a.assertion_id AND r.workspace_id = a.workspace_id
 WHERE a.workspace_id = ? AND lower(json_extract(a.anchors_json, '$.source_anchor.object_id')) = ?
@@ -143,9 +142,7 @@ const BRIDGED_TARGET_ID_SQL = `COALESCE(
          json_extract(a.anchors_json, '$.target_anchor.object_id')
        )`;
 
-const BRIDGED_READ_SQL = `
-SELECT ${relationProjection("?", BRIDGED_TARGET_ID_SQL)}
-FROM source_statement_artifacts ssa
+const BRIDGED_SELECTION_SQL = `FROM source_statement_artifacts ssa
 CROSS JOIN source_statement_memory_bindings ssmb
   ON ssmb.workspace_id = ssa.workspace_id
  AND ssmb.artifact_id = ssa.artifact_id
@@ -196,6 +193,9 @@ WHERE ssa.workspace_id = ?
 GROUP BY a.assertion_id, e.evidence_id
 ORDER BY a.assertion_id, e.evidence_id
 LIMIT ?`;
+
+const READ_SQL = `SELECT ${relationProjection(DIRECT_SOURCE_ID_SQL, TARGET_ANCHOR_ID_SQL)}\n${DIRECT_SELECTION_SQL}`;
+const BRIDGED_READ_SQL = `SELECT ${relationProjection("?", BRIDGED_TARGET_ID_SQL)}\n${BRIDGED_SELECTION_SQL}`;
 
 const HAS_BOUND_STATEMENTS_SQL = `SELECT 1 FROM source_statement_artifacts
   WHERE workspace_id = ? AND lower(record_id) = ?
@@ -503,12 +503,17 @@ export class SqliteRelationRecallReader {
   }
 }
 
-function buildBatchRelationBranches(asOf: string | undefined): Readonly<{
+function buildBatchRelationBranches(asOf: string | undefined, locatorsOnly = false): Readonly<{
   readonly directBranch: string;
   readonly hasBoundBranch: string;
   readonly bridgedBranch: string;
 }> {
-  const directBranch = applyAsOfSql(READ_SQL, asOf)
+  const eventRowId = asOf === undefined ? "NULL" : "resolution_event.rowid";
+  const locators = `a.rowid AS assertion_rowid, e.rowid AS evidence_rowid,
+         r.rowid AS resolution_rowid, ${eventRowId} AS resolution_event_rowid`;
+  const directFields = locatorsOnly ? locators : relationProjection(DIRECT_SOURCE_ID_SQL, TARGET_ANCHOR_ID_SQL);
+  const bridgedFields = locatorsOnly ? locators : relationProjection("v.raw_subject", BRIDGED_TARGET_ID_SQL);
+  const directBranch = applyAsOfSql(`SELECT ${directFields}\n${DIRECT_SELECTION_SQL}`, asOf)
     .replace("WHERE a.workspace_id = ?", "WHERE a.workspace_id = @workspaceId")
     .replace("AND lower(json_extract(a.anchors_json, '$.source_anchor.object_id')) = ?", "AND lower(json_extract(a.anchors_json, '$.source_anchor.object_id')) = v.subject")
     .replace("AND a.relation_kind = ?", "AND a.relation_kind = k.kind")
@@ -516,8 +521,7 @@ function buildBatchRelationBranches(asOf: string | undefined): Readonly<{
     .replace("LIMIT ?", "LIMIT @limitPerPair");
   const hasBoundBranch = HAS_BOUND_STATEMENTS_SQL
     .replace("WHERE workspace_id = ? AND lower(record_id) = ?", "WHERE workspace_id = @workspaceId AND lower(record_id) = v.subject");
-  const bridgedBranch = applyAsOfSql(BRIDGED_READ_SQL, asOf)
-    .replace("? AS source_id,", "v.raw_subject AS source_id,")
+  const bridgedBranch = applyAsOfSql(`SELECT ${bridgedFields}\n${BRIDGED_SELECTION_SQL}`, asOf)
     .replace("WHERE ssa.workspace_id = ?", "WHERE ssa.workspace_id = @workspaceId")
     .replace("AND lower(ssa.record_id) = ?", "AND lower(ssa.record_id) = v.subject")
     .replace("AND a.relation_kind = ?", "AND a.relation_kind = k.kind")
@@ -534,16 +538,19 @@ const BATCH_INPUTS_SQL = `v(raw_subject, subject) AS (
 )`;
 
 function buildGuardedBatchRelationSql(asOf: string | undefined): string {
-  const { directBranch, hasBoundBranch, bridgedBranch } = buildBatchRelationBranches(asOf);
+  const { directBranch, hasBoundBranch, bridgedBranch } = buildBatchRelationBranches(asOf, true);
   const fieldBytes = BATCH_ROW_COLUMNS.filter(col => col !== "result_id" && col !== "formation_receipt_json")
     .map(col => `COALESCE(octet_length(CAST(s.${col} AS TEXT)), 0)`).join(" + ");
-  const eventRowId = asOf === undefined ? "NULL" : "resolution_event.rowid";
-  const summarize = (branch: string) => {
+  const summarize = (branch: string, sourceId: string, targetId: string) => {
     // Measure the receipt without parsing it. Its extracted result_id cannot
     // exceed the receipt's byte length, even when JSON escapes are decoded.
-    const sizes = branch.replace(`${RESULT_ID_SQL},`, `a.rowid AS assertion_rowid, e.rowid AS evidence_rowid,
-      r.rowid AS resolution_rowid, ${eventRowId} AS resolution_event_rowid,`)
-      .replace("a.formation_receipt_json, a.validity_json", "COALESCE(octet_length(a.formation_receipt_json), 0) AS receipt_bytes, a.validity_json");
+    const fields = relationProjection(sourceId, targetId, asOf,
+      "COALESCE(octet_length(a.formation_receipt_json), 0) AS receipt_bytes");
+    // LIMIT in the selector prevents SQLite from flattening it into this join.
+    // The GROUP BY and ORDER BY sorters therefore carry only keys and locators.
+    const sizes = `SELECT picked.*, ${fields} FROM (${branch}) picked
+    ${joinLocatedRelations("picked.assertion_rowid", "picked.evidence_rowid", "picked.resolution_rowid",
+      asOf === undefined ? undefined : "picked.resolution_event_rowid")}`;
     return `SELECT json_array(COUNT(*), COALESCE(SUM(${fieldBytes} + s.receipt_bytes), 0),
       COALESCE(SUM(s.receipt_bytes), 0),
       json_group_array(json_array(s.assertion_rowid, s.evidence_rowid, s.resolution_rowid, s.resolution_event_rowid)))
@@ -557,9 +564,9 @@ function buildGuardedBatchRelationSql(asOf: string | undefined): string {
   return `
 WITH ${BATCH_INPUTS_SQL}, pair_sizes AS MATERIALIZED (
   SELECT v.raw_subject AS subject, k.kind AS predicate,
-    (${summarize(directBranch)}) AS direct,
+    (${summarize(directBranch, DIRECT_SOURCE_ID_SQL, TARGET_ANCHOR_ID_SQL)}) AS direct,
     CASE WHEN EXISTS(${hasBoundBranch})
-      THEN (${summarize(bridgedBranch)}) ELSE '[0,0,0,[]]' END AS bridged
+      THEN (${summarize(bridgedBranch, "v.raw_subject", BRIDGED_TARGET_ID_SQL)}) ELSE '[0,0,0,[]]' END AS bridged
   FROM v CROSS JOIN k
 ), totals AS (
   SELECT COALESCE(SUM(json_extract(direct, '$[0]') + json_extract(bridged, '$[0]')), 0) AS row_count,
@@ -583,16 +590,20 @@ function renderPickedRelations(branch: "direct" | "bridged", asOf?: string): str
   const fields = branch === "direct"
     ? relationProjection(DIRECT_SOURCE_ID_SQL, TARGET_ANCHOR_ID_SQL, asOf)
     : relationProjection("pair_sizes.subject", BRIDGED_TARGET_ID_SQL, asOf);
-  const event = asOf === undefined ? "" : "LEFT JOIN event_log resolution_event ON resolution_event.rowid = json_extract(picked.value, '$[3]')";
   return `(SELECT json_group_array(json_object(${BATCH_ROW_FIELDS_SQL})) FROM (
     SELECT ${fields}
     FROM json_each(pair_sizes.${branch}, '$[3]') picked
-    CROSS JOIN relation_assertions a ON a.rowid = json_extract(picked.value, '$[0]')
-    CROSS JOIN relation_assertion_evidence e ON e.rowid = json_extract(picked.value, '$[1]')
-    LEFT JOIN relation_assertion_resolution_current r ON r.rowid = json_extract(picked.value, '$[2]')
-    ${event}
+    ${joinLocatedRelations("json_extract(picked.value, '$[0]')", "json_extract(picked.value, '$[1]')",
+      "json_extract(picked.value, '$[2]')", asOf === undefined ? undefined : "json_extract(picked.value, '$[3]')")}
     ORDER BY picked.key LIMIT @limitPerPair
   ) AS s)`;
+}
+
+function joinLocatedRelations(assertion: string, evidence: string, resolution: string, event?: string): string {
+  return `CROSS JOIN relation_assertions a ON a.rowid = ${assertion}
+    CROSS JOIN relation_assertion_evidence e ON e.rowid = ${evidence}
+    LEFT JOIN relation_assertion_resolution_current r ON r.rowid = ${resolution}
+    ${event === undefined ? "" : `LEFT JOIN event_log resolution_event ON resolution_event.rowid = ${event}`}`;
 }
 
 function buildBatchRelationSql(asOf: string | undefined): string {

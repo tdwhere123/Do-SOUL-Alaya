@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceKind, WorkspaceState } from "@do-soul/alaya-protocol";
 import { initDatabase, type StorageDatabase } from "../../../../../sqlite/db.js";
 import { SqliteRelationRecallReader } from "../../../../../repos/path/reads/relation-assertion/bounded-reader.js";
@@ -289,32 +289,78 @@ describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
     expect(singleLower.observations).toHaveLength(1);
   });
 
+  it("refuses an oversized bridged receipt and applies the row limit before measuring it", () => {
+    const db = openDatabase();
+    insertBridgedSubject(db);
+    const kind = "next_round_in_session";
+    insertDirectAssertion(db, { assertionId: "a-small", sourceId: "mem-mix", targetId: "small", kind });
+    insertDirectAssertion(db, {
+      assertionId: "z-large", sourceId: "mem-mix", targetId: "large", kind,
+      receipt: { padding: "x".repeat(2_200_000) }
+    });
+    const reader = new SqliteRelationRecallReader(db);
+    reader.prepareIndex();
+    const reads: { nativeVisits: number; nativeBytes: number; rowsRead: number }[] = [];
+    const batch = (limit: number) => reader.readBatchBySubjects(WS, ["rec-mix"], [kind], limit, T1, {
+      maxBytes: 16_384, onRead: stats => reads.push(stats)
+    });
+    expect(batch(1).get("rec-mix")?.get(kind)?.observations.map(row => row.assertionId)).toEqual(["a-small"]);
+    reads.length = 0;
+    expect(() => batch(2)).toThrow(expect.objectContaining({ code: "RESOURCE_LIMIT" }));
+    expect(reads).toEqual([{ nativeVisits: 2, nativeBytes: expect.any(Number), rowsRead: 2 }]);
+    expect(reads[0]!.nativeBytes).toBeGreaterThan(2_200_000);
+  });
+
+  it("compiles guarded bridge grouping and limiting with only row locators", () => {
+    const db = openDatabase();
+    insertBridgedSubject(db);
+    const kind = "next_round_in_session";
+    insertDirectAssertion(db, { assertionId: "a-bridge", sourceId: "mem-mix", targetId: "target", kind });
+    const reader = new SqliteRelationRecallReader(db);
+    reader.prepareIndex();
+    const prepare = vi.spyOn(db.connection, "prepare");
+    try {
+      const batch = reader.readBatchBySubjects(WS, ["rec-mix"], [kind], 8, T1, { maxBytes: 16_384 });
+      expect(batch.get("rec-mix")?.get(kind)?.observations.map(row => row.assertionId)).toEqual(["a-bridge"]);
+      const sql = prepare.mock.calls.find(([statement]) => statement.includes("pair_sizes AS MATERIALIZED"))?.[0] ?? "";
+      const [preflight = "", payload = ""] = sql.split("\nUNION ALL\n");
+      const selectors = [...preflight.matchAll(
+        /SELECT (a\.rowid[^()]*?)\s+FROM (relation_assertions a|source_statement_artifacts ssa)[\s\S]*?LIMIT @limitPerPair\) picked/g
+      )];
+      expect(selectors.map(match => match[2])).toEqual(["relation_assertions a", "source_statement_artifacts ssa"]);
+      for (const [selector, projection] of selectors) {
+        expect(projection?.replace(/\s+/g, " ")).toBe(
+          "a.rowid AS assertion_rowid, e.rowid AS evidence_rowid, r.rowid AS resolution_rowid, resolution_event.rowid AS resolution_event_rowid"
+        );
+        expect(selector).not.toContain("formation_receipt_json");
+      }
+      expect(selectors[1]?.[0]).toContain("GROUP BY a.assertion_id, e.evidence_id");
+      expect(preflight.match(/formation_receipt_json/g)).toHaveLength(2);
+      expect(preflight.match(/octet_length\(a\.formation_receipt_json\)/g)).toHaveLength(2);
+      expect(payload).toContain("json_extract(a.formation_receipt_json, '$.parameters.result_object_id')");
+      expect(payload).toContain("WHERE budget.max_json_bytes <= @maxBytes");
+
+      const tablePage = db.connection.prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'relation_assertions'").pluck().get();
+      const receiptColumn = db.connection.prepare(
+        "SELECT cid FROM pragma_table_info('relation_assertions') WHERE name = 'formation_receipt_json'"
+      ).pluck().get();
+      const opcodes = db.connection.prepare(`EXPLAIN ${preflight}`).all({
+        workspaceId: WS, subjects: JSON.stringify([{ raw: "rec-mix", lower: "rec-mix" }]),
+        predicates: JSON.stringify([kind]), limitPerPair: 8, asOf: T1
+      }) as { opcode: string; p1: number; p2: number; p5: number }[];
+      const tableCursors = new Set(opcodes.filter(op => op.opcode === "OpenRead" && op.p2 === tablePage).map(op => op.p1));
+      const receiptLoads = opcodes.filter(op => op.opcode === "Column" && tableCursors.has(op.p1) && op.p2 === receiptColumn);
+      // OPFLAG_BYTELENARG lets SQLite use the record header without loading the payload.
+      expect(receiptLoads.length).toBeGreaterThanOrEqual(2);
+      expect(receiptLoads.every(op => (op.p5 & 0xc0) === 0xc0)).toBe(true);
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
   it("accounts pre-merge direct and bridged nativeVisits and nativeBytes when merge discards overflow rows", () => {
     const db = openDatabase();
-    db.connection.prepare(`
-      INSERT INTO source_records (record_id, workspace_id, source_id, source_version, content_digest, evidence_object_id, recorded_at, event_time, scope_class, operator_id, source_body, retained_content_bytes)
-      VALUES ('rec-mix', ?, 'src-mix', 'v1', ?, NULL, ?, ?, 'project', 'op-test', 'mix body', 8)
-    `).run(WS, `sha256:${"a".repeat(64)}`, T1, T1);
-    db.connection.prepare(`
-      INSERT INTO evidence_capsules (object_id, lifecycle_state, created_at, updated_at, created_by, evidence_kind, semantic_anchor, event_anchor, gist, run_id, workspace_id)
-      VALUES ('art-mix', 'active', ?, ?, 'test', 'explicit', 'statement', '{}', 'gmix', 'run-test', ?)
-    `).run(T1, T1, WS);
-    db.connection.prepare(`
-      INSERT INTO memory_entries (object_id, lifecycle_state, created_at, updated_at, created_by, dimension, source_kind, formation_kind, scope_class, content, evidence_refs, run_id, workspace_id)
-      VALUES ('mem-mix', 'active', ?, ?, 'test', 'observation', 'compiler', 'extracted', 'project', 'mmix', '["art-mix"]', 'run-test', ?)
-    `).run(T1, T1, WS);
-    db.connection.prepare(`
-      INSERT INTO source_statement_artifacts (workspace_id, artifact_id, record_id, source_id, target_json, key_text)
-      VALUES (?, 'art-mix', 'rec-mix', 'src-mix', '{}', 'kmix')
-    `).run(WS);
-    db.connection.prepare(`
-      INSERT INTO source_statement_dependencies (workspace_id, artifact_id, record_id, source_id)
-      VALUES (?, 'art-mix', 'rec-mix', 'src-mix')
-    `).run(WS);
-    db.connection.prepare(`
-      INSERT INTO source_statement_memory_bindings (workspace_id, memory_id, artifact_id)
-      VALUES (?, 'mem-mix', 'art-mix')
-    `).run(WS);
+    insertBridgedSubject(db);
     for (let i = 0; i < 4; i += 1) {
       insertDirectAssertion(db, {
         assertionId: `a-direct-${i}`,
@@ -345,3 +391,30 @@ describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
     expect(batched.nativeBytes).toBeGreaterThan(batched.bytesRead);
   });
 });
+
+function insertBridgedSubject(db: StorageDatabase): void {
+  db.connection.prepare(`
+    INSERT INTO source_records (record_id, workspace_id, source_id, source_version, content_digest, evidence_object_id, recorded_at, event_time, scope_class, operator_id, source_body, retained_content_bytes)
+    VALUES ('rec-mix', ?, 'src-mix', 'v1', ?, NULL, ?, ?, 'project', 'op-test', 'mix body', 8)
+  `).run(WS, `sha256:${"a".repeat(64)}`, T1, T1);
+  db.connection.prepare(`
+    INSERT INTO evidence_capsules (object_id, lifecycle_state, created_at, updated_at, created_by, evidence_kind, semantic_anchor, event_anchor, gist, run_id, workspace_id)
+    VALUES ('art-mix', 'active', ?, ?, 'test', 'explicit', 'statement', '{}', 'gmix', 'run-test', ?)
+  `).run(T1, T1, WS);
+  db.connection.prepare(`
+    INSERT INTO memory_entries (object_id, lifecycle_state, created_at, updated_at, created_by, dimension, source_kind, formation_kind, scope_class, content, evidence_refs, run_id, workspace_id)
+    VALUES ('mem-mix', 'active', ?, ?, 'test', 'observation', 'compiler', 'extracted', 'project', 'mmix', '["art-mix"]', 'run-test', ?)
+  `).run(T1, T1, WS);
+  db.connection.prepare(`
+    INSERT INTO source_statement_artifacts (workspace_id, artifact_id, record_id, source_id, target_json, key_text)
+    VALUES (?, 'art-mix', 'rec-mix', 'src-mix', '{}', 'kmix')
+  `).run(WS);
+  db.connection.prepare(`
+    INSERT INTO source_statement_dependencies (workspace_id, artifact_id, record_id, source_id)
+    VALUES (?, 'art-mix', 'rec-mix', 'src-mix')
+  `).run(WS);
+  db.connection.prepare(`
+    INSERT INTO source_statement_memory_bindings (workspace_id, memory_id, artifact_id)
+    VALUES (?, 'mem-mix', 'art-mix')
+  `).run(WS);
+}

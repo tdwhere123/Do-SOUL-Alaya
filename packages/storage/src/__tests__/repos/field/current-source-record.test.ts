@@ -155,6 +155,37 @@ describe("indexed current source records", () => {
       .run("invalid", record.record_id)).toThrow(/invalid UTC instant/u);
     expect(records.findCurrent("workspace-1", "src-1")).toEqual(record);
   });
+
+  it("reuses a retained source repository after reopening its read-only connection", () => {
+    const directory = mkdtempSync(join(tmpdir(), "alaya-source-reopen-"));
+    directories.push(directory);
+    const filename = join(directory, "source.sqlite");
+    const writer = initDatabase({ filename });
+    databases.push(writer);
+    seedWorkspaces(writer);
+    const record = new SqliteFieldSourceRecordRepo(writer, fieldSha256)
+      .insert(hashedRecord("workspace-1", "reopened source"));
+    writer.close({ optimize: false });
+
+    const database = openReadOnlyDatabase(filename);
+    databases.push(database);
+    const records = new SqliteFieldSourceRecordRepo(database, fieldSha256);
+    const read = () => records.findByIdBounded("workspace-1", record.record_id, 8, 0);
+    const first = read();
+    expect(first).toMatchObject({ record: { record_id: record.record_id, source_body: "reopened" }, prefixBytes: 8 });
+    database.close({ optimize: false });
+    database.reopenIfClosed();
+    expect(database.connection.readonly).toBe(true);
+    const prepare = vi.spyOn(database.connection, "prepare");
+    expect(read()).toEqual(first);
+    expect(read()).toEqual(first);
+    expect(prepare.mock.calls.filter(([sql]) => sql.includes("WITH measured AS MATERIALIZED"))).toHaveLength(1);
+    expect(records.findById("workspace-1", record.record_id)).toEqual(record);
+    expect(records.listByWorkspace("workspace-1")).toEqual([record]);
+    expect(records.listPage("workspace-1", { limit: 1 }).rows).toEqual([record]);
+    expect(records.listPageBounded("workspace-1", { limit: 1 }, 8).rows).toEqual([first]);
+    expect(records.listEvidenceBindings("workspace-1")).toEqual([]);
+  });
 });
 
 it("reuses a bounded current-source query without caching its rows", () => {

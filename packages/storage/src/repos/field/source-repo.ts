@@ -104,13 +104,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
   private readonly nextCurrentBoundedStatement;
   private readonly currentBoundedStatement;
   private readonly insertStatement;
-  private readonly selectStatement;
-  private readonly listStatement;
-  private readonly pageStatement;
-  private readonly boundedPageStatement;
-  private readonly boundedSelectStatement;
   private readonly insertEvidenceBindingStatement;
-  private readonly listEvidenceBindingsStatement;
 
   public readDeliveryBoundaries(workspaceId: string, recordId: string, window: Readonly<{ start: number; end: number }>,
     workLimit: number, byteLimit: number, firstUnit = false) {
@@ -144,39 +138,12 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${this.representationColumn ? "?," : ""} ${this.hostStructureColumn ? "?," : ""} ?, ?)
       ON CONFLICT(workspace_id, record_id) DO NOTHING
     `));
-    this.selectStatement = cachedReadStatement(database,
-      `${this.recordReadSql.full} WHERE workspace_id = ? AND record_id = ? LIMIT 1`
-    );
-    this.listStatement = cachedReadStatement(database,
-      `${this.recordReadSql.full} WHERE workspace_id = ? ORDER BY record_id`
-    );
-    this.pageStatement = cachedReadStatement(database, `
-      ${this.recordReadSql.full}
-      WHERE workspace_id = ?
-        AND (recorded_at, record_id) > (?, ?)
-      ORDER BY recorded_at ASC, record_id ASC
-      LIMIT ?
-    `);
-    this.boundedPageStatement = cachedReadStatement(database, `
-      ${this.recordReadSql.bounded}
-      WHERE workspace_id = ?
-        AND (recorded_at, record_id) > (?, ?)
-      ORDER BY recorded_at ASC, record_id ASC
-      LIMIT ?
-    `);
-    this.boundedSelectStatement = cachedReadStatement(database, this.recordReadSql.boundedById);
     this.insertEvidenceBindingStatement = new RefreshableStatementHolder(database, activeDatabase => activeDatabase.connection.prepare(`
       INSERT INTO source_record_evidence_refs (
         workspace_id, record_id, evidence_object_id
       ) VALUES (?, ?, ?)
       ON CONFLICT(workspace_id, record_id, evidence_object_id) DO NOTHING
     `));
-    this.listEvidenceBindingsStatement = cachedReadStatement(database, `
-      SELECT workspace_id, record_id, evidence_object_id
-      FROM source_record_evidence_refs
-      WHERE workspace_id = ?
-      ORDER BY record_id, evidence_object_id
-    `);
   }
 
   public insert(row: FieldSourceRecordRow): FieldSourceRecordRow {
@@ -281,14 +248,17 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
 
   public findById(workspaceId: string, recordId: string): FieldSourceRecordRow | null {
     return this.availableRecord(parseOptionalRow(
-      this.selectStatement.get(workspaceId, recordId),
+      cachedReadStatement(this.database, `${this.recordReadSql.full} WHERE workspace_id = ? AND record_id = ? LIMIT 1`)
+        .get(workspaceId, recordId),
       fieldSourceRecordParser,
       "source record"
     ));
   }
 
   public listByWorkspace(workspaceId: string): readonly FieldSourceRecordRow[] {
-    return parseRows(this.listStatement.all(workspaceId), fieldSourceRecordParser, "source record").map(row => this.availableRecord(row)!);
+    const raw = cachedReadStatement(this.database, `${this.recordReadSql.full} WHERE workspace_id = ? ORDER BY record_id`)
+      .all(workspaceId);
+    return parseRows(raw, fieldSourceRecordParser, "source record").map(row => this.availableRecord(row)!);
   }
 
   public findCurrent(workspaceId: string, sourceId: string): FieldSourceRecordRow | null {
@@ -328,7 +298,12 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     }
     const afterRecordedAt = options.afterRecordedAt ?? "";
     const afterRecordId = options.afterRecordId ?? "";
-    const rows = parseRows(this.pageStatement.all(workspaceId, afterRecordedAt, afterRecordId, limit),
+    const raw = cachedReadStatement(this.database, `
+      ${this.recordReadSql.full}
+      WHERE workspace_id = ? AND (recorded_at, record_id) > (?, ?)
+      ORDER BY recorded_at ASC, record_id ASC LIMIT ?
+    `).all(workspaceId, afterRecordedAt, afterRecordId, limit);
+    const rows = parseRows(raw,
       fieldSourceRecordParser,
       "source record"
     ).map(row => this.availableRecord(row)!);
@@ -358,12 +333,11 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     }
     const afterRecordedAt = options.afterRecordedAt ?? "";
     const afterRecordId = options.afterRecordId ?? "";
-    const raw = this.boundedPageStatement.all(
-      workspaceId,
-      afterRecordedAt,
-      afterRecordId,
-      limit
-    );
+    const raw = cachedReadStatement(this.database, `
+      ${this.recordReadSql.bounded}
+      WHERE workspace_id = ? AND (recorded_at, record_id) > (?, ?)
+      ORDER BY recorded_at ASC, record_id ASC LIMIT ?
+    `).all(workspaceId, afterRecordedAt, afterRecordId, limit);
     const rows: BoundedSourceRecordRead[] = [];
     let work = 0, bytes = 0;
     for (const row of raw) {
@@ -394,7 +368,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     if (!Number.isSafeInteger(offset) || offset < 0) {
       throw new Error("invalid source-root byte offset");
     }
-    const raw = this.boundedSelectStatement.get(workspaceId, recordId);
+    const raw = cachedReadStatement(this.database, this.recordReadSql.boundedById).get(workspaceId, recordId);
     if (raw === undefined || raw === null) return null;
     return this.readBoundedBody(raw, byteLimit, offset, allowance);
   }
@@ -452,7 +426,12 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
 
   public listEvidenceBindings(workspaceId: string): readonly FieldSourceEvidenceBindingRow[] {
     return parseRows(
-      this.listEvidenceBindingsStatement.all(workspaceId),
+      cachedReadStatement(this.database, `
+        SELECT workspace_id, record_id, evidence_object_id
+        FROM source_record_evidence_refs
+        WHERE workspace_id = ?
+        ORDER BY record_id, evidence_object_id
+      `).all(workspaceId),
       fieldSourceEvidenceBindingParser,
       "source evidence binding"
     );
