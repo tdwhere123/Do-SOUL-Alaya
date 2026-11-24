@@ -342,6 +342,7 @@ export const SoulRecallPayloadContinuationSchema = z.union([
 ]);
 export type SoulRecallPayloadContinuation = z.infer<typeof SoulRecallPayloadContinuationSchema>;
 
+const DEFAULT_MEMORY_SEARCH_MAX_RESULTS = 10;
 const PASSAGE_MEMORY_SEARCH_DEFAULT_MAX_RESULTS = 24;
 
 const SoulMemorySearchRequestShape = z
@@ -351,7 +352,12 @@ const SoulMemorySearchRequestShape = z
     dimension: MemoryDimensionSchema.nullable().default(null),
     domain_tags: z.array(BoundedLabelSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().nullable().default(null),
     // Page budget for the information index, not a ranking tau.
-    max_results: NonNegativeIntSchema.max(1000).default(10),
+    // Conditional default (10, or 24 in passage view) is resolved at parse time so
+    // the published JSON Schema does not advertise an unconditional default of 10.
+    max_results: NonNegativeIntSchema.max(1000)
+      .describe('Maximum number of results to return (defaults to 10, or 24 when response_view is "passage").')
+      .optional()
+      .transform((value) => value ?? DEFAULT_MEMORY_SEARCH_MAX_RESULTS),
     response_view: z.enum(["full", "compact", "passage"]).optional(),
     // Compiler hints for the ordinary-language query; not global associated-item predicates.
     since: IsoDatetimeStringSchema.nullable().optional(),
@@ -412,8 +418,14 @@ const SoulMemorySearchRequestShape = z
 type SoulMemorySearchInput = z.input<typeof SoulMemorySearchRequestShape>;
 export const SoulMemorySearchRequestSchema = z.preprocess<unknown, typeof SoulMemorySearchRequestShape, SoulMemorySearchInput>((input: unknown, context) => {
   if (!isPlainRecord(input)) return input;
-  const raw = input.response_view === "passage" && input.max_results === undefined
-    ? { ...input, max_results: PASSAGE_MEMORY_SEARCH_DEFAULT_MAX_RESULTS }
+  const raw = input.max_results === undefined
+    ? {
+        ...input,
+        max_results:
+          input.response_view === "passage"
+            ? PASSAGE_MEMORY_SEARCH_DEFAULT_MAX_RESULTS
+            : DEFAULT_MEMORY_SEARCH_MAX_RESULTS
+      }
     : input;
   if (raw.interpretation_proposal !== undefined) {
     if (raw.query_coordinates !== undefined) {

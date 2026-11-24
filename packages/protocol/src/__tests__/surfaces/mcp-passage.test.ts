@@ -13,7 +13,8 @@ import {
   quotePassageText,
   renderPassageOpenPointerText,
   renderPassageRecallText,
-  renderPassageToolOutputText
+  renderPassageToolOutputText,
+  soulToolJsonSchemas
 } from "../../surfaces/mcp-types.js";
 import { encodePageSourceDisclosure } from "../../recall/source-disclosure.js";
 
@@ -33,6 +34,21 @@ it.each([
   for (const max_results of [0, 5, 10, 16, 24]) {
     expect(SoulMemorySearchRequestSchema.parse({ ...request, max_results }).max_results).toBe(max_results);
   }
+});
+
+it("publishes soul.recall max_results without an unconditional default of 10", () => {
+  const recallSchema = soulToolJsonSchemas["soul.recall"] as {
+    readonly required?: readonly string[];
+    readonly properties?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  };
+  const maxResults = recallSchema.properties?.["max_results"];
+  expect(maxResults).toBeDefined();
+  expect(maxResults).not.toHaveProperty("default");
+  expect(maxResults?.["type"]).toBe("integer");
+  expect(maxResults?.["minimum"]).toBe(0);
+  expect(maxResults?.["maximum"]).toBe(1000);
+  expect(String(maxResults?.["description"] ?? "")).toContain("24");
+  expect(recallSchema.required ?? []).not.toContain("max_results");
 });
 
 const DISCLOSURE_A = [
