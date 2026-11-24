@@ -215,4 +215,69 @@ describe("bounded source resource consumer contract", () => {
       if (page.row === null) expect(page.unavailable).toBe(true);
     }
   );
+
+  it("stops seed observation immediately when a native source read is resource-limited without advancing the cursor", () => {
+    const { records, reader } = fixture();
+    const targets = [0, 1, 2].map((index) => {
+      const record = records.insert(hashedRecord("workspace-1", `NEEDLE ${"x".repeat(3_500)}`, `limited-${index}`));
+      return sourceRecallTarget({
+        workspace_id: "workspace-1",
+        root_kind: "source_record",
+        root_id: record.record_id,
+        source_version: record.source_version,
+        content_digest: record.content_digest,
+        evidence_object_id: null
+      });
+    });
+    let hydrateCalls = 0;
+    const interpretation: QueryInterpretation = {
+      ...query(),
+      view: { ...query().view, enumeration_policy: "native_query" }
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      // Leave enough memory for 1 source read (~4 KiB chunk + metadata) plus a positive
+      // remainder below RETAINED_SOURCE_READ_RESERVATION (12 KiB) so the second root is resource-limited.
+      budget: { ...defaultBudget(), memory_bytes: 28_000, min_envelope: 4_096 },
+      readers: {
+        sourceRootMetadataByteLimit: 8192,
+        sourceRootChunkByteLimit: 4096,
+        nominateSources: () => ({
+          result: {
+            schema_version: 1,
+            workspace_id: "workspace-1",
+            query_digest: SNAPSHOT_ID,
+            navigation_digest: SNAPSHOT_ID,
+            completion: "complete",
+            nominations: [],
+            accounting: {
+              attempted: targets.length, admitted: targets.length, duplicate: 0, rejected: 0,
+              scope_denied: 0, native_unknown: 0, resource_refused: 0, stale: 0, nomination_limit: 0
+            },
+            lexical: { state: null, inspected_rows: 0 },
+            vector: { state: null, inspected_windows: 0 },
+            resources: { work: 1, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" },
+            resource_refusals: [],
+            limitations: []
+          },
+          witness: [],
+          admitted_roots: targets,
+          retained_bytes: 0,
+          charged_by_caller: true
+        }),
+        sourceRoot: ({ rootId, revision, digest, byteLimit = 65536, offset = 0, nativeByteLimit, workLimit }) => {
+          hydrateCalls += 1;
+          const target = targets.find((item) => item.root_id === rootId)!;
+          const page = reader.hydrate("workspace-1", { ...target, source_version: revision!, content_digest: digest! },
+            byteLimit, offset, nativeByteLimit, workLimit);
+          return { ...page, row: page.row === null ? null : toSourceRootObserverRow(page.row) };
+        }
+      }
+    });
+    expect(state.last_observer_status).toBe("interrupted");
+    expect(hydrateCalls).toBeLessThanOrEqual(targets.length);
+  });
 });
