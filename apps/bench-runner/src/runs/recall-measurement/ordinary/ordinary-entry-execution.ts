@@ -1,8 +1,8 @@
 import { join } from "node:path";
 import { z } from "zod";
 import {
-  AlayaError, canonicalJson, renderPassageRecallText, SoulMemorySearchRequestSchema, SoulMemorySearchResponseSchema,
-  SoulMemorySearchResponseWireSchema, SoulRecallPassageResponseSchema,
+  AlayaError, canonicalJson, SoulMemorySearchRequestSchema, SoulMemorySearchResponseSchema,
+  SoulMemorySearchResponseWireSchema,
   type SoulMemorySearchResponse, type SoulRecallPassageResponse
 } from "@do-soul/alaya-protocol";
 import { currentBenchScope, refuseBenchWorkAfterCancel, trackBenchOperation } from "../../../harness/daemon-task.js";
@@ -18,6 +18,8 @@ import {
   chainIdentity, type SemanticChainConfig
 } from "../contract.js";
 import { semanticChainCacheInputPaths } from "../inputs.js";
+import { projectModelFacingToolResult } from "../text-mcp-consumer/single-copy-projection.js";
+import { passageTag } from "../text-mcp-consumer/passage-projection.js";
 import { OrdinaryRecallEnvelopeSchema, OrdinaryRecallRequestRecordSchema, type OrdinaryRecallEnvelope } from "./ordinary-recall-contract.js";
 import type { CapturedOrdinaryRecallCall } from "./ordinary-recall.js";
 import { verifyExposure } from "./ordinary-recall-delivery.js";
@@ -281,31 +283,21 @@ function admitCapturedPublicMembership(input: Readonly<{
     responseState: "invalid_response" as const, observation: "unobserved" as const, occupiedSlots: 0, sourceIntervals: [] as SourceInterval[]
   };
   const envelope = OrdinaryRecallEnvelopeSchema.safeParse(input.frame.response);
+  const negotiatedPassage = input.request.response_view === "passage";
+  if (!negotiatedPassage && passageTag(input.frame.response)) {
+    throw new AlayaError("CONFLICT", "unnegotiated ordinary passage response");
+  }
+  if (!envelope.success && negotiatedPassage) {
+    throw new AlayaError("CONFLICT", "malformed ordinary passage envelope");
+  }
   if (!envelope.success) return membershipPage({ ...failed, envelope: null });
-  if (envelope.data.isError === true) {
+  if (envelope.data.isError === true && !passageTag(input.frame.response)) {
     return membershipPage({ ...failed, envelope: envelope.data, responseState: "public_error" });
   }
-  let generic: unknown;
-  try {
-    generic = readBenchMcpToolOutput("soul.recall", input.frame.response);
-  } catch (error) {
-    if (error instanceof AlayaError && (error.code === "CANCELLED" || error.code === "CONFLICT")) throw error;
-    return membershipPage({ ...failed, envelope: envelope.data });
-  }
-  if (input.request.response_view === "passage") {
-    const passage = SoulRecallPassageResponseSchema.safeParse(generic);
-    if (!passage.success) return membershipPage({ ...failed, envelope: envelope.data });
-    if (JSON.stringify(passage.data) !== JSON.stringify(generic)) {
-      throw new AlayaError("CONFLICT", "public passage output cannot be normalized during ordinary entry admission");
-    }
-    const contentBlocks = envelope.data.content;
-    const expectedText = renderPassageRecallText(passage.data);
-    if (
-      contentBlocks.length !== 1 ||
-      contentBlocks[0]?.type !== "text" ||
-      contentBlocks[0].text !== expectedText
-    ) {
-      throw new AlayaError("CONFLICT", "public passage text differs from structuredContent during ordinary entry admission");
+  if (negotiatedPassage) {
+    const passage = projectModelFacingToolResult(input.frame.response);
+    if (passage.kind !== "passage_text" || passage.output.passage_kind !== "page") {
+      throw new AlayaError("CONFLICT", "invalid negotiated ordinary passage response");
     }
     return membershipPage({
       ordinal: input.ordinal,
@@ -313,13 +305,20 @@ function admitCapturedPublicMembership(input: Readonly<{
       frame: input.frame,
       envelope: envelope.data,
       output: null,
-      passageOutput: freezeOrdinaryArtifact(SoulRecallPassageResponseSchema, passage.data),
+      passageOutput: passage.output,
       firstExposure: null,
       responseState: "success",
       observation: "observed",
-      occupiedSlots: passage.data.items.length,
+      occupiedSlots: passage.output.items.length,
       sourceIntervals: []
     });
+  }
+  let generic: unknown;
+  try {
+    generic = readBenchMcpToolOutput("soul.recall", input.frame.response);
+  } catch (error) {
+    if (error instanceof AlayaError && (error.code === "CANCELLED" || error.code === "CONFLICT")) throw error;
+    return membershipPage({ ...failed, envelope: envelope.data });
   }
   const wire = SoulMemorySearchResponseWireSchema.safeParse(generic);
   if (!wire.success) return membershipPage({ ...failed, envelope: envelope.data });

@@ -1,6 +1,7 @@
 import { types } from "node:util";
 import { canonicalJson } from "@do-soul/alaya-protocol";
 import { hasFastExoticInternalSlots } from "./exotic-object-guard.js";
+import { passageTag, validatePassageProjection, type PassageProjection } from "./passage-projection.js";
 
 type EnvelopeEntry = { key: string; value: unknown };
 
@@ -70,6 +71,18 @@ export function projectSingleCopyToolResult(envelope: unknown): unknown {
     defineOwnDataProperty(projected, entry.key, cloneStrictJson(entry.value));
   }
   return projected;
+}
+
+export function projectModelFacingToolResult(envelope: unknown): PassageProjection | { kind: "json"; value: unknown } {
+  if (!passageTag(envelope)) return { kind: "json", value: projectSingleCopyToolResult(envelope) };
+  if (Object.getPrototypeOf(Array.prototype) !== Object.prototype || !isPlainNonProxyObject(envelope)) {
+    return { kind: "invalid_passage" };
+  }
+  const shape = extractSingleCopyEnvelopeShape(envelope);
+  if (shape === null || shape.entries.some(({ key, value }) =>
+    key !== "content" && key !== "structuredContent" && !(key === "isError" && value === false)
+  ) || !isStrictJsonData(envelope)) return { kind: "invalid_passage" };
+  return validatePassageProjection(shape.text, shape.structuredValue);
 }
 
 function matchesStructuredContentText(text: string, clonedStructured: unknown): boolean {

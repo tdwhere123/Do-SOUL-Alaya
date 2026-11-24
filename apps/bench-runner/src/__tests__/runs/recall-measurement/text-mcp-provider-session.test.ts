@@ -291,6 +291,34 @@ it.each([false, true])("discloses the exhausted tool grant on the provider wire 
   expect(persistedCall?.envelope).toEqual(call.envelope);
 }, 180000);
 
+it("binds strict passage actions to their grant and reuses the settled schema on recovery", async () => {
+  const prompt = { action_protocol: "strict_json_schema", caller_capability_profile: "plain_query",
+    recall_dispatch_defaults: { result_kind_view: "source_only", response_view: "passage", pin_response_view: true } } as const;
+  const fixture = issue("strict-actions", { prompt });
+  const consumer = { ...consumerOf(fixture), ...prompt };
+  await expect(consumeTextMcpProviderSession({
+    grantPin: fixture.pin, mode: "execute", consumer: { ...consumer, action_protocol: "json_object" }
+  }, dependencies(fixture.selected))).rejects.toThrow(/action protocol mismatch/u);
+  expect(received).toHaveLength(0);
+  answers.push(JSON.stringify({
+    action: "read", tool: "soul.recall", open_pointer_arguments: null, answer_text: null,
+    recall_arguments: { query: query().original_query, max_results: null, since: null, until: null, response_view: null, continuation: null }
+  }), JSON.stringify({ action: "answer", tool: null, recall_arguments: null, open_pointer_arguments: null, answer_text: "Aster." }));
+  const result = await consumeTextMcpProviderSession({
+    grantPin: fixture.pin, mode: "execute", consumer
+  }, dependencies(fixture.selected));
+  expect(result).toMatchObject({ failure: null, action_protocol: "strict_json_schema", mcp_dispatches: 1 });
+  expect(result.turns.map(turn => turn.status)).toEqual(["admitted", "admitted"]);
+  expect(JSON.parse(received[0]!.body).response_format).toMatchObject({ type: "json_schema",
+    json_schema: { strict: true, schema: { type: "object", additionalProperties: false } } });
+  expect(JSON.parse(received[1]!.body).messages[1].content).toContain("mcp_envelope:\n[PASSAGE PAGE v1");
+  expect(readSessionTranscript(fixture.grant.execution_root)).toMatchObject(prompt);
+  const recovered = await consumeTextMcpProviderSession({ grantPin: fixture.pin, mode: "recover" }, dependencies(fixture.selected));
+  expect(recovered).toMatchObject({ failure: null, action_protocol: "strict_json_schema", mcp_dispatches: 0 });
+  expect(recovered.turns.map(turn => turn.status)).toEqual(["admitted", "admitted"]);
+  expect(received).toHaveLength(2);
+});
+
 it("unknown usage and caller cancellation prevent the second turn", async () => {
   const unknown = issue("unknown-usage");
   answers.push(JSON.stringify({ action: "read", tool: "soul.recall", arguments: recallArgs }));

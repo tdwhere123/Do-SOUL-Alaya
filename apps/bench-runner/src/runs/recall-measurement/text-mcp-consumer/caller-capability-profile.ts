@@ -1,6 +1,7 @@
-import { canonicalJson } from "@do-soul/alaya-protocol";
+import { canonicalJson, soulToolJsonSchemas } from "@do-soul/alaya-protocol";
 import {
   isAllowedTextMcpReadTool,
+  type TextMcpActionProtocol, type TextMcpAllowedReadTool,
   type TextMcpCallerCapabilityProfile,
   type TextMcpLiveSurface,
   type TextMcpRecallDispatchDefaults,
@@ -18,7 +19,8 @@ const CALLABLE_OPEN_POINTER_FIELDS = [
   "adjacent_turns",
   "byte_budget",
   "source_target",
-  "object_id"
+  "object_id",
+  "response_view"
 ] as const;
 
 const NON_CALLABLE_INSTRUCTION_PATTERNS = [
@@ -37,10 +39,11 @@ const NON_CALLABLE_INSTRUCTION_PATTERNS = [
 const FILTER_OR_COORDINATE_INSTRUCTION_RE = /\b(?:dimension|domain_tags)\b/u;
 const PLAIN_QUERY_COORDINATE_INSTRUCTION_RE = /\b(?:query_coordinates|evidence_conditions|evidence_relation|question_time|interpretation_proposal)\b/u;
 
-export type TextMcpPromptOptions = Readonly<{
+export type TextMcpPromptOptions<Protocol extends TextMcpActionProtocol = TextMcpActionProtocol> = Readonly<{
   caller_capability_profile?: TextMcpCallerCapabilityProfile;
   tool_catalog_view?: TextMcpToolCatalogView;
   question_date?: string;
+  action_protocol?: Protocol;
   recall_dispatch_defaults?: TextMcpRecallDispatchDefaults;
 }>;
 
@@ -54,13 +57,16 @@ export type TextMcpRecallDispatchResolution =
   };
 
 /** Drop undefined prompt fields so omitted options stay byte-identical to legacy transcripts. */
-export function textMcpPromptOptions(value: TextMcpPromptOptions): TextMcpPromptOptions {
+export function textMcpPromptOptions<Protocol extends TextMcpActionProtocol>(
+  value: TextMcpPromptOptions<Protocol>
+): TextMcpPromptOptions<Protocol> {
   return {
     ...(value.caller_capability_profile === undefined
       ? {} : { caller_capability_profile: value.caller_capability_profile }),
     ...(value.tool_catalog_view === undefined
       ? {} : { tool_catalog_view: value.tool_catalog_view }),
     ...(value.question_date === undefined ? {} : { question_date: value.question_date }),
+    ...(value.action_protocol === undefined ? {} : { action_protocol: value.action_protocol }),
     ...(value.recall_dispatch_defaults === undefined
       ? {} : { recall_dispatch_defaults: value.recall_dispatch_defaults })
   };
@@ -69,7 +75,8 @@ export function textMcpPromptOptions(value: TextMcpPromptOptions): TextMcpPrompt
 export function projectLiveSurfaceForCaller(
   surface: TextMcpLiveSurface,
   profile: TextMcpCallerCapabilityProfile | undefined,
-  toolCatalogView?: TextMcpToolCatalogView
+  toolCatalogView?: TextMcpToolCatalogView,
+  passage = false
 ): TextMcpLiveSurface {
   const hasHostInterpretation = surface.tools.some(isHostInterpretationTool);
   const projectCallableReadOnly = toolCatalogView === "callable_read_only";
@@ -78,7 +85,7 @@ export function projectLiveSurfaceForCaller(
   if (projectCallableReadOnly) {
     projected.tools = projected.tools
       .filter(isCallableReadTool)
-      .map((tool) => projectCallableReadOnlyTool(tool, profile));
+      .map((tool) => projectCallableReadOnlyTool(tool, profile, passage));
     if (typeof projected.instructions === "string") {
       projected.instructions = projectCallableReadOnlyInstructions(projected.instructions, profile);
     }
@@ -125,7 +132,8 @@ function projectCallableReadOnlyInstructions(
 
 function projectCallableReadOnlyTool(
   tool: unknown,
-  profile: TextMcpCallerCapabilityProfile | undefined
+  profile: TextMcpCallerCapabilityProfile | undefined,
+  passage: boolean
 ): unknown {
   if (!isPlainObject(tool) || typeof tool.name !== "string") return tool;
   const next = structuredClone(tool);
@@ -136,16 +144,29 @@ function projectCallableReadOnlyTool(
     next.description = profile === "plain_query"
       ? 'Start with soul.recall {"query": "..."}. Parameters: query (string), max_results (int, default 10), since/until (ISO UTC), response_view ("compact"|"full"), continuation (from prior page for next page). Returns ranked results and optional member_index with delivery_id and R-labels.'
       : 'Start with soul.recall {"query": "..."}. Optional query_coordinates: {"question_time":{"intervals":[{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]},"evidence_conditions":[{"statement":"...","speaker":"user"|"assistant","anchors":["..."]}],"evidence_relation":"derived"}. Parameters: query, max_results (default 10), since/until (ISO UTC), response_view ("compact"|"full"), continuation (from prior page for next page).';
+    if (passage) next.description = String(next.description)
+      .replace('"compact"|"full"', '"passage"|"compact"|"full"')
+      .replace("Returns ranked results and optional member_index with delivery_id and R-labels.",
+        "Passage view returns source fragments, coverage and a directory with delivery_id and R-labels.");
     retainSchemaProperties(next, keepFields);
     return next;
   }
   if (tool.name === "soul.open_pointer") {
-    next.description =
+    next.description = passage
+      ? 'Read passage text with response_view: "passage". Open by delivery_id and label, source_target, or object_id. Use start_offset: open_at for a match or next_offset for unread bytes. Follow prev_label/next_label or request adjacent_turns: 1|2 when has_prev_turn/has_next_turn is true.'
+      :
       'Open a recalled passage or member_index entry via {"delivery_id": "...", "label": "R01"} (or "R17" from member_index), or source_target / object_id. When span.content_complete is false, pass start_offset: span.content_end. Use adjacent_turns: 1 | 2 for nearby turns. Read-only.';
     retainSchemaProperties(next, CALLABLE_OPEN_POINTER_FIELDS);
     return next;
   }
   return next;
+}
+
+export function callableToolParameters(tool: TextMcpAllowedReadTool, profile?: TextMcpCallerCapabilityProfile) {
+  const projected = { inputSchema: structuredClone(soulToolJsonSchemas[tool]) };
+  retainSchemaProperties(projected, tool === "soul.open_pointer" ? CALLABLE_OPEN_POINTER_FIELDS
+    : profile === "plain_query" ? CALLABLE_RECALL_BASE_FIELDS : CALLABLE_RECALL_COORDINATE_FIELDS);
+  return projected.inputSchema;
 }
 
 function retainSchemaProperties(
@@ -193,16 +214,21 @@ export function resolveTextMcpRecallDispatch(input: Readonly<{
 export function applyRecallDispatchDefaults(
   tool: string, rawArgs: Record<string, unknown>, defaults: TextMcpRecallDispatchDefaults | undefined
 ): Record<string, unknown> {
-  if (tool !== "soul.recall" || defaults === undefined) return structuredClone(rawArgs);
   const effective = structuredClone(rawArgs);
-  if (defaults.result_kind_view !== undefined && effective.result_kind_view === undefined) {
-    effective.result_kind_view = defaults.result_kind_view;
+  const recall = tool === "soul.recall";
+  if (!isAllowedTextMcpReadTool(tool) || defaults === undefined) return effective;
+  if (recall) {
+    if (defaults.result_kind_view !== undefined && effective.result_kind_view === undefined) {
+      effective.result_kind_view = defaults.result_kind_view;
+    }
+    if (defaults.source_observed_at !== undefined) {
+      effective.source_observed_at = effective.source_observed_at ?? defaults.source_observed_at;
+    }
   }
-  if (defaults.source_observed_at !== undefined) {
-    effective.source_observed_at = effective.source_observed_at ?? defaults.source_observed_at;
-  }
-  if (defaults.response_view !== undefined && effective.response_view === undefined) {
-    effective.response_view = defaults.response_view;
+  const { response_view: view, pin_response_view: pin } = defaults;
+  if (view !== undefined && (recall || view === "passage" || pin === true) &&
+      (pin === true || effective.response_view === undefined)) {
+    effective.response_view = !recall && view === "compact" ? "full" : view;
   }
   return effective;
 }

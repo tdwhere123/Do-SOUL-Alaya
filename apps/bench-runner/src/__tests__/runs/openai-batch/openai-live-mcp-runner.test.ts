@@ -16,6 +16,7 @@ import { TEXT_MCP_CONSUMER_PAID_READINESS } from "../../../runs/recall-measureme
 import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mcp-consumer/execute.js";
 import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import { createOpenAiBatchHttp } from "../../../runs/openai-batch/http.js";
+import { openAiBatchDigest } from "../../../runs/openai-batch/plan.js";
 import { executeOfficialJudgeBatch, parseJudgeInputJsonl, prepareOfficialJudgeBatchWorkset } from "../../../runs/openai-batch/codecs/official-judge.js";
 import {
   parseOpenAiLiveMcpItemsJsonl,
@@ -38,6 +39,14 @@ let workRoot = "";
 
 let chatCalls = 0;
 let inject429Once = false;
+type ChatBody = {
+  response_format?: { type: string; json_schema?: { strict: boolean; schema: object } };
+  messages: Array<{ role: string; content: string; tool_call_id?: string; tool_calls?: unknown }>;
+  tools?: { type: string; function: { name: string; parameters: object } }[];
+  parallel_tool_calls?: boolean;
+  tool_choice?: string;
+};
+let respondToChat: ((body: ChatBody) => { message: object; finish_reason: string }) | undefined;
 const files = new Map<string, string>();
 const batches = new Map<string, unknown>();
 
@@ -67,18 +76,20 @@ beforeAll(async () => {
         res.end(JSON.stringify({ error: { message: "rate limited" } }));
         return;
       }
-      const parsed = JSON.parse(bodyText) as { messages: Array<{ role: string; content: string }> };
+      const parsed = JSON.parse(bodyText) as ChatBody;
       const userPrompt = parsed.messages.find((m) => m.role === "user")?.content ?? "";
       const hasMcpCall = userPrompt.includes("mcp_response_state: received");
       const action = hasMcpCall
         ? { action: "answer", text: "Project Aster was mentioned." }
         : { action: "read", tool: "soul.recall", arguments: recallArgs };
+      const choice = respondToChat?.(parsed) ??
+        { message: { role: "assistant", content: JSON.stringify(action) }, finish_reason: "stop" };
       res.writeHead(200, { "content-type": "application/json", connection: "close" });
       res.end(
         JSON.stringify({
           id: `cmpl_${chatCalls}`,
           object: "chat.completion",
-          choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(action) }, finish_reason: "stop" }],
+          choices: [{ index: 0, ...choice }],
           usage: {
             prompt_tokens: 500,
             completion_tokens: 40,
@@ -156,6 +167,7 @@ afterAll(() => {
 afterEach(() => {
   chatCalls = 0;
   inject429Once = false;
+  respondToChat = undefined;
   files.clear();
   batches.clear();
   if (workRoot) {
@@ -531,4 +543,80 @@ describe("OpenAI Live MCP Runner for Track 2", () => {
       rmSync(legacyRoot, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it("runs passage with strict JSON and native tool calls over HTTP, isolating checkpoint arms", async () => {
+    workRoot = mkdtempSync(join(tmpdir(), "alaya-live-mcp-passage-"));
+    const bodies: ChatBody[] = [];
+    const query = base.queries[0]!.original_query;
+    const nativeCall = { id: "loopback_recall", type: "function",
+      function: { name: "soul_recall", arguments: JSON.stringify({ query, response_view: "full" }) } };
+    respondToChat = body => {
+      bodies.push(body);
+      const user = body.messages.find(message => message.role === "user")!.content;
+      if (body.response_format?.type === "json_schema") {
+        const action = user.includes("PASSAGE PAGE v1")
+          ? { action: "answer", tool: null, recall_arguments: null, open_pointer_arguments: null, answer_text: "Aster." }
+          : { action: "read", tool: "soul.recall", open_pointer_arguments: null, answer_text: null,
+            recall_arguments: { query, continuation: null, max_results: null, since: null, until: null, response_view: "full" } };
+        return { message: { role: "assistant", content: JSON.stringify(action) }, finish_reason: "stop" };
+      }
+      return body.messages.some(message => message.role === "tool")
+        ? { message: { role: "assistant", content: "Aster." }, finish_reason: "stop" }
+        : { message: { role: "assistant", content: null, tool_calls: [nativeCall] }, finish_reason: "tool_calls" };
+    };
+    const items = parseOpenAiLiveMcpItemsJsonl(["strict_json_schema", "native_tools"].map(action_protocol => JSON.stringify({
+      question_id: "shared-question", question_type: "PRIVATE_TYPE", category: 19, gold_answer: "PRIVATE_GOLD",
+      question: query, question_date: "2025-01-02", config: base.config, tool_catalog_view: "callable_read_only",
+      response_view: "passage", pin_response_view: true, action_protocol, arm_id: action_protocol,
+      ceilings: { max_model_turns: 2, max_tool_calls: 1, max_input_bytes: 100_000, max_output_bytes: 8_000, wall_ms: 30_000 }
+    })).join("\n"));
+    const spendCap: OpenAiLiveMcpSpendCap = { model: "gpt-4o-mini", endpoint, maxUsd: 1,
+      inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.6, maxOutputTokens: 256,
+      requestTimeoutMs: 5_000, maxRetries: 0, retryBaseMs: 5 };
+    const run = { items, workRoot, spendCap, apiKey: SECRET_KEY };
+    const result = await runOpenAiLiveMcpCohort(run);
+    expect(result.rows).toMatchObject(items.map(item => ({
+      status: "answered", arm_id: item.arm_id, response_view: "passage", action_protocol: item.action_protocol,
+      consumer_model_calls: 2, soul_recall_calls: 1, ranked_results_gt0: 1, prompt_tokens: 1_000,
+      model_answer: "Aster."
+    })));
+    expect(bodies).toHaveLength(4);
+    expect(bodies[0]!.response_format).toMatchObject({ type: "json_schema",
+      json_schema: { strict: true, schema: { type: "object", additionalProperties: false } } });
+    expect(bodies[1]!.messages.at(-1)!.content).toContain("mcp_envelope:\n[PASSAGE PAGE v1");
+    expect(bodies[2]).toMatchObject({ parallel_tool_calls: false, tools: [
+      { type: "function", function: { name: "soul_recall" } },
+      { type: "function", function: { name: "soul_open_pointer" } }
+    ] });
+    expect(bodies[2]!.response_format).toBeUndefined();
+    expect(bodies[3]!.tool_choice).toBe("none");
+    expect(bodies[3]!.tools).toBeUndefined();
+    expect(bodies[3]!.messages.slice(-2)).toMatchObject([
+      { role: "assistant", content: null, tool_calls: [nativeCall] },
+      { role: "tool", tool_call_id: nativeCall.id, content: expect.stringContaining("[PASSAGE PAGE v1") }
+    ]);
+    expect(JSON.stringify(bodies)).not.toMatch(/PRIVATE_TYPE|PRIVATE_GOLD/u);
+    for (const item of items) {
+      const dir = join(workRoot, "sessions", openAiBatchDigest(`${item.arm_id}:${item.question_id}`).slice(0, 24));
+      const artifact = JSON.parse(readFileSync(join(dir, "synthesis-input.json"), "utf8"));
+      expect(artifact).toMatchObject({ metrics: { recall_calls: 1, bound_text_recall_bytes: expect.any(Number) } });
+      expect(artifact.metrics.bound_text_recall_bytes).toBeGreaterThan(0);
+      expect(JSON.stringify(artifact)).not.toMatch(/PRIVATE_TYPE|PRIVATE_GOLD|gold_answer|question_type/u);
+    }
+    await runOpenAiLiveMcpCohort(run);
+    expect(bodies).toHaveLength(4);
+    for (const update of [{ action_protocol: "native_tools" }, { response_view: "compact" }] as const) {
+      await expect(runOpenAiLiveMcpCohort({ ...run, items: [{ ...items[0]!, ...update }] }))
+        .rejects.toMatchObject({ code: "CONFLICT" });
+    }
+  }, 120_000);
+
+  it("counts ranked passage items and derivative directory entries in live telemetry", () => {
+    const telemetry = summarizeLiveMcpEvents([{
+      kind: "mcp_call", tool: "soul.recall", response_state: "received", arguments: { response_view: "passage" },
+      envelope: { structuredContent: { ok: true, tool_name: "soul.recall",
+        output: { response_view: "passage", items: [{ kind: "source_passage" }], directory: [{}, {}] } } }
+    }]);
+    expect(telemetry).toMatchObject({ soul_recall_calls: 1, ranked_results_gt0: 1, member_index_entries: 2 });
+  });
 });

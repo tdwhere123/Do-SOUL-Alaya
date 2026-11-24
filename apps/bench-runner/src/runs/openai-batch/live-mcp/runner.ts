@@ -7,10 +7,14 @@ import { readBenchMcpToolOutput } from "../../../harness/daemon/runtime/daemon-m
 import { SemanticChainConfigSchema } from "../../recall-measurement/contract.js";
 import {
   TextMcpCallerCapabilityProfileSchema,
+  TextMcpActionProtocolSchema,
   TextMcpCeilingsSchema,
+  TextMcpRecallDispatchDefaultsSchema,
+  type TextMcpActionProtocol,
   TextMcpToolCatalogViewSchema
 } from "../../recall-measurement/text-mcp-consumer/contract.js";
 import { executeTextMcpConsumer } from "../../recall-measurement/text-mcp-consumer/execute.js";
+import { accumulatePassageContext, buildCleanSynthesisPrompt } from "../../recall-measurement/text-mcp-consumer/passage-accumulator.js";
 import { openAiBatchDigest } from "../plan.js";
 import {
   createOpenAiLiveMcpPort,
@@ -18,13 +22,9 @@ import {
   type OpenAiTurnUsageReceipt
 } from "./openai-chat-port.js";
 
-const StrictLiveMcpRecallDefaultsSchema = z
-  .object({
-    result_kind_view: z.literal("source_only").optional(),
-    source_observed_at: IsoDatetimeStringSchema.optional(),
-    response_view: z.enum(["full", "compact"]).optional()
-  })
-  .strict();
+const StrictLiveMcpRecallDefaultsSchema = TextMcpRecallDispatchDefaultsSchema.extend({
+  source_observed_at: IsoDatetimeStringSchema.optional()
+});
 
 export const OpenAiLiveMcpItemSchema = z
   .object({
@@ -37,6 +37,10 @@ export const OpenAiLiveMcpItemSchema = z
     config: SemanticChainConfigSchema,
     caller_capability_profile: TextMcpCallerCapabilityProfileSchema.default("plain_query"),
     tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
+    action_protocol: TextMcpActionProtocolSchema.optional(),
+    arm_id: z.string().min(1).optional(),
+    response_view: TextMcpRecallDispatchDefaultsSchema.shape.response_view,
+    pin_response_view: TextMcpRecallDispatchDefaultsSchema.shape.pin_response_view,
     host_issued_initial_recall: z.boolean().default(false),
     ceilings: TextMcpCeilingsSchema.default({
       max_model_turns: 6,
@@ -50,7 +54,10 @@ export const OpenAiLiveMcpItemSchema = z
     cohort: z.string().optional(),
     category: z.union([z.number().int(), z.string()]).optional()
   })
-  .passthrough();
+  .passthrough().refine(item => settingsAgree(item.response_view, item.recall_dispatch_defaults?.response_view) &&
+    settingsAgree(item.pin_response_view, item.recall_dispatch_defaults?.pin_response_view), {
+    message: "item view settings differ from recall_dispatch_defaults"
+  });
 
 export type OpenAiLiveMcpItem = z.infer<typeof OpenAiLiveMcpItemSchema>;
 
@@ -64,7 +71,10 @@ export interface OpenAiLiveMcpCheckpointRow {
   readonly model_answer: string;
   readonly caller_capability_profile: "plain_query" | "caller_coordinates";
   readonly tool_catalog_view?: "full" | "callable_read_only";
-  readonly response_view?: "full" | "compact";
+  readonly response_view?: "full" | "compact" | "passage";
+  readonly pin_response_view?: boolean;
+  readonly action_protocol?: TextMcpActionProtocol;
+  readonly arm_id?: string;
   readonly terminal: unknown;
   readonly status: "answered" | "incomplete";
   readonly consumer_model_calls: number;
@@ -120,10 +130,9 @@ export async function runOpenAiLiveMcpCohort(input: {
 
   const priorRows = loadCheckpointRows(checkpointPath);
   const completedByKey = new Map<string, OpenAiLiveMcpCheckpointRow>();
-  const itemKey = (profile: string, id: string) => `${profile}:${id}`;
   const itemByKey = new Map<string, OpenAiLiveMcpItem>();
   for (const item of input.items) {
-    const key = itemKey(item.caller_capability_profile, item.question_id);
+    const key = checkpointKey(item);
     const existing = itemByKey.get(key);
     if (existing !== undefined && !variantsEqual(normalizeItemVariant(existing), normalizeItemVariant(item))) {
       throw new AlayaError("CONFLICT", `Duplicate item key ${key} requests conflicting surface variants`);
@@ -133,7 +142,7 @@ export async function runOpenAiLiveMcpCohort(input: {
   let priorSpentUsd = 0;
   for (const row of priorRows) {
     priorSpentUsd += row.usd;
-    const key = itemKey(row.caller_capability_profile, row.question_id);
+    const key = checkpointKey(row);
     const requested = itemByKey.get(key);
     if (requested !== undefined) {
       const requestedVariant = normalizeItemVariant(requested);
@@ -141,7 +150,7 @@ export async function runOpenAiLiveMcpCohort(input: {
       if (!variantsEqual(rowVariant, requestedVariant)) {
         throw new AlayaError(
           "CONFLICT",
-          `Checkpoint variant mismatch for ${key}: checkpoint has (${rowVariant.tool_catalog_view}, ${rowVariant.response_view}), requested (${requestedVariant.tool_catalog_view}, ${requestedVariant.response_view})`
+          `Checkpoint variant mismatch for ${key}: checkpoint has ${JSON.stringify(rowVariant)}, requested ${JSON.stringify(requestedVariant)}`
         );
       }
     }
@@ -166,7 +175,7 @@ export async function runOpenAiLiveMcpCohort(input: {
 
   let budgetStopped = false;
   for (const item of input.items) {
-    const key = itemKey(item.caller_capability_profile, item.question_id);
+    const key = checkpointKey(item);
     if (completedByKey.has(key)) continue;
     turnAccumulator = { promptTokens: 0, cachedTokens: 0, completionTokens: 0, usd: 0 };
     const started = performance.now();
@@ -175,10 +184,7 @@ export async function runOpenAiLiveMcpCohort(input: {
 
     let row: OpenAiLiveMcpCheckpointRow;
     try {
-      const effectiveDefaults = item.recall_dispatch_defaults ?? {
-        result_kind_view: "source_only" as const,
-        source_observed_at: item.config.interpretation_clock
-      };
+      const effectiveDefaults = effectiveRecallDefaults(item);
       const execution = await executeTextMcpConsumer(
         {
           config: item.config,
@@ -195,15 +201,20 @@ export async function runOpenAiLiveMcpCohort(input: {
           ceilings: item.ceilings,
           caller_capability_profile: item.caller_capability_profile,
           ...(item.tool_catalog_view === undefined ? {} : { tool_catalog_view: item.tool_catalog_view }),
+          ...(item.action_protocol === undefined ? {} : { action_protocol: item.action_protocol }),
           ...(item.question_date.length > 0 ? { question_date: item.question_date } : {}),
           recall_dispatch_defaults: effectiveDefaults
         },
         port
       );
       writeFileSync(join(sessionDir, "execution.json"), `${JSON.stringify(execution)}\n`, "utf8");
+      const variant = normalizeItemVariant(item);
+      if (item.arm_id !== undefined || variant.action_protocol !== "json_object" || variant.response_view === "passage") {
+        const synthesis = prepareSynthesisInput(item, execution.events);
+        writeFileSync(join(sessionDir, "synthesis-input.json"), `${JSON.stringify(synthesis)}\n`, "utf8");
+      }
       const telemetry = summarizeLiveMcpEvents(execution.events);
       const answered = execution.terminal.outcome === "answered";
-      const variant = normalizeItemVariant(item);
       row = {
         question_id: item.question_id,
         question_type: item.question_type,
@@ -215,6 +226,9 @@ export async function runOpenAiLiveMcpCohort(input: {
         caller_capability_profile: item.caller_capability_profile,
         tool_catalog_view: variant.tool_catalog_view,
         response_view: variant.response_view,
+        ...(effectiveDefaults.pin_response_view === undefined ? {} : { pin_response_view: effectiveDefaults.pin_response_view }),
+        ...(item.action_protocol === undefined ? {} : { action_protocol: item.action_protocol }),
+        ...(item.arm_id === undefined ? {} : { arm_id: item.arm_id }),
         terminal: execution.terminal,
         status: answered ? "answered" : "incomplete",
         consumer_model_calls: execution.consumer_model_calls,
@@ -246,7 +260,7 @@ export async function runOpenAiLiveMcpCohort(input: {
   }
 
   const orderedRows = input.items
-    .map((item) => completedByKey.get(itemKey(item.caller_capability_profile, item.question_id)))
+    .map((item) => completedByKey.get(checkpointKey(item)))
     .filter((row): row is OpenAiLiveMcpCheckpointRow => row !== undefined);
   writeFileSync(
     answeredPath,
@@ -264,6 +278,18 @@ export async function runOpenAiLiveMcpCohort(input: {
     totalCompletionTokens: orderedRows.reduce((s, r) => s + r.completion_tokens, 0),
     budgetStopped
   };
+}
+
+function prepareSynthesisInput(item: OpenAiLiveMcpItem, events: readonly Record<string, unknown>[]) {
+  try {
+    const accumulated = accumulatePassageContext(events, { workspaceId: item.config.workspace_id });
+    const prompt = buildCleanSynthesisPrompt({ question: item.question, questionDate: item.question_date, accumulated });
+    return { status: "ready", ...prompt, metrics: accumulated.metrics };
+  } catch (error) {
+    if (!(error instanceof AlayaError) || error.code !== "CONFLICT") throw error;
+    // Keep metered direct execution checkpointable when its evidence cannot be synthesized.
+    return { status: "integrity_conflict", reason: error.message };
+  }
 }
 
 function loadCheckpointRows(path: string): OpenAiLiveMcpCheckpointRow[] {
@@ -296,11 +322,13 @@ export function summarizeLiveMcpEvents(events: readonly Record<string, unknown>[
       }
       if (event.response_state === "received") {
         const output = readRecallOutput(event.envelope);
-        if (Array.isArray(output?.results) && output.results.length > 0) {
+        const ranked = output?.items ?? output?.results;
+        if (Array.isArray(ranked) && ranked.length > 0) {
           ranked_results_gt0 += 1;
         }
-        if (Array.isArray(output?.member_index)) {
-          member_index_entries += output.member_index.length;
+        const directory = output?.directory ?? output?.member_index;
+        if (Array.isArray(directory)) {
+          member_index_entries += directory.length;
         }
       }
     } else if (event.tool === "soul.open_pointer") {
@@ -321,6 +349,8 @@ export function summarizeLiveMcpEvents(events: readonly Record<string, unknown>[
 type RecallTelemetryOutput = Readonly<{
   readonly results?: readonly unknown[];
   readonly member_index?: readonly unknown[];
+  readonly items?: readonly unknown[];
+  readonly directory?: readonly unknown[];
 }>;
 
 function readRecallOutput(envelope: unknown): RecallTelemetryOutput | undefined {
@@ -346,29 +376,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-type LiveMcpSurfaceVariant = Readonly<{
-  readonly tool_catalog_view: "full" | "callable_read_only";
-  readonly response_view: "full" | "compact";
-}>;
+function settingsAgree<T>(left: T | undefined, right: T | undefined): boolean {
+  return left === undefined || right === undefined || left === right;
+}
 
-function normalizeItemVariant(
-  item: Pick<OpenAiLiveMcpItem, "tool_catalog_view" | "recall_dispatch_defaults">
-): LiveMcpSurfaceVariant {
+function checkpointKey(item: Pick<OpenAiLiveMcpCheckpointRow, "question_id" | "caller_capability_profile" | "arm_id">): string {
+  return `${item.arm_id ?? item.caller_capability_profile}:${item.question_id}`;
+}
+
+function effectiveRecallDefaults(item: OpenAiLiveMcpItem) {
   return {
-    tool_catalog_view: item.tool_catalog_view ?? "full",
-    response_view: item.recall_dispatch_defaults?.response_view ?? "full"
+    ...(item.recall_dispatch_defaults ?? {
+      result_kind_view: "source_only" as const, source_observed_at: item.config.interpretation_clock
+    }),
+    ...(item.response_view === undefined ? {} : { response_view: item.response_view }),
+    ...(item.pin_response_view === undefined ? {} : { pin_response_view: item.pin_response_view })
   };
 }
 
-function normalizeCheckpointVariant(
-  row: Pick<OpenAiLiveMcpCheckpointRow, "tool_catalog_view" | "response_view">
-): LiveMcpSurfaceVariant {
+function normalizeItemVariant(item: OpenAiLiveMcpItem) {
+  return normalizeCheckpointVariant({ ...item, ...effectiveRecallDefaults(item) });
+}
+
+type VariantFields = Pick<OpenAiLiveMcpCheckpointRow,
+  "tool_catalog_view" | "response_view" | "pin_response_view" | "action_protocol" | "caller_capability_profile" | "arm_id">;
+
+function normalizeCheckpointVariant(row: VariantFields) {
   return {
+    arm_id: row.arm_id ?? null,
+    caller_capability_profile: row.caller_capability_profile,
     tool_catalog_view: row.tool_catalog_view ?? "full",
-    response_view: row.response_view ?? "full"
+    response_view: row.response_view ?? "full",
+    pin_response_view: row.pin_response_view ?? false,
+    action_protocol: row.action_protocol ?? "json_object"
   };
 }
 
-function variantsEqual(left: LiveMcpSurfaceVariant, right: LiveMcpSurfaceVariant): boolean {
-  return left.tool_catalog_view === right.tool_catalog_view && left.response_view === right.response_view;
+function variantsEqual(left: ReturnType<typeof normalizeCheckpointVariant>, right: ReturnType<typeof normalizeCheckpointVariant>): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
 }

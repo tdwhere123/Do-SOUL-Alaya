@@ -15,7 +15,7 @@ import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../ordinary/
 import { decodeTextMcpAction, TEXT_MCP_ACTION_SCHEMA_NAME } from "./codec.js";
 import {
   TextMcpCallerCapabilityProfileSchema, TextMcpCeilingsSchema, TextMcpConsumerQuerySchema, TextMcpLiveSurfaceSchema,
-  TextMcpRecallDispatchDefaultsSchema, TextMcpToolCatalogViewSchema, isUnresolvedTextMcpDelivery
+  TextMcpJsonActionProtocolSchema, TextMcpRecallDispatchDefaultsSchema, TextMcpToolCatalogViewSchema, isUnresolvedTextMcpDelivery
 } from "./contract.js";
 import {
   recallDispatchEventFields, resolveTextMcpRecallDispatch, textMcpPromptOptions, type TextMcpPromptOptions
@@ -76,7 +76,8 @@ const Result = z.object({
     reported_input_tokens: z.number(), reported_output_tokens: z.number(), unknown_usage_attempts: z.number(),
     reserved_upper_usd: z.number(), invoice_usd: z.null()
   }).strict(),
-  caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional()
+  caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+  action_protocol: TextMcpJsonActionProtocolSchema.optional()
 }).strict();
 export type TextMcpProviderSessionResult = z.infer<typeof Result>;
 
@@ -87,7 +88,7 @@ type SessionConsumer = Readonly<{
   host_issued_initial_recall: boolean;
   ceilings: z.infer<typeof TextMcpCeilingsSchema>;
   shared_initial_turn1?: z.infer<typeof SharedInitialTurnSchema>;
-} & TextMcpPromptOptions>;
+} & TextMcpPromptOptions<z.infer<typeof TextMcpJsonActionProtocolSchema>>>;
 
 /** Provider-bound session. Scripted complete() is not an argument and cannot gain remote authority. */
 export async function consumeTextMcpProviderSession(input: Readonly<{
@@ -99,7 +100,7 @@ export async function consumeTextMcpProviderSession(input: Readonly<{
   refuseRecallCampaignLiveExtraction("extraction_write");
   const pin = Object.freeze({ path: resolve(input.grantPin.path), sha256: input.grantPin.sha256 });
   const grant = readTextMcpProviderSessionGrant(pin), mode = input.mode, abortSignal = input.abortSignal;
-  const admitted = listAdmittedSessionRequests(grant.execution_root);
+  const admitted = listAdmittedSessionRequests(grant.execution_root, grant);
   assertTextMcpProviderSessionScope(grant, admitted.map(line => line.key));
   const config: CompileSeedExtractionConfig = Object.freeze(structuredClone(mode === "recover"
     ? { model: grant.model, requestProfile: grant.request_profile, providerUrl: grant.provider_url, apiKey: null }
@@ -113,7 +114,7 @@ export async function consumeTextMcpProviderSession(input: Readonly<{
     createSemanticProviderHttpExtractor(config, TEXT_MCP_ACTION_SCHEMA_NAME);
   const lease = acquireExtractionCacheWriteLease(grant.execution_root);
   try {
-    const lines = listAdmittedSessionRequests(grant.execution_root);
+    const lines = listAdmittedSessionRequests(grant.execution_root, grant);
     assertTextMcpProviderSessionScope(grant, lines.map(line => line.key), lease);
     const root = lease.stableRootPath, ledger = openTextMcpProviderSessionLedger(root, grant, lines);
     const baselineAttempts = ledger.snapshot().attempts;
@@ -130,7 +131,7 @@ export async function consumeTextMcpProviderSession(input: Readonly<{
     const context: ProviderRequestPhysicalContext = { cacheRoot: root, model: grant.model, requestProfile: grant.request_profile,
       attemptLineageDigest: grant.lineage, maxOutputTokens: grant.limits.max_output_tokens, maximumAttemptsPerKey: 1, ledger,
       assertReservation: raw => assertSessionRaw(raw, grant, byKey.get(raw.cache_key)!, ledger.snapshot()),
-      interpretDecoded: (line, decoded) => interpretTextMcpProviderSession(byKey.get(line.key)!, decoded, grant.limits.max_output_bytes),
+      interpretDecoded: (line, decoded) => interpretTextMcpProviderSession(byKey.get(line.key)!, decoded, grant),
       publishArtifact: published => publishTextMcpProviderSessionTurn(root, grant, published) };
     let failure: string | null = null;
     try {
@@ -159,7 +160,7 @@ export async function consumeTextMcpProviderSession(input: Readonly<{
       cost: { reported_input_tokens: snapshot.telemetry.inputTokens, reported_output_tokens: snapshot.telemetry.outputTokens,
         unknown_usage_attempts: snapshot.telemetry.usageUnknownAttempts, reserved_upper_usd: grant.limits.spend_ceiling_usd,
         invoice_usd: null },
-      ...textMcpPromptOptions({ caller_capability_profile: consumer?.caller_capability_profile })
+      ...textMcpPromptOptions({ caller_capability_profile: consumer?.caller_capability_profile, action_protocol: grant.action_protocol })
     });
   } finally { lease.release(); }
 }
@@ -171,6 +172,7 @@ function parseConsumer(value: unknown, grant: TextMcpProviderSessionGrant): Sess
     caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
     tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
     question_date: z.string().min(1).optional(),
+    action_protocol: TextMcpJsonActionProtocolSchema.optional(),
     recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional(),
     shared_initial_turn1: SharedInitialTurnSchema
   }).strict().parse(structuredClone(value));
@@ -261,7 +263,8 @@ async function applySharedInitialTurn(input: Parameters<typeof runProviderSessio
     "shared initial turn must precede local model work");
   const derived = materializeSessionRequest(input, work.surface!, initial);
   check(derived.request_digest === shared.request_digest, "shared initial turn request digest mismatch");
-  const action = decodeTextMcpAction(readSharedInitialTurn(shared).raw_json);
+  const action = decodeTextMcpAction(readSharedInitialTurn(shared).raw_json,
+    input.grant.action_protocol, input.grant.caller_capability_profile);
   const provenance = { generated_by: "shared_initial_turn1", source_request_digest: derived.request_digest };
   if (action.kind === "answer") {
     const answer = { kind: "shared_initial_answer", ...provenance, text: action.text };

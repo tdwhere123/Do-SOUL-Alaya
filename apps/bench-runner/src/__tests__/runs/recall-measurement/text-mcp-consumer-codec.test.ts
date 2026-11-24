@@ -958,6 +958,7 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
     "delivery_id",
     "label",
     "object_id",
+    "response_view",
     "source_target",
     "start_offset"
   ]);

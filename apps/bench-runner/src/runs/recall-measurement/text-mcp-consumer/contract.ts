@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { OrdinaryRecallEntryQuerySchema } from "../ordinary/ordinary-entry-contract.js";
 
-/** Text-mediated MCP consumer. Not a generic agent, native tool-calling adapter, or paid QA entry. */
+/** Bounded read-only MCP consumer contract. */
 export const TEXT_MCP_CONSUMER_CONTRACT = "text-mcp-consumer-v1" as const;
 export const TEXT_MCP_SCRIPTED_MODEL = "text-mcp-consumer-scripted" as const;
 export const TEXT_MCP_ALLOWED_READ_TOOLS = ["soul.recall", "soul.open_pointer"] as const;
@@ -116,10 +116,14 @@ export const TextMcpCallerCapabilityProfileSchema = z.enum(["plain_query", "call
 export type TextMcpCallerCapabilityProfile = z.infer<typeof TextMcpCallerCapabilityProfileSchema>;
 export const TextMcpToolCatalogViewSchema = z.enum(["full", "callable_read_only"]);
 export type TextMcpToolCatalogView = z.infer<typeof TextMcpToolCatalogViewSchema>;
+export const TextMcpJsonActionProtocolSchema = z.enum(["json_object", "strict_json_schema"]);
+export const TextMcpActionProtocolSchema = z.enum([...TextMcpJsonActionProtocolSchema.options, "native_tools"]);
+export type TextMcpActionProtocol = z.infer<typeof TextMcpActionProtocolSchema>;
 export const TextMcpRecallDispatchDefaultsSchema = z.object({
   result_kind_view: z.literal("source_only").optional(),
   source_observed_at: z.string().min(1).optional(),
-  response_view: z.enum(["full", "compact"]).optional()
+  response_view: z.enum(["full", "compact", "passage"]).optional(),
+  pin_response_view: z.boolean().optional()
 }).strict();
 export type TextMcpRecallDispatchDefaults = z.infer<typeof TextMcpRecallDispatchDefaultsSchema>;
 export const TextMcpConsumerInputSchema = z.object({
@@ -129,6 +133,7 @@ export const TextMcpConsumerInputSchema = z.object({
   caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
   tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
   question_date: z.string().min(1).optional(),
+  action_protocol: TextMcpActionProtocolSchema.optional(),
   recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional()
 }).strict();
 export type TextMcpConsumerInput = z.infer<typeof TextMcpConsumerInputSchema>;
@@ -173,7 +178,7 @@ export const TextMcpConsumerExecutionSchema = z.object({
   consumer_kind: z.literal("text_mediated_mcp"),
   model_kind: z.literal("scripted"),
   claims: z.object({
-    native_provider_tool_calling: z.literal(false),
+    native_provider_tool_calling: z.boolean(),
     cli_host_equivalence: z.literal(false),
     answer_quality: z.literal("not_verified")
   }).strict(),
@@ -198,8 +203,11 @@ export const TextMcpConsumerExecutionSchema = z.object({
   terminal: TextMcpConsumerTerminalSchema,
   original_snapshot_sha256: Digest,
   caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
-  tool_catalog_view: TextMcpToolCatalogViewSchema.optional()
-}).strict();
+  tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
+  action_protocol: TextMcpActionProtocolSchema.optional()
+}).strict().refine(value => value.claims.native_provider_tool_calling === (value.action_protocol === "native_tools"), {
+  path: ["claims", "native_provider_tool_calling"], message: "claim must match the selected action protocol"
+});
 export type TextMcpConsumerExecution = z.infer<typeof TextMcpConsumerExecutionSchema>;
 
 export type TextMcpDecodedAction =
@@ -213,10 +221,19 @@ export type TextMcpModelRequest = Readonly<{
   systemPrompt: string;
   userPrompt: string;
   gatewayBody: Readonly<Record<string, unknown>>;
+  messages?: readonly Record<string, unknown>[];
+  responseFormat?: Readonly<Record<string, unknown>>;
+  tools?: readonly Record<string, unknown>[];
+  toolChoice?: "none";
+  parallelToolCalls?: false;
   /** Turn abort. Cooperative ports may ack; uncooperative work is reported unsettled_unknown. */
   abortSignal?: AbortSignal;
 }>;
-export type TextMcpModelResult = Readonly<{ text: string; finishReason: string | null }>;
+export type TextMcpModelResult = Readonly<{
+  text: string; finishReason: string | null;
+  toolCalls?: unknown;
+  messageContent?: string | null;
+}>;
 export type TextMcpScriptedPort = Readonly<{
   complete(request: TextMcpModelRequest): TextMcpModelResult | Promise<TextMcpModelResult>;
 }>;

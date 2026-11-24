@@ -19,15 +19,15 @@ import { TEXT_MCP_SESSION_TERMINAL_MAX_BYTES, TextMcpSessionTerminalSchema } fro
 const terminalPath = (root: string, key: string) => join(root, `${key}.turn.json`);
 
 export function interpretTextMcpProviderSession(line: TextMcpProviderSessionLine, decoded: ProviderRequestDecoded,
-  maxOutputBytes: number) {
+  grant: TextMcpProviderSessionGrant) {
   if (decoded.usage === undefined) return { classified: "unknown" as const, admitted: false, outcome: { status: "unknown_usage" } };
   if (decoded.usage.inputTokens > line.inputByteUpper) {
     return { classified: "terminal" as const, admitted: false, outcome: { status: "rejected", reason: "input_bound_exceeded" } };
   }
-  if (Buffer.byteLength(decoded.rawJson, "utf8") > maxOutputBytes) {
+  if (Buffer.byteLength(decoded.rawJson, "utf8") > grant.limits.max_output_bytes) {
     return { classified: "terminal" as const, admitted: false, outcome: { status: "rejected", reason: "output_ceiling" } };
   }
-  const decodedAction = decodeTextMcpAction(decoded.rawJson);
+  const decodedAction = decodeTextMcpAction(decoded.rawJson, grant.action_protocol, grant.caller_capability_profile);
   if (decodedAction.kind === "invalid_action") {
     return { classified: "terminal" as const, admitted: false, outcome: { status: "invalid_action", reason: decodedAction.reason } };
   }
@@ -67,7 +67,7 @@ export function readTextMcpProviderSessionResult(root: string, grant: TextMcpPro
     }
     if (terminal.admitted) {
       const interpreted = interpretTextMcpProviderSession(line, { rawJson: raw.decoded_text, finishReason: raw.finish_reason,
-        usage: baseReportedUsage(raw.usage) }, grant.limits.max_output_bytes);
+        usage: baseReportedUsage(raw.usage) }, grant);
       if (!interpreted.admitted || canonicalJson(interpreted.outcome) !== canonicalJson(terminal.outcome) ||
         !raw.full_replay_possible || providerRawSuccessEvidenceState(raw) !== "bound" ||
         !isCompleteSemanticFinish(grant.request_profile, raw.finish_reason)) {
@@ -97,7 +97,7 @@ function rejectedSessionStatus(raw: ProviderRawAttempt, grant: TextMcpProviderSe
   if (!raw.full_replay_possible || providerRawSuccessEvidenceState(raw) !== "bound" ||
     !isCompleteSemanticFinish(grant.request_profile, raw.finish_reason)) return "incomplete";
   const interpreted = interpretTextMcpProviderSession(line, { rawJson: raw.decoded_text, finishReason: raw.finish_reason,
-    usage: baseReportedUsage(raw.usage) }, grant.limits.max_output_bytes);
+    usage: baseReportedUsage(raw.usage) }, grant);
   if (interpreted.admitted) throw new AlayaError("CONFLICT", "rejected session turn contradicts its retained raw");
   return interpreted.classified === "unknown" ? "unknown_usage" : "rejected";
 }

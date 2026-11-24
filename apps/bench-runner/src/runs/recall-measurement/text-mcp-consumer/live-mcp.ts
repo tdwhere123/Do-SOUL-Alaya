@@ -7,6 +7,8 @@ import { semanticChainCacheInputPaths } from "../inputs.js";
 import {
   type TextMcpDispatch, type TextMcpLiveSurface, type TextMcpResponseState
 } from "./contract.js";
+import { projectModelFacingToolResult } from "./single-copy-projection.js";
+import { passageTag } from "./passage-projection.js";
 
 export async function snapshotLiveMcpSurface(client: Client): Promise<TextMcpLiveSurface> {
   const instructions = client.getInstructions();
@@ -38,7 +40,7 @@ export async function dispatchTextMcpRead(
   }
   return {
     tool: name, arguments: structuredClone(frame.request.arguments),
-    response_state: classifyEnvelope(frame.response), envelope: structuredClone(frame.response)
+    response_state: classifyEnvelope(frame.response, name, capturedArgs), envelope: structuredClone(frame.response)
   };
 }
 
@@ -51,10 +53,21 @@ export function assertTextMcpOutputRoot(root: string, config: SemanticChainConfi
   }
 }
 
-function classifyEnvelope(response: unknown): TextMcpResponseState {
+function classifyEnvelope(response: unknown, tool: string, args: Record<string, unknown>): TextMcpResponseState {
   if (response === null || typeof response !== "object") return "invalid_response";
   const record = response as Record<string, unknown>;
-  if (record.isError === true) return "public_error";
+  const tagged = passageTag(response);
+  if (record.isError === true) return tagged ? "invalid_response" : "public_error";
   if (!Array.isArray(record.content)) return "invalid_response";
-  return "received";
+  if (args.response_view !== "passage" && !tagged) return "received";
+  const projection = projectModelFacingToolResult(response);
+  if (projection.kind === "invalid_passage") return "invalid_response";
+  if (projection.kind === "passage_text") {
+    const expected = tool === "soul.recall" ? "page" : tool === "soul.open_pointer" ? "read" : undefined;
+    if (args.response_view !== "passage" || projection.output.passage_kind !== expected) return "invalid_response";
+    if (projection.output.passage_kind === "read" && args.delivery_id !== undefined &&
+        (projection.output.delivery_id !== args.delivery_id || projection.output.label !== args.label)) return "invalid_response";
+    return "received";
+  }
+  return "invalid_response";
 }

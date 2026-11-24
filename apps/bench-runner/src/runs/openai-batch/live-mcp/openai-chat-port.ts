@@ -76,11 +76,15 @@ export function createOpenAiLiveMcpPort(input: {
         model: cap.model,
         temperature: 0,
         max_completion_tokens: cap.maxOutputTokens,
-        response_format: { type: "json_object" as const },
-        messages: [
+        ...(request.responseFormat !== undefined ? { response_format: request.responseFormat }
+          : request.messages === undefined ? { response_format: { type: "json_object" } } : {}),
+        messages: request.messages ?? [
           { role: "system" as const, content: request.systemPrompt },
           { role: "user" as const, content: request.userPrompt }
-        ]
+        ],
+        ...(request.tools === undefined ? {} : { tools: request.tools }),
+        ...(request.toolChoice === undefined ? {} : { tool_choice: request.toolChoice }),
+        ...(request.parallelToolCalls === undefined ? {} : { parallel_tool_calls: request.parallelToolCalls })
       };
       const bodyJson = JSON.stringify(payload);
       const upperInputTokens = Buffer.byteLength(bodyJson, "utf8") + 256;
@@ -104,17 +108,17 @@ export function createOpenAiLiveMcpPort(input: {
         ...(request.abortSignal === undefined ? {} : { abortSignal: request.abortSignal })
       });
 
-      const decoded = decodeChatCompletion(responseJson);
-      const turnUsd = computeLiveUsd(decoded.usage, cap);
+      const usage = parseOpenAiUsage(responseJson.usage);
+      const turnUsd = computeLiveUsd(usage, cap);
       cumulativeUsd += turnUsd;
       totalCalls += 1;
-      if (decoded.usage !== undefined) {
-        totalPromptTokens += decoded.usage.promptTokens;
-        totalCachedTokens += decoded.usage.cachedTokens;
-        totalCompletionTokens += decoded.usage.completionTokens;
-        input.onTurnUsage?.({ ...decoded.usage, usd: turnUsd, retries });
+      if (usage !== undefined) {
+        totalPromptTokens += usage.promptTokens;
+        totalCachedTokens += usage.cachedTokens;
+        totalCompletionTokens += usage.completionTokens;
+        input.onTurnUsage?.({ ...usage, usd: turnUsd, retries });
       }
-      return { text: decoded.text, finishReason: decoded.finishReason };
+      return decodeChatCompletion(responseJson, request.messages !== undefined);
     }
   };
 }
@@ -218,26 +222,25 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function decodeChatCompletion(body: Record<string, unknown>): {
-  readonly text: string;
-  readonly finishReason: string | null;
-  readonly usage?: ReturnType<typeof parseOpenAiUsage>;
-} {
+function decodeChatCompletion(body: Record<string, unknown>, native: boolean): TextMcpModelResult {
   const choices = body.choices;
   if (!Array.isArray(choices) || choices.length === 0) {
     throw new AlayaError("VALIDATION", "OpenAI live MCP response missing choices");
   }
   const choice = asRecord(choices[0], "choice");
   const message = asRecord(choice.message, "choice.message");
-  if (typeof message.content !== "string") {
+  if (typeof message.content !== "string" && !(native && message.content == null)) {
     throw new AlayaError("VALIDATION", "OpenAI live MCP message content is not a string");
   }
   const finishReason = typeof choice.finish_reason === "string" && choice.finish_reason.length > 0
     ? choice.finish_reason
     : null;
   return {
-    text: message.content,
+    text: typeof message.content === "string" ? message.content : "",
     finishReason,
-    usage: parseOpenAiUsage(body.usage)
+    ...(native ? {
+      messageContent: typeof message.content === "string" ? message.content : null,
+      ...(message.tool_calls === undefined ? {} : { toolCalls: message.tool_calls })
+    } : {})
   };
 }

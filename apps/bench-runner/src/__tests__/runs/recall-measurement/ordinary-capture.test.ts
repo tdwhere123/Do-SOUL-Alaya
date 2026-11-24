@@ -8,7 +8,7 @@ const isolation = await vi.hoisted(async () => {
 import { cpSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { encodeSourceDisclosure, sourceDisclosure, SourceDisclosureSchema, SoulMemorySearchResponseSchema } from "@do-soul/alaya-protocol";
+import { encodeSourceDisclosure, renderPassageRecallText, sourceDisclosure, SourceDisclosureSchema, SoulMemorySearchResponseSchema } from "@do-soul/alaya-protocol";
 import { chainIdentity } from "../../../runs/recall-measurement/contract.js";
 import { admitOrdinaryRecallObservation, inspectOrdinaryRecallObservation } from "../../../runs/recall-measurement/ordinary/ordinary-recall.js";
 import { installedRecallProtocolVersion, ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION, OrdinaryRecallContextSchema, OrdinaryRecallEnvelopeSchema, OrdinaryRecallObservationSchema,
@@ -21,11 +21,11 @@ import { captureFailedCallFixture, captureOrdinaryFixture, readJson, writeJson }
 import { authorHistoricalOrdinaryCapture } from "./historical-ordinary-capture.test-support.js";
 
 let base: Awaited<ReturnType<typeof ordinaryIndexedSnapshot>>;
-const captures = {} as Record<"complete" | "prefix" | "prefix_error" | "error", Awaited<ReturnType<typeof captureOrdinaryFixture>>>;
+const captures = {} as Record<"complete" | "prefix" | "prefix_error" | "error" | "passage", Awaited<ReturnType<typeof captureOrdinaryFixture>>>;
 beforeAll(async () => {
   simulateIndexedQueryPreparation();
   base = await ordinaryIndexedSnapshot([`Project Aster was mentioned. ${"Other project context. ".repeat(160)}${HIDDEN_SOURCE}`]);
-  for (const mode of ["complete", "prefix", "prefix_error", "error"] as const) captures[mode] = await captureOrdinaryFixture(base, mode);
+  for (const mode of ["complete", "prefix", "prefix_error", "error", "passage"] as const) captures[mode] = await captureOrdinaryFixture(base, mode);
 }, 120000);
 afterAll(() => {
   vi.restoreAllMocks();
@@ -61,6 +61,42 @@ it.each(["complete", "prefix", "prefix_error"] as const)("readmits the exact ord
   expect(JSON.stringify(observation.evidence).includes(HIDDEN_SOURCE)).toBe(mode === "complete");
   if (mode === "prefix_error") expect(observation.evidence.calls.at(-1)).toMatchObject({ response_state: "public_error" });
 });
+
+it("validates real passage capture bytes, retaining the original envelope and typed sidecar", () => {
+  const capture = captures.passage;
+  const envelope = readJson(join(capture.execution, "01-public-envelope.json"));
+  const inspected = inspectOrdinaryRecallObservation(capture.root);
+  expect(inspected).toMatchObject({ closed: true, successfulExposures: 0 });
+  const call = inspected.evidence.calls[0]!;
+  expect(call).toMatchObject({ envelope, response_state: "success", passageOutput: envelope.structuredContent.output });
+  const item = call.passageOutput!.items[0]!;
+  expect(item.kind).toBe("source_passage");
+  if (item.kind !== "source_passage") throw new Error("source passage expected");
+  const expected = Buffer.from(capture.body);
+  for (const fragment of item.fragments) {
+    expect(Buffer.from(fragment.text)).toEqual(expected.subarray(fragment.start_byte, fragment.end_byte));
+  }
+  expect(envelope.content).toEqual([{ type: "text", text: renderPassageRecallText(call.passageOutput!) }]);
+});
+
+it.each(["changed text", "extra block", "missing block", "malformed output", "legacy reply", "unnegotiated"] as const)(
+  "rejects %s after the physical passage reply and archived envelope agree", kind => {
+    const from = kind === "unnegotiated" ? captures.prefix : captures.passage;
+    const root = join(base.root, `passage-conflict-${kind}`);
+    cpSync(from.root, root, { recursive: true });
+    rewriteCapturedEnvelope(root, 1, envelope => {
+      if (kind === "unnegotiated") return readJson(join(captures.passage.execution, "01-public-envelope.json"));
+      if (kind === "legacy reply") return readJson(join(captures.prefix.execution, "01-public-envelope.json"));
+      if (kind === "extra block") return { ...envelope, content: [...envelope.content, ...envelope.content] };
+      if (kind === "missing block") return { ...envelope, content: [] };
+      if (kind === "changed text") return { ...envelope, content: [{ type: "text", text: `${envelope.content[0]!.text}\n` }] };
+      const structuredContent = envelope.structuredContent as { output: object };
+      structuredContent.output = { ...structuredContent.output, passage_version: 2 };
+      return { ...envelope, structuredContent };
+    });
+    expect(() => inspectOrdinaryRecallObservation(root)).toThrow(expect.objectContaining({ code: "CONFLICT" }));
+  }
+);
 
 it.each(["14.1.0", "15.0.0", "16.0.0", "17.0.0", "18.0.0", "18.1.0", "19.0.0", "19.1.0", "20.0.0", "27.0.0", "28.0.0", "29.0.0", "30.0.0", "31.0.0", "32.0.0", "33.0.0"])("admits an authored %s format control without rewriting its declared provenance", protocolVersion => {
   const { root, config } = authoredHistoricalCapture(`authored-historical-${protocolVersion}`, protocolVersion);

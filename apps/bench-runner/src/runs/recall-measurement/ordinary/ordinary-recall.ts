@@ -20,10 +20,14 @@ import {
 } from "./ordinary-recall-contract.js";
 import { terminal, verifyOrdinaryRecallDelivery } from "./ordinary-recall-delivery.js";
 import { verifyOrdinaryMultiSourceDelivery } from "./ordinary-multi-source-delivery.js";
+import { projectModelFacingToolResult } from "../text-mcp-consumer/single-copy-projection.js";
+import { passageTag } from "../text-mcp-consumer/passage-projection.js";
+import type { SoulRecallPassageResponse } from "@do-soul/alaya-protocol";
 
 export type CapturedOrdinaryRecallCall = Readonly<{
   request: OrdinaryRecallRequestRecord; envelope: OrdinaryRecallEnvelope | null;
   output: SoulMemorySearchResponse | null; firstExposure: FirstExposurePage | null;
+  passageOutput?: SoulRecallPassageResponse;
   contexts: readonly OrdinaryRecallContext[]; transportError: unknown;
   responseState: "success" | "public_error" | "transport_error" | "unknown";
 }>;
@@ -60,6 +64,7 @@ export function inspectOrdinaryRecallObservation(observationRoot: string) {
   const evidence = { contract: config.capture_contract === ORDINARY_RECALL_MULTI_SOURCE_CAPTURE_CONTRACT
     ? "ordinary-recall-public-observation-v2" as const : "ordinary-recall-public-observation-v1" as const,
     calls: calls.map(call => ({ request: call.request.arguments, envelope: call.envelope,
+      ...(call.passageOutput === undefined ? {} : { passageOutput: call.passageOutput }),
       response_state: call.responseState, transport_error: call.transportError })),
     state, stop_reason: observation?.stop_reason ?? "capture_incomplete" };
   return { config, state, closed, evidence, successfulExposures: delivery.successfulExposures,
@@ -161,7 +166,7 @@ function readCalls(archive: CaptureArchive, config: OrdinaryRecallArchiveConfig,
       conflict("call does not bind its preceding episode reservation");
     }
     const envelopeValue = archive.json(`execution/${stem}-public-envelope.json`, true);
-    const envelope = envelopeValue === undefined ? null : OrdinaryRecallEnvelopeSchema.parse(envelopeValue);
+    const envelope = readCapturedEnvelope(envelopeValue, request);
     const sent = requests[index];
     if (sent !== undefined && sent.ordinal <= lastReply) conflict("public calls overlapped instead of consuming the preceding reply");
     const reply = verifyWireCall(wire, sent, request, seen, envelope);
@@ -172,13 +177,21 @@ function readCalls(archive: CaptureArchive, config: OrdinaryRecallArchiveConfig,
     const firstExposure = exposureValue === undefined ? null : FirstExposurePageSchema.parse(exposureValue);
     // Diagnostic absence is retained in the identity, never substituted for a public response.
     const diagnostics = archive.json(`execution/${stem}-execution-receipts.json`, true);
-    const decoded = decodeEnvelope(envelope, reply?.message.error, config.protocol_package_version);
+    const decoded = decodeEnvelope(envelope, reply?.message.error, config.protocol_package_version, request);
     verifyNativeDiagnostics(diagnostics, config, decoded.output);
     if (envelope !== null && Buffer.byteLength(JSON.stringify(envelope)) > config.bounds.public_envelope_observation_bytes) {
       conflict("public envelope exceeds the selected consumer observation bound");
     }
     return { request, envelope, contexts, firstExposure, ...decoded };
   });
+}
+
+function readCapturedEnvelope(value: unknown, request: OrdinaryRecallRequestRecord): OrdinaryRecallEnvelope | null {
+  if (value === undefined) return null;
+  if (request.arguments.response_view !== "passage" && !passageTag(value)) return OrdinaryRecallEnvelopeSchema.parse(value);
+  const parsed = OrdinaryRecallEnvelopeSchema.safeParse(value);
+  if (!parsed.success) conflict("malformed passage envelope");
+  return parsed.data;
 }
 
 function verifyNativeDiagnostics(value: unknown, config: OrdinaryRecallArchiveConfig, output: SoulMemorySearchResponse | null): void {
@@ -222,14 +235,25 @@ function verifyWireCall(wire: readonly OrdinaryRecallWireRecord[], sent: Ordinar
 }
 
 function decodeEnvelope(envelope: OrdinaryRecallEnvelope | null, transportError: unknown,
-  protocolVersion: OrdinaryRecallArchiveConfig["protocol_package_version"]) {
+  protocolVersion: OrdinaryRecallArchiveConfig["protocol_package_version"], request: OrdinaryRecallRequestRecord) {
   if (envelope === null) return { responseState: transportError === undefined ? "unknown" as const : "transport_error" as const,
     output: null, transportError: transportError ?? null };
+  const negotiated = request.arguments.response_view === "passage";
+  if (!negotiated && passageTag(envelope)) conflict("unnegotiated passage response");
+  if (negotiated && (envelope.isError !== true || passageTag(envelope))) {
+    const projected = projectModelFacingToolResult(envelope);
+    if (projected.kind !== "passage_text" || projected.output.passage_kind !== "page") {
+      conflict("invalid negotiated passage response");
+    }
+    return { responseState: "success" as const, output: null, passageOutput: projected.output, transportError: null };
+  }
   const text = envelope.content.filter(block => block.type === "text");
   if (text.length !== 1 || typeof text[0]!.text !== "string") conflict("public envelope lacks its exact text payload");
   const payload = z.object({ ok: z.boolean(), output: z.unknown().optional(), error: z.unknown().optional() })
     .passthrough().parse(JSON.parse(text[0]!.text as string));
   if (envelope.structuredContent !== undefined) same(envelope.structuredContent, payload, "public payload representations differ");
+  if (typeof payload.output === "object" && payload.output !== null &&
+      (payload.output as Record<string, unknown>).response_view === "passage") conflict("unexpected JSON passage response");
   if (envelope.isError === true || !payload.ok) return { responseState: "public_error" as const, output: null, transportError: null };
   // Only the saved Protocol 14–18 archive reader may expand the old object
   // format. Raw envelopes/transcripts remain untouched. Remove with those captures.
