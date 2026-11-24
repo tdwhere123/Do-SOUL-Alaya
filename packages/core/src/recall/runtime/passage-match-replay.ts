@@ -19,6 +19,14 @@ import { encodeIndexResults, encodeRecallPageResponse } from "./recall-page-enco
 import { deliveryBudgetOf, type RecallPageFit } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
+import {
+  PASSAGE_FRAGMENT_CAP_LADDER,
+  collectDeliveredIntervalsByRoot,
+  findEarliestIntersectingOccurrence,
+  mergeIntervals,
+  subtractIntervals,
+  type ByteInterval
+} from "./passage-match-intervals.js";
 
 type ProjectPassageRecallOptions = NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>;
 export type PassageItemEnrichment = NonNullable<ProjectPassageRecallOptions["enrichmentByEntryKey"]>[string];
@@ -318,7 +326,7 @@ function encodeSettledBaseWire(
     active_constraints_completeness: request.governance?.completeness ?? "incomplete",
     degradation_reason: null
   });
-  return { usedRowBytes, baseWire };
+  return { baseResults, usedRowBytes, baseWire };
 }
 
 function applySettledSurfaceProjection(
@@ -481,89 +489,147 @@ function verifyExpectedSettledBase(
   return null;
 }
 
+function verifySingleEnrichmentAttempt(
+  attempt: PassagePageEnrichmentAttempt,
+  entry: InformationIndex["entries"][number],
+  payloadAvailable: boolean,
+  deliveredByRoot: Map<string, ByteInterval[]>,
+  completeEndByRoot: ReadonlyMap<string, number>
+): string | null {
+  if (
+    !payloadAvailable ||
+    entry.target.kind !== "source_evidence" ||
+    entry.target.root_kind !== "source_record" ||
+    entry.target.root_id !== attempt.root_id ||
+    entry.target.span === undefined
+  ) {
+    return "passage_enrichment attempt target differs from index entry";
+  }
+  const navLoc = entry.navigation?.location;
+  if (
+    !isNonNegSafeInt(attempt.base_span.content_start) ||
+    !isNonNegSafeInt(attempt.base_span.content_end) ||
+    !isNonNegSafeInt(attempt.match.start_byte) ||
+    !isNonNegSafeInt(attempt.match.end_byte) ||
+    attempt.match.end_byte <= attempt.match.start_byte ||
+    navLoc === undefined ||
+    attempt.match.start_byte !== navLoc.start_byte ||
+    attempt.match.end_byte !== navLoc.end_byte ||
+    attempt.base_span.content_start !== entry.target.span.content_start ||
+    attempt.base_span.content_end !== entry.target.span.content_end
+  ) {
+    return "passage_enrichment attempt span or match differs from index entry";
+  }
+  const rootKey = sourceEvidenceRootKey(entry.target);
+  const delivered = deliveredByRoot.get(rootKey) ?? [];
+  const completeEnd = completeEndByRoot.get(rootKey);
+  const effectiveMatchEnd = completeEnd === undefined ? attempt.match.end_byte : Math.min(attempt.match.end_byte, completeEnd);
+  const unreadMatchSub = subtractIntervals({ start: attempt.match.start_byte, end: effectiveMatchEnd }, delivered);
+  if (unreadMatchSub.length === 0) {
+    return "passage_enrichment attempt match is already covered or beyond complete extent";
+  }
+  let overlapStart = 0;
+  let overlapEnd = 0;
+  let unreadOccSpan: ByteInterval | undefined;
+  if (attempt.verified_occurrence !== undefined) {
+    const occ = attempt.verified_occurrence;
+    if (
+      typeof occ.occurrence_id !== "string" ||
+      !isNonNegSafeInt(occ.start_byte) ||
+      !isNonNegSafeInt(occ.end_byte) ||
+      occ.end_byte <= occ.start_byte ||
+      (occ.recorded_role !== null && typeof occ.recorded_role !== "string")
+    ) {
+      return "passage_enrichment attempt verified_occurrence is malformed";
+    }
+    const earliest = findEarliestIntersectingOccurrence(
+      [{ occurrence_id: occ.occurrence_id, start_byte: occ.start_byte, end_byte: occ.end_byte, role: occ.recorded_role }],
+      unreadMatchSub
+    );
+    if (earliest === undefined) {
+      return "passage_enrichment attempt verified_occurrence does not intersect unread match";
+    }
+    overlapStart = earliest.overlapStart;
+    overlapEnd = earliest.overlapEnd;
+    unreadOccSpan = subtractIntervals({ start: occ.start_byte, end: occ.end_byte }, delivered)
+      .find((sub) => overlapStart >= sub.start && overlapStart < sub.end);
+    if (unreadOccSpan === undefined) {
+      return "passage_enrichment attempt verified_occurrence lacks unread span at match overlap";
+    }
+  }
+  if (attempt.open_at !== undefined) {
+    if (
+      !isNonNegSafeInt(attempt.open_at) ||
+      unreadOccSpan === undefined ||
+      attempt.open_at < overlapStart ||
+      attempt.open_at >= overlapEnd ||
+      attempt.open_at < unreadOccSpan.start ||
+      attempt.open_at >= unreadOccSpan.end
+    ) {
+      return "passage_enrichment attempt open_at outside unread match overlap";
+    }
+  }
+  if (attempt.accepted_fragment !== undefined) {
+    const frag = attempt.accepted_fragment;
+    if (
+      unreadOccSpan === undefined ||
+      !isNonNegSafeInt(frag.start_byte) ||
+      !isNonNegSafeInt(frag.end_byte) ||
+      !isNonNegSafeInt(frag.bytes) ||
+      typeof frag.text_sha256 !== "string" ||
+      frag.bytes <= 0 ||
+      frag.bytes > PASSAGE_FRAGMENT_CAP_LADDER[0] ||
+      frag.end_byte - frag.start_byte !== frag.bytes ||
+      frag.start_byte < unreadOccSpan.start ||
+      frag.end_byte > unreadOccSpan.end ||
+      Math.min(frag.end_byte, overlapEnd) <= Math.max(frag.start_byte, overlapStart)
+    ) {
+      return "passage_enrichment attempt accepted_fragment outside unread match overlap";
+    }
+    if (attempt.open_at !== undefined && attempt.open_at >= frag.start_byte && attempt.open_at < frag.end_byte) {
+      return "passage_enrichment attempt open_at already covered by accepted_fragment";
+    }
+    deliveredByRoot.set(rootKey, mergeIntervals([...delivered, { start: frag.start_byte, end: frag.end_byte }]));
+  }
+  return null;
+}
+
 function verifyEnrichmentEntriesAgainstAttempts(
   settledIndex: InformationIndex,
+  baseResults: ReturnType<typeof encodeIndexResults>,
   byEntryKey: Readonly<Record<string, PassageItemEnrichment>>,
   attempts: readonly PassagePageEnrichmentAttempt[]
 ): string | null {
-  const entryByKey = new Map(settledIndex.entries.map((entry) => [indexEntryCacheKey(entry), entry] as const));
+  const entryByKey = new Map(
+    settledIndex.entries.map((entry, idx) => [indexEntryCacheKey(entry), { entry, idx }] as const)
+  );
+  const { deliveredByRoot, completeEndByRoot } = collectDeliveredIntervalsByRoot(settledIndex.entries, baseResults);
   const attemptByKey = new Map<string, PassagePageEnrichmentAttempt>();
   for (const attempt of attempts) {
     if (attemptByKey.has(attempt.entry_key)) {
       return "passage_enrichment duplicate attempt entry_key";
     }
-    const entry = entryByKey.get(attempt.entry_key);
-    if (entry === undefined) {
+    const found = entryByKey.get(attempt.entry_key);
+    if (found === undefined) {
       return "passage_enrichment attempt references unknown index entry";
     }
-    if (entry.target.kind !== "source_evidence" || entry.target.root_id !== attempt.root_id || entry.target.span === undefined) {
-      return "passage_enrichment attempt target differs from index entry";
-    }
-    const navLoc = entry.navigation?.location;
-    if (
-      !isNonNegSafeInt(attempt.base_span.content_start) ||
-      !isNonNegSafeInt(attempt.base_span.content_end) ||
-      !isNonNegSafeInt(attempt.match.start_byte) ||
-      !isNonNegSafeInt(attempt.match.end_byte) ||
-      attempt.match.end_byte <= attempt.match.start_byte ||
-      navLoc === undefined ||
-      attempt.match.start_byte !== navLoc.start_byte ||
-      attempt.match.end_byte !== navLoc.end_byte ||
-      attempt.base_span.content_start !== entry.target.span.content_start ||
-      attempt.base_span.content_end !== entry.target.span.content_end
-    ) {
-      return "passage_enrichment attempt span or match differs from index entry";
-    }
-    if (attempt.verified_occurrence !== undefined) {
-      const occ = attempt.verified_occurrence;
-      if (
-        typeof occ.occurrence_id !== "string" ||
-        !isNonNegSafeInt(occ.start_byte) ||
-        !isNonNegSafeInt(occ.end_byte) ||
-        occ.end_byte <= occ.start_byte ||
-        occ.end_byte <= attempt.match.start_byte ||
-        occ.start_byte >= attempt.match.end_byte ||
-        (occ.recorded_role !== null && typeof occ.recorded_role !== "string")
-      ) {
-        return "passage_enrichment attempt verified_occurrence is malformed";
-      }
-    }
-    if (attempt.open_at !== undefined) {
-      const occ = attempt.verified_occurrence;
-      if (
-        !isNonNegSafeInt(attempt.open_at) ||
-        occ === undefined ||
-        attempt.open_at < occ.start_byte ||
-        attempt.open_at >= occ.end_byte
-      ) {
-        return "passage_enrichment attempt open_at outside verified_occurrence";
-      }
-    }
-    if (attempt.accepted_fragment !== undefined) {
-      const occ = attempt.verified_occurrence;
-      const frag = attempt.accepted_fragment;
-      if (
-        occ === undefined ||
-        !isNonNegSafeInt(frag.start_byte) ||
-        !isNonNegSafeInt(frag.end_byte) ||
-        !isNonNegSafeInt(frag.bytes) ||
-        typeof frag.text_sha256 !== "string" ||
-        frag.bytes <= 0 ||
-        frag.end_byte - frag.start_byte !== frag.bytes ||
-        frag.start_byte < occ.start_byte ||
-        frag.end_byte > occ.end_byte
-      ) {
-        return "passage_enrichment attempt accepted_fragment outside verified_occurrence";
-      }
-    }
+    const attemptError = verifySingleEnrichmentAttempt(
+      attempt,
+      found.entry,
+      baseResults[found.idx]?.payload_available === true,
+      deliveredByRoot,
+      completeEndByRoot
+    );
+    if (attemptError !== null) return attemptError;
     attemptByKey.set(attempt.entry_key, attempt);
   }
   const fragmentsByRoot = new Map<string, number>();
   for (const [entryKey, entryEnrich] of Object.entries(byEntryKey)) {
-    const entry = entryByKey.get(entryKey);
-    if (entry === undefined) {
+    const found = entryByKey.get(entryKey);
+    if (found === undefined) {
       return "passage_enrichment references unknown index entry";
     }
+    const entry = found.entry;
     const hasFrags = entryEnrich.extra_fragments !== undefined && entryEnrich.extra_fragments.length > 0;
     if (entryEnrich.open_at === undefined && !hasFrags) {
       return "passage_enrichment entry is empty";
@@ -633,7 +699,7 @@ export function verifyPassageEnrichmentReplay(
     }
     const baseMismatch = verifyExpectedSettledBase(capture, request, expectedFit);
     if (baseMismatch !== null) return { valid: false, reason: baseMismatch };
-    const { usedRowBytes, baseWire } = encodeSettledBaseWire(
+    const { baseResults, usedRowBytes, baseWire } = encodeSettledBaseWire(
       settled_base,
       allowance.max_total_tokens,
       representation.first_recorded_message_only,
@@ -690,7 +756,7 @@ export function verifyPassageEnrichmentReplay(
         return { valid: false, reason: "passage_enrichment exceeds row budget" };
       }
     }
-    const entryError = verifyEnrichmentEntriesAgainstAttempts(settled_base.index, by_entry_key, attempts);
+    const entryError = verifyEnrichmentEntriesAgainstAttempts(settled_base.index, baseResults, by_entry_key, attempts);
     if (entryError !== null) return { valid: false, reason: entryError };
     return { valid: true, passage: enrichedPassage };
   } catch (error) {

@@ -862,4 +862,182 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       verifyPassageEnrichmentReplay(driftedDepCapture, pageAttempt.request, pageAttempt.request_digest, expectedFitWithoutDeps).valid
     ).toBe(false);
   });
+
+  it("rejects forged fragments and open_at offsets outside the unread bound match even with consistent hashes", async () => {
+    const { verifyPassageEnrichmentReplay } = await import("../../../recall/runtime/passage-match-replay.js");
+    const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
+    const { recallRetentionBytes } = await import("../../../recall/runtime/recall-execution-retention.js");
+    const { encodeIndexResults, encodeRecallPageResponse } = await import("../../../recall/runtime/recall-page-encoding.js");
+    const { fieldContractSha256 } = await import("../../../shared/field-hash.js");
+    const { projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
+
+    const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
+    const gap = "0123456789ab";
+    const m2 = "Melanie: Found key pottery fact here inside a long assistant message! " + "x".repeat(2500);
+    const body = m1 + gap + m2;
+    const m1End = 171;
+    const m2Start = 183;
+    const bodyBytes = Buffer.byteLength(body, "utf8");
+    const doc: MockDoc = {
+      id: "replay-match-bounds-doc",
+      body,
+      messageEnds: [m1End, bodyBytes],
+      occurrences: [
+        { start: 0, end: m1End, role: "user" },
+        { start: m2Start, end: bodyBytes, role: "assistant" }
+      ],
+      match: { start_byte: 220, end_byte: 240 }
+    };
+
+    const attempts: RecallPageAttempt[] = [];
+    const req = makeRequest(doc, {
+      delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 500_000 },
+      observe_page_attempt: (cap) => { attempts.push(cap()); }
+    });
+    runConditionalFieldRecallWithReceipt(req);
+    const pageAttempt = attempts.at(-1)!;
+    const capture = pageAttempt.passage_enrichment!;
+    expect(capture).toBeDefined();
+    expect(verifyPassageEnrichmentReplay(capture, pageAttempt.request, pageAttempt.request_digest).valid).toBe(true);
+
+    const entryKey = Object.keys(capture.by_entry_key)[0]!;
+    const baseWire = encodeRecallPageResponse({
+      delivery_id: `delivery_${preparedDeliveryId(pageAttempt.request_digest, capture.settled_base.index)}`,
+      index: capture.settled_base.index,
+      results: encodeIndexResults(
+        capture.settled_base.index,
+        new Map(capture.settled_base.previews),
+        capture.allowance.max_total_tokens,
+        capture.settled_base.metadata
+      ),
+      active_constraints: [],
+      active_constraints_count: null,
+      active_constraints_completeness: "incomplete",
+      degradation_reason: null
+    });
+
+    const rebuildWithConsistentHashes = (
+      byEntryKey: typeof capture.by_entry_key,
+      nextAttempts: typeof capture.attempts
+    ) => {
+      const passage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: byEntryKey });
+      const json = JSON.stringify(passage);
+      const text = renderPassageRecallText(passage);
+      return {
+        ...capture,
+        by_entry_key: byEntryKey,
+        attempts: nextAttempts,
+        representation: {
+          ...capture.representation,
+          final_passage_json_bytes: Buffer.byteLength(json, "utf8"),
+          final_passage_text_bytes: Buffer.byteLength(text, "utf8"),
+          final_passage_sha256: fieldContractSha256(json),
+          final_passage_text_sha256: fieldContractSha256(text),
+          enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
+        }
+      };
+    };
+
+    // Variant 1: Forged fragment [900, 920) inside occurrence [183, bodyBytes) but outside match [220, 240) -> REJECTED!
+    const forgedText = "x".repeat(20);
+    const { open_at: _omitOpenAt, ...baseAttempt } = capture.attempts[0]!;
+    const forgedFragCapture = rebuildWithConsistentHashes(
+      {
+        [entryKey]: {
+          extra_fragments: [
+            { start_byte: 900, end_byte: 920, text: forgedText, recorded_role: "assistant" }
+          ]
+        }
+      },
+      [
+        {
+          ...baseAttempt,
+          accepted_fragment: {
+            start_byte: 900,
+            end_byte: 920,
+            bytes: 20,
+            text_sha256: fieldContractSha256(forgedText)
+          }
+        }
+      ]
+    );
+    expect(
+      verifyPassageEnrichmentReplay(forgedFragCapture, pageAttempt.request, pageAttempt.request_digest).valid
+    ).toBe(false);
+
+    // Variant 2: Forged open_at=900 inside occurrence [183, bodyBytes) but outside match [220, 240) -> REJECTED!
+    const { accepted_fragment: _omitFrag, ...openOnlyAttempt } = baseAttempt;
+    const forgedOpenAtCapture = rebuildWithConsistentHashes(
+      { [entryKey]: { open_at: 900 } },
+      [{ ...openOnlyAttempt, open_at: 900 }]
+    );
+    expect(
+      verifyPassageEnrichmentReplay(forgedOpenAtCapture, pageAttempt.request, pageAttempt.request_digest).valid
+    ).toBe(false);
+
+    // Variant 3: Valid open_at=220 inside unread match overlap [220, 240) with consistent hashes -> ACCEPTED!
+    const validOpenAtCapture = rebuildWithConsistentHashes(
+      { [entryKey]: { open_at: 220 } },
+      [{ ...openOnlyAttempt, open_at: 220 }]
+    );
+    expect(
+      verifyPassageEnrichmentReplay(validOpenAtCapture, pageAttempt.request, pageAttempt.request_digest).valid
+    ).toBe(true);
+
+    // Variant 4: Partially-delivered match [100, 240) inside occurrence [100, bodyBytes) where base covers [0, 171):
+    // open_at=120 lies inside match AND occurrence, yet inside already-delivered base bytes -> REJECTED!
+    const partialDoc: MockDoc = {
+      id: "replay-partial-delivered-doc",
+      body,
+      messageEnds: [m1End, bodyBytes],
+      occurrences: [{ start: 100, end: bodyBytes, role: "assistant" }],
+      match: { start_byte: 100, end_byte: 240 }
+    };
+    const partialAttempts: RecallPageAttempt[] = [];
+    runConditionalFieldRecallWithReceipt(
+      makeRequest(partialDoc, {
+        delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 500_000 },
+        observe_page_attempt: (cap) => { partialAttempts.push(cap()); }
+      })
+    );
+    const partialAttempt = partialAttempts.at(-1)!;
+    const partialCapture = partialAttempt.passage_enrichment!;
+    expect(verifyPassageEnrichmentReplay(partialCapture, partialAttempt.request, partialAttempt.request_digest).valid).toBe(true);
+    const partialEntryKey = Object.keys(partialCapture.by_entry_key)[0]!;
+    const partialWire = encodeRecallPageResponse({
+      delivery_id: `delivery_${preparedDeliveryId(partialAttempt.request_digest, partialCapture.settled_base.index)}`,
+      index: partialCapture.settled_base.index,
+      results: encodeIndexResults(
+        partialCapture.settled_base.index,
+        new Map(partialCapture.settled_base.previews),
+        partialCapture.allowance.max_total_tokens,
+        partialCapture.settled_base.metadata
+      ),
+      active_constraints: [],
+      active_constraints_count: null,
+      active_constraints_completeness: "incomplete",
+      degradation_reason: null
+    });
+    const forgedDeliveredByKey = { [partialEntryKey]: { open_at: 120 } };
+    const forgedDeliveredPassage = projectPassageRecallResponse(partialWire, { enrichmentByEntryKey: forgedDeliveredByKey });
+    const forgedDeliveredJson = JSON.stringify(forgedDeliveredPassage);
+    const forgedDeliveredText = renderPassageRecallText(forgedDeliveredPassage);
+    const { accepted_fragment: _omitPartialFrag, open_at: _omitPartialOpen, ...partialBaseAttempt } = partialCapture.attempts[0]!;
+    const forgedDeliveredCapture = {
+      ...partialCapture,
+      by_entry_key: forgedDeliveredByKey,
+      attempts: [{ ...partialBaseAttempt, open_at: 120 }],
+      representation: {
+        ...partialCapture.representation,
+        final_passage_json_bytes: Buffer.byteLength(forgedDeliveredJson, "utf8"),
+        final_passage_text_bytes: Buffer.byteLength(forgedDeliveredText, "utf8"),
+        final_passage_sha256: fieldContractSha256(forgedDeliveredJson),
+        final_passage_text_sha256: fieldContractSha256(forgedDeliveredText),
+        enrichment_retention_bytes: recallRetentionBytes(forgedDeliveredByKey)
+      }
+    };
+    expect(
+      verifyPassageEnrichmentReplay(forgedDeliveredCapture, partialAttempt.request, partialAttempt.request_digest).valid
+    ).toBe(false);
+  });
 });

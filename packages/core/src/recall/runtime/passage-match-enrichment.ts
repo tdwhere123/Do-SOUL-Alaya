@@ -6,11 +6,12 @@ import {
   type IndexEntry
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
-import { encodeIndexResults, encodeRecallPageResponse } from "./recall-page-encoding.js";
+import type { encodeRecallPageResponse } from "./recall-page-encoding.js";
 import type { RecallPageFit } from "./recall-page-fit.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import {
   PASSAGE_FRAGMENT_CAP_LADDER,
+  collectDeliveredIntervalsByRoot,
   findEarliestIntersectingOccurrence,
   mergeIntervals,
   readMatchSourceWindow,
@@ -180,34 +181,6 @@ function buildPassageEnrichmentCapture(params: Readonly<{
       enrichment_retention_bytes: tracker.retainedEnrichmentBytes
     }
   };
-}
-
-function collectDeliveredIntervalsByRoot(
-  entries: readonly IndexEntry[],
-  baseResults: ReturnType<typeof encodeIndexResults>
-): Readonly<{
-  readonly deliveredByRoot: Map<string, ByteInterval[]>;
-  readonly completeEndByRoot: Map<string, number>;
-}> {
-  const deliveredByRoot = new Map<string, ByteInterval[]>();
-  const completeEndByRoot = new Map<string, number>();
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i]!;
-    if (baseResults[i]?.payload_available !== true) continue;
-    if (entry.target.kind !== "source_evidence" || entry.target.span === undefined) continue;
-    const rootKey = sourceEvidenceRootKey(entry.target);
-    const { content_start, content_end, content_complete } = entry.target.span;
-    if (content_end > content_start) {
-      const list = deliveredByRoot.get(rootKey) ?? [];
-      list.push({ start: content_start, end: content_end });
-      deliveredByRoot.set(rootKey, mergeIntervals(list));
-    }
-    if (content_complete) {
-      const prev = completeEndByRoot.get(rootKey);
-      if (prev === undefined || content_end > prev) completeEndByRoot.set(rootKey, content_end);
-    }
-  }
-  return { deliveredByRoot, completeEndByRoot };
 }
 
 function processEntryForEnrichment(params: Readonly<{

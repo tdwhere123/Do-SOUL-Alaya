@@ -376,6 +376,13 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(sourceIdx).toBeGreaterThanOrEqual(0);
   const sourceEntry = targetAttempt.index.entries[sourceIdx]!;
   const baseSpan = sourceEntry.target.span!;
+  if (baseSpan.content_complete) {
+    sourceEntry.target.span = { ...baseSpan, content_complete: false };
+    withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.target.span = {
+      ...baseSpan,
+      content_complete: false
+    };
+  }
   const fragStart = baseSpan.content_end + 16;
   const fragText = "Pottery!";
   const fragBytes = Buffer.byteLength(fragText, "utf8");
