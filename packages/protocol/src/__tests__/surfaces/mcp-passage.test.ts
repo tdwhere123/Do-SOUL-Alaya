@@ -510,7 +510,7 @@ describe("passage response_view protocol contract", () => {
     });
     const emptyPassage = projectPassageRecallResponse(emptyWire);
     expect(emptyPassage.items).toEqual([]);
-    expect(renderPassageRecallText(emptyPassage)).toContain('"empty recall page: no matching items"');
+    expect(renderPassageRecallText(emptyPassage)).toContain('"empty recall page: no items delivered on this page"');
 
     const omittedWire = SoulMemorySearchResponseWireSchema.parse({
       delivery_id: "delivery_omitted",
@@ -774,7 +774,7 @@ describe("passage response_view protocol contract", () => {
     expect(rendered1).toContain(`[GAP | bytes ${frag1End}..${frag2Start} | unread interior]`);
     expect(rendered1).toContain(`[GAP | bytes ${frag2End}.. | unread suffix]`);
     expect(rendered1).toContain(`open_at=${frag2End}`);
-    expect(rendered1).toContain("session=S1 | prev=R01 | next=R17 | has_prev=true | has_next=unknown");
+    expect(rendered1).toContain("session=S1 | prev_turn=R01 | next=R17 | has_next=unknown");
   });
 
   it("treats literal [empty source] and [payload omitted] prose with payload_available: true as literal bytes and handles 0-byte empty sources", () => {
@@ -942,7 +942,7 @@ describe("passage response_view protocol contract", () => {
     expect(JSON.stringify(retractionPage.product_updates)).not.toContain("ws-secret");
     const renderedRetraction = renderPassageRecallText(retractionPage);
     expect(renderedRetraction).toContain("[UPDATE retraction | target=source_evidence");
-    expect(renderedRetraction).not.toContain("no matching items");
+    expect(renderedRetraction).not.toContain("no items delivered on this page");
 
     // Visible source product_update receives page label without leaking root_id/content_digest.
     const visibleUpdateWire = SoulMemorySearchResponseWireSchema.parse({

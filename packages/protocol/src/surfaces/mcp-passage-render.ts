@@ -1,31 +1,24 @@
 import { AlayaError } from "../shared/alaya-error.js";
+import { utf8ByteLength } from "../shared/utf8-byte-length.js";
 import { sourceDisclosure } from "../recall/source-disclosure.js";
 import {
-  SoulOpenPointerPassageResponseSchema,
-  SoulRecallPassageResponseSchema,
-  type PassageContinuity,
-  type PassageCoverage,
-  type PassageDependencyExposure,
-  type PassageDirectoryEntry,
-  type PassageGovernedItem,
-  type PassageItem,
-  type PassageProductUpdate,
-  type PassageSharedQualifiers,
-  type PassageSourceDisclosure,
-  type PassageSourceItem,
-  type SoulOpenPointerPassageResponse,
-  type SoulRecallPassageResponse
+  SoulOpenPointerPassageResponseSchema, SoulRecallPassageResponseSchema,
+  type PassageContinuity, type PassageCoverage, type PassageDependencyExposure,
+  type PassageDirectoryEntry, type PassageGovernedItem, type PassageItem,
+  type PassageProductUpdate, type PassageSharedQualifiers, type PassageSourceDisclosure,
+  type PassageSourceItem, type SoulOpenPointerPassageResponse, type SoulRecallPassageResponse
 } from "./mcp-passage.js";
 
 const UNSAFE_LINE_AND_BIDI_RE = /[\u0085\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/gu;
 const SAFE_HEADER_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/u;
 
+function escapeUnsafeLineAndBidi(text: string): string {
+  return text.replace(UNSAFE_LINE_AND_BIDI_RE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /** JSON-quotes text and escapes Unicode line separators and bidi control characters. */
 export function quotePassageText(value: string): string {
-  return JSON.stringify(value).replace(
-    UNSAFE_LINE_AND_BIDI_RE,
-    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`
-  );
+  return escapeUnsafeLineAndBidi(JSON.stringify(value));
 }
 
 function headerToken(value: string): string {
@@ -37,21 +30,23 @@ export function renderPassageRecallText(response: SoulRecallPassageResponse): st
   const validated = SoulRecallPassageResponseSchema.parse(response);
   const lines: string[] = [formatRecallHeader(validated)];
   appendRecallMetaLines(lines, validated);
-  const hasDirectory = validated.directory !== undefined && validated.directory.length > 0;
+  const dir = validated.directory;
+  const hasDirectory = dir !== undefined && dir.length > 0;
   const hasUpdates = validated.product_updates !== undefined && validated.product_updates.length > 0;
   if (validated.items.length === 0 && !hasDirectory && !hasUpdates) {
-    lines.push(`  ! ${quotePassageText("empty recall page: no matching items")}`);
+    lines.push(`  ! ${quotePassageText("empty recall page: no items delivered on this page")}`);
   }
-  for (const item of validated.items) {
-    appendPassageItemLines(lines, item);
-  }
+  for (const item of validated.items) appendPassageItemLines(lines, item, true);
   if (hasDirectory) {
-    lines.push(
-      `[DIRECTORY | count=${validated.directory!.length} | note="derived navigation summaries; open with soul.open_pointer"]`
-    );
-    for (const entry of validated.directory!) {
-      appendDirectoryLines(lines, entry);
+    const hoisting = analyzeDirectoryHoisting(dir);
+    const dirBanner = ["DIRECTORY", `count=${dir.length}`];
+    if (hoisting.uniformProducer !== undefined) dirBanner.push(`all_derived:${hoisting.uniformProducer}`);
+    if (hoisting.uniformOpening !== undefined) {
+      dirBanner.push(`all_openings=${formatAttributionStatus("quoted", hoisting.uniformOpening.recorded_role)}`);
     }
+    dirBanner.push('note="derived navigation summaries; open with soul.open_pointer"');
+    lines.push(`[${dirBanner.join(" | ")}]`);
+    for (const entry of dir) appendDirectoryLines(lines, entry, hoisting);
   }
   return lines.join("\n");
 }
@@ -64,7 +59,7 @@ export function renderPassageOpenPointerText(response: SoulOpenPointerPassageRes
   if (validated.label !== undefined) parts.push(`label=${validated.label}`);
   if (validated.as_of !== undefined) parts.push(`as_of=${headerToken(validated.as_of)}`);
   const lines: string[] = [`[${parts.join(" | ")}]`];
-  appendPassageItemLines(lines, validated.item);
+  appendPassageItemLines(lines, validated.item, false);
   for (const adj of validated.adjacent ?? []) {
     const adjParts = [`ADJ ${adj.relation}`, `step=${adj.step}`];
     if (adj.delivery_id !== undefined) adjParts.push(`delivery_id=${headerToken(adj.delivery_id)}`);
@@ -73,7 +68,7 @@ export function renderPassageOpenPointerText(response: SoulOpenPointerPassageRes
       adjParts.push(`source_target=${quotePassageText(JSON.stringify(adj.passage.source_target))}`);
     }
     lines.push(`[${adjParts.join(" | ")}]`);
-    appendPassageItemLines(lines, adj.passage);
+    appendPassageItemLines(lines, adj.passage, false);
   }
   return lines.join("\n");
 }
@@ -88,13 +83,9 @@ export function renderPassageToolOutputText(
 }
 
 function formatRecallHeader(response: SoulRecallPassageResponse): string {
-  const parts = [
-    "PASSAGE PAGE v1",
-    `delivery_id=${headerToken(response.delivery_id)}`
-  ];
+  const parts = ["PASSAGE PAGE v1", `delivery_id=${headerToken(response.delivery_id)}`];
   if (response.as_of !== undefined) parts.push(`as_of=${headerToken(response.as_of)}`);
-  parts.push(`total_count=${response.total_count}`);
-  parts.push(`items=${response.items.length}`);
+  parts.push(`total_count=${response.total_count}`, `items=${response.items.length}`);
   if (response.directory !== undefined) parts.push(`directory=${response.directory.length}`);
   if (response.page_purpose !== undefined) parts.push(`purpose=${response.page_purpose}`);
   if (response.order_status !== undefined) parts.push(`order=${response.order_status}`);
@@ -113,25 +104,18 @@ function appendRecallMetaLines(lines: string[], response: SoulRecallPassageRespo
   }
   if (response.active_constraints !== undefined && response.active_constraints.length > 0) {
     const count = response.active_constraints_count ?? response.active_constraints.length;
-    const comp = response.active_constraints_completeness === undefined
-      ? ""
-      : ` | completeness=${response.active_constraints_completeness}`;
+    const comp = response.active_constraints_completeness === undefined ? "" : ` | completeness=${response.active_constraints_completeness}`;
     lines.push(`[ACTIVE CONSTRAINTS | count=${count}${comp}]`);
-    for (const c of response.active_constraints) {
-      lines.push(`  ! ${quotePassageText(`[${c.object_kind}:${c.object_id}] ${c.content}`)}`);
-    }
+    for (const c of response.active_constraints) lines.push(`  ! ${quotePassageText(`[${c.object_kind}:${c.object_id}] ${c.content}`)}`);
   } else if (response.active_constraints_completeness === "incomplete") {
     lines.push(`  ! ${quotePassageText("active_constraints_completeness: incomplete")}`);
   }
   if (response.shared_qualifiers !== undefined) {
     lines.push(formatSharedQualifiers(response.shared_qualifiers));
-    if (response.shared_qualifiers.semantic_dependencies !== undefined) {
-      appendDependencyLines(lines, response.shared_qualifiers.semantic_dependencies, "shared ");
-    }
+    const sharedDeps = response.shared_qualifiers.semantic_dependencies;
+    if (sharedDeps !== undefined && !isTrivialUnknownDeps(sharedDeps)) appendDependencyLines(lines, sharedDeps, "shared ");
   }
-  if (response.product_updates !== undefined && response.product_updates.length > 0) {
-    appendProductUpdateLines(lines, response.product_updates);
-  }
+  if (response.product_updates !== undefined && response.product_updates.length > 0) appendProductUpdateLines(lines, response.product_updates);
   if (response.continuation !== undefined && response.continuation !== null) {
     lines.push(
       `[CONTINUATION | next_page=true | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)} | continuation_json=${quotePassageText(JSON.stringify(response.continuation))}]`
@@ -166,11 +150,22 @@ function appendProductUpdateLines(lines: string[], updates: readonly PassageProd
   }
 }
 
+function isTrivialUnknownDeps(exposure: PassageDependencyExposure): boolean {
+  return exposure.status === "unknown" &&
+    exposure.prerequisites.length === 0 &&
+    exposure.roots.every((r) => r.dependencies === undefined && r.previously_delivered !== true);
+}
+
+function quoteRootTuples(roots: PassageDependencyExposure["roots"]): string {
+  return escapeUnsafeLineAndBidi(JSON.stringify(roots.map((r) => [r.occurrence_id, r.utf8_span[0], r.utf8_span[1]] as const)));
+}
+
 function formatSharedQualifiers(shared: PassageSharedQualifiers): string {
   const parts = ["SHARED QUALIFIERS"];
   if (shared.source_disclosure !== undefined) parts.push(...disclosureParts(shared.source_disclosure));
   if (shared.semantic_dependencies !== undefined) {
     parts.push(`semantic_dependencies=${shared.semantic_dependencies.status}`);
+    if (isTrivialUnknownDeps(shared.semantic_dependencies)) parts.push(`roots=${quoteRootTuples(shared.semantic_dependencies.roots)}`);
   }
   return `[${parts.join(" | ")}]`;
 }
@@ -201,26 +196,22 @@ function disclosureParts(d: PassageSourceDisclosure): string[] {
   return parts;
 }
 
-function appendPassageItemLines(lines: string[], item: PassageItem): void {
-  if (item.kind === "source_passage") {
-    appendSourceItemLines(lines, item);
-  } else {
-    appendGovernedItemLines(lines, item);
-  }
+function appendPassageItemLines(lines: string[], item: PassageItem, isRecallPage: boolean): void {
+  if (item.kind === "source_passage") appendSourceItemLines(lines, item, isRecallPage);
+  else appendGovernedItemLines(lines, item);
 }
 
-function appendSourceItemLines(lines: string[], item: PassageSourceItem): void {
-  lines.push(formatSourceItemHeader(item));
+function appendSourceItemLines(lines: string[], item: PassageSourceItem, isRecallPage: boolean): void {
+  lines.push(formatSourceItemHeader(item, isRecallPage));
   if (item.source_disclosure !== undefined) {
     const parts = disclosureParts(item.source_disclosure);
     if (parts.length > 0) lines.push(`[QUALIFIERS | ${parts.join(" | ")}]`);
   }
   appendCommonAnnotations(lines, item);
-  if (item.semantic_dependencies !== undefined &&
-      (item.semantic_dependencies.status !== "complete" ||
-        item.semantic_dependencies.roots.length > 0 ||
-        item.semantic_dependencies.prerequisites.length > 0)) {
-    appendDependencyLines(lines, item.semantic_dependencies);
+  const deps = item.semantic_dependencies;
+  if (deps !== undefined && !(isRecallPage && isTrivialUnknownDeps(deps)) &&
+      (deps.status !== "complete" || deps.roots.length > 0 || deps.prerequisites.length > 0)) {
+    appendDependencyLines(lines, deps);
   }
   if (!item.payload_available) {
     lines.push(`  ! ${quotePassageText("payload_available: false (source bytes omitted; open via soul.open_pointer)")}`);
@@ -276,19 +267,26 @@ function appendDependencyLines(
   }
 }
 
-function formatSourceItemHeader(item: PassageSourceItem): string {
+function formatSourceItemHeader(item: PassageSourceItem, isRecallPage: boolean): string {
   const head = item.label ?? (item.rank !== undefined ? `#${item.rank}` : "SOURCE");
   const parts = [head];
-  if (item.rank !== undefined && item.label !== undefined) parts.push(`rank=${item.rank}`);
-  parts.push("kind=source_passage");
+  if (isRecallPage) {
+    parts.push(item.rank !== undefined ? `source#${item.rank}` : "source");
+  } else {
+    if (item.rank !== undefined && item.label !== undefined) parts.push(`rank=${item.rank}`);
+    parts.push("kind=source_passage");
+  }
   parts.push(`time=${formatDisclosedTime(item.source_time)}`);
   if (item.recorded_role !== undefined) parts.push(`role=${headerToken(item.recorded_role)}`);
-  parts.push(...coverageParts(item.coverage));
+  parts.push(...coverageParts(item.coverage, isRecallPage));
   if (item.open_at !== undefined) parts.push(`open_at=${item.open_at}`);
   if (item.match !== undefined) parts.push(`match=${item.match.start_byte}..${item.match.end_byte}`);
   if (item.support !== undefined) parts.push(`support=${item.support.start_byte}..${item.support.end_byte}`);
   if (item.source_target !== undefined) parts.push(`source_target=${quotePassageText(JSON.stringify(item.source_target))}`);
-  parts.push(...continuityParts(item.continuity));
+  parts.push(...continuityParts(item.continuity, isRecallPage));
+  if (isRecallPage && item.semantic_dependencies !== undefined && isTrivialUnknownDeps(item.semantic_dependencies)) {
+    parts.push("deps=unknown", `roots=${quoteRootTuples(item.semantic_dependencies.roots)}`);
+  }
   return `[${parts.join(" | ")}]`;
 }
 
@@ -389,55 +387,83 @@ function appendCommonAnnotations(
   }
 }
 
-function appendDirectoryLines(lines: string[], entry: PassageDirectoryEntry): void {
+interface DirectoryHoisting {
+  readonly uniformProducer?: PassageDirectoryEntry["producer"];
+  readonly uniformOpening?: { readonly recorded_role?: string };
+}
+
+function analyzeDirectoryHoisting(directory: readonly PassageDirectoryEntry[]): DirectoryHoisting {
+  if (directory.length < 2) return {};
+  const first = directory[0]!;
+  const uniformProducer = directory.every((e) => e.producer === first.producer) ? first.producer : undefined;
+  const firstAttr = first.attribution;
+  const canHoistOpening = firstAttr?.status === "quoted" && firstAttr.opening_quote !== undefined &&
+    directory.every((e) => e.attribution?.status === "quoted" &&
+      e.attribution.opening_quote !== undefined && e.attribution.recorded_role === firstAttr.recorded_role);
+  return {
+    ...(uniformProducer === undefined ? {} : { uniformProducer }),
+    ...(canHoistOpening ? { uniformOpening: { recorded_role: firstAttr.recorded_role } } : {})
+  };
+}
+
+function formatAttributionStatus(status: "quoted" | "unavailable", recordedRole?: string): string {
+  return recordedRole === undefined ? status : `${status}(${headerToken(recordedRole)})`;
+}
+
+function appendDirectoryLines(lines: string[], entry: PassageDirectoryEntry, hoisting: DirectoryHoisting): void {
   const parts = [
     `DIR ${entry.label}`,
     `date=${entry.date === null ? "unknown" : headerToken(entry.date)}`,
-    `derived:${entry.producer}`,
+    ...(hoisting.uniformProducer === undefined ? [`derived:${entry.producer}`] : []),
     `in_pool=${String(entry.in_pool)}`,
-    ...continuityParts(entry.continuity)
+    ...continuityParts(entry.continuity, true)
   ];
-  if (entry.attribution !== undefined) {
-    const role = entry.attribution.recorded_role === undefined
-      ? ""
-      : `(${headerToken(entry.attribution.recorded_role)})`;
-    parts.push(`attribution=${entry.attribution.status}${role}`);
+  if (hoisting.uniformOpening === undefined && entry.attribution !== undefined) {
+    parts.push(`attribution=${formatAttributionStatus(entry.attribution.status, entry.attribution.recorded_role)}`);
   }
+  const openingQuote = entry.attribution?.opening_quote;
+  const quotedOpening = openingQuote === undefined ? undefined : quotePassageText(openingQuote);
+  const elideDuplicateLine = entry.producer === "first-message" && entry.attribution?.status === "quoted" &&
+    openingQuote !== undefined && quotedOpening !== undefined && !entry.line.includes("\n") &&
+    entry.line === openingQuote && utf8ByteLength(`\n  > ${quotedOpening}`) > utf8ByteLength(" | line=opening");
+  if (elideDuplicateLine) parts.push("line=opening");
   lines.push(`[${parts.join(" | ")}]`);
-  if (entry.attribution?.opening_quote !== undefined) {
-    lines.push(`  | ${quotePassageText(entry.attribution.opening_quote)}`);
-  }
-  for (const line of entry.line.split("\n")) {
-    lines.push(`  > ${quotePassageText(line)}`);
+  if (quotedOpening !== undefined) lines.push(`  | ${quotedOpening}`);
+  if (!elideDuplicateLine) {
+    for (const line of entry.line.split("\n")) lines.push(`  > ${quotePassageText(line)}`);
   }
 }
 
-function coverageParts(coverage: PassageCoverage): string[] {
+function coverageParts(coverage: PassageCoverage, isRecallPage: boolean): string[] {
   const bytesLabel = coverage.covered_intervals.length > 0
     ? `bytes ${coverage.covered_intervals.map((iv) => `${iv.start_byte}..${iv.end_byte}`).join(",")}`
-    : coverage.requested_offset !== undefined
-      ? `bytes ${coverage.requested_offset}..${coverage.requested_offset}`
-      : "bytes none";
+    : coverage.requested_offset !== undefined ? `bytes ${coverage.requested_offset}..${coverage.requested_offset}` : "bytes none";
   const parts = [bytesLabel, `extent=${coverage.retained_extent}`];
-  if (coverage.original_fidelity !== "original_body") {
-    parts.push(`fidelity=${coverage.original_fidelity}`);
+  if (coverage.original_fidelity !== "original_body") parts.push(`fidelity=${coverage.original_fidelity}`);
+  if (isRecallPage && coverage.more_before === false && coverage.more_after === false && coverage.next_offset === null) {
+    parts.push("retained_complete");
+  } else {
+    parts.push(
+      `more_before=${String(coverage.more_before)}`,
+      `more_after=${String(coverage.more_after)}`,
+      `next_offset=${coverage.next_offset === null ? "null" : String(coverage.next_offset)}`
+    );
   }
-  parts.push(
-    `more_before=${String(coverage.more_before)}`,
-    `more_after=${String(coverage.more_after)}`,
-    `next_offset=${coverage.next_offset === null ? "null" : String(coverage.next_offset)}`
-  );
   return parts;
 }
 
-function continuityParts(continuity: PassageContinuity | undefined): string[] {
+function continuityParts(continuity: PassageContinuity | undefined, isRecallPage: boolean): string[] {
   if (continuity === undefined) return [];
   const parts: string[] = [];
   if (continuity.session_alias !== undefined) parts.push(`session=${headerToken(continuity.session_alias)}`);
-  if (continuity.prev_label !== undefined) parts.push(`prev=${continuity.prev_label}`);
-  if (continuity.next_label !== undefined) parts.push(`next=${continuity.next_label}`);
-  if (continuity.has_prev_turn !== undefined) parts.push(`has_prev=${String(continuity.has_prev_turn)}`);
-  if (continuity.has_next_turn !== undefined) parts.push(`has_next=${String(continuity.has_next_turn)}`);
+  const mergePrev = isRecallPage && continuity.prev_label !== undefined && continuity.has_prev_turn === true;
+  const mergeNext = isRecallPage && continuity.next_label !== undefined && continuity.has_next_turn === true;
+  if (mergePrev) parts.push(`prev_turn=${continuity.prev_label}`);
+  else if (continuity.prev_label !== undefined) parts.push(`prev=${continuity.prev_label}`);
+  if (mergeNext) parts.push(`next_turn=${continuity.next_label}`);
+  else if (continuity.next_label !== undefined) parts.push(`next=${continuity.next_label}`);
+  if (!mergePrev && continuity.has_prev_turn !== undefined) parts.push(`has_prev=${String(continuity.has_prev_turn)}`);
+  if (!mergeNext && continuity.has_next_turn !== undefined) parts.push(`has_next=${String(continuity.has_next_turn)}`);
   return parts;
 }
 
