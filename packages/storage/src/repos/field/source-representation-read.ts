@@ -51,7 +51,7 @@ allowance: SourceRecordReadAllowance = {}) {
         OR json_valid(origin.source_representation_json) != 1 THEN 1
       ELSE ${boundedTextBlobExpr(repKindExpr, 32)}
     END AS representation_kind,
-    typeof(origin.source_body) = 'text' AS body_available,
+    CASE typeof(origin.source_body) WHEN 'text' THEN 1 WHEN 'null' THEN 0 ELSE -1 END AS body_available,
     (SELECT ${boundedTextBlobExpr("record_id", 71)} FROM source_records INDEXED BY idx_source_records_current
       WHERE workspace_id = origin.workspace_id AND source_id = origin.source_id
       ORDER BY ${currentOrder} LIMIT 1) AS current_identity
@@ -66,7 +66,10 @@ allowance: SourceRecordReadAllowance = {}) {
     const byteLen = (v: unknown) => v instanceof Uint8Array ? v.byteLength : 0;
     metadataBytes += byteLen(row.identity) + byteLen(row.workspace_id) + byteLen(row.scope_class) +
       byteLen(row.representation_kind) + byteLen(row.current_identity) + DEPENDENCY_ROW_FIXED_BYTES;
-    if (row.identity === null || row.workspace_id === null || row.current_identity === null) { unavailable = true; return null; }
+    if (row.identity === null || row.workspace_id === null || row.current_identity === null || row.body_available === -1) {
+      unavailable = true;
+      return null;
+    }
     try {
       const identity = decodeStrictBlob(row.identity)!;
       const workspaceId = decodeStrictBlob(row.workspace_id)!;

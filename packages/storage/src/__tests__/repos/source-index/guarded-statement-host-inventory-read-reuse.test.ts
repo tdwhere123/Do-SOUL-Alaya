@@ -476,5 +476,38 @@ describe("guarded statement and host-inventory compiled reads", () => {
       ...HOST_ALLOWANCE
     }).status).toBe("unavailable");
     expect(blobDepEnv.records.findCurrentBounded(WORKSPACE, blobDepProj.source_id, 64)?.record?.source_body).toBeNull();
+
+    // Changing only an origin's source_body storage class from TEXT to BLOB must mark the dependency
+    // unavailable (preserving non-zero bodyBytes and page.unavailable === true), distinct from SQL NULL.
+    const blobBodyEnv = setup();
+    const blobBodyOrigin = publishSource(blobBodyEnv, "Origin dependency body", "blob-body-origin");
+    const blobBodyProj = publishSource(blobBodyEnv, "Origin dependency body", "blob-body-proj", {
+      recorded_at: "2026-08-17T00:00:01.000Z",
+      source_representation: { kind: "canonical_projection", source_record_ids: [blobBodyOrigin.record_id] }
+    });
+    blobBodyEnv.database.connection.prepare(
+      "UPDATE source_records SET source_body = CAST(source_body AS BLOB) WHERE workspace_id = ? AND record_id = ?"
+    ).run(WORKSPACE, blobBodyOrigin.record_id);
+    expect(readSourceProjectionDependencies(blobBodyEnv.database, blobBodyProj, CURRENT_SOURCE_RECORD_ORDER)).toMatchObject({
+      available: false, unavailable: true
+    });
+    const blobBodyPage = blobBodyEnv.records.listPageBounded(
+      WORKSPACE, { afterRecordedAt: blobBodyOrigin.recorded_at, afterRecordId: blobBodyOrigin.record_id, limit: 10 }, 64
+    );
+    expect(blobBodyPage.rows).toHaveLength(1);
+    expect(blobBodyPage.rows[0]?.record?.source_body).toBeNull();
+    expect(blobBodyPage.rows[0]?.bodyBytes).toBeGreaterThan(0);
+    expect(blobBodyPage.unavailable).toBe(true);
+    blobBodyEnv.database.connection.prepare(
+      "UPDATE source_records SET source_body = NULL WHERE workspace_id = ? AND record_id = ?"
+    ).run(WORKSPACE, blobBodyOrigin.record_id);
+    expect(readSourceProjectionDependencies(blobBodyEnv.database, blobBodyProj, CURRENT_SOURCE_RECORD_ORDER)).toMatchObject({
+      available: false, unavailable: false
+    });
+    const nullBodyPage = blobBodyEnv.records.listPageBounded(
+      WORKSPACE, { afterRecordedAt: blobBodyOrigin.recorded_at, afterRecordId: blobBodyOrigin.record_id, limit: 10 }, 64
+    );
+    expect(nullBodyPage.rows[0]?.bodyBytes).toBe(0);
+    expect(nullBodyPage.unavailable).toBe(false);
   });
 });
