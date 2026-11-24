@@ -10,9 +10,14 @@ export const SOURCE_RECORD_METADATA_COLUMNS = ["record_id", "workspace_id", "sou
 export const CURRENT_SOURCE_RECORD_ORDER = "alaya_utc_order_key(source_records.recorded_at) DESC, source_records.record_id DESC";
 
 export type SourceRecordReadAllowance = Readonly<{ workLimit?: number; nativeByteLimit?: number }>;
-// Worst-case UTF-8 byte length of JSON.stringify(row) for one dependency lookup:
-// 5 bounded text columns (71+256+32+32+71 = 462 stored bytes) * 6 B/byte JSON control-char escape + 128 B framing = 2,900 B <= 3,072 B.
-export const SOURCE_DEPENDENCY_METADATA_RESERVATION = 3072;
+// Max raw bytes per dependency lookup: 5 bounded BLOB-cast columns (71+256+32+32+71 = 462 B) + 64 B framing = 526 B <= 1,024 B.
+export const SOURCE_DEPENDENCY_METADATA_RESERVATION = 1024;
+const DEPENDENCY_ROW_FIXED_BYTES = 64;
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
+
+function decodeStrictBlob(value: Uint8Array | null): string | null {
+  return value === null ? null : UTF8_STRICT.decode(value);
+}
 
 /** SQLite supplies bounded facts; the shared source contract owns dependency eligibility. */
 export function readSourceProjectionDependencies(database: Pick<StorageDatabase, "connection">, source: Pick<SourceRecordIdentity,
@@ -29,28 +34,40 @@ allowance: SourceRecordReadAllowance = {}) {
     return { available: false, work: 0, metadataBytes: 0, rowsRead: 0, resourceLimited: true, unavailable: false };
   }
   const statement = database.connection.prepare(`SELECT
-    CASE WHEN octet_length(origin.record_id) <= 71 THEN origin.record_id END AS identity,
-    CASE WHEN octet_length(origin.workspace_id) <= 256 THEN origin.workspace_id END AS workspace_id,
-    CASE WHEN octet_length(origin.scope_class) <= 32 THEN origin.scope_class END AS scope_class,
+    CASE WHEN octet_length(origin.record_id) <= 71 THEN CAST(origin.record_id AS BLOB) END AS identity,
+    CASE WHEN octet_length(origin.workspace_id) <= 256 THEN CAST(origin.workspace_id AS BLOB) END AS workspace_id,
+    CASE WHEN octet_length(origin.scope_class) <= 32 THEN CAST(origin.scope_class AS BLOB) END AS scope_class,
     CASE WHEN octet_length(json_extract(origin.source_representation_json, '$.kind')) <= 32
-      THEN json_extract(origin.source_representation_json, '$.kind') END AS representation_kind,
+      THEN CAST(json_extract(origin.source_representation_json, '$.kind') AS BLOB) END AS representation_kind,
     octet_length(origin.source_body) IS NOT NULL AS body_available,
-    (SELECT CASE WHEN octet_length(record_id) <= 71 THEN record_id END FROM source_records INDEXED BY idx_source_records_current
+    (SELECT CASE WHEN octet_length(record_id) <= 71 THEN CAST(record_id AS BLOB) END FROM source_records INDEXED BY idx_source_records_current
       WHERE workspace_id = origin.workspace_id AND source_id = origin.source_id
       ORDER BY ${currentOrder} LIMIT 1) AS current_identity
     FROM source_records origin WHERE origin.workspace_id = ? AND origin.record_id = ? LIMIT 1`);
   let metadataBytes = 0, rowsRead = 0, unavailable = false;
   const facts = representation.source_record_ids.map((id): SourceProjectionDependencyState => {
-    const row = statement.get(source.workspace_id, id) as { identity: string | null; workspace_id: string | null;
-      scope_class: SourceRecordIdentity["scope_class"]; representation_kind: "original_body" | "retained_excerpt" | "canonical_projection" | null;
-      body_available: number; current_identity: string | null } | undefined;
+    const row = statement.get(source.workspace_id, id) as { identity: Uint8Array | null; workspace_id: Uint8Array | null;
+      scope_class: Uint8Array | null; representation_kind: Uint8Array | null;
+      body_available: number; current_identity: Uint8Array | null } | undefined;
     if (row === undefined) return null;
     rowsRead++;
-    metadataBytes += Buffer.byteLength(JSON.stringify(row), "utf8");
+    metadataBytes += (row.identity?.byteLength ?? 0) + (row.workspace_id?.byteLength ?? 0) +
+      (row.scope_class?.byteLength ?? 0) + (row.representation_kind?.byteLength ?? 0) +
+      (row.current_identity?.byteLength ?? 0) + DEPENDENCY_ROW_FIXED_BYTES;
     if (row.identity === null || row.workspace_id === null || row.current_identity === null) { unavailable = true; return null; }
-    return { identity: row.identity, workspace_id: row.workspace_id, scope_class: row.scope_class,
-      current_identity: row.current_identity, body_available: row.body_available === 1,
-      ...(row.representation_kind === null ? {} : { source_representation: { kind: row.representation_kind } }) };
+    try {
+      const identity = decodeStrictBlob(row.identity)!;
+      const workspaceId = decodeStrictBlob(row.workspace_id)!;
+      const scopeClass = decodeStrictBlob(row.scope_class) as SourceRecordIdentity["scope_class"];
+      const representationKind = decodeStrictBlob(row.representation_kind) as "original_body" | "retained_excerpt" | "canonical_projection" | null;
+      const currentIdentity = decodeStrictBlob(row.current_identity)!;
+      return { identity, workspace_id: workspaceId, scope_class: scopeClass,
+        current_identity: currentIdentity, body_available: row.body_available === 1,
+        ...(representationKind === null ? {} : { source_representation: { kind: representationKind } }) };
+    } catch {
+      unavailable = true;
+      return null;
+    }
   });
   return { available: !unavailable && sourceProjectionDependenciesAvailable(source, facts), work: requiredWork,
     metadataBytes, rowsRead, resourceLimited: false, unavailable };

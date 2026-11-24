@@ -303,7 +303,28 @@ describe("guarded statement and host-inventory compiled reads", () => {
       olderEnv.database.close({ optimize: false });
     }
 
-    // Canonical projection dependency with control-character-escaped 192-byte workspace_id must never exceed memoryLimit.
+    // Selected row with malformed 512-byte non-UTF-8 TEXT operator_id crosses SQLite as bounded BLOB,
+    // rejects strict UTF-8 decoding as invalid without 3x expansion, and stays strictly within tight limits.
+    const malformedMetaEnv = setup();
+    const malformedMetaInput = publishMessages(malformedMetaEnv);
+    malformedMetaEnv.database.connection.prepare(
+      "UPDATE source_records SET operator_id = CAST(? AS TEXT) WHERE workspace_id = ? AND record_id = ?"
+    ).run(Buffer.alloc(512, 0xff), WORKSPACE, malformedMetaInput.record.record_id);
+    const storedMalformedOp = malformedMetaEnv.database.connection.prepare(
+      "SELECT typeof(operator_id) AS kind, octet_length(operator_id) AS bytes FROM source_records WHERE workspace_id = ? AND record_id = ?"
+    ).get(WORKSPACE, malformedMetaInput.record.record_id) as { kind: string; bytes: number };
+    expect(storedMalformedOp).toEqual({ kind: "text", bytes: 512 });
+    const malformedMetaLimits = { nativeByteLimit: 1100, memoryLimit: 3300, workLimit: 2300 };
+    const malformedMetaResult = malformedMetaEnv.records.readHostInventory(hostInput(malformedMetaInput, malformedMetaLimits));
+    expect(malformedMetaResult.status).toBe("invalid");
+    expect(malformedMetaResult.rowsRead).toBe(1);
+    expect(malformedMetaResult.nativeBytes).toBeGreaterThan(512);
+    expect(malformedMetaResult.nativeBytes).toBeLessThanOrEqual(malformedMetaLimits.nativeByteLimit);
+    expect(malformedMetaResult.memory).toBeLessThanOrEqual(malformedMetaLimits.memoryLimit);
+    expect(malformedMetaResult.work).toBeLessThanOrEqual(malformedMetaLimits.workLimit);
+
+    // Canonical projection dependency with control-character-escaped 192-byte workspace_id stays strictly
+    // within the 1,024 B reservation without JSON-escape inflation and refuses cleanly 1 byte below it.
     const projEnv = setup();
     const ctrlWorkspace = "\u0001".repeat(192);
     seedWorkspaces(projEnv.database, [ctrlWorkspace]);
@@ -326,10 +347,10 @@ describe("guarded statement and host-inventory compiled reads", () => {
     expect(projFull.status).toBe("unknown");
     const headerMem = 3 * ((projFull.memory - projFull.nativeBytes) / 2);
     const depBytes = projFull.memory - headerMem;
-    expect(depBytes).toBeGreaterThan(1024);
-    expect(depBytes).toBeLessThanOrEqual(3072);
-    // Tight memory leaving only 1,024 B after header must refuse cleanly instead of overrunning by JSON escapes.
-    const tightDepLimits = {
+    expect(depBytes).toBeGreaterThan(192);
+    expect(depBytes).toBeLessThanOrEqual(1024);
+    // 1 byte below the 1,024 B reservation refuses cleanly without overrunning memoryLimit.
+    const belowDepLimits = {
       workspaceId: ctrlWorkspace,
       recordId: projRecord.record_id,
       sourceVersion: projRecord.source_version,
@@ -337,15 +358,15 @@ describe("guarded statement and host-inventory compiled reads", () => {
       authorizedScopes: null,
       nativeByteLimit: 100_000,
       workLimit: 100_000,
-      memoryLimit: headerMem + 1024
+      memoryLimit: headerMem + 1023
     };
-    const depLimited = projEnv.records.readHostInventory(tightDepLimits);
+    const depLimited = projEnv.records.readHostInventory(belowDepLimits);
     expect(depLimited.status).toBe("resource_limited");
-    expect(depLimited.memory).toBeLessThanOrEqual(tightDepLimits.memoryLimit);
-    expect(depLimited.nativeBytes).toBeLessThanOrEqual(tightDepLimits.nativeByteLimit);
-    expect(depLimited.work).toBeLessThanOrEqual(tightDepLimits.workLimit);
-    // At the exact 3,072 B dependency reservation, the dependency is admitted and stays strictly within memoryLimit.
-    const exactDepLimits = { ...tightDepLimits, memoryLimit: headerMem + 3072 };
+    expect(depLimited.memory).toBeLessThanOrEqual(belowDepLimits.memoryLimit);
+    expect(depLimited.nativeBytes).toBeLessThanOrEqual(belowDepLimits.nativeByteLimit);
+    expect(depLimited.work).toBeLessThanOrEqual(belowDepLimits.workLimit);
+    // At the exact 1,024 B dependency reservation, the dependency is admitted and stays strictly within memoryLimit.
+    const exactDepLimits = { ...belowDepLimits, memoryLimit: headerMem + 1024 };
     const depAdmitted = projEnv.records.readHostInventory(exactDepLimits);
     expect(depAdmitted.status).toBe("unknown");
     expect(depAdmitted.memory).toBeLessThanOrEqual(exactDepLimits.memoryLimit);
