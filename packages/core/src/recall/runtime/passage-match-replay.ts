@@ -499,16 +499,20 @@ function verifyEnrichmentEntriesAgainstAttempts(
     if (entry.target.kind !== "source_evidence" || entry.target.root_id !== attempt.root_id || entry.target.span === undefined) {
       return "passage_enrichment attempt target differs from index entry";
     }
+    const navLoc = entry.navigation?.location;
     if (
       !isNonNegSafeInt(attempt.base_span.content_start) ||
       !isNonNegSafeInt(attempt.base_span.content_end) ||
       !isNonNegSafeInt(attempt.match.start_byte) ||
       !isNonNegSafeInt(attempt.match.end_byte) ||
       attempt.match.end_byte <= attempt.match.start_byte ||
+      navLoc === undefined ||
+      attempt.match.start_byte !== navLoc.start_byte ||
+      attempt.match.end_byte !== navLoc.end_byte ||
       attempt.base_span.content_start !== entry.target.span.content_start ||
       attempt.base_span.content_end !== entry.target.span.content_end
     ) {
-      return "passage_enrichment attempt span differs from index entry";
+      return "passage_enrichment attempt span or match differs from index entry";
     }
     if (attempt.verified_occurrence !== undefined) {
       const occ = attempt.verified_occurrence;
@@ -517,6 +521,8 @@ function verifyEnrichmentEntriesAgainstAttempts(
         !isNonNegSafeInt(occ.start_byte) ||
         !isNonNegSafeInt(occ.end_byte) ||
         occ.end_byte <= occ.start_byte ||
+        occ.end_byte <= attempt.match.start_byte ||
+        occ.start_byte >= attempt.match.end_byte ||
         (occ.recorded_role !== null && typeof occ.recorded_role !== "string")
       ) {
         return "passage_enrichment attempt verified_occurrence is malformed";

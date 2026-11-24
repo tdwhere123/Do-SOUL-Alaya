@@ -737,6 +737,25 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       verifyPassageEnrichmentReplay(malformedOffset as never, pageAttempt.request, pageAttempt.request_digest).valid
     ).toBe(false);
 
+    // (a3) Mutating attempt.match to disagree with the settled index entry's navigation.location MUST fail!
+    const wrongMatch = JSON.parse(JSON.stringify(capture)) as Record<string, unknown>;
+    ((wrongMatch.attempts as Record<string, unknown>[])[0]!).match = { start_byte: 0, end_byte: 1 };
+    expect(
+      verifyPassageEnrichmentReplay(wrongMatch as never, pageAttempt.request, pageAttempt.request_digest).valid
+    ).toBe(false);
+
+    // (a4) A verified_occurrence disjoint from attempt.match MUST also fail!
+    const disjointOcc = JSON.parse(JSON.stringify(capture)) as Record<string, unknown>;
+    const disjointAttempt = (disjointOcc.attempts as Record<string, unknown>[])[0]!;
+    disjointAttempt.verified_occurrence = {
+      ...(disjointAttempt.verified_occurrence as Record<string, unknown>),
+      start_byte: 0,
+      end_byte: 10
+    };
+    expect(
+      verifyPassageEnrichmentReplay(disjointOcc as never, pageAttempt.request, pageAttempt.request_digest).valid
+    ).toBe(false);
+
     // (b) Adding open_at that its attempt never recorded — EVEN WITH recomputed passage hashes — MUST fail!
     const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
     const forgedByEntryKey = {

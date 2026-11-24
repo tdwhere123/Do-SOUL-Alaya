@@ -362,12 +362,48 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(poolCapture).toEqual(original);
 
   // Simulator replay validates non-empty `passage_enrichment` against replayed fit/budget and rejects content/attempt/budget tampering.
-  const firstAttempt = poolCapture.page_attempts[0]!.attempts.at(-1)!;
   const { verifyPassageEnrichmentReplay } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
+  const { fitProjectedRecallPage } = await import("../../../../../../packages/core/dist/recall/runtime/recall-page-fit.js");
   const { preparedDeliveryId } = await import("../../../../../../packages/core/dist/recall/runtime/index-continuation.js");
   const { recallRetentionBytes } = await import("../../../../../../packages/core/dist/recall/runtime/recall-execution-retention.js");
   const { fieldContractSha256 } = await import("@do-soul/alaya-core");
-  const { indexEntryCacheKey, projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
+  const { SourceSemanticResourceLedger, indexEntryCacheKey, projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
+  const withEnrichmentCapture = structuredClone(poolCapture);
+  const targetAttempt = withEnrichmentCapture.page_attempts[0]!.attempts.at(-1)!;
+  const sourceIdx = targetAttempt.index.entries.findIndex((e: {
+    target: { kind: string; span?: { content_end: number; content_complete: boolean } };
+  }) => e.target.kind === "source_evidence" && e.target.span !== undefined);
+  expect(sourceIdx).toBeGreaterThanOrEqual(0);
+  const sourceEntry = targetAttempt.index.entries[sourceIdx]!;
+  const baseSpan = sourceEntry.target.span!;
+  const fragStart = baseSpan.content_end + 16;
+  const fragText = "Pottery!";
+  const fragBytes = Buffer.byteLength(fragText, "utf8");
+  const fragEnd = fragStart + fragBytes;
+  const entryMatch = { start_byte: fragStart, end_byte: fragEnd + 64 };
+  sourceEntry.navigation = { ...sourceEntry.navigation, location: entryMatch };
+  withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.navigation = {
+    ...withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.navigation,
+    location: entryMatch
+  };
+  const refit = fitProjectedRecallPage({
+    index: targetAttempt.index,
+    previews: new Map(targetAttempt.previews),
+    metadata: targetAttempt.metadata,
+    request: targetAttempt.request,
+    request_digest: targetAttempt.request_digest,
+    meter: new SourceSemanticResourceLedger(targetAttempt.allowance),
+    ...(targetAttempt.first_recorded_message_only === true ? { first_recorded_message_only: true } : {})
+  });
+  expect(refit.fits).toBe(true);
+  targetAttempt.outcome = {
+    fits: refit.fits,
+    bytes: refit.bytes,
+    result_count: refit.result_count,
+    interruption: refit.interruption ?? null,
+    observation: refit.observation
+  };
+  const firstAttempt = targetAttempt;
   const baseResults = encodeIndexResults(
     firstAttempt.index,
     new Map(firstAttempt.previews),
@@ -393,14 +429,7 @@ it("replays multiple native membership windows and keeps the final page past ten
   const basePassage = projectPassageRecallResponse(baseWire);
   const baseJsonBytes = Buffer.byteLength(JSON.stringify(basePassage), "utf8");
   const baseTextBytes = Buffer.byteLength(renderPassageRecallText(basePassage), "utf8");
-  const sourceEntry = firstAttempt.index.entries.find((e: { target: { kind: string; span?: { content_end: number; content_complete: boolean } } }) =>
-    e.target.kind === "source_evidence" && e.target.span !== undefined)!;
   const entryKey = indexEntryCacheKey(sourceEntry);
-  const baseSpan = sourceEntry.target.span;
-  const fragStart = baseSpan.content_end + 16;
-  const fragText = "Pottery!";
-  const fragBytes = Buffer.byteLength(fragText, "utf8");
-  const fragEnd = fragStart + fragBytes;
   const byEntryKey = {
     [entryKey]: {
       extra_fragments: [
@@ -415,11 +444,8 @@ it("replays multiple native membership windows and keeps the final page past ten
   };
   const enrichedPassage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: byEntryKey });
   const enrichedJson = JSON.stringify(enrichedPassage);
-  const enrichedText = renderPassageRecallText(enrichedPassage);
   const enrichedDelta = Math.max(fragBytes, Buffer.byteLength(enrichedJson, "utf8") - baseJsonBytes);
   const extraSlack = Math.max(0, firstAttempt.request.delivery_budget.max_total_tokens - usedRowBytes);
-  const withEnrichmentCapture = structuredClone(poolCapture);
-  const targetAttempt = withEnrichmentCapture.page_attempts[0]!.attempts.at(-1)!;
   const simUseFragment = extraSlack >= enrichedDelta;
   const simEnrichment = simUseFragment
     ? byEntryKey
@@ -450,7 +476,7 @@ it("replays multiple native membership windows and keeps the final page past ten
       {
         entry_key: entryKey,
         root_id: sourceEntry.target.root_id,
-        match: { start_byte: fragStart, end_byte: fragEnd },
+        match: { start_byte: entryMatch.start_byte, end_byte: entryMatch.end_byte },
         base_span: { content_start: baseSpan.content_start, content_end: baseSpan.content_end },
         verified_occurrence: {
           occurrence_id: "occ-late-1",
@@ -584,6 +610,11 @@ it("replays multiple native membership windows and keeps the final page past ten
   const tamperedBaseCapture = structuredClone(withEnrichmentCapture);
   tamperedBaseCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.settled_base.bytes += 1;
   expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: tamperedBaseCapture }, order)).toThrow("passage_enrichment replay differs");
+
+  // Tamper 5: Attempt match tampered vs settled index entry's navigation.location -> REJECTED by simulator!
+  const tamperedMatchCapture = structuredClone(withEnrichmentCapture);
+  tamperedMatchCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.attempts[0]!.match = { start_byte: 0, end_byte: 1 };
+  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: tamperedMatchCapture }, order)).toThrow("passage_enrichment replay differs");
 
   // Harness presence-vs-omission settlement disagreement -> MUST report partial with conflicting_delivery_settlement!
   const conflictObs = {
