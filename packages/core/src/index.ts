@@ -242,6 +242,7 @@ export type { SourceSemanticLibraryPackage } from "./recall/runtime/source-seman
 export { projectSourceSemanticQuerySupport } from "@do-soul/alaya-protocol";
 export { sourceSemanticSupportExtent } from "./memory/evidence-create/source-semantic-support-window.js";
 export { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex, type RecallPageSourceMetadata } from "./recall/runtime/recall-page-encoding.js";
+export { passageEnrichmentRowCharge } from "./recall/runtime/passage-match-budget.js";
 export { RecallEnvelopeFraming } from "./recall/runtime/recall-envelope-framing.js";
 export { framingInterruption as recallFramingInterruption, pageResourceRefusal as recallPageResourceRefusal } from "./recall/runtime/recall-page-fit.js";
 export {

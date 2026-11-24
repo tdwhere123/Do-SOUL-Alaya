@@ -1622,4 +1622,335 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
     expect(item0.open_at).toBe(200);
     expect(ackedEnrichment).toEqual({ [entryKey]: { open_at: 200 } });
   });
+
+  it("charges only inline fragments and not address-only open_at in daemon prepareFinalPassageResponse on mixed pages", async () => {
+    const { InformationIndexSchema, indexEntryCacheKey, projectPassageRecallResponse } = await import("@do-soul/alaya-protocol");
+    const { encodeIndexResults, encodeRecallPageResponse, passageEnrichmentRowCharge } = await import("@do-soul/alaya-core");
+    const { createRecallHandler } = await import("../../mcp-memory/recall/recall-usage-handlers.js");
+    const { SoulMemorySearchRequestSchema } = await import("@do-soul/alaya-protocol");
+
+    const mockDigest = `sha256:${"c".repeat(64)}`;
+    const makeEntry = (idx: number, rootId: string) => ({
+      schema_version: 1 as const,
+      hypothesis_id: `h-${idx}`,
+      output_binding: `b-${idx}`,
+      role: "requested" as const,
+      association_milligrades: 1000,
+      claim: "unknown" as const,
+      explanation_ids: [],
+      target: {
+        kind: "source_evidence" as const,
+        workspace_id: WS,
+        root_kind: "source_record" as const,
+        root_id: rootId,
+        source_version: "1",
+        content_digest: mockDigest,
+        evidence_object_id: null,
+        span: {
+          content_start: 0,
+          content_end: 40,
+          content_complete: false,
+          original_complete: false,
+          retained_extent: "body" as const
+        }
+      },
+      navigation: {
+        contract: "native-query-navigation.v1" as const, query_digest: mockDigest, view: "original" as const,
+        operator: "source_lexical" as const, ordinal: idx - 1, reference: rootId, location: { start_byte: 200, end_byte: 240 }
+      }
+    });
+    const mockIndex = InformationIndexSchema.parse({
+      schema_version: 1,
+      result_version: "ordinary-native-field.v16",
+      query_id: "q-daemon-mixed",
+      snapshot_id: mockDigest,
+      interpretation_id: "interp-daemon-mixed",
+      as_of: CLOCK,
+      order_status: "complete",
+      completeness: {
+        schema_version: 1, logical_index: "complete", transport: "complete", payload: "complete",
+        observed_coverage: "complete", representation: "complete"
+      },
+      continuation: null,
+      representation: {
+        schema_version: 1, policy: "construct_index_then_page_then_payload", identity_tie_break: "serialization",
+        page_budget: 2, disclosure_codec: "literal"
+      },
+      entries: [makeEntry(1, "root-mixed-1"), makeEntry(2, "root-mixed-2")]
+    });
+    const k1 = indexEntryCacheKey(mockIndex.entries[0]!);
+    const k2 = indexEntryCacheKey(mockIndex.entries[1]!);
+    const mixedEnrichment = {
+      [k1]: { open_at: 200, extra_fragments: [{ start_byte: 200, end_byte: 300, text: "M".repeat(100), recorded_role: "assistant" }] },
+      [k2]: { open_at: 500 }
+    };
+    const baseResults = encodeIndexResults(mockIndex, new Map([[k1, "A".repeat(40)], [k2, "B".repeat(40)]]), 4000, {});
+    const baseUsedRowBytes = baseResults.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
+    const deliveryUuid = "fae39cdd-589e-4d90-ba72-b245b9cd16ac";
+    const wire = encodeRecallPageResponse({
+      delivery_id: `delivery_${deliveryUuid}`,
+      index: mockIndex,
+      results: baseResults,
+      active_constraints: [],
+      active_constraints_count: 0,
+      active_constraints_completeness: "complete",
+      degradation_reason: null
+    });
+    const mixedJsonBytes = Buffer.byteLength(
+      JSON.stringify(projectPassageRecallResponse(wire, { enrichmentByEntryKey: mixedEnrichment })),
+      "utf8"
+    );
+    const noEnrichJsonBytes = Buffer.byteLength(JSON.stringify(projectPassageRecallResponse(wire)), "utf8");
+    const e1FragRowCharge = passageEnrichmentRowCharge({
+      enrichment: mixedEnrichment,
+      jsonBytes: mixedJsonBytes,
+      projectBaselineJsonBytes: (addrOnly) =>
+        Buffer.byteLength(
+          JSON.stringify(projectPassageRecallResponse(wire, addrOnly === undefined ? undefined : { enrichmentByEntryKey: addrOnly })),
+          "utf8"
+        )
+    });
+    expect(e1FragRowCharge).toBeLessThan(mixedJsonBytes - noEnrichJsonBytes);
+
+    const runDaemon = async (maxTotalTokens: number) => {
+      let acked: unknown;
+      const handlerDeps = {
+        ...createDeps(),
+        recallService: {
+          recall: async () => ({
+            candidates: baseResults,
+            index: mockIndex,
+            active_constraints: [],
+            active_constraints_count: 0,
+            active_constraints_completeness: "complete",
+            degradation_reason: null,
+            diagnostics: [],
+            passage_enrichment: mixedEnrichment,
+            execution_receipt: {
+              compile_input: { view: { delivery_budget: { max_total_tokens: maxTotalTokens, max_encoded_bytes: 500_000 } } }
+            },
+            acknowledge_delivery: async (_idx: unknown, _prev: unknown, settledEnrichment?: unknown) => {
+              acked = settledEnrichment;
+            }
+          })
+        } as never
+      };
+      const recall = createRecallHandler({ deps: handlerDeps, now: () => CLOCK, warn: vi.fn(), generateId: () => deliveryUuid });
+      const parsed = SoulRecallPassageResponseSchema.parse(await recall(
+        SoulMemorySearchRequestSchema.parse({
+          ...capableRecallConsumerDeclaration(),
+          query: "pottery",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          response_view: "passage",
+          result_kind_view: "source_only"
+        }),
+        { workspaceId: WS, agentTarget: "agent-test", sessionId: "sess-mixed", runId: "run-mixed" }
+      ));
+      return { parsed, acked };
+    };
+
+    // Exact E1 fragment charge fits both E1's fragment AND E2's open_at!
+    const fitMixed = await runDaemon(baseUsedRowBytes + e1FragRowCharge);
+    expect(fitMixed.parsed.items[0]).toMatchObject({ kind: "source_passage", fragments: expect.arrayContaining([expect.objectContaining({ start_byte: 200 })]) });
+    expect(fitMixed.parsed.items[1]).toMatchObject({ kind: "source_passage", open_at: 500 });
+    expect(fitMixed.acked).toEqual(mixedEnrichment);
+
+    // Zero row slack drops E1's fragment while retaining BOTH E1's and E2's open_at!
+    const fitZeroRow = await runDaemon(baseUsedRowBytes);
+    expect(fitZeroRow.parsed.items[0]).toMatchObject({ kind: "source_passage", open_at: 200 });
+    expect(fitZeroRow.parsed.items[1]).toMatchObject({ kind: "source_passage", open_at: 500 });
+    expect(fitZeroRow.acked).toEqual({ [k1]: { open_at: 200 }, [k2]: { open_at: 500 } });
+  });
+
+  it("emits verified open_at end-to-end through real SQLite and recall-read-worker when remaining memory is below 23,976 B and row slack is 0 B", async () => {
+    const { indexEntryCacheKey } = await import("@do-soul/alaya-protocol");
+    const { runConditionalFieldWorkerRecall } = await import("../../runtime/recall-read-worker/observer-operations.js");
+    const { createRecallReadWorkerRuntime } = await import("../../runtime/recall-read-worker/runtime.js");
+    const { SourceSemanticObserver, SourceSemanticObservationRequestSchema } = await import(
+      "../../runtime/recall-read-worker/source-semantic-observation.js"
+    );
+    const { verifyPassageEnrichmentReplay } = await import("../../../../../packages/core/src/recall/runtime/passage-match-replay.js");
+
+    const m1Text = "User: Intro turn ending neatly here. " + "a".repeat(134);
+    const m1Bytes = Buffer.byteLength(m1Text, "utf8"); // 171
+    const gap = "0123456789".repeat(10); // 100 -> m2 starts at 271
+    const m2Start = m1Bytes + 100;
+    const m2Body = "Melanie: Clay throwing starts next Tuesday in cedar studio! " + "z".repeat(3500);
+    const fullText = m1Text + gap + m2Body;
+    const totalBytes = Buffer.byteLength(fullText, "utf8");
+
+    const config = {
+      ...SIMULATED_CONFIGURATION,
+      profile: {
+        ...SIMULATED_CONFIGURATION.profile,
+        windowing: "utf8-byte-windows.v1" as const,
+        window_bytes: m2Start
+      }
+    };
+
+    await withIndexedSources(
+      [
+        {
+          id: "host-session:tight-mem-open-at:doc",
+          text: fullText,
+          eventTime: "2026-09-10T10:00:00.000Z",
+          vector: (chunkText) => (chunkText.includes("Clay throwing") ? [1, 0, 0] : [0, 1, 0])
+        }
+      ],
+      async (fixture) => {
+        const runtime = createRecallReadWorkerRuntime(fixture.database);
+        const queryText = "kiln ceramic workshop";
+        const preparedQuery = await fixture.prepareQuery({
+          navigation: queryText, signal: new AbortController().signal, remainingMs: () => 60_000
+        });
+        const basePayload = {
+          workspace_id: WS,
+          query_text: queryText,
+          prepared_query: preparedQuery,
+          snapshot_id: "snap-tight-open-at",
+          interpretation_clock: CLOCK,
+          as_of: CLOCK,
+          expires_at: "2099-01-01T00:00:00.000Z",
+          budget: {
+            schema_version: 1 as const,
+            work_units: 200_000,
+            memory_bytes: 200_000,
+            page_budget: 1,
+            finalization_reserve: 2_000,
+            min_envelope: 256
+          },
+          authorized_scopes: { mode: "named" as const, scopes: ["project" as const] },
+          enumeration_policy: "native_query" as const,
+          result_kind_view: "source_only" as const,
+          protocol_version: 1 as const,
+          supports_source_evidence: true as const,
+          response_view: "passage" as const,
+          delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 200_000 }
+        };
+
+        const baselineObserver = new SourceSemanticObserver(1, SourceSemanticObservationRequestSchema.parse({ capture_page_attempts: true }));
+        runConditionalFieldWorkerRecall(runtime, basePayload, { observer: baselineObserver });
+        const baselineAttempt = baselineObserver.finish("success").events.filter(e => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
+        const baselineEnrich = baselineAttempt.passage_enrichment!;
+        const targetMemory = 18_000;
+        const tightMemoryBudget = 200_000 - (baselineEnrich.allowance.remaining_memory_bytes - targetMemory);
+        let probeTokens = baselineEnrich.settled_base.used_row_bytes;
+        let tightRes!: ReturnType<typeof runConditionalFieldWorkerRecall>;
+        let tightAttempt!: RecallPageAttempt;
+        for (let step = 0; step < 4; step += 1) {
+          const obs = new SourceSemanticObserver(step + 2, SourceSemanticObservationRequestSchema.parse({ capture_page_attempts: true }));
+          tightRes = runConditionalFieldWorkerRecall(
+            runtime,
+            {
+              ...basePayload,
+              budget: { ...basePayload.budget, memory_bytes: tightMemoryBudget },
+              delivery_budget: { max_total_tokens: probeTokens, max_encoded_bytes: 200_000 }
+            },
+            { observer: obs }
+          );
+          tightAttempt = obs.finish("success").events.filter(e => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
+          const cap = tightAttempt.passage_enrichment!;
+          if (cap.allowance.max_total_tokens === cap.settled_base.used_row_bytes) break;
+          probeTokens = cap.settled_base.used_row_bytes;
+        }
+        const tightCapture = tightAttempt.passage_enrichment!;
+        expect(tightCapture.allowance.remaining_memory_bytes).toBeGreaterThan(4096);
+        expect(tightCapture.allowance.remaining_memory_bytes).toBeLessThan(23_976);
+        expect(tightCapture.allowance.max_total_tokens - tightCapture.settled_base.used_row_bytes).toBe(0);
+
+        const entryKey = indexEntryCacheKey(tightRes.index.entries[0]!);
+        expect(tightCapture.by_entry_key).toEqual({ [entryKey]: { open_at: m2Start } });
+        expect(tightCapture.attempts[0]).toMatchObject({
+          open_at: m2Start,
+          tried_caps: [],
+          read_window: { content_start: m2Start, content_end: m2Start + 64, bytes_read: 64 }
+        });
+
+        const meter = new SourceSemanticResourceLedger(tightAttempt.allowance);
+        const fit = fitProjectedRecallPage({
+          index: tightAttempt.index, previews: new Map(tightAttempt.previews), metadata: tightAttempt.metadata,
+          request: tightAttempt.request, request_digest: tightAttempt.request_digest, meter,
+          first_recorded_message_only: tightAttempt.first_recorded_message_only
+        });
+        const replayed = verifyPassageEnrichmentReplay(
+          tightCapture,
+          { ...tightAttempt.request, workspace_id: WS, authorized_scopes: ["project"], readers: passageReaders(fixture.database) },
+          tightAttempt.request_digest,
+          {
+            ...fit,
+            first_recorded_message_only: tightAttempt.first_recorded_message_only,
+            metadata: tightCapture.settled_base.metadata,
+            bytes: tightCapture.settled_base.bytes,
+            ...tightCapture.allowance
+          }
+        );
+        expect(replayed.valid).toBe(true);
+      },
+      config,
+      async (directory) => {
+        const dbFile = join(directory, "alaya.db");
+        const { database } = await createRecallRealStorage(() => undefined, dbFile);
+        try {
+          const stores = createSqliteFieldFormationStores({ database, repos: createDaemonFieldRepos({ database }) });
+          const admission = createAuditedSourceAdmission({
+            stores,
+            eventLogRepo: new SqliteEventLogRepo(database),
+            runtimeNotifier: { notifyEntry: async () => undefined },
+            sha256: fieldContractSha256
+          });
+          await admission.admit(
+            {
+              workspace_id: WS,
+              source_id: "host-session:tight-mem-open-at:doc",
+              source_version: "1",
+              content_bytes: fullText,
+              evidence_object_id: null,
+              recorded_at: CLOCK,
+              event_time: "2026-09-10T10:00:00.000Z",
+              valid_from: null,
+              valid_to: null,
+              speaker: "user",
+              scope_class: "project",
+              spans: [],
+              host_occurrences: [
+                {
+                  occurrence_id: "m1",
+                  utf8_span: [0, m1Bytes],
+                  role: "user",
+                  channel: null,
+                  author_ref: null,
+                  container_ref: null,
+                  upstream_message_ref: null,
+                  upstream_position: 0,
+                  completeness: "complete",
+                  fidelity: "original_bytes"
+                },
+                {
+                  occurrence_id: "m2",
+                  utf8_span: [m2Start, totalBytes],
+                  role: "assistant",
+                  channel: null,
+                  author_ref: null,
+                  container_ref: null,
+                  upstream_message_ref: null,
+                  upstream_position: 1,
+                  completeness: "complete",
+                  fidelity: "original_bytes"
+                }
+              ]
+            },
+            {
+              workspaceId: WS,
+              hostCapture: () => ({ namespace: "test", workspace_id: WS, producer: "test", basis: "pinned_dataset" })
+            }
+          );
+        } finally {
+          database.close();
+          closeCachedDatabase(dbFile);
+        }
+      }
+    );
+  }, 45_000);
 });

@@ -1,6 +1,6 @@
 import {
   assertRecallProductUpdateCompatibility,
-  encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex,
+  encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex, passageEnrichmentRowCharge,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
   type EventPublisher,
@@ -526,18 +526,20 @@ function prepareFinalPassageResponse(input: Readonly<{
       const textBytes = Buffer.byteLength(renderPassageRecallText(passage), "utf8");
       if (jsonBytes > maxEncodedBytes || textBytes > maxEncodedBytes) return undefined;
       if (enrichment !== undefined) {
-        const noEnrichPassage = projectPassageRecallResponse(wire, {
-          ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
-            ? { continuityByLabel: recallResult.continuity_by_label } : {}),
-          ...(opts.includeAttribution && recallResult.directory_attribution_by_label !== undefined
-            ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {})
+        const enrichRowCharge = passageEnrichmentRowCharge({
+          enrichment,
+          jsonBytes,
+          projectBaselineJsonBytes: (addressOnlyEnrichment) => {
+            const baselinePassage = projectPassageRecallResponse(wire, {
+              ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
+                ? { continuityByLabel: recallResult.continuity_by_label } : {}),
+              ...(opts.includeAttribution && recallResult.directory_attribution_by_label !== undefined
+                ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
+              ...(addressOnlyEnrichment === undefined ? {} : { enrichmentByEntryKey: addressOnlyEnrichment })
+            });
+            return Buffer.byteLength(JSON.stringify(baselinePassage), "utf8");
+          }
         });
-        const noEnrichJsonBytes = Buffer.byteLength(JSON.stringify(noEnrichPassage), "utf8");
-        const fragBytes = Object.values(enrichment).reduce(
-          (sum, entry) => sum + (entry.extra_fragments?.reduce((s, f) => s + (f.end_byte - f.start_byte), 0) ?? 0),
-          0
-        );
-        const enrichRowCharge = Math.max(fragBytes, Math.max(0, jsonBytes - noEnrichJsonBytes));
         if (enrichRowCharge > remainingRowBytes) return undefined;
       }
       return { wire, passage, enrichment, jsonBytes, textBytes };

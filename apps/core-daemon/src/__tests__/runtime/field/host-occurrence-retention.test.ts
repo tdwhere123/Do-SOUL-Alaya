@@ -138,8 +138,10 @@ it("preserves exact inventory through close/reopen and SQLite copy, then scrubs 
   expect((await copied.admission.admit(replay, { workspaceId: WS })).record).toEqual(first.record);
   const inventory = read(copied, first.record);
   expect(inventory.status).toBe("captured"); expect(inventory.inventory?.occurrences).toHaveLength(2);
-  expect(read(copied, first.record, { nativeByteLimit: 7863, workLimit: 262144, memoryLimit: 262144 }))
-    .toEqual({ status: "resource_limited", nativeBytes: 0, work: 0, memory: 0 });
+  expect(read(copied, first.record, { nativeByteLimit: 7863, workLimit: 262144, memoryLimit: 262144 }).status)
+    .toBe("captured");
+  expect(read(copied, first.record, { nativeByteLimit: 100, workLimit: 262144, memoryLimit: 262144 }))
+    .toEqual({ status: "resource_limited", nativeBytes: 0, work: 0, memory: 0, rowsRead: 0 });
   expect(copied.field.fieldRepos.records.readHostInventory({ workspaceId: WS, recordId: first.record.identity,
     sourceVersion: "wrong", contentDigest: first.record.content_digest, authorizedScopes: null,
     nativeByteLimit: 131072, workLimit: 262144, memoryLimit: 262144 }).status).toBe("unavailable");

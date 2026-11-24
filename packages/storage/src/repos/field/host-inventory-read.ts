@@ -10,7 +10,7 @@ import { readSourceProjectionDependencies, SOURCE_DEPENDENCY_METADATA_RESERVATIO
   CURRENT_SOURCE_RECORD_ORDER as CURRENT_ORDER } from "./source-representation-read.js";
 import { fieldSourceRecordParser } from "./mappers/mappers.js";
 
-const HEADER_RESERVATION = METADATA_MAX + 128;
+const HEADER_FIXED_BYTES = 128;
 
 export type HostInventoryReadInput = Readonly<{
   workspaceId: string; recordId: string; sourceVersion: string; contentDigest: string;
@@ -34,26 +34,35 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
     throw new StorageError("VALIDATION_FAILED", "invalid host inventory allowance");
   }
   if (input.authorizedScopes === undefined) return result("unavailable");
-  if (input.nativeByteLimit < HEADER_RESERVATION || input.memoryLimit < 3 * HEADER_RESERVATION ||
-      input.workLimit < 2 * HEADER_RESERVATION + 10) {
-    return result("resource_limited");
-  }
+  const admissibleMetadataMax = Math.min(
+    METADATA_MAX,
+    input.nativeByteLimit - HEADER_FIXED_BYTES,
+    Math.floor(input.memoryLimit / 3) - HEADER_FIXED_BYTES,
+    Math.floor((input.workLimit - 10) / 2) - HEADER_FIXED_BYTES
+  );
+  if (admissibleMetadataMax < 0) return result("resource_limited");
   return database.connection.transaction(() => {
     const value = (column: string) => (column === "host_structure_json" && !columns.hostStructure ||
       column === "source_representation_json" && !columns.representation) ? "NULL" : column;
     const metadataSize = COLUMNS.map(column => `COALESCE(octet_length(${value(column)}),0)`).join("+");
-    const row = cachedReadStatement(database, `SELECT ${COLUMNS.map(column =>
-      `CASE WHEN (${metadataSize}) <= ${METADATA_MAX} THEN ${value(column)} END AS ${column}`).join(",")},
+    const row = cachedReadStatement(database, `WITH _inv_limit(max_bytes) AS (VALUES (?))
+      SELECT ${COLUMNS.map(column =>
+        `CASE WHEN (${metadataSize}) <= (SELECT max_bytes FROM _inv_limit) THEN ${value(column)} END AS ${column}`).join(",")},
       (${metadataSize}) AS metadata_bytes, source_body IS NOT NULL AS retained,
       (SELECT CASE WHEN octet_length(record_id) <= 71 THEN record_id END FROM source_records current INDEXED BY idx_source_records_current
         WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
         ORDER BY alaya_utc_order_key(current.recorded_at) DESC, current.record_id DESC LIMIT 1) AS current_id
-      FROM source_records WHERE workspace_id = ? AND record_id = ?`).get(input.workspaceId, input.recordId) as
+      FROM source_records WHERE workspace_id = ? AND record_id = ?`).get(admissibleMetadataMax, input.workspaceId, input.recordId) as
       Record<string, unknown> | undefined;
     work += 10;
     if (row === undefined) return result("unavailable");
     rowsRead++;
     if (typeof row.metadata_bytes !== "number" || row.metadata_bytes > METADATA_MAX) return result("invalid");
+    if (row.metadata_bytes > admissibleMetadataMax) {
+      const quoteBytes = (typeof row.current_id === "string" ? Buffer.byteLength(row.current_id) : 0) + 24;
+      nativeBytes += quoteBytes; memory += 3 * quoteBytes; work += 2 * quoteBytes;
+      return result("resource_limited");
+    }
     const headerBytes = row.metadata_bytes + (typeof row.current_id === "string" ? Buffer.byteLength(row.current_id) : 0) + 24;
     nativeBytes += headerBytes; memory += 3 * headerBytes; work += 2 * headerBytes;
     if (row.current_id !== input.recordId || row.retained !== 1 || row.source_version !== input.sourceVersion ||

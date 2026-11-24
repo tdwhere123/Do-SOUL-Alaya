@@ -22,7 +22,8 @@ import {
   encodePassageBase,
   encodeSettledBaseWire,
   passageBaseFramingWork,
-  passageCaptureFramingWork
+  passageCaptureFramingWork,
+  passageEnrichmentRowCharge
 } from "./passage-match-budget.js";
 import {
   MAX_OCCURRENCE_READ_BYTES,
@@ -392,11 +393,18 @@ function verifySettledProjection(capture: PassageEnrichmentCapture, base: NonNul
     return "passage_enrichment exceeds max_encoded_bytes";
   }
   if (hasEnrichment) {
-    const noEnrichJsonBytes = settled_surface === undefined ? basePassageJsonBytes
-      : Buffer.byteLength(JSON.stringify(applySettledSurfaceProjection(baseWire, settled_surface)), "utf8");
-    const fragBytes = Object.values(by_entry_key).reduce(
-      (sum, item) => sum + (item.extra_fragments?.reduce((s, f) => s + (f.end_byte - f.start_byte), 0) ?? 0), 0);
-    if (Math.max(fragBytes, jsonBytes - noEnrichJsonBytes) > Math.max(0, allowance.max_total_tokens - baseUsedRowBytes)) {
+    const rowCharge = passageEnrichmentRowCharge({
+      enrichment: by_entry_key,
+      jsonBytes,
+      projectBaselineJsonBytes: (addressOnlyEnrichment) =>
+        addressOnlyEnrichment === undefined && settled_surface === undefined
+          ? basePassageJsonBytes
+          : Buffer.byteLength(
+              JSON.stringify(applySettledSurfaceProjection(baseWire, settled_surface, addressOnlyEnrichment)),
+              "utf8"
+            )
+    });
+    if (rowCharge > Math.max(0, allowance.max_total_tokens - baseUsedRowBytes)) {
       return "passage_enrichment exceeds row budget";
     }
   }

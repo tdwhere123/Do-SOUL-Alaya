@@ -5,8 +5,10 @@ import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import { encodeIndexResults, encodeRecallPageResponse } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, type RecallPageFit } from "./recall-page-fit.js";
 import type { PassageItemEnrichment } from "./passage-match-replay.js";
-import type { PassageWorkReporter } from "./passage-match-intervals.js";
+import { PASSAGE_FRAGMENT_CAP_LADDER, type PassageWorkReporter } from "./passage-match-intervals.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
+
+const MIN_PASSAGE_FRAGMENT_CAP_BYTES = Math.min(...PASSAGE_FRAGMENT_CAP_LADDER);
 
 export type BudgetTracker = {
   remainingRowBytes: number;
@@ -57,7 +59,38 @@ export function candidateFramingWork(tracker: Pick<BudgetTracker,
 }
 
 export function canTryPassageFragment(tracker: BudgetTracker, acceptedFragmentsByRoot: ReadonlySet<string>, rootKey: string): boolean {
-  return !acceptedFragmentsByRoot.has(rootKey) && tracker.remainingRowBytes > 0 && tracker.remainingEnvelopeBytes > 0;
+  return !acceptedFragmentsByRoot.has(rootKey) &&
+    tracker.remainingRowBytes >= MIN_PASSAGE_FRAGMENT_CAP_BYTES &&
+    tracker.remainingEnvelopeBytes > 0;
+}
+
+/** Shared row-budget charge: address-only open_at has zero row charge; inline fragments charge max(fragBytes, jsonDelta). */
+export function passageFragmentRowCharge(fragBytes: number, jsonDelta: number): number {
+  return fragBytes > 0 ? Math.max(fragBytes, Math.max(0, jsonDelta)) : 0;
+}
+
+/** Shared row-budget charge across a settled enrichment map, isolating inline fragments from address-only open_at entries. */
+export function passageEnrichmentRowCharge(params: Readonly<{
+  readonly enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined;
+  readonly jsonBytes: number;
+  readonly projectBaselineJsonBytes: (addressOnlyEnrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined) => number;
+}>): number {
+  const { enrichment, jsonBytes, projectBaselineJsonBytes } = params;
+  if (enrichment === undefined) return 0;
+  let fragBytes = 0;
+  const addressOnlyEnrichment: Record<string, PassageItemEnrichment> = {};
+  for (const [key, item] of Object.entries(enrichment)) {
+    if (item.extra_fragments !== undefined && item.extra_fragments.length > 0) {
+      fragBytes += item.extra_fragments.reduce((sum, f) => sum + (f.end_byte - f.start_byte), 0);
+    } else if (item.open_at !== undefined) {
+      addressOnlyEnrichment[key] = { open_at: item.open_at };
+    }
+  }
+  if (fragBytes === 0) return 0;
+  const baselineJsonBytes = projectBaselineJsonBytes(
+    Object.keys(addressOnlyEnrichment).length === 0 ? undefined : addressOnlyEnrichment
+  );
+  return passageFragmentRowCharge(fragBytes, jsonBytes - baselineJsonBytes);
 }
 
 export function createPassageBudgetTracker(input: Readonly<{
@@ -139,7 +172,7 @@ export function measureCandidateEnrichment(params: Readonly<{
   const textBytes = Buffer.byteLength(renderPassageRecallText(candidatePassage), "utf8");
   const jsonDelta = Math.max(0, jsonBytes - tracker.basePassageJsonBytes);
   const textDelta = Math.max(0, textBytes - tracker.basePassageTextBytes);
-  const rowCharge = Math.max(fragBytes, jsonDelta);
+  const rowCharge = passageFragmentRowCharge(fragBytes, jsonDelta);
   const envelopeDelta = Math.max(jsonDelta, textDelta);
   if (rowCharge > tracker.remainingRowBytes) return { fits: false, reason: "row_budget_exceeded" };
   if (

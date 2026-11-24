@@ -201,11 +201,58 @@ describe("guarded statement and host-inventory compiled reads", () => {
     expect(host()).toEqual(captured);
     expect(prepares.total()).toBe(compiled);
     expect(host({ nativeByteLimit: 100, workLimit: 100, memoryLimit: 100 }))
-      .toEqual({ status: "resource_limited", nativeBytes: 0, work: 0, memory: 0 });
+      .toEqual({ status: "resource_limited", nativeBytes: 0, work: 0, memory: 0, rowsRead: 0 });
     expect(host({ authorizedScopes: [] }).status).toBe("unavailable");
     expect(prepares.total()).toBe(compiled);
     environment.database.connection.prepare("DELETE FROM source_host_inventories WHERE workspace_id=? AND record_id=?")
       .run(WORKSPACE, input.record.record_id);
     expect(host().status).toBe("unavailable");
+  });
+
+  it("allows bounded tight-memory host inventory reads below 23,976 B, bounds quote-only refusals, preserves invalid > METADATA_MAX, and reuses one statement across memory limits", () => {
+    const environment = setup(), input = publishMessages(environment);
+    const host = (changes: Partial<HostInventoryReadInput> = {}) =>
+      environment.records.readHostInventory(hostInput(input, changes));
+    const prepares = trackPrepare(environment.database);
+    const baseline = host();
+    expect(baseline).toMatchObject({ status: "captured", inventory: input.inventory });
+    const compiled = prepares.total();
+
+    // Tight allowance below legacy 3 * HEADER_RESERVATION (23,976 B) succeeds when header + inventory fit.
+    for (const tight of [
+      { nativeByteLimit: 12_000, memoryLimit: 12_000, workLimit: 100_000 },
+      { nativeByteLimit: 8_855, memoryLimit: 8_855, workLimit: 100_000 },
+      { nativeByteLimit: 16_000, memoryLimit: 16_000, workLimit: 100_000 }
+    ]) {
+      expect(host(tight)).toEqual(baseline);
+    }
+
+    // Allowance covering fixed quote (>= 384 B memory) but NOT actual metadata_bytes returns resource_limited
+    // with bounded quote costs (> 0 work/native/memory, strictly within limits) and zero leaked inventory.
+    const quoteLimits = { nativeByteLimit: 200, memoryLimit: 600, workLimit: 500 };
+    const quoteLimited = host(quoteLimits);
+    expect(quoteLimited.status).toBe("resource_limited");
+    expect(quoteLimited.inventory).toBeUndefined();
+    expect(quoteLimited.rowsRead).toBe(1);
+    expect(quoteLimited.nativeBytes).toBeGreaterThan(0);
+    expect(quoteLimited.memory).toBe(3 * quoteLimited.nativeBytes);
+    expect(quoteLimited.work).toBe(10 + 2 * quoteLimited.nativeBytes);
+    expect(quoteLimited.nativeBytes).toBeLessThanOrEqual(quoteLimits.nativeByteLimit);
+    expect(quoteLimited.memory).toBeLessThanOrEqual(quoteLimits.memoryLimit);
+    expect(quoteLimited.work).toBeLessThanOrEqual(quoteLimits.workLimit);
+
+    // Tiny allowance below fixed quote keeps 0-cost early refusal.
+    expect(host({ nativeByteLimit: 100, workLimit: 100, memoryLimit: 100 }))
+      .toEqual({ status: "resource_limited", nativeBytes: 0, work: 0, memory: 0, rowsRead: 0 });
+    expect(prepares.total()).toBe(compiled);
+
+    // Oversized metadata (> METADATA_MAX) stays invalid even under tight allowances.
+    environment.database.connection.prepare(
+      "UPDATE source_records SET attribution_context_json = ? WHERE workspace_id = ? AND record_id = ?"
+    ).run(JSON.stringify({ pad: "x".repeat(8000) }), WORKSPACE, input.record.record_id);
+    const compiledAfterTestUpdate = prepares.total();
+    expect(host({ nativeByteLimit: 12_000, memoryLimit: 12_000, workLimit: 100_000 }).status).toBe("invalid");
+    expect(host({ nativeByteLimit: 128, memoryLimit: 384, workLimit: 266 }).status).toBe("invalid");
+    expect(prepares.total()).toBe(compiledAfterTestUpdate);
   });
 });
