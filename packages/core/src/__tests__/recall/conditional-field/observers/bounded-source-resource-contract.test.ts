@@ -280,4 +280,177 @@ describe("bounded source resource consumer contract", () => {
     expect(state.last_observer_status).toBe("interrupted");
     expect(hydrateCalls).toBeLessThanOrEqual(targets.length);
   });
+
+  it("gives a runnable memory lane its turn in mixed seed when the source lane stalls", () => {
+    let sourceCalls = 0;
+    let lexicalCalls = 0;
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "mixed-seed-lane-turn",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "mixed", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: []
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => {
+          sourceCalls += 1;
+          return {
+            rows: [], rowsRead: 0, nativeVisits: input.workLimit ?? 32, nativeWork: input.workLimit ?? 32,
+            nativeBytes: 0, bytesRead: 0, truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+          };
+        },
+        lexical: (input) => {
+          lexicalCalls += 1;
+          if (input.afterObjectId !== null) {
+            return { ids: [], nativeVisits: 0, nativeBytes: 0, rowsRead: 0, bytesRead: 0, truncated: false, committedThrough: input.afterObjectId };
+          }
+          return { ids: ["mem-1"], nativeVisits: 1, nativeBytes: 16, rowsRead: 1, bytesRead: 16, truncated: false, committedThrough: "mem-1" };
+        },
+        source: ({ objectId }) => ({
+          row: { object_id: objectId, sourceRevision: "rev-1", lifecycle_state: "active", scope_class: "project" },
+          rowsRead: 1, bytesRead: 32, unavailable: false
+        })
+      }
+    });
+    expect(lexicalCalls).toBeGreaterThanOrEqual(1);
+    expect(sourceCalls).toBeLessThanOrEqual(4);
+    expect(state.observations.some((row) => row.object_id === "mem-1")).toBe(true);
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("lets independent stored measurement finish when seed observation stalls immediately", () => {
+    let embeddingEnumerations = 0;
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "stalled-seed-measurement",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "source_only", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: [],
+      interpretation_proposal: {
+        schema_version: 1,
+        original_query_digest: SNAPSHOT_ID,
+        producer_id: "alaya.query.proposal.core.v1",
+        stored_cosine_admission: {
+          registry_version: "stored.cosine.admission.v1",
+          join: "any",
+          obligations: [{
+            obligation_id: "ob-1",
+            producer_id: "stored.cosine.pair.v1",
+            provider_kind: "local",
+            model_id: "model-1",
+            schema_version: 1,
+            dimensions: 2,
+            domain: "cosine.unit.v1",
+            normalization: "l2.dot.v1",
+            raw_threshold: 0,
+            transfer_id: "policy.cosine.linear.milligrade.v1",
+            transfer_version: "1",
+            policy_defined: true
+          }]
+        }
+      }
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 10_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => ({
+          rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+          truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+        }),
+        embeddingIds: () => {
+          embeddingEnumerations += 1;
+          return { objectIds: [], rowVisits: 0, metadataUtf8Bytes: 0, truncated: false, committedThrough: null };
+        },
+        measureStoredPair: () => ({
+          object: null, query: null, objectStatus: "missing", queryStatus: "missing", rowVisits: 0, bytesRead: 0
+        })
+      }
+    });
+    expect(embeddingEnumerations).toBe(1);
+    expect(state.residuals.find((region) => region.kind === "binding")?.status).toBe("unknown");
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("preserves interrupted status on an immediate round-zero seed stall after frontier refresh", () => {
+    let sourceCalls = 0;
+    const interpretation: QueryInterpretation = {
+      ...query(),
+      view: { ...query().view, enumeration_policy: "native_query" }
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => {
+          sourceCalls += 1;
+          return {
+            rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+            truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+          };
+        }
+      }
+    });
+    expect(sourceCalls).toBe(1);
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("keeps the memory lane cursor clean when lexical hydration is refused in mixed seed", () => {
+    const seenAfterObjectIds: (string | null)[] = [];
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "mixed-refused-lexical-cursor",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "mixed", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: []
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => ({
+          rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+          truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+        }),
+        lexical: (input) => {
+          seenAfterObjectIds.push(input.afterObjectId);
+          return {
+            ids: ["mem-1"], nativeVisits: 1, nativeBytes: 16, rowsRead: 1, bytesRead: 16,
+            truncated: true, committedThrough: "mem-1"
+          };
+        },
+        source: () => ({
+          row: null, rowsRead: 0, bytesRead: 0, unavailable: false, resourceLimited: true
+        })
+      }
+    });
+    expect(seenAfterObjectIds.length).toBeLessThanOrEqual(3);
+    expect(seenAfterObjectIds.every((id) => id === null)).toBe(true);
+    expect(JSON.parse(state.resume_cursors.seed!.slice(2)).memory).toBeNull();
+    expect(state.last_observer_status).toBe("interrupted");
+  });
 });

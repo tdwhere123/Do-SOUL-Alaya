@@ -26,6 +26,15 @@ export function sourceSeedCursorAdvanced(before: string | null, after: string | 
   return prior.source !== next.source || prior.memory !== next.memory || prior.sourcesDone !== next.sourcesDone;
 }
 
+export function sourceSeedLaneCount(
+  committed: string | null | undefined,
+  wantMemory: boolean,
+  hasLexical: boolean
+): number {
+  const cursor = parseSeedCursor(committed ?? null);
+  return Math.max(1, (!cursor.sourcesDone ? 1 : 0) + (wantMemory && hasLexical ? 1 : 0));
+}
+
 export function observeSourceAwareSeed(
   input: ObserveConditionalFieldInput,
   wantMemory: boolean
@@ -288,6 +297,9 @@ function takeLexicalPage(
     });
     const collected = collectObserved({
       ...input,
+      // Keep the memory lane's own cursor so a zero-progress hydration refusal
+      // cannot copy the bundled seed cursor JSON back into memoryCommitted.
+      cursor: { ...input.cursor, position: memoryCommitted, committed_through: memoryCommitted },
       action: { ...input.action, work_limit: share.memoryWork }
     }, {
       identities: page.ids,
