@@ -65,7 +65,7 @@ export function guardSourceIndexTarget(database: StorageDatabase, records: Sqlit
     if (read.resourceLimited) return { status: "partial" as const, reason: "read_budget" as const, resources };
     if (read.record === null) return { status: "partial" as const, reason: "native_source_unavailable" as const, resources };
     const current = sourceTargetFromRead(read);
-    if (current === null) return { status: read.bodyBytes > 0 ? "partial" as const : "stale" as const,
+    if (current === null) return { status: read.unavailable === true || read.bodyBytes > 0 ? "partial" as const : "stale" as const,
       reason: "native_source_unavailable" as const, resources };
     if (sourceIndexRootKey(current.target, source.auxiliary) !== source.root_key ||
         (source.auxiliary === undefined ? current.body_bytes !== source.body_bytes : source.auxiliary.source_span[1] > current.body_bytes)) {

@@ -82,6 +82,7 @@ export type BoundedSourceRecordRead = Readonly<{
   readonly metadataBytes: number;
   readonly dependencyWork: number;
   readonly resourceLimited?: boolean;
+  readonly unavailable?: boolean;
 }>;
 
 export type BoundedSourceRecordPage = Readonly<{
@@ -353,7 +354,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
       committedThrough: last == null
         ? encodeRecordCursor(options)
         : encodeRecordCursor({ afterRecordedAt: last.recorded_at, afterRecordId: last.record_id })
-      , unavailable: rows.some((row) => row.record === null || row.record.source_body === null && row.bodyBytes > 0)
+      , unavailable: rows.some((row) => row.record === null || row.unavailable === true || row.record.source_body === null && row.bodyBytes > 0)
     };
   }
 
@@ -408,7 +409,8 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
       nativeBytes: body.nativeBytes,
       metadataBytes: nativeMetadataBytes + body.metadataBytes + dependencies.metadataBytes,
       dependencyWork: dependencies.work,
-      ...(dependencies.resourceLimited ? { resourceLimited: true } : {})
+      ...(dependencies.resourceLimited ? { resourceLimited: true } : {}),
+      ...(dependencies.unavailable ? { unavailable: true } : {})
     };
     if (source === null) return { ...receipt, record: null, prefixBytes: 0, invalidOffset: false };
     const evidenceId = verified ? readNullableStringField(row, "effective_evidence_object_id") : null;

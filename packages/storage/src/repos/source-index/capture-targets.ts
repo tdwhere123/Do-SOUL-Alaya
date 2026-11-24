@@ -82,7 +82,7 @@ export function enumerateSourceIndexTargets(database: StorageDatabase, records: 
       if (read === null) { resources.work++; recordsDone = true; continue; }
       const cost = sourceReadCost(read); resources.work += cost.work; resources.native_bytes += cost.native_bytes;
       if (read.resourceLimited) { reason = "enumeration_budget"; break; }
-      if (read.record === null || read.record.source_body === null && read.bodyBytes > 0) {
+      if (read.record === null || read.unavailable === true || read.record.source_body === null && read.bodyBytes > 0) {
         reason = "native_source_unknown"; break;
       }
       source = sourceTargetFromRead(read); nextRecord = read.record.source_id;

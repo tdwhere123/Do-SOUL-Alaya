@@ -509,5 +509,40 @@ describe("guarded statement and host-inventory compiled reads", () => {
     );
     expect(nullBodyPage.rows[0]?.bodyBytes).toBe(0);
     expect(nullBodyPage.unavailable).toBe(false);
+
+    // A retained zero-byte canonical projection must preserve page.unavailable === true on a BLOB origin
+    // while keeping bodyBytes === 0 accurate and distinguishing SQL NULL absence.
+    const emptyProjEnv = setup();
+    const emptyProjOrigin = publishSource(emptyProjEnv, "Origin dependency body", "empty-proj-origin");
+    const emptyProj = publishSource(emptyProjEnv, "", "empty-proj", {
+      recorded_at: "2026-08-17T00:00:01.000Z",
+      source_representation: { kind: "canonical_projection", source_record_ids: [emptyProjOrigin.record_id] }
+    });
+    const textEmptyPage = emptyProjEnv.records.listPageBounded(
+      WORKSPACE, { afterRecordedAt: emptyProjOrigin.recorded_at, afterRecordId: emptyProjOrigin.record_id, limit: 10 }, 64
+    );
+    expect(textEmptyPage.rows[0]?.record?.source_body).toBe("");
+    expect(textEmptyPage.rows[0]?.bodyBytes).toBe(0);
+    expect(textEmptyPage.unavailable).toBe(false);
+    emptyProjEnv.database.connection.prepare(
+      "UPDATE source_records SET source_body = CAST(source_body AS BLOB) WHERE workspace_id = ? AND record_id = ?"
+    ).run(WORKSPACE, emptyProjOrigin.record_id);
+    const blobEmptyPage = emptyProjEnv.records.listPageBounded(
+      WORKSPACE, { afterRecordedAt: emptyProjOrigin.recorded_at, afterRecordId: emptyProjOrigin.record_id, limit: 10 }, 64
+    );
+    expect(blobEmptyPage.rows[0]?.record?.source_body).toBeNull();
+    expect(blobEmptyPage.rows[0]?.bodyBytes).toBe(0);
+    expect(blobEmptyPage.rows[0]?.unavailable).toBe(true);
+    expect(blobEmptyPage.unavailable).toBe(true);
+    emptyProjEnv.database.connection.prepare(
+      "UPDATE source_records SET source_body = NULL WHERE workspace_id = ? AND record_id = ?"
+    ).run(WORKSPACE, emptyProjOrigin.record_id);
+    const nullEmptyPage = emptyProjEnv.records.listPageBounded(
+      WORKSPACE, { afterRecordedAt: emptyProjOrigin.recorded_at, afterRecordId: emptyProjOrigin.record_id, limit: 10 }, 64
+    );
+    expect(nullEmptyPage.rows[0]?.record?.source_body).toBeNull();
+    expect(nullEmptyPage.rows[0]?.bodyBytes).toBe(0);
+    expect(nullEmptyPage.unavailable).toBe(false);
+    expect(emptyProj.record_id.length).toBeGreaterThan(0);
   });
 });
