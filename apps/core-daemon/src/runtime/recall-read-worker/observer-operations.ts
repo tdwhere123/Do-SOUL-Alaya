@@ -176,15 +176,19 @@ export function runConditionalFieldWorkerRecall(
   const passage_enrichment = payload.response_view === "passage"
     ? captureIndexPassageEnrichment(executed.index)
     : undefined;
-  observer?.event("field_page_metadata", "index", () => ({ entries: index.entries.map(entry => ({
-    entry, metadata: source_metadata[indexEntryCacheKey(entry)] ?? null })) }));
   const issuedDeliveryId = executed.delivery_id ?? issuedDeliveryIdOf(executed.index);
   const preparationId = prepareWorkerDelivery(runtime, executed, source_metadata);
+  const isPassage = payload.response_view === "passage";
+  observer?.event("field_page_metadata", "index", () => ({
+    entries: index.entries.map(entry => ({
+      entry, metadata: source_metadata[indexEntryCacheKey(entry)] ?? null
+    })),
+    ...(isPassage ? { preparation_id: preparationId } : {})
+  }));
   const memberInputs = firstPage ? assembled?.memberInputs() : undefined;
   const authorizedScopes = authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes;
   const inReadSnapshot = <T>(fn: () => T): T =>
     runtime.database.connection.inTransaction ? fn() : runtime.database.connection.transaction(fn)();
-  const isPassage = payload.response_view === "passage";
   const { member_index, directory_attribution_by_label, continuity_by_label } = inReadSnapshot(() => {
     const renderedMembers = memberInputs === undefined ? undefined
       : renderPageMemberIndexWithAttribution(new SqliteSourceIndexRepository(runtime.database, fieldContractSha256), runtime.database, {

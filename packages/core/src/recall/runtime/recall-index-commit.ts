@@ -24,6 +24,7 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
 import { recallExecutionRetention, recallRetentionBytes } from "./recall-execution-retention.js";
+import { isPassageEnrichmentSubset } from "./passage-match-replay.js";
 
 const INDEX_PREVIEWS = new WeakMap<InformationIndex, ReadonlyMap<string, string>>();
 const INDEX_SOURCE_METADATA = new WeakMap<InformationIndex, Readonly<Record<string, RecallSourceMetadata>>>();
@@ -41,7 +42,7 @@ export function issueRetainedIndex(
     readonly index: InformationIndex;
     readonly previews: ReadonlyMap<string, string>;
     readonly metadata: Readonly<Record<string, RecallSourceMetadata>>;
-    readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>;
+    readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>> | null;
   }>
 ): string | undefined {
   VALIDATE_SOURCE.get(retained)?.();
@@ -55,6 +56,13 @@ export function issueRetainedIndex(
     || JSON.stringify(members(index)) !== JSON.stringify(members(retained))) {
     throw new Error("Recall envelope changed prepared membership");
   }
+  const preparedEnrichment = captureIndexPassageEnrichment(retained);
+  if (issued?.passageEnrichment !== undefined && !isPassageEnrichmentSubset(issued.passageEnrichment, preparedEnrichment)) {
+    throw new CoreError("CONFLICT", "Recall acknowledgment passage_enrichment is not a subset of prepared enrichment");
+  }
+  const settledEnrichment = issued?.passageEnrichment !== undefined
+    ? issued.passageEnrichment
+    : preparedEnrichment;
   // Admit the page before changing the field CAS. Roll it back on a stale or
   // over-cap field so failed acknowledgements never advance committed progress.
   const deliveryId = recallExecutionRetention.transaction(() => {
@@ -65,7 +73,7 @@ export function issueRetainedIndex(
       index,
       previews: issued?.previews ?? captureIndexPreviews(retained, {}, ""),
       metadata: issued?.metadata ?? captureIndexSourceMetadata(retained),
-      passageEnrichment: issued?.passageEnrichment ?? captureIndexPassageEnrichment(retained)
+      passageEnrichment: settledEnrichment
     });
     commitIndexField(retained);
     return id;
@@ -188,9 +196,13 @@ export function commitIssuedDelivery(input: Readonly<{
   readonly request?: Continuation | null;
   readonly previews?: ReadonlyMap<string, string>;
   readonly metadata?: Readonly<Record<string, RecallSourceMetadata>>;
-  readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>;
+  readonly passageEnrichment?: Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>> | null;
 }>): string {
-  const passageEnrichment = input.passageEnrichment ?? INDEX_PASSAGE_ENRICHMENT.get(input.index);
+  const passageEnrichment = input.passageEnrichment === undefined
+    ? INDEX_PASSAGE_ENRICHMENT.get(input.index)
+    : input.passageEnrichment === null || Object.keys(input.passageEnrichment).length === 0
+      ? undefined
+      : input.passageEnrichment;
   // Selected rows must already have survived encode/preview; retain only stages this.
   const deliveryId = rememberIssuedDelivery({
     query_key: input.query_key,

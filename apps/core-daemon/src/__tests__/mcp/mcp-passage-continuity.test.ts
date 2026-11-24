@@ -807,6 +807,34 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       expect(capRes.R09?.has_next_turn).toBe("unknown");
       expect(capRes.R10?.has_next_turn).toBe("unknown");
 
+      // (c2) Exhausted off-page cap MUST NOT hide a fork or mint a false session_alias when a visible neighbor has a reciprocal edge.
+      const forkCapX = mkRec("fork-cap-x", "ForkCap X");
+      const forkCapY = mkRec("fork-cap-y", "ForkCap Y");
+      const forkCapOff = mkRec("fork-cap-off", "ForkCap Off");
+      insertHostMsg.run(WS, "fork-cap-vis", "m-fc-x", 0, "fork-cap-vis", CLOCK, sha256Hex("fcx"), CLOCK, 0, forkCapX);
+      insertHostMsg.run(WS, "fork-cap-vis", "m-fc-y", 1, "fork-cap-vis", CLOCK, sha256Hex("fcy"), CLOCK, 1, forkCapY);
+      insertHostMsg.run(WS, "fork-cap-off-c", "m-fc-x2", 0, "fork-cap-off-c", CLOCK, sha256Hex("fcx2"), CLOCK, 0, forkCapX);
+      insertHostMsg.run(WS, "fork-cap-off-c", "m-fc-z", 1, "fork-cap-off-c", CLOCK, sha256Hex("fcz"), CLOCK, 1, forkCapOff);
+      insertEdge("a-fc-xy", forkCapX, forkCapY, "next_round_in_session", null);
+      insertEdge("a-fc-xz", forkCapX, forkCapOff, "next_round_in_session", null);
+      insertEdge("a-fc-yx", forkCapY, forkCapX, "prev_round_in_session", null);
+      const forkCapRes = resolveVisibleMemberContinuity(database, {
+        workspaceId: WS,
+        asOf: CLOCK,
+        authorizedScopes: ["project"],
+        visibleEntries: [
+          ...visibleAnchors.slice(0, 8).map((rootId, i) => ({ label: `R${String(i + 1).padStart(2, "0")}`, rootId })),
+          { label: "R09", rootId: forkCapX },
+          { label: "R10", rootId: forkCapY }
+        ]
+      });
+      // Because the 8 off-page probes are already exhausted by R01..R08, forkCapX -> forkCapOff is indeterminate;
+      // forkCapX must fail closed (no next_label, no false session_alias on R09/R10!).
+      expect(forkCapRes.R09?.has_next_turn).toBe("unknown");
+      expect(forkCapRes.R09?.next_label).toBeUndefined();
+      expect(forkCapRes.R09?.session_alias).toBeUndefined();
+      expect(forkCapRes.R10?.session_alias).toBeUndefined();
+
       // (d) Shared adjacent reader does NOT skip past an off-scope immediate attested neighbor
       const adjSrc = mkRec("adj-src", "Anchor body", "project");
       const adjOffScope = mkRec("adj-off", "Secret core body", "global_core");

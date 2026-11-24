@@ -78,7 +78,11 @@ export function resolveVisibleMemberContinuity(
   const relations = new SqliteRelationRecallReader(database);
   let batch: ReadonlyMap<string, ReadonlyMap<string, RelationReadResult>>;
   try {
-    ledger.charge(visibleRoots.length, visibleRoots.length * 256, "continuity batch relation lookup");
+    // Pre-charge the bounded batch floor before materializing direct + bridged rows in SQLite.
+    const pairCount = visibleRoots.length * CONTINUITY_PREDICATES.length;
+    const preChargeWork = pairCount * RELATION_BATCH_LIMIT_PER_PAIR * 2;
+    const preChargeBytes = pairCount * 1024;
+    ledger.charge(preChargeWork, preChargeBytes, "continuity batch relation reservation");
     batch = relations.readBatchBySubjects(
       input.workspaceId,
       visibleRoots,
@@ -86,15 +90,19 @@ export function resolveVisibleMemberContinuity(
       RELATION_BATCH_LIMIT_PER_PAIR,
       input.asOf
     );
-    let totalVisits = 0;
-    let totalBytes = 0;
+    let totalNativeVisits = 0;
+    let totalNativeBytes = 0;
     for (const byPred of batch.values()) {
       for (const read of byPred.values()) {
-        totalVisits += read.nativeVisits;
-        totalBytes += read.bytesRead;
+        totalNativeVisits += read.nativeVisits;
+        totalNativeBytes += read.nativeBytes;
       }
     }
-    ledger.charge(Math.max(1, totalVisits), totalBytes, "continuity batch relation read");
+    const extraVisits = Math.max(0, totalNativeVisits - preChargeWork);
+    const extraBytes = Math.max(0, totalNativeBytes - preChargeBytes);
+    if (extraVisits > 0 || extraBytes > 0) {
+      ledger.charge(extraVisits, extraBytes, "continuity batch relation read excess");
+    }
   } catch (error) {
     if (error instanceof SourceSemanticResourceExhausted) return {};
     throw error;

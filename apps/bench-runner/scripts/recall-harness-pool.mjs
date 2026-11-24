@@ -6,6 +6,7 @@ import { SourceIndexAcquisition, authorizeSourceIndexScope, fieldContractSha256 
 import { StorageDatabase, SqliteSourceIndexRepository } from "@do-soul/alaya-storage";
 import { AlayaError, hashContentDigest, SourceIndexTargetSchema, sourceIndexRootKey } from "@do-soul/alaya-protocol";
 import { readCjkSegmentationStatus, warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
+import { reconcileSettledPassageEnrichmentCapture } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
 import { withRecallSnapshot } from "./recall-bound-snapshot.mjs";
 import { projectHostContainer } from "./recall-host-container.mjs";
 
@@ -265,11 +266,31 @@ export async function captureRecallPool({ row, query, observation, generation, c
     }
     const orders = events.filter(event => event.kind === "field_access_order").map(event => ({
       request_id: event.request_id, ...event.data }));
+    const settledEnrichmentByPrep = new Map(
+      allEvents
+        .filter(event => event.kind === "delivery_settlement" && event.execution === "success"
+          && typeof event.data?.preparation_id === "string" && event.data.passage_enrichment !== undefined)
+        .map(event => [event.data.preparation_id, event.data.passage_enrichment])
+    );
     const pageMetadata = events.filter(event => event.kind === "field_page_metadata").map(event => ({
       request_id: event.request_id, ...event.data }));
     const attemptEvents = events.filter(event => event.kind === "field_page_attempt");
-    const pageAttempts = pageMetadata.map(page => ({ request_id: page.request_id,
-      attempts: attemptEvents.filter(event => event.request_id === page.request_id).map(event => event.data) }));
+    const pageAttempts = pageMetadata.map(page => {
+      const attempts = attemptEvents.filter(event => event.request_id === page.request_id).map(event => event.data);
+      const settled = typeof page.preparation_id === "string" ? settledEnrichmentByPrep.get(page.preparation_id) : undefined;
+      if (settled !== undefined && attempts.length > 0) {
+        const last = attempts.at(-1);
+        if (last?.passage_enrichment !== undefined) {
+          attempts[attempts.length - 1] = {
+            ...last,
+            passage_enrichment: reconcileSettledPassageEnrichmentCapture(
+              last.passage_enrichment, settled, last.request, last.request_digest
+            )
+          };
+        }
+      }
+      return { request_id: page.request_id, attempts };
+    });
     const observedPages = query.pages.filter(page => page.observation === "observed");
     if (orders.length === 0) issues.push("field_access_order_not_observed");
     if (pageMetadata.length === 0) issues.push("field_page_metadata_not_observed");

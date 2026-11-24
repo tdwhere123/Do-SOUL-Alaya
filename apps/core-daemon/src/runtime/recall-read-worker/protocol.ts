@@ -82,7 +82,7 @@ export const BoundedActiveConstraintsResultSchema = z
   .strict()
   .readonly();
 
-const PassageEnrichmentItemSchema = z
+export const PassageEnrichmentItemSchema = z
   .object({
     open_at: z.number().int().nonnegative().optional(),
     extra_fragments: z.array(PassageFragmentSchema).readonly().optional()

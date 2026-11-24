@@ -44,7 +44,14 @@ function replayAttempt(attempt) {
   if (!isDeepStrictEqual(outcome, attempt.outcome)) throw new AlayaError("CONFLICT", "native page fit replay differs from observed attempt");
   if (fit.interruption !== undefined) throw new AlayaError("UNAVAILABLE", `native page fit interrupted: ${fit.interruption}`);
   if (attempt.passage_enrichment !== undefined) {
-    const verified = verifyPassageEnrichmentReplay(attempt.passage_enrichment, attempt.request, attempt.request_digest);
+    const verified = verifyPassageEnrichmentReplay(attempt.passage_enrichment, attempt.request, attempt.request_digest, {
+      index: fit.index,
+      previews: fit.previews,
+      metadata: fit.metadata,
+      bytes: fit.bytes,
+      result_count: fit.result_count,
+      first_recorded_message_only: attempt.first_recorded_message_only === true
+    });
     if (!verified.valid) {
       throw new AlayaError("CONFLICT", `passage_enrichment replay differs: ${verified.reason}`);
     }

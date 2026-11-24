@@ -707,4 +707,165 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
       await rm(tempRoot, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("fails closed without acknowledging or recording delivery/labels when even the base passage exceeds max_encoded_bytes, and forwards handler-dropped enrichment to acknowledge_delivery", async () => {
+    const { indexEntryCacheKey } = await import("@do-soul/alaya-protocol");
+
+    const sources = [
+      { id: "host-session:oversize:0", text: "User: Lantern Archive oversized passage budget check turn zero.", eventTime: "2026-09-10T10:00:00.000Z", vector: [1, 0, 0] },
+      { id: "host-session:oversize:1", text: "Assistant: Second turn in the directory list for budget tightening.", eventTime: "2026-09-11T10:00:00.000Z", vector: [0.8, 0.2, 0] }
+    ];
+
+    await withIndexedSources(sources, async (fixture) => {
+      const snapshotClient = await fixture.openClient();
+      const realRecall = new RecallService({
+        ...createDependencies().dependencies,
+        now: () => CLOCK,
+        readSnapshot: snapshotClient.readSnapshot,
+        conditionalFieldPort: snapshotClient.conditionalFieldPort,
+        activeConstraintsPort: snapshotClient.activeConstraintsPort
+      });
+
+      // (a) Oversized base passage: max_encoded_bytes smaller than even the directory-free base passage!
+      const baseDepsA = createDeps();
+      const recordDeliverySpyA = vi.spyOn(baseDepsA.trustStateRecorder, "recordDelivery");
+      const ackSpyA = vi.fn(async (_idx: unknown, _prevs: unknown, _enrich: unknown) => undefined);
+      const discardSpyA = vi.fn(async () => undefined);
+      let observedIssuedDeliveryId: string | undefined;
+
+      const handlerOversized = createMcpMemoryToolHandler({
+        ...baseDepsA,
+        now: () => CLOCK,
+        fieldSource: new SqliteSourceRootRecallReader(
+          new SqliteFieldSourceRecordRepo(fixture.database, fieldContractSha256),
+          new SqliteEvidenceCapsuleRepo(fixture.database),
+          new SqliteRelationRecallReader(fixture.database)
+        ),
+        recallService: {
+          recall: async (params) => {
+            const real = await realRecall.recall(params);
+            observedIssuedDeliveryId = real.issued_delivery_id === undefined ? undefined : `delivery_${real.issued_delivery_id}`;
+            return {
+              ...real,
+              execution_receipt: real.execution_receipt === undefined
+                ? undefined
+                : {
+                    ...real.execution_receipt,
+                    compile_input: {
+                      ...real.execution_receipt.compile_input,
+                      view: {
+                        ...real.execution_receipt.compile_input.view!,
+                        delivery_budget: { max_total_tokens: 4000, max_encoded_bytes: 120 }
+                      }
+                    }
+                  },
+              acknowledge_delivery: async (idx, prevs, enrich) => {
+                await ackSpyA(idx, prevs, enrich);
+                await real.acknowledge_delivery?.(idx, prevs, enrich);
+              },
+              discard_delivery: async () => {
+                await discardSpyA();
+                await real.discard_delivery?.();
+              }
+            };
+          }
+        }
+      });
+
+      const oversizedResult = await handlerOversized.call({
+        toolName: "soul.recall",
+        arguments: {
+          ...capableRecallConsumerDeclaration(),
+          query: "Lantern Archive",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 1,
+          result_kind_view: "source_only",
+          response_view: "passage"
+        },
+        context: { workspaceId: WS, runId: null, agentTarget: "codex", sessionId: "oversized-base" }
+      });
+      expect(oversizedResult.ok).toBe(false);
+      if (oversizedResult.ok) throw new Error("expected error");
+      expect(oversizedResult.error.code).toBe("CONFLICT");
+      expect(discardSpyA).toHaveBeenCalledTimes(1);
+      expect(ackSpyA).not.toHaveBeenCalled();
+      expect(recordDeliverySpyA).not.toHaveBeenCalled();
+      expect(observedIssuedDeliveryId).toBeDefined();
+      // Label store MUST NOT have recorded the rejected delivery!
+      const openRejected = await handlerOversized.call({
+        toolName: "soul.open_pointer",
+        arguments: { delivery_id: observedIssuedDeliveryId!, label: "R01", response_view: "passage" },
+        context: { workspaceId: WS, runId: null, agentTarget: "codex", sessionId: "oversized-base" }
+      });
+      expect(openRejected.ok).toBe(false);
+      if (openRejected.ok) throw new Error("expected error");
+      expect(openRejected.error.code).toBe("NOT_FOUND");
+
+      // (b) Handler drops enrichment under a tight max_encoded_bytes ceiling -> passes null to acknowledge_delivery!
+      const baseDepsB = createDeps();
+      const ackEnrichmentCalls: unknown[] = [];
+      const handlerDropEnrich = createMcpMemoryToolHandler({
+        ...baseDepsB,
+        now: () => CLOCK,
+        recallService: {
+          recall: async (params) => {
+            const real = await realRecall.recall(params);
+            const firstEntry = real.index.entries[0]!;
+            const entryKey = indexEntryCacheKey(firstEntry);
+            const spanEnd = firstEntry.target.kind === "source_evidence" && firstEntry.target.span !== undefined
+              ? firstEntry.target.span.content_end : 0;
+            const syntheticFrag = {
+              start_byte: spanEnd + 10,
+              end_byte: spanEnd + 10 + 3000,
+              text: "x".repeat(3000),
+              recorded_role: "assistant"
+            };
+            const baseCeiling = Buffer.byteLength(JSON.stringify(real.index), "utf8") + 1500;
+            return {
+              ...real,
+              passage_enrichment: { [entryKey]: { extra_fragments: [syntheticFrag] } },
+              execution_receipt: real.execution_receipt === undefined
+                ? undefined
+                : {
+                    ...real.execution_receipt,
+                    compile_input: {
+                      ...real.execution_receipt.compile_input,
+                      view: {
+                        ...real.execution_receipt.compile_input.view!,
+                        delivery_budget: { max_total_tokens: 4000, max_encoded_bytes: baseCeiling }
+                      }
+                    }
+                  },
+              acknowledge_delivery: async (idx, prevs, enrich) => {
+                ackEnrichmentCalls.push(enrich);
+                await real.acknowledge_delivery?.(idx, prevs, enrich);
+              }
+            };
+          }
+        }
+      });
+
+      const dropResult = await handlerDropEnrich.call({
+        toolName: "soul.recall",
+        arguments: {
+          ...capableRecallConsumerDeclaration(),
+          query: "Lantern Archive",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 1,
+          result_kind_view: "source_only",
+          response_view: "passage"
+        },
+        context: { workspaceId: WS, runId: null, agentTarget: "codex", sessionId: "drop-enrich" }
+      });
+      expect(dropResult.ok, JSON.stringify(dropResult)).toBe(true);
+      if (!dropResult.ok) throw new Error("expected ok");
+      const dropPassage = SoulRecallPassageResponseSchema.parse(dropResult.output);
+      expect(dropPassage.items[0]?.kind === "source_passage" ? dropPassage.items[0].fragments : []).toHaveLength(1);
+      expect(ackEnrichmentCalls).toEqual([null]);
+    });
+  }, 45_000);
 });

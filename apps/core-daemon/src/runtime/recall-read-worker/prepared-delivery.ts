@@ -98,7 +98,14 @@ function settlePrepared(id: string, prepared: Prepared,
     });
   }
   try {
-    prepared.issue({ index: prepared.index, previews: new Map(entries), metadata: prepared.metadata });
+    prepared.issue({
+      index: prepared.index,
+      previews: new Map(entries),
+      metadata: prepared.metadata,
+      ...(acknowledgePayload.passage_enrichment !== undefined
+        ? { passageEnrichment: acknowledgePayload.passage_enrichment }
+        : {})
+    });
     finishDeliverySettlement(acknowledgePayload.settlement, true);
   } catch (error) {
     finishDeliverySettlement(acknowledgePayload.settlement, false);

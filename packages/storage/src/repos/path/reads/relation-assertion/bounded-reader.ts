@@ -256,14 +256,14 @@ export class SqliteRelationRecallReader {
     const tail = [...cursor.params, fetchLimit];
     const parameters = subject === null ? [workspaceId, predicate, ...tail] : [workspaceId, subject.toLowerCase(), predicate, ...tail];
     const directFetched = cachedReadStatement(this.db, boundedSql).all(...(asOf === undefined ? parameters : [{ asOf }, ...parameters])) as readonly Record<string, unknown>[];
-    const fetched = subject === null || !this.hasBoundStatements(workspaceId, subject)
+    const bridgedFetched = subject === null || !this.hasBoundStatements(workspaceId, subject)
+      ? []
+      : this.readBridged(workspaceId, subject, predicate, cursor, fetchLimit, asOf);
+    const fetched = bridgedFetched.length === 0
       ? directFetched
-      : mergeRelationPages(
-          directFetched,
-          this.readBridged(workspaceId, subject, predicate, cursor, fetchLimit, asOf),
-          fetchLimit
-        );
-    return this.buildReadResult(fetched, fetchLimit, afterAssertionId);
+      : mergeRelationPages(directFetched, bridgedFetched, fetchLimit);
+    const preMergeAccounting = computePreMergeNativeAccounting(directFetched, bridgedFetched);
+    return this.buildReadResult(fetched, fetchLimit, afterAssertionId, preMergeAccounting);
   }
 
   public readBatchBySubjects(
@@ -331,12 +331,13 @@ export class SqliteRelationRecallReader {
       const fetched = bridgedRows.length === 0
         ? directRows
         : mergeRelationPages(directRows, bridgedRows, limitPerPair);
+      const preMergeAccounting = computePreMergeNativeAccounting(directRows, bridgedRows, row.direct, row.bridged);
       let byPredicate = bySubject.get(row.subject);
       if (byPredicate === undefined) {
         byPredicate = new Map<string, RelationReadResult>();
         bySubject.set(row.subject, byPredicate);
       }
-      byPredicate.set(row.predicate, this.buildReadResult(fetched, limitPerPair, null));
+      byPredicate.set(row.predicate, this.buildReadResult(fetched, limitPerPair, null, preMergeAccounting));
     }
     return bySubject;
   }
@@ -344,7 +345,8 @@ export class SqliteRelationRecallReader {
   private buildReadResult(
     fetched: readonly Record<string, unknown>[],
     fetchLimit: number,
-    afterAssertionId: string | null
+    afterAssertionId: string | null,
+    nativeAccounting?: Readonly<{ readonly nativeVisits: number; readonly nativeBytes: number }>
   ): RelationReadResult {
     // A full page retains an open cursor; exhaustion needs its own bounded read.
     const truncated = fetched.length === fetchLimit;
@@ -354,9 +356,11 @@ export class SqliteRelationRecallReader {
       ? afterAssertionId
       : encodeRelationCursor(String(lastRow.assertion_id), String(lastRow.evidence_id));
     const bytesRead = Buffer.byteLength(JSON.stringify(pageRows), "utf8");
+    const nativeVisits = Math.max(fetched.length, nativeAccounting?.nativeVisits ?? fetched.length);
+    const nativeBytes = Math.max(bytesRead, nativeAccounting?.nativeBytes ?? bytesRead);
     return Object.freeze({
-      nativeVisits: fetched.length,
-      nativeBytes: bytesRead,
+      nativeVisits,
+      nativeBytes,
       rawRows: pageRows,
       observations: this.decode(pageRows, null),
       rowsRead: pageRows.length,
@@ -491,6 +495,29 @@ LEFT JOIN relation_assertion_resolution_current r ON r.assertion_id = a.assertio
   AND r.workspace_id = a.workspace_id AND alaya_utc_compare(r.resolved_at, @asOf) <= 0`)
     .replace("r.resolved_at, r.resolution_kind", "COALESCE(json_extract(resolution_event.payload_json, '$.resolved_at'), r.resolved_at) AS resolved_at, COALESCE(json_extract(resolution_event.payload_json, '$.resolution_kind'), r.resolution_kind) AS resolution_kind")
     .replace("AND a.relation_kind = ?", "AND a.relation_kind = ? AND alaya_utc_compare(a.admitted_at, @asOf) <= 0");
+}
+
+function computePreMergeNativeAccounting(
+  directRows: readonly Record<string, unknown>[],
+  bridgedRows: readonly Record<string, unknown>[],
+  rawDirectJson?: string,
+  rawBridgedJson?: string
+): Readonly<{ readonly nativeVisits: number; readonly nativeBytes: number }> {
+  const nativeVisits = directRows.length + bridgedRows.length;
+  const directBytes = directRows.length === 0
+    ? 0
+    : rawDirectJson !== undefined
+      ? Math.max(Buffer.byteLength(rawDirectJson, "utf8"), Buffer.byteLength(JSON.stringify(directRows), "utf8"))
+      : Buffer.byteLength(JSON.stringify(directRows), "utf8");
+  const bridgedBytes = bridgedRows.length === 0
+    ? 0
+    : rawBridgedJson !== undefined
+      ? Math.max(Buffer.byteLength(rawBridgedJson, "utf8"), Buffer.byteLength(JSON.stringify(bridgedRows), "utf8"))
+      : Buffer.byteLength(JSON.stringify(bridgedRows), "utf8");
+  return {
+    nativeVisits,
+    nativeBytes: nativeVisits === 0 ? Buffer.byteLength("[]", "utf8") : directBytes + bridgedBytes
+  };
 }
 
 function mergeRelationPages(

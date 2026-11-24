@@ -7,6 +7,7 @@ import {
   type SourceTargetOpenPort
 } from "@do-soul/alaya-core";
 import {
+  AlayaError,
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   SNAPSHOT_PIN_NATIVE_WORK,
   ControlPlaneObjectKind,
@@ -124,7 +125,11 @@ export interface RecallUsageHandlerDependencies {
       readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
       readonly directory_attribution_by_label?: Readonly<Record<string, PassageDirectoryAttribution>>;
       readonly execution_receipt?: import("@do-soul/alaya-core").ConditionalFieldExecutionReceipt;
-      readonly acknowledge_delivery?: (index: import("@do-soul/alaya-protocol").InformationIndex, previews: ReadonlyMap<string, string>) => Promise<void>;
+      readonly acknowledge_delivery?: (
+        index: import("@do-soul/alaya-protocol").InformationIndex,
+        previews: ReadonlyMap<string, string>,
+        passageEnrichment?: NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>["enrichmentByEntryKey"] | null
+      ) => Promise<void>;
       readonly discard_delivery?: () => Promise<void>;
     }>>;
   };
@@ -248,10 +253,14 @@ async function executeRecall(
     const response = preparedPassage?.wire ?? buildRecallResponse(delivery.deliveryId, encoded.results,
       { ...effectiveRecallResult, index: encoded.index }, encoded.explainabilityPartial);
     throwIfAborted(context.abortSignal);
-    await recallResult.acknowledge_delivery?.(encoded.index, new Map(encoded.index.entries.flatMap((entry, offset) => {
-      const result = encoded.results[offset];
-      return result?.payload_available !== true ? [] : [[indexEntryCacheKey(entry), result.content_preview] as const];
-    })));
+    await recallResult.acknowledge_delivery?.(
+      encoded.index,
+      new Map(encoded.index.entries.flatMap((entry, offset) => {
+        const result = encoded.results[offset];
+        return result?.payload_available !== true ? [] : [[indexEntryCacheKey(entry), result.content_preview] as const];
+      })),
+      preparedPassage === undefined ? undefined : (preparedPassage.enrichment ?? null)
+    );
     const replayed = recallResult.issued_delivery_id === undefined ? null
       : await params.deps.trustStateRecorder.findDeliveryById(delivery.deliveryId);
     if (replayed === null) {
@@ -458,6 +467,7 @@ function prepareFinalPassageResponse(input: Readonly<{
   readonly wire: SoulMemorySearchResponseWire;
   readonly passage: SoulRecallPassageResponse;
   readonly includeDirectory: boolean;
+  readonly enrichment: RecallServiceResult["passage_enrichment"];
 }> {
   const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, policyOverride } = input;
   const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
@@ -475,7 +485,13 @@ function prepareFinalPassageResponse(input: Readonly<{
     readonly includeAttribution: boolean;
     readonly includeOpenAt: boolean;
     readonly includeFragments: boolean;
-  }>): Readonly<{ readonly wire: SoulMemorySearchResponseWire; readonly passage: SoulRecallPassageResponse; readonly jsonBytes: number; readonly textBytes: number }> | undefined => {
+  }>): Readonly<{
+    readonly wire: SoulMemorySearchResponseWire;
+    readonly passage: SoulRecallPassageResponse;
+    readonly enrichment: RecallServiceResult["passage_enrichment"];
+    readonly jsonBytes: number;
+    readonly textBytes: number;
+  }> | undefined => {
     try {
       const wire = opts.includeDirectory ? wireWithDir : wireWithoutDir;
       const enrichment = filterPassageEnrichment(recallResult.passage_enrichment, opts.includeFragments, opts.includeOpenAt);
@@ -504,7 +520,7 @@ function prepareFinalPassageResponse(input: Readonly<{
         const enrichRowCharge = Math.max(fragBytes, Math.max(0, jsonBytes - noEnrichJsonBytes));
         if (enrichRowCharge > remainingRowBytes) return undefined;
       }
-      return { wire, passage, jsonBytes, textBytes };
+      return { wire, passage, enrichment, jsonBytes, textBytes };
     } catch {
       return undefined;
     }
@@ -520,12 +536,16 @@ function prepareFinalPassageResponse(input: Readonly<{
   for (const step of ladder) {
     const measured = measure(step);
     if (measured !== undefined) {
-      return { wire: measured.wire, passage: measured.passage, includeDirectory: step.includeDirectory };
+      return {
+        wire: measured.wire,
+        passage: measured.passage,
+        includeDirectory: step.includeDirectory,
+        enrichment: measured.enrichment
+      };
     }
   }
-  const basePassage = projectPassageRecallResponse(wireWithoutDir);
-  renderPassageRecallText(basePassage);
-  return { wire: wireWithoutDir, passage: basePassage, includeDirectory: false };
+  // Never acknowledge, record, or return an oversized or unprojectable base passage.
+  throw new AlayaError("CONFLICT", "Recall passage output budget cannot carry its required public envelope");
 }
 
 export function createReportContextUsageHandler(params: Readonly<{

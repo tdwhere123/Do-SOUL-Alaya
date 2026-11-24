@@ -22,7 +22,6 @@ import {
   type ConditionalFieldRecallRequest,
   type ObserverReaders
 } from "@do-soul/alaya-core";
-import { rememberIssuedDelivery } from "../../../recall/runtime/index-continuation.js";
 import type { RecallPageAttempt } from "../../../recall/runtime/recall-page-fit.js";
 import type { SourceRootHydrateObserverPage } from "../../../recall/conditional-field/observers/observe-ports.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY } from "../conditional-field/reference/deployment.fixture.js";
@@ -59,68 +58,71 @@ function makeOccurrence(index: number, start: number, end: number, role: string 
   };
 }
 
-function makeB3Readers(doc: MockDoc): ObserverReaders {
-  const rootId = sha(doc.id);
-  const digest = sha(doc.body);
-  const bodyBytes = Buffer.byteLength(doc.body, "utf8");
-  const target = sourceRecallTarget({
-    workspace_id: WS,
-    root_kind: "source_record",
-    root_id: rootId,
-    source_version: "1",
-    content_digest: digest,
-    evidence_object_id: null
+function makeMultiDocB3Readers(docs: readonly MockDoc[]): ObserverReaders {
+  const prepared = docs.map((doc, docIndex) => {
+    const rootId = sha(doc.id);
+    const digest = sha(doc.body);
+    const bodyBytes = Buffer.byteLength(doc.body, "utf8");
+    const target = sourceRecallTarget({
+      workspace_id: WS,
+      root_kind: "source_record",
+      root_id: rootId,
+      source_version: "1",
+      content_digest: digest,
+      evidence_object_id: null
+    });
+    const indexTarget = sourceIndexTarget(target, doc.id, bodyBytes);
+    const occurrences: HostOccurrence[] = doc.occurrences
+      ? doc.occurrences.map((occ, idx) => makeOccurrence(idx, occ.start, occ.end, occ.role))
+      : doc.messageEnds.map((end, idx) => {
+          const start = idx === 0 ? 0 : doc.messageEnds[idx - 1]!;
+          return makeOccurrence(idx, start, end, idx === 0 ? "user" : "assistant");
+        });
+    return { doc, docIndex, rootId, digest, bodyBytes, target, indexTarget, occurrences };
   });
-  const indexTarget = sourceIndexTarget(target, doc.id, bodyBytes);
-  const occurrences: HostOccurrence[] = doc.occurrences
-    ? doc.occurrences.map((occ, idx) => makeOccurrence(idx, occ.start, occ.end, occ.role))
-    : doc.messageEnds.map((end, idx) => {
-        const start = idx === 0 ? 0 : doc.messageEnds[idx - 1]!;
-        return makeOccurrence(idx, start, end, idx === 0 ? "user" : "assistant");
-      });
+  const byRootId = new Map(prepared.map((item) => [item.rootId, item] as const));
 
   return {
     nominateSources: () => ({
       result: null,
-      witness: [
-        {
-          reference: rootId,
-          attempt: 1,
-          source: indexTarget,
-          view: "original",
-          route: {
-            kind: "vector",
-            native_rank: 1,
-            cosine: 0.95,
+      witness: prepared.map((item) => ({
+        reference: item.rootId,
+        attempt: item.docIndex + 1,
+        source: item.indexTarget,
+        view: "original" as const,
+        route: {
+          kind: "vector" as const,
+          native_rank: item.docIndex + 1,
+          cosine: 0.95 - item.docIndex * 0.05,
+          window: {
+            status: "available" as const,
             window: {
-              status: "available",
-              window: {
-                window_id: sha("window-1"),
-                start_byte: doc.match.start_byte,
-                end_byte: doc.match.end_byte,
-                content_digest: digest
-              }
+              window_id: sha(`window-${item.doc.id}`),
+              start_byte: item.doc.match.start_byte,
+              end_byte: item.doc.match.end_byte,
+              content_digest: item.digest
             }
           }
         }
-      ],
-      admitted_roots: [target],
-      catalog_positions: { [sourceGoldRootIdentity(target)]: 0 },
+      })),
+      admitted_roots: prepared.map((item) => item.target),
+      catalog_positions: Object.fromEntries(prepared.map((item) => [sourceGoldRootIdentity(item.target), item.docIndex])),
       navigation_digests: { original: sha("q") }
     }),
     sourceHostInventory: (input) => {
-      if (input.rootId !== rootId || input.authorizedScopes === undefined) {
+      const item = byRootId.get(input.rootId);
+      if (item === undefined || input.authorizedScopes === undefined) {
         return { status: "unavailable", nativeBytes: 64, work: 4, memory: 128 };
       }
-      if (doc.inventoryStatus === "unavailable" || doc.inventoryStatus === "unknown") {
-        return { status: doc.inventoryStatus, nativeBytes: 64, work: 4, memory: 128 };
+      if (item.doc.inventoryStatus === "unavailable" || item.doc.inventoryStatus === "unknown") {
+        return { status: item.doc.inventoryStatus, nativeBytes: 64, work: 4, memory: 128 };
       }
       return {
         status: "captured",
         inventory: {
           contract: "host-occurrence-v1",
           issuer: { namespace: "test", workspace_id: WS, producer: "test", basis: "pinned_dataset" },
-          occurrences
+          occurrences: item.occurrences
         },
         nativeBytes: 256,
         work: 12,
@@ -128,12 +130,13 @@ function makeB3Readers(doc: MockDoc): ObserverReaders {
       };
     },
     sourceRoot: (input): SourceRootHydrateObserverPage => {
-      if (input.rootId !== rootId) return { row: null, rowsRead: 1, bytesRead: 0, unavailable: true };
+      const item = byRootId.get(input.rootId);
+      if (item === undefined) return { row: null, rowsRead: 1, bytesRead: 0, unavailable: true };
       const offset = input.offset ?? 0;
-      if (doc.failNonBaseRead && offset > 0) {
+      if (item.doc.failNonBaseRead && offset > 0) {
         return { row: null, rowsRead: 1, bytesRead: 0, unavailable: true };
       }
-      const buf = Buffer.from(doc.body, "utf8");
+      const buf = Buffer.from(item.doc.body, "utf8");
       if (offset > buf.length || (offset < buf.length && (buf[offset]! & 0xc0) === 0x80)) {
         return { row: null, rowsRead: 1, bytesRead: 0, unavailable: true };
       }
@@ -142,10 +145,10 @@ function makeB3Readers(doc: MockDoc): ObserverReaders {
       while (end > offset && end < buf.length && (buf[end]! & 0xc0) === 0x80) end -= 1;
       const chunk = buf.subarray(offset, end).toString("utf8");
       const complete = end >= buf.length;
-      const inWindow = doc.messageEnds
+      const inWindow = item.doc.messageEnds
         .filter((m) => m > offset && m <= end)
         .map((m) => ({ purpose: "message" as const, end_offset: m }));
-      const firstBeyond = doc.messageEnds.find((m) => m > end);
+      const firstBeyond = item.doc.messageEnds.find((m) => m > end);
       const boundaries: SourceDeliveryBoundaries = {
         status: "available",
         spans: inWindow,
@@ -155,9 +158,9 @@ function makeB3Readers(doc: MockDoc): ObserverReaders {
         row: {
           kind: "source_record",
           workspace_id: WS,
-          root_id: rootId,
+          root_id: item.rootId,
           revision: "1",
-          digest,
+          digest: item.digest,
           evidence_object_id: null,
           scope_class: "project",
           content: chunk,
@@ -180,6 +183,10 @@ function makeB3Readers(doc: MockDoc): ObserverReaders {
       };
     }
   };
+}
+
+function makeB3Readers(doc: MockDoc): ObserverReaders {
+  return makeMultiDocB3Readers([doc]);
 }
 
 function makeRequest(
@@ -312,46 +319,99 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     expect(generousItem.open_at).toBeUndefined();
     expect(renderPassageRecallText(generousPassage)).toContain("[GAP | bytes 171..183 | unread interior]");
 
-    // 3. Real issued-page continuation/replay branch (`recall-field-projection.ts:74`):
-    //    (a) Replaying an issued Page-2 continuation returns `page_purpose: "retry"` with zero enrichment (not an initial ordinary page).
-    const page2Req = makeRequest(doc, { continuation: generousOut.index.continuation });
-    const page2Out = runConditionalFieldRecallWithReceipt(page2Req);
-    expect(captureIndexPassageEnrichment(page2Out.index)).toBeUndefined();
-    const page2Retry = runConditionalFieldRecallWithReceipt(page2Req);
-    expect(page2Retry.index.page_purpose).toBe("retry");
-    expect(captureIndexPassageEnrichment(page2Retry.index)).toBeUndefined();
+    // 3. Real issued-page continuation & replay path (NO manual rememberIssuedDelivery injection!):
+    //    Use a 2-doc fixture with page_budget: 1 so Page 2 is genuinely issued under Page 1's continuation token,
+    //    produces real non-empty passage enrichment, replays identically at matching budget, and refits cleanly at tighter budget.
+    const doc2: MockDoc = { ...doc, id: "b759caee-doc-page2" };
+    const multiReaders = makeMultiDocB3Readers([doc, doc2]);
+    const page1Out = runConditionalFieldRecallWithReceipt(
+      makeRequest(doc, {
+        readers: multiReaders,
+        delivery_budget: { max_total_tokens: baseTokens + 250, max_encoded_bytes: 500_000 }
+      })
+    );
+    expect(page1Out.index.continuation).not.toBeNull();
+    const contToken = page1Out.index.continuation!;
 
-    //    (b) Replaying an issued passage page stored at a continuation token honors retained enrichment at matching allowance
-    //        and refits (drops oversized fragment) cleanly when replayed under a tighter allowance!
-    const contToken = generousOut.index.continuation!;
-    rememberIssuedDelivery({
-      query_key: "replay-enrichment-test",
-      request_digest: contToken.continuation_id,
-      index: generousOut.index,
-      request: contToken,
-      surfaces: {
-        previews: captureIndexPreviews(generousOut.index, generousReq.readers, WS),
-        metadata: captureIndexSourceMetadata(generousOut.index),
-        passageEnrichment: generousEnrichment
-      }
-    });
+    const page2Out = runConditionalFieldRecallWithReceipt(
+      makeRequest(doc, {
+        readers: multiReaders,
+        continuation: contToken,
+        delivery_budget: { max_total_tokens: baseTokens + 250, max_encoded_bytes: 500_000 }
+      })
+    );
+    const page2Enrichment = captureIndexPassageEnrichment(page2Out.index);
+    const page2Key = indexEntryCacheKey(page2Out.index.entries[0]!);
+    expect(page2Enrichment?.[page2Key]?.extra_fragments).toHaveLength(1);
+    expect(page2Enrichment?.[page2Key]?.extra_fragments?.[0]?.recorded_role).toBe("assistant");
+
+    // Replay Page 2 at the same budget -> real issued-page replay returns identical enrichment.
     const replayedSameBudget = runConditionalFieldRecallWithReceipt(
       makeRequest(doc, {
+        readers: multiReaders,
         continuation: contToken,
         delivery_budget: { max_total_tokens: baseTokens + 250, max_encoded_bytes: 500_000 }
       })
     );
     expect(replayedSameBudget.index.page_purpose).toBe("retry");
-    expect(captureIndexPassageEnrichment(replayedSameBudget.index)).toEqual(generousEnrichment);
+    expect(captureIndexPassageEnrichment(replayedSameBudget.index)).toEqual(page2Enrichment);
 
+    // Replay Page 2 at a tighter budget -> real refitPassageEnrichment drops the oversized fragment cleanly.
     const replayedTightBudget = runConditionalFieldRecallWithReceipt(
       makeRequest(doc, {
+        readers: multiReaders,
         continuation: contToken,
         delivery_budget: { max_total_tokens: baseTokens + 16, max_encoded_bytes: 500_000 }
       })
     );
     expect(replayedTightBudget.index.page_purpose).toBe("retry");
     expect(captureIndexPassageEnrichment(replayedTightBudget.index)).toBeUndefined();
+
+    // 4. Deferred issuance: handler explicitly dropping enrichment (`passageEnrichment: null`) is retained on commit,
+    //    and forged enrichment outside prepared enrichment is rejected with CONFLICT!
+    const multiReadersDrop = makeMultiDocB3Readers([doc, { ...doc, id: "b759caee-doc-drop-p2" }]);
+    const dropP1 = runConditionalFieldRecallWithReceipt(
+      makeRequest(doc, {
+        readers: multiReadersDrop,
+        delivery_budget: { max_total_tokens: baseTokens + 250, max_encoded_bytes: 500_000 }
+      })
+    );
+    const dropCont = dropP1.index.continuation!;
+    const dropP2Deferred = runConditionalFieldRecallWithReceipt(
+      makeRequest(doc, {
+        readers: multiReadersDrop,
+        continuation: dropCont,
+        delivery_budget: { max_total_tokens: baseTokens + 250, max_encoded_bytes: 500_000 }
+      }),
+      { issue: "defer" }
+    );
+    const dropP2Key = indexEntryCacheKey(dropP2Deferred.index.entries[0]!);
+    expect(captureIndexPassageEnrichment(dropP2Deferred.index)?.[dropP2Key]?.extra_fragments).toHaveLength(1);
+    // Forged enrichment is rejected before commit.
+    expect(() =>
+      dropP2Deferred.issue!({
+        index: dropP2Deferred.index,
+        previews: captureIndexPreviews(dropP2Deferred.index, multiReadersDrop, WS),
+        metadata: captureIndexSourceMetadata(dropP2Deferred.index),
+        passageEnrichment: { [dropP2Key]: { open_at: 999 } }
+      })
+    ).toThrow("not a subset of prepared enrichment");
+    // Explicit null drops enrichment cleanly on commit -> replay returns undefined (never stale prepared map!).
+    dropP2Deferred.issue!({
+      index: dropP2Deferred.index,
+      previews: captureIndexPreviews(dropP2Deferred.index, multiReadersDrop, WS),
+      metadata: captureIndexSourceMetadata(dropP2Deferred.index),
+      passageEnrichment: null
+    });
+    const replayedAfterDrop = runConditionalFieldRecallWithReceipt(
+      makeRequest(doc, {
+        readers: multiReadersDrop,
+        continuation: dropCont,
+        delivery_budget: { max_total_tokens: baseTokens + 250, max_encoded_bytes: 500_000 }
+      })
+    );
+    expect(replayedAfterDrop.index.page_purpose).toBe("retry");
+    expect(captureIndexPassageEnrichment(replayedAfterDrop.index)).toBeUndefined();
   });
 
   it("rejects inter-message gap matches, unavailable host inventories, and failed source reads", () => {

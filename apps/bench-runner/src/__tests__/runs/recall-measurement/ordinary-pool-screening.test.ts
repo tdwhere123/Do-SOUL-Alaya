@@ -361,11 +361,13 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(replay.intervals.length).toBeGreaterThan(10);
   expect(poolCapture).toEqual(original);
 
-  // Simulator replay validates `passage_enrichment` when present and rejects tampered enrichment parity.
+  // Simulator replay validates non-empty `passage_enrichment` against replayed fit/budget and rejects content/attempt/budget tampering.
   const firstAttempt = poolCapture.page_attempts[0]!.attempts.at(-1)!;
   const { verifyPassageEnrichmentReplay } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
   const { preparedDeliveryId } = await import("../../../../../../packages/core/dist/recall/runtime/index-continuation.js");
-  const { projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
+  const { recallRetentionBytes } = await import("../../../../../../packages/core/dist/recall/runtime/recall-execution-retention.js");
+  const { fieldContractSha256 } = await import("@do-soul/alaya-core");
+  const { indexEntryCacheKey, projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
   const baseResults = encodeIndexResults(
     firstAttempt.index,
     new Map(firstAttempt.previews),
@@ -391,8 +393,40 @@ it("replays multiple native membership windows and keeps the final page past ten
   const basePassage = projectPassageRecallResponse(baseWire);
   const baseJsonBytes = Buffer.byteLength(JSON.stringify(basePassage), "utf8");
   const baseTextBytes = Buffer.byteLength(renderPassageRecallText(basePassage), "utf8");
+  const sourceEntry = firstAttempt.index.entries.find((e: { target: { kind: string; span?: { content_end: number; content_complete: boolean } } }) =>
+    e.target.kind === "source_evidence" && e.target.span !== undefined)!;
+  const entryKey = indexEntryCacheKey(sourceEntry);
+  const baseSpan = sourceEntry.target.span;
+  const fragStart = baseSpan.content_end + 16;
+  const fragText = "Pottery!";
+  const fragBytes = Buffer.byteLength(fragText, "utf8");
+  const fragEnd = fragStart + fragBytes;
+  const byEntryKey = {
+    [entryKey]: {
+      extra_fragments: [
+        {
+          start_byte: fragStart,
+          end_byte: fragEnd,
+          text: fragText,
+          recorded_role: "assistant"
+        }
+      ]
+    }
+  };
+  const enrichedPassage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: byEntryKey });
+  const enrichedJson = JSON.stringify(enrichedPassage);
+  const enrichedText = renderPassageRecallText(enrichedPassage);
+  const enrichedDelta = Math.max(fragBytes, Buffer.byteLength(enrichedJson, "utf8") - baseJsonBytes);
+  const extraSlack = Math.max(0, firstAttempt.request.delivery_budget.max_total_tokens - usedRowBytes);
   const withEnrichmentCapture = structuredClone(poolCapture);
   const targetAttempt = withEnrichmentCapture.page_attempts[0]!.attempts.at(-1)!;
+  const simUseFragment = extraSlack >= enrichedDelta;
+  const simEnrichment = simUseFragment
+    ? byEntryKey
+    : { [entryKey]: { open_at: fragStart } };
+  const simPassage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: simEnrichment });
+  const simJson = JSON.stringify(simPassage);
+  const simText = renderPassageRecallText(simPassage);
   targetAttempt.passage_enrichment = {
     settled_base: {
       index: firstAttempt.index,
@@ -411,23 +445,109 @@ it("replays multiple native membership windows and keeps the final page past ten
       remaining_memory_bytes: firstAttempt.allowance.memory_bytes,
       retention_bytes: 0
     },
-    by_entry_key: {},
-    attempts: [],
+    by_entry_key: simEnrichment,
+    attempts: [
+      {
+        entry_key: entryKey,
+        root_id: sourceEntry.target.root_id,
+        match: { start_byte: fragStart, end_byte: fragEnd },
+        base_span: { content_start: baseSpan.content_start, content_end: baseSpan.content_end },
+        verified_occurrence: {
+          occurrence_id: "occ-late-1",
+          start_byte: fragStart,
+          end_byte: fragEnd + 64,
+          recorded_role: "assistant"
+        },
+        ...(simUseFragment ? {} : { open_at: fragStart }),
+        tried_caps: [768, 384, 192, 96],
+        rejected_reasons: [],
+        ...(simUseFragment
+          ? {
+              accepted_fragment: {
+                start_byte: fragStart,
+                end_byte: fragEnd,
+                bytes: fragBytes,
+                text_sha256: fieldContractSha256(fragText)
+              }
+            }
+          : {})
+      }
+    ],
     representation: {
       response_view: "passage",
       disclosure_codec: firstAttempt.index.representation.disclosure_codec ?? "default",
       page_budget: firstAttempt.index.representation.page_budget,
       first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
-      final_passage_json_bytes: baseJsonBytes,
-      final_passage_text_bytes: baseTextBytes,
-      enrichment_retention_bytes: 0
+      final_passage_json_bytes: Buffer.byteLength(simJson, "utf8"),
+      final_passage_text_bytes: Buffer.byteLength(simText, "utf8"),
+      final_passage_sha256: fieldContractSha256(simJson),
+      final_passage_text_sha256: fieldContractSha256(simText),
+      enrichment_retention_bytes: recallRetentionBytes(simEnrichment)
     }
   };
+  expect(Object.keys(targetAttempt.passage_enrichment.by_entry_key)).toEqual([entryKey]);
   expect(verifyPassageEnrichmentReplay(targetAttempt.passage_enrichment, firstAttempt.request, firstAttempt.request_digest).valid).toBe(true);
   const replayWithEnrichment = delivery.simulateRecallDelivery({ ...row, pool_capture: withEnrichmentCapture }, order);
   expect(replayWithEnrichment.passage_enrichment).toEqual(targetAttempt.passage_enrichment);
 
-  const tamperedCapture = structuredClone(withEnrichmentCapture);
-  tamperedCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.representation.final_passage_json_bytes += 99;
-  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: tamperedCapture }, order)).toThrow("passage_enrichment replay differs");
+  // Tamper 1: Equal-length fragment text substitution (identical UTF-8 byte lengths, different content) -> REJECTED!
+  const fragCapture = {
+    ...structuredClone(targetAttempt.passage_enrichment),
+    allowance: {
+      ...targetAttempt.passage_enrichment.allowance,
+      max_total_tokens: Math.max(firstAttempt.request.delivery_budget.max_total_tokens, usedRowBytes + 2048)
+    },
+    by_entry_key: byEntryKey,
+    attempts: [
+      {
+        ...targetAttempt.passage_enrichment.attempts[0]!,
+        accepted_fragment: {
+          start_byte: fragStart,
+          end_byte: fragEnd,
+          bytes: fragBytes,
+          text_sha256: fieldContractSha256(fragText)
+        }
+      }
+    ],
+    representation: {
+      ...targetAttempt.passage_enrichment.representation,
+      final_passage_json_bytes: Buffer.byteLength(enrichedJson, "utf8"),
+      final_passage_text_bytes: Buffer.byteLength(enrichedText, "utf8"),
+      final_passage_sha256: fieldContractSha256(enrichedJson),
+      final_passage_text_sha256: fieldContractSha256(enrichedText),
+      enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
+    }
+  };
+  const fragRequest = {
+    ...firstAttempt.request,
+    delivery_budget: {
+      ...firstAttempt.request.delivery_budget,
+      max_total_tokens: fragCapture.allowance.max_total_tokens
+    }
+  };
+  expect(verifyPassageEnrichmentReplay(fragCapture, fragRequest, firstAttempt.request_digest).valid).toBe(true);
+  const equalLenTamper = structuredClone(fragCapture);
+  equalLenTamper.by_entry_key[entryKey].extra_fragments[0].text = "Ceramics";
+  expect(Buffer.byteLength(equalLenTamper.by_entry_key[entryKey].extra_fragments[0].text, "utf8")).toBe(fragBytes);
+  expect(verifyPassageEnrichmentReplay(equalLenTamper, fragRequest, firstAttempt.request_digest).valid).toBe(false);
+  if (simUseFragment) {
+    const equalLenSimCapture = structuredClone(withEnrichmentCapture);
+    equalLenSimCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.by_entry_key[entryKey].extra_fragments[0].text = "Ceramics";
+    expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: equalLenSimCapture }, order)).toThrow("passage_enrichment replay differs");
+  }
+
+  // Tamper 2: Enrichment entry without a corresponding attempt -> REJECTED by simulator!
+  const missingAttemptCapture = structuredClone(withEnrichmentCapture);
+  missingAttemptCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.attempts = [];
+  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: missingAttemptCapture }, order)).toThrow("passage_enrichment replay differs");
+
+  // Tamper 3: Inflated allowance vs request delivery_budget -> REJECTED by simulator!
+  const inflatedBudgetCapture = structuredClone(withEnrichmentCapture);
+  inflatedBudgetCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.allowance.max_encoded_bytes += 4096;
+  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: inflatedBudgetCapture }, order)).toThrow("passage_enrichment replay differs");
+
+  // Tamper 4: Settled base bytes tampered vs simulator's own replayed fit -> REJECTED by simulator!
+  const tamperedBaseCapture = structuredClone(withEnrichmentCapture);
+  tamperedBaseCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.settled_base.bytes += 1;
+  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: tamperedBaseCapture }, order)).toThrow("passage_enrichment replay differs");
 }, 120000);

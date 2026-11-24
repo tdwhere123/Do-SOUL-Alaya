@@ -1,8 +1,11 @@
 import {
   indexEntryCacheKey,
+  projectPassageRecallResponse,
+  renderPassageRecallText,
   sourceEvidenceRootKey,
   type IndexEntry
 } from "@do-soul/alaya-protocol";
+import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { encodeIndexResults, encodeRecallPageResponse } from "./recall-page-encoding.js";
 import type { RecallPageFit } from "./recall-page-fit.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
@@ -137,6 +140,14 @@ function buildPassageEnrichmentCapture(params: Readonly<{
   readonly tracker: BudgetTracker;
 }>): PassageEnrichmentCapture {
   const { fitted, base, input, firstRecordedMessageOnly, enrichmentByEntryKey, attempts, tracker } = params;
+  const finalPassage = projectPassageRecallResponse(
+    base.baseWire,
+    Object.keys(enrichmentByEntryKey).length === 0 ? undefined : { enrichmentByEntryKey }
+  );
+  const finalPassageJson = JSON.stringify(finalPassage);
+  const finalPassageText = renderPassageRecallText(finalPassage);
+  const finalPassageJsonBytes = Buffer.byteLength(finalPassageJson, "utf8");
+  const finalPassageTextBytes = Buffer.byteLength(finalPassageText, "utf8");
   return {
     settled_base: {
       index: fitted.index,
@@ -162,8 +173,10 @@ function buildPassageEnrichmentCapture(params: Readonly<{
       disclosure_codec: fitted.index.representation.disclosure_codec === "page_delta" ? "page_delta" : "default",
       page_budget: fitted.index.representation.page_budget,
       first_recorded_message_only: firstRecordedMessageOnly,
-      final_passage_json_bytes: tracker.basePassageJsonBytes,
-      final_passage_text_bytes: tracker.basePassageTextBytes,
+      final_passage_json_bytes: finalPassageJsonBytes,
+      final_passage_text_bytes: finalPassageTextBytes,
+      final_passage_sha256: fieldContractSha256(finalPassageJson),
+      final_passage_text_sha256: fieldContractSha256(finalPassageText),
       enrichment_retention_bytes: tracker.retainedEnrichmentBytes
     }
   };
@@ -346,7 +359,8 @@ function processEntryForEnrichment(params: Readonly<{
       accepted_fragment: {
         start_byte: accepted.start_byte,
         end_byte: accepted.end_byte,
-        bytes: accepted.end_byte - accepted.start_byte
+        bytes: accepted.end_byte - accepted.start_byte,
+        text_sha256: fieldContractSha256(accepted.text)
       }
     })
   };

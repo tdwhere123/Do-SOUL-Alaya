@@ -102,7 +102,11 @@ export type ConditionalFieldRecallResult = RecallResult & Readonly<{
   readonly passage_enrichment?: Readonly<Record<string, PassageItemEnrichment>>;
   readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
   readonly directory_attribution_by_label?: Readonly<Record<string, PassageDirectoryAttribution>>;
-  readonly acknowledge_delivery?: (index: InformationIndex, previews: ReadonlyMap<string, string>) => Promise<void>;
+  readonly acknowledge_delivery?: (
+    index: InformationIndex,
+    previews: ReadonlyMap<string, string>,
+    passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null
+  ) => Promise<void>;
   readonly discard_delivery?: () => Promise<void>;
 }>;
 
@@ -122,7 +126,13 @@ export type ConditionalFieldRecallPortResult = Readonly<{
 export type ConditionalFieldRecallPort = Readonly<{
   withPreparedExecution?<T>(input: Omit<ConditionalFieldRecallRequest, "readers">,
     execute: (captured: Omit<ConditionalFieldRecallRequest, "readers">) => Promise<T>, signal?: AbortSignal): Promise<T>;
-  acknowledge?(preparationId: string, index: InformationIndex, previews: ReadonlyMap<string, string>, signal?: AbortSignal): Promise<ConditionalFieldExecutionReceipt | void>;
+  acknowledge?(
+    preparationId: string,
+    index: InformationIndex,
+    previews: ReadonlyMap<string, string>,
+    signal?: AbortSignal,
+    passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null
+  ): Promise<ConditionalFieldExecutionReceipt | void>;
   discard?(preparationId: string): Promise<void>;
   recall(
     input: Omit<ConditionalFieldRecallRequest, "readers">
@@ -190,9 +200,9 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         if (response.preparation_id !== undefined) {
           const preparationId = response.preparation_id;
           if (port.acknowledge === undefined || port.discard === undefined) throw new Error("Recall delivery acknowledgment port missing");
-          acknowledge = async (issued, captured) => {
+          acknowledge = async (issued, captured, settledEnrichment) => {
             params.abortSignal?.throwIfAborted();
-            const settled = await port.acknowledge!(preparationId, issued, captured, params.abortSignal);
+            const settled = await port.acknowledge!(preparationId, issued, captured, params.abortSignal, settledEnrichment);
             if (settled !== undefined && executionReceipt !== undefined) Object.assign(executionReceipt, settled);
           };
           discard = async () => { await port.discard!(preparationId); };
@@ -217,10 +227,11 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       return recalled;
     }, params.continuation?.continuation_id);
     const encoded = encodeRecallResult(index, previews, governance, sourceMetadata);
-    acknowledge ??= async (issued, captured) => {
+    acknowledge ??= async (issued, captured, settledEnrichment) => {
       params.abortSignal?.throwIfAborted();
+      const effectiveEnrichment = settledEnrichment !== undefined ? settledEnrichment : passageEnrichment;
       issueDeferred?.({ index: issued, previews: captured, metadata: sourceMetadata,
-        ...(passageEnrichment === undefined ? {} : { passageEnrichment }) });
+        ...(effectiveEnrichment === undefined ? {} : { passageEnrichment: effectiveEnrichment }) });
     };
     if (!params.defer_delivery) await acknowledge(encoded.index, previews);
     const issuedDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
@@ -264,7 +275,7 @@ export function runConditionalFieldRecallWithReceipt(
     readonly index: InformationIndex;
     readonly previews: ReadonlyMap<string, string>;
     readonly metadata: Readonly<Record<string, RecallSourceMetadata>>;
-    readonly passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>>;
+    readonly passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null;
   }>) => string | undefined;
 }> {
   // Capture the caller's domain request and authorization before validation, identity

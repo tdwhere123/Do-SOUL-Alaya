@@ -205,4 +205,58 @@ describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
     expect(batchLower.get("é-root")?.get("next_round_in_session")).toEqual(singleLower);
     expect(singleLower.observations).toHaveLength(1);
   });
+
+  it("accounts pre-merge direct and bridged nativeVisits and nativeBytes when merge discards overflow rows", () => {
+    const db = openDatabase();
+    db.connection.prepare(`
+      INSERT INTO source_records (record_id, workspace_id, source_id, source_version, content_digest, evidence_object_id, recorded_at, event_time, scope_class, operator_id, source_body, retained_content_bytes)
+      VALUES ('rec-mix', ?, 'src-mix', 'v1', ?, NULL, ?, ?, 'project', 'op-test', 'mix body', 8)
+    `).run(WS, `sha256:${"a".repeat(64)}`, T1, T1);
+    db.connection.prepare(`
+      INSERT INTO evidence_capsules (object_id, lifecycle_state, created_at, updated_at, created_by, evidence_kind, semantic_anchor, event_anchor, gist, run_id, workspace_id)
+      VALUES ('art-mix', 'active', ?, ?, 'test', 'explicit', 'statement', '{}', 'gmix', 'run-test', ?)
+    `).run(T1, T1, WS);
+    db.connection.prepare(`
+      INSERT INTO memory_entries (object_id, lifecycle_state, created_at, updated_at, created_by, dimension, source_kind, formation_kind, scope_class, content, evidence_refs, run_id, workspace_id)
+      VALUES ('mem-mix', 'active', ?, ?, 'test', 'observation', 'compiler', 'extracted', 'project', 'mmix', '["art-mix"]', 'run-test', ?)
+    `).run(T1, T1, WS);
+    db.connection.prepare(`
+      INSERT INTO source_statement_artifacts (workspace_id, artifact_id, record_id, source_id, target_json, key_text)
+      VALUES (?, 'art-mix', 'rec-mix', 'src-mix', '{}', 'kmix')
+    `).run(WS);
+    db.connection.prepare(`
+      INSERT INTO source_statement_dependencies (workspace_id, artifact_id, record_id, source_id)
+      VALUES (?, 'art-mix', 'rec-mix', 'src-mix')
+    `).run(WS);
+    db.connection.prepare(`
+      INSERT INTO source_statement_memory_bindings (workspace_id, memory_id, artifact_id)
+      VALUES (?, 'mem-mix', 'art-mix')
+    `).run(WS);
+    for (let i = 0; i < 4; i += 1) {
+      insertDirectAssertion(db, {
+        assertionId: `a-direct-${i}`,
+        sourceId: "rec-mix",
+        targetId: `tgt-d-${i}`,
+        kind: "next_round_in_session",
+        admittedAt: T1
+      });
+      insertDirectAssertion(db, {
+        assertionId: `a-bridge-${i}`,
+        sourceId: "mem-mix",
+        targetId: `tgt-b-${i}`,
+        kind: "next_round_in_session",
+        admittedAt: T1
+      });
+    }
+    const reader = new SqliteRelationRecallReader(db);
+    reader.prepareIndex();
+
+    const batched = reader.readBatchBySubjects(WS, ["rec-mix"], ["next_round_in_session"], 4).get("rec-mix")!.get("next_round_in_session")!;
+    const single = reader.read(WS, "rec-mix", "next_round_in_session", 4, 4, null);
+    expect(batched).toEqual(single);
+    expect(batched.rowsRead).toBe(4);
+    expect(batched.truncated).toBe(true);
+    expect(batched.nativeVisits).toBe(8);
+    expect(batched.nativeBytes).toBeGreaterThan(batched.bytesRead);
+  });
 });

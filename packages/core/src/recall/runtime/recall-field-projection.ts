@@ -27,7 +27,7 @@ import { governanceManifestationCeilings, governanceManifestationFor } from "./g
 import { continuationConsumerIdentity } from "./recall-consumer-compatibility.js";
 import { CoreError } from "../../shared/errors.js";
 import { sourceDeliveryConditions } from "./source-delivery-prefix.js";
-import { isInitialOrdinaryMembershipPage, prepareInitialPageDeltaPacking } from "./page-delta-packing.js";
+import { prepareInitialPageDeltaPacking } from "./page-delta-packing.js";
 
 const RESULT_VERSION = ORDINARY_NATIVE_FIELD_RESULT_VERSION;
 
@@ -234,14 +234,15 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     // Dropping every member of a nonempty page is a resource refusal, not a
     // valid-empty delivery: the field still holds undelivered membership.
     if (fitted.fits && !(droppedNonEmpty && indexForFit.entries.length === 0)) {
-      const isInitialPassagePage =
+      const isOrdinaryPassageMembershipPage =
         isPassage &&
-        isInitialOrdinaryMembershipPage(current.input, context.projectionProgress) &&
+        current.input.payload_continuation === undefined &&
+        current.input.encode_page === undefined &&
         fitted.index.completeness.logical_index !== "invalidated" &&
         (fitted.index.page_purpose === undefined || fitted.index.page_purpose === "membership") &&
         fitted.index.entries.length > 0;
       let enriched: ReturnType<typeof enrichSettledPassagePage> | undefined;
-      if (isInitialPassagePage) {
+      if (isOrdinaryPassageMembershipPage) {
         try {
           enriched = enrichSettledPassagePage({
             fitted,

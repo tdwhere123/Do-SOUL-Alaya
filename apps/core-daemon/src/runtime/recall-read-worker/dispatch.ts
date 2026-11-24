@@ -75,7 +75,9 @@ export async function runOperation(
     // Settlement owns the final receipt. Preserve it separately through the bounded
     // diagnostic channel: preparation totals and the fitted public bytes stay intact.
     observer?.event("delivery_settlement", "delivery", () => ({
-      preparation_id: payload.preparation_id, execution_receipt: receipt
+      preparation_id: payload.preparation_id,
+      execution_receipt: receipt,
+      ...(payload.passage_enrichment !== undefined ? { passage_enrichment: payload.passage_enrichment } : {})
     }));
     return parseWorkerOperationResult(parsed.operation, receipt);
   }

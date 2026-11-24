@@ -183,8 +183,11 @@ export function selectUnambiguousAdjacentCandidate(input: Readonly<{
     ) {
       continue;
     }
-    if (!isAttestedSessionRoundEdge(input, obs, rawByAssertionId.get(obs.assertionId))) continue;
-    if (!byTarget.has(obs.targetObjectId)) byTarget.set(obs.targetObjectId, obs);
+    if (byTarget.has(obs.targetObjectId)) continue;
+    const attestation = isAttestedSessionRoundEdge(input, obs, rawByAssertionId.get(obs.assertionId));
+    if (attestation === "indeterminate") return null;
+    if (attestation === "unattested") continue;
+    byTarget.set(obs.targetObjectId, obs);
   }
   if (byTarget.size !== 1) return null;
   return byTarget.values().next().value ?? null;
@@ -198,7 +201,7 @@ function isAttestedSessionRoundEdge(
   }>,
   obs: RecallAssertionObservation,
   rawRow: Record<string, unknown> | undefined
-): boolean {
+): "attested" | "unattested" | "indeterminate" {
   const rawReceipt = rawRow?.formation_receipt_json;
   if (rawReceipt !== null && rawReceipt !== undefined) {
     try {
@@ -210,7 +213,7 @@ function isAttestedSessionRoundEdge(
       if (parsed.operator_id === "session_structural_relation_v1") {
         const params = parsed.parameters;
         const decision = parsed.decision;
-        return (
+        const valid =
           typeof params?.container_key === "string" &&
           params.container_key.length > 0 &&
           Number.isSafeInteger(params.prev_round) &&
@@ -219,15 +222,17 @@ function isAttestedSessionRoundEdge(
           decision?.relation_kind === input.direction &&
           decision?.source_object_id === obs.sourceObjectId &&
           decision?.target_object_id === obs.targetObjectId &&
-          obs.sourceObservations.length > 0
-        );
+          obs.sourceObservations.length > 0;
+        return valid ? "attested" : "unattested";
       }
     } catch {
-      return false;
+      return "unattested";
     }
   }
-  if (input.canAttestFallback !== undefined && !input.canAttestFallback(obs)) return false;
-  return input.hasConsecutiveHostSessionRounds(obs.sourceObjectId, obs.targetObjectId, input.direction);
+  if (input.canAttestFallback !== undefined && !input.canAttestFallback(obs)) return "indeterminate";
+  return input.hasConsecutiveHostSessionRounds(obs.sourceObjectId, obs.targetObjectId, input.direction)
+    ? "attested"
+    : "unattested";
 }
 
 function walkAdjacentDirection(
