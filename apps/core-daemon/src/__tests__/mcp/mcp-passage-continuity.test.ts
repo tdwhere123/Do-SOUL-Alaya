@@ -1150,7 +1150,7 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         },
         startByte: number,
         endByte: number
-      ): string | null => {
+      ): Readonly<{ readonly content: string; readonly content_complete: boolean }> | null => {
         const byteLimit = endByte - startByte;
         const page = rootReader.hydrate(
           target.workspace_id,
@@ -1177,7 +1177,10 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         ) {
           return null;
         }
-        return page.row.content;
+        return {
+          content: page.row.content,
+          content_complete: page.row.content_complete === true
+        };
       };
 
       const makeCheckIndex = (recordId: string, digest: string, matchStart: number, matchEnd: number) => ({
@@ -1309,5 +1312,302 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
     } finally {
       database.close();
     }
+  });
+
+  it("rejects oversized continuity receipts inside SQLite before materialization", async () => {
+    const { StorageError } = await import("@do-soul/alaya-storage");
+
+    const { database } = await createRecallRealStorage(() => undefined);
+    try {
+      const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
+      const relations = new SqliteRelationRecallReader(database);
+      const mkRec = (sourceId: string, body: string) => {
+        const digest = hashContentDigest(body, fieldContractSha256);
+        const base = {
+          workspace_id: WS,
+          source_id: sourceId,
+          source_version: "1",
+          content_digest: digest,
+          evidence_object_id: null,
+          recorded_at: CLOCK,
+          event_time: CLOCK,
+          valid_from: null,
+          valid_to: null,
+          operator_id: "op-b1-cost",
+          speaker: "user" as const,
+          scope_class: "project" as const,
+          attribution_context: null,
+          source_representation: { kind: "original_body" as const },
+          source_body: body
+        };
+        const recordId = hashSourceRecordId(base, fieldContractSha256);
+        records.insert({ record_id: recordId, ...base });
+        return recordId;
+      };
+
+      const bigSrc = mkRec("big-src", "Source with huge receipt");
+      const bigTgt = mkRec("big-tgt", "Target with huge receipt");
+      const hugeReceipt = JSON.stringify({
+        operator_id: "session_structural_relation_v1",
+        parameters: { container_key: "big-sess", prev_round: 0, next_round: 1, pad: "x".repeat(2_200_000) },
+        decision: { relation_kind: "next_round_in_session", source_object_id: bigSrc, target_object_id: bigTgt },
+        source_observations: [{ source_kind: "event_log_entry", source_id: bigSrc, source_sha256: "0".repeat(64) }]
+      });
+      database.connection.prepare(
+        `INSERT INTO relation_assertions (assertion_id, workspace_id, admission_event_id, identity_key, anchors_json, relation_kind, validity_json, formation_receipt_json, admitted_at)
+         VALUES ('a-big', ?, 'evt-big', 'key-big', ?, 'next_round_in_session', ?, ?, ?)`
+      ).run(
+        WS,
+        JSON.stringify({ source_anchor: { kind: "object", object_id: bigSrc }, target_anchor: { kind: "object", object_id: bigTgt } }),
+        JSON.stringify({ kind: "open", valid_from: CLOCK }),
+        hugeReceipt,
+        CLOCK
+      );
+      database.connection.prepare(
+        `INSERT INTO relation_assertion_evidence (assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at)
+         VALUES ('a-big', 'ev-big', 'soul.field.source_record.admitted', 'evt-src-big', ?)`
+      ).run(CLOCK);
+
+      const parseSpy = vi.spyOn(JSON, "parse");
+      expect(() =>
+        relations.readBatchBySubjects(WS, [bigSrc], ["next_round_in_session"], 8, CLOCK, {
+          maxBytes: 2 * 1024 * 1024
+        })
+      ).toThrow(StorageError);
+      expect(parseSpy).not.toHaveBeenCalled();
+
+      let preflightBytes = 0;
+      const continuityHuge = resolveVisibleMemberContinuity(database, {
+        workspaceId: WS,
+        asOf: CLOCK,
+        authorizedScopes: ["project"],
+        visibleEntries: [{ label: "R01", rootId: bigSrc }],
+        onRead: (read) => { preflightBytes += read.bytesRead; }
+      });
+      expect(continuityHuge).toEqual({});
+      expect(preflightBytes).toBeGreaterThan(2_000_000);
+      expect(parseSpy).not.toHaveBeenCalled();
+      parseSpy.mockRestore();
+    } finally {
+      database.close();
+    }
+
+  });
+
+  it("adds verified continuity reads to all three worker counters", async () => {
+    const { runConditionalFieldWorkerRecall } = await import("../../runtime/recall-read-worker/observer-operations.js");
+    const { createRecallReadWorkerRuntime } = await import("../../runtime/recall-read-worker/runtime.js");
+    const { workerActualCostOf } = await import("../../runtime/recall/worker-actual-cost.js");
+    const turns = [
+      { id: "host-session:worker-cost:r0", text: "Melanie started pottery class in April.", eventTime: CLOCK, vector: [1, 0, 0] },
+      { id: "host-session:worker-cost:r1", text: "Melanie made a blue ceramic bowl in pottery class.", eventTime: CLOCK, vector: [1, 0, 0] }
+    ];
+    await withIndexedSources(turns, async (fixture) => {
+      const { database: workerDb } = fixture;
+      const roots = turns.map(turn => fixture.targets.find(row => row.source_id === turn.id)!.target.root_id);
+      const insertMessage = workerDb.connection.prepare(
+        `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, round_index, round_root_id)
+         VALUES (?, 'worker-cost', ?, ?, 'session', 'worker-cost', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, ?, ?)`
+      );
+      for (const [offset, turn] of turns.entries()) {
+        insertMessage.run(WS, turn.id, offset, CLOCK, sha256Hex(turn.text), CLOCK, offset, roots[offset]);
+      }
+      await materializeWorkspaceSessionStructuralRelations({
+        database: workerDb, assertionService: createAssertionService(workerDb), workspaceId: WS, useSourceRecordedTime: true
+      });
+      const runtime = createRecallReadWorkerRuntime(workerDb);
+      const queryText = "pottery class";
+      const basePayload = {
+        workspace_id: WS,
+        query_text: queryText,
+        prepared_query: await fixture.prepareQuery({
+          navigation: queryText, signal: new AbortController().signal, remainingMs: () => 60_000
+        }),
+        snapshot_id: "snap-worker-cost",
+        interpretation_clock: CLOCK,
+        as_of: CLOCK,
+        expires_at: "2099-01-01T00:00:00.000Z",
+        budget: {
+          schema_version: 1 as const,
+          work_units: 20_000,
+          memory_bytes: 16 * 1024 * 1024,
+          page_budget: 10,
+          finalization_reserve: 2_000,
+          min_envelope: 256
+        },
+        authorized_scopes: { mode: "named" as const, scopes: ["project" as const] },
+        enumeration_policy: "native_query" as const,
+        result_kind_view: "source_only" as const,
+        protocol_version: 1 as const,
+        supports_source_evidence: true as const,
+        delivery_budget: { max_total_tokens: 4000, max_encoded_bytes: 200_000 }
+      };
+      const fullRes = runConditionalFieldWorkerRecall(runtime, basePayload);
+      const passageRes = runConditionalFieldWorkerRecall(runtime, { ...basePayload, response_view: "passage" });
+      expect(passageRes.index.entries.map(entry => entry.target.kind === "source_evidence" ? entry.target.root_id : null))
+        .toEqual(expect.arrayContaining(roots));
+      expect(passageRes.index.entries).toEqual(fullRes.index.entries);
+      const labels = roots.map(root => {
+        const offset = passageRes.index.entries.findIndex(entry => entry.target.kind === "source_evidence" && entry.target.root_id === root);
+        return `R${String(offset + 1).padStart(2, "0")}`;
+      });
+      expect(passageRes.continuity_by_label?.[labels[0]!]).toMatchObject({ has_next_turn: true, next_label: labels[1] });
+      const fullWorker = workerActualCostOf(fullRes.execution_receipt);
+      const passageWorker = workerActualCostOf(passageRes.execution_receipt);
+      expect(passageWorker.native_visits).toBeGreaterThan(fullWorker.native_visits);
+      expect(passageWorker.bytes_read).toBeGreaterThan(fullWorker.bytes_read);
+      expect(passageWorker.row_visits).toBeGreaterThan(fullWorker.row_visits);
+    });
+  });
+
+  it("keeps verified open_at when the final MCP fit keeps the directory and drops the fragment", async () => {
+    const { InformationIndexSchema, indexEntryCacheKey, projectPassageRecallResponse, renderPassageRecallText } = await import(
+      "@do-soul/alaya-protocol"
+    );
+    const { encodeIndexResults, encodeRecallPageResponse } = await import("@do-soul/alaya-core");
+    const mockDigest = `sha256:${"b".repeat(64)}`;
+    const mockIndex = InformationIndexSchema.parse({
+      schema_version: 1,
+      result_version: "ordinary-native-field.v16",
+      query_id: "q-drop-frag-keep-open-at",
+      snapshot_id: mockDigest,
+      interpretation_id: "interp-drop-frag",
+      as_of: CLOCK,
+      order_status: "complete",
+      completeness: {
+        schema_version: 1, logical_index: "complete", transport: "complete", payload: "complete",
+        observed_coverage: "complete", representation: "complete"
+      },
+      continuation: null,
+      representation: {
+        schema_version: 1, policy: "construct_index_then_page_then_payload", identity_tie_break: "serialization",
+        page_budget: 1, disclosure_codec: "literal"
+      },
+      entries: [
+        {
+          schema_version: 1,
+          hypothesis_id: "h-1",
+          output_binding: "b-1",
+          role: "requested",
+          association_milligrades: 1000,
+          claim: "unknown",
+          explanation_ids: [],
+          target: {
+            kind: "source_evidence",
+            workspace_id: WS,
+            root_kind: "source_record",
+            root_id: "root-drop-frag",
+            source_version: "1",
+            content_digest: mockDigest,
+            evidence_object_id: null,
+            span: {
+              content_start: 0,
+              content_end: 40,
+              content_complete: false,
+              original_complete: false,
+              retained_extent: "body"
+            }
+          },
+          navigation: {
+            contract: "native-query-navigation.v1", query_digest: mockDigest, view: "original", operator: "source_lexical",
+            ordinal: 0, reference: "root-drop-frag", location: { start_byte: 200, end_byte: 240 }
+          }
+        }
+      ]
+    });
+    const entryKey = indexEntryCacheKey(mockIndex.entries[0]!);
+    const preparedEnrichment = {
+      [entryKey]: {
+        open_at: 200,
+        extra_fragments: [
+          { start_byte: 200, end_byte: 700, text: "M".repeat(500), recorded_role: "assistant" }
+        ]
+      }
+    };
+    const memberIndex = [
+      {
+        label: "R02",
+        root_id: "root-dir-1",
+        date: "2026-01-01",
+        line: "Directory note about ceramic pottery workshop",
+        producer: "source-statements-v1" as const,
+        in_pool: true
+      }
+    ];
+    const baseResults = encodeIndexResults(mockIndex, new Map([[entryKey, "A".repeat(40)]]), 4000, {});
+    const deliveryUuid = "fae39cdd-589e-4d90-ba72-b245b9cd16ab";
+    const testWire = encodeRecallPageResponse({
+      delivery_id: `delivery_${deliveryUuid}`,
+      index: mockIndex,
+      results: baseResults,
+      active_constraints: [],
+      active_constraints_count: 0,
+      active_constraints_completeness: "complete",
+      degradation_reason: null,
+      member_index: memberIndex
+    });
+    const withOpenAtOnly = projectPassageRecallResponse(testWire, {
+      enrichmentByEntryKey: { [entryKey]: { open_at: 200 } }
+    });
+    const withFragment = projectPassageRecallResponse(testWire, {
+      enrichmentByEntryKey: preparedEnrichment
+    });
+    expect(withOpenAtOnly.items[0]).toMatchObject({ open_at: 200 });
+    expect(withFragment.items[0]).toMatchObject({ fragments: expect.arrayContaining([expect.objectContaining({ start_byte: 200 })]) });
+    const openAtMaxBytes = Math.max(
+      Buffer.byteLength(JSON.stringify(withOpenAtOnly), "utf8"),
+      Buffer.byteLength(renderPassageRecallText(withOpenAtOnly), "utf8")
+    );
+    const fragMaxBytes = Math.max(
+      Buffer.byteLength(JSON.stringify(withFragment), "utf8"),
+      Buffer.byteLength(renderPassageRecallText(withFragment), "utf8")
+    );
+    expect(fragMaxBytes).toBeGreaterThan(openAtMaxBytes + 200);
+    const betweenCap = openAtMaxBytes + 64;
+
+    let ackedEnrichment: unknown;
+    const handlerDeps = {
+      ...createDeps(),
+      recallService: {
+        recall: async () => ({
+          candidates: baseResults,
+          index: mockIndex,
+          active_constraints: [],
+          active_constraints_count: 0,
+          active_constraints_completeness: "complete",
+          degradation_reason: null,
+          diagnostics: [],
+          member_index: memberIndex,
+          passage_enrichment: preparedEnrichment,
+          execution_receipt: {
+            compile_input: { view: { delivery_budget: { max_total_tokens: 4000, max_encoded_bytes: betweenCap } } }
+          },
+          acknowledge_delivery: async (_idx: unknown, _prev: unknown, settledEnrichment?: unknown) => {
+            ackedEnrichment = settledEnrichment;
+          }
+        })
+      } as never
+    };
+    const { createRecallHandler } = await import("../../mcp-memory/recall/recall-usage-handlers.js");
+    const { SoulMemorySearchRequestSchema } = await import("@do-soul/alaya-protocol");
+    const recall = createRecallHandler({ deps: handlerDeps, now: () => CLOCK, warn: vi.fn(), generateId: () => deliveryUuid });
+    const parsedOut = SoulRecallPassageResponseSchema.parse(await recall(
+      SoulMemorySearchRequestSchema.parse({
+        ...capableRecallConsumerDeclaration(),
+        query: "pottery",
+        scope_class: "project",
+        dimension: null,
+        domain_tags: null,
+        response_view: "passage",
+        result_kind_view: "source_only"
+      }),
+      { workspaceId: WS, agentTarget: "agent-test", sessionId: "sess-drop-frag", runId: "run-drop-frag" }
+    ));
+    const item0 = parsedOut.items[0]!;
+    if (item0.kind !== "source_passage") throw new Error("expected source_passage");
+    expect(parsedOut.directory).toHaveLength(1);
+    expect(item0.fragments).toHaveLength(1);
+    expect(item0.open_at).toBe(200);
+    expect(ackedEnrichment).toEqual({ [entryKey]: { open_at: 200 } });
   });
 });

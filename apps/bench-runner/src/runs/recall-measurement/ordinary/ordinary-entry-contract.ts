@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
-  ScopeClassSchema, QueryInterpretationProposalSchema, SoulMemorySearchRequestSchema, SoulMemorySearchResponseSchema, SOURCE_SEMANTIC_LIBRARY_PAGE_BUDGET,
+  ScopeClassSchema, QueryInterpretationProposalSchema, SoulMemorySearchRequestSchema, SoulMemorySearchResponseSchema,
+  SoulRecallPassageResponseSchema, SOURCE_SEMANTIC_LIBRARY_PAGE_BUDGET,
   SourceDeliveredSpanSchema, RecallTargetRefSchema, type AuthorizedScopesAdmission, type ScopeClass
 } from "@do-soul/alaya-protocol";
 import { FirstExposurePageSchema } from "../../measurement/first-exposure-session.js";
@@ -46,8 +47,11 @@ export const OrdinaryRecallEntryInputSchema = z.object({
   queries: z.array(OrdinaryRecallEntryQuerySchema).min(1),
   reader: z.enum(ORDINARY_RECALL_READERS).optional(),
   measure_first_page_latency: z.literal(true).optional(),
-  max_results: z.number().int().min(1).max(1000).optional()
-}).strict();
+  max_results: z.number().int().min(1).max(1000).optional(),
+  response_view: z.enum(["full", "passage"]).optional()
+}).strict().refine(input => input.response_view !== "passage" || input.reader !== "end_continuation", {
+  path: ["reader"], message: "end_continuation requires full response source intervals"
+});
 
 export const OrdinaryRecallSourceIntervalSchema = z.object({
   slot_index: z.number().int().nonnegative(),
@@ -80,6 +84,7 @@ export const OrdinaryRecallEntryPageSchema = z.object({
   }).strict().nullable(),
   envelope: OrdinaryRecallEnvelopeSchema.nullable(),
   output: SoulMemorySearchResponseSchema.nullable(),
+  passage_output: SoulRecallPassageResponseSchema.nullable().optional(),
   first_exposure: FirstExposurePageSchema.nullable(),
   /** Invalid captured envelopes/outputs are failures, not valid responses with unobserved metadata. */
   response_state: z.enum(["success", "public_error", "transport_error", "invalid_response", "unknown"]),
@@ -184,6 +189,7 @@ export type OrdinaryRecallPublicRequest = z.output<typeof SoulMemorySearchReques
 export function buildOrdinaryRecallRequest(input: Readonly<{
   query: string; scope_class: ScopeClass | null; source_observed_at: string;
   max_results?: number;
+  response_view?: "full" | "passage";
   interpretation_proposal?: OrdinaryRecallPublicRequest["interpretation_proposal"];
 }>): OrdinaryRecallPublicRequest {
   return SoulMemorySearchRequestSchema.parse({
@@ -192,6 +198,7 @@ export function buildOrdinaryRecallRequest(input: Readonly<{
     source_observed_at: input.source_observed_at,
     enumeration_policy: "native_query", result_kind_view: "source_only", protocol_version: 1,
     supports_source_evidence: true,
+    ...(input.response_view === "passage" ? { response_view: "passage" as const } : {}),
     ...(input.interpretation_proposal === undefined ? {} : { interpretation_proposal: input.interpretation_proposal })
   });
 }

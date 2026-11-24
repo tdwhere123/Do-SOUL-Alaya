@@ -12,6 +12,7 @@ import {
   collectDeliveredIntervalsByRoot,
   findEarliestIntersectingOccurrence,
   mergeIntervals,
+  sliceOccurrenceFragment,
   subtractIntervals,
   verifyOpenAtOffset,
   type ByteInterval,
@@ -43,11 +44,16 @@ type BoundSourceTarget = BoundOccurrenceTarget & Readonly<{
   readonly evidence_object_id: string | null;
 }>;
 
+type BoundSourceSlice = Readonly<{
+  readonly content: string;
+  readonly content_complete: boolean;
+}>;
+
 export type BoundSourceSliceReader = (
   target: BoundSourceTarget,
   startByte: number,
   endByte: number
-) => string | null;
+) => BoundSourceSlice | null;
 
 type IndexEntrySlot = Readonly<{
   readonly entry: InformationIndex["entries"][number];
@@ -143,7 +149,7 @@ function verifySkippedUtf8ContinuationBytes(
     if (leadStart < 0 || scalarLen < 2 || scalarLen > 4) continue;
     const scalar = readBoundSourceSlice(sourceTarget, leadStart, windowStart);
     if (scalar === null) continue;
-    const buf = Buffer.from(scalar, "utf8");
+    const buf = Buffer.from(scalar.content, "utf8");
     if (buf.length !== scalarLen) continue;
     if ((buf[0]! & 0xc0) === 0x80) continue;
     let allContinuation = true;
@@ -158,12 +164,24 @@ function verifySkippedUtf8ContinuationBytes(
   return false;
 }
 
+function validateTriedCaps(triedCaps: unknown): string | null {
+  if (!Array.isArray(triedCaps) || triedCaps.length > PASSAGE_FRAGMENT_CAP_LADDER.length) {
+    return "passage_enrichment attempt tried_caps is malformed";
+  }
+  for (let i = 0; i < triedCaps.length; i += 1) {
+    if (triedCaps[i] !== PASSAGE_FRAGMENT_CAP_LADDER[i]) {
+      return "passage_enrichment attempt tried_caps diverges from fragment cap ladder";
+    }
+  }
+  return null;
+}
+
 function verifySingleEnrichmentAttempt(
   attempt: PassagePageEnrichmentAttempt,
   entry: InformationIndex["entries"][number],
   payloadAvailable: boolean,
   deliveredByRoot: Map<string, ByteInterval[]>,
-  completeEndByRoot: ReadonlyMap<string, number>,
+  completeEndByRoot: Map<string, number>,
   knownOccurrencesByRoot: ReadonlyMap<string, readonly VerifiedMessageOccurrence[]>,
   readBoundSourceSlice?: BoundSourceSliceReader
 ): string | null {
@@ -191,6 +209,8 @@ function verifySingleEnrichmentAttempt(
   ) {
     return "passage_enrichment attempt span or match differs from index entry";
   }
+  const capsError = validateTriedCaps(attempt.tried_caps);
+  if (capsError !== null) return capsError;
   const rwError = validateReadWindow(attempt.read_window);
   if (rwError !== null) return rwError;
   const rootKey = sourceEvidenceRootKey(entry.target);
@@ -223,8 +243,8 @@ function verifySingleEnrichmentAttempt(
     }
   }
   const rw = attempt.read_window;
+  const minReadStart = unreadOccSpan === undefined ? 0 : Math.max(unreadOccSpan.start, overlapStart - MATCH_ANCHOR_PREFIX_BYTES);
   if (rw !== undefined) {
-    const minReadStart = unreadOccSpan === undefined ? 0 : Math.max(unreadOccSpan.start, overlapStart - MATCH_ANCHOR_PREFIX_BYTES);
     if (
       unreadOccSpan === undefined ||
       rw.content_start < minReadStart ||
@@ -235,7 +255,50 @@ function verifySingleEnrichmentAttempt(
     }
   }
   const emitsOutput = attempt.open_at !== undefined || attempt.accepted_fragment !== undefined;
-  let windowText: string | null = null;
+  // Reject all decidable open_at / accepted_fragment bounds BEFORE hydrating source bytes.
+  if (attempt.open_at !== undefined) {
+    if (
+      !isNonNegSafeInt(attempt.open_at) ||
+      unreadOccSpan === undefined ||
+      rw === undefined ||
+      attempt.open_at < overlapStart ||
+      attempt.open_at >= overlapEnd ||
+      attempt.open_at < unreadOccSpan.start ||
+      attempt.open_at >= unreadOccSpan.end ||
+      attempt.open_at < rw.content_start ||
+      attempt.open_at >= rw.content_end
+    ) {
+      return "passage_enrichment attempt open_at out of bounds";
+    }
+  }
+  let acceptedCap: number | undefined;
+  if (attempt.accepted_fragment !== undefined) {
+    const frag = attempt.accepted_fragment;
+    acceptedCap = attempt.tried_caps.length > 0 ? attempt.tried_caps[attempt.tried_caps.length - 1] : undefined;
+    if (
+      unreadOccSpan === undefined ||
+      rw === undefined ||
+      acceptedCap === undefined ||
+      attempt.open_at === undefined ||
+      !isNonNegSafeInt(frag.start_byte) ||
+      !isNonNegSafeInt(frag.end_byte) ||
+      !isNonNegSafeInt(frag.bytes) ||
+      typeof frag.text_sha256 !== "string" ||
+      (frag.content_complete !== undefined && typeof frag.content_complete !== "boolean") ||
+      frag.bytes <= 0 ||
+      frag.bytes > acceptedCap ||
+      frag.end_byte - frag.start_byte !== frag.bytes ||
+      frag.start_byte < minReadStart ||
+      frag.end_byte > unreadOccSpan.end ||
+      frag.start_byte < rw.content_start ||
+      frag.end_byte > rw.content_end ||
+      frag.start_byte > attempt.open_at ||
+      Math.min(frag.end_byte, overlapEnd) <= Math.max(frag.start_byte, overlapStart)
+    ) {
+      return "passage_enrichment attempt accepted_fragment outside unread match or read_window";
+    }
+  }
+  let boundSlice: BoundSourceSlice | null = null;
   let expectedOpenAt: number | undefined;
   if (emitsOutput) {
     if (unreadOccSpan === undefined || rw === undefined || readBoundSourceSlice === undefined) {
@@ -254,13 +317,13 @@ function verifySingleEnrichmentAttempt(
         return "passage_enrichment attempt read_window skipped valid UTF-8 boundary at match start";
       }
     }
-    windowText = readBoundSourceSlice(sourceTarget, rw.content_start, rw.content_end);
-    if (windowText === null || Buffer.byteLength(windowText, "utf8") !== rw.bytes_read) {
+    boundSlice = readBoundSourceSlice(sourceTarget, rw.content_start, rw.content_end);
+    if (boundSlice === null || Buffer.byteLength(boundSlice.content, "utf8") !== rw.bytes_read) {
       return "passage_enrichment bound source slice unavailable or length mismatch";
     }
     expectedOpenAt = verifyOpenAtOffset({
       sourceWindow: {
-        content: windowText,
+        content: boundSlice.content,
         content_start: rw.content_start,
         content_end: rw.content_end
       } as ReadableSourceWindow,
@@ -273,63 +336,44 @@ function verifySingleEnrichmentAttempt(
     if (expectedOpenAt === undefined) {
       return "passage_enrichment attempt open_at cannot be verified against bound source";
     }
-  }
-  if (attempt.open_at !== undefined) {
-    if (
-      !isNonNegSafeInt(attempt.open_at) ||
-      unreadOccSpan === undefined ||
-      rw === undefined ||
-      expectedOpenAt === undefined ||
-      attempt.open_at !== expectedOpenAt ||
-      attempt.open_at < overlapStart ||
-      attempt.open_at >= overlapEnd ||
-      attempt.open_at < unreadOccSpan.start ||
-      attempt.open_at >= unreadOccSpan.end ||
-      attempt.open_at < rw.content_start ||
-      attempt.open_at >= rw.content_end
-    ) {
+    if (attempt.open_at !== expectedOpenAt) {
       return "passage_enrichment attempt open_at differs from bound source boundary";
     }
   }
   if (attempt.accepted_fragment !== undefined) {
     const frag = attempt.accepted_fragment;
+    if (unreadOccSpan === undefined || rw === undefined || boundSlice === null || expectedOpenAt === undefined || acceptedCap === undefined) {
+      return "passage_enrichment attempt accepted_fragment missing verified window";
+    }
+    const rwBuf = Buffer.from(boundSlice.content, "utf8");
+    const expectedFrag = sliceOccurrenceFragment({
+      contentStart: rw.content_start,
+      contentBuf: rwBuf,
+      occStart: Math.max(unreadOccSpan.start, rw.content_start),
+      occEnd: Math.min(unreadOccSpan.end, rw.content_end),
+      openAt: expectedOpenAt,
+      match: attempt.match,
+      cap: acceptedCap,
+      role: attempt.verified_occurrence?.recorded_role ?? null,
+      windowComplete: boundSlice.content_complete
+    });
     if (
-      unreadOccSpan === undefined ||
-      rw === undefined ||
-      windowText === null ||
-      expectedOpenAt === undefined ||
-      !isNonNegSafeInt(frag.start_byte) ||
-      !isNonNegSafeInt(frag.end_byte) ||
-      !isNonNegSafeInt(frag.bytes) ||
-      typeof frag.text_sha256 !== "string" ||
-      frag.bytes <= 0 ||
-      frag.bytes > PASSAGE_FRAGMENT_CAP_LADDER[0] ||
-      frag.end_byte - frag.start_byte !== frag.bytes ||
-      frag.start_byte < unreadOccSpan.start ||
-      frag.end_byte > unreadOccSpan.end ||
-      frag.start_byte < rw.content_start ||
-      frag.end_byte > rw.content_end ||
-      frag.start_byte < Math.max(unreadOccSpan.start, expectedOpenAt - MATCH_ANCHOR_PREFIX_BYTES) ||
-      frag.start_byte > expectedOpenAt ||
-      Math.min(frag.end_byte, overlapEnd) <= Math.max(frag.start_byte, overlapStart)
+      expectedFrag === undefined ||
+      frag.start_byte !== expectedFrag.start_byte ||
+      frag.end_byte !== expectedFrag.end_byte ||
+      frag.bytes !== expectedFrag.end_byte - expectedFrag.start_byte ||
+      fieldContractSha256(expectedFrag.text) !== frag.text_sha256 ||
+      (frag.content_complete === true) !== (expectedFrag.content_complete === true)
     ) {
-      return "passage_enrichment attempt accepted_fragment outside unread match or read_window";
-    }
-    const rwBuf = Buffer.from(windowText, "utf8");
-    const relStart = frag.start_byte - rw.content_start;
-    const relEnd = frag.end_byte - rw.content_start;
-    if ((rwBuf[relStart]! & 0xc0) === 0x80 || (relEnd < rwBuf.length && (rwBuf[relEnd]! & 0xc0) === 0x80)) {
-      return "passage_enrichment attempt accepted_fragment splits a UTF-8 scalar";
-    }
-    const actualText = rwBuf.subarray(relStart, relEnd).toString("utf8");
-    if (Buffer.byteLength(actualText, "utf8") !== frag.bytes || fieldContractSha256(actualText) !== frag.text_sha256) {
-      return "passage_enrichment attempt accepted_fragment differs from bound source bytes";
-    }
-    const coveredOpenAt = expectedOpenAt >= frag.start_byte && expectedOpenAt < frag.end_byte;
-    if (coveredOpenAt ? attempt.open_at !== undefined : attempt.open_at !== expectedOpenAt) {
-      return "passage_enrichment attempt open_at disagrees with accepted_fragment coverage";
+      return "passage_enrichment attempt accepted_fragment differs from producer slicer";
     }
     deliveredByRoot.set(rootKey, mergeIntervals([...delivered, { start: frag.start_byte, end: frag.end_byte }]));
+    if (frag.content_complete === true) {
+      const prevComplete = completeEndByRoot.get(rootKey);
+      if (prevComplete === undefined || frag.end_byte > prevComplete) {
+        completeEndByRoot.set(rootKey, frag.end_byte);
+      }
+    }
   }
   return null;
 }
@@ -420,7 +464,8 @@ export function verifyEnrichmentEntriesAgainstAttempts(
         frag.end_byte !== expected.end_byte ||
         frag.end_byte - frag.start_byte !== expected.bytes ||
         Buffer.byteLength(frag.text, "utf8") !== expected.bytes ||
-        fieldContractSha256(frag.text) !== expected.text_sha256
+        fieldContractSha256(frag.text) !== expected.text_sha256 ||
+        (frag.content_complete === true) !== (expected.content_complete === true)
       ) {
         return "passage_enrichment fragment differs from accepted_fragment";
       }

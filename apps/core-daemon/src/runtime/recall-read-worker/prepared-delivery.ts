@@ -23,6 +23,7 @@ type PreparedPassageSurfaces = Readonly<{
 type WorkerSettledPassage = Readonly<{
   readonly passage_enrichment: NonNullable<WorkerOperationPayload<"conditionalField.acknowledge">["passage_enrichment"]> | null;
   readonly settled_surface?: PreparedPassageSurfaces & Readonly<{
+    readonly delivery_id?: string;
     readonly degradation_reason?: NonNullable<WorkerOperationPayload<"conditionalField.acknowledge">["passage_projection"]>["degradation_reason"];
   }>;
 }>;
@@ -34,6 +35,7 @@ type Prepared = {
   owner: symbol;
   execution: string;
   workspace: string;
+  deliveryId?: string;
   deadline?: number;
   passageSurfaces?: PreparedPassageSurfaces;
   settledPassage?: WorkerSettledPassage;
@@ -53,6 +55,7 @@ export function prepareWorkerDelivery(
   const id = randomUUID();
   retainPrepared(id, { issue: execution.issue, receipt: execution.execution_receipt, metadata, index: execution.index,
     owner, execution: execution.execution_id ?? id, workspace: execution.execution_receipt.workspace_id ?? "",
+    ...(execution.delivery_id === undefined ? {} : { deliveryId: `delivery_${execution.delivery_id}` }),
     deadline: execution.retain_until,
     ...(passageSurfaces === undefined ? {} : { passageSurfaces }) },
   execution.retained_bytes ?? 0);
@@ -124,6 +127,7 @@ function buildWorkerSettledPassage(
     ...(proj?.include_attribution === true && src?.directory_attribution_by_label !== undefined && Object.keys(src.directory_attribution_by_label).length > 0
       ? { directory_attribution_by_label: src.directory_attribution_by_label }
       : {}),
+    ...(proj?.delivery_id !== undefined ? { delivery_id: proj.delivery_id } : {}),
     ...(proj?.degradation_reason !== undefined ? { degradation_reason: proj.degradation_reason } : {})
   };
   return {
@@ -139,6 +143,10 @@ function settlePrepared(id: string, prepared: Prepared,
   }> {
   if (acknowledgePayload.passage_projection !== undefined && acknowledgePayload.passage_enrichment === undefined) {
     throw new CoreError("CONFLICT", "Recall acknowledgment passage_projection requires explicit passage_enrichment");
+  }
+  const passageDeliveryId = acknowledgePayload.passage_projection?.delivery_id;
+  if (passageDeliveryId !== undefined && prepared.deliveryId !== undefined && passageDeliveryId !== prepared.deliveryId) {
+    throw new CoreError("CONFLICT", "Recall acknowledgment changed the prepared passage delivery identity");
   }
   // A retried or first acknowledgement must describe the same prepared membership;
   // a re-issued envelope may never substitute entries after the fact.

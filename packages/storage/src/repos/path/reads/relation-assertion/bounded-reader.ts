@@ -20,6 +20,8 @@ export interface RecallAssertionObservation {
   readonly resolutionKind: string | null;
 }
 
+type BatchReadCost = Readonly<{ readonly nativeVisits: number; readonly nativeBytes: number; readonly rowsRead: number }>;
+
 export const RELATION_RECALL_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_relation_recall_predicate
   ON relation_assertions(workspace_id, relation_kind, assertion_id);
@@ -271,7 +273,11 @@ export class SqliteRelationRecallReader {
     subjects: readonly string[],
     predicates: readonly string[],
     limitPerPair: number,
-    asOf?: string
+    asOf?: string,
+    options?: Readonly<{
+      readonly maxBytes?: number;
+      readonly onRead?: (stats: BatchReadCost) => void;
+    }>
   ): ReadonlyMap<string, ReadonlyMap<string, RelationReadResult>> {
     if (subjects.length > BATCH_MAX_SUBJECTS) {
       throw new StorageError("VALIDATION_FAILED", `batch relation read exceeds max ${BATCH_MAX_SUBJECTS} subjects`);
@@ -281,6 +287,10 @@ export class SqliteRelationRecallReader {
     }
     if (!Number.isSafeInteger(limitPerPair) || limitPerPair < 0 || limitPerPair > BATCH_MAX_LIMIT_PER_PAIR) {
       throw new StorageError("VALIDATION_FAILED", "invalid batch assertion row limit");
+    }
+    const maxBytes = options?.maxBytes;
+    if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
+      throw new StorageError("VALIDATION_FAILED", "invalid batch assertion byte limit");
     }
     const dedupedSubjects: string[] = [];
     const seenSubjects = new Set<string>();
@@ -307,7 +317,6 @@ export class SqliteRelationRecallReader {
       }
       return bySubject;
     }
-    const batchSql = buildBatchRelationSql(asOf);
     const subjectEntries = dedupedSubjects.map((subject) => ({
       raw: subject,
       lower: subject.toLowerCase()
@@ -319,15 +328,45 @@ export class SqliteRelationRecallReader {
       limitPerPair,
       ...(asOf === undefined ? {} : { asOf })
     };
-    const rows = cachedReadStatement(this.db, batchSql).all(params) as readonly {
+    const read = () => {
+      if (maxBytes !== undefined) this.checkBatchByteLimit(params, asOf, maxBytes, options?.onRead);
+      this.readBatchRows(params, asOf, limitPerPair, bySubject, options?.onRead);
+      return bySubject;
+    };
+    // The size check and row read must see the same SQLite snapshot.
+    return maxBytes === undefined || this.db.connection.inTransaction ? read() : this.db.connection.transaction(read)();
+  }
+
+  private checkBatchByteLimit(params: Record<string, unknown>, asOf: string | undefined, maxBytes: number,
+    onRead?: (stats: BatchReadCost) => void): void {
+    const preflight = cachedReadStatement(this.db, buildBatchRelationSizeSql(asOf)).get(params) as {
+      readonly row_count: number;
+      readonly field_bytes: number;
+      readonly max_json_bytes: number;
+    };
+    const stats = {
+      nativeVisits: Math.max(1, preflight.row_count), nativeBytes: preflight.field_bytes, rowsRead: preflight.row_count
+    };
+    onRead?.(stats);
+    if (preflight.max_json_bytes > maxBytes) throw new StorageError("RESOURCE_LIMIT", "batch relation read exceeds byte budget", {
+      details: { native_visits: stats.nativeVisits, native_bytes: stats.nativeBytes, row_visits: stats.rowsRead }
+    });
+  }
+
+  private readBatchRows(params: Record<string, unknown>, asOf: string | undefined, limitPerPair: number,
+    bySubject: Map<string, Map<string, RelationReadResult>>, onRead?: (stats: BatchReadCost) => void): void {
+    const batchSql = buildBatchRelationSql(asOf);
+    const iter = cachedReadStatement(this.db, batchSql).iterate(params) as IterableIterator<{
       readonly subject: string;
       readonly predicate: string;
       readonly direct: string;
       readonly bridged: string;
-    }[];
-    for (const row of rows) {
+    }>;
+    for (const row of iter) {
       const directRows = JSON.parse(row.direct) as readonly Record<string, unknown>[];
       const bridgedRows = JSON.parse(row.bridged) as readonly Record<string, unknown>[];
+      const rowsRead = directRows.length + bridgedRows.length;
+      onRead?.({ nativeVisits: Math.max(1, rowsRead), nativeBytes: Buffer.byteLength(row.direct) + Buffer.byteLength(row.bridged), rowsRead });
       const fetched = bridgedRows.length === 0
         ? directRows
         : mergeRelationPages(directRows, bridgedRows, limitPerPair);
@@ -339,7 +378,6 @@ export class SqliteRelationRecallReader {
       }
       byPredicate.set(row.predicate, this.buildReadResult(fetched, limitPerPair, null, preMergeAccounting));
     }
-    return bySubject;
   }
 
   private buildReadResult(
@@ -402,11 +440,13 @@ export class SqliteRelationRecallReader {
     workspaceId: string,
     sourceRootId: string,
     targetRootId: string,
-    direction: "prev_round_in_session" | "next_round_in_session"
+    direction: "prev_round_in_session" | "next_round_in_session",
+    onRead?: (stats: BatchReadCost) => void
   ): boolean {
     const expectedDelta = direction === "next_round_in_session" ? 1 : -1;
+    let row: unknown;
     try {
-      const row = cachedReadStatement(
+      row = cachedReadStatement(
         this.db,
         `SELECT 1 AS ok
          FROM host_session_messages src
@@ -421,10 +461,12 @@ export class SqliteRelationRecallReader {
            AND tgt.round_index = src.round_index + ?
          LIMIT 1`
       ).get(workspaceId, sourceRootId, targetRootId, expectedDelta);
-      return row !== undefined;
     } catch {
       return false;
+    } finally {
+      onRead?.({ nativeVisits: 1, nativeBytes: row === undefined ? 0 : Buffer.byteLength(JSON.stringify(row)), rowsRead: row === undefined ? 0 : 1 });
     }
+    return row !== undefined;
   }
 
   private hasBoundStatements(workspaceId: string, subject: string): boolean {
@@ -448,8 +490,11 @@ export class SqliteRelationRecallReader {
   }
 }
 
-function buildBatchRelationSql(asOf: string | undefined): string {
-  const rowFields = BATCH_ROW_COLUMNS.map((col) => `'${col}', s.${col}`).join(", ");
+function buildBatchRelationBranches(asOf: string | undefined): Readonly<{
+  readonly directBranch: string;
+  readonly hasBoundBranch: string;
+  readonly bridgedBranch: string;
+}> {
   const directBranch = applyAsOfSql(READ_SQL, asOf)
     .replace("WHERE a.workspace_id = ?", "WHERE a.workspace_id = @workspaceId")
     .replace("AND lower(json_extract(a.anchors_json, '$.source_anchor.object_id')) = ?", "AND lower(json_extract(a.anchors_json, '$.source_anchor.object_id')) = v.subject")
@@ -465,6 +510,48 @@ function buildBatchRelationSql(asOf: string | undefined): string {
     .replace("AND a.relation_kind = ?", "AND a.relation_kind = k.kind")
     .replace("AND a.assertion_id >= ? AND (a.assertion_id > ? OR e.evidence_id > ?)", "AND a.assertion_id >= '' AND (a.assertion_id > '' OR e.evidence_id > '')")
     .replace("LIMIT ?", "LIMIT @limitPerPair");
+  return { directBranch, hasBoundBranch, bridgedBranch };
+}
+
+function buildBatchRelationSizeSql(asOf: string | undefined): string {
+  const { directBranch, hasBoundBranch, bridgedBranch } = buildBatchRelationBranches(asOf);
+  const fieldBytes = BATCH_ROW_COLUMNS.filter(col => col !== "result_id" && col !== "formation_receipt_json")
+    .map(col => `COALESCE(octet_length(CAST(s.${col} AS TEXT)), 0)`).join(" + ");
+  const summarize = (branch: string) => {
+    // Only the receipt length is needed here. Its extracted result_id cannot
+    // exceed the receipt's byte length, even when JSON escapes are decoded.
+    const sizes = branch.replace("json_extract(a.formation_receipt_json, '$.parameters.result_object_id') AS result_id,", "")
+      .replace("a.formation_receipt_json, a.validity_json", "COALESCE(octet_length(a.formation_receipt_json), 0) AS receipt_bytes, a.validity_json");
+    return `SELECT json_array(COUNT(*), COALESCE(SUM(${fieldBytes} + s.receipt_bytes), 0),
+      COALESCE(SUM(s.receipt_bytes), 0)) FROM (${sizes}) AS s`;
+  };
+  // Quotes, colons, comma, null values, object and array delimiters. Every
+  // input byte can require at most six JSON bytes (a control-byte escape).
+  const rowOverhead = 3 + BATCH_ROW_COLUMNS.reduce((sum, col) => sum + col.length + 8, 0);
+  return `
+WITH v(raw_subject, subject) AS (
+  SELECT json_extract(value, '$.raw'), json_extract(value, '$.lower') FROM json_each(@subjects)
+), k(kind) AS (
+  SELECT value FROM json_each(@predicates)
+), pair_sizes AS MATERIALIZED (
+  SELECT
+    (${summarize(directBranch)}) AS direct,
+    CASE WHEN EXISTS(${hasBoundBranch})
+      THEN (${summarize(bridgedBranch)}) ELSE '[0,0,0]' END AS bridged
+  FROM v CROSS JOIN k
+), totals AS (
+  SELECT COALESCE(SUM(json_extract(direct, '$[0]') + json_extract(bridged, '$[0]')), 0) AS row_count,
+    COALESCE(SUM(json_extract(direct, '$[1]') + json_extract(bridged, '$[1]')), 0) AS field_bytes,
+    COALESCE(SUM(json_extract(direct, '$[2]') + json_extract(bridged, '$[2]')), 0) AS receipt_bytes,
+    COUNT(*) AS pairs
+  FROM pair_sizes
+)
+SELECT row_count, field_bytes, 4 * pairs + ${rowOverhead} * row_count + 6 * (field_bytes + receipt_bytes) AS max_json_bytes FROM totals`;
+}
+
+function buildBatchRelationSql(asOf: string | undefined): string {
+  const rowFields = BATCH_ROW_COLUMNS.map((col) => `'${col}', s.${col}`).join(", ");
+  const { directBranch, hasBoundBranch, bridgedBranch } = buildBatchRelationBranches(asOf);
   return `
 WITH v(raw_subject, subject) AS (
   SELECT json_extract(value, '$.raw'), json_extract(value, '$.lower') FROM json_each(@subjects)

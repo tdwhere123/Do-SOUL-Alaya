@@ -46,14 +46,25 @@ type NativePage = Readonly<{
   readonly metadataUtf8Bytes?: number;
 }>;
 
+type WorkerExternalRead = Readonly<{
+  readonly nativeVisits: number;
+  readonly bytesRead: number;
+  readonly rowVisits: number;
+}>;
+
 export function withWorkerActualCost<T extends {
   readonly execution_receipt: ConditionalFieldExecutionReceipt;
   readonly issue?: ReturnType<typeof runConditionalFieldRecallWithReceipt>["issue"];
 }>(
   readers: ObserverReaders,
-  run: (readers: ObserverReaders) => T
+  run: (readers: ObserverReaders, recordExternalRead: (read: WorkerExternalRead) => void) => T
 ): Omit<T, "execution_receipt"> & { readonly execution_receipt: WorkerExecutionReceipt } {
   const counters: NativeCostCounters = { native_visits: 0, bytes_read: 0, row_visits: 0 };
+  const recordExternalRead = (read: WorkerExternalRead): void => {
+    counters.native_visits = addKnownCounter(counters.native_visits, read.nativeVisits);
+    counters.bytes_read = addKnownCounter(counters.bytes_read, read.bytesRead);
+    counters.row_visits = addKnownCounter(counters.row_visits, read.rowVisits);
+  };
   const started = performance.now();
   const rssBefore = process.memoryUsage().rss;
   const settle = (): WorkerFailureCost => ({
@@ -67,7 +78,7 @@ export function withWorkerActualCost<T extends {
   let result: T;
   let cost: WorkerActualCost;
   try {
-    result = run(instrumentObserverReaders(readers, counters));
+    result = run(instrumentObserverReaders(readers, counters), recordExternalRead);
     const measured = settle();
     if (!completeWorkerCost(measured)) throw new CoreError("OBLIGATION_VIOLATION", "Worker reader reported unknown cost");
     cost = measured;

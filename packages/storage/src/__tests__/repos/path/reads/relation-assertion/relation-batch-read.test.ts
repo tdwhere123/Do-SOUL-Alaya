@@ -3,6 +3,7 @@ import { WorkspaceKind, WorkspaceState } from "@do-soul/alaya-protocol";
 import { initDatabase, type StorageDatabase } from "../../../../../sqlite/db.js";
 import { SqliteRelationRecallReader } from "../../../../../repos/path/reads/relation-assertion/bounded-reader.js";
 import { SqliteWorkspaceRepo } from "../../../../../repos/runtime/workspace-repo.js";
+import { StorageError } from "../../../../../shared/errors.js";
 
 const databases = new Set<StorageDatabase>();
 const WS = "workspace-batch";
@@ -155,6 +156,7 @@ describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
 
     for (const asOf of [undefined, T1, T2, T3]) {
       const batch = reader.readBatchBySubjects(WS, subjects, predicates, 8, asOf);
+      expect(reader.readBatchBySubjects(WS, subjects, predicates, 8, asOf, { maxBytes: 2 * 1024 * 1024 })).toEqual(batch);
       expect([...batch.keys()]).toEqual(["rec-01", "rec-02", "rec-04", "rec-missing"]);
       for (const subject of ["rec-01", "rec-02", "rec-04", "rec-missing"]) {
         for (const predicate of predicates) {
@@ -164,6 +166,23 @@ describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
         }
       }
     }
+  });
+
+  it("refuses a batch before fetching rows whose JSON escaping expands beyond the byte limit", () => {
+    const db = openDatabase();
+    const predicate = "next_round_in_session";
+    insertDirectAssertion(db, { assertionId: "escaped", sourceId: "rec", targetId: "target", kind: predicate });
+    db.connection.prepare("UPDATE relation_assertion_evidence SET source_event_id = ? WHERE assertion_id = ?")
+      .run("\t".repeat(16_000), "escaped");
+    const reader = new SqliteRelationRecallReader(db);
+    const reads: { nativeVisits: number; nativeBytes: number; rowsRead: number }[] = [];
+    expect(() => reader.readBatchBySubjects(WS, ["rec"], [predicate], 8, T1, {
+      maxBytes: 24_000, onRead: stats => reads.push(stats)
+    })).toThrow(StorageError);
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toMatchObject({ nativeVisits: 1, rowsRead: 1 });
+    expect(reads[0]!.nativeBytes).toBeGreaterThanOrEqual(16_000);
+    expect(reads[0]!.nativeBytes).toBeLessThan(24_000);
   });
 
   it("enforces subject, predicate, and limitPerPair bounds and handles empty/zero inputs", () => {

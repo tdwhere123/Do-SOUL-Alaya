@@ -11,17 +11,23 @@ const REFUSED = new Set(["resource_rejected", "invalidated", "cancelled"]);
  * It promises neither progress nor delivery. Never fabricate a cursor or reset a query;
  * unchanged requests, replay admission, call ceiling and the owning deadline still bind.
  */
-export function ordinaryEntryStopCause(index: Index, occupied: number, ordinal: number):
+export function ordinaryEntryStopCause(index: Partial<Pick<Index, "completeness" | "continuation" | "page_purpose">>,
+  occupied: number, ordinal: number):
   OrdinaryRecallQueryRow["stop_cause"] | null {
-  const { schema_version: _version, certificate_id: _certificate, ...dimensions } = index.completeness;
-  if (Object.values(dimensions).some(value => REFUSED.has(value))) return "terminal_index";
-  const stoppedWork = [index.completeness.logical_index, index.completeness.payload]
-    .some(value => value === "interrupted" || value === "unavailable");
-  if (stoppedWork && index.continuation == null) return "terminal_index";
+  const { completeness, continuation, page_purpose } = index;
+  if (completeness !== undefined) {
+    const { schema_version: _version, certificate_id: _certificate, ...dimensions } = completeness;
+    if (Object.values(dimensions).some(value => REFUSED.has(value))) return "terminal_index";
+    const stoppedWork = [completeness.logical_index, completeness.payload]
+      .some(value => value === "interrupted" || value === "unavailable");
+    if (stoppedWork && continuation == null) return "terminal_index";
+  }
   // Retry/payload pages cannot advance a membership observation. A token alone is
   // insufficient without the admitted membership page and its first-exposure binding.
-  if (index.continuation != null && index.page_purpose !== "membership") return "terminal_index";
-  if (admittedSourceDeliveryTail(index).status === "exhausted") return "occupancy_tail_exhausted";
+  if (continuation != null && page_purpose !== "membership") return "terminal_index";
+  if (completeness !== undefined && admittedSourceDeliveryTail({ completeness, continuation: continuation ?? null }).status === "exhausted") {
+    return "occupancy_tail_exhausted";
+  }
   if (occupied >= ORDINARY_RECALL_OBSERVED_SLOT_TARGET) return "observed_ten_slot_prefix";
   if (index.continuation == null) return "no_issued_continuation";
   if (ordinal === ORDINARY_RECALL_PUBLIC_PAGE_LIMIT) return "membership_page_bound";

@@ -11,6 +11,7 @@ import {
   SqliteFieldSourceRecordRepo,
   SqliteRelationRecallReader,
   SqliteSourceRootRecallReader,
+  StorageError,
   verifyEligibleAdjacentTarget,
   type RecallAssertionObservation,
   type RelationReadResult,
@@ -36,6 +37,10 @@ type DirectionResolution = Readonly<{
   readonly visibleLabel?: string;
 }>;
 
+type ContinuityReadReporter = (
+  read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>
+) => void;
+
 type ContinuityProbeEnv = Readonly<{
   readonly workspaceId: string;
   readonly asOf: string;
@@ -44,6 +49,7 @@ type ContinuityProbeEnv = Readonly<{
   readonly relations: SqliteRelationRecallReader;
   readonly sourceRoots: SqliteSourceRootRecallReader;
   readonly ledger: SourceSemanticResourceLedger;
+  readonly onRead?: ContinuityReadReporter;
   readonly anchorScopeCache: Map<string, string | null | "ineligible">;
   readonly targetProbeCache: Map<string, "eligible" | "ineligible" | "budget_exhausted">;
   readonly probedOffPageTargets: Set<string>;
@@ -57,6 +63,7 @@ export function resolveVisibleMemberContinuity(
     readonly asOf: string;
     readonly authorizedScopes?: readonly string[] | null;
     readonly visibleEntries: readonly VisibleContinuityEntry[];
+    readonly onRead?: ContinuityReadReporter;
   }>
 ): Readonly<Record<string, PassageContinuity>> {
   if (
@@ -78,9 +85,9 @@ export function resolveVisibleMemberContinuity(
   const relations = new SqliteRelationRecallReader(database);
   let batch: ReadonlyMap<string, ReadonlyMap<string, RelationReadResult>>;
   try {
-    // Pre-charge the bounded batch floor before materializing direct + bridged rows in SQLite.
+    // Pre-charge the bounded batch floor before the SQLite preflight and row scan.
     const pairCount = visibleRoots.length * CONTINUITY_PREDICATES.length;
-    const preChargeWork = pairCount * RELATION_BATCH_LIMIT_PER_PAIR * 2;
+    const preChargeWork = pairCount * RELATION_BATCH_LIMIT_PER_PAIR * 4;
     const preChargeBytes = pairCount * 1024;
     ledger.charge(preChargeWork, preChargeBytes, "continuity batch relation reservation");
     batch = relations.readBatchBySubjects(
@@ -88,7 +95,11 @@ export function resolveVisibleMemberContinuity(
       visibleRoots,
       CONTINUITY_PREDICATES,
       RELATION_BATCH_LIMIT_PER_PAIR,
-      input.asOf
+      input.asOf,
+      {
+        maxBytes: CONTINUITY_LEDGER_BUDGET.memory_bytes,
+        onRead: (stats) => input.onRead?.({ nativeVisits: stats.nativeVisits, bytesRead: stats.nativeBytes, rowVisits: stats.rowsRead })
+      }
     );
     let totalNativeVisits = 0;
     let totalNativeBytes = 0;
@@ -105,6 +116,7 @@ export function resolveVisibleMemberContinuity(
     }
   } catch (error) {
     if (error instanceof SourceSemanticResourceExhausted) return {};
+    if (error instanceof StorageError && error.code === "RESOURCE_LIMIT") return {};
     throw error;
   }
 
@@ -118,6 +130,7 @@ export function resolveVisibleMemberContinuity(
     relations,
     sourceRoots,
     ledger,
+    onRead: input.onRead,
     anchorScopeCache: new Map(),
     targetProbeCache: new Map(),
     probedOffPageTargets: new Set()
@@ -163,8 +176,11 @@ function resolveDirection(
     direction,
     sourceRootId: entry.rootId,
     asOf: env.asOf,
-    hasConsecutiveHostSessionRounds: (src, tgt, dir) =>
-      env.relations.hasConsecutiveHostSessionRounds(env.workspaceId, src, tgt, dir),
+    hasConsecutiveHostSessionRounds: (src, tgt, dir) => env.relations.hasConsecutiveHostSessionRounds(
+      env.workspaceId, src, tgt, dir, stats => env.onRead?.({
+        nativeVisits: stats.nativeVisits, bytesRead: stats.nativeBytes, rowVisits: stats.rowsRead
+      })
+    ),
     canAttestFallback: (obs) => canRunHostSessionFallback(env, entry.label, obs, labelByRoot)
   });
   if (candidate === null) return { available: false };
@@ -212,7 +228,7 @@ function cachedAnchorScope(env: ContinuityProbeEnv, rootId: string): string | nu
     }
     throw error;
   }
-  const resolved = resolveAnchorScopeClass(env.records, env.workspaceId, rootId);
+  const resolved = resolveAnchorScopeClass(env.records, env.workspaceId, rootId, undefined, env.onRead);
   const eligible = resolved.ok &&
     resolved.scopeClass !== null &&
     (env.authorizedScopes === null || env.authorizedScopes.includes(resolved.scopeClass));
@@ -244,13 +260,14 @@ function probeTargetEligibility(
   }
   const verified = verifyEligibleAdjacentTarget({
     records: env.records,
-    openCurrent: (ws, target, limit, offset) => env.sourceRoots.openCurrentSourceTarget(ws, target, limit, offset),
+    openCurrent: (ws, target, limit, offset, onRead) => env.sourceRoots.openCurrentSourceTarget(ws, target, limit, offset, onRead),
     workspaceId: env.workspaceId,
     observation: obs,
     asOf: env.asOf,
     anchorScopeClass: anchorScope,
     authorizedScopes: env.authorizedScopes,
-    byteBudget: PROBE_BYTE_BUDGET
+    byteBudget: PROBE_BYTE_BUDGET,
+    onRead: env.onRead
   });
   const outcome = verified.status;
   env.targetProbeCache.set(cacheKey, outcome);

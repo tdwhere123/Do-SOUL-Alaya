@@ -32,7 +32,7 @@ export function observedAccessOrder(capture) {
   return result;
 }
 
-function replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice) {
+function replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice, livePassage) {
   if (attempt.codec !== "default" || !Array.isArray(attempt.previews) || !attempt.metadata || !attempt.index
     || !attempt.request || !attempt.outcome || !attempt.allowance) throw new AlayaError("UNAVAILABLE", "native page fit inputs unavailable");
   const { work_units, memory_bytes } = attempt.allowance;
@@ -66,6 +66,11 @@ function replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice) {
     if (!verified.valid) {
       throw new AlayaError("CONFLICT", `passage_enrichment replay differs: ${verified.reason}`);
     }
+    if (livePassage !== undefined && JSON.stringify(verified.passage) !== JSON.stringify(livePassage)) {
+      throw new AlayaError("CONFLICT", "passage replay differs from live page");
+    }
+  } else if (livePassage !== undefined) {
+    throw new AlayaError("UNAVAILABLE", "live passage has no settled replay evidence");
   }
   return fit;
 }
@@ -75,6 +80,10 @@ export function simulateRecallDelivery(row, order, display = {}) {
   const capture = row.pool_capture, pages = capture?.pages, frames = capture?.page_attempts;
   if (capture?.status !== "captured" || !Array.isArray(pages) || !Array.isArray(frames)
     || pages.length === 0 || frames.length !== pages.length) throw new AlayaError("UNAVAILABLE", "complete native page attempts unavailable");
+  const livePassageWindow = row.response_view === "passage" || pages[0].request?.response_view === "passage";
+  if (livePassageWindow && pages.some(page => page.request?.response_view !== "passage")) {
+    throw new AlayaError("CONFLICT", "native passage request view changed within its page sequence");
+  }
   if (!Array.isArray(order) || new Set(order).size !== order.length) throw new AlayaError("VALIDATION", "policy order must contain unique roots");
   if (!isDeepStrictEqual(order, observedAccessOrder(capture)) || Object.keys(display).length > 0) {
     throw new AlayaError("UNAVAILABLE", "counterfactual projection attempts were not observed");
@@ -87,12 +96,13 @@ export function simulateRecallDelivery(row, order, display = {}) {
       const sourceRepo = new SqliteFieldSourceRecordRepo(storageDb, fieldContractSha256);
       const rootReader = new SqliteSourceRootRecallReader(sourceRepo, new SqliteEvidenceCapsuleRepo(storageDb));
       const readBoundOccurrences = (target) => {
+        if (target.workspace_id !== row.workspace) return null;
         const res = sourceRepo.readHostInventory({
           workspaceId: target.workspace_id,
           recordId: target.root_id,
           sourceVersion: target.source_version,
           contentDigest: target.content_digest,
-          authorizedScopes: null,
+          authorizedScopes: ["project"],
           workLimit: 10_000_000,
           nativeByteLimit: 16 * 1024 * 1024,
           memoryLimit: 48 * 1024 * 1024
@@ -108,6 +118,7 @@ export function simulateRecallDelivery(row, order, display = {}) {
           }));
       };
       const readBoundSourceSlice = (target, startByte, endByte) => {
+        if (target.workspace_id !== row.workspace) return null;
         const byteLimit = endByte - startByte;
         if (!Number.isSafeInteger(startByte) || !Number.isSafeInteger(endByte) || byteLimit <= 0) return null;
         const hydrated = rootReader.hydrate(
@@ -127,7 +138,10 @@ export function simulateRecallDelivery(row, order, display = {}) {
         ) {
           return null;
         }
-        return hydrated.row.content;
+        return {
+          content: hydrated.row.content,
+          content_complete: hydrated.row.content_complete === true
+        };
       };
       const intervals = [];
       let occupied = 0, previous = null, stop = null, lastPassageEnrichment = undefined;
@@ -135,9 +149,14 @@ export function simulateRecallDelivery(row, order, display = {}) {
         const frame = frames[pageIndex], page = pages[pageIndex], metadata = capture.page_metadata?.[pageIndex];
         if (!Array.isArray(frame.attempts) || frame.attempts.length === 0 || frame.request_id !== metadata?.request_id
           || !isDeepStrictEqual(page.request?.continuation ?? null, previous)) throw new AlayaError("UNAVAILABLE", "native page attempt sequence unavailable");
+        const livePassage = page.request?.response_view === "passage" ? page.passage_output : undefined;
+        if (page.request?.response_view === "passage" && livePassage == null) {
+          throw new AlayaError("UNAVAILABLE", "live passage output unavailable");
+        }
         let fit, finalAttempt;
         frame.attempts.forEach((attempt, attemptIndex) => {
-          fit = replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice);
+          fit = replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice,
+            attemptIndex === frame.attempts.length - 1 ? livePassage : undefined);
           finalAttempt = attempt;
           if (fit.fits !== (attemptIndex === frame.attempts.length - 1)) throw new AlayaError("CONFLICT", "native page fit commit sequence unavailable");
         });
@@ -154,13 +173,16 @@ export function simulateRecallDelivery(row, order, display = {}) {
         stop = ordinaryEntryStopCause(fit.index, occupied, pageIndex + 1);
         if (pageIndex < frames.length - 1 && stop !== null) throw new AlayaError("CONFLICT", "native page sequence continued after its stop");
       }
-      if (!["observed_ten_slot_prefix", "occupancy_tail_exhausted"].includes(stop) || stop !== row.stop_cause) {
+      const completedWindow = stop === "observed_ten_slot_prefix" || stop === "occupancy_tail_exhausted";
+      const observedPassageTail = livePassageWindow && stop === "no_issued_continuation";
+      if ((!completedWindow && !observedPassageTail) || stop !== row.stop_cause) {
         throw new AlayaError("CONFLICT", "native page sequence has no matching completed stop");
       }
       return {
         pages: frames.length,
         metadata_scope: "captured_native",
         intervals,
+        ...(livePassageWindow ? { stop_cause: stop } : {}),
         ...(lastPassageEnrichment === undefined ? {} : { passage_enrichment: lastPassageEnrichment })
       };
     } finally {

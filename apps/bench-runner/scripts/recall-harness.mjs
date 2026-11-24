@@ -12,6 +12,7 @@
 // --coordinates FILE loads frozen question-only coordinates; only arms with "question_time": true send time proposals.
 // --shard i/n keeps every n-th question; shards may share --out and --cache.
 // --capture-pool adds private native observation and separately marked diagnostic rankings to each row.
+// --response-view passage captures the public passage output and its native replay evidence.
 // --source-model, --source-cache and --source-artifact-digest select a separately bound Source model;
 // --model and --model-cache select Memory; --model-artifact-digest binds its sealed tree.
 // --warm-memory probes the Memory provider independently.
@@ -48,10 +49,14 @@ const { values } = parseArgs({ options: {
   "source-model": { type: "string" }, "source-cache": { type: "string" },
   "source-artifact-digest": { type: "string" }, "source-lexical-work": { type: "string" }, "warm-memory": { type: "boolean", default: false },
   "capture-pool": { type: "boolean", default: false }, "diagnostic-vectors": { type: "string" },
-  reader: { type: "string", default: "current" }, "max-results": { type: "string" }
+  reader: { type: "string", default: "current" }, "max-results": { type: "string" },
+  "response-view": { type: "string" }
 } });
 if (!values.out || !values.arms) throw new AlayaError("VALIDATION", "--out and --arms are required");
 if (!["current", "end_continuation"].includes(values.reader)) throw new AlayaError("VALIDATION", "--reader must be current or end_continuation");
+if (values["response-view"] !== undefined && !["full", "passage"].includes(values["response-view"])) {
+  throw new AlayaError("VALIDATION", "--response-view must be full or passage");
+}
 const maxResults = parseRecallMaxResults(values["max-results"]);
 if (values["diagnostic-vectors"] && !values["capture-pool"]) throw new AlayaError("VALIDATION", "--diagnostic-vectors requires --capture-pool");
 const lexicalPreparation = values["source-lexical-work"] === undefined ? undefined
@@ -86,6 +91,13 @@ const captureRecallPool = values["capture-pool"] ? (await import("./recall-harne
 const diagnosticVectors = await loadRecallVectorCache(values["diagnostic-vectors"]);
 const out = resolve(values.out);
 const arms = JSON.parse(readFileSync(values.arms, "utf8"));
+const responseViews = new Map(arms.map(arm => {
+  const view = arm.response_view ?? values["response-view"] ?? "full";
+  if (!["full", "passage"].includes(view)) {
+    throw new AlayaError("VALIDATION", `arm ${arm.name} response_view must be full or passage`);
+  }
+  return [arm.name, view];
+}));
 if (lexicalPreparation !== undefined && arms.some(arm => arm.lexical === undefined)) {
   throw new AlayaError("VALIDATION", "--source-lexical-work requires an explicit lexical representation on every arm");
 }
@@ -139,6 +151,9 @@ if (previous.some(row => (row.reader ?? "current") !== values.reader)) {
 }
 if (previous.some(row => row.max_results !== maxResults)) {
   throw new AlayaError("CONFLICT", "existing rows use a different max_results");
+}
+if (previous.some(row => responseViews.has(row.arm) && (row.response_view ?? "full") !== responseViews.get(row.arm))) {
+  throw new AlayaError("CONFLICT", "existing rows use a different response_view");
 }
 const done = new Set(previous.map(row => `${row.question_id}:${row.arm}`));
 
@@ -210,12 +225,14 @@ for (const id of ids) {
   const { question, index } = entry;
   for (const arm of arms) {
     if (done.has(`${id}:${arm.name}`)) continue;
+    const responseView = responseViews.get(arm.name);
     const started = performance.now();
     const row = { question_id: id, question_type: question.question_type, arm: arm.name,
-      arm_identity: chainIdentity(arm),
+      arm_identity: chainIdentity(responseView === "passage" ? { ...arm, response_view: responseView } : arm),
       ...(executionIdentity === undefined ? {} : { source_execution_identity: executionIdentity }),
       ...(values["capture-pool"] ? { capture_requested: true } : {}),
       ...(values.reader === "current" ? {} : { reader: values.reader }),
+      ...(responseView === "passage" ? { response_view: "passage" } : {}),
       ...(maxResults === undefined ? {} : { max_results: maxResults }) };
     try {
       const frozen = coordinates.get(id);
@@ -236,6 +253,7 @@ for (const id of ids) {
           queries: [{ query_key: sha256(question.question), original_query: question.question,
             ...(proposal === undefined ? {} : { interpretation_proposal: proposal }) }],
           ...(values.reader === "current" ? {} : { reader: values.reader }),
+          ...(responseView === "passage" ? { response_view: "passage" } : {}),
           ...(maxResults === undefined ? {} : { max_results: maxResults }) },
           captureRecallPool === undefined ? undefined : (_key, captured) => { observation = captured; });
       } finally {
@@ -246,7 +264,7 @@ for (const id of ids) {
         snapshot_sha256: config.snapshot_sha256, workspace: config.workspace_id, implementation_revision: config.implementation_revision,
         input_identity: result.input_identity, snapshot_identity: query.snapshot_identity,
         initial_request: query.pages[0]?.request ?? null,
-        intervals: query.source_intervals, pages: query.page_count,
+        intervals: responseView === "passage" ? null : query.source_intervals, pages: query.page_count,
         first_page_slots: query.pages[0]?.occupied_slots ?? null,
         ...(query.end_continuation === undefined ? {} : { end_continuation: query.end_continuation }) });
       if (captureRecallPool !== undefined) {

@@ -230,7 +230,8 @@ export async function captureRecallPool({ row, query, observation, generation, c
     const db = new Database(snapshot, { readonly: true, fileMustExist: true });
     try {
     const inventory = readInventory(db, row.workspace), allEvents = listEvents(observation);
-    const events = allEvents.filter(event => activeFrame(event, row.workspace, query.snapshot_identity?.as_of));
+    const expectedAsOf = query.snapshot_identity?.as_of ?? query.pages[0]?.passage_output?.as_of;
+    const events = allEvents.filter(event => activeFrame(event, row.workspace, expectedAsOf));
     const rejected = observation.observations.filter(frame => (frame.execution !== "success" || frame.dropped_events > 0 || frame.events.some(event =>
       event.kind === "field_nomination" || event.kind === "field_access_order" || event.kind === "source_index_routes"
         || event.kind === "source_index_acquisition" && ["source_template_restoration", "source_task_inventory"].includes(event.data?.kind)
@@ -238,7 +239,7 @@ export async function captureRecallPool({ row, query, observation, generation, c
       && !frame.events.some(event => activeFrame({ ...event, binding: frame.facts?.binding ?? null,
         frame_status: frame.status, execution: frame.execution, facts_complete: frame.facts?.complete === true,
         dropped_events: frame.dropped_events,
-        aggregates_complete: frame.aggregates_complete, issues: frame.issues }, row.workspace, query.snapshot_identity?.as_of)))
+        aggregates_complete: frame.aggregates_complete, issues: frame.issues }, row.workspace, expectedAsOf)))
       .map(frame => ({ request_id: frame.request_id, status: frame.status, execution: frame.execution,
         binding: frame.facts?.binding ?? null, fact_issues: frame.facts?.issues ?? null,
         issues: frame.issues, dropped_events: frame.dropped_events }));
@@ -336,10 +337,35 @@ export async function captureRecallPool({ row, query, observation, generation, c
       || attemptEvents.some(event => !pageMetadata.some(page => page.request_id === event.request_id))) {
       issues.push("field_page_attempts_incomplete");
     }
+    if (pageAttempts.length === observedPages.length) {
+      for (let pageIdx = 0; pageIdx < observedPages.length; pageIdx += 1) {
+        const livePassage = observedPages[pageIdx]?.passage_output;
+        if (livePassage == null) continue;
+        const lastAttempt = pageAttempts[pageIdx]?.attempts?.at(-1);
+        const reconciled = lastAttempt?.passage_enrichment;
+        if (reconciled === undefined) {
+          if (!issues.includes("passage_delivery_settlement_missing") && !issues.includes("conflicting_delivery_settlement")) {
+            issues.push("passage_enrichment_capture_missing");
+          }
+          continue;
+        }
+        const liveTextBlock = observedPages[pageIdx]?.envelope?.content?.[0];
+        const liveText = liveTextBlock?.type === "text" ? liveTextBlock.text : null;
+        if (
+          fieldContractSha256(JSON.stringify(livePassage)) !== reconciled.representation.final_passage_sha256 ||
+          liveText === null ||
+          fieldContractSha256(liveText) !== reconciled.representation.final_passage_text_sha256
+        ) {
+          issues.push("passage_live_output_mismatch");
+        }
+      }
+    }
     if (orders.some(order => order.truncated || order.status !== "ordered" || !Array.isArray(order.entries)
       || order.total !== order.entries.length)) issues.push("field_access_order_incomplete");
     const selected = new Set(nominated.map(item => item.source.target.root_id));
-    const firstRoots = query.source_intervals.filter(item => item.slot_index < 5).map(item => keyOf(item.target));
+    const firstRoots = query.pages[0]?.request.response_view === "passage"
+      ? pageMetadata.flatMap(page => page.entries).slice(0, 5).map(item => keyOf(item?.entry?.target)).filter(Boolean)
+      : query.source_intervals.filter(item => item.slot_index < 5).map(item => keyOf(item.target));
     const missingContainers = firstRoots.filter(id => !inventory.get(id)?.container);
     const firstContainers = new Set(firstRoots.map(id => inventory.get(id)?.container).filter(Boolean));
     const siblings = [...inventory.values()].filter(item => firstContainers.has(item.container) && !selected.has(item.record_id));
@@ -371,7 +397,9 @@ export async function captureRecallPool({ row, query, observation, generation, c
       observation_limits: observation.observations.map(frame => ({ request_id: frame.request_id,
         dropped_events: frame.dropped_events, diagnostics: frame.diagnostics ?? null })),
       pages: observedPages.map(page => ({
-        request: page.request, output: page.output, occupied_slots: page.occupied_slots })) };
+        request: page.request, output: page.output,
+        ...(page.passage_output === undefined ? {} : { passage_output: page.passage_output }),
+        occupied_slots: page.occupied_slots })) };
     } finally { db.close(); }
   });
 }

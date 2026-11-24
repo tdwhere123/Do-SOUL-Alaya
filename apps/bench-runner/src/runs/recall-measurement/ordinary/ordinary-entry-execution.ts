@@ -1,8 +1,9 @@
 import { join } from "node:path";
 import { z } from "zod";
 import {
-  AlayaError, canonicalJson, SoulMemorySearchRequestSchema, SoulMemorySearchResponseSchema,
-  SoulMemorySearchResponseWireSchema, type SoulMemorySearchResponse
+  AlayaError, canonicalJson, renderPassageRecallText, SoulMemorySearchRequestSchema, SoulMemorySearchResponseSchema,
+  SoulMemorySearchResponseWireSchema, SoulRecallPassageResponseSchema,
+  type SoulMemorySearchResponse, type SoulRecallPassageResponse
 } from "@do-soul/alaya-protocol";
 import { currentBenchScope, refuseBenchWorkAfterCancel, trackBenchOperation } from "../../../harness/daemon-task.js";
 import { callMcpTool, readBenchMcpToolOutput, type BenchMcpToolCapture } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
@@ -61,6 +62,7 @@ export async function executeOrdinaryRecallEntry(value: unknown, capture?: Captu
       // The current reader keeps its historical identity; only a declared other reader binds.
       const reader = input.reader ?? "current", identity = chainIdentity({ contract: ORDINARY_RECALL_ENTRY_CONTRACT,
         config, mapping: mapped, queries: input.queries, ...(reader === "current" ? {} : { reader }),
+        ...(input.response_view === "passage" ? { response_view: "passage" } : {}),
         ...(input.measure_first_page_latency === true ? { measure_first_page_latency: true } : {}) });
       const retained = readChainArtifact(output);
       if (retained !== undefined) {
@@ -109,7 +111,7 @@ function notRunExecution(
 }
 
 async function runMappedOrdinaryRecall(
-  config: SemanticChainConfig, { root, queries, measure_first_page_latency }: OrdinaryRecallEntryInput,
+  config: SemanticChainConfig, { root, queries, measure_first_page_latency, response_view }: OrdinaryRecallEntryInput,
   mapping: Extract<OrdinaryRecallMapping, { status: "mapped" }>, identity: string,
   reader: OrdinaryRecallReader, capture?: CaptureOrdinaryEntryObservation
 ): Promise<OrdinaryRecallExecution> {
@@ -135,7 +137,7 @@ async function runMappedOrdinaryRecall(
       }
       writeChainArtifact(reservation, { entry_identity: identity, query_key: query.query_key });
       const membership = await observeOrdinaryEntry(daemon, query.query_key,
-        () => executeOrdinaryQuery(daemon, config, mapping, query, measure_first_page_latency === true), capture);
+        () => executeOrdinaryQuery(daemon, config, mapping, query, measure_first_page_latency === true, response_view), capture);
       const row = reader === "end_continuation"
         ? { ...membership, end_continuation: await readCutSlotsAtEnd(daemon, membership) } : membership;
       const frozen = freezeOrdinaryArtifact(OrdinaryRecallQueryRowSchema, row);
@@ -153,11 +155,13 @@ async function executeOrdinaryQuery(
   daemon: BenchDaemonHandle, config: SemanticChainConfig,
   mapping: Extract<OrdinaryRecallMapping, { status: "mapped" }>,
   query: { query_key: string; original_query: string; interpretation_proposal?: OrdinaryRecallPublicRequest["interpretation_proposal"] },
-  measureFirstPageLatency: boolean
+  measureFirstPageLatency: boolean,
+  responseView?: "full" | "passage"
 ): Promise<OrdinaryRecallQueryRow> {
   const firstRequest = buildOrdinaryRecallRequest({
     query: query.original_query, scope_class: mapping.scope_class, source_observed_at: config.interpretation_clock,
     max_results: mapping.max_results,
+    ...(responseView === "passage" ? { response_view: "passage" as const } : {}),
     ...(query.interpretation_proposal === undefined ? {} : { interpretation_proposal: query.interpretation_proposal })
   });
   // Session refuses a replacement initial; replayed cursors/positions fail closed below.
@@ -181,6 +185,35 @@ async function executeOrdinaryQuery(
       elapsedMs += elapsed;
       elapsedCalls += 1;
       pages.push(page);
+      if (page.passage_output != null) {
+        if (page.observation !== "observed") {
+          stopCause = page.response_state === "public_error" || page.response_state === "invalid_response" ? "failed" : "unavailable";
+          break;
+        }
+        const passageOut = page.passage_output;
+        if (passageOut.as_of !== undefined && passageOut.as_of !== config.interpretation_clock) {
+          throw new AlayaError("CONFLICT", "ordinary public passage clock differs from the sealed interpretation clock");
+        }
+        const replayReason = admitOrdinaryEntryCursor(cursor, {
+          delivery_id: passageOut.delivery_id,
+          request_continuation: request.continuation ?? null,
+          issued_continuation: passageOut.continuation ?? null,
+          positions: []
+        });
+        if (replayReason !== null) {
+          pages[pages.length - 1] = {
+            ...page, observation: "unobserved", occupied_slots: 0, source_intervals: [], complete: false,
+            continuation: "unknown", terminal_tail: { status: "unknown", reason: replayReason }, reason: replayReason
+          };
+          stopCause = "unavailable";
+          break;
+        }
+        occupied += page.occupied_slots;
+        const passageStop = ordinaryEntryStopCause(passageOut, occupied, ordinal);
+        if (passageStop !== null) { stopCause = passageStop; break; }
+        request = SoulMemorySearchRequestSchema.parse({ ...firstRequest, continuation: passageOut.continuation });
+        continue;
+      }
       if (page.observation !== "observed" || page.output?.index === undefined) {
         stopCause = page.response_state === "public_error" || page.response_state === "invalid_response" ? "failed" : "unavailable";
         break;
@@ -258,6 +291,35 @@ function admitCapturedPublicMembership(input: Readonly<{
   } catch (error) {
     if (error instanceof AlayaError && (error.code === "CANCELLED" || error.code === "CONFLICT")) throw error;
     return membershipPage({ ...failed, envelope: envelope.data });
+  }
+  if (input.request.response_view === "passage") {
+    const passage = SoulRecallPassageResponseSchema.safeParse(generic);
+    if (!passage.success) return membershipPage({ ...failed, envelope: envelope.data });
+    if (JSON.stringify(passage.data) !== JSON.stringify(generic)) {
+      throw new AlayaError("CONFLICT", "public passage output cannot be normalized during ordinary entry admission");
+    }
+    const contentBlocks = envelope.data.content;
+    const expectedText = renderPassageRecallText(passage.data);
+    if (
+      contentBlocks.length !== 1 ||
+      contentBlocks[0]?.type !== "text" ||
+      contentBlocks[0].text !== expectedText
+    ) {
+      throw new AlayaError("CONFLICT", "public passage text differs from structuredContent during ordinary entry admission");
+    }
+    return membershipPage({
+      ordinal: input.ordinal,
+      request: input.request,
+      frame: input.frame,
+      envelope: envelope.data,
+      output: null,
+      passageOutput: freezeOrdinaryArtifact(SoulRecallPassageResponseSchema, passage.data),
+      firstExposure: null,
+      responseState: "success",
+      observation: "observed",
+      occupiedSlots: passage.data.items.length,
+      sourceIntervals: []
+    });
   }
   const wire = SoulMemorySearchResponseWireSchema.safeParse(generic);
   if (!wire.success) return membershipPage({ ...failed, envelope: envelope.data });
@@ -360,9 +422,30 @@ function assertOrdinaryEntryOutputRoot(root: string, config: SemanticChainConfig
 function membershipPage(input: Readonly<{
   ordinal: number; request: OrdinaryRecallPublicRequest; frame: BenchMcpToolCapture | null;
   envelope: OrdinaryRecallEnvelope | null; output: SoulMemorySearchResponse | null;
+  passageOutput?: SoulRecallPassageResponse | null;
   firstExposure: FirstExposurePage | null; responseState: EntryPage["response_state"];
   observation: EntryPage["observation"]; occupiedSlots: number; sourceIntervals: readonly SourceInterval[];
 }>): EntryPage {
+  if (input.passageOutput !== undefined && input.passageOutput !== null) {
+    const unobserved = input.observation !== "observed";
+    const { continuation, completeness } = input.passageOutput;
+    const tail = completeness === undefined
+      ? { status: "unknown" as const, reason: "passage_completeness_missing" }
+      : admittedSourceDeliveryTail({ continuation: continuation ?? null, completeness });
+    return {
+      ordinal: input.ordinal, phase: "membership", request: input.request,
+      public_call: input.frame === null ? null : {
+        request: { name: "soul.recall", arguments: input.frame.request.arguments }, response: input.frame.response
+      },
+      envelope: input.envelope, output: null, passage_output: input.passageOutput, first_exposure: null,
+      response_state: input.responseState, observation: input.observation, occupied_slots: input.occupiedSlots,
+      source_intervals: [...input.sourceIntervals],
+      complete: !unobserved && completeness?.logical_index === "complete" && completeness.payload === "complete",
+      continuation: unobserved ? "unknown" : continuation == null ? "none" : "present",
+      terminal_tail: unobserved ? { status: "unknown", reason: pageUnobservedReason(input.responseState) } : tail,
+      reason: unobserved ? pageUnobservedReason(input.responseState) : null
+    };
+  }
   const index = input.output?.index;
   const unobserved = input.observation !== "observed" || index === undefined;
   return {
@@ -410,7 +493,8 @@ function decideStatus(
   pages: readonly EntryPage[], firstExposure: FirstExposurePage | null,
   stopCause: OrdinaryRecallQueryRow["stop_cause"]
 ): OrdinaryRecallQueryRow["status"] {
-  if (firstExposure?.initial == null || pages.every(page => page.observation !== "observed")) {
+  const isPassage = pages.some((page) => page.passage_output != null);
+  if ((!isPassage && firstExposure?.initial == null) || pages.every(page => page.observation !== "observed")) {
     return stopCause === "failed" ? "failed" : "unavailable";
   }
   if (pages.some(page => page.observation !== "observed")) return "partial";

@@ -133,6 +133,7 @@ export interface RecallUsageHandlerDependencies {
           readonly include_directory: boolean;
           readonly include_continuity: boolean;
           readonly include_attribution: boolean;
+          readonly delivery_id?: string;
           readonly degradation_reason?: SoulMemorySearchDegradationReason | null;
         }>
       ) => Promise<void>;
@@ -272,6 +273,7 @@ async function executeRecall(
             include_directory: preparedPassage.includeDirectory,
             include_continuity: preparedPassage.includeContinuity,
             include_attribution: preparedPassage.includeAttribution,
+            delivery_id: delivery.deliveryId,
             ...(preparedPassage.wire.degradation_reason === null
               ? {}
               : { degradation_reason: preparedPassage.wire.degradation_reason })

@@ -131,6 +131,7 @@ export function readMatchSourceWindow(params: Readonly<{
   readonly overlapStart: number;
   readonly overlapEnd: number;
   readonly wantInlineFragment: boolean;
+  readonly startAtOverlap?: boolean;
   readonly request: ConditionalFieldRecallRequest;
   readonly tracker: BudgetTracker;
   readonly onWork?: PassageWorkReporter;
@@ -141,7 +142,7 @@ export function readMatchSourceWindow(params: Readonly<{
   const metadataReserve = request.readers.sourceRootMetadataByteLimit ?? 0;
   if (tracker.remainingWork < 5 || tracker.availableSourceMemory <= metadataReserve) return undefined;
   const maxBytes = wantInlineFragment ? MAX_OCCURRENCE_READ_BYTES : PROBE_BYTE_LIMIT;
-  const desiredStart = wantInlineFragment
+  const desiredStart = wantInlineFragment && params.startAtOverlap !== true
     ? Math.max(occUnreadStart, overlapStart - MATCH_ANCHOR_PREFIX_BYTES)
     : overlapStart;
   for (let delta = 0; delta <= 3; delta += 1) {
@@ -217,6 +218,7 @@ export function sliceOccurrenceFragment(params: Readonly<{
   readonly match: Readonly<{ readonly start_byte: number; readonly end_byte: number }>;
   readonly cap: number;
   readonly role: string | null;
+  readonly windowComplete?: boolean;
 }>): PassageItemEnrichmentFragment | undefined {
   const { contentStart, contentBuf, occStart, occEnd, openAt, match, cap, role } = params;
   const matchEndInOcc = Math.min(occEnd, match.end_byte);
@@ -239,11 +241,13 @@ export function sliceOccurrenceFragment(params: Readonly<{
   if (newMatchedBytes <= 0) return undefined;
   const text = contentBuf.subarray(relStart, relEnd).toString("utf8");
   if (Buffer.byteLength(text, "utf8") !== winEnd - winStart) return undefined;
+  const reachesRetainedEnd = params.windowComplete === true && relEnd === contentBuf.length;
   return {
     start_byte: winStart,
     end_byte: winEnd,
     text,
-    ...(role === null || role.length === 0 ? {} : { recorded_role: role })
+    ...(role === null || role.length === 0 ? {} : { recorded_role: role }),
+    ...(reachesRetainedEnd ? { content_complete: true } : {})
   };
 }
 

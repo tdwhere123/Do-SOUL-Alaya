@@ -41,6 +41,7 @@ type PassageItemEnrichmentFragment = Readonly<{
   readonly end_byte: number;
   readonly text: string;
   readonly recorded_role?: string;
+  readonly content_complete?: boolean;
 }>;
 
 type PassageItemEnrichment = Readonly<{
@@ -409,6 +410,17 @@ function deriveCoverageAndFragments(input: Readonly<{
     { start_byte: span.content_start, end_byte: span.content_end, text: input.text },
     input.extraFragments
   );
+  const completeFragmentEnds = new Set<number>();
+  if (input.extraFragments !== undefined) {
+    for (const extra of input.extraFragments) {
+      if (
+        extra.content_complete === true &&
+        fragments.some((frag) => frag.start_byte === extra.start_byte && frag.end_byte === extra.end_byte)
+      ) {
+        completeFragmentEnds.add(extra.end_byte);
+      }
+    }
+  }
   const coveredIntervals: PassageByteInterval[] = [];
   for (const frag of fragments) {
     const prev = coveredIntervals[coveredIntervals.length - 1];
@@ -419,11 +431,11 @@ function deriveCoverageAndFragments(input: Readonly<{
     }
   }
   const moreBefore = coveredIntervals[0]!.start_byte > 0;
-  const moreAfter = !span.content_complete;
+  const lastInterval = coveredIntervals[coveredIntervals.length - 1]!;
+  const moreAfter = !(span.content_complete || completeFragmentEnds.has(lastInterval.end_byte));
   const firstInteriorGap = coveredIntervals.find((iv, idx) =>
     idx + 1 < coveredIntervals.length && coveredIntervals[idx + 1]!.start_byte > iv.end_byte
   );
-  const lastInterval = coveredIntervals[coveredIntervals.length - 1]!;
   const nextOffset = moreBefore
     ? 0
     : firstInteriorGap !== undefined

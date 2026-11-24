@@ -10,6 +10,7 @@ import {
   SqliteEvidenceCapsuleRepo
 } from "../capsules/evidence-capsule-repo.js";
 import {
+  BOUNDED_SOURCE_RECORD_READ_WORK,
   encodeRecordCursor,
   parseRecordCursor,
   SqliteFieldSourceRecordRepo,
@@ -123,7 +124,7 @@ export class SqliteSourceRootRecallReader {
     const after = input.afterCursor;
     const pinned = parseContentCursor(after);
     if (pinned !== null) {
-      if ((input.workLimit ?? Infinity) < 5) return emptyPage(true, after);
+      if ((input.workLimit ?? Infinity) < BOUNDED_SOURCE_RECORD_READ_WORK) return emptyPage(true, after);
       return this.pageFromContentCursor(input.workspaceId, pinned, after!, byteLimit,
         { workLimit: input.workLimit, nativeByteLimit });
     }
@@ -182,24 +183,33 @@ export class SqliteSourceRootRecallReader {
     workspaceId: string,
     target: SourceEvidenceTarget,
     byteLimit = DEFAULT_BYTE_LIMIT,
-    offset = 0
+    offset = 0,
+    onRead?: (read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>) => void
   ):
     | { readonly status: "ok"; readonly row: SourceRootRow }
     | { readonly status: "not_found" }
     | { readonly status: "conflict"; readonly reason: string }
     | { readonly status: "unavailable"; readonly reason: string } {
     if (target.workspace_id !== workspaceId) return { status: "not_found" };
+    const reportAvailability = onRead === undefined ? undefined : (rowVisits: number, bytesRead: number) =>
+      onRead({ nativeVisits: 1, bytesRead, rowVisits });
     const availability = target.root_kind === "source_record"
-      ? this.records.readTargetAvailability(workspaceId, target.root_id)
-      : this.boundedCapsules.readTargetAvailability(workspaceId, target.root_id);
+      ? this.records.readTargetAvailability(workspaceId, target.root_id, reportAvailability)
+      : this.boundedCapsules.readTargetAvailability(workspaceId, target.root_id, reportAvailability);
     if (availability === "not_found") return { status: "not_found" };
     if (availability !== "ok") return { status: "conflict", reason: availability };
     if (target.root_kind === "source_record" && target.evidence_object_id !== null) {
-      if (this.boundedCapsules.readTargetAvailability(workspaceId, target.evidence_object_id) === "erased_or_quarantined") {
+      const capAvail = this.boundedCapsules.readTargetAvailability(workspaceId, target.evidence_object_id, reportAvailability);
+      if (capAvail === "erased_or_quarantined") {
         return { status: "conflict", reason: "erased_or_quarantined" };
       }
     }
     const page = this.hydrate(workspaceId, target, byteLimit, offset, Math.max(byteLimit + 32_768, RETAINED_SOURCE_READ_RESERVATION));
+    onRead?.({
+      nativeVisits: Math.max(1, page.nativeWork ?? page.rowsRead),
+      bytesRead: page.bytesRead + (page.metadataBytes ?? 0),
+      rowVisits: page.rowsRead
+    });
     if (page.row !== null && !page.unavailable) return { status: "ok", row: page.row };
     if (page.resourceLimited && !page.unavailable) return { status: "unavailable", reason: "resource_limited" };
     return { status: "conflict", reason: "identity_or_dependency_unavailable" };
@@ -216,7 +226,7 @@ export class SqliteSourceRootRecallReader {
     firstDeliveryUnit = false
   ): SourceRootHydratePage {
     if (!Number.isSafeInteger(nativeByteLimit) || nativeByteLimit < 0) throw new Error("invalid source-root native byte limit");
-    if (nativeByteLimit < RETAINED_SOURCE_READ_RESERVATION || workLimit < 5) return {
+    if (nativeByteLimit < RETAINED_SOURCE_READ_RESERVATION || workLimit < BOUNDED_SOURCE_RECORD_READ_WORK) return {
       row: null, rowsRead: 0, bytesRead: 0, unavailable: false, resourceLimited: true };
     const page = this.read(workspaceId, target, byteLimit, offset, { nativeByteLimit, workLimit }, firstDeliveryUnit);
     if (!deliveryBoundaries || page.row === null || page.unavailable) return page;
@@ -254,9 +264,9 @@ export class SqliteSourceRootRecallReader {
       }
       const mapped = mapBoundedRecord(bounded, offset, firstDeliveryUnit);
       if (bounded.resourceLimited) return { row: null, rowsRead: 1, bytesRead: bounded.nativeBytes,
-        metadataBytes: bounded.metadataBytes, nativeWork: 5 + bounded.dependencyWork, unavailable: false, resourceLimited: true };
+        metadataBytes: bounded.metadataBytes, nativeWork: BOUNDED_SOURCE_RECORD_READ_WORK + bounded.dependencyWork, unavailable: false, resourceLimited: true };
       return { ...hydrateMapped(mapped, target, bounded.nativeBytes), metadataBytes: bounded.metadataBytes,
-        nativeWork: 5 + bounded.dependencyWork };
+        nativeWork: BOUNDED_SOURCE_RECORD_READ_WORK + bounded.dependencyWork };
     }
     const capsule = this.boundedCapsules.read(workspaceId, target.root_id, byteLimit, offset);
     if (capsule === null) {
@@ -307,7 +317,7 @@ export class SqliteSourceRootRecallReader {
       if (bounded === null) return null;
       const mapped = mapBoundedRecord(bounded, pin.offset);
       if (mapped === null || bounded.record === null) return { page: { ...emptyPage(true, pin.afterCursor ?? null),
-        nativeVisits: 1, rowsRead: 1, nativeWork: 5 + bounded.dependencyWork, metadataBytes: bounded.metadataBytes,
+        nativeVisits: 1, rowsRead: 1, nativeWork: BOUNDED_SOURCE_RECORD_READ_WORK + bounded.dependencyWork, metadataBytes: bounded.metadataBytes,
         nativeBytes: bounded.nativeBytes, bytesRead: bounded.nativeBytes,
         resourceLimited: bounded.resourceLimited === true, unavailable: bounded.resourceLimited !== true },
         collectionCursor: pin.afterCursor ?? null };
@@ -316,7 +326,7 @@ export class SqliteSourceRootRecallReader {
         afterRecordId: bounded.record.record_id
       });
       return { page: { ...singleRowPage(mapped, bounded.nativeBytes, collectionCursor), metadataBytes: bounded.metadataBytes,
-        nativeWork: 5 + bounded.dependencyWork }, collectionCursor };
+        nativeWork: BOUNDED_SOURCE_RECORD_READ_WORK + bounded.dependencyWork }, collectionCursor };
     }
     const capsule = this.boundedCapsules.read(workspaceId, pin.rootId, byteLimit, pin.offset);
     if (capsule === null) {
@@ -347,7 +357,7 @@ export class SqliteSourceRootRecallReader {
     let result = emptyPage(true, encodeFamilyCursor(family));
     while (result.nativeVisits < limit && (!next.recordsDone || !next.capsulesDone)) {
       const takeCapsule = next.recordsDone || !next.capsulesDone && next.nextFamily === "capsule";
-      const minimum = 5;
+      const minimum = BOUNDED_SOURCE_RECORD_READ_WORK;
       if (workLimit - (result.nativeWork ?? 0) < minimum) break;
       if (nativeByteLimit - result.bytesRead - (result.metadataBytes ?? 0) < RETAINED_SOURCE_READ_RESERVATION) {
         result = { ...result, resourceLimited: true };
@@ -390,7 +400,7 @@ export class SqliteSourceRootRecallReader {
       rowsRead: page.rows.length,
       bytesRead,
       metadataBytes: page.rows.reduce((sum, row) => sum + row.metadataBytes, 0),
-      nativeWork: Math.max(1, page.rows.reduce((sum, row) => sum + 5 + row.dependencyWork, 0)),
+      nativeWork: Math.max(1, page.rows.reduce((sum, row) => sum + BOUNDED_SOURCE_RECORD_READ_WORK + row.dependencyWork, 0)),
       truncated: page.truncated,
       committedThrough: page.committedThrough,
       unavailable: page.unavailable === true && !page.rows.some(row => row.resourceLimited),

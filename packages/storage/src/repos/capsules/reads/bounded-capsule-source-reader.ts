@@ -52,7 +52,8 @@ export class BoundedCapsuleSourceReader {
     return row === null ? null : this.withBody(row, byteLimit, offset);
   }
 
-  public readTargetAvailability(workspaceId: string, objectId: string): "ok" | "not_found" | "erased_or_quarantined" {
+  public readTargetAvailability(workspaceId: string, objectId: string,
+    onRead?: (rowsRead: number, bytesRead: number) => void): "ok" | "not_found" | "erased_or_quarantined" {
     const row = cachedReadStatement(this.database, `SELECT
       lifecycle_state,
       EXISTS(
@@ -62,6 +63,7 @@ export class BoundedCapsuleSourceReader {
       ) AS quarantined
       FROM evidence_capsules WHERE workspace_id = ? AND object_id = ? LIMIT 1`).get(workspaceId, objectId) as
       { lifecycle_state: string; quarantined: number } | undefined;
+    onRead?.(row === undefined ? 0 : 1, row === undefined ? 0 : Buffer.byteLength(JSON.stringify(row)));
     if (row === undefined) return "not_found";
     return row.lifecycle_state !== "active" || row.quarantined === 1 ? "erased_or_quarantined" : "ok";
   }

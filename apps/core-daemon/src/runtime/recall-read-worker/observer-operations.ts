@@ -108,68 +108,105 @@ export function runConditionalFieldWorkerRecall(
     || governance.binding.snapshot_id !== snapshotId || governance.binding.as_of !== payload.as_of)) {
     throw new Error("conditional field governance snapshot mismatch");
   }
-  const executed = withWorkerActualCost(readers, (instrumented) => runConditionalFieldRecallWithReceipt({
-    workspace_id: workspaceId,
-    query_text: payload.query_text,
-    encode_page: adapters.encode_page,
-    observe_page_fit: adapters.observe_page_fit,
-    observe_page_attempt: observer === undefined ? undefined
-      : capture => observer.pageAttempt(capture),
-    observe_navigation: adapters.observe_navigation ?? (observer === undefined ? undefined
-      : capture => observer.event("field_access_order", "index", capture)),
-    observe_source_association: adapters.observe_source_association ?? (observer === undefined ? undefined
-      : capture => observer.associationRetention(capture)),
-    delivery_budget: payload.delivery_budget,
-    delivery_context: payload.delivery_context,
-    ...(payload.prepared_query === undefined ? {} : { prepared_query: payload.prepared_query }),
-    budget: reserved.budget,
-    ...(payload.requested_budget === undefined ? {} : {
-      requested_budget: payload.requested_budget
-    }),
-    ...(payload.source_id === undefined ? {} : { source_id: payload.source_id }),
-    ...(payload.access_hint === undefined ? {} : { access_hint: payload.access_hint }),
-    snapshot_id: snapshotId,
-    ...(governance === undefined ? {} : { governance }),
-    interpretation_clock: payload.interpretation_clock,
-    as_of: payload.as_of,
-    expires_at: payload.expires_at,
-    ...(payload.lifetime_now === undefined ? {} : { lifetime_now: payload.lifetime_now }),
-    readers: instrumented,
-    ...(payload.since === undefined ? {} : { since: payload.since }),
-    ...(payload.until === undefined ? {} : { until: payload.until }),
-    ...(payload.time_field === undefined ? {} : { time_field: payload.time_field }),
-    ...(payload.dimension_filter === undefined ? {} : { dimension_filter: payload.dimension_filter }),
-    ...(payload.domain_tag_filter === undefined ? {} : { domain_tag_filter: payload.domain_tag_filter }),
-    continuation: payload.continuation ?? null,
-    cancelled: payload.cancelled === true,
-    ...authorizedScopesFromAdmission(payload.authorized_scopes),
-    ...(payload.enumeration_policy === undefined
-      ? {}
-      : { enumeration_policy: payload.enumeration_policy }),
-    ...(payload.result_kind_view === undefined
-      ? {}
-      : { result_kind_view: payload.result_kind_view }),
-    ...(payload.interpretation_proposal === undefined
-      ? {}
-      : { interpretation_proposal: payload.interpretation_proposal }),
-    ...(payload.payload_continuation === undefined
-      ? {}
-      : { payload_continuation: payload.payload_continuation }),
-    ...(payload.cap_contracts === undefined ? {} : { cap_contracts: payload.cap_contracts }),
-    ...(payload.claim_demands === undefined ? {} : { claim_demands: payload.claim_demands }),
-    ...(payload.protocol_version === undefined ? {} : { protocol_version: payload.protocol_version }),
-    ...(payload.supported_result_kinds === undefined
-      ? {}
-      : { supported_result_kinds: payload.supported_result_kinds }),
-    ...(payload.supports_source_evidence === undefined
-      ? {}
-      : { supports_source_evidence: payload.supports_source_evidence }),
-    ...(payload.supports_product_updates === undefined
-      ? {}
-      : { supports_product_updates: payload.supports_product_updates }),
-    ...(payload.response_view === undefined ? {} : { response_view: payload.response_view })
-  }, { issue: "defer", capture_budget_work: adapters.capture_budget_work,
-    structural_discovery: adapters.structural_discovery }));
+  const isPassage = payload.response_view === "passage";
+  const authorizedScopes = authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes;
+  const inReadSnapshot = <T>(fn: () => T): T =>
+    runtime.database.connection.inTransaction ? fn() : runtime.database.connection.transaction(fn)();
+  const measured = withWorkerActualCost(readers, (instrumented, recordExternalRead) => {
+    const recallExecuted = runConditionalFieldRecallWithReceipt({
+      workspace_id: workspaceId,
+      query_text: payload.query_text,
+      encode_page: adapters.encode_page,
+      observe_page_fit: adapters.observe_page_fit,
+      observe_page_attempt: observer === undefined ? undefined
+        : capture => observer.pageAttempt(capture),
+      observe_navigation: adapters.observe_navigation ?? (observer === undefined ? undefined
+        : capture => observer.event("field_access_order", "index", capture)),
+      observe_source_association: adapters.observe_source_association ?? (observer === undefined ? undefined
+        : capture => observer.associationRetention(capture)),
+      delivery_budget: payload.delivery_budget,
+      delivery_context: payload.delivery_context,
+      ...(payload.prepared_query === undefined ? {} : { prepared_query: payload.prepared_query }),
+      budget: reserved.budget,
+      ...(payload.requested_budget === undefined ? {} : {
+        requested_budget: payload.requested_budget
+      }),
+      ...(payload.source_id === undefined ? {} : { source_id: payload.source_id }),
+      ...(payload.access_hint === undefined ? {} : { access_hint: payload.access_hint }),
+      snapshot_id: snapshotId,
+      ...(governance === undefined ? {} : { governance }),
+      interpretation_clock: payload.interpretation_clock,
+      as_of: payload.as_of,
+      expires_at: payload.expires_at,
+      ...(payload.lifetime_now === undefined ? {} : { lifetime_now: payload.lifetime_now }),
+      readers: instrumented,
+      ...(payload.since === undefined ? {} : { since: payload.since }),
+      ...(payload.until === undefined ? {} : { until: payload.until }),
+      ...(payload.time_field === undefined ? {} : { time_field: payload.time_field }),
+      ...(payload.dimension_filter === undefined ? {} : { dimension_filter: payload.dimension_filter }),
+      ...(payload.domain_tag_filter === undefined ? {} : { domain_tag_filter: payload.domain_tag_filter }),
+      continuation: payload.continuation ?? null,
+      cancelled: payload.cancelled === true,
+      ...authorizedScopesFromAdmission(payload.authorized_scopes),
+      ...(payload.enumeration_policy === undefined
+        ? {}
+        : { enumeration_policy: payload.enumeration_policy }),
+      ...(payload.result_kind_view === undefined
+        ? {}
+        : { result_kind_view: payload.result_kind_view }),
+      ...(payload.interpretation_proposal === undefined
+        ? {}
+        : { interpretation_proposal: payload.interpretation_proposal }),
+      ...(payload.payload_continuation === undefined
+        ? {}
+        : { payload_continuation: payload.payload_continuation }),
+      ...(payload.cap_contracts === undefined ? {} : { cap_contracts: payload.cap_contracts }),
+      ...(payload.claim_demands === undefined ? {} : { claim_demands: payload.claim_demands }),
+      ...(payload.protocol_version === undefined ? {} : { protocol_version: payload.protocol_version }),
+      ...(payload.supported_result_kinds === undefined
+        ? {}
+        : { supported_result_kinds: payload.supported_result_kinds }),
+      ...(payload.supports_source_evidence === undefined
+        ? {}
+        : { supports_source_evidence: payload.supports_source_evidence }),
+      ...(payload.supports_product_updates === undefined
+        ? {}
+        : { supports_product_updates: payload.supports_product_updates }),
+      ...(payload.response_view === undefined ? {} : { response_view: payload.response_view })
+    }, { issue: "defer", capture_budget_work: adapters.capture_budget_work,
+      structural_discovery: adapters.structural_discovery });
+    const memberInputs = firstPage ? assembled?.memberInputs() : undefined;
+    const surface = inReadSnapshot(() => {
+      const renderedMembers = memberInputs === undefined ? undefined
+        : renderPageMemberIndexWithAttribution(new SqliteSourceIndexRepository(runtime.database, fieldContractSha256), runtime.database, {
+          workspaceId, asOf: payload.as_of, sourceId: payload.source_id,
+          authorizedScopes,
+          delivered: new Set(recallExecuted.index.entries.flatMap(entry => entry.target.kind === "source_evidence" ? [entry.target.root_id] : [])),
+          shown: recallExecuted.index.entries.length,
+          memberInputs: isPassage ? { ...memberInputs, includeAttribution: true } : memberInputs
+        });
+      const lines = renderedMembers?.lines;
+      const visibleEntries = !isPassage ? [] : [
+        ...recallExecuted.index.entries.flatMap((entry, offset) => entry.target.kind === "source_evidence"
+          ? [{ label: `R${String(offset + 1).padStart(2, "0")}`, rootId: entry.target.root_id }]
+          : []),
+        ...(lines ?? []).map((line) => ({ label: line.label, rootId: line.root_id }))
+      ];
+      const continuity = isPassage && visibleEntries.length > 0
+        ? resolveVisibleMemberContinuity(runtime.database, {
+          workspaceId, asOf: payload.as_of, authorizedScopes, visibleEntries, onRead: recordExternalRead
+        })
+        : undefined;
+      return {
+        member_index: lines,
+        directory_attribution_by_label: isPassage ? renderedMembers?.attributionByLabel : undefined,
+        continuity_by_label: continuity
+      };
+    });
+    return { ...recallExecuted, surface };
+  });
+  const executed = measured;
+  const { member_index, directory_attribution_by_label, continuity_by_label } = measured.surface;
   const index = executed.index;
   const previews = captureIndexPreviews(executed.index, readers, workspaceId);
   const source_metadata = captureIndexSourceMetadata(executed.index);
@@ -177,38 +214,6 @@ export function runConditionalFieldWorkerRecall(
     ? captureIndexPassageEnrichment(executed.index)
     : undefined;
   const issuedDeliveryId = executed.delivery_id ?? issuedDeliveryIdOf(executed.index);
-  const isPassage = payload.response_view === "passage";
-  const memberInputs = firstPage ? assembled?.memberInputs() : undefined;
-  const authorizedScopes = authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes;
-  const inReadSnapshot = <T>(fn: () => T): T =>
-    runtime.database.connection.inTransaction ? fn() : runtime.database.connection.transaction(fn)();
-  const { member_index, directory_attribution_by_label, continuity_by_label } = inReadSnapshot(() => {
-    const renderedMembers = memberInputs === undefined ? undefined
-      : renderPageMemberIndexWithAttribution(new SqliteSourceIndexRepository(runtime.database, fieldContractSha256), runtime.database, {
-        workspaceId, asOf: payload.as_of, sourceId: payload.source_id,
-        authorizedScopes,
-        delivered: new Set(index.entries.flatMap(entry => entry.target.kind === "source_evidence" ? [entry.target.root_id] : [])),
-        shown: index.entries.length,
-        memberInputs: isPassage ? { ...memberInputs, includeAttribution: true } : memberInputs
-      });
-    const lines = renderedMembers?.lines;
-    const visibleEntries = !isPassage ? [] : [
-      ...index.entries.flatMap((entry, offset) => entry.target.kind === "source_evidence"
-        ? [{ label: `R${String(offset + 1).padStart(2, "0")}`, rootId: entry.target.root_id }]
-        : []),
-      ...(lines ?? []).map((line) => ({ label: line.label, rootId: line.root_id }))
-    ];
-    const continuity = isPassage && visibleEntries.length > 0
-      ? resolveVisibleMemberContinuity(runtime.database, {
-        workspaceId, asOf: payload.as_of, authorizedScopes, visibleEntries
-      })
-      : undefined;
-    return {
-      member_index: lines,
-      directory_attribution_by_label: isPassage ? renderedMembers?.attributionByLabel : undefined,
-      continuity_by_label: continuity
-    };
-  });
   const preparationId = prepareWorkerDelivery(
     runtime,
     executed,

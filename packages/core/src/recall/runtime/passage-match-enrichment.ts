@@ -190,7 +190,7 @@ function processEntryForEnrichment(params: Readonly<{
   readonly enrichmentByEntryKey: Record<string, PassageItemEnrichment>;
   readonly tracker: BudgetTracker;
   readonly deliveredByRoot: Map<string, ByteInterval[]>;
-  readonly completeEndByRoot: ReadonlyMap<string, number>;
+  readonly completeEndByRoot: Map<string, number>;
   readonly acceptedFragmentsByRoot: Map<string, number>;
   readonly inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>;
   readonly onWork?: PassageWorkReporter;
@@ -239,7 +239,7 @@ function processEntryForEnrichment(params: Readonly<{
     (acceptedFragmentsByRoot.get(rootKey) ?? 0) === 0 &&
     tracker.remainingRowBytes > 0 &&
     tracker.remainingEnvelopeBytes > 0;
-  const sourceWindow = readMatchSourceWindow({
+  let sourceWindow = readMatchSourceWindow({
     entry,
     occUnreadStart: unreadOccSpan.start,
     occUnreadEnd: unreadOccSpan.end,
@@ -258,12 +258,7 @@ function processEntryForEnrichment(params: Readonly<{
   };
   if (sourceWindow === undefined) return reject("source_read_unavailable", { verified_occurrence: verifiedOccSummary });
 
-  const readWindowSummary = {
-    content_start: sourceWindow.content_start,
-    content_end: sourceWindow.content_end,
-    bytes_read: sourceWindow.content_end - sourceWindow.content_start
-  };
-  const openAt = verifyOpenAtOffset({
+  let openAt = verifyOpenAtOffset({
     sourceWindow,
     occUnreadStart: unreadOccSpan.start,
     occUnreadEnd: unreadOccSpan.end,
@@ -271,6 +266,43 @@ function processEntryForEnrichment(params: Readonly<{
     overlapEnd,
     delivered
   });
+  // When the 64B-anchored inline read stops at a retained chunk boundary before `overlapStart`,
+  // retry directly at `overlapStart` under the remaining allowance so chunk splits never drop `open_at`.
+  if (
+    openAt === undefined &&
+    canTryFragment &&
+    sourceWindow.content_start < overlapStart &&
+    sourceWindow.content_end <= overlapStart
+  ) {
+    const directWindow = readMatchSourceWindow({
+      entry,
+      occUnreadStart: unreadOccSpan.start,
+      occUnreadEnd: unreadOccSpan.end,
+      overlapStart,
+      overlapEnd,
+      wantInlineFragment: canTryFragment,
+      startAtOverlap: true,
+      request,
+      tracker,
+      onWork: params.onWork
+    });
+    if (directWindow !== undefined) {
+      sourceWindow = directWindow;
+      openAt = verifyOpenAtOffset({
+        sourceWindow,
+        occUnreadStart: unreadOccSpan.start,
+        occUnreadEnd: unreadOccSpan.end,
+        overlapStart,
+        overlapEnd,
+        delivered
+      });
+    }
+  }
+  const readWindowSummary = {
+    content_start: sourceWindow.content_start,
+    content_end: sourceWindow.content_end,
+    bytes_read: sourceWindow.content_end - sourceWindow.content_start
+  };
   if (openAt === undefined) {
     return reject("open_at_unverified", { verified_occurrence: verifiedOccSummary, read_window: readWindowSummary });
   }
@@ -305,13 +337,17 @@ function processEntryForEnrichment(params: Readonly<{
     });
   }
 
-  const coveredOpenAt = accepted !== undefined && openAt >= accepted.start_byte && openAt < accepted.end_byte;
+  // Always retain the verified `open_at` through preparation so final fitting / refit can fall back
+  // to the address when dropping fragments; public projection suppresses `open_at` while covered.
   if (accepted !== undefined) {
     enrichmentByEntryKey[entryKey] = {
-      ...(coveredOpenAt ? {} : { open_at: openAt }),
+      open_at: openAt,
       extra_fragments: [accepted]
     };
     deliveredByRoot.set(rootKey, mergeIntervals([...delivered, { start: accepted.start_byte, end: accepted.end_byte }]));
+    if (accepted.content_complete === true) {
+      completeEndByRoot.set(rootKey, Math.max(completeEnd ?? 0, accepted.end_byte));
+    }
     acceptedFragmentsByRoot.set(rootKey, (acceptedFragmentsByRoot.get(rootKey) ?? 0) + 1);
   } else {
     enrichmentByEntryKey[entryKey] = { open_at: openAt };
@@ -325,7 +361,7 @@ function processEntryForEnrichment(params: Readonly<{
     base_span: { content_start: span.content_start, content_end: span.content_end },
     verified_occurrence: verifiedOccSummary,
     read_window: readWindowSummary,
-    ...(coveredOpenAt ? {} : { open_at: openAt }),
+    open_at: openAt,
     tried_caps: triedCaps,
     rejected_reasons: rejectedReasons,
     ...(accepted === undefined ? {} : {
@@ -333,7 +369,8 @@ function processEntryForEnrichment(params: Readonly<{
         start_byte: accepted.start_byte,
         end_byte: accepted.end_byte,
         bytes: accepted.end_byte - accepted.start_byte,
-        text_sha256: fieldContractSha256(accepted.text)
+        text_sha256: fieldContractSha256(accepted.text),
+        ...(accepted.content_complete === true ? { content_complete: true } : {})
       }
     })
   };
@@ -366,17 +403,17 @@ function fitInlineFragmentLadder(params: Readonly<{
       openAt,
       match,
       cap,
-      role
+      role,
+      windowComplete: sourceWindow.content_complete === true
     });
     if (fragment === undefined) {
       rejectedReasons.push(`cap_${cap}:no_new_matched_bytes`);
       continue;
     }
-    const coveredOpenAt = openAt >= fragment.start_byte && openAt < fragment.end_byte;
     const candidateMap: Record<string, PassageItemEnrichment> = {
       ...enrichmentByEntryKey,
       [entryKey]: {
-        ...(coveredOpenAt ? {} : { open_at: openAt }),
+        open_at: openAt,
         extra_fragments: [fragment]
       }
     };

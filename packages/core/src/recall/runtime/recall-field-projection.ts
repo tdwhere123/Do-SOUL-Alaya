@@ -239,8 +239,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
         current.input.payload_continuation === undefined &&
         current.input.encode_page === undefined &&
         fitted.index.completeness.logical_index !== "invalidated" &&
-        (fitted.index.page_purpose === undefined || fitted.index.page_purpose === "membership") &&
-        fitted.index.entries.length > 0;
+        (fitted.index.page_purpose === undefined || fitted.index.page_purpose === "membership");
       let enriched: ReturnType<typeof enrichSettledPassagePage> | undefined;
       if (isOrdinaryPassageMembershipPage) {
         try {

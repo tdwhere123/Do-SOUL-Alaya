@@ -13,7 +13,10 @@ export type StorageErrorCode =
   | "STORAGE_VERSION_AHEAD"
   // Surfaces a UNIQUE-constraint collision so callers can branch on a
   // structured code rather than string-matching sqlite driver messages.
-  | "DUPLICATE_KEY";
+  | "DUPLICATE_KEY"
+  // Refuses bounded reads whose SQLite preflight or streaming materialization
+  // exceeds an explicit caller byte allowance.
+  | "RESOURCE_LIMIT";
 
 export class StorageError extends AlayaError {
   declare public readonly code: StorageErrorCode;

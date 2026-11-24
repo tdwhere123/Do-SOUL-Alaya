@@ -60,6 +60,8 @@ function sourceRecordReadSql(representationColumn: boolean, hostStructureColumn:
   };
 }
 
+export const BOUNDED_SOURCE_RECORD_READ_WORK = 5;
+
 export type BoundedSourceRecordRead = Readonly<{
   readonly record: FieldSourceRecordRow | null;
   readonly bodyBytes: number;
@@ -360,7 +362,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     for (const row of raw) {
       const read = this.readBoundedBody(row, byteLimit, 0, { workLimit: (allowance?.workLimit ?? Infinity) - work,
         nativeByteLimit: (allowance?.nativeByteLimit ?? Infinity) - bytes });
-      rows.push(read); work += 5 + read.dependencyWork; bytes += read.nativeBytes + read.metadataBytes;
+      rows.push(read); work += BOUNDED_SOURCE_RECORD_READ_WORK + read.dependencyWork; bytes += read.nativeBytes + read.metadataBytes;
       if (read.resourceLimited) break;
     }
     const last = rows.at(-1)?.record;
@@ -432,7 +434,8 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
   /** Enforces existence, erase-barrier/quarantine, body retention, and currentness in one workspace-scoped query. */
   public readTargetAvailability(
     workspaceId: string,
-    recordId: string
+    recordId: string,
+    onRead?: (rowsRead: number, bytesRead: number) => void
   ): "ok" | "not_found" | "erased_or_quarantined" | "not_current" {
     const raw = cachedReadStatement(this.database, `
       SELECT
@@ -456,6 +459,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
       WHERE workspace_id = ? AND record_id = ?
       LIMIT 1
     `).get(workspaceId, recordId);
+    onRead?.(raw === undefined ? 0 : 1, raw === undefined ? 0 : Buffer.byteLength(JSON.stringify(raw)));
     if (raw === undefined) return "not_found";
     const row = readRecord(raw, "source target availability");
     if (readIntegerField(row, "erased") === 1

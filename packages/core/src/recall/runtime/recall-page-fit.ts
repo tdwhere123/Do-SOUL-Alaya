@@ -119,13 +119,16 @@ export function fitProjectedRecallPage(input: Readonly<{
   first_recorded_message_only?: boolean;
 }>): RecallPageFit {
   const budget = deliveryBudgetOf(input.request);
+  // Projection can prefetch metadata for roots outside this trial width. Only
+  // this page's entries may affect its fit or become settled replay evidence.
+  const sourceMetadata = pageMetadata(input.metadata, pageEntryKeys(input.index));
   let codecInvocations = 0;
   let encoding: RecallResultEncodingObservation | null = input.ordinary_fit?.observation.encoding ?? null;
   const initialWork = input.meter.spentWork, initialBytes = input.meter.spentBytes;
   const finish = (fit: Omit<RecallPageFit, "observation" | "metadata"> & {
     metadata?: Readonly<Record<string, RecallSourceMetadata>>
   }): RecallPageFit => {
-    const observed = { ...fit, metadata: fit.metadata ?? input.metadata, observation: {
+    const observed = { ...fit, metadata: fit.metadata ?? sourceMetadata, observation: {
       measurement: fit.interruption === undefined ? "complete" as const : "interrupted" as const,
       expected_result_count: input.index.entries.length,
       representation_page_budget: input.index.representation.page_budget,
@@ -163,7 +166,7 @@ export function fitProjectedRecallPage(input: Readonly<{
     let results: ReturnType<typeof encodeIndexResults> = [];
     if (input.ordinary_fit === undefined) {
       framing.begin();
-      results = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, input.metadata,
+      results = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, sourceMetadata,
         () => framing.entry(), observation => { encoding = observation; }, { dependency_byte_limit: 0, ...firstMsgOpt });
     }
     const index = input.ordinary_fit?.index ?? frameEncodedIndex(input.index, results);
@@ -174,7 +177,7 @@ export function fitProjectedRecallPage(input: Readonly<{
         : [[indexEntryCacheKey(entry), input.previews.get(indexEntryCacheKey(entry)) === ""
           && entry.target.kind === "source_evidence" && preview === "[empty source]" ? "" : preview] as const];
     }));
-    let metadata = input.ordinary_fit?.metadata ?? encodedDependencyMetadata(input.metadata, input.index, results);
+    let metadata = input.ordinary_fit?.metadata ?? encodedDependencyMetadata(sourceMetadata, input.index, results);
     const encode = (rows: typeof results, sourceMetadata: typeof metadata) => {
       framing.enterCodec(); codecInvocations++;
       return input.request.encode_page === undefined ? encodeRecallPageResponse({
@@ -189,12 +192,12 @@ export function fitProjectedRecallPage(input: Readonly<{
     let bytes = input.ordinary_fit?.bytes ?? framing.measure(encode(results, metadata));
     let resultCount = input.ordinary_fit?.result_count ?? results.length;
     const surplus = Math.max(0, budget.max_encoded_bytes - bytes);
-    if (surplus > 0 && Object.values(input.metadata).some(row => row.semantic_dependencies !== undefined)) {
+    if (surplus > 0 && Object.values(sourceMetadata).some(row => row.semantic_dependencies !== undefined)) {
       try {
-        const optional = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, input.metadata,
+        const optional = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, sourceMetadata,
           () => framing.entry(), undefined, { dependency_byte_limit: surplus, ...firstMsgOpt });
         if (optional.some(row => row.semantic_dependencies !== undefined)) {
-          const fittedMetadata = encodedDependencyMetadata(input.metadata, input.index, optional);
+          const fittedMetadata = encodedDependencyMetadata(sourceMetadata, input.index, optional);
           const optionalFraming = new RecallEnvelopeFraming(input.meter);
           optionalFraming.begin();
           const measured = optionalFraming.measure(encode(optional, fittedMetadata));
@@ -245,6 +248,17 @@ function encodedDependencyMetadata(metadata: Readonly<Record<string, RecallSourc
   return fitted;
 }
 
+function pageEntryKeys(index: InformationIndex): ReadonlySet<string> {
+  return new Set(index.entries.flatMap(entry => {
+    const objectId = indexMemoryObjectId(entry);
+    return objectId === undefined ? [indexEntryCacheKey(entry)] : [indexEntryCacheKey(entry), objectId];
+  }));
+}
+
+function pageMetadata(metadata: Readonly<Record<string, RecallSourceMetadata>>, keys: ReadonlySet<string>) {
+  return Object.fromEntries([...keys].flatMap(key => Object.hasOwn(metadata, key) ? [[key, metadata[key]!] as const] : []));
+}
+
 /** Snapshot only the current candidate's own inputs, without retaining producer references. */
 export function captureRecallPageAttempt(input: Readonly<{
   index: InformationIndex; previews: ReadonlyMap<string, string>; metadata: Readonly<Record<string, RecallSourceMetadata>>;
@@ -253,13 +267,9 @@ export function captureRecallPageAttempt(input: Readonly<{
   first_recorded_message_only?: boolean;
   passage_enrichment?: import("./passage-match-enrichment.js").PassageEnrichmentCapture;
 }>): RecallPageAttempt {
-  const keys = new Set(input.index.entries.flatMap(entry => {
-    const objectId = indexMemoryObjectId(entry);
-    return objectId === undefined ? [indexEntryCacheKey(entry)] : [indexEntryCacheKey(entry), objectId];
-  }));
+  const keys = pageEntryKeys(input.index);
   const previews = [...keys].flatMap(key => input.previews.has(key) ? [[key, input.previews.get(key)!] as const] : []);
-  const metadata = Object.fromEntries([...keys].flatMap(key => Object.hasOwn(input.metadata, key)
-    ? [[key, input.metadata[key]!] as const] : []));
+  const metadata = pageMetadata(input.metadata, keys);
   return structuredClone({ index: input.index, previews, metadata,
     request: { budget: input.request.budget, requested_budget: input.request.requested_budget,
       delivery_budget: input.request.delivery_budget, governance: input.request.governance },

@@ -8,7 +8,7 @@ import type {
   RelationReadResult,
   SqliteRelationRecallReader
 } from "../path/reads/relation-assertion/bounded-reader.js";
-import type { BoundedSourceRecordRead, SqliteFieldSourceRecordRepo } from "./source-repo.js";
+import { BOUNDED_SOURCE_RECORD_READ_WORK, type BoundedSourceRecordRead, type SqliteFieldSourceRecordRepo } from "./source-repo.js";
 import type { SourceRootRow, SqliteSourceRootRecallReader } from "./bounded-source-root-reader.js";
 
 const NO_TIMELESS_POLICIES = new Set<string>();
@@ -47,17 +47,33 @@ export type EligibleAdjacentTargetResult =
   | Readonly<{ readonly status: "budget_exhausted" }>
   | Readonly<{ readonly status: "ineligible" }>;
 
+type AdjacentReadReporter = (
+  read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>
+) => void;
+
+function readAdjacentSourceHead(records: SqliteFieldSourceRecordRepo, workspaceId: string, rootId: string,
+  onRead?: AdjacentReadReporter): BoundedSourceRecordRead | null {
+  const head = records.findByIdBounded(workspaceId, rootId, 1, 0);
+  onRead?.(head === null ? { nativeVisits: 1, bytesRead: 0, rowVisits: 0 } : {
+    nativeVisits: BOUNDED_SOURCE_RECORD_READ_WORK + head.dependencyWork,
+    bytesRead: head.nativeBytes + head.metadataBytes,
+    rowVisits: 1
+  });
+  return head;
+}
+
 /** Shared authority for resolving an anchor's governed scope class within a snapshot. */
 export function resolveAnchorScopeClass(
   records: SqliteFieldSourceRecordRepo,
   workspaceId: string,
   rootId: string,
-  anchorScopeClass?: string | null
+  anchorScopeClass?: string | null,
+  onRead?: AdjacentReadReporter
 ): Readonly<{ readonly ok: true; readonly scopeClass: string | null } | { readonly ok: false }> {
   if (anchorScopeClass !== undefined) {
     return { ok: true, scopeClass: anchorScopeClass };
   }
-  const anchorHead = records.findByIdBounded(workspaceId, rootId, 1, 0);
+  const anchorHead = readAdjacentSourceHead(records, workspaceId, rootId, onRead);
   if (anchorHead === null || anchorHead.resourceLimited || anchorHead.record === null) {
     return { ok: false };
   }
@@ -74,8 +90,9 @@ export function verifyEligibleAdjacentTarget(input: Readonly<{
   readonly anchorScopeClass: string | null;
   readonly authorizedScopes?: readonly string[] | null;
   readonly byteBudget: number;
+  readonly onRead?: AdjacentReadReporter;
 }>): EligibleAdjacentTargetResult {
-  const { observation, asOf, anchorScopeClass, authorizedScopes, byteBudget } = input;
+  const { observation, asOf, anchorScopeClass, authorizedScopes, byteBudget, onRead } = input;
   if (
     observation.resolvedAt !== null ||
     observation.resolutionKind !== null ||
@@ -91,7 +108,7 @@ export function verifyEligibleAdjacentTarget(input: Readonly<{
   }
   if (byteBudget < 1) return { status: "budget_exhausted" };
   const candidateId = observation.targetObjectId;
-  const head = input.records.findByIdBounded(input.workspaceId, candidateId, 1, 0);
+  const head = readAdjacentSourceHead(input.records, input.workspaceId, candidateId, onRead);
   const raw = head?.record ?? null;
   if (
     head === null ||
@@ -112,7 +129,7 @@ export function verifyEligibleAdjacentTarget(input: Readonly<{
     content_digest: raw.content_digest,
     evidence_object_id: raw.evidence_object_id
   });
-  const opened = input.openCurrent(input.workspaceId, target, byteBudget, 0);
+  const opened = input.openCurrent(input.workspaceId, target, byteBudget, 0, onRead);
   if (opened.status === "unavailable" && opened.reason === "resource_limited") {
     return { status: "budget_exhausted" };
   }

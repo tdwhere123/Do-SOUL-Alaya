@@ -34,6 +34,7 @@ export type PassageProjectionChoice = Readonly<{
   readonly include_directory: boolean;
   readonly include_continuity: boolean;
   readonly include_attribution: boolean;
+  readonly delivery_id?: string;
   readonly degradation_reason?: SoulMemorySearchDegradationReason | null;
 }>;
 
@@ -41,6 +42,7 @@ type PassageSettledSurface = Readonly<{
   readonly member_index?: readonly RecallMemberIndexLine[];
   readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
   readonly directory_attribution_by_label?: Readonly<Record<string, PassageDirectoryAttribution>>;
+  readonly delivery_id?: string;
   readonly degradation_reason?: SoulMemorySearchDegradationReason | null;
 }>;
 
@@ -73,6 +75,7 @@ export type PassagePageEnrichmentAttempt = Readonly<{
     readonly end_byte: number;
     readonly bytes: number;
     readonly text_sha256: string;
+    readonly content_complete?: boolean;
   }>;
 }>;
 
@@ -286,6 +289,7 @@ export function isPassageEnrichmentSubset(
   for (const [key, item] of entries) {
     const base = prepared[key];
     if (base === undefined) return false;
+    if (item.open_at === undefined && !item.extra_fragments?.length) return false;
     if (item.open_at !== undefined && item.open_at !== base.open_at) return false;
     if (item.extra_fragments !== undefined) {
       if (base.extra_fragments === undefined) return false;
@@ -338,6 +342,7 @@ function applySettledSurfaceProjection(
     ? baseWire
     : {
         ...baseWire,
+        ...(settledSurface.delivery_id === undefined ? {} : { delivery_id: settledSurface.delivery_id }),
         ...(settledSurface.degradation_reason === undefined ? {} : { degradation_reason: settledSurface.degradation_reason }),
         ...(settledSurface.member_index === undefined || settledSurface.member_index.length === 0
           ? {}
@@ -415,9 +420,10 @@ function stripSemanticDependencies(
   metadata: Readonly<Record<string, RecallSourceMetadata>>
 ): Readonly<Record<string, Omit<RecallSourceMetadata, "semantic_dependencies">>> {
   return Object.fromEntries(
-    Object.entries(metadata).map(([key, value]) => {
+    Object.entries(metadata).flatMap(([key, value]) => {
+      if (value.semantic_dependencies === undefined) return [[key, value] as const];
       const { semantic_dependencies: _deps, ...ordinary } = value;
-      return [key, ordinary];
+      return Object.keys(ordinary).length === 0 ? [] : [[key, ordinary] as const];
     })
   );
 }
@@ -472,7 +478,9 @@ function verifyExpectedSettledBase(
       return "passage_enrichment settled_base bytes differ from replayed fit";
     }
   } else {
+    const pageKeys = new Set([...Object.keys(expectedFit.metadata), ...expectedFit.index.entries.map(indexEntryCacheKey)]);
     if (
+      Object.keys(settled_base.metadata).some(key => !pageKeys.has(key)) ||
       stableCanonicalStringify(stripSemanticDependencies(settled_base.metadata)) !==
       stableCanonicalStringify(stripSemanticDependencies(expectedFit.metadata))
     ) {
@@ -555,7 +563,10 @@ function buildBoundSourceSliceReader(
     ) {
       return null;
     }
-    return page.row.content;
+    return {
+      content: page.row.content,
+      content_complete: page.row.content_complete === true
+    };
   };
 }
 

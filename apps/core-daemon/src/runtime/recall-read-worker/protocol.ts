@@ -83,10 +83,16 @@ export const BoundedActiveConstraintsResultSchema = z
   .strict()
   .readonly();
 
+const PassageEnrichmentFragmentSchema = PassageFragmentSchema.unwrap().extend({
+  content_complete: z.boolean().optional()
+})
+  .strict()
+  .readonly();
+
 export const PassageEnrichmentItemSchema = z
   .object({
     open_at: z.number().int().nonnegative().optional(),
-    extra_fragments: z.array(PassageFragmentSchema).readonly().optional()
+    extra_fragments: z.array(PassageEnrichmentFragmentSchema).readonly().optional()
   })
   .strict()
   .readonly();
@@ -96,6 +102,7 @@ export const PassageProjectionChoiceSchema = z
     include_directory: z.boolean(),
     include_continuity: z.boolean(),
     include_attribution: z.boolean(),
+    delivery_id: z.string().min(1).optional(),
     degradation_reason: SoulMemorySearchDegradationReasonSchema.nullable().optional()
   })
   .strict()
