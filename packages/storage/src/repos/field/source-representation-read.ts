@@ -1,5 +1,5 @@
-import { sourceProjectionDependenciesAvailable, type SourceProjectionDependencyState,
-  type SourceRecordIdentity } from "@do-soul/alaya-protocol";
+import { SourceScopeClassSchema, sourceProjectionDependenciesAvailable, type SourceProjectionDependencyState,
+  type SourceRecordIdentity, type SourceRepresentation } from "@do-soul/alaya-protocol";
 import type { StorageDatabase } from "../../sqlite/db.js";
 import { RETAINED_SOURCE_READ_RESERVATION } from "./retained-source-chunks.js";
 
@@ -14,11 +14,23 @@ export type SourceRecordReadAllowance = Readonly<{ workLimit?: number; nativeByt
 export const SOURCE_DEPENDENCY_METADATA_RESERVATION = 1024;
 const DEPENDENCY_ROW_FIXED_BYTES = 64;
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const SOURCE_REPRESENTATION_KINDS: Record<SourceRepresentation["kind"], true> = {
+  original_body: true,
+  retained_excerpt: true,
+  canonical_projection: true
+};
 
 function decodeStrictBlob(value: unknown): string | null {
   if (value === null) return null;
   if (value instanceof Uint8Array) return UTF8_STRICT.decode(value);
   throw new TypeError("unexpected non-text dependency metadata value");
+}
+
+function parseRepresentationKind(value: string): SourceRepresentation["kind"] {
+  if (!Object.prototype.hasOwnProperty.call(SOURCE_REPRESENTATION_KINDS, value)) {
+    throw new TypeError("invalid source representation kind");
+  }
+  return value as SourceRepresentation["kind"];
 }
 
 function boundedTextBlobExpr(expr: string, maxBytes: number): string {
@@ -48,8 +60,16 @@ allowance: SourceRecordReadAllowance = {}) {
       WHEN origin.source_representation_json IS NULL THEN NULL
       WHEN typeof(origin.source_representation_json) != 'text'
         OR octet_length(origin.source_representation_json) > ${SOURCE_RECORD_METADATA_BYTE_MAX}
-        OR json_valid(origin.source_representation_json) != 1 THEN 1
-      ELSE ${boundedTextBlobExpr(repKindExpr, 32)}
+        OR json_valid(origin.source_representation_json) != 1
+        OR json_type(origin.source_representation_json) != 'object'
+        OR typeof(${repKindExpr}) != 'text'
+        OR octet_length(${repKindExpr}) > 32
+        OR (${repKindExpr} IN ('original_body', 'retained_excerpt')
+          AND (SELECT COUNT(*) FROM json_each(origin.source_representation_json)) != 1)
+        OR (${repKindExpr} = 'canonical_projection'
+          AND (json_type(origin.source_representation_json, '$.source_record_ids') != 'array'
+            OR (SELECT COUNT(*) FROM json_each(origin.source_representation_json)) != 2)) THEN 1
+      ELSE CAST(${repKindExpr} AS BLOB)
     END AS representation_kind,
     CASE typeof(origin.source_body) WHEN 'text' THEN 1 WHEN 'null' THEN 0 ELSE -1 END AS body_available,
     (SELECT ${boundedTextBlobExpr("record_id", 71)} FROM source_records INDEXED BY idx_source_records_current
@@ -73,8 +93,10 @@ allowance: SourceRecordReadAllowance = {}) {
     try {
       const identity = decodeStrictBlob(row.identity)!;
       const workspaceId = decodeStrictBlob(row.workspace_id)!;
-      const scopeClass = decodeStrictBlob(row.scope_class) as SourceRecordIdentity["scope_class"];
-      const representationKind = decodeStrictBlob(row.representation_kind) as "original_body" | "retained_excerpt" | "canonical_projection" | null;
+      const rawScopeClass = decodeStrictBlob(row.scope_class);
+      const scopeClass = rawScopeClass === null ? null : SourceScopeClassSchema.parse(rawScopeClass);
+      const rawRepresentationKind = decodeStrictBlob(row.representation_kind);
+      const representationKind = rawRepresentationKind === null ? null : parseRepresentationKind(rawRepresentationKind);
       const currentIdentity = decodeStrictBlob(row.current_identity)!;
       return { identity, workspace_id: workspaceId, scope_class: scopeClass,
         current_identity: currentIdentity, body_available: row.body_available === 1,

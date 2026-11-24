@@ -10,7 +10,8 @@ import {
   readSourceProjectionDependencies
 } from "../../../repos/field/source-representation-read.js";
 import { SqliteFieldSourceRecordRepo } from "../../../repos/field/source-repo.js";
-import { guardSourceIndexTarget } from "../../../repos/source-index/native-source.js";
+import { enumerateSourceIndexTargets } from "../../../repos/source-index/capture-targets.js";
+import { guardSourceIndexTarget, sourceTargetFromRead } from "../../../repos/source-index/native-source.js";
 import { SqliteSourceIndexRepository } from "../../../repos/source-index/source-index-repo.js";
 import { readStatementIndexChunk, readStatementIndexTarget } from "../../../repos/source-index/statement-artifact.js";
 import { readStatementDependencies } from "../../../repos/source-index/statement-dependencies.js";
@@ -544,5 +545,46 @@ describe("guarded statement and host-inventory compiled reads", () => {
     expect(nullEmptyPage.rows[0]?.bodyBytes).toBe(0);
     expect(nullEmptyPage.unavailable).toBe(false);
     expect(emptyProj.record_id.length).toBeGreaterThan(0);
+
+    // Invalid origin representation kind ({"kind":"invalid"}) or invalid scope_class on a zero-byte
+    // projection must propagate unavailable: true to page aggregation and guardSourceIndexTarget ("partial").
+    const invalidKindEnv = setup();
+    const invalidKindOrigin = publishSource(invalidKindEnv, "Origin dependency body", "invalid-kind-origin");
+    const invalidKindProj = publishSource(invalidKindEnv, "", "invalid-kind-proj", {
+      recorded_at: "2026-08-17T00:00:01.000Z",
+      source_representation: { kind: "canonical_projection", source_record_ids: [invalidKindOrigin.record_id] }
+    });
+    const invalidKindTarget = sourceTargetFromRead(
+      invalidKindEnv.records.findCurrentBounded(WORKSPACE, invalidKindProj.source_id, 4)!
+    )!;
+    expect(guardSourceIndexTarget(invalidKindEnv.database, invalidKindEnv.records, invalidKindTarget, READ_BUDGET).status).toBe("ready");
+    invalidKindEnv.database.connection.prepare(
+      "UPDATE source_records SET source_representation_json = ? WHERE workspace_id = ? AND record_id = ?"
+    ).run('{"kind":"invalid"}', WORKSPACE, invalidKindOrigin.record_id);
+    expect(readSourceProjectionDependencies(invalidKindEnv.database, invalidKindProj, CURRENT_SOURCE_RECORD_ORDER)).toMatchObject({
+      available: false, unavailable: true
+    });
+    const invalidKindPage = invalidKindEnv.records.listPageBounded(
+      WORKSPACE, { afterRecordedAt: invalidKindOrigin.recorded_at, afterRecordId: invalidKindOrigin.record_id, limit: 10 }, 64
+    );
+    expect(invalidKindPage.rows[0]?.bodyBytes).toBe(0);
+    expect(invalidKindPage.rows[0]?.unavailable).toBe(true);
+    expect(invalidKindPage.unavailable).toBe(true);
+    expect(guardSourceIndexTarget(invalidKindEnv.database, invalidKindEnv.records, invalidKindTarget, READ_BUDGET).status).toBe("partial");
+    const enumResult = enumerateSourceIndexTargets(invalidKindEnv.database, invalidKindEnv.records, {
+      workspaceId: WORKSPACE, limit: 4, budget: { work: 2000, native_bytes: 1 << 20 },
+      after_source_id: invalidKindOrigin.source_id, after_capsule_cursor: null, records_complete: false
+    }, { work: 0, native_bytes: 0 }, () => 1);
+    expect(enumResult).toMatchObject({
+      added: 0, reason: "native_source_unknown", after_source_id: invalidKindOrigin.source_id, enumeration_complete: false
+    });
+    for (const corruptJson of ['{"kind":"original_body","extra":1}', "{}"]) {
+      invalidKindEnv.database.connection.prepare(
+        "UPDATE source_records SET source_representation_json = ? WHERE workspace_id = ? AND record_id = ?"
+      ).run(corruptJson, WORKSPACE, invalidKindOrigin.record_id);
+      expect(readSourceProjectionDependencies(invalidKindEnv.database, invalidKindProj, CURRENT_SOURCE_RECORD_ORDER)).toMatchObject({
+        available: false, unavailable: true
+      });
+    }
   });
 });
