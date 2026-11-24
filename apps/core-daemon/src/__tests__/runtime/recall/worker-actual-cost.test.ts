@@ -155,6 +155,27 @@ describe("native worker actual cost", () => {
     });
   });
 
+  it.each([undefined, -1])("keeps missing or invalid host inventory rows unknown (%s)", rowsRead => {
+    let failure: unknown;
+    try {
+      withWorkerActualCost({
+        sourceHostInventory: () => {
+          const page = { status: "unavailable" as const, nativeBytes: 7, work: 10, memory: 0, rowsRead: rowsRead ?? 0 };
+          if (rowsRead === undefined) Reflect.deleteProperty(page, "rowsRead");
+          return page;
+        }
+      }, readers => {
+        readers.sourceHostInventory!({ workspaceId: WS, rootId: "missing", sourceVersion: "1", contentDigest: "digest",
+          authorizedScopes: ["project"], workLimit: 100, nativeByteLimit: 100, memoryLimit: 100 });
+        return { execution_receipt: compileReceipt(defaultBudget()) };
+      });
+    } catch (error) { failure = error; }
+    expect(failure).toMatchObject({ code: "OBLIGATION_VIOLATION" });
+    expect(serializeWorkerError(failure)).toMatchObject({ core: { details: {
+      worker: { native_visits: 10, bytes_read: 7, row_visits: null }
+    } } });
+  });
+
   it("keeps a measured zero source receipt distinct from unknown work", () => {
     const executed = withWorkerActualCost({
       source: () => ({ row: null, rowsRead: 0, bytesRead: 0, unavailable: false })

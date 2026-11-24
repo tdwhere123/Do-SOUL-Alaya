@@ -6,7 +6,6 @@ import {
   restrictStatementAssociation,
   bindEvidenceDemands,
   authorizeSourceIndexScope,
-  readSourceDependencyDelivery,
   assertRecallConsumerCompatibility,
   authorizedScopesFromAdmission,
   captureIndexPassageEnrichment,
@@ -24,7 +23,6 @@ import {
   type ObserverReaders
 } from "@do-soul/alaya-core";
 import {
-  SqliteFieldSourceRecordRepo,
   SqliteSourceIndexRepository,
   SqliteIndexedRecallProjection,
   SqliteMemoryRecallReader,
@@ -42,6 +40,7 @@ import { resolveVisibleMemberContinuity } from "./member-index-continuity.js";
 import { sourceSemanticAcquisitionOutcome } from "./source-semantic-index-acquisition.js";
 import { taskInterpretationReader } from "./source-semantic-discovery.js";
 import type { SourceSemanticObserver } from "./source-semantic-observation.js";
+import { capturePassageFitRequest } from "./passage-fit-request.js";
 
 const readersByRuntime = new WeakMap<RecallReadWorkerRuntime, Readonly<{ version: number; readers: ObserverReaders }>>();
 
@@ -81,6 +80,7 @@ export function runConditionalFieldWorkerRecall(
   payload: ConditionalFieldRecallWorkerPayload,
   adapters: Readonly<{ readers?: ObserverReaders; encode_page?: ConditionalFieldRecallRequest["encode_page"];
     observe_page_fit?: ConditionalFieldRecallRequest["observe_page_fit"];
+    observe_page_attempt?: ConditionalFieldRecallRequest["observe_page_attempt"];
     observe_navigation?: ConditionalFieldRecallRequest["observe_navigation"];
     observe_source_association?: ConditionalFieldRecallRequest["observe_source_association"];
     structural_discovery?: "member_index";
@@ -118,8 +118,8 @@ export function runConditionalFieldWorkerRecall(
       query_text: payload.query_text,
       encode_page: adapters.encode_page,
       observe_page_fit: adapters.observe_page_fit,
-      observe_page_attempt: observer?.capturesPageAttempts === true
-        ? capture => observer.pageAttempt(capture) : undefined,
+      observe_page_attempt: adapters.observe_page_attempt ?? (observer?.capturesPageAttempts === true
+        ? capture => observer.pageAttempt(capture) : undefined),
       observe_navigation: adapters.observe_navigation ?? (observer === undefined ? undefined
         : capture => observer.event("field_access_order", "index", capture)),
       observe_source_association: adapters.observe_source_association ?? (observer === undefined ? undefined
@@ -231,7 +231,8 @@ export function runConditionalFieldWorkerRecall(
     entries: index.entries.map(entry => ({
       entry, metadata: source_metadata[indexEntryCacheKey(entry)] ?? null
     })),
-    ...(isPassage ? { preparation_id: preparationId } : {})
+    ...(isPassage ? { preparation_id: preparationId } : {}),
+    ...(isPassage && observer?.capturesPassageFitRequest === true ? { passage_fit_request: capturePassageFitRequest(payload) } : {})
   }));
   return {
     execution_receipt: executed.execution_receipt,
@@ -502,22 +503,6 @@ export function createConditionalFieldObserverReaders(database: StorageDatabase,
   `);
   return {
     permittedTimelessPolicyIds: () => permittedTimelessPolicyIds,
-    sourceDependencies: input => readSourceDependencyDelivery(new SqliteSourceIndexRepository(database, fieldContractSha256), input),
-    sourceHostInventory: input => {
-      if (input.authorizedScopes === undefined) {
-        return { status: "unavailable", nativeBytes: 0, work: 0, memory: 0 };
-      }
-      return new SqliteFieldSourceRecordRepo(database, fieldContractSha256).readHostInventory({
-        workspaceId: input.workspaceId,
-        recordId: input.rootId,
-        sourceVersion: input.sourceVersion,
-        contentDigest: input.contentDigest,
-        authorizedScopes: input.authorizedScopes,
-        workLimit: input.workLimit,
-        nativeByteLimit: input.nativeByteLimit,
-        memoryLimit: input.memoryLimit
-      });
-    },
     nominateSources: input => nominateNativeSources(database, input, queryVector, observer, acquisitionFunding, evidence, onMemberIndex),
     lexical: (input) => memory.lexical(
       input.workspaceId,

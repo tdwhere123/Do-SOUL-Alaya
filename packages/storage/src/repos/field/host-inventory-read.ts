@@ -20,16 +20,16 @@ export type HostInventoryReadInput = Readonly<{
 export type HostInventoryReadResult = Readonly<{
   status: "unknown" | "captured" | "unavailable" | "resource_limited" | "invalid";
   inventory?: HostOccurrenceInventory;
-  nativeBytes: number; work: number; memory: number;
+  nativeBytes: number; work: number; memory: number; rowsRead: number;
 }>;
 
 /** Complete opt-in inventory read. Never hydrates body or returns a successful prefix. */
 export function readHostInventory(database: StorageDatabase, input: HostInventoryReadInput,
   sha256: FieldContractSha256,
   columns: Readonly<{ hostStructure: boolean; representation: boolean }>): HostInventoryReadResult {
-  let nativeBytes = 0, work = 0, memory = 0;
+  let nativeBytes = 0, work = 0, memory = 0, rowsRead = 0;
   const result = (status: HostInventoryReadResult["status"], inventory?: HostOccurrenceInventory): HostInventoryReadResult =>
-    ({ status, ...(inventory === undefined ? {} : { inventory }), nativeBytes, work, memory });
+    ({ status, ...(inventory === undefined ? {} : { inventory }), nativeBytes, work, memory, rowsRead });
   if ([input.nativeByteLimit, input.workLimit, input.memoryLimit].some(value => !Number.isSafeInteger(value) || value < 0)) {
     throw new StorageError("VALIDATION_FAILED", "invalid host inventory allowance");
   }
@@ -52,6 +52,7 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
       Record<string, unknown> | undefined;
     work += 10;
     if (row === undefined) return result("unavailable");
+    rowsRead++;
     if (typeof row.metadata_bytes !== "number" || row.metadata_bytes > METADATA_MAX) return result("invalid");
     const headerBytes = row.metadata_bytes + (typeof row.current_id === "string" ? Buffer.byteLength(row.current_id) : 0) + 24;
     nativeBytes += headerBytes; memory += 3 * headerBytes; work += 2 * headerBytes;
@@ -65,6 +66,7 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
       if (memory + dependencyBytes > input.memoryLimit || work + dependencyBytes > input.workLimit) return result("resource_limited");
       const dependencies = readSourceProjectionDependencies(database, source, CURRENT_ORDER,
         { workLimit: input.workLimit - work - dependencyBytes, nativeByteLimit: input.nativeByteLimit - nativeBytes });
+      rowsRead += dependencies.rowsRead;
       nativeBytes += dependencies.metadataBytes; work += dependencies.work + dependencies.metadataBytes; memory += dependencies.metadataBytes;
       if (dependencies.resourceLimited) return result("resource_limited");
       if (!dependencies.available) return result("unavailable");
@@ -80,6 +82,7 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
         .get(size, input.workspaceId, input.recordId) as { bytes: number; inventory: string | null } | undefined;
       work += 2;
       if (payload === undefined) return result("unavailable");
+      rowsRead++;
       nativeBytes += 8; memory += 8;
       if (payload.bytes !== size || payload.inventory === null) return result("invalid");
       nativeBytes += size; memory += 3 * size; work += 2 * size;

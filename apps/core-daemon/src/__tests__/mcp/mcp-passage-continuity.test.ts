@@ -51,6 +51,7 @@ import { createMcpMemoryToolHandler } from "../../mcp-memory/tool/tool-handler.j
 import { runAlayaMcpStdioServer } from "../../mcp/server/mcp-server.js";
 import { resolveVisibleMemberContinuity } from "../../runtime/recall-read-worker/member-index-continuity.js";
 import { sourceRootReaders } from "../../runtime/recall-read-worker/source-root-readers.js";
+import { withWorkerActualCost } from "../../runtime/recall/worker-actual-cost.js";
 import { createDaemonFieldRepos } from "../../runtime/field/field-repos.js";
 import { createSqliteFieldFormationStores } from "../../runtime/field/sqlite-field-formation-stores.js";
 import { materializeWorkspaceSessionStructuralRelations } from "../../runtime/garden-wiring/session-structural-relations.js";
@@ -67,12 +68,7 @@ import {
 } from "../runtime/recall/source-semantic-index-acquisition.test-support.js";
 
 function passageReaders(database: StorageDatabase): ObserverReaders {
-  const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
-  return { ...sourceRootReaders(database),
-    sourceHostInventory: ({ rootId, ...input }) => input.authorizedScopes === undefined
-      ? { status: "unavailable", nativeBytes: 0, work: 0, memory: 0 }
-      : records.readHostInventory({ ...input, authorizedScopes: input.authorizedScopes, recordId: rootId })
-  };
+  return sourceRootReaders(database);
 }
 
 class PipeClientTransport {
@@ -314,6 +310,7 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         } = await import("../../../../../packages/core/src/recall/runtime/passage-match-replay.js");
         const allPage1Events = observedPage1.observations.flatMap((frame) => frame.events);
         const page1Meta = allPage1Events.find((e) => e.kind === "field_page_metadata")?.data as { preparation_id?: string } | undefined;
+        expect(page1Meta).not.toHaveProperty("passage_fit_request");
         const page1Attempt = allPage1Events.filter((e) => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
         const page1Settlement = allPage1Events.find((e) =>
           e.kind === "delivery_settlement" && (e.data as { preparation_id?: string })?.preparation_id === page1Meta?.preparation_id
@@ -338,7 +335,8 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         const verified = verifyPassageEnrichmentReplay(page1Reconciled, {
           ...page1Attempt.request, workspace_id: WS, authorized_scopes: ["project"], readers: passageReaders(database)
         }, page1Attempt.request_digest, { ...fit, first_recorded_message_only: page1Attempt.first_recorded_message_only,
-          remaining_work: meter.work, remaining_memory_bytes: meter.bytes, passage_fit_resources: page1Attempt.passage_fit_resources! });
+          metadata: page1Attempt.passage_enrichment!.settled_base.metadata,
+          bytes: page1Attempt.passage_enrichment!.settled_base.bytes, ...page1Attempt.passage_enrichment!.allowance });
         expect(verified).toEqual({ valid: true, passage: page1 });
 
         // Find the visible entries for r0, r1, r2, r31 across items + directory.
@@ -1233,7 +1231,7 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           remainingWork: meter.work, remainingMemoryBytes: meter.bytes, observeCapture: true }).capture!;
         const replay = (candidate: typeof capture) => verifyPassageEnrichmentReplay(candidate, request, requestDigest, {
           ...fitted, remaining_work: meter.work, remaining_memory_bytes: meter.bytes,
-          passage_fit_resources: { retention_bytes: 0, releasable_source_bytes: 0, dependency_work: 0, dependency_memory_bytes: 0 }
+          retention_bytes: 0, releasable_source_bytes: 0
         });
         expect(replay(capture).valid).toBe(true);
         return { capture, key, replay };
@@ -1242,6 +1240,28 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       // SQLite ends the first read after the last ASCII character in the first retained chunk.
       const asciiBody = "a".repeat(4095) + "X" + "b".repeat(904);
       const asciiRec = admitChunked("sqlite-chunk-ascii", asciiBody, 4095, 4800);
+      const inventoryInput = {
+        workspaceId: WS, rootId: asciiRec.recordId, sourceVersion: "1", contentDigest: asciiRec.digest,
+        authorizedScopes: ["project"] as const, workLimit: 100_000, nativeByteLimit: 65_536, memoryLimit: 65_536
+      };
+      for (const [status, rows, override] of [
+        ["captured", 2, {}],
+        ["unavailable", 1, { sourceVersion: "missing" }],
+        ["unavailable", 0, { rootId: "missing" }],
+        ["resource_limited", 0, { workLimit: 0 }]
+      ] as const) {
+        const counted = withWorkerActualCost(readers, instrumented => {
+          const page = instrumented.sourceHostInventory!({ ...inventoryInput, ...override });
+          expect(page).toMatchObject({ status, rowsRead: rows });
+          return { execution_receipt: {
+            schema_version: 1 as const, workspace_id: WS, requested_budget: request.budget,
+            compile_input: { source: "ordinary" as const, text: "chunk", snapshot_id: requestDigest,
+              budget: request.budget, interpretation_clock: CLOCK },
+            query_id: "chunk", interpretation_id: "chunk", snapshot_id: requestDigest, interpretation_clock: CLOCK
+          } };
+        });
+        expect(counted.execution_receipt.worker.row_visits).toBe(rows);
+      }
       const shortProbe = readers.sourceRoot!({
         purpose: "payload", workspaceId: WS, rootKind: "source_record", rootId: asciiRec.recordId,
         revision: "1", digest: asciiRec.digest, byteLimit: 65, offset: 4095, nativeByteLimit: 65_536, workLimit: 10_000

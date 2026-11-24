@@ -18,9 +18,10 @@ export const UTF8_FORWARD_SNAP_BYTES = 3;
 const MIN_PASSAGE_INVENTORY_WORK = 16;
 const MIN_PASSAGE_SOURCE_READ_WORK = 5;
 export const PASSAGE_SOURCE_READ_FRAMING_WORK = 2;
+export const MIN_PASSAGE_NATIVE_READ_WORK = 1;
 
 function passageNativeReadWork(nativeWork: number): number {
-  return Math.max(1, nativeWork);
+  return Math.max(MIN_PASSAGE_NATIVE_READ_WORK, nativeWork);
 }
 
 function debitPassageReadWork(tracker: BudgetTracker, nativeWork: number, framingWork = 0): number {
@@ -91,7 +92,7 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
   onWork?.({
     native_visits: work,
     native_bytes: read.nativeBytes,
-    native_rows: read.status === "captured" ? 1 : 0
+    native_rows: read.rowsRead
   });
   if (read.status !== "captured" || read.inventory === undefined) {
     cacheInventoryEntry(inventoryCache, rootKey, null, tracker);

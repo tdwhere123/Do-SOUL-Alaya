@@ -11,8 +11,9 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { constants, runInThisContext } from "node:vm";
 import BetterSqlite3 from "better-sqlite3";
-import { fieldContractSha256, type ObserverReaders } from "@do-soul/alaya-core";
+import { fieldContractSha256 } from "@do-soul/alaya-core";
 import { closeCachedDatabase, initDatabase, StorageDatabase } from "@do-soul/alaya-storage";
 import { warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
 import { hashContentDigest, indexEntryCacheKey } from "@do-soul/alaya-protocol";
@@ -23,6 +24,13 @@ import { observeOrdinaryEntry } from "../../../runs/recall-measurement/ordinary/
 import { sourceRootReaders } from "../../../../../core-daemon/src/runtime/recall-read-worker/source-root-readers.js";
 
 const roots: string[] = [];
+// Use Node's loader for the replay so it runs the same built package graph as the worker.
+function loadSimulatorDelivery() {
+  const importBuilt = runInThisContext("(specifier) => import(specifier)", {
+    importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+  });
+  return importBuilt(new URL("../../../../scripts/recall-simulator-delivery.mjs", import.meta.url).href);
+}
 afterAll(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
   try { isolation.assertSafe(true); }
@@ -95,7 +103,7 @@ it("captures and re-encodes the actual MCP/SQLite order, and refuses scoring on 
   expect(observed?.observations.flatMap(frame => frame.events).some(event => event.kind === "field_access_order")).toBe(true);
 
   const pool = await import(pathToFileURL(fileURLToPath(new URL("../../../../scripts/recall-harness-pool.mjs", import.meta.url))).href);
-  const delivery = await import(pathToFileURL(fileURLToPath(new URL("../../../../scripts/recall-simulator-delivery.mjs", import.meta.url))).href);
+  const delivery = await loadSimulatorDelivery();
   const policy = await import(pathToFileURL(fileURLToPath(new URL("../../../../scripts/recall-simulator-policies.mjs", import.meta.url))).href);
   const simulator = await import(pathToFileURL(fileURLToPath(new URL("../../../../scripts/recall-harness-simulator.mjs", import.meta.url))).href);
   const row = { question_id: "project", question_type: "fixture", arm: "capture", status: captured.status,
@@ -176,8 +184,14 @@ it("captures and re-encodes the actual MCP/SQLite order, and refuses scoring on 
   expect(passageReplay.passage_enrichment?.settled_surface?.delivery_id).toBe(passage.pages[0]?.passage_output?.delivery_id);
   expect(passageReplay.intervals.length).toBeGreaterThan(0);
   const passageCapturePath = join(fixture.root, "capture-passage.jsonl"), passageBaselinePath = join(fixture.root, "baseline-passage.jsonl");
-  const verifyPassage = (name: string) => simulator.runRecallSimulation({ capture: passageCapturePath,
-    baseline: passageBaselinePath, out: join(fixture.root, name), mode: "verify", expectedCount: 1 });
+  const verifyPassage = async (name: string) => {
+    const out = join(fixture.root, name);
+    await promisify(execFile)(process.execPath, [
+      fileURLToPath(new URL("../../../../scripts/recall-harness-simulator.mjs", import.meta.url)),
+      "--mode", "verify", "--expected-count", "1", "--capture", passageCapturePath, "--baseline", passageBaselinePath, "--out", out
+    ]);
+    return { parity: JSON.parse(readFileSync(join(out, "parity.json"), "utf8")).rows };
+  };
   const captureRow = { ...passageRow, capture_requested: true, pool_capture: passagePool,
     passage_outputs: passage.pages.map(page => page.passage_output) };
   writeFileSync(passageCapturePath, JSON.stringify(captureRow) + "\n");
@@ -207,6 +221,18 @@ it("captures and re-encodes the actual MCP/SQLite order, and refuses scoring on 
     throw error;
   });
   expect(verifiedPassage.parity).toEqual([{ question_id: "project", status: "matched" }]);
+  const pairedDebitChange = structuredClone(captureRow);
+  const pairedAttempt = pairedDebitChange.pool_capture.page_attempts[0]!.attempts.at(-1)!;
+  expect(pairedAttempt.passage_fit_resources.dependency_work).toBeGreaterThan(0);
+  pairedAttempt.passage_fit_resources.dependency_work += 1;
+  pairedAttempt.passage_enrichment.allowance.remaining_work -= 1;
+  expect(() => delivery.simulateRecallDelivery(pairedDebitChange, delivery.observedAccessOrder(passagePool)))
+    .toThrow("passage_enrichment resources differ from replayed fit ledger");
+  writeFileSync(passageCapturePath, JSON.stringify(pairedDebitChange) + "\n");
+  await expect(verifyPassage("verify-paired-debit")).rejects.toThrow("native parity failed: 0/1");
+  expect(JSON.parse(readFileSync(join(fixture.root, "verify-paired-debit", "parity.json"), "utf8")).rows)
+    .toEqual([{ question_id: "project", status: "failed", reason: "passage_enrichment resources differ from replayed fit ledger" }]);
+  writeFileSync(passageCapturePath, JSON.stringify(captureRow) + "\n");
   const plainOutput = passageBaseline.passage_outputs[0]!;
   const changedOutput = { ...plainOutput, total_count: plainOutput.total_count + 1 };
   for (const [name, change, reason] of [
@@ -436,7 +462,7 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(captured.source_intervals.length, JSON.stringify(captured.pages.map(page => page.occupied_slots))).toBeGreaterThan(10);
   expect(captured.pages.length).toBeGreaterThan(2);
   const pool = await import(pathToFileURL(fileURLToPath(new URL("../../../../scripts/recall-harness-pool.mjs", import.meta.url))).href);
-  const delivery = await import(pathToFileURL(fileURLToPath(new URL("../../../../scripts/recall-simulator-delivery.mjs", import.meta.url))).href);
+  const delivery = await loadSimulatorDelivery();
   const row = { snapshot: fixture.config.snapshot_path, snapshot_sha256: fixture.config.snapshot_sha256,
     workspace: fixture.config.workspace_id, stop_cause: captured.stop_cause };
   const poolCapture = await pool.captureRecallPool({ row, query: captured, observation: observations[0] });
@@ -450,8 +476,9 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(replay.intervals.length).toBeGreaterThan(10);
   expect(poolCapture).toEqual(original);
 
-  // Simulator replay validates non-empty `passage_enrichment` against replayed fit/budget, bound SQLite host inventory, and rejects tampering.
-  const { reconcileSettledPassageEnrichmentCapture } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
+  // Exercise non-empty enrichment against the bound SQLite inventory using a constructed settled fit.
+  const { reconcileSettledPassageEnrichmentCapture, verifyPassageEnrichmentReplay } =
+    await import("../../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
   const { enrichSettledPassagePage } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-enrichment.js");
   const { encodeSettledBaseWire } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-budget.js");
   const { fitProjectedRecallPage } = await import("../../../../../../packages/core/dist/recall/runtime/recall-page-fit.js");
@@ -467,7 +494,6 @@ it("replays multiple native membership windows and keeps the final page past ten
     projectPassageRecallResponse,
     renderPassageRecallText
   } = await import("@do-soul/alaya-protocol");
-  const { hashRegularFileNoFollow } = await import("../../../runs/snapshot/bound-file.js");
   const withEnrichmentCapture = structuredClone(poolCapture);
   const targetAttempt = withEnrichmentCapture.page_attempts[0]!.attempts.at(-1)!;
   const sourceIdx = targetAttempt.index.entries.findIndex((e: {
@@ -549,11 +575,6 @@ it("replays multiple native membership windows and keeps the final page past ten
   } finally {
     enrichedDb.close({ optimize: false });
   }
-  const enrichedRow = {
-    ...row,
-    snapshot: enrichedSnapshot,
-    snapshot_sha256: hashRegularFileNoFollow(enrichedSnapshot)
-  };
   const baseSpan = { ...origSpan, content_start: 0, content_end: baseEnd, content_complete: false };
   sourceEntry.target.span = baseSpan;
   withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.target.span = baseSpan;
@@ -580,13 +601,7 @@ it("replays multiple native membership windows and keeps the final page past ten
   };
   const db = new StorageDatabase(enrichedSnapshot, new BetterSqlite3(enrichedSnapshot, { readonly: true, fileMustExist: true }));
   try {
-    const repo = new SqliteFieldSourceRecordRepo(db, fieldContractSha256);
-    const readers: ObserverReaders = {
-      ...sourceRootReaders(db),
-      sourceHostInventory: ({ rootId, ...input }) => input.authorizedScopes === undefined
-        ? { status: "unavailable", nativeBytes: 0, work: 0, memory: 0 }
-        : repo.readHostInventory({ ...input, authorizedScopes: input.authorizedScopes, recordId: rootId })
-    };
+    const readers = sourceRootReaders(db);
     targetAttempt.passage_enrichment = enrichSettledPassagePage({
       fitted: refit, requestDigest: targetAttempt.request_digest,
       request: { ...targetAttempt.request, workspace_id: fixture.config.workspace_id, authorized_scopes: ["project"], readers },
@@ -598,9 +613,16 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(native.attempts[0]).toMatchObject({ open_at: fragStart,
     verified_occurrence: { occurrence_id: "occ-late-1" }, tried_caps: [768], accepted_fragment: expect.any(Object) });
   expect(Object.keys(native.by_entry_key)).toEqual([entryKey]);
-  const replayEnrichment = (capture: typeof withEnrichmentCapture) =>
-    delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: capture }, order);
-  expect(replayEnrichment(withEnrichmentCapture).passage_enrichment).toEqual(native);
+  const replayEnrichment = (capture: typeof withEnrichmentCapture) => {
+    const db = new StorageDatabase(enrichedSnapshot, new BetterSqlite3(enrichedSnapshot, { readonly: true, fileMustExist: true }));
+    try {
+      return verifyPassageEnrichmentReplay(capture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment, {
+        ...targetAttempt.request, workspace_id: fixture.config.workspace_id, authorized_scopes: ["project"], readers: sourceRootReaders(db)
+      }, targetAttempt.request_digest, { ...refit, first_recorded_message_only: targetAttempt.first_recorded_message_only,
+        remaining_work: meter.work, remaining_memory_bytes: meter.bytes, retention_bytes: 0, releasable_source_bytes: 0 });
+    } finally { db.close({ optimize: false }); }
+  };
+  expect(replayEnrichment(withEnrichmentCapture).valid).toBe(true);
 
   // Equal-length text substitution fails even if the fragment and final projection hashes are updated together.
   const { baseWire } = encodeSettledBaseWire(refit, targetAttempt.request.delivery_budget.max_total_tokens,
@@ -609,31 +631,31 @@ it("replays multiple native membership windows and keeps the final page past ten
   const changed = equalLenTamper.page_attempts[0]!.attempts.at(-1)!.passage_enrichment;
   const fragment = changed.by_entry_key[entryKey].extra_fragments[0];
   fragment.text = "X".repeat(changed.attempts[0].accepted_fragment.bytes);
-  expect(() => replayEnrichment(equalLenTamper)).toThrow("passage_enrichment replay differs");
+  expect(replayEnrichment(equalLenTamper).valid).toBe(false);
   changed.attempts[0].accepted_fragment.text_sha256 = fieldContractSha256(fragment.text);
   equalLenTamper.page_attempts[0]!.attempts.at(-1)!.passage_enrichment = reconcileSettledPassageEnrichmentCapture(
     changed, changed.by_entry_key, targetAttempt.request, targetAttempt.request_digest);
-  expect(() => replayEnrichment(equalLenTamper)).toThrow("passage_enrichment attempts differ from producer replay");
+  expect(replayEnrichment(equalLenTamper)).toEqual({ valid: false, reason: "passage_enrichment attempts differ from producer replay" });
 
   // Tamper 2: Enrichment entry without a corresponding attempt -> REJECTED by simulator!
   const missingAttemptCapture = structuredClone(withEnrichmentCapture);
   missingAttemptCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.attempts = [];
-  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: missingAttemptCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(replayEnrichment(missingAttemptCapture).valid).toBe(false);
 
   // Tamper 3: Inflated allowance vs request delivery_budget -> REJECTED by simulator!
   const inflatedBudgetCapture = structuredClone(withEnrichmentCapture);
   inflatedBudgetCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.allowance.max_encoded_bytes += 4096;
-  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: inflatedBudgetCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(replayEnrichment(inflatedBudgetCapture).valid).toBe(false);
 
   // Tamper 4: Settled base bytes tampered vs simulator's own replayed fit -> REJECTED by simulator!
   const tamperedBaseCapture = structuredClone(withEnrichmentCapture);
   tamperedBaseCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.settled_base.bytes += 1;
-  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: tamperedBaseCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(replayEnrichment(tamperedBaseCapture).valid).toBe(false);
 
   // Tamper 5: Attempt match tampered vs settled index entry's navigation.location -> REJECTED by simulator!
   const tamperedMatchCapture = structuredClone(withEnrichmentCapture);
   tamperedMatchCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.attempts[0]!.match = { start_byte: 0, end_byte: 1 };
-  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: tamperedMatchCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(replayEnrichment(tamperedMatchCapture).valid).toBe(false);
 
   // Tamper 6: Claiming later occ-late-2 without earlier attempt while occ-late-1 still intersects match -> REJECTED against bound SQLite inventory!
   const skipOccEnrich = { [entryKey]: { open_at: occ2Start } };
@@ -669,7 +691,7 @@ it("replays multiple native membership windows and keeps the final page past ten
     final_passage_text_sha256: fieldContractSha256(skipOccText),
     enrichment_retention_bytes: recallRetentionBytes(skipOccEnrich)
   };
-  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: skippedOccSimCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(replayEnrichment(skippedOccSimCapture).valid).toBe(false);
 
   // Harness presence-vs-omission settlement disagreement -> MUST report partial AND strip enrichment for the conflicted preparation!
   const conflictObs = structuredClone(observations[0]!);

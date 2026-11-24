@@ -1,21 +1,27 @@
 import { sourceRecallTarget } from "@do-soul/alaya-protocol";
-import { fieldContractSha256, toSourceRootObserverRow, type ObserverReaders } from "@do-soul/alaya-core";
+import { fieldContractSha256, readSourceDependencyDelivery, toSourceRootObserverRow, type ObserverReaders } from "@do-soul/alaya-core";
 import {
   SqliteEvidenceCapsuleRepo,
   SqliteFieldSourceRecordRepo,
+  SqliteSourceIndexRepository,
   SqliteSourceRootRecallReader,
   type StorageDatabase
 } from "@do-soul/alaya-storage";
 
 export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReaders, "sourceRootMetadataByteLimit"
-  | "sourceRootChunkByteLimit" | "sourceRoots" | "sourceRoot"> {
+  | "sourceRootChunkByteLimit" | "sourceRoots" | "sourceRoot" | "sourceHostInventory" | "sourceDependencies"> {
+  const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
   const sourceRoots = new SqliteSourceRootRecallReader(
-    new SqliteFieldSourceRecordRepo(database, fieldContractSha256),
+    records,
     new SqliteEvidenceCapsuleRepo(database)
   );
   return {
     sourceRootMetadataByteLimit: 8192,
     sourceRootChunkByteLimit: 4096,
+    sourceHostInventory: ({ rootId, authorizedScopes, ...input }) => authorizedScopes === undefined
+      ? { status: "unavailable", nativeBytes: 0, work: 0, memory: 0, rowsRead: 0 }
+      : records.readHostInventory({ ...input, recordId: rootId, authorizedScopes }),
+    sourceDependencies: input => readSourceDependencyDelivery(new SqliteSourceIndexRepository(database, fieldContractSha256), input),
     sourceRoots: (input) => {
       const page = sourceRoots.page({
         workspaceId: input.workspaceId,

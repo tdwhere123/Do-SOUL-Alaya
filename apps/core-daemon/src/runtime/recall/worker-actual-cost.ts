@@ -230,6 +230,7 @@ function instrumentObserverReaders(
         const read = readers.sourceHostInventory!(input);
         counters.native_visits = addKnownCounter(counters.native_visits, read.work);
         counters.bytes_read = addKnownCounter(counters.bytes_read, read.nativeBytes);
+        counters.row_visits = addKnownCounter(counters.row_visits, read.rowsRead);
         return read;
       }
     }),

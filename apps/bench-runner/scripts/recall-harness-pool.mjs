@@ -341,6 +341,9 @@ export async function captureRecallPool({ row, query, observation, generation, c
       for (let pageIdx = 0; pageIdx < observedPages.length; pageIdx += 1) {
         const livePassage = observedPages[pageIdx]?.passage_output;
         if (livePassage == null) continue;
+        if (pageMetadata[pageIdx]?.passage_fit_request === undefined) {
+          issues.push("passage_fit_request_missing");
+        }
         const lastAttempt = pageAttempts[pageIdx]?.attempts?.at(-1);
         const reconciled = lastAttempt?.passage_enrichment;
         if (reconciled === undefined) {

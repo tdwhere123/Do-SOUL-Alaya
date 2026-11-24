@@ -1,6 +1,5 @@
 import {
   SoulRecallPassageResponseSchema,
-  indexEntryCacheKey,
   projectPassageRecallResponse,
   renderPassageRecallText,
   stableCanonicalStringify,
@@ -14,7 +13,7 @@ import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { recallRetentionBytes } from "./recall-execution-retention.js";
 import type { encodeRecallPageResponse } from "./recall-page-encoding.js";
-import { deliveryBudgetOf, type PassageFitResources, type RecallPageFit } from "./recall-page-fit.js";
+import { deliveryBudgetOf, type RecallPageFit } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import { enrichSettledPassagePage, type PassageEnrichmentRequest } from "./passage-match-enrichment.js";
@@ -27,6 +26,7 @@ import {
 } from "./passage-match-budget.js";
 import {
   MAX_OCCURRENCE_READ_BYTES,
+  MIN_PASSAGE_NATIVE_READ_WORK,
   PASSAGE_SOURCE_READ_FRAMING_WORK,
   UTF8_FORWARD_SNAP_BYTES,
   matchWindowPlan,
@@ -225,22 +225,11 @@ export function reconcileSettledPassageEnrichmentCapture(
 export type ExpectedPassageReplayFit = RecallPageFit & Readonly<{
   readonly first_recorded_message_only?: boolean;
   readonly remaining_work: number;
-  /** Post-ordinary-fit ledger memory, excluding the outstanding retention hold. */
+  /** Memory after fitting optional dependencies, including the outstanding retention hold. */
   readonly remaining_memory_bytes: number;
-  readonly passage_fit_resources: PassageFitResources;
+  readonly retention_bytes: number;
+  readonly releasable_source_bytes: number;
 }>;
-
-function stripSemanticDependencies(
-  metadata: Readonly<Record<string, RecallSourceMetadata>>
-): Readonly<Record<string, Omit<RecallSourceMetadata, "semantic_dependencies">>> {
-  return Object.fromEntries(
-    Object.entries(metadata).flatMap(([key, value]) => {
-      if (value.semantic_dependencies === undefined) return [[key, value] as const];
-      const { semantic_dependencies: _deps, ...ordinary } = value;
-      return Object.keys(ordinary).length === 0 ? [] : [[key, ordinary] as const];
-    })
-  );
-}
 
 function isNonNegSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -250,7 +239,7 @@ function verifyExpectedSettledBase(
   capture: PassageEnrichmentCapture,
   expectedFit: ExpectedPassageReplayFit
 ): string | null {
-  const { settled_base, allowance, representation } = capture;
+  const { settled_base, representation } = capture;
   if (!expectedFit.fits || expectedFit.interruption !== undefined || settled_base.result_count !== expectedFit.result_count) {
     return "passage_enrichment settled_base result_count differs from replayed fit";
   }
@@ -266,23 +255,11 @@ function verifyExpectedSettledBase(
       return "passage_enrichment settled_base preview content differs from replayed fit";
     }
   }
-  const exactMeta = stableCanonicalStringify(settled_base.metadata) === stableCanonicalStringify(expectedFit.metadata);
-  if (exactMeta) {
-    if (settled_base.bytes !== expectedFit.bytes) {
-      return "passage_enrichment settled_base bytes differ from replayed fit";
-    }
-  } else {
-    const pageKeys = new Set([...Object.keys(expectedFit.metadata), ...expectedFit.index.entries.map(indexEntryCacheKey)]);
-    if (
-      Object.keys(settled_base.metadata).some(key => !pageKeys.has(key)) ||
-      stableCanonicalStringify(stripSemanticDependencies(settled_base.metadata)) !==
-      stableCanonicalStringify(stripSemanticDependencies(expectedFit.metadata))
-    ) {
-      return "passage_enrichment settled_base metadata differs from replayed fit";
-    }
-    if (settled_base.bytes < expectedFit.bytes || settled_base.bytes > allowance.max_encoded_bytes) {
-      return "passage_enrichment settled_base bytes inconsistent with replayed fit";
-    }
+  if (stableCanonicalStringify(settled_base.metadata) !== stableCanonicalStringify(expectedFit.metadata)) {
+    return "passage_enrichment settled_base metadata differs from replayed fit";
+  }
+  if (settled_base.bytes !== expectedFit.bytes) {
+    return "passage_enrichment settled_base bytes differ from replayed fit";
   }
   const expectedCodec = expectedFit.index.representation.disclosure_codec === "page_delta" ? "page_delta" : "default";
   if (
@@ -298,25 +275,22 @@ function verifyExpectedSettledBase(
 function verifyAllowance(capture: PassageEnrichmentCapture, request: PassageEnrichmentRequest,
   fit: ExpectedPassageReplayFit): string | null {
   const { allowance } = capture;
-  const resources = fit.passage_fit_resources;
-  const { retention_bytes, releasable_source_bytes, dependency_work, dependency_memory_bytes } = resources;
+  const { retention_bytes, releasable_source_bytes, remaining_work, remaining_memory_bytes } = fit;
   if (![allowance.max_total_tokens, allowance.max_encoded_bytes, allowance.remaining_work, allowance.remaining_memory_bytes,
     allowance.retention_bytes, allowance.releasable_source_bytes, retention_bytes, releasable_source_bytes,
-    dependency_work, dependency_memory_bytes, fit.remaining_work, fit.remaining_memory_bytes].every(isNonNegSafeInt)) {
+    remaining_work, remaining_memory_bytes].every(isNonNegSafeInt)) {
     return "passage_enrichment allowance contains invalid numeric values";
   }
   const budget = deliveryBudgetOf(request);
   if (allowance.max_total_tokens !== budget.max_total_tokens || allowance.max_encoded_bytes !== budget.max_encoded_bytes) {
     return "passage_enrichment allowance differs from request delivery_budget";
   }
-  const remainingMemory = fit.remaining_memory_bytes - dependency_memory_bytes + retention_bytes;
-  if (dependency_memory_bytes > fit.remaining_memory_bytes ||
-    allowance.remaining_work !== fit.remaining_work - dependency_work ||
-    allowance.remaining_memory_bytes !== remainingMemory ||
+  if (allowance.remaining_work !== remaining_work ||
+    allowance.remaining_memory_bytes !== remaining_memory_bytes ||
     allowance.retention_bytes !== retention_bytes || allowance.releasable_source_bytes !== releasable_source_bytes ||
     allowance.remaining_work > request.budget.work_units ||
-    !Number.isSafeInteger(remainingMemory + releasable_source_bytes) ||
-    remainingMemory + releasable_source_bytes > request.budget.memory_bytes) {
+    !Number.isSafeInteger(remaining_memory_bytes + releasable_source_bytes) ||
+    remaining_memory_bytes + releasable_source_bytes > request.budget.memory_bytes) {
     return "passage_enrichment allowance differs from replayed fit ledger";
   }
   return null;
@@ -366,29 +340,32 @@ function canReadClaimedWindow(attempt: PassagePageEnrichmentAttempt, bounds: Mat
 function minimumReplayWork(capture: PassageEnrichmentCapture): number {
   const { settled_base: base, attempts } = capture;
   const rows = base.index.entries.length;
-  let readWork = 0;
+  const initial = { baseWireBytes: base.bytes, basePassageJsonBytes: base.base_passage_json_bytes,
+    basePassageTextBytes: base.base_passage_text_bytes };
+  const inventoryRoots = new Set<string>();
+  let work = passageBaseFramingWork(rows, base.bytes);
   let fragmentBytes = 0;
   for (const attempt of attempts) {
-    if (attempt.read_window !== undefined) readWork += PASSAGE_SOURCE_READ_FRAMING_WORK + 1;
+    if (attempt.verified_occurrence !== undefined) inventoryRoots.add(attempt.root_id);
+    if (attempt.read_window !== undefined) work += PASSAGE_SOURCE_READ_FRAMING_WORK + MIN_PASSAGE_NATIVE_READ_WORK;
+    if (attempt.open_at !== undefined || attempt.rejected_reasons.some(reason =>
+      reason.startsWith("open_at:") && reason !== "open_at:framing_work_exhausted")) {
+      work += candidateFramingWork(initial, rows, 0);
+    }
+    // Caps without matched bytes and refused framing do not debit the codec.
+    for (const cap of attempt.tried_caps) {
+      const rejection = attempt.rejected_reasons.find(reason => reason.startsWith(`cap_${cap}:`));
+      if (rejection === `cap_${cap}:no_new_matched_bytes` || rejection === `cap_${cap}:framing_work_exhausted`) continue;
+      work += candidateFramingWork(initial, rows, rejection === undefined ? attempt.accepted_fragment?.bytes ?? 1 : 1);
+    }
     fragmentBytes += attempt.accepted_fragment?.bytes ?? 0;
   }
-  const firstOpen = attempts.find(attempt => attempt.open_at !== undefined);
-  const captureWork = passageCaptureFramingWork({
-    baseWireBytes: base.bytes,
-    basePassageJsonBytes: firstOpen === undefined ? base.base_passage_json_bytes : fragmentBytes,
-    basePassageTextBytes: firstOpen === undefined ? base.base_passage_text_bytes : 0,
+  return work + inventoryRoots.size * MIN_PASSAGE_NATIVE_READ_WORK + passageCaptureFramingWork({
+    ...initial,
+    basePassageJsonBytes: initial.basePassageJsonBytes + fragmentBytes,
+    basePassageTextBytes: initial.basePassageTextBytes + fragmentBytes,
     retainedEnrichmentBytes: fragmentBytes
   }, rows, attempts.length);
-  let work = passageBaseFramingWork(rows, base.bytes) + captureWork + readWork;
-  if (firstOpen !== undefined) {
-    const initial = { baseWireBytes: base.bytes, basePassageJsonBytes: base.base_passage_json_bytes,
-      basePassageTextBytes: base.base_passage_text_bytes };
-    work += 1 + candidateFramingWork(initial, rows, 0);
-    if (firstOpen.accepted_fragment !== undefined) {
-      work += candidateFramingWork(initial, rows, firstOpen.accepted_fragment.bytes);
-    }
-  }
-  return work;
 }
 
 function verifySettledProjection(capture: PassageEnrichmentCapture, base: NonNullable<ReturnType<typeof encodePassageBase>>) {
@@ -446,25 +423,25 @@ export function verifyPassageEnrichmentReplay(
     }
     const mismatch = verifyAllowance(capture, request, expectedFit) ?? verifyExpectedSettledBase(capture, expectedFit);
     if (mismatch !== null) return { valid: false, reason: mismatch };
-    if (!isNonNegSafeInt(capture.spent_work) || capture.spent_work > allowance.remaining_work ||
-      capture.spent_work < minimumReplayWork(capture)) {
-      return { valid: false, reason: "passage_enrichment allowance cannot fund base, attempt and capture framing work" };
-    }
     if (typeof request.readers.sourceHostInventory !== "function" || typeof request.readers.sourceRoot !== "function" ||
       request.authorized_scopes === undefined || typeof request.workspace_id !== "string" || request.workspace_id.length === 0) {
       return { valid: false, reason: "passage_enrichment requires bound inventory and source readers" };
     }
-    const fitted = { ...expectedFit, metadata: settled_base.metadata, bytes: settled_base.bytes };
+    const fitted = expectedFit;
     const firstRecordedMessageOnly = representation.first_recorded_message_only;
-    const base = encodePassageBase(fitted, request, requestDigest, firstRecordedMessageOnly, { remainingWork: allowance.remaining_work });
+    const base = encodePassageBase(fitted, request, requestDigest, firstRecordedMessageOnly, { remainingWork: fitted.remaining_work });
     if (base === undefined) return { valid: false, reason: "passage_enrichment base framing unavailable" };
     const passage = verifySettledProjection(capture, base);
     if (typeof passage === "string") return { valid: false, reason: passage };
+    if (!isNonNegSafeInt(capture.spent_work) || capture.spent_work > allowance.remaining_work ||
+      capture.spent_work < minimumReplayWork(capture)) {
+      return { valid: false, reason: "passage_enrichment allowance cannot fund base, attempt and capture framing work" };
+    }
     const claimed = new Map(attempts.map(attempt => [attempt.entry_key, attempt]));
     const expected = enrichSettledPassagePage({
       fitted, request, requestDigest, firstRecordedMessageOnly, observeCapture: true,
-      remainingWork: allowance.remaining_work, remainingMemoryBytes: allowance.remaining_memory_bytes,
-      retentionBytes: allowance.retention_bytes, releasableSourceBytes: allowance.releasable_source_bytes,
+      remainingWork: fitted.remaining_work, remainingMemoryBytes: fitted.remaining_memory_bytes,
+      retentionBytes: fitted.retention_bytes, releasableSourceBytes: fitted.releasable_source_bytes,
       admitSourceRead: (key, bounds) => {
         const attempt = claimed.get(key);
         return attempt === undefined || canReadClaimedWindow(attempt, bounds);

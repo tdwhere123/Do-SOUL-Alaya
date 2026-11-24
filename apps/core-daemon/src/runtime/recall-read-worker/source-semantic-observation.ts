@@ -99,6 +99,10 @@ export class SourceSemanticObserver {
     this.capturesPageAttempts = limits.capture_page_attempts === true;
   }
 
+  get capturesPassageFitRequest(): boolean {
+    return this.capturesPageAttempts && this.limits.capture_query_vector === true;
+  }
+
   private safely(work: () => void): void {
     const start = performance.now(), outer = this.captureDepth++ === 0;
     try { work(); }

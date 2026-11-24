@@ -259,6 +259,7 @@ export type ObserverReaders = Readonly<{
   }>) => Readonly<{
     readonly status: "unknown" | "captured" | "unavailable" | "resource_limited" | "invalid";
     readonly inventory?: import("@do-soul/alaya-protocol").HostOccurrenceInventory;
+    readonly rowsRead: number;
     readonly nativeBytes: number;
     readonly work: number;
     readonly memory: number;

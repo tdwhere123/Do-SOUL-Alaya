@@ -40,9 +40,9 @@ function replayFit(attempt: RecallPageAttempt): ExpectedPassageReplayFit {
     request_digest: attempt.request_digest, meter,
     first_recorded_message_only: attempt.first_recorded_message_only
   });
+  const produced = attempt.passage_enrichment!;
   return { ...fit, first_recorded_message_only: attempt.first_recorded_message_only,
-    remaining_work: meter.work, remaining_memory_bytes: meter.bytes,
-    passage_fit_resources: attempt.passage_fit_resources! };
+    metadata: produced.settled_base.metadata, bytes: produced.settled_base.bytes, ...produced.allowance };
 }
 
 function replayCapturedPassage(capture: PassageEnrichmentCapture,
@@ -134,10 +134,10 @@ function makeMultiDocB3Readers(docs: readonly MockDoc[]): ObserverReaders {
     sourceHostInventory: (input) => {
       const item = byRootId.get(input.rootId);
       if (item === undefined || input.authorizedScopes === undefined) {
-        return { status: "unavailable", nativeBytes: 64, work: 4, memory: 128 };
+        return { status: "unavailable", nativeBytes: 64, work: 4, memory: 128, rowsRead: 0 };
       }
       if (item.doc.inventoryStatus === "unavailable" || item.doc.inventoryStatus === "unknown") {
-        return { status: item.doc.inventoryStatus, nativeBytes: 64, work: 4, memory: 128 };
+        return { status: item.doc.inventoryStatus, nativeBytes: 64, work: 4, memory: 128, rowsRead: 1 };
       }
       return {
         status: "captured",
@@ -147,6 +147,7 @@ function makeMultiDocB3Readers(docs: readonly MockDoc[]): ObserverReaders {
           occurrences: item.occurrences
         },
         nativeBytes: 256,
+        rowsRead: 2,
         work: 12,
         memory: 512
       };
@@ -863,7 +864,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     };
     expect(replayCapturedPassage(forgedOpenAt, replayReq, pageAttempt).valid).toBe(false);
 
-    // (c) With optional semantic_dependencies differing from expectedFit.metadata, exact bytes pass while +1 byte drift fails!
+    // Even consistently re-encoded dependency metadata must match the replayed fit.
     const depMeta = {
       ...capture.settled_base.metadata,
       [entryKey]: {
@@ -914,8 +915,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       }
     };
     expect(
-      replayCapturedPassage(depCapture, replayReq, pageAttempt).valid
-    ).toBe(true);
+      replayCapturedPassage(depCapture, replayReq, pageAttempt)
+    ).toEqual({ valid: false, reason: "passage_enrichment settled_base metadata differs from replayed fit" });
     const driftedDepCapture = {
       ...depCapture,
       settled_base: { ...depCapture.settled_base, bytes: exactDepBytes + 1 }
@@ -1318,7 +1319,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const twoCapture = twoEnriched.capture!;
     const replayTwo = (record: typeof twoCapture) => verifyPassageEnrichmentReplay(record, req, pageAttempt.request_digest, {
       ...fitted, remaining_work: 5000, remaining_memory_bytes: 1_000_000,
-      passage_fit_resources: { retention_bytes: 0, releasable_source_bytes: 0, dependency_work: 0, dependency_memory_bytes: 0 }
+      retention_bytes: 0, releasable_source_bytes: 0
     });
     expect(twoCapture.attempts).toHaveLength(2);
     expect(twoCapture.attempts[0]!.verified_occurrence?.occurrence_id).toBe("occ-1");
@@ -1521,12 +1522,10 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       };
       const request = { ...fixture.req, readers };
       const fit = replayFit(fixture.pageAttempt);
-      const hold = fit.passage_fit_resources;
       const capture = enrichSettledPassagePage({
         fitted: fit, request, requestDigest: fixture.pageAttempt.request_digest, observeCapture: true,
-        remainingWork: fit.remaining_work - hold.dependency_work,
-        remainingMemoryBytes: fit.remaining_memory_bytes + hold.retention_bytes - hold.dependency_memory_bytes,
-        retentionBytes: hold.retention_bytes, releasableSourceBytes: hold.releasable_source_bytes
+        remainingWork: fit.remaining_work, remainingMemoryBytes: fit.remaining_memory_bytes,
+        retentionBytes: fit.retention_bytes, releasableSourceBytes: fit.releasable_source_bytes
       }).capture!;
       expect(capture.attempts[0]?.open_at).toBe(expectedOpenAt);
       expect(replayCapturedPassage(capture, request, fixture.pageAttempt).valid).toBe(true);
@@ -1701,7 +1700,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const fitted = replayFit(boundsFix.pageAttempt);
     const scenarioFit = (remaining_work: number, remaining_memory_bytes: number): ExpectedPassageReplayFit => ({
       ...fitted, remaining_work, remaining_memory_bytes,
-      passage_fit_resources: { retention_bytes: 0, releasable_source_bytes: 0, dependency_work: 0, dependency_memory_bytes: 0 }
+      retention_bytes: 0, releasable_source_bytes: 0
     });
     const openOnly = enrichSettledPassagePage({
       fitted,
@@ -1751,9 +1750,11 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const underfundedInventory = vi.fn(boundsFix.req.readers.sourceHostInventory!);
     const underfundedRequest = { ...oobSpyReq, readers: { ...oobSpyReq.readers, sourceHostInventory: underfundedInventory } };
     for (const remaining_work of [0, 25, 40, 55, 68]) {
-      const underfunded = { ...boundsFix.capture, allowance: { ...boundsFix.capture.allowance,
+      const underfunded = { ...boundsFix.capture, spent_work: remaining_work, allowance: { ...boundsFix.capture.allowance,
         remaining_work, remaining_memory_bytes: 1_000_000, retention_bytes: 0, releasable_source_bytes: 0 } };
-      expect(verifyScenario(underfunded, underfundedRequest, remaining_work, 1_000_000).valid).toBe(false);
+      const result = verifyScenario(underfunded, underfundedRequest, remaining_work, 1_000_000);
+      expect(result.valid).toBe(false);
+      if (remaining_work === 68) expect(result).toMatchObject({ reason: expect.stringContaining("cannot fund") });
       expect(oobHydrateCalls).toBe(0);
       expect(underfundedInventory).not.toHaveBeenCalled();
     }
