@@ -1,5 +1,6 @@
 import {
   SoulRecallPassageResponseSchema,
+  hostOccurrenceIsMessage,
   indexEntryCacheKey,
   projectPassageRecallResponse,
   renderPassageRecallText,
@@ -8,7 +9,8 @@ import {
   type PassageContinuity,
   type PassageDirectoryAttribution,
   type RecallMemberIndexLine,
-  type SoulMemorySearchDegradationReason
+  type SoulMemorySearchDegradationReason,
+  type SourceScopeClass
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
@@ -18,7 +20,10 @@ import { encodeIndexResults, encodeRecallPageResponse } from "./recall-page-enco
 import { deliveryBudgetOf, type RecallPageFit } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
-import { verifyEnrichmentEntriesAgainstAttempts } from "./passage-match-replay-attempts.js";
+import {
+  verifyEnrichmentEntriesAgainstAttempts,
+  type BoundOccurrenceReader
+} from "./passage-match-replay-attempts.js";
 
 type ProjectPassageRecallOptions = NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>;
 export type PassageItemEnrichment = NonNullable<ProjectPassageRecallOptions["enrichmentByEntryKey"]>[string];
@@ -112,7 +117,7 @@ export type BudgetTracker = {
   remainingWork: number;
   retainedEnrichmentBytes: number;
   readonly maxEncodedBytes: number;
-  readonly availableSourceMemory: number;
+  availableSourceMemory: number;
   readonly availableRetentionBytes: number;
 };
 
@@ -194,10 +199,12 @@ export function measureCandidateEnrichment(params: Readonly<{
 }
 
 export function commitTrackerFit(tracker: BudgetTracker, measure: Extract<CandidateMeasure, { readonly fits: true }>): void {
+  const retentionDelta = Math.max(0, measure.retentionBytes - tracker.retainedEnrichmentBytes);
   tracker.remainingRowBytes -= measure.rowCharge;
   tracker.remainingEnvelopeBytes -= measure.envelopeDelta;
   tracker.basePassageJsonBytes = measure.jsonBytes;
   tracker.basePassageTextBytes = measure.textBytes;
+  tracker.availableSourceMemory = Math.max(0, tracker.availableSourceMemory - retentionDelta);
   tracker.retainedEnrichmentBytes = measure.retentionBytes;
 }
 
@@ -397,7 +404,10 @@ export function reconcileSettledPassageEnrichmentCapture(
 export type ExpectedPassageReplayFit = Pick<
   RecallPageFit,
   "index" | "previews" | "metadata" | "bytes" | "result_count"
-> & Readonly<{ readonly first_recorded_message_only?: boolean }>;
+> & Readonly<{
+  readonly first_recorded_message_only?: boolean;
+  readonly readBoundOccurrences?: BoundOccurrenceReader;
+}>;
 
 function stripSemanticDependencies(
   metadata: Readonly<Record<string, RecallSourceMetadata>>
@@ -481,10 +491,40 @@ function verifyExpectedSettledBase(
   return null;
 }
 
+function buildBoundOccurrenceReader(
+  request: Partial<Pick<ConditionalFieldRecallRequest, "authorized_scopes" | "readers">>,
+  expectedFit?: ExpectedPassageReplayFit
+): BoundOccurrenceReader | undefined {
+  if (expectedFit?.readBoundOccurrences !== undefined) return expectedFit.readBoundOccurrences;
+  const reader = request.readers?.sourceHostInventory;
+  if (reader === undefined) return undefined;
+  return (target) => {
+    const read = reader({
+      workspaceId: target.workspace_id,
+      rootId: target.root_id,
+      sourceVersion: target.source_version,
+      contentDigest: target.content_digest,
+      authorizedScopes: (request.authorized_scopes ?? null) as readonly SourceScopeClass[] | null,
+      workLimit: 10_000_000,
+      nativeByteLimit: 16 * 1024 * 1024,
+      memoryLimit: 48 * 1024 * 1024
+    });
+    if (read.status !== "captured" || read.inventory === undefined) return null;
+    return read.inventory.occurrences
+      .filter(hostOccurrenceIsMessage)
+      .map((occ) => ({
+        occurrence_id: occ.occurrence_id,
+        start_byte: occ.utf8_span[0],
+        end_byte: occ.utf8_span[1],
+        role: occ.role
+      }));
+  };
+}
+
 /** Deterministic simulator validation of captured `passage_enrichment` against its settled base, request budget, and replayed fit. */
 export function verifyPassageEnrichmentReplay(
   capture: PassageEnrichmentCapture,
-  request: Pick<ConditionalFieldRecallRequest, "governance"> & Partial<Pick<ConditionalFieldRecallRequest, "budget" | "requested_budget" | "delivery_budget">>,
+  request: Pick<ConditionalFieldRecallRequest, "governance"> & Partial<Pick<ConditionalFieldRecallRequest, "budget" | "requested_budget" | "delivery_budget" | "authorized_scopes" | "readers">>,
   requestDigest: string,
   expectedFit?: ExpectedPassageReplayFit
 ): Readonly<{ readonly valid: true; readonly passage: ReturnType<typeof projectPassageRecallResponse> } | { readonly valid: false; readonly reason: string }> {
@@ -552,7 +592,14 @@ export function verifyPassageEnrichmentReplay(
         return { valid: false, reason: "passage_enrichment exceeds row budget" };
       }
     }
-    const entryError = verifyEnrichmentEntriesAgainstAttempts(settled_base.index, baseResults, by_entry_key, attempts);
+    const boundReader = buildBoundOccurrenceReader(request, expectedFit);
+    const entryError = verifyEnrichmentEntriesAgainstAttempts(
+      settled_base.index,
+      baseResults,
+      by_entry_key,
+      attempts,
+      boundReader
+    );
     if (entryError !== null) return { valid: false, reason: entryError };
     return { valid: true, passage: enrichedPassage };
   } catch (error) {

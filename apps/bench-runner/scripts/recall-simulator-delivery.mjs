@@ -1,11 +1,15 @@
 // Replay the actual pre-commit page attempts through the production fit owner.
+import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
-import { AlayaError, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
+import { AlayaError, SourceSemanticResourceLedger, hostOccurrenceIsMessage } from "@do-soul/alaya-protocol";
+import { fieldContractSha256 } from "@do-soul/alaya-core";
+import { StorageDatabase, SqliteFieldSourceRecordRepo } from "@do-soul/alaya-storage";
 import { verifyPassageEnrichmentReplay } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
 import { fitProjectedRecallPage } from "../../../packages/core/dist/recall/runtime/recall-page-fit.js";
 import { ordinaryEntryStopCause } from "../dist/runs/recall-measurement/ordinary/ordinary-entry-policy.js";
 import { withRecallSnapshot } from "./recall-bound-snapshot.mjs";
 
+const Database = createRequire(new URL("../package.json", import.meta.url))("better-sqlite3");
 const rootId = target => target?.kind === "source_evidence" ? target.root_id : null;
 
 /** This order is the observed field order, not a reconstruction from delivered answers. */
@@ -23,7 +27,7 @@ export function observedAccessOrder(capture) {
   return result;
 }
 
-function replayAttempt(attempt) {
+function replayAttempt(attempt, readBoundOccurrences) {
   if (attempt.codec !== "default" || !Array.isArray(attempt.previews) || !attempt.metadata || !attempt.index
     || !attempt.request || !attempt.outcome || !attempt.allowance) throw new AlayaError("UNAVAILABLE", "native page fit inputs unavailable");
   const { work_units, memory_bytes } = attempt.allowance;
@@ -50,7 +54,8 @@ function replayAttempt(attempt) {
       metadata: fit.metadata,
       bytes: fit.bytes,
       result_count: fit.result_count,
-      first_recorded_message_only: attempt.first_recorded_message_only === true
+      first_recorded_message_only: attempt.first_recorded_message_only === true,
+      readBoundOccurrences
     });
     if (!verified.valid) {
       throw new AlayaError("CONFLICT", `passage_enrichment replay differs: ${verified.reason}`);
@@ -68,40 +73,68 @@ export function simulateRecallDelivery(row, order, display = {}) {
   if (!isDeepStrictEqual(order, observedAccessOrder(capture)) || Object.keys(display).length > 0) {
     throw new AlayaError("UNAVAILABLE", "counterfactual projection attempts were not observed");
   }
-  return withRecallSnapshot(row, () => {
-    const intervals = [];
-    let occupied = 0, previous = null, stop = null, lastPassageEnrichment = undefined;
-    for (let pageIndex = 0; pageIndex < frames.length; pageIndex++) {
-      const frame = frames[pageIndex], page = pages[pageIndex], metadata = capture.page_metadata?.[pageIndex];
-      if (!Array.isArray(frame.attempts) || frame.attempts.length === 0 || frame.request_id !== metadata?.request_id
-        || !isDeepStrictEqual(page.request?.continuation ?? null, previous)) throw new AlayaError("UNAVAILABLE", "native page attempt sequence unavailable");
-      let fit, finalAttempt;
-      frame.attempts.forEach((attempt, attemptIndex) => {
-        fit = replayAttempt(attempt);
-        finalAttempt = attempt;
-        if (fit.fits !== (attemptIndex === frame.attempts.length - 1)) throw new AlayaError("CONFLICT", "native page fit commit sequence unavailable");
-      });
-      if (!fit || fit.result_count !== fit.index.entries.length
-        || !isDeepStrictEqual(fit.index.entries, metadata.entries.map(item => item.entry))
-        || fit.result_count !== page.occupied_slots) throw new AlayaError("CONFLICT", "native fitted membership is not bound to its page");
-      if (finalAttempt?.passage_enrichment !== undefined) lastPassageEnrichment = finalAttempt.passage_enrichment;
-      fit.index.entries.forEach((entry, offset) => {
-        if (rootId(entry.target) !== null) intervals.push({ slot_index: occupied + offset,
-          target: entry.target, span: entry.target.span ?? null });
-      });
-      occupied += fit.result_count;
-      previous = fit.index.continuation;
-      stop = ordinaryEntryStopCause(fit.index, occupied, pageIndex + 1);
-      if (pageIndex < frames.length - 1 && stop !== null) throw new AlayaError("CONFLICT", "native page sequence continued after its stop");
+  return withRecallSnapshot(row, (snapshotPath) => {
+    const db = new Database(snapshotPath, { readonly: true, fileMustExist: true });
+    try {
+      db.pragma("query_only = ON");
+      const sourceRepo = new SqliteFieldSourceRecordRepo(new StorageDatabase(snapshotPath, db), fieldContractSha256);
+      const readBoundOccurrences = (target) => {
+        const res = sourceRepo.readHostInventory({
+          workspaceId: target.workspace_id,
+          recordId: target.root_id,
+          sourceVersion: target.source_version,
+          contentDigest: target.content_digest,
+          authorizedScopes: null,
+          workLimit: 10_000_000,
+          nativeByteLimit: 16 * 1024 * 1024,
+          memoryLimit: 48 * 1024 * 1024
+        });
+        if (res.status !== "captured" || res.inventory === undefined) return null;
+        return res.inventory.occurrences
+          .filter(hostOccurrenceIsMessage)
+          .map((occ) => ({
+            occurrence_id: occ.occurrence_id,
+            start_byte: occ.utf8_span[0],
+            end_byte: occ.utf8_span[1],
+            role: occ.role
+          }));
+      };
+      const intervals = [];
+      let occupied = 0, previous = null, stop = null, lastPassageEnrichment = undefined;
+      for (let pageIndex = 0; pageIndex < frames.length; pageIndex++) {
+        const frame = frames[pageIndex], page = pages[pageIndex], metadata = capture.page_metadata?.[pageIndex];
+        if (!Array.isArray(frame.attempts) || frame.attempts.length === 0 || frame.request_id !== metadata?.request_id
+          || !isDeepStrictEqual(page.request?.continuation ?? null, previous)) throw new AlayaError("UNAVAILABLE", "native page attempt sequence unavailable");
+        let fit, finalAttempt;
+        frame.attempts.forEach((attempt, attemptIndex) => {
+          fit = replayAttempt(attempt, readBoundOccurrences);
+          finalAttempt = attempt;
+          if (fit.fits !== (attemptIndex === frame.attempts.length - 1)) throw new AlayaError("CONFLICT", "native page fit commit sequence unavailable");
+        });
+        if (!fit || fit.result_count !== fit.index.entries.length
+          || !isDeepStrictEqual(fit.index.entries, metadata.entries.map(item => item.entry))
+          || fit.result_count !== page.occupied_slots) throw new AlayaError("CONFLICT", "native fitted membership is not bound to its page");
+        if (finalAttempt?.passage_enrichment !== undefined) lastPassageEnrichment = finalAttempt.passage_enrichment;
+        fit.index.entries.forEach((entry, offset) => {
+          if (rootId(entry.target) !== null) intervals.push({ slot_index: occupied + offset,
+            target: entry.target, span: entry.target.span ?? null });
+        });
+        occupied += fit.result_count;
+        previous = fit.index.continuation;
+        stop = ordinaryEntryStopCause(fit.index, occupied, pageIndex + 1);
+        if (pageIndex < frames.length - 1 && stop !== null) throw new AlayaError("CONFLICT", "native page sequence continued after its stop");
+      }
+      if (!["observed_ten_slot_prefix", "occupancy_tail_exhausted"].includes(stop) || stop !== row.stop_cause) {
+        throw new AlayaError("CONFLICT", "native page sequence has no matching completed stop");
+      }
+      return {
+        pages: frames.length,
+        metadata_scope: "captured_native",
+        intervals,
+        ...(lastPassageEnrichment === undefined ? {} : { passage_enrichment: lastPassageEnrichment })
+      };
+    } finally {
+      db.close();
     }
-    if (!["observed_ten_slot_prefix", "occupancy_tail_exhausted"].includes(stop) || stop !== row.stop_cause) {
-      throw new AlayaError("CONFLICT", "native page sequence has no matching completed stop");
-    }
-    return {
-      pages: frames.length,
-      metadata_scope: "captured_native",
-      intervals,
-      ...(lastPassageEnrichment === undefined ? {} : { passage_enrichment: lastPassageEnrichment })
-    };
   });
 }

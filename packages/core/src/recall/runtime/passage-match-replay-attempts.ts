@@ -23,17 +23,29 @@ function isNonNegSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+type BoundOccurrenceTarget = Readonly<{
+  readonly workspace_id: string;
+  readonly root_id: string;
+  readonly source_version: string;
+  readonly content_digest: string;
+}>;
+
+export type BoundOccurrenceReader = (
+  target: BoundOccurrenceTarget
+) => readonly VerifiedMessageOccurrence[] | null;
+
 type IndexEntrySlot = Readonly<{
   readonly entry: InformationIndex["entries"][number];
   readonly idx: number;
 }>;
 
-/** Pass 1: validate and collect all verified occurrences established per source root across page attempts. */
+/** Pass 1: validate claimed occurrences and bind every claimed root against its full source-revision host inventory. */
 function collectKnownOccurrencesByRoot(
   attempts: readonly PassagePageEnrichmentAttempt[],
-  entryByKey: ReadonlyMap<string, IndexEntrySlot>
+  entryByKey: ReadonlyMap<string, IndexEntrySlot>,
+  readBoundOccurrences?: BoundOccurrenceReader
 ): Readonly<{ readonly ok: true; readonly byRoot: Map<string, readonly VerifiedMessageOccurrence[]> } | { readonly ok: false; readonly reason: string }> {
-  const byRootId = new Map<string, Map<string, VerifiedMessageOccurrence>>();
+  const byRoot = new Map<string, readonly VerifiedMessageOccurrence[]>();
   for (const attempt of attempts) {
     const found = entryByKey.get(attempt.entry_key);
     if (found === undefined || found.entry.target.kind !== "source_evidence") continue;
@@ -48,41 +60,40 @@ function collectKnownOccurrencesByRoot(
     ) {
       return { ok: false, reason: "passage_enrichment attempt verified_occurrence is malformed" };
     }
+    if (readBoundOccurrences === undefined) {
+      return { ok: false, reason: "passage_enrichment replay requires bound host inventory reader for verified_occurrence" };
+    }
     const rootKey = sourceEvidenceRootKey(found.entry.target);
-    let rootMap = byRootId.get(rootKey);
-    if (rootMap === undefined) {
-      rootMap = new Map();
-      byRootId.set(rootKey, rootMap);
-    }
-    const existing = rootMap.get(occ.occurrence_id);
-    if (existing !== undefined) {
-      if (
-        existing.start_byte !== occ.start_byte ||
-        existing.end_byte !== occ.end_byte ||
-        existing.role !== occ.recorded_role
-      ) {
-        return { ok: false, reason: "passage_enrichment inconsistent verified_occurrence for root" };
-      }
-    } else {
-      rootMap.set(occ.occurrence_id, {
-        occurrence_id: occ.occurrence_id,
-        start_byte: occ.start_byte,
-        end_byte: occ.end_byte,
-        role: occ.recorded_role
+    let fullInventory = byRoot.get(rootKey);
+    if (fullInventory === undefined) {
+      const bound = readBoundOccurrences({
+        workspace_id: found.entry.target.workspace_id,
+        root_id: found.entry.target.root_id,
+        source_version: found.entry.target.source_version,
+        content_digest: found.entry.target.content_digest
       });
-    }
-  }
-  const sortedByRoot = new Map<string, readonly VerifiedMessageOccurrence[]>();
-  for (const [rootKey, rootMap] of byRootId) {
-    const sorted = [...rootMap.values()].sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
-    for (let i = 1; i < sorted.length; i += 1) {
-      if (sorted[i]!.start_byte < sorted[i - 1]!.end_byte) {
-        return { ok: false, reason: "passage_enrichment overlapping verified_occurrences for root" };
+      if (bound === null) {
+        return { ok: false, reason: "passage_enrichment bound host inventory unavailable for verified_occurrence" };
       }
+      for (let i = 1; i < bound.length; i += 1) {
+        if (bound[i]!.start_byte < bound[i - 1]!.end_byte) {
+          return { ok: false, reason: "passage_enrichment overlapping bound host occurrences for root" };
+        }
+      }
+      fullInventory = bound;
+      byRoot.set(rootKey, fullInventory);
     }
-    sortedByRoot.set(rootKey, sorted);
+    const matched = fullInventory.find((item) => item.occurrence_id === occ.occurrence_id);
+    if (
+      matched === undefined ||
+      matched.start_byte !== occ.start_byte ||
+      matched.end_byte !== occ.end_byte ||
+      matched.role !== occ.recorded_role
+    ) {
+      return { ok: false, reason: "passage_enrichment attempt verified_occurrence differs from bound host inventory" };
+    }
   }
-  return { ok: true, byRoot: sortedByRoot };
+  return { ok: true, byRoot };
 }
 
 function validateReadWindow(
@@ -172,6 +183,7 @@ function verifySingleEnrichmentAttempt(
       rw === undefined ||
       attempt.open_at < overlapStart ||
       attempt.open_at >= overlapEnd ||
+      attempt.open_at - overlapStart > 3 ||
       attempt.open_at < unreadOccSpan.start ||
       attempt.open_at >= unreadOccSpan.end ||
       attempt.open_at < rw.content_start ||
@@ -213,12 +225,13 @@ export function verifyEnrichmentEntriesAgainstAttempts(
   settledIndex: InformationIndex,
   baseResults: ReturnType<typeof encodeIndexResults>,
   byEntryKey: Readonly<Record<string, PassageItemEnrichment>>,
-  attempts: readonly PassagePageEnrichmentAttempt[]
+  attempts: readonly PassagePageEnrichmentAttempt[],
+  readBoundOccurrences?: BoundOccurrenceReader
 ): string | null {
   const entryByKey = new Map<string, IndexEntrySlot>(
     settledIndex.entries.map((entry, idx) => [indexEntryCacheKey(entry), { entry, idx }] as const)
   );
-  const collected = collectKnownOccurrencesByRoot(attempts, entryByKey);
+  const collected = collectKnownOccurrencesByRoot(attempts, entryByKey, readBoundOccurrences);
   if (!collected.ok) return collected.reason;
   const { deliveredByRoot, completeEndByRoot } = collectDeliveredIntervalsByRoot(settledIndex.entries, baseResults);
   const attemptByKey = new Map<string, PassagePageEnrichmentAttempt>();

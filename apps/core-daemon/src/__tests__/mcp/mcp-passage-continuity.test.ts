@@ -961,6 +961,35 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           passage_enrichment: { [entryKey]: { open_at: 20 } }
         })
       ).toThrow(/not a subset of prepared enrichment/u);
+
+      // Projection-only acknowledgment omitting passage_enrichment MUST be rejected at both schema and worker boundaries!
+      const { parseWorkerOperationPayload } = await import(
+        "../../runtime/recall-read-worker/operation-schemas.js"
+      );
+      expect(() =>
+        parseWorkerOperationPayload("conditionalField.acknowledge", {
+          preparation_id: prepId,
+          issued_entry_ids: [entryKey],
+          previews: { [entryKey]: "0123456789" },
+          passage_projection: {
+            include_directory: true,
+            include_continuity: false,
+            include_attribution: false
+          }
+        })
+      ).toThrow(/explicit passage_enrichment/u);
+      expect(() =>
+        acknowledgeWorkerDeliveryWithSettlement(runtime, {
+          preparation_id: prepId,
+          issued_entry_ids: [entryKey],
+          previews: { [entryKey]: "0123456789" },
+          passage_projection: {
+            include_directory: true,
+            include_continuity: false,
+            include_attribution: false
+          }
+        })
+      ).toThrow(/requires explicit passage_enrichment/u);
     } finally {
       database.close();
     }

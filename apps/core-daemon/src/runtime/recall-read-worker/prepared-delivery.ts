@@ -7,7 +7,7 @@ import {
   type PassageDirectoryAttribution,
   type RecallMemberIndexLine
 } from "@do-soul/alaya-protocol";
-import { CoreError, recallExecutionRetention, recallRetentionBytes,
+import { CoreError, captureIndexPassageEnrichment, recallExecutionRetention, recallRetentionBytes,
   type ConditionalFieldRecallPortResult, type runConditionalFieldRecallWithReceipt } from "@do-soul/alaya-core";
 import type { WorkerOperationPayload } from "./operation-schemas.js";
 import { attachMeasuredWorkerCost, measuredWorkerCostOfReceipt } from "../recall/worker-actual-cost.js";
@@ -127,7 +127,7 @@ function buildWorkerSettledPassage(
     ...(proj?.degradation_reason !== undefined ? { degradation_reason: proj.degradation_reason } : {})
   };
   return {
-    passage_enrichment: acknowledgePayload.passage_enrichment ?? null,
+    passage_enrichment: captureIndexPassageEnrichment(prepared.index) ?? null,
     ...(Object.keys(settledSurface).length > 0 ? { settled_surface: settledSurface } : {})
   };
 }
@@ -137,6 +137,9 @@ function settlePrepared(id: string, prepared: Prepared,
     readonly receipt: Execution["execution_receipt"];
     readonly passage_settlement?: WorkerSettledPassage;
   }> {
+  if (acknowledgePayload.passage_projection !== undefined && acknowledgePayload.passage_enrichment === undefined) {
+    throw new CoreError("CONFLICT", "Recall acknowledgment passage_projection requires explicit passage_enrichment");
+  }
   // A retried or first acknowledgement must describe the same prepared membership;
   // a re-issued envelope may never substitute entries after the fact.
   const issuedIds = acknowledgePayload.issued_entry_ids;

@@ -24,7 +24,10 @@ const AcknowledgeSchema = z.object({
   passage_projection: PassageProjectionChoiceSchema.optional(),
   settlement: z.instanceof(SharedArrayBuffer)
     .refine(buffer => buffer.byteLength === Int32Array.BYTES_PER_ELEMENT).optional()
-}).strict();
+}).strict().refine(
+  (value) => value.passage_projection === undefined || value.passage_enrichment !== undefined,
+  { message: "passage_projection requires explicit passage_enrichment map or null", path: ["passage_enrichment"] }
+);
 const DiscardSchema = z.object({
   preparation_id: z.string()
 }).strict();

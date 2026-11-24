@@ -6,6 +6,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { SourceRootObserverRow } from "../conditional-field/observers/observe.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
+import { recallRetentionBytes } from "./recall-execution-retention.js";
 import type { BudgetTracker, PassageItemEnrichmentFragment } from "./passage-match-replay.js";
 
 export const PASSAGE_FRAGMENT_CAP_LADDER = [768, 384, 192, 96] as const;
@@ -51,12 +52,12 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
     reader === undefined ||
     request.authorized_scopes === undefined
   ) {
-    inventoryCache.set(rootKey, null);
+    cacheInventoryEntry(inventoryCache, rootKey, null, tracker);
     return null;
   }
   const metadataReserve = request.readers.sourceRootMetadataByteLimit ?? 4096;
   if (tracker.remainingWork < 16 || tracker.availableSourceMemory < metadataReserve) {
-    inventoryCache.set(rootKey, null);
+    cacheInventoryEntry(inventoryCache, rootKey, null, tracker);
     return null;
   }
   const read = reader({
@@ -77,7 +78,7 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
     native_rows: read.status === "captured" ? 1 : 0
   });
   if (read.status !== "captured" || read.inventory === undefined) {
-    inventoryCache.set(rootKey, null);
+    cacheInventoryEntry(inventoryCache, rootKey, null, tracker);
     return null;
   }
   const messages = read.inventory.occurrences
@@ -88,8 +89,21 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
       end_byte: occ.utf8_span[1],
       role: occ.role
     }));
-  inventoryCache.set(rootKey, messages);
+  cacheInventoryEntry(inventoryCache, rootKey, messages, tracker);
   return messages;
+}
+
+function cacheInventoryEntry(
+  inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>,
+  rootKey: string,
+  value: readonly VerifiedMessageOccurrence[] | null,
+  tracker: BudgetTracker
+): void {
+  const charge = recallRetentionBytes(value === null ? rootKey : { rootKey, value });
+  if (charge <= tracker.availableSourceMemory) {
+    inventoryCache.set(rootKey, value);
+    tracker.availableSourceMemory -= charge;
+  }
 }
 
 /** Select the earliest recorded-message occurrence intersecting the unread match interval. */

@@ -361,13 +361,23 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(replay.intervals.length).toBeGreaterThan(10);
   expect(poolCapture).toEqual(original);
 
-  // Simulator replay validates non-empty `passage_enrichment` against replayed fit/budget and rejects content/attempt/budget tampering.
+  // Simulator replay validates non-empty `passage_enrichment` against replayed fit/budget, bound SQLite host inventory, and rejects tampering.
   const { verifyPassageEnrichmentReplay } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
   const { fitProjectedRecallPage } = await import("../../../../../../packages/core/dist/recall/runtime/recall-page-fit.js");
   const { preparedDeliveryId } = await import("../../../../../../packages/core/dist/recall/runtime/index-continuation.js");
   const { recallRetentionBytes } = await import("../../../../../../packages/core/dist/recall/runtime/recall-execution-retention.js");
   const { fieldContractSha256 } = await import("@do-soul/alaya-core");
-  const { SourceSemanticResourceLedger, indexEntryCacheKey, projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
+  const { SqliteFieldSourceRecordRepo } = await import("@do-soul/alaya-storage");
+  const {
+    SourceSemanticResourceLedger,
+    bindHostOccurrenceInventory,
+    canonicalJson,
+    describeHostStructure,
+    indexEntryCacheKey,
+    projectPassageRecallResponse,
+    renderPassageRecallText
+  } = await import("@do-soul/alaya-protocol");
+  const { hashRegularFileNoFollow } = await import("../../../runs/snapshot/bound-file.js");
   const withEnrichmentCapture = structuredClone(poolCapture);
   const targetAttempt = withEnrichmentCapture.page_attempts[0]!.attempts.at(-1)!;
   const sourceIdx = targetAttempt.index.entries.findIndex((e: {
@@ -375,24 +385,108 @@ it("replays multiple native membership windows and keeps the final page past ten
   }) => e.target.kind === "source_evidence" && e.target.span !== undefined);
   expect(sourceIdx).toBeGreaterThanOrEqual(0);
   const sourceEntry = targetAttempt.index.entries[sourceIdx]!;
-  const baseSpan = sourceEntry.target.span!;
-  if (baseSpan.content_complete) {
-    sourceEntry.target.span = { ...baseSpan, content_complete: false };
-    withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.target.span = {
-      ...baseSpan,
-      content_complete: false
-    };
+  const origSpan = sourceEntry.target.span!;
+  const enrichedSnapshot = join(fixture.root, "enriched-host-inventory.sqlite");
+  copyFileSync(fixture.config.snapshot_path, enrichedSnapshot);
+  const baseEnd = 100;
+  const fragStart = 116;
+  const fragEnd = 124;
+  const occ1End = 260;
+  const occ2Start = 280;
+  let bodyBytes = 0;
+  let basePreviewText = "";
+  let fragText = "";
+  const enrichedDb = initDatabase({ filename: enrichedSnapshot });
+  try {
+    const repo = new SqliteFieldSourceRecordRepo(enrichedDb, fieldContractSha256);
+    const rec = repo.findById(fixture.config.workspace_id, sourceEntry.target.root_id)!;
+    const bodyBuf = Buffer.from(rec.source_body!, "utf8");
+    bodyBytes = bodyBuf.length;
+    basePreviewText = bodyBuf.subarray(0, baseEnd).toString("utf8");
+    fragText = bodyBuf.subarray(fragStart, fragEnd).toString("utf8");
+    const inventory = bindHostOccurrenceInventory(
+      {
+        contract: "host-occurrence-v1",
+        issuer: { namespace: "bench", workspace_id: fixture.config.workspace_id, producer: "test", basis: "pinned_dataset" },
+        occurrences: [
+          {
+            occurrence_id: "occ-0",
+            utf8_span: [0, baseEnd],
+            role: "user",
+            channel: null,
+            author_ref: null,
+            container_ref: null,
+            upstream_message_ref: null,
+            upstream_position: 0,
+            completeness: "complete",
+            fidelity: "original_bytes"
+          },
+          {
+            occurrence_id: "occ-late-1",
+            utf8_span: [fragStart, occ1End],
+            role: "assistant",
+            channel: null,
+            author_ref: null,
+            container_ref: null,
+            upstream_message_ref: null,
+            upstream_position: 1,
+            completeness: "complete",
+            fidelity: "original_bytes"
+          },
+          {
+            occurrence_id: "occ-late-2",
+            utf8_span: [occ2Start, bodyBytes],
+            role: "assistant",
+            channel: null,
+            author_ref: null,
+            container_ref: null,
+            upstream_message_ref: null,
+            upstream_position: 2,
+            completeness: "complete",
+            fidelity: "original_bytes"
+          }
+        ]
+      },
+      rec.source_body!
+    );
+    const descriptor = describeHostStructure(rec, inventory, fieldContractSha256);
+    enrichedDb.connection
+      .prepare("DELETE FROM source_host_inventories WHERE workspace_id = ? AND record_id = ?")
+      .run(fixture.config.workspace_id, sourceEntry.target.root_id);
+    enrichedDb.connection
+      .prepare("UPDATE source_records SET host_structure_json = ? WHERE workspace_id = ? AND record_id = ?")
+      .run(canonicalJson(descriptor), fixture.config.workspace_id, sourceEntry.target.root_id);
+    repo.putHostInventory(fixture.config.workspace_id, sourceEntry.target.root_id, canonicalJson(inventory));
+    enrichedDb.connection.pragma("wal_checkpoint(TRUNCATE)");
+    enrichedDb.connection.pragma("journal_mode = DELETE");
+  } finally {
+    enrichedDb.close({ optimize: false });
   }
-  const fragStart = baseSpan.content_end + 16;
-  const fragText = "Pottery!";
+  const enrichedRow = {
+    ...row,
+    snapshot: enrichedSnapshot,
+    snapshot_sha256: hashRegularFileNoFollow(enrichedSnapshot)
+  };
+  const boundOccurrences = [
+    { occurrence_id: "occ-0", start_byte: 0, end_byte: baseEnd, role: "user" },
+    { occurrence_id: "occ-late-1", start_byte: fragStart, end_byte: occ1End, role: "assistant" },
+    { occurrence_id: "occ-late-2", start_byte: occ2Start, end_byte: bodyBytes, role: "assistant" }
+  ] as const;
+  const readBoundOccurrences = () => boundOccurrences;
+  const baseSpan = { ...origSpan, content_start: 0, content_end: baseEnd, content_complete: false };
+  sourceEntry.target.span = baseSpan;
+  withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.target.span = baseSpan;
   const fragBytes = Buffer.byteLength(fragText, "utf8");
-  const fragEnd = fragStart + fragBytes;
-  const entryMatch = { start_byte: fragStart, end_byte: fragEnd + 64 };
+  const entryMatch = { start_byte: fragStart, end_byte: bodyBytes };
   sourceEntry.navigation = { ...sourceEntry.navigation, location: entryMatch };
   withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.navigation = {
     ...withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.navigation,
     location: entryMatch
   };
+  const entryKey = indexEntryCacheKey(sourceEntry);
+  targetAttempt.previews = targetAttempt.previews.map(([k, v]: [string, string]) =>
+    k === entryKey ? [k, basePreviewText] : [k, v]
+  );
   const refit = fitProjectedRecallPage({
     index: targetAttempt.index,
     previews: new Map(targetAttempt.previews),
@@ -436,7 +530,6 @@ it("replays multiple native membership windows and keeps the final page past ten
   const basePassage = projectPassageRecallResponse(baseWire);
   const baseJsonBytes = Buffer.byteLength(JSON.stringify(basePassage), "utf8");
   const baseTextBytes = Buffer.byteLength(renderPassageRecallText(basePassage), "utf8");
-  const entryKey = indexEntryCacheKey(sourceEntry);
   const byEntryKey = {
     [entryKey]: {
       extra_fragments: [
@@ -488,13 +581,13 @@ it("replays multiple native membership windows and keeps the final page past ten
         verified_occurrence: {
           occurrence_id: "occ-late-1",
           start_byte: fragStart,
-          end_byte: fragEnd + 64,
+          end_byte: occ1End,
           recorded_role: "assistant"
         },
         read_window: {
           content_start: fragStart,
-          content_end: fragEnd + 64,
-          bytes_read: fragBytes + 64
+          content_end: occ1End,
+          bytes_read: occ1End - fragStart
         },
         ...(simUseFragment ? {} : { open_at: fragStart }),
         tried_caps: [768, 384, 192, 96],
@@ -524,8 +617,18 @@ it("replays multiple native membership windows and keeps the final page past ten
     }
   };
   expect(Object.keys(targetAttempt.passage_enrichment.by_entry_key)).toEqual([entryKey]);
-  expect(verifyPassageEnrichmentReplay(targetAttempt.passage_enrichment, firstAttempt.request, firstAttempt.request_digest).valid).toBe(true);
-  const replayWithEnrichment = delivery.simulateRecallDelivery({ ...row, pool_capture: withEnrichmentCapture }, order);
+  expect(
+    verifyPassageEnrichmentReplay(targetAttempt.passage_enrichment, firstAttempt.request, firstAttempt.request_digest, {
+      index: firstAttempt.index,
+      previews: new Map<string, string>(firstAttempt.previews),
+      metadata: firstAttempt.metadata,
+      bytes: firstAttempt.outcome.bytes,
+      result_count: firstAttempt.outcome.result_count,
+      first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
+      readBoundOccurrences
+    }).valid
+  ).toBe(true);
+  const replayWithEnrichment = delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: withEnrichmentCapture }, order);
   expect(replayWithEnrichment.passage_enrichment).toEqual(targetAttempt.passage_enrichment);
 
   // Tamper 1: Equal-length fragment text substitution (identical UTF-8 byte lengths, different content) -> REJECTED!
@@ -597,36 +700,81 @@ it("replays multiple native membership windows and keeps the final page past ten
       enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
     }
   };
-  expect(verifyPassageEnrichmentReplay(fragCapture, fragRequest, firstAttempt.request_digest).valid).toBe(true);
+  const fragExpectedFit = {
+    index: firstAttempt.index,
+    previews: new Map<string, string>(firstAttempt.previews),
+    metadata: firstAttempt.metadata,
+    bytes: Buffer.byteLength(JSON.stringify(fragBaseWire), "utf8"),
+    result_count: firstAttempt.outcome.result_count,
+    first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
+    readBoundOccurrences
+  };
+  expect(verifyPassageEnrichmentReplay(fragCapture, fragRequest, firstAttempt.request_digest, fragExpectedFit).valid).toBe(true);
   const equalLenTamper = structuredClone(fragCapture);
   equalLenTamper.by_entry_key[entryKey].extra_fragments[0].text = "Ceramics";
   expect(Buffer.byteLength(equalLenTamper.by_entry_key[entryKey].extra_fragments[0].text, "utf8")).toBe(fragBytes);
-  expect(verifyPassageEnrichmentReplay(equalLenTamper, fragRequest, firstAttempt.request_digest).valid).toBe(false);
+  expect(verifyPassageEnrichmentReplay(equalLenTamper, fragRequest, firstAttempt.request_digest, fragExpectedFit).valid).toBe(false);
   if (simUseFragment) {
     const equalLenSimCapture = structuredClone(withEnrichmentCapture);
     equalLenSimCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.by_entry_key[entryKey].extra_fragments[0].text = "Ceramics";
-    expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: equalLenSimCapture }, order)).toThrow("passage_enrichment replay differs");
+    expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: equalLenSimCapture }, order)).toThrow("passage_enrichment replay differs");
   }
 
   // Tamper 2: Enrichment entry without a corresponding attempt -> REJECTED by simulator!
   const missingAttemptCapture = structuredClone(withEnrichmentCapture);
   missingAttemptCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.attempts = [];
-  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: missingAttemptCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: missingAttemptCapture }, order)).toThrow("passage_enrichment replay differs");
 
   // Tamper 3: Inflated allowance vs request delivery_budget -> REJECTED by simulator!
   const inflatedBudgetCapture = structuredClone(withEnrichmentCapture);
   inflatedBudgetCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.allowance.max_encoded_bytes += 4096;
-  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: inflatedBudgetCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: inflatedBudgetCapture }, order)).toThrow("passage_enrichment replay differs");
 
   // Tamper 4: Settled base bytes tampered vs simulator's own replayed fit -> REJECTED by simulator!
   const tamperedBaseCapture = structuredClone(withEnrichmentCapture);
   tamperedBaseCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.settled_base.bytes += 1;
-  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: tamperedBaseCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: tamperedBaseCapture }, order)).toThrow("passage_enrichment replay differs");
 
   // Tamper 5: Attempt match tampered vs settled index entry's navigation.location -> REJECTED by simulator!
   const tamperedMatchCapture = structuredClone(withEnrichmentCapture);
   tamperedMatchCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.attempts[0]!.match = { start_byte: 0, end_byte: 1 };
-  expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: tamperedMatchCapture }, order)).toThrow("passage_enrichment replay differs");
+  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: tamperedMatchCapture }, order)).toThrow("passage_enrichment replay differs");
+
+  // Tamper 6: Claiming later occ-late-2 without earlier attempt while occ-late-1 still intersects match -> REJECTED against bound SQLite inventory!
+  const skipOccEnrich = { [entryKey]: { open_at: occ2Start } };
+  const skipOccPassage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: skipOccEnrich });
+  const skipOccJson = JSON.stringify(skipOccPassage);
+  const skipOccText = renderPassageRecallText(skipOccPassage);
+  const skippedOccSimCapture = structuredClone(withEnrichmentCapture);
+  const skippedTarget = skippedOccSimCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment;
+  const { accepted_fragment: _dropSimFrag, ...simAttemptBase } = skippedTarget.attempts[0]!;
+  skippedTarget.by_entry_key = skipOccEnrich;
+  skippedTarget.attempts = [
+    {
+      ...simAttemptBase,
+      verified_occurrence: {
+        occurrence_id: "occ-late-2",
+        start_byte: occ2Start,
+        end_byte: bodyBytes,
+        recorded_role: "assistant"
+      },
+      read_window: {
+        content_start: occ2Start,
+        content_end: bodyBytes,
+        bytes_read: bodyBytes - occ2Start
+      },
+      open_at: occ2Start
+    }
+  ];
+  skippedTarget.representation = {
+    ...skippedTarget.representation,
+    final_passage_json_bytes: Buffer.byteLength(skipOccJson, "utf8"),
+    final_passage_text_bytes: Buffer.byteLength(skipOccText, "utf8"),
+    final_passage_sha256: fieldContractSha256(skipOccJson),
+    final_passage_text_sha256: fieldContractSha256(skipOccText),
+    enrichment_retention_bytes: recallRetentionBytes(skipOccEnrich)
+  };
+  expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: skippedOccSimCapture }, order)).toThrow("passage_enrichment replay differs");
 
   // Harness presence-vs-omission settlement disagreement -> MUST report partial with conflicting_delivery_settlement!
   const conflictObs = {
@@ -648,4 +796,21 @@ it("replays multiple native membership windows and keeps the final page past ten
   const conflictPoolCapture = await pool.captureRecallPool({ row, query: captured, observation: conflictObs });
   expect(conflictPoolCapture.status).toBe("partial");
   expect(conflictPoolCapture.issues).toContain("conflicting_delivery_settlement");
+
+  // Harness missing passage_settlement for prepared passage_enrichment -> MUST report partial and strip unsettled enrichment!
+  const missingSettlementObs = structuredClone(observations[0]!);
+  let attachedUnsettled = false;
+  for (const frame of missingSettlementObs.observations) {
+    const pageAttemptsInFrame = frame.events.filter((e: { kind: string }) => e.kind === "field_page_attempt");
+    const lastAttemptEv = pageAttemptsInFrame.at(-1) as { data?: Record<string, unknown> } | undefined;
+    if (lastAttemptEv?.data !== undefined && !attachedUnsettled) {
+      lastAttemptEv.data.passage_enrichment = structuredClone(targetAttempt.passage_enrichment);
+      attachedUnsettled = true;
+    }
+  }
+  expect(attachedUnsettled).toBe(true);
+  const unsettledCapture = await pool.captureRecallPool({ row, query: captured, observation: missingSettlementObs });
+  expect(unsettledCapture.status).toBe("partial");
+  expect(unsettledCapture.issues).toContain("passage_delivery_settlement_missing");
+  expect(unsettledCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment).toBeUndefined();
 }, 120000);

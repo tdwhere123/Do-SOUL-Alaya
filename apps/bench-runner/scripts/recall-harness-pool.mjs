@@ -291,15 +291,32 @@ export async function captureRecallPool({ row, query, observation, generation, c
     const pageAttempts = pageMetadata.map(page => {
       const attempts = attemptEvents.filter(event => event.request_id === page.request_id).map(event => event.data);
       const settled = typeof page.preparation_id === "string" ? settledPassageByPrep.get(page.preparation_id) : undefined;
-      if (settled?.present === true && attempts.length > 0) {
-        const last = attempts.at(-1);
-        if (last?.passage_enrichment !== undefined) {
-          attempts[attempts.length - 1] = {
-            ...last,
+      for (let idx = 0; idx < attempts.length; idx += 1) {
+        const candidate = attempts[idx];
+        if (candidate?.passage_enrichment === undefined) continue;
+        if (idx !== attempts.length - 1) {
+          issues.push("unexpected_unfitted_passage_enrichment");
+          const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
+          attempts[idx] = withoutEnrichment;
+          continue;
+        }
+        if (settled?.present !== true) {
+          issues.push("passage_delivery_settlement_missing");
+          const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
+          attempts[idx] = withoutEnrichment;
+          continue;
+        }
+        try {
+          attempts[idx] = {
+            ...candidate,
             passage_enrichment: reconcileSettledPassageEnrichmentCapture(
-              last.passage_enrichment, settled.value, last.request, last.request_digest
+              candidate.passage_enrichment, settled.value, candidate.request, candidate.request_digest
             )
           };
+        } catch {
+          issues.push("conflicting_delivery_settlement");
+          const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
+          attempts[idx] = withoutEnrichment;
         }
       }
       return { request_id: page.request_id, attempts };
