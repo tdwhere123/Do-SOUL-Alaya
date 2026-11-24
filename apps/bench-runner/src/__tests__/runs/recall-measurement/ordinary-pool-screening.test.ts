@@ -146,25 +146,27 @@ it("captures and re-encodes the actual MCP/SQLite order, and refuses scoring on 
   const passageObservations: OrdinaryEntryObservation[] = [];
   const prepare = simulateIndexedQueryPreparation();
   const passageInput = { ...input, max_results: 16, response_view: "passage" as const };
-  const [passage, plainPassage] = await (async () => {
+  const [passageExecution, plainPassageExecution] = await (async () => {
     const captured = await executeOrdinaryRecallEntry({ ...passageInput, root: join(fixture.root, "single-passage") },
       (_key, value) => passageObservations.push(value));
     const baseline = await executeOrdinaryRecallEntry({ ...passageInput, root: join(fixture.root, "plain-passage") });
-    return [captured.rows[0]!, baseline.rows[0]!] as const;
+    return [captured, baseline] as const;
   })().finally(() => prepare.mockRestore());
+  const passage = passageExecution.rows[0]!, plainPassage = plainPassageExecution.rows[0]!;
   expect(passage.pages, JSON.stringify(passage.pages.map(page => page.occupied_slots))).toHaveLength(1);
   expect(passage.stop_cause).toBe("observed_ten_slot_prefix");
   expect(passage.status).toBe("complete");
   expect(plainPassage.status, plainPassage.reason).toBe("complete");
   const { passageParity } = await import(pathToFileURL(fileURLToPath(
     new URL("../../../../scripts/recall-passage-parity.mjs", import.meta.url))).href);
-  const publicRow = (query: typeof passage) => ({
+  const publicRow = (query: typeof passage, input_identity: string) => ({
     ...row, response_view: "passage", status: query.status, stop_cause: query.stop_cause, intervals: null,
-    initial_request: query.pages[0]?.request,
+    initial_request: query.pages[0]?.request, input_identity,
     ...passageParity(query.pages.map(page => ({ passage: page.passage_output, text: page.envelope?.content[0]?.text })))
   });
-  const passageRow = publicRow(passage);
-  const passageBaseline = { ...publicRow(plainPassage), passage_outputs: plainPassage.pages.map(page => page.passage_output) };
+  const passageRow = publicRow(passage, passageExecution.input_identity);
+  const passageBaseline = { ...publicRow(plainPassage, plainPassageExecution.input_identity),
+    passage_outputs: plainPassage.pages.map(page => page.passage_output) };
   expect(passageRow.passage_page_hashes).not.toEqual(passageBaseline.passage_page_hashes);
   const passagePool = await pool.captureRecallPool({ row: passageRow, query: passage, observation: passageObservations[0] });
   expect(passagePool.issues).toEqual([]);
@@ -186,6 +188,9 @@ it("captures and re-encodes the actual MCP/SQLite order, and refuses scoring on 
   const plainOutput = passageBaseline.passage_outputs[0]!;
   const changedOutput = { ...plainOutput, total_count: plainOutput.total_count + 1 };
   for (const [name, change, reason] of [
+    ["input-identity", { input_identity: "different" }, "execution identities differ"],
+    ["arm-identity", { arm_identity: "different" }, "execution identities differ"],
+    ["source-execution-identity", { source_execution_identity: "baseline-only" }, "execution identities differ"],
     ["hash", { passage_page_hashes: [] }, "passage hashes"],
     ["intervals", { passage_intervals: [] }, "S1 intervals"],
     ["stop", { stop_cause: "occupancy_tail_exhausted" }, "stop cause"],
@@ -250,6 +255,12 @@ it("captures and re-encodes the actual MCP/SQLite order, and refuses scoring on 
   expect(result.parity).toEqual([{ question_id: "project", status: "matched" }]);
   expect(result.authorization).toBe("none");
   expect(existsSync(join(fixture.root, "screen", "scores.jsonl"))).toBe(false);
+  writeFileSync(basePath, `${JSON.stringify({ ...plainRow, input_identity: "different" })}\n`);
+  const wrongInput = join(fixture.root, "verify-full-input-identity");
+  await expect(simulator.runRecallSimulation({ capture: capturePath, baseline: basePath, out: wrongInput,
+    mode: "verify", expectedCount: 1 })).rejects.toThrow("native parity failed");
+  expect(JSON.parse(readFileSync(join(wrongInput, "parity.json"), "utf8")).rows[0].reason).toContain("execution identities differ");
+  writeFileSync(basePath, `${JSON.stringify(plainRow)}\n`);
   await expect(simulator.runRecallSimulation({ capture: capturePath, baseline: capturePath, out: join(fixture.root, "self"),
     mode: "verify", expectedCount: 1 })).rejects.toThrow("independent files");
   await expect(simulator.runRecallSimulation({ capture: capturePath, baseline: basePath, out: join(fixture.root, "one-screen"),
@@ -530,13 +541,13 @@ it("replays multiple native membership windows and keeps the final page past ten
     { occurrence_id: "occ-late-1", start_byte: fragStart, end_byte: occ1End, role: "assistant" },
     { occurrence_id: "occ-late-2", start_byte: occ2Start, end_byte: bodyBytes, role: "assistant" }
   ] as const;
-  const readBoundOccurrences = () => boundOccurrences;
+  const readBoundOccurrences = () => ({ value: boundOccurrences, nativeWork: 1 });
   const readBoundSourceWindow = (_target: unknown, startByte: number, byteLimit: number) => {
     const endByte = Math.min(startByte + byteLimit, bodyBytes);
-    return {
+    return { nativeWork: 1, value: {
       content: Buffer.from(fullSourceBody, "utf8").subarray(startByte, endByte).toString("utf8"),
       content_start: startByte, content_end: endByte, content_complete: endByte === bodyBytes
-    };
+    } };
   };
   const baseSpan = { ...origSpan, content_start: 0, content_end: baseEnd, content_complete: false };
   sourceEntry.target.span = baseSpan;

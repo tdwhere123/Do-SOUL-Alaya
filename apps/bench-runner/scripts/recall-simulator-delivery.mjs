@@ -99,20 +99,20 @@ export function simulateRecallDelivery(row, order, display = {}) {
       const storageDb = new StorageDatabase(snapshotPath, db);
       const sourceRepo = new SqliteFieldSourceRecordRepo(storageDb, fieldContractSha256);
       const rootReader = new SqliteSourceRootRecallReader(sourceRepo, new SqliteEvidenceCapsuleRepo(storageDb));
-      const readBoundOccurrences = (target) => {
-        if (target.workspace_id !== row.workspace) return null;
+      const readBoundOccurrences = (target, allowance) => {
+        if (target.workspace_id !== row.workspace) return { value: null, nativeWork: 0 };
         const res = sourceRepo.readHostInventory({
           workspaceId: target.workspace_id,
           recordId: target.root_id,
           sourceVersion: target.source_version,
           contentDigest: target.content_digest,
           authorizedScopes: ["project"],
-          workLimit: 10_000_000,
-          nativeByteLimit: 16 * 1024 * 1024,
-          memoryLimit: 48 * 1024 * 1024
+          workLimit: allowance.workLimit,
+          nativeByteLimit: allowance.nativeByteLimit,
+          memoryLimit: allowance.nativeByteLimit
         });
-        if (res.status !== "captured" || res.inventory === undefined) return null;
-        return res.inventory.occurrences
+        if (res.status !== "captured" || res.inventory === undefined) return { value: null, nativeWork: res.work };
+        const value = res.inventory.occurrences
           .filter(hostOccurrenceIsMessage)
           .map((occ) => ({
             occurrence_id: occ.occurrence_id,
@@ -120,19 +120,22 @@ export function simulateRecallDelivery(row, order, display = {}) {
             end_byte: occ.utf8_span[1],
             role: occ.role
           }));
+        return { value, nativeWork: res.work };
       };
-      const readBoundSourceWindow = (target, startByte, byteLimit) => {
-        if (target.workspace_id !== row.workspace) return null;
+      const readBoundSourceWindow = (target, startByte, byteLimit, allowance) => {
+        if (target.workspace_id !== row.workspace) return { value: null, nativeWork: 0 };
         const hydrated = rootReader.hydrate(
           target.workspace_id,
           { kind: "source_evidence", ...target },
           byteLimit,
           startByte,
-          16 * 1024 * 1024,
-          10_000_000
+          allowance.nativeByteLimit,
+          allowance.workLimit,
+          true
         );
-        return (!hydrated.unavailable ? readableSourceWindow(hydrated.row, startByte, byteLimit) : undefined) ??
+        const value = (!hydrated.unavailable ? readableSourceWindow(hydrated.row, startByte, byteLimit) : undefined) ??
           (hydrated.resourceLimited ? null : undefined);
+        return { value, nativeWork: hydrated.nativeWork ?? hydrated.rowsRead };
       };
       const intervals = [], passagePages = [];
       let occupied = 0, previous = null, stop = null, lastPassageEnrichment = undefined;

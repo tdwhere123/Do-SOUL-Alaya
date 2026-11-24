@@ -1421,11 +1421,13 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
   });
 
   it("proves skipped UTF-8 continuation bytes across 4096-byte chunk splits and enforces read_window bounds before hydration", async () => {
-    const { verifyEnrichmentEntriesAgainstAttempts } = await import(
+    const { replayPreparedPassageEnrichment } = await import(
       "../../../recall/runtime/passage-match-replay-attempts.js"
     );
     const { verifyPassageEnrichmentReplay } = await import("../../../recall/runtime/passage-match-replay.js");
     const { MAX_OCCURRENCE_READ_BYTES } = await import("../../../recall/runtime/passage-match-intervals.js");
+    const { createPassageBudgetTracker } = await import("../../../recall/runtime/passage-match-budget.js");
+    const { enrichSettledPassagePage } = await import("../../../recall/runtime/passage-match-enrichment.js");
     const { encodeIndexResults, encodeRecallPageResponse } = await import(
       "../../../recall/runtime/recall-page-encoding.js"
     );
@@ -1499,6 +1501,16 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       return { doc, req, pageAttempt, capture, entry, entryKey, baseResults, baseWire };
     };
 
+    const replayBudget = ({ baseWire, capture }: ReturnType<typeof makeBaseFixture>) => ({ baseWire,
+      tracker: createPassageBudgetTracker({
+        maxTotalTokens: capture.allowance.max_total_tokens, maxEncodedBytes: capture.allowance.max_encoded_bytes,
+        baseUsedRowBytes: capture.settled_base.used_row_bytes, baseWireBytes: capture.settled_base.bytes,
+        basePassageJsonBytes: capture.settled_base.base_passage_json_bytes,
+        basePassageTextBytes: capture.settled_base.base_passage_text_bytes,
+        work: { remainingWork: 10_000 }, availableSourceMemory: 1_000_000, availableRetentionBytes: 1_000_000
+      })
+    });
+
     // (a) ASCII 4096-byte chunk boundary: byte 4095 is valid ASCII, NOT a continuation byte.
     // Even though reading [4095, 4160) crosses the chunk split and returns null from the exact-slice adapter,
     // replay MUST reject open_at=4096 / rw=[4096, 4160).
@@ -1506,10 +1518,9 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const asciiFix = makeBaseFixture("chunk-ascii-boundary", asciiBody, 4095, 4130, 4095, 4600);
     const asciiChunkReader = makeChunkedSliceReader(asciiBody);
     const asciiTarget = asciiFix.entry.target as Extract<typeof asciiFix.entry.target, { kind: "source_evidence" }>;
-    const asciiErr = verifyEnrichmentEntriesAgainstAttempts(
+    const asciiErr = replayPreparedPassageEnrichment(
       asciiFix.capture.settled_base.index,
       asciiFix.baseResults,
-      { [asciiFix.entryKey]: { open_at: 4096 } },
       [
         {
           entry_key: asciiFix.entryKey,
@@ -1527,15 +1538,16 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
           },
           read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
           open_at: 4096,
-          tried_caps: [],
+          tried_caps: [768],
           rejected_reasons: []
         }
       ],
-      () => [
+      replayBudget(asciiFix),
+      () => ({ nativeWork: 1, value: [
         { occurrence_id: "occ-0", start_byte: 0, end_byte: 171, role: "user" },
         { occurrence_id: "occ-1", start_byte: 4095, end_byte: 4600, role: "assistant" }
-      ],
-      (_target, s, e) => asciiChunkReader(s, e)
+      ] }),
+      (_target, s, e) => ({ nativeWork: 1, value: asciiChunkReader(s, e) })
     );
     expect(asciiErr).toMatch(/skipped valid UTF-8 boundary/u);
 
@@ -1549,10 +1561,9 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
 
     const euroContFix = makeBaseFixture("chunk-euro-cont", euroBody, 4094, 4130, 4093, 4600);
     const euroContTarget = euroContFix.entry.target as Extract<typeof euroContFix.entry.target, { kind: "source_evidence" }>;
-    const euroContErr = verifyEnrichmentEntriesAgainstAttempts(
+    const euroContPrepared = replayPreparedPassageEnrichment(
       euroContFix.capture.settled_base.index,
       euroContFix.baseResults,
-      { [euroContFix.entryKey]: { open_at: 4096 } },
       [
         {
           entry_key: euroContFix.entryKey,
@@ -1568,26 +1579,26 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
             end_byte: 4600,
             recorded_role: "assistant"
           },
-          read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
+          read_window: { content_start: 4096, content_end: 4600, bytes_read: 504 },
           open_at: 4096,
-          tried_caps: [],
+          tried_caps: [768],
           rejected_reasons: []
         }
       ],
-      () => [
+      replayBudget(euroContFix),
+      () => ({ nativeWork: 1, value: [
         { occurrence_id: "occ-0", start_byte: 0, end_byte: 171, role: "user" },
         { occurrence_id: "occ-1", start_byte: 4093, end_byte: 4600, role: "assistant" }
-      ],
-      (_target, s, e) => euroChunkReader(s, e)
+      ] }),
+      (_target, s, e) => ({ nativeWork: 1, value: euroChunkReader(s, e) })
     );
-    expect(euroContErr).toBeNull();
+    expect(euroContPrepared).toEqual({ [euroContFix.entryKey]: { open_at: 4096 } });
 
     const euroLeadFix = makeBaseFixture("chunk-euro-lead", euroBody, 4093, 4130, 4093, 4600);
     const euroLeadTarget = euroLeadFix.entry.target as Extract<typeof euroLeadFix.entry.target, { kind: "source_evidence" }>;
-    const euroLeadErr = verifyEnrichmentEntriesAgainstAttempts(
+    const euroLeadErr = replayPreparedPassageEnrichment(
       euroLeadFix.capture.settled_base.index,
       euroLeadFix.baseResults,
-      { [euroLeadFix.entryKey]: { open_at: 4096 } },
       [
         {
           entry_key: euroLeadFix.entryKey,
@@ -1605,15 +1616,16 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
           },
           read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
           open_at: 4096,
-          tried_caps: [],
+          tried_caps: [768],
           rejected_reasons: []
         }
       ],
-      () => [
+      replayBudget(euroLeadFix),
+      () => ({ nativeWork: 1, value: [
         { occurrence_id: "occ-0", start_byte: 0, end_byte: 171, role: "user" },
         { occurrence_id: "occ-1", start_byte: 4093, end_byte: 4600, role: "assistant" }
-      ],
-      (_target, s, e) => euroChunkReader(s, e)
+      ] }),
+      (_target, s, e) => ({ nativeWork: 1, value: euroChunkReader(s, e) })
     );
     expect(euroLeadErr).toMatch(/skipped valid UTF-8 boundary/u);
 
@@ -1675,7 +1687,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
             },
             read_window: rw,
             open_at: 600,
-            tried_caps: [],
+            tried_caps: [768],
             rejected_reasons: []
           }
         ]
@@ -1703,6 +1715,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       content_end: 700,
       bytes_read: 200
     });
+    assertRejectedWithoutHydration({ content_start: 550, content_end: 1382, bytes_read: 832 });
 
     // (d) Fix 2: Replay MUST reject a fragment the producer slicer cannot emit (e.g. 1-byte [600, 601) at tried_caps=[768]),
     // AND reject decidable out-of-bounds fragments (start_byte=535 < rw.content_start=536) BEFORE any hydration!
@@ -1761,12 +1774,25 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       );
       expect(shrunk).toEqual({ valid: false, reason: "passage_enrichment read_window differs from producer bounded source window" });
     }
-    const { accepted_fragment: _fragment, ...probeAttempt } = shrunkAttempt;
-    const probe = rebuild({ [boundsFix.entryKey]: { open_at: 600 } }, [{
-      ...probeAttempt, tried_caps: [],
-      read_window: { content_start: 600, content_end: 664, bytes_read: 64 }
-    }]);
-    expect(verifyPassageEnrichmentReplay(probe, boundsReplayReq, boundsFix.pageAttempt.request_digest).valid).toBe(true);
+    const actualAttempt = boundsFix.capture.attempts[0]!;
+    expect(boundsFix.capture.allowance.max_total_tokens - boundsFix.capture.settled_base.used_row_bytes).toBe(2496);
+    expect(boundsFix.capture.allowance.max_encoded_bytes - boundsFix.capture.settled_base.bytes).toBe(494999);
+    expect(actualAttempt).toMatchObject({ open_at: 600, tried_caps: [768],
+      read_window: { content_start: 536, content_end: 1368, bytes_read: 832 }, accepted_fragment: expect.any(Object) });
+    const openOnly = enrichSettledPassagePage({
+      fitted: { ...boundsFix.capture.settled_base, fits: true, previews: new Map(boundsFix.capture.settled_base.previews),
+        observation: boundsFix.pageAttempt.outcome.observation },
+      request: boundsFix.req, requestDigest: boundsFix.pageAttempt.request_digest, retentionBytes: 0,
+      // Enough for the address and capture, while the fragment framing quote exceeds the remaining work.
+      remainingWork: 62, remainingMemoryBytes: 1_000_000
+    }).capture!;
+    expect(openOnly).toBeDefined();
+    expect(openOnly.by_entry_key).toEqual({ [boundsFix.entryKey]: { open_at: 600 } });
+    expect(openOnly.attempts[0]).toMatchObject({ open_at: 600, tried_caps: [768], read_window: actualAttempt.read_window,
+      rejected_reasons: ["cap_768:framing_work_exhausted"] });
+    expect(verifyPassageEnrichmentReplay(openOnly, boundsReplayReq, boundsFix.pageAttempt.request_digest).valid).toBe(true);
+    const probe = { ...openOnly, attempts: [{ ...openOnly.attempts[0]!, tried_caps: [],
+      read_window: { content_start: 600, content_end: 664, bytes_read: 64 } }] };
 
     let oobHydrateCalls = 0;
     const baseBoundsSourceRoot = boundsFix.req.readers.sourceRoot!;
@@ -1780,6 +1806,13 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
         }
       }
     };
+    expect(verifyPassageEnrichmentReplay(probe, oobSpyReq, boundsFix.pageAttempt.request_digest).valid).toBe(false);
+    expect(oobHydrateCalls).toBe(0);
+    for (const remaining_work of [0, 25, 40, 55]) {
+      const underfunded = { ...boundsFix.capture, allowance: { ...boundsFix.capture.allowance, remaining_work } };
+      expect(verifyPassageEnrichmentReplay(underfunded, oobSpyReq, boundsFix.pageAttempt.request_digest).valid).toBe(false);
+      expect(oobHydrateCalls).toBe(0);
+    }
     const oobFragText = Buffer.from(boundsBody, "utf8").subarray(535, 610).toString("utf8");
     const oobFragCap = rebuild(
       {

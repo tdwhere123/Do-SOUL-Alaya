@@ -14,16 +14,23 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
-import { preparedDeliveryId } from "./index-continuation.js";
 import { recallRetentionBytes } from "./recall-execution-retention.js";
-import { encodeIndexResults, encodeRecallPageResponse } from "./recall-page-encoding.js";
+import type { encodeRecallPageResponse } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, type RecallPageFit } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import { readableSourceWindow, type PassageWorkReporter } from "./passage-match-intervals.js";
-import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import {
-  verifyEnrichmentEntriesAgainstAttempts,
+  chargePassageBaseFraming,
+  chargePassageCaptureFraming,
+  commitTrackerFit,
+  createPassageBudgetTracker,
+  encodePassageBase,
+  encodeSettledBaseWire,
+  measureCandidateEnrichment
+} from "./passage-match-budget.js";
+import {
+  replayPreparedPassageEnrichment,
   type BoundOccurrenceReader,
   type BoundSourceWindowReader
 } from "./passage-match-replay-attempts.js";
@@ -116,128 +123,6 @@ export type PassageEnrichmentCapture = Readonly<{
   }>;
 }>;
 
-export type BudgetTracker = {
-  remainingRowBytes: number;
-  remainingEnvelopeBytes: number;
-  basePassageJsonBytes: number;
-  basePassageTextBytes: number;
-  remainingWork: number;
-  readonly onWork?: PassageWorkReporter;
-  readonly baseWireBytes: number;
-  retainedEnrichmentBytes: number;
-  readonly maxEncodedBytes: number;
-  availableSourceMemory: number;
-  readonly availableRetentionBytes: number;
-};
-
-/** Reserve codec entry, row visits and byte scans before projecting or rendering. */
-export function chargePassageFraming(
-  budget: Pick<BudgetTracker, "remainingWork" | "onWork">,
-  rows: number,
-  inputBytes: number
-): boolean {
-  const work = RecallEnvelopeFraming.minimumWork + rows + RecallEnvelopeFraming.workForBytes(inputBytes);
-  if (work > budget.remainingWork) return false;
-  budget.remainingWork -= work;
-  budget.onWork?.({ budget_work: work });
-  return true;
-}
-
-export type CandidateMeasure =
-  | Readonly<{
-      readonly fits: true;
-      readonly rowCharge: number;
-      readonly envelopeDelta: number;
-      readonly jsonBytes: number;
-      readonly textBytes: number;
-      readonly retentionBytes: number;
-    }>
-  | Readonly<{ readonly fits: false; readonly reason: string }>;
-
-/** Measure settled passage base JSON, rendered text, and row budget bytes before additive enrichment. */
-export function encodePassageBase(
-  fitted: RecallPageFit,
-  request: ConditionalFieldRecallRequest,
-  requestDigest: string,
-  firstRecordedMessageOnly: boolean,
-  work: Pick<BudgetTracker, "remainingWork" | "onWork">
-) {
-  // The fitted wire supplies the byte quote for the base encoding, JSON and text passes.
-  if (!chargePassageFraming(work, fitted.index.entries.length, 3 * fitted.bytes)) return undefined;
-  const budget = deliveryBudgetOf(request);
-  const baseResults = encodeIndexResults(
-    fitted.index,
-    fitted.previews,
-    budget.max_total_tokens,
-    fitted.metadata,
-    undefined,
-    undefined,
-    {
-      dependency_byte_limit: Number.MAX_SAFE_INTEGER,
-      ...(firstRecordedMessageOnly ? { first_recorded_message_only: true } : {})
-    }
-  );
-  const baseUsedRowBytes = baseResults.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
-  const baseWire = encodeRecallPageResponse({
-    delivery_id: `delivery_${preparedDeliveryId(requestDigest, fitted.index)}`,
-    index: fitted.index,
-    results: baseResults,
-    active_constraints: request.governance?.constraints ?? [],
-    active_constraints_count: request.governance?.total_count ?? null,
-    active_constraints_completeness: request.governance?.completeness ?? "incomplete",
-    degradation_reason: null
-  });
-  const basePassage = projectPassageRecallResponse(baseWire);
-  const basePassageJsonBytes = Buffer.byteLength(JSON.stringify(basePassage), "utf8");
-  const basePassageTextBytes = Buffer.byteLength(renderPassageRecallText(basePassage), "utf8");
-  return { budget, baseResults, baseUsedRowBytes, baseWire, basePassageJsonBytes, basePassageTextBytes };
-}
-
-/** Measure JSON, rendered text, and retention deltas for a candidate enrichment map. */
-export function measureCandidateEnrichment(params: Readonly<{
-  readonly baseWire: ReturnType<typeof encodeRecallPageResponse>;
-  readonly candidateMap: Readonly<Record<string, PassageItemEnrichment>>;
-  readonly fragBytes: number;
-  readonly tracker: BudgetTracker;
-}>): CandidateMeasure {
-  const { baseWire, candidateMap, fragBytes, tracker } = params;
-  // Include both measured representations and the maximum escaping cost of new fragment bytes.
-  const scanBytes = tracker.baseWireBytes + tracker.basePassageJsonBytes + tracker.basePassageTextBytes + 12 * fragBytes;
-  if (!chargePassageFraming(tracker, baseWire.results.length, scanBytes)) {
-    return { fits: false, reason: "framing_work_exhausted" };
-  }
-  const retentionBytes = recallRetentionBytes(candidateMap);
-  if (retentionBytes > tracker.availableRetentionBytes) {
-    return { fits: false, reason: "retention_budget_exceeded" };
-  }
-  const candidatePassage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: candidateMap });
-  const jsonBytes = Buffer.byteLength(JSON.stringify(candidatePassage), "utf8");
-  const textBytes = Buffer.byteLength(renderPassageRecallText(candidatePassage), "utf8");
-  const jsonDelta = Math.max(0, jsonBytes - tracker.basePassageJsonBytes);
-  const textDelta = Math.max(0, textBytes - tracker.basePassageTextBytes);
-  const rowCharge = Math.max(fragBytes, jsonDelta);
-  const envelopeDelta = Math.max(jsonDelta, textDelta);
-  if (rowCharge > tracker.remainingRowBytes) return { fits: false, reason: "row_budget_exceeded" };
-  if (
-    envelopeDelta > tracker.remainingEnvelopeBytes ||
-    jsonBytes > tracker.maxEncodedBytes ||
-    textBytes > tracker.maxEncodedBytes
-  ) {
-    return { fits: false, reason: "envelope_budget_exceeded" };
-  }
-  return { fits: true, rowCharge, envelopeDelta, jsonBytes, textBytes, retentionBytes };
-}
-
-export function commitTrackerFit(tracker: BudgetTracker, measure: Extract<CandidateMeasure, { readonly fits: true }>): void {
-  const retentionDelta = Math.max(0, measure.retentionBytes - tracker.retainedEnrichmentBytes);
-  tracker.remainingRowBytes -= measure.rowCharge;
-  tracker.remainingEnvelopeBytes -= measure.envelopeDelta;
-  tracker.basePassageJsonBytes = measure.jsonBytes;
-  tracker.basePassageTextBytes = measure.textBytes;
-  tracker.availableSourceMemory = Math.max(0, tracker.availableSourceMemory - retentionDelta);
-  tracker.retainedEnrichmentBytes = measure.retentionBytes;
-}
-
 /** Refit retained passage enrichment cleanly under the current replay allowance. */
 export function refitPassageEnrichment(params: Readonly<{
   readonly enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined;
@@ -257,18 +142,17 @@ export function refitPassageEnrichment(params: Readonly<{
   try {
     const base = encodePassageBase(fitted, request, requestDigest, params.firstRecordedMessageOnly === true, work);
     if (base === undefined) return undefined;
-    const tracker: BudgetTracker = {
-      remainingRowBytes: Math.max(0, base.budget.max_total_tokens - base.baseUsedRowBytes),
-      remainingEnvelopeBytes: Math.max(0, base.budget.max_encoded_bytes - fitted.bytes),
+    const tracker = createPassageBudgetTracker({
+      maxTotalTokens: base.budget.max_total_tokens,
+      maxEncodedBytes: base.budget.max_encoded_bytes,
+      baseUsedRowBytes: base.baseUsedRowBytes,
       basePassageJsonBytes: base.basePassageJsonBytes,
       basePassageTextBytes: base.basePassageTextBytes,
-      ...work,
+      work,
       baseWireBytes: fitted.bytes,
-      retainedEnrichmentBytes: 0,
-      maxEncodedBytes: base.budget.max_encoded_bytes,
       availableSourceMemory: Math.max(0, remainingMemoryBytes),
       availableRetentionBytes: Math.max(0, remainingMemoryBytes)
-    };
+    });
     const refitted: Record<string, PassageItemEnrichment> = {};
     for (const entry of fitted.index.entries) {
       const key = indexEntryCacheKey(entry);
@@ -332,38 +216,6 @@ export function isPassageEnrichmentSubset(
   return true;
 }
 
-function encodeSettledBaseWire(
-  settledBase: PassageEnrichmentCapture["settled_base"],
-  maxTotalTokens: number,
-  firstRecordedMessageOnly: boolean,
-  request: Pick<ConditionalFieldRecallRequest, "governance">,
-  requestDigest: string
-) {
-  const baseResults = encodeIndexResults(
-    settledBase.index,
-    new Map(settledBase.previews),
-    maxTotalTokens,
-    settledBase.metadata,
-    undefined,
-    undefined,
-    {
-      dependency_byte_limit: Number.MAX_SAFE_INTEGER,
-      ...(firstRecordedMessageOnly ? { first_recorded_message_only: true } : {})
-    }
-  );
-  const usedRowBytes = baseResults.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
-  const baseWire = encodeRecallPageResponse({
-    delivery_id: `delivery_${preparedDeliveryId(requestDigest, settledBase.index)}`,
-    index: settledBase.index,
-    results: baseResults,
-    active_constraints: request.governance?.constraints ?? [],
-    active_constraints_count: request.governance?.total_count ?? null,
-    active_constraints_completeness: request.governance?.completeness ?? "incomplete",
-    degradation_reason: null
-  });
-  return { baseResults, usedRowBytes, baseWire };
-}
-
 function applySettledSurfaceProjection(
   baseWire: ReturnType<typeof encodeRecallPageResponse>,
   settledSurface: PassageSettledSurface | undefined,
@@ -414,7 +266,7 @@ export function reconcileSettledPassageEnrichmentCapture(
   }
   const { settled_base, allowance, representation } = capture;
   const { baseWire } = encodeSettledBaseWire(
-    settled_base,
+    { ...settled_base, previews: new Map(settled_base.previews) },
     allowance.max_total_tokens,
     representation.first_recorded_message_only,
     request,
@@ -539,19 +391,19 @@ function buildBoundOccurrenceReader(
   if (expectedFit?.readBoundOccurrences !== undefined) return expectedFit.readBoundOccurrences;
   const reader = request.readers?.sourceHostInventory;
   if (reader === undefined) return undefined;
-  return (target) => {
+  return (target, allowance) => {
     const read = reader({
       workspaceId: target.workspace_id,
       rootId: target.root_id,
       sourceVersion: target.source_version,
       contentDigest: target.content_digest,
       authorizedScopes: (request.authorized_scopes ?? null) as readonly SourceScopeClass[] | null,
-      workLimit: 10_000_000,
-      nativeByteLimit: 16 * 1024 * 1024,
-      memoryLimit: 48 * 1024 * 1024
+      workLimit: allowance.workLimit,
+      nativeByteLimit: allowance.nativeByteLimit,
+      memoryLimit: allowance.nativeByteLimit
     });
-    if (read.status !== "captured" || read.inventory === undefined) return null;
-    return read.inventory.occurrences
+    if (read.status !== "captured" || read.inventory === undefined) return { value: null, nativeWork: read.work };
+    const value = read.inventory.occurrences
       .filter(hostOccurrenceIsMessage)
       .map((occ) => ({
         occurrence_id: occ.occurrence_id,
@@ -559,6 +411,7 @@ function buildBoundOccurrenceReader(
         end_byte: occ.utf8_span[1],
         role: occ.role
       }));
+    return { value, nativeWork: read.work };
   };
 }
 
@@ -569,7 +422,7 @@ function buildBoundSourceWindowReader(
   if (expectedFit?.readBoundSourceWindow !== undefined) return expectedFit.readBoundSourceWindow;
   const reader = request.readers?.sourceRoot;
   if (reader === undefined) return undefined;
-  return (target, startByte, byteLimit) => {
+  return (target, startByte, byteLimit, allowance) => {
     const page = reader({
       purpose: "payload",
       workspaceId: target.workspace_id,
@@ -580,11 +433,12 @@ function buildBoundSourceWindowReader(
       evidenceObjectId: target.evidence_object_id,
       offset: startByte,
       byteLimit,
-      nativeByteLimit: 16 * 1024 * 1024,
-      workLimit: 10_000_000
+      nativeByteLimit: allowance.nativeByteLimit,
+      workLimit: allowance.workLimit
     });
-    return (!page.unavailable ? readableSourceWindow(page.row, startByte, byteLimit) : undefined) ??
+    const value = (!page.unavailable ? readableSourceWindow(page.row, startByte, byteLimit) : undefined) ??
       (page.resourceLimited ? null : undefined);
+    return { value, nativeWork: page.nativeWork ?? page.rowsRead };
   };
 }
 
@@ -602,8 +456,12 @@ export function verifyPassageEnrichmentReplay(
     }
     const baseMismatch = verifyExpectedSettledBase(capture, request, expectedFit);
     if (baseMismatch !== null) return { valid: false, reason: baseMismatch };
+    const work = { remainingWork: allowance.remaining_work };
+    if (!chargePassageBaseFraming(work, settled_base.index.entries.length, settled_base.bytes)) {
+      return { valid: false, reason: "passage_enrichment allowance cannot fund base framing work" };
+    }
     const { baseResults, usedRowBytes, baseWire } = encodeSettledBaseWire(
-      settled_base,
+      { ...settled_base, previews: new Map(settled_base.previews) },
       allowance.max_total_tokens,
       representation.first_recorded_message_only,
       request,
@@ -661,15 +519,33 @@ export function verifyPassageEnrichmentReplay(
     }
     const boundReader = buildBoundOccurrenceReader(request, expectedFit);
     const boundWindowReader = buildBoundSourceWindowReader(request, expectedFit);
-    const entryError = verifyEnrichmentEntriesAgainstAttempts(
+    const tracker = createPassageBudgetTracker({
+      maxTotalTokens: allowance.max_total_tokens,
+      maxEncodedBytes: allowance.max_encoded_bytes,
+      baseUsedRowBytes: usedRowBytes,
+      baseWireBytes: settled_base.bytes,
+      basePassageJsonBytes: baseJsonBytes,
+      basePassageTextBytes: baseTextBytes,
+      work,
+      availableSourceMemory: Math.max(0, allowance.remaining_memory_bytes - allowance.retention_bytes),
+      // Final settlement can release retained source bytes that are not recorded in the capture.
+      availableRetentionBytes: Number.MAX_SAFE_INTEGER
+    });
+    const prepared = replayPreparedPassageEnrichment(
       settled_base.index,
       baseResults,
-      by_entry_key,
       attempts,
+      { baseWire, tracker },
       boundReader,
       boundWindowReader
     );
-    if (entryError !== null) return { valid: false, reason: entryError };
+    if (typeof prepared === "string") return { valid: false, reason: prepared };
+    if (!chargePassageCaptureFraming(tracker, settled_base.index.entries.length, attempts.length)) {
+      return { valid: false, reason: "passage_enrichment allowance cannot fund capture framing work" };
+    }
+    if (!isPassageEnrichmentSubset(by_entry_key, prepared)) {
+      return { valid: false, reason: "settled passage_enrichment is not a subset of replayed enrichment" };
+    }
     return { valid: true, passage: enrichedPassage };
   } catch (error) {
     return { valid: false, reason: error instanceof Error ? error.message : "passage_enrichment replay verification failed" };

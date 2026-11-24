@@ -24,15 +24,19 @@ import {
   type VerifiedMessageOccurrence
 } from "./passage-match-intervals.js";
 import {
-  chargePassageFraming,
+  canTryPassageFragment,
+  chargePassageCaptureFraming,
   commitTrackerFit,
+  createPassageBudgetTracker,
   encodePassageBase,
   measureCandidateEnrichment,
-  type BudgetTracker,
-  type PassageEnrichmentCapture,
-  type PassageItemEnrichment,
-  type PassageItemEnrichmentFragment,
-  type PassagePageEnrichmentAttempt
+  type BudgetTracker
+} from "./passage-match-budget.js";
+import type {
+  PassageEnrichmentCapture,
+  PassageItemEnrichment,
+  PassageItemEnrichmentFragment,
+  PassagePageEnrichmentAttempt
 } from "./passage-match-replay.js";
 
 export type { PassageEnrichmentCapture, PassageItemEnrichment };
@@ -70,22 +74,21 @@ export function enrichSettledPassagePage(input: EnrichSettledPassageInput): Read
     0,
     input.remainingMemoryBytes + (input.releasableSourceBytes ?? 0) - input.retentionBytes
   );
-  const tracker: BudgetTracker = {
-    remainingRowBytes: Math.max(0, base.budget.max_total_tokens - base.baseUsedRowBytes),
-    remainingEnvelopeBytes: Math.max(0, base.budget.max_encoded_bytes - fitted.bytes),
+  const tracker = createPassageBudgetTracker({
+    maxTotalTokens: base.budget.max_total_tokens,
+    maxEncodedBytes: base.budget.max_encoded_bytes,
+    baseUsedRowBytes: base.baseUsedRowBytes,
     basePassageJsonBytes: base.basePassageJsonBytes,
     basePassageTextBytes: base.basePassageTextBytes,
-    ...work,
+    work,
     baseWireBytes: fitted.bytes,
-    retainedEnrichmentBytes: 0,
-    maxEncodedBytes: base.budget.max_encoded_bytes,
     availableSourceMemory: Math.max(0, input.remainingMemoryBytes - input.retentionBytes),
     availableRetentionBytes
-  };
+  });
   const enrichmentByEntryKey: Record<string, PassageItemEnrichment> = {};
   const attempts: UnhashedAttempt[] = [];
   const rootIntervals = collectDeliveredIntervalsByRoot(fitted.index.entries, base.baseResults);
-  const acceptedFragmentsByRoot = new Map<string, number>();
+  const acceptedFragmentsByRoot = new Set<string>();
   const inventoryCache = new Map<string, readonly VerifiedMessageOccurrence[] | null>();
 
   try {
@@ -117,8 +120,7 @@ export function enrichSettledPassagePage(input: EnrichSettledPassageInput): Read
   }
 
   let capture: PassageEnrichmentCapture | undefined;
-  if (observeCapture && chargePassageFraming(tracker, fitted.index.entries.length + attempts.length,
-    fitted.bytes + tracker.basePassageJsonBytes + tracker.basePassageTextBytes + tracker.retainedEnrichmentBytes)) {
+  if (observeCapture && chargePassageCaptureFraming(tracker, fitted.index.entries.length, attempts.length)) {
     try {
       capture = buildPassageEnrichmentCapture({ fitted, base, input, firstRecordedMessageOnly, enrichmentByEntryKey, attempts, tracker });
     } catch { /* Diagnostic capture cannot change the prepared delivery. */ }
@@ -209,7 +211,7 @@ function processEntryForEnrichment(params: Readonly<{
   readonly tracker: BudgetTracker;
   readonly deliveredByRoot: Map<string, ByteInterval[]>;
   readonly completeEndByRoot: Map<string, number>;
-  readonly acceptedFragmentsByRoot: Map<string, number>;
+  readonly acceptedFragmentsByRoot: Set<string>;
   readonly inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>;
   readonly onWork?: PassageWorkReporter;
 }>): UnhashedAttempt | undefined {
@@ -253,10 +255,7 @@ function processEntryForEnrichment(params: Readonly<{
     .find((sub) => overlapStart >= sub.start && overlapStart < sub.end);
   if (unreadOccSpan === undefined) return reject("match_outside_unread_occurrence");
 
-  const canTryFragment =
-    (acceptedFragmentsByRoot.get(rootKey) ?? 0) === 0 &&
-    tracker.remainingRowBytes > 0 &&
-    tracker.remainingEnvelopeBytes > 0;
+  const canTryFragment = canTryPassageFragment(tracker, acceptedFragmentsByRoot, rootKey);
   const read = readMatchSourceWindow({
     entry,
     occUnreadStart: unreadOccSpan.start,
@@ -331,7 +330,7 @@ function processEntryForEnrichment(params: Readonly<{
     if (accepted.content_complete === true) {
       completeEndByRoot.set(rootKey, Math.max(completeEnd ?? 0, accepted.end_byte));
     }
-    acceptedFragmentsByRoot.set(rootKey, (acceptedFragmentsByRoot.get(rootKey) ?? 0) + 1);
+    acceptedFragmentsByRoot.add(rootKey);
   } else {
     enrichmentByEntryKey[entryKey] = { open_at: openAt };
     commitTrackerFit(tracker, openAtFit);

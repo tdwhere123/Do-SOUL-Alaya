@@ -39,10 +39,18 @@ function uniqueRows(rows, arm, count, label) {
 
 function sameIntervals(left, right) { return isDeepStrictEqual(left, right); }
 
+function assertPairedExecutionIdentities(row, expected) {
+  const matches = key => typeof row[key] === "string" && row[key].length > 0 && row[key] === expected[key];
+  if (!matches("input_identity") || !matches("arm_identity")
+    || ((row.source_execution_identity !== undefined || expected.source_execution_identity !== undefined)
+      && !matches("source_execution_identity"))) {
+    throw new AlayaError("CONFLICT", "capture and plain baseline do not bind the same inputs: execution identities differ");
+  }
+}
+
 export function assertPairedScreenInputs(row, expected) {
-  if (typeof row.input_identity !== "string" || !row.input_identity || row.input_identity !== expected.input_identity
-    || typeof row.arm_identity !== "string" || !row.arm_identity || row.arm_identity !== expected.arm_identity
-    || row.initial_request == null || !isDeepStrictEqual(row.initial_request, expected.initial_request)
+  assertPairedExecutionIdentities(row, expected);
+  if (row.initial_request == null || !isDeepStrictEqual(row.initial_request, expected.initial_request)
     || row.snapshot_identity == null || !isDeepStrictEqual(row.snapshot_identity, expected.snapshot_identity)
     || typeof row.snapshot_sha256 !== "string" || row.snapshot_sha256 !== expected.snapshot_sha256) {
     throw new AlayaError("CONFLICT", "capture and plain baseline do not bind the same inputs");
@@ -167,6 +175,7 @@ export async function runRecallSimulation(options) {
         throw new AlayaError("CONFLICT", "capture and S1 view or stop cause differ");
       }
       const passage = view === "passage";
+      if (mode === "verify") assertPairedExecutionIdentities(row, expected);
       let baselinePassage;
       if (passage) {
         if (mode !== "verify") throw new AlayaError("VALIDATION", "passage parity requires verification mode");

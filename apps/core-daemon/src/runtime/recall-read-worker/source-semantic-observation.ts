@@ -84,6 +84,7 @@ export class SourceSemanticObserver {
   private aggregatesComplete = true;
   private nextMeter = 1;
   readonly facts: SourceSemanticObservationFacts;
+  readonly capturesPageAttempts: boolean;
   private diagnosticBytes = 0;
   private diagnosticEvents = 0;
   private compactedDiagnostics = 0;
@@ -95,6 +96,7 @@ export class SourceSemanticObserver {
 
   constructor(private readonly requestId: number, private readonly limits: SourceSemanticObservationRequest) {
     this.facts = new SourceSemanticObservationFacts(requestId, limits.max_bytes, work => this.safely(work));
+    this.capturesPageAttempts = limits.capture_page_attempts === true;
   }
 
   private safely(work: () => void): void {
@@ -230,7 +232,7 @@ export class SourceSemanticObserver {
   }
 
   pageAttempt(capture: () => unknown): void {
-    if (this.limits.capture_page_attempts === true) this.event("field_page_attempt", "index", capture);
+    if (this.capturesPageAttempts) this.event("field_page_attempt", "index", capture);
   }
 
   event(kind: string, phase: string, data: () => unknown, diagnosticKind?: AcquisitionDiagnosticKind): void {

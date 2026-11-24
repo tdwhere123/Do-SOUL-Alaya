@@ -7,12 +7,27 @@ import {
 import type { SourceRootObserverRow } from "../conditional-field/observers/observe.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import { recallRetentionBytes } from "./recall-execution-retention.js";
-import type { BudgetTracker, PassageItemEnrichmentFragment } from "./passage-match-replay.js";
+import type { BudgetTracker } from "./passage-match-budget.js";
+import type { PassageItemEnrichmentFragment } from "./passage-match-replay.js";
 
 export const PASSAGE_FRAGMENT_CAP_LADDER = [768, 384, 192, 96] as const;
-export const MATCH_ANCHOR_PREFIX_BYTES = 64;
-export const PROBE_BYTE_LIMIT = 64;
+const MATCH_ANCHOR_PREFIX_BYTES = 64;
+const PROBE_BYTE_LIMIT = 64;
 export const MAX_OCCURRENCE_READ_BYTES = PASSAGE_FRAGMENT_CAP_LADDER[0] + MATCH_ANCHOR_PREFIX_BYTES;
+export const UTF8_FORWARD_SNAP_BYTES = 3;
+export const MIN_PASSAGE_INVENTORY_WORK = 16;
+export const MIN_PASSAGE_SOURCE_READ_WORK = 5;
+export const PASSAGE_SOURCE_READ_FRAMING_WORK = 2;
+
+export function passageNativeReadWork(nativeWork: number): number {
+  return Math.max(1, nativeWork);
+}
+
+export function debitPassageReadWork(tracker: BudgetTracker, nativeWork: number, framingWork = 0): number {
+  const visits = passageNativeReadWork(nativeWork);
+  tracker.remainingWork = Math.max(0, tracker.remainingWork - visits - framingWork);
+  return visits;
+}
 
 export type ByteInterval = Readonly<{ readonly start: number; readonly end: number }>;
 
@@ -58,7 +73,7 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
     return null;
   }
   const metadataReserve = request.readers.sourceRootMetadataByteLimit ?? 4096;
-  if (tracker.remainingWork < 16 || tracker.availableSourceMemory < metadataReserve) {
+  if (tracker.remainingWork < MIN_PASSAGE_INVENTORY_WORK || tracker.availableSourceMemory < metadataReserve) {
     cacheInventoryEntry(inventoryCache, rootKey, null, tracker);
     return null;
   }
@@ -72,8 +87,7 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
     nativeByteLimit: tracker.availableSourceMemory,
     memoryLimit: tracker.availableSourceMemory
   });
-  const work = Math.max(1, read.work);
-  tracker.remainingWork = Math.max(0, tracker.remainingWork - work);
+  const work = debitPassageReadWork(tracker, read.work);
   onWork?.({
     native_visits: work,
     native_bytes: read.nativeBytes,
@@ -95,7 +109,7 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
   return messages;
 }
 
-function cacheInventoryEntry(
+export function cacheInventoryEntry(
   inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>,
   rootKey: string,
   value: readonly VerifiedMessageOccurrence[] | null,
@@ -137,13 +151,19 @@ type MatchWindowBounds = Readonly<{
 // Null stops a bounded read. Undefined allows trying the next UTF-8 boundary.
 type MatchWindowReader = (offset: number, byteLimit: number) => ReadableSourceWindow | null | undefined;
 
+export function matchWindowPlan(bounds: Pick<MatchWindowBounds, "occUnreadStart" | "overlapStart" | "wantInlineFragment">) {
+  return {
+    start: bounds.wantInlineFragment ? Math.max(bounds.occUnreadStart, bounds.overlapStart - MATCH_ANCHOR_PREFIX_BYTES) : bounds.overlapStart,
+    maxBytes: bounds.wantInlineFragment ? MAX_OCCURRENCE_READ_BYTES : PROBE_BYTE_LIMIT
+  };
+}
+
 export function readMatchWindow(bounds: MatchWindowBounds, read: MatchWindowReader) {
-  const { occUnreadStart, occUnreadEnd, overlapStart, overlapEnd, wantInlineFragment } = bounds;
-  const maxBytes = wantInlineFragment ? MAX_OCCURRENCE_READ_BYTES : PROBE_BYTE_LIMIT;
-  const desiredStart = wantInlineFragment ? Math.max(occUnreadStart, overlapStart - MATCH_ANCHOR_PREFIX_BYTES) : overlapStart;
+  const { occUnreadEnd, overlapStart, overlapEnd } = bounds;
+  const { start: desiredStart, maxBytes } = matchWindowPlan(bounds);
   const stop = Math.min(overlapEnd, occUnreadEnd);
   const readAt = (start: number) => {
-    for (let offset = start; offset <= start + 3 && offset < stop; offset += 1) {
+    for (let offset = start; offset <= start + UTF8_FORWARD_SNAP_BYTES && offset < stop; offset += 1) {
       const window = read(offset, Math.min(maxBytes, occUnreadEnd - offset));
       if (window === null) break;
       if (window !== undefined) return window;
@@ -152,7 +172,6 @@ export function readMatchWindow(bounds: MatchWindowBounds, read: MatchWindowRead
   };
   let sourceWindow = readAt(desiredStart);
   if (sourceWindow === undefined) return undefined;
-  const initialWindow = sourceWindow;
   let openAt = verifyOpenAtOffset({ ...bounds, sourceWindow });
   // A retained chunk can end before the match, or at the end of a scalar containing its start.
   if (openAt === undefined && sourceWindow.content_complete !== true && sourceWindow.content_end < stop) {
@@ -162,7 +181,7 @@ export function readMatchWindow(bounds: MatchWindowBounds, read: MatchWindowRead
       openAt = verifyOpenAtOffset({ ...bounds, sourceWindow });
     }
   }
-  return { sourceWindow, initialWindow, openAt };
+  return { sourceWindow, openAt };
 }
 
 /** Read inside the verified unread occurrence using the remaining producer allowance. */
@@ -177,9 +196,9 @@ export function readMatchSourceWindow(params: MatchWindowBounds & Readonly<{
   if (reader === undefined || entry.target.kind !== "source_evidence") return undefined;
   const target = entry.target;
   const metadataReserve = request.readers.sourceRootMetadataByteLimit ?? 0;
-  if (tracker.remainingWork < 5 || tracker.availableSourceMemory <= metadataReserve) return undefined;
+  if (tracker.remainingWork < MIN_PASSAGE_SOURCE_READ_WORK || tracker.availableSourceMemory <= metadataReserve) return undefined;
   return readMatchWindow(params, (offset, byteLimit) => {
-    if (tracker.remainingWork < 5) return null;
+    if (tracker.remainingWork < MIN_PASSAGE_SOURCE_READ_WORK) return null;
     const page = reader({
       purpose: "payload",
       workspaceId: request.workspace_id,
@@ -191,10 +210,9 @@ export function readMatchSourceWindow(params: MatchWindowBounds & Readonly<{
       offset,
       byteLimit,
       nativeByteLimit: tracker.availableSourceMemory,
-      workLimit: Math.max(0, tracker.remainingWork - 2)
+      workLimit: tracker.remainingWork - PASSAGE_SOURCE_READ_FRAMING_WORK
     });
-    const visits = Math.max(1, page.nativeWork ?? page.rowsRead);
-    tracker.remainingWork = Math.max(0, tracker.remainingWork - visits - 2);
+    const visits = debitPassageReadWork(tracker, page.nativeWork ?? page.rowsRead, PASSAGE_SOURCE_READ_FRAMING_WORK);
     onWork?.({ native_visits: visits, native_bytes: page.bytesRead + (page.metadataBytes ?? 0), native_rows: page.rowsRead });
     return (!page.unavailable ? readableSourceWindow(page.row, offset, byteLimit) : undefined) ??
       (page.resourceLimited ? null : undefined);
@@ -249,15 +267,7 @@ export function sliceOccurrenceFragment(params: Readonly<{
   readonly windowComplete?: boolean;
 }>): PassageItemEnrichmentFragment | undefined {
   const { contentStart, contentBuf, occStart, occEnd, openAt, match, cap, role } = params;
-  const matchEndInOcc = Math.min(occEnd, match.end_byte);
-  const matchLen = matchEndInOcc - openAt;
-  let rawStart: number;
-  if (matchLen <= cap) {
-    const anchored = Math.max(occStart, openAt - MATCH_ANCHOR_PREFIX_BYTES);
-    rawStart = matchEndInOcc - anchored > cap ? Math.max(occStart, Math.min(openAt, matchEndInOcc - cap)) : anchored;
-  } else {
-    rawStart = openAt;
-  }
+  const rawStart = fragmentStartBeforeUtf8Snap(occStart, occEnd, openAt, match.end_byte, cap);
   const relStart = snapForwardUtf8(contentBuf, Math.max(0, rawStart - contentStart));
   const winStart = contentStart + relStart;
   if (winStart < occStart || winStart >= occEnd || winStart > openAt) return undefined;
@@ -277,6 +287,12 @@ export function sliceOccurrenceFragment(params: Readonly<{
     ...(role === null || role.length === 0 ? {} : { recorded_role: role }),
     ...(reachesRetainedEnd ? { content_complete: true } : {})
   };
+}
+
+export function fragmentStartBeforeUtf8Snap(occStart: number, occEnd: number, openAt: number, matchEnd: number, cap: number): number {
+  const matchEndInOcc = Math.min(occEnd, matchEnd);
+  if (matchEndInOcc - openAt > cap) return openAt;
+  return Math.max(occStart, openAt - MATCH_ANCHOR_PREFIX_BYTES, matchEndInOcc - cap);
 }
 
 export function mergeIntervals(intervals: readonly ByteInterval[]): ByteInterval[] {

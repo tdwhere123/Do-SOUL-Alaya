@@ -118,8 +118,8 @@ export function runConditionalFieldWorkerRecall(
       query_text: payload.query_text,
       encode_page: adapters.encode_page,
       observe_page_fit: adapters.observe_page_fit,
-      observe_page_attempt: observer === undefined ? undefined
-        : capture => observer.pageAttempt(capture),
+      observe_page_attempt: observer?.capturesPageAttempts === true
+        ? capture => observer.pageAttempt(capture) : undefined,
       observe_navigation: adapters.observe_navigation ?? (observer === undefined ? undefined
         : capture => observer.event("field_access_order", "index", capture)),
       observe_source_association: adapters.observe_source_association ?? (observer === undefined ? undefined

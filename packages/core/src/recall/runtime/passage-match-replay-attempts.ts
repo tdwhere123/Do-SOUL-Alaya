@@ -3,18 +3,25 @@ import {
   sourceEvidenceRootKey,
   type InformationIndex
 } from "@do-soul/alaya-protocol";
-import { fieldContractSha256 } from "../../shared/field-hash.js";
-import type { encodeIndexResults } from "./recall-page-encoding.js";
 import {
-  MATCH_ANCHOR_PREFIX_BYTES,
+  canTryPassageFragment,
+  type BudgetTracker
+} from "./passage-match-budget.js";
+import type { encodeIndexResults, encodeRecallPageResponse } from "./recall-page-encoding.js";
+import {
   MAX_OCCURRENCE_READ_BYTES,
+  MIN_PASSAGE_INVENTORY_WORK,
+  MIN_PASSAGE_SOURCE_READ_WORK,
   PASSAGE_FRAGMENT_CAP_LADDER,
-  PROBE_BYTE_LIMIT,
+  PASSAGE_SOURCE_READ_FRAMING_WORK,
+  UTF8_FORWARD_SNAP_BYTES,
+  cacheInventoryEntry,
   collectDeliveredIntervalsByRoot,
+  debitPassageReadWork,
   findEarliestIntersectingOccurrence,
+  matchWindowPlan,
   mergeIntervals,
   readMatchWindow,
-  sliceOccurrenceFragment,
   subtractIntervals,
   type ByteInterval,
   type ReadableSourceWindow,
@@ -24,6 +31,7 @@ import type {
   PassageItemEnrichment,
   PassagePageEnrichmentAttempt
 } from "./passage-match-replay.js";
+import { minimumAttemptWork, replayAttemptMeasurements } from "./passage-match-replay-work.js";
 
 function isNonNegSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -37,8 +45,16 @@ type BoundOccurrenceTarget = Readonly<{
 }>;
 
 export type BoundOccurrenceReader = (
-  target: BoundOccurrenceTarget
-) => readonly VerifiedMessageOccurrence[] | null;
+  target: BoundOccurrenceTarget,
+  allowance: BoundReadAllowance
+) => MeteredBoundRead<readonly VerifiedMessageOccurrence[] | null>;
+
+type MeteredBoundRead<T> = Readonly<{ readonly value: T; readonly nativeWork: number }>;
+
+type BoundReadAllowance = Readonly<{
+  readonly workLimit: number;
+  readonly nativeByteLimit: number;
+}>;
 
 type BoundSourceTarget = BoundOccurrenceTarget & Readonly<{
   readonly root_kind: "source_record";
@@ -48,69 +64,57 @@ type BoundSourceTarget = BoundOccurrenceTarget & Readonly<{
 export type BoundSourceWindowReader = (
   target: BoundSourceTarget,
   startByte: number,
-  byteLimit: number
-) => ReadableSourceWindow | null | undefined;
+  byteLimit: number,
+  allowance: BoundReadAllowance
+) => MeteredBoundRead<ReadableSourceWindow | null | undefined>;
 
 type IndexEntrySlot = Readonly<{
   readonly entry: InformationIndex["entries"][number];
   readonly idx: number;
 }>;
 
-/** Pass 1: validate claimed occurrences and bind every claimed root against its full source-revision host inventory. */
-function collectKnownOccurrencesByRoot(
-  attempts: readonly PassagePageEnrichmentAttempt[],
-  entryByKey: ReadonlyMap<string, IndexEntrySlot>,
-  readBoundOccurrences?: BoundOccurrenceReader
-): Readonly<{ readonly ok: true; readonly byRoot: Map<string, readonly VerifiedMessageOccurrence[]> } | { readonly ok: false; readonly reason: string }> {
-  const byRoot = new Map<string, readonly VerifiedMessageOccurrence[]>();
-  for (const attempt of attempts) {
-    const found = entryByKey.get(attempt.entry_key);
-    if (found === undefined || found.entry.target.kind !== "source_evidence") continue;
-    const occ = attempt.verified_occurrence;
-    if (occ === undefined) continue;
-    if (
-      typeof occ.occurrence_id !== "string" ||
-      !isNonNegSafeInt(occ.start_byte) ||
-      !isNonNegSafeInt(occ.end_byte) ||
-      occ.end_byte <= occ.start_byte ||
-      (occ.recorded_role !== null && typeof occ.recorded_role !== "string")
-    ) {
-      return { ok: false, reason: "passage_enrichment attempt verified_occurrence is malformed" };
-    }
-    if (readBoundOccurrences === undefined) {
-      return { ok: false, reason: "passage_enrichment replay requires bound host inventory reader for verified_occurrence" };
-    }
-    const rootKey = sourceEvidenceRootKey(found.entry.target);
-    let fullInventory = byRoot.get(rootKey);
-    if (fullInventory === undefined) {
-      const bound = readBoundOccurrences({
-        workspace_id: found.entry.target.workspace_id,
-        root_id: found.entry.target.root_id,
-        source_version: found.entry.target.source_version,
-        content_digest: found.entry.target.content_digest
-      });
-      if (bound === null) {
-        return { ok: false, reason: "passage_enrichment bound host inventory unavailable for verified_occurrence" };
-      }
-      for (let i = 1; i < bound.length; i += 1) {
-        if (bound[i]!.start_byte < bound[i - 1]!.end_byte) {
-          return { ok: false, reason: "passage_enrichment overlapping bound host occurrences for root" };
-        }
-      }
-      fullInventory = bound;
-      byRoot.set(rootKey, fullInventory);
-    }
-    const matched = fullInventory.find((item) => item.occurrence_id === occ.occurrence_id);
-    if (
-      matched === undefined ||
-      matched.start_byte !== occ.start_byte ||
-      matched.end_byte !== occ.end_byte ||
-      matched.role !== occ.recorded_role
-    ) {
-      return { ok: false, reason: "passage_enrichment attempt verified_occurrence differs from bound host inventory" };
+type AttemptReplay = Readonly<{
+  readonly baseWire: ReturnType<typeof encodeRecallPageResponse>;
+  readonly tracker: BudgetTracker;
+  readonly prepared: Record<string, PassageItemEnrichment>;
+  readonly acceptedFragmentsByRoot: Set<string>;
+  readonly inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>;
+  readonly readBoundOccurrences?: BoundOccurrenceReader;
+  readonly readBoundSourceWindow?: BoundSourceWindowReader;
+}>;
+
+function readReplayInventory(replay: AttemptReplay, rootKey: string, target: BoundOccurrenceTarget) {
+  const { tracker, inventoryCache, readBoundOccurrences } = replay;
+  const cached = inventoryCache.get(rootKey);
+  if (cached !== undefined) return cached;
+  let inventory = null;
+  if (readBoundOccurrences !== undefined && tracker.remainingWork >= MIN_PASSAGE_INVENTORY_WORK) {
+    const read = readBoundOccurrences(target, {
+      workLimit: tracker.remainingWork,
+      nativeByteLimit: tracker.availableSourceMemory
+    });
+    inventory = read.value;
+    debitPassageReadWork(tracker, read.nativeWork);
+  }
+  cacheInventoryEntry(inventoryCache, rootKey, inventory, tracker);
+  return inventory;
+}
+
+function verifyOccurrence(occ: NonNullable<PassagePageEnrichmentAttempt["verified_occurrence"]>,
+  inventory: readonly VerifiedMessageOccurrence[] | null): string | null {
+  if (inventory === null) {
+    return "passage_enrichment bound host inventory unavailable for verified_occurrence";
+  }
+  for (let i = 1; i < inventory.length; i += 1) {
+    if (inventory[i]!.start_byte < inventory[i - 1]!.end_byte) {
+      return "passage_enrichment overlapping bound host occurrences for root";
     }
   }
-  return { ok: true, byRoot };
+  const matched = inventory.find((item) => item.occurrence_id === occ.occurrence_id);
+  if (matched === undefined || matched.start_byte !== occ.start_byte || matched.end_byte !== occ.end_byte || matched.role !== occ.recorded_role) {
+    return "passage_enrichment attempt verified_occurrence differs from bound host inventory";
+  }
+  return null;
 }
 
 function validateReadWindow(
@@ -133,18 +137,17 @@ function validateReadWindow(
 
 /** Positively prove every byte in `[overlapStart, windowStart)` is a continuation byte of one valid UTF-8 scalar. */
 function verifySkippedUtf8ContinuationBytes(
-  readBoundSourceWindow: BoundSourceWindowReader,
-  sourceTarget: BoundSourceTarget,
+  read: (offset: number, limit: number) => ReadableSourceWindow | null | undefined,
   overlapStart: number,
   windowStart: number
 ): boolean {
   const skipped = windowStart - overlapStart;
-  if (skipped <= 0 || skipped > 3) return false;
-  for (let back = 1; back <= 3; back += 1) {
+  if (skipped <= 0 || skipped > UTF8_FORWARD_SNAP_BYTES) return false;
+  for (let back = 1; back <= UTF8_FORWARD_SNAP_BYTES; back += 1) {
     const leadStart = overlapStart - back;
     const scalarLen = windowStart - leadStart;
     if (leadStart < 0 || scalarLen < 2 || scalarLen > 4) continue;
-    const scalar = readBoundSourceWindow(sourceTarget, leadStart, scalarLen);
+    const scalar = read(leadStart, scalarLen);
     if (scalar == null || scalar.content_start !== leadStart || scalar.content_end !== windowStart) continue;
     const buf = Buffer.from(scalar.content, "utf8");
     if (buf.length !== scalarLen) continue;
@@ -179,8 +182,7 @@ function verifySingleEnrichmentAttempt(
   payloadAvailable: boolean,
   deliveredByRoot: Map<string, ByteInterval[]>,
   completeEndByRoot: Map<string, number>,
-  knownOccurrencesByRoot: ReadonlyMap<string, readonly VerifiedMessageOccurrence[]>,
-  readBoundSourceWindow?: BoundSourceWindowReader
+  replay: AttemptReplay
 ): string | null {
   if (
     !payloadAvailable ||
@@ -221,10 +223,12 @@ function verifySingleEnrichmentAttempt(
   let overlapStart = 0;
   let overlapEnd = 0;
   let unreadOccSpan: ByteInterval | undefined;
+  const inventory = readReplayInventory(replay, rootKey, entry.target);
   if (attempt.verified_occurrence !== undefined) {
     const occ = attempt.verified_occurrence;
-    const knownForRoot = knownOccurrencesByRoot.get(rootKey) ?? [];
-    const earliest = findEarliestIntersectingOccurrence(knownForRoot, unreadMatchSub);
+    const inventoryError = verifyOccurrence(occ, inventory);
+    if (inventoryError !== null) return inventoryError;
+    const earliest = findEarliestIntersectingOccurrence(inventory!, unreadMatchSub);
     if (earliest === undefined) {
       return "passage_enrichment attempt verified_occurrence does not intersect unread match";
     }
@@ -241,16 +245,24 @@ function verifySingleEnrichmentAttempt(
   }
   const rw = attempt.read_window;
   const emitsOutput = attempt.open_at !== undefined || attempt.accepted_fragment !== undefined;
-  const inlineRead = attempt.tried_caps.length > 0 || (!emitsOutput && rw?.rejected_inline_read === true);
-  const minReadStart = unreadOccSpan === undefined ? 0 : Math.max(unreadOccSpan.start, overlapStart - MATCH_ANCHOR_PREFIX_BYTES);
+  const canTryFragment = canTryPassageFragment(replay.tracker, replay.acceptedFragmentsByRoot, rootKey);
+  if ((!canTryFragment && (attempt.tried_caps.length > 0 || attempt.accepted_fragment !== undefined)) ||
+      (canTryFragment && attempt.open_at !== undefined && attempt.tried_caps.length === 0) ||
+      (attempt.open_at === undefined && attempt.tried_caps.length > 0)) {
+    return "passage_enrichment attempt tried_caps differs from producer fragment eligibility";
+  }
+  const windowPlan = matchWindowPlan({ occUnreadStart: unreadOccSpan?.start ?? 0, overlapStart, wantInlineFragment: canTryFragment });
+  const startsAtFirstWindow = rw !== undefined && rw.content_start >= windowPlan.start &&
+    rw.content_start <= windowPlan.start + UTF8_FORWARD_SNAP_BYTES;
+  const startsAtRetry = rw !== undefined && canTryFragment && rw.content_start >= overlapStart &&
+    rw.content_start <= overlapStart + UTF8_FORWARD_SNAP_BYTES;
   if (rw !== undefined) {
     if (
       unreadOccSpan === undefined ||
-      rw.content_start < (inlineRead ? minReadStart : overlapStart) ||
-      rw.content_end > unreadOccSpan.end ||
+      (!startsAtFirstWindow && !startsAtRetry) ||
       rw.content_start >= overlapEnd ||
-      rw.bytes_read > (inlineRead ? MAX_OCCURRENCE_READ_BYTES : PROBE_BYTE_LIMIT) ||
-      (emitsOutput && rw.rejected_inline_read !== undefined)
+      rw.bytes_read > Math.min(windowPlan.maxBytes, unreadOccSpan.end - rw.content_start) ||
+      (rw.rejected_inline_read === true) !== (!emitsOutput && canTryFragment)
     ) {
       return "passage_enrichment attempt read_window outside unread occurrence";
     }
@@ -288,7 +300,7 @@ function verifySingleEnrichmentAttempt(
       frag.bytes <= 0 ||
       frag.bytes > acceptedCap ||
       frag.end_byte - frag.start_byte !== frag.bytes ||
-      frag.start_byte < minReadStart ||
+      frag.start_byte < windowPlan.start ||
       frag.end_byte > unreadOccSpan.end ||
       frag.start_byte < rw.content_start ||
       frag.end_byte > rw.content_end ||
@@ -298,11 +310,17 @@ function verifySingleEnrichmentAttempt(
       return "passage_enrichment attempt accepted_fragment outside unread match or read_window";
     }
   }
-  let boundSlice: ReadableSourceWindow | undefined;
-  let expectedOpenAt: number | undefined;
-  if (emitsOutput || rw !== undefined) {
-    if (unreadOccSpan === undefined || rw === undefined || readBoundSourceWindow === undefined) {
+  if (emitsOutput || rw !== undefined || attempt.verified_occurrence !== undefined) {
+    const { tracker, readBoundSourceWindow } = replay;
+    if (unreadOccSpan === undefined || (emitsOutput && rw === undefined) || (rw !== undefined && readBoundSourceWindow === undefined)) {
       return "passage_enrichment replay requires read_window and bound source window reader";
+    }
+    if (rw !== undefined) {
+      const firstWindowReads = startsAtFirstWindow ? rw.content_start - windowPlan.start + 1 : Infinity;
+      const minimumReads = startsAtRetry ? Math.min(firstWindowReads, 2) : firstWindowReads;
+      if (tracker.remainingWork < minimumAttemptWork(replay, attempt, minimumReads)) {
+        return "passage_enrichment attempt exceeds work allowance before source read";
+      }
     }
     const sourceTarget: BoundSourceTarget = {
       workspace_id: entry.target.workspace_id,
@@ -312,8 +330,12 @@ function verifySingleEnrichmentAttempt(
       content_digest: entry.target.content_digest,
       evidence_object_id: entry.target.evidence_object_id
     };
-    if (emitsOutput && rw.content_start > overlapStart) {
-      if (!verifySkippedUtf8ContinuationBytes(readBoundSourceWindow, sourceTarget, overlapStart, rw.content_start)) {
+    if (emitsOutput && rw!.content_start > overlapStart && readBoundSourceWindow !== undefined) {
+      // These short proof reads are specific to replay. The producer's reads are metered below.
+      const proofAllowance = { workLimit: tracker.remainingWork - PASSAGE_SOURCE_READ_FRAMING_WORK,
+        nativeByteLimit: tracker.availableSourceMemory };
+      if (!verifySkippedUtf8ContinuationBytes((offset, limit) => readBoundSourceWindow(sourceTarget, offset, limit, proofAllowance).value,
+        overlapStart, rw!.content_start)) {
         return "passage_enrichment attempt read_window skipped valid UTF-8 boundary at match start";
       }
     }
@@ -322,86 +344,56 @@ function verifySingleEnrichmentAttempt(
       occUnreadEnd: unreadOccSpan.end,
       overlapStart,
       overlapEnd,
-      wantInlineFragment: inlineRead,
+      wantInlineFragment: canTryFragment,
       delivered
-    }, (offset, byteLimit) => readBoundSourceWindow(sourceTarget, offset, byteLimit));
-    boundSlice = verified?.sourceWindow;
-    const matches = (window: ReadableSourceWindow | undefined) =>
-      window?.content_start === rw.content_start && window.content_end === rw.content_end;
-    // A rejected attempt can stop at its first window if the live allowance could not fund the retry.
-    if (!matches(boundSlice) && (emitsOutput || !matches(verified?.initialWindow))) {
+    }, (offset, byteLimit) => {
+      if (readBoundSourceWindow === undefined || tracker.remainingWork < MIN_PASSAGE_SOURCE_READ_WORK) return null;
+      const read = readBoundSourceWindow(sourceTarget, offset, byteLimit, {
+        workLimit: tracker.remainingWork - PASSAGE_SOURCE_READ_FRAMING_WORK,
+        nativeByteLimit: tracker.availableSourceMemory
+      });
+      debitPassageReadWork(tracker, read.nativeWork, PASSAGE_SOURCE_READ_FRAMING_WORK);
+      return read.value;
+    });
+    const boundSlice = verified?.sourceWindow;
+    if (rw === undefined) return boundSlice === undefined ? null : "passage_enrichment attempt omitted available source window";
+    if (boundSlice === undefined || boundSlice.content_start !== rw.content_start || boundSlice.content_end !== rw.content_end) {
       return "passage_enrichment read_window differs from producer bounded source window";
     }
-    if (emitsOutput) {
-      expectedOpenAt = verified?.openAt;
-      if (expectedOpenAt === undefined) {
-        return "passage_enrichment attempt open_at cannot be verified against bound source";
-      }
-      if (attempt.open_at !== expectedOpenAt) {
-        return "passage_enrichment attempt open_at differs from bound source boundary";
-      }
+    if (emitsOutput && attempt.open_at !== verified?.openAt) {
+      return "passage_enrichment attempt open_at differs from bound source boundary";
     }
-  }
-  if (attempt.accepted_fragment !== undefined) {
-    const frag = attempt.accepted_fragment;
-    if (unreadOccSpan === undefined || rw === undefined || boundSlice === undefined || expectedOpenAt === undefined || acceptedCap === undefined) {
-      return "passage_enrichment attempt accepted_fragment missing verified window";
-    }
-    const rwBuf = Buffer.from(boundSlice.content, "utf8");
-    const expectedFrag = sliceOccurrenceFragment({
-      contentStart: rw.content_start,
-      contentBuf: rwBuf,
-      occStart: Math.max(unreadOccSpan.start, rw.content_start),
-      occEnd: Math.min(unreadOccSpan.end, rw.content_end),
-      openAt: expectedOpenAt,
-      match: attempt.match,
-      cap: acceptedCap,
-      role: attempt.verified_occurrence?.recorded_role ?? null,
-      windowComplete: boundSlice.content_complete
-    });
-    if (
-      expectedFrag === undefined ||
-      frag.start_byte !== expectedFrag.start_byte ||
-      frag.end_byte !== expectedFrag.end_byte ||
-      frag.bytes !== expectedFrag.end_byte - expectedFrag.start_byte ||
-      fieldContractSha256(expectedFrag.text) !== frag.text_sha256 ||
-      (frag.content_complete === true) !== (expectedFrag.content_complete === true)
-    ) {
-      return "passage_enrichment attempt accepted_fragment differs from producer slicer";
-    }
-    deliveredByRoot.set(rootKey, mergeIntervals([...delivered, { start: frag.start_byte, end: frag.end_byte }]));
-    if (frag.content_complete === true) {
-      const prevComplete = completeEndByRoot.get(rootKey);
-      if (prevComplete === undefined || frag.end_byte > prevComplete) {
-        completeEndByRoot.set(rootKey, frag.end_byte);
+    const measurement = replayAttemptMeasurements(replay, attempt, boundSlice, verified?.openAt);
+    if ("error" in measurement) return measurement.error;
+    const frag = measurement.fragment;
+    if (frag !== undefined) {
+      replay.acceptedFragmentsByRoot.add(rootKey);
+      deliveredByRoot.set(rootKey, mergeIntervals([...delivered, { start: frag.start_byte, end: frag.end_byte }]));
+      if (frag.content_complete === true) {
+        completeEndByRoot.set(rootKey, Math.max(completeEnd ?? 0, frag.end_byte));
       }
     }
   }
   return null;
 }
 
-/** Deterministic validation of enrichment attempts and `by_entry_key` against settled index entries and coverage evolution. */
-export function verifyEnrichmentEntriesAgainstAttempts(
+/** Reconstruct the producer's prepared map before handler settlement can trim delivery. */
+export function replayPreparedPassageEnrichment(
   settledIndex: InformationIndex,
   baseResults: ReturnType<typeof encodeIndexResults>,
-  byEntryKey: Readonly<Record<string, PassageItemEnrichment>>,
   attempts: readonly PassagePageEnrichmentAttempt[],
+  budget: Pick<AttemptReplay, "baseWire" | "tracker">,
   readBoundOccurrences?: BoundOccurrenceReader,
   readBoundSourceWindow?: BoundSourceWindowReader
-): string | null {
+): string | Readonly<Record<string, PassageItemEnrichment>> {
   const entryByKey = new Map<string, IndexEntrySlot>(
     settledIndex.entries.map((entry, idx) => [indexEntryCacheKey(entry), { entry, idx }] as const)
   );
-  const collected = collectKnownOccurrencesByRoot(attempts, entryByKey, readBoundOccurrences);
-  if (!collected.ok) return collected.reason;
+  const replay: AttemptReplay = { ...budget, readBoundOccurrences, readBoundSourceWindow, prepared: {},
+    acceptedFragmentsByRoot: new Set(), inventoryCache: new Map() };
   const { deliveredByRoot, completeEndByRoot } = collectDeliveredIntervalsByRoot(settledIndex.entries, baseResults);
-  const attemptByKey = new Map<string, PassagePageEnrichmentAttempt>();
-  const attemptFragmentsByRoot = new Map<string, number>();
   let lastEntryIdx = -1;
   for (const attempt of attempts) {
-    if (attemptByKey.has(attempt.entry_key)) {
-      return "passage_enrichment duplicate attempt entry_key";
-    }
     const found = entryByKey.get(attempt.entry_key);
     if (found === undefined) {
       return "passage_enrichment attempt references unknown index entry";
@@ -416,71 +408,9 @@ export function verifyEnrichmentEntriesAgainstAttempts(
       baseResults[found.idx]?.payload_available === true,
       deliveredByRoot,
       completeEndByRoot,
-      collected.byRoot,
-      readBoundSourceWindow
+      replay
     );
     if (attemptError !== null) return attemptError;
-    if (attempt.accepted_fragment !== undefined && found.entry.target.kind === "source_evidence") {
-      const rootKey = sourceEvidenceRootKey(found.entry.target);
-      const count = (attemptFragmentsByRoot.get(rootKey) ?? 0) + 1;
-      if (count > 1) return "passage_enrichment attempts exceed one fragment per root";
-      attemptFragmentsByRoot.set(rootKey, count);
-    }
-    attemptByKey.set(attempt.entry_key, attempt);
   }
-  const fragmentsByRoot = new Map<string, number>();
-  for (const [entryKey, entryEnrich] of Object.entries(byEntryKey)) {
-    const found = entryByKey.get(entryKey);
-    if (found === undefined) {
-      return "passage_enrichment references unknown index entry";
-    }
-    const entry = found.entry;
-    const hasFrags = entryEnrich.extra_fragments !== undefined && entryEnrich.extra_fragments.length > 0;
-    if (entryEnrich.open_at === undefined && !hasFrags) {
-      return "passage_enrichment entry is empty";
-    }
-    const attempt = attemptByKey.get(entryKey);
-    if (attempt === undefined) {
-      return "passage_enrichment entry missing corresponding attempt";
-    }
-    if (attempt.verified_occurrence === undefined) {
-      return "passage_enrichment emitted without verified_occurrence";
-    }
-    const occ = attempt.verified_occurrence;
-    if (entryEnrich.open_at !== undefined) {
-      if (!isNonNegSafeInt(entryEnrich.open_at) || attempt.open_at === undefined || entryEnrich.open_at !== attempt.open_at) {
-        return "passage_enrichment open_at differs from attempt";
-      }
-    }
-    if (hasFrags) {
-      if (entryEnrich.extra_fragments!.length > 1 || attempt.accepted_fragment === undefined) {
-        return "passage_enrichment fragment missing accepted_fragment attempt";
-      }
-      const frag = entryEnrich.extra_fragments![0]!;
-      const expected = attempt.accepted_fragment;
-      if (
-        !isNonNegSafeInt(frag.start_byte) ||
-        !isNonNegSafeInt(frag.end_byte) ||
-        typeof frag.text !== "string" ||
-        frag.start_byte !== expected.start_byte ||
-        frag.end_byte !== expected.end_byte ||
-        frag.end_byte - frag.start_byte !== expected.bytes ||
-        Buffer.byteLength(frag.text, "utf8") !== expected.bytes ||
-        fieldContractSha256(frag.text) !== expected.text_sha256 ||
-        (frag.content_complete === true) !== (expected.content_complete === true)
-      ) {
-        return "passage_enrichment fragment differs from accepted_fragment";
-      }
-      if ((frag.recorded_role ?? null) !== occ.recorded_role) {
-        return "passage_enrichment fragment role differs from verified_occurrence";
-      }
-      if (entry.target.kind === "source_evidence") {
-        const rootKey = sourceEvidenceRootKey(entry.target);
-        const count = (fragmentsByRoot.get(rootKey) ?? 0) + 1;
-        if (count > 1) return "passage_enrichment exceeds one fragment per root";
-        fragmentsByRoot.set(rootKey, count);
-      }
-    }
-  }
-  return null;
+  return replay.prepared;
 }
