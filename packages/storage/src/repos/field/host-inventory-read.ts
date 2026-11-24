@@ -64,7 +64,7 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
     const row = cachedReadStatement(database, `WITH _inv_limit(max_bytes) AS (VALUES (?))
       SELECT ${COLUMNS.map(column =>
         `CASE WHEN (${metadataSize}) <= (SELECT max_bytes FROM _inv_limit) THEN ${boundedTextExpr(value(column))} END AS ${column}`).join(",")},
-      (${metadataSize}) AS metadata_bytes, source_body IS NOT NULL AS retained,
+      (${metadataSize}) AS metadata_bytes, typeof(source_body) = 'text' AS retained,
       CASE WHEN (${metadataSize}) <= (SELECT max_bytes FROM _inv_limit) THEN (
         SELECT current.record_id = source_records.record_id FROM source_records current INDEXED BY idx_source_records_current
           WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id

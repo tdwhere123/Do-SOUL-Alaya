@@ -44,8 +44,14 @@ allowance: SourceRecordReadAllowance = {}) {
     ${boundedTextBlobExpr("origin.record_id", 71)} AS identity,
     ${boundedTextBlobExpr("origin.workspace_id", 256)} AS workspace_id,
     ${boundedTextBlobExpr("origin.scope_class", 32)} AS scope_class,
-    ${boundedTextBlobExpr(repKindExpr, 32)} AS representation_kind,
-    octet_length(origin.source_body) IS NOT NULL AS body_available,
+    CASE
+      WHEN origin.source_representation_json IS NULL THEN NULL
+      WHEN typeof(origin.source_representation_json) != 'text'
+        OR octet_length(origin.source_representation_json) > ${SOURCE_RECORD_METADATA_BYTE_MAX}
+        OR json_valid(origin.source_representation_json) != 1 THEN 1
+      ELSE ${boundedTextBlobExpr(repKindExpr, 32)}
+    END AS representation_kind,
+    typeof(origin.source_body) = 'text' AS body_available,
     (SELECT ${boundedTextBlobExpr("record_id", 71)} FROM source_records INDEXED BY idx_source_records_current
       WHERE workspace_id = origin.workspace_id AND source_id = origin.source_id
       ORDER BY ${currentOrder} LIMIT 1) AS current_identity

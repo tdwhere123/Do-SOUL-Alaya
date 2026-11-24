@@ -5,6 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalJson, describeHostStructure, hashSourceRecordId, type HostOccurrenceInventory } from "@do-soul/alaya-protocol";
 import { SqliteFieldEraseBarrierRepo } from "../../../repos/field/erase-repo.js";
 import type { HostInventoryReadInput } from "../../../repos/field/host-inventory-read.js";
+import {
+  CURRENT_SOURCE_RECORD_ORDER,
+  readSourceProjectionDependencies
+} from "../../../repos/field/source-representation-read.js";
 import { SqliteFieldSourceRecordRepo } from "../../../repos/field/source-repo.js";
 import { guardSourceIndexTarget } from "../../../repos/source-index/native-source.js";
 import { SqliteSourceIndexRepository } from "../../../repos/source-index/source-index-repo.js";
@@ -441,5 +445,36 @@ describe("guarded statement and host-inventory compiled reads", () => {
       authorizedScopes: null,
       ...HOST_ALLOWANCE
     }).status).toBe("unknown");
+
+    // Changing only an origin's source_representation_json storage class from TEXT to BLOB must make
+    // canonical-projection dependency eligibility unavailable and prevent bounded projection body reads.
+    const blobDepEnv = setup();
+    const blobDepOrigin = publishSource(blobDepEnv, "Origin dependency body", "blob-dep-origin");
+    const blobDepProj = publishSource(blobDepEnv, "Origin dependency body", "blob-dep-proj", {
+      recorded_at: "2026-08-17T00:00:01.000Z",
+      source_representation: { kind: "canonical_projection", source_record_ids: [blobDepOrigin.record_id] }
+    });
+    expect(readSourceProjectionDependencies(blobDepEnv.database, blobDepProj, CURRENT_SOURCE_RECORD_ORDER)).toMatchObject({
+      available: true, unavailable: false
+    });
+    expect(blobDepEnv.records.findCurrentBounded(WORKSPACE, blobDepProj.source_id, 64)?.record?.source_body).toBe("Origin dependency body");
+    blobDepEnv.database.connection.prepare(
+      "UPDATE source_records SET source_representation_json = CAST(source_representation_json AS BLOB) WHERE workspace_id = ? AND record_id = ?"
+    ).run(WORKSPACE, blobDepOrigin.record_id);
+    expect(blobDepEnv.database.connection.prepare(
+      "SELECT typeof(source_representation_json) AS kind FROM source_records WHERE workspace_id = ? AND record_id = ?"
+    ).get(WORKSPACE, blobDepOrigin.record_id)).toEqual({ kind: "blob" });
+    expect(readSourceProjectionDependencies(blobDepEnv.database, blobDepProj, CURRENT_SOURCE_RECORD_ORDER)).toMatchObject({
+      available: false, unavailable: true
+    });
+    expect(blobDepEnv.records.readHostInventory({
+      workspaceId: WORKSPACE,
+      recordId: blobDepProj.record_id,
+      sourceVersion: blobDepProj.source_version,
+      contentDigest: blobDepProj.content_digest,
+      authorizedScopes: null,
+      ...HOST_ALLOWANCE
+    }).status).toBe("unavailable");
+    expect(blobDepEnv.records.findCurrentBounded(WORKSPACE, blobDepProj.source_id, 64)?.record?.source_body).toBeNull();
   });
 });
