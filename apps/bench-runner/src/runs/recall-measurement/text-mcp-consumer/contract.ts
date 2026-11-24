@@ -233,6 +233,7 @@ export type TextMcpModelResult = Readonly<{
   text: string; finishReason: string | null;
   toolCalls?: unknown;
   messageContent?: string | null;
+  refusal?: string | null;
 }>;
 export type TextMcpScriptedPort = Readonly<{
   complete(request: TextMcpModelRequest): TextMcpModelResult | Promise<TextMcpModelResult>;

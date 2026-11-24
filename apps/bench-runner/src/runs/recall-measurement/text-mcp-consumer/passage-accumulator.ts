@@ -1,6 +1,7 @@
 import { AlayaError, canonicalJson, quotePassageText, sourceDisclosure, SourceDisclosureSchema, type PassageItem } from "@do-soul/alaya-protocol";
 import { projectModelFacingToolResult } from "./single-copy-projection.js";
 import { parseJsonRecord } from "./action-protocol.js";
+import { passageReadMatchesRequest } from "./passage-projection.js";
 
 export const ANSWER_SYSTEM_UNIVERSAL =
   "Answer the user's question grounded strictly in the provided sources.\n" +
@@ -21,14 +22,17 @@ type Observation = {
   qualifications: Row;
 };
 type DirectoryStatement = { address: Address; statement: Row };
-type Acquisitions = { observations: Observation[]; directory: DirectoryStatement[]; governed: Row[] };
+type Acquisitions = {
+  observations: Observation[]; directory: DirectoryStatement[]; governed: Row[];
+  pageQualifications: Map<string, Row>;
+};
 type Source = {
   key: string; intervals: Interval[]; observations: Observation[];
   leadingGapEnd: number; moreAfter: MoreAfter;
 };
 
 export function accumulatePassageContext(events: readonly Row[], options: { workspaceId?: string } = {}) {
-  const additions: Acquisitions = { observations: [], directory: [], governed: [] };
+  const additions: Acquisitions = { observations: [], directory: [], governed: [], pageQualifications: new Map() };
   const metrics = {
     recall_calls: 0, open_attempts: 0, open_successes: 0, open_zero_byte_successes: 0,
     public_errors: 0, failed_calls: 0, model_facing_recall_bytes: 0, model_facing_open_bytes: 0,
@@ -62,7 +66,8 @@ export function accumulatePassageContext(events: readonly Row[], options: { work
   metrics.total_covered_utf8_bytes = sources.reduce((sum, source) => sum + coveredBytes(source.intervals), 0);
   metrics.leading_gap_count = sources.filter(source => source.leadingGapEnd > 0).length;
   metrics.directory_remaining_count = directory.length;
-  return { sources, directory, governed: additions.governed, metrics };
+  return { sources, directory, governed: additions.governed,
+    page_qualifications: [...additions.pageQualifications.values()], metrics };
 }
 
 function readReply(event: Row): { output?: Row; visibleBytes: number } {
@@ -80,9 +85,8 @@ function readReply(event: Row): { output?: Row; visibleBytes: number } {
     if (projection.output.passage_kind !== expected || args?.response_view !== "passage") {
       conflict("passage does not bind its MCP request");
     }
-    if (projection.output.passage_kind === "read" && args.delivery_id !== undefined &&
-        (projection.output.delivery_id !== args.delivery_id || projection.output.label !== args.label)) {
-      conflict("passage read returned a different delivery or label");
+    if (projection.output.passage_kind === "read" && !passageReadMatchesRequest(projection.output, args)) {
+      conflict("passage read returned a different address");
     }
     return { visibleBytes, output: projection.output };
   }
@@ -104,6 +108,7 @@ function readReply(event: Row): { output?: Row; visibleBytes: number } {
 
 function acquireReply(into: Acquisitions, recall: boolean, output: Row, args: Row): boolean {
   const index = record(output.index);
+  if (recall) acquirePageQualifications(into, output, index);
   const address: Address = {
     delivery: string(output.delivery_id) ?? string(args.delivery_id),
     label: string(output.label) ?? string(args.label),
@@ -131,6 +136,20 @@ function acquireReply(into: Acquisitions, recall: boolean, output: Row, args: Ro
   });
   acquireDirectory(into, address, output.member_index);
   return false;
+}
+
+function acquirePageQualifications(into: Acquisitions, output: Row, index: Row | undefined): void {
+  const details = {
+    active_constraints: output.active_constraints,
+    active_constraints_count: output.active_constraints_count,
+    active_constraints_completeness: output.active_constraints_completeness,
+    degradation_reason: output.degradation_reason,
+    completeness: output.completeness ?? index?.completeness,
+    order_status: output.order_status ?? index?.order_status
+  };
+  if (Object.values(details).some(value => value !== undefined)) {
+    into.pageQualifications.set(canonicalJson(details), details);
+  }
 }
 
 function acquireLegacyOpen(into: Acquisitions, output: Row, args: Row, address: Address): boolean {
@@ -297,7 +316,7 @@ function rootKey(address: Address, workspaceId?: string): string | undefined {
   const workspace = string(target?.workspace_id) ?? workspaceId;
   const parts = [workspace, target?.root_kind, target?.root_id, target?.source_version, target?.content_digest];
   return parts.every(part => typeof part === "string" && part.length > 0)
-    ? canonicalJson(["source", ...parts, address.asOf ?? null]) : undefined;
+    ? canonicalJson(["source", ...parts, target?.evidence_object_id ?? null, address.asOf ?? null]) : undefined;
 }
 
 function labelKey({ delivery, label }: Address): string | undefined {
@@ -351,12 +370,43 @@ function coveredBytes(intervals: readonly Interval[]): number {
 }
 
 export function renderAccumulatedPassageContext(accumulated: ReturnType<typeof accumulatePassageContext>): string {
+  const qualifications = new Set(accumulated.page_qualifications.map(renderPageQualifications).filter(Boolean));
   const sources = accumulated.sources.map(renderSource);
   const directory = accumulated.directory.map(({ address, statement }) =>
     `[DIRECTORY STATEMENT | unopened | label=${quotePassageText(address.label ?? "")}]\n  > ${quotePassageText(canonicalJson(statement))}`);
   const governed = accumulated.governed.map(row =>
     `[GOVERNED OBJECT]\n  > ${quotePassageText(canonicalJson(row))}`);
-  return [...sources, ...directory, ...governed].join("\n\n");
+  return [...qualifications, ...sources, ...directory, ...governed].join("\n\n");
+}
+
+function renderPageQualifications(details: Row): string {
+  const lines: string[] = [];
+  const note = (field: string, value: string) => lines.push(`  ! ${quotePassageText(`${field}: ${value}`)}`);
+  const degradation = string(details.degradation_reason), order = string(details.order_status);
+  if (degradation !== undefined) note("degradation_reason", degradation);
+  if (order !== undefined && order !== "complete") note("order_status", order);
+  const completeness = record(details.completeness);
+  if (completeness !== undefined) {
+    for (const key of ["logical_index", "observed_coverage", "interpretation_coverage", "transport", "payload",
+      "representation", "claim_coverage", "explanation_coverage", "order_coverage", "pending_computation"]) {
+      const status = completeness[key];
+      if (typeof status === "string" && status !== "complete" && status !== "not_applicable") {
+        note(`completeness.${key}`, status);
+      }
+    }
+  }
+  const constraints = rows(details.active_constraints);
+  const count = typeof details.active_constraints_count === "number" ? details.active_constraints_count : constraints.length;
+  if (count > 0 || constraints.length > 0) {
+    lines.push(`[ACTIVE CONSTRAINTS | count=${count}]`);
+    for (const constraint of constraints) {
+      if (typeof constraint.content === "string") {
+        note(`[${constraint.object_kind}:${constraint.object_id}]`, constraint.content);
+      }
+    }
+  }
+  if (details.active_constraints_completeness === "incomplete") note("active_constraints_completeness", "incomplete");
+  return lines.join("\n");
 }
 
 function renderSource(source: Source, ordinal: number): string {

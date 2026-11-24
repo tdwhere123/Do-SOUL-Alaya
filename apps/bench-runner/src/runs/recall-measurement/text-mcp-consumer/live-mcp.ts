@@ -8,7 +8,7 @@ import {
   type TextMcpDispatch, type TextMcpLiveSurface, type TextMcpResponseState
 } from "./contract.js";
 import { projectModelFacingToolResult } from "./single-copy-projection.js";
-import { passageTag } from "./passage-projection.js";
+import { passageReadMatchesRequest, passageTag } from "./passage-projection.js";
 
 export async function snapshotLiveMcpSurface(client: Client): Promise<TextMcpLiveSurface> {
   const instructions = client.getInstructions();
@@ -65,8 +65,9 @@ function classifyEnvelope(response: unknown, tool: string, args: Record<string, 
   if (projection.kind === "passage_text") {
     const expected = tool === "soul.recall" ? "page" : tool === "soul.open_pointer" ? "read" : undefined;
     if (args.response_view !== "passage" || projection.output.passage_kind !== expected) return "invalid_response";
-    if (projection.output.passage_kind === "read" && args.delivery_id !== undefined &&
-        (projection.output.delivery_id !== args.delivery_id || projection.output.label !== args.label)) return "invalid_response";
+    if (projection.output.passage_kind === "read" && !passageReadMatchesRequest(projection.output, args)) {
+      return "invalid_response";
+    }
     return "received";
   }
   return "invalid_response";

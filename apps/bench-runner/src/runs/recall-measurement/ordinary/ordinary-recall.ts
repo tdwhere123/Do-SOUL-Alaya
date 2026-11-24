@@ -12,13 +12,14 @@ import { FirstExposurePageSchema, type FirstExposurePage } from "../../measureme
 import { ConditionalFieldExecutionReceiptSchema, executionBindingMismatch } from "../../measurement/conditional-field-request-binding.js";
 import {
   OrdinaryRecallArchiveConfigSchema, ORDINARY_RECALL_MULTI_SOURCE_CAPTURE_CONTRACT,
+  ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION,
   nativeRecallArchiveSemantics, OrdinaryRecallContextSchema, OrdinaryRecallEnvelopeSchema,
   OrdinaryRecallObservationSchema, OrdinaryRecallPreparationSchema, OrdinaryRecallProcessResultSchema,
   OrdinaryRecallRequestRecordSchema, OrdinaryRecallReservationSchema, OrdinaryRecallShutdownSchema,
   OrdinaryRecallWireRecordSchema, OrdinaryRecallMultiSourceObservationSchema, installedRecallProtocolVersion, type OrdinaryRecallArchiveConfig, type OrdinaryRecallContext,
   type OrdinaryRecallEnvelope, type OrdinaryRecallRequestRecord, type OrdinaryRecallWireRecord
 } from "./ordinary-recall-contract.js";
-import { terminal, verifyOrdinaryRecallDelivery } from "./ordinary-recall-delivery.js";
+import { recallDeliveryPage, terminal, verifyOrdinaryRecallDelivery } from "./ordinary-recall-delivery.js";
 import { verifyOrdinaryMultiSourceDelivery } from "./ordinary-multi-source-delivery.js";
 import { projectModelFacingToolResult } from "../text-mcp-consumer/single-copy-projection.js";
 import { passageTag } from "../text-mcp-consumer/passage-projection.js";
@@ -59,7 +60,7 @@ export function inspectOrdinaryRecallObservation(observationRoot: string) {
     : !closed || calls.some(call => call.responseState === "unknown") ? "unknown" as const
     : delivery.complete ? "complete" as const
       : delivery.successfulExposures > 0 ? "partial" as const
-        : calls.some(call => call.responseState !== "success" || call.output?.index !== undefined && terminal(call.output.index))
+        : calls.some(call => call.responseState !== "success" || terminal(recallDeliveryPage(call)))
           ? "failed" as const : completeEmptyMembership(calls) ? "empty" as const : "unknown" as const;
   const evidence = { contract: config.capture_contract === ORDINARY_RECALL_MULTI_SOURCE_CAPTURE_CONTRACT
     ? "ordinary-recall-public-observation-v2" as const : "ordinary-recall-public-observation-v1" as const,
@@ -238,12 +239,20 @@ function decodeEnvelope(envelope: OrdinaryRecallEnvelope | null, transportError:
   protocolVersion: OrdinaryRecallArchiveConfig["protocol_package_version"], request: OrdinaryRecallRequestRecord) {
   if (envelope === null) return { responseState: transportError === undefined ? "unknown" as const : "transport_error" as const,
     output: null, transportError: transportError ?? null };
-  const negotiated = request.arguments.response_view === "passage";
-  if (!negotiated && passageTag(envelope)) conflict("unnegotiated passage response");
-  if (negotiated && (envelope.isError !== true || passageTag(envelope))) {
+  const negotiated = request.arguments.response_view === "passage", tagged = passageTag(envelope);
+  if (!negotiated && tagged) conflict("unnegotiated passage response");
+  const nativeSemantics = nativeRecallArchiveSemantics(protocolVersion);
+  if (negotiated && (envelope.isError !== true || tagged)) {
+    // The archive contract admits explicitly reviewed producers only.
+    if (protocolVersion !== ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION) conflict("archive producer does not support passage");
     const projected = projectModelFacingToolResult(envelope);
     if (projected.kind !== "passage_text" || projected.output.passage_kind !== "page") {
       conflict("invalid negotiated passage response");
+    }
+    const { protocol_version, continuation } = projected.output;
+    if (protocol_version !== undefined && protocol_version !== 1 ||
+        nativeSemantics !== undefined && continuation != null && !nativeContinuationMatches(continuation, nativeSemantics)) {
+      conflict("native passage output does not match its supported public contract");
     }
     return { responseState: "success" as const, output: null, passageOutput: projected.output, transportError: null };
   }
@@ -273,16 +282,21 @@ function decodeEnvelope(envelope: OrdinaryRecallEnvelope | null, transportError:
   if (major < 44) {
     same(output, current, "public output cannot be normalized during archive admission");
   }
-  const nativeSemantics = nativeRecallArchiveSemantics(protocolVersion);
   if (nativeSemantics !== undefined) {
     const index = output.index, continuation = index?.continuation;
     if (output.protocol_version !== 1 || index?.result_version !== nativeSemantics ||
-        continuation != null && (continuation.result_version !== index.result_version ||
-          continuation.enumeration_policy !== "native_query" || continuation.result_kind_view !== "source_only")) {
+        continuation != null && !nativeContinuationMatches(continuation, nativeSemantics)) {
       conflict("native producer output does not match its supported public contract");
     }
   }
   return { responseState: "success" as const, output, transportError: null };
+}
+
+function nativeContinuationMatches(
+  continuation: NonNullable<SoulRecallPassageResponse["continuation"]>, semantics: string
+): boolean {
+  return continuation.result_version === semantics && continuation.enumeration_policy === "native_query" &&
+    continuation.result_kind_view === "source_only";
 }
 
 class CaptureArchive {

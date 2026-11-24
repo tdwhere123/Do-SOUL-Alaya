@@ -4,6 +4,9 @@ import {
 
 export const passageClock = "2025-01-01T01:00:00.000Z";
 export const passageDelivery = "delivery_test";
+export const passageSourceTarget = {
+  root_kind: "source_record", root_id: "source-1", source_version: "v1", content_digest: `sha256:${"a".repeat(64)}`
+} as const;
 
 export function sourcePassage(text: string, start = 0, moreAfter: boolean | "unknown" = false): PassageSourceItem {
   const end = start + Buffer.byteLength(text);
@@ -40,13 +43,16 @@ export function passageRead(item: SoulOpenPointerPassageResponse["item"],
 export function passageEnvelope(output: SoulRecallPassageResponse | SoulOpenPointerPassageResponse) {
   const tool = output.passage_kind === "page" ? "soul.recall" : "soul.open_pointer";
   return {
-    content: [{ type: "text", text: renderPassageToolOutputText(output) }],
+    content: [{ type: "text" as const, text: renderPassageToolOutputText(output) }],
     structuredContent: { ok: true, tool_name: tool, output }
   };
 }
 
 export function passageEvent(output: SoulRecallPassageResponse | SoulOpenPointerPassageResponse) {
   const envelope = passageEnvelope(output);
-  return { kind: "mcp_call", tool: envelope.structuredContent.tool_name, arguments: { response_view: "passage" },
+  const address = output.passage_kind === "page" ? {} : output.delivery_id !== undefined
+    ? { delivery_id: output.delivery_id, label: output.label }
+    : output.item.kind === "source_passage" ? { source_target: output.item.source_target } : { object_id: output.item.object_id };
+  return { kind: "mcp_call", tool: envelope.structuredContent.tool_name, arguments: { response_view: "passage", ...address },
     response_state: "received", envelope };
 }

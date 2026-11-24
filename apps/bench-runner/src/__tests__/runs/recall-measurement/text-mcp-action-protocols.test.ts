@@ -10,12 +10,15 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { soulToolJsonSchemas } from "@do-soul/alaya-protocol";
 import { withSemanticChainDaemon } from "../../../runs/recall-measurement/contract.js";
 import { bindTextMcpGatewayBody, decodeTextMcpAction, encodeTextMcpRequest } from "../../../runs/recall-measurement/text-mcp-consumer/codec.js";
-import { applyRecallDispatchDefaults } from "../../../runs/recall-measurement/text-mcp-consumer/caller-capability-profile.js";
+import { applyRecallDispatchDefaults, recallDispatchEventFields,
+  resolveTextMcpRecallDispatch } from "../../../runs/recall-measurement/text-mcp-consumer/caller-capability-profile.js";
 import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mcp-consumer/execute.js";
 import { dispatchTextMcpRead } from "../../../runs/recall-measurement/text-mcp-consumer/live-mcp.js";
+import { decodeNativeTextMcpTurn } from "../../../runs/recall-measurement/text-mcp-consumer/native-tools.js";
+import { accumulatePassageContext } from "../../../runs/recall-measurement/text-mcp-consumer/passage-accumulator.js";
 import { projectModelFacingToolResult } from "../../../runs/recall-measurement/text-mcp-consumer/single-copy-projection.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
-import { passageEnvelope, passagePage, passageRead, sourcePassage } from "./passage-fixtures.test-support.js";
+import { passageEnvelope, passagePage, passageRead, passageSourceTarget, sourcePassage } from "./passage-fixtures.test-support.js";
 
 const surface = {
   instructions_status: "absent" as const, instructions: null, version: null, capabilities: null,
@@ -91,6 +94,29 @@ it("applies the passage default to both tools and pins the compact arm to full o
     .toEqual({ response_view: "full" });
   expect(applyRecallDispatchDefaults("soul.open_pointer", { response_view: "passage" }, { response_view: "full", pin_response_view: true }))
     .toEqual({ response_view: "full" });
+});
+
+it.each(["soul.recall", "soul.open_pointer"])("pins %s to full when the requested arm omits the view", tool => {
+  const rawArguments = { response_view: "passage" };
+  const defaults = { pin_response_view: true };
+  expect(applyRecallDispatchDefaults(tool, rawArguments, defaults)).toEqual({ response_view: "full" });
+  const resolved = resolveTextMcpRecallDispatch({ tool, profile: undefined, rawArguments, defaults });
+  expect(resolved.kind).toBe("dispatch");
+  if (resolved.kind === "dispatch") {
+    expect(recallDispatchEventFields(resolved)).toEqual({
+      raw_arguments: { response_view: "passage" }, effective_arguments: { response_view: "full" }
+    });
+  }
+});
+
+it("distinguishes native refusals and missing content from native answers", () => {
+  const stopped = { finishReason: "stop", text: "", messageContent: null };
+  expect(decodeNativeTextMcpTurn({ ...stopped, refusal: "I cannot assist" }))
+    .toEqual([{ kind: "invalid_action", reason: "model_refusal" }]);
+  expect(decodeNativeTextMcpTurn(stopped))
+    .toEqual([{ kind: "invalid_action", reason: "missing_native_answer_content" }]);
+  expect(decodeNativeTextMcpTurn({ ...stopped, text: "Aster.", messageContent: "Aster." }))
+    .toEqual([{ kind: "answer", text: "Aster." }]);
 });
 
 const nullableRecall = {
@@ -265,6 +291,57 @@ it("fails closed on a tampered passage at real MCP dispatch and returns the phys
       expect(result).toMatchObject({ response_state: "invalid_response", envelope: {
         content: [{ type: "text", text: "tampered bytes" }], structuredContent: { output: { response_view: "passage" } }
       } });
+    } finally { spy.mockRestore(); }
+  });
+});
+
+it("enforces the open pointer address at live admission and on settled replay", async () => {
+  await withSemanticChainDaemon(base.config, join(base.root, "passage-open-binding"), async daemon => {
+    const context = { workspaceId: base.config.workspace_id };
+    const replay = base.native.admitted.replay.rows[0]!.response;
+    const target = replay?.operation === "recall" ? replay.results?.[0]?.target : undefined;
+    expect(target?.kind).toBe("source_evidence");
+    if (target?.kind !== "source_evidence") return;
+    const { kind: _kind, workspace_id: _workspace, span: _span, ...compactTarget } = target;
+    const direct = await dispatchTextMcpRead(daemon.mcpClient, "soul.open_pointer", {
+      response_view: "passage", source_target: compactTarget
+    });
+    expect(direct.response_state).toBe("received");
+    expect(accumulatePassageContext([{ kind: "mcp_call", ...direct }], context).metrics.open_successes).toBe(1);
+
+    const labeled = passageEnvelope(passageRead(sourcePassage("labeled")));
+    const { label: _label, ...item } = sourcePassage("direct");
+    const sourceTarget = { ...passageSourceTarget, evidence_object_id: "occurrence-1" };
+    const source = passageEnvelope(passageRead({ ...item, source_target: sourceTarget }));
+    const object = passageEnvelope(passageRead({ kind: "memory_entry", object_kind: "memory_entry", object_id: "entry", text: "governed" }));
+    const spy = vi.spyOn(daemon.mcpClient, "callTool");
+    try {
+      for (const { args, envelope, valid } of [
+        { args: { object_id: "entry" }, envelope: labeled, valid: false },
+        { args: { object_id: "other" }, envelope: object, valid: false },
+        { args: { source_target: sourceTarget }, envelope: labeled, valid: false },
+        { args: { source_target: { ...sourceTarget, evidence_object_id: "occurrence-2" } }, envelope: source, valid: false },
+        { args: { object_id: "entry" }, envelope: object, valid: true },
+        { args: { source_target: sourceTarget }, envelope: source, valid: true }
+      ]) {
+        spy.mockResolvedValueOnce(envelope);
+        const result = await dispatchTextMcpRead(daemon.mcpClient, "soul.open_pointer", { ...args, response_view: "passage" });
+        expect(result.response_state).toBe(valid ? "received" : "invalid_response");
+        const replay = () => accumulatePassageContext([{ kind: "mcp_call", ...result, response_state: "received" }], context);
+        if (valid) expect(replay().metrics.open_successes).toBe(1);
+        else expect(replay).toThrow(expect.objectContaining({ code: "CONFLICT" }));
+      }
+    } finally { spy.mockRestore(); }
+  });
+});
+
+it("rejects a text-only JSON passage claim without passage negotiation", async () => {
+  const envelope = { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, output: passagePage([]) }) }] };
+  await withSemanticChainDaemon(base.config, join(base.root, "text-only-passage"), async daemon => {
+    const spy = vi.spyOn(daemon.mcpClient, "callTool").mockResolvedValueOnce(envelope);
+    try {
+      expect(await dispatchTextMcpRead(daemon.mcpClient, "soul.recall", { query: "Project Aster?" }))
+        .toMatchObject({ response_state: "invalid_response", envelope });
     } finally { spy.mockRestore(); }
   });
 });

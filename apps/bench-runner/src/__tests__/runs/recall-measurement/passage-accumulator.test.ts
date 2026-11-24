@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import {
   accumulatePassageContext, ANSWER_SYSTEM_UNIVERSAL, buildCleanSynthesisPrompt, renderAccumulatedPassageContext
 } from "../../../runs/recall-measurement/text-mcp-consumer/passage-accumulator.js";
-import { passageClock, passageDelivery, passageEvent, passagePage, passageRead, sourcePassage } from "./passage-fixtures.test-support.js";
+import { passageClock, passageDelivery, passageEvent, passagePage, passageRead, passageSourceTarget, sourcePassage } from "./passage-fixtures.test-support.js";
 
 function span(text: string, start = 0, complete = false) {
   return { content_start: start, content_end: start + Buffer.byteLength(text), retained_extent: "body",
@@ -114,6 +114,18 @@ it("keeps repeated text from different labels, versions, clocks, and unlabeled a
     .toThrow(expect.objectContaining({ code: "CONFLICT", message: expect.stringContaining("rebound") }));
 });
 
+it("keeps otherwise identical passage reads for distinct evidence occurrences separate", () => {
+  const { label: _label, ...item } = sourcePassage("same");
+  const events = ["occurrence-1", "occurrence-2"].map(evidence_object_id =>
+    passageEvent(passageRead({ ...item, source_target: { ...passageSourceTarget, evidence_object_id } })));
+  const accumulated = accumulatePassageContext(events, { workspaceId: "workspace" });
+  expect(accumulated.metrics).toMatchObject({ source_count: 2, total_covered_utf8_bytes: 8 });
+  expect(accumulated.sources.map(source => source.intervals)).toEqual([
+    [{ start_byte: 0, end_byte: 4, text: "same" }],
+    [{ start_byte: 0, end_byte: 4, text: "same" }]
+  ]);
+});
+
 it("preserves unopened derivative attribution and governed objects with no body credit", () => {
   const directory = [{
     kind: "directory_statement", label: "R01", date: "2025-01-01",
@@ -152,4 +164,33 @@ it("keeps failed calls visible and builds synthesis from question, date and quot
   expect(prompt.userPrompt).toContain('recorded="2025-01-01T01:00:00.000Z"');
   expect(prompt.userPrompt).toContain("Question: Who spoke?");
   expect(JSON.stringify(prompt)).not.toMatch(/questionType|category|isAbstention|gold_answer|PRIVATE|SECRET/u);
+});
+
+it("preserves delivered page qualifications in clean synthesis and deduplicates repeated warnings", () => {
+  const qualifiers = {
+    active_constraints_completeness: "incomplete",
+    active_constraints_count: 2,
+    active_constraints: [{ object_id: "constraint-1", object_kind: "memory_entry",
+      content: "Quote the recorded speaker", dimension: "constraint", scope_class: "project",
+      governance_state: { claim_status: null, governance_class: null, source_channels: [] } }],
+    degradation_reason: "provider_unavailable",
+    order_status: "partial",
+    completeness: { schema_version: 1, logical_index: "partial", observed_coverage: "complete",
+      transport: "complete", payload: "partial", representation: "complete" }
+  } as const;
+  const passage = passageEvent(passagePage([], qualifiers));
+  const legacy = legacyEvent("soul.recall", { active_constraints_completeness: "incomplete", active_constraints_count: 2,
+    active_constraints: qualifiers.active_constraints, degradation_reason: qualifiers.degradation_reason,
+    index: { completeness: qualifiers.completeness, order_status: qualifiers.order_status }, results: [] });
+  const clean = passageEvent(passagePage([], { order_status: "complete", active_constraints_completeness: "complete" }));
+  const accumulated = accumulatePassageContext([passage, legacy, clean]);
+  expect(accumulated.page_qualifications).toContainEqual(expect.objectContaining(qualifiers));
+  const prompt = buildCleanSynthesisPrompt({ question: "Q?", questionDate: "2025-01-02", accumulated }).userPrompt;
+  expect(prompt.match(/active_constraints_completeness: incomplete/gu)).toHaveLength(1);
+  expect(prompt).toContain("[ACTIVE CONSTRAINTS | count=2]");
+  expect(prompt).toContain("Quote the recorded speaker");
+  expect(prompt).toContain("degradation_reason: provider_unavailable");
+  expect(prompt).toContain("order_status: partial");
+  expect(prompt).toContain("completeness.payload: partial");
+  expect(renderAccumulatedPassageContext(accumulatePassageContext([clean]))).toBe("");
 });

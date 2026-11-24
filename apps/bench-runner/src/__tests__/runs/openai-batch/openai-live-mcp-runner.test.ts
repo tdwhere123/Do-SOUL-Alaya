@@ -611,6 +611,32 @@ describe("OpenAI Live MCP Runner for Track 2", () => {
     }
   }, 120_000);
 
+  it.each([
+    { refusal: "I cannot assist", reason: "model_refusal" },
+    { refusal: undefined, reason: "missing_native_answer_content" }
+  ])("checkpoints a native stop with null content as $reason over HTTP", async ({ refusal, reason }) => {
+    workRoot = mkdtempSync(join(tmpdir(), "alaya-live-mcp-native-stop-"));
+    respondToChat = () => ({
+      message: { role: "assistant", content: null, refusal },
+      finish_reason: "stop"
+    });
+    const items = parseOpenAiLiveMcpItemsJsonl(JSON.stringify({
+      question_id: "native-stop", question_type: "single-session-user", gold_answer: "Aster",
+      question: base.queries[0]!.original_query, question_date: "2025-01-02", config: base.config,
+      action_protocol: "native_tools", tool_catalog_view: "callable_read_only",
+      ceilings: { max_model_turns: 2, max_tool_calls: 1, max_input_bytes: 100_000, max_output_bytes: 8_000, wall_ms: 30_000 }
+    }));
+    const spendCap: OpenAiLiveMcpSpendCap = { model: "gpt-4o-mini", endpoint, maxUsd: 1,
+      inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.6, maxOutputTokens: 256,
+      requestTimeoutMs: 5_000, maxRetries: 0, retryBaseMs: 5 };
+    const result = await runOpenAiLiveMcpCohort({ items, workRoot, spendCap, apiKey: SECRET_KEY });
+    const expected = { status: "incomplete", terminal: { outcome: "invalid_action", reason },
+      consumer_model_calls: 1, mcp_dispatches: 0 };
+    expect(result.rows).toMatchObject([expected]);
+    expect(JSON.parse(readFileSync(join(workRoot, "checkpoint.jsonl"), "utf8"))).toMatchObject(expected);
+    expect(chatCalls).toBe(1);
+  });
+
   it("counts ranked passage items and derivative directory entries in live telemetry", () => {
     const telemetry = summarizeLiveMcpEvents([{
       kind: "mcp_call", tool: "soul.recall", response_state: "received", arguments: { response_view: "passage" },

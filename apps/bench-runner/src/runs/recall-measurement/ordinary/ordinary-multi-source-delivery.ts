@@ -9,7 +9,8 @@ import { withCachedSqliteSnapshot } from "../../snapshot/bound-file.js";
 import type { FirstExposurePage } from "../../measurement/first-exposure-session.js";
 import { OrdinaryRecallMultiSourceObservationSchema, OrdinaryRecallSourceStateSchema,
   type OrdinaryRecallMultiSourceConfig } from "./ordinary-recall-contract.js";
-import { capturedSourceDisclosure, resolveCapturedSource, terminal, verifyCapturedSourceResult, verifyExposure } from "./ordinary-recall-delivery.js";
+import { capturedSourceDisclosure, resolveCapturedSource, terminal, verifyCapturedPassagePage, verifyCapturedSourceResult,
+  verifyExposure, verifyIssuedRecallContinuation } from "./ordinary-recall-delivery.js";
 import type { CapturedOrdinaryRecallCall } from "./ordinary-recall.js";
 import { hasDeliveredSourcePayload } from "../../measurement/source-delivery-visibility.js";
 
@@ -60,6 +61,7 @@ class MultiSourceDelivery {
         this.membership + this.payload > this.config.bounds.total_recall_calls) conflict("capture exceeded a shared call bound");
     this.verifyContext(call);
     if (call.output !== null) this.acceptOutput(call, call.output);
+    if (call.passageOutput !== undefined) verifyCapturedPassagePage(this.config, call, call.passageOutput);
     this.previous = call;
   }
 
@@ -82,12 +84,7 @@ class MultiSourceDelivery {
       if (continuation != null || payload_continuation != null || call.request.phase !== "membership") conflict("first call is not the frozen root request");
       return;
     }
-    const index = this.previous.output?.index;
-    if (index === undefined || index.continuation == null || terminal(index) || this.previous.responseState !== "success") {
-      conflict("later call has no live issued continuation in the previous public output");
-    }
-    same(continuation, index.continuation, "later call did not use the issued public continuation");
-    if (call.responseState === "success" && Date.parse(continuation!.expires_at) <= Date.parse(call.request.reserved_at)) conflict("successful public call used an expired continuation");
+    verifyIssuedRecallContinuation(this.previous, call);
     if (payload_continuation === undefined) {
       if (call.request.phase !== "membership" || this.membershipComplete) conflict("membership continued after its complete public page");
       return;

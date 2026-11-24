@@ -240,6 +240,7 @@ function decodeChatCompletion(body: Record<string, unknown>, native: boolean): T
     finishReason,
     ...(native ? {
       messageContent: typeof message.content === "string" ? message.content : null,
+      ...(typeof message.refusal === "string" && message.refusal.length > 0 ? { refusal: message.refusal } : {}),
       ...(message.tool_calls === undefined ? {} : { toolCalls: message.tool_calls })
     } : {})
   };

@@ -226,9 +226,11 @@ export function applyRecallDispatchDefaults(
     }
   }
   const { response_view: view, pin_response_view: pin } = defaults;
-  if (view !== undefined && (recall || view === "passage" || pin === true) &&
-      (pin === true || effective.response_view === undefined)) {
-    effective.response_view = !recall && view === "compact" ? "full" : view;
+  if (pin === true) {
+    const effectiveView = view ?? "full";
+    effective.response_view = !recall && effectiveView === "compact" ? "full" : effectiveView;
+  } else if (view !== undefined && (recall || view === "passage") && effective.response_view === undefined) {
+    effective.response_view = view;
   }
   return effective;
 }

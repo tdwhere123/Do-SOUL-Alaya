@@ -4,7 +4,7 @@ import { z } from "zod";
 import { StorageDatabase } from "@do-soul/alaya-storage";
 import { authorizeSemanticScope, fieldContractSha256, projectSourceDisclosure, resolveCurrentSource } from "@do-soul/alaya-core";
 import { AlayaError, encodeSourceDisclosure, sourceDisclosure, canonicalJson, sameSourceEvidenceRoot, sourceRecallTarget,
-  type SoulMemorySearchResponse, type SourceRecordIdentity, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
+  type SoulMemorySearchResponse, type SoulRecallPassageResponse, type SourceRecordIdentity, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
 import { sourceLookupStores } from "../../snapshot/source-records/publish.js";
 import { withCachedSqliteSnapshot } from "../../snapshot/bound-file.js";
 import { admitEmittedSourcePreview } from "../library-admission.js";
@@ -78,6 +78,9 @@ function verifySequence(config: OrdinaryRecallCaptureConfig, calls: readonly Cap
       if (context.workspaceId !== config.workspace_id || context.runId !== config.run_id) conflict("trusted workspace or run changed");
       if (previous?.contexts[0] !== undefined) same(context, previous.contexts[0], "trusted principal changed between calls");
     }
+    if (call.passageOutput !== undefined) {
+      verifyCapturedPassagePage(config, call, call.passageOutput, source);
+    }
     const output = call.output;
     if (output !== null) {
       const index = output.index;
@@ -133,21 +136,59 @@ function verifyCallRequest(config: OrdinaryRecallCaptureConfig, call: CapturedOr
     if (continuation != null || payload_continuation != null || call.request.phase !== "membership") conflict("first call is not the frozen root request");
     return;
   }
-  const index = previous.output?.index;
-  if (index === undefined || index.continuation == null || terminal(index) || previous.responseState !== "success") {
-    conflict("later call has no live issued continuation in the previous public output");
-  }
-  same(continuation, index.continuation, "later call did not use the issued public continuation");
-  if (call.responseState === "success" && Date.parse(continuation!.expires_at) <= Date.parse(call.request.reserved_at)) {
-    conflict("successful public call used an expired continuation");
-  }
+  verifyIssuedRecallContinuation(previous, call);
   if (payload_continuation === undefined) {
-    if (call.request.phase !== "membership" || previous.output!.results.length !== 0) conflict("membership continuation replaced a delivered source");
+    if (call.request.phase !== "membership" || (previous.output?.results.length ?? 0) !== 0) {
+      conflict("membership continuation replaced a delivered source");
+    }
   } else {
-    const entry = index.entries.find(row => row.target.kind === "source_evidence" && sameSourceEvidenceRoot(row.target, config.expected_target));
+    const entry = previous.output?.index?.entries.find(row =>
+      row.target.kind === "source_evidence" && sameSourceEvidenceRoot(row.target, config.expected_target));
     if (call.request.phase !== "payload" || entry === undefined || end === 0) conflict("payload request lacks a delivered source member");
     same(payload_continuation, { schema_version: 1, purpose: "payload_expansion", target: entry.target,
       start_offset: end, byte_budget: config.bounds.payload_byte_budget }, "payload request changed its issued target or offset");
+  }
+}
+
+export function recallDeliveryPage(call: CapturedOrdinaryRecallCall): ResponseIndex | SoulRecallPassageResponse | undefined {
+  return call.output?.index ?? call.passageOutput;
+}
+
+export function verifyIssuedRecallContinuation(previous: CapturedOrdinaryRecallCall, call: CapturedOrdinaryRecallCall): void {
+  const page = recallDeliveryPage(previous), issued = page?.continuation;
+  if (issued == null || terminal(page) || previous.responseState !== "success") {
+    conflict("later call has no live issued continuation in the previous public output");
+  }
+  same(call.request.arguments.continuation, issued, "later call did not use the issued public continuation");
+  if (call.responseState === "success" && Date.parse(issued.expires_at) <= Date.parse(call.request.reserved_at)) {
+    conflict("successful public call used an expired continuation");
+  }
+}
+
+/** Passage membership has no full index or first-exposure receipt to admit for scoring. */
+export function verifyCapturedPassagePage(config: OrdinaryRecallArchiveConfig, call: CapturedOrdinaryRecallCall,
+  page: SoulRecallPassageResponse, source?: string): void {
+  if (call.firstExposure !== null || call.request.phase !== "membership" || call.request.arguments.payload_continuation != null) {
+    conflict("passage page cannot establish full-index or targeted payload delivery");
+  }
+  if (page.as_of !== undefined && page.as_of !== config.first_request.source_observed_at ||
+      page.page_purpose !== undefined && page.page_purpose !== call.request.phase) {
+    conflict("passage page differs from its reserved clock or purpose");
+  }
+  const items = page.items.filter(item => item.kind === "source_passage");
+  if (items.length !== page.items.length) conflict("public passage page contains a non-source item");
+  if (source === undefined) {
+    // Page labels do not identify sealed roots in the multi-source archive format.
+    if (items.some(item => item.fragments.length > 0)) conflict("multi-source passage fragments lack sealed source bindings");
+    return;
+  }
+  if (items.length > 1) conflict("public passage page changed the selected source population");
+  const bytes = Buffer.from(source);
+  for (const fragment of items[0]?.fragments ?? []) {
+    if (fragment.end_byte > bytes.length ||
+        !bytes.subarray(fragment.start_byte, fragment.end_byte).equals(Buffer.from(fragment.text))) {
+      conflict("public passage fragment differs from sealed source bytes");
+    }
   }
 }
 
@@ -192,8 +233,9 @@ export function verifyCapturedSourceResult(config: OrdinaryRecallArchiveConfig, 
   same(row.source_disclosure, disclosure, "public source qualifications differ from sealed metadata");
 }
 
-export function terminal(index: ResponseIndex): boolean {
-  return TERMINAL.has(index.completeness.logical_index) || TERMINAL.has(index.completeness.payload);
+export function terminal(page: Pick<SoulRecallPassageResponse, "completeness"> | undefined): boolean {
+  const completeness = page?.completeness;
+  return completeness !== undefined && (TERMINAL.has(completeness.logical_index) || TERMINAL.has(completeness.payload));
 }
 function same(actual: unknown, expected: unknown, message: string): void {
   if (canonicalJson(actual) !== canonicalJson(expected)) conflict(message);

@@ -72,9 +72,14 @@ export type NativeRead = Extract<TextMcpDecodedAction, { kind: "read" }> & { too
 type NativeAction = NativeRead | Exclude<TextMcpDecodedAction, { kind: "read" }>;
 
 export function decodeNativeTextMcpTurn(model: TextMcpModelResult): readonly NativeAction[] {
+  if (typeof model.refusal === "string" && model.refusal.length > 0) {
+    return [{ kind: "invalid_action", reason: "model_refusal" }];
+  }
   const calls = NativeCalls.safeParse(model.toolCalls);
   if (model.finishReason === "stop" && (model.toolCalls === undefined || calls.success && calls.data.length === 0)) {
-    return [{ kind: "answer", text: model.text }];
+    return model.messageContent === null
+      ? [{ kind: "invalid_action", reason: "missing_native_answer_content" }]
+      : [{ kind: "answer", text: model.messageContent ?? model.text }];
   }
   if (model.finishReason !== "tool_calls" || !calls.success || calls.data.length === 0 ||
       new Set(calls.data.map(call => call.id)).size !== calls.data.length) {

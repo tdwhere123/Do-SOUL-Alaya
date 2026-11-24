@@ -1,8 +1,10 @@
 import { types } from "node:util";
 import {
-  canonicalJson, renderPassageToolOutputText, SoulOpenPointerPassageResponseSchema, SoulRecallPassageResponseSchema,
+  canonicalJson, renderPassageToolOutputText, SoulOpenPointerPassageResponseSchema, SoulOpenPointerRequestSchema,
+  SoulRecallPassageResponseSchema,
   type SoulOpenPointerPassageResponse, type SoulRecallPassageResponse
 } from "@do-soul/alaya-protocol";
+import { parseJsonRecord } from "./action-protocol.js";
 
 export type PassageProjection =
   | { kind: "passage_text"; text: string; output: SoulRecallPassageResponse | SoulOpenPointerPassageResponse }
@@ -10,12 +12,34 @@ export type PassageProjection =
 
 /** Read only data descriptors so a tag probe cannot execute getters or proxy traps. */
 export function passageTag(envelope: unknown): boolean {
-  return ownValue(ownValue(ownValue(envelope, "structuredContent"), "output"), "response_view") === "passage";
+  const structured = ownValue(envelope, "structuredContent");
+  if (ownValue(ownValue(structured, "output"), "response_view") === "passage") return true;
+  const content = ownValue(envelope, "content");
+  if (ownValue(content, "length") !== 1 || types.isProxy(content) || !Array.isArray(content)) return false;
+  const block = ownValue(content, "0");
+  const text = ownValue(block, "text");
+  return ownValue(block, "type") === "text" && typeof text === "string" &&
+    ownValue(ownValue(parseJsonRecord(text), "output"), "response_view") === "passage";
 }
 
 function ownValue(value: unknown, key: string): unknown {
   return value !== null && typeof value === "object" && !types.isProxy(value)
     ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
+}
+
+export function passageReadMatchesRequest(output: SoulOpenPointerPassageResponse, args: Record<string, unknown>): boolean {
+  if (args.delivery_id !== undefined) return output.delivery_id === args.delivery_id && output.label === args.label;
+  if (output.delivery_id !== undefined || output.label !== undefined) return false;
+  const { item } = output;
+  if (args.object_id !== undefined) return item.kind !== "source_passage" && item.object_id === args.object_id;
+  if (item.kind !== "source_passage" || item.source_target === undefined) return false;
+  // Source targets on this surface omit workspace, which the daemon binds from its call context.
+  const request = SoulOpenPointerRequestSchema.safeParse(args);
+  const target = request.success ? request.data.source_target : undefined;
+  const returned = item.source_target;
+  return target !== undefined && target.root_kind === returned.root_kind && target.root_id === returned.root_id &&
+    target.source_version === returned.source_version && target.content_digest === returned.content_digest &&
+    (target.evidence_object_id ?? null) === (returned.evidence_object_id ?? null);
 }
 
 /** The caller owns the strict JSON and envelope shape guards. */

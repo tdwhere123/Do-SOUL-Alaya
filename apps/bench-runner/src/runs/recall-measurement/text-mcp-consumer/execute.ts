@@ -364,7 +364,8 @@ function readReturnedModel(result: TextMcpModelResult):
     status: "ok", text: result.text,
     finishReason: typeof result.finishReason === "string" ? result.finishReason : null,
     ...(result.toolCalls === undefined ? {} : { toolCalls: structuredClone(result.toolCalls) }),
-    ...(result.messageContent === undefined ? {} : { messageContent: result.messageContent })
+    ...(result.messageContent === undefined ? {} : { messageContent: result.messageContent }),
+    ...(result.refusal === undefined ? {} : { refusal: result.refusal })
   };
 }
 
