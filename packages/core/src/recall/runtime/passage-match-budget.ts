@@ -27,14 +27,6 @@ function passageFramingWork(rows: number, inputBytes: number): number {
 }
 
 /** Reserve codec entry, row visits and byte scans before projecting or rendering. */
-function chargePassageFraming(
-  budget: Pick<BudgetTracker, "remainingWork" | "onWork">,
-  rows: number,
-  inputBytes: number
-): boolean {
-  return chargeFramingWork(budget, passageFramingWork(rows, inputBytes));
-}
-
 function chargeFramingWork(budget: Pick<BudgetTracker, "remainingWork" | "onWork">, work: number): boolean {
   if (work > budget.remainingWork) return false;
   budget.remainingWork -= work;
@@ -42,18 +34,23 @@ function chargeFramingWork(budget: Pick<BudgetTracker, "remainingWork" | "onWork
   return true;
 }
 
-export function chargePassageBaseFraming(work: Pick<BudgetTracker, "remainingWork" | "onWork">,
-  rows: number, fittedBytes: number): boolean {
+export function passageBaseFramingWork(rows: number, fittedBytes: number): number {
   // The fitted wire supplies the byte quote for the base encoding, JSON and text passes.
-  return chargePassageFraming(work, rows, 3 * fittedBytes);
+  return passageFramingWork(rows, 3 * fittedBytes);
 }
 
-export function chargePassageCaptureFraming(tracker: BudgetTracker, rows: number, attempts: number): boolean {
-  return chargePassageFraming(tracker, rows + attempts,
+export function passageCaptureFramingWork(tracker: Pick<BudgetTracker,
+  "baseWireBytes" | "basePassageJsonBytes" | "basePassageTextBytes" | "retainedEnrichmentBytes">, rows: number, attempts: number): number {
+  return passageFramingWork(rows + attempts,
     tracker.baseWireBytes + tracker.basePassageJsonBytes + tracker.basePassageTextBytes + tracker.retainedEnrichmentBytes);
 }
 
-export function candidateFramingWork(tracker: BudgetTracker, rows: number, fragBytes: number): number {
+export function chargePassageCaptureFraming(tracker: BudgetTracker, rows: number, attempts: number): boolean {
+  return chargeFramingWork(tracker, passageCaptureFramingWork(tracker, rows, attempts));
+}
+
+export function candidateFramingWork(tracker: Pick<BudgetTracker,
+  "baseWireBytes" | "basePassageJsonBytes" | "basePassageTextBytes">, rows: number, fragBytes: number): number {
   // Include both measured representations and the maximum escaping cost of new fragment bytes.
   const scanBytes = tracker.baseWireBytes + tracker.basePassageJsonBytes + tracker.basePassageTextBytes + 12 * fragBytes;
   return passageFramingWork(rows, scanBytes);
@@ -102,12 +99,12 @@ export type CandidateMeasure =
 /** Measure settled passage base JSON, rendered text, and row budget bytes before additive enrichment. */
 export function encodePassageBase(
   fitted: RecallPageFit,
-  request: ConditionalFieldRecallRequest,
+  request: Pick<ConditionalFieldRecallRequest, "budget" | "requested_budget" | "delivery_budget" | "governance">,
   requestDigest: string,
   firstRecordedMessageOnly: boolean,
   work: Pick<BudgetTracker, "remainingWork" | "onWork">
 ) {
-  if (!chargePassageBaseFraming(work, fitted.index.entries.length, fitted.bytes)) return undefined;
+  if (!chargeFramingWork(work, passageBaseFramingWork(fitted.index.entries.length, fitted.bytes))) return undefined;
   const budget = deliveryBudgetOf(request);
   const { baseResults, usedRowBytes: baseUsedRowBytes, baseWire } = encodeSettledBaseWire(
     fitted,

@@ -1,6 +1,6 @@
 import { nativeNavigationProjection, type NativeFieldNavigation } from "./native-navigation-projection.js";
 import { captureRecallPageAttempt, deliveryBudgetOf, fitProjectedRecallPage, framingReserve, framingInterruption, pageResourceRefusal,
-  type RecallPageFit, type RecallPageFitObservation, type RecallPageInterruption } from "./recall-page-fit.js";
+  type RecallPageAttempt, type RecallPageFit, type RecallPageFitObservation, type RecallPageInterruption } from "./recall-page-fit.js";
 import type { RecallProgressDelivery } from "./recall-progress-delivery.js";
 import { ORDINARY_NATIVE_FIELD_RESULT_VERSION, SourceSemanticResourceLedger,
   CONDITIONAL_FIELD_SCHEMA_VERSION, InformationIndexSchema, sharedProductIdentity, indexEntryCacheKey,
@@ -18,7 +18,7 @@ import { deliveredPayloadEntry, recallDeliveryIdentity, issuedContinuationForSta
   observationSettled, facetIndexStillOpen, quoteIndexDeliveryRetention } from "./index-continuation.js";
 import { attachIndexSurfaces, commitPreparedIndex, prepareIndexCommit, prepareFittedProgressCommit, replayIssuedSurfaces } from "./recall-index-commit.js";
 import { enrichSettledPassagePage } from "./passage-match-enrichment.js";
-import { refitPassageEnrichment, type PassageEnrichmentCapture } from "./passage-match-replay.js";
+import { refitPassageEnrichment } from "./passage-match-refit.js";
 import { fitOptionalDependencies, projectPayloadPage, remainingWorkFields, type ProjectionContext } from "./recall-field-payload-projection.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
@@ -214,12 +214,13 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     }
     const preDepFit = fitted;
     const isPassage = current.input.response_view === "passage";
-    const emitPageAttempt = (fitForAttempt: RecallPageFit, enrichment?: PassageEnrichmentCapture) => {
+    const emitPageAttempt = (fitForAttempt: RecallPageFit,
+      passage?: Pick<RecallPageAttempt, "passage_enrichment" | "passage_fit_resources">) => {
       try { current.input.observe_page_attempt?.(() => captureRecallPageAttempt({ index: indexForFit,
         previews: preFitPreviews, metadata: preFitMetadata, request: current.input,
         request_digest: context.requestDigest, allowance, fit: fitForAttempt,
         ...(firstMessageOnly ? { first_recorded_message_only: true } : {}),
-        ...(enrichment === undefined ? {} : { passage_enrichment: enrichment }) })); }
+        ...passage })); }
       catch { /* Diagnostic consumers cannot change fitting or issuance. */ }
     };
     if (!isPassage) emitPageAttempt(preDepFit);
@@ -246,6 +247,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
         fitted.index.completeness.logical_index !== "invalidated" &&
         (fitted.index.page_purpose === undefined || fitted.index.page_purpose === "membership");
       let enriched: ReturnType<typeof enrichSettledPassagePage> | undefined;
+      const workBeforeEnrichment = remaining;
       if (isOrdinaryPassageMembershipPage) {
         try {
           enriched = enrichSettledPassagePage({
@@ -257,6 +259,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
             remainingWork: remaining,
             remainingMemoryBytes: candidate.payload.remainingMemoryBytes,
             firstRecordedMessageOnly: firstMessageOnly,
+            observeCapture: current.input.observe_page_attempt !== undefined,
             onWork: work => context.cost.add("payload", work)
           });
           remaining = enriched.remainingWork;
@@ -264,7 +267,15 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
           enriched = undefined;
         }
       }
-      if (isPassage) emitPageAttempt(preDepFit, enriched?.capture);
+      if (isPassage) emitPageAttempt(preDepFit, enriched?.capture === undefined ? undefined : {
+        passage_enrichment: enriched.capture,
+        passage_fit_resources: {
+          retention_bytes: prepared.retention_bytes,
+          releasable_source_bytes: candidate.payload.releasableSourceBytes,
+          dependency_work: meter.work - workBeforeEnrichment,
+          dependency_memory_bytes: meter.bytes + prepared.retention_bytes - candidate.payload.remainingMemoryBytes
+        }
+      });
       const enrichmentRetention = enriched !== undefined && Object.keys(enriched.enrichmentByEntryKey).length > 0
         ? enriched.retentionBytes
         : 0;

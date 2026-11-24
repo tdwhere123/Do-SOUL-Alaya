@@ -15,15 +15,15 @@ const MATCH_ANCHOR_PREFIX_BYTES = 64;
 const PROBE_BYTE_LIMIT = 64;
 export const MAX_OCCURRENCE_READ_BYTES = PASSAGE_FRAGMENT_CAP_LADDER[0] + MATCH_ANCHOR_PREFIX_BYTES;
 export const UTF8_FORWARD_SNAP_BYTES = 3;
-export const MIN_PASSAGE_INVENTORY_WORK = 16;
-export const MIN_PASSAGE_SOURCE_READ_WORK = 5;
+const MIN_PASSAGE_INVENTORY_WORK = 16;
+const MIN_PASSAGE_SOURCE_READ_WORK = 5;
 export const PASSAGE_SOURCE_READ_FRAMING_WORK = 2;
 
-export function passageNativeReadWork(nativeWork: number): number {
+function passageNativeReadWork(nativeWork: number): number {
   return Math.max(1, nativeWork);
 }
 
-export function debitPassageReadWork(tracker: BudgetTracker, nativeWork: number, framingWork = 0): number {
+function debitPassageReadWork(tracker: BudgetTracker, nativeWork: number, framingWork = 0): number {
   const visits = passageNativeReadWork(nativeWork);
   tracker.remainingWork = Math.max(0, tracker.remainingWork - visits - framingWork);
   return visits;
@@ -54,7 +54,7 @@ export type PassageWorkReporter = (
 export function readVerifiedMessageOccurrences(params: Readonly<{
   readonly entry: IndexEntry;
   readonly rootKey: string;
-  readonly request: ConditionalFieldRecallRequest;
+  readonly request: Pick<ConditionalFieldRecallRequest, "readers" | "workspace_id" | "authorized_scopes">;
   readonly tracker: BudgetTracker;
   readonly inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>;
   readonly onWork?: PassageWorkReporter;
@@ -109,7 +109,7 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
   return messages;
 }
 
-export function cacheInventoryEntry(
+function cacheInventoryEntry(
   inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>,
   rootKey: string,
   value: readonly VerifiedMessageOccurrence[] | null,
@@ -139,7 +139,7 @@ export function findEarliestIntersectingOccurrence(
   return undefined;
 }
 
-type MatchWindowBounds = Readonly<{
+export type MatchWindowBounds = Readonly<{
   readonly occUnreadStart: number;
   readonly occUnreadEnd: number;
   readonly overlapStart: number;
@@ -158,7 +158,7 @@ export function matchWindowPlan(bounds: Pick<MatchWindowBounds, "occUnreadStart"
   };
 }
 
-export function readMatchWindow(bounds: MatchWindowBounds, read: MatchWindowReader) {
+function readMatchWindow(bounds: MatchWindowBounds, read: MatchWindowReader) {
   const { occUnreadEnd, overlapStart, overlapEnd } = bounds;
   const { start: desiredStart, maxBytes } = matchWindowPlan(bounds);
   const stop = Math.min(overlapEnd, occUnreadEnd);
@@ -187,7 +187,7 @@ export function readMatchWindow(bounds: MatchWindowBounds, read: MatchWindowRead
 /** Read inside the verified unread occurrence using the remaining producer allowance. */
 export function readMatchSourceWindow(params: MatchWindowBounds & Readonly<{
   readonly entry: IndexEntry;
-  readonly request: ConditionalFieldRecallRequest;
+  readonly request: Pick<ConditionalFieldRecallRequest, "readers" | "workspace_id">;
   readonly tracker: BudgetTracker;
   readonly onWork?: PassageWorkReporter;
 }>) {
@@ -219,7 +219,7 @@ export function readMatchSourceWindow(params: MatchWindowBounds & Readonly<{
   });
 }
 
-export function readableSourceWindow(row: SourceRootObserverRow | null | undefined, offset: number, byteLimit: number): ReadableSourceWindow | undefined {
+function readableSourceWindow(row: SourceRootObserverRow | null | undefined, offset: number, byteLimit: number): ReadableSourceWindow | undefined {
   if (
     row != null &&
     typeof row.content === "string" &&
@@ -289,7 +289,7 @@ export function sliceOccurrenceFragment(params: Readonly<{
   };
 }
 
-export function fragmentStartBeforeUtf8Snap(occStart: number, occEnd: number, openAt: number, matchEnd: number, cap: number): number {
+function fragmentStartBeforeUtf8Snap(occStart: number, occEnd: number, openAt: number, matchEnd: number, cap: number): number {
   const matchEndInOcc = Math.min(occEnd, matchEnd);
   if (matchEndInOcc - openAt > cap) return openAt;
   return Math.max(occStart, openAt - MATCH_ANCHOR_PREFIX_BYTES, matchEndInOcc - cap);

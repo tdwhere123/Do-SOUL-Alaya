@@ -1,17 +1,12 @@
 // Replay the actual pre-commit page attempts through the production fit owner.
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
-import { AlayaError, SourceSemanticResourceLedger, hostOccurrenceIsMessage } from "@do-soul/alaya-protocol";
+import { AlayaError, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "@do-soul/alaya-core";
-import {
-  StorageDatabase,
-  SqliteEvidenceCapsuleRepo,
-  SqliteFieldSourceRecordRepo,
-  SqliteSourceRootRecallReader
-} from "@do-soul/alaya-storage";
+import { StorageDatabase, SqliteFieldSourceRecordRepo } from "@do-soul/alaya-storage";
 import { verifyPassageEnrichmentReplay } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
-import { readableSourceWindow } from "../../../packages/core/dist/recall/runtime/passage-match-intervals.js";
 import { fitProjectedRecallPage } from "../../../packages/core/dist/recall/runtime/recall-page-fit.js";
+import { sourceRootReaders } from "../../core-daemon/dist/runtime/recall-read-worker/source-root-readers.js";
 import { ordinaryEntryStopCause } from "../dist/runs/recall-measurement/ordinary/ordinary-entry-policy.js";
 import { withRecallSnapshot } from "./recall-bound-snapshot.mjs";
 import { passageParity } from "./recall-passage-parity.mjs";
@@ -34,7 +29,7 @@ export function observedAccessOrder(capture) {
   return result;
 }
 
-function replayAttempt(attempt, readBoundOccurrences, readBoundSourceWindow, livePassage) {
+function replayAttempt(attempt, replaySource, livePassage) {
   if (attempt.codec !== "default" || !Array.isArray(attempt.previews) || !attempt.metadata || !attempt.index
     || !attempt.request || !attempt.outcome || !attempt.allowance) throw new AlayaError("UNAVAILABLE", "native page fit inputs unavailable");
   const { work_units, memory_bytes } = attempt.allowance;
@@ -46,9 +41,9 @@ function replayAttempt(attempt, readBoundOccurrences, readBoundSourceWindow, liv
   }
   const previews = new Map(attempt.previews);
   if (previews.size !== attempt.previews.length) throw new AlayaError("CONFLICT", "ambiguous native page preview keys");
+  const meter = new SourceSemanticResourceLedger({ work_units, memory_bytes });
   const fit = fitProjectedRecallPage({ index: attempt.index, previews, metadata: attempt.metadata,
-    request: attempt.request, request_digest: attempt.request_digest,
-    meter: new SourceSemanticResourceLedger({ work_units, memory_bytes }),
+    request: attempt.request, request_digest: attempt.request_digest, meter,
     ...(attempt.first_recorded_message_only === true ? { first_recorded_message_only: true } : {}) });
   const outcome = { fits: fit.fits, bytes: fit.bytes, result_count: fit.result_count,
     interruption: fit.interruption ?? null, observation: fit.observation };
@@ -56,16 +51,15 @@ function replayAttempt(attempt, readBoundOccurrences, readBoundSourceWindow, liv
   if (fit.interruption !== undefined) throw new AlayaError("UNAVAILABLE", `native page fit interrupted: ${fit.interruption}`);
   let passage;
   if (attempt.passage_enrichment !== undefined) {
-    const verified = verifyPassageEnrichmentReplay(attempt.passage_enrichment, attempt.request, attempt.request_digest, {
-      index: fit.index,
-      previews: fit.previews,
-      metadata: fit.metadata,
-      bytes: fit.bytes,
-      result_count: fit.result_count,
-      first_recorded_message_only: attempt.first_recorded_message_only === true,
-      readBoundOccurrences,
-      readBoundSourceWindow
-    });
+    if (attempt.passage_fit_resources === undefined) throw new AlayaError("UNAVAILABLE", "passage fit ledger unavailable");
+    const verified = verifyPassageEnrichmentReplay(attempt.passage_enrichment, { ...attempt.request, ...replaySource },
+      attempt.request_digest, {
+        ...fit,
+        first_recorded_message_only: attempt.first_recorded_message_only,
+        remaining_work: meter.work,
+        remaining_memory_bytes: meter.bytes,
+        passage_fit_resources: attempt.passage_fit_resources
+      });
     if (!verified.valid) {
       throw new AlayaError("CONFLICT", `passage_enrichment replay differs: ${verified.reason}`);
     }
@@ -98,44 +92,13 @@ export function simulateRecallDelivery(row, order, display = {}) {
       db.pragma("query_only = ON");
       const storageDb = new StorageDatabase(snapshotPath, db);
       const sourceRepo = new SqliteFieldSourceRecordRepo(storageDb, fieldContractSha256);
-      const rootReader = new SqliteSourceRootRecallReader(sourceRepo, new SqliteEvidenceCapsuleRepo(storageDb));
-      const readBoundOccurrences = (target, allowance) => {
-        if (target.workspace_id !== row.workspace) return { value: null, nativeWork: 0 };
-        const res = sourceRepo.readHostInventory({
-          workspaceId: target.workspace_id,
-          recordId: target.root_id,
-          sourceVersion: target.source_version,
-          contentDigest: target.content_digest,
-          authorizedScopes: ["project"],
-          workLimit: allowance.workLimit,
-          nativeByteLimit: allowance.nativeByteLimit,
-          memoryLimit: allowance.nativeByteLimit
-        });
-        if (res.status !== "captured" || res.inventory === undefined) return { value: null, nativeWork: res.work };
-        const value = res.inventory.occurrences
-          .filter(hostOccurrenceIsMessage)
-          .map((occ) => ({
-            occurrence_id: occ.occurrence_id,
-            start_byte: occ.utf8_span[0],
-            end_byte: occ.utf8_span[1],
-            role: occ.role
-          }));
-        return { value, nativeWork: res.work };
-      };
-      const readBoundSourceWindow = (target, startByte, byteLimit, allowance) => {
-        if (target.workspace_id !== row.workspace) return { value: null, nativeWork: 0 };
-        const hydrated = rootReader.hydrate(
-          target.workspace_id,
-          { kind: "source_evidence", ...target },
-          byteLimit,
-          startByte,
-          allowance.nativeByteLimit,
-          allowance.workLimit,
-          true
-        );
-        const value = (!hydrated.unavailable ? readableSourceWindow(hydrated.row, startByte, byteLimit) : undefined) ??
-          (hydrated.resourceLimited ? null : undefined);
-        return { value, nativeWork: hydrated.nativeWork ?? hydrated.rowsRead };
+      const replaySource = {
+        workspace_id: row.workspace,
+        authorized_scopes: ["project"],
+        readers: {
+          ...sourceRootReaders(storageDb),
+          sourceHostInventory: ({ rootId, ...input }) => sourceRepo.readHostInventory({ ...input, recordId: rootId })
+        }
       };
       const intervals = [], passagePages = [];
       let occupied = 0, previous = null, stop = null, lastPassageEnrichment = undefined;
@@ -149,7 +112,7 @@ export function simulateRecallDelivery(row, order, display = {}) {
         }
         let fit, passage, finalAttempt;
         frame.attempts.forEach((attempt, attemptIndex) => {
-          ({ fit, passage } = replayAttempt(attempt, readBoundOccurrences, readBoundSourceWindow,
+          ({ fit, passage } = replayAttempt(attempt, replaySource,
             attemptIndex === frame.attempts.length - 1 ? livePassage : undefined));
           finalAttempt = attempt;
           if (fit.fits !== (attemptIndex === frame.attempts.length - 1)) throw new AlayaError("CONFLICT", "native page fit commit sequence unavailable");

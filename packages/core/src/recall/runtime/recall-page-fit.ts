@@ -84,6 +84,14 @@ export type RecallPageFit = Readonly<{
   readonly interruption?: RecallPageInterruption;
 }>;
 
+/** Retention held outside the ordinary fit ledger and debits after that fit. */
+export type PassageFitResources = Readonly<{
+  retention_bytes: number;
+  releasable_source_bytes: number;
+  dependency_work: number;
+  dependency_memory_bytes: number;
+}>;
+
 /** Diagnostic evidence from the actual fit inputs, before any membership commits. */
 export type RecallPageAttempt = Readonly<{
   readonly index: InformationIndex;
@@ -94,6 +102,7 @@ export type RecallPageAttempt = Readonly<{
   readonly codec: "default" | "custom";
   readonly first_recorded_message_only?: boolean;
   readonly passage_enrichment?: import("./passage-match-enrichment.js").PassageEnrichmentCapture;
+  readonly passage_fit_resources?: PassageFitResources;
   readonly allowance: Readonly<{ work_units: number; memory_bytes: number }>;
   readonly outcome: Readonly<{ fits: boolean; bytes: number; result_count: number;
     interruption: RecallPageInterruption | null; observation: RecallPageFitObservation }>;
@@ -113,7 +122,8 @@ export type RecallPageAttempt = Readonly<{
  */
 export function fitProjectedRecallPage(input: Readonly<{
   index: InformationIndex; previews: ReadonlyMap<string, string>; metadata: Readonly<Record<string, RecallSourceMetadata>>;
-  request: ConditionalFieldRecallRequest; request_digest: string; meter: SourceSemanticResourceLedger;
+  request: RecallPageAttempt["request"] & Pick<ConditionalFieldRecallRequest, "encode_page" | "observe_page_fit">;
+  request_digest: string; meter: SourceSemanticResourceLedger;
   /** A measured ordinary envelope may be reused while adding optional prerequisites. */
   ordinary_fit?: RecallPageFit;
   first_recorded_message_only?: boolean;
@@ -266,6 +276,7 @@ export function captureRecallPageAttempt(input: Readonly<{
   allowance: RecallPageAttempt["allowance"]; fit: RecallPageFit;
   first_recorded_message_only?: boolean;
   passage_enrichment?: import("./passage-match-enrichment.js").PassageEnrichmentCapture;
+  passage_fit_resources?: PassageFitResources;
 }>): RecallPageAttempt {
   const keys = pageEntryKeys(input.index);
   const previews = [...keys].flatMap(key => input.previews.has(key) ? [[key, input.previews.get(key)!] as const] : []);
@@ -276,6 +287,7 @@ export function captureRecallPageAttempt(input: Readonly<{
     request_digest: input.request_digest, codec: input.request.encode_page === undefined ? "default" : "custom",
     ...(input.first_recorded_message_only === true ? { first_recorded_message_only: true } : {}),
     ...(input.passage_enrichment === undefined ? {} : { passage_enrichment: input.passage_enrichment }),
+    ...(input.passage_fit_resources === undefined ? {} : { passage_fit_resources: input.passage_fit_resources }),
     allowance: input.allowance, outcome: { fits: input.fit.fits, bytes: input.fit.bytes, result_count: input.fit.result_count,
       interruption: input.fit.interruption ?? null, observation: input.fit.observation } });
 }
@@ -303,7 +315,7 @@ function codecPreviews(previews: ReadonlyMap<string, string>): ReadonlyMap<strin
  * ceiling than its own encoded-byte allowance.
  */
 export function deliveryBudgetOf(
-  request: ConditionalFieldRecallRequest
+  request: Pick<ConditionalFieldRecallRequest, "budget" | "requested_budget" | "delivery_budget">
 ): NonNullable<ConditionalFieldRecallRequest["delivery_budget"]> {
   const maxEncodedBytes = (request.requested_budget ?? request.budget).memory_bytes;
   return request.delivery_budget ?? { max_total_tokens: maxEncodedBytes,

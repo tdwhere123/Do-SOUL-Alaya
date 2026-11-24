@@ -132,12 +132,16 @@ export async function runRecallSimulation(options) {
   if (existsSync(out)) throw new AlayaError("CONFLICT", "simulator requires a fresh output directory");
   const capture = uniqueRows(await readRows(options.capture), options.captureArm, count, "capture");
   const baseline = uniqueRows(await readRows(options.baseline), options.baselineArm, count, "baseline");
+  if ([...baseline.values()].some(row => row.capture_requested === true || row.pool_capture !== undefined)) {
+    throw new AlayaError("CONFLICT", "capture and plain S1 roles are not independent");
+  }
   if ([...capture.keys()].some(id => !baseline.has(id))) throw new AlayaError("CONFLICT", "capture and S1 question membership differs");
   let revision = null;
   if (manifest !== null) {
     if (manifest.question_ids.some(id => !capture.has(id))) throw new AlayaError("CONFLICT", "rows do not match the frozen screening cohort");
-    if ([...capture.values()].some(row => row.capture_requested !== true)
-      || [...baseline.values()].some(row => row.capture_requested === true)) throw new AlayaError("CONFLICT", "capture and plain S1 roles are not independent");
+    if ([...capture.values()].some(row => row.capture_requested !== true)) {
+      throw new AlayaError("CONFLICT", "capture and plain S1 roles are not independent");
+    }
     const revisions = new Set([...capture.values()].map(row => row.implementation_revision));
     if (revisions.size !== 1 || typeof [...revisions][0] !== "string" || ![...revisions][0]) {
       throw new AlayaError("CONFLICT", "capture implementation revision is missing or mixed");

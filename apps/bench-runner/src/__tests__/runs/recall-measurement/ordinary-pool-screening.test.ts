@@ -12,14 +12,15 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import BetterSqlite3 from "better-sqlite3";
-import { encodeIndexResults, encodeRecallPageResponse, fieldContractSha256 } from "@do-soul/alaya-core";
-import { closeCachedDatabase, initDatabase } from "@do-soul/alaya-storage";
+import { fieldContractSha256, type ObserverReaders } from "@do-soul/alaya-core";
+import { closeCachedDatabase, initDatabase, StorageDatabase } from "@do-soul/alaya-storage";
 import { warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
 import { hashContentDigest, indexEntryCacheKey } from "@do-soul/alaya-protocol";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
 import { executeOrdinaryRecallEntry } from "../../../runs/recall-measurement/ordinary/ordinary-entry-execution.js";
 import type { OrdinaryEntryObservation } from "../../../runs/recall-measurement/ordinary/ordinary-entry-observation.js";
 import { observeOrdinaryEntry } from "../../../runs/recall-measurement/ordinary/ordinary-entry-observation.js";
+import { sourceRootReaders } from "../../../../../core-daemon/src/runtime/recall-read-worker/source-root-readers.js";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -177,7 +178,28 @@ it("captures and re-encodes the actual MCP/SQLite order, and refuses scoring on 
   const passageCapturePath = join(fixture.root, "capture-passage.jsonl"), passageBaselinePath = join(fixture.root, "baseline-passage.jsonl");
   const verifyPassage = (name: string) => simulator.runRecallSimulation({ capture: passageCapturePath,
     baseline: passageBaselinePath, out: join(fixture.root, name), mode: "verify", expectedCount: 1 });
-  writeFileSync(passageCapturePath, JSON.stringify({ ...passageRow, pool_capture: passagePool }) + "\n");
+  const captureRow = { ...passageRow, capture_requested: true, pool_capture: passagePool,
+    passage_outputs: passage.pages.map(page => page.passage_output) };
+  writeFileSync(passageCapturePath, JSON.stringify(captureRow) + "\n");
+  writeFileSync(passageBaselinePath, JSON.stringify(captureRow) + "\n");
+  const copiedBaselineOut = join(fixture.root, "verify-copied-baseline");
+  await expect(promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL("../../../../scripts/recall-harness-simulator.mjs", import.meta.url)),
+    "--mode", "verify", "--expected-count", "1", "--capture", passageCapturePath,
+    "--baseline", passageBaselinePath, "--out", copiedBaselineOut
+  ])).rejects.toThrow("capture and plain S1 roles are not independent");
+  expect(existsSync(copiedBaselineOut)).toBe(false);
+  for (const capturedBaseline of [{ ...captureRow, capture_requested: false }, { ...passageBaseline, capture_requested: true }]) {
+    writeFileSync(passageBaselinePath, JSON.stringify(capturedBaseline) + "\n");
+    await expect(verifyPassage("passage-captured-baseline")).rejects.toThrow("capture and plain S1 roles are not independent");
+  }
+  const recordedWork = passagePool.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.allowance.remaining_work;
+  for (const remainingWork of [1_000_000_000, recordedWork - 1]) {
+    const changedWork = structuredClone(passagePool);
+    changedWork.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.allowance.remaining_work = remainingWork;
+    expect(() => delivery.simulateRecallDelivery({ ...captureRow, pool_capture: changedWork },
+      delivery.observedAccessOrder(changedWork))).toThrow("passage_enrichment allowance differs from replayed fit ledger");
+  }
   writeFileSync(passageBaselinePath, JSON.stringify(passageBaseline) + "\n");
   const verifiedPassage = await verifyPassage("verify-passage").catch((error: unknown) => {
     const report = readFileSync(join(fixture.root, "verify-passage", "parity.json"), "utf8");
@@ -429,9 +451,10 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(poolCapture).toEqual(original);
 
   // Simulator replay validates non-empty `passage_enrichment` against replayed fit/budget, bound SQLite host inventory, and rejects tampering.
-  const { verifyPassageEnrichmentReplay } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
+  const { reconcileSettledPassageEnrichmentCapture } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
+  const { enrichSettledPassagePage } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-enrichment.js");
+  const { encodeSettledBaseWire } = await import("../../../../../../packages/core/dist/recall/runtime/passage-match-budget.js");
   const { fitProjectedRecallPage } = await import("../../../../../../packages/core/dist/recall/runtime/recall-page-fit.js");
-  const { preparedDeliveryId } = await import("../../../../../../packages/core/dist/recall/runtime/index-continuation.js");
   const { recallRetentionBytes } = await import("../../../../../../packages/core/dist/recall/runtime/recall-execution-retention.js");
   const { fieldContractSha256 } = await import("@do-soul/alaya-core");
   const { SqliteFieldSourceRecordRepo } = await import("@do-soul/alaya-storage");
@@ -457,22 +480,17 @@ it("replays multiple native membership windows and keeps the final page past ten
   copyFileSync(fixture.config.snapshot_path, enrichedSnapshot);
   const baseEnd = 100;
   const fragStart = 116;
-  const fragEnd = 212;
   const occ1End = 260;
   const occ2Start = 280;
   let bodyBytes = 0;
-  let fullSourceBody = "";
   let basePreviewText = "";
-  let fragText = "";
   const enrichedDb = initDatabase({ filename: enrichedSnapshot });
   try {
     const repo = new SqliteFieldSourceRecordRepo(enrichedDb, fieldContractSha256);
     const rec = repo.findById(fixture.config.workspace_id, sourceEntry.target.root_id)!;
-    fullSourceBody = rec.source_body!;
-    const bodyBuf = Buffer.from(fullSourceBody, "utf8");
+    const bodyBuf = Buffer.from(rec.source_body!, "utf8");
     bodyBytes = bodyBuf.length;
     basePreviewText = bodyBuf.subarray(0, baseEnd).toString("utf8");
-    fragText = bodyBuf.subarray(fragStart, fragEnd).toString("utf8");
     const inventory = bindHostOccurrenceInventory(
       {
         contract: "host-occurrence-v1",
@@ -536,23 +554,9 @@ it("replays multiple native membership windows and keeps the final page past ten
     snapshot: enrichedSnapshot,
     snapshot_sha256: hashRegularFileNoFollow(enrichedSnapshot)
   };
-  const boundOccurrences = [
-    { occurrence_id: "occ-0", start_byte: 0, end_byte: baseEnd, role: "user" },
-    { occurrence_id: "occ-late-1", start_byte: fragStart, end_byte: occ1End, role: "assistant" },
-    { occurrence_id: "occ-late-2", start_byte: occ2Start, end_byte: bodyBytes, role: "assistant" }
-  ] as const;
-  const readBoundOccurrences = () => ({ value: boundOccurrences, nativeWork: 1 });
-  const readBoundSourceWindow = (_target: unknown, startByte: number, byteLimit: number) => {
-    const endByte = Math.min(startByte + byteLimit, bodyBytes);
-    return { nativeWork: 1, value: {
-      content: Buffer.from(fullSourceBody, "utf8").subarray(startByte, endByte).toString("utf8"),
-      content_start: startByte, content_end: endByte, content_complete: endByte === bodyBytes
-    } };
-  };
   const baseSpan = { ...origSpan, content_start: 0, content_end: baseEnd, content_complete: false };
   sourceEntry.target.span = baseSpan;
   withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.target.span = baseSpan;
-  const fragBytes = Buffer.byteLength(fragText, "utf8");
   const entryMatch = { start_byte: fragStart, end_byte: bodyBytes };
   sourceEntry.navigation = { ...sourceEntry.navigation, location: entryMatch };
   withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.navigation = {
@@ -560,278 +564,56 @@ it("replays multiple native membership windows and keeps the final page past ten
     location: entryMatch
   };
   const entryKey = indexEntryCacheKey(sourceEntry);
-  targetAttempt.previews = targetAttempt.previews.map(([k, v]: [string, string]) =>
-    k === entryKey ? [k, basePreviewText] : [k, v]
-  );
+  targetAttempt.previews = targetAttempt.previews.map(([k, v]: [string, string]) => k === entryKey ? [k, basePreviewText] : [k, v]);
+  targetAttempt.request.delivery_budget.max_total_tokens += 2048;
+  const meter = new SourceSemanticResourceLedger(targetAttempt.allowance);
   const refit = fitProjectedRecallPage({
-    index: targetAttempt.index,
-    previews: new Map(targetAttempt.previews),
-    metadata: targetAttempt.metadata,
-    request: targetAttempt.request,
-    request_digest: targetAttempt.request_digest,
-    meter: new SourceSemanticResourceLedger(targetAttempt.allowance),
-    ...(targetAttempt.first_recorded_message_only === true ? { first_recorded_message_only: true } : {})
+    index: targetAttempt.index, previews: new Map(targetAttempt.previews), metadata: targetAttempt.metadata,
+    request: targetAttempt.request, request_digest: targetAttempt.request_digest, meter,
+    first_recorded_message_only: targetAttempt.first_recorded_message_only
   });
   expect(refit.fits).toBe(true);
-  targetAttempt.outcome = {
-    fits: refit.fits,
-    bytes: refit.bytes,
-    result_count: refit.result_count,
-    interruption: refit.interruption ?? null,
-    observation: refit.observation
+  targetAttempt.outcome = { fits: refit.fits, bytes: refit.bytes, result_count: refit.result_count,
+    interruption: refit.interruption ?? null, observation: refit.observation };
+  targetAttempt.passage_fit_resources = {
+    retention_bytes: 0, releasable_source_bytes: 0, dependency_work: 0, dependency_memory_bytes: 0
   };
-  const firstAttempt = targetAttempt;
-  const baseResults = encodeIndexResults(
-    firstAttempt.index,
-    new Map(firstAttempt.previews),
-    firstAttempt.request.delivery_budget.max_total_tokens,
-    firstAttempt.metadata,
-    undefined,
-    undefined,
-    {
-      dependency_byte_limit: Number.MAX_SAFE_INTEGER,
-      ...(firstAttempt.first_recorded_message_only ? { first_recorded_message_only: true } : {})
-    }
-  );
-  const usedRowBytes = baseResults.reduce((sum: number, r: { budget_state: { token_estimate: number } }) => sum + r.budget_state.token_estimate, 0);
-  const baseWire = encodeRecallPageResponse({
-    delivery_id: `delivery_${preparedDeliveryId(firstAttempt.request_digest, firstAttempt.index)}`,
-    index: firstAttempt.index,
-    results: baseResults,
-    active_constraints: firstAttempt.request.governance?.constraints ?? [],
-    active_constraints_count: firstAttempt.request.governance?.total_count ?? null,
-    active_constraints_completeness: firstAttempt.request.governance?.completeness ?? "incomplete",
-    degradation_reason: null
-  });
-  const basePassage = projectPassageRecallResponse(baseWire);
-  const baseJsonBytes = Buffer.byteLength(JSON.stringify(basePassage), "utf8");
-  const baseTextBytes = Buffer.byteLength(renderPassageRecallText(basePassage), "utf8");
-  const byEntryKey = {
-    [entryKey]: {
-      open_at: fragStart,
-      extra_fragments: [
-        {
-          start_byte: fragStart,
-          end_byte: fragEnd,
-          text: fragText,
-          recorded_role: "assistant"
-        }
-      ]
-    }
-  };
-  const enrichedPassage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: byEntryKey });
-  const enrichedJson = JSON.stringify(enrichedPassage);
-  const enrichedDelta = Math.max(fragBytes, Buffer.byteLength(enrichedJson, "utf8") - baseJsonBytes);
-  const extraSlack = Math.max(0, firstAttempt.request.delivery_budget.max_total_tokens - usedRowBytes);
-  const simUseFragment = extraSlack >= enrichedDelta;
-  const simEnrichment = simUseFragment
-    ? byEntryKey
-    : { [entryKey]: { open_at: fragStart } };
-  const simPassage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: simEnrichment });
-  const simJson = JSON.stringify(simPassage);
-  const simText = renderPassageRecallText(simPassage);
-  targetAttempt.passage_enrichment = {
-    settled_base: {
-      index: firstAttempt.index,
-      previews: firstAttempt.previews,
-      metadata: firstAttempt.metadata,
-      bytes: firstAttempt.outcome.bytes,
-      result_count: firstAttempt.outcome.result_count,
-      used_row_bytes: usedRowBytes,
-      base_passage_json_bytes: baseJsonBytes,
-      base_passage_text_bytes: baseTextBytes
-    },
-    allowance: {
-      max_total_tokens: firstAttempt.request.delivery_budget.max_total_tokens,
-      max_encoded_bytes: firstAttempt.request.delivery_budget.max_encoded_bytes,
-      remaining_work: firstAttempt.allowance.work_units,
-      remaining_memory_bytes: firstAttempt.allowance.memory_bytes,
-      retention_bytes: 0
-    },
-    by_entry_key: simEnrichment,
-    attempts: [
-      {
-        entry_key: entryKey,
-        root_id: sourceEntry.target.root_id,
-        match: { start_byte: entryMatch.start_byte, end_byte: entryMatch.end_byte },
-        base_span: { content_start: baseSpan.content_start, content_end: baseSpan.content_end },
-        verified_occurrence: {
-          occurrence_id: "occ-late-1",
-          start_byte: fragStart,
-          end_byte: occ1End,
-          recorded_role: "assistant"
-        },
-        read_window: {
-          content_start: fragStart,
-          content_end: occ1End,
-          bytes_read: occ1End - fragStart
-        },
-        open_at: fragStart,
-        tried_caps: [768, 384, 192, 96],
-        rejected_reasons: [],
-        ...(simUseFragment
-          ? {
-              accepted_fragment: {
-                start_byte: fragStart,
-                end_byte: fragEnd,
-                bytes: fragBytes,
-                text_sha256: fieldContractSha256(fragText)
-              }
-            }
-          : {})
-      }
-    ],
-    representation: {
-      response_view: "passage",
-      disclosure_codec: firstAttempt.index.representation.disclosure_codec ?? "default",
-      page_budget: firstAttempt.index.representation.page_budget,
-      first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
-      final_passage_json_bytes: Buffer.byteLength(simJson, "utf8"),
-      final_passage_text_bytes: Buffer.byteLength(simText, "utf8"),
-      final_passage_sha256: fieldContractSha256(simJson),
-      final_passage_text_sha256: fieldContractSha256(simText),
-      enrichment_retention_bytes: recallRetentionBytes(simEnrichment)
-    }
-  };
-  expect(Object.keys(targetAttempt.passage_enrichment.by_entry_key)).toEqual([entryKey]);
-  expect(
-    verifyPassageEnrichmentReplay(targetAttempt.passage_enrichment, firstAttempt.request, firstAttempt.request_digest, {
-      index: firstAttempt.index,
-      previews: new Map<string, string>(firstAttempt.previews),
-      metadata: firstAttempt.metadata,
-      bytes: firstAttempt.outcome.bytes,
-      result_count: firstAttempt.outcome.result_count,
-      first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
-      readBoundOccurrences,
-      readBoundSourceWindow
-    }).valid
-  ).toBe(true);
-  const replayWithEnrichment = delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: withEnrichmentCapture }, order);
-  expect(replayWithEnrichment.passage_enrichment).toEqual(targetAttempt.passage_enrichment);
+  const db = new StorageDatabase(enrichedSnapshot, new BetterSqlite3(enrichedSnapshot, { readonly: true, fileMustExist: true }));
+  try {
+    const repo = new SqliteFieldSourceRecordRepo(db, fieldContractSha256);
+    const readers: ObserverReaders = {
+      ...sourceRootReaders(db),
+      sourceHostInventory: ({ rootId, ...input }) => input.authorizedScopes === undefined
+        ? { status: "unavailable", nativeBytes: 0, work: 0, memory: 0 }
+        : repo.readHostInventory({ ...input, authorizedScopes: input.authorizedScopes, recordId: rootId })
+    };
+    targetAttempt.passage_enrichment = enrichSettledPassagePage({
+      fitted: refit, requestDigest: targetAttempt.request_digest,
+      request: { ...targetAttempt.request, workspace_id: fixture.config.workspace_id, authorized_scopes: ["project"], readers },
+      firstRecordedMessageOnly: targetAttempt.first_recorded_message_only, observeCapture: true,
+      retentionBytes: 0, remainingWork: meter.work, remainingMemoryBytes: meter.bytes
+    }).capture;
+  } finally { db.close({ optimize: false }); }
+  const native = targetAttempt.passage_enrichment;
+  expect(native.attempts[0]).toMatchObject({ open_at: fragStart,
+    verified_occurrence: { occurrence_id: "occ-late-1" }, tried_caps: [768], accepted_fragment: expect.any(Object) });
+  expect(Object.keys(native.by_entry_key)).toEqual([entryKey]);
+  const replayEnrichment = (capture: typeof withEnrichmentCapture) =>
+    delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: capture }, order);
+  expect(replayEnrichment(withEnrichmentCapture).passage_enrichment).toEqual(native);
 
-  // Tamper 1: Equal-length fragment text substitution (identical UTF-8 byte lengths, different content) -> REJECTED!
-  const fragMaxTokens = Math.max(firstAttempt.request.delivery_budget.max_total_tokens, usedRowBytes + 2048);
-  const fragRequest = {
-    ...firstAttempt.request,
-    delivery_budget: {
-      ...firstAttempt.request.delivery_budget,
-      max_total_tokens: fragMaxTokens
-    }
-  };
-  const fragBaseResults = encodeIndexResults(
-    firstAttempt.index,
-    new Map(firstAttempt.previews),
-    fragMaxTokens,
-    firstAttempt.metadata,
-    undefined,
-    undefined,
-    {
-      dependency_byte_limit: Number.MAX_SAFE_INTEGER,
-      ...(firstAttempt.first_recorded_message_only ? { first_recorded_message_only: true } : {})
-    }
-  );
-  const fragBaseWire = encodeRecallPageResponse({
-    delivery_id: `delivery_${preparedDeliveryId(firstAttempt.request_digest, firstAttempt.index)}`,
-    index: firstAttempt.index,
-    results: fragBaseResults,
-    active_constraints: firstAttempt.request.governance?.constraints ?? [],
-    active_constraints_count: firstAttempt.request.governance?.total_count ?? null,
-    active_constraints_completeness: firstAttempt.request.governance?.completeness ?? "incomplete",
-    degradation_reason: null
-  });
-  const fragBasePassage = projectPassageRecallResponse(fragBaseWire);
-  const fragEnrichedPassage = projectPassageRecallResponse(fragBaseWire, { enrichmentByEntryKey: byEntryKey });
-  const fragEnrichedJson = JSON.stringify(fragEnrichedPassage);
-  const fragEnrichedText = renderPassageRecallText(fragEnrichedPassage);
-  const fragAttemptBase = targetAttempt.passage_enrichment.attempts[0]!;
-  const fragCapture = {
-    ...structuredClone(targetAttempt.passage_enrichment),
-    settled_base: {
-      ...structuredClone(targetAttempt.passage_enrichment.settled_base),
-      bytes: Buffer.byteLength(JSON.stringify(fragBaseWire), "utf8"),
-      used_row_bytes: fragBaseResults.reduce((sum: number, r: { budget_state: { token_estimate: number } }) => sum + r.budget_state.token_estimate, 0),
-      base_passage_json_bytes: Buffer.byteLength(JSON.stringify(fragBasePassage), "utf8"),
-      base_passage_text_bytes: Buffer.byteLength(renderPassageRecallText(fragBasePassage), "utf8")
-    },
-    allowance: {
-      ...targetAttempt.passage_enrichment.allowance,
-      max_total_tokens: fragMaxTokens
-    },
-    by_entry_key: byEntryKey,
-    attempts: [
-      {
-        ...fragAttemptBase,
-        open_at: fragStart,
-        accepted_fragment: {
-          start_byte: fragStart,
-          end_byte: fragEnd,
-          bytes: fragBytes,
-          text_sha256: fieldContractSha256(fragText)
-        }
-      }
-    ],
-    representation: {
-      ...targetAttempt.passage_enrichment.representation,
-      final_passage_json_bytes: Buffer.byteLength(fragEnrichedJson, "utf8"),
-      final_passage_text_bytes: Buffer.byteLength(fragEnrichedText, "utf8"),
-      final_passage_sha256: fieldContractSha256(fragEnrichedJson),
-      final_passage_text_sha256: fieldContractSha256(fragEnrichedText),
-      enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
-    }
-  };
-  const fragExpectedFit = {
-    index: firstAttempt.index,
-    previews: new Map<string, string>(firstAttempt.previews),
-    metadata: firstAttempt.metadata,
-    bytes: Buffer.byteLength(JSON.stringify(fragBaseWire), "utf8"),
-    result_count: firstAttempt.outcome.result_count,
-    first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
-    readBoundOccurrences,
-    readBoundSourceWindow
-  };
-  expect(verifyPassageEnrichmentReplay(fragCapture, fragRequest, firstAttempt.request_digest, fragExpectedFit).valid).toBe(true);
-  // Equal-length substituted text — EVEN WITH recomputed text_sha256 & passage hashes — MUST fail against bound source!
-  const equalLenSubText = "X".repeat(fragBytes);
-  expect(Buffer.byteLength(equalLenSubText, "utf8")).toBe(fragBytes);
-  const subByEntryKey = {
-    [entryKey]: {
-      open_at: fragStart,
-      extra_fragments: [{ ...byEntryKey[entryKey]!.extra_fragments[0]!, text: equalLenSubText }]
-    }
-  };
-  const subPassage = projectPassageRecallResponse(fragBaseWire, { enrichmentByEntryKey: subByEntryKey });
-  const subJson = JSON.stringify(subPassage);
-  const subText = renderPassageRecallText(subPassage);
-  const equalLenRehashed = {
-    ...structuredClone(fragCapture),
-    by_entry_key: subByEntryKey,
-    attempts: [
-      {
-        ...structuredClone(fragCapture.attempts[0]!),
-        accepted_fragment: {
-          ...fragCapture.attempts[0]!.accepted_fragment!,
-          text_sha256: fieldContractSha256(equalLenSubText)
-        }
-      }
-    ],
-    representation: {
-      ...fragCapture.representation,
-      final_passage_json_bytes: Buffer.byteLength(subJson, "utf8"),
-      final_passage_text_bytes: Buffer.byteLength(subText, "utf8"),
-      final_passage_sha256: fieldContractSha256(subJson),
-      final_passage_text_sha256: fieldContractSha256(subText),
-      enrichment_retention_bytes: recallRetentionBytes(subByEntryKey)
-    }
-  };
-  expect(verifyPassageEnrichmentReplay(equalLenRehashed, fragRequest, firstAttempt.request_digest, fragExpectedFit).valid).toBe(false);
-  const equalLenTamper = structuredClone(fragCapture);
-  equalLenTamper.by_entry_key[entryKey].extra_fragments[0].text = equalLenSubText;
-  expect(verifyPassageEnrichmentReplay(equalLenTamper, fragRequest, firstAttempt.request_digest, fragExpectedFit).valid).toBe(false);
-  if (simUseFragment) {
-    const equalLenSimCapture = structuredClone(withEnrichmentCapture);
-    equalLenSimCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.by_entry_key[entryKey].extra_fragments[0].text = "Ceramics";
-    expect(() => delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: equalLenSimCapture }, order)).toThrow("passage_enrichment replay differs");
-  }
+  // Equal-length text substitution fails even if the fragment and final projection hashes are updated together.
+  const { baseWire } = encodeSettledBaseWire(refit, targetAttempt.request.delivery_budget.max_total_tokens,
+    targetAttempt.first_recorded_message_only === true, targetAttempt.request, targetAttempt.request_digest);
+  const equalLenTamper = structuredClone(withEnrichmentCapture);
+  const changed = equalLenTamper.page_attempts[0]!.attempts.at(-1)!.passage_enrichment;
+  const fragment = changed.by_entry_key[entryKey].extra_fragments[0];
+  fragment.text = "X".repeat(changed.attempts[0].accepted_fragment.bytes);
+  expect(() => replayEnrichment(equalLenTamper)).toThrow("passage_enrichment replay differs");
+  changed.attempts[0].accepted_fragment.text_sha256 = fieldContractSha256(fragment.text);
+  equalLenTamper.page_attempts[0]!.attempts.at(-1)!.passage_enrichment = reconcileSettledPassageEnrichmentCapture(
+    changed, changed.by_entry_key, targetAttempt.request, targetAttempt.request_digest);
+  expect(() => replayEnrichment(equalLenTamper)).toThrow("passage_enrichment attempts differ from producer replay");
 
   // Tamper 2: Enrichment entry without a corresponding attempt -> REJECTED by simulator!
   const missingAttemptCapture = structuredClone(withEnrichmentCapture);

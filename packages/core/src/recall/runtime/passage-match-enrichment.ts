@@ -19,6 +19,7 @@ import {
   sliceOccurrenceFragment,
   subtractIntervals,
   type ByteInterval,
+  type MatchWindowBounds,
   type PassageWorkReporter,
   type ReadableSourceWindow,
   type VerifiedMessageOccurrence
@@ -41,15 +42,21 @@ import type {
 
 export type { PassageEnrichmentCapture, PassageItemEnrichment };
 
+export type PassageEnrichmentRequest = Pick<ConditionalFieldRecallRequest,
+  "budget" | "requested_budget" | "delivery_budget" | "governance" | "workspace_id" | "authorized_scopes" | "readers">;
+
 export type EnrichSettledPassageInput = Readonly<{
   readonly fitted: RecallPageFit;
-  readonly request: ConditionalFieldRecallRequest;
+  readonly request: PassageEnrichmentRequest;
   readonly requestDigest: string;
   readonly retentionBytes: number;
   readonly releasableSourceBytes?: number;
   readonly remainingWork: number;
   readonly remainingMemoryBytes: number;
   readonly firstRecordedMessageOnly?: boolean;
+  readonly observeCapture?: boolean;
+  /** Replay can refuse an impossible claimed window before the producer hydrates it. */
+  readonly admitSourceRead?: (entryKey: string, bounds: MatchWindowBounds) => boolean;
   readonly onWork?: PassageWorkReporter;
 }>;
 
@@ -62,7 +69,7 @@ export function enrichSettledPassagePage(input: EnrichSettledPassageInput): Read
 }> {
   const { fitted, request, requestDigest } = input;
   const work = { remainingWork: Math.max(0, input.remainingWork), onWork: input.onWork };
-  const observeCapture = request.observe_page_attempt !== undefined;
+  const observeCapture = input.observeCapture === true;
   const firstRecordedMessageOnly = input.firstRecordedMessageOnly === true;
   let base;
   try { base = encodePassageBase(fitted, request, requestDigest, firstRecordedMessageOnly, work); }
@@ -106,6 +113,7 @@ export function enrichSettledPassagePage(input: EnrichSettledPassageInput): Read
         completeEndByRoot: rootIntervals.completeEndByRoot,
         acceptedFragmentsByRoot,
         inventoryCache,
+        admitSourceRead: input.admitSourceRead,
         onWork: input.onWork
       });
       if (observeCapture && attempt !== undefined) attempts.push(attempt);
@@ -179,9 +187,11 @@ function buildPassageEnrichmentCapture(params: Readonly<{
       max_encoded_bytes: base.budget.max_encoded_bytes,
       remaining_work: Math.max(0, input.remainingWork),
       remaining_memory_bytes: Math.max(0, input.remainingMemoryBytes),
-      retention_bytes: input.retentionBytes
+      retention_bytes: input.retentionBytes,
+      releasable_source_bytes: input.releasableSourceBytes ?? 0
     },
     by_entry_key: structuredClone(enrichmentByEntryKey),
+    spent_work: input.remainingWork - tracker.remainingWork,
     attempts: attempts.map(({ accepted_fragment, ...attempt }) => accepted_fragment === undefined ? attempt : {
       ...attempt,
       accepted_fragment: {
@@ -205,7 +215,7 @@ function buildPassageEnrichmentCapture(params: Readonly<{
 
 function processEntryForEnrichment(params: Readonly<{
   readonly entry: IndexEntry;
-  readonly request: ConditionalFieldRecallRequest;
+  readonly request: PassageEnrichmentRequest;
   readonly baseWire: ReturnType<typeof encodeRecallPageResponse>;
   readonly enrichmentByEntryKey: Record<string, PassageItemEnrichment>;
   readonly tracker: BudgetTracker;
@@ -213,6 +223,7 @@ function processEntryForEnrichment(params: Readonly<{
   readonly completeEndByRoot: Map<string, number>;
   readonly acceptedFragmentsByRoot: Set<string>;
   readonly inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>;
+  readonly admitSourceRead?: EnrichSettledPassageInput["admitSourceRead"];
   readonly onWork?: PassageWorkReporter;
 }>): UnhashedAttempt | undefined {
   const { entry, request, baseWire, enrichmentByEntryKey, tracker, deliveredByRoot, completeEndByRoot, acceptedFragmentsByRoot, inventoryCache } = params;
@@ -256,14 +267,18 @@ function processEntryForEnrichment(params: Readonly<{
   if (unreadOccSpan === undefined) return reject("match_outside_unread_occurrence");
 
   const canTryFragment = canTryPassageFragment(tracker, acceptedFragmentsByRoot, rootKey);
-  const read = readMatchSourceWindow({
-    entry,
+  const bounds = {
     occUnreadStart: unreadOccSpan.start,
     occUnreadEnd: unreadOccSpan.end,
     overlapStart,
     overlapEnd,
     wantInlineFragment: canTryFragment,
-    delivered,
+    delivered
+  };
+  if (params.admitSourceRead?.(entryKey, bounds) === false) return undefined;
+  const read = readMatchSourceWindow({
+    ...bounds,
+    entry,
     request,
     tracker,
     onWork: params.onWork

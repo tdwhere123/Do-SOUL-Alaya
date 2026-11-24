@@ -19,6 +19,7 @@ import {
   SoulMemorySearchResponseSchema,
   SoulOpenPointerPassageResponseSchema,
   SoulRecallPassageResponseSchema,
+  SourceSemanticResourceLedger,
   canonicalJson,
   renderPassageToolOutputText,
   sourceStatementArtifact,
@@ -32,7 +33,8 @@ import {
   RelationAssertionService,
   capableRecallConsumerDeclaration,
   createAuditedSourceAdmission,
-  fieldContractSha256
+  fieldContractSha256,
+  type ObserverReaders
 } from "@do-soul/alaya-core";
 import {
   SqliteEventLogRepo,
@@ -48,10 +50,12 @@ import {
 import { createMcpMemoryToolHandler } from "../../mcp-memory/tool/tool-handler.js";
 import { runAlayaMcpStdioServer } from "../../mcp/server/mcp-server.js";
 import { resolveVisibleMemberContinuity } from "../../runtime/recall-read-worker/member-index-continuity.js";
+import { sourceRootReaders } from "../../runtime/recall-read-worker/source-root-readers.js";
 import { createDaemonFieldRepos } from "../../runtime/field/field-repos.js";
 import { createSqliteFieldFormationStores } from "../../runtime/field/sqlite-field-formation-stores.js";
 import { materializeWorkspaceSessionStructuralRelations } from "../../runtime/garden-wiring/session-structural-relations.js";
 import { createDependencies } from "../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
+import { fitProjectedRecallPage, type RecallPageAttempt } from "../../../../../packages/core/src/recall/runtime/recall-page-fit.js";
 import { createRecallRealStorage } from "../../../../../packages/core/src/__tests__/shared/real-sqlite.test-support.js";
 import { putSourceStatementArtifact } from "../../../../../packages/storage/src/repos/source-index/statement-artifact.js";
 import { createDeps } from "../mcp-memory/tool/mcp-memory-tool-handler-fixture.js";
@@ -61,6 +65,15 @@ import {
   WS,
   withIndexedSources
 } from "../runtime/recall/source-semantic-index-acquisition.test-support.js";
+
+function passageReaders(database: StorageDatabase): ObserverReaders {
+  const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
+  return { ...sourceRootReaders(database),
+    sourceHostInventory: ({ rootId, ...input }) => input.authorizedScopes === undefined
+      ? { status: "unavailable", nativeBytes: 0, work: 0, memory: 0 }
+      : records.readHostInventory({ ...input, authorizedScopes: input.authorizedScopes, recordId: rootId })
+  };
+}
 
 class PipeClientTransport {
   public onclose?: () => void;
@@ -301,11 +314,7 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         } = await import("../../../../../packages/core/src/recall/runtime/passage-match-replay.js");
         const allPage1Events = observedPage1.observations.flatMap((frame) => frame.events);
         const page1Meta = allPage1Events.find((e) => e.kind === "field_page_metadata")?.data as { preparation_id?: string } | undefined;
-        const page1Attempt = allPage1Events.filter((e) => e.kind === "field_page_attempt").at(-1)?.data as {
-          passage_enrichment?: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[0];
-          request: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[2];
-          request_digest: string;
-        } | undefined;
+        const page1Attempt = allPage1Events.filter((e) => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
         const page1Settlement = allPage1Events.find((e) =>
           e.kind === "delivery_settlement" && (e.data as { preparation_id?: string })?.preparation_id === page1Meta?.preparation_id
         )?.data as { passage_settlement?: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[1] } | undefined;
@@ -320,7 +329,17 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         );
         expect(page1Reconciled.representation.final_passage_sha256).toBe(fieldContractSha256(JSON.stringify(page1)));
         expect(page1Reconciled.representation.final_passage_text_sha256).toBe(fieldContractSha256(page1Text));
-        expect(verifyPassageEnrichmentReplay(page1Reconciled, page1Attempt!.request, page1Attempt!.request_digest).valid).toBe(true);
+        const meter = new SourceSemanticResourceLedger(page1Attempt.allowance);
+        const fit = fitProjectedRecallPage({
+          index: page1Attempt.index, previews: new Map(page1Attempt.previews), metadata: page1Attempt.metadata,
+          request: page1Attempt.request, request_digest: page1Attempt.request_digest, meter,
+          first_recorded_message_only: page1Attempt.first_recorded_message_only
+        });
+        const verified = verifyPassageEnrichmentReplay(page1Reconciled, {
+          ...page1Attempt.request, workspace_id: WS, authorized_scopes: ["project"], readers: passageReaders(database)
+        }, page1Attempt.request_digest, { ...fit, first_recorded_message_only: page1Attempt.first_recorded_message_only,
+          remaining_work: meter.work, remaining_memory_bytes: meter.bytes, passage_fit_resources: page1Attempt.passage_fit_resources! });
+        expect(verified).toEqual({ valid: true, passage: page1 });
 
         // Find the visible entries for r0, r1, r2, r31 across items + directory.
         const dir = page1.directory ?? [];
@@ -1086,32 +1105,14 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
   });
 
   it("real SQLite replay rejects ASCII 4096-byte chunk boundary skips and accepts genuine multibyte UTF-8 shifts", async () => {
-    const { replayPreparedPassageEnrichment } = await import(
-      "../../../../../packages/core/dist/recall/runtime/passage-match-replay-attempts.js"
-    );
-    const { readMatchWindow, readableSourceWindow, sliceOccurrenceFragment } = await import(
-      "../../../../../packages/core/dist/recall/runtime/passage-match-intervals.js"
-    );
-    const { createPassageBudgetTracker } = await import("../../../../../packages/core/dist/recall/runtime/passage-match-budget.js");
-    const { encodeIndexResults, encodeRecallPageResponse } = await import("@do-soul/alaya-core");
-    const {
-      bindHostOccurrenceInventory,
-      describeHostStructure,
-      indexEntryCacheKey,
-      InformationIndexSchema,
-      projectPassageRecallResponse,
-      renderPassageRecallText
-    } = await import("@do-soul/alaya-protocol");
+    const { verifyPassageEnrichmentReplay } = await import("../../../../../packages/core/dist/recall/runtime/passage-match-replay.js");
+    const { enrichSettledPassagePage } = await import("../../../../../packages/core/dist/recall/runtime/passage-match-enrichment.js");
+    const { bindHostOccurrenceInventory, describeHostStructure, indexEntryCacheKey, InformationIndexSchema } =
+      await import("@do-soul/alaya-protocol");
 
     const { database } = await createRecallRealStorage(() => undefined);
     try {
       const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
-      const rootReader = new SqliteSourceRootRecallReader(
-        records,
-        new SqliteEvidenceCapsuleRepo(database),
-        new SqliteRelationRecallReader(database)
-      );
-
       const admitChunked = (sourceId: string, body: string, occStart: number, occEnd: number) => {
         const digest = hashContentDigest(body, fieldContractSha256);
         const base = {
@@ -1175,50 +1176,6 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         return { recordId, digest };
       };
 
-      // Bind both the inventory and the bounded window to SQLite.
-      type ReplayReader = Parameters<typeof replayPreparedPassageEnrichment>;
-      const readBoundOccurrences: NonNullable<ReplayReader[4]> = (target, allowance) => {
-        const inv = records.readHostInventory({
-          workspaceId: target.workspace_id,
-          recordId: target.root_id,
-          sourceVersion: target.source_version,
-          contentDigest: target.content_digest,
-          authorizedScopes: ["project"],
-          nativeByteLimit: allowance.nativeByteLimit,
-          workLimit: allowance.workLimit,
-          memoryLimit: allowance.nativeByteLimit
-        });
-        if (inv.status !== "captured" || inv.inventory === undefined) return { value: null, nativeWork: inv.work };
-        const value = inv.inventory.occurrences.map((o) => ({
-          occurrence_id: o.occurrence_id,
-          start_byte: o.utf8_span[0],
-          end_byte: o.utf8_span[1],
-          role: o.role
-        }));
-        return { value, nativeWork: inv.work };
-      };
-      const readSourceWindow: NonNullable<ReplayReader[5]> = (target, startByte, byteLimit, allowance) => {
-        const page = rootReader.hydrate(
-          target.workspace_id,
-          {
-            kind: "source_evidence",
-            workspace_id: target.workspace_id,
-            root_kind: target.root_kind,
-            root_id: target.root_id,
-            source_version: target.source_version,
-            content_digest: target.content_digest,
-            evidence_object_id: target.evidence_object_id
-          },
-          byteLimit,
-          startByte,
-          allowance.nativeByteLimit,
-          allowance.workLimit
-        );
-        const value = (!page.unavailable ? readableSourceWindow(page.row, startByte, byteLimit) : undefined) ??
-          (page.resourceLimited ? null : undefined);
-        return { value, nativeWork: page.nativeWork ?? page.rowsRead };
-      };
-
       const makeCheckIndex = (recordId: string, digest: string, matchStart: number, matchEnd: number) => InformationIndexSchema.parse({
         schema_version: 1,
         result_version: "ordinary-native-field.v16",
@@ -1259,122 +1216,54 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           }
         ]
       });
-      const budgetFor = (index: Parameters<typeof encodeIndexResults>[0], key: string) => {
-        const results = encodeIndexResults(index, new Map([[key, "a".repeat(171)]]), 3000, {});
-        const baseWire = encodeRecallPageResponse({ index, results, delivery_id: "delivery_chunk",
-          active_constraints: [], active_constraints_count: null, active_constraints_completeness: "incomplete", degradation_reason: null });
-        const passage = projectPassageRecallResponse(baseWire);
-        return { results, baseWire, tracker: createPassageBudgetTracker({
-          maxTotalTokens: 3000, maxEncodedBytes: 500_000, baseUsedRowBytes: results[0]!.budget_state.token_estimate,
-          baseWireBytes: Buffer.byteLength(JSON.stringify(baseWire)), basePassageJsonBytes: Buffer.byteLength(JSON.stringify(passage)),
-          basePassageTextBytes: Buffer.byteLength(renderPassageRecallText(passage)), work: { remainingWork: 10_000_000 },
-          availableSourceMemory: 1_000_000, availableRetentionBytes: 1_000_000
-        }) };
+      const readers = passageReaders(database);
+      const request = { workspace_id: WS, authorized_scopes: ["project"], readers,
+        budget: { schema_version: 1 as const, work_units: 10_000_000, memory_bytes: 1_000_000, page_budget: 3000,
+          finalization_reserve: 100, min_envelope: 10 },
+        delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 500_000 }
+      };
+      const requestDigest = fieldContractSha256("chunk-replay");
+      const run = (index: ReturnType<typeof makeCheckIndex>) => {
+        const key = indexEntryCacheKey(index.entries[0]!);
+        const meter = new SourceSemanticResourceLedger(request.budget);
+        const fitted = fitProjectedRecallPage({ index, previews: new Map([[key, "a".repeat(171)]]),
+          metadata: {}, request, request_digest: requestDigest, meter });
+        expect(fitted.fits).toBe(true);
+        const capture = enrichSettledPassagePage({ fitted, request, requestDigest, retentionBytes: 0,
+          remainingWork: meter.work, remainingMemoryBytes: meter.bytes, observeCapture: true }).capture!;
+        const replay = (candidate: typeof capture) => verifyPassageEnrichmentReplay(candidate, request, requestDigest, {
+          ...fitted, remaining_work: meter.work, remaining_memory_bytes: meter.bytes,
+          passage_fit_resources: { retention_bytes: 0, releasable_source_bytes: 0, dependency_work: 0, dependency_memory_bytes: 0 }
+        });
+        expect(replay(capture).valid).toBe(true);
+        return { capture, key, replay };
       };
 
-      // 1) ASCII 5000-byte source: chunk 0 = [0, 4096), chunk 1 = [4096, 5000).
-      // Probing [4095, 4160) via real SQLite returns 1-byte short read [4095, 4096) -> adapter returns null.
-      // Replay MUST STILL REJECT open_at=4096 because byte 4095 is ASCII, not a UTF-8 continuation byte!
+      // SQLite ends the first read after the last ASCII character in the first retained chunk.
       const asciiBody = "a".repeat(4095) + "X" + "b".repeat(904);
       const asciiRec = admitChunked("sqlite-chunk-ascii", asciiBody, 4095, 4800);
-      const asciiIdx = makeCheckIndex(asciiRec.recordId, asciiRec.digest, 4095, 4130);
-      const asciiKey = indexEntryCacheKey(asciiIdx.entries[0]!);
-      const asciiBudget = budgetFor(asciiIdx, asciiKey);
-      // Confirm real SQLite hydrate produces the exact short read at 4095 -> 4096.
-      const shortProbe = rootReader.hydrate(
-        WS,
-        {
-          kind: "source_evidence",
-          workspace_id: WS,
-          root_kind: "source_record",
-          root_id: asciiRec.recordId,
-          source_version: "1",
-          content_digest: asciiRec.digest,
-          evidence_object_id: null
-        },
-        65,
-        4095,
-        65_536,
-        10_000_000
-      );
-      expect(shortProbe.row?.content_start).toBe(4095);
-      expect(shortProbe.row?.content_end).toBe(4096);
+      const shortProbe = readers.sourceRoot!({
+        purpose: "payload", workspaceId: WS, rootKind: "source_record", rootId: asciiRec.recordId,
+        revision: "1", digest: asciiRec.digest, byteLimit: 65, offset: 4095, nativeByteLimit: 65_536, workLimit: 10_000
+      });
+      expect(shortProbe.row).toMatchObject({ content_start: 4095, content_end: 4096, content: "X" });
+      const ascii = run(makeCheckIndex(asciiRec.recordId, asciiRec.digest, 4095, 4130));
+      const asciiAttempt = ascii.capture.attempts[0]!;
+      expect(asciiAttempt).toMatchObject({ open_at: 4095, read_window: { content_start: 4095, content_end: 4096 } });
+      const { accepted_fragment: _accepted, ...skipped } = asciiAttempt;
+      expect(ascii.replay({ ...ascii.capture, attempts: [{ ...skipped, open_at: 4096,
+        read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 }
+      }] })).toEqual({ valid: false, reason: "passage_enrichment attempts differ from producer replay" });
 
-      const asciiErr = replayPreparedPassageEnrichment(
-        asciiIdx,
-        asciiBudget.results,
-        [
-          {
-            entry_key: asciiKey,
-            root_id: asciiRec.recordId,
-            match: { start_byte: 4095, end_byte: 4130 },
-            base_span: { content_start: 0, content_end: 171 },
-            verified_occurrence: {
-              occurrence_id: "occ-1",
-              start_byte: 4095,
-              end_byte: 4800,
-              recorded_role: "assistant"
-            },
-            read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
-            open_at: 4096,
-            tried_caps: [768],
-            rejected_reasons: []
-          }
-        ],
-        asciiBudget,
-        readBoundOccurrences,
-        readSourceWindow
-      );
-      expect(asciiErr).toMatch(/skipped valid UTF-8 boundary/u);
-
-      // The anchored read ends on the four-byte scalar. Its last three bytes cannot supply open_at.
+      // The first retained chunk ends at the end of the four-byte scalar. The valid address is in the second chunk.
       const utf8Body = "a".repeat(4092) + "😀XYZ" + "b".repeat(901);
       const utf8Rec = admitChunked("sqlite-chunk-utf8", utf8Body, 4000, 4099);
-      const utf8Idx = makeCheckIndex(utf8Rec.recordId, utf8Rec.digest, 4093, 4099);
-      const utf8Key = indexEntryCacheKey(utf8Idx.entries[0]!);
-      const utf8Budget = budgetFor(utf8Idx, utf8Key);
-      const match = { start_byte: 4093, end_byte: 4099 };
-      const target = { workspace_id: WS, root_kind: "source_record" as const, root_id: utf8Rec.recordId,
-        source_version: "1", content_digest: utf8Rec.digest, evidence_object_id: null };
-      const read = (offset: number, byteLimit: number) => readSourceWindow(target, offset, byteLimit,
-        { nativeByteLimit: 65_536, workLimit: 10_000_000 }).value;
-      expect(read(4029, 70)?.content_end).toBe(4096);
-      const result = readMatchWindow({ occUnreadStart: 4000, occUnreadEnd: 4099, overlapStart: 4093, overlapEnd: 4099,
-        wantInlineFragment: true, delivered: [{ start: 0, end: 171 }] },
-      read);
-      expect(result).toMatchObject({ openAt: 4096, sourceWindow: { content_start: 4096, content_end: 4099, content: "XYZ" } });
-      const fragment = sliceOccurrenceFragment({
-        contentStart: 4096, contentBuf: Buffer.from(result!.sourceWindow.content, "utf8"), occStart: 4096, occEnd: 4099,
-        openAt: result!.openAt!, match, cap: 768, role: "assistant"
-      });
-      expect(fragment).toEqual({ start_byte: 4096, end_byte: 4099, text: "XYZ", recorded_role: "assistant" });
-      const utf8Prepared = replayPreparedPassageEnrichment(
-        utf8Idx,
-        utf8Budget.results,
-        [
-          {
-            entry_key: utf8Key,
-            root_id: utf8Rec.recordId,
-            match,
-            base_span: { content_start: 0, content_end: 171 },
-            verified_occurrence: {
-              occurrence_id: "occ-1",
-              start_byte: 4000,
-              end_byte: 4099,
-              recorded_role: "assistant"
-            },
-            read_window: { content_start: 4096, content_end: 4099, bytes_read: 3 },
-            open_at: 4096,
-            tried_caps: [768],
-            rejected_reasons: [],
-            accepted_fragment: { start_byte: 4096, end_byte: 4099, bytes: 3, text_sha256: fieldContractSha256("XYZ") }
-          }
-        ],
-        utf8Budget,
-        readBoundOccurrences,
-        readSourceWindow
-      );
-      expect(utf8Prepared).toEqual({ [utf8Key]: { open_at: 4096, extra_fragments: [fragment!] } });
+      const utf8 = run(makeCheckIndex(utf8Rec.recordId, utf8Rec.digest, 4093, 4099));
+      expect(utf8.capture.attempts[0]).toMatchObject({ open_at: 4096,
+        read_window: { content_start: 4096, content_end: 4099, bytes_read: 3 } });
+      expect(utf8.capture.by_entry_key[utf8.key]).toEqual({ open_at: 4096, extra_fragments: [
+        { start_byte: 4096, end_byte: 4099, text: "XYZ", recorded_role: "assistant" }
+      ] });
     } finally {
       database.close();
     }
