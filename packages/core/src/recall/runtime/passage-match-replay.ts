@@ -410,14 +410,24 @@ function stripSemanticDependencies(
   );
 }
 
+function isNonNegSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function verifyExpectedSettledBase(
   capture: PassageEnrichmentCapture,
   request: Pick<ConditionalFieldRecallRequest, "governance"> & Partial<Pick<ConditionalFieldRecallRequest, "budget" | "requested_budget" | "delivery_budget">>,
   expectedFit?: ExpectedPassageReplayFit
 ): string | null {
   const { settled_base, allowance, representation } = capture;
-  if (allowance.remaining_work < 0 || allowance.remaining_memory_bytes < 0 || allowance.retention_bytes < 0) {
-    return "passage_enrichment allowance contains negative values";
+  if (
+    !isNonNegSafeInt(allowance.max_total_tokens) ||
+    !isNonNegSafeInt(allowance.max_encoded_bytes) ||
+    !isNonNegSafeInt(allowance.remaining_work) ||
+    !isNonNegSafeInt(allowance.remaining_memory_bytes) ||
+    !isNonNegSafeInt(allowance.retention_bytes)
+  ) {
+    return "passage_enrichment allowance contains invalid numeric values";
   }
   if (request.delivery_budget !== undefined || request.budget !== undefined) {
     const expectedBudget = deliveryBudgetOf(request as ConditionalFieldRecallRequest);
@@ -490,14 +500,36 @@ function verifyEnrichmentEntriesAgainstAttempts(
       return "passage_enrichment attempt target differs from index entry";
     }
     if (
+      !isNonNegSafeInt(attempt.base_span.content_start) ||
+      !isNonNegSafeInt(attempt.base_span.content_end) ||
+      !isNonNegSafeInt(attempt.match.start_byte) ||
+      !isNonNegSafeInt(attempt.match.end_byte) ||
+      attempt.match.end_byte <= attempt.match.start_byte ||
       attempt.base_span.content_start !== entry.target.span.content_start ||
       attempt.base_span.content_end !== entry.target.span.content_end
     ) {
-      return "passage_enrichment attempt base_span differs from index entry";
+      return "passage_enrichment attempt span differs from index entry";
+    }
+    if (attempt.verified_occurrence !== undefined) {
+      const occ = attempt.verified_occurrence;
+      if (
+        typeof occ.occurrence_id !== "string" ||
+        !isNonNegSafeInt(occ.start_byte) ||
+        !isNonNegSafeInt(occ.end_byte) ||
+        occ.end_byte <= occ.start_byte ||
+        (occ.recorded_role !== null && typeof occ.recorded_role !== "string")
+      ) {
+        return "passage_enrichment attempt verified_occurrence is malformed";
+      }
     }
     if (attempt.open_at !== undefined) {
       const occ = attempt.verified_occurrence;
-      if (occ === undefined || attempt.open_at < occ.start_byte || attempt.open_at >= occ.end_byte) {
+      if (
+        !isNonNegSafeInt(attempt.open_at) ||
+        occ === undefined ||
+        attempt.open_at < occ.start_byte ||
+        attempt.open_at >= occ.end_byte
+      ) {
         return "passage_enrichment attempt open_at outside verified_occurrence";
       }
     }
@@ -506,6 +538,10 @@ function verifyEnrichmentEntriesAgainstAttempts(
       const frag = attempt.accepted_fragment;
       if (
         occ === undefined ||
+        !isNonNegSafeInt(frag.start_byte) ||
+        !isNonNegSafeInt(frag.end_byte) ||
+        !isNonNegSafeInt(frag.bytes) ||
+        typeof frag.text_sha256 !== "string" ||
         frag.bytes <= 0 ||
         frag.end_byte - frag.start_byte !== frag.bytes ||
         frag.start_byte < occ.start_byte ||
@@ -535,7 +571,7 @@ function verifyEnrichmentEntriesAgainstAttempts(
     }
     const occ = attempt.verified_occurrence;
     if (entryEnrich.open_at !== undefined) {
-      if (attempt.open_at === undefined || entryEnrich.open_at !== attempt.open_at) {
+      if (!isNonNegSafeInt(entryEnrich.open_at) || attempt.open_at === undefined || entryEnrich.open_at !== attempt.open_at) {
         return "passage_enrichment open_at differs from attempt";
       }
       if (entryEnrich.open_at < occ.start_byte || entryEnrich.open_at >= occ.end_byte) {
@@ -549,6 +585,9 @@ function verifyEnrichmentEntriesAgainstAttempts(
       const frag = entryEnrich.extra_fragments![0]!;
       const expected = attempt.accepted_fragment;
       if (
+        !isNonNegSafeInt(frag.start_byte) ||
+        !isNonNegSafeInt(frag.end_byte) ||
+        typeof frag.text !== "string" ||
         frag.start_byte !== expected.start_byte ||
         frag.end_byte !== expected.end_byte ||
         frag.end_byte - frag.start_byte !== expected.bytes ||

@@ -275,16 +275,52 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         };
 
         // 1. All 3 project turns visible across items + directory -> S1 links R01 <-> R02/R03, and R31 directory preserves "Melanie:" opening_quote!
-        const page1Call = await client.callTool({
-          name: "soul.recall",
-          arguments: { ...baseArgs, response_view: "passage" }
-        });
+        const observedPage1 = await snapshotClient.observeSourceSemantics(
+          { capture_page_attempts: true, max_events: 512, max_bytes: 512_000 },
+          async () =>
+            await client.callTool({
+              name: "soul.recall",
+              arguments: { ...baseArgs, response_view: "passage" }
+            })
+        );
+        expect(observedPage1.outcome.status).toBe("success");
+        if (observedPage1.outcome.status !== "success") throw new Error("expected success");
+        const page1Call = observedPage1.outcome.value;
         expect(page1Call.isError).toBeUndefined();
         const page1 = SoulRecallPassageResponseSchema.parse(
           (page1Call.structuredContent as { output: unknown }).output
         );
         const page1Text = (page1Call.content as Array<{ type: string; text: string }>)[0]!.text;
         expect(page1Text).toBe(renderPassageToolOutputText(page1));
+
+        // Verify byte-for-byte JSON & text SHA-256 parity between real stdio delivery (with S1 continuity, directory,
+        // and quoted Melanie attribution) and worker settlement reconciliation + replay verification!
+        const {
+          reconcileSettledPassageEnrichmentCapture,
+          verifyPassageEnrichmentReplay
+        } = await import("../../../../../packages/core/src/recall/runtime/passage-match-replay.js");
+        const allPage1Events = observedPage1.observations.flatMap((frame) => frame.events);
+        const page1Meta = allPage1Events.find((e) => e.kind === "field_page_metadata")?.data as { preparation_id?: string } | undefined;
+        const page1Attempt = allPage1Events.filter((e) => e.kind === "field_page_attempt").at(-1)?.data as {
+          passage_enrichment?: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[0];
+          request: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[2];
+          request_digest: string;
+        } | undefined;
+        const page1Settlement = allPage1Events.find((e) =>
+          e.kind === "delivery_settlement" && (e.data as { preparation_id?: string })?.preparation_id === page1Meta?.preparation_id
+        )?.data as { passage_settlement?: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[1] } | undefined;
+        expect(page1Meta?.preparation_id).toBeDefined();
+        expect(page1Attempt?.passage_enrichment).toBeDefined();
+        expect(page1Settlement?.passage_settlement).toBeDefined();
+        const page1Reconciled = reconcileSettledPassageEnrichmentCapture(
+          page1Attempt!.passage_enrichment!,
+          page1Settlement!.passage_settlement!,
+          page1Attempt!.request,
+          page1Attempt!.request_digest
+        );
+        expect(page1Reconciled.representation.final_passage_sha256).toBe(fieldContractSha256(JSON.stringify(page1)));
+        expect(page1Reconciled.representation.final_passage_text_sha256).toBe(fieldContractSha256(page1Text));
+        expect(verifyPassageEnrichmentReplay(page1Reconciled, page1Attempt!.request, page1Attempt!.request_digest).valid).toBe(true);
 
         // Find the visible entries for r0, r1, r2, r31 across items + directory.
         const dir = page1.directory ?? [];
@@ -855,97 +891,4 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       database.close();
     }
   });
-
-  it("matches delivered handler passage JSON and text SHA-256 byte-for-byte against worker settlement reconciliation with continuity, directory, and attribution", async () => {
-    const {
-      reconcileSettledPassageEnrichmentCapture,
-      verifyPassageEnrichmentReplay
-    } = await import("../../../../../packages/core/src/recall/runtime/passage-match-replay.js");
-    const { renderPassageRecallText } = await import("@do-soul/alaya-protocol");
-
-    const sources = [
-      { id: "host-session:parity:r0", text: "User: Lantern Archive parity turn zero.", eventTime: "2026-09-10T10:00:00.000Z", vector: [1, 0, 0] },
-      { id: "host-session:parity:r1", text: "Assistant: Lantern Archive parity turn one.", eventTime: "2026-09-11T10:00:00.000Z", vector: [0.95, 0.2, 0] },
-      { id: "host-session:parity:r2", text: "User: Third turn in directory listing.", eventTime: "2026-09-12T10:00:00.000Z", vector: [0.5, 0.8, 0] }
-    ];
-
-    await withIndexedSources(sources, async (fixture) => {
-      const { database } = fixture;
-      const rootBySourceId = new Map(fixture.targets.map((t) => [t.source_id, t]));
-      const r0 = rootBySourceId.get(sources[0]!.id)!;
-      const r1 = rootBySourceId.get(sources[1]!.id)!;
-      const insertMsg = database.connection.prepare(
-        `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
-         VALUES (?, 'parity-session', ?, ?, 'session', 'parity', 'user', 'complete', 'original_bytes', ?, ?, 'run-parity', 'test', ?, NULL, ?, ?)`
-      );
-      insertMsg.run(WS, "pm0", 0, sources[0]!.eventTime, sha256Hex("pr0"), CLOCK, 0, r0.target.root_id);
-      insertMsg.run(WS, "pm1", 1, sources[1]!.eventTime, sha256Hex("pr1"), CLOCK, 1, r1.target.root_id);
-      await materializeWorkspaceSessionStructuralRelations({
-        database,
-        assertionService: createAssertionService(database),
-        workspaceId: WS,
-        useSourceRecordedTime: true
-      });
-
-      const snapshotClient = await fixture.openClient();
-      const handler = createHandler(database, snapshotClient as never);
-      const observed = await snapshotClient.observeSourceSemantics(
-        { capture_page_attempts: true, max_events: 512, max_bytes: 512_000 },
-        async () =>
-          await handler.call({
-            toolName: "soul.recall",
-            arguments: {
-              ...capableRecallConsumerDeclaration(),
-              query: "Lantern Archive",
-              scope_class: "project",
-              dimension: null,
-              domain_tags: null,
-              max_results: 2,
-              result_kind_view: "source_only",
-              response_view: "passage"
-            },
-            context: { workspaceId: WS, runId: null, agentTarget: "codex", sessionId: "parity-e2e" }
-          })
-      );
-      expect(observed.outcome.status).toBe("success");
-      if (observed.outcome.status !== "success") throw new Error("expected success");
-      const callResult = observed.outcome.value;
-      expect(callResult.ok).toBe(true);
-      if (!callResult.ok) throw new Error("expected ok");
-      const deliveredPassage = SoulRecallPassageResponseSchema.parse(callResult.output);
-      // Confirm continuity actually shipped on R01.
-      const r01 = deliveredPassage.items[0];
-      expect(r01?.kind).toBe("source_passage");
-      if (r01?.kind === "source_passage") {
-        expect(r01.continuity?.session_alias).toBe("S1");
-      }
-      const allEvents = observed.observations.flatMap((frame) => frame.events);
-      const meta = allEvents.find((e) => e.kind === "field_page_metadata")?.data as { preparation_id?: string } | undefined;
-      const attempt = allEvents.filter((e) => e.kind === "field_page_attempt").at(-1)?.data as {
-        passage_enrichment?: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[0];
-        request: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[2];
-        request_digest: string;
-      } | undefined;
-      const settlement = allEvents.find((e) =>
-        e.kind === "delivery_settlement" && (e.data as { preparation_id?: string })?.preparation_id === meta?.preparation_id
-      )?.data as { passage_settlement?: Parameters<typeof reconcileSettledPassageEnrichmentCapture>[1] } | undefined;
-
-      expect(meta?.preparation_id).toBeDefined();
-      expect(attempt?.passage_enrichment).toBeDefined();
-      expect(settlement?.passage_settlement).toBeDefined();
-
-      const reconciled = reconcileSettledPassageEnrichmentCapture(
-        attempt!.passage_enrichment!,
-        settlement!.passage_settlement!,
-        attempt!.request,
-        attempt!.request_digest
-      );
-      expect(reconciled.representation.final_passage_sha256).toBe(fieldContractSha256(JSON.stringify(deliveredPassage)));
-      expect(reconciled.representation.final_passage_text_sha256).toBe(
-        fieldContractSha256(renderPassageRecallText(deliveredPassage))
-      );
-      const verified = verifyPassageEnrichmentReplay(reconciled, attempt!.request, attempt!.request_digest);
-      expect(verified.valid).toBe(true);
-    });
-  }, 45_000);
 });

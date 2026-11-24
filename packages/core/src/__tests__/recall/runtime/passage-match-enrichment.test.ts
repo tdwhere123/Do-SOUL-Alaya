@@ -730,6 +730,13 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     };
     expect(verifyPassageEnrichmentReplay(extraAttempt, pageAttempt.request, pageAttempt.request_digest).valid).toBe(false);
 
+    // (a2) Malformed non-numeric attempt offset (e.g. JSON-round-tripped "not-a-byte") MUST fail even if omitted from by_entry_key!
+    const malformedOffset = JSON.parse(JSON.stringify(capture)) as Record<string, unknown>;
+    ((malformedOffset.attempts as Record<string, unknown>[])[0]!).open_at = "not-a-byte";
+    expect(
+      verifyPassageEnrichmentReplay(malformedOffset as never, pageAttempt.request, pageAttempt.request_digest).valid
+    ).toBe(false);
+
     // (b) Adding open_at that its attempt never recorded — EVEN WITH recomputed passage hashes — MUST fail!
     const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
     const forgedByEntryKey = {

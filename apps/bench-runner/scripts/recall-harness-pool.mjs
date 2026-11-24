@@ -270,14 +270,19 @@ export async function captureRecallPool({ row, query, observation, generation, c
     for (const event of allEvents) {
       if (event.kind !== "delivery_settlement" || event.execution !== "success") continue;
       const prepId = event.data?.preparation_id;
-      const settlement = event.data?.passage_settlement;
-      if (typeof prepId !== "string" || settlement === undefined) continue;
+      if (typeof prepId !== "string") continue;
+      const hasSettlement =
+        Object.prototype.hasOwnProperty.call(event.data, "passage_settlement") &&
+        event.data.passage_settlement !== undefined;
+      const entry = hasSettlement
+        ? { present: true, value: event.data.passage_settlement }
+        : { present: false, value: undefined };
       if (settledPassageByPrep.has(prepId)) {
-        if (!isDeepStrictEqual(settledPassageByPrep.get(prepId), settlement)) {
+        if (!isDeepStrictEqual(settledPassageByPrep.get(prepId), entry)) {
           issues.push("conflicting_delivery_settlement");
         }
       } else {
-        settledPassageByPrep.set(prepId, settlement);
+        settledPassageByPrep.set(prepId, entry);
       }
     }
     const pageMetadata = events.filter(event => event.kind === "field_page_metadata").map(event => ({
@@ -286,13 +291,13 @@ export async function captureRecallPool({ row, query, observation, generation, c
     const pageAttempts = pageMetadata.map(page => {
       const attempts = attemptEvents.filter(event => event.request_id === page.request_id).map(event => event.data);
       const settled = typeof page.preparation_id === "string" ? settledPassageByPrep.get(page.preparation_id) : undefined;
-      if (settled !== undefined && attempts.length > 0) {
+      if (settled?.present === true && attempts.length > 0) {
         const last = attempts.at(-1);
         if (last?.passage_enrichment !== undefined) {
           attempts[attempts.length - 1] = {
             ...last,
             passage_enrichment: reconcileSettledPassageEnrichmentCapture(
-              last.passage_enrichment, settled, last.request, last.request_digest
+              last.passage_enrichment, settled.value, last.request, last.request_digest
             )
           };
         }

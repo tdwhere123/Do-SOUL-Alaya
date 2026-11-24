@@ -584,4 +584,25 @@ it("replays multiple native membership windows and keeps the final page past ten
   const tamperedBaseCapture = structuredClone(withEnrichmentCapture);
   tamperedBaseCapture.page_attempts[0]!.attempts.at(-1)!.passage_enrichment.settled_base.bytes += 1;
   expect(() => delivery.simulateRecallDelivery({ ...row, pool_capture: tamperedBaseCapture }, order)).toThrow("passage_enrichment replay differs");
+
+  // Harness presence-vs-omission settlement disagreement -> MUST report partial with conflicting_delivery_settlement!
+  const conflictObs = {
+    ...observations[0]!,
+    observations: [
+      ...observations[0]!.observations,
+      {
+        ...structuredClone(observations[0]!.observations[0]!),
+        request_id: 9901,
+        events: [{ kind: "delivery_settlement", phase: "delivery", data: { preparation_id: "prep-conflict", passage_settlement: { passage_enrichment: null } } }]
+      },
+      {
+        ...structuredClone(observations[0]!.observations[0]!),
+        request_id: 9902,
+        events: [{ kind: "delivery_settlement", phase: "delivery", data: { preparation_id: "prep-conflict" } }]
+      }
+    ]
+  };
+  const conflictPoolCapture = await pool.captureRecallPool({ row, query: captured, observation: conflictObs });
+  expect(conflictPoolCapture.status).toBe("partial");
+  expect(conflictPoolCapture.issues).toContain("conflicting_delivery_settlement");
 }, 120000);
