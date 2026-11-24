@@ -453,4 +453,93 @@ describe("bounded source resource consumer contract", () => {
     expect(JSON.parse(state.resume_cursors.seed!.slice(2)).memory).toBeNull();
     expect(state.last_observer_status).toBe("interrupted");
   });
+
+  it("preserves interrupted status when a mixed seed stalls on the final observation round", () => {
+    let sourceRounds = 0;
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "final-round-mixed-stall",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "mixed", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: []
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => {
+          sourceRounds += 1;
+          if (sourceRounds <= 4_095) {
+            return {
+              rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+              truncated: true, resourceLimited: false, committedThrough: `r:${sourceRounds}`
+            };
+          }
+          return {
+            rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+            truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+          };
+        },
+        lexical: (input) => ({
+          ids: [], nativeVisits: 0, nativeBytes: 0, rowsRead: 0, bytesRead: 0,
+          truncated: false, committedThrough: input.afterObjectId
+        })
+      }
+    });
+    expect(JSON.parse(state.resume_cursors.seed!.slice(2)).source).toBe("r:4095");
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("does not retry refused memory hydration in memory_only view when sourceRoots is installed", () => {
+    let lexicalCalls = 0;
+    let hydrateCalls = 0;
+    let sourceRootCalls = 0;
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "memory-only-refused-hydration",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "memory_only", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: []
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => {
+          sourceRootCalls += 1;
+          return {
+            rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+            truncated: false, committedThrough: input.afterCursor
+          };
+        },
+        lexical: () => {
+          lexicalCalls += 1;
+          return {
+            ids: ["mem-1"], nativeVisits: 1, nativeBytes: 16, rowsRead: 1, bytesRead: 16,
+            truncated: true, committedThrough: "mem-1"
+          };
+        },
+        source: () => {
+          hydrateCalls += 1;
+          return { row: null, rowsRead: 0, bytesRead: 0, unavailable: false, resourceLimited: true };
+        }
+      }
+    });
+    expect(sourceRootCalls).toBe(0);
+    expect(lexicalCalls).toBe(1);
+    expect(hydrateCalls).toBe(1);
+    expect(state.last_observer_status).toBe("interrupted");
+  });
 });

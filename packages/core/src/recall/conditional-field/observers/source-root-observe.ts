@@ -17,6 +17,13 @@ import {
   workReceipt
 } from "./observe-collect.js";
 
+export function usesSourceAwareSeed(
+  resultKindView: ObserveConditionalFieldInput["query"]["view"]["result_kind_view"],
+  readers: Pick<ObserverReaders, "sourceRoots">
+): boolean {
+  return (resultKindView ?? "mixed") !== "memory_only" && readers.sourceRoots !== undefined;
+}
+
 export function sourceFamilySettled(committed: string | null | undefined): boolean {
   return parseSeedCursor(committed ?? null).sourcesDone;
 }
