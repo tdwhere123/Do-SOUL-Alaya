@@ -578,12 +578,31 @@ describe("guarded statement and host-inventory compiled reads", () => {
     expect(enumResult).toMatchObject({
       added: 0, reason: "native_source_unknown", after_source_id: invalidKindOrigin.source_id, enumeration_complete: false
     });
-    for (const corruptJson of ['{"kind":"original_body","extra":1}', "{}"]) {
+    for (const corruptJson of [
+      '{"kind":"original_body"}\0garbage',
+      '{"kind":"canonical_projection","extra":1}',
+      '{"kind":"canonical_projection","source_record_ids":[]}',
+      '{"kind":"original_body","extra":1}',
+      "{}"
+    ]) {
       invalidKindEnv.database.connection.prepare(
         "UPDATE source_records SET source_representation_json = ? WHERE workspace_id = ? AND record_id = ?"
       ).run(corruptJson, WORKSPACE, invalidKindOrigin.record_id);
       expect(readSourceProjectionDependencies(invalidKindEnv.database, invalidKindProj, CURRENT_SOURCE_RECORD_ORDER)).toMatchObject({
         available: false, unavailable: true
+      });
+      const corruptPage = invalidKindEnv.records.listPageBounded(
+        WORKSPACE, { afterRecordedAt: invalidKindOrigin.recorded_at, afterRecordId: invalidKindOrigin.record_id, limit: 10 }, 64
+      );
+      expect(corruptPage.rows[0]?.record?.source_body).toBeNull();
+      expect(corruptPage.rows[0]?.bodyBytes).toBe(0);
+      expect(corruptPage.unavailable).toBe(true);
+      expect(guardSourceIndexTarget(invalidKindEnv.database, invalidKindEnv.records, invalidKindTarget, READ_BUDGET).status).toBe("partial");
+      expect(enumerateSourceIndexTargets(invalidKindEnv.database, invalidKindEnv.records, {
+        workspaceId: WORKSPACE, limit: 4, budget: { work: 2000, native_bytes: 1 << 20 },
+        after_source_id: invalidKindOrigin.source_id, after_capsule_cursor: null, records_complete: false
+      }, { work: 0, native_bytes: 0 }, () => 1)).toMatchObject({
+        added: 0, reason: "native_source_unknown", after_source_id: invalidKindOrigin.source_id, enumeration_complete: false
       });
     }
   });
