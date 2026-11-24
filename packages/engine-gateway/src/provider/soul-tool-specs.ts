@@ -49,7 +49,7 @@ export const soulToolDefs: readonly SoulToolSpec[] = [
     name: "soul.recall",
     description: [
       ...SOUL_RECALL_CALLER_GUIDANCE,
-      "Recall prior memory as an index with milligrades, completeness, unknown-cause claims, and a delivery id. Use `response_view: \"compact\"` (lossless) or `\"passage\"` (coverage, gaps, shared qualifiers, and handles). `max_results` defaults to 10, or 24 in passage view. Pass `index.continuation` (or top-level `continuation`) back for the next page. `since`/`until` are hard time filters; `recent_turn` is ignored; page 1 may add `member_index` (`in_pool` follows later; `statement_ids` optional)."
+      "Recall prior memory as an index with milligrades, completeness, unknown-cause claims, and a delivery id. Use `response_view: \"compact\"` (lossless) or `\"passage\"` (wider 6,000 B page budget with coverage, gaps, shared qualifiers, and handles). `max_results` defaults to 10 across all views (pass an explicit `max_results` up to 24 in passage view for broad sweeps). Pass `index.continuation` (or top-level `continuation`) back for the next page. `since`/`until` are hard time filters; `recent_turn` is ignored; page 1 may add `member_index` (`in_pool` follows later; `statement_ids` optional)."
     ].join("\n"),
     parametersSchema: SoulMemorySearchRequestSchema
   },

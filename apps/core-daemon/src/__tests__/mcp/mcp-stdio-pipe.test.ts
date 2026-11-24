@@ -111,10 +111,10 @@ describe("Alaya MCP stdio pipe", () => {
       expect(update.inputSchema.anyOf).toEqual(expect.any(Array));
       const recallTool = listed.tools.find(tool => tool.name === "soul.recall");
       expect(recallTool?.description).toContain("`recent_turn` is ignored");
-      expect(recallTool?.description).toContain("defaults to 10, or 24 in passage view");
+      expect(recallTool?.description).toContain("6,000 B page budget");
+      expect(recallTool?.description).toContain("`max_results` defaults to 10 across all views");
       const recallMaxResults = (recallTool?.inputSchema.properties as Record<string, Record<string, unknown>> | undefined)?.max_results;
-      expect(recallMaxResults).toMatchObject({ type: "integer", minimum: 0, maximum: 1000 });
-      expect(recallMaxResults).not.toHaveProperty("default");
+      expect(recallMaxResults).toMatchObject({ type: "integer", minimum: 0, maximum: 1000, default: 10 });
       expect(recallTool?.inputSchema.required ?? []).not.toContain("max_results");
 
       const invalid = await client.callTool({

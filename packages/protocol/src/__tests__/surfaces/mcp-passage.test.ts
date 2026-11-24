@@ -27,8 +27,8 @@ const TIME_A = { kind: "known" as const, at: "2026-05-01T10:00:00.000Z" };
 const TIME_B = { kind: "known" as const, at: "2026-05-02T10:00:00.000Z" };
 
 it.each([
-  [undefined, 10], ["full", 10], ["compact", 10], ["passage", 24]
-] as const)("defaults the result limit for view %s and keeps explicit limits", (response_view, limit) => {
+  [undefined, 10], ["full", 10], ["compact", 10], ["passage", 10]
+] as const)("defaults the result limit for view %s to 10 and keeps explicit limits", (response_view, limit) => {
   const request = { query: "needle", response_view };
   expect(SoulMemorySearchRequestSchema.parse(request).max_results).toBe(limit);
   for (const max_results of [0, 5, 10, 16, 24]) {
@@ -36,18 +36,18 @@ it.each([
   }
 });
 
-it("publishes soul.recall max_results without an unconditional default of 10", () => {
+it("publishes soul.recall max_results with unconditional default of 10", () => {
   const recallSchema = soulToolJsonSchemas["soul.recall"] as {
     readonly required?: readonly string[];
     readonly properties?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   };
   const maxResults = recallSchema.properties?.["max_results"];
-  expect(maxResults).toBeDefined();
-  expect(maxResults).not.toHaveProperty("default");
-  expect(maxResults?.["type"]).toBe("integer");
-  expect(maxResults?.["minimum"]).toBe(0);
-  expect(maxResults?.["maximum"]).toBe(1000);
-  expect(String(maxResults?.["description"] ?? "")).toContain("24");
+  expect(maxResults).toMatchObject({
+    type: "integer",
+    minimum: 0,
+    maximum: 1000,
+    default: 10
+  });
   expect(recallSchema.required ?? []).not.toContain("max_results");
 });
 

@@ -146,7 +146,7 @@ function projectCallableReadOnlyTool(
       : 'Start with soul.recall {"query": "..."}. Optional query_coordinates: {"question_time":{"intervals":[{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]},"evidence_conditions":[{"statement":"...","speaker":"user"|"assistant","anchors":["..."]}],"evidence_relation":"derived"}. Parameters: query, max_results (default 10), since/until (ISO UTC), response_view ("compact"|"full"), continuation (from prior page for next page).';
     if (passage) next.description = String(next.description)
       .replace('"compact"|"full"', '"passage"|"compact"|"full"')
-      .replace("default 10", "default 24 in passage view, 10 otherwise")
+      .replace("default 10", "default 10; up to 24 in passage view for broad sweeps")
       .replace("Returns ranked results and optional member_index with delivery_id and R-labels.",
         "Passage view returns source fragments, coverage and a directory with delivery_id and R-labels.");
     retainSchemaProperties(next, keepFields);

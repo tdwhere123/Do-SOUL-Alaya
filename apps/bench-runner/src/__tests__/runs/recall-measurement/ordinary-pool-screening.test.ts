@@ -846,6 +846,7 @@ it("replays a wide settled passage from SQLite with structural relations and an 
   expect(interpretation_proposal).toBeDefined();
   const input = {
     config: graph.graph,
+    max_results: 24,
     response_view: "passage" as const,
     queries: [{ query_key: query.query_key, original_query: query.original_query, interpretation_proposal }]
   };

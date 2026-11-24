@@ -132,7 +132,7 @@ it("lists further members once on the first page through real SQLite, built Work
   });
 }, 60_000);
 
-it("delivers the passage default from 24 nominated roots and shows 8 overflow roots through the worker", async () => {
+it("delivers explicit max_results: 24 from 24 nominated roots while defaulting omitted max_results to 10 with 6,000 B budget", async () => {
   const searchable = Array.from({ length: 34 }, (_, i) => ({
     id: `short-root-${i}`, text: `Needle event at station ${i}.`, eventTime: CLOCK, vector: [1, 0, 0]
   }));
@@ -151,14 +151,48 @@ it("delivers the passage default from 24 nominated roots and shows 8 overflow ro
       return SoulRecallPassageResponseSchema.parse(output.output);
     };
 
-    const first = await call();
-    const limited = await call(10);
-    expect(first.items).toHaveLength(24);
-    expect(limited.items).toHaveLength(10);
-    for (const page of [first, limited]) {
+    const wide = await call(24);
+    const defaulted = await call();
+    expect(wide.items).toHaveLength(24);
+    expect(defaulted.items).toHaveLength(10);
+    for (const page of [wide, defaulted]) {
       expect(page.directory?.filter(entry => entry.in_pool)).toHaveLength(24 - page.items.length);
       expect(page.directory?.filter(entry => !entry.in_pool)).toHaveLength(8);
       expect(page.items.length + (page.directory?.length ?? 0)).toBe(32);
     }
+  });
+
+  const mediumSources = Array.from({ length: 12 }, (_, i) => ({
+    id: `medium-root-${i}`,
+    text: `Needle event at station ${i}: ${"detail ".repeat(65).trim()}.`,
+    eventTime: CLOCK,
+    vector: [1, 0, 0]
+  }));
+  await withIndexedSources(mediumSources, async fixture => {
+    const client = await fixture.openClient();
+    const service = new RecallService({ ...createDependencies().dependencies, now: () => CLOCK,
+      readSnapshot: client.readSnapshot, conditionalFieldPort: client.conditionalFieldPort,
+      activeConstraintsPort: client.activeConstraintsPort });
+    const recallSpy = vi.spyOn(service, "recall");
+    const handler = createMcpMemoryToolHandler({ ...createDeps(), now: () => CLOCK, recallService: service });
+    const output = await handler.call({ toolName: "soul.recall", arguments: {
+      ...capableRecallConsumerDeclaration(), query: "needle", scope_class: "project",
+      response_view: "passage", result_kind_view: "source_only"
+    }, context: { workspaceId: WS, runId: "run-1", sessionId: "passage-budget-default", agentTarget: "codex" } });
+    if (!output.ok) throw new Error(JSON.stringify(output.error));
+    const parsed = SoulRecallPassageResponseSchema.parse(output.output);
+    expect(recallSpy.mock.calls[0]?.[0]?.policyOverride?.fine_assessment.budgets).toMatchObject({
+      max_entries: 10,
+      max_total_tokens: 6_000
+    });
+    expect(parsed.items).toHaveLength(10);
+    const deliveredBytes = parsed.items.reduce(
+      (sum, item) => sum + (item.kind === "source_passage"
+        ? item.fragments.reduce((fragSum, frag) => fragSum + Buffer.byteLength(frag.text, "utf8"), 0)
+        : 0),
+      0
+    );
+    expect(deliveredBytes).toBeGreaterThan(3_000);
+    expect(parsed.items.every(item => item.kind === "source_passage" && item.coverage.next_offset === null)).toBe(true);
   });
 }, 60_000);

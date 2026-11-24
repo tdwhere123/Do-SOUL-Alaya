@@ -32,12 +32,9 @@ describe("caller query_coordinates and open_pointer schemas", () => {
       required: ["query"], additionalProperties: false,
       properties: {
         scope_class: { default: null }, dimension: { default: null }, domain_tags: { default: null },
-        max_results: { type: "integer", minimum: 0, maximum: 1000 }
+        max_results: { type: "integer", minimum: 0, maximum: 1000, default: 10 }
       }
     });
-    expect(
-      (soulToolJsonSchemas["soul.recall"].properties as Record<string, Record<string, unknown>>).max_results
-    ).not.toHaveProperty("default");
     expect(soulToolJsonSchemas["soul.recall"].properties).toHaveProperty(
       "query_coordinates", deriveJsonSchema(CallerQueryCoordinatesSchema)
     );

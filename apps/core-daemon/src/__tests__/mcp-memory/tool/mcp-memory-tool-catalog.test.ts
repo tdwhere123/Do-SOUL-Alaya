@@ -13,7 +13,8 @@ describe("mcp memory tool catalog", () => {
 
     expect(byName.get("soul.recall")?.annotations.readOnlyHint).toBe(false);
     expect(byName.get("soul.recall")?.description).toContain("Recall prior memory as an index");
-    expect(byName.get("soul.recall")?.description).toContain("`max_results` defaults to 10, or 24 in passage view");
+    expect(byName.get("soul.recall")?.description).toContain("6,000 B page budget");
+    expect(byName.get("soul.recall")?.description).toContain("`max_results` defaults to 10 across all views");
     expect(byName.get("soul.recall")?.description).toContain("`recent_turn` is ignored");
     const recallInputSchema = byName.get("soul.recall")?.inputSchema as {
       readonly required?: readonly string[];
@@ -22,9 +23,9 @@ describe("mcp memory tool catalog", () => {
     expect(recallInputSchema.properties?.max_results).toMatchObject({
       type: "integer",
       minimum: 0,
-      maximum: 1000
+      maximum: 1000,
+      default: 10
     });
-    expect(recallInputSchema.properties?.max_results).not.toHaveProperty("default");
     expect(recallInputSchema.required ?? []).not.toContain("max_results");
     expect(byName.get("soul.recall")?.description).not.toContain("POST_TURN_EXTRACT");
     expect(byName.get("soul.recall")?.description).not.toContain("ranked candidates");
@@ -117,7 +118,8 @@ describe("mcp memory tool catalog", () => {
       "already_claimed"
     );
     expect(recallSpec?.description).toContain("Recall prior memory as an index");
-    expect(recallSpec?.description).toContain("`max_results` defaults to 10, or 24 in passage view");
+    expect(recallSpec?.description).toContain("6,000 B page budget");
+    expect(recallSpec?.description).toContain("`max_results` defaults to 10 across all views");
     expect(recallSpec?.description).toContain("`recent_turn` is ignored");
     expect(recallSpec?.description).not.toContain("ranked candidates");
   });
