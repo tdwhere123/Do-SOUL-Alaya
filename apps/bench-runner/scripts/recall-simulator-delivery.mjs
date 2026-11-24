@@ -3,7 +3,12 @@ import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import { AlayaError, SourceSemanticResourceLedger, hostOccurrenceIsMessage } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "@do-soul/alaya-core";
-import { StorageDatabase, SqliteFieldSourceRecordRepo } from "@do-soul/alaya-storage";
+import {
+  StorageDatabase,
+  SqliteEvidenceCapsuleRepo,
+  SqliteFieldSourceRecordRepo,
+  SqliteSourceRootRecallReader
+} from "@do-soul/alaya-storage";
 import { verifyPassageEnrichmentReplay } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
 import { fitProjectedRecallPage } from "../../../packages/core/dist/recall/runtime/recall-page-fit.js";
 import { ordinaryEntryStopCause } from "../dist/runs/recall-measurement/ordinary/ordinary-entry-policy.js";
@@ -27,7 +32,7 @@ export function observedAccessOrder(capture) {
   return result;
 }
 
-function replayAttempt(attempt, readBoundOccurrences) {
+function replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice) {
   if (attempt.codec !== "default" || !Array.isArray(attempt.previews) || !attempt.metadata || !attempt.index
     || !attempt.request || !attempt.outcome || !attempt.allowance) throw new AlayaError("UNAVAILABLE", "native page fit inputs unavailable");
   const { work_units, memory_bytes } = attempt.allowance;
@@ -55,7 +60,8 @@ function replayAttempt(attempt, readBoundOccurrences) {
       bytes: fit.bytes,
       result_count: fit.result_count,
       first_recorded_message_only: attempt.first_recorded_message_only === true,
-      readBoundOccurrences
+      readBoundOccurrences,
+      readBoundSourceSlice
     });
     if (!verified.valid) {
       throw new AlayaError("CONFLICT", `passage_enrichment replay differs: ${verified.reason}`);
@@ -77,7 +83,9 @@ export function simulateRecallDelivery(row, order, display = {}) {
     const db = new Database(snapshotPath, { readonly: true, fileMustExist: true });
     try {
       db.pragma("query_only = ON");
-      const sourceRepo = new SqliteFieldSourceRecordRepo(new StorageDatabase(snapshotPath, db), fieldContractSha256);
+      const storageDb = new StorageDatabase(snapshotPath, db);
+      const sourceRepo = new SqliteFieldSourceRecordRepo(storageDb, fieldContractSha256);
+      const rootReader = new SqliteSourceRootRecallReader(sourceRepo, new SqliteEvidenceCapsuleRepo(storageDb));
       const readBoundOccurrences = (target) => {
         const res = sourceRepo.readHostInventory({
           workspaceId: target.workspace_id,
@@ -99,6 +107,28 @@ export function simulateRecallDelivery(row, order, display = {}) {
             role: occ.role
           }));
       };
+      const readBoundSourceSlice = (target, startByte, endByte) => {
+        const byteLimit = endByte - startByte;
+        if (!Number.isSafeInteger(startByte) || !Number.isSafeInteger(endByte) || byteLimit <= 0) return null;
+        const hydrated = rootReader.hydrate(
+          target.workspace_id,
+          { kind: "source_evidence", ...target },
+          byteLimit,
+          startByte,
+          Math.max(65_536, byteLimit * 4),
+          10_000_000
+        );
+        if (
+          hydrated.unavailable ||
+          hydrated.row === null ||
+          hydrated.row.content_start !== startByte ||
+          hydrated.row.content_end !== endByte ||
+          typeof hydrated.row.content !== "string"
+        ) {
+          return null;
+        }
+        return hydrated.row.content;
+      };
       const intervals = [];
       let occupied = 0, previous = null, stop = null, lastPassageEnrichment = undefined;
       for (let pageIndex = 0; pageIndex < frames.length; pageIndex++) {
@@ -107,7 +137,7 @@ export function simulateRecallDelivery(row, order, display = {}) {
           || !isDeepStrictEqual(page.request?.continuation ?? null, previous)) throw new AlayaError("UNAVAILABLE", "native page attempt sequence unavailable");
         let fit, finalAttempt;
         frame.attempts.forEach((attempt, attemptIndex) => {
-          fit = replayAttempt(attempt, readBoundOccurrences);
+          fit = replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice);
           finalAttempt = attempt;
           if (fit.fits !== (attemptIndex === frame.attempts.length - 1)) throw new AlayaError("CONFLICT", "native page fit commit sequence unavailable");
         });

@@ -267,6 +267,7 @@ export async function captureRecallPool({ row, query, observation, generation, c
     const orders = events.filter(event => event.kind === "field_access_order").map(event => ({
       request_id: event.request_id, ...event.data }));
     const settledPassageByPrep = new Map();
+    const conflictedPreps = new Set();
     for (const event of allEvents) {
       if (event.kind !== "delivery_settlement" || event.execution !== "success") continue;
       const prepId = event.data?.preparation_id;
@@ -280,6 +281,7 @@ export async function captureRecallPool({ row, query, observation, generation, c
       if (settledPassageByPrep.has(prepId)) {
         if (!isDeepStrictEqual(settledPassageByPrep.get(prepId), entry)) {
           issues.push("conflicting_delivery_settlement");
+          conflictedPreps.add(prepId);
         }
       } else {
         settledPassageByPrep.set(prepId, entry);
@@ -291,11 +293,17 @@ export async function captureRecallPool({ row, query, observation, generation, c
     const pageAttempts = pageMetadata.map(page => {
       const attempts = attemptEvents.filter(event => event.request_id === page.request_id).map(event => event.data);
       const settled = typeof page.preparation_id === "string" ? settledPassageByPrep.get(page.preparation_id) : undefined;
+      const conflicted = typeof page.preparation_id === "string" && conflictedPreps.has(page.preparation_id);
       for (let idx = 0; idx < attempts.length; idx += 1) {
         const candidate = attempts[idx];
         if (candidate?.passage_enrichment === undefined) continue;
         if (idx !== attempts.length - 1) {
           issues.push("unexpected_unfitted_passage_enrichment");
+          const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
+          attempts[idx] = withoutEnrichment;
+          continue;
+        }
+        if (conflicted) {
           const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
           attempts[idx] = withoutEnrichment;
           continue;

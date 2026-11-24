@@ -22,7 +22,8 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import {
   verifyEnrichmentEntriesAgainstAttempts,
-  type BoundOccurrenceReader
+  type BoundOccurrenceReader,
+  type BoundSourceSliceReader
 } from "./passage-match-replay-attempts.js";
 
 type ProjectPassageRecallOptions = NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>;
@@ -407,6 +408,7 @@ export type ExpectedPassageReplayFit = Pick<
 > & Readonly<{
   readonly first_recorded_message_only?: boolean;
   readonly readBoundOccurrences?: BoundOccurrenceReader;
+  readonly readBoundSourceSlice?: BoundSourceSliceReader;
 }>;
 
 function stripSemanticDependencies(
@@ -521,6 +523,42 @@ function buildBoundOccurrenceReader(
   };
 }
 
+function buildBoundSourceSliceReader(
+  request: Partial<Pick<ConditionalFieldRecallRequest, "readers">>,
+  expectedFit?: ExpectedPassageReplayFit
+): BoundSourceSliceReader | undefined {
+  if (expectedFit?.readBoundSourceSlice !== undefined) return expectedFit.readBoundSourceSlice;
+  const reader = request.readers?.sourceRoot;
+  if (reader === undefined) return undefined;
+  return (target, startByte, endByte) => {
+    const byteLimit = endByte - startByte;
+    if (!Number.isSafeInteger(startByte) || !Number.isSafeInteger(endByte) || byteLimit <= 0) return null;
+    const page = reader({
+      purpose: "payload",
+      workspaceId: target.workspace_id,
+      rootKind: target.root_kind,
+      rootId: target.root_id,
+      revision: target.source_version,
+      digest: target.content_digest,
+      evidenceObjectId: target.evidence_object_id,
+      offset: startByte,
+      byteLimit,
+      nativeByteLimit: Math.max(65_536, byteLimit * 4),
+      workLimit: 10_000_000
+    });
+    if (
+      page.unavailable ||
+      page.row == null ||
+      page.row.content_start !== startByte ||
+      page.row.content_end !== endByte ||
+      typeof page.row.content !== "string"
+    ) {
+      return null;
+    }
+    return page.row.content;
+  };
+}
+
 /** Deterministic simulator validation of captured `passage_enrichment` against its settled base, request budget, and replayed fit. */
 export function verifyPassageEnrichmentReplay(
   capture: PassageEnrichmentCapture,
@@ -593,12 +631,14 @@ export function verifyPassageEnrichmentReplay(
       }
     }
     const boundReader = buildBoundOccurrenceReader(request, expectedFit);
+    const boundSliceReader = buildBoundSourceSliceReader(request, expectedFit);
     const entryError = verifyEnrichmentEntriesAgainstAttempts(
       settled_base.index,
       baseResults,
       by_entry_key,
       attempts,
-      boundReader
+      boundReader,
+      boundSliceReader
     );
     if (entryError !== null) return { valid: false, reason: entryError };
     return { valid: true, passage: enrichedPassage };

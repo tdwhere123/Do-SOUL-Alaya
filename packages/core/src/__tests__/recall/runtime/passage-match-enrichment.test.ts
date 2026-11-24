@@ -988,6 +988,50 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       verifyPassageEnrichmentReplay(validOpenAtCapture, replayReq, pageAttempt.request_digest).valid
     ).toBe(true);
 
+    // Variant 3b: Off-by-one open_at=221 when bound source selects 220 (both unshifted and shifted read_window) -> REJECTED!
+    const offByOneCapture = rebuildWithConsistentHashes(
+      { [entryKey]: { open_at: 221 } },
+      [{ ...openOnlyAttempt, open_at: 221 }]
+    );
+    expect(
+      verifyPassageEnrichmentReplay(offByOneCapture, replayReq, pageAttempt.request_digest).valid
+    ).toBe(false);
+    const shiftedRwOffByOne = rebuildWithConsistentHashes(
+      { [entryKey]: { open_at: 221 } },
+      [{
+        ...openOnlyAttempt,
+        read_window: { content_start: 221, content_end: 285, bytes_read: 64 },
+        open_at: 221
+      }]
+    );
+    expect(
+      verifyPassageEnrichmentReplay(shiftedRwOffByOne, replayReq, pageAttempt.request_digest).valid
+    ).toBe(false);
+
+    // Variant 3c: Equal-length substituted fragment text with recomputed text_sha256 & passage hashes -> REJECTED against bound source!
+    const origFrag = capture.by_entry_key[entryKey]!.extra_fragments![0]!;
+    const subText = "Z".repeat(Buffer.byteLength(origFrag.text, "utf8"));
+    expect(subText).not.toBe(origFrag.text);
+    const substitutedSourceCapture = rebuildWithConsistentHashes(
+      {
+        [entryKey]: {
+          extra_fragments: [{ ...origFrag, text: subText }]
+        }
+      },
+      [
+        {
+          ...capture.attempts[0]!,
+          accepted_fragment: {
+            ...capture.attempts[0]!.accepted_fragment!,
+            text_sha256: fieldContractSha256(subText)
+          }
+        }
+      ]
+    );
+    expect(
+      verifyPassageEnrichmentReplay(substitutedSourceCapture, replayReq, pageAttempt.request_digest).valid
+    ).toBe(false);
+
     // Variant 4: Partially-delivered match [100, 240) inside occurrence [100, bodyBytes) where base covers [0, 171):
     // open_at=120 lies inside match AND occurrence, yet inside already-delivered base bytes -> REJECTED!
     const partialDoc: MockDoc = {

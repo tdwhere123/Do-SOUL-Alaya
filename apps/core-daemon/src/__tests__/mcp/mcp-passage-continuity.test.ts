@@ -899,7 +899,7 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
     const { createRecallReadWorkerRuntime } = await import(
       "../../runtime/recall-read-worker/runtime.js"
     );
-    const { issueRetainedIndex } = await import(
+    const { issueRetainedIndex, attachIndexSurfaces } = await import(
       "../../../../../packages/core/dist/recall/runtime/recall-index-commit.js"
     );
     const { bindIssuedDeliveryId } = await import(
@@ -920,6 +920,10 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       representation: { page_budget: 3000, disclosure_codec: "default" },
       entries: [
         {
+          schema_version: 1,
+          hypothesis_id: "h-1",
+          binding_context: "ctx-1",
+          output_binding: "b-1",
           target: {
             kind: "source_evidence",
             workspace_id: WS,
@@ -928,7 +932,13 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
             source_version: "1",
             content_digest: `sha256:${"a".repeat(64)}`,
             evidence_object_id: null,
-            span: { content_start: 0, content_end: 10, content_complete: false, original_complete: false }
+            span: {
+              content_start: 0,
+              content_end: 10,
+              content_complete: false,
+              original_complete: false,
+              retained_extent: "body"
+            }
           },
           rank: 1,
           label: "R01"
@@ -990,6 +1000,33 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           }
         })
       ).toThrow(/requires explicit passage_enrichment/u);
+
+      // Already-issued page carrying refitted enrichment MUST settle explicit `null` when handler drops enrichment!
+      const replayedIndex = structuredClone(fakeIndex);
+      attachIndexSurfaces(replayedIndex, new Map([[entryKey, "0123456789"]]), {}, { [entryKey]: { open_at: 20 } });
+      bindIssuedDeliveryId(replayedIndex, "delivery_already_issued_drop_test");
+      const dropPrepId = prepareWorkerDelivery(
+        runtime,
+        {
+          index: replayedIndex,
+          execution_receipt: { workspace_id: WS } as never,
+          execution_id: "exec-already-issued-drop",
+          issue: (issued: Parameters<typeof issueRetainedIndex>[1]) => issueRetainedIndex(replayedIndex, issued)
+        } as never,
+        {}
+      );
+      const droppedSettlement = acknowledgeWorkerDeliveryWithSettlement(runtime, {
+        preparation_id: dropPrepId,
+        issued_entry_ids: [entryKey],
+        previews: { [entryKey]: "0123456789" },
+        passage_enrichment: null,
+        passage_projection: {
+          include_directory: false,
+          include_continuity: false,
+          include_attribution: false
+        }
+      });
+      expect(droppedSettlement.passage_settlement?.passage_enrichment).toBeNull();
     } finally {
       database.close();
     }

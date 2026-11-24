@@ -50,19 +50,35 @@ export function issueRetainedIndex(
   if (issued?.passageEnrichment !== undefined && !isPassageEnrichmentSubset(issued.passageEnrichment, preparedEnrichment)) {
     throw new CoreError("CONFLICT", "Recall acknowledgment passage_enrichment is not a subset of prepared enrichment");
   }
+  const settledEnrichment = issued?.passageEnrichment !== undefined
+    ? issued.passageEnrichment
+    : preparedEnrichment;
+  const syncIndexEnrichment = (target: InformationIndex): void => {
+    if (settledEnrichment === undefined || settledEnrichment === null || Object.keys(settledEnrichment).length === 0) {
+      INDEX_PASSAGE_ENRICHMENT.delete(target);
+    } else {
+      INDEX_PASSAGE_ENRICHMENT.set(target, settledEnrichment);
+    }
+  };
   const alreadyIssued = issuedDeliveryIdOf(retained);
-  if (alreadyIssued !== undefined) { releasePreparation(retained); return alreadyIssued; }
+  if (alreadyIssued !== undefined) {
+    syncIndexEnrichment(retained);
+    if (issued?.index !== undefined) syncIndexEnrichment(issued.index);
+    releasePreparation(retained);
+    return alreadyIssued;
+  }
   const pending = pendingIssuedDeliveryOf(retained);
-  if (pending === undefined) return issuedDeliveryIdOf(issued?.index ?? retained);
+  if (pending === undefined) {
+    syncIndexEnrichment(retained);
+    if (issued?.index !== undefined) syncIndexEnrichment(issued.index);
+    return issuedDeliveryIdOf(issued?.index ?? retained);
+  }
   const index = InformationIndexSchema.parse(issued?.index ?? retained);
   const members = (page: InformationIndex) => page.entries.map((entry) => sharedProductIdentity(productStateKeyFromIndexEntry(entry)));
   if (index.query_id !== retained.query_id || index.snapshot_id !== retained.snapshot_id
     || JSON.stringify(members(index)) !== JSON.stringify(members(retained))) {
     throw new Error("Recall envelope changed prepared membership");
   }
-  const settledEnrichment = issued?.passageEnrichment !== undefined
-    ? issued.passageEnrichment
-    : preparedEnrichment;
   // Admit the page before changing the field CAS. Roll it back on a stale or
   // over-cap field so failed acknowledgements never advance committed progress.
   const deliveryId = recallExecutionRetention.transaction(() => {
@@ -78,13 +94,8 @@ export function issueRetainedIndex(
     commitIndexField(retained);
     return id;
   });
-  if (settledEnrichment === undefined || settledEnrichment === null || Object.keys(settledEnrichment).length === 0) {
-    INDEX_PASSAGE_ENRICHMENT.delete(retained);
-    INDEX_PASSAGE_ENRICHMENT.delete(index);
-  } else {
-    INDEX_PASSAGE_ENRICHMENT.set(retained, settledEnrichment);
-    INDEX_PASSAGE_ENRICHMENT.set(index, settledEnrichment);
-  }
+  syncIndexEnrichment(retained);
+  syncIndexEnrichment(index);
   bindIssuedDeliveryId(retained, deliveryId);
   bindIssuedDeliveryId(index, deliveryId);
   releasePreparation(retained);

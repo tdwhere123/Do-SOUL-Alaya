@@ -11,7 +11,9 @@ import {
   findEarliestIntersectingOccurrence,
   mergeIntervals,
   subtractIntervals,
+  verifyOpenAtOffset,
   type ByteInterval,
+  type ReadableSourceWindow,
   type VerifiedMessageOccurrence
 } from "./passage-match-intervals.js";
 import type {
@@ -33,6 +35,17 @@ type BoundOccurrenceTarget = Readonly<{
 export type BoundOccurrenceReader = (
   target: BoundOccurrenceTarget
 ) => readonly VerifiedMessageOccurrence[] | null;
+
+type BoundSourceTarget = BoundOccurrenceTarget & Readonly<{
+  readonly root_kind: "source_record";
+  readonly evidence_object_id: string | null;
+}>;
+
+export type BoundSourceSliceReader = (
+  target: BoundSourceTarget,
+  startByte: number,
+  endByte: number
+) => string | null;
 
 type IndexEntrySlot = Readonly<{
   readonly entry: InformationIndex["entries"][number];
@@ -118,7 +131,8 @@ function verifySingleEnrichmentAttempt(
   payloadAvailable: boolean,
   deliveredByRoot: Map<string, ByteInterval[]>,
   completeEndByRoot: ReadonlyMap<string, number>,
-  knownOccurrencesByRoot: ReadonlyMap<string, readonly VerifiedMessageOccurrence[]>
+  knownOccurrencesByRoot: ReadonlyMap<string, readonly VerifiedMessageOccurrence[]>,
+  readBoundSourceSlice?: BoundSourceSliceReader
 ): string | null {
   if (
     !payloadAvailable ||
@@ -176,20 +190,66 @@ function verifySingleEnrichmentAttempt(
     }
   }
   const rw = attempt.read_window;
+  const emitsOutput = attempt.open_at !== undefined || attempt.accepted_fragment !== undefined;
+  let windowText: string | null = null;
+  let expectedOpenAt: number | undefined;
+  if (emitsOutput) {
+    if (unreadOccSpan === undefined || rw === undefined || readBoundSourceSlice === undefined) {
+      return "passage_enrichment replay requires read_window and bound source slice reader";
+    }
+    const sourceTarget: BoundSourceTarget = {
+      workspace_id: entry.target.workspace_id,
+      root_kind: "source_record",
+      root_id: entry.target.root_id,
+      source_version: entry.target.source_version,
+      content_digest: entry.target.content_digest,
+      evidence_object_id: entry.target.evidence_object_id
+    };
+    if (rw.content_start > overlapStart) {
+      if (rw.content_start - overlapStart > 3) {
+        return "passage_enrichment attempt read_window skipped past unread match start";
+      }
+      for (let probe = overlapStart; probe < rw.content_start; probe += 1) {
+        if (readBoundSourceSlice(sourceTarget, probe, rw.content_end) !== null) {
+          return "passage_enrichment attempt read_window skipped valid UTF-8 boundary at match start";
+        }
+      }
+    }
+    windowText = readBoundSourceSlice(sourceTarget, rw.content_start, rw.content_end);
+    if (windowText === null || Buffer.byteLength(windowText, "utf8") !== rw.bytes_read) {
+      return "passage_enrichment bound source slice unavailable or length mismatch";
+    }
+    expectedOpenAt = verifyOpenAtOffset({
+      sourceWindow: {
+        content: windowText,
+        content_start: rw.content_start,
+        content_end: rw.content_end
+      } as ReadableSourceWindow,
+      occUnreadStart: unreadOccSpan.start,
+      occUnreadEnd: unreadOccSpan.end,
+      overlapStart,
+      overlapEnd,
+      delivered
+    });
+    if (expectedOpenAt === undefined) {
+      return "passage_enrichment attempt open_at cannot be verified against bound source";
+    }
+  }
   if (attempt.open_at !== undefined) {
     if (
       !isNonNegSafeInt(attempt.open_at) ||
       unreadOccSpan === undefined ||
       rw === undefined ||
+      expectedOpenAt === undefined ||
+      attempt.open_at !== expectedOpenAt ||
       attempt.open_at < overlapStart ||
       attempt.open_at >= overlapEnd ||
-      attempt.open_at - overlapStart > 3 ||
       attempt.open_at < unreadOccSpan.start ||
       attempt.open_at >= unreadOccSpan.end ||
       attempt.open_at < rw.content_start ||
       attempt.open_at >= rw.content_end
     ) {
-      return "passage_enrichment attempt open_at outside unread match or read_window";
+      return "passage_enrichment attempt open_at differs from bound source boundary";
     }
   }
   if (attempt.accepted_fragment !== undefined) {
@@ -197,6 +257,8 @@ function verifySingleEnrichmentAttempt(
     if (
       unreadOccSpan === undefined ||
       rw === undefined ||
+      windowText === null ||
+      expectedOpenAt === undefined ||
       !isNonNegSafeInt(frag.start_byte) ||
       !isNonNegSafeInt(frag.end_byte) ||
       !isNonNegSafeInt(frag.bytes) ||
@@ -208,12 +270,24 @@ function verifySingleEnrichmentAttempt(
       frag.end_byte > unreadOccSpan.end ||
       frag.start_byte < rw.content_start ||
       frag.end_byte > rw.content_end ||
+      frag.start_byte > expectedOpenAt ||
       Math.min(frag.end_byte, overlapEnd) <= Math.max(frag.start_byte, overlapStart)
     ) {
       return "passage_enrichment attempt accepted_fragment outside unread match or read_window";
     }
-    if (attempt.open_at !== undefined && attempt.open_at >= frag.start_byte && attempt.open_at < frag.end_byte) {
-      return "passage_enrichment attempt open_at already covered by accepted_fragment";
+    const rwBuf = Buffer.from(windowText, "utf8");
+    const relStart = frag.start_byte - rw.content_start;
+    const relEnd = frag.end_byte - rw.content_start;
+    if ((rwBuf[relStart]! & 0xc0) === 0x80 || (relEnd < rwBuf.length && (rwBuf[relEnd]! & 0xc0) === 0x80)) {
+      return "passage_enrichment attempt accepted_fragment splits a UTF-8 scalar";
+    }
+    const actualText = rwBuf.subarray(relStart, relEnd).toString("utf8");
+    if (Buffer.byteLength(actualText, "utf8") !== frag.bytes || fieldContractSha256(actualText) !== frag.text_sha256) {
+      return "passage_enrichment attempt accepted_fragment differs from bound source bytes";
+    }
+    const coveredOpenAt = expectedOpenAt >= frag.start_byte && expectedOpenAt < frag.end_byte;
+    if (coveredOpenAt ? attempt.open_at !== undefined : attempt.open_at !== expectedOpenAt) {
+      return "passage_enrichment attempt open_at disagrees with accepted_fragment coverage";
     }
     deliveredByRoot.set(rootKey, mergeIntervals([...delivered, { start: frag.start_byte, end: frag.end_byte }]));
   }
@@ -226,7 +300,8 @@ export function verifyEnrichmentEntriesAgainstAttempts(
   baseResults: ReturnType<typeof encodeIndexResults>,
   byEntryKey: Readonly<Record<string, PassageItemEnrichment>>,
   attempts: readonly PassagePageEnrichmentAttempt[],
-  readBoundOccurrences?: BoundOccurrenceReader
+  readBoundOccurrences?: BoundOccurrenceReader,
+  readBoundSourceSlice?: BoundSourceSliceReader
 ): string | null {
   const entryByKey = new Map<string, IndexEntrySlot>(
     settledIndex.entries.map((entry, idx) => [indexEntryCacheKey(entry), { entry, idx }] as const)
@@ -255,7 +330,8 @@ export function verifyEnrichmentEntriesAgainstAttempts(
       baseResults[found.idx]?.payload_available === true,
       deliveredByRoot,
       completeEndByRoot,
-      collected.byRoot
+      collected.byRoot,
+      readBoundSourceSlice
     );
     if (attemptError !== null) return attemptError;
     if (attempt.accepted_fragment !== undefined && found.entry.target.kind === "source_evidence") {
