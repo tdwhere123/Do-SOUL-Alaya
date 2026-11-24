@@ -46,6 +46,10 @@ export function issueRetainedIndex(
   }>
 ): string | undefined {
   VALIDATE_SOURCE.get(retained)?.();
+  const preparedEnrichment = captureIndexPassageEnrichment(retained);
+  if (issued?.passageEnrichment !== undefined && !isPassageEnrichmentSubset(issued.passageEnrichment, preparedEnrichment)) {
+    throw new CoreError("CONFLICT", "Recall acknowledgment passage_enrichment is not a subset of prepared enrichment");
+  }
   const alreadyIssued = issuedDeliveryIdOf(retained);
   if (alreadyIssued !== undefined) { releasePreparation(retained); return alreadyIssued; }
   const pending = pendingIssuedDeliveryOf(retained);
@@ -55,10 +59,6 @@ export function issueRetainedIndex(
   if (index.query_id !== retained.query_id || index.snapshot_id !== retained.snapshot_id
     || JSON.stringify(members(index)) !== JSON.stringify(members(retained))) {
     throw new Error("Recall envelope changed prepared membership");
-  }
-  const preparedEnrichment = captureIndexPassageEnrichment(retained);
-  if (issued?.passageEnrichment !== undefined && !isPassageEnrichmentSubset(issued.passageEnrichment, preparedEnrichment)) {
-    throw new CoreError("CONFLICT", "Recall acknowledgment passage_enrichment is not a subset of prepared enrichment");
   }
   const settledEnrichment = issued?.passageEnrichment !== undefined
     ? issued.passageEnrichment
@@ -78,6 +78,13 @@ export function issueRetainedIndex(
     commitIndexField(retained);
     return id;
   });
+  if (settledEnrichment === undefined || settledEnrichment === null || Object.keys(settledEnrichment).length === 0) {
+    INDEX_PASSAGE_ENRICHMENT.delete(retained);
+    INDEX_PASSAGE_ENRICHMENT.delete(index);
+  } else {
+    INDEX_PASSAGE_ENRICHMENT.set(retained, settledEnrichment);
+    INDEX_PASSAGE_ENRICHMENT.set(index, settledEnrichment);
+  }
   bindIssuedDeliveryId(retained, deliveryId);
   bindIssuedDeliveryId(index, deliveryId);
   releasePreparation(retained);

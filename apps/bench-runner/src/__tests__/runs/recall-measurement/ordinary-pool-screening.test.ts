@@ -491,6 +491,11 @@ it("replays multiple native membership windows and keeps the final page past ten
           end_byte: fragEnd + 64,
           recorded_role: "assistant"
         },
+        read_window: {
+          content_start: fragStart,
+          content_end: fragEnd + 64,
+          bytes_read: fragBytes + 64
+        },
         ...(simUseFragment ? {} : { open_at: fragStart }),
         tried_caps: [768, 384, 192, 96],
         rejected_reasons: [],

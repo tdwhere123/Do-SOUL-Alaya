@@ -1040,4 +1040,216 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       verifyPassageEnrichmentReplay(forgedDeliveredCapture, partialAttempt.request, partialAttempt.request_digest).valid
     ).toBe(false);
   });
+
+  it("enforces read_window bounds, earliest same-root occurrence, and already-issued subset checks", async () => {
+    const { verifyPassageEnrichmentReplay } = await import("../../../recall/runtime/passage-match-replay.js");
+    const { enrichSettledPassagePage } = await import("../../../recall/runtime/passage-match-enrichment.js");
+    const { issueRetainedIndex, captureIndexPreviews, captureIndexSourceMetadata } = await import("../../../recall/runtime/recall-index-commit.js");
+    const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
+    const { recallRetentionBytes } = await import("../../../recall/runtime/recall-execution-retention.js");
+    const { encodeIndexResults, encodeRecallPageResponse } = await import("../../../recall/runtime/recall-page-encoding.js");
+    const { fieldContractSha256 } = await import("../../../shared/field-hash.js");
+    const { projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
+
+    const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
+    const gap = "0123456789ab";
+    const occ1Text = "Melanie: First long occurrence with pottery details! " + "b".repeat(3100);
+    const midGap = "c".repeat(4000);
+    const occ2Text = "Melanie: Second later occurrence far away. " + "d".repeat(1000);
+    const body = m1 + gap + occ1Text + midGap + occ2Text;
+    const m1End = 171;
+    const occ1Start = 183;
+    const occ1End = occ1Start + Buffer.byteLength(occ1Text, "utf8");
+    const occ2Start = occ1End + Buffer.byteLength(midGap, "utf8");
+    const occ2End = occ2Start + Buffer.byteLength(occ2Text, "utf8");
+
+    const doc: MockDoc = {
+      id: "replay-window-and-multi-occ-doc",
+      body,
+      messageEnds: [m1End, occ1End, occ2End],
+      occurrences: [
+        { start: 0, end: m1End, role: "user" },
+        { start: occ1Start, end: occ1End, role: "assistant" },
+        { start: occ2Start, end: occ2End, role: "assistant" }
+      ],
+      match: { start_byte: occ1Start, end_byte: occ2End }
+    };
+
+    const attempts: RecallPageAttempt[] = [];
+    const req = makeRequest(doc, {
+      delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 500_000 },
+      observe_page_attempt: (cap) => { attempts.push(cap()); }
+    });
+    const out = runConditionalFieldRecallWithReceipt(req);
+    const pageAttempt = attempts.at(-1)!;
+    const capture = pageAttempt.passage_enrichment!;
+    expect(capture).toBeDefined();
+    expect(verifyPassageEnrichmentReplay(capture, pageAttempt.request, pageAttempt.request_digest).valid).toBe(true);
+
+    const entryKey = Object.keys(capture.by_entry_key)[0]!;
+    const rw = capture.attempts[0]!.read_window!;
+    expect(rw).toBeDefined();
+    const baseWire = encodeRecallPageResponse({
+      delivery_id: `delivery_${preparedDeliveryId(pageAttempt.request_digest, capture.settled_base.index)}`,
+      index: capture.settled_base.index,
+      results: encodeIndexResults(
+        capture.settled_base.index,
+        new Map(capture.settled_base.previews),
+        capture.allowance.max_total_tokens,
+        capture.settled_base.metadata
+      ),
+      active_constraints: [],
+      active_constraints_count: null,
+      active_constraints_completeness: "incomplete",
+      degradation_reason: null
+    });
+
+    const rebuildCapture = (
+      baseCap: typeof capture,
+      wire: typeof baseWire,
+      byEntryKey: typeof capture.by_entry_key,
+      nextAttempts: typeof capture.attempts
+    ) => {
+      const passage = projectPassageRecallResponse(wire, { enrichmentByEntryKey: byEntryKey });
+      const json = JSON.stringify(passage);
+      const text = renderPassageRecallText(passage);
+      return {
+        ...baseCap,
+        by_entry_key: byEntryKey,
+        attempts: nextAttempts,
+        representation: {
+          ...baseCap.representation,
+          final_passage_json_bytes: Buffer.byteLength(json, "utf8"),
+          final_passage_text_bytes: Buffer.byteLength(text, "utf8"),
+          final_passage_sha256: fieldContractSha256(json),
+          final_passage_text_sha256: fieldContractSha256(text),
+          enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
+        }
+      };
+    };
+
+    // 1. Fragment strictly past read_window.content_end (still inside occ1 and match!) with consistent hashes -> REJECTED!
+    const outsideStart = rw.content_end + 1;
+    const outsideEnd = outsideStart + 12;
+    expect(outsideEnd).toBeLessThan(occ1End);
+    const outsideText = "b".repeat(12);
+    const { open_at: _o1, ...attempt0Base } = capture.attempts[0]!;
+    const outOfWindowFrag = rebuildCapture(
+      capture,
+      baseWire,
+      {
+        [entryKey]: {
+          extra_fragments: [
+            { start_byte: outsideStart, end_byte: outsideEnd, text: outsideText, recorded_role: "assistant" }
+          ]
+        }
+      },
+      [
+        {
+          ...attempt0Base,
+          accepted_fragment: {
+            start_byte: outsideStart,
+            end_byte: outsideEnd,
+            bytes: 12,
+            text_sha256: fieldContractSha256(outsideText)
+          }
+        }
+      ]
+    );
+    expect(verifyPassageEnrichmentReplay(outOfWindowFrag, pageAttempt.request, pageAttempt.request_digest).valid).toBe(false);
+
+    // 1b. Missing read_window on a successful attempt -> REJECTED!
+    const { read_window: _dropRw, ...attemptNoRw } = capture.attempts[0]!;
+    const missingRwCapture = { ...capture, attempts: [attemptNoRw] };
+    expect(verifyPassageEnrichmentReplay(missingRwCapture, pageAttempt.request, pageAttempt.request_digest).valid).toBe(false);
+
+    // 2. Two entries on the same root: first consumes [occ1Start, fragEnd) leaving [fragEnd, occ1End) unread in occ-1.
+    // Production opens second entry inside occ-1; switching second entry to occ-2 (still valid match!) MUST fail replay.
+    const entry0 = capture.settled_base.index.entries[0]!;
+    const entry1 = {
+      ...structuredClone(entry0),
+      hypothesis_id: "h-2",
+      output_binding: "b-2"
+    };
+    const twoEntryIndex = {
+      ...capture.settled_base.index,
+      representation: { ...capture.settled_base.index.representation, page_budget: 2 },
+      entries: [entry0, entry1]
+    };
+    const k0 = indexEntryCacheKey(entry0);
+    const k1 = indexEntryCacheKey(entry1);
+    expect(k1).not.toBe(k0);
+    const twoPreviews = new Map(capture.settled_base.previews);
+    twoPreviews.set(k1, twoPreviews.get(k0)!);
+    const twoMeta = { ...capture.settled_base.metadata, [k1]: capture.settled_base.metadata[k0]! };
+    const twoResults = encodeIndexResults(twoEntryIndex, twoPreviews, 3000, twoMeta);
+    const twoWire = encodeRecallPageResponse({
+      delivery_id: `delivery_${preparedDeliveryId(pageAttempt.request_digest, twoEntryIndex)}`,
+      index: twoEntryIndex,
+      results: twoResults,
+      active_constraints: [],
+      active_constraints_count: null,
+      active_constraints_completeness: "incomplete",
+      degradation_reason: null
+    });
+    const twoEnriched = enrichSettledPassagePage({
+      fitted: {
+        fits: true,
+        index: twoEntryIndex,
+        previews: twoPreviews,
+        metadata: twoMeta,
+        bytes: Buffer.byteLength(JSON.stringify(twoWire), "utf8"),
+        result_count: 2,
+        observation: pageAttempt.outcome.observation
+      },
+      request: req,
+      requestDigest: pageAttempt.request_digest,
+      retentionBytes: 0,
+      remainingWork: 5000,
+      remainingMemoryBytes: 1_000_000
+    });
+    expect(twoEnriched.capture.attempts).toHaveLength(2);
+    expect(twoEnriched.capture.attempts[0]!.verified_occurrence?.occurrence_id).toBe("occ-1");
+    expect(twoEnriched.capture.attempts[1]!.verified_occurrence?.occurrence_id).toBe("occ-1");
+    expect(verifyPassageEnrichmentReplay(twoEnriched.capture, pageAttempt.request, pageAttempt.request_digest).valid).toBe(true);
+
+    const skippedOccEnrichment = {
+      ...twoEnriched.capture.by_entry_key,
+      [k1]: { open_at: occ2Start }
+    };
+    const skippedOccAttempts = [
+      twoEnriched.capture.attempts[0]!,
+      {
+        ...twoEnriched.capture.attempts[1]!,
+        verified_occurrence: {
+          occurrence_id: "occ-2",
+          start_byte: occ2Start,
+          end_byte: occ2End,
+          recorded_role: "assistant"
+        },
+        read_window: {
+          content_start: occ2Start,
+          content_end: occ2Start + 64,
+          bytes_read: 64
+        },
+        open_at: occ2Start
+      }
+    ];
+    const skippedOccCapture = rebuildCapture(twoEnriched.capture, twoWire, skippedOccEnrichment, skippedOccAttempts);
+    expect(verifyPassageEnrichmentReplay(skippedOccCapture, pageAttempt.request, pageAttempt.request_digest).valid).toBe(false);
+
+    // 3. Already-issued page MUST still reject unprepared passage_enrichment via issueRetainedIndex!
+    const previews = captureIndexPreviews(out.index, req.readers, WS);
+    const metadata = captureIndexSourceMetadata(out.index);
+    const firstId = issueRetainedIndex(out.index, { index: out.index, previews, metadata, passageEnrichment: null });
+    expect(firstId).toBeDefined();
+    expect(() =>
+      issueRetainedIndex(out.index, {
+        index: out.index,
+        previews,
+        metadata,
+        passageEnrichment: { [entryKey]: { open_at: occ1Start } }
+      })
+    ).toThrow(/not a subset of prepared enrichment/u);
+  });
 });

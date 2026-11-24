@@ -891,4 +891,78 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       database.close();
     }
   });
+
+  it("refuses unprepared passage_enrichment via acknowledgeWorkerDeliveryWithSettlement on an already-issued page", async () => {
+    const { prepareWorkerDelivery, acknowledgeWorkerDeliveryWithSettlement } = await import(
+      "../../runtime/recall-read-worker/prepared-delivery.js"
+    );
+    const { createRecallReadWorkerRuntime } = await import(
+      "../../runtime/recall-read-worker/runtime.js"
+    );
+    const { issueRetainedIndex } = await import(
+      "../../../../../packages/core/dist/recall/runtime/recall-index-commit.js"
+    );
+    const { bindIssuedDeliveryId } = await import(
+      "../../../../../packages/core/dist/recall/runtime/index-continuation.js"
+    );
+    const { indexEntryCacheKey } = await import("@do-soul/alaya-protocol");
+
+    const fakeIndex = {
+      schema_version: 1,
+      result_version: "ordinary-native-field.v16",
+      query_id: "q-already-issued",
+      snapshot_id: "snap-1",
+      interpretation_id: "interp-1",
+      as_of: CLOCK,
+      order_status: "ordered",
+      completeness: { logical_index: "complete", transport: "complete", payload: "complete" },
+      continuation: null,
+      representation: { page_budget: 3000, disclosure_codec: "default" },
+      entries: [
+        {
+          target: {
+            kind: "source_evidence",
+            workspace_id: WS,
+            root_kind: "source_record",
+            root_id: "root-already-issued",
+            source_version: "1",
+            content_digest: `sha256:${"a".repeat(64)}`,
+            evidence_object_id: null,
+            span: { content_start: 0, content_end: 10, content_complete: false, original_complete: false }
+          },
+          rank: 1,
+          label: "R01"
+        }
+      ]
+    } as unknown as Parameters<typeof issueRetainedIndex>[0];
+    // Mark index as already issued (matching the replayed-page path where issuedDeliveryIdOf(retained) !== undefined).
+    bindIssuedDeliveryId(fakeIndex, "delivery_already_issued_test");
+
+    const entryKey = indexEntryCacheKey(fakeIndex.entries[0]!);
+    const { database } = await createRecallRealStorage(() => undefined);
+    try {
+      const runtime = createRecallReadWorkerRuntime(database);
+      const prepId = prepareWorkerDelivery(
+        runtime,
+        {
+          index: fakeIndex,
+          execution_receipt: { workspace_id: WS } as never,
+          execution_id: "exec-already-issued",
+          issue: (issued: Parameters<typeof issueRetainedIndex>[1]) => issueRetainedIndex(fakeIndex, issued)
+        } as never,
+        {}
+      );
+
+      expect(() =>
+        acknowledgeWorkerDeliveryWithSettlement(runtime, {
+          preparation_id: prepId,
+          issued_entry_ids: [entryKey],
+          previews: { [entryKey]: "0123456789" },
+          passage_enrichment: { [entryKey]: { open_at: 20 } }
+        })
+      ).toThrow(/not a subset of prepared enrichment/u);
+    } finally {
+      database.close();
+    }
+  });
 });
