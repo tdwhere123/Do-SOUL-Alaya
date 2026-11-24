@@ -10,7 +10,12 @@ import {
 } from "./mcp-passage.js";
 
 const UNSAFE_LINE_AND_BIDI_RE = /[\u0085\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/gu;
+const LINE_BREAK_RE = /[\r\n\u0085\u2028\u2029]/u;
 const SAFE_HEADER_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/u;
+
+/** Wire format for `renderPassageRecallText`: `compact_v1` is current (48.0.0+); `legacy_v1` validates saved 47.1.0/47.2.0 archives. */
+export type PassageTextFormat = "compact_v1" | "legacy_v1";
+export type RenderPassageTextOptions = Readonly<{ readonly format?: PassageTextFormat }>;
 
 function escapeUnsafeLineAndBidi(text: string): string {
   return text.replace(UNSAFE_LINE_AND_BIDI_RE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -26,19 +31,23 @@ function headerToken(value: string): string {
 }
 
 /** Deterministic protocol-owned text renderer for `soul.recall(response_view: "passage")`. */
-export function renderPassageRecallText(response: SoulRecallPassageResponse): string {
+export function renderPassageRecallText(
+  response: SoulRecallPassageResponse,
+  options?: RenderPassageTextOptions
+): string {
   const validated = SoulRecallPassageResponseSchema.parse(response);
+  const compact = (options?.format ?? "compact_v1") === "compact_v1";
   const lines: string[] = [formatRecallHeader(validated)];
-  appendRecallMetaLines(lines, validated);
+  appendRecallMetaLines(lines, validated, compact);
   const dir = validated.directory;
   const hasDirectory = dir !== undefined && dir.length > 0;
   const hasUpdates = validated.product_updates !== undefined && validated.product_updates.length > 0;
   if (validated.items.length === 0 && !hasDirectory && !hasUpdates) {
-    lines.push(`  ! ${quotePassageText("empty recall page: no items delivered on this page")}`);
+    lines.push(`  ! ${quotePassageText(compact ? "empty recall page: no items delivered on this page" : "empty recall page: no matching items")}`);
   }
-  for (const item of validated.items) appendPassageItemLines(lines, item, true);
+  for (const item of validated.items) appendPassageItemLines(lines, item, compact);
   if (hasDirectory) {
-    const hoisting = analyzeDirectoryHoisting(dir);
+    const hoisting = compact ? analyzeDirectoryHoisting(dir) : {};
     const dirBanner = ["DIRECTORY", `count=${dir.length}`];
     if (hoisting.uniformProducer !== undefined) dirBanner.push(`all_derived:${hoisting.uniformProducer}`);
     if (hoisting.uniformOpening !== undefined) {
@@ -46,7 +55,7 @@ export function renderPassageRecallText(response: SoulRecallPassageResponse): st
     }
     dirBanner.push('note="derived navigation summaries; open with soul.open_pointer"');
     lines.push(`[${dirBanner.join(" | ")}]`);
-    for (const entry of dir) appendDirectoryLines(lines, entry, hoisting);
+    for (const entry of dir) appendDirectoryLines(lines, entry, hoisting, compact);
   }
   return lines.join("\n");
 }
@@ -75,9 +84,10 @@ export function renderPassageOpenPointerText(response: SoulOpenPointerPassageRes
 
 /** Renders either validated passage output (`page` or `read`) deterministically. */
 export function renderPassageToolOutputText(
-  output: SoulRecallPassageResponse | SoulOpenPointerPassageResponse
+  output: SoulRecallPassageResponse | SoulOpenPointerPassageResponse,
+  options?: RenderPassageTextOptions
 ): string {
-  if (output.passage_kind === "page") return renderPassageRecallText(output);
+  if (output.passage_kind === "page") return renderPassageRecallText(output, options);
   if (output.passage_kind === "read") return renderPassageOpenPointerText(output);
   throw new AlayaError("VALIDATION", "Unexpected passage_kind");
 }
@@ -92,7 +102,7 @@ function formatRecallHeader(response: SoulRecallPassageResponse): string {
   return `[${parts.join(" | ")}]`;
 }
 
-function appendRecallMetaLines(lines: string[], response: SoulRecallPassageResponse): void {
+function appendRecallMetaLines(lines: string[], response: SoulRecallPassageResponse, compact: boolean): void {
   if (response.degradation_reason !== undefined && response.degradation_reason !== null) {
     lines.push(`  ! ${quotePassageText(`degradation_reason: ${response.degradation_reason}`)}`);
   }
@@ -111,9 +121,11 @@ function appendRecallMetaLines(lines: string[], response: SoulRecallPassageRespo
     lines.push(`  ! ${quotePassageText("active_constraints_completeness: incomplete")}`);
   }
   if (response.shared_qualifiers !== undefined) {
-    lines.push(formatSharedQualifiers(response.shared_qualifiers));
+    lines.push(formatSharedQualifiers(response.shared_qualifiers, compact));
     const sharedDeps = response.shared_qualifiers.semantic_dependencies;
-    if (sharedDeps !== undefined && !isTrivialUnknownDeps(sharedDeps)) appendDependencyLines(lines, sharedDeps, "shared ");
+    if (sharedDeps !== undefined && !(compact && isTrivialUnknownDeps(sharedDeps))) {
+      appendDependencyLines(lines, sharedDeps, "shared ");
+    }
   }
   if (response.product_updates !== undefined && response.product_updates.length > 0) appendProductUpdateLines(lines, response.product_updates);
   if (response.continuation !== undefined && response.continuation !== null) {
@@ -160,12 +172,14 @@ function quoteRootTuples(roots: PassageDependencyExposure["roots"]): string {
   return escapeUnsafeLineAndBidi(JSON.stringify(roots.map((r) => [r.occurrence_id, r.utf8_span[0], r.utf8_span[1]] as const)));
 }
 
-function formatSharedQualifiers(shared: PassageSharedQualifiers): string {
+function formatSharedQualifiers(shared: PassageSharedQualifiers, compact: boolean): string {
   const parts = ["SHARED QUALIFIERS"];
   if (shared.source_disclosure !== undefined) parts.push(...disclosureParts(shared.source_disclosure));
   if (shared.semantic_dependencies !== undefined) {
     parts.push(`semantic_dependencies=${shared.semantic_dependencies.status}`);
-    if (isTrivialUnknownDeps(shared.semantic_dependencies)) parts.push(`roots=${quoteRootTuples(shared.semantic_dependencies.roots)}`);
+    if (compact && isTrivialUnknownDeps(shared.semantic_dependencies)) {
+      parts.push(`roots=${quoteRootTuples(shared.semantic_dependencies.roots)}`);
+    }
   }
   return `[${parts.join(" | ")}]`;
 }
@@ -410,21 +424,21 @@ function formatAttributionStatus(status: "quoted" | "unavailable", recordedRole?
   return recordedRole === undefined ? status : `${status}(${headerToken(recordedRole)})`;
 }
 
-function appendDirectoryLines(lines: string[], entry: PassageDirectoryEntry, hoisting: DirectoryHoisting): void {
+function appendDirectoryLines(lines: string[], entry: PassageDirectoryEntry, hoisting: DirectoryHoisting, compact: boolean): void {
   const parts = [
     `DIR ${entry.label}`,
     `date=${entry.date === null ? "unknown" : headerToken(entry.date)}`,
     ...(hoisting.uniformProducer === undefined ? [`derived:${entry.producer}`] : []),
     `in_pool=${String(entry.in_pool)}`,
-    ...continuityParts(entry.continuity, true)
+    ...continuityParts(entry.continuity, compact)
   ];
   if (hoisting.uniformOpening === undefined && entry.attribution !== undefined) {
     parts.push(`attribution=${formatAttributionStatus(entry.attribution.status, entry.attribution.recorded_role)}`);
   }
   const openingQuote = entry.attribution?.opening_quote;
   const quotedOpening = openingQuote === undefined ? undefined : quotePassageText(openingQuote);
-  const elideDuplicateLine = entry.producer === "first-message" && entry.attribution?.status === "quoted" &&
-    openingQuote !== undefined && quotedOpening !== undefined && !entry.line.includes("\n") &&
+  const elideDuplicateLine = compact && entry.producer === "first-message" && entry.attribution?.status === "quoted" &&
+    openingQuote !== undefined && quotedOpening !== undefined && !LINE_BREAK_RE.test(entry.line) &&
     entry.line === openingQuote && utf8ByteLength(`\n  > ${quotedOpening}`) > utf8ByteLength(" | line=opening");
   if (elideDuplicateLine) parts.push("line=opening");
   lines.push(`[${parts.join(" | ")}]`);

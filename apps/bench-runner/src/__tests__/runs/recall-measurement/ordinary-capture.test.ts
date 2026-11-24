@@ -126,6 +126,40 @@ it.each([
   }));
 });
 
+it.each(["47.1.0", "47.2.0"] as const)(
+  "admits a %s passage archive using its legacy_v1 wire format and rejects mismatched compact_v1 or tampered bytes",
+  version => {
+    const legacyRoot = join(base.root, `legacy-passage-${version}`);
+    cpSync(captures.passage.root, legacyRoot, { recursive: true });
+    rewritePassageConfig(legacyRoot, config => {
+      config.protocol_package_version = version;
+    });
+    // Current compact_v1 text must be rejected when attributed to legacy producer 47.1.0/47.2.0.
+    expect(() => inspectOrdinaryRecallObservation(legacyRoot)).toThrow(expect.objectContaining({
+      code: "CONFLICT", message: expect.stringContaining("invalid negotiated passage response")
+    }));
+    // Re-render envelope text with legacy_v1 matching the archived structured output -> admitted!
+    rewriteCapturedEnvelope(legacyRoot, 1, envelope => {
+      const output = SoulRecallPassageResponseSchema.parse(
+        (envelope.structuredContent as { output: unknown }).output
+      );
+      return { ...envelope, content: [{ type: "text", text: renderPassageRecallText(output, { format: "legacy_v1" }) }] };
+    });
+    const inspected = inspectOrdinaryRecallObservation(legacyRoot);
+    expect(inspected).toMatchObject({ closed: true, successfulExposures: 0 });
+    expect(inspected.binding.protocol_package_version).toBe(version);
+    expect(inspected.evidence.calls[0]?.response_state).toBe("success");
+    // One-byte tampering on legacy_v1 text must still fail exact-byte validation.
+    rewriteCapturedEnvelope(legacyRoot, 1, envelope => ({
+      ...envelope,
+      content: [{ type: "text", text: `${envelope.content[0]!.text} ` }]
+    }));
+    expect(() => inspectOrdinaryRecallObservation(legacyRoot)).toThrow(expect.objectContaining({
+      code: "CONFLICT", message: expect.stringContaining("invalid negotiated passage response")
+    }));
+  }
+);
+
 it.each(["result_version", "enumeration_policy", "result_kind_view", "protocol_version", "fragment"] as const)(
   "rejects a negotiated passage page with forged %s and matching physical wire", field => {
     const root = join(base.root, `passage-forged-${field}`);

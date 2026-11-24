@@ -73,7 +73,10 @@ export function projectSingleCopyToolResult(envelope: unknown): unknown {
   return projected;
 }
 
-export function projectModelFacingToolResult(envelope: unknown): PassageProjection | { kind: "json"; value: unknown } {
+export function projectModelFacingToolResult(
+  envelope: unknown,
+  options?: Readonly<{ readonly passageFormat?: "compact_v1" | "legacy_v1" }>
+): PassageProjection | { kind: "json"; value: unknown } {
   if (!passageTag(envelope)) return { kind: "json", value: projectSingleCopyToolResult(envelope) };
   if (Object.getPrototypeOf(Array.prototype) !== Object.prototype || !isPlainNonProxyObject(envelope)) {
     return { kind: "invalid_passage" };
@@ -82,7 +85,7 @@ export function projectModelFacingToolResult(envelope: unknown): PassageProjecti
   if (shape === null || shape.entries.some(({ key, value }) =>
     key !== "content" && key !== "structuredContent" && !(key === "isError" && value === false)
   ) || !isStrictJsonData(envelope)) return { kind: "invalid_passage" };
-  return validatePassageProjection(shape.text, shape.structuredValue);
+  return validatePassageProjection(shape.text, shape.structuredValue, options);
 }
 
 function matchesStructuredContentText(text: string, clonedStructured: unknown): boolean {

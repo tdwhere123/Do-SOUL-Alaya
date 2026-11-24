@@ -1021,6 +1021,14 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
     Buffer.byteLength(legacyEncoded.systemPrompt, "utf8") -
     Buffer.byteLength(readOnlyEncoded.systemPrompt, "utf8");
   expect(savingsBytes).toBeGreaterThanOrEqual(25_000);
+
+  for (const profile of ["plain_query", "caller_coordinates"] as const) {
+    const passageSurface = projectLiveSurfaceForCaller(fullSurface, profile, "callable_read_only", true);
+    const recallTool = passageSurface.tools[0] as { description: string };
+    expect(recallTool.description).toContain("default 10");
+    expect(recallTool.description).toContain("6,000 B");
+    expect(recallTool.description).toContain("up to 24");
+  }
 });
 
 it("applies response_view: compact via applyRecallDispatchDefaults and dispatches it through a real daemon", async () => {

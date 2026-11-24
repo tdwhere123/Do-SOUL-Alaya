@@ -12,7 +12,7 @@ import { FirstExposurePageSchema, type FirstExposurePage } from "../../measureme
 import { ConditionalFieldExecutionReceiptSchema, executionBindingMismatch } from "../../measurement/conditional-field-request-binding.js";
 import {
   OrdinaryRecallArchiveConfigSchema, ORDINARY_RECALL_MULTI_SOURCE_CAPTURE_CONTRACT,
-  ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION,
+  ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION, passageArchiveTextFormat,
   nativeRecallArchiveSemantics, OrdinaryRecallContextSchema, OrdinaryRecallEnvelopeSchema,
   OrdinaryRecallObservationSchema, OrdinaryRecallPreparationSchema, OrdinaryRecallProcessResultSchema,
   OrdinaryRecallRequestRecordSchema, OrdinaryRecallReservationSchema, OrdinaryRecallShutdownSchema,
@@ -245,8 +245,9 @@ function decodeEnvelope(envelope: OrdinaryRecallEnvelope | null, transportError:
   const nativeSemantics = nativeRecallArchiveSemantics(protocolVersion);
   if (negotiated && (envelope.isError !== true || tagged)) {
     // The archive contract admits explicitly reviewed producers only.
-    if (protocolVersion !== ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION) conflict("archive producer does not support passage");
-    const projected = projectModelFacingToolResult(envelope);
+    const passageFormat = passageArchiveTextFormat(protocolVersion);
+    if (passageFormat === undefined) conflict("archive producer does not support passage");
+    const projected = projectModelFacingToolResult(envelope, { passageFormat });
     if (projected.kind !== "passage_text" || projected.output.passage_kind !== "page") {
       conflict("invalid negotiated passage response");
     }

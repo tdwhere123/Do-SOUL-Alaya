@@ -50,7 +50,11 @@ export function passageReadMatchesRequest(output: SoulOpenPointerPassageResponse
 }
 
 /** The caller owns the strict JSON and envelope shape guards. */
-export function validatePassageProjection(text: string, structured: unknown): PassageProjection {
+export function validatePassageProjection(
+  text: string,
+  structured: unknown,
+  options?: Readonly<{ readonly passageFormat?: "compact_v1" | "legacy_v1" }>
+): PassageProjection {
   const payload = structured as Record<string, unknown>;
   if (Object.keys(payload).length !== 3 || ownValue(payload, "ok") !== true) return { kind: "invalid_passage" };
   const tool = ownValue(payload, "tool_name");
@@ -58,6 +62,8 @@ export function validatePassageProjection(text: string, structured: unknown): Pa
     : tool === "soul.open_pointer" ? SoulOpenPointerPassageResponseSchema : undefined;
   const parsed = schema?.safeParse(payload.output);
   if (!parsed?.success || canonicalJson(parsed.data) !== canonicalJson(payload.output) ||
-      text !== renderPassageToolOutputText(parsed.data)) return { kind: "invalid_passage" };
+      text !== renderPassageToolOutputText(parsed.data, options?.passageFormat === undefined ? undefined : { format: options.passageFormat })) {
+    return { kind: "invalid_passage" };
+  }
   return { kind: "passage_text", text, output: parsed.data };
 }

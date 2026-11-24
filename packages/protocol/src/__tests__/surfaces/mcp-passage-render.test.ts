@@ -441,4 +441,59 @@ describe("Wave 2A passage recall-page wire compression", () => {
     expect(rendered).not.toContain("next_turn=");
     expect(rendered).not.toContain("roots=[");
   });
+
+  it("blocks first-message line=opening elision for CR, LF, NEL, U+2028, and U+2029 line breaks", () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ["CR", "Melanie: first line\rsecond line"],
+      ["LF", "Melanie: first line\nsecond line"],
+      ["NEL", "Melanie: first line\u0085second line"],
+      ["LS", "Melanie: first line\u2028second line"],
+      ["PS", "Melanie: first line\u2029second line"]
+    ];
+    for (const [_label, text] of cases) {
+      const entry = makeDirEntry({
+        label: "R11",
+        producer: "first-message",
+        line: text,
+        attribution: { status: "quoted", recorded_role: "user", opening_quote: text, start_byte: 0, end_byte: Buffer.byteLength(text) }
+      });
+      const rendered = renderPassageRecallText(makeRecallPage({ items: [], total_count: 1, directory: [entry] }));
+      expect(rendered).not.toContain("line=opening");
+      expect(rendered).toContain(`  | ${quotePassageText(text)}`);
+      expect(rendered).toContain("  > ");
+    }
+  });
+
+  it("supports legacy_v1 recall-page rendering for saved 47.1.0/47.2.0 archive validation", () => {
+    const page = makeRecallPage({
+      total_count: 2,
+      items: [
+        makeSourceItem({
+          label: "R01",
+          rank: 1,
+          continuity: { session_alias: "S1", prev_label: "R00", next_label: "R02", has_prev_turn: true, has_next_turn: true },
+          semantic_dependencies: {
+            status: "unknown",
+            roots: [{ occurrence_id: "D1:1", utf8_span: [0, 11] }],
+            prerequisites: []
+          }
+        })
+      ],
+      directory: [
+        makeDirEntry({ label: "R02" }),
+        makeDirEntry({ label: "R03" })
+      ]
+    });
+    const legacy = renderPassageRecallText(page, { format: "legacy_v1" });
+    expect(legacy).toContain("[R01 | rank=1 | kind=source_passage | time=undisclosed | bytes 0..11 | extent=body | more_before=false | more_after=false | next_offset=null | session=S1 | prev=R00 | next=R02 | has_prev=true | has_next=true]");
+    expect(legacy).toContain(quotePassageText("semantic_dependencies: unknown (roots=1, prerequisites=0)"));
+    expect(legacy).toContain(quotePassageText('dep_root["D1:1"] utf8_span=0..11 | deps=unknown'));
+    expect(legacy).toContain('[DIRECTORY | count=2 | note="derived navigation summaries; open with soul.open_pointer"]');
+    expect(legacy).not.toContain("all_derived:");
+    expect(legacy).not.toContain("all_openings=");
+    expect(legacy).not.toContain("line=opening");
+    expect(legacy).not.toContain("retained_complete");
+    expect(renderPassageRecallText(makeRecallPage({ items: [], total_count: 0 }), { format: "legacy_v1" }))
+      .toContain('"empty recall page: no matching items"');
+  });
 });
