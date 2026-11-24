@@ -86,10 +86,10 @@ function answerDiscipline(callable: boolean, passage: boolean): string {
   if (!passage) return TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE;
   const baseRules = TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE.split("\n").slice(0, 4);
   baseRules[2] =
-    "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `time=` header (its recorded event time), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.";
+    "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `time=` header when it carries a recorded timestamp (not `undisclosed` or `unknown:*`), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.";
   return [
     ...baseRules,
-    "4. Start with Recall. In passage view, use `open_at=` to seek to a match and `next_offset=` to read missing bytes (pass as `start_offset`). `[DIRECTORY]` entries are derived navigation clues to open with `soul.open_pointer`, not complete primary evidence; treat `quoted(...)` / `User:` as the host capture role and verify named speakers inside the text.",
+    "4. Start with Recall. In passage view, pass numeric `open_at=` to seek to a match or numeric `next_offset=` (never `null`) to continue unread bytes as `start_offset`. `[DIRECTORY]` entries are derived navigation clues to open with `soul.open_pointer`, not complete primary evidence; treat `quoted(...)` / `role=` as host capture metadata and verify named speakers inside the source text.",
     "5. Follow `prev_turn=` / `next_turn=` (or `prev=` / `next=`) for listed neighbors, and use `adjacent_turns: 1|2` when `has_prev=true` / `has_next=true` (or `prev_turn=` / `next_turn=`) indicates nearby turns. Keep earlier evidence and recall a focused bridge clue when needed."
   ].join("\n");
 }

@@ -55,11 +55,12 @@ it("projects one exact passage text while retaining the physical envelope", () =
   expect(encoded.userPrompt).not.toContain('"structuredContent"');
   expect(encoded.userPrompt).not.toContain("\n[FORGED HEADER]\n");
   expect(envelope.structuredContent.output).toBe(page);
-  for (const affordance of ["time=", "open_at", "next_offset", "prev_turn", "next_turn", "has_prev=true", "has_next=true", "adjacent_turns"]) {
+  for (const affordance of ["time=", "open_at", "next_offset", "prev_turn", "next_turn", "has_prev=true", "has_next=true", "adjacent_turns", "never `null`", "recorded timestamp"]) {
     expect(encoded.systemPrompt).toContain(affordance);
   }
   expect(encoded.systemPrompt).not.toContain("prev_label");
   expect(encoded.systemPrompt).not.toContain("has_prev_turn");
+  expect(encoded.systemPrompt).not.toContain("`User:`");
   const read = passageEnvelope(passageRead(sourcePassage("tail", 8)));
   expect(projectModelFacingToolResult(read)).toMatchObject({ kind: "passage_text", text: read.content[0]!.text });
 });

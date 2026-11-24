@@ -158,7 +158,8 @@ describe("mcp server", () => {
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).not.toContain(
       "On soul.recall, pass the user's latest message verbatim in recent_turn"
     );
-    expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("`time=` is each source's recorded event time");
+    expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("`time=` is each source's recorded event time when known");
+    expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("numeric `open_at=` seeks to a match and numeric `next_offset=` (never `null`)");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("`prev_turn=` / `next_turn=`");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("`has_prev=true` / `has_next=true`");
     expect(ALAYA_MCP_SERVER_INSTRUCTIONS).toContain("host capture role rather than a named speaker");
