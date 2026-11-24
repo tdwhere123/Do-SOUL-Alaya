@@ -160,7 +160,9 @@ export function verifyIssuedRecallContinuation(previous: CapturedOrdinaryRecallC
     conflict("later call has no live issued continuation in the previous public output");
   }
   same(call.request.arguments.continuation, issued, "later call did not use the issued public continuation");
-  if (call.responseState === "success" && Date.parse(issued.expires_at) <= Date.parse(call.request.reserved_at)) {
+  const expiresAt = Date.parse(issued.expires_at);
+  if (call.responseState === "success" && (expiresAt <= Date.parse(call.request.reserved_at) ||
+      call.sentAt !== undefined && expiresAt <= Date.parse(call.sentAt))) {
     conflict("successful public call used an expired continuation");
   }
 }

@@ -319,6 +319,8 @@ it("enforces the open pointer address at live admission and on settled replay", 
       for (const { args, envelope, valid } of [
         { args: { object_id: "entry" }, envelope: labeled, valid: false },
         { args: { object_id: "other" }, envelope: object, valid: false },
+        { args: { object_id: "entry", source_target: sourceTarget }, envelope: object, valid: false },
+        { args: { delivery_id: "delivery", label: "R01", source_target: sourceTarget }, envelope: labeled, valid: false },
         { args: { source_target: sourceTarget }, envelope: labeled, valid: false },
         { args: { source_target: { ...sourceTarget, evidence_object_id: "occurrence-2" } }, envelope: source, valid: false },
         { args: { object_id: "entry" }, envelope: object, valid: true },
@@ -335,13 +337,20 @@ it("enforces the open pointer address at live admission and on settled replay", 
   });
 });
 
-it("rejects a text-only JSON passage claim without passage negotiation", async () => {
-  const envelope = { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, output: passagePage([]) }) }] };
+it("rejects single-block and multi-block text-only JSON passage claims without passage negotiation", async () => {
+  const claim = { type: "text" as const, text: JSON.stringify({ ok: true, output: passagePage([]) }) };
+  const envelopes = [
+    { content: [claim] },
+    { content: [claim, { type: "text" as const, text: "trailing note" }] }
+  ];
   await withSemanticChainDaemon(base.config, join(base.root, "text-only-passage"), async daemon => {
-    const spy = vi.spyOn(daemon.mcpClient, "callTool").mockResolvedValueOnce(envelope);
+    const spy = vi.spyOn(daemon.mcpClient, "callTool");
     try {
-      expect(await dispatchTextMcpRead(daemon.mcpClient, "soul.recall", { query: "Project Aster?" }))
-        .toMatchObject({ response_state: "invalid_response", envelope });
+      for (const envelope of envelopes) {
+        spy.mockResolvedValueOnce(envelope);
+        expect(await dispatchTextMcpRead(daemon.mcpClient, "soul.recall", { query: "Project Aster?" }))
+          .toMatchObject({ response_state: "invalid_response", envelope });
+      }
     } finally { spy.mockRestore(); }
   });
 });

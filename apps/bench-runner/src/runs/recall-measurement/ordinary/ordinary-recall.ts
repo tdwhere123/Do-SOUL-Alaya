@@ -29,6 +29,7 @@ export type CapturedOrdinaryRecallCall = Readonly<{
   request: OrdinaryRecallRequestRecord; envelope: OrdinaryRecallEnvelope | null;
   output: SoulMemorySearchResponse | null; firstExposure: FirstExposurePage | null;
   passageOutput?: SoulRecallPassageResponse;
+  sentAt?: string;
   contexts: readonly OrdinaryRecallContext[]; transportError: unknown;
   responseState: "success" | "public_error" | "transport_error" | "unknown";
 }>;
@@ -183,7 +184,7 @@ function readCalls(archive: CaptureArchive, config: OrdinaryRecallArchiveConfig,
     if (envelope !== null && Buffer.byteLength(JSON.stringify(envelope)) > config.bounds.public_envelope_observation_bytes) {
       conflict("public envelope exceeds the selected consumer observation bound");
     }
-    return { request, envelope, contexts, firstExposure, ...decoded };
+    return { request, envelope, contexts, firstExposure, ...(sent === undefined ? {} : { sentAt: sent.at }), ...decoded };
   });
 }
 

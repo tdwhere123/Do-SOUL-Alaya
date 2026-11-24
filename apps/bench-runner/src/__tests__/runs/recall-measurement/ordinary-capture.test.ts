@@ -149,7 +149,7 @@ it.each(["result_version", "enumeration_policy", "result_kind_view", "protocol_v
   }
 );
 
-function appendPassageMembership(root: string, kind: "valid" | "forged" | "expired" | "multi-source" | "multi-source-unbound"): void {
+function appendPassageMembership(root: string, kind: "valid" | "forged" | "expired" | "expired-send" | "multi-source" | "multi-source-unbound"): void {
   const execution = join(root, "execution");
   const first = readJson(join(execution, "01-request.json"));
   const page = SoulRecallPassageResponseSchema.parse(readJson(join(execution, "01-public-envelope.json")).structuredContent.output);
@@ -161,17 +161,18 @@ function appendPassageMembership(root: string, kind: "valid" | "forged" | "expir
   const wirePath = join(execution, "public-mcp-messages.jsonl");
   const wire = readFileSync(wirePath, "utf8").trimEnd().split("\n").map(line => OrdinaryRecallWireRecordSchema.parse(JSON.parse(line)));
   const last = wire.at(-1)!;
-  const at = kind === "expired" ? continuation.expires_at : last.at;
+  const reservedAt = kind === "expired" ? continuation.expires_at : last.at;
+  const sentAt = kind === "expired" || kind === "expired-send" ? continuation.expires_at : last.at;
   const args = { ...first.arguments, continuation };
   const envelope = passageEnvelope(passagePage([], { as_of: page.as_of, continuation: null, delivery_id: "second-delivery" }));
   const id = "passage-follow-up";
   wire.push(
-    { ordinal: last.ordinal + 1, at, direction: "client_to_server",
+    { ordinal: last.ordinal + 1, at: sentAt, direction: "client_to_server",
       message: { jsonrpc: "2.0", id, method: "tools/call", params: { name: "soul.recall", arguments: args } } },
-    { ordinal: last.ordinal + 2, at, direction: "server_to_client", message: { jsonrpc: "2.0", id, result: envelope } }
+    { ordinal: last.ordinal + 2, at: sentAt, direction: "server_to_client", message: { jsonrpc: "2.0", id, result: envelope } }
   );
   writeFileSync(wirePath, `${wire.map(row => JSON.stringify(row)).join("\n")}\n`);
-  writeJson(join(execution, "02-request.json"), { ...first, ordinal: 2, reserved_at: at, arguments: args });
+  writeJson(join(execution, "02-request.json"), { ...first, ordinal: 2, reserved_at: reservedAt, arguments: args });
   writeJson(join(execution, "02-public-envelope.json"), envelope);
   writeJson(join(execution, "02-trusted-contexts.json"), readJson(join(execution, "01-trusted-contexts.json")));
   const { contiguous_delivered_bytes, remaining_tail_bytes, ...initial } = captures.passage.observation;
@@ -190,7 +191,7 @@ function appendPassageMembership(root: string, kind: "valid" | "forged" | "expir
   });
 }
 
-it.each(["valid", "forged", "expired", "multi-source", "multi-source-unbound"] as const)(
+it.each(["valid", "forged", "expired", "expired-send", "multi-source", "multi-source-unbound"] as const)(
   "checks a %s passage continuation across two matching archived calls", kind => {
     const root = join(base.root, `passage-continuation-${kind}`);
     cpSync(captures.passage.root, root, { recursive: true });
@@ -199,7 +200,7 @@ it.each(["valid", "forged", "expired", "multi-source", "multi-source-unbound"] a
       expect(() => inspectOrdinaryRecallObservation(root)).toThrow(expect.objectContaining({
         code: "CONFLICT", message: expect.stringContaining("fragments lack sealed source bindings")
       }));
-    } else if (kind === "forged" || kind === "expired") {
+    } else if (kind === "forged" || kind === "expired" || kind === "expired-send") {
       expect(() => inspectOrdinaryRecallObservation(root)).toThrow(expect.objectContaining({
         code: "CONFLICT", message: expect.stringContaining(kind === "forged" ? "did not use the issued" : "expired continuation")
       }));

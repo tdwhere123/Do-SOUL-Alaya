@@ -15,11 +15,17 @@ export function passageTag(envelope: unknown): boolean {
   const structured = ownValue(envelope, "structuredContent");
   if (ownValue(ownValue(structured, "output"), "response_view") === "passage") return true;
   const content = ownValue(envelope, "content");
-  if (ownValue(content, "length") !== 1 || types.isProxy(content) || !Array.isArray(content)) return false;
-  const block = ownValue(content, "0");
-  const text = ownValue(block, "text");
-  return ownValue(block, "type") === "text" && typeof text === "string" &&
-    ownValue(ownValue(parseJsonRecord(text), "output"), "response_view") === "passage";
+  if (types.isProxy(content) || !Array.isArray(content)) return false;
+  for (const key of Object.getOwnPropertyNames(content)) {
+    if (key === "length") continue;
+    const block = ownValue(content, key);
+    const text = ownValue(block, "text");
+    if (ownValue(block, "type") === "text" && typeof text === "string" &&
+        ownValue(ownValue(parseJsonRecord(text), "output"), "response_view") === "passage") {
+      return true;
+    }
+  }
+  return false;
 }
 
 function ownValue(value: unknown, key: string): unknown {
@@ -28,16 +34,17 @@ function ownValue(value: unknown, key: string): unknown {
 }
 
 export function passageReadMatchesRequest(output: SoulOpenPointerPassageResponse, args: Record<string, unknown>): boolean {
-  if (args.delivery_id !== undefined) return output.delivery_id === args.delivery_id && output.label === args.label;
+  const request = SoulOpenPointerRequestSchema.safeParse(args);
+  if (!request.success) return false;
+  const { delivery_id, label, object_id, source_target: target } = request.data;
+  if (delivery_id !== undefined) return output.delivery_id === delivery_id && output.label === label;
   if (output.delivery_id !== undefined || output.label !== undefined) return false;
   const { item } = output;
-  if (args.object_id !== undefined) return item.kind !== "source_passage" && item.object_id === args.object_id;
-  if (item.kind !== "source_passage" || item.source_target === undefined) return false;
+  if (object_id !== undefined) return item.kind !== "source_passage" && item.object_id === object_id;
+  if (item.kind !== "source_passage" || item.source_target === undefined || target === undefined) return false;
   // Source targets on this surface omit workspace, which the daemon binds from its call context.
-  const request = SoulOpenPointerRequestSchema.safeParse(args);
-  const target = request.success ? request.data.source_target : undefined;
   const returned = item.source_target;
-  return target !== undefined && target.root_kind === returned.root_kind && target.root_id === returned.root_id &&
+  return target.root_kind === returned.root_kind && target.root_id === returned.root_id &&
     target.source_version === returned.source_version && target.content_digest === returned.content_digest &&
     (target.evidence_object_id ?? null) === (returned.evidence_object_id ?? null);
 }
