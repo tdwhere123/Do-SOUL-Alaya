@@ -1372,4 +1372,282 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     // 42 cached occurrence summaries consume several KB under recallRetentionBytes; second root must see the reduced allowance.
     expect(observedLimits[0]!.memoryLimit - observedLimits[1]!.memoryLimit).toBeGreaterThan(2000);
   });
+
+  it("proves skipped UTF-8 continuation bytes across 4096-byte chunk splits and enforces read_window bounds before hydration", async () => {
+    const { verifyEnrichmentEntriesAgainstAttempts } = await import(
+      "../../../recall/runtime/passage-match-replay-attempts.js"
+    );
+    const { verifyPassageEnrichmentReplay } = await import("../../../recall/runtime/passage-match-replay.js");
+    const { MAX_OCCURRENCE_READ_BYTES } = await import("../../../recall/runtime/passage-match-intervals.js");
+    const { encodeIndexResults, encodeRecallPageResponse } = await import(
+      "../../../recall/runtime/recall-page-encoding.js"
+    );
+    const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
+    const { recallRetentionBytes } = await import("../../../recall/runtime/recall-execution-retention.js");
+    const { fieldContractSha256 } = await import("../../../shared/field-hash.js");
+    const { projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
+
+    // Helper simulating retained_source_chunks (4096-byte UTF-8-aligned single-chunk reads).
+    const makeChunkedSliceReader = (rawBody: string) => {
+      const fullBuf = Buffer.from(rawBody, "utf8");
+      const chunks: { start: number; end: number }[] = [];
+      for (let start = 0; start < fullBuf.length;) {
+        let end = Math.min(fullBuf.length, start + 4096);
+        while (end < fullBuf.length && (fullBuf[end]! & 0xc0) === 0x80) end -= 1;
+        chunks.push({ start, end });
+        start = end;
+      }
+      return (startByte: number, endByte: number): string | null => {
+        if (startByte < 0 || endByte <= startByte || endByte > fullBuf.length) return null;
+        if ((fullBuf[startByte]! & 0xc0) === 0x80) return null;
+        if (endByte < fullBuf.length && (fullBuf[endByte]! & 0xc0) === 0x80) return null;
+        const chunk = chunks.find((c) => startByte >= c.start && startByte < c.end);
+        if (chunk === undefined || endByte > chunk.end) return null;
+        return fullBuf.subarray(startByte, endByte).toString("utf8");
+      };
+    };
+
+    const makeBaseFixture = (id: string, body: string, matchStart: number, matchEnd: number, occStart: number, occEnd: number) => {
+      const doc: MockDoc = {
+        id,
+        body,
+        messageEnds: [171, occEnd],
+        occurrences: [
+          { start: 0, end: 171, role: "user" },
+          { start: occStart, end: occEnd, role: "assistant" }
+        ],
+        match: { start_byte: matchStart, end_byte: matchEnd }
+      };
+      const attempts: RecallPageAttempt[] = [];
+      const req = makeRequest(doc, {
+        delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 500_000 },
+        observe_page_attempt: (cap) => { attempts.push(cap()); }
+      });
+      runConditionalFieldRecallWithReceipt(req);
+      const pageAttempt = attempts.at(-1)!;
+      const capture = pageAttempt.passage_enrichment!;
+      const entry = capture.settled_base.index.entries[0]!;
+      const entryKey = indexEntryCacheKey(entry);
+      const baseResults = encodeIndexResults(
+        capture.settled_base.index,
+        new Map(capture.settled_base.previews),
+        capture.allowance.max_total_tokens,
+        capture.settled_base.metadata
+      );
+      const baseWire = encodeRecallPageResponse({
+        delivery_id: `delivery_${preparedDeliveryId(pageAttempt.request_digest, capture.settled_base.index)}`,
+        index: capture.settled_base.index,
+        results: baseResults,
+        active_constraints: [],
+        active_constraints_count: null,
+        active_constraints_completeness: "incomplete",
+        degradation_reason: null
+      });
+      return { doc, req, pageAttempt, capture, entry, entryKey, baseResults, baseWire };
+    };
+
+    // (a) ASCII 4096-byte chunk boundary: byte 4095 is valid ASCII, NOT a continuation byte.
+    // Even though reading [4095, 4160) crosses the chunk split and returns null from the exact-slice adapter,
+    // replay MUST reject open_at=4096 / rw=[4096, 4160).
+    const asciiBody = "a".repeat(171) + "b".repeat(4095 - 171) + "Z" + "c".repeat(600);
+    const asciiFix = makeBaseFixture("chunk-ascii-boundary", asciiBody, 4095, 4130, 4095, 4600);
+    const asciiChunkReader = makeChunkedSliceReader(asciiBody);
+    const asciiTarget = asciiFix.entry.target as Extract<typeof asciiFix.entry.target, { kind: "source_evidence" }>;
+    const asciiErr = verifyEnrichmentEntriesAgainstAttempts(
+      asciiFix.capture.settled_base.index,
+      asciiFix.baseResults,
+      { [asciiFix.entryKey]: { open_at: 4096 } },
+      [
+        {
+          entry_key: asciiFix.entryKey,
+          root_id: asciiTarget.root_id,
+          match: { start_byte: 4095, end_byte: 4130 },
+          base_span: {
+            content_start: asciiTarget.span!.content_start,
+            content_end: asciiTarget.span!.content_end
+          },
+          verified_occurrence: {
+            occurrence_id: "occ-1",
+            start_byte: 4095,
+            end_byte: 4600,
+            recorded_role: "assistant"
+          },
+          read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
+          open_at: 4096,
+          tried_caps: [],
+          rejected_reasons: []
+        }
+      ],
+      () => [
+        { occurrence_id: "occ-0", start_byte: 0, end_byte: 171, role: "user" },
+        { occurrence_id: "occ-1", start_byte: 4095, end_byte: 4600, role: "assistant" }
+      ],
+      (_target, s, e) => asciiChunkReader(s, e)
+    );
+    expect(asciiErr).toMatch(/skipped valid UTF-8 boundary/u);
+
+    // (b) Genuine multibyte UTF-8 scalar ending at 4096 ("€" = 3 bytes at [4093, 4096)):
+    // - overlapStart=4094 (continuation byte) -> open_at=4096 MUST be accepted!
+    // - overlapStart=4093 (lead byte of "€", valid boundary!) -> open_at=4096 MUST be rejected!
+    const euroBody = "a".repeat(171) + "b".repeat(4093 - 171) + "€" + "c".repeat(600);
+    expect(Buffer.byteLength(euroBody.slice(0, 4093), "utf8")).toBe(4093);
+    expect(Buffer.byteLength("€", "utf8")).toBe(3);
+    const euroChunkReader = makeChunkedSliceReader(euroBody);
+
+    const euroContFix = makeBaseFixture("chunk-euro-cont", euroBody, 4094, 4130, 4093, 4600);
+    const euroContTarget = euroContFix.entry.target as Extract<typeof euroContFix.entry.target, { kind: "source_evidence" }>;
+    const euroContErr = verifyEnrichmentEntriesAgainstAttempts(
+      euroContFix.capture.settled_base.index,
+      euroContFix.baseResults,
+      { [euroContFix.entryKey]: { open_at: 4096 } },
+      [
+        {
+          entry_key: euroContFix.entryKey,
+          root_id: euroContTarget.root_id,
+          match: { start_byte: 4094, end_byte: 4130 },
+          base_span: {
+            content_start: euroContTarget.span!.content_start,
+            content_end: euroContTarget.span!.content_end
+          },
+          verified_occurrence: {
+            occurrence_id: "occ-1",
+            start_byte: 4093,
+            end_byte: 4600,
+            recorded_role: "assistant"
+          },
+          read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
+          open_at: 4096,
+          tried_caps: [],
+          rejected_reasons: []
+        }
+      ],
+      () => [
+        { occurrence_id: "occ-0", start_byte: 0, end_byte: 171, role: "user" },
+        { occurrence_id: "occ-1", start_byte: 4093, end_byte: 4600, role: "assistant" }
+      ],
+      (_target, s, e) => euroChunkReader(s, e)
+    );
+    expect(euroContErr).toBeNull();
+
+    const euroLeadFix = makeBaseFixture("chunk-euro-lead", euroBody, 4093, 4130, 4093, 4600);
+    const euroLeadTarget = euroLeadFix.entry.target as Extract<typeof euroLeadFix.entry.target, { kind: "source_evidence" }>;
+    const euroLeadErr = verifyEnrichmentEntriesAgainstAttempts(
+      euroLeadFix.capture.settled_base.index,
+      euroLeadFix.baseResults,
+      { [euroLeadFix.entryKey]: { open_at: 4096 } },
+      [
+        {
+          entry_key: euroLeadFix.entryKey,
+          root_id: euroLeadTarget.root_id,
+          match: { start_byte: 4093, end_byte: 4130 },
+          base_span: {
+            content_start: euroLeadTarget.span!.content_start,
+            content_end: euroLeadTarget.span!.content_end
+          },
+          verified_occurrence: {
+            occurrence_id: "occ-1",
+            start_byte: 4093,
+            end_byte: 4600,
+            recorded_role: "assistant"
+          },
+          read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
+          open_at: 4096,
+          tried_caps: [],
+          rejected_reasons: []
+        }
+      ],
+      () => [
+        { occurrence_id: "occ-0", start_byte: 0, end_byte: 171, role: "user" },
+        { occurrence_id: "occ-1", start_byte: 4093, end_byte: 4600, role: "assistant" }
+      ],
+      (_target, s, e) => euroChunkReader(s, e)
+    );
+    expect(euroLeadErr).toMatch(/skipped valid UTF-8 boundary/u);
+
+    // (c) Producer read_window bounds (<= MAX_OCCURRENCE_READ_BYTES, inside unreadOccSpan, >= overlapStart - 64)
+    // MUST reject BEFORE calling readBoundSourceSlice!
+    const boundsBody = "a".repeat(171) + "b".repeat(2000);
+    const boundsFix = makeBaseFixture("rw-bounds-pre-hydrate", boundsBody, 600, 640, 200, 1800);
+    const boundsTarget = boundsFix.entry.target as Extract<typeof boundsFix.entry.target, { kind: "source_evidence" }>;
+    const rebuild = (byEntryKey: typeof boundsFix.capture.by_entry_key, nextAttempts: typeof boundsFix.capture.attempts) => {
+      const passage = projectPassageRecallResponse(boundsFix.baseWire, { enrichmentByEntryKey: byEntryKey });
+      const json = JSON.stringify(passage);
+      const text = renderPassageRecallText(passage);
+      return {
+        ...boundsFix.capture,
+        by_entry_key: byEntryKey,
+        attempts: nextAttempts,
+        representation: {
+          ...boundsFix.capture.representation,
+          final_passage_json_bytes: Buffer.byteLength(json, "utf8"),
+          final_passage_text_bytes: Buffer.byteLength(text, "utf8"),
+          final_passage_sha256: fieldContractSha256(json),
+          final_passage_text_sha256: fieldContractSha256(text),
+          enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
+        }
+      };
+    };
+
+    const assertRejectedWithoutHydration = (rw: { content_start: number; content_end: number; bytes_read: number }) => {
+      let hydrateCalls = 0;
+      const baseSourceRoot = boundsFix.req.readers.sourceRoot!;
+      const spyReq = {
+        ...boundsFix.pageAttempt.request,
+        authorized_scopes: boundsFix.req.authorized_scopes,
+        readers: {
+          ...boundsFix.req.readers,
+          sourceRoot: (input: Parameters<typeof baseSourceRoot>[0]) => {
+            hydrateCalls += 1;
+            return baseSourceRoot(input);
+          }
+        }
+      };
+      const cap = rebuild(
+        { [boundsFix.entryKey]: { open_at: 600 } },
+        [
+          {
+            entry_key: boundsFix.entryKey,
+            root_id: boundsTarget.root_id,
+            match: { start_byte: 600, end_byte: 640 },
+            base_span: {
+              content_start: boundsTarget.span!.content_start,
+              content_end: boundsTarget.span!.content_end
+            },
+            verified_occurrence: {
+              occurrence_id: "occ-1",
+              start_byte: 200,
+              end_byte: 1800,
+              recorded_role: "assistant"
+            },
+            read_window: rw,
+            open_at: 600,
+            tried_caps: [],
+            rejected_reasons: []
+          }
+        ]
+      );
+      const res = verifyPassageEnrichmentReplay(cap, spyReq, boundsFix.pageAttempt.request_digest);
+      expect(res.valid).toBe(false);
+      expect(hydrateCalls).toBe(0);
+    };
+
+    // Exceeds MAX_OCCURRENCE_READ_BYTES (832)
+    assertRejectedWithoutHydration({
+      content_start: 536,
+      content_end: 536 + MAX_OCCURRENCE_READ_BYTES + 1,
+      bytes_read: MAX_OCCURRENCE_READ_BYTES + 1
+    });
+    // Extends past unreadOccSpan.end (1800)
+    assertRejectedWithoutHydration({
+      content_start: 1750,
+      content_end: 1850,
+      bytes_read: 100
+    });
+    // Starts more than 64 bytes before overlapStart (600 - 64 = 536)
+    assertRejectedWithoutHydration({
+      content_start: 500,
+      content_end: 700,
+      bytes_read: 200
+    });
+  });
 });

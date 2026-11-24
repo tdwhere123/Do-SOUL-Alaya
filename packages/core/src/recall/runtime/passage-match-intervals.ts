@@ -10,9 +10,9 @@ import { recallRetentionBytes } from "./recall-execution-retention.js";
 import type { BudgetTracker, PassageItemEnrichmentFragment } from "./passage-match-replay.js";
 
 export const PASSAGE_FRAGMENT_CAP_LADDER = [768, 384, 192, 96] as const;
-const MATCH_ANCHOR_PREFIX_BYTES = 64;
+export const MATCH_ANCHOR_PREFIX_BYTES = 64;
 const PROBE_BYTE_LIMIT = 64;
-const MAX_OCCURRENCE_READ_BYTES = PASSAGE_FRAGMENT_CAP_LADDER[0] + MATCH_ANCHOR_PREFIX_BYTES;
+export const MAX_OCCURRENCE_READ_BYTES = PASSAGE_FRAGMENT_CAP_LADDER[0] + MATCH_ANCHOR_PREFIX_BYTES;
 
 export type ByteInterval = Readonly<{ readonly start: number; readonly end: number }>;
 

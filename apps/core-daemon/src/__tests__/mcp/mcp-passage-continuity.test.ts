@@ -1031,4 +1031,283 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       database.close();
     }
   });
+
+  it("real SQLite replay rejects ASCII 4096-byte chunk boundary skips and accepts genuine multibyte UTF-8 shifts", async () => {
+    const { verifyEnrichmentEntriesAgainstAttempts } = await import(
+      "../../../../../packages/core/dist/recall/runtime/passage-match-replay-attempts.js"
+    );
+    const {
+      bindHostOccurrenceInventory,
+      describeHostStructure,
+      indexEntryCacheKey
+    } = await import("@do-soul/alaya-protocol");
+
+    const { database } = await createRecallRealStorage(() => undefined);
+    try {
+      const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
+      const rootReader = new SqliteSourceRootRecallReader(
+        records,
+        new SqliteEvidenceCapsuleRepo(database),
+        new SqliteRelationRecallReader(database)
+      );
+
+      const admitChunked = (sourceId: string, body: string, occStart: number, occEnd: number) => {
+        const digest = hashContentDigest(body, fieldContractSha256);
+        const base = {
+          workspace_id: WS,
+          source_id: sourceId,
+          source_version: "1",
+          content_digest: digest,
+          evidence_object_id: null,
+          recorded_at: CLOCK,
+          event_time: CLOCK,
+          valid_from: null,
+          valid_to: null,
+          operator_id: "op-chunk-test",
+          speaker: "user" as const,
+          scope_class: "project" as const,
+          attribution_context: null,
+          source_representation: { kind: "original_body" as const },
+          source_body: body
+        };
+        const recordId = hashSourceRecordId(base, fieldContractSha256);
+        const inventory = bindHostOccurrenceInventory(
+          {
+            contract: "host-occurrence-v1",
+            issuer: { namespace: "test", workspace_id: WS, producer: "test", basis: "pinned_dataset" },
+            occurrences: [
+              {
+                occurrence_id: "occ-0",
+                utf8_span: [0, 171],
+                role: "user",
+                channel: null,
+                author_ref: null,
+                container_ref: null,
+                upstream_message_ref: null,
+                upstream_position: 0,
+                completeness: "complete",
+                fidelity: "original_bytes"
+              },
+              {
+                occurrence_id: "occ-1",
+                utf8_span: [occStart, occEnd],
+                role: "assistant",
+                channel: null,
+                author_ref: null,
+                container_ref: null,
+                upstream_message_ref: null,
+                upstream_position: 1,
+                completeness: "complete",
+                fidelity: "original_bytes"
+              }
+            ]
+          },
+          body
+        );
+        const hostStructure = describeHostStructure(
+          { workspace_id: WS, source_id: sourceId, source_version: "1", content_digest: digest },
+          inventory,
+          fieldContractSha256
+        );
+        records.insert({ record_id: recordId, ...base, host_structure: hostStructure });
+        records.putHostInventory(WS, recordId, canonicalJson(inventory));
+        return { recordId, digest };
+      };
+
+      // Wire exact SQLite readers matching production replay.
+      const readBoundOccurrences = (target: {
+        workspace_id: string;
+        root_id: string;
+        source_version: string;
+        content_digest: string;
+      }) => {
+        const inv = records.readHostInventory({
+          workspaceId: target.workspace_id,
+          recordId: target.root_id,
+          sourceVersion: target.source_version,
+          contentDigest: target.content_digest,
+          authorizedScopes: ["project"],
+          nativeByteLimit: 1_000_000,
+          workLimit: 10_000_000,
+          memoryLimit: 1_000_000
+        });
+        if (inv.status !== "captured" || inv.inventory === undefined) return null;
+        return inv.inventory.occurrences.map((o) => ({
+          occurrence_id: o.occurrence_id,
+          start_byte: o.utf8_span[0],
+          end_byte: o.utf8_span[1],
+          role: o.role
+        }));
+      };
+      const readBoundSourceSlice = (
+        target: {
+          workspace_id: string;
+          root_kind: "source_record";
+          root_id: string;
+          source_version: string;
+          content_digest: string;
+          evidence_object_id: string | null;
+        },
+        startByte: number,
+        endByte: number
+      ): string | null => {
+        const byteLimit = endByte - startByte;
+        const page = rootReader.hydrate(
+          target.workspace_id,
+          {
+            kind: "source_evidence",
+            workspace_id: target.workspace_id,
+            root_kind: target.root_kind,
+            root_id: target.root_id,
+            source_version: target.source_version,
+            content_digest: target.content_digest,
+            evidence_object_id: target.evidence_object_id
+          },
+          byteLimit,
+          startByte,
+          Math.max(65_536, byteLimit * 4),
+          10_000_000
+        );
+        if (
+          page.unavailable ||
+          page.row == null ||
+          page.row.content_start !== startByte ||
+          page.row.content_end !== endByte ||
+          typeof page.row.content !== "string"
+        ) {
+          return null;
+        }
+        return page.row.content;
+      };
+
+      const makeCheckIndex = (recordId: string, digest: string, matchStart: number, matchEnd: number) => ({
+        schema_version: 1,
+        result_version: "ordinary-native-field.v16",
+        query_id: `q-${recordId}`,
+        snapshot_id: "snap-chunk",
+        interpretation_id: "interp-chunk",
+        as_of: CLOCK,
+        order_status: "ordered",
+        completeness: { logical_index: "complete", transport: "complete", payload: "complete" },
+        continuation: null,
+        representation: { page_budget: 3000, disclosure_codec: "default" },
+        entries: [
+          {
+            schema_version: 1,
+            hypothesis_id: "h-chunk",
+            binding_context: "ctx-chunk",
+            output_binding: "b-chunk",
+            target: {
+              kind: "source_evidence",
+              workspace_id: WS,
+              root_kind: "source_record",
+              root_id: recordId,
+              source_version: "1",
+              content_digest: digest,
+              evidence_object_id: null,
+              span: {
+                content_start: 0,
+                content_end: 171,
+                content_complete: false,
+                original_complete: false,
+                retained_extent: "body"
+              }
+            },
+            navigation: { location: { start_byte: matchStart, end_byte: matchEnd } },
+            rank: 1,
+            label: "R01"
+          }
+        ]
+      });
+
+      // 1) ASCII 5000-byte source: chunk 0 = [0, 4096), chunk 1 = [4096, 5000).
+      // Probing [4095, 4160) via real SQLite returns 1-byte short read [4095, 4096) -> adapter returns null.
+      // Replay MUST STILL REJECT open_at=4096 because byte 4095 is ASCII, not a UTF-8 continuation byte!
+      const asciiBody = "a".repeat(4095) + "X" + "b".repeat(904);
+      const asciiRec = admitChunked("sqlite-chunk-ascii", asciiBody, 4095, 4800);
+      const asciiIdx = makeCheckIndex(asciiRec.recordId, asciiRec.digest, 4095, 4130) as never;
+      const asciiKey = indexEntryCacheKey((asciiIdx as { entries: never[] }).entries[0]!);
+      // Confirm real SQLite hydrate produces the exact short read at 4095 -> 4096.
+      const shortProbe = rootReader.hydrate(
+        WS,
+        {
+          kind: "source_evidence",
+          workspace_id: WS,
+          root_kind: "source_record",
+          root_id: asciiRec.recordId,
+          source_version: "1",
+          content_digest: asciiRec.digest,
+          evidence_object_id: null
+        },
+        65,
+        4095,
+        65_536,
+        10_000_000
+      );
+      expect(shortProbe.row?.content_start).toBe(4095);
+      expect(shortProbe.row?.content_end).toBe(4096);
+
+      const asciiErr = verifyEnrichmentEntriesAgainstAttempts(
+        asciiIdx,
+        [{ payload_available: true }] as never,
+        { [asciiKey]: { open_at: 4096 } },
+        [
+          {
+            entry_key: asciiKey,
+            root_id: asciiRec.recordId,
+            match: { start_byte: 4095, end_byte: 4130 },
+            base_span: { content_start: 0, content_end: 171 },
+            verified_occurrence: {
+              occurrence_id: "occ-1",
+              start_byte: 4095,
+              end_byte: 4800,
+              recorded_role: "assistant"
+            },
+            read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
+            open_at: 4096,
+            tried_caps: [],
+            rejected_reasons: []
+          }
+        ],
+        readBoundOccurrences,
+        readBoundSourceSlice
+      );
+      expect(asciiErr).toMatch(/skipped valid UTF-8 boundary/u);
+
+      // 2) Multibyte "é" (<c3 a9>) at [4094, 4096): chunk 0 ends cleanly at 4096, byte 4095 IS continuation!
+      // Occurrence starts at valid UTF-8 boundary 4094; match starts mid-scalar at 4095 -> open_at=4096 MUST BE ACCEPTED.
+      const utf8Body = "a".repeat(4094) + "é" + "b".repeat(904);
+      const utf8Rec = admitChunked("sqlite-chunk-utf8", utf8Body, 4094, 4800);
+      const utf8Idx = makeCheckIndex(utf8Rec.recordId, utf8Rec.digest, 4095, 4130) as never;
+      const utf8Key = indexEntryCacheKey((utf8Idx as { entries: never[] }).entries[0]!);
+      const utf8Err = verifyEnrichmentEntriesAgainstAttempts(
+        utf8Idx,
+        [{ payload_available: true }] as never,
+        { [utf8Key]: { open_at: 4096 } },
+        [
+          {
+            entry_key: utf8Key,
+            root_id: utf8Rec.recordId,
+            match: { start_byte: 4095, end_byte: 4130 },
+            base_span: { content_start: 0, content_end: 171 },
+            verified_occurrence: {
+              occurrence_id: "occ-1",
+              start_byte: 4094,
+              end_byte: 4800,
+              recorded_role: "assistant"
+            },
+            read_window: { content_start: 4096, content_end: 4160, bytes_read: 64 },
+            open_at: 4096,
+            tried_caps: [],
+            rejected_reasons: []
+          }
+        ],
+        readBoundOccurrences,
+        readBoundSourceSlice
+      );
+      expect(utf8Err).toBeNull();
+    } finally {
+      database.close();
+    }
+  });
 });

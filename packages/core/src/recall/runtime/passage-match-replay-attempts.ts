@@ -6,6 +6,8 @@ import {
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import type { encodeIndexResults } from "./recall-page-encoding.js";
 import {
+  MATCH_ANCHOR_PREFIX_BYTES,
+  MAX_OCCURRENCE_READ_BYTES,
   PASSAGE_FRAGMENT_CAP_LADDER,
   collectDeliveredIntervalsByRoot,
   findEarliestIntersectingOccurrence,
@@ -118,11 +120,42 @@ function validateReadWindow(
     !isNonNegSafeInt(readWindow.content_end) ||
     !isNonNegSafeInt(readWindow.bytes_read) ||
     readWindow.content_end <= readWindow.content_start ||
+    readWindow.bytes_read > MAX_OCCURRENCE_READ_BYTES ||
     readWindow.content_end - readWindow.content_start !== readWindow.bytes_read
   ) {
     return "passage_enrichment attempt read_window is malformed";
   }
   return null;
+}
+
+/** Positively prove every byte in `[overlapStart, windowStart)` is a continuation byte of one valid UTF-8 scalar. */
+function verifySkippedUtf8ContinuationBytes(
+  readBoundSourceSlice: BoundSourceSliceReader,
+  sourceTarget: BoundSourceTarget,
+  overlapStart: number,
+  windowStart: number
+): boolean {
+  const skipped = windowStart - overlapStart;
+  if (skipped <= 0 || skipped > 3) return false;
+  for (let back = 1; back <= 3; back += 1) {
+    const leadStart = overlapStart - back;
+    const scalarLen = windowStart - leadStart;
+    if (leadStart < 0 || scalarLen < 2 || scalarLen > 4) continue;
+    const scalar = readBoundSourceSlice(sourceTarget, leadStart, windowStart);
+    if (scalar === null) continue;
+    const buf = Buffer.from(scalar, "utf8");
+    if (buf.length !== scalarLen) continue;
+    if ((buf[0]! & 0xc0) === 0x80) continue;
+    let allContinuation = true;
+    for (let i = 1; i < buf.length; i += 1) {
+      if ((buf[i]! & 0xc0) !== 0x80) {
+        allContinuation = false;
+        break;
+      }
+    }
+    if (allContinuation) return true;
+  }
+  return false;
 }
 
 function verifySingleEnrichmentAttempt(
@@ -190,6 +223,17 @@ function verifySingleEnrichmentAttempt(
     }
   }
   const rw = attempt.read_window;
+  if (rw !== undefined) {
+    const minReadStart = unreadOccSpan === undefined ? 0 : Math.max(unreadOccSpan.start, overlapStart - MATCH_ANCHOR_PREFIX_BYTES);
+    if (
+      unreadOccSpan === undefined ||
+      rw.content_start < minReadStart ||
+      rw.content_end > unreadOccSpan.end ||
+      rw.content_start >= overlapEnd
+    ) {
+      return "passage_enrichment attempt read_window outside unread occurrence";
+    }
+  }
   const emitsOutput = attempt.open_at !== undefined || attempt.accepted_fragment !== undefined;
   let windowText: string | null = null;
   let expectedOpenAt: number | undefined;
@@ -206,13 +250,8 @@ function verifySingleEnrichmentAttempt(
       evidence_object_id: entry.target.evidence_object_id
     };
     if (rw.content_start > overlapStart) {
-      if (rw.content_start - overlapStart > 3) {
-        return "passage_enrichment attempt read_window skipped past unread match start";
-      }
-      for (let probe = overlapStart; probe < rw.content_start; probe += 1) {
-        if (readBoundSourceSlice(sourceTarget, probe, rw.content_end) !== null) {
-          return "passage_enrichment attempt read_window skipped valid UTF-8 boundary at match start";
-        }
+      if (!verifySkippedUtf8ContinuationBytes(readBoundSourceSlice, sourceTarget, overlapStart, rw.content_start)) {
+        return "passage_enrichment attempt read_window skipped valid UTF-8 boundary at match start";
       }
     }
     windowText = readBoundSourceSlice(sourceTarget, rw.content_start, rw.content_end);
@@ -270,6 +309,7 @@ function verifySingleEnrichmentAttempt(
       frag.end_byte > unreadOccSpan.end ||
       frag.start_byte < rw.content_start ||
       frag.end_byte > rw.content_end ||
+      frag.start_byte < Math.max(unreadOccSpan.start, expectedOpenAt - MATCH_ANCHOR_PREFIX_BYTES) ||
       frag.start_byte > expectedOpenAt ||
       Math.min(frag.end_byte, overlapEnd) <= Math.max(frag.start_byte, overlapStart)
     ) {
