@@ -45,6 +45,7 @@ import {
   SqliteRelationRecallReader,
   SqliteSourceRootRecallReader,
   closeCachedDatabase,
+  openReadOnlyDatabase,
   type StorageDatabase
 } from "@do-soul/alaya-storage";
 import { createMcpMemoryToolHandler } from "../../mcp-memory/tool/tool-handler.js";
@@ -392,14 +393,29 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           .toBe(JSON.stringify(compactCall.structuredContent));
 
         // 2. Erase r1 -> r0 and r2 stay visible, MUST NOT skip erased intermediate r1 to link r0 <-> r2, and MUST emit "unknown"!
-        new SqliteFieldEraseBarrierRepo(database, fieldContractSha256).apply({
-          barrier_id: "erase-r1",
-          workspace_id: WS,
-          generation_id: null,
-          subject_kind: "source_record",
-          subject_id: r1.target.root_id,
-          erased_at: CLOCK
-        });
+        const continuityReader = openReadOnlyDatabase(database.filename);
+        try {
+          let erased = false;
+          const inFlight = resolveVisibleMemberContinuity(continuityReader, {
+            workspaceId: WS, asOf: CLOCK, authorizedScopes: ["project"],
+            visibleEntries: [r0, r1, r2].map((entry, offset) => ({ label: `R${offset + 1}`, rootId: entry.target.root_id })),
+            onRead: () => {
+              if (erased) return;
+              new SqliteFieldEraseBarrierRepo(database, fieldContractSha256).apply({
+                barrier_id: "erase-r1", workspace_id: WS, generation_id: null,
+                subject_kind: "source_record", subject_id: r1.target.root_id, erased_at: CLOCK
+              });
+              erased = true;
+            }
+          });
+          expect(inFlight).toEqual({
+            R1: { session_alias: "S1", has_prev_turn: "unknown", next_label: "R2", has_next_turn: true },
+            R2: { session_alias: "S1", prev_label: "R1", next_label: "R3", has_prev_turn: true, has_next_turn: true },
+            R3: { session_alias: "S1", prev_label: "R2", has_prev_turn: true, has_next_turn: "unknown" }
+          });
+        } finally {
+          continuityReader.close({ optimize: false });
+        }
         const postEraseCall = await client.callTool({
           name: "soul.recall",
           arguments: { ...baseArgs, response_view: "passage" }
@@ -920,8 +936,10 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       const funded = resolveVisibleMemberContinuity(database, {
         workspaceId: WS, asOf: CLOCK, authorizedScopes: ["project"], visibleEntries: pair, onRead
       });
-      expect(funded.P).toMatchObject({ has_next_turn: true, next_label: "N" });
-      expect(funded.N).toMatchObject({ has_prev_turn: true, prev_label: "P" });
+      expect(funded).toEqual({
+        P: { session_alias: "S1", has_prev_turn: "unknown", next_label: "N", has_next_turn: true },
+        N: { session_alias: "S1", prev_label: "P", has_prev_turn: true, has_next_turn: "unknown" }
+      });
       expect(onRead.mock.calls.filter(([read]) => read.nativeVisits === 105)).toHaveLength(3);
 
       headReads.mockClear();

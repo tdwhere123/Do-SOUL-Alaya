@@ -21,6 +21,8 @@ export interface RecallAssertionObservation {
 }
 
 type BatchReadCost = Readonly<{ readonly nativeVisits: number; readonly nativeBytes: number; readonly rowsRead: number }>;
+type BatchPreflight = Readonly<{ subject: null; row_count: number; field_bytes: number; max_json_bytes: number }>;
+type BatchPairRow = Readonly<{ subject: string; predicate: string; direct: string; bridged: string }>;
 
 export const RELATION_RECALL_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_relation_recall_predicate
@@ -35,12 +37,54 @@ CREATE INDEX IF NOT EXISTS idx_statement_memory_binding_memory_lower
   ON source_statement_memory_bindings(workspace_id, lower(memory_id), artifact_id);
 `;
 
+const TARGET_ANCHOR_ID_SQL = "json_extract(a.anchors_json, '$.target_anchor.object_id')";
+const TARGET_ID_UPPER_SQL = `upper(${TARGET_ANCHOR_ID_SQL})`;
+const TARGET_ID_LOWER_SQL = `lower(${TARGET_ANCHOR_ID_SQL})`;
+const TARGET_INITIAL_UPPER_SQL = `unicode(${TARGET_ID_UPPER_SQL})`;
+
+// Search the existing binary index in two ranges, one per ASCII first-letter case.
+// Keeping the ranges separate avoids scanning unrelated keys between 'A' and 'a'.
+// The lower() equality still decides the match, including for legacy BLOB values.
+// Unary + keeps the workspace equality from driving a workspace-wide scan.
+const UNAVAILABLE_TARGET_MEMORY_SQL = `EXISTS (
+  SELECT 1 FROM memory_entries target_me
+  WHERE +target_me.workspace_id = a.workspace_id
+    AND (
+      target_me.object_id BETWEEN ${TARGET_ID_UPPER_SQL} AND
+        CASE WHEN ${TARGET_INITIAL_UPPER_SQL} BETWEEN 65 AND 90
+          THEN char(${TARGET_INITIAL_UPPER_SQL} + 1) ELSE ${TARGET_ID_LOWER_SQL} END
+      OR (${TARGET_INITIAL_UPPER_SQL} BETWEEN 65 AND 90
+        AND target_me.object_id BETWEEN substr(${TARGET_ID_LOWER_SQL}, 1, 1) AND ${TARGET_ID_LOWER_SQL})
+      OR target_me.object_id >= X''
+    )
+    AND lower(target_me.object_id) = ${TARGET_ID_LOWER_SQL}
+    AND (
+      target_me.lifecycle_state != 'active'
+      OR EXISTS (
+        SELECT 1 FROM privacy_current_quarantine q
+        WHERE q.workspace_id = target_me.workspace_id
+          AND q.object_kind = 'memory_entry'
+          AND q.object_id = target_me.object_id
+      )
+    )
+)`;
+
+const DIRECT_SOURCE_ID_SQL = "json_extract(a.anchors_json, '$.source_anchor.object_id')";
+const AS_OF_RESOLUTION_FIELDS_SQL = `COALESCE(json_extract(resolution_event.payload_json, '$.resolved_at'), r.resolved_at) AS resolved_at,
+       COALESCE(json_extract(resolution_event.payload_json, '$.resolution_kind'), r.resolution_kind) AS resolution_kind`;
+const RESOLUTION_FIELDS_SQL = "r.resolved_at, r.resolution_kind";
+const RESULT_ID_SQL = "json_extract(a.formation_receipt_json, '$.parameters.result_object_id') AS result_id";
+const RELATION_FIELDS_SQL = "a.assertion_id, a.workspace_id, a.relation_kind";
+
+function relationProjection(sourceId: string, targetId: string, asOf?: string): string {
+  return `${RELATION_FIELDS_SQL}, ${sourceId} AS source_id, ${targetId} AS target_id,
+         ${RESULT_ID_SQL}, a.formation_receipt_json, a.validity_json,
+         e.evidence_id, e.source_event_id, e.source_event_type, e.source_occurred_at,
+         ${asOf === undefined ? RESOLUTION_FIELDS_SQL : AS_OF_RESOLUTION_FIELDS_SQL}`;
+}
+
 const READ_SQL = `
-SELECT a.assertion_id, a.workspace_id, a.relation_kind,
-       json_extract(a.anchors_json, '$.source_anchor.object_id') AS source_id,
-       json_extract(a.anchors_json, '$.target_anchor.object_id') AS target_id,
-       json_extract(a.formation_receipt_json, '$.parameters.result_object_id') AS result_id,
-       a.formation_receipt_json, a.validity_json, e.evidence_id, e.source_event_id, e.source_event_type, e.source_occurred_at, r.resolved_at, r.resolution_kind
+SELECT ${relationProjection(DIRECT_SOURCE_ID_SQL, TARGET_ANCHOR_ID_SQL)}
 FROM relation_assertions a
 JOIN relation_assertion_evidence e ON e.assertion_id = a.assertion_id
 LEFT JOIN relation_assertion_resolution_current r ON r.assertion_id = a.assertion_id AND r.workspace_id = a.workspace_id
@@ -53,20 +97,7 @@ WHERE a.workspace_id = ? AND lower(json_extract(a.anchors_json, '$.source_anchor
       AND barrier.subject_kind = 'source_record'
       AND lower(barrier.subject_id) = lower(json_extract(a.anchors_json, '$.target_anchor.object_id'))
   )
-  AND NOT EXISTS (
-    SELECT 1 FROM memory_entries target_me
-    WHERE target_me.workspace_id = a.workspace_id
-      AND lower(target_me.object_id) = lower(json_extract(a.anchors_json, '$.target_anchor.object_id'))
-      AND (
-        target_me.lifecycle_state != 'active'
-        OR EXISTS (
-          SELECT 1 FROM privacy_current_quarantine q
-          WHERE q.workspace_id = target_me.workspace_id
-            AND q.object_kind = 'memory_entry'
-            AND q.object_id = target_me.object_id
-        )
-      )
-  )
+  AND NOT ${UNAVAILABLE_TARGET_MEMORY_SQL}
   AND NOT EXISTS (
     SELECT 1 FROM source_statement_memory_bindings binding
     WHERE binding.workspace_id = a.workspace_id
@@ -77,10 +108,7 @@ WHERE a.workspace_id = ? AND lower(json_extract(a.anchors_json, '$.source_anchor
 ORDER BY a.assertion_id, e.evidence_id
 LIMIT ?`;
 
-const BRIDGED_READ_SQL = `
-SELECT a.assertion_id, a.workspace_id, a.relation_kind,
-       ? AS source_id,
-       COALESCE(
+const BRIDGED_TARGET_ID_SQL = `COALESCE(
          (
            SELECT tgt_ssa.record_id
            FROM source_statement_memory_bindings tgt_ssmb
@@ -113,9 +141,10 @@ SELECT a.assertion_id, a.workspace_id, a.relation_kind,
            LIMIT 1
          ),
          json_extract(a.anchors_json, '$.target_anchor.object_id')
-       ) AS target_id,
-       json_extract(a.formation_receipt_json, '$.parameters.result_object_id') AS result_id,
-       a.formation_receipt_json, a.validity_json, e.evidence_id, e.source_event_id, e.source_event_type, e.source_occurred_at, r.resolved_at, r.resolution_kind
+       )`;
+
+const BRIDGED_READ_SQL = `
+SELECT ${relationProjection("?", BRIDGED_TARGET_ID_SQL)}
 FROM source_statement_artifacts ssa
 CROSS JOIN source_statement_memory_bindings ssmb
   ON ssmb.workspace_id = ssa.workspace_id
@@ -156,20 +185,7 @@ WHERE ssa.workspace_id = ?
       AND barrier.subject_kind = 'source_record'
       AND lower(barrier.subject_id) = lower(json_extract(a.anchors_json, '$.target_anchor.object_id'))
   )
-  AND NOT EXISTS (
-    SELECT 1 FROM memory_entries target_me
-    WHERE target_me.workspace_id = a.workspace_id
-      AND lower(target_me.object_id) = lower(json_extract(a.anchors_json, '$.target_anchor.object_id'))
-      AND (
-        target_me.lifecycle_state != 'active'
-        OR EXISTS (
-          SELECT 1 FROM privacy_current_quarantine q
-          WHERE q.workspace_id = target_me.workspace_id
-            AND q.object_kind = 'memory_entry'
-            AND q.object_id = target_me.object_id
-        )
-      )
-  )
+  AND NOT ${UNAVAILABLE_TARGET_MEMORY_SQL}
   AND NOT EXISTS (
     SELECT 1 FROM source_statement_memory_bindings binding
     WHERE binding.workspace_id = a.workspace_id
@@ -264,7 +280,9 @@ export class SqliteRelationRecallReader {
     const fetched = bridgedFetched.length === 0
       ? directFetched
       : mergeRelationPages(directFetched, bridgedFetched, fetchLimit);
-    const preMergeAccounting = computePreMergeNativeAccounting(directFetched, bridgedFetched);
+    const preMergeAccounting = bridgedFetched.length === 0
+      ? undefined
+      : computePreMergeNativeAccounting(directFetched, bridgedFetched);
     return this.buildReadResult(fetched, fetchLimit, afterAssertionId, preMergeAccounting);
   }
 
@@ -328,22 +346,12 @@ export class SqliteRelationRecallReader {
       limitPerPair,
       ...(asOf === undefined ? {} : { asOf })
     };
-    const read = () => {
-      if (maxBytes !== undefined) this.checkBatchByteLimit(params, asOf, maxBytes, options?.onRead);
-      this.readBatchRows(params, asOf, limitPerPair, bySubject, options?.onRead);
-      return bySubject;
-    };
-    // The size check and row read must see the same SQLite snapshot.
-    return maxBytes === undefined || this.db.connection.inTransaction ? read() : this.db.connection.transaction(read)();
+    this.readBatchRows(params, asOf, limitPerPair, bySubject, maxBytes, options?.onRead);
+    return bySubject;
   }
 
-  private checkBatchByteLimit(params: Record<string, unknown>, asOf: string | undefined, maxBytes: number,
+  private checkBatchByteLimit(preflight: BatchPreflight, maxBytes: number,
     onRead?: (stats: BatchReadCost) => void): void {
-    const preflight = cachedReadStatement(this.db, buildBatchRelationSizeSql(asOf)).get(params) as {
-      readonly row_count: number;
-      readonly field_bytes: number;
-      readonly max_json_bytes: number;
-    };
     const stats = {
       nativeVisits: Math.max(1, preflight.row_count), nativeBytes: preflight.field_bytes, rowsRead: preflight.row_count
     };
@@ -354,29 +362,34 @@ export class SqliteRelationRecallReader {
   }
 
   private readBatchRows(params: Record<string, unknown>, asOf: string | undefined, limitPerPair: number,
-    bySubject: Map<string, Map<string, RelationReadResult>>, onRead?: (stats: BatchReadCost) => void): void {
-    const batchSql = buildBatchRelationSql(asOf);
-    const iter = cachedReadStatement(this.db, batchSql).iterate(params) as IterableIterator<{
-      readonly subject: string;
-      readonly predicate: string;
-      readonly direct: string;
-      readonly bridged: string;
-    }>;
-    for (const row of iter) {
-      const directRows = JSON.parse(row.direct) as readonly Record<string, unknown>[];
-      const bridgedRows = JSON.parse(row.bridged) as readonly Record<string, unknown>[];
+    bySubject: Map<string, Map<string, RelationReadResult>>, maxBytes?: number, onRead?: (stats: BatchReadCost) => void): void {
+    const batchSql = maxBytes === undefined ? buildBatchRelationSql(asOf) : buildGuardedBatchRelationSql(asOf);
+    const bound = maxBytes === undefined ? params : { ...params, maxBytes };
+    const iter = cachedReadStatement(this.db, batchSql).iterate(bound) as IterableIterator<BatchPairRow | BatchPreflight>;
+    for (const pair of iter) {
+      if (pair.subject === null) {
+        // Only the guarded statement emits a preflight row.
+        this.checkBatchByteLimit(pair, maxBytes!, onRead);
+        continue;
+      }
+      const directRows = JSON.parse(pair.direct) as readonly Record<string, unknown>[];
+      const bridgedRows = JSON.parse(pair.bridged) as readonly Record<string, unknown>[];
       const rowsRead = directRows.length + bridgedRows.length;
-      onRead?.({ nativeVisits: Math.max(1, rowsRead), nativeBytes: Buffer.byteLength(row.direct) + Buffer.byteLength(row.bridged), rowsRead });
+      const directBytes = Buffer.byteLength(pair.direct);
+      const bridgedBytes = Buffer.byteLength(pair.bridged);
+      onRead?.({ nativeVisits: Math.max(1, rowsRead), nativeBytes: directBytes + bridgedBytes, rowsRead });
       const fetched = bridgedRows.length === 0
         ? directRows
         : mergeRelationPages(directRows, bridgedRows, limitPerPair);
-      const preMergeAccounting = computePreMergeNativeAccounting(directRows, bridgedRows, row.direct, row.bridged);
-      let byPredicate = bySubject.get(row.subject);
+      const preMergeAccounting = bridgedRows.length === 0
+        ? { nativeVisits: directRows.length, nativeBytes: directBytes }
+        : computePreMergeNativeAccounting(directRows, bridgedRows, directBytes, bridgedBytes);
+      let byPredicate = bySubject.get(pair.subject);
       if (byPredicate === undefined) {
         byPredicate = new Map<string, RelationReadResult>();
-        bySubject.set(row.subject, byPredicate);
+        bySubject.set(pair.subject, byPredicate);
       }
-      byPredicate.set(row.predicate, this.buildReadResult(fetched, limitPerPair, null, preMergeAccounting));
+      byPredicate.set(pair.predicate, this.buildReadResult(fetched, limitPerPair, null, preMergeAccounting));
     }
   }
 
@@ -513,31 +526,40 @@ function buildBatchRelationBranches(asOf: string | undefined): Readonly<{
   return { directBranch, hasBoundBranch, bridgedBranch };
 }
 
-function buildBatchRelationSizeSql(asOf: string | undefined): string {
+const BATCH_ROW_FIELDS_SQL = BATCH_ROW_COLUMNS.map(col => `'${col}', s.${col}`).join(", ");
+const BATCH_INPUTS_SQL = `v(raw_subject, subject) AS (
+  SELECT json_extract(value, '$.raw'), json_extract(value, '$.lower') FROM json_each(@subjects)
+), k(kind) AS (
+  SELECT value FROM json_each(@predicates)
+)`;
+
+function buildGuardedBatchRelationSql(asOf: string | undefined): string {
   const { directBranch, hasBoundBranch, bridgedBranch } = buildBatchRelationBranches(asOf);
   const fieldBytes = BATCH_ROW_COLUMNS.filter(col => col !== "result_id" && col !== "formation_receipt_json")
     .map(col => `COALESCE(octet_length(CAST(s.${col} AS TEXT)), 0)`).join(" + ");
+  const eventRowId = asOf === undefined ? "NULL" : "resolution_event.rowid";
   const summarize = (branch: string) => {
-    // Only the receipt length is needed here. Its extracted result_id cannot
+    // Measure the receipt without parsing it. Its extracted result_id cannot
     // exceed the receipt's byte length, even when JSON escapes are decoded.
-    const sizes = branch.replace("json_extract(a.formation_receipt_json, '$.parameters.result_object_id') AS result_id,", "")
+    const sizes = branch.replace(`${RESULT_ID_SQL},`, `a.rowid AS assertion_rowid, e.rowid AS evidence_rowid,
+      r.rowid AS resolution_rowid, ${eventRowId} AS resolution_event_rowid,`)
       .replace("a.formation_receipt_json, a.validity_json", "COALESCE(octet_length(a.formation_receipt_json), 0) AS receipt_bytes, a.validity_json");
     return `SELECT json_array(COUNT(*), COALESCE(SUM(${fieldBytes} + s.receipt_bytes), 0),
-      COALESCE(SUM(s.receipt_bytes), 0)) FROM (${sizes}) AS s`;
+      COALESCE(SUM(s.receipt_bytes), 0),
+      json_group_array(json_array(s.assertion_rowid, s.evidence_rowid, s.resolution_rowid, s.resolution_event_rowid)))
+      FROM (${sizes}) AS s`;
   };
   // Quotes, colons, comma, null values, object and array delimiters. Every
   // input byte can require at most six JSON bytes (a control-byte escape).
   const rowOverhead = 3 + BATCH_ROW_COLUMNS.reduce((sum, col) => sum + col.length + 8, 0);
+  // Stage only the bounded branch locators and size counters. The first row
+  // reports the guard decision, and payloads are formed only after it passes.
   return `
-WITH v(raw_subject, subject) AS (
-  SELECT json_extract(value, '$.raw'), json_extract(value, '$.lower') FROM json_each(@subjects)
-), k(kind) AS (
-  SELECT value FROM json_each(@predicates)
-), pair_sizes AS MATERIALIZED (
-  SELECT
+WITH ${BATCH_INPUTS_SQL}, pair_sizes AS MATERIALIZED (
+  SELECT v.raw_subject AS subject, k.kind AS predicate,
     (${summarize(directBranch)}) AS direct,
     CASE WHEN EXISTS(${hasBoundBranch})
-      THEN (${summarize(bridgedBranch)}) ELSE '[0,0,0]' END AS bridged
+      THEN (${summarize(bridgedBranch)}) ELSE '[0,0,0,[]]' END AS bridged
   FROM v CROSS JOIN k
 ), totals AS (
   SELECT COALESCE(SUM(json_extract(direct, '$[0]') + json_extract(bridged, '$[0]')), 0) AS row_count,
@@ -545,24 +567,43 @@ WITH v(raw_subject, subject) AS (
     COALESCE(SUM(json_extract(direct, '$[2]') + json_extract(bridged, '$[2]')), 0) AS receipt_bytes,
     COUNT(*) AS pairs
   FROM pair_sizes
+), budget AS MATERIALIZED (
+  SELECT row_count, field_bytes,
+    4 * pairs + ${rowOverhead} * row_count + 6 * (field_bytes + receipt_bytes) AS max_json_bytes FROM totals
 )
-SELECT row_count, field_bytes, 4 * pairs + ${rowOverhead} * row_count + 6 * (field_bytes + receipt_bytes) AS max_json_bytes FROM totals`;
+SELECT NULL AS subject, NULL AS predicate, NULL AS direct, NULL AS bridged, row_count, field_bytes, max_json_bytes FROM budget
+UNION ALL
+SELECT pair_sizes.subject, pair_sizes.predicate,
+       ${renderPickedRelations("direct", asOf)},
+       ${renderPickedRelations("bridged", asOf)}, NULL, NULL, NULL
+FROM budget CROSS JOIN pair_sizes WHERE budget.max_json_bytes <= @maxBytes`;
+}
+
+function renderPickedRelations(branch: "direct" | "bridged", asOf?: string): string {
+  const fields = branch === "direct"
+    ? relationProjection(DIRECT_SOURCE_ID_SQL, TARGET_ANCHOR_ID_SQL, asOf)
+    : relationProjection("pair_sizes.subject", BRIDGED_TARGET_ID_SQL, asOf);
+  const event = asOf === undefined ? "" : "LEFT JOIN event_log resolution_event ON resolution_event.rowid = json_extract(picked.value, '$[3]')";
+  return `(SELECT json_group_array(json_object(${BATCH_ROW_FIELDS_SQL})) FROM (
+    SELECT ${fields}
+    FROM json_each(pair_sizes.${branch}, '$[3]') picked
+    CROSS JOIN relation_assertions a ON a.rowid = json_extract(picked.value, '$[0]')
+    CROSS JOIN relation_assertion_evidence e ON e.rowid = json_extract(picked.value, '$[1]')
+    LEFT JOIN relation_assertion_resolution_current r ON r.rowid = json_extract(picked.value, '$[2]')
+    ${event}
+    ORDER BY picked.key LIMIT @limitPerPair
+  ) AS s)`;
 }
 
 function buildBatchRelationSql(asOf: string | undefined): string {
-  const rowFields = BATCH_ROW_COLUMNS.map((col) => `'${col}', s.${col}`).join(", ");
   const { directBranch, hasBoundBranch, bridgedBranch } = buildBatchRelationBranches(asOf);
   return `
-WITH v(raw_subject, subject) AS (
-  SELECT json_extract(value, '$.raw'), json_extract(value, '$.lower') FROM json_each(@subjects)
-), k(kind) AS (
-  SELECT value FROM json_each(@predicates)
-)
+WITH ${BATCH_INPUTS_SQL}
 SELECT v.raw_subject AS subject,
        k.kind AS predicate,
-       (SELECT json_group_array(json_object(${rowFields})) FROM (${directBranch}) AS s) AS direct,
+       (SELECT json_group_array(json_object(${BATCH_ROW_FIELDS_SQL})) FROM (${directBranch}) AS s) AS direct,
        CASE WHEN EXISTS(${hasBoundBranch})
-         THEN (SELECT json_group_array(json_object(${rowFields})) FROM (${bridgedBranch}) AS s)
+         THEN (SELECT json_group_array(json_object(${BATCH_ROW_FIELDS_SQL})) FROM (${bridgedBranch}) AS s)
          ELSE '[]'
        END AS bridged
 FROM v CROSS JOIN k`;
@@ -580,27 +621,23 @@ LEFT JOIN event_log resolution_event ON resolution_event.event_id = (
 )
 LEFT JOIN relation_assertion_resolution_current r ON r.assertion_id = a.assertion_id
   AND r.workspace_id = a.workspace_id AND alaya_utc_compare(r.resolved_at, @asOf) <= 0`)
-    .replace("r.resolved_at, r.resolution_kind", "COALESCE(json_extract(resolution_event.payload_json, '$.resolved_at'), r.resolved_at) AS resolved_at, COALESCE(json_extract(resolution_event.payload_json, '$.resolution_kind'), r.resolution_kind) AS resolution_kind")
+    .replace(RESOLUTION_FIELDS_SQL, AS_OF_RESOLUTION_FIELDS_SQL)
     .replace("AND a.relation_kind = ?", "AND a.relation_kind = ? AND alaya_utc_compare(a.admitted_at, @asOf) <= 0");
 }
 
 function computePreMergeNativeAccounting(
   directRows: readonly Record<string, unknown>[],
   bridgedRows: readonly Record<string, unknown>[],
-  rawDirectJson?: string,
-  rawBridgedJson?: string
+  rawDirectBytes = 0,
+  rawBridgedBytes = 0
 ): Readonly<{ readonly nativeVisits: number; readonly nativeBytes: number }> {
   const nativeVisits = directRows.length + bridgedRows.length;
   const directBytes = directRows.length === 0
     ? 0
-    : rawDirectJson !== undefined
-      ? Math.max(Buffer.byteLength(rawDirectJson, "utf8"), Buffer.byteLength(JSON.stringify(directRows), "utf8"))
-      : Buffer.byteLength(JSON.stringify(directRows), "utf8");
+    : Math.max(rawDirectBytes, Buffer.byteLength(JSON.stringify(directRows), "utf8"));
   const bridgedBytes = bridgedRows.length === 0
     ? 0
-    : rawBridgedJson !== undefined
-      ? Math.max(Buffer.byteLength(rawBridgedJson, "utf8"), Buffer.byteLength(JSON.stringify(bridgedRows), "utf8"))
-      : Buffer.byteLength(JSON.stringify(bridgedRows), "utf8");
+    : Math.max(rawBridgedBytes, Buffer.byteLength(JSON.stringify(bridgedRows), "utf8"));
   return {
     nativeVisits,
     nativeBytes: nativeVisits === 0 ? Buffer.byteLength("[]", "utf8") : directBytes + bridgedBytes

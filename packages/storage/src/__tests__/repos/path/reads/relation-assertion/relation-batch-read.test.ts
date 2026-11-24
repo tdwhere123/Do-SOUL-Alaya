@@ -185,6 +185,70 @@ describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
     expect(reads[0]!.nativeBytes).toBeLessThan(24_000);
   });
 
+  it("reports exact preflight and pair costs on either side of the byte guard", () => {
+    const db = openDatabase();
+    const predicate = "next_round_in_session";
+    const receipt = { parameters: { result_object_id: "é\t", note: "☃" } };
+    insertDirectAssertion(db, {
+      assertionId: "a", sourceId: "rec", targetId: "target", kind: predicate, receipt
+    });
+    const reader = new SqliteRelationRecallReader(db);
+    const expected = reader.read(WS, "rec", predicate, 8, 8, null, T1);
+    const raw = expected.rawRows[0]!;
+    const fieldBytes = Object.entries(raw).reduce(
+      (sum, [key, value]) => key === "result_id" || value === null ? sum : sum + Buffer.byteLength(String(value)), 0
+    );
+    const rowOverhead = 3 + Object.keys(raw).reduce((sum, column) => sum + column.length + 8, 0);
+    const maxJsonBytes = 8 + rowOverhead + 6 * (fieldBytes + Buffer.byteLength(JSON.stringify(receipt)));
+    const reads: { nativeVisits: number; nativeBytes: number; rowsRead: number }[] = [];
+    const batch = (maxBytes: number) => reader.readBatchBySubjects(WS, ["rec", "missing"], [predicate], 8, T1, {
+      maxBytes, onRead: stats => reads.push(stats)
+    });
+    expect(() => batch(maxJsonBytes - 1)).toThrow(expect.objectContaining({
+      code: "RESOURCE_LIMIT"
+    }));
+    const preflight = { nativeVisits: 1, nativeBytes: fieldBytes, rowsRead: 1 };
+    expect(reads.splice(0)).toEqual([preflight]);
+    expect(batch(maxJsonBytes).get("rec")?.get(predicate)).toEqual(expected);
+    expect(reads).toEqual([
+      preflight,
+      { nativeVisits: 1, nativeBytes: expected.bytesRead + 2, rowsRead: 1 },
+      { nativeVisits: 1, nativeBytes: 4, rowsRead: 0 }
+    ]);
+  });
+
+  it("keeps case-folded target restrictions and workspace isolation on query-only databases", () => {
+    const db = openDatabase();
+    const otherWorkspace = "workspace-other";
+    new SqliteWorkspaceRepo(db).create({
+      workspace_id: otherWorkspace, name: "other workspace", root_path: "/tmp/ws-other",
+      workspace_kind: WorkspaceKind.LOCAL_REPO, default_engine_binding: null, workspace_state: WorkspaceState.ACTIVE
+    });
+    const predicate = "next_round_in_session";
+    const insertMemory = db.connection.prepare(`
+      INSERT INTO memory_entries (object_id, lifecycle_state, created_at, updated_at, created_by, dimension,
+        source_kind, formation_kind, scope_class, content, evidence_refs, run_id, workspace_id)
+      VALUES (?, ?, ?, ?, 'test', 'observation', 'compiler', 'extracted', 'project', 'target', '[]', 'run-test', ?)
+    `);
+    insertMemory.run("UPper", "dormant", T1, T1, WS);
+    insertMemory.run("loWer", "active", T1, T1, WS);
+    insertMemory.run("ÉTaRgeT", "dormant", T1, T1, WS);
+    insertMemory.run(Buffer.from("BLoB"), "dormant", T1, T1, WS);
+    insertMemory.run("ElsewHere", "dormant", T1, T1, otherWorkspace);
+    db.connection.prepare(`
+      INSERT INTO privacy_dependency_quarantine (workspace_id, object_kind, object_id) VALUES (?, 'memory_entry', 'loWer')
+    `).run(WS);
+    for (const targetId of ["upper", "LOWER", "Étarget", "éTARGET", "blob", "elsewhere"]) {
+      insertDirectAssertion(db, { assertionId: `a-${targetId}`, sourceId: "rec", targetId, kind: predicate });
+    }
+    db.connection.pragma("query_only = ON");
+
+    const reader = new SqliteRelationRecallReader(db);
+    const actual = reader.readBatchBySubjects(WS, ["rec"], [predicate], 8, T1, { maxBytes: 32_768 }).get("rec")?.get(predicate);
+    expect(actual?.observations.map(row => row.targetObjectId)).toEqual(["elsewhere", "éTARGET"]);
+    expect(reader.read(WS, "rec", predicate, 8, 8, null, T1)).toEqual(actual);
+  });
+
   it("enforces subject, predicate, and limitPerPair bounds and handles empty/zero inputs", () => {
     const db = openDatabase();
     const reader = new SqliteRelationRecallReader(db);
@@ -270,8 +334,10 @@ describe("SqliteRelationRecallReader.readBatchBySubjects", () => {
     const reader = new SqliteRelationRecallReader(db);
     reader.prepareIndex();
 
-    const batched = reader.readBatchBySubjects(WS, ["rec-mix"], ["next_round_in_session"], 4).get("rec-mix")!.get("next_round_in_session")!;
-    const single = reader.read(WS, "rec-mix", "next_round_in_session", 4, 4, null);
+    const batched = reader.readBatchBySubjects(WS, ["rec-mix"], ["next_round_in_session"], 4, T1, {
+      maxBytes: 32_768
+    }).get("rec-mix")!.get("next_round_in_session")!;
+    const single = reader.read(WS, "rec-mix", "next_round_in_session", 4, 4, null, T1);
     expect(batched).toEqual(single);
     expect(batched.rowsRead).toBe(4);
     expect(batched.truncated).toBe(true);

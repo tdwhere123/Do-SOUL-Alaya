@@ -55,24 +55,33 @@ type ContinuityProbeEnv = Readonly<{
   readonly probedOffPageTargets: Set<string>;
 }>;
 
+type ContinuityInput = Readonly<{
+  readonly workspaceId: string;
+  readonly asOf: string;
+  readonly authorizedScopes?: readonly string[] | null;
+  readonly visibleEntries: readonly VisibleContinuityEntry[];
+  readonly onRead?: ContinuityReadReporter;
+}>;
+
 /** Resolve verified immediate session continuity and delivery-local aliases on one read snapshot. */
-export function resolveVisibleMemberContinuity(
-  database: StorageDatabase,
-  input: Readonly<{
-    readonly workspaceId: string;
-    readonly asOf: string;
-    readonly authorizedScopes?: readonly string[] | null;
-    readonly visibleEntries: readonly VisibleContinuityEntry[];
-    readonly onRead?: ContinuityReadReporter;
-  }>
-): Readonly<Record<string, PassageContinuity>> {
+export function resolveVisibleMemberContinuity(database: StorageDatabase, input: ContinuityInput): Readonly<Record<string, PassageContinuity>> {
+  const authorizedScopes = input.authorizedScopes;
   if (
-    input.authorizedScopes === undefined ||
-    input.authorizedScopes?.length === 0 ||
+    authorizedScopes === undefined ||
+    authorizedScopes?.length === 0 ||
     input.visibleEntries.length === 0
   ) {
     return {};
   }
+  const resolve = () => resolveContinuityInSnapshot(database, input, authorizedScopes);
+  return database.connection.inTransaction ? resolve() : database.connection.transaction(resolve)();
+}
+
+function resolveContinuityInSnapshot(
+  database: StorageDatabase,
+  input: ContinuityInput,
+  authorizedScopes: readonly string[] | null
+): Readonly<Record<string, PassageContinuity>> {
   const visibleRoots: string[] = [];
   const labelByRoot = new Map<string, string>();
   for (const entry of input.visibleEntries) {
@@ -125,7 +134,7 @@ export function resolveVisibleMemberContinuity(
   const env: ContinuityProbeEnv = {
     workspaceId: input.workspaceId,
     asOf: input.asOf,
-    authorizedScopes: input.authorizedScopes,
+    authorizedScopes,
     records,
     relations,
     sourceRoots,
