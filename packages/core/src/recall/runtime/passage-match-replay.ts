@@ -20,10 +20,12 @@ import { encodeIndexResults, encodeRecallPageResponse } from "./recall-page-enco
 import { deliveryBudgetOf, type RecallPageFit } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
+import { readableSourceWindow, type PassageWorkReporter } from "./passage-match-intervals.js";
+import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import {
   verifyEnrichmentEntriesAgainstAttempts,
   type BoundOccurrenceReader,
-  type BoundSourceSliceReader
+  type BoundSourceWindowReader
 } from "./passage-match-replay-attempts.js";
 
 type ProjectPassageRecallOptions = NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>;
@@ -66,6 +68,7 @@ export type PassagePageEnrichmentAttempt = Readonly<{
     readonly content_start: number;
     readonly content_end: number;
     readonly bytes_read: number;
+    readonly rejected_inline_read?: true;
   }>;
   readonly open_at?: number;
   readonly tried_caps: readonly number[];
@@ -119,11 +122,26 @@ export type BudgetTracker = {
   basePassageJsonBytes: number;
   basePassageTextBytes: number;
   remainingWork: number;
+  readonly onWork?: PassageWorkReporter;
+  readonly baseWireBytes: number;
   retainedEnrichmentBytes: number;
   readonly maxEncodedBytes: number;
   availableSourceMemory: number;
   readonly availableRetentionBytes: number;
 };
+
+/** Reserve codec entry, row visits and byte scans before projecting or rendering. */
+export function chargePassageFraming(
+  budget: Pick<BudgetTracker, "remainingWork" | "onWork">,
+  rows: number,
+  inputBytes: number
+): boolean {
+  const work = RecallEnvelopeFraming.minimumWork + rows + RecallEnvelopeFraming.workForBytes(inputBytes);
+  if (work > budget.remainingWork) return false;
+  budget.remainingWork -= work;
+  budget.onWork?.({ budget_work: work });
+  return true;
+}
 
 export type CandidateMeasure =
   | Readonly<{
@@ -141,8 +159,11 @@ export function encodePassageBase(
   fitted: RecallPageFit,
   request: ConditionalFieldRecallRequest,
   requestDigest: string,
-  firstRecordedMessageOnly: boolean
+  firstRecordedMessageOnly: boolean,
+  work: Pick<BudgetTracker, "remainingWork" | "onWork">
 ) {
+  // The fitted wire supplies the byte quote for the base encoding, JSON and text passes.
+  if (!chargePassageFraming(work, fitted.index.entries.length, 3 * fitted.bytes)) return undefined;
   const budget = deliveryBudgetOf(request);
   const baseResults = encodeIndexResults(
     fitted.index,
@@ -180,6 +201,11 @@ export function measureCandidateEnrichment(params: Readonly<{
   readonly tracker: BudgetTracker;
 }>): CandidateMeasure {
   const { baseWire, candidateMap, fragBytes, tracker } = params;
+  // Include both measured representations and the maximum escaping cost of new fragment bytes.
+  const scanBytes = tracker.baseWireBytes + tracker.basePassageJsonBytes + tracker.basePassageTextBytes + 12 * fragBytes;
+  if (!chargePassageFraming(tracker, baseWire.results.length, scanBytes)) {
+    return { fits: false, reason: "framing_work_exhausted" };
+  }
   const retentionBytes = recallRetentionBytes(candidateMap);
   if (retentionBytes > tracker.availableRetentionBytes) {
     return { fits: false, reason: "retention_budget_exceeded" };
@@ -219,20 +245,25 @@ export function refitPassageEnrichment(params: Readonly<{
   readonly request: ConditionalFieldRecallRequest;
   readonly requestDigest: string;
   readonly remainingMemoryBytes: number;
+  readonly remainingWork: number;
+  readonly onWork?: PassageWorkReporter;
   readonly firstRecordedMessageOnly?: boolean;
 }>): Readonly<Record<string, PassageItemEnrichment>> | undefined {
   const { enrichment, fitted, request, requestDigest, remainingMemoryBytes } = params;
   if (request.response_view !== "passage" || enrichment === undefined) return undefined;
   const keys = Object.keys(enrichment);
   if (keys.length === 0) return undefined;
+  const work = { remainingWork: params.remainingWork, onWork: params.onWork };
   try {
-    const base = encodePassageBase(fitted, request, requestDigest, params.firstRecordedMessageOnly === true);
+    const base = encodePassageBase(fitted, request, requestDigest, params.firstRecordedMessageOnly === true, work);
+    if (base === undefined) return undefined;
     const tracker: BudgetTracker = {
       remainingRowBytes: Math.max(0, base.budget.max_total_tokens - base.baseUsedRowBytes),
       remainingEnvelopeBytes: Math.max(0, base.budget.max_encoded_bytes - fitted.bytes),
       basePassageJsonBytes: base.basePassageJsonBytes,
       basePassageTextBytes: base.basePassageTextBytes,
-      remainingWork: 0,
+      ...work,
+      baseWireBytes: fitted.bytes,
       retainedEnrichmentBytes: 0,
       maxEncodedBytes: base.budget.max_encoded_bytes,
       availableSourceMemory: Math.max(0, remainingMemoryBytes),
@@ -413,7 +444,7 @@ export type ExpectedPassageReplayFit = Pick<
 > & Readonly<{
   readonly first_recorded_message_only?: boolean;
   readonly readBoundOccurrences?: BoundOccurrenceReader;
-  readonly readBoundSourceSlice?: BoundSourceSliceReader;
+  readonly readBoundSourceWindow?: BoundSourceWindowReader;
 }>;
 
 function stripSemanticDependencies(
@@ -531,16 +562,14 @@ function buildBoundOccurrenceReader(
   };
 }
 
-function buildBoundSourceSliceReader(
+function buildBoundSourceWindowReader(
   request: Partial<Pick<ConditionalFieldRecallRequest, "readers">>,
   expectedFit?: ExpectedPassageReplayFit
-): BoundSourceSliceReader | undefined {
-  if (expectedFit?.readBoundSourceSlice !== undefined) return expectedFit.readBoundSourceSlice;
+): BoundSourceWindowReader | undefined {
+  if (expectedFit?.readBoundSourceWindow !== undefined) return expectedFit.readBoundSourceWindow;
   const reader = request.readers?.sourceRoot;
   if (reader === undefined) return undefined;
-  return (target, startByte, endByte) => {
-    const byteLimit = endByte - startByte;
-    if (!Number.isSafeInteger(startByte) || !Number.isSafeInteger(endByte) || byteLimit <= 0) return null;
+  return (target, startByte, byteLimit) => {
     const page = reader({
       purpose: "payload",
       workspaceId: target.workspace_id,
@@ -551,22 +580,11 @@ function buildBoundSourceSliceReader(
       evidenceObjectId: target.evidence_object_id,
       offset: startByte,
       byteLimit,
-      nativeByteLimit: Math.max(65_536, byteLimit * 4),
+      nativeByteLimit: 16 * 1024 * 1024,
       workLimit: 10_000_000
     });
-    if (
-      page.unavailable ||
-      page.row == null ||
-      page.row.content_start !== startByte ||
-      page.row.content_end !== endByte ||
-      typeof page.row.content !== "string"
-    ) {
-      return null;
-    }
-    return {
-      content: page.row.content,
-      content_complete: page.row.content_complete === true
-    };
+    return (!page.unavailable ? readableSourceWindow(page.row, startByte, byteLimit) : undefined) ??
+      (page.resourceLimited ? null : undefined);
   };
 }
 
@@ -642,14 +660,14 @@ export function verifyPassageEnrichmentReplay(
       }
     }
     const boundReader = buildBoundOccurrenceReader(request, expectedFit);
-    const boundSliceReader = buildBoundSourceSliceReader(request, expectedFit);
+    const boundWindowReader = buildBoundSourceWindowReader(request, expectedFit);
     const entryError = verifyEnrichmentEntriesAgainstAttempts(
       settled_base.index,
       baseResults,
       by_entry_key,
       attempts,
       boundReader,
-      boundSliceReader
+      boundWindowReader
     );
     if (entryError !== null) return { valid: false, reason: entryError };
     return { valid: true, passage: enrichedPassage };

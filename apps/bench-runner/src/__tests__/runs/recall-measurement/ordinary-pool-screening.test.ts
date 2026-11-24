@@ -145,18 +145,57 @@ it("captures and re-encodes the actual MCP/SQLite order, and refuses scoring on 
 
   const passageObservations: OrdinaryEntryObservation[] = [];
   const prepare = simulateIndexedQueryPreparation();
-  const passage = await executeOrdinaryRecallEntry({ ...input, root: join(fixture.root, "single-passage"),
-    max_results: 16, response_view: "passage" }, (_key, value) => passageObservations.push(value))
-    .then(execution => execution.rows[0]!).finally(() => prepare.mockRestore());
+  const passageInput = { ...input, max_results: 16, response_view: "passage" as const };
+  const [passage, plainPassage] = await (async () => {
+    const captured = await executeOrdinaryRecallEntry({ ...passageInput, root: join(fixture.root, "single-passage") },
+      (_key, value) => passageObservations.push(value));
+    const baseline = await executeOrdinaryRecallEntry({ ...passageInput, root: join(fixture.root, "plain-passage") });
+    return [captured.rows[0]!, baseline.rows[0]!] as const;
+  })().finally(() => prepare.mockRestore());
   expect(passage.pages, JSON.stringify(passage.pages.map(page => page.occupied_slots))).toHaveLength(1);
   expect(passage.stop_cause).toBe("observed_ten_slot_prefix");
   expect(passage.status).toBe("complete");
-  const passageRow = { ...row, stop_cause: passage.stop_cause, initial_request: passage.pages[0]?.request };
+  expect(plainPassage.status, plainPassage.reason).toBe("complete");
+  const { passageParity } = await import(pathToFileURL(fileURLToPath(
+    new URL("../../../../scripts/recall-passage-parity.mjs", import.meta.url))).href);
+  const publicRow = (query: typeof passage) => ({
+    ...row, response_view: "passage", status: query.status, stop_cause: query.stop_cause, intervals: null,
+    initial_request: query.pages[0]?.request,
+    ...passageParity(query.pages.map(page => ({ passage: page.passage_output, text: page.envelope?.content[0]?.text })))
+  });
+  const passageRow = publicRow(passage);
+  const passageBaseline = { ...publicRow(plainPassage), passage_outputs: plainPassage.pages.map(page => page.passage_output) };
+  expect(passageRow.passage_page_hashes).not.toEqual(passageBaseline.passage_page_hashes);
   const passagePool = await pool.captureRecallPool({ row: passageRow, query: passage, observation: passageObservations[0] });
   expect(passagePool.issues).toEqual([]);
   const passageReplay = delivery.simulateRecallDelivery({ ...passageRow, pool_capture: passagePool }, delivery.observedAccessOrder(passagePool));
   expect(passageReplay.pages).toBe(1);
   expect(passageReplay.passage_enrichment?.settled_surface?.delivery_id).toBe(passage.pages[0]?.passage_output?.delivery_id);
+  expect(passageReplay.intervals.length).toBeGreaterThan(0);
+  const passageCapturePath = join(fixture.root, "capture-passage.jsonl"), passageBaselinePath = join(fixture.root, "baseline-passage.jsonl");
+  const verifyPassage = (name: string) => simulator.runRecallSimulation({ capture: passageCapturePath,
+    baseline: passageBaselinePath, out: join(fixture.root, name), mode: "verify", expectedCount: 1 });
+  writeFileSync(passageCapturePath, JSON.stringify({ ...passageRow, pool_capture: passagePool }) + "\n");
+  writeFileSync(passageBaselinePath, JSON.stringify(passageBaseline) + "\n");
+  const verifiedPassage = await verifyPassage("verify-passage").catch((error: unknown) => {
+    const report = readFileSync(join(fixture.root, "verify-passage", "parity.json"), "utf8");
+    expect(JSON.parse(report).rows).toEqual([{ question_id: "project", status: "matched" }]);
+    throw error;
+  });
+  expect(verifiedPassage.parity).toEqual([{ question_id: "project", status: "matched" }]);
+  const plainOutput = passageBaseline.passage_outputs[0]!;
+  const changedOutput = { ...plainOutput, total_count: plainOutput.total_count + 1 };
+  for (const [name, change, reason] of [
+    ["hash", { passage_page_hashes: [] }, "passage hashes"],
+    ["intervals", { passage_intervals: [] }, "S1 intervals"],
+    ["stop", { stop_cause: "occupancy_tail_exhausted" }, "stop cause"],
+    ["output", { ...passageParity([{ passage: changedOutput }]), passage_outputs: [changedOutput] }, "replay differs from S1 passage hashes"]
+  ] as const) {
+    const output = `verify-passage-${name}`;
+    writeFileSync(passageBaselinePath, JSON.stringify({ ...passageBaseline, ...change }) + "\n");
+    await expect(verifyPassage(output)).rejects.toThrow("native parity failed");
+    expect(JSON.parse(readFileSync(join(fixture.root, output, "parity.json"), "utf8")).rows[0].reason).toContain(reason);
+  }
 
   const group = new Map(order.slice(0, 5).map((id: string) => [id, { container: "shared" }]));
   const reordered = policy.anchored([order[2], order[1], ...order.slice(3)], { intervals: plain.source_intervals }, order, group);
@@ -492,10 +531,13 @@ it("replays multiple native membership windows and keeps the final page past ten
     { occurrence_id: "occ-late-2", start_byte: occ2Start, end_byte: bodyBytes, role: "assistant" }
   ] as const;
   const readBoundOccurrences = () => boundOccurrences;
-  const readBoundSourceSlice = (_target: unknown, startByte: number, endByte: number) => ({
-    content: Buffer.from(fullSourceBody, "utf8").subarray(startByte, endByte).toString("utf8"),
-    content_complete: endByte === bodyBytes
-  });
+  const readBoundSourceWindow = (_target: unknown, startByte: number, byteLimit: number) => {
+    const endByte = Math.min(startByte + byteLimit, bodyBytes);
+    return {
+      content: Buffer.from(fullSourceBody, "utf8").subarray(startByte, endByte).toString("utf8"),
+      content_start: startByte, content_end: endByte, content_complete: endByte === bodyBytes
+    };
+  };
   const baseSpan = { ...origSpan, content_start: 0, content_end: baseEnd, content_complete: false };
   sourceEntry.target.span = baseSpan;
   withEnrichmentCapture.page_metadata[0]!.entries[sourceIdx]!.entry.target.span = baseSpan;
@@ -650,7 +692,7 @@ it("replays multiple native membership windows and keeps the final page past ten
       result_count: firstAttempt.outcome.result_count,
       first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
       readBoundOccurrences,
-      readBoundSourceSlice
+      readBoundSourceWindow
     }).valid
   ).toBe(true);
   const replayWithEnrichment = delivery.simulateRecallDelivery({ ...enrichedRow, pool_capture: withEnrichmentCapture }, order);
@@ -734,7 +776,7 @@ it("replays multiple native membership windows and keeps the final page past ten
     result_count: firstAttempt.outcome.result_count,
     first_recorded_message_only: firstAttempt.first_recorded_message_only === true,
     readBoundOccurrences,
-    readBoundSourceSlice
+    readBoundSourceWindow
   };
   expect(verifyPassageEnrichmentReplay(fragCapture, fragRequest, firstAttempt.request_digest, fragExpectedFit).valid).toBe(true);
   // Equal-length substituted text — EVEN WITH recomputed text_sha256 & passage hashes — MUST fail against bound source!

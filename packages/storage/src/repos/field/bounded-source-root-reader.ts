@@ -184,27 +184,41 @@ export class SqliteSourceRootRecallReader {
     target: SourceEvidenceTarget,
     byteLimit = DEFAULT_BYTE_LIMIT,
     offset = 0,
-    onRead?: (read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>) => void
+    onRead?: (read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>) => void,
+    allowance?: SourceRecordReadAllowance
   ):
     | { readonly status: "ok"; readonly row: SourceRootRow }
     | { readonly status: "not_found" }
     | { readonly status: "conflict"; readonly reason: string }
     | { readonly status: "unavailable"; readonly reason: string } {
     if (target.workspace_id !== workspaceId) return { status: "not_found" };
-    const reportAvailability = onRead === undefined ? undefined : (rowVisits: number, bytesRead: number) =>
-      onRead({ nativeVisits: 1, bytesRead, rowVisits });
+    let workLimit = allowance?.workLimit ?? Number.MAX_SAFE_INTEGER;
+    let nativeByteLimit = allowance?.nativeByteLimit ?? Math.max(byteLimit + 32_768, RETAINED_SOURCE_READ_RESERVATION);
+    const reportAvailability = (rowVisits: number, bytesRead: number) => {
+      workLimit -= 1;
+      if (allowance?.nativeByteLimit !== undefined) nativeByteLimit -= bytesRead;
+      onRead?.({ nativeVisits: 1, bytesRead, rowVisits });
+    };
+    const observeAvailability = onRead !== undefined || allowance !== undefined ? reportAvailability : undefined;
+    // Availability returns one fixed-width status row.
+    const canReadAvailability = () => workLimit >= 1 && nativeByteLimit >= 128;
+    if (!canReadAvailability()) return { status: "unavailable", reason: "resource_limited" };
     const availability = target.root_kind === "source_record"
-      ? this.records.readTargetAvailability(workspaceId, target.root_id, reportAvailability)
-      : this.boundedCapsules.readTargetAvailability(workspaceId, target.root_id, reportAvailability);
+      ? this.records.readTargetAvailability(workspaceId, target.root_id, observeAvailability)
+      : this.boundedCapsules.readTargetAvailability(workspaceId, target.root_id, observeAvailability);
     if (availability === "not_found") return { status: "not_found" };
     if (availability !== "ok") return { status: "conflict", reason: availability };
     if (target.root_kind === "source_record" && target.evidence_object_id !== null) {
-      const capAvail = this.boundedCapsules.readTargetAvailability(workspaceId, target.evidence_object_id, reportAvailability);
+      if (!canReadAvailability()) return { status: "unavailable", reason: "resource_limited" };
+      const capAvail = this.boundedCapsules.readTargetAvailability(workspaceId, target.evidence_object_id, observeAvailability);
       if (capAvail === "erased_or_quarantined") {
         return { status: "conflict", reason: "erased_or_quarantined" };
       }
     }
-    const page = this.hydrate(workspaceId, target, byteLimit, offset, Math.max(byteLimit + 32_768, RETAINED_SOURCE_READ_RESERVATION));
+    if (nativeByteLimit < RETAINED_SOURCE_READ_RESERVATION || workLimit < BOUNDED_SOURCE_RECORD_READ_WORK) {
+      return { status: "unavailable", reason: "resource_limited" };
+    }
+    const page = this.hydrate(workspaceId, target, byteLimit, offset, nativeByteLimit, workLimit);
     onRead?.({
       nativeVisits: Math.max(1, page.nativeWork ?? page.rowsRead),
       bytesRead: page.bytesRead + (page.metadataBytes ?? 0),

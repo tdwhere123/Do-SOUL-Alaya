@@ -28,11 +28,16 @@ type Listing = ReturnType<SqliteSourceIndexRepository["readMemberListing"]>;
 type Statement = Extract<Listing, { status: "ready" }>["statements"][number];
 
 export function clipUtf8(text: string, bytes: number): string {
+  const prefix = clippedUtf8Prefix(text, bytes);
+  return prefix === text ? text : prefix + "…";
+}
+
+function clippedUtf8Prefix(text: string, bytes: number): string {
   const encoded = Buffer.from(text, "utf8");
   if (encoded.length <= bytes) return text;
   let end = bytes;
   while (end > 0 && (encoded[end]! & 0xc0) === 0x80) end--;
-  return encoded.subarray(0, end).toString("utf8").trimEnd() + "…";
+  return encoded.subarray(0, end).toString("utf8").trimEnd();
 }
 
 /** Best cosine to any condition; null when the key vector or every condition is unavailable. */
@@ -81,10 +86,17 @@ function renderLineWithAttribution(listing: Listing, inputs: MemberIndexInputs, 
     const statements = parts.length > 0;
     const text = statements ? parts.join("; ") : listing.first_message?.trim();
     if (text) {
+      const prefix = clippedUtf8Prefix(text, MEMBER_INDEX_LINE_BYTES);
       let attribution: PassageDirectoryAttribution = { status: "unavailable" };
       if (includeAttribution) {
         if (statements) {
-          attribution = resolveStatementsAttribution(displayedStatements);
+          let start = 0;
+          const visible = displayedStatements.filter((_statement, index) => {
+            const contributes = start < prefix.length;
+            start += parts[index]!.length + 2;
+            return contributes;
+          });
+          attribution = resolveStatementsAttribution(visible);
         } else if ("first_message_attribution" in listing && listing.first_message_attribution !== undefined) {
           attribution = {
             status: "quoted",
@@ -102,7 +114,7 @@ function renderLineWithAttribution(listing: Listing, inputs: MemberIndexInputs, 
           label,
           root_id: source.target.root_id,
           date: listing.event_time === null ? null : listing.event_time.slice(0, 10),
-          line: clipUtf8(text, MEMBER_INDEX_LINE_BYTES),
+          line: prefix === text ? text : prefix + "…",
           producer: statements ? "source-statements-v1" : "first-message",
           in_pool: inPool,
           source_target: memberSourceTarget(source)

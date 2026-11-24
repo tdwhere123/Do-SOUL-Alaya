@@ -96,7 +96,12 @@ export function projectFromField(
         fitted,
         request: input,
         requestDigest,
-        remainingMemoryBytes: meter.bytes
+        remainingMemoryBytes: meter.bytes,
+        remainingWork: meter.work,
+        onWork: ({ budget_work = 0 }) => {
+          meter.charge(budget_work, 0, "passage replay framing");
+          cost.add("index", { budget_work });
+        }
       })
       : undefined;
     attachIndexSurfaces(replayed, fitted.previews, fitted.metadata, refittedEnrichment);

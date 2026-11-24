@@ -219,17 +219,9 @@ function canRunHostSessionFallback(
 function cachedAnchorScope(env: ContinuityProbeEnv, rootId: string): string | null | "ineligible" {
   const existing = env.anchorScopeCache.get(rootId);
   if (existing !== undefined) return existing;
-  try {
-    env.ledger.charge(5, 8192, "continuity anchor scope currentness");
-  } catch (error) {
-    if (error instanceof SourceSemanticResourceExhausted) {
-      env.anchorScopeCache.set(rootId, "ineligible");
-      return "ineligible";
-    }
-    throw error;
-  }
-  const resolved = resolveAnchorScopeClass(env.records, env.workspaceId, rootId, undefined, env.onRead);
-  const eligible = resolved.ok &&
+  const resolved = withContinuityProbe(env, 5, 8192, "continuity anchor scope currentness",
+    (allowance, onRead) => resolveAnchorScopeClass(env.records, env.workspaceId, rootId, undefined, onRead, allowance));
+  const eligible = resolved?.ok === true &&
     resolved.scopeClass !== null &&
     (env.authorizedScopes === null || env.authorizedScopes.includes(resolved.scopeClass));
   const value = eligible ? resolved.scopeClass : ("ineligible" as const);
@@ -252,26 +244,43 @@ function probeTargetEligibility(
     }
     env.probedOffPageTargets.add(obs.targetObjectId);
   }
-  try {
-    env.ledger.charge(16, 16_384, offPage ? "continuity off-page target probe" : "continuity visible target probe");
-  } catch (error) {
-    if (error instanceof SourceSemanticResourceExhausted) return "budget_exhausted";
-    throw error;
-  }
-  const verified = verifyEligibleAdjacentTarget({
+  const verified = withContinuityProbe(env, 16, 16_384, "continuity target probe", (allowance, onRead) => verifyEligibleAdjacentTarget({
     records: env.records,
-    openCurrent: (ws, target, limit, offset, onRead) => env.sourceRoots.openCurrentSourceTarget(ws, target, limit, offset, onRead),
+    openCurrent: env.sourceRoots.openCurrentSourceTarget.bind(env.sourceRoots),
     workspaceId: env.workspaceId,
     observation: obs,
     asOf: env.asOf,
     anchorScopeClass: anchorScope,
     authorizedScopes: env.authorizedScopes,
     byteBudget: PROBE_BYTE_BUDGET,
-    onRead: env.onRead
-  });
-  const outcome = verified.status;
+    allowance,
+    onRead
+  }));
+  const outcome = verified?.status ?? "budget_exhausted";
   env.targetProbeCache.set(cacheKey, outcome);
   return outcome;
+}
+
+function withContinuityProbe<T>(
+  env: ContinuityProbeEnv,
+  reservedWork: number,
+  reservedBytes: number,
+  phase: string,
+  probe: (allowance: { workLimit: number; nativeByteLimit: number }, onRead: ContinuityReadReporter) => T
+): T | undefined {
+  try {
+    env.ledger.charge(reservedWork, reservedBytes, phase);
+    const allowance = { workLimit: reservedWork + env.ledger.work, nativeByteLimit: reservedBytes + env.ledger.bytes };
+    return probe(allowance, (read) => {
+      env.onRead?.(read);
+      env.ledger.charge(Math.max(0, read.nativeVisits - reservedWork), Math.max(0, read.bytesRead - reservedBytes), phase);
+      reservedWork = Math.max(0, reservedWork - read.nativeVisits);
+      reservedBytes = Math.max(0, reservedBytes - read.bytesRead);
+    });
+  } catch (error) {
+    if (error instanceof SourceSemanticResourceExhausted) return undefined;
+    throw error;
+  }
 }
 
 function assignSessionAliases(

@@ -9,6 +9,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { scoreRecallHarnessRow } from "./recall-harness-score.mjs";
 import { observedAccessOrder, simulateRecallDelivery } from "./recall-simulator-delivery.mjs";
+import { passageParity } from "./recall-passage-parity.mjs";
 import { preparePolicyInputs, selectPolicy } from "./recall-simulator-policies.mjs";
 import { withRecallSnapshot } from "./recall-bound-snapshot.mjs";
 import { readCurrentExtractionAuthorityRevision } from "../dist/runs/extraction/authority/inspection.js";
@@ -160,10 +161,49 @@ export async function runRecallSimulation(options) {
         assertPairedScreenInputs(row, expected);
         withRecallSnapshot(expected, () => undefined);
       }
-      if (!sameIntervals(row.intervals, expected.intervals)) throw new AlayaError("CONFLICT", "capture arm differs from S1 intervals");
+      const viewOf = value => value.response_view ?? value.initial_request?.response_view ?? "full";
+      const view = viewOf(row);
+      if (view !== viewOf(expected) || !["full", "passage"].includes(view) || row.stop_cause !== expected.stop_cause) {
+        throw new AlayaError("CONFLICT", "capture and S1 view or stop cause differ");
+      }
+      const passage = view === "passage";
+      let baselinePassage;
+      if (passage) {
+        if (mode !== "verify") throw new AlayaError("VALIDATION", "passage parity requires verification mode");
+        if (row.initial_request?.response_view !== "passage" || !isDeepStrictEqual(row.initial_request, expected.initial_request)
+          || row.snapshot_sha256 !== expected.snapshot_sha256) {
+          throw new AlayaError("CONFLICT", "capture and S1 passage inputs differ");
+        }
+        withRecallSnapshot(expected, () => undefined);
+        if (!Array.isArray(expected.passage_outputs) || expected.passage_outputs.length === 0) {
+          throw new AlayaError("UNAVAILABLE", "S1 public passage outputs unavailable");
+        }
+        baselinePassage = passageParity(expected.passage_outputs.map(passage => ({ passage })));
+        if (!isDeepStrictEqual(baselinePassage.passage_page_hashes, expected.passage_page_hashes)
+          || !isDeepStrictEqual(baselinePassage.passage_comparison_hashes, expected.passage_comparison_hashes)) {
+          throw new AlayaError("CONFLICT", "S1 passage hashes differ from its public outputs");
+        }
+        if (!sameIntervals(baselinePassage.passage_intervals, expected.passage_intervals)) {
+          throw new AlayaError("CONFLICT", "S1 intervals differ from its public passage outputs");
+        }
+      }
+      const expectedIntervals = passage ? expected.passage_intervals : expected.intervals;
+      if (!Array.isArray(expectedIntervals) || !sameIntervals(passage ? row.passage_intervals : row.intervals, expectedIntervals)) {
+        throw new AlayaError("CONFLICT", "capture arm differs from S1 intervals");
+      }
       const order = observedAccessOrder(row.pool_capture);
       const delivery = simulateRecallDelivery(row, order);
-      if (!sameIntervals(delivery.intervals, expected.intervals)) throw new AlayaError("CONFLICT", "production encoder replay differs from S1 intervals");
+      if (!sameIntervals(delivery.intervals, expectedIntervals)) throw new AlayaError("CONFLICT", "production encoder replay differs from S1 intervals");
+      if (passage) {
+        if (!isDeepStrictEqual(delivery.passage_page_hashes, row.passage_page_hashes)
+          || !isDeepStrictEqual(delivery.passage_comparison_hashes, row.passage_comparison_hashes)) {
+          throw new AlayaError("CONFLICT", "production encoder replay differs from captured passage hashes");
+        }
+        if (delivery.stop_cause !== expected.stop_cause ||
+          !isDeepStrictEqual(delivery.passage_comparison_hashes, baselinePassage.passage_comparison_hashes)) {
+          throw new AlayaError("CONFLICT", "production encoder replay differs from S1 passage hashes or stop cause");
+        }
+      }
       parity.push({ question_id: id, status: "matched" });
       nativeRows.push({ question_id: id, question_type: row.question_type, arm: "native", status: "counterfactual",
         snapshot: row.snapshot, snapshot_sha256: row.snapshot_sha256, workspace: row.workspace,

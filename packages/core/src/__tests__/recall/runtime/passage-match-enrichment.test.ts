@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   SoulRecallPassageResponseSchema,
   indexEntryCacheKey,
@@ -590,7 +590,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       [indexEntryCacheKey(entry1)]: meta1,
       [indexEntryCacheKey(entry2)]: meta1
     };
-    const enriched = enrichSettledPassagePage({
+    const enrichmentInput = {
       fitted: {
         index,
         previews,
@@ -617,7 +617,40 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       retentionBytes: 0,
       remainingWork: 50_000,
       remainingMemoryBytes: 500_000
+    } as const;
+    const previewRead = vi.fn(() => enrichmentInput.fitted.previews);
+    const sourceRoot = vi.fn(req.readers.sourceRoot!);
+    const sourceHostInventory = vi.fn(req.readers.sourceHostInventory!);
+    const workReported = vi.fn();
+    const exhausted = enrichSettledPassagePage({
+      ...enrichmentInput,
+      fitted: { ...enrichmentInput.fitted, get previews(): ReadonlyMap<string, string> {
+        return previewRead();
+      } },
+      request: { ...req, readers: { sourceRoot, sourceHostInventory } },
+      onWork: workReported,
+      remainingWork: 0
     });
+    expect(exhausted).toEqual({ enrichmentByEntryKey: {}, retentionBytes: 0, capture: undefined, remainingWork: 0 });
+    for (const activity of [previewRead, sourceRoot, sourceHostInventory, workReported]) expect(activity).not.toHaveBeenCalled();
+    const codecWork: number[] = [];
+    let nativeWork = 0;
+    let payloadReads = 0;
+    const enriched = enrichSettledPassagePage({
+      ...enrichmentInput,
+      onWork: ({ budget_work, native_visits = 0 }) => {
+        if (budget_work !== undefined) codecWork.push(budget_work);
+        nativeWork += native_visits;
+      },
+      request: { ...req, observe_page_attempt: undefined, readers: {
+        ...req.readers,
+        sourceRoot: input => { payloadReads += 1; return req.readers.sourceRoot!(input); }
+      } }
+    });
+    expect(enriched.capture).toBeUndefined();
+    expect(codecWork).toHaveLength(4); // Base, two open_at candidates and the first fragment cap.
+    expect(enriched.remainingWork).toBe(enrichmentInput.remainingWork -
+      codecWork.reduce((sum, work) => sum + work, 0) - nativeWork - 2 * payloadReads);
     const totalExtraFrags = Object.values(enriched.enrichmentByEntryKey)
       .reduce((sum, item) => sum + (item.extra_fragments?.length ?? 0), 0);
     expect(totalExtraFrags).toBe(1);
@@ -1274,19 +1307,20 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       remainingWork: 5000,
       remainingMemoryBytes: 1_000_000
     });
-    expect(twoEnriched.capture.attempts).toHaveLength(2);
-    expect(twoEnriched.capture.attempts[0]!.verified_occurrence?.occurrence_id).toBe("occ-1");
-    expect(twoEnriched.capture.attempts[1]!.verified_occurrence?.occurrence_id).toBe("occ-1");
-    expect(verifyPassageEnrichmentReplay(twoEnriched.capture, replayReq, pageAttempt.request_digest).valid).toBe(true);
+    const twoCapture = twoEnriched.capture!;
+    expect(twoCapture.attempts).toHaveLength(2);
+    expect(twoCapture.attempts[0]!.verified_occurrence?.occurrence_id).toBe("occ-1");
+    expect(twoCapture.attempts[1]!.verified_occurrence?.occurrence_id).toBe("occ-1");
+    expect(verifyPassageEnrichmentReplay(twoCapture, replayReq, pageAttempt.request_digest).valid).toBe(true);
 
     const skippedOccEnrichment = {
-      ...twoEnriched.capture.by_entry_key,
+      ...twoCapture.by_entry_key,
       [k1]: { open_at: occ2Start }
     };
     const skippedOccAttempts = [
-      twoEnriched.capture.attempts[0]!,
+      twoCapture.attempts[0]!,
       {
-        ...twoEnriched.capture.attempts[1]!,
+        ...twoCapture.attempts[1]!,
         verified_occurrence: {
           occurrence_id: "occ-2",
           start_byte: occ2Start,
@@ -1301,12 +1335,12 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
         open_at: occ2Start
       }
     ];
-    const skippedOccCapture = rebuildCapture(twoEnriched.capture, twoWire, skippedOccEnrichment, skippedOccAttempts);
+    const skippedOccCapture = rebuildCapture(twoCapture, twoWire, skippedOccEnrichment, skippedOccAttempts);
     expect(verifyPassageEnrichmentReplay(skippedOccCapture, replayReq, pageAttempt.request_digest).valid).toBe(false);
 
     // 2b. Omitting attempts[0] altogether STILL fails against the full bound host inventory (cannot bypass earliest occurrence!).
     const omittedFirstCapture = rebuildCapture(
-      twoEnriched.capture,
+      twoCapture,
       twoWire,
       { [k1]: { open_at: occ2Start } },
       [skippedOccAttempts[1]!]
@@ -1410,14 +1444,17 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
         chunks.push({ start, end });
         start = end;
       }
-      return (startByte: number, endByte: number): { content: string; content_complete: boolean } | null => {
-        if (startByte < 0 || endByte <= startByte || endByte > fullBuf.length) return null;
-        if ((fullBuf[startByte]! & 0xc0) === 0x80) return null;
-        if (endByte < fullBuf.length && (fullBuf[endByte]! & 0xc0) === 0x80) return null;
+      return (startByte: number, byteLimit: number) => {
+        if ((fullBuf[startByte]! & 0xc0) === 0x80) return undefined;
         const chunk = chunks.find((c) => startByte >= c.start && startByte < c.end);
-        if (chunk === undefined || endByte > chunk.end) return null;
+        if (chunk === undefined) return undefined;
+        let endByte = Math.min(startByte + byteLimit, chunk.end);
+        while (endByte > startByte && (fullBuf[endByte]! & 0xc0) === 0x80) endByte -= 1;
+        if (endByte === startByte) return undefined;
         return {
           content: fullBuf.subarray(startByte, endByte).toString("utf8"),
+          content_start: startByte,
+          content_end: endByte,
           content_complete: endByte === fullBuf.length
         };
       };
@@ -1581,7 +1618,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     expect(euroLeadErr).toMatch(/skipped valid UTF-8 boundary/u);
 
     // (c) Producer read_window bounds (<= MAX_OCCURRENCE_READ_BYTES, inside unreadOccSpan, >= overlapStart - 64)
-    // MUST reject BEFORE calling readBoundSourceSlice!
+    // MUST reject before hydrating the source window.
     // Body > 3000 bytes with occ [200, 3300) ensures base span stops at message 1 [0, 171) leaving [600, 640) unread.
     const boundsBody = "a".repeat(171) + "b".repeat(3200);
     const boundsFix = makeBaseFixture("rw-bounds-pre-hydrate", boundsBody, 600, 640, 200, 3300);
@@ -1600,7 +1637,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
           final_passage_text_bytes: Buffer.byteLength(text, "utf8"),
           final_passage_sha256: fieldContractSha256(json),
           final_passage_text_sha256: fieldContractSha256(text),
-          enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
+          enrichment_retention_bytes: Object.keys(byEntryKey).length === 0 ? 0 : recallRetentionBytes(byEntryKey)
         }
       };
     };
@@ -1714,6 +1751,23 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     expect(nonProducerRes.valid).toBe(false);
     if (!nonProducerRes.valid) expect(nonProducerRes.reason).toMatch(/producer slicer/u);
 
+    const shrunkAttempt = {
+      ...nonProducerFragCap.attempts[0]!,
+      read_window: { content_start: 600, content_end: 601, bytes_read: 1 }
+    };
+    for (const retained of [nonProducerFragCap.by_entry_key, {}]) {
+      const shrunk = verifyPassageEnrichmentReplay(
+        rebuild(retained, [shrunkAttempt]), boundsReplayReq, boundsFix.pageAttempt.request_digest
+      );
+      expect(shrunk).toEqual({ valid: false, reason: "passage_enrichment read_window differs from producer bounded source window" });
+    }
+    const { accepted_fragment: _fragment, ...probeAttempt } = shrunkAttempt;
+    const probe = rebuild({ [boundsFix.entryKey]: { open_at: 600 } }, [{
+      ...probeAttempt, tried_caps: [],
+      read_window: { content_start: 600, content_end: 664, bytes_read: 64 }
+    }]);
+    expect(verifyPassageEnrichmentReplay(probe, boundsReplayReq, boundsFix.pageAttempt.request_digest).valid).toBe(true);
+
     let oobHydrateCalls = 0;
     const baseBoundsSourceRoot = boundsFix.req.readers.sourceRoot!;
     const oobSpyReq = {
@@ -1766,7 +1820,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     expect(oobHydrateCalls).toBe(0);
   });
 
-  it("retries directly at overlapStart across a 4096-byte retained chunk split and marks EOF fragments content_complete", async () => {
+  it("retries at the next chunk after a four-byte scalar and marks EOF fragments content_complete", async () => {
     const { verifyPassageEnrichmentReplay } = await import("../../../recall/runtime/passage-match-replay.js");
     const { projectPassageRecallResponse, SoulRecallPassageResponseSchema } = await import("@do-soul/alaya-protocol");
     const { encodeIndexResults, encodeRecallPageResponse } = await import(
@@ -1774,9 +1828,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     );
     const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
 
-    // 1. Chunk-boundary retry: 5000-byte ASCII source, occ [4000, 4900), match [4096, 4130).
-    // Anchored inline read starts at 4032 and stops at chunk end 4096 -> producer retries directly at 4096!
-    const chunkBody = "a".repeat(171) + "b".repeat(4000 - 171) + "c".repeat(96) + "TARGET_AT_4096_" + "d".repeat(889);
+    // The match starts at the first continuation byte of 😀 in chunk 0 and ends after XYZ in chunk 1.
+    const chunkBody = "a".repeat(171) + "b".repeat(4092 - 171) + "😀XYZ" + "d".repeat(901);
     expect(Buffer.byteLength(chunkBody, "utf8")).toBe(5000);
     const chunkDoc: MockDoc = {
       id: "chunk-boundary-retry-4096",
@@ -1786,7 +1839,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
         { start: 0, end: 171, role: "user" },
         { start: 4000, end: 4900, role: "assistant" }
       ],
-      match: { start_byte: 4096, end_byte: 4130 }
+      match: { start_byte: 4093, end_byte: 4099 }
     };
     const chunkBaseReq = makeRequest(chunkDoc, {
       delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 500_000 }
@@ -1812,6 +1865,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const chunkKey = indexEntryCacheKey(chunkOut.index.entries[0]!);
     expect(chunkEnrich?.[chunkKey]?.open_at).toBe(4096);
     expect(chunkEnrich?.[chunkKey]?.extra_fragments?.[0]?.start_byte).toBe(4096);
+    expect(chunkEnrich?.[chunkKey]?.extra_fragments?.[0]?.text.startsWith("XYZ")).toBe(true);
     const chunkCapture = chunkAttempts.at(-1)!.passage_enrichment!;
     expect(chunkCapture.attempts[0]?.open_at).toBe(4096);
     expect(chunkCapture.attempts[0]?.read_window?.content_start).toBe(4096);

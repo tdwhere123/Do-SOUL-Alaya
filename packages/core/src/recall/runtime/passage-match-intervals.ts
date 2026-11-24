@@ -11,7 +11,7 @@ import type { BudgetTracker, PassageItemEnrichmentFragment } from "./passage-mat
 
 export const PASSAGE_FRAGMENT_CAP_LADDER = [768, 384, 192, 96] as const;
 export const MATCH_ANCHOR_PREFIX_BYTES = 64;
-const PROBE_BYTE_LIMIT = 64;
+export const PROBE_BYTE_LIMIT = 64;
 export const MAX_OCCURRENCE_READ_BYTES = PASSAGE_FRAGMENT_CAP_LADDER[0] + MATCH_ANCHOR_PREFIX_BYTES;
 
 export type ByteInterval = Readonly<{ readonly start: number; readonly end: number }>;
@@ -23,14 +23,16 @@ export type VerifiedMessageOccurrence = Readonly<{
   readonly role: string | null;
 }>;
 
-export type ReadableSourceWindow = SourceRootObserverRow & Readonly<{
+export type ReadableSourceWindow = Readonly<{
   readonly content: string;
   readonly content_start: number;
   readonly content_end: number;
+  readonly content_complete?: boolean;
 }>;
 
 export type PassageWorkReporter = (
-  work: Readonly<{ readonly native_visits: number; readonly native_bytes: number; readonly native_rows: number }>
+  work: Readonly<{ readonly native_visits?: number; readonly native_bytes?: number; readonly native_rows?: number;
+    readonly budget_work?: number }>
 ) => void;
 
 /** Read verified recorded-message intervals from the pinned source's `host_occurrence_inventory`. */
@@ -123,41 +125,69 @@ export function findEarliestIntersectingOccurrence(
   return undefined;
 }
 
-/** Perform an actual bounded byte read on the pinned source inside the verified unread occurrence. */
-export function readMatchSourceWindow(params: Readonly<{
-  readonly entry: IndexEntry;
+type MatchWindowBounds = Readonly<{
   readonly occUnreadStart: number;
   readonly occUnreadEnd: number;
   readonly overlapStart: number;
   readonly overlapEnd: number;
   readonly wantInlineFragment: boolean;
-  readonly startAtOverlap?: boolean;
+  readonly delivered: readonly ByteInterval[];
+}>;
+
+// Null stops a bounded read. Undefined allows trying the next UTF-8 boundary.
+type MatchWindowReader = (offset: number, byteLimit: number) => ReadableSourceWindow | null | undefined;
+
+export function readMatchWindow(bounds: MatchWindowBounds, read: MatchWindowReader) {
+  const { occUnreadStart, occUnreadEnd, overlapStart, overlapEnd, wantInlineFragment } = bounds;
+  const maxBytes = wantInlineFragment ? MAX_OCCURRENCE_READ_BYTES : PROBE_BYTE_LIMIT;
+  const desiredStart = wantInlineFragment ? Math.max(occUnreadStart, overlapStart - MATCH_ANCHOR_PREFIX_BYTES) : overlapStart;
+  const stop = Math.min(overlapEnd, occUnreadEnd);
+  const readAt = (start: number) => {
+    for (let offset = start; offset <= start + 3 && offset < stop; offset += 1) {
+      const window = read(offset, Math.min(maxBytes, occUnreadEnd - offset));
+      if (window === null) break;
+      if (window !== undefined) return window;
+    }
+    return undefined;
+  };
+  let sourceWindow = readAt(desiredStart);
+  if (sourceWindow === undefined) return undefined;
+  const initialWindow = sourceWindow;
+  let openAt = verifyOpenAtOffset({ ...bounds, sourceWindow });
+  // A retained chunk can end before the match, or at the end of a scalar containing its start.
+  if (openAt === undefined && sourceWindow.content_complete !== true && sourceWindow.content_end < stop) {
+    const retry = readAt(Math.max(overlapStart, sourceWindow.content_end));
+    if (retry !== undefined) {
+      sourceWindow = retry;
+      openAt = verifyOpenAtOffset({ ...bounds, sourceWindow });
+    }
+  }
+  return { sourceWindow, initialWindow, openAt };
+}
+
+/** Read inside the verified unread occurrence using the remaining producer allowance. */
+export function readMatchSourceWindow(params: MatchWindowBounds & Readonly<{
+  readonly entry: IndexEntry;
   readonly request: ConditionalFieldRecallRequest;
   readonly tracker: BudgetTracker;
   readonly onWork?: PassageWorkReporter;
-}>): ReadableSourceWindow | undefined {
-  const { entry, occUnreadStart, occUnreadEnd, overlapStart, overlapEnd, wantInlineFragment, request, tracker, onWork } = params;
+}>) {
+  const { entry, request, tracker, onWork } = params;
   const reader = request.readers.sourceRoot;
   if (reader === undefined || entry.target.kind !== "source_evidence") return undefined;
+  const target = entry.target;
   const metadataReserve = request.readers.sourceRootMetadataByteLimit ?? 0;
   if (tracker.remainingWork < 5 || tracker.availableSourceMemory <= metadataReserve) return undefined;
-  const maxBytes = wantInlineFragment ? MAX_OCCURRENCE_READ_BYTES : PROBE_BYTE_LIMIT;
-  const desiredStart = wantInlineFragment && params.startAtOverlap !== true
-    ? Math.max(occUnreadStart, overlapStart - MATCH_ANCHOR_PREFIX_BYTES)
-    : overlapStart;
-  for (let delta = 0; delta <= 3; delta += 1) {
-    const offset = desiredStart + delta;
-    if (offset >= overlapEnd || offset >= occUnreadEnd) break;
-    const byteLimit = Math.max(1, Math.min(maxBytes, occUnreadEnd - offset));
-    if (tracker.remainingWork < 5) break;
+  return readMatchWindow(params, (offset, byteLimit) => {
+    if (tracker.remainingWork < 5) return null;
     const page = reader({
       purpose: "payload",
       workspaceId: request.workspace_id,
-      rootKind: entry.target.root_kind,
-      rootId: entry.target.root_id,
-      revision: entry.target.source_version,
-      digest: entry.target.content_digest,
-      evidenceObjectId: entry.target.evidence_object_id,
+      rootKind: target.root_kind,
+      rootId: target.root_id,
+      revision: target.source_version,
+      digest: target.content_digest,
+      evidenceObjectId: target.evidence_object_id,
       offset,
       byteLimit,
       nativeByteLimit: tracker.availableSourceMemory,
@@ -166,29 +196,27 @@ export function readMatchSourceWindow(params: Readonly<{
     const visits = Math.max(1, page.nativeWork ?? page.rowsRead);
     tracker.remainingWork = Math.max(0, tracker.remainingWork - visits - 2);
     onWork?.({ native_visits: visits, native_bytes: page.bytesRead + (page.metadataBytes ?? 0), native_rows: page.rowsRead });
-    if (!page.unavailable && hasReadableWindow(page.row)) {
-      const row = page.row;
-      if (Buffer.byteLength(row.content, "utf8") === row.content_end - row.content_start) {
-        return row;
-      }
-    }
-    if (page.resourceLimited) return undefined;
+    return (!page.unavailable ? readableSourceWindow(page.row, offset, byteLimit) : undefined) ??
+      (page.resourceLimited ? null : undefined);
+  });
+}
+
+export function readableSourceWindow(row: SourceRootObserverRow | null | undefined, offset: number, byteLimit: number): ReadableSourceWindow | undefined {
+  if (
+    row != null &&
+    typeof row.content === "string" &&
+    row.content_start === offset &&
+    row.content_end !== undefined &&
+    row.content_end > offset && row.content_end <= offset + byteLimit &&
+    Buffer.byteLength(row.content, "utf8") === row.content_end - offset
+  ) {
+    return { content: row.content, content_start: offset, content_end: row.content_end, content_complete: row.content_complete === true };
   }
   return undefined;
 }
 
-function hasReadableWindow(row: SourceRootObserverRow | null | undefined): row is ReadableSourceWindow {
-  return (
-    row != null &&
-    row.content !== undefined &&
-    row.content_start !== undefined &&
-    row.content_end !== undefined &&
-    row.content_end > row.content_start
-  );
-}
-
 /** Verify an exact UTF-8 scalar boundary `open_at` strictly inside the unread occurrence window. */
-export function verifyOpenAtOffset(params: Readonly<{
+function verifyOpenAtOffset(params: Readonly<{
   readonly sourceWindow: ReadableSourceWindow;
   readonly occUnreadStart: number;
   readonly occUnreadEnd: number;

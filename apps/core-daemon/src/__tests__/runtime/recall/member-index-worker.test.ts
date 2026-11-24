@@ -18,7 +18,7 @@ import { publishMessages, publishStatement } from "../../../../../../packages/st
 import { createDependencies } from "../../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
 import { createDeps } from "../../mcp-memory/tool/mcp-memory-tool-handler-fixture.js";
 import { createMcpMemoryToolHandler } from "../../../mcp-memory/tool/tool-handler.js";
-import { MEMBER_INDEX_ROOTS, clipUtf8 } from "../../../runtime/recall-read-worker/member-index.js";
+import { MEMBER_INDEX_ROOTS, clipUtf8, renderMemberIndexWithAttribution } from "../../../runtime/recall-read-worker/member-index.js";
 import { CLOCK, WS, withIndexedSources, SIMULATED_CONFIGURATION } from "./source-semantic-index-acquisition.test-support.js";
 
 // More roots than the 16-root pool: the overflow is listed, never nominated.
@@ -27,6 +27,34 @@ const sources = Array.from({ length: 24 }, (_, index) => ({ id: `root-${String(i
   eventTime: `2020-01-${String(1 + (index % 28)).padStart(2, "0")}T00:00:00.000Z`, vector: [1, 0, 0] }))
   .map(source => ({ ...source, text: `user: ${source.message}\n` }));
 const withStatement = (id: string) => Number(id.slice(-2)) % 2 === 0;
+
+it("attributes only the source occurrences with visible bytes in a clipped directory line", () => {
+  const environment = storageFixture();
+  try {
+    const long = "x".repeat(250);
+    const short = "First message.";
+    const second = "Second message.";
+    const listing = vi.spyOn(environment.index, "readMemberListing");
+    for (const first of [long, short]) {
+      const published = publishMessages(environment, [{ role: "user", text: first }, { role: "assistant", text: second }],
+        `directory-${first.length}`, WS, CLOCK, "project");
+      const statement = publishStatement(environment, published, `first-${first.length}`);
+      publishStatement(environment, published, `second-${first.length}`, 1);
+      listing.mockClear();
+      const result = renderMemberIndexWithAttribution(environment.index, {
+        pool: [published.source], overflow: [], conditions: [], vectors: null, includeAttribution: true
+      }, new Set(), 0);
+      expect(listing).toHaveBeenCalledTimes(1);
+      expect(result.lines[0]?.line).toBe(first === long ? "x".repeat(218) + "…" : `${short}; assistant said ${second}`);
+      expect(result.attributionByLabel.R01).toEqual(first === long ? {
+        status: "quoted", recorded_role: "user", opening_quote: expect.stringMatching(/^x+…$/u),
+        start_byte: statement.bound.source_span[0], end_byte: statement.bound.source_span[1]
+      } : { status: "unavailable" });
+    }
+  } finally {
+    environment.database.close({ optimize: false });
+  }
+});
 
 it("lists further members once on the first page through real SQLite, built Worker and MCP", async () => {
   await withIndexedSources(sources, async fixture => {

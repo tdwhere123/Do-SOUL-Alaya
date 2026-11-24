@@ -20,6 +20,8 @@ export class RecallEnvelopeFraming {
 
   static readonly minimumWork = 2;
 
+  static workForBytes(bytes: number): number { return Math.ceil(bytes / 1024); }
+
   begin(): void { this.charge(1, "public result encoding"); }
   entry(): void { this.charge(1, "public result row"); }
   enterCodec(): void { this.charge(1, "public envelope codec invocation"); }
@@ -40,7 +42,7 @@ export class RecallEnvelopeFraming {
 
   private account(work: number): void {
     const required = this.work + work;
-    const units = Math.ceil(Math.max(0, required - this.admittedWork) / 1024);
+    const units = RecallEnvelopeFraming.workForBytes(Math.max(0, required - this.admittedWork));
     if (units > 0) {
       this.charge(units, "public envelope JSON traversal and bytes");
       this.admittedWork += units * 1024;

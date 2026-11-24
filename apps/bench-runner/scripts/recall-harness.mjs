@@ -26,6 +26,7 @@ import { parseArgs } from "node:util";
 import { AlayaError, captureSourceIndexLexicalPreparationAllocation } from "@do-soul/alaya-protocol";
 import { installProviderFreeBoundary } from "../../../scripts/test-support/provider-free/provider-free-boundary.ts";
 import { loadRecallVectorCache } from "./recall-vector-cache.mjs";
+import { passageParity } from "./recall-passage-parity.mjs";
 import { recallExecutionIdentity, recallPreparationKey, assertRecallCachedPreparation, parseRecallMaxResults } from "./recall-harness-selection.mjs";
 
 // Install before runtime imports: only local inference and loopback transport are authorized.
@@ -267,6 +268,12 @@ for (const id of ids) {
         intervals: responseView === "passage" ? null : query.source_intervals, pages: query.page_count,
         first_page_slots: query.pages[0]?.occupied_slots ?? null,
         ...(query.end_continuation === undefined ? {} : { end_continuation: query.end_continuation }) });
+      if (responseView === "passage" && query.status === "complete") {
+        Object.assign(row, passageParity(query.pages.map(page => ({
+          passage: page.passage_output, text: page.envelope?.content[0]?.text
+        }))));
+        if (captureRecallPool === undefined) row.passage_outputs = query.pages.map(page => page.passage_output);
+      }
       if (captureRecallPool !== undefined) {
         try { row.pool_capture = await captureRecallPool({ row, query, observation, generation: config.source_index?.index,
           coordinates: frozen, vectorCache: diagnosticVectors }); }

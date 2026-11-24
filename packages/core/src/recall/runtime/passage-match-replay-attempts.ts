@@ -9,12 +9,13 @@ import {
   MATCH_ANCHOR_PREFIX_BYTES,
   MAX_OCCURRENCE_READ_BYTES,
   PASSAGE_FRAGMENT_CAP_LADDER,
+  PROBE_BYTE_LIMIT,
   collectDeliveredIntervalsByRoot,
   findEarliestIntersectingOccurrence,
   mergeIntervals,
+  readMatchWindow,
   sliceOccurrenceFragment,
   subtractIntervals,
-  verifyOpenAtOffset,
   type ByteInterval,
   type ReadableSourceWindow,
   type VerifiedMessageOccurrence
@@ -44,16 +45,11 @@ type BoundSourceTarget = BoundOccurrenceTarget & Readonly<{
   readonly evidence_object_id: string | null;
 }>;
 
-type BoundSourceSlice = Readonly<{
-  readonly content: string;
-  readonly content_complete: boolean;
-}>;
-
-export type BoundSourceSliceReader = (
+export type BoundSourceWindowReader = (
   target: BoundSourceTarget,
   startByte: number,
-  endByte: number
-) => BoundSourceSlice | null;
+  byteLimit: number
+) => ReadableSourceWindow | null | undefined;
 
 type IndexEntrySlot = Readonly<{
   readonly entry: InformationIndex["entries"][number];
@@ -126,6 +122,7 @@ function validateReadWindow(
     !isNonNegSafeInt(readWindow.content_end) ||
     !isNonNegSafeInt(readWindow.bytes_read) ||
     readWindow.content_end <= readWindow.content_start ||
+    (readWindow.rejected_inline_read !== undefined && readWindow.rejected_inline_read !== true) ||
     readWindow.bytes_read > MAX_OCCURRENCE_READ_BYTES ||
     readWindow.content_end - readWindow.content_start !== readWindow.bytes_read
   ) {
@@ -136,7 +133,7 @@ function validateReadWindow(
 
 /** Positively prove every byte in `[overlapStart, windowStart)` is a continuation byte of one valid UTF-8 scalar. */
 function verifySkippedUtf8ContinuationBytes(
-  readBoundSourceSlice: BoundSourceSliceReader,
+  readBoundSourceWindow: BoundSourceWindowReader,
   sourceTarget: BoundSourceTarget,
   overlapStart: number,
   windowStart: number
@@ -147,8 +144,8 @@ function verifySkippedUtf8ContinuationBytes(
     const leadStart = overlapStart - back;
     const scalarLen = windowStart - leadStart;
     if (leadStart < 0 || scalarLen < 2 || scalarLen > 4) continue;
-    const scalar = readBoundSourceSlice(sourceTarget, leadStart, windowStart);
-    if (scalar === null) continue;
+    const scalar = readBoundSourceWindow(sourceTarget, leadStart, scalarLen);
+    if (scalar == null || scalar.content_start !== leadStart || scalar.content_end !== windowStart) continue;
     const buf = Buffer.from(scalar.content, "utf8");
     if (buf.length !== scalarLen) continue;
     if ((buf[0]! & 0xc0) === 0x80) continue;
@@ -183,7 +180,7 @@ function verifySingleEnrichmentAttempt(
   deliveredByRoot: Map<string, ByteInterval[]>,
   completeEndByRoot: Map<string, number>,
   knownOccurrencesByRoot: ReadonlyMap<string, readonly VerifiedMessageOccurrence[]>,
-  readBoundSourceSlice?: BoundSourceSliceReader
+  readBoundSourceWindow?: BoundSourceWindowReader
 ): string | null {
   if (
     !payloadAvailable ||
@@ -243,18 +240,21 @@ function verifySingleEnrichmentAttempt(
     }
   }
   const rw = attempt.read_window;
+  const emitsOutput = attempt.open_at !== undefined || attempt.accepted_fragment !== undefined;
+  const inlineRead = attempt.tried_caps.length > 0 || (!emitsOutput && rw?.rejected_inline_read === true);
   const minReadStart = unreadOccSpan === undefined ? 0 : Math.max(unreadOccSpan.start, overlapStart - MATCH_ANCHOR_PREFIX_BYTES);
   if (rw !== undefined) {
     if (
       unreadOccSpan === undefined ||
-      rw.content_start < minReadStart ||
+      rw.content_start < (inlineRead ? minReadStart : overlapStart) ||
       rw.content_end > unreadOccSpan.end ||
-      rw.content_start >= overlapEnd
+      rw.content_start >= overlapEnd ||
+      rw.bytes_read > (inlineRead ? MAX_OCCURRENCE_READ_BYTES : PROBE_BYTE_LIMIT) ||
+      (emitsOutput && rw.rejected_inline_read !== undefined)
     ) {
       return "passage_enrichment attempt read_window outside unread occurrence";
     }
   }
-  const emitsOutput = attempt.open_at !== undefined || attempt.accepted_fragment !== undefined;
   // Reject all decidable open_at / accepted_fragment bounds BEFORE hydrating source bytes.
   if (attempt.open_at !== undefined) {
     if (
@@ -298,11 +298,11 @@ function verifySingleEnrichmentAttempt(
       return "passage_enrichment attempt accepted_fragment outside unread match or read_window";
     }
   }
-  let boundSlice: BoundSourceSlice | null = null;
+  let boundSlice: ReadableSourceWindow | undefined;
   let expectedOpenAt: number | undefined;
-  if (emitsOutput) {
-    if (unreadOccSpan === undefined || rw === undefined || readBoundSourceSlice === undefined) {
-      return "passage_enrichment replay requires read_window and bound source slice reader";
+  if (emitsOutput || rw !== undefined) {
+    if (unreadOccSpan === undefined || rw === undefined || readBoundSourceWindow === undefined) {
+      return "passage_enrichment replay requires read_window and bound source window reader";
     }
     const sourceTarget: BoundSourceTarget = {
       workspace_id: entry.target.workspace_id,
@@ -312,37 +312,39 @@ function verifySingleEnrichmentAttempt(
       content_digest: entry.target.content_digest,
       evidence_object_id: entry.target.evidence_object_id
     };
-    if (rw.content_start > overlapStart) {
-      if (!verifySkippedUtf8ContinuationBytes(readBoundSourceSlice, sourceTarget, overlapStart, rw.content_start)) {
+    if (emitsOutput && rw.content_start > overlapStart) {
+      if (!verifySkippedUtf8ContinuationBytes(readBoundSourceWindow, sourceTarget, overlapStart, rw.content_start)) {
         return "passage_enrichment attempt read_window skipped valid UTF-8 boundary at match start";
       }
     }
-    boundSlice = readBoundSourceSlice(sourceTarget, rw.content_start, rw.content_end);
-    if (boundSlice === null || Buffer.byteLength(boundSlice.content, "utf8") !== rw.bytes_read) {
-      return "passage_enrichment bound source slice unavailable or length mismatch";
-    }
-    expectedOpenAt = verifyOpenAtOffset({
-      sourceWindow: {
-        content: boundSlice.content,
-        content_start: rw.content_start,
-        content_end: rw.content_end
-      } as ReadableSourceWindow,
+    const verified = readMatchWindow({
       occUnreadStart: unreadOccSpan.start,
       occUnreadEnd: unreadOccSpan.end,
       overlapStart,
       overlapEnd,
+      wantInlineFragment: inlineRead,
       delivered
-    });
-    if (expectedOpenAt === undefined) {
-      return "passage_enrichment attempt open_at cannot be verified against bound source";
+    }, (offset, byteLimit) => readBoundSourceWindow(sourceTarget, offset, byteLimit));
+    boundSlice = verified?.sourceWindow;
+    const matches = (window: ReadableSourceWindow | undefined) =>
+      window?.content_start === rw.content_start && window.content_end === rw.content_end;
+    // A rejected attempt can stop at its first window if the live allowance could not fund the retry.
+    if (!matches(boundSlice) && (emitsOutput || !matches(verified?.initialWindow))) {
+      return "passage_enrichment read_window differs from producer bounded source window";
     }
-    if (attempt.open_at !== expectedOpenAt) {
-      return "passage_enrichment attempt open_at differs from bound source boundary";
+    if (emitsOutput) {
+      expectedOpenAt = verified?.openAt;
+      if (expectedOpenAt === undefined) {
+        return "passage_enrichment attempt open_at cannot be verified against bound source";
+      }
+      if (attempt.open_at !== expectedOpenAt) {
+        return "passage_enrichment attempt open_at differs from bound source boundary";
+      }
     }
   }
   if (attempt.accepted_fragment !== undefined) {
     const frag = attempt.accepted_fragment;
-    if (unreadOccSpan === undefined || rw === undefined || boundSlice === null || expectedOpenAt === undefined || acceptedCap === undefined) {
+    if (unreadOccSpan === undefined || rw === undefined || boundSlice === undefined || expectedOpenAt === undefined || acceptedCap === undefined) {
       return "passage_enrichment attempt accepted_fragment missing verified window";
     }
     const rwBuf = Buffer.from(boundSlice.content, "utf8");
@@ -385,7 +387,7 @@ export function verifyEnrichmentEntriesAgainstAttempts(
   byEntryKey: Readonly<Record<string, PassageItemEnrichment>>,
   attempts: readonly PassagePageEnrichmentAttempt[],
   readBoundOccurrences?: BoundOccurrenceReader,
-  readBoundSourceSlice?: BoundSourceSliceReader
+  readBoundSourceWindow?: BoundSourceWindowReader
 ): string | null {
   const entryByKey = new Map<string, IndexEntrySlot>(
     settledIndex.entries.map((entry, idx) => [indexEntryCacheKey(entry), { entry, idx }] as const)
@@ -415,7 +417,7 @@ export function verifyEnrichmentEntriesAgainstAttempts(
       deliveredByRoot,
       completeEndByRoot,
       collected.byRoot,
-      readBoundSourceSlice
+      readBoundSourceWindow
     );
     if (attemptError !== null) return attemptError;
     if (attempt.accepted_fragment !== undefined && found.entry.target.kind === "source_evidence") {

@@ -10,9 +10,11 @@ import {
   SqliteSourceRootRecallReader
 } from "@do-soul/alaya-storage";
 import { verifyPassageEnrichmentReplay } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
+import { readableSourceWindow } from "../../../packages/core/dist/recall/runtime/passage-match-intervals.js";
 import { fitProjectedRecallPage } from "../../../packages/core/dist/recall/runtime/recall-page-fit.js";
 import { ordinaryEntryStopCause } from "../dist/runs/recall-measurement/ordinary/ordinary-entry-policy.js";
 import { withRecallSnapshot } from "./recall-bound-snapshot.mjs";
+import { passageParity } from "./recall-passage-parity.mjs";
 
 const Database = createRequire(new URL("../package.json", import.meta.url))("better-sqlite3");
 const rootId = target => target?.kind === "source_evidence" ? target.root_id : null;
@@ -32,7 +34,7 @@ export function observedAccessOrder(capture) {
   return result;
 }
 
-function replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice, livePassage) {
+function replayAttempt(attempt, readBoundOccurrences, readBoundSourceWindow, livePassage) {
   if (attempt.codec !== "default" || !Array.isArray(attempt.previews) || !attempt.metadata || !attempt.index
     || !attempt.request || !attempt.outcome || !attempt.allowance) throw new AlayaError("UNAVAILABLE", "native page fit inputs unavailable");
   const { work_units, memory_bytes } = attempt.allowance;
@@ -52,6 +54,7 @@ function replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice, live
     interruption: fit.interruption ?? null, observation: fit.observation };
   if (!isDeepStrictEqual(outcome, attempt.outcome)) throw new AlayaError("CONFLICT", "native page fit replay differs from observed attempt");
   if (fit.interruption !== undefined) throw new AlayaError("UNAVAILABLE", `native page fit interrupted: ${fit.interruption}`);
+  let passage;
   if (attempt.passage_enrichment !== undefined) {
     const verified = verifyPassageEnrichmentReplay(attempt.passage_enrichment, attempt.request, attempt.request_digest, {
       index: fit.index,
@@ -61,7 +64,7 @@ function replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice, live
       result_count: fit.result_count,
       first_recorded_message_only: attempt.first_recorded_message_only === true,
       readBoundOccurrences,
-      readBoundSourceSlice
+      readBoundSourceWindow
     });
     if (!verified.valid) {
       throw new AlayaError("CONFLICT", `passage_enrichment replay differs: ${verified.reason}`);
@@ -69,10 +72,11 @@ function replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice, live
     if (livePassage !== undefined && JSON.stringify(verified.passage) !== JSON.stringify(livePassage)) {
       throw new AlayaError("CONFLICT", "passage replay differs from live page");
     }
+    passage = verified.passage;
   } else if (livePassage !== undefined) {
     throw new AlayaError("UNAVAILABLE", "live passage has no settled replay evidence");
   }
-  return fit;
+  return { fit, passage };
 }
 
 /** Native attempts witness one execution. Other orders and displays need their own projection. */
@@ -117,33 +121,20 @@ export function simulateRecallDelivery(row, order, display = {}) {
             role: occ.role
           }));
       };
-      const readBoundSourceSlice = (target, startByte, endByte) => {
+      const readBoundSourceWindow = (target, startByte, byteLimit) => {
         if (target.workspace_id !== row.workspace) return null;
-        const byteLimit = endByte - startByte;
-        if (!Number.isSafeInteger(startByte) || !Number.isSafeInteger(endByte) || byteLimit <= 0) return null;
         const hydrated = rootReader.hydrate(
           target.workspace_id,
           { kind: "source_evidence", ...target },
           byteLimit,
           startByte,
-          Math.max(65_536, byteLimit * 4),
+          16 * 1024 * 1024,
           10_000_000
         );
-        if (
-          hydrated.unavailable ||
-          hydrated.row === null ||
-          hydrated.row.content_start !== startByte ||
-          hydrated.row.content_end !== endByte ||
-          typeof hydrated.row.content !== "string"
-        ) {
-          return null;
-        }
-        return {
-          content: hydrated.row.content,
-          content_complete: hydrated.row.content_complete === true
-        };
+        return (!hydrated.unavailable ? readableSourceWindow(hydrated.row, startByte, byteLimit) : undefined) ??
+          (hydrated.resourceLimited ? null : undefined);
       };
-      const intervals = [];
+      const intervals = [], passagePages = [];
       let occupied = 0, previous = null, stop = null, lastPassageEnrichment = undefined;
       for (let pageIndex = 0; pageIndex < frames.length; pageIndex++) {
         const frame = frames[pageIndex], page = pages[pageIndex], metadata = capture.page_metadata?.[pageIndex];
@@ -153,10 +144,10 @@ export function simulateRecallDelivery(row, order, display = {}) {
         if (page.request?.response_view === "passage" && livePassage == null) {
           throw new AlayaError("UNAVAILABLE", "live passage output unavailable");
         }
-        let fit, finalAttempt;
+        let fit, passage, finalAttempt;
         frame.attempts.forEach((attempt, attemptIndex) => {
-          fit = replayAttempt(attempt, readBoundOccurrences, readBoundSourceSlice,
-            attemptIndex === frame.attempts.length - 1 ? livePassage : undefined);
+          ({ fit, passage } = replayAttempt(attempt, readBoundOccurrences, readBoundSourceWindow,
+            attemptIndex === frame.attempts.length - 1 ? livePassage : undefined));
           finalAttempt = attempt;
           if (fit.fits !== (attemptIndex === frame.attempts.length - 1)) throw new AlayaError("CONFLICT", "native page fit commit sequence unavailable");
         });
@@ -164,13 +155,18 @@ export function simulateRecallDelivery(row, order, display = {}) {
           || !isDeepStrictEqual(fit.index.entries, metadata.entries.map(item => item.entry))
           || fit.result_count !== page.occupied_slots) throw new AlayaError("CONFLICT", "native fitted membership is not bound to its page");
         if (finalAttempt?.passage_enrichment !== undefined) lastPassageEnrichment = finalAttempt.passage_enrichment;
-        fit.index.entries.forEach((entry, offset) => {
-          if (rootId(entry.target) !== null) intervals.push({ slot_index: occupied + offset,
-            target: entry.target, span: entry.target.span ?? null });
-        });
+        if (livePassageWindow) {
+          passagePages.push({ passage });
+        } else {
+          fit.index.entries.forEach((entry, offset) => {
+            if (rootId(entry.target) !== null) intervals.push({ slot_index: occupied + offset,
+              target: entry.target, span: entry.target.span ?? null });
+          });
+        }
         occupied += fit.result_count;
-        previous = fit.index.continuation;
-        stop = ordinaryEntryStopCause(fit.index, occupied, pageIndex + 1);
+        const delivered = livePassageWindow ? passage : fit.index;
+        previous = delivered.continuation ?? null;
+        stop = ordinaryEntryStopCause(delivered, occupied, pageIndex + 1);
         if (pageIndex < frames.length - 1 && stop !== null) throw new AlayaError("CONFLICT", "native page sequence continued after its stop");
       }
       const completedWindow = stop === "observed_ten_slot_prefix" || stop === "occupancy_tail_exhausted";
@@ -178,11 +174,12 @@ export function simulateRecallDelivery(row, order, display = {}) {
       if ((!completedWindow && !observedPassageTail) || stop !== row.stop_cause) {
         throw new AlayaError("CONFLICT", "native page sequence has no matching completed stop");
       }
+      const parity = livePassageWindow ? passageParity(passagePages) : undefined;
       return {
         pages: frames.length,
         metadata_scope: "captured_native",
-        intervals,
-        ...(livePassageWindow ? { stop_cause: stop } : {}),
+        intervals: parity?.passage_intervals ?? intervals,
+        ...(parity === undefined ? {} : { ...parity, stop_cause: stop }),
         ...(lastPassageEnrichment === undefined ? {} : { passage_enrichment: lastPassageEnrichment })
       };
     } finally {

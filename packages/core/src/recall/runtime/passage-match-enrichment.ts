@@ -18,13 +18,13 @@ import {
   readVerifiedMessageOccurrences,
   sliceOccurrenceFragment,
   subtractIntervals,
-  verifyOpenAtOffset,
   type ByteInterval,
   type PassageWorkReporter,
   type ReadableSourceWindow,
   type VerifiedMessageOccurrence
 } from "./passage-match-intervals.js";
 import {
+  chargePassageFraming,
   commitTrackerFit,
   encodePassageBase,
   measureCandidateEnrichment,
@@ -53,12 +53,19 @@ export type EnrichSettledPassageInput = Readonly<{
 export function enrichSettledPassagePage(input: EnrichSettledPassageInput): Readonly<{
   readonly enrichmentByEntryKey: Readonly<Record<string, PassageItemEnrichment>>;
   readonly retentionBytes: number;
-  readonly capture: PassageEnrichmentCapture;
+  readonly capture: PassageEnrichmentCapture | undefined;
   readonly remainingWork: number;
 }> {
   const { fitted, request, requestDigest } = input;
+  const work = { remainingWork: Math.max(0, input.remainingWork), onWork: input.onWork };
+  const observeCapture = request.observe_page_attempt !== undefined;
   const firstRecordedMessageOnly = input.firstRecordedMessageOnly === true;
-  const base = encodePassageBase(fitted, request, requestDigest, firstRecordedMessageOnly);
+  let base;
+  try { base = encodePassageBase(fitted, request, requestDigest, firstRecordedMessageOnly, work); }
+  catch { /* Preserve the settled base and the work already charged to enrichment. */ }
+  if (base === undefined) {
+    return { enrichmentByEntryKey: {}, retentionBytes: 0, capture: undefined, remainingWork: work.remainingWork };
+  }
   const availableRetentionBytes = Math.max(
     0,
     input.remainingMemoryBytes + (input.releasableSourceBytes ?? 0) - input.retentionBytes
@@ -68,14 +75,15 @@ export function enrichSettledPassagePage(input: EnrichSettledPassageInput): Read
     remainingEnvelopeBytes: Math.max(0, base.budget.max_encoded_bytes - fitted.bytes),
     basePassageJsonBytes: base.basePassageJsonBytes,
     basePassageTextBytes: base.basePassageTextBytes,
-    remainingWork: Math.max(0, input.remainingWork),
+    ...work,
+    baseWireBytes: fitted.bytes,
     retainedEnrichmentBytes: 0,
     maxEncodedBytes: base.budget.max_encoded_bytes,
     availableSourceMemory: Math.max(0, input.remainingMemoryBytes - input.retentionBytes),
     availableRetentionBytes
   };
   const enrichmentByEntryKey: Record<string, PassageItemEnrichment> = {};
-  const attempts: PassagePageEnrichmentAttempt[] = [];
+  const attempts: UnhashedAttempt[] = [];
   const rootIntervals = collectDeliveredIntervalsByRoot(fitted.index.entries, base.baseResults);
   const acceptedFragmentsByRoot = new Map<string, number>();
   const inventoryCache = new Map<string, readonly VerifiedMessageOccurrence[] | null>();
@@ -97,33 +105,37 @@ export function enrichSettledPassagePage(input: EnrichSettledPassageInput): Read
         inventoryCache,
         onWork: input.onWork
       });
-      if (attempt !== undefined) attempts.push(attempt);
+      if (observeCapture && attempt !== undefined) attempts.push(attempt);
     }
   } catch {
     // Any unexpected error falls back cleanly to the valid settled base.
     for (const key of Object.keys(enrichmentByEntryKey)) delete enrichmentByEntryKey[key];
+    attempts.length = 0;
     tracker.basePassageJsonBytes = base.basePassageJsonBytes;
     tracker.basePassageTextBytes = base.basePassageTextBytes;
     tracker.retainedEnrichmentBytes = 0;
   }
 
+  let capture: PassageEnrichmentCapture | undefined;
+  if (observeCapture && chargePassageFraming(tracker, fitted.index.entries.length + attempts.length,
+    fitted.bytes + tracker.basePassageJsonBytes + tracker.basePassageTextBytes + tracker.retainedEnrichmentBytes)) {
+    try {
+      capture = buildPassageEnrichmentCapture({ fitted, base, input, firstRecordedMessageOnly, enrichmentByEntryKey, attempts, tracker });
+    } catch { /* Diagnostic capture cannot change the prepared delivery. */ }
+  }
   return {
     enrichmentByEntryKey,
     retentionBytes: tracker.retainedEnrichmentBytes,
-    capture: buildPassageEnrichmentCapture({
-      fitted,
-      base,
-      input,
-      firstRecordedMessageOnly,
-      enrichmentByEntryKey,
-      attempts,
-      tracker
-    }),
+    capture,
     remainingWork: tracker.remainingWork
   };
 }
 
-function safeProcessEntry(params: Parameters<typeof processEntryForEnrichment>[0]): PassagePageEnrichmentAttempt | undefined {
+type UnhashedAttempt = Omit<PassagePageEnrichmentAttempt, "accepted_fragment"> & Readonly<{
+  readonly accepted_fragment?: Omit<NonNullable<PassagePageEnrichmentAttempt["accepted_fragment"]>, "text_sha256">;
+}>;
+
+function safeProcessEntry(params: Parameters<typeof processEntryForEnrichment>[0]): UnhashedAttempt | undefined {
   try {
     return processEntryForEnrichment(params);
   } catch {
@@ -133,11 +145,11 @@ function safeProcessEntry(params: Parameters<typeof processEntryForEnrichment>[0
 
 function buildPassageEnrichmentCapture(params: Readonly<{
   readonly fitted: RecallPageFit;
-  readonly base: ReturnType<typeof encodePassageBase>;
+  readonly base: NonNullable<ReturnType<typeof encodePassageBase>>;
   readonly input: EnrichSettledPassageInput;
   readonly firstRecordedMessageOnly: boolean;
   readonly enrichmentByEntryKey: Record<string, PassageItemEnrichment>;
-  readonly attempts: PassagePageEnrichmentAttempt[];
+  readonly attempts: UnhashedAttempt[];
   readonly tracker: BudgetTracker;
 }>): PassageEnrichmentCapture {
   const { fitted, base, input, firstRecordedMessageOnly, enrichmentByEntryKey, attempts, tracker } = params;
@@ -168,7 +180,13 @@ function buildPassageEnrichmentCapture(params: Readonly<{
       retention_bytes: input.retentionBytes
     },
     by_entry_key: structuredClone(enrichmentByEntryKey),
-    attempts,
+    attempts: attempts.map(({ accepted_fragment, ...attempt }) => accepted_fragment === undefined ? attempt : {
+      ...attempt,
+      accepted_fragment: {
+        ...accepted_fragment,
+        text_sha256: fieldContractSha256(enrichmentByEntryKey[attempt.entry_key]!.extra_fragments![0]!.text)
+      }
+    }),
     representation: {
       response_view: "passage",
       disclosure_codec: fitted.index.representation.disclosure_codec === "page_delta" ? "page_delta" : "default",
@@ -194,7 +212,7 @@ function processEntryForEnrichment(params: Readonly<{
   readonly acceptedFragmentsByRoot: Map<string, number>;
   readonly inventoryCache: Map<string, readonly VerifiedMessageOccurrence[] | null>;
   readonly onWork?: PassageWorkReporter;
-}>): PassagePageEnrichmentAttempt | undefined {
+}>): UnhashedAttempt | undefined {
   const { entry, request, baseWire, enrichmentByEntryKey, tracker, deliveredByRoot, completeEndByRoot, acceptedFragmentsByRoot, inventoryCache } = params;
   if (entry.target.kind !== "source_evidence" || entry.target.root_kind !== "source_record") return undefined;
   const rootId = entry.target.root_id;
@@ -239,13 +257,14 @@ function processEntryForEnrichment(params: Readonly<{
     (acceptedFragmentsByRoot.get(rootKey) ?? 0) === 0 &&
     tracker.remainingRowBytes > 0 &&
     tracker.remainingEnvelopeBytes > 0;
-  let sourceWindow = readMatchSourceWindow({
+  const read = readMatchSourceWindow({
     entry,
     occUnreadStart: unreadOccSpan.start,
     occUnreadEnd: unreadOccSpan.end,
     overlapStart,
     overlapEnd,
     wantInlineFragment: canTryFragment,
+    delivered,
     request,
     tracker,
     onWork: params.onWork
@@ -256,55 +275,19 @@ function processEntryForEnrichment(params: Readonly<{
     end_byte: occurrence.end_byte,
     recorded_role: occurrence.role
   };
-  if (sourceWindow === undefined) return reject("source_read_unavailable", { verified_occurrence: verifiedOccSummary });
-
-  let openAt = verifyOpenAtOffset({
-    sourceWindow,
-    occUnreadStart: unreadOccSpan.start,
-    occUnreadEnd: unreadOccSpan.end,
-    overlapStart,
-    overlapEnd,
-    delivered
-  });
-  // When the 64B-anchored inline read stops at a retained chunk boundary before `overlapStart`,
-  // retry directly at `overlapStart` under the remaining allowance so chunk splits never drop `open_at`.
-  if (
-    openAt === undefined &&
-    canTryFragment &&
-    sourceWindow.content_start < overlapStart &&
-    sourceWindow.content_end <= overlapStart
-  ) {
-    const directWindow = readMatchSourceWindow({
-      entry,
-      occUnreadStart: unreadOccSpan.start,
-      occUnreadEnd: unreadOccSpan.end,
-      overlapStart,
-      overlapEnd,
-      wantInlineFragment: canTryFragment,
-      startAtOverlap: true,
-      request,
-      tracker,
-      onWork: params.onWork
-    });
-    if (directWindow !== undefined) {
-      sourceWindow = directWindow;
-      openAt = verifyOpenAtOffset({
-        sourceWindow,
-        occUnreadStart: unreadOccSpan.start,
-        occUnreadEnd: unreadOccSpan.end,
-        overlapStart,
-        overlapEnd,
-        delivered
-      });
-    }
-  }
+  if (read === undefined) return reject("source_read_unavailable", { verified_occurrence: verifiedOccSummary });
+  const { sourceWindow, openAt } = read;
   const readWindowSummary = {
     content_start: sourceWindow.content_start,
     content_end: sourceWindow.content_end,
     bytes_read: sourceWindow.content_end - sourceWindow.content_start
   };
+  const rejection = {
+    verified_occurrence: verifiedOccSummary,
+    read_window: { ...readWindowSummary, ...(canTryFragment ? { rejected_inline_read: true as const } : {}) }
+  };
   if (openAt === undefined) {
-    return reject("open_at_unverified", { verified_occurrence: verifiedOccSummary, read_window: readWindowSummary });
+    return reject("open_at_unverified", rejection);
   }
 
   const openAtFit = measureCandidateEnrichment({
@@ -314,7 +297,7 @@ function processEntryForEnrichment(params: Readonly<{
     tracker
   });
   if (!openAtFit.fits) {
-    return reject(`open_at:${openAtFit.reason}`, { verified_occurrence: verifiedOccSummary, read_window: readWindowSummary });
+    return reject(`open_at:${openAtFit.reason}`, rejection);
   }
 
   const triedCaps: number[] = [];
@@ -369,7 +352,6 @@ function processEntryForEnrichment(params: Readonly<{
         start_byte: accepted.start_byte,
         end_byte: accepted.end_byte,
         bytes: accepted.end_byte - accepted.start_byte,
-        text_sha256: fieldContractSha256(accepted.text),
         ...(accepted.content_complete === true ? { content_complete: true } : {})
       }
     })
@@ -425,6 +407,7 @@ function fitInlineFragmentLadder(params: Readonly<{
     });
     if (!measured.fits) {
       rejectedReasons.push(`cap_${cap}:${measured.reason}`);
+      if (measured.reason === "framing_work_exhausted") break;
       continue;
     }
     commitTrackerFit(tracker, measured);
