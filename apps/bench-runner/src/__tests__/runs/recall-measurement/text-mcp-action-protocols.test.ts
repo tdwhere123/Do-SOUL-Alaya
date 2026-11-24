@@ -207,12 +207,18 @@ it("round-trips native call IDs through live MCP and SQLite, presenting one raw 
       expect(tool.content).toMatch(/\[PASSAGE (PAGE|READ) v1/u);
       expect(tool.content).not.toContain("structuredContent");
       if (turns === 2) {
+        expect(request.tools).toHaveLength(2);
+        expect(request.toolChoice).toBeUndefined();
         const delivery = /delivery_id=([^ |\]]+)/u.exec(String(tool.content))?.[1];
         expect(delivery).toBeTruthy();
         return toolTurn(call("call_open", "soul_open_pointer", { delivery_id: delivery, label: "R01" }));
       }
       expect(request.tools).toBeUndefined();
-      expect(request.toolChoice).toBe("none");
+      expect(request.toolChoice).toBeUndefined();
+      expect(request.parallelToolCalls).toBeUndefined();
+      expect(request.gatewayBody).not.toHaveProperty("tools");
+      expect(request.gatewayBody).not.toHaveProperty("tool_choice");
+      expect(request.gatewayBody).not.toHaveProperty("parallel_tool_calls");
       expect(request.userPrompt).toContain("0 remaining");
       return { text: "Aster.", finishReason: "stop" };
     }

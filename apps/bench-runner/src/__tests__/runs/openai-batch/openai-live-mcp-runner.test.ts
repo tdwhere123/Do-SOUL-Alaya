@@ -77,6 +77,11 @@ beforeAll(async () => {
         return;
       }
       const parsed = JSON.parse(bodyText) as ChatBody;
+      if (parsed.tool_choice !== undefined && (!Array.isArray(parsed.tools) || parsed.tools.length === 0)) {
+        res.writeHead(400, { "content-type": "application/json", connection: "close" });
+        res.end(JSON.stringify({ error: { message: "Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified." } }));
+        return;
+      }
       const userPrompt = parsed.messages.find((m) => m.role === "user")?.content ?? "";
       const hasMcpCall = userPrompt.includes("mcp_response_state: received");
       const action = hasMcpCall
@@ -589,8 +594,10 @@ describe("OpenAI Live MCP Runner for Track 2", () => {
       { type: "function", function: { name: "soul_open_pointer" } }
     ] });
     expect(bodies[2]!.response_format).toBeUndefined();
-    expect(bodies[3]!.tool_choice).toBe("none");
+    expect(bodies[2]!.tool_choice).toBeUndefined();
+    expect(bodies[3]!.tool_choice).toBeUndefined();
     expect(bodies[3]!.tools).toBeUndefined();
+    expect(bodies[3]!.parallel_tool_calls).toBeUndefined();
     expect(bodies[3]!.messages.slice(-2)).toMatchObject([
       { role: "assistant", content: null, tool_calls: [nativeCall] },
       { role: "tool", tool_call_id: nativeCall.id, content: expect.stringContaining("[PASSAGE PAGE v1") }

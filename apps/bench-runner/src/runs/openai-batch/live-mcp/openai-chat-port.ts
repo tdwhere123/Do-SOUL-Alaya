@@ -82,9 +82,11 @@ export function createOpenAiLiveMcpPort(input: {
           { role: "system" as const, content: request.systemPrompt },
           { role: "user" as const, content: request.userPrompt }
         ],
-        ...(request.tools === undefined ? {} : { tools: request.tools }),
-        ...(request.toolChoice === undefined ? {} : { tool_choice: request.toolChoice }),
-        ...(request.parallelToolCalls === undefined ? {} : { parallel_tool_calls: request.parallelToolCalls })
+        ...(request.tools === undefined || request.tools.length === 0 ? {} : {
+          tools: request.tools,
+          ...(request.toolChoice === undefined ? {} : { tool_choice: request.toolChoice }),
+          ...(request.parallelToolCalls === undefined ? {} : { parallel_tool_calls: request.parallelToolCalls })
+        })
       };
       const bodyJson = JSON.stringify(payload);
       const upperInputTokens = Buffer.byteLength(bodyJson, "utf8") + 256;

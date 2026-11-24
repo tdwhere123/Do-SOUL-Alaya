@@ -60,10 +60,10 @@ export function nativeTextMcpModelRequest(input: TextMcpEncodedRequest & TextMcp
   }));
   return {
     systemPrompt: input.systemPrompt, userPrompt: input.userPrompt, messages,
-    ...(tools === undefined ? { toolChoice: "none" as const } : { tools, parallelToolCalls: false as const }),
+    ...(tools === undefined ? {} : { tools, parallelToolCalls: false as const }),
     gatewayBody: {
       model: TEXT_MCP_SCRIPTED_MODEL, messages,
-      ...(tools === undefined ? { tool_choice: "none" } : { tools, parallel_tool_calls: false })
+      ...(tools === undefined ? {} : { tools, parallel_tool_calls: false })
     }
   };
 }
