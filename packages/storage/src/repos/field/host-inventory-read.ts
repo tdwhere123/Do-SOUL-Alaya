@@ -16,8 +16,13 @@ const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function decodeStrictMetadataValue(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (value instanceof Uint8Array) return UTF8_STRICT.decode(value);
-  if (typeof value === "string") return value;
   throw new TypeError("unexpected non-text metadata value");
+}
+
+function decodeBindingValue(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  if (!(value instanceof Uint8Array)) return undefined;
+  try { return UTF8_STRICT.decode(value); } catch { return undefined; }
 }
 
 export type HostInventoryReadInput = Readonly<{
@@ -53,9 +58,12 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
     const value = (column: string) => (column === "host_structure_json" && !columns.hostStructure ||
       column === "source_representation_json" && !columns.representation) ? "NULL" : column;
     const metadataSize = COLUMNS.map(column => `COALESCE(octet_length(${value(column)}),0)`).join("+");
+    const boundedTextExpr = (expr: string) => expr === "NULL"
+      ? "NULL"
+      : `CASE typeof(${expr}) WHEN 'text' THEN CAST(${expr} AS BLOB) WHEN 'null' THEN NULL ELSE 1 END`;
     const row = cachedReadStatement(database, `WITH _inv_limit(max_bytes) AS (VALUES (?))
       SELECT ${COLUMNS.map(column =>
-        `CASE WHEN (${metadataSize}) <= (SELECT max_bytes FROM _inv_limit) THEN CAST(${value(column)} AS BLOB) END AS ${column}`).join(",")},
+        `CASE WHEN (${metadataSize}) <= (SELECT max_bytes FROM _inv_limit) THEN ${boundedTextExpr(value(column))} END AS ${column}`).join(",")},
       (${metadataSize}) AS metadata_bytes, source_body IS NOT NULL AS retained,
       CASE WHEN (${metadataSize}) <= (SELECT max_bytes FROM _inv_limit) THEN (
         SELECT current.record_id = source_records.record_id FROM source_records current INDEXED BY idx_source_records_current
@@ -79,15 +87,20 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
     const headerBytes = row.metadata_bytes + quoteBytes;
     nativeBytes += headerBytes; memory += 3 * headerBytes; work += 2 * headerBytes;
     if (row.is_current !== 1 || row.retained !== 1) return result("unavailable");
+    const sourceVersion = decodeBindingValue(row.source_version);
+    const contentDigest = decodeBindingValue(row.content_digest);
+    const scopeClass = decodeBindingValue(row.scope_class);
+    if (sourceVersion !== input.sourceVersion ||
+        contentDigest !== input.contentDigest || (input.authorizedScopes !== null &&
+        (typeof scopeClass !== "string" || !input.authorizedScopes.includes(scopeClass as SourceScopeClass)))) {
+      return result("unavailable");
+    }
     const decoded: Record<string, string | null> = {};
     try {
       for (const column of COLUMNS) decoded[column] = decodeStrictMetadataValue(row[column]);
     } catch {
       return result("invalid");
     }
-    if (decoded.source_version !== input.sourceVersion ||
-        decoded.content_digest !== input.contentDigest || (input.authorizedScopes !== null &&
-        !input.authorizedScopes.includes(decoded.scope_class as SourceScopeClass))) return result("unavailable");
     try {
       const source = fieldSourceRecordParser.parse({ ...decoded, source_body: null });
       const dependencyBytes = source.source_representation?.kind === "canonical_projection"
@@ -106,14 +119,16 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
       if (nativeBytes + size + 8 > input.nativeByteLimit || memory + 3 * size + 8 > input.memoryLimit ||
           work + 2 * size + 2 > input.workLimit) return result("resource_limited");
       const payload = cachedReadStatement(database, `SELECT octet_length(canonical_inventory) AS bytes,
-        CASE WHEN octet_length(canonical_inventory) = ? THEN CAST(canonical_inventory AS BLOB) END AS inventory
+        CASE WHEN octet_length(canonical_inventory) = ? THEN
+          CASE typeof(canonical_inventory) WHEN 'text' THEN CAST(canonical_inventory AS BLOB) ELSE 1 END
+        END AS inventory
         FROM source_host_inventories WHERE workspace_id = ? AND record_id = ?`)
-        .get(size, input.workspaceId, input.recordId) as { bytes: number; inventory: Uint8Array | null } | undefined;
+        .get(size, input.workspaceId, input.recordId) as { bytes: number; inventory: unknown } | undefined;
       work += 2;
       if (payload === undefined) return result("unavailable");
       rowsRead++;
       nativeBytes += 8; memory += 8;
-      if (payload.bytes !== size || payload.inventory === null) return result("invalid");
+      if (payload.bytes !== size || !(payload.inventory instanceof Uint8Array)) return result("invalid");
       nativeBytes += size; memory += 3 * size; work += 2 * size;
       const inventoryText = decodeStrictMetadataValue(payload.inventory);
       if (inventoryText === null) return result("invalid");

@@ -15,8 +15,14 @@ export const SOURCE_DEPENDENCY_METADATA_RESERVATION = 1024;
 const DEPENDENCY_ROW_FIXED_BYTES = 64;
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-function decodeStrictBlob(value: Uint8Array | null): string | null {
-  return value === null ? null : UTF8_STRICT.decode(value);
+function decodeStrictBlob(value: unknown): string | null {
+  if (value === null) return null;
+  if (value instanceof Uint8Array) return UTF8_STRICT.decode(value);
+  throw new TypeError("unexpected non-text dependency metadata value");
+}
+
+function boundedTextBlobExpr(expr: string, maxBytes: number): string {
+  return `CASE WHEN ${expr} IS NULL THEN NULL WHEN typeof(${expr}) = 'text' AND octet_length(${expr}) <= ${maxBytes} THEN CAST(${expr} AS BLOB) ELSE 1 END`;
 }
 
 /** SQLite supplies bounded facts; the shared source contract owns dependency eligibility. */
@@ -33,27 +39,27 @@ allowance: SourceRecordReadAllowance = {}) {
       (allowance.nativeByteLimit ?? Infinity) < RETAINED_SOURCE_READ_RESERVATION + requiredBytes) {
     return { available: false, work: 0, metadataBytes: 0, rowsRead: 0, resourceLimited: true, unavailable: false };
   }
+  const repKindExpr = "json_extract(origin.source_representation_json, '$.kind')";
   const statement = database.connection.prepare(`SELECT
-    CASE WHEN octet_length(origin.record_id) <= 71 THEN CAST(origin.record_id AS BLOB) END AS identity,
-    CASE WHEN octet_length(origin.workspace_id) <= 256 THEN CAST(origin.workspace_id AS BLOB) END AS workspace_id,
-    CASE WHEN octet_length(origin.scope_class) <= 32 THEN CAST(origin.scope_class AS BLOB) END AS scope_class,
-    CASE WHEN octet_length(json_extract(origin.source_representation_json, '$.kind')) <= 32
-      THEN CAST(json_extract(origin.source_representation_json, '$.kind') AS BLOB) END AS representation_kind,
+    ${boundedTextBlobExpr("origin.record_id", 71)} AS identity,
+    ${boundedTextBlobExpr("origin.workspace_id", 256)} AS workspace_id,
+    ${boundedTextBlobExpr("origin.scope_class", 32)} AS scope_class,
+    ${boundedTextBlobExpr(repKindExpr, 32)} AS representation_kind,
     octet_length(origin.source_body) IS NOT NULL AS body_available,
-    (SELECT CASE WHEN octet_length(record_id) <= 71 THEN CAST(record_id AS BLOB) END FROM source_records INDEXED BY idx_source_records_current
+    (SELECT ${boundedTextBlobExpr("record_id", 71)} FROM source_records INDEXED BY idx_source_records_current
       WHERE workspace_id = origin.workspace_id AND source_id = origin.source_id
       ORDER BY ${currentOrder} LIMIT 1) AS current_identity
     FROM source_records origin WHERE origin.workspace_id = ? AND origin.record_id = ? LIMIT 1`);
   let metadataBytes = 0, rowsRead = 0, unavailable = false;
   const facts = representation.source_record_ids.map((id): SourceProjectionDependencyState => {
-    const row = statement.get(source.workspace_id, id) as { identity: Uint8Array | null; workspace_id: Uint8Array | null;
-      scope_class: Uint8Array | null; representation_kind: Uint8Array | null;
-      body_available: number; current_identity: Uint8Array | null } | undefined;
+    const row = statement.get(source.workspace_id, id) as { identity: unknown; workspace_id: unknown;
+      scope_class: unknown; representation_kind: unknown;
+      body_available: number; current_identity: unknown } | undefined;
     if (row === undefined) return null;
     rowsRead++;
-    metadataBytes += (row.identity?.byteLength ?? 0) + (row.workspace_id?.byteLength ?? 0) +
-      (row.scope_class?.byteLength ?? 0) + (row.representation_kind?.byteLength ?? 0) +
-      (row.current_identity?.byteLength ?? 0) + DEPENDENCY_ROW_FIXED_BYTES;
+    const byteLen = (v: unknown) => v instanceof Uint8Array ? v.byteLength : 0;
+    metadataBytes += byteLen(row.identity) + byteLen(row.workspace_id) + byteLen(row.scope_class) +
+      byteLen(row.representation_kind) + byteLen(row.current_identity) + DEPENDENCY_ROW_FIXED_BYTES;
     if (row.identity === null || row.workspace_id === null || row.current_identity === null) { unavailable = true; return null; }
     try {
       const identity = decodeStrictBlob(row.identity)!;

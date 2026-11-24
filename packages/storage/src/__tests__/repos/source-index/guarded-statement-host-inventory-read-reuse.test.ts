@@ -316,6 +316,13 @@ describe("guarded statement and host-inventory compiled reads", () => {
     ).get(WORKSPACE, malformedMetaInput.record.record_id) as { kind: string; bytes: number };
     expect(storedMalformedOp).toEqual({ kind: "text", bytes: 512 });
     const malformedMetaLimits = { nativeByteLimit: 1100, memoryLimit: 3300, workLimit: 2300 };
+    // Unrelated malformed operator_id must NOT turn wrong-version or unauthorized-scope refusals into invalid.
+    expect(malformedMetaEnv.records.readHostInventory(
+      hostInput(malformedMetaInput, { ...malformedMetaLimits, sourceVersion: "wrong-version" })
+    ).status).toBe("unavailable");
+    expect(malformedMetaEnv.records.readHostInventory(
+      hostInput(malformedMetaInput, { ...malformedMetaLimits, authorizedScopes: [] })
+    ).status).toBe("unavailable");
     const malformedMetaResult = malformedMetaEnv.records.readHostInventory(hostInput(malformedMetaInput, malformedMetaLimits));
     expect(malformedMetaResult.status).toBe("invalid");
     expect(malformedMetaResult.rowsRead).toBe(1);
@@ -323,6 +330,26 @@ describe("guarded statement and host-inventory compiled reads", () => {
     expect(malformedMetaResult.nativeBytes).toBeLessThanOrEqual(malformedMetaLimits.nativeByteLimit);
     expect(malformedMetaResult.memory).toBeLessThanOrEqual(malformedMetaLimits.memoryLimit);
     expect(malformedMetaResult.work).toBeLessThanOrEqual(malformedMetaLimits.workLimit);
+
+    // Storing source_version as SQLite BLOB (instead of TEXT) must NOT yield captured for a string version.
+    const blobVerEnv = setup();
+    const blobVerInput = publishMessages(blobVerEnv);
+    blobVerEnv.database.connection.prepare(
+      "UPDATE source_records SET source_version = CAST(source_version AS BLOB) WHERE workspace_id = ? AND record_id = ?"
+    ).run(WORKSPACE, blobVerInput.record.record_id);
+    const storedBlobVer = blobVerEnv.database.connection.prepare(
+      "SELECT typeof(source_version) AS kind FROM source_records WHERE workspace_id = ? AND record_id = ?"
+    ).get(WORKSPACE, blobVerInput.record.record_id) as { kind: string };
+    expect(storedBlobVer).toEqual({ kind: "blob" });
+    expect(blobVerEnv.records.readHostInventory(hostInput(blobVerInput)).status).toBe("unavailable");
+
+    // Storing canonical_inventory as SQLite BLOB (instead of TEXT) must return invalid, not captured.
+    const blobInvEnv = setup();
+    const blobInvInput = publishMessages(blobInvEnv);
+    blobInvEnv.database.connection.prepare(
+      "UPDATE source_host_inventories SET canonical_inventory = CAST(canonical_inventory AS BLOB) WHERE workspace_id = ? AND record_id = ?"
+    ).run(WORKSPACE, blobInvInput.record.record_id);
+    expect(blobInvEnv.records.readHostInventory(hostInput(blobInvInput)).status).toBe("invalid");
 
     // Canonical projection dependency with control-character-escaped 192-byte workspace_id stays strictly
     // within the 1,024 B reservation without JSON-escape inflation and refuses cleanly 1 byte below it.
