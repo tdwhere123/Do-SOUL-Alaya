@@ -14,7 +14,7 @@ const LINE_BREAK_RE = /[\r\n\u0085\u2028\u2029]/u;
 const SAFE_HEADER_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/u;
 
 /** Wire format for `renderPassageRecallText`: `compact_v1` is current (48.0.0+); `legacy_v1` validates saved 47.1.0/47.2.0 archives. */
-export type PassageTextFormat = "compact_v1" | "legacy_v1";
+type PassageTextFormat = "compact_v1" | "legacy_v1";
 export type RenderPassageTextOptions = Readonly<{ readonly format?: PassageTextFormat }>;
 
 function escapeUnsafeLineAndBidi(text: string): string {

@@ -247,9 +247,7 @@ describe("bounded source resource consumer contract", () => {
         sourceRootChunkByteLimit: 4096,
         nominateSources: () => ({
           result: {
-            schema_version: 1,
-            workspace_id: "workspace-1",
-            query_digest: SNAPSHOT_ID,
+            policy: "source-index-interleaved-prefix.v1",
             navigation_digest: SNAPSHOT_ID,
             completion: "complete",
             nominations: [],
@@ -257,8 +255,12 @@ describe("bounded source resource consumer contract", () => {
               attempted: targets.length, admitted: targets.length, duplicate: 0, rejected: 0,
               scope_denied: 0, native_unknown: 0, resource_refused: 0, stale: 0, nomination_limit: 0
             },
-            lexical: { state: null, inspected_rows: 0 },
-            vector: { state: null, inspected_windows: 0 },
+            lexical: { completion: "complete", index_coverage: "partial", reason: null, limitations: [], tokenization: null },
+            vector: {
+              completion: "not_run", state: null, reason: null, inspected_windows: 0, invalid_windows: 0,
+              validation: "not_run", ranking: "exact_over_inspected_subset",
+              input: { status: "unavailable", reason: "test" }
+            },
             resources: { work: 1, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" },
             resource_refusals: [],
             limitations: []

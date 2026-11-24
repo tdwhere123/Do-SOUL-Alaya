@@ -313,7 +313,7 @@ describe("Wave 2A passage recall-page wire compression", () => {
 
   it("hoists uniform directory producer and opening attribution only when directory.length >= 2 and uniform", () => {
     const continuation = {
-      schema_version: 1,
+      schema_version: 1 as const,
       continuation_id: "c-1",
       query_id: "q-1",
       snapshot_id: `sha256:${"a".repeat(64)}`,
