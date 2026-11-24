@@ -246,13 +246,26 @@ describe("guarded statement and host-inventory compiled reads", () => {
       .toEqual({ status: "resource_limited", nativeBytes: 0, work: 0, memory: 0, rowsRead: 0 });
     expect(prepares.total()).toBe(compiled);
 
-    // Oversized metadata (> METADATA_MAX) stays invalid even under tight allowances.
+    // Oversized metadata (> METADATA_MAX) stays invalid even under tight allowances and still charges the returned row quote.
     environment.database.connection.prepare(
       "UPDATE source_records SET attribution_context_json = ? WHERE workspace_id = ? AND record_id = ?"
     ).run(JSON.stringify({ pad: "x".repeat(8000) }), WORKSPACE, input.record.record_id);
     const compiledAfterTestUpdate = prepares.total();
-    expect(host({ nativeByteLimit: 12_000, memoryLimit: 12_000, workLimit: 100_000 }).status).toBe("invalid");
-    expect(host({ nativeByteLimit: 128, memoryLimit: 384, workLimit: 266 }).status).toBe("invalid");
+    for (const limits of [
+      { nativeByteLimit: 12_000, memoryLimit: 12_000, workLimit: 100_000 },
+      { nativeByteLimit: 128, memoryLimit: 384, workLimit: 266 }
+    ]) {
+      const oversized = host(limits);
+      expect(oversized.status).toBe("invalid");
+      expect(oversized.inventory).toBeUndefined();
+      expect(oversized.rowsRead).toBe(1);
+      expect(oversized.nativeBytes).toBe(24);
+      expect(oversized.memory).toBe(72);
+      expect(oversized.work).toBe(58);
+      expect(oversized.nativeBytes).toBeLessThanOrEqual(limits.nativeByteLimit);
+      expect(oversized.memory).toBeLessThanOrEqual(limits.memoryLimit);
+      expect(oversized.work).toBeLessThanOrEqual(limits.workLimit);
+    }
     expect(prepares.total()).toBe(compiledAfterTestUpdate);
   });
 });

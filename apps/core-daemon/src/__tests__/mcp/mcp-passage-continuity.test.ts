@@ -1868,6 +1868,8 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           read_window: { content_start: m2Start, content_end: m2Start + 64, bytes_read: 64 }
         });
 
+        const fitResources = tightAttempt.passage_fit_resources!;
+        expect(fitResources).toBeDefined();
         const meter = new SourceSemanticResourceLedger(tightAttempt.allowance);
         const fit = fitProjectedRecallPage({
           index: tightAttempt.index, previews: new Map(tightAttempt.previews), metadata: tightAttempt.metadata,
@@ -1883,7 +1885,10 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
             first_recorded_message_only: tightAttempt.first_recorded_message_only,
             metadata: tightCapture.settled_base.metadata,
             bytes: tightCapture.settled_base.bytes,
-            ...tightCapture.allowance
+            remaining_work: meter.work - fitResources.dependency_work,
+            remaining_memory_bytes: meter.bytes + fitResources.retention_bytes - fitResources.dependency_memory_bytes,
+            retention_bytes: fitResources.retention_bytes,
+            releasable_source_bytes: fitResources.releasable_source_bytes
           }
         );
         expect(replayed.valid).toBe(true);
