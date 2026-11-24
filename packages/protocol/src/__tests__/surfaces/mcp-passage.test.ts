@@ -25,6 +25,16 @@ const CLOCK = "2026-06-01T12:00:00.000Z";
 const TIME_A = { kind: "known" as const, at: "2026-05-01T10:00:00.000Z" };
 const TIME_B = { kind: "known" as const, at: "2026-05-02T10:00:00.000Z" };
 
+it.each([
+  [undefined, 10], ["full", 10], ["compact", 10], ["passage", 24]
+] as const)("defaults the result limit for view %s and keeps explicit limits", (response_view, limit) => {
+  const request = { query: "needle", response_view };
+  expect(SoulMemorySearchRequestSchema.parse(request).max_results).toBe(limit);
+  for (const max_results of [0, 5, 10, 16, 24]) {
+    expect(SoulMemorySearchRequestSchema.parse({ ...request, max_results }).max_results).toBe(max_results);
+  }
+});
+
 const DISCLOSURE_A = [
   1,
   "original_body",

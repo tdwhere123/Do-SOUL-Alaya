@@ -7,6 +7,7 @@ import { StorageDatabase, SqliteSourceIndexRepository } from "@do-soul/alaya-sto
 import { AlayaError, hashContentDigest, SourceIndexTargetSchema, sourceIndexRootKey } from "@do-soul/alaya-protocol";
 import { readCjkSegmentationStatus, warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
 import { reconcileSettledPassageEnrichmentCapture } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
+import { NATIVE_SOURCE_NOMINATION_ALLOWANCE, PASSAGE_SOURCE_NOMINATION_ALLOWANCE } from "../../core-daemon/dist/runtime/recall-read-worker/observer-operations.js";
 import { withRecallSnapshot } from "./recall-bound-snapshot.mjs";
 import { projectHostContainer } from "./recall-host-container.mjs";
 
@@ -113,7 +114,7 @@ function routeRows(events, inventory, witness) {
 }
 
 /** These facts are emitted before optional task/template inspection, never reconstructed from ranks. */
-function taskInventory(events, observation, rejected) {
+function taskInventory(events, observation, rejected, rootCeiling) {
   const facts = events.filter(event => event.kind === "source_index_acquisition"
     && event.data?.kind === "source_task_inventory" && event.data.invocation === "original");
   if (facts.length !== 1) return { status: "unavailable", reason: facts.length ? "ambiguous_inventory" : "inventory_not_observed" };
@@ -123,10 +124,10 @@ function taskInventory(events, observation, rejected) {
   if (!context || !(context.source_id === null || typeof context.source_id === "string") ||
       !(context.block === null || typeof context.block === "string") ||
       !["active", "inactive", "unavailable"].includes(fact.state) ||
-      !["complete", "partial"].includes(fact.coverage) || !validSources(fact.original) || fact.original.length > 16 ||
+      !["complete", "partial"].includes(fact.coverage) || !validSources(fact.original) || fact.original.length > rootCeiling ||
       !fact.native || !fact.native.lexical || !fact.native.vector || !Array.isArray(fact.native.resource_refusals) || !fact.native.accounting ||
-      fact.state === "active" && (!validSources(fact.incumbent) || fact.incumbent.length > 16 ||
-        !validSources(fact.eligible) || fact.eligible.length > 32 ||
+      fact.state === "active" && (!validSources(fact.incumbent) || fact.incumbent.length > rootCeiling ||
+        !validSources(fact.eligible) || fact.eligible.length > 2 * rootCeiling ||
         context.source_id !== null && fact.eligible.some(source => source.source_id !== context.source_id))) {
     return { status: "unavailable", reason: "inventory_invalid" };
   }
@@ -224,6 +225,8 @@ export async function captureRecallPool({ row, query, observation, generation, c
     task_observation_inventory: { status: "unavailable", reason: "ordinary_observation_missing" } };
   if (query.pages[0]?.request.scope_class !== "project") return { status: "unavailable", issues: ["unsupported_scope"],
     task_observation_inventory: { status: "unavailable", reason: "unsupported_scope" } };
+  const rootCeiling = (query.pages[0].request.response_view === "passage"
+    ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE).max_roots;
   if (observation.observations.some(frame => frame.events.some(event =>
     event.kind === "source_query_vector" && event.data?.status === "available"))) await warmCjkSegmentation();
   return withRecallSnapshot(row, snapshot => {
@@ -251,7 +254,7 @@ export async function captureRecallPool({ row, query, observation, generation, c
     if (rejected.length > 0) issues.push("ordinary_capture_frame_rejected");
     if (nomination === undefined) issues.push("field_nomination_not_observed");
     else if (nomination.result === null) issues.push("native_nomination_unavailable");
-    if (nominated.length > 16) issues.push("native_nomination_exceeds_bound");
+    if (nominated.length > rootCeiling) issues.push("native_nomination_exceeds_bound");
     if (nominated.some(item => !inventory.has(item.source.target.root_id))) issues.push("nominated_root_metadata_unavailable");
     if (observation.observations.some(frame => frame.dropped_events > 0)) issues.push("native_progress_events_dropped");
     const templateEvents = events.filter(event => event.kind === "source_index_acquisition"
@@ -382,7 +385,7 @@ export async function captureRecallPool({ row, query, observation, generation, c
     return { status: issues.length ? "partial" : "captured", issues, observation_status: observation.status,
       source_revision: query.snapshot_identity, generation, routes: routeRows(events, inventory, witness),
       route_phases: events.filter(event => event.kind === "source_index_routes").map(event => event.data),
-      task_observation_inventory: taskInventory(events, observation, rejected),
+      task_observation_inventory: taskInventory(events, observation, rejected, rootCeiling),
       pool: nominated.map(item => ({ ...item, host: sourceFact(inventory.get(item.source.target.root_id)) })), rejected_frames: rejected,
       access_orders: orders, page_metadata: pageMetadata, page_attempts: pageAttempts, witness,
       source_template_restoration: {

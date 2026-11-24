@@ -58,6 +58,7 @@ import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execu
 import { attachIncurredExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { captureRecallData, captureRecallRequest, withRecallEnvironment } from "./captured-recall-request.js";
 import { CoreError } from "../../shared/errors.js";
+import { PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS } from "../../shared/recall-policy.js";
 import { RECALL_RETENTION_TTL_MS } from "./recall-execution-retention.js";
 import { startRequestCost, type RequestCostLedger } from "./request-cost-ledger.js";
 import { restoredFieldFootprint, retainedFieldLevels, stampRetainedFieldLevel, thisRequestObservedWork } from "./request-cost-engine-snapshot.js";
@@ -302,7 +303,11 @@ export function runConditionalFieldRecallWithReceipt(
       // Both immediate and deferred issuance validate the generation again.
       // Neither validation may borrow work already spent by the field.
       : { budget: reserveSnapshotPinWork(reserveSnapshotPinWork(capturedBudget).budget).budget }),
-    requested_budget: requestedBudget
+    requested_budget: requestedBudget,
+    ...(captured.request.response_view === "passage" && captured.request.delivery_budget === undefined
+      ? { delivery_budget: { max_total_tokens: PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS,
+        max_encoded_bytes: requestedBudget.memory_bytes } }
+      : {})
   });
   const hasEvidenceConditions =
     (input.interpretation_proposal?.evidence_conditions?.length ?? 0) >= 1;
@@ -446,6 +451,8 @@ function runCompiledConditionalFieldRecall(
     readers: input.readers,
     observe_source_association: input.observe_source_association,
     cost,
+    initial_passage_page: input.response_view === "passage" && input.continuation == null
+      && input.payload_continuation === undefined,
     on_atomic_work_block: recordWorkBlock,
     on_retained_progress: () => { observationAdvanced = true; },
     on_reused_cost_owner: (owner) => { reusedCostOwner = owner; },
@@ -570,12 +577,15 @@ function buildRecallRequest(
   };
   const now = context.now();
   const policy = params.policyOverride ?? context.buildDefaultPolicy(params.strategy, params.taskSurface.runtime_id, now);
+  const isPassage = extra.response_view === "passage";
   const scopeFilter = policy.coarse_filter.deterministic_match.scope_filter;
   const queryText = extra.queryText ?? normalizeQueryText(params.taskSurface.display_name) ?? "";
   const pageBudget = extra.pageBudget
     ?? extra.budget?.page_budget
     ?? params.policyOverride?.fine_assessment.budgets.max_entries
     ?? 30;
+  const maxTotalTokens = isPassage && params.policyOverride === undefined
+    ? PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS : policy.fine_assessment.budgets.max_total_tokens;
   const snapshotId = validSnapshot(params.snapshotDigest) ?? snapshotIdFromPin(params.workspaceId, undefined);
   const continued = extra.continuation;
   const clock = captureEffectiveAsOf(extra.interpretationClock
@@ -585,7 +595,7 @@ function buildRecallRequest(
   return {
     workspace_id: params.workspaceId,
     query_text: queryText,
-    delivery_budget: extra.delivery_budget ?? { max_total_tokens: policy.fine_assessment.budgets.max_total_tokens,
+    delivery_budget: extra.delivery_budget ?? { max_total_tokens: maxTotalTokens,
       max_encoded_bytes: extra.budget?.memory_bytes ?? DEFAULT_MEMORY_BYTES },
     budget: extra.budget ?? {
       schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,

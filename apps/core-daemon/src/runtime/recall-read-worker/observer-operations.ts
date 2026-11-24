@@ -35,7 +35,7 @@ import { sourceRootReaders } from "./source-root-readers.js";
 import type { ConditionalFieldRecallWorkerPayload } from "./protocol.js";
 import type { RecallReadWorkerRuntime } from "./runtime.js";
 import { prepareWorkerDelivery } from "./prepared-delivery.js";
-import { MEMBER_INDEX_OVERFLOW, renderPageMemberIndexWithAttribution, type MemberIndexInputs } from "./member-index.js";
+import { MEMBER_INDEX_OVERFLOW, MEMBER_INDEX_ROOTS, renderPageMemberIndexWithAttribution, type MemberIndexInputs } from "./member-index.js";
 import { resolveVisibleMemberContinuity } from "./member-index-continuity.js";
 import { sourceSemanticAcquisitionOutcome } from "./source-semantic-index-acquisition.js";
 import { taskInterpretationReader } from "./source-semantic-discovery.js";
@@ -44,10 +44,14 @@ import { capturePassageFitRequest } from "./passage-fit-request.js";
 
 const readersByRuntime = new WeakMap<RecallReadWorkerRuntime, Readonly<{ version: number; readers: ObserverReaders }>>();
 
-/** One nomination allowance for the field's source-index frontier. */
+/** Nomination allowances for the field's source-index frontier. */
 export const NATIVE_SOURCE_NOMINATION_ALLOWANCE = Object.freeze({
   max_attempts: 128, max_roots: 16, max_vector_windows: 4096
 } as const);
+export const PASSAGE_SOURCE_NOMINATION_ALLOWANCE = Object.freeze({
+  max_attempts: 128, max_roots: 24, max_vector_windows: 4096
+} as const);
+const PASSAGE_MEMBER_INDEX_OVERFLOW = MEMBER_INDEX_ROOTS - PASSAGE_SOURCE_NOMINATION_ALLOWANCE.max_roots;
 
 /** Structural discovery policy shared between live worker dispatch and passage-fit replay. */
 export const WORKER_STRUCTURAL_DISCOVERY = "member_index" as const;
@@ -96,8 +100,9 @@ export function runConditionalFieldWorkerRecall(
   const observer = adapters.observer;
   observer?.queryVector(payload.prepared_query?.vector);
   const firstPage = payload.continuation == null && payload.payload_continuation === undefined;
+  const isPassage = payload.response_view === "passage";
   const assembled = reserved.permitted && payload.cancelled !== true
-    ? workerReaders(runtime, payload, adapters.readers, observer, firstPage) : undefined;
+    ? workerReaders(runtime, payload, adapters.readers, observer, firstPage, isPassage) : undefined;
   const readers: ObserverReaders = assembled?.readers ?? {};
   let governance = payload.governance;
   const snapshotId = "snapshotPin" in readers && readers.snapshotPin !== undefined
@@ -111,7 +116,6 @@ export function runConditionalFieldWorkerRecall(
     || governance.binding.snapshot_id !== snapshotId || governance.binding.as_of !== payload.as_of)) {
     throw new Error("conditional field governance snapshot mismatch");
   }
-  const isPassage = payload.response_view === "passage";
   const authorizedScopes = authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes;
   const inReadSnapshot = <T>(fn: () => T): T =>
     runtime.database.connection.inTransaction ? fn() : runtime.database.connection.transaction(fn)();
@@ -254,11 +258,11 @@ export function runConditionalFieldWorkerRecall(
 
 /** Reuse compiled DB readers per runtime connection version, swapping only query-bound nomination. */
 function workerReaders(runtime: RecallReadWorkerRuntime, payload: ConditionalFieldRecallWorkerPayload,
-  injected: ObserverReaders | undefined, observer: SourceSemanticObserver | undefined, firstPage: boolean) {
+  injected: ObserverReaders | undefined, observer: SourceSemanticObserver | undefined, firstPage: boolean, isPassage: boolean) {
   let memberInputs: MemberIndexInputs | undefined;
   const shared = injected ?? readersFor(runtime);
   const base: ObserverReaders = injected !== undefined
-    || (payload.prepared_query === undefined && observer === undefined && !firstPage)
+    || (payload.prepared_query === undefined && observer === undefined && !firstPage && !isPassage)
     ? shared
     : {
       ...shared,
@@ -269,7 +273,8 @@ function workerReaders(runtime: RecallReadWorkerRuntime, payload: ConditionalFie
         observer,
         "allowance",
         payload.prepared_query?.evidence,
-        firstPage ? inputs => { memberInputs ??= inputs; } : undefined
+        firstPage ? inputs => { memberInputs ??= inputs; } : undefined,
+        isPassage
       )
     };
   const readers: ObserverReaders = observer === undefined || base.nominateSources === undefined ? base : {
@@ -299,7 +304,7 @@ type PreparedEvidence = Parameters<typeof bindEvidenceDemands>[1];
 export function nominateNativeSources(database: StorageDatabase, input: NominationInput,
   queryVector: SourceIndexQueryVector, observer?: SourceSemanticObserver,
   funding: AcquisitionFunding = "allowance", evidence?: PreparedEvidence,
-  onMemberIndex?: (inputs: MemberIndexInputs) => void): NativeSourceNomination {
+  onMemberIndex?: (inputs: MemberIndexInputs) => void, isPassage = false): NativeSourceNomination {
   const repository = new SqliteSourceIndexRepository(database, fieldContractSha256, { captureReadTargets: true });
   const acquisition = new SourceIndexAcquisition(repository, fieldContractSha256);
   const admit: Parameters<SourceIndexAcquisition["nominateWithWitness"]>[1] = (scope, source) => {
@@ -307,7 +312,7 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
     catch { return "denied" as const; }
   };
   const fields = { workspace_id: input.workspaceId, vector: queryVector,
-    allowance: NATIVE_SOURCE_NOMINATION_ALLOWANCE,
+    allowance: isPassage ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE,
     ...(input.questionTime === undefined ? {} : { question_time: input.questionTime }),
     ...(input.sourceTemplate === undefined ? {} : { source_template: input.sourceTemplate }),
     ...(input.sourceTaskObservation === undefined ? {} : { source_task_observation: input.sourceTaskObservation }) };
@@ -338,7 +343,8 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
           return bytes;
         }
       }, observer === undefined ? undefined : input.sourceId,
-      invocation === "original" && capacity !== undefined ? MEMBER_INDEX_OVERFLOW : 0);
+      invocation === "original" && capacity !== undefined
+        ? (isPassage ? PASSAGE_MEMBER_INDEX_OVERFLOW : MEMBER_INDEX_OVERFLOW) : 0);
     meter.charge(capture.result.resources.work, capture.result.resources.memory_bytes, "source native acquisition");
     return capture;
   };

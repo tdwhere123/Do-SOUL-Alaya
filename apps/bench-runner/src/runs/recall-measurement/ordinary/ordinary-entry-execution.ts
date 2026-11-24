@@ -60,7 +60,7 @@ export async function executeOrdinaryRecallEntry(value: unknown, capture?: Captu
     assertOrdinaryEntryOutputRoot(input.root, config);
     const output = join(input.root, "ordinary-entry.json");
     return withSnapshotPublishLock(output, async () => {
-      const mapped = mapConfig(config, input.max_results);
+      const mapped = mapConfig(config, input);
       // The current reader keeps its historical identity; only a declared other reader binds.
       const reader = input.reader ?? "current", identity = chainIdentity({ contract: ORDINARY_RECALL_ENTRY_CONTRACT,
         config, mapping: mapped, queries: input.queries, ...(reader === "current" ? {} : { reader }),
@@ -89,13 +89,17 @@ export async function executeOrdinaryRecallEntry(value: unknown, capture?: Captu
   return scope === undefined ? operation() : trackBenchOperation(scope, operation);
 }
 
-function mapConfig(config: SemanticChainConfig, maxResults?: number): OrdinaryRecallMapping {
+function mapConfig(config: SemanticChainConfig, input: OrdinaryRecallEntryInput): OrdinaryRecallMapping {
   const scope = mapOrdinaryRecallScope(config.authorized_scopes);
   const unmapped_dimensions = [...ORDINARY_RECALL_UNMAPPED_DIMENSIONS];
   if (scope.status === "not_run") return { status: "not_run", reason: scope.reason, unmapped_dimensions };
+  const maxResults = input.max_results ?? (input.response_view === "passage"
+    ? buildOrdinaryRecallRequest({ query: input.queries[0]!.original_query, scope_class: scope.scope_class,
+      source_observed_at: config.interpretation_clock, response_view: "passage" }).max_results
+    : ORDINARY_RECALL_PUBLIC_PAGE_SLOTS);
   return {
     status: "mapped", scope_class: scope.scope_class,
-    max_results: maxResults ?? ORDINARY_RECALL_PUBLIC_PAGE_SLOTS,
+    max_results: maxResults,
     observed_slot_target: ORDINARY_RECALL_OBSERVED_SLOT_TARGET, unmapped_dimensions
   };
 }

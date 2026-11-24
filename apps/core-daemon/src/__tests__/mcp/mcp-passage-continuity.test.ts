@@ -596,7 +596,8 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
       async (fixture) => {
         const snapshotClient = await fixture.openClient();
         const tightHandler = createHandler(fixture.database, snapshotClient as never, 448);
-        const generousHandler = createHandler(fixture.database, snapshotClient as never);
+        // Leave room for the inline match without fitting the entire source in the base fragment.
+        const generousHandler = createHandler(fixture.database, snapshotClient as never, 3_000);
         const clientToServer = new PassThrough();
         const serverToClient = new PassThrough();
         const server = await runAlayaMcpStdioServer({

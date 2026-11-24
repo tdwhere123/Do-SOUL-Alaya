@@ -7,7 +7,7 @@ const isolation = await vi.hoisted(async () => {
 afterEach(() => { expect(isolation.violations).toEqual([]); vi.restoreAllMocks(); });
 afterAll(() => isolation.restore());
 import { RecallService, capableRecallConsumerDeclaration, fieldContractSha256 } from "@do-soul/alaya-core";
-import { SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema } from "@do-soul/alaya-protocol";
+import { SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
 import {
   SqliteEvidenceCapsuleRepo,
   SqliteFieldSourceRecordRepo,
@@ -129,5 +129,36 @@ it("lists further members once on the first page through real SQLite, built Work
         if (withStatement(source.id)) publishStatement(environment, published, `statement-${source.id}`);
       }
     } finally { environment.database.close({ optimize: false }); }
+  });
+}, 60_000);
+
+it("delivers the passage default from 24 nominated roots and shows 8 overflow roots through the worker", async () => {
+  const searchable = Array.from({ length: 34 }, (_, i) => ({
+    id: `short-root-${i}`, text: `Needle event at station ${i}.`, eventTime: CLOCK, vector: [1, 0, 0]
+  }));
+  await withIndexedSources(searchable, async fixture => {
+    const client = await fixture.openClient();
+    const service = new RecallService({ ...createDependencies().dependencies, now: () => CLOCK,
+      readSnapshot: client.readSnapshot, conditionalFieldPort: client.conditionalFieldPort,
+      activeConstraintsPort: client.activeConstraintsPort });
+    const handler = createMcpMemoryToolHandler({ ...createDeps(), now: () => CLOCK, recallService: service });
+    const call = async (max_results?: number) => {
+      const output = await handler.call({ toolName: "soul.recall", arguments: {
+        ...capableRecallConsumerDeclaration(), query: "needle", scope_class: "project",
+        response_view: "passage", result_kind_view: "source_only", ...(max_results === undefined ? {} : { max_results })
+      }, context: { workspaceId: WS, runId: "run-1", sessionId: "passage-width", agentTarget: "codex" } });
+      if (!output.ok) throw new Error(JSON.stringify(output.error));
+      return SoulRecallPassageResponseSchema.parse(output.output);
+    };
+
+    const first = await call();
+    const limited = await call(10);
+    expect(first.items).toHaveLength(24);
+    expect(limited.items).toHaveLength(10);
+    for (const page of [first, limited]) {
+      expect(page.directory?.filter(entry => entry.in_pool)).toHaveLength(24 - page.items.length);
+      expect(page.directory?.filter(entry => !entry.in_pool)).toHaveLength(8);
+      expect(page.items.length + (page.directory?.length ?? 0)).toBe(32);
+    }
   });
 }, 60_000);

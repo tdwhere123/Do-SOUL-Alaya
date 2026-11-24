@@ -755,6 +755,7 @@ it("replays multiple native membership windows and keeps the final page past ten
       config: fixture.config,
       root: join(fixture.root, "ordinary-entry-live-passage"),
       response_view: "passage",
+      max_results: 4,
       queries: [{ query_key: captured.query_key, original_query: captured.original_query }]
     },
     (_key, obs) => { passageObservations.push(obs); }
@@ -819,9 +820,9 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(driftedPool.issues).toContain("passage_live_output_mismatch");
 }, 120000);
 
-it("replays live passage captures cleanly when the snapshot has structural relations and an admitted evidence condition", async () => {
-  const texts = ["Aster", "Birch", "Cedar", "Dock", "Elm", "Fir", "Gum", "Hickory", "Iris", "Juniper", "Kite", "Larch"]
-    .map(name => `Project ${name} was mentioned.`);
+it("replays a wide settled passage from SQLite with structural relations and an admitted evidence condition", async () => {
+  const texts = ["Project Aster was mentioned.",
+    ...Array.from({ length: 23 }, (_, i) => `Project number ${i} was mentioned.`)];
   const fixture = await ordinaryIndexedSnapshot(texts);
   roots.push(fixture.root);
   const graph = await withHistoricalGraph(
@@ -845,7 +846,6 @@ it("replays live passage captures cleanly when the snapshot has structural relat
   expect(interpretation_proposal).toBeDefined();
   const input = {
     config: graph.graph,
-    max_results: 16,
     response_view: "passage" as const,
     queries: [{ query_key: query.query_key, original_query: query.original_query, interpretation_proposal }]
   };
@@ -866,6 +866,8 @@ it("replays live passage captures cleanly when the snapshot has structural relat
     pages: captured.pages.map(p => ({ obs: p.observation, occ: p.occupied_slots, comp: p.passage_output?.completeness, dir: p.passage_output?.directory?.length }))
   })).toBe("complete");
   expect(plain.status).toBe("complete");
+  expect(capturedExecution.mapping).toMatchObject({ max_results: 24 });
+  expect(captured.pages[0]?.passage_output?.items.length).toBeGreaterThan(16);
   expect(captured.pages[0]?.passage_output?.completeness?.interpretation_coverage).toBe("open");
   expect(captured.pages[0]?.passage_output?.directory?.some(
     entry => entry.in_pool === false && entry.line.includes("Follow-up authored neighbor note.")

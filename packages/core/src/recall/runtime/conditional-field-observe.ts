@@ -83,9 +83,11 @@ export type ObserveFieldInput = Readonly<{
   readonly repeated_setup_work?: number;
   /** Payload expansion owes the restored frontier, not a new observation round. */
   readonly payload_expansion?: boolean;
+  readonly initial_passage_page?: boolean;
 }>;
 
 const MAX_FINALIZATION_MEMORY_BYTES = 65_536;
+const MAX_PASSAGE_FINALIZATION_MEMORY_BYTES = 3 * MAX_FINALIZATION_MEMORY_BYTES;
 
 export function observeField(
   interpretation: QueryInterpretation,
@@ -98,8 +100,11 @@ export function observeField(
   );
   let initial = startObservedField(interpretation, input, residuals);
   const initialWork = initial.remaining_exploration + initial.remaining_reserve;
-  // Use the field's existing finalization reserve, not a second acquisition quota.
-  const finalizationBytes = Math.min(initial.remaining_memory_bytes, MAX_FINALIZATION_MEMORY_BYTES,
+  // A wider passage page must leave room for grounding, hydration and the delivery
+  // ledger before observation can spend the field's remaining memory.
+  const finalizationLimit = input.initial_passage_page === true
+    ? MAX_PASSAGE_FINALIZATION_MEMORY_BYTES : MAX_FINALIZATION_MEMORY_BYTES;
+  const finalizationBytes = Math.min(initial.remaining_memory_bytes, finalizationLimit,
     Math.max(0, Math.floor((input.budget.memory_bytes - input.budget.min_envelope) / 4)));
   initial = { ...initial, remaining_memory_bytes: initial.remaining_memory_bytes - finalizationBytes };
   if (interpretation.view.enumeration_policy === "native_query" && !input.cancelled

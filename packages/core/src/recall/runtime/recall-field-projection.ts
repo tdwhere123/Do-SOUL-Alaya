@@ -487,6 +487,11 @@ function projectMembershipCandidate(context: ProjectionContext) {
   const groundingReferences = groundingInputUnchanged ? priorGroundingReferences
     : [state.seeds, state.transitions, state.derivations, state.transition_derivations];
   const blocked: { work?: Parameters<NonNullable<AcceptingProjectionInput["on_atomic_work_block"]>>[0] } = {};
+  const firstRetention = state.projection_progress === undefined;
+  const deliveryRetention: NonNullable<AcceptingProjectionInput["delivery_retention"]> = members => ({
+    required_bytes: quoteIndexDeliveryRetention(context.projectionProgress.delivered_entries, members, firstRetention),
+    releasable_bytes: payload.releasableSourceBytes
+  });
   const projected = cost.time("index", () => projectAcceptingIndex({
     snapshot,
     binding_contexts: state.binding_contexts,
@@ -541,9 +546,7 @@ function projectMembershipCandidate(context: ProjectionContext) {
       retained = { ...retained, ...remainingWorkFields(state, remaining) };
     },
     on_atomic_work_block: block => { blocked.work = block; },
-    delivery_retention: members => ({ required_bytes: quoteIndexDeliveryRetention(
-      context.projectionProgress.delivered_entries, members, state.projection_progress === undefined),
-      releasable_bytes: payload.releasableSourceBytes }),
+    delivery_retention: deliveryRetention,
     support: state.support,
     expires_at: input.expires_at,
     as_of: input.as_of,
@@ -552,10 +555,17 @@ function projectMembershipCandidate(context: ProjectionContext) {
     payload_work_per_entry: MEMORY_PAYLOAD_READ_RESERVE,
     // Truncated source chunks stay retryable so payload_continuation can fetch the next offset.
     finalize_payload: (entries, allowance) => cost.time("payload", () => {
+      // Reserve the passage membership ledger before source hydration can spend its bytes.
+      const hold = input.response_view === "passage"
+        ? Math.min(payload.remainingMemoryBytes, deliveryRetention(entries).required_bytes) : 0;
+      payload.remainingMemoryBytes -= hold;
       try {
         const result = payload.finalize(entries, allowance);
-        return { ...result, remaining_memory_bytes: payload.remainingMemoryBytes };
-      } finally { cost.add("payload", payload.takeWork()); }
+        return { ...result, remaining_memory_bytes: payload.remainingMemoryBytes + hold };
+      } finally {
+        payload.remainingMemoryBytes += hold;
+        cost.add("payload", payload.takeWork());
+      }
     }),
     prior_continuation: input.continuation == null
       ? null
@@ -583,7 +593,7 @@ function projectMembershipCandidate(context: ProjectionContext) {
     withNavigationOrder(projected, navigation)), interpretation),
   projected, navigation, projectionProgress, payload, framing, work_block: blocked.work,
   retained: { ...retained, remaining_memory_bytes: payload.remainingMemoryBytes },
-  first_retention: state.projection_progress === undefined };
+  first_retention: firstRetention };
 }
 
 /** A bound root without a captured catalog position leaves navigation non-total.

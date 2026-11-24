@@ -14,7 +14,7 @@ import { CoreError } from "../shared/errors.js";
 import { agreedQuestionTimeHeadPrefix, collectQuestionTimeIndexMembers, interleaveThreeWayIndexMembers, preferQuestionTime,
   rankOverflowVectorCandidates, recordOverflowVectorCandidate, recordedQuestionTime,
   type QuestionTimeIndexMemberPrefix, type ScoredVectorRoot, type SourcePreferenceRetention } from "./question-time-preference.js";
-import { validateInput } from "./source-index-acquisition-input.js";
+import { validateInput, WITNESSED_SOURCE_INDEX_ROOT_CEILING } from "./source-index-acquisition-input.js";
 import { collapseStatementCandidates, evidenceWindow, StatementKeyRetention, quoteStatementAssociation, type EvidenceDemands,
   type StatementAssociation } from "./statement-association.js";
 import { quoteStatementParetoExchange } from "./statement-pareto-exchange.js";
@@ -101,7 +101,7 @@ export class SourceIndexAcquisition {
   public nominateWithWitness(input: SourceIndexAcquisitionInput, admitScope: SourceIndexScopeAdmission,
     view: "original" | "hint" = "original", observer?: SourceIndexAcquisitionObserver, associate?: EvidenceDemands,
     preferenceRetention?: SourcePreferenceRetention, observationSourceId?: string, indexMembers = 0) {
-    validateInput(input, admitScope);
+    validateInput(input, admitScope, WITNESSED_SOURCE_INDEX_ROOT_CEILING);
     const retained: SourceSemanticNominationOccurrence[] = [];
     const query = new AcquisitionQuery(this.repository, this.sha256, input, admitScope, undefined,
       observer, { view, grouped: false, retained, progress: { lexical: 0, vector: 0 }, associate: view === "original" ? associate : undefined,

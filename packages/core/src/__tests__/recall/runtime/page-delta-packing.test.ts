@@ -786,6 +786,25 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     expect(tinyPage1.index.entries).toHaveLength(17);
   });
 
+  it("packs 24 passage entries with page delta while the same legacy request packs 16", () => {
+    const roots = Array.from({ length: 24 }, (_, idx) => {
+      const body = `needle s${String(idx).padStart(2, "0")} ${"a".repeat(108)}`;
+      return { id: `wide-${idx}`, body, messages: [Buffer.byteLength(body)] };
+    });
+    const request = {
+      budget: defaultBudget({ page_budget: 24 }),
+      delivery_budget: { max_total_tokens: 6_000, max_encoded_bytes: 1_000_000 }
+    };
+    const passage = runConditionalFieldRecallWithReceipt(makeRequest(makeReaders(roots), { ...request, response_view: "passage" }));
+    expect(passage.index.representation.disclosure_codec).toBe("page_delta");
+    expect(passage.index.entries).toHaveLength(24);
+    for (const response_view of ["full", "compact"] as const) {
+      const legacy = runConditionalFieldRecallWithReceipt(makeRequest(makeReaders(roots), { ...request, response_view }));
+      expect(legacy.index.representation.disclosure_codec).toBe("page_delta");
+      expect(legacy.index.entries).toHaveLength(16);
+    }
+  });
+
   it("prioritizes core match-reaching before widening slots 6..16 without double-reading SQLite, and leaves complete roots untouched", () => {
     const m1 = `needle lead ${"a".repeat(288)}`; // 300 B
     const m2 = `target match ${"b".repeat(487)}`; // 500 B -> end 800

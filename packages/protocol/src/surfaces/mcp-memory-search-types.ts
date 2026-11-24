@@ -342,6 +342,8 @@ export const SoulRecallPayloadContinuationSchema = z.union([
 ]);
 export type SoulRecallPayloadContinuation = z.infer<typeof SoulRecallPayloadContinuationSchema>;
 
+const PASSAGE_MEMORY_SEARCH_DEFAULT_MAX_RESULTS = 24;
+
 const SoulMemorySearchRequestShape = z
   .object({
     query: BoundedQuerySchema,
@@ -408,8 +410,11 @@ const SoulMemorySearchRequestShape = z
   .readonly();
 
 type SoulMemorySearchInput = z.input<typeof SoulMemorySearchRequestShape>;
-export const SoulMemorySearchRequestSchema = z.preprocess<unknown, typeof SoulMemorySearchRequestShape, SoulMemorySearchInput>((raw: unknown, context) => {
-  if (!isPlainRecord(raw)) return raw;
+export const SoulMemorySearchRequestSchema = z.preprocess<unknown, typeof SoulMemorySearchRequestShape, SoulMemorySearchInput>((input: unknown, context) => {
+  if (!isPlainRecord(input)) return input;
+  const raw = input.response_view === "passage" && input.max_results === undefined
+    ? { ...input, max_results: PASSAGE_MEMORY_SEARCH_DEFAULT_MAX_RESULTS }
+    : input;
   if (raw.interpretation_proposal !== undefined) {
     if (raw.query_coordinates !== undefined) {
       context.addIssue({

@@ -180,7 +180,18 @@ export * from "./shared/clamp.js";
 export * from "./shared/event-utils.js";
 export * from "./tooling/extension-descriptor-parsers.js";
 export * from "./manifestation/load-or-default-with-workspace-guard.js";
-export * from "./shared/recall-policy.js";
+export {
+  RECALL_TOTAL_CANDIDATE_CAP,
+  applyRecallPolicyEmbeddingState,
+  buildMemorySearchRecallPolicy,
+  buildRecallPolicy,
+  parseRecallPolicy,
+  resolveRecallPolicyFiltersFromSearchRequest,
+  type MemorySearchRecallPolicyInput,
+  type RecallPolicyBuilderInput,
+  type RecallPolicyEmbeddingStateInput,
+  type RecallPolicyFilterSpec
+} from "./shared/recall-policy.js";
 export * from "./manifestation/product-formation/defaults.js";
 export * from "./shared/stable-stringify.js";
 export * from "./shared/surface-uri.js";

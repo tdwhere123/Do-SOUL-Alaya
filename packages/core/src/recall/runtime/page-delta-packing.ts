@@ -14,6 +14,7 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import type { RequestCostLedger } from "./request-cost-ledger.js";
 
 const PAGE_DELTA_PREFIX_LIMIT = 16;
+const PASSAGE_PAGE_DELTA_PREFIX_LIMIT = 24;
 const CORE_MATCH_PRIORITY_SLOTS = 5;
 const MAX_MATCH_REACH_PASSES = 4;
 const MAX_RESIDUAL_NEXT_PASSES = 4;
@@ -73,7 +74,8 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
     return { candidate, packed: false };
   }
   const stampedIndex = candidate.payload.applyDeliveredSpans(candidate.index);
-  const prefixLimit = Math.min(PAGE_DELTA_PREFIX_LIMIT, stampedIndex.entries.length);
+  const prefixLimit = Math.min(input.response_view === "passage" ? PASSAGE_PAGE_DELTA_PREFIX_LIMIT : PAGE_DELTA_PREFIX_LIMIT,
+    stampedIndex.entries.length);
   const available = candidate.retained.remaining_exploration + candidate.retained.remaining_reserve;
   const stage1WorkBudget = Math.max(0, available - framingReserve(prefixLimit + 1));
   if (stage1WorkBudget < prefixLimit) return { candidate, packed: false };
@@ -200,7 +202,7 @@ function prepareMatchReachingPlan<TCandidate extends PackableMembershipCandidate
   const { stampedEntries, partitioned, prefixLimit, core, postStage1Work, deliveredEntries, cost, remainingWorkFields, projectAtWidth } = params;
   let candidate = params.candidate;
   const originalEntries = candidate.index.entries;
-  // Snapshot only the <=16 prefix entries that match-reaching or widening can touch.
+  // Snapshot only the prefix entries that match-reaching or widening can touch.
   const preCoreRestore = candidate.payload.snapshotDeliveredFragments(originalEntries.slice(0, prefixLimit));
   const reprojectWidth = originalEntries.length > core.j ? Math.min(prefixLimit, originalEntries.length) : 0;
   // Reserve framing + per-entry projection/payload hold for widened reprojection so optional match-reaching cannot starve it.
@@ -305,8 +307,8 @@ function partitionVirtualLiteralPages(
         cursor += fittedSlice.length;
         if (cursor >= firstVirtualWidth && runningDeltaBytes > maxTotalTokens) break;
       }
-      if (firstVirtualWidth === PAGE_DELTA_PREFIX_LIMIT && entries.length > PAGE_DELTA_PREFIX_LIMIT) {
-        const probeWidth = PAGE_DELTA_PREFIX_LIMIT + 1;
+      if (firstVirtualWidth === prefixLimit && entries.length > prefixLimit) {
+        const probeWidth = prefixLimit + 1;
         const probe = encodeIndexResults(
           virtualIndexSlice(stampedIndex, entries.slice(0, probeWidth)), payload.previews, maxTotalTokens,
           payload.sourceMetadata, () => ledger.charge(1, 0, "virtual page prefix limit probe"), undefined,

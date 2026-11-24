@@ -60,6 +60,7 @@ export function buildRecallPolicy(
     runtimeId: policyId,
     taskSurfaceId,
     maxResults: request.max_results,
+    responseView: request.response_view,
     filters,
     ...(deliveryPath === undefined ? {} : { deliveryPath })
   });
