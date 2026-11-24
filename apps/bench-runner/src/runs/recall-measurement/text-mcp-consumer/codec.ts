@@ -84,10 +84,13 @@ export function encodeTextMcpRequest(input: Readonly<{
 function answerDiscipline(callable: boolean, passage: boolean): string {
   if (!callable) return TEXT_MCP_ANSWER_DISCIPLINE;
   if (!passage) return TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE;
+  const baseRules = TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE.split("\n").slice(0, 4);
+  baseRules[2] =
+    "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `time=` header (its recorded event time), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.";
   return [
-    ...TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE.split("\n").slice(0, 4),
-    "4. Start with Recall. In passage view, use open_at to seek to a match and next_offset to read missing bytes. A directory statement is a clue to open its source.",
-    "5. Follow prev_label or next_label for listed neighbors. When has_prev_turn or has_next_turn is true, use adjacent_turns: 1|2 to read nearby turns. Keep earlier evidence and recall a focused bridge clue when needed."
+    ...baseRules,
+    "4. Start with Recall. In passage view, use `open_at=` to seek to a match and `next_offset=` to read missing bytes (pass as `start_offset`). `[DIRECTORY]` entries are derived navigation clues to open with `soul.open_pointer`, not complete primary evidence; treat `quoted(...)` / `User:` as the host capture role and verify named speakers inside the text.",
+    "5. Follow `prev_turn=` / `next_turn=` (or `prev=` / `next=`) for listed neighbors, and use `adjacent_turns: 1|2` when `has_prev=true` / `has_next=true` (or `prev_turn=` / `next_turn=`) indicates nearby turns. Keep earlier evidence and recall a focused bridge clue when needed."
   ].join("\n");
 }
 

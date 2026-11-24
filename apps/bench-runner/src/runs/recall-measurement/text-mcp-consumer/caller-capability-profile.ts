@@ -154,7 +154,7 @@ function projectCallableReadOnlyTool(
   }
   if (tool.name === "soul.open_pointer") {
     next.description = passage
-      ? 'Read passage text with response_view: "passage". Open by delivery_id and label, source_target, or object_id. Use start_offset: open_at for a match or next_offset for unread bytes. Follow prev_label/next_label or request adjacent_turns: 1|2 when has_prev_turn/has_next_turn is true.'
+      ? 'Read passage text with response_view: "passage". Open by delivery_id and label, source_target, or object_id. Use start_offset: open_at for a match or next_offset for unread bytes. Follow prev_turn/next_turn (or prev/next) or request adjacent_turns: 1|2 when has_prev=true/has_next=true.'
       :
       'Open a recalled passage or member_index entry via {"delivery_id": "...", "label": "R01"} (or "R17" from member_index), or source_target / object_id. When span.content_complete is false, pass start_offset: span.content_end. Use adjacent_turns: 1 | 2 for nearby turns. Read-only.';
     retainSchemaProperties(next, CALLABLE_OPEN_POINTER_FIELDS);
