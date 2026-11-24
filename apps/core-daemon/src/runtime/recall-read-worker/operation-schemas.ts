@@ -11,6 +11,7 @@ import {
   ConditionalFieldRecallPortResultSchema,
   ConditionalFieldRecallWorkerPayloadSchema,
   PassageEnrichmentItemSchema,
+  PassageProjectionChoiceSchema,
   type RecallReadWorkerOperation
 } from "./protocol.js";
 
@@ -20,6 +21,7 @@ const AcknowledgeSchema = z.object({
   issued_entry_ids: z.array(z.string()).readonly(),
   previews: z.record(z.string(), z.string()),
   passage_enrichment: z.record(z.string(), PassageEnrichmentItemSchema).nullable().optional(),
+  passage_projection: PassageProjectionChoiceSchema.optional(),
   settlement: z.instanceof(SharedArrayBuffer)
     .refine(buffer => buffer.byteLength === Int32Array.BYTES_PER_ELEMENT).optional()
 }).strict();

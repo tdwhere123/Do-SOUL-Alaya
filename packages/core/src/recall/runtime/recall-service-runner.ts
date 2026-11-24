@@ -13,6 +13,7 @@ import {
   type RecallMemberIndexLine
 } from "@do-soul/alaya-protocol";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
+import type { PassageProjectionChoice } from "./passage-match-replay.js";
 import {
   compileConditionalFieldQuery,
   continuationViewMismatch,
@@ -105,7 +106,8 @@ export type ConditionalFieldRecallResult = RecallResult & Readonly<{
   readonly acknowledge_delivery?: (
     index: InformationIndex,
     previews: ReadonlyMap<string, string>,
-    passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null
+    passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null,
+    passageProjection?: PassageProjectionChoice
   ) => Promise<void>;
   readonly discard_delivery?: () => Promise<void>;
 }>;
@@ -131,7 +133,8 @@ export type ConditionalFieldRecallPort = Readonly<{
     index: InformationIndex,
     previews: ReadonlyMap<string, string>,
     signal?: AbortSignal,
-    passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null
+    passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null,
+    passageProjection?: PassageProjectionChoice
   ): Promise<ConditionalFieldExecutionReceipt | void>;
   discard?(preparationId: string): Promise<void>;
   recall(
@@ -200,9 +203,11 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         if (response.preparation_id !== undefined) {
           const preparationId = response.preparation_id;
           if (port.acknowledge === undefined || port.discard === undefined) throw new Error("Recall delivery acknowledgment port missing");
-          acknowledge = async (issued, captured, settledEnrichment) => {
+          acknowledge = async (issued, captured, settledEnrichment, passageProjection) => {
             params.abortSignal?.throwIfAborted();
-            const settled = await port.acknowledge!(preparationId, issued, captured, params.abortSignal, settledEnrichment);
+            const settled = await port.acknowledge!(
+              preparationId, issued, captured, params.abortSignal, settledEnrichment, passageProjection
+            );
             if (settled !== undefined && executionReceipt !== undefined) Object.assign(executionReceipt, settled);
           };
           discard = async () => { await port.discard!(preparationId); };

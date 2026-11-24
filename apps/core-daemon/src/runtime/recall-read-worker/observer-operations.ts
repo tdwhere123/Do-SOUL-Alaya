@@ -177,14 +177,7 @@ export function runConditionalFieldWorkerRecall(
     ? captureIndexPassageEnrichment(executed.index)
     : undefined;
   const issuedDeliveryId = executed.delivery_id ?? issuedDeliveryIdOf(executed.index);
-  const preparationId = prepareWorkerDelivery(runtime, executed, source_metadata);
   const isPassage = payload.response_view === "passage";
-  observer?.event("field_page_metadata", "index", () => ({
-    entries: index.entries.map(entry => ({
-      entry, metadata: source_metadata[indexEntryCacheKey(entry)] ?? null
-    })),
-    ...(isPassage ? { preparation_id: preparationId } : {})
-  }));
   const memberInputs = firstPage ? assembled?.memberInputs() : undefined;
   const authorizedScopes = authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes;
   const inReadSnapshot = <T>(fn: () => T): T =>
@@ -216,6 +209,25 @@ export function runConditionalFieldWorkerRecall(
       continuity_by_label: continuity
     };
   });
+  const preparationId = prepareWorkerDelivery(
+    runtime,
+    executed,
+    source_metadata,
+    isPassage
+      ? {
+          ...(member_index === undefined || member_index.length === 0 ? {} : { member_index }),
+          ...(continuity_by_label === undefined || Object.keys(continuity_by_label).length === 0 ? {} : { continuity_by_label }),
+          ...(directory_attribution_by_label === undefined || Object.keys(directory_attribution_by_label).length === 0
+            ? {} : { directory_attribution_by_label })
+        }
+      : undefined
+  );
+  observer?.event("field_page_metadata", "index", () => ({
+    entries: index.entries.map(entry => ({
+      entry, metadata: source_metadata[indexEntryCacheKey(entry)] ?? null
+    })),
+    ...(isPassage ? { preparation_id: preparationId } : {})
+  }));
   return {
     execution_receipt: executed.execution_receipt,
     index,

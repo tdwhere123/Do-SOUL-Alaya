@@ -491,16 +491,57 @@ it("replays multiple native membership windows and keeps the final page past ten
   expect(replayWithEnrichment.passage_enrichment).toEqual(targetAttempt.passage_enrichment);
 
   // Tamper 1: Equal-length fragment text substitution (identical UTF-8 byte lengths, different content) -> REJECTED!
+  const fragMaxTokens = Math.max(firstAttempt.request.delivery_budget.max_total_tokens, usedRowBytes + 2048);
+  const fragRequest = {
+    ...firstAttempt.request,
+    delivery_budget: {
+      ...firstAttempt.request.delivery_budget,
+      max_total_tokens: fragMaxTokens
+    }
+  };
+  const fragBaseResults = encodeIndexResults(
+    firstAttempt.index,
+    new Map(firstAttempt.previews),
+    fragMaxTokens,
+    firstAttempt.metadata,
+    undefined,
+    undefined,
+    {
+      dependency_byte_limit: Number.MAX_SAFE_INTEGER,
+      ...(firstAttempt.first_recorded_message_only ? { first_recorded_message_only: true } : {})
+    }
+  );
+  const fragBaseWire = encodeRecallPageResponse({
+    delivery_id: `delivery_${preparedDeliveryId(firstAttempt.request_digest, firstAttempt.index)}`,
+    index: firstAttempt.index,
+    results: fragBaseResults,
+    active_constraints: firstAttempt.request.governance?.constraints ?? [],
+    active_constraints_count: firstAttempt.request.governance?.total_count ?? null,
+    active_constraints_completeness: firstAttempt.request.governance?.completeness ?? "incomplete",
+    degradation_reason: null
+  });
+  const fragBasePassage = projectPassageRecallResponse(fragBaseWire);
+  const fragEnrichedPassage = projectPassageRecallResponse(fragBaseWire, { enrichmentByEntryKey: byEntryKey });
+  const fragEnrichedJson = JSON.stringify(fragEnrichedPassage);
+  const fragEnrichedText = renderPassageRecallText(fragEnrichedPassage);
+  const { open_at: _omitOpenAt, ...fragAttemptBase } = targetAttempt.passage_enrichment.attempts[0]!;
   const fragCapture = {
     ...structuredClone(targetAttempt.passage_enrichment),
+    settled_base: {
+      ...structuredClone(targetAttempt.passage_enrichment.settled_base),
+      bytes: Buffer.byteLength(JSON.stringify(fragBaseWire), "utf8"),
+      used_row_bytes: fragBaseResults.reduce((sum: number, r: { budget_state: { token_estimate: number } }) => sum + r.budget_state.token_estimate, 0),
+      base_passage_json_bytes: Buffer.byteLength(JSON.stringify(fragBasePassage), "utf8"),
+      base_passage_text_bytes: Buffer.byteLength(renderPassageRecallText(fragBasePassage), "utf8")
+    },
     allowance: {
       ...targetAttempt.passage_enrichment.allowance,
-      max_total_tokens: Math.max(firstAttempt.request.delivery_budget.max_total_tokens, usedRowBytes + 2048)
+      max_total_tokens: fragMaxTokens
     },
     by_entry_key: byEntryKey,
     attempts: [
       {
-        ...targetAttempt.passage_enrichment.attempts[0]!,
+        ...fragAttemptBase,
         accepted_fragment: {
           start_byte: fragStart,
           end_byte: fragEnd,
@@ -511,18 +552,11 @@ it("replays multiple native membership windows and keeps the final page past ten
     ],
     representation: {
       ...targetAttempt.passage_enrichment.representation,
-      final_passage_json_bytes: Buffer.byteLength(enrichedJson, "utf8"),
-      final_passage_text_bytes: Buffer.byteLength(enrichedText, "utf8"),
-      final_passage_sha256: fieldContractSha256(enrichedJson),
-      final_passage_text_sha256: fieldContractSha256(enrichedText),
+      final_passage_json_bytes: Buffer.byteLength(fragEnrichedJson, "utf8"),
+      final_passage_text_bytes: Buffer.byteLength(fragEnrichedText, "utf8"),
+      final_passage_sha256: fieldContractSha256(fragEnrichedJson),
+      final_passage_text_sha256: fieldContractSha256(fragEnrichedText),
       enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
-    }
-  };
-  const fragRequest = {
-    ...firstAttempt.request,
-    delivery_budget: {
-      ...firstAttempt.request.delivery_budget,
-      max_total_tokens: fragCapture.allowance.max_total_tokens
     }
   };
   expect(verifyPassageEnrichmentReplay(fragCapture, fragRequest, firstAttempt.request_digest).valid).toBe(true);

@@ -5,7 +5,11 @@ import {
   renderPassageRecallText,
   sourceEvidenceRootKey,
   stableCanonicalStringify,
-  type InformationIndex
+  type InformationIndex,
+  type PassageContinuity,
+  type PassageDirectoryAttribution,
+  type RecallMemberIndexLine,
+  type SoulMemorySearchDegradationReason
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
@@ -19,6 +23,25 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 type ProjectPassageRecallOptions = NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>;
 export type PassageItemEnrichment = NonNullable<ProjectPassageRecallOptions["enrichmentByEntryKey"]>[string];
 export type PassageItemEnrichmentFragment = NonNullable<PassageItemEnrichment["extra_fragments"]>[number];
+
+export type PassageProjectionChoice = Readonly<{
+  readonly include_directory: boolean;
+  readonly include_continuity: boolean;
+  readonly include_attribution: boolean;
+  readonly degradation_reason?: SoulMemorySearchDegradationReason | null;
+}>;
+
+type PassageSettledSurface = Readonly<{
+  readonly member_index?: readonly RecallMemberIndexLine[];
+  readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
+  readonly directory_attribution_by_label?: Readonly<Record<string, PassageDirectoryAttribution>>;
+  readonly degradation_reason?: SoulMemorySearchDegradationReason | null;
+}>;
+
+type PassageDeliverySettlement = Readonly<{
+  readonly passage_enrichment: Readonly<Record<string, PassageItemEnrichment>> | null;
+  readonly settled_surface?: PassageSettledSurface;
+}>;
 
 export type PassagePageEnrichmentAttempt = Readonly<{
   readonly entry_key: string;
@@ -67,6 +90,7 @@ export type PassageEnrichmentCapture = Readonly<{
   }>;
   readonly by_entry_key: Readonly<Record<string, PassageItemEnrichment>>;
   readonly attempts: readonly PassagePageEnrichmentAttempt[];
+  readonly settled_surface?: PassageSettledSurface;
   readonly representation: Readonly<{
     readonly response_view: "passage";
     readonly disclosure_codec: "default" | "page_delta";
@@ -297,16 +321,50 @@ function encodeSettledBaseWire(
   return { usedRowBytes, baseWire };
 }
 
-/** Reconcile a pre-ack passage enrichment capture with the exact enrichment acknowledged by the handler. */
+function applySettledSurfaceProjection(
+  baseWire: ReturnType<typeof encodeRecallPageResponse>,
+  settledSurface: PassageSettledSurface | undefined,
+  enrichmentByEntryKey?: Readonly<Record<string, PassageItemEnrichment>>
+) {
+  const wire = settledSurface === undefined
+    ? baseWire
+    : {
+        ...baseWire,
+        ...(settledSurface.degradation_reason === undefined ? {} : { degradation_reason: settledSurface.degradation_reason }),
+        ...(settledSurface.member_index === undefined || settledSurface.member_index.length === 0
+          ? {}
+          : { member_index: settledSurface.member_index })
+      };
+  const hasEnrichment = enrichmentByEntryKey !== undefined && Object.keys(enrichmentByEntryKey).length > 0;
+  const options: ProjectPassageRecallOptions = {
+    ...(settledSurface?.continuity_by_label === undefined ? {} : { continuityByLabel: settledSurface.continuity_by_label }),
+    ...(settledSurface?.directory_attribution_by_label === undefined
+      ? {}
+      : { directoryAttributionByLabel: settledSurface.directory_attribution_by_label }),
+    ...(hasEnrichment ? { enrichmentByEntryKey } : {})
+  };
+  return projectPassageRecallResponse(wire, Object.keys(options).length === 0 ? undefined : options);
+}
+
+/** Reconcile a pre-ack passage enrichment capture with the exact worker-authorized settlement acknowledged by the handler. */
 export function reconcileSettledPassageEnrichmentCapture(
   capture: PassageEnrichmentCapture,
-  settledEnrichment: Readonly<Record<string, PassageItemEnrichment>> | null,
+  settlement: PassageDeliverySettlement | Readonly<Record<string, PassageItemEnrichment>> | null,
   request: Pick<ConditionalFieldRecallRequest, "governance">,
   requestDigest: string
 ): PassageEnrichmentCapture {
-  const nextMap: Readonly<Record<string, PassageItemEnrichment>> = settledEnrichment === null
+  const isEnvelope =
+    settlement !== null &&
+    typeof settlement === "object" &&
+    "passage_enrichment" in settlement &&
+    (settlement.passage_enrichment === null || typeof settlement.passage_enrichment === "object");
+  const rawEnrichment = isEnvelope
+    ? (settlement as PassageDeliverySettlement).passage_enrichment
+    : (settlement as Readonly<Record<string, PassageItemEnrichment>> | null);
+  const settledSurface = isEnvelope ? (settlement as PassageDeliverySettlement).settled_surface : capture.settled_surface;
+  const nextMap: Readonly<Record<string, PassageItemEnrichment>> = rawEnrichment === null
     ? {}
-    : structuredClone(settledEnrichment);
+    : structuredClone(rawEnrichment);
   if (!isPassageEnrichmentSubset(nextMap, capture.by_entry_key)) {
     throw new CoreError("CONFLICT", "settled passage_enrichment is not a subset of captured enrichment");
   }
@@ -318,15 +376,13 @@ export function reconcileSettledPassageEnrichmentCapture(
     request,
     requestDigest
   );
-  const finalPassage = projectPassageRecallResponse(
-    baseWire,
-    Object.keys(nextMap).length === 0 ? undefined : { enrichmentByEntryKey: nextMap }
-  );
+  const finalPassage = applySettledSurfaceProjection(baseWire, settledSurface, nextMap);
   const finalJson = JSON.stringify(finalPassage);
   const finalText = renderPassageRecallText(finalPassage);
   return {
     ...capture,
     by_entry_key: nextMap,
+    ...(settledSurface === undefined ? {} : { settled_surface: structuredClone(settledSurface) }),
     representation: {
       ...representation,
       final_passage_json_bytes: Buffer.byteLength(finalJson, "utf8"),
@@ -426,6 +482,38 @@ function verifyEnrichmentEntriesAgainstAttempts(
     if (attemptByKey.has(attempt.entry_key)) {
       return "passage_enrichment duplicate attempt entry_key";
     }
+    const entry = entryByKey.get(attempt.entry_key);
+    if (entry === undefined) {
+      return "passage_enrichment attempt references unknown index entry";
+    }
+    if (entry.target.kind !== "source_evidence" || entry.target.root_id !== attempt.root_id || entry.target.span === undefined) {
+      return "passage_enrichment attempt target differs from index entry";
+    }
+    if (
+      attempt.base_span.content_start !== entry.target.span.content_start ||
+      attempt.base_span.content_end !== entry.target.span.content_end
+    ) {
+      return "passage_enrichment attempt base_span differs from index entry";
+    }
+    if (attempt.open_at !== undefined) {
+      const occ = attempt.verified_occurrence;
+      if (occ === undefined || attempt.open_at < occ.start_byte || attempt.open_at >= occ.end_byte) {
+        return "passage_enrichment attempt open_at outside verified_occurrence";
+      }
+    }
+    if (attempt.accepted_fragment !== undefined) {
+      const occ = attempt.verified_occurrence;
+      const frag = attempt.accepted_fragment;
+      if (
+        occ === undefined ||
+        frag.bytes <= 0 ||
+        frag.end_byte - frag.start_byte !== frag.bytes ||
+        frag.start_byte < occ.start_byte ||
+        frag.end_byte > occ.end_byte
+      ) {
+        return "passage_enrichment attempt accepted_fragment outside verified_occurrence";
+      }
+    }
     attemptByKey.set(attempt.entry_key, attempt);
   }
   const fragmentsByRoot = new Map<string, number>();
@@ -433,6 +521,10 @@ function verifyEnrichmentEntriesAgainstAttempts(
     const entry = entryByKey.get(entryKey);
     if (entry === undefined) {
       return "passage_enrichment references unknown index entry";
+    }
+    const hasFrags = entryEnrich.extra_fragments !== undefined && entryEnrich.extra_fragments.length > 0;
+    if (entryEnrich.open_at === undefined && !hasFrags) {
+      return "passage_enrichment entry is empty";
     }
     const attempt = attemptByKey.get(entryKey);
     if (attempt === undefined) {
@@ -443,18 +535,18 @@ function verifyEnrichmentEntriesAgainstAttempts(
     }
     const occ = attempt.verified_occurrence;
     if (entryEnrich.open_at !== undefined) {
-      if (attempt.open_at !== undefined && entryEnrich.open_at !== attempt.open_at) {
+      if (attempt.open_at === undefined || entryEnrich.open_at !== attempt.open_at) {
         return "passage_enrichment open_at differs from attempt";
       }
       if (entryEnrich.open_at < occ.start_byte || entryEnrich.open_at >= occ.end_byte) {
         return "passage_enrichment open_at outside verified_occurrence";
       }
     }
-    if (entryEnrich.extra_fragments !== undefined && entryEnrich.extra_fragments.length > 0) {
-      if (entryEnrich.extra_fragments.length > 1 || attempt.accepted_fragment === undefined) {
+    if (hasFrags) {
+      if (entryEnrich.extra_fragments!.length > 1 || attempt.accepted_fragment === undefined) {
         return "passage_enrichment fragment missing accepted_fragment attempt";
       }
-      const frag = entryEnrich.extra_fragments[0]!;
+      const frag = entryEnrich.extra_fragments![0]!;
       const expected = attempt.accepted_fragment;
       if (
         frag.start_byte !== expected.start_byte ||
@@ -490,7 +582,7 @@ export function verifyPassageEnrichmentReplay(
   expectedFit?: ExpectedPassageReplayFit
 ): Readonly<{ readonly valid: true; readonly passage: ReturnType<typeof projectPassageRecallResponse> } | { readonly valid: false; readonly reason: string }> {
   try {
-    const { settled_base, allowance, by_entry_key, attempts, representation } = capture;
+    const { settled_base, allowance, by_entry_key, attempts, settled_surface, representation } = capture;
     if (representation.response_view !== "passage") {
       return { valid: false, reason: "invalid passage_enrichment representation view" };
     }
@@ -506,6 +598,10 @@ export function verifyPassageEnrichmentReplay(
     if (usedRowBytes !== settled_base.used_row_bytes) {
       return { valid: false, reason: "passage_enrichment settled_base used_row_bytes mismatch" };
     }
+    const encodedSettledBytes = Buffer.byteLength(JSON.stringify(baseWire), "utf8");
+    if (settled_base.bytes !== encodedSettledBytes) {
+      return { valid: false, reason: "passage_enrichment settled_base bytes differ from encoded wire" };
+    }
     const basePassage = projectPassageRecallResponse(baseWire);
     const baseJsonBytes = Buffer.byteLength(JSON.stringify(basePassage), "utf8");
     const baseTextBytes = Buffer.byteLength(renderPassageRecallText(basePassage), "utf8");
@@ -517,8 +613,12 @@ export function verifyPassageEnrichmentReplay(
     if (expectedRetention !== representation.enrichment_retention_bytes) {
       return { valid: false, reason: "passage_enrichment retention_bytes mismatch" };
     }
+    const noEnrichPassage = settled_surface === undefined
+      ? basePassage
+      : applySettledSurfaceProjection(baseWire, settled_surface);
+    const noEnrichJsonBytes = Buffer.byteLength(JSON.stringify(noEnrichPassage), "utf8");
     const enrichedPassage = SoulRecallPassageResponseSchema.parse(
-      projectPassageRecallResponse(baseWire, hasEnrichment ? { enrichmentByEntryKey: by_entry_key } : undefined)
+      applySettledSurfaceProjection(baseWire, settled_surface, hasEnrichment ? by_entry_key : undefined)
     );
     const finalJson = JSON.stringify(enrichedPassage);
     const finalText = renderPassageRecallText(enrichedPassage);
@@ -535,13 +635,15 @@ export function verifyPassageEnrichmentReplay(
     if (finalJsonBytes > allowance.max_encoded_bytes || finalTextBytes > allowance.max_encoded_bytes) {
       return { valid: false, reason: "passage_enrichment exceeds max_encoded_bytes" };
     }
-    const fragBytes = Object.values(by_entry_key).reduce(
-      (sum, item) => sum + (item.extra_fragments?.reduce((s, f) => s + (f.end_byte - f.start_byte), 0) ?? 0),
-      0
-    );
-    const rowCharge = Math.max(fragBytes, Math.max(0, finalJsonBytes - baseJsonBytes));
-    if (rowCharge > Math.max(0, allowance.max_total_tokens - usedRowBytes)) {
-      return { valid: false, reason: "passage_enrichment exceeds row budget" };
+    if (hasEnrichment) {
+      const fragBytes = Object.values(by_entry_key).reduce(
+        (sum, item) => sum + (item.extra_fragments?.reduce((s, f) => s + (f.end_byte - f.start_byte), 0) ?? 0),
+        0
+      );
+      const rowCharge = Math.max(fragBytes, Math.max(0, finalJsonBytes - noEnrichJsonBytes));
+      if (rowCharge > Math.max(0, allowance.max_total_tokens - usedRowBytes)) {
+        return { valid: false, reason: "passage_enrichment exceeds row budget" };
+      }
     }
     const entryError = verifyEnrichmentEntriesAgainstAttempts(settled_base.index, by_entry_key, attempts);
     if (entryError !== null) return { valid: false, reason: entryError };

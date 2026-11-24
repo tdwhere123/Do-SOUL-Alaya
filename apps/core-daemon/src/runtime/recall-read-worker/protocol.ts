@@ -19,7 +19,8 @@ import {
   RecallTargetKindSchema,
   RequestBudgetSchema,
   ResultKindViewSchema,
-  SoulActiveConstraintSchema
+  SoulActiveConstraintSchema,
+  SoulMemorySearchDegradationReasonSchema
 } from "@do-soul/alaya-protocol";
 
 import { SourceSemanticObservationRequestSchema, type SourceSemanticObservation } from "./source-semantic-observation.js";
@@ -86,6 +87,16 @@ export const PassageEnrichmentItemSchema = z
   .object({
     open_at: z.number().int().nonnegative().optional(),
     extra_fragments: z.array(PassageFragmentSchema).readonly().optional()
+  })
+  .strict()
+  .readonly();
+
+export const PassageProjectionChoiceSchema = z
+  .object({
+    include_directory: z.boolean(),
+    include_continuity: z.boolean(),
+    include_attribution: z.boolean(),
+    degradation_reason: SoulMemorySearchDegradationReasonSchema.nullable().optional()
   })
   .strict()
   .readonly();

@@ -128,7 +128,13 @@ export interface RecallUsageHandlerDependencies {
       readonly acknowledge_delivery?: (
         index: import("@do-soul/alaya-protocol").InformationIndex,
         previews: ReadonlyMap<string, string>,
-        passageEnrichment?: NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>["enrichmentByEntryKey"] | null
+        passageEnrichment?: NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>["enrichmentByEntryKey"] | null,
+        passageProjection?: Readonly<{
+          readonly include_directory: boolean;
+          readonly include_continuity: boolean;
+          readonly include_attribution: boolean;
+          readonly degradation_reason?: SoulMemorySearchDegradationReason | null;
+        }>
       ) => Promise<void>;
       readonly discard_delivery?: () => Promise<void>;
     }>>;
@@ -259,7 +265,17 @@ async function executeRecall(
         const result = encoded.results[offset];
         return result?.payload_available !== true ? [] : [[indexEntryCacheKey(entry), result.content_preview] as const];
       })),
-      preparedPassage === undefined ? undefined : (preparedPassage.enrichment ?? null)
+      preparedPassage === undefined ? undefined : (preparedPassage.enrichment ?? null),
+      preparedPassage === undefined
+        ? undefined
+        : {
+            include_directory: preparedPassage.includeDirectory,
+            include_continuity: preparedPassage.includeContinuity,
+            include_attribution: preparedPassage.includeAttribution,
+            ...(preparedPassage.wire.degradation_reason === null
+              ? {}
+              : { degradation_reason: preparedPassage.wire.degradation_reason })
+          }
     );
     const replayed = recallResult.issued_delivery_id === undefined ? null
       : await params.deps.trustStateRecorder.findDeliveryById(delivery.deliveryId);
@@ -467,6 +483,8 @@ function prepareFinalPassageResponse(input: Readonly<{
   readonly wire: SoulMemorySearchResponseWire;
   readonly passage: SoulRecallPassageResponse;
   readonly includeDirectory: boolean;
+  readonly includeContinuity: boolean;
+  readonly includeAttribution: boolean;
   readonly enrichment: RecallServiceResult["passage_enrichment"];
 }> {
   const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, policyOverride } = input;
@@ -540,6 +558,8 @@ function prepareFinalPassageResponse(input: Readonly<{
         wire: measured.wire,
         passage: measured.passage,
         includeDirectory: step.includeDirectory,
+        includeContinuity: step.includeContinuity,
+        includeAttribution: step.includeAttribution,
         enrichment: measured.enrichment
       };
     }

@@ -759,9 +759,9 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
                       }
                     }
                   },
-              acknowledge_delivery: async (idx, prevs, enrich) => {
+              acknowledge_delivery: async (idx, prevs, enrich, proj) => {
                 await ackSpyA(idx, prevs, enrich);
-                await real.acknowledge_delivery?.(idx, prevs, enrich);
+                await real.acknowledge_delivery?.(idx, prevs, enrich, proj);
               },
               discard_delivery: async () => {
                 await discardSpyA();
@@ -838,9 +838,9 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
                       }
                     }
                   },
-              acknowledge_delivery: async (idx, prevs, enrich) => {
+              acknowledge_delivery: async (idx, prevs, enrich, proj) => {
                 ackEnrichmentCalls.push(enrich);
-                await real.acknowledge_delivery?.(idx, prevs, enrich);
+                await real.acknowledge_delivery?.(idx, prevs, enrich, proj);
               }
             };
           }
@@ -866,6 +866,99 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
       const dropPassage = SoulRecallPassageResponseSchema.parse(dropResult.output);
       expect(dropPassage.items[0]?.kind === "source_passage" ? dropPassage.items[0].fragments : []).toHaveLength(1);
       expect(ackEnrichmentCalls).toEqual([null]);
+
+      // (c) Repeated worker dispatch acknowledgment with altered passage_enrichment MUST fail closed with CONFLICT
+      //     and emit zero conflicting delivery_settlement events!
+      const { runOperation } = await import("../../runtime/recall-read-worker/dispatch.js");
+      const { prepareWorkerDelivery } = await import("../../runtime/recall-read-worker/prepared-delivery.js");
+      const { SourceSemanticObserver } = await import("../../runtime/recall-read-worker/source-semantic-observation.js");
+      const { createRecallReadWorkerRuntime } = await import("../../runtime/recall-read-worker/runtime.js");
+      const fakeRuntime = createRecallReadWorkerRuntime(fixture.database);
+      {
+        let issuedCount = 0;
+        const prepId = prepareWorkerDelivery(
+          fakeRuntime,
+          {
+            index: {
+              schema_version: 1,
+              query_id: "q-retry",
+              snapshot_id: "s-retry",
+              interpretation_id: "i-retry",
+              as_of: CLOCK,
+              result_version: "1",
+              representation: { page_budget: 1, disclosure_codec: "default" },
+              entries: [],
+              continuation: null,
+              completeness: { logical_index: "complete", payload: "complete", explanations: "complete" },
+              product_updates: []
+            } as never,
+            execution_receipt: { schema_version: 1, workspace_id: WS } as never,
+            issue: () => { issuedCount += 1; return "deliv-retry"; }
+          },
+          {}
+        );
+        const obsFirst = new SourceSemanticObserver(1, { max_events: 64, max_bytes: 65_536 });
+        await runOperation(
+          fakeRuntime,
+          {
+            protocol_version: 3,
+            id: 1,
+            operation: "conditionalField.acknowledge",
+            payload: {
+              preparation_id: prepId,
+              issued_entry_ids: [],
+              previews: {},
+              passage_enrichment: null,
+              passage_projection: { include_directory: false, include_continuity: false, include_attribution: false }
+            }
+          },
+          obsFirst
+        );
+        expect(issuedCount).toBe(1);
+        expect(obsFirst.finish("success").events.filter((e) => e.kind === "delivery_settlement")).toHaveLength(1);
+
+        // Identical retry succeeds idempotently.
+        const obsSame = new SourceSemanticObserver(2, { max_events: 64, max_bytes: 65_536 });
+        await runOperation(
+          fakeRuntime,
+          {
+            protocol_version: 3,
+            id: 2,
+            operation: "conditionalField.acknowledge",
+            payload: {
+              preparation_id: prepId,
+              issued_entry_ids: [],
+              previews: {},
+              passage_enrichment: null,
+              passage_projection: { include_directory: false, include_continuity: false, include_attribution: false }
+            }
+          },
+          obsSame
+        );
+        expect(issuedCount).toBe(1);
+
+        // Conflicting retry with unprepared enrichment MUST throw CONFLICT and emit NO delivery_settlement!
+        const obsConflict = new SourceSemanticObserver(3, { max_events: 64, max_bytes: 65_536 });
+        await expect(
+          runOperation(
+            fakeRuntime,
+            {
+              protocol_version: 3,
+              id: 3,
+              operation: "conditionalField.acknowledge",
+              payload: {
+                preparation_id: prepId,
+                issued_entry_ids: [],
+                previews: {},
+                passage_enrichment: { unprepared: { open_at: 1 } },
+                passage_projection: { include_directory: false, include_continuity: false, include_attribution: false }
+              }
+            },
+            obsConflict
+          )
+        ).rejects.toThrow("changed settled passage delivery");
+        expect(obsConflict.finish("failure").events.filter((e) => e.kind === "delivery_settlement")).toHaveLength(0);
+      }
     });
   }, 45_000);
 });

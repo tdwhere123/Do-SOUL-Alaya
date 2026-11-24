@@ -266,18 +266,26 @@ export async function captureRecallPool({ row, query, observation, generation, c
     }
     const orders = events.filter(event => event.kind === "field_access_order").map(event => ({
       request_id: event.request_id, ...event.data }));
-    const settledEnrichmentByPrep = new Map(
-      allEvents
-        .filter(event => event.kind === "delivery_settlement" && event.execution === "success"
-          && typeof event.data?.preparation_id === "string" && event.data.passage_enrichment !== undefined)
-        .map(event => [event.data.preparation_id, event.data.passage_enrichment])
-    );
+    const settledPassageByPrep = new Map();
+    for (const event of allEvents) {
+      if (event.kind !== "delivery_settlement" || event.execution !== "success") continue;
+      const prepId = event.data?.preparation_id;
+      const settlement = event.data?.passage_settlement;
+      if (typeof prepId !== "string" || settlement === undefined) continue;
+      if (settledPassageByPrep.has(prepId)) {
+        if (!isDeepStrictEqual(settledPassageByPrep.get(prepId), settlement)) {
+          issues.push("conflicting_delivery_settlement");
+        }
+      } else {
+        settledPassageByPrep.set(prepId, settlement);
+      }
+    }
     const pageMetadata = events.filter(event => event.kind === "field_page_metadata").map(event => ({
       request_id: event.request_id, ...event.data }));
     const attemptEvents = events.filter(event => event.kind === "field_page_attempt");
     const pageAttempts = pageMetadata.map(page => {
       const attempts = attemptEvents.filter(event => event.request_id === page.request_id).map(event => event.data);
-      const settled = typeof page.preparation_id === "string" ? settledEnrichmentByPrep.get(page.preparation_id) : undefined;
+      const settled = typeof page.preparation_id === "string" ? settledPassageByPrep.get(page.preparation_id) : undefined;
       if (settled !== undefined && attempts.length > 0) {
         const last = attempts.at(-1);
         if (last?.passage_enrichment !== undefined) {

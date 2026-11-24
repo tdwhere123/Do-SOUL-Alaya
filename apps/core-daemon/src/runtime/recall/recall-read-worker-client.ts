@@ -129,13 +129,14 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
       }
       return execute({ ...captured, prepared_query: prepared });
     }, signal),
-    acknowledge: async (preparationId, index, previews, signal, passageEnrichment) => {
+    acknowledge: async (preparationId, index, previews, signal, passageEnrichment, passageProjection) => {
       return await this.lifecycle.withinDeadline("conditionalField.acknowledge", async () =>
         await this.lifecycle.request("conditionalField.acknowledge", {
           preparation_id: preparationId,
           issued_entry_ids: index.entries.map(indexEntryCacheKey),
           previews: Object.fromEntries(previews),
-          ...(passageEnrichment === undefined ? {} : { passage_enrichment: passageEnrichment })
+          ...(passageEnrichment === undefined ? {} : { passage_enrichment: passageEnrichment }),
+          ...(passageProjection === undefined ? {} : { passage_projection: passageProjection })
         }, undefined, this.deliveryOwner(preparationId)), signal);
     },
     discard: async preparationId => {

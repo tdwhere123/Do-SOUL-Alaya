@@ -682,4 +682,158 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       expect(attempts[0]?.passage_enrichment).toBeUndefined();
     }
   });
+
+  it("rejects unknown-entry attempts, unrecorded open_at with recomputed hashes, and 1-byte settled_base.bytes drift with optional dependency metadata", async () => {
+    const { verifyPassageEnrichmentReplay } = await import("../../../recall/runtime/passage-match-replay.js");
+    const { fieldContractSha256 } = await import("../../../shared/field-hash.js");
+    const { recallRetentionBytes } = await import("../../../recall/runtime/recall-execution-retention.js");
+
+    const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
+    const gap = "0123456789ab";
+    const m2 = "Melanie: Found key pottery fact here with multibyte €uro note! " + "x".repeat(2520);
+    const body = m1 + gap + m2;
+    const m1End = 171;
+    const m2Start = 183;
+    const bodyBytes = Buffer.byteLength(body, "utf8");
+    const doc: MockDoc = {
+      id: "replay-strict-doc",
+      body,
+      messageEnds: [m1End, bodyBytes],
+      occurrences: [
+        { start: 0, end: m1End, role: "user" },
+        { start: m2Start, end: bodyBytes, role: "assistant" }
+      ],
+      match: { start_byte: m2Start, end_byte: bodyBytes }
+    };
+
+    const attempts: RecallPageAttempt[] = [];
+    const req = makeRequest(doc, {
+      delivery_budget: { max_total_tokens: 3000, max_encoded_bytes: 500_000 },
+      observe_page_attempt: (cap) => { attempts.push(cap()); }
+    });
+    runConditionalFieldRecallWithReceipt(req);
+    const pageAttempt = attempts.at(-1)!;
+    const capture = pageAttempt.passage_enrichment!;
+    expect(capture).toBeDefined();
+    expect(Object.keys(capture.by_entry_key)).toHaveLength(1);
+    const entryKey = Object.keys(capture.by_entry_key)[0]!;
+    expect(capture.attempts[0]?.open_at).toBeUndefined(); // covered by accepted_fragment!
+    expect(verifyPassageEnrichmentReplay(capture, pageAttempt.request, pageAttempt.request_digest).valid).toBe(true);
+
+    // (a) Appending an accepted attempt for an entry absent from settled_base.index MUST fail!
+    const extraAttempt = {
+      ...capture,
+      attempts: [
+        ...capture.attempts,
+        { ...capture.attempts[0]!, entry_key: "source_evidence:ghost-entry" }
+      ]
+    };
+    expect(verifyPassageEnrichmentReplay(extraAttempt, pageAttempt.request, pageAttempt.request_digest).valid).toBe(false);
+
+    // (b) Adding open_at that its attempt never recorded — EVEN WITH recomputed passage hashes — MUST fail!
+    const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
+    const forgedByEntryKey = {
+      ...capture.by_entry_key,
+      [entryKey]: { ...capture.by_entry_key[entryKey]!, open_at: m2Start }
+    };
+    const baseWire = encodeRecallPageResponse({
+      delivery_id: `delivery_${preparedDeliveryId(pageAttempt.request_digest, capture.settled_base.index)}`,
+      index: capture.settled_base.index,
+      results: encodeIndexResults(
+        capture.settled_base.index,
+        new Map(capture.settled_base.previews),
+        capture.allowance.max_total_tokens,
+        capture.settled_base.metadata
+      ),
+      active_constraints: [],
+      active_constraints_count: null,
+      active_constraints_completeness: "incomplete",
+      degradation_reason: null
+    });
+    const forgedPassage = projectPassageRecallResponse(baseWire, { enrichmentByEntryKey: forgedByEntryKey });
+    const forgedJson = JSON.stringify(forgedPassage);
+    const forgedText = renderPassageRecallText(forgedPassage);
+    const forgedOpenAt = {
+      ...capture,
+      by_entry_key: forgedByEntryKey,
+      representation: {
+        ...capture.representation,
+        final_passage_json_bytes: Buffer.byteLength(forgedJson, "utf8"),
+        final_passage_text_bytes: Buffer.byteLength(forgedText, "utf8"),
+        final_passage_sha256: fieldContractSha256(forgedJson),
+        final_passage_text_sha256: fieldContractSha256(forgedText),
+        enrichment_retention_bytes: recallRetentionBytes(forgedByEntryKey)
+      }
+    };
+    expect(verifyPassageEnrichmentReplay(forgedOpenAt, pageAttempt.request, pageAttempt.request_digest).valid).toBe(false);
+
+    // (c) With optional semantic_dependencies differing from expectedFit.metadata, exact bytes pass while +1 byte drift fails!
+    const depMeta = {
+      ...capture.settled_base.metadata,
+      [entryKey]: {
+        ...capture.settled_base.metadata[entryKey]!,
+        semantic_dependencies: {
+          status: "complete" as const,
+          roots: [],
+          prerequisites: []
+        }
+      }
+    };
+    const depResults = encodeIndexResults(
+      capture.settled_base.index,
+      new Map(capture.settled_base.previews),
+      capture.allowance.max_total_tokens,
+      depMeta
+    );
+    const depWire = encodeRecallPageResponse({
+      delivery_id: `delivery_${preparedDeliveryId(pageAttempt.request_digest, capture.settled_base.index)}`,
+      index: capture.settled_base.index,
+      results: depResults,
+      active_constraints: [],
+      active_constraints_count: null,
+      active_constraints_completeness: "incomplete",
+      degradation_reason: null
+    });
+    const depBasePassage = projectPassageRecallResponse(depWire);
+    const depFinalPassage = projectPassageRecallResponse(depWire, { enrichmentByEntryKey: capture.by_entry_key });
+    const exactDepBytes = Buffer.byteLength(JSON.stringify(depWire), "utf8");
+    const depFinalJson = JSON.stringify(depFinalPassage);
+    const depFinalText = renderPassageRecallText(depFinalPassage);
+    const depCapture = {
+      ...capture,
+      settled_base: {
+        ...capture.settled_base,
+        metadata: depMeta,
+        bytes: exactDepBytes,
+        used_row_bytes: depResults.reduce((s, r) => s + r.budget_state.token_estimate, 0),
+        base_passage_json_bytes: Buffer.byteLength(JSON.stringify(depBasePassage), "utf8"),
+        base_passage_text_bytes: Buffer.byteLength(renderPassageRecallText(depBasePassage), "utf8")
+      },
+      representation: {
+        ...capture.representation,
+        final_passage_json_bytes: Buffer.byteLength(depFinalJson, "utf8"),
+        final_passage_text_bytes: Buffer.byteLength(depFinalText, "utf8"),
+        final_passage_sha256: fieldContractSha256(depFinalJson),
+        final_passage_text_sha256: fieldContractSha256(depFinalText)
+      }
+    };
+    const expectedFitWithoutDeps = {
+      index: capture.settled_base.index,
+      previews: new Map(capture.settled_base.previews),
+      metadata: capture.settled_base.metadata,
+      bytes: capture.settled_base.bytes,
+      result_count: capture.settled_base.result_count,
+      first_recorded_message_only: capture.representation.first_recorded_message_only
+    };
+    expect(
+      verifyPassageEnrichmentReplay(depCapture, pageAttempt.request, pageAttempt.request_digest, expectedFitWithoutDeps).valid
+    ).toBe(true);
+    const driftedDepCapture = {
+      ...depCapture,
+      settled_base: { ...depCapture.settled_base, bytes: exactDepBytes + 1 }
+    };
+    expect(
+      verifyPassageEnrichmentReplay(driftedDepCapture, pageAttempt.request, pageAttempt.request_digest, expectedFitWithoutDeps).valid
+    ).toBe(false);
+  });
 });
