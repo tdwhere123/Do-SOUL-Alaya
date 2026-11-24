@@ -605,6 +605,8 @@ function verifyEnrichmentEntriesAgainstAttempts(
   );
   const { deliveredByRoot, completeEndByRoot } = collectDeliveredIntervalsByRoot(settledIndex.entries, baseResults);
   const attemptByKey = new Map<string, PassagePageEnrichmentAttempt>();
+  const attemptFragmentsByRoot = new Map<string, number>();
+  let lastEntryIdx = -1;
   for (const attempt of attempts) {
     if (attemptByKey.has(attempt.entry_key)) {
       return "passage_enrichment duplicate attempt entry_key";
@@ -613,6 +615,10 @@ function verifyEnrichmentEntriesAgainstAttempts(
     if (found === undefined) {
       return "passage_enrichment attempt references unknown index entry";
     }
+    if (found.idx <= lastEntryIdx) {
+      return "passage_enrichment attempts out of settled index order";
+    }
+    lastEntryIdx = found.idx;
     const attemptError = verifySingleEnrichmentAttempt(
       attempt,
       found.entry,
@@ -621,6 +627,12 @@ function verifyEnrichmentEntriesAgainstAttempts(
       completeEndByRoot
     );
     if (attemptError !== null) return attemptError;
+    if (attempt.accepted_fragment !== undefined && found.entry.target.kind === "source_evidence") {
+      const rootKey = sourceEvidenceRootKey(found.entry.target);
+      const count = (attemptFragmentsByRoot.get(rootKey) ?? 0) + 1;
+      if (count > 1) return "passage_enrichment attempts exceed one fragment per root";
+      attemptFragmentsByRoot.set(rootKey, count);
+    }
     attemptByKey.set(attempt.entry_key, attempt);
   }
   const fragmentsByRoot = new Map<string, number>();
