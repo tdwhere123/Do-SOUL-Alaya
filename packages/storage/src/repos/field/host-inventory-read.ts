@@ -11,7 +11,7 @@ import { readSourceProjectionDependencies, SOURCE_DEPENDENCY_METADATA_RESERVATIO
 import { fieldSourceRecordParser } from "./mappers/mappers.js";
 
 const HEADER_FIXED_BYTES = 128;
-const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function decodeStrictMetadataValue(value: unknown): string | null {
   if (value === null || value === undefined) return null;

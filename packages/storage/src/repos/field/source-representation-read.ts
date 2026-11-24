@@ -13,7 +13,7 @@ export type SourceRecordReadAllowance = Readonly<{ workLimit?: number; nativeByt
 // Max raw bytes per dependency lookup: 5 bounded BLOB-cast columns (71+256+32+32+71 = 462 B) + 64 B framing = 526 B <= 1,024 B.
 export const SOURCE_DEPENDENCY_METADATA_RESERVATION = 1024;
 const DEPENDENCY_ROW_FIXED_BYTES = 64;
-const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function decodeStrictBlob(value: Uint8Array | null): string | null {
   return value === null ? null : UTF8_STRICT.decode(value);

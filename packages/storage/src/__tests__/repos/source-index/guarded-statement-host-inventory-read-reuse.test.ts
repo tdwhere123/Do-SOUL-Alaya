@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { canonicalJson, describeHostStructure, hashSourceRecordId, type HostOccurrenceInventory } from "@do-soul/alaya-protocol";
 import { SqliteFieldEraseBarrierRepo } from "../../../repos/field/erase-repo.js";
 import type { HostInventoryReadInput } from "../../../repos/field/host-inventory-read.js";
 import { SqliteFieldSourceRecordRepo } from "../../../repos/field/source-repo.js";
@@ -13,7 +14,7 @@ import type { StorageDatabase } from "../../../sqlite/db.js";
 import {
   eraseSource, fieldSha256, publishSource, WORKSPACE, type Fixture
 } from "./source-index-fixture.js";
-import { seedWorkspaces } from "../field/field-contract-fixture.js";
+import { hashedOriginalRecord, seedWorkspaces } from "../field/field-contract-fixture.js";
 import { QUERY_BUDGET, fixture } from "./source-index-query-fixture.js";
 import { contextOf, publishMessages, publishStatement } from "./source-template-fixture.js";
 
@@ -372,5 +373,46 @@ describe("guarded statement and host-inventory compiled reads", () => {
     expect(depAdmitted.memory).toBeLessThanOrEqual(exactDepLimits.memoryLimit);
     expect(depAdmitted.nativeBytes).toBeLessThanOrEqual(exactDepLimits.nativeByteLimit);
     expect(depAdmitted.work).toBeLessThanOrEqual(exactDepLimits.workLimit);
+
+    // Leading U+FEFF (BOM) in valid SQLite TEXT must be preserved verbatim (never stripped by TextDecoder).
+    const bomEnv = setup();
+    const bomWorkspace = "\uFEFFdifferent";
+    seedWorkspaces(bomEnv.database, [bomWorkspace]);
+    const bomBody = "user: BOM test\n";
+    const bomInventory: HostOccurrenceInventory = {
+      contract: "host-occurrence-v1",
+      issuer: { namespace: "fixture", workspace_id: WORKSPACE, producer: "storage-test", basis: "pinned_dataset" },
+      occurrences: [{
+        occurrence_id: "bom-m0", utf8_span: [6, 14], role: "user", channel: null, author_ref: null,
+        container_ref: { scope: "fixture", id: "bom-version-source" }, upstream_message_ref: null,
+        upstream_position: 0, completeness: "complete", fidelity: "original_bytes"
+      }]
+    };
+    const bomOriginal = { ...hashedOriginalRecord(WORKSPACE, bomBody, "bom-version-source"), source_version: "\uFEFFv1" };
+    const bomCaptured = { ...bomOriginal, host_structure: describeHostStructure(bomOriginal, bomInventory, fieldSha256) };
+    const bomRecord = bomEnv.records.insert({ ...bomCaptured, record_id: hashSourceRecordId(bomCaptured, fieldSha256) });
+    bomEnv.records.putHostInventory(WORKSPACE, bomRecord.record_id, canonicalJson(bomInventory));
+    expect(bomEnv.records.readHostInventory({
+      workspaceId: WORKSPACE, recordId: bomRecord.record_id, sourceVersion: "\uFEFFv1",
+      contentDigest: bomRecord.content_digest, authorizedScopes: null, ...HOST_ALLOWANCE
+    })).toMatchObject({ status: "captured", inventory: bomInventory });
+    expect(bomEnv.records.readHostInventory({
+      workspaceId: WORKSPACE, recordId: bomRecord.record_id, sourceVersion: "v1",
+      contentDigest: bomRecord.content_digest, authorizedScopes: null, ...HOST_ALLOWANCE
+    }).status).toBe("unavailable");
+    const bomOrigin = publishSource(bomEnv, "Origin BOM body", "bom-origin", { workspace_id: bomWorkspace });
+    const bomProj = publishSource(bomEnv, "Origin BOM body", "bom-proj", {
+      workspace_id: bomWorkspace,
+      recorded_at: "2026-08-17T00:00:01.000Z",
+      source_representation: { kind: "canonical_projection", source_record_ids: [bomOrigin.record_id] }
+    });
+    expect(bomEnv.records.readHostInventory({
+      workspaceId: bomWorkspace,
+      recordId: bomProj.record_id,
+      sourceVersion: bomProj.source_version,
+      contentDigest: bomProj.content_digest,
+      authorizedScopes: null,
+      ...HOST_ALLOWANCE
+    }).status).toBe("unknown");
   });
 });
