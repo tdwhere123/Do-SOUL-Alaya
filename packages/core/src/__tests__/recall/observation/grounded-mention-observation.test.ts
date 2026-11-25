@@ -2377,4 +2377,145 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       { kind: "equality", left_mention_id: "M4", right_mention_id: "M3", reason: "ungrounded_correspondence_keys" }
     ]);
   });
+
+  it("rejects ungrounded_correspondence_keys across straight/curly negative contractions and modal stems", () => {
+    const cases: readonly Readonly<{ left: string; right: string; keys: readonly string[] }>[] = [
+      { left: "I can't forget the potluck", right: "I can't describe the concert", keys: ["cant"] },
+      { left: "I can’t forget the potluck", right: "I can’t describe the concert", keys: ["can't"] },
+      { left: "I won't forget the potluck", right: "I won't describe the concert", keys: ["wont"] }
+    ];
+    for (const [index, entry] of cases.entries()) {
+      const store = createMentionObservationStore();
+      const leftExp = exposure({ root_id: `contraction:l:${index}`, text: entry.left });
+      const rightExp = exposure({ root_id: `contraction:r:${index}`, text: entry.right });
+      const leftCat = issueHostSpanCatalog(leftExp);
+      const rightCat = issueHostSpanCatalog(rightExp);
+      admitModelMentionProposals(store, leftCat, [{
+        mention_span: requireHostSpan(leftCat, entry.left).span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: entry.keys
+      }]);
+      admitModelMentionProposals(store, rightCat, [{
+        mention_span: requireHostSpan(rightCat, entry.right).span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: entry.keys
+      }]);
+      const rel = admitModelRelationProposals(store, {
+        equality_edges: [{ left_mention_id: "M1", right_mention_id: "M2", compatibility_keys: entry.keys }]
+      });
+      expect(rel.admitted_equality_edges).toEqual([]);
+      expect(rel.rejected).toEqual([
+        { kind: "equality", left_mention_id: "M1", right_mention_id: "M2", reason: "ungrounded_correspondence_keys" }
+      ]);
+    }
+  });
+
+  it("enforces Unicode-aware possessive_anchor_conflict while admitting unanchored generic mentions", () => {
+    const runPair = (leftText: string, rightText: string) => {
+      const store = createMentionObservationStore();
+      const leftCat = issueHostSpanCatalog(exposure({ root_id: "poss:l", text: leftText }));
+      const rightCat = issueHostSpanCatalog(exposure({ root_id: "poss:r", text: rightText }));
+      admitModelMentionProposals(store, leftCat, [{
+        mention_span: requireHostSpan(leftCat, leftText).span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["backyard", "BBQ"]
+      }]);
+      admitModelMentionProposals(store, rightCat, [{
+        mention_span: requireHostSpan(rightCat, rightText).span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["backyard", "BBQ"]
+      }]);
+      return admitModelRelationProposals(store, {
+        equality_edges: [{ left_mention_id: "M1", right_mention_id: "M2", compatibility_keys: ["backyard", "BBQ"] }]
+      });
+    };
+
+    const reneeVsMike = runPair("Renée's backyard BBQ", "Mike's backyard BBQ");
+    expect(reneeVsMike.admitted_equality_edges).toEqual([]);
+    expect(reneeVsMike.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M1", right_mention_id: "M2", reason: "possessive_anchor_conflict" }
+    ]);
+
+    const emilieVsJose = runPair("Émilie's backyard BBQ", "José's backyard BBQ");
+    expect(emilieVsJose.admitted_equality_edges).toEqual([]);
+    expect(emilieVsJose.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M1", right_mention_id: "M2", reason: "possessive_anchor_conflict" }
+    ]);
+
+    const jeanLucVsMike = runPair("Jean-Luc's backyard BBQ", "Mike's backyard BBQ");
+    expect(jeanLucVsMike.admitted_equality_edges).toEqual([]);
+    expect(jeanLucVsMike.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M1", right_mention_id: "M2", reason: "possessive_anchor_conflict" }
+    ]);
+
+    const reneeVsGeneric = runPair("Renée's backyard", "the backyard BBQ");
+    expect(reneeVsGeneric.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M1", "M2"]]);
+    expect(reneeVsGeneric.rejected).toEqual([]);
+  });
+
+  it("validates temporal qualification contextually for years, ranges, slash tokens, and homographs", () => {
+    const checkTemporal = (
+      id: string,
+      text: string,
+      timeSubstr: string,
+      expected: "undated" | "within_window"
+    ): void => {
+      const store = createMentionObservationStore();
+      const exp = exposure({ root_id: `temp:${id}`, text });
+      const startUnit = text.indexOf(timeSubstr);
+      expect(startUnit).toBeGreaterThanOrEqual(0);
+      const relStart = Buffer.byteLength(text.slice(0, startUnit), "utf8");
+      const relEnd = relStart + Buffer.byteLength(timeSubstr, "utf8");
+      const cat = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: relStart, rel_end: relEnd }] });
+      const mentionSpan = requireHostSpan(cat, text);
+      const timeSpan = requireHostSpan(cat, timeSubstr);
+      const res = admitModelMentionProposals(store, cat, [{
+        mention_span: mentionSpan.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: timeSpan.span_id,
+        compatibility_keys: ["BBQ"]
+      }]);
+      expect(res.admissions).toHaveLength(1);
+      const adm = res.admissions[0]!;
+      expect(adm.status).toBe("admitted");
+      if (adm.status === "admitted") {
+        if (expected === "undated") {
+          expect(adm.mention.temporal_qualification.status).toBe("undated");
+        } else {
+          expect(adm.mention.temporal_qualification).toMatchObject({
+            status: "qualified",
+            compatibility: "within_window"
+          });
+        }
+      }
+    };
+
+    checkTemporal("range-sub", "We had a BBQ for 1900-2000 guests", "1900-2000", "undated");
+    checkTemporal("range-full", "We had a BBQ for 1900-2000 guests", "We had a BBQ for 1900-2000 guests", "undated");
+    checkTemporal("count-2000", "We had a BBQ for 2000 guests", "2000", "undated");
+    checkTemporal("fraction", "We invited 1/2 of the guests to the BBQ", "1/2", "undated");
+    checkTemporal("sat-verb", "We sat in the backyard for the BBQ", "We sat in the backyard for the BBQ", "undated");
+
+    checkTemporal("in-2022", "We had a BBQ in 2022", "2022", "within_window");
+    checkTemporal("from-range", "From 2021-2022, Mike hosted BBQs", "2021-2022", "within_window");
+    checkTemporal("slash-date", "We had a BBQ on 5/21", "5/21", "within_window");
+    checkTemporal("may-day", "We had a BBQ on May 21", "May 21", "within_window");
+    checkTemporal("clock-3pm", "We had a BBQ at 3pm", "3pm", "within_window");
+    checkTemporal("yesterday", "We had a BBQ yesterday", "yesterday", "within_window");
+  });
 });

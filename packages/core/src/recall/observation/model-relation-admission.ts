@@ -59,11 +59,17 @@ type MentionTokenIndex = Readonly<{
 const EDGE_ORDINAL_BY_STORE = new WeakMap<MentionObservationStore, number>();
 const GROUNDING_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
+const POSSESSIVE_ANCHOR_RE = /(?<![\p{L}\p{N}])(\p{Lu}\p{L}{1,24}(?:-\p{Lu}\p{L}{1,24})?)(?:'s|’s)(?![\p{L}\p{N}])/gu;
 
 const GROUNDING_STOPWORDS = new Set([
   "a", "an", "the", "and", "or", "but", "at", "in", "on", "of", "for", "to", "from", "with", "by", "as",
-  "is", "are", "was", "were", "be", "been", "have", "has", "had", "having", "do", "did",
-  "didnt", "dont", "cant", "wont", "ive", "im", "ill", "weve",
+  "is", "are", "was", "were", "be", "been", "have", "has", "had", "having", "do", "does", "did",
+  "can", "cannot", "cant", "ca", "will", "wont", "wo", "shall", "shant", "sha", "shan", "aint", "ai",
+  "would", "wouldnt", "could", "couldnt", "should", "shouldnt", "might", "mightnt", "must", "mustnt",
+  "may", "neednt", "doesnt", "didnt", "dont", "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "hadnt",
+  "not", "let", "lets", "ive", "im", "ill", "weve", "youre", "theyre", "hes", "shes", "thats", "whats",
+  "whos", "wheres", "heres", "theres", "hows", "someone", "somebody", "everyone", "everybody",
+  "anyone", "anybody", "nobody", "noone",
   "i", "me", "my", "mine", "we", "us", "our", "ours", "you", "your", "he", "him", "his", "she", "her",
   "it", "its", "they", "them", "their", "user", "assistant", "system",
   "way", "also", "like", "where", "when", "what", "who", "which", "that", "this", "these", "those",
@@ -286,8 +292,8 @@ function collectPossessiveAnchors(store: MentionObservationStore, componentIds: 
   const anchors = new Set<string>();
   for (const id of componentIds) {
     const { verbatim_text } = store.mentionsById.get(id)!;
-    for (const match of verbatim_text.matchAll(/\b([A-Z][a-z]{1,24})(?:'s|’s)\b/gu)) {
-      const anchor = match[1]!.toLowerCase();
+    for (const match of verbatim_text.normalize("NFC").matchAll(POSSESSIVE_ANCHOR_RE)) {
+      const anchor = match[1]!.normalize("NFC").toLowerCase();
       if (!GROUNDING_STOPWORDS.has(anchor) && !GROUNDING_TEMPORAL_LEXEMES.has(anchor)) anchors.add(anchor);
     }
   }
@@ -404,7 +410,10 @@ function tokenizeGroundingText(text: string): Set<string> {
 }
 
 function normalizeGroundingToken(raw: string): string | null {
-  const lower = raw.trim().replace(/(?:'s|’s|'ve|’ve|'m|’m|'ll|’ll|'d|’d|'re|’re|n't|n’t)$/iu, "").toLowerCase();
+  const normalized = raw.trim().replace(/’/gu, "'");
+  const compact = normalized.replace(/'/gu, "").toLowerCase();
+  if (GROUNDING_STOPWORDS.has(compact) || GROUNDING_TEMPORAL_LEXEMES.has(compact)) return null;
+  const lower = normalized.replace(/(?:'s|'ve|'m|'ll|'d|'re|n't)$/iu, "").toLowerCase();
   if (lower.length === 0 || /^\d+$/u.test(lower)) return null;
   const isHan = HAN_CHAR_RE.test(lower);
   if (!isHan && lower.length < 2) return null;

@@ -1,5 +1,6 @@
 import {
   type HostSpanCatalog,
+  type IssuedSpanEntry,
   type MentionAdmissionResult,
   type MentionCandidateInput,
   type MentionRealizationState,
@@ -105,8 +106,25 @@ export function admitModelMentionProposals(
 
 type ByteRange = Readonly<{ rel_start: number; rel_end: number }>;
 
-const HAS_TEMPORAL_LEXEME_RE =
-  /(?:\b(?:19|20)\d{2}s?\b|\b(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])\b|\b(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])(?:\/(?:\d{2}|(?:19|20)\d{2}))?\b|\b\d{1,2}(?::\d{2}|\s*(?:am|pm|a\.m\.|p\.m\.|o'clock))\b|\b(?:yesterday|today|tomorrow|tonight|currently|recently|lately|ago|earlier|later|second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs|day|days|daily|week|weeks|weekly|weekend|weekends|fortnight|month|months|monthly|quarter|quarters|season|seasons|year|years|annual|annually|decade|decades|morning|afternoon|evening|night|tonight|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|spring|summer|autumn|fall|winter)\b)/iu;
+const EXPLICIT_ISO_DATE_RE = /(?<![\d/-])(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?![\d/-])/u;
+const EXPLICIT_MDY_DATE_RE = /(?<![\d/-])(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])\/(?:\d{2}|(?:19|20)\d{2})(?![\d/-])/u;
+const CLOCK_TIME_RE =
+  /\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*(?:am|pm|a\.m\.|p\.m\.))?(?![\p{L}\p{N}])|\b(?:1[0-2]|0?[1-9])\s*(?:am|pm|a\.m\.|p\.m\.|o'clock|o’clock)(?![\p{L}\p{N}])/iu;
+const SLASH_MD_DATE_RE = /(?<![\d/-])(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])(?![\d/-])/gu;
+const FRACTION_RIGHT_UNIT_RE = /^\s+(?:of|a|an|the|cup|cups|tsp|tbsp|oz|lb|lbs|gallon|gallons|liter|liters|mile|miles|inch|inches|guest|guests|person|people)\b/iu;
+const SMALL_FRACTION_RE = /^(?:1\/[234568]|2\/[35]|3\/[458])$/;
+const DATE_LEFT_CUE_RE = /(?:\b(?:on|by|since|from|until|till|before|after|around)|[(,:\[])\s*$/iu;
+const UNAMBIGUOUS_TEMPORAL_LEXEME_RE = /\b(?:yesterday|today|tomorrow|tonight|currently|recently|lately|ago|earlier|later|seconds|secs|minute|minutes|mins|hour|hours|hr|hrs|day|days|daily|week|weeks|weekly|weekend|weekends|fortnight|month|months|monthly|quarter|quarters|season|seasons|year|years|annual|annually|decade|decades|morning|afternoon|evening|night|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|thu|thur|thurs|fri|january|february|march|april|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|spring|summer|autumn|fall|winter)\b/iu;
+const CAPITALIZED_TEMPORAL_LEXEME_RE = /\b(?:May|Sat|Sun|Wed)\b/u;
+const CONTEXTUAL_MAY_RE = /\b(?:in|on|by|since|during|from|until|early|mid|late|of|last|next|this)\s+may\b|\bmay\s+(?:[12]?\d|3[01]|(?:19|20)\d{2})\b/iu;
+const YEAR_OR_DECADE_RE = /(?:19|20)\d{2}s?/gu;
+const CONTIGUOUS_NUMERIC_RANGE_RE = /\d+s?(?:\s*[-–—~]\s*\d+s?)*/gu;
+const YEAR_PART_RE = /^(?:19|20)\d{2}s?$/;
+const YEAR_DISQUALIFYING_LEFT_RE = /(?:[$€£¥#]|\b(?:for|with|over|under|nearly|almost|room|apt|apartment|suite|unit|model|port|id|no|num|number)\s+(?:about\s+|around\s+|over\s+|under\s+)?)\s*$/iu;
+const YEAR_QUALIFYING_LEFT_RE = /(?:\b(?:in|on|since|during|from|between|until|till|through|throughout|by|before|after|around|circa|of|early|mid|late|the)\s+(?:the\s+)?|\bmid-)$/iu;
+const YEAR_DELIMITED_LEFT_RE = /(?:^|[\n([{,;:])\s*$/u;
+const YEAR_DELIMITED_RIGHT_RE = /^\s*(?:$|[\n)\]},;:.])/u;
+const YEAR_COUNTED_PLURAL_RIGHT_RE = /^\s+(?!(?:and|or|to|through|until|till|we|us|i|you|he|she|they|it|my|our|your|his|her|their|its|this|that|these|those|the|a|an|there|here|when|where|while|who|which|was|were|is|are|had|have|has|did|went|came|moved|started|hosted|held|met|saw)\b)([a-z]{2,}s)\b/iu;
 
 function computeSentenceByteRanges(text: string): readonly ByteRange[] {
   const ranges: ByteRange[] = [];
@@ -155,10 +173,11 @@ function trimmedCodeUnitToByteRange(text: string, startUnit: number, endUnit: nu
 function isTimeSpanLocallyScoped(
   exposureText: string,
   sentenceRanges: readonly ByteRange[],
-  mentionSpan: import("@do-soul/alaya-protocol").IssuedSpanEntry,
-  timeSpan: import("@do-soul/alaya-protocol").IssuedSpanEntry
+  mentionSpan: IssuedSpanEntry,
+  timeSpan: IssuedSpanEntry
 ): boolean {
-  if (!HAS_TEMPORAL_LEXEME_RE.test(timeSpan.text)) return false;
+  const exposureBytes = Buffer.from(exposureText, "utf8");
+  if (!hasLocallyValidTemporalEvidence(exposureBytes, timeSpan)) return false;
   const enclosingSentence = sentenceRanges.find(
     (sent) => sent.rel_start <= mentionSpan.rel_start && sent.rel_end >= mentionSpan.rel_end
   );
@@ -169,7 +188,6 @@ function isTimeSpanLocallyScoped(
   ) {
     return false;
   }
-  const exposureBytes = Buffer.from(exposureText, "utf8");
   if (enclosingSentence !== undefined) {
     const clauseRanges = computeCoordinatedClauseRanges(enclosingSentence, exposureBytes);
     if (clauseRanges.length >= 2) {
@@ -196,6 +214,63 @@ function isTimeSpanLocallyScoped(
     }
   }
   return true;
+}
+
+function hasLocallyValidTemporalEvidence(exposureBytes: Buffer, timeSpan: IssuedSpanEntry): boolean {
+  const spanText = timeSpan.text;
+  if (
+    EXPLICIT_ISO_DATE_RE.test(spanText) || EXPLICIT_MDY_DATE_RE.test(spanText) ||
+    CLOCK_TIME_RE.test(spanText) || UNAMBIGUOUS_TEMPORAL_LEXEME_RE.test(spanText) ||
+    CAPITALIZED_TEMPORAL_LEXEME_RE.test(spanText) || CONTEXTUAL_MAY_RE.test(spanText)
+  ) return true;
+  const prefix = exposureBytes.subarray(0, timeSpan.rel_start).toString("utf8");
+  const suffix = exposureBytes.subarray(timeSpan.rel_end).toString("utf8");
+  const fullText = `${prefix}${spanText}${suffix}`;
+  const spanUnitStart = prefix.length;
+  for (const match of spanText.matchAll(SLASH_MD_DATE_RE)) {
+    const absStart = spanUnitStart + (match.index ?? 0);
+    if (isValidSlashDateContext(fullText.slice(0, absStart), match[0], fullText.slice(absStart + match[0].length))) {
+      return true;
+    }
+  }
+  for (const match of spanText.matchAll(YEAR_OR_DECADE_RE)) {
+    const absStart = spanUnitStart + (match.index ?? 0);
+    if (isValidYearInContext(fullText, absStart, absStart + match[0].length)) return true;
+  }
+  return false;
+}
+
+function isValidSlashDateContext(leftContext: string, token: string, rightContext: string): boolean {
+  if (FRACTION_RIGHT_UNIT_RE.test(rightContext)) return false;
+  if (SMALL_FRACTION_RE.test(token) && !DATE_LEFT_CUE_RE.test(leftContext)) return false;
+  return true;
+}
+
+function isValidYearInContext(fullText: string, absStart: number, absEnd: number): boolean {
+  for (const rangeMatch of fullText.matchAll(CONTIGUOUS_NUMERIC_RANGE_RE)) {
+    const rangeStart = rangeMatch.index ?? 0;
+    const rangeEnd = rangeStart + rangeMatch[0].length;
+    if (rangeEnd < absStart) continue;
+    if (rangeStart > absStart) break;
+    if (rangeEnd < absEnd) return false;
+    const parts = rangeMatch[0].split(/\s*[-–—~]\s*/u);
+    if (!parts.every((part) => YEAR_PART_RE.test(part))) return false;
+    if (parts.length >= 2) {
+      const firstYear = Number(parts[0]!.replace(/s$/iu, ""));
+      const lastYear = Number(parts[parts.length - 1]!.replace(/s$/iu, ""));
+      if (firstYear > lastYear || lastYear - firstYear > 50) return false;
+    }
+    const leftContext = fullText.slice(0, rangeStart);
+    const rightContext = fullText.slice(rangeEnd);
+    if (YEAR_DISQUALIFYING_LEFT_RE.test(leftContext)) return false;
+    const hasLeftCue = YEAR_QUALIFYING_LEFT_RE.test(leftContext);
+    const isDelimited = YEAR_DELIMITED_LEFT_RE.test(leftContext) && YEAR_DELIMITED_RIGHT_RE.test(rightContext);
+    if (!hasLeftCue && !isDelimited) return false;
+    const pluralMatch = YEAR_COUNTED_PLURAL_RIGHT_RE.exec(rightContext);
+    if (pluralMatch !== null && !UNAMBIGUOUS_TEMPORAL_LEXEME_RE.test(pluralMatch[1]!)) return false;
+    return true;
+  }
+  return false;
 }
 
 function normalizeOptionalModelSpanRef(raw: string | number | null | undefined): string | undefined {
