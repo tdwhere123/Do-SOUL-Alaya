@@ -61,17 +61,17 @@ export function buildContractedComponent(
 
   let sawMatchTrue = false;
   let sawMatchFalse = false;
-  let sawUnattributed = false;
   for (const mention of group) {
-    if (mention.holder_role.status === "unattributed") sawUnattributed = true;
-    else if (mention.holder_role.target_matches_question_subject) sawMatchTrue = true;
-    else sawMatchFalse = true;
+    if (mention.holder_role.status === "attributed") {
+      if (mention.holder_role.target_matches_question_subject) sawMatchTrue = true;
+      else sawMatchFalse = true;
+    }
   }
   const holderConflict = sawMatchTrue && sawMatchFalse;
   if (holderConflict) {
     conflictDetails.push(`holder attribution conflict in component ${mentionIds.join(",")}`);
   }
-  const holderMatchesSubject = !sawMatchFalse && (policy.require_attributed_subject ? sawMatchTrue && !sawUnattributed : true);
+  const holderMatchesSubject = !sawMatchFalse && (policy.require_attributed_subject ? sawMatchTrue : true);
 
   const temporal = deriveComponentTemporal(group, conflictDetails);
   const realizationStates = [...new Set(group.map((m) => m.realization_state))] as MentionRealizationState[];

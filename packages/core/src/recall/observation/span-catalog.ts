@@ -24,6 +24,8 @@ const ENGLISH_NUMBER_WORDS = new Set([
 
 const TEMPORAL_PHRASE_RE = /\b(?:yesterday|today|tomorrow|last\s+(?:week|month|year|weekend)|this\s+(?:week|month|year)|next\s+(?:week|month|year)|(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|several|a\s+few)\s+(?:days?|weeks?|months?|years?)\s+ago|(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?)\b/gu;
 const PROPER_OR_SPEAKER_RE = /\b[A-Z][A-Za-z0-9'’-]+(?:\s+[A-Z][A-Za-z0-9'’-]+)*\b/gu;
+const SINGLE_PROPER_TOKEN_RE = /\b[A-Z][A-Za-z0-9'’-]+\b/gu;
+const FIRST_PERSON_HOLDER_RE = /\b(?:I|I've|I'm|I'd|my|mine|we|we've|our|ours)\b/giu;
 const UNIT_ENTITY_RE = /\b(?:\w+\s+)*\d+-[A-Za-z]+(?:\s+[A-Za-z]+){1,3}\b/gu;
 const NUMERAL_TOKEN_RE = /\b\d+\b/gu;
 
@@ -321,6 +323,14 @@ function emitSubClauseMatches(
   const bodyLen = rawSentence.replace(/[.!?]+$/u, "").length;
   const sentence = rawSentence.slice(0, bodyLen);
   const bodyEnd = sentStart + bodyLen;
+  let coordStart = 0;
+  for (const coord of sentence.matchAll(/,\s+(?:and|but|or)(?:\s+also)?\s+|;\s+/giu)) {
+    const coordIdx = coord.index ?? 0;
+    emitCoordinatedSegment(text, sentStart + coordStart, sentStart + coordIdx, emit);
+    coordStart = coordIdx + coord[0].length;
+  }
+  if (coordStart > 0) emitCoordinatedSegment(text, sentStart + coordStart, bodyEnd, emit);
+
   let clauseStart = 0;
   for (const sep of sentence.matchAll(/[,;:\u2013\u2014]|\s+-\s+|-\s+/gu)) {
     const sepIndex = sep.index ?? 0;
@@ -329,11 +339,32 @@ function emitSubClauseMatches(
   }
   emitClauseSlice(text, sentStart + clauseStart, bodyEnd, emit);
 
-  for (const re of [TEMPORAL_PHRASE_RE, PROPER_OR_SPEAKER_RE, UNIT_ENTITY_RE, NUMERAL_TOKEN_RE]) {
+  for (const re of [
+    TEMPORAL_PHRASE_RE,
+    PROPER_OR_SPEAKER_RE,
+    SINGLE_PROPER_TOKEN_RE,
+    FIRST_PERSON_HOLDER_RE,
+    UNIT_ENTITY_RE,
+    NUMERAL_TOKEN_RE
+  ]) {
     for (const match of sentence.matchAll(re)) {
       const idx = match.index ?? 0;
       emit(sentStart + idx, sentStart + idx + match[0].length, "clause");
     }
+  }
+}
+
+function emitCoordinatedSegment(
+  text: string,
+  absStart: number,
+  absEnd: number,
+  emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void
+): void {
+  emit(absStart, absEnd, "clause");
+  const seg = text.slice(absStart, absEnd);
+  for (const intro of seg.matchAll(/,\s+(?=(?:like|such\s+as|including)\b)/giu)) {
+    const idx = (intro.index ?? 0) + intro[0].length;
+    if (absStart + idx < absEnd) emit(absStart + idx, absEnd, "clause");
   }
 }
 

@@ -85,23 +85,37 @@ export function admitModelMentionProposals(
 ): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
   const verifiedCatalog = verifyCatalogBoundToExposure(catalog);
   const { exposure } = verifiedCatalog;
+  const catalogSpanIds = new Set(verifiedCatalog.spans.map((span) => span.span_id));
+  const seenAdmissibleSpanIds = new Set<string>();
   let nextOrdinal = store.nextMentionOrdinal;
-  const candidates: MentionCandidateInput[] = proposals.map((proposal) => {
+  const candidates: MentionCandidateInput[] = [];
+  for (const proposal of proposals) {
+    const mentionSpanId = normalizeModelSpanRef(proposal.mention_span);
+    const holderSpanId = proposal.holder_span == null ? undefined : normalizeModelSpanRef(proposal.holder_span);
+    const timeSpanId = proposal.temporal_status === "undated"
+      ? undefined
+      : proposal.time_span == null ? "__missing_time_span__" : normalizeModelSpanRef(proposal.time_span);
+    const allRefsExist =
+      catalogSpanIds.has(mentionSpanId) &&
+      (holderSpanId === undefined || catalogSpanIds.has(holderSpanId)) &&
+      (timeSpanId === undefined || catalogSpanIds.has(timeSpanId));
+    if (allRefsExist && seenAdmissibleSpanIds.has(mentionSpanId)) continue;
+    if (allRefsExist) seenAdmissibleSpanIds.add(mentionSpanId);
     const mentionId = `M${nextOrdinal}`;
     nextOrdinal += 1;
     const keys = normalizeCompatibilityKeys(proposal.compatibility_keys);
-    return {
+    candidates.push({
       mention_id: mentionId,
       root_id: exposure.root_id,
       source_version: exposure.source_version,
       content_digest: exposure.content_digest,
-      mention_span_id: normalizeModelSpanRef(proposal.mention_span),
+      mention_span_id: mentionSpanId,
       ...(keys.length === 0 ? {} : { compatibility_keys: keys }),
-      holder_role: proposal.holder_span == null
+      holder_role: holderSpanId === undefined
         ? { status: "unattributed" }
         : {
             status: "attributed",
-            holder_span_id: normalizeModelSpanRef(proposal.holder_span),
+            holder_span_id: holderSpanId,
             target_matches_question_subject: proposal.target_matches_question_subject
           },
       realization_state: proposal.realization_state,
@@ -109,11 +123,11 @@ export function admitModelMentionProposals(
         ? { status: "undated" }
         : {
             status: "qualified",
-            time_span_id: proposal.time_span == null ? "__missing_time_span__" : normalizeModelSpanRef(proposal.time_span),
+            time_span_id: timeSpanId!,
             compatibility: proposal.temporal_status
           }
-    };
-  });
+    });
+  }
   const outcome = admitSourceExposureMentions(store, verifiedCatalog, candidates, undefined, meter);
   store.nextMentionOrdinal = nextOrdinal;
   return outcome;
@@ -138,7 +152,7 @@ export function formatMentionsForRelationModel(store: MentionObservationStore): 
   return JSON.stringify(payload);
 }
 
-/** Binds valid model-proposed (M1, M4) equality and difference pairs with automatic endpoint supporting spans. */
+/** Binds valid, conflict-consistent model-proposed (M1, M4) equality and difference pairs. */
 export function admitModelRelationProposals(
   store: MentionObservationStore,
   proposals: ModelRelationProposals
@@ -146,6 +160,7 @@ export function admitModelRelationProposals(
   const admittedEq: StoredMentionEqualityEdge[] = [];
   const admittedDiff: StoredMentionDifferenceEdge[] = [];
   const rejected: ModelRelationRejection[] = [];
+  const uf = createConsistencyUnionFind(store);
 
   for (const eq of proposals.equality_edges ?? []) {
     const endpointProblem = validateMentionPair(store, eq.left_mention_id, eq.right_mention_id);
@@ -160,6 +175,11 @@ export function admitModelRelationProposals(
       rejected.push({ kind: "equality", left_mention_id: eq.left_mention_id, right_mention_id: eq.right_mention_id, reason: "missing_compatibility_keys" });
       continue;
     }
+    const mergeConflict = uf.checkEqualityMerge(eq.left_mention_id, eq.right_mention_id);
+    if (mergeConflict !== null) {
+      rejected.push({ kind: "equality", left_mention_id: eq.left_mention_id, right_mention_id: eq.right_mention_id, reason: mergeConflict });
+      continue;
+    }
     const edgeId = allocateEdgeId(store, "eq", eq.left_mention_id, eq.right_mention_id);
     admittedEq.push(addMentionEqualityEdge(store, {
       edge_id: edgeId,
@@ -167,12 +187,22 @@ export function admitModelRelationProposals(
       right_mention_id: eq.right_mention_id,
       compatibility_keys: keys
     }));
+    uf.mergeEquality(eq.left_mention_id, eq.right_mention_id);
   }
 
   for (const diff of proposals.difference_edges ?? []) {
     const endpointProblem = validateMentionPair(store, diff.left_mention_id, diff.right_mention_id);
     if (endpointProblem !== null) {
       rejected.push({ kind: "difference", left_mention_id: diff.left_mention_id, right_mention_id: diff.right_mention_id, reason: endpointProblem });
+      continue;
+    }
+    if (uf.sameComponent(diff.left_mention_id, diff.right_mention_id)) {
+      rejected.push({
+        kind: "difference",
+        left_mention_id: diff.left_mention_id,
+        right_mention_id: diff.right_mention_id,
+        reason: "contradicts_admitted_equality"
+      });
       continue;
     }
     const reason = diff.reason === undefined ? undefined : diff.reason.trim().slice(0, 256);
@@ -183,12 +213,107 @@ export function admitModelRelationProposals(
       right_mention_id: diff.right_mention_id,
       ...(reason === undefined || reason.length === 0 ? {} : { reason })
     }));
+    uf.recordDifference(diff.left_mention_id, diff.right_mention_id);
   }
 
   return {
     admitted_equality_edges: admittedEq,
     admitted_difference_edges: admittedDiff,
     rejected
+  };
+}
+
+function createConsistencyUnionFind(store: MentionObservationStore) {
+  const parent = new Map<string, string>();
+  const members = new Map<string, Set<string>>();
+  for (const id of store.mentionsById.keys()) {
+    parent.set(id, id);
+    members.set(id, new Set([id]));
+  }
+  const find = (id: string): string => {
+    let cur = id;
+    while (parent.get(cur) !== cur) cur = parent.get(cur)!;
+    let node = id;
+    while (node !== cur) {
+      const next = parent.get(node)!;
+      parent.set(node, cur);
+      node = next;
+    }
+    return cur;
+  };
+  const mergeEquality = (a: string, b: string): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra === rb) return;
+    const keep = ra < rb ? ra : rb;
+    const drop = ra < rb ? rb : ra;
+    parent.set(drop, keep);
+    const keepSet = members.get(keep)!;
+    for (const item of members.get(drop)!) keepSet.add(item);
+    members.delete(drop);
+  };
+  for (const eq of store.equalityEdges.values()) {
+    if (parent.has(eq.left_mention_id) && parent.has(eq.right_mention_id)) {
+      mergeEquality(eq.left_mention_id, eq.right_mention_id);
+    }
+  }
+  const diffPairs = new Set<string>();
+  const recordDifference = (a: string, b: string): void => {
+    diffPairs.add(a < b ? `${a}:${b}` : `${b}:${a}`);
+  };
+  for (const diff of store.differenceEdges.values()) {
+    if (parent.has(diff.left_mention_id) && parent.has(diff.right_mention_id)) {
+      recordDifference(diff.left_mention_id, diff.right_mention_id);
+    }
+  }
+
+  const checkEqualityMerge = (leftId: string, rightId: string): string | null => {
+    const rLeft = find(leftId);
+    const rRight = find(rightId);
+    if (rLeft === rRight) return "duplicate_equality_component";
+    const leftSet = members.get(rLeft)!;
+    const rightSet = members.get(rRight)!;
+    let sawHolderTrue = false;
+    let sawHolderFalse = false;
+    let sawWithin = false;
+    let sawOutside = false;
+    for (const id of [...leftSet, ...rightSet]) {
+      const m = store.mentionsById.get(id)!;
+      if (m.holder_role.status === "attributed") {
+        if (m.holder_role.target_matches_question_subject) sawHolderTrue = true;
+        else sawHolderFalse = true;
+      }
+      if (m.temporal_qualification.status === "qualified") {
+        if (m.temporal_qualification.compatibility === "within_window") sawWithin = true;
+        else sawOutside = true;
+      }
+    }
+    if (sawHolderTrue && sawHolderFalse) return "holder_attribution_conflict";
+    if (sawWithin && sawOutside) return "temporal_window_conflict";
+    for (const a of leftSet) {
+      const ma = store.mentionsById.get(a)!;
+      for (const b of rightSet) {
+        const key = a < b ? `${a}:${b}` : `${b}:${a}`;
+        if (diffPairs.has(key)) return "contradicts_admitted_difference";
+        const mb = store.mentionsById.get(b)!;
+        if (
+          ma.root_id === mb.root_id &&
+          ma.source_version === mb.source_version &&
+          ma.content_digest === mb.content_digest &&
+          (ma.mention_span.abs_end <= mb.mention_span.abs_start || mb.mention_span.abs_end <= ma.mention_span.abs_start)
+        ) {
+          return "merges_disjoint_same_exposure_mentions";
+        }
+      }
+    }
+    return null;
+  };
+
+  return {
+    sameComponent: (a: string, b: string) => find(a) === find(b),
+    checkEqualityMerge,
+    mergeEquality,
+    recordDifference
   };
 }
 

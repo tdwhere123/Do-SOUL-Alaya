@@ -1228,4 +1228,91 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     expect(retained3.selected_candidate_ids).toEqual(["R01", "R02", "R03"]);
     expect(retained3.total_slots).toBe(3);
   });
+
+  it("enforces conflict-consistent model relation admission, coordinated sub-clauses, and cross-mention holder completion", () => {
+    const store = createMentionObservationStore();
+    const cat02 = issueHostSpanCatalog(
+      exposure({ root_id: "60159905:r02", label: "R02", text: DINNER_R02_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" })
+    );
+    // Coordinated sub-clause spans separate Alex's dated potluck from Mike's undated BBQ without requiring the whole sentence.
+    const alexClause = requireHostSpan(
+      cat02,
+      "like the ones we had at Alex's place yesterday, where we had a potluck and tried out different cuisines from around the world"
+    );
+    const mikeClause = requireHostSpan(cat02, "at Mike's place, where we had a BBQ and watched a football game together");
+    expect(alexClause.abs_end).toBeLessThanOrEqual(mikeClause.abs_start);
+
+    // Individual proper tokens ("Luna", "Oliver") and first-person possessives ("we") are issued on PET_R08_TEXT.
+    const cat08 = issueHostSpanCatalog(exposure({ root_id: "conv-26:53:r08", label: "R08", text: PET_R08_TEXT }));
+    const cat17 = issueHostSpanCatalog(exposure({ root_id: "conv-26:53:r17", label: "R17", text: PET_R17_TEXT }));
+    const weSpan08 = requireHostSpan(cat08, "we");
+    const baileySpan08 = requireHostSpan(cat08, "Bailey");
+    const compoundSpan08 = requireHostSpan(cat08, "Luna Oliver");
+    const lunaSpan17 = requireHostSpan(cat17, "Luna");
+    const oliverSpan17 = requireHostSpan(cat17, "Oliver");
+    const melanieSpan17 = requireHostSpan(cat17, "Melanie");
+
+    admitModelMentionProposals(store, cat08, [
+      {
+        mention_span: baileySpan08.span_id,
+        holder_span: weSpan08.span_id,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated",
+        compatibility_keys: ["bailey"]
+      },
+      {
+        mention_span: compoundSpan08.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated",
+        compatibility_keys: ["luna", "oliver"]
+      }
+    ]);
+    admitModelMentionProposals(store, cat17, [
+      {
+        mention_span: lunaSpan17.span_id,
+        holder_span: melanieSpan17.span_id,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated",
+        compatibility_keys: ["luna"]
+      },
+      {
+        mention_span: oliverSpan17.span_id,
+        holder_span: melanieSpan17.span_id,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated",
+        compatibility_keys: ["oliver"]
+      }
+    ]);
+
+    // Compound M2 ("Luna Oliver") equates to M3 ("Luna"), then equating M2 to M4 ("Oliver") is rejected because M3 and M4 are disjoint on R17;
+    // redundant difference edge (M2, M3) is also rejected without poisoning the graph.
+    const rel = admitModelRelationProposals(store, {
+      equality_edges: [
+        { left_mention_id: "M2", right_mention_id: "M3", compatibility_keys: ["luna"] },
+        { left_mention_id: "M2", right_mention_id: "M4", compatibility_keys: ["oliver"] }
+      ],
+      difference_edges: [
+        { left_mention_id: "M2", right_mention_id: "M3", reason: "accidental exhaustive pair" },
+        { left_mention_id: "M1", right_mention_id: "M3", reason: "Bailey vs Luna" },
+        { left_mention_id: "M1", right_mention_id: "M4", reason: "Bailey vs Oliver" },
+        { left_mention_id: "M3", right_mention_id: "M4", reason: "Luna vs Oliver" }
+      ]
+    });
+    expect(rel.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M2", right_mention_id: "M4", reason: "merges_disjoint_same_exposure_mentions" },
+      { kind: "difference", left_mention_id: "M2", right_mention_id: "M3", reason: "contradicts_admitted_equality" }
+    ]);
+    const evalPets = evaluateMentionRelationGraph(store, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current"],
+      require_attributed_subject: true
+    });
+    expect(evalPets.status).toBe("certified");
+    expect(evalPets.exact_count).toBe(3);
+  });
 });
