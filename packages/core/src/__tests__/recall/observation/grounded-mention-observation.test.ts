@@ -2378,11 +2378,21 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     ]);
   });
 
-  it("rejects ungrounded_correspondence_keys across straight/curly negative contractions and modal stems", () => {
+  it("rejects correspondence grounded only in straight or curly clitic chains", () => {
     const cases: readonly Readonly<{ left: string; right: string; keys: readonly string[] }>[] = [
       { left: "I can't forget the potluck", right: "I can't describe the concert", keys: ["cant"] },
       { left: "I can’t forget the potluck", right: "I can’t describe the concert", keys: ["can't"] },
-      { left: "I won't forget the potluck", right: "I won't describe the concert", keys: ["wont"] }
+      { left: "I won't forget the potluck", right: "I won't describe the concert", keys: ["wont"] },
+      ...["I couldn’t’ve", "I wouldn't've", "I shouldn't've", "I mightn't've", "He'd've", "It'll've", "Y'all'd've"].map(
+        (subject) => ({
+          left: `${subject} forgotten the potluck`,
+          right: `${subject} described the concert`,
+          keys: [subject]
+        })
+      ),
+      { left: "I will plan a potluck", right: "I may go to a concert", keys: ["will", "may"] },
+      { left: "I may plan a potluck", right: "I may go to a concert", keys: ["May"] },
+      { left: "I will plan a potluck", right: "I will go to a concert", keys: ["Will"] }
     ];
     for (const [index, entry] of cases.entries()) {
       const store = createMentionObservationStore();
@@ -2475,48 +2485,55 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     const reneeVsGeneric = runPair("Renée's backyard", "the backyard BBQ");
     expect(reneeVsGeneric.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M1", "M2"]]);
     expect(reneeVsGeneric.rejected).toEqual([]);
+
+    for (const [left, right] of [["Will", "Mike"], ["May", "Sarah"], ["April", "Mike"], ["June", "Mike"], ["August", "Mike"]]) {
+      const result = runPair(`${left}'s backyard BBQ`, `${right}'s backyard BBQ`);
+      expect(result.admitted_equality_edges).toEqual([]);
+      expect(result.rejected).toEqual([
+        { kind: "equality", left_mention_id: "M1", right_mention_id: "M2", reason: "possessive_anchor_conflict" }
+      ]);
+    }
+
+    for (const owner of ["Will", "May", "April", "June", "August", "Mike"]) {
+      const result = runPair(`${owner}'s potluck`, `${owner}’s dinner`);
+      expect(result.admitted_equality_edges.map((edge) => [edge.left_mention_id, edge.right_mention_id])).toEqual([["M1", "M2"]]);
+      expect(result.rejected).toEqual([]);
+    }
+
+    for (const genericHost of ["Someone", "Today", "The Company"]) {
+      const result = runPair(`${genericHost}'s backyard BBQ`, "Mike's backyard BBQ");
+      expect(result.admitted_equality_edges.map((edge) => [edge.left_mention_id, edge.right_mention_id])).toEqual([["M1", "M2"]]);
+      expect(result.rejected).toEqual([]);
+    }
   });
 
-  it("validates temporal qualification contextually for years, ranges, slash tokens, and homographs", () => {
-    const checkTemporal = (
-      id: string,
-      text: string,
-      timeSubstr: string,
-      expected: "undated" | "within_window"
-    ): void => {
-      const store = createMentionObservationStore();
-      const exp = exposure({ root_id: `temp:${id}`, text });
-      const startUnit = text.indexOf(timeSubstr);
-      expect(startUnit).toBeGreaterThanOrEqual(0);
-      const relStart = Buffer.byteLength(text.slice(0, startUnit), "utf8");
-      const relEnd = relStart + Buffer.byteLength(timeSubstr, "utf8");
-      const cat = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: relStart, rel_end: relEnd }] });
-      const mentionSpan = requireHostSpan(cat, text);
-      const timeSpan = requireHostSpan(cat, timeSubstr);
-      const res = admitModelMentionProposals(store, cat, [{
-        mention_span: mentionSpan.span_id,
-        holder_span: null,
-        target_matches_question_subject: true,
-        realization_state: "realized_historical",
-        temporal_status: "within_window",
-        time_span: timeSpan.span_id,
-        compatibility_keys: ["BBQ"]
-      }]);
-      expect(res.admissions).toHaveLength(1);
-      const adm = res.admissions[0]!;
-      expect(adm.status).toBe("admitted");
-      if (adm.status === "admitted") {
-        if (expected === "undated") {
-          expect(adm.mention.temporal_qualification.status).toBe("undated");
-        } else {
-          expect(adm.mention.temporal_qualification).toMatchObject({
-            status: "qualified",
-            compatibility: "within_window"
-          });
-        }
-      }
-    };
+  function checkTemporal(id: string, text: string, timeSubstr: string, expected: "undated" | "within_window"): void {
+    const store = createMentionObservationStore();
+    const exp = exposure({ root_id: `temp:${id}`, text });
+    const startUnit = text.indexOf(timeSubstr);
+    expect(startUnit).toBeGreaterThanOrEqual(0);
+    const relStart = Buffer.byteLength(text.slice(0, startUnit), "utf8");
+    const relEnd = relStart + Buffer.byteLength(timeSubstr, "utf8");
+    const cat = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: relStart, rel_end: relEnd }] });
+    const timeSpan = requireHostSpan(cat, timeSubstr);
+    const res = admitModelMentionProposals(store, cat, [{
+      mention_span: requireHostSpan(cat, text).span_id,
+      holder_span: null,
+      target_matches_question_subject: true,
+      realization_state: "realized_historical",
+      temporal_status: "within_window",
+      time_span: timeSpan.span_id,
+      compatibility_keys: ["BBQ"]
+    }]);
+    const qualification = expected === "undated"
+      ? { status: "undated" }
+      : { status: "qualified", compatibility: "within_window", time_span_id: timeSpan.span_id };
+    expect(res.admissions, `Time span ${JSON.stringify(timeSubstr)} in ${JSON.stringify(text)}`).toMatchObject([
+      { status: "admitted", mention: { temporal_qualification: qualification } }
+    ]);
+  }
 
+  it("validates temporal qualification contextually for years, ranges, slash tokens, and homographs", () => {
     checkTemporal("range-sub", "We had a BBQ for 1900-2000 guests", "1900-2000", "undated");
     checkTemporal("range-full", "We had a BBQ for 1900-2000 guests", "We had a BBQ for 1900-2000 guests", "undated");
     checkTemporal("count-2000", "We had a BBQ for 2000 guests", "2000", "undated");
@@ -2542,5 +2559,70 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     checkTemporal("last-quarter", "We had a BBQ last quarter", "last quarter", "within_window");
     checkTemporal("clock-3pm", "We had a BBQ at 3pm", "3pm", "within_window");
     checkTemporal("yesterday", "We had a BBQ yesterday", "yesterday", "within_window");
+  });
+
+  it.each([
+    ["May I bring dessert to the BBQ?", "May", "undated"],
+    ["I invited May to the BBQ", "May", "undated"],
+    ["Sat on the patio", "Sat", "undated"],
+    ["Sun was hot", "Sun", "undated"],
+    ["Wed at the courthouse", "Wed", "undated"],
+    ["We saw a Spring in the engine", "Spring", "undated"],
+    ["March to the BBQ", "March", "undated"],
+    ["Fall toward the net", "Fall", "undated"],
+    ["Quarter the potatoes", "Quarter", "undated"],
+    ["We held a BBQ in May’s backyard", "May", "undated"],
+    ["We had a BBQ last fall", "fall", "within_window"],
+    ["We had a BBQ in May", "May", "within_window"],
+    ["We had a BBQ in May", "in May", "within_window"],
+    ["Renée 🥧 had a BBQ May 21", "May", "within_window"],
+    ["We had a BBQ May 21", "May 21", "within_window"],
+    ["We had a BBQ on the 21st of March", "March", "within_window"],
+    ["We had a BBQ mid-March", "March", "within_window"],
+    ["We had a BBQ in Spring 2023", "Spring", "within_window"],
+    ["Spring 2023 brought a BBQ", "Spring", "within_window"],
+    ["We had a BBQ in the first quarter", "quarter", "within_window"],
+    ["We had a BBQ on sat", "sat", "within_window"],
+    ["We had a BBQ Sat., May 21", "Sat", "within_window"],
+    ["We had a BBQ Wed. morning", "Wed", "within_window"],
+    ["Our tasting score: 8/10", "8/10", "undated"],
+    ["Result: 5/21", "5/21", "undated"],
+    ["We scored (3/4)", "3/4", "undated"],
+    ["The split was 10/10", "10/10", "undated"],
+    ["We invited 8/11", "8/11", "undated"],
+    ["Date: 8/10", "8/10", "within_window"],
+    ["We had a BBQ on 5/21", "5/21", "within_window"],
+    ["We had a BBQ (5/21)", "5/21", "within_window"],
+    ["By 2022 sales had doubled", "2022", "within_window"],
+    ["In 2022 guests arrived", "2022", "within_window"],
+    ["In 2022 retail sales had doubled", "2022", "within_window"],
+    ["Around 2020 we moved", "2020", "within_window"],
+    ["Around 2020, we moved", "2020", "within_window"],
+    ["We met in the 1990s", "1990s", "within_window"],
+    ["We met at the end of 2020", "2020", "within_window"],
+    ["We met in the first half of 2020", "2020", "within_window"],
+    ["We ate 1 of the 2000 hot dogs", "2000", "undated"],
+    ["We ate half of 2000 hot dogs", "2000", "undated"],
+    ["We served around 2000 hot dogs", "2000", "undated"],
+    ["Around 2000 guests arrived", "2000", "undated"],
+    ["It broke into 2000 pieces", "2000", "undated"],
+    ["We packed it in 2000 pieces", "2000", "undated"],
+    ["We packed it in 2000 hot dogs", "2000", "undated"],
+    ["We won by 2000 votes", "2000", "undated"],
+    ["Attendance rose by 2000", "2000", "undated"],
+    ["We served approx. 2000", "2000", "undated"],
+    ["Total: 2000", "2000", "undated"]
+  ] as const)("checks temporal qualification for %s with %s and whole-sentence spans", (text, head, expected) => {
+    checkTemporal("head", text, head, expected);
+    checkTemporal("full", text, text, expected);
+  });
+
+  it("requires a contextual temporal head to overlap the selected span", () => {
+    checkTemporal("non-temporal-selection", "We had a BBQ last fall", "BBQ", "undated");
+    checkTemporal("unmatched-homograph", "I invited May to a BBQ in May", "May", "undated");
+  });
+
+  it("requires a calendar cue for a standalone ambiguous slash token", () => {
+    checkTemporal("standalone-proper-fraction", "8/10", "8/10", "undated");
   });
 });

@@ -59,7 +59,15 @@ type MentionTokenIndex = Readonly<{
 const EDGE_ORDINAL_BY_STORE = new WeakMap<MentionObservationStore, number>();
 const GROUNDING_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
-const POSSESSIVE_ANCHOR_RE = /(?<![\p{L}\p{N}])(\p{Lu}(?:['’]\p{Lu})?\p{L}{1,24}(?:-\p{Lu}\p{L}{1,24})?)(?:'s|’s)(?![\p{L}\p{N}])/gu;
+const POSSESSIVE_ANCHOR_RE = /(?<![\p{L}\p{N}])(\p{Lu}(?:['’]\p{Lu})?\p{L}{1,24}(?:-\p{Lu}\p{L}{1,24})?)(?:'s|’s)(?![\p{L}\p{N}]|['’-][\p{L}\p{N}])/gu;
+const NON_PERSON_POSSESSIVE_HOSTS = new Set([
+  "i", "it", "he", "she", "we", "they", "you", "who", "what", "that", "this", "there", "here", "where", "when", "why", "how", "let",
+  "one", "someone", "somebody", "everyone", "everybody", "anyone", "anybody", "nobody", "noone", "other", "another", "each", "either", "neither",
+  "user", "assistant", "system", "people", "men", "women", "children", "world", "city", "town", "company", "team", "group", "family", "friend", "colleague", "neighbor",
+  "today", "yesterday", "tomorrow", "tonight", "last", "next", "week", "weekend", "month", "year", "decade", "morning", "afternoon", "evening", "night",
+  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+  "january", "february", "march", "july", "september", "october", "november", "december", "spring", "summer", "autumn", "fall", "winter"
+]);
 
 const GROUNDING_STOPWORDS = new Set([
   "a", "an", "the", "and", "or", "but", "at", "in", "on", "of", "for", "to", "from", "with", "by", "as",
@@ -69,7 +77,7 @@ const GROUNDING_STOPWORDS = new Set([
   "may", "neednt", "doesnt", "didnt", "dont", "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "hadnt",
   "not", "let", "lets", "ive", "im", "ill", "weve", "youre", "theyre", "hes", "shes", "thats", "whats",
   "whos", "wheres", "heres", "theres", "hows", "someone", "somebody", "everyone", "everybody",
-  "anyone", "anybody", "nobody", "noone",
+  "anyone", "anybody", "nobody", "noone", "yall",
   "i", "me", "my", "mine", "we", "us", "our", "ours", "you", "your", "he", "him", "his", "she", "her",
   "it", "its", "they", "them", "their", "user", "assistant", "system",
   "way", "also", "like", "where", "when", "what", "who", "which", "that", "this", "these", "those",
@@ -292,12 +300,16 @@ function collectPossessiveAnchors(store: MentionObservationStore, componentIds: 
   const anchors = new Set<string>();
   for (const id of componentIds) {
     const { verbatim_text } = store.mentionsById.get(id)!;
-    for (const match of verbatim_text.normalize("NFC").matchAll(POSSESSIVE_ANCHOR_RE)) {
-      const anchor = match[1]!.normalize("NFC").replace(/’/gu, "'").toLowerCase();
-      if (!GROUNDING_STOPWORDS.has(anchor) && !GROUNDING_TEMPORAL_LEXEMES.has(anchor)) anchors.add(anchor);
-    }
+    for (const anchor of personPossessiveAnchors(verbatim_text.normalize("NFC"))) anchors.add(anchor);
   }
   return anchors;
+}
+
+function* personPossessiveAnchors(text: string): Iterable<string> {
+  for (const match of text.matchAll(POSSESSIVE_ANCHOR_RE)) {
+    const anchor = match[1]!.replace(/’/gu, "'").toLowerCase();
+    if (!NON_PERSON_POSSESSIVE_HOSTS.has(anchor)) yield anchor;
+  }
 }
 
 function detectPairwiseGraphConflict(
@@ -344,7 +356,7 @@ function buildMentionTokenIndex(store: MentionObservationStore): MentionTokenInd
   const docFreq = new Map<string, number>();
 
   for (const mention of store.mentionsById.values()) {
-    const verbTokens = tokenizeGroundingText(mention.verbatim_text);
+    const verbTokens = tokenizeGroundingText(mention.verbatim_text, true);
     const compatTokens = new Set<string>();
     for (const key of mention.compatibility_keys) {
       for (const token of tokenizeGroundingText(key)) compatTokens.add(token);
@@ -400,9 +412,10 @@ function collectComponentTokens(
   return { verb, compat };
 }
 
-function tokenizeGroundingText(text: string): Set<string> {
-  const tokens = new Set<string>();
-  for (const match of text.normalize("NFC").match(GROUNDING_TOKEN_RE) ?? []) {
+function tokenizeGroundingText(text: string, verbatim = false): Set<string> {
+  const canonical = text.normalize("NFC");
+  const tokens = new Set(verbatim ? personPossessiveAnchors(canonical) : undefined);
+  for (const match of canonical.match(GROUNDING_TOKEN_RE) ?? []) {
     const normalized = normalizeGroundingToken(match);
     if (normalized !== null) tokens.add(normalized);
   }
@@ -410,14 +423,18 @@ function tokenizeGroundingText(text: string): Set<string> {
 }
 
 function normalizeGroundingToken(raw: string): string | null {
-  const normalized = raw.trim().replace(/’/gu, "'");
-  const compact = normalized.replace(/'/gu, "").toLowerCase();
-  if (GROUNDING_STOPWORDS.has(compact) || GROUNDING_TEMPORAL_LEXEMES.has(compact)) return null;
-  const lower = normalized.replace(/(?:'s|'ve|'m|'ll|'d|'re|n't)$/iu, "").toLowerCase();
+  let lower = raw.normalize("NFC").trim().replace(/’/gu, "'").toLowerCase();
+  for (;;) {
+    const compact = lower.replace(/'/gu, "");
+    if (GROUNDING_STOPWORDS.has(lower) || GROUNDING_STOPWORDS.has(compact) ||
+      GROUNDING_TEMPORAL_LEXEMES.has(lower) || GROUNDING_TEMPORAL_LEXEMES.has(compact)) return null;
+    const stem = lower.replace(/(?:'s|'ve|'m|'ll|'d|'re|n't|'all)$/u, "");
+    if (stem === lower) break;
+    lower = stem;
+  }
   if (lower.length === 0 || /^\d+$/u.test(lower)) return null;
   const isHan = HAN_CHAR_RE.test(lower);
   if (!isHan && lower.length < 2) return null;
-  if (GROUNDING_STOPWORDS.has(lower) || GROUNDING_TEMPORAL_LEXEMES.has(lower)) return null;
   const stemmed = stemRegularEnglishPlural(lower, isHan);
   if (GROUNDING_STOPWORDS.has(stemmed) || GROUNDING_TEMPORAL_LEXEMES.has(stemmed)) return null;
   return stemmed;
