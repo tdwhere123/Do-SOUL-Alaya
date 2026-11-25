@@ -138,9 +138,12 @@ export function acceptingEntries(
     };
   }
   let encounteredConflict = false;
-  if (hasDeliveryHistory && input.projection_scan_offset === undefined && cursorOffset > 0 && cursorOffset <= values.size
+  const targetOffset = input.projection_scan_offset === undefined
+    ? cursorOffset
+    : Math.min(input.projection_scan_offset, cursorOffset);
+  if (hasDeliveryHistory && targetOffset > 0 && cursorOffset > 0 && cursorOffset <= values.size
     && input.prior_continuation?.continuation_id === projectionPrefixIdentity(indexed, cursorOffset, emitted !== undefined, values)) {
-    const prefix = settledProjectionPrefix(indexed, values, cursorOffset, emitted, ledger);
+    const prefix = settledProjectionPrefix(indexed, values, targetOffset, emitted, ledger);
     start = prefix.end;
     encounteredConflict = prefix.hasIncomparable;
   }
@@ -187,11 +190,16 @@ function settledProjectionPrefix(
     const prior = emitted?.[key];
     const previousState = ledger[key];
     const delivered = prior !== undefined && previousState?.membership_present !== false;
+    const grounded = input.grounding_complete !== false || groundedSeedAccepts(value, input);
+    const entry = grounded ? indexEntryForValue(value, input) : null;
+    const couldBeEligible = grounded
+      ? entry !== null
+      : value.accepting && indexEntryForValue(value, input, { holdIncompleteFacets: true }) !== null;
     // The cursor records scans. An earlier row can still be waiting for a delivery slot.
-    if (value.accepting !== delivered) break;
-    if (delivered && value.accepting && (input.grounding_complete !== false || groundedSeedAccepts(value, input))) {
-      const entry = indexEntryForValue(value, input);
-      if (entry !== null && !productUnchanged(entry, prior, previousState)) break;
+    if (!couldBeEligible) {
+      if (delivered) break;
+    } else if (!grounded || entry === null || !delivered || !productUnchanged(entry, prior, previousState)) {
+      break;
     }
     hasIncomparable ||= value.activation?.kind === "incomparable";
   }

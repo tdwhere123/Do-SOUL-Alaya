@@ -37,7 +37,7 @@ import {
   sealIssuedContinuation
 } from "../../../../recall/runtime/index-continuation.js";
 import { capContractId } from "../../../../recall/conditional-field/cap-contract.js";
-import { defaultView, identityAssociationCap, productIndexKey } from "../reference/deployment.fixture.js";
+import { defaultView, identityAssociationCap, indexRoleMap, productIndexKey } from "../reference/deployment.fixture.js";
 
 const SNAPSHOT_ID = `sha256:${"c".repeat(64)}`;
 const DIGEST = `sha256:${"a".repeat(64)}`;
@@ -77,6 +77,70 @@ describe("product component diffs", () => {
     const returned = projectAcceptingIndex({ ...original, prior_continuation: jsonContinuation(withdrawn) });
     expect(returned.entries.map((row) => row.object_id)).toEqual(["a"]);
     expect(revisionRatchetStep(committedRevisionsOf(returned)?.[idA])).toBe(2);
+  });
+
+  it("delivers the next member after retracting an accepting row excluded by the view", () => {
+    const a = fieldValue("a", 600);
+    const b = fieldValue("b", 900);
+    const input = inputOf({
+      snapshot: snapshotOf([a, b]),
+      budget: budget({ page_budget: 1, finalization_reserve: 1 }),
+      expires_at: EXPIRES_AT,
+      observer: { outcome: { schema_version: 1, status: "exhausted" } }
+    });
+    const first = projectAcceptingIndex(input);
+    expect(first.entries.map((row) => row.object_id)).toEqual(["a"]);
+
+    const changed = { ...input, roles: indexRoleMap([["a", "routing_only"]]) };
+    const withdrawn = projectAcceptingIndex({ ...changed, prior_continuation: jsonContinuation(first) });
+    expect(withdrawn.entries).toEqual([]);
+    expect(withdrawn.product_updates?.map((update) => update.update_kind)).toEqual(["retraction"]);
+
+    const last = projectAcceptingIndex({ ...changed, prior_continuation: jsonContinuation(withdrawn) });
+    expect(last.entries.map((row) => row.object_id)).toEqual(["b"]);
+    expect(last.product_updates ?? []).toEqual([]);
+    expect(revisionRatchetStep(committedRevisionsOf(last)?.[sharedProductIdentity(b.state)])).toBe(2);
+    expect(last.continuation).toBeNull();
+  });
+
+  it("recovers the settled prefix when the caller returns the reported scan offset", () => {
+    const a = fieldValue("a", 600);
+    const b = fieldValue("b", 900);
+    let offset = 0;
+    const input = inputOf({
+      snapshot: snapshotOf([a, b]),
+      budget: budget({ page_budget: 1, finalization_reserve: 1 }),
+      expires_at: EXPIRES_AT,
+      observer: { outcome: { schema_version: 1, status: "exhausted" } },
+      on_projection_progress: (next) => { offset = next; }
+    });
+    const first = projectAcceptingIndex({ ...input, projection_scan_offset: offset });
+    expect(first.entries.map((row) => row.object_id)).toEqual(["a"]);
+    expect(offset).toBe(1);
+
+    const changed = { ...input, snapshot: snapshotOf([{ ...a, accepting: false }, b]) };
+    const withdrawn = projectAcceptingIndex({
+      ...changed, prior_continuation: jsonContinuation(first), projection_scan_offset: offset
+    });
+    expect(withdrawn.entries).toEqual([]);
+    expect(withdrawn.product_updates?.map((update) => update.update_kind)).toEqual(["retraction"]);
+    expect(offset).toBe(2);
+
+    const continuation = jsonContinuation(withdrawn);
+    const last = projectAcceptingIndex({
+      ...changed, prior_continuation: continuation, projection_scan_offset: offset
+    });
+    expect(last.entries.map((row) => row.object_id)).toEqual(["b"]);
+    expect(last.product_updates ?? []).toEqual([]);
+    expect(revisionRatchetStep(committedRevisionsOf(last)?.[sharedProductIdentity(b.state)])).toBe(2);
+    expect(offset).toBe(2);
+    expect(last.continuation).toBeNull();
+
+    const rescanned = projectAcceptingIndex({
+      ...changed, prior_continuation: continuation, projection_scan_offset: 0
+    });
+    expect(rescanned.entries).toEqual([]);
+    expect(offset).toBe(1);
   });
 
   it.each([1, 2])("chains only delivered component revisions at JSON page width %i", (width) => {

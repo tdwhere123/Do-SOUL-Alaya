@@ -1798,6 +1798,10 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       status: "within_window" | "outside_window";
     }> = [
       { phrase: "2023-05-21", status: "within_window" },
+      { phrase: "2023/05/21", status: "within_window" },
+      { phrase: "5/21", status: "within_window" },
+      { phrase: "05/21/23", status: "within_window" },
+      { phrase: "05/21/2023", status: "within_window" },
       { phrase: "3pm", status: "within_window" },
       { phrase: "yesterday", status: "within_window" },
       { phrase: "last week", status: "within_window" },
@@ -1833,6 +1837,31 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
         }
       });
     }
+  });
+
+  it.each([
+    ["35-40", "35-40"],
+    ["3-5", "3-5"],
+    ["10-12", "10-12"],
+    ["35-40", "We had a BBQ for 35-40 guests"]
+  ])("keeps a BBQ for %s guests undated when the proposed time span is %s", (quantity, timeText) => {
+    const sentence = `We had a BBQ for ${quantity} guests`;
+    const timeStart = sentence.indexOf(timeText);
+    const catalog = issueHostSpanCatalog(exposure({ root_id: "quantity-range", text: sentence }), {
+      requested_subspans: [{ rel_start: timeStart, rel_end: timeStart + timeText.length }]
+    });
+    const result = admitModelMentionProposals(createMentionObservationStore(), catalog, [{
+      mention_span: requireHostSpan(catalog, sentence).span_id,
+      holder_span: null,
+      target_matches_question_subject: true,
+      realization_state: "realized_historical",
+      temporal_status: "within_window",
+      time_span: requireHostSpan(catalog, timeText).span_id
+    }]);
+    expect(result.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { temporal_qualification: { status: "undated" } }
+    });
   });
 
   it("rejects realization_state_conflict when equating realized Mike BBQ with planned dinner party while preserving exact_count=3 and Algorithm D [R02, R20, R22]", () => {
