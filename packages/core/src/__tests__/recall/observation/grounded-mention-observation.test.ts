@@ -1479,5 +1479,33 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       delivery_id: "del-p1",
       matched_tokens: ["dinner", "parties", "attended"]
     });
+
+    // 6. Explicit instance_matches_question_category === false filters non-matching category spans before store admission.
+    const catFilterStore = createMentionObservationStore();
+    const catFilterRes = admitModelMentionProposals(catFilterStore, cat02, [
+      {
+        mention_span: mikeClause.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        instance_matches_question_category: false,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["watch_party"]
+      },
+      {
+        mention_span: mikeClause.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        instance_matches_question_category: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["mike", "bbq"]
+      }
+    ]);
+    expect(catFilterRes.admissions).toHaveLength(1);
+    expect(catFilterRes.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { mention_id: "M1", compatibility_keys: ["mike", "bbq"] }
+    });
   });
 });

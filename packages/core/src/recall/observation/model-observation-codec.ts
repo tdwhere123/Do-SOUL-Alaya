@@ -19,6 +19,7 @@ export type ModelMentionProposal = Readonly<{
   mention_span: string | number;
   holder_span?: string | number | null;
   target_matches_question_subject: boolean;
+  instance_matches_question_category?: boolean;
   realization_state: MentionRealizationState;
   temporal_status: "within_window" | "outside_window" | "undated";
   time_span?: string | number | null;
@@ -90,6 +91,7 @@ export function admitModelMentionProposals(
   let nextOrdinal = store.nextMentionOrdinal;
   const candidates: MentionCandidateInput[] = [];
   for (const proposal of proposals) {
+    if (proposal.instance_matches_question_category === false) continue;
     const mentionSpanId = normalizeModelSpanRef(proposal.mention_span);
     const holderSpanId = normalizeOptionalModelSpanRef(proposal.holder_span);
     const timeSpanId = proposal.temporal_status === "undated"
