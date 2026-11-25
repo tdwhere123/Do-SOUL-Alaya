@@ -308,20 +308,25 @@ it("captures a valid class-backed continuation before the public clock can retar
 });
 
 it("isolates class-backed metadata retained by a page codec from later caller mutation", () => {
-  const metadata = { source: classRecord({ evidence_refs: ["safe"] }) };
+  const entry = sourceIndexEntry({ workspace_id: "workspace", root_kind: "source_record", root_id: "source",
+    source_version: "1", content_digest: `sha256:${"c".repeat(64)}`, evidence_object_id: null,
+    association_milligrades: 500, hypothesis_id: "source", output_binding: "source", program_state: "matched", time_state: "current" });
+  const key = indexEntryCacheKey(entry);
+  const metadata = { [key]: classRecord({ evidence_refs: ["safe"] }) };
   let retained = metadata;
-  const fitted = fitProjectedRecallPage({ index: runConditionalFieldRecallWithReceipt(request).index,
+  const baseIndex = runConditionalFieldRecallWithReceipt(request).index;
+  const fitted = fitProjectedRecallPage({ index: { ...baseIndex, entries: [entry] },
     previews: new Map(), metadata, request_digest: "owned-metadata",
     meter: new SourceSemanticResourceLedger({ work_units: 10000, memory_bytes: 1000000 }),
     request: { ...request, encode_page: (_index, _previews, captured) => {
       retained = captured as typeof metadata;
-      expect(Object.isFrozen(retained.source)).toBe(true);
+      expect(Object.isFrozen(retained[key])).toBe(true);
       return { captured };
-    }, observe_page_fit: () => { metadata.source.evidence_refs[0] = "retargeted"; } } });
+    }, observe_page_fit: () => { metadata[key]!.evidence_refs[0] = "retargeted"; } } });
   expect(fitted.fits).toBe(true);
-  expect(retained.source.evidence_refs).toEqual(["safe"]);
-  expect(metadata.source.evidence_refs).toEqual(["retargeted"]);
-  expect(Object.isFrozen(metadata.source)).toBe(false);
+  expect(retained[key]!.evidence_refs).toEqual(["safe"]);
+  expect(metadata[key]!.evidence_refs).toEqual(["retargeted"]);
+  expect(Object.isFrozen(metadata[key])).toBe(false);
 });
 
 it.each([new Map(), new Date(clock), () => undefined])("rejects non-record domain representations before calling the public clock: %s", unsupported => {

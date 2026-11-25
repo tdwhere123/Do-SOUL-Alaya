@@ -53,7 +53,7 @@ export function passageReadMatchesRequest(output: SoulOpenPointerPassageResponse
 export function validatePassageProjection(
   text: string,
   structured: unknown,
-  options?: Readonly<{ readonly passageFormat?: "compact_v1" | "legacy_v1" }>
+  options?: Readonly<{ readonly passageFormat?: "compact_v2" | "compact_v1" | "legacy_v1" }>
 ): PassageProjection {
   const payload = structured as Record<string, unknown>;
   if (Object.keys(payload).length !== 3 || ownValue(payload, "ok") !== true) return { kind: "invalid_passage" };

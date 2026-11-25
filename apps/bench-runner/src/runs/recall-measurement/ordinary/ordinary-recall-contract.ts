@@ -34,9 +34,10 @@ export function nativeRecallArchiveSemantics(version: string) {
   return undefined;
 }
 /** Producer-pinned passage wire format for saved archives; remove legacy_v1 with 47.1.0/47.2.0 archives. */
-export function passageArchiveTextFormat(version: string): "compact_v1" | "legacy_v1" | undefined {
+export function passageArchiveTextFormat(version: string): "compact_v2" | "compact_v1" | "legacy_v1" | undefined {
   if (version === "47.1.0" || version === "47.2.0") return "legacy_v1";
-  if (version === "48.0.0" || version === ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION) return "compact_v1";
+  if (version === "48.0.0") return "compact_v1";
+  if (version === "48.1.0" || version === ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION) return "compact_v2";
   return undefined;
 }
 export const RepresentationAwareRecallProtocolVersionSchema = z.enum([

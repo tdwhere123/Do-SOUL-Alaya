@@ -18,10 +18,17 @@ const DETAIL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
 
 const STOPWORDS = new Set([
-  "a", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "for", "from", "had",
-  "has", "have", "he", "her", "here", "his", "how", "i", "in", "is", "it", "its", "like", "me",
-  "my", "of", "on", "or", "our", "place", "she", "so", "that", "the", "their", "them", "they",
-  "this", "to", "us", "was", "we", "were", "what", "when", "where", "which", "who", "with", "you", "your"
+  "a", "actually", "an", "and", "anything", "are", "around", "as", "at", "be", "but", "by", "did",
+  "different", "do", "for", "from", "going", "had", "has", "have", "he", "her", "here", "his", "how",
+  "i", "in", "is", "it", "its", "like", "making", "maybe", "me", "my", "of", "on", "or", "our",
+  "place", "really", "she", "so", "something", "that", "the", "their", "them", "they", "thinking",
+  "this", "to", "together", "us", "was", "we", "were", "what", "when", "where", "which", "who",
+  "with", "you", "your"
+]);
+
+const QUERY_FRAMING_WORDS = new Set([
+  "ago", "count", "day", "days", "last", "many", "month", "months", "much", "number", "often",
+  "past", "recent", "recently", "time", "times", "total", "week", "weeks", "year", "years"
 ]);
 
 export type DirectoryClueEntry = Readonly<{
@@ -124,6 +131,12 @@ export function assessTaskLocalGaps(input: DeriveTaskGapsInput): TaskGapAssessme
     }
   }
 
+  for (const dirGap of buildUnopenedDirectoryClueGaps(input, gapsById)) {
+    if (!gapsById.has(dirGap.gap_id)) {
+      gapsById.set(dirGap.gap_id, dirGap);
+    }
+  }
+
   const gaps = [...gapsById.values()];
   const stopping_state = TaskStoppingStateSchema.parse(resolveStoppingState(input, gaps, unactionableDistinctions));
   return { gaps, stopping_state };
@@ -140,7 +153,8 @@ function buildTemporalGap(
   const mentions = component.mention_ids.map((id) => mentionsById.get(id)).filter((m): m is AdmittedMention => m !== undefined);
   const versions = [...new Set(component.source_roots.map((r) => `${r.root_id}@${r.source_version}`))].sort();
   const detailTokens = extractMentionDetailTokens(mentions, queryTokenSet);
-  const legal_action = selectLegalAction(mentions, detailTokens, directoryEntries, unreadByRoot);
+  const anchorTokenSet = extractMentionAnchorTokenSet(mentions, queryTokenSet);
+  const legal_action = selectLegalAction(mentions, detailTokens, anchorTokenSet, directoryEntries, unreadByRoot);
   if (legal_action === null) return null;
   return TaskLocalGapSchema.parse({
     gap_id: buildGapId(taskRevision, versions, "temporal_qualification", legal_action, component.component_id),
@@ -156,10 +170,11 @@ function buildTemporalGap(
 function selectLegalAction(
   mentions: readonly AdmittedMention[],
   detailTokens: readonly string[],
+  anchorTokenSet: ReadonlySet<string>,
   directoryEntries: readonly DirectoryClueEntry[],
   unreadByRoot: ReadonlyMap<string, UnreadSpanHint>
 ): GapLegalAction | null {
-  const dirMatch = findBestDirectoryEntry(detailTokens, directoryEntries);
+  const dirMatch = findBestDirectoryEntry(detailTokens, anchorTokenSet, directoryEntries);
   if (dirMatch !== undefined) {
     return GapLegalActionSchema.parse({
       kind: "open_directory_entry",
@@ -200,18 +215,101 @@ function selectLegalAction(
 
 function findBestDirectoryEntry(
   detailTokens: readonly string[],
+  anchorTokenSet: ReadonlySet<string>,
   directoryEntries: readonly DirectoryClueEntry[]
 ): Readonly<{ entry: DirectoryClueEntry; matched: readonly string[] }> | undefined {
   let best: Readonly<{ entry: DirectoryClueEntry; matched: readonly string[] }> | undefined;
   for (const entry of directoryEntries) {
     const hay = `${entry.line} ${entry.opening_quote ?? ""}`.toLowerCase();
     const matched = detailTokens.filter((token) => hay.includes(token.toLowerCase()));
-    if (matched.length === 0) continue;
+    const hasAnchor = matched.some((token) => anchorTokenSet.has(token.toLowerCase()));
+    if (matched.length === 0 || (!hasAnchor && matched.length < 2)) continue;
     if (best === undefined || matched.length > best.matched.length) {
       best = { entry, matched };
     }
   }
   return best;
+}
+
+function extractMentionAnchorTokenSet(
+  mentions: readonly AdmittedMention[],
+  queryTokenSet: ReadonlySet<string>
+): ReadonlySet<string> {
+  const anchors = new Set<string>();
+  const addWord = (raw: string, requireCapitalized: boolean): void => {
+    const cleaned = raw.trim().replace(/'s$|’s$/iu, "");
+    const lower = cleaned.toLowerCase();
+    const minLen = HAN_CHAR_RE.test(cleaned) ? 1 : 2;
+    if (cleaned.length < minLen || STOPWORDS.has(lower) || queryTokenSet.has(lower)) return;
+    if (requireCapitalized && !HAN_CHAR_RE.test(cleaned) && !/^[A-Z]/u.test(cleaned)) return;
+    anchors.add(lower);
+    anchors.add(raw.trim().toLowerCase());
+  };
+  for (const mention of mentions) {
+    for (const key of mention.compatibility_keys) {
+      for (const word of key.match(DETAIL_TOKEN_RE) ?? []) addWord(word, false);
+    }
+    for (const word of mention.verbatim_text.match(DETAIL_TOKEN_RE) ?? []) addWord(word, true);
+  }
+  return anchors;
+}
+
+function normalizeLexicalStem(token: string): string {
+  const lower = token.toLowerCase().replace(/'s$|’s$/iu, "");
+  if (lower.length < 4 || HAN_CHAR_RE.test(lower)) return lower;
+  if (lower.endsWith("ies") && lower.length >= 5) return `${lower.slice(0, -3)}y`;
+  if (lower.endsWith("ed") && lower.length >= 5) return lower.slice(0, -2);
+  if (lower.endsWith("es") && lower.length >= 5 && /(?:ches|shes|xes|zes|ses)$/u.test(lower)) return lower.slice(0, -2);
+  if (lower.endsWith("s") && !lower.endsWith("ss")) return lower.slice(0, -1);
+  return lower;
+}
+
+function buildUnopenedDirectoryClueGaps(
+  input: DeriveTaskGapsInput,
+  existingGaps: ReadonlyMap<string, TaskLocalGap>
+): readonly TaskLocalGap[] {
+  const entries = input.directory_entries ?? [];
+  if (entries.length === 0) return [];
+  const contentQueryTokens = [...new Set(
+    (input.query_tokens ?? [])
+      .map((t) => t.trim().toLowerCase())
+      .filter((t) => (HAN_CHAR_RE.test(t) ? t.length >= 1 : t.length >= 3) && !STOPWORDS.has(t) && !QUERY_FRAMING_WORDS.has(t))
+  )];
+  if (contentQueryTokens.length === 0) return [];
+  const minRequired = Math.min(2, contentQueryTokens.length);
+  const exposedLabels = new Set(input.exposures.flatMap((e) => (e.label === undefined ? [] : [e.label])));
+  const targetedLabels = new Set(
+    [...existingGaps.values()].flatMap((g) => (g.legal_action.kind === "open_directory_entry" ? [g.legal_action.label] : []))
+  );
+  const candidates: Array<{ entry: DirectoryClueEntry; matched: readonly string[] }> = [];
+  for (const entry of entries) {
+    if (exposedLabels.has(entry.label) || targetedLabels.has(entry.label)) continue;
+    const hayWords = `${entry.line} ${entry.opening_quote ?? ""}`.match(DETAIL_TOKEN_RE) ?? [];
+    const hayExact = new Set(hayWords.map((w) => w.toLowerCase()));
+    const hayStems = new Set(hayWords.map(normalizeLexicalStem));
+    const matched = contentQueryTokens.filter((qt) => hayExact.has(qt) || hayStems.has(normalizeLexicalStem(qt)));
+    if (matched.length >= minRequired) {
+      candidates.push({ entry, matched });
+    }
+  }
+  candidates.sort((a, b) => b.matched.length - a.matched.length);
+  return candidates.slice(0, 2).map(({ entry, matched }) => {
+    const action = GapLegalActionSchema.parse({
+      kind: "open_directory_entry",
+      label: entry.label,
+      matched_tokens: matched,
+      ...(entry.delivery_id === undefined ? {} : { delivery_id: entry.delivery_id })
+    });
+    return TaskLocalGapSchema.parse({
+      gap_id: buildGapId(input.task_revision, [`dir:${entry.label}`], "unread_span", action),
+      task_revision: input.task_revision,
+      cited_mention_ids: [],
+      disagreement: ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"],
+      missing_distinction: "unread_span",
+      legal_action: action,
+      evidence_weight: 0
+    });
+  });
 }
 
 function extractMentionDetailTokens(

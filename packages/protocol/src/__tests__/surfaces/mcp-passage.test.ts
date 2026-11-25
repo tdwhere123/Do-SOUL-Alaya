@@ -1352,6 +1352,9 @@ describe("passage response_view protocol contract", () => {
     expect(rendered).toContain(`[CONTINUATION | next_page=true | continuation=${page.delivery_id} | cursor=`);
     expect(rendered).not.toContain("continuation_json=");
     expect(rendered).not.toContain("sha256:");
+    const renderedCompactV1 = renderPassageRecallText(page, { format: "compact_v1" });
+    expect(renderedCompactV1).toContain("total_count=2 | items=2");
+    expect(renderedCompactV1).toContain(`continuation_json=${quotePassageText(JSON.stringify(CONTINUATION))}`);
     const renderedLegacy = renderPassageRecallText(page, { format: "legacy_v1" });
     expect(renderedLegacy).toContain("total_count=2 | items=2");
     expect(renderedLegacy).toContain(`continuation_json=${quotePassageText(JSON.stringify(CONTINUATION))}`);

@@ -121,7 +121,12 @@ export function verifyCatalogBoundToExposure(catalogInput: HostSpanCatalog): Hos
   const catalog = parsed.data;
   const { exposure } = catalog;
   const exposureBytes = Buffer.from(exposure.text, "utf8");
+  const seenSpanIds = new Set<string>();
   for (const span of catalog.spans) {
+    if (seenSpanIds.has(span.span_id)) {
+      throw new CoreError("VALIDATION", `duplicate catalog span_id ${span.span_id}`);
+    }
+    seenSpanIds.add(span.span_id);
     if (
       span.root_id !== exposure.root_id ||
       span.source_version !== exposure.source_version ||

@@ -13,8 +13,8 @@ const UNSAFE_LINE_AND_BIDI_RE = /[\u0085\u061C\u200E\u200F\u2028\u2029\u202A-\u2
 const LINE_BREAK_RE = /[\r\n\u0085\u2028\u2029]/u;
 const SAFE_HEADER_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/u;
 
-/** Wire format for `renderPassageRecallText`: `compact_v1` is current (48.0.0+); `legacy_v1` validates saved 47.1.0/47.2.0 archives. */
-type PassageTextFormat = "compact_v1" | "legacy_v1";
+/** Wire format for `renderPassageRecallText`: `compact_v2` is current (48.1.0+); `compact_v1` validates 48.0.0 archives; `legacy_v1` validates 47.1.0/47.2.0 archives. */
+type PassageTextFormat = "compact_v2" | "compact_v1" | "legacy_v1";
 export type RenderPassageTextOptions = Readonly<{ readonly format?: PassageTextFormat }>;
 
 function escapeUnsafeLineAndBidi(text: string): string {
@@ -36,9 +36,11 @@ export function renderPassageRecallText(
   options?: RenderPassageTextOptions
 ): string {
   const validated = SoulRecallPassageResponseSchema.parse(response);
-  const compact = (options?.format ?? "compact_v1") === "compact_v1";
-  const lines: string[] = [formatRecallHeader(validated, compact)];
-  appendRecallMetaLines(lines, validated, compact);
+  const format: PassageTextFormat = options?.format ?? "compact_v2";
+  const compact = format !== "legacy_v1";
+  const handleMode = format === "compact_v2";
+  const lines: string[] = [formatRecallHeader(validated, handleMode)];
+  appendRecallMetaLines(lines, validated, compact, handleMode);
   const dir = validated.directory;
   const hasDirectory = dir !== undefined && dir.length > 0;
   const hasUpdates = validated.product_updates !== undefined && validated.product_updates.length > 0;
@@ -106,7 +108,12 @@ function formatRecallHeader(response: SoulRecallPassageResponse, compact: boolea
   return `[${parts.join(" | ")}]`;
 }
 
-function appendRecallMetaLines(lines: string[], response: SoulRecallPassageResponse, compact: boolean): void {
+function appendRecallMetaLines(
+  lines: string[],
+  response: SoulRecallPassageResponse,
+  compact: boolean,
+  handleMode: boolean
+): void {
   if (response.degradation_reason !== undefined && response.degradation_reason !== null) {
     lines.push(`  ! ${quotePassageText(`degradation_reason: ${response.degradation_reason}`)}`);
   }
@@ -134,7 +141,7 @@ function appendRecallMetaLines(lines: string[], response: SoulRecallPassageRespo
   if (response.product_updates !== undefined && response.product_updates.length > 0) appendProductUpdateLines(lines, response.product_updates);
   if (response.continuation !== undefined && response.continuation !== null) {
     lines.push(
-      compact
+      handleMode
         ? `[CONTINUATION | next_page=true | continuation=${headerToken(response.delivery_id)} | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)}]`
         : `[CONTINUATION | next_page=true | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)} | continuation_json=${quotePassageText(JSON.stringify(response.continuation))}]`
     );

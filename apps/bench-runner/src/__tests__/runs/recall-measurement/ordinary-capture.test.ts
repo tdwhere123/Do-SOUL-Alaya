@@ -160,6 +160,29 @@ it.each(["47.1.0", "47.2.0"] as const)(
   }
 );
 
+it("admits a 48.0.0 passage archive using compact_v1 wire bytes and rejects compact_v2 wire bytes", () => {
+  const v48Root = join(base.root, "compact-v1-passage-48.0.0");
+  cpSync(captures.passage.root, v48Root, { recursive: true });
+  rewritePassageConfig(v48Root, config => {
+    config.protocol_package_version = "48.0.0";
+  });
+  // Current compact_v2 text must be rejected when attributed to 48.0.0.
+  expect(() => inspectOrdinaryRecallObservation(v48Root)).toThrow(expect.objectContaining({
+    code: "CONFLICT", message: expect.stringContaining("invalid negotiated passage response")
+  }));
+  // Re-render envelope text with 48.0.0 compact_v1 -> admitted!
+  rewriteCapturedEnvelope(v48Root, 1, envelope => {
+    const output = SoulRecallPassageResponseSchema.parse(
+      (envelope.structuredContent as { output: unknown }).output
+    );
+    return { ...envelope, content: [{ type: "text", text: renderPassageRecallText(output, { format: "compact_v1" }) }] };
+  });
+  const inspected = inspectOrdinaryRecallObservation(v48Root);
+  expect(inspected).toMatchObject({ closed: true, successfulExposures: 0 });
+  expect(inspected.binding.protocol_package_version).toBe("48.0.0");
+  expect(inspected.evidence.calls[0]?.response_state).toBe("success");
+});
+
 it.each(["result_version", "enumeration_policy", "result_kind_view", "protocol_version", "fragment"] as const)(
   "rejects a negotiated passage page with forged %s and matching physical wire", field => {
     const root = join(base.root, `passage-forged-${field}`);

@@ -85,17 +85,28 @@ export function admitSourceExposureMentions(
   options?: SpanCatalogOptions,
   meter?: SourceSemanticResourceLedger
 ): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
+  return admitSourceExposureMentionsInternal(store, exposureOrCatalog, candidates, options, meter, false);
+}
+
+function admitSourceExposureMentionsInternal(
+  store: MentionObservationStore,
+  exposureOrCatalog: SourceExposureDescriptor | HostSpanCatalog,
+  candidates: readonly MentionCandidateInput[],
+  options: SpanCatalogOptions | undefined,
+  meter: SourceSemanticResourceLedger | undefined,
+  replaceRoot: boolean
+): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
   const catalog = "exposure" in exposureOrCatalog
     ? verifyCatalogBoundToExposure(exposureOrCatalog)
     : issueHostSpanCatalog(exposureOrCatalog, options, meter);
   const exposure = catalog.exposure;
   const existing = store.exposures.get(exposure.root_id);
-  const versionChanged = existing !== undefined &&
-    (existing.source_version !== exposure.source_version || existing.content_digest !== exposure.content_digest);
+  const fullReplace = existing !== undefined &&
+    (replaceRoot || existing.source_version !== exposure.source_version || existing.content_digest !== exposure.content_digest);
   const withdrawnSlices = existing === undefined ? []
-    : versionChanged ? existing.slices
+    : fullReplace ? existing.slices
       : existing.slices.filter((s) => s.start_byte === exposure.start_byte && s.end_byte === exposure.end_byte);
-  const survivingSlices = existing === undefined || versionChanged ? []
+  const survivingSlices = existing === undefined || fullReplace ? []
     : existing.slices.filter((s) => !(s.start_byte === exposure.start_byte && s.end_byte === exposure.end_byte));
   const withdrawnIds = new Set(withdrawnSlices.flatMap((s) => s.mentions.map((m) => m.mention_id)));
 
@@ -120,7 +131,7 @@ export function admitSourceExposureMentions(
     admissions.push({ status: "admitted", mention: boundMention });
   }
 
-  if (versionChanged) withdrawSourceExposure(store, exposure.root_id);
+  if (fullReplace) withdrawSourceExposure(store, exposure.root_id);
   else for (const slice of withdrawnSlices) purgeSliceDependencies(store, slice);
 
   store.nextExposureOrdinal += 1;
@@ -245,7 +256,7 @@ function purgeSliceDependencies(
   return { removedMentions: [...removedMentions], removedEq, removedDiff };
 }
 
-/** DRed replacement: strictly withdraws old root support before admitting the replacement exposure/mentions. */
+/** DRed replacement: stages catalog and candidate validation first, then withdraws old root support atomically. */
 export function replaceSourceExposure(
   store: MentionObservationStore,
   exposure: SourceExposureDescriptor,
@@ -253,8 +264,7 @@ export function replaceSourceExposure(
   options?: SpanCatalogOptions,
   meter?: SourceSemanticResourceLedger
 ): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
-  withdrawSourceExposure(store, exposure.root_id);
-  return admitSourceExposureMentions(store, exposure, candidates, options, meter);
+  return admitSourceExposureMentionsInternal(store, exposure, candidates, options, meter, true);
 }
 
 /** Collects active catalog spans keyed by span_id (prefer `AdmittedMention.holder_span`/`time_span` when available). */

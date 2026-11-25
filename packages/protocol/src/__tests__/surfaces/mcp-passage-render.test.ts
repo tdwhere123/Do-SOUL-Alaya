@@ -342,6 +342,19 @@ describe("Wave 2A passage recall-page wire compression", () => {
     // Continuation stays before directory
     expect(uniformWithRole.indexOf("[CONTINUATION |")).toBeLessThan(uniformWithRole.indexOf("[DIRECTORY |"));
 
+    const compactV1Continuation = renderPassageRecallText(makeRecallPage({
+      items: [],
+      total_count: 2,
+      continuation,
+      directory: [
+        makeDirEntry({ label: "R02", line: "First uniform turn long enough", attribution: { status: "quoted", recorded_role: "user", opening_quote: "First uniform turn long enough" } }),
+        makeDirEntry({ label: "R03", line: "Second uniform turn different", attribution: { status: "quoted", recorded_role: "user", opening_quote: "Second uniform opening quote" } })
+      ]
+    }), { format: "compact_v1" });
+    expect(compactV1Continuation).toContain("[PASSAGE PAGE v1 | delivery_id=delivery_render_test | total_count=2 | items=0 | directory=2]");
+    expect(compactV1Continuation).toContain(`continuation_json=${quotePassageText(JSON.stringify(continuation))}`);
+    expect(compactV1Continuation).toContain("all_derived:first-message");
+
     const legacyContinuation = renderPassageRecallText(makeRecallPage({ items: [], total_count: 2, continuation }), { format: "legacy_v1" });
     expect(legacyContinuation).toContain("total_count=2 | items=0");
     expect(legacyContinuation).toContain(`continuation_json=${quotePassageText(JSON.stringify(continuation))}`);

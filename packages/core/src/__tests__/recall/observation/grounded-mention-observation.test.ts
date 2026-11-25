@@ -1315,4 +1315,169 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     expect(evalPets.status).toBe("certified");
     expect(evalPets.exact_count).toBe(3);
   });
+
+  it("preserves prior exposure on failed replacement, rejects duplicate catalog span_id, equates distinct slices on one record, and degrades nullish time_span to undated", () => {
+    // 1. Staged replaceSourceExposure preserves existing root exposure when validation fails.
+    const replaceStore = createMentionObservationStore();
+    const baseExp = exposure({ root_id: "rep-root", text: "Luna and Oliver" });
+    const baseCat = issueHostSpanCatalog(baseExp);
+    const lunaBase = requireHostSpan(baseCat, "Luna");
+    admitModelMentionProposals(replaceStore, baseCat, [
+      {
+        mention_span: lunaBase.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated"
+      }
+    ]);
+    expect(replaceStore.exposures.size).toBe(1);
+    expect(replaceStore.mentionsById.size).toBe(1);
+    expect(() =>
+      replaceSourceExposure(replaceStore, { ...baseExp, end_byte: 3 }, [])
+    ).toThrow();
+    expect(replaceStore.exposures.size).toBe(1);
+    expect(replaceStore.mentionsById.size).toBe(1);
+
+    // 2. Duplicate span_id in a caller-supplied catalog is rejected by verifyCatalogBoundToExposure.
+    expect(() =>
+      admitSourceExposureMentions(
+        replaceStore,
+        {
+          ...baseCat,
+          spans: [lunaBase, { ...lunaBase }]
+        },
+        []
+      )
+    ).toThrow(/duplicate catalog span_id/u);
+
+    // 3. Separate slices E1 and E2 on the same pinned record CAN be equated, whereas disjoint mentions within E1 cannot.
+    const sliceStore = createMentionObservationStore();
+    const fullText = "Luna here. Luna there, Oliver too.";
+    const fullDigest = sha256(fullText);
+    const slice1: SourceExposureDescriptor = {
+      workspace_id: "ws-bench-replay",
+      root_id: "same-record",
+      source_version: "v1",
+      content_digest: fullDigest,
+      start_byte: 0,
+      end_byte: 10,
+      text: "Luna here."
+    };
+    const slice2: SourceExposureDescriptor = {
+      workspace_id: "ws-bench-replay",
+      root_id: "same-record",
+      source_version: "v1",
+      content_digest: fullDigest,
+      start_byte: 11,
+      end_byte: Buffer.byteLength(fullText, "utf8"),
+      text: "Luna there, Oliver too."
+    };
+    const catS1 = issueHostSpanCatalog(slice1);
+    const catS2 = issueHostSpanCatalog(slice2);
+    const lunaS1 = requireHostSpan(catS1, "Luna");
+    const lunaS2 = requireHostSpan(catS2, "Luna");
+    const oliverS2 = requireHostSpan(catS2, "Oliver");
+    const aS1 = admitModelMentionProposals(sliceStore, catS1, [
+      {
+        mention_span: lunaS1.span_id,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated",
+        compatibility_keys: ["luna"]
+      }
+    ]);
+    const aS2 = admitModelMentionProposals(sliceStore, catS2, [
+      {
+        mention_span: lunaS2.span_id,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated",
+        compatibility_keys: ["luna"]
+      },
+      {
+        mention_span: oliverS2.span_id,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated",
+        compatibility_keys: ["luna"]
+      }
+    ]);
+    expect(aS1.exposure_ref).toBe("E1");
+    expect(aS2.exposure_ref).toBe("E2");
+    const sliceRel = admitModelRelationProposals(sliceStore, {
+      equality_edges: [
+        { left_mention_id: "M1", right_mention_id: "M2", compatibility_keys: ["luna"] },
+        { left_mention_id: "M2", right_mention_id: "M3", compatibility_keys: ["luna"] }
+      ]
+    });
+    expect(sliceRel.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M1", "M2"]]);
+    expect(sliceRel.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M2", right_mention_id: "M3", reason: "merges_disjoint_same_exposure_mentions" }
+    ]);
+
+    // 4. Nullish string time_span ("null", "none", "") degrades within_window to undated and admits, while "S9999" still rejects.
+    const nullishStore = createMentionObservationStore();
+    const cat02 = issueHostSpanCatalog(
+      exposure({ root_id: "60159905:r02", label: "R02", text: DINNER_R02_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" })
+    );
+    const mikeClause = requireHostSpan(cat02, "at Mike's place, where we had a BBQ and watched a football game together");
+    const nullishRes = admitModelMentionProposals(nullishStore, cat02, [
+      {
+        mention_span: mikeClause.span_id,
+        holder_span: "null",
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: "null",
+        compatibility_keys: ["mike", "bbq"]
+      },
+      {
+        mention_span: mikeClause.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: "S9999",
+        compatibility_keys: ["mike"]
+      }
+    ]);
+    expect(nullishRes.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { temporal_qualification: { status: "undated" }, holder_role: { status: "unattributed" } }
+    });
+    expect(nullishRes.admissions[1]).toMatchObject({
+      status: "rejected",
+      reason: "unknown_qualifier_span"
+    });
+
+    // 5. Page-1 gap assessment with R20 in directory + distractor single-word overlap emits BOTH bridge_recall (Mike) and open_directory_entry (R20).
+    const page1Eval = evaluateMentionRelationGraph(nullishStore, {
+      temporal_requirement: "within_window",
+      allowed_realization_states: ["realized_historical"]
+    });
+    const page1Gaps = assessTaskLocalGaps({
+      task_revision: "page1-60159905",
+      evaluation: page1Eval,
+      policy: { temporal_requirement: "within_window", allowed_realization_states: ["realized_historical"] },
+      admitted_mentions: [...nullishStore.mentionsById.values()],
+      exposures: [cat02.exposure],
+      directory_entries: [
+        { label: "R08", delivery_id: "del-p1", line: "We watched a movie together last weekend" },
+        { label: "R20", delivery_id: "del-p1", line: "I'm actually thinking of making a dish from the Italian dinner party I attended at Sarah's place two weeks ago" }
+      ],
+      query_tokens: ["how", "many", "dinner", "parties", "have", "i", "attended", "in", "the", "past", "month"]
+    });
+    expect(page1Gaps.stopping_state).toBe("actionable_gap");
+    expect(page1Gaps.gaps.map((g) => [g.missing_distinction, g.legal_action.kind])).toEqual([
+      ["temporal_qualification", "bridge_recall"],
+      ["unread_span", "open_directory_entry"]
+    ]);
+    expect(page1Gaps.gaps[1]?.legal_action).toMatchObject({
+      kind: "open_directory_entry",
+      label: "R20",
+      delivery_id: "del-p1",
+      matched_tokens: ["dinner", "parties", "attended"]
+    });
+  });
 });

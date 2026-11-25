@@ -75,7 +75,7 @@ export function projectSingleCopyToolResult(envelope: unknown): unknown {
 
 export function projectModelFacingToolResult(
   envelope: unknown,
-  options?: Readonly<{ readonly passageFormat?: "compact_v1" | "legacy_v1" }>
+  options?: Readonly<{ readonly passageFormat?: "compact_v2" | "compact_v1" | "legacy_v1" }>
 ): PassageProjection | { kind: "json"; value: unknown } {
   if (!passageTag(envelope)) return { kind: "json", value: projectSingleCopyToolResult(envelope) };
   if (Object.getPrototypeOf(Array.prototype) !== Object.prototype || !isPlainNonProxyObject(envelope)) {

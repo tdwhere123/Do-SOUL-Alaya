@@ -91,10 +91,12 @@ export function admitModelMentionProposals(
   const candidates: MentionCandidateInput[] = [];
   for (const proposal of proposals) {
     const mentionSpanId = normalizeModelSpanRef(proposal.mention_span);
-    const holderSpanId = proposal.holder_span == null ? undefined : normalizeModelSpanRef(proposal.holder_span);
+    const holderSpanId = normalizeOptionalModelSpanRef(proposal.holder_span);
     const timeSpanId = proposal.temporal_status === "undated"
       ? undefined
-      : proposal.time_span == null ? "__missing_time_span__" : normalizeModelSpanRef(proposal.time_span);
+      : normalizeOptionalModelSpanRef(proposal.time_span);
+    // An unanchored temporal claim (null / "null" / "none") cannot certify a window and degrades to undated.
+    const effectiveTemporalStatus = timeSpanId === undefined ? "undated" : proposal.temporal_status;
     const allRefsExist =
       catalogSpanIds.has(mentionSpanId) &&
       (holderSpanId === undefined || catalogSpanIds.has(holderSpanId)) &&
@@ -119,12 +121,12 @@ export function admitModelMentionProposals(
             target_matches_question_subject: proposal.target_matches_question_subject
           },
       realization_state: proposal.realization_state,
-      temporal_qualification: proposal.temporal_status === "undated"
+      temporal_qualification: effectiveTemporalStatus === "undated"
         ? { status: "undated" }
         : {
             status: "qualified",
             time_span_id: timeSpanId!,
-            compatibility: proposal.temporal_status
+            compatibility: effectiveTemporalStatus
           }
     });
   }
@@ -296,10 +298,14 @@ function createConsistencyUnionFind(store: MentionObservationStore) {
         const key = a < b ? `${a}:${b}` : `${b}:${a}`;
         if (diffPairs.has(key)) return "contradicts_admitted_difference";
         const mb = store.mentionsById.get(b)!;
+        const sameExposureSlice =
+          ma.exposure_ref !== undefined && mb.exposure_ref !== undefined
+            ? ma.exposure_ref === mb.exposure_ref
+            : ma.root_id === mb.root_id &&
+              ma.source_version === mb.source_version &&
+              ma.content_digest === mb.content_digest;
         if (
-          ma.root_id === mb.root_id &&
-          ma.source_version === mb.source_version &&
-          ma.content_digest === mb.content_digest &&
+          sameExposureSlice &&
           (ma.mention_span.abs_end <= mb.mention_span.abs_start || mb.mention_span.abs_end <= ma.mention_span.abs_start)
         ) {
           return "merges_disjoint_same_exposure_mentions";
@@ -315,6 +321,15 @@ function createConsistencyUnionFind(store: MentionObservationStore) {
     mergeEquality,
     recordDifference
   };
+}
+
+function normalizeOptionalModelSpanRef(raw: string | number | null | undefined): string | undefined {
+  if (raw == null) return undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || /^(?:null|none|n\/a)$/iu.test(trimmed)) return undefined;
+  }
+  return normalizeModelSpanRef(raw);
 }
 
 function normalizeModelSpanRef(raw: string | number): string {
