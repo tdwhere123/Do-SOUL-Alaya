@@ -2488,7 +2488,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
 
     for (const [left, right] of [
       ["Will", "Mike"], ["May", "Sarah"], ["April", "Mike"], ["June", "Mike"], ["August", "Mike"],
-      ["Summer", "Mike"], ["Autumn", "Mike"], ["Jan", "Mike"]
+      ["Summer", "Mike"], ["Autumn", "Mike"], ["Winter", "Mike"], ["Jan", "Mike"]
     ]) {
       const result = runPair(`${left}'s backyard BBQ`, `${right}'s backyard BBQ`);
       expect(result.admitted_equality_edges).toEqual([]);
@@ -2673,6 +2673,94 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     checkTemporal("partial-decade", "We met in the 1990s", "1990", "undated");
     checkTemporal("partial-year-range", "From 2021-2022, we grilled", "021-202", "undated");
     checkTemporal("complete-year-endpoint", "From 2021-2022, we grilled", "2021", "within_window");
+  });
+
+  it.each([
+    ["The fair runs from 5/21 to 5/23", "5/21", "5/23", "within_window"],
+    ["The fair runs from 5/21–5/23", "5/21", "5/23", "within_window"],
+    ["The fair runs from 5/21 through 5/23", "5/21", "5/23", "within_window"],
+    ["The fair runs from 5/21 until 5/23", "5/21", "5/23", "within_window"],
+    ["The fair runs from 5/21 till 5/23", "5/21", "5/23", "within_window"],
+    ["The fair runs between 5/21 and 5/23", "5/21", "5/23", "within_window"],
+    ["The fair opens on 5/21 and 5/23", "5/21", "5/23", "within_window"],
+    ["The fair opens on 5/21 or 5/23", "5/21", "5/23", "within_window"],
+    ["The fair opens by 5/21 to 5/23", "5/21", "5/23", "within_window"],
+    ["The fair opens on 5/21 through 5/23", "5/21", "5/23", "within_window"],
+    ["The fair runs 5/21—5/23", "5/21", "5/23", "within_window"],
+    ["Mix from 1/4 to 3/4 cup", "1/4", "3/4", "undated"],
+    ["I picked between 1/4 and 3/4", "1/4", "3/4", "undated"],
+    ["I picked between 1/4 and 2/5 of a liter", "1/4", "2/5", "undated"],
+    ["Scores from 7/10 to 9/10", "7/10", "9/10", "undated"],
+    ["Ratings between 5/21 and 5/23", "5/21", "5/23", "undated"],
+    ["The scores ranged from 5/21 to 5/23", "5/21", "5/23", "undated"],
+    ["Scores: 5/21–5/23", "5/21", "5/23", "undated"],
+    ["The selection is on 7/10–9/10", "7/10", "9/10", "undated"],
+    ["I settled on 1/4 until 3/4 cup", "1/4", "3/4", "undated"],
+    ["Date: 7/10–9/10", "7/10", "9/10", "within_window"],
+    ["Date: from 7/10 to 9/10", "7/10", "9/10", "within_window"],
+    ["The fair ran from 2021 to 2022", "2021", "2022", "within_window"],
+    ["The fair ran between 2021 and 2022", "2021", "2022", "within_window"],
+    ["The fair ran in 2021 and 2022", "2021", "2022", "within_window"],
+    ["The fair ran in 2021-2022", "2021", "2022", "within_window"],
+    ["The fair ran from mid-2021 to 2022", "2021", "2022", "within_window"],
+    ["The fair ran from the 1980s through the 1990s", "1980s", "1990s", "within_window"],
+    ["We ran between 2021 and 2022 miles", "2021", "2022", "undated"],
+    ["The fair runs between May and June", "May", "June", "within_window"],
+    ["The fair runs April–June", "April", "June", "within_window"],
+    ["The fair runs mid-April–mid-June", "April", "June", "within_window"],
+    ["The fair runs in May and June", "May", "June", "within_window"],
+    ["The fair runs from spring to summer", "spring", "summer", "within_window"],
+    ["The fair runs summer–autumn", "summer", "autumn", "within_window"],
+    ["The fair runs between fall and winter", "fall", "winter", "within_window"],
+    ["The fair runs from the spring through the winter", "spring", "winter", "within_window"],
+    ["I copied SKU-5/21-5/23", "5/21", "5/23", "undated"],
+    ["I copied 5/21-5/23-SKU", "5/21", "5/23", "undated"],
+    ["I copied SKU-2021-2022", "2021", "2022", "undated"],
+    ["I copied 2021-2022-SKU", "2021", "2022", "undated"],
+    ["I copied SKU-May-June", "May", "June", "undated"],
+    ["I copied Spring–Summer_SKU", "Spring", "Summer", "undated"]
+  ] as const)("validates both range endpoints in %s (%s, %s)", (sentence, first, last, expected) => {
+    const range = sentence.slice(sentence.indexOf(first), sentence.indexOf(last) + last.length);
+    for (const selection of [first, last, range, sentence]) checkTemporal("range", sentence, selection, expected);
+  });
+
+  it.each([
+    ["I copied the identifier SKU2023-05-21X", "2023-05-21", "undated"],
+    ["I copied the identifier SKU-2023-05-21", "2023-05-21", "undated"],
+    ["I copied the identifier 2023-05-21-SKU", "2023-05-21", "undated"],
+    ["I copied the identifier ID05/21/2023X", "05/21/2023", "undated"],
+    ["I copied the identifier 05/21/2023_ID", "05/21/2023", "undated"],
+    ["I copied e\u03012023-05-21", "2023-05-21", "undated"],
+    ["I copied 2023-05-21９", "2023-05-21", "undated"],
+    ["I copied SKU2022", "2022", "undated"],
+    ["We filed it in 2022X", "2022", "undated"],
+    ["We met in mid-2022", "2022", "within_window"],
+    ["We met at 2023-05-21T14:30:00Z", "2023-05-21", "within_window"],
+    ["On 5/21 guests arrived", "5/21", "within_window"],
+    ["On 5/21 people left", "5/21", "within_window"],
+    ["By 5/21 votes were counted", "5/21", "within_window"],
+    ["On 5/21 games started", "5/21", "within_window"],
+    ["We invited 1/2 guests", "1/2", "undated"],
+    ["We scored 8/10 points", "8/10", "undated"],
+    ["We agreed on 3/4 of the points", "3/4", "undated"],
+    ["We put the lid on 1/2 cup", "1/2", "undated"],
+    ["I invited Summer", "Summer", "undated"],
+    ["I invited Autumn", "Autumn", "undated"],
+    ["I invited Winter", "Winter", "undated"],
+    ["I invited Wednesday", "Wednesday", "undated"],
+    ["I called Mrs. Sunday", "Sunday", "undated"],
+    ["We had a BBQ Saturday", "Saturday", "within_window"],
+    ["We grilled on Monday", "Monday", "within_window"],
+    ["We grilled last summer", "last summer", "within_window"],
+    ["We grilled in the summer", "in the summer", "within_window"],
+    ["Summer 2023 brought a BBQ", "Summer", "within_window"],
+    ["We grilled on a warm summer evening", "summer", "within_window"],
+    ["We grilled during summer break", "summer", "within_window"],
+    ["We grilled all autumn", "autumn", "within_window"],
+    ["We grilled in midwinter", "winter", "within_window"],
+    ["We grilled in winter’s garden", "winter", "undated"]
+  ] as const)("validates calendar context in %s (%s)", (sentence, head, expected) => {
+    for (const selection of [head, sentence]) checkTemporal("context", sentence, selection, expected);
   });
 
   it("requires a calendar cue for a standalone ambiguous slash token", () => {
