@@ -9,7 +9,11 @@ export const SOURCE_RECORD_METADATA_COLUMNS = ["record_id", "workspace_id", "sou
   "attribution_context_json", "source_representation_json", "host_structure_json"] as const;
 export const CURRENT_SOURCE_RECORD_ORDER = "alaya_utc_order_key(source_records.recorded_at) DESC, source_records.record_id DESC";
 
-export type SourceRecordReadAllowance = Readonly<{ workLimit?: number; nativeByteLimit?: number }>;
+export type SourceRecordReadAllowance = Readonly<{
+  workLimit?: number;
+  nativeByteLimit?: number;
+  baseByteReservation?: number;
+}>;
 // Max raw bytes per dependency lookup: 5 bounded BLOB-cast columns (71+256+32+512+71 = 942 B) + 64 B framing = 1,006 B <= 1,024 B.
 export const SOURCE_DEPENDENCY_METADATA_RESERVATION = 1024;
 const DEPENDENCY_ROW_FIXED_BYTES = 64;
@@ -37,7 +41,7 @@ allowance: SourceRecordReadAllowance = {}) {
   const requiredWork = 2 * representation.source_record_ids.length;
   const requiredBytes = SOURCE_DEPENDENCY_METADATA_RESERVATION * representation.source_record_ids.length;
   if ((allowance.workLimit ?? Infinity) < 5 + requiredWork ||
-      (allowance.nativeByteLimit ?? Infinity) < RETAINED_SOURCE_READ_RESERVATION + requiredBytes) {
+      (allowance.nativeByteLimit ?? Infinity) < (allowance.baseByteReservation ?? RETAINED_SOURCE_READ_RESERVATION) + requiredBytes) {
     return { available: false, work: 0, metadataBytes: 0, rowsRead: 0, resourceLimited: true, unavailable: false };
   }
   const statement = database.connection.prepare(`SELECT

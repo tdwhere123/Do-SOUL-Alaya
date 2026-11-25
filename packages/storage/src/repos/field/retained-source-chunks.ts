@@ -3,8 +3,17 @@ import { cachedReadStatement } from "../../sqlite/dynamic-prepared-statement-cac
 import { retainedSourceChunkDigest } from "../../sqlite/retained-source-chunk-digest.js";
 
 export const RETAINED_SOURCE_CHUNK_BYTES = 4096;
+const RETAINED_SOURCE_CHUNK_META_BYTES = 72;
+const RETAINED_SOURCE_ACTIVE_EVIDENCE_ID_MAX_BYTES = 256;
 const RETAINED_SOURCE_METADATA_BYTES = 8192;
 export const RETAINED_SOURCE_READ_RESERVATION = RETAINED_SOURCE_CHUNK_BYTES + RETAINED_SOURCE_METADATA_BYTES;
+/** Exact post-metadata chunk + chunk-header reservation (8,120 max row+ref metadata + 4,168 = 12,288). */
+export const RETAINED_SOURCE_CHUNK_RESERVATION = RETAINED_SOURCE_CHUNK_BYTES + RETAINED_SOURCE_CHUNK_META_BYTES;
+/** Exact pre-metadata non-column reservation (7,864 max record metadata + 4,424 = 12,288). */
+export const RETAINED_SOURCE_NON_METADATA_RESERVATION =
+  RETAINED_SOURCE_CHUNK_RESERVATION + RETAINED_SOURCE_ACTIVE_EVIDENCE_ID_MAX_BYTES;
+/** Tight payload entry floor: 4,096 B chunk digest verification + 256 B evidence ref + 256 B row framing. */
+export const RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION = RETAINED_SOURCE_CHUNK_BYTES + 512;
 
 type ChunkIdentity = Readonly<{
   workspaceId: string;

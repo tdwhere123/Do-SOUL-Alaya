@@ -18,7 +18,10 @@ import {
   type BoundedSourceRecordRead
 } from "./source-repo.js";
 import type { FieldSourceRecordRow } from "./ports.js";
-import { RETAINED_SOURCE_READ_RESERVATION } from "./retained-source-chunks.js";
+import {
+  RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION,
+  RETAINED_SOURCE_READ_RESERVATION
+} from "./retained-source-chunks.js";
 import type { SourceRecordReadAllowance } from "./source-representation-read.js";
 import { StorageError } from "../../shared/errors.js";
 
@@ -240,9 +243,17 @@ export class SqliteSourceRootRecallReader {
     firstDeliveryUnit = false
   ): SourceRootHydratePage {
     if (!Number.isSafeInteger(nativeByteLimit) || nativeByteLimit < 0) throw new Error("invalid source-root native byte limit");
-    if (nativeByteLimit < RETAINED_SOURCE_READ_RESERVATION || workLimit < BOUNDED_SOURCE_RECORD_READ_WORK) return {
+    const boundedPayloadSourceRecord = deliveryBoundaries && target.root_kind === "source_record";
+    const minReservation = boundedPayloadSourceRecord
+      ? RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION
+      : RETAINED_SOURCE_READ_RESERVATION;
+    if (nativeByteLimit < minReservation || workLimit < BOUNDED_SOURCE_RECORD_READ_WORK) return {
       row: null, rowsRead: 0, bytesRead: 0, unavailable: false, resourceLimited: true };
-    const page = this.read(workspaceId, target, byteLimit, offset, { nativeByteLimit, workLimit }, firstDeliveryUnit);
+    const page = this.read(workspaceId, target, byteLimit, offset, {
+      nativeByteLimit,
+      workLimit,
+      ...(boundedPayloadSourceRecord ? { baseByteReservation: RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION } : {})
+    }, firstDeliveryUnit);
     if (!deliveryBoundaries || page.row === null || page.unavailable) return page;
     const read = target.root_kind === "source_record"
       ? this.records.readDeliveryBoundaries(workspaceId, target.root_id,
@@ -277,10 +288,12 @@ export class SqliteSourceRootRecallReader {
         return { row: null, rowsRead: 0, bytesRead: 0, unavailable: true };
       }
       const mapped = mapBoundedRecord(bounded, offset, firstDeliveryUnit);
-      if (bounded.resourceLimited) return { row: null, rowsRead: 1, bytesRead: bounded.nativeBytes,
-        metadataBytes: bounded.metadataBytes, nativeWork: BOUNDED_SOURCE_RECORD_READ_WORK + bounded.dependencyWork, unavailable: false, resourceLimited: true };
+      const rowsRead = bounded.rowsRead ?? 1;
+      const baseWork = rowsRead === 0 ? 0 : BOUNDED_SOURCE_RECORD_READ_WORK;
+      if (bounded.resourceLimited) return { row: null, rowsRead, bytesRead: bounded.nativeBytes,
+        metadataBytes: bounded.metadataBytes, nativeWork: baseWork + bounded.dependencyWork, unavailable: false, resourceLimited: true };
       return { ...hydrateMapped(mapped, target, bounded.nativeBytes), metadataBytes: bounded.metadataBytes,
-        nativeWork: BOUNDED_SOURCE_RECORD_READ_WORK + bounded.dependencyWork };
+        nativeWork: baseWork + bounded.dependencyWork };
     }
     const capsule = this.boundedCapsules.read(workspaceId, target.root_id, byteLimit, offset);
     if (capsule === null) {

@@ -8,11 +8,16 @@ import { readRecord } from "../shared/parse-row.js";
  * not spend; actual returned metadata and every attempted native step are charged.
  */
 const ROW_BYTES = 1024;
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const columns = ["span_id", "record_id", "start_offset", "end_offset", "purpose", "producer_version",
   "workspace_id", "recorded_at"] as const;
+const intColumns = new Set<string>(["start_offset", "end_offset"]);
 const size = columns.map(column => `COALESCE(octet_length(${column}), 0)`).join(" + ");
+const projectedColumn = (column: (typeof columns)[number]) => intColumns.has(column)
+  ? `CASE WHEN typeof(${column}) = 'integer' THEN ${column} ELSE NULL END`
+  : `CASE typeof(${column}) WHEN 'text' THEN CAST(${column} AS BLOB) ELSE NULL END`;
 const select = `SELECT rowid AS cursor, (${size}) AS metadata_bytes,
-  ${columns.map(column => `CASE WHEN (${size}) <= ${ROW_BYTES} THEN ${column} ELSE NULL END AS ${column}`).join(", ")}
+  ${columns.map(column => `CASE WHEN (${size}) <= ${ROW_BYTES} THEN ${projectedColumn(column)} ELSE NULL END AS ${column}`).join(", ")}
   FROM source_spans INDEXED BY idx_source_spans_record_purpose_end
   WHERE workspace_id = ? AND record_id = ? AND purpose = ? AND end_offset <= ?
     AND (end_offset > ? OR (end_offset = ? AND rowid > ?))
@@ -57,8 +62,19 @@ export function readSourceDeliveryBoundaries(database: StorageDatabase, sha256: 
         return unavailable("unreadable");
       }
       metadataBytes += bytes + 16;
-      const { cursor: nextCursor, metadata_bytes: _size, ...fields } = row;
+      const { cursor: nextCursor, metadata_bytes: _size, ...rawFields } = row;
       if (typeof nextCursor !== "number" || !Number.isSafeInteger(nextCursor)) return unavailable("unreadable");
+      const fields: Record<string, unknown> = {};
+      for (const column of columns) {
+        const value = rawFields[column];
+        if (intColumns.has(column)) {
+          fields[column] = value;
+        } else if (value instanceof Uint8Array) {
+          fields[column] = UTF8_STRICT.decode(value);
+        } else {
+          return unavailable("unreadable");
+        }
+      }
       const span = fieldSourceSpanParser.parse(fields);
       verifyPersistedSourceSpan(span, sha256);
       const advanced = span.end_offset > afterEnd || (span.end_offset === afterEnd && nextCursor > afterRow);

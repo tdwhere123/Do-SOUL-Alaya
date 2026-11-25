@@ -1729,18 +1729,32 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const boundarySource = vi.fn(boundsFix.req.readers.sourceRoot!);
     const boundaryInventory = vi.fn(boundsFix.req.readers.sourceHostInventory!);
     const metadataReserve = 8192;
+    const payloadReserve = 4096 + 512;
     const boundaryRequest = { ...boundsFix.req, readers: { ...boundsFix.req.readers,
+      sourceRootChunkByteLimit: 4096,
       sourceRootMetadataByteLimit: metadataReserve,
       sourceRoot: boundarySource, sourceHostInventory: boundaryInventory } };
+    // Below payloadReserve (after inventory cache debit), readMatchSourceWindow refuses before calling sourceRoot.
     const memoryBoundary = enrichSettledPassagePage({ fitted, request: boundaryRequest,
       requestDigest: boundsFix.pageAttempt.request_digest, retentionBytes: 0, remainingWork: 1000,
-      remainingMemoryBytes: metadataReserve, observeCapture: true }).capture!;
+      remainingMemoryBytes: payloadReserve, observeCapture: true }).capture!;
     expect(memoryBoundary.attempts[0]).toMatchObject({
       verified_occurrence: { occurrence_id: "occ-1" }, rejected_reasons: ["source_read_unavailable"]
     });
-    expect(verifyScenario(memoryBoundary, boundaryRequest, 1000, metadataReserve).valid).toBe(true);
+    expect(verifyScenario(memoryBoundary, boundaryRequest, 1000, payloadReserve).valid).toBe(true);
     expect(boundaryInventory).toHaveBeenCalledTimes(2);
     expect(boundarySource).not.toHaveBeenCalled();
+
+    // At 8,192 B (previously blocked by <= metadataReserve), both inventory and bounded payload read succeed.
+    boundaryInventory.mockClear();
+    boundarySource.mockClear();
+    const admittedBelowOldGate = enrichSettledPassagePage({ fitted, request: boundaryRequest,
+      requestDigest: boundsFix.pageAttempt.request_digest, retentionBytes: 0, remainingWork: 1000,
+      remainingMemoryBytes: metadataReserve, observeCapture: true }).capture!;
+    expect(admittedBelowOldGate.by_entry_key[boundsFix.entryKey]?.open_at).toBe(600);
+    expect(verifyScenario(admittedBelowOldGate, boundaryRequest, 1000, metadataReserve).valid).toBe(true);
+    expect(boundaryInventory).toHaveBeenCalledTimes(2);
+    expect(boundarySource).toHaveBeenCalled();
     const probe = { ...openOnly, attempts: [{ ...openOnly.attempts[0]!, tried_caps: [],
       read_window: { content_start: 600, content_end: 664, bytes_read: 64 } }] };
 

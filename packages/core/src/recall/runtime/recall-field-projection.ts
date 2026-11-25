@@ -201,8 +201,9 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
       memory_bytes: candidate.payload.remainingMemoryBytes - prepared.retention_bytes });
     const allowance = { work_units: meter.work, memory_bytes: meter.bytes };
     const firstMessageOnly = !packing.packed && capRetryMessages && indexForFit.entries.length > 1;
-    const preFitPreviews = new Map(candidate.payload.previews);
-    const preFitMetadata = { ...candidate.payload.sourceMetadata };
+    const observePageAttempt = current.input.observe_page_attempt;
+    const preFitPreviews = observePageAttempt === undefined ? undefined : new Map(candidate.payload.previews);
+    const preFitMetadata = observePageAttempt === undefined ? undefined : { ...candidate.payload.sourceMetadata };
     let fitted: RecallPageFit;
     try {
       fitted = context.cost.time("index", () => fitProjectedRecallPage({ index: indexForFit,
@@ -216,12 +217,15 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     const isPassage = current.input.response_view === "passage";
     const emitPageAttempt = (fitForAttempt: RecallPageFit,
       passage?: Pick<RecallPageAttempt, "passage_enrichment" | "passage_fit_resources">) => {
-      try { current.input.observe_page_attempt?.(() => captureRecallPageAttempt({ index: indexForFit,
-        previews: preFitPreviews, metadata: preFitMetadata, request: current.input,
-        request_digest: context.requestDigest, allowance, fit: fitForAttempt,
-        ...(firstMessageOnly ? { first_recorded_message_only: true } : {}),
-        ...passage })); }
-      catch { /* Diagnostic consumers cannot change fitting or issuance. */ }
+      if (observePageAttempt === undefined || preFitPreviews === undefined || preFitMetadata === undefined) return;
+      try {
+        observePageAttempt(() => captureRecallPageAttempt({ index: indexForFit,
+          previews: preFitPreviews, metadata: preFitMetadata, request: current.input,
+          request_digest: context.requestDigest, allowance, fit: fitForAttempt,
+          ...(firstMessageOnly ? { first_recorded_message_only: true } : {}),
+          ...passage }));
+      } catch { /* Diagnostic consumers cannot change fitting or issuance. */ }
+      finally { preFitPreviews.clear(); }
     };
     if (!isPassage) emitPageAttempt(preDepFit);
     candidate.payload.remainingMemoryBytes = meter.bytes + prepared.retention_bytes;
@@ -240,6 +244,8 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     // Dropping every member of a nonempty page is a resource refusal, not a
     // valid-empty delivery: the field still holds undelivered membership.
     if (fitted.fits && !(droppedNonEmpty && indexForFit.entries.length === 0)) {
+      const dependencyMemoryBytes = meter.bytes + prepared.retention_bytes - candidate.payload.remainingMemoryBytes;
+      candidate.payload.releaseSourceHydration();
       const isOrdinaryPassageMembershipPage =
         isPassage &&
         current.input.payload_continuation === undefined &&
@@ -273,7 +279,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
           retention_bytes: prepared.retention_bytes,
           releasable_source_bytes: candidate.payload.releasableSourceBytes,
           dependency_work: meter.work - workBeforeEnrichment,
-          dependency_memory_bytes: meter.bytes + prepared.retention_bytes - candidate.payload.remainingMemoryBytes
+          dependency_memory_bytes: dependencyMemoryBytes
         }
       });
       const enrichmentRetention = enriched !== undefined && Object.keys(enriched.enrichmentByEntryKey).length > 0

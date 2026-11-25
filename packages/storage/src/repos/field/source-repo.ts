@@ -6,7 +6,14 @@ import { HOST_OCCURRENCE_LIMITS, bindHostOccurrenceInventory, describeHostStruct
 import type { StorageDatabase } from "../../sqlite/db.js";
 import { cachedReadStatement } from "../../sqlite/dynamic-prepared-statement-cache.js";
 import { RefreshableStatementHolder } from "../../sqlite/refreshable-statement-holder.js";
-import { readRetainedSourceChunk, writeRetainedSourceChunks } from "./retained-source-chunks.js";
+import {
+  readRetainedSourceChunk,
+  RETAINED_SOURCE_CHUNK_RESERVATION,
+  RETAINED_SOURCE_NON_METADATA_RESERVATION,
+  RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION,
+  RETAINED_SOURCE_READ_RESERVATION,
+  writeRetainedSourceChunks
+} from "./retained-source-chunks.js";
 import { readSourceProjectionDependencies, SOURCE_RECORD_METADATA_BYTE_MAX as SOURCE_METADATA_BYTE_MAX,
   SOURCE_RECORD_METADATA_COLUMNS as SOURCE_METADATA_COLUMNS, CURRENT_SOURCE_RECORD_ORDER as CURRENT_RECORD_ORDER,
   type SourceRecordReadAllowance } from "./source-representation-read.js";
@@ -14,7 +21,6 @@ import {
   parseOptionalRow,
   parseRows,
   readIntegerField,
-  readNullableStringField,
   readRecord
 } from "../shared/parse-row.js";
 import {
@@ -41,6 +47,32 @@ import type {
 
 const SOURCE_RECORD_PAGE_MAX = 512;
 const SOURCE_BODY_BYTE_MAX = 65_536;
+const BOUNDED_METADATA_QUOTE_BYTES = 24;
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function boundedTextBlobExpr(expr: string): string {
+  return expr === "NULL"
+    ? "NULL"
+    : `CASE typeof(${expr}) WHEN 'text' THEN CAST(${expr} AS BLOB) WHEN 'null' THEN NULL ELSE 1 END`;
+}
+
+function decodeBoundedField(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Uint8Array) return UTF8_STRICT.decode(value);
+  if (typeof value === "string") return value;
+  throw new TypeError("unexpected non-text source record metadata value");
+}
+
+function valueByteLen(value: unknown): number {
+  if (value instanceof Uint8Array) return value.byteLength;
+  return typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
+}
+
+function boundedBodyBytes(row: Record<string, unknown>): number {
+  return row.source_body_bytes == null
+    ? (row.body_retained === 1 ? 1 : 0)
+    : readIntegerField(row, "source_body_bytes");
+}
 
 // The canonical body is never selected by a Recall read. Even BLOB substr
 // materializes a complete TEXT value inside SQLite before returning its prefix.
@@ -48,23 +80,41 @@ function sourceRecordReadSql(representationColumn: boolean, hostStructureColumn:
   const value = (column: string) => (column === "source_representation_json" && !representationColumn ||
     column === "host_structure_json" && !hostStructureColumn) ? "NULL" : column;
   const metadataBytes = SOURCE_METADATA_COLUMNS.map(column => `COALESCE(octet_length(${value(column)}), 0)`).join(" + ");
-  const boundedProjection = (bytes: string) => `SELECT ${SOURCE_METADATA_COLUMNS.map((column) =>
-    `CASE WHEN (${bytes}) <= ${SOURCE_METADATA_BYTE_MAX} THEN ${value(column)} ELSE NULL END AS ${column}`).join(", ")},
-         (${bytes}) > ${SOURCE_METADATA_BYTE_MAX} AS metadata_limited,
-         (SELECT CASE WHEN octet_length(evidence_object_id) <= 256 THEN evidence_object_id ELSE NULL END FROM source_record_active_evidence_refs ref
-           WHERE ref.workspace_id = source_records.workspace_id AND ref.record_id = source_records.record_id
-           ORDER BY evidence_object_id LIMIT 1) AS effective_evidence_object_id,
+  const metadataTypeValid = [
+    ...SOURCE_METADATA_COLUMNS.map((column) => {
+      const expr = value(column);
+      return expr === "NULL" ? "1" : `(${expr} IS NULL OR typeof(${expr}) = 'text')`;
+    }),
+    `COALESCE((SELECT evidence_object_id IS NULL OR typeof(evidence_object_id) = 'text'
+      FROM source_record_active_evidence_refs ref
+      WHERE ref.workspace_id = source_records.workspace_id AND ref.record_id = source_records.record_id
+      ORDER BY evidence_object_id LIMIT 1), 1)`
+  ].join(" AND ");
+  const evidenceExpr = `(SELECT CASE
+    WHEN evidence_object_id IS NULL THEN NULL
+    WHEN typeof(evidence_object_id) != 'text' THEN 1
+    WHEN octet_length(evidence_object_id) <= 256 THEN CAST(evidence_object_id AS BLOB)
+    ELSE NULL
+  END FROM source_record_active_evidence_refs ref
+    WHERE ref.workspace_id = source_records.workspace_id AND ref.record_id = source_records.record_id
+    ORDER BY evidence_object_id LIMIT 1)`;
+  const boundedProjection = (bytes: string, maxExpr: string, typeValidExpr: string) => `SELECT ${SOURCE_METADATA_COLUMNS.map((column) =>
+    `CASE WHEN (${typeValidExpr}) AND (${bytes}) <= ${maxExpr} THEN ${boundedTextBlobExpr(value(column))} ELSE NULL END AS ${column}`).join(", ")},
+         (${typeValidExpr}) AS metadata_type_valid,
+         (${bytes}) > ${maxExpr} AS metadata_limited,
+         (${bytes}) AS metadata_bytes,
+         CASE WHEN (${typeValidExpr}) AND (${bytes}) <= ${maxExpr} THEN ${evidenceExpr} ELSE NULL END AS effective_evidence_object_id,
          CASE WHEN retained_content_bytes = octet_length(source_body) THEN retained_content_bytes ELSE NULL END AS source_body_bytes,
          octet_length(source_body) IS NOT NULL AS body_retained`;
   return {
     full: `SELECT ${SOURCE_METADATA_COLUMNS.map(column => `${value(column)} AS ${column}`).join(", ")}, source_body FROM source_records`,
-    bounded: `${boundedProjection(metadataBytes)} FROM source_records`,
-    // Materialize just the row locator and its size so all column guards reuse one measurement.
+    bounded: `${boundedProjection(metadataBytes, String(SOURCE_METADATA_BYTE_MAX), metadataTypeValid)} FROM source_records`,
+    // Materialize just the row locator, size, and type validity so all column guards reuse one measurement.
     boundedById: `WITH measured AS MATERIALIZED (
-      SELECT rowid AS source_rowid, ${metadataBytes} AS metadata_bytes FROM source_records
+      SELECT rowid AS source_rowid, ? AS max_bytes, ${metadataBytes} AS metadata_bytes, (${metadataTypeValid}) AS metadata_type_valid FROM source_records
       WHERE workspace_id = ? AND record_id = ? LIMIT 1
     )
-    ${boundedProjection("measured.metadata_bytes")}
+    ${boundedProjection("measured.metadata_bytes", "measured.max_bytes", "measured.metadata_type_valid = 1")}
     FROM measured JOIN source_records ON source_records.rowid = measured.source_rowid`
   };
 }
@@ -81,6 +131,7 @@ export type BoundedSourceRecordRead = Readonly<{
   readonly nativeBytes: number;
   readonly metadataBytes: number;
   readonly dependencyWork: number;
+  readonly rowsRead?: number;
   readonly resourceLimited?: boolean;
   readonly unavailable?: boolean;
 }>;
@@ -344,7 +395,9 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     for (const row of raw) {
       const read = this.readBoundedBody(row, byteLimit, 0, { workLimit: (allowance?.workLimit ?? Infinity) - work,
         nativeByteLimit: (allowance?.nativeByteLimit ?? Infinity) - bytes });
-      rows.push(read); work += BOUNDED_SOURCE_RECORD_READ_WORK + read.dependencyWork; bytes += read.nativeBytes + read.metadataBytes;
+      rows.push(read);
+      work += (read.rowsRead === 0 ? 0 : BOUNDED_SOURCE_RECORD_READ_WORK) + read.dependencyWork;
+      bytes += read.nativeBytes + read.metadataBytes;
       if (read.resourceLimited) break;
     }
     const last = rows.at(-1)?.record;
@@ -369,9 +422,33 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     if (!Number.isSafeInteger(offset) || offset < 0) {
       throw new Error("invalid source-root byte offset");
     }
-    const raw = cachedReadStatement(this.database, this.recordReadSql.boundedById).get(workspaceId, recordId);
+    const tightPayloadAllowance = allowance?.nativeByteLimit !== undefined
+      && (allowance.nativeByteLimit < RETAINED_SOURCE_READ_RESERVATION
+        || allowance.baseByteReservation === RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION);
+    if (tightPayloadAllowance && allowance.nativeByteLimit < RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION) {
+      return {
+        record: null,
+        bodyBytes: 0,
+        prefixBytes: 0,
+        invalidOffset: false,
+        evidenceVerified: false,
+        nativeBytes: 0,
+        metadataBytes: 0,
+        dependencyWork: 0,
+        rowsRead: 0,
+        resourceLimited: true
+      };
+    }
+    const admissibleMetadataMax = tightPayloadAllowance
+      ? Math.min(SOURCE_METADATA_BYTE_MAX, allowance.nativeByteLimit - RETAINED_SOURCE_NON_METADATA_RESERVATION)
+      : SOURCE_METADATA_BYTE_MAX;
+    const raw = cachedReadStatement(this.database, this.recordReadSql.boundedById)
+      .get(admissibleMetadataMax, workspaceId, recordId);
     if (raw === undefined || raw === null) return null;
-    return this.readBoundedBody(raw, byteLimit, offset, allowance);
+    const bodyAllowance = tightPayloadAllowance
+      ? { ...allowance, baseByteReservation: RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION }
+      : allowance;
+    return this.readBoundedBody(raw, byteLimit, offset, bodyAllowance, admissibleMetadataMax);
   }
 
   private availableRecord(row: FieldSourceRecordRow | null): FieldSourceRecordRow | null {
@@ -379,29 +456,90 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     return readSourceProjectionDependencies(this.database, row, CURRENT_RECORD_ORDER).available ? row : { ...row, source_body: null };
   }
 
-  private readBoundedBody(value: unknown, byteLimit: number, offset: number, allowance?: SourceRecordReadAllowance): BoundedSourceRecordRead {
+  private readBoundedBody(
+    value: unknown,
+    byteLimit: number,
+    offset: number,
+    allowance?: SourceRecordReadAllowance,
+    admissibleMetadataMax = SOURCE_METADATA_BYTE_MAX
+  ): BoundedSourceRecordRead {
     const row = readRecord(value, "bounded source record");
-    const nativeMetadataBytes = [...SOURCE_METADATA_COLUMNS, "effective_evidence_object_id"].reduce((sum, column) =>
-      sum + (typeof row[column] === "string" ? Buffer.byteLength(row[column] as string, "utf8") : 0), 0);
-    const verified = row.effective_evidence_object_id != null && cachedReadStatement(this.database, `
+    const measuredMetadataBytes = typeof row.metadata_bytes === "number" ? row.metadata_bytes : undefined;
+    if (
+      row.metadata_type_valid !== 1 ||
+      measuredMetadataBytes === undefined ||
+      measuredMetadataBytes > SOURCE_METADATA_BYTE_MAX
+    ) {
+      return {
+        record: null,
+        bodyBytes: boundedBodyBytes(row),
+        prefixBytes: 0,
+        invalidOffset: false,
+        evidenceVerified: false,
+        nativeBytes: 0,
+        metadataBytes: BOUNDED_METADATA_QUOTE_BYTES,
+        dependencyWork: 0,
+        unavailable: true
+      };
+    }
+    if (measuredMetadataBytes > admissibleMetadataMax || row.metadata_limited === 1) {
+      return {
+        record: null,
+        bodyBytes: boundedBodyBytes(row),
+        prefixBytes: 0,
+        invalidOffset: false,
+        evidenceVerified: false,
+        nativeBytes: 0,
+        metadataBytes: BOUNDED_METADATA_QUOTE_BYTES,
+        dependencyWork: 0,
+        resourceLimited: true
+      };
+    }
+    const nativeMetadataBytes = [...SOURCE_METADATA_COLUMNS, "effective_evidence_object_id"]
+      .reduce((sum, column) => sum + valueByteLen(row[column]), 0);
+    const decoded: Record<string, string | null> = {};
+    let effectiveEvidenceObjectId: string | null;
+    let source: FieldSourceRecordRow;
+    try {
+      for (const column of SOURCE_METADATA_COLUMNS) decoded[column] = decodeBoundedField(row[column]);
+      effectiveEvidenceObjectId = decodeBoundedField(row.effective_evidence_object_id);
+      source = fieldSourceRecordParser.parse({ ...decoded, source_body: null });
+    } catch {
+      return {
+        record: null,
+        bodyBytes: boundedBodyBytes(row),
+        prefixBytes: 0,
+        invalidOffset: false,
+        evidenceVerified: false,
+        nativeBytes: 0,
+        metadataBytes: nativeMetadataBytes,
+        dependencyWork: 0,
+        unavailable: true
+      };
+    }
+    const verified = effectiveEvidenceObjectId !== null && cachedReadStatement(this.database, `
       SELECT 1 FROM source_record_evidence_refs ref JOIN evidence_capsules e
         ON e.object_id = ref.evidence_object_id AND e.workspace_id = ref.workspace_id
       WHERE ref.workspace_id = ? AND ref.record_id = ? AND ref.evidence_object_id = ?
-        AND e.lifecycle_state = 'active' LIMIT 1`).get(row.workspace_id, row.record_id,
-      row.effective_evidence_object_id) !== undefined;
-    const source = row.metadata_limited === 1 ? null : fieldSourceRecordParser.parse({ ...row, source_body: null });
-    const dependencies = source === null ? { available: false, work: 0, metadataBytes: 0, resourceLimited: false, unavailable: true }
-      : readSourceProjectionDependencies(this.database, source, CURRENT_RECORD_ORDER, allowance);
+        AND e.lifecycle_state = 'active' LIMIT 1`).get(source.workspace_id, source.record_id,
+      effectiveEvidenceObjectId) !== undefined;
+    const dependencyAllowance = allowance?.nativeByteLimit !== undefined &&
+      allowance.baseByteReservation === RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION
+      ? {
+        ...allowance,
+        nativeByteLimit: Math.max(0, allowance.nativeByteLimit - nativeMetadataBytes),
+        baseByteReservation: RETAINED_SOURCE_CHUNK_RESERVATION
+      }
+      : allowance;
+    const dependencies = readSourceProjectionDependencies(this.database, source, CURRENT_RECORD_ORDER, dependencyAllowance);
     const body = !dependencies.available || typeof row.source_body_bytes !== "number"
       ? { prefix: null, nativeBytes: 0, metadataBytes: 0, chunkEnd: undefined }
-      : readRetainedSourceChunk(this.database, { workspaceId: row.workspace_id as string, kind: "source_record",
-        rootId: row.record_id as string, revision: row.source_version as string, digest: row.content_digest as string },
+      : readRetainedSourceChunk(this.database, { workspaceId: source.workspace_id, kind: "source_record",
+        rootId: source.record_id, revision: source.source_version, digest: source.content_digest },
       offset, byteLimit, row.source_body_bytes);
     const bodyBytes = !dependencies.available && !dependencies.resourceLimited && !dependencies.unavailable
       ? 0
-      : row.source_body_bytes == null
-        ? (row.body_retained === 1 ? 1 : 0)
-        : readIntegerField(row, "source_body_bytes");
+      : boundedBodyBytes(row);
     const receipt = {
       bodyBytes,
       ...(body.chunkEnd === undefined ? {} : { chunkEnd: body.chunkEnd }),
@@ -412,8 +550,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
       ...(dependencies.resourceLimited ? { resourceLimited: true } : {}),
       ...(dependencies.unavailable ? { unavailable: true } : {})
     };
-    if (source === null) return { ...receipt, record: null, prefixBytes: 0, invalidOffset: false };
-    const evidenceId = verified ? readNullableStringField(row, "effective_evidence_object_id") : null;
+    const evidenceId = verified ? effectiveEvidenceObjectId : null;
     const prefix = body.prefix;
     const invalidOffset = prefix === null ? offset !== 0
       : offset > bodyBytes || (offset < bodyBytes && prefix.length > 0 && (prefix[0]! & 0xc0) === 0x80);

@@ -16,7 +16,9 @@ const PROBE_BYTE_LIMIT = 64;
 export const MAX_OCCURRENCE_READ_BYTES = PASSAGE_FRAGMENT_CAP_LADDER[0] + MATCH_ANCHOR_PREFIX_BYTES;
 export const UTF8_FORWARD_SNAP_BYTES = 3;
 const MIN_PASSAGE_INVENTORY_WORK = 16;
+const MIN_PASSAGE_INVENTORY_MEMORY = 384;
 const MIN_PASSAGE_SOURCE_READ_WORK = 5;
+const MIN_PASSAGE_SOURCE_PAYLOAD_RESERVE = 512;
 export const PASSAGE_SOURCE_READ_FRAMING_WORK = 2;
 export const MIN_PASSAGE_NATIVE_READ_WORK = 1;
 
@@ -73,8 +75,7 @@ export function readVerifiedMessageOccurrences(params: Readonly<{
     cacheInventoryEntry(inventoryCache, rootKey, null, tracker);
     return null;
   }
-  const metadataReserve = request.readers.sourceRootMetadataByteLimit ?? 4096;
-  if (tracker.remainingWork < MIN_PASSAGE_INVENTORY_WORK || tracker.availableSourceMemory < metadataReserve) {
+  if (tracker.remainingWork < MIN_PASSAGE_INVENTORY_WORK || tracker.availableSourceMemory < MIN_PASSAGE_INVENTORY_MEMORY) {
     cacheInventoryEntry(inventoryCache, rootKey, null, tracker);
     return null;
   }
@@ -196,8 +197,8 @@ export function readMatchSourceWindow(params: MatchWindowBounds & Readonly<{
   const reader = request.readers.sourceRoot;
   if (reader === undefined || entry.target.kind !== "source_evidence") return undefined;
   const target = entry.target;
-  const metadataReserve = request.readers.sourceRootMetadataByteLimit ?? 0;
-  if (tracker.remainingWork < MIN_PASSAGE_SOURCE_READ_WORK || tracker.availableSourceMemory <= metadataReserve) return undefined;
+  const payloadReserve = (request.readers.sourceRootChunkByteLimit ?? 4096) + MIN_PASSAGE_SOURCE_PAYLOAD_RESERVE;
+  if (tracker.remainingWork < MIN_PASSAGE_SOURCE_READ_WORK || tracker.availableSourceMemory < payloadReserve) return undefined;
   return readMatchWindow(params, (offset, byteLimit) => {
     if (tracker.remainingWork < MIN_PASSAGE_SOURCE_READ_WORK) return null;
     const page = reader({

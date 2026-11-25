@@ -107,7 +107,8 @@ export function readHostInventory(database: StorageDatabase, input: HostInventor
         ? SOURCE_DEPENDENCY_METADATA_RESERVATION * source.source_representation.source_record_ids.length : 0;
       if (memory + dependencyBytes > input.memoryLimit || work + dependencyBytes > input.workLimit) return result("resource_limited");
       const dependencies = readSourceProjectionDependencies(database, source, CURRENT_ORDER,
-        { workLimit: input.workLimit - work - dependencyBytes, nativeByteLimit: input.nativeByteLimit - nativeBytes });
+        { workLimit: input.workLimit - work - dependencyBytes, nativeByteLimit: input.nativeByteLimit - nativeBytes,
+          baseByteReservation: 0 });
       rowsRead += dependencies.rowsRead;
       nativeBytes += dependencies.metadataBytes; work += dependencies.work + dependencies.metadataBytes; memory += dependencies.metadataBytes;
       if (dependencies.resourceLimited) return result("resource_limited");

@@ -40,6 +40,7 @@ export class BoundedIndexPayload {
   // Source previews are re-read on every page, so their bytes are page-local, not field retention.
   private sourceBytes = 0;
   private readonly sourcePreviewKeys = new Set<string>();
+  private readonly snapshotDiscarders = new Set<() => void>();
 
   public constructor(private readonly input: Readonly<{
     readonly sourceFacts?: ReadonlyMap<string, BoundSourceFacts>;
@@ -253,6 +254,8 @@ export class BoundedIndexPayload {
     this.sourceBytes = 0;
     for (const key of this.sourcePreviewKeys) this.previews.delete(key);
     this.sourcePreviewKeys.clear();
+    for (const discard of this.snapshotDiscarders) discard();
+    this.snapshotDiscarders.clear();
     return released;
   }
 
@@ -335,7 +338,18 @@ export class BoundedIndexPayload {
         savedUnits.set(rootKey, this.deliveryUnits.get(rootKey));
       }
     }
+    let discarded = false;
+    const discard = (): void => {
+      discarded = true;
+      savedPreviews.clear();
+      savedMetadata.clear();
+      savedSpans.clear();
+      savedUnits.clear();
+      savedSourceKeys.clear();
+    };
+    this.snapshotDiscarders.add(discard);
     return () => {
+      if (discarded) return;
       for (const [key, value] of savedPreviews) {
         if (value === undefined) this.previews.delete(key);
         else this.previews.set(key, value);
