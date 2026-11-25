@@ -440,6 +440,14 @@ function continuationRef(
   continuation: SoulMemorySearchRequest["continuation"]
 ): PublicStepExchange["request"]["continuation"] {
   if (continuation === undefined || continuation === null) return null;
+  if (typeof continuation === "string") {
+    return {
+      continuation_id: continuation,
+      query_id: "unavailable",
+      snapshot_id: "unavailable",
+      cursor: "unavailable"
+    };
+  }
   return {
     continuation_id: continuation.continuation_id,
     query_id: continuation.query_id,

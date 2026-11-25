@@ -865,4 +865,54 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
     ).toThrow(expect.objectContaining({ code: "CONFLICT" }));
     expect(store.findBindingInFamily("ws-1", "d-parent-2", parentTarget)).toBeUndefined();
   });
+
+  it("maintains D1..Dm aliases and resolves continuations in RecallDeliveryLabelStore", () => {
+    const store = createRecallDeliveryLabelStore({ maxDeliveries: 2 });
+    const targetA = {
+      kind: "source_evidence" as const,
+      workspace_id: "ws-1",
+      root_kind: "source_record" as const,
+      root_id: "root-a",
+      source_version: "v1",
+      content_digest: sha256Hex("a"),
+      evidence_object_id: null
+    };
+    const wireRow = {
+      object_kind: "source_evidence",
+      target: targetA,
+      relevance_score: 0.9,
+      content_preview: "preview",
+      evidence_pointers: [],
+      selection_reason: "Requested",
+      source_channels: ["conditional_field"],
+      score_factors: { activation: 0.9, relevance: 0.9 },
+      budget_state: {
+        token_estimate: 10, max_entries: 10, max_total_tokens: 2000,
+        remaining_entries: 9, remaining_tokens: 1990, within_budget: true
+      }
+    };
+    const cont = {
+      schema_version: 1 as const,
+      continuation_id: "c-1",
+      query_id: "q-1",
+      snapshot_id: `sha256:${sha256Hex("snap")}`,
+      result_version: "v1",
+      expires_at: "2026-09-12T10:00:00.000Z",
+      cursor: "cur-1"
+    };
+
+    store.record({ workspaceId: "ws-1", deliveryId: "delivery_a", asOf: CLOCK, results: [wireRow], continuation: cont });
+    store.record({ workspaceId: "ws-1", deliveryId: "delivery_b", asOf: CLOCK, results: [wireRow], continuation: null });
+    expect(store.resolve("ws-1", "D1", "R01")).toMatchObject({ status: "found", sourceTarget: { root_id: "root-a" } });
+    expect(store.resolveContinuation("ws-1", "D1")).toEqual({ status: "found", continuation: cont });
+    expect(store.resolveContinuation("ws-1", "delivery_a")).toEqual({ status: "found", continuation: cont });
+    expect(store.resolveContinuation("ws-1", "D2")).toEqual({ status: "no_continuation" });
+    expect(store.resolveContinuation("ws-1", "D99")).toEqual({ status: "delivery_not_found" });
+
+    // Refresh D1, then insert delivery_c so delivery_b (D2) is evicted while D1 stays live.
+    expect(store.resolveContinuation("ws-1", "D1")).toEqual({ status: "found", continuation: cont });
+    store.record({ workspaceId: "ws-1", deliveryId: "delivery_c", asOf: CLOCK, results: [wireRow], continuation: cont });
+    expect(store.resolveContinuation("ws-1", "D2")).toEqual({ status: "delivery_not_found" });
+    expect(store.resolveContinuation("ws-1", "D3")).toEqual({ status: "found", continuation: cont });
+  });
 });

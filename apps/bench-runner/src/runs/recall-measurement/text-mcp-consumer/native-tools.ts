@@ -26,7 +26,7 @@ function toolDescription(tool: TextMcpAllowedReadTool, passage: boolean): string
     ? "Recall source passages and directory clues with a focused query."
     : "Recall prior source evidence with a focused natural-language query. Inspect ranked results and member_index.";
   return passage
-    ? "Open by delivery_id+label, source_target, or object_id using numeric open_at/next_offset (never null) as start_offset, or adjacent_turns: 1|2."
+    ? "Open by delivery_id+label using numeric open_at/next_offset (never null) as start_offset, or adjacent_turns: 1|2."
     : "Open by delivery_id and label, source_target, or object_id. Continue at the delivered span end or request adjacent_turns: 1|2.";
 }
 
@@ -50,12 +50,13 @@ export function nativeTextMcpModelRequest(input: TextMcpEncodedRequest & TextMcp
       messages.push({ role: "tool", tool_call_id: event.tool_call_id, content: modelFacingToolText(event.envelope) });
     }
   }
+  const passage = input.recall_dispatch_defaults?.response_view === "passage";
   const tools = input.remainingToolCalls === 0 ? undefined : TEXT_MCP_ALLOWED_READ_TOOLS.map(tool => ({
     type: "function",
     function: {
       name: functions[tool],
-      description: toolDescription(tool, input.recall_dispatch_defaults?.response_view === "passage"),
-      parameters: callableToolParameters(tool, input.caller_capability_profile)
+      description: toolDescription(tool, passage),
+      parameters: callableToolParameters(tool, input.caller_capability_profile, passage)
     }
   }));
   return {

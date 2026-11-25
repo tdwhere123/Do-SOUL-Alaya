@@ -351,6 +351,9 @@ function bindPublicExposure(input: Readonly<{
   if (index === undefined || index.interpretation_id === undefined || index.as_of === undefined) {
     return membershipPage(base);
   }
+  if (typeof input.request.continuation === "string") {
+    return membershipPage(base);
+  }
   let exposure: FirstExposurePage;
   try { exposure = input.session.record(input.output, input.request.continuation); }
   catch (error) {

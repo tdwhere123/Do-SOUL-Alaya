@@ -22,6 +22,25 @@ const CALLABLE_OPEN_POINTER_FIELDS = [
   "object_id",
   "response_view"
 ] as const;
+const CALLABLE_OPEN_POINTER_PASSAGE_FIELDS = [
+  "delivery_id",
+  "label",
+  "start_offset",
+  "adjacent_turns",
+  "byte_budget",
+  "response_view"
+] as const;
+const PASSAGE_CONTINUATION_HANDLE_SCHEMA = {
+  type: "string",
+  minLength: 1,
+  maxLength: 256,
+  description: "Prior page delivery_id (from CONTINUATION continuation=...) to fetch the next page."
+} as const;
+const PASSAGE_ISO_TIME_SCHEMA = {
+  type: "string",
+  nullable: true,
+  format: "date-time"
+} as const;
 
 const NON_CALLABLE_INSTRUCTION_PATTERNS = [
   "soul.capture_host_session",
@@ -150,24 +169,50 @@ function projectCallableReadOnlyTool(
       .replace("Returns ranked results and optional member_index with delivery_id and R-labels.",
         "Passage view returns source fragments, coverage and a directory with delivery_id and R-labels.");
     retainSchemaProperties(next, keepFields);
+    if (passage || profile === "plain_query") simplifyRecallToolProperties(next, passage);
     return next;
   }
   if (tool.name === "soul.open_pointer") {
     next.description = passage
-      ? 'Read passage text with response_view: "passage". Open by delivery_id and label, source_target, or object_id. Pass numeric open_at to seek to a match or numeric next_offset (never null) as start_offset. Follow prev_turn/next_turn (or prev/next) or request adjacent_turns: 1|2 when has_prev=true/has_next=true.'
+      ? 'Read passage text with response_view: "passage". Open by delivery_id and label. Pass numeric open_at to seek to a match or numeric next_offset (never null) as start_offset. Follow prev_turn/next_turn (or prev/next) or request adjacent_turns: 1|2 when has_prev=true/has_next=true.'
       :
       'Open a recalled passage or member_index entry via {"delivery_id": "...", "label": "R01"} (or "R17" from member_index), or source_target / object_id. When span.content_complete is false, pass start_offset: span.content_end. Use adjacent_turns: 1 | 2 for nearby turns. Read-only.';
-    retainSchemaProperties(next, CALLABLE_OPEN_POINTER_FIELDS);
+    retainSchemaProperties(next, passage ? CALLABLE_OPEN_POINTER_PASSAGE_FIELDS : CALLABLE_OPEN_POINTER_FIELDS);
     return next;
   }
   return next;
 }
 
-export function callableToolParameters(tool: TextMcpAllowedReadTool, profile?: TextMcpCallerCapabilityProfile) {
+export function callableToolParameters(
+  tool: TextMcpAllowedReadTool,
+  profile?: TextMcpCallerCapabilityProfile,
+  passage = false
+) {
   const projected = { inputSchema: structuredClone(soulToolJsonSchemas[tool]) };
-  retainSchemaProperties(projected, tool === "soul.open_pointer" ? CALLABLE_OPEN_POINTER_FIELDS
-    : profile === "plain_query" ? CALLABLE_RECALL_BASE_FIELDS : CALLABLE_RECALL_COORDINATE_FIELDS);
+  const allowedFields = tool === "soul.open_pointer"
+    ? (passage ? CALLABLE_OPEN_POINTER_PASSAGE_FIELDS : CALLABLE_OPEN_POINTER_FIELDS)
+    : (profile === "plain_query" ? CALLABLE_RECALL_BASE_FIELDS : CALLABLE_RECALL_COORDINATE_FIELDS);
+  retainSchemaProperties(projected, allowedFields);
+  if (tool === "soul.recall" && (passage || profile === "plain_query")) {
+    simplifyRecallToolProperties(projected, passage);
+  }
   return projected.inputSchema;
+}
+
+function simplifyRecallToolProperties(tool: Record<string, unknown>, passage: boolean): void {
+  const schema = isPlainObject(tool.inputSchema)
+    ? tool.inputSchema
+    : isPlainObject(tool.input_schema)
+      ? tool.input_schema
+      : null;
+  if (schema === null || !isPlainObject(schema.properties)) return;
+  if ("continuation" in schema.properties) {
+    schema.properties.continuation = { ...PASSAGE_CONTINUATION_HANDLE_SCHEMA };
+  }
+  if (passage) {
+    if ("since" in schema.properties) schema.properties.since = { ...PASSAGE_ISO_TIME_SCHEMA };
+    if ("until" in schema.properties) schema.properties.until = { ...PASSAGE_ISO_TIME_SCHEMA };
+  }
 }
 
 function retainSchemaProperties(

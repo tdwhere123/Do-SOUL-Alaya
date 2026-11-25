@@ -74,11 +74,11 @@ export function isMentionPhysicallyCovered(
     if (!matchesPinAndCovered(qSpan)) return false;
   }
   if (mention.holder_role.status === "attributed") {
-    const holderSpan = activeSpansById.get(mention.holder_role.holder_span_id);
+    const holderSpan = mention.holder_span ?? activeSpansById.get(mention.holder_role.holder_span_id);
     if (holderSpan === undefined || !matchesPinAndCovered(holderSpan)) return false;
   }
   if (mention.temporal_qualification.status === "qualified") {
-    const timeSpan = activeSpansById.get(mention.temporal_qualification.time_span_id);
+    const timeSpan = mention.time_span ?? activeSpansById.get(mention.temporal_qualification.time_span_id);
     if (timeSpan === undefined || !matchesPinAndCovered(timeSpan)) return false;
   }
   return true;

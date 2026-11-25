@@ -224,8 +224,12 @@ async function executeRecall(
   context: RecallUsageToolCallContext
 ): Promise<SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse | SoulRecallPassageResponse> {
   const recallStartedAt = Date.now();
-  const resolvedRequest = resolveRecallPayloadContinuation(
-    request,
+  const resolvedRequest = resolveRecallContinuation(
+    resolveRecallPayloadContinuation(
+      request,
+      context.workspaceId,
+      params.deliveryLabelStore
+    ),
     context.workspaceId,
     params.deliveryLabelStore
   );
@@ -289,12 +293,14 @@ async function executeRecall(
           onSnapshotChecked: () => recordDeliveryPinCost(recallResult)
         });
     }
+    const recordedContinuation = response.index?.continuation;
     params.deliveryLabelStore?.record({
       workspaceId: context.workspaceId,
       deliveryId: delivery.deliveryId,
       asOf: response.index?.as_of ?? response.results[0]?.time_state ?? params.now(),
       results: response.results,
-      ...(response.member_index === undefined ? {} : { memberIndex: response.member_index })
+      ...(response.member_index === undefined ? {} : { memberIndex: response.member_index }),
+      ...(recordedContinuation === undefined ? {} : { continuation: recordedContinuation })
     });
     await emitRecallDeliveredTelemetry(params, {
       deliveryId: delivery.deliveryId,
@@ -310,6 +316,27 @@ async function executeRecall(
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
     throw error;
   }
+}
+
+function resolveRecallContinuation(
+  request: SoulMemorySearchRequest,
+  workspaceId: string,
+  deliveryLabelStore?: RecallDeliveryLabelStore
+): SoulMemorySearchRequest {
+  if (typeof request.continuation !== "string") return request;
+  const resolved =
+    deliveryLabelStore?.resolveContinuation(workspaceId, request.continuation) ??
+    ({ status: "delivery_not_found" } as const);
+  if (resolved.status === "delivery_not_found") {
+    throw new ToolNotFoundError(`Recall delivery not found or expired: ${request.continuation}`);
+  }
+  if (resolved.status === "no_continuation") {
+    throw new ToolNotFoundError(`Recall delivery has no continuation: ${request.continuation}`);
+  }
+  return {
+    ...request,
+    continuation: resolved.continuation
+  };
 }
 
 function resolveRecallPayloadContinuation(

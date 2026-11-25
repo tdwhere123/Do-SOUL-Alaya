@@ -361,8 +361,8 @@ const SoulMemorySearchRequestShape = z
     // Maps to the query interpretation clock.
     source_observed_at: IsoDatetimeStringSchema.optional(),
     active_constraints_cap: NonNegativeIntSchema.max(50).optional(),
-    // Resume a previously issued index page. Identity must match query/snapshot/result.
-    continuation: ContinuationSchema.optional(),
+    // Resume a previously issued index page by Continuation object or delivery_id handle.
+    continuation: z.union([ContinuationSchema, BoundedIdSchema]).optional(),
     // The live ordinary route is native query navigation. The legacy values stay
     // parseable for historical readers but are rejected by live execution.
     enumeration_policy: EnumerationPolicySchema.default("native_query"),

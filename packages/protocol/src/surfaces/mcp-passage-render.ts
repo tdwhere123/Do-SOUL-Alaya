@@ -37,7 +37,7 @@ export function renderPassageRecallText(
 ): string {
   const validated = SoulRecallPassageResponseSchema.parse(response);
   const compact = (options?.format ?? "compact_v1") === "compact_v1";
-  const lines: string[] = [formatRecallHeader(validated)];
+  const lines: string[] = [formatRecallHeader(validated, compact)];
   appendRecallMetaLines(lines, validated, compact);
   const dir = validated.directory;
   const hasDirectory = dir !== undefined && dir.length > 0;
@@ -92,10 +92,14 @@ export function renderPassageToolOutputText(
   throw new AlayaError("VALIDATION", "Unexpected passage_kind");
 }
 
-function formatRecallHeader(response: SoulRecallPassageResponse): string {
+function formatRecallHeader(response: SoulRecallPassageResponse, compact: boolean): string {
   const parts = ["PASSAGE PAGE v1", `delivery_id=${headerToken(response.delivery_id)}`];
   if (response.as_of !== undefined) parts.push(`as_of=${headerToken(response.as_of)}`);
-  parts.push(`total_count=${response.total_count}`, `items=${response.items.length}`);
+  if (compact) {
+    parts.push(`matched_sources=${response.total_count}`, `page_items=${response.items.length}`);
+  } else {
+    parts.push(`total_count=${response.total_count}`, `items=${response.items.length}`);
+  }
   if (response.directory !== undefined) parts.push(`directory=${response.directory.length}`);
   if (response.page_purpose !== undefined) parts.push(`purpose=${response.page_purpose}`);
   if (response.order_status !== undefined) parts.push(`order=${response.order_status}`);
@@ -130,7 +134,9 @@ function appendRecallMetaLines(lines: string[], response: SoulRecallPassageRespo
   if (response.product_updates !== undefined && response.product_updates.length > 0) appendProductUpdateLines(lines, response.product_updates);
   if (response.continuation !== undefined && response.continuation !== null) {
     lines.push(
-      `[CONTINUATION | next_page=true | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)} | continuation_json=${quotePassageText(JSON.stringify(response.continuation))}]`
+      compact
+        ? `[CONTINUATION | next_page=true | continuation=${headerToken(response.delivery_id)} | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)}]`
+        : `[CONTINUATION | next_page=true | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)} | continuation_json=${quotePassageText(JSON.stringify(response.continuation))}]`
     );
   }
 }

@@ -1,5 +1,6 @@
 import { assertRecallConsumerCompatibility, bindCallerQueryCoordinates } from "@do-soul/alaya-core";
 import {
+  AlayaError,
   ContinuationSchema,
   QueryInterpretationProposalSchema,
   type RecallPolicy,
@@ -21,9 +22,18 @@ export async function runProductionBoundRecall(input: Readonly<{
   readonly now?: () => string;
 }>): Promise<Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>> {
   assertRecallConsumerCompatibility(input.request);
+  if (typeof input.request.continuation === "string") {
+    throw new AlayaError(
+      "VALIDATION",
+      "String continuation handle must be resolved via RecallDeliveryLabelStore before recall execution"
+    );
+  }
+  const continuationObject = input.request.continuation === undefined || input.request.continuation === null
+    ? null
+    : ContinuationSchema.parse(input.request.continuation);
   const timeFilter = buildRecallTimeFilter(input.request);
   const resolvedClock = input.request.source_observed_at
-    ?? input.request.continuation?.interpretation_clock
+    ?? continuationObject?.interpretation_clock
     ?? (input.now ?? (() => new Date().toISOString()))();
   const boundProposal = input.request.interpretation_proposal === undefined
     ? bindCallerQueryCoordinates({
@@ -51,9 +61,7 @@ export async function runProductionBoundRecall(input: Readonly<{
     policyOverride: input.policyOverride,
     queryText: input.request.query,
     pageBudget: input.request.max_results,
-    continuation: input.request.continuation === undefined || input.request.continuation === null
-      ? null
-      : ContinuationSchema.parse(input.request.continuation),
+    continuation: continuationObject,
     ...(interpretationClock === undefined ? {} : { interpretationClock }),
     ...(input.request.since === undefined || input.request.since === null
       ? {}

@@ -84,12 +84,12 @@ describe("Grounded mention observation adversarial counterexamples & EXP2 natura
         temporal_qualification: { status: "undated" }
       }
     ]);
-    admitSourceExposureMentions(store, catZ, []);
+    const regZ = admitSourceExposureMentions(store, catZ, []);
     addMentionDifferenceEdge(store, {
       edge_id: "diff-from-z",
       left_mention_id: "m-alpha",
       right_mention_id: "m-bravo",
-      supporting_span_ids: [requireHostSpan(catZ, "Alpha and Bravo are distinct items.").span_id]
+      supporting_span_ids: [`${regZ.exposure_ref}:${requireHostSpan(catZ, "Alpha and Bravo are distinct items.").span_id}`]
     });
 
     const policy = {
@@ -287,13 +287,14 @@ describe("Grounded mention observation adversarial counterexamples & EXP2 natura
       admitSourceExposureMentions(store, forgedCatalog, [])
     ).toThrow(/does not match exposure bytes/u);
 
-    // 250-char root_id produces bounded deterministic span_id <= 64 chars.
+    // 250-char root_id still produces short sequential span_id (e.g. "S1", "S2") without root_id or sha256.
     const longRootId = "r".repeat(250);
     const longExp = exposure({ root_id: longRootId, text: "User: Luna." });
     const longCat = issueHostSpanCatalog(longExp);
     const lunaSpan = requireHostSpan(longCat, "Luna");
-    expect(lunaSpan.span_id.length).toBeLessThanOrEqual(64);
-    expect(lunaSpan.span_id.startsWith("span:h:")).toBe(true);
+    expect(lunaSpan.span_id).toMatch(/^S\d+$/u);
+    expect(lunaSpan.span_id).not.toContain("sha256");
+    expect(lunaSpan.span_id).not.toContain(longRootId);
     admitSourceExposureMentions(store, longCat, [{
       mention_id: "m-long-root",
       root_id: longExp.root_id,
@@ -711,7 +712,7 @@ describe("Grounded mention observation adversarial counterexamples & EXP2 natura
       edge_id: "diff-exp2-alex-sarah",
       left_mention_id: "exp2-din-r02-alex",
       right_mention_id: "exp2-din-r20-sarah",
-      supporting_span_ids: [requireHostSpan(catDin20, "I attended a lovely Italian feast at Sarah's place last week").span_id]
+      supporting_span_ids: [`${din20Res.exposure_ref}:${requireHostSpan(catDin20, "I attended a lovely Italian feast at Sarah's place last week").span_id}`]
     });
 
     const dinPolicy = { temporal_requirement: "within_window" as const, allowed_realization_states: ["realized_historical" as const] };

@@ -164,8 +164,9 @@ it("rejects a payload response for another indexed source instead of the request
     rootId !== undefined && requestedRootId(call) !== undefined && requestedRootId(call) !== rootId)!;
   expect(other).toBeDefined();
   const output = { ...requested.output!, index: { ...requested.output!.index!, entries: other.output!.index!.entries }, results: other.output!.results };
+  const requestedCont = typeof requested.request.arguments.continuation === "string" ? undefined : requested.request.arguments.continuation;
   const exposures = new FirstExposureSession(), initial = { ...first, firstExposure: exposures.record(first.output!) };
-  const substituted = { ...requested, output, firstExposure: exposures.record(output, requested.request.arguments.continuation) };
+  const substituted = { ...requested, output, firstExposure: exposures.record(output, requestedCont) };
   expect(() => verifyOrdinaryMultiSourceDelivery(OrdinaryRecallMultiSourceConfigSchema.parse(large.config),
     [initial, substituted], undefined)).toThrow("requested source member");
 });
@@ -175,8 +176,9 @@ it.each(["invalidated", "resource_rejected", "interrupted"] as const)("retains p
   const output = SoulMemorySearchResponseSchema.parse({ ...requested.output, results: [], index: {
     ...requested.output!.index, entries: [], continuation: null, page_purpose: undefined, completeness: { ...requested.output!.index!.completeness,
       logical_index: state, payload: state } } });
+  const requestedCont = typeof requested.request.arguments.continuation === "string" ? undefined : requested.request.arguments.continuation;
   const exposures = new FirstExposureSession(), initial = { ...first, firstExposure: exposures.record(first.output!) };
-  const terminalCall = { ...requested, output, firstExposure: exposures.record(output, requested.request.arguments.continuation) };
+  const terminalCall = { ...requested, output, firstExposure: exposures.record(output, requestedCont) };
   const delivered = verifyOrdinaryMultiSourceDelivery(OrdinaryRecallMultiSourceConfigSchema.parse(large.config), [initial, terminalCall], undefined);
   expect(delivered.complete).toBe(false);
   expect(delivered.successfulExposures).toBe(1);

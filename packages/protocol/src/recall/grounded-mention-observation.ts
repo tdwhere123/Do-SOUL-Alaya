@@ -113,16 +113,20 @@ export type MentionAdmissionRefusalReason =
   | "invalid_utf8_boundary"
   | "quote_mismatch"
   | "count_numeral_without_referent"
-  | "count_summary_rejected";
+  | "count_summary_rejected"
+  | "role_header_only_rejected";
 
 export type AdmittedMention = Readonly<{
   mention_id: string;
+  exposure_ref?: string;
   workspace_id: string;
   root_id: string;
   source_version: string;
   content_digest: string;
   mention_span: IssuedSpanEntry;
   qualifier_spans: readonly IssuedSpanEntry[];
+  holder_span?: IssuedSpanEntry;
+  time_span?: IssuedSpanEntry;
   verbatim_text: string;
   canonical_key?: string;
   compatibility_keys: readonly string[];
@@ -144,7 +148,7 @@ export const MentionEqualityEdgeSchema = z.object({
   edge_id: BoundedIdSchema,
   left_mention_id: BoundedIdSchema,
   right_mention_id: BoundedIdSchema,
-  supporting_span_ids: z.array(BoundedIdSchema).min(1).max(32),
+  supporting_span_ids: z.array(BoundedIdSchema).min(1).max(32).optional(),
   compatibility_keys: z.array(BoundedIdSchema).max(32)
 }).strict();
 export type MentionEqualityEdge = z.infer<typeof MentionEqualityEdgeSchema>;
@@ -153,7 +157,7 @@ export const MentionDifferenceEdgeSchema = z.object({
   edge_id: BoundedIdSchema,
   left_mention_id: BoundedIdSchema,
   right_mention_id: BoundedIdSchema,
-  supporting_span_ids: z.array(BoundedIdSchema).min(1).max(32),
+  supporting_span_ids: z.array(BoundedIdSchema).min(1).max(32).optional(),
   reason: z.string().min(1).max(256).optional()
 }).strict();
 export type MentionDifferenceEdge = z.infer<typeof MentionDifferenceEdgeSchema>;

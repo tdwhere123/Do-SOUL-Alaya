@@ -1348,7 +1348,13 @@ describe("passage response_view protocol contract", () => {
       text: null
     });
     const rendered = renderPassageRecallText(page);
-    expect(rendered).toContain(`continuation_json=${quotePassageText(JSON.stringify(CONTINUATION))}`);
+    expect(rendered).toContain(`matched_sources=2 | page_items=2`);
+    expect(rendered).toContain(`[CONTINUATION | next_page=true | continuation=${page.delivery_id} | cursor=`);
+    expect(rendered).not.toContain("continuation_json=");
+    expect(rendered).not.toContain("sha256:");
+    const renderedLegacy = renderPassageRecallText(page, { format: "legacy_v1" });
+    expect(renderedLegacy).toContain("total_count=2 | items=2");
+    expect(renderedLegacy).toContain(`continuation_json=${quotePassageText(JSON.stringify(CONTINUATION))}`);
     expect(rendered).toContain(quotePassageText('dep[{"source_id":"sess-1","occurrence_id":"occ-0"}] status=partial | utf8_span=0..20 | content_span=0..10 | next_offset=10 | deps=unknown | content="prereq text"'));
     expect(rendered).toContain("payload_available: false [payload unavailable]");
     expect(rendered).not.toContain('"[payload omitted]"');

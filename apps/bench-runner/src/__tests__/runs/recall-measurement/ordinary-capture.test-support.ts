@@ -118,6 +118,7 @@ export async function captureOrdinaryFixture(base: IndexedFixture, mode: Mode) {
       if (payload.ok !== true) { stop = "public_error"; break; }
       const output = SoulMemorySearchResponseSchema.parse(payload.output), index = output.index;
       assert(index);
+      assert(typeof request.continuation !== "string");
       writeJson(join(execution, `${stem}-first-exposure.json`), exposures.record(output, request.continuation));
       identity ??= [index.query_id, index.snapshot_id, index.result_version, index.interpretation_id, index.as_of];
       const row = output.results[0]; assert(row?.target.kind === "source_evidence");

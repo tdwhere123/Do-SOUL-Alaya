@@ -14,7 +14,7 @@ import { applyRecallDispatchDefaults, recallDispatchEventFields,
   resolveTextMcpRecallDispatch } from "../../../runs/recall-measurement/text-mcp-consumer/caller-capability-profile.js";
 import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mcp-consumer/execute.js";
 import { dispatchTextMcpRead } from "../../../runs/recall-measurement/text-mcp-consumer/live-mcp.js";
-import { decodeNativeTextMcpTurn } from "../../../runs/recall-measurement/text-mcp-consumer/native-tools.js";
+import { decodeNativeTextMcpTurn, nativeTextMcpModelRequest } from "../../../runs/recall-measurement/text-mcp-consumer/native-tools.js";
 import { accumulatePassageContext } from "../../../runs/recall-measurement/text-mcp-consumer/passage-accumulator.js";
 import { projectModelFacingToolResult } from "../../../runs/recall-measurement/text-mcp-consumer/single-copy-projection.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
@@ -205,7 +205,11 @@ it("round-trips native call IDs through live MCP and SQLite, presenting one raw 
       if (turns === 1) {
         expect(request.parallelToolCalls).toBe(false);
         expect(request.tools).toHaveLength(2);
-        expect(JSON.stringify(request.tools)).not.toContain("query_coordinates");
+        const toolsJson = JSON.stringify(request.tools);
+        expect(toolsJson).not.toContain("query_coordinates");
+        expect(toolsJson).not.toContain("sha256");
+        expect(toolsJson).not.toContain("source_target");
+        expect(Buffer.byteLength(toolsJson, "utf8")).toBeLessThan(1_800);
         return toolTurn(call("call_recall", "soul_recall", { query: base.queries[0]!.original_query, response_view: "full" }));
       }
       const tool = request.messages!.at(-1)!;
@@ -366,4 +370,21 @@ it("rejects single-block and multi-block text-only JSON passage claims without p
       }
     } finally { spy.mockRestore(); }
   });
+});
+
+it("strips sha256 and oversized object schemas from native passage tool parameters", () => {
+  const passageRequest = nativeTextMcpModelRequest({
+    systemPrompt: "sys",
+    userPrompt: "usr",
+    events: [],
+    remainingToolCalls: 4,
+    caller_capability_profile: "plain_query",
+    tool_catalog_view: "callable_read_only",
+    recall_dispatch_defaults: { response_view: "passage" }
+  });
+  const toolsJson = JSON.stringify(passageRequest.tools);
+  expect(toolsJson).not.toContain("sha256");
+  expect(toolsJson).not.toContain("source_target");
+  expect(toolsJson).not.toContain("object_id");
+  expect(Buffer.byteLength(toolsJson, "utf8")).toBeLessThan(1_800);
 });

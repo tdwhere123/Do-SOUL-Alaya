@@ -961,4 +961,100 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
       }
     });
   }, 45_000);
+
+  it("resumes passage soul.recall page 2 using page1.delivery_id handle identically to passing the full Continuation object", async () => {
+    const sources = Array.from({ length: 4 }, (_, idx) => ({
+      id: `host-session:page-handle:${idx}`,
+      text: `User: Lantern Archive handle pagination record ${idx}.`,
+      eventTime: `2026-09-1${idx + 1}T10:00:00.000Z`,
+      vector: [1, 0, 0]
+    }));
+
+    await withIndexedSources(sources, async (fixture) => {
+      const snapshotClient = await fixture.openClient();
+      const baseDeps = createDeps();
+      const handler = createMcpMemoryToolHandler({
+        ...baseDeps,
+        now: () => CLOCK,
+        fieldSource: new SqliteSourceRootRecallReader(
+          new SqliteFieldSourceRecordRepo(fixture.database, fieldContractSha256),
+          new SqliteEvidenceCapsuleRepo(fixture.database),
+          new SqliteRelationRecallReader(fixture.database)
+        ),
+        recallService: new RecallService({
+          ...createDependencies().dependencies,
+          now: () => CLOCK,
+          readSnapshot: snapshotClient.readSnapshot,
+          conditionalFieldPort: snapshotClient.conditionalFieldPort,
+          activeConstraintsPort: snapshotClient.activeConstraintsPort
+        })
+      });
+
+      const server = createAlayaMcpServer({
+        memoryToolHandler: handler,
+        contextProvider: () => ({
+          workspaceId: WS,
+          runId: null,
+          agentTarget: "codex",
+          sessionId: "passage-continuation-handle"
+        })
+      });
+      const client = new Client({ name: "passage-handle-client", version: "test" }, { capabilities: {} });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+
+      try {
+        const baseArgs = {
+          ...capableRecallConsumerDeclaration(),
+          query: "Lantern Archive handle pagination",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 1,
+          result_kind_view: "source_only",
+          response_view: "passage"
+        };
+        const page1Call = await client.callTool({ name: "soul.recall", arguments: baseArgs });
+        expect(page1Call.isError).toBeUndefined();
+        const page1 = SoulRecallPassageResponseSchema.parse(
+          (page1Call.structuredContent as { output: unknown }).output
+        );
+        const page1Text = (page1Call.content as Array<{ type: string; text: string }>)[0]!.text;
+        expect(page1.continuation).toBeDefined();
+        expect(page1.continuation).not.toBeNull();
+        expect(page1Text).toContain(`matched_sources=${page1.total_count}`);
+        expect(page1Text).toContain(`page_items=${page1.items.length}`);
+        expect(page1Text).toContain(`[CONTINUATION | next_page=true | continuation=${page1.delivery_id}`);
+        expect(page1Text).not.toContain("continuation_json=");
+        expect(page1Text).not.toContain("sha256:");
+
+        const page2ByHandleCall = await client.callTool({
+          name: "soul.recall",
+          arguments: { ...baseArgs, continuation: page1.delivery_id }
+        });
+        expect(page2ByHandleCall.isError).toBeUndefined();
+        const page2ByHandle = SoulRecallPassageResponseSchema.parse(
+          (page2ByHandleCall.structuredContent as { output: unknown }).output
+        );
+
+        const page2ByObjectCall = await client.callTool({
+          name: "soul.recall",
+          arguments: { ...baseArgs, continuation: page1.continuation }
+        });
+        expect(page2ByObjectCall.isError).toBeUndefined();
+        const page2ByObject = SoulRecallPassageResponseSchema.parse(
+          (page2ByObjectCall.structuredContent as { output: unknown }).output
+        );
+
+        expect(page2ByHandle.items).toEqual(page2ByObject.items);
+        expect(page2ByHandle.total_count).toBe(page2ByObject.total_count);
+        expect(page2ByHandle.items[0]?.kind === "source_passage" ? page2ByHandle.items[0].fragments : [])
+          .not.toEqual(page1.items[0]?.kind === "source_passage" ? page1.items[0].fragments : []);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+  }, 30_000);
 });

@@ -80,6 +80,7 @@ export async function captureMultipleSources(base: Awaited<ReturnType<typeof ord
       const decoded = JSON.parse(block.text);
       if (decoded.ok !== true) { stop = "public_error"; break; }
       const output = SoulMemorySearchResponseSchema.parse(decoded.output), index = output.index; assert(index);
+      assert(typeof request.continuation !== "string");
       writeJson(join(execution, `${stem}-first-exposure.json`), exposures.record(output, request.continuation));
       identity ??= [index.query_id, index.snapshot_id, index.result_version, index.interpretation_id, index.as_of];
       if (phase === "membership") membershipComplete = index.completeness.logical_index === "complete" && index.completeness.transport === "complete";

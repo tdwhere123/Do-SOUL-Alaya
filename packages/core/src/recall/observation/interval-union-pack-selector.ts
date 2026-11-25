@@ -34,6 +34,7 @@ type PackScore = Readonly<{
   min_distinct: number;
   max_distinct: number;
   obligation_count: number;
+  slot_count: number;
   interval_union_bytes: number;
   access_position_sum: number;
   covered_obligations: readonly string[];
@@ -146,6 +147,7 @@ function emptyPackScore(): PackScore {
     min_distinct: 0,
     max_distinct: 0,
     obligation_count: 0,
+    slot_count: 0,
     interval_union_bytes: 0,
     access_position_sum: 0,
     covered_obligations: []
@@ -195,6 +197,7 @@ function evaluatePack(
       min_distinct: unlocked.size,
       max_distinct: unlocked.size,
       obligation_count: covered.length,
+      slot_count: selected.length,
       interval_union_bytes: intervalBytes,
       access_position_sum: accessSum,
       covered_obligations: covered
@@ -216,6 +219,7 @@ function evaluatePack(
     min_distinct: cert.min_distinct,
     max_distinct: cert.max_distinct,
     obligation_count: covered.length,
+    slot_count: selected.length,
     interval_union_bytes: intervalBytes,
     access_position_sum: accessSum,
     covered_obligations: covered
@@ -310,6 +314,17 @@ function isStrictlyBetter(candidate: PackScore, incumbent: PackScore | null): bo
   if (candidate.min_distinct !== incumbent.min_distinct) return candidate.min_distinct > incumbent.min_distinct;
   if (candidate.max_distinct !== incumbent.max_distinct) return candidate.max_distinct > incumbent.max_distinct;
   if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
+  if (
+    candidate.min_distinct === 0 &&
+    incumbent.min_distinct === 0 &&
+    candidate.max_distinct === 0 &&
+    incumbent.max_distinct === 0 &&
+    candidate.obligation_count === 0 &&
+    incumbent.obligation_count === 0 &&
+    candidate.slot_count !== incumbent.slot_count
+  ) {
+    return candidate.slot_count > incumbent.slot_count;
+  }
   if (candidate.access_position_sum !== incumbent.access_position_sum) {
     return candidate.access_position_sum < incumbent.access_position_sum;
   }

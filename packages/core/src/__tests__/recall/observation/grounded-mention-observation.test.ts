@@ -26,6 +26,12 @@ import {
   computeVersionedIntervalUnionBytes,
   selectJointIntervalUnionPack
 } from "../../../recall/observation/interval-union-pack-selector.js";
+import {
+  admitModelMentionProposals,
+  admitModelRelationProposals,
+  formatMentionsForRelationModel,
+  formatSpanCatalogForModel
+} from "../../../recall/observation/model-observation-codec.js";
 
 function sha256(text: string): string {
   return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
@@ -208,7 +214,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     const cat08 = issueHostSpanCatalog(r08);
     const cat06 = issueHostSpanCatalog(r06);
 
-    admitSourceExposureMentions(store, r17, [
+    const r17Reg = admitSourceExposureMentions(store, r17, [
       {
         mention_id: "pet-r17-luna",
         root_id: r17.root_id,
@@ -239,7 +245,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       }
     ]);
 
-    admitSourceExposureMentions(store, r08, [
+    const r08Reg = admitSourceExposureMentions(store, r08, [
       {
         mention_id: "pet-r08-bailey",
         root_id: r08.root_id,
@@ -284,7 +290,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       }
     ]);
 
-    admitSourceExposureMentions(store, r06, [
+    const r06Reg = admitSourceExposureMentions(store, r06, [
       {
         mention_id: "pet-r06-oscar",
         root_id: r06.root_id,
@@ -305,14 +311,20 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       edge_id: "eq-oliver",
       left_mention_id: "pet-r17-oliver",
       right_mention_id: "pet-r08-oliver",
-      supporting_span_ids: [requireHostSpan(cat17, "Oliver").span_id, requireHostSpan(cat08, "Oliver").span_id],
+      supporting_span_ids: [
+        `${r17Reg.exposure_ref}:${requireHostSpan(cat17, "Oliver").span_id}`,
+        `${r08Reg.exposure_ref}:${requireHostSpan(cat08, "Oliver").span_id}`
+      ],
       compatibility_keys: ["melanie", "oliver"]
     });
     addMentionEqualityEdge(store, {
       edge_id: "eq-oscar",
       left_mention_id: "pet-r08-oscar",
       right_mention_id: "pet-r06-oscar",
-      supporting_span_ids: [requireHostSpan(cat08, "Oscar").span_id, requireHostSpan(cat06, "Oscar").span_id],
+      supporting_span_ids: [
+        `${r08Reg.exposure_ref}:${requireHostSpan(cat08, "Oscar").span_id}`,
+        `${r06Reg.exposure_ref}:${requireHostSpan(cat06, "Oscar").span_id}`
+      ],
       compatibility_keys: ["caroline", "oscar"]
     });
     addMentionDifferenceEdge(store, {
@@ -325,7 +337,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       edge_id: "diff-luna-bailey",
       left_mention_id: "pet-r17-luna",
       right_mention_id: "pet-r08-bailey",
-      supporting_span_ids: [requireHostSpan(cat08, "we got another cat named Bailey too").span_id]
+      supporting_span_ids: [`${r08Reg.exposure_ref}:${requireHostSpan(cat08, "we got another cat named Bailey too").span_id}`]
     });
     addMentionDifferenceEdge(store, {
       edge_id: "diff-oliver-bailey",
@@ -372,7 +384,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     const cat04 = issueHostSpanCatalog(r04);
     const cat06 = issueHostSpanCatalog(r06);
 
-    admitSourceExposureMentions(store, cat01, [{
+    const r01TankReg = admitSourceExposureMentions(store, cat01, [{
       mention_id: "tank-1gal",
       root_id: r01.root_id,
       source_version: r01.source_version,
@@ -383,7 +395,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       temporal_qualification: { status: "undated" }
     }]);
 
-    admitSourceExposureMentions(store, r02, [
+    const r02TankReg = admitSourceExposureMentions(store, r02, [
       {
         mention_id: "tank-5gal-r02",
         root_id: r02.root_id,
@@ -417,7 +429,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       temporal_qualification: { status: "undated" }
     }]);
 
-    admitSourceExposureMentions(store, r04, [{
+    const r04TankReg = admitSourceExposureMentions(store, r04, [{
       mention_id: "tank-20gal-r04",
       root_id: r04.root_id,
       source_version: r04.source_version,
@@ -428,7 +440,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       temporal_qualification: { status: "undated" }
     }]);
 
-    admitSourceExposureMentions(store, r06, [{
+    const r06TankReg = admitSourceExposureMentions(store, r06, [{
       mention_id: "tank-5gal-r06",
       root_id: r06.root_id,
       source_version: r06.source_version,
@@ -444,8 +456,8 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       left_mention_id: "tank-20gal-r02",
       right_mention_id: "tank-20gal-r04",
       supporting_span_ids: [
-        requireHostSpan(cat02, "I've since set up a new 20-gallon community tank").span_id,
-        requireHostSpan(cat04, "I've finally set up my 20-gallon freshwater community tank").span_id
+        `${r02TankReg.exposure_ref}:${requireHostSpan(cat02, "I've since set up a new 20-gallon community tank").span_id}`,
+        `${r04TankReg.exposure_ref}:${requireHostSpan(cat04, "I've finally set up my 20-gallon freshwater community tank").span_id}`
       ],
       compatibility_keys: ["20-gallon", "community tank"]
     });
@@ -454,8 +466,8 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       left_mention_id: "tank-5gal-r02",
       right_mention_id: "tank-5gal-r06",
       supporting_span_ids: [
-        requireHostSpan(cat02, "My old tank was a 5-gallon one that I got from my cousin").span_id,
-        requireHostSpan(cat06, "I have a 5-gallon tank with a solitary betta fish named Finley").span_id
+        `${r02TankReg.exposure_ref}:${requireHostSpan(cat02, "My old tank was a 5-gallon one that I got from my cousin").span_id}`,
+        `${r06TankReg.exposure_ref}:${requireHostSpan(cat06, "I have a 5-gallon tank with a solitary betta fish named Finley").span_id}`
       ],
       compatibility_keys: ["5-gallon", "Finley", "cousin"]
     });
@@ -464,13 +476,13 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       edge_id: "diff-1-5",
       left_mention_id: "tank-1gal",
       right_mention_id: "tank-5gal-r02",
-      supporting_span_ids: [requireHostSpan(cat01, "small 1-gallon tank that I set up for a friend's kid").span_id]
+      supporting_span_ids: [`${r01TankReg.exposure_ref}:${requireHostSpan(cat01, "small 1-gallon tank that I set up for a friend's kid").span_id}`]
     });
     addMentionDifferenceEdge(store, {
       edge_id: "diff-1-20",
       left_mention_id: "tank-1gal",
       right_mention_id: "tank-20gal-r02",
-      supporting_span_ids: [requireHostSpan(cat01, "small 1-gallon tank that I set up for a friend's kid").span_id]
+      supporting_span_ids: [`${r01TankReg.exposure_ref}:${requireHostSpan(cat01, "small 1-gallon tank that I set up for a friend's kid").span_id}`]
     });
     addMentionDifferenceEdge(store, {
       edge_id: "diff-5-20",
@@ -592,13 +604,13 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     ];
 
     // Step A: Before R22 is seen (R02 + R20 only)
-    admitSourceExposureMentions(store, r02, r02Candidates);
-    admitSourceExposureMentions(store, r20, r20Candidates);
+    const din02Reg = admitSourceExposureMentions(store, r02, r02Candidates);
+    const din20Reg = admitSourceExposureMentions(store, r20, r20Candidates);
     addMentionDifferenceEdge(store, {
       edge_id: "diff-alex-sarah",
       left_mention_id: "din-r02-alex",
       right_mention_id: "din-r20-sarah",
-      supporting_span_ids: [requireHostSpan(cat20, "I attended a lovely Italian feast at Sarah's place last week").span_id]
+      supporting_span_ids: [`${din20Reg.exposure_ref}:${requireHostSpan(cat20, "I attended a lovely Italian feast at Sarah's place last week").span_id}`]
     });
     addMentionDifferenceEdge(store, {
       edge_id: "diff-alex-mike-r02",
@@ -610,7 +622,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       edge_id: "diff-sarah-mike-r02",
       left_mention_id: "din-r20-sarah",
       right_mention_id: "din-r02-mike",
-      supporting_span_ids: [requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id]
+      supporting_span_ids: [`${din02Reg.exposure_ref}:${requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id}`]
     });
 
     const beforeR22 = evaluateMentionRelationGraph(store, policy);
@@ -654,14 +666,14 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
 
     // Step B: Admit R22 and cross-record equality edge E(R02.Mike, R22.Mike).
     const admitR22AndEdges = () => {
-      admitSourceExposureMentions(store, r22, r22Candidates);
+      const din22Reg = admitSourceExposureMentions(store, r22, r22Candidates);
       addMentionEqualityEdge(store, {
         edge_id: "eq-mike-bbq",
         left_mention_id: "din-r02-mike",
         right_mention_id: "din-r22-mike",
         supporting_span_ids: [
-          requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id,
-          requireHostSpan(cat22, "where we watched a football game together").span_id
+          `${din02Reg.exposure_ref}:${requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id}`,
+          `${din22Reg.exposure_ref}:${requireHostSpan(cat22, "where we watched a football game together").span_id}`
         ],
         compatibility_keys: ["Mike", "BBQ", "football game"]
       });
@@ -701,14 +713,14 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     replaceSourceExposure(store, r22Changed, []);
     expect(evaluateMentionRelationGraph(store, policy).min_distinct).toBe(2);
 
-    replaceSourceExposure(store, r22, r22Candidates);
+    const din22Restored = replaceSourceExposure(store, r22, r22Candidates);
     addMentionEqualityEdge(store, {
       edge_id: "eq-mike-bbq",
       left_mention_id: "din-r02-mike",
       right_mention_id: "din-r22-mike",
       supporting_span_ids: [
-        requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id,
-        requireHostSpan(cat22, "where we watched a football game together").span_id
+        `${din02Reg.exposure_ref}:${requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id}`,
+        `${din22Restored.exposure_ref}:${requireHostSpan(cat22, "where we watched a football game together").span_id}`
       ],
       compatibility_keys: ["Mike", "BBQ", "football game"]
     });
@@ -953,7 +965,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     };
     const cat1 = issueHostSpanCatalog(exp1);
     const cat2 = issueHostSpanCatalog(exp2);
-    admitSourceExposureMentions(store, cat1, [{
+    const reg1 = admitSourceExposureMentions(store, cat1, [{
       mention_id: "m-luna",
       root_id: exp1.root_id,
       source_version: "v1",
@@ -963,7 +975,7 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       realization_state: "realized_current",
       temporal_qualification: { status: "undated" }
     }]);
-    admitSourceExposureMentions(store, cat2, [{
+    const reg2 = admitSourceExposureMentions(store, cat2, [{
       mention_id: "m-bailey",
       root_id: exp2.root_id,
       source_version: "v1",
@@ -977,7 +989,10 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       edge_id: "diff-luna-bailey",
       left_mention_id: "m-luna",
       right_mention_id: "m-bailey",
-      supporting_span_ids: [requireHostSpan(cat1, "Luna").span_id, requireHostSpan(cat2, "Bailey").span_id]
+      supporting_span_ids: [
+        `${reg1.exposure_ref}:${requireHostSpan(cat1, "Luna").span_id}`,
+        `${reg2.exposure_ref}:${requireHostSpan(cat2, "Bailey").span_id}`
+      ]
     });
     const combined = evaluateMentionRelationGraph(store, {
       temporal_requirement: "any",
@@ -1006,5 +1021,211 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     expect(afterV2.exact_count).toBe(1);
     expect(store.equalityEdges.size).toBe(0);
     expect(store.differenceEdges.size).toBe(0);
+  });
+
+  it("issues S1..Sk / E1..Em / M1..Mn handles with zero sha256, rejects role-header-only mention spans, prevents bare S1 collisions, and retains 3-slot zero-signal incumbents", () => {
+    const store = createMentionObservationStore();
+    const rootHash = sha256("doc-a");
+    const r02 = exposure({ root_id: rootHash, label: "R02", text: DINNER_R02_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
+    const r22 = exposure({ root_id: sha256("doc-b"), label: "R22", text: DINNER_R22_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
+    const cat02 = issueHostSpanCatalog(r02);
+    const cat22 = issueHostSpanCatalog(r22);
+
+    expect(cat02.spans[0]?.span_id).toBe("S1");
+    expect(cat22.spans[0]?.span_id).toBe("S1");
+    for (const span of [...cat02.spans, ...cat22.spans]) {
+      expect(span.span_id).toMatch(/^S\d+$/u);
+      expect(span.span_id).not.toContain("sha256");
+      expect(span.span_id).not.toContain(rootHash);
+    }
+
+    const formattedCatalog = formatSpanCatalogForModel(cat02);
+    expect(formattedCatalog).toContain('[S1] (clause) "User"');
+    expect(formattedCatalog).toContain("[S2] (sentence)");
+    expect(formattedCatalog).toContain("[S3] (exposure)");
+    expect(formattedCatalog).not.toContain("sha256");
+    expect(formattedCatalog).not.toContain(rootHash);
+
+    // Role-header-only mention span ("User" / "Assistant:") is rejected while holder_span "User" is allowed.
+    const roleCat = issueHostSpanCatalog(exposure({
+      root_id: "role-check",
+      text: "User: We adopted Luna.\nAssistant: Great!"
+    }));
+    const userSpan = requireHostSpan(roleCat, "User");
+    const assistantSpan = requireHostSpan(roleCat, "Assistant");
+    const lunaSpan = requireHostSpan(roleCat, "Luna");
+    expect(admitGroundedMention(roleCat, {
+      mention_id: "bad-role-user",
+      root_id: roleCat.exposure.root_id,
+      source_version: roleCat.exposure.source_version,
+      content_digest: roleCat.exposure.content_digest,
+      mention_span_id: userSpan.span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    })).toMatchObject({ status: "rejected", reason: "role_header_only_rejected" });
+    expect(admitGroundedMention(roleCat, {
+      mention_id: "bad-role-assistant",
+      root_id: roleCat.exposure.root_id,
+      source_version: roleCat.exposure.source_version,
+      content_digest: roleCat.exposure.content_digest,
+      mention_span_id: assistantSpan.span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    })).toMatchObject({ status: "rejected", reason: "role_header_only_rejected" });
+    expect(admitGroundedMention(roleCat, {
+      mention_id: "good-holder-user",
+      root_id: roleCat.exposure.root_id,
+      source_version: roleCat.exposure.source_version,
+      content_digest: roleCat.exposure.content_digest,
+      mention_span_id: lunaSpan.span_id,
+      holder_role: { status: "attributed", holder_span_id: userSpan.span_id, target_matches_question_subject: true },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    })).toMatchObject({ status: "admitted" });
+
+    // Model mention codec: normalizes 3 / "3" / "[S3]" / "s3", assigns E1/E2 + M1..Mn, and rejects unknown span refs safely.
+    const mikeSpan02 = requireHostSpan(cat02, "where we had a BBQ and watched a football game together");
+    const mikeOrdinal02 = Number(mikeSpan02.span_id.slice(1));
+    const userSpan02 = requireHostSpan(cat02, "User");
+    const adm02 = admitModelMentionProposals(store, cat02, [
+      {
+        mention_span: `[${mikeSpan02.span_id.toLowerCase()}]`,
+        holder_span: userSpan02.span_id,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["Mike", "BBQ"]
+      },
+      {
+        mention_span: 9999,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated"
+      },
+      {
+        mention_span: mikeOrdinal02,
+        holder_span: "S9999",
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated"
+      }
+    ]);
+    expect(adm02.exposure_ref).toBe("E1");
+    expect(adm02.admissions[0]).toMatchObject({ status: "admitted", mention: { mention_id: "M1", exposure_ref: "E1" } });
+    expect(adm02.admissions[1]).toMatchObject({ status: "rejected", mention_id: "M2", reason: "unknown_mention_span" });
+    expect(adm02.admissions[2]).toMatchObject({ status: "rejected", mention_id: "M3", reason: "unknown_qualifier_span" });
+
+    const mikeSpan22 = requireHostSpan(cat22, "like the one we had at Mike's place two weeks ago");
+    const timeSpan22 = requireHostSpan(cat22, "two weeks ago");
+    const adm22 = admitModelMentionProposals(store, cat22, [
+      {
+        mention_span: mikeSpan22.span_id.slice(1),
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: `[${timeSpan22.span_id}]`,
+        compatibility_keys: ["Mike", "BBQ"]
+      }
+    ]);
+    expect(adm22.exposure_ref).toBe("E2");
+    expect(adm22.admissions[0]).toMatchObject({ status: "admitted", mention: { mention_id: "M4", exposure_ref: "E2" } });
+
+    const mentionsJson = formatMentionsForRelationModel(store);
+    expect(mentionsJson).not.toContain("sha256");
+    expect(mentionsJson).not.toContain(rootHash);
+    expect(JSON.parse(mentionsJson)).toEqual([
+      {
+        mention_id: "M1",
+        exposure_ref: "E1",
+        source_label: "R02",
+        recorded_at: "2023-05-21T19:16:00.000Z",
+        verbatim_text: mikeSpan02.text,
+        holder_text: "User",
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["Mike", "BBQ"]
+      },
+      {
+        mention_id: "M4",
+        exposure_ref: "E2",
+        source_label: "R22",
+        recorded_at: "2023-05-21T19:16:00.000Z",
+        verbatim_text: mikeSpan22.text,
+        holder_text: null,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        compatibility_keys: ["Mike", "BBQ"]
+      }
+    ]);
+
+    // Ambiguous bare "S1" across endpoints rejects with VALIDATION; missing ref rejects with NOT_FOUND.
+    expect(() =>
+      addMentionEqualityEdge(store, {
+        edge_id: "ambig-s1",
+        left_mention_id: "M1",
+        right_mention_id: "M4",
+        supporting_span_ids: ["S1"],
+        compatibility_keys: ["Mike"]
+      })
+    ).toThrow(/ambiguous bare supporting span_id S1/u);
+    expect(() =>
+      addMentionDifferenceEdge(store, {
+        edge_id: "missing-s999",
+        left_mention_id: "M1",
+        right_mention_id: "M4",
+        supporting_span_ids: ["E1:S9999"]
+      })
+    ).toThrow(/not in an active exposure catalog/u);
+
+    // Model relation codec binds valid pairs with automatic endpoint supporting_spans.
+    const rel = admitModelRelationProposals(store, {
+      equality_edges: [{ left_mention_id: "M1", right_mention_id: "M4", compatibility_keys: ["Mike", "BBQ"] }]
+    });
+    expect(rel.admitted_equality_edges).toHaveLength(1);
+    expect(rel.admitted_equality_edges[0]!.supporting_spans).toHaveLength(2);
+    expect(
+      evaluateMentionRelationGraph(store, {
+        temporal_requirement: "within_window",
+        allowed_realization_states: ["realized_historical"]
+      }).exact_count
+    ).toBe(1);
+
+    // Withdrawing r02 must NOT collide on "S1" in r22, and removes eq edge whose span belonged to r02.
+    const withdrawn = withdrawSourceExposure(store, r02.root_id);
+    expect(withdrawn.removed_mention_ids).toEqual(["M1"]);
+    expect(withdrawn.removed_equality_edge_ids).toEqual([rel.admitted_equality_edges[0]!.edge_id]);
+    expect(store.mentionsById.has("M4")).toBe(true);
+
+    // Algorithm D: empty semantic graph never shrinks a 3-slot incumbent (R01+R02+R03) down to 1 slot (R01).
+    const emptyStore = createMentionObservationStore();
+    const zeroPackCandidates: PackCandidatePassage[] = ["R01", "R02", "R03"].map((id, idx) => ({
+      candidate_id: id,
+      root_id: `zero-root-${id}`,
+      source_version: "v1",
+      content_digest: sha256(id),
+      label: id,
+      intervals: [{ root_id: `zero-root-${id}`, source_version: "v1", content_digest: sha256(id), start_byte: 0, end_byte: 100 }],
+      unlocked_component_ids: [],
+      obligation_ids: [],
+      access_position: idx + 1
+    }));
+    const retained3 = selectJointIntervalUnionPack({
+      candidates: zeroPackCandidates,
+      max_slots: 3,
+      max_source_bytes: 500,
+      incumbent_candidate_ids: ["R01", "R02", "R03"],
+      relation_context: {
+        store: emptyStore,
+        policy: { temporal_requirement: "any", allowed_realization_states: ["realized_current"] },
+        candidate_mention_ids: new Map([["R01", []], ["R02", []], ["R03", []]])
+      },
+      meter: new SourceSemanticResourceLedger({ work_units: 10_000, memory_bytes: 500_000 })
+    });
+    expect(retained3.selected_candidate_ids).toEqual(["R01", "R02", "R03"]);
+    expect(retained3.total_slots).toBe(3);
   });
 });

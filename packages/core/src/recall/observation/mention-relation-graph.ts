@@ -2,9 +2,8 @@ import {
   MentionDifferenceEdgeSchema,
   MentionEqualityEdgeSchema,
   MentionEvaluationPolicySchema,
+  canonicalJson,
   type AdmittedMention,
-  type ComponentTemporalPremise,
-  type ComponentTemporalProvenance,
   type ContractedMentionComponent,
   type CountCertificationResult,
   type HostSpanCatalog,
@@ -14,13 +13,13 @@ import {
   type MentionDifferenceEdge,
   type MentionEqualityEdge,
   type MentionEvaluationPolicy,
-  type MentionRealizationState,
   type PhysicalByteInterval,
   type SourceExposureDescriptor,
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { buildReducedAdjacency, computeChromaticLowerBound } from "./chromatic-bound.js";
+import { buildContractedComponent, partitionByEquality } from "./mention-component-contraction.js";
 import {
   isMentionPhysicallyCovered,
   isSpanPhysicallyCovered,
@@ -34,6 +33,7 @@ import {
 } from "./span-catalog.js";
 
 type ExposedSlice = Readonly<{
+  exposure_ref: string;
   start_byte: number;
   end_byte: number;
   catalog: HostSpanCatalog;
@@ -46,12 +46,24 @@ type ExposedRecordBundle = Readonly<{
   slices: readonly ExposedSlice[];
 }>;
 
-export type MentionObservationStore = Readonly<{
-  exposures: Map<string, ExposedRecordBundle>;
-  mentionsById: Map<string, AdmittedMention>;
-  equalityEdges: Map<string, MentionEqualityEdge>;
-  differenceEdges: Map<string, MentionDifferenceEdge>;
+export type StoredMentionEqualityEdge = MentionEqualityEdge & Readonly<{
+  supporting_spans: readonly IssuedSpanEntry[];
 }>;
+
+export type StoredMentionDifferenceEdge = MentionDifferenceEdge & Readonly<{
+  supporting_spans: readonly IssuedSpanEntry[];
+}>;
+
+export type MentionObservationStore = {
+  readonly exposures: Map<string, ExposedRecordBundle>;
+  readonly mentionsById: Map<string, AdmittedMention>;
+  readonly equalityEdges: Map<string, StoredMentionEqualityEdge>;
+  readonly differenceEdges: Map<string, StoredMentionDifferenceEdge>;
+  nextExposureOrdinal: number;
+  nextMentionOrdinal: number;
+};
+
+const QUALIFIED_SPAN_REF_RE = /^(E\d+):(.+)$/u;
 
 /** Creates an empty truth-maintained mention observation store. */
 export function createMentionObservationStore(): MentionObservationStore {
@@ -59,7 +71,9 @@ export function createMentionObservationStore(): MentionObservationStore {
     exposures: new Map(),
     mentionsById: new Map(),
     equalityEdges: new Map(),
-    differenceEdges: new Map()
+    differenceEdges: new Map(),
+    nextExposureOrdinal: 1,
+    nextMentionOrdinal: 1
   };
 }
 
@@ -70,7 +84,7 @@ export function admitSourceExposureMentions(
   candidates: readonly MentionCandidateInput[],
   options?: SpanCatalogOptions,
   meter?: SourceSemanticResourceLedger
-): Readonly<{ catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
+): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
   const catalog = "exposure" in exposureOrCatalog
     ? verifyCatalogBoundToExposure(exposureOrCatalog)
     : issueHostSpanCatalog(exposureOrCatalog, options, meter);
@@ -86,26 +100,33 @@ export function admitSourceExposureMentions(
   const withdrawnIds = new Set(withdrawnSlices.flatMap((s) => s.mentions.map((m) => m.mention_id)));
 
   // Stage and validate all admissions before mutating any exposure, mention, or edge state.
+  const exposureRef = `E${store.nextExposureOrdinal}`;
   const stagedAdmitted: AdmittedMention[] = [];
   const admissions: MentionAdmissionResult[] = [];
   const seenIdsInBatch = new Set<string>();
   for (const candidate of candidates) {
     const result = admitGroundedMention(catalog, candidate, meter);
-    admissions.push(result);
-    if (result.status !== "admitted") continue;
+    if (result.status !== "admitted") {
+      admissions.push(result);
+      continue;
+    }
     const mentionId = result.mention.mention_id;
     if (seenIdsInBatch.has(mentionId) || (store.mentionsById.has(mentionId) && !withdrawnIds.has(mentionId))) {
       throw new CoreError("CONFLICT", `duplicate mention_id ${mentionId}`);
     }
     seenIdsInBatch.add(mentionId);
-    stagedAdmitted.push(result.mention);
+    const boundMention: AdmittedMention = { ...result.mention, exposure_ref: exposureRef };
+    stagedAdmitted.push(boundMention);
+    admissions.push({ status: "admitted", mention: boundMention });
   }
 
   if (versionChanged) withdrawSourceExposure(store, exposure.root_id);
   else for (const slice of withdrawnSlices) purgeSliceDependencies(store, slice);
 
+  store.nextExposureOrdinal += 1;
   for (const mention of stagedAdmitted) store.mentionsById.set(mention.mention_id, mention);
   const nextSlice: ExposedSlice = {
+    exposure_ref: exposureRef,
     start_byte: exposure.start_byte,
     end_byte: exposure.end_byte,
     catalog,
@@ -116,34 +137,44 @@ export function admitSourceExposureMentions(
     content_digest: exposure.content_digest,
     slices: [...survivingSlices, nextSlice]
   });
-  return { catalog, admissions };
+  return { exposure_ref: exposureRef, catalog, admissions };
 }
 
 /** Adds a span-supported equality edge E (requiring active endpoints, valid spans, and compatibility keys). */
 export function addMentionEqualityEdge(
   store: MentionObservationStore,
   edgeInput: MentionEqualityEdge
-): MentionEqualityEdge {
+): StoredMentionEqualityEdge {
   const edge = MentionEqualityEdgeSchema.parse(edgeInput);
-  assertEndpointsAndSpans(store, edge.left_mention_id, edge.right_mention_id, edge.supporting_span_ids);
-  const left = store.mentionsById.get(edge.left_mention_id)!;
-  const right = store.mentionsById.get(edge.right_mention_id)!;
+  const { left, right, supportingSpans } = resolveEdgeEndpointsAndSpans(
+    store,
+    edge.left_mention_id,
+    edge.right_mention_id,
+    edge.supporting_span_ids
+  );
   if (left.root_id !== right.root_id && edge.compatibility_keys.length === 0) {
     throw new CoreError("VALIDATION", `cross-record equality edge ${edge.edge_id} requires compatibility_keys`);
   }
-  store.equalityEdges.set(edge.edge_id, edge);
-  return edge;
+  const stored: StoredMentionEqualityEdge = { ...edge, supporting_spans: supportingSpans };
+  store.equalityEdges.set(edge.edge_id, stored);
+  return stored;
 }
 
 /** Adds a span-supported difference edge Delta between two admitted mentions. */
 export function addMentionDifferenceEdge(
   store: MentionObservationStore,
   edgeInput: MentionDifferenceEdge
-): MentionDifferenceEdge {
+): StoredMentionDifferenceEdge {
   const edge = MentionDifferenceEdgeSchema.parse(edgeInput);
-  assertEndpointsAndSpans(store, edge.left_mention_id, edge.right_mention_id, edge.supporting_span_ids);
-  store.differenceEdges.set(edge.edge_id, edge);
-  return edge;
+  const { supportingSpans } = resolveEdgeEndpointsAndSpans(
+    store,
+    edge.left_mention_id,
+    edge.right_mention_id,
+    edge.supporting_span_ids
+  );
+  const stored: StoredMentionDifferenceEdge = { ...edge, supporting_spans: supportingSpans };
+  store.differenceEdges.set(edge.edge_id, stored);
+  return stored;
 }
 
 /** DRed withdrawal: deletes a source exposure, its mentions, and dependent E/Delta support while retaining other roots. */
@@ -179,37 +210,34 @@ function purgeSliceDependencies(
   allRemovedSlices?: readonly ExposedSlice[]
 ): Readonly<{ removedMentions: readonly string[]; removedEq: readonly string[]; removedDiff: readonly string[] }> {
   const rootId = targetSlice.catalog.exposure.root_id;
-  const remainingSpansOnRoot = new Set<string>();
+  const remainingPhysicalSpans = new Set<string>();
   if (allRemovedSlices === undefined) {
     for (const slice of store.exposures.get(rootId)?.slices ?? []) {
       if (slice === targetSlice) continue;
-      for (const span of slice.catalog.spans) remainingSpansOnRoot.add(span.span_id);
+      for (const span of slice.catalog.spans) remainingPhysicalSpans.add(spanPhysicalKey(span));
     }
   }
-  const removedSpans = new Set(
-    targetSlice.catalog.spans.map((span) => span.span_id).filter((id) => !remainingSpansOnRoot.has(id))
+  const removedPhysicalSpans = new Set(
+    targetSlice.catalog.spans.map(spanPhysicalKey).filter((key) => !remainingPhysicalSpans.has(key))
   );
   const removedMentions = new Set(targetSlice.mentions.map((mention) => mention.mention_id));
   for (const mentionId of removedMentions) store.mentionsById.delete(mentionId);
 
+  const isEdgeInvalidated = (edge: StoredMentionEqualityEdge | StoredMentionDifferenceEdge): boolean =>
+    removedMentions.has(edge.left_mention_id) ||
+    removedMentions.has(edge.right_mention_id) ||
+    edge.supporting_spans.some((span) => removedPhysicalSpans.has(spanPhysicalKey(span)));
+
   const removedEq: string[] = [];
   for (const [edgeId, edge] of store.equalityEdges) {
-    if (
-      removedMentions.has(edge.left_mention_id) ||
-      removedMentions.has(edge.right_mention_id) ||
-      edge.supporting_span_ids.some((spanId) => removedSpans.has(spanId))
-    ) {
+    if (isEdgeInvalidated(edge)) {
       store.equalityEdges.delete(edgeId);
       removedEq.push(edgeId);
     }
   }
   const removedDiff: string[] = [];
   for (const [edgeId, edge] of store.differenceEdges) {
-    if (
-      removedMentions.has(edge.left_mention_id) ||
-      removedMentions.has(edge.right_mention_id) ||
-      edge.supporting_span_ids.some((spanId) => removedSpans.has(spanId))
-    ) {
+    if (isEdgeInvalidated(edge)) {
       store.differenceEdges.delete(edgeId);
       removedDiff.push(edgeId);
     }
@@ -224,12 +252,12 @@ export function replaceSourceExposure(
   candidates: readonly MentionCandidateInput[],
   options?: SpanCatalogOptions,
   meter?: SourceSemanticResourceLedger
-): Readonly<{ catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
+): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
   withdrawSourceExposure(store, exposure.root_id);
   return admitSourceExposureMentions(store, exposure, candidates, options, meter);
 }
 
-/** Collects all active catalog spans keyed by span_id across the observation store. */
+/** Collects active catalog spans keyed by span_id (prefer `AdmittedMention.holder_span`/`time_span` when available). */
 export function collectActiveSpansById(store: MentionObservationStore): Map<string, IssuedSpanEntry> {
   const spans = new Map<string, IssuedSpanEntry>();
   for (const bundle of store.exposures.values()) {
@@ -268,13 +296,10 @@ export function evaluateMentionRelationGraph(
   meter?.charge(mentions.length + 1, mentions.length * 128 + 64, "mention relation graph evaluation");
   if (mentions.length === 0) return emptyCertification([]);
 
-  const edgeSupported = (edge: { left_mention_id: string; right_mention_id: string; supporting_span_ids: readonly string[] }) => {
+  const edgeSupported = (edge: StoredMentionEqualityEdge | StoredMentionDifferenceEdge) => {
     if (!activeIds.has(edge.left_mention_id) || !activeIds.has(edge.right_mention_id)) return false;
     if (mergedIntervals === undefined) return true;
-    return edge.supporting_span_ids.every((spanId) => {
-      const span = activeSpansById!.get(spanId);
-      return span !== undefined && isSpanPhysicallyCovered(span, mergedIntervals);
-    });
+    return edge.supporting_spans.every((span) => isSpanPhysicallyCovered(span, mergedIntervals));
   };
   const componentGroups = partitionByEquality(mentions, [...store.equalityEdges.values()].filter(edgeSupported));
   const componentIndexByMention = new Map<string, number>();
@@ -295,7 +320,7 @@ export function evaluateMentionRelationGraph(
   }
 
   const components = componentGroups.map((group, idx) =>
-    buildComponent(group, idx, internalConflict.has(idx), policy, conflictDetails)
+    buildContractedComponent(group, idx, internalConflict.has(idx), policy, conflictDetails)
   );
   if (conflictDetails.length > 0) {
     return { status: "conflict", min_distinct: 0, max_distinct: 0, bound_status: "exact_chromatic",
@@ -321,171 +346,110 @@ function emptyCertification(components: readonly ContractedMentionComponent[]): 
   };
 }
 
-function assertEndpointsAndSpans(
+function spanPhysicalKey(span: Pick<IssuedSpanEntry, "root_id" | "source_version" | "content_digest" | "abs_start" | "abs_end">): string {
+  return canonicalJson([span.root_id, span.source_version, span.content_digest, span.abs_start, span.abs_end]);
+}
+
+function spanRangeKey(span: Pick<IssuedSpanEntry, "root_id" | "abs_start" | "abs_end">): string {
+  return canonicalJson([span.root_id, span.abs_start, span.abs_end]);
+}
+
+function dedupeSpansByPhysicalIdentity(spans: readonly IssuedSpanEntry[]): readonly IssuedSpanEntry[] {
+  const seen = new Set<string>();
+  const unique: IssuedSpanEntry[] = [];
+  for (const span of spans) {
+    const key = spanPhysicalKey(span);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(span);
+  }
+  return unique;
+}
+
+function collectAllSlices(store: MentionObservationStore): readonly ExposedSlice[] {
+  const slices: ExposedSlice[] = [];
+  for (const bundle of store.exposures.values()) slices.push(...bundle.slices);
+  return slices;
+}
+
+function findSliceForMention(slices: readonly ExposedSlice[], mention: AdmittedMention): ExposedSlice | undefined {
+  if (mention.exposure_ref !== undefined) {
+    const byRef = slices.find((s) => s.exposure_ref === mention.exposure_ref);
+    if (byRef !== undefined) return byRef;
+  }
+  return slices.find(
+    (s) =>
+      s.catalog.exposure.root_id === mention.root_id &&
+      s.start_byte <= mention.mention_span.abs_start &&
+      mention.mention_span.abs_end <= s.end_byte
+  );
+}
+
+function resolveUniqueBareSpan(
+  ref: string,
+  candidateSlices: readonly ExposedSlice[],
+  scopeLabel: string
+): IssuedSpanEntry | undefined {
+  const matches: IssuedSpanEntry[] = [];
+  for (const slice of candidateSlices) {
+    for (const span of slice.catalog.spans) {
+      if (span.span_id === ref) matches.push(span);
+    }
+  }
+  if (matches.length === 0) return undefined;
+  const distinctRanges = new Set(matches.map(spanRangeKey));
+  if (distinctRanges.size > 1) {
+    throw new CoreError(
+      "VALIDATION",
+      `ambiguous bare supporting span_id ${ref} across ${scopeLabel}; qualify with E<n>:${ref}`
+    );
+  }
+  return matches[0]!;
+}
+
+function resolveEdgeEndpointsAndSpans(
   store: MentionObservationStore,
   leftId: string,
   rightId: string,
-  supportingSpanIds: readonly string[]
-): void {
-  if (!store.mentionsById.has(leftId) || !store.mentionsById.has(rightId)) {
+  supportingSpanIds: readonly string[] | undefined
+): Readonly<{ left: AdmittedMention; right: AdmittedMention; supportingSpans: readonly IssuedSpanEntry[] }> {
+  const left = store.mentionsById.get(leftId);
+  const right = store.mentionsById.get(rightId);
+  if (left === undefined || right === undefined) {
     throw new CoreError("NOT_FOUND", `edge endpoints (${leftId}, ${rightId}) must both be admitted mentions`);
   }
-  const activeSpanIds = new Set<string>();
-  for (const bundle of store.exposures.values()) {
-    for (const slice of bundle.slices) {
-      for (const span of slice.catalog.spans) activeSpanIds.add(span.span_id);
+  if (supportingSpanIds === undefined) {
+    return { left, right, supportingSpans: dedupeSpansByPhysicalIdentity([left.mention_span, right.mention_span]) };
+  }
+  const allSlices = collectAllSlices(store);
+  const sliceByRef = new Map(allSlices.map((s) => [s.exposure_ref, s]));
+  const endpointSlices: ExposedSlice[] = [];
+  for (const mention of [left, right]) {
+    const slice = findSliceForMention(allSlices, mention);
+    if (slice !== undefined && !endpointSlices.includes(slice)) endpointSlices.push(slice);
+  }
+  const resolved: IssuedSpanEntry[] = [];
+  for (const ref of supportingSpanIds) {
+    const qualified = QUALIFIED_SPAN_REF_RE.exec(ref);
+    if (qualified !== null) {
+      const slice = sliceByRef.get(qualified[1]!);
+      const span = slice?.catalog.spans.find((s) => s.span_id === qualified[2]!);
+      if (span === undefined) {
+        throw new CoreError("NOT_FOUND", `supporting span_id ${ref} is not in an active exposure catalog`);
+      }
+      resolved.push(span);
+      continue;
     }
-  }
-  for (const spanId of supportingSpanIds) {
-    if (!activeSpanIds.has(spanId)) {
-      throw new CoreError("NOT_FOUND", `supporting span_id ${spanId} is not in an active exposure catalog`);
+    const fromEndpoints = resolveUniqueBareSpan(ref, endpointSlices, "endpoint exposure slices");
+    if (fromEndpoints !== undefined) {
+      resolved.push(fromEndpoints);
+      continue;
     }
-  }
-}
-
-function partitionByEquality(
-  mentions: readonly AdmittedMention[],
-  edges: readonly MentionEqualityEdge[]
-): AdmittedMention[][] {
-  const parent = new Map<string, string>(mentions.map((m) => [m.mention_id, m.mention_id]));
-  const find = (id: string): string => {
-    let cur = id;
-    while (parent.get(cur) !== cur) cur = parent.get(cur)!;
-    let node = id;
-    while (node !== cur) {
-      const next = parent.get(node)!;
-      parent.set(node, cur);
-      node = next;
+    const fromStore = resolveUniqueBareSpan(ref, allSlices, "multiple active exposure slices");
+    if (fromStore === undefined) {
+      throw new CoreError("NOT_FOUND", `supporting span_id ${ref} is not in an active exposure catalog`);
     }
-    return cur;
-  };
-  for (const edge of edges) {
-    const a = find(edge.left_mention_id);
-    const b = find(edge.right_mention_id);
-    if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
+    resolved.push(fromStore);
   }
-  const groups = new Map<string, AdmittedMention[]>();
-  for (const mention of mentions) {
-    const root = find(mention.mention_id);
-    const bucket = groups.get(root) ?? [];
-    bucket.push(mention);
-    groups.set(root, bucket);
-  }
-  return [...groups.values()];
-}
-
-function buildComponent(
-  group: readonly AdmittedMention[],
-  index: number,
-  hasInternalDiffConflict: boolean,
-  policy: MentionEvaluationPolicy,
-  conflictDetails: string[]
-): ContractedMentionComponent {
-  const mentionIds = group.map((m) => m.mention_id);
-  const rootMap = new Map<string, { root_id: string; source_version: string; content_digest: string; label?: string }>();
-  for (const mention of group) {
-    rootMap.set(`${mention.root_id}:${mention.source_version}:${mention.content_digest}`, {
-      root_id: mention.root_id,
-      source_version: mention.source_version,
-      content_digest: mention.content_digest,
-      ...(mention.label === undefined ? {} : { label: mention.label })
-    });
-  }
-
-  let sawMatchTrue = false;
-  let sawMatchFalse = false;
-  let sawUnattributed = false;
-  for (const mention of group) {
-    if (mention.holder_role.status === "unattributed") sawUnattributed = true;
-    else if (mention.holder_role.target_matches_question_subject) sawMatchTrue = true;
-    else sawMatchFalse = true;
-  }
-  const holderConflict = sawMatchTrue && sawMatchFalse;
-  if (holderConflict) {
-    conflictDetails.push(`holder attribution conflict in component ${mentionIds.join(",")}`);
-  }
-  const holderMatchesSubject = !sawMatchFalse && (policy.require_attributed_subject ? sawMatchTrue && !sawUnattributed : true);
-
-  const temporal = deriveComponentTemporal(group, conflictDetails);
-  const realizationStates = [...new Set(group.map((m) => m.realization_state))] as MentionRealizationState[];
-  const allowedSet = new Set(policy.allowed_realization_states);
-  const hasDisallowedPlan = !allowedSet.has("planned_or_hypothetical") && realizationStates.includes("planned_or_hypothetical");
-  const realizationAllowed = !hasDisallowedPlan && realizationStates.some((state) => allowedSet.has(state));
-
-  const hasQualifierConflict = holderConflict || temporal.status === "conflict";
-  const temporalAllowed = policy.temporal_requirement === "any" || temporal.status === "within_window";
-  const qualifiesForTask =
-    !hasInternalDiffConflict &&
-    !hasQualifierConflict &&
-    holderMatchesSubject &&
-    realizationAllowed &&
-    temporalAllowed;
-
-  return {
-    component_id: `comp:${index}:${mentionIds[0]!}`,
-    mention_ids: mentionIds,
-    source_roots: [...rootMap.values()],
-    holder_matches_subject: holderMatchesSubject,
-    realization_states: realizationStates,
-    temporal,
-    qualifies_for_task: qualifiesForTask,
-    has_internal_difference_conflict: hasInternalDiffConflict,
-    has_qualifier_conflict: hasQualifierConflict
-  };
-}
-
-function deriveComponentTemporal(
-  group: readonly AdmittedMention[],
-  conflictDetails: string[]
-): ComponentTemporalProvenance {
-  const within: ComponentTemporalPremise[] = [];
-  const outside: ComponentTemporalPremise[] = [];
-  const undated: ComponentTemporalPremise[] = [];
-  for (const mention of group) {
-    if (mention.temporal_qualification.status === "undated") {
-      undated.push({
-        root_id: mention.root_id,
-        source_version: mention.source_version,
-        content_digest: mention.content_digest,
-        mention_id: mention.mention_id,
-        span_id: mention.mention_span.span_id
-      });
-    } else if (mention.temporal_qualification.compatibility === "within_window") {
-      within.push({
-        root_id: mention.root_id,
-        source_version: mention.source_version,
-        content_digest: mention.content_digest,
-        mention_id: mention.mention_id,
-        span_id: mention.temporal_qualification.time_span_id
-      });
-    } else {
-      outside.push({
-        root_id: mention.root_id,
-        source_version: mention.source_version,
-        content_digest: mention.content_digest,
-        mention_id: mention.mention_id,
-        span_id: mention.temporal_qualification.time_span_id
-      });
-    }
-  }
-  if (within.length > 0 && outside.length > 0) {
-    conflictDetails.push(`temporal qualification conflict across mentions ${group.map((m) => m.mention_id).join(",")}`);
-    const allPremises = [...within, ...outside, ...undated];
-    return {
-      status: "conflict",
-      derived_from_cross_record: new Set(allPremises.map((p) => p.root_id)).size > 1,
-      premises: allPremises
-    };
-  }
-  if (within.length > 0) {
-    const withinRoots = new Set(within.map((p) => p.root_id));
-    const derivedFromCrossRecord = undated.some((u) => !withinRoots.has(u.root_id));
-    return { status: "within_window", derived_from_cross_record: derivedFromCrossRecord, premises: [...undated, ...within] };
-  }
-  if (outside.length > 0) {
-    const outsideRoots = new Set(outside.map((p) => p.root_id));
-    const derivedFromCrossRecord = undated.some((u) => !outsideRoots.has(u.root_id));
-    return { status: "outside_window", derived_from_cross_record: derivedFromCrossRecord, premises: [...undated, ...outside] };
-  }
-  return { status: "undated", derived_from_cross_record: false, premises: undated };
+  return { left, right, supportingSpans: dedupeSpansByPhysicalIdentity(resolved) };
 }

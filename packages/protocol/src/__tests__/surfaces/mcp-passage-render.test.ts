@@ -332,11 +332,19 @@ describe("Wave 2A passage recall-page wire compression", () => {
         makeDirEntry({ label: "R03", line: "Second uniform turn different", attribution: { status: "quoted", recorded_role: "user", opening_quote: "Second uniform opening quote" } })
       ]
     }));
+    expect(uniformWithRole).toContain("[PASSAGE PAGE v1 | delivery_id=delivery_render_test | matched_sources=2 | page_items=0 | directory=2]");
+    expect(uniformWithRole).toContain('[CONTINUATION | next_page=true | continuation=delivery_render_test | cursor=cur-1 | expires_at=2026-06-02T00:00:00.000Z]');
+    expect(uniformWithRole).not.toContain("continuation_json=");
+    expect(uniformWithRole).not.toContain("sha256:");
     expect(uniformWithRole).toContain('[DIRECTORY | count=2 | all_derived:first-message | all_openings=quoted(user) | note="derived navigation summaries; open with soul.open_pointer"]');
     expect(uniformWithRole).not.toContain("[DIR R02 | date=2026-05-01 | derived:");
     expect(uniformWithRole).not.toContain("attribution=quoted");
     // Continuation stays before directory
     expect(uniformWithRole.indexOf("[CONTINUATION |")).toBeLessThan(uniformWithRole.indexOf("[DIRECTORY |"));
+
+    const legacyContinuation = renderPassageRecallText(makeRecallPage({ items: [], total_count: 2, continuation }), { format: "legacy_v1" });
+    expect(legacyContinuation).toContain("total_count=2 | items=0");
+    expect(legacyContinuation).toContain(`continuation_json=${quotePassageText(JSON.stringify(continuation))}`);
 
     // 2. Uniform quoted without recorded_role -> all_openings=quoted
     const uniformNoRole = renderPassageRecallText(makeRecallPage({

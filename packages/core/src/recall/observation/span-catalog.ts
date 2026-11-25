@@ -13,7 +13,8 @@ import {
 } from "@do-soul/alaya-protocol";
 import { assertSpanInContent, isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { CoreError } from "../../shared/errors.js";
-import { fieldContractSha256 } from "../../shared/field-hash.js";
+
+const ROLE_HEADER_ONLY_RE = /^(?:user|assistant|system):?$/iu;
 
 const ENGLISH_NUMBER_WORDS = new Set([
   "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -67,7 +68,7 @@ export function issueHostSpanCatalog(
     const absStart = exposure.start_byte + relStart;
     const absEnd = exposure.start_byte + relEnd;
     byRange.set(key, {
-      span_id: buildCatalogSpanId(exposure, absStart, absEnd),
+      span_id: "S0",
       root_id: exposure.root_id,
       source_version: exposure.source_version,
       content_digest: exposure.content_digest,
@@ -93,9 +94,9 @@ export function issueHostSpanCatalog(
     addByteRange(checked.start_offset, checked.end_offset, custom.kind ?? "clause");
   }
 
-  const spans = [...byRange.values()].sort(
-    (left, right) => left.rel_start - right.rel_start || left.rel_end - right.rel_end
-  );
+  const spans = [...byRange.values()]
+    .sort((left, right) => left.rel_start - right.rel_start || left.rel_end - right.rel_end)
+    .map((span, index) => ({ ...span, span_id: `S${index + 1}` }));
   meter?.retain(spans, "host span catalog entries");
   return HostSpanCatalogSchema.parse({ exposure, spans });
 }
@@ -187,6 +188,13 @@ export function admitGroundedMention(
   if (candidate.kind === "count_summary") {
     return reject(candidate.mention_id, "count_summary_rejected", "count_summary mentions cannot enter instance counting");
   }
+  if (ROLE_HEADER_ONLY_RE.test(mentionSpan.text.trim())) {
+    return reject(
+      candidate.mention_id,
+      "role_header_only_rejected",
+      `role header ${JSON.stringify(mentionSpan.text)} cannot be admitted as a mention span`
+    );
+  }
   if (isBareCountNumeral(mentionSpan.text)) {
     return reject(
       candidate.mention_id,
@@ -204,9 +212,10 @@ export function admitGroundedMention(
     qualifierSpans.push(qSpan);
   }
 
+  let holderSpan: IssuedSpanEntry | undefined;
   let holderText: string | undefined;
   if (candidate.holder_role.status === "attributed") {
-    const holderSpan = spanMap.get(candidate.holder_role.holder_span_id);
+    holderSpan = spanMap.get(candidate.holder_role.holder_span_id);
     if (holderSpan === undefined) {
       return reject(
         candidate.mention_id,
@@ -217,9 +226,10 @@ export function admitGroundedMention(
     holderText = holderSpan.text;
   }
 
+  let timeSpan: IssuedSpanEntry | undefined;
   let timeText: string | undefined;
   if (candidate.temporal_qualification.status === "qualified") {
-    const timeSpan = spanMap.get(candidate.temporal_qualification.time_span_id);
+    timeSpan = spanMap.get(candidate.temporal_qualification.time_span_id);
     if (timeSpan === undefined) {
       return reject(
         candidate.mention_id,
@@ -238,6 +248,8 @@ export function admitGroundedMention(
     content_digest: exposure.content_digest,
     mention_span: mentionSpan,
     qualifier_spans: qualifierSpans,
+    ...(holderSpan === undefined ? {} : { holder_span: holderSpan }),
+    ...(timeSpan === undefined ? {} : { time_span: timeSpan }),
     verbatim_text: mentionSpan.text,
     ...(candidate.canonical_key === undefined ? {} : { canonical_key: candidate.canonical_key }),
     compatibility_keys: candidate.compatibility_keys ?? [],
@@ -348,13 +360,6 @@ function trimCodeUnitRange(text: string, start: number, end: number): { start: n
   while (left < right && /\s/u.test(text.charAt(left))) left += 1;
   while (right > left && /\s/u.test(text.charAt(right - 1))) right -= 1;
   return right > left ? { start: left, end: right } : null;
-}
-
-function buildCatalogSpanId(exposure: SourceExposureDescriptor, absStart: number, absEnd: number): string {
-  const direct = `span:${exposure.root_id}:${exposure.source_version}:${absStart}:${absEnd}`;
-  if (direct.length <= 200) return direct;
-  const hash = fieldContractSha256(`${exposure.root_id}\0${exposure.source_version}\0${exposure.content_digest}`).slice(7, 39);
-  return `span:h:${hash}:${absStart}:${absEnd}`;
 }
 
 function reject(

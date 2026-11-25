@@ -273,8 +273,23 @@ export {
   evaluateMentionRelationGraph,
   replaceSourceExposure,
   withdrawSourceExposure,
-  type MentionObservationStore
+  type MentionObservationStore,
+  type StoredMentionDifferenceEdge,
+  type StoredMentionEqualityEdge
 } from "./recall/observation/mention-relation-graph.js";
+export {
+  admitModelMentionProposals,
+  admitModelRelationProposals,
+  formatMentionsForRelationModel,
+  formatSpanCatalogForModel,
+  type ModelDifferenceEdgeProposal,
+  type ModelEqualityEdgeProposal,
+  type ModelMentionProposal,
+  type ModelRelationAdmissionResult,
+  type ModelRelationMentionView,
+  type ModelRelationProposals,
+  type ModelRelationRejection
+} from "./recall/observation/model-observation-codec.js";
 export {
   assessTaskLocalGaps,
   type DeriveTaskGapsInput,
