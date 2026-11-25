@@ -63,6 +63,7 @@ const HAN_CHAR_RE = /\p{Script=Han}/u;
 const GROUNDING_STOPWORDS = new Set([
   "a", "an", "the", "and", "or", "but", "at", "in", "on", "of", "for", "to", "from", "with", "by", "as",
   "is", "are", "was", "were", "be", "been", "have", "has", "had", "having", "do", "did",
+  "didnt", "dont", "cant", "wont", "ive", "im", "ill", "weve",
   "i", "me", "my", "mine", "we", "us", "our", "ours", "you", "your", "he", "him", "his", "she", "her",
   "it", "its", "they", "them", "their", "user", "assistant", "system",
   "way", "also", "like", "where", "when", "what", "who", "which", "that", "this", "these", "those",
@@ -272,7 +273,25 @@ function detectMemberQualifierConflict(
   if (sawHolderTrue && sawHolderFalse) return "holder_attribution_conflict";
   if (sawRealized && sawPlanned) return "realization_state_conflict";
   if (sawWithin && sawOutside) return "temporal_window_conflict";
+  const leftPossessives = collectPossessiveAnchors(store, leftSet);
+  const rightPossessives = collectPossessiveAnchors(store, rightSet);
+  if (leftPossessives.size > 0 && rightPossessives.size > 0
+    && ![...leftPossessives].some((anchor) => rightPossessives.has(anchor))) {
+    return "possessive_anchor_conflict";
+  }
   return null;
+}
+
+function collectPossessiveAnchors(store: MentionObservationStore, componentIds: ReadonlySet<string>): Set<string> {
+  const anchors = new Set<string>();
+  for (const id of componentIds) {
+    const { verbatim_text } = store.mentionsById.get(id)!;
+    for (const match of verbatim_text.matchAll(/\b([A-Z][a-z]{1,24})(?:'s|’s)\b/gu)) {
+      const anchor = match[1]!.toLowerCase();
+      if (!GROUNDING_STOPWORDS.has(anchor) && !GROUNDING_TEMPORAL_LEXEMES.has(anchor)) anchors.add(anchor);
+    }
+  }
+  return anchors;
 }
 
 function detectPairwiseGraphConflict(
@@ -385,7 +404,7 @@ function tokenizeGroundingText(text: string): Set<string> {
 }
 
 function normalizeGroundingToken(raw: string): string | null {
-  const lower = raw.trim().replace(/(?:'s|’s)$/iu, "").toLowerCase();
+  const lower = raw.trim().replace(/(?:'s|’s|'ve|’ve|'m|’m|'ll|’ll|'d|’d|'re|’re|n't|n’t)$/iu, "").toLowerCase();
   if (lower.length === 0 || /^\d+$/u.test(lower)) return null;
   const isHan = HAN_CHAR_RE.test(lower);
   if (!isHan && lower.length < 2) return null;

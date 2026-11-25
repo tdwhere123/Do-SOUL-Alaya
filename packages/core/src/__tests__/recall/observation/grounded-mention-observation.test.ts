@@ -2067,7 +2067,76 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     expect(optimal.certified_max_distinct).toBe(3);
   });
 
-  it("rejects ungrounded_correspondence_keys in Stage-4 60159905 setup when equating Sarah@R20 with Alex@R02 or Mike@R22 via ['dinner party'] while admitting Mike@R02==Mike@R22", () => {
+  it.each([
+    {
+      name: "the same introduction with disjoint possessive anchors",
+      left: "By the way, I've also had experience with a potluck at Alex's place yesterday",
+      right: "By the way, I've also had experience with a BBQ at Mike's place two weeks ago",
+      rejection: "possessive_anchor_conflict"
+    },
+    {
+      name: "a shared contraction without possessive anchors",
+      left: "By the way, I've also had experience with a potluck yesterday",
+      right: "By the way, I've also had experience with a BBQ two weeks ago",
+      rejection: "ungrounded_correspondence_keys"
+    },
+    {
+      name: "shared curly and apostrophe-less contractions",
+      left: "We’ve also had experience with a potluck, and ive hosted",
+      right: "We’ve also had experience with a BBQ, and ive attended",
+      rejection: "ungrounded_correspondence_keys"
+    },
+    {
+      name: "a shared game stem with disjoint possessive anchors",
+      left: "At Mike's place we watched a football game",
+      right: "At Sarah’s place we tried board games",
+      rejection: "possessive_anchor_conflict"
+    },
+    {
+      name: "a shared possessive anchor",
+      left: "At Mike's place we had a BBQ",
+      right: "At Mike’s place two weeks ago we had a BBQ",
+      rejection: null
+    },
+    {
+      name: "a possessive anchor on only one side",
+      left: "Luna",
+      right: "Melanie's cat Luna",
+      rejection: null
+    },
+    {
+      name: "a lowercase possessive on one side",
+      left: "At Mike's place we had a BBQ",
+      right: "At a friend's place we had a BBQ",
+      rejection: null
+    }
+  ])("checks equality grounding for $name", ({ left, right, rejection }) => {
+    const store = createMentionObservationStore();
+    for (const [index, text] of [left, right].entries()) {
+      const catalog = issueHostSpanCatalog(exposure({ root_id: `relation-grounding-${index}`, text }));
+      const admitted = admitModelMentionProposals(store, catalog, [{
+        mention_span: requireHostSpan(catalog, text).span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated"
+      }]);
+      expect(admitted.admissions[0]).toMatchObject({ status: "admitted" });
+    }
+    const pair = { left_mention_id: "M1", right_mention_id: "M2" };
+    const result = admitModelRelationProposals(store, {
+      equality_edges: [{ ...pair, compatibility_keys: ["occasion"] }]
+    });
+    if (rejection === null) {
+      expect(result.rejected).toEqual([]);
+      expect(result.admitted_equality_edges).toMatchObject([pair]);
+    } else {
+      expect(result.admitted_equality_edges).toEqual([]);
+      expect(result.rejected).toEqual([{ ...pair, kind: "equality", reason: rejection }]);
+    }
+  });
+
+  it("rejects disjoint dinner-event possessive anchors while admitting Mike's repeated BBQ and certifying three events", () => {
     const store = createMentionObservationStore();
     const r01 = exposure({ root_id: "60159905:s41:m0", label: "R01", text: DINNER_R01_TEXT, recorded_at: "2023-05-29T18:47:00.000Z" });
     const r02 = exposure({ root_id: "60159905:s4:m4", label: "R02", text: DINNER_R02_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
@@ -2143,8 +2212,8 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     });
     expect(rel.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M2", "M4"]]);
     expect(rel.rejected).toEqual([
-      { kind: "equality", left_mention_id: "M3", right_mention_id: "M1", reason: "ungrounded_correspondence_keys" },
-      { kind: "equality", left_mention_id: "M3", right_mention_id: "M4", reason: "ungrounded_correspondence_keys" }
+      { kind: "equality", left_mention_id: "M3", right_mention_id: "M1", reason: "possessive_anchor_conflict" },
+      { kind: "equality", left_mention_id: "M3", right_mention_id: "M4", reason: "possessive_anchor_conflict" }
     ]);
 
     const policy = {
