@@ -279,17 +279,19 @@ export {
 } from "./recall/observation/mention-relation-graph.js";
 export {
   admitModelMentionProposals,
+  formatSpanCatalogForModel,
+  type ModelMentionProposal
+} from "./recall/observation/model-observation-codec.js";
+export {
   admitModelRelationProposals,
   formatMentionsForRelationModel,
-  formatSpanCatalogForModel,
   type ModelDifferenceEdgeProposal,
   type ModelEqualityEdgeProposal,
-  type ModelMentionProposal,
   type ModelRelationAdmissionResult,
   type ModelRelationMentionView,
   type ModelRelationProposals,
   type ModelRelationRejection
-} from "./recall/observation/model-observation-codec.js";
+} from "./recall/observation/model-relation-admission.js";
 export {
   assessTaskLocalGaps,
   type DeriveTaskGapsInput,

@@ -28,10 +28,12 @@ import {
 } from "../../../recall/observation/interval-union-pack-selector.js";
 import {
   admitModelMentionProposals,
-  admitModelRelationProposals,
-  formatMentionsForRelationModel,
   formatSpanCatalogForModel
 } from "../../../recall/observation/model-observation-codec.js";
+import {
+  admitModelRelationProposals,
+  formatMentionsForRelationModel
+} from "../../../recall/observation/model-relation-admission.js";
 
 function sha256(text: string): string {
   return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
@@ -1749,5 +1751,450 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       status: "admitted",
       mention: { verbatim_text: r17PartyClause.text, temporal_qualification: { status: "undated" } }
     });
+  });
+
+  it("rejects realization_state_conflict when equating realized Mike BBQ with planned dinner party while preserving exact_count=3 and Algorithm D [R02, R20, R22]", () => {
+    const store = createMentionObservationStore();
+    const r01 = exposure({ root_id: "60159905:s41:m0", label: "R01", text: DINNER_R01_TEXT, recorded_at: "2023-05-29T18:47:00.000Z" });
+    const r02 = exposure({ root_id: "60159905:s4:m4", label: "R02", text: DINNER_R02_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
+    const r03 = exposure({ root_id: "60159905:s0:m0", label: "R03", text: DINNER_R03_TEXT, recorded_at: "2023-05-20T02:28:00.000Z" });
+    const r05 = exposure({
+      root_id: "60159905:s12:m0",
+      label: "R05",
+      text: "User: For my upcoming dinner party next week, I'm planning on setting up a grill station.",
+      recorded_at: "2023-05-23T12:00:00.000Z"
+    });
+    const r20 = exposure({ root_id: "60159905:s8:m0", label: "R20", text: DINNER_R20_TEXT, recorded_at: "2023-05-22T10:28:00.000Z" });
+    const r22 = exposure({ root_id: "60159905:s4:m2", label: "R22", text: DINNER_R22_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
+
+    const cat02 = issueHostSpanCatalog(r02);
+    const cat05 = issueHostSpanCatalog(r05, {
+      requested_subspans: [{
+        rel_start: Buffer.byteLength("User: For my upcoming dinner party next week, I'm planning on ", "utf8"),
+        rel_end: Buffer.byteLength("User: For my upcoming dinner party next week, I'm planning on setting up a grill station", "utf8")
+      }]
+    });
+    const cat20 = issueHostSpanCatalog(r20);
+    const cat22 = issueHostSpanCatalog(r22);
+
+    const alexClause = requireHostSpan(
+      cat02,
+      "like the ones we had at Alex's place yesterday, where we had a potluck and tried out different cuisines from around the world"
+    );
+    const mikeClause02 = requireHostSpan(cat02, "where we had a BBQ and watched a football game together");
+    const sarahSpan = requireHostSpan(cat20, "I attended a lovely Italian feast at Sarah's place last week");
+    const mikeSpan22 = requireHostSpan(cat22, "like the one we had at Mike's place two weeks ago");
+    const planGrillSpan = requireHostSpan(cat05, "setting up a grill station");
+
+    admitModelMentionProposals(store, cat02, [
+      {
+        mention_span: alexClause.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: requireHostSpan(cat02, "yesterday").span_id,
+        compatibility_keys: ["alex", "potluck"]
+      },
+      {
+        mention_span: mikeClause02.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["mike", "bbq"]
+      }
+    ]);
+    admitModelMentionProposals(store, cat20, [
+      {
+        mention_span: sarahSpan.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: requireHostSpan(cat20, "last week").span_id,
+        compatibility_keys: ["sarah", "italian", "feast"]
+      }
+    ]);
+    admitModelMentionProposals(store, cat22, [
+      {
+        mention_span: mikeSpan22.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: requireHostSpan(cat22, "two weeks ago").span_id,
+        compatibility_keys: ["mike", "bbq"]
+      }
+    ]);
+    admitModelMentionProposals(store, cat05, [
+      {
+        mention_span: planGrillSpan.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "planned_or_hypothetical",
+        temporal_status: "within_window",
+        time_span: requireHostSpan(cat05, "next week").span_id,
+        compatibility_keys: ["bbq", "grill"]
+      }
+    ]);
+
+    const rel = admitModelRelationProposals(store, {
+      equality_edges: [
+        { left_mention_id: "M2", right_mention_id: "M4", compatibility_keys: ["mike", "bbq"] },
+        { left_mention_id: "M4", right_mention_id: "M5", compatibility_keys: ["bbq"] }
+      ],
+      difference_edges: [
+        { left_mention_id: "M1", right_mention_id: "M3" },
+        { left_mention_id: "M1", right_mention_id: "M2" },
+        { left_mention_id: "M3", right_mention_id: "M2" }
+      ]
+    });
+    expect(rel.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M2", "M4"]]);
+    expect(rel.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M4", right_mention_id: "M5", reason: "realization_state_conflict" }
+    ]);
+
+    const policy = {
+      temporal_requirement: "within_window" as const,
+      allowed_realization_states: ["realized_current" as const, "realized_historical" as const]
+    };
+    const evaluation = evaluateMentionRelationGraph(store, policy);
+    expect(evaluation.status).toBe("certified");
+    expect(evaluation.exact_count).toBe(3);
+    expect(evaluation.qualifying_component_count).toBe(3);
+
+    const packCandidates: PackCandidatePassage[] = [
+      {
+        candidate_id: "R01",
+        root_id: r01.root_id,
+        source_version: r01.source_version,
+        content_digest: r01.content_digest,
+        label: "R01",
+        intervals: [{ root_id: r01.root_id, source_version: r01.source_version, content_digest: r01.content_digest, start_byte: 0, end_byte: r01.end_byte }],
+        unlocked_component_ids: [],
+        obligation_ids: [],
+        access_position: 1
+      },
+      {
+        candidate_id: "R02",
+        root_id: r02.root_id,
+        source_version: r02.source_version,
+        content_digest: r02.content_digest,
+        label: "R02",
+        intervals: [{ root_id: r02.root_id, source_version: r02.source_version, content_digest: r02.content_digest, start_byte: 0, end_byte: r02.end_byte }],
+        unlocked_component_ids: ["alex"],
+        obligation_ids: ["alex_yesterday"],
+        access_position: 2
+      },
+      {
+        candidate_id: "R03",
+        root_id: r03.root_id,
+        source_version: r03.source_version,
+        content_digest: r03.content_digest,
+        label: "R03",
+        intervals: [{ root_id: r03.root_id, source_version: r03.source_version, content_digest: r03.content_digest, start_byte: 0, end_byte: r03.end_byte }],
+        unlocked_component_ids: [],
+        obligation_ids: [],
+        access_position: 3
+      },
+      {
+        candidate_id: "R05",
+        root_id: r05.root_id,
+        source_version: r05.source_version,
+        content_digest: r05.content_digest,
+        label: "R05",
+        intervals: [{ root_id: r05.root_id, source_version: r05.source_version, content_digest: r05.content_digest, start_byte: 0, end_byte: r05.end_byte }],
+        unlocked_component_ids: [],
+        obligation_ids: [],
+        access_position: 5
+      },
+      {
+        candidate_id: "R20",
+        root_id: r20.root_id,
+        source_version: r20.source_version,
+        content_digest: r20.content_digest,
+        label: "R20",
+        intervals: [{ root_id: r20.root_id, source_version: r20.source_version, content_digest: r20.content_digest, start_byte: 0, end_byte: r20.end_byte }],
+        unlocked_component_ids: ["sarah"],
+        obligation_ids: ["sarah_last_week"],
+        access_position: 20
+      },
+      {
+        candidate_id: "R22",
+        root_id: r22.root_id,
+        source_version: r22.source_version,
+        content_digest: r22.content_digest,
+        label: "R22",
+        intervals: [{ root_id: r22.root_id, source_version: r22.source_version, content_digest: r22.content_digest, start_byte: 0, end_byte: r22.end_byte }],
+        unlocked_component_ids: ["mike"],
+        obligation_ids: ["mike_two_weeks_ago"],
+        access_position: 22
+      }
+    ];
+    const optimal = selectJointIntervalUnionPack({
+      candidates: packCandidates,
+      max_slots: 3,
+      max_source_bytes: 1093,
+      incumbent_candidate_ids: ["R01", "R02", "R03"],
+      relation_context: {
+        store,
+        policy,
+        candidate_mention_ids: new Map([
+          ["R01", []],
+          ["R02", ["M1", "M2"]],
+          ["R03", []],
+          ["R05", ["M5"]],
+          ["R20", ["M3"]],
+          ["R22", ["M4"]]
+        ])
+      },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 2_000_000 })
+    });
+    expect([...optimal.selected_candidate_ids].sort()).toEqual(["R02", "R20", "R22"]);
+    expect(optimal.certified_min_distinct).toBe(3);
+    expect(optimal.certified_max_distinct).toBe(3);
+  });
+
+  it("rejects ungrounded_correspondence_keys in Stage-4 60159905 setup when equating Sarah@R20 with Alex@R02 or Mike@R22 via ['dinner party'] while admitting Mike@R02==Mike@R22", () => {
+    const store = createMentionObservationStore();
+    const r01 = exposure({ root_id: "60159905:s41:m0", label: "R01", text: DINNER_R01_TEXT, recorded_at: "2023-05-29T18:47:00.000Z" });
+    const r02 = exposure({ root_id: "60159905:s4:m4", label: "R02", text: DINNER_R02_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
+    const r03 = exposure({ root_id: "60159905:s0:m0", label: "R03", text: DINNER_R03_TEXT, recorded_at: "2023-05-20T02:28:00.000Z" });
+    const r20 = exposure({ root_id: "60159905:s8:m0", label: "R20", text: DINNER_R20_TEXT, recorded_at: "2023-05-22T10:28:00.000Z" });
+    const r22 = exposure({ root_id: "60159905:s4:m2", label: "R22", text: DINNER_R22_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
+
+    const cat02 = issueHostSpanCatalog(r02);
+    const cat20 = issueHostSpanCatalog(r20);
+    const cat22 = issueHostSpanCatalog(r22);
+
+    const alexClause = requireHostSpan(
+      cat02,
+      "like the ones we had at Alex's place yesterday, where we had a potluck and tried out different cuisines from around the world"
+    );
+    const mikeClause02 = requireHostSpan(cat02, "where we had a BBQ and watched a football game together");
+    const sarahSpan = requireHostSpan(cat20, "I attended a lovely Italian feast at Sarah's place last week");
+    const mikeSpan22 = requireHostSpan(cat22, "like the one we had at Mike's place two weeks ago");
+
+    admitModelMentionProposals(store, cat02, [
+      {
+        mention_span: alexClause.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: requireHostSpan(cat02, "yesterday").span_id,
+        compatibility_keys: ["dinner party", "alex", "potluck"]
+      },
+      {
+        mention_span: mikeClause02.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["mike", "bbq"]
+      }
+    ]);
+    admitModelMentionProposals(store, cat20, [
+      {
+        mention_span: sarahSpan.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: requireHostSpan(cat20, "last week").span_id,
+        compatibility_keys: ["dinner party", "sarah", "italian", "feast"]
+      }
+    ]);
+    admitModelMentionProposals(store, cat22, [
+      {
+        mention_span: mikeSpan22.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: requireHostSpan(cat22, "two weeks ago").span_id,
+        compatibility_keys: ["mike", "bbq"]
+      }
+    ]);
+
+    const rel = admitModelRelationProposals(store, {
+      equality_edges: [
+        { left_mention_id: "M3", right_mention_id: "M1", compatibility_keys: ["dinner party"] },
+        { left_mention_id: "M3", right_mention_id: "M4", compatibility_keys: ["dinner party"] },
+        { left_mention_id: "M2", right_mention_id: "M4", compatibility_keys: ["mike", "bbq"] }
+      ],
+      difference_edges: [
+        { left_mention_id: "M1", right_mention_id: "M3" },
+        { left_mention_id: "M1", right_mention_id: "M2" },
+        { left_mention_id: "M3", right_mention_id: "M2" }
+      ]
+    });
+    expect(rel.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M2", "M4"]]);
+    expect(rel.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M3", right_mention_id: "M1", reason: "ungrounded_correspondence_keys" },
+      { kind: "equality", left_mention_id: "M3", right_mention_id: "M4", reason: "ungrounded_correspondence_keys" }
+    ]);
+
+    const policy = {
+      temporal_requirement: "within_window" as const,
+      allowed_realization_states: ["realized_current" as const, "realized_historical" as const]
+    };
+    const evaluation = evaluateMentionRelationGraph(store, policy);
+    expect(evaluation.status).toBe("certified");
+    expect(evaluation.exact_count).toBe(3);
+    expect(evaluation.qualifying_component_count).toBe(3);
+
+    const optimal = selectJointIntervalUnionPack({
+      candidates: [
+        {
+          candidate_id: "R01",
+          root_id: r01.root_id,
+          source_version: r01.source_version,
+          content_digest: r01.content_digest,
+          label: "R01",
+          intervals: [{ root_id: r01.root_id, source_version: r01.source_version, content_digest: r01.content_digest, start_byte: 0, end_byte: r01.end_byte }],
+          unlocked_component_ids: [],
+          obligation_ids: [],
+          access_position: 1
+        },
+        {
+          candidate_id: "R02",
+          root_id: r02.root_id,
+          source_version: r02.source_version,
+          content_digest: r02.content_digest,
+          label: "R02",
+          intervals: [{ root_id: r02.root_id, source_version: r02.source_version, content_digest: r02.content_digest, start_byte: 0, end_byte: r02.end_byte }],
+          unlocked_component_ids: ["alex"],
+          obligation_ids: ["alex_yesterday"],
+          access_position: 2
+        },
+        {
+          candidate_id: "R03",
+          root_id: r03.root_id,
+          source_version: r03.source_version,
+          content_digest: r03.content_digest,
+          label: "R03",
+          intervals: [{ root_id: r03.root_id, source_version: r03.source_version, content_digest: r03.content_digest, start_byte: 0, end_byte: r03.end_byte }],
+          unlocked_component_ids: [],
+          obligation_ids: [],
+          access_position: 3
+        },
+        {
+          candidate_id: "R20",
+          root_id: r20.root_id,
+          source_version: r20.source_version,
+          content_digest: r20.content_digest,
+          label: "R20",
+          intervals: [{ root_id: r20.root_id, source_version: r20.source_version, content_digest: r20.content_digest, start_byte: 0, end_byte: r20.end_byte }],
+          unlocked_component_ids: ["sarah"],
+          obligation_ids: ["sarah_last_week"],
+          access_position: 20
+        },
+        {
+          candidate_id: "R22",
+          root_id: r22.root_id,
+          source_version: r22.source_version,
+          content_digest: r22.content_digest,
+          label: "R22",
+          intervals: [{ root_id: r22.root_id, source_version: r22.source_version, content_digest: r22.content_digest, start_byte: 0, end_byte: r22.end_byte }],
+          unlocked_component_ids: ["mike"],
+          obligation_ids: ["mike_two_weeks_ago"],
+          access_position: 22
+        }
+      ],
+      max_slots: 3,
+      max_source_bytes: 1093,
+      incumbent_candidate_ids: ["R01", "R02", "R03"],
+      relation_context: {
+        store,
+        policy,
+        candidate_mention_ids: new Map([
+          ["R01", []],
+          ["R02", ["M1", "M2"]],
+          ["R03", []],
+          ["R20", ["M3"]],
+          ["R22", ["M4"]]
+        ])
+      },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 2_000_000 })
+    });
+    expect([...optimal.selected_candidate_ids].sort()).toEqual(["R02", "R20", "R22"]);
+    expect(optimal.certified_min_distinct).toBe(3);
+    expect(optimal.certified_max_distinct).toBe(3);
+  });
+
+  it("rejects ungrounded_correspondence_keys when equating 5-gallon tank with 20-gallon community tank via ubiquitous ['tank'] while admitting 5-gallon tank == My old tank was a 5-gallon one", () => {
+    const store = createMentionObservationStore();
+    const r01 = exposure({ root_id: "46a3abf7:n1", label: "R01", text: TANK_R01_TEXT });
+    const r02 = exposure({ root_id: "46a3abf7:n2", label: "R02", text: TANK_R02_TEXT });
+    const r06 = exposure({ root_id: "46a3abf7:n6", label: "R06", text: TANK_R06_TEXT });
+
+    const cat01 = issueHostSpanCatalog(r01, {
+      requested_subspans: [{
+        rel_start: Buffer.byteLength("User: I've also been taking care of a small ", "utf8"),
+        rel_end: Buffer.byteLength("User: I've also been taking care of a small 1-gallon tank", "utf8")
+      }]
+    });
+    const oldStart = Buffer.byteLength("User: I've been learning about aquarium keeping for about 6 months now, and I've had some experience with cycling a tank. ", "utf8");
+    const newStart = Buffer.byteLength("User: I've been learning about aquarium keeping for about 6 months now, and I've had some experience with cycling a tank. My old tank was a 5-gallon one that I got from my cousin, and I kept a solitary betta fish named Finley. I've since set up a new ", "utf8");
+    const cat02 = issueHostSpanCatalog(r02, {
+      requested_subspans: [
+        { rel_start: oldStart, rel_end: oldStart + Buffer.byteLength("My old tank was a 5-gallon one", "utf8") },
+        { rel_start: newStart, rel_end: newStart + Buffer.byteLength("20-gallon community tank", "utf8") }
+      ]
+    });
+    const fiveGalStart = Buffer.byteLength("User: I'm having some issues with high nitrite levels in my tank. I've been doing partial water changes, but I'm not sure if I'm doing it correctly. Can you walk me through the process? By the way, I've had some experience with aquariums - I have a ", "utf8");
+    const cat06 = issueHostSpanCatalog(r06, {
+      requested_subspans: [
+        { rel_start: fiveGalStart, rel_end: fiveGalStart + Buffer.byteLength("5-gallon tank", "utf8") }
+      ]
+    });
+
+    admitModelMentionProposals(store, cat01, [{
+      mention_span: requireHostSpan(cat01, "1-gallon tank").span_id,
+      holder_span: null,
+      target_matches_question_subject: true,
+      realization_state: "realized_current",
+      temporal_status: "undated",
+      compatibility_keys: ["tank"]
+    }]);
+    admitModelMentionProposals(store, cat02, [
+      {
+        mention_span: requireHostSpan(cat02, "My old tank was a 5-gallon one").span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "undated",
+        compatibility_keys: ["tank"]
+      },
+      {
+        mention_span: requireHostSpan(cat02, "20-gallon community tank").span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_current",
+        temporal_status: "undated",
+        compatibility_keys: ["tank"]
+      }
+    ]);
+    admitModelMentionProposals(store, cat06, [{
+      mention_span: requireHostSpan(cat06, "5-gallon tank").span_id,
+      holder_span: null,
+      target_matches_question_subject: true,
+      realization_state: "realized_historical",
+      temporal_status: "undated",
+      compatibility_keys: ["tank"]
+    }]);
+
+    const rel = admitModelRelationProposals(store, {
+      equality_edges: [
+        { left_mention_id: "M4", right_mention_id: "M3", compatibility_keys: ["tank"] },
+        { left_mention_id: "M4", right_mention_id: "M2", compatibility_keys: ["tank"] }
+      ]
+    });
+    expect(rel.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M4", "M2"]]);
+    expect(rel.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M4", right_mention_id: "M3", reason: "ungrounded_correspondence_keys" }
+    ]);
   });
 });
