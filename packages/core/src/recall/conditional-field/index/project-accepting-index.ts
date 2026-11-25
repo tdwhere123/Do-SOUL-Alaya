@@ -39,10 +39,8 @@ import {
   continuationPolicyMismatch,
   emittedRevisionsOf,
   identityDigest,
-  mergeCommittedRevisions,
   missingEmittedIdentities,
   productIdOfEntry,
-  productUpdateFor,
   sortIndexEntries
 } from "../../runtime/index-continuation.js";
 import {
@@ -60,14 +58,19 @@ import { SeedProofIndex } from "./seed-proof-index.js";
 import { projectPageExplanations } from "./project-page-explanations.js";
 import { acceptingEntries } from "./project-accepting-entries.js";
 import {
+  allocateProductRevisions,
+  allocateSingleProductUpdate,
   bindCommittedDelivery,
+  committedAllocatorOf,
   committedProductStatesOf,
   committedRevisionsOf,
+  initialRevisionAllocatorState,
   mergeCommittedProductStates,
   pagePurposeFor,
   productComponentState,
   productUpdatesBetween,
-  type EmittedProductLedger
+  type EmittedProductLedger,
+  type RevisionAllocatorState
 } from "./product-component-diff.js";
 import { orderClosureFromProjection } from "./order-closure.js";
 import {
@@ -110,6 +113,7 @@ export type AcceptingProjectionInput = Readonly<{
   readonly delivered_product_ids?: ReadonlySet<string>;
   readonly delivered_entry_revisions?: Readonly<Record<string, string>>;
   readonly delivered_product_states?: EmittedProductLedger;
+  readonly revision_allocator?: RevisionAllocatorState;
   readonly ordered_values?: Readonly<{ size: number; at(index: number): FieldValue | undefined }>;
   readonly on_projection_progress?: (offset: number, facet?: FacetVisitProgress) => void;
   readonly projection_facet_offset?: number;
@@ -297,6 +301,8 @@ export function continueAcceptingIndex(
   const products = committedProductStatesOf(previous)
     ?? committedProductStatesOf(continuation)
     ?? {};
+  const allocator = committedAllocatorOf(previous)
+    ?? committedAllocatorOf(continuation);
   return projectAcceptingIndex({
     ...input,
     query_id: previous.query_id,
@@ -305,6 +311,7 @@ export function continueAcceptingIndex(
     prior_continuation: continuation,
     delivered_entry_revisions: emitted,
     delivered_product_states: { ...products, ...input.delivered_product_states },
+    ...(allocator === undefined ? {} : { revision_allocator: allocator }),
     delivered_product_ids: new Set([
       ...input.delivered_product_ids ?? [],
       ...Object.keys(emitted)
@@ -554,11 +561,19 @@ function encodeAcceptingIndex(
   const nextOffset = offset + members.length;
   const scanOffset = projected.truncated || useEmittedSet
       || PROJECTION_CURSOR.test(input.prior_continuation?.cursor ?? "") ? projected.next : undefined;
-  const committedProducts = mergeCommittedProductStates(committedLedgerOf(input), members, updates, productUpdates);
-  const fullyDeliveredUpdates = updates.filter((entry) => productUpdatesBetween(
-    productStateKeyFromIndexEntry(entry), committedProducts[productIdOfEntry(entry)], productComponentState(entry)
-  ).length === 0);
-  const committedRevisions = mergeCommittedRevisions(emitted, [...members, ...fullyDeliveredUpdates]);
+  const priorProducts = committedLedgerOf(input);
+  const committedProducts = mergeCommittedProductStates(priorProducts, members, updates, productUpdates);
+  const priorAllocator = input.revision_allocator
+    ?? (input.delivered_entry_revisions === undefined ? committedAllocatorOf(input.prior_continuation) : undefined)
+    ?? initialRevisionAllocatorState(emitted, priorProducts);
+  const allocated = allocateProductRevisions({
+    prior_state: priorAllocator,
+    members,
+    updates,
+    product_updates: productUpdates
+  });
+  const committedRevisions = allocated.emitted_revisions;
+  const finalProductUpdates = allocated.product_updates;
   const order = orderClosureFromProjection({
     view: input.view,
     query_id: input.query_id,
@@ -589,12 +604,12 @@ function encodeAcceptingIndex(
     representation,
     page_purpose: pagePurposeFor({
       member_count: members.length,
-      update_count: productUpdates.length
+      update_count: finalProductUpdates.length
     }),
-    ...(productUpdates.length === 0 ? {} : { product_updates: productUpdates }),
+    ...(finalProductUpdates.length === 0 ? {} : { product_updates: finalProductUpdates }),
     order_status: order.order_status
   };
-  bindCommittedDelivery(index, committedRevisions, committedProducts);
+  bindCommittedDelivery(index, committedRevisions, committedProducts, allocated.next_state);
   return index;
 }
 
@@ -612,7 +627,7 @@ function componentUpdatesFor(
       productComponentState(entry)
     );
   }
-  return [productUpdateFor(entry, emitted[id])];
+  return [allocateSingleProductUpdate(entry, emitted[id])];
 }
 
 function completenessWithOrder(

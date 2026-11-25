@@ -3,6 +3,7 @@ import type { FieldEngineState } from "../conditional-field/engine/field-engine.
 import { CoreError } from "../../shared/errors.js";
 import {
   bindCommittedDelivery,
+  committedAllocatorOf,
   committedProductStatesOf,
   committedRevisionsOf,
   type EmittedProductLedger
@@ -264,16 +265,22 @@ export function prepareIndexCommit(input: Readonly<{
 }>): PreparedIndexCommit {
   const revisions = committedRevisionsOf(input.projected);
   const products = committedProductStatesOf(input.projected);
+  const allocator = committedAllocatorOf(input.projected);
   let index = input.index;
   const invalidated = index.completeness.logical_index === "invalidated";
   const committed = invalidated
     ? input.projectionProgress.delivered_entries
-    : revisions ?? mergeCommittedRevisions(input.projectionProgress.delivered_entries, index.entries);
+    : revisions ?? mergeCommittedRevisions(
+      input.projectionProgress.delivered_entries,
+      index.entries,
+      input.projectionProgress.revision_ratchet
+    );
   const delivery = retainCommittedRevisions(
     input.projectionProgress,
     committed,
     input.first_retention,
-    invalidated ? input.projectionProgress.delivered_products : products
+    invalidated ? input.projectionProgress.delivered_products : products,
+    invalidated ? input.projectionProgress.revision_allocator : allocator
   );
   // Commit releases this page's source hydration before it retains the ledger.
   assertDeliveryRetention(delivery.bytes, input.payload.remainingMemoryBytes + input.payload.releasableSourceBytes);

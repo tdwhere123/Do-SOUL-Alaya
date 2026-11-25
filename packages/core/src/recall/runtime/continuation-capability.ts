@@ -1,8 +1,7 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Continuation } from "@do-soul/alaya-protocol";
 import { stableStringify } from "../../shared/stable-stringify.js";
-
-const SECRET = randomBytes(32);
+import { recallExecutionRetention } from "./recall-execution-retention.js";
 
 const ISSUED_FIELDS = [
   "schema_version",
@@ -24,14 +23,11 @@ const ISSUED_FIELDS = [
   "supported_result_kinds"
 ] as const;
 
-function mintContinuationCapability(continuationId: string): string {
-  return createHmac("sha256", SECRET).update(continuationId, "utf8").digest("hex");
-}
-
 export function continuationCapabilityMatches(continuation: Continuation): boolean {
   const received = continuation.capability;
   if (received === undefined) return false;
-  const expected = mintContinuationCapability(continuation.continuation_id);
+  const expected = recallExecutionRetention.capabilityFor(continuation.continuation_id);
+  if (expected === undefined) return false;
   const left = Buffer.from(expected, "utf8");
   const right = Buffer.from(received, "utf8");
   if (left.length !== right.length) return false;
@@ -40,10 +36,12 @@ export function continuationCapabilityMatches(continuation: Continuation): boole
 
 export function sealIssuedContinuation(continuation: Continuation): Continuation {
   const continuation_id = randomUUID();
+  const capability = `cap_${randomBytes(16).toString("hex")}`;
+  recallExecutionRetention.stageCapability(continuation_id, capability);
   return {
     ...continuation,
     continuation_id,
-    capability: mintContinuationCapability(continuation_id)
+    capability
   };
 }
 

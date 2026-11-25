@@ -7,10 +7,15 @@ import {
 import { createConditionalField } from "../../../../recall/conditional-field/engine/field-engine.js";
 import { interpretationIdentity } from "../../../../recall/conditional-field/query/compile-query-identity.js";
 import {
+  continuationCapabilityMatches,
   rememberField,
+  rememberIssuedDelivery,
+  replayIssuedDelivery,
   restoreField,
   sealIssuedContinuation
 } from "../../../../recall/runtime/index-continuation.js";
+import { projectAcceptingIndex } from "../../../../recall/conditional-field/index/project-accepting-index.js";
+import { recallExecutionRetention } from "../../../../recall/runtime/recall-execution-retention.js";
 import {
   INTERPRETATION_CLOCK,
   QUERY_ID,
@@ -39,6 +44,71 @@ describe("issued continuation tamper matrix", () => {
     for (const tampered of authoritativeMutations(issued)) {
       expect(restoreField(tampered, INTERPRETATION_CLOCK, interpretationId())).toBeUndefined();
     }
+  });
+
+  it("issues CSPRNG cap_ handles and evicts them when execution retention invalidates the lease", () => {
+    const state = createConditionalField({
+      interpretation: interpretation(),
+      budget: defaultBudget()
+    });
+    const issued = issuedToken({ "product-a": "rev-a" });
+    expect(issued.capability).toMatch(/^cap_[0-9a-f]{32}$/u);
+    expect(continuationCapabilityMatches(issued)).toBe(true);
+    expect(continuationCapabilityMatches({ ...issued, capability: `cap_${"0".repeat(32)}` })).toBe(false);
+
+    rememberField(state, issued, "membership", "exec-cap-evict", "ws");
+    expect(restoreField(issued, INTERPRETATION_CLOCK, interpretationId())).toBe(state);
+
+    recallExecutionRetention.invalidate("exec-cap-evict");
+    expect(continuationCapabilityMatches(issued)).toBe(false);
+    expect(restoreField(issued, INTERPRETATION_CLOCK, interpretationId())).toBeUndefined();
+  });
+
+  it("retains capabilities across >16,384 unrelated seals and lookups while bound to RetainedField or IssuedDelivery", () => {
+    const state = createConditionalField({
+      interpretation: interpretation(),
+      budget: defaultBudget()
+    });
+    const issued = issuedToken({ "product-a": "rev-a" });
+    rememberField(state, issued, "membership", "exec-retained-cap", "ws-cap");
+    const index = projectAcceptingIndex({
+      snapshot: {
+        schema_version: 1,
+        snapshot_id: SNAPSHOT_ID,
+        query_id: QUERY_ID,
+        seeds: [],
+        values: [],
+        retained_transitions: [],
+        facets: []
+      },
+      view: defaultView(),
+      query_id: QUERY_ID,
+      snapshot_id: SNAPSHOT_ID,
+      result_version: "v1",
+      budget: defaultBudget(),
+      expires_at: "2099-01-01T00:00:00.000Z"
+    });
+    rememberIssuedDelivery({
+      query_key: "exec-retained-cap",
+      workspace: "ws-cap",
+      request_digest: "req-retained-cap",
+      index,
+      request: issued
+    });
+
+    for (let i = 0; i < 17_000; i += 1) {
+      const transient = sealIssuedContinuation({ ...issued, cursor: `o${i}|x` });
+      expect(continuationCapabilityMatches(transient)).toBe(true);
+    }
+
+    expect(continuationCapabilityMatches(issued)).toBe(true);
+    expect(restoreField(issued, INTERPRETATION_CLOCK, interpretationId())).toBe(state);
+    expect(replayIssuedDelivery("req-retained-cap")?.request).toEqual(issued);
+
+    recallExecutionRetention.invalidate("exec-retained-cap");
+    expect(continuationCapabilityMatches(issued)).toBe(false);
+    expect(replayIssuedDelivery("req-retained-cap")).toBeUndefined();
+    expect(restoreField(issued, INTERPRETATION_CLOCK, interpretationId())).toBeUndefined();
   });
 });
 

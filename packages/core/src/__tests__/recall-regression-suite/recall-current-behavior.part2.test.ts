@@ -56,7 +56,7 @@ describe("retained temporal probes and active constraints contract", () => {
     } })
       .recall({ ...capableRecallConsumerDeclaration(), ...request(), activeConstraintsCap: 3, referenceTime: "2026-08-22T12:00:00.000Z" });
     expect(readBounded).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "workspace-1", cap: 3,
-      asOf: "2026-08-22T12:00:00.000Z", snapshotId: expect.stringMatching(/^sha256:/),
+      asOf: "2026-08-22T12:00:00.000Z", snapshotId: expect.stringMatching(/^snap:v1:/),
       nativeLimit: expect.any(Number), byteLimit: expect.any(Number) }));
     expect(readBounded.mock.calls[0]![0].nativeLimit).toBeGreaterThan(0);
     expect(readBounded.mock.calls[0]![0].byteLimit).toBeGreaterThan(0);

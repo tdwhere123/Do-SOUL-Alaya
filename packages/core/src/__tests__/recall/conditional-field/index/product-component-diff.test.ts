@@ -16,17 +16,23 @@ import {
   projectAcceptingIndex,
   type AcceptingProjectionInput
 } from "../../../../recall/conditional-field/index/project-accepting-index.js";
+import { createConditionalField } from "../../../../recall/conditional-field/engine/field-engine.js";
 import {
   bindCommittedDelivery,
+  committedAllocatorOf,
   committedProductStatesOf,
   committedRevisionsOf,
+  indexEntryContentStamp,
   productComponentState,
   mergeCommittedProductStates,
   productUpdatesBetween
 } from "../../../../recall/conditional-field/index/product-component-diff.js";
 import {
-  retainCommittedRevisions,
   mergeCommittedRevisions,
+  productUpdateFor,
+  resumeIndexProjection,
+  retainCommittedRevisions,
+  revisionRatchetStep,
   sealIssuedContinuation
 } from "../../../../recall/runtime/index-continuation.js";
 import { defaultView, productIndexKey } from "../reference/deployment.fixture.js";
@@ -298,6 +304,132 @@ describe("product component diffs", () => {
     }));
     expect(second.entries.map((entry) => entry.object_id)).toEqual(["b"]);
     expect(second.page_purpose).toBe("membership");
+  });
+
+  it("maintains a strictly monotonic one-way revision ratchet across A -> B -> A state reversions", () => {
+    const stateA = entry("a", { association_milligrades: 600 });
+    const stateB = entry("a", { association_milligrades: 900 });
+    const id = sharedProductIdentity(productStateKeyFromIndexEntry(stateA));
+
+    const r1 = mergeCommittedRevisions({}, [stateA]);
+    expect(r1[id]).toBe(`r1:${indexEntryContentStamp(stateA)}`);
+    expect(revisionRatchetStep(r1[id])).toBe(1);
+    expect(mergeCommittedRevisions(r1, [stateA])).toEqual(r1);
+
+    const r2 = mergeCommittedRevisions(r1, [stateB]);
+    expect(r2[id]).toBe(`r2:${indexEntryContentStamp(stateB)}`);
+    expect(revisionRatchetStep(r2[id])).toBe(2);
+
+    // Reverting to stateA must produce a strictly higher ratchet prefix instead of colliding with r1[id].
+    const r3 = mergeCommittedRevisions(r2, [stateA]);
+    expect(r3[id]).toBe(`r3:${indexEntryContentStamp(stateA)}`);
+    expect(revisionRatchetStep(r3[id])).toBe(3);
+    expect(r3[id]).not.toBe(r1[id]);
+
+    const update = productUpdateFor(stateA, r2[id], 2);
+    expect(update.revision).toBe(`r3:${indexEntryContentStamp(stateA)}`);
+    expect(update.previous_revision).toBe(r2[id]);
+
+    const retained = retainCommittedRevisions({
+      revision: "projection-generation:1",
+      input_references: [],
+      generation: 1,
+      revision_ratchet: 1,
+      offset: 0,
+      delivered_entries: r1
+    }, r3, false);
+    expect(retained.progress.revision_ratchet).toBeGreaterThanOrEqual(4);
+    const engine = createConditionalField({
+      interpretation: {
+        schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+        query_id: QUERY_ID,
+        snapshot_id: SNAPSHOT_ID,
+        status: "resolved",
+        program: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, kind: "epsilon" },
+        view: defaultView(),
+        holes: [],
+        hypotheses: [],
+        interpretation_clock: "2026-09-06T12:00:00.000Z"
+      },
+      budget: budget()
+    });
+    expect(resumeIndexProjection({
+      ...engine,
+      projection_progress: retained.progress
+    }, snapshotOf([fieldValue("a", 600)])).revision_ratchet).toBe(retained.progress.revision_ratchet);
+  });
+
+  it("allocates identical wire and ledger revisions across multi-item page updates, 600->900->600, and retraction ABA", () => {
+    const a600 = fieldValue("a", 600);
+    const b600 = fieldValue("b", 600);
+    const idA = sharedProductIdentity(a600.state);
+    const idB = sharedProductIdentity(b600.state);
+
+    const page1 = projectAcceptingIndex(inputOf({
+      snapshot: snapshotOf([a600, b600]),
+      budget: budget({ page_budget: 4 }),
+      expires_at: EXPIRES_AT
+    }));
+    expect(committedRevisionsOf(page1)).toEqual({
+      [idA]: `r1:${indexEntryContentStamp(page1.entries[0]!)}`,
+      [idB]: `r2:${indexEntryContentStamp(page1.entries[1]!)}`
+    });
+    expect(committedAllocatorOf(page1)?.next_revision_ordinal).toBe(3);
+
+    // Multi-item update on ONE page must emit strictly sequential [r3, r4] on BOTH wire and committed ledger.
+    const page2 = continueAcceptingIndex(page1, inputOf({
+      snapshot: snapshotOf([fieldValue("a", 900), fieldValue("b", 900)]),
+      budget: budget({ page_budget: 4 }),
+      expires_at: EXPIRES_AT
+    }));
+    expect(page2.product_updates).toHaveLength(2);
+    expect(revisionRatchetStep(page2.product_updates?.[0]?.revision)).toBe(3);
+    expect(revisionRatchetStep(page2.product_updates?.[1]?.revision)).toBe(4);
+    expect(committedRevisionsOf(page2)?.[idA]).toBe(page2.product_updates?.[0]?.revision);
+    expect(committedRevisionsOf(page2)?.[idB]).toBe(page2.product_updates?.[1]?.revision);
+    expect(page2.product_updates?.[0]?.previous_revision).toBe(committedRevisionsOf(page1)?.[idA]);
+    expect(page2.product_updates?.[1]?.previous_revision).toBe(committedRevisionsOf(page1)?.[idB]);
+
+    // Reverting A back 900 -> 600 emits r5 (distinct from r1), while unchanged B keeps r4.
+    const page3 = continueAcceptingIndex(page2, inputOf({
+      snapshot: snapshotOf([a600, fieldValue("b", 900)]),
+      budget: budget({ page_budget: 4 }),
+      expires_at: EXPIRES_AT
+    }));
+    expect(page3.product_updates).toHaveLength(1);
+    expect(revisionRatchetStep(page3.product_updates?.[0]?.revision)).toBe(5);
+    expect(page3.product_updates?.[0]?.revision).toBe(committedRevisionsOf(page3)?.[idA]);
+    expect(page3.product_updates?.[0]?.revision).not.toBe(committedRevisionsOf(page1)?.[idA]);
+    expect(committedRevisionsOf(page3)?.[idB]).toBe(committedRevisionsOf(page2)?.[idB]);
+
+    // Retraction ABA: add(A) -> retract(A) -> add(A) emits r1 -> (absent) -> r2, never reusing r1.
+    const add1 = projectAcceptingIndex(inputOf({
+      snapshot: snapshotOf([a600]),
+      budget: budget({ page_budget: 2 }),
+      expires_at: EXPIRES_AT
+    }));
+    const rAdd1 = committedRevisionsOf(add1)?.[idA];
+    expect(revisionRatchetStep(rAdd1)).toBe(1);
+
+    const retracted = continueAcceptingIndex(add1, inputOf({
+      snapshot: snapshotOf([{ ...a600, accepting: false }]),
+      budget: budget({ page_budget: 2 }),
+      expires_at: EXPIRES_AT
+    }));
+    expect(retracted.product_updates?.map((u) => u.update_kind)).toEqual(["retraction"]);
+    expect(committedRevisionsOf(retracted)?.[idA]).toBeUndefined();
+    expect(committedAllocatorOf(retracted)?.active_entries.has(idA)).toBe(false);
+    expect(committedAllocatorOf(retracted)?.next_revision_ordinal).toBe(2);
+
+    const readded = continueAcceptingIndex(retracted, inputOf({
+      snapshot: snapshotOf([a600]),
+      budget: budget({ page_budget: 2 }),
+      expires_at: EXPIRES_AT
+    }));
+    expect(readded.entries.map((e) => e.object_id)).toEqual(["a"]);
+    const rAdd2 = committedRevisionsOf(readded)?.[idA];
+    expect(revisionRatchetStep(rAdd2)).toBe(2);
+    expect(rAdd2).not.toBe(rAdd1);
   });
 
 });

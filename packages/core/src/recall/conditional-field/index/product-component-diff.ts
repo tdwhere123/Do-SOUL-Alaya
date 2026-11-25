@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   EMITTED_REVISIONS_MAX,
   productStateKeyFromIndexEntry,
   sharedProductIdentity,
   sourceEvidenceRootTarget,
+  structuralStampHex,
   type Continuation,
   type IndexEntry,
   type InformationIndex,
@@ -28,9 +28,24 @@ export type ProductComponentState = Readonly<{
 export type EmittedProductLedger = Readonly<Record<string, ProductComponentState>>;
 export type EmittedRevisions = Readonly<Record<string, string>>;
 
+type ActiveEntryRevision = Readonly<{
+  readonly revision: string;
+  readonly content_stamp: string;
+}>;
+
+/** Authoritative per-continuation-chain revision allocator state.
+ * `next_revision_ordinal` only advances (never decrements across retractions),
+ * and `active_entries` holds only entries active as of the last committed page. */
+export type RevisionAllocatorState = Readonly<{
+  readonly next_revision_ordinal: number;
+  readonly active_entries: ReadonlyMap<string, ActiveEntryRevision>;
+}>;
+
 const INDEX_COMMITTED_REVISIONS = new WeakMap<InformationIndex, EmittedRevisions>();
 const INDEX_COMMITTED_PRODUCTS = new WeakMap<InformationIndex, EmittedProductLedger>();
+const INDEX_COMMITTED_ALLOCATOR = new WeakMap<InformationIndex, RevisionAllocatorState>();
 const CONTINUATION_PRODUCTS = new WeakMap<Continuation, EmittedProductLedger>();
+const CONTINUATION_ALLOCATOR = new WeakMap<Continuation, RevisionAllocatorState>();
 
 const COMPONENT_KINDS: readonly (readonly [keyof ProductComponentState, ProductUpdateKind])[] = [
   ["proof_revision", "proof"],
@@ -40,7 +55,7 @@ const COMPONENT_KINDS: readonly (readonly [keyof ProductComponentState, ProductU
 ];
 
 function digestOf(value: unknown): string {
-  return createHash("sha256").update(stableStringify(value)).digest("hex");
+  return structuralStampHex("cmp", stableStringify(value));
 }
 
 function targetRoot(entry: IndexEntry): IndexEntry["target"] {
@@ -52,6 +67,183 @@ function payloadIdentity(entry: IndexEntry): unknown {
     return entry.target.span ?? entry.target.content_digest;
   }
   return entry.target.source_revision;
+}
+
+export function indexEntryContentStamp(entry: IndexEntry): string {
+  const { target, ...membership } = entry;
+  const { span: _span, ...root } = target.kind === "source_evidence" ? target : { ...target, span: undefined };
+  return `rev:${structuralStampHex("rev", stableStringify({ ...membership, target: root }))}`;
+}
+
+export function stripRevisionRatchetPrefix(revision: string): string {
+  return revision.replace(/^r\d+:/u, "");
+}
+
+export function revisionRatchetOrdinal(revision: string | undefined): number {
+  const matched = revision === undefined ? null : /^r(\d+):/u.exec(revision);
+  return matched === null ? 0 : Number(matched[1]);
+}
+
+export function initialRevisionAllocatorState(
+  priorEmitted?: EmittedRevisions,
+  priorProducts?: EmittedProductLedger,
+  minNextOrdinal = 1
+): RevisionAllocatorState {
+  const active = new Map<string, ActiveEntryRevision>();
+  let maxStep = 0;
+  if (priorEmitted !== undefined) {
+    for (const [id, revision] of Object.entries(priorEmitted)) {
+      maxStep = Math.max(maxStep, revisionRatchetOrdinal(revision));
+      if (revision.length === 0 || priorProducts?.[id]?.membership_present === false) continue;
+      active.set(id, { revision, content_stamp: stripRevisionRatchetPrefix(revision) });
+    }
+  }
+  return {
+    next_revision_ordinal: Math.max(1, minNextOrdinal, maxStep + 1),
+    active_entries: active
+  };
+}
+
+export type AllocateProductRevisionsInput = Readonly<{
+  readonly prior_state: RevisionAllocatorState;
+  readonly members: readonly IndexEntry[];
+  readonly updates?: readonly IndexEntry[];
+  readonly product_updates?: readonly ProductUpdate[];
+  readonly retracted_ids?: readonly string[];
+}>;
+
+export type AllocateProductRevisionsResult = Readonly<{
+  readonly next_state: RevisionAllocatorState;
+  readonly emitted_revisions: EmittedRevisions;
+  readonly product_updates: readonly ProductUpdate[];
+}>;
+
+/** Single authoritative revision allocator for both wire `product_updates` and
+ * committed `emitted_revisions` / `active_entries`. */
+export function allocateProductRevisions(
+  input: AllocateProductRevisionsInput
+): AllocateProductRevisionsResult {
+  let ordinal = Math.max(1, input.prior_state.next_revision_ordinal);
+  const active = new Map(input.prior_state.active_entries);
+  const entryById = new Map<string, IndexEntry>();
+  for (const entry of input.members) {
+    entryById.set(sharedProductIdentity(productStateKeyFromIndexEntry(entry)), entry);
+  }
+  for (const entry of input.updates ?? []) {
+    entryById.set(sharedProductIdentity(productStateKeyFromIndexEntry(entry)), entry);
+  }
+
+  for (const update of input.product_updates ?? []) {
+    if (update.update_kind === "retraction") {
+      active.delete(sharedProductIdentity(update.product));
+    }
+  }
+  for (const id of input.retracted_ids ?? []) {
+    active.delete(id);
+  }
+
+  for (const entry of input.members) {
+    const id = sharedProductIdentity(productStateKeyFromIndexEntry(entry));
+    const currentStamp = indexEntryContentStamp(entry);
+    const prev = active.get(id);
+    if (prev !== undefined && prev.content_stamp === currentStamp) continue;
+    const revision = `r${ordinal}:${currentStamp}`;
+    ordinal += 1;
+    active.set(id, { revision, content_stamp: currentStamp });
+  }
+
+  const allocatedUpdates: ProductUpdate[] = [];
+  for (const update of input.product_updates ?? []) {
+    if (update.update_kind === "retraction") {
+      allocatedUpdates.push(update);
+      continue;
+    }
+    const id = sharedProductIdentity(update.product);
+    const entry = entryById.get(id);
+    const currentStamp = entry !== undefined
+      ? indexEntryContentStamp(entry)
+      : (active.get(id)?.content_stamp ?? `cmp:${update.revision}`);
+    const prev = active.get(id);
+    const revision = `r${ordinal}:${currentStamp}`;
+    ordinal += 1;
+    active.set(id, { revision, content_stamp: currentStamp });
+    allocatedUpdates.push({
+      ...update,
+      revision,
+      ...(prev === undefined ? {} : { previous_revision: prev.revision })
+    });
+  }
+
+  const emitted_revisions: Record<string, string> = {};
+  for (const [id, state] of active) {
+    emitted_revisions[id] = state.revision;
+  }
+  assertCommittedLedgerCapacity(emitted_revisions);
+
+  return {
+    next_state: { next_revision_ordinal: ordinal, active_entries: active },
+    emitted_revisions,
+    product_updates: allocatedUpdates
+  };
+}
+
+export function allocateRevisionEntryMap(
+  prior: EmittedRevisions,
+  entries: readonly IndexEntry[],
+  minRatchet = 0
+): Record<string, string> {
+  const priorState = initialRevisionAllocatorState(prior, undefined, minRatchet + 1);
+  return {
+    ...allocateProductRevisions({
+      prior_state: priorState,
+      members: entries
+    }).emitted_revisions
+  };
+}
+
+export function allocateSingleProductUpdate(
+  entry: IndexEntry,
+  previousRevision: string | undefined,
+  minRatchet = 0,
+  updateKind?: ProductUpdateKind
+): ProductUpdate {
+  const id = sharedProductIdentity(productStateKeyFromIndexEntry(entry));
+  const active = new Map<string, ActiveEntryRevision>();
+  if (previousRevision !== undefined && previousRevision.length > 0) {
+    active.set(id, {
+      revision: previousRevision,
+      content_stamp: stripRevisionRatchetPrefix(previousRevision)
+    });
+  }
+  const priorOrdinal = Math.max(
+    1,
+    minRatchet + 1,
+    revisionRatchetOrdinal(previousRevision) + 1
+  );
+  const kind: ProductUpdateKind = updateKind ?? (
+    previousRevision === undefined || previousRevision.length === 0
+      ? "proof"
+      : entry.claim !== "unknown"
+        ? "claim"
+        : entry.explanation_ids.length > 0
+          ? "payload"
+          : "proof"
+  );
+  const draft: ProductUpdate = {
+    schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+    product: productStateKeyFromIndexEntry(entry),
+    update_kind: kind,
+    revision: indexEntryContentStamp(entry),
+    ...(previousRevision === undefined || previousRevision.length === 0
+      ? {}
+      : { previous_revision: previousRevision })
+  };
+  return allocateProductRevisions({
+    prior_state: { next_revision_ordinal: priorOrdinal, active_entries: active },
+    members: [],
+    updates: [entry],
+    product_updates: [draft]
+  }).product_updates[0]!;
 }
 
 export function productComponentState(entry: IndexEntry): ProductComponentState {
@@ -160,7 +352,7 @@ export function mergeCommittedProductStates(
   return next;
 }
 
-export function assertCommittedLedgerCapacity(ledger: Readonly<Record<string, unknown>>): void {
+function assertCommittedLedgerCapacity(ledger: Readonly<Record<string, unknown>>): void {
   if (Object.keys(ledger).length > EMITTED_REVISIONS_MAX) {
     throw new CoreError("CONFLICT", "Recall delivery history capacity exhausted; prior delivery state was retained", {
       details: { outcome: "resource_exhausted", resource: "delivery_history", limit: EMITTED_REVISIONS_MAX }
@@ -180,11 +372,16 @@ export function pagePurposeFor(input: Readonly<{
 export function bindCommittedDelivery(
   index: InformationIndex,
   revisions: EmittedRevisions,
-  products: EmittedProductLedger
+  products: EmittedProductLedger,
+  allocator?: RevisionAllocatorState
 ): void {
   INDEX_COMMITTED_REVISIONS.set(index, revisions);
   INDEX_COMMITTED_PRODUCTS.set(index, products);
-  if (index.continuation !== null) CONTINUATION_PRODUCTS.set(index.continuation, products);
+  if (allocator !== undefined) INDEX_COMMITTED_ALLOCATOR.set(index, allocator);
+  if (index.continuation !== null) {
+    CONTINUATION_PRODUCTS.set(index.continuation, products);
+    if (allocator !== undefined) CONTINUATION_ALLOCATOR.set(index.continuation, allocator);
+  }
 }
 
 export function committedRevisionsOf(index: InformationIndex): EmittedRevisions | undefined {
@@ -197,4 +394,12 @@ export function committedProductStatesOf(
   if (holder == null) return undefined;
   if ("entries" in holder) return INDEX_COMMITTED_PRODUCTS.get(holder);
   return CONTINUATION_PRODUCTS.get(holder);
+}
+
+export function committedAllocatorOf(
+  holder: InformationIndex | Continuation | null | undefined
+): RevisionAllocatorState | undefined {
+  if (holder == null) return undefined;
+  if ("entries" in holder) return INDEX_COMMITTED_ALLOCATOR.get(holder);
+  return CONTINUATION_ALLOCATOR.get(holder);
 }

@@ -13,8 +13,7 @@ import {
   ConditionalFieldIdSchema,
   MilligradeSchema,
   SchemaVersionSchema,
-  Sha256DigestSchema,
-  Sha256HexSchema
+  SnapshotIdSchema
 } from "./common.js";
 import {
   AssociationCapContractSchema,
@@ -166,7 +165,7 @@ export const ContinuationSchema = z
     schema_version: SchemaVersionSchema,
     continuation_id: ConditionalFieldIdSchema,
     query_id: ConditionalFieldIdSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     result_version: ConditionalFieldIdSchema,
     expires_at: IsoDatetimeStringSchema,
     cursor: ConditionalFieldIdSchema,
@@ -187,7 +186,7 @@ export const ContinuationSchema = z
     claim_demands: z.array(ClaimDemandSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
     protocol_version: NonNegativeIntSchema.min(1).optional(),
     supported_result_kinds: z.array(RecallTargetKindSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
-    capability: Sha256HexSchema.optional()
+    capability: ConditionalFieldIdSchema.optional()
   })
   .strict()
   .readonly();
@@ -274,7 +273,7 @@ export const InformationIndexSchema = z
   .object({
     schema_version: SchemaVersionSchema,
     query_id: ConditionalFieldIdSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     result_version: ConditionalFieldIdSchema,
     entries: z.array(IndexEntrySchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly(),
     interpretation_id: ConditionalFieldIdSchema.optional(),

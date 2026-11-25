@@ -11,7 +11,7 @@ import {
   ConditionalFieldIdSchema,
   MilligradeSchema,
   SchemaVersionSchema,
-  Sha256DigestSchema
+  SnapshotIdSchema
 } from "./common.js";
 import { RecallTargetRefSchema } from "./product-identity.js";
 import { GuardSchema } from "./query.js";
@@ -42,7 +42,7 @@ export const ObserverCursorSchema = z
   .object({
     schema_version: SchemaVersionSchema,
     cursor_id: ConditionalFieldIdSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     query_id: ConditionalFieldIdSchema,
     region_id: ConditionalFieldIdSchema,
     position: z.string().max(65536).nullable(),
@@ -56,7 +56,7 @@ export const SnapshotReadLeaseSchema = z
   .object({
     schema_version: SchemaVersionSchema,
     lease_id: ConditionalFieldIdSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     query_id: ConditionalFieldIdSchema,
     status: z.enum(["active", "expired", "invalidated"])
   })
@@ -157,7 +157,7 @@ export const ObserverPageSchema = z
   .object({
     schema_version: SchemaVersionSchema,
     query_id: ConditionalFieldIdSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     cursor: ObserverCursorSchema,
     observations: z.array(TypedObservationSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly(),
     outcome: ObserverOutcomeSchema,

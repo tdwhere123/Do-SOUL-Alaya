@@ -10,7 +10,8 @@ import {
   ConditionalFieldIdSchema,
   MilligradeSchema,
   SchemaVersionSchema,
-  Sha256DigestSchema
+  Sha256DigestSchema,
+  SnapshotIdSchema
 } from "./common.js";
 import { FieldActivationSchema } from "./measurement.js";
 import { ProductStateKeySchema, sameSourceEvidenceRoot } from "./product-identity.js";
@@ -155,7 +156,7 @@ export const FacetVectorSchema = z
 export const FieldSnapshotSchema = z
   .object({
     schema_version: SchemaVersionSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     query_id: ConditionalFieldIdSchema,
     // Summary of represented activations; this is not a solver-completion seal.
     has_incomparable_activations: z.boolean().optional(),

@@ -1,11 +1,10 @@
+import { SnapshotIdSchema, structuralStamp } from "@do-soul/alaya-protocol";
+import { stableStringify } from "../../shared/stable-stringify.js";
+import { digestRecallFieldIdentity } from "./field-identity.js";
 import {
   createRecallFiniteFieldSeal,
   type RecallFiniteFieldChannelInput
 } from "./finite-field-seal.js";
-import {
-  digestRecallFieldIdentity,
-  type RecallFieldDigest
-} from "./field-identity.js";
 
 const RECALL_FINITE_FIELD_CHANNEL_CAPTURE_OPERATOR_ID =
   "recall_finite_field_channel_capture_v1";
@@ -41,27 +40,19 @@ type RetrievalFieldChannelInput = RecallFiniteFieldChannelInput & Readonly<{
 export type RecallFiniteFieldChannelCapture = Readonly<{
   readonly schema_version: 1;
   readonly operator_id: typeof RECALL_FINITE_FIELD_CHANNEL_CAPTURE_OPERATOR_ID;
-  readonly source_snapshot_digest: RecallFieldDigest;
+  readonly source_snapshot_digest: string;
   readonly channel: Readonly<RetrievalFieldChannelInput>;
-  readonly capture_digest: RecallFieldDigest;
+  readonly capture_digest: string;
 }>;
 
 export function createRecallFiniteFieldChannelCapture(params: Readonly<{
-  readonly source_snapshot_digest: RecallFieldDigest;
+  readonly source_snapshot_digest: string;
   readonly channel: Readonly<RetrievalFieldChannelInput>;
 }>): RecallFiniteFieldChannelCapture {
-  assertSha256(params.source_snapshot_digest, "finite field source snapshot digest");
-  assertCatalogChannel(params.channel.channel_id);
-  const channel = validateAndFreezeChannel(params);
-  const body = Object.freeze({
-    schema_version: 1 as const,
-    operator_id: RECALL_FINITE_FIELD_CHANNEL_CAPTURE_OPERATOR_ID,
-    source_snapshot_digest: params.source_snapshot_digest,
-    channel
-  });
+  const body = buildCaptureBody(params);
   return Object.freeze({
     ...body,
-    capture_digest: digestRecallFieldIdentity(body)
+    capture_digest: structuralStamp("rcap:v1", stableStringify(body))
   });
 }
 
@@ -72,17 +63,40 @@ export function verifyRecallFiniteFieldChannelCapture(
       capture.operator_id !== RECALL_FINITE_FIELD_CHANNEL_CAPTURE_OPERATOR_ID) {
     throw new Error("finite field channel capture operator mismatch");
   }
-  const rebuilt = createRecallFiniteFieldChannelCapture({
+  const body = buildCaptureBody({
     source_snapshot_digest: capture.source_snapshot_digest,
     channel: capture.channel
   });
-  if (rebuilt.capture_digest !== capture.capture_digest) {
+  let expected: string;
+  if (capture.capture_digest.startsWith("sha256:")) {
+    expected = digestRecallFieldIdentity(body);
+  } else if (capture.capture_digest.startsWith("rcap:v1:")) {
+    expected = structuralStamp("rcap:v1", stableStringify(body));
+  } else {
+    throw new Error("finite field channel capture digest mismatch");
+  }
+  if (expected !== capture.capture_digest) {
     throw new Error("finite field channel capture digest mismatch");
   }
 }
 
+function buildCaptureBody(params: Readonly<{
+  readonly source_snapshot_digest: string;
+  readonly channel: Readonly<RetrievalFieldChannelInput>;
+}>) {
+  assertSnapshotIdentity(params.source_snapshot_digest, "finite field source snapshot digest");
+  assertCatalogChannel(params.channel.channel_id);
+  const channel = validateAndFreezeChannel(params);
+  return Object.freeze({
+    schema_version: 1 as const,
+    operator_id: RECALL_FINITE_FIELD_CHANNEL_CAPTURE_OPERATOR_ID,
+    source_snapshot_digest: params.source_snapshot_digest,
+    channel
+  });
+}
+
 function validateAndFreezeChannel(params: Readonly<{
-  readonly source_snapshot_digest: RecallFieldDigest;
+  readonly source_snapshot_digest: string;
   readonly channel: Readonly<RetrievalFieldChannelInput>;
 }>): Readonly<RetrievalFieldChannelInput> {
   const validated = createRecallFiniteFieldSeal({
@@ -108,6 +122,6 @@ function assertCatalogChannel(channelId: string): asserts channelId is
   }
 }
 
-function assertSha256(value: string, field: string): void {
-  if (!/^sha256:[0-9a-f]{64}$/u.test(value)) throw new Error(`${field} must be sha256`);
+function assertSnapshotIdentity(value: string, field: string): void {
+  if (!SnapshotIdSchema.safeParse(value).success) throw new Error(`${field} must be a valid snapshot identity`);
 }

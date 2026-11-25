@@ -219,6 +219,8 @@ export type FieldEngineState = FieldRoutingProgress & Readonly<{
     readonly revision: string;
     readonly input_references: readonly unknown[];
     readonly generation: number;
+    readonly revision_ratchet?: number;
+    readonly revision_allocator?: import("../index/product-component-diff.js").RevisionAllocatorState;
     readonly offset: number;
     readonly delivered_entries: Readonly<Record<string, string>>;
     readonly delivered_products?: Readonly<Record<string, import("../index/product-component-diff.js").ProductComponentState>>;

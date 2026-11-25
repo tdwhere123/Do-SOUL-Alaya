@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { SourceIndexAcquisition, authorizeSourceIndexScope, fieldContractSha256 } from "@do-soul/alaya-core";
 import { StorageDatabase, SqliteSourceIndexRepository } from "@do-soul/alaya-storage";
-import { AlayaError, hashContentDigest, SourceIndexTargetSchema, sourceIndexRootKey } from "@do-soul/alaya-protocol";
+import { AlayaError, hashContentDigest, SourceIndexTargetSchema, sourceIndexRootKey, structuralStamp } from "@do-soul/alaya-protocol";
 import { readCjkSegmentationStatus, warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
 import { reconcileSettledPassageEnrichmentCapture } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
 import { NATIVE_SOURCE_NOMINATION_ALLOWANCE, PASSAGE_SOURCE_NOMINATION_ALLOWANCE } from "../../core-daemon/dist/runtime/recall-read-worker/observer-operations.js";
@@ -358,9 +358,9 @@ export async function captureRecallPool({ row, query, observation, generation, c
         const liveTextBlock = observedPages[pageIdx]?.envelope?.content?.[0];
         const liveText = liveTextBlock?.type === "text" ? liveTextBlock.text : null;
         if (
-          fieldContractSha256(JSON.stringify(livePassage)) !== reconciled.representation.final_passage_sha256 ||
+          structuralStamp("pm-v1", JSON.stringify(livePassage)) !== reconciled.representation.final_passage_stamp ||
           liveText === null ||
-          fieldContractSha256(liveText) !== reconciled.representation.final_passage_text_sha256
+          structuralStamp("pm-v1", liveText) !== reconciled.representation.final_passage_text_stamp
         ) {
           issues.push("passage_live_output_mismatch");
         }

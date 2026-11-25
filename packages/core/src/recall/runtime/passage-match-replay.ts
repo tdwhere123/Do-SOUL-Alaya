@@ -3,6 +3,7 @@ import {
   projectPassageRecallResponse,
   renderPassageRecallText,
   stableCanonicalStringify,
+  structuralStamp,
   type InformationIndex,
   type PassageContinuity,
   type PassageDirectoryAttribution,
@@ -10,7 +11,6 @@ import {
   type SoulMemorySearchDegradationReason
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
-import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { recallRetentionBytes } from "./recall-execution-retention.js";
 import type { encodeRecallPageResponse } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, type RecallPageFit } from "./recall-page-fit.js";
@@ -83,7 +83,7 @@ export type PassagePageEnrichmentAttempt = Readonly<{
     readonly start_byte: number;
     readonly end_byte: number;
     readonly bytes: number;
-    readonly text_sha256: string;
+    readonly text_stamp: string;
     readonly content_complete?: boolean;
   }>;
 }>;
@@ -119,8 +119,8 @@ export type PassageEnrichmentCapture = Readonly<{
     readonly first_recorded_message_only: boolean;
     readonly final_passage_json_bytes: number;
     readonly final_passage_text_bytes: number;
-    readonly final_passage_sha256: string;
-    readonly final_passage_text_sha256: string;
+    readonly final_passage_stamp: string;
+    readonly final_passage_text_stamp: string;
     readonly enrichment_retention_bytes: number;
   }>;
 }>;
@@ -216,8 +216,8 @@ export function reconcileSettledPassageEnrichmentCapture(
       ...representation,
       final_passage_json_bytes: Buffer.byteLength(finalJson, "utf8"),
       final_passage_text_bytes: Buffer.byteLength(finalText, "utf8"),
-      final_passage_sha256: fieldContractSha256(finalJson),
-      final_passage_text_sha256: fieldContractSha256(finalText),
+      final_passage_stamp: structuralStamp("pm-v1", finalJson),
+      final_passage_text_stamp: structuralStamp("pm-v1", finalText),
       enrichment_retention_bytes: Object.keys(nextMap).length === 0 ? 0 : recallRetentionBytes(nextMap)
     }
   };
@@ -317,7 +317,7 @@ function validAttemptEvidence(attempt: PassagePageEnrichmentAttempt): boolean {
     (openAt !== undefined && (openAt < window.content_start || openAt >= window.content_end))) return false;
   return fragment === undefined || (openAt !== undefined &&
     [fragment.start_byte, fragment.end_byte, fragment.bytes].every(isNonNegSafeInt) &&
-    typeof fragment.text_sha256 === "string" &&
+    typeof fragment.text_stamp === "string" &&
     (fragment.content_complete === undefined || fragment.content_complete === true) &&
     fragment.bytes > 0 && fragment.end_byte - fragment.start_byte === fragment.bytes &&
     fragment.start_byte >= window.content_start && fragment.end_byte <= window.content_end &&
@@ -386,7 +386,8 @@ function verifySettledProjection(capture: PassageEnrichmentCapture, base: NonNul
   const json = JSON.stringify(passage), rendered = renderPassageRecallText(passage);
   const jsonBytes = Buffer.byteLength(json, "utf8"), textBytes = Buffer.byteLength(rendered, "utf8");
   if (jsonBytes !== representation.final_passage_json_bytes || textBytes !== representation.final_passage_text_bytes ||
-    fieldContractSha256(json) !== representation.final_passage_sha256 || fieldContractSha256(rendered) !== representation.final_passage_text_sha256) {
+    structuralStamp("pm-v1", json) !== representation.final_passage_stamp ||
+    structuralStamp("pm-v1", rendered) !== representation.final_passage_text_stamp) {
     return "passage_enrichment final passage content mismatch";
   }
   if (jsonBytes > allowance.max_encoded_bytes || textBytes > allowance.max_encoded_bytes) {

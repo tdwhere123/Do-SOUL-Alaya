@@ -9,6 +9,7 @@ import {
   sourceGoldRootIdentity,
   sourceIndexTarget,
   sourceRecallTarget,
+  structuralStamp,
   type HostOccurrence,
   type SourceDeliveryBoundaries
 } from "@do-soul/alaya-protocol";
@@ -763,7 +764,6 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
   });
 
   it("rejects unknown-entry attempts, unrecorded open_at with recomputed hashes, and 1-byte settled_base.bytes drift with optional dependency metadata", async () => {
-    const { fieldContractSha256 } = await import("../../../shared/field-hash.js");
     const { recallRetentionBytes } = await import("../../../recall/runtime/recall-execution-retention.js");
 
     const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
@@ -868,8 +868,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
         ...capture.representation,
         final_passage_json_bytes: Buffer.byteLength(forgedJson, "utf8"),
         final_passage_text_bytes: Buffer.byteLength(forgedText, "utf8"),
-        final_passage_sha256: fieldContractSha256(forgedJson),
-        final_passage_text_sha256: fieldContractSha256(forgedText),
+        final_passage_stamp: structuralStamp("pm-v1", forgedJson),
+        final_passage_text_stamp: structuralStamp("pm-v1", forgedText),
         enrichment_retention_bytes: recallRetentionBytes(forgedByEntryKey)
       }
     };
@@ -921,8 +921,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
         ...capture.representation,
         final_passage_json_bytes: Buffer.byteLength(depFinalJson, "utf8"),
         final_passage_text_bytes: Buffer.byteLength(depFinalText, "utf8"),
-        final_passage_sha256: fieldContractSha256(depFinalJson),
-        final_passage_text_sha256: fieldContractSha256(depFinalText)
+        final_passage_stamp: structuralStamp("pm-v1", depFinalJson),
+        final_passage_text_stamp: structuralStamp("pm-v1", depFinalText)
       }
     };
     expect(
@@ -941,7 +941,6 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
     const { recallRetentionBytes } = await import("../../../recall/runtime/recall-execution-retention.js");
     const { encodeIndexResults, encodeRecallPageResponse } = await import("../../../recall/runtime/recall-page-encoding.js");
-    const { fieldContractSha256 } = await import("../../../shared/field-hash.js");
     const { projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
 
     const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
@@ -1005,8 +1004,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
           ...capture.representation,
           final_passage_json_bytes: Buffer.byteLength(json, "utf8"),
           final_passage_text_bytes: Buffer.byteLength(text, "utf8"),
-          final_passage_sha256: fieldContractSha256(json),
-          final_passage_text_sha256: fieldContractSha256(text),
+          final_passage_stamp: structuralStamp("pm-v1", json),
+          final_passage_text_stamp: structuralStamp("pm-v1", text),
           enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
         }
       };
@@ -1030,7 +1029,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
             start_byte: 900,
             end_byte: 920,
             bytes: 20,
-            text_sha256: fieldContractSha256(forgedText)
+            text_stamp: structuralStamp("pm-v1", forgedText)
           }
         }
       ]
@@ -1078,7 +1077,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
       replayCapturedPassage(shiftedRwOffByOne, replayReq, pageAttempt).valid
     ).toBe(false);
 
-    // Variant 3c: Equal-length substituted fragment text with recomputed text_sha256 & passage hashes -> REJECTED against bound source!
+    // Variant 3c: Equal-length substituted fragment text with recomputed text_stamp & passage stamps -> REJECTED against bound source!
     const origFrag = capture.by_entry_key[entryKey]!.extra_fragments![0]!;
     const subText = "Z".repeat(Buffer.byteLength(origFrag.text, "utf8"));
     expect(subText).not.toBe(origFrag.text);
@@ -1093,7 +1092,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
           ...capture.attempts[0]!,
           accepted_fragment: {
             ...capture.attempts[0]!.accepted_fragment!,
-            text_sha256: fieldContractSha256(subText)
+            text_stamp: structuralStamp("pm-v1", subText)
           }
         }
       ]
@@ -1153,8 +1152,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
         ...partialCapture.representation,
         final_passage_json_bytes: Buffer.byteLength(forgedDeliveredJson, "utf8"),
         final_passage_text_bytes: Buffer.byteLength(forgedDeliveredText, "utf8"),
-        final_passage_sha256: fieldContractSha256(forgedDeliveredJson),
-        final_passage_text_sha256: fieldContractSha256(forgedDeliveredText),
+        final_passage_stamp: structuralStamp("pm-v1", forgedDeliveredJson),
+        final_passage_text_stamp: structuralStamp("pm-v1", forgedDeliveredText),
         enrichment_retention_bytes: recallRetentionBytes(forgedDeliveredByKey)
       }
     };
@@ -1169,7 +1168,6 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
     const { recallRetentionBytes } = await import("../../../recall/runtime/recall-execution-retention.js");
     const { encodeIndexResults, encodeRecallPageResponse } = await import("../../../recall/runtime/recall-page-encoding.js");
-    const { fieldContractSha256 } = await import("../../../shared/field-hash.js");
     const { projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
 
     const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
@@ -1243,8 +1241,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
           ...baseCap.representation,
           final_passage_json_bytes: Buffer.byteLength(json, "utf8"),
           final_passage_text_bytes: Buffer.byteLength(text, "utf8"),
-          final_passage_sha256: fieldContractSha256(json),
-          final_passage_text_sha256: fieldContractSha256(text),
+          final_passage_stamp: structuralStamp("pm-v1", json),
+          final_passage_text_stamp: structuralStamp("pm-v1", text),
           enrichment_retention_bytes: recallRetentionBytes(byEntryKey)
         }
       };
@@ -1273,7 +1271,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
             start_byte: outsideStart,
             end_byte: outsideEnd,
             bytes: 12,
-            text_sha256: fieldContractSha256(outsideText)
+            text_stamp: structuralStamp("pm-v1", outsideText)
           }
         }
       ]
@@ -1452,7 +1450,6 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     );
     const { preparedDeliveryId } = await import("../../../recall/runtime/index-continuation.js");
     const { recallRetentionBytes } = await import("../../../recall/runtime/recall-execution-retention.js");
-    const { fieldContractSha256 } = await import("../../../shared/field-hash.js");
     const { projectPassageRecallResponse, renderPassageRecallText } = await import("@do-soul/alaya-protocol");
 
     // Helper simulating retained_source_chunks (4096-byte UTF-8-aligned single-chunk reads).
@@ -1572,8 +1569,8 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
           ...boundsFix.capture.representation,
           final_passage_json_bytes: Buffer.byteLength(json, "utf8"),
           final_passage_text_bytes: Buffer.byteLength(text, "utf8"),
-          final_passage_sha256: fieldContractSha256(json),
-          final_passage_text_sha256: fieldContractSha256(text),
+          final_passage_stamp: structuralStamp("pm-v1", json),
+          final_passage_text_stamp: structuralStamp("pm-v1", text),
           enrichment_retention_bytes: Object.keys(byEntryKey).length === 0 ? 0 : recallRetentionBytes(byEntryKey)
         }
       };
@@ -1675,7 +1672,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
             start_byte: 600,
             end_byte: 601,
             bytes: 1,
-            text_sha256: fieldContractSha256(validSliceText)
+            text_stamp: structuralStamp("pm-v1", validSliceText)
           }
         }
       ]
@@ -1698,7 +1695,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
     }
     const actualAttempt = boundsFix.capture.attempts[0]!;
     expect(boundsFix.capture.allowance.max_total_tokens - boundsFix.capture.settled_base.used_row_bytes).toBe(2496);
-    expect(boundsFix.capture.allowance.max_encoded_bytes - boundsFix.capture.settled_base.bytes).toBe(494999);
+    expect(boundsFix.capture.allowance.max_encoded_bytes - boundsFix.capture.settled_base.bytes).toBe(495149);
     expect(actualAttempt).toMatchObject({ open_at: 600, tried_caps: [768],
       read_window: { content_start: 536, content_end: 1368, bytes_read: 832 }, accepted_fragment: expect.any(Object) });
     const settledOpen = { [boundsFix.entryKey]: { open_at: 600 } };
@@ -1814,7 +1811,7 @@ describe("passage match enrichment (open_at + 3B inline ladder)", () => {
             start_byte: 535,
             end_byte: 610,
             bytes: 75,
-            text_sha256: fieldContractSha256(oobFragText)
+            text_stamp: structuralStamp("pm-v1", oobFragText)
           }
         }
       ]

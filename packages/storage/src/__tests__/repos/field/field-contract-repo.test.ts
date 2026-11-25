@@ -1,5 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
-import type { StorageDatabase } from "../../../sqlite/db.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import BetterSqlite3 from "better-sqlite3";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { initDatabase, StorageDatabase } from "../../../sqlite/db.js";
 import {
   SqliteFieldCausalUsageRepo,
   SqliteFieldDerivationJobRepo,
@@ -251,6 +255,212 @@ describe("field contract repos", () => {
     const empty = records.listPage("workspace-1", { limit: 0 });
     expect(empty.rows).toEqual([]);
     expect(empty.truncated).toBe(true);
+  });
+
+  it("enforces a monotonic causal watermark ratchet in activatePointer and collects retired generations oldest-first", () => {
+    const { generations } = createRepos();
+    const g0 = generations.insert(hashedGeneration("workspace-1", "event-0", "shadow"));
+    const g1 = generations.insert(hashedGeneration("workspace-1", "event-1", "verified"));
+    const g2 = generations.insert(hashedGeneration("workspace-1", "event-2", "verified"));
+    const g3 = generations.insert(hashedGeneration("workspace-1", "event-3", "verified"));
+
+    expect(generations.activatePointer({
+      workspace_id: "workspace-1",
+      active_generation_id: g1.generation_id,
+      activated_at: "2026-08-16T00:01:00.000Z"
+    }).active_generation_id).toBe(g1.generation_id);
+
+    expect(generations.activatePointer({
+      workspace_id: "workspace-1",
+      active_generation_id: g2.generation_id,
+      activated_at: "2026-08-16T00:02:00.000Z"
+    }).active_generation_id).toBe(g2.generation_id);
+
+    // Re-activating the currently pointed generation is idempotent.
+    expect(generations.activatePointer({
+      workspace_id: "workspace-1",
+      active_generation_id: g2.generation_id,
+      activated_at: "2026-08-16T00:03:00.000Z"
+    }).active_generation_id).toBe(g2.generation_id);
+
+    // Even if an earlier-inserted generation is promoted to verified later, moving backward fails with CONFLICT.
+    generations.persistStatus("workspace-1", g0.generation_id, "verified");
+    expect(() => generations.activatePointer({
+      workspace_id: "workspace-1",
+      active_generation_id: g0.generation_id,
+      activated_at: "2026-08-16T00:04:00.000Z"
+    })).toThrow(/ratchet cannot move backward/u);
+    expect(generations.readActive("workspace-1")?.generation_id).toBe(g2.generation_id);
+    expect(generations.readPinned("workspace-1", g1.generation_id)?.status).toBe("retired");
+
+    generations.activatePointer({
+      workspace_id: "workspace-1",
+      active_generation_id: g3.generation_id,
+      activated_at: "2026-08-16T00:05:00.000Z"
+    });
+    expect(generations.collectRetired("workspace-1", "2026-08-16T00:06:00.000Z"))
+      .toEqual([g1.generation_id, g2.generation_id]);
+  });
+
+  it("caches verified generation tuples across readPinned while rejecting out-of-band SQL tampering", () => {
+    const database = openFieldDatabase();
+    tracked.add(database);
+    const shaSpy = vi.fn(fieldSha256);
+    const generations = new SqliteFieldProjectionGenerationRepo(database, shaSpy);
+    const g1 = generations.insert(hashedGeneration("workspace-1", "event-cache-1", "verified"));
+    const callsAfterInsert = shaSpy.mock.calls.length;
+
+    expect(generations.readPinned("workspace-1", g1.generation_id)).toEqual(g1);
+    expect(generations.readPinned("workspace-1", g1.generation_id)).toEqual(g1);
+    expect(shaSpy).toHaveBeenCalledTimes(callsAfterInsert);
+
+    database.connection.prepare(
+      "UPDATE projection_generations SET operator_versions_json = '[]' WHERE workspace_id = ? AND generation_id = ?"
+    ).run("workspace-1", g1.generation_id);
+    expect(() => generations.readPinned("workspace-1", g1.generation_id)).toThrow(/operator|manifest|identity/u);
+  });
+
+  it("never reuses generation_seq after collectRetired + VACUUM, blocks stale causal watermarks, and compares >53-bit integers in SQL", () => {
+    const dir = mkdtempSync(join(tmpdir(), "alaya-gen-watermark-"));
+    try {
+      const dbPath = join(dir, "field.db");
+      const database = initDatabase({ filename: dbPath });
+      tracked.add(database);
+      database.connection.prepare(`
+        INSERT INTO workspaces (
+          workspace_id, name, root_path, workspace_kind, default_engine_binding,
+          workspace_state, created_at, archived_at, default_engine_class
+        ) VALUES ('workspace-1', 'ws1', '/tmp/ws1', 'local_repo', NULL, 'active', '2026-08-16T00:00:00.000Z', NULL, NULL)
+      `).run();
+      const generations = new SqliteFieldProjectionGenerationRepo(database, fieldSha256);
+
+      const g1 = generations.insert(hashedGeneration("workspace-1", "ev-1", "verified"), {
+        source_event_seq: 10n,
+        workspace_gov_seq: 2n,
+        temporal_gov_seq: 1n
+      });
+      const g2 = generations.insert(hashedGeneration("workspace-1", "ev-2", "verified"), {
+        source_event_seq: 20n,
+        workspace_gov_seq: 3n,
+        temporal_gov_seq: 1n
+      });
+
+      generations.activatePointer({
+        workspace_id: "workspace-1",
+        active_generation_id: g1.generation_id,
+        activated_at: "2026-08-16T00:01:00.000Z"
+      });
+      generations.activatePointer({
+        workspace_id: "workspace-1",
+        active_generation_id: g2.generation_id,
+        activated_at: "2026-08-16T00:02:00.000Z"
+      });
+
+      // Retire, delete g1, and VACUUM; clock sequence must never reset or be reused.
+      expect(generations.collectRetired("workspace-1", "2026-08-16T00:03:00.000Z"))
+        .toEqual([g1.generation_id]);
+      database.connection.exec("VACUUM");
+
+      // Stale source_event_seq (< 20) must be rejected with CONFLICT even though generation_seq=3 > 2.
+      const staleSource = generations.insert(hashedGeneration("workspace-1", "ev-stale", "verified"), {
+        source_event_seq: 15n,
+        workspace_gov_seq: 4n,
+        temporal_gov_seq: 1n
+      });
+      const wmStale = database.connection.prepare(
+        "SELECT CAST(generation_seq AS TEXT) AS seq FROM field_projection_watermarks WHERE workspace_id = ? AND generation_id = ?"
+      ).get("workspace-1", staleSource.generation_id) as { seq: string };
+      expect(wmStale.seq).toBe("3");
+      expect(() => generations.activatePointer({
+        workspace_id: "workspace-1",
+        active_generation_id: staleSource.generation_id,
+        activated_at: "2026-08-16T00:04:00.000Z"
+      })).toThrow(/ratchet cannot move backward/u);
+
+      // Post-retraction generation with advanced causal watermarks activates cleanly.
+      const postRetraction = generations.insert(hashedGeneration("workspace-1", "ev-retract", "verified"), {
+        source_event_seq: 25n,
+        workspace_gov_seq: 4n,
+        temporal_gov_seq: 2n
+      });
+      expect(generations.activatePointer({
+        workspace_id: "workspace-1",
+        active_generation_id: postRetraction.generation_id,
+        activated_at: "2026-08-16T00:05:00.000Z"
+      }).active_generation_id).toBe(postRetraction.generation_id);
+
+      // 64-bit integer precision > Number.MAX_SAFE_INTEGER (9007199254740992 vs 9007199254740993).
+      database.connection.prepare(
+        "UPDATE field_projection_watermark_clock SET last_generation_seq = 9007199254740992 WHERE workspace_id = 'workspace-1'"
+      ).run();
+      const bigCurrent = generations.insert(hashedGeneration("workspace-1", "ev-big-1", "verified"), {
+        source_event_seq: 30n,
+        workspace_gov_seq: 5n,
+        temporal_gov_seq: 2n
+      });
+      const bigNext = generations.insert(hashedGeneration("workspace-1", "ev-big-2", "verified"), {
+        source_event_seq: 30n,
+        workspace_gov_seq: 5n,
+        temporal_gov_seq: 2n
+      });
+      generations.activatePointer({
+        workspace_id: "workspace-1",
+        active_generation_id: bigNext.generation_id,
+        activated_at: "2026-08-16T00:06:00.000Z"
+      });
+      // bigCurrent (9007199254740993) < bigNext (9007199254740994): in 53-bit JS Number both round to 9007199254740992/94; SQL catches 9007199254740993 < 9007199254740994 accurately!
+      expect(() => generations.activatePointer({
+        workspace_id: "workspace-1",
+        active_generation_id: bigCurrent.generation_id,
+        activated_at: "2026-08-16T00:07:00.000Z"
+      })).toThrow(/ratchet cannot move backward/u);
+
+      // Verify read-only SQLite connection initializes and reads without throwing.
+      const roConn = new BetterSqlite3(dbPath, { readonly: true });
+      const roDb = new StorageDatabase(dbPath, roConn);
+      tracked.add(roDb);
+      const roRepo = new SqliteFieldProjectionGenerationRepo(roDb, fieldSha256);
+      expect(roRepo.readActive("workspace-1")?.generation_id).toBe(bigNext.generation_id);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not poison verifiedGenerations on failed insert and distinguishes null-byte field boundaries", () => {
+    const database = openFieldDatabase();
+    tracked.add(database);
+    const shaSpy = vi.fn(fieldSha256);
+    const generations = new SqliteFieldProjectionGenerationRepo(database, shaSpy);
+
+    // Nonexistent workspace causes FK failure on SQLite INSERT.
+    const missingWsRow = hashedGeneration("missing-workspace", "ev-fk", "verified");
+    expect(() => generations.insert(missingWsRow)).toThrow();
+
+    // Seed workspace and verify it is NOT falsely treated as already cached without verification or DB persistence.
+    database.connection.prepare(`
+      INSERT INTO workspaces (
+        workspace_id, name, root_path, workspace_kind, default_engine_binding,
+        workspace_state, created_at, archived_at, default_engine_class
+      ) VALUES ('missing-workspace', 'mw', '/tmp/mw', 'local_repo', NULL, 'active', '2026-08-16T00:00:00.000Z', NULL, NULL)
+    `).run();
+    expect(generations.readPinned("missing-workspace", missingWsRow.generation_id)).toBeNull();
+
+    // Null-byte boundaries across fields cannot collide in verifiedGenerations cache.
+    const insertWorkspace = database.connection.prepare(`
+      INSERT INTO workspaces (
+        workspace_id, name, root_path, workspace_kind, default_engine_binding,
+        workspace_state, created_at, archived_at, default_engine_class
+      ) VALUES (?, ?, ?, 'local_repo', NULL, 'active', '2026-08-16T00:00:00.000Z', NULL, NULL)
+    `);
+    insertWorkspace.run("a\0b", "ab", "/tmp/ab");
+    insertWorkspace.run("a", "a", "/tmp/a");
+    const left = generations.insert(hashedGeneration("a\0b", "c", "verified"));
+    const right = hashedGeneration("a", "b\0c", "verified");
+    const callsBefore = shaSpy.mock.calls.length;
+    generations.insert(right);
+    expect(shaSpy.mock.calls.length).toBeGreaterThan(callsBefore);
+    expect(generations.readPinned("a\0b", left.generation_id)).toEqual(left);
+    expect(generations.readPinned("a", right.generation_id)).toEqual(right);
   });
 });
 

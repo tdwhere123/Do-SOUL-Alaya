@@ -3,9 +3,9 @@ import {
   projectPassageRecallResponse,
   renderPassageRecallText,
   sourceEvidenceRootKey,
+  structuralStamp,
   type IndexEntry
 } from "@do-soul/alaya-protocol";
-import { fieldContractSha256 } from "../../shared/field-hash.js";
 import type { encodeRecallPageResponse } from "./recall-page-encoding.js";
 import type { RecallPageFit } from "./recall-page-fit.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
@@ -142,7 +142,7 @@ export function enrichSettledPassagePage(input: EnrichSettledPassageInput): Read
 }
 
 type UnhashedAttempt = Omit<PassagePageEnrichmentAttempt, "accepted_fragment"> & Readonly<{
-  readonly accepted_fragment?: Omit<NonNullable<PassagePageEnrichmentAttempt["accepted_fragment"]>, "text_sha256">;
+  readonly accepted_fragment?: Omit<NonNullable<PassagePageEnrichmentAttempt["accepted_fragment"]>, "text_stamp">;
 }>;
 
 function safeProcessEntry(params: Parameters<typeof processEntryForEnrichment>[0]): UnhashedAttempt | undefined {
@@ -196,7 +196,7 @@ function buildPassageEnrichmentCapture(params: Readonly<{
       ...attempt,
       accepted_fragment: {
         ...accepted_fragment,
-        text_sha256: fieldContractSha256(enrichmentByEntryKey[attempt.entry_key]!.extra_fragments![0]!.text)
+        text_stamp: structuralStamp("pm-v1", enrichmentByEntryKey[attempt.entry_key]!.extra_fragments![0]!.text)
       }
     }),
     representation: {
@@ -206,8 +206,8 @@ function buildPassageEnrichmentCapture(params: Readonly<{
       first_recorded_message_only: firstRecordedMessageOnly,
       final_passage_json_bytes: finalPassageJsonBytes,
       final_passage_text_bytes: finalPassageTextBytes,
-      final_passage_sha256: fieldContractSha256(finalPassageJson),
-      final_passage_text_sha256: fieldContractSha256(finalPassageText),
+      final_passage_stamp: structuralStamp("pm-v1", finalPassageJson),
+      final_passage_text_stamp: structuralStamp("pm-v1", finalPassageText),
       enrichment_retention_bytes: tracker.retainedEnrichmentBytes
     }
   };

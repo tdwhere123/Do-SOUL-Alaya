@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ConditionalFieldIdSchema, SchemaVersionSchema, Sha256DigestSchema } from "./common.js";
+import { ConditionalFieldIdSchema, SchemaVersionSchema, SnapshotIdSchema } from "./common.js";
 import { IsoDatetimeStringSchema } from "../../shared/schema-primitives.js";
 import { RecallTargetRefSchema } from "./product-identity.js";
 
@@ -14,7 +14,7 @@ const UsageReportBaseSchema = z
     exposure: UsageExposureSchema,
     reported_use: UsageReportedUseSchema,
     query_id: ConditionalFieldIdSchema.optional(),
-    snapshot_id: Sha256DigestSchema.optional(),
+    snapshot_id: SnapshotIdSchema.optional(),
     interpretation_id: ConditionalFieldIdSchema.optional(),
     as_of: IsoDatetimeStringSchema.optional(),
     object_id: ConditionalFieldIdSchema.optional(),

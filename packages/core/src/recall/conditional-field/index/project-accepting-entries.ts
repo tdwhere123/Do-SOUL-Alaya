@@ -24,7 +24,7 @@ import {
 } from "./facet-visit-accounting.js";
 import {
   PROJECTION_CURSOR,
-  indexEntryRevision,
+  revisionMatchesEntry,
   sortFieldValues,
   type EmittedRevisions
 } from "../../runtime/index-continuation.js";
@@ -70,7 +70,10 @@ export function acceptingEntries(
   let groundingDeferred = false;
   const policy = input.view.enumeration_policy ?? "canonical";
   const cursorMatch = PROJECTION_CURSOR.exec(input.prior_continuation?.cursor ?? "");
-  const start = emitted !== undefined && Object.keys(emitted).length > 0
+  const hasDeliveryHistory = (emitted !== undefined && Object.keys(emitted).length > 0)
+    || Object.keys(input.delivered_product_states ?? committedProductStatesOf(input.prior_continuation) ?? {}).length > 0
+    || (input.revision_allocator?.next_revision_ordinal ?? 1) > 1;
+  const start = hasDeliveryHistory
     ? 0
     : input.projection_scan_offset
       ?? Number(cursorMatch?.[1] ?? 0);
@@ -208,7 +211,7 @@ function scanAcceptingValues(scan: {
       truncated = true;
       break;
     }
-    if (entry !== null && input.delivered_entry_revisions?.[key] === indexEntryRevision(entry)) {
+    if (entry !== null && revisionMatchesEntry(input.delivered_entry_revisions?.[key], entry)) {
       next += 1; facet = { ...facet, scan_offset: 0 };
       continue;
     }
@@ -274,7 +277,7 @@ function productUnchanged(
 ): boolean {
   const previous = input.delivered_product_states?.[key]
     ?? committedProductStatesOf(input.prior_continuation)?.[key];
-  if (previous === undefined) return prior === indexEntryRevision(entry);
+  if (previous === undefined) return revisionMatchesEntry(prior, entry);
   return productUpdatesBetween(
     productStateKeyFromIndexEntry(entry),
     previous,

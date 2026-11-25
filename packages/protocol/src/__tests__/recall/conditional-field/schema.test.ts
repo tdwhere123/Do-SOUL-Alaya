@@ -35,6 +35,7 @@ import {
   RepresentationDecisionSchema,
   RequestBudgetSchema,
   Sha256HexSchema,
+  SnapshotIdSchema,
   SnapshotReadLeaseSchema,
   capContractId,
   formatConditionalFieldDigest
@@ -526,6 +527,17 @@ describe("conditional-field transfer identity and request coverage", () => {
       capability: "a".repeat(64),
       emitted_revisions: { "product-1": "rev-1" }
     }).capability).toBe("a".repeat(64));
+    expect(ContinuationSchema.parse({
+      ...base,
+      snapshot_id: "snap:v1:ws:rev:2026-01-01T00:00:00.000Z",
+      capability: "cap_0123456789abcdef0123456789abcdef"
+    }).capability).toBe("cap_0123456789abcdef0123456789abcdef");
+    expect(SnapshotIdSchema.safeParse("snap:v1:ws:rev").success).toBe(true);
+    expect(SnapshotIdSchema.safeParse(`sha256:${"b".repeat(64)}`).success).toBe(true);
+    expect(SnapshotIdSchema.safeParse("").success).toBe(false);
+    expect(SnapshotIdSchema.safeParse(" snap:v1:ws").success).toBe(false);
+    expect(SnapshotIdSchema.safeParse("snap:v1:ws ").success).toBe(false);
+    expect(SnapshotIdSchema.safeParse("   ").success).toBe(false);
     expect(EMITTED_REVISIONS_MAX).toBe(4096);
     const tooMany: Record<string, string> = {};
     for (let index = 0; index <= EMITTED_REVISIONS_MAX; index += 1) {

@@ -1,9 +1,9 @@
 import {
-  ConditionalFieldSha256DigestSchema,
   QueryHoleSchema,
   QueryHypothesisSchema,
   QueryProgramSchema,
   RequestBudgetSchema,
+  SnapshotIdSchema,
   type QueryHole,
   type QueryHypothesis,
   type QueryInterpretation,
@@ -103,7 +103,7 @@ export type OrdinaryLanguageCompileInput = CompileCommon & Readonly<{
 export type QueryCompileInput = TypedQueryCompileInput | OrdinaryLanguageCompileInput;
 
 export function compileConditionalFieldQuery(input: QueryCompileInput): QueryInterpretation {
-  const snapshot = ConditionalFieldSha256DigestSchema.safeParse(input.snapshot_id);
+  const snapshot = SnapshotIdSchema.safeParse(input.snapshot_id);
   if (!snapshot.success) {
     throw new Error("conditional-field query snapshot_id is invalid");
   }

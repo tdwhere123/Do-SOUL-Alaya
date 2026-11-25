@@ -1,9 +1,8 @@
-import { createHash } from "node:crypto";
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   SNAPSHOT_PIN_NATIVE_WORK,
   QueryViewSchema,
-  formatConditionalFieldDigest,
+  structuralStamp,
   type Continuation,
   type BoundedActiveConstraintsResult,
   type InformationIndex,
@@ -662,11 +661,10 @@ export function snapshotIdFromPin(
   workspaceId: string,
   pin: Readonly<{ readonly source_revision: string; readonly applied_at?: string }> | undefined
 ): string {
-  const revision = pin?.source_revision ?? "unpinned";
-  const appliedAt = pin?.applied_at ?? "";
-  return formatConditionalFieldDigest(
-    createHash("sha256").update(`${workspaceId}\0${revision}\0${appliedAt}`, "utf8").digest("hex")
-  );
+  const tuple = pin === undefined
+    ? ["unpinned", workspaceId]
+    : ["pinned", workspaceId, pin.source_revision, pin.applied_at ?? null];
+  return structuralStamp("snap:v1", JSON.stringify(tuple));
 }
 
 function captureRequestSnapshot(

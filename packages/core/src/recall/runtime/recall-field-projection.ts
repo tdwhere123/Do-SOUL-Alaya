@@ -520,6 +520,7 @@ function projectMembershipCandidate(context: ProjectionContext) {
     delivered_product_ids: new Set(Object.keys(projectionProgress.delivered_entries)),
     delivered_entry_revisions: projectionProgress.delivered_entries,
     delivered_product_states: projectionProgress.delivered_products,
+    revision_allocator: projectionProgress.revision_allocator,
     on_projection_progress: (offset, facet) => {
       projectionProgress = { ...projectionProgress, offset,
         ...(facet === undefined ? {} : { facet_offset: facet.scan_offset, facet_index: facet.index }) };

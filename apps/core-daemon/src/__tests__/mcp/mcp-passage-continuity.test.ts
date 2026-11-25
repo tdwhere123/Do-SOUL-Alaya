@@ -23,6 +23,7 @@ import {
   canonicalJson,
   renderPassageToolOutputText,
   sourceStatementArtifact,
+  structuralStamp,
   hashContentDigest,
   hashSourceRecordId,
   type BoundSourceStatement
@@ -303,7 +304,7 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         const page1Text = (page1Call.content as Array<{ type: string; text: string }>)[0]!.text;
         expect(page1Text).toBe(renderPassageToolOutputText(page1));
 
-        // Verify byte-for-byte JSON & text SHA-256 parity between real stdio delivery (with S1 continuity, directory,
+        // Verify byte-for-byte JSON & text stamp parity between real stdio delivery (with S1 continuity, directory,
         // and quoted Melanie attribution) and worker settlement reconciliation + replay verification!
         const {
           reconcileSettledPassageEnrichmentCapture,
@@ -325,8 +326,8 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           page1Attempt!.request,
           page1Attempt!.request_digest
         );
-        expect(page1Reconciled.representation.final_passage_sha256).toBe(fieldContractSha256(JSON.stringify(page1)));
-        expect(page1Reconciled.representation.final_passage_text_sha256).toBe(fieldContractSha256(page1Text));
+        expect(page1Reconciled.representation.final_passage_stamp).toBe(structuralStamp("pm-v1", JSON.stringify(page1)));
+        expect(page1Reconciled.representation.final_passage_text_stamp).toBe(structuralStamp("pm-v1", page1Text));
         const meter = new SourceSemanticResourceLedger(page1Attempt.allowance);
         const fit = fitProjectedRecallPage({
           index: page1Attempt.index, previews: new Map(page1Attempt.previews), metadata: page1Attempt.metadata,

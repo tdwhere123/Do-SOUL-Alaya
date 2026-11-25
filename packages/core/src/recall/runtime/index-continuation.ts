@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
@@ -9,6 +9,8 @@ import {
   reachableMilligradesOf,
   sharedProductIdentity,
   sameSourceEvidenceRoot,
+  structuralStamp,
+  structuralStampHex,
   type RecallTargetRef,
   type Continuation,
   type EnumerationPolicy,
@@ -16,8 +18,7 @@ import {
   type FieldValue,
   type IndexEntry,
   type InformationIndex,
-  type ProductUpdate,
-  type ProductUpdateKind
+  type ProductUpdate
 } from "@do-soul/alaya-protocol";
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import {
@@ -27,7 +28,15 @@ import {
 import { compareText } from "../../shared/compare-text.js";
 import { stableStringify } from "../../shared/stable-stringify.js";
 import { CoreError } from "../../shared/errors.js";
-import { assertCommittedLedgerCapacity, type EmittedProductLedger } from "../conditional-field/index/product-component-diff.js";
+import {
+  allocateRevisionEntryMap,
+  allocateSingleProductUpdate,
+  indexEntryContentStamp,
+  revisionRatchetOrdinal,
+  stripRevisionRatchetPrefix,
+  type EmittedProductLedger,
+  type RevisionAllocatorState
+} from "../conditional-field/index/product-component-diff.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import { recallExecutionRetention, recallRetentionBytes } from "./recall-execution-retention.js";
 import {
@@ -51,7 +60,6 @@ const FIELD_EXECUTIONS = new WeakMap<FieldEngineState, string>();
 const REQUEST_EXECUTIONS = new WeakMap<ConditionalFieldRecallRequest, string>();
 type RetainedField = Readonly<{
   state: FieldEngineState;
-  token_digest: string;
   issued: Continuation;
   purpose: "membership" | "payload_only";
 }>;
@@ -71,9 +79,15 @@ export type IssuedDelivery = Readonly<{
 }>;
 
 export function indexEntryRevision(entry: IndexEntry): string {
-  const { target, ...membership } = entry;
-  const { span: _span, ...root } = target.kind === "source_evidence" ? target : { ...target, span: undefined };
-  return createHash("sha256").update(stableStringify({ ...membership, target: root })).digest("hex");
+  return indexEntryContentStamp(entry);
+}
+
+export function revisionRatchetStep(revision: string | undefined): number {
+  return revisionRatchetOrdinal(revision);
+}
+
+export function revisionMatchesEntry(revision: string | undefined, entry: IndexEntry): boolean {
+  return revision !== undefined && stripRevisionRatchetPrefix(revision) === indexEntryRevision(entry);
 }
 
 export function productIdOfEntry(entry: IndexEntry): string {
@@ -136,26 +150,18 @@ export function emittedRevisionsOf(input: Readonly<{
 
 export function mergeCommittedRevisions(
   prior: EmittedRevisions,
-  entries: readonly IndexEntry[]
+  entries: readonly IndexEntry[],
+  minRatchet = 0
 ): Record<string, string> {
-  const next = { ...prior };
-  for (const entry of entries) {
-    next[productIdOfEntry(entry)] = indexEntryRevision(entry);
-  }
-  assertCommittedLedgerCapacity(next);
-  return next;
+  return allocateRevisionEntryMap(prior, entries, minRatchet);
 }
 
-export function productUpdateFor(entry: IndexEntry, previousRevision: string | undefined): ProductUpdate {
-  return {
-    schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
-    product: productStateKeyFromIndexEntry(entry),
-    update_kind: updateKindFor(entry, previousRevision),
-    revision: indexEntryRevision(entry),
-    ...(previousRevision === undefined || previousRevision.length === 0
-      ? {}
-      : { previous_revision: previousRevision })
-  };
+export function productUpdateFor(
+  entry: IndexEntry,
+  previousRevision: string | undefined,
+  minRatchet = 0
+): ProductUpdate {
+  return allocateSingleProductUpdate(entry, previousRevision, minRatchet);
 }
 
 export function missingEmittedIdentities(
@@ -179,7 +185,7 @@ export function resumeDigest(cursor: string): string | undefined {
 }
 
 export function identityDigest(keys: readonly string[]): string {
-  return createHash("sha256").update(keys.join("\n")).digest("hex");
+  return structuralStampHex("id", JSON.stringify(keys));
 }
 
 export function continuationCursorInvalid(input: Readonly<{
@@ -237,10 +243,13 @@ export function resumeIndexProjection(state: FieldEngineState, snapshot: FieldSn
   const prior = state.projection_progress;
   const same = prior !== undefined && references.every((reference, index) => reference === prior.input_references[index]);
   const generation = (prior?.generation ?? 0) + (same ? 0 : 1);
+  const revision_ratchet = Math.max(prior?.revision_ratchet ?? 0, generation);
   return {
     revision: `projection-generation:${generation}`,
     input_references: references,
     generation,
+    revision_ratchet,
+    ...(prior?.revision_allocator === undefined ? {} : { revision_allocator: prior.revision_allocator }),
     offset: same ? prior!.offset : 0,
     delivered_entries: prior?.delivered_entries ?? {},
     ...(prior?.delivered_products === undefined ? {} : { delivered_products: prior.delivered_products }),
@@ -253,12 +262,25 @@ export function retainCommittedRevisions(
   progress: ProjectionProgress,
   committed: EmittedRevisions,
   first: boolean,
-  products?: EmittedProductLedger
+  products?: EmittedProductLedger,
+  allocator?: RevisionAllocatorState
 ): Readonly<{ progress: ProjectionProgress; bytes: number }> {
   const bytes = revisionRetentionBytes(progress.delivered_entries, committed, first);
+  const maxEntryStep = Object.values(committed).reduce((max, rev) => Math.max(max, revisionRatchetStep(rev)), 0);
+  const nextAllocator = allocator ?? progress.revision_allocator;
+  const changed = Object.keys(committed).some((key) => progress.delivered_entries[key] !== committed[key])
+    || Object.keys(progress.delivered_entries).some((key) => committed[key] === undefined);
+  const revision_ratchet = Math.max(
+    progress.revision_ratchet ?? 0,
+    progress.generation,
+    maxEntryStep,
+    (nextAllocator?.next_revision_ordinal ?? 1) - 1
+  ) + (changed ? 1 : 0);
   return {
     progress: {
       ...progress,
+      revision_ratchet,
+      ...(nextAllocator === undefined ? {} : { revision_allocator: nextAllocator }),
       delivered_entries: committed,
       ...(products === undefined ? {} : { delivered_products: products })
     },
@@ -301,18 +323,27 @@ export function rememberIssuedDelivery(input: Readonly<{
     surfaces: input.surfaces,
     ...(input.request == null ? {} : { request: input.request })
   };
+  const capabilities: Record<string, string> = {};
+  if (input.request?.capability !== undefined) {
+    capabilities[input.request.continuation_id] = input.request.capability;
+  }
+  if (input.index.continuation?.capability !== undefined) {
+    capabilities[input.index.continuation.continuation_id] = input.index.continuation.capability;
+  }
   recallExecutionRetention.set(`page:${input.request_digest}`, { execution: input.query_key,
     deadline: input.deadline,
     workspace: input.workspace ?? recallExecutionRetention.workspaceFor(input.query_key), bytes: recallRetentionBytes(issued),
     handles: [delivery_id, ...(input.request == null ? [] : [input.request.continuation_id]),
-      ...(input.index.continuation === null ? [] : [input.index.continuation.continuation_id])], value: issued });
+      ...(input.index.continuation === null ? [] : [input.index.continuation.continuation_id])],
+    ...(Object.keys(capabilities).length === 0 ? {} : { capabilities }),
+    value: issued });
   return delivery_id;
 }
 
 export function preparedDeliveryId(requestDigest: string, index: InformationIndex): string {
-  return createHash("sha256").update(JSON.stringify([
+  return structuralStampHex("dlv", JSON.stringify([
     requestDigest, index.query_id, index.snapshot_id, index.entries.map(productIdOfEntry)
-  ])).digest("hex").slice(0, 32);
+  ]));
 }
 
 export function bindIssuedDeliveryId(index: InformationIndex, deliveryId: string): void {
@@ -343,7 +374,8 @@ export function deliveredPayloadEntry(queryKey: string, target: RecallTargetRef)
 export function assertMembershipContinuation(continuation: Continuation | null | undefined): void {
   if (continuation == null) return;
   const retained = lookupResume(continuation);
-  if (retained?.purpose === "payload_only" && retained.token_digest === continuationDigest(continuation)) {
+  if (retained?.purpose === "payload_only" && continuationCapabilityMatches(continuation)
+    && !issuedContinuationTampered(continuation, retained.issued)) {
     throw new CoreError("CONFLICT", "Recall continuation permits source payload expansion only", {
       details: { outcome: "payload_only", resource: "continuation_purpose" }
     });
@@ -385,19 +417,11 @@ export function recallDeliveryIdentity(input: ConditionalFieldRecallRequest) {
   REQUEST_EXECUTIONS.set(input, query_key);
   const base = input.continuation == null ? `${query_key}:root` : input.continuation.continuation_id;
   return { query_key, request_digest: input.payload_continuation === undefined ? base
-    : createHash("sha256").update(stableCanonicalStringify([base, input.payload_continuation])).digest("hex") };
+    : structuralStamp("req", stableCanonicalStringify([base, input.payload_continuation])) };
 }
 
 export function fieldExecutionId(state: FieldEngineState): string | undefined {
   return FIELD_EXECUTIONS.get(state);
-}
-
-function continuationDigest(continuation: Continuation): string {
-  return createHash("sha256").update(JSON.stringify([
-    continuation.schema_version, continuation.continuation_id, continuation.query_id,
-    continuation.snapshot_id, continuation.result_version, continuation.expires_at,
-    continuation.cursor, continuation.interpretation_id, continuation.interpretation_clock
-  ])).digest("hex");
 }
 
 export function rememberField(state: FieldEngineState, continuation: Continuation | null,
@@ -408,12 +432,13 @@ export function rememberField(state: FieldEngineState, continuation: Continuatio
   if (continuation === null) { recallExecutionRetention.delete(key); return; }
   const retained: RetainedField = {
     state,
-    token_digest: continuationDigest(continuation),
     issued: continuation,
     purpose
   };
   recallExecutionRetention.set(key, { execution, workspace, deadline, bytes: recallRetentionBytes(retained),
-    handles: [continuation.continuation_id], value: retained });
+    handles: [continuation.continuation_id],
+    ...(continuation.capability === undefined ? {} : { capabilities: { [continuation.continuation_id]: continuation.capability } }),
+    value: retained });
 }
 
 export function prepareFieldCommit(
@@ -487,13 +512,6 @@ function lookupResume(
     || (continuation.interpretation_id ?? interpretationId
       ?? interpretationIdentity({ interpretation_clock: interpretationClock })) !== retained.issued.interpretation_id) return undefined;
   return retained;
-}
-
-function updateKindFor(entry: IndexEntry, previousRevision: string | undefined): ProductUpdateKind {
-  if (previousRevision === undefined || previousRevision.length === 0) return "proof";
-  if (entry.claim !== "unknown") return "claim";
-  if (entry.explanation_ids.length > 0) return "payload";
-  return "proof";
 }
 
 function canonicalFieldIdentity(value: FieldValue): string {

@@ -81,7 +81,18 @@ export class SqliteIndexedRecallProjection {
 }
 
 function temporalGovernanceIdentity(db: SqliteConnection): string {
-  // Canonical singleton plus its selected generation avoids a workspace-wide scan or timestamp authority.
+  const hasWatermark = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'temporal_governance_watermark' LIMIT 1"
+  ).get() !== undefined;
+  if (hasWatermark) {
+    const watermark = db.prepare(
+      "SELECT epoch, CAST(generation AS TEXT) AS generation FROM temporal_governance_watermark WHERE state_id = 1 LIMIT 1"
+    ).get() as { readonly epoch: string; readonly generation: string } | undefined;
+    if (watermark !== undefined) {
+      return `tgov:${watermark.epoch}:${watermark.generation}`;
+    }
+  }
+  // Legacy read-only snapshot fallback when temporal_governance_watermark is absent.
   const row = db.prepare(`SELECT json_array(
     s.assertion_schema_generation, s.assertion_event_contract_generation, s.projection_schema_generation,
     s.active_projection_generation, s.active_as_of, s.projection_policy_id, s.projection_policy_sha256,

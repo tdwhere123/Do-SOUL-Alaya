@@ -237,6 +237,7 @@ export * from "./workers/auditor-ports.js";
 export * from "./shared/read-error-message.js";
 export { AlayaError, CommittedObjectError, type AlayaErrorOptions } from "./shared/alaya-error.js";
 export { deepFreeze } from "./shared/deep-freeze.js";
+export { structuralStamp, structuralStampHex } from "./shared/structural-stamp.js";
 export { isUniqueConstraintError } from "./shared/sqlite-unique-constraint.js";
 export { hashMemoryContent } from "./shared/memory-content-hash.js";
 export {

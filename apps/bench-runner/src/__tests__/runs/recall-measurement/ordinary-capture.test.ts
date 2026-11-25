@@ -183,6 +183,18 @@ it("admits a 48.0.0 passage archive using compact_v1 wire bytes and rejects comp
   expect(inspected.evidence.calls[0]?.response_state).toBe("success");
 });
 
+it("admits a 48.1.0 passage archive using compact_v2 wire bytes", () => {
+  const v481Root = join(base.root, "compact-v2-passage-48.1.0");
+  cpSync(captures.passage.root, v481Root, { recursive: true });
+  rewritePassageConfig(v481Root, config => {
+    config.protocol_package_version = "48.1.0";
+  });
+  const inspected = inspectOrdinaryRecallObservation(v481Root);
+  expect(inspected).toMatchObject({ closed: true, successfulExposures: 0 });
+  expect(inspected.binding.protocol_package_version).toBe("48.1.0");
+  expect(inspected.evidence.calls[0]?.response_state).toBe("success");
+});
+
 it.each(["result_version", "enumeration_policy", "result_kind_view", "protocol_version", "fragment"] as const)(
   "rejects a negotiated passage page with forged %s and matching physical wire", field => {
     const root = join(base.root, `passage-forged-${field}`);

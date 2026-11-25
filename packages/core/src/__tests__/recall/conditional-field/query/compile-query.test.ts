@@ -21,6 +21,7 @@ import {
   UNSUPPORTED_POLICY_QUERY_ID,
   type QueryMemoryPort
 } from "../../../../recall/conditional-field/query/compile-query.js";
+import { snapshotIdFromPin } from "../../../../recall/runtime/recall-service-runner.js";
 import { UNSUPPORTED_PREDICATE_HOLE_ID } from "../../../../recall/conditional-field/query/source-predicates.js";
 import { decodeSourceFilters, sourceFactsSatisfyFilters } from "../../../../recall/conditional-field/query/ordinary-language.js";
 import {
@@ -95,7 +96,7 @@ describe("conditional-field query compiler", () => {
       interpretation_proposal: deploymentProposal("yesterday's failed deployment"),
       interpretation_clock: INTERPRETATION_CLOCK, snapshot_id: SNAPSHOT_ID, budget: defaultBudget() });
     expect(interpretation.status).toBe("partial");
-    expect(interpretation.query_id).toMatch(/^sha256:[0-9a-f]{64}$/u);
+    expect(interpretation.query_id).toMatch(/^qry:v1:[0-9a-f]{32}$/u);
     expect(interpretation.time_window).toBeUndefined();
     const relations = collectRelations(interpretation.program);
     const anchor = relations.find((relation) => relation.relation_kind === "observed_log");
@@ -181,9 +182,17 @@ describe("conditional-field query compiler", () => {
       text: "yesterday failed deployment",
       interpretation_clock: "2026-09-07T00:00:01.000Z"
     });
-    expect(evening.query_id).toMatch(/^sha256:[0-9a-f]{64}$/u);
-    expect(morning.query_id).toMatch(/^sha256:[0-9a-f]{64}$/u);
+    expect(evening.query_id).toMatch(/^qry:v1:[0-9a-f]{32}$/u);
+    expect(morning.query_id).toMatch(/^qry:v1:[0-9a-f]{32}$/u);
     expect(evening.query_id).not.toBe(morning.query_id);
+    const ratchetSnap = compileConditionalFieldQuery({
+      source: "ordinary",
+      snapshot_id: "snap:v1:7:tg-v1:0123456789abcdef0123456789abcdef",
+      budget: defaultBudget(),
+      text: "yesterday failed deployment",
+      interpretation_clock: "2026-09-07T00:00:01.000Z"
+    });
+    expect(ratchetSnap.snapshot_id).toBe("snap:v1:7:tg-v1:0123456789abcdef0123456789abcdef");
     expect(evening.time_window).toBeUndefined();
     expect(morning.time_window).toBeUndefined();
     const explicit = compileConditionalFieldQuery({
@@ -787,6 +796,40 @@ describe("conditional-field query compiler", () => {
     });
     expect(narrow.query_id).toBe(wide.query_id);
     expect(narrow.interpretation_proposal?.producer_id).toBe("alaya.query.proposal.core.v1");
+  });
+
+  it("distinguishes unpinned vs explicit 'unpinned' source_revision and handles lone UTF-16 surrogates without throwing", () => {
+    const unpinned = snapshotIdFromPin("ws", undefined);
+    const literalUnpinned = snapshotIdFromPin("ws", { source_revision: "unpinned" });
+    expect(unpinned).not.toBe(literalUnpinned);
+    expect(unpinned).toMatch(/^snap:v1:[0-9a-f]{32}$/u);
+    expect(literalUnpinned).toMatch(/^snap:v1:[0-9a-f]{32}$/u);
+
+    const loneA = "\uD800";
+    const loneB = "\uD801";
+    const snapA = snapshotIdFromPin(`ws-${loneA}`, { source_revision: `rev-${loneA}` });
+    const snapB = snapshotIdFromPin(`ws-${loneB}`, { source_revision: `rev-${loneB}` });
+    expect(snapA).not.toBe(snapB);
+
+    const interpA = interpretationIdentity({ interpretation_clock: `2026-09-06T00:00:00.000Z-${loneA}`, model_id: loneA });
+    const interpB = interpretationIdentity({ interpretation_clock: `2026-09-06T00:00:00.000Z-${loneB}`, model_id: loneB });
+    expect(interpA).not.toBe(interpB);
+
+    const compiledA = compileConditionalFieldQuery({
+      source: "ordinary",
+      snapshot_id: snapA,
+      budget: defaultBudget(),
+      text: `query ${loneA}`,
+      interpretation_clock: INTERPRETATION_CLOCK
+    });
+    const compiledB = compileConditionalFieldQuery({
+      source: "ordinary",
+      snapshot_id: snapB,
+      budget: defaultBudget(),
+      text: `query ${loneB}`,
+      interpretation_clock: INTERPRETATION_CLOCK
+    });
+    expect(compiledA.query_id).not.toBe(compiledB.query_id);
   });
 });
 

@@ -16,7 +16,7 @@ import BetterSqlite3 from "better-sqlite3";
 import { fieldContractSha256 } from "@do-soul/alaya-core";
 import { closeCachedDatabase, initDatabase, StorageDatabase } from "@do-soul/alaya-storage";
 import { warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
-import { hashContentDigest, indexEntryCacheKey } from "@do-soul/alaya-protocol";
+import { hashContentDigest, indexEntryCacheKey, structuralStamp } from "@do-soul/alaya-protocol";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
 import { withHistoricalGraph } from "./paired-mcp-graph.test-support.js";
 import { executeOrdinaryRecallEntry } from "../../../runs/recall-measurement/ordinary/ordinary-entry-execution.js";
@@ -634,7 +634,7 @@ it("replays multiple native membership windows and keeps the final page past ten
   const fragment = changed.by_entry_key[entryKey].extra_fragments[0];
   fragment.text = "X".repeat(changed.attempts[0].accepted_fragment.bytes);
   expect(replayEnrichment(equalLenTamper).valid).toBe(false);
-  changed.attempts[0].accepted_fragment.text_sha256 = fieldContractSha256(fragment.text);
+  changed.attempts[0].accepted_fragment.text_stamp = structuralStamp("pm-v1", fragment.text);
   equalLenTamper.page_attempts[0]!.attempts.at(-1)!.passage_enrichment = reconcileSettledPassageEnrichmentCapture(
     changed, changed.by_entry_key, targetAttempt.request, targetAttempt.request_digest);
   expect(replayEnrichment(equalLenTamper)).toEqual({ valid: false, reason: "passage_enrichment attempts differ from producer replay" });
@@ -689,8 +689,8 @@ it("replays multiple native membership windows and keeps the final page past ten
     ...skippedTarget.representation,
     final_passage_json_bytes: Buffer.byteLength(skipOccJson, "utf8"),
     final_passage_text_bytes: Buffer.byteLength(skipOccText, "utf8"),
-    final_passage_sha256: fieldContractSha256(skipOccJson),
-    final_passage_text_sha256: fieldContractSha256(skipOccText),
+    final_passage_stamp: structuralStamp("pm-v1", skipOccJson),
+    final_passage_text_stamp: structuralStamp("pm-v1", skipOccText),
     enrichment_retention_bytes: recallRetentionBytes(skipOccEnrich)
   };
   expect(replayEnrichment(skippedOccSimCapture).valid).toBe(false);
@@ -787,18 +787,18 @@ it("replays multiple native membership windows and keeps the final page past ten
     const liveOutput = page.passage_output!;
     const reconciled = livePassagePool.page_attempts[offset]!.attempts.at(-1)!.passage_enrichment!;
     expect(reconciled.settled_surface?.delivery_id).toBe(liveOutput.delivery_id);
-    expect(reconciled.representation.final_passage_sha256).toBe(fieldContractSha256(JSON.stringify(liveOutput)));
+    expect(reconciled.representation.final_passage_stamp).toBe(structuralStamp("pm-v1", JSON.stringify(liveOutput)));
     const text = page.envelope?.content[0]?.text;
     expect(typeof text).toBe("string");
     if (typeof text === "string") {
-      expect(reconciled.representation.final_passage_text_sha256).toBe(fieldContractSha256(text));
+      expect(reconciled.representation.final_passage_text_stamp).toBe(structuralStamp("pm-v1", text));
     }
   }
   const liveOrder = delivery.observedAccessOrder(livePassagePool);
   const livePassageSim = delivery.simulateRecallDelivery({ ...passageRow, pool_capture: livePassagePool }, liveOrder);
   expect(livePassageSim.pages).toBe(passageQuery.pages.length);
-  expect(livePassageSim.passage_enrichment?.representation.final_passage_sha256).toBe(
-    fieldContractSha256(JSON.stringify(passageQuery.pages.at(-1)!.passage_output))
+  expect(livePassageSim.passage_enrichment?.representation.final_passage_stamp).toBe(
+    structuralStamp("pm-v1", JSON.stringify(passageQuery.pages.at(-1)!.passage_output))
   );
   const changedLivePage = structuredClone(livePassagePool);
   changedLivePage.pages[1]!.passage_output.delivery_id = "unsettled_delivery";

@@ -144,7 +144,47 @@ export function initializeObservableMutationGeneration(db: SqliteConnection): vo
     "source_index_epochs", "source_index_selections", "source_index_generations", "source_index_roots",
     "source_index_dependencies", "source_index_targets", "source_index_text", "source_index_windows",
     "source_index_vectors", "source_index_lexical_selections", "source_index_lexical_generations",
-    "source_index_lexical_targets", "source_index_lexical_projections"]) installMutationTriggers(db, table);
+    "source_index_lexical_targets", "source_index_lexical_projections"]) {
+    installMutationTriggers(db, table);
+  }
+  for (const table of ["projection_erase_barriers", "proof_effect_decisions", "projection_generation_pointer"]) {
+    if (tableExists(db, table)) installMutationTriggers(db, table);
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS temporal_governance_watermark (
+      state_id INTEGER PRIMARY KEY CHECK (state_id = 1),
+      epoch TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (typeof(generation) = 'integer' AND generation >= 0)
+    );
+    INSERT OR IGNORE INTO temporal_governance_watermark(state_id, epoch, generation)
+    VALUES (1, lower(hex(randomblob(16))), 0);
+  `);
+  for (const table of ["temporal_schema_state", "temporal_projection_generations"]) {
+    if (tableExists(db, table)) installTemporalGovernanceTriggers(db, table);
+  }
+}
+
+function tableExists(db: SqliteConnection, table: string): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1").get(table) !== undefined;
+}
+
+function installTemporalGovernanceTriggers(db: SqliteConnection, table: string): void {
+  const columns = (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((column) => column.name);
+  const changed = columns.flatMap((column) => {
+    if (table === "temporal_schema_state" && column === "updated_at") return [];
+    if (table === "temporal_projection_generations" && column === "created_at") return [];
+    const quoted = column.replaceAll('"', '""');
+    if (table === "temporal_projection_generations" && column === "verified_at") {
+      return [`(new."${quoted}" IS NOT NULL) IS NOT (old."${quoted}" IS NOT NULL)`];
+    }
+    return [`new."${quoted}" IS NOT old."${quoted}"`];
+  }).join(" OR ");
+  const writes = "UPDATE temporal_governance_watermark SET generation = generation + 1 WHERE state_id = 1;";
+  for (const [operation, suffix] of [["INSERT", "ai"], ["UPDATE", "au"], ["DELETE", "ad"]] as const) {
+    const name = `temporal_governance_${table}_${suffix}`;
+    db.exec(`DROP TRIGGER IF EXISTS ${name}; CREATE TRIGGER ${name} AFTER ${operation} ON ${table}
+      ${operation === "UPDATE" ? `WHEN ${changed}` : ""} BEGIN ${writes} END;`);
+  }
 }
 
 function installMutationTriggers(db: SqliteConnection, table: string): void {

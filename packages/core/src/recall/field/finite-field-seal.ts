@@ -1,8 +1,15 @@
+import { SnapshotIdSchema, structuralStamp, structuralStampHex } from "@do-soul/alaya-protocol";
 import { stableStringify } from "../../shared/stable-stringify.js";
-import { digestRecallFieldIdentity, type RecallFieldDigest } from "./field-identity.js";
+import { digestRecallFieldIdentity } from "./field-identity.js";
 
 const RECALL_FINITE_FIELD_SEAL_OPERATOR_ID =
   "recall_finite_field_seal_v1";
+
+const PREFIX_STAMPS = Symbol("finite_field_prefix_stamps");
+
+type ObservationsWithPrefixStamps = readonly Readonly<RecallFiniteFieldObservation>[] & {
+  readonly [PREFIX_STAMPS]?: readonly string[];
+};
 
 type RecallFiniteFieldChannelStatus =
   | "complete"
@@ -25,44 +32,61 @@ export type RecallFiniteFieldChannelInput = Readonly<{
 }>;
 
 type RecallFiniteFieldChannelReceipt = RecallFiniteFieldChannelInput & Readonly<{
-  readonly channel_digest: RecallFieldDigest;
+  readonly channel_digest: string;
 }>;
 
 export type RecallFiniteFieldSeal = Readonly<{
   readonly schema_version: 1;
   readonly operator_id: typeof RECALL_FINITE_FIELD_SEAL_OPERATOR_ID;
-  readonly upstream_snapshot_digest: RecallFieldDigest;
+  readonly upstream_snapshot_digest: string;
   readonly channel_catalog: readonly string[];
   readonly channels: readonly Readonly<RecallFiniteFieldChannelReceipt>[];
-  readonly seal_digest: RecallFieldDigest;
+  readonly seal_digest: string;
 }>;
 
 export function createRecallFiniteFieldSeal(params: Readonly<{
-  readonly upstream_snapshot_digest: RecallFieldDigest;
+  readonly upstream_snapshot_digest: string;
   readonly channel_catalog: readonly string[];
   readonly channels: readonly Readonly<RecallFiniteFieldChannelInput>[];
 }>): RecallFiniteFieldSeal {
+  const built = buildValidatedSealBody(params);
+  return Object.freeze({
+    ...built.body,
+    seal_digest: structuralStamp("rseal:v1", stableStringify(built.body))
+  });
+}
+
+function buildValidatedSealBody(params: Readonly<{
+  readonly upstream_snapshot_digest: string;
+  readonly channel_catalog: readonly string[];
+  readonly channels: readonly Readonly<RecallFiniteFieldChannelInput>[];
+}>, legacySha256 = false): Readonly<{
+  readonly body: Readonly<{
+    readonly schema_version: 1;
+    readonly operator_id: typeof RECALL_FINITE_FIELD_SEAL_OPERATOR_ID;
+    readonly upstream_snapshot_digest: string;
+    readonly channel_catalog: readonly string[];
+    readonly channels: readonly Readonly<RecallFiniteFieldChannelReceipt>[];
+  }>;
+}> {
   assertAllowedKeys(params, ["upstream_snapshot_digest", "channel_catalog", "channels"],
     ["upstream_snapshot_digest", "channel_catalog", "channels"],
     "finite field seal input");
-  assertSha256(params.upstream_snapshot_digest, "upstream snapshot digest");
+  assertSnapshotIdentity(params.upstream_snapshot_digest, "upstream snapshot digest");
   const catalog = freezeUniqueIdentities(params.channel_catalog, "channel catalog");
   const inputs = indexChannels(params.channels, catalog);
   const channels = Object.freeze(catalog.map((channelId) =>
-    materializeChannel(inputs.get(channelId)!, params.upstream_snapshot_digest)
+    materializeChannel(inputs.get(channelId)!, params.upstream_snapshot_digest, legacySha256)
   ));
-  const body = Object.freeze({
-    schema_version: 1 as const,
-    operator_id: RECALL_FINITE_FIELD_SEAL_OPERATOR_ID,
-    upstream_snapshot_digest: params.upstream_snapshot_digest,
-    channel_catalog: catalog,
-    channels
-  });
-  const seal = Object.freeze({
-    ...body,
-    seal_digest: digestRecallFieldIdentity(body)
-  });
-  return seal;
+  return {
+    body: Object.freeze({
+      schema_version: 1 as const,
+      operator_id: RECALL_FINITE_FIELD_SEAL_OPERATOR_ID,
+      upstream_snapshot_digest: params.upstream_snapshot_digest,
+      channel_catalog: catalog,
+      channels
+    })
+  };
 }
 
 export function verifyRecallFiniteFieldSeal(seal: RecallFiniteFieldSeal): void {
@@ -84,13 +108,24 @@ export function verifyRecallFiniteFieldSeal(seal: RecallFiniteFieldSeal): void {
       seal.operator_id !== RECALL_FINITE_FIELD_SEAL_OPERATOR_ID) {
     throw new Error("finite field schema or operator mismatch");
   }
-  const rebuilt = createRecallFiniteFieldSeal({
+  if (seal.channels.length !== seal.channel_catalog.length ||
+      seal.channels.some((channel, index) => channel.channel_id !== seal.channel_catalog[index])) {
+    throw new Error("finite field channels must match channel_catalog order");
+  }
+  const useLegacySha256 = seal.seal_digest.startsWith("sha256:");
+  if (!useLegacySha256 && !seal.seal_digest.startsWith("rseal:v1:")) {
+    throw new Error("finite field digest mismatch");
+  }
+  const built = buildValidatedSealBody({
     upstream_snapshot_digest: seal.upstream_snapshot_digest,
     channel_catalog: seal.channel_catalog,
     channels: seal.channels.map(({ channel_digest: _digest, ...channel }) => channel)
-  });
-  if (rebuilt.seal_digest !== seal.seal_digest ||
-      rebuilt.channels.some((channel, index) =>
+  }, useLegacySha256);
+  const expectedDigest = useLegacySha256
+    ? digestRecallFieldIdentity(built.body)
+    : structuralStamp("rseal:v1", stableStringify(built.body));
+  if (expectedDigest !== seal.seal_digest ||
+      built.body.channels.some((channel, index) =>
         channel.channel_digest !== seal.channels[index]?.channel_digest)) {
     throw new Error("finite field digest mismatch");
   }
@@ -103,7 +138,8 @@ export function assertRecallFiniteFieldRefinement(
   verifyRecallFiniteFieldSeal(previous);
   verifyRecallFiniteFieldSeal(next);
   if (previous.upstream_snapshot_digest !== next.upstream_snapshot_digest ||
-      stableStringify(previous.channel_catalog) !== stableStringify(next.channel_catalog)) {
+      previous.channel_catalog.length !== next.channel_catalog.length ||
+      previous.channel_catalog.some((channelId, index) => channelId !== next.channel_catalog[index])) {
     throw new Error("finite field refinement requires one catalog and upstream snapshot");
   }
   previous.channels.forEach((channel, index) =>
@@ -113,19 +149,40 @@ export function assertRecallFiniteFieldRefinement(
 
 function materializeChannel(
   input: Readonly<RecallFiniteFieldChannelInput>,
-  upstreamSnapshotDigest: string
+  upstreamSnapshotDigest: string,
+  legacySha256 = false
 ): RecallFiniteFieldChannelReceipt {
   assertChannel(input);
-  const observations = Object.freeze(input.observations.map((observation) =>
+  const frozenObservations = input.observations.map((observation) =>
     Object.freeze({ ...observation })
-  ));
+  );
+  const stamps: string[] = [structuralStampHex("obs-pfx", "")];
+  for (let i = 0; i < frozenObservations.length; i += 1) {
+    const obs = frozenObservations[i]!;
+    stamps.push(structuralStampHex("obs-pfx", JSON.stringify([
+      stamps[i]!,
+      obs.observation_id,
+      obs.candidate_key,
+      obs.rank
+    ])));
+  }
+  Object.defineProperty(frozenObservations, PREFIX_STAMPS, {
+    value: Object.freeze(stamps),
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
+  const observations = Object.freeze(frozenObservations);
   const body = Object.freeze({ ...input, observations });
+  const digestPayload = {
+    upstream_snapshot_digest: upstreamSnapshotDigest,
+    ...body
+  };
   return Object.freeze({
     ...body,
-    channel_digest: digestRecallFieldIdentity({
-      upstream_snapshot_digest: upstreamSnapshotDigest,
-      ...body
-    })
+    channel_digest: legacySha256
+      ? digestRecallFieldIdentity(digestPayload)
+      : structuralStamp("rseal:v1", stableStringify(digestPayload))
   });
 }
 
@@ -203,11 +260,29 @@ function assertChannelRefinement(
         next.unseen_upper_bound > previous.unseen_upper_bound)) {
     throw new Error("finite field refinement widened depth or unseen bound");
   }
-  const prefix = next.observations.slice(0, previous.observations.length);
-  if (stableStringify(prefix) !== stableStringify(previous.observations) ||
-      (next.depth === previous.depth &&
-        next.observations.length !== previous.observations.length)) {
+  const prevLen = previous.observations.length;
+  if (next.observations.length < prevLen ||
+      (next.depth === previous.depth && next.observations.length !== prevLen)) {
     throw new Error("finite field refinement must preserve the observation prefix");
+  }
+  if (prevLen === 0) return;
+  const prevStamps = (previous.observations as ObservationsWithPrefixStamps)[PREFIX_STAMPS];
+  const nextStamps = (next.observations as ObservationsWithPrefixStamps)[PREFIX_STAMPS];
+  if (prevStamps !== undefined && nextStamps !== undefined) {
+    if (prevStamps[prevLen] !== nextStamps[prevLen]) {
+      throw new Error("finite field refinement must preserve the observation prefix");
+    }
+    return;
+  }
+  for (let i = 0; i < prevLen; i += 1) {
+    const prevObs = previous.observations[i]!;
+    const nextObs = next.observations[i]!;
+    if (prevObs === nextObs) continue;
+    if (prevObs.observation_id !== nextObs.observation_id ||
+        prevObs.candidate_key !== nextObs.candidate_key ||
+        prevObs.rank !== nextObs.rank) {
+      throw new Error("finite field refinement must preserve the observation prefix");
+    }
   }
 }
 
@@ -245,8 +320,8 @@ function isUnit(value: number | null): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
-function assertSha256(value: string, field: string): void {
-  if (!/^sha256:[0-9a-f]{64}$/u.test(value)) throw new Error(`${field} must be sha256`);
+function assertSnapshotIdentity(value: string, field: string): void {
+  if (!SnapshotIdSchema.safeParse(value).success) throw new Error(`${field} must be a valid snapshot identity`);
 }
 
 function assertAllowedKeys(
