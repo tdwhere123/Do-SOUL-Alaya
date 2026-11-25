@@ -106,7 +106,7 @@ export function admitModelMentionProposals(
 type ByteRange = Readonly<{ rel_start: number; rel_end: number }>;
 
 const HAS_TEMPORAL_LEXEME_RE =
-  /(?:\d|\b(?:yesterday|today|tomorrow|tonight|now|currently|recently|lately|ago|last|this|next|past|previous|prior|earlier|later|before|after|since|during|within|second|seconds|minute|minutes|hour|hours|day|days|week|weeks|weekend|weekends|fortnight|month|months|quarter|quarters|season|seasons|year|years|decade|decades|morning|afternoon|evening|night|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|spring|summer|autumn|fall|winter)\b)/iu;
+  /(?:\b(?:19|20)\d{2}s?\b|\b\d{1,4}[-/]\d{1,2}(?:[-/]\d{1,4})?\b|\b\d{1,2}(?::\d{2}|\s*(?:am|pm|a\.m\.|p\.m\.|o'clock))\b|\b(?:yesterday|today|tomorrow|tonight|currently|recently|lately|ago|earlier|later|second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs|day|days|daily|week|weeks|weekly|weekend|weekends|fortnight|month|months|monthly|quarter|quarters|season|seasons|year|years|annual|annually|decade|decades|morning|afternoon|evening|night|tonight|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|spring|summer|autumn|fall|winter)\b)/iu;
 
 function computeSentenceByteRanges(text: string): readonly ByteRange[] {
   const ranges: ByteRange[] = [];

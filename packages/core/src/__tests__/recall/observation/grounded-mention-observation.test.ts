@@ -1753,6 +1753,88 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     });
   });
 
+  it("degrades dateless quantity spans to undated while qualifying explicit calendar/clock dates and temporal phrases", () => {
+    const qtyText = "User: We went to a party at Mike's place, where we had a BBQ for 2 guests and watched a football game together.";
+    const clauseText = "at Mike's place, where we had a BBQ for 2 guests and watched a football game together";
+    const clauseStart = Buffer.byteLength("User: We went to a party ", "utf8");
+    const twoStart = Buffer.byteLength("User: We went to a party at Mike's place, where we had a BBQ for ", "utf8");
+    const qtyCat = issueHostSpanCatalog(exposure({ root_id: "qty-scope", text: qtyText }), {
+      requested_subspans: [
+        { rel_start: clauseStart, rel_end: clauseStart + Buffer.byteLength(clauseText, "utf8") },
+        { rel_start: twoStart, rel_end: twoStart + 1 }
+      ]
+    });
+    const qtyClause = requireHostSpan(qtyCat, clauseText);
+    const qtyTwo = requireHostSpan(qtyCat, "2");
+
+    const selfQtyRes = admitModelMentionProposals(createMentionObservationStore(), qtyCat, [{
+      mention_span: qtyClause.span_id,
+      holder_span: null,
+      target_matches_question_subject: true,
+      realization_state: "realized_historical",
+      temporal_status: "within_window",
+      time_span: qtyClause.span_id
+    }]);
+    expect(selfQtyRes.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { temporal_qualification: { status: "undated" } }
+    });
+
+    const numeralQtyRes = admitModelMentionProposals(createMentionObservationStore(), qtyCat, [{
+      mention_span: qtyClause.span_id,
+      holder_span: null,
+      target_matches_question_subject: true,
+      realization_state: "realized_historical",
+      temporal_status: "within_window",
+      time_span: qtyTwo.span_id
+    }]);
+    expect(numeralQtyRes.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { temporal_qualification: { status: "undated" } }
+    });
+
+    const validTemporalCases: ReadonlyArray<{
+      phrase: string;
+      status: "within_window" | "outside_window";
+    }> = [
+      { phrase: "2023-05-21", status: "within_window" },
+      { phrase: "3pm", status: "within_window" },
+      { phrase: "yesterday", status: "within_window" },
+      { phrase: "last week", status: "within_window" },
+      { phrase: "two weeks ago", status: "within_window" },
+      { phrase: "about a month ago", status: "outside_window" }
+    ];
+    for (const [idx, testCase] of validTemporalCases.entries()) {
+      const sentence = `We had a BBQ on ${testCase.phrase}.`;
+      const text = `User: ${sentence}`;
+      const sentenceStart = Buffer.byteLength("User: ", "utf8");
+      const timeStart = Buffer.byteLength("User: We had a BBQ on ", "utf8");
+      const cat = issueHostSpanCatalog(exposure({ root_id: `valid-time-${idx}`, text }), {
+        requested_subspans: [
+          { rel_start: sentenceStart, rel_end: sentenceStart + Buffer.byteLength(sentence, "utf8") },
+          { rel_start: timeStart, rel_end: timeStart + Buffer.byteLength(testCase.phrase, "utf8") }
+        ]
+      });
+      const res = admitModelMentionProposals(createMentionObservationStore(), cat, [{
+        mention_span: requireHostSpan(cat, sentence).span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: testCase.status,
+        time_span: requireHostSpan(cat, testCase.phrase).span_id
+      }]);
+      expect(res.admissions[0]).toMatchObject({
+        status: "admitted",
+        mention: {
+          temporal_qualification: {
+            status: "qualified",
+            compatibility: testCase.status
+          }
+        }
+      });
+    }
+  });
+
   it("rejects realization_state_conflict when equating realized Mike BBQ with planned dinner party while preserving exact_count=3 and Algorithm D [R02, R20, R22]", () => {
     const store = createMentionObservationStore();
     const r01 = exposure({ root_id: "60159905:s41:m0", label: "R01", text: DINNER_R01_TEXT, recorded_at: "2023-05-29T18:47:00.000Z" });
