@@ -128,7 +128,12 @@ const SLASH_RANGE_SEPARATOR = String.raw`(?:${DASH_SEPARATOR}|(?<=\bfrom\s+${SLA
 const SLASH_MD_DATE_RE = new RegExp(String.raw`${RANGE_START}(${SLASH_MD_TOKEN})(?:${SLASH_RANGE_SEPARATOR}(${SLASH_MD_TOKEN}))?${RANGE_END}(?!${SLASH_RANGE_SEPARATOR}\d+/)`, "dgiu");
 const STRICT_FRACTION_RIGHT_RE = /^\s+(?:of\b(?!\s*(?:19|20)\d{2}\b)|(?:(?:a|an)\s+)?(?:cups?|tsp|tbsp|oz|lbs?|gallons?|liters?|miles?|inch(?:es)?|foot|feet)\b|(?:a|an)\s+(?:hour|minute|second)\b)/iu;
 const COUNT_OR_SCORE_RIGHT_RE = /^\s+(?:guests?|person|people|ratings?|scores?|stars|points|split|scale|vision|correct|right|wrong|questions|problems|games|matches|sets|rounds|votes|seats)\b/iu;
-const NON_DATE_SLASH_LEFT_RE = /\b(?:scores?|scored|scoring|ratings?|rated|grades?|graded|ranked|ratios?|fractions?|odds|split|scale|vote|voted|record|results?|chance|gave(?:\s+it)?|got|earned|received|achieved|answered|solved|passed|missed|won|lost|went|hit|out\s+of)(?:\s+(?:(?:ranges?|ranged|varies|varied|was|were)\s+)?(?:from|between))?\s*:?\s*$/iu;
+const NON_DATE_SLASH_LEFT_RE = new RegExp(
+  String.raw`\b(?:(?:scores?|ratings?|grades?|ratios?|fractions?|odds|split|scale|record|results?|chance)(?:\s+(?:is|are|was|were|remained|stayed|stood\s+at))?` +
+    String.raw`|scored|scoring|rated|graded|ranked|vote|voted|gave(?:\s+it)?|got|earned|received|achieved|answered|solved|passed|missed|won|lost|went|hit|out\s+of)` +
+    String.raw`(?:\s+(?:(?:ranges?|ranged|varies|varied|was|were)\s+)?(?:from|between))?\s*:?\s*$`,
+  "iu"
+);
 const CALENDAR_SLASH_LEFT_RE = /\b(?:on|by|since|until|till|before|after|date|dated|(?:scheduled|planned|set)\s+for)\s*:?\s*$/iu;
 const SLASH_DELIMITED_RIGHT_RE = /^\s*(?:$|[\n)\]},;:.—–-])/u;
 const UNAMBIGUOUS_TEMPORAL_LEXEME_RE = new RegExp(
@@ -308,20 +313,22 @@ function hasLocallyValidTemporalEvidence(exposureBytes: Buffer, scope: ByteRange
 
 function isValidSlashDateContext(leftContext: string, token: string, rightContext: string, rangeEnd?: string): boolean {
   if (NON_DATE_SLASH_LEFT_RE.test(leftContext) || STRICT_FRACTION_RIGHT_RE.test(rightContext)) return false;
-  const calendarCue = CALENDAR_SLASH_LEFT_RE.test(leftContext);
+  const calendarCue = CALENDAR_SLASH_LEFT_RE.test(leftContext) ||
+    (rangeEnd !== undefined && /\b(?:from|between)\s+$/iu.test(leftContext));
+  const delimited = DATE_STAMP_LEFT_RE.test(leftContext) && SLASH_DELIMITED_RIGHT_RE.test(rightContext);
+  if (!calendarCue && !delimited) return false;
   const count = COUNT_OR_SCORE_RIGHT_RE.exec(rightContext);
-  if (count !== null && (!(calendarCue || rangeEnd !== undefined) ||
+  if (count !== null && (!calendarCue ||
     !YEAR_CLAUSE_PREDICATE_RE.test(rightContext.slice(count[0].length)))) return false;
   const [numerator, denominator] = token.split("/").map(Number) as [number, number];
   if (rangeEnd !== undefined) {
     const [lastNumerator, lastDenominator] = rangeEnd.split("/").map(Number) as [number, number];
-    const looksLikeFraction = denominator === lastDenominator && (denominator <= 8 || denominator === 10) &&
-      numerator < denominator && lastNumerator <= denominator;
+    const adjacentMonths = lastNumerator === numerator + 1 && denominator > 12;
+    const looksLikeFraction = denominator === lastDenominator && (denominator <= 12 || denominator % 5 === 0) &&
+      numerator < denominator && lastNumerator <= denominator && !adjacentMonths;
     return !looksLikeFraction || /\b(?:date|dated)\s*:?\s*(?:(?:from|between)\s+)?$/iu.test(leftContext);
   }
-  if (calendarCue) return true;
-  if (!DATE_STAMP_LEFT_RE.test(leftContext) || !SLASH_DELIMITED_RIGHT_RE.test(rightContext)) return false;
-  return numerator > denominator || (denominator > 12 && denominator % 5 !== 0);
+  return calendarCue || numerator > denominator || (denominator > 12 && denominator % 5 !== 0);
 }
 
 function isValidYearInContext(scopeText: string, start: number, end: number): boolean {
