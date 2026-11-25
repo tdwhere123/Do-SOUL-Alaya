@@ -70,6 +70,7 @@ import {
   pagePurposeFor,
   productComponentState,
   productUpdatesBetween,
+  retractionUpdatesFor,
   type EmittedProductLedger,
   type RevisionAllocatorState
 } from "./product-component-diff.js";
@@ -514,7 +515,7 @@ function allocateAcceptingPage(
     : entries.slice(offset, offset + input.budget.page_budget);
   const candidates = useEmittedSet ? projected.updates : [];
   const ledger = committedLedgerOf(input);
-  const retractions = retractionUpdates(projected.retracted, ledger);
+  const retractions = retractionUpdatesFor(projected.retracted, ledger, emitted);
   const pendingUpdates = [...retractions, ...candidates.flatMap((entry) => componentUpdatesFor(entry, emitted, ledger))];
   // Retractions and retained refinements precede new exposure; only selected
   // envelopes spend page width or advance the component ledger.
@@ -645,17 +646,6 @@ function completenessWithOrder(
     certificate_id: order.certificate.certificate_id,
     ...(order.order_status === "complete" ? { order_coverage: "complete" as const } : {})
   };
-}
-
-function retractionUpdates(
-  retracted: readonly ProductStateKey[],
-  ledger: EmittedProductLedger
-): ReturnType<typeof productUpdatesBetween> {
-  return retracted.flatMap((product) => {
-    const previous = ledger[sharedProductIdentity(product)];
-    if (previous === undefined) return [];
-    return productUpdatesBetween(product, previous, { ...previous, membership_present: false });
-  });
 }
 
 function indexCompleteness(

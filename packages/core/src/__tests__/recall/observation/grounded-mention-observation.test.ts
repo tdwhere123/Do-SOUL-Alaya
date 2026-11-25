@@ -1537,9 +1537,19 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       }
     ]);
     addMentionDifferenceEdge(a2Store, { edge_id: "D1", left_mention_id: "M1", right_mention_id: "M2" });
-    const failedRep = replaceSourceExposure(a2Store, a2Exp, [
+    const failedMixedRep = replaceSourceExposure(a2Store, a2Exp, [
       {
         mention_id: "M3",
+        root_id: a2Exp.root_id,
+        source_version: a2Exp.source_version,
+        content_digest: a2Exp.content_digest,
+        mention_span_id: a2Luna.span_id,
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      },
+      {
+        mention_id: "M4",
         root_id: a2Exp.root_id,
         source_version: a2Exp.source_version,
         content_digest: a2Exp.content_digest,
@@ -1549,19 +1559,52 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
         temporal_qualification: { status: "undated" }
       }
     ]);
-    expect(failedRep.admissions[0]).toMatchObject({ status: "rejected", reason: "unknown_mention_span" });
-    expect(failedRep.exposure_ref).toBe("E1");
+    expect(failedMixedRep.committed).toBe(false);
+    expect(failedMixedRep.exposure_ref).toBe("E1");
+    expect(failedMixedRep.admissions).toMatchObject([
+      { status: "rejected", mention_id: "M3", reason: "batch_replacement_aborted" },
+      { status: "rejected", mention_id: "M4", reason: "unknown_mention_span" }
+    ]);
+    expect(failedMixedRep.staged_candidates[0]).toMatchObject({ status: "staged", mention: { mention_id: "M3" } });
+    if (failedMixedRep.staged_candidates[0]?.status === "staged") {
+      expect(failedMixedRep.staged_candidates[0].mention.exposure_ref).toBeUndefined();
+    }
+    expect(a2Store.mentionsById.has("M3")).toBe(false);
+    expect(a2Store.exposures.get(a2Exp.root_id)?.slices.map((s) => s.exposure_ref)).toEqual(["E1"]);
     expect([...a2Store.mentionsById.keys()]).toEqual(["M1", "M2"]);
     expect([...a2Store.differenceEdges.keys()]).toEqual(["D1"]);
+
+    const unseenAbort = replaceSourceExposure(createMentionObservationStore(), a2Exp, [
+      {
+        mention_id: "M9",
+        root_id: a2Exp.root_id,
+        source_version: a2Exp.source_version,
+        content_digest: a2Exp.content_digest,
+        mention_span_id: "S9999",
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      }
+    ]);
+    expect(unseenAbort.committed).toBe(false);
+    expect(unseenAbort.exposure_ref).toBeNull();
+
     const emptyRep = replaceSourceExposure(a2Store, a2Exp, []);
+    expect(emptyRep.committed).toBe(true);
     expect(emptyRep.exposure_ref).toBe("E2");
     expect(a2Store.mentionsById.size).toBe(0);
     expect(a2Store.differenceEdges.size).toBe(0);
 
-    // 8. Syntactic span-geometry: cross-clause ("yesterday" onto Mike), cross-sentence ("about a month ago" onto Sentence 2), and >=2-sentence umbrella filtering.
+    // 8. Syntactic span-geometry: cross-clause, coordinating-sentence overlap, dateless self-span, newline-separated sentences, and whole-exposure overlap.
     const scopeStore = createMentionObservationStore();
     const yesterday02 = requireHostSpan(cat02, "yesterday");
     const mikeShort02 = requireHostSpan(cat02, "and also at Mike's place");
+    const coordSentence02 = cat02.spans.find(
+      (s) => s.text.includes("Alex's place yesterday") && s.text.includes("Mike's place") && s.kind === "sentence"
+    )!;
+    const alexCoord02 = cat02.spans.find(
+      (s) => s.text.includes("Alex's place yesterday") && !s.text.includes("Mike's place")
+    )!;
     const r02Scoped = admitModelMentionProposals(scopeStore, cat02, [
       {
         mention_span: mikeShort02.span_id,
@@ -1571,11 +1614,104 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
         temporal_status: "within_window",
         time_span: yesterday02.span_id,
         compatibility_keys: ["mike", "bbq"]
+      },
+      {
+        mention_span: mikeClause.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: coordSentence02.span_id,
+        compatibility_keys: ["mike", "coord_overlap"]
+      },
+      {
+        mention_span: alexCoord02.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: yesterday02.span_id,
+        compatibility_keys: ["alex", "potluck"]
       }
     ]);
     expect(r02Scoped.admissions[0]).toMatchObject({
       status: "admitted",
       mention: { temporal_qualification: { status: "undated" } }
+    });
+    expect(r02Scoped.admissions[1]).toMatchObject({
+      status: "admitted",
+      mention: { temporal_qualification: { status: "undated" } }
+    });
+    expect(r02Scoped.admissions[2]).toMatchObject({
+      status: "admitted",
+      mention: { temporal_qualification: { status: "qualified", compatibility: "within_window" } }
+    });
+
+    const datelessSelfStore = createMentionObservationStore();
+    const datelessSelfRes = admitModelMentionProposals(datelessSelfStore, cat02, [
+      {
+        mention_span: mikeClause.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: mikeClause.span_id,
+        compatibility_keys: ["mike", "self_span"]
+      }
+    ]);
+    expect(datelessSelfRes.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { temporal_qualification: { status: "undated" } }
+    });
+
+    const newlineCat = issueHostSpanCatalog(
+      exposure({ root_id: "newline-scope", text: "🦊 Luna ran yesterday.\nOliver slept." })
+    );
+    const newlineUmbrella = newlineCat.spans.find((s) => s.kind === "exposure")!;
+    const newlineYesterday = requireHostSpan(newlineCat, "yesterday");
+    const newlineOliver = requireHostSpan(newlineCat, "Oliver");
+    const newlineRes = admitModelMentionProposals(createMentionObservationStore(), newlineCat, [
+      {
+        mention_span: newlineUmbrella.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: newlineYesterday.span_id
+      },
+      {
+        mention_span: newlineOliver.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: newlineYesterday.span_id
+      }
+    ]);
+    expect(newlineRes.admissions).toHaveLength(1);
+    expect(newlineRes.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { verbatim_text: "Oliver", temporal_qualification: { status: "undated" } }
+    });
+
+    const sameLineCat = issueHostSpanCatalog(
+      exposure({ root_id: "sameline-scope", text: "Luna ran yesterday. Oliver slept." })
+    );
+    const sameLineExposure = sameLineCat.spans.find((s) => s.kind === "exposure")!;
+    const sameLineOliver = requireHostSpan(sameLineCat, "Oliver");
+    const sameLineRes = admitModelMentionProposals(createMentionObservationStore(), sameLineCat, [
+      {
+        mention_span: sameLineOliver.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: sameLineExposure.span_id
+      }
+    ]);
+    expect(sameLineRes.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { verbatim_text: "Oliver", temporal_qualification: { status: "undated" } }
     });
 
     const r17Cat = issueHostSpanCatalog(

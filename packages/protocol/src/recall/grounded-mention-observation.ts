@@ -114,7 +114,8 @@ export type MentionAdmissionRefusalReason =
   | "quote_mismatch"
   | "count_numeral_without_referent"
   | "count_summary_rejected"
-  | "role_header_only_rejected";
+  | "role_header_only_rejected"
+  | "batch_replacement_aborted";
 
 export type AdmittedMention = Readonly<{
   mention_id: string;

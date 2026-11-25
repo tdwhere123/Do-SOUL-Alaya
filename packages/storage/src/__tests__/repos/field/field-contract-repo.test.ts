@@ -569,6 +569,38 @@ describe("field contract repos", () => {
     });
     expect(generations.readActive("ws-aba")?.generation_id).toBe(genA.generation_id);
     expect(generations.readPin("ws-aba", genA.generation_id, "reader-pin-1")).not.toBeNull();
+
+    // 3. Equal causal replay cannot advance generation_seq or reactivate a retired generation: A@30 -> C@30 -> replay A@30.
+    const genASeqAt30 = (
+      database.connection
+        .prepare("SELECT generation_seq FROM field_projection_watermarks WHERE workspace_id = 'ws-aba' AND generation_id = ?")
+        .get(genA.generation_id) as { generation_seq: number | bigint }
+    ).generation_seq;
+    const genC = hashedGeneration("ws-aba", "content-C", "verified");
+    generations.insert(genC, { source_event_seq: 30 });
+    generations.activatePointer({
+      workspace_id: "ws-aba",
+      active_generation_id: genC.generation_id,
+      activated_at: "2026-08-16T00:35:00.000Z"
+    });
+    expect(generations.readActive("ws-aba")?.generation_id).toBe(genC.generation_id);
+
+    generations.insert(genA, { source_event_seq: 30 });
+    const genASeqAfterEqualReplay = (
+      database.connection
+        .prepare("SELECT generation_seq FROM field_projection_watermarks WHERE workspace_id = 'ws-aba' AND generation_id = ?")
+        .get(genA.generation_id) as { generation_seq: number | bigint }
+    ).generation_seq;
+    expect(genASeqAfterEqualReplay).toBe(genASeqAt30);
+    generations.persistStatus("ws-aba", genA.generation_id, "verified");
+    expect(() =>
+      generations.activatePointer({
+        workspace_id: "ws-aba",
+        active_generation_id: genA.generation_id,
+        activated_at: "2026-08-16T00:40:00.000Z"
+      })
+    ).toThrow(/ratchet cannot move backward/u);
+    expect(generations.readActive("ws-aba")?.generation_id).toBe(genC.generation_id);
   });
 });
 

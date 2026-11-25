@@ -87,7 +87,7 @@ export function admitModelMentionProposals(
   const verifiedCatalog = verifyCatalogBoundToExposure(catalog);
   const { exposure } = verifiedCatalog;
   const spanById = new Map(verifiedCatalog.spans.map((span) => [span.span_id, span]));
-  const sentenceSpans = verifiedCatalog.spans.filter((span) => span.kind === "sentence");
+  const sentenceRanges = computeSentenceByteRanges(exposure.text);
   const seenAdmissibleSpanIds = new Set<string>();
   let nextOrdinal = store.nextMentionOrdinal;
   const candidates: MentionCandidateInput[] = [];
@@ -95,8 +95,8 @@ export function admitModelMentionProposals(
     if (proposal.instance_matches_question_category === false) continue;
     const mentionSpanId = normalizeModelSpanRef(proposal.mention_span);
     const mentionSpan = spanById.get(mentionSpanId);
-    if (mentionSpan !== undefined && sentenceSpans.length >= 2) {
-      const containedSentences = sentenceSpans.filter(
+    if (mentionSpan !== undefined && sentenceRanges.length >= 2) {
+      const containedSentences = sentenceRanges.filter(
         (sent) => sent.rel_start >= mentionSpan.rel_start && sent.rel_end <= mentionSpan.rel_end
       );
       if (containedSentences.length >= 2) continue;
@@ -107,7 +107,7 @@ export function admitModelMentionProposals(
       : normalizeOptionalModelSpanRef(proposal.time_span);
     if (timeSpanId !== undefined && mentionSpan !== undefined) {
       const timeSpan = spanById.get(timeSpanId);
-      if (timeSpan !== undefined && !isTimeSpanLocallyScoped(exposure.text, sentenceSpans, mentionSpan, timeSpan)) {
+      if (timeSpan !== undefined && !isTimeSpanLocallyScoped(exposure.text, sentenceRanges, mentionSpan, timeSpan)) {
         timeSpanId = undefined;
       }
     }
@@ -339,17 +339,66 @@ function createConsistencyUnionFind(store: MentionObservationStore) {
   };
 }
 
+type ByteRange = Readonly<{ rel_start: number; rel_end: number }>;
+
+const HAS_TEMPORAL_LEXEME_RE =
+  /(?:\d|\b(?:yesterday|today|tomorrow|tonight|now|currently|recently|lately|ago|last|this|next|past|previous|prior|earlier|later|before|after|since|during|within|second|seconds|minute|minutes|hour|hours|day|days|week|weeks|weekend|weekends|fortnight|month|months|quarter|quarters|season|seasons|year|years|decade|decades|morning|afternoon|evening|night|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|spring|summer|autumn|fall|winter)\b)/iu;
+
+function computeSentenceByteRanges(text: string): readonly ByteRange[] {
+  const ranges: ByteRange[] = [];
+  for (const match of text.matchAll(/[^.!?\n]+(?:[.!?]+|(?=$|\n))/gu)) {
+    const rawStart = match.index ?? 0;
+    const rawEnd = rawStart + match[0].length;
+    const range = trimmedCodeUnitToByteRange(text, rawStart, rawEnd);
+    if (range !== null) ranges.push(range);
+  }
+  return ranges;
+}
+
+function computeCoordinatedClauseRanges(sentence: ByteRange, exposureBytes: Buffer): readonly ByteRange[] {
+  const sentenceText = exposureBytes.subarray(sentence.rel_start, sentence.rel_end).toString("utf8");
+  const segments: ByteRange[] = [];
+  let segStartUnit = 0;
+  for (const sep of sentenceText.matchAll(/,(?=\s*(?:and|but|or)(?:\s+also)?\b)|;/giu)) {
+    const sepIdx = sep.index ?? 0;
+    const sub = trimmedCodeUnitToByteRange(sentenceText, segStartUnit, sepIdx);
+    if (sub !== null) {
+      segments.push({ rel_start: sentence.rel_start + sub.rel_start, rel_end: sentence.rel_start + sub.rel_end });
+    }
+    segStartUnit = sepIdx + sep[0].length;
+  }
+  if (segStartUnit > 0) {
+    const tail = trimmedCodeUnitToByteRange(sentenceText, segStartUnit, sentenceText.length);
+    if (tail !== null) {
+      segments.push({ rel_start: sentence.rel_start + tail.rel_start, rel_end: sentence.rel_start + tail.rel_end });
+    }
+  }
+  return segments;
+}
+
+function trimmedCodeUnitToByteRange(text: string, startUnit: number, endUnit: number): ByteRange | null {
+  let left = startUnit;
+  let right = endUnit;
+  while (left < right && /\s/u.test(text.charAt(left))) left += 1;
+  while (right > left && /\s/u.test(text.charAt(right - 1))) right -= 1;
+  if (right <= left) return null;
+  return {
+    rel_start: Buffer.byteLength(text.slice(0, left), "utf8"),
+    rel_end: Buffer.byteLength(text.slice(0, right), "utf8")
+  };
+}
+
 function isTimeSpanLocallyScoped(
   exposureText: string,
-  sentenceSpans: readonly import("@do-soul/alaya-protocol").IssuedSpanEntry[],
+  sentenceRanges: readonly ByteRange[],
   mentionSpan: import("@do-soul/alaya-protocol").IssuedSpanEntry,
   timeSpan: import("@do-soul/alaya-protocol").IssuedSpanEntry
 ): boolean {
-  const overlaps = timeSpan.rel_start < mentionSpan.rel_end && mentionSpan.rel_start < timeSpan.rel_end;
-  if (overlaps) return true;
-  const enclosingSentence = sentenceSpans.find(
+  if (!HAS_TEMPORAL_LEXEME_RE.test(timeSpan.text)) return false;
+  const enclosingSentence = sentenceRanges.find(
     (sent) => sent.rel_start <= mentionSpan.rel_start && sent.rel_end >= mentionSpan.rel_end
   );
+  if (enclosingSentence === undefined && sentenceRanges.length > 0) return false;
   if (
     enclosingSentence !== undefined &&
     (timeSpan.rel_start < enclosingSentence.rel_start || timeSpan.rel_end > enclosingSentence.rel_end)
@@ -357,14 +406,30 @@ function isTimeSpanLocallyScoped(
     return false;
   }
   const exposureBytes = Buffer.from(exposureText, "utf8");
-  const leftSpan = timeSpan.rel_end <= mentionSpan.rel_start ? timeSpan : mentionSpan;
-  const rightSpan = timeSpan.rel_end <= mentionSpan.rel_start ? mentionSpan : timeSpan;
-  const between = exposureBytes.subarray(leftSpan.rel_end, rightSpan.rel_start).toString("utf8");
-  if (
-    /(?:,\s*(?:and|but|or)\b|;)/iu.test(between) ||
-    (/,\s*$/u.test(between) && /^(?:and|but|or)\b/iu.test(rightSpan.text))
-  ) {
-    return false;
+  if (enclosingSentence !== undefined) {
+    const clauseRanges = computeCoordinatedClauseRanges(enclosingSentence, exposureBytes);
+    if (clauseRanges.length >= 2) {
+      const enclosingClause = clauseRanges.find(
+        (clause) => clause.rel_start <= mentionSpan.rel_start && clause.rel_end >= mentionSpan.rel_end
+      );
+      if (
+        enclosingClause !== undefined &&
+        (timeSpan.rel_start < enclosingClause.rel_start || timeSpan.rel_end > enclosingClause.rel_end)
+      ) {
+        return false;
+      }
+    }
+  }
+  if (timeSpan.rel_end <= mentionSpan.rel_start || mentionSpan.rel_end <= timeSpan.rel_start) {
+    const leftSpan = timeSpan.rel_end <= mentionSpan.rel_start ? timeSpan : mentionSpan;
+    const rightSpan = timeSpan.rel_end <= mentionSpan.rel_start ? mentionSpan : timeSpan;
+    const between = exposureBytes.subarray(leftSpan.rel_end, rightSpan.rel_start).toString("utf8");
+    if (
+      /(?:,\s*(?:and|but|or)\b|;)/iu.test(between) ||
+      (/,\s*$/u.test(between) && /^(?:and|but|or)\b/iu.test(rightSpan.text))
+    ) {
+      return false;
+    }
   }
   return true;
 }

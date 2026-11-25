@@ -282,6 +282,29 @@ function retractedComponentState(previous: ProductComponentState): ProductCompon
   return { ...previous, membership_present: false };
 }
 
+export function retractionUpdatesFor(
+  retracted: readonly ProductStateKey[],
+  ledger: EmittedProductLedger,
+  emitted: EmittedRevisions
+): ProductUpdate[] {
+  return retracted.flatMap((product) => {
+    const id = sharedProductIdentity(product);
+    const previous = ledger[id];
+    if (previous !== undefined) {
+      return productUpdatesBetween(product, previous, retractedComponentState(previous));
+    }
+    const wireRevision = emitted[id];
+    if (wireRevision === undefined || wireRevision.length === 0) return [];
+    return [{
+      schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+      product,
+      update_kind: "retraction",
+      revision: wireRevision,
+      previous_revision: wireRevision
+    }];
+  });
+}
+
 export function productUpdatesBetween(
   product: ProductStateKey,
   previous: ProductComponentState | undefined,

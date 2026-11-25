@@ -77,6 +77,28 @@ export function createMentionObservationStore(): MentionObservationStore {
   };
 }
 
+type StagedCandidateOutcome =
+  | Readonly<{ status: "staged"; mention: AdmittedMention }>
+  | (MentionAdmissionResult & { status: "rejected" });
+
+type CommittedExposureAdmissionOutcome = Readonly<{
+  committed: true;
+  exposure_ref: string;
+  catalog: HostSpanCatalog;
+  admissions: readonly MentionAdmissionResult[];
+  staged_candidates: readonly StagedCandidateOutcome[];
+}>;
+
+type InternalExposureAdmissionOutcome =
+  | CommittedExposureAdmissionOutcome
+  | Readonly<{
+      committed: false;
+      exposure_ref: string | null;
+      catalog: HostSpanCatalog;
+      admissions: readonly (MentionAdmissionResult & { status: "rejected" })[];
+      staged_candidates: readonly StagedCandidateOutcome[];
+    }>;
+
 /** Registers an exposure slice (accumulating disjoint/open_at slices of the same version, or DRed-withdrawing on version/digest change). */
 export function admitSourceExposureMentions(
   store: MentionObservationStore,
@@ -84,7 +106,7 @@ export function admitSourceExposureMentions(
   candidates: readonly MentionCandidateInput[],
   options?: SpanCatalogOptions,
   meter?: SourceSemanticResourceLedger
-): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
+): CommittedExposureAdmissionOutcome {
   return admitSourceExposureMentionsInternal(store, exposureOrCatalog, candidates, options, meter, false);
 }
 
@@ -94,8 +116,24 @@ function admitSourceExposureMentionsInternal(
   candidates: readonly MentionCandidateInput[],
   options: SpanCatalogOptions | undefined,
   meter: SourceSemanticResourceLedger | undefined,
+  replaceRoot: false
+): CommittedExposureAdmissionOutcome;
+function admitSourceExposureMentionsInternal(
+  store: MentionObservationStore,
+  exposureOrCatalog: SourceExposureDescriptor | HostSpanCatalog,
+  candidates: readonly MentionCandidateInput[],
+  options: SpanCatalogOptions | undefined,
+  meter: SourceSemanticResourceLedger | undefined,
+  replaceRoot: true
+): InternalExposureAdmissionOutcome;
+function admitSourceExposureMentionsInternal(
+  store: MentionObservationStore,
+  exposureOrCatalog: SourceExposureDescriptor | HostSpanCatalog,
+  candidates: readonly MentionCandidateInput[],
+  options: SpanCatalogOptions | undefined,
+  meter: SourceSemanticResourceLedger | undefined,
   replaceRoot: boolean
-): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
+): InternalExposureAdmissionOutcome {
   const catalog = "exposure" in exposureOrCatalog
     ? verifyCatalogBoundToExposure(exposureOrCatalog)
     : issueHostSpanCatalog(exposureOrCatalog, options, meter);
@@ -110,15 +148,15 @@ function admitSourceExposureMentionsInternal(
     : existing.slices.filter((s) => !(s.start_byte === exposure.start_byte && s.end_byte === exposure.end_byte));
   const withdrawnIds = new Set(withdrawnSlices.flatMap((s) => s.mentions.map((m) => m.mention_id)));
 
-  // Stage and validate all admissions before mutating any exposure, mention, or edge state.
-  const exposureRef = `E${store.nextExposureOrdinal}`;
-  const stagedAdmitted: AdmittedMention[] = [];
-  const admissions: MentionAdmissionResult[] = [];
+  // Stage and validate all candidates without allocating or binding an uncommitted exposure_ref.
+  const stagedCandidates: StagedCandidateOutcome[] = [];
   const seenIdsInBatch = new Set<string>();
+  let sawRejection = false;
   for (const candidate of candidates) {
     const result = admitGroundedMention(catalog, candidate, meter);
     if (result.status !== "admitted") {
-      admissions.push(result);
+      sawRejection = true;
+      stagedCandidates.push(result);
       continue;
     }
     const mentionId = result.mention.mention_id;
@@ -126,37 +164,60 @@ function admitSourceExposureMentionsInternal(
       throw new CoreError("CONFLICT", `duplicate mention_id ${mentionId}`);
     }
     seenIdsInBatch.add(mentionId);
-    const boundMention: AdmittedMention = { ...result.mention, exposure_ref: exposureRef };
-    stagedAdmitted.push(boundMention);
-    admissions.push({ status: "admitted", mention: boundMention });
+    stagedCandidates.push({ status: "staged", mention: result.mention });
   }
 
-  if (replaceRoot && admissions.some((admission) => admission.status !== "admitted")) {
+  if (replaceRoot && sawRejection) {
+    const abortedAdmissions: (MentionAdmissionResult & { status: "rejected" })[] = stagedCandidates.map((item) =>
+      item.status === "rejected"
+        ? item
+        : {
+            status: "rejected",
+            mention_id: item.mention.mention_id,
+            reason: "batch_replacement_aborted",
+            detail: "atomic exposure replacement aborted due to rejected candidate in batch"
+          }
+    );
     return {
-      exposure_ref: existing?.slices.at(-1)?.exposure_ref ?? exposureRef,
+      committed: false,
+      exposure_ref: existing?.slices.at(-1)?.exposure_ref ?? null,
       catalog,
-      admissions
+      admissions: abortedAdmissions,
+      staged_candidates: stagedCandidates
     };
+  }
+
+  const exposureRef = `E${store.nextExposureOrdinal}`;
+  const committedMentions: AdmittedMention[] = [];
+  const admissions: MentionAdmissionResult[] = [];
+  for (const item of stagedCandidates) {
+    if (item.status === "rejected") {
+      admissions.push(item);
+      continue;
+    }
+    const boundMention: AdmittedMention = { ...item.mention, exposure_ref: exposureRef };
+    committedMentions.push(boundMention);
+    admissions.push({ status: "admitted", mention: boundMention });
   }
 
   if (fullReplace) withdrawSourceExposure(store, exposure.root_id);
   else for (const slice of withdrawnSlices) purgeSliceDependencies(store, slice);
 
   store.nextExposureOrdinal += 1;
-  for (const mention of stagedAdmitted) store.mentionsById.set(mention.mention_id, mention);
+  for (const mention of committedMentions) store.mentionsById.set(mention.mention_id, mention);
   const nextSlice: ExposedSlice = {
     exposure_ref: exposureRef,
     start_byte: exposure.start_byte,
     end_byte: exposure.end_byte,
     catalog,
-    mentions: stagedAdmitted
+    mentions: committedMentions
   };
   store.exposures.set(exposure.root_id, {
     source_version: exposure.source_version,
     content_digest: exposure.content_digest,
     slices: [...survivingSlices, nextSlice]
   });
-  return { exposure_ref: exposureRef, catalog, admissions };
+  return { committed: true, exposure_ref: exposureRef, catalog, admissions, staged_candidates: stagedCandidates };
 }
 
 /** Adds a span-supported equality edge E (requiring active endpoints, valid spans, and compatibility keys). */
@@ -271,7 +332,7 @@ export function replaceSourceExposure(
   candidates: readonly MentionCandidateInput[],
   options?: SpanCatalogOptions,
   meter?: SourceSemanticResourceLedger
-): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
+): InternalExposureAdmissionOutcome {
   return admitSourceExposureMentionsInternal(store, exposure, candidates, options, meter, true);
 }
 

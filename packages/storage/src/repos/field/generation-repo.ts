@@ -601,6 +601,11 @@ export class SqliteFieldProjectionGenerationRepo implements FieldProjectionGener
             (SELECT src FROM obs) >= (SELECT source_event_seq FROM cur)
             AND (SELECT ws_gov FROM obs) >= (SELECT workspace_gov_seq FROM cur)
             AND (SELECT tmp_gov FROM obs) >= (SELECT temporal_gov_seq FROM cur)
+            AND (
+              (SELECT src FROM obs) > (SELECT source_event_seq FROM cur)
+              OR (SELECT ws_gov FROM obs) > (SELECT workspace_gov_seq FROM cur)
+              OR (SELECT tmp_gov FROM obs) > (SELECT temporal_gov_seq FROM cur)
+            )
           ) THEN 1
           ELSE 0
         END AS should_advance

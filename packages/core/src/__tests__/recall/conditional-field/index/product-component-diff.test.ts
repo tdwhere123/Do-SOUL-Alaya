@@ -35,7 +35,8 @@ import {
   revisionRatchetStep,
   sealIssuedContinuation
 } from "../../../../recall/runtime/index-continuation.js";
-import { defaultView, productIndexKey } from "../reference/deployment.fixture.js";
+import { capContractId } from "../../../../recall/conditional-field/cap-contract.js";
+import { defaultView, identityAssociationCap, productIndexKey } from "../reference/deployment.fixture.js";
 
 const SNAPSHOT_ID = `sha256:${"c".repeat(64)}`;
 const DIGEST = `sha256:${"a".repeat(64)}`;
@@ -453,6 +454,58 @@ describe("product component diffs", () => {
     expect(statelessExplicitZero.entries.map((e) => e.object_id)).toEqual(["a"]);
     expect(revisionRatchetStep(committedRevisionsOf(statelessExplicitZero)?.[idA])).toBe(2);
     expect(committedRevisionsOf(statelessExplicitZero)?.[idA]).not.toBe(rAdd1);
+
+    // Full two-hop stateless JSON chain ([A] -> JSON -> non-accepting A -> JSON -> [A]) across canonical/associative x default/explicit offset 0!
+    const assocContract = {
+      ...identityAssociationCap(),
+      normalization: "l2.dot.v1",
+      transfer_id: "policy.cosine.linear.milligrade.v1"
+    };
+    for (const enumeration_policy of ["canonical", "associative"] as const) {
+      for (const explicitOffset of [undefined, 0] as const) {
+        const view = {
+          ...defaultView(),
+          enumeration_policy,
+          ...(enumeration_policy === "associative" ? { cap_contracts: [assocContract] } : {})
+        };
+        const aVal: FieldValue = enumeration_policy === "associative"
+          ? { ...a600, cap_contract_id: capContractId(assocContract) }
+          : a600;
+        const p1 = projectAcceptingIndex(inputOf({
+          view,
+          snapshot: snapshotOf([aVal]),
+          budget: budget({ page_budget: 2 }),
+          expires_at: EXPIRES_AT
+        }));
+        const p1Rev = committedRevisionsOf(p1)?.[idA];
+        expect(revisionRatchetStep(p1Rev)).toBe(1);
+        const cont1 = JSON.parse(JSON.stringify(p1.continuation!)) as NonNullable<typeof p1.continuation>;
+
+        const p2 = projectAcceptingIndex(inputOf({
+          view,
+          snapshot: snapshotOf([{ ...aVal, accepting: false }]),
+          budget: budget({ page_budget: 2 }),
+          expires_at: EXPIRES_AT,
+          prior_continuation: cont1,
+          ...(explicitOffset === undefined ? {} : { projection_scan_offset: explicitOffset })
+        }));
+        expect(p2.product_updates?.map((u) => u.update_kind)).toEqual(["retraction"]);
+        expect(committedRevisionsOf(p2)?.[idA]).toBeUndefined();
+        const cont2 = JSON.parse(JSON.stringify(p2.continuation!)) as NonNullable<typeof p2.continuation>;
+
+        const p3 = projectAcceptingIndex(inputOf({
+          view,
+          snapshot: snapshotOf([aVal]),
+          budget: budget({ page_budget: 2 }),
+          expires_at: EXPIRES_AT,
+          prior_continuation: cont2,
+          ...(explicitOffset === undefined ? {} : { projection_scan_offset: explicitOffset })
+        }));
+        expect(p3.entries.map((e) => e.object_id)).toEqual(["a"]);
+        expect(revisionRatchetStep(committedRevisionsOf(p3)?.[idA])).toBe(2);
+        expect(committedRevisionsOf(p3)?.[idA]).not.toBe(p1Rev);
+      }
+    }
   });
 
 });
