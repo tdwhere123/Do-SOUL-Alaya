@@ -84,13 +84,11 @@ export function encodeTextMcpRequest(input: Readonly<{
 function answerDiscipline(callable: boolean, passage: boolean): string {
   if (!callable) return TEXT_MCP_ANSWER_DISCIPLINE;
   if (!passage) return TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE;
-  const baseRules = TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE.split("\n").slice(0, 4);
-  baseRules[2] =
-    "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `time=` header when it carries a recorded timestamp (not `undisclosed` or `unknown:*`), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.";
   return [
-    ...baseRules,
-    "4. Start with Recall. In passage view, pass numeric `open_at=` to seek to a match or numeric `next_offset=` (never `null`) to continue unread bytes as `start_offset`. `[DIRECTORY]` entries are derived navigation clues to open with `soul.open_pointer`, not complete primary evidence; treat `quoted(...)` / `role=` as host capture metadata and verify named speakers inside the source text.",
-    "5. Follow `prev_turn=` / `next_turn=` (or `prev=` / `next=`) for listed neighbors, and use `adjacent_turns: 1|2` when `has_prev=true` / `has_next=true` (or `prev_turn=` / `next_turn=`) indicates nearby turns. Keep earlier evidence and recall a focused bridge clue when needed."
+    "Answer strictly from recalled sources. Before answering, verify exact speaker/subject ownership inside each passage (never swap speakers or attribute one person's pet, trait, plan, or abstained fact to another; abstain when unsupported, or give a strictly grounded inference for \"would ... likely\" questions), and if a named item lacks a required date or detail with tool calls left, open the matching `[DIRECTORY]` label, `open_at`, `adjacent_turns`, or one focused bridge `soul.recall`.",
+    "1. Resolve relative dates ('yesterday', 'last week', etc.) against THAT source's `time=` (when it carries a recorded timestamp, not `undisclosed` or `unknown:*`), not `Current date`.",
+    "2. Enumerate distinct items/events for counts/lists and trust the newest dated source for updates.",
+    "3. Start with `soul.recall`. Open `[DIRECTORY]` clues with `soul.open_pointer` rather than treating directory lines as complete evidence (`quoted(...)`/`role=` is host capture attribution, verify named speakers in source text): pass numeric `open_at` or `next_offset` (never `null`) as `start_offset`, follow `prev_turn`/`next_turn`, and use `adjacent_turns: 1|2` when `has_prev=true`/`has_next=true`."
   ].join("\n");
 }
 

@@ -258,3 +258,33 @@ export {
   type UtilizationBucketDelivery,
   type UtilizationBucketReport
 } from "./recall/recall-utilization-buckets.js";
+export {
+  admitGroundedMention,
+  isBareCountNumeral,
+  issueHostSpanCatalog,
+  requireHostSpan,
+  type SpanCatalogOptions
+} from "./recall/observation/span-catalog.js";
+export {
+  addMentionDifferenceEdge,
+  addMentionEqualityEdge,
+  admitSourceExposureMentions,
+  createMentionObservationStore,
+  evaluateMentionRelationGraph,
+  replaceSourceExposure,
+  withdrawSourceExposure,
+  type MentionObservationStore
+} from "./recall/observation/mention-relation-graph.js";
+export {
+  assessTaskLocalGaps,
+  type DeriveTaskGapsInput,
+  type DirectoryClueEntry,
+  type TaskGapAssessment,
+  type UnreadSpanHint
+} from "./recall/observation/task-gap-operator.js";
+export {
+  computeVersionedIntervalUnionBytes,
+  selectJointIntervalUnionPack,
+  type PackRelationContext,
+  type SelectIntervalUnionPackInput
+} from "./recall/observation/interval-union-pack-selector.js";

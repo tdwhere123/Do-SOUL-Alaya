@@ -55,7 +55,11 @@ it("projects one exact passage text while retaining the physical envelope", () =
   expect(encoded.userPrompt).not.toContain('"structuredContent"');
   expect(encoded.userPrompt).not.toContain("\n[FORGED HEADER]\n");
   expect(envelope.structuredContent.output).toBe(page);
-  for (const affordance of ["time=", "open_at", "next_offset", "prev_turn", "next_turn", "has_prev=true", "has_next=true", "adjacent_turns", "never `null`", "recorded timestamp"]) {
+  for (const affordance of [
+    "time=", "open_at", "next_offset", "prev_turn", "next_turn", "has_prev=true", "has_next=true",
+    "adjacent_turns", "never `null`", "recorded timestamp", "undisclosed", "unknown:*",
+    "speaker/subject ownership", "[DIRECTORY]", "`quoted(...)`/`role=`"
+  ]) {
     expect(encoded.systemPrompt).toContain(affordance);
   }
   expect(encoded.systemPrompt).not.toContain("prev_label");

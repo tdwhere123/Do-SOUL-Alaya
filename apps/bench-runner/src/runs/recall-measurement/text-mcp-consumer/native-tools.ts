@@ -23,10 +23,10 @@ const NativeCalls = z.array(NativeCall);
 
 function toolDescription(tool: TextMcpAllowedReadTool, passage: boolean): string {
   if (tool === "soul.recall") return passage
-    ? "Recall source passages with coverage and a directory. Use a focused natural-language query."
+    ? "Recall source passages and directory clues with a focused query."
     : "Recall prior source evidence with a focused natural-language query. Inspect ranked results and member_index.";
   return passage
-    ? "Open a passage by delivery_id and label, source_target, or object_id. Pass numeric open_at to seek to a match or numeric next_offset (never null) as start_offset. Follow prev_turn/next_turn (or prev/next) for listed neighbors, or use adjacent_turns: 1|2 when has_prev=true/has_next=true or nearby turns are available."
+    ? "Open by delivery_id+label, source_target, or object_id using numeric open_at/next_offset (never null) as start_offset, or adjacent_turns: 1|2."
     : "Open by delivery_id and label, source_target, or object_id. Continue at the delivered span end or request adjacent_turns: 1|2.";
 }
 

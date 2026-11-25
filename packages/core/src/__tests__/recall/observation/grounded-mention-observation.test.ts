@@ -1,0 +1,1010 @@
+import { createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import {
+  SourceSemanticResourceLedger,
+  type MentionCandidateInput,
+  type PackCandidatePassage,
+  type SourceExposureDescriptor
+} from "@do-soul/alaya-protocol";
+import {
+  admitGroundedMention,
+  isBareCountNumeral,
+  issueHostSpanCatalog,
+  requireHostSpan
+} from "../../../recall/observation/span-catalog.js";
+import {
+  addMentionDifferenceEdge,
+  addMentionEqualityEdge,
+  admitSourceExposureMentions,
+  createMentionObservationStore,
+  evaluateMentionRelationGraph,
+  replaceSourceExposure,
+  withdrawSourceExposure
+} from "../../../recall/observation/mention-relation-graph.js";
+import { assessTaskLocalGaps } from "../../../recall/observation/task-gap-operator.js";
+import {
+  computeVersionedIntervalUnionBytes,
+  selectJointIntervalUnionPack
+} from "../../../recall/observation/interval-union-pack-selector.js";
+
+function sha256(text: string): string {
+  return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
+}
+
+function exposure(input: Readonly<{
+  root_id: string;
+  text: string;
+  label?: string;
+  recorded_at?: string;
+  version?: string;
+  delivery_id?: string;
+}>): SourceExposureDescriptor {
+  return {
+    workspace_id: "ws-bench-replay",
+    root_id: input.root_id,
+    source_version: input.version ?? "v1",
+    content_digest: sha256(input.text),
+    start_byte: 0,
+    end_byte: Buffer.byteLength(input.text, "utf8"),
+    text: input.text,
+    ...(input.recorded_at === undefined ? {} : { recorded_at: input.recorded_at }),
+    ...(input.label === undefined ? {} : { label: input.label }),
+    ...(input.delivery_id === undefined ? {} : { delivery_id: input.delivery_id })
+  };
+}
+
+// Exact frozen passages from c54-stage2b-exp2/human_ideal.json & frozen/60159905.json
+const PET_R17_TEXT =
+  "User: Melanie: Luna and Oliver! They are so sweet and playful - they really liven up the house! Just got some new shoes, too! [image: a photo of a person wearing pink sneakers on a white rug] [image query: purple running shoe]";
+const PET_R08_TEXT =
+  "User: Melanie: Yeah, it's normal to be both excited and nervous with a big decision. And thanks for asking, they're good- we got another cat named Bailey too. Here's a pic of Oliver. Can you show me one of Oscar? [image: a photo of a black dog laying in the grass with a frisbee] [image query: pets Luna Oliver playing frisbee backyard]";
+const PET_R06_TEXT =
+  "User: Caroline: Thanks, Mel! Exciting but kinda nerve-wracking. Parenting's such a big responsibility. And yup, I do- Oscar, my guinea pig. He's been great. How are your pets?";
+
+const TANK_R01_TEXT =
+  "User: I've also been taking care of a small 1-gallon tank that I set up for a friend's kid, which has a few guppies and some plants. I was wondering if the temperature requirements are the same for these plants in a smaller tank like that?";
+const TANK_R02_TEXT =
+  "User: I've been learning about aquarium keeping for about 6 months now, and I've had some experience with cycling a tank. My old tank was a 5-gallon one that I got from my cousin, and I kept a solitary betta fish named Finley. I've since set up a new 20-gallon community tank, and I want to make sure I'm doing everything right. Can you tell me more about how to maintain a healthy biological filter in my tank?";
+const TANK_R03_TEXT =
+  "User: I'm thinking about setting up a separate quarantine tank for my new fish before introducing them to my main tank. Can you tell me more about the importance of quarantine and how to set up a quarantine tank?";
+const TANK_R04_TEXT =
+  'User: I\'m having some issues with the nitrite levels in my tank. I\'ve been doing partial water changes, but I\'m not sure if I\'m doing it correctly. Can you give me some tips on how to lower nitrite levels in a freshwater tank? By the way, I\'ve finally set up my 20-gallon freshwater community tank, which I\'ve named "Amazonia", and it\'s been doing well so far.';
+const TANK_R06_TEXT =
+  "User: I'm having some issues with high nitrite levels in my tank. I've been doing partial water changes, but I'm not sure if I'm doing it correctly. Can you walk me through the process? By the way, I've had some experience with aquariums - I have a 5-gallon tank with a solitary betta fish named Finley, which I got from my cousin.";
+
+const DINNER_R01_TEXT =
+  "User: I'm planning a trip to Japan and I was wondering if you could help me with some cultural differences I should be aware of. By the way, I just attended a pre-departure orientation at my university on February 20th, and it was really helpful.";
+const DINNER_R02_TEXT =
+  "User: That's great! I think I'll have a mix of grilled and non-grilled dishes to cater to different tastes. By the way, I've also had experience with dinner parties that are more low-key, like the ones we had at Alex's place yesterday, where we had a potluck and tried out different cuisines from around the world, and also at Mike's place, where we had a BBQ and watched a football game together. Do you have any tips on how to make the party more interactive and engaging for guests?";
+const DINNER_R03_TEXT =
+  "User: I'm planning a movie night with friends next week and I want to pick a movie that everyone will enjoy. Can you suggest some popular movies from the past year that are good for a group? By the way, I just got back from a birthday party for my colleague and friend, David, last week, and it was amazing - we had a blast playing laser tag and singing karaoke!";
+const DINNER_R20_TEXT =
+  "User: I'm looking for some Italian recipe ideas for a dinner party I'm hosting soon. I attended a lovely Italian feast at Sarah's place last week, and it inspired me to try out some new dishes. Do you have any recommendations for a beginner like me?";
+const DINNER_R22_TEXT =
+  "User: I love these ideas! I'm definitely going to consider the Global Street Food theme. By the way, I've also had a great experience with a BBQ theme, like the one we had at Mike's place two weeks ago, where we watched a football game together. Do you have any BBQ recipe ideas that would fit well with the Global Street Food theme?";
+
+describe("Grounded mention observation, guarded relation graph, gaps & Algorithm D falsification", () => {
+  it("enforces host-issued span catalog admission, UTF-8 boundaries, version/digest pins, quote verification, and bare numeral rejection", () => {
+    expect(Buffer.byteLength(PET_R17_TEXT, "utf8")).toBe(226);
+    expect(Buffer.byteLength(PET_R08_TEXT, "utf8")).toBe(336);
+    expect(Buffer.byteLength(PET_R06_TEXT, "utf8")).toBe(175);
+    expect(Buffer.byteLength(TANK_R02_TEXT, "utf8")).toBe(411);
+    expect(Buffer.byteLength(TANK_R03_TEXT, "utf8")).toBe(212);
+    expect(Buffer.byteLength(TANK_R06_TEXT, "utf8")).toBe(331);
+    expect(Buffer.byteLength(DINNER_R01_TEXT, "utf8")).toBe(246);
+    expect(Buffer.byteLength(DINNER_R02_TEXT, "utf8")).toBe(485);
+    expect(Buffer.byteLength(DINNER_R03_TEXT, "utf8")).toBe(362);
+    expect(Buffer.byteLength(DINNER_R20_TEXT, "utf8")).toBe(249);
+    expect(Buffer.byteLength(DINNER_R22_TEXT, "utf8")).toBe(333);
+
+    const ledger = new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 2_000_000 });
+    const r02 = exposure({ root_id: "60159905:s4:m4", label: "R02", text: DINNER_R02_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
+    const catR02 = issueHostSpanCatalog(r02, undefined, ledger);
+    const mikeBbqSpan = requireHostSpan(catR02, "where we had a BBQ and watched a football game together");
+
+    // 1. Non-verbatim translated quote from EXP2 ("足球赛" vs "football game") is strictly rejected.
+    const translatedRejection = admitGroundedMention(catR02, {
+      mention_id: "m-bad-quote",
+      root_id: r02.root_id,
+      source_version: r02.source_version,
+      content_digest: r02.content_digest,
+      mention_span_id: mikeBbqSpan.span_id,
+      caller_quote: "where we had a BBQ and watched a足球赛",
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_historical",
+      temporal_qualification: { status: "undated" }
+    }, ledger);
+    expect(translatedRejection).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+
+    // 2. Version / digest mismatch is rejected.
+    const staleVersion = admitGroundedMention(catR02, {
+      mention_id: "m-stale",
+      root_id: r02.root_id,
+      source_version: "v2-stale",
+      content_digest: r02.content_digest,
+      mention_span_id: mikeBbqSpan.span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_historical",
+      temporal_qualification: { status: "undated" }
+    });
+    expect(staleVersion).toMatchObject({ status: "rejected", reason: "version_or_digest_mismatch" });
+
+    // 3. Unknown span outside the catalog is rejected.
+    const unknownSpan = admitGroundedMention(catR02, {
+      mention_id: "m-missing-span",
+      root_id: r02.root_id,
+      source_version: r02.source_version,
+      content_digest: r02.content_digest,
+      mention_span_id: "span:forged:0:10",
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_historical",
+      temporal_qualification: { status: "undated" }
+    });
+    expect(unknownSpan).toMatchObject({ status: "rejected", reason: "unknown_mention_span" });
+
+    // 4. Mid-codepoint UTF-8 boundary is rejected when issuing sub-spans.
+    const cjkExposure = exposure({ root_id: "utf8-check", text: "User: 猫" });
+    const catCjk = issueHostSpanCatalog(cjkExposure);
+    expect(catCjk.spans.length).toBeGreaterThan(0);
+    expect(() => issueHostSpanCatalog(cjkExposure, { requested_subspans: [{ rel_start: 6, rel_end: 8 }] }))
+      .toThrow(/UTF-8 boundaries/u);
+
+    // 5. Bare count numerals ("1", "2", "three") or count_summary are rejected.
+    expect(isBareCountNumeral("1")).toBe(true);
+    expect(isBareCountNumeral("2")).toBe(true);
+    expect(isBareCountNumeral("three")).toBe(true);
+    expect(isBareCountNumeral("1-gallon tank")).toBe(false);
+
+    const r01Tank = exposure({ root_id: "46a3abf7:n1", label: "R01", text: `${TANK_R01_TEXT}\n1. Temperature stability` });
+    const catTankR01 = issueHostSpanCatalog(r01Tank);
+    const bareOne = requireHostSpan(catTankR01, "1");
+    expect(admitGroundedMention(catTankR01, {
+      mention_id: "m-numeral-only",
+      root_id: r01Tank.root_id,
+      source_version: r01Tank.source_version,
+      content_digest: r01Tank.content_digest,
+      mention_span_id: bareOne.span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    })).toMatchObject({ status: "rejected", reason: "count_numeral_without_referent" });
+
+    expect(admitGroundedMention(catR02, {
+      mention_id: "m-count-summary",
+      root_id: r02.root_id,
+      source_version: r02.source_version,
+      content_digest: r02.content_digest,
+      mention_span_id: mikeBbqSpan.span_id,
+      kind: "count_summary",
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_historical",
+      temporal_qualification: { status: "undated" }
+    })).toMatchObject({ status: "rejected", reason: "count_summary_rejected" });
+
+    // 6. Valid admission copies exact host UTF-8 bytes.
+    const valid = admitGroundedMention(catR02, {
+      mention_id: "m-valid-mike",
+      root_id: r02.root_id,
+      source_version: r02.source_version,
+      content_digest: r02.content_digest,
+      mention_span_id: mikeBbqSpan.span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_historical",
+      temporal_qualification: { status: "undated" }
+    });
+    expect(valid.status).toBe("admitted");
+    if (valid.status === "admitted") {
+      expect(valid.mention.verbatim_text).toBe("where we had a BBQ and watched a football game together");
+    }
+  });
+
+  it("conv-26:53 pet ownership: recovers Luna, Oliver, Bailey while excluding Caroline's Oscar", () => {
+    const store = createMentionObservationStore();
+    const r17 = exposure({ root_id: "conv-26:53:r17", label: "R17", text: PET_R17_TEXT, recorded_at: "2023-07-12T16:33:00.000Z" });
+    const r08 = exposure({ root_id: "conv-26:53:r08", label: "R08", text: PET_R08_TEXT, recorded_at: "2023-08-23T15:31:00.000Z" });
+    const r06 = exposure({ root_id: "conv-26:53:r06", label: "R06", text: PET_R06_TEXT, recorded_at: "2023-08-23T15:31:00.000Z" });
+
+    const cat17 = issueHostSpanCatalog(r17);
+    const cat08 = issueHostSpanCatalog(r08);
+    const cat06 = issueHostSpanCatalog(r06);
+
+    admitSourceExposureMentions(store, r17, [
+      {
+        mention_id: "pet-r17-luna",
+        root_id: r17.root_id,
+        source_version: r17.source_version,
+        content_digest: r17.content_digest,
+        mention_span_id: requireHostSpan(cat17, "Luna").span_id,
+        holder_role: {
+          status: "attributed",
+          holder_span_id: requireHostSpan(cat17, "Melanie").span_id,
+          target_matches_question_subject: true
+        },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      },
+      {
+        mention_id: "pet-r17-oliver",
+        root_id: r17.root_id,
+        source_version: r17.source_version,
+        content_digest: r17.content_digest,
+        mention_span_id: requireHostSpan(cat17, "Oliver").span_id,
+        holder_role: {
+          status: "attributed",
+          holder_span_id: requireHostSpan(cat17, "Melanie").span_id,
+          target_matches_question_subject: true
+        },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      }
+    ]);
+
+    admitSourceExposureMentions(store, r08, [
+      {
+        mention_id: "pet-r08-bailey",
+        root_id: r08.root_id,
+        source_version: r08.source_version,
+        content_digest: r08.content_digest,
+        mention_span_id: requireHostSpan(cat08, "Bailey").span_id,
+        holder_role: {
+          status: "attributed",
+          holder_span_id: requireHostSpan(cat08, "Melanie").span_id,
+          target_matches_question_subject: true
+        },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      },
+      {
+        mention_id: "pet-r08-oliver",
+        root_id: r08.root_id,
+        source_version: r08.source_version,
+        content_digest: r08.content_digest,
+        mention_span_id: requireHostSpan(cat08, "Oliver").span_id,
+        holder_role: {
+          status: "attributed",
+          holder_span_id: requireHostSpan(cat08, "Melanie").span_id,
+          target_matches_question_subject: true
+        },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      },
+      {
+        mention_id: "pet-r08-oscar",
+        root_id: r08.root_id,
+        source_version: r08.source_version,
+        content_digest: r08.content_digest,
+        mention_span_id: requireHostSpan(cat08, "Oscar").span_id,
+        holder_role: {
+          status: "attributed",
+          holder_span_id: requireHostSpan(cat08, "Can you show me one of Oscar?").span_id,
+          target_matches_question_subject: false
+        },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      }
+    ]);
+
+    admitSourceExposureMentions(store, r06, [
+      {
+        mention_id: "pet-r06-oscar",
+        root_id: r06.root_id,
+        source_version: r06.source_version,
+        content_digest: r06.content_digest,
+        mention_span_id: requireHostSpan(cat06, "Oscar").span_id,
+        holder_role: {
+          status: "attributed",
+          holder_span_id: requireHostSpan(cat06, "Caroline").span_id,
+          target_matches_question_subject: false
+        },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      }
+    ]);
+
+    addMentionEqualityEdge(store, {
+      edge_id: "eq-oliver",
+      left_mention_id: "pet-r17-oliver",
+      right_mention_id: "pet-r08-oliver",
+      supporting_span_ids: [requireHostSpan(cat17, "Oliver").span_id, requireHostSpan(cat08, "Oliver").span_id],
+      compatibility_keys: ["melanie", "oliver"]
+    });
+    addMentionEqualityEdge(store, {
+      edge_id: "eq-oscar",
+      left_mention_id: "pet-r08-oscar",
+      right_mention_id: "pet-r06-oscar",
+      supporting_span_ids: [requireHostSpan(cat08, "Oscar").span_id, requireHostSpan(cat06, "Oscar").span_id],
+      compatibility_keys: ["caroline", "oscar"]
+    });
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-luna-oliver",
+      left_mention_id: "pet-r17-luna",
+      right_mention_id: "pet-r17-oliver",
+      supporting_span_ids: [requireHostSpan(cat17, "Luna and Oliver").span_id]
+    });
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-luna-bailey",
+      left_mention_id: "pet-r17-luna",
+      right_mention_id: "pet-r08-bailey",
+      supporting_span_ids: [requireHostSpan(cat08, "we got another cat named Bailey too").span_id]
+    });
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-oliver-bailey",
+      left_mention_id: "pet-r08-oliver",
+      right_mention_id: "pet-r08-bailey",
+      supporting_span_ids: [requireHostSpan(cat08, "we got another cat named Bailey too").span_id]
+    });
+
+    const cert = evaluateMentionRelationGraph(store, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current"],
+      require_attributed_subject: true
+    });
+    expect(cert.status).toBe("certified");
+    expect(cert.min_distinct).toBe(3);
+    expect(cert.max_distinct).toBe(3);
+    expect(cert.exact_count).toBe(3);
+    const qualifyingMentions = cert.components.filter((c) => c.qualifies_for_task).flatMap((c) => c.mention_ids);
+    expect(qualifyingMentions).not.toContain("pet-r08-oscar");
+    expect(qualifyingMentions).not.toContain("pet-r06-oscar");
+  });
+
+  it("46a3abf7 tanks: certifies 3 distinct realized tanks (1-gal, old 5-gal, new 20-gal), contracts R04/R06 repeats, excludes quarantine plan, and detects E+Delta conflict", () => {
+    const store = createMentionObservationStore();
+    const r01 = exposure({ root_id: "46a3abf7:n1", label: "R01", text: TANK_R01_TEXT });
+    const r02 = exposure({ root_id: "46a3abf7:n2", label: "R02", text: TANK_R02_TEXT });
+    const r03 = exposure({ root_id: "46a3abf7:n3", label: "R03", text: TANK_R03_TEXT });
+    const r04 = exposure({ root_id: "46a3abf7:n4", label: "R04", text: TANK_R04_TEXT });
+    const r06 = exposure({ root_id: "46a3abf7:n6", label: "R06", text: TANK_R06_TEXT });
+
+    const cat01 = issueHostSpanCatalog(r01, {
+      requested_subspans: [{
+        rel_start: Buffer.byteLength("User: I've also been taking care of a ", "utf8"),
+        rel_end: Buffer.byteLength("User: I've also been taking care of a small 1-gallon tank that I set up for a friend's kid", "utf8")
+      }]
+    });
+    const cat02 = issueHostSpanCatalog(r02);
+    const cat03 = issueHostSpanCatalog(r03, {
+      requested_subspans: [{
+        rel_start: Buffer.byteLength("User: I'm thinking about setting up a ", "utf8"),
+        rel_end: Buffer.byteLength("User: I'm thinking about setting up a separate quarantine tank", "utf8")
+      }]
+    });
+    const cat04 = issueHostSpanCatalog(r04);
+    const cat06 = issueHostSpanCatalog(r06);
+
+    admitSourceExposureMentions(store, cat01, [{
+      mention_id: "tank-1gal",
+      root_id: r01.root_id,
+      source_version: r01.source_version,
+      content_digest: r01.content_digest,
+      mention_span_id: requireHostSpan(cat01, "small 1-gallon tank that I set up for a friend's kid").span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    }]);
+
+    admitSourceExposureMentions(store, r02, [
+      {
+        mention_id: "tank-5gal-r02",
+        root_id: r02.root_id,
+        source_version: r02.source_version,
+        content_digest: r02.content_digest,
+        mention_span_id: requireHostSpan(cat02, "My old tank was a 5-gallon one that I got from my cousin").span_id,
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_historical",
+        temporal_qualification: { status: "undated" }
+      },
+      {
+        mention_id: "tank-20gal-r02",
+        root_id: r02.root_id,
+        source_version: r02.source_version,
+        content_digest: r02.content_digest,
+        mention_span_id: requireHostSpan(cat02, "I've since set up a new 20-gallon community tank").span_id,
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      }
+    ]);
+
+    admitSourceExposureMentions(store, cat03, [{
+      mention_id: "tank-quarantine-r03",
+      root_id: r03.root_id,
+      source_version: r03.source_version,
+      content_digest: r03.content_digest,
+      mention_span_id: requireHostSpan(cat03, "separate quarantine tank").span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "planned_or_hypothetical",
+      temporal_qualification: { status: "undated" }
+    }]);
+
+    admitSourceExposureMentions(store, r04, [{
+      mention_id: "tank-20gal-r04",
+      root_id: r04.root_id,
+      source_version: r04.source_version,
+      content_digest: r04.content_digest,
+      mention_span_id: requireHostSpan(cat04, "I've finally set up my 20-gallon freshwater community tank").span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    }]);
+
+    admitSourceExposureMentions(store, r06, [{
+      mention_id: "tank-5gal-r06",
+      root_id: r06.root_id,
+      source_version: r06.source_version,
+      content_digest: r06.content_digest,
+      mention_span_id: requireHostSpan(cat06, "I have a 5-gallon tank with a solitary betta fish named Finley").span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_historical",
+      temporal_qualification: { status: "undated" }
+    }]);
+
+    addMentionEqualityEdge(store, {
+      edge_id: "eq-20gal",
+      left_mention_id: "tank-20gal-r02",
+      right_mention_id: "tank-20gal-r04",
+      supporting_span_ids: [
+        requireHostSpan(cat02, "I've since set up a new 20-gallon community tank").span_id,
+        requireHostSpan(cat04, "I've finally set up my 20-gallon freshwater community tank").span_id
+      ],
+      compatibility_keys: ["20-gallon", "community tank"]
+    });
+    addMentionEqualityEdge(store, {
+      edge_id: "eq-5gal",
+      left_mention_id: "tank-5gal-r02",
+      right_mention_id: "tank-5gal-r06",
+      supporting_span_ids: [
+        requireHostSpan(cat02, "My old tank was a 5-gallon one that I got from my cousin").span_id,
+        requireHostSpan(cat06, "I have a 5-gallon tank with a solitary betta fish named Finley").span_id
+      ],
+      compatibility_keys: ["5-gallon", "Finley", "cousin"]
+    });
+
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-1-5",
+      left_mention_id: "tank-1gal",
+      right_mention_id: "tank-5gal-r02",
+      supporting_span_ids: [requireHostSpan(cat01, "small 1-gallon tank that I set up for a friend's kid").span_id]
+    });
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-1-20",
+      left_mention_id: "tank-1gal",
+      right_mention_id: "tank-20gal-r02",
+      supporting_span_ids: [requireHostSpan(cat01, "small 1-gallon tank that I set up for a friend's kid").span_id]
+    });
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-5-20",
+      left_mention_id: "tank-5gal-r02",
+      right_mention_id: "tank-20gal-r02",
+      supporting_span_ids: [requireHostSpan(cat02, "I've since set up a new 20-gallon community tank").span_id]
+    });
+
+    const realized = evaluateMentionRelationGraph(store, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current", "realized_historical"]
+    });
+    expect(realized.status).toBe("certified");
+    expect(realized.min_distinct).toBe(3);
+    expect(realized.max_distinct).toBe(3);
+    expect(realized.exact_count).toBe(3);
+
+    // Strictly current-only distinguishes the historical 5-gallon tank without erasing it.
+    const currentOnly = evaluateMentionRelationGraph(store, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current"]
+    });
+    expect(currentOnly.min_distinct).toBe(2);
+    expect(currentOnly.max_distinct).toBe(2);
+
+    // Equating two mentions already separated by Delta produces explicit conflict.
+    addMentionEqualityEdge(store, {
+      edge_id: "eq-bad-5-20",
+      left_mention_id: "tank-5gal-r02",
+      right_mention_id: "tank-20gal-r02",
+      supporting_span_ids: [requireHostSpan(cat02, "I've since set up a new 20-gallon community tank").span_id],
+      compatibility_keys: ["tank"]
+    });
+    const conflicted = evaluateMentionRelationGraph(store, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current", "realized_historical"]
+    });
+    expect(conflicted.status).toBe("conflict");
+  });
+
+  it("60159905 dinner events: preserves Mike undated state, emits zero-weight gap before R22, supports DRed withdrawal/recovery, and Algorithm D packs R02+R20+R22 in 1,067 B", () => {
+    const store = createMentionObservationStore();
+    const r01 = exposure({ root_id: "60159905:s41:m0", label: "R01", text: DINNER_R01_TEXT, recorded_at: "2023-05-29T18:47:00.000Z" });
+    const r02 = exposure({ root_id: "60159905:s4:m4", label: "R02", text: DINNER_R02_TEXT, recorded_at: "2023-05-21T19:16:00.000Z", delivery_id: "del-1" });
+    const r03 = exposure({ root_id: "60159905:s0:m0", label: "R03", text: DINNER_R03_TEXT, recorded_at: "2023-05-20T02:28:00.000Z" });
+    const r20 = exposure({ root_id: "60159905:s8:m0", label: "R20", text: DINNER_R20_TEXT, recorded_at: "2023-05-22T10:28:00.000Z" });
+    const r22 = exposure({ root_id: "60159905:s4:m2", label: "R22", text: DINNER_R22_TEXT, recorded_at: "2023-05-21T19:16:00.000Z" });
+
+    const cat02 = issueHostSpanCatalog(r02);
+    const cat20 = issueHostSpanCatalog(r20);
+    const cat22 = issueHostSpanCatalog(r22);
+
+    const policy = {
+      temporal_requirement: "within_window" as const,
+      allowed_realization_states: ["realized_current" as const, "realized_historical" as const]
+    };
+
+    const r02Candidates: MentionCandidateInput[] = [
+      {
+        mention_id: "din-r02-alex",
+        root_id: r02.root_id,
+        source_version: r02.source_version,
+        content_digest: r02.content_digest,
+        mention_span_id: requireHostSpan(cat02, "like the ones we had at Alex's place yesterday").span_id,
+        compatibility_keys: ["Alex", "potluck"],
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_historical",
+        temporal_qualification: {
+          status: "qualified",
+          time_span_id: requireHostSpan(cat02, "yesterday").span_id,
+          compatibility: "within_window"
+        }
+      },
+      {
+        mention_id: "din-r02-mike",
+        root_id: r02.root_id,
+        source_version: r02.source_version,
+        content_digest: r02.content_digest,
+        mention_span_id: requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id,
+        compatibility_keys: ["Mike", "BBQ", "football", "game"],
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_historical",
+        temporal_qualification: { status: "undated" }
+      }
+    ];
+    const r20Candidates: MentionCandidateInput[] = [
+      {
+        mention_id: "din-r20-sarah",
+        root_id: r20.root_id,
+        source_version: r20.source_version,
+        content_digest: r20.content_digest,
+        mention_span_id: requireHostSpan(cat20, "I attended a lovely Italian feast at Sarah's place last week").span_id,
+        compatibility_keys: ["Sarah", "Italian", "feast"],
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_historical",
+        temporal_qualification: {
+          status: "qualified",
+          time_span_id: requireHostSpan(cat20, "last week").span_id,
+          compatibility: "within_window"
+        }
+      }
+    ];
+    const r22Candidates: MentionCandidateInput[] = [
+      {
+        mention_id: "din-r22-mike",
+        root_id: r22.root_id,
+        source_version: r22.source_version,
+        content_digest: r22.content_digest,
+        mention_span_id: requireHostSpan(cat22, "like the one we had at Mike's place two weeks ago").span_id,
+        compatibility_keys: ["Mike", "BBQ", "football", "game"],
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_historical",
+        temporal_qualification: {
+          status: "qualified",
+          time_span_id: requireHostSpan(cat22, "two weeks ago").span_id,
+          compatibility: "within_window"
+        }
+      }
+    ];
+
+    // Step A: Before R22 is seen (R02 + R20 only)
+    admitSourceExposureMentions(store, r02, r02Candidates);
+    admitSourceExposureMentions(store, r20, r20Candidates);
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-alex-sarah",
+      left_mention_id: "din-r02-alex",
+      right_mention_id: "din-r20-sarah",
+      supporting_span_ids: [requireHostSpan(cat20, "I attended a lovely Italian feast at Sarah's place last week").span_id]
+    });
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-alex-mike-r02",
+      left_mention_id: "din-r02-alex",
+      right_mention_id: "din-r02-mike",
+      supporting_span_ids: [requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id]
+    });
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-sarah-mike-r02",
+      left_mention_id: "din-r20-sarah",
+      right_mention_id: "din-r02-mike",
+      supporting_span_ids: [requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id]
+    });
+
+    const beforeR22 = evaluateMentionRelationGraph(store, policy);
+    expect(beforeR22.min_distinct).toBe(2);
+    expect(beforeR22.max_distinct).toBe(2);
+    const mikeBefore = beforeR22.components.find((c) => c.mention_ids.includes("din-r02-mike"));
+    expect(mikeBefore?.temporal.status).toBe("undated");
+
+    // Task-local gap BEFORE R22 is seen: targets R22 directory clue or bridge recall with zero affirmative weight.
+    const gapBeforeR22 = assessTaskLocalGaps({
+      task_revision: "rev-1",
+      evaluation: beforeR22,
+      policy,
+      admitted_mentions: [...store.mentionsById.values()],
+      exposures: [r02, r20],
+      directory_entries: [
+        { label: "R22", delivery_id: "del-1", line: "I've also had a great experience with a BBQ theme, like the one we had at Mike's place..." },
+        { label: "R15", delivery_id: "del-1", line: "vegan recipes with cashew cream" }
+      ],
+      query_tokens: ["how", "many", "dinner", "parties", "attended", "past", "month"]
+    });
+    expect(gapBeforeR22.stopping_state).toBe("actionable_gap");
+    expect(gapBeforeR22.gaps).toHaveLength(1);
+    expect(gapBeforeR22.gaps[0]).toMatchObject({
+      missing_distinction: "temporal_qualification",
+      disagreement: ["within_window", "outside_window"],
+      evidence_weight: 0,
+      legal_action: { kind: "open_directory_entry", label: "R22", delivery_id: "del-1" }
+    });
+
+    // Without directory clues, falls back to bounded bridge recall hint from non-query tokens.
+    const bridgeGap = assessTaskLocalGaps({
+      task_revision: "rev-1",
+      evaluation: beforeR22,
+      policy,
+      admitted_mentions: [...store.mentionsById.values()],
+      exposures: [r02, r20],
+      query_tokens: ["how", "many", "dinner", "parties", "attended", "past", "month"]
+    });
+    expect(bridgeGap.gaps[0]?.legal_action).toMatchObject({ kind: "bridge_recall" });
+
+    // Step B: Admit R22 and cross-record equality edge E(R02.Mike, R22.Mike).
+    const admitR22AndEdges = () => {
+      admitSourceExposureMentions(store, r22, r22Candidates);
+      addMentionEqualityEdge(store, {
+        edge_id: "eq-mike-bbq",
+        left_mention_id: "din-r02-mike",
+        right_mention_id: "din-r22-mike",
+        supporting_span_ids: [
+          requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id,
+          requireHostSpan(cat22, "where we watched a football game together").span_id
+        ],
+        compatibility_keys: ["Mike", "BBQ", "football game"]
+      });
+    };
+    admitR22AndEdges();
+
+    const withR22 = evaluateMentionRelationGraph(store, policy);
+    expect(withR22.status).toBe("certified");
+    expect(withR22.min_distinct).toBe(3);
+    expect(withR22.max_distinct).toBe(3);
+    expect(withR22.exact_count).toBe(3);
+    const mikeCompleted = withR22.components.find((c) => c.mention_ids.includes("din-r02-mike"));
+    expect(mikeCompleted?.temporal.status).toBe("within_window");
+    expect(mikeCompleted?.temporal.derived_from_cross_record).toBe(true);
+    expect(mikeCompleted?.temporal.premises.map((p) => p.root_id)).toEqual([r02.root_id, r22.root_id]);
+
+    const determined = assessTaskLocalGaps({
+      task_revision: "rev-2",
+      evaluation: withR22,
+      policy,
+      admitted_mentions: [...store.mentionsById.values()],
+      exposures: [r02, r20, r22]
+    });
+    expect(determined.stopping_state).toBe("determined");
+    expect(determined.gaps).toHaveLength(0);
+
+    // Step C: DRed withdrawal of R22 invalidates Mike's derived within_window while preserving R02's undated core.
+    const withdrawal = withdrawSourceExposure(store, r22.root_id);
+    expect(withdrawal.removed_mention_ids).toEqual(["din-r22-mike"]);
+    expect(withdrawal.removed_equality_edge_ids).toEqual(["eq-mike-bbq"]);
+    const afterWithdraw = evaluateMentionRelationGraph(store, policy);
+    expect(afterWithdraw.min_distinct).toBe(2);
+    expect(afterWithdraw.components.find((c) => c.mention_ids.includes("din-r02-mike"))?.temporal.status).toBe("undated");
+
+    // Replacing R22 with a changed/empty version leaves Mike undated; restoring R22 at valid version recovers 3.
+    const r22Changed = exposure({ root_id: r22.root_id, label: "R22", text: "User: Unrelated text.", version: "v2" });
+    replaceSourceExposure(store, r22Changed, []);
+    expect(evaluateMentionRelationGraph(store, policy).min_distinct).toBe(2);
+
+    replaceSourceExposure(store, r22, r22Candidates);
+    addMentionEqualityEdge(store, {
+      edge_id: "eq-mike-bbq",
+      left_mention_id: "din-r02-mike",
+      right_mention_id: "din-r22-mike",
+      supporting_span_ids: [
+        requireHostSpan(cat02, "where we had a BBQ and watched a football game together").span_id,
+        requireHostSpan(cat22, "where we watched a football game together").span_id
+      ],
+      compatibility_keys: ["Mike", "BBQ", "football game"]
+    });
+    expect(evaluateMentionRelationGraph(store, policy).exact_count).toBe(3);
+
+    // Step D: Algorithm D selection under 3-slot, 1,093-byte budget with incumbent R01+R02+R03.
+    const packCandidates: PackCandidatePassage[] = [
+      {
+        candidate_id: "R01",
+        root_id: r01.root_id,
+        source_version: r01.source_version,
+        content_digest: r01.content_digest,
+        label: "R01",
+        intervals: [{ root_id: r01.root_id, source_version: r01.source_version, content_digest: r01.content_digest, start_byte: 0, end_byte: 246 }],
+        unlocked_component_ids: [],
+        obligation_ids: [],
+        access_position: 1
+      },
+      {
+        candidate_id: "R02",
+        root_id: r02.root_id,
+        source_version: r02.source_version,
+        content_digest: r02.content_digest,
+        label: "R02",
+        intervals: [{ root_id: r02.root_id, source_version: r02.source_version, content_digest: r02.content_digest, start_byte: 0, end_byte: 485 }],
+        unlocked_component_ids: ["alex"],
+        obligation_ids: ["alex_yesterday"],
+        access_position: 2
+      },
+      {
+        candidate_id: "R03",
+        root_id: r03.root_id,
+        source_version: r03.source_version,
+        content_digest: r03.content_digest,
+        label: "R03",
+        intervals: [{ root_id: r03.root_id, source_version: r03.source_version, content_digest: r03.content_digest, start_byte: 0, end_byte: 362 }],
+        unlocked_component_ids: [],
+        obligation_ids: [],
+        access_position: 3
+      },
+      {
+        candidate_id: "R20",
+        root_id: r20.root_id,
+        source_version: r20.source_version,
+        content_digest: r20.content_digest,
+        label: "R20",
+        intervals: [{ root_id: r20.root_id, source_version: r20.source_version, content_digest: r20.content_digest, start_byte: 0, end_byte: 249 }],
+        unlocked_component_ids: ["sarah"],
+        obligation_ids: ["sarah_last_week"],
+        access_position: 20
+      },
+      {
+        candidate_id: "R22",
+        root_id: r22.root_id,
+        source_version: r22.source_version,
+        content_digest: r22.content_digest,
+        label: "R22",
+        intervals: [{ root_id: r22.root_id, source_version: r22.source_version, content_digest: r22.content_digest, start_byte: 0, end_byte: 333 }],
+        unlocked_component_ids: ["mike"],
+        obligation_ids: ["mike_two_weeks_ago"],
+        access_position: 22
+      }
+    ];
+    const candidateMentionIds = new Map<string, readonly string[]>([
+      ["R01", []],
+      ["R02", ["din-r02-alex", "din-r02-mike"]],
+      ["R03", []],
+      ["R20", ["din-r20-sarah"]],
+      ["R22", ["din-r22-mike"]]
+    ]);
+
+    const optimal = selectJointIntervalUnionPack({
+      candidates: packCandidates,
+      max_slots: 3,
+      max_source_bytes: 1093,
+      incumbent_candidate_ids: ["R01", "R02", "R03"],
+      relation_context: { store, policy, candidate_mention_ids: candidateMentionIds },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 2_000_000 })
+    });
+    expect(optimal.status).toBe("optimal");
+    expect(optimal.used_incumbent_fallback).toBe(false);
+    expect([...optimal.selected_candidate_ids].sort()).toEqual(["R02", "R20", "R22"]);
+    expect(optimal.total_slots).toBe(3);
+    expect(optimal.total_interval_union_bytes).toBe(1067);
+    expect(optimal.certified_min_distinct).toBe(3);
+    expect(optimal.certified_max_distinct).toBe(3);
+
+    // Exhausted ledger retains the feasible incumbent R01+R02+R03 = 1,093 B.
+    const exhausted = selectJointIntervalUnionPack({
+      candidates: packCandidates,
+      max_slots: 3,
+      max_source_bytes: 1093,
+      incumbent_candidate_ids: ["R01", "R02", "R03"],
+      relation_context: { store, policy, candidate_mention_ids: candidateMentionIds },
+      meter: new SourceSemanticResourceLedger({ work_units: 94, memory_bytes: 2_000_000 })
+    });
+    expect(exhausted.status).toBe("incumbent_retained_on_exhaustion");
+    expect(exhausted.used_incumbent_fallback).toBe(true);
+    expect(exhausted.selected_candidate_ids).toEqual(["R01", "R02", "R03"]);
+    expect(exhausted.total_interval_union_bytes).toBe(1093);
+  });
+
+  it("certifies exact chi(C5)=3 for m<=16, greedy clique bound for m>16, and versioned physical interval-union byte charging", () => {
+    // C5 partial difference graph -> chi(C5) = 3, m = 5 -> [3, 5]
+    const store5 = createMentionObservationStore();
+    const exp5 = exposure({ root_id: "c5-root", text: "alpha bravo charlie delta echo" });
+    const cat5 = issueHostSpanCatalog(exp5, {
+      requested_subspans: [
+        { rel_start: 0, rel_end: 5 },
+        { rel_start: 6, rel_end: 11 },
+        { rel_start: 12, rel_end: 19 },
+        { rel_start: 20, rel_end: 25 },
+        { rel_start: 26, rel_end: 30 }
+      ]
+    });
+    const tokens = ["alpha", "bravo", "charlie", "delta", "echo"];
+    admitSourceExposureMentions(store5, cat5, tokens.map((t) => ({
+      mention_id: `m-${t}`,
+      root_id: exp5.root_id,
+      source_version: exp5.source_version,
+      content_digest: exp5.content_digest,
+      mention_span_id: requireHostSpan(cat5, t).span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    })));
+    for (let i = 0; i < 5; i += 1) {
+      const a = tokens[i]!;
+      const b = tokens[(i + 1) % 5]!;
+      addMentionDifferenceEdge(store5, {
+        edge_id: `c5-${i}`,
+        left_mention_id: `m-${a}`,
+        right_mention_id: `m-${b}`,
+        supporting_span_ids: [requireHostSpan(cat5, a).span_id]
+      });
+    }
+    const c5Cert = evaluateMentionRelationGraph(store5, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current"]
+    });
+    expect(c5Cert.bound_status).toBe("exact_chromatic");
+    expect(c5Cert.min_distinct).toBe(3);
+    expect(c5Cert.max_distinct).toBe(5);
+    expect(c5Cert.exact_count).toBeUndefined();
+
+    // m > 16 uses greedy clique lower bound
+    const store18 = createMentionObservationStore();
+    const words = Array.from({ length: 18 }, (_, i) => `item${String(i).padStart(2, "0")}`);
+    const text18 = words.join(" ");
+    const exp18 = exposure({ root_id: "r18", text: text18 });
+    const spans18 = words.map((_, i) => ({ rel_start: i * 7, rel_end: i * 7 + 6 }));
+    const cat18 = issueHostSpanCatalog(exp18, { requested_subspans: spans18 });
+    admitSourceExposureMentions(store18, cat18, words.map((w) => ({
+      mention_id: w,
+      root_id: exp18.root_id,
+      source_version: exp18.source_version,
+      content_digest: exp18.content_digest,
+      mention_span_id: requireHostSpan(cat18, w).span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    })));
+    // Build a 4-clique on first 4 items
+    for (let i = 0; i < 4; i += 1) {
+      for (let j = i + 1; j < 4; j += 1) {
+        addMentionDifferenceEdge(store18, {
+          edge_id: `k4-${i}-${j}`,
+          left_mention_id: words[i]!,
+          right_mention_id: words[j]!,
+          supporting_span_ids: [requireHostSpan(cat18, words[i]!).span_id]
+        });
+      }
+    }
+    const bound18 = evaluateMentionRelationGraph(store18, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current"]
+    });
+    expect(bound18.bound_status).toBe("clique_lower_bound");
+    expect(bound18.min_distinct).toBe(4);
+    expect(bound18.max_distinct).toBe(18);
+
+    // Physical interval-union merges overlapping intervals on same versioned root, keeps distinct versions separate.
+    const unionBytes = computeVersionedIntervalUnionBytes([
+      {
+        candidate_id: "c1",
+        root_id: "r1",
+        source_version: "v1",
+        content_digest: "d1",
+        intervals: [{ root_id: "r1", source_version: "v1", content_digest: "d1", start_byte: 0, end_byte: 100 }],
+        unlocked_component_ids: [],
+        obligation_ids: [],
+        access_position: 1
+      },
+      {
+        candidate_id: "c2",
+        root_id: "r1",
+        source_version: "v1",
+        content_digest: "d1",
+        intervals: [{ root_id: "r1", source_version: "v1", content_digest: "d1", start_byte: 60, end_byte: 150 }],
+        unlocked_component_ids: [],
+        obligation_ids: [],
+        access_position: 2
+      },
+      {
+        candidate_id: "c3",
+        root_id: "r1",
+        source_version: "v2",
+        content_digest: "d2",
+        intervals: [{ root_id: "r1", source_version: "v2", content_digest: "d2", start_byte: 0, end_byte: 50 }],
+        unlocked_component_ids: [],
+        obligation_ids: [],
+        access_position: 3
+      }
+    ]);
+    expect(unionBytes).toBe(200);
+  });
+
+  it("accumulates disjoint same-version slices (Page-1 + open_at) while DRed-purging on version change", () => {
+    const store = createMentionObservationStore();
+    const fullDoc = "Turn 1: We adopted Luna in June.\nTurn 2: Later in August we adopted Bailey.";
+    const digestV1 = sha256(fullDoc);
+    const slice1Text = "Turn 1: We adopted Luna in June.";
+    const slice2Start = Buffer.byteLength("Turn 1: We adopted Luna in June.\n", "utf8");
+    const slice2Text = "Turn 2: Later in August we adopted Bailey.";
+    const exp1: SourceExposureDescriptor = {
+      workspace_id: "ws-bench-replay",
+      root_id: "long-session-root",
+      source_version: "v1",
+      content_digest: digestV1,
+      start_byte: 0,
+      end_byte: Buffer.byteLength(slice1Text, "utf8"),
+      text: slice1Text
+    };
+    const exp2: SourceExposureDescriptor = {
+      workspace_id: "ws-bench-replay",
+      root_id: "long-session-root",
+      source_version: "v1",
+      content_digest: digestV1,
+      start_byte: slice2Start,
+      end_byte: slice2Start + Buffer.byteLength(slice2Text, "utf8"),
+      text: slice2Text
+    };
+    const cat1 = issueHostSpanCatalog(exp1);
+    const cat2 = issueHostSpanCatalog(exp2);
+    admitSourceExposureMentions(store, cat1, [{
+      mention_id: "m-luna",
+      root_id: exp1.root_id,
+      source_version: "v1",
+      content_digest: digestV1,
+      mention_span_id: requireHostSpan(cat1, "Luna").span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    }]);
+    admitSourceExposureMentions(store, cat2, [{
+      mention_id: "m-bailey",
+      root_id: exp2.root_id,
+      source_version: "v1",
+      content_digest: digestV1,
+      mention_span_id: requireHostSpan(cat2, "Bailey").span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    }]);
+    addMentionDifferenceEdge(store, {
+      edge_id: "diff-luna-bailey",
+      left_mention_id: "m-luna",
+      right_mention_id: "m-bailey",
+      supporting_span_ids: [requireHostSpan(cat1, "Luna").span_id, requireHostSpan(cat2, "Bailey").span_id]
+    });
+    const combined = evaluateMentionRelationGraph(store, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current"]
+    });
+    expect(combined.exact_count).toBe(2);
+
+    // Admitting v2 on the same root_id automatically DRed-purges v1 slices and edges.
+    const docV2 = "Turn 1: only Oliver remains.";
+    const expV2 = exposure({ root_id: "long-session-root", text: docV2, version: "v2" });
+    const catV2 = issueHostSpanCatalog(expV2);
+    admitSourceExposureMentions(store, catV2, [{
+      mention_id: "m-oliver-v2",
+      root_id: expV2.root_id,
+      source_version: "v2",
+      content_digest: expV2.content_digest,
+      mention_span_id: requireHostSpan(catV2, "Oliver").span_id,
+      holder_role: { status: "unattributed" },
+      realization_state: "realized_current",
+      temporal_qualification: { status: "undated" }
+    }]);
+    const afterV2 = evaluateMentionRelationGraph(store, {
+      temporal_requirement: "any",
+      allowed_realization_states: ["realized_current"]
+    });
+    expect(afterV2.exact_count).toBe(1);
+    expect(store.equalityEdges.size).toBe(0);
+    expect(store.differenceEdges.size).toBe(0);
+  });
+});
