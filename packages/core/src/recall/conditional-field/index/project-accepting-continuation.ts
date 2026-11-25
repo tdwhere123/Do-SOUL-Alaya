@@ -1,16 +1,11 @@
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   canonicalIndexEntryIdentity,
-  reachableMilligradesOf,
   type Continuation,
   type EnumerationPolicy,
-  type FieldValue,
   type IndexEntry
 } from "@do-soul/alaya-protocol";
 import { compareText } from "../../../shared/compare-text.js";
-import { stableStringify } from "../../../shared/stable-stringify.js";
-import { viewIdentityMaterial } from "../query/compile-query-identity.js";
-import { productStateNodeId } from "../reference/bind-max-min.js";
 import {
   OFFSET_CURSOR,
   PROJECTION_CURSOR,
@@ -22,7 +17,7 @@ import {
   type EmittedRevisions
 } from "../../runtime/index-continuation.js";
 import type { AcceptingProjectionInput } from "./project-accepting-index.js";
-import { facetModeForValue, facetsForCandidate } from "./project-accepting-entries.js";
+import { projectionPrefixIdentity } from "./project-accepting-entries.js";
 import { classifyResidualInfluence } from "./residual-influence.js";
 
 export function usesEmittedSet(input: AcceptingProjectionInput, policy: EnumerationPolicy): boolean {
@@ -60,7 +55,7 @@ export function continuationSetMismatch(
   if (projection !== null) {
     const offset = Number(projection[1]);
     return offset > input.snapshot.values.length
-      || input.prior_continuation?.continuation_id !== projectionPrefixIdentity(input, offset);
+      || input.prior_continuation?.continuation_id !== projectionPrefixIdentity(input, offset, false);
   }
   const offset = resolvePageOffset(input, entries.length);
   if (offset === 0) return false;
@@ -79,14 +74,6 @@ export function continuationPrefixUnverified(
   const cursor = input.prior_continuation?.cursor;
   return cursor !== undefined && !PROJECTION_CURSOR.test(cursor)
     && entries.length < resolvePageOffset(input, entries.length);
-}
-
-function projectionPrefixIdentity(input: AcceptingProjectionInput, offset: number): string {
-  const prefix = [...input.snapshot.values].sort((a, b) => compareText(valueSortKey(a), valueSortKey(b)))
-    .slice(0, offset).map((value) => stableStringify([value,
-      input.roles?.get(productStateNodeId(value.state)) ?? "associated",
-      facetsForCandidate(value, input), facetModeForValue(value, input)]));
-  return `projection-${identityDigest([stableStringify(viewIdentityMaterial(input.view)), ...prefix])}`;
 }
 
 export function nextContinuation(
@@ -124,7 +111,7 @@ export function nextContinuation(
   return {
     schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
     continuation_id: projectionOffset !== undefined && input.delivered_product_ids === undefined
-      ? projectionPrefixIdentity(input, projectionOffset) : `page-${nextOffset}`,
+      ? projectionPrefixIdentity(input, projectionOffset, useEmittedSet) : `page-${nextOffset}`,
     query_id: input.query_id,
     snapshot_id: input.snapshot_id,
     result_version: input.result_version,
@@ -149,23 +136,6 @@ function wireEmittedRevisions(
     if (revision.length > 0) next[id] = revision;
   }
   return Object.keys(next).length === 0 && !preserveEmptyLedger ? {} : { emitted_revisions: next };
-}
-
-function valueSortKey(value: FieldValue): string {
-  return canonicalIndexEntryIdentity({
-    schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
-    target: value.state.target,
-    ...(value.state.interpretation_node === undefined ? {} : { interpretation_node: value.state.interpretation_node }),
-    ...(value.state.target.kind === "memory_entry" ? { object_id: value.state.target.object_id } : {}),
-    hypothesis_id: value.state.hypothesis_id,
-    output_binding: value.state.binding_context,
-    program_state: value.state.program_state,
-    time_state: value.state.time_state,
-    role: "associated",
-    association_milligrades: reachableMilligradesOf(value) ?? 0,
-    claim: "unknown",
-    explanation_ids: []
-  });
 }
 
 function entrySortKey(entry: IndexEntry): string {

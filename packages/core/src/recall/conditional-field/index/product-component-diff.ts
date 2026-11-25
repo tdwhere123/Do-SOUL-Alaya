@@ -70,9 +70,35 @@ function payloadIdentity(entry: IndexEntry): unknown {
 }
 
 export function indexEntryContentStamp(entry: IndexEntry): string {
-  const { target, ...membership } = entry;
-  const { span: _span, ...root } = target.kind === "source_evidence" ? target : { ...target, span: undefined };
-  return `rev:${structuralStampHex("rev", stableStringify({ ...membership, target: root }))}`;
+  return componentStateStamp(productComponentState(entry));
+}
+
+function componentStateStamp(state: ProductComponentState): string {
+  return `rev:${state.membership_revision}.${state.proof_revision}.${state.claim_revision}.${state.explanation_revision}.${state.payload_revision}`;
+}
+
+function parseComponentStateFromRevision(revision: string): ProductComponentState | undefined {
+  const stamp = stripRevisionRatchetPrefix(revision);
+  if (!/^rev:[a-f0-9]{32}(?:\.[a-f0-9]{32}){4}$/u.test(stamp)) return undefined;
+  const [membership_revision, proof_revision, claim_revision, explanation_revision, payload_revision] =
+    stamp.slice("rev:".length).split(".") as [string, string, string, string, string];
+  return { membership_revision, proof_revision, claim_revision, explanation_revision, payload_revision,
+    membership_present: true };
+}
+
+export function reconstructLedgerFromEmittedRevisions(emitted: EmittedRevisions): EmittedProductLedger {
+  return Object.fromEntries(Object.entries(emitted).flatMap(([id, revision]) => {
+    const state = parseComponentStateFromRevision(revision);
+    return state === undefined ? [] : [[id, state]];
+  }));
+}
+
+export function committedLedgerOf(input: Readonly<{
+  readonly delivered_product_states?: EmittedProductLedger;
+  readonly prior_continuation?: Continuation | null;
+}>, emitted: EmittedRevisions): EmittedProductLedger {
+  return input.delivered_product_states ?? committedProductStatesOf(input.prior_continuation)
+    ?? reconstructLedgerFromEmittedRevisions(emitted);
 }
 
 export function stripRevisionRatchetPrefix(revision: string): string {
@@ -106,15 +132,16 @@ export function initialRevisionAllocatorState(
 
 export type AllocateProductRevisionsInput = Readonly<{
   readonly prior_state: RevisionAllocatorState;
+  readonly prior_products?: EmittedProductLedger;
   readonly members: readonly IndexEntry[];
   readonly updates?: readonly IndexEntry[];
   readonly product_updates?: readonly ProductUpdate[];
-  readonly retracted_ids?: readonly string[];
 }>;
 
 export type AllocateProductRevisionsResult = Readonly<{
   readonly next_state: RevisionAllocatorState;
   readonly emitted_revisions: EmittedRevisions;
+  readonly committed_products: EmittedProductLedger;
   readonly product_updates: readonly ProductUpdate[];
 }>;
 
@@ -125,31 +152,32 @@ export function allocateProductRevisions(
 ): AllocateProductRevisionsResult {
   let ordinal = Math.max(1, input.prior_state.next_revision_ordinal);
   const active = new Map(input.prior_state.active_entries);
-  const entryById = new Map<string, IndexEntry>();
-  for (const entry of input.members) {
-    entryById.set(sharedProductIdentity(productStateKeyFromIndexEntry(entry)), entry);
-  }
-  for (const entry of input.updates ?? []) {
-    entryById.set(sharedProductIdentity(productStateKeyFromIndexEntry(entry)), entry);
-  }
+  const products = { ...input.prior_products };
+  const updateStates = new Map((input.updates ?? []).map((entry) => [
+    sharedProductIdentity(productStateKeyFromIndexEntry(entry)), productComponentState(entry)
+  ]));
+  const allocate = (id: string, content_stamp: string) => {
+    const revision = `r${ordinal}:${content_stamp}`;
+    ordinal += 1;
+    active.set(id, { revision, content_stamp });
+    return revision;
+  };
 
   for (const update of input.product_updates ?? []) {
     if (update.update_kind === "retraction") {
-      active.delete(sharedProductIdentity(update.product));
+      const id = sharedProductIdentity(update.product);
+      active.delete(id);
+      const previous = products[id];
+      if (previous !== undefined) products[id] = retractedComponentState(previous);
     }
-  }
-  for (const id of input.retracted_ids ?? []) {
-    active.delete(id);
   }
 
   for (const entry of input.members) {
     const id = sharedProductIdentity(productStateKeyFromIndexEntry(entry));
-    const currentStamp = indexEntryContentStamp(entry);
-    const prev = active.get(id);
-    if (prev !== undefined && prev.content_stamp === currentStamp) continue;
-    const revision = `r${ordinal}:${currentStamp}`;
-    ordinal += 1;
-    active.set(id, { revision, content_stamp: currentStamp });
+    const current = productComponentState(entry);
+    const stamp = componentStateStamp(current);
+    products[id] = current;
+    if (active.get(id)?.content_stamp !== stamp) allocate(id, stamp);
   }
 
   const allocatedUpdates: ProductUpdate[] = [];
@@ -159,17 +187,16 @@ export function allocateProductRevisions(
       continue;
     }
     const id = sharedProductIdentity(update.product);
-    const entry = entryById.get(id);
-    const currentStamp = entry !== undefined
-      ? indexEntryContentStamp(entry)
-      : (active.get(id)?.content_stamp ?? `cmp:${update.revision}`);
     const prev = active.get(id);
-    const revision = `r${ordinal}:${currentStamp}`;
-    ordinal += 1;
-    active.set(id, { revision, content_stamp: currentStamp });
+    const previous = products[id];
+    const current = updateStates.get(id);
+    const delivered = current === undefined ? previous
+      : previous === undefined ? current : applyComponentUpdate(previous, current, update);
+    if (delivered !== undefined) products[id] = delivered;
+    const stamp = delivered === undefined ? prev?.content_stamp ?? `cmp:${update.revision}` : componentStateStamp(delivered);
     allocatedUpdates.push({
       ...update,
-      revision,
+      revision: allocate(id, stamp),
       ...(prev === undefined ? {} : { previous_revision: prev.revision })
     });
   }
@@ -179,10 +206,12 @@ export function allocateProductRevisions(
     emitted_revisions[id] = state.revision;
   }
   assertCommittedLedgerCapacity(emitted_revisions);
+  assertCommittedLedgerCapacity(products);
 
   return {
     next_state: { next_revision_ordinal: ordinal, active_entries: active },
     emitted_revisions,
+    committed_products: products,
     product_updates: allocatedUpdates
   };
 }
@@ -340,38 +369,18 @@ export function productUpdatesBetween(
   return updates;
 }
 
-export function mergeCommittedProductStates(
-  prior: EmittedProductLedger,
-  members: readonly IndexEntry[],
-  updates: readonly IndexEntry[],
-  delivered: readonly ProductUpdate[]
-): EmittedProductLedger {
-  const next: Record<string, ProductComponentState> = { ...prior };
-  for (const entry of members) {
-    next[sharedProductIdentity(productStateKeyFromIndexEntry(entry))] = productComponentState(entry);
-  }
-  for (const entry of updates) {
-    const id = sharedProductIdentity(productStateKeyFromIndexEntry(entry));
-    const current = productComponentState(entry);
-    const previous = next[id];
-    if (previous === undefined) continue;
-    const partial = { ...previous };
-    for (const [field, kind] of COMPONENT_KINDS) {
-      if (delivered.some((update) => sharedProductIdentity(update.product) === id
-        && update.update_kind === kind && update.revision === current[field]
-        && update.previous_revision === previous[field])) {
-        Object.assign(partial, { [field]: current[field] });
-      }
+function applyComponentUpdate(
+  previous: ProductComponentState,
+  current: ProductComponentState,
+  update: ProductUpdate
+): ProductComponentState {
+  const next = { ...previous };
+  for (const [field, kind] of COMPONENT_KINDS) {
+    if (update.update_kind === kind && update.revision === current[field]
+      && update.previous_revision === previous[field]) {
+      Object.assign(next, { [field]: current[field] });
     }
-    next[id] = partial;
   }
-  for (const update of delivered) {
-    if (update.update_kind !== "retraction") continue;
-    const id = sharedProductIdentity(update.product);
-    const previous = next[id];
-    if (previous !== undefined) next[id] = retractedComponentState(previous);
-  }
-  assertCommittedLedgerCapacity(next);
   return next;
 }
 

@@ -18,13 +18,14 @@ import {
 } from "../../../../recall/conditional-field/index/project-accepting-index.js";
 import { createConditionalField } from "../../../../recall/conditional-field/engine/field-engine.js";
 import {
+  allocateProductRevisions,
   bindCommittedDelivery,
   committedAllocatorOf,
   committedProductStatesOf,
   committedRevisionsOf,
   indexEntryContentStamp,
+  initialRevisionAllocatorState,
   productComponentState,
-  mergeCommittedProductStates,
   productUpdatesBetween
 } from "../../../../recall/conditional-field/index/product-component-diff.js";
 import {
@@ -44,14 +45,80 @@ const QUERY_ID = "failed-deployment";
 const EXPIRES_AT = "2099-01-01T00:00:00.000Z";
 
 describe("product component diffs", () => {
+  it.each([
+    { reserve: 1, available: 0, cursor: "p1g0e1d0v2" },
+    { reserve: 1, available: 1, cursor: "p2g0d0v2" },
+    { reserve: 2, available: 2, cursor: "p2g0d0v2" }
+  ])("resumes after a JSON retraction from $cursor with reserve $reserve", ({ reserve, available, cursor }) => {
+    const a = fieldValue("a", 600);
+    const b = fieldValue("b", 900);
+    const original = inputOf({ snapshot: snapshotOf([a, b]),
+      budget: budget({ page_budget: 1, finalization_reserve: reserve }), expires_at: EXPIRES_AT,
+      observer: { outcome: { schema_version: 1, status: "exhausted" } } });
+    const first = projectAcceptingIndex(original);
+    const idA = sharedProductIdentity(a.state);
+    const idB = sharedProductIdentity(b.state);
+    expect(first.entries.map((row) => row.object_id)).toEqual(["a"]);
+    expect(revisionRatchetStep(first.continuation?.emitted_revisions?.[idA])).toBe(1);
+
+    const changed = { ...original, snapshot: snapshotOf([{ ...a, accepting: false }, b]) };
+    const withdrawn = projectAcceptingIndex({ ...changed, remaining_reserve: available,
+      prior_continuation: jsonContinuation(first) });
+    expect(withdrawn.entries).toEqual([]);
+    expect(withdrawn.product_updates?.map((update) => update.update_kind)).toEqual(["retraction"]);
+    expect(withdrawn.continuation?.cursor).toBe(cursor);
+
+    const last = projectAcceptingIndex({ ...changed, prior_continuation: jsonContinuation(withdrawn) });
+    expect(last.entries.map((row) => row.object_id)).toEqual(["b"]);
+    expect(last.product_updates ?? []).toEqual([]);
+    expect(revisionRatchetStep(committedRevisionsOf(last)?.[idB])).toBe(2);
+    expect(last.continuation).toBeNull();
+
+    const returned = projectAcceptingIndex({ ...original, prior_continuation: jsonContinuation(withdrawn) });
+    expect(returned.entries.map((row) => row.object_id)).toEqual(["a"]);
+    expect(revisionRatchetStep(committedRevisionsOf(returned)?.[idA])).toBe(2);
+  });
+
+  it.each([1, 2])("chains only delivered component revisions at JSON page width %i", (width) => {
+    const a = fieldValue("a", 600);
+    const id = sharedProductIdentity(a.state);
+    const original = inputOf({ snapshot: snapshotOf([a]), budget: budget({ page_budget: width }), expires_at: EXPIRES_AT });
+    const first = projectAcceptingIndex(original);
+    const changed = { ...original, snapshot: snapshotOf([fieldValue("a", 950)]),
+      claims: new Map([[productIndexKey("a"), "supported" as const]]) };
+    const second = projectAcceptingIndex({ ...changed, prior_continuation: jsonContinuation(first) });
+    expect(second.product_updates?.map((update) => update.update_kind)).toEqual(width === 1 ? ["proof"] : ["proof", "claim"]);
+    const proof = second.product_updates![0]!;
+    expect(proof.previous_revision).toBe(first.continuation?.emitted_revisions?.[id]);
+    expect(proof.revision).toBe(`r2:${indexEntryContentStamp({ ...first.entries[0]!, association_milligrades: 950 })}`);
+
+    const last = width === 1
+      ? projectAcceptingIndex({ ...changed, prior_continuation: jsonContinuation(second) })
+      : second;
+    const claim = last.product_updates?.at(-1);
+    expect(claim?.update_kind).toBe("claim");
+    expect(claim?.previous_revision).toBe(proof.revision);
+    expect(claim?.revision).toBe(`r3:${indexEntryContentStamp({ ...first.entries[0]!, association_milligrades: 950, claim: "supported" })}`);
+    expect(last.continuation?.emitted_revisions?.[id]).toBe(claim?.revision);
+
+    const closed = projectAcceptingIndex({ ...changed, prior_continuation: jsonContinuation(last),
+      observer: { outcome: { schema_version: 1, status: "exhausted" } } });
+    expect(closed.entries).toEqual([]);
+    expect(closed.product_updates ?? []).toEqual([]);
+    expect(closed.continuation).toBeNull();
+  });
+
   it("refuses a 4097th delivery identity without evicting the oldest revision or product state", () => {
     const rows = Array.from({ length: 4096 }, (_, index) => entry(`member-${index}`));
-    const revisions = mergeCommittedRevisions({}, rows);
-    const products = mergeCommittedProductStates({}, rows, [], []);
-    const oldest = sharedProductIdentity(productStateKeyFromIndexEntry(rows[0]!));
+    const { emitted_revisions: revisions, committed_products: products, next_state } = allocateProductRevisions({
+      prior_state: initialRevisionAllocatorState(), members: rows
+    });
+    const first = productStateKeyFromIndexEntry(rows[0]!);
+    const oldest = sharedProductIdentity(first);
     const extra = entry("overflow");
     expect(() => mergeCommittedRevisions(revisions, [extra])).toThrow(/capacity exhausted/u);
-    expect(() => mergeCommittedProductStates(products, [extra], [], [])).toThrow(/capacity exhausted/u);
+    expect(() => allocateProductRevisions({ prior_state: next_state, prior_products: products, members: [extra],
+      product_updates: productUpdatesBetween(first, products[oldest], undefined) })).toThrow(/capacity exhausted/u);
     expect(Object.keys(revisions)).toHaveLength(4096);
     expect(Object.keys(products)).toHaveLength(4096);
     expect(revisions[oldest]).toBeDefined();
@@ -509,6 +576,11 @@ describe("product component diffs", () => {
   });
 
 });
+
+function jsonContinuation(index: ReturnType<typeof projectAcceptingIndex>): NonNullable<typeof index.continuation> {
+  expect(index.continuation).not.toBeNull();
+  return JSON.parse(JSON.stringify(index.continuation)) as NonNullable<typeof index.continuation>;
+}
 
 function kinds(previous: IndexEntry, current: IndexEntry): string[] {
   return productUpdatesBetween(
