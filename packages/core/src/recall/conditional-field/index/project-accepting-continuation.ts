@@ -15,6 +15,7 @@ import {
   OFFSET_CURSOR,
   PROJECTION_CURSOR,
   RESUME_CURSOR,
+  cursorNextRevisionOrdinal,
   encodeResumeCursor,
   identityDigest,
   resumeDigest,
@@ -30,7 +31,8 @@ export function usesEmittedSet(input: AcceptingProjectionInput, policy: Enumerat
   return policy === "associative"
     || input.delivered_product_ids !== undefined
     || input.delivered_entry_revisions !== undefined
-    || input.prior_continuation?.emitted_revisions !== undefined;
+    || input.prior_continuation?.emitted_revisions !== undefined
+    || cursorNextRevisionOrdinal(input.prior_continuation?.cursor) > 1;
 }
 
 export function resolvePageOffset(input: AcceptingProjectionInput, total: number): number {
@@ -94,7 +96,8 @@ export function nextContinuation(
   entries: readonly IndexEntry[],
   projectionOffset: number | undefined,
   committed: EmittedRevisions,
-  useEmittedSet: boolean
+  useEmittedSet: boolean,
+  nextRevisionOrdinal = 1
 ): Continuation | null {
   if (input.expires_at === undefined) return null;
   const observerOpen = input.observer?.outcome.status === "open"
@@ -104,16 +107,19 @@ export function nextContinuation(
       && classifyResidualInfluence(region, {}, "membership") !== "irrelevant") === true;
   if (remaining <= 0 && !observerOpen && input.resource_work !== "open" && input.support_work_status !== "open") return null;
   const emittedKeys = Object.keys(committed).sort(compareText);
+  const revSuffix = nextRevisionOrdinal > 1 ? `v${nextRevisionOrdinal}` : "";
   const cursor = projectionOffset === undefined
     ? encodeResumeCursor(
       useEmittedSet ? emittedKeys.length : nextOffset,
-      useEmittedSet ? emittedKeys : entries.slice(0, nextOffset).map(entrySortKey)
+      useEmittedSet ? emittedKeys : entries.slice(0, nextOffset).map(entrySortKey),
+      nextRevisionOrdinal
     )
     : `p${projectionOffset}g${input.grounding_progress?.completed_work ?? 0}`
       + (input.projection_generation === undefined ? "" : `r${input.projection_generation}`)
       + ((input.projection_facet_offset ?? 0) > 0 ? `e${input.projection_facet_offset}` : "")
       + (input.explanation_progress === undefined ? "" : `x${input.explanation_progress.completedWork}`)
-      + `d${emittedKeys.length}`;
+      + `d${emittedKeys.length}`
+      + revSuffix;
   if (cursor === null) return null;
   return {
     schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
@@ -130,16 +136,19 @@ export function nextContinuation(
     ...(input.authorized_scopes === undefined ? {} : { authorized_scopes: input.authorized_scopes }),
     ...(input.view.cap_contracts === undefined ? {} : { cap_contracts: input.view.cap_contracts }),
     ...(input.view.claim_demands === undefined ? {} : { claim_demands: input.view.claim_demands }),
-    ...wireEmittedRevisions(committed)
+    ...wireEmittedRevisions(committed, useEmittedSet && nextRevisionOrdinal > 1)
   };
 }
 
-function wireEmittedRevisions(committed: EmittedRevisions): { readonly emitted_revisions: EmittedRevisions } | {} {
+function wireEmittedRevisions(
+  committed: EmittedRevisions,
+  preserveEmptyLedger = false
+): { readonly emitted_revisions: EmittedRevisions } | {} {
   const next: Record<string, string> = {};
   for (const [id, revision] of Object.entries(committed)) {
     if (revision.length > 0) next[id] = revision;
   }
-  return Object.keys(next).length === 0 ? {} : { emitted_revisions: next };
+  return Object.keys(next).length === 0 && !preserveEmptyLedger ? {} : { emitted_revisions: next };
 }
 
 function valueSortKey(value: FieldValue): string {

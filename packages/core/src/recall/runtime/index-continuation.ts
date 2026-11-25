@@ -52,8 +52,17 @@ export type ProjectionProgress = NonNullable<FieldEngineState["projection_progre
 export type EmittedRevisions = Readonly<Record<string, string>>;
 
 export const OFFSET_CURSOR = /^offset-(\d+)$/u;
-export const RESUME_CURSOR = /^o(\d+)(?:\|(.*))?$/u;
-export const PROJECTION_CURSOR = /^p(\d+)(?:g(\d+))?(?:r(\d+))?(?:e(\d+))?(?:x(\d+))?(?:d(\d+))?$/u;
+export const RESUME_CURSOR = /^o(\d+)(?:v(\d+))?(?:\|(.*))?$/u;
+export const PROJECTION_CURSOR = /^p(\d+)(?:g(\d+))?(?:r(\d+))?(?:e(\d+))?(?:x(\d+))?(?:d(\d+))?(?:v(\d+))?$/u;
+
+export function cursorNextRevisionOrdinal(cursor: string | undefined): number {
+  if (cursor === undefined) return 1;
+  const proj = PROJECTION_CURSOR.exec(cursor);
+  if (proj?.[7] !== undefined) return Math.max(1, Number(proj[7]));
+  const res = RESUME_CURSOR.exec(cursor);
+  if (res?.[2] !== undefined) return Math.max(1, Number(res[2]));
+  return 1;
+}
 
 const INDEX_ISSUED_DELIVERY = new WeakMap<InformationIndex, string>();
 const FIELD_EXECUTIONS = new WeakMap<FieldEngineState, string>();
@@ -173,14 +182,19 @@ export function missingEmittedIdentities(
   return Object.keys(emitted).filter((id) => !present.has(id));
 }
 
-export function encodeResumeCursor(count: number, emittedKeys: readonly string[]): string | null {
-  const cursor = `o${String(count)}|${identityDigest(emittedKeys)}`;
+export function encodeResumeCursor(
+  count: number,
+  emittedKeys: readonly string[],
+  nextRevisionOrdinal = 1
+): string | null {
+  const revTag = nextRevisionOrdinal > 1 ? `v${String(nextRevisionOrdinal)}` : "";
+  const cursor = `o${String(count)}${revTag}|${identityDigest(emittedKeys)}`;
   return cursor.length >= 1 && cursor.length <= 256 ? cursor : null;
 }
 
 export function resumeDigest(cursor: string): string | undefined {
   const resume = RESUME_CURSOR.exec(cursor);
-  const suffix = resume?.[2];
+  const suffix = resume?.[3];
   return suffix === undefined || suffix.length === 0 ? undefined : suffix;
 }
 

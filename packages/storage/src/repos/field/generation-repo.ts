@@ -155,7 +155,7 @@ export class SqliteFieldProjectionGenerationRepo implements FieldProjectionGener
         row.governance_frontier, row.status, row.recorded_at
       );
       if (info.changes === 1) {
-        this.recordGenerationWatermark(row.workspace_id, row.generation_id, row.recorded_at, watermarks);
+        this.recordGenerationWatermark(row.workspace_id, row.generation_id, row.recorded_at, watermarks, false);
       }
       const existing = parseOptionalRow(
         this.selectPinnedStatement.get(row.workspace_id, row.generation_id),
@@ -169,6 +169,9 @@ export class SqliteFieldProjectionGenerationRepo implements FieldProjectionGener
         throw new StorageError("CONFLICT", "projection generation identity collision.");
       }
       verifyPersistedGeneration(existing, this.sha256);
+      if (info.changes === 0) {
+        this.recordGenerationWatermark(row.workspace_id, row.generation_id, row.recorded_at, watermarks, true);
+      }
       return existing;
     }, "projection generation");
     this.rememberVerifiedGeneration(persisted);
@@ -210,6 +213,31 @@ export class SqliteFieldProjectionGenerationRepo implements FieldProjectionGener
       }
       const current = this.readPointer(pointer.workspace_id);
       if (current !== null && current.active_generation_id !== pointer.active_generation_id) {
+        const hasCurrentWm = this.database.connection.prepare(
+          "SELECT 1 FROM field_projection_watermarks WHERE workspace_id = ? AND generation_id = ? LIMIT 1"
+        ).get(pointer.workspace_id, current.active_generation_id) !== undefined;
+        const hasTargetWm = this.database.connection.prepare(
+          "SELECT 1 FROM field_projection_watermarks WHERE workspace_id = ? AND generation_id = ? LIMIT 1"
+        ).get(pointer.workspace_id, pointer.active_generation_id) !== undefined;
+        if (!hasCurrentWm && hasTargetWm) {
+          // Writable upgrade baseline for a pre-watermark active legacy generation.
+          this.database.connection.prepare(`
+            INSERT OR IGNORE INTO field_projection_watermarks (
+              workspace_id, generation_id, generation_seq,
+              source_event_seq, workspace_gov_seq, temporal_gov_seq, recorded_at
+            ) VALUES (?, ?, 0, 0, 0, 0, ?)
+          `).run(pointer.workspace_id, current.active_generation_id, current.activated_at);
+        } else if (!hasTargetWm) {
+          const workspaceHasAnyWatermark = this.database.connection.prepare(
+            "SELECT 1 FROM field_projection_watermarks WHERE workspace_id = ? LIMIT 1"
+          ).get(pointer.workspace_id) !== undefined;
+          if (hasCurrentWm || workspaceHasAnyWatermark) {
+            throw new StorageError(
+              "CONFLICT",
+              "projection generation pointer ratchet cannot move backward"
+            );
+          }
+        }
         const ratchetCheck = this.database.connection.prepare(`
           SELECT
             CASE WHEN (
@@ -526,42 +554,67 @@ export class SqliteFieldProjectionGenerationRepo implements FieldProjectionGener
     workspaceId: string,
     generationId: string,
     recordedAt: string,
-    explicit?: FieldProjectionCausalWatermarks
+    explicit?: FieldProjectionCausalWatermarks,
+    reobserveOnly = false
   ): void {
+    const obsParams: unknown[] = [];
+    let sourceExpr = "0";
+    if (explicit?.source_event_seq !== undefined) {
+      sourceExpr = "CAST(? AS INTEGER)";
+      obsParams.push(toSqliteInt64(explicit.source_event_seq));
+    } else if (this.hasTable("event_log")) {
+      sourceExpr = "COALESCE((SELECT MAX(revision) FROM event_log WHERE workspace_id = ?), 0)";
+      obsParams.push(workspaceId);
+    }
+
+    let workspaceGovExpr = "0";
+    if (explicit?.workspace_gov_seq !== undefined) {
+      workspaceGovExpr = "CAST(? AS INTEGER)";
+      obsParams.push(toSqliteInt64(explicit.workspace_gov_seq));
+    } else if (this.hasColumn("garden_projection_cursor", "observable_generation")) {
+      workspaceGovExpr = "COALESCE((SELECT observable_generation FROM garden_projection_cursor WHERE workspace_id = ?), 0)";
+      obsParams.push(workspaceId);
+    }
+
+    let temporalGovExpr = "0";
+    if (explicit?.temporal_gov_seq !== undefined) {
+      temporalGovExpr = "CAST(? AS INTEGER)";
+      obsParams.push(toSqliteInt64(explicit.temporal_gov_seq));
+    } else if (this.hasTable("temporal_governance_watermark")) {
+      temporalGovExpr = "COALESCE((SELECT generation FROM temporal_governance_watermark WHERE state_id = 1), 0)";
+    }
+
+    if (reobserveOnly) {
+      const dominance = this.database.connection.prepare(`
+        WITH obs AS (
+          SELECT ${sourceExpr} AS src, ${workspaceGovExpr} AS ws_gov, ${temporalGovExpr} AS tmp_gov
+        ),
+        cur AS (
+          SELECT source_event_seq, workspace_gov_seq, temporal_gov_seq
+          FROM field_projection_watermarks
+          WHERE workspace_id = ? AND generation_id = ?
+          LIMIT 1
+        )
+        SELECT CASE
+          WHEN NOT EXISTS (SELECT 1 FROM cur) THEN 1
+          WHEN (
+            (SELECT src FROM obs) >= (SELECT source_event_seq FROM cur)
+            AND (SELECT ws_gov FROM obs) >= (SELECT workspace_gov_seq FROM cur)
+            AND (SELECT tmp_gov FROM obs) >= (SELECT temporal_gov_seq FROM cur)
+          ) THEN 1
+          ELSE 0
+        END AS should_advance
+      `).get(...obsParams, workspaceId, generationId) as { readonly should_advance: number };
+      if (dominance.should_advance !== 1) return;
+    }
+
     this.database.connection.prepare(`
       INSERT INTO field_projection_watermark_clock (workspace_id, last_generation_seq)
       VALUES (?, 1)
       ON CONFLICT(workspace_id) DO UPDATE SET last_generation_seq = last_generation_seq + 1
     `).run(workspaceId);
 
-    const params: unknown[] = [workspaceId, generationId];
-    let sourceExpr = "0";
-    if (explicit?.source_event_seq !== undefined) {
-      sourceExpr = "CAST(? AS INTEGER)";
-      params.push(toSqliteInt64(explicit.source_event_seq));
-    } else if (this.hasTable("event_log")) {
-      sourceExpr = "COALESCE((SELECT MAX(revision) FROM event_log WHERE workspace_id = ?), 0)";
-      params.push(workspaceId);
-    }
-
-    let workspaceGovExpr = "0";
-    if (explicit?.workspace_gov_seq !== undefined) {
-      workspaceGovExpr = "CAST(? AS INTEGER)";
-      params.push(toSqliteInt64(explicit.workspace_gov_seq));
-    } else if (this.hasColumn("garden_projection_cursor", "observable_generation")) {
-      workspaceGovExpr = "COALESCE((SELECT observable_generation FROM garden_projection_cursor WHERE workspace_id = ?), 0)";
-      params.push(workspaceId);
-    }
-
-    let temporalGovExpr = "0";
-    if (explicit?.temporal_gov_seq !== undefined) {
-      temporalGovExpr = "CAST(? AS INTEGER)";
-      params.push(toSqliteInt64(explicit.temporal_gov_seq));
-    } else if (this.hasTable("temporal_governance_watermark")) {
-      temporalGovExpr = "COALESCE((SELECT generation FROM temporal_governance_watermark WHERE state_id = 1), 0)";
-    }
-
-    params.push(recordedAt, workspaceId);
+    const params: unknown[] = [workspaceId, generationId, ...obsParams, recordedAt, workspaceId];
     this.database.connection.prepare(`
       INSERT OR REPLACE INTO field_projection_watermarks (
         workspace_id, generation_id, generation_seq,

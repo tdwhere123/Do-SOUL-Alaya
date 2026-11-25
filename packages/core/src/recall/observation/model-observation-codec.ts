@@ -86,23 +86,37 @@ export function admitModelMentionProposals(
 ): Readonly<{ exposure_ref: string; catalog: HostSpanCatalog; admissions: readonly MentionAdmissionResult[] }> {
   const verifiedCatalog = verifyCatalogBoundToExposure(catalog);
   const { exposure } = verifiedCatalog;
-  const catalogSpanIds = new Set(verifiedCatalog.spans.map((span) => span.span_id));
+  const spanById = new Map(verifiedCatalog.spans.map((span) => [span.span_id, span]));
+  const sentenceSpans = verifiedCatalog.spans.filter((span) => span.kind === "sentence");
   const seenAdmissibleSpanIds = new Set<string>();
   let nextOrdinal = store.nextMentionOrdinal;
   const candidates: MentionCandidateInput[] = [];
   for (const proposal of proposals) {
     if (proposal.instance_matches_question_category === false) continue;
     const mentionSpanId = normalizeModelSpanRef(proposal.mention_span);
+    const mentionSpan = spanById.get(mentionSpanId);
+    if (mentionSpan !== undefined && sentenceSpans.length >= 2) {
+      const containedSentences = sentenceSpans.filter(
+        (sent) => sent.rel_start >= mentionSpan.rel_start && sent.rel_end <= mentionSpan.rel_end
+      );
+      if (containedSentences.length >= 2) continue;
+    }
     const holderSpanId = normalizeOptionalModelSpanRef(proposal.holder_span);
-    const timeSpanId = proposal.temporal_status === "undated"
+    let timeSpanId = proposal.temporal_status === "undated"
       ? undefined
       : normalizeOptionalModelSpanRef(proposal.time_span);
-    // An unanchored temporal claim (null / "null" / "none") cannot certify a window and degrades to undated.
+    if (timeSpanId !== undefined && mentionSpan !== undefined) {
+      const timeSpan = spanById.get(timeSpanId);
+      if (timeSpan !== undefined && !isTimeSpanLocallyScoped(exposure.text, sentenceSpans, mentionSpan, timeSpan)) {
+        timeSpanId = undefined;
+      }
+    }
+    // An unanchored or cross-clause/cross-sentence temporal claim degrades to undated.
     const effectiveTemporalStatus = timeSpanId === undefined ? "undated" : proposal.temporal_status;
     const allRefsExist =
-      catalogSpanIds.has(mentionSpanId) &&
-      (holderSpanId === undefined || catalogSpanIds.has(holderSpanId)) &&
-      (timeSpanId === undefined || catalogSpanIds.has(timeSpanId));
+      spanById.has(mentionSpanId) &&
+      (holderSpanId === undefined || spanById.has(holderSpanId)) &&
+      (timeSpanId === undefined || spanById.has(timeSpanId));
     if (allRefsExist && seenAdmissibleSpanIds.has(mentionSpanId)) continue;
     if (allRefsExist) seenAdmissibleSpanIds.add(mentionSpanId);
     const mentionId = `M${nextOrdinal}`;
@@ -323,6 +337,36 @@ function createConsistencyUnionFind(store: MentionObservationStore) {
     mergeEquality,
     recordDifference
   };
+}
+
+function isTimeSpanLocallyScoped(
+  exposureText: string,
+  sentenceSpans: readonly import("@do-soul/alaya-protocol").IssuedSpanEntry[],
+  mentionSpan: import("@do-soul/alaya-protocol").IssuedSpanEntry,
+  timeSpan: import("@do-soul/alaya-protocol").IssuedSpanEntry
+): boolean {
+  const overlaps = timeSpan.rel_start < mentionSpan.rel_end && mentionSpan.rel_start < timeSpan.rel_end;
+  if (overlaps) return true;
+  const enclosingSentence = sentenceSpans.find(
+    (sent) => sent.rel_start <= mentionSpan.rel_start && sent.rel_end >= mentionSpan.rel_end
+  );
+  if (
+    enclosingSentence !== undefined &&
+    (timeSpan.rel_start < enclosingSentence.rel_start || timeSpan.rel_end > enclosingSentence.rel_end)
+  ) {
+    return false;
+  }
+  const exposureBytes = Buffer.from(exposureText, "utf8");
+  const leftSpan = timeSpan.rel_end <= mentionSpan.rel_start ? timeSpan : mentionSpan;
+  const rightSpan = timeSpan.rel_end <= mentionSpan.rel_start ? mentionSpan : timeSpan;
+  const between = exposureBytes.subarray(leftSpan.rel_end, rightSpan.rel_start).toString("utf8");
+  if (
+    /(?:,\s*(?:and|but|or)\b|;)/iu.test(between) ||
+    (/,\s*$/u.test(between) && /^(?:and|but|or)\b/iu.test(rightSpan.text))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function normalizeOptionalModelSpanRef(raw: string | number | null | undefined): string | undefined {

@@ -462,6 +462,114 @@ describe("field contract repos", () => {
     expect(generations.readPinned("a\0b", left.generation_id)).toEqual(left);
     expect(generations.readPinned("a", right.generation_id)).toEqual(right);
   });
+
+  it("blocks switching backward to unwatermarked legacy rows and allows pinned content-addressed ABA re-observation only at dominant causal watermarks", () => {
+    const { database, generations } = createRepos();
+
+    // 1. Seed two pre-watermark legacy rows directly in projection_generations without field_projection_watermarks entries.
+    const legacyActive = hashedGeneration("workspace-1", "ev-legacy-active", "verified");
+    const legacyOld = hashedGeneration("workspace-1", "ev-legacy-old", "verified");
+    const rawInsert = database.connection.prepare(`
+      INSERT INTO projection_generations (
+        generation_id, workspace_id, operator_manifest_digest, operator_versions_json,
+        schema_version, input_event_frontier, governance_frontier, status, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    rawInsert.run(
+      legacyActive.generation_id, legacyActive.workspace_id, legacyActive.operator_manifest_digest,
+      legacyActive.operator_versions_json, legacyActive.schema_version, legacyActive.input_event_frontier,
+      legacyActive.governance_frontier, legacyActive.status, legacyActive.recorded_at
+    );
+    rawInsert.run(
+      legacyOld.generation_id, legacyOld.workspace_id, legacyOld.operator_manifest_digest,
+      legacyOld.operator_versions_json, legacyOld.schema_version, legacyOld.input_event_frontier,
+      legacyOld.governance_frontier, legacyOld.status, legacyOld.recorded_at
+    );
+    database.connection.prepare(`
+      INSERT INTO projection_generation_pointer (workspace_id, active_generation_id, activated_at)
+      VALUES ('workspace-1', ?, '2026-08-16T00:00:00.000Z')
+    `).run(legacyActive.generation_id);
+    database.connection.prepare(`
+      UPDATE projection_generations SET status = 'active'
+      WHERE workspace_id = 'workspace-1' AND generation_id = ?
+    `).run(legacyActive.generation_id);
+
+    // Forward upgrade from legacy active row to watermarked new generation succeeds.
+    const modern = generations.insert(
+      hashedGeneration("workspace-1", "ev-modern", "verified"),
+      { source_event_seq: "9007199254740993" }
+    );
+    generations.activatePointer({
+      workspace_id: "workspace-1",
+      active_generation_id: modern.generation_id,
+      activated_at: "2026-08-16T00:01:00.000Z"
+    });
+    expect(generations.readActive("workspace-1")?.generation_id).toBe(modern.generation_id);
+
+    // Switching backward from watermarked modern generation to unwatermarked legacyOld MUST be rejected!
+    expect(() =>
+      generations.activatePointer({
+        workspace_id: "workspace-1",
+        active_generation_id: legacyOld.generation_id,
+        activated_at: "2026-08-16T00:02:00.000Z"
+      })
+    ).toThrow(/ratchet cannot move backward/u);
+    expect(generations.readActive("workspace-1")?.generation_id).toBe(modern.generation_id);
+
+    // 2. Content-addressed ABA with active reader pin: A@10 (pinned) -> B@20 -> stale A@10 rejected -> fresh A@30 succeeds while preserving pin!
+    database.connection.prepare(`
+      INSERT INTO workspaces (
+        workspace_id, name, root_path, workspace_kind, default_engine_binding,
+        workspace_state, created_at, archived_at, default_engine_class
+      ) VALUES ('ws-aba', 'aba', '/tmp/aba', 'local_repo', NULL, 'active', '2026-08-16T00:00:00.000Z', NULL, NULL)
+    `).run();
+    const genA = hashedGeneration("ws-aba", "content-A", "verified");
+    const genB = hashedGeneration("ws-aba", "content-B", "verified");
+    generations.insert(genA, { source_event_seq: 10 });
+    generations.activatePointer({
+      workspace_id: "ws-aba",
+      active_generation_id: genA.generation_id,
+      activated_at: "2026-08-16T00:10:00.000Z"
+    });
+    generations.pin({
+      workspace_id: "ws-aba",
+      generation_id: genA.generation_id,
+      reader_id: "reader-pin-1",
+      pinned_at: "2026-08-16T00:10:00.000Z",
+      expires_at: "2026-08-17T00:00:00.000Z",
+      released_at: null
+    });
+
+    generations.insert(genB, { source_event_seq: 20 });
+    generations.activatePointer({
+      workspace_id: "ws-aba",
+      active_generation_id: genB.generation_id,
+      activated_at: "2026-08-16T00:20:00.000Z"
+    });
+    expect(generations.collectRetired("ws-aba", "2026-08-16T00:21:00.000Z")).toEqual([]);
+
+    // Replaying old observation A@10 cannot bypass B@20.
+    generations.insert(genA, { source_event_seq: 10 });
+    generations.persistStatus("ws-aba", genA.generation_id, "verified");
+    expect(() =>
+      generations.activatePointer({
+        workspace_id: "ws-aba",
+        active_generation_id: genA.generation_id,
+        activated_at: "2026-08-16T00:25:00.000Z"
+      })
+    ).toThrow(/ratchet cannot move backward/u);
+
+    // Legitimate return to content A at dominant causal sequence 30 advances watermark and activates cleanly while preserving pin.
+    generations.insert(genA, { source_event_seq: 30 });
+    generations.persistStatus("ws-aba", genA.generation_id, "verified");
+    generations.activatePointer({
+      workspace_id: "ws-aba",
+      active_generation_id: genA.generation_id,
+      activated_at: "2026-08-16T00:30:00.000Z"
+    });
+    expect(generations.readActive("ws-aba")?.generation_id).toBe(genA.generation_id);
+    expect(generations.readPin("ws-aba", genA.generation_id, "reader-pin-1")).not.toBeNull();
+  });
 });
 
 function createRepos() {

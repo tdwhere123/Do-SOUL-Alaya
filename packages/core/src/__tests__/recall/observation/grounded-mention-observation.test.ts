@@ -1507,5 +1507,111 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       status: "admitted",
       mention: { mention_id: "M1", compatibility_keys: ["mike", "bbq"] }
     });
+
+    // 7. A2: Rejected candidate in replaceSourceExposure preserves E1, M1, M2, D1; explicit empty [] replacement withdraws.
+    const a2Store = createMentionObservationStore();
+    const a2Exp = exposure({ root_id: "a2-root", text: "Luna and Oliver" });
+    const a2Cat = issueHostSpanCatalog(a2Exp);
+    const a2Luna = requireHostSpan(a2Cat, "Luna");
+    const a2Oliver = requireHostSpan(a2Cat, "Oliver");
+    admitSourceExposureMentions(a2Store, a2Cat, [
+      {
+        mention_id: "M1",
+        root_id: a2Exp.root_id,
+        source_version: a2Exp.source_version,
+        content_digest: a2Exp.content_digest,
+        mention_span_id: a2Luna.span_id,
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      },
+      {
+        mention_id: "M2",
+        root_id: a2Exp.root_id,
+        source_version: a2Exp.source_version,
+        content_digest: a2Exp.content_digest,
+        mention_span_id: a2Oliver.span_id,
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      }
+    ]);
+    addMentionDifferenceEdge(a2Store, { edge_id: "D1", left_mention_id: "M1", right_mention_id: "M2" });
+    const failedRep = replaceSourceExposure(a2Store, a2Exp, [
+      {
+        mention_id: "M3",
+        root_id: a2Exp.root_id,
+        source_version: a2Exp.source_version,
+        content_digest: a2Exp.content_digest,
+        mention_span_id: "S9999",
+        holder_role: { status: "unattributed" },
+        realization_state: "realized_current",
+        temporal_qualification: { status: "undated" }
+      }
+    ]);
+    expect(failedRep.admissions[0]).toMatchObject({ status: "rejected", reason: "unknown_mention_span" });
+    expect(failedRep.exposure_ref).toBe("E1");
+    expect([...a2Store.mentionsById.keys()]).toEqual(["M1", "M2"]);
+    expect([...a2Store.differenceEdges.keys()]).toEqual(["D1"]);
+    const emptyRep = replaceSourceExposure(a2Store, a2Exp, []);
+    expect(emptyRep.exposure_ref).toBe("E2");
+    expect(a2Store.mentionsById.size).toBe(0);
+    expect(a2Store.differenceEdges.size).toBe(0);
+
+    // 8. Syntactic span-geometry: cross-clause ("yesterday" onto Mike), cross-sentence ("about a month ago" onto Sentence 2), and >=2-sentence umbrella filtering.
+    const scopeStore = createMentionObservationStore();
+    const yesterday02 = requireHostSpan(cat02, "yesterday");
+    const mikeShort02 = requireHostSpan(cat02, "and also at Mike's place");
+    const r02Scoped = admitModelMentionProposals(scopeStore, cat02, [
+      {
+        mention_span: mikeShort02.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: yesterday02.span_id,
+        compatibility_keys: ["mike", "bbq"]
+      }
+    ]);
+    expect(r02Scoped.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { temporal_qualification: { status: "undated" } }
+    });
+
+    const r17Cat = issueHostSpanCatalog(
+      exposure({
+        root_id: "60159905:r17",
+        label: "R17",
+        text: "Can you remind me of the score of the Super Bowl that was about a month ago? By the way, I had a big party with at least 15 people to watch it."
+      })
+    );
+    const r17Sent1Time = requireHostSpan(r17Cat, "one month ago".includes("about") ? "about a month ago" : r17Cat.spans.find((s) => s.text.includes("month ago"))!.text);
+    const r17PartyClause = requireHostSpan(r17Cat, "By the way, I had a big party with at least 15 people to watch it.");
+    const r17Umbrella = r17Cat.spans.find((s) => s.kind === "exposure")!;
+    const r17Scoped = admitModelMentionProposals(scopeStore, r17Cat, [
+      {
+        mention_span: r17Umbrella.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: r17Sent1Time.span_id,
+        compatibility_keys: ["umbrella"]
+      },
+      {
+        mention_span: r17PartyClause.span_id,
+        holder_span: null,
+        target_matches_question_subject: true,
+        realization_state: "realized_historical",
+        temporal_status: "within_window",
+        time_span: r17Sent1Time.span_id,
+        compatibility_keys: ["watch_party"]
+      }
+    ]);
+    expect(r17Scoped.admissions).toHaveLength(1);
+    expect(r17Scoped.admissions[0]).toMatchObject({
+      status: "admitted",
+      mention: { verbatim_text: r17PartyClause.text, temporal_qualification: { status: "undated" } }
+    });
   });
 });

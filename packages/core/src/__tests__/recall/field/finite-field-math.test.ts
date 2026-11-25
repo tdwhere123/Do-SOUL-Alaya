@@ -163,6 +163,24 @@ describe("finite recall field seal", () => {
       ...legacyCapture,
       capture_digest: `sha256:${"e".repeat(64)}`
     })).toThrow(/digest/u);
+
+    // Cross-format refinement between legacy sha256: seal and current rseal:v1: seal succeeds iff verified channel content is identical.
+    const currentSameSeal = createRecallFiniteFieldSeal({
+      channel_catalog: ["explicit_pointer"],
+      upstream_snapshot_digest: SNAPSHOT,
+      channels: [legacyChannelBody]
+    });
+    expect(() => assertRecallFiniteFieldRefinement(legacySeal, currentSameSeal)).not.toThrow();
+    expect(() => assertRecallFiniteFieldRefinement(currentSameSeal, legacySeal)).not.toThrow();
+    const currentDifferentCompleteSeal = createRecallFiniteFieldSeal({
+      channel_catalog: ["explicit_pointer"],
+      upstream_snapshot_digest: SNAPSHOT,
+      channels: [{
+        ...legacyChannelBody,
+        observations: [observation("explicit:1", "candidate-mutated", 1)]
+      }]
+    });
+    expect(() => assertRecallFiniteFieldRefinement(legacySeal, currentDifferentCompleteSeal)).toThrow(/cannot change/u);
   });
 });
 

@@ -131,6 +131,14 @@ function admitSourceExposureMentionsInternal(
     admissions.push({ status: "admitted", mention: boundMention });
   }
 
+  if (replaceRoot && admissions.some((admission) => admission.status !== "admitted")) {
+    return {
+      exposure_ref: existing?.slices.at(-1)?.exposure_ref ?? exposureRef,
+      catalog,
+      admissions
+    };
+  }
+
   if (fullReplace) withdrawSourceExposure(store, exposure.root_id);
   else for (const slice of withdrawnSlices) purgeSliceDependencies(store, slice);
 

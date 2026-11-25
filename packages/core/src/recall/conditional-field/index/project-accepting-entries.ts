@@ -24,6 +24,7 @@ import {
 } from "./facet-visit-accounting.js";
 import {
   PROJECTION_CURSOR,
+  cursorNextRevisionOrdinal,
   revisionMatchesEntry,
   sortFieldValues,
   type EmittedRevisions
@@ -72,7 +73,8 @@ export function acceptingEntries(
   const cursorMatch = PROJECTION_CURSOR.exec(input.prior_continuation?.cursor ?? "");
   const hasDeliveryHistory = (emitted !== undefined && Object.keys(emitted).length > 0)
     || Object.keys(input.delivered_product_states ?? committedProductStatesOf(input.prior_continuation) ?? {}).length > 0
-    || (input.revision_allocator?.next_revision_ordinal ?? 1) > 1;
+    || (input.revision_allocator?.next_revision_ordinal ?? 1) > 1
+    || cursorNextRevisionOrdinal(input.prior_continuation?.cursor) > 1;
   const start = hasDeliveryHistory
     ? 0
     : input.projection_scan_offset

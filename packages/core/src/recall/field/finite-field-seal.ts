@@ -247,10 +247,11 @@ function assertChannelRefinement(
     throw new Error("finite field refinement channel order changed");
   }
   if (previous.status !== "truncated") {
-    if (previous.channel_digest !== next.channel_digest) {
-      throw new Error("sealed finite field channel cannot change within one snapshot");
-    }
-    return;
+    if (previous.channel_digest === next.channel_digest) return;
+    const crossFormat =
+      previous.channel_digest.startsWith("sha256:") !== next.channel_digest.startsWith("sha256:");
+    if (crossFormat && sameVerifiedChannelContent(previous, next)) return;
+    throw new Error("sealed finite field channel cannot change within one snapshot");
   }
   if (next.status !== "truncated" && next.status !== "complete") {
     throw new Error("truncated finite field channel may only remain truncated or complete");
@@ -284,6 +285,33 @@ function assertChannelRefinement(
       throw new Error("finite field refinement must preserve the observation prefix");
     }
   }
+}
+
+function sameVerifiedChannelContent(
+  left: Readonly<RecallFiniteFieldChannelReceipt>,
+  right: Readonly<RecallFiniteFieldChannelReceipt>
+): boolean {
+  if (
+    left.channel_id !== right.channel_id ||
+    left.status !== right.status ||
+    left.depth !== right.depth ||
+    left.unseen_upper_bound !== right.unseen_upper_bound ||
+    left.observations.length !== right.observations.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < left.observations.length; i += 1) {
+    const lo = left.observations[i]!;
+    const ro = right.observations[i]!;
+    if (
+      lo.observation_id !== ro.observation_id ||
+      lo.candidate_key !== ro.candidate_key ||
+      lo.rank !== ro.rank
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function indexChannels(

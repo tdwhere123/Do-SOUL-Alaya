@@ -37,6 +37,7 @@ import {
   PROJECTION_CURSOR,
   continuationCursorInvalid,
   continuationPolicyMismatch,
+  cursorNextRevisionOrdinal,
   emittedRevisionsOf,
   identityDigest,
   missingEmittedIdentities,
@@ -565,7 +566,11 @@ function encodeAcceptingIndex(
   const committedProducts = mergeCommittedProductStates(priorProducts, members, updates, productUpdates);
   const priorAllocator = input.revision_allocator
     ?? (input.delivered_entry_revisions === undefined ? committedAllocatorOf(input.prior_continuation) : undefined)
-    ?? initialRevisionAllocatorState(emitted, priorProducts);
+    ?? initialRevisionAllocatorState(
+      emitted,
+      priorProducts,
+      cursorNextRevisionOrdinal(input.prior_continuation?.cursor)
+    );
   const allocated = allocateProductRevisions({
     prior_state: priorAllocator,
     members,
@@ -600,7 +605,7 @@ function encodeAcceptingIndex(
       ...(resourceOpen || retryableOmission ? { resource_work: "open" } : {}),
       delivered_entry_revisions: committedRevisions
     }, remaining, nextOffset, useEmittedSet ? [...members, ...updates] : entries, scanOffset,
-      committedRevisions, useEmittedSet),
+      committedRevisions, useEmittedSet, allocated.next_state.next_revision_ordinal),
     representation,
     page_purpose: pagePurposeFor({
       member_count: members.length,

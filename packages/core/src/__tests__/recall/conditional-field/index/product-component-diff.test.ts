@@ -430,6 +430,29 @@ describe("product component diffs", () => {
     const rAdd2 = committedRevisionsOf(readded)?.[idA];
     expect(revisionRatchetStep(rAdd2)).toBe(2);
     expect(rAdd2).not.toBe(rAdd1);
+
+    // Stateless JSON round-trip of empty retracted continuation preserves both rescan and r2 ratchet!
+    const statelessCont = JSON.parse(JSON.stringify(retracted.continuation!)) as NonNullable<typeof retracted.continuation>;
+    const statelessDefault = projectAcceptingIndex(inputOf({
+      snapshot: snapshotOf([a600]),
+      budget: budget({ page_budget: 2 }),
+      expires_at: EXPIRES_AT,
+      prior_continuation: statelessCont
+    }));
+    expect(statelessDefault.entries.map((e) => e.object_id)).toEqual(["a"]);
+    expect(revisionRatchetStep(committedRevisionsOf(statelessDefault)?.[idA])).toBe(2);
+    expect(committedRevisionsOf(statelessDefault)?.[idA]).not.toBe(rAdd1);
+
+    const statelessExplicitZero = projectAcceptingIndex(inputOf({
+      snapshot: snapshotOf([a600]),
+      budget: budget({ page_budget: 2 }),
+      expires_at: EXPIRES_AT,
+      prior_continuation: statelessCont,
+      projection_scan_offset: 0
+    }));
+    expect(statelessExplicitZero.entries.map((e) => e.object_id)).toEqual(["a"]);
+    expect(revisionRatchetStep(committedRevisionsOf(statelessExplicitZero)?.[idA])).toBe(2);
+    expect(committedRevisionsOf(statelessExplicitZero)?.[idA]).not.toBe(rAdd1);
   });
 
 });
