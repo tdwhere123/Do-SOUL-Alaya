@@ -59,7 +59,7 @@ type MentionTokenIndex = Readonly<{
 const EDGE_ORDINAL_BY_STORE = new WeakMap<MentionObservationStore, number>();
 const GROUNDING_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
-const POSSESSIVE_ANCHOR_RE = /(?<![\p{L}\p{N}])(\p{Lu}\p{L}{1,24}(?:-\p{Lu}\p{L}{1,24})?)(?:'s|’s)(?![\p{L}\p{N}])/gu;
+const POSSESSIVE_ANCHOR_RE = /(?<![\p{L}\p{N}])(\p{Lu}(?:['’]\p{Lu})?\p{L}{1,24}(?:-\p{Lu}\p{L}{1,24})?)(?:'s|’s)(?![\p{L}\p{N}])/gu;
 
 const GROUNDING_STOPWORDS = new Set([
   "a", "an", "the", "and", "or", "but", "at", "in", "on", "of", "for", "to", "from", "with", "by", "as",
@@ -293,7 +293,7 @@ function collectPossessiveAnchors(store: MentionObservationStore, componentIds: 
   for (const id of componentIds) {
     const { verbatim_text } = store.mentionsById.get(id)!;
     for (const match of verbatim_text.normalize("NFC").matchAll(POSSESSIVE_ANCHOR_RE)) {
-      const anchor = match[1]!.normalize("NFC").toLowerCase();
+      const anchor = match[1]!.normalize("NFC").replace(/’/gu, "'").toLowerCase();
       if (!GROUNDING_STOPWORDS.has(anchor) && !GROUNDING_TEMPORAL_LEXEMES.has(anchor)) anchors.add(anchor);
     }
   }
@@ -402,7 +402,7 @@ function collectComponentTokens(
 
 function tokenizeGroundingText(text: string): Set<string> {
   const tokens = new Set<string>();
-  for (const match of text.match(GROUNDING_TOKEN_RE) ?? []) {
+  for (const match of text.normalize("NFC").match(GROUNDING_TOKEN_RE) ?? []) {
     const normalized = normalizeGroundingToken(match);
     if (normalized !== null) tokens.add(normalized);
   }

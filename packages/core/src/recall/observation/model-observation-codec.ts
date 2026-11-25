@@ -111,16 +111,19 @@ const EXPLICIT_MDY_DATE_RE = /(?<![\d/-])(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3
 const CLOCK_TIME_RE =
   /\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*(?:am|pm|a\.m\.|p\.m\.))?(?![\p{L}\p{N}])|\b(?:1[0-2]|0?[1-9])\s*(?:am|pm|a\.m\.|p\.m\.|o'clock|o’clock)(?![\p{L}\p{N}])/iu;
 const SLASH_MD_DATE_RE = /(?<![\d/-])(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])(?![\d/-])/gu;
-const FRACTION_RIGHT_UNIT_RE = /^\s+(?:of|a|an|the|cup|cups|tsp|tbsp|oz|lb|lbs|gallon|gallons|liter|liters|mile|miles|inch|inches|guest|guests|person|people)\b/iu;
+const FRACTION_RIGHT_UNIT_RE = /^\s+(?:of|a|an|the|cup|cups|tsp|tbsp|oz|lb|lbs|gallon|gallons|liter|liters|mile|miles|inch|inches|guest|guests|person|people|rating|score|stars|points|split|scale|vision)\b/iu;
 const SMALL_FRACTION_RE = /^(?:1\/[234568]|2\/[35]|3\/[458])$/;
+const PROPER_FRACTION_OR_TEN_SCALE_RE = /^(?:[1-9]\/[2-9]|(?:[1-9]|10)\/10)$/;
 const DATE_LEFT_CUE_RE = /(?:\b(?:on|by|since|from|until|till|before|after|around)|[(,:\[])\s*$/iu;
-const UNAMBIGUOUS_TEMPORAL_LEXEME_RE = /\b(?:yesterday|today|tomorrow|tonight|currently|recently|lately|ago|earlier|later|seconds|secs|minute|minutes|mins|hour|hours|hr|hrs|day|days|daily|week|weeks|weekly|weekend|weekends|fortnight|month|months|monthly|quarter|quarters|season|seasons|year|years|annual|annually|decade|decades|morning|afternoon|evening|night|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|thu|thur|thurs|fri|january|february|march|april|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|spring|summer|autumn|fall|winter)\b/iu;
-const CAPITALIZED_TEMPORAL_LEXEME_RE = /\b(?:May|Sat|Sun|Wed)\b/u;
+const UNAMBIGUOUS_TEMPORAL_LEXEME_RE = /\b(?:yesterday|today|tomorrow|tonight|currently|recently|lately|ago|earlier|later|seconds|secs|minute|minutes|mins|hour|hours|hr|hrs|day|days|daily|week|weeks|weekly|weekend|weekends|fortnight|month|months|monthly|quarters|season|seasons|year|years|annual|annually|decade|decades|morning|afternoon|evening|night|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|thu|thur|thurs|fri|january|february|april|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|summer|autumn|winter)\b/iu;
+const CAPITALIZED_TEMPORAL_LEXEME_RE = /\b(?:May|Sat|Sun|Wed|March|Spring|Fall)\b/u;
 const CONTEXTUAL_MAY_RE = /\b(?:in|on|by|since|during|from|until|early|mid|late|of|last|next|this)\s+may\b|\bmay\s+(?:[12]?\d|3[01]|(?:19|20)\d{2})\b/iu;
+const CONTEXTUAL_SEASON_OR_MONTH_RE = /\b(?:in|on|by|since|during|from|until|early|mid|late|of|last|next|this|every|first|second|third|fourth|1st|2nd|3rd|4th)\s+(?:the\s+)?(?:march|spring|fall|quarter)\b|\bmarch\s+(?:[12]?\d|3[01]|(?:19|20)\d{2})(?:st|nd|rd|th)?\b|\b(?:spring|fall)\s+(?:of\s+)?(?:19|20)\d{2}\b/iu;
 const YEAR_OR_DECADE_RE = /(?:19|20)\d{2}s?/gu;
 const CONTIGUOUS_NUMERIC_RANGE_RE = /\d+s?(?:\s*[-–—~]\s*\d+s?)*/gu;
 const YEAR_PART_RE = /^(?:19|20)\d{2}s?$/;
 const YEAR_DISQUALIFYING_LEFT_RE = /(?:[$€£¥#]|\b(?:for|with|over|under|nearly|almost|room|apt|apartment|suite|unit|model|port|id|no|num|number)\s+(?:about\s+|around\s+|over\s+|under\s+)?)\s*$/iu;
+const YEAR_DISQUALIFYING_RIGHT_RE = /^\s*(?:%(?![\p{L}\p{N}])|(?:people|person|folk|staff|crew|crowd|children|men|women|fish|cattle|deer|sheep|head|pair|dozen|hundred|thousand|sqft|sq|ft|yd|mi|km|cm|mm|mg|kg|lb|oz|ml|gal|cal|kcal|kw|mw|hz|kb|mb|gb|tb|px|rpm|mph|kph|usd|eur|gbp|cad|aud|jpy|cny|percent)\b)/iu;
 const YEAR_QUALIFYING_LEFT_RE = /(?:\b(?:in|on|since|during|from|between|until|till|through|throughout|by|before|after|around|circa|of|early|mid|late|the)\s+(?:the\s+)?|\bmid-)$/iu;
 const YEAR_DELIMITED_LEFT_RE = /(?:^|[\n([{,;:])\s*$/u;
 const YEAR_DELIMITED_RIGHT_RE = /^\s*(?:$|[\n)\]},;:.])/u;
@@ -221,7 +224,8 @@ function hasLocallyValidTemporalEvidence(exposureBytes: Buffer, timeSpan: Issued
   if (
     EXPLICIT_ISO_DATE_RE.test(spanText) || EXPLICIT_MDY_DATE_RE.test(spanText) ||
     CLOCK_TIME_RE.test(spanText) || UNAMBIGUOUS_TEMPORAL_LEXEME_RE.test(spanText) ||
-    CAPITALIZED_TEMPORAL_LEXEME_RE.test(spanText) || CONTEXTUAL_MAY_RE.test(spanText)
+    CAPITALIZED_TEMPORAL_LEXEME_RE.test(spanText) || CONTEXTUAL_MAY_RE.test(spanText) ||
+    CONTEXTUAL_SEASON_OR_MONTH_RE.test(spanText)
   ) return true;
   const prefix = exposureBytes.subarray(0, timeSpan.rel_start).toString("utf8");
   const suffix = exposureBytes.subarray(timeSpan.rel_end).toString("utf8");
@@ -243,6 +247,12 @@ function hasLocallyValidTemporalEvidence(exposureBytes: Buffer, timeSpan: Issued
 function isValidSlashDateContext(leftContext: string, token: string, rightContext: string): boolean {
   if (FRACTION_RIGHT_UNIT_RE.test(rightContext)) return false;
   if (SMALL_FRACTION_RE.test(token) && !DATE_LEFT_CUE_RE.test(leftContext)) return false;
+  if (PROPER_FRACTION_OR_TEN_SCALE_RE.test(token)) {
+    const [numStr, denStr] = token.split("/");
+    if ((Number(denStr) === 10 || Number(numStr) < Number(denStr)) && leftContext.trim().length > 0 && !DATE_LEFT_CUE_RE.test(leftContext)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -262,7 +272,7 @@ function isValidYearInContext(fullText: string, absStart: number, absEnd: number
     }
     const leftContext = fullText.slice(0, rangeStart);
     const rightContext = fullText.slice(rangeEnd);
-    if (YEAR_DISQUALIFYING_LEFT_RE.test(leftContext)) return false;
+    if (YEAR_DISQUALIFYING_LEFT_RE.test(leftContext) || YEAR_DISQUALIFYING_RIGHT_RE.test(rightContext)) return false;
     const hasLeftCue = YEAR_QUALIFYING_LEFT_RE.test(leftContext);
     const isDelimited = YEAR_DELIMITED_LEFT_RE.test(leftContext) && YEAR_DELIMITED_RIGHT_RE.test(rightContext);
     if (!hasLeftCue && !isDelimited) return false;

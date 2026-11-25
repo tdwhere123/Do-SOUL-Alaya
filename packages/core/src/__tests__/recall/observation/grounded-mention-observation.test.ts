@@ -2460,6 +2460,18 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
       { kind: "equality", left_mention_id: "M1", right_mention_id: "M2", reason: "possessive_anchor_conflict" }
     ]);
 
+    const oconnorVsMike = runPair("O'Connor's backyard BBQ", "Mike's backyard BBQ");
+    expect(oconnorVsMike.admitted_equality_edges).toEqual([]);
+    expect(oconnorVsMike.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M1", right_mention_id: "M2", reason: "possessive_anchor_conflict" }
+    ]);
+
+    const nfdReneeVsMike = runPair("Rene\u0301e's backyard BBQ", "Mike's backyard BBQ");
+    expect(nfdReneeVsMike.admitted_equality_edges).toEqual([]);
+    expect(nfdReneeVsMike.rejected).toEqual([
+      { kind: "equality", left_mention_id: "M1", right_mention_id: "M2", reason: "possessive_anchor_conflict" }
+    ]);
+
     const reneeVsGeneric = runPair("Renée's backyard", "the backyard BBQ");
     expect(reneeVsGeneric.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M1", "M2"]]);
     expect(reneeVsGeneric.rejected).toEqual([]);
@@ -2508,13 +2520,26 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     checkTemporal("range-sub", "We had a BBQ for 1900-2000 guests", "1900-2000", "undated");
     checkTemporal("range-full", "We had a BBQ for 1900-2000 guests", "We had a BBQ for 1900-2000 guests", "undated");
     checkTemporal("count-2000", "We had a BBQ for 2000 guests", "2000", "undated");
+    checkTemporal("around-people", "We had a BBQ around 2000 people", "2000", "undated");
     checkTemporal("fraction", "We invited 1/2 of the guests to the BBQ", "1/2", "undated");
+    checkTemporal("rating-8-10", "We scored 8/10 at the BBQ", "8/10", "undated");
+    checkTemporal("rating-4-5", "We ate 4/5 at the BBQ", "4/5", "undated");
     checkTemporal("sat-verb", "We sat in the backyard for the BBQ", "We sat in the backyard for the BBQ", "undated");
+    checkTemporal("quarter-pie", "We ate a quarter of the pie at the BBQ", "We ate a quarter of the pie at the BBQ", "undated");
+    checkTemporal("fall-verb", "Don't fall near the BBQ", "Don't fall near the BBQ", "undated");
+    checkTemporal("march-verb", "We watched the band march at the BBQ", "We watched the band march at the BBQ", "undated");
+    checkTemporal("hot-spring", "We had a BBQ near a hot spring", "We had a BBQ near a hot spring", "undated");
 
     checkTemporal("in-2022", "We had a BBQ in 2022", "2022", "within_window");
     checkTemporal("from-range", "From 2021-2022, Mike hosted BBQs", "2021-2022", "within_window");
     checkTemporal("slash-date", "We had a BBQ on 5/21", "5/21", "within_window");
+    checkTemporal("standalone-slash", "5/21", "5/21", "within_window");
+    checkTemporal("on-half", "We had a BBQ on 1/2", "1/2", "within_window");
     checkTemporal("may-day", "We had a BBQ on May 21", "May 21", "within_window");
+    checkTemporal("last-fall", "We had a BBQ last fall", "last fall", "within_window");
+    checkTemporal("in-spring", "We had a BBQ in the spring", "in the spring", "within_window");
+    checkTemporal("march-15", "We had a BBQ on March 15", "March 15", "within_window");
+    checkTemporal("last-quarter", "We had a BBQ last quarter", "last quarter", "within_window");
     checkTemporal("clock-3pm", "We had a BBQ at 3pm", "3pm", "within_window");
     checkTemporal("yesterday", "We had a BBQ yesterday", "yesterday", "within_window");
   });
