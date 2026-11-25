@@ -66,7 +66,7 @@ const NON_PERSON_POSSESSIVE_HOSTS = new Set([
   "user", "assistant", "system", "people", "men", "women", "children", "world", "city", "town", "company", "team", "group", "family", "friend", "colleague", "neighbor",
   "today", "yesterday", "tomorrow", "tonight", "last", "next", "week", "weekend", "month", "year", "decade", "morning", "afternoon", "evening", "night",
   "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
-  "january", "february", "march", "july", "september", "october", "november", "december", "spring", "summer", "autumn", "fall", "winter"
+  "january", "february", "march", "july", "september", "october", "november", "december", "spring", "fall", "winter"
 ]);
 
 const GROUNDING_STOPWORDS = new Set([

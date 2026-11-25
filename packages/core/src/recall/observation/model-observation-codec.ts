@@ -106,34 +106,62 @@ export function admitModelMentionProposals(
 
 type ByteRange = Readonly<{ rel_start: number; rel_end: number }>;
 
-const EXPLICIT_ISO_DATE_RE = /(?<![\d/-])(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?![\d/-])/u;
-const EXPLICIT_MDY_DATE_RE = /(?<![\d/-])(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])\/(?:\d{2}|(?:19|20)\d{2})(?![\d/-])/u;
+const EXPLICIT_ISO_DATE_RE = /(?<![\d/-])(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?![\d/-])/dgu;
+const EXPLICIT_MDY_DATE_RE = /(?<![\d/-])(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])\/(?:\d{2}|(?:19|20)\d{2})(?![\d/-])/dgu;
 const CLOCK_TIME_RE =
-  /\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*(?:am|pm|a\.m\.|p\.m\.))?(?![\p{L}\p{N}])|\b(?:1[0-2]|0?[1-9])\s*(?:am|pm|a\.m\.|p\.m\.|o'clock|o’clock)(?![\p{L}\p{N}])/iu;
-const SLASH_MD_DATE_RE = /(?<![\d/-])(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])(?![\d/-])/gu;
-const FRACTION_RIGHT_UNIT_RE = /^\s+(?:of|a|an|the|cup|cups|tsp|tbsp|oz|lb|lbs|gallon|gallons|liter|liters|mile|miles|inch|inches|guest|guests|person|people|rating|score|stars|points|split|scale|vision)\b/iu;
-const NON_DATE_SLASH_LEFT_RE = /\b(?:score|rating|grade|ranked|rated|ratio|odds|split|scale|vote|voted|record|result|results|chance|gave\s+it|out\s+of)\s*:?\s*$/iu;
-const CALENDAR_SLASH_LEFT_RE = /\b(?:on|by|since|from|until|till|before|after|around|date|dated)\s*:?\s*$/iu;
-const UNAMBIGUOUS_TEMPORAL_LEXEME_RE = /\b(?:yesterday|today|tomorrow|tonight|currently|recently|lately|ago|earlier|later|seconds|secs|minute|minutes|mins|hour|hours|hr|hrs|day|days|daily|week|weeks|weekly|weekend|weekends|fortnight|month|months|monthly|quarters|season|seasons|year|years|annual|annually|decade|decades|morning|afternoon|evening|night|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|thu|thur|thurs|fri|january|february|april|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|summer|autumn|winter)\b/iu;
-const DATED_WEEKDAY_RE = /\b(Sat|Sun|Wed)\b\.?(?=(?:\s*,\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|[A-Z][a-z]+\s+\d{1,2}|\d{1,2}\/\d{1,2})|\s+(?:morning|afternoon|evening|night|\d{1,2}(?::\d{2}|\s*(?:am|pm))))\b)/dgu;
+  /(?<![\p{L}\p{M}\p{N}_])(?:(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*(?:am|pm|a\.m\.|p\.m\.))?|(?:1[0-2]|0?[1-9])\s*(?:am|pm|a\.m\.|p\.m\.|o'clock|o’clock))(?![\p{L}\p{M}\p{N}_])/dgiu;
+const WORD_START = String.raw`(?<![\p{L}\p{M}\p{N}_])`;
+const WORD_END = String.raw`(?![\p{L}\p{M}\p{N}_])`;
+const CALENDAR_WORD_END = String.raw`${WORD_END}(?!['’]\p{L})`;
+const DAY_OF_MONTH = String.raw`(?:0?[1-9]|[12]\d|3[01])`;
+const SLASH_MD_TOKEN = String.raw`(?:0?[1-9]|1[0-2])/${DAY_OF_MONTH}(?![\p{L}\p{M}\p{N}_/])`;
+const SLASH_MD_DATE_RE = new RegExp(String.raw`(?<!/)${WORD_START}${SLASH_MD_TOKEN}`, "gu");
+const FRACTION_RIGHT_UNIT_RE = /^\s+(?:of|cup|cups|tsp|tbsp|oz|lb|lbs|gallon|gallons|liter|liters|mile|miles|inch|inches|foot|feet|guest|guests|person|people|rating|score|stars|points|split|scale|vision|correct|right|wrong|questions|problems|games|matches|sets|rounds|votes|seats|(?:a|an)\s+(?:cup|tsp|tbsp|oz|lb|gallon|liter|mile|inch|foot|hour|minute|second))\b/iu;
+const NON_DATE_SLASH_LEFT_RE = /\b(?:score|scored|scoring|rating|rated|grade|graded|ranked|ratio|odds|split|scale|vote|voted|record|result|results|chance|gave(?:\s+it)?|got|earned|received|achieved|answered|solved|passed|missed|won|lost|went|hit|out\s+of)\s*:?\s*$/iu;
+const CALENDAR_SLASH_LEFT_RE = /\b(?:on|by|since|until|till|before|after|date|dated|(?:scheduled|planned|set)\s+for)\s*:?\s*$/iu;
+const FROM_SLASH_LEFT_RE = /\bfrom\s+$/iu;
+const SLASH_RANGE_RIGHT_RE = new RegExp(String.raw`^\s*(?:(?:to|through|until|till)\s+|[-–—]\s*)${SLASH_MD_TOKEN}`, "iu");
+const SLASH_DELIMITED_RIGHT_RE = /^\s*(?:$|[\n)\]},;:.—–-])/u;
+const UNAMBIGUOUS_TEMPORAL_LEXEME_RE = new RegExp(
+  `${WORD_START}(?:(?:yesterday|today|tomorrow|tonight|currently|recently|lately|ago|earlier|later|seconds|secs|minutes?|mins|hours?|hrs?|days?|daily|weeks?|weekly|weekends?|fortnight|months?|monthly|quarters|seasons?|years?|annual|annually|decades?|morning|afternoon|evening|night|noon|midnight)${WORD_END}|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|july|september|october|november|december|summer|autumn|winter)${CALENDAR_WORD_END})`,
+  "dgiu"
+);
+const CALENDAR_MODIFIER = String.raw`\b(?:in|on|by|since|during|from|until|till|through|throughout|before|after|around|early|mid|late|of|last|next|this|every)\s+`;
+const MONTH_WORD = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const MONTH_HEAD = `${WORD_START}(${MONTH_WORD})${CALENDAR_WORD_END}`;
+const MONTH_RANGE_SEPARATOR = String.raw`(?:\s*[-–—]\s*|\s+(?:to|through|until|till)\s+)`;
+const DATE_FIELD_SEPARATOR = String.raw`(?:\s*,\s*|\s+)`;
+const DATE_DAY_OR_YEAR = String.raw`(?:${DAY_OF_MONTH}(?:st|nd|rd|th)?|(?:19|20)\d{2})`;
+const TRAILING_DATE_NUMBER = String.raw`${DATE_FIELD_SEPARATOR}${DATE_DAY_OR_YEAR}${WORD_END}(?!/)`;
+const WEEKDAY_HEAD = `${WORD_START}(mon|tues?|wed|thu(?:rs?)?|fri|sat|sun)${CALENDAR_WORD_END}`;
+const DATED_WEEKDAY_RE = new RegExp(
+  String.raw`${WEEKDAY_HEAD}\.?(?=${TRAILING_DATE_NUMBER}|\s*,\s*${MONTH_WORD}${CALENDAR_WORD_END}` +
+    String.raw`|${DATE_FIELD_SEPARATOR}(?:${MONTH_WORD}${CALENDAR_WORD_END}${TRAILING_DATE_NUMBER}|${SLASH_MD_TOKEN}|(?:morning|afternoon|evening|night|\d{1,2}(?::\d{2}|\s*(?:am|pm)))${WORD_END}))`,
+  "dgiu"
+);
 const CONTEXTUAL_TEMPORAL_HEAD_RES = [
-  /\b(?:(?:in|on|by|since|during|from|until|till|through|before|after|around|early|mid|late|of|last|next|this|every)\s+|mid-|(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+(?:of\s+)?)(may|march)\b(?!['’]\p{L})/dgiu,
-  /\b(may|march)(?=\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\b|\s*,?\s*(?:19|20)\d{2}\b)\b/dgiu,
-  /\b(?:in|during|by|since|from|until|till|through|before|after|around|early|mid|late|of|last|next|this|every|first|second|third|fourth|1st|2nd|3rd|4th)\s+(?:the\s+)?(spring|fall|quarter)\b(?!['’]\p{L})/dgiu,
-  /\b(spring|fall)(?=\s+(?:of\s+)?(?:19|20)\d{2}\b)\b/dgiu,
-  /\bon\s+(sat|sun|wed)\b(?!['’]\p{L})/dgiu,
+  new RegExp(String.raw`(?<=${CALENDAR_MODIFIER}|\bmid-|${WORD_START}${DATE_DAY_OR_YEAR}${DATE_FIELD_SEPARATOR}(?:of\s+)?|${WORD_START}${MONTH_WORD}${CALENDAR_WORD_END}${MONTH_RANGE_SEPARATOR})${MONTH_HEAD}`, "dgiu"),
+  new RegExp(`${MONTH_HEAD}(?=${TRAILING_DATE_NUMBER}|${MONTH_RANGE_SEPARATOR}${MONTH_WORD}${CALENDAR_WORD_END})`, "dgiu"),
+  new RegExp(String.raw`(?<=(?:${CALENDAR_MODIFIER}|\b(?:first|second|third|fourth|1st|2nd|3rd|4th)\s+)(?:the\s+)?)${WORD_START}(spring|fall|quarter)${CALENDAR_WORD_END}`, "dgiu"),
+  new RegExp(String.raw`${WORD_START}(spring|fall)${CALENDAR_WORD_END}(?=\s+(?:of\s+)?(?:19|20)\d{2}${WORD_END})`, "dgiu"),
+  new RegExp(String.raw`(?<=${CALENDAR_MODIFIER})${WEEKDAY_HEAD}`, "dgiu"),
   DATED_WEEKDAY_RE
 ];
-const YEAR_OR_DECADE_RE = /(?:19|20)\d{2}s?/gu;
+const TEMPORAL_HEAD_RES = [
+  EXPLICIT_ISO_DATE_RE, EXPLICIT_MDY_DATE_RE, CLOCK_TIME_RE, UNAMBIGUOUS_TEMPORAL_LEXEME_RE, ...CONTEXTUAL_TEMPORAL_HEAD_RES
+];
+const YEAR_OR_DECADE_RE = /(?<![\d/])(?:19|20)\d{2}s?(?![\d/s])/gu;
 const CONTIGUOUS_NUMERIC_RANGE_RE = /\d+s?(?:\s*[-–—~]\s*\d+s?)*/gu;
 const YEAR_PART_RE = /^(?:19|20)\d{2}s?$/;
 const YEAR_DISQUALIFYING_LEFT_RE = /(?:[$€£¥#]\s*|\b(?:for|with|over|under|nearly|almost|approximately|approx\.?|roughly|than|room|apt|apartment|suite|unit|model|port|id|no|num|number|score|rating|count|total|capacity|price|cost|population)\s*:?\s*(?:about\s+|around\s+|over\s+|under\s+)?|\b(?:attended|visited|joined|watched|seen|viewed|eaten|hosted|followed|staffed|populated|increased|decreased|grew|rose|fell|dropped|missed|won|lost|beat|exceeded|multiplied|divided)\s+by\s*)$/iu;
 const YEAR_PARTITIVE_LEFT_RE = /\b(?:a|an|the|one|two|three|four|five|six|seven|eight|nine|ten|\d+|some|many|most|all|half|few|several|both|each|any|no)\s+(?:of\s+(?:(?:the|my|our|their|his|her)\s+)?)?$/iu;
 const YEAR_STRONG_LEFT_RE = /\b(?:in|since|during|throughout|from|between|until|till|through|before|after|circa|early|mid|late|by)\s+$|\bmid-$/iu;
 const YEAR_DECADE_LEFT_RE = /(?:\b(?:in|during|throughout|from|since|by|before|after|around|of)\s+the|(?:^|[\s(,;:])the)\s+$/iu;
-const YEAR_TEMPORAL_OF_LEFT_RE = /\b(?:start|beginning|middle|mid|end|turn|close|rest|(?:first|second)\s+half|q[1-4]|quarter|spring|summer|autumn|fall|winter|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+of\s+$/iu;
+const YEAR_TEMPORAL_OF_LEFT_RE = new RegExp(
+  String.raw`\b(?:start|beginning|middle|mid|end|turn|close|rest|(?:first|second)\s+half|q[1-4]|quarter|spring|summer|autumn|fall|winter|${MONTH_WORD})\s+of\s+$`, "iu"
+);
 const YEAR_APPROXIMATE_LEFT_RE = /\baround\s+$/iu;
-const YEAR_DELIMITED_LEFT_RE = /(?:^|[\n([{,;:])\s*$/u;
+const DATE_STAMP_LEFT_RE = /(?:^|[\n([{,;:])\s*$/u;
 const YEAR_DELIMITED_RIGHT_RE = /^\s*(?:$|[\n)\]},;:.])/u;
 const YEAR_MEASUREMENT_RIGHT_RE = /^\s*(?:%|(?:sqft|sq|ft|yd|mi|km|cm|mm|mg|kg|lb|oz|ml|gal|cal|kcal|kw|mw|hz|kb|mb|gb|tb|px|rpm|mph|kph|usd|eur|gbp|cad|aud|jpy|cny|percent|acres|dollars|calories|miles|tons|bytes|tokens)\b)/iu;
 const YEAR_DISQUALIFYING_RIGHT_RE = /^\s+(?:person|guest|crowd|head|pair|dozen|hundred|thousand)\b/iu;
@@ -144,6 +172,12 @@ function computeSentenceByteRanges(text: string): readonly ByteRange[] {
   const ranges: ByteRange[] = [];
   // Internal abbreviation periods must not split the context that disambiguates the date or count.
   const boundaryText = text.replaceAll(DATED_WEEKDAY_RE, (weekday) => weekday.replace(".", " "))
+    .replaceAll(CLOCK_TIME_RE, (clock, start: number) => {
+      const normalized = clock.replace(".", " ");
+      return clock.endsWith(".") && /^(?:\s*[,;)\]}]|\s+\p{Ll})/u.test(text.slice(start + clock.length))
+        ? normalized.replace(".", " ")
+        : normalized;
+    })
     .replace(/\bapprox\.(?=\s+(?:19|20)\d{2})/giu, "approx ");
   for (const match of boundaryText.matchAll(/[^.!?\n]+(?:[.!?]+|(?=$|\n))/gu)) {
     const rawStart = match.index ?? 0;
@@ -219,24 +253,21 @@ function isTimeSpanLocallyScoped(
 }
 
 function hasLocallyValidTemporalEvidence(exposureBytes: Buffer, scope: ByteRange, timeSpan: IssuedSpanEntry): boolean {
-  const spanText = timeSpan.text;
-  if (
-    EXPLICIT_ISO_DATE_RE.test(spanText) || EXPLICIT_MDY_DATE_RE.test(spanText) ||
-    CLOCK_TIME_RE.test(spanText) || UNAMBIGUOUS_TEMPORAL_LEXEME_RE.test(spanText)
-  ) return true;
   const scopeText = exposureBytes.subarray(scope.rel_start, scope.rel_end).toString("utf8");
   const spanStart = exposureBytes.subarray(scope.rel_start, timeSpan.rel_start).toString("utf8").length;
-  const spanEnd = spanStart + spanText.length;
-  for (const pattern of CONTEXTUAL_TEMPORAL_HEAD_RES) {
+  const spanEnd = spanStart + timeSpan.text.length;
+  const contains = (start: number, end: number) => start >= spanStart && end <= spanEnd;
+  // Context may sit outside the selected span. The complete head must sit inside it.
+  for (const pattern of TEMPORAL_HEAD_RES) {
     for (const match of scopeText.matchAll(pattern)) {
-      const [headStart, headEnd] = match.indices![1]!;
-      if (headStart < spanEnd && spanStart < headEnd) return true;
+      const [headStart, headEnd] = match.indices![1] ?? match.indices![0]!;
+      if (contains(headStart, headEnd)) return true;
     }
   }
   for (const match of scopeText.matchAll(SLASH_MD_DATE_RE)) {
     const start = match.index!;
     const end = start + match[0].length;
-    if (start >= spanStart && end <= spanEnd &&
+    if (contains(start, end) &&
       isValidSlashDateContext(scopeText.slice(0, start), match[0], scopeText.slice(end))) {
       return true;
     }
@@ -244,16 +275,18 @@ function hasLocallyValidTemporalEvidence(exposureBytes: Buffer, scope: ByteRange
   for (const match of scopeText.matchAll(YEAR_OR_DECADE_RE)) {
     const start = match.index!;
     const end = start + match[0].length;
-    if (start >= spanStart && end <= spanEnd && isValidYearInContext(scopeText, start, end)) return true;
+    if (contains(start, end) && isValidYearInContext(scopeText, start, end)) return true;
   }
   return false;
 }
 
 function isValidSlashDateContext(leftContext: string, token: string, rightContext: string): boolean {
   if (NON_DATE_SLASH_LEFT_RE.test(leftContext) || FRACTION_RIGHT_UNIT_RE.test(rightContext)) return false;
+  if (CALENDAR_SLASH_LEFT_RE.test(leftContext) ||
+    (FROM_SLASH_LEFT_RE.test(leftContext) && SLASH_RANGE_RIGHT_RE.test(rightContext))) return true;
+  if (!DATE_STAMP_LEFT_RE.test(leftContext) || !SLASH_DELIMITED_RIGHT_RE.test(rightContext)) return false;
   const [numerator, denominator] = token.split("/").map(Number);
-  const needsCalendarCue = denominator === 10 || (denominator! <= 12 && numerator! < denominator!);
-  return !needsCalendarCue || CALENDAR_SLASH_LEFT_RE.test(leftContext);
+  return numerator! > denominator! || (denominator! > 12 && denominator! % 5 !== 0);
 }
 
 function isValidYearInContext(scopeText: string, start: number, end: number): boolean {
@@ -281,12 +314,12 @@ function hasCalendarYearContext(leftContext: string, rightContext: string, isDec
     YEAR_MEASUREMENT_RIGHT_RE.test(rightContext) || YEAR_DISQUALIFYING_RIGHT_RE.test(rightContext)) return false;
   const hasStrongCue = YEAR_STRONG_LEFT_RE.test(leftContext);
   const isApproxLeft = YEAR_APPROXIMATE_LEFT_RE.test(leftContext);
-  const isDelimited = YEAR_DELIMITED_LEFT_RE.test(leftContext) && YEAR_DELIMITED_RIGHT_RE.test(rightContext);
+  const isDelimited = DATE_STAMP_LEFT_RE.test(leftContext) && YEAR_DELIMITED_RIGHT_RE.test(rightContext);
   if (!hasStrongCue && !isApproxLeft && !isDelimited &&
     !(isDecade && YEAR_DECADE_LEFT_RE.test(leftContext)) && !hasTemporalOfCue) return false;
 
   const countedPlural = YEAR_COUNTED_PLURAL_RIGHT_RE.exec(rightContext);
-  if (countedPlural === null || UNAMBIGUOUS_TEMPORAL_LEXEME_RE.test(countedPlural[1]!)) return true;
+  if (countedPlural === null || countedPlural[1]!.search(UNAMBIGUOUS_TEMPORAL_LEXEME_RE) >= 0) return true;
   // A strong year cue can lead into a plural subject when its predicate follows the subject.
   return hasStrongCue && YEAR_CLAUSE_PREDICATE_RE.test(rightContext.slice(countedPlural[0].length));
 }

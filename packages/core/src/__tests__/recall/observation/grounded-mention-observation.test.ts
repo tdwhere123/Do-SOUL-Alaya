@@ -2486,7 +2486,10 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     expect(reneeVsGeneric.admitted_equality_edges.map((e) => [e.left_mention_id, e.right_mention_id])).toEqual([["M1", "M2"]]);
     expect(reneeVsGeneric.rejected).toEqual([]);
 
-    for (const [left, right] of [["Will", "Mike"], ["May", "Sarah"], ["April", "Mike"], ["June", "Mike"], ["August", "Mike"]]) {
+    for (const [left, right] of [
+      ["Will", "Mike"], ["May", "Sarah"], ["April", "Mike"], ["June", "Mike"], ["August", "Mike"],
+      ["Summer", "Mike"], ["Autumn", "Mike"], ["Jan", "Mike"]
+    ]) {
       const result = runPair(`${left}'s backyard BBQ`, `${right}'s backyard BBQ`);
       expect(result.admitted_equality_edges).toEqual([]);
       expect(result.rejected).toEqual([
@@ -2564,6 +2567,26 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
   it.each([
     ["May I bring dessert to the BBQ?", "May", "undated"],
     ["I invited May to the BBQ", "May", "undated"],
+    ["I invited April to the BBQ", "April", "undated"],
+    ["I went to April's backyard BBQ", "April", "undated"],
+    ["We had a BBQ in June’s backyard", "June", "undated"],
+    ["I went to August's backyard BBQ", "August", "undated"],
+    ["I joined Summer's backyard BBQ", "Summer", "undated"],
+    ["I went to Autumn’s potluck", "Autumn", "undated"],
+    ["I went to Jan's backyard BBQ", "Jan", "undated"],
+    ["I invited Mon to the BBQ", "Mon", "undated"],
+    ["We grilled in April", "April", "within_window"],
+    ["We grilled in April", "in April", "within_window"],
+    ["April 21 brought a BBQ", "April 21", "within_window"],
+    ["We grilled 21st of June", "June", "within_window"],
+    ["August, 2023 brought a BBQ", "August", "within_window"],
+    ["We grilled Jan-Mar", "Jan", "within_window"],
+    ["We grilled April to June", "June", "within_window"],
+    ["We grilled Thu. morning", "Thu", "within_window"],
+    ["We wed May at the courthouse", "wed", "undated"],
+    ["We enjoyed yesterday's BBQ", "yesterday", "within_window"],
+    ["I enjoyed today's dinner", "today", "within_window"],
+    ["I enjoyed last week's party", "week", "within_window"],
     ["Sat on the patio", "Sat", "undated"],
     ["Sun was hot", "Sun", "undated"],
     ["Wed at the courthouse", "Wed", "undated"],
@@ -2573,6 +2596,12 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     ["Quarter the potatoes", "Quarter", "undated"],
     ["We held a BBQ in May’s backyard", "May", "undated"],
     ["We had a BBQ last fall", "fall", "within_window"],
+    ["We attended a birthday party", "day", "undated"],
+    ["We met on 2023-05-21", "2023-05-21", "within_window"],
+    ["We met on 05/21/2023", "05/21/2023", "within_window"],
+    ["We met at 13:45", "13:45", "within_window"],
+    ["We met at 3:45 p.m.", "3:45 p.m.", "within_window"],
+    ["We met at 3:45 p.m. for a BBQ", "3:45 p.m.", "within_window"],
     ["We had a BBQ in May", "May", "within_window"],
     ["We had a BBQ in May", "in May", "within_window"],
     ["Renée 🥧 had a BBQ May 21", "May", "within_window"],
@@ -2590,9 +2619,21 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     ["We scored (3/4)", "3/4", "undated"],
     ["The split was 10/10", "10/10", "undated"],
     ["We invited 8/11", "8/11", "undated"],
+    ["I scored 12/20 on the quiz", "12/20", "undated"],
+    ["We got 9/13 right", "9/13", "undated"],
+    ["Scored: 5/21", "5/21", "undated"],
+    ["We reported 5/21 customers", "5/21", "undated"],
+    ["We ate 1/2 a cup of beans", "1/2", "undated"],
+    ["(12/20)", "12/20", "undated"],
     ["Date: 8/10", "8/10", "within_window"],
     ["We had a BBQ on 5/21", "5/21", "within_window"],
+    ["We had a BBQ on 12/20", "12/20", "within_window"],
     ["We had a BBQ (5/21)", "5/21", "within_window"],
+    ["On 5/21 a pipe burst", "5/21", "within_window"],
+    ["On 5/21 the party started", "5/21", "within_window"],
+    ["5/21: BBQ", "5/21", "within_window"],
+    ["From 5/21 to 5/22 we grilled", "5/21", "within_window"],
+    ["From 5/21-5/22 we grilled", "5/21", "within_window"],
     ["By 2022 sales had doubled", "2022", "within_window"],
     ["In 2022 guests arrived", "2022", "within_window"],
     ["In 2022 retail sales had doubled", "2022", "within_window"],
@@ -2617,9 +2658,21 @@ describe("Grounded mention observation, guarded relation graph, gaps & Algorithm
     checkTemporal("full", text, text, expected);
   });
 
-  it("requires a contextual temporal head to overlap the selected span", () => {
+  it("requires the selected span to contain a complete temporal head", () => {
     checkTemporal("non-temporal-selection", "We had a BBQ last fall", "BBQ", "undated");
     checkTemporal("unmatched-homograph", "I invited May to a BBQ in May", "May", "undated");
+    checkTemporal("partial-season-start", "We had a BBQ last fall", "f", "undated");
+    checkTemporal("partial-season-end", "We had a BBQ last fall", "ll", "undated");
+    checkTemporal("partial-week", "We met on a weekend", "week", "undated");
+    checkTemporal("partial-iso-date", "We met on 2023-05-21", "2023-05-2", "undated");
+    checkTemporal("partial-iso-year", "We met in 2023/05/21", "2023", "undated");
+    checkTemporal("partial-mdy-date", "We met on 05/21/2023", "05/21/20", "undated");
+    checkTemporal("partial-clock", "We met at 13:45:30", "13:45", "undated");
+    checkTemporal("partial-dotted-clock", "We met at 3:45 p.m.", "3:45", "undated");
+    checkTemporal("partial-slash-date", "We met on 5/21", "5/2", "undated");
+    checkTemporal("partial-decade", "We met in the 1990s", "1990", "undated");
+    checkTemporal("partial-year-range", "From 2021-2022, we grilled", "021-202", "undated");
+    checkTemporal("complete-year-endpoint", "From 2021-2022, we grilled", "2021", "within_window");
   });
 
   it("requires a calendar cue for a standalone ambiguous slash token", () => {
