@@ -1,4 +1,4 @@
-import { canonicalJson, type QualificationResidual, type SemanticStatus, type TaskAnswerBounds, type TaskContract, type TaskObjective } from "@do-soul/alaya-protocol";
+import { canonicalJson, type QualificationResidual, type SemanticStatus, type TaskAnswerBounds, type TaskContract, type TaskEvidenceReduction, type TaskObjective } from "@do-soul/alaya-protocol";
 import type { ScopeValidation } from "./dred-evidence-revision.js";
 
 type WorldAnswerEvidence = Readonly<{ canonical_set: readonly string[] | null; latest_state: string | null }>;
@@ -11,6 +11,44 @@ export function hasInformativeTaskAnswerBound(objective: TaskObjective, status: 
   }
   return (objective.kind === "exact_count" || objective.kind === "enumerate") &&
     (bounds.min > 0 || bounds.max !== "unbounded");
+}
+
+export function syncScopeStatusAssumption(
+  assumptions: readonly string[],
+  scopeStatus: "open" | "exhausted_under_contract"
+): string[] {
+  const wanted = `scope_status:${scopeStatus}`;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let hasStatus = false;
+  for (const assumption of assumptions) {
+    const next = assumption.startsWith("scope_status:") ? wanted : assumption;
+    if (seen.has(next)) continue;
+    seen.add(next);
+    if (next === wanted) hasStatus = true;
+    out.push(next);
+  }
+  if (!hasStatus) out.unshift(wanted);
+  return out;
+}
+
+export function revokeCertifiedReduction(
+  reduction: TaskEvidenceReduction,
+  objective: TaskObjective,
+  invalidationAssumptions: readonly string[]
+): TaskEvidenceReduction {
+  const nextStatus = reduction.semantic_status === "certified_complete" ? "partial_with_bounds" : reduction.semantic_status;
+  const nextBounds = { min: reduction.task_answer_bounds.min, max: "unbounded" as const };
+  const synced = syncScopeStatusAssumption(reduction.certificate_assumptions, "open");
+  for (const assumption of invalidationAssumptions) if (!synced.includes(assumption)) synced.push(assumption);
+  return {
+    ...reduction,
+    semantic_status: nextStatus,
+    scope_status: "open",
+    task_answer_bounds: nextBounds,
+    has_informative_bound: hasInformativeTaskAnswerBound(objective, nextStatus, nextBounds),
+    certificate_assumptions: synced
+  };
 }
 
 export function resolveObjectiveAnswer(params: Readonly<{

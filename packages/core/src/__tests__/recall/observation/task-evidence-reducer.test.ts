@@ -2,7 +2,7 @@ import type { GuardConstraint, PremiseGuardExpr, ScopeCertificate, ScopeExtracti
 import { describe, expect, it } from "vitest";
 import {
   admitGroundedDifferenceEdge, admitGroundedEqualityEdge, admitGroundedObservation, computeExtractionCoverageDigest,
-  reduceTaskEvidence, requireHostSpan
+  computeInventoryManifestDigest, reduceTaskEvidence, requireHostSpan
 } from "../../../index.js";
 import {
   baseContract, bruteForceCountOracle, catalogWithSubs, makeClosedCert, makeExposure, mustAdmit, priorGuard
@@ -394,4 +394,29 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
     expect(countNoConflict.task_answer_bounds.singleton_answer).toBe(1);
   });
 
+  it("replaces exhausted scope_status assumptions when prior uniqueness opens the scope", () => {
+    const exp = makeExposure({ root_id: "r-pu", text: "cat UniqueA cat UniqueB" });
+    const cat = catalogWithSubs(exp, ["cat UniqueA", "cat UniqueB"]);
+    const oA = mustAdmit(cat, "ou1", "cat UniqueA"), oB = mustAdmit(cat, "ou2", "cat UniqueB");
+    const pin = { workspace_id: "ws-wp2", root_id: "r-pu", source_version: "v1", content_digest: "dig-r-pu-v1", byte_length: exp.end_byte };
+    const recTwo: ScopeExtractionReceipt = {
+      workspace_id: "ws-wp2", root_id: "r-pu", source_version: "v1", content_digest: "dig-r-pu-v1",
+      covered_intervals: [[0, exp.end_byte]], observation_ids: ["ou1", "ou2"]
+    };
+    const cert: ScopeCertificate = {
+      status: "exhausted_under_contract", domain_id: "dom-1", task_revision: "rev-1",
+      manifest_digest: computeInventoryManifestDigest([pin]), inventory_pins: [pin],
+      observed_coverage_digest: computeExtractionCoverageDigest([recTwo]), extraction_receipts: [recTwo],
+      closure_basis: "prior_uniqueness_invariant", prior_uniqueness_invariant: { basis_ref: "pu-1", task_revision: "rev-1" },
+      conditional_on_extraction: true
+    };
+    const diffAB = admitGroundedDifferenceEdge({
+      edge_id: "d-ab", left_observation_id: "ou1", right_observation_id: "ou2", epistemic_status: "structural_exact"
+    }, [oA, oB], [cat]);
+    const puExceeded = reduceTaskEvidence({ contract: baseContract(), observations: [oA, oB], difference_edges: [diffAB], scope_certificate: cert });
+    expect(puExceeded.scope_status).toBe("open");
+    expect(puExceeded.certificate_assumptions).toContain("scope_status:open");
+    expect(puExceeded.certificate_assumptions).toContain("scope_invalidated:prior_uniqueness_exceeded");
+    expect(puExceeded.certificate_assumptions).not.toContain("scope_status:exhausted_under_contract");
+  });
 });

@@ -491,9 +491,40 @@ describe("WP4a multimodal contracts, isomorphic simulation & safety verifier", (
       bundle: { bundle_id: "b-self-1x1", workspace_id: "ws-wp4", items: [item("root-a", { item_id: "c1", observation_ids: [], locator: { modality: "image_crop", x_start: 0, x_end: 1, y_start: 0, y_end: 1, image_width: 1, image_height: 1, resolution_scale_permille: 1000 } })] }
     });
     expect(self1x1.reduction.scope_status).toBe("open"); expect(self1x1.reduction.semantic_status).toBe("partial_with_bounds");
-    const vidExp: SourceExposureDescriptor = { ...expA, locator: { modality: "video_segment", start_frame: 0, end_frame: 5, total_frames: 5, clock_rate_hz: 30, reference_closure_frames: [0, 1, 2, 3, 4] } };
+    const fullVid = { modality: "video_segment" as const, start_frame: 0, end_frame: 5, total_frames: 5, clock_rate_hz: 30, reference_closure_frames: [0, 1, 2, 3, 4] };
+    const vidExp: SourceExposureDescriptor = { ...expA, locator: fullVid };
     expect(verifyMultimodalBundleSufficiency({ contract: singleRoot, observations: [o1], scope_certificate: makeClosedScope([vidExp], [o1]), exposures: [vidExp],
-      bundle: { bundle_id: "b-clock-exp", workspace_id: "ws-wp4", items: [item("root-a", { item_id: "v1", observation_ids: [o1.observation_id], delivered_decode_frames: [0, 1, 2, 3, 4], locator: { modality: "video_segment", start_frame: 0, end_frame: 5, total_frames: 5, clock_rate_hz: 24, reference_closure_frames: [0, 1, 2, 3, 4] } })] }
+      bundle: { bundle_id: "b-clock-exp", workspace_id: "ws-wp4", items: [item("root-a", { item_id: "v1", observation_ids: [o1.observation_id], delivered_decode_frames: [0, 1, 2, 3, 4], locator: { ...fullVid, clock_rate_hz: 24 } })] }
     }).invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
+    const kClock = verifyMultimodalBundleSufficiency({
+      ...base, contract: { ...g.contract, objective: { kind: "at_least_k", threshold_k: 1 } },
+      bundle: { bundle_id: "b-k-clock", workspace_id: "ws-wp4",
+        pinned_sources: [{ root_id: "root-a", source_version: "v1", content_digest: "dig-root-a", expected_clock_rate_hz: 30, expected_total_frames: 5 }, { root_id: "root-b", source_version: "v1", content_digest: "dig-root-b", expected_clock_rate_hz: 30, expected_total_frames: 5 }],
+        items: [
+          item("root-a", { item_id: "v1", observation_ids: ["obs-1", "obs-1b"], delivered_decode_frames: [0, 1, 2, 3, 4], locator: { ...fullVid, clock_rate_hz: 24 } }),
+          item("root-b", { item_id: "v2", observation_ids: ["obs-2", "obs-3"], delivered_decode_frames: [0, 1, 2, 3, 4], locator: fullVid })
+        ] }
+    });
+    expect(kClock.reduction).toMatchObject({ semantic_status: "partial_with_bounds", scope_status: "open", has_informative_bound: true, task_answer_bounds: { min: 2, max: "unbounded" } });
+    expect(kClock.reduction.task_answer_bounds.singleton_answer).toBeUndefined();
+    expect(kClock.reduction.certificate_assumptions).toContain("scope_status:open");
+    expect(kClock.invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
+    expect(verifyMultimodalBundleSufficiency({
+      contract: singleRoot, observations: [o1], scope_certificate: makeClosedScope([vidExp], [o1]), exposures: [vidExp],
+      bundle: { bundle_id: "b-vid-img", workspace_id: "ws-wp4", pinned_sources: [{ root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest, expected_image_width: 32, expected_image_height: 32 }], items: [] }
+    }).invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
+    const nulExp: SourceExposureDescriptor = { ...expA, root_id: "video", source_version: "a\u0000b", content_digest: "dig-n", locator: fullVid };
+    const nulPin = { workspace_id: nulExp.workspace_id, root_id: nulExp.root_id, source_version: nulExp.source_version, content_digest: nulExp.content_digest, byte_length: nulExp.end_byte };
+    const nulCol = verifyMultimodalBundleSufficiency({
+      contract: { ...g.contract, declared_scope: { domain_id: "dom-wp4", scope_kind: "frozen_authorized_subset", authorized_inventory_pins: [nulPin] } },
+      observations: [], scope_certificate: makeClosedScope([nulExp], []), exposures: [nulExp],
+      bundle: { bundle_id: "b-nul", workspace_id: "ws-wp4", items: [{ item_id: "v-col", root_id: "video\u0000a", source_version: "b", content_digest: "dig-n", projection_fidelity: "lossless_exact", observation_ids: [], delivered_decode_frames: [0, 1, 2, 3, 4], locator: fullVid }] }
+    });
+    expect(nulCol.invalidation_reasons).toContain("scope_invalidated:incomplete_multimodal_domain");
+    expect(nulCol.reduction.semantic_status).not.toBe("certified_complete");
+    expect(verifyMultimodalBundleSufficiency({
+      contract: singleRoot, observations: [], scope_certificate: makeClosedScope([expA], []), exposures: [expA],
+      bundle: { bundle_id: "b-pin-ver", workspace_id: "ws-wp4", pinned_sources: [{ root_id: expA.root_id, source_version: "v-other", content_digest: expA.content_digest }], items: [] }
+    }).invalidation_reasons).toContain("scope_invalidated:snapshot_pin_mismatch");
   });
 });

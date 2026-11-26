@@ -284,6 +284,8 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
         task_evidence: { ...task_evidence, guard_constraints: [...guard_constraints, undeliveredGuard] }
       });
       expect(revoked.certificate_assumptions).toContain("scope_invalidated:dropped_edge_or_guard");
+      expect(revoked.certificate_assumptions).toContain("scope_status:open");
+      expect(revoked.certificate_assumptions).not.toContain("scope_status:exhausted_under_contract");
       expect(revoked).toMatchObject({
         semantic_status: "partial_with_bounds", scope_status: "open", has_informative_bound: informative
       });

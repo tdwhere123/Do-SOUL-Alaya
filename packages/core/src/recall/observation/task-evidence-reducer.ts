@@ -18,7 +18,7 @@ import {
   inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals
 } from "./physical-interval-coverage.js";
-import { hasInformativeTaskAnswerBound, resolveObjectiveAnswer } from "./task-answer-resolution.js";
+import { hasInformativeTaskAnswerBound, resolveObjectiveAnswer, syncScopeStatusAssumption } from "./task-answer-resolution.js";
 import { findUnopenedMatchingDirectoryClues, type DirectoryClueEntry } from "./task-gap-operator.js";
 
 export type ReduceTaskEvidenceInput = Readonly<{
@@ -282,7 +282,9 @@ function assembleFinalReduction(
   const priorUnclosedWithoutInv = scope.is_prior_uniqueness && !scope.inventory_exhausted && !(minCount === 1 && maxCount === 1);
   const finalScopeStatus: "open" | "exhausted_under_contract" =
     priorExceeded || priorUnclosedWithoutInv || scope.scope_status === "open" ? "open" : "exhausted_under_contract";
-  const finalAssumptions = priorExceeded ? [...assumptions, "scope_invalidated:prior_uniqueness_exceeded"] : assumptions;
+  const finalAssumptions = syncScopeStatusAssumption(
+    priorExceeded ? [...assumptions, "scope_invalidated:prior_uniqueness_exceeded"] : assumptions, finalScopeStatus
+  );
   const answer = resolveObjectiveAnswer({
     contract, outcomes, minCount, maxCount, feasibleCounts, hasTentative, hasPendingReads, canCertifyGuardMode, scope, finalScopeStatus, residual
   });
