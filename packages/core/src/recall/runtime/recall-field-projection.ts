@@ -360,6 +360,9 @@ function commitInterruptedMembership(context: ProjectionContext,
     const committed = commitPreparedIndex({ prepared, index: paid.control, previews: new Map(),
       payload: candidate.payload, cost: context.cost });
     context.retain?.(committed.retained);
+    if (context.input.task_evidence?.mode === "select") {
+      recordIndexTaskSelection(committed.index, context.preparation_origin);
+    }
     return committed.index;
   }
   const control = projectMembershipCandidate({ ...context,
@@ -393,6 +396,9 @@ function commitInterruptedMembership(context: ProjectionContext,
     index: fitted.index, previews: fitted.previews, payload: control.payload, cost: context.cost });
   attachIndexSurfaces(committed.index, new Map(), {});
   context.retain?.(committed.retained);
+  if (context.input.task_evidence?.mode === "select") {
+    recordIndexTaskSelection(committed.index, context.preparation_origin);
+  }
   return committed.index;
 }
 
@@ -466,7 +472,7 @@ function prepareMembershipNavigation(context: ProjectionContext) {
       meter: navigationMeter,
       cost,
       requestDigest: context.requestDigest,
-      reserveWorkForFraming: framingReserve(targetSlots) + targetSlots * (2 + MEMORY_PAYLOAD_READ_RESERVE) + Math.min(snapshot.values.length, 8)
+      reserveWorkForFraming: framingReserve(targetSlots) + targetSlots * (2 + MEMORY_PAYLOAD_READ_RESERVE) + Math.min(snapshot.values.length, 8) + 16
     });
   } finally {
     payload.remainingMemoryBytes = navigationMeter.bytes;

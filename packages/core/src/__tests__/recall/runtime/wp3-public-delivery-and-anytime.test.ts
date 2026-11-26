@@ -255,19 +255,23 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
       coarse_filter: { ...policy.coarse_filter, deterministic_match: { ...policy.coarse_filter.deterministic_match, scope_filter: null } },
       fine_assessment: { ...policy.fine_assessment, budgets: { ...policy.fine_assessment.budgets, max_entries: 2, max_total_tokens: 2000 } }
     };
-    const res = await service.recall({
-      workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
-      policyOverride: tightPolicy, pageBudget: 2, result_kind_view: "source_only",
-      budget: { schema_version: 1, work_units: 220, memory_bytes: 500_000, finalization_reserve: 20, page_budget: 2, min_envelope: 5 },
-      task_evidence: { mode: "select", contract, observations: obs, difference_edges: diffs },
-      ...capableRecallConsumerDeclaration()
-    } as Parameters<RecallService["recall"]>[0]);
-    const receipt = TaskDeliveryReceiptSchema.parse(res.execution_receipt?.task_delivery_receipt);
-    expect(res.index.entries.length).toBeGreaterThan(0);
-    expect(receipt.within_wire_budget).toBe(true);
-    expect(receipt.resource_vector.work_units_spent).toBeGreaterThan(0);
-    expect(receipt.resource_vector.work_units_spent).toBeLessThanOrEqual(220);
-    expect(receipt.anytime_bounds).toBeDefined();
-    expect(receipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(receipt.anytime_bounds!.upper_bound_U);
+    const runTight = async (workUnits: number) => {
+      const res = await service.recall({
+        workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
+        policyOverride: tightPolicy, pageBudget: 2, result_kind_view: "source_only",
+        budget: { schema_version: 1, work_units: workUnits, memory_bytes: 500_000, finalization_reserve: 20, page_budget: 2, min_envelope: 5 },
+        task_evidence: { mode: "select", contract, observations: obs, difference_edges: diffs },
+        ...capableRecallConsumerDeclaration()
+      } as Parameters<RecallService["recall"]>[0]);
+      const receipt = TaskDeliveryReceiptSchema.parse(res.execution_receipt?.task_delivery_receipt);
+      expect(res.index.entries.length).toBeGreaterThan(0);
+      expect(receipt.within_wire_budget).toBe(true);
+      expect(receipt.resource_vector.work_units_spent).toBeGreaterThan(0);
+      expect(receipt.resource_vector.work_units_spent).toBeLessThanOrEqual(workUnits);
+      expect(receipt.anytime_bounds).toBeDefined();
+      expect(receipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(receipt.anytime_bounds!.upper_bound_U);
+    };
+    await runTight(220);
+    await runTight(250);
   });
 });
