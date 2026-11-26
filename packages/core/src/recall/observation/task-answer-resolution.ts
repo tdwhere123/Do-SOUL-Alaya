@@ -6,6 +6,9 @@ type WorldAnswerEvidence = Readonly<{ canonical_set: readonly string[] | null; l
 export function hasInformativeTaskAnswerBound(objective: TaskObjective, status: SemanticStatus, bounds: TaskAnswerBounds): boolean {
   if (status === "model_conflict") return false;
   if (status === "certified_complete" || bounds.singleton_answer !== undefined) return true;
+  if (objective.kind === "at_least_k") {
+    return bounds.min >= objective.threshold_k || (bounds.max !== "unbounded" && bounds.max < objective.threshold_k);
+  }
   return (objective.kind === "exact_count" || objective.kind === "enumerate") &&
     (bounds.min > 0 || bounds.max !== "unbounded");
 }

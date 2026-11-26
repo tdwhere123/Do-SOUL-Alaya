@@ -468,15 +468,14 @@ function applyPostDecodeRevocation(
   if (disclosureInvalid && !assumptions.includes("scope_invalidated:disclosure_decode_failed")) assumptions.push("scope_invalidated:disclosure_decode_failed");
   if (hasDroppedObs && !assumptions.includes("scope_invalidated:dropped_or_stale_observations")) assumptions.push("scope_invalidated:dropped_or_stale_observations");
   if (hasDroppedEdgeOrGuard && !assumptions.includes("scope_invalidated:dropped_edge_or_guard")) assumptions.push("scope_invalidated:dropped_edge_or_guard");
-  if (reduction.semantic_status !== "certified_complete") return { ...reduction, scope_status: "open", certificate_assumptions: assumptions };
-  const { singleton_answer: _singleton, ...restBounds } = reduction.task_answer_bounds;
-  const bounds = { ...restBounds, max: taskEvidence.contract.objective.kind === "at_least_k" ? restBounds.max : "unbounded" as const };
+  const nextStatus = reduction.semantic_status === "certified_complete" ? "partial_with_bounds" : reduction.semantic_status;
+  const nextBounds = { min: reduction.task_answer_bounds.min, max: "unbounded" as const };
   return {
     ...reduction,
-    semantic_status: "partial_with_bounds",
+    semantic_status: nextStatus,
     scope_status: "open",
-    task_answer_bounds: bounds,
-    has_informative_bound: hasInformativeTaskAnswerBound(taskEvidence.contract.objective, "partial_with_bounds", bounds),
+    task_answer_bounds: nextBounds,
+    has_informative_bound: hasInformativeTaskAnswerBound(taskEvidence.contract.objective, nextStatus, nextBounds),
     certificate_assumptions: assumptions
   };
 }
