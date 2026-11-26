@@ -197,7 +197,7 @@ function absorbLocator(d: RootDomain, loc: TypedEvidenceLocator | undefined, aut
 function buildRootDomains(input: VerifyMultimodalBundleInput, bundle: MultimodalEvidenceBundle): Map<string, RootDomain> {
   const domains = new Map<string, RootDomain>();
   const of = (k: string): RootDomain => { const d = domains.get(k) ?? {}; domains.set(k, d); return d; };
-  for (const exp of input.exposures ?? []) if (exp.locator !== undefined && exp.locator.modality !== "text_utf8_span") absorbLocator(of(rootPinKey(exp.workspace_id, exp.root_id, exp.source_version, exp.content_digest)), exp.locator, true);
+  for (const exp of input.exposures ?? []) if (exp.locator !== undefined) absorbLocator(of(rootPinKey(exp.workspace_id, exp.root_id, exp.source_version, exp.content_digest)), exp.locator, true);
   for (const p of bundle.pinned_sources ?? []) absorbPin(of(rootPinKey(p.workspace_id ?? bundle.workspace_id, p.root_id, p.source_version, p.content_digest)), p);
   for (const item of bundle.items) {
     const d = of(rootPinKey(item.workspace_id ?? bundle.workspace_id, item.root_id, item.source_version, item.content_digest));
