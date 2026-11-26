@@ -1,12 +1,14 @@
 import {
   canonicalJson,
-  type AdmittedMention,
+  type GroundedDifferenceEdge,
+  type GroundedEqualityEdge,
+  type GroundedObservation,
   type IssuedSpanEntry,
   type PhysicalByteInterval
 } from "@do-soul/alaya-protocol";
 
 type MergedByteRange = Readonly<{ start_byte: number; end_byte: number }>;
-type MergedVersionedIntervalMap = ReadonlyMap<string, readonly MergedByteRange[]>;
+export type MergedVersionedIntervalMap = ReadonlyMap<string, readonly MergedByteRange[]>;
 
 function versionedPhysicalKey(rootId: string, sourceVersion: string, contentDigest: string): string {
   return canonicalJson([rootId, sourceVersion, contentDigest]);
@@ -57,29 +59,36 @@ export function isSpanPhysicallyCovered(
   return ranges.some((range) => range.start_byte <= span.abs_start && span.abs_end <= range.end_byte);
 }
 
-/** Checks that every span required by a mention (mention, qualifiers, holder, time) is covered at its pinned version/digest. */
-export function isMentionPhysicallyCovered(
-  mention: AdmittedMention,
-  activeSpansById: ReadonlyMap<string, IssuedSpanEntry>,
+/** Checks that every span required by an observation (mention, supporting, time) is covered at its pinned version/digest. */
+export function isObservationPhysicallyCovered(
+  observation: GroundedObservation,
   mergedIntervals: MergedVersionedIntervalMap
 ): boolean {
   const matchesPinAndCovered = (span: IssuedSpanEntry): boolean =>
-    span.root_id === mention.root_id &&
-    span.source_version === mention.source_version &&
-    span.content_digest === mention.content_digest &&
+    span.root_id === observation.root_id &&
+    span.source_version === observation.source_version &&
+    span.content_digest === observation.content_digest &&
     isSpanPhysicallyCovered(span, mergedIntervals);
 
-  if (!matchesPinAndCovered(mention.mention_span)) return false;
-  for (const qSpan of mention.qualifier_spans) {
-    if (!matchesPinAndCovered(qSpan)) return false;
+  if (!matchesPinAndCovered(observation.mention_span)) return false;
+  for (const span of observation.supporting_spans) {
+    if (!matchesPinAndCovered(span)) return false;
   }
-  if (mention.holder_role.status === "attributed") {
-    const holderSpan = mention.holder_span ?? activeSpansById.get(mention.holder_role.holder_span_id);
-    if (holderSpan === undefined || !matchesPinAndCovered(holderSpan)) return false;
-  }
-  if (mention.temporal_qualification.status === "qualified") {
-    const timeSpan = mention.time_span ?? activeSpansById.get(mention.temporal_qualification.time_span_id);
-    if (timeSpan === undefined || !matchesPinAndCovered(timeSpan)) return false;
+  if (observation.temporal_reading.kind === "interval") {
+    if (!matchesPinAndCovered(observation.temporal_reading.time_span)) return false;
   }
   return true;
+}
+
+/** Checks that both endpoints of an E/Delta edge are visible and all its supporting spans are physically covered. */
+export function isEdgePhysicallyCovered(
+  edge: Pick<GroundedEqualityEdge | GroundedDifferenceEdge, "left_observation_id" | "right_observation_id" | "supporting_spans">,
+  visibleObservationIds: ReadonlySet<string>,
+  mergedIntervals?: MergedVersionedIntervalMap
+): boolean {
+  if (!visibleObservationIds.has(edge.left_observation_id) || !visibleObservationIds.has(edge.right_observation_id)) {
+    return false;
+  }
+  if (mergedIntervals === undefined) return true;
+  return edge.supporting_spans.every((span) => isSpanPhysicallyCovered(span, mergedIntervals));
 }

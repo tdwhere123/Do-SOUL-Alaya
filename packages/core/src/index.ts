@@ -259,49 +259,45 @@ export {
   type UtilizationBucketReport
 } from "./recall/recall-utilization-buckets.js";
 export {
-  admitGroundedMention,
+  admitGroundedObservation,
+  admitGroundedObservations,
   isBareCountNumeral,
   issueHostSpanCatalog,
   requireHostSpan,
+  verifyCatalogBoundToExposure,
+  type ObservationAdmissionOptions,
   type SpanCatalogOptions
 } from "./recall/observation/span-catalog.js";
 export {
-  addMentionDifferenceEdge,
-  addMentionEqualityEdge,
-  admitSourceExposureMentions,
-  createMentionObservationStore,
-  evaluateMentionRelationGraph,
-  replaceSourceExposure,
-  withdrawSourceExposure,
-  type MentionObservationStore,
-  type StoredMentionDifferenceEdge,
-  type StoredMentionEqualityEdge
-} from "./recall/observation/mention-relation-graph.js";
+  admitGroundedDifferenceEdge,
+  admitGroundedEqualityEdge,
+  replaceRootObservations,
+  retractRootObservations,
+  type GroundedDifferenceEdgeInput,
+  type GroundedEdgeInputBase,
+  type GroundedEqualityEdgeInput,
+  type ObservationEvidenceSet
+} from "./recall/observation/dred-evidence-revision.js";
 export {
-  admitModelMentionProposals,
-  formatSpanCatalogForModel,
-  type ModelMentionProposal
-} from "./recall/observation/model-observation-codec.js";
+  reduceTaskEvidence,
+  type ReduceTaskEvidenceInput
+} from "./recall/observation/task-evidence-reducer.js";
 export {
-  admitModelRelationProposals,
-  formatMentionsForRelationModel,
-  type ModelDifferenceEdgeProposal,
-  type ModelEqualityEdgeProposal,
-  type ModelRelationAdmissionResult,
-  type ModelRelationMentionView,
-  type ModelRelationProposals,
-  type ModelRelationRejection
-} from "./recall/observation/model-relation-admission.js";
-export {
-  assessTaskLocalGaps,
-  type DeriveTaskGapsInput,
+  advanceTaskObservationSession,
+  checkObservationReservation,
+  createTaskObservationSession,
+  planTaskObservations,
+  thresholdCountingStateCount,
   type DirectoryClueEntry,
-  type TaskGapAssessment,
+  type PlanTaskObservationsInput,
+  type TaskObservationPlan,
+  type TaskObservationSessionInput,
+  type TaskObservationSessionStep,
   type UnreadSpanHint
 } from "./recall/observation/task-gap-operator.js";
 export {
   computeVersionedIntervalUnionBytes,
   selectJointIntervalUnionPack,
-  type PackRelationContext,
+  type PackTaskContext,
   type SelectIntervalUnionPackInput
 } from "./recall/observation/interval-union-pack-selector.js";
