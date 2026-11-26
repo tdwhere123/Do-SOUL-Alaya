@@ -110,19 +110,35 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     projected = !preCancelled && ctx?.exposures !== undefined && ctx.exposures.length > 0
       ? projectPackCandidatesWithExposures(parsed, ctx, input.max_source_bytes, input.meter, input.cancelled)
       : undefined;
-    if (projected?.cancelled === true) wasCancelled = true;
-    else {
-      if (projected !== undefined && projected.aliasMap.size > 0 && ctx?.candidate_observation_ids !== undefined) {
-        const extended = new Map(ctx.candidate_observation_ids);
-        for (const [altId, origId] of projected.aliasMap) {
-          const mappedObs = ctx.candidate_observation_ids.get(origId);
-          if (mappedObs !== undefined) extended.set(altId, mappedObs);
-        }
-        evalCtx = { ...ctx, candidate_observation_ids: extended };
+    if (projected?.cancelled === true) { wasCancelled = true; projected = undefined; }
+    if (projected !== undefined && projected.aliasMap.size > 0 && ctx?.candidate_observation_ids !== undefined) {
+      const extended = new Map(ctx.candidate_observation_ids);
+      for (const [altId, origId] of projected.aliasMap) {
+        const mappedObs = ctx.candidate_observation_ids.get(origId);
+        if (mappedObs !== undefined) extended.set(altId, mappedObs);
       }
-      const candidates = projected?.candidates ?? parsed;
-      const byId = indexPackCandidates(candidates);
-      const incumbent = resolvePackIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes);
+      evalCtx = { ...ctx, candidate_observation_ids: extended };
+    }
+    const candidates = projected?.candidates ?? parsed;
+    const byId = indexPackCandidates(candidates);
+    const incumbent = resolvePackIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes, projected?.aliasMap);
+
+    input.meter.retain(candidates, "interval-union pack candidates");
+    input.meter.charge(1, 64, "interval-union pack admission");
+    if (evalCtx !== undefined) {
+      emptyScore = evaluatePack([], evalCtx, 0, input.meter);
+      if (emptyScore !== null) bestScore = emptyScore;
+    }
+    if (incumbent.length > 0) {
+      const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter });
+      if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective))) {
+        bestSelected = init.selected;
+        bestScore = init.score;
+      }
+      exhausted = init.exhausted;
+    }
+
+    if (!wasCancelled && !exhausted) {
       const potentialByCandidate = new Map<string, number>();
       for (const candidate of candidates) {
         potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, evalCtx));
@@ -139,21 +155,6 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
         maxSlots: input.max_slots, best: null, taskContext: evalCtx, potentialByCandidate
       });
       stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
-
-      input.meter.retain(candidates, "interval-union pack candidates");
-      input.meter.charge(1, 64, "interval-union pack admission");
-      if (evalCtx !== undefined) {
-        emptyScore = evaluatePack([], evalCtx, 0, input.meter);
-        if (emptyScore !== null) bestScore = emptyScore;
-      }
-      if (incumbent.length > 0) {
-        const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter });
-        if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective))) {
-          bestSelected = init.selected;
-          bestScore = init.score;
-        }
-        exhausted = init.exhausted;
-      }
 
       while (!wasCancelled && !exhausted && stack.length > 0) {
         if (input.cancelled?.() === true) { wasCancelled = true; break; }

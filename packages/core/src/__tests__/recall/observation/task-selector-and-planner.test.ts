@@ -734,11 +734,9 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(winPlan.gaps.some((g) => g.missing_distinction === "temporal_qualification")).toBe(true);
   });
 
-  it("scores unread_spans open_at and adjacent_turns by query IDF while skipping disqualified-only pins", () => {
+  it("scores unread_spans open_at/adjacent_turns by IDF, preserves single digits, and keeps Theorem 6(3) tier order", () => {
     const fillers = Array.from({ length: 5 }, (_, i) => makeExp(`r-uf-${i}`, `melanie daily note ${i}`, `del-uf-${i}`, `U${i}`));
-    const expMatch = makeExp("r-trunc-hit", "Our pets have cute names", "del-hit", "R01");
-    const expZero = makeExp("r-trunc-miss", "Weather forecast sunny skies", "del-miss", "R02");
-    const expAdj = makeExp("r-adj-hit", "Do your pets have names?", "del-adj", "R03");
+    const expMatch = makeExp("r-trunc-hit", "Our pets have cute names", "del-hit", "R01"), expZero = makeExp("r-trunc-miss", "Weather forecast sunny skies", "del-miss", "R02"), expAdj = makeExp("r-adj-hit", "Do your pets have names?", "del-adj", "R03");
     const dir = [{ label: "D-low", delivery_id: "del-dlow", line: "pets" }, { label: "D-mel", delivery_id: "del-dmel", line: "melanie talked about her weekend" }];
     const c1: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["pets", "names"] };
     const p1 = planTaskObservations({ contract: c1, reduction: reduceTaskEvidence({ contract: c1, observations: [] }), observations: [], exposures: [...fillers, expMatch, expZero], directory_entries: dir, unread_spans: [{ root_id: "r-trunc-hit", next_offset: expMatch.end_byte }, { root_id: "r-trunc-miss", next_offset: expZero.end_byte }] });
@@ -746,43 +744,50 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(p1.gaps[0]?.legal_action).toMatchObject({ kind: "open_at", root_id: "r-trunc-hit", byte_offset: expMatch.end_byte });
     const c2: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["melanie", "pets", "names"] };
     const p2 = planTaskObservations({ contract: c2, reduction: reduceTaskEvidence({ contract: c2, observations: [] }), observations: [], exposures: [...fillers, expAdj, expZero], directory_entries: [dir[1]!], unread_spans: [{ root_id: "r-adj-hit", next_offset: -1, has_next_turn: true }] });
-    expect(p2.gaps[0]?.legal_action).toMatchObject({ kind: "adjacent_turns", root_id: "r-adj-hit", adjacent_turns: 2 });
-    expect(p2.gaps[1]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "D-mel" });
+    expect(p2.gaps.slice(0, 2).map((g) => g.legal_action)).toMatchObject([{ kind: "adjacent_turns", root_id: "r-adj-hit", adjacent_turns: 2 }, { kind: "open_directory_entry", label: "D-mel" }]);
     const disqObs = admitObs(catWith(expAdj, ["pets"]), "obs-disq", "pets", "false");
-    const pDisq = planTaskObservations({ contract: c2, reduction: reduceTaskEvidence({ contract: c2, observations: [disqObs] }), observations: [disqObs], exposures: [...fillers, expAdj, expZero], unread_spans: [{ root_id: "r-adj-hit", next_offset: -1, has_next_turn: true }] });
-    expect(pDisq.gaps.some((g) => g.legal_action.kind === "adjacent_turns")).toBe(false);
+    expect(planTaskObservations({ contract: c2, reduction: reduceTaskEvidence({ contract: c2, observations: [disqObs] }), observations: [disqObs], exposures: [...fillers, expAdj, expZero], unread_spans: [{ root_id: "r-adj-hit", next_offset: -1, has_next_turn: true }] }).gaps.some((g) => g.legal_action.kind === "adjacent_turns")).toBe(false);
+
+    const numContract: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["caroline", "move", "from", "4", "years", "ago"] };
+    const numPlan = planTaskObservations({ contract: numContract, reduction: reduceTaskEvidence({ contract: numContract, observations: [] }), observations: [], exposures: [makeExp("r-num", "caroline daily note", "del-num", "R01")], directory_entries: [{ label: "D-move", delivery_id: "del-move", line: "quick move across town" }, { label: "D-4yr", delivery_id: "del-4yr", line: "4 years, since I moved from my home country" }] });
+    expect(numPlan.gaps[0]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "D-4yr" });
+    expect(numPlan.gaps[0]?.legal_action.kind === "open_directory_entry" ? numPlan.gaps[0].legal_action.matched_tokens : []).toContain("4");
+
+    const carFillers = Array.from({ length: 4 }, (_, i) => makeExp(`r-b-${i}`, `caroline chat ${i}`, `del-bf-${i}`, `B${i}`)), expCar = makeExp("r-car", "caroline mentioned something important", "del-car", "C0"), catCar = catWith(expCar, ["something important"]);
+    const carRes = admitGroundedObservation(catCar, { observation_id: "obs-car", task_revision: "rev-plan", root_id: expCar.root_id, source_version: expCar.source_version, content_digest: expCar.content_digest, mention_span_id: requireHostSpan(catCar, "something important").span_id, canonical_key: "caroline", compatibility_keys: ["home-country"], subject_match: "true", category_match: "unknown", realization_state: "realized_current", temporal_reading: { kind: "undated" } });
+    if (carRes.status !== "admitted") throw new Error(carRes.reason);
+    const carContract: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["caroline"] };
+    const carDir = [{ label: "D-car-1", delivery_id: "del-d1", line: "caroline hobby update" }, { label: "D-other-1", delivery_id: "del-d2", line: "unrelated weather note" }, { label: "D-other-2", delivery_id: "del-d3", line: "unrelated grocery list" }];
+    const carPlan = planTaskObservations({ contract: carContract, reduction: reduceTaskEvidence({ contract: carContract, observations: [carRes.observation], exposures: [...carFillers, expCar], directory_entries: carDir }), observations: [carRes.observation], exposures: [...carFillers, expCar], directory_entries: carDir });
+    expect(carPlan.gaps[0]?.legal_action).toMatchObject({ kind: "bridge_recall", bridge_tokens: expect.arrayContaining(["home", "country"]) });
+    if (carPlan.gaps[0]?.legal_action.kind === "bridge_recall") expect(carPlan.gaps[0].legal_action.bridge_tokens.slice(0, 2)).toEqual(["home", "country"]);
+    expect(carPlan.gaps[1]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "D-car-1" });
   });
 
-  it("preserves single-digit Unicode numerals in tokenizeNeutral so '4 years ago' outscores 'move'", () => {
-    const exp = makeExp("r-num", "caroline daily note", "del-num", "R01");
-    const contract: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["caroline", "move", "from", "4", "years", "ago"] };
-    const plan = planTaskObservations({
-      contract, reduction: reduceTaskEvidence({ contract, observations: [] }), observations: [], exposures: [exp],
-      directory_entries: [{ label: "D-move", delivery_id: "del-move", line: "quick move across town" }, { label: "D-4yr", delivery_id: "del-4yr", line: "4 years, since I moved from my home country" }]
-    });
-    expect(plan.gaps[0]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "D-4yr" });
-    expect(plan.gaps[0]?.legal_action.kind === "open_directory_entry" ? plan.gaps[0].legal_action.matched_tokens : []).toContain("4");
-  });
+  it("closes Sol High static soundness checks: disjoint interval clamping, aliasMap incumbent, mid-projection cancel incumbent, numeric compat_keys", () => {
+    const djExp = makeExp("r-dj", `aaaaaXbbbbb${".".repeat(20)}`, "del-dj", "DJ"), djCat = catWith(djExp, ["aaaaa", "bbbbb"]);
+    const djCand: PackCandidatePassage = { candidate_id: "DJ", root_id: djExp.root_id, source_version: djExp.source_version, content_digest: djExp.content_digest, label: "DJ", intervals: [{ workspace_id: djExp.workspace_id, root_id: djExp.root_id, source_version: djExp.source_version, content_digest: djExp.content_digest, start_byte: 0, end_byte: 5 }, { workspace_id: djExp.workspace_id, root_id: djExp.root_id, source_version: djExp.source_version, content_digest: djExp.content_digest, start_byte: 6, end_byte: 11 }], unlocked_component_ids: [], obligation_ids: [], access_position: 0 };
+    const djRes = selectJointIntervalUnionPack({ candidates: [djCand], max_slots: 1, max_source_bytes: 50, task_context: { contract: contractFor({ kind: "exact_count" }), observations: [admitObs(djCat, "dj1", "aaaaa"), admitObs(djCat, "dj2", "bbbbb")], exposures: [djExp], max_window_bytes: 11, max_windows_per_exposure: 1 }, meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 }) });
+    expect(djRes.projected_windows?.DJ?.text).not.toContain("X");
+    expect(djRes.projected_windows?.DJ?.fragments).toHaveLength(2);
 
-  it("orders Theorem 6(3) priority tiers so primary bridge_recall beats ubiquitous-only directory noise", () => {
-    const fillers = Array.from({ length: 4 }, (_, i) => makeExp(`r-b-${i}`, `caroline chat ${i}`, `del-bf-${i}`, `B${i}`));
-    const expCar = makeExp("r-car", "caroline mentioned something important", "del-car", "C0");
-    const catCar = catWith(expCar, ["something important"]);
-    const res = admitGroundedObservation(catCar, {
-      observation_id: "obs-car", task_revision: "rev-plan", root_id: expCar.root_id, source_version: expCar.source_version,
-      content_digest: expCar.content_digest, mention_span_id: requireHostSpan(catCar, "something important").span_id,
-      canonical_key: "caroline", compatibility_keys: ["home-country"], subject_match: "true", category_match: "unknown",
-      realization_state: "realized_current", temporal_reading: { kind: "undated" }
-    });
-    if (res.status !== "admitted") throw new Error(res.reason);
-    const contract: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["caroline"] };
-    const dir = [{ label: "D-car-1", delivery_id: "del-d1", line: "caroline hobby update" }, { label: "D-other-1", delivery_id: "del-d2", line: "unrelated weather note" }, { label: "D-other-2", delivery_id: "del-d3", line: "unrelated grocery list" }];
-    const plan = planTaskObservations({
-      contract, reduction: reduceTaskEvidence({ contract, observations: [res.observation], exposures: [...fillers, expCar], directory_entries: dir }),
-      observations: [res.observation], exposures: [...fillers, expCar], directory_entries: dir
-    });
-    expect(plan.gaps[0]?.legal_action.kind).toBe("bridge_recall");
-    if (plan.gaps[0]?.legal_action.kind === "bridge_recall") expect(plan.gaps[0].legal_action.bridge_tokens.slice(0, 2)).toEqual(["home", "country"]);
-    expect(plan.gaps[1]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "D-car-1" });
+    const alExp = makeExp("r-al", `dog alpha${".".repeat(40)}witness B!=C`, "del-al", "R01"), alCat = catWith(alExp, ["dog alpha", "witness B!=C"]);
+    const alObs1 = admitObs(alCat, "ao1", "dog alpha"), alObsB = admitObs(catWith(makeExp("r-alb", "dog b"), ["dog b"]), "aoB", "dog b"), alObsC = admitObs(catWith(makeExp("r-alc", "cat c"), ["cat c"]), "aoC", "cat c");
+    const alDiff = admitGroundedDifferenceEdge({ edge_id: "al-bc", left_observation_id: "aoB", right_observation_id: "aoC", supporting_spans: [requireHostSpan(alCat, "witness B!=C")], epistemic_status: "structural_exact" }, [alObsB, alObsC], [alCat]);
+    const alCand: PackCandidatePassage = { candidate_id: "R01", root_id: alExp.root_id, source_version: alExp.source_version, content_digest: alExp.content_digest, intervals: [{ workspace_id: alExp.workspace_id, root_id: alExp.root_id, source_version: alExp.source_version, content_digest: alExp.content_digest, start_byte: 0, end_byte: alExp.end_byte }], unlocked_component_ids: [], obligation_ids: [], access_position: 0 };
+    const colCand: PackCandidatePassage = { candidate_id: "R01__obs", root_id: "r-al-col", source_version: "v1", content_digest: "dig-col", intervals: [{ workspace_id: alExp.workspace_id, root_id: "r-al-col", source_version: "v1", content_digest: "dig-col", start_byte: 0, end_byte: 13 }], unlocked_component_ids: [], obligation_ids: [], access_position: 1 };
+    const alRes = selectJointIntervalUnionPack({ candidates: [alCand, colCand], max_slots: 1, max_source_bytes: 12, incumbent_candidate_ids: ["R01"], task_context: { contract: contractFor({ kind: "exact_count" }), observations: [alObs1, alObsB, alObsC], difference_edges: [alDiff], exposures: [alExp], max_window_bytes: 20, max_windows_per_exposure: 2 }, meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 }) });
+    expect(alRes.selected_candidate_ids).toEqual(["R01"]);
+    let cCalls = 0;
+    const cancRes = selectJointIntervalUnionPack({ candidates: [alCand], max_slots: 1, max_source_bytes: 100, incumbent_candidate_ids: ["R01"], task_context: { contract: contractFor({ kind: "exact_count" }), observations: [alObs1], exposures: [alExp], max_window_bytes: 20 }, meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 }), cancelled: () => { cCalls += 1; return cCalls >= 2; } });
+    expect(cancRes.anytime_bounds?.stop_reason).toBe("cancelled");
+    expect(cancRes.selected_candidate_ids).toEqual(["R01"]);
+
+    const famExp = makeExp("r-fam7", "family 7 undated"), clubExp = makeExp("r-club7", "club 7 on 2023-05-10"), clubCat = catWith(clubExp, ["club 7", "2023-05-10"]);
+    const famObs = admitObs(catWith(famExp, ["family 7"]), "fam7", "family 7", "true", ["7"]);
+    const clubRes = admitGroundedObservation(clubCat, { observation_id: "club7", task_revision: "rev-plan", root_id: clubExp.root_id, source_version: clubExp.source_version, content_digest: clubExp.content_digest, mention_span_id: requireHostSpan(clubCat, "club 7").span_id, canonical_key: "club 7", compatibility_keys: ["7"], subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "interval", start_iso: "2023-05-10T00:00:00Z", end_iso: "2023-05-10T23:59:59Z", time_span_id: requireHostSpan(clubCat, "2023-05-10").span_id } });
+    if (clubRes.status !== "admitted") throw new Error(clubRes.reason);
+    const wContract: TaskContract = { ...contractFor({ kind: "exact_count" }), temporal_requirement: { kind: "within_window", start_iso: "2023-05-01T00:00:00Z", end_iso: "2023-05-31T23:59:59Z", interpretation_clock: "2023-05-31T23:59:59Z" } };
+    expect(planTaskObservations({ contract: wContract, reduction: reduceTaskEvidence({ contract: wContract, observations: [famObs, clubRes.observation] }), observations: [famObs, clubRes.observation], exposures: [famExp, clubExp] }).gaps.some((g) => g.missing_distinction === "temporal_qualification")).toBe(true);
   });
 });

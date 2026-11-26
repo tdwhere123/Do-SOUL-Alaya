@@ -432,7 +432,8 @@ function hasDatedCounterpart(
   equalityEdges: readonly GroundedEqualityEdge[], stats: CorpusTokenStats, queryTokens: readonly string[], contract: TaskContract
 ): boolean {
   const compat = (o: GroundedObservation): string[] => o.compatibility_keys.flatMap((k) => [...tokenizeNeutral(k)])
-    .filter((t) => !queryTokens.some((qt) => tokensMorphologicallyClose(t, qt)) &&
+    .filter((t) => !/^\p{N}+$/u.test(t) && (t.length >= 2 || HAN_RE.test(t)) &&
+      !queryTokens.some((qt) => tokensMorphologicallyClose(t, qt)) &&
       (stats.n < 3 || (stats.df.get(t) ?? 0) * 2 < stats.n) && isDistinctiveInCorpus(t, stats));
   const obsCompat = new Set(compat(obs)), linked = new Set<string>();
   for (const edge of equalityEdges) {
