@@ -203,9 +203,10 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
   const settledSet = new Set(session.settled_action_keys);
   const stats = buildCorpusTokenStats(input.exposures, input.directory_entries ?? []);
   if (input.reduction.semantic_status !== "model_conflict" && input.reduction.semantic_status !== "certified_complete") {
-    const residual = collectResidualObservationGaps(input, stats);
+    const queryTokens = [...new Set((contract.query_tokens ?? []).flatMap((t) => tokenizeNeutral(t)))];
+    const residual = collectResidualObservationGaps(input, stats, queryTokens);
     const route: RouteCtx = {
-      queryTokens: [...new Set((contract.query_tokens ?? []).flatMap((t) => tokenizeNeutral(t)))],
+      queryTokens,
       unreadByRoot: groupBy(input.unread_spans ?? [], (u) => u.root_id),
       exposuresByPin: groupBy(input.exposures, (e) => canonicalJson([e.workspace_id, e.root_id, e.source_version, e.content_digest])),
       exposedSlots: buildExposedSlotKeySet(input.exposures),
@@ -235,7 +236,9 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
   };
 }
 
-function collectResidualObservationGaps(input: PlanTaskObservationsInput, stats: CorpusTokenStats): Readonly<{ primary: ResidualItem[]; secondary: ResidualItem[] }> {
+function collectResidualObservationGaps(
+  input: PlanTaskObservationsInput, stats: CorpusTokenStats, queryTokens: readonly string[]
+): Readonly<{ primary: ResidualItem[]; secondary: ResidualItem[] }> {
   const obsById = new Map(input.observations.map((o) => [o.observation_id, o]));
   const items: ResidualItem[] = [];
   const seen = new Set<string>();
@@ -250,7 +253,7 @@ function collectResidualObservationGaps(input: PlanTaskObservationsInput, stats:
   const equalityEdges = input.equality_edges ?? [];
   res.ambiguous_or_undated_temporal_ids.forEach((id) => {
     const obs = obsById.get(id);
-    if (obs !== undefined && hasDatedCounterpart(obs, input.observations, equalityEdges, stats)) return;
+    if (obs !== undefined && hasDatedCounterpart(obs, input.observations, equalityEdges, stats, queryTokens)) return;
     pushItem(id, [id], "temporal_qualification", ["within_window", "outside_window"]);
   });
   res.unknown_subject_ids.forEach((id) => pushItem(id, [id], "holder_attribution", ["attributed_match", "non_matching_holder"]));
@@ -422,11 +425,11 @@ function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string
 
 function hasDatedCounterpart(
   obs: GroundedObservation, observations: readonly GroundedObservation[],
-  equalityEdges: readonly GroundedEqualityEdge[], stats: CorpusTokenStats
+  equalityEdges: readonly GroundedEqualityEdge[], stats: CorpusTokenStats, queryTokens: readonly string[]
 ): boolean {
   const distinctive = (o: GroundedObservation): string[] =>
     [...(o.canonical_key === undefined ? [] : tokenizeNeutral(o.canonical_key)), ...o.compatibility_keys.flatMap((k) => [...tokenizeNeutral(k)])]
-      .filter((t) => isDistinctiveInCorpus(t, stats));
+      .filter((t) => isDistinctiveInCorpus(t, stats) && !queryTokens.some((qt) => tokensMorphologicallyClose(t, qt)));
   const obsKeys = new Set(distinctive(obs)), linked = new Set<string>();
   for (const edge of equalityEdges) {
     if (edge.left_observation_id === obs.observation_id) linked.add(edge.right_observation_id);
@@ -434,7 +437,11 @@ function hasDatedCounterpart(
   }
   return observations.some((other) => other.observation_id !== obs.observation_id && other.temporal_reading.kind === "interval" &&
     other.subject_match !== "false" && other.category_match !== "false" &&
-    (linked.has(other.observation_id) || distinctive(other).some((t) => obsKeys.has(t))));
+    (linked.has(other.observation_id) || (
+      (other.workspace_id !== obs.workspace_id || other.root_id !== obs.root_id ||
+        other.source_version !== obs.source_version || other.content_digest !== obs.content_digest ||
+        Math.max(obs.mention_span.rel_start, other.mention_span.rel_start) < Math.min(obs.mention_span.rel_end, other.mention_span.rel_end)) &&
+      distinctive(other).some((t) => obsKeys.has(t)))));
 }
 
 function extractObservationAnchorTokens(
