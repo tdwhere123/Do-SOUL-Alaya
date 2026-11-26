@@ -278,6 +278,7 @@ export function isDominatedByBucket(
   taskContext: PackTaskContext | undefined,
   hasCustomFitPack: boolean
 ): boolean {
+  if (hasCustomFitPack) return false;
   for (const prev of bucket) {
     const a1 = prev.score;
     const a2 = candScore;
@@ -286,8 +287,6 @@ export function isDominatedByBucket(
     if (a1.covered_obligations.length < a2.covered_obligations.length) continue;
     const obSet = new Set(a1.covered_obligations);
     if (!a2.covered_obligations.every((ob) => obSet.has(ob))) continue;
-    if (hasCustomFitPack && (a1.framing_bytes > a2.framing_bytes || a1.interval_union_bytes > a2.interval_union_bytes ||
-      a1.root_footprint_bytes > a2.root_footprint_bytes)) continue;
 
     if (taskContext === undefined) {
       if (a1.unlocked_component_count < a2.unlocked_component_count) continue;

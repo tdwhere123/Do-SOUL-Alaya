@@ -163,4 +163,38 @@ describe("WP3 Dominance Signature & Subtree Cost Bound Soundness", () => {
     expect(res.selected_candidate_ids).toEqual(["C-ov"]);
     expect(res.total_interval_union_bytes).toBe(15);
   });
+
+  it("disables shared-source dominance pruning under custom fit_pack so B+C is not pruned when A+C is rejected", () => {
+    const candidates: PackCandidatePassage[] = [
+      {
+        candidate_id: "A", root_id: "r-a", source_version: "v1", content_digest: "dig-a",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-a", source_version: "v1", content_digest: "dig-a", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-1"], obligation_ids: [], access_position: 0
+      },
+      {
+        candidate_id: "B", root_id: "r-b", source_version: "v1", content_digest: "dig-b",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-b", source_version: "v1", content_digest: "dig-b", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-1"], obligation_ids: [], access_position: 1
+      },
+      {
+        candidate_id: "C", root_id: "r-c", source_version: "v1", content_digest: "dig-c",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-c", source_version: "v1", content_digest: "dig-c", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-2"], obligation_ids: [], access_position: 2
+      }
+    ];
+    const res = selectJointIntervalUnionPack({
+      candidates,
+      max_slots: 2,
+      max_source_bytes: 100,
+      fit_pack: (selected) => !(selected.some((c) => c.candidate_id === "A") && selected.some((c) => c.candidate_id === "C")),
+      meter: meter()
+    });
+    expect([...res.selected_candidate_ids].sort()).toEqual(["B", "C"]);
+    expect(res.anytime_bounds).toMatchObject({
+      lower_bound_L: 2,
+      upper_bound_U: 2,
+      stop_reason: "optimal_exhausted",
+      encoder_fit_verified: true
+    });
+  });
 });

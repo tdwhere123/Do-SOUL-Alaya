@@ -3,6 +3,8 @@ import {
   TaskDeliveryReceiptSchema,
   canonicalJson,
   decodePageSourceDisclosure,
+  indexEntryCacheKey,
+  projectPassageRecallResponse,
   type DeliveryResourceVector,
   type DeliveryStageTimingsMs,
   type GroundedDifferenceEdge,
@@ -12,6 +14,7 @@ import {
   type IssuedSpanEntry,
   type PackAnytimeBounds,
   type PhysicalByteInterval,
+  type ProjectPassageRecallOptions,
   type RecallTaskEvidenceContext,
   type SoulMemorySearchResponseWire,
   type SoulRecallPassageResponse,
@@ -33,6 +36,7 @@ import {
 export type VerifyDecodedDeliveryEvidenceInput = Readonly<{
   wire: SoulMemorySearchResponseWire | SoulRecallPassageResponse;
   companion_wire?: SoulMemorySearchResponseWire;
+  companion_projection_options?: ProjectPassageRecallOptions;
   workspace_id: string;
   request_digest: string;
   snapshot_id: string;
@@ -75,7 +79,7 @@ type ExtractedWireDelivery = Readonly<{
 export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEvidenceInput): TaskDeliveryReceipt {
   const startedAt = performance.now();
   const extracted = isPassageWire(input.wire)
-    ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id)
+    ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, input.companion_projection_options)
     : extractOrdinaryWire(input.wire, input.workspace_id);
 
   const byPin = indexFragmentsByPin(extracted.fragments, input.workspace_id);
@@ -271,37 +275,34 @@ function extractOrdinaryWire(wire: SoulMemorySearchResponseWire, workspaceId: st
 function verifyCompanionWireForPassage(
   passage: SoulRecallPassageResponse,
   companionWire: SoulMemorySearchResponseWire,
-  workspaceId: string
+  workspaceId: string,
+  companionProjectionOptions?: ProjectPassageRecallOptions
 ): Readonly<{ ok: boolean; withinBudget: boolean; companion: ExtractedWireDelivery }> {
   const companion = extractOrdinaryWire(companionWire, workspaceId);
   if (companionWire.delivery_id !== passage.delivery_id || companion.disclosure_invalid ||
     companionWire.results.length !== passage.items.length) {
     return { ok: false, withinBudget: false, companion };
   }
-  const compByPin = indexFragmentsByPin(companion.fragments, workspaceId);
-  for (let i = 0; i < passage.items.length; i += 1) {
-    const item = passage.items[i]!;
-    if (item.kind !== "source_passage") continue;
-    const rankIdx = (item.rank ?? i + 1) - 1;
-    const compRow = companionWire.results[rankIdx];
-    if (compRow === undefined || compRow.target.kind !== "source_evidence") {
+  if (companionProjectionOptions?.enrichmentByEntryKey !== undefined) {
+    const validEntryKeys = new Set((companionWire.index?.entries ?? []).map((entry) => indexEntryCacheKey(entry)));
+    for (const [entryKey, enrichment] of Object.entries(companionProjectionOptions.enrichmentByEntryKey)) {
+      const extras = enrichment.extra_fragments;
+      if (extras === undefined || extras.length === 0) continue;
+      if (!validEntryKeys.has(entryKey)) return { ok: false, withinBudget: false, companion };
+      for (const ef of extras) {
+        if (ef.end_byte <= ef.start_byte || Buffer.byteLength(ef.text, "utf8") !== ef.end_byte - ef.start_byte) {
+          return { ok: false, withinBudget: false, companion };
+        }
+      }
+    }
+  }
+  try {
+    const expectedPassage = projectPassageRecallResponse(companionWire, companionProjectionOptions);
+    if (canonicalJson(expectedPassage) !== canonicalJson(passage)) {
       return { ok: false, withinBudget: false, companion };
     }
-    if (item.source_target !== undefined && (item.source_target.root_id !== compRow.target.root_id ||
-      item.source_target.source_version !== compRow.target.source_version ||
-      item.source_target.content_digest !== compRow.target.content_digest)) {
-      return { ok: false, withinBudget: false, companion };
-    }
-    if (!item.payload_available) continue;
-    for (const frag of item.fragments) {
-      const spanCheck: IssuedSpanEntry = {
-        span_id: "comp", workspace_id: compRow.target.workspace_id, root_id: compRow.target.root_id,
-        source_version: compRow.target.source_version, content_digest: compRow.target.content_digest,
-        rel_start: 0, rel_end: frag.end_byte - frag.start_byte,
-        abs_start: frag.start_byte, abs_end: frag.end_byte, kind: "exposure", text: frag.text
-      };
-      if (!spanMatchesDeliveredBytes(spanCheck, compByPin, workspaceId)) return { ok: false, withinBudget: false, companion };
-    }
+  } catch {
+    return { ok: false, withinBudget: false, companion };
   }
   return { ok: true, withinBudget: companion.within_budget_rows, companion };
 }
@@ -309,13 +310,16 @@ function verifyCompanionWireForPassage(
 function extractPassageWire(
   passage: SoulRecallPassageResponse,
   companionWire: SoulMemorySearchResponseWire | undefined,
-  workspaceId: string
+  workspaceId: string,
+  companionProjectionOptions?: ProjectPassageRecallOptions
 ): ExtractedWireDelivery {
   const directoryEntries: DirectoryClueEntry[] = (passage.directory ?? []).map((dir) => ({
     label: dir.label, line: dir.line, delivery_id: passage.delivery_id, workspace_id: workspaceId,
     ...(dir.attribution?.opening_quote === undefined ? {} : { opening_quote: dir.attribution.opening_quote })
   }));
-  const compCheck = companionWire === undefined ? undefined : verifyCompanionWireForPassage(passage, companionWire, workspaceId);
+  const compCheck = companionWire === undefined
+    ? undefined
+    : verifyCompanionWireForPassage(passage, companionWire, workspaceId, companionProjectionOptions);
   if (compCheck !== undefined && !compCheck.ok) {
     return {
       encoder_id: "passage_v1", delivery_id: passage.delivery_id, delivered_slot_count: passage.items.length,

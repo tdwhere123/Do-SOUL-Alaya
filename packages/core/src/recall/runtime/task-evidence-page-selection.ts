@@ -17,6 +17,7 @@ import {
   type PackAnytimeBounds,
   type PackCandidatePassage,
   type PhysicalByteInterval,
+  type ProjectPassageRecallOptions,
   type QueryInterpretation,
   type RecallMemberIndexLine,
   type RecallTaskEvidenceContext,
@@ -32,6 +33,7 @@ import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
 import { preparedDeliveryId } from "./index-continuation.js";
 import { sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
+import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
 import { deliveryBudgetOf } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
@@ -170,9 +172,9 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     const infoById = new Map(infos.map((i) => [i.candidate.candidate_id, i]));
     const budget = deliveryBudgetOf(input);
     const maxSlots = Math.max(1, input.budget.page_budget);
-    const fitPack = (selected: readonly PackCandidatePassage[]): boolean =>
-      checkRealEncoderFit(selected, infoById, input, interpretation, budget, params.requestDigest, allValues.length);
-    const incumbentIds = buildValidIncumbentIds(infos, maxSlots, budget.max_total_tokens, fitPack);
+    const fitPack = (selected: readonly PackCandidatePassage[], packMeter: SourceSemanticResourceLedger): boolean =>
+      checkRealEncoderFit(selected, infoById, input, interpretation, budget, params.requestDigest, allValues.length, packMeter);
+    const incumbentIds = buildValidIncumbentIds(infos, maxSlots, budget.max_total_tokens, fitPack, childMeter);
     const selection = selectJointIntervalUnionPack({
       candidates: infos.map((i) => i.candidate),
       max_slots: maxSlots,
@@ -248,12 +250,13 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
     active_constraints_completeness: governance?.completeness ?? input.governance?.completeness ?? "incomplete",
     degradation_reason: null, ...(memberIndex === undefined || memberIndex.length === 0 ? {} : { member_index: memberIndex })
   });
+  const projectionOpts: ProjectPassageRecallOptions = {
+    ...(params.continuityByLabel === undefined ? {} : { continuityByLabel: params.continuityByLabel }),
+    ...(params.directoryAttributionByLabel === undefined ? {} : { directoryAttributionByLabel: params.directoryAttributionByLabel }),
+    ...(params.passageEnrichment === undefined ? {} : { enrichmentByEntryKey: params.passageEnrichment })
+  };
   const passage = input.response_view === "passage"
-    ? projectPassageRecallResponse(wire, {
-        ...(params.continuityByLabel === undefined ? {} : { continuityByLabel: params.continuityByLabel }),
-        ...(params.directoryAttributionByLabel === undefined ? {} : { directoryAttributionByLabel: params.directoryAttributionByLabel }),
-        ...(params.passageEnrichment === undefined ? {} : { enrichmentByEntryKey: params.passageEnrichment })
-      })
+    ? projectPassageRecallResponse(wire, projectionOpts)
     : undefined;
   const encodeMs = Math.max(0, performance.now() - encodeStartedAt) + (actual?.phases.payload.inclusive_ms ?? 0);
   const sel = SELECTION_BY_INDEX.get(params.selectionIndex ?? index) ?? (params.priorReceipt === undefined ? undefined : {
@@ -268,7 +271,8 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   const fallbackPhaseWork = actual === undefined ? 0 : Object.values(actual.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
   const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
   return verifyDecodedDeliveryEvidence({
-    wire: passage ?? wire, ...(passage === undefined ? {} : { companion_wire: wire }),
+    wire: passage ?? wire,
+    ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
     workspace_id: input.workspace_id, request_digest: params.requestDigest, snapshot_id: index.snapshot_id,
     program_kind: params.programKind, selector_mode: input.task_evidence.mode,
     ...(sel?.anytime_bounds === undefined ? {} : { anytime_bounds: sel.anytime_bounds }),
@@ -278,8 +282,8 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
       page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)),
       memory_bytes_spent: Math.max(0, Math.trunc(actual?.charged_retained_bytes ?? 0)), native_bytes_read: Math.max(0, Math.trunc(actual?.native_bytes ?? 0)),
-      provider_calls: Math.max(0, input.prepared_query?.receipt.external_api_attempts ?? 0), garden_enqueue: 0,
-      open_actions_taken: input.task_evidence.session?.steps_taken ?? 0
+      provider_calls: input.prepared_query?.receipt.external_api_attempts === null ? null : Math.max(0, input.prepared_query?.receipt.external_api_attempts ?? 0),
+      garden_enqueue: 0, open_actions_taken: input.task_evidence.session?.steps_taken ?? 0
     }
   });
 }
@@ -349,7 +353,8 @@ function buildCandidateInfos(
 
 function buildValidIncumbentIds(
   infos: readonly CandidatePayloadInfo[], maxSlots: number, maxBytes: number,
-  fitPack: (selected: readonly PackCandidatePassage[]) => boolean
+  fitPack: (selected: readonly PackCandidatePassage[], packMeter: SourceSemanticResourceLedger) => boolean,
+  packMeter: SourceSemanticResourceLedger
 ): string[] {
   const picked: CandidatePayloadInfo[] = [];
   const roots = new Set<string>();
@@ -358,7 +363,15 @@ function buildValidIncumbentIds(
     if (roots.has(info.candidate.root_id)) continue;
     const next = [...picked, info];
     const cands = next.map((x) => x.candidate);
-    if (computeVersionedIntervalUnionBytes(cands) > maxBytes || !fitPack(cands)) break;
+    if (computeVersionedIntervalUnionBytes(cands) > maxBytes) break;
+    let fits = false;
+    try {
+      fits = fitPack(cands, packMeter);
+    } catch (err) {
+      if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
+      break;
+    }
+    if (!fits) break;
     picked.push(info);
     roots.add(info.candidate.root_id);
   }
@@ -369,7 +382,7 @@ function checkRealEncoderFit(
   selected: readonly PackCandidatePassage[], infoById: ReadonlyMap<string, CandidatePayloadInfo>,
   input: ConditionalFieldRecallRequest, interpretation: QueryInterpretation,
   budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>,
-  requestDigest: string, totalValues: number
+  requestDigest: string, totalValues: number, packMeter: SourceSemanticResourceLedger
 ): boolean {
   if (selected.length === 0) return true;
   const entries = selected.map((c) => {
@@ -436,8 +449,15 @@ function checkRealEncoderFit(
     active_constraints_completeness: input.governance?.completeness ?? "incomplete",
     degradation_reason: null
   });
-  if (Buffer.byteLength(JSON.stringify(wire), "utf8") > budget.max_encoded_bytes) return false;
-  return input.response_view === "passage" ? Buffer.byteLength(JSON.stringify(projectPassageRecallResponse(wire)), "utf8") <= budget.max_encoded_bytes : true;
+  const framing = new RecallEnvelopeFraming(packMeter);
+  framing.begin();
+  entries.forEach(() => framing.entry());
+  framing.enterCodec();
+  const wireBytes = framing.measure(wire);
+  if (wireBytes > budget.max_encoded_bytes) return false;
+  if (input.response_view !== "passage") return true;
+  framing.enterCodec();
+  return framing.measure(projectPassageRecallResponse(wire)) - wireBytes <= budget.max_encoded_bytes;
 }
 
 function materializeOrderedValues(

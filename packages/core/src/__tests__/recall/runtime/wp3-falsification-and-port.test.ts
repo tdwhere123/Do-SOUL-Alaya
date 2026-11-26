@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   TaskDeliveryReceiptSchema,
   canonicalJson,
+  indexEntryCacheKey,
   projectPassageRecallResponse,
   sourceGoldRootIdentity,
   sourceRecallTarget,
@@ -34,6 +35,8 @@ import {
   type ConditionalFieldRecallPort
 } from "../../../index.js";
 import { preparedDeliveryId } from "../../../recall/runtime/index-continuation.js";
+import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
+import { buildTaskDeliveryReceiptForExecution } from "../../../recall/runtime/task-evidence-page-selection.js";
 import { fieldSha256, hashedOriginalRecord } from "../../../../../../packages/storage/src/__tests__/repos/field/field-contract-fixture.js";
 import { readersFor } from "../conditional-field-oracle/bound-producer.js";
 import { NOW, WS, openSourceSlice } from "../conditional-field/vertical/source-slice.js";
@@ -157,6 +160,79 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
     expect(mismatchedCompanionReceipt.scope_status).toBe("open");
     expect(mismatchedCompanionReceipt.recoverable_observation_ids).toEqual([]);
     expect(mismatchedCompanionReceipt.certificate_assumptions).toContain("scope_invalidated:disclosure_decode_failed");
+
+    // Duplicate rank: 1 on R01/R02 must fail single-authority projection binding
+    const duplicateRankPassage = {
+      ...projectedPassage,
+      items: projectedPassage.items.map((item) => (item.kind === "source_passage" ? { ...item, rank: 1 } : item))
+    };
+    const duplicateRankReceipt = verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: duplicateRankPassage, companion_wire: pageDeltaWire });
+    expect(duplicateRankReceipt.semantic_status).toBe("partial_with_bounds");
+    expect(duplicateRankReceipt.scope_status).toBe("open");
+    expect(duplicateRankReceipt.recoverable_observation_ids).toEqual([]);
+    expect(duplicateRankReceipt.certificate_assumptions).toContain("scope_invalidated:disclosure_decode_failed");
+
+    // Valid Wave 3B extraFragments outside base span must pass verification and recover grounded observation
+    const firstEntry = pageDeltaWire.index!.entries.find((e) => e.target.kind === "source_evidence" && e.target.root_id === w1.record_id)!;
+    const extraText = "dog Extra";
+    const extraStart = 20;
+    const extraEnd = extraStart + Buffer.byteLength(extraText, "utf8");
+    const extraExp: SourceExposureDescriptor = {
+      workspace_id: WS, root_id: w1.record_id, source_version: w1.source_version,
+      content_digest: w1.content_digest, start_byte: extraStart, end_byte: extraEnd, text: extraText
+    };
+    const obsExtra = admitObs(catWith(extraExp, ["dog Extra"]), "f-obs-extra", "dog Extra");
+    const enrichmentOpts = {
+      enrichmentByEntryKey: {
+        [indexEntryCacheKey(firstEntry)]: {
+          extra_fragments: [{ start_byte: extraStart, end_byte: extraEnd, text: extraText }]
+        }
+      }
+    };
+    const enrichedPassage = projectPassageRecallResponse(pageDeltaWire, enrichmentOpts);
+    const enrichedReceipt = verifyDecodedDeliveryEvidence({
+      ...baseVerifyOpts, wire: enrichedPassage, companion_wire: pageDeltaWire,
+      companion_projection_options: enrichmentOpts,
+      task_evidence: { ...evidence, observations: [obs1, obs2, obsExtra] }
+    });
+    expect(enrichedReceipt.recoverable_observation_ids).toContain("f-obs-extra");
+    expect(enrichedReceipt.dropped_or_stale_observation_ids).toEqual([]);
+
+    const baseReceiptInput: ConditionalFieldRecallRequest = {
+      workspace_id: WS,
+      query_text: "dog",
+      budget: { schema_version: 1, work_units: 1000, memory_bytes: 1_000_000, finalization_reserve: 50, page_budget: 2, min_envelope: 5 },
+      snapshot_id: wireRes.index.snapshot_id,
+      interpretation_clock: NOW,
+      as_of: NOW,
+      expires_at: NOW,
+      readers: readersFor(slice),
+      task_evidence: evidence
+    };
+    const nullProviderReceipt = TaskDeliveryReceiptSchema.parse(buildTaskDeliveryReceiptForExecution({
+      input: {
+        ...baseReceiptInput,
+        prepared_query: { receipt: { external_api_attempts: null } } as unknown as NonNullable<ConditionalFieldRecallRequest["prepared_query"]>
+      },
+      index: wireRes.index,
+      previews,
+      metadata,
+      requestDigest: "req-prov-null",
+      programKind: "native_query"
+    }));
+    expect(nullProviderReceipt.resource_vector.provider_calls).toBeNull();
+    const threeProviderReceipt = TaskDeliveryReceiptSchema.parse(buildTaskDeliveryReceiptForExecution({
+      input: {
+        ...baseReceiptInput,
+        prepared_query: { receipt: { external_api_attempts: 3 } } as unknown as NonNullable<ConditionalFieldRecallRequest["prepared_query"]>
+      },
+      index: wireRes.index,
+      previews,
+      metadata,
+      requestDigest: "req-prov-three",
+      programKind: "native_query"
+    }));
+    expect(threeProviderReceipt.resource_vector.provider_calls).toBe(3);
 
     const dirReceipt = verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: { ...pageDeltaWire, member_index: [{ label: "R11", root_id: "unopened-r11", date: null, line: "dog Rex hidden", producer: "first-message" as const, in_pool: true }] } });
     expect(dirReceipt.unopened_directory_labels).toEqual(["R11"]);
