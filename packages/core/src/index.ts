@@ -309,3 +309,32 @@ export {
   type PackTaskContext,
   type SelectIntervalUnionPackInput
 } from "./recall/observation/interval-union-pack-selector.js";
+export {
+  computeVideoDecodeClosureCost,
+  solveGuillotineImageCropCover,
+  solveProperIntervalWindowCover,
+  solveQuadtreeImageCropCover,
+  solveVideoSegmentCover,
+  type Box2D,
+  type GuillotineCropCoverInput,
+  type ImageCropCoverResult,
+  type Interval1D,
+  type ProperIntervalCoverInput,
+  type ProperIntervalCoverResult,
+  type QuadtreeCropCoverInput,
+  type QuadtreeCropNode,
+  type VideoClosureCostInput,
+  type VideoClosureCostResult,
+  type VideoSegment,
+  type VideoSegmentCoverInput,
+  type VideoSegmentCoverResult
+} from "./recall/observation/multimodal-window-cover.js";
+export {
+  verifyMultimodalBundleSufficiency,
+  verifyOutOfTreeExplorationSafety,
+  type ExplorationSafetyViolation,
+  type MultimodalBundleVerificationResult,
+  type MultimodalObservationRequirement,
+  type OutOfTreeExplorationSafetyResult,
+  type VerifyMultimodalBundleInput
+} from "./recall/observation/multimodal-simulation-verifier.js";

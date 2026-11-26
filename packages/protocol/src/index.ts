@@ -360,3 +360,27 @@ export { assertSourceSemanticAccounting, sourceSemanticEvidenceClosure } from ".
 
 export { SOURCE_INTERPRETATION_DEPENDENCY_CONTRACTS, sourceInterpretationDependsOnRecord } from "./garden/source-interpretation-dependency.js";
 export * from "./recall/grounded-mention-observation.js";
+export {
+  TextUtf8SpanLocatorSchema,
+  ImageCropLocatorSchema,
+  VideoSegmentLocatorSchema,
+  ProjectionFidelitySchema,
+  MultimodalSourcePinSchema,
+  MultimodalBundleItemSchema,
+  MultimodalEvidenceBundleSchema,
+  ExplorationBackupNodeCheckSchema,
+  ExplorationBackupLeafCheckSchema,
+  ExplorationOutcomeStepSchema,
+  OutOfTreeExplorationSafetyInputSchema,
+  type TextUtf8SpanLocator,
+  type ImageCropLocator,
+  type VideoSegmentLocator,
+  type ProjectionFidelity,
+  type MultimodalSourcePin,
+  type MultimodalBundleItem,
+  type MultimodalEvidenceBundle,
+  type ExplorationBackupNodeCheck,
+  type ExplorationBackupLeafCheck,
+  type ExplorationOutcomeStep,
+  type OutOfTreeExplorationSafetyInput
+} from "./recall/multimodal-evidence-locator.js";
