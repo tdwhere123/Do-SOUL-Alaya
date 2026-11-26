@@ -429,6 +429,19 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
     gold: PET_RUBRIC,
     prediction: "Melanie has Oliver, Luna, and Bailey (Charlie, and Alice has Max)."
   }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
+  const andPassiveList = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, and Luna, Bailey, Max were owned by Alice."
+  });
+  expect(andPassiveList.structured_set_count_verdict).toBe("fail");
+  expect(andPassiveList.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Luna", "wrong_subject:Bailey"]));
+  const lunaKept = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver and Luna, and Bailey was owned by Alice."
+  });
+  expect(lunaKept.structured_set_count_verdict).toBe("fail");
+  expect(lunaKept.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Bailey"]));
+  expect(lunaKept.structured_reasons.some((row) => row === "wrong_subject:Luna")).toBe(false);
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {

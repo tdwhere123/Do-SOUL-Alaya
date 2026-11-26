@@ -16,7 +16,7 @@ export const POST_OWNER = String.raw`belong(?:s|ed)?\s+to|(?:(?:is|are|was|were|
 const PERSON = String.raw`[\p{L}][\p{L}'-]*`;
 const NOUN_LIST_PASSIVE = String.raw`${PERSON}(?:\s*(?:,\s*(?:and\s+)?|\s+and\s+)\s*${PERSON})*\s+(?:${POST_OWNER})\b`;
 const ACTIVE_PRE_OWNER = new RegExp(
-  String.raw`(?:[,;]|\b(?:while|whereas|but|and)\s+)\s*(?=${PERSON}(?:'s\b|\s+(?:${OWNER_VERB})\b))`,
+  String.raw`(?:[,;](?:\s*(?:and|but|while|whereas)\b)?|\b(?:while|whereas|but|and)\b)\s*(?=${PERSON}(?:'s\b|\s+(?:${OWNER_VERB})\b))`,
   "giu"
 );
 const COMPLETED_PASSIVE = new RegExp(
@@ -24,7 +24,7 @@ const COMPLETED_PASSIVE = new RegExp(
   "giu"
 );
 const PASSIVE_NOUN_LIST = new RegExp(
-  String.raw`(?:[,;]|\b(?:while|whereas|but)\s+)\s*(?=${NOUN_LIST_PASSIVE})`,
+  String.raw`(?:[,;](?:\s*(?:and|but|while|whereas)\b)?|\b(?:while|whereas|but)\b)\s*(?=${NOUN_LIST_PASSIVE})`,
   "giu"
 );
 export const OWNER_NAME = new RegExp(
