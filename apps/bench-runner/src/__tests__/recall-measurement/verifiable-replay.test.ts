@@ -442,6 +442,22 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
   expect(lunaKept.structured_set_count_verdict).toBe("fail");
   expect(lunaKept.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Bailey"]));
   expect(lunaKept.structured_reasons.some((row) => row === "wrong_subject:Luna")).toBe(false);
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver and Luna and Bailey (Melanie has Charlie, and Alice has Max)."
+  }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, and Bailey (Melanie has Charlie; Alice has Max)."
+  }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver and Luna and Bailey and Charlie."
+  }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, and Bailey. Melanie also has Charlie."
+  }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {

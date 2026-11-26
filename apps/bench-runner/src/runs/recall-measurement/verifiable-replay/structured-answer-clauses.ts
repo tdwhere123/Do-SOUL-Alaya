@@ -85,16 +85,41 @@ export function peelParens(text: string): { readonly host: string; readonly inne
 }
 
 export function splitSentences(text: string): string[] {
-  return text.split(/(?<=[.!?;])(?:\s+|$)/u)
-    .flatMap((part) => part.split(/\n+/u))
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
+  const parts: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (char === "(") {
+      depth += 1;
+      continue;
+    }
+    if (char === ")") {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth !== 0) continue;
+    const isBreak = char === "\n" || (/[.!?;]/u.test(char) && (text[index + 1] === undefined || /\s/u.test(text[index + 1]!)));
+    if (!isBreak) continue;
+    const end = char === "\n" ? index : index + 1;
+    const part = text.slice(start, end).trim();
+    if (part.length > 0) parts.push(part);
+    start = end;
+    while (start < text.length && /\s/u.test(text[start]!)) start += 1;
+    index = start - 1;
+  }
+  const tail = text.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
 }
 
 export function splitAttributionClauses(text: string): string[] {
   return splitSentences(text).flatMap((sentence) => {
     const { host, inner } = peelParens(sentence);
-    return [host, ...inner].flatMap(splitClauseSpan);
+    return [
+      ...splitClauseSpan(host),
+      ...inner.flatMap((body) => splitSentences(body).flatMap(splitClauseSpan))
+    ];
   });
 }
 
@@ -113,16 +138,23 @@ export function isNegated(text: string): boolean {
   return NEGATION.test(text);
 }
 
-export function listTail(sentence: string): string {
+function afterColonOrNamed(sentence: string): string {
   const colon = sentence.indexOf(":");
   if (colon >= 0) return sentence.slice(colon + 1);
   const named = /\bnamed\s+(.+)$/iu.exec(sentence);
   return named?.[1] ?? sentence;
 }
 
+export function listTail(sentence: string): string {
+  return afterColonOrNamed(sentence).replace(new RegExp(
+    String.raw`^[\p{L}][\p{L}'-]*\s+(?:also\s+)?(?:${OWNER_VERB})\s+`,
+    "iu"
+  ), "");
+}
+
 export function polarityItems(sentence: string): readonly PolarityItem[] {
   const { host, inner } = peelParens(sentence);
-  return [...splitList(listTail(host)), ...inner.flatMap(splitList)].map((text) => ({
+  return [...splitList(afterColonOrNamed(host)), ...inner.flatMap(splitList)].map((text) => ({
     text,
     negated: NEGATION.test(text)
   }));

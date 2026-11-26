@@ -6,6 +6,7 @@ import {
   listTail,
   looksLikeListedName,
   OWNER_NAME,
+  OWNER_VERB,
   peelParens,
   polarityItems,
   POST_OWNER_NAME,
@@ -137,9 +138,26 @@ function collectNameExtras(
   extras: string[]
 ): void {
   for (const item of splitList(listTail(stripListNoise(clause)))) {
-    if (isNegated(item) || itemMatchesRequired(item, rubric) || !looksLikeListedName(item, stop)) continue;
-    extras.push(item.trim());
+    const label = item.replace(/^[\s.,;:!?]+|[\s.,;:!?]+$/gu, "").trim();
+    if (label.length === 0) continue;
+    if (isNegated(item) || itemMatchesRequired(label, rubric) || !looksLikeListedName(label, stop)) continue;
+    extras.push(label);
   }
+}
+
+function assignsCapitalizedObject(clause: string, subject: string): boolean {
+  const escaped = subject.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  return new RegExp(
+    String.raw`\b${escaped}\s+(?:also\s+)?(?:${OWNER_VERB})\s+[A-Z][\p{L}'-]*`,
+    "u"
+  ).test(clause);
+}
+
+function isExtraEligibleClause(clause: string, rubric: StructuredCountRubric): boolean {
+  const cleaned = stripListNoise(clause);
+  if (cleaned.includes(":") || /,/.test(cleaned)) return true;
+  if (splitList(listTail(cleaned)).length >= 2) return true;
+  return rubric.subject !== undefined && assignsCapitalizedObject(clause, rubric.subject);
 }
 
 function extraListedNames(text: string, rubric: StructuredCountRubric): string[] {
@@ -150,17 +168,14 @@ function extraListedNames(text: string, rubric: StructuredCountRubric): string[]
     let hostHasTargetList = false;
     for (const hc of splitClauseSpan(host)) {
       if (isCompetingOnlyClause(hc, rubric)) continue;
-      const cleanedHc = stripListNoise(hc);
-      if (!cleanedHc.includes(":") && !/,/.test(cleanedHc)) continue;
+      if (!isExtraEligibleClause(hc, rubric)) continue;
       hostHasTargetList = true;
       collectNameExtras(hc, rubric, stop, extras);
     }
     for (const body of inner) {
-      for (const ic of splitClauseSpan(body)) {
+      for (const ic of splitSentences(body).flatMap(splitClauseSpan)) {
         if (isCompetingOnlyClause(ic, rubric)) continue;
-        const cleanedIc = stripListNoise(ic);
-        const icIsList = cleanedIc.includes(":") || /,/.test(cleanedIc);
-        if (!icIsList && !hostHasTargetList) continue;
+        if (!isExtraEligibleClause(ic, rubric) && !hostHasTargetList) continue;
         collectNameExtras(ic, rubric, stop, extras);
       }
     }
