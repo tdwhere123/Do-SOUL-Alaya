@@ -1,12 +1,13 @@
 import {
   normalizeObservationInstantToUtc, observationInstantOrderKey,
-  type GroundedObservation, type ScopeCertificate, type ScopeExtractionReceipt, type ScopeInventoryPin, type SourceExposureDescriptor
+  type GroundedObservation, type ScopeCertificate, type ScopeExtractionReceipt, type ScopeInventoryPin,
+  type SourceExposureDescriptor, type TaskContract
 } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
 import {
   admitGroundedDifferenceEdge, admitGroundedEqualityEdge, admitGroundedObservation, admitSamePinSlice,
-  computeExtractionCoverageDigest, computeInventoryManifestDigest, reduceTaskEvidence, replacePinSlice,
-  replaceRootSnapshot, requireHostSpan, retractRootObservations
+  computeExtractionCoverageDigest, computeInventoryManifestDigest, planTaskObservations, reduceTaskEvidence,
+  replacePinSlice, replaceRootSnapshot, requireHostSpan, retractRootObservations
 } from "../../../index.js";
 import {
   baseContract, bruteForceCountOracle, catalogWithSubs, makeClosedCert, makeExposure, mustAdmit, priorGuard
@@ -286,5 +287,91 @@ describe("Task evidence scope and source revisions", () => {
     expect(() => mustAdmit(catP, "obad2", "cat UniqueA", { effective_at_iso: "2026-02-30T08:00:00+02:00" })).toThrow();
     expect(normalizeObservationInstantToUtc("0099-01-01T08:00:00+08:00")).toBe("0099-01-01T00:00:00Z");
     expect(observationInstantOrderKey("0099-01-01T08:00:00+08:00")).toBe(observationInstantOrderKey("0099-01-01T00:00:00Z"));
+  });
+
+  it("orders same-root open_at before dirHits on truncated confirmed observations and ranks distinctive unread ahead of unconfirmed primary residuals", () => {
+    const expTrunc = makeExposure({ root_id: "r-trunc", text: "book novel opening lines", delivery_slot: { delivery_id: "del-trunc", label: "R01" } });
+    expect(expTrunc.end_byte).toBe(24);
+    const catTrunc = catalogWithSubs(expTrunc, ["novel"]);
+    const obsTruncRes = admitGroundedObservation(catTrunc, {
+      observation_id: "obs-trunc", task_revision: "rev-1", root_id: "r-trunc", source_version: "v1", content_digest: "dig-r-trunc-v1",
+      mention_span_id: requireHostSpan(catTrunc, "novel").span_id, canonical_key: "novel", compatibility_keys: ["novel"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsTruncRes.status !== "admitted") throw new Error(obsTruncRes.reason);
+    const obsTrunc = obsTruncRes.observation;
+    const winContract: TaskContract = baseContract({
+      query_tokens: ["book", "341", "pages"],
+      temporal_requirement: { kind: "within_window", start_iso: "2024-01-01T00:00:00Z", end_iso: "2024-01-31T23:59:59Z", interpretation_clock: "2024-01-31T23:59:59Z" }
+    });
+    const dirOther = [{ label: "D-other", delivery_id: "del-other", line: "novel 341 pages" }];
+    const redTrunc = reduceTaskEvidence({ contract: winContract, observations: [obsTrunc], exposures: [expTrunc], directory_entries: dirOther });
+
+    const planTrunc = planTaskObservations({
+      contract: winContract, reduction: redTrunc, observations: [obsTrunc], exposures: [expTrunc], directory_entries: dirOther,
+      unread_spans: [{ root_id: "r-trunc", next_offset: 24, has_next_turn: true }]
+    });
+    expect(planTrunc.gaps.map((g) => g.legal_action)).toMatchObject([
+      { kind: "open_at", root_id: "r-trunc", byte_offset: 24 },
+      { kind: "open_directory_entry", label: "D-other" },
+      { kind: "adjacent_turns", root_id: "r-trunc", adjacent_turns: 2 }
+    ]);
+
+    const planNonTrunc = planTaskObservations({
+      contract: winContract, reduction: redTrunc, observations: [obsTrunc], exposures: [expTrunc], directory_entries: dirOther,
+      unread_spans: [{ root_id: "r-trunc", next_offset: -1, has_next_turn: true }]
+    });
+    expect(planNonTrunc.gaps.map((g) => g.legal_action)).toMatchObject([
+      { kind: "open_directory_entry", label: "D-other" },
+      { kind: "adjacent_turns", root_id: "r-trunc", adjacent_turns: 2 }
+    ]);
+
+    const fillers = Array.from({ length: 5 }, (_, i) => makeExposure({ root_id: `r-fill-${i}`, text: `company memo entry ${i}` }));
+    const expUnconf = makeExposure({ root_id: "r-unconf", text: "company something x1" });
+    const catUnconf = catalogWithSubs(expUnconf, ["something"]);
+    const obsUnconfRes = admitGroundedObservation(catUnconf, {
+      observation_id: "obs-unconf", task_revision: "rev-1", root_id: "r-unconf", source_version: "v1", content_digest: "dig-r-unconf-v1",
+      mention_span_id: requireHostSpan(catUnconf, "something").span_id, canonical_key: "something", compatibility_keys: ["unconf-anchor"],
+      subject_match: "true", category_match: "unknown", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsUnconfRes.status !== "admitted") throw new Error(obsUnconfRes.reason);
+    const obsUnconf = obsUnconfRes.observation;
+    const expDist = makeExposure({ root_id: "r-dist", text: "chaudhary memo opening section" });
+    const tierContract = baseContract({ query_tokens: ["chaudhary", "company"] });
+    const expsTier = [...fillers, expUnconf, expDist];
+    const redTier = reduceTaskEvidence({ contract: tierContract, observations: [obsUnconf], exposures: expsTier });
+    const planTier = planTaskObservations({
+      contract: tierContract, reduction: redTier, observations: [obsUnconf], exposures: expsTier,
+      unread_spans: [{ root_id: "r-unconf", next_offset: 20 }, { root_id: "r-dist", next_offset: 30 }]
+    });
+    expect(planTier.gaps.slice(0, 2).map((g) => g.legal_action)).toMatchObject([
+      { kind: "open_at", root_id: "r-dist", byte_offset: 30 },
+      { kind: "open_at", root_id: "r-unconf", byte_offset: 20 }
+    ]);
+
+    const expConf = makeExposure({ root_id: "r-conf", text: "company confirmed x1" });
+    const obsConf = mustAdmit(catalogWithSubs(expConf, ["confirmed"]), "obs-conf", "confirmed", { subject_match: "true", category_match: "true" });
+    const tierWinContract: TaskContract = { ...tierContract, temporal_requirement: winContract.temporal_requirement };
+    const expsConf = [...expsTier, expConf];
+    const redConf = reduceTaskEvidence({ contract: tierWinContract, observations: [obsUnconf, obsConf], exposures: expsConf });
+    const planConf = planTaskObservations({
+      contract: tierWinContract, reduction: redConf, observations: [obsUnconf, obsConf], exposures: expsConf,
+      unread_spans: [{ root_id: "r-unconf", next_offset: 20 }, { root_id: "r-dist", next_offset: 30 }, { root_id: "r-conf", next_offset: 20 }]
+    });
+    expect(planConf.gaps.slice(0, 3).map((g) => g.legal_action)).toMatchObject([
+      { kind: "open_at", root_id: "r-conf", byte_offset: 20 },
+      { kind: "open_at", root_id: "r-dist", byte_offset: 30 },
+      { kind: "open_at", root_id: "r-unconf", byte_offset: 20 }
+    ]);
+
+    const planBridge = planTaskObservations({
+      contract: tierContract, reduction: redTier, observations: [obsUnconf], exposures: expsTier,
+      unread_spans: [{ root_id: "r-dist", next_offset: 30 }, { root_id: "r-fill-0", next_offset: fillers[0]!.end_byte }]
+    });
+    expect(planBridge.gaps.map((g) => g.legal_action)).toMatchObject([
+      { kind: "open_at", root_id: "r-dist", byte_offset: 30 },
+      { kind: "bridge_recall" },
+      { kind: "open_at", root_id: "r-fill-0", byte_offset: fillers[0]!.end_byte }
+    ]);
   });
 });
