@@ -558,6 +558,46 @@ it("passes WP4b natural/human predictions and rejects total/subset/extra/swapped
     gold: DINNER_RUBRIC,
     prediction: "I attended 3 dinner parties: Alex yesterday, Sarah last week (and Mike two weeks ago)."
   }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She also got groceries and Bailey is a cat."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie had two pets named Luna and Oliver and later got another cat named Bailey."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has one pet: Luna. She also has Oliver and Bailey who are rescues."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She also got groceries with Bailey."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She also got groceries for Bailey."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She also adopted Bailey."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She also got a cat named Bailey."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "I attended 3 dinner parties: Alex yesterday, Sarah (last week, and Mike two weeks ago)."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "I attended 3 dinner parties (Alex yesterday, Sarah last week, and Mike two weeks ago)."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "I attended 3 dinner parties: Alex yesterday, Sarah (last week, and Mike yesterday)."
+  }).structured_reasons).toEqual(expect.arrayContaining(["contradictory_time_binding:Mike:two weeks ago"]));
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {

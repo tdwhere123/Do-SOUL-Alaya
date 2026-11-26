@@ -12,13 +12,12 @@ import {
   POST_OWNER,
   POST_OWNER_NAME,
   sentenceHasPronoun,
-  splitAtDepthZero,
   splitAttributionClauses,
   splitClauseSpan,
   splitCountClauses,
   splitList,
+  splitMultiEntityFragments,
   splitSentences,
-  splitTopLevelColon,
   stripListNoise
 } from "./structured-answer-clauses.js";
 
@@ -99,13 +98,30 @@ type ClauseCountInfo = {
   readonly hasAdditive: boolean;
 };
 
-const ADDITIVE_INCREMENT = /\b(?:another|one more|an additional|a third|also\s+(?:got|adopted|has|have|had|acquired|set up))\b/iu;
+const STRONG_ADDITIVE = /\b(?:another|one more|an additional|a third)\b/iu;
+const ALSO_ADDITIVE = /\balso\s+(?:got|adopted|has|have|had|acquired|set up)\b/iu;
 
-function clauseHasNonNegatedAdditive(maskedClause: string): boolean {
+function clauseAdditiveKind(maskedClause: string): "none" | "also_only" | "strong" {
+  let hasAlso = false;
   for (const span of maskedClause.matchAll(/[^.!?;,\n()]+/gu)) {
-    if (!isNegated(span[0]!) && ADDITIVE_INCREMENT.test(span[0]!)) return true;
+    const chunk = span[0]!;
+    if (isNegated(chunk)) continue;
+    if (STRONG_ADDITIVE.test(chunk)) return "strong";
+    if (ALSO_ADDITIVE.test(chunk)) hasAlso = true;
   }
-  return false;
+  return hasAlso ? "also_only" : "none";
+}
+
+function entityAppearsOutsideAdjunct(clause: string, rubric: StructuredCountRubric, entity: string): boolean {
+  const items = polarityItems(clause).filter((item) => !item.negated);
+  return aliasesFor(rubric, entity).some((alias) => {
+    const escaped = alias.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const adjunct = new RegExp(
+      String.raw`\b(?:with|for|from|near|at|before|after)\s+(?:the\s+|her\s+|his\s+)?${escaped}(?![\p{L}\p{N}_])`,
+      "giu"
+    );
+    return items.some((item) => hasToken(item.text.replace(adjunct, " "), alias));
+  });
 }
 
 function collectClauseCounts(sentences: readonly string[], rubric: StructuredCountRubric): ClauseCountInfo[] {
@@ -130,12 +146,10 @@ function collectClauseCounts(sentences: readonly string[], rubric: StructuredCou
       .map((match) => parseCountToken(match[1]!.toLowerCase()))
       .filter((value): value is number => value !== undefined);
     const affirmed = new Set(rubric.required_entities.filter((entity) => entityAffirmedIn(clause, rubric, entity)));
-    return {
-      globalTotals,
-      localCounts,
-      affirmed,
-      hasAdditive: affirmed.size > 0 && clauseHasNonNegatedAdditive(maskedClause)
-    };
+    const additiveKind = affirmed.size > 0 ? clauseAdditiveKind(maskedClause) : "none";
+    const hasAdditive = additiveKind === "strong"
+      || (additiveKind === "also_only" && [...affirmed].some((entity) => entityAppearsOutsideAdjunct(clause, rubric, entity)));
+    return { globalTotals, localCounts, affirmed, hasAdditive };
   });
 }
 
@@ -378,35 +392,11 @@ function entityBoundToSubject(
   return unattributedOrTarget && !competitor;
 }
 
-function expandParenEntityPart(part: string, rubric: StructuredCountRubric): string[] {
-  const { host, inner } = peelParens(part);
-  if (!inner.some((body) => rubric.required_entities.some((entity) => entityIn(body, rubric, entity)))) return [part];
-  return [...splitMultiEntityClause(host, rubric), ...inner.flatMap((body) => splitMultiEntityClause(body, rubric))]
-    .filter((chunk) => chunk.trim().length > 0);
-}
-
-function splitMultiEntityClause(clause: string, rubric: StructuredCountRubric): string[] {
-  const colon = splitTopLevelColon(clause);
-  const target = colon !== null && colon.right.trim().length > 0
-    && !rubric.required_entities.some((entity) => entityIn(colon.left, rubric, entity))
-    ? colon.right
-    : clause;
-  if (rubric.required_entities.filter((entity) => entityIn(target, rubric, entity)).length <= 1) return [target];
-  const expanded = splitAtDepthZero(target).flatMap((part) => expandParenEntityPart(part, rubric));
-  const merged: string[] = [];
-  for (const part of expanded) {
-    if (!rubric.required_entities.some((e) => entityIn(part, rubric, e)) && merged.length > 0) {
-      merged[merged.length - 1] = `${merged[merged.length - 1]} and ${part}`;
-    } else {
-      merged.push(part);
-    }
-  }
-  return merged;
-}
-
 function timeReasons(sentences: readonly string[], rubric: StructuredCountRubric): string[] {
   const reasons: string[] = [];
-  const fragments = sentences.flatMap((sentence) => splitMultiEntityClause(sentence, rubric));
+  const hasEntity = (chunk: string): boolean => rubric.required_entities.some((entity) => entityIn(chunk, rubric, entity));
+  const countEntities = (chunk: string): number => rubric.required_entities.filter((entity) => entityIn(chunk, rubric, entity)).length;
+  const fragments = sentences.flatMap((sentence) => splitMultiEntityFragments(sentence, hasEntity, countEntities));
   for (const binding of rubric.time_bindings ?? []) {
     const aliases = (binding.aliases ?? [binding.time]).map((alias) => alias.toLowerCase());
     const entityFragments = fragments.filter((fragment) => entityIn(fragment, rubric, binding.entity));

@@ -143,6 +143,11 @@ export function splitList(text: string): string[] {
     .filter((part) => part.length > 0);
 }
 
+function pushSplitPart(parts: string[], raw: string): void {
+  const cleaned = raw.trim().replace(/^(?:and|but|while|whereas)(?:\s+|$)/iu, "").trim();
+  if (cleaned.length > 0) parts.push(cleaned);
+}
+
 export function splitAtDepthZero(text: string): string[] {
   const parts: string[] = [];
   let start = 0;
@@ -155,22 +160,101 @@ export function splitAtDepthZero(text: string): string[] {
     const sepBreak = (ch === "," && !/^\s*\d{4}\b/u.test(text.slice(i + 1))) || ch === ";";
     const ampBreak = ch === "&" && (i === 0 || /\s/u.test(text[i - 1]!)) && (text[i + 1] === undefined || /\s/u.test(text[i + 1]!));
     if (sepBreak || ampBreak) {
-      const part = text.slice(start, i).trim();
-      if (part.length > 0) parts.push(part);
+      pushSplitPart(parts, text.slice(start, i));
       start = i + 1;
       continue;
     }
     const conj = /^(?:and|but|while|whereas)\b/iu.exec(text.slice(i));
     if (conj !== null && i > 0 && /\s/u.test(text[i - 1]!) && /\s/u.test(text[i + conj[0].length] ?? "")) {
-      const part = text.slice(start, i).trim();
-      if (part.length > 0) parts.push(part);
+      pushSplitPart(parts, text.slice(start, i));
       start = i + conj[0].length;
       i = start - 1;
     }
   }
-  const tail = text.slice(start).trim();
-  if (tail.length > 0) parts.push(tail);
+  pushSplitPart(parts, text.slice(start));
   return parts;
+}
+
+export function peelTopLevelParens(text: string): { readonly host: string; readonly inner: readonly string[] } {
+  const inner: string[] = [];
+  let host = "";
+  let depth = 0;
+  let innerStart = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === "(") {
+      if (depth === 0) innerStart = i + 1;
+      depth += 1;
+    } else if (ch === ")" && depth > 0) {
+      depth -= 1;
+      if (depth === 0) {
+        inner.push(text.slice(innerStart, i));
+        host += " ";
+      }
+    } else if (depth === 0) {
+      host += ch;
+    }
+  }
+  if (depth > 0 && innerStart >= 0) host += text.slice(innerStart - 1);
+  return { host: host.replaceAll(/\s+/gu, " ").trim(), inner };
+}
+
+export function expandParenEntityPart(part: string, hasEntity: (chunk: string) => boolean): string[] {
+  const { host: rawHost, inner } = peelTopLevelParens(part);
+  if (!inner.some(hasEntity)) return [part];
+  let host = rawHost;
+  const innerResults: string[] = [];
+  for (const body of inner) {
+    if (!hasEntity(body)) {
+      if (body.trim().length > 0) host = `${host} (${body})`.trim();
+      continue;
+    }
+    const subparts = splitSentences(body)
+      .flatMap(splitAtDepthZero)
+      .flatMap((sub) => expandParenEntityPart(sub, hasEntity));
+    const firstEntityIdx = subparts.findIndex(hasEntity);
+    const beforeFirst = firstEntityIdx < 0 ? subparts : subparts.slice(0, firstEntityIdx);
+    const bodyEntities: string[] = [];
+    if (firstEntityIdx >= 0) {
+      for (const sub of subparts.slice(firstEntityIdx)) {
+        if (!hasEntity(sub) && bodyEntities.length > 0) {
+          bodyEntities[bodyEntities.length - 1] = `${bodyEntities[bodyEntities.length - 1]}, ${sub}`;
+        } else {
+          bodyEntities.push(sub);
+        }
+      }
+    }
+    if (beforeFirst.length > 0) {
+      const qualifier = beforeFirst.join(", ");
+      if (hasEntity(host)) host = `${host} (${qualifier})`.trim();
+      else if (bodyEntities.length > 0) bodyEntities[0] = `${qualifier} ${bodyEntities[0]}`;
+      else host = `${host} (${qualifier})`.trim();
+    }
+    innerResults.push(...bodyEntities);
+  }
+  return [...(host.length > 0 ? [host] : []), ...innerResults];
+}
+
+export function splitMultiEntityFragments(
+  clause: string,
+  hasEntity: (chunk: string) => boolean,
+  countEntities: (chunk: string) => number
+): string[] {
+  const colon = splitTopLevelColon(clause);
+  const target = colon !== null && colon.right.trim().length > 0 && !hasEntity(colon.left)
+    ? colon.right
+    : clause;
+  if (countEntities(target) <= 1) return [target];
+  const expanded = splitAtDepthZero(target).flatMap((part) => expandParenEntityPart(part, hasEntity));
+  const merged: string[] = [];
+  for (const part of expanded) {
+    if (!hasEntity(part) && merged.length > 0) {
+      merged[merged.length - 1] = `${merged[merged.length - 1]} and ${part}`;
+    } else {
+      merged.push(part);
+    }
+  }
+  return merged;
 }
 
 export function splitTopLevelColon(text: string): { readonly left: string; readonly right: string } | null {
@@ -188,7 +272,8 @@ const CLAUSE_VERB_OR_ADDITIVE = new RegExp(
   String.raw`(?<![\p{L}\p{N}_])(?:${OWNER_VERB}|${POST_OWNER}|is|are|was|were|be|been|being|am|do|does|did|can|could|will|would|shall|should|may|might|must|mentioned|said|noted|added|gained|bought|rescued|found|lives?|lived|another|one more|an additional|a third)(?![\p{L}\p{N}_])`,
   "iu"
 );
-const COORD_BOUNDARY = /(?:[,;]\s*(?:and|but|while|whereas|plus|also|additionally)\b|\b(?:but|while|whereas)\b)/giu;
+const COORD_BOUNDARY = /(?:[,;]\s*(?:and|but|while|whereas|plus|also|additionally)\b|\b(?:and|but|while|whereas|plus)\b|(?:—|--|\s-\s))/giu;
+const TRAILING_RELATIVE = /\b(?:who|which|that|whom|whose)\b[\s\S]*$/iu;
 
 function parenDepthAt(text: string, offset: number): number {
   let depth = 0;
@@ -209,7 +294,8 @@ export function splitCountClauses(sentence: string): string[] {
     const at = match.index ?? 0;
     const rightStart = at + match[0].length;
     const nextAt = candidates[i + 1]?.index ?? sentence.length;
-    if (!CLAUSE_VERB_OR_ADDITIVE.test(sentence.slice(rightStart, nextAt))) continue;
+    const rightSlice = sentence.slice(rightStart, nextAt).replace(TRAILING_RELATIVE, "");
+    if (!CLAUSE_VERB_OR_ADDITIVE.test(rightSlice)) continue;
     const left = sentence.slice(start, at).trim();
     if (left.length > 0) parts.push(left);
     start = rightStart;
