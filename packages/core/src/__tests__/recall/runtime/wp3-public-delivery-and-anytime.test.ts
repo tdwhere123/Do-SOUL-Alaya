@@ -178,8 +178,7 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     expect(receiptC.task_answer_bounds).toEqual({ min: 3, max: 3, singleton_answer: 3 });
     expect(receiptC.anytime_bounds).toEqual(expect.objectContaining({ lower_bound_L: 3, upper_bound_U: 3, stop_reason: "optimal_exhausted", encoder_fit_verified: true }));
 
-    const w3v2Base = hashedOriginalRecord(WS, "dog Coco updated v2", "src-w3");
-    const w3v2 = { ...w3v2Base, source_version: "v2", record_id: w3.record_id + "-v2" };
+    const w3v2 = hashedOriginalRecord(WS, "dog Coco updated v2", "src-w3");
     slice.database.connection.prepare("DELETE FROM source_records WHERE record_id = ?").run(w3.record_id);
     repo.insert(w3v2);
     liveRecords = [w1, w2, w3v2, pad1, pad2];
@@ -191,11 +190,11 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     expect(receipt3.scope_status).toBe("open");
   });
 
-  it("enforces 4,300 B wire cap reconciliation so 1-root delivery never falsely claims encoder_fit_verified: true with L=2", async () => {
+  it("enforces tight encoded-byte cap reconciliation so 1-root delivery never falsely claims encoder_fit_verified: true with L=2", async () => {
     const slice = await openSourceSlice((db) => databases.add(db));
     const repo = new SqliteFieldSourceRecordRepo(slice.database, fieldSha256);
-    const d1 = hashedOriginalRecord(WS, "dog Luna " + "a".repeat(800), "src-cap-1");
-    const d2 = hashedOriginalRecord(WS, "dog Milo " + "b".repeat(800), "src-cap-2");
+    const d1 = hashedOriginalRecord(WS, "dog Luna " + "a".repeat(250), "src-cap-1");
+    const d2 = hashedOriginalRecord(WS, "dog Milo " + "b".repeat(250), "src-cap-2");
     for (const rec of [d1, d2]) repo.insert(rec);
     const service = buildLiveSqliteRecallService(slice, () => [d1, d2], () => "rev-cap");
     const exp1 = makeExp(d1.record_id, d1.source_version, d1.content_digest, d1.source_body!);
@@ -212,12 +211,12 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     const capPolicy: RecallPolicy = {
       ...basePolicy,
       coarse_filter: { ...basePolicy.coarse_filter, deterministic_match: { ...basePolicy.coarse_filter.deterministic_match, scope_filter: null } },
-      fine_assessment: { ...basePolicy.fine_assessment, budgets: { ...basePolicy.fine_assessment.budgets, max_entries: 2, max_total_tokens: 4300 } }
+      fine_assessment: { ...basePolicy.fine_assessment, budgets: { ...basePolicy.fine_assessment.budgets, max_entries: 2, max_total_tokens: 5000 } }
     };
     const res = await service.recall({
       workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
       policyOverride: capPolicy, pageBudget: 2, result_kind_view: "source_only",
-      delivery_budget: { max_total_tokens: 4300, max_encoded_bytes: 4300 },
+      delivery_budget: { max_total_tokens: 5000, max_encoded_bytes: 5000 },
       task_evidence: { mode: "select", contract, observations: [obs1, obs2], difference_edges: [diff] },
       ...capableRecallConsumerDeclaration()
     } as Parameters<RecallService["recall"]>[0]);
@@ -226,7 +225,7 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     expect(committedRoots.length).toBe(1);
     expect(receipt.selected_roots).toEqual(committedRoots);
     expect(receipt.within_wire_budget).toBe(true);
-    expect(receipt.resource_vector.wire_bytes).toBeLessThanOrEqual(4300);
+    expect(receipt.resource_vector.wire_bytes).toBeLessThanOrEqual(5000);
     expect(receipt.anytime_bounds!.lower_bound_L).toBe(1);
     expect(receipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(receipt.anytime_bounds!.upper_bound_U);
   });

@@ -191,13 +191,17 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
         return { result: null, witness: [], admitted_roots: targets, catalog_positions: Object.fromEntries(targets.map((t, idx) => [sourceGoldRootIdentity(t), idx])) };
       }
     };
+    let workerTaskReceipt: ReturnType<typeof TaskDeliveryReceiptSchema.parse> | undefined;
     const jsonPort: ConditionalFieldRecallPort = {
       recall: async (input) => {
         const transported = JSON.parse(JSON.stringify(input)) as typeof input;
-        const executed = runConditionalFieldRecallWithReceipt({ ...transported, readers: portReaders }, { issue: "now" });
+        const executed = runConditionalFieldRecallWithReceipt({ ...transported, readers: portReaders }, { issue: "defer" });
+        workerTaskReceipt = TaskDeliveryReceiptSchema.parse(executed.execution_receipt.task_delivery_receipt);
         return JSON.parse(JSON.stringify({
           index: executed.index, previews: Object.fromEntries(captureIndexPreviews(executed.index, portReaders, WS)),
-          source_metadata: captureIndexSourceMetadata(executed.index), execution_receipt: executed.execution_receipt
+          source_metadata: captureIndexSourceMetadata(executed.index),
+          ...(executed.delivery_id === undefined ? {} : { issued_delivery_id: executed.delivery_id }),
+          execution_receipt: executed.execution_receipt
         })) as ReturnType<ConditionalFieldRecallPort["recall"]> extends Promise<infer R> ? R : never;
       }
     };
@@ -222,6 +226,7 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
     expect(receipt.observed_count_bounds).toMatchObject({ min: 2, max: 2 });
     expect(receipt.candidate_count).toBe(2);
     expect(receipt.stage_timings_ms.select_ms).toBeGreaterThanOrEqual(0);
+    expect(receipt.request_digest).toBe(workerTaskReceipt?.request_digest);
     expect(`delivery_${preparedDeliveryId(receipt.request_digest, res.index)}`).toBe(receipt.delivery_id);
     expect(receipt.anytime_bounds).toMatchObject({ lower_bound_L: 2, upper_bound_U: 2, stop_reason: "optimal_exhausted", encoder_fit_verified: true });
     expect(receipt.resource_vector.provider_calls).toBe(0);

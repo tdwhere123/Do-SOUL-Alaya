@@ -455,6 +455,7 @@ function prepareMembershipNavigation(context: ProjectionContext) {
       && projectionProgress.offset < snapshot.values.length
       ? context.navigation
         ?? cost.time("index", () => nativeNavigationProjection(state, snapshot.values, navigationMeter, input.observe_navigation)) : undefined;
+    const targetSlots = Math.max(1, Math.min(input.budget.page_budget, snapshot.values.length));
     orderedValues = selectTaskEvidencePageOrder({
       originState: context.preparation_origin,
       state,
@@ -465,7 +466,7 @@ function prepareMembershipNavigation(context: ProjectionContext) {
       meter: navigationMeter,
       cost,
       requestDigest: context.requestDigest,
-      reserveWorkForFraming: framingReserve(1)
+      reserveWorkForFraming: framingReserve(targetSlots) + targetSlots * (2 + MEMORY_PAYLOAD_READ_RESERVE) + Math.min(snapshot.values.length, 8)
     });
   } finally {
     payload.remainingMemoryBytes = navigationMeter.bytes;
