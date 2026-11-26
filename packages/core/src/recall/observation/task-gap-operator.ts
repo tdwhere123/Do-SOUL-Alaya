@@ -7,7 +7,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 
-const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}][\p{L}\p{N}'’_-]*/gu;
+const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}][\p{L}\p{N}'’]*/gu;
 
 export type DirectoryClueEntry = Readonly<{
   label: string; line: string; opening_quote?: string;
@@ -127,6 +127,22 @@ export function advanceTaskObservationSession(session: TaskObservationSession, s
   };
 }
 
+type CorpusTokenStats = Readonly<{ n: number; df: ReadonlyMap<string, number>; idf: (t: string) => number }>;
+
+function buildCorpusTokenStats(
+  exposures: readonly SourceExposureDescriptor[], directoryEntries: readonly DirectoryClueEntry[]
+): CorpusTokenStats {
+  const docs = [...exposures.map((e) => e.text), ...directoryEntries.map((d) => `${d.line} ${d.opening_quote ?? ""}`)];
+  const df = new Map<string, number>();
+  for (const doc of docs) for (const t of new Set(tokenizeNeutral(doc))) df.set(t, (df.get(t) ?? 0) + 1);
+  const n = docs.length;
+  return { n, df, idf: (t) => Math.log((n + 1) / ((df.get(t) ?? 0) + 1)) };
+}
+
+function idfScore(tokens: readonly string[], stats: CorpusTokenStats, keySet?: ReadonlySet<string>): number {
+  return tokens.reduce((s, t) => s + stats.idf(t) * (keySet?.has(t) ? 3 : 1), 0);
+}
+
 /** Single authoritative discovery helper shared by reducer and planner for unopened matching directory clues. */
 export function findUnopenedMatchingDirectoryClues(
   contract: TaskContract,
@@ -138,20 +154,22 @@ export function findUnopenedMatchingDirectoryClues(
 }> {
   const queryTokens = [...new Set((contract.query_tokens ?? []).map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0))];
   if (directoryEntries.length === 0 || queryTokens.length === 0) return { routable: [], unaddressable: [] };
+  const stats = buildCorpusTokenStats(exposures, directoryEntries);
   const exposedSlots = buildExposedSlotKeySet(exposures);
   const exposureWorkspaces = [...new Set(exposures.map((e) => e.workspace_id))];
-  const routable: Array<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[] }> = [];
+  const scored: Array<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[]; index: number }> = [];
   const unaddressable: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>> = [];
-  for (const entry of directoryEntries) {
+  directoryEntries.forEach((entry, index) => {
     const entryTokens = new Set(entry.tokens ?? tokenizeNeutral(`${entry.line} ${entry.opening_quote ?? ""}`));
     const matched = queryTokens.filter((qt) => entryTokens.has(qt));
-    if (matched.length === 0) continue;
+    if (matched.length === 0) return;
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces);
-    if ("reason" in resolved) { unaddressable.push(resolved); continue; }
-    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) continue;
-    routable.push({ entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, matched_tokens: matched });
-  }
-  return { routable, unaddressable };
+    if ("reason" in resolved) { unaddressable.push(resolved); return; }
+    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) return;
+    scored.push({ entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, matched_tokens: matched, index });
+  });
+  scored.sort((a, b) => idfScore(b.matched_tokens, stats) - idfScore(a.matched_tokens, stats) || a.index - b.index);
+  return { routable: scored.map((s) => ({ entry: s.entry, workspace_id: s.workspace_id, delivery_id: s.delivery_id, matched_tokens: s.matched_tokens })), unaddressable };
 }
 
 /** Single observation planner: preserves semantic_status verbatim and routes only to routable targets. */
@@ -168,9 +186,10 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
   const unaddressableClues: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>> = [];
   const gapsByKey = new Map<string, TaskObservationGap>();
   const settledSet = new Set(session.settled_action_keys);
+  const stats = buildCorpusTokenStats(input.exposures, input.directory_entries ?? []);
 
   if (input.reduction.semantic_status !== "model_conflict" && input.reduction.semantic_status !== "certified_complete") {
-    collectResidualObservationGaps(input, contract, settledSet, gapsByKey, unaddressableClues);
+    collectResidualObservationGaps(input, contract, settledSet, gapsByKey, unaddressableClues, stats);
     collectUnreadSpanGaps(input, contract, settledSet, gapsByKey);
     const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? []);
     unaddressableClues.push(...unopened.unaddressable);
@@ -197,7 +216,8 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
 
 function collectResidualObservationGaps(
   input: PlanTaskObservationsInput, contract: TaskContract, settledSet: ReadonlySet<string>,
-  gapsByKey: Map<string, TaskObservationGap>, unaddressableClues: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>>
+  gapsByKey: Map<string, TaskObservationGap>, unaddressableClues: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>>,
+  stats: CorpusTokenStats
 ): void {
   const obsById = new Map(input.observations.map((o) => [o.observation_id, o]));
   const queryTokenSet = new Set((contract.query_tokens ?? []).map((t) => t.toLowerCase()));
@@ -233,8 +253,9 @@ function collectResidualObservationGaps(
   }
 
   for (const item of items) {
+    const extracted = extractObservationAnchorTokens(item.obs, queryTokenSet);
     const action = selectRoutableAction({
-      obs: item.obs, distinction: item.distinction, anchorTokens: extractObservationAnchorTokens(item.obs, queryTokenSet),
+      obs: item.obs, distinction: item.distinction, anchorTokens: extracted.anchors, keySet: extracted.keySet, stats,
       directoryEntries: input.directory_entries ?? [], unreadByRoot, exposuresByPin, exposedSlots,
       exposureWorkspaces, settledSet, unaddressableClues
     });
@@ -265,26 +286,32 @@ function collectUnreadSpanGaps(
 
 function selectRoutableAction(params: Readonly<{
   obs: GroundedObservation; distinction: MissingDistinction; anchorTokens: readonly string[];
+  keySet: ReadonlySet<string>; stats: CorpusTokenStats;
   directoryEntries: readonly DirectoryClueEntry[]; unreadByRoot: ReadonlyMap<string, readonly UnreadSpanHint[]>;
   exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>; exposedSlots: ReadonlySet<string>;
   exposureWorkspaces: readonly string[]; settledSet: ReadonlySet<string>;
   unaddressableClues: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>>;
 }>): GapLegalAction | null {
-  const { obs, distinction, anchorTokens, directoryEntries, unreadByRoot, exposuresByPin, exposedSlots, exposureWorkspaces, settledSet, unaddressableClues } = params;
-  const candidates: GapLegalAction[] = [];
-
-  for (const entry of directoryEntries) {
+  const { obs, distinction, anchorTokens, keySet, stats, directoryEntries, unreadByRoot, exposuresByPin, exposedSlots, exposureWorkspaces, settledSet, unaddressableClues } = params;
+  const usable = stats.n >= 4 ? anchorTokens.filter((t) => keySet.has(t) || ((stats.df.get(t) ?? 0) * 2 < stats.n)) : anchorTokens;
+  const dirHits: Array<{ action: GapLegalAction; score: number; index: number }> = [];
+  directoryEntries.forEach((entry, index) => {
     const entryTokens = new Set(entry.tokens ?? tokenizeNeutral(`${entry.line} ${entry.opening_quote ?? ""}`));
-    const matched = anchorTokens.filter((t) => entryTokens.has(t.toLowerCase()));
-    if (matched.length === 0) continue;
+    const matched = usable.filter((t) => entryTokens.has(t.toLowerCase()));
+    if (matched.length === 0) return;
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces.length > 0 ? exposureWorkspaces : [obs.workspace_id]);
-    if ("reason" in resolved) { unaddressableClues.push(resolved); continue; }
-    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) continue;
-    candidates.push(GapLegalActionSchema.parse({
-      kind: "open_directory_entry", label: entry.label, matched_tokens: matched,
-      target: { kind: "delivery_slot", workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, label: entry.label }
-    }));
-  }
+    if ("reason" in resolved) { unaddressableClues.push(resolved); return; }
+    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) return;
+    dirHits.push({
+      action: GapLegalActionSchema.parse({
+        kind: "open_directory_entry", label: entry.label, matched_tokens: matched,
+        target: { kind: "delivery_slot", workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, label: entry.label }
+      }),
+      score: idfScore(matched, stats, keySet), index
+    });
+  });
+  dirHits.sort((a, b) => b.score - a.score || a.index - b.index);
+  const candidates: GapLegalAction[] = dirHits.map((h) => h.action);
 
   const obsPinExposures = exposuresByPin.get(canonicalJson([obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest])) ?? [];
   const obsUnread = (unreadByRoot.get(obs.root_id) ?? []).filter(
@@ -412,19 +439,21 @@ function groupUnreadByRoot(hints: readonly UnreadSpanHint[]): Map<string, Unread
   return map;
 }
 
-function extractObservationAnchorTokens(obs: GroundedObservation, queryTokenSet: ReadonlySet<string>): readonly string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const push = (raw: string): void => {
-    const trimmed = raw.trim(), lower = trimmed.toLowerCase();
-    if (trimmed.length === 0 || queryTokenSet.has(lower) || seen.has(lower)) return;
-    seen.add(lower);
-    out.push(trimmed);
+function extractObservationAnchorTokens(
+  obs: GroundedObservation, queryTokenSet: ReadonlySet<string>
+): Readonly<{ anchors: readonly string[]; keySet: ReadonlySet<string> }> {
+  const seen = new Set<string>(), anchors: string[] = [], keySet = new Set<string>();
+  const push = (tok: string, asKey: boolean): void => {
+    if (tok.length === 0 || queryTokenSet.has(tok) || seen.has(tok)) return;
+    seen.add(tok); anchors.push(tok); if (asKey) keySet.add(tok);
   };
-  if (obs.canonical_key !== undefined) push(obs.canonical_key);
-  for (const key of obs.compatibility_keys) push(key);
-  for (const tok of tokenizeNeutral(obs.verbatim_text)) push(tok);
-  return out;
+  const take = (text: string | undefined, asKey: boolean): void => {
+    if (text !== undefined) for (const tok of tokenizeNeutral(text)) push(tok, asKey);
+  };
+  take(obs.canonical_key, true);
+  for (const key of obs.compatibility_keys) take(key, true);
+  take(obs.verbatim_text, false);
+  return { anchors, keySet };
 }
 
 function tokenizeNeutral(text: string): readonly string[] {

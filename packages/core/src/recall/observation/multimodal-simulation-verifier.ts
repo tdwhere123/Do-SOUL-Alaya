@@ -36,8 +36,7 @@ const CROP = "scope_invalidated:crop_truncated", CLOCK = "scope_invalidated:cloc
 const SNAP = "scope_invalidated:snapshot_pin_mismatch", LOSSY = "scope_invalidated:lossy_projection_without_fallback";
 const UNCOV = "scope_invalidated:uncovered_observations", RES = "scope_invalidated:resolution_degraded";
 const INCOMP = "scope_invalidated:incomplete_multimodal_domain", TREE = "exploration_unsafe:backup_tree_unverified";
-const rootPinKey = (ws: string, rootId: string, ver?: string, dig?: string): string =>
-  ver === undefined ? JSON.stringify([ws, rootId]) : JSON.stringify([ws, rootId, ver, dig ?? null]);
+const rootPinKey = (ws: string, rootId: string, ver?: string, dig?: string): string => ver === undefined ? JSON.stringify([ws, rootId]) : JSON.stringify([ws, rootId, ver, dig ?? null]);
 function computeReferenceClosure(
   startFrame: number, endFrame: number, totalFrames: number, edges: readonly (readonly [number, number])[]
 ): ReadonlySet<number> {
@@ -64,8 +63,7 @@ function computeReferenceClosure(
   }
   return closure;
 }
-const listedTargets = (item: MultimodalBundleItem, reqs: readonly MultimodalObservationRequirement[]): TypedEvidenceLocator[] =>
-  [item.required_target_locator, ...reqs.map((r) => r.required_locator)].filter((t): t is TypedEvidenceLocator => t !== undefined);
+const listedTargets = (item: MultimodalBundleItem, reqs: readonly MultimodalObservationRequirement[]): TypedEvidenceLocator[] => [item.required_target_locator, ...reqs.map((r) => r.required_locator)].filter((t): t is TypedEvidenceLocator => t !== undefined);
 function checkImageCropItem(
   loc: ImageCropLocator, item: MultimodalBundleItem, reqs: readonly MultimodalObservationRequirement[], reasons: string[]
 ): boolean {
@@ -128,15 +126,15 @@ function verifyItemPhysical(
     const vRes = checkVideoSegmentItem(effectiveLoc, item, pin, reqs, reasons, domainClock);
     return vRes.ok ? { ok: true, effectiveLocator: effectiveLoc, missingVideoPreds: vRes.missingPreds, deliveredVideoFrames: vRes.deliveredFrames } : { ok: false };
   }
+  if ((pin?.expected_clock_rate_hz ?? item.expected_clock_rate_hz) !== undefined || reqs.some((r) => r.expected_clock_rate_hz !== undefined || (r.required_reference_edges?.length ?? 0) > 0) || (pin?.required_reference_edges?.length ?? 0) > 0) { reasons.push(CLOCK); return { ok: false }; }
+  if ((item.required_min_scale_permille ?? 0) > 0 || reqs.some((r) => (r.required_min_scale_permille ?? 0) > 0)) { reasons.push(RES); return { ok: false }; }
   for (const t of listedTargets(item, reqs)) {
     if (t.modality !== "text_utf8_span" || effectiveLoc.start_byte > t.start_byte || effectiveLoc.end_byte < t.end_byte) { reasons.push(UNCOV); return { ok: false }; }
   }
   return { ok: true, effectiveLocator: effectiveLoc };
 }
 const spanInterval = (span: IssuedSpanEntry, workspaceId?: string): PhysicalByteInterval => ({
-  ...(workspaceId === undefined && span.workspace_id === undefined ? {} : { workspace_id: span.workspace_id ?? workspaceId }),
-  root_id: span.root_id, source_version: span.source_version, content_digest: span.content_digest, start_byte: span.abs_start, end_byte: span.abs_end
-});
+  ...(workspaceId === undefined && span.workspace_id === undefined ? {} : { workspace_id: span.workspace_id ?? workspaceId }), root_id: span.root_id, source_version: span.source_version, content_digest: span.content_digest, start_byte: span.abs_start, end_byte: span.abs_end });
 const collectObsIntervals = (obs: GroundedObservation, validLocs: readonly TypedEvidenceLocator[]): PhysicalByteInterval[] =>
   validLocs.flatMap((loc) => loc.modality === "text_utf8_span"
     ? [{ workspace_id: obs.workspace_id, root_id: obs.root_id, source_version: obs.source_version, content_digest: obs.content_digest, start_byte: loc.start_byte, end_byte: loc.end_byte }]
@@ -158,8 +156,7 @@ function isFullImageDomainCovered(crops: readonly ImageCropLocator[], w: number,
   }
   return true;
 }
-const isFullVideoDomainCovered = (expectedTotal: number, frames: ReadonlySet<number>): boolean =>
-  expectedTotal > 0 && frames.size >= expectedTotal && Array.from({ length: expectedTotal }, (_, f) => frames.has(f)).every(Boolean);
+const isFullVideoDomainCovered = (expectedTotal: number, frames: ReadonlySet<number>): boolean => expectedTotal > 0 && frames.size >= expectedTotal && Array.from({ length: expectedTotal }, (_, f) => frames.has(f)).every(Boolean);
 type RootDomain = { modality?: TypedEvidenceLocator["modality"]; w?: number; h?: number; frames?: number; clock?: number; reason?: string; authoritative?: boolean };
 function absorbPin(d: RootDomain, p: MultimodalSourcePin): void {
   const w = p.expected_image_width, h = p.expected_image_height;
@@ -201,7 +198,7 @@ function buildRootDomains(input: VerifyMultimodalBundleInput, bundle: Multimodal
   for (const p of bundle.pinned_sources ?? []) absorbPin(of(rootPinKey(p.workspace_id ?? bundle.workspace_id, p.root_id, p.source_version, p.content_digest)), p);
   for (const item of bundle.items) {
     const d = of(rootPinKey(item.workspace_id ?? bundle.workspace_id, item.root_id, item.source_version, item.content_digest));
-    absorbLocator(d, item.locator); absorbLocator(d, item.raw_fallback_locator); absorbLocator(d, item.required_target_locator);
+    absorbLocator(d, item.projection_fidelity === "lossy_with_raw_fallback" && item.raw_fallback_locator !== undefined ? item.raw_fallback_locator : item.locator); absorbLocator(d, item.required_target_locator);
   }
   const obsById = new Map(input.observations.map((o) => [o.observation_id, o] as const));
   for (const req of input.observation_requirements ?? []) {
@@ -325,8 +322,8 @@ function scanBundleItems(
   for (const item of bundle.items) {
     const itemWs = item.workspace_id ?? bundle.workspace_id;
     const rKey = rootPinKey(itemWs, item.root_id, item.source_version, item.content_digest), pinKey = rootPinKey(itemWs, item.root_id);
-    if (item.locator.modality !== "text_utf8_span" || item.raw_fallback_locator?.modality === "image_crop" || item.raw_fallback_locator?.modality === "video_segment" ||
-      item.required_target_locator?.modality === "image_crop" || item.required_target_locator?.modality === "video_segment") nonTextPresent.add(rKey);
+    const carrier = item.projection_fidelity === "lossy_with_raw_fallback" && item.raw_fallback_locator !== undefined ? item.raw_fallback_locator : item.locator;
+    if (carrier.modality !== "text_utf8_span" || item.required_target_locator?.modality === "image_crop" || item.required_target_locator?.modality === "video_segment") nonTextPresent.add(rKey);
     const rootFail = failedPinKeys.get(pinKey) ?? domains.get(rKey)?.reason;
     if (item.observation_ids.length === 0) {
       if (rootFail !== undefined) { invalidations.push(rootFail); failedRoots.add(rKey); }
@@ -376,7 +373,8 @@ function classifyRecoverable(
   const recoverableIds: string[] = [], unrecoverableIds: string[] = [], recoverableObs: GroundedObservation[] = [];
   for (const st of obsStates) {
     const reqs = reqsByObs.get(st.obs.observation_id) ?? [], texts = unboundTexts.get(st.obsRootKey) ?? [];
-    const nonTextReq = reqs.some((r) => r.required_locator !== undefined && r.required_locator.modality !== "text_utf8_span");
+    const nonTextReq = reqs.some((r) => (r.required_locator !== undefined && r.required_locator.modality !== "text_utf8_span") || r.expected_clock_rate_hz !== undefined || (r.required_reference_edges?.length ?? 0) > 0 || (r.required_min_scale_permille ?? 0) > 0);
+    if (st.validLocs.length === 0 && texts.length > 0) { if (reqs.some((r) => r.expected_clock_rate_hz !== undefined || (r.required_reference_edges?.length ?? 0) > 0)) st.obsReasons.push(CLOCK); if (reqs.some((r) => (r.required_min_scale_permille ?? 0) > 0)) st.obsReasons.push(RES); }
     const reqsCovered = reqs.every((r) => {
       const loc = r.required_locator;
       return loc === undefined || (loc.modality === "text_utf8_span" && texts.some((l) => l.modality === "text_utf8_span" && l.start_byte <= loc.start_byte && loc.end_byte <= l.end_byte));

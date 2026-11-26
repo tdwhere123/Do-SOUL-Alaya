@@ -563,4 +563,33 @@ describe("WP4a multimodal contracts, isomorphic simulation & safety verifier", (
     expect(text.reduction.semantic_status).toBe("certified_complete");
     expect(text.reduction.task_answer_bounds).toEqual({ min: 1, max: 1, singleton_answer: 1 });
   });
+  it("certifies OCR lossy_with_raw_fallback onto an image domain and rejects text CLOCK demands", () => {
+    const g = buildIsomorphicGraph(), expA = g.exps[0]!, o1 = g.obs[0]!;
+    const imgLoc = { modality: "image_crop" as const, x_start: 0, x_end: 50, y_start: 0, y_end: 50, image_width: 50, image_height: 50, resolution_scale_permille: 1000 };
+    const imgExp: SourceExposureDescriptor = { ...expA, locator: imgLoc };
+    const pinA = { workspace_id: expA.workspace_id, root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest, byte_length: expA.end_byte };
+    const singleRoot: TaskContract = { ...g.contract, declared_scope: { domain_id: "dom-wp4", scope_kind: "frozen_authorized_subset", authorized_inventory_pins: [pinA] } };
+    const ocr = verifyMultimodalBundleSufficiency({
+      contract: singleRoot, observations: [o1], scope_certificate: makeClosedScope([imgExp], [o1]), exposures: [imgExp],
+      bundle: { bundle_id: "b-ocr-cx13", workspace_id: "ws-wp4", items: [{
+        item_id: "ocr1", root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest,
+        projection_fidelity: "lossy_with_raw_fallback", observation_ids: [o1.observation_id],
+        locator: { modality: "text_utf8_span", start_byte: 0, end_byte: expA.end_byte }, raw_fallback_locator: imgLoc
+      }] }
+    });
+    expect(ocr.invalidation_reasons).toEqual([]);
+    expect(ocr.reduction.semantic_status).toBe("certified_complete");
+    expect(ocr.reduction.task_answer_bounds).toEqual({ min: 1, max: 1, singleton_answer: 1 });
+    const textLoc = { modality: "text_utf8_span" as const, start_byte: 0, end_byte: expA.end_byte };
+    const textItem = (id: string, obsIds: readonly string[]): MultimodalBundleItem =>
+      ({ item_id: id, root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest, projection_fidelity: "lossless_exact", observation_ids: obsIds, locator: textLoc });
+    const clockReq = [{ observation_id: o1.observation_id, expected_clock_rate_hz: 30 }];
+    const clockBase = { contract: singleRoot, observations: [o1], scope_certificate: makeClosedScope([expA], [o1]), exposures: [expA], observation_requirements: clockReq };
+    const boundClock = verifyMultimodalBundleSufficiency({ ...clockBase, bundle: { bundle_id: "b-text-clock-bound", workspace_id: "ws-wp4", items: [textItem("t1", [o1.observation_id])] } });
+    expect(boundClock.invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
+    expect(boundClock.reduction.semantic_status).toBe("partial_with_bounds");
+    const unboundClock = verifyMultimodalBundleSufficiency({ ...clockBase, bundle: { bundle_id: "b-text-clock-unbound", workspace_id: "ws-wp4", items: [textItem("t1", [])] } });
+    expect(unboundClock.invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
+    expect(unboundClock.reduction.semantic_status).toBe("partial_with_bounds");
+  });
 });

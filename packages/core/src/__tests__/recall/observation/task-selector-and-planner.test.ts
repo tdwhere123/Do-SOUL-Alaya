@@ -273,4 +273,49 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(() => checkObservationReservation(midSess, Number.MAX_VALUE)).toThrow();
     expect(() => advanceTaskObservationSession(midSess, { action_key: "a2", cost: Number.MAX_VALUE, outcome: "observed" })).toThrow();
   });
+
+  it("ranks 60159905 directory separators by local-corpus IDF: R22 then R20", () => {
+    const fillers = Array.from({ length: 9 }, (_, i) => makeExp(`p1-${i}`, `User: I want to go to a gathering ${i}.`, `del-p1-${i}`, `P${i}`));
+    const r02 = makeExp("p1-r02", "User: I want to go to a dinner. At Alex place yesterday we had a potluck, and at Mike place I want to go to a BBQ and football.", "del-r02", "R02");
+    const exposures = [...fillers, r02];
+    const cat = catWith(r02, ["Alex place yesterday", "yesterday", "Mike place I want to go to a BBQ and football"]);
+    const alexRes = admitGroundedObservation(cat, {
+      observation_id: "ev-alex", task_revision: "rev-plan", root_id: r02.root_id, source_version: r02.source_version, content_digest: r02.content_digest,
+      mention_span_id: requireHostSpan(cat, "Alex place yesterday").span_id, canonical_key: "dinner-party-alex",
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "interval", start_iso: "2023-05-20T00:00:00Z", end_iso: "2023-05-20T23:59:59Z", time_span_id: requireHostSpan(cat, "yesterday").span_id }
+    });
+    const mikeRes = admitGroundedObservation(cat, {
+      observation_id: "ev-mike", task_revision: "rev-plan", root_id: r02.root_id, source_version: r02.source_version, content_digest: r02.content_digest,
+      mention_span_id: requireHostSpan(cat, "Mike place I want to go to a BBQ and football").span_id,
+      canonical_key: "dinner-party-mike", compatibility_keys: ["Mike", "BBQ", "football"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (alexRes.status !== "admitted" || mikeRes.status !== "admitted") throw new Error("admit failed");
+    const alexObs = alexRes.observation, mikeObs = mikeRes.observation;
+    if (alexObs.temporal_reading.kind !== "interval") throw new Error("expected dated alex");
+    const contract: TaskContract = {
+      ...contractFor({ kind: "exact_count" }),
+      query_tokens: ["attended", "dinner", "party", "parties"],
+      temporal_requirement: { kind: "within_window", start_iso: "2023-05-01T00:00:00Z", end_iso: "2023-05-31T23:59:59Z", interpretation_clock: "2023-05-31T23:59:59Z" }
+    };
+    const dir = [
+      { label: "R11", delivery_id: "del-r11", line: "I want to go to a dinner parties at Sarah place undated" },
+      { label: "R12", delivery_id: "del-r12", line: "games trivia board" },
+      { label: "R20", delivery_id: "del-r20", line: "attended dinner party Italian feast at Sarah place last week" },
+      { label: "R22", delivery_id: "del-r22", line: "BBQ football at Mike place two weeks ago" }
+    ];
+    const red1 = reduceTaskEvidence({ contract, observations: [alexObs, mikeObs], exposures, directory_entries: dir });
+    const plan1 = planTaskObservations({ contract, reduction: red1, observations: [alexObs, mikeObs], exposures, directory_entries: dir });
+    expect(plan1.gaps[0]?.missing_distinction).toBe("temporal_qualification");
+    expect(plan1.gaps[0]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "R22" });
+    const sess = advanceTaskObservationSession(
+      createTaskObservationSession({ total_budget: 10, max_steps: 5 }),
+      { action_key: plan1.gaps[0]!.action_key, cost: 1, outcome: "observed" }
+    );
+    const mikeDated = { ...mikeObs, temporal_reading: { kind: "interval" as const, start_iso: "2023-05-07T00:00:00Z", end_iso: "2023-05-07T23:59:59Z", time_span: alexObs.temporal_reading.time_span } };
+    const red2 = reduceTaskEvidence({ contract, observations: [alexObs, mikeDated], exposures, directory_entries: dir });
+    const plan2 = planTaskObservations({ contract, reduction: red2, observations: [alexObs, mikeDated], exposures, directory_entries: dir, session: sess });
+    expect(plan2.gaps[0]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "R20" });
+  });
 });
