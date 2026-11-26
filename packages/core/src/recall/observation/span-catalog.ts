@@ -36,10 +36,7 @@ export function issueHostSpanCatalog(
   meter?: SourceSemanticResourceLedger
 ): HostSpanCatalog {
   const parsed = SourceExposureDescriptorSchema.parse(exposureInput);
-  const exposure: SourceExposureDescriptor = {
-    ...parsed,
-    locator: parsed.locator ?? { modality: "text_utf8_span", start_byte: parsed.start_byte, end_byte: parsed.end_byte }
-  };
+  const exposure: SourceExposureDescriptor = parsed;
   meter?.retain(exposure, "host span catalog exposure");
   const bytes = Buffer.from(exposure.text, "utf8");
   const byRange = new Map<string, IssuedSpanEntry>();

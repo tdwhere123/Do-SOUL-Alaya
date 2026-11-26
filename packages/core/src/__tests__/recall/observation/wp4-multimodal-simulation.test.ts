@@ -527,4 +527,40 @@ describe("WP4a multimodal contracts, isomorphic simulation & safety verifier", (
       bundle: { bundle_id: "b-pin-ver", workspace_id: "ws-wp4", pinned_sources: [{ root_id: expA.root_id, source_version: "v-other", content_digest: expA.content_digest }], items: [] }
     }).invalidation_reasons).toContain("scope_invalidated:snapshot_pin_mismatch");
   });
+  it("rejects full image_crop and video_segment against an explicit text_utf8_span exposure and certifies covering text", () => {
+    const g = buildIsomorphicGraph(), expA = g.exps[0]!, o1 = g.obs[0]!;
+    expect(expA.locator).toBeUndefined();
+    const textLoc = { modality: "text_utf8_span" as const, start_byte: 0, end_byte: expA.end_byte };
+    const typedExp = issueHostSpanCatalog({ ...expA, locator: textLoc }).exposure;
+    expect(typedExp.locator).toEqual(textLoc);
+    const pinA = { workspace_id: expA.workspace_id, root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest, byte_length: expA.end_byte };
+    const singleRoot: TaskContract = { ...g.contract, declared_scope: { domain_id: "dom-wp4", scope_kind: "frozen_authorized_subset", authorized_inventory_pins: [pinA] } };
+    const base = { contract: singleRoot, observations: [o1], scope_certificate: makeClosedScope([typedExp], [o1]), exposures: [typedExp] };
+    const item = (over: Pick<MultimodalBundleItem, "item_id" | "locator"> & Partial<MultimodalBundleItem>): MultimodalBundleItem =>
+      ({ root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest, projection_fidelity: "lossless_exact", observation_ids: [o1.observation_id], ...over });
+    const img32 = { modality: "image_crop" as const, x_start: 0, x_end: 32, y_start: 0, y_end: 32, image_width: 32, image_height: 32, resolution_scale_permille: 1000 };
+    const crop = verifyMultimodalBundleSufficiency({
+      ...base, bundle: { bundle_id: "b-typed-text-img", workspace_id: "ws-wp4",
+        pinned_sources: [{ root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest, expected_image_width: 32, expected_image_height: 32 }],
+        items: [item({ item_id: "i1", locator: img32 })] }
+    });
+    expect(crop.invalidation_reasons).toContain("scope_invalidated:crop_truncated");
+    expect(crop.recoverable_observation_ids).toEqual([]);
+    expect(crop.reduction.semantic_status).toBe("partial_with_bounds");
+    expect(crop.reduction.task_answer_bounds.singleton_answer).toBeUndefined();
+    const fullVid = { modality: "video_segment" as const, start_frame: 0, end_frame: 5, total_frames: 5, clock_rate_hz: 30, reference_closure_frames: [0, 1, 2, 3, 4] };
+    const vid = verifyMultimodalBundleSufficiency({
+      ...base, bundle: { bundle_id: "b-typed-text-vid", workspace_id: "ws-wp4",
+        pinned_sources: [{ root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest, expected_clock_rate_hz: 30, expected_total_frames: 5 }],
+        items: [item({ item_id: "v1", delivered_decode_frames: [0, 1, 2, 3, 4], locator: fullVid })] }
+    });
+    expect(vid.invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
+    expect(vid.reduction.semantic_status).toBe("partial_with_bounds");
+    const text = verifyMultimodalBundleSufficiency({
+      ...base, bundle: { bundle_id: "b-typed-text-ok", workspace_id: "ws-wp4", items: [item({ item_id: "t1", locator: textLoc })] }
+    });
+    expect(text.invalidation_reasons).toEqual([]);
+    expect(text.reduction.semantic_status).toBe("certified_complete");
+    expect(text.reduction.task_answer_bounds).toEqual({ min: 1, max: 1, singleton_answer: 1 });
+  });
 });
