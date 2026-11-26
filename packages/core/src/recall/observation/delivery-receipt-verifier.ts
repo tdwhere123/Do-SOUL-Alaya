@@ -26,6 +26,7 @@ import {
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { mergeVersionedPhysicalIntervals, versionedPinKey } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
+import { hasInformativeTaskAnswerBound } from "./task-answer-resolution.js";
 import {
   findUnopenedMatchingDirectoryClues,
   planTaskObservations,
@@ -187,6 +188,7 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     dropped_or_stale_observation_ids: [...droppedObsIds].sort(),
     unopened_directory_labels: [...unopenedLabels],
     semantic_status: reduction.semantic_status,
+    has_informative_bound: reduction.has_informative_bound,
     execution_status: plan.execution_status,
     observed_count_bounds: reduction.observed_count_bounds,
     task_answer_bounds: reduction.task_answer_bounds,
@@ -468,11 +470,13 @@ function applyPostDecodeRevocation(
   if (hasDroppedEdgeOrGuard && !assumptions.includes("scope_invalidated:dropped_edge_or_guard")) assumptions.push("scope_invalidated:dropped_edge_or_guard");
   if (reduction.semantic_status !== "certified_complete") return { ...reduction, scope_status: "open", certificate_assumptions: assumptions };
   const { singleton_answer: _singleton, ...restBounds } = reduction.task_answer_bounds;
+  const bounds = { ...restBounds, max: taskEvidence.contract.objective.kind === "at_least_k" ? restBounds.max : "unbounded" as const };
   return {
     ...reduction,
     semantic_status: "partial_with_bounds",
     scope_status: "open",
-    task_answer_bounds: { ...restBounds, max: taskEvidence.contract.objective.kind === "at_least_k" ? restBounds.max : "unbounded" },
+    task_answer_bounds: bounds,
+    has_informative_bound: hasInformativeTaskAnswerBound("partial_with_bounds", bounds),
     certificate_assumptions: assumptions
   };
 }

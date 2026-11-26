@@ -179,6 +179,7 @@ export const TaskDeliveryReceiptSchema = z
     dropped_or_stale_observation_ids: z.array(BoundedIdSchema).readonly(),
     unopened_directory_labels: z.array(BoundedIdSchema).readonly(),
     semantic_status: SemanticStatusSchema,
+    has_informative_bound: z.boolean(),
     execution_status: TaskExecutionStatusSchema,
     observed_count_bounds: ObservedCountBoundsSchema,
     task_answer_bounds: TaskAnswerBoundsSchema,

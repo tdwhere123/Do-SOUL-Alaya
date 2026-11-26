@@ -9,7 +9,9 @@ import {
   type TaskContract
 } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
+import { bruteForcePackOracle } from "./pack-selection-oracle.js";
 import {
+  admitGroundedEqualityEdge,
   admitGroundedObservation,
   computeExtractionCoverageDigest,
   computeInventoryManifestDigest,
@@ -66,6 +68,98 @@ function contractFor(objective: TaskContract["objective"]): TaskContract {
 
 describe("WP3 Dominance Signature & Subtree Cost Bound Soundness", () => {
   const meter = () => new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 });
+
+  it("selects the three plausible mentions ahead of a blind incumbent with three distractors", () => {
+    const ids = ["R03", "R04", "R17", "R02", "R20", "R22"];
+    const exposures = ids.map((id) => makeExp(id, `pet ${id}`));
+    const observations = exposures.map((exp, i) => admitObs(catWith(exp, [exp.text]), exp.root_id, exp.text, i < 3 ? "false" : "unknown"));
+    const candidates = exposures.map((exp, i): PackCandidatePassage => ({
+      candidate_id: exp.root_id, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+      intervals: [{ workspace_id: exp.workspace_id, root_id: exp.root_id, source_version: exp.source_version,
+        content_digest: exp.content_digest, start_byte: 0, end_byte: exp.end_byte }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: i
+    }));
+    for (const objective of [{ kind: "exact_count" }, { kind: "at_least_k", threshold_k: 3 }, { kind: "open_qa" }] as const) {
+      const task_context = { contract: contractFor(objective), observations };
+      const oracle = bruteForcePackOracle(candidates, 3, 100, task_context);
+      const result = selectJointIntervalUnionPack({
+        candidates, task_context, max_slots: 3, max_source_bytes: 100, incumbent_candidate_ids: ids.slice(0, 3), meter: meter()
+      });
+      expect(result.status).toBe("optimal");
+      expect([...result.selected_candidate_ids].sort()).toEqual(oracle.bestIds);
+      expect(result.selected_candidate_ids).toEqual(["R02", "R20", "R22"]);
+      expect(result.certified_min_distinct).toBe(0);
+      expect(result.certified_max_distinct).toBe(3);
+    }
+  });
+
+  it("prefers temporally grounded evidence at equal open bounds and preserves the better incumbent prefix", () => {
+    const exposures = ["undated", "dated", "later", "blind"].map((id) => makeExp(id, `pet ${id} today`));
+    const day = "2026-01-02T00:00:00Z";
+    const observations = exposures.map((exp, i): GroundedObservation => {
+      const sub = `pet ${exp.root_id}`;
+      const cat = catWith(exp, [sub, "today"]);
+      const obs = admitObs(cat, exp.root_id, sub, i === 3 ? "false" : "unknown");
+      return i === 0 ? obs : { ...obs, temporal_reading: {
+        kind: "interval", start_iso: day, end_iso: day, time_span: requireHostSpan(cat, "today")
+      } };
+    });
+    const candidates = exposures.map((exp, i): PackCandidatePassage => ({
+      candidate_id: exp.root_id, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+      intervals: [{ workspace_id: exp.workspace_id, root_id: exp.root_id, source_version: exp.source_version,
+        content_digest: exp.content_digest, start_byte: 0, end_byte: exp.end_byte }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: i
+    }));
+    const contract: TaskContract = {
+      ...contractFor({ kind: "exact_count" }),
+      temporal_requirement: {
+        kind: "within_window", start_iso: "2026-01-01T00:00:00Z", end_iso: "2026-01-03T00:00:00Z",
+        interpretation_clock: "2026-01-03T00:00:00Z"
+      }
+    };
+    const task_context = { contract, observations };
+    const oracle = bruteForcePackOracle(candidates, 2, 100, task_context);
+    const result = selectJointIntervalUnionPack({ candidates, task_context, max_slots: 2, max_source_bytes: 100, meter: meter() });
+    expect([...result.selected_candidate_ids].sort()).toEqual(oracle.bestIds);
+    expect(result.selected_candidate_ids).toEqual(["dated", "later"]);
+    const interrupted = selectJointIntervalUnionPack({
+      candidates, task_context, max_slots: 2, max_source_bytes: 100, incumbent_candidate_ids: ["dated", "blind"],
+      cancelled: () => true, meter: meter()
+    });
+    expect(interrupted.anytime_bounds?.stop_reason).toBe("cancelled");
+    expect(interrupted.selected_candidate_ids).toEqual(["dated"]);
+  });
+
+  it("keeps a subtree that can combine time and realization across an equality edge", () => {
+    const exposures = [makeExp("outside", "pet A yesterday"), makeExp("planned", "pet B today")];
+    const cats = [catWith(exposures[0]!, ["pet A", "yesterday"]), catWith(exposures[1]!, ["pet B", "today"])];
+    const observations = cats.map((cat, i): GroundedObservation => {
+      const obs = admitObs(cat, `obs-${i}`, i === 0 ? "pet A" : "pet B");
+      const day = i === 0 ? "2026-01-01T00:00:00Z" : "2026-01-02T00:00:00Z";
+      return { ...obs, realization_state: i === 0 ? "realized_current" : "planned_or_hypothetical",
+        temporal_reading: { kind: "interval", start_iso: day, end_iso: day, time_span: requireHostSpan(cat, i === 0 ? "yesterday" : "today") } };
+    });
+    const eq = admitGroundedEqualityEdge({
+      edge_id: "eq-a-b", left_observation_id: "obs-0", right_observation_id: "obs-1", epistemic_status: "structural_exact"
+    }, observations, cats);
+    const candidates = exposures.map((exp, i): PackCandidatePassage => ({
+      candidate_id: exp.root_id, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+      intervals: [{ workspace_id: exp.workspace_id, root_id: exp.root_id, source_version: exp.source_version,
+        content_digest: exp.content_digest, start_byte: 0, end_byte: exp.end_byte }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: i
+    }));
+    const task_context: PackTaskContext = {
+      contract: { ...contractFor({ kind: "exact_count" }), temporal_requirement: {
+        kind: "within_window", start_iso: "2026-01-02T00:00:00Z", end_iso: "2026-01-03T00:00:00Z",
+        interpretation_clock: "2026-01-03T00:00:00Z"
+      } },
+      observations, equality_edges: [eq]
+    };
+    const result = selectJointIntervalUnionPack({ candidates, task_context, max_slots: 2, max_source_bytes: 100, meter: meter() });
+    expect([...result.selected_candidate_ids].sort()).toEqual(bruteForcePackOracle(candidates, 2, 100, task_context).bestIds);
+    expect(result.certified_min_distinct).toBe(1);
+    expect(result.certified_max_distinct).toBe(1);
+  });
 
   it("preserves workspace-pinned A1 with shared suffix C3 on r1, and normalizes +08:00 vs Z instants", () => {
     const pinR1 = { workspace_id: "ws-dom", root_id: "r1", source_version: "v1", content_digest: "dig-r1" };

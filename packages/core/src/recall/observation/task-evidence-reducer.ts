@@ -2,15 +2,15 @@ import {
   ScopeCertificateSchema, TaskContractSchema, canonicalJson,
   type EvidenceConflictRecord, type GroundedDifferenceEdge, type GroundedEqualityEdge,
   type GroundedObservation, type GuardConstraint, type PhysicalByteInterval,
-  type PremiseGuardExpr, type QualificationResidual, type ScopeCertificate,
+  type QualificationResidual, type ScopeCertificate, type SemanticStatus,
   type SourceExposureDescriptor, type SourceSemanticResourceLedger,
-  type TaskAnswerBounds, type TaskContract, type TaskEvidenceReduction
+  type TaskContract, type TaskEvidenceReduction
 } from "@do-soul/alaya-protocol";
 import { buildReducedAdjacency, computeChromaticLowerBound, computeConservativeGraphBounds } from "./chromatic-bound.js";
 import { validateScopeCertificate, type ScopeValidation } from "./dred-evidence-revision.js";
-import { evalGuard, evalGuard3, prepareGuardWorldModel, type GuardWorldModel } from "./guard-model.js";
+import { addRelationRetractionGuards, collectEvidenceGuards, evalGuard, evalGuard3, prepareGuardWorldModel, type GuardWorldModel } from "./guard-model.js";
 import {
-  evaluateComponentQualifications, evaluateSingleObservationQualification,
+  evaluateComponentQualifications, evaluateSingleObservationQualification, evaluateTemporalReading,
   evaluateWorldLatest, findMaxTimestamp, hasStructuralSubgraphConflict,
   partitionObservationsByEquality, type ComponentEvaluation, type WorldEvalContext
 } from "./mention-component-contraction.js";
@@ -18,6 +18,7 @@ import {
   inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals
 } from "./physical-interval-coverage.js";
+import { hasInformativeTaskAnswerBound, resolveObjectiveAnswer } from "./task-answer-resolution.js";
 import { findUnopenedMatchingDirectoryClues, type DirectoryClueEntry } from "./task-gap-operator.js";
 
 export type ReduceTaskEvidenceInput = Readonly<{
@@ -47,16 +48,22 @@ type WorldOutcome = Readonly<{
   min: number;
   max: number;
   bound_status: "exact_chromatic" | "clique_lower_bound";
-  has_tentative_conflict: boolean;
   canonical_set: readonly string[] | null;
   latest_state: string | null;
   has_undated_or_dominant_unknown_latest: boolean;
   latest_tie_ids: readonly string[];
   residual: QualificationResidual;
+  temporally_grounded_ids: readonly string[];
 }>;
+
+type ReductionWithGrounding = Readonly<{ reduction: TaskEvidenceReduction; temporal_grounded_count: number }>;
 
 /** Single semantic authority reducing TaskContract, grounded observations, E/Delta edges, guards, and ScopeCertificate. */
 export function reduceTaskEvidence(input: ReduceTaskEvidenceInput): TaskEvidenceReduction {
+  return reduceTaskEvidenceWithGrounding(input).reduction;
+}
+
+export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput): ReductionWithGrounding {
   const contract = TaskContractSchema.parse(input.contract);
   const scopeCert = ScopeCertificateSchema.parse(input.scope_certificate ?? { status: "open" });
   const eqEdges = input.equality_edges ?? [];
@@ -66,22 +73,26 @@ export function reduceTaskEvidence(input: ReduceTaskEvidenceInput): TaskEvidence
 
   const instanceObs = input.observations.filter((o) => o.observation_kind === "instance_mention");
   const defaultWs = inferDefaultWorkspaceId(input.observations, contract.declared_scope.authorized_inventory_pins);
-  const visible = filterVisibleEvidence(instanceObs, eqEdges, diffEdges, guardConstraints, input.delivered_intervals, defaultWs);
+  const visibleEvidence = filterVisibleEvidence(instanceObs, eqEdges, diffEdges, guardConstraints, input.delivered_intervals, defaultWs);
   const unopenedDirs = findUnopenedMatchingDirectoryClues(contract, input.exposures ?? [], input.directory_entries ?? []);
   const unopenedClueCount = Math.max(input.unopened_clue_count ?? 0, unopenedDirs.routable.length);
   const unreadSpanCount = input.unread_span_count ?? 0;
-  const maxQualTs = findMaxTimestamp(visible.observations, contract);
+  const maxQualTs = findMaxTimestamp(visibleEvidence.observations, contract);
   const scope = validateScopeCertificate(contract, scopeCert, input.observations, [...eqEdges, ...diffEdges], guardConstraints, {
     unreadSpanCount,
     unopenedClueCount,
-    hasUncovered: visible.hasUncovered,
+    hasUncovered: visibleEvidence.hasUncovered,
     deliveredIntervals: input.delivered_intervals,
     exposures: input.exposures,
     ...(maxQualTs === undefined ? {} : { maxQualifyingTimestamp: maxQualTs })
   });
 
+  const relationGuards = addRelationRetractionGuards(visibleEvidence.eqEdges, visibleEvidence.diffEdges, () => [
+    ...guardConstraints.map((c) => c.expr), ...collectEvidenceGuards(input.observations, [...eqEdges, ...diffEdges])
+  ]);
+  const visible = { ...visibleEvidence, ...relationGuards };
   const constraintExprs = visible.constraints.map((c) => c.expr);
-  const guardExprs = collectAllEdgeAndObsGuards(constraintExprs, visible.observations, visible.eqEdges, visible.diffEdges);
+  const guardExprs = collectEvidenceGuards(visible.observations, [...visible.eqEdges, ...visible.diffEdges]);
   const guardModel = prepareGuardWorldModel(constraintExprs, guardExprs);
   const assumptions = [`guard_mode:${guardModel.mode}`, `scope_status:${scope.scope_status}`, ...scope.assumptions];
   if (input.delivered_intervals !== undefined) assumptions.push("evaluated_on_delivered_intervals");
@@ -101,7 +112,7 @@ function reduceExactGuardModel(
   unreadSpanCount: number,
   unopenedClueCount: number,
   meter?: SourceSemanticResourceLedger
-): TaskEvidenceReduction {
+): ReductionWithGrounding {
   if (guardModel.worlds.length === 0) return incompatibleConstraintsReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions);
   const allConflicts: EvidenceConflictRecord[] = [];
   const outcomes: WorldOutcome[] = [];
@@ -127,7 +138,7 @@ function reduceConservativeGuardModel(
   unreadSpanCount: number,
   unopenedClueCount: number,
   meter?: SourceSemanticResourceLedger
-): TaskEvidenceReduction {
+): ReductionWithGrounding {
   if (guardModel.constraintSatisfiability === "proven_unsatisfiable") {
     return incompatibleConstraintsReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions);
   }
@@ -171,18 +182,17 @@ function evaluateExactWorld(
   if (hasStructuralSubgraphConflict(observations, activeEq, activeDiff, contract, ctx, conflicts)) return null;
   const groups = partitionObservationsByEquality(observations, activeEq);
   const compEval = groups.map((group) => evaluateComponentQualifications(group, activeEq, activeDiff, contract, ctx, conflicts));
-  if (compEval.some((c) => c.has_structural_conflict)) return null;
+  if (compEval.some((c) => c.has_structural_conflict || c.has_tentative_conflict)) return null;
 
-  const { compIdxByObs, deltaPairs } = buildComponentDeltaPairs(compEval, activeDiff);
+  const deltaPairs = buildComponentDeltaPairs(compEval, activeDiff);
   const detIndices = compEval.map((c, idx) => (c.qualification === "true" ? idx : -1)).filter((idx) => idx >= 0);
   const posIndices = compEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
   const { minDistinct, boundStatus } = computeChromaticLowerBound(buildReducedAdjacency(detIndices, deltaPairs), meter);
-  const hasTentative = compEval.some((c) => c.has_tentative_conflict);
   const hasUnknown = compEval.some((c) => c.qualification === "unknown");
   const maxDistinct = posIndices.length;
 
   let canonicalSet: readonly string[] | null = null;
-  if (!hasUnknown && !hasTentative && minDistinct === maxDistinct && !detIndices.some((idx) => compEval[idx]!.has_distinct_member_canonical_keys)) {
+  if (!hasUnknown && minDistinct === maxDistinct && !detIndices.some((idx) => compEval[idx]!.has_distinct_member_canonical_keys)) {
     canonicalSet = detIndices.map((idx) => compEval[idx]!.canonical_key).sort();
   }
   const latest = evaluateWorldLatest(observations, contract, ctx);
@@ -190,12 +200,12 @@ function evaluateExactWorld(
     min: minDistinct,
     max: maxDistinct,
     bound_status: boundStatus,
-    has_tentative_conflict: hasTentative,
     canonical_set: canonicalSet,
     latest_state: latest.stateValue,
     has_undated_or_dominant_unknown_latest: latest.blockedByUnknown,
     latest_tie_ids: latest.tieIds,
-    residual: buildWorldResidual(compEval, posIndices, deltaPairs, compIdxByObs, activeEq, latest.tieIds)
+    residual: buildWorldResidual(compEval, posIndices, deltaPairs, latest.tieIds),
+    temporally_grounded_ids: temporallyGroundedIds(observations, contract, ctx)
   };
 }
 
@@ -216,24 +226,33 @@ function evaluateConservativeWorld(
   if (mustEval.some((c) => c.has_structural_conflict)) return null;
 
   const mayGroups = partitionObservationsByEquality(observations, mayEq);
-  const { compIdxByObs, deltaPairs } = buildComponentDeltaPairs(mustEval, mustDiff);
+  const deltaPairs = buildComponentDeltaPairs(mustEval, mustDiff);
   const { minDistinct, maxDistinct, boundStatus } = computeConservativeGraphBounds({
     mayGroups, mustGroups, mustEval, mayDiff, deltaPairs, contract, ctx, meter
   });
   const posIndices = mustEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
-  const hasTentative = mustEval.some((c) => c.has_tentative_conflict);
   const latest = evaluateWorldLatest(observations, contract, ctx);
   return {
     min: minDistinct,
     max: maxDistinct,
     bound_status: boundStatus,
-    has_tentative_conflict: hasTentative,
     canonical_set: null,
     latest_state: latest.stateValue,
     has_undated_or_dominant_unknown_latest: latest.blockedByUnknown,
     latest_tie_ids: latest.tieIds,
-    residual: buildWorldResidual(mustEval, posIndices, deltaPairs, compIdxByObs, mustEq, latest.tieIds)
+    residual: buildWorldResidual(mustEval, posIndices, deltaPairs, latest.tieIds),
+    temporally_grounded_ids: temporallyGroundedIds(observations, contract, ctx)
   };
+}
+
+function temporallyGroundedIds(
+  observations: readonly GroundedObservation[], contract: TaskContract, ctx: WorldEvalContext
+): string[] {
+  if (contract.temporal_requirement.kind === "any") return [];
+  return observations.filter((o) =>
+    evaluateTemporalReading(o.temporal_reading, contract.temporal_requirement) === "within_window" &&
+    evaluateSingleObservationQualification(o, contract, ctx) !== "false"
+  ).map((o) => o.observation_id);
 }
 
 function assembleFinalReduction(
@@ -247,11 +266,11 @@ function assembleFinalReduction(
   unreadSpanCount: number,
   unopenedClueCount: number,
   exactFeasible: boolean
-): TaskEvidenceReduction {
+): ReductionWithGrounding {
   const minCount = Math.min(...outcomes.map((o) => o.min));
   const maxCount = Math.max(...outcomes.map((o) => o.max));
   const allExactChromatic = outcomes.every((o) => o.bound_status === "exact_chromatic");
-  const hasTentative = outcomes.some((o) => o.has_tentative_conflict);
+  const hasTentative = conflicts.some((c) => c.kind === "tentative_merge_conflict");
   const feasibleCounts = exactFeasible && allExactChromatic && !hasTentative ? computeFeasibleCountsUnion(outcomes) : undefined;
   const hasPendingReads = unreadSpanCount > 0 || unopenedClueCount > 0;
   const hasDominantUnknownLatest = outcomes.some((o) => o.has_undated_or_dominant_unknown_latest);
@@ -264,9 +283,11 @@ function assembleFinalReduction(
   const answer = resolveObjectiveAnswer({
     contract, outcomes, minCount, maxCount, feasibleCounts, hasTentative, hasPendingReads, canCertifyGuardMode, scope, finalScopeStatus, residual
   });
-  return {
+  const semanticStatus: SemanticStatus = answer.certified ? "certified_complete" : "partial_with_bounds";
+  const reduction: TaskEvidenceReduction = {
     task_revision: contract.task_revision,
-    semantic_status: answer.certified ? "certified_complete" : "partial_with_bounds",
+    semantic_status: semanticStatus,
+    has_informative_bound: hasInformativeTaskAnswerBound(semanticStatus, answer.bounds),
     guard_evaluation_mode: guardMode,
     observed_count_bounds: {
       min: minCount, max: maxCount, bound_status: allExactChromatic ? "exact_chromatic" : "clique_lower_bound",
@@ -278,52 +299,7 @@ function assembleFinalReduction(
     qualification_residual: residual,
     conflicts
   };
-}
-
-function resolveObjectiveAnswer(params: Readonly<{
-  contract: TaskContract; outcomes: readonly WorldOutcome[]; minCount: number; maxCount: number;
-  feasibleCounts: readonly number[] | undefined; hasTentative: boolean; hasPendingReads: boolean;
-  canCertifyGuardMode: boolean; scope: ScopeValidation; finalScopeStatus: "open" | "exhausted_under_contract";
-  residual: QualificationResidual;
-}>): Readonly<{ certified: boolean; bounds: TaskAnswerBounds }> {
-  const { contract, outcomes, minCount, maxCount, feasibleCounts, hasTentative, hasPendingReads, canCertifyGuardMode, scope, finalScopeStatus, residual } = params;
-  const priorActive = scope.is_prior_uniqueness && minCount < 2;
-  const priorClosedMax = priorActive && !scope.inventory_exhausted ? Math.max(minCount, 1) : maxCount;
-  const scopeClosed = finalScopeStatus === "exhausted_under_contract";
-  const boundedMax: number | "unbounded" = scopeClosed ? maxCount : priorActive ? priorClosedMax : "unbounded";
-
-  switch (contract.objective.kind) {
-    case "exact_count": {
-      const isSingleton = minCount === maxCount && (feasibleCounts === undefined || feasibleCounts.length === 1);
-      const certified = scopeClosed && !hasTentative && !hasPendingReads && isSingleton && canCertifyGuardMode;
-      return { certified, bounds: certified ? { min: minCount, max: minCount, singleton_answer: minCount } : { min: minCount, max: boundedMax } };
-    }
-    case "at_least_k": {
-      const k = contract.objective.threshold_k;
-      const certTrue = !priorActive && minCount >= k && !hasTentative && canCertifyGuardMode ||
-        (priorActive && scopeClosed && minCount >= k && !hasTentative && canCertifyGuardMode);
-      const effectiveUpper = scopeClosed ? maxCount : priorActive ? priorClosedMax : undefined;
-      const certFalse = effectiveUpper !== undefined && effectiveUpper < k && !hasTentative && !hasPendingReads && canCertifyGuardMode;
-      if (certTrue) return { certified: true, bounds: { min: minCount, max: boundedMax, singleton_answer: "true" } };
-      if (certFalse) return { certified: true, bounds: { min: minCount, max: effectiveUpper, singleton_answer: "false" } };
-      return { certified: false, bounds: { min: minCount, max: boundedMax } };
-    }
-    case "enumerate": {
-      const commonSet = extractCommonCanonicalSet(outcomes);
-      const certified = scopeClosed && !hasTentative && !hasPendingReads && commonSet !== null && canCertifyGuardMode;
-      return { certified, bounds: certified ? { min: minCount, max: maxCount, singleton_answer: commonSet! } : { min: minCount, max: boundedMax } };
-    }
-    case "latest": {
-      const commonLatest = extractCommonLatestState(outcomes);
-      const certified = !priorActive ? (scope.overwrite_window_closed && !residual.unread_overwrite_risk && !hasTentative &&
-        !hasPendingReads && residual.latest_tie_observation_ids.length === 0 && commonLatest !== null && canCertifyGuardMode)
-        : (scopeClosed && scope.overwrite_window_closed && !residual.unread_overwrite_risk && !hasTentative &&
-          !hasPendingReads && residual.latest_tie_observation_ids.length === 0 && commonLatest !== null && canCertifyGuardMode);
-      return { certified, bounds: certified ? { min: minCount, max: maxCount, singleton_answer: commonLatest! } : { min: minCount, max: boundedMax } };
-    }
-    case "open_qa":
-      return { certified: false, bounds: { min: minCount, max: boundedMax } };
-  }
+  return { reduction, temporal_grounded_count: new Set(outcomes.flatMap((o) => o.temporally_grounded_ids)).size };
 }
 
 function filterVisibleEvidence(
@@ -349,7 +325,7 @@ function filterVisibleEvidence(
   return { observations: visibleObs, eqEdges: visibleEq, diffEdges: visibleDiff, constraints: visibleConstraints, hasUncovered };
 }
 
-function buildComponentDeltaPairs(compEval: readonly ComponentEvaluation[], activeDiff: readonly GroundedDifferenceEdge[]): Readonly<{ compIdxByObs: Map<string, number>; deltaPairs: Set<string> }> {
+function buildComponentDeltaPairs(compEval: readonly ComponentEvaluation[], activeDiff: readonly GroundedDifferenceEdge[]): Set<string> {
   const compIdxByObs = new Map<string, number>();
   compEval.forEach((comp, idx) => comp.observation_ids.forEach((id) => compIdxByObs.set(id, idx)));
   const deltaPairs = new Set<string>();
@@ -358,24 +334,12 @@ function buildComponentDeltaPairs(compEval: readonly ComponentEvaluation[], acti
     const r = compIdxByObs.get(diff.right_observation_id);
     if (l !== undefined && r !== undefined && l !== r) deltaPairs.add(l < r ? `${l}:${r}` : `${r}:${l}`);
   }
-  return { compIdxByObs, deltaPairs };
-}
-
-function collectAllEdgeAndObsGuards(constraints: readonly PremiseGuardExpr[], observations: readonly GroundedObservation[], eqEdges: readonly GroundedEqualityEdge[], diffEdges: readonly GroundedDifferenceEdge[]): PremiseGuardExpr[] {
-  const exprs: PremiseGuardExpr[] = [...constraints];
-  for (const obs of observations) {
-    if (typeof obs.subject_match !== "string") exprs.push(obs.subject_match.guard);
-    if (typeof obs.category_match !== "string") exprs.push(obs.category_match.guard);
-    if (obs.realization_guard !== undefined) exprs.push(obs.realization_guard);
-  }
-  for (const eq of eqEdges) if (eq.guard !== undefined) exprs.push(eq.guard);
-  for (const diff of diffEdges) if (diff.guard !== undefined) exprs.push(diff.guard);
-  return exprs;
+  return deltaPairs;
 }
 
 function buildWorldResidual(
   compEval: readonly ComponentEvaluation[], posIndices: readonly number[], deltaPairs: ReadonlySet<string>,
-  compIdxByObs: ReadonlyMap<string, number>, activeEq: readonly GroundedEqualityEdge[], latestTieIds: readonly string[]
+  latestTieIds: readonly string[]
 ): QualificationResidual {
   const unresolvedPairs: Array<readonly [string, string]> = [];
   for (let i = 0; i < posIndices.length && unresolvedPairs.length < 256; i += 1) {
@@ -383,15 +347,6 @@ function buildWorldResidual(
       const a = posIndices[i]!, b = posIndices[j]!;
       if (!deltaPairs.has(a < b ? `${a}:${b}` : `${b}:${a}`)) {
         const l = compEval[a]!.observation_ids[0]!, r = compEval[b]!.observation_ids[0]!;
-        unresolvedPairs.push(l < r ? [l, r] : [r, l]);
-      }
-    }
-  }
-  for (const comp of compEval) {
-    if (!comp.has_tentative_conflict || comp.observation_ids.length < 2) continue;
-    for (const eq of activeEq) {
-      if (eq.epistemic_status === "conditional_hypothesis" && compIdxByObs.get(eq.left_observation_id) === compIdxByObs.get(eq.right_observation_id)) {
-        const l = eq.left_observation_id, r = eq.right_observation_id;
         unresolvedPairs.push(l < r ? [l, r] : [r, l]);
       }
     }
@@ -431,23 +386,6 @@ function computeFeasibleCountsUnion(outcomes: readonly WorldOutcome[]): readonly
   return [...counts].sort((a, b) => a - b);
 }
 
-function extractCommonCanonicalSet(outcomes: readonly WorldOutcome[]): readonly string[] | null {
-  if (outcomes.length === 0 || outcomes[0]!.canonical_set === null) return null;
-  const firstKey = canonicalJson(outcomes[0]!.canonical_set);
-  for (let i = 1; i < outcomes.length; i += 1) {
-    const next = outcomes[i]!.canonical_set;
-    if (next === null || canonicalJson(next) !== firstKey) return null;
-  }
-  return outcomes[0]!.canonical_set;
-}
-
-function extractCommonLatestState(outcomes: readonly WorldOutcome[]): string | null {
-  if (outcomes.length === 0 || outcomes[0]!.latest_state === null) return null;
-  const first = outcomes[0]!.latest_state;
-  for (let i = 1; i < outcomes.length; i += 1) if (outcomes[i]!.latest_state !== first) return null;
-  return first;
-}
-
 function dedupeConflicts(conflicts: readonly EvidenceConflictRecord[]): readonly EvidenceConflictRecord[] {
   const seen = new Set<string>();
   const out: EvidenceConflictRecord[] = [];
@@ -461,16 +399,17 @@ function dedupeConflicts(conflicts: readonly EvidenceConflictRecord[]): readonly
   return out;
 }
 
-function incompatibleConstraintsReduction(taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[]): TaskEvidenceReduction {
+function incompatibleConstraintsReduction(taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[]): ReductionWithGrounding {
   return conflictReduction(taskRevision, guardMode, scopeStatus, assumptions, [{
     kind: "incompatible_guard_constraints", observation_ids: [], edge_ids: [], detail: "No guard assignment satisfies guard_constraints"
   }]);
 }
 
-function conflictReduction(taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[], conflicts: readonly EvidenceConflictRecord[]): TaskEvidenceReduction {
-  return {
+function conflictReduction(taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[], conflicts: readonly EvidenceConflictRecord[]): ReductionWithGrounding {
+  const reduction: TaskEvidenceReduction = {
     task_revision: taskRevision,
     semantic_status: "model_conflict",
+    has_informative_bound: false,
     guard_evaluation_mode: guardMode,
     observed_count_bounds: { min: 0, max: 0, bound_status: "exact_chromatic", feasible_counts: [] },
     task_answer_bounds: { min: 0, max: 0 },
@@ -482,4 +421,5 @@ function conflictReduction(taskRevision: string, guardMode: TaskEvidenceReductio
     },
     conflicts
   };
+  return { reduction, temporal_grounded_count: 0 };
 }
