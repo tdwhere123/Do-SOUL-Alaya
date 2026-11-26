@@ -15,7 +15,6 @@ import {
   type TaskContract,
   type TaskObjective
 } from "@do-soul/alaya-protocol";
-import { CoreError } from "../../shared/errors.js";
 import { canIndependentlyQualify } from "./mention-component-contraction.js";
 import {
   allowsSharedDominance,
@@ -30,9 +29,17 @@ import {
   type PackScore
 } from "./pack-frontier-dominance.js";
 import {
-  mergeVersionedPhysicalIntervals, projectPackCandidatesWithExposures, spanOverlapsMergedIntervals
+  cancelledPackSelectionResult,
+  computeVersionedIntervalUnionBytes,
+  indexPackCandidates,
+  mergeVersionedPhysicalIntervals,
+  projectPackCandidatesWithExposures,
+  resolvePackIncumbent,
+  spanOverlapsMergedIntervals
 } from "./physical-interval-coverage.js";
 import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
+
+export { computeVersionedIntervalUnionBytes };
 
 export type PackTaskContext = Readonly<{
   contract: TaskContract;
@@ -64,62 +71,26 @@ type FrontierFrame = Readonly<{
   scalarUb: number;
 }>;
 
-/** Computes exact union byte size over version-consistent physical intervals plus candidate framing bytes. */
-export function computeVersionedIntervalUnionBytes(selected: readonly PackCandidatePassage[], defaultWorkspaceId = ""): number {
-  let framing = 0;
-  const intervals = [];
-  for (const candidate of selected) {
-    framing += candidate.framing_bytes ?? 0;
-    intervals.push(...candidate.intervals);
-  }
-  const merged = mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId);
-  let intervalBytes = 0;
-  for (const ranges of merged.values()) {
-    for (const range of ranges) intervalBytes += range.end_byte - range.start_byte;
-  }
-  return intervalBytes + framing;
-}
-
 /** Bounded Algorithm D branch-and-bound joint selector with shared-source dominance & anytime L <= OPT <= U bounds. */
 export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
   const parsed = input.candidates.map((c) => PackCandidatePassageSchema.parse(c));
+  const preCancelled = input.cancelled?.() === true;
+  if (preCancelled && (input.incumbent_candidate_ids === undefined || input.incumbent_candidate_ids.length === 0)) {
+    return cancelledPackSelectionResult(input.fit_pack !== undefined);
+  }
   const ctx = input.task_context;
-  // Theorem 6(1): project exposure windows before joint interval-union search.
-  const projected = ctx?.exposures !== undefined && ctx.exposures.length > 0
-    ? projectPackCandidatesWithExposures(parsed, ctx, input.max_source_bytes)
-    : undefined;
-  const candidates = projected?.candidates ?? parsed;
-  const byId = indexCandidates(candidates);
-  const incumbent = resolveIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes);
   let bestSelected: PackCandidatePassage[] = [];
-  let emptyScore: PackScore | null = emptyPackScore(input.task_context !== undefined);
+  let emptyScore: PackScore | null = emptyPackScore(ctx !== undefined);
   let bestScore: PackScore = emptyScore;
   let nodesVisited = 0;
   let prunedByUpperBound = 0;
   let prunedBySharedDominance = 0;
   let exhausted = false;
-  let wasCancelled = false;
+  let wasCancelled = preCancelled;
+  let projected: ReturnType<typeof projectPackCandidatesWithExposures> | undefined;
   const stack: FrontierFrame[] = [];
-
-  const potentialByCandidate = new Map<string, number>();
-  for (const candidate of candidates) {
-    potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, input.task_context));
-  }
-  const ordered = [...candidates].sort(
-    (a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!)
-      || a.access_position - b.access_position
-  );
-  const suffixIndex = input.fit_pack === undefined && allowsSharedDominance(input.task_context)
-    ? buildSuffixInteractionIndex(ordered, input.task_context)
-    : undefined;
   const dominanceBuckets = new Map<string, DominanceEntry[]>();
-  const objective = input.task_context?.contract.objective;
-  const rootBound = evaluateSubtreeBound({
-    current: [], currentScore: emptyScore, currentBytes: 0, ordered, startIndex: 0,
-    maxSlots: input.max_slots, best: null, taskContext: input.task_context, potentialByCandidate
-  });
-  stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
-
+  const objective = ctx?.contract.objective;
   const paidFitCache = new Map<string, boolean>();
   const paidFit = (pack: readonly PackCandidatePassage[]): boolean => {
     if (input.fit_pack === undefined) return true;
@@ -132,24 +103,47 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   };
 
   try {
+    // Theorem 6(1): project exposure windows inside resource accounting before joint interval-union search.
+    projected = !preCancelled && ctx?.exposures !== undefined && ctx.exposures.length > 0
+      ? projectPackCandidatesWithExposures(parsed, ctx, input.max_source_bytes, input.meter, input.cancelled)
+      : undefined;
+    if (projected?.cancelled === true) wasCancelled = true;
+    const candidates = projected?.candidates ?? parsed;
+    const byId = indexPackCandidates(candidates);
+    const incumbent = resolvePackIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes);
+    const potentialByCandidate = new Map<string, number>();
+    for (const candidate of candidates) {
+      potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, ctx));
+    }
+    const ordered = [...candidates].sort(
+      (a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!)
+        || a.access_position - b.access_position
+    );
+    const suffixIndex = input.fit_pack === undefined && allowsSharedDominance(ctx)
+      ? buildSuffixInteractionIndex(ordered, ctx)
+      : undefined;
+    const rootBound = evaluateSubtreeBound({
+      current: [], currentScore: emptyScore, currentBytes: 0, ordered, startIndex: 0,
+      maxSlots: input.max_slots, best: null, taskContext: ctx, potentialByCandidate
+    });
+    stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
+
     input.meter.retain(candidates, "interval-union pack candidates");
     input.meter.charge(1, 64, "interval-union pack admission");
-    if (input.task_context !== undefined) {
-      emptyScore = evaluatePack([], input.task_context, 0, input.meter);
+    if (ctx !== undefined) {
+      emptyScore = evaluatePack([], ctx, 0, input.meter);
       if (emptyScore !== null) bestScore = emptyScore;
     }
     if (incumbent.length > 0) {
-      const init = verifyIncumbentPrefixes({
-        incumbent, paidFit, taskContext: input.task_context, meter: input.meter
-      });
-      if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, input.task_context !== undefined, objective))) {
+      const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: ctx, meter: input.meter });
+      if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, ctx !== undefined, objective))) {
         bestSelected = init.selected;
         bestScore = init.score;
       }
       exhausted = init.exhausted;
     }
 
-    while (!exhausted && stack.length > 0) {
+    while (!wasCancelled && !exhausted && stack.length > 0) {
       if (input.cancelled?.() === true) { wasCancelled = true; break; }
       const frame = stack[stack.length - 1]!;
       nodesVisited += 1;
@@ -284,15 +278,6 @@ function verifyIncumbentPrefixes(params: Readonly<{
   return { selected, score, exhausted };
 }
 
-function indexCandidates(candidates: readonly PackCandidatePassage[]): Map<string, PackCandidatePassage> {
-  const byId = new Map<string, PackCandidatePassage>();
-  for (const candidate of candidates) {
-    if (byId.has(candidate.candidate_id)) throw new CoreError("VALIDATION", `duplicate pack candidate_id ${candidate.candidate_id}`);
-    byId.set(candidate.candidate_id, candidate);
-  }
-  return byId;
-}
-
 function emptyPackScore(hasTaskContext: boolean): PackScore {
   return {
     certified_complete: false, unlocked_component_count: 0, min_distinct: 0, max_distinct: 0,
@@ -301,27 +286,6 @@ function emptyPackScore(hasTaskContext: boolean): PackScore {
     slot_count: 0, interval_union_bytes: 0, access_position_sum: 0, covered_obligations: [],
     has_tentative_conflict: false
   };
-}
-
-function resolveIncumbent(
-  incumbentIds: readonly string[] | undefined,
-  byId: ReadonlyMap<string, PackCandidatePassage>,
-  maxSlots: number,
-  maxSourceBytes: number
-): PackCandidatePassage[] {
-  if (incumbentIds === undefined || incumbentIds.length === 0) return [];
-  const resolved = incumbentIds.map((id) => {
-    const item = byId.get(id);
-    if (item === undefined) throw new CoreError("NOT_FOUND", `incumbent candidate ${id} is absent`);
-    return item;
-  });
-  if (resolved.length > maxSlots || new Set(resolved.map((c) => c.root_id)).size !== resolved.length) {
-    throw new CoreError("VALIDATION", "incumbent exceeds slot limit or repeats a source root");
-  }
-  if (computeVersionedIntervalUnionBytes(resolved) > maxSourceBytes) {
-    throw new CoreError("VALIDATION", "incumbent exceeds max_source_bytes");
-  }
-  return resolved;
 }
 
 function evaluatePack(

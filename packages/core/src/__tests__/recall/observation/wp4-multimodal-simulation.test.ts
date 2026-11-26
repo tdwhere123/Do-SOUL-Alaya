@@ -591,5 +591,17 @@ describe("WP4a multimodal contracts, isomorphic simulation & safety verifier", (
     const unboundClock = verifyMultimodalBundleSufficiency({ ...clockBase, bundle: { bundle_id: "b-text-clock-unbound", workspace_id: "ws-wp4", items: [textItem("t1", [])] } });
     expect(unboundClock.invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
     expect(unboundClock.reduction.semantic_status).toBe("partial_with_bounds");
+    const ocrClock = verifyMultimodalBundleSufficiency({
+      contract: singleRoot, observations: [o1], scope_certificate: makeClosedScope([imgExp], [o1]), exposures: [imgExp],
+      observation_requirements: clockReq,
+      bundle: { bundle_id: "b-ocr-clock", workspace_id: "ws-wp4", items: [{
+        item_id: "ocr-clk", root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest,
+        projection_fidelity: "lossy_with_raw_fallback", observation_ids: [o1.observation_id],
+        locator: { modality: "text_utf8_span", start_byte: 0, end_byte: expA.end_byte }, raw_fallback_locator: imgLoc
+      }] }
+    });
+    expect(ocrClock.invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
+    expect(ocrClock.unrecoverable_observation_ids).toEqual([o1.observation_id]);
+    expect(ocrClock.reduction.semantic_status).toBe("partial_with_bounds");
   });
 });

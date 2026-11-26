@@ -21,6 +21,7 @@ import {
   type QueryInterpretation,
   type RecallMemberIndexLine,
   type RecallTaskEvidenceContext,
+  type SourceExposureDescriptor,
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
@@ -172,6 +173,13 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     const infoById = new Map(infos.map((i) => [i.candidate.candidate_id, i]));
     const budget = deliveryBudgetOf(input);
     const maxSlots = Math.max(1, input.budget.page_budget);
+    const exposures: SourceExposureDescriptor[] = infos.flatMap((info) => {
+      const t = info.value.state.target;
+      return t.kind !== "source_evidence" || info.end_byte <= info.start_byte ? [] : [{
+        workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version,
+        content_digest: t.content_digest, start_byte: info.start_byte, end_byte: info.end_byte, text: info.preview
+      }];
+    });
     const fitPack = (selected: readonly PackCandidatePassage[], packMeter: SourceSemanticResourceLedger): boolean =>
       checkRealEncoderFit(selected, infoById, input, interpretation, budget, params.requestDigest, allValues.length, packMeter);
     const incumbentIds = buildValidIncumbentIds(infos, maxSlots, budget.max_total_tokens);
@@ -183,6 +191,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       task_context: {
         contract: input.task_evidence.contract,
         observations: input.task_evidence.observations,
+        ...(exposures.length === 0 ? {} : { exposures }),
         ...(input.task_evidence.equality_edges === undefined ? {} : { equality_edges: input.task_evidence.equality_edges }),
         ...(input.task_evidence.difference_edges === undefined ? {} : { difference_edges: input.task_evidence.difference_edges }),
         ...(input.task_evidence.guard_constraints === undefined ? {} : { guard_constraints: input.task_evidence.guard_constraints }),
@@ -192,18 +201,26 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       meter: childMeter,
       ...(input.cancelled === true ? { cancelled: () => true } : {})
     });
+    const cachedInfos = infos.map((info) => {
+      const win = selection.projected_windows?.[info.candidate.candidate_id];
+      if (win === undefined || win.fragments.length === 0) return info;
+      const winStart = win.fragments[0]!.start_byte, winEnd = win.fragments[win.fragments.length - 1]!.end_byte;
+      if (winStart <= info.start_byte && winEnd >= info.end_byte) return info;
+      const preview = winStart >= info.start_byte && winEnd <= info.end_byte
+        ? Buffer.from(info.preview, "utf8").subarray(winStart - info.start_byte, winEnd - info.start_byte).toString("utf8")
+        : win.text;
+      return { ...info, start_byte: winStart, end_byte: winEnd, preview, content_complete: false };
+    });
     const selectedSet = new Set(selection.selected_candidate_ids.map((id) => infoById.get(id)!.value));
     const selectedFirst = selection.selected_candidate_ids.map((id) => infoById.get(id)!.value);
     const reordered = [...selectedFirst, ...allValues.filter((v) => !selectedSet.has(v))];
-    const diagnostics: TaskSelectionDiagnostics = {
-      ...(selection.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }),
-      candidate_count: infos.length,
-      selected_roots: selection.selected_roots,
-      select_ms: Math.max(0, performance.now() - startedAt)
-    };
     const outcome: CachedTaskSelection = {
-      ordered_values: arrayAccessor(reordered), diagnostics,
-      selected_candidate_ids: selection.selected_candidate_ids, infos, task_evidence: input.task_evidence
+      ordered_values: arrayAccessor(reordered),
+      diagnostics: {
+        ...(selection.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }),
+        candidate_count: infos.length, selected_roots: selection.selected_roots, select_ms: Math.max(0, performance.now() - startedAt)
+      },
+      selected_candidate_ids: selection.selected_candidate_ids, infos: cachedInfos, task_evidence: input.task_evidence
     };
     SELECTION_BY_ORIGIN.set(originState, outcome);
     return outcome.ordered_values;
@@ -379,6 +396,8 @@ function checkRealEncoderFit(
     const info = infoById.get(c.candidate_id)!;
     const t = info.value.state.target;
     if (t.kind !== "source_evidence") throw new CoreError("VALIDATION", "expected source_evidence target");
+    const spanStart = c.intervals[0]!.start_byte, spanEnd = c.intervals[c.intervals.length - 1]!.end_byte;
+    const narrowed = spanStart > info.start_byte || spanEnd < info.end_byte;
     const baseEntry = sourceIndexEntry({
       workspace_id: t.workspace_id, root_kind: t.root_kind, root_id: t.root_id, source_version: t.source_version,
       content_digest: t.content_digest, evidence_object_id: t.evidence_object_id,
@@ -390,16 +409,21 @@ function checkRealEncoderFit(
       target: sourceRecallTarget({
         workspace_id: t.workspace_id, root_kind: t.root_kind, root_id: t.root_id, source_version: t.source_version,
         content_digest: t.content_digest, evidence_object_id: t.evidence_object_id,
-        span: { content_start: info.start_byte, content_end: info.end_byte, retained_extent: info.retained_extent, content_complete: info.content_complete, original_complete: info.original_complete }
+        span: { content_start: spanStart, content_end: spanEnd, retained_extent: info.retained_extent, content_complete: narrowed ? false : info.content_complete, original_complete: info.original_complete }
       })
     };
   });
   const previews = new Map<string, string>();
   const trialMetadata: Record<string, RecallSourceMetadata> = {};
   entries.forEach((entry, i) => {
-    const info = infoById.get(selected[i]!.candidate_id)!;
+    const c = selected[i]!;
+    const info = infoById.get(c.candidate_id)!;
+    const spanStart = c.intervals[0]!.start_byte, spanEnd = c.intervals[c.intervals.length - 1]!.end_byte;
+    const preview = (spanStart > info.start_byte || spanEnd < info.end_byte) && spanStart >= info.start_byte && spanEnd <= info.end_byte
+      ? Buffer.from(info.preview, "utf8").subarray(spanStart - info.start_byte, spanEnd - info.start_byte).toString("utf8")
+      : info.preview;
     const key = indexEntryCacheKey(entry);
-    previews.set(key, info.preview);
+    previews.set(key, preview);
     if (info.metadata !== undefined) trialMetadata[key] = info.metadata;
   });
   const trialContinuation: Continuation | null = entries.some((e) => e.target.kind === "source_evidence") ? {
@@ -430,9 +454,10 @@ function checkRealEncoderFit(
   if (encoded.length !== entries.length) return false;
   for (let i = 0; i < encoded.length; i += 1) {
     const row = encoded[i]!;
-    const info = infoById.get(selected[i]!.candidate_id)!;
+    const c = selected[i]!;
+    const spanStart = c.intervals[0]!.start_byte, spanEnd = c.intervals[c.intervals.length - 1]!.end_byte;
     if (row.payload_available !== true || row.target.kind !== "source_evidence" || row.target.span === undefined) return false;
-    if (row.target.span.content_start > info.start_byte || row.target.span.content_end < info.end_byte) return false;
+    if (row.target.span.content_start > spanStart || row.target.span.content_end < spanEnd) return false;
   }
   const framed = frameEncodedIndex(trialIndex, encoded);
   framing.enterCodec();

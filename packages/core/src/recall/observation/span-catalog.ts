@@ -379,7 +379,6 @@ function applyDisjointSiblingTemporalLocality(
     const c = candidates.find((x) => x.observation_id === id);
     return c !== undefined && c.temporal_reading.kind === "interval" ? c.temporal_reading.caller_time_quote : undefined;
   };
-  const exposureBytes = Buffer.from(catalog.exposure.text, "utf8");
   for (const idx of admittedIdx) {
     const result = results[idx]!;
     if (result.status !== "admitted") continue;
@@ -395,17 +394,29 @@ function applyDisjointSiblingTemporalLocality(
     }
     if (siblings.length === 0) continue;
     const overlappingSiblings = siblings.filter((s) => overlaps(timeSpan, s.mention_span));
-    let downgrade = overlappingSiblings.length > 0 && !overlaps(timeSpan, mention);
+    if (overlappingSiblings.length === 0) continue;
     const quote = quoteOf(obs.observation_id);
-    if (!downgrade && quote !== undefined && overlaps(timeSpan, mention) && overlappingSiblings.length > 0) {
-      const t0 = timeSpan.rel_start, t1 = timeSpan.rel_end;
-      const masked = Buffer.from(exposureBytes.subarray(t0, t1));
-      for (const sib of overlappingSiblings) {
-        const s0 = Math.max(sib.mention_span.rel_start, t0) - t0;
-        const s1 = Math.min(sib.mention_span.rel_end, t1) - t0;
-        if (s1 > s0) masked.fill(0x20, s0, s1);
+    let downgrade = false;
+    if (quote === undefined) {
+      downgrade = overlappingSiblings.some(
+        (sib) => timeSpan.span_id === sib.mention_span.span_id ||
+          (timeSpan.rel_start === sib.mention_span.rel_start && timeSpan.rel_end === sib.mention_span.rel_end)
+      );
+    } else {
+      const quoteBytes = Buffer.byteLength(quote, "utf8");
+      let hasDisjointOccurrence = false;
+      let pos = 0;
+      let matchIdx = -1;
+      while ((matchIdx = timeSpan.text.indexOf(quote, pos)) !== -1) {
+        const occRelStart = timeSpan.rel_start + Buffer.byteLength(timeSpan.text.slice(0, matchIdx), "utf8");
+        const occRelEnd = occRelStart + quoteBytes;
+        if (overlappingSiblings.every((sib) => Math.max(occRelStart, sib.mention_span.rel_start) >= Math.min(occRelEnd, sib.mention_span.rel_end))) {
+          hasDisjointOccurrence = true;
+          break;
+        }
+        pos = matchIdx + 1;
       }
-      if (!masked.toString("utf8").includes(quote)) downgrade = true;
+      downgrade = !hasDisjointOccurrence;
     }
     if (!downgrade) continue;
     const undated = GroundedObservationSchema.parse({ ...obs, temporal_reading: { kind: "undated" } });

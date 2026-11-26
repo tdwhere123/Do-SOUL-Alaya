@@ -381,6 +381,10 @@ function resolvePassageItemPin(
   for (const obs of taskObservations) {
     const rt = obs.read_target;
     if (rt?.kind !== "pinned_source" || rt.delivery_id !== passage.delivery_id || rt.label !== item.label) continue;
+    if (rt.workspace_id !== obs.workspace_id || rt.root_id !== obs.root_id ||
+      rt.source_version !== obs.source_version || rt.content_digest !== obs.content_digest) {
+      return { error: "contradictory_observation_slot_pin" };
+    }
     pins.set(canonicalJson([obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest]),
       { workspace_id: obs.workspace_id, root_id: obs.root_id, source_version: obs.source_version, content_digest: obs.content_digest });
   }

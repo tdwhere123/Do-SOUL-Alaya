@@ -330,6 +330,10 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
     prediction: "You attended 3 dinner parties. Alex hosted yesterday. Sarah hosted last week. Mike hosted two weeks ago. May 29, 2023."
   }).structured_set_count_verdict).toBe("pass");
   expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "You attended 3 dinner parties: Alex on May 20, 2023, Sarah on May 15, 2023, and Mike on May 7, 2023."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
     gold: PET_RUBRIC,
     prediction: "Melanie's pets' names are Luna, Oliver, and Bailey. Thus, there are three distinct qualifying instances of Melanie's pets' names."
   }).structured_set_count_verdict).toBe("pass");

@@ -121,12 +121,12 @@ function verifyItemPhysical(
     if (item.raw_fallback_locator !== undefined) effectiveLoc = item.raw_fallback_locator;
     else { if (!hasOtherLosslessFallback) reasons.push(LOSSY); return { ok: false }; }
   }
-  if (effectiveLoc.modality === "image_crop") return checkImageCropItem(effectiveLoc, item, reqs, reasons) ? { ok: true, effectiveLocator: effectiveLoc } : { ok: false };
   if (effectiveLoc.modality === "video_segment") {
     const vRes = checkVideoSegmentItem(effectiveLoc, item, pin, reqs, reasons, domainClock);
     return vRes.ok ? { ok: true, effectiveLocator: effectiveLoc, missingVideoPreds: vRes.missingPreds, deliveredVideoFrames: vRes.deliveredFrames } : { ok: false };
   }
   if ((pin?.expected_clock_rate_hz ?? item.expected_clock_rate_hz) !== undefined || reqs.some((r) => r.expected_clock_rate_hz !== undefined || (r.required_reference_edges?.length ?? 0) > 0) || (pin?.required_reference_edges?.length ?? 0) > 0) { reasons.push(CLOCK); return { ok: false }; }
+  if (effectiveLoc.modality === "image_crop") return checkImageCropItem(effectiveLoc, item, reqs, reasons) ? { ok: true, effectiveLocator: effectiveLoc } : { ok: false };
   if ((item.required_min_scale_permille ?? 0) > 0 || reqs.some((r) => (r.required_min_scale_permille ?? 0) > 0)) { reasons.push(RES); return { ok: false }; }
   for (const t of listedTargets(item, reqs)) {
     if (t.modality !== "text_utf8_span" || effectiveLoc.start_byte > t.start_byte || effectiveLoc.end_byte < t.end_byte) { reasons.push(UNCOV); return { ok: false }; }

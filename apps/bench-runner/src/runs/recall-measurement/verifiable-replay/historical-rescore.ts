@@ -30,9 +30,9 @@ export const DINNER_RUBRIC: StructuredCountRubric = {
   required_entities: ["Alex", "Sarah", "Mike"],
   required_count: 3,
   time_bindings: [
-    { entity: "Alex", time: "yesterday", aliases: ["yesterday", "may 29", "may 29, 2023", "2023-05-29"] },
-    { entity: "Sarah", time: "last week", aliases: ["last week"] },
-    { entity: "Mike", time: "two weeks ago", aliases: ["two weeks ago"] }
+    { entity: "Alex", time: "yesterday", aliases: ["yesterday", "may 20", "may 20, 2023", "2023-05-20", "may 29", "may 29, 2023", "2023-05-29"] },
+    { entity: "Sarah", time: "last week", aliases: ["last week", "may 15", "may 15, 2023", "2023-05-15", "may 14", "may 16"] },
+    { entity: "Mike", time: "two weeks ago", aliases: ["two weeks ago", "may 7", "may 7, 2023", "2023-05-07"] }
   ],
   count_units: ["dinner parties", "parties", "events", "instances"]
 };

@@ -1,5 +1,6 @@
 import {
-  GapLegalActionSchema, TaskContractSchema, TaskExecutionStatusSchema, TaskObservationGapSchema, canonicalJson,
+  GapLegalActionSchema, TaskContractSchema, TaskExecutionStatusSchema, TaskObservationGapSchema,
+  canonicalJson, compareObservationInstants,
   type GapLegalAction, type GroundedEqualityEdge, type GroundedObservation, type MissingDistinction,
   type ObservationReadTarget, type RoutableObservationReadTarget, type SemanticStatus,
   type SourceExposureDescriptor, type SourceSemanticResourceLedger, type TaskContract,
@@ -164,7 +165,6 @@ export function findUnopenedMatchingDirectoryClues(
   const rawQuery = [...new Set((contract.query_tokens ?? []).flatMap((t) => tokenizeNeutral(t)))];
   if (directoryEntries.length === 0 || rawQuery.length === 0) return { routable: [], unaddressable: [] };
   const stats = buildCorpusTokenStats(exposures, directoryEntries);
-  const queryTokens = filterDistinctive(rawQuery, stats);
   const exposedSlots = buildExposedSlotKeySet(exposures);
   const exposureWorkspaces = [...new Set(exposures.map((e) => e.workspace_id))];
   const scored: Array<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[]; score: number; index: number }> = [];
@@ -173,16 +173,16 @@ export function findUnopenedMatchingDirectoryClues(
     const entryTokens = new Set(entry.tokens ?? tokenizeNeutral(`${entry.line} ${entry.opening_quote ?? ""}`));
     const matched: string[] = [];
     let score = 0;
-    for (const qt of queryTokens) {
+    for (const qt of rawQuery) {
       let hit: string | undefined;
       for (const et of entryTokens) if (tokensMorphologicallyClose(qt, et)) { hit = et; break; }
-      if (hit !== undefined) { matched.push(qt); score += stats.idf(hit); }
+      if (hit !== undefined) { matched.push(qt); score += (isDistinctiveInCorpus(qt, stats) ? 1 : 0.01) * stats.idf(hit); }
     }
     if (matched.length === 0) return;
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces);
     if ("reason" in resolved) { unaddressable.push(resolved); return; }
     if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) return;
-    scored.push({ entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, matched_tokens: matched, score, index });
+    scored.push({ entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, matched_tokens: matched.slice(0, 64), score, index });
   });
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
   return { routable: scored.map((s) => ({ entry: s.entry, workspace_id: s.workspace_id, delivery_id: s.delivery_id, matched_tokens: s.matched_tokens })), unaddressable };
@@ -253,7 +253,7 @@ function collectResidualObservationGaps(
   const equalityEdges = input.equality_edges ?? [];
   res.ambiguous_or_undated_temporal_ids.forEach((id) => {
     const obs = obsById.get(id);
-    if (obs !== undefined && hasDatedCounterpart(obs, input.observations, equalityEdges, stats, queryTokens)) return;
+    if (obs !== undefined && hasDatedCounterpart(obs, input.observations, equalityEdges, stats, queryTokens, input.contract)) return;
     pushItem(id, [id], "temporal_qualification", ["within_window", "outside_window"]);
   });
   res.unknown_subject_ids.forEach((id) => pushItem(id, [id], "holder_attribution", ["attributed_match", "non_matching_holder"]));
@@ -321,7 +321,7 @@ function selectRoutableAction(params: Readonly<{
     if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) return;
     dirHits.push({
       action: GapLegalActionSchema.parse({
-        kind: "open_directory_entry", label: entry.label, matched_tokens: matched,
+        kind: "open_directory_entry", label: entry.label, matched_tokens: matched.slice(0, 64),
         target: { kind: "delivery_slot", workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, label: entry.label }
       }),
       score: idfScore(matched, stats, effectiveKeySet), index
@@ -425,7 +425,7 @@ function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string
 
 function hasDatedCounterpart(
   obs: GroundedObservation, observations: readonly GroundedObservation[],
-  equalityEdges: readonly GroundedEqualityEdge[], stats: CorpusTokenStats, queryTokens: readonly string[]
+  equalityEdges: readonly GroundedEqualityEdge[], stats: CorpusTokenStats, queryTokens: readonly string[], contract: TaskContract
 ): boolean {
   const compat = (o: GroundedObservation): string[] => o.compatibility_keys.flatMap((k) => [...tokenizeNeutral(k)])
     .filter((t) => !queryTokens.some((qt) => tokensMorphologicallyClose(t, qt)) &&
@@ -435,15 +435,16 @@ function hasDatedCounterpart(
     if (edge.left_observation_id === obs.observation_id) linked.add(edge.right_observation_id);
     if (edge.right_observation_id === obs.observation_id) linked.add(edge.left_observation_id);
   }
+  const req = contract.temporal_requirement;
+  const inWin = (tr: Extract<GroundedObservation["temporal_reading"], { kind: "interval" }>): boolean =>
+    req.kind !== "within_window" || ((compareObservationInstants(tr.start_iso, req.start_iso) ?? -1) >= 0 &&
+      (compareObservationInstants(tr.end_iso, req.end_iso) ?? 1) <= 0);
   return observations.some((other) => other.observation_id !== obs.observation_id && other.temporal_reading.kind === "interval" &&
     other.subject_match !== "false" && other.category_match !== "false" &&
     (linked.has(other.observation_id) || (
-      (other.workspace_id !== obs.workspace_id || other.root_id !== obs.root_id ||
-        other.source_version !== obs.source_version || other.content_digest !== obs.content_digest ||
-        Math.max(obs.mention_span.rel_start, other.mention_span.rel_start) < Math.min(obs.mention_span.rel_end, other.mention_span.rel_end)) &&
+      other.root_id !== obs.root_id && inWin(other.temporal_reading) &&
       ((obs.canonical_key !== undefined && obs.canonical_key === other.canonical_key) ||
-        (obs.compatibility_keys.length > 0 && other.compatibility_keys.length > 0 &&
-          compat(other).some((t) => obsCompat.has(t)))))));
+        (obs.compatibility_keys.length > 0 && other.compatibility_keys.length > 0 && compat(other).some((t) => obsCompat.has(t)))))));
 }
 
 function extractObservationAnchorTokens(
