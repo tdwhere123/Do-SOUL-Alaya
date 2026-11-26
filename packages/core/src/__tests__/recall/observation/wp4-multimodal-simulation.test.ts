@@ -191,20 +191,38 @@ describe("WP4a multimodal contracts, isomorphic simulation & safety verifier", (
     const g = buildIsomorphicGraph();
     const gopEdges: readonly (readonly [number, number])[] = [[0, 4], [0, 2], [4, 2], [0, 1], [2, 1], [2, 3], [4, 3]];
 
-    // 1. Crop truncation by 1 pixel
+    // 1a. Wider delivered crop [0, 200) x [0, 200) containing target [10, 100) x [10, 100) -> passes certified_complete
+    const wider = verifyMultimodalBundleSufficiency({
+      contract: g.contract, observations: g.obs, equality_edges: g.eq, difference_edges: g.diff, scope_certificate: g.scope, exposures: g.exps,
+      observation_requirements: [{ observation_id: "obs-3", required_locator: { modality: "image_crop", x_start: 10, x_end: 100, y_start: 10, y_end: 100, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } }],
+      bundle: {
+        bundle_id: "b-wider", workspace_id: "ws-wp4",
+        items: [
+          { item_id: "i1", root_id: "root-a", source_version: "v1", content_digest: "dig-root-a", projection_fidelity: "lossless_exact", observation_ids: ["obs-1", "obs-1b"], locator: { modality: "image_crop", x_start: 0, x_end: 50, y_start: 0, y_end: 50, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } },
+          { item_id: "i2", root_id: "root-b", source_version: "v1", content_digest: "dig-root-b", projection_fidelity: "lossless_exact", observation_ids: ["obs-2"], locator: { modality: "image_crop", x_start: 0, x_end: 40, y_start: 0, y_end: 40, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } },
+          { item_id: "i3", root_id: "root-b", source_version: "v1", content_digest: "dig-root-b", projection_fidelity: "lossless_exact", observation_ids: ["obs-3"], locator: { modality: "image_crop", x_start: 0, x_end: 200, y_start: 0, y_end: 200, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } }
+        ]
+      }
+    });
+    expect(wider.invalidation_reasons).toEqual([]);
+    expect(wider.reduction.semantic_status).toBe("certified_complete");
+    expect(wider.reduction.task_answer_bounds).toEqual({ min: 3, max: 3, singleton_answer: 3 });
+
+    // 1b. Right-side 1-pixel truncated crop (x_end = 99 < 100) -> revoked scope_invalidated:crop_truncated & singleton_answer stripped
     const trunc = verifyMultimodalBundleSufficiency({
       contract: g.contract, observations: g.obs, equality_edges: g.eq, difference_edges: g.diff, scope_certificate: g.scope, exposures: g.exps,
-      observation_requirements: [{ observation_id: "obs-3", required_locator: { modality: "image_crop", x_start: 100, x_end: 150, y_start: 100, y_end: 150, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } }],
+      observation_requirements: [{ observation_id: "obs-3", required_locator: { modality: "image_crop", x_start: 10, x_end: 100, y_start: 10, y_end: 100, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } }],
       bundle: {
         bundle_id: "b-trunc", workspace_id: "ws-wp4",
         items: [
           { item_id: "i1", root_id: "root-a", source_version: "v1", content_digest: "dig-root-a", projection_fidelity: "lossless_exact", observation_ids: ["obs-1", "obs-1b"], locator: { modality: "image_crop", x_start: 0, x_end: 50, y_start: 0, y_end: 50, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } },
           { item_id: "i2", root_id: "root-b", source_version: "v1", content_digest: "dig-root-b", projection_fidelity: "lossless_exact", observation_ids: ["obs-2"], locator: { modality: "image_crop", x_start: 0, x_end: 40, y_start: 0, y_end: 40, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } },
-          { item_id: "i3", root_id: "root-b", source_version: "v1", content_digest: "dig-root-b", projection_fidelity: "lossless_exact", observation_ids: ["obs-3"], locator: { modality: "image_crop", x_start: 100, x_end: 149, y_start: 100, y_end: 150, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } }
+          { item_id: "i3", root_id: "root-b", source_version: "v1", content_digest: "dig-root-b", projection_fidelity: "lossless_exact", observation_ids: ["obs-3"], locator: { modality: "image_crop", x_start: 10, x_end: 99, y_start: 10, y_end: 100, image_width: 200, image_height: 200, resolution_scale_permille: 1000 } }
         ]
       }
     });
     expect(trunc.reduction.semantic_status).toBe("partial_with_bounds");
+    expect(trunc.reduction.task_answer_bounds.singleton_answer).toBeUndefined();
     expect(trunc.invalidation_reasons).toContain("scope_invalidated:crop_truncated");
 
     // 2. Resolution scale 500 < 1000

@@ -112,7 +112,7 @@ function checkImageCropItem(
   const target = req?.required_locator ?? item.required_target_locator;
   if (target !== undefined && (
     target.modality !== "image_crop" || loc.image_width !== target.image_width || loc.image_height !== target.image_height ||
-    loc.x_start > target.x_start || target.x_end > loc.x_end || loc.y_start > target.y_start || target.y_end > loc.y_end
+    loc.x_start > target.x_start || loc.x_end < target.x_end || loc.y_start > target.y_start || loc.y_end < target.y_end
   )) {
     reasons.push("scope_invalidated:crop_truncated");
     return false;
@@ -147,7 +147,7 @@ function checkVideoSegmentItem(
   const target = req?.required_locator ?? item.required_target_locator;
   if (target !== undefined && (
     target.modality !== "video_segment" || loc.total_frames !== target.total_frames || loc.clock_rate_hz !== target.clock_rate_hz ||
-    loc.start_frame > target.start_frame || target.end_frame > loc.end_frame
+    loc.start_frame > target.start_frame || loc.end_frame < target.end_frame
   )) {
     reasons.push("scope_invalidated:clock_or_reference_closure_broken");
     return false;
@@ -187,7 +187,7 @@ function verifyItemPhysical(
     return checkVideoSegmentItem(effectiveLoc, item, pin, req, reasons) ? { ok: true, effectiveLocator: effectiveLoc } : { ok: false };
   }
   const target = req?.required_locator ?? item.required_target_locator;
-  if (target !== undefined && (target.modality !== "text_utf8_span" || effectiveLoc.start_byte > target.start_byte || target.end_byte > effectiveLoc.end_byte)) {
+  if (target !== undefined && (target.modality !== "text_utf8_span" || effectiveLoc.start_byte > target.start_byte || effectiveLoc.end_byte < target.end_byte)) {
     reasons.push("scope_invalidated:uncovered_observations");
     return { ok: false };
   }
@@ -217,56 +217,7 @@ function collectObsIntervals(obs: GroundedObservation, validLocs: readonly Typed
 /** Verifies multimodal delivery fidelity/containment/closure and delegates semantic reduction to `reduceTaskEvidence`. */
 export function verifyMultimodalBundleSufficiency(input: VerifyMultimodalBundleInput): MultimodalBundleVerificationResult {
   const bundle = MultimodalEvidenceBundleSchema.parse(input.bundle);
-  const pinMap = new Map((bundle.pinned_sources ?? []).map((p) => [rootPinKey(p.workspace_id ?? bundle.workspace_id, p.root_id), p]));
-  const reqMap = new Map((input.observation_requirements ?? []).map((r) => [r.observation_id, r]));
-  const itemsByObs = new Map<string, MultimodalBundleItem[]>();
-  const nonTextRoots = new Set<string>();
-  const failedRoots = new Set<string>();
-  const invalidations: string[] = [];
-
-  for (const item of bundle.items) {
-    const itemWs = item.workspace_id ?? bundle.workspace_id;
-    const rKey = rootPinKey(itemWs, item.root_id, item.source_version, item.content_digest);
-    if (item.locator.modality !== "text_utf8_span" || item.raw_fallback_locator?.modality && item.raw_fallback_locator.modality !== "text_utf8_span") {
-      nonTextRoots.add(rKey);
-    }
-    if (item.observation_ids.length === 0) {
-      const checked = verifyItemPhysical(item, bundle.workspace_id, undefined, pinMap.get(rootPinKey(itemWs, item.root_id)), undefined, false, invalidations);
-      if (!checked.ok) failedRoots.add(rKey);
-    }
-    for (const obsId of item.observation_ids) {
-      const bucket = itemsByObs.get(obsId) ?? [];
-      bucket.push(item);
-      itemsByObs.set(obsId, bucket);
-    }
-  }
-
-  const recoverableIds: string[] = [];
-  const unrecoverableIds: string[] = [];
-  const deliveredIntervals: PhysicalByteInterval[] = [];
-
-  for (const obs of input.observations) {
-    const items = itemsByObs.get(obs.observation_id) ?? [];
-    const pin = pinMap.get(rootPinKey(obs.workspace_id, obs.root_id));
-    const req = reqMap.get(obs.observation_id);
-    const hasLossless = items.some((it) => it.projection_fidelity === "lossless_exact");
-    const obsReasons: string[] = [];
-    const validLocs: TypedEvidenceLocator[] = [];
-    for (const item of items) {
-      const checked = verifyItemPhysical(item, bundle.workspace_id, obs, pin, req, hasLossless, obsReasons);
-      if (checked.ok && checked.effectiveLocator !== undefined) validLocs.push(checked.effectiveLocator);
-    }
-    if (validLocs.length > 0) {
-      recoverableIds.push(obs.observation_id);
-      deliveredIntervals.push(...collectObsIntervals(obs, validLocs));
-    } else {
-      unrecoverableIds.push(obs.observation_id);
-      failedRoots.add(rootPinKey(obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest));
-      invalidations.push(...(obsReasons.length > 0 ? obsReasons : ["scope_invalidated:uncovered_observations"]));
-    }
-  }
-
-  appendEdgeAndNonTextRootIntervals(input, recoverableIds, nonTextRoots, failedRoots, deliveredIntervals);
+  const { recoverableIds, unrecoverableIds, invalidations, deliveredIntervals } = collectBundleDeliveries(input, bundle);
   const rawReduction = reduceTaskEvidence({
     contract: input.contract,
     observations: input.observations,
@@ -285,30 +236,87 @@ export function verifyMultimodalBundleSufficiency(input: VerifyMultimodalBundleI
   const uniqueInvalidations = [...new Set(invalidations)];
   const mergedAssumptions = [...new Set([...rawReduction.certificate_assumptions, ...uniqueInvalidations])];
   const revoked = uniqueInvalidations.length > 0 && rawReduction.semantic_status === "certified_complete";
-  const finalReduction: TaskEvidenceReduction = revoked
-    ? { ...rawReduction, semantic_status: "partial_with_bounds", scope_status: "open", task_answer_bounds: { min: rawReduction.task_answer_bounds.min, max: "unbounded" }, certificate_assumptions: mergedAssumptions }
-    : { ...rawReduction, certificate_assumptions: mergedAssumptions };
+  let finalReduction: TaskEvidenceReduction;
+  if (revoked) {
+    const { singleton_answer: _omitted, ...restBounds } = rawReduction.task_answer_bounds;
+    void _omitted;
+    finalReduction = { ...rawReduction, semantic_status: "partial_with_bounds", scope_status: "open", task_answer_bounds: { ...restBounds, max: "unbounded" }, certificate_assumptions: mergedAssumptions };
+  } else {
+    finalReduction = { ...rawReduction, certificate_assumptions: mergedAssumptions };
+  }
 
   return { reduction: finalReduction, recoverable_observation_ids: recoverableIds, unrecoverable_observation_ids: unrecoverableIds, invalidation_reasons: uniqueInvalidations };
 }
 
+function collectBundleDeliveries(input: VerifyMultimodalBundleInput, bundle: MultimodalEvidenceBundle) {
+  const pinMap = new Map((bundle.pinned_sources ?? []).map((p) => [rootPinKey(p.workspace_id ?? bundle.workspace_id, p.root_id), p]));
+  const reqMap = new Map((input.observation_requirements ?? []).map((r) => [r.observation_id, r]));
+  const itemsByObs = new Map<string, MultimodalBundleItem[]>();
+  const validNonTextRoots = new Set<string>(), failedRoots = new Set<string>();
+  const invalidations: string[] = [], recoverableIds: string[] = [], unrecoverableIds: string[] = [];
+  const deliveredIntervals: PhysicalByteInterval[] = [];
+
+  for (const item of bundle.items) {
+    const itemWs = item.workspace_id ?? bundle.workspace_id;
+    const rKey = rootPinKey(itemWs, item.root_id, item.source_version, item.content_digest);
+    if (item.observation_ids.length === 0) {
+      const checked = verifyItemPhysical(item, bundle.workspace_id, undefined, pinMap.get(rootPinKey(itemWs, item.root_id)), undefined, false, invalidations);
+      if (checked.ok && checked.effectiveLocator !== undefined) {
+        if (checked.effectiveLocator.modality === "text_utf8_span") {
+          deliveredIntervals.push({ workspace_id: itemWs, root_id: item.root_id, source_version: item.source_version, content_digest: item.content_digest, start_byte: checked.effectiveLocator.start_byte, end_byte: checked.effectiveLocator.end_byte });
+        } else validNonTextRoots.add(rKey);
+      } else failedRoots.add(rKey);
+    }
+    for (const obsId of item.observation_ids) {
+      const bucket = itemsByObs.get(obsId) ?? [];
+      bucket.push(item);
+      itemsByObs.set(obsId, bucket);
+    }
+  }
+
+  for (const obs of input.observations) {
+    const items = itemsByObs.get(obs.observation_id) ?? [], pin = pinMap.get(rootPinKey(obs.workspace_id, obs.root_id)), req = reqMap.get(obs.observation_id);
+    const hasLossless = items.some((it) => it.projection_fidelity === "lossless_exact"), obsReasons: string[] = [], validLocs: TypedEvidenceLocator[] = [];
+    const obsRootKey = rootPinKey(obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest);
+    for (const item of items) {
+      const checked = verifyItemPhysical(item, bundle.workspace_id, obs, pin, req, hasLossless, obsReasons);
+      if (checked.ok && checked.effectiveLocator !== undefined) {
+        validLocs.push(checked.effectiveLocator);
+        if (checked.effectiveLocator.modality !== "text_utf8_span") validNonTextRoots.add(obsRootKey);
+      }
+    }
+    if (validLocs.length > 0) { recoverableIds.push(obs.observation_id); deliveredIntervals.push(...collectObsIntervals(obs, validLocs)); }
+    else { unrecoverableIds.push(obs.observation_id); failedRoots.add(obsRootKey); invalidations.push(...(obsReasons.length > 0 ? obsReasons : ["scope_invalidated:uncovered_observations"])); }
+  }
+
+  const cleanNonTextRoots = new Set([...validNonTextRoots].filter((k) => !failedRoots.has(k)));
+  appendEdgeAndNonTextRootIntervals(input, bundle.workspace_id, recoverableIds, cleanNonTextRoots, deliveredIntervals);
+  return { recoverableIds, unrecoverableIds, invalidations, deliveredIntervals };
+}
+
 function appendEdgeAndNonTextRootIntervals(
-  input: VerifyMultimodalBundleInput, recoverableIds: readonly string[], nonTextRoots: ReadonlySet<string>,
-  failedRoots: ReadonlySet<string>, deliveredIntervals: PhysicalByteInterval[]
+  input: VerifyMultimodalBundleInput, bundleWorkspace: string, recoverableIds: readonly string[],
+  cleanNonTextRoots: ReadonlySet<string>, deliveredIntervals: PhysicalByteInterval[]
 ): void {
   const recoverableSet = new Set(recoverableIds);
+  const creditCleanNonTextSpan = (s: IssuedSpanEntry): void => {
+    const ws = s.workspace_id ?? bundleWorkspace;
+    if (cleanNonTextRoots.has(rootPinKey(ws, s.root_id, s.source_version, s.content_digest))) {
+      deliveredIntervals.push(spanInterval(s, ws));
+    }
+  };
   for (const edge of [...(input.equality_edges ?? []), ...(input.difference_edges ?? [])]) {
     if (recoverableSet.has(edge.left_observation_id) && recoverableSet.has(edge.right_observation_id)) {
-      edge.supporting_spans.forEach((s) => deliveredIntervals.push(spanInterval(s)));
+      edge.supporting_spans.forEach(creditCleanNonTextSpan);
     }
   }
   for (const gc of input.guard_constraints ?? []) {
-    if (gc.provenance.kind === "source_witness") gc.provenance.supporting_spans.forEach((s) => deliveredIntervals.push(spanInterval(s)));
+    if (gc.provenance.kind === "source_witness") gc.provenance.supporting_spans.forEach(creditCleanNonTextSpan);
   }
   if (input.scope_certificate?.status === "exhausted_under_contract") {
     for (const pin of input.scope_certificate.inventory_pins) {
       const rKey = rootPinKey(pin.workspace_id, pin.root_id, pin.source_version, pin.content_digest);
-      if (nonTextRoots.has(rKey) && !failedRoots.has(rKey) && pin.byte_length > 0) {
+      if (cleanNonTextRoots.has(rKey) && pin.byte_length > 0) {
         deliveredIntervals.push({ workspace_id: pin.workspace_id, root_id: pin.root_id, source_version: pin.source_version, content_digest: pin.content_digest, start_byte: 0, end_byte: pin.byte_length });
       }
     }
