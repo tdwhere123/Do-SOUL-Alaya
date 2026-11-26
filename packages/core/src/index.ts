@@ -338,3 +338,7 @@ export {
   type OutOfTreeExplorationSafetyResult,
   type VerifyMultimodalBundleInput
 } from "./recall/observation/multimodal-simulation-verifier.js";
+export {
+  verifyDecodedDeliveryEvidence,
+  type VerifyDecodedDeliveryEvidenceInput
+} from "./recall/observation/delivery-receipt-verifier.js";

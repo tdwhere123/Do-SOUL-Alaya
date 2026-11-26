@@ -179,7 +179,8 @@ export function runConditionalFieldWorkerRecall(
       ...(payload.supports_product_updates === undefined
         ? {}
         : { supports_product_updates: payload.supports_product_updates }),
-      ...(payload.response_view === undefined ? {} : { response_view: payload.response_view })
+      ...(payload.response_view === undefined ? {} : { response_view: payload.response_view }),
+      ...(payload.task_evidence === undefined ? {} : { task_evidence: payload.task_evidence })
     }, { issue: "defer", capture_budget_work: adapters.capture_budget_work,
       structural_discovery: adapters.structural_discovery });
     const memberInputs = firstPage ? assembled?.memberInputs() : undefined;

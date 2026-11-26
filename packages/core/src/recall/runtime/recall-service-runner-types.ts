@@ -73,6 +73,7 @@ export type ConditionalFieldRecallRequest = Readonly<{
   readonly supports_source_evidence?: boolean;
   readonly supports_product_updates?: boolean;
   readonly response_view?: "full" | "compact" | "passage";
+  readonly task_evidence?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext;
 }>;
 
 export interface RecallExecutionParams {
@@ -109,6 +110,7 @@ export interface RecallExecutionParams {
   readonly supports_source_evidence?: boolean;
   readonly supports_product_updates?: boolean;
   readonly response_view?: "full" | "compact" | "passage";
+  readonly task_evidence?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext;
 }
 
 export interface RecallExecutionContext {

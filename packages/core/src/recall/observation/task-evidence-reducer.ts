@@ -15,7 +15,7 @@ import {
   partitionObservationsByEquality, type ComponentEvaluation, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import {
-  isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
+  inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals
 } from "./physical-interval-coverage.js";
 import { findUnopenedMatchingDirectoryClues, type DirectoryClueEntry } from "./task-gap-operator.js";
@@ -65,7 +65,8 @@ export function reduceTaskEvidence(input: ReduceTaskEvidenceInput): TaskEvidence
   input.meter?.charge(input.observations.length + eqEdges.length + diffEdges.length + 1, 256, "task evidence reduction");
 
   const instanceObs = input.observations.filter((o) => o.observation_kind === "instance_mention");
-  const visible = filterVisibleEvidence(instanceObs, eqEdges, diffEdges, guardConstraints, input.delivered_intervals);
+  const defaultWs = inferDefaultWorkspaceId(input.observations, contract.declared_scope.authorized_inventory_pins);
+  const visible = filterVisibleEvidence(instanceObs, eqEdges, diffEdges, guardConstraints, input.delivered_intervals, defaultWs);
   const unopenedDirs = findUnopenedMatchingDirectoryClues(contract, input.exposures ?? [], input.directory_entries ?? []);
   const unopenedClueCount = Math.max(input.unopened_clue_count ?? 0, unopenedDirs.routable.length);
   const unreadSpanCount = input.unread_span_count ?? 0;
@@ -330,15 +331,16 @@ function filterVisibleEvidence(
   eqEdges: readonly GroundedEqualityEdge[],
   diffEdges: readonly GroundedDifferenceEdge[],
   constraints: readonly GuardConstraint[],
-  deliveredIntervals?: readonly PhysicalByteInterval[]
+  deliveredIntervals?: readonly PhysicalByteInterval[],
+  defaultWorkspaceId = ""
 ): VisibleSubset {
-  const merged = deliveredIntervals === undefined ? undefined : mergeVersionedPhysicalIntervals(deliveredIntervals);
-  const visibleObs = merged === undefined ? observations : observations.filter((o) => isObservationPhysicallyCovered(o, merged));
+  const merged = deliveredIntervals === undefined ? undefined : mergeVersionedPhysicalIntervals(deliveredIntervals, defaultWorkspaceId);
+  const visibleObs = merged === undefined ? observations : observations.filter((o) => isObservationPhysicallyCovered(o, merged, defaultWorkspaceId));
   const visibleIds = new Set(visibleObs.map((o) => o.observation_id));
-  const visibleEq = eqEdges.filter((e) => isEdgePhysicallyCovered(e, visibleIds, merged));
-  const visibleDiff = diffEdges.filter((d) => isEdgePhysicallyCovered(d, visibleIds, merged));
+  const visibleEq = eqEdges.filter((e) => isEdgePhysicallyCovered(e, visibleIds, merged, defaultWorkspaceId));
+  const visibleDiff = diffEdges.filter((d) => isEdgePhysicallyCovered(d, visibleIds, merged, defaultWorkspaceId));
   const visibleConstraints = merged === undefined ? constraints : constraints.filter(
-    (c) => c.provenance.kind === "contract_prior" || c.provenance.supporting_spans.every((s) => isSpanPhysicallyCovered(s, merged))
+    (c) => c.provenance.kind === "contract_prior" || c.provenance.supporting_spans.every((s) => isSpanPhysicallyCovered(s, merged, defaultWorkspaceId))
   );
   const hasUncovered = merged !== undefined && (
     visibleObs.length < observations.length || visibleEq.length < eqEdges.length ||

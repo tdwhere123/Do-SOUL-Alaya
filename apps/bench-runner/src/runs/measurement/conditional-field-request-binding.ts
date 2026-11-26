@@ -6,6 +6,7 @@ import {
   QueryViewSchema,
   RequestBudgetSchema,
   ResultKindViewSchema,
+  TaskDeliveryReceiptSchema,
   capContractId,
   type RequestBudget
 } from "@do-soul/alaya-protocol";
@@ -77,7 +78,8 @@ export const ConditionalFieldExecutionReceiptSchema = z.object({
   rss_sampling_method: z.literal("process.memoryUsage().rss").optional(),
   worker: WorkerReceipt.optional(),
   actual: ActualReceipt.optional(),
-  query_preparation: SourceSemanticQueryPreparationSchema.optional()
+  query_preparation: SourceSemanticQueryPreparationSchema.optional(),
+  task_delivery_receipt: TaskDeliveryReceiptSchema.optional()
 }).strict().readonly().superRefine((receipt, context) => {
   const compiled = compileConditionalFieldQuery(receipt.compile_input);
   const expectedInterpretation = interpretationIdentity({ interpretation_clock: receipt.compile_input.interpretation_clock });
