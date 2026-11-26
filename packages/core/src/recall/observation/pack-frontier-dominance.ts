@@ -3,9 +3,10 @@ import {
   observationInstantOrderKey,
   type IssuedSpanEntry,
   type PackCandidatePassage,
-  type PremiseGuardExpr,
-  type SourceSemanticResourceLedger
+  type PremiseGuardExpr
 } from "@do-soul/alaya-protocol";
+import { collectEvidenceGuards } from "./guard-model.js";
+import { canIndependentlyQualify } from "./mention-component-contraction.js";
 import {
   inferDefaultWorkspaceId,
   isObservationPhysicallyCovered,
@@ -23,6 +24,8 @@ export type PackScore = Readonly<{
   min_distinct: number;
   max_distinct: number;
   ambiguity_width: number;
+  scope_closed: boolean;
+  temporal_grounded_count: number;
   latest_support: number;
   residual_count: number;
   obligation_count: number;
@@ -31,8 +34,6 @@ export type PackScore = Readonly<{
   access_position_sum: number;
   covered_obligations: readonly string[];
   has_tentative_conflict: boolean;
-  framing_bytes: number;
-  root_footprint_bytes: number;
 }>;
 
 export type SuffixInteractionIndex = Readonly<{
@@ -46,7 +47,6 @@ export type SuffixInteractionIndex = Readonly<{
 export type DominanceEntry = Readonly<{
   score: PackScore;
   privCost: number;
-  hasCustomFitPack: boolean;
 }>;
 
 export function defaultWorkspaceForContext(taskContext: PackTaskContext | undefined): string {
@@ -194,7 +194,9 @@ function buildSharedGuardPart(
     .sort();
   const guardedObs = coveredObs
     .filter((o) => fObs.has(o.observation_id) || typeof o.subject_match !== "string" || typeof o.category_match !== "string" || o.realization_guard !== undefined)
-    .map((o) => canonicalJson([o.observation_id, o.subject_match, o.category_match, o.realization_guard ?? null]))
+    .map((o) => canonicalJson([
+      o.observation_id, o.subject_match, o.category_match, o.realization_state, o.realization_guard ?? null, o.temporal_reading
+    ]))
     .sort();
   const mapCoveredEdges = (edges: readonly NonNullable<PackTaskContext["equality_edges"]>[number][] | readonly NonNullable<PackTaskContext["difference_edges"]>[number][]): string[] =>
     edges
@@ -216,11 +218,19 @@ export function buildSharedSignatureAndPrivCost(
   const defaultWs = defaultWorkspaceForContext(taskContext);
   const fPins = suffix.futurePins[index]!;
   const fRoots = suffix.futureRoots[index]!;
-  const merged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals), defaultWs);
+  const intervals = current.flatMap((c) => c.intervals);
+  const merged = mergeVersionedPhysicalIntervals(intervals, defaultWs);
   const sharedIntervals: Array<readonly [string, readonly { start_byte: number; end_byte: number }[]]> = [];
-  let privIntervalBytes = 0;
   for (const [pKey, ranges] of [...merged.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     if (fPins.has(pKey)) sharedIntervals.push([pKey, ranges]);
+  }
+  // The pack byte budget preserves the raw interval pins even when the reducer infers a workspace.
+  const costMerged = defaultWs === "" ? merged : mergeVersionedPhysicalIntervals(intervals);
+  const sharedCostPins = new Set(intervals.filter((iv) => fPins.has(versionedPinKey(iv, defaultWs))).map((iv) => versionedPinKey(iv)));
+  const sharedCostIntervals: typeof sharedIntervals = [];
+  let privIntervalBytes = 0;
+  for (const [pKey, ranges] of [...costMerged.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (sharedCostPins.has(pKey)) sharedCostIntervals.push([pKey, ranges]);
     else for (const r of ranges) privIntervalBytes += r.end_byte - r.start_byte;
   }
   const framing = current.reduce((s, c) => s + (c.framing_bytes ?? 0), 0);
@@ -245,7 +255,7 @@ export function buildSharedSignatureAndPrivCost(
     sharedUnlocked = [...new Set(current.flatMap((c) => c.unlocked_component_ids))].filter((id) => fUnlocked.has(id)).sort();
   }
   return {
-    key: canonicalJson([index, sharedRoots, sharedIntervals, sharedAllowed, sharedGuardPart, latestTs, sharedUnlocked]),
+    key: canonicalJson([index, sharedRoots, sharedIntervals, sharedCostIntervals, sharedAllowed, sharedGuardPart, latestTs, sharedUnlocked]),
     privCost: privIntervalBytes + framing
   };
 }
@@ -270,15 +280,26 @@ function computeMaxCoveredOrderKey(
   return maxKey;
 }
 
+/** Checks that private task evidence remains independent of identical suffixes. */
+export function allowsSharedDominance(taskContext: PackTaskContext | undefined): boolean {
+  if (taskContext === undefined) return true;
+  // Contraction, world elimination, scope closure and latest ties can change the value of private evidence.
+  return taskContext.contract.objective.kind !== "latest" &&
+    taskContext.scope_certificate?.status !== "exhausted_under_contract" &&
+    (taskContext.equality_edges?.length ?? 0) === 0 &&
+    (taskContext.difference_edges?.length ?? 0) === 0 &&
+    (taskContext.guard_constraints?.length ?? 0) === 0 &&
+    collectEvidenceGuards(taskContext.observations, []).length === 0 &&
+    (taskContext.candidate_observation_ids === undefined || defaultWorkspaceForContext(taskContext) !== "");
+}
+
 /** Checks Theorem 3(1) dominance A1 >= A2 within the same (index, sharedSig) bucket. */
 export function isDominatedByBucket(
   bucket: readonly DominanceEntry[],
   candScore: PackScore,
   candPrivCost: number,
-  taskContext: PackTaskContext | undefined,
-  hasCustomFitPack: boolean
+  taskContext: PackTaskContext | undefined
 ): boolean {
-  if (hasCustomFitPack) return false;
   for (const prev of bucket) {
     const a1 = prev.score;
     const a2 = candScore;
@@ -293,8 +314,10 @@ export function isDominatedByBucket(
       if (a1.unlocked_component_count === 0 && a1.obligation_count === 0 && a1.slot_count !== a2.slot_count) continue;
       return true;
     }
-    if ((a2.certified_complete && !a1.certified_complete) || a1.latest_support < a2.latest_support) continue;
-    if (a1.min_distinct < a2.min_distinct || a1.ambiguity_width > a2.ambiguity_width || a1.residual_count > a2.residual_count) continue;
+    if (a1.scope_closed !== a2.scope_closed || (a2.certified_complete && !a1.certified_complete) || a1.latest_support < a2.latest_support) continue;
+    if (a1.min_distinct < a2.min_distinct || a1.residual_count > a2.residual_count ||
+      a1.temporal_grounded_count < a2.temporal_grounded_count) continue;
+    if (a1.scope_closed ? a1.ambiguity_width > a2.ambiguity_width : a1.max_distinct < a2.max_distinct) continue;
     if (a1.has_tentative_conflict && !a2.has_tentative_conflict) continue;
     if (a1.min_distinct === 0 && a1.obligation_count === 0 && a1.slot_count !== a2.slot_count) continue;
     return true;
@@ -322,7 +345,6 @@ export function evaluateSubtreeBound(params: Readonly<{
   best: PackScore | null;
   taskContext: PackTaskContext | undefined;
   potentialByCandidate: ReadonlyMap<string, number>;
-  meter?: SourceSemanticResourceLedger;
 }>): Readonly<{ scalarUb: number; canBeat: boolean }> {
   const { current, currentScore, currentBytes, ordered, startIndex, maxSlots, best, taskContext, potentialByCandidate } = params;
   const remainingSlots = maxSlots - current.length;
@@ -342,12 +364,24 @@ export function evaluateSubtreeBound(params: Readonly<{
       (maxUnlocked === best.unlocked_component_count && unionObs.size >= best.obligation_count);
     return { scalarUb: maxUnlocked, canBeat };
   }
-  const baseMin = currentScore === null ? 0 : currentScore.min_distinct;
-  const maxPossibleMin = computeMaxPossibleMin(current, remaining, remainingSlots, baseMin, taskContext);
+  const defaultWs = defaultWorkspaceForContext(taskContext);
+  const maxPossibleMax = countCoverableMentionComponents([...current, ...remaining], taskContext, defaultWs);
+  // A nonempty graph with m difference edges is colorable with at most m + 1 colors.
+  const maxPossibleMin = Math.min(maxPossibleMax, (taskContext.difference_edges?.length ?? 0) + 1);
   const scalarUb = taskContext.contract.objective.kind === "at_least_k"
     ? Math.min(maxPossibleMin, taskContext.contract.objective.threshold_k)
     : maxPossibleMin;
   if (best === null) return { scalarUb, canBeat: true };
+  const unionObs = new Set(current.flatMap((c) => c.obligation_ids));
+  remaining.forEach((c) => c.obligation_ids.forEach((ob) => unionObs.add(ob)));
+  const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) => candidateUnionBytes(c, defaultWs)));
+  const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
+  return {
+    scalarUb,
+    canBeat: canReachBetterScore(taskContext, best, maxPossibleMin, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess)
+  };
+}
+
 function candidateUnionBytes(candidate: PackCandidatePassage, defaultWs: string): number {
   let bytes = candidate.framing_bytes ?? 0;
   for (const ranges of mergeVersionedPhysicalIntervals(candidate.intervals, defaultWs).values()) {
@@ -356,81 +390,63 @@ function candidateUnionBytes(candidate: PackCandidatePassage, defaultWs: string)
   return bytes;
 }
 
-  const unionObs = new Set(current.flatMap((c) => c.obligation_ids));
-  remaining.forEach((c) => c.obligation_ids.forEach((ob) => unionObs.add(ob)));
-  const defaultWs = defaultWorkspaceForContext(taskContext);
-  const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) => candidateUnionBytes(c, defaultWs)));
-  const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
-  return {
-    scalarUb,
-    canBeat: canReachBetterScore(taskContext, best, maxPossibleMin, unionObs.size, minExtBytes, minExtAccess)
-  };
-}
-
-function computeMaxPossibleMin(
-  current: readonly PackCandidatePassage[],
-  remaining: readonly PackCandidatePassage[],
-  remainingSlots: number,
-  baseMin: number,
-  taskContext: PackTaskContext
+function countCoverableMentionComponents(
+  reachable: readonly PackCandidatePassage[], taskContext: PackTaskContext, defaultWs: string
 ): number {
-  const defaultWs = defaultWorkspaceForContext(taskContext);
-  const currentMerged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals), defaultWs);
-  const unionReachable = [...current, ...remaining];
-  const unionMerged = mergeVersionedPhysicalIntervals(unionReachable.flatMap((c) => c.intervals), defaultWs);
+  const intervals = reachable.flatMap((c) => c.intervals);
+  const merged = mergeVersionedPhysicalIntervals(intervals, defaultWs);
+  // Nominations can narrow a multi-workspace context and change the reducer's default for unpinned intervals.
+  const mayNarrowWorkspace = defaultWs === "" && taskContext.candidate_observation_ids !== undefined &&
+    intervals.some((iv) => iv.workspace_id === undefined);
   const allowedIds = taskContext.candidate_observation_ids === undefined ? null
-    : new Set(unionReachable.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
+    : new Set(reachable.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
   const coverableObs = taskContext.observations.filter((o) =>
     o.observation_kind === "instance_mention" && (allowedIds === null || allowedIds.has(o.observation_id)) &&
-    isObservationPhysicallyCovered(o, unionMerged, defaultWs)
+    (mayNarrowWorkspace || isObservationPhysicallyCovered(o, merged, defaultWs))
   );
   const coverableIds = new Set(coverableObs.map((o) => o.observation_id));
-  const allCovered = (spans: readonly IssuedSpanEntry[], m: MergedVersionedIntervalMap): boolean =>
-    spans.every((s) => isSpanPhysicallyCovered(s, m, defaultWs));
-  const curAllowed = taskContext.candidate_observation_ids === undefined ? null
-    : new Set(current.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
-  const newlyCoverable = coverableObs.filter((o) =>
-    !((curAllowed === null || curAllowed.has(o.observation_id)) && isObservationPhysicallyCovered(o, currentMerged, defaultWs))
-  );
-  const newObsIds = new Set(newlyCoverable.map((o) => o.observation_id));
-  const hasNewEdgeOrGuard =
-    (taskContext.equality_edges ?? []).some((e) => coverableIds.has(e.left_observation_id) && coverableIds.has(e.right_observation_id) &&
-      allCovered(e.supporting_spans, unionMerged) && !allCovered(e.supporting_spans, currentMerged)) ||
-    (taskContext.difference_edges ?? []).some((d) => coverableIds.has(d.left_observation_id) && coverableIds.has(d.right_observation_id) &&
-      allCovered(d.supporting_spans, unionMerged) && !allCovered(d.supporting_spans, currentMerged)) ||
-    (taskContext.guard_constraints ?? []).some((g) => g.provenance.kind === "source_witness" &&
-      allCovered(g.provenance.supporting_spans, unionMerged) && !allCovered(g.provenance.supporting_spans, currentMerged)) ||
-    [...(taskContext.equality_edges ?? []), ...(taskContext.difference_edges ?? [])].some(
-      (edge) => newObsIds.has(edge.left_observation_id) || newObsIds.has(edge.right_observation_id)
-    );
-  if (hasNewEdgeOrGuard) return coverableObs.length;
-  const overlapGains = remaining.map((c) => {
-    const cMerged = mergeVersionedPhysicalIntervals(c.intervals, defaultWs);
-    if (taskContext.candidate_observation_ids === undefined) return newlyCoverable.filter((o) => obsSpansOverlapMerged(o, cMerged, defaultWs)).length;
-    const mapped = new Set(taskContext.candidate_observation_ids.get(c.candidate_id) ?? []);
-    return newlyCoverable.filter((o) => mapped.has(o.observation_id) || obsSpansOverlapMerged(o, cMerged, defaultWs)).length;
-  }).sort((a, b) => b - a);
-  return Math.min(coverableObs.length, baseMin + overlapGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0));
+  const equalityEndpoints = new Set<string>();
+  for (const edge of taskContext.equality_edges ?? []) {
+    if (!coverableIds.has(edge.left_observation_id) || !coverableIds.has(edge.right_observation_id)) continue;
+    if (!mayNarrowWorkspace && !edge.supporting_spans.every((s) => isSpanPhysicallyCovered(s, merged, defaultWs))) continue;
+    equalityEndpoints.add(edge.left_observation_id);
+    equalityEndpoints.add(edge.right_observation_id);
+  }
+  // Equality can combine realization and time from separately disqualified mentions.
+  return coverableObs.filter((o) => equalityEndpoints.has(o.observation_id) || canIndependentlyQualify(o, taskContext.contract)).length;
 }
 
 function canReachBetterScore(
-  taskContext: PackTaskContext, best: PackScore, maxPossibleMin: number,
+  taskContext: PackTaskContext, best: PackScore, maxPossibleMin: number, maxPossibleMax: number,
   maxObligations: number, minExtBytes: number, minExtAccess: number
 ): boolean {
   const objective = taskContext.contract.objective;
+  const closurePossible = taskContext.scope_certificate?.status === "exhausted_under_contract";
+  if (!best.certified_complete && (closurePossible ||
+    (objective.kind === "at_least_k" && maxPossibleMin >= objective.threshold_k))) return true;
   if (objective.kind === "at_least_k") {
     const bestCap = Math.min(best.min_distinct, objective.threshold_k);
     const maxCap = Math.min(maxPossibleMin, objective.threshold_k);
     if (maxCap !== bestCap) return maxCap > bestCap;
+    if (bestCap < objective.threshold_k && !best.scope_closed) {
+      if (closurePossible) return true;
+      const maxUpper = Math.min(maxPossibleMax, objective.threshold_k);
+      const bestUpper = Math.min(best.max_distinct, objective.threshold_k);
+      if (maxUpper !== bestUpper) return maxUpper > bestUpper;
+    }
     if (maxObligations !== best.obligation_count) return maxObligations > best.obligation_count;
     if (bestCap === 0) return true;
     return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
   }
-  if (objective.kind === "latest" && best.latest_support === 0) return true;
-  if (taskContext.scope_certificate?.status === "exhausted_under_contract" && !best.certified_complete) return true;
+  if (objective.kind === "latest" && best.latest_support === 0 && maxPossibleMin > 0) return true;
   if (maxPossibleMin !== best.min_distinct) return maxPossibleMin > best.min_distinct;
-  const uncertaintyLeft = objective.kind === "exact_count" ? best.ambiguity_width : best.ambiguity_width + best.residual_count;
-  if (uncertaintyLeft > 0) return true;
+  if (!best.scope_closed) {
+    if (closurePossible) return true;
+    if (maxPossibleMax !== best.max_distinct) return maxPossibleMax > best.max_distinct;
+    if (maxPossibleMax > 0 || best.residual_count > 1) return true;
+  } else if (best.ambiguity_width > 0 || best.residual_count > 0 || maxPossibleMax > best.temporal_grounded_count) {
+    return true;
+  }
   if (maxObligations !== best.obligation_count) return maxObligations > best.obligation_count;
   if (best.min_distinct === 0 && best.obligation_count === 0) return true;
   if (objective.kind === "exact_count") {

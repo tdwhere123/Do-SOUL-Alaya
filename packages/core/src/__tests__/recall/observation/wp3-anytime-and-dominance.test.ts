@@ -25,11 +25,13 @@ import {
   encodeRecallPageResponse,
   frameEncodedIndex,
   issueHostSpanCatalog,
-  reduceTaskEvidence,
   requireHostSpan,
   selectJointIntervalUnionPack,
   type PackTaskContext
 } from "../../../index.js";
+import { bruteForcePackOracle } from "./pack-selection-oracle.js";
+import { isStrictlyBetter } from "../../../recall/observation/interval-union-pack-selector.js";
+import type { PackScore } from "../../../recall/observation/pack-frontier-dominance.js";
 
 function makeExp(root_id: string, text: string, workspace_id = "ws-wp3"): SourceExposureDescriptor {
   return {
@@ -87,97 +89,84 @@ function contractFor(objective: TaskContract["objective"]): TaskContract {
   };
 }
 
-function bruteForceOptimal(
-  candidates: readonly PackCandidatePassage[],
-  maxSlots: number,
-  maxBytes: number,
-  taskContext?: PackTaskContext,
-  fitPack?: (selected: readonly PackCandidatePassage[]) => boolean
-): { bestIds: string[]; optScalar: number } {
-  let bestIds: string[] = [];
-  let bestKey: number[] = [-Infinity, -Infinity, -Infinity, -Infinity, Infinity, Infinity];
-  let optScalar = 0;
-  const n = candidates.length;
-  for (let mask = 0; mask < (1 << n); mask += 1) {
-    const picked = candidates.filter((_, i) => ((mask >> i) & 1) === 1);
-    if (picked.length > maxSlots || new Set(picked.map((c) => c.root_id)).size !== picked.length) continue;
-    const intervals = picked.flatMap((c) => c.intervals);
-    const byPin = new Map<string, { start: number; end: number }[]>();
-    for (const iv of intervals) {
-      const k = `${iv.root_id}\0${iv.source_version}\0${iv.content_digest}`;
-      const list = byPin.get(k) ?? [];
-      list.push({ start: iv.start_byte, end: iv.end_byte });
-      byPin.set(k, list);
-    }
-    let unionBytes = 0;
-    for (const list of byPin.values()) {
-      list.sort((a, b) => a.start - b.start || a.end - b.end);
-      let cs = -1, ce = -1;
-      for (const iv of list) {
-        if (iv.start > ce) { if (ce > cs) unionBytes += ce - cs; cs = iv.start; ce = iv.end; }
-        else if (iv.end > ce) ce = iv.end;
-      }
-      if (ce > cs) unionBytes += ce - cs;
-    }
-    const totalBytes = unionBytes + picked.reduce((s, c) => s + (c.framing_bytes ?? 0), 0);
-    if (totalBytes > maxBytes) continue;
-    if (picked.length > 0 && fitPack !== undefined && !fitPack(picked)) continue;
-    const obligations = new Set(picked.flatMap((c) => c.obligation_ids)).size;
-    const components = new Set(picked.flatMap((c) => c.unlocked_component_ids)).size;
-    const accessSum = picked.reduce((s, c) => s + c.access_position, 0);
-    let key: number[];
-    let scalar = components;
-    if (taskContext !== undefined) {
-      const allowed = taskContext.candidate_observation_ids === undefined ? null
-        : new Set(picked.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
-      const scopedObs = allowed === null ? taskContext.observations : taskContext.observations.filter((o) => allowed.has(o.observation_id));
-      const red = reduceTaskEvidence({
-        contract: taskContext.contract,
-        observations: scopedObs,
-        equality_edges: taskContext.equality_edges ?? [],
-        difference_edges: taskContext.difference_edges ?? [],
-        guard_constraints: taskContext.guard_constraints ?? [],
-        delivered_intervals: intervals
-      });
-      if (red.semantic_status === "model_conflict") continue;
-      const cert = red.semantic_status === "certified_complete" ? 1 : 0;
-      const minD = red.observed_count_bounds.min;
-      const maxD = red.observed_count_bounds.max;
-      const width = maxD - minD;
-      const res = red.qualification_residual;
-      const resCount = res.unknown_subject_ids.length + res.unknown_category_ids.length +
-        res.ambiguous_or_undated_temporal_ids.length + res.unknown_realization_ids.length +
-        res.latest_tie_observation_ids.length + (res.unread_overwrite_risk ? 1 : 0);
-      const latestSup = taskContext.contract.objective.kind === "latest" && minD > 0 &&
-        res.ambiguous_or_undated_temporal_ids.length === 0 && res.latest_tie_observation_ids.length === 0 ? 1 : 0;
-      const obj = taskContext.contract.objective;
-      if (obj.kind === "at_least_k") {
-        scalar = Math.min(minD, obj.threshold_k);
-        const zeroSlots = scalar === 0 && obligations === 0 ? picked.length : 0;
-        key = [scalar, obligations, zeroSlots, -totalBytes, -accessSum, 0, 0, 0];
-      } else if (obj.kind === "exact_count") {
-        scalar = minD;
-        const zeroSlots = minD === 0 && maxD === 0 && obligations === 0 ? picked.length : 0;
-        key = [cert, minD, -width, obligations, zeroSlots, -accessSum, -totalBytes, 0];
-      } else {
-        scalar = minD;
-        const zeroSlots = minD === 0 && obligations === 0 ? picked.length : 0;
-        key = [cert, obj.kind === "latest" ? latestSup : 0, minD, -(width + resCount), obligations, zeroSlots, -totalBytes, -accessSum];
-      }
-    } else {
-      const zeroSlots = components === 0 && obligations === 0 ? picked.length : 0;
-      key = [components, obligations, zeroSlots, -accessSum, -totalBytes, 0, 0, 0];
-    }
-    if (key.some((v, idx) => v !== bestKey[idx]!) && key.find((v, idx) => v !== bestKey[idx]!)! > bestKey[key.findIndex((v, idx) => v !== bestKey[idx]!)]!) {
-      bestKey = key;
-      bestIds = picked.map((c) => c.candidate_id);
-      optScalar = scalar;
-    }
-  }
-  return { bestIds: [...bestIds].sort(), optScalar };
-}
+describe("WP3 Shared-Source Dominance, Encoder Fit & Anytime Bounds", () => {
+  it("prefers the narrower envelope at an equal lower bound in closed scope", () => {
+    const wide: PackScore = {
+      certified_complete: false, scope_closed: true, min_distinct: 3, max_distinct: 5, ambiguity_width: 2,
+      temporal_grounded_count: 0, residual_count: 1, latest_support: 0, unlocked_component_count: 0,
+      obligation_count: 0, covered_obligations: [], slot_count: 1, interval_union_bytes: 10,
+      access_position_sum: 0, has_tentative_conflict: false
+    };
+    const narrow = { ...wide, max_distinct: 3, ambiguity_width: 0 };
+    expect(isStrictlyBetter(narrow, wide, true, { kind: "exact_count" })).toBe(true);
+    expect(isStrictlyBetter(wide, narrow, true, { kind: "exact_count" })).toBe(false);
+  });
 
-describe("WP3 Shared-Source Dominance (CE 8), Encoder Fit & Anytime L <= OPT <= U", () => {
+  it("matches exhaustive selection on open and closed pools with split temporal spans", () => {
+    let seed = 17;
+    const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+    const day = "2026-01-02T00:00:00Z";
+    const temporal_requirement = {
+      kind: "within_window" as const, start_iso: "2026-01-01T00:00:00Z",
+      end_iso: "2026-01-03T00:00:00Z", interpretation_clock: "2026-01-03T00:00:00Z"
+    };
+    for (let trial = 0; trial < 8; trial += 1) {
+      const exps = Array.from({ length: 6 }, (_, i) => makeExp(`r-${i}`, `pet ${i} time token`));
+      const observations = exps.map((exp, i): GroundedObservation => {
+        const sub = `pet ${i}`;
+        const cat = catWith(exp, [sub, "time token"]);
+        const truth = i === 0 ? "true" : i === 1 ? "unknown" : (["false", "unknown", "true"] as const)[Math.floor(random() * 3)]!;
+        const obs = admitObs(cat, `obs-${i}`, sub, truth);
+        if (i > 1 && random() < 0.5) return obs;
+        return { ...obs, temporal_reading: { kind: "interval", start_iso: day, end_iso: day, time_span: requireHostSpan(cat, "time token") } };
+      });
+      const interval = (exp: SourceExposureDescriptor, start_byte: number, end_byte: number) => ({
+        workspace_id: exp.workspace_id, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+        start_byte, end_byte
+      });
+      const candidates = exps.map((exp, i): PackCandidatePassage => ({
+        candidate_id: `c-${i}`, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+        intervals: i === 2
+          ? [interval(exps[1]!, 7, exps[1]!.end_byte)]
+          : [interval(exp, 0, i === 1 ? 8 : exp.end_byte)],
+        obligation_ids: i > 2 && random() < 0.5 ? ["extra"] : [],
+        unlocked_component_ids: [], access_position: 2 ** i
+      }));
+      const pins = exps.slice(0, 2).map((exp) => ({
+        workspace_id: exp.workspace_id, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+        byte_length: exp.end_byte
+      }));
+      const receipts = pins.map(({ byte_length, ...pin }, i) => ({
+        ...pin, covered_intervals: [[0, byte_length]] as const, observation_ids: [`obs-${i}`]
+      }));
+      const closed: ScopeCertificate = {
+        status: "exhausted_under_contract", task_revision: "rev-wp3", domain_id: "dom-wp3",
+        closure_basis: "complete_authorized_inventory", conditional_on_extraction: true,
+        manifest_digest: computeInventoryManifestDigest(pins), inventory_pins: pins,
+        observed_coverage_digest: computeExtractionCoverageDigest(receipts), extraction_receipts: receipts
+      };
+      const candidate_observation_ids = new Map(candidates.map((c, i) => [c.candidate_id, i === 2 ? [] : [`obs-${i}`]] as const));
+      const maxBytes = trial % 2 === 0 ? 35 : 52;
+      for (const scope_certificate of [{ status: "open" } as const, closed]) {
+        for (const objective of [{ kind: "exact_count" }, { kind: "at_least_k", threshold_k: 2 }, { kind: "enumerate" }] as const) {
+          const contract: TaskContract = {
+            ...contractFor(objective), temporal_requirement,
+            declared_scope: { domain_id: "dom-wp3", scope_kind: "frozen_authorized_subset" }
+          };
+          const task_context = { contract, scope_certificate, observations, candidate_observation_ids };
+          const oracle = bruteForcePackOracle(candidates, 3, maxBytes, task_context);
+          const result = selectJointIntervalUnionPack({
+            candidates, max_slots: 3, max_source_bytes: maxBytes, task_context,
+            meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
+          });
+          expect(result.status).toBe("optimal");
+          expect([...result.selected_candidate_ids].sort()).toEqual(oracle.bestIds);
+          if (scope_certificate.status === "exhausted_under_contract") expect(oracle.bestIds).toEqual(["c-0", "c-1", "c-2"]);
+        }
+      }
+    }
+  });
+
   it("Counterexample 8 (6 vs 8): preserves shared-interval candidate A2 over private-only A1 so A2 ∪ C achieves OPT = 2", () => {
     const sharedPin = { root_id: "r-shared", source_version: "v1", content_digest: "dig-shared" };
     const meter = () => new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 });
@@ -354,7 +343,7 @@ describe("WP3 Shared-Source Dominance (CE 8), Encoder Fit & Anytime L <= OPT <= 
       observations: obs,
       difference_edges: diffs
     };
-    const oracle = bruteForceOptimal(candidates, 3, maxTotalTokens, taskCtx, realEncoderFit);
+    const oracle = bruteForcePackOracle(candidates, 3, maxTotalTokens, taskCtx, realEncoderFit);
 
     // Also pass an over-budget incumbent (cand-0 + cand-4 + cand-7 exceeds maxEncodedBytes) and confirm 0% survival
     const fullRun = selectJointIntervalUnionPack({
@@ -379,7 +368,7 @@ describe("WP3 Shared-Source Dominance (CE 8), Encoder Fit & Anytime L <= OPT <= 
     for (const objective of [{ kind: "exact_count" }, { kind: "at_least_k", threshold_k: 2 }] as const) {
       const subCtx: PackTaskContext = { contract: contractFor(objective), observations: obs.slice(0, 7), difference_edges: diffs.filter((d) => !d.left_observation_id.endsWith("7") && !d.left_observation_id.endsWith("8") && !d.left_observation_id.endsWith("9") && !d.right_observation_id.endsWith("7") && !d.right_observation_id.endsWith("8") && !d.right_observation_id.endsWith("9")) };
       const subCands = candidates.slice(0, 7);
-      const subOracle = bruteForceOptimal(subCands, 3, 250, subCtx);
+      const subOracle = bruteForcePackOracle(subCands, 3, 250, subCtx);
       let completedAt = -1;
       for (let w = 1; w <= 5000; w = w < 200 ? w + 1 : w + 100) {
         const res = selectJointIntervalUnionPack({

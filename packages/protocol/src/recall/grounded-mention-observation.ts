@@ -407,6 +407,7 @@ export type EvidenceConflictRecord = Readonly<{
 export type TaskEvidenceReduction = Readonly<{
   task_revision: string;
   semantic_status: SemanticStatus;
+  has_informative_bound: boolean;
   guard_evaluation_mode: GuardEvaluationMode;
   observed_count_bounds: ObservedCountBounds;
   task_answer_bounds: TaskAnswerBounds;

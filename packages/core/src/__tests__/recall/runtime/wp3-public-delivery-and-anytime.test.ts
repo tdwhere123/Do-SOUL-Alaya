@@ -175,6 +175,7 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     expect(receiptC.within_wire_budget).toBe(true);
     expect([...receiptC.selected_roots].sort()).toEqual([w1.record_id, w2.record_id, w3.record_id].sort());
     expect(receiptC.semantic_status).toBe("certified_complete");
+    expect(receiptC.has_informative_bound).toBe(true);
     expect(receiptC.task_answer_bounds).toEqual({ min: 3, max: 3, singleton_answer: 3 });
     expect(receiptC.anytime_bounds).toEqual(expect.objectContaining({ lower_bound_L: 3, upper_bound_U: 3, stop_reason: "optimal_exhausted", encoder_fit_verified: true }));
 

@@ -1,4 +1,6 @@
-import type { PremiseGuardExpr, QualificationTruth } from "@do-soul/alaya-protocol";
+import type {
+  GroundedDifferenceEdge, GroundedEqualityEdge, GroundedObservation, PremiseGuardExpr, QualificationTruth
+} from "@do-soul/alaya-protocol";
 
 const EXACT_GUARD_VARIABLE_LIMIT = 6;
 
@@ -37,6 +39,43 @@ function collectGuardVariables(exprs: readonly PremiseGuardExpr[]): readonly str
   };
   for (const expr of exprs) visit(expr);
   return [...vars].sort();
+}
+
+export function collectEvidenceGuards(
+  observations: readonly GroundedObservation[],
+  edges: readonly (GroundedEqualityEdge | GroundedDifferenceEdge)[]
+): PremiseGuardExpr[] {
+  const guards: PremiseGuardExpr[] = [];
+  for (const obs of observations) {
+    if (typeof obs.subject_match !== "string") guards.push(obs.subject_match.guard);
+    if (typeof obs.category_match !== "string") guards.push(obs.category_match.guard);
+    if (obs.realization_guard !== undefined) guards.push(obs.realization_guard);
+  }
+  for (const edge of edges) if (edge.guard !== undefined) guards.push(edge.guard);
+  return guards;
+}
+
+/** Gives each visible hypothesis a private switch outside the caller's guard namespace. */
+export function addRelationRetractionGuards(
+  equality: readonly GroundedEqualityEdge[],
+  difference: readonly GroundedDifferenceEdge[],
+  callerGuards: () => readonly PremiseGuardExpr[]
+): Readonly<{ eqEdges: readonly GroundedEqualityEdge[]; diffEdges: readonly GroundedDifferenceEdge[] }> {
+  let used: Set<string> | undefined;
+  const makeRetractable = <T extends GroundedEqualityEdge | GroundedDifferenceEdge>(edge: T, kind: "eq" | "diff"): T => {
+    if (edge.epistemic_status === "structural_exact") return edge;
+    used ??= new Set(collectGuardVariables(callerGuards()));
+    let id = `__hyp_edge:${kind}:${edge.edge_id}`;
+    while (used.has(id)) id += ":";
+    used.add(id);
+    const toggle: PremiseGuardExpr = { op: "var", var_id: id };
+    const guard: PremiseGuardExpr = edge.guard === undefined ? toggle : { op: "and", args: [edge.guard, toggle] };
+    return { ...edge, guard };
+  };
+  return {
+    eqEdges: equality.map((edge) => makeRetractable(edge, "eq")),
+    diffEdges: difference.map((edge) => makeRetractable(edge, "diff"))
+  };
 }
 
 /** Evaluates a PremiseGuardExpr under a total Boolean assignment. */

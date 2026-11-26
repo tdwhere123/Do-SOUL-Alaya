@@ -209,8 +209,6 @@ export function evaluateComponentQualifications(
   let qualification: ThreeValuedTruth;
   if (dims.subjectTruth === "false" || dims.categoryTruth === "false" || dims.realizationTruth === "false" || dims.temporalTruth === "false") {
     qualification = "false";
-  } else if (hasTentativeConflict) {
-    qualification = "unknown";
   } else if (dims.subjectTruth === "true" && dims.categoryTruth === "true" && dims.realizationTruth === "true" && dims.temporalTruth === "true") {
     qualification = "true";
   } else {
@@ -250,6 +248,14 @@ export function evaluateSingleObservationQualification(
     return "true";
   }
   return "unknown";
+}
+
+const UNFIXED_GUARDS: WorldEvalContext = { kind: "conservative", forcedLiterals: new Map() };
+
+/** Whether a mention can qualify on its own before guard premises are applied. */
+export function canIndependentlyQualify(obs: GroundedObservation, contract: TaskContract): boolean {
+  return obs.observation_kind === "instance_mention" &&
+    evaluateSingleObservationQualification(obs, contract, UNFIXED_GUARDS) !== "false";
 }
 
 function checkInternalDifferences(
