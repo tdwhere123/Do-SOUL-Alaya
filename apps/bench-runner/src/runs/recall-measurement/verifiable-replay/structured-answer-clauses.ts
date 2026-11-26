@@ -154,7 +154,10 @@ export function listTail(sentence: string): string {
 
 export function polarityItems(sentence: string): readonly PolarityItem[] {
   const { host, inner } = peelParens(sentence);
-  return [...splitList(afterColonOrNamed(host)), ...inner.flatMap(splitList)].map((text) => ({
+  return [
+    ...splitClauseSpan(host),
+    ...inner.flatMap((body) => splitSentences(body).flatMap(splitClauseSpan))
+  ].flatMap((clause) => splitList(afterColonOrNamed(clause))).map((text) => ({
     text,
     negated: NEGATION.test(text)
   }));

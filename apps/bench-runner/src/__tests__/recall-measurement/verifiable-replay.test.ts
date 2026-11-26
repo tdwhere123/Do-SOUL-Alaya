@@ -458,6 +458,14 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
     gold: PET_RUBRIC,
     prediction: "Melanie has Oliver, Luna, and Bailey. Melanie also has Charlie."
   }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver and Luna (not Oscar; Melanie has Bailey)."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, and Bailey. Charlie belongs to Melanie."
+  }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {

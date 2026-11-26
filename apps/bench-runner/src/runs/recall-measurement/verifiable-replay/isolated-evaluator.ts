@@ -9,6 +9,7 @@ import {
   OWNER_VERB,
   peelParens,
   polarityItems,
+  POST_OWNER,
   POST_OWNER_NAME,
   sentenceHasPronoun,
   splitAttributionClauses,
@@ -149,6 +150,9 @@ function assignsCapitalizedObject(clause: string, subject: string): boolean {
   const escaped = subject.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   return new RegExp(
     String.raw`\b${escaped}\s+(?:also\s+)?(?:${OWNER_VERB})\s+[A-Z][\p{L}'-]*`,
+    "u"
+  ).test(clause) || new RegExp(
+    String.raw`\b[A-Z][\p{L}'-]*\s+(?:${POST_OWNER})\s+${escaped}\b`,
     "u"
   ).test(clause);
 }
