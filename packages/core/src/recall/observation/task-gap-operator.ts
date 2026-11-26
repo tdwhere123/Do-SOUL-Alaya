@@ -202,7 +202,7 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
     }
   }
 
-  const gaps = [...gapsByKey.values()];
+  const gaps = [...gapsByKey.values()].sort((a, b) => Number(a.legal_action.kind === "bridge_recall") - Number(b.legal_action.kind === "bridge_recall"));
   const execution_status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, actionCost));
   return {
     semantic_status: input.reduction.semantic_status, execution_status, gaps,
@@ -298,7 +298,7 @@ function selectRoutableAction(params: Readonly<{
   directoryEntries.forEach((entry, index) => {
     const entryTokens = new Set(entry.tokens ?? tokenizeNeutral(`${entry.line} ${entry.opening_quote ?? ""}`));
     const matched = usable.filter((t) => entryTokens.has(t.toLowerCase()));
-    if (matched.length === 0) return;
+    if (matched.length === 0 || (keySet.size > 0 && !matched.some((t) => keySet.has(t)))) return;
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces.length > 0 ? exposureWorkspaces : [obs.workspace_id]);
     if ("reason" in resolved) { unaddressableClues.push(resolved); return; }
     if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) return;
