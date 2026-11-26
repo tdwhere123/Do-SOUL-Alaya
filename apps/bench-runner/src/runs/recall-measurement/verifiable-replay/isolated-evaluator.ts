@@ -104,10 +104,10 @@ function expandCountUnits(units: readonly string[]): readonly string[] {
   for (const row of units) {
     forms.push(row);
     if (/ies$/iu.test(row)) forms.push(`${row.slice(0, -3)}y`);
-    else if (/(?:ches|shes|xes|zes|ses)$/iu.test(row)) forms.push(row.slice(0, -2));
+    else if (/(?:ches|shes|xes|sses|zzes)$/iu.test(row)) forms.push(row.slice(0, -2));
     else if (/[^s]s$/iu.test(row)) forms.push(row.slice(0, -1));
     if (/[^aeiou]y$/iu.test(row)) forms.push(`${row.slice(0, -1)}ies`);
-    else if (/(?:ch|sh|x|z|ss)$/iu.test(row)) forms.push(`${row}es`);
+    else if (/(?:ch|sh|x|ss|zz)$/iu.test(row)) forms.push(`${row}es`);
     else if (!/s$/iu.test(row)) forms.push(`${row}s`);
   }
   return [...new Set(forms)]
@@ -126,6 +126,7 @@ function collectClauseCounts(sentences: readonly string[], rubric: StructuredCou
     new RegExp(String.raw`\bthere are\s+(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\b`, "giu")
   ];
   const localPattern = new RegExp(String.raw`\b(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\b`, "giu");
+  const allEntityAliases = allAliases(rubric);
   return sentences.flatMap(splitCountClauses).map((clause) => {
     const maskedClause = maskNonCardinality(clause.toLowerCase());
     const globalTotals = globalPatterns.flatMap((pattern) =>
@@ -138,7 +139,7 @@ function collectClauseCounts(sentences: readonly string[], rubric: StructuredCou
       .filter((value): value is number => value !== undefined);
     const affirmed = new Set(rubric.required_entities.filter((entity) => entityAffirmedIn(clause, rubric, entity)));
     const additiveAffirmed = new Set(
-      [...affirmed].filter((entity) => entityIntroducedByAdditive(clause, aliasesFor(rubric, entity)))
+      [...affirmed].filter((entity) => entityIntroducedByAdditive(clause, aliasesFor(rubric, entity), allEntityAliases))
     );
     return { globalTotals, localCounts, affirmed, additiveAffirmed };
   });
