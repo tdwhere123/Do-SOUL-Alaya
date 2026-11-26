@@ -733,4 +733,56 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     });
     expect(winPlan.gaps.some((g) => g.missing_distinction === "temporal_qualification")).toBe(true);
   });
+
+  it("scores unread_spans open_at and adjacent_turns by query IDF while skipping disqualified-only pins", () => {
+    const fillers = Array.from({ length: 5 }, (_, i) => makeExp(`r-uf-${i}`, `melanie daily note ${i}`, `del-uf-${i}`, `U${i}`));
+    const expMatch = makeExp("r-trunc-hit", "Our pets have cute names", "del-hit", "R01");
+    const expZero = makeExp("r-trunc-miss", "Weather forecast sunny skies", "del-miss", "R02");
+    const expAdj = makeExp("r-adj-hit", "Do your pets have names?", "del-adj", "R03");
+    const dir = [{ label: "D-low", delivery_id: "del-dlow", line: "pets" }, { label: "D-mel", delivery_id: "del-dmel", line: "melanie talked about her weekend" }];
+    const c1: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["pets", "names"] };
+    const p1 = planTaskObservations({ contract: c1, reduction: reduceTaskEvidence({ contract: c1, observations: [] }), observations: [], exposures: [...fillers, expMatch, expZero], directory_entries: dir, unread_spans: [{ root_id: "r-trunc-hit", next_offset: expMatch.end_byte }, { root_id: "r-trunc-miss", next_offset: expZero.end_byte }] });
+    expect(p1.gaps.map((g) => g.legal_action.kind)).toEqual(["open_at", "open_directory_entry", "open_at"]);
+    expect(p1.gaps[0]?.legal_action).toMatchObject({ kind: "open_at", root_id: "r-trunc-hit", byte_offset: expMatch.end_byte });
+    const c2: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["melanie", "pets", "names"] };
+    const p2 = planTaskObservations({ contract: c2, reduction: reduceTaskEvidence({ contract: c2, observations: [] }), observations: [], exposures: [...fillers, expAdj, expZero], directory_entries: [dir[1]!], unread_spans: [{ root_id: "r-adj-hit", next_offset: -1, has_next_turn: true }] });
+    expect(p2.gaps[0]?.legal_action).toMatchObject({ kind: "adjacent_turns", root_id: "r-adj-hit", adjacent_turns: 2 });
+    expect(p2.gaps[1]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "D-mel" });
+    const disqObs = admitObs(catWith(expAdj, ["pets"]), "obs-disq", "pets", "false");
+    const pDisq = planTaskObservations({ contract: c2, reduction: reduceTaskEvidence({ contract: c2, observations: [disqObs] }), observations: [disqObs], exposures: [...fillers, expAdj, expZero], unread_spans: [{ root_id: "r-adj-hit", next_offset: -1, has_next_turn: true }] });
+    expect(pDisq.gaps.some((g) => g.legal_action.kind === "adjacent_turns")).toBe(false);
+  });
+
+  it("preserves single-digit Unicode numerals in tokenizeNeutral so '4 years ago' outscores 'move'", () => {
+    const exp = makeExp("r-num", "caroline daily note", "del-num", "R01");
+    const contract: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["caroline", "move", "from", "4", "years", "ago"] };
+    const plan = planTaskObservations({
+      contract, reduction: reduceTaskEvidence({ contract, observations: [] }), observations: [], exposures: [exp],
+      directory_entries: [{ label: "D-move", delivery_id: "del-move", line: "quick move across town" }, { label: "D-4yr", delivery_id: "del-4yr", line: "4 years, since I moved from my home country" }]
+    });
+    expect(plan.gaps[0]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "D-4yr" });
+    expect(plan.gaps[0]?.legal_action.kind === "open_directory_entry" ? plan.gaps[0].legal_action.matched_tokens : []).toContain("4");
+  });
+
+  it("orders Theorem 6(3) priority tiers so primary bridge_recall beats ubiquitous-only directory noise", () => {
+    const fillers = Array.from({ length: 4 }, (_, i) => makeExp(`r-b-${i}`, `caroline chat ${i}`, `del-bf-${i}`, `B${i}`));
+    const expCar = makeExp("r-car", "caroline mentioned something important", "del-car", "C0");
+    const catCar = catWith(expCar, ["something important"]);
+    const res = admitGroundedObservation(catCar, {
+      observation_id: "obs-car", task_revision: "rev-plan", root_id: expCar.root_id, source_version: expCar.source_version,
+      content_digest: expCar.content_digest, mention_span_id: requireHostSpan(catCar, "something important").span_id,
+      canonical_key: "caroline", compatibility_keys: ["home-country"], subject_match: "true", category_match: "unknown",
+      realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (res.status !== "admitted") throw new Error(res.reason);
+    const contract: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["caroline"] };
+    const dir = [{ label: "D-car-1", delivery_id: "del-d1", line: "caroline hobby update" }, { label: "D-other-1", delivery_id: "del-d2", line: "unrelated weather note" }, { label: "D-other-2", delivery_id: "del-d3", line: "unrelated grocery list" }];
+    const plan = planTaskObservations({
+      contract, reduction: reduceTaskEvidence({ contract, observations: [res.observation], exposures: [...fillers, expCar], directory_entries: dir }),
+      observations: [res.observation], exposures: [...fillers, expCar], directory_entries: dir
+    });
+    expect(plan.gaps[0]?.legal_action.kind).toBe("bridge_recall");
+    if (plan.gaps[0]?.legal_action.kind === "bridge_recall") expect(plan.gaps[0].legal_action.bridge_tokens.slice(0, 2)).toEqual(["home", "country"]);
+    expect(plan.gaps[1]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "D-car-1" });
+  });
 });
