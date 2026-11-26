@@ -41,7 +41,7 @@ export * from "./recall/source-index-lexical.js";
 export type * from "./recall/source-index-query.js";
 export { SourceIndexQueryResourcesSchema } from "./recall/source-index-query.js";
 export { SOURCE_DISCLOSURE_CODEC_VERSION, SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema,
-  encodeSourceDisclosure, encodePageSourceDisclosure, sourceDisclosureFieldByteSavings,
+  encodeSourceDisclosure, encodePageSourceDisclosure, decodePageSourceDisclosure, sourceDisclosureFieldByteSavings,
   qualifySourceDisclosure, sourceDisclosureProofUse, sourceDisclosure, decodeHistoricalSourceDisclosure, EvidenceTextDisclosuresSchema,
   type SourceDisclosure, type SourceDisclosureSemantic,
   type EvidenceTextDisclosures } from "./recall/source-disclosure.js";
@@ -360,3 +360,4 @@ export { assertSourceSemanticAccounting, sourceSemanticEvidenceClosure } from ".
 
 export { SOURCE_INTERPRETATION_DEPENDENCY_CONTRACTS, sourceInterpretationDependsOnRecord } from "./garden/source-interpretation-dependency.js";
 export * from "./recall/grounded-mention-observation.js";
+export * from "./recall/task-delivery-receipt.js";

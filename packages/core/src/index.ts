@@ -309,3 +309,7 @@ export {
   type PackTaskContext,
   type SelectIntervalUnionPackInput
 } from "./recall/observation/interval-union-pack-selector.js";
+export {
+  verifyDecodedDeliveryEvidence,
+  type VerifyDecodedDeliveryEvidenceInput
+} from "./recall/observation/delivery-receipt-verifier.js";

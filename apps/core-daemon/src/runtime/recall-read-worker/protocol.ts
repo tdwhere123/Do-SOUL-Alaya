@@ -17,6 +17,7 @@ import {
   QueryViewSchema,
   RecallMemberIndexLineSchema,
   RecallTargetKindSchema,
+  RecallTaskEvidenceContextSchema,
   RequestBudgetSchema,
   ResultKindViewSchema,
   SoulActiveConstraintSchema,
@@ -161,7 +162,8 @@ export const ConditionalFieldRecallWorkerPayloadSchema = z
     supported_result_kinds: z.array(RecallTargetKindSchema).readonly().optional(),
     supports_source_evidence: z.boolean().optional(),
     supports_product_updates: z.boolean().optional(),
-    response_view: z.enum(["full", "compact", "passage"]).optional()
+    response_view: z.enum(["full", "compact", "passage"]).optional(),
+    task_evidence: RecallTaskEvidenceContextSchema.optional()
   })
   .strict()
   .readonly();

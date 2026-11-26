@@ -18,6 +18,7 @@ export interface ConditionalFieldExecutionReceipt {
   readonly interpretation_clock: string;
   readonly actual?: RequestActualCost;
   readonly query_preparation?: import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation;
+  readonly task_delivery_receipt?: import("@do-soul/alaya-protocol").TaskDeliveryReceipt;
 }
 
 /** Preserve the incurred request receipt through the existing refusal boundary.

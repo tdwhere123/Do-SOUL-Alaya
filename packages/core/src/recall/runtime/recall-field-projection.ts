@@ -5,7 +5,7 @@ import type { RecallProgressDelivery } from "./recall-progress-delivery.js";
 import { ORDINARY_NATIVE_FIELD_RESULT_VERSION, SourceSemanticResourceLedger,
   CONDITIONAL_FIELD_SCHEMA_VERSION, InformationIndexSchema, sharedProductIdentity, indexEntryCacheKey,
   stableCanonicalStringify,
-  type InformationIndex, type QueryInterpretation } from "@do-soul/alaya-protocol";
+  type FieldValue, type InformationIndex, type QueryInterpretation } from "@do-soul/alaya-protocol";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import { interpretationCoverageFor } from "../conditional-field/reference/interpret-query.js";
 import { projectFieldDelta, type FieldEngineState } from "../conditional-field/engine/field-engine.js";
@@ -28,6 +28,7 @@ import { continuationConsumerIdentity } from "./recall-consumer-compatibility.js
 import { CoreError } from "../../shared/errors.js";
 import { sourceDeliveryConditions } from "./source-delivery-prefix.js";
 import { prepareInitialPageDeltaPacking } from "./page-delta-packing.js";
+import { recordIndexTaskSelection, selectTaskEvidencePageOrder } from "./task-evidence-page-selection.js";
 
 const RESULT_VERSION = ORDINARY_NATIVE_FIELD_RESULT_VERSION;
 
@@ -295,6 +296,9 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
         ...(enriched === undefined ? {} : { passageEnrichment: enriched.enrichmentByEntryKey })
       });
       context.retain?.(committed.retained);
+      if (current.input.task_evidence?.mode === "select") {
+        recordIndexTaskSelection(committed.index, context.preparation_origin);
+      }
       return committed.index;
     }
     if (isPassage) emitPageAttempt(preDepFit);
@@ -356,6 +360,9 @@ function commitInterruptedMembership(context: ProjectionContext,
     const committed = commitPreparedIndex({ prepared, index: paid.control, previews: new Map(),
       payload: candidate.payload, cost: context.cost });
     context.retain?.(committed.retained);
+    if (context.input.task_evidence?.mode === "select") {
+      recordIndexTaskSelection(committed.index, context.preparation_origin);
+    }
     return committed.index;
   }
   const control = projectMembershipCandidate({ ...context,
@@ -389,6 +396,9 @@ function commitInterruptedMembership(context: ProjectionContext,
     index: fitted.index, previews: fitted.previews, payload: control.payload, cost: context.cost });
   attachIndexSurfaces(committed.index, new Map(), {});
   context.retain?.(committed.retained);
+  if (context.input.task_evidence?.mode === "select") {
+    recordIndexTaskSelection(committed.index, context.preparation_origin);
+  }
   return committed.index;
 }
 
@@ -439,21 +449,11 @@ function retainedPageWorkAdvanced(context: ProjectionContext,
 
 function prepareMembershipNavigation(context: ProjectionContext) {
   const { state, input, interpretation, snapshot, payload, cost, projectionProgress } = context;
-  // Reserve codec entry before projection. The incremental envelope scan may
-  // still interrupt on additional work; a retry never restores spent allowance.
   const available = state.remaining_exploration + state.remaining_reserve;
   const navigationMeter = new SourceSemanticResourceLedger({
     work_units: available, memory_bytes: payload.remainingMemoryBytes });
-  // Navigation coordinates captured source and memory membership. Without any
-  // captured source, or after the membership scan is consumed, there is no new
-  // cross-lane order to compute. Keep the field's existing order and revisions.
-  //
-  // The order is recomputed from this page's own values and ordering inputs. A
-  // retained order is not a safe cache: access coordinates stay stable while a
-  // value's activation, bounds or identity can change between pages, so replaying
-  // an earlier order would deliver a superseded value. Within one page the shrink
-  // retries reuse the order they just measured (`context.navigation`).
   let navigation: NativeFieldNavigation | undefined;
+  let orderedValues: Readonly<{ size: number; at(index: number): FieldValue | undefined }> | undefined;
   try {
     navigation = interpretation.view.enumeration_policy === "native_query"
       && interpretation.view.result_kind_view !== "memory_only"
@@ -461,22 +461,32 @@ function prepareMembershipNavigation(context: ProjectionContext) {
       && projectionProgress.offset < snapshot.values.length
       ? context.navigation
         ?? cost.time("index", () => nativeNavigationProjection(state, snapshot.values, navigationMeter, input.observe_navigation)) : undefined;
+    const targetSlots = Math.max(1, Math.min(input.budget.page_budget, snapshot.values.length));
+    orderedValues = selectTaskEvidencePageOrder({
+      originState: context.preparation_origin,
+      state,
+      input,
+      interpretation,
+      snapshot,
+      baseOrderedValues: navigation?.values ?? orderedProjectionValues(state),
+      meter: navigationMeter,
+      cost,
+      requestDigest: context.requestDigest,
+      reserveWorkForFraming: framingReserve(targetSlots) + targetSlots * (2 + MEMORY_PAYLOAD_READ_RESERVE) + Math.min(snapshot.values.length, 8) + 16
+    });
   } finally {
     payload.remainingMemoryBytes = navigationMeter.bytes;
     cost.add("index", { budget_work: navigationMeter.spentWork, charged_retained_bytes: navigationMeter.spentBytes });
   }
-  // Ordering is paid before projection and framing, including failed attempts.
-  // Current values and previously delivered products cover native, memory and
-  // withdrawal candidates. A requested ceiling alone is not pending codec work.
   const population = snapshot.values.length + Object.keys(projectionProgress.delivered_entries).length;
   const frameWidth = Math.max(0, navigationMeter.work - framingReserve(0) - (1 + MEMORY_PAYLOAD_READ_RESERVE));
   const framing = Math.min(framingReserve(Math.min(input.budget.page_budget, population, frameWidth)), navigationMeter.work);
-  return { navigation, framing, remaining: navigationMeter.work };
+  return { navigation, orderedValues, framing, remaining: navigationMeter.work };
 }
 
 function projectMembershipCandidate(context: ProjectionContext) {
   const { state, input, interpretation, snapshot, payload, cost } = context;
-  const { navigation, framing, remaining } = prepareMembershipNavigation(context);
+  const { navigation, orderedValues, framing, remaining } = prepareMembershipNavigation(context);
   // Rejected/empty projection can return before its remaining-work callback.
   // Keep the framing hold in that path too; adding it back must not double it.
   let retained = { ...state, ...remainingWorkFields(state, remaining - framing),
@@ -504,7 +514,7 @@ function projectMembershipCandidate(context: ProjectionContext) {
     // Native navigation owns the order only when it actually produced one. Without
     // it, keep the accepted canonical observation order instead of the identity
     // index order (which follows arrival sequence).
-    ordered_values: navigation?.values ?? orderedProjectionValues(state),
+    ordered_values: orderedValues,
     navigationFor: navigation?.witnessFor,
     view: interpretation.view,
     query_id: interpretation.query_id,

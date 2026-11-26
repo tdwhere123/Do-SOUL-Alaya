@@ -5,7 +5,7 @@ import {
   type GroundedEqualityEdge,
   type GroundedObservation,
   type GuardConstraint,
-  type IssuedSpanEntry,
+  type PackAnytimeBounds,
   type PackCandidatePassage,
   type PackSelectionResult,
   type ScopeCertificate,
@@ -15,11 +15,19 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import {
-  isObservationPhysicallyCovered,
-  isSpanPhysicallyCovered,
+  buildSharedSignatureAndPrivCost,
+  buildSuffixInteractionIndex,
+  defaultWorkspaceForContext,
+  evaluateSubtreeBound,
+  isDominatedByBucket,
+  obsSpansOverlapMerged,
+  scalarUtility,
+  type DominanceEntry,
+  type PackScore
+} from "./pack-frontier-dominance.js";
+import {
   mergeVersionedPhysicalIntervals,
-  spanOverlapsMergedIntervals,
-  type MergedVersionedIntervalMap
+  spanOverlapsMergedIntervals
 } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
 
@@ -40,32 +48,26 @@ export type SelectIntervalUnionPackInput = Readonly<{
   incumbent_candidate_ids?: readonly string[];
   task_context?: PackTaskContext;
   meter: SourceSemanticResourceLedger;
+  fit_pack?: (selected: readonly PackCandidatePassage[], meter: SourceSemanticResourceLedger) => boolean;
+  cancelled?: () => boolean;
 }>;
 
-type PackScore = Readonly<{
-  certified_complete: boolean;
-  unlocked_component_count: number;
-  min_distinct: number;
-  max_distinct: number;
-  ambiguity_width: number;
-  latest_support: number;
-  residual_count: number;
-  obligation_count: number;
-  slot_count: number;
-  interval_union_bytes: number;
-  access_position_sum: number;
-  covered_obligations: readonly string[];
+type FrontierFrame = Readonly<{
+  index: number;
+  current: readonly PackCandidatePassage[];
+  usedRoots: ReadonlySet<string>;
+  scalarUb: number;
 }>;
 
 /** Computes exact union byte size over version-consistent physical intervals plus candidate framing bytes. */
-export function computeVersionedIntervalUnionBytes(selected: readonly PackCandidatePassage[]): number {
+export function computeVersionedIntervalUnionBytes(selected: readonly PackCandidatePassage[], defaultWorkspaceId = ""): number {
   let framing = 0;
   const intervals = [];
   for (const candidate of selected) {
     framing += candidate.framing_bytes ?? 0;
     intervals.push(...candidate.intervals);
   }
-  const merged = mergeVersionedPhysicalIntervals(intervals);
+  const merged = mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId);
   let intervalBytes = 0;
   for (const ranges of merged.values()) {
     for (const range of ranges) intervalBytes += range.end_byte - range.start_byte;
@@ -73,83 +75,193 @@ export function computeVersionedIntervalUnionBytes(selected: readonly PackCandid
   return intervalBytes + framing;
 }
 
-/** Bounded Algorithm D branch-and-bound joint selector over interval-union packs with TaskContract objective. */
+/** Bounded Algorithm D branch-and-bound joint selector with shared-source dominance & anytime L <= OPT <= U bounds. */
 export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
   const candidates = input.candidates.map((c) => PackCandidatePassageSchema.parse(c));
   const byId = indexCandidates(candidates);
   const incumbent = resolveIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes);
-  let bestSelected: PackCandidatePassage[] = incumbent;
-  let bestScore: PackScore | null = incumbent.length === 0 ? emptyPackScore() : null;
+  let bestSelected: PackCandidatePassage[] = [];
+  let bestScore: PackScore = emptyPackScore();
   let nodesVisited = 0;
+  let prunedByUpperBound = 0;
+  let prunedBySharedDominance = 0;
   let exhausted = false;
+  let wasCancelled = false;
+  const stack: FrontierFrame[] = [];
+
+  const potentialByCandidate = new Map<string, number>();
+  for (const candidate of candidates) {
+    potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, input.task_context));
+  }
+  const ordered = [...candidates].sort(
+    (a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!)
+      || a.access_position - b.access_position
+  );
+  const suffixIndex = buildSuffixInteractionIndex(ordered, input.task_context);
+  const dominanceBuckets = new Map<string, DominanceEntry[]>();
+  const objective = input.task_context?.contract.objective;
+  const rootBound = evaluateSubtreeBound({
+    current: [], currentScore: emptyPackScore(), currentBytes: 0, ordered, startIndex: 0,
+    maxSlots: input.max_slots, best: null, taskContext: input.task_context, potentialByCandidate
+  });
+  stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
+
+  const paidFitCache = new Map<string, boolean>();
+  const paidFit = (pack: readonly PackCandidatePassage[]): boolean => {
+    if (input.fit_pack === undefined) return true;
+    const key = JSON.stringify(pack.map((c) => c.candidate_id));
+    const cached = paidFitCache.get(key);
+    if (cached !== undefined) return cached;
+    const fits = input.fit_pack(pack, input.meter);
+    paidFitCache.set(key, fits);
+    return fits;
+  };
 
   try {
     input.meter.retain(candidates, "interval-union pack candidates");
     input.meter.charge(1, 64, "interval-union pack admission");
     if (incumbent.length > 0) {
-      const incumbentScore = evaluatePack(incumbent, input.task_context, undefined, input.meter);
-      if (incumbentScore === null) throw new CoreError("VALIDATION", "incumbent pack contains conflicting observation evidence");
-      bestScore = incumbentScore;
+      const init = verifyIncumbentPrefixes({
+        incumbent, paidFit, taskContext: input.task_context, meter: input.meter
+      });
+      if (init.score !== null) {
+        bestSelected = init.selected;
+        bestScore = init.score;
+      }
+      exhausted = init.exhausted;
     }
 
-    const potentialByCandidate = new Map<string, number>();
-    for (const candidate of candidates) {
-      potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, input.task_context));
-    }
-    const ordered = [...candidates].sort(
-      (a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!)
-        || a.access_position - b.access_position
-    );
-    const objective = input.task_context?.contract.objective;
-
-    const search = (index: number, current: PackCandidatePassage[], usedRoots: Set<string>): void => {
+    while (!exhausted && stack.length > 0) {
+      if (input.cancelled?.() === true) { wasCancelled = true; break; }
+      const frame = stack[stack.length - 1]!;
       nodesVisited += 1;
       input.meter.charge(1, 32, "algorithm-d branch node");
-      if (current.length > 0) {
-        const bytes = computeVersionedIntervalUnionBytes(current);
-        if (bytes > input.max_source_bytes) return;
-        const score = evaluatePack(current, input.task_context, bytes, input.meter);
-        if (score !== null && isStrictlyBetter(score, bestScore, input.task_context !== undefined, objective)) {
-          bestSelected = [...current];
-          bestScore = score;
+
+      let currentScore: PackScore | null = emptyPackScore();
+      let currentBytes = 0;
+      let fitsEncoder = true;
+      if (frame.current.length > 0) {
+        currentBytes = computeVersionedIntervalUnionBytes(frame.current);
+        if (currentBytes > input.max_source_bytes) {
+          stack.pop();
+          continue;
+        }
+        currentScore = evaluatePack(frame.current, input.task_context, currentBytes, input.meter);
+        if (currentScore === null) {
+          stack.pop();
+          continue;
+        }
+        fitsEncoder = paidFit(frame.current);
+        if (fitsEncoder && isStrictlyBetter(currentScore, bestScore, input.task_context !== undefined, objective)) {
+          bestSelected = [...frame.current];
+          bestScore = currentScore;
         }
       }
-      if (current.length >= input.max_slots || index >= ordered.length) return;
-      if (!canBeatBest(current, ordered, index, input.max_slots, bestScore, input.task_context, potentialByCandidate, input.meter)) {
-        return;
+      if (frame.current.length >= input.max_slots || frame.index >= ordered.length) {
+        stack.pop();
+        continue;
       }
-      const candidate = ordered[index]!;
-      if (!usedRoots.has(candidate.root_id)) {
-        usedRoots.add(candidate.root_id);
-        current.push(candidate);
-        search(index + 1, current, usedRoots);
-        current.pop();
-        usedRoots.delete(candidate.root_id);
+      const bound = evaluateSubtreeBound({
+        current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index,
+        maxSlots: input.max_slots, best: bestScore, taskContext: input.task_context, potentialByCandidate, meter: input.meter
+      });
+      if (!bound.canBeat) {
+        prunedByUpperBound += 1;
+        stack.pop();
+        continue;
       }
-      search(index + 1, current, usedRoots);
-    };
+      if (fitsEncoder) {
+        const dom = buildSharedSignatureAndPrivCost(frame.current, frame.usedRoots, frame.index, suffixIndex, input.task_context);
+        const bucket = dominanceBuckets.get(dom.key) ?? [];
+        if (isDominatedByBucket(bucket, currentScore!, dom.privCost, input.task_context, input.fit_pack !== undefined)) {
+          prunedBySharedDominance += 1;
+          stack.pop();
+          continue;
+        }
+        bucket.push({ score: currentScore!, privCost: dom.privCost, hasCustomFitPack: input.fit_pack !== undefined });
+        dominanceBuckets.set(dom.key, bucket);
+      }
 
-    search(0, [], new Set());
+      const nextCand = ordered[frame.index]!;
+      const excludeUb = evaluateSubtreeBound({
+        current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index + 1,
+        maxSlots: input.max_slots, best: bestScore, taskContext: input.task_context, potentialByCandidate, meter: input.meter
+      }).scalarUb;
+      let includeChild: FrontierFrame | undefined;
+      if (!frame.usedRoots.has(nextCand.root_id)) {
+        const incList = [...frame.current, nextCand];
+        if (computeVersionedIntervalUnionBytes(incList) <= input.max_source_bytes) {
+          const incRoots = new Set(frame.usedRoots);
+          incRoots.add(nextCand.root_id);
+          includeChild = { index: frame.index + 1, current: incList, usedRoots: incRoots, scalarUb: bound.scalarUb };
+        }
+      }
+      stack.pop();
+      stack.push({ index: frame.index + 1, current: frame.current, usedRoots: frame.usedRoots, scalarUb: excludeUb });
+      if (includeChild !== undefined) stack.push(includeChild);
+    }
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
-    if (bestSelected.length > 0 && bestScore === null) throw error;
     exhausted = true;
   }
 
-  const finalScore = bestScore ?? emptyPackScore();
+  const interrupted = wasCancelled || exhausted;
+  const lowerBoundL = scalarUtility(bestScore, input.task_context);
+  const maxFrontierUb = interrupted ? stack.reduce((max, f) => Math.max(max, f.scalarUb), 0) : lowerBoundL;
+  const anytimeBounds: PackAnytimeBounds = {
+    lower_bound_L: lowerBoundL,
+    upper_bound_U: interrupted ? Math.max(lowerBoundL, maxFrontierUb) : lowerBoundL,
+    stop_reason: wasCancelled ? "cancelled" : exhausted ? "budget_interrupted" : "optimal_exhausted",
+    frontier_summary: {
+      unsplit_nodes: interrupted ? stack.length : 0,
+      pruned_by_upper_bound: prunedByUpperBound,
+      pruned_by_shared_dominance: prunedBySharedDominance,
+      max_frontier_ub: maxFrontierUb
+    },
+    encoder_fit_verified: input.fit_pack !== undefined
+  };
+
   return {
-    status: exhausted ? "incumbent_retained_on_exhaustion" : "optimal",
+    status: interrupted ? "incumbent_retained_on_exhaustion" : "optimal",
     selected_candidate_ids: bestSelected.map((c) => c.candidate_id),
     selected_roots: [...new Set(bestSelected.map((c) => c.root_id))],
     total_slots: bestSelected.length,
-    total_interval_union_bytes: finalScore.interval_union_bytes,
-    covered_obligations: finalScore.covered_obligations,
-    unlocked_component_count: finalScore.unlocked_component_count,
-    certified_min_distinct: finalScore.min_distinct,
-    certified_max_distinct: finalScore.max_distinct,
+    total_interval_union_bytes: bestScore.interval_union_bytes,
+    covered_obligations: bestScore.covered_obligations,
+    unlocked_component_count: bestScore.unlocked_component_count,
+    certified_min_distinct: bestScore.min_distinct,
+    certified_max_distinct: bestScore.max_distinct,
     search_nodes_visited: nodesVisited,
-    used_incumbent_fallback: exhausted
+    used_incumbent_fallback: interrupted,
+    anytime_bounds: anytimeBounds
   };
+}
+
+function verifyIncumbentPrefixes(params: Readonly<{
+  incumbent: readonly PackCandidatePassage[];
+  paidFit: (pack: readonly PackCandidatePassage[]) => boolean;
+  taskContext: PackTaskContext | undefined;
+  meter: SourceSemanticResourceLedger;
+}>): Readonly<{ selected: PackCandidatePassage[]; score: PackScore | null; exhausted: boolean }> {
+  const { incumbent, paidFit, taskContext, meter } = params;
+  let selected: PackCandidatePassage[] = [];
+  let score: PackScore | null = null;
+  let exhausted = false;
+  for (let len = 1; len <= incumbent.length; len += 1) {
+    const prefix = incumbent.slice(0, len);
+    try {
+      if (!paidFit(prefix)) break;
+      const prefixScore = evaluatePack(prefix, taskContext, undefined, meter);
+      if (prefixScore === null) break;
+      selected = prefix;
+      score = prefixScore;
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+      exhausted = true;
+      break;
+    }
+  }
+  return { selected, score, exhausted };
 }
 
 function indexCandidates(candidates: readonly PackCandidatePassage[]): Map<string, PackCandidatePassage> {
@@ -165,7 +277,8 @@ function emptyPackScore(): PackScore {
   return {
     certified_complete: false, unlocked_component_count: 0, min_distinct: 0, max_distinct: 0,
     ambiguity_width: 0, latest_support: 0, residual_count: 0, obligation_count: 0,
-    slot_count: 0, interval_union_bytes: 0, access_position_sum: 0, covered_obligations: []
+    slot_count: 0, interval_union_bytes: 0, access_position_sum: 0, covered_obligations: [],
+    has_tentative_conflict: false, framing_bytes: 0, root_footprint_bytes: 0
   };
 }
 
@@ -198,8 +311,12 @@ function evaluatePack(
 ): PackScore | null {
   const obligations = new Set<string>();
   let accessSum = 0;
+  let framingBytes = 0;
+  let rootFootprintBytes = 0;
   for (const item of selected) {
     accessSum += item.access_position;
+    framingBytes += item.framing_bytes ?? 0;
+    rootFootprintBytes += item.root_id.length + item.source_version.length + item.content_digest.length;
     for (const ob of item.obligation_ids) obligations.add(ob);
   }
   const covered = [...obligations].sort();
@@ -209,7 +326,8 @@ function evaluatePack(
     return {
       certified_complete: false, unlocked_component_count: unlockedCount, min_distinct: 0, max_distinct: 0,
       ambiguity_width: 0, latest_support: 0, residual_count: 0, obligation_count: covered.length,
-      slot_count: selected.length, interval_union_bytes: intervalBytes, access_position_sum: accessSum, covered_obligations: covered
+      slot_count: selected.length, interval_union_bytes: intervalBytes, access_position_sum: accessSum,
+      covered_obligations: covered, has_tentative_conflict: false, framing_bytes: framingBytes, root_footprint_bytes: rootFootprintBytes
     };
   }
   const allowedIds = taskContext.candidate_observation_ids === undefined ? null
@@ -246,158 +364,41 @@ function evaluatePack(
     slot_count: selected.length,
     interval_union_bytes: intervalBytes,
     access_position_sum: accessSum,
-    covered_obligations: covered
+    covered_obligations: covered,
+    has_tentative_conflict: reduction.conflicts.some((c) => c.kind === "tentative_merge_conflict"),
+    framing_bytes: framingBytes,
+    root_footprint_bytes: rootFootprintBytes
   };
 }
 
 function upperGainForCandidate(candidate: PackCandidatePassage, taskContext: PackTaskContext | undefined): number {
   if (taskContext === undefined) return candidate.unlocked_component_ids.length;
-  const merged = mergeVersionedPhysicalIntervals(candidate.intervals);
+  const defaultWs = defaultWorkspaceForContext(taskContext);
+  const merged = mergeVersionedPhysicalIntervals(candidate.intervals, defaultWs);
   const mappedIds = taskContext.candidate_observation_ids?.get(candidate.candidate_id);
   const mappedSet = mappedIds === undefined ? undefined : new Set(mappedIds);
   let potential = 0;
   for (const obs of taskContext.observations) {
     if (obs.observation_kind !== "instance_mention") continue;
-    const matches = mappedSet === undefined
-      ? obsSpansOverlapMerged(obs, merged)
-      : (mappedSet.has(obs.observation_id) || obsSpansOverlapMerged(obs, merged));
+    const matches = mappedSet === undefined ? obsSpansOverlapMerged(obs, merged, defaultWs)
+      : (mappedSet.has(obs.observation_id) || obsSpansOverlapMerged(obs, merged, defaultWs));
     if (matches) potential += 1;
   }
   for (const eq of taskContext.equality_edges ?? []) {
-    if (eq.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
+    if (eq.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged, defaultWs))) potential += 1;
   }
   for (const diff of taskContext.difference_edges ?? []) {
-    if (diff.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
+    if (diff.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged, defaultWs))) potential += 1;
   }
   for (const gc of taskContext.guard_constraints ?? []) {
-    if (gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) {
+    if (gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged, defaultWs))) {
       potential += 1;
     }
   }
   return potential;
 }
 
-function obsSpansOverlapMerged(obs: GroundedObservation, merged: MergedVersionedIntervalMap): boolean {
-  const spans: IssuedSpanEntry[] = [
-    obs.mention_span, ...obs.supporting_spans,
-    ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])
-  ];
-  return spans.some((span) => spanOverlapsMergedIntervals(span, merged));
-}
-
-function canBeatBest(
-  current: readonly PackCandidatePassage[],
-  ordered: readonly PackCandidatePassage[],
-  startIndex: number,
-  maxSlots: number,
-  best: PackScore | null,
-  taskContext: PackTaskContext | undefined,
-  potentialByCandidate: ReadonlyMap<string, number>,
-  meter?: SourceSemanticResourceLedger
-): boolean {
-  if (best === null) return true;
-  const remainingSlots = maxSlots - current.length;
-  if (remainingSlots <= 0) return false;
-  const currentBytes = computeVersionedIntervalUnionBytes(current);
-  const currentScore = evaluatePack(current, taskContext, currentBytes, meter);
-  const remaining = ordered.slice(startIndex);
-  const unionObligations = new Set(current.flatMap((c) => c.obligation_ids));
-  for (const item of remaining) for (const ob of item.obligation_ids) unionObligations.add(ob);
-
-  if (taskContext === undefined) {
-    const topGains = remaining.map((c) => potentialByCandidate.get(c.candidate_id) ?? 0).sort((a, b) => b - a);
-    const maxUnlocked = (currentScore === null ? 0 : currentScore.unlocked_component_count) + topGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0);
-    if (maxUnlocked < best.unlocked_component_count) return false;
-    return maxUnlocked > best.unlocked_component_count || unionObligations.size >= best.obligation_count;
-  }
-
-  const baseMin = currentScore === null ? 0 : currentScore.min_distinct;
-  const maxPossibleMin = computeMaxPossibleMin(current, remaining, remainingSlots, baseMin, taskContext);
-  const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) => computeVersionedIntervalUnionBytes([c])));
-  const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
-  return canReachBetterScore(taskContext, best, maxPossibleMin, unionObligations.size, minExtBytes, minExtAccess);
-}
-
-function computeMaxPossibleMin(
-  current: readonly PackCandidatePassage[],
-  remaining: readonly PackCandidatePassage[],
-  remainingSlots: number,
-  baseMin: number,
-  taskContext: PackTaskContext
-): number {
-  const currentMerged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals));
-  const unionReachable = [...current, ...remaining];
-  const unionMerged = mergeVersionedPhysicalIntervals(unionReachable.flatMap((c) => c.intervals));
-  const allowedIds = taskContext.candidate_observation_ids === undefined
-    ? null
-    : new Set(unionReachable.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
-  const coverableObs = taskContext.observations.filter(
-    (o) => o.observation_kind === "instance_mention" && (allowedIds === null || allowedIds.has(o.observation_id)) && isObservationPhysicallyCovered(o, unionMerged)
-  );
-  const coverableIds = new Set(coverableObs.map((o) => o.observation_id));
-  const allSpansCovered = (spans: readonly IssuedSpanEntry[], merged: MergedVersionedIntervalMap): boolean =>
-    spans.every((s) => isSpanPhysicallyCovered(s, merged));
-  const currentAllowedIds = taskContext.candidate_observation_ids === undefined
-    ? null
-    : new Set(current.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
-  const isCurrentlyVisible = (o: GroundedObservation): boolean =>
-    (currentAllowedIds === null || currentAllowedIds.has(o.observation_id)) && isObservationPhysicallyCovered(o, currentMerged);
-  const newlyCoverable = coverableObs.filter((o) => !isCurrentlyVisible(o));
-  const newObsIds = new Set(newlyCoverable.map((o) => o.observation_id));
-
-  const hasNewEdgeOrGuard =
-    (taskContext.equality_edges ?? []).some((e) => coverableIds.has(e.left_observation_id) && coverableIds.has(e.right_observation_id) &&
-      allSpansCovered(e.supporting_spans, unionMerged) && !allSpansCovered(e.supporting_spans, currentMerged)) ||
-    (taskContext.difference_edges ?? []).some((d) => coverableIds.has(d.left_observation_id) && coverableIds.has(d.right_observation_id) &&
-      allSpansCovered(d.supporting_spans, unionMerged) && !allSpansCovered(d.supporting_spans, currentMerged)) ||
-    (taskContext.guard_constraints ?? []).some((g) => g.provenance.kind === "source_witness" &&
-      allSpansCovered(g.provenance.supporting_spans, unionMerged) && !allSpansCovered(g.provenance.supporting_spans, currentMerged)) ||
-    [...(taskContext.equality_edges ?? []), ...(taskContext.difference_edges ?? [])].some(
-      (edge) => newObsIds.has(edge.left_observation_id) || newObsIds.has(edge.right_observation_id)
-    );
-  if (hasNewEdgeOrGuard) return coverableObs.length;
-
-  const overlapGains = remaining.map((c) => {
-    const cMerged = mergeVersionedPhysicalIntervals(c.intervals);
-    if (taskContext.candidate_observation_ids === undefined) {
-      return newlyCoverable.filter((o) => obsSpansOverlapMerged(o, cMerged)).length;
-    }
-    const mappedSet = new Set(taskContext.candidate_observation_ids.get(c.candidate_id) ?? []);
-    return newlyCoverable.filter((o) => mappedSet.has(o.observation_id) || obsSpansOverlapMerged(o, cMerged)).length;
-  }).sort((a, b) => b - a);
-  return Math.min(coverableObs.length, baseMin + overlapGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0));
-}
-
-function canReachBetterScore(
-  taskContext: PackTaskContext, best: PackScore, maxPossibleMin: number,
-  maxObligations: number, minExtBytes: number, minExtAccess: number
-): boolean {
-  const objective = taskContext.contract.objective;
-  if (objective.kind === "at_least_k") {
-    const bestCap = Math.min(best.min_distinct, objective.threshold_k);
-    const maxCap = Math.min(maxPossibleMin, objective.threshold_k);
-    if (maxCap < bestCap) return false;
-    if (maxCap > bestCap) return true;
-    if (maxObligations < best.obligation_count) return false;
-    if (maxObligations > best.obligation_count || bestCap === 0) return true;
-    return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
-  }
-  if (objective.kind === "latest" && best.latest_support === 0) return true;
-  if (taskContext.scope_certificate?.status === "exhausted_under_contract" && !best.certified_complete) return true;
-  if (maxPossibleMin < best.min_distinct) return false;
-  if (maxPossibleMin > best.min_distinct) return true;
-  const uncertaintyLeft = objective.kind === "exact_count" ? best.ambiguity_width : best.ambiguity_width + best.residual_count;
-  if (uncertaintyLeft > 0 || !best.certified_complete && taskContext.scope_certificate?.status === "exhausted_under_contract") return true;
-  if (maxObligations < best.obligation_count) return false;
-  if (maxObligations > best.obligation_count || (best.min_distinct === 0 && best.obligation_count === 0)) return true;
-  if (objective.kind === "exact_count") {
-    return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);
-  }
-  return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
-}
-
-function isStrictlyBetter(candidate: PackScore, incumbent: PackScore | null, hasTaskContext: boolean, objective?: TaskObjective): boolean {
-  if (incumbent === null) return true;
+function isStrictlyBetter(candidate: PackScore, incumbent: PackScore, hasTaskContext: boolean, objective?: TaskObjective): boolean {
   if (!hasTaskContext) return compareUntypedNavigation(candidate, incumbent);
   if (objective?.kind === "at_least_k") return compareAtLeastK(candidate, incumbent, objective.threshold_k);
   if (objective === undefined || objective.kind === "exact_count") return compareExactCount(candidate, incumbent);

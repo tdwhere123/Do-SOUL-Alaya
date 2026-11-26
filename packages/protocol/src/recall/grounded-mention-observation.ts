@@ -8,6 +8,7 @@ import {
   utcInstantOrderKey
 } from "../shared/schema-primitives.js";
 import { utf8ByteLength } from "../shared/utf8-byte-length.js";
+import type { PackAnytimeBounds } from "./task-delivery-receipt.js";
 
 const MINUTE_UTC_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$/u;
 const OFFSET_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?([+-])(\d{2}):(\d{2})$/u;
@@ -443,6 +444,7 @@ export type PackSelectionResult = Readonly<{
   total_slots: number; total_interval_union_bytes: number; covered_obligations: readonly string[];
   unlocked_component_count: number; certified_min_distinct: number; certified_max_distinct: number;
   search_nodes_visited: number; used_incumbent_fallback: boolean;
+  anytime_bounds?: PackAnytimeBounds;
 }>;
 
 export const MissingDistinctionSchema = z.enum([
