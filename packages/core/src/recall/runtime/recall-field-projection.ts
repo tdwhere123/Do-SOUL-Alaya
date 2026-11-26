@@ -5,7 +5,7 @@ import type { RecallProgressDelivery } from "./recall-progress-delivery.js";
 import { ORDINARY_NATIVE_FIELD_RESULT_VERSION, SourceSemanticResourceLedger,
   CONDITIONAL_FIELD_SCHEMA_VERSION, InformationIndexSchema, sharedProductIdentity, indexEntryCacheKey,
   stableCanonicalStringify,
-  type InformationIndex, type QueryInterpretation } from "@do-soul/alaya-protocol";
+  type FieldValue, type InformationIndex, type QueryInterpretation } from "@do-soul/alaya-protocol";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import { interpretationCoverageFor } from "../conditional-field/reference/interpret-query.js";
 import { projectFieldDelta, type FieldEngineState } from "../conditional-field/engine/field-engine.js";
