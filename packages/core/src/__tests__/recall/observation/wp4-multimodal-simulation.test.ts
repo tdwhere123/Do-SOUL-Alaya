@@ -408,14 +408,86 @@ describe("WP4a multimodal contracts, isomorphic simulation & safety verifier", (
     expect(noCostWitness.violation_codes).toContain("exploration_unsafe:backup_step_cost_increased");
     expect(noCostWitness.violation_codes).toContain("exploration_unsafe:terminal_cost_increased");
 
+    const zeroDeltaWitnessed = verifyOutOfTreeExplorationSafety({
+      ...safeInput,
+      exploration_outcomes: [{ ...safeInput.exploration_outcomes[0]!, step_cost_delta: [0, 0], post_spent_W: [20, 2] }]
+    });
+    expect(zeroDeltaWitnessed.safe).toBe(true);
+
     const boolWitness = verifyOutOfTreeExplorationSafety({
       ...safeInput,
       exploration_outcomes: [{
-        outcome_id: "y1", step_cost_delta: [25, 2],
+        outcome_id: "y1", step_cost_delta: [0, 0],
         belief_shrunk_only: true, paid_set_monotone: true, backup_actions_preserved: true, terminal_payloads_preserved: true,
         step_costs_non_increasing: true, terminal_costs_non_increasing: true
       }]
     });
-    expect(boolWitness.safe).toBe(true);
+    expect(boolWitness.safe).toBe(false);
+    expect(boolWitness.violation_codes).toContain("exploration_unsafe:backup_step_cost_increased");
+    expect(boolWitness.violation_codes).toContain("exploration_unsafe:terminal_cost_increased");
+
+    const postSpentMismatch = verifyOutOfTreeExplorationSafety({
+      ...safeInput,
+      exploration_outcomes: [{ ...safeInput.exploration_outcomes[0]!, post_spent_W: [20, 99] }]
+    });
+    expect(postSpentMismatch.safe).toBe(false);
+    expect(postSpentMismatch.violation_codes).toContain("exploration_unsafe:step_cost_balance_mismatch");
+  });
+
+  it("separates recoverability from domain exhaustion and does not let req/pin entries mask each other", () => {
+    const g = buildIsomorphicGraph(), expA = g.exps[0]!, o1 = g.obs[0]!;
+    const img200 = { modality: "image_crop" as const, x_start: 0, x_end: 200, y_start: 0, y_end: 200, image_width: 200, image_height: 200, resolution_scale_permille: 1000 };
+    const img50 = { modality: "image_crop" as const, x_start: 0, x_end: 50, y_start: 0, y_end: 50, image_width: 50, image_height: 50, resolution_scale_permille: 1000 };
+    const imgExp: SourceExposureDescriptor = { ...expA, locator: img200 };
+    const pinA = { workspace_id: expA.workspace_id, root_id: expA.root_id, source_version: expA.source_version, content_digest: expA.content_digest, byte_length: expA.end_byte };
+    const singleRoot: TaskContract = { ...g.contract, declared_scope: { domain_id: "dom-wp4", scope_kind: "frozen_authorized_subset", authorized_inventory_pins: [pinA] } };
+    const item = (root: "root-a" | "root-b", over: Pick<MultimodalBundleItem, "item_id" | "locator" | "observation_ids"> & Partial<MultimodalBundleItem>): MultimodalBundleItem =>
+      ({ root_id: root, source_version: "v1", content_digest: `dig-${root}`, projection_fidelity: "lossless_exact", ...over });
+    const base = { contract: g.contract, observations: g.obs, equality_edges: g.eq, difference_edges: g.diff, scope_certificate: g.scope, exposures: g.exps };
+    const runCrop = (id: string, loc: typeof img200) => verifyMultimodalBundleSufficiency({
+      contract: singleRoot, observations: [o1], scope_certificate: makeClosedScope([imgExp], [o1]), exposures: [imgExp],
+      bundle: { bundle_id: id, workspace_id: "ws-wp4", items: [item("root-a", { item_id: "c1", observation_ids: [o1.observation_id], locator: loc })] }
+    });
+    const lie = runCrop("b-lie", { ...img200, x_end: 1, y_end: 1, image_width: 1, image_height: 1 });
+    expect(lie.invalidation_reasons).toContain("scope_invalidated:crop_truncated");
+    expect(lie.reduction.scope_status).toBe("open");
+    expect(lie.reduction.task_answer_bounds.singleton_answer).toBeUndefined();
+    const tiny = runCrop("b-tiny", { ...img200, x_end: 1, y_end: 1 });
+    expect(tiny.invalidation_reasons).toContain("scope_invalidated:incomplete_multimodal_domain");
+    expect(tiny.reduction.certificate_assumptions).not.toContain("scope_status:exhausted_under_contract");
+    expect(tiny.recoverable_observation_ids).toEqual([o1.observation_id]);
+    const maskReq = verifyMultimodalBundleSufficiency({
+      ...base, observation_requirements: [{ observation_id: "obs-3", required_locator: { ...img200, x_end: 10, y_end: 10 } }],
+      bundle: { bundle_id: "b-mask-req", workspace_id: "ws-wp4", items: [
+        item("root-a", { item_id: "i1", observation_ids: ["obs-1", "obs-1b"], locator: img50 }),
+        item("root-b", { item_id: "i2", observation_ids: ["obs-2"], locator: img200 }),
+        item("root-b", { item_id: "i3", observation_ids: ["obs-3"], required_target_locator: img200, locator: { ...img200, x_end: 10, y_end: 10 } })
+      ] }
+    });
+    expect(maskReq.invalidation_reasons).toContain("scope_invalidated:crop_truncated");
+    const emptyEdges = verifyMultimodalBundleSufficiency({
+      ...base, observation_requirements: [{ observation_id: "obs-1", required_reference_edges: [] }, { observation_id: "obs-1b", required_reference_edges: [] }],
+      bundle: { bundle_id: "b-empty-edges", workspace_id: "ws-wp4",
+        pinned_sources: [{ root_id: "root-a", source_version: "v1", content_digest: "dig-root-a", expected_clock_rate_hz: 30, required_reference_edges: [[0, 1]] }],
+        items: [item("root-a", { item_id: "v1", observation_ids: ["obs-1", "obs-1b"], locator: { modality: "video_segment", start_frame: 1, end_frame: 2, total_frames: 5, clock_rate_hz: 30, reference_closure_frames: [1] } })] }
+    });
+    expect(emptyEdges.invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
+    const dupPins = verifyMultimodalBundleSufficiency({
+      ...base, bundle: { bundle_id: "b-dup-pins", workspace_id: "ws-wp4",
+        pinned_sources: [{ root_id: "root-a", source_version: "v1", content_digest: "dig-root-a" }, { root_id: "root-a", source_version: "v2", content_digest: "dig-root-a" }],
+        items: [item("root-a", { item_id: "i1", observation_ids: ["obs-1", "obs-1b"], locator: img50 })] }
+    });
+    expect(dupPins.invalidation_reasons).toContain("scope_invalidated:snapshot_pin_mismatch");
+    const unbound = verifyMultimodalBundleSufficiency({
+      ...base, bundle: { bundle_id: "b-unbound", workspace_id: "ws-wp4", items: [
+        item("root-a", { item_id: "t1", observation_ids: [], locator: { modality: "text_utf8_span", start_byte: 0, end_byte: g.exps[0]!.end_byte } }),
+        item("root-b", { item_id: "t2", observation_ids: [], locator: { modality: "text_utf8_span", start_byte: 0, end_byte: g.exps[1]!.end_byte } })
+      ] }
+    });
+    expect(unbound.recoverable_observation_ids).toEqual(["obs-1", "obs-1b", "obs-2", "obs-3"]);
+    expect(unbound.unrecoverable_observation_ids).toEqual([]);
+    expect(unbound.invalidation_reasons).toEqual([]);
+    expect(unbound.reduction.semantic_status).toBe("certified_complete");
+    expect(unbound.reduction.observed_count_bounds).toMatchObject({ min: 3, max: 3 });
   });
 });
