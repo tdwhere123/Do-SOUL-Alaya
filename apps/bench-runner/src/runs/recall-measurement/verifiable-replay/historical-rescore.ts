@@ -5,7 +5,7 @@ export const TANK_CASE_ID = "46a3abf7";
 export const DINNER_CASE_ID = "60159905";
 
 export const PET_RUBRIC: StructuredCountRubric = {
-  task: "exact_count",
+  task: "enumerate",
   required_entities: ["Oliver", "Luna", "Bailey"],
   forbidden_entities: ["Oscar"],
   required_count: 3,
@@ -30,9 +30,9 @@ export const DINNER_RUBRIC: StructuredCountRubric = {
   required_entities: ["Alex", "Sarah", "Mike"],
   required_count: 3,
   time_bindings: [
-    { entity: "Alex", time: "yesterday" },
-    { entity: "Sarah", time: "last week" },
-    { entity: "Mike", time: "two weeks ago" }
+    { entity: "Alex", time: "yesterday", aliases: ["yesterday", "may 29", "may 29, 2023", "2023-05-29"] },
+    { entity: "Sarah", time: "last week", aliases: ["last week"] },
+    { entity: "Mike", time: "two weeks ago", aliases: ["two weeks ago"] }
   ],
   count_units: ["dinner parties", "parties", "events", "instances"]
 };
@@ -71,19 +71,25 @@ export function legacyScoreDinner(answer: string): LegacyLooseScore {
 
 export type HistoricalPrediction = {
   readonly run: "c54-stage2b-exp2" | "c54-cf2-complete-go";
+  readonly stage: string;
   readonly case_id: string;
   readonly arm: string;
+  readonly record_kind: "reader_answer" | "selector_only";
   readonly prediction: string | null;
   readonly prediction_available: boolean;
   readonly unavailable_reason?: string;
+  readonly legacy_saved: boolean | null;
 };
 
 export type HistoricalRescoreRow = {
   readonly run: HistoricalPrediction["run"];
+  readonly stage: string;
   readonly case_id: string;
   readonly arm: string;
+  readonly record_kind: HistoricalPrediction["record_kind"];
   readonly prediction_available: boolean;
   readonly unavailable_reason?: string;
+  readonly legacy_saved: boolean | null;
   readonly legacy: LegacyLooseScore | null;
   readonly isolated: IsolatedEvaluation | null;
   readonly oscar_four_pets_false_positive_rejected: boolean;
@@ -104,8 +110,9 @@ function legacyFor(caseId: string, prediction: string): LegacyLooseScore {
 export function rescoreHistoricalPrediction(row: HistoricalPrediction): HistoricalRescoreRow {
   if (!row.prediction_available || row.prediction === null) {
     return {
-      run: row.run, case_id: row.case_id, arm: row.arm, prediction_available: false,
-      unavailable_reason: row.unavailable_reason ?? "prediction_not_saved", legacy: null, isolated: null,
+      run: row.run, stage: row.stage, case_id: row.case_id, arm: row.arm, record_kind: row.record_kind,
+      prediction_available: false, unavailable_reason: row.unavailable_reason ?? "prediction_not_saved",
+      legacy_saved: row.legacy_saved, legacy: null, isolated: null,
       oscar_four_pets_false_positive_rejected: false
     };
   }
@@ -115,47 +122,54 @@ export function rescoreHistoricalPrediction(row: HistoricalPrediction): Historic
     && /oscar/i.test(row.prediction)
     && /\b(?:4|four)\b/i.test(row.prediction);
   return {
-    run: row.run, case_id: row.case_id, arm: row.arm, prediction_available: true, legacy, isolated,
-    oscar_four_pets_false_positive_rejected: oscarFour && legacy.correct
+    run: row.run, stage: row.stage, case_id: row.case_id, arm: row.arm, record_kind: row.record_kind,
+    prediction_available: true, legacy_saved: row.legacy_saved, legacy, isolated,
+    oscar_four_pets_false_positive_rejected: oscarFour && (legacy.correct || row.legacy_saved === true)
       && isolated.structured_set_count_verdict === "fail"
   };
 }
 
-const CF2_SHADOWING_NEEDLES = [
-  "member.opening || openedText",
+const STAGE4_MARKERS = [
+  "member.opening",
+  "openedText",
   "pageJobs",
   "dinner.members",
   "policyFor(caseId)"
 ] as const;
 
+export type Cf2CausalHit = {
+  readonly marker: typeof STAGE4_MARKERS[number];
+  readonly line: number;
+  readonly excerpt: string;
+};
+
 export type Cf2CausalProvenance = {
   readonly stage_3: "diagnostic_fixture";
-  readonly stage_4: "contaminated_by_frozen_shadowing";
-  readonly original_files_overwritten: false;
-  readonly citations: {
-    readonly [K in typeof CF2_SHADOWING_NEEDLES[number]]: {
-      readonly file: "run_cf2i_go.mjs";
-      readonly occurrences: number;
-    };
+  readonly stage_4: {
+    readonly classification: "contaminated_by_frozen_shadowing";
+    readonly arms: readonly ["gap_guided_reader", "unguided_control"];
+    readonly original_files_overwritten: false;
+    readonly hits: readonly Cf2CausalHit[];
   };
 };
 
 export function classifyCf2CausalProvenance(sourceText: string): Cf2CausalProvenance {
-  const citations = Object.fromEntries(CF2_SHADOWING_NEEDLES.map((needle) => {
-    let occurrences = 0;
-    let from = 0;
-    while (from < sourceText.length) {
-      const at = sourceText.indexOf(needle, from);
-      if (at < 0) break;
-      occurrences += 1;
-      from = at + needle.length;
+  const hits: Cf2CausalHit[] = [];
+  const lines = sourceText.split("\n");
+  lines.forEach((line, index) => {
+    for (const marker of STAGE4_MARKERS) {
+      if (line.includes(marker)) {
+        hits.push({ marker, line: index + 1, excerpt: line.trim().slice(0, 180) });
+      }
     }
-    return [needle, { file: "run_cf2i_go.mjs" as const, occurrences }];
-  })) as Cf2CausalProvenance["citations"];
+  });
   return {
     stage_3: "diagnostic_fixture",
-    stage_4: "contaminated_by_frozen_shadowing",
-    original_files_overwritten: false,
-    citations
+    stage_4: {
+      classification: "contaminated_by_frozen_shadowing",
+      arms: ["gap_guided_reader", "unguided_control"],
+      original_files_overwritten: false,
+      hits
+    }
   };
 }

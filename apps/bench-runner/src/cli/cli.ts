@@ -20,6 +20,8 @@ import {
   runLongMemEvalCommand,
   runRecallEvalCommand
 } from "./cli-commands.js";
+import { runWp1MeasurementClosureCli } from
+  "../runs/recall-measurement/verifiable-replay/wp1-measurement-closure-cli.js";
 
 const HELP_TEXT = `alaya-bench-runner — daemon-attached benchmark harness
 
@@ -63,6 +65,8 @@ Usage:
     Runs durable bounded windows until shared scope coverage is complete or a failure needs inspection. Restart uses the same current window. Run as an ordinary foreground process; its state reports the next check time.
   alaya-bench-runner openai-batch --workload source-statements|single-round-qa|official-judge --operation prepare|submit|status|resume|import|cancel|reconcile --work-root <dir> --limits <json> --input <path> [--dataset-kind longmemeval|locomo] [--model <id>] [--endpoint <url>] [--window <name>] [--offset N] [--limit N] [--request-limit N] [--local-job <id> --remote-job <batch_id>] [--output <path>] [--summary-out <path>]
   alaya-bench-runner openai-batch --workload live-mcp --work-root <dir> --spend-cap <json> --input <jsonl> [--output <answered.jsonl>] [--offset N] [--limit N] [--retry-incomplete]
+  alaya-bench-runner c54-wp1-measurement-closure [--alaya-root <path>] [--worktree-root <path>] [--output-dir <path>]
+    Offline $0 WP1 measurement closure. Writes JSONL/JSON/MD. Does not overwrite EXP2/CF2/D23 sources.
   alaya-bench-runner --help
 
 Variants:
@@ -109,6 +113,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
     return runOpenAiBatchCommand(rest);
   }
   if (command === "source-snapshot") return runSourceSnapshotCommand(rest);
+  if (command === "c54-wp1-measurement-closure") return runWp1MeasurementClosureCli(rest);
   const opts = parseCommandFlags(rest);
   if (opts === null) return 2;
   const compatibilityError = commandFlagCompatibilityError(command, opts);

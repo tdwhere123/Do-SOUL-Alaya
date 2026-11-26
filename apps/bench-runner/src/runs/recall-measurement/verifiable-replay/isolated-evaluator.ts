@@ -1,4 +1,12 @@
 import { z } from "zod";
+import {
+  collectTimePhrases,
+  hasToken,
+  looksLikeListedName,
+  polarityItems,
+  sentenceHasPronoun,
+  splitSentences
+} from "./structured-answer-clauses.js";
 
 export const OfficialJudgeVerdictSchema = z.enum([
   "correct", "incorrect", "invalid_or_empty", "not_evaluated"
@@ -10,7 +18,8 @@ export type StructuredSetCountVerdict = z.infer<typeof StructuredSetCountVerdict
 
 const TimeBindingSchema = z.object({
   entity: z.string().min(1),
-  time: z.string().min(1)
+  time: z.string().min(1),
+  aliases: z.array(z.string().min(1)).readonly().optional()
 }).strict();
 
 export const StructuredCountRubricSchema = z.object({
@@ -31,9 +40,6 @@ const COUNT_WORDS: Readonly<Record<string, number>> = {
   eleven: 11, twelve: 12
 };
 
-const NEGATION_LEFT = /\b(?:not|never|no|without|except|excluding|neither)\b/u;
-const NEGATION_RIGHT = /\b(?:not|never|didn't|did not|didnt|n't)\b/u;
-const DID_NOT_ATTEND = /\bdid(?:n't| not)\s+attend\b/u;
 const LIST_ORDINAL = /^\s*\d+[.)]\s/gmu;
 const CAPACITY = /\d+\s*-?\s*gallon/giu;
 
@@ -55,8 +61,12 @@ function aliasesFor(rubric: StructuredCountRubric, entity: string): readonly str
   return rubric.entity_aliases?.[entity] ?? [entity];
 }
 
+function allAliases(rubric: StructuredCountRubric): readonly string[] {
+  return rubric.required_entities.flatMap((entity) => aliasesFor(rubric, entity));
+}
+
 function normalizeAnswer(prediction: string): string {
-  return prediction.replaceAll("**", " ").replaceAll(/[_*`]/gu, " ").toLowerCase();
+  return prediction.replaceAll("**", " ").replaceAll(/[_*`]/gu, " ");
 }
 
 function maskNonCardinality(text: string): string {
@@ -86,46 +96,67 @@ function statedTotals(masked: string, units: readonly string[]): number[] {
   return found;
 }
 
-function windowsFor(text: string, needle: string): string[] {
-  const lowered = needle.toLowerCase();
-  const windows: string[] = [];
-  let from = 0;
-  while (from < text.length) {
-    const at = text.indexOf(lowered, from);
-    if (at < 0) break;
-    windows.push(text.slice(Math.max(0, at - 48), Math.min(text.length, at + lowered.length + 48)));
-    from = at + Math.max(lowered.length, 1);
+function entityIn(text: string, rubric: StructuredCountRubric, entity: string): boolean {
+  return aliasesFor(rubric, entity).some((alias) => hasToken(text, alias));
+}
+
+function stopWords(rubric: StructuredCountRubric): ReadonlySet<string> {
+  return new Set([
+    ...(rubric.subject !== undefined ? [rubric.subject.toLowerCase()] : []),
+    ...(rubric.count_units ?? []).map((unit) => unit.toLowerCase()),
+    ...Object.keys(COUNT_WORDS),
+    "has", "have", "had", "named", "total", "the", "a", "an", "and", "of", "with", "pets", "pet",
+    "names", "instances", "tanks", "tank", "parties", "party", "events", "event", "dinner"
+  ]);
+}
+
+function itemMatchesRequired(item: string, rubric: StructuredCountRubric): boolean {
+  return allAliases(rubric).some((alias) => hasToken(item, alias));
+}
+
+function extraListedNames(sentences: readonly string[], rubric: StructuredCountRubric): string[] {
+  const stop = stopWords(rubric);
+  const extras: string[] = [];
+  for (const sentence of sentences) {
+    if (!sentence.includes(":") && !/,/.test(sentence)) continue;
+    for (const item of polarityItems(sentence)) {
+      if (item.negated || itemMatchesRequired(item.text, rubric) || !looksLikeListedName(item.text, stop)) continue;
+      extras.push(item.text.trim());
+    }
   }
-  return windows;
+  return extras;
 }
 
-function entityMentioned(text: string, rubric: StructuredCountRubric, entity: string): boolean {
-  return aliasesFor(rubric, entity).some((alias) => windowsFor(text, alias.toLowerCase()).length > 0);
+function entityAffirmed(sentences: readonly string[], rubric: StructuredCountRubric, entity: string): boolean {
+  return sentences.some((sentence) => polarityItems(sentence).some((item) =>
+    !item.negated && aliasesFor(rubric, entity).some((alias) => hasToken(item.text, alias))
+  ));
 }
 
-function windowNegated(snippet: string): boolean {
-  const left = snippet.slice(0, Math.min(snippet.length, 56));
-  const right = snippet.slice(Math.max(0, snippet.length - 56));
-  return NEGATION_LEFT.test(left) || NEGATION_RIGHT.test(right) || DID_NOT_ATTEND.test(snippet);
+function subjectBinds(sentences: readonly string[], rubric: StructuredCountRubric, subject: string): boolean {
+  return sentences.some((sentence, index) => {
+    if (!rubric.required_entities.some((entity) => entityIn(sentence, rubric, entity))) return false;
+    if (hasToken(sentence, subject)) return true;
+    return index > 0 && hasToken(sentences[index - 1]!, subject) && sentenceHasPronoun(sentence);
+  });
 }
 
-function entityAffirmed(text: string, rubric: StructuredCountRubric, entity: string): boolean {
-  const snippets = aliasesFor(rubric, entity).flatMap((alias) => windowsFor(text, alias.toLowerCase()));
-  return snippets.some((snippet) => !windowNegated(snippet));
-}
-
-function clauses(text: string): string[] {
-  return text.split(/[.;:\n]+/u).flatMap((part) => part.split(/\s*,\s*|\s+\band\b\s+/u)).map((part) => part.trim()).filter((part) => part.length > 0);
-}
-
-function timeBindingHolds(text: string, rubric: StructuredCountRubric, binding: { entity: string; time: string }): boolean {
-  const time = binding.time.toLowerCase();
-  const names = aliasesFor(rubric, binding.entity).map((alias) => alias.toLowerCase());
-  return clauses(text).some((clause) => names.some((name) => clause.includes(name)) && clause.includes(time) && !windowNegated(clause));
+function timeReasons(sentences: readonly string[], rubric: StructuredCountRubric): string[] {
+  const reasons: string[] = [];
+  for (const binding of rubric.time_bindings ?? []) {
+    const aliases = (binding.aliases ?? [binding.time]).map((alias) => alias.toLowerCase());
+    const entitySentences = sentences.filter((sentence) => entityIn(sentence, rubric, binding.entity));
+    const phrases = entitySentences.flatMap(collectTimePhrases);
+    const matched = phrases.some((phrase) => aliases.some((alias) => phrase.includes(alias) || alias.includes(phrase)));
+    const unmatched = phrases.filter((phrase) => !aliases.some((alias) => phrase.includes(alias) || alias.includes(phrase)));
+    if (phrases.length === 0) reasons.push(`missing_time_binding:${binding.entity}:${binding.time}`);
+    else if (!matched || unmatched.length > 0) reasons.push(`contradictory_time_binding:${binding.entity}:${binding.time}`);
+  }
+  return reasons;
 }
 
 function lexicalContainment(text: string, rubric: StructuredCountRubric): DiagnosticLexicalContainment {
-  const requiredHits = rubric.required_entities.filter((entity) => entityMentioned(text, rubric, entity));
+  const requiredHits = rubric.required_entities.filter((entity) => entityIn(text, rubric, entity));
   return {
     required_hits: requiredHits,
     required_misses: rubric.required_entities.filter((entity) => !requiredHits.includes(entity)),
@@ -142,32 +173,30 @@ export function scoreStructuredSetCount(
   const trimmed = prediction.trim();
   if (trimmed.length === 0) return { verdict: "unparseable_pending", reasons: ["empty_prediction"] };
   const text = normalizeAnswer(trimmed);
+  const sentences = splitSentences(text);
   const hasListOrdinal = LIST_ORDINAL.test(trimmed);
   LIST_ORDINAL.lastIndex = 0;
-  const totals = statedTotals(maskNonCardinality(text), rubric.count_units ?? []);
-  const mentioned = rubric.required_entities.filter((entity) => entityMentioned(text, rubric, entity));
-  if (mentioned.length === 0 && totals.length === 0) {
+  const totals = statedTotals(maskNonCardinality(text.toLowerCase()), rubric.count_units ?? []);
+  const mentioned = rubric.required_entities.filter((entity) => entityIn(text, rubric, entity));
+  const extras = extraListedNames(sentences, rubric);
+  if (mentioned.length === 0 && totals.length === 0 && extras.length === 0) {
     if (hasListOrdinal) return { verdict: "fail", reasons: ["bare_list_ordinals_without_target_entities"] };
     return { verdict: "unparseable_pending", reasons: ["no_entities_or_count"] };
   }
   const reasons: string[] = [];
   for (const entity of rubric.required_entities) {
-    if (!entityAffirmed(text, rubric, entity)) reasons.push(`required_not_affirmed:${entity}`);
+    if (!entityAffirmed(sentences, rubric, entity)) reasons.push(`required_not_affirmed:${entity}`);
   }
   for (const entity of rubric.forbidden_entities ?? []) {
-    if (entityAffirmed(text, rubric, entity)) reasons.push(`extra_entity:${entity}`);
+    if (entityAffirmed(sentences, rubric, entity)) reasons.push(`extra_entity:${entity}`);
   }
-  if (rubric.subject !== undefined && windowsFor(text, rubric.subject.toLowerCase()).length === 0) {
+  for (const extra of extras) reasons.push(`extra_entity:${extra}`);
+  if (rubric.subject !== undefined && !subjectBinds(sentences, rubric, rubric.subject)) {
     reasons.push(`missing_subject:${rubric.subject}`);
   }
-  for (const binding of rubric.time_bindings ?? []) {
-    if (!timeBindingHolds(text, rubric, binding)) reasons.push(`time_binding:${binding.entity}:${binding.time}`);
-  }
-  if (rubric.task === "exact_count") {
-    if (totals.length === 0) reasons.push("missing_stated_count");
-    if (totals.some((value) => value !== rubric.required_count)) reasons.push("wrong_stated_count");
-  }
-  if (hasListOrdinal && mentioned.length === 0) reasons.push("bare_list_ordinals_without_target_entities");
+  reasons.push(...timeReasons(sentences, rubric));
+  if (rubric.task === "exact_count" && totals.length === 0) reasons.push("missing_stated_count");
+  if (totals.some((value) => value !== rubric.required_count)) reasons.push("wrong_stated_count");
   return { verdict: reasons.length === 0 ? "pass" : "fail", reasons };
 }
 

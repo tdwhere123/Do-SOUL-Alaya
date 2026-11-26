@@ -1,0 +1,168 @@
+import {
+  AlayaError,
+  SoulMemorySearchResponseSchema,
+  SoulOpenPointerPassageResponseSchema,
+  SoulOpenPointerResponseSchema,
+  SoulRecallPassageResponseSchema
+} from "@do-soul/alaya-protocol";
+
+const NOT_REPLAYABLE = "NOT_REPLAYABLE";
+
+export type PublicFrameTool = "soul.recall" | "soul.open_pointer";
+export type PublicFrameView = "ordinary" | "passage";
+
+export type FrameSpan = {
+  readonly path: string;
+  readonly text: string;
+  readonly start_byte: number;
+  readonly end_byte: number;
+  readonly source_disclosure?: unknown;
+  readonly source_time?: unknown;
+  readonly source_target?: unknown;
+  readonly delivery_id?: string;
+  readonly label?: string;
+};
+
+const utf8 = new TextEncoder();
+
+function utf8Len(text: string): number {
+  return utf8.encode(text).length;
+}
+
+function failFrame(message: string): never {
+  throw new AlayaError(NOT_REPLAYABLE, message);
+}
+
+function bindMeta(base: FrameSpan, extra: {
+  readonly source_disclosure?: unknown;
+  readonly source_time?: unknown;
+  readonly source_target?: unknown;
+  readonly delivery_id?: string;
+  readonly label?: string;
+}): FrameSpan {
+  return {
+    ...base,
+    ...(extra.source_disclosure !== undefined ? { source_disclosure: extra.source_disclosure } : {}),
+    ...(extra.source_time !== undefined ? { source_time: extra.source_time } : {}),
+    ...(extra.source_target !== undefined ? { source_target: extra.source_target } : {}),
+    ...(extra.delivery_id !== undefined ? { delivery_id: extra.delivery_id } : {}),
+    ...(extra.label !== undefined ? { label: extra.label } : {})
+  };
+}
+
+function textSpan(path: string, text: string, start = 0, end = utf8Len(text)): FrameSpan {
+  return { path, text, start_byte: start, end_byte: end };
+}
+
+function parseOrThrow<T>(
+  schema: { safeParse: (value: unknown) => { success: true; data: T } | { success: false; error: { issues: readonly { message: string }[] } } },
+  body: unknown,
+  label: string
+): T {
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) {
+    failFrame(`${label}: ${parsed.error.issues[0]?.message ?? "invalid public MCP frame"}`);
+  }
+  return parsed.data;
+}
+
+function extractRecallOrdinary(body: unknown): FrameSpan[] {
+  const page = parseOrThrow(SoulMemorySearchResponseSchema, body, "soul.recall/ordinary");
+  const spans: FrameSpan[] = [];
+  page.results.forEach((row, index) => {
+    const preview = "content_preview" in row ? row.content_preview : undefined;
+    if (typeof preview !== "string" || preview.length === 0) return;
+    spans.push(bindMeta(textSpan(`results[${index}].content_preview`, preview), {
+      source_disclosure: "source_disclosure" in row ? row.source_disclosure : undefined,
+      source_time: "source_time" in row ? row.source_time : undefined,
+      source_target: "target" in row ? row.target : undefined
+    }));
+  });
+  return spans;
+}
+
+function extractRecallPassage(body: unknown): FrameSpan[] {
+  const page = parseOrThrow(SoulRecallPassageResponseSchema, body, "soul.recall/passage");
+  const spans: FrameSpan[] = [];
+  page.items.forEach((item, index) => {
+    if (item.kind !== "source_passage") return;
+    item.fragments.forEach((fragment, fragIndex) => {
+      spans.push(bindMeta(
+        textSpan(`items[${index}].fragments[${fragIndex}].text`, fragment.text, fragment.start_byte, fragment.end_byte),
+        {
+          source_disclosure: item.source_disclosure,
+          source_time: item.source_time,
+          source_target: item.source_target,
+          delivery_id: page.delivery_id,
+          label: item.label
+        }
+      ));
+    });
+  });
+  (page.directory ?? []).forEach((entry, index) => {
+    spans.push(bindMeta(textSpan(`directory[${index}].line`, entry.line), {
+      source_time: entry.date,
+      delivery_id: page.delivery_id,
+      label: entry.label
+    }));
+  });
+  return spans;
+}
+
+function extractOpenOrdinary(body: unknown): FrameSpan[] {
+  const page = parseOrThrow(SoulOpenPointerResponseSchema, body, "soul.open_pointer/ordinary");
+  const spans: FrameSpan[] = [];
+  const record = page.content as unknown as Record<string, unknown>;
+  for (const field of ["content", "excerpt", "gist"] as const) {
+    const value = record[field];
+    if (typeof value === "string" && value.length > 0) {
+      spans.push(bindMeta(textSpan(`content.${field}`, value), {
+        source_disclosure: record.source_disclosure ?? record.text_disclosures,
+        source_time: record.source_time
+      }));
+    }
+  }
+  (page.adjacent_context ?? []).forEach((row, index) => {
+    if (typeof row.content === "string" && row.content.length > 0) {
+      spans.push(textSpan(`adjacent_context[${index}].content`, row.content));
+    }
+  });
+  return spans;
+}
+
+function extractOpenPassage(body: unknown): FrameSpan[] {
+  const page = parseOrThrow(SoulOpenPointerPassageResponseSchema, body, "soul.open_pointer/passage");
+  const spans: FrameSpan[] = [];
+  const pushItem = (
+    item: { kind: string; fragments?: readonly { start_byte: number; end_byte: number; text: string }[]; source_target?: unknown; source_time?: unknown; source_disclosure?: unknown; label?: string },
+    pathPrefix: string
+  ): void => {
+    if (item.kind !== "source_passage" || item.fragments === undefined) return;
+    item.fragments.forEach((fragment, fragIndex) => {
+      spans.push(bindMeta(
+        textSpan(`${pathPrefix}.fragments[${fragIndex}].text`, fragment.text, fragment.start_byte, fragment.end_byte),
+        {
+          source_disclosure: item.source_disclosure,
+          source_time: item.source_time,
+          source_target: item.source_target,
+          delivery_id: page.delivery_id,
+          label: item.label ?? page.label
+        }
+      ));
+    });
+  };
+  pushItem(page.item, "item");
+  (page.adjacent ?? []).forEach((row, index) => pushItem(row.passage, `adjacent[${index}].passage`));
+  return spans;
+}
+
+export function extractPublicFrameSpans(input: {
+  readonly tool: PublicFrameTool;
+  readonly response_view: PublicFrameView;
+  readonly body: unknown;
+}): readonly FrameSpan[] {
+  if (input.tool === "soul.recall" && input.response_view === "ordinary") return extractRecallOrdinary(input.body);
+  if (input.tool === "soul.recall" && input.response_view === "passage") return extractRecallPassage(input.body);
+  if (input.tool === "soul.open_pointer" && input.response_view === "ordinary") return extractOpenOrdinary(input.body);
+  return extractOpenPassage(input.body);
+}

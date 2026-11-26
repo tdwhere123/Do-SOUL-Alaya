@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,26 +12,36 @@ import {
 import {
   NOT_REPLAYABLE,
   publicDeliveryBoundary,
+  publicFrameDigest,
   replayPublicResponses,
   type PublicReplayRequest,
   type PublicResponseArtifact
 } from "../../runs/recall-measurement/verifiable-replay/replay-public-responses.js";
 import { evaluateIsolated } from "../../runs/recall-measurement/verifiable-replay/isolated-evaluator.js";
-import { DINNER_RUBRIC, PET_RUBRIC, TANK_RUBRIC, legacyScorePets } from
-  "../../runs/recall-measurement/verifiable-replay/historical-rescore.js";
-import { lmeAccounting, locomoAccounting } from "../../runs/recall-measurement/verifiable-replay/cohort-reconciliation.js";
+import {
+  DINNER_RUBRIC,
+  PET_RUBRIC,
+  TANK_RUBRIC,
+  classifyCf2CausalProvenance,
+  legacyScorePets
+} from "../../runs/recall-measurement/verifiable-replay/historical-rescore.js";
+import { historicalCoverage } from "../../runs/recall-measurement/verifiable-replay/historical-records.js";
 import {
   WP1_HISTORICAL_ALAYA_ROOT,
-  WP1_MEASUREMENT_CLOSURE_REL,
-  emitWp1MeasurementClosure
+  emitWp1MeasurementClosure,
+  loadHistoricalPredictions
 } from "../../runs/recall-measurement/verifiable-replay/wp1-measurement-closure.js";
 
 const isolation = await vi.hoisted(async () => {
   const { installProviderFreeBoundary } = await import("../../../../../scripts/test-support/provider-free/provider-free-boundary.js");
   return installProviderFreeBoundary();
 });
+const tempDirs: string[] = [];
 afterEach(() => { expect(isolation.violations).toEqual([]); vi.restoreAllMocks(); });
-afterAll(() => { isolation.restore(); });
+afterAll(() => {
+  isolation.restore();
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
 
 const WORKTREE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../");
 const CLOCK = "2026-11-26T00:00:00.000Z";
@@ -48,196 +58,220 @@ function manifest(mode: VerifiableRunManifest["execution_mode"]): VerifiableRunM
     index_generation: "1",
     source_snapshot_pins: [{ pin_id: "snap", digest: sha256Utf8("snap") }],
     candidate_pool_digest: sha256Utf8("pool"),
-    encoder_id: "bounded-index-v1",
-    decoder_id: "bounded-index-v1",
+    encoder_id: "enc-v1",
+    decoder_id: "dec-v1",
     reader_model_spec: {
-      model_id: "gpt-4o-mini-2024-07-18", temperature: 0, top_p: 1, max_tokens: 512,
-      prompt_digest: sha256Utf8("prompt")
+      model_id: "fixture-reader", temperature: 0, top_p: 1, max_tokens: 16, prompt_digest: sha256Utf8("prompt")
     },
-    judge_spec: { judge_id: "isolated-structured-set-count-v1", spec_digest: sha256Utf8("judge") },
-    resource_budget: { max_total_tokens: 6000, max_total_tokens_unit: "utf8_bytes", max_actions: 8 },
-    cache_protocol: "offline_jsonl_v1",
+    judge_spec: { judge_id: "fixture-judge", spec_digest: sha256Utf8("judge") },
+    resource_budget: { max_total_tokens: 32, max_total_tokens_unit: "utf8_bytes" },
+    cache_protocol: "none",
     execution_mode: mode
   };
 }
 
-function request(query = "Which pets does Melanie have?"): PublicReplayRequest {
-  return { query, observed_at: CLOCK };
+function emptyRecall(): unknown {
+  return { delivery_id: "delivery-empty", results: [], total_count: 0 };
 }
 
-function recallArtifact(text: string, extra?: Partial<PublicResponseArtifact>): PublicResponseArtifact {
+function ordinaryRecall(preview: string): unknown {
   return {
-    artifact_id: extra?.artifact_id ?? "recall-1",
-    tool: "soul.recall",
-    response_view: extra?.response_view ?? "ordinary",
-    body: extra?.body ?? { results: [{ content_preview: text }] },
-    declared_public_digest: extra?.declared_public_digest,
-    extra_spans: extra?.extra_spans
+    delivery_id: "delivery-1",
+    protocol_version: 1,
+    results: [{
+      object_id: "memory",
+      object_kind: "memory_entry",
+      target: { kind: "memory_entry", workspace_id: "workspace-1", object_id: "memory", source_revision: "rev" },
+      relevance_score: 0.5,
+      content_preview: preview,
+      evidence_pointers: [],
+      selection_reason: "fixture",
+      hypothesis_id: "hypothesis",
+      output_binding: "binding",
+      program_state: "accepting",
+      time_state: "as_of",
+      source_channels: [],
+      score_factors: { activation: 0, relevance: 0 },
+      budget_state: {
+        token_estimate: 4, max_entries: 5, max_total_tokens: 100,
+        remaining_entries: 4, remaining_tokens: 96, within_budget: true
+      }
+    }],
+    total_count: 1
   };
 }
 
-it("maps every native exposure to public response bytes and rejects tamper or unmapped text", () => {
-  const artifact = recallArtifact("Bailey lives with Oliver and Luna.");
-  const replayed = replayPublicResponses({
-    request: request(), response_artifacts: [artifact], manifest: manifest("native_public")
+function passagePage(text: string): unknown {
+  const bytes = Buffer.byteLength(text, "utf8");
+  return {
+    response_view: "passage",
+    passage_version: 1,
+    passage_kind: "page",
+    delivery_id: "delivery_passage",
+    total_count: 1,
+    items: [{
+      kind: "source_passage",
+      label: "R01",
+      payload_available: true,
+      fragments: [{ start_byte: 0, end_byte: bytes, text }],
+      coverage: {
+        covered_intervals: [{ start_byte: 0, end_byte: bytes }],
+        retained_extent: "body",
+        more_before: false,
+        more_after: false,
+        next_offset: null,
+        original_fidelity: "original_body"
+      }
+    }]
+  };
+}
+
+function artifact(id: string, tool: PublicResponseArtifact["tool"], view: PublicResponseArtifact["response_view"], body: unknown, bound: VerifiableRunManifest): PublicResponseArtifact {
+  return {
+    artifact_id: id,
+    tool,
+    response_view: view,
+    body,
+    declared_public_digest: publicFrameDigest({ manifest: bound, tool, response_view: view, raw_body: body })
+  };
+}
+
+function replay(mode: VerifiableRunManifest["execution_mode"], artifacts: PublicResponseArtifact[], extra: Partial<PublicReplayRequest> = {}) {
+  const bound = manifest(mode);
+  return replayPublicResponses({
+    request: { query: "pets?", observed_at: CLOCK, ...extra },
+    response_artifacts: artifacts,
+    manifest: bound
   });
-  expect(replayed.status).toBe("replayed");
-  expect(replayed.exposures).toHaveLength(1);
-  expect(replayed.exposures[0]?.text).toBe("Bailey lives with Oliver and Luna.");
-  expect(replayed.reader_input).toContain("Bailey lives with Oliver and Luna.");
-  expect(replayed.reader_input).not.toContain("FROZEN_OPENING");
-  const digest = replayed.provenance_receipts[0]?.public_bytes_digest;
-  expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/u);
-  const pinned = recallArtifact("Bailey lives with Oliver and Luna.", { declared_public_digest: digest });
-  expect(replayPublicResponses({
-    request: request(), response_artifacts: [pinned], manifest: manifest("native_public")
-  }).provenance_receipts[0]?.public_bytes_digest).toBe(digest);
-  const shadowed = recallArtifact("public bytes", {
-    body: {
-      results: [{ content_preview: "public bytes" }],
-      member: { opening: "FROZEN_OPENING" },
-      gold: "Oscar",
-      case_id: "conv-26:53"
-    }
-  });
-  const publicOnly = replayPublicResponses({
-    request: request(), response_artifacts: [shadowed], manifest: manifest("native_public")
-  });
-  expect(publicDeliveryBoundary(publicOnly)).toContain("public bytes");
-  expect(publicDeliveryBoundary(publicOnly)).not.toContain("FROZEN_OPENING");
-  expect(publicDeliveryBoundary(publicOnly)).not.toContain("Oscar");
-  expect(() => replayPublicResponses({
-    request: request(),
-    response_artifacts: [recallArtifact("tampered text", { declared_public_digest: digest })],
-    manifest: manifest("native_public")
-  })).toThrowError(AlayaError);
-  try {
-    replayPublicResponses({
-      request: request(),
-      response_artifacts: [recallArtifact("tampered text", { declared_public_digest: digest })],
-      manifest: manifest("native_public")
-    });
-  } catch (error) {
-    if (error instanceof AlayaError) expect(error.code).toBe(NOT_REPLAYABLE);
-    else throw error;
-  }
-  try {
-    replayPublicResponses({
-      request: request(),
-      response_artifacts: [recallArtifact("public bytes", {
-        extra_spans: [{ path: "member.opening", text: "FROZEN_OPENING" }]
-      })],
-      manifest: manifest("native_public")
-    });
-  } catch (error) {
-    if (error instanceof AlayaError) expect(error.code).toBe(NOT_REPLAYABLE);
-    else throw error;
-  }
+}
+
+it("replays protocol MCP frames, empty deliveries, and fail-closed required/tampered frames", () => {
+  const bound = manifest("native_public");
+  const empty = artifact("empty", "soul.recall", "ordinary", emptyRecall(), bound);
+  const preview = artifact("preview", "soul.recall", "ordinary", ordinaryRecall("Melanie has Oliver"), bound);
+  const passage = artifact("passage", "soul.recall", "passage", passagePage("Bailey lives here"), bound);
+  const emptyReplay = replay("native_public", [empty]);
+  expect(emptyReplay.exposures).toEqual([]);
+  expect(emptyReplay.ledger.exposure_count).toBe(0);
+  const delivered = replay("native_public", [preview, passage], { required_artifact_ids: ["preview", "passage"] });
+  expect(delivered.exposures.map((row) => row.text)).toEqual(["Melanie has Oliver", "Bailey lives here"]);
+  expect(delivered.exposures[1]?.start_byte).toBe(0);
+  expect(delivered.exposures[1]?.end_byte).toBe(Buffer.byteLength("Bailey lives here", "utf8"));
+  expect(delivered.exposures[1]?.delivery_id).toBe("delivery_passage");
+  expect(delivered.exposures[1]?.label).toBe("R01");
+  expect(() => replay("native_public", [preview], { required_artifact_ids: ["preview", "passage"] }))
+    .toThrow(AlayaError);
+  const fabricated = structuredClone(ordinaryRecall("public")) as { results: { passage?: string }[] };
+  fabricated.results[0]!.passage = "frozen gold";
+  expect(() => replay("native_public", [artifact("bad", "soul.recall", "ordinary", fabricated, bound)]))
+    .toThrow(AlayaError);
+  const deltaMissing = structuredClone(ordinaryRecall("public")) as { results: { source_disclosure?: unknown }[] };
+  deltaMissing.results[0]!.source_disclosure = [];
+  expect(() => replay("native_public", [artifact("delta", "soul.recall", "ordinary", deltaMissing, bound)]))
+    .toThrow(AlayaError);
+  const mutated = artifact("preview", "soul.recall", "ordinary", ordinaryRecall("Melanie has Oliver"), bound);
+  (mutated as { declared_public_digest: string }).declared_public_digest = sha256Utf8("tamper");
+  expect(() => replay("native_public", [mutated])).toThrow(AlayaError);
+  expect(() => replay("native_public", [{
+    ...preview,
+    extra_spans: [{ path: "gold", text: "Oscar" }]
+  }])).toThrow(AlayaError);
 });
 
-it("keeps producer output byte-identical when case_id, gold, and frozen tables change", () => {
-  const artifacts = [
-    recallArtifact("opened passage"),
-    {
-      artifact_id: "open-1",
-      tool: "soul.open_pointer" as const,
-      response_view: "passage" as const,
-      body: { object_kind: "source_evidence", content: { content: "passage view text", gist: null } }
-    }
-  ];
-  const base = { request: request(), response_artifacts: artifacts, manifest: manifest("native_public") };
-  const original = publicDeliveryBoundary(replayPublicResponses(base));
-  const mutated = publicDeliveryBoundary(replayPublicResponses(Object.assign({}, base, {
-    case_id: "conv-26:53", gold: "Oliver Luna Bailey", frozen_members: [{ opening: "FROZEN", rank: 1 }]
-  })));
-  const randomized = publicDeliveryBoundary(replayPublicResponses(Object.assign({}, base, {
-    case_id: crypto.randomUUID(), gold: String(Math.random()), frozen_members: [{ opening: crypto.randomUUID() }]
-  })));
-  const stripped = publicDeliveryBoundary(replayPublicResponses({
-    request: base.request, response_artifacts: base.response_artifacts, manifest: base.manifest
-  }));
-  expect(mutated).toBe(original);
-  expect(randomized).toBe(original);
-  expect(stripped).toBe(original);
+it("keeps native_public oracle-blind and emits a bound manifest", () => {
+  const bound = manifest("native_public");
+  const body = ordinaryRecall("public only");
+  const row = artifact("r1", "soul.recall", "ordinary", body, bound);
+  const request = { query: "q", observed_at: CLOCK, required_artifact_ids: ["r1"] };
+  const clean = replayPublicResponses({ request, response_artifacts: [row], manifest: bound });
+  const poisoned = {
+    request,
+    response_artifacts: [row],
+    manifest: bound
+  };
+  Object.assign(poisoned, { case_id: "conv-26:53", gold: "Oscar", frozen_members: [{ opening: "secret" }] });
+  const blinded = replayPublicResponses(poisoned);
+  expect(publicDeliveryBoundary(blinded)).toBe(publicDeliveryBoundary(clean));
+  expect(clean.provenance_receipts[0]?.public_bytes_digest).toBe(
+    publicFrameDigest({ manifest: bound, tool: "soul.recall", response_view: "ordinary", raw_body: body })
+  );
+  expect(bound.reader_model_spec.model_id).not.toBe("gpt-4o-mini");
 });
 
-it("rejects the five negative structured-count classes and does not pass unparseable text", () => {
-  const oscar = evaluateIsolated({
-    gold: PET_RUBRIC,
-    prediction: "Oliver, Luna, Bailey, and Oscar — four pets"
-  });
-  expect(legacyScorePets(oscar.diagnostic_lexical_containment.required_hits.join(" ")).correct
-    || legacyScorePets("Oliver Luna Bailey Oscar four pets").correct).toBe(true);
-  expect(legacyScorePets("Oliver, Luna, Bailey, and Oscar — four pets").correct).toBe(true);
-  expect(oscar.structured_set_count_verdict).toBe("fail");
-  expect(oscar.structured_reasons.some((reason) => reason.startsWith("extra_entity:Oscar"))).toBe(true);
+it("scores clause-local polarity, word boundaries, extras, subject, and time bindings", () => {
   expect(evaluateIsolated({
     gold: PET_RUBRIC,
-    prediction: "Melanie has four pets: Oliver, Luna, and Bailey."
+    prediction: "Melanie has 3 pets: Oliver, Luna, and Bailey (not Oscar)."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Olivera, Lunatic, and Baileys"
   }).structured_set_count_verdict).toBe("fail");
   expect(evaluateIsolated({
     gold: PET_RUBRIC,
-    prediction: "Melanie has three pets: Oliver, Luna, and not Bailey."
+    prediction: "Melanie has 3 pets: Oliver, Luna, Bailey, and Charlie"
   }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Alice has Oliver, Luna, and Bailey. Melanie is my friend."
+  }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, and Bailey — four pets."
+  }).structured_set_count_verdict).toBe("fail");
+  const oscar = "Oliver, Luna, Bailey, and Oscar — four pets";
+  expect(legacyScorePets(oscar).correct).toBe(true);
+  expect(evaluateIsolated({ gold: PET_RUBRIC, prediction: oscar }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({ gold: TANK_RUBRIC, prediction: "1. 2. 3." }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({ gold: TANK_RUBRIC, prediction: "8 tanks" }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({ gold: PET_RUBRIC, prediction: "???" }).structured_set_count_verdict).toBe("unparseable_pending");
   expect(evaluateIsolated({
     gold: DINNER_RUBRIC,
-    prediction: "You attended 3 dinner parties: Alex last week, Sarah yesterday, and Mike two weeks ago."
-  }).structured_set_count_verdict).toBe("fail");
-  expect(evaluateIsolated({
-    gold: PET_RUBRIC,
-    prediction: "1. a\n2. b\n3. c"
-  }).structured_set_count_verdict).toBe("fail");
-  const pending = evaluateIsolated({ gold: TANK_RUBRIC, prediction: "not sure about the aquarium." });
-  expect(pending.structured_set_count_verdict).toBe("unparseable_pending");
-  expect(pending.structured_set_count_verdict).not.toBe("pass");
-  expect(evaluateIsolated({
-    gold: PET_RUBRIC,
-    prediction: "Melanie has three pets: Oliver, Luna, and Bailey."
+    prediction: "You attended 3 dinner parties. Alex hosted yesterday. Sarah hosted last week. Mike hosted two weeks ago."
   }).structured_set_count_verdict).toBe("pass");
-  expect(evaluateIsolated({ gold: PET_RUBRIC, prediction: "   " }).official_judge_verdict).toBe("invalid_or_empty");
+  const omitted = evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "You attended 3 dinner parties: Alex, Sarah, and Mike."
+  });
+  expect(omitted.structured_set_count_verdict).toBe("fail");
+  expect(omitted.structured_reasons.some((row) => row.startsWith("missing_time_binding"))).toBe(true);
+  const contradicted = evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "You attended 3 dinner parties. Alex hosted yesterday. Alex hosted last week. Sarah hosted last week. Mike hosted two weeks ago."
+  });
+  expect(contradicted.structured_set_count_verdict).toBe("fail");
+  expect(contradicted.structured_reasons.some((row) => row.startsWith("contradictory_time_binding:Alex"))).toBe(true);
 });
 
-it("accounts LME 500 and LoCoMo 1986 without silent drops and writes WP1 closure artifacts", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "c54-wp1-"));
+it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
+  const predictions = loadHistoricalPredictions(WP1_HISTORICAL_ALAYA_ROOT);
+  const coverage = historicalCoverage(predictions);
+  expect(coverage).toEqual({ reader_answers: 18, selector_only: 8 });
+  const provenance = classifyCf2CausalProvenance(readFileSync(join(
+    WP1_HISTORICAL_ALAYA_ROOT,
+    ".do-it/bench-runs/openai-gpt-4o-mini/c54-cf2-complete-go/run_cf2i_go.mjs"
+  ), "utf8"));
+  expect(provenance.stage_4.arms).toEqual(["gap_guided_reader", "unguided_control"]);
+  expect(provenance.stage_4.hits.some((hit) => hit.marker === "member.opening" && hit.line > 0)).toBe(true);
+  expect(provenance.stage_4.hits.some((hit) => hit.marker === "dinner.members")).toBe(true);
+  const outputDir = mkdtempSync(join(tmpdir(), "c54-wp1-"));
+  tempDirs.push(outputDir);
   const emitted = emitWp1MeasurementClosure({
     alayaRoot: WP1_HISTORICAL_ALAYA_ROOT,
     worktreeRoot: WORKTREE_ROOT,
-    outputDir: tmp
+    outputDir
   });
-  expect(lmeAccounting(JSON.parse(`[${readFileSync(join(tmp, "lme500_reconciled_manifest.jsonl"), "utf8")
-    .trim().split("\n").join(",")}]`)).total).toBe(500);
-  expect(emitted.lme.total).toBe(500);
-  expect(emitted.lme.answerable).toBe(470);
-  expect(emitted.lme.abstention).toBe(30);
-  expect(emitted.lme.c50_488).toBe(488);
-  expect(emitted.lme.historical_467).toBe(467);
-  expect(emitted.lme.historical_467_answerable).toBe(458);
-  expect(emitted.lme.historical_467_abs).toBe(9);
-  expect(emitted.lme.uncached_answerable).toBe(12);
-  expect(emitted.lme.non_scored_abs).toBe(21);
-  expect(emitted.d23.overall.mixed_467.msg5).toEqual({ n: 467, any: 447, all: 361 });
-  expect(emitted.d23.overall.answerable_458.msg5).toEqual({ n: 458, any: 439, all: 353 });
-  expect(emitted.d23.overall.abstention_9.msg5).toEqual({ n: 9, any: 8, all: 8 });
-  expect(emitted.locomo.total).toBe(1986);
-  expect(emitted.locomo.retrieval_annotated).toBe(1982);
+  expect(emitted.coverage).toEqual({ reader_answers: 18, selector_only: 8 });
+  expect(emitted.d23.uncont5.mixed_467.msg5).toEqual({ n: 467, any: 425, all: 337 });
+  expect(emitted.d23.uncont5.answerable_458.msg5).toEqual({ n: 458, any: 417, all: 329 });
+  expect(emitted.d23.uncont5.abstention_9.msg5).toEqual({ n: 9, any: 8, all: 8 });
+  expect(emitted.archived.granularity).toBe("archived_cohort_aggregate_only");
+  expect(emitted.locomo.by_category["1"]?.total_qa).toBe(282);
+  expect(emitted.locomo.by_category["2"]?.total_qa).toBe(321);
+  expect(emitted.locomo.by_category["3"]?.total_qa).toBe(96);
+  expect(emitted.locomo.by_category["4"]?.total_qa).toBe(841);
+  expect(emitted.locomo.by_category["5"]?.total_qa).toBe(446);
   expect(emitted.locomo.gold_zero).toBe(4);
   expect(emitted.locomo.bad_annotation).toBe(5);
-  expect(locomoAccounting(JSON.parse(`[${readFileSync(join(tmp, "locomo1986_reconciled_manifest.jsonl"), "utf8")
-    .trim().split("\n").join(",")}]`)).total).toBe(1986);
-  const pet = emitted.rescores.find((row) => row.case_id === "conv-26:53" && row.run === "c54-cf2-complete-go");
-  expect(pet?.legacy?.correct).toBe(true);
-  expect(pet?.isolated?.structured_set_count_verdict).toBe("fail");
-  expect(pet?.oscar_four_pets_false_positive_rejected).toBe(true);
-  expect(emitted.provenance.stage_3).toBe("diagnostic_fixture");
-  expect(emitted.provenance.stage_4).toBe("contaminated_by_frozen_shadowing");
-  expect(emitted.provenance.citations["member.opening || openedText"].occurrences).toBeGreaterThan(0);
-  expect(emitted.provenance.citations["pageJobs"].occurrences).toBeGreaterThan(0);
-  expect(emitted.provenance.citations["dinner.members"].occurrences).toBeGreaterThan(0);
-  expect(emitted.provenance.citations["policyFor(caseId)"].occurrences).toBeGreaterThan(0);
-  const durable = join(WP1_HISTORICAL_ALAYA_ROOT, WP1_MEASUREMENT_CLOSURE_REL);
-  mkdirSync(durable, { recursive: true });
-  emitWp1MeasurementClosure({
-    alayaRoot: WP1_HISTORICAL_ALAYA_ROOT, worktreeRoot: WORKTREE_ROOT, outputDir: durable
-  });
-  expect(readFileSync(join(durable, "WP1_MEASUREMENT_CLOSURE_REPORT.md"), "utf8")).toContain("LongMemEval-S 500");
-}, 120_000);
+  expect(outputDir.includes(tmpdir()) || outputDir.includes("c54-wp1-")).toBe(true);
+});

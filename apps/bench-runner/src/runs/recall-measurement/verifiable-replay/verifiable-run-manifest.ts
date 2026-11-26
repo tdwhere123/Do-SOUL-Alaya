@@ -58,3 +58,25 @@ export type ReaderModelSpec = z.infer<typeof ReaderModelSpecSchema>;
 export type JudgeSpec = z.infer<typeof JudgeSpecSchema>;
 export type ResourceBudget = z.infer<typeof ResourceBudgetSchema>;
 export type VerifiableRunManifest = z.infer<typeof VerifiableRunManifestSchema>;
+
+export type ManifestIdentity = {
+  readonly producer_digest: VerifiableRunManifest["producer_digest"];
+  readonly consumer_digest: VerifiableRunManifest["consumer_digest"];
+  readonly dirty_patch_digest: VerifiableRunManifest["dirty_patch_digest"];
+  readonly dataset_id: string;
+  readonly cohort_manifest_digest: VerifiableRunManifest["cohort_manifest_digest"];
+  readonly task_contract_version: string;
+  readonly index_generation: string;
+};
+
+export function manifestIdentity(manifest: VerifiableRunManifest): ManifestIdentity {
+  return {
+    producer_digest: manifest.producer_digest,
+    consumer_digest: manifest.consumer_digest,
+    dirty_patch_digest: manifest.dirty_patch_digest,
+    dataset_id: manifest.dataset_id,
+    cohort_manifest_digest: manifest.cohort_manifest_digest,
+    task_contract_version: manifest.task_contract_version,
+    index_generation: manifest.index_generation
+  };
+}

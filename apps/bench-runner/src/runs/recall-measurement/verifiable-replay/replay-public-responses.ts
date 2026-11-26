@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { AlayaError, canonicalJson } from "@do-soul/alaya-protocol";
+import { extractPublicFrameSpans } from "./public-response-frames.js";
 import {
+  manifestIdentity,
   sha256Utf8,
   VerifiableRunManifestSchema,
   type ExecutionMode,
@@ -25,7 +27,8 @@ export const PublicResponseArtifactSchema = z.object({
 
 export const PublicReplayRequestSchema = z.object({
   query: z.string().min(1),
-  observed_at: z.string().min(1)
+  observed_at: z.string().min(1),
+  required_artifact_ids: z.array(z.string().min(1)).readonly().optional()
 }).strict();
 
 export type PublicResponseArtifact = z.infer<typeof PublicResponseArtifactSchema>;
@@ -43,6 +46,13 @@ export type PublicExposure = {
   readonly text: string;
   readonly digest: `sha256:${string}`;
   readonly origin: "public_response" | "diagnostic_fixture";
+  readonly start_byte: number;
+  readonly end_byte: number;
+  readonly source_disclosure?: unknown;
+  readonly source_time?: unknown;
+  readonly source_target?: unknown;
+  readonly delivery_id?: string;
+  readonly label?: string;
 };
 
 export type ProvenanceReceipt = {
@@ -67,91 +77,71 @@ export type VerifiableReplayResult = {
   };
 };
 
-type SpanDraft = { readonly path: string; readonly text: string };
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function pushText(spans: SpanDraft[], path: string, value: unknown): void {
-  if (typeof value === "string" && value.length > 0) spans.push({ path, text: value });
-}
-
-function extractRecallSpans(body: unknown): SpanDraft[] {
-  if (!isPlainObject(body)) return [];
-  const spans: SpanDraft[] = [];
-  if (Array.isArray(body.results)) {
-    body.results.forEach((row, index) => {
-      if (!isPlainObject(row)) return;
-      pushText(spans, `results[${index}].content_preview`, row.content_preview);
-      if (typeof row.passage === "string") pushText(spans, `results[${index}].passage`, row.passage);
-      else if (isPlainObject(row.passage)) {
-        pushText(spans, `results[${index}].passage.text`, row.passage.text ?? row.passage.content);
-      }
-    });
-  }
-  if (Array.isArray(body.member_index)) {
-    body.member_index.forEach((row, index) => {
-      if (isPlainObject(row)) pushText(spans, `member_index[${index}].line`, row.line);
-    });
-  }
-  return spans;
-}
-
-function extractOpenPointerSpans(body: unknown): SpanDraft[] {
-  if (!isPlainObject(body)) return [];
-  const spans: SpanDraft[] = [];
-  if (isPlainObject(body.content)) {
-    pushText(spans, "content.content", body.content.content);
-    pushText(spans, "content.excerpt", body.content.excerpt);
-    pushText(spans, "content.gist", body.content.gist);
-  } else pushText(spans, "content", body.content);
-  if (Array.isArray(body.adjacent_context)) {
-    body.adjacent_context.forEach((row, index) => {
-      if (isPlainObject(row)) pushText(spans, `adjacent_context[${index}].content`, row.content);
-    });
-  }
-  return spans;
-}
-
-function toExposures(
-  artifactId: string,
-  drafts: readonly SpanDraft[],
-  origin: PublicExposure["origin"]
-): PublicExposure[] {
-  return drafts.map((span) => ({
-    artifact_id: artifactId,
-    path: span.path,
-    text: span.text,
-    digest: sha256Utf8(span.text),
-    origin
-  }));
-}
-
 function failNotReplayable(message: string): never {
   throw new AlayaError(NOT_REPLAYABLE, message);
 }
 
+export function publicFrameDigest(input: {
+  readonly manifest: VerifiableRunManifest;
+  readonly tool: PublicResponseArtifact["tool"];
+  readonly response_view: PublicResponseArtifact["response_view"];
+  readonly raw_body: unknown;
+}): `sha256:${string}` {
+  return sha256Utf8(canonicalJson({
+    manifest_identity: manifestIdentity(input.manifest),
+    tool: input.tool,
+    response_view: input.response_view,
+    raw_body: input.raw_body
+  }));
+}
+
+function toExposures(
+  artifactId: string,
+  spans: readonly { path: string; text: string; start_byte?: number; end_byte?: number; source_disclosure?: unknown; source_time?: unknown; source_target?: unknown; delivery_id?: string; label?: string }[],
+  origin: PublicExposure["origin"]
+): PublicExposure[] {
+  return spans.map((span) => ({
+    artifact_id: artifactId,
+    path: span.path,
+    text: span.text,
+    digest: sha256Utf8(span.text),
+    origin,
+    start_byte: span.start_byte ?? 0,
+    end_byte: span.end_byte ?? Buffer.byteLength(span.text, "utf8"),
+    ...(span.source_disclosure !== undefined ? { source_disclosure: span.source_disclosure } : {}),
+    ...(span.source_time !== undefined ? { source_time: span.source_time } : {}),
+    ...(span.source_target !== undefined ? { source_target: span.source_target } : {}),
+    ...(span.delivery_id !== undefined ? { delivery_id: span.delivery_id } : {}),
+    ...(span.label !== undefined ? { label: span.label } : {})
+  }));
+}
+
 function replayOneArtifact(
   artifact: PublicResponseArtifact,
-  mode: ExecutionMode
+  manifest: VerifiableRunManifest
 ): { readonly exposures: PublicExposure[]; readonly receipt: ProvenanceReceipt } {
-  const nativeDrafts = artifact.tool === "soul.recall"
-    ? extractRecallSpans(artifact.body)
-    : extractOpenPointerSpans(artifact.body);
-  const publicBytesDigest = sha256Utf8(canonicalJson(nativeDrafts.map((span) => span.text)));
+  const rawBody = structuredClone(artifact.body);
+  const publicBytesDigest = publicFrameDigest({
+    manifest,
+    tool: artifact.tool,
+    response_view: artifact.response_view,
+    raw_body: rawBody
+  });
   if (artifact.declared_public_digest !== undefined && artifact.declared_public_digest !== publicBytesDigest) {
     failNotReplayable(`tampered public bytes for ${artifact.artifact_id}`);
   }
+  const nativeDrafts = extractPublicFrameSpans({
+    tool: artifact.tool,
+    response_view: artifact.response_view,
+    body: rawBody
+  });
   const extras = artifact.extra_spans ?? [];
-  if (mode === "native_public" && extras.length > 0) {
+  if (manifest.execution_mode === "native_public" && extras.length > 0) {
     failNotReplayable(`unmapped text is not public-response-replayable (${artifact.artifact_id})`);
   }
   const exposures = [
     ...toExposures(artifact.artifact_id, nativeDrafts, "public_response"),
-    ...(mode === "diagnostic_fixture"
+    ...(manifest.execution_mode === "diagnostic_fixture"
       ? toExposures(artifact.artifact_id, extras, "diagnostic_fixture")
       : [])
   ];
@@ -167,6 +157,17 @@ function replayOneArtifact(
   };
 }
 
+function assertRequiredArtifacts(
+  required: readonly string[] | undefined,
+  artifacts: readonly PublicResponseArtifact[]
+): void {
+  if (required === undefined) return;
+  const present = new Set(artifacts.map((row) => row.artifact_id));
+  for (const id of required) {
+    if (!present.has(id)) failNotReplayable(`missing required response ${id}`);
+  }
+}
+
 export function publicDeliveryBoundary(result: VerifiableReplayResult): string {
   return canonicalJson({
     exposures: result.exposures,
@@ -176,13 +177,14 @@ export function publicDeliveryBoundary(result: VerifiableReplayResult): string {
 }
 
 export function replayPublicResponses(raw: ReplayPublicResponsesInput): VerifiableReplayResult {
-  const request = PublicReplayRequestSchema.parse(raw.request);
-  const artifacts = z.array(PublicResponseArtifactSchema).parse(raw.response_artifacts);
-  const manifest = VerifiableRunManifestSchema.parse(raw.manifest);
+  const request = PublicReplayRequestSchema.parse(structuredClone(raw.request));
+  const artifacts = z.array(PublicResponseArtifactSchema).parse(structuredClone(raw.response_artifacts));
+  const manifest = VerifiableRunManifestSchema.parse(structuredClone(raw.manifest));
+  assertRequiredArtifacts(request.required_artifact_ids, artifacts);
   const exposures: PublicExposure[] = [];
   const receipts: ProvenanceReceipt[] = [];
   for (const artifact of artifacts) {
-    const replayed = replayOneArtifact(artifact, manifest.execution_mode);
+    const replayed = replayOneArtifact(artifact, manifest);
     exposures.push(...replayed.exposures);
     receipts.push(replayed.receipt);
   }
