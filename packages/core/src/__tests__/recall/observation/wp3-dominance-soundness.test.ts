@@ -228,7 +228,7 @@ describe("WP3 Dominance Signature & Subtree Cost Bound Soundness", () => {
     expect(res.certified_min_distinct).toBe(1);
   });
 
-  it("uses merged union bytes instead of overlapping interval sum in evaluateSubtreeBound minExtBytes tie-breaks", () => {
+  it("prefers earlier access before comparing merged interval bytes", () => {
     const expAlt = makeExp("r-alt", "dog Altdog 000001"); // 17B
     const expOv = makeExp("r-ov", "dog Ovdog 00001"); // 15B
     const oAlt = admitObs(catWith(expAlt, ["dog Altdog"]), "o-alt", "dog Altdog");
@@ -249,13 +249,19 @@ describe("WP3 Dominance Signature & Subtree Cost Bound Soundness", () => {
         unlocked_component_ids: ["u-2"], obligation_ids: [], access_position: 1
       }
     ];
-    const res = selectJointIntervalUnionPack({
-      candidates, max_slots: 1, max_source_bytes: 50,
-      task_context: { contract: contractFor({ kind: "at_least_k", threshold_k: 1 }), observations: [oAlt, oOv] },
-      meter: meter()
-    });
-    expect(res.selected_candidate_ids).toEqual(["C-ov"]);
-    expect(res.total_interval_union_bytes).toBe(15);
+    for (const objective of [{ kind: "at_least_k", threshold_k: 1 }, { kind: "enumerate" }, { kind: "latest" }, { kind: "open_qa" }] as const) {
+      const task_context = { contract: contractFor(objective), observations: [oAlt, oOv] };
+      const earlier = selectJointIntervalUnionPack({
+        candidates, max_slots: 1, max_source_bytes: 50, task_context, incumbent_candidate_ids: ["C-ov"], meter: meter()
+      });
+      expect(earlier.selected_candidate_ids).toEqual(["D-alt"]);
+      const smaller = selectJointIntervalUnionPack({
+        candidates: candidates.map((c) => ({ ...c, access_position: 0 })),
+        max_slots: 1, max_source_bytes: 50, task_context, incumbent_candidate_ids: ["D-alt"], meter: meter()
+      });
+      expect(smaller.selected_candidate_ids).toEqual(["C-ov"]);
+      expect(smaller.total_interval_union_bytes).toBe(15);
+    }
   });
 
   it("disables shared-source dominance pruning under custom fit_pack so B+C is not pruned when A+C is rejected", () => {

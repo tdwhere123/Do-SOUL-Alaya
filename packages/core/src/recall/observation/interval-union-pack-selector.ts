@@ -423,8 +423,8 @@ function compareUntypedNavigation(candidate: PackScore, incumbent: PackScore): b
 }
 
 function compareExactCount(candidate: PackScore, incumbent: PackScore): boolean {
-  if (candidate.certified_complete !== incumbent.certified_complete) return candidate.certified_complete;
   if (candidate.min_distinct !== incumbent.min_distinct) return candidate.min_distinct > incumbent.min_distinct;
+  if (candidate.certified_complete !== incumbent.certified_complete) return candidate.certified_complete;
   if (candidate.scope_closed !== incumbent.scope_closed) return candidate.scope_closed;
   const candEnvelope = candidate.scope_closed ? -candidate.ambiguity_width : candidate.max_distinct;
   const incEnvelope = incumbent.scope_closed ? -incumbent.ambiguity_width : incumbent.max_distinct;
@@ -440,10 +440,10 @@ function compareExactCount(candidate: PackScore, incumbent: PackScore): boolean 
 }
 
 function compareAtLeastK(candidate: PackScore, incumbent: PackScore, thresholdK: number): boolean {
-  if (candidate.certified_complete !== incumbent.certified_complete) return candidate.certified_complete;
   const candCapped = Math.min(candidate.min_distinct, thresholdK);
   const incCapped = Math.min(incumbent.min_distinct, thresholdK);
   if (candCapped !== incCapped) return candCapped > incCapped;
+  if (candidate.certified_complete !== incumbent.certified_complete) return candidate.certified_complete;
   if (candCapped < thresholdK) {
     if (candidate.scope_closed !== incumbent.scope_closed) return candidate.scope_closed;
     if (!candidate.scope_closed) {
@@ -456,14 +456,14 @@ function compareAtLeastK(candidate: PackScore, incumbent: PackScore, thresholdK:
   if (candCapped === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
     return candidate.slot_count > incumbent.slot_count;
   }
-  if (candidate.interval_union_bytes !== incumbent.interval_union_bytes) return candidate.interval_union_bytes < incumbent.interval_union_bytes;
-  return candidate.access_position_sum < incumbent.access_position_sum;
+  if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
+  return candidate.interval_union_bytes < incumbent.interval_union_bytes;
 }
 
 function compareGeneralObjective(candidate: PackScore, incumbent: PackScore, isLatest: boolean): boolean {
+  if (candidate.min_distinct !== incumbent.min_distinct) return candidate.min_distinct > incumbent.min_distinct;
   if (candidate.certified_complete !== incumbent.certified_complete) return candidate.certified_complete;
   if (isLatest && candidate.latest_support !== incumbent.latest_support) return candidate.latest_support > incumbent.latest_support;
-  if (candidate.min_distinct !== incumbent.min_distinct) return candidate.min_distinct > incumbent.min_distinct;
   if (candidate.scope_closed !== incumbent.scope_closed) return candidate.scope_closed;
   if (candidate.scope_closed) {
     const candUncertainty = candidate.ambiguity_width + candidate.residual_count;
@@ -478,6 +478,6 @@ function compareGeneralObjective(candidate: PackScore, incumbent: PackScore, isL
   if (candidate.min_distinct === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
     return candidate.slot_count > incumbent.slot_count;
   }
-  if (candidate.interval_union_bytes !== incumbent.interval_union_bytes) return candidate.interval_union_bytes < incumbent.interval_union_bytes;
-  return candidate.access_position_sum < incumbent.access_position_sum;
+  if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
+  return candidate.interval_union_bytes < incumbent.interval_union_bytes;
 }

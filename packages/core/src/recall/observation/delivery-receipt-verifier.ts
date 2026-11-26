@@ -476,7 +476,7 @@ function applyPostDecodeRevocation(
     semantic_status: "partial_with_bounds",
     scope_status: "open",
     task_answer_bounds: bounds,
-    has_informative_bound: hasInformativeTaskAnswerBound("partial_with_bounds", bounds),
+    has_informative_bound: hasInformativeTaskAnswerBound(taskEvidence.contract.objective, "partial_with_bounds", bounds),
     certificate_assumptions: assumptions
   };
 }

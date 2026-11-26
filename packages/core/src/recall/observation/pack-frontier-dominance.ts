@@ -303,6 +303,7 @@ export function isDominatedByBucket(
   for (const prev of bucket) {
     const a1 = prev.score;
     const a2 = candScore;
+    if (scalarUtility(a1, taskContext) < scalarUtility(a2, taskContext)) continue;
     if (prev.privCost > candPrivCost || a1.slot_count > a2.slot_count) continue;
     if (a1.access_position_sum > a2.access_position_sum) continue;
     if (a1.covered_obligations.length < a2.covered_obligations.length) continue;
@@ -310,13 +311,11 @@ export function isDominatedByBucket(
     if (!a2.covered_obligations.every((ob) => obSet.has(ob))) continue;
 
     if (taskContext === undefined) {
-      if (a1.unlocked_component_count < a2.unlocked_component_count) continue;
       if (a1.unlocked_component_count === 0 && a1.obligation_count === 0 && a1.slot_count !== a2.slot_count) continue;
       return true;
     }
     if (a1.scope_closed !== a2.scope_closed || (a2.certified_complete && !a1.certified_complete) || a1.latest_support < a2.latest_support) continue;
-    if (a1.min_distinct < a2.min_distinct || a1.residual_count > a2.residual_count ||
-      a1.temporal_grounded_count < a2.temporal_grounded_count) continue;
+    if (a1.residual_count > a2.residual_count || a1.temporal_grounded_count < a2.temporal_grounded_count) continue;
     if (a1.scope_closed ? a1.ambiguity_width > a2.ambiguity_width : a1.max_distinct < a2.max_distinct) continue;
     if (a1.has_tentative_conflict && !a2.has_tentative_conflict) continue;
     if (a1.min_distinct === 0 && a1.obligation_count === 0 && a1.slot_count !== a2.slot_count) continue;
@@ -378,7 +377,7 @@ export function evaluateSubtreeBound(params: Readonly<{
   const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
   return {
     scalarUb,
-    canBeat: canReachBetterScore(taskContext, best, maxPossibleMin, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess)
+    canBeat: canReachBetterScore(taskContext, best, scalarUb, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess)
   };
 }
 
@@ -417,40 +416,33 @@ function countCoverableMentionComponents(
 }
 
 function canReachBetterScore(
-  taskContext: PackTaskContext, best: PackScore, maxPossibleMin: number, maxPossibleMax: number,
+  taskContext: PackTaskContext, best: PackScore, scalarUb: number, maxPossibleMax: number,
   maxObligations: number, minExtBytes: number, minExtAccess: number
 ): boolean {
+  const bestUtility = scalarUtility(best, taskContext);
+  if (scalarUb !== bestUtility) return scalarUb > bestUtility;
   const objective = taskContext.contract.objective;
   const closurePossible = taskContext.scope_certificate?.status === "exhausted_under_contract";
   if (!best.certified_complete && (closurePossible ||
-    (objective.kind === "at_least_k" && maxPossibleMin >= objective.threshold_k))) return true;
+    (objective.kind === "at_least_k" && scalarUb === objective.threshold_k))) return true;
   if (objective.kind === "at_least_k") {
-    const bestCap = Math.min(best.min_distinct, objective.threshold_k);
-    const maxCap = Math.min(maxPossibleMin, objective.threshold_k);
-    if (maxCap !== bestCap) return maxCap > bestCap;
-    if (bestCap < objective.threshold_k && !best.scope_closed) {
+    if (bestUtility < objective.threshold_k && !best.scope_closed) {
       if (closurePossible) return true;
       const maxUpper = Math.min(maxPossibleMax, objective.threshold_k);
       const bestUpper = Math.min(best.max_distinct, objective.threshold_k);
       if (maxUpper !== bestUpper) return maxUpper > bestUpper;
     }
-    if (maxObligations !== best.obligation_count) return maxObligations > best.obligation_count;
-    if (bestCap === 0) return true;
-    return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
-  }
-  if (objective.kind === "latest" && best.latest_support === 0 && maxPossibleMin > 0) return true;
-  if (maxPossibleMin !== best.min_distinct) return maxPossibleMin > best.min_distinct;
-  if (!best.scope_closed) {
-    if (closurePossible) return true;
-    if (maxPossibleMax !== best.max_distinct) return maxPossibleMax > best.max_distinct;
-    if (maxPossibleMax > 0 || best.residual_count > 1) return true;
-  } else if (best.ambiguity_width > 0 || best.residual_count > 0 || maxPossibleMax > best.temporal_grounded_count) {
-    return true;
+  } else {
+    if (objective.kind === "latest" && best.latest_support === 0 && bestUtility > 0) return true;
+    if (!best.scope_closed) {
+      if (closurePossible) return true;
+      if (maxPossibleMax !== best.max_distinct) return maxPossibleMax > best.max_distinct;
+      if (maxPossibleMax > 0 || best.residual_count > 1) return true;
+    } else if (best.ambiguity_width > 0 || best.residual_count > 0 || maxPossibleMax > best.temporal_grounded_count) {
+      return true;
+    }
   }
   if (maxObligations !== best.obligation_count) return maxObligations > best.obligation_count;
-  if (best.min_distinct === 0 && best.obligation_count === 0) return true;
-  if (objective.kind === "exact_count") {
-    return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);
-  }
-  return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
+  if (bestUtility === 0 && best.obligation_count === 0) return true;
+  return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);
 }
