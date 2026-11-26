@@ -95,7 +95,8 @@ export const PackSelectionResultSchema = z
     certified_max_distinct: NonNegativeIntSchema,
     search_nodes_visited: NonNegativeIntSchema,
     used_incumbent_fallback: z.boolean(),
-    anytime_bounds: PackAnytimeBoundsSchema.optional()
+    anytime_bounds: PackAnytimeBoundsSchema.optional(),
+    projected_windows: z.record(BoundedIdSchema, z.object({ text: z.string(), fragments: z.array(z.object({ start_byte: NonNegativeIntSchema, end_byte: NonNegativeIntSchema, text: z.string() }).strict()).readonly() }).strict()).optional()
   })
   .strict()
   .readonly();

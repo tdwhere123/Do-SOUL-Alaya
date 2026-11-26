@@ -443,6 +443,7 @@ export type PackSelectionResult = Readonly<{
   unlocked_component_count: number; certified_min_distinct: number; certified_max_distinct: number;
   search_nodes_visited: number; used_incumbent_fallback: boolean;
   anytime_bounds?: PackAnytimeBounds;
+  projected_windows?: Readonly<Record<string, Readonly<{ text: string; fragments: readonly Readonly<{ start_byte: number; end_byte: number; text: string }>[] }>>>;
 }>;
 
 export const MissingDistinctionSchema = z.enum([

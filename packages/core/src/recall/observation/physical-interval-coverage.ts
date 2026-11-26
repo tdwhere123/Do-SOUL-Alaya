@@ -127,7 +127,7 @@ export function isEdgePhysicallyCovered(
   return edge.supporting_spans.every((span) => isSpanPhysicallyCovered(span, mergedIntervals, defaultWorkspaceId));
 }
 
-export type ExposureWindowProjectionOptions = Readonly<{
+type ExposureWindowProjectionOptions = Readonly<{
   candidate_id?: string;
   access_position: number;
   max_windows?: number;
@@ -137,21 +137,97 @@ export type ExposureWindowProjectionOptions = Readonly<{
   framing_bytes?: number;
 }>;
 
-export type ProjectedExposureWindowFragment = Readonly<{
+type ProjectedExposureWindowFragment = Readonly<{
   start_byte: number;
   end_byte: number;
   text: string;
 }>;
 
-export type ProjectedExposureWindowCandidate = Readonly<{
+type ProjectedExposureWindowCandidate = Readonly<{
   candidate: PackCandidatePassage;
   projected_fragments: readonly ProjectedExposureWindowFragment[];
   projected_text: string;
   windowed: boolean;
 }>;
 
+type PackExposureWindowContext = Readonly<{
+  observations: readonly GroundedObservation[];
+  exposures?: readonly SourceExposureDescriptor[];
+  catalogs?: readonly HostSpanCatalog[];
+  max_window_bytes?: number;
+  max_windows_per_exposure?: number;
+  window_header_cost?: number;
+}>;
+
+type ProjectedPackWindow = Readonly<{
+  text: string;
+  fragments: readonly ProjectedExposureWindowFragment[];
+}>;
+
+/** Theorem 6(1): maps pack candidates through exposure-window projection when task_context carries exposures. */
+export function projectPackCandidatesWithExposures(
+  candidates: readonly PackCandidatePassage[],
+  taskContext: PackExposureWindowContext,
+  maxSourceBytes: number
+): Readonly<{ candidates: readonly PackCandidatePassage[]; windows: Readonly<Record<string, ProjectedPackWindow>> }> {
+  const exposures = taskContext.exposures;
+  if (exposures === undefined || exposures.length === 0) return { candidates, windows: {} };
+  const windows: Record<string, ProjectedPackWindow> = {};
+  const mapped = candidates.map((c) => {
+    const exp = matchPackExposure(c, exposures);
+    if (exp === undefined) return c;
+    const projected = projectExposureWindowCandidate(exp, taskContext.observations, {
+      candidate_id: c.candidate_id,
+      access_position: c.access_position,
+      max_windows: taskContext.max_windows_per_exposure ?? 2,
+      max_window_bytes: taskContext.max_window_bytes ?? maxSourceBytes,
+      window_header_cost: taskContext.window_header_cost ?? 8,
+      catalog: matchPackCatalog(taskContext.catalogs, exp),
+      framing_bytes: c.framing_bytes
+    });
+    windows[c.candidate_id] = { text: projected.projected_text, fragments: projected.projected_fragments };
+    return {
+      ...projected.candidate,
+      unlocked_component_ids: c.unlocked_component_ids,
+      obligation_ids: c.obligation_ids
+    };
+  });
+  return { candidates: mapped, windows };
+}
+
+function matchPackExposure(
+  candidate: PackCandidatePassage, exposures: readonly SourceExposureDescriptor[]
+): SourceExposureDescriptor | undefined {
+  const labeled: SourceExposureDescriptor[] = [];
+  const pinned: SourceExposureDescriptor[] = [];
+  const interval = candidate.intervals.length === 1 ? candidate.intervals[0] : undefined;
+  for (const exp of exposures) {
+    if (candidate.candidate_id === exp.delivery_slot?.label) labeled.push(exp);
+    if (
+      interval !== undefined && candidate.root_id === exp.root_id &&
+      candidate.source_version === exp.source_version && candidate.content_digest === exp.content_digest &&
+      interval.start_byte === exp.start_byte && interval.end_byte === exp.end_byte
+    ) pinned.push(exp);
+  }
+  return labeled.length === 1 ? labeled[0] : pinned.length === 1 ? pinned[0] : undefined;
+}
+
+function matchPackCatalog(
+  catalogs: readonly HostSpanCatalog[] | undefined, exp: SourceExposureDescriptor
+): HostSpanCatalog | undefined {
+  if (catalogs === undefined) return undefined;
+  for (const catalog of catalogs) {
+    const e = catalog.exposure;
+    if (
+      e.workspace_id === exp.workspace_id && e.root_id === exp.root_id &&
+      e.source_version === exp.source_version && e.content_digest === exp.content_digest
+    ) return catalog;
+  }
+  return undefined;
+}
+
 /** Theorem 6(1): projects a multi-kilobyte exposure onto a proper-interval cover of admitted observation spans. */
-export function projectExposureWindowCandidate(
+function projectExposureWindowCandidate(
   exposure: SourceExposureDescriptor,
   observations: readonly GroundedObservation[],
   options: ExposureWindowProjectionOptions

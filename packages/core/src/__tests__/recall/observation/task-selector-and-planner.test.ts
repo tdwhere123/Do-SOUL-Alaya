@@ -5,9 +5,8 @@ import { describe, expect, it } from "vitest";
 import {
   admitGroundedDifferenceEdge, admitGroundedEqualityEdge, admitGroundedObservation, admitGroundedObservations,
   advanceTaskObservationSession, checkObservationReservation, computeActionKey, createTaskObservationSession,
-  planTaskObservations, projectExposureWindowCandidate, reduceTaskEvidence, requireHostSpan,
-  selectJointIntervalUnionPack, thresholdCountingStateCount, verifyDecodedDeliveryEvidence,
-  type ExposureWindowProjectionOptions, type ProjectedExposureWindowCandidate, type ProjectedExposureWindowFragment
+  planTaskObservations, reduceTaskEvidence, requireHostSpan,
+  selectJointIntervalUnionPack, thresholdCountingStateCount, verifyDecodedDeliveryEvidence
 } from "../../../index.js";
 import { admitObs, catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
 
@@ -324,7 +323,7 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
   it("60159905: grounds disjoint temporal spans, ranks R23 then R18, and windows multi-KB opens into the 1093 B pack", () => {
     const padTo = (prefix: string, total: number): string => prefix + "x".repeat(Math.max(0, total - Buffer.byteLength(prefix, "utf8")));
     const r02Text = "At Alex's place yesterday we had a potluck, and also at Mike's place I want to go to a BBQ and football. I've also had a great experience with BBQ.";
-    const r02 = makeExp("p1-r02", r02Text, "del-r02", "R02");
+    const r02 = makeExp("p1-r02", padTo(r02Text, 485), "del-r02", "R02");
     const page1 = [
       makeExp("p1-r01", "User: We planned a costume party with neighbors.", "del-r01", "R01"),
       r02,
@@ -446,28 +445,30 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       }
     });
     if (sarahRes.status !== "admitted") throw new Error(sarahRes.reason);
-    expect(Buffer.byteLength(r18Open.text, "utf8")).toBeGreaterThan(2400);
-    expect(Buffer.byteLength(r23Open.text, "utf8")).toBeGreaterThan(2400);
-    const winOpts: ExposureWindowProjectionOptions = { access_position: 1, max_windows: 2, max_window_bytes: 400, window_header_cost: 8 };
-    const projR02: ProjectedExposureWindowCandidate = projectExposureWindowCandidate(r02, [alexObs, mikeObs], { ...winOpts, candidate_id: "R02", access_position: 0, catalog: cat });
-    const projR18: ProjectedExposureWindowCandidate = projectExposureWindowCandidate(r18Open, [sarahRes.observation], { ...winOpts, candidate_id: "R18", catalog: r18Cat });
-    const projR23: ProjectedExposureWindowCandidate = projectExposureWindowCandidate(r23Open, [mikeDatedRes.observation], { ...winOpts, candidate_id: "R23", catalog: r23Cat });
-    expect(projR18.windowed).toBe(true);
-    expect(projR23.windowed).toBe(true);
-    const r18Frags: readonly ProjectedExposureWindowFragment[] = projR18.projected_fragments;
-    const r23Frags: readonly ProjectedExposureWindowFragment[] = projR23.projected_fragments;
-    expect(r18Frags.every((f) => Buffer.byteLength(f.text, "utf8") < 400)).toBe(true);
-    expect(r23Frags.every((f) => Buffer.byteLength(f.text, "utf8") < 400)).toBe(true);
-    expect(Buffer.byteLength(projR18.projected_text, "utf8")).toBeLessThan(400);
-    expect(Buffer.byteLength(projR23.projected_text, "utf8")).toBeLessThan(400);
+    expect(Buffer.byteLength(r02.text, "utf8")).toBe(485);
+    expect(Buffer.byteLength(r18Open.text, "utf8")).toBe(2449);
+    expect(Buffer.byteLength(r23Open.text, "utf8")).toBe(2687);
+    const toCand = (exp: SourceExposureDescriptor, pos: number, cid: string): PackCandidatePassage => ({
+      candidate_id: cid, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+      label: exp.delivery_slot?.label,
+      intervals: [{ root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest, start_byte: exp.start_byte, end_byte: exp.end_byte }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: pos
+    });
     const packed = selectJointIntervalUnionPack({
-      candidates: [projR02.candidate, projR18.candidate, projR23.candidate],
+      candidates: [toCand(r02, 0, "R02"), toCand(r18Open, 1, "R18"), toCand(r23Open, 2, "R23")],
       max_slots: 3, max_source_bytes: 1093,
-      task_context: { contract, observations: [alexObs, mikeObs, mikeDatedRes.observation, sarahRes.observation] },
+      task_context: {
+        contract, observations: [alexObs, mikeObs, mikeDatedRes.observation, sarahRes.observation],
+        exposures: [r02, r18Open, r23Open], catalogs: [cat, r18Cat, r23Cat], max_window_bytes: 400
+      },
       meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
     });
-    expect([...packed.selected_candidate_ids].sort()).toEqual(["R02", "R18", "R23"]);
+    expect(packed.selected_candidate_ids).toEqual(["R02", "R18", "R23"]);
     expect(packed.total_interval_union_bytes).toBeLessThanOrEqual(1093);
+    expect(packed.projected_windows?.R18?.text).toEqual(expect.any(String));
+    expect(packed.projected_windows?.R23?.text).toEqual(expect.any(String));
+    expect(Buffer.byteLength(packed.projected_windows?.R18?.text ?? "", "utf8")).toBeLessThan(400);
+    expect(Buffer.byteLength(packed.projected_windows?.R23?.text ?? "", "utf8")).toBeLessThan(400);
   });
 
   it("recovers public compact_v2 passage observations when source_target is omitted", () => {

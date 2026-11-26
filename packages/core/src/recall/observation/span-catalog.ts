@@ -382,8 +382,9 @@ function applyDisjointSiblingTemporalLocality(
   const exposureBytes = Buffer.from(catalog.exposure.text, "utf8");
   for (const idx of admittedIdx) {
     const result = results[idx]!;
-    if (result.status !== "admitted" || result.observation.temporal_reading.kind !== "interval") continue;
+    if (result.status !== "admitted") continue;
     const obs = result.observation;
+    if (obs.temporal_reading.kind !== "interval") continue;
     const timeSpan = obs.temporal_reading.time_span;
     const mention = obs.mention_span;
     const siblings: GroundedObservation[] = [];

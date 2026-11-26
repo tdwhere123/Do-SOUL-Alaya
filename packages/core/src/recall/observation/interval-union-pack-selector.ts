@@ -5,10 +5,12 @@ import {
   type GroundedEqualityEdge,
   type GroundedObservation,
   type GuardConstraint,
+  type HostSpanCatalog,
   type PackAnytimeBounds,
   type PackCandidatePassage,
   type PackSelectionResult,
   type ScopeCertificate,
+  type SourceExposureDescriptor,
   type SourceSemanticResourceLedger,
   type TaskContract,
   type TaskObjective
@@ -28,8 +30,7 @@ import {
   type PackScore
 } from "./pack-frontier-dominance.js";
 import {
-  mergeVersionedPhysicalIntervals,
-  spanOverlapsMergedIntervals
+  mergeVersionedPhysicalIntervals, projectPackCandidatesWithExposures, spanOverlapsMergedIntervals
 } from "./physical-interval-coverage.js";
 import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
 
@@ -41,6 +42,8 @@ export type PackTaskContext = Readonly<{
   guard_constraints?: readonly GuardConstraint[];
   scope_certificate?: ScopeCertificate;
   candidate_observation_ids?: ReadonlyMap<string, readonly string[]>;
+  exposures?: readonly SourceExposureDescriptor[]; catalogs?: readonly HostSpanCatalog[];
+  max_window_bytes?: number; max_windows_per_exposure?: number; window_header_cost?: number;
 }>;
 
 export type SelectIntervalUnionPackInput = Readonly<{
@@ -79,7 +82,13 @@ export function computeVersionedIntervalUnionBytes(selected: readonly PackCandid
 
 /** Bounded Algorithm D branch-and-bound joint selector with shared-source dominance & anytime L <= OPT <= U bounds. */
 export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
-  const candidates = input.candidates.map((c) => PackCandidatePassageSchema.parse(c));
+  const parsed = input.candidates.map((c) => PackCandidatePassageSchema.parse(c));
+  const ctx = input.task_context;
+  // Theorem 6(1): project exposure windows before joint interval-union search.
+  const projected = ctx?.exposures !== undefined && ctx.exposures.length > 0
+    ? projectPackCandidatesWithExposures(parsed, ctx, input.max_source_bytes)
+    : undefined;
+  const candidates = projected?.candidates ?? parsed;
   const byId = indexCandidates(candidates);
   const incumbent = resolveIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes);
   let bestSelected: PackCandidatePassage[] = [];
@@ -239,7 +248,9 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     certified_max_distinct: bestScore.max_distinct,
     search_nodes_visited: nodesVisited,
     used_incumbent_fallback: interrupted,
-    anytime_bounds: anytimeBounds
+    anytime_bounds: anytimeBounds,
+    ...(projected === undefined ? {} : { projected_windows: Object.fromEntries(
+      Object.entries(projected.windows).filter(([id]) => bestSelected.some((c) => c.candidate_id === id))) })
   };
 }
 
