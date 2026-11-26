@@ -546,6 +546,18 @@ it("passes WP4b natural/human predictions and rejects total/subset/extra/swapped
     gold: DINNER_RUBRIC,
     prediction: "I attended 3 dinner parties: Alex (yesterday), Sarah (last week), and Mike (two weeks ago)."
   }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She also got groceries, but Bailey is a cat."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie had two pets named Luna and Oliver, and she later got another cat named Bailey."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "I attended 3 dinner parties: Alex yesterday, Sarah last week (and Mike two weeks ago)."
+  }).structured_set_count_verdict).toBe("pass");
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {

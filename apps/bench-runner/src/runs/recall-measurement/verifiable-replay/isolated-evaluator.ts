@@ -15,6 +15,7 @@ import {
   splitAtDepthZero,
   splitAttributionClauses,
   splitClauseSpan,
+  splitCountClauses,
   splitList,
   splitSentences,
   splitTopLevelColon,
@@ -91,7 +92,7 @@ function parseCountToken(token: string): number | undefined {
   return COUNT_WORDS[token];
 }
 
-type SentenceCountInfo = {
+type ClauseCountInfo = {
   readonly globalTotals: readonly number[];
   readonly localCounts: readonly number[];
   readonly affirmed: ReadonlySet<string>;
@@ -100,15 +101,14 @@ type SentenceCountInfo = {
 
 const ADDITIVE_INCREMENT = /\b(?:another|one more|an additional|a third|also\s+(?:got|adopted|has|have|had|acquired|set up))\b/iu;
 
-function sentenceHasNonNegatedAdditive(maskedSentence: string): boolean {
-  for (const span of maskedSentence.matchAll(/[^.!?;,\n()]+/gu)) {
-    const clause = span[0]!;
-    if (!isNegated(clause) && ADDITIVE_INCREMENT.test(clause)) return true;
+function clauseHasNonNegatedAdditive(maskedClause: string): boolean {
+  for (const span of maskedClause.matchAll(/[^.!?;,\n()]+/gu)) {
+    if (!isNegated(span[0]!) && ADDITIVE_INCREMENT.test(span[0]!)) return true;
   }
   return false;
 }
 
-function collectSentenceCounts(sentences: readonly string[], rubric: StructuredCountRubric): SentenceCountInfo[] {
+function collectClauseCounts(sentences: readonly string[], rubric: StructuredCountRubric): ClauseCountInfo[] {
   const units = rubric.count_units ?? [];
   const unit = units.length === 0 ? "[a-z]+" : units.map((row) => row.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|");
   const word = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\\d+";
@@ -118,52 +118,50 @@ function collectSentenceCounts(sentences: readonly string[], rubric: StructuredC
     new RegExp(String.raw`\b(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\s+(?:in total|altogether|overall)\b`, "giu"),
     new RegExp(String.raw`\bthere are\s+(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\b`, "giu")
   ];
-  const localPattern = new RegExp(
-    String.raw`\b(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\b`,
-    "giu"
-  );
-  return sentences.map((sentence) => {
-    const maskedSentence = maskNonCardinality(sentence.toLowerCase());
+  const localPattern = new RegExp(String.raw`\b(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\b`, "giu");
+  return sentences.flatMap(splitCountClauses).map((clause) => {
+    const maskedClause = maskNonCardinality(clause.toLowerCase());
     const globalTotals = globalPatterns.flatMap((pattern) =>
-      [...maskedSentence.matchAll(pattern)]
+      [...maskedClause.matchAll(pattern)]
         .map((match) => parseCountToken(match[1]!.toLowerCase()))
         .filter((value): value is number => value !== undefined)
     );
-    const localCounts = [...maskedSentence.matchAll(localPattern)]
+    const localCounts = [...maskedClause.matchAll(localPattern)]
       .map((match) => parseCountToken(match[1]!.toLowerCase()))
       .filter((value): value is number => value !== undefined);
-    const affirmed = new Set(rubric.required_entities.filter((entity) => entityAffirmedIn(sentence, rubric, entity)));
-    return { globalTotals, localCounts, affirmed, hasAdditive: sentenceHasNonNegatedAdditive(maskedSentence) };
+    const affirmed = new Set(rubric.required_entities.filter((entity) => entityAffirmedIn(clause, rubric, entity)));
+    return {
+      globalTotals,
+      localCounts,
+      affirmed,
+      hasAdditive: affirmed.size > 0 && clauseHasNonNegatedAdditive(maskedClause)
+    };
   });
 }
 
 function hasWrongStatedCount(
-  sentenceInfos: readonly SentenceCountInfo[],
+  clauseInfos: readonly ClauseCountInfo[],
   rubric: StructuredCountRubric,
   affirmedRequiredCount: number,
   affirmedForbiddenCount: number,
   extrasCount: number
 ): boolean {
-  if (sentenceInfos.some((info) => info.globalTotals.some((value) => value !== rubric.required_count))) return true;
+  if (clauseInfos.some((info) => info.globalTotals.some((value) => value !== rubric.required_count))) return true;
   const seenSoFar = new Set<string>();
-  for (let i = 0; i < sentenceInfos.length; i += 1) {
-    const info = sentenceInfos[i]!;
+  for (let i = 0; i < clauseInfos.length; i += 1) {
+    const info = clauseInfos[i]!;
     for (const entity of info.affirmed) seenSoFar.add(entity);
     const mismatched = info.localCounts.filter((value) => value !== rubric.required_count);
     if (mismatched.length === 0) continue;
     if (affirmedRequiredCount !== rubric.required_count || affirmedForbiddenCount > 0 || extrasCount > 0) return true;
-    const laterAdditiveNew = new Set<string>();
-    for (let j = i + 1; j < sentenceInfos.length; j += 1) {
-      const later = sentenceInfos[j]!;
-      if (!later.hasAdditive) continue;
-      for (const entity of later.affirmed) {
-        if (!seenSoFar.has(entity)) laterAdditiveNew.add(entity);
-      }
-    }
-    for (const k of mismatched) {
-      if (k >= rubric.required_count || info.affirmed.size > k || laterAdditiveNew.size < rubric.required_count - k) {
-        return true;
-      }
+    const laterAdditiveNew = new Set(
+      clauseInfos.slice(i + 1)
+        .filter((later) => later.hasAdditive)
+        .flatMap((later) => [...later.affirmed])
+        .filter((entity) => !seenSoFar.has(entity))
+    );
+    if (mismatched.some((k) => k >= rubric.required_count || info.affirmed.size > k || laterAdditiveNew.size < rubric.required_count - k)) {
+      return true;
     }
   }
   return false;
@@ -380,6 +378,13 @@ function entityBoundToSubject(
   return unattributedOrTarget && !competitor;
 }
 
+function expandParenEntityPart(part: string, rubric: StructuredCountRubric): string[] {
+  const { host, inner } = peelParens(part);
+  if (!inner.some((body) => rubric.required_entities.some((entity) => entityIn(body, rubric, entity)))) return [part];
+  return [...splitMultiEntityClause(host, rubric), ...inner.flatMap((body) => splitMultiEntityClause(body, rubric))]
+    .filter((chunk) => chunk.trim().length > 0);
+}
+
 function splitMultiEntityClause(clause: string, rubric: StructuredCountRubric): string[] {
   const colon = splitTopLevelColon(clause);
   const target = colon !== null && colon.right.trim().length > 0
@@ -387,13 +392,9 @@ function splitMultiEntityClause(clause: string, rubric: StructuredCountRubric): 
     ? colon.right
     : clause;
   if (rubric.required_entities.filter((entity) => entityIn(target, rubric, entity)).length <= 1) return [target];
-  let rawParts = splitAtDepthZero(target);
-  if (rawParts.length === 1) {
-    const { host, inner } = peelParens(target);
-    rawParts = [host, ...inner].flatMap(splitAtDepthZero).filter((part) => part.length > 0);
-  }
+  const expanded = splitAtDepthZero(target).flatMap((part) => expandParenEntityPart(part, rubric));
   const merged: string[] = [];
-  for (const part of rawParts) {
+  for (const part of expanded) {
     if (!rubric.required_entities.some((e) => entityIn(part, rubric, e)) && merged.length > 0) {
       merged[merged.length - 1] = `${merged[merged.length - 1]} and ${part}`;
     } else {
@@ -440,10 +441,10 @@ export function scoreStructuredSetCount(
   const clauses = splitAttributionClauses(text);
   const hasListOrdinal = LIST_ORDINAL.test(trimmed);
   LIST_ORDINAL.lastIndex = 0;
-  const sentenceInfos = collectSentenceCounts(sentences, rubric);
+  const clauseInfos = collectClauseCounts(sentences, rubric);
   const mentioned = rubric.required_entities.filter((entity) => entityIn(text, rubric, entity));
   const extras = extraListedNames(text, rubric);
-  const totalMentionedCounts = sentenceInfos.reduce(
+  const totalMentionedCounts = clauseInfos.reduce(
     (sum, info) => sum + info.globalTotals.length + info.localCounts.length,
     0
   );
@@ -474,7 +475,7 @@ export function scoreStructuredSetCount(
   }
   reasons.push(...timeReasons(sentences, rubric));
   if (rubric.task === "exact_count" && totalMentionedCounts === 0) reasons.push("missing_stated_count");
-  if (hasWrongStatedCount(sentenceInfos, rubric, affirmedRequiredCount, affirmedForbiddenCount, extras.length)) {
+  if (hasWrongStatedCount(clauseInfos, rubric, affirmedRequiredCount, affirmedForbiddenCount, extras.length)) {
     reasons.push("wrong_stated_count");
   }
   return { verdict: reasons.length === 0 ? "pass" : "fail", reasons };

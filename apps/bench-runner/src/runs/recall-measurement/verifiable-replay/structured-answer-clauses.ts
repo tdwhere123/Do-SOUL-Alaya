@@ -184,6 +184,41 @@ export function splitTopLevelColon(text: string): { readonly left: string; reado
   return null;
 }
 
+const CLAUSE_VERB_OR_ADDITIVE = new RegExp(
+  String.raw`(?<![\p{L}\p{N}_])(?:${OWNER_VERB}|${POST_OWNER}|is|are|was|were|be|been|being|am|do|does|did|can|could|will|would|shall|should|may|might|must|mentioned|said|noted|added|gained|bought|rescued|found|lives?|lived|another|one more|an additional|a third)(?![\p{L}\p{N}_])`,
+  "iu"
+);
+const COORD_BOUNDARY = /(?:[,;]\s*(?:and|but|while|whereas|plus|also|additionally)\b|\b(?:but|while|whereas)\b)/giu;
+
+function parenDepthAt(text: string, offset: number): number {
+  let depth = 0;
+  for (let i = 0; i < offset; i += 1) {
+    if (text[i] === "(") depth += 1;
+    else if (text[i] === ")") depth = Math.max(0, depth - 1);
+  }
+  return depth;
+}
+
+export function splitCountClauses(sentence: string): string[] {
+  const candidates = [...sentence.matchAll(COORD_BOUNDARY)]
+    .filter((match) => (match.index ?? 0) > 0 && parenDepthAt(sentence, match.index ?? 0) === 0);
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const match = candidates[i]!;
+    const at = match.index ?? 0;
+    const rightStart = at + match[0].length;
+    const nextAt = candidates[i + 1]?.index ?? sentence.length;
+    if (!CLAUSE_VERB_OR_ADDITIVE.test(sentence.slice(rightStart, nextAt))) continue;
+    const left = sentence.slice(start, at).trim();
+    if (left.length > 0) parts.push(left);
+    start = rightStart;
+  }
+  const tail = sentence.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts.flatMap((part) => (parenDepthAt(part, part.length) === 0 && !part.includes("(") ? splitClauseSpan(part) : [part]));
+}
+
 export function isNegated(text: string): boolean {
   return NEGATION.test(text);
 }
