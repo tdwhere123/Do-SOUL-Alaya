@@ -4,6 +4,8 @@ import {
   type HostSpanCatalog,
   type PackCandidatePassage,
   type ScopeCertificate,
+  type ScopeExtractionReceipt,
+  type ScopeInventoryPin,
   type SourceExposureDescriptor,
   type TaskContract
 } from "@do-soul/alaya-protocol";
@@ -12,6 +14,8 @@ import {
   admitGroundedDifferenceEdge,
   admitGroundedEqualityEdge,
   admitGroundedObservation,
+  computeExtractionCoverageDigest,
+  computeInventoryManifestDigest,
   issueHostSpanCatalog,
   planTaskObservations,
   reduceTaskEvidence,
@@ -46,7 +50,7 @@ function spanCatalog(exp: SourceExposureDescriptor, subs: readonly string[]): Ho
   });
 }
 
-function admit(cat: HostSpanCatalog, id: string, sub: string, opts: Partial<{
+function admit(cat: HostSpanCatalog, taskRevision: string, id: string, sub: string, opts: Partial<{
   subject_match: GroundedObservation["subject_match"];
   realization_state: GroundedObservation["realization_state"];
   canonical_key: string;
@@ -55,6 +59,7 @@ function admit(cat: HostSpanCatalog, id: string, sub: string, opts: Partial<{
 }> = {}): GroundedObservation {
   const res = admitGroundedObservation(cat, {
     observation_id: id,
+    task_revision: taskRevision,
     root_id: cat.exposure.root_id,
     source_version: cat.exposure.source_version,
     content_digest: cat.exposure.content_digest,
@@ -73,8 +78,38 @@ function admit(cat: HostSpanCatalog, id: string, sub: string, opts: Partial<{
   return res.observation;
 }
 
+function buildCert(domain_id: string, task_revision: string, exposures: readonly SourceExposureDescriptor[], observations: readonly GroundedObservation[]): ScopeCertificate {
+  const pins: ScopeInventoryPin[] = exposures.map((e) => ({
+    workspace_id: e.workspace_id,
+    root_id: e.root_id,
+    source_version: e.source_version,
+    content_digest: e.content_digest,
+    byte_length: e.end_byte
+  }));
+  const receipts: ScopeExtractionReceipt[] = exposures.map((e) => ({
+    workspace_id: e.workspace_id,
+    root_id: e.root_id,
+    source_version: e.source_version,
+    content_digest: e.content_digest,
+    covered_intervals: [[e.start_byte, e.end_byte]],
+    observation_ids: observations.filter((o) => o.workspace_id === e.workspace_id && o.root_id === e.root_id).map((o) => o.observation_id)
+  }));
+  return {
+    status: "exhausted_under_contract",
+    domain_id,
+    task_revision,
+    manifest_digest: computeInventoryManifestDigest(pins),
+    inventory_pins: pins,
+    observed_coverage_digest: computeExtractionCoverageDigest(receipts),
+    extraction_receipts: receipts,
+    closure_basis: "complete_authorized_inventory",
+    conditional_on_extraction: true
+  };
+}
+
 describe("EXP2 3-case representation & selection replay ($0.00)", () => {
   it("conv-26:53 pets: recovers Luna, Oliver, Bailey while excluding Caroline's Oscar", () => {
+    const rev = "conv26-rev1";
     const r17 = makeExp("conv26-r17", "User: Melanie: Luna and Oliver! They are so sweet and playful - they really liven up the house!", {
       recorded_at: "2023-07-12T16:33:00.000Z", speaker: "Melanie", delivery_id: "d-r17", label: "R17"
     });
@@ -83,11 +118,11 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     });
     const cat17 = spanCatalog(r17, ["Luna", "Oliver"]);
     const cat08 = spanCatalog(r08, ["Bailey", "Oliver", "Oscar"]);
-    const luna = admit(cat17, "m-luna", "Luna");
-    const oliver17 = admit(cat17, "m-oliver-17", "Oliver");
-    const bailey = admit(cat08, "m-bailey", "Bailey");
-    const oliver08 = admit(cat08, "m-oliver-08", "Oliver");
-    const oscar = admit(cat08, "m-oscar", "Oscar", { subject_match: "false" });
+    const luna = admit(cat17, rev, "m-luna", "Luna");
+    const oliver17 = admit(cat17, rev, "m-oliver-17", "Oliver");
+    const bailey = admit(cat08, rev, "m-bailey", "Bailey");
+    const oliver08 = admit(cat08, rev, "m-oliver-08", "Oliver");
+    const oscar = admit(cat08, rev, "m-oscar", "Oscar", { subject_match: "false" });
     const allObs = [luna, oliver17, bailey, oliver08, oscar];
     const eqOliver = admitGroundedEqualityEdge({ edge_id: "eq-oliver", left_observation_id: "m-oliver-17", right_observation_id: "m-oliver-08", epistemic_status: "structural_exact" }, allObs, [cat17, cat08]);
     const diffs = [
@@ -97,7 +132,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     ];
     const contract: TaskContract = {
       contract_version: 1,
-      task_revision: "conv26-rev1",
+      task_revision: rev,
       query_digest: "conv26-q",
       objective: { kind: "enumerate" },
       subject_requirement: "attributed_match",
@@ -105,24 +140,12 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
       allowed_realization_states: ["realized_current"],
       declared_scope: { domain_id: "conv-26:53", scope_kind: "frozen_authorized_subset" }
     };
-    const scopeCert: ScopeCertificate = {
-      status: "exhausted_under_contract",
-      domain_id: "conv-26:53",
-      manifest_digest: "m-conv26",
-      snapshot_pins: [
-        { root_id: "conv26-r17", source_version: "v1", content_digest: "dig-conv26-r17" },
-        { root_id: "conv26-r08", source_version: "v1", content_digest: "dig-conv26-r08" }
-      ],
-      observed_coverage_digest: "cov-conv26",
-      closure_basis: "complete_authorized_inventory",
-      conditional_on_extraction: true
-    };
     const res = reduceTaskEvidence({
       contract,
       observations: allObs,
       equality_edges: [eqOliver],
       difference_edges: diffs,
-      scope_certificate: scopeCert
+      scope_certificate: buildCert("conv-26:53", rev, [r17, r08], allObs)
     });
     expect(res.semantic_status).toBe("certified_complete");
     expect(res.observed_count_bounds.min).toBe(3);
@@ -130,6 +153,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
   });
 
   it("46a3abf7 tanks: contracts repeated tank descriptions, separates unrealized quarantine plan, and rejects bare '1'", () => {
+    const rev = "tank-rev1";
     const r01 = makeExp("tank-r01", "User: I've also been taking care of a small 1-gallon tank that I set up for a friend's kid, and 1 other note.", { recorded_at: "2023-05-21T12:06:00.000Z" });
     const r02 = makeExp("tank-r02", "User: My old tank was a 5-gallon one that I got from my cousin, and I kept a solitary betta fish named Finley. I've since set up a new 20-gallon community tank.", { recorded_at: "2023-05-23T08:19:00.000Z" });
     const r03 = makeExp("tank-r03", "User: I'm thinking about setting up a separate quarantine tank for my new fish before introducing them to my main tank.", { recorded_at: "2023-05-23T08:19:00.000Z" });
@@ -144,6 +168,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
 
     const bare1 = admitGroundedObservation(cat01, {
       observation_id: "t-bare1",
+      task_revision: rev,
       root_id: "tank-r01",
       source_version: "v1",
       content_digest: "dig-tank-r01",
@@ -155,12 +180,12 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     });
     expect(bare1).toMatchObject({ status: "rejected", reason: "count_numeral_without_referent" });
 
-    const t1 = admit(cat01, "t1", "1-gallon tank", { canonical_key: "1-gallon tank" });
-    const t5a = admit(cat02, "t5a", "5-gallon one", { canonical_key: "5-gallon Finley tank", realization_state: "realized_historical" });
-    const t20a = admit(cat02, "t20a", "20-gallon community tank", { canonical_key: "20-gallon community tank" });
-    const tq = admit(cat03, "tq", "quarantine tank", { realization_state: "planned_or_hypothetical" });
-    const t20b = admit(cat04, "t20b", "20-gallon freshwater community tank", { canonical_key: "20-gallon community tank" });
-    const t5b = admit(cat06, "t5b", "5-gallon tank", { canonical_key: "5-gallon Finley tank", realization_state: "realized_historical" });
+    const t1 = admit(cat01, rev, "t1", "1-gallon tank", { canonical_key: "1-gallon tank" });
+    const t5a = admit(cat02, rev, "t5a", "5-gallon one", { canonical_key: "5-gallon Finley tank", realization_state: "realized_historical" });
+    const t20a = admit(cat02, rev, "t20a", "20-gallon community tank", { canonical_key: "20-gallon community tank" });
+    const tq = admit(cat03, rev, "tq", "quarantine tank", { realization_state: "planned_or_hypothetical" });
+    const t20b = admit(cat04, rev, "t20b", "20-gallon freshwater community tank", { canonical_key: "20-gallon community tank" });
+    const t5b = admit(cat06, rev, "t5b", "5-gallon tank", { canonical_key: "5-gallon Finley tank", realization_state: "realized_historical" });
 
     const obs = [t1, t5a, t20a, tq, t20b, t5b];
     const eqs = [
@@ -176,7 +201,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     const res = reduceTaskEvidence({
       contract: {
         contract_version: 1,
-        task_revision: "tank-rev1",
+        task_revision: rev,
         query_digest: "tank-q",
         objective: { kind: "exact_count" },
         subject_requirement: "attributed_match",
@@ -187,21 +212,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
       observations: obs,
       equality_edges: eqs,
       difference_edges: diffs,
-      scope_certificate: {
-        status: "exhausted_under_contract",
-        domain_id: "46a3abf7",
-        manifest_digest: "m-tank",
-        snapshot_pins: [
-          { root_id: "tank-r01", source_version: "v1", content_digest: "dig-tank-r01" },
-          { root_id: "tank-r02", source_version: "v1", content_digest: "dig-tank-r02" },
-          { root_id: "tank-r03", source_version: "v1", content_digest: "dig-tank-r03" },
-          { root_id: "tank-r04", source_version: "v1", content_digest: "dig-tank-r04" },
-          { root_id: "tank-r06", source_version: "v1", content_digest: "dig-tank-r06" }
-        ],
-        observed_coverage_digest: "cov-tank",
-        closure_basis: "complete_authorized_inventory",
-        conditional_on_extraction: true
-      }
+      scope_certificate: buildCert("46a3abf7", rev, [r01, r02, r03, r04, r06], obs)
     });
     expect(res.semantic_status).toBe("certified_complete");
     expect(res.observed_count_bounds).toEqual({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
@@ -211,7 +222,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     const conflicted = reduceTaskEvidence({
       contract: {
         contract_version: 1,
-        task_revision: "tank-rev-conflict",
+        task_revision: rev,
         query_digest: "tank-q",
         objective: { kind: "exact_count" },
         subject_requirement: "attributed_match",
@@ -228,6 +239,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
   });
 
   it("60159905 dinner: rejects '足球赛' quote, tracks Mike BBQ undated until R22 arrives, DRed-withdraws/restores, and packs {R02,R20,R22} in 1,067 B <= 1,093 B", () => {
+    const rev = "60159905-rev1";
     const p01 = "User: Tell me about fun summer outdoor party ideas for friends.";
     const p02 = "User: That's great! I think I'll have a mix of grilled and non-grilled dishes to cater to different tastes. By the way, I've also had experience with dinner parties that are more low-key, like the ones we had at Alex's place yesterday, where we had a potluck and tried out different cuisines from around the world, and also at Mike's place, where we had a BBQ and watched a football game together. Do you have any tips on how to make the party more interactive and engaging for guests?";
     const p03 = "User: Maybe we could add board games and trivia questions for dessert.";
@@ -246,9 +258,9 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     const cat20 = spanCatalog(r20, ["Italian feast at Sarah's place last week", "last week"]);
     const cat22 = spanCatalog(r22, ["Mike's place two weeks ago", "two weeks ago"]);
 
-    // Reject translated quote "足球赛" against verbatim "football game"
     const badQuote = admitGroundedObservation(cat02, {
       observation_id: "bad-quote",
+      task_revision: rev,
       root_id: "d-r02",
       source_version: "v1",
       content_digest: "dig-d-r02",
@@ -261,23 +273,23 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     });
     expect(badQuote).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
 
-    const alex = admit(cat02, "ev-alex", "Alex's place yesterday", {
+    const alex = admit(cat02, rev, "ev-alex", "Alex's place yesterday", {
       temporal: { start_iso: "2023-05-20T00:00:00.000Z", end_iso: "2023-05-20T23:59:59.000Z", time_sub: "yesterday" }
     });
-    const mike02 = admit(cat02, "ev-mike-02", "Mike's place, where we had a BBQ and watched a football game together", {
+    const mike02 = admit(cat02, rev, "ev-mike-02", "Mike's place, where we had a BBQ and watched a football game together", {
       compatibility_keys: ["Mike", "BBQ", "football game"]
     });
-    const sarah = admit(cat20, "ev-sarah", "Italian feast at Sarah's place last week", {
+    const sarah = admit(cat20, rev, "ev-sarah", "Italian feast at Sarah's place last week", {
       temporal: { start_iso: "2023-05-12T00:00:00.000Z", end_iso: "2023-05-18T23:59:59.000Z", time_sub: "last week" }
     });
-    const mike22 = admit(cat22, "ev-mike-22", "Mike's place two weeks ago", {
+    const mike22 = admit(cat22, rev, "ev-mike-22", "Mike's place two weeks ago", {
       compatibility_keys: ["Mike", "BBQ", "football game"],
       temporal: { start_iso: "2023-05-07T00:00:00.000Z", end_iso: "2023-05-07T23:59:59.000Z", time_sub: "two weeks ago" }
     });
 
     const contract: TaskContract = {
       contract_version: 1,
-      task_revision: "60159905-rev1",
+      task_revision: rev,
       query_digest: "60159905-q",
       query_tokens: ["dinner", "parties", "month"],
       objective: { kind: "exact_count" },
@@ -292,7 +304,6 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
       declared_scope: { domain_id: "60159905", scope_kind: "open_corpus" }
     };
 
-    // Before R22 arrives: Mike BBQ stays undated [2, 3] and emits a zero-weight gap
     const preObs = [alex, mike02, sarah];
     const preDiff = admitGroundedDifferenceEdge({ edge_id: "d-as", left_observation_id: "ev-alex", right_observation_id: "ev-sarah", epistemic_status: "structural_exact" }, preObs, [cat02, cat20]);
     const preRed = reduceTaskEvidence({ contract, observations: preObs, difference_edges: [preDiff] });
@@ -308,7 +319,6 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     });
     expect(prePlan.gaps.some((g) => g.missing_distinction === "temporal_qualification" && g.evidence_weight === 0)).toBe(true);
 
-    // R22 arrives: Mike BBQ resolves to within_window -> [3, 3]
     const fullObs = [alex, mike02, sarah, mike22];
     const eqMike = admitGroundedEqualityEdge({ edge_id: "eq-mike", left_observation_id: "ev-mike-02", right_observation_id: "ev-mike-22", epistemic_status: "structural_exact" }, fullObs, [cat02, cat22]);
     const fullDiffs = [
@@ -320,7 +330,6 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     expect(fullRed.observed_count_bounds).toEqual({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
     expect(fullRed.qualification_residual.ambiguous_or_undated_temporal_ids).toEqual([]);
 
-    // DRed withdrawal of R22 reverts Mike BBQ to undated [2, 3], re-addition restores [3, 3]
     const withdrawn = retractRootObservations({ observations: fullObs, equality_edges: [eqMike], difference_edges: fullDiffs }, "d-r22");
     const afterWithdraw = reduceTaskEvidence({
       contract,
@@ -335,7 +344,6 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     const restored = reduceTaskEvidence({ contract, observations: fullObs, equality_edges: [eqMike], difference_edges: fullDiffs });
     expect(restored.observed_count_bounds).toEqual({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
 
-    // Algorithm D packs {R02, R20, R22} in 1,067 B <= 1,093 B (3 slots)
     const toCand = (exp: SourceExposureDescriptor, pos: number, cid: string): PackCandidatePassage => ({
       candidate_id: cid,
       root_id: exp.root_id,

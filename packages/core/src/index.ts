@@ -271,12 +271,18 @@ export {
 export {
   admitGroundedDifferenceEdge,
   admitGroundedEqualityEdge,
-  replaceRootObservations,
+  admitSamePinSlice,
+  computeExtractionCoverageDigest,
+  computeInventoryManifestDigest,
+  replacePinSlice,
+  replaceRootSnapshot,
   retractRootObservations,
+  validateScopeCertificate,
   type GroundedDifferenceEdgeInput,
   type GroundedEdgeInputBase,
   type GroundedEqualityEdgeInput,
-  type ObservationEvidenceSet
+  type ObservationEvidenceSet,
+  type ScopeValidation
 } from "./recall/observation/dred-evidence-revision.js";
 export {
   reduceTaskEvidence,
@@ -285,7 +291,9 @@ export {
 export {
   advanceTaskObservationSession,
   checkObservationReservation,
+  computeActionKey,
   createTaskObservationSession,
+  findUnopenedMatchingDirectoryClues,
   planTaskObservations,
   thresholdCountingStateCount,
   type DirectoryClueEntry,

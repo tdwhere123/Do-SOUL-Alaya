@@ -61,40 +61,20 @@ export type SourceExposureDescriptor = z.infer<typeof SourceExposureDescriptorSc
 
 export const ObservationReadTargetSchema = z.discriminatedUnion("kind", [
   z.object({
-    kind: z.literal("pinned_source"),
-    workspace_id: BoundedIdSchema,
-    root_id: BoundedIdSchema,
-    source_version: BoundedIdSchema,
-    content_digest: BoundedIdSchema,
-    delivery_id: BoundedIdSchema.optional(),
-    label: z.string().min(1).max(64).optional()
+    kind: z.literal("pinned_source"), workspace_id: BoundedIdSchema, root_id: BoundedIdSchema,
+    source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
+    delivery_id: BoundedIdSchema.optional(), label: z.string().min(1).max(64).optional()
   }).strict(),
-  z.object({
-    kind: z.literal("delivery_slot"),
-    workspace_id: BoundedIdSchema,
-    delivery_id: BoundedIdSchema,
-    label: z.string().min(1).max(64)
-  }).strict(),
-  z.object({
-    kind: z.literal("unaddressable_clue"),
-    label: z.string().min(1).max(64),
-    reason: NonEmptyStringSchema.max(512)
-  }).strict()
+  z.object({ kind: z.literal("delivery_slot"), workspace_id: BoundedIdSchema, delivery_id: BoundedIdSchema, label: z.string().min(1).max(64) }).strict(),
+  z.object({ kind: z.literal("unaddressable_clue"), label: z.string().min(1).max(64), reason: NonEmptyStringSchema.max(512) }).strict()
 ]);
 export type ObservationReadTarget = z.infer<typeof ObservationReadTargetSchema>;
 export type RoutableObservationReadTarget = Exclude<ObservationReadTarget, { readonly kind: "unaddressable_clue" }>;
 
 export const IssuedSpanEntrySchema = z.object({
-  span_id: BoundedIdSchema,
-  root_id: BoundedIdSchema,
-  source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema,
-  rel_start: NonNegativeIntSchema,
-  rel_end: NonNegativeIntSchema,
-  abs_start: NonNegativeIntSchema,
-  abs_end: NonNegativeIntSchema,
-  kind: IssuedSpanKindSchema,
-  text: NonEmptyStringSchema
+  span_id: BoundedIdSchema, root_id: BoundedIdSchema, source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
+  rel_start: NonNegativeIntSchema, rel_end: NonNegativeIntSchema, abs_start: NonNegativeIntSchema, abs_end: NonNegativeIntSchema,
+  kind: IssuedSpanKindSchema, text: NonEmptyStringSchema
 }).strict();
 export type IssuedSpanEntry = z.infer<typeof IssuedSpanEntrySchema>;
 
@@ -106,9 +86,7 @@ export type HostSpanCatalog = z.infer<typeof HostSpanCatalogSchema>;
 
 export const RealizationStateSchema = z.enum(["realized_current", "realized_historical", "planned_or_hypothetical"]);
 export type RealizationState = z.infer<typeof RealizationStateSchema>;
-export const ObservationRealizationStateSchema = z.enum([
-  "realized_current", "realized_historical", "planned_or_hypothetical", "unknown"
-]);
+export const ObservationRealizationStateSchema = z.enum(["realized_current", "realized_historical", "planned_or_hypothetical", "unknown"]);
 export type ObservationRealizationState = z.infer<typeof ObservationRealizationStateSchema>;
 
 export const TaskObjectiveSchema = z.discriminatedUnion("kind", [
@@ -129,9 +107,7 @@ export const TaskTemporalRequirementSchema = z.discriminatedUnion("kind", [
     interpretation_clock: NonEmptyStringSchema.max(128)
   }).strict().superRefine((value, ctx) => {
     const cmp = compareUtcInstants(value.start_iso, value.end_iso);
-    if (cmp === undefined || cmp > 0) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "start_iso must be <= end_iso", path: ["end_iso"] });
-    }
+    if (cmp === undefined || cmp > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "start_iso must be <= end_iso", path: ["end_iso"] });
   })
 ]);
 export type TaskTemporalRequirement = z.infer<typeof TaskTemporalRequirementSchema>;
@@ -172,6 +148,18 @@ export const PremiseGuardExprSchema: z.ZodType<PremiseGuardExpr> = z.lazy(() =>
   ])
 );
 
+export const GuardConstraintProvenanceSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("contract_prior"), basis_ref: BoundedIdSchema }).strict(),
+  z.object({ kind: z.literal("source_witness"), supporting_spans: z.array(IssuedSpanEntrySchema).min(1).max(32).readonly() }).strict()
+]);
+export type GuardConstraintProvenance = z.infer<typeof GuardConstraintProvenanceSchema>;
+
+export const GuardConstraintSchema = z.object({
+  expr: PremiseGuardExprSchema,
+  provenance: GuardConstraintProvenanceSchema
+}).strict();
+export type GuardConstraint = z.infer<typeof GuardConstraintSchema>;
+
 export const QualificationTruthSchema = z.union([
   z.enum(["true", "false", "unknown"]),
   z.object({ kind: z.literal("guarded"), guard: PremiseGuardExprSchema }).strict()
@@ -190,9 +178,7 @@ export const TemporalReadingInputSchema = z.discriminatedUnion("kind", [
     time_span_id: BoundedIdSchema
   }).strict().superRefine((value, ctx) => {
     const cmp = compareUtcInstants(value.start_iso, value.end_iso);
-    if (cmp === undefined || cmp > 0) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "temporal reading start_iso must be <= end_iso", path: ["end_iso"] });
-    }
+    if (cmp === undefined || cmp > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "temporal reading start_iso must be <= end_iso", path: ["end_iso"] });
   })
 ]);
 export type TemporalReadingInput = z.infer<typeof TemporalReadingInputSchema>;
@@ -206,15 +192,14 @@ export const TemporalReadingSchema = z.discriminatedUnion("kind", [
     time_span: IssuedSpanEntrySchema
   }).strict().superRefine((value, ctx) => {
     const cmp = compareUtcInstants(value.start_iso, value.end_iso);
-    if (cmp === undefined || cmp > 0) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "temporal reading start_iso must be <= end_iso", path: ["end_iso"] });
-    }
+    if (cmp === undefined || cmp > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "temporal reading start_iso must be <= end_iso", path: ["end_iso"] });
   })
 ]);
 export type TemporalReading = z.infer<typeof TemporalReadingSchema>;
 
 export const GroundedObservationInputSchema = z.object({
   observation_id: BoundedIdSchema,
+  task_revision: BoundedIdSchema.optional(),
   root_id: BoundedIdSchema,
   source_version: BoundedIdSchema,
   content_digest: BoundedIdSchema,
@@ -232,12 +217,14 @@ export const GroundedObservationInputSchema = z.object({
   state_value: NonEmptyStringSchema.max(1024).optional(),
   effective_at_iso: IsoDatetimeStringSchema.optional(),
   recorded_at: z.string().min(1).max(128).optional(),
+  supersedes_observation_id: BoundedIdSchema.optional(),
   read_target: ObservationReadTargetSchema.optional()
 }).strict();
 export type GroundedObservationInput = z.infer<typeof GroundedObservationInputSchema>;
 
 export const GroundedObservationSchema = z.object({
   observation_id: BoundedIdSchema,
+  task_revision: BoundedIdSchema.optional(),
   workspace_id: BoundedIdSchema,
   root_id: BoundedIdSchema,
   source_version: BoundedIdSchema,
@@ -256,6 +243,7 @@ export const GroundedObservationSchema = z.object({
   state_value: NonEmptyStringSchema.max(1024).optional(),
   effective_at_iso: IsoDatetimeStringSchema.optional(),
   recorded_at: z.string().min(1).max(128).optional(),
+  supersedes_observation_id: BoundedIdSchema.optional(),
   read_target: ObservationReadTargetSchema.optional()
 }).strict();
 export type GroundedObservation = z.infer<typeof GroundedObservationSchema>;
@@ -268,7 +256,8 @@ export type ObservationAdmissionRefusalReason =
   | "invalid_utf8_boundary"
   | "quote_mismatch"
   | "count_numeral_without_referent"
-  | "count_summary_rejected";
+  | "count_summary_rejected"
+  | "exposure_metadata_mismatch";
 
 export type ObservationAdmissionResult =
   | Readonly<{ status: "admitted"; observation: GroundedObservation }>
@@ -299,25 +288,62 @@ export const GroundedDifferenceEdgeSchema = z.object({
 }).strict();
 export type GroundedDifferenceEdge = z.infer<typeof GroundedDifferenceEdgeSchema>;
 
-export const ScopeSnapshotPinSchema = z.object({
+export const ScopeInventoryPinSchema = z.object({
+  workspace_id: BoundedIdSchema,
   root_id: BoundedIdSchema,
   source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema
+  content_digest: BoundedIdSchema,
+  byte_length: NonNegativeIntSchema
 }).strict();
-export type ScopeSnapshotPin = z.infer<typeof ScopeSnapshotPinSchema>;
+export type ScopeInventoryPin = z.infer<typeof ScopeInventoryPinSchema>;
+
+export const ScopeExtractionReceiptSchema = z.object({
+  workspace_id: BoundedIdSchema,
+  root_id: BoundedIdSchema,
+  source_version: BoundedIdSchema,
+  content_digest: BoundedIdSchema,
+  covered_intervals: z.array(z.tuple([NonNegativeIntSchema, NonNegativeIntSchema]).readonly()).readonly().superRefine((intervals, ctx) => {
+    for (let i = 0; i < intervals.length; i += 1) {
+      if (intervals[i]![1] < intervals[i]![0]) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "covered_interval end must be >= start", path: [i] });
+      }
+    }
+  }),
+  observation_ids: z.array(BoundedIdSchema).readonly()
+}).strict();
+export type ScopeExtractionReceipt = z.infer<typeof ScopeExtractionReceiptSchema>;
+
+export const PriorUniquenessInvariantSchema = z.object({
+  basis_ref: BoundedIdSchema,
+  task_revision: BoundedIdSchema
+}).strict();
+export type PriorUniquenessInvariant = z.infer<typeof PriorUniquenessInvariantSchema>;
+
+export const OverwriteWindowClosedProofSchema = z.object({
+  checked_through_iso: IsoDatetimeStringSchema,
+  task_revision: BoundedIdSchema
+}).strict();
+export type OverwriteWindowClosedProof = z.infer<typeof OverwriteWindowClosedProofSchema>;
 
 export const ScopeCertificateSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("open"), reason: NonEmptyStringSchema.max(256).optional() }).strict(),
   z.object({
     status: z.literal("exhausted_under_contract"),
     domain_id: BoundedIdSchema,
+    task_revision: BoundedIdSchema,
     manifest_digest: BoundedIdSchema,
-    snapshot_pins: z.array(ScopeSnapshotPinSchema).max(1024).readonly(),
+    inventory_pins: z.array(ScopeInventoryPinSchema).max(1024).readonly(),
     observed_coverage_digest: BoundedIdSchema,
+    extraction_receipts: z.array(ScopeExtractionReceiptSchema).max(1024).readonly(),
     closure_basis: z.enum(["complete_authorized_inventory", "prior_uniqueness_invariant"]),
+    prior_uniqueness_invariant: PriorUniquenessInvariantSchema.optional(),
     conditional_on_extraction: z.boolean(),
-    overwrite_window_closed: z.boolean().optional()
-  }).strict()
+    overwrite_window_closed: OverwriteWindowClosedProofSchema.optional()
+  }).strict().superRefine((value, ctx) => {
+    if (value.closure_basis === "prior_uniqueness_invariant" && value.prior_uniqueness_invariant === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "prior_uniqueness_invariant proof is required", path: ["prior_uniqueness_invariant"] });
+    }
+  })
 ]);
 export type ScopeCertificate = z.infer<typeof ScopeCertificateSchema>;
 
@@ -342,6 +368,7 @@ export type QualificationResidual = Readonly<{
   unknown_category_ids: readonly string[];
   ambiguous_or_undated_temporal_ids: readonly string[];
   unknown_realization_ids: readonly string[];
+  latest_tie_observation_ids: readonly string[];
   unresolved_identity_pairs: readonly (readonly [string, string])[];
   unread_overwrite_risk: boolean;
 }>;
@@ -400,6 +427,7 @@ export type PackSelectionResult = Readonly<{
   total_slots: number;
   total_interval_union_bytes: number;
   covered_obligations: readonly string[];
+  unlocked_component_count: number;
   certified_min_distinct: number;
   certified_max_distinct: number;
   search_nodes_visited: number;
@@ -419,20 +447,11 @@ export type MissingDistinction = z.infer<typeof MissingDistinctionSchema>;
 
 export const RoutableObservationReadTargetSchema = z.discriminatedUnion("kind", [
   z.object({
-    kind: z.literal("pinned_source"),
-    workspace_id: BoundedIdSchema,
-    root_id: BoundedIdSchema,
-    source_version: BoundedIdSchema,
-    content_digest: BoundedIdSchema,
-    delivery_id: BoundedIdSchema.optional(),
-    label: z.string().min(1).max(64).optional()
+    kind: z.literal("pinned_source"), workspace_id: BoundedIdSchema, root_id: BoundedIdSchema,
+    source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
+    delivery_id: BoundedIdSchema.optional(), label: z.string().min(1).max(64).optional()
   }).strict(),
-  z.object({
-    kind: z.literal("delivery_slot"),
-    workspace_id: BoundedIdSchema,
-    delivery_id: BoundedIdSchema,
-    label: z.string().min(1).max(64)
-  }).strict()
+  z.object({ kind: z.literal("delivery_slot"), workspace_id: BoundedIdSchema, delivery_id: BoundedIdSchema, label: z.string().min(1).max(64) }).strict()
 ]);
 
 export const GapLegalActionSchema = z.discriminatedUnion("kind", [
@@ -444,32 +463,19 @@ export const GapLegalActionSchema = z.discriminatedUnion("kind", [
 export type GapLegalAction = z.infer<typeof GapLegalActionSchema>;
 
 export const TaskObservationGapSchema = z.object({
-  gap_id: NonEmptyStringSchema,
-  action_key: NonEmptyStringSchema,
-  task_revision: BoundedIdSchema,
+  gap_id: NonEmptyStringSchema, action_key: NonEmptyStringSchema, task_revision: BoundedIdSchema,
   cited_observation_ids: z.array(BoundedIdSchema).readonly(),
   disagreement: z.tuple([NonEmptyStringSchema, NonEmptyStringSchema]),
-  missing_distinction: MissingDistinctionSchema,
-  legal_action: GapLegalActionSchema,
-  evidence_weight: z.literal(0)
+  missing_distinction: MissingDistinctionSchema, legal_action: GapLegalActionSchema, evidence_weight: z.literal(0)
 }).strict();
 export type TaskObservationGap = z.infer<typeof TaskObservationGapSchema>;
 
-export const TaskExecutionStatusSchema = z.enum([
-  "action_available", "action_exhausted", "budget_exhausted", "read_failed", "cancelled"
-]);
+export const TaskExecutionStatusSchema = z.enum(["action_available", "action_exhausted", "budget_exhausted", "read_failed", "cancelled"]);
 export type TaskExecutionStatus = z.infer<typeof TaskExecutionStatusSchema>;
 
 export type TaskObservationSession = Readonly<{
-  total_budget: number;
-  spent_budget: number;
-  finalization_reserve: number;
-  min_envelope: number;
-  max_steps: number;
-  steps_taken: number;
-  remaining_budget: number;
-  remaining_steps: number;
-  settled_action_keys: readonly string[];
-  last_read_failed: boolean;
-  cancelled: boolean;
+  total_budget: number; spent_budget: number; finalization_reserve: number; min_envelope: number;
+  max_steps: number; steps_taken: number; remaining_budget: number; remaining_steps: number;
+  settled_action_keys: readonly string[]; failed_action_keys: readonly string[];
+  applied_receipt_ids: readonly string[]; last_read_failed: boolean; cancelled: boolean;
 }>;

@@ -3,6 +3,7 @@ import {
   GroundedObservationSchema,
   HostSpanCatalogSchema,
   SourceExposureDescriptorSchema,
+  canonicalJson,
   type GroundedObservation,
   type GroundedObservationInput,
   type HostSpanCatalog,
@@ -17,12 +18,7 @@ import {
 import { assertSpanInContent, isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { CoreError } from "../../shared/errors.js";
 
-const KIND_PRIORITY: Record<IssuedSpanKind, number> = {
-  exposure: 0,
-  line: 1,
-  sentence: 2,
-  clause: 3
-};
+const KIND_PRIORITY: Record<IssuedSpanKind, number> = { exposure: 0, line: 1, sentence: 2, clause: 3 };
 
 export type SpanCatalogOptions = Readonly<{
   requested_subspans?: readonly Readonly<{ rel_start: number; rel_end: number; kind?: IssuedSpanKind }>[];
@@ -42,11 +38,7 @@ export function issueHostSpanCatalog(
   const parsed = SourceExposureDescriptorSchema.parse(exposureInput);
   const exposure: SourceExposureDescriptor = {
     ...parsed,
-    locator: parsed.locator ?? {
-      modality: "text_utf8_span",
-      start_byte: parsed.start_byte,
-      end_byte: parsed.end_byte
-    }
+    locator: parsed.locator ?? { modality: "text_utf8_span", start_byte: parsed.start_byte, end_byte: parsed.end_byte }
   };
   meter?.retain(exposure, "host span catalog exposure");
   const bytes = Buffer.from(exposure.text, "utf8");
@@ -77,24 +69,22 @@ export function issueHostSpanCatalog(
   const addCodeUnitRange = (startUnit: number, endUnit: number, kind: IssuedSpanKind): void => {
     const trimmed = trimCodeUnitRange(exposure.text, startUnit, endUnit);
     if (trimmed === null) return;
-    const relStart = Buffer.byteLength(exposure.text.slice(0, trimmed.start), "utf8");
-    const relEnd = Buffer.byteLength(exposure.text.slice(0, trimmed.end), "utf8");
-    addByteRange(relStart, relEnd, kind);
+    addByteRange(
+      Buffer.byteLength(exposure.text.slice(0, trimmed.start), "utf8"),
+      Buffer.byteLength(exposure.text.slice(0, trimmed.end), "utf8"),
+      kind
+    );
   };
 
   addByteRange(0, bytes.length, "exposure");
   emitStructuralSpans(exposure.text, addCodeUnitRange);
   for (const custom of options?.requested_subspans ?? []) {
-    const checked = assertSpanInContent(exposure.text, {
-      start_offset: custom.rel_start,
-      end_offset: custom.rel_end,
-      purpose: "proposed_subspan"
-    });
+    const checked = assertSpanInContent(exposure.text, { start_offset: custom.rel_start, end_offset: custom.rel_end, purpose: "proposed_subspan" });
     addByteRange(checked.start_offset, checked.end_offset, custom.kind ?? "clause");
   }
 
   const spans = [...byRange.values()]
-    .sort((left, right) => left.rel_start - right.rel_start || left.rel_end - right.rel_end)
+    .sort((left, right) => left.rel_start - left.rel_start || left.rel_end - right.rel_end)
     .map((span, index) => ({ ...span, span_id: `S${index + 1}` }));
   meter?.retain(spans, "host span catalog entries");
   return HostSpanCatalogSchema.parse({ exposure, spans });
@@ -103,40 +93,27 @@ export function issueHostSpanCatalog(
 /** Finds an issued span in a host catalog matching exact text (or throws if absent). */
 export function requireHostSpan(catalog: HostSpanCatalog, exactText: string): IssuedSpanEntry {
   const match = catalog.spans.find((span) => span.text === exactText);
-  if (match === undefined) {
-    throw new CoreError("NOT_FOUND", `host span not issued for exact text: ${JSON.stringify(exactText)}`);
-  }
+  if (match === undefined) throw new CoreError("NOT_FOUND", `host span not issued for exact text: ${JSON.stringify(exactText)}`);
   return match;
 }
 
 /** Verifies every span in a HostSpanCatalog binds verbatim to its exposure's bytes and version/digest pins. */
 export function verifyCatalogBoundToExposure(catalogInput: HostSpanCatalog): HostSpanCatalog {
   const parsed = HostSpanCatalogSchema.safeParse(catalogInput);
-  if (!parsed.success) {
-    throw new CoreError("VALIDATION", `invalid host span catalog: ${parsed.error.message}`);
-  }
+  if (!parsed.success) throw new CoreError("VALIDATION", `invalid host span catalog: ${parsed.error.message}`);
   const catalog = parsed.data;
   const { exposure } = catalog;
   const exposureBytes = Buffer.from(exposure.text, "utf8");
   const seenSpanIds = new Set<string>();
   for (const span of catalog.spans) {
-    if (seenSpanIds.has(span.span_id)) {
-      throw new CoreError("VALIDATION", `duplicate catalog span_id ${span.span_id}`);
-    }
+    if (seenSpanIds.has(span.span_id)) throw new CoreError("VALIDATION", `duplicate catalog span_id ${span.span_id}`);
     seenSpanIds.add(span.span_id);
-    if (
-      span.root_id !== exposure.root_id ||
-      span.source_version !== exposure.source_version ||
-      span.content_digest !== exposure.content_digest
-    ) {
+    if (span.root_id !== exposure.root_id || span.source_version !== exposure.source_version || span.content_digest !== exposure.content_digest) {
       throw new CoreError("VALIDATION", `catalog span ${span.span_id} pin mismatch against exposure`);
     }
     if (
-      span.rel_start < 0 ||
-      span.rel_end <= span.rel_start ||
-      span.rel_end > exposureBytes.length ||
-      span.abs_start !== exposure.start_byte + span.rel_start ||
-      span.abs_end !== exposure.start_byte + span.rel_end
+      span.rel_start < 0 || span.rel_end <= span.rel_start || span.rel_end > exposureBytes.length ||
+      span.abs_start !== exposure.start_byte + span.rel_start || span.abs_end !== exposure.start_byte + span.rel_end
     ) {
       throw new CoreError("VALIDATION", `catalog span ${span.span_id} offsets outside exposure bounds`);
     }
@@ -157,11 +134,35 @@ export function admitGroundedObservation(
   options?: ObservationAdmissionOptions
 ): ObservationAdmissionResult {
   const catalog = verifyCatalogBoundToExposure(catalogInput);
+  const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
+  return admitObservationWithVerifiedCatalog(catalog, spanMap, candidateInput, options);
+}
+
+/** Admits a batch of candidate observations, verifying the HostSpanCatalog once per batch. */
+export function admitGroundedObservations(
+  catalogInput: HostSpanCatalog,
+  candidates: readonly GroundedObservationInput[],
+  options?: ObservationAdmissionOptions
+): Readonly<{ catalog: HostSpanCatalog; admitted: readonly GroundedObservation[]; results: readonly ObservationAdmissionResult[] }> {
+  const catalog = verifyCatalogBoundToExposure(catalogInput);
+  const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
+  const results = candidates.map((candidate) => admitObservationWithVerifiedCatalog(catalog, spanMap, candidate, options));
+  const admitted = results
+    .filter((r): r is Extract<ObservationAdmissionResult, { status: "admitted" }> => r.status === "admitted")
+    .map((r) => r.observation);
+  return { catalog, admitted, results };
+}
+
+function admitObservationWithVerifiedCatalog(
+  catalog: HostSpanCatalog,
+  spanMap: ReadonlyMap<string, IssuedSpanEntry>,
+  candidateInput: GroundedObservationInput,
+  options?: ObservationAdmissionOptions
+): ObservationAdmissionResult {
   const candidate = GroundedObservationInputSchema.parse(candidateInput);
   options?.meter?.charge(1, 256, "grounded observation admission");
   const { exposure } = catalog;
-  const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
-  const mentionFailure = validateMentionSpanAndNumeral(exposure, candidate, spanMap, options);
+  const mentionFailure = validateMentionSpanAndMetadata(exposure, candidate, spanMap, options);
   if (mentionFailure !== null) return mentionFailure;
 
   const mentionSpan = spanMap.get(candidate.mention_span_id)!;
@@ -172,6 +173,7 @@ export function admitGroundedObservation(
 
   const observation = GroundedObservationSchema.parse({
     observation_id: candidate.observation_id,
+    ...(candidate.task_revision === undefined ? {} : { task_revision: candidate.task_revision }),
     workspace_id: exposure.workspace_id,
     root_id: exposure.root_id,
     source_version: exposure.source_version,
@@ -189,32 +191,36 @@ export function admitGroundedObservation(
     temporal_reading: temporal.reading,
     ...(candidate.state_value === undefined ? {} : { state_value: candidate.state_value }),
     ...(candidate.effective_at_iso === undefined ? {} : { effective_at_iso: candidate.effective_at_iso }),
-    ...(candidate.recorded_at !== undefined
-      ? { recorded_at: candidate.recorded_at }
-      : exposure.recorded_at === undefined ? {} : { recorded_at: exposure.recorded_at }),
-    read_target: candidate.read_target ?? defaultReadTarget(exposure)
+    ...(exposure.recorded_at === undefined ? {} : { recorded_at: exposure.recorded_at }),
+    ...(candidate.supersedes_observation_id === undefined ? {} : { supersedes_observation_id: candidate.supersedes_observation_id }),
+    read_target: expectedReadTarget(exposure)
   });
 
   options?.meter?.retain(observation, "admitted grounded observation");
   return { status: "admitted", observation };
 }
 
-function validateMentionSpanAndNumeral(
+/** Language-agnostic check for bare numeric strings lacking any alphabetic referent. */
+export function isBareCountNumeral(text: string): boolean {
+  const normalized = text.trim().replace(/^[([{"'`]+|[.,!?;:\])}"'`]+$/gu, "").trim();
+  if (normalized.length === 0) return true;
+  return /^[\p{N}]+(?:[.,\s-][\p{N}]+)*$/u.test(normalized);
+}
+
+function validateMentionSpanAndMetadata(
   exposure: SourceExposureDescriptor,
   candidate: GroundedObservationInput,
   spanMap: ReadonlyMap<string, IssuedSpanEntry>,
   options?: ObservationAdmissionOptions
 ): (ObservationAdmissionResult & { status: "rejected" }) | null {
-  if (
-    candidate.root_id !== exposure.root_id ||
-    candidate.source_version !== exposure.source_version ||
-    candidate.content_digest !== exposure.content_digest
-  ) {
-    return reject(
-      candidate.observation_id,
-      "version_or_digest_mismatch",
-      `candidate (${candidate.root_id}@${candidate.source_version}) does not match exposure (${exposure.root_id}@${exposure.source_version})`
-    );
+  if (candidate.root_id !== exposure.root_id || candidate.source_version !== exposure.source_version || candidate.content_digest !== exposure.content_digest) {
+    return reject(candidate.observation_id, "version_or_digest_mismatch", `candidate (${candidate.root_id}@${candidate.source_version}) does not match exposure`);
+  }
+  if (candidate.recorded_at !== undefined && candidate.recorded_at !== exposure.recorded_at) {
+    return reject(candidate.observation_id, "exposure_metadata_mismatch", "caller recorded_at contradicts exposure recorded_at");
+  }
+  if (candidate.read_target !== undefined && canonicalJson(candidate.read_target) !== canonicalJson(expectedReadTarget(exposure))) {
+    return reject(candidate.observation_id, "exposure_metadata_mismatch", "caller read_target contradicts exposure metadata");
   }
   const mentionSpan = spanMap.get(candidate.mention_span_id);
   if (mentionSpan === undefined) {
@@ -230,7 +236,7 @@ function validateMentionSpanAndNumeral(
     return reject(candidate.observation_id, "count_summary_rejected", "count_summary observations rejected under policy");
   }
   if ((observationKind !== "count_summary" || options?.reject_bare_count_summary === true) && isBareCountNumeral(mentionSpan.text)) {
-    return reject(candidate.observation_id, "count_numeral_without_referent", `bare count numeral ${JSON.stringify(mentionSpan.text)} lacks a non-numeral referent head`);
+    return reject(candidate.observation_id, "count_numeral_without_referent", `bare count numeral ${JSON.stringify(mentionSpan.text)} lacks a referent`);
   }
   return null;
 }
@@ -242,83 +248,34 @@ function resolveSupportingSpans(
   const spans: IssuedSpanEntry[] = [];
   for (const sSpanId of candidate.supporting_span_ids ?? []) {
     const sSpan = spanMap.get(sSpanId);
-    if (sSpan === undefined) {
-      return reject(candidate.observation_id, "unknown_supporting_span", `supporting span_id ${sSpanId} not in exposure catalog`);
-    }
+    if (sSpan === undefined) return reject(candidate.observation_id, "unknown_supporting_span", `supporting span_id ${sSpanId} not in exposure catalog`);
     spans.push(sSpan);
   }
   return { spans };
-}
-
-function defaultReadTarget(exposure: SourceExposureDescriptor): ObservationReadTarget {
-  return {
-    kind: "pinned_source",
-    workspace_id: exposure.workspace_id,
-    root_id: exposure.root_id,
-    source_version: exposure.source_version,
-    content_digest: exposure.content_digest,
-    ...(exposure.delivery_slot === undefined ? {} : {
-      delivery_id: exposure.delivery_slot.delivery_id,
-      label: exposure.delivery_slot.label
-    })
-  };
-}
-
-/** Admits a batch of candidate observations against one verified host span catalog. */
-export function admitGroundedObservations(
-  catalogInput: HostSpanCatalog,
-  candidates: readonly GroundedObservationInput[],
-  options?: ObservationAdmissionOptions
-): Readonly<{
-  catalog: HostSpanCatalog;
-  admitted: readonly GroundedObservation[];
-  results: readonly ObservationAdmissionResult[];
-}> {
-  const catalog = verifyCatalogBoundToExposure(catalogInput);
-  const results = candidates.map((candidate) => admitGroundedObservation(catalog, candidate, options));
-  const admitted = results
-    .filter((r): r is Extract<ObservationAdmissionResult, { status: "admitted" }> => r.status === "admitted")
-    .map((r) => r.observation);
-  return { catalog, admitted, results };
-}
-
-/** Language-agnostic check for bare numeric strings lacking any alphabetic referent. */
-export function isBareCountNumeral(text: string): boolean {
-  const normalized = text.trim().replace(/^[([{"'`]+|[.,!?;:\])}"'`]+$/gu, "").trim();
-  if (normalized.length === 0) return true;
-  return /^[\p{N}]+(?:[.,\s-][\p{N}]+)*$/u.test(normalized);
 }
 
 function resolveTemporalReading(
   candidate: GroundedObservationInput,
   spanMap: ReadonlyMap<string, IssuedSpanEntry>
 ): Readonly<{ reading: GroundedObservation["temporal_reading"] }> | (ObservationAdmissionResult & { status: "rejected" }) {
-  if (candidate.temporal_reading.kind === "undated") {
-    return { reading: { kind: "undated" } };
-  }
+  if (candidate.temporal_reading.kind === "undated") return { reading: { kind: "undated" } };
   const timeSpan = spanMap.get(candidate.temporal_reading.time_span_id);
-  if (timeSpan === undefined) {
-    return reject(
-      candidate.observation_id,
-      "unknown_supporting_span",
-      `time_span_id ${candidate.temporal_reading.time_span_id} not in exposure catalog`
-    );
-  }
+  if (timeSpan === undefined) return reject(candidate.observation_id, "unknown_supporting_span", `time_span_id ${candidate.temporal_reading.time_span_id} not in catalog`);
+  return { reading: { kind: "interval", start_iso: candidate.temporal_reading.start_iso, end_iso: candidate.temporal_reading.end_iso, time_span: timeSpan } };
+}
+
+function expectedReadTarget(exposure: SourceExposureDescriptor): ObservationReadTarget {
   return {
-    reading: {
-      kind: "interval",
-      start_iso: candidate.temporal_reading.start_iso,
-      end_iso: candidate.temporal_reading.end_iso,
-      time_span: timeSpan
-    }
+    kind: "pinned_source",
+    workspace_id: exposure.workspace_id,
+    root_id: exposure.root_id,
+    source_version: exposure.source_version,
+    content_digest: exposure.content_digest,
+    ...(exposure.delivery_slot === undefined ? {} : { delivery_id: exposure.delivery_slot.delivery_id, label: exposure.delivery_slot.label })
   };
 }
 
-function checkSpanBoundaries(
-  exposure: SourceExposureDescriptor,
-  span: IssuedSpanEntry,
-  observationId: string
-): (ObservationAdmissionResult & { status: "rejected" }) | null {
+function checkSpanBoundaries(exposure: SourceExposureDescriptor, span: IssuedSpanEntry, observationId: string): (ObservationAdmissionResult & { status: "rejected" }) | null {
   if (span.abs_start < exposure.start_byte || span.abs_end > exposure.end_byte || span.rel_end <= span.rel_start) {
     return reject(observationId, "span_outside_exposure", `span ${span.span_id} lies outside exposure byte range`);
   }
@@ -329,18 +286,11 @@ function checkSpanBoundaries(
   return null;
 }
 
-function reject(
-  observationId: string,
-  reason: ObservationAdmissionRefusalReason,
-  detail: string
-): ObservationAdmissionResult & { status: "rejected" } {
+function reject(observationId: string, reason: ObservationAdmissionRefusalReason, detail: string): ObservationAdmissionResult & { status: "rejected" } {
   return { status: "rejected", observation_id: observationId, reason, detail };
 }
 
-function emitStructuralSpans(
-  text: string,
-  emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void
-): void {
+function emitStructuralSpans(text: string, emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void): void {
   let lineStart = 0;
   while (lineStart <= text.length) {
     const newline = text.indexOf("\n", lineStart);
@@ -357,12 +307,7 @@ function emitStructuralSpans(
   }
 }
 
-function emitPunctuationClauses(
-  text: string,
-  sentStart: number,
-  sentEnd: number,
-  emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void
-): void {
+function emitPunctuationClauses(text: string, sentStart: number, sentEnd: number, emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void): void {
   const body = text.slice(sentStart, sentEnd).replace(/[.!?\u3002\uff01\uff1f]+$/u, "");
   const bodyEnd = sentStart + body.length;
   let clauseStart = 0;

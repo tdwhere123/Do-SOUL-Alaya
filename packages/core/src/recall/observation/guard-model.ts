@@ -3,6 +3,7 @@ import type { PremiseGuardExpr, QualificationTruth } from "@do-soul/alaya-protoc
 const EXACT_GUARD_VARIABLE_LIMIT = 6;
 
 export type ThreeValuedTruth = "true" | "false" | "unknown";
+type ConstraintSatisfiability = "proven_satisfiable" | "proven_unsatisfiable" | "unknown";
 
 export type GuardWorldModel =
   | Readonly<{
@@ -14,11 +15,9 @@ export type GuardWorldModel =
       mode: "sound_interval_only";
       variables: readonly string[];
       forcedLiterals: ReadonlyMap<string, boolean>;
-      constraintsSatisfiable: boolean;
-      allConstraintsForcedTrue: boolean;
+      constraintSatisfiability: ConstraintSatisfiability;
     }>;
 
-/** Collects all distinct Boolean var_id names referenced across a set of PremiseGuardExpr trees. */
 function collectGuardVariables(exprs: readonly PremiseGuardExpr[]): readonly string[] {
   const vars = new Set<string>();
   const visit = (expr: PremiseGuardExpr): void => {
@@ -67,8 +66,7 @@ export function evalGuard3(expr: PremiseGuardExpr, forcedLiterals: ReadonlyMap<s
     }
     case "not": {
       const inner = evalGuard3(expr.arg, forcedLiterals);
-      if (inner === "unknown") return "unknown";
-      return inner === "true" ? "false" : "true";
+      return inner === "unknown" ? "unknown" : inner === "true" ? "false" : "true";
     }
     case "and": {
       let hasUnknown = false;
@@ -118,36 +116,31 @@ export function prepareGuardWorldModel(
       mode: "sound_interval_only",
       variables,
       forcedLiterals: new Map(),
-      constraintsSatisfiable: false,
-      allConstraintsForcedTrue: false
+      constraintSatisfiability: "proven_unsatisfiable"
     };
   }
   const constraintValues = constraints.map((c) => evalGuard3(c, forced));
-  const constraintsSatisfiable = !constraintValues.includes("false");
-  const allConstraintsForcedTrue = constraintValues.every((v) => v === "true");
+  const constraintSatisfiability: ConstraintSatisfiability = constraintValues.includes("false")
+    ? "proven_unsatisfiable"
+    : constraintValues.every((v) => v === "true")
+      ? "proven_satisfiable"
+      : "unknown";
   return {
     mode: "sound_interval_only",
     variables,
     forcedLiterals: forced,
-    constraintsSatisfiable,
-    allConstraintsForcedTrue
+    constraintSatisfiability
   };
 }
 
 /** Evaluates a QualificationTruth in one concrete Boolean world. */
-export function resolveTruthInWorld(
-  truth: QualificationTruth,
-  assignment: ReadonlyMap<string, boolean>
-): ThreeValuedTruth {
+export function resolveTruthInWorld(truth: QualificationTruth, assignment: ReadonlyMap<string, boolean>): ThreeValuedTruth {
   if (typeof truth === "string") return truth;
   return evalGuard(truth.guard, assignment) ? "true" : "false";
 }
 
 /** Evaluates a QualificationTruth conservatively under partial forced literals. */
-export function resolveTruthConservative(
-  truth: QualificationTruth,
-  forcedLiterals: ReadonlyMap<string, boolean>
-): ThreeValuedTruth {
+export function resolveTruthConservative(truth: QualificationTruth, forcedLiterals: ReadonlyMap<string, boolean>): ThreeValuedTruth {
   if (typeof truth === "string") return truth;
   return evalGuard3(truth.guard, forcedLiterals);
 }
@@ -155,7 +148,6 @@ export function resolveTruthConservative(
 function extractForcedLiterals(constraints: readonly PremiseGuardExpr[]): Map<string, boolean> | null {
   const forced = new Map<string, boolean>();
   let contradiction = false;
-
   const assignUnit = (expr: PremiseGuardExpr): void => {
     if (contradiction) return;
     if (expr.op === "const") {
@@ -178,7 +170,6 @@ function extractForcedLiterals(constraints: readonly PremiseGuardExpr[]): Map<st
       for (const child of expr.args) assignUnit(child);
     }
   };
-
   for (const constraint of constraints) assignUnit(constraint);
   return contradiction ? null : forced;
 }
