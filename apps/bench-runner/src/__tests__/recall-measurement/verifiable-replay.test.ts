@@ -373,6 +373,36 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
     gold: PET_RUBRIC,
     prediction: "Oliver, Luna, and Bailey belong to Melanie, while Max belongs to Alice."
   }).structured_set_count_verdict).toBe("pass");
+  const wereOwned = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver. Luna and Bailey were owned by Alice."
+  });
+  expect(wereOwned.structured_set_count_verdict).toBe("fail");
+  expect(wereOwned.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Luna", "wrong_subject:Bailey"]));
+  const ownedBy = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver. Luna and Bailey owned by Alice."
+  });
+  expect(ownedBy.structured_set_count_verdict).toBe("fail");
+  expect(ownedBy.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Luna", "wrong_subject:Bailey"]));
+  const coordinated = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Oliver belongs to Melanie and Luna and Bailey belong to Alice."
+  });
+  expect(coordinated.structured_set_count_verdict).toBe("fail");
+  expect(coordinated.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Luna", "wrong_subject:Bailey"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, and Bailey (Charlie)."
+  }).structured_reasons.some((row) => row === "extra_entity:Charlie")).toBe(true);
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, and Bailey (not Charlie)."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, and Bailey (Alice has Max)."
+  }).structured_set_count_verdict).toBe("pass");
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {

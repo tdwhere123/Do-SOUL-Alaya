@@ -11,16 +11,20 @@ export type PolarityItem = {
   readonly negated: boolean;
 };
 
-const OWNER_VERB = String.raw`has|have|had|hosted|owns|owned|named|got|gets|get|received|brought|adopted|keeps|kept`;
-const POST_OWNER = String.raw`belong(?:s|ed)?\s+to|owned\s+by|hosted\s+by|adopted\s+by|kept\s+by`;
+export const OWNER_VERB = String.raw`has|have|had|owns|got|gets|get|received|brought|keeps|(?:hosted|owned|adopted|kept|named)(?!\s+by\b)`;
+export const POST_OWNER = String.raw`belong(?:s|ed)?\s+to|(?:(?:is|are|was|were|be|been)\s+)?(?:owned|hosted|adopted|kept)\s+by`;
 const PERSON = String.raw`[\p{L}][\p{L}'-]*`;
 const OWNER_SPLIT = new RegExp(
-  String.raw`(?:[,;]|\b(?:while|whereas|but|and)\s+)\s*(?=${PERSON}(?:'s\b|\s+(?:${OWNER_VERB})\b))|(?:[,;]|\b(?:while|whereas|but)\s+)\s*(?=${PERSON}\s+(?:${POST_OWNER})\b)`,
+  [
+    String.raw`(?:[,;]|\b(?:while|whereas|but|and)\s+)\s*(?=${PERSON}(?:'s\b|\s+(?:${OWNER_VERB})\b))`,
+    String.raw`(?:[,;]|\b(?:while|whereas|but)\s+)\s*(?=${PERSON}(?:\s*(?:,\s*|\s+and\s+)\s*${PERSON})*\s+(?:${POST_OWNER})\b)`,
+    String.raw`(?<=(?:${POST_OWNER})\s+${PERSON})(?:\s*,\s*|\s+)(?:and|but|while|whereas)\s+`
+  ].join("|"),
   "giu"
 );
 const POST_OWNER_SPAN = new RegExp(String.raw`\b(?:${POST_OWNER})\s+[\p{L}][\p{L}'-]*\b`, "giu");
 
-function peelParens(text: string): { readonly host: string; readonly inner: readonly string[] } {
+export function peelParens(text: string): { readonly host: string; readonly inner: readonly string[] } {
   const inner: string[] = [];
   const host = text.replaceAll(/\(([^)]*)\)/gu, (_all, body: string) => {
     inner.push(body);
@@ -34,6 +38,13 @@ export function splitSentences(text: string): string[] {
     .flatMap((part) => part.split(/\n+/u))
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
+}
+
+export function splitOwnerClauses(text: string): string[] {
+  return splitSentences(text).flatMap((sentence) => {
+    OWNER_SPLIT.lastIndex = 0;
+    return sentence.split(OWNER_SPLIT).map((row) => row.trim()).filter((row) => row.length > 0);
+  });
 }
 
 export function splitAttributionClauses(text: string): string[] {
@@ -51,13 +62,17 @@ export function hasToken(haystack: string, needle: string): boolean {
   return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "iu").test(haystack);
 }
 
-function splitList(text: string): string[] {
+export function splitList(text: string): string[] {
   return text.split(/\s*,\s*|\s+and\s+|\s+&\s+/iu)
     .map((part) => part.replace(/^(?:and|&)\s+/iu, "").trim())
     .filter((part) => part.length > 0);
 }
 
-function listTail(sentence: string): string {
+export function isNegated(text: string): boolean {
+  return NEGATION.test(text);
+}
+
+export function listTail(sentence: string): string {
   const colon = sentence.indexOf(":");
   if (colon >= 0) return sentence.slice(colon + 1);
   const named = /\bnamed\s+(.+)$/iu.exec(sentence);
