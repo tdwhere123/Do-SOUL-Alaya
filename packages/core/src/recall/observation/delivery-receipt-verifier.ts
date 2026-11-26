@@ -26,7 +26,7 @@ import {
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { mergeVersionedPhysicalIntervals, versionedPinKey } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
-import { hasInformativeTaskAnswerBound } from "./task-answer-resolution.js";
+import { revokeCertifiedReduction } from "./task-answer-resolution.js";
 import {
   findUnopenedMatchingDirectoryClues,
   planTaskObservations,
@@ -464,20 +464,11 @@ function applyPostDecodeRevocation(
   disclosureInvalid: boolean, hasDroppedEdgeOrGuard: boolean, hasDroppedObs: boolean
 ): TaskEvidenceReduction {
   if (!hasInvalidation) return reduction;
-  const assumptions = [...reduction.certificate_assumptions];
-  if (disclosureInvalid && !assumptions.includes("scope_invalidated:disclosure_decode_failed")) assumptions.push("scope_invalidated:disclosure_decode_failed");
-  if (hasDroppedObs && !assumptions.includes("scope_invalidated:dropped_or_stale_observations")) assumptions.push("scope_invalidated:dropped_or_stale_observations");
-  if (hasDroppedEdgeOrGuard && !assumptions.includes("scope_invalidated:dropped_edge_or_guard")) assumptions.push("scope_invalidated:dropped_edge_or_guard");
-  const nextStatus = reduction.semantic_status === "certified_complete" ? "partial_with_bounds" : reduction.semantic_status;
-  const nextBounds = { min: reduction.task_answer_bounds.min, max: "unbounded" as const };
-  return {
-    ...reduction,
-    semantic_status: nextStatus,
-    scope_status: "open",
-    task_answer_bounds: nextBounds,
-    has_informative_bound: hasInformativeTaskAnswerBound(taskEvidence.contract.objective, nextStatus, nextBounds),
-    certificate_assumptions: assumptions
-  };
+  const extra: string[] = [];
+  if (disclosureInvalid) extra.push("scope_invalidated:disclosure_decode_failed");
+  if (hasDroppedObs) extra.push("scope_invalidated:dropped_or_stale_observations");
+  if (hasDroppedEdgeOrGuard) extra.push("scope_invalidated:dropped_edge_or_guard");
+  return revokeCertifiedReduction(reduction, taskEvidence.contract.objective, extra);
 }
 
 function computeMergedByteLength(intervals: readonly PhysicalByteInterval[], defaultWorkspaceId: string): number {
