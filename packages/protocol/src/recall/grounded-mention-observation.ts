@@ -226,7 +226,8 @@ export type ObservationKind = z.infer<typeof ObservationKindSchema>;
 export const TemporalReadingInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("undated") }).strict(),
   z.object({
-    kind: z.literal("interval"), start_iso: ObservationInstantStringSchema, end_iso: ObservationInstantStringSchema, time_span_id: BoundedIdSchema
+    kind: z.literal("interval"), start_iso: ObservationInstantStringSchema, end_iso: ObservationInstantStringSchema, time_span_id: BoundedIdSchema,
+    caller_time_quote: z.string().max(65536).optional()
   }).strict().superRefine((value, ctx) => {
     const cmp = compareObservationInstants(value.start_iso, value.end_iso);
     if (cmp === undefined || cmp > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "temporal reading start_iso must be <= end_iso", path: ["end_iso"] });

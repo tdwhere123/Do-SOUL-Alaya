@@ -339,6 +339,12 @@ export {
   type VerifyMultimodalBundleInput
 } from "./recall/observation/multimodal-simulation-verifier.js";
 export {
+  projectExposureWindowCandidate,
+  type ExposureWindowProjectionOptions,
+  type ProjectedExposureWindowCandidate,
+  type ProjectedExposureWindowFragment
+} from "./recall/observation/physical-interval-coverage.js";
+export {
   verifyDecodedDeliveryEvidence,
   type VerifyDecodedDeliveryEvidenceInput
 } from "./recall/observation/delivery-receipt-verifier.js";

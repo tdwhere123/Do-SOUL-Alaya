@@ -74,13 +74,14 @@ type ExtractedWireDelivery = Readonly<{
   directory_entries: readonly DirectoryClueEntry[];
   disclosure_invalid: boolean;
   disclosure_error?: string;
+  unpinned_public_passage?: boolean;
 }>;
 
 /** Reconstructs delivered bytes strictly from decoded wire surfaces, verifies UTF-8 spans, and mints TaskDeliveryReceipt. */
 export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEvidenceInput): TaskDeliveryReceipt {
   const startedAt = performance.now();
   const extracted = isPassageWire(input.wire)
-    ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, input.companion_projection_options)
+    ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, input.companion_projection_options, input.task_evidence.observations)
     : extractOrdinaryWire(input.wire, input.workspace_id);
 
   const byPin = indexFragmentsByPin(extracted.fragments, input.workspace_id);
@@ -97,15 +98,16 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
   );
 
   const deliveredIntervals: PhysicalByteInterval[] = extracted.fragments.map((f) => ({
-    workspace_id: f.workspace_id,
-    root_id: f.root_id,
-    source_version: f.source_version,
-    content_digest: f.content_digest,
-    start_byte: f.start_byte,
-    end_byte: f.end_byte
+    workspace_id: f.workspace_id, root_id: f.root_id, source_version: f.source_version, content_digest: f.content_digest,
+    start_byte: f.start_byte, end_byte: f.end_byte
   }));
+  const unpinnedPublic = extracted.unpinned_public_passage === true;
+  const forcedOpen = extracted.disclosure_invalid
+    ? { status: "open" as const, reason: extracted.disclosure_error ?? "disclosure_decode_failed" }
+    : unpinnedPublic ? { status: "open" as const, reason: "public_passage_without_source_target" } : undefined;
   const hasInvalidation = extracted.disclosure_invalid || droppedObsIds.length > 0 ||
-    droppedEq > 0 || droppedDiff > 0 || droppedGuards > 0;
+    droppedEq > 0 || droppedDiff > 0 || droppedGuards > 0 ||
+    (unpinnedPublic && input.task_evidence.scope_certificate?.status === "exhausted_under_contract");
 
   let reduction = reduceTaskEvidence({
     contract: input.task_evidence.contract,
@@ -113,8 +115,7 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
     equality_edges: recoverableEq,
     difference_edges: recoverableDiff,
     guard_constraints: recoverableGuards,
-    ...(extracted.disclosure_invalid
-      ? { scope_certificate: { status: "open", reason: extracted.disclosure_error ?? "disclosure_decode_failed" } }
+    ...(forcedOpen !== undefined ? { scope_certificate: forcedOpen }
       : input.task_evidence.scope_certificate === undefined ? {} : { scope_certificate: input.task_evidence.scope_certificate }),
     delivered_intervals: deliveredIntervals,
     exposures: extracted.exposures,
@@ -122,7 +123,7 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
     unread_span_count: extracted.unread_spans.length
   });
   reduction = applyPostDecodeRevocation(reduction, input.task_evidence, hasInvalidation, extracted.disclosure_invalid,
-    droppedEq + droppedDiff + droppedGuards > 0, droppedObsIds.length > 0);
+    droppedEq + droppedDiff + droppedGuards > 0, droppedObsIds.length > 0, unpinnedPublic);
 
   const plan = planTaskObservations({
     contract: input.task_evidence.contract,
@@ -131,6 +132,7 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
     exposures: extracted.exposures,
     unread_spans: extracted.unread_spans,
     directory_entries: extracted.directory_entries,
+    equality_edges: recoverableEq,
     ...(input.task_evidence.session === undefined ? {} : { session: input.task_evidence.session })
   });
 
@@ -149,19 +151,11 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
 }
 
 function buildFinalDeliveryReceipt(args: Readonly<{
-  input: VerifyDecodedDeliveryEvidenceInput;
-  extracted: ExtractedWireDelivery;
-  recoverableObs: readonly GroundedObservation[];
-  recoverableEq: readonly GroundedEqualityEdge[];
-  recoverableDiff: readonly GroundedDifferenceEdge[];
-  droppedObsIds: readonly string[];
-  unopenedLabels: readonly string[];
-  reduction: TaskEvidenceReduction;
-  plan: ReturnType<typeof planTaskObservations>;
-  wireBytes: number;
-  intervalUnionBytes: number;
-  verifyMs: number;
-  totalMs: number;
+  input: VerifyDecodedDeliveryEvidenceInput; extracted: ExtractedWireDelivery;
+  recoverableObs: readonly GroundedObservation[]; recoverableEq: readonly GroundedEqualityEdge[];
+  recoverableDiff: readonly GroundedDifferenceEdge[]; droppedObsIds: readonly string[];
+  unopenedLabels: readonly string[]; reduction: TaskEvidenceReduction;
+  plan: ReturnType<typeof planTaskObservations>; wireBytes: number; intervalUnionBytes: number; verifyMs: number; totalMs: number;
 }>): TaskDeliveryReceipt {
   const { input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds, unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs } = args;
   const receiptBody = {
@@ -196,16 +190,12 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     certificate_assumptions: reduction.certificate_assumptions,
     stage_timings_ms: { ...input.stage_timings_ms, verify_ms: verifyMs, total_ms: totalMs },
     resource_vector: {
-      ...input.resource_vector,
-      wire_bytes: wireBytes,
+      ...input.resource_vector, wire_bytes: wireBytes,
       delivered_slot_count: input.resource_vector.delivered_slot_count ?? extracted.delivered_slot_count,
       interval_union_bytes: intervalUnionBytes
     }
   };
-  return TaskDeliveryReceiptSchema.parse({
-    ...receiptBody,
-    receipt_digest: fieldContractSha256(canonicalJson(receiptBody))
-  });
+  return TaskDeliveryReceiptSchema.parse({ ...receiptBody, receipt_digest: fieldContractSha256(canonicalJson(receiptBody)) });
 }
 
 function isPassageWire(wire: SoulMemorySearchResponseWire | SoulRecallPassageResponse): wire is SoulRecallPassageResponse {
@@ -313,7 +303,8 @@ function extractPassageWire(
   passage: SoulRecallPassageResponse,
   companionWire: SoulMemorySearchResponseWire | undefined,
   workspaceId: string,
-  companionProjectionOptions?: ProjectPassageRecallOptions
+  companionProjectionOptions: ProjectPassageRecallOptions | undefined,
+  taskObservations: readonly GroundedObservation[]
 ): ExtractedWireDelivery {
   const directoryEntries: DirectoryClueEntry[] = (passage.directory ?? []).map((dir) => ({
     label: dir.label, line: dir.line, delivery_id: passage.delivery_id, workspace_id: workspaceId,
@@ -332,19 +323,14 @@ function extractPassageWire(
   const fragments: DeliveredByteFragment[] = [];
   const exposures: SourceExposureDescriptor[] = [];
   const unreadSpans: UnreadSpanHint[] = [];
-  let disclosureInvalid = false;
-  let disclosureError: string | undefined;
+  let disclosureInvalid = false, disclosureError: string | undefined, unpinnedPublicPassage = false;
   for (let i = 0; i < passage.items.length; i += 1) {
     const item = passage.items[i]!;
     if (item.kind !== "source_passage") continue;
-    const compTarget = companionWire?.results[(item.rank ?? i + 1) - 1]?.target;
-    const pin = item.source_target !== undefined
-      ? { workspace_id: compTarget?.kind === "source_evidence" ? compTarget.workspace_id : workspaceId,
-          root_id: item.source_target.root_id, source_version: item.source_target.source_version, content_digest: item.source_target.content_digest }
-      : compTarget?.kind === "source_evidence"
-        ? { workspace_id: compTarget.workspace_id, root_id: compTarget.root_id, source_version: compTarget.source_version, content_digest: compTarget.content_digest }
-        : undefined;
-    if (pin === undefined) { disclosureInvalid = true; disclosureError = "passage_source_pin_unbound"; continue; }
+    const resolved = resolvePassageItemPin(item, passage, companionWire, workspaceId, i, taskObservations);
+    if ("error" in resolved) { disclosureInvalid = true; disclosureError = resolved.error; continue; }
+    if (resolved.unpinned) unpinnedPublicPassage = true;
+    const { pin } = resolved;
     if (item.payload_available) {
       for (const frag of item.fragments) {
         const bytes = Buffer.from(frag.text, "utf8");
@@ -367,20 +353,53 @@ function extractPassageWire(
     encoder_id: "passage_v1", delivery_id: passage.delivery_id, delivered_slot_count: passage.items.length,
     within_budget_rows: compCheck?.withinBudget ?? true, fragments, exposures, unread_spans: unreadSpans,
     directory_entries: directoryEntries, disclosure_invalid: disclosureInvalid,
-    ...(disclosureError === undefined ? {} : { disclosure_error: disclosureError })
+    ...(disclosureError === undefined ? {} : { disclosure_error: disclosureError }),
+    ...(unpinnedPublicPassage ? { unpinned_public_passage: true } : {})
   };
 }
 
-function indexFragmentsByPin(
-  fragments: readonly DeliveredByteFragment[],
-  defaultWorkspaceId: string
-): Map<string, readonly DeliveredByteFragment[]> {
+type PassagePin = Readonly<{ workspace_id: string; root_id: string; source_version: string; content_digest: string }>;
+
+function resolvePassageItemPin(
+  item: Extract<SoulRecallPassageResponse["items"][number], { kind: "source_passage" }>,
+  passage: SoulRecallPassageResponse,
+  companionWire: SoulMemorySearchResponseWire | undefined,
+  workspaceId: string, index: number, taskObservations: readonly GroundedObservation[]
+): Readonly<{ pin: PassagePin; unpinned?: true }> | Readonly<{ error: string }> {
+  const compTarget = companionWire?.results[(item.rank ?? index + 1) - 1]?.target;
+  if (item.source_target !== undefined) {
+    return { pin: {
+      workspace_id: compTarget?.kind === "source_evidence" ? compTarget.workspace_id : workspaceId,
+      root_id: item.source_target.root_id, source_version: item.source_target.source_version, content_digest: item.source_target.content_digest
+    } };
+  }
+  if (compTarget?.kind === "source_evidence") {
+    return { pin: { workspace_id: compTarget.workspace_id, root_id: compTarget.root_id, source_version: compTarget.source_version, content_digest: compTarget.content_digest } };
+  }
+  if (companionWire !== undefined) return { error: "passage_source_pin_unbound" };
+  const pins = new Map<string, PassagePin>();
+  for (const obs of taskObservations) {
+    const rt = obs.read_target;
+    if (rt?.kind !== "pinned_source" || rt.delivery_id !== passage.delivery_id || rt.label !== item.label) continue;
+    pins.set(canonicalJson([obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest]),
+      { workspace_id: obs.workspace_id, root_id: obs.root_id, source_version: obs.source_version, content_digest: obs.content_digest });
+  }
+  if (pins.size > 1) return { error: "conflicting_public_slot_pins" };
+  if (pins.size === 1) return { pin: [...pins.values()][0]!, unpinned: true };
+  return {
+    pin: {
+      workspace_id: workspaceId, root_id: `slot:${passage.delivery_id}:${item.label ?? String(index + 1)}`,
+      source_version: "v1", content_digest: fieldContractSha256(item.fragments.map((f) => f.text).join(""))
+    },
+    unpinned: true
+  };
+}
+
+function indexFragmentsByPin(fragments: readonly DeliveredByteFragment[], defaultWorkspaceId: string): Map<string, readonly DeliveredByteFragment[]> {
   const map = new Map<string, DeliveredByteFragment[]>();
   for (const frag of fragments) {
     const key = versionedPinKey(frag, defaultWorkspaceId);
-    const list = map.get(key) ?? [];
-    list.push(frag);
-    map.set(key, list);
+    const list = map.get(key) ?? []; list.push(frag); map.set(key, list);
   }
   for (const list of map.values()) list.sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
   return map;
@@ -436,39 +455,32 @@ function partitionObservations(
 function partitionEdges<T extends GroundedEqualityEdge | GroundedDifferenceEdge>(
   edges: readonly T[], obsIdSet: ReadonlySet<string>, byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>, defaultWorkspaceId: string
 ): Readonly<{ recoverable: readonly T[]; droppedCount: number }> {
-  const recoverable: T[] = [];
-  let droppedCount = 0;
-  for (const edge of edges) {
-    if (obsIdSet.has(edge.left_observation_id) && obsIdSet.has(edge.right_observation_id) &&
-      edge.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId))) recoverable.push(edge);
-    else droppedCount += 1;
-  }
-  return { recoverable, droppedCount };
+  const recoverable = edges.filter((edge) => obsIdSet.has(edge.left_observation_id) && obsIdSet.has(edge.right_observation_id) &&
+    edge.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId)));
+  return { recoverable, droppedCount: edges.length - recoverable.length };
 }
 
 function partitionGuards(
   constraints: readonly GuardConstraint[], byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>, defaultWorkspaceId: string
 ): Readonly<{ recoverable: readonly GuardConstraint[]; droppedCount: number }> {
-  const recoverable: GuardConstraint[] = [];
-  let droppedCount = 0;
-  for (const gc of constraints) {
-    if (gc.provenance.kind === "contract_prior" || gc.provenance.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId))) {
-      recoverable.push(gc);
-    } else droppedCount += 1;
-  }
-  return { recoverable, droppedCount };
+  const recoverable = constraints.filter((gc) =>
+    gc.provenance.kind === "contract_prior" || gc.provenance.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId)));
+  return { recoverable, droppedCount: constraints.length - recoverable.length };
 }
 
 function applyPostDecodeRevocation(
   reduction: TaskEvidenceReduction, taskEvidence: RecallTaskEvidenceContext, hasInvalidation: boolean,
-  disclosureInvalid: boolean, hasDroppedEdgeOrGuard: boolean, hasDroppedObs: boolean
+  disclosureInvalid: boolean, hasDroppedEdgeOrGuard: boolean, hasDroppedObs: boolean, unpinnedPublicPassage: boolean
 ): TaskEvidenceReduction {
   if (!hasInvalidation) return reduction;
   const extra: string[] = [];
   if (disclosureInvalid) extra.push("scope_invalidated:disclosure_decode_failed");
   if (hasDroppedObs) extra.push("scope_invalidated:dropped_or_stale_observations");
   if (hasDroppedEdgeOrGuard) extra.push("scope_invalidated:dropped_edge_or_guard");
-  return revokeCertifiedReduction(reduction, taskEvidence.contract.objective, extra);
+  if (unpinnedPublicPassage && taskEvidence.scope_certificate?.status === "exhausted_under_contract") {
+    extra.push("scope_invalidated:unpinned_public_passage");
+  }
+  return extra.length === 0 ? reduction : revokeCertifiedReduction(reduction, taskEvidence.contract.objective, extra);
 }
 
 function computeMergedByteLength(intervals: readonly PhysicalByteInterval[], defaultWorkspaceId: string): number {

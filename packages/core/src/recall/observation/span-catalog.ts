@@ -26,6 +26,7 @@ export type SpanCatalogOptions = Readonly<{
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
+  allow_ungrounded_temporal_span?: boolean;
   meter?: SourceSemanticResourceLedger;
 }>;
 
@@ -148,6 +149,7 @@ export function admitGroundedObservations(
   const catalog = verifyCatalogBoundToExposure(catalogInput);
   const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
   const results = candidates.map((candidate) => admitObservationWithVerifiedCatalog(catalog, spanMap, candidate, options));
+  applyDisjointSiblingTemporalLocality(catalog, results, candidates, options);
   const admitted = results
     .filter((r): r is Extract<ObservationAdmissionResult, { status: "admitted" }> => r.status === "admitted")
     .map((r) => r.observation);
@@ -169,7 +171,7 @@ function admitObservationWithVerifiedCatalog(
   const mentionSpan = spanMap.get(candidate.mention_span_id)!;
   const supporting = resolveSupportingSpans(candidate, spanMap);
   if ("reason" in supporting) return supporting;
-  const temporal = resolveTemporalReading(candidate, spanMap);
+  const temporal = resolveTemporalReading(candidate, spanMap, mentionSpan, options);
   if ("reason" in temporal) return temporal;
 
   const observation = GroundedObservationSchema.parse({
@@ -339,12 +341,75 @@ function resolveSupportingSpans(
 
 function resolveTemporalReading(
   candidate: GroundedObservationInput,
-  spanMap: ReadonlyMap<string, IssuedSpanEntry>
+  spanMap: ReadonlyMap<string, IssuedSpanEntry>,
+  mentionSpan: IssuedSpanEntry,
+  options?: ObservationAdmissionOptions
 ): Readonly<{ reading: GroundedObservation["temporal_reading"] }> | (ObservationAdmissionResult & { status: "rejected" }) {
   if (candidate.temporal_reading.kind === "undated") return { reading: { kind: "undated" } };
   const timeSpan = spanMap.get(candidate.temporal_reading.time_span_id);
   if (timeSpan === undefined) return reject(candidate.observation_id, "unknown_supporting_span", `time_span_id ${candidate.temporal_reading.time_span_id} not in catalog`);
+  if (options?.allow_ungrounded_temporal_span !== true) {
+    const quote = candidate.temporal_reading.caller_time_quote;
+    if (quote !== undefined) {
+      const trimmed = quote.trim();
+      if (trimmed.length === 0 || !timeSpan.text.includes(quote) ||
+        (timeSpan.span_id === mentionSpan.span_id && trimmed === mentionSpan.text.trim())) {
+        return { reading: { kind: "undated" } };
+      }
+    }
+  }
   return { reading: { kind: "interval", start_iso: candidate.temporal_reading.start_iso, end_iso: candidate.temporal_reading.end_iso, time_span: timeSpan } };
+}
+
+function applyDisjointSiblingTemporalLocality(
+  catalog: HostSpanCatalog,
+  results: ObservationAdmissionResult[],
+  candidates: readonly GroundedObservationInput[],
+  options?: ObservationAdmissionOptions
+): void {
+  if (options?.allow_ungrounded_temporal_span === true) return;
+  const admittedIdx: number[] = [];
+  for (let i = 0; i < results.length; i += 1) if (results[i]!.status === "admitted") admittedIdx.push(i);
+  if (admittedIdx.length < 2) return;
+  const overlaps = (a: IssuedSpanEntry, b: IssuedSpanEntry): boolean =>
+    Math.max(a.rel_start, b.rel_start) < Math.min(a.rel_end, b.rel_end);
+  const disjoint = (a: IssuedSpanEntry, b: IssuedSpanEntry): boolean =>
+    Math.max(a.rel_start, b.rel_start) >= Math.min(a.rel_end, b.rel_end);
+  const quoteOf = (id: string): string | undefined => {
+    const c = candidates.find((x) => x.observation_id === id);
+    return c !== undefined && c.temporal_reading.kind === "interval" ? c.temporal_reading.caller_time_quote : undefined;
+  };
+  const exposureBytes = Buffer.from(catalog.exposure.text, "utf8");
+  for (const idx of admittedIdx) {
+    const result = results[idx]!;
+    if (result.status !== "admitted" || result.observation.temporal_reading.kind !== "interval") continue;
+    const obs = result.observation;
+    const timeSpan = obs.temporal_reading.time_span;
+    const mention = obs.mention_span;
+    const siblings: GroundedObservation[] = [];
+    for (const otherIdx of admittedIdx) {
+      if (otherIdx === idx) continue;
+      const other = results[otherIdx]!;
+      if (other.status === "admitted" && disjoint(mention, other.observation.mention_span)) siblings.push(other.observation);
+    }
+    if (siblings.length === 0) continue;
+    const overlappingSiblings = siblings.filter((s) => overlaps(timeSpan, s.mention_span));
+    let downgrade = overlappingSiblings.length > 0 && !overlaps(timeSpan, mention);
+    const quote = quoteOf(obs.observation_id);
+    if (!downgrade && quote !== undefined && overlaps(timeSpan, mention) && overlappingSiblings.length > 0) {
+      const t0 = timeSpan.rel_start, t1 = timeSpan.rel_end;
+      const masked = Buffer.from(exposureBytes.subarray(t0, t1));
+      for (const sib of overlappingSiblings) {
+        const s0 = Math.max(sib.mention_span.rel_start, t0) - t0;
+        const s1 = Math.min(sib.mention_span.rel_end, t1) - t0;
+        if (s1 > s0) masked.fill(0x20, s0, s1);
+      }
+      if (!masked.toString("utf8").includes(quote)) downgrade = true;
+    }
+    if (!downgrade) continue;
+    const undated = GroundedObservationSchema.parse({ ...obs, temporal_reading: { kind: "undated" } });
+    results[idx] = { status: "admitted", observation: undated };
+  }
 }
 
 function expectedReadTarget(exposure: SourceExposureDescriptor): ObservationReadTarget {

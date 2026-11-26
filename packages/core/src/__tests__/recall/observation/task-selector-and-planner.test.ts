@@ -3,9 +3,11 @@ import {
 } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
 import {
-  admitGroundedDifferenceEdge, admitGroundedEqualityEdge, admitGroundedObservation, advanceTaskObservationSession,
-  checkObservationReservation, computeActionKey, createTaskObservationSession, planTaskObservations, reduceTaskEvidence,
-  requireHostSpan, selectJointIntervalUnionPack, thresholdCountingStateCount
+  admitGroundedDifferenceEdge, admitGroundedEqualityEdge, admitGroundedObservation, admitGroundedObservations,
+  advanceTaskObservationSession, checkObservationReservation, computeActionKey, createTaskObservationSession,
+  planTaskObservations, projectExposureWindowCandidate, reduceTaskEvidence, requireHostSpan,
+  selectJointIntervalUnionPack, thresholdCountingStateCount, verifyDecodedDeliveryEvidence,
+  type ExposureWindowProjectionOptions, type ProjectedExposureWindowCandidate, type ProjectedExposureWindowFragment
 } from "../../../index.js";
 import { admitObs, catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
 
@@ -317,5 +319,202 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     const red2 = reduceTaskEvidence({ contract, observations: [alexObs, mikeDated], exposures, directory_entries: dir });
     const plan2 = planTaskObservations({ contract, reduction: red2, observations: [alexObs, mikeDated], exposures, directory_entries: dir, session: sess });
     expect(plan2.gaps[0]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "R20" });
+  });
+
+  it("60159905: grounds disjoint temporal spans, ranks R23 then R18, and windows multi-KB opens into the 1093 B pack", () => {
+    const padTo = (prefix: string, total: number): string => prefix + "x".repeat(Math.max(0, total - Buffer.byteLength(prefix, "utf8")));
+    const r02Text = "At Alex's place yesterday we had a potluck, and also at Mike's place I want to go to a BBQ and football. I've also had a great experience with BBQ.";
+    const r02 = makeExp("p1-r02", r02Text, "del-r02", "R02");
+    const page1 = [
+      makeExp("p1-r01", "User: We planned a costume party with neighbors.", "del-r01", "R01"),
+      r02,
+      makeExp("p1-r03", padTo("User: We hosted a huge birthday party with games and cake. ", 2052), "del-r03", "R03"),
+      makeExp("p1-r04", "User: Another block party recap from last summer.", "del-r04", "R04"),
+      makeExp("p1-r05", "User: Office party notes and seating chart.", "del-r05", "R05"),
+      makeExp("p1-r06", "User: Graduation party photos from the backyard.", "del-r06", "R06"),
+      makeExp("p1-r07", "User: Housewarming party playlist drafts.", "del-r07", "R07"),
+      makeExp("p1-r08", "User: Holiday party shopping list.", "del-r08", "R08"),
+      makeExp("p1-r09", "User: Surprise party invitation wording.", "del-r09", "R09"),
+      makeExp("p1-r10", "User: Family reunion party at the lake house.", "del-r10", "R10")
+    ];
+    const cat = catWith(r02, ["Alex's place yesterday", "yesterday", "and also at Mike's place", "I want to go to a BBQ and football"]);
+    const temporal = {
+      kind: "interval" as const, start_iso: "2023-05-20T00:00:00Z", end_iso: "2023-05-20T23:59:59Z",
+      time_span_id: requireHostSpan(cat, "yesterday").span_id, caller_time_quote: "yesterday"
+    };
+    const baseObs = {
+      task_revision: "rev-plan", root_id: r02.root_id, source_version: r02.source_version, content_digest: r02.content_digest,
+      subject_match: "true" as const, category_match: "true" as const, realization_state: "realized_current" as const
+    };
+    const batch = admitGroundedObservations(cat, [
+      { ...baseObs, observation_id: "ev-alex", mention_span_id: requireHostSpan(cat, "Alex's place yesterday").span_id, canonical_key: "dinner-alex", temporal_reading: temporal },
+      {
+        ...baseObs, observation_id: "ev-mike", mention_span_id: requireHostSpan(cat, "I want to go to a BBQ and football").span_id,
+        canonical_key: "dinner-mike", compatibility_keys: ["Mike", "BBQ", "football"], temporal_reading: temporal
+      }
+    ]);
+    const alexObs = batch.admitted.find((o) => o.observation_id === "ev-alex");
+    const mikeObs = batch.admitted.find((o) => o.observation_id === "ev-mike");
+    if (alexObs === undefined || mikeObs === undefined) throw new Error("admit failed");
+    expect(alexObs.temporal_reading.kind).toBe("interval");
+    expect(mikeObs.temporal_reading.kind).toBe("undated");
+    const quoteBatch = admitGroundedObservations(cat, [{
+      ...baseObs, observation_id: "ev-mike-quote", mention_span_id: requireHostSpan(cat, "I want to go to a BBQ and football").span_id,
+      canonical_key: "dinner-mike", compatibility_keys: ["Mike", "BBQ"],
+      temporal_reading: {
+        kind: "interval", start_iso: "2023-05-20T00:00:00Z", end_iso: "2023-05-20T23:59:59Z",
+        time_span_id: requireHostSpan(cat, "and also at Mike's place").span_id, caller_time_quote: "yesterday"
+      }
+    }]);
+    expect(quoteBatch.admitted[0]?.temporal_reading.kind).toBe("undated");
+
+    const contract: TaskContract = {
+      ...contractFor({ kind: "exact_count" }),
+      query_tokens: ["attended", "dinner", "party", "parties"],
+      temporal_requirement: { kind: "within_window", start_iso: "2023-05-01T00:00:00Z", end_iso: "2023-05-31T23:59:59Z", interpretation_clock: "2023-05-31T23:59:59Z" }
+    };
+    const dir = [
+      { label: "R11", delivery_id: "del-r11", line: "I want to go to a dinner parties at Sarah place undated" },
+      { label: "R12", delivery_id: "del-r12", line: "games trivia board" },
+      { label: "R13", delivery_id: "del-r13", line: "library card renewal reminder" },
+      { label: "R14", delivery_id: "del-r14", line: "gift ideas for the office party" },
+      { label: "R15", delivery_id: "del-r15", line: "gifts for my party" },
+      { label: "R16", delivery_id: "del-r16", line: "Looking for recipes for my party at the hall" },
+      { label: "R17", delivery_id: "del-r17", line: "commute delay on the north line" },
+      { label: "R18", delivery_id: "del-r18", line: "I'm looking for some Italian recipe ideas for a dinner party I'm hosting soon. I attended a lovely Italian feast at Sarah's place last week" },
+      { label: "R19", delivery_id: "del-r19", line: "neighborhood watch party flyer" },
+      { label: "R20", delivery_id: "del-r20", line: "plumbing quote for the downstairs sink" },
+      { label: "R21", delivery_id: "del-r21", line: "many people have i been in the store today looking around" },
+      { label: "R22", delivery_id: "del-r22", line: "yoga class waitlist update" },
+      { label: "R23", delivery_id: "del-r23", line: "Do you have any BBQ recipe ideas. I've also had a great experience with a BBQ two weeks ago at Mike's place." },
+      { label: "R24", delivery_id: "del-r24", line: "school party volunteer signup" },
+      { label: "R25", delivery_id: "del-r25", line: "book club party snacks" },
+      { label: "R26", delivery_id: "del-r26", line: "hardware store paint samples" },
+      { label: "R27", delivery_id: "del-r27", line: "beach trip with Rachel and Mike" },
+      { label: "R28", delivery_id: "del-r28", line: "potluck party dietary notes" },
+      { label: "R29", delivery_id: "del-r29", line: "retirement party card list" },
+      { label: "R30", delivery_id: "del-r30", line: "tailgate party parking pass" },
+      { label: "R31", delivery_id: "del-r31", line: "dentist appointment reminder" },
+      { label: "R32", delivery_id: "del-r32", line: "block party rain plan" }
+    ];
+    expect(page1.length + dir.length).toBe(32);
+    const red1 = reduceTaskEvidence({ contract, observations: [alexObs, mikeObs], exposures: page1, directory_entries: dir });
+    const plan1 = planTaskObservations({ contract, reduction: red1, observations: [alexObs, mikeObs], exposures: page1, directory_entries: dir });
+    expect(plan1.gaps[0]?.legal_action).toMatchObject({ kind: "open_directory_entry", label: "R23" });
+
+    const r23User = "Do you have any BBQ recipe ideas. I've also had a great experience with a BBQ two weeks ago at Mike's place.";
+    const r23Open = makeExp("open-r23", padTo(`User: ${r23User}\nAssistant: `, 2687), "del-r23", "R23");
+    const r23Cat = catWith(r23Open, ["BBQ two weeks ago at Mike's place", "two weeks ago"]);
+    const mikeDatedRes = admitGroundedObservation(r23Cat, {
+      observation_id: "ev-mike-dated", task_revision: "rev-plan", root_id: r23Open.root_id,
+      source_version: r23Open.source_version, content_digest: r23Open.content_digest,
+      mention_span_id: requireHostSpan(r23Cat, "BBQ two weeks ago at Mike's place").span_id,
+      canonical_key: "dinner-mike", compatibility_keys: ["Mike", "BBQ"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2023-05-07T00:00:00Z", end_iso: "2023-05-07T23:59:59Z",
+        time_span_id: requireHostSpan(r23Cat, "two weeks ago").span_id, caller_time_quote: "two weeks ago"
+      }
+    });
+    if (mikeDatedRes.status !== "admitted") throw new Error(mikeDatedRes.reason);
+    const sess = advanceTaskObservationSession(
+      createTaskObservationSession({ total_budget: 10, max_steps: 5 }),
+      { action_key: plan1.gaps[0]!.action_key, cost: 1, outcome: "observed" }
+    );
+    const opened = [...page1, r23Open];
+    const red2 = reduceTaskEvidence({
+      contract, observations: [alexObs, mikeObs, mikeDatedRes.observation], exposures: opened, directory_entries: dir
+    });
+    const plan2 = planTaskObservations({
+      contract, reduction: red2, observations: [alexObs, mikeObs, mikeDatedRes.observation],
+      exposures: opened, directory_entries: dir, session: sess
+    });
+    const plan2Top = plan2.gaps[0]?.legal_action;
+    expect(plan2Top && plan2Top.kind === "open_directory_entry" ? plan2Top.label : undefined).toBe("R18");
+
+    const r18User = "I'm looking for some Italian recipe ideas for a dinner party I'm hosting soon. I attended a lovely Italian feast at Sarah's place last week.";
+    const r18Open = makeExp("open-r18", padTo(`User: ${r18User}\nAssistant: `, 2449), "del-r18", "R18");
+    const r18Cat = catWith(r18Open, ["Italian feast at Sarah's place last week", "last week"]);
+    const sarahRes = admitGroundedObservation(r18Cat, {
+      observation_id: "ev-sarah", task_revision: "rev-plan", root_id: r18Open.root_id,
+      source_version: r18Open.source_version, content_digest: r18Open.content_digest,
+      mention_span_id: requireHostSpan(r18Cat, "Italian feast at Sarah's place last week").span_id,
+      canonical_key: "dinner-sarah", subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2023-05-24T00:00:00Z", end_iso: "2023-05-24T23:59:59Z",
+        time_span_id: requireHostSpan(r18Cat, "last week").span_id, caller_time_quote: "last week"
+      }
+    });
+    if (sarahRes.status !== "admitted") throw new Error(sarahRes.reason);
+    expect(Buffer.byteLength(r18Open.text, "utf8")).toBeGreaterThan(2400);
+    expect(Buffer.byteLength(r23Open.text, "utf8")).toBeGreaterThan(2400);
+    const winOpts: ExposureWindowProjectionOptions = { access_position: 1, max_windows: 2, max_window_bytes: 400, window_header_cost: 8 };
+    const projR02: ProjectedExposureWindowCandidate = projectExposureWindowCandidate(r02, [alexObs, mikeObs], { ...winOpts, candidate_id: "R02", access_position: 0, catalog: cat });
+    const projR18: ProjectedExposureWindowCandidate = projectExposureWindowCandidate(r18Open, [sarahRes.observation], { ...winOpts, candidate_id: "R18", catalog: r18Cat });
+    const projR23: ProjectedExposureWindowCandidate = projectExposureWindowCandidate(r23Open, [mikeDatedRes.observation], { ...winOpts, candidate_id: "R23", catalog: r23Cat });
+    expect(projR18.windowed).toBe(true);
+    expect(projR23.windowed).toBe(true);
+    const r18Frags: readonly ProjectedExposureWindowFragment[] = projR18.projected_fragments;
+    const r23Frags: readonly ProjectedExposureWindowFragment[] = projR23.projected_fragments;
+    expect(r18Frags.every((f) => Buffer.byteLength(f.text, "utf8") < 400)).toBe(true);
+    expect(r23Frags.every((f) => Buffer.byteLength(f.text, "utf8") < 400)).toBe(true);
+    expect(Buffer.byteLength(projR18.projected_text, "utf8")).toBeLessThan(400);
+    expect(Buffer.byteLength(projR23.projected_text, "utf8")).toBeLessThan(400);
+    const packed = selectJointIntervalUnionPack({
+      candidates: [projR02.candidate, projR18.candidate, projR23.candidate],
+      max_slots: 3, max_source_bytes: 1093,
+      task_context: { contract, observations: [alexObs, mikeObs, mikeDatedRes.observation, sarahRes.observation] },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
+    });
+    expect([...packed.selected_candidate_ids].sort()).toEqual(["R02", "R18", "R23"]);
+    expect(packed.total_interval_union_bytes).toBeLessThanOrEqual(1093);
+  });
+
+  it("recovers public compact_v2 passage observations when source_target is omitted", () => {
+    const text = "dog Luna sat on the porch";
+    const exp = makeExp("r-public", text, "del-public", "R01");
+    const obs = admitObs(catWith(exp, ["dog Luna"]), "pub-obs", "dog Luna");
+    const n = Buffer.byteLength(text, "utf8");
+    const coverage = {
+      covered_intervals: [{ start_byte: 0, end_byte: n }], retained_extent: "body" as const,
+      more_before: false, more_after: false, next_offset: null, original_fidelity: "original_body" as const
+    };
+    const passage = {
+      response_view: "passage" as const, passage_version: 1 as const, passage_kind: "page" as const,
+      delivery_id: "del-public", total_count: 1,
+      items: [{ kind: "source_passage" as const, label: "R01", payload_available: true, fragments: [{ start_byte: 0, end_byte: n, text }], coverage }]
+    };
+    const contract = contractFor({ kind: "exact_count" }, "frozen_authorized_subset");
+    const evidence = {
+      mode: "select" as const, contract, observations: [obs],
+      scope_certificate: closedCert("dom-plan", "rev-plan", [exp], [obs])
+    };
+    const base = {
+      workspace_id: "ws-plan", request_digest: "req-public", snapshot_id: "snap-public", program_kind: "native_query",
+      selector_mode: "select" as const, candidate_count: 1, selected_roots: [obs.root_id], task_evidence: evidence,
+      stage_timings_ms: { compile_ms: 1, acquire_ms: 0, observe_ms: 1, select_ms: 1, encode_ms: 1, verify_ms: 0, total_ms: 4 },
+      resource_vector: {
+        max_encoded_bytes: 1_000_000, max_total_tokens: 2000, max_total_tokens_unit: "utf8_bytes" as const, page_budget: 1,
+        work_units_spent: 1, memory_bytes_spent: 100, native_bytes_read: 50, provider_calls: 0, garden_enqueue: 0 as const, open_actions_taken: 0
+      }
+    };
+    const recovered = verifyDecodedDeliveryEvidence({ ...base, wire: passage });
+    expect(recovered.recoverable_observation_ids).toEqual(["pub-obs"]);
+    expect(recovered.scope_status).toBe("open");
+    expect(recovered.has_informative_bound).toBe(true);
+    const truncated = {
+      ...passage,
+      items: [{
+        ...passage.items[0]!,
+        fragments: [{ start_byte: 0, end_byte: 4, text: "dog " }],
+        coverage: {
+          covered_intervals: [{ start_byte: 0, end_byte: 4 }], retained_extent: "body" as const,
+          more_before: false, more_after: true, next_offset: 4, original_fidelity: "reduced" as const
+        }
+      }]
+    };
+    const dropped = verifyDecodedDeliveryEvidence({ ...base, wire: truncated });
+    expect(dropped.dropped_or_stale_observation_ids).toContain("pub-obs");
+    expect(dropped.scope_status).toBe("open");
   });
 });
