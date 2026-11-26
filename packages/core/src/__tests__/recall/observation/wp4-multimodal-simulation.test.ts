@@ -420,6 +420,10 @@ describe("WP4a multimodal contracts, isomorphic simulation & safety verifier", (
         leaf_checks: [{ leaf_id: "l1", payload_still_admissible: true, prior_terminal_cost: [0], post_terminal_cost: [0] }], post_spent_W: [5e-10] }]
     });
     expect(slack.safe).toBe(false);
+    expect(verifyOutOfTreeExplorationSafety({ budget_B: [0], spent_W_t: [0], remaining_horizon_h: 3, backup_tree_depth_d_t: 2, backup_tree_supremum_H_t: [0],
+      backup_tree: { root_id: "r", nodes: [{ node_id: "r", step_cost: [0], child_ids: ["l", "c"] }, { node_id: "c", step_cost: [10], child_ids: ["l"] }], leaves: [{ leaf_id: "l", terminal_cost: [0] }] },
+      exploration_outcomes: [{ outcome_id: "y1", step_cost_delta: [0], belief_shrunk_only: true, paid_set_monotone: true, backup_actions_preserved: true, terminal_payloads_preserved: true, node_checks: [{ node_id: "r", action_still_available: true, outcomes_subset_of_prior: true, prior_step_cost: [0], post_step_cost: [0] }, { node_id: "c", action_still_available: true, outcomes_subset_of_prior: true, prior_step_cost: [10], post_step_cost: [10] }], leaf_checks: [{ leaf_id: "l", payload_still_admissible: true, prior_terminal_cost: [0], post_terminal_cost: [0] }] }]
+    }).violation_codes).toContain("exploration_unsafe:backup_tree_unverified");
   });
   it("separates recoverability from domain exhaustion and does not let req/pin entries mask each other", () => {
     const g = buildIsomorphicGraph(), expA = g.exps[0]!, o1 = g.obs[0]!;
@@ -486,7 +490,10 @@ describe("WP4a multimodal contracts, isomorphic simulation & safety verifier", (
       contract: singleRoot, observations: [], scope_certificate: makeClosedScope([expA], []), exposures: [expA],
       bundle: { bundle_id: "b-self-1x1", workspace_id: "ws-wp4", items: [item("root-a", { item_id: "c1", observation_ids: [], locator: { modality: "image_crop", x_start: 0, x_end: 1, y_start: 0, y_end: 1, image_width: 1, image_height: 1, resolution_scale_permille: 1000 } })] }
     });
-    expect(self1x1.reduction.scope_status).toBe("open");
-    expect(self1x1.reduction.semantic_status).toBe("partial_with_bounds");
+    expect(self1x1.reduction.scope_status).toBe("open"); expect(self1x1.reduction.semantic_status).toBe("partial_with_bounds");
+    const vidExp: SourceExposureDescriptor = { ...expA, locator: { modality: "video_segment", start_frame: 0, end_frame: 5, total_frames: 5, clock_rate_hz: 30, reference_closure_frames: [0, 1, 2, 3, 4] } };
+    expect(verifyMultimodalBundleSufficiency({ contract: singleRoot, observations: [o1], scope_certificate: makeClosedScope([vidExp], [o1]), exposures: [vidExp],
+      bundle: { bundle_id: "b-clock-exp", workspace_id: "ws-wp4", items: [item("root-a", { item_id: "v1", observation_ids: [o1.observation_id], delivered_decode_frames: [0, 1, 2, 3, 4], locator: { modality: "video_segment", start_frame: 0, end_frame: 5, total_frames: 5, clock_rate_hz: 24, reference_closure_frames: [0, 1, 2, 3, 4] } })] }
+    }).invalidation_reasons).toContain("scope_invalidated:clock_or_reference_closure_broken");
   });
 });
