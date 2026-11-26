@@ -8,6 +8,7 @@ import {
   utcInstantOrderKey
 } from "../shared/schema-primitives.js";
 import { utf8ByteLength } from "../shared/utf8-byte-length.js";
+import { TypedEvidenceLocatorSchema, type TypedEvidenceLocator } from "./multimodal-evidence-locator.js";
 import type { PackAnytimeBounds } from "./task-delivery-receipt.js";
 
 const MINUTE_UTC_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$/u;
@@ -59,12 +60,7 @@ export const ObservationInstantStringSchema = z.string().min(1).max(64).refine(
 export const IssuedSpanKindSchema = z.enum(["exposure", "line", "sentence", "clause"]);
 export type IssuedSpanKind = z.infer<typeof IssuedSpanKindSchema>;
 
-export const TypedEvidenceLocatorSchema = z.discriminatedUnion("modality", [
-  z.object({ modality: z.literal("text_utf8_span"), start_byte: NonNegativeIntSchema, end_byte: NonNegativeIntSchema }).strict().superRefine((value, ctx) => {
-    if (value.end_byte <= value.start_byte) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "end_byte must be > start_byte", path: ["end_byte"] });
-  })
-]);
-export type TypedEvidenceLocator = z.infer<typeof TypedEvidenceLocatorSchema>;
+export { TypedEvidenceLocatorSchema, type TypedEvidenceLocator };
 
 export const TurnAttributionSchema = z.object({
   speaker: NonEmptyStringSchema.max(256).optional(),
@@ -100,7 +96,7 @@ export const SourceExposureDescriptorSchema = z.object({
       path: ["text"]
     });
   }
-  if (value.locator !== undefined && (value.locator.start_byte !== value.start_byte || value.locator.end_byte !== value.end_byte)) {
+  if (value.locator !== undefined && value.locator.modality === "text_utf8_span" && (value.locator.start_byte !== value.start_byte || value.locator.end_byte !== value.end_byte)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "locator byte bounds must match start_byte and end_byte", path: ["locator"] });
   }
 });
