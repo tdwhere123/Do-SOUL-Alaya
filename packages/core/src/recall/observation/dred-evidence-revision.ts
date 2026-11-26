@@ -21,7 +21,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
-import { admitGroundedObservations, verifyCatalogBoundToExposure, type ObservationAdmissionOptions } from "./span-catalog.js";
+import { admitGroundedObservations, resolveVerifiedEdgeSpans, type ObservationAdmissionOptions } from "./span-catalog.js";
 
 export type GroundedEdgeInputBase = Readonly<{
   edge_id: string;
@@ -46,6 +46,7 @@ export type ScopeValidation = Readonly<{
   scope_status: "open" | "exhausted_under_contract";
   assumptions: readonly string[];
   is_prior_uniqueness: boolean;
+  inventory_exhausted: boolean;
   overwrite_window_closed: boolean;
 }>;
 
@@ -172,7 +173,7 @@ export function replacePinSlice(
   assertUniqueObservationIds(survivingObs, batch.admitted);
   const keepEdge = (edge: GroundedEqualityEdge | GroundedDifferenceEdge): boolean =>
     !removedObsIds.has(edge.left_observation_id) && !removedObsIds.has(edge.right_observation_id) &&
-    !(edgeInWorkspace(obsById, edge, exp.workspace_id) && edge.supporting_spans.some(inReplacedSlice));
+    !edge.supporting_spans.some((s) => inReplacedSlice(s) && spanInWorkspace(s, obsById, edge, exp.workspace_id));
   return { committed: true, results: batch.results, observations: [...survivingObs, ...batch.admitted], equality_edges: state.equality_edges.filter(keepEdge), difference_edges: state.difference_edges.filter(keepEdge) };
 }
 
@@ -214,8 +215,7 @@ export function retractRootObservations(
     const invalidated =
       removedObsIds.has(edge.left_observation_id) ||
       removedObsIds.has(edge.right_observation_id) ||
-      (edgeInWorkspace(obsById, edge, workspaceId) &&
-        edge.supporting_spans.some((s) => s.root_id === rootId && (workspaceId === undefined || s.workspace_id === undefined || s.workspace_id === workspaceId)));
+      edge.supporting_spans.some((s) => s.root_id === rootId && spanInWorkspace(s, obsById, edge, workspaceId));
     if (invalidated) removedEdgeIds.push(edge.edge_id);
     return !invalidated;
   };
@@ -246,6 +246,7 @@ export function validateScopeCertificate(
       scope_status: "open",
       assumptions: scopeCert.reason === undefined ? [] : [`scope_open_reason:${scopeCert.reason}`],
       is_prior_uniqueness: false,
+      inventory_exhausted: false,
       overwrite_window_closed: false
     };
   }
@@ -261,7 +262,7 @@ export function validateScopeCertificate(
     invalidations.push("scope_invalidated:coverage_digest_mismatch");
   }
 
-  checkPinsAndReceipts(contract, scopeCert, observations, edges, guardConstraints, invalidations, flags.deliveredIntervals, flags.exposures);
+  const inventoryExhausted = checkPinsAndReceipts(contract, scopeCert, observations, edges, guardConstraints, invalidations, flags.deliveredIntervals, flags.exposures);
   if (flags.unreadSpanCount > 0) invalidations.push("scope_invalidated:unread_spans_present");
   if (flags.unopenedClueCount > 0) invalidations.push("scope_invalidated:unopened_clues_present");
   if (flags.hasUncovered) invalidations.push("scope_invalidated:uncovered_observations");
@@ -283,6 +284,7 @@ export function validateScopeCertificate(
     scope_status: exhausted ? "exhausted_under_contract" : "open",
     assumptions: [...assumptions, ...uniqueInvalidations],
     is_prior_uniqueness: exhausted && scopeCert.closure_basis === "prior_uniqueness_invariant",
+    inventory_exhausted: exhausted && inventoryExhausted,
     overwrite_window_closed: overwriteValid
   };
 }
@@ -296,40 +298,59 @@ function checkPinsAndReceipts(
   invalidations: string[],
   deliveredIntervals?: readonly PhysicalByteInterval[],
   exposures?: readonly SourceExposureDescriptor[]
-): void {
+): boolean {
   const pinByRoot = new Map<string, ScopeInventoryPin>();
   for (const pin of scopeCert.inventory_pins) pinByRoot.set(`${pin.workspace_id}\0${pin.root_id}`, pin);
 
+  checkRootAndSpanPins(contract, scopeCert, observations, edges, guardConstraints, pinByRoot, invalidations, exposures);
+  checkReceiptsAndDeliveredIntervals(scopeCert, observations, invalidations, deliveredIntervals);
+
+  if (scopeCert.closure_basis === "prior_uniqueness_invariant") {
+    if (scopeCert.prior_uniqueness_invariant?.task_revision !== contract.task_revision) {
+      invalidations.push("scope_invalidated:prior_uniqueness_revision_mismatch");
+    }
+    const invChecks: string[] = [];
+    checkCompleteInventoryPins(contract, scopeCert, observations, invChecks, deliveredIntervals);
+    return scopeCert.inventory_pins.length > 0 && invChecks.length === 0;
+  }
+  checkCompleteInventoryPins(contract, scopeCert, observations, invalidations, deliveredIntervals);
+  return true;
+}
+
+function checkRootAndSpanPins(
+  contract: TaskContract, scopeCert: Extract<ScopeCertificate, { status: "exhausted_under_contract" }>,
+  observations: readonly GroundedObservation[], edges: readonly (GroundedEqualityEdge | GroundedDifferenceEdge)[],
+  guardConstraints: readonly GuardConstraint[], pinByRoot: ReadonlyMap<string, ScopeInventoryPin>,
+  invalidations: string[], exposures?: readonly SourceExposureDescriptor[]
+): void {
   for (const authPin of contract.declared_scope.authorized_inventory_pins ?? []) {
-    const match = pinByRoot.get(`${authPin.workspace_id}\0${authPin.root_id}`);
-    if (
-      match === undefined || match.source_version !== authPin.source_version ||
-      match.content_digest !== authPin.content_digest || match.byte_length !== authPin.byte_length
-    ) {
+    const m = pinByRoot.get(`${authPin.workspace_id}\0${authPin.root_id}`);
+    if (m === undefined || m.source_version !== authPin.source_version || m.content_digest !== authPin.content_digest || m.byte_length !== authPin.byte_length) {
       invalidations.push("scope_invalidated:authorized_root_missing_or_mismatched");
     }
   }
   for (const exp of exposures ?? []) {
-    const match = pinByRoot.get(`${exp.workspace_id}\0${exp.root_id}`);
-    if (match === undefined || match.source_version !== exp.source_version || match.content_digest !== exp.content_digest) {
-      invalidations.push("scope_invalidated:exposure_root_missing");
-    }
+    const m = pinByRoot.get(`${exp.workspace_id}\0${exp.root_id}`);
+    if (m === undefined || m.source_version !== exp.source_version || m.content_digest !== exp.content_digest) invalidations.push("scope_invalidated:exposure_root_missing");
   }
   for (const obs of observations) {
     const pin = pinByRoot.get(`${obs.workspace_id}\0${obs.root_id}`);
     if (pin === undefined && scopeCert.closure_basis === "complete_authorized_inventory") invalidations.push("scope_invalidated:missing_inventory_pin");
-    else if (pin !== undefined && (pin.source_version !== obs.source_version || pin.content_digest !== obs.content_digest)) {
-      invalidations.push("scope_invalidated:snapshot_pin_mismatch");
-    }
+    else if (pin !== undefined && (pin.source_version !== obs.source_version || pin.content_digest !== obs.content_digest)) invalidations.push("scope_invalidated:snapshot_pin_mismatch");
   }
   const allSpans = [...edges.flatMap((e) => e.supporting_spans), ...guardConstraints.flatMap((c) => (c.provenance.kind === "source_witness" ? c.provenance.supporting_spans : []))];
   for (const span of allSpans) {
     const matches = scopeCert.inventory_pins.filter((p) => p.root_id === span.root_id && (span.workspace_id === undefined || p.workspace_id === span.workspace_id));
-    if (matches.some((p) => p.source_version !== span.source_version || p.content_digest !== span.content_digest)) {
-      invalidations.push("scope_invalidated:snapshot_pin_mismatch");
-    }
+    if (matches.some((p) => p.source_version !== span.source_version || p.content_digest !== span.content_digest)) invalidations.push("scope_invalidated:snapshot_pin_mismatch");
   }
+}
 
+function checkReceiptsAndDeliveredIntervals(
+  scopeCert: Extract<ScopeCertificate, { status: "exhausted_under_contract" }>,
+  observations: readonly GroundedObservation[],
+  invalidations: string[],
+  deliveredIntervals?: readonly PhysicalByteInterval[]
+): void {
   const activeObsIds = new Set(observations.map((o) => o.observation_id));
   const receiptObsIds = new Set<string>();
   for (const receipt of scopeCert.extraction_receipts) {
@@ -337,18 +358,27 @@ function checkPinsAndReceipts(
       receiptObsIds.add(id);
       if (!activeObsIds.has(id)) invalidations.push("scope_invalidated:extraction_receipt_observation_mismatch");
     }
+    if (deliveredIntervals !== undefined) {
+      const positive = receipt.covered_intervals.filter(([s, e]) => e > s);
+      if (positive.length > 0) {
+        const delRanges = mergeSortedIntervals(
+          deliveredIntervals
+            .filter((iv) => (iv.workspace_id === undefined || iv.workspace_id === receipt.workspace_id) &&
+              iv.root_id === receipt.root_id && iv.source_version === receipt.source_version && iv.content_digest === receipt.content_digest)
+            .map((iv) => [iv.start_byte, iv.end_byte] as const)
+        );
+        if (positive.some(([s, e]) => !delRanges.some(([ms, me]) => ms <= s && e <= me))) {
+          invalidations.push("scope_invalidated:undelivered_extraction_receipt");
+        }
+      }
+    }
   }
   if (observations.some((o) => !receiptObsIds.has(o.observation_id))) {
     invalidations.push("scope_invalidated:extraction_receipt_observation_mismatch");
   }
-
-  if (scopeCert.closure_basis === "prior_uniqueness_invariant") {
-    if (scopeCert.prior_uniqueness_invariant?.task_revision !== contract.task_revision) {
-      invalidations.push("scope_invalidated:prior_uniqueness_revision_mismatch");
-    }
-    return;
+  if (deliveredIntervals !== undefined && scopeCert.extraction_receipts.length === 0 && scopeCert.inventory_pins.some((p) => p.byte_length > 0)) {
+    invalidations.push("scope_invalidated:undelivered_inventory_pin");
   }
-  checkCompleteInventoryPins(contract, scopeCert, observations, invalidations, deliveredIntervals);
 }
 
 function checkCompleteInventoryPins(
@@ -386,6 +416,20 @@ function checkCompleteInventoryPins(
   }
 }
 
+function mergeSortedIntervals(intervals: readonly (readonly [number, number])[]): Array<readonly [number, number]> {
+  if (intervals.length === 0) return [];
+  const sorted = [...intervals].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const out: Array<readonly [number, number]> = [];
+  let [curS, curE] = sorted[0]!;
+  for (let i = 1; i < sorted.length; i += 1) {
+    const [s, e] = sorted[i]!;
+    if (s <= curE) curE = Math.max(curE, e);
+    else { out.push([curS, curE]); curS = s; curE = e; }
+  }
+  out.push([curS, curE]);
+  return out;
+}
+
 function coversFullByteLength(intervals: readonly (readonly [number, number])[], byteLength: number): boolean {
   if (byteLength === 0) return true;
   if (intervals.length === 0) return false;
@@ -399,91 +443,20 @@ function coversFullByteLength(intervals: readonly (readonly [number, number])[],
   return coveredEnd >= byteLength;
 }
 
-function resolveVerifiedEdgeSpans(
-  input: GroundedEdgeInputBase,
-  observations: readonly GroundedObservation[],
-  catalogs: readonly HostSpanCatalog[]
-): readonly IssuedSpanEntry[] {
-  if (input.left_observation_id === input.right_observation_id) {
-    throw new CoreError("VALIDATION", `edge ${input.edge_id} cannot connect an observation to itself`);
-  }
-  const obsMap = new Map(observations.map((o) => [o.observation_id, o]));
-  const left = obsMap.get(input.left_observation_id);
-  const right = obsMap.get(input.right_observation_id);
-  if (left === undefined || right === undefined) {
-    throw new CoreError("NOT_FOUND", `edge endpoints (${input.left_observation_id}, ${input.right_observation_id}) must exist`);
-  }
-  const verifiedByPin = new Map<string, HostSpanCatalog[]>();
-  for (const cat of catalogs) {
-    const v = verifyCatalogBoundToExposure(cat);
-    const key = canonicalJson([v.exposure.workspace_id, v.exposure.root_id, v.exposure.source_version, v.exposure.content_digest]);
-    const list = verifiedByPin.get(key) ?? [];
-    list.push(v);
-    verifiedByPin.set(key, list);
-  }
-  if (input.supporting_spans !== undefined && input.supporting_spans.length > 0) {
-    return dedupeVerifiedSpans(input.supporting_spans.map((span) => verifySpanAgainstCatalogs(span, verifiedByPin, observations)));
-  }
-  if (input.supporting_span_ids === undefined || input.supporting_span_ids.length === 0) {
-    return dedupeVerifiedSpans([verifySpanAgainstCatalogs(left.mention_span, verifiedByPin, observations), verifySpanAgainstCatalogs(right.mention_span, verifiedByPin, observations)]);
-  }
-  const endpointCatalogs = [left, right].flatMap((o) => verifiedByPin.get(canonicalJson([o.workspace_id, o.root_id, o.source_version, o.content_digest])) ?? []);
-  const searchCatalogs = endpointCatalogs.length > 0 ? [...new Set(endpointCatalogs)] : [...verifiedByPin.values()].flat();
-  const spansById = new Map<string, IssuedSpanEntry[]>();
-  for (const cat of searchCatalogs) {
-    for (const span of cat.spans) {
-      const list = spansById.get(span.span_id) ?? [];
-      list.push(span);
-      spansById.set(span.span_id, list);
-    }
-  }
-  return dedupeVerifiedSpans(input.supporting_span_ids.map((id) => {
-    const matches = spansById.get(id) ?? [];
-    if (matches.length === 0) throw new CoreError("NOT_FOUND", `supporting span_id ${id} not found in verified catalogs`);
-    const distinct = new Set(matches.map((m) => canonicalJson([m.workspace_id, m.root_id, m.source_version, m.content_digest, m.abs_start, m.abs_end, m.text])));
-    if (distinct.size > 1) throw new CoreError("VALIDATION", `ambiguous or conflicting supporting span_id ${id}; pass verified supporting_spans`);
-    return matches[0]!;
-  }));
+function spanInWorkspace(
+  span: IssuedSpanEntry,
+  obsById: ReadonlyMap<string, GroundedObservation>,
+  edge: GroundedEqualityEdge | GroundedDifferenceEdge,
+  targetWs?: string
+): boolean {
+  if (targetWs === undefined) return true;
+  if (span.workspace_id !== undefined) return span.workspace_id === targetWs;
+  return edgeInWorkspace(obsById, edge, targetWs);
 }
 
 function edgeInWorkspace(obsById: ReadonlyMap<string, GroundedObservation>, edge: GroundedEqualityEdge | GroundedDifferenceEdge, workspaceId?: string): boolean {
   if (workspaceId === undefined) return true;
   return obsById.get(edge.left_observation_id)?.workspace_id === workspaceId || obsById.get(edge.right_observation_id)?.workspace_id === workspaceId;
-}
-
-function dedupeVerifiedSpans(spans: readonly IssuedSpanEntry[]): readonly IssuedSpanEntry[] {
-  const seen = new Set<string>();
-  const out: IssuedSpanEntry[] = [];
-  for (const span of spans) {
-    const key = canonicalJson(span);
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(span);
-    }
-  }
-  return out;
-}
-
-function verifySpanAgainstCatalogs(
-  span: IssuedSpanEntry,
-  verifiedByPin: ReadonlyMap<string, readonly HostSpanCatalog[]>,
-  observations: readonly GroundedObservation[]
-): IssuedSpanEntry {
-  const matchingObs = observations.find(
-    (o) => (span.workspace_id === undefined || o.workspace_id === span.workspace_id) &&
-      o.root_id === span.root_id && o.source_version === span.source_version && o.content_digest === span.content_digest
-  );
-  const candidates = matchingObs !== undefined
-    ? (verifiedByPin.get(canonicalJson([matchingObs.workspace_id, span.root_id, span.source_version, span.content_digest])) ?? [])
-    : [...verifiedByPin.values()].flat().filter(
-        (c) => (span.workspace_id === undefined || c.exposure.workspace_id === span.workspace_id) &&
-          c.exposure.root_id === span.root_id && c.exposure.source_version === span.source_version && c.exposure.content_digest === span.content_digest
-      );
-  for (const cat of candidates) {
-    const found = cat.spans.find((s) => canonicalJson(s) === canonicalJson(span));
-    if (found !== undefined) return found;
-  }
-  throw new CoreError("VALIDATION", `supporting span ${span.span_id} (${span.root_id}@${span.source_version}) is not verified in supplied HostSpanCatalogs`);
 }
 
 function assertUniqueObservationIds(existing: readonly GroundedObservation[], incoming: readonly GroundedObservation[]): void {

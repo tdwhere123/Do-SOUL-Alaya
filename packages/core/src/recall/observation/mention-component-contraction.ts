@@ -105,8 +105,13 @@ function hasSameSpanInstantDisagreement(
 /** Stable per-span and instant key used to isolate genuine same-slot contradictions from evolution. */
 export function sameSpanInstantKey(obs: GroundedObservation): string {
   const s = obs.mention_span;
-  const ts = observationTimestamp(obs) ?? (obs.temporal_reading.kind === "interval" ? `${obs.temporal_reading.start_iso}..${obs.temporal_reading.end_iso}` : "undated");
-  return `${obs.workspace_id}\0${s.root_id}\0${s.source_version}\0${s.content_digest}\0${s.abs_start}:${s.abs_end}\0${ts}`;
+  const ts = observationTimestamp(obs);
+  const timeKey = ts !== undefined
+    ? `inst:${String(utcInstantOrderKey(ts)!)}`
+    : obs.temporal_reading.kind === "interval"
+      ? `iv:${String(utcInstantOrderKey(obs.temporal_reading.start_iso) ?? obs.temporal_reading.start_iso)}..${String(utcInstantOrderKey(obs.temporal_reading.end_iso) ?? obs.temporal_reading.end_iso)}`
+      : "undated";
+  return `${obs.workspace_id}\0${s.root_id}\0${s.source_version}\0${s.content_digest}\0${s.abs_start}:${s.abs_end}\0${timeKey}`;
 }
 
 /** Returns the observation's effective_at_iso ?? recorded_at if it is a valid UTC ISO instant. */

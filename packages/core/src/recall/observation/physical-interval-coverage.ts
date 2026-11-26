@@ -59,6 +59,15 @@ export function isSpanPhysicallyCovered(
   return ranges.some((range) => range.start_byte <= span.abs_start && span.abs_end <= range.end_byte);
 }
 
+/** Checks whether a pinned span overlaps any byte range in the merged versioned interval map. */
+export function spanOverlapsMergedIntervals(
+  span: Pick<IssuedSpanEntry, "root_id" | "source_version" | "content_digest" | "abs_start" | "abs_end">,
+  mergedIntervals: MergedVersionedIntervalMap
+): boolean {
+  const ranges = mergedIntervals.get(versionedPhysicalKey(span.root_id, span.source_version, span.content_digest));
+  return ranges !== undefined && ranges.some((range) => Math.max(span.abs_start, range.start_byte) < Math.min(span.abs_end, range.end_byte));
+}
+
 /** Checks that every span required by an observation (mention, supporting, time) is covered at its pinned version/digest. */
 export function isObservationPhysicallyCovered(
   observation: GroundedObservation,

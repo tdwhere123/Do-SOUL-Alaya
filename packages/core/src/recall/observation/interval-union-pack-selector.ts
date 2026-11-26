@@ -15,8 +15,10 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import {
+  isObservationPhysicallyCovered,
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals,
+  spanOverlapsMergedIntervals,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
@@ -257,28 +259,28 @@ function upperGainForCandidate(candidate: PackCandidatePassage, taskContext: Pac
   for (const obs of taskContext.observations) {
     if (obs.observation_kind !== "instance_mention") continue;
     if (mappedSet !== undefined && !mappedSet.has(obs.observation_id)) continue;
-    if (touchesMergedIntervals(obs, merged)) potential += 1;
+    if (obsSpansOverlapMerged(obs, merged)) potential += 1;
   }
   for (const eq of taskContext.equality_edges ?? []) {
-    if (eq.supporting_spans.some((s) => isSpanPhysicallyCovered(s, merged))) potential += 1;
+    if (eq.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
   }
   for (const diff of taskContext.difference_edges ?? []) {
-    if (diff.supporting_spans.some((s) => isSpanPhysicallyCovered(s, merged))) potential += 1;
+    if (diff.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
   }
   for (const gc of taskContext.guard_constraints ?? []) {
-    if (gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.some((s) => isSpanPhysicallyCovered(s, merged))) {
+    if (gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) {
       potential += 1;
     }
   }
   return potential;
 }
 
-function touchesMergedIntervals(obs: GroundedObservation, merged: MergedVersionedIntervalMap): boolean {
+function obsSpansOverlapMerged(obs: GroundedObservation, merged: MergedVersionedIntervalMap): boolean {
   const spans: IssuedSpanEntry[] = [
     obs.mention_span, ...obs.supporting_spans,
     ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])
   ];
-  return spans.some((span) => isSpanPhysicallyCovered(span, merged));
+  return spans.some((span) => spanOverlapsMergedIntervals(span, merged));
 }
 
 function canBeatBest(
@@ -297,58 +299,92 @@ function canBeatBest(
   const currentBytes = computeVersionedIntervalUnionBytes(current);
   const currentScore = evaluatePack(current, taskContext, currentBytes, meter);
   const remaining = ordered.slice(startIndex);
-  const topGains: number[] = [];
   const unionObligations = new Set(current.flatMap((c) => c.obligation_ids));
-  for (const item of remaining) {
-    topGains.push(potentialByCandidate.get(item.candidate_id) ?? 0);
-    for (const ob of item.obligation_ids) unionObligations.add(ob);
-  }
-  topGains.sort((a, b) => b - a);
-  const topGainSum = topGains.slice(0, remainingSlots).reduce((sum, v) => sum + v, 0);
+  for (const item of remaining) for (const ob of item.obligation_ids) unionObligations.add(ob);
 
   if (taskContext === undefined) {
-    const baseUnlocked = currentScore === null ? 0 : currentScore.unlocked_component_count;
-    const maxUnlocked = baseUnlocked + topGainSum;
+    const topGains = remaining.map((c) => potentialByCandidate.get(c.candidate_id) ?? 0).sort((a, b) => b - a);
+    const maxUnlocked = (currentScore === null ? 0 : currentScore.unlocked_component_count) + topGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0);
     if (maxUnlocked < best.unlocked_component_count) return false;
-    if (maxUnlocked === best.unlocked_component_count && unionObligations.size < best.obligation_count) return false;
-    return true;
+    return maxUnlocked > best.unlocked_component_count || unionObligations.size >= best.obligation_count;
   }
 
   const baseMin = currentScore === null ? 0 : currentScore.min_distinct;
+  const maxPossibleMin = computeMaxPossibleMin(current, remaining, remainingSlots, baseMin, taskContext);
+  const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) => computeVersionedIntervalUnionBytes([c])));
+  const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
+  return canReachBetterScore(taskContext, best, maxPossibleMin, unionObligations.size, minExtBytes, minExtAccess);
+}
+
+function computeMaxPossibleMin(
+  current: readonly PackCandidatePassage[],
+  remaining: readonly PackCandidatePassage[],
+  remainingSlots: number,
+  baseMin: number,
+  taskContext: PackTaskContext
+): number {
+  const currentMerged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals));
   const unionReachable = [...current, ...remaining];
-  const unionReachableMerged = mergeVersionedPhysicalIntervals(unionReachable.flatMap((c) => c.intervals));
-  const allowedReachableIds = taskContext.candidate_observation_ids === undefined
+  const unionMerged = mergeVersionedPhysicalIntervals(unionReachable.flatMap((c) => c.intervals));
+  const allowedIds = taskContext.candidate_observation_ids === undefined
     ? null
     : new Set(unionReachable.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
-  const totalReachableObs = taskContext.observations.filter(
-    (o) =>
-      o.observation_kind === "instance_mention" &&
-      (allowedReachableIds === null || allowedReachableIds.has(o.observation_id)) &&
-      touchesMergedIntervals(o, unionReachableMerged)
-  ).length;
-  const remMerged = mergeVersionedPhysicalIntervals(remaining.flatMap((c) => c.intervals));
-  const hasRemainingWitness =
-    (taskContext.equality_edges ?? []).some((e) => e.supporting_spans.some((s) => isSpanPhysicallyCovered(s, remMerged))) ||
-    (taskContext.guard_constraints ?? []).some((g) => g.provenance.kind === "source_witness" && g.provenance.supporting_spans.some((s) => isSpanPhysicallyCovered(s, remMerged)));
-  // Equality or source_witness spans in remaining candidates can merge or resolve already-covered observations up to totalReachableObs.
-  const maxPossibleMin = hasRemainingWitness ? totalReachableObs : Math.min(totalReachableObs, baseMin + topGainSum);
-  const objective = taskContext.contract.objective;
+  const coverableObs = taskContext.observations.filter(
+    (o) => o.observation_kind === "instance_mention" && (allowedIds === null || allowedIds.has(o.observation_id)) && isObservationPhysicallyCovered(o, unionMerged)
+  );
+  const coverableIds = new Set(coverableObs.map((o) => o.observation_id));
+  const allSpansCovered = (spans: readonly IssuedSpanEntry[], merged: MergedVersionedIntervalMap): boolean =>
+    spans.every((s) => isSpanPhysicallyCovered(s, merged));
+  const newlyCoverable = coverableObs.filter((o) => !isObservationPhysicallyCovered(o, currentMerged));
+  const newObsIds = new Set(newlyCoverable.map((o) => o.observation_id));
 
+  const hasNewEdgeOrGuard =
+    (taskContext.equality_edges ?? []).some((e) => coverableIds.has(e.left_observation_id) && coverableIds.has(e.right_observation_id) &&
+      allSpansCovered(e.supporting_spans, unionMerged) && !allSpansCovered(e.supporting_spans, currentMerged)) ||
+    (taskContext.difference_edges ?? []).some((d) => coverableIds.has(d.left_observation_id) && coverableIds.has(d.right_observation_id) &&
+      allSpansCovered(d.supporting_spans, unionMerged) && !allSpansCovered(d.supporting_spans, currentMerged)) ||
+    (taskContext.guard_constraints ?? []).some((g) => g.provenance.kind === "source_witness" &&
+      allSpansCovered(g.provenance.supporting_spans, unionMerged) && !allSpansCovered(g.provenance.supporting_spans, currentMerged)) ||
+    [...(taskContext.equality_edges ?? []), ...(taskContext.difference_edges ?? [])].some(
+      (edge) => newObsIds.has(edge.left_observation_id) || newObsIds.has(edge.right_observation_id)
+    );
+  if (hasNewEdgeOrGuard) return coverableObs.length;
+
+  const overlapGains = remaining.map((c) => {
+    const cMerged = mergeVersionedPhysicalIntervals(c.intervals);
+    const mapped = taskContext.candidate_observation_ids?.get(c.candidate_id);
+    const mappedSet = mapped === undefined ? null : new Set(mapped);
+    return newlyCoverable.filter((o) => (mappedSet === null || mappedSet.has(o.observation_id)) && obsSpansOverlapMerged(o, cMerged)).length;
+  }).sort((a, b) => b - a);
+  return Math.min(coverableObs.length, baseMin + overlapGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0));
+}
+
+function canReachBetterScore(
+  taskContext: PackTaskContext, best: PackScore, maxPossibleMin: number,
+  maxObligations: number, minExtBytes: number, minExtAccess: number
+): boolean {
+  const objective = taskContext.contract.objective;
   if (objective.kind === "at_least_k") {
     const bestCap = Math.min(best.min_distinct, objective.threshold_k);
     const maxCap = Math.min(maxPossibleMin, objective.threshold_k);
     if (maxCap < bestCap) return false;
-    if (maxCap === bestCap && unionObligations.size < best.obligation_count) return false;
-    if (maxCap === bestCap && unionObligations.size === best.obligation_count && bestCap > 0 && currentBytes > best.interval_union_bytes) return false;
-    return true;
+    if (maxCap > bestCap) return true;
+    if (maxObligations < best.obligation_count) return false;
+    if (maxObligations > best.obligation_count || bestCap === 0) return true;
+    return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
   }
-
   if (objective.kind === "latest" && best.latest_support === 0) return true;
   if (taskContext.scope_certificate?.status === "exhausted_under_contract" && !best.certified_complete) return true;
   if (maxPossibleMin < best.min_distinct) return false;
-  if (maxPossibleMin === best.min_distinct && best.ambiguity_width > 0) return true;
-  if (best.certified_complete && maxPossibleMin === best.min_distinct && unionObligations.size < best.obligation_count) return false;
-  return true;
+  if (maxPossibleMin > best.min_distinct) return true;
+  const uncertaintyLeft = objective.kind === "exact_count" ? best.ambiguity_width : best.ambiguity_width + best.residual_count;
+  if (uncertaintyLeft > 0 || !best.certified_complete && taskContext.scope_certificate?.status === "exhausted_under_contract") return true;
+  if (maxObligations < best.obligation_count) return false;
+  if (maxObligations > best.obligation_count || (best.min_distinct === 0 && best.obligation_count === 0)) return true;
+  if (objective.kind === "exact_count") {
+    return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);
+  }
+  return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
 }
 
 function isStrictlyBetter(candidate: PackScore, incumbent: PackScore | null, hasTaskContext: boolean, objective?: TaskObjective): boolean {

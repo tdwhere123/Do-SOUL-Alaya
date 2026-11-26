@@ -3,6 +3,7 @@ import {
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
   type GroundedObservation,
+  type GuardConstraint,
   type HostSpanCatalog,
   type PackCandidatePassage,
   type PackSelectionResult,
@@ -152,6 +153,7 @@ function bruteForcePackOracle(
     observations: readonly GroundedObservation[];
     equality_edges?: readonly GroundedEqualityEdge[];
     difference_edges?: readonly GroundedDifferenceEdge[];
+    guard_constraints?: readonly GuardConstraint[];
   }
 ): { bestIds: string[]; scoreKey: number[] } {
   let bestIds: string[] = [];
@@ -159,7 +161,7 @@ function bruteForcePackOracle(
   const n = candidates.length;
   for (let mask = 0; mask < (1 << n); mask += 1) {
     const picked = candidates.filter((_, i) => ((mask >> i) & 1) === 1);
-    if (picked.length > maxSlots) continue;
+    if (picked.length > maxSlots || new Set(picked.map((c) => c.root_id)).size !== picked.length) continue;
     const intervals = picked.flatMap((c) => c.intervals);
     const byPin = new Map<string, { start: number; end: number }[]>();
     for (const iv of intervals) {
@@ -187,42 +189,49 @@ function bruteForcePackOracle(
     if (totalBytes > maxBytes) continue;
     const obligations = new Set(picked.flatMap((c) => c.obligation_ids)).size;
     const components = new Set(picked.flatMap((c) => c.unlocked_component_ids)).size;
-    let objVal = 0;
-    let certBonus = 0;
-    let widthNeg = 0;
+    const accessSum = picked.reduce((acc, c) => acc + c.access_position, 0);
+    let key: number[];
     if (taskContext) {
       const red = reduceTaskEvidence({
         contract: taskContext.contract,
         observations: taskContext.observations,
         equality_edges: taskContext.equality_edges ?? [],
         difference_edges: taskContext.difference_edges ?? [],
+        guard_constraints: taskContext.guard_constraints ?? [],
         delivered_intervals: intervals
       });
+      if (red.semantic_status === "model_conflict") continue;
+      const cert = red.semantic_status === "certified_complete" ? 1 : 0;
       const minD = red.observed_count_bounds.min;
       const maxD = red.observed_count_bounds.max;
-      if (red.semantic_status !== "model_conflict") {
-        const obj = taskContext.contract.objective;
-        if (obj.kind === "at_least_k") objVal = minD >= obj.threshold_k ? 2 : 0;
-        else if (obj.kind === "exact_count" || obj.kind === "enumerate") objVal = minD * 10 - (maxD - minD) * 1000;
-        else if (obj.kind === "latest") objVal = minD > 0 && red.qualification_residual.ambiguous_or_undated_temporal_ids.length === 0 ? 1 : 0;
-        certBonus = red.qualification_residual.unresolved_identity_pairs.length === 0 && minD === maxD ? 1 : 0;
-        widthNeg = -(maxD - minD);
+      const width = maxD - minD;
+      const res = red.qualification_residual;
+      const resCount = res.unknown_subject_ids.length + res.unknown_category_ids.length + res.ambiguous_or_undated_temporal_ids.length +
+        res.unknown_realization_ids.length + res.latest_tie_observation_ids.length + (res.unread_overwrite_risk ? 1 : 0);
+      const latestSup = taskContext.contract.objective.kind === "latest" && minD > 0 &&
+        res.ambiguous_or_undated_temporal_ids.length === 0 && res.latest_tie_observation_ids.length === 0 ? 1 : 0;
+      const obj = taskContext.contract.objective;
+      if (obj.kind === "at_least_k") {
+        const cap = Math.min(minD, obj.threshold_k);
+        const zeroSlots = cap === 0 && obligations === 0 ? picked.length : 0;
+        key = [cap, obligations, zeroSlots, -totalBytes, -accessSum, 0, 0];
+      } else if (obj.kind === "exact_count") {
+        const zeroSlots = minD === 0 && maxD === 0 && obligations === 0 ? picked.length : 0;
+        key = [cert, minD, -width, obligations, zeroSlots, -accessSum, -totalBytes];
+      } else {
+        const zeroSlots = minD === 0 && obligations === 0 ? picked.length : 0;
+        key = [cert, obj.kind === "latest" ? latestSup : 0, minD, -(width + resCount), obligations, zeroSlots, -totalBytes, -accessSum];
       }
+    } else {
+      const zeroSlots = components === 0 && obligations === 0 ? picked.length : 0;
+      key = [components, obligations, zeroSlots, -accessSum, -totalBytes, 0, 0, 0];
     }
-    const key = taskContext
-      ? [objVal, obligations, certBonus, widthNeg, -totalBytes, -picked.length]
-      : [obligations, components, -totalBytes, -picked.length, 0, 0];
     let better = false;
     for (let i = 0; i < key.length; i += 1) {
       if (key[i]! !== bestKey[i]!) {
         better = key[i]! > bestKey[i]!;
         break;
       }
-    }
-    if (!better && key.every((v, i) => v === bestKey[i])) {
-      const pickedStr = picked.map((c) => c.candidate_id).sort().join(",");
-      const bestStr = [...bestIds].sort().join(",");
-      if (pickedStr < bestStr) better = true;
     }
     if (better) {
       bestKey = key;
@@ -598,5 +607,97 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     const midSess = advanceTaskObservationSession(maxSess, { action_key: "a1", cost: Number.MAX_VALUE, outcome: "observed" });
     expect(() => checkObservationReservation(midSess, Number.MAX_VALUE)).toThrow();
     expect(() => advanceTaskObservationSession(midSess, { action_key: "a2", cost: Number.MAX_VALUE, outcome: "observed" })).toThrow();
+  });
+
+  it("Round-4 Probe 3: admissible B&B selector across split equality spans, split guard witnesses, world-eliminating diffs & seeded random parity", () => {
+    const meter = () => new SourceSemanticResourceLedger({ work_units: 200_000, memory_bytes: 10_000_000 });
+    // 3a: Equality witness span [0, 20) split cleanly across [0, 10) + [10, 20)
+    const expSplitEq: SourceExposureDescriptor = { workspace_id: "ws-plan", root_id: "r-eqs", source_version: "v1", content_digest: "dig-eqs", start_byte: 0, end_byte: 20, text: "0123456789abcdefghij" };
+    const catSplitEq = catWith(expSplitEq, ["0123456789abcdefghij"]);
+    const catPair = catWith(makeExp("r-pab", "cat A cat B"), ["cat A", "cat B"]);
+    const catInc = catWith(makeExp("r-i1", "cat Incumbent padding text here for size"), ["cat Incumbent"]);
+    const pA = admitObs(catPair, "pa", "cat A", "true");
+    const pB: GroundedObservation = { ...admitObs(catPair, "pb", "cat B", "unknown"), category_match: "true" };
+    const pA2: GroundedObservation = { ...pA, category_match: "unknown" };
+    const eqSplit = admitGroundedEqualityEdge({ edge_id: "eq-sp", left_observation_id: "pa", right_observation_id: "pb", supporting_spans: [requireHostSpan(catSplitEq, "0123456789abcdefghij")], epistemic_status: "structural_exact" }, [pA2, pB], [catSplitEq]);
+    const obsInc = admitObs(catInc, "pi", "cat Incumbent");
+    const splitCands: PackCandidatePassage[] = [
+      { candidate_id: "pair", root_id: "r-pab", source_version: "v1", content_digest: "dig-r-pab", intervals: [{ root_id: "r-pab", source_version: "v1", content_digest: "dig-r-pab", start_byte: 0, end_byte: 11 }], unlocked_component_ids: [], obligation_ids: [], access_position: 0 },
+      { candidate_id: "wit-1", root_id: "r-eqs", source_version: "v1", content_digest: "dig-eqs", intervals: [{ root_id: "r-eqs", source_version: "v1", content_digest: "dig-eqs", start_byte: 0, end_byte: 10 }], unlocked_component_ids: [], obligation_ids: [], access_position: 1 },
+      { candidate_id: "wit-2", root_id: "r-eqs-2", source_version: "v1", content_digest: "dig-eqs", intervals: [{ root_id: "r-eqs", source_version: "v1", content_digest: "dig-eqs", start_byte: 10, end_byte: 20 }], unlocked_component_ids: [], obligation_ids: [], access_position: 2 },
+      { candidate_id: "inc", root_id: "r-i1", source_version: "v1", content_digest: "dig-r-i1", intervals: [{ root_id: "r-i1", source_version: "v1", content_digest: "dig-r-i1", start_byte: 0, end_byte: 40 }], unlocked_component_ids: [], obligation_ids: [], access_position: 3 }
+    ];
+    for (const objective of [{ kind: "exact_count" }, { kind: "at_least_k", threshold_k: 1 }] as const) {
+      const sel = selectJointIntervalUnionPack({
+        candidates: splitCands, max_slots: 3, max_source_bytes: 35,
+        task_context: { contract: contractFor(objective), observations: [pA2, pB, obsInc], equality_edges: [eqSplit] },
+        meter: meter()
+      });
+      expect([...sel.selected_candidate_ids].sort()).toEqual(["pair", "wit-1", "wit-2"]);
+    }
+
+    // 3b & 3c: Split source_witness guard constraint & world-eliminating difference_edge ([1, 3] -> [3, 3])
+    const va: PremiseGuardExpr = { op: "var", var_id: "ga" };
+    const vb: PremiseGuardExpr = { op: "var", var_id: "gb" };
+    const catTri = catWith(makeExp("r-tri", "dog U1 dog U2 dog U3"), ["dog U1", "dog U2", "dog U3"]);
+    const u1 = admitObs(catTri, "u1", "dog U1");
+    const u2 = admitObs(catTri, "u2", "dog U2", { kind: "guarded", guard: va });
+    const u3 = admitObs(catTri, "u3", "dog U3", { kind: "guarded", guard: vb });
+    const expW = makeExp("r-gw", "0123456789abcdefghij");
+    const catW = catWith(expW, ["0123456789abcdefghij"]);
+    const diffElim1 = admitGroundedDifferenceEdge({ edge_id: "de1", left_observation_id: "u1", right_observation_id: "u2", epistemic_status: "structural_exact" }, [u1, u2], [catTri]);
+    const diffElim2 = admitGroundedDifferenceEdge({ edge_id: "de2", left_observation_id: "u1", right_observation_id: "u3", epistemic_status: "structural_exact" }, [u1, u3], [catTri]);
+    const diffSep23 = admitGroundedDifferenceEdge({ edge_id: "de3", left_observation_id: "u2", right_observation_id: "u3", supporting_spans: [requireHostSpan(catW, "0123456789abcdefghij")], epistemic_status: "structural_exact" }, [u2, u3], [catW]);
+    const gcSplit: GuardConstraint = { expr: { op: "and", args: [va, vb] }, provenance: { kind: "source_witness", supporting_spans: [requireHostSpan(catW, "0123456789abcdefghij")] } };
+    const worldCands: PackCandidatePassage[] = [
+      { candidate_id: "tri", root_id: "r-tri", source_version: "v1", content_digest: "dig-r-tri", intervals: [{ root_id: "r-tri", source_version: "v1", content_digest: "dig-r-tri", start_byte: 0, end_byte: 20 }], unlocked_component_ids: [], obligation_ids: [], access_position: 0 },
+      { candidate_id: "gw-1", root_id: "r-gw-1", source_version: "v1", content_digest: "dig-r-gw", intervals: [{ root_id: "r-gw", source_version: "v1", content_digest: "dig-r-gw", start_byte: 0, end_byte: 10 }], unlocked_component_ids: [], obligation_ids: [], access_position: 1 },
+      { candidate_id: "gw-2", root_id: "r-gw-2", source_version: "v1", content_digest: "dig-r-gw", intervals: [{ root_id: "r-gw", source_version: "v1", content_digest: "dig-r-gw", start_byte: 10, end_byte: 20 }], unlocked_component_ids: [], obligation_ids: [], access_position: 2 },
+      { candidate_id: "inc2", root_id: "r-i2", source_version: "v1", content_digest: "dig-r-i1", intervals: [{ root_id: "r-i1", source_version: "v1", content_digest: "dig-r-i1", start_byte: 0, end_byte: 15 }], unlocked_component_ids: [], obligation_ids: [], access_position: 3 }
+    ];
+    const selElim = selectJointIntervalUnionPack({
+      candidates: worldCands, max_slots: 3, max_source_bytes: 50,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [u1, u2, u3, obsInc], difference_edges: [diffElim1, diffElim2, diffSep23], guard_constraints: [gcSplit] },
+      meter: meter()
+    });
+    expect([...selElim.selected_candidate_ids].sort()).toEqual(["gw-1", "gw-2", "tri"]);
+    expect(selElim.certified_min_distinct).toBe(3);
+
+    // Pure world-eliminating standalone difference_edge jumping [1, 3] -> [3, 3] past a [2, 2] incumbent
+    const catTri2 = catWith(makeExp("r-tri2", "pet Q1 pet Q2 pet Q3"), ["pet Q1", "pet Q2", "pet Q3"]);
+    const q1 = admitObs(catTri2, "q1", "pet Q1");
+    const q2 = admitObs(catTri2, "q2", "pet Q2", { kind: "guarded", guard: va });
+    const q3 = admitObs(catTri2, "q3", "pet Q3", { kind: "guarded", guard: va });
+    const eqConflictLow = admitGroundedEqualityEdge({ edge_id: "eq-low", left_observation_id: "q1", right_observation_id: "q2", guard: { op: "not", arg: va }, epistemic_status: "structural_exact" }, [q1, q2], [catTri2]);
+    const diffElimOnly = admitGroundedDifferenceEdge({ edge_id: "de-elim", left_observation_id: "q1", right_observation_id: "q2", supporting_spans: [requireHostSpan(catW, "0123456789abcdefghij")], epistemic_status: "structural_exact" }, [q1, q2], [catW]);
+    const diff13 = admitGroundedDifferenceEdge({ edge_id: "de-13", left_observation_id: "q1", right_observation_id: "q3", epistemic_status: "structural_exact" }, [q1, q3], [catTri2]);
+    const diff23q = admitGroundedDifferenceEdge({ edge_id: "de-23q", left_observation_id: "q2", right_observation_id: "q3", epistemic_status: "structural_exact" }, [q2, q3], [catTri2]);
+    const pureElimCands: PackCandidatePassage[] = [
+      { candidate_id: "q-pack", root_id: "r-tri2", source_version: "v1", content_digest: "dig-r-tri2", intervals: [{ root_id: "r-tri2", source_version: "v1", content_digest: "dig-r-tri2", start_byte: 0, end_byte: 20 }], unlocked_component_ids: [], obligation_ids: [], access_position: 0 },
+      { candidate_id: "diff-w", root_id: "r-gw-w", source_version: "v1", content_digest: "dig-r-gw", intervals: [{ root_id: "r-gw", source_version: "v1", content_digest: "dig-r-gw", start_byte: 0, end_byte: 20 }], unlocked_component_ids: [], obligation_ids: [], access_position: 1 },
+      { candidate_id: "inc2", root_id: "r-i2", source_version: "v1", content_digest: "dig-r-i1", intervals: [{ root_id: "r-i1", source_version: "v1", content_digest: "dig-r-i1", start_byte: 0, end_byte: 15 }], unlocked_component_ids: [], obligation_ids: [], access_position: 2 }
+    ];
+    const selPureElim = selectJointIntervalUnionPack({
+      candidates: pureElimCands, max_slots: 2, max_source_bytes: 50,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [q1, q2, q3, obsInc], equality_edges: [eqConflictLow], difference_edges: [diffElimOnly, diff13, diff23q] },
+      meter: meter()
+    });
+    expect([...selPureElim.selected_candidate_ids].sort()).toEqual(["diff-w", "q-pack"]);
+    expect(selPureElim.certified_min_distinct).toBe(3);
+
+    // Seeded random 2^|P| parity across exact_count, at_least_k, enumerate & latest
+    let seed = 421337;
+    const nextRand = (): number => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+    const objectives = [{ kind: "exact_count" }, { kind: "at_least_k", threshold_k: 2 }, { kind: "enumerate" }, { kind: "latest" }] as const;
+    for (let trial = 0; trial < 8; trial += 1) {
+      const subset = splitCands.filter((_, idx) => idx === 0 || idx === 3 || nextRand() > 0.25);
+      const maxSlots = 2 + Math.floor(nextRand() * 2);
+      const maxBytes = 25 + Math.floor(nextRand() * 45);
+      const objective = objectives[trial % objectives.length]!;
+      const ctx = { contract: contractFor(objective), observations: [pA2, pB, obsInc], equality_edges: [eqSplit] };
+      const got = selectJointIntervalUnionPack({ candidates: subset, max_slots: maxSlots, max_source_bytes: maxBytes, task_context: ctx, meter: meter() });
+      const oracle = bruteForcePackOracle(subset, maxSlots, maxBytes, ctx);
+      expect([...got.selected_candidate_ids].sort()).toEqual(oracle.bestIds);
+    }
   });
 });

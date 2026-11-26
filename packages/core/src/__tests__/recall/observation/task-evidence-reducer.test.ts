@@ -644,5 +644,87 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
     const afterRetractWsA = retractRootObservations(afterSlice2, "r1", "ws-a");
     expect(afterRetractWsA.observations.map((o) => o.observation_id)).toEqual(["ob1", "ob2"]);
     expect(afterRetractWsA.equality_edges.map((e) => e.edge_id)).toEqual(["eq-wsb"]);
+
+    // Round-4 Probe 4: edge whose endpoints sit in ws-b but whose explicit supporting_span has workspace_id ws-a MUST be retracted when ws-a is replaced/retracted
+    const expWsAFull = makeExposure({ workspace_id: "ws-a", root_id: "r1", text: "cat Alpha" });
+    const catWsAFull = catalogWithSubs(expWsAFull, ["cat Alpha"]);
+    const spanWsA = requireHostSpan(catWsAFull, "cat Alpha");
+    const crossWsEdge = admitGroundedEqualityEdge({
+      edge_id: "eq-cross-ws", left_observation_id: "ob1", right_observation_id: "ob2",
+      supporting_spans: [spanWsA], epistemic_status: "structural_exact"
+    }, [ob1, ob2], [catWsAFull, catWsB]);
+    const crossEdgeState = { observations: [ob1, ob2], equality_edges: [eqWsB, crossWsEdge], difference_edges: [] };
+    expect(replacePinSlice(crossEdgeState, catWsAFull, []).equality_edges.map((e) => e.edge_id)).toEqual(["eq-wsb"]);
+    expect(retractRootObservations(crossEdgeState, "r1", "ws-a").equality_edges.map((e) => e.edge_id)).toEqual(["eq-wsb"]);
+  });
+
+  it("Round-4 Probes 1 & 2: enforces prior_uniqueness_invariant delivery & <=1 semantics and canonical UTC sameSpanInstantKey", () => {
+    const expP = makeExposure({ root_id: "r-pu", text: "cat UniqueA cat UniqueB" });
+    const catP = catalogWithSubs(expP, ["cat UniqueA", "cat UniqueB"]);
+    const oA = mustAdmit(catP, "ou1", "cat UniqueA");
+    const oB = mustAdmit(catP, "ou2", "cat UniqueB");
+    const pinP: ScopeInventoryPin = { workspace_id: "ws-wp2", root_id: "r-pu", source_version: "v1", content_digest: "dig-r-pu-v1", byte_length: expP.end_byte };
+    const mkPriorCert = (pins: readonly ScopeInventoryPin[], receipts: readonly ScopeExtractionReceipt[]): ScopeCertificate => ({
+      status: "exhausted_under_contract", domain_id: "dom-1", task_revision: "rev-1",
+      manifest_digest: computeInventoryManifestDigest(pins), inventory_pins: pins,
+      observed_coverage_digest: computeExtractionCoverageDigest(receipts), extraction_receipts: receipts,
+      closure_basis: "prior_uniqueness_invariant", prior_uniqueness_invariant: { basis_ref: "pu-1", task_revision: "rev-1" },
+      conditional_on_extraction: true
+    });
+
+    // delivered_intervals: [] invalidates prior_uniqueness_invariant (both with receipts & empty receipts), never certifying 0
+    const recEmpty: ScopeExtractionReceipt = { workspace_id: "ws-wp2", root_id: "r-pu", source_version: "v1", content_digest: "dig-r-pu-v1", covered_intervals: [[0, expP.end_byte]], observation_ids: [] };
+    const undelWithRec = reduceTaskEvidence({
+      contract: baseContract(), observations: [], delivered_intervals: [], scope_certificate: mkPriorCert([pinP], [recEmpty])
+    });
+    expect(undelWithRec.scope_status).toBe("open");
+    expect(undelWithRec.certificate_assumptions).toContain("scope_invalidated:undelivered_extraction_receipt");
+    const undelNoRec = reduceTaskEvidence({
+      contract: baseContract(), observations: [], delivered_intervals: [], scope_certificate: mkPriorCert([pinP], [])
+    });
+    expect(undelNoRec.scope_status).toBe("open");
+    expect(undelNoRec.certificate_assumptions).toContain("scope_invalidated:undelivered_inventory_pin");
+
+    // Valid prior_uniqueness without exhausted inventory & min === 0: scope_status stays "open", bounds [0, 1] for exact_count/enumerate/at_least_k(1), "false" only for k >= 2
+    const openPuCert = mkPriorCert([], []);
+    const puZeroExact = reduceTaskEvidence({ contract: baseContract(), observations: [], scope_certificate: openPuCert });
+    expect(puZeroExact.scope_status).toBe("open");
+    expect(puZeroExact.semantic_status).toBe("partial_with_bounds");
+    expect(puZeroExact.task_answer_bounds).toEqual({ min: 0, max: 1 });
+    const puZeroEnum = reduceTaskEvidence({ contract: baseContract({ objective: { kind: "enumerate" } }), observations: [], scope_certificate: openPuCert });
+    expect(puZeroEnum.semantic_status).toBe("partial_with_bounds");
+    const puZeroGe1 = reduceTaskEvidence({ contract: baseContract({ objective: { kind: "at_least_k", threshold_k: 1 } }), observations: [], scope_certificate: openPuCert });
+    expect(puZeroGe1.semantic_status).toBe("partial_with_bounds");
+    const puZeroGe2 = reduceTaskEvidence({ contract: baseContract({ objective: { kind: "at_least_k", threshold_k: 2 } }), observations: [], scope_certificate: openPuCert });
+    expect(puZeroGe2.semantic_status).toBe("certified_complete");
+    expect(puZeroGe2.task_answer_bounds.singleton_answer).toBe("false");
+
+    // min=1 & max=1 closes via prior_uniqueness_invariant to exhausted_under_contract + singleton_answer: 1
+    const recOne: ScopeExtractionReceipt = { workspace_id: "ws-wp2", root_id: "r-pu", source_version: "v1", content_digest: "dig-r-pu-v1", covered_intervals: [[0, 11]], observation_ids: ["ou1"] };
+    const puOne = reduceTaskEvidence({
+      contract: baseContract(), observations: [oA],
+      delivered_intervals: [{ root_id: "r-pu", source_version: "v1", content_digest: "dig-r-pu-v1", start_byte: 0, end_byte: 11 }],
+      scope_certificate: mkPriorCert([pinP], [recOne])
+    });
+    expect(puOne.scope_status).toBe("exhausted_under_contract");
+    expect(puOne.semantic_status).toBe("certified_complete");
+    expect(puOne.task_answer_bounds.singleton_answer).toBe(1);
+
+    // min >= 2 contradicts prior_uniqueness_invariant -> scope open + prior_uniqueness_exceeded
+    const diffAB = admitGroundedDifferenceEdge({ edge_id: "d-ab", left_observation_id: "ou1", right_observation_id: "ou2", epistemic_status: "structural_exact" }, [oA, oB], [catP]);
+    const recTwo: ScopeExtractionReceipt = { workspace_id: "ws-wp2", root_id: "r-pu", source_version: "v1", content_digest: "dig-r-pu-v1", covered_intervals: [[0, expP.end_byte]], observation_ids: ["ou1", "ou2"] };
+    const puExceeded = reduceTaskEvidence({ contract: baseContract(), observations: [oA, oB], difference_edges: [diffAB], scope_certificate: mkPriorCert([pinP], [recTwo]) });
+    expect(puExceeded.scope_status).toBe("open");
+    expect(puExceeded.semantic_status).toBe("partial_with_bounds");
+    expect(puExceeded.task_answer_bounds.max).toBe("unbounded");
+    expect(puExceeded.certificate_assumptions).toContain("scope_invalidated:prior_uniqueness_exceeded");
+
+    // Round-4 Probe 2: canonical UTC instant key catches "Z" vs ".000Z" same-span contradiction
+    const oRealZ = mustAdmit(catP, "oz1", "cat UniqueA", { effective_at_iso: "2026-01-01T00:00:00Z", realization_state: "realized_current" });
+    const oPlanMs = mustAdmit(catP, "oz2", "cat UniqueA", { effective_at_iso: "2026-01-01T00:00:00.000Z", realization_state: "planned_or_hypothetical" });
+    const eqSame = admitGroundedEqualityEdge({ edge_id: "eq-zms", left_observation_id: "oz1", right_observation_id: "oz2", epistemic_status: "structural_exact" }, [oRealZ, oPlanMs], [catP]);
+    const zmsConflict = reduceTaskEvidence({ contract: baseContract(), observations: [oRealZ, oPlanMs], equality_edges: [eqSame] });
+    expect(zmsConflict.semantic_status).toBe("model_conflict");
+    expect(zmsConflict.conflicts[0]?.kind).toBe("internal_equality_difference_conflict");
   });
 });

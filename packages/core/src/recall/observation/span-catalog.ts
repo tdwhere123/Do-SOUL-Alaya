@@ -204,6 +204,88 @@ function admitObservationWithVerifiedCatalog(
   return { status: "admitted", observation };
 }
 
+export type GroundedEdgeSpanInput = Readonly<{
+  edge_id: string;
+  left_observation_id: string;
+  right_observation_id: string;
+  supporting_span_ids?: readonly string[];
+  supporting_spans?: readonly IssuedSpanEntry[];
+}>;
+
+/** Verifies edge endpoints, catalog bindings (merging multi-fragment catalogs per pin), and supporting spans. */
+export function resolveVerifiedEdgeSpans(
+  input: GroundedEdgeSpanInput,
+  observations: readonly GroundedObservation[],
+  catalogs: readonly HostSpanCatalog[]
+): readonly IssuedSpanEntry[] {
+  if (input.left_observation_id === input.right_observation_id) {
+    throw new CoreError("VALIDATION", `edge ${input.edge_id} cannot connect an observation to itself`);
+  }
+  const obsMap = new Map(observations.map((o) => [o.observation_id, o]));
+  const left = obsMap.get(input.left_observation_id);
+  const right = obsMap.get(input.right_observation_id);
+  if (left === undefined || right === undefined) {
+    throw new CoreError("NOT_FOUND", `edge endpoints (${input.left_observation_id}, ${input.right_observation_id}) must exist`);
+  }
+  const verifiedByPin = new Map<string, HostSpanCatalog[]>();
+  for (const cat of catalogs) {
+    const v = verifyCatalogBoundToExposure(cat);
+    const key = canonicalJson([v.exposure.workspace_id, v.exposure.root_id, v.exposure.source_version, v.exposure.content_digest]);
+    (verifiedByPin.get(key) ?? (verifiedByPin.set(key, []), verifiedByPin.get(key)!)).push(v);
+  }
+  if (input.supporting_spans !== undefined && input.supporting_spans.length > 0) {
+    return dedupeVerifiedSpans(input.supporting_spans.map((span) => verifySpanAgainstCatalogs(span, verifiedByPin, observations)));
+  }
+  if (input.supporting_span_ids === undefined || input.supporting_span_ids.length === 0) {
+    return dedupeVerifiedSpans([verifySpanAgainstCatalogs(left.mention_span, verifiedByPin, observations), verifySpanAgainstCatalogs(right.mention_span, verifiedByPin, observations)]);
+  }
+  const endpointCatalogs = [left, right].flatMap((o) => verifiedByPin.get(canonicalJson([o.workspace_id, o.root_id, o.source_version, o.content_digest])) ?? []);
+  const searchCatalogs = endpointCatalogs.length > 0 ? [...new Set(endpointCatalogs)] : [...verifiedByPin.values()].flat();
+  const spansById = new Map<string, IssuedSpanEntry[]>();
+  for (const cat of searchCatalogs) {
+    for (const span of cat.spans) (spansById.get(span.span_id) ?? (spansById.set(span.span_id, []), spansById.get(span.span_id)!)).push(span);
+  }
+  return dedupeVerifiedSpans(input.supporting_span_ids.map((id) => {
+    const matches = spansById.get(id) ?? [];
+    if (matches.length === 0) throw new CoreError("NOT_FOUND", `supporting span_id ${id} not found in verified catalogs`);
+    const distinct = new Set(matches.map((m) => canonicalJson([m.workspace_id, m.root_id, m.source_version, m.content_digest, m.abs_start, m.abs_end, m.text])));
+    if (distinct.size > 1) throw new CoreError("VALIDATION", `ambiguous or conflicting supporting span_id ${id}; pass verified supporting_spans`);
+    return matches[0]!;
+  }));
+}
+
+function dedupeVerifiedSpans(spans: readonly IssuedSpanEntry[]): readonly IssuedSpanEntry[] {
+  const seen = new Set<string>();
+  const out: IssuedSpanEntry[] = [];
+  for (const span of spans) {
+    const key = canonicalJson(span);
+    if (!seen.has(key)) { seen.add(key); out.push(span); }
+  }
+  return out;
+}
+
+function verifySpanAgainstCatalogs(
+  span: IssuedSpanEntry,
+  verifiedByPin: ReadonlyMap<string, readonly HostSpanCatalog[]>,
+  observations: readonly GroundedObservation[]
+): IssuedSpanEntry {
+  const matchingObs = observations.find(
+    (o) => (span.workspace_id === undefined || o.workspace_id === span.workspace_id) &&
+      o.root_id === span.root_id && o.source_version === span.source_version && o.content_digest === span.content_digest
+  );
+  const candidates = matchingObs !== undefined
+    ? (verifiedByPin.get(canonicalJson([matchingObs.workspace_id, span.root_id, span.source_version, span.content_digest])) ?? [])
+    : [...verifiedByPin.values()].flat().filter(
+        (c) => (span.workspace_id === undefined || c.exposure.workspace_id === span.workspace_id) &&
+          c.exposure.root_id === span.root_id && c.exposure.source_version === span.source_version && c.exposure.content_digest === span.content_digest
+      );
+  for (const cat of candidates) {
+    const found = cat.spans.find((s) => canonicalJson(s) === canonicalJson(span));
+    if (found !== undefined) return found;
+  }
+  throw new CoreError("VALIDATION", `supporting span ${span.span_id} (${span.root_id}@${span.source_version}) is not verified in supplied HostSpanCatalogs`);
+}
+
 /** Language-agnostic check for bare numeric strings lacking any alphabetic referent. */
 export function isBareCountNumeral(text: string): boolean {
   const normalized = text.trim().replace(/^[([{"'`]+|[.,!?;:\])}"'`]+$/gu, "").trim();

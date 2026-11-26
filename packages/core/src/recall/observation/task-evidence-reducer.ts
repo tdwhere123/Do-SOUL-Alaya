@@ -255,8 +255,13 @@ function assembleFinalReduction(
   const hasPendingReads = unreadSpanCount > 0 || unopenedClueCount > 0;
   const hasDominantUnknownLatest = outcomes.some((o) => o.has_undated_or_dominant_unknown_latest);
   const residual = mergeResiduals(outcomes.map((o) => o.residual), !scope.overwrite_window_closed || hasPendingReads || hasDominantUnknownLatest);
+  const priorExceeded = scope.is_prior_uniqueness && minCount >= 2;
+  const priorUnclosedWithoutInv = scope.is_prior_uniqueness && !scope.inventory_exhausted && !(minCount === 1 && maxCount === 1);
+  const finalScopeStatus: "open" | "exhausted_under_contract" =
+    priorExceeded || priorUnclosedWithoutInv || scope.scope_status === "open" ? "open" : "exhausted_under_contract";
+  const finalAssumptions = priorExceeded ? [...assumptions, "scope_invalidated:prior_uniqueness_exceeded"] : assumptions;
   const answer = resolveObjectiveAnswer({
-    contract, outcomes, minCount, maxCount, feasibleCounts, hasTentative, hasPendingReads, canCertifyGuardMode, scope, residual
+    contract, outcomes, minCount, maxCount, feasibleCounts, hasTentative, hasPendingReads, canCertifyGuardMode, scope, finalScopeStatus, residual
   });
   return {
     task_revision: contract.task_revision,
@@ -267,8 +272,8 @@ function assembleFinalReduction(
       ...(feasibleCounts === undefined ? {} : { feasible_counts: feasibleCounts })
     },
     task_answer_bounds: answer.bounds,
-    scope_status: scope.scope_status,
-    certificate_assumptions: assumptions,
+    scope_status: finalScopeStatus,
+    certificate_assumptions: finalAssumptions,
     qualification_residual: residual,
     conflicts
   };
@@ -277,25 +282,29 @@ function assembleFinalReduction(
 function resolveObjectiveAnswer(params: Readonly<{
   contract: TaskContract; outcomes: readonly WorldOutcome[]; minCount: number; maxCount: number;
   feasibleCounts: readonly number[] | undefined; hasTentative: boolean; hasPendingReads: boolean;
-  canCertifyGuardMode: boolean; scope: ScopeValidation; residual: QualificationResidual;
+  canCertifyGuardMode: boolean; scope: ScopeValidation; finalScopeStatus: "open" | "exhausted_under_contract";
+  residual: QualificationResidual;
 }>): Readonly<{ certified: boolean; bounds: TaskAnswerBounds }> {
-  const { contract, outcomes, minCount, maxCount, feasibleCounts, hasTentative, hasPendingReads, canCertifyGuardMode, scope, residual } = params;
-  const scopeClosed = scope.scope_status === "exhausted_under_contract";
-  const boundedMax: number | "unbounded" = scopeClosed ? maxCount : "unbounded";
+  const { contract, outcomes, minCount, maxCount, feasibleCounts, hasTentative, hasPendingReads, canCertifyGuardMode, scope, finalScopeStatus, residual } = params;
+  const priorActive = scope.is_prior_uniqueness && minCount < 2;
+  const priorClosedMax = priorActive && !scope.inventory_exhausted ? Math.max(minCount, 1) : maxCount;
+  const scopeClosed = finalScopeStatus === "exhausted_under_contract";
+  const boundedMax: number | "unbounded" = scopeClosed ? maxCount : priorActive ? priorClosedMax : "unbounded";
 
   switch (contract.objective.kind) {
     case "exact_count": {
-      const taskMax: number | "unbounded" = scopeClosed || scope.is_prior_uniqueness ? maxCount : "unbounded";
       const isSingleton = minCount === maxCount && (feasibleCounts === undefined || feasibleCounts.length === 1);
       const certified = scopeClosed && !hasTentative && !hasPendingReads && isSingleton && canCertifyGuardMode;
-      return { certified, bounds: certified ? { min: minCount, max: minCount, singleton_answer: minCount } : { min: minCount, max: taskMax } };
+      return { certified, bounds: certified ? { min: minCount, max: minCount, singleton_answer: minCount } : { min: minCount, max: boundedMax } };
     }
     case "at_least_k": {
       const k = contract.objective.threshold_k;
-      const certTrue = minCount >= k && !hasTentative && canCertifyGuardMode;
-      const certFalse = scopeClosed && maxCount < k && !hasTentative && !hasPendingReads && canCertifyGuardMode;
+      const certTrue = !priorActive && minCount >= k && !hasTentative && canCertifyGuardMode ||
+        (priorActive && scopeClosed && minCount >= k && !hasTentative && canCertifyGuardMode);
+      const effectiveUpper = scopeClosed ? maxCount : priorActive ? priorClosedMax : undefined;
+      const certFalse = effectiveUpper !== undefined && effectiveUpper < k && !hasTentative && !hasPendingReads && canCertifyGuardMode;
       if (certTrue) return { certified: true, bounds: { min: minCount, max: boundedMax, singleton_answer: "true" } };
-      if (certFalse) return { certified: true, bounds: { min: minCount, max: maxCount, singleton_answer: "false" } };
+      if (certFalse) return { certified: true, bounds: { min: minCount, max: effectiveUpper, singleton_answer: "false" } };
       return { certified: false, bounds: { min: minCount, max: boundedMax } };
     }
     case "enumerate": {
@@ -305,8 +314,10 @@ function resolveObjectiveAnswer(params: Readonly<{
     }
     case "latest": {
       const commonLatest = extractCommonLatestState(outcomes);
-      const certified = scope.overwrite_window_closed && !residual.unread_overwrite_risk && !hasTentative &&
-        !hasPendingReads && residual.latest_tie_observation_ids.length === 0 && commonLatest !== null && canCertifyGuardMode;
+      const certified = !priorActive ? (scope.overwrite_window_closed && !residual.unread_overwrite_risk && !hasTentative &&
+        !hasPendingReads && residual.latest_tie_observation_ids.length === 0 && commonLatest !== null && canCertifyGuardMode)
+        : (scopeClosed && scope.overwrite_window_closed && !residual.unread_overwrite_risk && !hasTentative &&
+          !hasPendingReads && residual.latest_tie_observation_ids.length === 0 && commonLatest !== null && canCertifyGuardMode);
       return { certified, bounds: certified ? { min: minCount, max: maxCount, singleton_answer: commonLatest! } : { min: minCount, max: boundedMax } };
     }
     case "open_qa":
