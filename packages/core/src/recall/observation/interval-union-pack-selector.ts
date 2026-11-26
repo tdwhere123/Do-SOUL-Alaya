@@ -106,21 +106,32 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   });
   stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
 
+  const paidFitCache = new Map<string, boolean>();
+  const paidFit = (pack: readonly PackCandidatePassage[]): boolean => {
+    if (input.fit_pack === undefined) return true;
+    const key = pack.map((c) => c.candidate_id).join("\0");
+    const cached = paidFitCache.get(key);
+    if (cached !== undefined) return cached;
+    const fits = input.fit_pack(pack, input.meter);
+    paidFitCache.set(key, fits);
+    return fits;
+  };
+
   try {
     input.meter.retain(candidates, "interval-union pack candidates");
     input.meter.charge(1, 64, "interval-union pack admission");
-    const validIncumbent = verifyIncumbentFit(incumbent, input.fit_pack, input.meter);
-    if (validIncumbent.length > 0) {
-      const incumbentScore = evaluatePack(validIncumbent, input.task_context, undefined, input.meter);
-      if (incumbentScore === null) {
-        if (input.fit_pack === undefined) throw new CoreError("VALIDATION", "incumbent pack contains conflicting observation evidence");
-      } else {
-        bestSelected = validIncumbent;
-        bestScore = incumbentScore;
+    if (incumbent.length > 0) {
+      const init = verifyIncumbentPrefixes({
+        incumbent, paidFit, taskContext: input.task_context, meter: input.meter
+      });
+      if (init.score !== null) {
+        bestSelected = init.selected;
+        bestScore = init.score;
       }
+      exhausted = init.exhausted;
     }
 
-    while (stack.length > 0) {
+    while (!exhausted && stack.length > 0) {
       if (input.cancelled?.() === true) { wasCancelled = true; break; }
       const frame = stack[stack.length - 1]!;
       nodesVisited += 1;
@@ -128,20 +139,25 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
 
       let currentScore: PackScore | null = emptyPackScore();
       let currentBytes = 0;
-      let feasible = true;
+      let fitsEncoder = true;
       if (frame.current.length > 0) {
         currentBytes = computeVersionedIntervalUnionBytes(frame.current);
-        feasible = currentBytes <= input.max_source_bytes && (input.fit_pack === undefined || input.fit_pack(frame.current, input.meter));
-        if (feasible) {
-          currentScore = evaluatePack(frame.current, input.task_context, currentBytes, input.meter);
-          if (currentScore === null) feasible = false;
-          else if (isStrictlyBetter(currentScore, bestScore, input.task_context !== undefined, objective)) {
-            bestSelected = [...frame.current];
-            bestScore = currentScore;
-          }
+        if (currentBytes > input.max_source_bytes) {
+          stack.pop();
+          continue;
+        }
+        currentScore = evaluatePack(frame.current, input.task_context, currentBytes, input.meter);
+        if (currentScore === null) {
+          stack.pop();
+          continue;
+        }
+        fitsEncoder = paidFit(frame.current);
+        if (fitsEncoder && isStrictlyBetter(currentScore, bestScore, input.task_context !== undefined, objective)) {
+          bestSelected = [...frame.current];
+          bestScore = currentScore;
         }
       }
-      if (!feasible || frame.current.length >= input.max_slots || frame.index >= ordered.length) {
+      if (frame.current.length >= input.max_slots || frame.index >= ordered.length) {
         stack.pop();
         continue;
       }
@@ -154,15 +170,17 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
         stack.pop();
         continue;
       }
-      const dom = buildSharedSignatureAndPrivCost(frame.current, frame.usedRoots, frame.index, suffixIndex, input.task_context);
-      const bucket = dominanceBuckets.get(dom.key) ?? [];
-      if (isDominatedByBucket(bucket, currentScore!, dom.privCost, input.task_context, input.fit_pack !== undefined)) {
-        prunedBySharedDominance += 1;
-        stack.pop();
-        continue;
+      if (fitsEncoder) {
+        const dom = buildSharedSignatureAndPrivCost(frame.current, frame.usedRoots, frame.index, suffixIndex, input.task_context);
+        const bucket = dominanceBuckets.get(dom.key) ?? [];
+        if (isDominatedByBucket(bucket, currentScore!, dom.privCost, input.task_context, input.fit_pack !== undefined)) {
+          prunedBySharedDominance += 1;
+          stack.pop();
+          continue;
+        }
+        bucket.push({ score: currentScore!, privCost: dom.privCost, hasCustomFitPack: input.fit_pack !== undefined });
+        dominanceBuckets.set(dom.key, bucket);
       }
-      bucket.push({ score: currentScore!, privCost: dom.privCost, hasCustomFitPack: input.fit_pack !== undefined });
-      dominanceBuckets.set(dom.key, bucket);
 
       const nextCand = ordered[frame.index]!;
       const excludeUb = evaluateSubtreeBound({
@@ -219,20 +237,31 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   };
 }
 
-function verifyIncumbentFit(
-  incumbent: readonly PackCandidatePassage[],
-  fitPack: SelectIntervalUnionPackInput["fit_pack"],
-  meter: SourceSemanticResourceLedger
-): PackCandidatePassage[] {
-  if (incumbent.length === 0) return [];
-  if (fitPack === undefined) return [...incumbent];
-  let len = incumbent.length;
-  while (len > 0) {
+function verifyIncumbentPrefixes(params: Readonly<{
+  incumbent: readonly PackCandidatePassage[];
+  paidFit: (pack: readonly PackCandidatePassage[]) => boolean;
+  taskContext: PackTaskContext | undefined;
+  meter: SourceSemanticResourceLedger;
+}>): Readonly<{ selected: PackCandidatePassage[]; score: PackScore | null; exhausted: boolean }> {
+  const { incumbent, paidFit, taskContext, meter } = params;
+  let selected: PackCandidatePassage[] = [];
+  let score: PackScore | null = null;
+  let exhausted = false;
+  for (let len = 1; len <= incumbent.length; len += 1) {
     const prefix = incumbent.slice(0, len);
-    if (fitPack(prefix, meter)) return prefix;
-    len -= 1;
+    try {
+      if (!paidFit(prefix)) break;
+      const prefixScore = evaluatePack(prefix, taskContext, undefined, meter);
+      if (prefixScore === null) break;
+      selected = prefix;
+      score = prefixScore;
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+      exhausted = true;
+      break;
+    }
   }
-  return [];
+  return { selected, score, exhausted };
 }
 
 function indexCandidates(candidates: readonly PackCandidatePassage[]): Map<string, PackCandidatePassage> {

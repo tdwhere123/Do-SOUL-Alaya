@@ -174,7 +174,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     const maxSlots = Math.max(1, input.budget.page_budget);
     const fitPack = (selected: readonly PackCandidatePassage[], packMeter: SourceSemanticResourceLedger): boolean =>
       checkRealEncoderFit(selected, infoById, input, interpretation, budget, params.requestDigest, allValues.length, packMeter);
-    const incumbentIds = buildValidIncumbentIds(infos, maxSlots, budget.max_total_tokens, fitPack, childMeter);
+    const incumbentIds = buildValidIncumbentIds(infos, maxSlots, budget.max_total_tokens);
     const selection = selectJointIntervalUnionPack({
       candidates: infos.map((i) => i.candidate),
       max_slots: maxSlots,
@@ -352,9 +352,7 @@ function buildCandidateInfos(
 }
 
 function buildValidIncumbentIds(
-  infos: readonly CandidatePayloadInfo[], maxSlots: number, maxBytes: number,
-  fitPack: (selected: readonly PackCandidatePassage[], packMeter: SourceSemanticResourceLedger) => boolean,
-  packMeter: SourceSemanticResourceLedger
+  infos: readonly CandidatePayloadInfo[], maxSlots: number, maxBytes: number
 ): string[] {
   const picked: CandidatePayloadInfo[] = [];
   const roots = new Set<string>();
@@ -364,14 +362,6 @@ function buildValidIncumbentIds(
     const next = [...picked, info];
     const cands = next.map((x) => x.candidate);
     if (computeVersionedIntervalUnionBytes(cands) > maxBytes) break;
-    let fits = false;
-    try {
-      fits = fitPack(cands, packMeter);
-    } catch (err) {
-      if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
-      break;
-    }
-    if (!fits) break;
     picked.push(info);
     roots.add(info.candidate.root_id);
   }
@@ -433,6 +423,9 @@ function checkRealEncoderFit(
     continuation: trialContinuation,
     representation: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, policy: "construct_index_then_page_then_payload", page_budget: entries.length, identity_tie_break: "serialization", ...(entries.length > 1 ? { disclosure_codec: "page_delta" as const } : {}) }
   };
+  const framing = new RecallEnvelopeFraming(packMeter);
+  framing.begin();
+  entries.forEach(() => framing.entry());
   const encoded = encodeIndexResults(trialIndex, previews, budget.max_total_tokens, trialMetadata, undefined, undefined, { dependency_byte_limit: 0 });
   if (encoded.length !== entries.length) return false;
   for (let i = 0; i < encoded.length; i += 1) {
@@ -442,6 +435,7 @@ function checkRealEncoderFit(
     if (row.target.span.content_start > info.start_byte || row.target.span.content_end < info.end_byte) return false;
   }
   const framed = frameEncodedIndex(trialIndex, encoded);
+  framing.enterCodec();
   const wire = encodeRecallPageResponse({
     delivery_id: `delivery_${preparedDeliveryId(requestDigest, framed)}`, index: framed, results: encoded,
     active_constraints: input.governance?.constraints ?? [],
@@ -449,15 +443,12 @@ function checkRealEncoderFit(
     active_constraints_completeness: input.governance?.completeness ?? "incomplete",
     degradation_reason: null
   });
-  const framing = new RecallEnvelopeFraming(packMeter);
-  framing.begin();
-  entries.forEach(() => framing.entry());
-  framing.enterCodec();
   const wireBytes = framing.measure(wire);
   if (wireBytes > budget.max_encoded_bytes) return false;
   if (input.response_view !== "passage") return true;
   framing.enterCodec();
-  return framing.measure(projectPassageRecallResponse(wire)) - wireBytes <= budget.max_encoded_bytes;
+  const passage = projectPassageRecallResponse(wire);
+  return framing.measure(passage) - wireBytes <= budget.max_encoded_bytes;
 }
 
 function materializeOrderedValues(

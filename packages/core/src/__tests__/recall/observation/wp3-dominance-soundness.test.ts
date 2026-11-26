@@ -197,4 +197,74 @@ describe("WP3 Dominance Signature & Subtree Cost Bound Soundness", () => {
       encoder_fit_verified: true
     });
   });
+
+  it("explores extensions of fit_pack-rejected prefixes so [B, C] is found when [B] is rejected", () => {
+    const candidates: PackCandidatePassage[] = [
+      {
+        candidate_id: "A", root_id: "r-na", source_version: "v1", content_digest: "dig-na",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-na", source_version: "v1", content_digest: "dig-na", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-1"], obligation_ids: [], access_position: 0
+      },
+      {
+        candidate_id: "B", root_id: "r-nb", source_version: "v1", content_digest: "dig-nb",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-nb", source_version: "v1", content_digest: "dig-nb", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-1"], obligation_ids: [], access_position: 1
+      },
+      {
+        candidate_id: "C", root_id: "r-nc", source_version: "v1", content_digest: "dig-nc",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-nc", source_version: "v1", content_digest: "dig-nc", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-2"], obligation_ids: [], access_position: 2
+      }
+    ];
+    const res = selectJointIntervalUnionPack({
+      candidates,
+      max_slots: 2,
+      max_source_bytes: 100,
+      fit_pack: (selected) => selected.map((c) => c.candidate_id).sort().join(",") === "B,C",
+      meter: meter()
+    });
+    expect([...res.selected_candidate_ids].sort()).toEqual(["B", "C"]);
+    expect(res.anytime_bounds).toMatchObject({
+      lower_bound_L: 2,
+      upper_bound_U: 2,
+      stop_reason: "optimal_exhausted",
+      encoder_fit_verified: true
+    });
+  });
+
+  it("retains committed len=1 incumbent prefix when prefix len=2 exhausts the resource ledger", () => {
+    const candidates: PackCandidatePassage[] = [
+      {
+        candidate_id: "A", root_id: "r-ia", source_version: "v1", content_digest: "dig-ia",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-ia", source_version: "v1", content_digest: "dig-ia", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-1"], obligation_ids: [], access_position: 0
+      },
+      {
+        candidate_id: "B", root_id: "r-ib", source_version: "v1", content_digest: "dig-ib",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-ib", source_version: "v1", content_digest: "dig-ib", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-2"], obligation_ids: [], access_position: 1
+      }
+    ];
+    const tightMeter = new SourceSemanticResourceLedger({ work_units: 1000, memory_bytes: 5_000_000 });
+    const res = selectJointIntervalUnionPack({
+      candidates,
+      max_slots: 2,
+      max_source_bytes: 100,
+      incumbent_candidate_ids: ["A", "B"],
+      fit_pack: (selected, m) => {
+        m.charge(selected.length >= 2 ? 1000 : 10, 0, "tight incumbent fit");
+        return true;
+      },
+      meter: tightMeter
+    });
+    expect(res.status).toBe("incumbent_retained_on_exhaustion");
+    expect(res.selected_candidate_ids).toEqual(["A"]);
+    expect(res.used_incumbent_fallback).toBe(true);
+    expect(res.anytime_bounds).toMatchObject({
+      lower_bound_L: 1,
+      stop_reason: "budget_interrupted",
+      encoder_fit_verified: true
+    });
+    expect(res.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(res.anytime_bounds!.upper_bound_U);
+  });
 });
