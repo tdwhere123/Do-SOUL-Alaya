@@ -353,6 +353,26 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
     gold: PET_RUBRIC,
     prediction: "Melanie has three pets. Their names are Oliver, Luna, and Bailey."
   }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Alice has birds (Melanie has Oliver and Luna and Bailey)."
+  }).structured_set_count_verdict).toBe("pass");
+  const parentheticalAlice = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver (Alice has Luna and Bailey)."
+  });
+  expect(parentheticalAlice.structured_set_count_verdict).toBe("fail");
+  expect(parentheticalAlice.structured_reasons.some((row) => row.startsWith("wrong_subject"))).toBe(true);
+  const belonged = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver. Luna and Bailey belong to Alice."
+  });
+  expect(belonged.structured_set_count_verdict).toBe("fail");
+  expect(belonged.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Luna", "wrong_subject:Bailey"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Oliver, Luna, and Bailey belong to Melanie, while Max belongs to Alice."
+  }).structured_set_count_verdict).toBe("pass");
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {

@@ -11,11 +11,23 @@ export type PolarityItem = {
   readonly negated: boolean;
 };
 
-const OWNER_VERB = String.raw`has|have|had|hosted|owns|owned|named|got|gets|get|received|brought|adopted`;
+const OWNER_VERB = String.raw`has|have|had|hosted|owns|owned|named|got|gets|get|received|brought|adopted|keeps|kept`;
+const POST_OWNER = String.raw`belong(?:s|ed)?\s+to|owned\s+by|hosted\s+by|adopted\s+by|kept\s+by`;
+const PERSON = String.raw`[\p{L}][\p{L}'-]*`;
 const OWNER_SPLIT = new RegExp(
-  String.raw`(?:[,;]|\b(?:while|whereas|but|and)\s+)\s*(?=[\p{L}][\p{L}'-]*(?:'s\b|\s+(?:${OWNER_VERB})\b))`,
+  String.raw`(?:[,;]|\b(?:while|whereas|but|and)\s+)\s*(?=${PERSON}(?:'s\b|\s+(?:${OWNER_VERB})\b))|(?:[,;]|\b(?:while|whereas|but)\s+)\s*(?=${PERSON}\s+(?:${POST_OWNER})\b)`,
   "giu"
 );
+const POST_OWNER_SPAN = new RegExp(String.raw`\b(?:${POST_OWNER})\s+[\p{L}][\p{L}'-]*\b`, "giu");
+
+function peelParens(text: string): { readonly host: string; readonly inner: readonly string[] } {
+  const inner: string[] = [];
+  const host = text.replaceAll(/\(([^)]*)\)/gu, (_all, body: string) => {
+    inner.push(body);
+    return " ";
+  });
+  return { host, inner };
+}
 
 export function splitSentences(text: string): string[] {
   return text.split(/(?<=[.!?;])(?:\s+|$)/u)
@@ -26,23 +38,17 @@ export function splitSentences(text: string): string[] {
 
 export function splitAttributionClauses(text: string): string[] {
   return splitSentences(text).flatMap((sentence) => {
-    OWNER_SPLIT.lastIndex = 0;
-    return sentence.split(OWNER_SPLIT).map((part) => part.trim()).filter((part) => part.length > 0);
+    const { host, inner } = peelParens(sentence);
+    return [host, ...inner].flatMap((part) => {
+      OWNER_SPLIT.lastIndex = 0;
+      return part.split(OWNER_SPLIT).map((row) => row.trim()).filter((row) => row.length > 0);
+    });
   });
 }
 
 export function hasToken(haystack: string, needle: string): boolean {
   const escaped = needle.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "iu").test(haystack);
-}
-
-function peelParens(text: string): { readonly host: string; readonly inner: readonly string[] } {
-  const inner: string[] = [];
-  const host = text.replaceAll(/\(([^)]*)\)/gu, (_all, body: string) => {
-    inner.push(body);
-    return " ";
-  });
-  return { host, inner };
 }
 
 function splitList(text: string): string[] {
@@ -89,6 +95,7 @@ export function stripListNoise(text: string): string {
   return text
     .replace(DISCOURSE_PREFIX, " ")
     .replace(CALENDAR, " ")
+    .replace(POST_OWNER_SPAN, " ")
     .replaceAll(/\b\d{4}-\d{2}-\d{2}\b/gu, " ")
     .replaceAll(/\bR\d+\b/gu, " ")
     .replaceAll(/\b\d+\b/gu, " ");
