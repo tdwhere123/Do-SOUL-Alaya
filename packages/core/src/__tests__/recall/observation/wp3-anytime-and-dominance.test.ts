@@ -25,6 +25,7 @@ import {
   encodeRecallPageResponse,
   frameEncodedIndex,
   issueHostSpanCatalog,
+  reduceTaskEvidence,
   requireHostSpan,
   selectJointIntervalUnionPack,
   type PackTaskContext
@@ -100,6 +101,46 @@ describe("WP3 Shared-Source Dominance, Encoder Fit & Anytime Bounds", () => {
     const narrow = { ...wide, max_distinct: 3, ambiguity_width: 0 };
     expect(isStrictlyBetter(narrow, wide, true, { kind: "exact_count" })).toBe(true);
     expect(isStrictlyBetter(wide, narrow, true, { kind: "exact_count" })).toBe(false);
+    const certifiedLatest = { ...narrow, min_distinct: 2, max_distinct: 2, latest_support: 1, certified_complete: true };
+    expect(isStrictlyBetter(narrow, certifiedLatest, true, { kind: "latest" })).toBe(true);
+  });
+
+  it("keeps the incumbent lower bound attainable when a separate pack certifies zero", () => {
+    const exposures = [makeExp("positive", "dog Luna"), makeExp("empty-scope", "no matches")];
+    const observation = admitObs(catWith(exposures[0]!, ["dog Luna"]), "positive", "dog Luna");
+    const candidates = exposures.map((exp, i): PackCandidatePassage => ({
+      candidate_id: exp.root_id, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+      intervals: [{ workspace_id: exp.workspace_id, root_id: exp.root_id, source_version: exp.source_version,
+        content_digest: exp.content_digest, start_byte: 0, end_byte: exp.end_byte }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: i
+    }));
+    const { workspace_id, root_id, source_version, content_digest, end_byte } = exposures[1]!;
+    const pin = { workspace_id, root_id, source_version, content_digest };
+    const pins = [{ ...pin, byte_length: end_byte }];
+    const receipts = [{ ...pin, covered_intervals: [[0, end_byte]] as const, observation_ids: [] }];
+    const scope_certificate: ScopeCertificate = {
+      status: "exhausted_under_contract", task_revision: "rev-wp3", domain_id: "dom-wp3",
+      closure_basis: "complete_authorized_inventory", conditional_on_extraction: true,
+      manifest_digest: computeInventoryManifestDigest(pins), inventory_pins: pins,
+      observed_coverage_digest: computeExtractionCoverageDigest(receipts), extraction_receipts: receipts
+    };
+    const candidate_observation_ids = new Map([["positive", ["positive"]], ["empty-scope", []]]);
+    for (const objective of [{ kind: "exact_count" }, { kind: "at_least_k", threshold_k: 3 }, { kind: "enumerate" }] as const) {
+      const contract = { ...contractFor(objective), declared_scope: { domain_id: "dom-wp3", scope_kind: "frozen_authorized_subset" as const } };
+      expect(reduceTaskEvidence({
+        contract, scope_certificate, observations: [], delivered_intervals: candidates[1]!.intervals
+      })).toMatchObject({ semantic_status: "certified_complete", observed_count_bounds: { min: 0, max: 0 } });
+      const task_context = { contract, scope_certificate, observations: [observation], candidate_observation_ids };
+      const select = (cancelled: () => boolean) => selectJointIntervalUnionPack({
+        candidates, task_context, max_slots: 1, max_source_bytes: 20, incumbent_candidate_ids: ["positive"], cancelled,
+        meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
+      });
+      const interrupted = select(() => true);
+      const complete = select(() => false);
+      expect(interrupted.anytime_bounds).toMatchObject({ lower_bound_L: 1, upper_bound_U: 1, stop_reason: "cancelled" });
+      expect(complete.anytime_bounds).toMatchObject({ lower_bound_L: 1, upper_bound_U: 1, stop_reason: "optimal_exhausted" });
+      expect(complete.selected_candidate_ids).toEqual(["positive"]);
+    }
   });
 
   it("matches exhaustive selection on open and closed pools with split temporal spans", () => {

@@ -48,6 +48,7 @@ type WorldOutcome = Readonly<{
   min: number;
   max: number;
   bound_status: "exact_chromatic" | "clique_lower_bound";
+  has_unresolved_tentative_conflict: boolean;
   canonical_set: readonly string[] | null;
   latest_state: string | null;
   has_undated_or_dominant_unknown_latest: boolean;
@@ -200,6 +201,7 @@ function evaluateExactWorld(
     min: minDistinct,
     max: maxDistinct,
     bound_status: boundStatus,
+    has_unresolved_tentative_conflict: false,
     canonical_set: canonicalSet,
     latest_state: latest.stateValue,
     has_undated_or_dominant_unknown_latest: latest.blockedByUnknown,
@@ -236,6 +238,7 @@ function evaluateConservativeWorld(
     min: minDistinct,
     max: maxDistinct,
     bound_status: boundStatus,
+    has_unresolved_tentative_conflict: mustEval.some((c) => c.has_tentative_conflict),
     canonical_set: null,
     latest_state: latest.stateValue,
     has_undated_or_dominant_unknown_latest: latest.blockedByUnknown,
@@ -270,7 +273,7 @@ function assembleFinalReduction(
   const minCount = Math.min(...outcomes.map((o) => o.min));
   const maxCount = Math.max(...outcomes.map((o) => o.max));
   const allExactChromatic = outcomes.every((o) => o.bound_status === "exact_chromatic");
-  const hasTentative = conflicts.some((c) => c.kind === "tentative_merge_conflict");
+  const hasTentative = outcomes.some((o) => o.has_unresolved_tentative_conflict);
   const feasibleCounts = exactFeasible && allExactChromatic && !hasTentative ? computeFeasibleCountsUnion(outcomes) : undefined;
   const hasPendingReads = unreadSpanCount > 0 || unopenedClueCount > 0;
   const hasDominantUnknownLatest = outcomes.some((o) => o.has_undated_or_dominant_unknown_latest);
@@ -287,7 +290,7 @@ function assembleFinalReduction(
   const reduction: TaskEvidenceReduction = {
     task_revision: contract.task_revision,
     semantic_status: semanticStatus,
-    has_informative_bound: hasInformativeTaskAnswerBound(semanticStatus, answer.bounds),
+    has_informative_bound: hasInformativeTaskAnswerBound(contract.objective, semanticStatus, answer.bounds),
     guard_evaluation_mode: guardMode,
     observed_count_bounds: {
       min: minCount, max: maxCount, bound_status: allExactChromatic ? "exact_chromatic" : "clique_lower_bound",

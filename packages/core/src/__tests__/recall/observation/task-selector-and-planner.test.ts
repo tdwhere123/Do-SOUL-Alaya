@@ -137,7 +137,7 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       scope_certificate: closedCert("dom-plan", "rev-plan", [exp2], [a1, a2])
     });
     expect(tentRed.semantic_status).toBe("partial_with_bounds");
-    expect(tentRed.observed_count_bounds.feasible_counts).toBeUndefined();
+    expect(tentRed.observed_count_bounds.feasible_counts).toEqual([1, 2]);
     const firstPlan = planTaskObservations({ contract: contractFor({ kind: "exact_count" }), reduction: tentRed, observations: [a1, a2], exposures: [exp2] });
     expect(firstPlan.gaps.some((gap) => gap.missing_distinction === "instance_identity")).toBe(true);
     let sess = createTaskObservationSession({ total_budget: 10, max_steps: 10 });

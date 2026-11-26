@@ -55,8 +55,8 @@ function referencePackScore(
     const scalar = Math.min(min, objective.threshold_k);
     const below = scalar < objective.threshold_k;
     return {
-      key: [certified, scalar, below ? closed : 0, below && !closed ? Math.min(max, objective.threshold_k) : 0,
-        obligations, scalar === 0 ? slots : 0, -bytes, -access],
+      key: [scalar, certified, below ? closed : 0, below && !closed ? Math.min(max, objective.threshold_k) : 0,
+        obligations, scalar === 0 ? slots : 0, -access, -bytes],
       scalar
     };
   }
@@ -66,15 +66,15 @@ function referencePackScore(
   const width = max - min;
   if (objective.kind === "exact_count") {
     return {
-      key: [certified, min, closed, closed ? -width : max, temporal_grounded_count, -residual,
+      key: [min, certified, closed, closed ? -width : max, temporal_grounded_count, -residual,
         obligations, max === 0 ? slots : 0, -access, -bytes],
       scalar: min
     };
   }
   const latest = Number(objective.kind === "latest" && min > 0 && !r.ambiguous_or_undated_temporal_ids.length && !r.latest_tie_observation_ids.length);
   return {
-    key: [certified, latest, min, closed, closed ? -(width + residual) : max, closed ? 0 : temporal_grounded_count,
-      closed ? 0 : -residual, obligations, min === 0 ? slots : 0, -bytes, -access],
+    key: [min, certified, latest, closed, closed ? -(width + residual) : max, closed ? 0 : temporal_grounded_count,
+      closed ? 0 : -residual, obligations, min === 0 ? slots : 0, -access, -bytes],
     scalar: min
   };
 }

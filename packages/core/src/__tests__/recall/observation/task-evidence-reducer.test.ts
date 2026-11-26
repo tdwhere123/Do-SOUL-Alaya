@@ -30,10 +30,19 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
       ...input, equality_edges: [eq], difference_edges: [{ ...diff, guard: callerGuard }], guard_constraints: certainty
     });
     expect(conflict.semantic_status).toBe("partial_with_bounds");
-    expect(conflict.observed_count_bounds).toMatchObject({ min: 1, max: 2 });
-    expect(conflict.observed_count_bounds.feasible_counts).toBeUndefined();
+    expect(conflict.observed_count_bounds).toMatchObject({ min: 1, max: 2, feasible_counts: [1, 2] });
     expect(conflict.conflicts).toContainEqual(expect.objectContaining({ kind: "tentative_merge_conflict" }));
     expect(conflict.qualification_residual.unresolved_identity_pairs).toContainEqual(["a1", "a2"]);
+
+    const refutedMerge = reduceTaskEvidence({
+      ...input, equality_edges: [eq], difference_edges: [{ ...diff, epistemic_status: "structural_exact" }]
+    });
+    expect(refutedMerge).toMatchObject({
+      semantic_status: "certified_complete",
+      observed_count_bounds: { min: 2, max: 2, feasible_counts: [2] },
+      task_answer_bounds: { min: 2, max: 2, singleton_answer: 2 }
+    });
+    expect(refutedMerge.conflicts).toContainEqual(expect.objectContaining({ kind: "tentative_merge_conflict" }));
 
     const forced = Array.from({ length: 6 }, (_, i) => priorGuard({ op: "var", var_id: `premise-${i}` }, `ref-${i}`));
     for (const edges of [{ equality_edges: [eq] }, { difference_edges: [diff] }]) {
@@ -56,9 +65,9 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
     const reduction = reduceTaskEvidence({
       contract: baseContract(), observations, equality_edges: [eq], scope_certificate: makeClosedCert("dom-1", "rev-1", [exp], observations)
     });
-    expect(reduction.semantic_status).toBe("partial_with_bounds");
-    expect(reduction.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
-    expect(reduction.observed_count_bounds.feasible_counts).toBeUndefined();
+    expect(reduction.semantic_status).toBe("certified_complete");
+    expect(reduction.observed_count_bounds).toMatchObject({ min: 1, max: 1, feasible_counts: [1] });
+    expect(reduction.task_answer_bounds.singleton_answer).toBe(1);
     expect(reduction.conflicts).toContainEqual(expect.objectContaining({ kind: "tentative_merge_conflict" }));
   });
 
@@ -71,6 +80,8 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
     expect(vacuous).toMatchObject({ has_informative_bound: false, task_answer_bounds: { min: 0, max: "unbounded" } });
     const lower = reduceTaskEvidence({ contract: baseContract(), observations: [definite] });
     expect(lower).toMatchObject({ has_informative_bound: true, task_answer_bounds: { min: 1, max: "unbounded" } });
+    const enumerate = reduceTaskEvidence({ contract: baseContract({ objective: { kind: "enumerate" } }), observations: [definite] });
+    expect(enumerate).toMatchObject({ has_informative_bound: true, task_answer_bounds: { min: 1, max: "unbounded" } });
     const upper = reduceTaskEvidence({
       contract: baseContract(), observations: [unknown], scope_certificate: makeClosedCert("dom-1", "rev-1", [exp], [unknown])
     });
@@ -87,6 +98,28 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
       contract: baseContract(), observations: [], guard_constraints: [priorGuard({ op: "const", value: false })]
     });
     expect(conflict).toMatchObject({ semantic_status: "model_conflict", has_informative_bound: false });
+  });
+
+  it("keeps Boolean, latest, and open answers vacuous when only a count bound is known", () => {
+    const exp = makeExposure({ root_id: "r-count-only", text: "pet A" });
+    const cat = catalogWithSubs(exp, ["pet A"]);
+    const definite = mustAdmit(cat, "a", "pet A");
+    for (const objective of [{ kind: "at_least_k", threshold_k: 3 }, { kind: "latest" }, { kind: "open_qa" }] as const) {
+      const reduction = reduceTaskEvidence({ contract: baseContract({ objective }), observations: [definite] });
+      expect(reduction).toMatchObject({
+        semantic_status: "partial_with_bounds", has_informative_bound: false, task_answer_bounds: { min: 1, max: "unbounded" }
+      });
+    }
+    const unknown = { ...definite, subject_match: "unknown" as const };
+    const scope_certificate = makeClosedCert("dom-1", "rev-1", [exp], [unknown]);
+    const bool = (threshold_k: number) =>
+      reduceTaskEvidence({ contract: baseContract({ objective: { kind: "at_least_k", threshold_k } }), observations: [unknown], scope_certificate });
+    expect(bool(1)).toMatchObject({
+      semantic_status: "partial_with_bounds", has_informative_bound: false, task_answer_bounds: { min: 0, max: 1 }
+    });
+    expect(bool(3)).toMatchObject({
+      semantic_status: "certified_complete", has_informative_bound: true, task_answer_bounds: { min: 0, max: 1, singleton_answer: "false" }
+    });
   });
 
   it("enforces UTF-8 byte spans, exposure metadata binding, task_revision mismatch degradation, and count_summary rules", () => {

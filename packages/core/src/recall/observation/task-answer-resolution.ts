@@ -1,12 +1,13 @@
-import { canonicalJson, type QualificationResidual, type SemanticStatus, type TaskAnswerBounds, type TaskContract } from "@do-soul/alaya-protocol";
+import { canonicalJson, type QualificationResidual, type SemanticStatus, type TaskAnswerBounds, type TaskContract, type TaskObjective } from "@do-soul/alaya-protocol";
 import type { ScopeValidation } from "./dred-evidence-revision.js";
 
 type WorldAnswerEvidence = Readonly<{ canonical_set: readonly string[] | null; latest_state: string | null }>;
 
-export function hasInformativeTaskAnswerBound(status: SemanticStatus, bounds: TaskAnswerBounds): boolean {
+export function hasInformativeTaskAnswerBound(objective: TaskObjective, status: SemanticStatus, bounds: TaskAnswerBounds): boolean {
   if (status === "model_conflict") return false;
-  return status === "certified_complete" || bounds.singleton_answer !== undefined ||
-    bounds.min > 0 || bounds.max !== "unbounded";
+  if (status === "certified_complete" || bounds.singleton_answer !== undefined) return true;
+  return (objective.kind === "exact_count" || objective.kind === "enumerate") &&
+    (bounds.min > 0 || bounds.max !== "unbounded");
 }
 
 export function resolveObjectiveAnswer(params: Readonly<{
