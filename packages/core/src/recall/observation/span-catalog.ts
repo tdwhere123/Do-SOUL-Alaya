@@ -149,7 +149,7 @@ export function admitGroundedObservations(
   const catalog = verifyCatalogBoundToExposure(catalogInput);
   const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
   const results = candidates.map((candidate) => admitObservationWithVerifiedCatalog(catalog, spanMap, candidate, options));
-  applyDisjointSiblingTemporalLocality(catalog, results, candidates, options);
+  applyDisjointSiblingTemporalLocality(results, candidates, options);
   const admitted = results
     .filter((r): r is Extract<ObservationAdmissionResult, { status: "admitted" }> => r.status === "admitted")
     .map((r) => r.observation);
@@ -362,7 +362,6 @@ function resolveTemporalReading(
 }
 
 function applyDisjointSiblingTemporalLocality(
-  catalog: HostSpanCatalog,
   results: ObservationAdmissionResult[],
   candidates: readonly GroundedObservationInput[],
   options?: ObservationAdmissionOptions

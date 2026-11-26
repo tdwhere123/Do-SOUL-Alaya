@@ -517,9 +517,15 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     const dropped = verifyDecodedDeliveryEvidence({ ...base, wire: truncated });
     expect(dropped.dropped_or_stale_observation_ids).toContain("pub-obs");
     expect(dropped.scope_status).toBe("open");
+
+    // Fix 10: contradictory observation read_target pin on public passage slot fails closed
+    const badObs = { ...obs, read_target: { kind: "pinned_source" as const, workspace_id: "ws-other", root_id: "r-other", source_version: "v1", content_digest: "dig-other", delivery_id: "del-public", label: "R01" } };
+    const badPin = verifyDecodedDeliveryEvidence({ ...base, task_evidence: { ...evidence, observations: [badObs] }, wire: passage });
+    expect(badPin.scope_status).toBe("open");
+    expect(badPin.dropped_or_stale_observation_ids).toContain("pub-obs");
   });
 
-  it("Sol High fixes 1, 2, 4-8, 10: window witness spans, strict pin match, meter/cancel, temporal locality, ubiquitous clues, >64 tokens, and pin contradiction", () => {
+  it("Sol High fixes 1, 2, 4-8: window witness spans, strict pin match, meter/cancel, temporal locality, ubiquitous clues, and >64 tokens", () => {
     // Fix 1: intra-exposure edge & guard witness spans are preserved in window projection
     const pad = ".".repeat(220);
     const wText = `dog alpha${pad}witness dog!=cat`;
@@ -628,11 +634,5 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       directory_entries: [{ label: "D-nov", delivery_id: "del-dnov", line: "luna date" }]
     });
     expect(winPlan.gaps.some((g) => g.missing_distinction === "temporal_qualification")).toBe(true);
-
-    // Fix 10: contradictory observation read_target pin on public passage slot fails closed
-    const badObs = { ...obs, read_target: { kind: "pinned_source" as const, workspace_id: "ws-other", root_id: "r-other", source_version: "v1", content_digest: "dig-other", delivery_id: "del-public", label: "R01" } };
-    const badPin = verifyDecodedDeliveryEvidence({ ...base, task_evidence: { ...evidence, observations: [badObs] }, wire: passage });
-    expect(badPin.scope_status).toBe("open");
-    expect(badPin.dropped_or_stale_observation_ids).toContain("pub-obs");
   });
 });
