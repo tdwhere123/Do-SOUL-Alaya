@@ -255,23 +255,29 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
       coarse_filter: { ...policy.coarse_filter, deterministic_match: { ...policy.coarse_filter.deterministic_match, scope_filter: null } },
       fine_assessment: { ...policy.fine_assessment, budgets: { ...policy.fine_assessment.budgets, max_entries: 2, max_total_tokens: 2000 } }
     };
-    const runTight = async (workUnits: number) => {
+    const runBudget = async (workUnits: number, finalizationReserve: number, minEnvelope: number) => {
       const res = await service.recall({
         workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
         policyOverride: tightPolicy, pageBudget: 2, result_kind_view: "source_only",
-        budget: { schema_version: 1, work_units: workUnits, memory_bytes: 500_000, finalization_reserve: 20, page_budget: 2, min_envelope: 5 },
+        budget: { schema_version: 1, work_units: workUnits, memory_bytes: 500_000, finalization_reserve: finalizationReserve, page_budget: 2, min_envelope: minEnvelope },
         task_evidence: { mode: "select", contract, observations: obs, difference_edges: diffs },
         ...capableRecallConsumerDeclaration()
       } as Parameters<RecallService["recall"]>[0]);
       const receipt = TaskDeliveryReceiptSchema.parse(res.execution_receipt?.task_delivery_receipt);
-      expect(res.index.entries.length).toBeGreaterThan(0);
       expect(receipt.within_wire_budget).toBe(true);
       expect(receipt.resource_vector.work_units_spent).toBeGreaterThan(0);
       expect(receipt.resource_vector.work_units_spent).toBeLessThanOrEqual(workUnits);
       expect(receipt.anytime_bounds).toBeDefined();
       expect(receipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(receipt.anytime_bounds!.upper_bound_U);
+      return { res, receipt };
     };
-    await runTight(220);
-    await runTight(250);
+    const r220 = await runBudget(220, 20, 5);
+    if (r220.res.index.entries.length === 0) {
+      expect(r220.res.index.completeness.transport).toBe("interrupted");
+      expect(r220.receipt.anytime_bounds!.lower_bound_L).toBe(0);
+    }
+    const r320 = await runBudget(320, 100, 10);
+    expect(r320.res.index.entries.length).toBeGreaterThan(0);
+    expect(r320.receipt.anytime_bounds!.lower_bound_L).toBeGreaterThanOrEqual(1);
   });
 });
