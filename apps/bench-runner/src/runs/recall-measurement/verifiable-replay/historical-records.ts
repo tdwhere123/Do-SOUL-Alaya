@@ -91,7 +91,20 @@ function stage4Readers(run: HistoricalRunId, stage4: unknown): HistoricalPredict
   });
 }
 
-function summaryReaderAnswers(summary: unknown): Map<string, string> {
+function failJoin(message: string): never {
+  throw new AlayaError("NOT_REPLAYABLE", message);
+}
+
+function canonicalSelectorArm(arm: string): string {
+  return arm === "natural_grounded_consumed" ? "natural_consumed" : arm;
+}
+
+function putUnique<T>(map: Map<string, T>, key: string, value: T, label: string): void {
+  if (map.has(key)) failJoin(`duplicate summary ${label} ${key}`);
+  map.set(key, value);
+}
+
+function summaryReaderAnswers(summary: unknown, requireStage4: boolean): Map<string, string> {
   const answers = asRecord(asRecord(summary)?.answers);
   const out = new Map<string, string>();
   if (answers !== null) {
@@ -99,59 +112,76 @@ function summaryReaderAnswers(summary: unknown): Map<string, string> {
       const record = asRecord(arms);
       if (record === null) continue;
       for (const [arm, answer] of Object.entries(record)) {
-        if (typeof answer === "string") out.set(`${caseId}\0${arm}`, answer);
+        if (typeof answer !== "string") failJoin(`non-string summary answer ${caseId} ${arm}`);
+        putUnique(out, `${caseId}\0${arm}`, answer, "answer");
       }
     }
   }
   const stage4 = asRecord(asRecord(summary)?.stage4);
-  if (stage4 !== null) {
+  if (requireStage4 || stage4 !== null) {
     const guided = nestedString(stage4, ["arm_gap_guided", "reader", "answer"]);
     const control = nestedString(stage4, ["arm_unguided_control", "reader", "answer"]);
-    if (guided !== null) out.set(`${DINNER_CASE_ID}\0gap_guided_reader`, guided);
-    if (control !== null) out.set(`${DINNER_CASE_ID}\0unguided_control`, control);
+    if (guided === null || control === null) failJoin("missing stage4 summary reader answer");
+    putUnique(out, `${DINNER_CASE_ID}\0gap_guided_reader`, guided, "answer");
+    putUnique(out, `${DINNER_CASE_ID}\0unguided_control`, control, "answer");
   }
   return out;
 }
 
 function summarySelectorFlags(summary: unknown): Map<string, boolean> {
-  const gates = asRecord(asRecord(summary)?.gates);
+  const dinner = asRecord(asRecord(asRecord(summary)?.gates)?.[DINNER_CASE_ID]);
   const out = new Map<string, boolean>();
-  if (gates === null) return out;
-  for (const [caseId, raw] of Object.entries(gates)) {
-    const record = asRecord(raw);
-    if (record === null) continue;
-    for (const [key, value] of Object.entries(record)) {
-      if (!key.endsWith("_correct") || typeof value !== "boolean") continue;
-      const arm = key.slice(0, -"_correct".length);
-      out.set(`${caseId}\0${arm}`, value);
-      if (arm === "natural_consumed") out.set(`${caseId}\0natural_grounded_consumed`, value);
-    }
+  if (dinner === null) return out;
+  for (const [key, value] of Object.entries(dinner)) {
+    if (!key.endsWith("_correct") || typeof value !== "boolean") continue;
+    const arm = canonicalSelectorArm(key.slice(0, -"_correct".length));
+    putUnique(out, `${DINNER_CASE_ID}\0${arm}`, value, "selector");
   }
   return out;
 }
 
-function assertFullJoin(rows: readonly HistoricalPrediction[], summary: unknown): void {
-  const answers = summaryReaderAnswers(summary);
+function assertFullJoin(
+  rows: readonly HistoricalPrediction[],
+  summary: unknown,
+  requireStage4: boolean
+): void {
+  const answers = summaryReaderAnswers(summary, requireStage4);
   const flags = summarySelectorFlags(summary);
+  const seenReaders = new Set<string>();
+  const seenSelectors = new Set<string>();
   for (const row of rows) {
-    const key = `${row.case_id}\0${row.arm}`;
+    if (row.case_id.length === 0 || row.arm.length === 0) {
+      failJoin(`empty ${row.record_kind} identity ${row.run}`);
+    }
     if (row.record_kind === "reader_answer") {
+      if (row.prediction === null || typeof row.legacy_saved !== "boolean") {
+        failJoin(`missing reader payload ${row.run} ${row.case_id} ${row.arm}`);
+      }
+      const key = `${row.case_id}\0${row.arm}`;
+      if (seenReaders.has(key)) failJoin(`duplicate reader ${row.run} ${row.case_id} ${row.arm}`);
+      seenReaders.add(key);
       const saved = answers.get(key);
-      if (saved === undefined) {
-        throw new AlayaError("NOT_REPLAYABLE", `missing summary answer ${row.run} ${row.case_id} ${row.arm}`);
-      }
-      if (row.prediction !== null && saved !== row.prediction) {
-        throw new AlayaError("NOT_REPLAYABLE", `summary/artifacts answer mismatch ${row.run} ${row.case_id} ${row.arm}`);
-      }
+      if (saved === undefined) failJoin(`missing summary answer ${row.run} ${row.case_id} ${row.arm}`);
+      if (saved !== row.prediction) failJoin(`summary/artifacts answer mismatch ${row.run} ${row.case_id} ${row.arm}`);
       continue;
     }
+    if (typeof row.legacy_saved !== "boolean") {
+      failJoin(`missing selector score ${row.run} ${row.case_id} ${row.arm}`);
+    }
+    const key = `${row.case_id}\0${canonicalSelectorArm(row.arm)}`;
+    if (seenSelectors.has(key)) failJoin(`duplicate selector ${row.run} ${row.case_id} ${row.arm}`);
+    seenSelectors.add(key);
     const flag = flags.get(key);
-    if (flag === undefined) {
-      throw new AlayaError("NOT_REPLAYABLE", `missing summary selector flag ${row.run} ${row.case_id} ${row.arm}`);
-    }
-    if (row.legacy_saved !== null && row.legacy_saved !== flag) {
-      throw new AlayaError("NOT_REPLAYABLE", `summary/artifacts selector mismatch ${row.run} ${row.case_id} ${row.arm}`);
-    }
+    if (flag === undefined) failJoin(`missing summary selector flag ${row.run} ${row.case_id} ${row.arm}`);
+    if (row.legacy_saved !== flag) failJoin(`summary/artifacts selector mismatch ${row.run} ${row.case_id} ${row.arm}`);
+  }
+  if (seenReaders.size !== answers.size) failJoin("reader artifacts/summary are not 1-to-1");
+  if (seenSelectors.size !== flags.size) failJoin("selector artifacts/summary are not 1-to-1");
+  for (const key of answers.keys()) {
+    if (!seenReaders.has(key)) failJoin(`unmatched summary answer ${key}`);
+  }
+  for (const key of flags.keys()) {
+    if (!seenSelectors.has(key)) failJoin(`unmatched summary selector ${key}`);
   }
 }
 
@@ -169,7 +199,9 @@ export function joinHistoricalRun(input: {
     if (row.record === "selector") rows.push(selectorFromArtifact(input.run, input.stage, row));
     if (row.record === "stage4") rows.push(...stage4Readers(input.run, row));
   }
-  assertFullJoin(rows, input.summary);
+  const requireStage4 = input.artifacts.some((raw) => asRecord(raw)?.record === "stage4")
+    || asRecord(asRecord(input.summary)?.stage4) !== null;
+  assertFullJoin(rows, input.summary, requireStage4);
   return rows;
 }
 

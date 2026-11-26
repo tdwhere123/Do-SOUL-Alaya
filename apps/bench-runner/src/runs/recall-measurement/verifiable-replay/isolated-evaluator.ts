@@ -5,6 +5,7 @@ import {
   looksLikeListedName,
   polarityItems,
   sentenceHasPronoun,
+  splitAttributionClauses,
   splitSentences,
   stripListNoise
 } from "./structured-answer-clauses.js";
@@ -139,38 +140,72 @@ function entityAffirmed(sentences: readonly string[], rubric: StructuredCountRub
   return sentences.some((sentence) => entityAffirmedIn(sentence, rubric, entity));
 }
 
+const OWNER_NAME = /\b([\p{L}][\p{L}'-]*)(?:'s|\s+(?:has|have|had|hosted|owns|owned|named|got|gets|get|received|brought|adopted))\b/giu;
+const PRONOUN_NAMES = new Set(["she", "he", "they", "her", "his", "their"]);
+
 function hasCompetingSubject(sentence: string, rubric: StructuredCountRubric, subject: string): boolean {
   const stop = stopWords(rubric);
-  const names = [
-    ...sentence.matchAll(/\b([\p{L}][\p{L}'-]*)'s\b/giu),
-    ...sentence.matchAll(/\b([\p{L}][\p{L}'-]*)\s+(?:has|have|had|hosted|owns|owned|named)\b/giu)
-  ].map((match) => match[1]!);
-  return names.some((name) => {
+  OWNER_NAME.lastIndex = 0;
+  return [...sentence.matchAll(OWNER_NAME)].some((match) => {
+    const name = match[1]!;
     const lower = name.toLowerCase();
-    if (stop.has(lower) || hasToken(name, subject)) return false;
+    if (PRONOUN_NAMES.has(lower) || stop.has(lower) || hasToken(name, subject)) return false;
     return !allAliases(rubric).some((alias) => hasToken(name, alias));
   });
 }
 
+type SubjectOwner = "target" | "competitor" | "none";
+
+function namedOwner(name: string, rubric: StructuredCountRubric, subject: string): SubjectOwner {
+  const lower = name.toLowerCase();
+  if (PRONOUN_NAMES.has(lower) || stopWords(rubric).has(lower)) return "none";
+  if (hasToken(name, subject)) return "target";
+  return allAliases(rubric).some((alias) => hasToken(name, alias)) ? "none" : "competitor";
+}
+
+function nearestOwner(
+  clause: string,
+  entity: string,
+  rubric: StructuredCountRubric,
+  subject: string
+): SubjectOwner {
+  const alias = aliasesFor(rubric, entity).find((name) => hasToken(clause, name));
+  if (alias === undefined) return "none";
+  const entityAt = clause.search(new RegExp(
+    `(?<![\\p{L}\\p{N}_])${alias.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?![\\p{L}\\p{N}_])`,
+    "iu"
+  ));
+  let owner: SubjectOwner = "none";
+  for (const match of clause.matchAll(OWNER_NAME)) {
+    if ((match.index ?? 0) > entityAt) break;
+    const kind = namedOwner(match[1]!, rubric, subject);
+    if (kind !== "none") owner = kind;
+  }
+  return owner;
+}
+
 function entityBoundToSubject(
-  sentences: readonly string[],
+  clauses: readonly string[],
   rubric: StructuredCountRubric,
   entity: string,
   subject: string
 ): boolean {
+  let lastOwner: SubjectOwner = "none";
   let unattributedOrTarget = false;
   let competitor = false;
-  sentences.forEach((sentence, index) => {
-    if (!entityAffirmedIn(sentence, rubric, entity)) return;
-    const target = hasToken(sentence, subject)
-      || (index > 0 && hasToken(sentences[index - 1]!, subject) && sentenceHasPronoun(sentence));
-    if (target) {
-      unattributedOrTarget = true;
-      return;
-    }
-    if (hasCompetingSubject(sentence, rubric, subject)) competitor = true;
+  for (const clause of clauses) {
+    const hasTarget = hasToken(clause, subject);
+    const hasCompetitor = hasCompetingSubject(clause, rubric, subject);
+    let owner: SubjectOwner = "none";
+    if (hasTarget && hasCompetitor) owner = nearestOwner(clause, entity, rubric, subject);
+    else if (hasTarget) owner = "target";
+    else if (hasCompetitor) owner = "competitor";
+    else if (sentenceHasPronoun(clause)) owner = lastOwner;
+    if (hasTarget !== hasCompetitor) lastOwner = hasTarget ? "target" : "competitor";
+    if (!entityAffirmedIn(clause, rubric, entity)) continue;
+    if (owner === "competitor") competitor = true;
     else unattributedOrTarget = true;
-  });
+  }
   return unattributedOrTarget && !competitor;
 }
 
@@ -207,6 +242,7 @@ export function scoreStructuredSetCount(
   if (trimmed.length === 0) return { verdict: "unparseable_pending", reasons: ["empty_prediction"] };
   const text = normalizeAnswer(trimmed);
   const sentences = splitSentences(text);
+  const clauses = splitAttributionClauses(text);
   const hasListOrdinal = LIST_ORDINAL.test(trimmed);
   LIST_ORDINAL.lastIndex = 0;
   const totals = statedTotals(maskNonCardinality(text.toLowerCase()), rubric.count_units ?? []);
@@ -226,7 +262,7 @@ export function scoreStructuredSetCount(
   for (const extra of extras) reasons.push(`extra_entity:${extra}`);
   if (rubric.subject !== undefined) {
     for (const entity of rubric.required_entities) {
-      if (entityAffirmed(sentences, rubric, entity) && !entityBoundToSubject(sentences, rubric, entity, rubric.subject)) {
+      if (entityAffirmed(sentences, rubric, entity) && !entityBoundToSubject(clauses, rubric, entity, rubric.subject)) {
         reasons.push(`wrong_subject:${entity}`);
       }
     }

@@ -19,13 +19,14 @@ import {
 } from "../../runs/recall-measurement/verifiable-replay/replay-public-responses.js";
 import { evaluateIsolated } from "../../runs/recall-measurement/verifiable-replay/isolated-evaluator.js";
 import {
+  DINNER_CASE_ID,
   DINNER_RUBRIC,
   PET_RUBRIC,
   TANK_RUBRIC,
   classifyCf2CausalProvenance,
   legacyScorePets
 } from "../../runs/recall-measurement/verifiable-replay/historical-rescore.js";
-import { historicalCoverage } from "../../runs/recall-measurement/verifiable-replay/historical-records.js";
+import { historicalCoverage, joinHistoricalRun } from "../../runs/recall-measurement/verifiable-replay/historical-records.js";
 import {
   D23_UNCONT_ARM,
   validateLme500Join,
@@ -215,9 +216,9 @@ it("preserves adjacent delivery_id, governed text, directory quotes, and open_po
     passage_kind: "page",
     delivery_id: "delivery_passage",
     total_count: 2,
-    shared_qualifiers: { source_disclosure: {} },
+    shared_qualifiers: { source_disclosure: { evaluated_as_of: CLOCK } },
     items: [
-      sourceItem("R01", "Bailey lives here"),
+      { ...sourceItem("R01", "Bailey lives here"), source_disclosure: {} },
       { kind: "memory_entry", object_id: "mem-1", object_kind: "memory_entry", text: "governed body" }
     ],
     directory: [{
@@ -262,7 +263,10 @@ it("preserves adjacent delivery_id, governed text, directory quotes, and open_po
   const recalled = replay("native_public", [artifact("page", "soul.recall", "passage", recallBody, bound)]);
   expect(recalled.exposures.some((row) => row.text === "governed body" && row.path === "items[1].text")).toBe(true);
   expect(recalled.exposures.some((row) => row.path === "directory[0].attribution.opening_quote" && row.text === "quoted opening")).toBe(true);
-  expect(recalled.exposures.some((row) => row.shared_qualifiers !== undefined)).toBe(true);
+  expect(recalled.exposures.find((row) => row.path.includes("fragments[0].text"))?.shared_qualifiers)
+    .toEqual(recallBody.shared_qualifiers);
+  expect(recalled.exposures.find((row) => row.path === "directory[0].line")?.shared_qualifiers)
+    .toEqual(recallBody.shared_qualifiers);
   const adjacent = replay("native_public", [artifact("read", "soul.open_pointer", "passage", openPassage, bound)]);
   const neighbor = adjacent.exposures.find((row) => row.text === "neighbor fragment");
   expect(neighbor?.delivery_id).toBe("delivery_child");
@@ -333,6 +337,22 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
     gold: PET_RUBRIC,
     prediction: "Melanie has 3 pets: Oliver, Luna, Bailey, and Charlie"
   }).structured_reasons.some((row) => row === "extra_entity:Charlie")).toBe(true);
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver; Alice has Luna and Bailey."
+  }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, while Alice has Luna and Bailey."
+  }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Alice has two pets. She named them Luna and Bailey."
+  }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has three pets. Their names are Oliver, Luna, and Bailey."
+  }).structured_set_count_verdict).toBe("pass");
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
@@ -390,4 +410,46 @@ it("rejects duplicate and foreign uncont5 time-arm score rows", () => {
   const join = { datasetQuestionIds: ids, o100, dev2, heldout };
   expect(() => validateLme500Join({ ...join, scores: [...base, score(ids[0]!, D23_UNCONT_ARM)] })).toThrow(AlayaError);
   expect(() => validateLme500Join({ ...join, scores: [...base, score("foreign-id", D23_UNCONT_ARM)] })).toThrow(AlayaError);
+});
+
+it("rejects null selector scores, missing stage-4 answers, and duplicate reader keys", () => {
+  const reader = {
+    record: "reader", case_id: "c1", arm: "arm1", answer: "hello", score: { correct: true }
+  };
+  const selector = {
+    record: "selector", case_id: DINNER_CASE_ID, arm: "no_supplement", score: { correct: true }
+  };
+  const stage4 = {
+    record: "stage4",
+    arm_gap_guided: { reader: { answer: "guided", score: { correct: true } } },
+    arm_unguided_control: { reader: { answer: "control", score: { correct: false } } }
+  };
+  const summary = {
+    answers: { c1: { arm1: "hello" } },
+    gates: { [DINNER_CASE_ID]: { no_supplement_correct: true } },
+    stage4: {
+      arm_gap_guided: { reader: { answer: "guided" } },
+      arm_unguided_control: { reader: { answer: "control" } }
+    }
+  };
+  const join = (artifacts: unknown[], next: unknown = summary) => joinHistoricalRun({
+    run: "c54-cf2-complete-go", stage: "4", summary: next, artifacts
+  });
+  expect(join([reader, selector, stage4])).toHaveLength(4);
+  expect(() => join([reader, { ...selector, score: null }, stage4])).toThrow(AlayaError);
+  expect(() => join([reader, { ...selector, score: undefined }, stage4])).toThrow(AlayaError);
+  expect(() => join([reader, selector, {
+    record: "stage4",
+    arm_gap_guided: stage4.arm_gap_guided,
+    arm_unguided_control: { reader: { answer: null, score: { correct: false } } }
+  }])).toThrow(AlayaError);
+  expect(() => join([reader, selector, stage4], {
+    answers: summary.answers,
+    gates: summary.gates,
+    stage4: {
+      arm_gap_guided: { reader: { answer: "guided" } },
+      arm_unguided_control: { reader: { answer: null } }
+    }
+  })).toThrow(AlayaError);
+  expect(() => join([reader, { ...reader, answer: "hello" }, selector, stage4])).toThrow(AlayaError);
 });

@@ -113,7 +113,6 @@ function extractRecallPassage(body: unknown): FrameSpan[] {
   const shared = page.shared_qualifiers;
   page.items.forEach((item, index) => {
     if (item.kind === "source_passage") {
-      const hoisted = item.source_disclosure === undefined && shared !== undefined;
       item.fragments.forEach((fragment, fragIndex) => {
         spans.push(bindMeta(
           textSpan(`items[${index}].fragments[${fragIndex}].text`, fragment.text, fragment.start_byte, fragment.end_byte),
@@ -123,7 +122,7 @@ function extractRecallPassage(body: unknown): FrameSpan[] {
             source_target: item.source_target,
             delivery_id: page.delivery_id,
             label: item.label,
-            ...(hoisted ? { shared_qualifiers: shared } : {})
+            ...(shared !== undefined ? { shared_qualifiers: shared } : {})
           }
         ));
       });
@@ -139,13 +138,15 @@ function extractRecallPassage(body: unknown): FrameSpan[] {
     spans.push(bindMeta(textSpan(`directory[${index}].line`, entry.line), {
       source_time: entry.date,
       delivery_id: page.delivery_id,
-      label: entry.label
+      label: entry.label,
+      ...(shared !== undefined ? { shared_qualifiers: shared } : {})
     }));
     const quote = entry.attribution?.opening_quote;
     if (typeof quote === "string" && quote.length > 0) {
       spans.push(bindMeta(textSpan(`directory[${index}].attribution.opening_quote`, quote), {
         delivery_id: page.delivery_id,
-        label: entry.label
+        label: entry.label,
+        ...(shared !== undefined ? { shared_qualifiers: shared } : {})
       }));
     }
   });

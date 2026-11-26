@@ -11,8 +11,24 @@ export type PolarityItem = {
   readonly negated: boolean;
 };
 
+const OWNER_VERB = String.raw`has|have|had|hosted|owns|owned|named|got|gets|get|received|brought|adopted`;
+const OWNER_SPLIT = new RegExp(
+  String.raw`(?:[,;]|\b(?:while|whereas|but|and)\s+)\s*(?=[\p{L}][\p{L}'-]*(?:'s\b|\s+(?:${OWNER_VERB})\b))`,
+  "giu"
+);
+
 export function splitSentences(text: string): string[] {
-  return text.split(/(?<=[.!?])(?:\s+|$)/u).map((part) => part.trim()).filter((part) => part.length > 0);
+  return text.split(/(?<=[.!?;])(?:\s+|$)/u)
+    .flatMap((part) => part.split(/\n+/u))
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+export function splitAttributionClauses(text: string): string[] {
+  return splitSentences(text).flatMap((sentence) => {
+    OWNER_SPLIT.lastIndex = 0;
+    return sentence.split(OWNER_SPLIT).map((part) => part.trim()).filter((part) => part.length > 0);
+  });
 }
 
 export function hasToken(haystack: string, needle: string): boolean {
