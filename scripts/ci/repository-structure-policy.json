@@ -1115,8 +1115,8 @@
     {
       "specifier": "@do-soul/alaya-protocol",
       "path": "packages/protocol/src/index.ts",
-      "expected_count": 3298,
-      "expected_sha256": "c696588775c4637a16ada1c39d791a76f7024b40c20818eec4832532befc9ad2"
+      "expected_count": 3316,
+      "expected_sha256": "9157f3006f66c3994d46ec47f03b1fa8eeccbbf69f2be481b5bf6cfbc69a28a5"
     },
     {
       "specifier": "@do-soul/alaya-graph-algorithms",
@@ -1133,8 +1133,8 @@
     {
       "specifier": "@do-soul/alaya-core",
       "path": "packages/core/src/index.ts",
-      "expected_count": 1054,
-      "expected_sha256": "0974c2998241618501bcc6a3db761a3c67bd72df7a3876ef0f2f04835d6fb82d"
+      "expected_count": 1056,
+      "expected_sha256": "54acde94882ba4cac400a65aea54ed3e007da78a2354f7d515960f4d20fcbf47"
     },
     {
       "specifier": "@do-soul/alaya-engine-gateway",

@@ -28,6 +28,7 @@ import { continuationConsumerIdentity } from "./recall-consumer-compatibility.js
 import { CoreError } from "../../shared/errors.js";
 import { sourceDeliveryConditions } from "./source-delivery-prefix.js";
 import { prepareInitialPageDeltaPacking } from "./page-delta-packing.js";
+import { recordIndexTaskSelection, selectTaskEvidencePageOrder } from "./task-evidence-page-selection.js";
 
 const RESULT_VERSION = ORDINARY_NATIVE_FIELD_RESULT_VERSION;
 
@@ -295,6 +296,9 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
         ...(enriched === undefined ? {} : { passageEnrichment: enriched.enrichmentByEntryKey })
       });
       context.retain?.(committed.retained);
+      if (current.input.task_evidence?.mode === "select") {
+        recordIndexTaskSelection(committed.index, context.preparation_origin);
+      }
       return committed.index;
     }
     if (isPassage) emitPageAttempt(preDepFit);
@@ -504,7 +508,15 @@ function projectMembershipCandidate(context: ProjectionContext) {
     // Native navigation owns the order only when it actually produced one. Without
     // it, keep the accepted canonical observation order instead of the identity
     // index order (which follows arrival sequence).
-    ordered_values: navigation?.values ?? orderedProjectionValues(state),
+    ordered_values: selectTaskEvidencePageOrder({
+      originState: context.preparation_origin,
+      state,
+      input,
+      interpretation,
+      snapshot,
+      baseOrderedValues: navigation?.values ?? orderedProjectionValues(state),
+      cost
+    }),
     navigationFor: navigation?.witnessFor,
     view: interpretation.view,
     query_id: interpretation.query_id,

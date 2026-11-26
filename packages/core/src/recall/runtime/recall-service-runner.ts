@@ -2,6 +2,7 @@ import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   SNAPSHOT_PIN_NATIVE_WORK,
   QueryViewSchema,
+  RecallTaskEvidenceContextSchema,
   structuralStamp,
   type Continuation,
   type BoundedActiveConstraintsResult,
@@ -38,6 +39,7 @@ import {
   issuedDeliveryIdOf,
   prepareFieldCommit,
   preparedDeliveryId,
+  recallDeliveryIdentity,
   invalidateFieldDelivery,
   restoreField,
   assertMembershipContinuation
@@ -80,6 +82,7 @@ import {
   assertRecallConsumerCompatibility,
   recallConsumerViewIdentity
 } from "./recall-consumer-compatibility.js";
+import { buildTaskDeliveryReceiptForExecution } from "./task-evidence-page-selection.js";
 
 export type {
   ConditionalFieldRecallRequest,
@@ -240,6 +243,19 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
     };
     if (!params.defer_delivery) await acknowledge(encoded.index, previews);
     const issuedDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
+    if (sent.task_evidence !== undefined && executionReceipt !== undefined &&
+      (fieldDeps(context).conditionalFieldPort !== undefined || sent.response_view === "passage" || memberIndex !== undefined)) {
+      executionReceipt = {
+        ...executionReceipt,
+        task_delivery_receipt: buildTaskDeliveryReceiptForExecution({
+          input: sent, index: encoded.index, selectionIndex: index, previews, metadata: sourceMetadata, governance,
+          deliveryId: issuedDeliveryId, memberIndex, passageEnrichment, continuityByLabel,
+          directoryAttributionByLabel, actual: executionReceipt.actual,
+          requestDigest: recallDeliveryIdentity(sent).request_digest,
+          programKind: sent.enumeration_policy ?? "native_query"
+        })
+      };
+    }
     return {
       ...encoded,
       provider_calls: sent.prepared_query?.receipt.external_api_attempts ??
@@ -368,11 +384,24 @@ export function runConditionalFieldRecallWithReceipt(
   }
   cost.markAfterProjection();
   const execution_receipt: ConditionalFieldExecutionReceipt = { ...receiptBase, actual: cost.snapshot() };
+  const pending = pendingIssuedDeliveryOf(index);
+  const deliveryIdForReceipt = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
+  const attachTaskReceipt = (): void => {
+    if (input.task_evidence === undefined) return;
+    Object.assign(execution_receipt, {
+      task_delivery_receipt: buildTaskDeliveryReceiptForExecution({
+        input, index, previews: captureIndexPreviews(index, input.readers, input.workspace_id),
+        metadata: captureIndexSourceMetadata(index), deliveryId: deliveryIdForReceipt,
+        passageEnrichment: captureIndexPassageEnrichment(index), actual: execution_receipt.actual,
+        requestDigest: recallDeliveryIdentity(input).request_digest,
+        programKind: input.enumeration_policy ?? "native_query"
+      })
+    });
+  };
   if (issue === "defer") {
     cost.captureBudgetWork(capture_budget_work);
-    const pending = pendingIssuedDeliveryOf(index);
-    const delivery_id = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
-    return { index, execution_receipt, delivery_id, execution_id: pending?.query_key,
+    attachTaskReceipt();
+    return { index, execution_receipt, delivery_id: deliveryIdForReceipt, execution_id: pending?.query_key,
       retained_bytes: preparedFieldRetentionBytes(index), retain_until: preparedFieldDeadline(index), issue: (issued) => {
       try { return issueRetainedIndex(index, issued); }
       catch (error) {
@@ -388,6 +417,7 @@ export function runConditionalFieldRecallWithReceipt(
   }
   Object.assign(execution_receipt, { actual: cost.snapshot() });
   cost.captureBudgetWork(capture_budget_work);
+  attachTaskReceipt();
   return { index, execution_receipt };
 }
 
@@ -645,7 +675,8 @@ function buildRecallRequest(
     ...(extra.supports_product_updates === undefined
       ? {}
       : { supports_product_updates: extra.supports_product_updates }),
-    ...(extra.response_view === undefined ? {} : { response_view: extra.response_view })
+    ...(extra.response_view === undefined ? {} : { response_view: extra.response_view }),
+    ...(extra.task_evidence === undefined ? {} : { task_evidence: RecallTaskEvidenceContextSchema.parse(extra.task_evidence) })
   };
 }
 
