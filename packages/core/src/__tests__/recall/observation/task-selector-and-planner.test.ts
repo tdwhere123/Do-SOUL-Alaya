@@ -591,6 +591,13 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(distFallback.selected_candidate_ids).toEqual(["R01", "R02"]);
     expect(distFallback.projected_windows?.R01?.text).toBe("dog alpha");
     expect(distFallback.certified_min_distinct).toBeGreaterThanOrEqual(1);
+    // Round-tripping selected_candidate_ids into incumbent_candidate_ids resolves the feasible __obs variant instead of throwing
+    const roundTripInc = selectJointIntervalUnionPack({
+      candidates: [distCand, cand2], max_slots: 2, max_source_bytes: 18, incumbent_candidate_ids: distFallback.selected_candidate_ids,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [dObs1, wObs2, dObsB, dObsC], difference_edges: [dDiffBC], exposures: [distExp, wExp2], max_window_bytes: 20, max_windows_per_exposure: 2 },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
+    });
+    expect(roundTripInc.selected_candidate_ids).toEqual(["R01", "R02"]);
 
     // Fix 2: never cross-substitute exposure pin by label, and reject mixed interval pin A/v1 inside A/v2 exposure
     const crossExp = makeExp("r-foreign", "unrelated foreign text", "del-x", "R01");
@@ -616,6 +623,19 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
     });
     expect(mixedRes.projected_windows).toEqual({});
+    // Multi-workspace context (defaultWs === "") must not match unpinned candidate interval to a non-empty exposure workspace
+    const multiWsCand: PackCandidatePassage = {
+      candidate_id: "MW1", root_id: wExp2.root_id, source_version: wExp2.source_version, content_digest: wExp2.content_digest,
+      intervals: [{ root_id: wExp2.root_id, source_version: wExp2.source_version, content_digest: wExp2.content_digest, start_byte: 0, end_byte: wExp2.end_byte }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: 0
+    };
+    const otherWsObs = { ...wObs1, workspace_id: "ws-other-2" };
+    const multiWsRes = selectJointIntervalUnionPack({
+      candidates: [multiWsCand], max_slots: 1, max_source_bytes: 500,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [wObs2, otherWsObs], exposures: [wExp2], max_window_bytes: 4 },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
+    });
+    expect(multiWsRes.projected_windows).toEqual({});
 
     // Fix 4: cancel before DP (U >= 1) & 512-target O(kCap * m^2) pre-charge exhaustion before DP allocation
     const cancelMeter = new SourceSemanticResourceLedger({ work_units: 10, memory_bytes: 5_000 });
@@ -627,6 +647,16 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(preCancel.anytime_bounds?.stop_reason).toBe("cancelled");
     expect(preCancel.anytime_bounds?.upper_bound_U).toBeGreaterThanOrEqual(1);
     expect(cancelMeter.spentWork).toBe(0);
+    // Cancelling mid-projection skips stack initialization so stack.length===0 and upper_bound_U uses fallbackInterruptedUb
+    let projCancelCalls = 0;
+    const midCancel = selectJointIntervalUnionPack({
+      candidates: [cand1], max_slots: 1, max_source_bytes: 500,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [wObs1], exposures: [wExp], max_window_bytes: 40 },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 }),
+      cancelled: () => { projCancelCalls += 1; return projCancelCalls >= 2; }
+    });
+    expect(midCancel.anytime_bounds).toMatchObject({ stop_reason: "cancelled", frontier_summary: { unsplit_nodes: 0 } });
+    expect(midCancel.anytime_bounds?.upper_bound_U).toBeGreaterThanOrEqual(1);
     const bigSubs = Array.from({ length: 512 }, (_, i) => `k${String(i).padStart(3, "0")}`);
     const bigExp = makeExp("r-512", bigSubs.join(" "), "del-512", "B01");
     const bigCat = catWith(bigExp, bigSubs);
