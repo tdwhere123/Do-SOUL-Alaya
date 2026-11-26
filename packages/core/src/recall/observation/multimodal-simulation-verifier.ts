@@ -81,11 +81,11 @@ function checkImageCropItem(
 type VideoCheckResult = Readonly<{ ok: false }> | Readonly<{ ok: true; missingPreds: readonly number[]; deliveredFrames: readonly number[] }>;
 function checkVideoSegmentItem(
   loc: VideoSegmentLocator, item: MultimodalBundleItem, pin: MultimodalSourcePin | undefined,
-  reqs: readonly MultimodalObservationRequirement[], reasons: string[]
+  reqs: readonly MultimodalObservationRequirement[], reasons: string[], domainClock?: number
 ): VideoCheckResult {
   const fail = (): VideoCheckResult => { reasons.push(CLOCK); return { ok: false }; };
   const targets = listedTargets(item, reqs);
-  const clocks = [pin?.expected_clock_rate_hz, item.expected_clock_rate_hz, ...reqs.map((r) => r.expected_clock_rate_hz),
+  const clocks = [pin?.expected_clock_rate_hz, item.expected_clock_rate_hz, domainClock, ...reqs.map((r) => r.expected_clock_rate_hz),
     ...targets.map((t) => t.modality === "video_segment" ? t.clock_rate_hz : undefined)];
   if (clocks.some((c) => c !== undefined && c !== loc.clock_rate_hz)) return fail();
   const refEdges = [...(pin?.required_reference_edges ?? []), ...reqs.flatMap((r) => r.required_reference_edges ?? [])];
@@ -110,7 +110,7 @@ type PhysicalItemResult = Readonly<{ ok: boolean; effectiveLocator?: TypedEviden
 function verifyItemPhysical(
   item: MultimodalBundleItem, bundleWorkspace: string, obs: GroundedObservation | undefined,
   pin: MultimodalSourcePin | undefined, reqs: readonly MultimodalObservationRequirement[],
-  hasOtherLosslessFallback: boolean, reasons: string[]
+  hasOtherLosslessFallback: boolean, reasons: string[], domainClock?: number
 ): PhysicalItemResult {
   const itemWs = item.workspace_id ?? bundleWorkspace;
   const pinMismatch = (obs !== undefined && (itemWs !== obs.workspace_id || item.root_id !== obs.root_id || item.source_version !== obs.source_version || item.content_digest !== obs.content_digest)) ||
@@ -124,7 +124,7 @@ function verifyItemPhysical(
   }
   if (effectiveLoc.modality === "image_crop") return checkImageCropItem(effectiveLoc, item, reqs, reasons) ? { ok: true, effectiveLocator: effectiveLoc } : { ok: false };
   if (effectiveLoc.modality === "video_segment") {
-    const vRes = checkVideoSegmentItem(effectiveLoc, item, pin, reqs, reasons);
+    const vRes = checkVideoSegmentItem(effectiveLoc, item, pin, reqs, reasons, domainClock);
     return vRes.ok ? { ok: true, effectiveLocator: effectiveLoc, missingVideoPreds: vRes.missingPreds, deliveredVideoFrames: vRes.deliveredFrames } : { ok: false };
   }
   for (const t of listedTargets(item, reqs)) {
@@ -164,7 +164,7 @@ function isFullImageDomainCovered(crops: readonly ImageCropLocator[], w: number,
 }
 const isFullVideoDomainCovered = (expectedTotal: number, frames: ReadonlySet<number>): boolean =>
   expectedTotal > 0 && frames.size >= expectedTotal && Array.from({ length: expectedTotal }, (_, f) => frames.has(f)).every(Boolean);
-type RootDomain = { modality?: TypedEvidenceLocator["modality"]; w?: number; h?: number; frames?: number; reason?: string; authoritative?: boolean };
+type RootDomain = { modality?: TypedEvidenceLocator["modality"]; w?: number; h?: number; frames?: number; clock?: number; reason?: string; authoritative?: boolean };
 function absorbLocator(d: RootDomain, loc: TypedEvidenceLocator | undefined, auth = false): void {
   if (loc === undefined) return;
   if (loc.modality === "text_utf8_span") {
@@ -179,8 +179,8 @@ function absorbLocator(d: RootDomain, loc: TypedEvidenceLocator | undefined, aut
     if (d.w !== undefined && (d.w !== loc.image_width || d.h !== loc.image_height)) d.reason ??= CROP;
     d.w ??= loc.image_width; d.h ??= loc.image_height;
   } else {
-    if (d.frames !== undefined && d.frames !== loc.total_frames) d.reason ??= CLOCK;
-    d.frames ??= loc.total_frames;
+    if ((d.frames !== undefined && d.frames !== loc.total_frames) || (d.clock !== undefined && d.clock !== loc.clock_rate_hz)) d.reason ??= CLOCK;
+    d.frames ??= loc.total_frames; d.clock ??= loc.clock_rate_hz;
   }
   if (auth) d.authoritative = true;
 }
@@ -198,6 +198,7 @@ function buildRootDomains(input: VerifyMultimodalBundleInput, bundle: Multimodal
       if (d.frames !== undefined && d.frames !== p.expected_total_frames) d.reason ??= CLOCK; else d.modality ??= "video_segment";
       d.frames ??= p.expected_total_frames; d.authoritative = true;
     }
+    if (p.expected_clock_rate_hz !== undefined) { if (d.clock !== undefined && d.clock !== p.expected_clock_rate_hz) d.reason ??= CLOCK; d.clock ??= p.expected_clock_rate_hz; }
   }
   for (const item of bundle.items) {
     const d = of(rootPinKey(item.workspace_id ?? bundle.workspace_id, item.root_id, item.source_version, item.content_digest));
@@ -326,7 +327,7 @@ function scanBundleItems(
     if (item.observation_ids.length === 0) {
       if (rootFail !== undefined) { invalidations.push(rootFail); failedRoots.add(rKey); }
       else {
-        const checked = verifyItemPhysical(item, bundle.workspace_id, undefined, pinMap.get(pinKey), [], false, invalidations);
+        const checked = verifyItemPhysical(item, bundle.workspace_id, undefined, pinMap.get(pinKey), [], false, invalidations, domains.get(rKey)?.clock);
         if (!checked.ok || checked.effectiveLocator === undefined) failedRoots.add(rKey);
         else if (checked.missingVideoPreds?.length) pendingVideos.push({ rKey, loc: checked.effectiveLocator as VideoSegmentLocator, deliveredFrames: checked.deliveredVideoFrames!, missingPreds: checked.missingVideoPreds });
         else {
@@ -354,7 +355,7 @@ function checkBoundObservations(
     const rootFail = failedPinKeys.get(pinKey) ?? domains.get(st.obsRootKey)?.reason;
     for (const item of items) {
       if (rootFail !== undefined) { st.obsReasons.push(rootFail); continue; }
-      const checked = verifyItemPhysical(item, bundle.workspace_id, obs, pin, reqs, hasLossless, st.obsReasons);
+      const checked = verifyItemPhysical(item, bundle.workspace_id, obs, pin, reqs, hasLossless, st.obsReasons, domains.get(st.obsRootKey)?.clock);
       if (!checked.ok || checked.effectiveLocator === undefined) continue;
       if (checked.missingVideoPreds?.length) pendingVideos.push({ rKey: st.obsRootKey, loc: checked.effectiveLocator as VideoSegmentLocator, deliveredFrames: checked.deliveredVideoFrames!, missingPreds: checked.missingVideoPreds, obsState: st });
       else { st.validLocs.push(checked.effectiveLocator); recordLocAndFrames(maps, st.obsRootKey, checked.effectiveLocator, checked.deliveredVideoFrames); }
@@ -426,13 +427,13 @@ function reachableBackup(
 ): TreeReach | undefined {
   const fail = (): undefined => { violations.push({ code: TREE, detail: "backup tree invalid" }); return undefined; };
   const N = new Map<string, { c: readonly number[]; k: readonly string[] }>(), L = new Map<string, readonly number[]>();
-  for (const n of tree.nodes) { if (N.has(n.node_id) || n.step_cost.length !== dim) return fail(); N.set(n.node_id, { c: n.step_cost, k: n.child_ids }); }
+  for (const n of tree.nodes) { if (N.has(n.node_id) || n.step_cost.length !== dim || new Set(n.child_ids).size !== n.child_ids.length) return fail(); N.set(n.node_id, { c: n.step_cost, k: n.child_ids }); }
   for (const lf of tree.leaves) { if (L.has(lf.leaf_id) || N.has(lf.leaf_id) || lf.terminal_cost.length !== dim) return fail(); L.set(lf.leaf_id, lf.terminal_cost); }
   if (!N.has(tree.root_id) && !L.has(tree.root_id)) return fail();
   const seen = new Set<string>(), path = new Set<string>(), worst = new Array<number>(dim).fill(0);
   const visit = (id: string, d: number, acc: readonly number[]): boolean => {
     if (path.has(id) || d > maxD) return false;
-    if (seen.has(id)) return true;
+    if (seen.has(id)) return false;
     seen.add(id); path.add(id);
     const n = N.get(id);
     if (n !== undefined) { const next = n.c.map((x, j) => acc[j]! + x); const ok = n.k.every((ch) => visit(ch, d + 1, next)); path.delete(id); return ok; }
