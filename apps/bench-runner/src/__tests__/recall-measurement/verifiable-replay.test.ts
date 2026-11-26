@@ -598,6 +598,43 @@ it("passes WP4b natural/human predictions and rejects total/subset/extra/swapped
     gold: DINNER_RUBRIC,
     prediction: "I attended 3 dinner parties: Alex yesterday, Sarah (last week, and Mike yesterday)."
   }).structured_reasons).toEqual(expect.arrayContaining(["contradictory_time_binding:Mike:two weeks ago"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She also got another bag of groceries with Bailey."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has one pet: Luna. She also adopted Oliver with Bailey."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. Bailey ate another bowl of food."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. Bailey also got groceries."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has one pet: Luna. She also adopted Oliver and Bailey."
+  }).structured_set_count_verdict).toBe("pass");
+  const tankTenGallonRubric = {
+    ...TANK_RUBRIC,
+    required_entities: ["5-gallon", "20-gallon", "10-gallon"],
+    entity_aliases: {
+      "5-gallon": ["5-gallon", "5 gallon"],
+      "20-gallon": ["20-gallon", "20 gallon"],
+      "10-gallon": ["10-gallon", "10 gallon"]
+    }
+  };
+  expect(evaluateIsolated({
+    gold: tankTenGallonRubric,
+    prediction: "You have two tanks: a 5-gallon tank and a 20-gallon tank. Additionally, you have a 10-gallon tank."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: tankTenGallonRubric,
+    prediction: "You have two tanks: a 5-gallon tank and a 20-gallon tank. You also got another filter with the 10-gallon tank."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {

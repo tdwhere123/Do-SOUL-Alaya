@@ -268,8 +268,9 @@ export function splitTopLevelColon(text: string): { readonly left: string; reado
   return null;
 }
 
+const STRONG_ADDITIVE_DET = String.raw`another|one more|an additional|a second|a third|a fourth`;
 const CLAUSE_VERB_OR_ADDITIVE = new RegExp(
-  String.raw`(?<![\p{L}\p{N}_])(?:${OWNER_VERB}|${POST_OWNER}|is|are|was|were|be|been|being|am|do|does|did|can|could|will|would|shall|should|may|might|must|mentioned|said|noted|added|gained|bought|rescued|found|lives?|lived|another|one more|an additional|a third)(?![\p{L}\p{N}_])`,
+  String.raw`(?<![\p{L}\p{N}_])(?:${OWNER_VERB}|${POST_OWNER}|is|are|was|were|be|been|being|am|do|does|did|can|could|will|would|shall|should|may|might|must|mentioned|said|noted|added|gained|bought|rescued|found|lives?|lived|${STRONG_ADDITIVE_DET})(?![\p{L}\p{N}_])`,
   "iu"
 );
 const COORD_BOUNDARY = /(?:[,;]\s*(?:and|but|while|whereas|plus|also|additionally)\b|\b(?:and|but|while|whereas|plus)\b|(?:—|--|\s-\s))/giu;
@@ -397,4 +398,72 @@ export function looksLikeListedName(
   });
   if (words.length === 0 || words.length > 3) return false;
   return !requireCapitalized || words.every((word) => /^\p{Lu}/u.test(word));
+}
+
+const ADJUNCT_PREP = "with|for|from|near|at|before|after|by|beside|around|alongside|about";
+const STRONG_ADDITIVE_PATTERN = new RegExp(String.raw`\b(?:${STRONG_ADDITIVE_DET})\b`, "giu");
+const ADDITIVE_ACQ_VERB = new RegExp(
+  String.raw`\b(?:also|additionally|later|subsequently|then)\b[^.!?;()\n]*?\b(?:got|gets|get|adopted|has|have|had|owns|acquired|set up|added|keeps|kept|rescued|brought)\b`,
+  "giu"
+);
+
+function escapeRegex(value: string): string {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function stripAliasAdjuncts(text: string, alias: string): string {
+  const escaped = escapeRegex(alias);
+  const adjunct = new RegExp(
+    String.raw`\b(?:${ADJUNCT_PREP})\s+(?:the\s+|her\s+|his\s+|my\s+|a\s+|an\s+)?${escaped}(?![\p{L}\p{N}_])`,
+    "giu"
+  );
+  return text.replace(adjunct, (match) => " ".repeat(match.length));
+}
+
+function spanIntroducesAlias(span: string, alias: string): boolean {
+  const escaped = escapeRegex(alias);
+  const copular = new RegExp(
+    String.raw`(?<![\p{L}\p{N}_])${escaped}\s+(?:is|was|became)\s+(?:also\s+)?(?:${STRONG_ADDITIVE_DET})\b`,
+    "iu"
+  );
+  const passive = new RegExp(
+    String.raw`(?<![\p{L}\p{N}_])${escaped}\s+(?:was|were)\s+(?:also|later|subsequently|then)\s+(?:adopted|acquired|set up|added|rescued|brought)\b`,
+    "iu"
+  );
+  for (const direct of [copular, passive]) {
+    const hit = direct.exec(span);
+    if (hit !== null) {
+      const start = span.lastIndexOf(",", hit.index) + 1;
+      const commaEnd = span.indexOf(",", hit.index + hit[0].length);
+      if (!isNegated(span.slice(start, commaEnd === -1 ? span.length : commaEnd))) return true;
+    }
+  }
+  const tokenPattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "iu");
+  for (const pattern of [STRONG_ADDITIVE_PATTERN, ADDITIVE_ACQ_VERB]) {
+    pattern.lastIndex = 0;
+    for (const match of span.matchAll(pattern)) {
+      const matchAt = match.index ?? 0;
+      const tailStart = matchAt + match[0].length;
+      const tokenHit = tokenPattern.exec(stripAliasAdjuncts(span.slice(tailStart), alias));
+      if (tokenHit === null) continue;
+      const start = span.lastIndexOf(",", matchAt) + 1;
+      const commaEnd = span.indexOf(",", tailStart + tokenHit.index + tokenHit[0].length);
+      if (!isNegated(span.slice(start, commaEnd === -1 ? span.length : commaEnd))) return true;
+    }
+  }
+  return false;
+}
+
+export function entityAppearsOutsideAdjunct(clause: string, aliases: readonly string[]): boolean {
+  const items = polarityItems(clause).filter((item) => !item.negated);
+  return aliases.some((alias) => items.some((item) => hasToken(stripAliasAdjuncts(item.text, alias), alias)));
+}
+
+export function entityIntroducedByAdditive(clause: string, aliases: readonly string[]): boolean {
+  if (!entityAppearsOutsideAdjunct(clause, aliases)) return false;
+  for (const spanMatch of clause.matchAll(/[^.!?;()\n]+/gu)) {
+    const span = spanMatch[0]!;
+    if (aliases.some((alias) => spanIntroducesAlias(span, alias))) return true;
+  }
+  return false;
 }

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   collectTimePhrases,
+  entityIntroducedByAdditive,
   hasToken,
   isNegated,
   listTail,
@@ -95,34 +96,8 @@ type ClauseCountInfo = {
   readonly globalTotals: readonly number[];
   readonly localCounts: readonly number[];
   readonly affirmed: ReadonlySet<string>;
-  readonly hasAdditive: boolean;
+  readonly additiveAffirmed: ReadonlySet<string>;
 };
-
-const STRONG_ADDITIVE = /\b(?:another|one more|an additional|a third)\b/iu;
-const ALSO_ADDITIVE = /\balso\s+(?:got|adopted|has|have|had|acquired|set up)\b/iu;
-
-function clauseAdditiveKind(maskedClause: string): "none" | "also_only" | "strong" {
-  let hasAlso = false;
-  for (const span of maskedClause.matchAll(/[^.!?;,\n()]+/gu)) {
-    const chunk = span[0]!;
-    if (isNegated(chunk)) continue;
-    if (STRONG_ADDITIVE.test(chunk)) return "strong";
-    if (ALSO_ADDITIVE.test(chunk)) hasAlso = true;
-  }
-  return hasAlso ? "also_only" : "none";
-}
-
-function entityAppearsOutsideAdjunct(clause: string, rubric: StructuredCountRubric, entity: string): boolean {
-  const items = polarityItems(clause).filter((item) => !item.negated);
-  return aliasesFor(rubric, entity).some((alias) => {
-    const escaped = alias.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-    const adjunct = new RegExp(
-      String.raw`\b(?:with|for|from|near|at|before|after)\s+(?:the\s+|her\s+|his\s+)?${escaped}(?![\p{L}\p{N}_])`,
-      "giu"
-    );
-    return items.some((item) => hasToken(item.text.replace(adjunct, " "), alias));
-  });
-}
 
 function collectClauseCounts(sentences: readonly string[], rubric: StructuredCountRubric): ClauseCountInfo[] {
   const units = rubric.count_units ?? [];
@@ -146,10 +121,10 @@ function collectClauseCounts(sentences: readonly string[], rubric: StructuredCou
       .map((match) => parseCountToken(match[1]!.toLowerCase()))
       .filter((value): value is number => value !== undefined);
     const affirmed = new Set(rubric.required_entities.filter((entity) => entityAffirmedIn(clause, rubric, entity)));
-    const additiveKind = affirmed.size > 0 ? clauseAdditiveKind(maskedClause) : "none";
-    const hasAdditive = additiveKind === "strong"
-      || (additiveKind === "also_only" && [...affirmed].some((entity) => entityAppearsOutsideAdjunct(clause, rubric, entity)));
-    return { globalTotals, localCounts, affirmed, hasAdditive };
+    const additiveAffirmed = new Set(
+      [...affirmed].filter((entity) => entityIntroducedByAdditive(clause, aliasesFor(rubric, entity)))
+    );
+    return { globalTotals, localCounts, affirmed, additiveAffirmed };
   });
 }
 
@@ -170,8 +145,7 @@ function hasWrongStatedCount(
     if (affirmedRequiredCount !== rubric.required_count || affirmedForbiddenCount > 0 || extrasCount > 0) return true;
     const laterAdditiveNew = new Set(
       clauseInfos.slice(i + 1)
-        .filter((later) => later.hasAdditive)
-        .flatMap((later) => [...later.affirmed])
+        .flatMap((later) => [...later.additiveAffirmed])
         .filter((entity) => !seenSoFar.has(entity))
     );
     if (mismatched.some((k) => k >= rubric.required_count || info.affirmed.size > k || laterAdditiveNew.size < rubric.required_count - k)) {
