@@ -90,13 +90,13 @@ function buildIsomorphicGraph() {
   const obs = [o1, o1Alias, o2, o3];
   const eq = [admitGroundedEqualityEdge({
     edge_id: "eq-milo", left_observation_id: "obs-1", right_observation_id: "obs-1b",
-    supporting_span_ids: [requireHostSpan(cat1, "dog Milo").span_id, requireHostSpan(cat1, "Milo").span_id],
+    supporting_spans: [requireHostSpan(cat1, "dog Milo"), requireHostSpan(cat1, "Milo")],
     epistemic_status: "structural_exact"
   }, obs, [cat1, cat2])];
   const diff = [
-    admitGroundedDifferenceEdge({ edge_id: "d-12", left_observation_id: "obs-1", right_observation_id: "obs-2", supporting_span_ids: [requireHostSpan(cat1, "dog Milo").span_id, requireHostSpan(cat2, "cat Luna").span_id], epistemic_status: "structural_exact" }, obs, [cat1, cat2]),
-    admitGroundedDifferenceEdge({ edge_id: "d-13", left_observation_id: "obs-1", right_observation_id: "obs-3", supporting_span_ids: [requireHostSpan(cat1, "dog Milo").span_id, requireHostSpan(cat2, "bird Kiwi").span_id], epistemic_status: "structural_exact" }, obs, [cat1, cat2]),
-    admitGroundedDifferenceEdge({ edge_id: "d-23", left_observation_id: "obs-2", right_observation_id: "obs-3", supporting_span_ids: [requireHostSpan(cat2, "cat Luna").span_id, requireHostSpan(cat2, "bird Kiwi").span_id], epistemic_status: "structural_exact" }, obs, [cat1, cat2])
+    admitGroundedDifferenceEdge({ edge_id: "d-12", left_observation_id: "obs-1", right_observation_id: "obs-2", supporting_spans: [requireHostSpan(cat1, "dog Milo"), requireHostSpan(cat2, "cat Luna")], epistemic_status: "structural_exact" }, obs, [cat1, cat2]),
+    admitGroundedDifferenceEdge({ edge_id: "d-13", left_observation_id: "obs-1", right_observation_id: "obs-3", supporting_spans: [requireHostSpan(cat1, "dog Milo"), requireHostSpan(cat2, "bird Kiwi")], epistemic_status: "structural_exact" }, obs, [cat1, cat2]),
+    admitGroundedDifferenceEdge({ edge_id: "d-23", left_observation_id: "obs-2", right_observation_id: "obs-3", supporting_spans: [requireHostSpan(cat2, "cat Luna"), requireHostSpan(cat2, "bird Kiwi")], epistemic_status: "structural_exact" }, obs, [cat1, cat2])
   ];
   const exps = [cat1.exposure, cat2.exposure];
   const contract: TaskContract = {
