@@ -400,7 +400,13 @@ export function looksLikeListedName(
   return !requireCapitalized || words.every((word) => /^\p{Lu}/u.test(word));
 }
 
-const ADJUNCT_PREP = "with|for|from|near|at|before|after|by|beside|around|alongside|about";
+const ADJUNCT_PREP = "with|for|from|near|at|before|after|by|beside|around|alongside|about|without|against|into|onto|under|over|through|during";
+const ADJUNCT_PREP_PATTERN = new RegExp(String.raw`\b(?:${ADJUNCT_PREP})\b`, "giu");
+const ADJUNCT_PREP_TEST = new RegExp(String.raw`\b(?:${ADJUNCT_PREP})\b`, "iu");
+const ACQ_OR_CLAUSE_VERB = new RegExp(
+  String.raw`\b(?:${OWNER_VERB}|${POST_OWNER}|is|are|was|were|became|mentioned|said|noted|getting|adopting|adding|setting|acquired|set up|added|rescued)\b`,
+  "iu"
+);
 const STRONG_ADDITIVE_PATTERN = new RegExp(String.raw`\b(?:${STRONG_ADDITIVE_DET})\b`, "giu");
 const ADDITIVE_ACQ_VERB = new RegExp(
   String.raw`\b(?:also|additionally|later|subsequently|then)\b[^.!?;()\n]*?\b(?:got|gets|get|adopted|has|have|had|owns|acquired|set up|added|keeps|kept|rescued|brought)\b`,
@@ -411,13 +417,15 @@ function escapeRegex(value: string): string {
   return value.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
-function stripAliasAdjuncts(text: string, alias: string): string {
-  const escaped = escapeRegex(alias);
-  const adjunct = new RegExp(
-    String.raw`\b(?:${ADJUNCT_PREP})\s+(?:the\s+|her\s+|his\s+|my\s+|a\s+|an\s+)?${escaped}(?![\p{L}\p{N}_])`,
-    "giu"
-  );
-  return text.replace(adjunct, (match) => " ".repeat(match.length));
+function isInsideUnclosedAdjunct(prefix: string): boolean {
+  let lastPrepEnd = -1;
+  ADJUNCT_PREP_PATTERN.lastIndex = 0;
+  for (const match of prefix.matchAll(ADJUNCT_PREP_PATTERN)) {
+    lastPrepEnd = (match.index ?? 0) + match[0].length;
+  }
+  if (lastPrepEnd < 0) return false;
+  const afterPrep = prefix.slice(lastPrepEnd);
+  return !afterPrep.includes(",") && !ACQ_OR_CLAUSE_VERB.test(afterPrep);
 }
 
 function spanIntroducesAlias(span: string, alias: string): boolean {
@@ -432,36 +440,34 @@ function spanIntroducesAlias(span: string, alias: string): boolean {
   );
   for (const direct of [copular, passive]) {
     const hit = direct.exec(span);
-    if (hit !== null) {
+    if (hit !== null && !isInsideUnclosedAdjunct(span.slice(0, hit.index))) {
       const start = span.lastIndexOf(",", hit.index) + 1;
-      const commaEnd = span.indexOf(",", hit.index + hit[0].length);
-      if (!isNegated(span.slice(start, commaEnd === -1 ? span.length : commaEnd))) return true;
+      if (!isNegated(span.slice(start, hit.index + hit[0].length))) return true;
     }
   }
-  const tokenPattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "iu");
+  const tokenPattern = new RegExp(String.raw`(?<![\p{L}\p{N}_])${escaped}(?![\p{L}\p{N}_]|['’]s\b)`, "giu");
   for (const pattern of [STRONG_ADDITIVE_PATTERN, ADDITIVE_ACQ_VERB]) {
     pattern.lastIndex = 0;
     for (const match of span.matchAll(pattern)) {
       const matchAt = match.index ?? 0;
+      if (isInsideUnclosedAdjunct(span.slice(0, matchAt))) continue;
       const tailStart = matchAt + match[0].length;
-      const tokenHit = tokenPattern.exec(stripAliasAdjuncts(span.slice(tailStart), alias));
-      if (tokenHit === null) continue;
-      const start = span.lastIndexOf(",", matchAt) + 1;
-      const commaEnd = span.indexOf(",", tailStart + tokenHit.index + tokenHit[0].length);
-      if (!isNegated(span.slice(start, commaEnd === -1 ? span.length : commaEnd))) return true;
+      const tail = span.slice(tailStart);
+      tokenPattern.lastIndex = 0;
+      for (const tokenHit of tail.matchAll(tokenPattern)) {
+        const hitAt = tokenHit.index ?? 0;
+        if (ADJUNCT_PREP_TEST.test(tail.slice(0, hitAt))) continue;
+        const start = span.lastIndexOf(",", matchAt) + 1;
+        if (!isNegated(span.slice(start, tailStart + hitAt + tokenHit[0].length))) return true;
+      }
     }
   }
   return false;
 }
 
-export function entityAppearsOutsideAdjunct(clause: string, aliases: readonly string[]): boolean {
-  const items = polarityItems(clause).filter((item) => !item.negated);
-  return aliases.some((alias) => items.some((item) => hasToken(stripAliasAdjuncts(item.text, alias), alias)));
-}
-
 export function entityIntroducedByAdditive(clause: string, aliases: readonly string[]): boolean {
-  if (!entityAppearsOutsideAdjunct(clause, aliases)) return false;
-  for (const spanMatch of clause.matchAll(/[^.!?;()\n]+/gu)) {
+  const flat = clause.replaceAll(/[()]/gu, " ");
+  for (const spanMatch of flat.matchAll(/[^.!?;()\n]+/gu)) {
     const span = spanMatch[0]!;
     if (aliases.some((alias) => spanIntroducesAlias(span, alias))) return true;
   }

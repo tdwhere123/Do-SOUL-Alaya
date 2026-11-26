@@ -635,6 +635,22 @@ it("passes WP4b natural/human predictions and rejects total/subset/extra/swapped
     gold: tankTenGallonRubric,
     prediction: "You have two tanks: a 5-gallon tank and a 20-gallon tank. You also got another filter with the 10-gallon tank."
   }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has one pet: Luna. She also adopted Oliver with Luna and Bailey."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She got groceries with another cat named Bailey."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna and Oliver. She adopted another cat (Bailey)."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: { ...PET_RUBRIC, count_units: ["pet"] },
+    prediction: "Melanie has exactly two pets: Luna and Oliver. Bailey also got groceries."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
