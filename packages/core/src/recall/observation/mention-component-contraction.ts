@@ -43,7 +43,7 @@ export type ComponentEvaluation = Readonly<{
 }>;
 
 /** Evaluates a grounded temporal reading against a TaskContract's UTC ISO window via pure interval arithmetic. */
-function evaluateTemporalReading(reading: TemporalReading, requirement: TaskTemporalRequirement): TemporalWindowStatus {
+export function evaluateTemporalReading(reading: TemporalReading, requirement: TaskTemporalRequirement): TemporalWindowStatus {
   if (requirement.kind === "any") return reading.kind === "undated" ? "undated" : "within_window";
   if (reading.kind === "undated") return "undated";
   const startVsWinStart = compareUtcInstants(reading.start_iso, requirement.start_iso);
@@ -58,14 +58,55 @@ function evaluateTemporalReading(reading: TemporalReading, requirement: TaskTemp
   return "ambiguous_overlap";
 }
 
-function combineComponentTemporalStatuses(statuses: readonly TemporalWindowStatus[]): ComponentTemporalStatus {
-  const hasWithin = statuses.includes("within_window");
-  const hasOutside = statuses.includes("outside_window");
-  if (hasWithin && hasOutside) return "conflict";
-  if (hasWithin) return "within_window";
-  if (hasOutside) return "outside_window";
+function combineComponentRealization(
+  group: readonly GroundedObservation[],
+  values: readonly ThreeValuedTruth[]
+): ThreeValuedTruth | "conflict" {
+  if (hasSameSpanInstantDisagreement(group, values)) return "conflict";
+  if (values.includes("true")) return "true";
+  if (values.includes("unknown")) return "unknown";
+  return "false";
+}
+
+function combineComponentTemporalStatuses(
+  group: readonly GroundedObservation[],
+  statuses: readonly TemporalWindowStatus[]
+): ComponentTemporalStatus {
+  const bucketed = new Map<string, TemporalWindowStatus[]>();
+  group.forEach((obs, idx) => {
+    const key = sameSpanInstantKey(obs);
+    const list = bucketed.get(key) ?? [];
+    list.push(statuses[idx]!);
+    bucketed.set(key, list);
+  });
+  for (const list of bucketed.values()) {
+    if (list.includes("within_window") && list.includes("outside_window")) return "conflict";
+  }
+  if (statuses.includes("within_window")) return "within_window";
   if (statuses.includes("ambiguous_overlap")) return "ambiguous_overlap";
-  return "undated";
+  if (statuses.includes("undated")) return "undated";
+  return "outside_window";
+}
+
+function hasSameSpanInstantDisagreement(
+  group: readonly GroundedObservation[],
+  values: readonly ThreeValuedTruth[]
+): boolean {
+  const bySlot = new Map<string, ThreeValuedTruth[]>();
+  group.forEach((obs, idx) => {
+    const key = sameSpanInstantKey(obs);
+    const list = bySlot.get(key) ?? [];
+    list.push(values[idx]!);
+    bySlot.set(key, list);
+  });
+  return [...bySlot.values()].some((vals) => vals.includes("true") && vals.includes("false"));
+}
+
+/** Stable per-span and instant key used to isolate genuine same-slot contradictions from evolution. */
+export function sameSpanInstantKey(obs: GroundedObservation): string {
+  const s = obs.mention_span;
+  const ts = observationTimestamp(obs) ?? (obs.temporal_reading.kind === "interval" ? `${obs.temporal_reading.start_iso}..${obs.temporal_reading.end_iso}` : "undated");
+  return `${obs.workspace_id}\0${s.root_id}\0${s.source_version}\0${s.content_digest}\0${s.abs_start}:${s.abs_end}\0${ts}`;
 }
 
 /** Returns the observation's effective_at_iso ?? recorded_at if it is a valid UTC ISO instant. */
@@ -283,8 +324,9 @@ function evaluateComponentDimensions(
   const perObs = group.map((o) => evaluateSingleObservationDimensions(o, contract, worldContext));
   const subjectAgg = aggregateComponentDimension(perObs.map((d) => d.subject));
   const categoryAgg = aggregateComponentDimension(perObs.map((d) => d.category));
-  const realizationAgg = aggregateComponentDimension(perObs.map((d) => d.realization));
+  const realizationAgg = combineComponentRealization(group, perObs.map((d) => d.realization));
   const combinedTemporal = combineComponentTemporalStatuses(
+    group,
     group.map((o) => evaluateTemporalReading(o.temporal_reading, contract.temporal_requirement))
   );
   const temporalTruth: ThreeValuedTruth =
@@ -326,7 +368,8 @@ function evaluateComponentDimensions(
   };
 }
 
-function evaluateSingleObservationDimensions(
+/** Evaluates per-observation 3-valued qualification dimensions against contract and guard context. */
+export function evaluateSingleObservationDimensions(
   obs: GroundedObservation,
   contract: TaskContract,
   worldContext: WorldEvalContext

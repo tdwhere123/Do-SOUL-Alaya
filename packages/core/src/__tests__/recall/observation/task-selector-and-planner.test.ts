@@ -1,6 +1,7 @@
 import {
   SourceSemanticResourceLedger,
   type GroundedDifferenceEdge,
+  type GroundedEqualityEdge,
   type GroundedObservation,
   type HostSpanCatalog,
   type PackCandidatePassage,
@@ -15,6 +16,7 @@ import {
 import { describe, expect, it } from "vitest";
 import {
   admitGroundedDifferenceEdge,
+  admitGroundedEqualityEdge,
   admitGroundedObservation,
   advanceTaskObservationSession,
   checkObservationReservation,
@@ -145,7 +147,12 @@ function bruteForcePackOracle(
   candidates: readonly PackCandidatePassage[],
   maxSlots: number,
   maxBytes: number,
-  taskContext?: { contract: TaskContract; observations: readonly GroundedObservation[]; difference_edges?: readonly GroundedDifferenceEdge[] }
+  taskContext?: {
+    contract: TaskContract;
+    observations: readonly GroundedObservation[];
+    equality_edges?: readonly GroundedEqualityEdge[];
+    difference_edges?: readonly GroundedDifferenceEdge[];
+  }
 ): { bestIds: string[]; scoreKey: number[] } {
   let bestIds: string[] = [];
   let bestKey: number[] = [-Infinity, -Infinity, -Infinity, -Infinity, Infinity, Infinity];
@@ -187,6 +194,7 @@ function bruteForcePackOracle(
       const red = reduceTaskEvidence({
         contract: taskContext.contract,
         observations: taskContext.observations,
+        equality_edges: taskContext.equality_edges ?? [],
         difference_edges: taskContext.difference_edges ?? [],
         delivered_intervals: intervals
       });
@@ -196,7 +204,7 @@ function bruteForcePackOracle(
         const obj = taskContext.contract.objective;
         if (obj.kind === "at_least_k") objVal = minD >= obj.threshold_k ? 2 : 0;
         else if (obj.kind === "exact_count" || obj.kind === "enumerate") objVal = minD * 10 - (maxD - minD) * 1000;
-        else if (obj.kind === "latest") objVal = minD > 0 ? 1 : 0;
+        else if (obj.kind === "latest") objVal = minD > 0 && red.qualification_residual.ambiguous_or_undated_temporal_ids.length === 0 ? 1 : 0;
         certBonus = red.qualification_residual.unresolved_identity_pairs.length === 0 && minD === maxD ? 1 : 0;
         widthNeg = -(maxD - minD);
       }
@@ -495,5 +503,100 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(afterOne.remaining_steps).toBe(1);
     expect(afterOne.remaining_budget).toBe(3);
     expect(checkObservationReservation(afterOne, 2)).toEqual({ allowed: false, reason: "reservation_exceeds_total_budget" });
+  });
+
+  it("Probes 5, 6 & 8: preserves equality witnesses in selector B&B, merges pin fragments cleanly, checks reduction.task_revision, and guards float spend overflow", () => {
+    // Probe 5: {pair, equality-witness} vs {incumbent} 2^3 check across exact_count, at_least_k(1), latest
+    const expPair = makeExp("rw-pair", "mention A mention B");
+    const expWitness = makeExp("rw-wit", "coref proof link");
+    const expInc = makeExp("rw-inc", "direct C with lots of padding bytes to lose tie-break");
+    const catPair = catWith(expPair, ["mention A", "mention B"]);
+    const catWit = catWith(expWitness, ["coref proof link"]);
+    const catInc = catWith(expInc, ["direct C"]);
+
+    const obsA = admitGroundedObservation(catPair, {
+      observation_id: "w-a", task_revision: "rev-plan", root_id: "rw-pair", source_version: "v1", content_digest: "dig-rw-pair",
+      mention_span_id: requireHostSpan(catPair, "mention A").span_id, subject_match: "true", category_match: "unknown",
+      realization_state: "realized_current", temporal_reading: { kind: "undated" }, state_value: "v1", effective_at_iso: "2024-01-05T00:00:00Z"
+    });
+    const obsB = admitGroundedObservation(catPair, {
+      observation_id: "w-b", task_revision: "rev-plan", root_id: "rw-pair", source_version: "v1", content_digest: "dig-rw-pair",
+      mention_span_id: requireHostSpan(catPair, "mention B").span_id, subject_match: "unknown", category_match: "true",
+      realization_state: "realized_current", temporal_reading: { kind: "undated" }, state_value: "v1", effective_at_iso: "2024-01-05T00:00:00Z"
+    });
+    const obsC = admitObs(catInc, "w-c", "direct C");
+    if (obsA.status !== "admitted" || obsB.status !== "admitted") throw new Error("admit failed");
+    const eqWit = admitGroundedEqualityEdge({
+      edge_id: "eq-wit", left_observation_id: "w-a", right_observation_id: "w-b",
+      supporting_spans: [requireHostSpan(catWit, "coref proof link")], epistemic_status: "structural_exact"
+    }, [obsA.observation, obsB.observation], [catWit]);
+
+    const cands: PackCandidatePassage[] = [
+      {
+        candidate_id: "pair", root_id: "rw-pair", source_version: "v1", content_digest: "dig-rw-pair",
+        intervals: [{ root_id: "rw-pair", source_version: "v1", content_digest: "dig-rw-pair", start_byte: 0, end_byte: expPair.end_byte }],
+        unlocked_component_ids: [], obligation_ids: [], access_position: 0
+      },
+      {
+        candidate_id: "equality-witness", root_id: "rw-wit", source_version: "v1", content_digest: "dig-rw-wit",
+        intervals: [{ root_id: "rw-wit", source_version: "v1", content_digest: "dig-rw-wit", start_byte: 0, end_byte: expWitness.end_byte }],
+        unlocked_component_ids: [], obligation_ids: [], access_position: 1
+      },
+      {
+        candidate_id: "incumbent", root_id: "rw-inc", source_version: "v1", content_digest: "dig-rw-inc",
+        intervals: [{ root_id: "rw-inc", source_version: "v1", content_digest: "dig-rw-inc", start_byte: 0, end_byte: expInc.end_byte }],
+        unlocked_component_ids: [], obligation_ids: [], access_position: 2
+      }
+    ];
+    for (const objective of [{ kind: "exact_count" }, { kind: "at_least_k", threshold_k: 1 }, { kind: "latest" }] as const) {
+      const ctx = { contract: contractFor(objective), observations: [obsA.observation, obsB.observation, obsC], equality_edges: [eqWit] };
+      const sel = selectJointIntervalUnionPack({
+        candidates: cands, max_slots: 2, max_source_bytes: 200, task_context: ctx,
+        meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
+      });
+      expect([...sel.selected_candidate_ids].sort()).toEqual(["equality-witness", "pair"]);
+    }
+
+    // Probe 6: task_revision mismatch & merged [5,10)+[30,35) fragment coverage
+    const text = "01234itemF....................itemL";
+    const fullCat = catWith(makeExp("r-frag", text), ["itemF"]);
+    const obsF = admitObs(fullCat, "of", "itemF");
+    const frag1: SourceExposureDescriptor = {
+      workspace_id: "ws-frag", root_id: "r-frag", source_version: "v1", content_digest: "dig-frag",
+      start_byte: 5, end_byte: 10, text: "itemF"
+    };
+    const frag2: SourceExposureDescriptor = {
+      workspace_id: "ws-frag", root_id: "r-frag", source_version: "v1", content_digest: "dig-frag",
+      start_byte: 30, end_byte: 35, text: "itemL"
+    };
+    const redFrag = reduceTaskEvidence({ contract: contractFor({ kind: "exact_count" }), observations: [obsF], unread_span_count: 1 });
+    expect(() => planTaskObservations({
+      contract: { ...contractFor({ kind: "exact_count" }), task_revision: "rev-other" },
+      reduction: redFrag, observations: [obsF], exposures: [frag1, frag2]
+    })).toThrow();
+    const planFrag = planTaskObservations({
+      contract: contractFor({ kind: "exact_count" }),
+      reduction: redFrag,
+      observations: [obsF],
+      exposures: [frag1, frag2],
+      unread_spans: [
+        { workspace_id: "ws-frag", root_id: "r-frag", source_version: "v1", content_digest: "dig-frag", next_offset: 6 },
+        { workspace_id: "ws-frag", root_id: "r-frag", source_version: "v1", content_digest: "dig-frag", next_offset: 31 },
+        { workspace_id: "ws-frag", root_id: "r-frag", source_version: "v1", content_digest: "dig-frag", next_offset: 20 }
+      ]
+    });
+    const openOffsets = planFrag.gaps.flatMap((g) => (g.legal_action.kind === "open_at" ? [g.legal_action.byte_offset] : []));
+    expect(openOffsets).not.toContain(6);
+    expect(openOffsets).not.toContain(31);
+    expect(openOffsets).toContain(20);
+
+    // Probe 8: Number.MAX_VALUE float overflow guard
+    expect(() => createTaskObservationSession({
+      total_budget: Number.MAX_VALUE, spent_budget: Number.MAX_VALUE, finalization_reserve: Number.MAX_VALUE, max_steps: 2
+    })).toThrow();
+    const maxSess = createTaskObservationSession({ total_budget: Number.MAX_VALUE, max_steps: 3 });
+    const midSess = advanceTaskObservationSession(maxSess, { action_key: "a1", cost: Number.MAX_VALUE, outcome: "observed" });
+    expect(() => checkObservationReservation(midSess, Number.MAX_VALUE)).toThrow();
+    expect(() => advanceTaskObservationSession(midSess, { action_key: "a2", cost: Number.MAX_VALUE, outcome: "observed" })).toThrow();
   });
 });

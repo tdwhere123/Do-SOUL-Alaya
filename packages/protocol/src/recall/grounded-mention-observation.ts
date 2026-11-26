@@ -72,7 +72,8 @@ export type ObservationReadTarget = z.infer<typeof ObservationReadTargetSchema>;
 export type RoutableObservationReadTarget = Exclude<ObservationReadTarget, { readonly kind: "unaddressable_clue" }>;
 
 export const IssuedSpanEntrySchema = z.object({
-  span_id: BoundedIdSchema, root_id: BoundedIdSchema, source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
+  span_id: BoundedIdSchema, workspace_id: BoundedIdSchema.optional(),
+  root_id: BoundedIdSchema, source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
   rel_start: NonNegativeIntSchema, rel_end: NonNegativeIntSchema, abs_start: NonNegativeIntSchema, abs_end: NonNegativeIntSchema,
   kind: IssuedSpanKindSchema, text: NonEmptyStringSchema
 }).strict();
@@ -112,9 +113,19 @@ export const TaskTemporalRequirementSchema = z.discriminatedUnion("kind", [
 ]);
 export type TaskTemporalRequirement = z.infer<typeof TaskTemporalRequirementSchema>;
 
+export const ScopeInventoryPinSchema = z.object({
+  workspace_id: BoundedIdSchema,
+  root_id: BoundedIdSchema,
+  source_version: BoundedIdSchema,
+  content_digest: BoundedIdSchema,
+  byte_length: NonNegativeIntSchema
+}).strict();
+export type ScopeInventoryPin = z.infer<typeof ScopeInventoryPinSchema>;
+
 export const TaskDeclaredScopeSchema = z.object({
   domain_id: BoundedIdSchema,
-  scope_kind: z.enum(["open_corpus", "frozen_authorized_subset"])
+  scope_kind: z.enum(["open_corpus", "frozen_authorized_subset"]),
+  authorized_inventory_pins: z.array(ScopeInventoryPinSchema).max(1024).readonly().optional()
 }).strict();
 export type TaskDeclaredScope = z.infer<typeof TaskDeclaredScopeSchema>;
 
@@ -288,14 +299,7 @@ export const GroundedDifferenceEdgeSchema = z.object({
 }).strict();
 export type GroundedDifferenceEdge = z.infer<typeof GroundedDifferenceEdgeSchema>;
 
-export const ScopeInventoryPinSchema = z.object({
-  workspace_id: BoundedIdSchema,
-  root_id: BoundedIdSchema,
-  source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema,
-  byte_length: NonNegativeIntSchema
-}).strict();
-export type ScopeInventoryPin = z.infer<typeof ScopeInventoryPinSchema>;
+// ScopeInventoryPinSchema moved above TaskDeclaredScopeSchema.
 
 export const ScopeExtractionReceiptSchema = z.object({
   workspace_id: BoundedIdSchema,
@@ -387,6 +391,7 @@ export type EvidenceConflictRecord = Readonly<{
 }>;
 
 export type TaskEvidenceReduction = Readonly<{
+  task_revision: string;
   semantic_status: SemanticStatus;
   guard_evaluation_mode: GuardEvaluationMode;
   observed_count_bounds: ObservedCountBounds;
@@ -398,6 +403,7 @@ export type TaskEvidenceReduction = Readonly<{
 }>;
 
 export const PhysicalByteIntervalSchema = z.object({
+  workspace_id: BoundedIdSchema.optional(),
   root_id: BoundedIdSchema,
   source_version: BoundedIdSchema,
   content_digest: BoundedIdSchema,

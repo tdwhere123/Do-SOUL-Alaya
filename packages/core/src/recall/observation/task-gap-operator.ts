@@ -66,6 +66,9 @@ export function createTaskObservationSession(input: TaskObservationSessionInput)
   assertFiniteNonNegative(spent, "spent_budget");
   assertFiniteNonNegative(reserve, "finalization_reserve");
   assertFiniteNonNegative(minEnv, "min_envelope");
+  if (!Number.isFinite(spent + reserve) || !Number.isFinite(spent + minEnv)) {
+    throw new CoreError("VALIDATION", "session budget arithmetic overflow");
+  }
   if (!Number.isSafeInteger(input.max_steps) || input.max_steps < 0 || !Number.isSafeInteger(stepsTaken) || stepsTaken < 0) {
     throw new CoreError("VALIDATION", "max_steps and steps_taken must be non-negative safe integers");
   }
@@ -85,10 +88,14 @@ export function checkObservationReservation(session: TaskObservationSession, wor
   assertFiniteNonNegative(worstCaseActionCost, "worstCaseActionCost");
   if (session.cancelled) return { allowed: false, reason: "session_cancelled" };
   if (session.remaining_steps <= 0) return { allowed: false, reason: "horizon_steps_exhausted" };
-  if (session.spent_budget + worstCaseActionCost + session.finalization_reserve > session.total_budget) {
+  const reservedSpend = session.spent_budget + worstCaseActionCost + session.finalization_reserve;
+  if (!Number.isFinite(reservedSpend)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
+  if (reservedSpend > session.total_budget) {
     return { allowed: false, reason: "reservation_exceeds_total_budget" };
   }
-  const remainingAfter = session.total_budget - (session.spent_budget + worstCaseActionCost);
+  const nextSpentEstimate = session.spent_budget + worstCaseActionCost;
+  if (!Number.isFinite(nextSpentEstimate)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
+  const remainingAfter = session.total_budget - nextSpentEstimate;
   if (remainingAfter < session.min_envelope || session.remaining_budget < session.min_envelope) {
     return { allowed: false, reason: "below_min_envelope" };
   }
@@ -100,7 +107,9 @@ export function advanceTaskObservationSession(session: TaskObservationSession, s
   assertFiniteNonNegative(step.cost, "step.cost");
   if (step.receipt_id !== undefined && session.applied_receipt_ids.includes(step.receipt_id)) return session;
   const nextSpent = session.spent_budget + step.cost;
+  if (!Number.isFinite(nextSpent)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
   const nextSteps = session.steps_taken + 1;
+  if (!Number.isSafeInteger(nextSteps)) throw new CoreError("VALIDATION", "session step arithmetic overflow");
   const nextReceipts = step.receipt_id === undefined ? session.applied_receipt_ids : [...session.applied_receipt_ids, step.receipt_id].sort();
   let settled = session.settled_action_keys, failed = session.failed_action_keys;
   if (step.outcome === "observed") {
@@ -148,6 +157,9 @@ export function findUnopenedMatchingDirectoryClues(
 /** Single observation planner: preserves semantic_status verbatim and routes only to routable targets. */
 export function planTaskObservations(input: PlanTaskObservationsInput): TaskObservationPlan {
   const contract = TaskContractSchema.parse(input.contract);
+  if (input.reduction.task_revision !== contract.task_revision) {
+    throw new CoreError("VALIDATION", "reduction.task_revision does not match contract.task_revision");
+  }
   const actionCost = input.action_cost_estimate ?? 1;
   assertFiniteNonNegative(actionCost, "action_cost_estimate");
   const session = input.session ?? createTaskObservationSession({ total_budget: 1_000_000, max_steps: 64 });
@@ -233,15 +245,19 @@ function collectResidualObservationGaps(
 function collectUnreadSpanGaps(
   input: PlanTaskObservationsInput, contract: TaskContract, settledSet: ReadonlySet<string>, gapsByKey: Map<string, TaskObservationGap>
 ): void {
+  const exposuresByPin = groupExposuresByPin(input.exposures);
+  const mergedRangesByPin = buildMergedExposureRangesByPin(exposuresByPin);
   for (const unread of input.unread_spans ?? []) {
     if (unread.next_offset < 0) continue;
-    for (const exposure of input.exposures) {
-      if (exposure.root_id !== unread.root_id) continue;
-      if (unread.workspace_id !== undefined && exposure.workspace_id !== unread.workspace_id) continue;
-      if (unread.source_version !== undefined && exposure.source_version !== unread.source_version) continue;
-      if (unread.content_digest !== undefined && exposure.content_digest !== unread.content_digest) continue;
-      if (unread.next_offset >= exposure.start_byte && unread.next_offset < exposure.end_byte) continue;
-      const action = GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: unread.next_offset, target: buildPinnedTarget(exposure, unread) });
+    for (const [pinKey, exposures] of exposuresByPin) {
+      const rep = exposures[0]!;
+      if (rep.root_id !== unread.root_id) continue;
+      if (unread.workspace_id !== undefined && rep.workspace_id !== unread.workspace_id) continue;
+      if (unread.source_version !== undefined && rep.source_version !== unread.source_version) continue;
+      if (unread.content_digest !== undefined && rep.content_digest !== unread.content_digest) continue;
+      const merged = mergedRangesByPin.get(pinKey) ?? [];
+      if (merged.some((r) => unread.next_offset >= r.start_byte && unread.next_offset < r.end_byte)) continue;
+      const action = GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: unread.next_offset, target: buildPinnedTarget(rep, unread) });
       registerGap(contract.task_revision, [], ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"], "unread_span", action, settledSet, gapsByKey);
     }
   }
@@ -281,7 +297,8 @@ function selectRoutableAction(params: Readonly<{
     if (exposure === undefined) continue;
     const target = buildPinnedTarget(exposure, unread);
     const hasAdjacent = unread.has_prev_turn === true || unread.has_next_turn === true;
-    const hasOpenAt = unread.next_offset >= 0 && !obsPinExposures.some((e) => unread.next_offset >= e.start_byte && unread.next_offset < e.end_byte);
+    const mergedPinRanges = mergeExposureRanges(obsPinExposures);
+    const hasOpenAt = unread.next_offset >= 0 && !mergedPinRanges.some((e) => unread.next_offset >= e.start_byte && unread.next_offset < e.end_byte);
     const adj = hasAdjacent ? GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id: unread.root_id, adjacent_turns: 2, target }) : null;
     const open = hasOpenAt ? GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: unread.next_offset, target }) : null;
     if (distinction === "holder_attribution") {
@@ -350,6 +367,28 @@ function buildExposedSlotKeySet(exposures: readonly SourceExposureDescriptor[]):
     if (exp.delivery_slot !== undefined) set.add(canonicalJson([exp.workspace_id, exp.delivery_slot.delivery_id, exp.delivery_slot.label]));
   }
   return set;
+}
+
+function buildMergedExposureRangesByPin(
+  exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
+): Map<string, readonly Readonly<{ start_byte: number; end_byte: number }>[]> {
+  const out = new Map<string, readonly Readonly<{ start_byte: number; end_byte: number }>[]>();
+  for (const [key, list] of exposuresByPin) out.set(key, mergeExposureRanges(list));
+  return out;
+}
+
+function mergeExposureRanges(exposures: readonly SourceExposureDescriptor[]): readonly Readonly<{ start_byte: number; end_byte: number }>[] {
+  if (exposures.length === 0) return [];
+  const sorted = [...exposures].sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
+  const ranges: Array<{ start_byte: number; end_byte: number }> = [];
+  let curStart = sorted[0]!.start_byte, curEnd = sorted[0]!.end_byte;
+  for (let i = 1; i < sorted.length; i += 1) {
+    const next = sorted[i]!;
+    if (next.start_byte <= curEnd) curEnd = Math.max(curEnd, next.end_byte);
+    else { ranges.push({ start_byte: curStart, end_byte: curEnd }); curStart = next.start_byte; curEnd = next.end_byte; }
+  }
+  ranges.push({ start_byte: curStart, end_byte: curEnd });
+  return ranges;
 }
 
 function groupExposuresByPin(exposures: readonly SourceExposureDescriptor[]): Map<string, SourceExposureDescriptor[]> {

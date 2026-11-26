@@ -54,6 +54,7 @@ export function issueHostSpanCatalog(
     if (existing !== undefined && KIND_PRIORITY[existing.kind] <= KIND_PRIORITY[kind]) return;
     byRange.set(key, {
       span_id: "S0",
+      workspace_id: exposure.workspace_id,
       root_id: exposure.root_id,
       source_version: exposure.source_version,
       content_digest: exposure.content_digest,
@@ -108,7 +109,10 @@ export function verifyCatalogBoundToExposure(catalogInput: HostSpanCatalog): Hos
   for (const span of catalog.spans) {
     if (seenSpanIds.has(span.span_id)) throw new CoreError("VALIDATION", `duplicate catalog span_id ${span.span_id}`);
     seenSpanIds.add(span.span_id);
-    if (span.root_id !== exposure.root_id || span.source_version !== exposure.source_version || span.content_digest !== exposure.content_digest) {
+    if (
+      span.root_id !== exposure.root_id || span.source_version !== exposure.source_version || span.content_digest !== exposure.content_digest ||
+      (span.workspace_id !== undefined && span.workspace_id !== exposure.workspace_id)
+    ) {
       throw new CoreError("VALIDATION", `catalog span ${span.span_id} pin mismatch against exposure`);
     }
     if (

@@ -6,7 +6,7 @@ import {
   type SourceExposureDescriptor, type SourceSemanticResourceLedger,
   type TaskAnswerBounds, type TaskContract, type TaskEvidenceReduction
 } from "@do-soul/alaya-protocol";
-import { buildReducedAdjacency, computeChromaticLowerBound } from "./chromatic-bound.js";
+import { buildReducedAdjacency, computeChromaticLowerBound, computeConservativeGraphBounds } from "./chromatic-bound.js";
 import { validateScopeCertificate, type ScopeValidation } from "./dred-evidence-revision.js";
 import { evalGuard, evalGuard3, prepareGuardWorldModel, type GuardWorldModel } from "./guard-model.js";
 import {
@@ -74,6 +74,8 @@ export function reduceTaskEvidence(input: ReduceTaskEvidenceInput): TaskEvidence
     unreadSpanCount,
     unopenedClueCount,
     hasUncovered: visible.hasUncovered,
+    deliveredIntervals: input.delivered_intervals,
+    exposures: input.exposures,
     ...(maxQualTs === undefined ? {} : { maxQualifyingTimestamp: maxQualTs })
   });
 
@@ -99,7 +101,7 @@ function reduceExactGuardModel(
   unopenedClueCount: number,
   meter?: SourceSemanticResourceLedger
 ): TaskEvidenceReduction {
-  if (guardModel.worlds.length === 0) return incompatibleConstraintsReduction(guardModel.mode, scope.scope_status, assumptions);
+  if (guardModel.worlds.length === 0) return incompatibleConstraintsReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions);
   const allConflicts: EvidenceConflictRecord[] = [];
   const outcomes: WorldOutcome[] = [];
   for (const assignment of guardModel.worlds) {
@@ -111,8 +113,8 @@ function reduceExactGuardModel(
     allConflicts.push(...worldConflicts);
     if (outcome !== null) outcomes.push(outcome);
   }
-  if (outcomes.length === 0) return conflictReduction(guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(allConflicts));
-  return assembleFinalReduction(contract, outcomes, guardModel.mode, true, scope, assumptions, dedupeConflicts(allConflicts), unreadSpanCount, unopenedClueCount);
+  if (outcomes.length === 0) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(allConflicts));
+  return assembleFinalReduction(contract, outcomes, guardModel.mode, true, scope, assumptions, dedupeConflicts(allConflicts), unreadSpanCount, unopenedClueCount, true);
 }
 
 function reduceConservativeGuardModel(
@@ -126,27 +128,33 @@ function reduceConservativeGuardModel(
   meter?: SourceSemanticResourceLedger
 ): TaskEvidenceReduction {
   if (guardModel.constraintSatisfiability === "proven_unsatisfiable") {
-    return incompatibleConstraintsReduction(guardModel.mode, scope.scope_status, assumptions);
+    return incompatibleConstraintsReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions);
   }
   const conflicts: EvidenceConflictRecord[] = [];
-  const ctx: WorldEvalContext = { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
   const mustEq = visible.eqEdges.filter((e) => e.guard === undefined || evalGuard3(e.guard, guardModel.forcedLiterals) === "true");
   const mustDiff = visible.diffEdges.filter((d) => d.guard === undefined || evalGuard3(d.guard, guardModel.forcedLiterals) === "true");
+  if (guardModel.constraintSatisfiability === "proven_satisfiable" && guardModel.forcedLiterals.size === guardModel.variables.length) {
+    const exact = evaluateExactWorld(visible.observations, mustEq, mustDiff, contract, { kind: "exact", assignment: guardModel.forcedLiterals }, conflicts, meter);
+    if (exact === null) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
+    return assembleFinalReduction(contract, [exact], guardModel.mode, true, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, true);
+  }
+
+  const ctx: WorldEvalContext = { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
   if (hasStructuralSubgraphConflict(visible.observations, mustEq, mustDiff, contract, ctx, conflicts)) {
-    return conflictReduction(guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
+    return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
   }
 
   const mayEq = visible.eqEdges.filter((e) => e.guard === undefined || evalGuard3(e.guard, guardModel.forcedLiterals) !== "false");
   const mayDiff = visible.diffEdges.filter((d) => d.guard === undefined || evalGuard3(d.guard, guardModel.forcedLiterals) !== "false");
   const outcome = evaluateConservativeWorld(visible.observations, mustEq, mustDiff, mayEq, mayDiff, contract, ctx, conflicts, meter);
-  if (outcome === null) return conflictReduction(guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
+  if (outcome === null) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
 
   const zeroUnknownEdges = mayEq.length === mustEq.length && mayDiff.length === mustDiff.length;
   const zeroUnknownObs = !outcome.residual.unknown_subject_ids.length && !outcome.residual.unknown_category_ids.length &&
     !outcome.residual.ambiguous_or_undated_temporal_ids.length && !outcome.residual.unknown_realization_ids.length &&
     visible.observations.every((o) => evaluateSingleObservationQualification(o, contract, ctx) !== "unknown");
   const canCertifyMode = guardModel.constraintSatisfiability === "proven_satisfiable" && zeroUnknownEdges && zeroUnknownObs;
-  return assembleFinalReduction(contract, [outcome], guardModel.mode, canCertifyMode, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount);
+  return assembleFinalReduction(contract, [outcome], guardModel.mode, canCertifyMode, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, false);
 }
 
 function evaluateExactWorld(
@@ -207,30 +215,16 @@ function evaluateConservativeWorld(
   if (mustEval.some((c) => c.has_structural_conflict)) return null;
 
   const mayGroups = partitionObservationsByEquality(observations, mayEq);
-  const mayCompByObs = new Map<string, number>();
-  mayGroups.forEach((grp, idx) => grp.forEach((o) => mayCompByObs.set(o.observation_id, idx)));
-  const blockedMayComps = new Set<number>();
-  mayGroups.forEach((grp, idx) => {
-    const evalRes = evaluateComponentQualifications(grp, mayEq, mayDiff, contract, ctx, []);
-    if (evalRes.qualification !== "true" || evalRes.has_tentative_conflict || evalRes.has_structural_conflict) blockedMayComps.add(idx);
-  });
-  for (const diff of mayDiff) {
-    const l = mayCompByObs.get(diff.left_observation_id);
-    const r = mayCompByObs.get(diff.right_observation_id);
-    if (l !== undefined && l === r) blockedMayComps.add(l);
-  }
-
-  const guaranteedIndices = mustEval
-    .map((c, idx) => (c.qualification === "true" && !c.has_tentative_conflict && !c.observation_ids.some((id) => blockedMayComps.has(mayCompByObs.get(id)!)) ? idx : -1))
-    .filter((idx) => idx >= 0);
   const { compIdxByObs, deltaPairs } = buildComponentDeltaPairs(mustEval, mustDiff);
-  const { minDistinct, boundStatus } = computeChromaticLowerBound(buildReducedAdjacency(guaranteedIndices, deltaPairs), meter);
+  const { minDistinct, maxDistinct, boundStatus } = computeConservativeGraphBounds({
+    mayGroups, mustGroups, mustEval, mayDiff, deltaPairs, contract, ctx, meter
+  });
   const posIndices = mustEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
   const hasTentative = mustEval.some((c) => c.has_tentative_conflict);
   const latest = evaluateWorldLatest(observations, contract, ctx);
   return {
     min: minDistinct,
-    max: posIndices.length,
+    max: maxDistinct,
     bound_status: boundStatus,
     has_tentative_conflict: hasTentative,
     canonical_set: null,
@@ -250,13 +244,14 @@ function assembleFinalReduction(
   assumptions: readonly string[],
   conflicts: readonly EvidenceConflictRecord[],
   unreadSpanCount: number,
-  unopenedClueCount: number
+  unopenedClueCount: number,
+  exactFeasible: boolean
 ): TaskEvidenceReduction {
   const minCount = Math.min(...outcomes.map((o) => o.min));
   const maxCount = Math.max(...outcomes.map((o) => o.max));
   const allExactChromatic = outcomes.every((o) => o.bound_status === "exact_chromatic");
   const hasTentative = outcomes.some((o) => o.has_tentative_conflict);
-  const feasibleCounts = guardMode === "exact_under_guard_model" && allExactChromatic && !hasTentative ? computeFeasibleCountsUnion(outcomes) : undefined;
+  const feasibleCounts = exactFeasible && allExactChromatic && !hasTentative ? computeFeasibleCountsUnion(outcomes) : undefined;
   const hasPendingReads = unreadSpanCount > 0 || unopenedClueCount > 0;
   const hasDominantUnknownLatest = outcomes.some((o) => o.has_undated_or_dominant_unknown_latest);
   const residual = mergeResiduals(outcomes.map((o) => o.residual), !scope.overwrite_window_closed || hasPendingReads || hasDominantUnknownLatest);
@@ -264,6 +259,7 @@ function assembleFinalReduction(
     contract, outcomes, minCount, maxCount, feasibleCounts, hasTentative, hasPendingReads, canCertifyGuardMode, scope, residual
   });
   return {
+    task_revision: contract.task_revision,
     semantic_status: answer.certified ? "certified_complete" : "partial_with_bounds",
     guard_evaluation_mode: guardMode,
     observed_count_bounds: {
@@ -452,14 +448,15 @@ function dedupeConflicts(conflicts: readonly EvidenceConflictRecord[]): readonly
   return out;
 }
 
-function incompatibleConstraintsReduction(guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[]): TaskEvidenceReduction {
-  return conflictReduction(guardMode, scopeStatus, assumptions, [{
+function incompatibleConstraintsReduction(taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[]): TaskEvidenceReduction {
+  return conflictReduction(taskRevision, guardMode, scopeStatus, assumptions, [{
     kind: "incompatible_guard_constraints", observation_ids: [], edge_ids: [], detail: "No guard assignment satisfies guard_constraints"
   }]);
 }
 
-function conflictReduction(guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[], conflicts: readonly EvidenceConflictRecord[]): TaskEvidenceReduction {
+function conflictReduction(taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[], conflicts: readonly EvidenceConflictRecord[]): TaskEvidenceReduction {
   return {
+    task_revision: taskRevision,
     semantic_status: "model_conflict",
     guard_evaluation_mode: guardMode,
     observed_count_bounds: { min: 0, max: 0, bound_status: "exact_chromatic", feasible_counts: [] },
