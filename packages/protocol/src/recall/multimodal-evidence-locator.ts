@@ -140,6 +140,7 @@ export const ExplorationOutcomeStepSchema = z.object({
   terminal_payloads_preserved: z.boolean(),
   step_costs_non_increasing: z.boolean().optional(),
   terminal_costs_non_increasing: z.boolean().optional(),
+  post_spent_W: z.array(NonNegativeFiniteNumberSchema).min(1).readonly().optional(),
   node_checks: z.array(ExplorationBackupNodeCheckSchema).readonly().optional(),
   leaf_checks: z.array(ExplorationBackupLeafCheckSchema).readonly().optional()
 }).strict();
@@ -158,6 +159,7 @@ export const OutOfTreeExplorationSafetyInputSchema = z.object({
   if (v.backup_tree_supremum_H_t.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "backup_tree_supremum_H_t dimension must match budget_B", path: ["backup_tree_supremum_H_t"] });
   v.exploration_outcomes.forEach((o, i) => {
     if (o.step_cost_delta.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "step_cost_delta dimension must match budget_B", path: ["exploration_outcomes", i, "step_cost_delta"] });
+    if (o.post_spent_W !== undefined && o.post_spent_W.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "post_spent_W dimension must match budget_B", path: ["exploration_outcomes", i, "post_spent_W"] });
     o.node_checks?.forEach((nc, n) => {
       if (nc.prior_step_cost.length !== dim || nc.post_step_cost.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "node_check cost vectors must match budget_B", path: ["exploration_outcomes", i, "node_checks", n] });
     });
