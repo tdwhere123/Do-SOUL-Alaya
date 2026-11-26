@@ -25,8 +25,10 @@ export function normalizeObservationInstantToUtc(value: string): string | undefi
   const y = Number(ys), mo = Number(ms), d = Number(ds), hh = Number(hhs), mm = Number(mms), ss = Number(sss);
   const offH = Number(ohs), offM = Number(oms);
   if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59 || offH > 23 || offM > 59) return undefined;
-  const localMs = Date.UTC(y, mo - 1, d, hh, mm, ss);
-  const chk = new Date(localMs);
+  const chk = new Date(0);
+  chk.setUTCFullYear(y, mo - 1, d);
+  chk.setUTCHours(hh, mm, ss, 0);
+  const localMs = chk.getTime();
   if (chk.getUTCFullYear() !== y || chk.getUTCMonth() + 1 !== mo || chk.getUTCDate() !== d ||
     chk.getUTCHours() !== hh || chk.getUTCMinutes() !== mm || chk.getUTCSeconds() !== ss) return undefined;
   const utc = new Date(localMs - (sign === "+" ? 1 : -1) * (offH * 3_600_000 + offM * 60_000));

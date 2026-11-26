@@ -1,4 +1,6 @@
 import {
+  normalizeObservationInstantToUtc,
+  observationInstantOrderKey,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
   type GroundedObservation,
@@ -735,5 +737,7 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
 
     expect(() => mustAdmit(catP, "obad1", "cat UniqueA", { effective_at_iso: "2026-01-01T08:00:00+25:00" })).toThrow();
     expect(() => mustAdmit(catP, "obad2", "cat UniqueA", { effective_at_iso: "2026-02-30T08:00:00+02:00" })).toThrow();
+    expect(normalizeObservationInstantToUtc("0099-01-01T08:00:00+08:00")).toBe("0099-01-01T00:00:00Z");
+    expect(observationInstantOrderKey("0099-01-01T08:00:00+08:00")).toBe(observationInstantOrderKey("0099-01-01T00:00:00Z"));
   });
 });
