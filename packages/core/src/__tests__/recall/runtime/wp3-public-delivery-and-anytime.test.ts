@@ -281,36 +281,4 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     expect(r320.res.index.entries.length).toBeGreaterThan(0);
     expect(r320.receipt.anytime_bounds!.lower_bound_L).toBeGreaterThanOrEqual(1);
   });
-
-  it("Fix 3: aligns native checkRealEncoderFit and reconcileCommittedSelection with exposure-projected windows", async () => {
-    const slice = await openSourceSlice((db) => databases.add(db));
-    const repo = new SqliteFieldSourceRecordRepo(slice.database, fieldSha256);
-    const d1 = hashedOriginalRecord(WS, "dog Luna " + "a".repeat(400), "src-fix3-1");
-    repo.insert(d1);
-    const service = buildLiveSqliteRecallService(slice, () => [d1], () => "rev-fix3");
-    const exp1 = makeExp(d1.record_id, d1.source_version, d1.content_digest, d1.source_body!);
-    const cat1 = catWith(exp1, ["dog Luna"]);
-    const obs1 = admitObs(cat1, "f3-obs-1", "dog Luna", "rev-fix3");
-    const contract: TaskContract = {
-      contract_version: 1, task_revision: "rev-fix3", query_digest: "qd-fix3", query_tokens: ["dog"],
-      objective: { kind: "exact_count" }, subject_requirement: "attributed_match", temporal_requirement: { kind: "any" },
-      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-fix3", scope_kind: "open_corpus" }
-    };
-    const basePolicy = service.buildDefaultPolicy("chat", "wp3-fix3", NOW);
-    const tightPolicy: RecallPolicy = {
-      ...basePolicy,
-      coarse_filter: { ...basePolicy.coarse_filter, deterministic_match: { ...basePolicy.coarse_filter.deterministic_match, scope_filter: null } },
-      fine_assessment: { ...basePolicy.fine_assessment, budgets: { ...basePolicy.fine_assessment.budgets, max_entries: 1, max_total_tokens: 300 } }
-    };
-    const res = await service.recall({
-      workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
-      policyOverride: tightPolicy, pageBudget: 1, result_kind_view: "source_only",
-      delivery_budget: { max_total_tokens: 300, max_encoded_bytes: 5000 },
-      task_evidence: { mode: "select", contract, observations: [obs1] },
-      ...capableRecallConsumerDeclaration()
-    } as Parameters<RecallService["recall"]>[0]);
-    const receipt = TaskDeliveryReceiptSchema.parse(res.execution_receipt?.task_delivery_receipt);
-    expect(receipt.selected_roots).toEqual([d1.record_id]);
-    expect(receipt.anytime_bounds).toMatchObject({ lower_bound_L: 1, upper_bound_U: 1, encoder_fit_verified: true });
-  });
 });

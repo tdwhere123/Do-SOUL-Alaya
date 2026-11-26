@@ -360,6 +360,10 @@ function extractPassageWire(
 
 type PassagePin = Readonly<{ workspace_id: string; root_id: string; source_version: string; content_digest: string }>;
 
+const readTargetMatchesObsPin = (rt: GroundedObservation["read_target"], obs: GroundedObservation): boolean =>
+  rt?.kind !== "pinned_source" || (rt.workspace_id === obs.workspace_id && rt.root_id === obs.root_id &&
+    rt.source_version === obs.source_version && rt.content_digest === obs.content_digest);
+
 function resolvePassageItemPin(
   item: Extract<SoulRecallPassageResponse["items"][number], { kind: "source_passage" }>,
   passage: SoulRecallPassageResponse,
@@ -381,10 +385,7 @@ function resolvePassageItemPin(
   for (const obs of taskObservations) {
     const rt = obs.read_target;
     if (rt?.kind !== "pinned_source" || rt.delivery_id !== passage.delivery_id || rt.label !== item.label) continue;
-    if (rt.workspace_id !== obs.workspace_id || rt.root_id !== obs.root_id ||
-      rt.source_version !== obs.source_version || rt.content_digest !== obs.content_digest) {
-      return { error: "contradictory_observation_slot_pin" };
-    }
+    if (!readTargetMatchesObsPin(rt, obs)) return { error: "contradictory_observation_slot_pin" };
     pins.set(canonicalJson([obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest]),
       { workspace_id: obs.workspace_id, root_id: obs.root_id, source_version: obs.source_version, content_digest: obs.content_digest });
   }
@@ -448,7 +449,8 @@ function partitionObservations(
       s.root_id === obs.root_id && s.source_version === obs.source_version && s.content_digest === obs.content_digest &&
       (s.workspace_id === undefined || s.workspace_id === obs.workspace_id) &&
       spanMatchesDeliveredBytes(s, byPin, obs.workspace_id ?? defaultWorkspaceId);
-    const ok = checkSpan(obs.mention_span) && obs.supporting_spans.every(checkSpan) &&
+    const ok = readTargetMatchesObsPin(obs.read_target, obs) && checkSpan(obs.mention_span) &&
+      obs.supporting_spans.every(checkSpan) &&
       (obs.temporal_reading.kind !== "interval" || checkSpan(obs.temporal_reading.time_span));
     if (ok) recoverableObs.push(obs);
     else droppedObsIds.push(obs.observation_id);

@@ -518,15 +518,24 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(dropped.dropped_or_stale_observation_ids).toContain("pub-obs");
     expect(dropped.scope_status).toBe("open");
 
-    // Fix 10: contradictory observation read_target pin on public passage slot fails closed
+    // Fix 10: contradictory observation read_target pin fails closed on both public slot and pinned source_target wire
     const badObs = { ...obs, read_target: { kind: "pinned_source" as const, workspace_id: "ws-other", root_id: "r-other", source_version: "v1", content_digest: "dig-other", delivery_id: "del-public", label: "R01" } };
     const badPin = verifyDecodedDeliveryEvidence({ ...base, task_evidence: { ...evidence, observations: [badObs] }, wire: passage });
     expect(badPin.scope_status).toBe("open");
     expect(badPin.dropped_or_stale_observation_ids).toContain("pub-obs");
+    const pinnedPassage = {
+      ...passage,
+      items: [{ kind: "source_passage" as const, source_target: { root_kind: "source_record" as const, root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest }, payload_available: true, fragments: [{ start_byte: 0, end_byte: n, text }], coverage }]
+    };
+    const badPinnedObs = { ...obs, read_target: { kind: "pinned_source" as const, workspace_id: "ws-plan", root_id: "r-wrong", source_version: "v1", content_digest: "dig-wrong" } };
+    const badPinnedRes = verifyDecodedDeliveryEvidence({ ...base, task_evidence: { ...evidence, observations: [badPinnedObs] }, wire: pinnedPassage });
+    expect(badPinnedRes.recoverable_observation_ids).toEqual([]);
+    expect(badPinnedRes.dropped_or_stale_observation_ids).toContain("pub-obs");
+    expect(badPinnedRes.scope_status).toBe("open");
   });
 
-  it("Sol High fixes 1, 2, 4-8: window witness spans, strict pin match, meter/cancel, temporal locality, ubiquitous clues, and >64 tokens", () => {
-    // Fix 1: intra-exposure edge & guard witness spans are preserved in window projection
+  it("Sol High fixes 1, 2, 4-8: window witness variants, strict interval pin match, DP pre-charge & interrupted U, UTF-8 surrogate rejection, ubiquitous clues, and >64 tokens", () => {
+    // Fix 1: intra-exposure witness preservation + distant witness obs-only fallback variant
     const pad = ".".repeat(220);
     const wText = `dog alpha${pad}witness dog!=cat`;
     const wExp = makeExp("r-win-edge", wText, "del-we", "R01");
@@ -557,7 +566,33 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(winRes.projected_windows?.R01?.text).toContain("witness dog!=cat");
     expect(winRes.certified_min_distinct).toBe(2);
 
-    // Fix 2: never cross-substitute exposure pin by label
+    // Distant (B,C) witness blows max_source_bytes=18; obs-only variant ("dog alpha", 9B) still fits alongside R02 (8B)
+    const distExp = makeExp("r-dist", `dog alpha${pad}witness B!=C`, "del-dist", "R01");
+    const distCat = catWith(distExp, ["dog alpha", "witness B!=C"]);
+    const dObs1 = admitObs(distCat, "do1", "dog alpha");
+    const dExpB = makeExp("r-b-dist", "dog b", "del-db", "RB");
+    const dExpC = makeExp("r-c-dist", "cat c", "del-dc", "RC");
+    const dObsB = admitObs(catWith(dExpB, ["dog b"]), "doB", "dog b");
+    const dObsC = admitObs(catWith(dExpC, ["cat c"]), "doC", "cat c");
+    const dDiffBC = admitGroundedDifferenceEdge({
+      edge_id: "dd-bc", left_observation_id: "doB", right_observation_id: "doC",
+      supporting_spans: [requireHostSpan(distCat, "witness B!=C")], epistemic_status: "structural_exact"
+    }, [dObsB, dObsC], [distCat]);
+    const distCand: PackCandidatePassage = {
+      candidate_id: "R01", root_id: distExp.root_id, source_version: distExp.source_version, content_digest: distExp.content_digest,
+      label: "R01", intervals: [{ workspace_id: distExp.workspace_id, root_id: distExp.root_id, source_version: distExp.source_version, content_digest: distExp.content_digest, start_byte: 0, end_byte: distExp.end_byte }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: 0
+    };
+    const distFallback = selectJointIntervalUnionPack({
+      candidates: [distCand, cand2], max_slots: 2, max_source_bytes: 18,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [dObs1, wObs2, dObsB, dObsC], difference_edges: [dDiffBC], exposures: [distExp, wExp2], max_window_bytes: 20, max_windows_per_exposure: 2 },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
+    });
+    expect(distFallback.selected_candidate_ids).toEqual(["R01", "R02"]);
+    expect(distFallback.projected_windows?.R01?.text).toBe("dog alpha");
+    expect(distFallback.certified_min_distinct).toBeGreaterThanOrEqual(1);
+
+    // Fix 2: never cross-substitute exposure pin by label, and reject mixed interval pin A/v1 inside A/v2 exposure
     const crossExp = makeExp("r-foreign", "unrelated foreign text", "del-x", "R01");
     const crossRes = selectJointIntervalUnionPack({
       candidates: [cand2], max_slots: 1, max_source_bytes: 500,
@@ -566,8 +601,23 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     });
     expect(crossRes.selected_candidate_ids).toEqual(["R02"]);
     expect(crossRes.projected_windows).toEqual({});
+    const mixedPinCand: PackCandidatePassage = {
+      candidate_id: "M01", root_id: wExp2.root_id, source_version: "v2", content_digest: "dig-v2",
+      intervals: [
+        { workspace_id: wExp2.workspace_id, root_id: wExp2.root_id, source_version: "v2", content_digest: "dig-v2", start_byte: 0, end_byte: 4 },
+        { workspace_id: wExp2.workspace_id, root_id: wExp2.root_id, source_version: "v1", content_digest: "dig-v1", start_byte: 4, end_byte: 8 }
+      ],
+      unlocked_component_ids: [], obligation_ids: [], access_position: 0
+    };
+    const mixedExp = { ...wExp2, source_version: "v2", content_digest: "dig-v2", delivery_slot: { delivery_id: "del-m", label: "M01" } };
+    const mixedRes = selectJointIntervalUnionPack({
+      candidates: [mixedPinCand], max_slots: 1, max_source_bytes: 500,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [wObs2], exposures: [mixedExp], max_window_bytes: 4 },
+      meter: new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 })
+    });
+    expect(mixedRes.projected_windows).toEqual({});
 
-    // Fix 4: cancel before DP & meter exhaustion inside window projection
+    // Fix 4: cancel before DP (U >= 1) & 512-target O(kCap * m^2) pre-charge exhaustion before DP allocation
     const cancelMeter = new SourceSemanticResourceLedger({ work_units: 10, memory_bytes: 5_000 });
     const preCancel = selectJointIntervalUnionPack({
       candidates: [cand1], max_slots: 1, max_source_bytes: 500,
@@ -575,16 +625,26 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       meter: cancelMeter, cancelled: () => true
     });
     expect(preCancel.anytime_bounds?.stop_reason).toBe("cancelled");
+    expect(preCancel.anytime_bounds?.upper_bound_U).toBeGreaterThanOrEqual(1);
     expect(cancelMeter.spentWork).toBe(0);
-    const tinyMeter = new SourceSemanticResourceLedger({ work_units: 1, memory_bytes: 5_000 });
+    const bigSubs = Array.from({ length: 512 }, (_, i) => `k${String(i).padStart(3, "0")}`);
+    const bigExp = makeExp("r-512", bigSubs.join(" "), "del-512", "B01");
+    const bigCat = catWith(bigExp, bigSubs);
+    const bigObs = bigSubs.map((s, i) => admitObs(bigCat, `bo-${i}`, s));
+    const bigCand: PackCandidatePassage = {
+      candidate_id: "B01", root_id: bigExp.root_id, source_version: bigExp.source_version, content_digest: bigExp.content_digest,
+      intervals: [{ workspace_id: bigExp.workspace_id, root_id: bigExp.root_id, source_version: bigExp.source_version, content_digest: bigExp.content_digest, start_byte: 0, end_byte: bigExp.end_byte }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: 0
+    };
     const exh = selectJointIntervalUnionPack({
-      candidates: [cand1], max_slots: 1, max_source_bytes: 500,
-      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [wObs1], exposures: [wExp], max_window_bytes: 40 },
-      meter: tinyMeter
+      candidates: [bigCand], max_slots: 1, max_source_bytes: 1000,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: bigObs, exposures: [bigExp], max_window_bytes: 20, max_windows_per_exposure: 512 },
+      meter: new SourceSemanticResourceLedger({ work_units: 100, memory_bytes: 5_000 })
     });
     expect(exh.anytime_bounds?.stop_reason).toBe("budget_interrupted");
+    expect(exh.anytime_bounds?.upper_bound_U).toBeGreaterThanOrEqual(1);
 
-    // Fix 5: unquoted shared header span preserved & emoji not masked into ASCII spaces
+    // Fix 5: unquoted shared header span preserved, non-ASCII masked sibling not manufactured, lone UTF-16 surrogate rejected
     const hdrExp = makeExp("r-hdr", "On 2026-11-10 we served soup and salad", "del-h", "R01");
     const hdrCat = catWith(hdrExp, ["On 2026-11-10", "On 2026-11-10 we served soup", "salad"]);
     const hdrBatch = admitGroundedObservations(hdrCat, [
@@ -600,6 +660,14 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       { task_revision: "rev-plan", root_id: emojiExp.root_id, source_version: emojiExp.source_version, content_digest: emojiExp.content_digest, observation_id: "emo-ev", mention_span_id: requireHostSpan(emojiCat, "event").span_id, canonical_key: "ev", subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "interval", start_iso: "2026-05-10T00:00:00Z", end_iso: "2026-05-10T23:59:59Z", time_span_id: emojiCat.spans[0]!.span_id, caller_time_quote: "May  10" } }
     ]);
     expect(emojiBatch.admitted.find((o) => o.observation_id === "emo-ev")?.temporal_reading.kind).toBe("undated");
+    const surExp = makeExp("r-sur", "May 🐈 event", "del-sur", "R01");
+    const surCat = catWith(surExp, ["event"]);
+    const surRes = admitGroundedObservation(surCat, {
+      task_revision: "rev-plan", root_id: surExp.root_id, source_version: surExp.source_version, content_digest: surExp.content_digest,
+      observation_id: "sur-ev", mention_span_id: requireHostSpan(surCat, "event").span_id, canonical_key: "sur", subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "interval", start_iso: "2026-05-10T00:00:00Z", end_iso: "2026-05-10T23:59:59Z", time_span_id: surCat.spans[0]!.span_id, caller_time_quote: "\uDC08" }
+    });
+    expect(surRes.status === "admitted" ? surRes.observation.temporal_reading.kind : undefined).toBe("undated");
 
     // Fix 6 & 8: ubiquitous token clue still blocks false certified_complete, and >64 matched tokens do not throw
     const manyExps = [0, 1, 2, 3].map((i) => makeExp(`r-cat-${i}`, `cats note ${i}`, `del-c${i}`, `C${i}`));

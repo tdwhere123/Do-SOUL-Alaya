@@ -339,6 +339,27 @@ function resolveSupportingSpans(
   return { spans };
 }
 
+function findUtf8QuoteByteOccurrences(
+  timeSpan: IssuedSpanEntry,
+  quote: string
+): readonly Readonly<{ relStart: number; relEnd: number }>[] {
+  const quoteBytes = Buffer.from(quote, "utf8");
+  if (quoteBytes.length === 0 || quoteBytes.toString("utf8") !== quote || quote.trim().length === 0) return [];
+  const timeBytes = Buffer.from(timeSpan.text, "utf8");
+  const out: Array<{ relStart: number; relEnd: number }> = [];
+  let bytePos = 0;
+  while (bytePos <= timeBytes.length - quoteBytes.length) {
+    const hit = timeBytes.indexOf(quoteBytes, bytePos);
+    if (hit === -1) break;
+    const end = hit + quoteBytes.length;
+    if (isUtf8Boundary(timeBytes, hit) && isUtf8Boundary(timeBytes, end)) {
+      out.push({ relStart: timeSpan.rel_start + hit, relEnd: timeSpan.rel_start + end });
+    }
+    bytePos = hit + 1;
+  }
+  return out;
+}
+
 function resolveTemporalReading(
   candidate: GroundedObservationInput,
   spanMap: ReadonlyMap<string, IssuedSpanEntry>,
@@ -351,9 +372,8 @@ function resolveTemporalReading(
   if (options?.allow_ungrounded_temporal_span !== true) {
     const quote = candidate.temporal_reading.caller_time_quote;
     if (quote !== undefined) {
-      const trimmed = quote.trim();
-      if (trimmed.length === 0 || !timeSpan.text.includes(quote) ||
-        (timeSpan.span_id === mentionSpan.span_id && trimmed === mentionSpan.text.trim())) {
+      const occs = findUtf8QuoteByteOccurrences(timeSpan, quote);
+      if (occs.length === 0 || (timeSpan.span_id === mentionSpan.span_id && quote.trim() === mentionSpan.text.trim())) {
         return { reading: { kind: "undated" } };
       }
     }
@@ -395,28 +415,14 @@ function applyDisjointSiblingTemporalLocality(
     const overlappingSiblings = siblings.filter((s) => overlaps(timeSpan, s.mention_span));
     if (overlappingSiblings.length === 0) continue;
     const quote = quoteOf(obs.observation_id);
-    let downgrade = false;
-    if (quote === undefined) {
-      downgrade = overlappingSiblings.some(
-        (sib) => timeSpan.span_id === sib.mention_span.span_id ||
-          (timeSpan.rel_start === sib.mention_span.rel_start && timeSpan.rel_end === sib.mention_span.rel_end)
-      );
-    } else {
-      const quoteBytes = Buffer.byteLength(quote, "utf8");
-      let hasDisjointOccurrence = false;
-      let pos = 0;
-      let matchIdx = -1;
-      while ((matchIdx = timeSpan.text.indexOf(quote, pos)) !== -1) {
-        const occRelStart = timeSpan.rel_start + Buffer.byteLength(timeSpan.text.slice(0, matchIdx), "utf8");
-        const occRelEnd = occRelStart + quoteBytes;
-        if (overlappingSiblings.every((sib) => Math.max(occRelStart, sib.mention_span.rel_start) >= Math.min(occRelEnd, sib.mention_span.rel_end))) {
-          hasDisjointOccurrence = true;
-          break;
-        }
-        pos = matchIdx + 1;
-      }
-      downgrade = !hasDisjointOccurrence;
-    }
+    const downgrade = quote === undefined
+      ? overlappingSiblings.some(
+          (sib) => timeSpan.span_id === sib.mention_span.span_id ||
+            (timeSpan.rel_start === sib.mention_span.rel_start && timeSpan.rel_end === sib.mention_span.rel_end)
+        )
+      : !findUtf8QuoteByteOccurrences(timeSpan, quote).some((occ) =>
+          overlappingSiblings.every((sib) => Math.max(occ.relStart, sib.mention_span.rel_start) >= Math.min(occ.relEnd, sib.mention_span.rel_end))
+        );
     if (!downgrade) continue;
     const undated = GroundedObservationSchema.parse({ ...obs, temporal_reading: { kind: "undated" } });
     results[idx] = { status: "admitted", observation: undated };

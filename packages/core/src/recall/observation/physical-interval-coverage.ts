@@ -10,10 +10,16 @@ import {
   type PackSelectionResult,
   type PhysicalByteInterval,
   type SourceExposureDescriptor,
-  type SourceSemanticResourceLedger
+  type SourceSemanticResourceLedger,
+  type TaskContract
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
-import { solveProperIntervalWindowCover, type Interval1D } from "./multimodal-window-cover.js";
+import {
+  solveProperIntervalWindowCover,
+  type Interval1D,
+  type ProperIntervalCoverInput,
+  type ProperIntervalCoverResult
+} from "./multimodal-window-cover.js";
 
 type MergedByteRange = Readonly<{ start_byte: number; end_byte: number }>;
 export type MergedVersionedIntervalMap = ReadonlyMap<string, readonly MergedByteRange[]>;
@@ -140,21 +146,15 @@ type ExposureWindowProjectionOptions = Readonly<{
   catalog?: HostSpanCatalog;
   framing_bytes?: number;
   meter?: SourceSemanticResourceLedger;
+  cancelled?: () => boolean;
 }>;
-
-type ProjectedExposureWindowFragment = Readonly<{
-  start_byte: number;
-  end_byte: number;
-  text: string;
-}>;
-
+type ProjectedExposureWindowFragment = Readonly<{ start_byte: number; end_byte: number; text: string }>;
 type ProjectedExposureWindowCandidate = Readonly<{
   candidate: PackCandidatePassage;
   projected_fragments: readonly ProjectedExposureWindowFragment[];
   projected_text: string;
   windowed: boolean;
 }>;
-
 type PackExposureWindowContext = Readonly<{
   observations: readonly GroundedObservation[];
   equality_edges?: readonly GroundedEqualityEdge[];
@@ -166,23 +166,15 @@ type PackExposureWindowContext = Readonly<{
   max_windows_per_exposure?: number;
   window_header_cost?: number;
 }>;
-
-type ProjectedPackWindow = Readonly<{
-  text: string;
-  fragments: readonly ProjectedExposureWindowFragment[];
-}>;
+type ProjectedPackWindow = Readonly<{ text: string; fragments: readonly ProjectedExposureWindowFragment[] }>;
 
 /** Computes exact union byte size over version-consistent physical intervals plus candidate framing bytes. */
 export function computeVersionedIntervalUnionBytes(selected: readonly PackCandidatePassage[], defaultWorkspaceId = ""): number {
   let framing = 0;
-  const intervals = [];
-  for (const candidate of selected) {
-    framing += candidate.framing_bytes ?? 0;
-    intervals.push(...candidate.intervals);
-  }
-  const merged = mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId);
+  const intervals: PhysicalByteInterval[] = [];
+  for (const candidate of selected) { framing += candidate.framing_bytes ?? 0; intervals.push(...candidate.intervals); }
   let intervalBytes = 0;
-  for (const ranges of merged.values()) {
+  for (const ranges of mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId).values()) {
     for (const range of ranges) intervalBytes += range.end_byte - range.start_byte;
   }
   return intervalBytes + framing;
@@ -200,10 +192,7 @@ export function indexPackCandidates(candidates: readonly PackCandidatePassage[])
 
 /** Validates and resolves incumbent candidate IDs against slot, root, and byte budgets. */
 export function resolvePackIncumbent(
-  incumbentIds: readonly string[] | undefined,
-  byId: ReadonlyMap<string, PackCandidatePassage>,
-  maxSlots: number,
-  maxSourceBytes: number
+  incumbentIds: readonly string[] | undefined, byId: ReadonlyMap<string, PackCandidatePassage>, maxSlots: number, maxSourceBytes: number
 ): PackCandidatePassage[] {
   if (incumbentIds === undefined || incumbentIds.length === 0) return [];
   const resolved = incumbentIds.map((id) => {
@@ -220,19 +209,40 @@ export function resolvePackIncumbent(
   return resolved;
 }
 
+/** Computes a cheap conservative upper bound used when selection is interrupted before search frontier initialization. */
+export function computeFallbackInterruptedUb(
+  candidates: readonly PackCandidatePassage[], maxSlots: number, taskContext: (PackExposureWindowContext & { contract: TaskContract }) | undefined
+): number {
+  if (taskContext === undefined) {
+    return candidates.map((c) => c.unlocked_component_ids.length).sort((a, b) => b - a).slice(0, Math.max(0, maxSlots)).reduce((s, v) => s + v, 0);
+  }
+  const mentionCount = taskContext.observations.filter((o) => o.observation_kind === "instance_mention").length;
+  const rawUb = Math.min(mentionCount, (taskContext.difference_edges?.length ?? 0) + 1);
+  return taskContext.contract.objective.kind === "at_least_k" ? Math.min(rawUb, taskContext.contract.objective.threshold_k) : rawUb;
+}
+
 /** Returns an empty cancelled PackSelectionResult before any projection or search work. */
-export function cancelledPackSelectionResult(encoderFitVerified: boolean): PackSelectionResult {
+export function cancelledPackSelectionResult(encoderFitVerified: boolean, upperBoundU = 0): PackSelectionResult {
   return {
     status: "incumbent_retained_on_exhaustion",
     selected_candidate_ids: [], selected_roots: [], total_slots: 0, total_interval_union_bytes: 0,
     covered_obligations: [], unlocked_component_count: 0, certified_min_distinct: 0, certified_max_distinct: 0,
     search_nodes_visited: 0, used_incumbent_fallback: true,
     anytime_bounds: {
-      lower_bound_L: 0, upper_bound_U: 0, stop_reason: "cancelled",
-      frontier_summary: { unsplit_nodes: 0, pruned_by_upper_bound: 0, pruned_by_shared_dominance: 0, max_frontier_ub: 0 },
+      lower_bound_L: 0, upper_bound_U: upperBoundU, stop_reason: "cancelled",
+      frontier_summary: { unsplit_nodes: 0, pruned_by_upper_bound: 0, pruned_by_shared_dominance: 0, max_frontier_ub: upperBoundU },
       encoder_fit_verified: encoderFitVerified
     }
   };
+}
+
+function chargedWindowCover(
+  coverArgs: ProperIntervalCoverInput, meter?: SourceSemanticResourceLedger, cancelled?: () => boolean
+): ProperIntervalCoverResult | null {
+  if (cancelled?.() === true) return null;
+  const m = coverArgs.targets.length, kCap = Math.min(coverArgs.max_windows, m);
+  meter?.charge(Math.max(1, kCap * m * m), (kCap + 1) * (m + 1) * 16 + 64, "window cover dp");
+  return solveProperIntervalWindowCover(coverArgs);
 }
 
 /** Theorem 6(1): maps pack candidates through exposure-window projection when task_context carries exposures. */
@@ -242,114 +252,113 @@ export function projectPackCandidatesWithExposures(
   maxSourceBytes: number,
   meter?: SourceSemanticResourceLedger,
   cancelled?: () => boolean
-): Readonly<{ candidates: readonly PackCandidatePassage[]; windows: Readonly<Record<string, ProjectedPackWindow>>; cancelled?: boolean }> {
+): Readonly<{ candidates: readonly PackCandidatePassage[]; windows: Readonly<Record<string, ProjectedPackWindow>>; aliasMap: ReadonlyMap<string, string>; cancelled?: boolean }> {
   const exposures = taskContext.exposures;
-  if (exposures === undefined || exposures.length === 0) return { candidates, windows: {} };
+  const aliasMap = new Map<string, string>();
+  if (exposures === undefined || exposures.length === 0) return { candidates, windows: {}, aliasMap };
+  const usedIds = new Set(candidates.map((c) => c.candidate_id));
   const windows: Record<string, ProjectedPackWindow> = {};
   const mapped: PackCandidatePassage[] = [];
   for (const c of candidates) {
-    if (cancelled?.() === true) return { candidates, windows: {}, cancelled: true };
+    if (cancelled?.() === true) return { candidates, windows: {}, aliasMap: new Map(), cancelled: true };
     const exp = matchPackExposure(c, exposures);
     if (exp === undefined) { mapped.push(c); continue; }
-    const projected = projectExposureWindowCandidate(exp, taskContext, {
-      candidate_id: c.candidate_id,
-      access_position: c.access_position,
+    const variants = projectExposureVariants(exp, taskContext, {
+      candidate_id: c.candidate_id, access_position: c.access_position,
       max_windows: taskContext.max_windows_per_exposure ?? 2,
       max_window_bytes: taskContext.max_window_bytes ?? maxSourceBytes,
       window_header_cost: taskContext.window_header_cost ?? 8,
-      catalog: matchPackCatalog(taskContext.catalogs, exp),
-      framing_bytes: c.framing_bytes,
-      ...(meter === undefined ? {} : { meter })
+      catalog: matchPackCatalog(taskContext.catalogs, exp), framing_bytes: c.framing_bytes,
+      ...(meter === undefined ? {} : { meter }), ...(cancelled === undefined ? {} : { cancelled })
     });
-    windows[c.candidate_id] = { text: projected.projected_text, fragments: projected.projected_fragments };
-    mapped.push({
-      ...projected.candidate,
-      unlocked_component_ids: c.unlocked_component_ids,
-      obligation_ids: c.obligation_ids
-    });
+    if (variants === null) return { candidates, windows: {}, aliasMap: new Map(), cancelled: true };
+    const [primary, secondary] = variants;
+    windows[c.candidate_id] = { text: primary.projected_text, fragments: primary.projected_fragments };
+    mapped.push({ ...primary.candidate, unlocked_component_ids: c.unlocked_component_ids, obligation_ids: c.obligation_ids });
+    if (secondary !== undefined) {
+      let altId = `${c.candidate_id}__obs`;
+      while (usedIds.has(altId)) altId = `${altId}_`;
+      usedIds.add(altId);
+      aliasMap.set(altId, c.candidate_id);
+      windows[altId] = { text: secondary.projected_text, fragments: secondary.projected_fragments };
+      mapped.push({ ...secondary.candidate, candidate_id: altId, unlocked_component_ids: c.unlocked_component_ids, obligation_ids: c.obligation_ids });
+    }
   }
-  return { candidates: mapped, windows };
+  return { candidates: mapped, windows, aliasMap };
 }
 
 function matchPackExposure(
   candidate: PackCandidatePassage, exposures: readonly SourceExposureDescriptor[]
 ): SourceExposureDescriptor | undefined {
   const pinned = exposures.filter((exp) =>
-    exp.root_id === candidate.root_id &&
-    exp.source_version === candidate.source_version &&
-    exp.content_digest === candidate.content_digest &&
+    exp.root_id === candidate.root_id && exp.source_version === candidate.source_version && exp.content_digest === candidate.content_digest &&
     candidate.intervals.every((iv) =>
       (iv.workspace_id === undefined || iv.workspace_id === exp.workspace_id) &&
+      iv.root_id === exp.root_id && iv.source_version === exp.source_version && iv.content_digest === exp.content_digest &&
       exp.start_byte <= iv.start_byte && iv.end_byte <= exp.end_byte
     )
   );
   if (pinned.length === 0) return undefined;
   if (pinned.length === 1) return pinned[0];
   const labeled = pinned.filter((exp) =>
-    exp.delivery_slot?.label !== undefined &&
-    (candidate.label === exp.delivery_slot.label || candidate.candidate_id === exp.delivery_slot.label)
+    exp.delivery_slot?.label !== undefined && (candidate.label === exp.delivery_slot.label || candidate.candidate_id === exp.delivery_slot.label)
   );
   return labeled.length === 1 ? labeled[0] : undefined;
 }
 
-function matchPackCatalog(
-  catalogs: readonly HostSpanCatalog[] | undefined, exp: SourceExposureDescriptor
-): HostSpanCatalog | undefined {
+function matchPackCatalog(catalogs: readonly HostSpanCatalog[] | undefined, exp: SourceExposureDescriptor): HostSpanCatalog | undefined {
   if (catalogs === undefined) return undefined;
   for (const catalog of catalogs) {
     const e = catalog.exposure;
-    if (
-      e.workspace_id === exp.workspace_id && e.root_id === exp.root_id &&
-      e.source_version === exp.source_version && e.content_digest === exp.content_digest
-    ) return catalog;
+    if (e.workspace_id === exp.workspace_id && e.root_id === exp.root_id && e.source_version === exp.source_version && e.content_digest === exp.content_digest) return catalog;
   }
   return undefined;
 }
 
-/** Theorem 6(1): projects a multi-kilobyte exposure onto a proper-interval cover of admitted observation and witness spans. */
-function projectExposureWindowCandidate(
-  exposure: SourceExposureDescriptor,
-  taskContext: PackExposureWindowContext,
-  options: ExposureWindowProjectionOptions
-): ProjectedExposureWindowCandidate {
-  const bytes = Buffer.from(exposure.text, "utf8");
-  const totalBytes = bytes.length;
-  const cap = options.max_window_bytes;
-  const matchingObs = taskContext.observations.filter((obs) => observationRequiredSpansFitExposure(obs, exposure));
-  const supportSpans = collectInExposureSupportSpans(taskContext, exposure);
-  if ((matchingObs.length === 0 && supportSpans.length === 0) || cap === undefined || cap <= 0 || totalBytes <= cap) {
-    return unwindowedExposureCandidate(exposure, options, bytes);
-  }
-  const rawTargets = collectRelativeRequiredTargets(matchingObs, supportSpans, exposure, totalBytes);
-  if (rawTargets.length === 0) return unwindowedExposureCandidate(exposure, options, bytes);
-  const maxWindows = options.max_windows ?? 2;
-  options.meter?.charge(rawTargets.length * maxWindows + 1, rawTargets.length * 32 + 64, "exposure window cover");
+function solveWindowVariant(
+  exposure: SourceExposureDescriptor, bytes: Buffer, matchingObs: readonly GroundedObservation[],
+  supportSpans: readonly IssuedSpanEntry[], rawTargets: readonly Interval1D[], options: ExposureWindowProjectionOptions
+): ProjectedExposureWindowCandidate | null {
+  const totalBytes = bytes.length, cap = options.max_window_bytes;
+  if (rawTargets.length === 0 || cap === undefined || cap <= 0 || totalBytes <= cap) return unwindowedExposureCandidate(exposure, options, bytes);
   const expanded = rawTargets.map((t) => expandRelativeTarget(t, options.catalog, cap, exposure, totalBytes));
-  const coverInput = {
-    max_windows: maxWindows, max_window_length: cap,
-    header_cost: options.window_header_cost ?? 8, cost_mode: "shared_union" as const
-  };
-  let cover = solveProperIntervalWindowCover({ ...coverInput, targets: expanded });
-  if (!cover.feasible) cover = solveProperIntervalWindowCover({ ...coverInput, targets: rawTargets });
+  const coverInput = { max_windows: options.max_windows ?? 2, max_window_length: cap, header_cost: options.window_header_cost ?? 8, cost_mode: "shared_union" as const };
+  let cover = chargedWindowCover({ ...coverInput, targets: expanded }, options.meter, options.cancelled);
+  if (cover === null) return null;
+  if (!cover.feasible) {
+    cover = chargedWindowCover({ ...coverInput, targets: rawTargets }, options.meter, options.cancelled);
+    if (cover === null) return null;
+  }
   if (!cover.feasible || cover.windows.length === 0) return unwindowedExposureCandidate(exposure, options, bytes);
   const projected_fragments = cover.windows.map((w) => ({
-    start_byte: exposure.start_byte + w.start,
-    end_byte: exposure.start_byte + w.end,
-    text: bytes.subarray(w.start, w.end).toString("utf8")
+    start_byte: exposure.start_byte + w.start, end_byte: exposure.start_byte + w.end, text: bytes.subarray(w.start, w.end).toString("utf8")
   }));
   const intervals = projected_fragments.map((f) => exposurePinInterval(exposure, f.start_byte, f.end_byte));
   const merged = mergeVersionedPhysicalIntervals(intervals, exposure.workspace_id);
   const obsOk = matchingObs.every((obs) => isObservationPhysicallyCovered(obs, merged, exposure.workspace_id));
-  const supportOk = supportSpans.every((s) =>
-    isSpanPhysicallyCovered({ ...s, workspace_id: s.workspace_id ?? exposure.workspace_id }, merged, exposure.workspace_id)
-  );
+  const supportOk = supportSpans.every((s) => isSpanPhysicallyCovered({ ...s, workspace_id: s.workspace_id ?? exposure.workspace_id }, merged, exposure.workspace_id));
   if (!obsOk || !supportOk) return unwindowedExposureCandidate(exposure, options, bytes);
-  return {
-    candidate: packCandidateFromExposure(exposure, options, intervals),
-    projected_fragments,
-    projected_text: projected_fragments.map((f) => f.text).join("\n"),
-    windowed: true
-  };
+  return { candidate: packCandidateFromExposure(exposure, options, intervals), projected_fragments, projected_text: projected_fragments.map((f) => f.text).join("\n"), windowed: true };
+}
+
+/** Theorem 6(1): projects witness-inclusive and (when smaller/distinct) mention-only exposure windows. */
+function projectExposureVariants(
+  exposure: SourceExposureDescriptor, taskContext: PackExposureWindowContext, options: ExposureWindowProjectionOptions
+): readonly [ProjectedExposureWindowCandidate] | readonly [ProjectedExposureWindowCandidate, ProjectedExposureWindowCandidate] | null {
+  const bytes = Buffer.from(exposure.text, "utf8");
+  const matchingObs = taskContext.observations.filter((obs) => observationRequiredSpansFitExposure(obs, exposure));
+  const supportSpans = collectInExposureSupportSpans(taskContext, exposure);
+  if (matchingObs.length === 0 && supportSpans.length === 0) return [unwindowedExposureCandidate(exposure, options, bytes)];
+  const withSupportTargets = collectRelativeRequiredTargets(matchingObs, supportSpans, exposure, bytes.length);
+  const withSupport = solveWindowVariant(exposure, bytes, matchingObs, supportSpans, withSupportTargets, options);
+  if (withSupport === null) return null;
+  if (matchingObs.length === 0) return [withSupport];
+  const obsOnlyTargets = collectRelativeRequiredTargets(matchingObs, [], exposure, bytes.length);
+  if (withSupportTargets.length <= obsOnlyTargets.length) return [withSupport];
+  const obsOnly = solveWindowVariant(exposure, bytes, matchingObs, [], obsOnlyTargets, options);
+  if (obsOnly === null) return null;
+  if (canonicalJson(withSupport.candidate.intervals) === canonicalJson(obsOnly.candidate.intervals)) return [withSupport];
+  return !withSupport.windowed && obsOnly.windowed ? [obsOnly, withSupport] : [withSupport, obsOnly];
 }
 
 function spanInsideExposure(span: IssuedSpanEntry, exposure: SourceExposureDescriptor): boolean {

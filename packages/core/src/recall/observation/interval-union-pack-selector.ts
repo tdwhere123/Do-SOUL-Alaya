@@ -30,6 +30,7 @@ import {
 } from "./pack-frontier-dominance.js";
 import {
   cancelledPackSelectionResult,
+  computeFallbackInterruptedUb,
   computeVersionedIntervalUnionBytes,
   indexPackCandidates,
   mergeVersionedPhysicalIntervals,
@@ -74,11 +75,12 @@ type FrontierFrame = Readonly<{
 /** Bounded Algorithm D branch-and-bound joint selector with shared-source dominance & anytime L <= OPT <= U bounds. */
 export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
   const parsed = input.candidates.map((c) => PackCandidatePassageSchema.parse(c));
+  const ctx = input.task_context;
+  const fallbackUb = computeFallbackInterruptedUb(parsed, input.max_slots, ctx);
   const preCancelled = input.cancelled?.() === true;
   if (preCancelled && (input.incumbent_candidate_ids === undefined || input.incumbent_candidate_ids.length === 0)) {
-    return cancelledPackSelectionResult(input.fit_pack !== undefined);
+    return cancelledPackSelectionResult(input.fit_pack !== undefined, fallbackUb);
   }
-  const ctx = input.task_context;
   let bestSelected: PackCandidatePassage[] = [];
   let emptyScore: PackScore | null = emptyPackScore(ctx !== undefined);
   let bestScore: PackScore = emptyScore;
@@ -88,6 +90,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   let exhausted = false;
   let wasCancelled = preCancelled;
   let projected: ReturnType<typeof projectPackCandidatesWithExposures> | undefined;
+  let evalCtx = ctx;
   const stack: FrontierFrame[] = [];
   const dominanceBuckets = new Map<string, DominanceEntry[]>();
   const objective = ctx?.contract.objective;
@@ -108,35 +111,43 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       ? projectPackCandidatesWithExposures(parsed, ctx, input.max_source_bytes, input.meter, input.cancelled)
       : undefined;
     if (projected?.cancelled === true) wasCancelled = true;
+    if (projected !== undefined && projected.aliasMap.size > 0 && ctx?.candidate_observation_ids !== undefined) {
+      const extended = new Map(ctx.candidate_observation_ids);
+      for (const [altId, origId] of projected.aliasMap) {
+        const mappedObs = ctx.candidate_observation_ids.get(origId);
+        if (mappedObs !== undefined) extended.set(altId, mappedObs);
+      }
+      evalCtx = { ...ctx, candidate_observation_ids: extended };
+    }
     const candidates = projected?.candidates ?? parsed;
     const byId = indexPackCandidates(candidates);
     const incumbent = resolvePackIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes);
     const potentialByCandidate = new Map<string, number>();
     for (const candidate of candidates) {
-      potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, ctx));
+      potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, evalCtx));
     }
     const ordered = [...candidates].sort(
       (a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!)
         || a.access_position - b.access_position
     );
-    const suffixIndex = input.fit_pack === undefined && allowsSharedDominance(ctx)
-      ? buildSuffixInteractionIndex(ordered, ctx)
+    const suffixIndex = input.fit_pack === undefined && allowsSharedDominance(evalCtx)
+      ? buildSuffixInteractionIndex(ordered, evalCtx)
       : undefined;
     const rootBound = evaluateSubtreeBound({
       current: [], currentScore: emptyScore, currentBytes: 0, ordered, startIndex: 0,
-      maxSlots: input.max_slots, best: null, taskContext: ctx, potentialByCandidate
+      maxSlots: input.max_slots, best: null, taskContext: evalCtx, potentialByCandidate
     });
     stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
 
     input.meter.retain(candidates, "interval-union pack candidates");
     input.meter.charge(1, 64, "interval-union pack admission");
-    if (ctx !== undefined) {
-      emptyScore = evaluatePack([], ctx, 0, input.meter);
+    if (evalCtx !== undefined) {
+      emptyScore = evaluatePack([], evalCtx, 0, input.meter);
       if (emptyScore !== null) bestScore = emptyScore;
     }
     if (incumbent.length > 0) {
-      const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: ctx, meter: input.meter });
-      if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, ctx !== undefined, objective))) {
+      const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter });
+      if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective))) {
         bestSelected = init.selected;
         bestScore = init.score;
       }
@@ -158,10 +169,10 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
           stack.pop();
           continue;
         }
-        currentScore = evaluatePack(frame.current, input.task_context, currentBytes, input.meter);
+        currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter);
         fitsEncoder = currentScore !== null && paidFit(frame.current);
         if (currentScore !== null && fitsEncoder &&
-          ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, input.task_context !== undefined, objective))) {
+          ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective))) {
           bestSelected = [...frame.current];
           bestScore = currentScore;
         }
@@ -172,7 +183,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       }
       const bound = evaluateSubtreeBound({
         current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index,
-        maxSlots: input.max_slots, best: bestScore, taskContext: input.task_context, potentialByCandidate
+        maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate
       });
       if (!bound.canBeat) {
         prunedByUpperBound += 1;
@@ -180,9 +191,9 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
         continue;
       }
       if (fitsEncoder && currentScore !== null && suffixIndex !== undefined) {
-        const dom = buildSharedSignatureAndPrivCost(frame.current, frame.usedRoots, frame.index, suffixIndex, input.task_context);
+        const dom = buildSharedSignatureAndPrivCost(frame.current, frame.usedRoots, frame.index, suffixIndex, evalCtx);
         const bucket = dominanceBuckets.get(dom.key) ?? [];
-        if (isDominatedByBucket(bucket, currentScore, dom.privCost, input.task_context)) {
+        if (isDominatedByBucket(bucket, currentScore, dom.privCost, evalCtx)) {
           prunedBySharedDominance += 1;
           stack.pop();
           continue;
@@ -194,7 +205,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       const nextCand = ordered[frame.index]!;
       const excludeUb = evaluateSubtreeBound({
         current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index + 1,
-        maxSlots: input.max_slots, best: bestScore, taskContext: input.task_context, potentialByCandidate
+        maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate
       }).scalarUb;
       let includeChild: FrontierFrame | undefined;
       if (!frame.usedRoots.has(nextCand.root_id)) {
@@ -215,8 +226,10 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   }
 
   const interrupted = wasCancelled || exhausted;
-  const lowerBoundL = scalarUtility(bestScore, input.task_context);
-  const maxFrontierUb = interrupted ? stack.reduce((max, f) => Math.max(max, f.scalarUb), 0) : lowerBoundL;
+  const lowerBoundL = scalarUtility(bestScore, evalCtx);
+  const maxFrontierUb = interrupted
+    ? (stack.length > 0 ? stack.reduce((max, f) => Math.max(max, f.scalarUb), 0) : fallbackUb)
+    : lowerBoundL;
   const anytimeBounds: PackAnytimeBounds = {
     lower_bound_L: lowerBoundL,
     upper_bound_U: interrupted ? Math.max(lowerBoundL, maxFrontierUb) : lowerBoundL,
@@ -230,9 +243,10 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     encoder_fit_verified: input.fit_pack !== undefined
   };
 
+  const externalId = (id: string): string => projected?.aliasMap.get(id) ?? id;
   return {
     status: interrupted ? "incumbent_retained_on_exhaustion" : "optimal",
-    selected_candidate_ids: bestSelected.map((c) => c.candidate_id),
+    selected_candidate_ids: bestSelected.map((c) => externalId(c.candidate_id)),
     selected_roots: [...new Set(bestSelected.map((c) => c.root_id))],
     total_slots: bestSelected.length,
     total_interval_union_bytes: bestScore.interval_union_bytes,
@@ -244,7 +258,10 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     used_incumbent_fallback: interrupted,
     anytime_bounds: anytimeBounds,
     ...(projected === undefined ? {} : { projected_windows: Object.fromEntries(
-      Object.entries(projected.windows).filter(([id]) => bestSelected.some((c) => c.candidate_id === id))) })
+      bestSelected.flatMap((c) => {
+        const w = projected.windows[c.candidate_id];
+        return w === undefined ? [] : [[externalId(c.candidate_id), w]];
+      })) })
   };
 }
 
