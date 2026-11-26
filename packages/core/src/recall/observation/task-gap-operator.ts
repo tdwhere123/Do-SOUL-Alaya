@@ -427,10 +427,10 @@ function hasDatedCounterpart(
   obs: GroundedObservation, observations: readonly GroundedObservation[],
   equalityEdges: readonly GroundedEqualityEdge[], stats: CorpusTokenStats, queryTokens: readonly string[]
 ): boolean {
-  const distinctive = (o: GroundedObservation): string[] =>
-    [...(o.canonical_key === undefined ? [] : tokenizeNeutral(o.canonical_key)), ...o.compatibility_keys.flatMap((k) => [...tokenizeNeutral(k)])]
-      .filter((t) => isDistinctiveInCorpus(t, stats) && !queryTokens.some((qt) => tokensMorphologicallyClose(t, qt)));
-  const obsKeys = new Set(distinctive(obs)), linked = new Set<string>();
+  const compat = (o: GroundedObservation): string[] => o.compatibility_keys.flatMap((k) => [...tokenizeNeutral(k)])
+    .filter((t) => !queryTokens.some((qt) => tokensMorphologicallyClose(t, qt)) &&
+      (stats.n < 3 || (stats.df.get(t) ?? 0) * 2 < stats.n) && isDistinctiveInCorpus(t, stats));
+  const obsCompat = new Set(compat(obs)), linked = new Set<string>();
   for (const edge of equalityEdges) {
     if (edge.left_observation_id === obs.observation_id) linked.add(edge.right_observation_id);
     if (edge.right_observation_id === obs.observation_id) linked.add(edge.left_observation_id);
@@ -441,7 +441,9 @@ function hasDatedCounterpart(
       (other.workspace_id !== obs.workspace_id || other.root_id !== obs.root_id ||
         other.source_version !== obs.source_version || other.content_digest !== obs.content_digest ||
         Math.max(obs.mention_span.rel_start, other.mention_span.rel_start) < Math.min(obs.mention_span.rel_end, other.mention_span.rel_end)) &&
-      distinctive(other).some((t) => obsKeys.has(t)))));
+      ((obs.canonical_key !== undefined && obs.canonical_key === other.canonical_key) ||
+        (obs.compatibility_keys.length > 0 && other.compatibility_keys.length > 0 &&
+          compat(other).some((t) => obsCompat.has(t)))))));
 }
 
 function extractObservationAnchorTokens(
