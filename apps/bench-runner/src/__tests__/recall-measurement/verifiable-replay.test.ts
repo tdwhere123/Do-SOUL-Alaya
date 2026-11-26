@@ -523,6 +523,29 @@ it("passes WP4b natural/human predictions and rejects total/subset/extra/swapped
     gold: DINNER_RUBRIC,
     prediction: "I attended 3 dinner parties: Alex's yesterday, Sarah's last week, and Mike's two weeks ago."
   }).structured_set_count_verdict).toBe("pass");
+
+  const nonAsciiOwner = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Élodie has 3 pets: Oliver, Luna, and Bailey. Melanie is my friend."
+  });
+  expect(nonAsciiOwner.structured_set_count_verdict).toBe("fail");
+  expect(nonAsciiOwner.structured_reasons).toEqual(expect.arrayContaining([
+    "wrong_subject:Oliver",
+    "wrong_subject:Luna",
+    "wrong_subject:Bailey"
+  ]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has exactly two pets: Luna and Oliver. Additionally, she got another cat named Bailey."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets: Luna, Oliver, and Bailey. She also got groceries."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "I attended 3 dinner parties: Alex (yesterday), Sarah (last week), and Mike (two weeks ago)."
+  }).structured_set_count_verdict).toBe("pass");
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
