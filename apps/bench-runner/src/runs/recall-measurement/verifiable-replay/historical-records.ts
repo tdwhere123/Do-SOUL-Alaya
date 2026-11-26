@@ -26,21 +26,18 @@ function nestedString(value: unknown, path: readonly string[]): string | null {
   return typeof current === "string" ? current : null;
 }
 
-function nestedBool(value: unknown, path: readonly string[]): boolean | null {
-  let current: unknown = value;
-  for (const key of path) {
-    const record = asRecord(current);
-    if (record === null) return null;
-    current = record[key];
-  }
-  return typeof current === "boolean" ? current : null;
+function scoreFlag(row: Record<string, unknown>): boolean | null {
+  const score = asRecord(row.score);
+  if (score === null) return typeof row.score === "boolean" ? row.score : null;
+  if (typeof score.ok === "boolean") return score.ok;
+  if (typeof score.correct === "boolean") return score.correct;
+  return null;
 }
 
 function readerFromArtifact(run: HistoricalRunId, stage: string, row: Record<string, unknown>): HistoricalPrediction {
   const caseId = stringField(row, "case_id") ?? "";
   const arm = stringField(row, "arm") ?? "";
   const prediction = stringField(row, "answer");
-  const score = asRecord(row.score);
   return {
     run,
     stage,
@@ -50,7 +47,7 @@ function readerFromArtifact(run: HistoricalRunId, stage: string, row: Record<str
     prediction,
     prediction_available: prediction !== null,
     unavailable_reason: prediction === null ? "prediction_not_saved" : undefined,
-    legacy_saved: typeof score?.correct === "boolean" ? score.correct : null
+    legacy_saved: scoreFlag(row)
   };
 }
 
@@ -64,7 +61,7 @@ function selectorFromArtifact(run: HistoricalRunId, stage: string, row: Record<s
     prediction: null,
     prediction_available: false,
     unavailable_reason: "selector_only_no_reader_answer",
-    legacy_saved: nestedBool(row, ["score", "ok"]) ?? (typeof row.score === "boolean" ? row.score : null)
+    legacy_saved: scoreFlag(row)
   };
 }
 
@@ -76,7 +73,10 @@ function stage4Readers(run: HistoricalRunId, stage4: unknown): HistoricalPredict
     { arm: "unguided_control", path: ["arm_unguided_control", "reader"] as const }
   ];
   return arms.map(({ arm, path }) => {
-    const prediction = nestedString(root, [...path, "answer"]);
+    let current: unknown = root;
+    for (const key of path) current = asRecord(current)?.[key];
+    const reader = asRecord(current);
+    const prediction = typeof reader?.answer === "string" ? reader.answer : null;
     return {
       run,
       stage: "4",
@@ -86,32 +86,71 @@ function stage4Readers(run: HistoricalRunId, stage4: unknown): HistoricalPredict
       prediction,
       prediction_available: prediction !== null,
       unavailable_reason: prediction === null ? "prediction_not_saved" : undefined,
-      legacy_saved: nestedBool(root, [...path, "score", "ok"]) ?? nestedBool(root, [...path, "score", "correct"])
+      legacy_saved: reader === null ? null : scoreFlag(reader)
     };
   });
 }
 
-function summaryAnswers(summary: unknown): Map<string, string> {
+function summaryReaderAnswers(summary: unknown): Map<string, string> {
   const answers = asRecord(asRecord(summary)?.answers);
   const out = new Map<string, string>();
-  if (answers === null) return out;
-  for (const [caseId, arms] of Object.entries(answers)) {
-    const record = asRecord(arms);
+  if (answers !== null) {
+    for (const [caseId, arms] of Object.entries(answers)) {
+      const record = asRecord(arms);
+      if (record === null) continue;
+      for (const [arm, answer] of Object.entries(record)) {
+        if (typeof answer === "string") out.set(`${caseId}\0${arm}`, answer);
+      }
+    }
+  }
+  const stage4 = asRecord(asRecord(summary)?.stage4);
+  if (stage4 !== null) {
+    const guided = nestedString(stage4, ["arm_gap_guided", "reader", "answer"]);
+    const control = nestedString(stage4, ["arm_unguided_control", "reader", "answer"]);
+    if (guided !== null) out.set(`${DINNER_CASE_ID}\0gap_guided_reader`, guided);
+    if (control !== null) out.set(`${DINNER_CASE_ID}\0unguided_control`, control);
+  }
+  return out;
+}
+
+function summarySelectorFlags(summary: unknown): Map<string, boolean> {
+  const gates = asRecord(asRecord(summary)?.gates);
+  const out = new Map<string, boolean>();
+  if (gates === null) return out;
+  for (const [caseId, raw] of Object.entries(gates)) {
+    const record = asRecord(raw);
     if (record === null) continue;
-    for (const [arm, answer] of Object.entries(record)) {
-      if (typeof answer === "string") out.set(`${caseId}\0${arm}`, answer);
+    for (const [key, value] of Object.entries(record)) {
+      if (!key.endsWith("_correct") || typeof value !== "boolean") continue;
+      const arm = key.slice(0, -"_correct".length);
+      out.set(`${caseId}\0${arm}`, value);
+      if (arm === "natural_consumed") out.set(`${caseId}\0natural_grounded_consumed`, value);
     }
   }
   return out;
 }
 
-function assertAnswerAgreement(rows: readonly HistoricalPrediction[], summary: unknown): void {
-  const expected = summaryAnswers(summary);
+function assertFullJoin(rows: readonly HistoricalPrediction[], summary: unknown): void {
+  const answers = summaryReaderAnswers(summary);
+  const flags = summarySelectorFlags(summary);
   for (const row of rows) {
-    if (row.record_kind !== "reader_answer" || row.prediction === null) continue;
-    const saved = expected.get(`${row.case_id}\0${row.arm}`);
-    if (saved !== undefined && saved !== row.prediction) {
-      throw new AlayaError("NOT_REPLAYABLE", `summary/artifacts answer mismatch ${row.run} ${row.case_id} ${row.arm}`);
+    const key = `${row.case_id}\0${row.arm}`;
+    if (row.record_kind === "reader_answer") {
+      const saved = answers.get(key);
+      if (saved === undefined) {
+        throw new AlayaError("NOT_REPLAYABLE", `missing summary answer ${row.run} ${row.case_id} ${row.arm}`);
+      }
+      if (row.prediction !== null && saved !== row.prediction) {
+        throw new AlayaError("NOT_REPLAYABLE", `summary/artifacts answer mismatch ${row.run} ${row.case_id} ${row.arm}`);
+      }
+      continue;
+    }
+    const flag = flags.get(key);
+    if (flag === undefined) {
+      throw new AlayaError("NOT_REPLAYABLE", `missing summary selector flag ${row.run} ${row.case_id} ${row.arm}`);
+    }
+    if (row.legacy_saved !== null && row.legacy_saved !== flag) {
+      throw new AlayaError("NOT_REPLAYABLE", `summary/artifacts selector mismatch ${row.run} ${row.case_id} ${row.arm}`);
     }
   }
 }
@@ -130,7 +169,7 @@ export function joinHistoricalRun(input: {
     if (row.record === "selector") rows.push(selectorFromArtifact(input.run, input.stage, row));
     if (row.record === "stage4") rows.push(...stage4Readers(input.run, row));
   }
-  assertAnswerAgreement(rows, input.summary);
+  assertFullJoin(rows, input.summary);
   return rows;
 }
 

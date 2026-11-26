@@ -21,6 +21,7 @@ export type FrameSpan = {
   readonly source_target?: unknown;
   readonly delivery_id?: string;
   readonly label?: string;
+  readonly shared_qualifiers?: unknown;
 };
 
 const utf8 = new TextEncoder();
@@ -39,6 +40,7 @@ function bindMeta(base: FrameSpan, extra: {
   readonly source_target?: unknown;
   readonly delivery_id?: string;
   readonly label?: string;
+  readonly shared_qualifiers?: unknown;
 }): FrameSpan {
   return {
     ...base,
@@ -46,7 +48,8 @@ function bindMeta(base: FrameSpan, extra: {
     ...(extra.source_time !== undefined ? { source_time: extra.source_time } : {}),
     ...(extra.source_target !== undefined ? { source_target: extra.source_target } : {}),
     ...(extra.delivery_id !== undefined ? { delivery_id: extra.delivery_id } : {}),
-    ...(extra.label !== undefined ? { label: extra.label } : {})
+    ...(extra.label !== undefined ? { label: extra.label } : {}),
+    ...(extra.shared_qualifiers !== undefined ? { shared_qualifiers: extra.shared_qualifiers } : {})
   };
 }
 
@@ -81,22 +84,55 @@ function extractRecallOrdinary(body: unknown): FrameSpan[] {
   return spans;
 }
 
+function spanOffsets(span: unknown, text: string): { start: number; end: number } {
+  if (span !== null && typeof span === "object" && "content_start" in span && "content_end" in span) {
+    const start = (span as { content_start: unknown }).content_start;
+    const end = (span as { content_end: unknown }).content_end;
+    if (typeof start === "number" && typeof end === "number") return { start, end };
+  }
+  return { start: 0, end: utf8Len(text) };
+}
+
+function pushGovernedText(
+  spans: FrameSpan[],
+  item: Record<string, unknown>,
+  pathPrefix: string,
+  extra: Parameters<typeof bindMeta>[1]
+): void {
+  for (const field of ["text", "gist", "excerpt"] as const) {
+    const value = item[field];
+    if (typeof value === "string" && value.length > 0) {
+      spans.push(bindMeta(textSpan(`${pathPrefix}.${field}`, value), extra));
+    }
+  }
+}
+
 function extractRecallPassage(body: unknown): FrameSpan[] {
   const page = parseOrThrow(SoulRecallPassageResponseSchema, body, "soul.recall/passage");
   const spans: FrameSpan[] = [];
+  const shared = page.shared_qualifiers;
   page.items.forEach((item, index) => {
-    if (item.kind !== "source_passage") return;
-    item.fragments.forEach((fragment, fragIndex) => {
-      spans.push(bindMeta(
-        textSpan(`items[${index}].fragments[${fragIndex}].text`, fragment.text, fragment.start_byte, fragment.end_byte),
-        {
-          source_disclosure: item.source_disclosure,
-          source_time: item.source_time,
-          source_target: item.source_target,
-          delivery_id: page.delivery_id,
-          label: item.label
-        }
-      ));
+    if (item.kind === "source_passage") {
+      const hoisted = item.source_disclosure === undefined && shared !== undefined;
+      item.fragments.forEach((fragment, fragIndex) => {
+        spans.push(bindMeta(
+          textSpan(`items[${index}].fragments[${fragIndex}].text`, fragment.text, fragment.start_byte, fragment.end_byte),
+          {
+            source_disclosure: item.source_disclosure ?? shared?.source_disclosure,
+            source_time: item.source_time,
+            source_target: item.source_target,
+            delivery_id: page.delivery_id,
+            label: item.label,
+            ...(hoisted ? { shared_qualifiers: shared } : {})
+          }
+        ));
+      });
+      return;
+    }
+    pushGovernedText(spans, item as unknown as Record<string, unknown>, `items[${index}]`, {
+      delivery_id: page.delivery_id,
+      source_target: item.object_id,
+      ...(shared !== undefined ? { shared_qualifiers: shared } : {})
     });
   });
   (page.directory ?? []).forEach((entry, index) => {
@@ -105,6 +141,13 @@ function extractRecallPassage(body: unknown): FrameSpan[] {
       delivery_id: page.delivery_id,
       label: entry.label
     }));
+    const quote = entry.attribution?.opening_quote;
+    if (typeof quote === "string" && quote.length > 0) {
+      spans.push(bindMeta(textSpan(`directory[${index}].attribution.opening_quote`, quote), {
+        delivery_id: page.delivery_id,
+        label: entry.label
+      }));
+    }
   });
   return spans;
 }
@@ -113,19 +156,24 @@ function extractOpenOrdinary(body: unknown): FrameSpan[] {
   const page = parseOrThrow(SoulOpenPointerResponseSchema, body, "soul.open_pointer/ordinary");
   const spans: FrameSpan[] = [];
   const record = page.content as unknown as Record<string, unknown>;
+  const sourceTarget = page.target ?? record.source_target ?? record.target ?? page.object_id;
   for (const field of ["content", "excerpt", "gist"] as const) {
     const value = record[field];
-    if (typeof value === "string" && value.length > 0) {
-      spans.push(bindMeta(textSpan(`content.${field}`, value), {
-        source_disclosure: record.source_disclosure ?? record.text_disclosures,
-        source_time: record.source_time
-      }));
-    }
+    if (typeof value !== "string" || value.length === 0) continue;
+    const offset = spanOffsets(record.span, value);
+    spans.push(bindMeta(textSpan(`content.${field}`, value, offset.start, offset.end), {
+      source_disclosure: record.source_disclosure ?? record.text_disclosures,
+      source_time: record.source_time,
+      source_target: sourceTarget
+    }));
   }
   (page.adjacent_context ?? []).forEach((row, index) => {
-    if (typeof row.content === "string" && row.content.length > 0) {
-      spans.push(textSpan(`adjacent_context[${index}].content`, row.content));
-    }
+    if (typeof row.content !== "string" || row.content.length === 0) return;
+    const offset = spanOffsets(row.span, row.content);
+    spans.push(bindMeta(
+      textSpan(`adjacent_context[${index}].content`, row.content, offset.start, offset.end),
+      { source_target: row.target, source_time: row.source_time, source_disclosure: row.source_disclosure }
+    ));
   });
   return spans;
 }
@@ -134,25 +182,49 @@ function extractOpenPassage(body: unknown): FrameSpan[] {
   const page = parseOrThrow(SoulOpenPointerPassageResponseSchema, body, "soul.open_pointer/passage");
   const spans: FrameSpan[] = [];
   const pushItem = (
-    item: { kind: string; fragments?: readonly { start_byte: number; end_byte: number; text: string }[]; source_target?: unknown; source_time?: unknown; source_disclosure?: unknown; label?: string },
-    pathPrefix: string
+    item: {
+      kind: string;
+      fragments?: readonly { start_byte: number; end_byte: number; text: string }[];
+      source_target?: unknown;
+      source_time?: unknown;
+      source_disclosure?: unknown;
+      label?: string;
+      object_id?: string;
+      text?: string | null;
+      gist?: string | null;
+      excerpt?: string | null;
+    },
+    pathPrefix: string,
+    ids: { delivery_id?: string; label?: string }
   ): void => {
-    if (item.kind !== "source_passage" || item.fragments === undefined) return;
-    item.fragments.forEach((fragment, fragIndex) => {
-      spans.push(bindMeta(
-        textSpan(`${pathPrefix}.fragments[${fragIndex}].text`, fragment.text, fragment.start_byte, fragment.end_byte),
-        {
-          source_disclosure: item.source_disclosure,
-          source_time: item.source_time,
-          source_target: item.source_target,
-          delivery_id: page.delivery_id,
-          label: item.label ?? page.label
-        }
-      ));
+    const deliveryId = ids.delivery_id ?? page.delivery_id;
+    const label = item.label ?? ids.label ?? page.label;
+    if (item.kind === "source_passage" && item.fragments !== undefined) {
+      item.fragments.forEach((fragment, fragIndex) => {
+        spans.push(bindMeta(
+          textSpan(`${pathPrefix}.fragments[${fragIndex}].text`, fragment.text, fragment.start_byte, fragment.end_byte),
+          {
+            source_disclosure: item.source_disclosure,
+            source_time: item.source_time,
+            source_target: item.source_target,
+            delivery_id: deliveryId,
+            label
+          }
+        ));
+      });
+      return;
+    }
+    pushGovernedText(spans, item as unknown as Record<string, unknown>, pathPrefix, {
+      delivery_id: deliveryId,
+      label,
+      source_target: item.object_id ?? item.source_target
     });
   };
-  pushItem(page.item, "item");
-  (page.adjacent ?? []).forEach((row, index) => pushItem(row.passage, `adjacent[${index}].passage`));
+  pushItem(page.item, "item", { delivery_id: page.delivery_id, label: page.label });
+  (page.adjacent ?? []).forEach((row, index) => pushItem(row.passage, `adjacent[${index}].passage`, {
+    delivery_id: row.delivery_id ?? page.delivery_id,
+    label: row.passage.label ?? row.label
+  }));
   return spans;
 }
 

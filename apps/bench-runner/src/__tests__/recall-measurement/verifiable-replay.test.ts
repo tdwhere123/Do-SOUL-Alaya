@@ -27,6 +27,11 @@ import {
 } from "../../runs/recall-measurement/verifiable-replay/historical-rescore.js";
 import { historicalCoverage } from "../../runs/recall-measurement/verifiable-replay/historical-records.js";
 import {
+  D23_UNCONT_ARM,
+  validateLme500Join,
+  type LmeScoreRow
+} from "../../runs/recall-measurement/verifiable-replay/cohort-reconciliation.js";
+import {
   WP1_HISTORICAL_ALAYA_ROOT,
   emitWp1MeasurementClosure,
   loadHistoricalPredictions
@@ -101,28 +106,32 @@ function ordinaryRecall(preview: string): unknown {
   };
 }
 
-function passagePage(text: string): unknown {
+function sourceItem(label: string, text: string): Record<string, unknown> {
   const bytes = Buffer.byteLength(text, "utf8");
+  return {
+    kind: "source_passage",
+    label,
+    payload_available: true,
+    fragments: [{ start_byte: 0, end_byte: bytes, text }],
+    coverage: {
+      covered_intervals: [{ start_byte: 0, end_byte: bytes }],
+      retained_extent: "body",
+      more_before: false,
+      more_after: false,
+      next_offset: null,
+      original_fidelity: "original_body"
+    }
+  };
+}
+
+function passagePage(text: string): unknown {
   return {
     response_view: "passage",
     passage_version: 1,
     passage_kind: "page",
     delivery_id: "delivery_passage",
     total_count: 1,
-    items: [{
-      kind: "source_passage",
-      label: "R01",
-      payload_available: true,
-      fragments: [{ start_byte: 0, end_byte: bytes, text }],
-      coverage: {
-        covered_intervals: [{ start_byte: 0, end_byte: bytes }],
-        retained_extent: "body",
-        more_before: false,
-        more_after: false,
-        next_offset: null,
-        original_fidelity: "original_body"
-      }
-    }]
+    items: [sourceItem("R01", text)]
   };
 }
 
@@ -198,6 +207,72 @@ it("keeps native_public oracle-blind and emits a bound manifest", () => {
   expect(bound.reader_model_spec.model_id).not.toBe("gpt-4o-mini");
 });
 
+it("preserves adjacent delivery_id, governed text, directory quotes, and open_pointer spans", () => {
+  const bound = manifest("native_public");
+  const recallBody = {
+    response_view: "passage",
+    passage_version: 1,
+    passage_kind: "page",
+    delivery_id: "delivery_passage",
+    total_count: 2,
+    shared_qualifiers: { source_disclosure: {} },
+    items: [
+      sourceItem("R01", "Bailey lives here"),
+      { kind: "memory_entry", object_id: "mem-1", object_kind: "memory_entry", text: "governed body" }
+    ],
+    directory: [{
+      kind: "directory_statement",
+      label: "R02",
+      date: "2026-05-01",
+      line: "Opening line that is long enough to save bytes",
+      producer: "first-message",
+      in_pool: false,
+      attribution: { status: "quoted", recorded_role: "user", opening_quote: "quoted opening" }
+    }]
+  };
+  const openPassage = {
+    response_view: "passage",
+    passage_version: 1,
+    passage_kind: "read",
+    delivery_id: "delivery_parent",
+    label: "R01",
+    item: sourceItem("R01", "parent fragment"),
+    adjacent: [{
+      relation: "prev_round_in_session",
+      step: 1,
+      delivery_id: "delivery_child",
+      label: "R02",
+      passage: sourceItem("R02", "neighbor fragment")
+    }]
+  };
+  const openOrdinary = {
+    object_id: "mem-1",
+    object_kind: "memory_entry",
+    target: { kind: "memory_entry", workspace_id: "workspace-1", object_id: "mem-1", source_revision: "rev" },
+    content: {
+      object_id: "mem-1",
+      object_kind: "memory_entry",
+      schema_version: 1,
+      content: "abcdefghij",
+      domain_tags: [],
+      evidence_refs: [],
+      span: { content_start: 7, content_end: 9, retained_extent: "body", content_complete: true, original_complete: true }
+    }
+  };
+  const recalled = replay("native_public", [artifact("page", "soul.recall", "passage", recallBody, bound)]);
+  expect(recalled.exposures.some((row) => row.text === "governed body" && row.path === "items[1].text")).toBe(true);
+  expect(recalled.exposures.some((row) => row.path === "directory[0].attribution.opening_quote" && row.text === "quoted opening")).toBe(true);
+  expect(recalled.exposures.some((row) => row.shared_qualifiers !== undefined)).toBe(true);
+  const adjacent = replay("native_public", [artifact("read", "soul.open_pointer", "passage", openPassage, bound)]);
+  const neighbor = adjacent.exposures.find((row) => row.text === "neighbor fragment");
+  expect(neighbor?.delivery_id).toBe("delivery_child");
+  expect(neighbor?.label).toBe("R02");
+  const opened = replay("native_public", [artifact("open", "soul.open_pointer", "ordinary", openOrdinary, bound)]);
+  expect(opened.exposures[0]?.start_byte).toBe(7);
+  expect(opened.exposures[0]?.end_byte).toBe(9);
+  expect(opened.exposures[0]?.source_target).toEqual(openOrdinary.target);
+});
+
 it("scores clause-local polarity, word boundaries, extras, subject, and time bindings", () => {
   expect(evaluateIsolated({
     gold: PET_RUBRIC,
@@ -241,12 +316,31 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
   });
   expect(contradicted.structured_set_count_verdict).toBe("fail");
   expect(contradicted.structured_reasons.some((row) => row.startsWith("contradictory_time_binding:Alex"))).toBe(true);
+  expect(evaluateIsolated({ gold: PET_RUBRIC, prediction: "Oliver, Luna, Bailey" }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver. Alice has Luna and Bailey."
+  }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "You attended 3 dinner parties. Alex hosted yesterday. Sarah hosted last week. Mike hosted two weeks ago. May 29, 2023."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie's pets' names are Luna, Oliver, and Bailey. Thus, there are three distinct qualifying instances of Melanie's pets' names."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has 3 pets: Oliver, Luna, Bailey, and Charlie"
+  }).structured_reasons.some((row) => row === "extra_entity:Charlie")).toBe(true);
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
   const predictions = loadHistoricalPredictions(WP1_HISTORICAL_ALAYA_ROOT);
   const coverage = historicalCoverage(predictions);
   expect(coverage).toEqual({ reader_answers: 18, selector_only: 8 });
+  expect(predictions.filter((row) => row.record_kind === "selector_only")
+    .every((row) => typeof row.legacy_saved === "boolean")).toBe(true);
   const provenance = classifyCf2CausalProvenance(readFileSync(join(
     WP1_HISTORICAL_ALAYA_ROOT,
     ".do-it/bench-runs/openai-gpt-4o-mini/c54-cf2-complete-go/run_cf2i_go.mjs"
@@ -273,5 +367,27 @@ it("covers every saved historical record and writes closure artifacts only under
   expect(emitted.locomo.by_category["5"]?.total_qa).toBe(446);
   expect(emitted.locomo.gold_zero).toBe(4);
   expect(emitted.locomo.bad_annotation).toBe(5);
+  const humanIdeal = emitted.rescores.find((row) =>
+    row.run === "c54-cf2-complete-go" && row.case_id === "conv-26:53" && row.arm === "human_ideal_diagnostic");
+  expect(humanIdeal?.isolated?.structured_set_count_verdict).toBe("pass");
   expect(outputDir.includes(tmpdir()) || outputDir.includes("c54-wp1-")).toBe(true);
+});
+
+it("rejects duplicate and foreign uncont5 time-arm score rows", () => {
+  const ids = Array.from({ length: 500 }, (_, index) => `q${index}`);
+  const o100 = ids.slice(0, 100);
+  const dev2 = ids.slice(100, 388);
+  const heldout = ids.slice(388, 488);
+  const metric = { any: true, all: true };
+  const score = (questionId: string, arm: string): LmeScoreRow => ({
+    question_id: questionId, arm, scored: true, gold: 1,
+    msg5: metric, msg10: metric, b2048: metric, b4096: metric, b8192: metric
+  });
+  const base = [
+    ...ids.slice(0, 488).map((id) => score(id, "time+end-continuation")),
+    ...ids.slice(0, 488).map((id) => score(id, D23_UNCONT_ARM))
+  ];
+  const join = { datasetQuestionIds: ids, o100, dev2, heldout };
+  expect(() => validateLme500Join({ ...join, scores: [...base, score(ids[0]!, D23_UNCONT_ARM)] })).toThrow(AlayaError);
+  expect(() => validateLme500Join({ ...join, scores: [...base, score("foreign-id", D23_UNCONT_ARM)] })).toThrow(AlayaError);
 });

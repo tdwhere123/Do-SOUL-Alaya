@@ -30,7 +30,9 @@ function peelParens(text: string): { readonly host: string; readonly inner: read
 }
 
 function splitList(text: string): string[] {
-  return text.split(/\s*,\s*|\s+and\s+|\s+&\s+/iu).map((part) => part.trim()).filter((part) => part.length > 0);
+  return text.split(/\s*,\s*|\s+and\s+|\s+&\s+/iu)
+    .map((part) => part.replace(/^(?:and|&)\s+/iu, "").trim())
+    .filter((part) => part.length > 0);
 }
 
 function listTail(sentence: string): string {
@@ -57,9 +59,30 @@ export function collectTimePhrases(text: string): string[] {
   return [...text.matchAll(TIME_PHRASE)].map((match) => match[0]!.toLowerCase());
 }
 
+const DISCOURSE_PREFIX = /^(?:thus|therefore|however|overall|in summary|specifically|first|second|finally|moreover|furthermore|accordingly)\b[,:]?\s*/iu;
+const CALENDAR = new RegExp(
+  String.raw`\b(?:${MONTH})\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?\b`,
+  "giu"
+);
+const DISCOURSE_WORDS = new Set([
+  "thus", "therefore", "however", "overall", "specifically", "first", "second", "finally",
+  "moreover", "furthermore", "accordingly", "summary"
+]);
+
+export function stripListNoise(text: string): string {
+  return text
+    .replace(DISCOURSE_PREFIX, " ")
+    .replace(CALENDAR, " ")
+    .replaceAll(/\b\d{4}-\d{2}-\d{2}\b/gu, " ")
+    .replaceAll(/\bR\d+\b/gu, " ")
+    .replaceAll(/\b\d+\b/gu, " ");
+}
+
 export function looksLikeListedName(item: string, stop: ReadonlySet<string>): boolean {
-  const cleaned = item.replace(NEGATION, " ").replaceAll(/[^ \p{L}\p{N}-]/gu, " ").trim();
+  const cleaned = stripListNoise(item.replace(NEGATION, " ")).replaceAll(/[^ \p{L}\p{N}-]/gu, " ").trim();
   if (cleaned.length === 0) return false;
-  const words = cleaned.toLowerCase().split(/\s+/u).filter((word) => word.length > 0 && !stop.has(word));
+  const words = cleaned.toLowerCase().split(/\s+/u).filter((word) =>
+    word.length > 0 && !stop.has(word) && !DISCOURSE_WORDS.has(word)
+  );
   return words.length > 0 && words.length <= 3;
 }

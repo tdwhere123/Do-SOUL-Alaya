@@ -135,11 +135,20 @@ export function validateLme500Join(input: {
     seen.add(id);
   }
   if (seen.size !== C50_CACHE_COUNT) failJoin("o100/dev2/heldout are not a disjoint 488 cache");
+  validateScoreArm(input.scores, D23_RETRIEVAL_ARM, dataset);
+  validateScoreArm(input.scores, D23_UNCONT_ARM, dataset);
+}
+
+function validateScoreArm(
+  scores: readonly LmeScoreRow[],
+  arm: string,
+  dataset: ReadonlySet<string>
+): void {
   const scoredIds = new Set<string>();
-  for (const row of input.scores) {
-    if (row.arm !== D23_RETRIEVAL_ARM) continue;
-    if (!dataset.has(row.question_id)) failJoin(`foreign score id ${row.question_id}`);
-    if (scoredIds.has(row.question_id)) failJoin(`duplicate score id ${row.question_id}`);
+  for (const row of scores) {
+    if (row.arm !== arm) continue;
+    if (!dataset.has(row.question_id)) failJoin(`foreign score id ${row.question_id} (${arm})`);
+    if (scoredIds.has(row.question_id)) failJoin(`duplicate score id ${row.question_id} (${arm})`);
     scoredIds.add(row.question_id);
   }
 }

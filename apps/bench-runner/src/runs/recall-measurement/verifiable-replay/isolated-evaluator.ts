@@ -5,7 +5,8 @@ import {
   looksLikeListedName,
   polarityItems,
   sentenceHasPronoun,
-  splitSentences
+  splitSentences,
+  stripListNoise
 } from "./structured-answer-clauses.js";
 
 export const OfficialJudgeVerdictSchema = z.enum([
@@ -118,8 +119,9 @@ function extraListedNames(sentences: readonly string[], rubric: StructuredCountR
   const stop = stopWords(rubric);
   const extras: string[] = [];
   for (const sentence of sentences) {
-    if (!sentence.includes(":") && !/,/.test(sentence)) continue;
-    for (const item of polarityItems(sentence)) {
+    const cleaned = stripListNoise(sentence);
+    if (!cleaned.includes(":") && !/,/.test(cleaned)) continue;
+    for (const item of polarityItems(cleaned)) {
       if (item.negated || itemMatchesRequired(item.text, rubric) || !looksLikeListedName(item.text, stop)) continue;
       extras.push(item.text.trim());
     }
@@ -127,18 +129,49 @@ function extraListedNames(sentences: readonly string[], rubric: StructuredCountR
   return extras;
 }
 
-function entityAffirmed(sentences: readonly string[], rubric: StructuredCountRubric, entity: string): boolean {
-  return sentences.some((sentence) => polarityItems(sentence).some((item) =>
+function entityAffirmedIn(sentence: string, rubric: StructuredCountRubric, entity: string): boolean {
+  return polarityItems(sentence).some((item) =>
     !item.negated && aliasesFor(rubric, entity).some((alias) => hasToken(item.text, alias))
-  ));
+  );
 }
 
-function subjectBinds(sentences: readonly string[], rubric: StructuredCountRubric, subject: string): boolean {
-  return sentences.some((sentence, index) => {
-    if (!rubric.required_entities.some((entity) => entityIn(sentence, rubric, entity))) return false;
-    if (hasToken(sentence, subject)) return true;
-    return index > 0 && hasToken(sentences[index - 1]!, subject) && sentenceHasPronoun(sentence);
+function entityAffirmed(sentences: readonly string[], rubric: StructuredCountRubric, entity: string): boolean {
+  return sentences.some((sentence) => entityAffirmedIn(sentence, rubric, entity));
+}
+
+function hasCompetingSubject(sentence: string, rubric: StructuredCountRubric, subject: string): boolean {
+  const stop = stopWords(rubric);
+  const names = [
+    ...sentence.matchAll(/\b([\p{L}][\p{L}'-]*)'s\b/giu),
+    ...sentence.matchAll(/\b([\p{L}][\p{L}'-]*)\s+(?:has|have|had|hosted|owns|owned|named)\b/giu)
+  ].map((match) => match[1]!);
+  return names.some((name) => {
+    const lower = name.toLowerCase();
+    if (stop.has(lower) || hasToken(name, subject)) return false;
+    return !allAliases(rubric).some((alias) => hasToken(name, alias));
   });
+}
+
+function entityBoundToSubject(
+  sentences: readonly string[],
+  rubric: StructuredCountRubric,
+  entity: string,
+  subject: string
+): boolean {
+  let unattributedOrTarget = false;
+  let competitor = false;
+  sentences.forEach((sentence, index) => {
+    if (!entityAffirmedIn(sentence, rubric, entity)) return;
+    const target = hasToken(sentence, subject)
+      || (index > 0 && hasToken(sentences[index - 1]!, subject) && sentenceHasPronoun(sentence));
+    if (target) {
+      unattributedOrTarget = true;
+      return;
+    }
+    if (hasCompetingSubject(sentence, rubric, subject)) competitor = true;
+    else unattributedOrTarget = true;
+  });
+  return unattributedOrTarget && !competitor;
 }
 
 function timeReasons(sentences: readonly string[], rubric: StructuredCountRubric): string[] {
@@ -191,8 +224,12 @@ export function scoreStructuredSetCount(
     if (entityAffirmed(sentences, rubric, entity)) reasons.push(`extra_entity:${entity}`);
   }
   for (const extra of extras) reasons.push(`extra_entity:${extra}`);
-  if (rubric.subject !== undefined && !subjectBinds(sentences, rubric, rubric.subject)) {
-    reasons.push(`missing_subject:${rubric.subject}`);
+  if (rubric.subject !== undefined) {
+    for (const entity of rubric.required_entities) {
+      if (entityAffirmed(sentences, rubric, entity) && !entityBoundToSubject(sentences, rubric, entity, rubric.subject)) {
+        reasons.push(`wrong_subject:${entity}`);
+      }
+    }
   }
   reasons.push(...timeReasons(sentences, rubric));
   if (rubric.task === "exact_count" && totals.length === 0) reasons.push("missing_stated_count");

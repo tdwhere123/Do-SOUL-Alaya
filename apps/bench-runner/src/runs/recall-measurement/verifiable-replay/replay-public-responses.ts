@@ -53,6 +53,7 @@ export type PublicExposure = {
   readonly source_target?: unknown;
   readonly delivery_id?: string;
   readonly label?: string;
+  readonly shared_qualifiers?: unknown;
 };
 
 export type ProvenanceReceipt = {
@@ -97,7 +98,7 @@ export function publicFrameDigest(input: {
 
 function toExposures(
   artifactId: string,
-  spans: readonly { path: string; text: string; start_byte?: number; end_byte?: number; source_disclosure?: unknown; source_time?: unknown; source_target?: unknown; delivery_id?: string; label?: string }[],
+  spans: readonly { path: string; text: string; start_byte?: number; end_byte?: number; source_disclosure?: unknown; source_time?: unknown; source_target?: unknown; delivery_id?: string; label?: string; shared_qualifiers?: unknown }[],
   origin: PublicExposure["origin"]
 ): PublicExposure[] {
   return spans.map((span) => ({
@@ -112,7 +113,8 @@ function toExposures(
     ...(span.source_time !== undefined ? { source_time: span.source_time } : {}),
     ...(span.source_target !== undefined ? { source_target: span.source_target } : {}),
     ...(span.delivery_id !== undefined ? { delivery_id: span.delivery_id } : {}),
-    ...(span.label !== undefined ? { label: span.label } : {})
+    ...(span.label !== undefined ? { label: span.label } : {}),
+    ...(span.shared_qualifiers !== undefined ? { shared_qualifiers: span.shared_qualifiers } : {})
   }));
 }
 
