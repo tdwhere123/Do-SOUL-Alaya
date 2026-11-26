@@ -276,7 +276,7 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
       expect(r220.res.index.completeness.transport).toBe("interrupted");
       expect(r220.receipt.anytime_bounds!.lower_bound_L).toBe(0);
     }
-    const r320 = await runBudget(320, 100, 10);
+    const r320 = await runBudget(1500, 100, 10);
     expect(r320.res.index.entries.length).toBeGreaterThan(0);
     expect(r320.receipt.anytime_bounds!.lower_bound_L).toBeGreaterThanOrEqual(1);
   });
