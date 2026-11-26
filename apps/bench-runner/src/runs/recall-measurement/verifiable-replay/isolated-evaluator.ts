@@ -104,9 +104,15 @@ function expandCountUnits(units: readonly string[]): readonly string[] {
   for (const row of units) {
     forms.push(row);
     if (/ies$/iu.test(row)) forms.push(`${row.slice(0, -3)}y`);
+    else if (/(?:ches|shes|xes|zes|ses)$/iu.test(row)) forms.push(row.slice(0, -2));
     else if (/[^s]s$/iu.test(row)) forms.push(row.slice(0, -1));
+    if (/[^aeiou]y$/iu.test(row)) forms.push(`${row.slice(0, -1)}ies`);
+    else if (/(?:ch|sh|x|z|ss)$/iu.test(row)) forms.push(`${row}es`);
+    else if (!/s$/iu.test(row)) forms.push(`${row}s`);
   }
-  return [...new Set(forms)].map((form) => form.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
+  return [...new Set(forms)]
+    .sort((left, right) => right.length - left.length)
+    .map((form) => form.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
 }
 
 function collectClauseCounts(sentences: readonly string[], rubric: StructuredCountRubric): ClauseCountInfo[] {
