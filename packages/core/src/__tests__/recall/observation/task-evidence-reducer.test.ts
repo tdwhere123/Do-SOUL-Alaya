@@ -719,12 +719,21 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
     expect(puExceeded.task_answer_bounds.max).toBe("unbounded");
     expect(puExceeded.certificate_assumptions).toContain("scope_invalidated:prior_uniqueness_exceeded");
 
-    // Round-4 Probe 2: canonical UTC instant key catches "Z" vs ".000Z" same-span contradiction
+    // Round-4 Probe 2 + Final UTC Offset Authority: "Z" vs ".000Z" vs "+08:00" same-span contradiction & invalid offset rejection
     const oRealZ = mustAdmit(catP, "oz1", "cat UniqueA", { effective_at_iso: "2026-01-01T00:00:00Z", realization_state: "realized_current" });
     const oPlanMs = mustAdmit(catP, "oz2", "cat UniqueA", { effective_at_iso: "2026-01-01T00:00:00.000Z", realization_state: "planned_or_hypothetical" });
     const eqSame = admitGroundedEqualityEdge({ edge_id: "eq-zms", left_observation_id: "oz1", right_observation_id: "oz2", epistemic_status: "structural_exact" }, [oRealZ, oPlanMs], [catP]);
     const zmsConflict = reduceTaskEvidence({ contract: baseContract(), observations: [oRealZ, oPlanMs], equality_edges: [eqSame] });
     expect(zmsConflict.semantic_status).toBe("model_conflict");
     expect(zmsConflict.conflicts[0]?.kind).toBe("internal_equality_difference_conflict");
+
+    const oPlanOffset = mustAdmit(catP, "oz3", "cat UniqueA", { effective_at_iso: "2026-01-01T08:00:00+08:00", realization_state: "planned_or_hypothetical" });
+    const eqOffset = admitGroundedEqualityEdge({ edge_id: "eq-off", left_observation_id: "oz1", right_observation_id: "oz3", epistemic_status: "structural_exact" }, [oRealZ, oPlanOffset], [catP]);
+    const offsetConflict = reduceTaskEvidence({ contract: baseContract(), observations: [oRealZ, oPlanOffset], equality_edges: [eqOffset] });
+    expect(offsetConflict.semantic_status).toBe("model_conflict");
+    expect(offsetConflict.conflicts[0]?.kind).toBe("internal_equality_difference_conflict");
+
+    expect(() => mustAdmit(catP, "obad1", "cat UniqueA", { effective_at_iso: "2026-01-01T08:00:00+25:00" })).toThrow();
+    expect(() => mustAdmit(catP, "obad2", "cat UniqueA", { effective_at_iso: "2026-02-30T08:00:00+02:00" })).toThrow();
   });
 });

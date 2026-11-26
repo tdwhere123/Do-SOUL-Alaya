@@ -2,7 +2,7 @@ import {
   GroundedDifferenceEdgeSchema,
   GroundedEqualityEdgeSchema,
   canonicalJson,
-  compareUtcInstants,
+  compareObservationInstants,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
   type GroundedObservation,
@@ -276,9 +276,9 @@ export function validateScopeCertificate(
     overwriteProof.task_revision === contract.task_revision &&
     (contract.objective.kind !== "latest" ||
       contract.objective.as_of_iso === undefined ||
-      (compareUtcInstants(overwriteProof.checked_through_iso, contract.objective.as_of_iso) ?? -1) >= 0) &&
+      (compareObservationInstants(overwriteProof.checked_through_iso, contract.objective.as_of_iso) ?? -1) >= 0) &&
     (flags.maxQualifyingTimestamp === undefined ||
-      (compareUtcInstants(overwriteProof.checked_through_iso, flags.maxQualifyingTimestamp) ?? -1) >= 0);
+      (compareObservationInstants(overwriteProof.checked_through_iso, flags.maxQualifyingTimestamp) ?? -1) >= 0);
 
   return {
     scope_status: exhausted ? "exhausted_under_contract" : "open",

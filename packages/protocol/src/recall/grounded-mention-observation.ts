@@ -5,9 +5,53 @@ import {
   NonEmptyStringSchema,
   NonNegativeIntSchema,
   PositiveIntSchema,
-  compareUtcInstants
+  utcInstantOrderKey
 } from "../shared/schema-primitives.js";
 import { utf8ByteLength } from "../shared/utf8-byte-length.js";
+
+const MINUTE_UTC_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$/u;
+const OFFSET_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?([+-])(\d{2}):(\d{2})$/u;
+const pad2 = (n: number): string => String(n).padStart(2, "0");
+
+/** Normalizes Z or signed ±HH:MM ISO-8601 observation instants into canonical UTC Z form while rejecting invalid dates/offsets. */
+export function normalizeObservationInstantToUtc(value: string): string | undefined {
+  if (typeof value !== "string" || value.length === 0 || value.length > 64) return undefined;
+  if (IsoDatetimeStringSchema.safeParse(value).success) {
+    return MINUTE_UTC_RE.test(value) ? `${value.slice(0, -1)}:00Z` : value;
+  }
+  const m = OFFSET_ISO_RE.exec(value);
+  if (m === null) return undefined;
+  const [, ys, ms, ds, hhs, mms, sss = "00", frac = "", sign, ohs, oms] = m;
+  const y = Number(ys), mo = Number(ms), d = Number(ds), hh = Number(hhs), mm = Number(mms), ss = Number(sss);
+  const offH = Number(ohs), offM = Number(oms);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59 || offH > 23 || offM > 59) return undefined;
+  const localMs = Date.UTC(y, mo - 1, d, hh, mm, ss);
+  const chk = new Date(localMs);
+  if (chk.getUTCFullYear() !== y || chk.getUTCMonth() + 1 !== mo || chk.getUTCDate() !== d ||
+    chk.getUTCHours() !== hh || chk.getUTCMinutes() !== mm || chk.getUTCSeconds() !== ss) return undefined;
+  const utc = new Date(localMs - (sign === "+" ? 1 : -1) * (offH * 3_600_000 + offM * 60_000));
+  const uy = utc.getUTCFullYear();
+  if (uy < 0 || uy > 9999) return undefined;
+  const formatted = `${String(uy).padStart(4, "0")}-${pad2(utc.getUTCMonth() + 1)}-${pad2(utc.getUTCDate())}T${pad2(utc.getUTCHours())}:${pad2(utc.getUTCMinutes())}:${pad2(utc.getUTCSeconds())}${frac.length > 0 ? `.${frac}` : ""}Z`;
+  return IsoDatetimeStringSchema.safeParse(formatted).success ? formatted : undefined;
+}
+
+/** Exact binary-sortable UTC order key across Z and signed-offset observation ISO-8601 instants. */
+export function observationInstantOrderKey(value: string): string | undefined {
+  const utc = normalizeObservationInstantToUtc(value);
+  return utc === undefined ? undefined : utcInstantOrderKey(utc);
+}
+
+/** Compares two observation ISO-8601 instants via UTC normalization (-1, 0, 1, or undefined if invalid). */
+export function compareObservationInstants(left: string, right: string): number | undefined {
+  const l = observationInstantOrderKey(left), r = observationInstantOrderKey(right);
+  return l === undefined || r === undefined ? undefined : l === r ? 0 : l < r ? -1 : 1;
+}
+
+export const ObservationInstantStringSchema = z.string().min(1).max(64).refine(
+  (value) => normalizeObservationInstantToUtc(value) !== undefined,
+  { message: "Invalid observation ISO datetime" }
+);
 
 export const IssuedSpanKindSchema = z.enum(["exposure", "line", "sentence", "clause"]);
 export type IssuedSpanKind = z.infer<typeof IssuedSpanKindSchema>;
@@ -94,7 +138,7 @@ export const TaskObjectiveSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("exact_count") }).strict(),
   z.object({ kind: z.literal("at_least_k"), threshold_k: PositiveIntSchema }).strict(),
   z.object({ kind: z.literal("enumerate") }).strict(),
-  z.object({ kind: z.literal("latest"), as_of_iso: IsoDatetimeStringSchema.optional() }).strict(),
+  z.object({ kind: z.literal("latest"), as_of_iso: ObservationInstantStringSchema.optional() }).strict(),
   z.object({ kind: z.literal("open_qa") }).strict()
 ]);
 export type TaskObjective = z.infer<typeof TaskObjectiveSchema>;
@@ -103,11 +147,11 @@ export const TaskTemporalRequirementSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("any") }).strict(),
   z.object({
     kind: z.literal("within_window"),
-    start_iso: IsoDatetimeStringSchema,
-    end_iso: IsoDatetimeStringSchema,
+    start_iso: ObservationInstantStringSchema,
+    end_iso: ObservationInstantStringSchema,
     interpretation_clock: NonEmptyStringSchema.max(128)
   }).strict().superRefine((value, ctx) => {
-    const cmp = compareUtcInstants(value.start_iso, value.end_iso);
+    const cmp = compareObservationInstants(value.start_iso, value.end_iso);
     if (cmp === undefined || cmp > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "start_iso must be <= end_iso", path: ["end_iso"] });
   })
 ]);
@@ -183,12 +227,9 @@ export type ObservationKind = z.infer<typeof ObservationKindSchema>;
 export const TemporalReadingInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("undated") }).strict(),
   z.object({
-    kind: z.literal("interval"),
-    start_iso: IsoDatetimeStringSchema,
-    end_iso: IsoDatetimeStringSchema,
-    time_span_id: BoundedIdSchema
+    kind: z.literal("interval"), start_iso: ObservationInstantStringSchema, end_iso: ObservationInstantStringSchema, time_span_id: BoundedIdSchema
   }).strict().superRefine((value, ctx) => {
-    const cmp = compareUtcInstants(value.start_iso, value.end_iso);
+    const cmp = compareObservationInstants(value.start_iso, value.end_iso);
     if (cmp === undefined || cmp > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "temporal reading start_iso must be <= end_iso", path: ["end_iso"] });
   })
 ]);
@@ -197,65 +238,39 @@ export type TemporalReadingInput = z.infer<typeof TemporalReadingInputSchema>;
 export const TemporalReadingSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("undated") }).strict(),
   z.object({
-    kind: z.literal("interval"),
-    start_iso: IsoDatetimeStringSchema,
-    end_iso: IsoDatetimeStringSchema,
-    time_span: IssuedSpanEntrySchema
+    kind: z.literal("interval"), start_iso: ObservationInstantStringSchema, end_iso: ObservationInstantStringSchema, time_span: IssuedSpanEntrySchema
   }).strict().superRefine((value, ctx) => {
-    const cmp = compareUtcInstants(value.start_iso, value.end_iso);
+    const cmp = compareObservationInstants(value.start_iso, value.end_iso);
     if (cmp === undefined || cmp > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "temporal reading start_iso must be <= end_iso", path: ["end_iso"] });
   })
 ]);
 export type TemporalReading = z.infer<typeof TemporalReadingSchema>;
 
 export const GroundedObservationInputSchema = z.object({
-  observation_id: BoundedIdSchema,
-  task_revision: BoundedIdSchema.optional(),
-  root_id: BoundedIdSchema,
-  source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema,
-  mention_span_id: BoundedIdSchema,
-  supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
-  caller_quote: z.string().max(65536).optional(),
-  observation_kind: ObservationKindSchema.optional(),
-  canonical_key: BoundedIdSchema.optional(),
-  compatibility_keys: z.array(BoundedIdSchema).max(32).readonly().optional(),
-  subject_match: QualificationTruthSchema,
-  category_match: QualificationTruthSchema,
-  realization_state: ObservationRealizationStateSchema,
-  realization_guard: PremiseGuardExprSchema.optional(),
-  temporal_reading: TemporalReadingInputSchema,
-  state_value: NonEmptyStringSchema.max(1024).optional(),
-  effective_at_iso: IsoDatetimeStringSchema.optional(),
-  recorded_at: z.string().min(1).max(128).optional(),
-  supersedes_observation_id: BoundedIdSchema.optional(),
-  read_target: ObservationReadTargetSchema.optional()
+  observation_id: BoundedIdSchema, task_revision: BoundedIdSchema.optional(),
+  root_id: BoundedIdSchema, source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
+  mention_span_id: BoundedIdSchema, supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
+  caller_quote: z.string().max(65536).optional(), observation_kind: ObservationKindSchema.optional(),
+  canonical_key: BoundedIdSchema.optional(), compatibility_keys: z.array(BoundedIdSchema).max(32).readonly().optional(),
+  subject_match: QualificationTruthSchema, category_match: QualificationTruthSchema,
+  realization_state: ObservationRealizationStateSchema, realization_guard: PremiseGuardExprSchema.optional(),
+  temporal_reading: TemporalReadingInputSchema, state_value: NonEmptyStringSchema.max(1024).optional(),
+  effective_at_iso: ObservationInstantStringSchema.optional(), recorded_at: z.string().min(1).max(128).optional(),
+  supersedes_observation_id: BoundedIdSchema.optional(), read_target: ObservationReadTargetSchema.optional()
 }).strict();
 export type GroundedObservationInput = z.infer<typeof GroundedObservationInputSchema>;
 
 export const GroundedObservationSchema = z.object({
-  observation_id: BoundedIdSchema,
-  task_revision: BoundedIdSchema.optional(),
-  workspace_id: BoundedIdSchema,
-  root_id: BoundedIdSchema,
-  source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema,
-  mention_span: IssuedSpanEntrySchema,
-  supporting_spans: z.array(IssuedSpanEntrySchema).max(32).readonly(),
-  verbatim_text: NonEmptyStringSchema,
-  observation_kind: ObservationKindSchema,
-  canonical_key: BoundedIdSchema.optional(),
-  compatibility_keys: z.array(BoundedIdSchema).max(32).readonly(),
-  subject_match: QualificationTruthSchema,
-  category_match: QualificationTruthSchema,
-  realization_state: ObservationRealizationStateSchema,
-  realization_guard: PremiseGuardExprSchema.optional(),
-  temporal_reading: TemporalReadingSchema,
-  state_value: NonEmptyStringSchema.max(1024).optional(),
-  effective_at_iso: IsoDatetimeStringSchema.optional(),
-  recorded_at: z.string().min(1).max(128).optional(),
-  supersedes_observation_id: BoundedIdSchema.optional(),
-  read_target: ObservationReadTargetSchema.optional()
+  observation_id: BoundedIdSchema, task_revision: BoundedIdSchema.optional(), workspace_id: BoundedIdSchema,
+  root_id: BoundedIdSchema, source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
+  mention_span: IssuedSpanEntrySchema, supporting_spans: z.array(IssuedSpanEntrySchema).max(32).readonly(),
+  verbatim_text: NonEmptyStringSchema, observation_kind: ObservationKindSchema,
+  canonical_key: BoundedIdSchema.optional(), compatibility_keys: z.array(BoundedIdSchema).max(32).readonly(),
+  subject_match: QualificationTruthSchema, category_match: QualificationTruthSchema,
+  realization_state: ObservationRealizationStateSchema, realization_guard: PremiseGuardExprSchema.optional(),
+  temporal_reading: TemporalReadingSchema, state_value: NonEmptyStringSchema.max(1024).optional(),
+  effective_at_iso: ObservationInstantStringSchema.optional(), recorded_at: z.string().min(1).max(128).optional(),
+  supersedes_observation_id: BoundedIdSchema.optional(), read_target: ObservationReadTargetSchema.optional()
 }).strict();
 export type GroundedObservation = z.infer<typeof GroundedObservationSchema>;
 
@@ -324,7 +339,7 @@ export const PriorUniquenessInvariantSchema = z.object({
 export type PriorUniquenessInvariant = z.infer<typeof PriorUniquenessInvariantSchema>;
 
 export const OverwriteWindowClosedProofSchema = z.object({
-  checked_through_iso: IsoDatetimeStringSchema,
+  checked_through_iso: ObservationInstantStringSchema,
   task_revision: BoundedIdSchema
 }).strict();
 export type OverwriteWindowClosedProof = z.infer<typeof OverwriteWindowClosedProofSchema>;
@@ -413,31 +428,19 @@ export const PhysicalByteIntervalSchema = z.object({
 export type PhysicalByteInterval = z.infer<typeof PhysicalByteIntervalSchema>;
 
 export const PackCandidatePassageSchema = z.object({
-  candidate_id: BoundedIdSchema,
-  root_id: BoundedIdSchema,
-  source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema,
-  label: z.string().min(1).max(64).optional(),
-  intervals: z.array(PhysicalByteIntervalSchema).min(1).max(64).readonly(),
-  framing_bytes: NonNegativeIntSchema.optional(),
-  unlocked_component_ids: z.array(BoundedIdSchema).max(64).readonly(),
-  obligation_ids: z.array(BoundedIdSchema).max(64).readonly(),
-  access_position: NonNegativeIntSchema
+  candidate_id: BoundedIdSchema, root_id: BoundedIdSchema, source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
+  label: z.string().min(1).max(64).optional(), intervals: z.array(PhysicalByteIntervalSchema).min(1).max(64).readonly(),
+  framing_bytes: NonNegativeIntSchema.optional(), unlocked_component_ids: z.array(BoundedIdSchema).max(64).readonly(),
+  obligation_ids: z.array(BoundedIdSchema).max(64).readonly(), access_position: NonNegativeIntSchema
 }).strict();
 export type PackCandidatePassage = z.infer<typeof PackCandidatePassageSchema>;
 
 export type PackSelectionResult = Readonly<{
   status: "optimal" | "incumbent_retained_on_exhaustion";
-  selected_candidate_ids: readonly string[];
-  selected_roots: readonly string[];
-  total_slots: number;
-  total_interval_union_bytes: number;
-  covered_obligations: readonly string[];
-  unlocked_component_count: number;
-  certified_min_distinct: number;
-  certified_max_distinct: number;
-  search_nodes_visited: number;
-  used_incumbent_fallback: boolean;
+  selected_candidate_ids: readonly string[]; selected_roots: readonly string[];
+  total_slots: number; total_interval_union_bytes: number; covered_obligations: readonly string[];
+  unlocked_component_count: number; certified_min_distinct: number; certified_max_distinct: number;
+  search_nodes_visited: number; used_incumbent_fallback: boolean;
 }>;
 
 export const MissingDistinctionSchema = z.enum([

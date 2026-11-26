@@ -154,6 +154,7 @@ function bruteForcePackOracle(
     equality_edges?: readonly GroundedEqualityEdge[];
     difference_edges?: readonly GroundedDifferenceEdge[];
     guard_constraints?: readonly GuardConstraint[];
+    candidate_observation_ids?: ReadonlyMap<string, readonly string[]>;
   }
 ): { bestIds: string[]; scoreKey: number[] } {
   let bestIds: string[] = [];
@@ -192,9 +193,13 @@ function bruteForcePackOracle(
     const accessSum = picked.reduce((acc, c) => acc + c.access_position, 0);
     let key: number[];
     if (taskContext) {
+      const allowed = taskContext.candidate_observation_ids === undefined
+        ? null
+        : new Set(picked.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
+      const scopedObs = allowed === null ? taskContext.observations : taskContext.observations.filter((o) => allowed.has(o.observation_id));
       const red = reduceTaskEvidence({
         contract: taskContext.contract,
-        observations: taskContext.observations,
+        observations: scopedObs,
         equality_edges: taskContext.equality_edges ?? [],
         difference_edges: taskContext.difference_edges ?? [],
         guard_constraints: taskContext.guard_constraints ?? [],
@@ -689,15 +694,50 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     let seed = 421337;
     const nextRand = (): number => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
     const objectives = [{ kind: "exact_count" }, { kind: "at_least_k", threshold_k: 2 }, { kind: "enumerate" }, { kind: "latest" }] as const;
-    for (let trial = 0; trial < 8; trial += 1) {
+    for (let trial = 0; trial < 12; trial += 1) {
       const subset = splitCands.filter((_, idx) => idx === 0 || idx === 3 || nextRand() > 0.25);
       const maxSlots = 2 + Math.floor(nextRand() * 2);
       const maxBytes = 25 + Math.floor(nextRand() * 45);
       const objective = objectives[trial % objectives.length]!;
-      const ctx = { contract: contractFor(objective), observations: [pA2, pB, obsInc], equality_edges: [eqSplit] };
+      // Split candidate_observation_ids independently of intervals on odd trials
+      const candObsIds = trial % 2 === 1
+        ? new Map<string, readonly string[]>([
+            ["pair", nextRand() > 0.5 ? ["pa"] : ["pb"]],
+            ["wit-1", ["pa", "pb"]],
+            ["wit-2", []],
+            ["inc", ["pi"]]
+          ])
+        : undefined;
+      const ctx = { contract: contractFor(objective), observations: [pA2, pB, obsInc], equality_edges: [eqSplit], ...(candObsIds === undefined ? {} : { candidate_observation_ids: candObsIds }) };
       const got = selectJointIntervalUnionPack({ candidates: subset, max_slots: maxSlots, max_source_bytes: maxBytes, task_context: ctx, meter: meter() });
       const oracle = bruteForcePackOracle(subset, maxSlots, maxBytes, ctx);
       expect([...got.selected_candidate_ids].sort()).toEqual(oracle.bestIds);
+    }
+
+    // Final Probe 1: split nomination (cand A nominates o with disjoint 1 B range, cand B supplies o's 5 B bytes, cand_obs(B)=[]) beats 14 B incumbent
+    const expNom = makeExp("r-nom", "cat O");
+    const catNom = catWith(expNom, ["cat O"]);
+    const obsO = admitObs(catNom, "o-split", "cat O");
+    const expInc14 = makeExp("r-inc14", "cat Inc14 size");
+    const catInc14 = catWith(expInc14, ["cat Inc14"]);
+    const obsInc14 = admitObs(catInc14, "o-inc14", "cat Inc14");
+    const nomCands: PackCandidatePassage[] = [
+      { candidate_id: "A-nom", root_id: "r-nom-meta", source_version: "v1", content_digest: "dig-meta", intervals: [{ root_id: "r-meta", source_version: "v1", content_digest: "dig-meta", start_byte: 0, end_byte: 1 }], unlocked_component_ids: [], obligation_ids: [], access_position: 0 },
+      { candidate_id: "B-bytes", root_id: "r-nom", source_version: "v1", content_digest: "dig-r-nom", intervals: [{ root_id: "r-nom", source_version: "v1", content_digest: "dig-r-nom", start_byte: 0, end_byte: 5 }], unlocked_component_ids: [], obligation_ids: [], access_position: 1 },
+      { candidate_id: "C-inc14", root_id: "r-inc14", source_version: "v1", content_digest: "dig-r-inc14", intervals: [{ root_id: "r-inc14", source_version: "v1", content_digest: "dig-r-inc14", start_byte: 0, end_byte: 14 }], unlocked_component_ids: [], obligation_ids: [], access_position: 2 }
+    ];
+    const nomMap = new Map<string, readonly string[]>([
+      ["A-nom", ["o-split"]],
+      ["B-bytes", []],
+      ["C-inc14", ["o-inc14"]]
+    ]);
+    for (const objective of [{ kind: "at_least_k", threshold_k: 1 }, { kind: "exact_count" }, { kind: "enumerate" }] as const) {
+      const ctx = { contract: contractFor(objective), observations: [obsO, obsInc14], candidate_observation_ids: nomMap };
+      const sel = selectJointIntervalUnionPack({ candidates: nomCands, max_slots: 2, max_source_bytes: 20, task_context: ctx, meter: meter() });
+      const oracle = bruteForcePackOracle(nomCands, 2, 20, ctx);
+      expect([...sel.selected_candidate_ids].sort()).toEqual(oracle.bestIds);
+      expect([...sel.selected_candidate_ids].sort()).toEqual(["A-nom", "B-bytes"]);
+      expect(sel.total_interval_union_bytes).toBe(6);
     }
   });
 });

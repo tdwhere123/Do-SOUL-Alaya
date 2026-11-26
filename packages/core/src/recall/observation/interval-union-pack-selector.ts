@@ -258,8 +258,10 @@ function upperGainForCandidate(candidate: PackCandidatePassage, taskContext: Pac
   let potential = 0;
   for (const obs of taskContext.observations) {
     if (obs.observation_kind !== "instance_mention") continue;
-    if (mappedSet !== undefined && !mappedSet.has(obs.observation_id)) continue;
-    if (obsSpansOverlapMerged(obs, merged)) potential += 1;
+    const matches = mappedSet === undefined
+      ? obsSpansOverlapMerged(obs, merged)
+      : (mappedSet.has(obs.observation_id) || obsSpansOverlapMerged(obs, merged));
+    if (matches) potential += 1;
   }
   for (const eq of taskContext.equality_edges ?? []) {
     if (eq.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
@@ -335,7 +337,12 @@ function computeMaxPossibleMin(
   const coverableIds = new Set(coverableObs.map((o) => o.observation_id));
   const allSpansCovered = (spans: readonly IssuedSpanEntry[], merged: MergedVersionedIntervalMap): boolean =>
     spans.every((s) => isSpanPhysicallyCovered(s, merged));
-  const newlyCoverable = coverableObs.filter((o) => !isObservationPhysicallyCovered(o, currentMerged));
+  const currentAllowedIds = taskContext.candidate_observation_ids === undefined
+    ? null
+    : new Set(current.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
+  const isCurrentlyVisible = (o: GroundedObservation): boolean =>
+    (currentAllowedIds === null || currentAllowedIds.has(o.observation_id)) && isObservationPhysicallyCovered(o, currentMerged);
+  const newlyCoverable = coverableObs.filter((o) => !isCurrentlyVisible(o));
   const newObsIds = new Set(newlyCoverable.map((o) => o.observation_id));
 
   const hasNewEdgeOrGuard =
@@ -352,9 +359,11 @@ function computeMaxPossibleMin(
 
   const overlapGains = remaining.map((c) => {
     const cMerged = mergeVersionedPhysicalIntervals(c.intervals);
-    const mapped = taskContext.candidate_observation_ids?.get(c.candidate_id);
-    const mappedSet = mapped === undefined ? null : new Set(mapped);
-    return newlyCoverable.filter((o) => (mappedSet === null || mappedSet.has(o.observation_id)) && obsSpansOverlapMerged(o, cMerged)).length;
+    if (taskContext.candidate_observation_ids === undefined) {
+      return newlyCoverable.filter((o) => obsSpansOverlapMerged(o, cMerged)).length;
+    }
+    const mappedSet = new Set(taskContext.candidate_observation_ids.get(c.candidate_id) ?? []);
+    return newlyCoverable.filter((o) => mappedSet.has(o.observation_id) || obsSpansOverlapMerged(o, cMerged)).length;
   }).sort((a, b) => b - a);
   return Math.min(coverableObs.length, baseMin + overlapGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0));
 }

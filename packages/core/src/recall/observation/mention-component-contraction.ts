@@ -1,6 +1,6 @@
 import {
-  compareUtcInstants,
-  utcInstantOrderKey,
+  compareObservationInstants,
+  observationInstantOrderKey,
   type EvidenceConflictRecord,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
@@ -46,10 +46,10 @@ export type ComponentEvaluation = Readonly<{
 export function evaluateTemporalReading(reading: TemporalReading, requirement: TaskTemporalRequirement): TemporalWindowStatus {
   if (requirement.kind === "any") return reading.kind === "undated" ? "undated" : "within_window";
   if (reading.kind === "undated") return "undated";
-  const startVsWinStart = compareUtcInstants(reading.start_iso, requirement.start_iso);
-  const endVsWinEnd = compareUtcInstants(reading.end_iso, requirement.end_iso);
-  const endVsWinStart = compareUtcInstants(reading.end_iso, requirement.start_iso);
-  const startVsWinEnd = compareUtcInstants(reading.start_iso, requirement.end_iso);
+  const startVsWinStart = compareObservationInstants(reading.start_iso, requirement.start_iso);
+  const endVsWinEnd = compareObservationInstants(reading.end_iso, requirement.end_iso);
+  const endVsWinStart = compareObservationInstants(reading.end_iso, requirement.start_iso);
+  const startVsWinEnd = compareObservationInstants(reading.start_iso, requirement.end_iso);
   if (startVsWinStart === undefined || endVsWinEnd === undefined || endVsWinStart === undefined || startVsWinEnd === undefined) {
     return "undated";
   }
@@ -107,9 +107,9 @@ export function sameSpanInstantKey(obs: GroundedObservation): string {
   const s = obs.mention_span;
   const ts = observationTimestamp(obs);
   const timeKey = ts !== undefined
-    ? `inst:${String(utcInstantOrderKey(ts)!)}`
+    ? `inst:${String(observationInstantOrderKey(ts)!)}`
     : obs.temporal_reading.kind === "interval"
-      ? `iv:${String(utcInstantOrderKey(obs.temporal_reading.start_iso) ?? obs.temporal_reading.start_iso)}..${String(utcInstantOrderKey(obs.temporal_reading.end_iso) ?? obs.temporal_reading.end_iso)}`
+      ? `iv:${String(observationInstantOrderKey(obs.temporal_reading.start_iso) ?? obs.temporal_reading.start_iso)}..${String(observationInstantOrderKey(obs.temporal_reading.end_iso) ?? obs.temporal_reading.end_iso)}`
       : "undated";
   return `${obs.workspace_id}\0${s.root_id}\0${s.source_version}\0${s.content_digest}\0${s.abs_start}:${s.abs_end}\0${timeKey}`;
 }
@@ -118,7 +118,7 @@ export function sameSpanInstantKey(obs: GroundedObservation): string {
 function observationTimestamp(obs: Pick<GroundedObservation, "effective_at_iso" | "recorded_at">): string | undefined {
   const candidate = obs.effective_at_iso ?? obs.recorded_at;
   if (candidate === undefined) return undefined;
-  return utcInstantOrderKey(candidate) === undefined ? undefined : candidate;
+  return observationInstantOrderKey(candidate) === undefined ? undefined : candidate;
 }
 
 /** Partitions observations into connected components under active equality edges. */
@@ -299,7 +299,7 @@ function detectSameEntityStateEvolution(
       const right = group[j]!;
       const lt = observationTimestamp(left);
       const rt = observationTimestamp(right);
-      if (lt === undefined || rt === undefined || compareUtcInstants(lt, rt) === 0) continue;
+      if (lt === undefined || rt === undefined || compareObservationInstants(lt, rt) === 0) continue;
       if (left.state_value !== undefined && right.state_value !== undefined && left.state_value !== right.state_value) {
         conflicts.push({
           kind: "state_evolution_candidate",
@@ -438,17 +438,17 @@ export function evaluateWorldLatest(
     const q = evaluateSingleObservationQualification(obs, contract, ctx);
     if (q === "false") continue;
     const ts = observationTimestamp(obs);
-    if (ts !== undefined && asOf !== undefined && (compareUtcInstants(ts, asOf) ?? 1) > 0) continue;
+    if (ts !== undefined && asOf !== undefined && (compareObservationInstants(ts, asOf) ?? 1) > 0) continue;
     if (q === "true" && ts !== undefined) definiteTimed.push({ obs, ts });
     else undatedOrUnknown.push({ obs, ...(ts === undefined ? {} : { ts }) });
   }
   if (definiteTimed.length === 0) return { stateValue: null, blockedByUnknown: undatedOrUnknown.length > 0, tieIds: [] };
 
   let maxTs = definiteTimed[0]!.ts;
-  for (const item of definiteTimed) if ((compareUtcInstants(item.ts, maxTs) ?? 0) > 0) maxTs = item.ts;
+  for (const item of definiteTimed) if ((compareObservationInstants(item.ts, maxTs) ?? 0) > 0) maxTs = item.ts;
 
-  const blockedByUnknown = undatedOrUnknown.some((u) => u.ts === undefined || (compareUtcInstants(u.ts, maxTs) ?? 0) >= 0);
-  const atMax = definiteTimed.filter((item) => compareUtcInstants(item.ts, maxTs) === 0);
+  const blockedByUnknown = undatedOrUnknown.some((u) => u.ts === undefined || (compareObservationInstants(u.ts, maxTs) ?? 0) >= 0);
+  const atMax = definiteTimed.filter((item) => compareObservationInstants(item.ts, maxTs) === 0);
   const supersededIds = new Set(atMax.flatMap((item) => (item.obs.supersedes_observation_id ? [item.obs.supersedes_observation_id] : [])));
   const winners = atMax.filter((item) => !supersededIds.has(item.obs.observation_id));
   if (winners.some((item) => item.obs.state_value === undefined)) return { stateValue: null, blockedByUnknown: true, tieIds: [] };
@@ -464,8 +464,8 @@ export function findMaxTimestamp(observations: readonly GroundedObservation[], c
   for (const obs of observations) {
     const ts = observationTimestamp(obs);
     if (ts === undefined) continue;
-    if (asOf !== undefined && (compareUtcInstants(ts, asOf) ?? 1) > 0) continue;
-    if (maxTs === undefined || (compareUtcInstants(ts, maxTs) ?? 0) > 0) maxTs = ts;
+    if (asOf !== undefined && (compareObservationInstants(ts, asOf) ?? 1) > 0) continue;
+    if (maxTs === undefined || (compareObservationInstants(ts, maxTs) ?? 0) > 0) maxTs = ts;
   }
   return maxTs;
 }
