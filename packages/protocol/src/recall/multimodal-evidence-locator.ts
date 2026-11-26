@@ -79,8 +79,15 @@ export const MultimodalSourcePinSchema = z.object({
   source_version: BoundedIdSchema,
   content_digest: BoundedIdSchema,
   expected_clock_rate_hz: z.number().finite().positive().optional(),
+  expected_image_width: PositiveIntSchema.optional(),
+  expected_image_height: PositiveIntSchema.optional(),
+  expected_total_frames: PositiveIntSchema.optional(),
   required_reference_edges: z.array(z.tuple([NonNegativeIntSchema, NonNegativeIntSchema]).readonly()).readonly().optional()
-}).strict();
+}).strict().superRefine((v, ctx) => {
+  if ((v.expected_image_width === undefined) !== (v.expected_image_height === undefined)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "expected_image_width and expected_image_height must be set together", path: ["expected_image_width"] });
+  }
+});
 export type MultimodalSourcePin = z.infer<typeof MultimodalSourcePinSchema>;
 
 export const MultimodalBundleItemSchema = z.object({
@@ -152,11 +159,18 @@ export const OutOfTreeExplorationSafetyInputSchema = z.object({
   remaining_horizon_h: NonNegativeIntSchema,
   backup_tree_depth_d_t: NonNegativeIntSchema,
   backup_tree_supremum_H_t: z.array(NonNegativeFiniteNumberSchema).min(1).readonly(),
+  backup_tree: z.object({
+    root_id: BoundedIdSchema,
+    nodes: z.array(z.object({ node_id: BoundedIdSchema, step_cost: z.array(NonNegativeFiniteNumberSchema).min(1).readonly(), child_ids: z.array(BoundedIdSchema).min(1).readonly() }).strict()).readonly(),
+    leaves: z.array(z.object({ leaf_id: BoundedIdSchema, terminal_cost: z.array(NonNegativeFiniteNumberSchema).min(1).readonly() }).strict()).min(1).readonly()
+  }).strict().optional(),
   exploration_outcomes: z.array(ExplorationOutcomeStepSchema).min(1).readonly()
 }).strict().superRefine((v, ctx) => {
   const dim = v.budget_B.length;
   if (v.spent_W_t.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "spent_W_t dimension must match budget_B", path: ["spent_W_t"] });
   if (v.backup_tree_supremum_H_t.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "backup_tree_supremum_H_t dimension must match budget_B", path: ["backup_tree_supremum_H_t"] });
+  v.backup_tree?.nodes.forEach((n, i) => { if (n.step_cost.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "backup_tree node step_cost dimension must match budget_B", path: ["backup_tree", "nodes", i] }); });
+  v.backup_tree?.leaves.forEach((l, i) => { if (l.terminal_cost.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "backup_tree leaf terminal_cost dimension must match budget_B", path: ["backup_tree", "leaves", i] }); });
   v.exploration_outcomes.forEach((o, i) => {
     if (o.step_cost_delta.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "step_cost_delta dimension must match budget_B", path: ["exploration_outcomes", i, "step_cost_delta"] });
     if (o.post_spent_W !== undefined && o.post_spent_W.length !== dim) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "post_spent_W dimension must match budget_B", path: ["exploration_outcomes", i, "post_spent_W"] });

@@ -10,7 +10,6 @@ import { CoreError } from "../../shared/errors.js";
 import { isObservationPhysicallyCovered, mergeVersionedPhysicalIntervals } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
 import type { DirectoryClueEntry } from "./task-gap-operator.js";
-
 export type MultimodalObservationRequirement = Readonly<{
   observation_id: string; required_locator?: TypedEvidenceLocator; required_min_scale_permille?: number;
   expected_clock_rate_hz?: number; required_reference_edges?: readonly (readonly [number, number])[];
@@ -32,14 +31,12 @@ export type OutOfTreeExplorationSafetyResult = Readonly<{
   safe: boolean; violation_codes: readonly string[]; violations: readonly ExplorationSafetyViolation[];
   max_step_cost_delta: readonly number[]; reserved_total: readonly number[];
 }>;
-
 const CROP = "scope_invalidated:crop_truncated", CLOCK = "scope_invalidated:clock_or_reference_closure_broken";
 const SNAP = "scope_invalidated:snapshot_pin_mismatch", LOSSY = "scope_invalidated:lossy_projection_without_fallback";
 const UNCOV = "scope_invalidated:uncovered_observations", RES = "scope_invalidated:resolution_degraded";
-const INCOMP = "scope_invalidated:incomplete_multimodal_domain";
+const INCOMP = "scope_invalidated:incomplete_multimodal_domain", TREE = "exploration_unsafe:backup_tree_unverified";
 const rootPinKey = (ws: string, rootId: string, ver?: string, dig?: string): string =>
   ver === undefined ? `${ws}\0${rootId}` : `${ws}\0${rootId}\0${ver}\0${dig}`;
-
 function computeReferenceClosure(
   startFrame: number, endFrame: number, totalFrames: number, edges: readonly (readonly [number, number])[]
 ): ReadonlySet<number> {
@@ -66,10 +63,8 @@ function computeReferenceClosure(
   }
   return closure;
 }
-
 const listedTargets = (item: MultimodalBundleItem, reqs: readonly MultimodalObservationRequirement[]): TypedEvidenceLocator[] =>
   [item.required_target_locator, ...reqs.map((r) => r.required_locator)].filter((t): t is TypedEvidenceLocator => t !== undefined);
-
 function checkImageCropItem(
   loc: ImageCropLocator, item: MultimodalBundleItem, reqs: readonly MultimodalObservationRequirement[], reasons: string[]
 ): boolean {
@@ -83,9 +78,7 @@ function checkImageCropItem(
   }
   return true;
 }
-
 type VideoCheckResult = Readonly<{ ok: false }> | Readonly<{ ok: true; missingPreds: readonly number[]; deliveredFrames: readonly number[] }>;
-
 function checkVideoSegmentItem(
   loc: VideoSegmentLocator, item: MultimodalBundleItem, pin: MultimodalSourcePin | undefined,
   reqs: readonly MultimodalObservationRequirement[], reasons: string[]
@@ -113,11 +106,7 @@ function checkVideoSegmentItem(
   return { ok: true, missingPreds: [...requiredClosure].filter((f) => f < loc.start_frame || f >= loc.end_frame),
     deliveredFrames: Array.from({ length: loc.end_frame - loc.start_frame }, (_, i) => loc.start_frame + i) };
 }
-
-type PhysicalItemResult = Readonly<{
-  ok: boolean; effectiveLocator?: TypedEvidenceLocator; missingVideoPreds?: readonly number[]; deliveredVideoFrames?: readonly number[];
-}>;
-
+type PhysicalItemResult = Readonly<{ ok: boolean; effectiveLocator?: TypedEvidenceLocator; missingVideoPreds?: readonly number[]; deliveredVideoFrames?: readonly number[] }>;
 function verifyItemPhysical(
   item: MultimodalBundleItem, bundleWorkspace: string, obs: GroundedObservation | undefined,
   pin: MultimodalSourcePin | undefined, reqs: readonly MultimodalObservationRequirement[],
@@ -143,21 +132,19 @@ function verifyItemPhysical(
   }
   return { ok: true, effectiveLocator: effectiveLoc };
 }
-
 const spanInterval = (span: IssuedSpanEntry, workspaceId?: string): PhysicalByteInterval => ({
   ...(workspaceId === undefined && span.workspace_id === undefined ? {} : { workspace_id: span.workspace_id ?? workspaceId }),
   root_id: span.root_id, source_version: span.source_version, content_digest: span.content_digest,
   start_byte: span.abs_start, end_byte: span.abs_end
 });
 const collectObsIntervals = (obs: GroundedObservation, validLocs: readonly TypedEvidenceLocator[]): PhysicalByteInterval[] =>
-  validLocs.flatMap((loc) => loc.modality !== "text_utf8_span" ? [] : [{
-    workspace_id: obs.workspace_id, root_id: obs.root_id, source_version: obs.source_version, content_digest: obs.content_digest,
-    start_byte: loc.start_byte, end_byte: loc.end_byte
-  }]);
+  validLocs.flatMap((loc) => loc.modality === "text_utf8_span"
+    ? [{ workspace_id: obs.workspace_id, root_id: obs.root_id, source_version: obs.source_version, content_digest: obs.content_digest, start_byte: loc.start_byte, end_byte: loc.end_byte }]
+    : [spanInterval(obs.mention_span, obs.workspace_id), ...obs.supporting_spans.map((s) => spanInterval(s, obs.workspace_id)),
+      ...(obs.temporal_reading.kind === "interval" ? [spanInterval(obs.temporal_reading.time_span, obs.workspace_id)] : [])]);
 const spanKey = (
   s: Pick<IssuedSpanEntry, "workspace_id" | "root_id" | "source_version" | "content_digest" | "abs_start" | "abs_end">, ws: string
 ): string => `${s.workspace_id ?? ws}\0${s.root_id}\0${s.source_version}\0${s.content_digest}\0${s.abs_start}\0${s.abs_end}`;
-
 function isFullImageDomainCovered(crops: readonly ImageCropLocator[], w: number, h: number): boolean {
   if (crops.length === 0 || w <= 0 || h <= 0) return false;
   const xs = new Set<number>([0, w]), ys = new Set<number>([0, h]);
@@ -175,14 +162,10 @@ function isFullImageDomainCovered(crops: readonly ImageCropLocator[], w: number,
   }
   return true;
 }
-const isFullVideoDomainCovered = (expectedTotal: number, frames: ReadonlySet<number>): boolean => {
-  if (expectedTotal <= 0 || frames.size < expectedTotal) return false;
-  for (let f = 0; f < expectedTotal; f += 1) if (!frames.has(f)) return false;
-  return true;
-};
-
-type RootDomain = { modality?: TypedEvidenceLocator["modality"]; w?: number; h?: number; frames?: number; reason?: string };
-function absorbLocator(d: RootDomain, loc: TypedEvidenceLocator | undefined): void {
+const isFullVideoDomainCovered = (expectedTotal: number, frames: ReadonlySet<number>): boolean =>
+  expectedTotal > 0 && frames.size >= expectedTotal && Array.from({ length: expectedTotal }, (_, f) => frames.has(f)).every(Boolean);
+type RootDomain = { modality?: TypedEvidenceLocator["modality"]; w?: number; h?: number; frames?: number; reason?: string; authoritative?: boolean };
+function absorbLocator(d: RootDomain, loc: TypedEvidenceLocator | undefined, auth = false): void {
   if (loc === undefined) return;
   if (loc.modality === "text_utf8_span") {
     if (d.modality === "image_crop" || d.modality === "video_segment") d.reason ??= d.modality === "image_crop" ? CROP : CLOCK;
@@ -199,11 +182,23 @@ function absorbLocator(d: RootDomain, loc: TypedEvidenceLocator | undefined): vo
     if (d.frames !== undefined && d.frames !== loc.total_frames) d.reason ??= CLOCK;
     d.frames ??= loc.total_frames;
   }
+  if (auth) d.authoritative = true;
 }
 function buildRootDomains(input: VerifyMultimodalBundleInput, bundle: MultimodalEvidenceBundle): Map<string, RootDomain> {
   const domains = new Map<string, RootDomain>();
   const of = (k: string): RootDomain => { const d = domains.get(k) ?? {}; domains.set(k, d); return d; };
-  for (const exp of input.exposures ?? []) if (exp.locator !== undefined && exp.locator.modality !== "text_utf8_span") absorbLocator(of(rootPinKey(exp.workspace_id, exp.root_id, exp.source_version, exp.content_digest)), exp.locator);
+  for (const exp of input.exposures ?? []) if (exp.locator !== undefined && exp.locator.modality !== "text_utf8_span") absorbLocator(of(rootPinKey(exp.workspace_id, exp.root_id, exp.source_version, exp.content_digest)), exp.locator, true);
+  for (const p of bundle.pinned_sources ?? []) {
+    const d = of(rootPinKey(p.workspace_id ?? bundle.workspace_id, p.root_id, p.source_version, p.content_digest));
+    if (p.expected_image_width !== undefined && p.expected_image_height !== undefined) {
+      if (d.w !== undefined && (d.w !== p.expected_image_width || d.h !== p.expected_image_height)) d.reason ??= CROP; else d.modality ??= "image_crop";
+      d.w ??= p.expected_image_width; d.h ??= p.expected_image_height; d.authoritative = true;
+    }
+    if (p.expected_total_frames !== undefined) {
+      if (d.frames !== undefined && d.frames !== p.expected_total_frames) d.reason ??= CLOCK; else d.modality ??= "video_segment";
+      d.frames ??= p.expected_total_frames; d.authoritative = true;
+    }
+  }
   for (const item of bundle.items) {
     const d = of(rootPinKey(item.workspace_id ?? bundle.workspace_id, item.root_id, item.source_version, item.content_digest));
     absorbLocator(d, item.locator); absorbLocator(d, item.raw_fallback_locator); absorbLocator(d, item.required_target_locator);
@@ -226,15 +221,14 @@ function mergePinnedSources(
     const head = g[0]!, edges: (readonly [number, number])[] = [];
     for (const p of g) {
       if (p.source_version !== head.source_version || p.content_digest !== head.content_digest) { invalidations.push(SNAP); failedPinKeys.set(k, SNAP); }
-      if (p.expected_clock_rate_hz !== head.expected_clock_rate_hz) { invalidations.push(CLOCK); failedPinKeys.set(k, failedPinKeys.get(k) ?? CLOCK); }
+      if (p.expected_clock_rate_hz !== head.expected_clock_rate_hz || p.expected_total_frames !== head.expected_total_frames) { invalidations.push(CLOCK); failedPinKeys.set(k, failedPinKeys.get(k) ?? CLOCK); }
+      if (p.expected_image_width !== head.expected_image_width || p.expected_image_height !== head.expected_image_height) { invalidations.push(CROP); failedPinKeys.set(k, failedPinKeys.get(k) ?? CROP); }
       edges.push(...(p.required_reference_edges ?? []));
     }
     out.set(k, edges.length === 0 ? head : { ...head, required_reference_edges: edges });
   }
   return out;
 }
-
-/** Verifies multimodal delivery fidelity/containment/closure and delegates semantic reduction to `reduceTaskEvidence`. */
 export function verifyMultimodalBundleSufficiency(input: VerifyMultimodalBundleInput): MultimodalBundleVerificationResult {
   const bundle = MultimodalEvidenceBundleSchema.parse(input.bundle);
   const { recoverableIds, unrecoverableIds, invalidations, deliveredIntervals, recoverableObs } = collectBundleDeliveries(input, bundle);
@@ -259,17 +253,13 @@ export function verifyMultimodalBundleSufficiency(input: VerifyMultimodalBundleI
     recoverable_observation_ids: recoverableIds, unrecoverable_observation_ids: unrecoverableIds, invalidation_reasons: uniqueInvalidations
   };
 }
-
 type ObsCheckState = { obs: GroundedObservation; obsRootKey: string; obsReasons: string[]; validLocs: TypedEvidenceLocator[] };
 type PendingVideoCheck = { rKey: string; loc: VideoSegmentLocator; deliveredFrames: readonly number[]; missingPreds: readonly number[]; obsState?: ObsCheckState };
 type NonTextMaps = { roots: Set<string>; crops: Map<string, ImageCropLocator[]>; videos: Map<string, VideoSegmentLocator[]>; frames: Map<string, Set<number>> };
-
 function recordLocAndFrames(maps: NonTextMaps, rKey: string, loc: TypedEvidenceLocator, frames?: readonly number[]): void {
   if (frames !== undefined) { const set = maps.frames.get(rKey) ?? new Set<number>(); frames.forEach((f) => set.add(f)); maps.frames.set(rKey, set); }
-  if (loc.modality === "text_utf8_span") return;
-  maps.roots.add(rKey);
-  if (loc.modality === "image_crop") { const list = maps.crops.get(rKey) ?? []; list.push(loc); maps.crops.set(rKey, list); }
-  else { const list = maps.videos.get(rKey) ?? []; list.push(loc); maps.videos.set(rKey, list); }
+  if (loc.modality === "image_crop") { maps.roots.add(rKey); const list = maps.crops.get(rKey) ?? []; list.push(loc); maps.crops.set(rKey, list); }
+  else if (loc.modality === "video_segment") { maps.roots.add(rKey); const list = maps.videos.get(rKey) ?? []; list.push(loc); maps.videos.set(rKey, list); }
 }
 function resolvePendingVideoItems(pending: PendingVideoCheck[], maps: NonTextMaps, failedRoots: Set<string>, invalidations: string[]): void {
   let progressed = true;
@@ -289,7 +279,6 @@ function resolvePendingVideoItems(pending: PendingVideoCheck[], maps: NonTextMap
     else p.obsState.obsReasons.push(CLOCK);
   }
 }
-
 function collectBundleDeliveries(input: VerifyMultimodalBundleInput, bundle: MultimodalEvidenceBundle) {
   const invalidations: string[] = [], failedPinKeys = new Map<string, string>();
   const pinMap = mergePinnedSources(bundle.pinned_sources ?? [], bundle.workspace_id, failedPinKeys, invalidations);
@@ -309,8 +298,9 @@ function collectBundleDeliveries(input: VerifyMultimodalBundleInput, bundle: Mul
   const { recoverableIds, unrecoverableIds, recoverableObs } = classifyRecoverable(obsStates, reqsByObs, unboundTexts, nonTextPresent, failedRoots, invalidations, deliveredIntervals, bundle.workspace_id);
   const cleanNonTextRoots = new Set([...maps.roots].filter((k) => !failedRoots.has(k)));
   const fullNonTextRoots = new Set([...cleanNonTextRoots].filter((k) => rootFullyCovered(k, domains, maps)));
-  if (input.scope_certificate?.status === "exhausted_under_contract") {
-    for (const pin of [...input.scope_certificate.inventory_pins, ...(input.contract.declared_scope.authorized_inventory_pins ?? [])]) {
+  const cert = input.scope_certificate;
+  if (cert?.status === "exhausted_under_contract") {
+    for (const pin of [...cert.inventory_pins, ...(input.contract.declared_scope.authorized_inventory_pins ?? [])]) {
       const rKey = rootPinKey(pin.workspace_id, pin.root_id, pin.source_version, pin.content_digest);
       const d = domains.get(rKey);
       if ((maps.roots.has(rKey) || nonTextPresent.has(rKey) || d?.modality === "image_crop" || d?.modality === "video_segment") && !fullNonTextRoots.has(rKey)) {
@@ -321,7 +311,6 @@ function collectBundleDeliveries(input: VerifyMultimodalBundleInput, bundle: Mul
   appendEdgeAndNonTextRootIntervals(input, bundle.workspace_id, recoverableObs, cleanNonTextRoots, fullNonTextRoots, deliveredIntervals);
   return { recoverableIds, unrecoverableIds, invalidations, deliveredIntervals, recoverableObs };
 }
-
 function scanBundleItems(
   bundle: MultimodalEvidenceBundle, pinMap: Map<string, MultimodalSourcePin>,
   failedPinKeys: Map<string, string>, domains: Map<string, RootDomain>, itemsByObs: Map<string, MultimodalBundleItem[]>,
@@ -352,7 +341,6 @@ function scanBundleItems(
     for (const obsId of item.observation_ids) { const b = itemsByObs.get(obsId) ?? []; b.push(item); itemsByObs.set(obsId, b); }
   }
 }
-
 function checkBoundObservations(
   input: VerifyMultimodalBundleInput, bundle: MultimodalEvidenceBundle, pinMap: Map<string, MultimodalSourcePin>,
   reqsByObs: Map<string, MultimodalObservationRequirement[]>, failedPinKeys: Map<string, string>, domains: Map<string, RootDomain>,
@@ -374,7 +362,6 @@ function checkBoundObservations(
     return st;
   });
 }
-
 function classifyRecoverable(
   obsStates: readonly ObsCheckState[], reqsByObs: Map<string, MultimodalObservationRequirement[]>,
   unboundTexts: Map<string, TypedEvidenceLocator[]>, nonTextPresent: Set<string>, failedRoots: Set<string>,
@@ -401,17 +388,12 @@ function classifyRecoverable(
   }
   return { recoverableIds, unrecoverableIds, recoverableObs };
 }
-
 function rootFullyCovered(k: string, domains: Map<string, RootDomain>, maps: NonTextMaps): boolean {
   const d = domains.get(k);
-  if (d?.modality === "image_crop" && d.w !== undefined && d.h !== undefined) return isFullImageDomainCovered(maps.crops.get(k) ?? [], d.w, d.h);
-  if (d?.modality === "video_segment" && d.frames !== undefined) return isFullVideoDomainCovered(d.frames, maps.frames.get(k) ?? new Set());
-  const crops = maps.crops.get(k) ?? [];
-  if (crops.length > 0) return isFullImageDomainCovered(crops, crops[0]!.image_width, crops[0]!.image_height);
-  const vids = maps.videos.get(k) ?? [];
-  return vids.length > 0 && isFullVideoDomainCovered(vids[0]!.total_frames, maps.frames.get(k) ?? new Set());
+  if (d?.authoritative !== true) return false;
+  if (d.modality === "image_crop" && d.w !== undefined && d.h !== undefined) return isFullImageDomainCovered(maps.crops.get(k) ?? [], d.w, d.h);
+  return d.modality === "video_segment" && d.frames !== undefined && isFullVideoDomainCovered(d.frames, maps.frames.get(k) ?? new Set());
 }
-
 function appendEdgeAndNonTextRootIntervals(
   input: VerifyMultimodalBundleInput, bundleWorkspace: string, recoverableObs: readonly GroundedObservation[],
   cleanNonTextRoots: ReadonlySet<string>, fullNonTextRoots: ReadonlySet<string>, deliveredIntervals: PhysicalByteInterval[]
@@ -433,23 +415,44 @@ function appendEdgeAndNonTextRootIntervals(
   if (input.scope_certificate?.status === "exhausted_under_contract") {
     for (const pin of input.scope_certificate.inventory_pins) {
       const rKey = rootPinKey(pin.workspace_id, pin.root_id, pin.source_version, pin.content_digest);
-      if (fullNonTextRoots.has(rKey) && pin.byte_length > 0) {
-        deliveredIntervals.push({ workspace_id: pin.workspace_id, root_id: pin.root_id, source_version: pin.source_version, content_digest: pin.content_digest, start_byte: 0, end_byte: pin.byte_length });
-      }
+      if (fullNonTextRoots.has(rKey) && pin.byte_length > 0) deliveredIntervals.push({ workspace_id: pin.workspace_id, root_id: pin.root_id, source_version: pin.source_version, content_digest: pin.content_digest, start_byte: 0, end_byte: pin.byte_length });
     }
   }
 }
-
-/** Verifies Theorem 7(3) out-of-tree exploration safety: depth headroom, budget reservation, and monotone non-interference. */
+type TreeReach = { n: Map<string, readonly number[]>; l: Map<string, readonly number[]> };
+function reachableBackup(
+  tree: NonNullable<OutOfTreeExplorationSafetyInput["backup_tree"]>, dim: number, maxD: number, sup: readonly number[],
+  violations: ExplorationSafetyViolation[]
+): TreeReach | undefined {
+  const fail = (): undefined => { violations.push({ code: TREE, detail: "backup tree invalid" }); return undefined; };
+  const N = new Map<string, { c: readonly number[]; k: readonly string[] }>(), L = new Map<string, readonly number[]>();
+  for (const n of tree.nodes) { if (N.has(n.node_id) || n.step_cost.length !== dim) return fail(); N.set(n.node_id, { c: n.step_cost, k: n.child_ids }); }
+  for (const lf of tree.leaves) { if (L.has(lf.leaf_id) || N.has(lf.leaf_id) || lf.terminal_cost.length !== dim) return fail(); L.set(lf.leaf_id, lf.terminal_cost); }
+  if (!N.has(tree.root_id) && !L.has(tree.root_id)) return fail();
+  const seen = new Set<string>(), path = new Set<string>(), worst = new Array<number>(dim).fill(0);
+  const visit = (id: string, d: number, acc: readonly number[]): boolean => {
+    if (path.has(id) || d > maxD) return false;
+    if (seen.has(id)) return true;
+    seen.add(id); path.add(id);
+    const n = N.get(id);
+    if (n !== undefined) { const next = n.c.map((x, j) => acc[j]! + x); const ok = n.k.every((ch) => visit(ch, d + 1, next)); path.delete(id); return ok; }
+    const t = L.get(id); if (t === undefined) { path.delete(id); return false; }
+    for (let j = 0; j < dim; j += 1) worst[j] = Math.max(worst[j]!, acc[j]! + t[j]!);
+    path.delete(id); return true;
+  };
+  if (!visit(tree.root_id, 0, new Array<number>(dim).fill(0)) || seen.size !== N.size + L.size) return fail();
+  for (let j = 0; j < dim; j += 1) if (worst[j]! > sup[j]!) return fail();
+  return { n: new Map([...N].map(([id, v]) => [id, v.c])), l: L };
+}
 export function verifyOutOfTreeExplorationSafety(input: OutOfTreeExplorationSafetyInput): OutOfTreeExplorationSafetyResult {
   const parsed = OutOfTreeExplorationSafetyInputSchema.parse(input), violations: ExplorationSafetyViolation[] = [], dim = parsed.budget_B.length;
-  if (parsed.backup_tree_depth_d_t > parsed.remaining_horizon_h - 1) {
-    violations.push({ code: "exploration_unsafe:depth_headroom_insufficient", detail: `backup_tree_depth_d_t (${parsed.backup_tree_depth_d_t}) must be <= remaining_horizon_h - 1 (${parsed.remaining_horizon_h - 1})` });
-  }
+  if (parsed.backup_tree_depth_d_t > parsed.remaining_horizon_h - 1) violations.push({ code: "exploration_unsafe:depth_headroom_insufficient", detail: `backup_tree_depth_d_t (${parsed.backup_tree_depth_d_t}) must be <= remaining_horizon_h - 1 (${parsed.remaining_horizon_h - 1})` });
+  if (parsed.backup_tree === undefined) violations.push({ code: TREE, detail: "backup_tree required" });
+  const tree = parsed.backup_tree === undefined ? undefined : reachableBackup(parsed.backup_tree, dim, parsed.backup_tree_depth_d_t, parsed.backup_tree_supremum_H_t, violations);
   const maxDelta = new Array<number>(dim).fill(0);
   for (const outcome of parsed.exploration_outcomes) {
     for (let j = 0; j < dim; j += 1) maxDelta[j] = Math.max(maxDelta[j]!, outcome.step_cost_delta[j]!);
-    checkOutcomeMonotonicity(outcome, dim, parsed.backup_tree_depth_d_t, parsed.spent_W_t, violations);
+    checkOutcomeMonotonicity(outcome, dim, parsed.backup_tree_depth_d_t, parsed.spent_W_t, parsed.backup_tree_supremum_H_t, parsed.budget_B, tree, violations);
   }
   const reservedTotal = new Array<number>(dim), exceededDims: number[] = [];
   for (let j = 0; j < dim; j += 1) {
@@ -459,29 +462,28 @@ export function verifyOutOfTreeExplorationSafety(input: OutOfTreeExplorationSafe
   if (exceededDims.length > 0) violations.push({ code: "exploration_unsafe:budget_reservation_exceeded", detail: `reserved budget exceeds budget_B on dimension(s): ${exceededDims.join(", ")}` });
   return { safe: violations.length === 0, violation_codes: [...new Set(violations.map((v) => v.code))], violations, max_step_cost_delta: maxDelta, reserved_total: reservedTotal };
 }
-
 function checkOutcomeMonotonicity(
   outcome: OutOfTreeExplorationSafetyInput["exploration_outcomes"][number], dim: number,
-  backupTreeDepth: number, spentWt: readonly number[], violations: ExplorationSafetyViolation[]
+  backupTreeDepth: number, spentWt: readonly number[], sup: readonly number[], budget: readonly number[],
+  tree: TreeReach | undefined, violations: ExplorationSafetyViolation[]
 ): void {
   const push = (code: string, detail: string): void => { violations.push({ code, outcome_id: outcome.outcome_id, detail }); };
   if (!outcome.belief_shrunk_only) push("exploration_unsafe:belief_not_shrunk_only", "post-exploration belief is not a non-empty subset");
   if (!outcome.paid_set_monotone) push("exploration_unsafe:paid_set_not_monotone", "paid material set was not preserved");
   if (!outcome.backup_actions_preserved) push("exploration_unsafe:backup_actions_not_preserved", "backup tree action/outcome structure shrunk");
   if (!outcome.terminal_payloads_preserved) push("exploration_unsafe:terminal_payloads_not_preserved", "backup leaf terminal payload invalidated");
-  if (outcome.step_costs_non_increasing === false || (backupTreeDepth > 0 && (outcome.node_checks === undefined || outcome.node_checks.length === 0))) {
-    push("exploration_unsafe:backup_step_cost_increased", "backup step cost non-increasing witness missing or violated");
-  }
-  if (outcome.terminal_costs_non_increasing === false || outcome.leaf_checks === undefined || outcome.leaf_checks.length === 0) {
-    push("exploration_unsafe:terminal_cost_increased", "terminal payload cost non-increasing witness missing or violated");
-  }
+  if (outcome.step_costs_non_increasing === false || (backupTreeDepth > 0 && !(outcome.node_checks?.length))) push("exploration_unsafe:backup_step_cost_increased", "backup step cost non-increasing witness missing or violated");
+  if (outcome.terminal_costs_non_increasing === false || !(outcome.leaf_checks?.length)) push("exploration_unsafe:terminal_cost_increased", "terminal payload cost non-increasing witness missing or violated");
   if (outcome.post_spent_W !== undefined) {
     for (let j = 0; j < dim; j += 1) {
-      if (Math.abs(outcome.post_spent_W[j]! - (spentWt[j]! + outcome.step_cost_delta[j]!)) > 1e-9) {
-        push("exploration_unsafe:step_cost_balance_mismatch", `post_spent_W dim ${j} does not equal spent_W_t + step_cost_delta`);
-        break;
-      }
+      if (outcome.post_spent_W[j]! !== spentWt[j]! + outcome.step_cost_delta[j]!) { push("exploration_unsafe:step_cost_balance_mismatch", `post_spent_W dim ${j} does not equal spent_W_t + step_cost_delta`); break; }
+      if (outcome.post_spent_W[j]! + sup[j]! > budget[j]!) { push("exploration_unsafe:budget_reservation_exceeded", `post_spent_W + supremum exceeds budget_B on dim ${j}`); break; }
     }
+  }
+  if (tree !== undefined) {
+    const ncBy = new Map((outcome.node_checks ?? []).map((n) => [n.node_id, n])), lcBy = new Map((outcome.leaf_checks ?? []).map((lf) => [lf.leaf_id, lf]));
+    for (const [id, cost] of tree.n) { const nc = ncBy.get(id); if (nc === undefined || nc.prior_step_cost.some((c, j) => c !== cost[j])) push(TREE, `missing or mismatched node ${id}`); }
+    for (const [id, cost] of tree.l) { const lc = lcBy.get(id); if (lc === undefined || lc.prior_terminal_cost.some((c, j) => c !== cost[j])) push(TREE, `missing or mismatched leaf ${id}`); }
   }
   for (const nc of outcome.node_checks ?? []) {
     if (!nc.action_still_available || !nc.outcomes_subset_of_prior) push("exploration_unsafe:backup_actions_not_preserved", `node ${nc.node_id} violated action or outcome preservation`);
