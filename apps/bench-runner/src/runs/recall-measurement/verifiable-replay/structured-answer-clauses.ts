@@ -403,46 +403,33 @@ export function looksLikeListedName(
 const ADJUNCT_PREP = "with|for|from|near|at|before|after|by|beside|around|alongside|about|without|against|into|onto|under|over|through|during";
 const ADJUNCT_PREP_PATTERN = new RegExp(String.raw`\b(?:${ADJUNCT_PREP})\b`, "giu");
 const ADJUNCT_PREP_TEST = new RegExp(String.raw`\b(?:${ADJUNCT_PREP})\b`, "iu");
-const ACQ_OR_CLAUSE_VERB = new RegExp(
-  String.raw`\b(?:${OWNER_VERB}|${POST_OWNER}|is|are|was|were|became|mentioned|said|noted|getting|adopting|adding|setting|acquired|set up|added|rescued)\b`,
-  "iu"
-);
+const ACQ_OR_CLAUSE_VERB = new RegExp(String.raw`\b(?:${OWNER_VERB}|${POST_OWNER}|is|are|was|were|became|mentioned|said|noted|getting|adopting|adding|setting|acquired|set up|added|rescued)\b`, "iu");
+const SUBORDINATOR = /\b(?:who|whom|whose|which|where|when|because|although|though|if|unless|until|whereas|while)\b|(?<!\b(?:mentioned|said|noted)\s+)\bthat\b/iu;
 const STRONG_ADDITIVE_PATTERN = new RegExp(String.raw`\b(?:${STRONG_ADDITIVE_DET})\b`, "giu");
+const ACQ_BRIDGE = String.raw`(?:(?:recently|later|also|then|subsequently|just|has|have|had|did)\s+)*(?:(?:mentioned|said|noted)\s+(?:that\s+(?:she|he|they|i|we|you)\s+(?:recently\s+|later\s+)?)?(?:getting|adopting|having|acquiring|setting up|adding)\b|(?:got|gets|get|getting|adopted|adopting|has|have|had|owns|acquired|acquiring|set up|setting up|added|adding|keeps|kept|rescued|brought)\b)`;
 const ADDITIVE_ACQ_VERB = new RegExp(
-  String.raw`\b(?:also|additionally|later|subsequently|then)\b[^.!?;()\n]*?\b(?:got|gets|get|adopted|has|have|had|owns|acquired|set up|added|keeps|kept|rescued|brought)\b`,
+  String.raw`\b(?:also|additionally|later|subsequently|then)\s+${ACQ_BRIDGE}|(?<=^|[,;]\s*)(?:additionally|also|later|subsequently|then|furthermore|moreover|plus)\s*,\s*(?:she|he|they|i|we|you|\p{Lu}[\p{L}'-]*)\s+${ACQ_BRIDGE}`,
   "giu"
 );
-
-function escapeRegex(value: string): string {
-  return value.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
+const APPOSITIVE_BEFORE = /(?:\b(?:another|a|an|one|two|three|four|\d+|the|her|his|their|my)(?:\s+[\p{L}\p{N}'-]+){0,2}|\b(?:adopted|got|added|rescued|named|called))\s*$/iu;
 
 function isInsideUnclosedAdjunct(prefix: string): boolean {
   let lastPrepEnd = -1;
   ADJUNCT_PREP_PATTERN.lastIndex = 0;
-  for (const match of prefix.matchAll(ADJUNCT_PREP_PATTERN)) {
-    lastPrepEnd = (match.index ?? 0) + match[0].length;
-  }
+  for (const match of prefix.matchAll(ADJUNCT_PREP_PATTERN)) lastPrepEnd = (match.index ?? 0) + match[0].length;
   if (lastPrepEnd < 0) return false;
   const afterPrep = prefix.slice(lastPrepEnd);
   return !afterPrep.includes(",") && !ACQ_OR_CLAUSE_VERB.test(afterPrep);
 }
 
 function spanIntroducesAlias(span: string, alias: string): boolean {
-  const escaped = escapeRegex(alias);
-  const copular = new RegExp(
-    String.raw`(?<![\p{L}\p{N}_])${escaped}\s+(?:is|was|became)\s+(?:also\s+)?(?:${STRONG_ADDITIVE_DET})\b`,
-    "iu"
-  );
-  const passive = new RegExp(
-    String.raw`(?<![\p{L}\p{N}_])${escaped}\s+(?:was|were)\s+(?:also|later|subsequently|then)\s+(?:adopted|acquired|set up|added|rescued|brought)\b`,
-    "iu"
-  );
+  const escaped = alias.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const copular = new RegExp(String.raw`(?<![\p{L}\p{N}_])${escaped}\s+(?:is|was|became)\s+(?:also\s+)?(?:${STRONG_ADDITIVE_DET})\b`, "iu");
+  const passive = new RegExp(String.raw`(?<![\p{L}\p{N}_])${escaped}\s+(?:was|were)\s+(?:also|later|subsequently|then)\s+(?:adopted|acquired|set up|added|rescued|brought)\b`, "iu");
   for (const direct of [copular, passive]) {
     const hit = direct.exec(span);
-    if (hit !== null && !isInsideUnclosedAdjunct(span.slice(0, hit.index))) {
-      const start = span.lastIndexOf(",", hit.index) + 1;
-      if (!isNegated(span.slice(start, hit.index + hit[0].length))) return true;
+    if (hit !== null && !isInsideUnclosedAdjunct(span.slice(0, hit.index)) && !SUBORDINATOR.test(span.slice(0, hit.index))) {
+      if (!isNegated(span.slice(span.lastIndexOf(",", hit.index) + 1, hit.index + hit[0].length))) return true;
     }
   }
   const tokenPattern = new RegExp(String.raw`(?<![\p{L}\p{N}_])${escaped}(?![\p{L}\p{N}_]|['’]s\b)`, "giu");
@@ -450,26 +437,52 @@ function spanIntroducesAlias(span: string, alias: string): boolean {
     pattern.lastIndex = 0;
     for (const match of span.matchAll(pattern)) {
       const matchAt = match.index ?? 0;
-      if (isInsideUnclosedAdjunct(span.slice(0, matchAt))) continue;
+      const prefix = span.slice(0, matchAt);
+      if (isInsideUnclosedAdjunct(prefix) || SUBORDINATOR.test(prefix)) continue;
       const tailStart = matchAt + match[0].length;
       const tail = span.slice(tailStart);
       tokenPattern.lastIndex = 0;
       for (const tokenHit of tail.matchAll(tokenPattern)) {
         const hitAt = tokenHit.index ?? 0;
-        if (ADJUNCT_PREP_TEST.test(tail.slice(0, hitAt))) continue;
-        const start = span.lastIndexOf(",", matchAt) + 1;
-        if (!isNegated(span.slice(start, tailStart + hitAt + tokenHit[0].length))) return true;
+        const between = tail.slice(0, hitAt);
+        if (ADJUNCT_PREP_TEST.test(between) || SUBORDINATOR.test(between)) continue;
+        if (!isNegated(span.slice(span.lastIndexOf(",", matchAt) + 1, tailStart + hitAt + tokenHit[0].length))) return true;
       }
     }
   }
   return false;
 }
 
-export function entityIntroducedByAdditive(clause: string, aliases: readonly string[]): boolean {
-  const flat = clause.replaceAll(/[()]/gu, " ");
-  for (const spanMatch of flat.matchAll(/[^.!?;()\n]+/gu)) {
-    const span = spanMatch[0]!;
-    if (aliases.some((alias) => spanIntroducesAlias(span, alias))) return true;
+function isPureAppositiveAliasList(inner: string, allowedAliases: readonly string[]): boolean {
+  const trimmed = inner.trim().replace(/^(?:named|called|namely|specifically)\s+/iu, "").trim();
+  const parts = trimmed.length === 0 ? [] : trimmed.split(/\s*,\s*|\s+(?:and|&)\s+/iu).map((p) => p.trim()).filter(Boolean);
+  return parts.length > 0 && parts.every((part) => allowedAliases.some((alias) => part.toLowerCase() === alias.toLowerCase()));
+}
+
+export function entityIntroducedByAdditive(
+  clause: string,
+  aliases: readonly string[],
+  allEntityAliases: readonly string[] = aliases
+): boolean {
+  let hostView = "", depth = 0, innerStart = -1;
+  const nonAppositives: string[] = [];
+  for (let i = 0; i < clause.length; i += 1) {
+    const ch = clause[i]!;
+    if (ch === "(") { if (depth === 0) innerStart = i + 1; depth += 1; }
+    else if (ch === ")" && depth > 0) {
+      depth -= 1;
+      if (depth === 0) {
+        const inner = clause.slice(innerStart, i);
+        if (isPureAppositiveAliasList(inner, allEntityAliases) && APPOSITIVE_BEFORE.test(hostView)) hostView += `, ${inner} `;
+        else { nonAppositives.push(inner); hostView += " "; }
+      }
+    } else if (depth === 0) hostView += ch;
   }
-  return false;
+  if (depth > 0 && innerStart >= 0) hostView += clause.slice(innerStart - 1);
+  for (const spanMatch of hostView.matchAll(/[^.!?;()\n]+/gu)) {
+    if (aliases.some((alias) => spanIntroducesAlias(spanMatch[0]!, alias))) return true;
+  }
+  return nonAppositives.some((inner) =>
+    splitSentences(inner).flatMap(splitCountClauses).some((sub) => entityIntroducedByAdditive(sub, aliases, allEntityAliases))
+  );
 }
