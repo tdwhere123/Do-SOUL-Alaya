@@ -327,6 +327,7 @@ describe("WP3 Public-Entry End-to-End Wiring & Post-Decode Falsification", () =>
     expect(basePassageReceipt.encoder_id).toBe("passage_v1");
     expect(basePassageReceipt.semantic_status).toBe("certified_complete");
     expect(basePassageReceipt.observed_count_bounds).toMatchObject({ min: 2, max: 2 });
+    expect(basePassageReceipt.anytime_bounds?.encoder_fit_verified).toBe(true);
 
     // Build page_delta wire envelope for wire-level falsification probes
     const wireRes = await service.recall({
@@ -509,6 +510,90 @@ describe("WP3 Public-Entry End-to-End Wiring & Post-Decode Falsification", () =>
     const receipt = TaskDeliveryReceiptSchema.parse(res.execution_receipt?.task_delivery_receipt);
     expect(receipt.semantic_status).toBe("certified_complete");
     expect(receipt.observed_count_bounds).toMatchObject({ min: 2, max: 2 });
+    expect(receipt.candidate_count).toBe(2);
+    expect(receipt.stage_timings_ms.select_ms).toBeGreaterThanOrEqual(0);
+    expect(receipt.anytime_bounds).toMatchObject({
+      lower_bound_L: 2,
+      upper_bound_U: 2,
+      stop_reason: "optimal_exhausted",
+      encoder_fit_verified: true
+    });
     expect(receipt.resource_vector.provider_calls).toBe(0);
+  });
+
+  it("charges selector work on tight work_units without unfunded floors and emits anytime budget_interrupted bounds with a valid page", async () => {
+    const slice = await openSourceSlice((db) => databases.add(db));
+    const repo = new SqliteFieldSourceRecordRepo(slice.database, fieldSha256);
+    const records = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"].map((n, i) =>
+      hashedOriginalRecord(WS, `dog ${n}`, `src-tight-${i}`)
+    );
+    for (const rec of records) repo.insert(rec);
+
+    const exps = records.map((r) => makeExp(r.record_id, r.source_version, r.content_digest, r.source_body!));
+    const cats = exps.map((e, i) => catWith(e, [`dog ${["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"][i]!}`]));
+    const obs = cats.map((c, i) => admitObs(c, `t-obs-${i}`, c.spans[0]!.text, "rev-tight"));
+    const diffs: GroundedDifferenceEdge[] = [];
+    for (let i = 0; i < obs.length; i += 1) {
+      for (let j = i + 1; j < obs.length; j += 1) {
+        diffs.push(admitGroundedDifferenceEdge(
+          { edge_id: `t-diff-${i}-${j}`, left_observation_id: obs[i]!.observation_id, right_observation_id: obs[j]!.observation_id, epistemic_status: "structural_exact" },
+          [obs[i]!, obs[j]!], [cats[i]!, cats[j]!]
+        ));
+      }
+    }
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-tight", query_digest: "qd-tight", query_tokens: ["dog"],
+      objective: { kind: "exact_count" }, subject_requirement: "attributed_match",
+      temporal_requirement: { kind: "any" }, allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-tight", scope_kind: "open_corpus" }
+    };
+    const service = buildLiveSqliteRecallService(slice, () => records, () => "rev-tight-db");
+    const policy = service.buildDefaultPolicy("chat", "wp3-tight", NOW);
+    const tightPolicy: RecallPolicy = {
+      ...policy,
+      coarse_filter: { ...policy.coarse_filter, deterministic_match: { ...policy.coarse_filter.deterministic_match, scope_filter: null } },
+      fine_assessment: { ...policy.fine_assessment, budgets: { ...policy.fine_assessment.budgets, max_entries: 3, max_total_tokens: 2000 } }
+    };
+    const commonCall = {
+      workspaceId: WS,
+      taskSurface: { ...createTaskSurface(), display_name: "dog" },
+      strategy: "chat" as const,
+      queryText: "dog",
+      policyOverride: tightPolicy,
+      pageBudget: 3,
+      result_kind_view: "source_only" as const,
+      ...capableRecallConsumerDeclaration()
+    };
+    let baselineFieldWork: number | undefined;
+    const baseline = await service.recall({
+      ...commonCall,
+      task_evidence: { mode: "produce_only", contract, observations: obs, difference_edges: diffs }
+    });
+    const baseReceipt = TaskDeliveryReceiptSchema.parse(baseline.execution_receipt?.task_delivery_receipt);
+    const fullSelect = await service.recall({
+      ...commonCall,
+      task_evidence: { mode: "select", contract, observations: obs, difference_edges: diffs }
+    });
+    const fullReceipt = TaskDeliveryReceiptSchema.parse(fullSelect.execution_receipt?.task_delivery_receipt);
+    baselineFieldWork = baseReceipt.resource_vector.work_units_spent;
+    const fullSelectSpend = fullReceipt.resource_vector.work_units_spent - baselineFieldWork;
+    expect(fullSelectSpend).toBeGreaterThan(0);
+
+    // Run observe+index unconstrained, then pass tight work_units = baseline + finalization_reserve + half of selector spend
+    const tightWorkBudget = Math.max(100, baselineFieldWork + 50 + Math.floor(fullSelectSpend / 3));
+
+    const interrupted = await service.recall({
+      ...commonCall,
+      budget: { schema_version: 1, work_units: tightWorkBudget, memory_bytes: 500_000, finalization_reserve: 50, page_budget: 3, min_envelope: 10 },
+      task_evidence: { mode: "select", contract, observations: obs, difference_edges: diffs }
+    } as Parameters<RecallService["recall"]>[0]);
+    const interruptedReceipt = TaskDeliveryReceiptSchema.parse(interrupted.execution_receipt?.task_delivery_receipt);
+    expect(interrupted.index.entries.length).toBeGreaterThan(0);
+    expect(interruptedReceipt.within_wire_budget).toBe(true);
+    expect(interruptedReceipt.resource_vector.work_units_spent).toBeGreaterThan(baseReceipt.resource_vector.work_units_spent);
+    expect(interruptedReceipt.anytime_bounds).toBeDefined();
+    expect(interruptedReceipt.anytime_bounds!.stop_reason).toBe("budget_interrupted");
+    expect(interruptedReceipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(interruptedReceipt.anytime_bounds!.upper_bound_U);
+    expect(interruptedReceipt.anytime_bounds!.frontier_summary.unsplit_nodes).toBeGreaterThan(0);
   });
 });

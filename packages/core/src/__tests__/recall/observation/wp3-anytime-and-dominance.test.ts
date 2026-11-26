@@ -30,6 +30,7 @@ import {
   selectJointIntervalUnionPack,
   type PackTaskContext
 } from "../../../index.js";
+import { buildSharedSignatureAndPrivCost, buildSuffixInteractionIndex } from "../../../recall/observation/pack-frontier-dominance.js";
 
 function makeExp(root_id: string, text: string, workspace_id = "ws-wp3"): SourceExposureDescriptor {
   return {
@@ -53,7 +54,7 @@ function catWith(exp: SourceExposureDescriptor, subs: readonly string[]): HostSp
   });
 }
 
-function admitObs(cat: HostSpanCatalog, id: string, sub: string, subject_match: GroundedObservation["subject_match"] = "true"): GroundedObservation {
+function admitObs(cat: HostSpanCatalog, id: string, sub: string, subject_match: GroundedObservation["subject_match"] = "true", effectiveAtIso?: string, stateValue?: string): GroundedObservation {
   const res = admitGroundedObservation(cat, {
     observation_id: id,
     task_revision: "rev-wp3",
@@ -65,7 +66,9 @@ function admitObs(cat: HostSpanCatalog, id: string, sub: string, subject_match: 
     subject_match,
     category_match: "true",
     realization_state: "realized_current",
-    temporal_reading: { kind: "undated" }
+    temporal_reading: { kind: "undated" },
+    ...(effectiveAtIso === undefined ? {} : { effective_at_iso: effectiveAtIso }),
+    ...(stateValue === undefined ? {} : { state_value: stateValue })
   });
   if (res.status !== "admitted") throw new Error(res.reason);
   return res.observation;
@@ -425,5 +428,78 @@ describe("WP3 Shared-Source Dominance (CE 8), Encoder Fit & Anytime L <= OPT <= 
       closure_basis: "complete_authorized_inventory", conditional_on_extraction: true
     };
     expect(scopeCert.status).toBe("exhausted_under_contract");
+  });
+
+  it("does not let private A2 falsely prune workspace-pinned A1 when suffix C3 overlaps [0, 90) on r1, and orders +08:00 vs Z instants properly", () => {
+    const meter = () => new SourceSemanticResourceLedger({ work_units: 100_000, memory_bytes: 5_000_000 });
+    const pinR1 = { workspace_id: "ws-wp3", root_id: "r1", source_version: "v1", content_digest: "dig-r1" };
+    const pinR2 = { workspace_id: "ws-wp3", root_id: "r2", source_version: "v1", content_digest: "dig-r2" };
+    // A2 (access 0, 80B on r2) runs BEFORE A1 (access 1, 100B on r1), both score 1.
+    // Suffix C3 (root r3) overlaps [0, 90) on r1 plus 10B private: A1 u C3 = 110B <= B=110B (OPT=2), A2 u C3 = 80+90+10 = 180B > 110B.
+    const candidates: PackCandidatePassage[] = [
+      {
+        candidate_id: "A2", root_id: "r2", source_version: "v1", content_digest: "dig-r2",
+        intervals: [{ ...pinR2, start_byte: 0, end_byte: 80 }],
+        unlocked_component_ids: ["u-a"], obligation_ids: [], access_position: 0
+      },
+      {
+        candidate_id: "A1", root_id: "r1", source_version: "v1", content_digest: "dig-r1",
+        intervals: [{ ...pinR1, start_byte: 0, end_byte: 100 }],
+        unlocked_component_ids: ["u-a"], obligation_ids: [], access_position: 1
+      },
+      {
+        candidate_id: "C3", root_id: "r3", source_version: "v1", content_digest: "dig-r3",
+        intervals: [
+          { ...pinR1, start_byte: 0, end_byte: 90 },
+          { workspace_id: "ws-wp3", root_id: "r3-priv", source_version: "v1", content_digest: "dig-r3-priv", start_byte: 0, end_byte: 10 }
+        ],
+        unlocked_component_ids: ["u-c"], obligation_ids: [], access_position: 2
+      }
+    ];
+    const res = selectJointIntervalUnionPack({ candidates, max_slots: 2, max_source_bytes: 110, meter: meter() });
+    expect([...res.selected_candidate_ids].sort()).toEqual(["A1", "C3"]);
+    expect(res.unlocked_component_count).toBe(2);
+    expect(res.total_interval_union_bytes).toBe(110);
+
+    // Latest instant normalization: 2026-05-01T12:00:00Z > 2026-05-01T15:00:00+08:00 (07:00Z),
+    // and 2026-05-01T15:00:00+08:00 matches 2026-05-01T07:00:00Z identically in dominance bucket signature.
+    const expLate = makeExp("rlate", "dog Zeta", "ws-wp3");
+    const expEarly = makeExp("rearly", "dog Y", "ws-wp3");
+    const expEarlyUtc = makeExp("rearly-utc", "dog Y2", "ws-wp3");
+    const catLate = catWith(expLate, ["dog Zeta"]);
+    const catEarly = catWith(expEarly, ["dog Y"]);
+    const catEarlyUtc = catWith(expEarlyUtc, ["dog Y2"]);
+    const obsLate = admitObs(catLate, "o-late", "dog Zeta", "true", "2026-05-01T12:00:00Z", "Zeta");
+    const obsEarly = admitObs(catEarly, "o-early", "dog Y", "true", "2026-05-01T15:00:00+08:00", "Y");
+    const obsEarlyUtc = admitObs(catEarlyUtc, "o-early-utc", "dog Y2", "true", "2026-05-01T07:00:00Z", "Y2");
+    const pins = [expLate, expEarly, expEarlyUtc].map((e) => ({
+      workspace_id: e.workspace_id, root_id: e.root_id, source_version: e.source_version, content_digest: e.content_digest, byte_length: e.end_byte
+    }));
+    const receipts = [
+      { workspace_id: "ws-wp3", root_id: "rlate", source_version: "v1", content_digest: expLate.content_digest, covered_intervals: [[0, expLate.end_byte]] as const, observation_ids: ["o-late"] },
+      { workspace_id: "ws-wp3", root_id: "rearly", source_version: "v1", content_digest: expEarly.content_digest, covered_intervals: [[0, expEarly.end_byte]] as const, observation_ids: ["o-early"] },
+      { workspace_id: "ws-wp3", root_id: "rearly-utc", source_version: "v1", content_digest: expEarlyUtc.content_digest, covered_intervals: [[0, expEarlyUtc.end_byte]] as const, observation_ids: ["o-early-utc"] }
+    ];
+    const latestCert: ScopeCertificate = {
+      status: "exhausted_under_contract", domain_id: "dom-wp3", task_revision: "rev-wp3",
+      manifest_digest: computeInventoryManifestDigest(pins), inventory_pins: pins,
+      observed_coverage_digest: computeExtractionCoverageDigest(receipts),
+      extraction_receipts: receipts,
+      closure_basis: "complete_authorized_inventory", conditional_on_extraction: true
+    };
+    const latestCtx: PackTaskContext = {
+      contract: contractFor({ kind: "latest" }),
+      observations: [obsEarly, obsEarlyUtc, obsLate],
+      scope_certificate: latestCert
+    };
+    const cEarly: PackCandidatePassage = { candidate_id: "early", root_id: "rearly", source_version: "v1", content_digest: expEarly.content_digest, intervals: [{ workspace_id: "ws-wp3", root_id: "rearly", source_version: "v1", content_digest: expEarly.content_digest, start_byte: 0, end_byte: expEarly.end_byte }], unlocked_component_ids: [], obligation_ids: [], access_position: 0 };
+    const cEarlyUtc: PackCandidatePassage = { candidate_id: "early-utc", root_id: "rearly-utc", source_version: "v1", content_digest: expEarlyUtc.content_digest, intervals: [{ workspace_id: "ws-wp3", root_id: "rearly-utc", source_version: "v1", content_digest: expEarlyUtc.content_digest, start_byte: 0, end_byte: expEarlyUtc.end_byte }], unlocked_component_ids: [], obligation_ids: [], access_position: 1 };
+    const cLate: PackCandidatePassage = { candidate_id: "late", root_id: "rlate", source_version: "v1", content_digest: expLate.content_digest, intervals: [{ workspace_id: "ws-wp3", root_id: "rlate", source_version: "v1", content_digest: expLate.content_digest, start_byte: 0, end_byte: expLate.end_byte }], unlocked_component_ids: [], obligation_ids: [], access_position: 2 };
+    const suffix = buildSuffixInteractionIndex([cEarly, cEarlyUtc, cLate], latestCtx);
+    const sigEarlyOffset = buildSharedSignatureAndPrivCost([cEarly], new Set(["rearly"]), 3, suffix, latestCtx);
+    const sigEarlyZ = buildSharedSignatureAndPrivCost([cEarlyUtc], new Set(["rearly-utc"]), 3, suffix, latestCtx);
+    const sigLateZ = buildSharedSignatureAndPrivCost([cLate], new Set(["rlate"]), 3, suffix, latestCtx);
+    expect(sigEarlyOffset.key).toBe(sigEarlyZ.key);
+    expect(sigLateZ.key).not.toBe(sigEarlyOffset.key);
   });
 });

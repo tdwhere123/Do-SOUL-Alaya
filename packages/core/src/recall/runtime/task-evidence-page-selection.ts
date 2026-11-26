@@ -15,6 +15,7 @@ import {
   type InformationIndex,
   type PackAnytimeBounds,
   type PackCandidatePassage,
+  type PackSelectionResult,
   type QueryInterpretation,
   type RecallMemberIndexLine,
   type TaskDeliveryReceipt
@@ -51,7 +52,6 @@ type CandidatePayloadInfo = Readonly<{
   content_complete: boolean;
   original_complete: boolean;
   metadata?: RecallSourceMetadata;
-  obs_ids: readonly string[];
 }>;
 
 const SELECTION_BY_ORIGIN = new WeakMap<FieldEngineState, Readonly<{
@@ -89,8 +89,8 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
   const startedAt = performance.now();
   const allValues = materializeOrderedValues(baseOrderedValues, snapshot);
   const meter = new SourceSemanticResourceLedger({
-    work_units: Math.max(10_000, state.remaining_exploration + state.remaining_reserve),
-    memory_bytes: Math.max(65_536, state.remaining_memory_bytes)
+    work_units: Math.max(0, state.remaining_exploration + state.remaining_reserve),
+    memory_bytes: Math.max(0, state.remaining_memory_bytes)
   });
   const infos = buildCandidateInfos(allValues, state, input, meter, cost);
   if (infos.length === 0) {
@@ -100,7 +100,6 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     return result.ordered_values;
   }
 
-  const obsMap = new Map<string, readonly string[]>(infos.map((i) => [i.candidate.candidate_id, i.obs_ids]));
   const infoById = new Map(infos.map((i) => [i.candidate.candidate_id, i]));
   const budget = deliveryBudgetOf(input);
   const maxSlots = Math.max(1, input.budget.page_budget);
@@ -108,24 +107,30 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     checkRealEncoderFit(selected, infoById, input, interpretation, budget);
   const incumbentIds = buildValidIncumbentIds(infos, maxSlots, budget.max_total_tokens, fitPack);
 
-  const selection = selectJointIntervalUnionPack({
-    candidates: infos.map((i) => i.candidate),
-    max_slots: maxSlots,
-    max_source_bytes: budget.max_total_tokens,
-    ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
-    task_context: {
-      contract: input.task_evidence.contract,
-      observations: input.task_evidence.observations,
-      ...(input.task_evidence.equality_edges === undefined ? {} : { equality_edges: input.task_evidence.equality_edges }),
-      ...(input.task_evidence.difference_edges === undefined ? {} : { difference_edges: input.task_evidence.difference_edges }),
-      ...(input.task_evidence.guard_constraints === undefined ? {} : { guard_constraints: input.task_evidence.guard_constraints }),
-      ...(input.task_evidence.scope_certificate === undefined ? {} : { scope_certificate: input.task_evidence.scope_certificate }),
-      candidate_observation_ids: obsMap
-    },
-    fit_pack: fitPack,
-    meter,
-    ...(input.cancelled === true ? { cancelled: () => true } : {})
-  });
+  const workBeforeSelect = meter.work;
+  let selection: PackSelectionResult;
+  try {
+    selection = selectJointIntervalUnionPack({
+      candidates: infos.map((i) => i.candidate),
+      max_slots: maxSlots,
+      max_source_bytes: budget.max_total_tokens,
+      ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
+      task_context: {
+        contract: input.task_evidence.contract,
+        observations: input.task_evidence.observations,
+        ...(input.task_evidence.equality_edges === undefined ? {} : { equality_edges: input.task_evidence.equality_edges }),
+        ...(input.task_evidence.difference_edges === undefined ? {} : { difference_edges: input.task_evidence.difference_edges }),
+        ...(input.task_evidence.guard_constraints === undefined ? {} : { guard_constraints: input.task_evidence.guard_constraints }),
+        ...(input.task_evidence.scope_certificate === undefined ? {} : { scope_certificate: input.task_evidence.scope_certificate })
+      },
+      fit_pack: fitPack,
+      meter,
+      ...(input.cancelled === true ? { cancelled: () => true } : {})
+    });
+  } finally {
+    const selectWork = Math.max(0, workBeforeSelect - meter.work);
+    if (selectWork > 0) cost.add("index", { budget_work: selectWork });
+  }
 
   const selectedSet = new Set(selection.selected_candidate_ids.map((id) => infoById.get(id)!.value));
   const selectedFirst = selection.selected_candidate_ids.map((id) => infoById.get(id)!.value);
@@ -146,6 +151,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   input: ConditionalFieldRecallRequest;
   index: InformationIndex;
   selectionIndex?: InformationIndex;
+  priorReceipt?: TaskDeliveryReceipt;
   previews: ReadonlyMap<string, string>;
   metadata: Readonly<Record<string, RecallSourceMetadata>>;
   governance?: BoundedActiveConstraintsResult;
@@ -187,7 +193,12 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
     : undefined;
   const encodeMs = Math.max(0, performance.now() - encodeStartedAt) + (actual?.phases.payload.inclusive_ms ?? 0);
 
-  const sel = getIndexTaskSelection(params.selectionIndex ?? index);
+  const sel = getIndexTaskSelection(params.selectionIndex ?? index) ?? (params.priorReceipt === undefined ? undefined : {
+    ...(params.priorReceipt.anytime_bounds === undefined ? {} : { anytime_bounds: params.priorReceipt.anytime_bounds }),
+    candidate_count: params.priorReceipt.candidate_count,
+    selected_roots: params.priorReceipt.selected_roots,
+    select_ms: params.priorReceipt.stage_timings_ms.select_ms
+  });
   const sourceRoots = index.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : []));
   const stageTimingsMs: DeliveryStageTimingsMs = {
     compile_ms: actual?.phases.compile.inclusive_ms ?? 0,
@@ -235,7 +246,6 @@ function buildCandidateInfos(
   cost: RequestCostLedger
 ): CandidatePayloadInfo[] {
   const budget = deliveryBudgetOf(input);
-  const taskEvidence = input.task_evidence!;
   const infos: CandidatePayloadInfo[] = [];
   let accessPos = 0;
 
@@ -283,14 +293,6 @@ function buildCandidateInfos(
     }
 
     const endByte = startByte + Buffer.byteLength(preview, "utf8");
-    const obsIds = taskEvidence.observations
-      .filter((o) =>
-        o.workspace_id === t.workspace_id && o.root_id === t.root_id &&
-        o.source_version === t.source_version && o.content_digest === t.content_digest &&
-        o.mention_span.abs_start >= startByte && o.mention_span.abs_end <= endByte &&
-        o.supporting_spans.every((s) => s.abs_start >= startByte && s.abs_end <= endByte)
-      )
-      .map((o) => o.observation_id);
     infos.push({
       candidate: {
         candidate_id: candidateId,
@@ -312,8 +314,7 @@ function buildCandidateInfos(
       end_byte: endByte,
       retained_extent: retainedExtent,
       content_complete: contentComplete,
-      original_complete: originalComplete,
-      obs_ids: obsIds
+      original_complete: originalComplete
     });
     accessPos += 1;
   }
@@ -429,7 +430,11 @@ function checkRealEncoderFit(
     active_constraints_completeness: input.governance?.completeness ?? "incomplete",
     degradation_reason: null
   });
-  return Buffer.byteLength(JSON.stringify(wire), "utf8") <= budget.max_encoded_bytes;
+  if (Buffer.byteLength(JSON.stringify(wire), "utf8") > budget.max_encoded_bytes) return false;
+  if (input.response_view === "passage") {
+    return Buffer.byteLength(JSON.stringify(projectPassageRecallResponse(wire)), "utf8") <= budget.max_encoded_bytes;
+  }
+  return true;
 }
 
 function materializeOrderedValues(

@@ -21,7 +21,7 @@ import {
   type TaskEvidenceReduction
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
-import { mergeVersionedPhysicalIntervals } from "./physical-interval-coverage.js";
+import { mergeVersionedPhysicalIntervals, versionedPinKey } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
 import {
   findUnopenedMatchingDirectoryClues,
@@ -78,7 +78,7 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
     ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id)
     : extractOrdinaryWire(input.wire, input.workspace_id);
 
-  const byPin = indexFragmentsByPin(extracted.fragments);
+  const byPin = indexFragmentsByPin(extracted.fragments, input.workspace_id);
   const { recoverableObs, droppedObsIds } = partitionObservations(input.task_evidence.observations, byPin, input.workspace_id);
   const obsIdSet = new Set(recoverableObs.map((o) => o.observation_id));
   const { recoverable: recoverableEq, droppedCount: droppedEq } = partitionEdges(
@@ -132,7 +132,7 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
   const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
   const unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
   const wireBytes = input.resource_vector.wire_bytes ?? Buffer.byteLength(JSON.stringify(input.wire), "utf8");
-  const intervalUnionBytes = input.resource_vector.interval_union_bytes ?? computeMergedByteLength(deliveredIntervals);
+  const intervalUnionBytes = input.resource_vector.interval_union_bytes ?? computeMergedByteLength(deliveredIntervals, input.workspace_id);
   const verifyMs = Math.max(0, performance.now() - startedAt);
   const totalMs = Math.max(input.stage_timings_ms.total_ms, input.stage_timings_ms.compile_ms +
     input.stage_timings_ms.acquire_ms + input.stage_timings_ms.observe_ms +
@@ -351,10 +351,13 @@ function extractPassageWire(
   };
 }
 
-function indexFragmentsByPin(fragments: readonly DeliveredByteFragment[]): Map<string, readonly DeliveredByteFragment[]> {
+function indexFragmentsByPin(
+  fragments: readonly DeliveredByteFragment[],
+  defaultWorkspaceId: string
+): Map<string, readonly DeliveredByteFragment[]> {
   const map = new Map<string, DeliveredByteFragment[]>();
   for (const frag of fragments) {
-    const key = canonicalJson([frag.workspace_id, frag.root_id, frag.source_version, frag.content_digest]);
+    const key = versionedPinKey(frag, defaultWorkspaceId);
     const list = map.get(key) ?? [];
     list.push(frag);
     map.set(key, list);
@@ -368,8 +371,7 @@ function spanMatchesDeliveredBytes(
   byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
   defaultWorkspaceId: string
 ): boolean {
-  const ws = span.workspace_id ?? defaultWorkspaceId;
-  const frags = byPin.get(canonicalJson([ws, span.root_id, span.source_version, span.content_digest]));
+  const frags = byPin.get(versionedPinKey(span, defaultWorkspaceId));
   if (frags === undefined || span.abs_end <= span.abs_start) return false;
   const expected = Buffer.from(span.text, "utf8");
   if (expected.length !== span.abs_end - span.abs_start) return false;
@@ -480,8 +482,8 @@ function applyPostDecodeRevocation(
   };
 }
 
-function computeMergedByteLength(intervals: readonly PhysicalByteInterval[]): number {
-  const merged = mergeVersionedPhysicalIntervals(intervals);
+function computeMergedByteLength(intervals: readonly PhysicalByteInterval[], defaultWorkspaceId: string): number {
+  const merged = mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId);
   let total = 0;
   for (const ranges of merged.values()) {
     for (const r of ranges) total += r.end_byte - r.start_byte;

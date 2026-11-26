@@ -1,16 +1,18 @@
 import {
   canonicalJson,
+  observationInstantOrderKey,
   type IssuedSpanEntry,
   type PackCandidatePassage,
-  type PhysicalByteInterval,
   type PremiseGuardExpr,
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import {
+  inferDefaultWorkspaceId,
   isObservationPhysicallyCovered,
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals,
   spanOverlapsMergedIntervals,
+  versionedPinKey,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import type { PackTaskContext } from "./interval-union-pack-selector.js";
@@ -47,12 +49,10 @@ export type DominanceEntry = Readonly<{
   hasCustomFitPack: boolean;
 }>;
 
-function pinKey(iv: Pick<PhysicalByteInterval, "root_id" | "source_version" | "content_digest">): string {
-  return canonicalJson([iv.root_id, iv.source_version, iv.content_digest]);
-}
-
-function spanPinKey(s: Pick<IssuedSpanEntry, "root_id" | "source_version" | "content_digest">): string {
-  return canonicalJson([s.root_id, s.source_version, s.content_digest]);
+export function defaultWorkspaceForContext(taskContext: PackTaskContext | undefined): string {
+  return taskContext === undefined
+    ? ""
+    : inferDefaultWorkspaceId(taskContext.observations, taskContext.contract.declared_scope.authorized_inventory_pins);
 }
 
 function collectGuardVars(expr: PremiseGuardExpr | undefined, out: Set<string>): void {
@@ -64,14 +64,16 @@ function collectGuardVars(expr: PremiseGuardExpr | undefined, out: Set<string>):
 
 export function obsSpansOverlapMerged(
   obs: PackTaskContext["observations"][number],
-  merged: MergedVersionedIntervalMap
+  merged: MergedVersionedIntervalMap,
+  defaultWorkspaceId = ""
 ): boolean {
+  const ws = obs.workspace_id || defaultWorkspaceId;
   const spans: IssuedSpanEntry[] = [
     obs.mention_span,
     ...obs.supporting_spans,
     ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])
   ];
-  return spans.some((span) => spanOverlapsMergedIntervals(span, merged));
+  return spans.some((span) => spanOverlapsMergedIntervals(span, merged, ws));
 }
 
 /** Precomputes suffix interaction sets J_+(index) for sound shared-source dominance. */
@@ -80,6 +82,7 @@ export function buildSuffixInteractionIndex(
   taskContext: PackTaskContext | undefined
 ): SuffixInteractionIndex {
   const n = ordered.length;
+  const defaultWs = defaultWorkspaceForContext(taskContext);
   const futureRoots: Set<string>[] = Array.from({ length: n + 1 }, () => new Set());
   const futurePins: Set<string>[] = Array.from({ length: n + 1 }, () => new Set());
   const futureObsIds: Set<string>[] = Array.from({ length: n + 1 }, () => new Set());
@@ -93,7 +96,7 @@ export function buildSuffixInteractionIndex(
     futureRoots[i] = roots;
 
     const pins = new Set(futurePins[i + 1]!);
-    for (const iv of c.intervals) pins.add(pinKey(iv));
+    for (const iv of c.intervals) pins.add(versionedPinKey(iv, defaultWs));
     futurePins[i] = pins;
 
     const obsIds = new Set(futureObsIds[i + 1]!);
@@ -104,7 +107,7 @@ export function buildSuffixInteractionIndex(
     for (const u of c.unlocked_component_ids) unlocked.add(u);
     futureUnlockedIds[i] = unlocked;
   }
-  if (taskContext !== undefined) propagateTaskInteractions(ordered, taskContext, futurePins, futureObsIds, futureGuardVars);
+  if (taskContext !== undefined) propagateTaskInteractions(ordered, taskContext, futurePins, futureObsIds, futureGuardVars, defaultWs);
   return { futureRoots, futurePins, futureObsIds, futureGuardVars, futureUnlockedIds };
 }
 
@@ -113,7 +116,8 @@ function propagateTaskInteractions(
   taskContext: PackTaskContext,
   futurePins: readonly Set<string>[],
   futureObsIds: readonly Set<string>[],
-  futureGuardVars: readonly Set<string>[]
+  futureGuardVars: readonly Set<string>[],
+  defaultWs: string
 ): void {
   const edges = [...(taskContext.equality_edges ?? []), ...(taskContext.difference_edges ?? [])];
   for (let i = ordered.length - 1; i >= 0; i -= 1) {
@@ -121,8 +125,9 @@ function propagateTaskInteractions(
     const obsIds = futureObsIds[i]!;
     const vars = futureGuardVars[i]!;
     for (const obs of taskContext.observations) {
+      const obsWs = obs.workspace_id || defaultWs;
       const obsPins = [obs.mention_span, ...obs.supporting_spans,
-        ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])].map(spanPinKey);
+        ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])].map((s) => versionedPinKey(s, obsWs));
       if (obsIds.has(obs.observation_id) || obsPins.some((p) => pins.has(p))) {
         obsIds.add(obs.observation_id);
         obsPins.forEach((p) => pins.add(p));
@@ -132,7 +137,7 @@ function propagateTaskInteractions(
       }
     }
     for (const edge of edges) {
-      const edgePins = edge.supporting_spans.map(spanPinKey);
+      const edgePins = edge.supporting_spans.map((s) => versionedPinKey(s, defaultWs));
       if (obsIds.has(edge.left_observation_id) || obsIds.has(edge.right_observation_id) || edgePins.some((p) => pins.has(p))) {
         obsIds.add(edge.left_observation_id);
         obsIds.add(edge.right_observation_id);
@@ -143,7 +148,7 @@ function propagateTaskInteractions(
     for (const gc of taskContext.guard_constraints ?? []) {
       const gcVars = new Set<string>();
       collectGuardVars(gc.expr, gcVars);
-      const gcPins = gc.provenance.kind === "source_witness" ? gc.provenance.supporting_spans.map(spanPinKey) : [];
+      const gcPins = gc.provenance.kind === "source_witness" ? gc.provenance.supporting_spans.map((s) => versionedPinKey(s, defaultWs)) : [];
       if (gcPins.some((p) => pins.has(p)) || [...gcVars].some((v) => vars.has(v))) {
         gcPins.forEach((p) => pins.add(p));
         gcVars.forEach((v) => vars.add(v));
@@ -160,9 +165,10 @@ export function buildSharedSignatureAndPrivCost(
   suffix: SuffixInteractionIndex,
   taskContext: PackTaskContext | undefined
 ): Readonly<{ key: string; privCost: number }> {
+  const defaultWs = defaultWorkspaceForContext(taskContext);
   const fPins = suffix.futurePins[index]!;
   const fRoots = suffix.futureRoots[index]!;
-  const merged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals));
+  const merged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals), defaultWs);
   const sharedIntervals: Array<readonly [string, readonly { start_byte: number; end_byte: number }[]]> = [];
   let privIntervalBytes = 0;
   for (const [pKey, ranges] of [...merged.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -183,15 +189,11 @@ export function buildSharedSignatureAndPrivCost(
     const fVars = suffix.futureGuardVars[index]!;
     if (fVars.size > 0) {
       sharedGuardPart = taskContext.guard_constraints?.filter((gc) =>
-        gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.every((s) => isSpanPhysicallyCovered(s, merged))
+        gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.every((s) => isSpanPhysicallyCovered(s, merged, defaultWs))
       ).map((gc) => gc.expr) ?? [];
     }
     if (taskContext.contract.objective.kind === "latest" && taskContext.scope_certificate?.status === "exhausted_under_contract") {
-      latestTs = taskContext.observations
-        .filter((o) => isObservationPhysicallyCovered(o, merged))
-        .map((o) => o.effective_at_iso ?? "")
-        .sort()
-        .at(-1) ?? null;
+      latestTs = computeMaxCoveredOrderKey(taskContext, merged, defaultWs);
     }
   }
   let sharedUnlocked: readonly string[] | null = null;
@@ -203,6 +205,26 @@ export function buildSharedSignatureAndPrivCost(
     key: canonicalJson([index, sharedRoots, sharedIntervals, sharedAllowed, sharedGuardPart, latestTs, sharedUnlocked]),
     privCost: privIntervalBytes + framing
   };
+}
+
+function computeMaxCoveredOrderKey(
+  taskContext: PackTaskContext,
+  merged: MergedVersionedIntervalMap,
+  defaultWs: string
+): string | null {
+  const asOf = taskContext.contract.objective.kind === "latest" ? taskContext.contract.objective.as_of_iso : undefined;
+  const asOfKey = asOf === undefined ? undefined : observationInstantOrderKey(asOf);
+  let maxKey: string | null = null;
+  for (const obs of taskContext.observations) {
+    if (!isObservationPhysicallyCovered(obs, merged, defaultWs)) continue;
+    const rawTs = obs.effective_at_iso ?? obs.recorded_at;
+    if (rawTs === undefined) continue;
+    const orderKey = observationInstantOrderKey(rawTs);
+    if (orderKey === undefined) continue;
+    if (asOfKey !== undefined && orderKey > asOfKey) continue;
+    if (maxKey === null || orderKey > maxKey) maxKey = orderKey;
+  }
+  return maxKey;
 }
 
 /** Checks Theorem 3(1) dominance A1 >= A2 within the same (index, sharedSig) bucket. */
@@ -302,22 +324,23 @@ function computeMaxPossibleMin(
   baseMin: number,
   taskContext: PackTaskContext
 ): number {
-  const currentMerged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals));
+  const defaultWs = defaultWorkspaceForContext(taskContext);
+  const currentMerged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals), defaultWs);
   const unionReachable = [...current, ...remaining];
-  const unionMerged = mergeVersionedPhysicalIntervals(unionReachable.flatMap((c) => c.intervals));
+  const unionMerged = mergeVersionedPhysicalIntervals(unionReachable.flatMap((c) => c.intervals), defaultWs);
   const allowedIds = taskContext.candidate_observation_ids === undefined ? null
     : new Set(unionReachable.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
   const coverableObs = taskContext.observations.filter((o) =>
     o.observation_kind === "instance_mention" && (allowedIds === null || allowedIds.has(o.observation_id)) &&
-    isObservationPhysicallyCovered(o, unionMerged)
+    isObservationPhysicallyCovered(o, unionMerged, defaultWs)
   );
   const coverableIds = new Set(coverableObs.map((o) => o.observation_id));
   const allCovered = (spans: readonly IssuedSpanEntry[], m: MergedVersionedIntervalMap): boolean =>
-    spans.every((s) => isSpanPhysicallyCovered(s, m));
+    spans.every((s) => isSpanPhysicallyCovered(s, m, defaultWs));
   const curAllowed = taskContext.candidate_observation_ids === undefined ? null
     : new Set(current.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
   const newlyCoverable = coverableObs.filter((o) =>
-    !((curAllowed === null || curAllowed.has(o.observation_id)) && isObservationPhysicallyCovered(o, currentMerged))
+    !((curAllowed === null || curAllowed.has(o.observation_id)) && isObservationPhysicallyCovered(o, currentMerged, defaultWs))
   );
   const newObsIds = new Set(newlyCoverable.map((o) => o.observation_id));
   const hasNewEdgeOrGuard =
@@ -332,10 +355,10 @@ function computeMaxPossibleMin(
     );
   if (hasNewEdgeOrGuard) return coverableObs.length;
   const overlapGains = remaining.map((c) => {
-    const cMerged = mergeVersionedPhysicalIntervals(c.intervals);
-    if (taskContext.candidate_observation_ids === undefined) return newlyCoverable.filter((o) => obsSpansOverlapMerged(o, cMerged)).length;
+    const cMerged = mergeVersionedPhysicalIntervals(c.intervals, defaultWs);
+    if (taskContext.candidate_observation_ids === undefined) return newlyCoverable.filter((o) => obsSpansOverlapMerged(o, cMerged, defaultWs)).length;
     const mapped = new Set(taskContext.candidate_observation_ids.get(c.candidate_id) ?? []);
-    return newlyCoverable.filter((o) => mapped.has(o.observation_id) || obsSpansOverlapMerged(o, cMerged)).length;
+    return newlyCoverable.filter((o) => mapped.has(o.observation_id) || obsSpansOverlapMerged(o, cMerged, defaultWs)).length;
   }).sort((a, b) => b - a);
   return Math.min(coverableObs.length, baseMin + overlapGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0));
 }

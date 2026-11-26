@@ -17,6 +17,7 @@ import { CoreError } from "../../shared/errors.js";
 import {
   buildSharedSignatureAndPrivCost,
   buildSuffixInteractionIndex,
+  defaultWorkspaceForContext,
   evaluateSubtreeBound,
   isDominatedByBucket,
   obsSpansOverlapMerged,
@@ -59,14 +60,14 @@ type FrontierFrame = Readonly<{
 }>;
 
 /** Computes exact union byte size over version-consistent physical intervals plus candidate framing bytes. */
-export function computeVersionedIntervalUnionBytes(selected: readonly PackCandidatePassage[]): number {
+export function computeVersionedIntervalUnionBytes(selected: readonly PackCandidatePassage[], defaultWorkspaceId = ""): number {
   let framing = 0;
   const intervals = [];
   for (const candidate of selected) {
     framing += candidate.framing_bytes ?? 0;
     intervals.push(...candidate.intervals);
   }
-  const merged = mergeVersionedPhysicalIntervals(intervals);
+  const merged = mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId);
   let intervalBytes = 0;
   for (const ranges of merged.values()) {
     for (const range of ranges) intervalBytes += range.end_byte - range.start_byte;
@@ -343,24 +344,25 @@ function evaluatePack(
 
 function upperGainForCandidate(candidate: PackCandidatePassage, taskContext: PackTaskContext | undefined): number {
   if (taskContext === undefined) return candidate.unlocked_component_ids.length;
-  const merged = mergeVersionedPhysicalIntervals(candidate.intervals);
+  const defaultWs = defaultWorkspaceForContext(taskContext);
+  const merged = mergeVersionedPhysicalIntervals(candidate.intervals, defaultWs);
   const mappedIds = taskContext.candidate_observation_ids?.get(candidate.candidate_id);
   const mappedSet = mappedIds === undefined ? undefined : new Set(mappedIds);
   let potential = 0;
   for (const obs of taskContext.observations) {
     if (obs.observation_kind !== "instance_mention") continue;
-    const matches = mappedSet === undefined ? obsSpansOverlapMerged(obs, merged)
-      : (mappedSet.has(obs.observation_id) || obsSpansOverlapMerged(obs, merged));
+    const matches = mappedSet === undefined ? obsSpansOverlapMerged(obs, merged, defaultWs)
+      : (mappedSet.has(obs.observation_id) || obsSpansOverlapMerged(obs, merged, defaultWs));
     if (matches) potential += 1;
   }
   for (const eq of taskContext.equality_edges ?? []) {
-    if (eq.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
+    if (eq.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged, defaultWs))) potential += 1;
   }
   for (const diff of taskContext.difference_edges ?? []) {
-    if (diff.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
+    if (diff.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged, defaultWs))) potential += 1;
   }
   for (const gc of taskContext.guard_constraints ?? []) {
-    if (gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) {
+    if (gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged, defaultWs))) {
       potential += 1;
     }
   }

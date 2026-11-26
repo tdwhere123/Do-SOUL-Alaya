@@ -248,7 +248,8 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       executionReceipt = {
         ...executionReceipt,
         task_delivery_receipt: buildTaskDeliveryReceiptForExecution({
-          input: sent, index: encoded.index, selectionIndex: index, previews, metadata: sourceMetadata, governance,
+          input: sent, index: encoded.index, selectionIndex: index, priorReceipt: executionReceipt.task_delivery_receipt,
+          previews, metadata: sourceMetadata, governance,
           deliveryId: issuedDeliveryId, memberIndex, passageEnrichment, continuityByLabel,
           directoryAttributionByLabel, actual: executionReceipt.actual,
           requestDigest: recallDeliveryIdentity(sent).request_digest,
