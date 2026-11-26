@@ -14,15 +14,66 @@ export type PolarityItem = {
 export const OWNER_VERB = String.raw`has|have|had|owns|got|gets|get|received|brought|keeps|(?:hosted|owned|adopted|kept|named)(?!\s+by\b)`;
 export const POST_OWNER = String.raw`belong(?:s|ed)?\s+to|(?:(?:is|are|was|were|be|been)\s+)?(?:owned|hosted|adopted|kept)\s+by`;
 const PERSON = String.raw`[\p{L}][\p{L}'-]*`;
-const OWNER_SPLIT = new RegExp(
-  [
-    String.raw`(?:[,;]|\b(?:while|whereas|but|and)\s+)\s*(?=${PERSON}(?:'s\b|\s+(?:${OWNER_VERB})\b))`,
-    String.raw`(?:[,;]|\b(?:while|whereas|but)\s+)\s*(?=${PERSON}(?:\s*(?:,\s*|\s+and\s+)\s*${PERSON})*\s+(?:${POST_OWNER})\b)`,
-    String.raw`(?<=(?:${POST_OWNER})\s+${PERSON})(?:\s*,\s*|\s+)(?:and|but|while|whereas)\s+`
-  ].join("|"),
+const NOUN_LIST_PASSIVE = String.raw`${PERSON}(?:\s*(?:,\s*(?:and\s+)?|\s+and\s+)\s*${PERSON})*\s+(?:${POST_OWNER})\b`;
+const ACTIVE_PRE_OWNER = new RegExp(
+  String.raw`(?:[,;]|\b(?:while|whereas|but|and)\s+)\s*(?=${PERSON}(?:'s\b|\s+(?:${OWNER_VERB})\b))`,
+  "giu"
+);
+const COMPLETED_PASSIVE = new RegExp(
+  String.raw`(?<=\b(?:${POST_OWNER})\s+${PERSON})(?:\s*,\s*|\s+)(?:and|but|while|whereas)\s+`,
+  "giu"
+);
+const PASSIVE_NOUN_LIST = new RegExp(
+  String.raw`(?:[,;]|\b(?:while|whereas|but)\s+)\s*(?=${NOUN_LIST_PASSIVE})`,
+  "giu"
+);
+export const OWNER_NAME = new RegExp(
+  String.raw`\b([\p{L}][\p{L}'-]*)(?:'s|\s+(?:${OWNER_VERB}))\b`,
+  "giu"
+);
+export const POST_OWNER_NAME = new RegExp(
+  String.raw`\b(?:${POST_OWNER})\s+([\p{L}][\p{L}'-]*)\b`,
   "giu"
 );
 const POST_OWNER_SPAN = new RegExp(String.raw`\b(?:${POST_OWNER})\s+[\p{L}][\p{L}'-]*\b`, "giu");
+
+export function hasOwnerPredicate(text: string): boolean {
+  return new RegExp(OWNER_NAME.source, "iu").test(text) || new RegExp(POST_OWNER_NAME.source, "iu").test(text);
+}
+
+function nextClauseCut(span: string): { readonly at: number; readonly right: number } | null {
+  const cuts: { readonly at: number; readonly right: number }[] = [];
+  for (const match of span.matchAll(ACTIVE_PRE_OWNER)) {
+    if ((match.index ?? 0) === 0) continue;
+    cuts.push({ at: match.index ?? 0, right: (match.index ?? 0) + match[0].length });
+  }
+  for (const match of span.matchAll(COMPLETED_PASSIVE)) {
+    cuts.push({ at: match.index ?? 0, right: (match.index ?? 0) + match[0].length });
+  }
+  for (const match of span.matchAll(PASSIVE_NOUN_LIST)) {
+    if ((match.index ?? 0) === 0) continue;
+    if (!hasOwnerPredicate(span.slice(0, match.index))) continue;
+    cuts.push({ at: match.index ?? 0, right: (match.index ?? 0) + match[0].length });
+  }
+  if (cuts.length === 0) return null;
+  return cuts.reduce((best, cut) => (cut.at < best.at || (cut.at === best.at && cut.right < best.right) ? cut : best));
+}
+
+export function splitClauseSpan(span: string): string[] {
+  const parts: string[] = [];
+  let rest = span.trim();
+  while (rest.length > 0) {
+    const cut = nextClauseCut(rest);
+    if (cut === null) {
+      parts.push(rest);
+      break;
+    }
+    const left = rest.slice(0, cut.at).trim();
+    if (left.length > 0) parts.push(left);
+    rest = rest.slice(cut.right).trim();
+  }
+  return parts;
+}
 
 export function peelParens(text: string): { readonly host: string; readonly inner: readonly string[] } {
   const inner: string[] = [];
@@ -40,20 +91,10 @@ export function splitSentences(text: string): string[] {
     .filter((part) => part.length > 0);
 }
 
-export function splitOwnerClauses(text: string): string[] {
-  return splitSentences(text).flatMap((sentence) => {
-    OWNER_SPLIT.lastIndex = 0;
-    return sentence.split(OWNER_SPLIT).map((row) => row.trim()).filter((row) => row.length > 0);
-  });
-}
-
 export function splitAttributionClauses(text: string): string[] {
   return splitSentences(text).flatMap((sentence) => {
     const { host, inner } = peelParens(sentence);
-    return [host, ...inner].flatMap((part) => {
-      OWNER_SPLIT.lastIndex = 0;
-      return part.split(OWNER_SPLIT).map((row) => row.trim()).filter((row) => row.length > 0);
-    });
+    return [host, ...inner].flatMap(splitClauseSpan);
   });
 }
 

@@ -5,14 +5,14 @@ import {
   isNegated,
   listTail,
   looksLikeListedName,
-  OWNER_VERB,
+  OWNER_NAME,
   peelParens,
   polarityItems,
-  POST_OWNER,
+  POST_OWNER_NAME,
   sentenceHasPronoun,
   splitAttributionClauses,
+  splitClauseSpan,
   splitList,
-  splitOwnerClauses,
   splitSentences,
   stripListNoise
 } from "./structured-answer-clauses.js";
@@ -124,26 +124,45 @@ function itemMatchesRequired(item: string, rubric: StructuredCountRubric): boole
   return allAliases(rubric).some((alias) => hasToken(item, alias));
 }
 
+function isCompetingOnlyClause(clause: string, rubric: StructuredCountRubric): boolean {
+  return rubric.subject !== undefined
+    && hasCompetingSubject(clause, rubric, rubric.subject)
+    && !hasToken(clause, rubric.subject);
+}
+
+function collectNameExtras(
+  clause: string,
+  rubric: StructuredCountRubric,
+  stop: ReadonlySet<string>,
+  extras: string[]
+): void {
+  for (const item of splitList(listTail(stripListNoise(clause)))) {
+    if (isNegated(item) || itemMatchesRequired(item, rubric) || !looksLikeListedName(item, stop)) continue;
+    extras.push(item.trim());
+  }
+}
+
 function extraListedNames(text: string, rubric: StructuredCountRubric): string[] {
   const stop = stopWords(rubric);
   const extras: string[] = [];
-  for (const clause of splitOwnerClauses(text)) {
-    if (rubric.subject !== undefined && hasCompetingSubject(clause, rubric, rubric.subject)
-      && !hasToken(clause, rubric.subject)) continue;
-    const cleaned = stripListNoise(clause);
-    if (!cleaned.includes(":") && !/,/.test(cleaned)) continue;
-    const { host, inner } = peelParens(clause);
-    const items = [
-      ...splitList(listTail(stripListNoise(host))),
-      ...inner.flatMap((body) => {
-        if (rubric.subject !== undefined && hasCompetingSubject(body, rubric, rubric.subject)
-          && !hasToken(body, rubric.subject)) return [];
-        return splitList(body);
-      })
-    ];
-    for (const item of items) {
-      if (isNegated(item) || itemMatchesRequired(item, rubric) || !looksLikeListedName(item, stop)) continue;
-      extras.push(item.trim());
+  for (const sentence of splitSentences(text)) {
+    const { host, inner } = peelParens(sentence);
+    let hostHasTargetList = false;
+    for (const hc of splitClauseSpan(host)) {
+      if (isCompetingOnlyClause(hc, rubric)) continue;
+      const cleanedHc = stripListNoise(hc);
+      if (!cleanedHc.includes(":") && !/,/.test(cleanedHc)) continue;
+      hostHasTargetList = true;
+      collectNameExtras(hc, rubric, stop, extras);
+    }
+    for (const body of inner) {
+      for (const ic of splitClauseSpan(body)) {
+        if (isCompetingOnlyClause(ic, rubric)) continue;
+        const cleanedIc = stripListNoise(ic);
+        const icIsList = cleanedIc.includes(":") || /,/.test(cleanedIc);
+        if (!icIsList && !hostHasTargetList) continue;
+        collectNameExtras(ic, rubric, stop, extras);
+      }
     }
   }
   return extras;
@@ -159,14 +178,6 @@ function entityAffirmed(sentences: readonly string[], rubric: StructuredCountRub
   return sentences.some((sentence) => entityAffirmedIn(sentence, rubric, entity));
 }
 
-const OWNER_NAME = new RegExp(
-  String.raw`\b([\p{L}][\p{L}'-]*)(?:'s|\s+(?:${OWNER_VERB}))\b`,
-  "giu"
-);
-const POST_OWNER_NAME = new RegExp(
-  String.raw`\b(?:${POST_OWNER})\s+([\p{L}][\p{L}'-]*)\b`,
-  "giu"
-);
 const PRONOUN_NAMES = new Set(["she", "he", "they", "her", "his", "their"]);
 
 type SubjectOwner = "target" | "competitor" | "none";

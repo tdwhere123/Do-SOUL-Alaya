@@ -403,6 +403,32 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
     gold: PET_RUBRIC,
     prediction: "Melanie has Oliver, Luna, and Bailey (Alice has Max)."
   }).structured_set_count_verdict).toBe("pass");
+  const commaOwned = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver. Luna, Bailey, Max were owned by Alice."
+  });
+  expect(commaOwned.structured_set_count_verdict).toBe("fail");
+  expect(commaOwned.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Luna", "wrong_subject:Bailey"]));
+  const andOwned = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver. Luna, Bailey and Max were owned by Alice."
+  });
+  expect(andOwned.structured_set_count_verdict).toBe("fail");
+  expect(andOwned.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Luna", "wrong_subject:Bailey"]));
+  const mixedOwned = evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, Bailey, and Max were owned by Alice."
+  });
+  expect(mixedOwned.structured_set_count_verdict).toBe("fail");
+  expect(mixedOwned.structured_reasons).toEqual(expect.arrayContaining(["wrong_subject:Luna", "wrong_subject:Bailey"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Alice has birds (Melanie has Oliver, Luna, and Bailey)."
+  }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has Oliver, Luna, and Bailey (Charlie, and Alice has Max)."
+  }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
 });
 
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
