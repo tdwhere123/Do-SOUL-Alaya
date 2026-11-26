@@ -180,7 +180,7 @@ function absorbLocator(d: RootDomain, loc: TypedEvidenceLocator | undefined, aut
   if (loc.modality === "text_utf8_span") {
     if (d.modality === "image_crop" || d.modality === "video_segment") d.reason ??= d.modality === "image_crop" ? CROP : CLOCK;
     else d.modality ??= "text_utf8_span";
-    return;
+    if (auth) d.authoritative = true; return;
   }
   if (d.modality === "text_utf8_span" || (d.modality !== undefined && d.modality !== loc.modality)) {
     d.reason ??= loc.modality === "video_segment" || d.modality === "video_segment" ? CLOCK : CROP;
