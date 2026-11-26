@@ -137,7 +137,28 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
   const totalMs = Math.max(input.stage_timings_ms.total_ms, input.stage_timings_ms.compile_ms +
     input.stage_timings_ms.acquire_ms + input.stage_timings_ms.observe_ms +
     input.stage_timings_ms.select_ms + input.stage_timings_ms.encode_ms + verifyMs);
+  return buildFinalDeliveryReceipt({
+    input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds,
+    unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs
+  });
+}
 
+function buildFinalDeliveryReceipt(args: Readonly<{
+  input: VerifyDecodedDeliveryEvidenceInput;
+  extracted: ExtractedWireDelivery;
+  recoverableObs: readonly GroundedObservation[];
+  recoverableEq: readonly GroundedEqualityEdge[];
+  recoverableDiff: readonly GroundedDifferenceEdge[];
+  droppedObsIds: readonly string[];
+  unopenedLabels: readonly string[];
+  reduction: TaskEvidenceReduction;
+  plan: ReturnType<typeof planTaskObservations>;
+  wireBytes: number;
+  intervalUnionBytes: number;
+  verifyMs: number;
+  totalMs: number;
+}>): TaskDeliveryReceipt {
+  const { input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds, unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs } = args;
   const receiptBody = {
     schema_version: 1 as const,
     workspace_id: input.workspace_id,
@@ -160,7 +181,7 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
     recoverable_observation_ids: recoverableObs.map((o) => o.observation_id).sort(),
     recoverable_edge_ids: [...recoverableEq.map((e) => e.edge_id), ...recoverableDiff.map((d) => d.edge_id)].sort(),
     dropped_or_stale_observation_ids: [...droppedObsIds].sort(),
-    unopened_directory_labels: unopenedLabels,
+    unopened_directory_labels: [...unopenedLabels],
     semantic_status: reduction.semantic_status,
     execution_status: plan.execution_status,
     observed_count_bounds: reduction.observed_count_bounds,
@@ -223,58 +244,66 @@ function extractOrdinaryWire(wire: SoulMemorySearchResponseWire, workspaceId: st
     const label = `R${String(i + 1).padStart(2, "0")}`;
     const span = row.target.span;
     if (row.payload_available !== true || span === undefined) {
-      unreadSpans.push({
-        workspace_id: row.target.workspace_id, root_id: row.target.root_id,
-        source_version: row.target.source_version, content_digest: row.target.content_digest,
-        next_offset: 0, label, delivery_id: wire.delivery_id
-      });
+      unreadSpans.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, next_offset: 0, label, delivery_id: wire.delivery_id });
       continue;
     }
     const bytes = Buffer.from(row.content_preview, "utf8");
     if (span.content_end <= span.content_start || bytes.length !== span.content_end - span.content_start) {
-      if (span.content_end > span.content_start) {
-        disclosureInvalid = true;
-        disclosureError = "span_byte_length_mismatch";
-      }
+      if (span.content_end > span.content_start) { disclosureInvalid = true; disclosureError = "span_byte_length_mismatch"; }
       continue;
     }
-    fragments.push({
-      workspace_id: row.target.workspace_id, root_id: row.target.root_id,
-      source_version: row.target.source_version, content_digest: row.target.content_digest,
-      start_byte: span.content_start, end_byte: span.content_end, bytes
-    });
-    exposures.push({
-      workspace_id: row.target.workspace_id, root_id: row.target.root_id,
-      source_version: row.target.source_version, content_digest: row.target.content_digest,
-      start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview,
-      delivery_slot: { delivery_id: wire.delivery_id, label }
-    });
+    fragments.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, start_byte: span.content_start, end_byte: span.content_end, bytes });
+    exposures.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: { delivery_id: wire.delivery_id, label } });
     if (!span.content_complete || span.content_start > 0) {
-      unreadSpans.push({
-        workspace_id: row.target.workspace_id, root_id: row.target.root_id,
-        source_version: row.target.source_version, content_digest: row.target.content_digest,
-        next_offset: !span.content_complete ? span.content_end : 0, label, delivery_id: wire.delivery_id
-      });
+      unreadSpans.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, next_offset: !span.content_complete ? span.content_end : 0, label, delivery_id: wire.delivery_id });
     }
   }
-  const directoryEntries: DirectoryClueEntry[] = (wire.member_index ?? []).map((line) => ({
-    label: line.label, line: line.line, delivery_id: wire.delivery_id, workspace_id: workspaceId
-  }));
-  const withinBudgetRows = wire.results.every((r) => r.budget_state.within_budget) &&
-    (wire.results.length === 0 || totalRowTokens <= maxRowTokens);
+  const directoryEntries: DirectoryClueEntry[] = (wire.member_index ?? []).map((line) => ({ label: line.label, line: line.line, delivery_id: wire.delivery_id, workspace_id: workspaceId }));
+  const withinBudgetRows = wire.results.every((r) => r.budget_state.within_budget) && (wire.results.length === 0 || totalRowTokens <= maxRowTokens);
   return {
-    encoder_id: deltaAllowed && wire.index?.representation.disclosure_codec === "page_delta"
-      ? "ordinary_page_delta_v2" : "ordinary_wire_v1",
-    delivery_id: wire.delivery_id,
-    delivered_slot_count: wire.results.length,
-    within_budget_rows: withinBudgetRows,
-    fragments,
-    exposures,
-    unread_spans: unreadSpans,
-    directory_entries: directoryEntries,
-    disclosure_invalid: disclosureInvalid,
+    encoder_id: deltaAllowed && wire.index?.representation.disclosure_codec === "page_delta" ? "ordinary_page_delta_v2" : "ordinary_wire_v1",
+    delivery_id: wire.delivery_id, delivered_slot_count: wire.results.length, within_budget_rows: withinBudgetRows,
+    fragments, exposures, unread_spans: unreadSpans, directory_entries: directoryEntries, disclosure_invalid: disclosureInvalid,
     ...(disclosureError === undefined ? {} : { disclosure_error: disclosureError })
   };
+}
+
+function verifyCompanionWireForPassage(
+  passage: SoulRecallPassageResponse,
+  companionWire: SoulMemorySearchResponseWire,
+  workspaceId: string
+): Readonly<{ ok: boolean; withinBudget: boolean; companion: ExtractedWireDelivery }> {
+  const companion = extractOrdinaryWire(companionWire, workspaceId);
+  if (companionWire.delivery_id !== passage.delivery_id || companion.disclosure_invalid ||
+    companionWire.results.length !== passage.items.length) {
+    return { ok: false, withinBudget: false, companion };
+  }
+  const compByPin = indexFragmentsByPin(companion.fragments, workspaceId);
+  for (let i = 0; i < passage.items.length; i += 1) {
+    const item = passage.items[i]!;
+    if (item.kind !== "source_passage") continue;
+    const rankIdx = (item.rank ?? i + 1) - 1;
+    const compRow = companionWire.results[rankIdx];
+    if (compRow === undefined || compRow.target.kind !== "source_evidence") {
+      return { ok: false, withinBudget: false, companion };
+    }
+    if (item.source_target !== undefined && (item.source_target.root_id !== compRow.target.root_id ||
+      item.source_target.source_version !== compRow.target.source_version ||
+      item.source_target.content_digest !== compRow.target.content_digest)) {
+      return { ok: false, withinBudget: false, companion };
+    }
+    if (!item.payload_available) continue;
+    for (const frag of item.fragments) {
+      const spanCheck: IssuedSpanEntry = {
+        span_id: "comp", workspace_id: compRow.target.workspace_id, root_id: compRow.target.root_id,
+        source_version: compRow.target.source_version, content_digest: compRow.target.content_digest,
+        rel_start: 0, rel_end: frag.end_byte - frag.start_byte,
+        abs_start: frag.start_byte, abs_end: frag.end_byte, kind: "exposure", text: frag.text
+      };
+      if (!spanMatchesDeliveredBytes(spanCheck, compByPin, workspaceId)) return { ok: false, withinBudget: false, companion };
+    }
+  }
+  return { ok: true, withinBudget: companion.within_budget_rows, companion };
 }
 
 function extractPassageWire(
@@ -282,71 +311,56 @@ function extractPassageWire(
   companionWire: SoulMemorySearchResponseWire | undefined,
   workspaceId: string
 ): ExtractedWireDelivery {
+  const directoryEntries: DirectoryClueEntry[] = (passage.directory ?? []).map((dir) => ({
+    label: dir.label, line: dir.line, delivery_id: passage.delivery_id, workspace_id: workspaceId,
+    ...(dir.attribution?.opening_quote === undefined ? {} : { opening_quote: dir.attribution.opening_quote })
+  }));
+  const compCheck = companionWire === undefined ? undefined : verifyCompanionWireForPassage(passage, companionWire, workspaceId);
+  if (compCheck !== undefined && !compCheck.ok) {
+    return {
+      encoder_id: "passage_v1", delivery_id: passage.delivery_id, delivered_slot_count: passage.items.length,
+      within_budget_rows: false, fragments: [], exposures: [], unread_spans: [], directory_entries: directoryEntries,
+      disclosure_invalid: true, disclosure_error: "companion_wire_mismatch"
+    };
+  }
   const fragments: DeliveredByteFragment[] = [];
   const exposures: SourceExposureDescriptor[] = [];
   const unreadSpans: UnreadSpanHint[] = [];
   let disclosureInvalid = false;
   let disclosureError: string | undefined;
-
   for (let i = 0; i < passage.items.length; i += 1) {
     const item = passage.items[i]!;
     if (item.kind !== "source_passage") continue;
-    const rankIdx = (item.rank ?? i + 1) - 1;
-    const compTarget = companionWire?.results[rankIdx]?.target;
+    const compTarget = companionWire?.results[(item.rank ?? i + 1) - 1]?.target;
     const pin = item.source_target !== undefined
-      ? {
-          workspace_id: workspaceId, root_id: item.source_target.root_id,
-          source_version: item.source_target.source_version, content_digest: item.source_target.content_digest
-        }
+      ? { workspace_id: compTarget?.kind === "source_evidence" ? compTarget.workspace_id : workspaceId,
+          root_id: item.source_target.root_id, source_version: item.source_target.source_version, content_digest: item.source_target.content_digest }
       : compTarget?.kind === "source_evidence"
-        ? {
-            workspace_id: compTarget.workspace_id, root_id: compTarget.root_id,
-            source_version: compTarget.source_version, content_digest: compTarget.content_digest
-          }
+        ? { workspace_id: compTarget.workspace_id, root_id: compTarget.root_id, source_version: compTarget.source_version, content_digest: compTarget.content_digest }
         : undefined;
-    if (pin === undefined) {
-      disclosureInvalid = true;
-      disclosureError = "passage_source_pin_unbound";
-      continue;
-    }
+    if (pin === undefined) { disclosureInvalid = true; disclosureError = "passage_source_pin_unbound"; continue; }
     if (item.payload_available) {
       for (const frag of item.fragments) {
         const bytes = Buffer.from(frag.text, "utf8");
         if (frag.end_byte <= frag.start_byte || bytes.length !== frag.end_byte - frag.start_byte) {
-          disclosureInvalid = true;
-          disclosureError = "passage_fragment_byte_mismatch";
-          continue;
+          disclosureInvalid = true; disclosureError = "passage_fragment_byte_mismatch"; continue;
         }
         fragments.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, bytes });
-        exposures.push({
-          ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
-          ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } })
-        });
+        exposures.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
+          ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } }) });
       }
     }
     const cov = item.coverage;
     if (!item.payload_available || item.open_at !== undefined || cov.more_before === true ||
       cov.more_after === true || cov.more_before === "unknown" || cov.more_after === "unknown") {
-      unreadSpans.push({
-        ...pin, next_offset: item.open_at ?? cov.next_offset ?? 0,
-        ...(item.label === undefined ? {} : { label: item.label }), delivery_id: passage.delivery_id
-      });
+      unreadSpans.push({ ...pin, next_offset: item.open_at ?? cov.next_offset ?? 0,
+        ...(item.label === undefined ? {} : { label: item.label }), delivery_id: passage.delivery_id });
     }
   }
-  const directoryEntries: DirectoryClueEntry[] = (passage.directory ?? []).map((dir) => ({
-    label: dir.label, line: dir.line, delivery_id: passage.delivery_id, workspace_id: workspaceId,
-    ...(dir.attribution?.opening_quote === undefined ? {} : { opening_quote: dir.attribution.opening_quote })
-  }));
   return {
-    encoder_id: "passage_v1",
-    delivery_id: passage.delivery_id,
-    delivered_slot_count: passage.items.length,
-    within_budget_rows: true,
-    fragments,
-    exposures,
-    unread_spans: unreadSpans,
-    directory_entries: directoryEntries,
-    disclosure_invalid: disclosureInvalid,
+    encoder_id: "passage_v1", delivery_id: passage.delivery_id, delivered_slot_count: passage.items.length,
+    within_budget_rows: compCheck?.withinBudget ?? true, fragments, exposures, unread_spans: unreadSpans,
+    directory_entries: directoryEntries, disclosure_invalid: disclosureInvalid,
     ...(disclosureError === undefined ? {} : { disclosure_error: disclosureError })
   };
 }
@@ -414,64 +428,41 @@ function partitionObservations(
 }
 
 function partitionEdges<T extends GroundedEqualityEdge | GroundedDifferenceEdge>(
-  edges: readonly T[],
-  obsIdSet: ReadonlySet<string>,
-  byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
-  defaultWorkspaceId: string
+  edges: readonly T[], obsIdSet: ReadonlySet<string>, byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>, defaultWorkspaceId: string
 ): Readonly<{ recoverable: readonly T[]; droppedCount: number }> {
   const recoverable: T[] = [];
   let droppedCount = 0;
   for (const edge of edges) {
     if (obsIdSet.has(edge.left_observation_id) && obsIdSet.has(edge.right_observation_id) &&
-      edge.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId))) {
-      recoverable.push(edge);
-    } else {
-      droppedCount += 1;
-    }
+      edge.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId))) recoverable.push(edge);
+    else droppedCount += 1;
   }
   return { recoverable, droppedCount };
 }
 
 function partitionGuards(
-  constraints: readonly GuardConstraint[],
-  byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
-  defaultWorkspaceId: string
+  constraints: readonly GuardConstraint[], byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>, defaultWorkspaceId: string
 ): Readonly<{ recoverable: readonly GuardConstraint[]; droppedCount: number }> {
   const recoverable: GuardConstraint[] = [];
   let droppedCount = 0;
   for (const gc of constraints) {
-    if (gc.provenance.kind === "contract_prior" ||
-      gc.provenance.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId))) {
+    if (gc.provenance.kind === "contract_prior" || gc.provenance.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId))) {
       recoverable.push(gc);
-    } else {
-      droppedCount += 1;
-    }
+    } else droppedCount += 1;
   }
   return { recoverable, droppedCount };
 }
 
 function applyPostDecodeRevocation(
-  reduction: TaskEvidenceReduction,
-  taskEvidence: RecallTaskEvidenceContext,
-  hasInvalidation: boolean,
-  disclosureInvalid: boolean,
-  hasDroppedEdgeOrGuard: boolean,
-  hasDroppedObs: boolean
+  reduction: TaskEvidenceReduction, taskEvidence: RecallTaskEvidenceContext, hasInvalidation: boolean,
+  disclosureInvalid: boolean, hasDroppedEdgeOrGuard: boolean, hasDroppedObs: boolean
 ): TaskEvidenceReduction {
   if (!hasInvalidation) return reduction;
   const assumptions = [...reduction.certificate_assumptions];
-  if (disclosureInvalid && !assumptions.includes("scope_invalidated:disclosure_decode_failed")) {
-    assumptions.push("scope_invalidated:disclosure_decode_failed");
-  }
-  if (hasDroppedObs && !assumptions.includes("scope_invalidated:dropped_or_stale_observations")) {
-    assumptions.push("scope_invalidated:dropped_or_stale_observations");
-  }
-  if (hasDroppedEdgeOrGuard && !assumptions.includes("scope_invalidated:dropped_edge_or_guard")) {
-    assumptions.push("scope_invalidated:dropped_edge_or_guard");
-  }
-  if (reduction.semantic_status !== "certified_complete") {
-    return { ...reduction, scope_status: "open", certificate_assumptions: assumptions };
-  }
+  if (disclosureInvalid && !assumptions.includes("scope_invalidated:disclosure_decode_failed")) assumptions.push("scope_invalidated:disclosure_decode_failed");
+  if (hasDroppedObs && !assumptions.includes("scope_invalidated:dropped_or_stale_observations")) assumptions.push("scope_invalidated:dropped_or_stale_observations");
+  if (hasDroppedEdgeOrGuard && !assumptions.includes("scope_invalidated:dropped_edge_or_guard")) assumptions.push("scope_invalidated:dropped_edge_or_guard");
+  if (reduction.semantic_status !== "certified_complete") return { ...reduction, scope_status: "open", certificate_assumptions: assumptions };
   const { singleton_answer: _singleton, ...restBounds } = reduction.task_answer_bounds;
   return {
     ...reduction,
@@ -483,9 +474,8 @@ function applyPostDecodeRevocation(
 }
 
 function computeMergedByteLength(intervals: readonly PhysicalByteInterval[], defaultWorkspaceId: string): number {
-  const merged = mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId);
   let total = 0;
-  for (const ranges of merged.values()) {
+  for (const ranges of mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId).values()) {
     for (const r of ranges) total += r.end_byte - r.start_byte;
   }
   return total;

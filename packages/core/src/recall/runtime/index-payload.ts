@@ -675,7 +675,7 @@ function observedMemoryRevisionMatches(
   return observedRevision === entry.target.source_revision;
 }
 
-function sourceMetadataFrom(row: Readonly<{
+export function sourceMetadataFrom(row: Readonly<{
   readonly source_lookup_reasons?: RecallSourceMetadata["source_lookup_reasons"];
   readonly evidence_refs?: readonly string[];
   readonly staged_warnings?: RecallSourceMetadata["staged_warnings"];

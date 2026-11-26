@@ -112,7 +112,7 @@ export const DeliveryResourceVectorSchema = z
     work_units_spent: NonNegativeIntSchema,
     memory_bytes_spent: NonNegativeIntSchema,
     native_bytes_read: NonNegativeIntSchema,
-    provider_calls: z.literal(0),
+    provider_calls: NonNegativeIntSchema,
     garden_enqueue: z.literal(0),
     open_actions_taken: NonNegativeIntSchema
   })

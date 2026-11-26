@@ -124,37 +124,85 @@ function propagateTaskInteractions(
     const pins = futurePins[i]!;
     const obsIds = futureObsIds[i]!;
     const vars = futureGuardVars[i]!;
-    for (const obs of taskContext.observations) {
-      const obsWs = obs.workspace_id || defaultWs;
-      const obsPins = [obs.mention_span, ...obs.supporting_spans,
-        ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])].map((s) => versionedPinKey(s, obsWs));
-      if (obsIds.has(obs.observation_id) || obsPins.some((p) => pins.has(p))) {
-        obsIds.add(obs.observation_id);
-        obsPins.forEach((p) => pins.add(p));
-        if (typeof obs.subject_match !== "string") collectGuardVars(obs.subject_match.guard, vars);
-        if (typeof obs.category_match !== "string") collectGuardVars(obs.category_match.guard, vars);
-        collectGuardVars(obs.realization_guard, vars);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const obs of taskContext.observations) {
+        const obsWs = obs.workspace_id || defaultWs;
+        const obsPins = [obs.mention_span, ...obs.supporting_spans,
+          ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])].map((s) => versionedPinKey(s, obsWs));
+        const obsVars = new Set<string>();
+        if (typeof obs.subject_match !== "string") collectGuardVars(obs.subject_match.guard, obsVars);
+        if (typeof obs.category_match !== "string") collectGuardVars(obs.category_match.guard, obsVars);
+        collectGuardVars(obs.realization_guard, obsVars);
+        if (obsIds.has(obs.observation_id) || obsPins.some((p) => pins.has(p)) || [...obsVars].some((v) => vars.has(v))) {
+          if (!obsIds.has(obs.observation_id)) { obsIds.add(obs.observation_id); changed = true; }
+          for (const p of obsPins) if (!pins.has(p)) { pins.add(p); changed = true; }
+          for (const v of obsVars) if (!vars.has(v)) { vars.add(v); changed = true; }
+        }
       }
-    }
-    for (const edge of edges) {
-      const edgePins = edge.supporting_spans.map((s) => versionedPinKey(s, defaultWs));
-      if (obsIds.has(edge.left_observation_id) || obsIds.has(edge.right_observation_id) || edgePins.some((p) => pins.has(p))) {
-        obsIds.add(edge.left_observation_id);
-        obsIds.add(edge.right_observation_id);
-        edgePins.forEach((p) => pins.add(p));
-        collectGuardVars(edge.guard, vars);
+      for (const edge of edges) {
+        const edgePins = edge.supporting_spans.map((s) => versionedPinKey(s, defaultWs));
+        const edgeVars = new Set<string>();
+        collectGuardVars(edge.guard, edgeVars);
+        if (obsIds.has(edge.left_observation_id) || obsIds.has(edge.right_observation_id) ||
+          edgePins.some((p) => pins.has(p)) || [...edgeVars].some((v) => vars.has(v))) {
+          if (!obsIds.has(edge.left_observation_id)) { obsIds.add(edge.left_observation_id); changed = true; }
+          if (!obsIds.has(edge.right_observation_id)) { obsIds.add(edge.right_observation_id); changed = true; }
+          for (const p of edgePins) if (!pins.has(p)) { pins.add(p); changed = true; }
+          for (const v of edgeVars) if (!vars.has(v)) { vars.add(v); changed = true; }
+        }
       }
-    }
-    for (const gc of taskContext.guard_constraints ?? []) {
-      const gcVars = new Set<string>();
-      collectGuardVars(gc.expr, gcVars);
-      const gcPins = gc.provenance.kind === "source_witness" ? gc.provenance.supporting_spans.map((s) => versionedPinKey(s, defaultWs)) : [];
-      if (gcPins.some((p) => pins.has(p)) || [...gcVars].some((v) => vars.has(v))) {
-        gcPins.forEach((p) => pins.add(p));
-        gcVars.forEach((v) => vars.add(v));
+      for (const gc of taskContext.guard_constraints ?? []) {
+        const gcVars = new Set<string>();
+        collectGuardVars(gc.expr, gcVars);
+        const gcPins = gc.provenance.kind === "source_witness" ? gc.provenance.supporting_spans.map((s) => versionedPinKey(s, defaultWs)) : [];
+        if (gcPins.some((p) => pins.has(p)) || [...gcVars].some((v) => vars.has(v))) {
+          for (const p of gcPins) if (!pins.has(p)) { pins.add(p); changed = true; }
+          for (const v of gcVars) if (!vars.has(v)) { vars.add(v); changed = true; }
+        }
       }
     }
   }
+}
+
+function buildSharedGuardPart(
+  current: readonly PackCandidatePassage[],
+  merged: MergedVersionedIntervalMap,
+  index: number,
+  suffix: SuffixInteractionIndex,
+  taskContext: PackTaskContext,
+  defaultWs: string
+): unknown {
+  const fVars = suffix.futureGuardVars[index]!;
+  const fObs = suffix.futureObsIds[index]!;
+  const allowedIds = taskContext.candidate_observation_ids === undefined ? null
+    : new Set(current.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
+  const coveredObs = taskContext.observations.filter((o) =>
+    (allowedIds === null || allowedIds.has(o.observation_id)) && isObservationPhysicallyCovered(o, merged, defaultWs)
+  );
+  const coveredObsIds = new Set(coveredObs.map((o) => o.observation_id));
+  const constraints = (taskContext.guard_constraints ?? [])
+    .filter((gc) => gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.every((s) => isSpanPhysicallyCovered(s, merged, defaultWs)))
+    .filter((gc) => {
+      if (fVars.size === 0) return true;
+      const gv = new Set<string>();
+      collectGuardVars(gc.expr, gv);
+      return [...gv].some((v) => fVars.has(v));
+    })
+    .map((gc) => canonicalJson(gc.expr))
+    .sort();
+  const guardedObs = coveredObs
+    .filter((o) => fObs.has(o.observation_id) || typeof o.subject_match !== "string" || typeof o.category_match !== "string" || o.realization_guard !== undefined)
+    .map((o) => canonicalJson([o.observation_id, o.subject_match, o.category_match, o.realization_guard ?? null]))
+    .sort();
+  const mapCoveredEdges = (edges: readonly NonNullable<PackTaskContext["equality_edges"]>[number][] | readonly NonNullable<PackTaskContext["difference_edges"]>[number][]): string[] =>
+    edges
+      .filter((e) => coveredObsIds.has(e.left_observation_id) && coveredObsIds.has(e.right_observation_id) &&
+        e.supporting_spans.every((s) => isSpanPhysicallyCovered(s, merged, defaultWs)))
+      .map((e) => canonicalJson([e.edge_id, e.left_observation_id, e.right_observation_id, e.epistemic_status, e.guard ?? null]))
+      .sort();
+  return [constraints, guardedObs, mapCoveredEdges(taskContext.equality_edges ?? []), mapCoveredEdges(taskContext.difference_edges ?? [])];
 }
 
 /** Builds shared-source signature (A ∩ J_+) and private interval+framing cost c(A_priv). */
@@ -186,12 +234,7 @@ export function buildSharedSignatureAndPrivCost(
       const allowed = new Set(current.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
       sharedAllowed = [...allowed].filter((id) => fObs.has(id)).sort();
     }
-    const fVars = suffix.futureGuardVars[index]!;
-    if (fVars.size > 0) {
-      sharedGuardPart = taskContext.guard_constraints?.filter((gc) =>
-        gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.every((s) => isSpanPhysicallyCovered(s, merged, defaultWs))
-      ).map((gc) => gc.expr) ?? [];
-    }
+    sharedGuardPart = buildSharedGuardPart(current, merged, index, suffix, taskContext, defaultWs);
     if (taskContext.contract.objective.kind === "latest" && taskContext.scope_certificate?.status === "exhausted_under_contract") {
       latestTs = computeMaxCoveredOrderKey(taskContext, merged, defaultWs);
     }
@@ -306,10 +349,18 @@ export function evaluateSubtreeBound(params: Readonly<{
     ? Math.min(maxPossibleMin, taskContext.contract.objective.threshold_k)
     : maxPossibleMin;
   if (best === null) return { scalarUb, canBeat: true };
+function candidateUnionBytes(candidate: PackCandidatePassage, defaultWs: string): number {
+  let bytes = candidate.framing_bytes ?? 0;
+  for (const ranges of mergeVersionedPhysicalIntervals(candidate.intervals, defaultWs).values()) {
+    for (const r of ranges) bytes += r.end_byte - r.start_byte;
+  }
+  return bytes;
+}
+
   const unionObs = new Set(current.flatMap((c) => c.obligation_ids));
   remaining.forEach((c) => c.obligation_ids.forEach((ob) => unionObs.add(ob)));
-  const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) =>
-    c.intervals.reduce((s, iv) => s + (iv.end_byte - iv.start_byte), 0) + (c.framing_bytes ?? 0)));
+  const defaultWs = defaultWorkspaceForContext(taskContext);
+  const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) => candidateUnionBytes(c, defaultWs)));
   const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
   return {
     scalarUb,
