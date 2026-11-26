@@ -99,9 +99,19 @@ type ClauseCountInfo = {
   readonly additiveAffirmed: ReadonlySet<string>;
 };
 
+function expandCountUnits(units: readonly string[]): readonly string[] {
+  const forms: string[] = [];
+  for (const row of units) {
+    forms.push(row);
+    if (/ies$/iu.test(row)) forms.push(`${row.slice(0, -3)}y`);
+    else if (/[^s]s$/iu.test(row)) forms.push(row.slice(0, -1));
+  }
+  return [...new Set(forms)].map((form) => form.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
+}
+
 function collectClauseCounts(sentences: readonly string[], rubric: StructuredCountRubric): ClauseCountInfo[] {
-  const units = rubric.count_units ?? [];
-  const unit = units.length === 0 ? "[a-z]+" : units.map((row) => row.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|");
+  const units = expandCountUnits(rubric.count_units ?? []);
+  const unit = units.length === 0 ? "[a-z]+" : units.join("|");
   const word = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\\d+";
   const globalPatterns = [
     new RegExp(String.raw`\b(?:total|altogether|in total|count(?:ing)?)\s+(?:of\s+)?(${word})\b`, "giu"),
