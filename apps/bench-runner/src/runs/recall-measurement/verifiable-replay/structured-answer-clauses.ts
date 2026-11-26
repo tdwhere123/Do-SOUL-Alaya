@@ -13,30 +13,32 @@ export type PolarityItem = {
 
 export const OWNER_VERB = String.raw`has|have|had|owns|got|gets|get|received|brought|keeps|(?:hosted|owned|adopted|kept)(?!\s+by\b)`;
 export const POST_OWNER = String.raw`belong(?:s|ed)?\s+to|(?:(?:is|are|was|were|be|been)\s+)?(?:owned|hosted|adopted|kept)\s+by`;
+const WB_LEFT = String.raw`(?<![\p{L}\p{N}_])`;
+const WB_RIGHT = String.raw`(?![\p{L}\p{N}_])`;
 const PERSON = String.raw`(?:(?i:she|he|they)|\p{Lu}[\p{L}'-]*)`;
 const CONJ = String.raw`(?i:and|but|while|whereas)`;
-const NOUN_LIST_PASSIVE = String.raw`${PERSON}(?:\s*(?:,\s*(?:(?i:and)\s+)?|\s+(?i:and)\s+)\s*${PERSON})*\s+(?i:${POST_OWNER})\b`;
+const NOUN_LIST_PASSIVE = String.raw`${WB_LEFT}${PERSON}(?:\s*(?:,\s*(?:(?i:and)${WB_RIGHT}\s+)?|\s+(?i:and)\s+)\s*${PERSON})*\s+(?i:${POST_OWNER})${WB_RIGHT}`;
 const ACTIVE_PRE_OWNER = new RegExp(
-  String.raw`(?:[,;](?:\s*${CONJ}\b)?|\b${CONJ}\b)\s*(?=${PERSON}(?:'s\b|\s+(?i:${OWNER_VERB})\b))`,
+  String.raw`(?:[,;](?:\s*${CONJ}${WB_RIGHT})?|${WB_LEFT}${CONJ}${WB_RIGHT})\s*(?=${WB_LEFT}${PERSON}(?:'s${WB_RIGHT}|\s+(?i:${OWNER_VERB})${WB_RIGHT}))`,
   "gu"
 );
 const COMPLETED_PASSIVE = new RegExp(
-  String.raw`(?<=\b(?i:${POST_OWNER})\s+${PERSON})(?:\s*,\s*|\s+)${CONJ}\s+`,
+  String.raw`(?<=${WB_LEFT}(?i:${POST_OWNER})\s+${PERSON}${WB_RIGHT})(?:\s*,\s*|\s+)${CONJ}\s+`,
   "gu"
 );
 const PASSIVE_NOUN_LIST = new RegExp(
-  String.raw`(?:[,;](?:\s*${CONJ}\b)?|\b(?i:while|whereas|but)\b)\s*(?=${NOUN_LIST_PASSIVE})`,
+  String.raw`(?:[,;](?:\s*${CONJ}${WB_RIGHT})?|${WB_LEFT}(?i:while|whereas|but)${WB_RIGHT})\s*(?=${NOUN_LIST_PASSIVE})`,
   "gu"
 );
 export const OWNER_NAME = new RegExp(
-  String.raw`\b(\p{Lu}[\p{L}'-]*)(?:'s|\s+(?i:${OWNER_VERB}))\b`,
+  String.raw`${WB_LEFT}(\p{Lu}[\p{L}'-]*)(?:'s${WB_RIGHT}|\s+(?i:${OWNER_VERB})${WB_RIGHT})`,
   "gu"
 );
 export const POST_OWNER_NAME = new RegExp(
-  String.raw`\b(?i:${POST_OWNER})\s+(\p{Lu}[\p{L}'-]*)\b`,
+  String.raw`${WB_LEFT}(?i:${POST_OWNER})\s+(\p{Lu}[\p{L}'-]*)${WB_RIGHT}`,
   "gu"
 );
-const POST_OWNER_SPAN = new RegExp(String.raw`\b(?i:${POST_OWNER})\s+\p{Lu}[\p{L}'-]*\b`, "gu");
+const POST_OWNER_SPAN = new RegExp(String.raw`${WB_LEFT}(?i:${POST_OWNER})\s+\p{Lu}[\p{L}'-]*${WB_RIGHT}`, "gu");
 
 export function hasOwnerPredicate(text: string): boolean {
   return new RegExp(OWNER_NAME.source, "u").test(text) || new RegExp(POST_OWNER_NAME.source, "u").test(text);
@@ -141,6 +143,47 @@ export function splitList(text: string): string[] {
     .filter((part) => part.length > 0);
 }
 
+export function splitAtDepthZero(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === "(") { depth += 1; continue; }
+    if (ch === ")") { depth = Math.max(0, depth - 1); continue; }
+    if (depth !== 0) continue;
+    const sepBreak = (ch === "," && !/^\s*\d{4}\b/u.test(text.slice(i + 1))) || ch === ";";
+    const ampBreak = ch === "&" && (i === 0 || /\s/u.test(text[i - 1]!)) && (text[i + 1] === undefined || /\s/u.test(text[i + 1]!));
+    if (sepBreak || ampBreak) {
+      const part = text.slice(start, i).trim();
+      if (part.length > 0) parts.push(part);
+      start = i + 1;
+      continue;
+    }
+    const conj = /^(?:and|but|while|whereas)\b/iu.exec(text.slice(i));
+    if (conj !== null && i > 0 && /\s/u.test(text[i - 1]!) && /\s/u.test(text[i + conj[0].length] ?? "")) {
+      const part = text.slice(start, i).trim();
+      if (part.length > 0) parts.push(part);
+      start = i + conj[0].length;
+      i = start - 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
+}
+
+export function splitTopLevelColon(text: string): { readonly left: string; readonly right: string } | null {
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === ":" && depth === 0) return { left: text.slice(0, i), right: text.slice(i + 1) };
+  }
+  return null;
+}
+
 export function isNegated(text: string): boolean {
   return NEGATION.test(text);
 }
@@ -161,7 +204,7 @@ function afterColonOrNamed(sentence: string): string {
 
 export function listTail(sentence: string): string {
   return afterColonOrNamed(sentence).replace(new RegExp(
-    String.raw`^[\p{L}][\p{L}'-]*\s+(?:(?i:also)\s+)?(?i:${OWNER_VERB})\s+`,
+    String.raw`^(?<![\p{L}\p{N}_])[\p{L}][\p{L}'-]*\s+(?:(?i:also)\s+)?(?i:${OWNER_VERB})\s+`,
     "u"
   ), "");
 }
