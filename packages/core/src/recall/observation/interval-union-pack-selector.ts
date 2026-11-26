@@ -122,6 +122,16 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     const candidates = projected?.candidates ?? parsed;
     const byId = indexPackCandidates(candidates);
     const incumbent = resolvePackIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes, projected?.aliasMap);
+    const potentialByCandidate = new Map<string, number>();
+    let ordered: PackCandidatePassage[] = [];
+    let suffixIndex: ReturnType<typeof buildSuffixInteractionIndex> | undefined;
+    if (!wasCancelled) {
+      for (const candidate of candidates) potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, evalCtx));
+      ordered = [...candidates].sort((a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!) || a.access_position - b.access_position);
+      suffixIndex = input.fit_pack === undefined && allowsSharedDominance(evalCtx) ? buildSuffixInteractionIndex(ordered, evalCtx) : undefined;
+      const rootBound = evaluateSubtreeBound({ current: [], currentScore: emptyScore, currentBytes: 0, ordered, startIndex: 0, maxSlots: input.max_slots, best: null, taskContext: evalCtx, potentialByCandidate });
+      stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
+    }
 
     input.meter.retain(candidates, "interval-union pack candidates");
     input.meter.charge(1, 64, "interval-union pack admission");
@@ -138,90 +148,71 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       exhausted = init.exhausted;
     }
 
-    if (!wasCancelled && !exhausted) {
-      const potentialByCandidate = new Map<string, number>();
-      for (const candidate of candidates) {
-        potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, evalCtx));
+    while (!wasCancelled && !exhausted && stack.length > 0) {
+      if (input.cancelled?.() === true) { wasCancelled = true; break; }
+      const frame = stack[stack.length - 1]!;
+      nodesVisited += 1;
+      input.meter.charge(1, 32, "algorithm-d branch node");
+
+      let currentScore = emptyScore;
+      let currentBytes = 0;
+      let fitsEncoder = true;
+      if (frame.current.length > 0) {
+        currentBytes = computeVersionedIntervalUnionBytes(frame.current);
+        if (currentBytes > input.max_source_bytes) {
+          stack.pop();
+          continue;
+        }
+        currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter);
+        fitsEncoder = currentScore !== null && paidFit(frame.current);
+        if (currentScore !== null && fitsEncoder &&
+          ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective))) {
+          bestSelected = [...frame.current];
+          bestScore = currentScore;
+        }
       }
-      const ordered = [...candidates].sort(
-        (a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!)
-          || a.access_position - b.access_position
-      );
-      const suffixIndex = input.fit_pack === undefined && allowsSharedDominance(evalCtx)
-        ? buildSuffixInteractionIndex(ordered, evalCtx)
-        : undefined;
-      const rootBound = evaluateSubtreeBound({
-        current: [], currentScore: emptyScore, currentBytes: 0, ordered, startIndex: 0,
-        maxSlots: input.max_slots, best: null, taskContext: evalCtx, potentialByCandidate
-      });
-      stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
-
-      while (!wasCancelled && !exhausted && stack.length > 0) {
-        if (input.cancelled?.() === true) { wasCancelled = true; break; }
-        const frame = stack[stack.length - 1]!;
-        nodesVisited += 1;
-        input.meter.charge(1, 32, "algorithm-d branch node");
-
-        let currentScore = emptyScore;
-        let currentBytes = 0;
-        let fitsEncoder = true;
-        if (frame.current.length > 0) {
-          currentBytes = computeVersionedIntervalUnionBytes(frame.current);
-          if (currentBytes > input.max_source_bytes) {
-            stack.pop();
-            continue;
-          }
-          currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter);
-          fitsEncoder = currentScore !== null && paidFit(frame.current);
-          if (currentScore !== null && fitsEncoder &&
-            ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective))) {
-            bestSelected = [...frame.current];
-            bestScore = currentScore;
-          }
-        }
-        if (frame.current.length >= input.max_slots || frame.index >= ordered.length) {
-          stack.pop();
-          continue;
-        }
-        const bound = evaluateSubtreeBound({
-          current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index,
-          maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate
-        });
-        if (!bound.canBeat) {
-          prunedByUpperBound += 1;
-          stack.pop();
-          continue;
-        }
-        if (fitsEncoder && currentScore !== null && suffixIndex !== undefined) {
-          const dom = buildSharedSignatureAndPrivCost(frame.current, frame.usedRoots, frame.index, suffixIndex, evalCtx);
-          const bucket = dominanceBuckets.get(dom.key) ?? [];
-          if (isDominatedByBucket(bucket, currentScore, dom.privCost, evalCtx)) {
-            prunedBySharedDominance += 1;
-            stack.pop();
-            continue;
-          }
-          bucket.push({ score: currentScore, privCost: dom.privCost });
-          dominanceBuckets.set(dom.key, bucket);
-        }
-
-        const nextCand = ordered[frame.index]!;
-        const excludeUb = evaluateSubtreeBound({
-          current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index + 1,
-          maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate
-        }).scalarUb;
-        let includeChild: FrontierFrame | undefined;
-        if (!frame.usedRoots.has(nextCand.root_id)) {
-          const incList = [...frame.current, nextCand];
-          if (computeVersionedIntervalUnionBytes(incList) <= input.max_source_bytes) {
-            const incRoots = new Set(frame.usedRoots);
-            incRoots.add(nextCand.root_id);
-            includeChild = { index: frame.index + 1, current: incList, usedRoots: incRoots, scalarUb: bound.scalarUb };
-          }
-        }
+      if (frame.current.length >= input.max_slots || frame.index >= ordered.length) {
         stack.pop();
-        stack.push({ index: frame.index + 1, current: frame.current, usedRoots: frame.usedRoots, scalarUb: excludeUb });
-        if (includeChild !== undefined) stack.push(includeChild);
+        continue;
       }
+      const bound = evaluateSubtreeBound({
+        current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index,
+        maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate
+      });
+      if (!bound.canBeat) {
+        prunedByUpperBound += 1;
+        stack.pop();
+        continue;
+      }
+      if (fitsEncoder && currentScore !== null && suffixIndex !== undefined) {
+        const dom = buildSharedSignatureAndPrivCost(frame.current, frame.usedRoots, frame.index, suffixIndex, evalCtx);
+        const bucket = dominanceBuckets.get(dom.key) ?? [];
+        if (isDominatedByBucket(bucket, currentScore, dom.privCost, evalCtx)) {
+          prunedBySharedDominance += 1;
+          stack.pop();
+          continue;
+        }
+        bucket.push({ score: currentScore, privCost: dom.privCost });
+        dominanceBuckets.set(dom.key, bucket);
+      }
+
+      const nextCand = ordered[frame.index]!;
+      const excludeUb = evaluateSubtreeBound({
+        current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index + 1,
+        maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate
+      }).scalarUb;
+      let includeChild: FrontierFrame | undefined;
+      if (!frame.usedRoots.has(nextCand.root_id)) {
+        const incList = [...frame.current, nextCand];
+        if (computeVersionedIntervalUnionBytes(incList) <= input.max_source_bytes) {
+          const incRoots = new Set(frame.usedRoots);
+          incRoots.add(nextCand.root_id);
+          includeChild = { index: frame.index + 1, current: incList, usedRoots: incRoots, scalarUb: bound.scalarUb };
+        }
+      }
+      stack.pop();
+      stack.push({ index: frame.index + 1, current: frame.current, usedRoots: frame.usedRoots, scalarUb: excludeUb });
+      if (includeChild !== undefined) stack.push(includeChild);
     }
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
