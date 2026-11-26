@@ -109,7 +109,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   const paidFitCache = new Map<string, boolean>();
   const paidFit = (pack: readonly PackCandidatePassage[]): boolean => {
     if (input.fit_pack === undefined) return true;
-    const key = pack.map((c) => c.candidate_id).join("\0");
+    const key = JSON.stringify(pack.map((c) => c.candidate_id));
     const cached = paidFitCache.get(key);
     if (cached !== undefined) return cached;
     const fits = input.fit_pack(pack, input.meter);

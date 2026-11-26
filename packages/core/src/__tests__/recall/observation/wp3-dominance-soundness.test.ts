@@ -267,4 +267,38 @@ describe("WP3 Dominance Signature & Subtree Cost Bound Soundness", () => {
     });
     expect(res.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(res.anytime_bounds!.upper_bound_U);
   });
+
+  it("does not collide paidFitCache keys between candidate_id ['B\\u0000C'] and pair ['B', 'C']", () => {
+    const candidates: PackCandidatePassage[] = [
+      {
+        candidate_id: "B\u0000C", root_id: "r-nu0", source_version: "v1", content_digest: "dig-nu0",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-nu0", source_version: "v1", content_digest: "dig-nu0", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-1", "u-2"], obligation_ids: [], access_position: 0
+      },
+      {
+        candidate_id: "B", root_id: "r-nu1", source_version: "v1", content_digest: "dig-nu1",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-nu1", source_version: "v1", content_digest: "dig-nu1", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-1"], obligation_ids: [], access_position: 1
+      },
+      {
+        candidate_id: "C", root_id: "r-nu2", source_version: "v1", content_digest: "dig-nu2",
+        intervals: [{ workspace_id: "ws-dom", root_id: "r-nu2", source_version: "v1", content_digest: "dig-nu2", start_byte: 0, end_byte: 10 }],
+        unlocked_component_ids: ["u-2"], obligation_ids: [], access_position: 2
+      }
+    ];
+    const res = selectJointIntervalUnionPack({
+      candidates,
+      max_slots: 2,
+      max_source_bytes: 100,
+      fit_pack: (selected) => selected.length === 2 && selected.every((c) => c.candidate_id === "B" || c.candidate_id === "C"),
+      meter: meter()
+    });
+    expect([...res.selected_candidate_ids].sort()).toEqual(["B", "C"]);
+    expect(res.anytime_bounds).toMatchObject({
+      lower_bound_L: 2,
+      upper_bound_U: 2,
+      stop_reason: "optimal_exhausted",
+      encoder_fit_verified: true
+    });
+  });
 });
