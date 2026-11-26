@@ -89,22 +89,71 @@ function parseCountToken(token: string): number | undefined {
   return COUNT_WORDS[token];
 }
 
-function statedTotals(masked: string, units: readonly string[]): number[] {
+type LocalCountHit = { readonly value: number; readonly end: number };
+type StatedCounts = {
+  readonly globalTotals: readonly number[];
+  readonly localTotals: readonly LocalCountHit[];
+};
+
+const ADDITIVE_INCREMENT = /\b(?:another|one more|an additional|a third|also\s+(?:got|adopted|has|have|had|acquired|set up))\b/giu;
+
+function statedCounts(masked: string, units: readonly string[]): StatedCounts {
   const unit = units.length === 0 ? "[a-z]+" : units.map((row) => row.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|");
   const word = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\\d+";
-  const patterns = [
+  const globalPatterns = [
     new RegExp(String.raw`\b(?:total|altogether|in total|count(?:ing)?)\s+(?:of\s+)?(${word})\b`, "giu"),
-    new RegExp(String.raw`\bthere are\s+(${word})\b`, "giu"),
-    new RegExp(String.raw`\b(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\b`, "giu")
+    new RegExp(String.raw`\b(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\s+(?:in total|altogether|overall)\b`, "giu"),
+    new RegExp(String.raw`\bthere are\s+(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\b`, "giu")
   ];
-  const found: number[] = [];
-  for (const pattern of patterns) {
+  const localPattern = new RegExp(
+    String.raw`\b(${word})\s+(?:distinct |qualifying |different )?(?:${unit})\b`,
+    "giu"
+  );
+  const globalTotals: number[] = [];
+  for (const pattern of globalPatterns) {
     for (const match of masked.matchAll(pattern)) {
       const value = parseCountToken(match[1]!.toLowerCase());
-      if (value !== undefined) found.push(value);
+      if (value !== undefined) globalTotals.push(value);
     }
   }
-  return found;
+  const localTotals: LocalCountHit[] = [];
+  for (const match of masked.matchAll(localPattern)) {
+    const value = parseCountToken(match[1]!.toLowerCase());
+    if (value !== undefined) {
+      localTotals.push({ value, end: (match.index ?? 0) + match[0].length });
+    }
+  }
+  return { globalTotals, localTotals };
+}
+
+function nonNegatedAdditiveOffsets(masked: string): number[] {
+  const offsets: number[] = [];
+  for (const span of masked.matchAll(/[^.!?;,\n()]+/gu)) {
+    const clause = span[0]!;
+    if (isNegated(clause)) continue;
+    for (const match of clause.matchAll(ADDITIVE_INCREMENT)) {
+      offsets.push((span.index ?? 0) + (match.index ?? 0));
+    }
+  }
+  return offsets;
+}
+
+function hasWrongStatedCount(
+  counts: StatedCounts,
+  masked: string,
+  rubric: StructuredCountRubric,
+  affirmedRequiredCount: number,
+  affirmedForbiddenCount: number,
+  extrasCount: number
+): boolean {
+  if (counts.globalTotals.some((value) => value !== rubric.required_count)) return true;
+  const mismatchedLocals = counts.localTotals.filter((hit) => hit.value !== rubric.required_count);
+  if (mismatchedLocals.length === 0) return false;
+  if (affirmedRequiredCount !== rubric.required_count || affirmedForbiddenCount > 0 || extrasCount > 0) return true;
+  const additiveOffsets = nonNegatedAdditiveOffsets(masked);
+  return mismatchedLocals.some((hit) =>
+    hit.value >= rubric.required_count || !additiveOffsets.some((offset) => offset > hit.end)
+  );
 }
 
 function entityIn(text: string, rubric: StructuredCountRubric, entity: string): boolean {
@@ -136,12 +185,13 @@ function collectNameExtras(
   clause: string,
   rubric: StructuredCountRubric,
   stop: ReadonlySet<string>,
+  requireCapitalized: boolean,
   extras: string[]
 ): void {
   for (const item of splitList(listTail(stripListNoise(clause)))) {
-    const label = item.replace(/^[\s.,;:!?]+|[\s.,;:!?]+$/gu, "").trim();
+    const label = item.replace(/^[\s.,;:!?"'“”‘’]+|[\s.,;:!?"'“”‘’]+$/gu, "").trim();
     if (label.length === 0) continue;
-    if (isNegated(item) || itemMatchesRequired(label, rubric) || !looksLikeListedName(label, stop)) continue;
+    if (isNegated(item) || itemMatchesRequired(label, rubric) || !looksLikeListedName(label, stop, requireCapitalized)) continue;
     extras.push(label);
   }
 }
@@ -149,10 +199,10 @@ function collectNameExtras(
 function assignsCapitalizedObject(clause: string, subject: string): boolean {
   const escaped = subject.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   return new RegExp(
-    String.raw`\b${escaped}\s+(?:also\s+)?(?:${OWNER_VERB})\s+[A-Z][\p{L}'-]*`,
+    String.raw`\b${escaped}\s+(?:(?i:also)\s+)?(?i:${OWNER_VERB})\s+\p{Lu}[\p{L}'-]*`,
     "u"
   ).test(clause) || new RegExp(
-    String.raw`\b[A-Z][\p{L}'-]*\s+(?:${POST_OWNER})\s+${escaped}\b`,
+    String.raw`\b\p{Lu}[\p{L}'-]*\s+(?i:${POST_OWNER})\s+${escaped}\b`,
     "u"
   ).test(clause);
 }
@@ -164,23 +214,59 @@ function isExtraEligibleClause(clause: string, rubric: StructuredCountRubric): b
   return rubric.subject !== undefined && assignsCapitalizedObject(clause, rubric.subject);
 }
 
+function extractUnitStems(rubric: StructuredCountRubric): string[] {
+  const stems = new Set<string>();
+  for (const entity of rubric.required_entities) {
+    for (const match of entity.matchAll(/\b\d+\s*-?\s*([a-z]+)\b/giu)) {
+      stems.add(match[1]!.toLowerCase());
+    }
+  }
+  return [...stems];
+}
+
+function extraUnitDescriptors(
+  sentences: readonly string[],
+  rubric: StructuredCountRubric,
+  unitStems: readonly string[]
+): string[] {
+  const unitPattern = unitStems.map((stem) => stem.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|");
+  const descriptor = new RegExp(String.raw`\b(\d+)\s*-?\s*(${unitPattern})s?\b`, "giu");
+  const extras: string[] = [];
+  for (const sentence of sentences) {
+    for (const item of polarityItems(sentence)) {
+      if (item.negated) continue;
+      for (const match of item.text.matchAll(descriptor)) {
+        const candidate = `${match[1]}-${match[2]!.toLowerCase()}`;
+        if (itemMatchesRequired(match[0], rubric) || itemMatchesRequired(candidate, rubric)) continue;
+        if ((rubric.forbidden_entities ?? []).some((forbidden) => hasToken(candidate, forbidden))) continue;
+        if (!extras.includes(candidate)) extras.push(candidate);
+      }
+    }
+  }
+  return extras;
+}
+
 function extraListedNames(text: string, rubric: StructuredCountRubric): string[] {
+  const sentences = splitSentences(text);
+  const unitStems = extractUnitStems(rubric);
+  if (unitStems.length > 0) return extraUnitDescriptors(sentences, rubric, unitStems);
+  const requireCapitalized = rubric.required_entities.every((entity) => /^\p{Lu}/u.test(entity));
   const stop = stopWords(rubric);
   const extras: string[] = [];
-  for (const sentence of splitSentences(text)) {
+  for (const sentence of sentences) {
     const { host, inner } = peelParens(sentence);
     let hostHasTargetList = false;
     for (const hc of splitClauseSpan(host)) {
       if (isCompetingOnlyClause(hc, rubric)) continue;
       if (!isExtraEligibleClause(hc, rubric)) continue;
       hostHasTargetList = true;
-      collectNameExtras(hc, rubric, stop, extras);
+      collectNameExtras(hc, rubric, stop, requireCapitalized, extras);
     }
     for (const body of inner) {
       for (const ic of splitSentences(body).flatMap(splitClauseSpan)) {
         if (isCompetingOnlyClause(ic, rubric)) continue;
         if (!isExtraEligibleClause(ic, rubric) && !hostHasTargetList) continue;
-        collectNameExtras(ic, rubric, stop, extras);
+        collectNameExtras(ic, rubric, stop, requireCapitalized, extras);
       }
     }
   }
@@ -202,6 +288,7 @@ const PRONOUN_NAMES = new Set(["she", "he", "they", "her", "his", "their"]);
 type SubjectOwner = "target" | "competitor" | "none";
 
 function namedOwner(name: string, rubric: StructuredCountRubric, subject: string): SubjectOwner {
+  if (!/^\p{Lu}/u.test(name)) return "none";
   const lower = name.toLowerCase();
   if (PRONOUN_NAMES.has(lower)) return "none";
   if (hasToken(name, subject)) return "target";
@@ -280,12 +367,50 @@ function entityBoundToSubject(
   return unattributedOrTarget && !competitor;
 }
 
+function splitMultiEntityClause(clause: string, rubric: StructuredCountRubric): string[] {
+  const colon = clause.indexOf(":");
+  let target = clause;
+  if (colon >= 0) {
+    const left = clause.slice(0, colon);
+    const right = clause.slice(colon + 1);
+    if (right.trim().length > 0 && !rubric.required_entities.some((entity) => entityIn(left, rubric, entity))) {
+      target = right;
+    }
+  }
+  const presentCount = rubric.required_entities.filter((entity) => entityIn(target, rubric, entity)).length;
+  if (presentCount <= 1) return [target];
+  const rawParts = target.split(/\s*(?:,(?!\s*\d{4}\b)|\band\b|&)\s*/iu)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  const merged: string[] = [];
+  for (const part of rawParts) {
+    const hasEntity = rubric.required_entities.some((entity) => entityIn(part, rubric, entity));
+    if (!hasEntity && merged.length > 0) {
+      merged[merged.length - 1] = `${merged[merged.length - 1]} and ${part}`;
+    } else {
+      merged.push(part);
+    }
+  }
+  return merged;
+}
+
+function entityTimeFragments(sentences: readonly string[], rubric: StructuredCountRubric): string[] {
+  return sentences.flatMap((sentence) => {
+    const { host, inner } = peelParens(sentence);
+    return [
+      ...splitClauseSpan(host),
+      ...inner.flatMap((body) => splitSentences(body).flatMap(splitClauseSpan))
+    ].flatMap((clause) => splitMultiEntityClause(clause, rubric));
+  });
+}
+
 function timeReasons(sentences: readonly string[], rubric: StructuredCountRubric): string[] {
   const reasons: string[] = [];
+  const fragments = entityTimeFragments(sentences, rubric);
   for (const binding of rubric.time_bindings ?? []) {
     const aliases = (binding.aliases ?? [binding.time]).map((alias) => alias.toLowerCase());
-    const entitySentences = sentences.filter((sentence) => entityIn(sentence, rubric, binding.entity));
-    const phrases = entitySentences.flatMap(collectTimePhrases);
+    const entityFragments = fragments.filter((fragment) => entityIn(fragment, rubric, binding.entity));
+    const phrases = entityFragments.flatMap(collectTimePhrases);
     const matched = phrases.some((phrase) => aliases.some((alias) => phrase.includes(alias) || alias.includes(phrase)));
     const unmatched = phrases.filter((phrase) => !aliases.some((alias) => phrase.includes(alias) || alias.includes(phrase)));
     if (phrases.length === 0) reasons.push(`missing_time_binding:${binding.entity}:${binding.time}`);
@@ -316,19 +441,27 @@ export function scoreStructuredSetCount(
   const clauses = splitAttributionClauses(text);
   const hasListOrdinal = LIST_ORDINAL.test(trimmed);
   LIST_ORDINAL.lastIndex = 0;
-  const totals = statedTotals(maskNonCardinality(text.toLowerCase()), rubric.count_units ?? []);
+  const masked = maskNonCardinality(text.toLowerCase());
+  const counts = statedCounts(masked, rubric.count_units ?? []);
   const mentioned = rubric.required_entities.filter((entity) => entityIn(text, rubric, entity));
   const extras = extraListedNames(text, rubric);
-  if (mentioned.length === 0 && totals.length === 0 && extras.length === 0) {
+  const totalMentionedCounts = counts.globalTotals.length + counts.localTotals.length;
+  if (mentioned.length === 0 && totalMentionedCounts === 0 && extras.length === 0) {
     if (hasListOrdinal) return { verdict: "fail", reasons: ["bare_list_ordinals_without_target_entities"] };
     return { verdict: "unparseable_pending", reasons: ["no_entities_or_count"] };
   }
   const reasons: string[] = [];
+  let affirmedRequiredCount = 0;
   for (const entity of rubric.required_entities) {
-    if (!entityAffirmed(sentences, rubric, entity)) reasons.push(`required_not_affirmed:${entity}`);
+    if (entityAffirmed(sentences, rubric, entity)) affirmedRequiredCount += 1;
+    else reasons.push(`required_not_affirmed:${entity}`);
   }
+  let affirmedForbiddenCount = 0;
   for (const entity of rubric.forbidden_entities ?? []) {
-    if (entityAffirmed(sentences, rubric, entity)) reasons.push(`extra_entity:${entity}`);
+    if (entityAffirmed(sentences, rubric, entity)) {
+      affirmedForbiddenCount += 1;
+      reasons.push(`extra_entity:${entity}`);
+    }
   }
   for (const extra of extras) reasons.push(`extra_entity:${extra}`);
   if (rubric.subject !== undefined) {
@@ -339,8 +472,10 @@ export function scoreStructuredSetCount(
     }
   }
   reasons.push(...timeReasons(sentences, rubric));
-  if (rubric.task === "exact_count" && totals.length === 0) reasons.push("missing_stated_count");
-  if (totals.some((value) => value !== rubric.required_count)) reasons.push("wrong_stated_count");
+  if (rubric.task === "exact_count" && totalMentionedCounts === 0) reasons.push("missing_stated_count");
+  if (hasWrongStatedCount(counts, masked, rubric, affirmedRequiredCount, affirmedForbiddenCount, extras.length)) {
+    reasons.push("wrong_stated_count");
+  }
   return { verdict: reasons.length === 0 ? "pass" : "fail", reasons };
 }
 

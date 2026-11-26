@@ -468,6 +468,63 @@ it("scores clause-local polarity, word boundaries, extras, subject, and time bin
   }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:Charlie"]));
 });
 
+it("passes WP4b natural/human predictions and rejects total/subset/extra/swapped-time regressions", () => {
+  const wp4bPetsNoSupp =
+    "Melanie's pets are named Luna and Oliver. She describes them as sweet and playful, noting that they really liven up her house.";
+  const wp4bPetsConsumed =
+    "Melanie has two pets named Luna and Oliver. Additionally, she mentioned getting another cat named Bailey.";
+  const wp4bPetsHuman =
+    "Melanie has two pets named Luna and Oliver. Additionally, she mentioned that they recently got another cat named Bailey.";
+  const wp4bTanksNoSupp =
+    "You currently have a total of 8 tanks, including the small 1-gallon tank that you set up for your friend's kid.";
+  const wp4bTanksConsumed =
+    "You currently have three tanks:\n\n1. A small 1-gallon tank that you set up for your friend's kid.\n2. A 20-gallon community tank that you've recently set up, named \"Amazonia.\"\n3. A 5-gallon tank that you previously had, which contained a solitary betta fish named Finley.\n\nSo, including the tank for your friend's kid, you have a total of three tanks.";
+  const wp4bTanksHuman =
+    "You currently have a total of 3 tanks: \n\n1. A small 1-gallon tank that you set up for your friend's kid.\n2. Your old 5-gallon tank where you kept a solitary betta fish named Finley.\n3. Your new 20-gallon community tank, which you've named \"Amazonia.\"";
+
+  expect(evaluateIsolated({ gold: PET_RUBRIC, prediction: wp4bPetsConsumed }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({ gold: PET_RUBRIC, prediction: wp4bPetsHuman }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({ gold: TANK_RUBRIC, prediction: wp4bTanksConsumed }).structured_set_count_verdict).toBe("pass");
+  expect(evaluateIsolated({ gold: TANK_RUBRIC, prediction: wp4bTanksHuman }).structured_set_count_verdict).toBe("pass");
+
+  const petsNoSupp = evaluateIsolated({ gold: PET_RUBRIC, prediction: wp4bPetsNoSupp });
+  expect(petsNoSupp.structured_set_count_verdict).toBe("fail");
+  expect(petsNoSupp.structured_reasons).toEqual(["required_not_affirmed:Bailey"]);
+
+  const tanksNoSupp = evaluateIsolated({ gold: TANK_RUBRIC, prediction: wp4bTanksNoSupp });
+  expect(tanksNoSupp.structured_set_count_verdict).toBe("fail");
+  expect(tanksNoSupp.structured_reasons).toEqual(expect.arrayContaining([
+    "required_not_affirmed:5-gallon",
+    "required_not_affirmed:20-gallon",
+    "wrong_stated_count"
+  ]));
+
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has a total of 2 pets: Luna, Oliver, and Bailey."
+  }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has two pets named Luna and Oliver. She did not get another cat named Bailey."
+  }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: PET_RUBRIC,
+    prediction: "Melanie has 4 pets: Oliver, Luna, Bailey, and Oscar."
+  }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: TANK_RUBRIC,
+    prediction: "You have 3 tanks: a 1-gallon tank, a 5-gallon tank, a 20-gallon tank, and an extra 10-gallon tank."
+  }).structured_reasons).toEqual(expect.arrayContaining(["extra_entity:10-gallon"]));
+  expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "I attended 3 dinner parties: at Alex's two weeks ago, Sarah's last week, and Mike's yesterday."
+  }).structured_set_count_verdict).toBe("fail");
+  expect(evaluateIsolated({
+    gold: DINNER_RUBRIC,
+    prediction: "I attended 3 dinner parties: Alex's yesterday, Sarah's last week, and Mike's two weeks ago."
+  }).structured_set_count_verdict).toBe("pass");
+});
+
 it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
   const predictions = loadHistoricalPredictions(WP1_HISTORICAL_ALAYA_ROOT);
   const coverage = historicalCoverage(predictions);

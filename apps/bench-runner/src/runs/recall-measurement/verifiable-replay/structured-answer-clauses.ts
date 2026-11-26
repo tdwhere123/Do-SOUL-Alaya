@@ -11,34 +11,35 @@ export type PolarityItem = {
   readonly negated: boolean;
 };
 
-export const OWNER_VERB = String.raw`has|have|had|owns|got|gets|get|received|brought|keeps|(?:hosted|owned|adopted|kept|named)(?!\s+by\b)`;
+export const OWNER_VERB = String.raw`has|have|had|owns|got|gets|get|received|brought|keeps|(?:hosted|owned|adopted|kept)(?!\s+by\b)`;
 export const POST_OWNER = String.raw`belong(?:s|ed)?\s+to|(?:(?:is|are|was|were|be|been)\s+)?(?:owned|hosted|adopted|kept)\s+by`;
-const PERSON = String.raw`[\p{L}][\p{L}'-]*`;
-const NOUN_LIST_PASSIVE = String.raw`${PERSON}(?:\s*(?:,\s*(?:and\s+)?|\s+and\s+)\s*${PERSON})*\s+(?:${POST_OWNER})\b`;
+const PERSON = String.raw`(?:(?i:she|he|they)|\p{Lu}[\p{L}'-]*)`;
+const CONJ = String.raw`(?i:and|but|while|whereas)`;
+const NOUN_LIST_PASSIVE = String.raw`${PERSON}(?:\s*(?:,\s*(?:(?i:and)\s+)?|\s+(?i:and)\s+)\s*${PERSON})*\s+(?i:${POST_OWNER})\b`;
 const ACTIVE_PRE_OWNER = new RegExp(
-  String.raw`(?:[,;](?:\s*(?:and|but|while|whereas)\b)?|\b(?:while|whereas|but|and)\b)\s*(?=${PERSON}(?:'s\b|\s+(?:${OWNER_VERB})\b))`,
-  "giu"
+  String.raw`(?:[,;](?:\s*${CONJ}\b)?|\b${CONJ}\b)\s*(?=${PERSON}(?:'s\b|\s+(?i:${OWNER_VERB})\b))`,
+  "gu"
 );
 const COMPLETED_PASSIVE = new RegExp(
-  String.raw`(?<=\b(?:${POST_OWNER})\s+${PERSON})(?:\s*,\s*|\s+)(?:and|but|while|whereas)\s+`,
-  "giu"
+  String.raw`(?<=\b(?i:${POST_OWNER})\s+${PERSON})(?:\s*,\s*|\s+)${CONJ}\s+`,
+  "gu"
 );
 const PASSIVE_NOUN_LIST = new RegExp(
-  String.raw`(?:[,;](?:\s*(?:and|but|while|whereas)\b)?|\b(?:while|whereas|but)\b)\s*(?=${NOUN_LIST_PASSIVE})`,
-  "giu"
+  String.raw`(?:[,;](?:\s*${CONJ}\b)?|\b(?i:while|whereas|but)\b)\s*(?=${NOUN_LIST_PASSIVE})`,
+  "gu"
 );
 export const OWNER_NAME = new RegExp(
-  String.raw`\b([\p{L}][\p{L}'-]*)(?:'s|\s+(?:${OWNER_VERB}))\b`,
-  "giu"
+  String.raw`\b(\p{Lu}[\p{L}'-]*)(?:'s|\s+(?i:${OWNER_VERB}))\b`,
+  "gu"
 );
 export const POST_OWNER_NAME = new RegExp(
-  String.raw`\b(?:${POST_OWNER})\s+([\p{L}][\p{L}'-]*)\b`,
-  "giu"
+  String.raw`\b(?i:${POST_OWNER})\s+(\p{Lu}[\p{L}'-]*)\b`,
+  "gu"
 );
-const POST_OWNER_SPAN = new RegExp(String.raw`\b(?:${POST_OWNER})\s+[\p{L}][\p{L}'-]*\b`, "giu");
+const POST_OWNER_SPAN = new RegExp(String.raw`\b(?i:${POST_OWNER})\s+\p{Lu}[\p{L}'-]*\b`, "gu");
 
 export function hasOwnerPredicate(text: string): boolean {
-  return new RegExp(OWNER_NAME.source, "iu").test(text) || new RegExp(POST_OWNER_NAME.source, "iu").test(text);
+  return new RegExp(OWNER_NAME.source, "u").test(text) || new RegExp(POST_OWNER_NAME.source, "u").test(text);
 }
 
 function nextClauseCut(span: string): { readonly at: number; readonly right: number } | null {
@@ -99,7 +100,13 @@ export function splitSentences(text: string): string[] {
       continue;
     }
     if (depth !== 0) continue;
-    const isBreak = char === "\n" || (/[.!?;]/u.test(char) && (text[index + 1] === undefined || /\s/u.test(text[index + 1]!)));
+    const isListOrdinalDot =
+      char === "."
+      && text[index + 1] !== undefined
+      && /\s/u.test(text[index + 1]!)
+      && /^\s*\d+$/u.test(text.slice(text.lastIndexOf("\n", index - 1) + 1, index));
+    const isBreak = char === "\n"
+      || (!isListOrdinalDot && /[.!?;]/u.test(char) && (text[index + 1] === undefined || /\s/u.test(text[index + 1]!)));
     if (!isBreak) continue;
     const end = char === "\n" ? index : index + 1;
     const part = text.slice(start, end).trim();
@@ -138,17 +145,24 @@ export function isNegated(text: string): boolean {
   return NEGATION.test(text);
 }
 
+function afterColon(sentence: string): string {
+  const colon = sentence.indexOf(":");
+  if (colon < 0) return sentence;
+  const right = sentence.slice(colon + 1);
+  return right.trim().length > 0 ? right : sentence;
+}
+
 function afterColonOrNamed(sentence: string): string {
   const colon = sentence.indexOf(":");
-  if (colon >= 0) return sentence.slice(colon + 1);
+  if (colon >= 0) return afterColon(sentence);
   const named = /\bnamed\s+(.+)$/iu.exec(sentence);
   return named?.[1] ?? sentence;
 }
 
 export function listTail(sentence: string): string {
   return afterColonOrNamed(sentence).replace(new RegExp(
-    String.raw`^[\p{L}][\p{L}'-]*\s+(?:also\s+)?(?:${OWNER_VERB})\s+`,
-    "iu"
+    String.raw`^[\p{L}][\p{L}'-]*\s+(?:(?i:also)\s+)?(?i:${OWNER_VERB})\s+`,
+    "u"
   ), "");
 }
 
@@ -157,7 +171,7 @@ export function polarityItems(sentence: string): readonly PolarityItem[] {
   return [
     ...splitClauseSpan(host),
     ...inner.flatMap((body) => splitSentences(body).flatMap(splitClauseSpan))
-  ].flatMap((clause) => splitList(afterColonOrNamed(clause))).map((text) => ({
+  ].flatMap((clause) => splitList(afterColon(clause))).map((text) => ({
     text,
     negated: NEGATION.test(text)
   }));
@@ -172,31 +186,51 @@ export function collectTimePhrases(text: string): string[] {
   return [...text.matchAll(TIME_PHRASE)].map((match) => match[0]!.toLowerCase());
 }
 
-const DISCOURSE_PREFIX = /^(?:thus|therefore|however|overall|in summary|specifically|first|second|finally|moreover|furthermore|accordingly)\b[,:]?\s*/iu;
+const DISCOURSE_PREFIX = /^(?:thus|therefore|however|overall|in summary|specifically|first|second|finally|moreover|furthermore|accordingly|so|additionally|also|including)\b[,:]?\s*/iu;
 const CALENDAR = new RegExp(
   String.raw`\b(?:${MONTH})\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?\b`,
   "giu"
 );
 const DISCOURSE_WORDS = new Set([
   "thus", "therefore", "however", "overall", "specifically", "first", "second", "finally",
-  "moreover", "furthermore", "accordingly", "summary"
+  "moreover", "furthermore", "accordingly", "summary", "so", "additionally", "also", "including"
+]);
+const PRONOUN_STARTERS = new Set([
+  "i", "you", "we", "they", "he", "she", "it", "her", "his", "their",
+  "there", "here", "this", "that", "these", "those"
 ]);
 
 export function stripListNoise(text: string): string {
   return text
     .replace(DISCOURSE_PREFIX, " ")
     .replace(CALENDAR, " ")
+    .replace(TIME_PHRASE, " ")
     .replace(POST_OWNER_SPAN, " ")
     .replaceAll(/\b\d{4}-\d{2}-\d{2}\b/gu, " ")
     .replaceAll(/\bR\d+\b/gu, " ")
     .replaceAll(/\b\d+\b/gu, " ");
 }
 
-export function looksLikeListedName(item: string, stop: ReadonlySet<string>): boolean {
-  const cleaned = stripListNoise(item.replace(NEGATION, " ")).replaceAll(/[^ \p{L}\p{N}-]/gu, " ").trim();
+export function looksLikeListedName(
+  item: string,
+  stop: ReadonlySet<string>,
+  requireCapitalized = false
+): boolean {
+  const unwrapped = item
+    .replaceAll(/['’]s\b/gu, "")
+    .replaceAll(/["“”]/gu, " ")
+    .replaceAll(/(?<!\p{L})['‘’]|['‘’](?!\p{L})/gu, " ");
+  const cleaned = stripListNoise(unwrapped.replace(NEGATION, " "))
+    .replaceAll(/[^ \p{L}\p{N}-]/gu, " ")
+    .trim();
   if (cleaned.length === 0) return false;
-  const words = cleaned.toLowerCase().split(/\s+/u).filter((word) =>
-    word.length > 0 && !stop.has(word) && !DISCOURSE_WORDS.has(word)
-  );
-  return words.length > 0 && words.length <= 3;
+  const words = cleaned.split(/\s+/u).filter((word) => {
+    const lower = word.toLowerCase();
+    return word.length > 0
+      && !stop.has(lower)
+      && !DISCOURSE_WORDS.has(lower)
+      && !(requireCapitalized && PRONOUN_STARTERS.has(lower));
+  });
+  if (words.length === 0 || words.length > 3) return false;
+  return !requireCapitalized || words.every((word) => /^\p{Lu}/u.test(word));
 }
