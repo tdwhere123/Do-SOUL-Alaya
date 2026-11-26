@@ -1,19 +1,132 @@
-import type {
-  AdmittedMention,
-  ComponentTemporalPremise,
-  ComponentTemporalProvenance,
-  ContractedMentionComponent,
-  MentionEqualityEdge,
-  MentionEvaluationPolicy,
-  MentionRealizationState
+import {
+  compareObservationInstants,
+  observationInstantOrderKey,
+  type EvidenceConflictRecord,
+  type GroundedDifferenceEdge,
+  type GroundedEqualityEdge,
+  type GroundedObservation,
+  type PremiseGuardExpr,
+  type TaskContract,
+  type TaskTemporalRequirement,
+  type TemporalReading
 } from "@do-soul/alaya-protocol";
+import {
+  evalGuard,
+  evalGuard3,
+  resolveTruthConservative,
+  resolveTruthInWorld,
+  type ThreeValuedTruth
+} from "./guard-model.js";
 
-/** Partitions admitted mentions into connected components under active equality edges. */
-export function partitionByEquality(
-  mentions: readonly AdmittedMention[],
-  edges: readonly MentionEqualityEdge[]
-): AdmittedMention[][] {
-  const parent = new Map<string, string>(mentions.map((m) => [m.mention_id, m.mention_id]));
+type TemporalWindowStatus = "within_window" | "outside_window" | "ambiguous_overlap" | "undated";
+type ComponentTemporalStatus = TemporalWindowStatus | "conflict";
+
+export type WorldEvalContext =
+  | Readonly<{ kind: "exact"; assignment: ReadonlyMap<string, boolean> }>
+  | Readonly<{ kind: "conservative"; forcedLiterals: ReadonlyMap<string, boolean> }>;
+
+export type ComponentEvaluation = Readonly<{
+  observation_ids: readonly string[];
+  qualification: ThreeValuedTruth;
+  canonical_key: string;
+  has_distinct_member_canonical_keys: boolean;
+  has_tentative_conflict: boolean;
+  has_structural_conflict: boolean;
+  subject_truth: ThreeValuedTruth;
+  category_truth: ThreeValuedTruth;
+  realization_truth: ThreeValuedTruth;
+  temporal_truth: ThreeValuedTruth;
+  undated_or_ambiguous_ids: readonly string[];
+  unknown_subject_ids: readonly string[];
+  unknown_category_ids: readonly string[];
+  unknown_realization_ids: readonly string[];
+}>;
+
+/** Evaluates a grounded temporal reading against a TaskContract's UTC ISO window via pure interval arithmetic. */
+export function evaluateTemporalReading(reading: TemporalReading, requirement: TaskTemporalRequirement): TemporalWindowStatus {
+  if (requirement.kind === "any") return reading.kind === "undated" ? "undated" : "within_window";
+  if (reading.kind === "undated") return "undated";
+  const startVsWinStart = compareObservationInstants(reading.start_iso, requirement.start_iso);
+  const endVsWinEnd = compareObservationInstants(reading.end_iso, requirement.end_iso);
+  const endVsWinStart = compareObservationInstants(reading.end_iso, requirement.start_iso);
+  const startVsWinEnd = compareObservationInstants(reading.start_iso, requirement.end_iso);
+  if (startVsWinStart === undefined || endVsWinEnd === undefined || endVsWinStart === undefined || startVsWinEnd === undefined) {
+    return "undated";
+  }
+  if (startVsWinStart >= 0 && endVsWinEnd <= 0) return "within_window";
+  if (endVsWinStart < 0 || startVsWinEnd > 0) return "outside_window";
+  return "ambiguous_overlap";
+}
+
+function combineComponentRealization(
+  group: readonly GroundedObservation[],
+  values: readonly ThreeValuedTruth[]
+): ThreeValuedTruth | "conflict" {
+  if (hasSameSpanInstantDisagreement(group, values)) return "conflict";
+  if (values.includes("true")) return "true";
+  if (values.includes("unknown")) return "unknown";
+  return "false";
+}
+
+function combineComponentTemporalStatuses(
+  group: readonly GroundedObservation[],
+  statuses: readonly TemporalWindowStatus[]
+): ComponentTemporalStatus {
+  const bucketed = new Map<string, TemporalWindowStatus[]>();
+  group.forEach((obs, idx) => {
+    const key = sameSpanInstantKey(obs);
+    const list = bucketed.get(key) ?? [];
+    list.push(statuses[idx]!);
+    bucketed.set(key, list);
+  });
+  for (const list of bucketed.values()) {
+    if (list.includes("within_window") && list.includes("outside_window")) return "conflict";
+  }
+  if (statuses.includes("within_window")) return "within_window";
+  if (statuses.includes("ambiguous_overlap")) return "ambiguous_overlap";
+  if (statuses.includes("undated")) return "undated";
+  return "outside_window";
+}
+
+function hasSameSpanInstantDisagreement(
+  group: readonly GroundedObservation[],
+  values: readonly ThreeValuedTruth[]
+): boolean {
+  const bySlot = new Map<string, ThreeValuedTruth[]>();
+  group.forEach((obs, idx) => {
+    const key = sameSpanInstantKey(obs);
+    const list = bySlot.get(key) ?? [];
+    list.push(values[idx]!);
+    bySlot.set(key, list);
+  });
+  return [...bySlot.values()].some((vals) => vals.includes("true") && vals.includes("false"));
+}
+
+/** Stable per-span and instant key used to isolate genuine same-slot contradictions from evolution. */
+export function sameSpanInstantKey(obs: GroundedObservation): string {
+  const s = obs.mention_span;
+  const ts = observationTimestamp(obs);
+  const timeKey = ts !== undefined
+    ? `inst:${String(observationInstantOrderKey(ts)!)}`
+    : obs.temporal_reading.kind === "interval"
+      ? `iv:${String(observationInstantOrderKey(obs.temporal_reading.start_iso) ?? obs.temporal_reading.start_iso)}..${String(observationInstantOrderKey(obs.temporal_reading.end_iso) ?? obs.temporal_reading.end_iso)}`
+      : "undated";
+  return `${obs.workspace_id}\0${s.root_id}\0${s.source_version}\0${s.content_digest}\0${s.abs_start}:${s.abs_end}\0${timeKey}`;
+}
+
+/** Returns the observation's effective_at_iso ?? recorded_at if it is a valid UTC ISO instant. */
+function observationTimestamp(obs: Pick<GroundedObservation, "effective_at_iso" | "recorded_at">): string | undefined {
+  const candidate = obs.effective_at_iso ?? obs.recorded_at;
+  if (candidate === undefined) return undefined;
+  return observationInstantOrderKey(candidate) === undefined ? undefined : candidate;
+}
+
+/** Partitions observations into connected components under active equality edges. */
+export function partitionObservationsByEquality(
+  observations: readonly GroundedObservation[],
+  edges: readonly GroundedEqualityEdge[]
+): GroundedObservation[][] {
+  const parent = new Map<string, string>(observations.map((o) => [o.observation_id, o.observation_id]));
   const find = (id: string): string => {
     let cur = id;
     while (parent.get(cur) !== cur) cur = parent.get(cur)!;
@@ -26,133 +139,333 @@ export function partitionByEquality(
     return cur;
   };
   for (const edge of edges) {
-    const a = find(edge.left_mention_id);
-    const b = find(edge.right_mention_id);
+    if (!parent.has(edge.left_observation_id) || !parent.has(edge.right_observation_id)) continue;
+    const a = find(edge.left_observation_id);
+    const b = find(edge.right_observation_id);
     if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
   }
-  const groups = new Map<string, AdmittedMention[]>();
-  for (const mention of mentions) {
-    const root = find(mention.mention_id);
+  const groups = new Map<string, GroundedObservation[]>();
+  for (const obs of observations) {
+    const root = find(obs.observation_id);
     const bucket = groups.get(root) ?? [];
-    bucket.push(mention);
+    bucket.push(obs);
     groups.set(root, bucket);
   }
   return [...groups.values()];
 }
 
-/** Contracts one equality component, propagating holder, realization, and temporal qualification conflicts. */
-export function buildContractedComponent(
-  group: readonly AdmittedMention[],
-  index: number,
-  hasInternalDiffConflict: boolean,
-  policy: MentionEvaluationPolicy,
-  conflictDetails: string[]
-): ContractedMentionComponent {
-  const mentionIds = group.map((m) => m.mention_id);
-  const rootMap = new Map<string, { root_id: string; source_version: string; content_digest: string; label?: string }>();
-  for (const mention of group) {
-    rootMap.set(`${mention.root_id}:${mention.source_version}:${mention.content_digest}`, {
-      root_id: mention.root_id,
-      source_version: mention.source_version,
-      content_digest: mention.content_digest,
-      ...(mention.label === undefined ? {} : { label: mention.label })
-    });
-  }
-
-  let sawMatchTrue = false;
-  let sawMatchFalse = false;
-  for (const mention of group) {
-    if (mention.holder_role.status === "attributed") {
-      if (mention.holder_role.target_matches_question_subject) sawMatchTrue = true;
-      else sawMatchFalse = true;
+/** Independently checks the structural_exact (E_struct, Delta_struct) subgraph for unconditional contradictions first. */
+export function hasStructuralSubgraphConflict(
+  observations: readonly GroundedObservation[],
+  activeEqEdges: readonly GroundedEqualityEdge[],
+  activeDiffEdges: readonly GroundedDifferenceEdge[],
+  contract: TaskContract,
+  worldContext: WorldEvalContext,
+  conflicts: EvidenceConflictRecord[]
+): boolean {
+  const structEq = activeEqEdges.filter((e) => e.epistemic_status === "structural_exact");
+  const structDiff = activeDiffEdges.filter((d) => d.epistemic_status === "structural_exact");
+  const structGroups = partitionObservationsByEquality(observations, structEq);
+  let hasConflict = false;
+  for (const group of structGroups) {
+    const obsIdSet = new Set(group.map((o) => o.observation_id));
+    for (const diff of structDiff) {
+      if (obsIdSet.has(diff.left_observation_id) && obsIdSet.has(diff.right_observation_id)) {
+        hasConflict = true;
+        conflicts.push({
+          kind: "internal_equality_difference_conflict",
+          observation_ids: [diff.left_observation_id, diff.right_observation_id],
+          edge_ids: [diff.edge_id],
+          detail: `structural equality/difference conflict between ${diff.left_observation_id} and ${diff.right_observation_id}`
+        });
+      }
     }
+    const dims = evaluateComponentDimensions(group, contract, worldContext, false, conflicts);
+    if (dims.hasStructuralConflict) hasConflict = true;
   }
-  const holderConflict = sawMatchTrue && sawMatchFalse;
-  if (holderConflict) {
-    conflictDetails.push(`holder attribution conflict in component ${mentionIds.join(",")}`);
+  return hasConflict;
+}
+
+/** Evaluates one equality component (after structural subgraph validation). */
+export function evaluateComponentQualifications(
+  group: readonly GroundedObservation[],
+  activeEqEdges: readonly GroundedEqualityEdge[],
+  activeDiffEdges: readonly GroundedDifferenceEdge[],
+  contract: TaskContract,
+  worldContext: WorldEvalContext,
+  conflicts: EvidenceConflictRecord[]
+): ComponentEvaluation {
+  const obsIds = group.map((o) => o.observation_id);
+  const obsIdSet = new Set(obsIds);
+  const hasConditionalEq = activeEqEdges.some(
+    (e) => obsIdSet.has(e.left_observation_id) && obsIdSet.has(e.right_observation_id) && e.epistemic_status === "conditional_hypothesis"
+  );
+  const diffStatus = checkInternalDifferences(obsIdSet, activeDiffEdges, hasConditionalEq, conflicts);
+  const dims = evaluateComponentDimensions(group, contract, worldContext, hasConditionalEq, conflicts);
+  detectSameEntityStateEvolution(group, contract, obsIdSet, activeDiffEdges, conflicts);
+
+  const hasTentativeConflict = diffStatus.hasTentativeConflict || dims.hasTentativeConflict;
+  const hasStructuralConflict = diffStatus.hasStructuralConflict || dims.hasStructuralConflict;
+  let qualification: ThreeValuedTruth;
+  if (dims.subjectTruth === "false" || dims.categoryTruth === "false" || dims.realizationTruth === "false" || dims.temporalTruth === "false") {
+    qualification = "false";
+  } else if (hasTentativeConflict) {
+    qualification = "unknown";
+  } else if (dims.subjectTruth === "true" && dims.categoryTruth === "true" && dims.realizationTruth === "true" && dims.temporalTruth === "true") {
+    qualification = "true";
+  } else {
+    qualification = "unknown";
   }
-  const holderMatchesSubject = !sawMatchFalse && (policy.require_attributed_subject ? sawMatchTrue : true);
 
-  const temporal = deriveComponentTemporal(group, conflictDetails);
-  const realizationStates = [...new Set(group.map((m) => m.realization_state))] as MentionRealizationState[];
-  const allowedSet = new Set(policy.allowed_realization_states);
-  const hasDisallowedPlan = !allowedSet.has("planned_or_hypothetical") && realizationStates.includes("planned_or_hypothetical");
-  const realizationAllowed = !hasDisallowedPlan && realizationStates.some((state) => allowedSet.has(state));
-
-  const hasQualifierConflict = holderConflict || temporal.status === "conflict";
-  const temporalAllowed = policy.temporal_requirement === "any" || temporal.status === "within_window";
-  const qualifiesForTask =
-    !hasInternalDiffConflict &&
-    !hasQualifierConflict &&
-    holderMatchesSubject &&
-    realizationAllowed &&
-    temporalAllowed;
-
+  const canonicalKeys = [...new Set(group.map((o) => o.canonical_key ?? o.verbatim_text))].sort();
   return {
-    component_id: `comp:${index}:${mentionIds[0]!}`,
-    mention_ids: mentionIds,
-    source_roots: [...rootMap.values()],
-    holder_matches_subject: holderMatchesSubject,
-    realization_states: realizationStates,
-    temporal,
-    qualifies_for_task: qualifiesForTask,
-    has_internal_difference_conflict: hasInternalDiffConflict,
-    has_qualifier_conflict: hasQualifierConflict
+    observation_ids: obsIds,
+    qualification,
+    canonical_key: canonicalKeys[0]!,
+    has_distinct_member_canonical_keys: canonicalKeys.length > 1,
+    has_tentative_conflict: hasTentativeConflict,
+    has_structural_conflict: hasStructuralConflict,
+    subject_truth: dims.subjectTruth,
+    category_truth: dims.categoryTruth,
+    realization_truth: dims.realizationTruth,
+    temporal_truth: dims.temporalTruth,
+    undated_or_ambiguous_ids: dims.temporalTruth === "unknown" && qualification !== "false" ? obsIds : [],
+    unknown_subject_ids: dims.subjectTruth === "unknown" && qualification !== "false" ? obsIds : [],
+    unknown_category_ids: dims.categoryTruth === "unknown" && qualification !== "false" ? obsIds : [],
+    unknown_realization_ids: dims.realizationTruth === "unknown" && qualification !== "false" ? obsIds : []
   };
 }
 
-function deriveComponentTemporal(
-  group: readonly AdmittedMention[],
-  conflictDetails: string[]
-): ComponentTemporalProvenance {
-  const within: ComponentTemporalPremise[] = [];
-  const outside: ComponentTemporalPremise[] = [];
-  const undated: ComponentTemporalPremise[] = [];
-  for (const mention of group) {
-    if (mention.temporal_qualification.status === "undated") {
-      undated.push({
-        root_id: mention.root_id,
-        source_version: mention.source_version,
-        content_digest: mention.content_digest,
-        mention_id: mention.mention_id,
-        span_id: mention.mention_span.span_id
-      });
-    } else if (mention.temporal_qualification.compatibility === "within_window") {
-      within.push({
-        root_id: mention.root_id,
-        source_version: mention.source_version,
-        content_digest: mention.content_digest,
-        mention_id: mention.mention_id,
-        span_id: mention.temporal_qualification.time_span_id
+/** Evaluates qualification on a single observation without cross-observation transfer (used for latest). */
+export function evaluateSingleObservationQualification(
+  obs: GroundedObservation,
+  contract: TaskContract,
+  worldContext: WorldEvalContext
+): ThreeValuedTruth {
+  const dims = evaluateSingleObservationDimensions(obs, contract, worldContext);
+  if (dims.subject === "false" || dims.category === "false" || dims.realization === "false" || dims.temporal === "false") {
+    return "false";
+  }
+  if (dims.subject === "true" && dims.category === "true" && dims.realization === "true" && dims.temporal === "true") {
+    return "true";
+  }
+  return "unknown";
+}
+
+function checkInternalDifferences(
+  obsIdSet: ReadonlySet<string>,
+  activeDiffEdges: readonly GroundedDifferenceEdge[],
+  hasConditionalEq: boolean,
+  conflicts: EvidenceConflictRecord[]
+): Readonly<{ hasTentativeConflict: boolean; hasStructuralConflict: boolean }> {
+  let hasTentativeConflict = false;
+  let hasStructuralConflict = false;
+  for (const diff of activeDiffEdges) {
+    if (!obsIdSet.has(diff.left_observation_id) || !obsIdSet.has(diff.right_observation_id)) continue;
+    if (diff.epistemic_status === "conditional_hypothesis" || hasConditionalEq) {
+      hasTentativeConflict = true;
+      conflicts.push({
+        kind: "tentative_merge_conflict",
+        observation_ids: [diff.left_observation_id, diff.right_observation_id],
+        edge_ids: [diff.edge_id],
+        detail: `tentative merge/difference tension between ${diff.left_observation_id} and ${diff.right_observation_id}`
       });
     } else {
-      outside.push({
-        root_id: mention.root_id,
-        source_version: mention.source_version,
-        content_digest: mention.content_digest,
-        mention_id: mention.mention_id,
-        span_id: mention.temporal_qualification.time_span_id
+      hasStructuralConflict = true;
+      conflicts.push({
+        kind: "internal_equality_difference_conflict",
+        observation_ids: [diff.left_observation_id, diff.right_observation_id],
+        edge_ids: [diff.edge_id],
+        detail: `structural equality/difference conflict between ${diff.left_observation_id} and ${diff.right_observation_id}`
       });
     }
   }
-  if (within.length > 0 && outside.length > 0) {
-    conflictDetails.push(`temporal qualification conflict across mentions ${group.map((m) => m.mention_id).join(",")}`);
-    const allPremises = [...within, ...outside, ...undated];
-    return {
-      status: "conflict",
-      derived_from_cross_record: new Set(allPremises.map((p) => p.root_id)).size > 1,
-      premises: allPremises
-    };
+  return { hasTentativeConflict, hasStructuralConflict };
+}
+
+function detectSameEntityStateEvolution(
+  group: readonly GroundedObservation[],
+  contract: TaskContract,
+  obsIdSet: ReadonlySet<string>,
+  activeDiffEdges: readonly GroundedDifferenceEdge[],
+  conflicts: EvidenceConflictRecord[]
+): void {
+  if (contract.objective.kind !== "latest" || group.length < 2) return;
+  const hasInternalDiff = activeDiffEdges.some((d) => obsIdSet.has(d.left_observation_id) && obsIdSet.has(d.right_observation_id));
+  if (hasInternalDiff) return;
+  for (let i = 0; i < group.length; i += 1) {
+    for (let j = i + 1; j < group.length; j += 1) {
+      const left = group[i]!;
+      const right = group[j]!;
+      const lt = observationTimestamp(left);
+      const rt = observationTimestamp(right);
+      if (lt === undefined || rt === undefined || compareObservationInstants(lt, rt) === 0) continue;
+      if (left.state_value !== undefined && right.state_value !== undefined && left.state_value !== right.state_value) {
+        conflicts.push({
+          kind: "state_evolution_candidate",
+          observation_ids: [left.observation_id, right.observation_id],
+          edge_ids: [],
+          detail: `same-entity state evolution between ${left.observation_id} and ${right.observation_id}`
+        });
+      }
+    }
   }
-  if (within.length > 0) {
-    const withinRoots = new Set(within.map((p) => p.root_id));
-    const derivedFromCrossRecord = undated.some((u) => !withinRoots.has(u.root_id));
-    return { status: "within_window", derived_from_cross_record: derivedFromCrossRecord, premises: [...undated, ...within] };
+}
+
+function evaluateComponentDimensions(
+  group: readonly GroundedObservation[],
+  contract: TaskContract,
+  worldContext: WorldEvalContext,
+  hasConditionalEq: boolean,
+  conflicts: EvidenceConflictRecord[]
+): Readonly<{
+  subjectTruth: ThreeValuedTruth;
+  categoryTruth: ThreeValuedTruth;
+  realizationTruth: ThreeValuedTruth;
+  temporalTruth: ThreeValuedTruth;
+  hasTentativeConflict: boolean;
+  hasStructuralConflict: boolean;
+}> {
+  const perObs = group.map((o) => evaluateSingleObservationDimensions(o, contract, worldContext));
+  const subjectAgg = aggregateComponentDimension(perObs.map((d) => d.subject));
+  const categoryAgg = aggregateComponentDimension(perObs.map((d) => d.category));
+  const realizationAgg = combineComponentRealization(group, perObs.map((d) => d.realization));
+  const combinedTemporal = combineComponentTemporalStatuses(
+    group,
+    group.map((o) => evaluateTemporalReading(o.temporal_reading, contract.temporal_requirement))
+  );
+  const temporalTruth: ThreeValuedTruth =
+    contract.temporal_requirement.kind === "any" ? "true"
+      : combinedTemporal === "within_window" ? "true"
+        : combinedTemporal === "outside_window" ? "false" : "unknown";
+
+  const hasQualifierConflict =
+    subjectAgg === "conflict" || categoryAgg === "conflict" || realizationAgg === "conflict" || combinedTemporal === "conflict";
+  let hasTentativeConflict = false;
+  let hasStructuralConflict = false;
+  if (hasQualifierConflict) {
+    const obsIds = group.map((o) => o.observation_id);
+    if (hasConditionalEq) {
+      hasTentativeConflict = true;
+      conflicts.push({
+        kind: "tentative_merge_conflict",
+        observation_ids: obsIds,
+        edge_ids: [],
+        detail: `tentative equality merge creates qualifier disagreement across ${obsIds.join(",")}`
+      });
+    } else {
+      hasStructuralConflict = true;
+      conflicts.push({
+        kind: "internal_equality_difference_conflict",
+        observation_ids: obsIds,
+        edge_ids: [],
+        detail: `qualifier conflict across equated observations ${obsIds.join(",")}`
+      });
+    }
   }
-  if (outside.length > 0) {
-    const outsideRoots = new Set(outside.map((p) => p.root_id));
-    const derivedFromCrossRecord = undated.some((u) => !outsideRoots.has(u.root_id));
-    return { status: "outside_window", derived_from_cross_record: derivedFromCrossRecord, premises: [...undated, ...outside] };
+  return {
+    subjectTruth: subjectAgg === "conflict" ? "unknown" : subjectAgg,
+    categoryTruth: categoryAgg === "conflict" ? "unknown" : categoryAgg,
+    realizationTruth: realizationAgg === "conflict" ? "unknown" : realizationAgg,
+    temporalTruth,
+    hasTentativeConflict,
+    hasStructuralConflict
+  };
+}
+
+/** Evaluates per-observation 3-valued qualification dimensions against contract and guard context. */
+export function evaluateSingleObservationDimensions(
+  obs: GroundedObservation,
+  contract: TaskContract,
+  worldContext: WorldEvalContext
+): Readonly<{ subject: ThreeValuedTruth; category: ThreeValuedTruth; realization: ThreeValuedTruth; temporal: ThreeValuedTruth }> {
+  const evalTruth = (t: GroundedObservation["subject_match"]) =>
+    worldContext.kind === "exact" ? resolveTruthInWorld(t, worldContext.assignment) : resolveTruthConservative(t, worldContext.forcedLiterals);
+  const evalGuardExpr = (g: PremiseGuardExpr) =>
+    worldContext.kind === "exact" ? (evalGuard(g, worldContext.assignment) ? "true" : "false") : evalGuard3(g, worldContext.forcedLiterals);
+  const revisionMatches = obs.task_revision !== undefined && obs.task_revision === contract.task_revision;
+  const subject: ThreeValuedTruth =
+    contract.subject_requirement === "any" ? "true" : revisionMatches ? evalTruth(obs.subject_match) : "unknown";
+  const category: ThreeValuedTruth = revisionMatches ? evalTruth(obs.category_match) : "unknown";
+  const realization = resolveRealizationTruth(obs, new Set(contract.allowed_realization_states), evalGuardExpr);
+  const tempStatus = evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement);
+  const temporal: ThreeValuedTruth =
+    contract.temporal_requirement.kind === "any" ? "true"
+      : tempStatus === "within_window" ? "true"
+        : tempStatus === "outside_window" ? "false" : "unknown";
+  return { subject, category, realization, temporal };
+}
+
+function resolveRealizationTruth(
+  obs: GroundedObservation,
+  allowedRealizations: ReadonlySet<string>,
+  evalGuardExpr: (g: PremiseGuardExpr) => ThreeValuedTruth
+): ThreeValuedTruth {
+  if (obs.realization_guard !== undefined) {
+    const guardVal = evalGuardExpr(obs.realization_guard);
+    if (guardVal === "unknown") return "unknown";
+    const eff = guardVal === "true"
+      ? (obs.realization_state === "realized_historical" ? "realized_historical" : "realized_current")
+      : "planned_or_hypothetical";
+    return allowedRealizations.has(eff) ? "true" : "false";
   }
-  return { status: "undated", derived_from_cross_record: false, premises: undated };
+  if (obs.realization_state === "unknown") return "unknown";
+  return allowedRealizations.has(obs.realization_state) ? "true" : "false";
+}
+
+function aggregateComponentDimension(values: readonly ThreeValuedTruth[]): ThreeValuedTruth | "conflict" {
+  const hasTrue = values.includes("true");
+  const hasFalse = values.includes("false");
+  if (hasTrue && hasFalse) return "conflict";
+  if (hasTrue) return "true";
+  if (hasFalse) return "false";
+  return "unknown";
+}
+
+/** Evaluates per-observation latest state within <= as_of_iso without cross-observation realization transfer. */
+export function evaluateWorldLatest(
+  observations: readonly GroundedObservation[],
+  contract: TaskContract,
+  ctx: WorldEvalContext
+): Readonly<{ stateValue: string | null; blockedByUnknown: boolean; tieIds: readonly string[] }> {
+  if (contract.objective.kind !== "latest" || observations.length === 0) {
+    return { stateValue: null, blockedByUnknown: false, tieIds: [] };
+  }
+  const asOf = contract.objective.as_of_iso;
+  const definiteTimed: Array<{ obs: GroundedObservation; ts: string }> = [];
+  const undatedOrUnknown: Array<{ obs: GroundedObservation; ts?: string }> = [];
+  for (const obs of observations) {
+    const q = evaluateSingleObservationQualification(obs, contract, ctx);
+    if (q === "false") continue;
+    const ts = observationTimestamp(obs);
+    if (ts !== undefined && asOf !== undefined && (compareObservationInstants(ts, asOf) ?? 1) > 0) continue;
+    if (q === "true" && ts !== undefined) definiteTimed.push({ obs, ts });
+    else undatedOrUnknown.push({ obs, ...(ts === undefined ? {} : { ts }) });
+  }
+  if (definiteTimed.length === 0) return { stateValue: null, blockedByUnknown: undatedOrUnknown.length > 0, tieIds: [] };
+
+  let maxTs = definiteTimed[0]!.ts;
+  for (const item of definiteTimed) if ((compareObservationInstants(item.ts, maxTs) ?? 0) > 0) maxTs = item.ts;
+
+  const blockedByUnknown = undatedOrUnknown.some((u) => u.ts === undefined || (compareObservationInstants(u.ts, maxTs) ?? 0) >= 0);
+  const atMax = definiteTimed.filter((item) => compareObservationInstants(item.ts, maxTs) === 0);
+  const supersededIds = new Set(atMax.flatMap((item) => (item.obs.supersedes_observation_id ? [item.obs.supersedes_observation_id] : [])));
+  const winners = atMax.filter((item) => !supersededIds.has(item.obs.observation_id));
+  if (winners.some((item) => item.obs.state_value === undefined)) return { stateValue: null, blockedByUnknown: true, tieIds: [] };
+  const uniqueValues = [...new Set(winners.map((item) => item.obs.state_value!))];
+  if (uniqueValues.length > 1) return { stateValue: null, blockedByUnknown: false, tieIds: winners.map((w) => w.obs.observation_id).sort() };
+  return { stateValue: blockedByUnknown ? null : uniqueValues[0]!, blockedByUnknown, tieIds: [] };
+}
+
+/** Finds the maximal observation timestamp <= as_of_iso (when set). */
+export function findMaxTimestamp(observations: readonly GroundedObservation[], contract: TaskContract): string | undefined {
+  const asOf = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  let maxTs: string | undefined;
+  for (const obs of observations) {
+    const ts = observationTimestamp(obs);
+    if (ts === undefined) continue;
+    if (asOf !== undefined && (compareObservationInstants(ts, asOf) ?? 1) > 0) continue;
+    if (maxTs === undefined || (compareObservationInstants(ts, maxTs) ?? 0) > 0) maxTs = ts;
+  }
+  return maxTs;
 }

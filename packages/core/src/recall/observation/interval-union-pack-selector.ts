@@ -1,24 +1,36 @@
 import {
   PackCandidatePassageSchema,
   SourceSemanticResourceExhausted,
+  type GroundedDifferenceEdge,
+  type GroundedEqualityEdge,
+  type GroundedObservation,
+  type GuardConstraint,
   type IssuedSpanEntry,
-  type MentionEvaluationPolicy,
   type PackCandidatePassage,
   type PackSelectionResult,
-  type SourceSemanticResourceLedger
+  type ScopeCertificate,
+  type SourceSemanticResourceLedger,
+  type TaskContract,
+  type TaskObjective
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import {
-  collectActiveSpansById,
-  evaluateMentionRelationGraph,
-  type MentionObservationStore
-} from "./mention-relation-graph.js";
-import { isMentionPhysicallyCovered, mergeVersionedPhysicalIntervals } from "./physical-interval-coverage.js";
+  isObservationPhysicallyCovered,
+  isSpanPhysicallyCovered,
+  mergeVersionedPhysicalIntervals,
+  spanOverlapsMergedIntervals,
+  type MergedVersionedIntervalMap
+} from "./physical-interval-coverage.js";
+import { reduceTaskEvidence } from "./task-evidence-reducer.js";
 
-export type PackRelationContext = Readonly<{
-  store: MentionObservationStore;
-  policy: MentionEvaluationPolicy;
-  candidate_mention_ids: ReadonlyMap<string, readonly string[]>;
+export type PackTaskContext = Readonly<{
+  contract: TaskContract;
+  observations: readonly GroundedObservation[];
+  equality_edges?: readonly GroundedEqualityEdge[];
+  difference_edges?: readonly GroundedDifferenceEdge[];
+  guard_constraints?: readonly GuardConstraint[];
+  scope_certificate?: ScopeCertificate;
+  candidate_observation_ids?: ReadonlyMap<string, readonly string[]>;
 }>;
 
 export type SelectIntervalUnionPackInput = Readonly<{
@@ -26,13 +38,18 @@ export type SelectIntervalUnionPackInput = Readonly<{
   max_slots: number;
   max_source_bytes: number;
   incumbent_candidate_ids?: readonly string[];
-  relation_context?: PackRelationContext;
+  task_context?: PackTaskContext;
   meter: SourceSemanticResourceLedger;
 }>;
 
 type PackScore = Readonly<{
+  certified_complete: boolean;
+  unlocked_component_count: number;
   min_distinct: number;
   max_distinct: number;
+  ambiguity_width: number;
+  latest_support: number;
+  residual_count: number;
   obligation_count: number;
   slot_count: number;
   interval_union_bytes: number;
@@ -56,16 +73,10 @@ export function computeVersionedIntervalUnionBytes(selected: readonly PackCandid
   return intervalBytes + framing;
 }
 
-/** Bounded Algorithm D branch-and-bound joint selector over interval-union packs with incumbent retention. */
+/** Bounded Algorithm D branch-and-bound joint selector over interval-union packs with TaskContract objective. */
 export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
   const candidates = input.candidates.map((c) => PackCandidatePassageSchema.parse(c));
-  const byId = new Map<string, PackCandidatePassage>();
-  for (const candidate of candidates) {
-    if (byId.has(candidate.candidate_id)) {
-      throw new CoreError("VALIDATION", `duplicate pack candidate_id ${candidate.candidate_id}`);
-    }
-    byId.set(candidate.candidate_id, candidate);
-  }
+  const byId = indexCandidates(candidates);
   const incumbent = resolveIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes);
   let bestSelected: PackCandidatePassage[] = incumbent;
   let bestScore: PackScore | null = incumbent.length === 0 ? emptyPackScore() : null;
@@ -76,22 +87,20 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     input.meter.retain(candidates, "interval-union pack candidates");
     input.meter.charge(1, 64, "interval-union pack admission");
     if (incumbent.length > 0) {
-      const incumbentScore = evaluatePack(incumbent, input.relation_context, undefined, input.meter);
-      if (incumbentScore === null) {
-        throw new CoreError("VALIDATION", "incumbent pack contains conflicting mention evidence");
-      }
+      const incumbentScore = evaluatePack(incumbent, input.task_context, undefined, input.meter);
+      if (incumbentScore === null) throw new CoreError("VALIDATION", "incumbent pack contains conflicting observation evidence");
       bestScore = incumbentScore;
     }
 
-    const activeSpansById = input.relation_context === undefined ? undefined : collectActiveSpansById(input.relation_context.store);
     const potentialByCandidate = new Map<string, number>();
     for (const candidate of candidates) {
-      potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, input.relation_context, activeSpansById));
+      potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, input.task_context));
     }
     const ordered = [...candidates].sort(
       (a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!)
         || a.access_position - b.access_position
     );
+    const objective = input.task_context?.contract.objective;
 
     const search = (index: number, current: PackCandidatePassage[], usedRoots: Set<string>): void => {
       nodesVisited += 1;
@@ -99,14 +108,14 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       if (current.length > 0) {
         const bytes = computeVersionedIntervalUnionBytes(current);
         if (bytes > input.max_source_bytes) return;
-        const score = evaluatePack(current, input.relation_context, bytes, input.meter);
-        if (score !== null && isStrictlyBetter(score, bestScore)) {
+        const score = evaluatePack(current, input.task_context, bytes, input.meter);
+        if (score !== null && isStrictlyBetter(score, bestScore, input.task_context !== undefined, objective)) {
           bestSelected = [...current];
           bestScore = score;
         }
       }
       if (current.length >= input.max_slots || index >= ordered.length) return;
-      if (!canBeatBest(current, ordered, index, input.max_slots, bestScore, input.relation_context, potentialByCandidate, input.meter)) {
+      if (!canBeatBest(current, ordered, index, input.max_slots, bestScore, input.task_context, potentialByCandidate, input.meter)) {
         return;
       }
       const candidate = ordered[index]!;
@@ -135,6 +144,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     total_slots: bestSelected.length,
     total_interval_union_bytes: finalScore.interval_union_bytes,
     covered_obligations: finalScore.covered_obligations,
+    unlocked_component_count: finalScore.unlocked_component_count,
     certified_min_distinct: finalScore.min_distinct,
     certified_max_distinct: finalScore.max_distinct,
     search_nodes_visited: nodesVisited,
@@ -142,15 +152,20 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   };
 }
 
+function indexCandidates(candidates: readonly PackCandidatePassage[]): Map<string, PackCandidatePassage> {
+  const byId = new Map<string, PackCandidatePassage>();
+  for (const candidate of candidates) {
+    if (byId.has(candidate.candidate_id)) throw new CoreError("VALIDATION", `duplicate pack candidate_id ${candidate.candidate_id}`);
+    byId.set(candidate.candidate_id, candidate);
+  }
+  return byId;
+}
+
 function emptyPackScore(): PackScore {
   return {
-    min_distinct: 0,
-    max_distinct: 0,
-    obligation_count: 0,
-    slot_count: 0,
-    interval_union_bytes: 0,
-    access_position_sum: 0,
-    covered_obligations: []
+    certified_complete: false, unlocked_component_count: 0, min_distinct: 0, max_distinct: 0,
+    ambiguity_width: 0, latest_support: 0, residual_count: 0, obligation_count: 0,
+    slot_count: 0, interval_union_bytes: 0, access_position_sum: 0, covered_obligations: []
   };
 }
 
@@ -166,8 +181,7 @@ function resolveIncumbent(
     if (item === undefined) throw new CoreError("NOT_FOUND", `incumbent candidate ${id} is absent`);
     return item;
   });
-  const uniqueRoots = new Set(resolved.map((c) => c.root_id));
-  if (resolved.length > maxSlots || uniqueRoots.size !== resolved.length) {
+  if (resolved.length > maxSlots || new Set(resolved.map((c) => c.root_id)).size !== resolved.length) {
     throw new CoreError("VALIDATION", "incumbent exceeds slot limit or repeats a source root");
   }
   if (computeVersionedIntervalUnionBytes(resolved) > maxSourceBytes) {
@@ -178,7 +192,7 @@ function resolveIncumbent(
 
 function evaluatePack(
   selected: readonly PackCandidatePassage[],
-  relationContext: PackRelationContext | undefined,
+  taskContext: PackTaskContext | undefined,
   precomputedBytes?: number,
   meter?: SourceSemanticResourceLedger
 ): PackScore | null {
@@ -190,34 +204,44 @@ function evaluatePack(
   }
   const covered = [...obligations].sort();
   const intervalBytes = precomputedBytes ?? computeVersionedIntervalUnionBytes(selected);
-
-  if (relationContext === undefined) {
-    const unlocked = new Set(selected.flatMap((c) => c.unlocked_component_ids));
+  const unlockedCount = new Set(selected.flatMap((c) => c.unlocked_component_ids)).size;
+  if (taskContext === undefined) {
     return {
-      min_distinct: unlocked.size,
-      max_distinct: unlocked.size,
-      obligation_count: covered.length,
-      slot_count: selected.length,
-      interval_union_bytes: intervalBytes,
-      access_position_sum: accessSum,
-      covered_obligations: covered
+      certified_complete: false, unlocked_component_count: unlockedCount, min_distinct: 0, max_distinct: 0,
+      ambiguity_width: 0, latest_support: 0, residual_count: 0, obligation_count: covered.length,
+      slot_count: selected.length, interval_union_bytes: intervalBytes, access_position_sum: accessSum, covered_obligations: covered
     };
   }
-
-  const mentionIds = new Set<string>();
-  for (const item of selected) {
-    for (const id of relationContext.candidate_mention_ids.get(item.candidate_id) ?? []) mentionIds.add(id);
-  }
-  const deliveredIntervals = selected.flatMap((item) => item.intervals);
-  const cert = evaluateMentionRelationGraph(relationContext.store, relationContext.policy, {
-    mention_ids: mentionIds,
-    delivered_intervals: deliveredIntervals,
+  const allowedIds = taskContext.candidate_observation_ids === undefined ? null
+    : new Set(selected.flatMap((item) => taskContext.candidate_observation_ids!.get(item.candidate_id) ?? []));
+  const scopedObservations = allowedIds === null ? taskContext.observations
+    : taskContext.observations.filter((o) => allowedIds.has(o.observation_id));
+  const reduction = reduceTaskEvidence({
+    contract: taskContext.contract,
+    observations: scopedObservations,
+    equality_edges: taskContext.equality_edges ?? [],
+    difference_edges: taskContext.difference_edges ?? [],
+    guard_constraints: taskContext.guard_constraints ?? [],
+    ...(taskContext.scope_certificate === undefined ? {} : { scope_certificate: taskContext.scope_certificate }),
+    delivered_intervals: selected.flatMap((item) => item.intervals),
     ...(meter === undefined ? {} : { meter })
   });
-  if (cert.status === "conflict") return null;
+  if (reduction.semantic_status === "model_conflict") return null;
+  const res = reduction.qualification_residual;
+  const residualCount = res.unknown_subject_ids.length + res.unknown_category_ids.length +
+    res.ambiguous_or_undated_temporal_ids.length + res.unknown_realization_ids.length +
+    res.latest_tie_observation_ids.length + (res.unread_overwrite_risk ? 1 : 0);
+  const latestSupport = taskContext.contract.objective.kind === "latest" &&
+    reduction.observed_count_bounds.min > 0 && res.ambiguous_or_undated_temporal_ids.length === 0 &&
+    res.latest_tie_observation_ids.length === 0 ? 1 : 0;
   return {
-    min_distinct: cert.min_distinct,
-    max_distinct: cert.max_distinct,
+    certified_complete: reduction.semantic_status === "certified_complete",
+    unlocked_component_count: unlockedCount,
+    min_distinct: reduction.observed_count_bounds.min,
+    max_distinct: reduction.observed_count_bounds.max,
+    ambiguity_width: reduction.observed_count_bounds.max - reduction.observed_count_bounds.min,
+    latest_support: latestSupport,
+    residual_count: residualCount,
     obligation_count: covered.length,
     slot_count: selected.length,
     interval_union_bytes: intervalBytes,
@@ -226,33 +250,39 @@ function evaluatePack(
   };
 }
 
-function upperGainForCandidate(
-  candidate: PackCandidatePassage,
-  relationContext: PackRelationContext | undefined,
-  activeSpansById?: ReadonlyMap<string, IssuedSpanEntry>
-): number {
-  if (relationContext === undefined) return candidate.unlocked_component_ids.length;
-  const ids = relationContext.candidate_mention_ids.get(candidate.candidate_id) ?? [];
-  const allowedStates = new Set(relationContext.policy.allowed_realization_states);
+function upperGainForCandidate(candidate: PackCandidatePassage, taskContext: PackTaskContext | undefined): number {
+  if (taskContext === undefined) return candidate.unlocked_component_ids.length;
   const merged = mergeVersionedPhysicalIntervals(candidate.intervals);
-  const spanMap = activeSpansById ?? collectActiveSpansById(relationContext.store);
+  const mappedIds = taskContext.candidate_observation_ids?.get(candidate.candidate_id);
+  const mappedSet = mappedIds === undefined ? undefined : new Set(mappedIds);
   let potential = 0;
-  for (const id of ids) {
-    const m = relationContext.store.mentionsById.get(id);
-    if (m === undefined) continue;
-    if (m.holder_role.status === "attributed" && !m.holder_role.target_matches_question_subject) continue;
-    if (!allowedStates.has(m.realization_state)) continue;
-    if (
-      relationContext.policy.temporal_requirement === "within_window" &&
-      m.temporal_qualification.status === "qualified" &&
-      m.temporal_qualification.compatibility === "outside_window"
-    ) {
-      continue;
+  for (const obs of taskContext.observations) {
+    if (obs.observation_kind !== "instance_mention") continue;
+    const matches = mappedSet === undefined
+      ? obsSpansOverlapMerged(obs, merged)
+      : (mappedSet.has(obs.observation_id) || obsSpansOverlapMerged(obs, merged));
+    if (matches) potential += 1;
+  }
+  for (const eq of taskContext.equality_edges ?? []) {
+    if (eq.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
+  }
+  for (const diff of taskContext.difference_edges ?? []) {
+    if (diff.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) potential += 1;
+  }
+  for (const gc of taskContext.guard_constraints ?? []) {
+    if (gc.provenance.kind === "source_witness" && gc.provenance.supporting_spans.some((s) => spanOverlapsMergedIntervals(s, merged))) {
+      potential += 1;
     }
-    if (!isMentionPhysicallyCovered(m, spanMap, merged)) continue;
-    potential += 1;
   }
   return potential;
+}
+
+function obsSpansOverlapMerged(obs: GroundedObservation, merged: MergedVersionedIntervalMap): boolean {
+  const spans: IssuedSpanEntry[] = [
+    obs.mention_span, ...obs.supporting_spans,
+    ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])
+  ];
+  return spans.some((span) => spanOverlapsMergedIntervals(span, merged));
 }
 
 function canBeatBest(
@@ -261,72 +291,168 @@ function canBeatBest(
   startIndex: number,
   maxSlots: number,
   best: PackScore | null,
-  relationContext: PackRelationContext | undefined,
+  taskContext: PackTaskContext | undefined,
   potentialByCandidate: ReadonlyMap<string, number>,
   meter?: SourceSemanticResourceLedger
 ): boolean {
   if (best === null) return true;
   const remainingSlots = maxSlots - current.length;
   if (remainingSlots <= 0) return false;
-  const currentScore = evaluatePack(current, relationContext, undefined, meter);
-  const baseUpper = currentScore === null ? 0 : currentScore.max_distinct + currentUndatedBridgeCount(current, relationContext, meter);
-  const topGains: number[] = [];
+  const currentBytes = computeVersionedIntervalUnionBytes(current);
+  const currentScore = evaluatePack(current, taskContext, currentBytes, meter);
+  const remaining = ordered.slice(startIndex);
   const unionObligations = new Set(current.flatMap((c) => c.obligation_ids));
-  for (let i = startIndex; i < ordered.length; i += 1) {
-    const item = ordered[i]!;
-    topGains.push(potentialByCandidate.get(item.candidate_id) ?? 0);
-    for (const ob of item.obligation_ids) unionObligations.add(ob);
+  for (const item of remaining) for (const ob of item.obligation_ids) unionObligations.add(ob);
+
+  if (taskContext === undefined) {
+    const topGains = remaining.map((c) => potentialByCandidate.get(c.candidate_id) ?? 0).sort((a, b) => b - a);
+    const maxUnlocked = (currentScore === null ? 0 : currentScore.unlocked_component_count) + topGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0);
+    if (maxUnlocked < best.unlocked_component_count) return false;
+    return maxUnlocked > best.unlocked_component_count || unionObligations.size >= best.obligation_count;
   }
-  topGains.sort((a, b) => b - a);
-  const maxPossibleDistinct = baseUpper + topGains.slice(0, remainingSlots).reduce((sum, v) => sum + v, 0);
-  if (maxPossibleDistinct > best.min_distinct) return true;
-  if (maxPossibleDistinct < best.min_distinct) return false;
-  if (maxPossibleDistinct > best.max_distinct) return true;
-  if (maxPossibleDistinct < best.max_distinct) return false;
-  return unionObligations.size >= best.obligation_count;
+
+  const baseMin = currentScore === null ? 0 : currentScore.min_distinct;
+  const maxPossibleMin = computeMaxPossibleMin(current, remaining, remainingSlots, baseMin, taskContext);
+  const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) => computeVersionedIntervalUnionBytes([c])));
+  const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
+  return canReachBetterScore(taskContext, best, maxPossibleMin, unionObligations.size, minExtBytes, minExtAccess);
 }
 
-function currentUndatedBridgeCount(
+function computeMaxPossibleMin(
   current: readonly PackCandidatePassage[],
-  relationContext: PackRelationContext | undefined,
-  meter?: SourceSemanticResourceLedger
+  remaining: readonly PackCandidatePassage[],
+  remainingSlots: number,
+  baseMin: number,
+  taskContext: PackTaskContext
 ): number {
-  if (relationContext === undefined || relationContext.policy.temporal_requirement !== "within_window") return 0;
-  const mentionIds = new Set<string>();
-  for (const item of current) {
-    for (const id of relationContext.candidate_mention_ids.get(item.candidate_id) ?? []) mentionIds.add(id);
-  }
-  const undated = evaluateMentionRelationGraph(relationContext.store, {
-    ...relationContext.policy,
-    temporal_requirement: "any"
-  }, {
-    mention_ids: mentionIds,
-    delivered_intervals: current.flatMap((item) => item.intervals),
-    ...(meter === undefined ? {} : { meter })
-  });
-  return undated.components.filter(
-    (c) => !c.has_internal_difference_conflict && !c.has_qualifier_conflict && c.holder_matches_subject && c.temporal.status === "undated"
-  ).length;
+  const currentMerged = mergeVersionedPhysicalIntervals(current.flatMap((c) => c.intervals));
+  const unionReachable = [...current, ...remaining];
+  const unionMerged = mergeVersionedPhysicalIntervals(unionReachable.flatMap((c) => c.intervals));
+  const allowedIds = taskContext.candidate_observation_ids === undefined
+    ? null
+    : new Set(unionReachable.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
+  const coverableObs = taskContext.observations.filter(
+    (o) => o.observation_kind === "instance_mention" && (allowedIds === null || allowedIds.has(o.observation_id)) && isObservationPhysicallyCovered(o, unionMerged)
+  );
+  const coverableIds = new Set(coverableObs.map((o) => o.observation_id));
+  const allSpansCovered = (spans: readonly IssuedSpanEntry[], merged: MergedVersionedIntervalMap): boolean =>
+    spans.every((s) => isSpanPhysicallyCovered(s, merged));
+  const currentAllowedIds = taskContext.candidate_observation_ids === undefined
+    ? null
+    : new Set(current.flatMap((c) => taskContext.candidate_observation_ids!.get(c.candidate_id) ?? []));
+  const isCurrentlyVisible = (o: GroundedObservation): boolean =>
+    (currentAllowedIds === null || currentAllowedIds.has(o.observation_id)) && isObservationPhysicallyCovered(o, currentMerged);
+  const newlyCoverable = coverableObs.filter((o) => !isCurrentlyVisible(o));
+  const newObsIds = new Set(newlyCoverable.map((o) => o.observation_id));
+
+  const hasNewEdgeOrGuard =
+    (taskContext.equality_edges ?? []).some((e) => coverableIds.has(e.left_observation_id) && coverableIds.has(e.right_observation_id) &&
+      allSpansCovered(e.supporting_spans, unionMerged) && !allSpansCovered(e.supporting_spans, currentMerged)) ||
+    (taskContext.difference_edges ?? []).some((d) => coverableIds.has(d.left_observation_id) && coverableIds.has(d.right_observation_id) &&
+      allSpansCovered(d.supporting_spans, unionMerged) && !allSpansCovered(d.supporting_spans, currentMerged)) ||
+    (taskContext.guard_constraints ?? []).some((g) => g.provenance.kind === "source_witness" &&
+      allSpansCovered(g.provenance.supporting_spans, unionMerged) && !allSpansCovered(g.provenance.supporting_spans, currentMerged)) ||
+    [...(taskContext.equality_edges ?? []), ...(taskContext.difference_edges ?? [])].some(
+      (edge) => newObsIds.has(edge.left_observation_id) || newObsIds.has(edge.right_observation_id)
+    );
+  if (hasNewEdgeOrGuard) return coverableObs.length;
+
+  const overlapGains = remaining.map((c) => {
+    const cMerged = mergeVersionedPhysicalIntervals(c.intervals);
+    if (taskContext.candidate_observation_ids === undefined) {
+      return newlyCoverable.filter((o) => obsSpansOverlapMerged(o, cMerged)).length;
+    }
+    const mappedSet = new Set(taskContext.candidate_observation_ids.get(c.candidate_id) ?? []);
+    return newlyCoverable.filter((o) => mappedSet.has(o.observation_id) || obsSpansOverlapMerged(o, cMerged)).length;
+  }).sort((a, b) => b - a);
+  return Math.min(coverableObs.length, baseMin + overlapGains.slice(0, remainingSlots).reduce((s, v) => s + v, 0));
 }
 
-function isStrictlyBetter(candidate: PackScore, incumbent: PackScore | null): boolean {
+function canReachBetterScore(
+  taskContext: PackTaskContext, best: PackScore, maxPossibleMin: number,
+  maxObligations: number, minExtBytes: number, minExtAccess: number
+): boolean {
+  const objective = taskContext.contract.objective;
+  if (objective.kind === "at_least_k") {
+    const bestCap = Math.min(best.min_distinct, objective.threshold_k);
+    const maxCap = Math.min(maxPossibleMin, objective.threshold_k);
+    if (maxCap < bestCap) return false;
+    if (maxCap > bestCap) return true;
+    if (maxObligations < best.obligation_count) return false;
+    if (maxObligations > best.obligation_count || bestCap === 0) return true;
+    return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
+  }
+  if (objective.kind === "latest" && best.latest_support === 0) return true;
+  if (taskContext.scope_certificate?.status === "exhausted_under_contract" && !best.certified_complete) return true;
+  if (maxPossibleMin < best.min_distinct) return false;
+  if (maxPossibleMin > best.min_distinct) return true;
+  const uncertaintyLeft = objective.kind === "exact_count" ? best.ambiguity_width : best.ambiguity_width + best.residual_count;
+  if (uncertaintyLeft > 0 || !best.certified_complete && taskContext.scope_certificate?.status === "exhausted_under_contract") return true;
+  if (maxObligations < best.obligation_count) return false;
+  if (maxObligations > best.obligation_count || (best.min_distinct === 0 && best.obligation_count === 0)) return true;
+  if (objective.kind === "exact_count") {
+    return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);
+  }
+  return minExtBytes < best.interval_union_bytes || (minExtBytes === best.interval_union_bytes && minExtAccess < best.access_position_sum);
+}
+
+function isStrictlyBetter(candidate: PackScore, incumbent: PackScore | null, hasTaskContext: boolean, objective?: TaskObjective): boolean {
   if (incumbent === null) return true;
-  if (candidate.min_distinct !== incumbent.min_distinct) return candidate.min_distinct > incumbent.min_distinct;
-  if (candidate.max_distinct !== incumbent.max_distinct) return candidate.max_distinct > incumbent.max_distinct;
+  if (!hasTaskContext) return compareUntypedNavigation(candidate, incumbent);
+  if (objective?.kind === "at_least_k") return compareAtLeastK(candidate, incumbent, objective.threshold_k);
+  if (objective === undefined || objective.kind === "exact_count") return compareExactCount(candidate, incumbent);
+  return compareGeneralObjective(candidate, incumbent, objective.kind === "latest");
+}
+
+function compareUntypedNavigation(candidate: PackScore, incumbent: PackScore): boolean {
+  if (candidate.unlocked_component_count !== incumbent.unlocked_component_count) {
+    return candidate.unlocked_component_count > incumbent.unlocked_component_count;
+  }
   if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
-  if (
-    candidate.min_distinct === 0 &&
-    incumbent.min_distinct === 0 &&
-    candidate.max_distinct === 0 &&
-    incumbent.max_distinct === 0 &&
-    candidate.obligation_count === 0 &&
-    incumbent.obligation_count === 0 &&
-    candidate.slot_count !== incumbent.slot_count
-  ) {
+  if (candidate.unlocked_component_count === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
     return candidate.slot_count > incumbent.slot_count;
   }
-  if (candidate.access_position_sum !== incumbent.access_position_sum) {
-    return candidate.access_position_sum < incumbent.access_position_sum;
-  }
+  if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
   return candidate.interval_union_bytes < incumbent.interval_union_bytes;
+}
+
+function compareExactCount(candidate: PackScore, incumbent: PackScore): boolean {
+  if (candidate.certified_complete !== incumbent.certified_complete) return candidate.certified_complete;
+  if (candidate.min_distinct !== incumbent.min_distinct) return candidate.min_distinct > incumbent.min_distinct;
+  if (candidate.ambiguity_width !== incumbent.ambiguity_width) return candidate.ambiguity_width < incumbent.ambiguity_width;
+  if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
+  if (candidate.min_distinct === 0 && incumbent.min_distinct === 0 && candidate.max_distinct === 0 && incumbent.max_distinct === 0 &&
+    candidate.obligation_count === 0 && incumbent.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
+    return candidate.slot_count > incumbent.slot_count;
+  }
+  if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
+  return candidate.interval_union_bytes < incumbent.interval_union_bytes;
+}
+
+function compareAtLeastK(candidate: PackScore, incumbent: PackScore, thresholdK: number): boolean {
+  const candCapped = Math.min(candidate.min_distinct, thresholdK);
+  const incCapped = Math.min(incumbent.min_distinct, thresholdK);
+  if (candCapped !== incCapped) return candCapped > incCapped;
+  if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
+  if (candCapped === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
+    return candidate.slot_count > incumbent.slot_count;
+  }
+  if (candidate.interval_union_bytes !== incumbent.interval_union_bytes) return candidate.interval_union_bytes < incumbent.interval_union_bytes;
+  return candidate.access_position_sum < incumbent.access_position_sum;
+}
+
+function compareGeneralObjective(candidate: PackScore, incumbent: PackScore, isLatest: boolean): boolean {
+  if (candidate.certified_complete !== incumbent.certified_complete) return candidate.certified_complete;
+  if (isLatest && candidate.latest_support !== incumbent.latest_support) return candidate.latest_support > incumbent.latest_support;
+  if (candidate.min_distinct !== incumbent.min_distinct) return candidate.min_distinct > incumbent.min_distinct;
+  const candUncertainty = candidate.ambiguity_width + candidate.residual_count;
+  const incUncertainty = incumbent.ambiguity_width + incumbent.residual_count;
+  if (candUncertainty !== incUncertainty) return candUncertainty < incUncertainty;
+  if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
+  if (candidate.min_distinct === 0 && incumbent.min_distinct === 0 && candidate.obligation_count === 0 &&
+    incumbent.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
+    return candidate.slot_count > incumbent.slot_count;
+  }
+  if (candidate.interval_union_bytes !== incumbent.interval_union_bytes) return candidate.interval_union_bytes < incumbent.interval_union_bytes;
+  return candidate.access_position_sum < incumbent.access_position_sum;
 }

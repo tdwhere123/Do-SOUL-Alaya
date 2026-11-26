@@ -1,362 +1,461 @@
 import {
-  GapLegalActionSchema,
-  TaskLocalGapSchema,
-  TaskStoppingStateSchema,
-  canonicalJson,
-  type AdmittedMention,
-  type ContractedMentionComponent,
-  type CountCertificationResult,
-  type GapLegalAction,
-  type MentionEvaluationPolicy,
-  type SourceExposureDescriptor,
-  type SourceSemanticResourceLedger,
-  type TaskLocalGap,
-  type TaskStoppingState
+  GapLegalActionSchema, TaskContractSchema, TaskExecutionStatusSchema, TaskObservationGapSchema, canonicalJson,
+  type GapLegalAction, type GroundedObservation, type MissingDistinction, type ObservationReadTarget,
+  type RoutableObservationReadTarget, type SemanticStatus, type SourceExposureDescriptor,
+  type SourceSemanticResourceLedger, type TaskContract, type TaskEvidenceReduction,
+  type TaskExecutionStatus, type TaskObservationGap, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
+import { CoreError } from "../../shared/errors.js";
 
-const DETAIL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu;
-const HAN_CHAR_RE = /\p{Script=Han}/u;
-
-const STOPWORDS = new Set([
-  "a", "actually", "an", "and", "anything", "are", "around", "as", "at", "be", "but", "by", "did",
-  "different", "do", "for", "from", "going", "had", "has", "have", "he", "her", "here", "his", "how",
-  "i", "in", "is", "it", "its", "like", "making", "maybe", "me", "my", "of", "on", "or", "our",
-  "place", "really", "she", "so", "something", "that", "the", "their", "them", "they", "thinking",
-  "this", "to", "together", "us", "was", "we", "were", "what", "when", "where", "which", "who",
-  "with", "you", "your"
-]);
-
-const QUERY_FRAMING_WORDS = new Set([
-  "ago", "count", "day", "days", "last", "many", "month", "months", "much", "number", "often",
-  "past", "recent", "recently", "time", "times", "total", "week", "weeks", "year", "years"
-]);
+const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}][\p{L}\p{N}'’_-]*/gu;
 
 export type DirectoryClueEntry = Readonly<{
-  label: string;
-  line: string;
-  opening_quote?: string;
-  delivery_id?: string;
+  label: string; line: string; opening_quote?: string;
+  delivery_id?: string; workspace_id?: string; tokens?: readonly string[];
 }>;
 
 export type UnreadSpanHint = Readonly<{
-  root_id: string;
-  next_offset: number;
-  label?: string;
-  delivery_id?: string;
-  has_prev_turn?: boolean;
-  has_next_turn?: boolean;
+  root_id: string; next_offset: number; workspace_id?: string; source_version?: string; content_digest?: string;
+  label?: string; delivery_id?: string; has_prev_turn?: boolean; has_next_turn?: boolean;
 }>;
 
-export type DeriveTaskGapsInput = Readonly<{
-  task_revision: string;
-  evaluation: CountCertificationResult;
-  policy: MentionEvaluationPolicy;
-  admitted_mentions: readonly AdmittedMention[];
-  exposures: readonly SourceExposureDescriptor[];
-  directory_entries?: readonly DirectoryClueEntry[];
-  unread_spans?: readonly UnreadSpanHint[];
-  query_tokens?: readonly string[];
-  budget_exhausted?: boolean;
-  available_reads_exhausted?: boolean;
-  meter?: SourceSemanticResourceLedger;
+export type TaskObservationSessionInput = Readonly<{
+  total_budget: number; spent_budget?: number; finalization_reserve?: number; min_envelope?: number;
+  max_steps: number; steps_taken?: number; settled_action_keys?: readonly string[];
+  failed_action_keys?: readonly string[]; applied_receipt_ids?: readonly string[];
+  last_read_failed?: boolean; cancelled?: boolean;
 }>;
 
-export type TaskGapAssessment = Readonly<{
-  gaps: readonly TaskLocalGap[];
-  stopping_state: TaskStoppingState;
+export type TaskObservationSessionStep = Readonly<{
+  receipt_id?: string; action_key: string; cost: number; outcome: "observed" | "read_failed" | "cancelled";
 }>;
 
-/** Derives zero-weight advisory task-local gaps and the explicit stopping state before global commitment. */
-export function assessTaskLocalGaps(input: DeriveTaskGapsInput): TaskGapAssessment {
-  input.meter?.charge(
-    input.evaluation.components.length + (input.directory_entries?.length ?? 0) + 1,
-    256,
-    "task-local gap assessment"
-  );
-  if (input.evaluation.status === "conflict") {
-    return { gaps: [], stopping_state: "conflict" };
+export type PlanTaskObservationsInput = Readonly<{
+  contract: TaskContract; reduction: TaskEvidenceReduction; observations: readonly GroundedObservation[];
+  exposures: readonly SourceExposureDescriptor[]; unread_spans?: readonly UnreadSpanHint[];
+  directory_entries?: readonly DirectoryClueEntry[]; session?: TaskObservationSession;
+  action_cost_estimate?: number; meter?: SourceSemanticResourceLedger;
+}>;
+
+export type TaskObservationPlan = Readonly<{
+  semantic_status: SemanticStatus; execution_status: TaskExecutionStatus;
+  gaps: readonly TaskObservationGap[];
+  unaddressable_clues: readonly Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>[];
+  residual_horizon: Readonly<{
+    remaining_budget: number; remaining_steps: number;
+    settled_action_keys: readonly string[]; failed_action_keys: readonly string[];
+  }>;
+}>;
+
+/** Theorem 2 Eq. (4.1): exact coarsest Brzozowski state count N_{n,k,h} under bounded insertion horizon h. */
+export function thresholdCountingStateCount(n: number, k: number, h: number): bigint {
+  if (!Number.isSafeInteger(n) || !Number.isSafeInteger(k) || !Number.isSafeInteger(h) || n < 0 || k < 1 || k > n || h < 0) {
+    throw new CoreError("VALIDATION", `invalid thresholdCountingStateCount parameters (n=${n}, k=${k}, h=${h})`);
   }
-
-  const mentionsById = new Map(input.admitted_mentions.map((m) => [m.mention_id, m]));
-  const unreadByRoot = new Map((input.unread_spans ?? []).map((u) => [u.root_id, u]));
-  const allowedRealizations = new Set(input.policy.allowed_realization_states);
-  const queryTokenSet = new Set((input.query_tokens ?? []).map((t) => t.toLowerCase()));
-  const gapsById = new Map<string, TaskLocalGap>();
-  let unactionableDistinctions = 0;
-
-  for (const component of input.evaluation.components) {
-    if (component.has_internal_difference_conflict || component.has_qualifier_conflict) continue;
-    if (!component.holder_matches_subject) continue;
-    const realizationOk =
-      component.realization_states.some((s) => allowedRealizations.has(s)) &&
-      (!(!allowedRealizations.has("planned_or_hypothetical") && component.realization_states.includes("planned_or_hypothetical")));
-    if (!realizationOk) continue;
-
-    if (input.policy.temporal_requirement === "within_window" && component.temporal.status === "undated") {
-      const gap = buildTemporalGap(
-        input.task_revision,
-        component,
-        mentionsById,
-        input.directory_entries ?? [],
-        unreadByRoot,
-        queryTokenSet
-      );
-      if (gap === null) unactionableDistinctions += 1;
-      else gapsById.set(gap.gap_id, gap);
-    }
-  }
-
-  for (const unread of input.unread_spans ?? []) {
-    if (unread.next_offset <= 0) continue;
-    const exposure = input.exposures.find((e) => e.root_id === unread.root_id);
-    if (exposure === undefined) continue;
-    const action = GapLegalActionSchema.parse({
-      kind: "open_at",
-      root_id: unread.root_id,
-      byte_offset: unread.next_offset,
-      ...(unread.label === undefined ? {} : { label: unread.label }),
-      ...(unread.delivery_id === undefined ? {} : { delivery_id: unread.delivery_id })
-    });
-    const gapId = buildGapId(input.task_revision, [exposure.source_version], "unread_span", action);
-    if (!gapsById.has(gapId)) {
-      gapsById.set(gapId, TaskLocalGapSchema.parse({
-        gap_id: gapId,
-        task_revision: input.task_revision,
-        cited_mention_ids: [],
-        disagreement: ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"],
-        missing_distinction: "unread_span",
-        legal_action: action,
-        evidence_weight: 0
-      }));
-    }
-  }
-
-  for (const dirGap of buildUnopenedDirectoryClueGaps(input, gapsById)) {
-    if (!gapsById.has(dirGap.gap_id)) {
-      gapsById.set(dirGap.gap_id, dirGap);
-    }
-  }
-
-  const gaps = [...gapsById.values()];
-  const stopping_state = TaskStoppingStateSchema.parse(resolveStoppingState(input, gaps, unactionableDistinctions));
-  return { gaps, stopping_state };
+  const indicator = h < k ? 1n : 0n;
+  let sum = 0n;
+  for (let j = Math.max(0, k - h); j <= k - 1; j += 1) sum += bigintBinomial(n, j);
+  return 1n + indicator + sum;
 }
 
-function buildTemporalGap(
-  taskRevision: string,
-  component: ContractedMentionComponent,
-  mentionsById: ReadonlyMap<string, AdmittedMention>,
-  directoryEntries: readonly DirectoryClueEntry[],
-  unreadByRoot: ReadonlyMap<string, UnreadSpanHint>,
-  queryTokenSet: ReadonlySet<string>
-): TaskLocalGap | null {
-  const mentions = component.mention_ids.map((id) => mentionsById.get(id)).filter((m): m is AdmittedMention => m !== undefined);
-  const versions = [...new Set(component.source_roots.map((r) => `${r.root_id}@${r.source_version}`))].sort();
-  const detailTokens = extractMentionDetailTokens(mentions, queryTokenSet);
-  const anchorTokenSet = extractMentionAnchorTokenSet(mentions, queryTokenSet);
-  const legal_action = selectLegalAction(mentions, detailTokens, anchorTokenSet, directoryEntries, unreadByRoot);
-  if (legal_action === null) return null;
-  return TaskLocalGapSchema.parse({
-    gap_id: buildGapId(taskRevision, versions, "temporal_qualification", legal_action, component.component_id),
-    task_revision: taskRevision,
-    cited_mention_ids: component.mention_ids,
-    disagreement: ["within_window", "outside_window"],
-    missing_distinction: "temporal_qualification",
-    legal_action,
-    evidence_weight: 0
-  });
+/** Creates a finite-validated immutable Brzozowski residual-horizon TaskObservationSession. */
+export function createTaskObservationSession(input: TaskObservationSessionInput): TaskObservationSession {
+  const spent = input.spent_budget ?? 0, reserve = input.finalization_reserve ?? 0, minEnv = input.min_envelope ?? 0;
+  const stepsTaken = input.steps_taken ?? 0;
+  assertFiniteNonNegative(input.total_budget, "total_budget");
+  assertFiniteNonNegative(spent, "spent_budget");
+  assertFiniteNonNegative(reserve, "finalization_reserve");
+  assertFiniteNonNegative(minEnv, "min_envelope");
+  if (!Number.isFinite(spent + reserve) || !Number.isFinite(spent + minEnv)) {
+    throw new CoreError("VALIDATION", "session budget arithmetic overflow");
+  }
+  if (!Number.isSafeInteger(input.max_steps) || input.max_steps < 0 || !Number.isSafeInteger(stepsTaken) || stepsTaken < 0) {
+    throw new CoreError("VALIDATION", "max_steps and steps_taken must be non-negative safe integers");
+  }
+  return {
+    total_budget: input.total_budget, spent_budget: spent, finalization_reserve: reserve, min_envelope: minEnv,
+    max_steps: input.max_steps, steps_taken: stepsTaken,
+    remaining_budget: Math.max(0, input.total_budget - spent), remaining_steps: Math.max(0, input.max_steps - stepsTaken),
+    settled_action_keys: [...new Set(input.settled_action_keys ?? [])].sort(),
+    failed_action_keys: [...new Set(input.failed_action_keys ?? [])].sort(),
+    applied_receipt_ids: [...new Set(input.applied_receipt_ids ?? [])].sort(),
+    last_read_failed: input.last_read_failed ?? false, cancelled: input.cancelled ?? false
+  };
 }
 
-function selectLegalAction(
-  mentions: readonly AdmittedMention[],
-  detailTokens: readonly string[],
-  anchorTokenSet: ReadonlySet<string>,
-  directoryEntries: readonly DirectoryClueEntry[],
-  unreadByRoot: ReadonlyMap<string, UnreadSpanHint>
-): GapLegalAction | null {
-  const dirMatch = findBestDirectoryEntry(detailTokens, anchorTokenSet, directoryEntries);
-  if (dirMatch !== undefined) {
-    return GapLegalActionSchema.parse({
-      kind: "open_directory_entry",
-      label: dirMatch.entry.label,
-      matched_tokens: dirMatch.matched,
-      ...(dirMatch.entry.delivery_id === undefined ? {} : { delivery_id: dirMatch.entry.delivery_id })
-    });
+/** Theorem 6(3) reservation inequality check before executing an observation action. */
+export function checkObservationReservation(session: TaskObservationSession, worstCaseActionCost: number): Readonly<{ allowed: boolean; reason?: string }> {
+  assertFiniteNonNegative(worstCaseActionCost, "worstCaseActionCost");
+  if (session.cancelled) return { allowed: false, reason: "session_cancelled" };
+  if (session.remaining_steps <= 0) return { allowed: false, reason: "horizon_steps_exhausted" };
+  const reservedSpend = session.spent_budget + worstCaseActionCost + session.finalization_reserve;
+  if (!Number.isFinite(reservedSpend)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
+  if (reservedSpend > session.total_budget) {
+    return { allowed: false, reason: "reservation_exceeds_total_budget" };
   }
-  for (const mention of mentions) {
-    const unread = unreadByRoot.get(mention.root_id);
-    if (unread !== undefined && unread.next_offset > 0) {
-      return GapLegalActionSchema.parse({
-        kind: "open_at",
-        root_id: unread.root_id,
-        byte_offset: unread.next_offset,
-        ...(unread.label === undefined ? {} : { label: unread.label }),
-        ...(unread.delivery_id === undefined ? {} : { delivery_id: unread.delivery_id })
-      });
-    }
-    if (unread !== undefined && (unread.has_prev_turn || unread.has_next_turn)) {
-      return GapLegalActionSchema.parse({
-        kind: "adjacent_turns",
-        root_id: unread.root_id,
-        adjacent_turns: 2,
-        ...(unread.label === undefined ? {} : { label: unread.label }),
-        ...(unread.delivery_id === undefined ? {} : { delivery_id: unread.delivery_id })
-      });
-    }
+  const nextSpentEstimate = session.spent_budget + worstCaseActionCost;
+  if (!Number.isFinite(nextSpentEstimate)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
+  const remainingAfter = session.total_budget - nextSpentEstimate;
+  if (remainingAfter < session.min_envelope || session.remaining_budget < session.min_envelope) {
+    return { allowed: false, reason: "below_min_envelope" };
   }
-  const bridgeTokens = detailTokens.slice(0, 6);
-  if (bridgeTokens.length === 0) return null;
-  return GapLegalActionSchema.parse({
-    kind: "bridge_recall",
-    query_hint: bridgeTokens.join(" "),
-    bridge_tokens: bridgeTokens
-  });
+  return { allowed: true };
 }
 
-function findBestDirectoryEntry(
-  detailTokens: readonly string[],
-  anchorTokenSet: ReadonlySet<string>,
+/** Advances a TaskObservationSession idempotently per receipt_id, distinguishing observed from read_failed. */
+export function advanceTaskObservationSession(session: TaskObservationSession, step: TaskObservationSessionStep): TaskObservationSession {
+  assertFiniteNonNegative(step.cost, "step.cost");
+  if (step.receipt_id !== undefined && session.applied_receipt_ids.includes(step.receipt_id)) return session;
+  const nextSpent = session.spent_budget + step.cost;
+  if (!Number.isFinite(nextSpent)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
+  const nextSteps = session.steps_taken + 1;
+  if (!Number.isSafeInteger(nextSteps)) throw new CoreError("VALIDATION", "session step arithmetic overflow");
+  const nextReceipts = step.receipt_id === undefined ? session.applied_receipt_ids : [...session.applied_receipt_ids, step.receipt_id].sort();
+  let settled = session.settled_action_keys, failed = session.failed_action_keys;
+  if (step.outcome === "observed") {
+    settled = [...new Set([...settled, step.action_key])].sort();
+    failed = failed.filter((k) => k !== step.action_key);
+  } else if (step.outcome === "read_failed") {
+    failed = [...new Set([...failed, step.action_key])].sort();
+  }
+  return {
+    ...session,
+    spent_budget: nextSpent, steps_taken: nextSteps,
+    remaining_budget: Math.max(0, session.total_budget - nextSpent), remaining_steps: Math.max(0, session.max_steps - nextSteps),
+    settled_action_keys: settled, failed_action_keys: failed, applied_receipt_ids: nextReceipts,
+    last_read_failed: step.outcome === "read_failed", cancelled: session.cancelled || step.outcome === "cancelled"
+  };
+}
+
+/** Single authoritative discovery helper shared by reducer and planner for unopened matching directory clues. */
+export function findUnopenedMatchingDirectoryClues(
+  contract: TaskContract,
+  exposures: readonly SourceExposureDescriptor[],
   directoryEntries: readonly DirectoryClueEntry[]
-): Readonly<{ entry: DirectoryClueEntry; matched: readonly string[] }> | undefined {
-  let best: Readonly<{ entry: DirectoryClueEntry; matched: readonly string[] }> | undefined;
+): Readonly<{
+  routable: readonly Readonly<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[] }>[];
+  unaddressable: readonly Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>[];
+}> {
+  const queryTokens = [...new Set((contract.query_tokens ?? []).map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0))];
+  if (directoryEntries.length === 0 || queryTokens.length === 0) return { routable: [], unaddressable: [] };
+  const exposedSlots = buildExposedSlotKeySet(exposures);
+  const exposureWorkspaces = [...new Set(exposures.map((e) => e.workspace_id))];
+  const routable: Array<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[] }> = [];
+  const unaddressable: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>> = [];
   for (const entry of directoryEntries) {
-    const hay = `${entry.line} ${entry.opening_quote ?? ""}`.toLowerCase();
-    const matched = detailTokens.filter((token) => hay.includes(token.toLowerCase()));
-    const hasAnchor = matched.some((token) => anchorTokenSet.has(token.toLowerCase()));
-    if (matched.length === 0 || (!hasAnchor && matched.length < 2)) continue;
-    if (best === undefined || matched.length > best.matched.length) {
-      best = { entry, matched };
-    }
+    const entryTokens = new Set(entry.tokens ?? tokenizeNeutral(`${entry.line} ${entry.opening_quote ?? ""}`));
+    const matched = queryTokens.filter((qt) => entryTokens.has(qt));
+    if (matched.length === 0) continue;
+    const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces);
+    if ("reason" in resolved) { unaddressable.push(resolved); continue; }
+    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) continue;
+    routable.push({ entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, matched_tokens: matched });
   }
-  return best;
+  return { routable, unaddressable };
 }
 
-function extractMentionAnchorTokenSet(
-  mentions: readonly AdmittedMention[],
-  queryTokenSet: ReadonlySet<string>
-): ReadonlySet<string> {
-  const anchors = new Set<string>();
-  const addWord = (raw: string, requireCapitalized: boolean): void => {
-    const cleaned = raw.trim().replace(/'s$|’s$/iu, "");
-    const lower = cleaned.toLowerCase();
-    const minLen = HAN_CHAR_RE.test(cleaned) ? 1 : 2;
-    if (cleaned.length < minLen || STOPWORDS.has(lower) || queryTokenSet.has(lower)) return;
-    if (requireCapitalized && !HAN_CHAR_RE.test(cleaned) && !/^[A-Z]/u.test(cleaned)) return;
-    anchors.add(lower);
-    anchors.add(raw.trim().toLowerCase());
+/** Single observation planner: preserves semantic_status verbatim and routes only to routable targets. */
+export function planTaskObservations(input: PlanTaskObservationsInput): TaskObservationPlan {
+  const contract = TaskContractSchema.parse(input.contract);
+  if (input.reduction.task_revision !== contract.task_revision) {
+    throw new CoreError("VALIDATION", "reduction.task_revision does not match contract.task_revision");
+  }
+  const actionCost = input.action_cost_estimate ?? 1;
+  assertFiniteNonNegative(actionCost, "action_cost_estimate");
+  const session = input.session ?? createTaskObservationSession({ total_budget: 1_000_000, max_steps: 64 });
+  input.meter?.charge(input.observations.length + (input.directory_entries?.length ?? 0) + 1, 256, "task observation planning");
+
+  const unaddressableClues: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>> = [];
+  const gapsByKey = new Map<string, TaskObservationGap>();
+  const settledSet = new Set(session.settled_action_keys);
+
+  if (input.reduction.semantic_status !== "model_conflict" && input.reduction.semantic_status !== "certified_complete") {
+    collectResidualObservationGaps(input, contract, settledSet, gapsByKey, unaddressableClues);
+    collectUnreadSpanGaps(input, contract, settledSet, gapsByKey);
+    const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? []);
+    unaddressableClues.push(...unopened.unaddressable);
+    for (const item of unopened.routable) {
+      const action = GapLegalActionSchema.parse({
+        kind: "open_directory_entry", label: item.entry.label, matched_tokens: item.matched_tokens,
+        target: { kind: "delivery_slot", workspace_id: item.workspace_id, delivery_id: item.delivery_id, label: item.entry.label }
+      });
+      registerGap(contract.task_revision, [], ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"], "unread_span", action, settledSet, gapsByKey);
+    }
+  }
+
+  const gaps = [...gapsByKey.values()];
+  const execution_status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, actionCost));
+  return {
+    semantic_status: input.reduction.semantic_status, execution_status, gaps,
+    unaddressable_clues: dedupeUnaddressable(unaddressableClues),
+    residual_horizon: {
+      remaining_budget: session.remaining_budget, remaining_steps: session.remaining_steps,
+      settled_action_keys: session.settled_action_keys, failed_action_keys: session.failed_action_keys
+    }
   };
-  for (const mention of mentions) {
-    for (const key of mention.compatibility_keys) {
-      for (const word of key.match(DETAIL_TOKEN_RE) ?? []) addWord(word, false);
-    }
-    for (const word of mention.verbatim_text.match(DETAIL_TOKEN_RE) ?? []) addWord(word, true);
-  }
-  return anchors;
 }
 
-function normalizeLexicalStem(token: string): string {
-  const lower = token.toLowerCase().replace(/'s$|’s$/iu, "");
-  if (lower.length < 4 || HAN_CHAR_RE.test(lower)) return lower;
-  if (lower.endsWith("ies") && lower.length >= 5) return `${lower.slice(0, -3)}y`;
-  if (lower.endsWith("ed") && lower.length >= 5) return lower.slice(0, -2);
-  if (lower.endsWith("es") && lower.length >= 5 && /(?:ches|shes|xes|zes|ses)$/u.test(lower)) return lower.slice(0, -2);
-  if (lower.endsWith("s") && !lower.endsWith("ss")) return lower.slice(0, -1);
-  return lower;
-}
+function collectResidualObservationGaps(
+  input: PlanTaskObservationsInput, contract: TaskContract, settledSet: ReadonlySet<string>,
+  gapsByKey: Map<string, TaskObservationGap>, unaddressableClues: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>>
+): void {
+  const obsById = new Map(input.observations.map((o) => [o.observation_id, o]));
+  const queryTokenSet = new Set((contract.query_tokens ?? []).map((t) => t.toLowerCase()));
+  const unreadByRoot = groupUnreadByRoot(input.unread_spans ?? []);
+  const exposuresByPin = groupExposuresByPin(input.exposures);
+  const exposedSlots = buildExposedSlotKeySet(input.exposures);
+  const exposureWorkspaces = [...new Set(input.exposures.map((e) => e.workspace_id))];
 
-function buildUnopenedDirectoryClueGaps(
-  input: DeriveTaskGapsInput,
-  existingGaps: ReadonlyMap<string, TaskLocalGap>
-): readonly TaskLocalGap[] {
-  const entries = input.directory_entries ?? [];
-  if (entries.length === 0) return [];
-  const contentQueryTokens = [...new Set(
-    (input.query_tokens ?? [])
-      .map((t) => t.trim().toLowerCase())
-      .filter((t) => (HAN_CHAR_RE.test(t) ? t.length >= 1 : t.length >= 3) && !STOPWORDS.has(t) && !QUERY_FRAMING_WORDS.has(t))
-  )];
-  if (contentQueryTokens.length === 0) return [];
-  const minRequired = Math.min(2, contentQueryTokens.length);
-  const exposedLabels = new Set(input.exposures.flatMap((e) => (e.label === undefined ? [] : [e.label])));
-  const targetedLabels = new Set(
-    [...existingGaps.values()].flatMap((g) => (g.legal_action.kind === "open_directory_entry" ? [g.legal_action.label] : []))
-  );
-  const candidates: Array<{ entry: DirectoryClueEntry; matched: readonly string[] }> = [];
-  for (const entry of entries) {
-    if (exposedLabels.has(entry.label) || targetedLabels.has(entry.label)) continue;
-    const hayWords = `${entry.line} ${entry.opening_quote ?? ""}`.match(DETAIL_TOKEN_RE) ?? [];
-    const hayExact = new Set(hayWords.map((w) => w.toLowerCase()));
-    const hayStems = new Set(hayWords.map(normalizeLexicalStem));
-    const matched = contentQueryTokens.filter((qt) => hayExact.has(qt) || hayStems.has(normalizeLexicalStem(qt)));
-    if (matched.length >= minRequired) {
-      candidates.push({ entry, matched });
-    }
-  }
-  candidates.sort((a, b) => b.matched.length - a.matched.length);
-  return candidates.slice(0, 2).map(({ entry, matched }) => {
-    const action = GapLegalActionSchema.parse({
-      kind: "open_directory_entry",
-      label: entry.label,
-      matched_tokens: matched,
-      ...(entry.delivery_id === undefined ? {} : { delivery_id: entry.delivery_id })
-    });
-    return TaskLocalGapSchema.parse({
-      gap_id: buildGapId(input.task_revision, [`dir:${entry.label}`], "unread_span", action),
-      task_revision: input.task_revision,
-      cited_mention_ids: [],
-      disagreement: ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"],
-      missing_distinction: "unread_span",
-      legal_action: action,
-      evidence_weight: 0
-    });
-  });
-}
-
-function extractMentionDetailTokens(
-  mentions: readonly AdmittedMention[],
-  queryTokenSet: ReadonlySet<string>
-): readonly string[] {
+  const items: Array<{ obs: GroundedObservation; cited: readonly string[]; distinction: MissingDistinction; disagreement: readonly [string, string] }> = [];
   const seen = new Set<string>();
-  const tokens: string[] = [];
-  const push = (raw: string): void => {
-    const cleaned = raw.trim();
-    const lower = cleaned.toLowerCase();
-    const minLen = HAN_CHAR_RE.test(cleaned) ? 1 : 2;
-    if (cleaned.length < minLen || STOPWORDS.has(lower) || queryTokenSet.has(lower) || seen.has(lower)) return;
-    seen.add(lower);
-    tokens.push(cleaned);
+  const pushItem = (id: string, cited: readonly string[], distinction: MissingDistinction, disagreement: readonly [string, string]): void => {
+    const key = `${id}\0${distinction}\0${cited.join(",")}`;
+    if (seen.has(key)) return;
+    const obs = obsById.get(id);
+    if (obs === undefined) return;
+    seen.add(key);
+    items.push({ obs, cited, distinction, disagreement });
   };
-  for (const mention of mentions) {
-    for (const key of mention.compatibility_keys) push(key);
-    for (const word of mention.verbatim_text.match(DETAIL_TOKEN_RE) ?? []) push(word);
+
+  const res = input.reduction.qualification_residual;
+  res.ambiguous_or_undated_temporal_ids.forEach((id) => pushItem(id, [id], "temporal_qualification", ["within_window", "outside_window"]));
+  res.unknown_subject_ids.forEach((id) => pushItem(id, [id], "holder_attribution", ["attributed_match", "non_matching_holder"]));
+  res.unknown_category_ids.forEach((id) => pushItem(id, [id], "category_qualification", ["category_match", "category_mismatch"]));
+  res.unknown_realization_ids.forEach((id) => pushItem(id, [id], "realization_state", ["realized", "planned_or_hypothetical"]));
+  for (const obs of input.observations) {
+    if (typeof obs.subject_match !== "string" || typeof obs.category_match !== "string" || obs.realization_guard !== undefined) {
+      pushItem(obs.observation_id, [obs.observation_id], "guard_premise", ["guard_true", "guard_false"]);
+    }
   }
-  return tokens;
+  for (const [leftId, rightId] of res.unresolved_identity_pairs) {
+    pushItem(leftId, [leftId, rightId], "instance_identity", ["same_instance", "distinct_instances"]);
+    pushItem(rightId, [leftId, rightId], "instance_identity", ["same_instance", "distinct_instances"]);
+  }
+
+  for (const item of items) {
+    const action = selectRoutableAction({
+      obs: item.obs, distinction: item.distinction, anchorTokens: extractObservationAnchorTokens(item.obs, queryTokenSet),
+      directoryEntries: input.directory_entries ?? [], unreadByRoot, exposuresByPin, exposedSlots,
+      exposureWorkspaces, settledSet, unaddressableClues
+    });
+    if (action !== null) registerGap(contract.task_revision, item.cited, item.disagreement, item.distinction, action, settledSet, gapsByKey);
+  }
 }
 
-function buildGapId(
-  taskRevision: string,
-  versions: readonly string[],
-  distinction: string,
-  action: GapLegalAction,
-  componentId?: string
-): string {
-  return `gap:${canonicalJson([taskRevision, ...(componentId === undefined ? [] : [componentId]), [...versions].sort(), distinction, action])}`;
+function collectUnreadSpanGaps(
+  input: PlanTaskObservationsInput, contract: TaskContract, settledSet: ReadonlySet<string>, gapsByKey: Map<string, TaskObservationGap>
+): void {
+  const exposuresByPin = groupExposuresByPin(input.exposures);
+  const mergedRangesByPin = buildMergedExposureRangesByPin(exposuresByPin);
+  for (const unread of input.unread_spans ?? []) {
+    if (unread.next_offset < 0) continue;
+    for (const [pinKey, exposures] of exposuresByPin) {
+      const rep = exposures[0]!;
+      if (rep.root_id !== unread.root_id) continue;
+      if (unread.workspace_id !== undefined && rep.workspace_id !== unread.workspace_id) continue;
+      if (unread.source_version !== undefined && rep.source_version !== unread.source_version) continue;
+      if (unread.content_digest !== undefined && rep.content_digest !== unread.content_digest) continue;
+      const merged = mergedRangesByPin.get(pinKey) ?? [];
+      if (merged.some((r) => unread.next_offset >= r.start_byte && unread.next_offset < r.end_byte)) continue;
+      const action = GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: unread.next_offset, target: buildPinnedTarget(rep, unread) });
+      registerGap(contract.task_revision, [], ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"], "unread_span", action, settledSet, gapsByKey);
+    }
+  }
 }
 
-function resolveStoppingState(
-  input: DeriveTaskGapsInput,
-  gaps: readonly TaskLocalGap[],
-  unactionableDistinctions: number
-): TaskStoppingState {
-  if (gaps.length > 0) {
-    if (input.budget_exhausted) return "budget_exhausted";
-    if (input.available_reads_exhausted) return "indistinguishable_under_available_reads";
-    return "actionable_gap";
+function selectRoutableAction(params: Readonly<{
+  obs: GroundedObservation; distinction: MissingDistinction; anchorTokens: readonly string[];
+  directoryEntries: readonly DirectoryClueEntry[]; unreadByRoot: ReadonlyMap<string, readonly UnreadSpanHint[]>;
+  exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>; exposedSlots: ReadonlySet<string>;
+  exposureWorkspaces: readonly string[]; settledSet: ReadonlySet<string>;
+  unaddressableClues: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>>;
+}>): GapLegalAction | null {
+  const { obs, distinction, anchorTokens, directoryEntries, unreadByRoot, exposuresByPin, exposedSlots, exposureWorkspaces, settledSet, unaddressableClues } = params;
+  const candidates: GapLegalAction[] = [];
+
+  for (const entry of directoryEntries) {
+    const entryTokens = new Set(entry.tokens ?? tokenizeNeutral(`${entry.line} ${entry.opening_quote ?? ""}`));
+    const matched = anchorTokens.filter((t) => entryTokens.has(t.toLowerCase()));
+    if (matched.length === 0) continue;
+    const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces.length > 0 ? exposureWorkspaces : [obs.workspace_id]);
+    if ("reason" in resolved) { unaddressableClues.push(resolved); continue; }
+    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) continue;
+    candidates.push(GapLegalActionSchema.parse({
+      kind: "open_directory_entry", label: entry.label, matched_tokens: matched,
+      target: { kind: "delivery_slot", workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, label: entry.label }
+    }));
   }
-  if (input.evaluation.min_distinct !== input.evaluation.max_distinct || unactionableDistinctions > 0) {
-    if (input.budget_exhausted) return "budget_exhausted";
-    if (input.available_reads_exhausted === true) return "indistinguishable_under_available_reads";
-    return "unresolved_under_current_observations";
+
+  const obsPinExposures = exposuresByPin.get(canonicalJson([obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest])) ?? [];
+  const obsUnread = (unreadByRoot.get(obs.root_id) ?? []).filter(
+    (u) => (u.workspace_id === undefined || u.workspace_id === obs.workspace_id) &&
+      (u.source_version === undefined || u.source_version === obs.source_version) &&
+      (u.content_digest === undefined || u.content_digest === obs.content_digest)
+  );
+  for (const unread of obsUnread) {
+    const exposure = obsPinExposures[0];
+    if (exposure === undefined) continue;
+    const target = buildPinnedTarget(exposure, unread);
+    const hasAdjacent = unread.has_prev_turn === true || unread.has_next_turn === true;
+    const mergedPinRanges = mergeExposureRanges(obsPinExposures);
+    const hasOpenAt = unread.next_offset >= 0 && !mergedPinRanges.some((e) => unread.next_offset >= e.start_byte && unread.next_offset < e.end_byte);
+    const adj = hasAdjacent ? GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id: unread.root_id, adjacent_turns: 2, target }) : null;
+    const open = hasOpenAt ? GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: unread.next_offset, target }) : null;
+    if (distinction === "holder_attribution") {
+      if (adj !== null) candidates.push(adj);
+      if (open !== null) candidates.push(open);
+    } else {
+      if (open !== null) candidates.push(open);
+      if (adj !== null) candidates.push(adj);
+    }
   }
-  return "determined";
+
+  const bridgeTokens = anchorTokens.slice(0, 6);
+  if (bridgeTokens.length > 0) {
+    candidates.push(GapLegalActionSchema.parse({ kind: "bridge_recall", query_hint: bridgeTokens.join(" "), bridge_tokens: bridgeTokens }));
+  }
+  return candidates.find((action) => !settledSet.has(computeActionKey(action))) ?? null;
+}
+
+function registerGap(
+  taskRevision: string, citedObsIds: readonly string[], disagreement: readonly [string, string],
+  distinction: MissingDistinction, legalAction: GapLegalAction, settledSet: ReadonlySet<string>,
+  gapsByKey: Map<string, TaskObservationGap>
+): void {
+  const actionKey = computeActionKey(legalAction);
+  if (settledSet.has(actionKey) || gapsByKey.has(actionKey)) return;
+  gapsByKey.set(actionKey, TaskObservationGapSchema.parse({
+    gap_id: canonicalJson([taskRevision, distinction, actionKey]), action_key: actionKey, task_revision: taskRevision,
+    cited_observation_ids: citedObsIds, disagreement: [disagreement[0], disagreement[1]],
+    missing_distinction: distinction, legal_action: legalAction, evidence_weight: 0
+  }));
+}
+
+/** Canonical action key excluding non-coordinate metadata like matched_tokens. */
+export function computeActionKey(action: GapLegalAction): string {
+  switch (action.kind) {
+    case "open_directory_entry": return canonicalJson(["open_directory_entry", action.target]);
+    case "open_at": return canonicalJson(["open_at", action.root_id, action.byte_offset, action.target]);
+    case "adjacent_turns": return canonicalJson(["adjacent_turns", action.root_id, action.adjacent_turns, action.target]);
+    case "bridge_recall": return canonicalJson(["bridge_recall", action.query_hint, action.bridge_tokens]);
+  }
+}
+
+function buildPinnedTarget(exposure: SourceExposureDescriptor, unread: UnreadSpanHint): RoutableObservationReadTarget {
+  const atomicSlot = unread.delivery_id !== undefined && unread.label !== undefined
+    ? { delivery_id: unread.delivery_id, label: unread.label }
+    : exposure.delivery_slot;
+  return {
+    kind: "pinned_source", workspace_id: exposure.workspace_id, root_id: exposure.root_id,
+    source_version: exposure.source_version, content_digest: exposure.content_digest,
+    ...(atomicSlot === undefined ? {} : { delivery_id: atomicSlot.delivery_id, label: atomicSlot.label })
+  };
+}
+
+function resolveDirectorySlotIdentity(
+  entry: DirectoryClueEntry, exposureWorkspaces: readonly string[]
+): Readonly<{ workspace_id: string; delivery_id: string }> | Extract<ObservationReadTarget, { kind: "unaddressable_clue" }> {
+  if (entry.delivery_id === undefined) return { kind: "unaddressable_clue", label: entry.label, reason: "missing_delivery_id" };
+  if (entry.workspace_id !== undefined) return { workspace_id: entry.workspace_id, delivery_id: entry.delivery_id };
+  if (exposureWorkspaces.length === 1) return { workspace_id: exposureWorkspaces[0]!, delivery_id: entry.delivery_id };
+  return { kind: "unaddressable_clue", label: entry.label, reason: exposureWorkspaces.length === 0 ? "missing_workspace_id" : "ambiguous_workspace_id" };
+}
+
+function buildExposedSlotKeySet(exposures: readonly SourceExposureDescriptor[]): Set<string> {
+  const set = new Set<string>();
+  for (const exp of exposures) {
+    if (exp.delivery_slot !== undefined) set.add(canonicalJson([exp.workspace_id, exp.delivery_slot.delivery_id, exp.delivery_slot.label]));
+  }
+  return set;
+}
+
+function buildMergedExposureRangesByPin(
+  exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
+): Map<string, readonly Readonly<{ start_byte: number; end_byte: number }>[]> {
+  const out = new Map<string, readonly Readonly<{ start_byte: number; end_byte: number }>[]>();
+  for (const [key, list] of exposuresByPin) out.set(key, mergeExposureRanges(list));
+  return out;
+}
+
+function mergeExposureRanges(exposures: readonly SourceExposureDescriptor[]): readonly Readonly<{ start_byte: number; end_byte: number }>[] {
+  if (exposures.length === 0) return [];
+  const sorted = [...exposures].sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
+  const ranges: Array<{ start_byte: number; end_byte: number }> = [];
+  let curStart = sorted[0]!.start_byte, curEnd = sorted[0]!.end_byte;
+  for (let i = 1; i < sorted.length; i += 1) {
+    const next = sorted[i]!;
+    if (next.start_byte <= curEnd) curEnd = Math.max(curEnd, next.end_byte);
+    else { ranges.push({ start_byte: curStart, end_byte: curEnd }); curStart = next.start_byte; curEnd = next.end_byte; }
+  }
+  ranges.push({ start_byte: curStart, end_byte: curEnd });
+  return ranges;
+}
+
+function groupExposuresByPin(exposures: readonly SourceExposureDescriptor[]): Map<string, SourceExposureDescriptor[]> {
+  const map = new Map<string, SourceExposureDescriptor[]>();
+  for (const exp of exposures) {
+    const key = canonicalJson([exp.workspace_id, exp.root_id, exp.source_version, exp.content_digest]);
+    const list = map.get(key) ?? [];
+    list.push(exp);
+    map.set(key, list);
+  }
+  return map;
+}
+
+function groupUnreadByRoot(hints: readonly UnreadSpanHint[]): Map<string, UnreadSpanHint[]> {
+  const map = new Map<string, UnreadSpanHint[]>();
+  for (const hint of hints) {
+    const list = map.get(hint.root_id) ?? [];
+    list.push(hint);
+    map.set(hint.root_id, list);
+  }
+  return map;
+}
+
+function extractObservationAnchorTokens(obs: GroundedObservation, queryTokenSet: ReadonlySet<string>): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: string): void => {
+    const trimmed = raw.trim(), lower = trimmed.toLowerCase();
+    if (trimmed.length === 0 || queryTokenSet.has(lower) || seen.has(lower)) return;
+    seen.add(lower);
+    out.push(trimmed);
+  };
+  if (obs.canonical_key !== undefined) push(obs.canonical_key);
+  for (const key of obs.compatibility_keys) push(key);
+  for (const tok of tokenizeNeutral(obs.verbatim_text)) push(tok);
+  return out;
+}
+
+function tokenizeNeutral(text: string): readonly string[] {
+  return (text.normalize("NFC").match(NEUTRAL_TOKEN_RE) ?? []).map((t) => t.toLowerCase());
+}
+
+function resolveExecutionStatus(session: TaskObservationSession, gaps: readonly TaskObservationGap[], actionCostEstimate: number): TaskExecutionStatus {
+  if (session.cancelled) return "cancelled";
+  if (session.last_read_failed) return "read_failed";
+  if (gaps.length === 0) return "action_exhausted";
+  return checkObservationReservation(session, actionCostEstimate).allowed ? "action_available" : "budget_exhausted";
+}
+
+function dedupeUnaddressable(clues: readonly Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>[]): readonly Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>[] {
+  const seen = new Set<string>();
+  const out: Array<Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>> = [];
+  for (const clue of clues) {
+    const key = canonicalJson(clue);
+    if (!seen.has(key)) { seen.add(key); out.push(clue); }
+  }
+  return out;
+}
+
+function assertFiniteNonNegative(value: number, name: string): void {
+  if (!Number.isFinite(value) || value < 0) throw new CoreError("VALIDATION", `${name} must be finite and >= 0`);
+}
+
+function bigintBinomial(n: number, k: number): bigint {
+  if (k < 0 || k > n) return 0n;
+  const effK = Math.min(k, n - k);
+  let num = 1n, den = 1n;
+  for (let i = 1; i <= effK; i += 1) { num *= BigInt(n - effK + i); den *= BigInt(i); }
+  return num / den;
 }

@@ -1,4 +1,16 @@
-import type { SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
+import type {
+  GroundedDifferenceEdge,
+  GroundedObservation,
+  SourceSemanticResourceLedger,
+  TaskContract
+} from "@do-soul/alaya-protocol";
+import {
+  evaluateSingleObservationDimensions,
+  evaluateTemporalReading,
+  sameSpanInstantKey,
+  type ComponentEvaluation,
+  type WorldEvalContext
+} from "./mention-component-contraction.js";
 
 const EXACT_CHROMATIC_VERTEX_LIMIT = 16;
 
@@ -126,4 +138,110 @@ function selectDsaturVertex(adjacency: readonly (readonly number[])[], colors: I
     }
   }
   return bestVertex;
+}
+
+/** Computes graph-monotonic conservative [min, max] distinct counts across >6-variable guard uncertainty. */
+export function computeConservativeGraphBounds(params: Readonly<{
+  mayGroups: readonly (readonly GroundedObservation[])[];
+  mustGroups: readonly (readonly GroundedObservation[])[];
+  mustEval: readonly ComponentEvaluation[];
+  mayDiff: readonly GroundedDifferenceEdge[];
+  deltaPairs: ReadonlySet<string>;
+  contract: TaskContract;
+  ctx: WorldEvalContext;
+  meter?: SourceSemanticResourceLedger;
+}>): Readonly<{ minDistinct: number; maxDistinct: number; boundStatus: "exact_chromatic" | "clique_lower_bound" }> {
+  const { mayGroups, mustGroups, mustEval, mayDiff, deltaPairs, contract, ctx, meter } = params;
+  const mayCompByObs = new Map<string, number>();
+  mayGroups.forEach((grp, idx) => grp.forEach((o) => mayCompByObs.set(o.observation_id, idx)));
+  const blocked = findBlockedConservativeMayComps(mayGroups, mayCompByObs, mayDiff, contract, ctx);
+  const reps = pickConservativeLowerRepresentatives(mustEval, mayCompByObs, blocked, deltaPairs);
+  const { minDistinct, boundStatus } = computeChromaticLowerBound(buildReducedAdjacency(reps, deltaPairs), meter);
+  const maxDistinct = computeConservativeMaxDistinct(mayGroups, mustGroups, contract, ctx);
+  return { minDistinct, maxDistinct, boundStatus };
+}
+
+function findBlockedConservativeMayComps(
+  mayGroups: readonly (readonly GroundedObservation[])[],
+  mayCompByObs: ReadonlyMap<string, number>,
+  mayDiff: readonly GroundedDifferenceEdge[],
+  contract: TaskContract,
+  ctx: WorldEvalContext
+): Set<number> {
+  const blocked = new Set<number>();
+  for (const diff of mayDiff) {
+    const l = mayCompByObs.get(diff.left_observation_id);
+    if (l !== undefined && l === mayCompByObs.get(diff.right_observation_id)) blocked.add(l);
+  }
+  mayGroups.forEach((grp, idx) => {
+    if (blocked.has(idx)) return;
+    const realBySlot = new Map<string, string[]>();
+    const tempBySlot = new Map<string, string[]>();
+    for (const o of grp) {
+      const dims = evaluateSingleObservationDimensions(o, contract, ctx);
+      if (dims.subject !== "true" || dims.category !== "true") { blocked.add(idx); return; }
+      const slot = sameSpanInstantKey(o);
+      (realBySlot.get(slot) ?? (realBySlot.set(slot, []), realBySlot.get(slot)!)).push(dims.realization);
+      (tempBySlot.get(slot) ?? (tempBySlot.set(slot, []), tempBySlot.get(slot)!)).push(evaluateTemporalReading(o.temporal_reading, contract.temporal_requirement));
+    }
+    const slotConflict = [...realBySlot.values()].some((vs) => vs.length > 1 && vs.some((v) => v !== "false") && vs.some((v) => v !== "true")) ||
+      (contract.temporal_requirement.kind === "within_window" &&
+        [...tempBySlot.values()].some((vs) => vs.length > 1 && vs.some((v) => v !== "outside_window") && vs.some((v) => v !== "within_window")));
+    if (slotConflict) blocked.add(idx);
+  });
+  return blocked;
+}
+
+function pickConservativeLowerRepresentatives(
+  mustEval: readonly ComponentEvaluation[],
+  mayCompByObs: ReadonlyMap<string, number>,
+  blockedMayComps: ReadonlySet<number>,
+  deltaPairs: ReadonlySet<string>
+): readonly number[] {
+  const candidatesByMay = new Map<number, number[]>();
+  mustEval.forEach((c, idx) => {
+    const mayIdx = mayCompByObs.get(c.observation_ids[0]!)!;
+    if (c.qualification === "true" && !c.has_tentative_conflict && !blockedMayComps.has(mayIdx)) {
+      (candidatesByMay.get(mayIdx) ?? (candidatesByMay.set(mayIdx, []), candidatesByMay.get(mayIdx)!)).push(idx);
+    }
+  });
+  const allValid = new Set([...candidatesByMay.values()].flat());
+  const reps: number[] = [];
+  for (const list of candidatesByMay.values()) {
+    let bestIdx = list[0]!, bestDeg = -1;
+    for (const a of list) {
+      let deg = 0;
+      for (const b of allValid) if (a !== b && deltaPairs.has(a < b ? `${a}:${b}` : `${b}:${a}`)) deg += 1;
+      if (deg > bestDeg) { bestDeg = deg; bestIdx = a; }
+    }
+    reps.push(bestIdx);
+  }
+  return reps;
+}
+
+function computeConservativeMaxDistinct(
+  mayGroups: readonly (readonly GroundedObservation[])[],
+  mustGroups: readonly (readonly GroundedObservation[])[],
+  contract: TaskContract,
+  ctx: WorldEvalContext
+): number {
+  const mustCompByObs = new Map<string, number>();
+  mustGroups.forEach((grp, idx) => grp.forEach((o) => mustCompByObs.set(o.observation_id, idx)));
+  let totalMax = 0;
+  for (const mGrp of mayGroups) {
+    const memberMustIds = [...new Set(mGrp.map((o) => mustCompByObs.get(o.observation_id)!))];
+    let subjCap = 0, catCap = 0, realCap = 0, tempCap = 0;
+    for (const mustIdx of memberMustIds) {
+      const dims = mustGroups[mustIdx]!.map((o) => evaluateSingleObservationDimensions(o, contract, ctx));
+      if (dims.some((d) => d.subject !== "false")) subjCap += 1;
+      if (dims.some((d) => d.category !== "false")) catCap += 1;
+      if (dims.some((d) => d.realization !== "false")) realCap += 1;
+      if (contract.temporal_requirement.kind === "any" ||
+        mustGroups[mustIdx]!.some((o) => evaluateTemporalReading(o.temporal_reading, contract.temporal_requirement) !== "outside_window")) {
+        tempCap += 1;
+      }
+    }
+    totalMax += Math.min(memberMustIds.length, subjCap, catCap, realCap, tempCap);
+  }
+  return totalMax;
 }
