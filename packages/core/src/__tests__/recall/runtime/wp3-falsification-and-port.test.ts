@@ -7,6 +7,7 @@ import {
   sourceGoldRootIdentity,
   sourceRecallTarget,
   type GroundedObservation,
+  type GuardConstraint,
   type HostSpanCatalog,
   type RecallPolicy,
   type RecallTaskEvidenceContext,
@@ -250,6 +251,44 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
     const extExp = makeExp("ext-wit-root", "v1", `sha256:${"e".repeat(64)}`, "external witness link");
     const extDiff = admitGroundedDifferenceEdge({ edge_id: "f-diff-ext", left_observation_id: "f-obs-1", right_observation_id: "f-obs-2", supporting_spans: [requireHostSpan(catWith(extExp, ["external witness link"]), "external witness link")], epistemic_status: "structural_exact" }, [obs1, obs2], [catWith(extExp, ["external witness link"])]);
     expect(verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: pageDeltaWire, task_evidence: { ...evidence, difference_edges: [extDiff] } }).recoverable_edge_ids).toEqual([]);
+
+    const undeliveredGuard: GuardConstraint = {
+      expr: { op: "const", value: true },
+      provenance: { kind: "source_witness", supporting_spans: extDiff.supporting_spans }
+    };
+    const unresolvedPrior: GuardConstraint = {
+      expr: { op: "or", args: Array.from({ length: 7 }, (_, i) => ({ op: "var" as const, var_id: `premise-${i}` })) },
+      provenance: { kind: "contract_prior", basis_ref: "unresolved-prior" }
+    };
+    for (const [threshold_k, observations, min, informative, guard_constraints] of [
+      [1, [obs1, obs2], 1, true, []],
+      [3, [obs1, obs2], 1, false, []],
+      [3, [], 0, false, []],
+      [3, [], 0, false, [unresolvedPrior]]
+    ] as const) {
+      const task_evidence: RecallTaskEvidenceContext = {
+        mode: "select",
+        contract: { ...contract, objective: { kind: "at_least_k", threshold_k } },
+        observations,
+        guard_constraints,
+        scope_certificate: buildClosedCert("dom-f", "rev-f", [exp1, exp2], observations)
+      };
+      const verified = verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: pageDeltaWire, task_evidence });
+      expect(verified).toMatchObject({
+        semantic_status: guard_constraints.length === 0 ? "certified_complete" : "partial_with_bounds",
+        scope_status: "exhausted_under_contract", has_informative_bound: true, task_answer_bounds: { min, max: observations.length }
+      });
+      const revoked = verifyDecodedDeliveryEvidence({
+        ...baseVerifyOpts,
+        wire: pageDeltaWire,
+        task_evidence: { ...task_evidence, guard_constraints: [...guard_constraints, undeliveredGuard] }
+      });
+      expect(revoked.certificate_assumptions).toContain("scope_invalidated:dropped_edge_or_guard");
+      expect(revoked).toMatchObject({
+        semantic_status: "partial_with_bounds", scope_status: "open", has_informative_bound: informative
+      });
+      expect(revoked.task_answer_bounds).toEqual({ min, max: "unbounded" });
+    }
     expect(canonicalJson(pdReceipt.receipt_digest)).toBeDefined();
   });
 

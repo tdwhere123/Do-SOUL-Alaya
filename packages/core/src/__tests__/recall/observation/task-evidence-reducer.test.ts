@@ -100,7 +100,7 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
     expect(conflict).toMatchObject({ semantic_status: "model_conflict", has_informative_bound: false });
   });
 
-  it("keeps Boolean, latest, and open answers vacuous when only a count bound is known", () => {
+  it("marks uncertified Boolean bounds informative when they exclude a truth value", () => {
     const exp = makeExposure({ root_id: "r-count-only", text: "pet A" });
     const cat = catalogWithSubs(exp, ["pet A"]);
     const definite = mustAdmit(cat, "a", "pet A");
@@ -110,15 +110,32 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
         semantic_status: "partial_with_bounds", has_informative_bound: false, task_answer_bounds: { min: 1, max: "unbounded" }
       });
     }
+    const unresolvedPrior = priorGuard({
+      op: "or", args: Array.from({ length: 7 }, (_, i): PremiseGuardExpr => ({ op: "var", var_id: `premise-${i}` }))
+    });
+    const conservative = reduceTaskEvidence({
+      contract: baseContract({ objective: { kind: "at_least_k", threshold_k: 1 } }),
+      observations: [definite], guard_constraints: [unresolvedPrior]
+    });
+    expect(conservative).toMatchObject({
+      guard_evaluation_mode: "sound_interval_only", semantic_status: "partial_with_bounds",
+      has_informative_bound: true, task_answer_bounds: { min: 1, max: "unbounded" }
+    });
     const unknown = { ...definite, subject_match: "unknown" as const };
     const scope_certificate = makeClosedCert("dom-1", "rev-1", [exp], [unknown]);
-    const bool = (threshold_k: number) =>
-      reduceTaskEvidence({ contract: baseContract({ objective: { kind: "at_least_k", threshold_k } }), observations: [unknown], scope_certificate });
+    const bool = (threshold_k: number, guard_constraints: readonly GuardConstraint[] = []) =>
+      reduceTaskEvidence({
+        contract: baseContract({ objective: { kind: "at_least_k", threshold_k } }),
+        observations: [unknown], scope_certificate, guard_constraints
+      });
     expect(bool(1)).toMatchObject({
       semantic_status: "partial_with_bounds", has_informative_bound: false, task_answer_bounds: { min: 0, max: 1 }
     });
     expect(bool(3)).toMatchObject({
       semantic_status: "certified_complete", has_informative_bound: true, task_answer_bounds: { min: 0, max: 1, singleton_answer: "false" }
+    });
+    expect(bool(3, [unresolvedPrior])).toMatchObject({
+      semantic_status: "partial_with_bounds", has_informative_bound: true, task_answer_bounds: { min: 0, max: 1 }
     });
   });
 
