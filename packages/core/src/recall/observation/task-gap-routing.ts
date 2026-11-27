@@ -187,12 +187,15 @@ export function collectOpenScopeBridgeActions(params: Readonly<{
       const tokens = [...new Set([...reqTokens, ...focusTokens])].slice(0, 8);
       addBridge(tokens.join(" "), tokens);
     }
-    for (const probe of counterpartProbes) addBridge(probe.join(" "), probe);
   }
 
   for (const rawHint of bridgeHints ?? []) {
     const toks = [...new Set(rawHint.bridge_tokens.flatMap((t) => tokenizeNeutral(t)))].slice(0, 12);
     addBridge(rawHint.query_hint.trim(), toks);
+  }
+
+  if (scopeStatus === "open") {
+    for (const probe of counterpartProbes) addBridge(probe.join(" "), probe);
   }
 
   if (allowOpenScopeBridge === true && scopeStatus === "open" && route.queryTokens.length > 0) {
@@ -228,7 +231,7 @@ function buildSemiJoinCounterpartProbes(
       if (otherIdx === targetIdx) return;
       for (const v of otherSet) if (!targetSeen.has(v)) unseenVals.add(v);
     });
-    for (const val of [...unseenVals].slice(0, 3)) {
+    for (const val of [...unseenVals].slice(0, 1)) {
       const valTokens = tokenizeNeutral(val);
       const combined = [...new Set([...actorTokens, ...valTokens, ...(targetGoal.focus_tokens ?? []).slice(0, 2)])].slice(0, 6);
       if (combined.length >= 2) probes.push(combined);
