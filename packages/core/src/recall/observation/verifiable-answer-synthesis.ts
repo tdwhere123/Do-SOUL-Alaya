@@ -96,6 +96,9 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
     const qualifier = comp.qualification === "true" ? `QUALIFIED${role}` : "PARTIAL";
     lines.push(`- [${qualifier}] component=${comp.component_id} key=${comp.canonical_key} speaker=${comp.speaker ?? "unknown"} ${anchor}session_recorded=${comp.recorded_at?.slice(0, 10) ?? "unknown"} state=${JSON.stringify(comp.state_values)} quote=${JSON.stringify(comp.representative_quote)}`);
   }
+  if (synthesis.disqualified_mentions.some(({ reason }) => reason === "subject_mismatch" || reason === "binding_conflict")) {
+    lines.push("role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE");
+  }
   if (synthesis.disqualified_mentions.length > 0) lines.push("[DISQUALIFIED_DO_NOT_ATTRIBUTE_TO_ASKED_SUBJECT]");
   for (const disq of synthesis.disqualified_mentions.slice(0, 8)) {
     lines.push(`- [EXCLUDED:${disq.reason}] speaker=${disq.speaker ?? "unknown"} key=${disq.canonical_key} quote=${JSON.stringify(disq.verbatim_quote)}`);

@@ -35,17 +35,17 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
   const opportunities: ObservationOpportunity[] = [];
   const collectiveReadsByGoal = new Map<string | null, Set<string>>();
   const counterpartProbesByGoal = new Map<string | null, number>();
+  const urgentHint = reduction.evidence_synthesis.confirmed_component_count === 0 || reduction.operand_gaps.some(
+    (gap) => gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart"
+  );
   let hasTargetedProbe = false;
   for (const gap of reduction.operand_gaps) {
     const goal = gap.goal_id === null ? undefined : byGoal.get(gap.goal_id);
-    const routed = routeOperand(input, gap, goal, byId, collectiveReadsByGoal, counterpartProbesByGoal);
+    const routed = routeOperand(input, gap, goal, byId, collectiveReadsByGoal, counterpartProbesByGoal, urgentHint);
     if ((gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") &&
       routed.some(({ action }) => action.kind === "bridge_recall" && !route.isSettled(action))) hasTargetedProbe = true;
     opportunities.push(...routed);
   }
-  const urgentHint = reduction.evidence_synthesis.confirmed_component_count === 0 || reduction.operand_gaps.some(
-    (gap) => gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart"
-  );
   const openDiscoveryNeeded = reduction.scope_status === "open" && (urgentHint ||
     contract.objective.kind === "enumerate" || contract.objective.kind === "exact_count" || contract.objective.kind === "latest" ||
     (contract.premise_goals ?? []).some((goal) => goal.support_role === "prerequisite"));
@@ -73,7 +73,7 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
 
 function routeOperand(
   input: OperandRoute, gap: TaskOperandGap, goal: PremiseGoal | undefined, byId: ReadonlyMap<string, GroundedObservation>,
-  collectiveReadsByGoal: Map<string | null, Set<string>>, counterpartProbesByGoal: Map<string | null, number>
+  collectiveReadsByGoal: Map<string | null, Set<string>>, counterpartProbesByGoal: Map<string | null, number>, urgentHint: boolean
 ): ObservationOpportunity[] {
   if (gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") {
     if (input.reduction.scope_status !== "open") return [];
@@ -119,11 +119,13 @@ function routeOperand(
       kind: "adjacent_turns", root_id: obs.root_id, adjacent_turns: 2,
       target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: -1 })
     });
+    const reads = collectiveReadsByGoal.get(gap.goal_id) ?? new Set<string>();
+    collectiveReadsByGoal.set(gap.goal_id, reads);
+    const incidence = reads.size === 0 ? 0.90 : reads.size === 1 ? 0.84 : 0.76;
+    const actionKey = computeActionKey(action);
+    if (urgentHint) reads.add(actionKey);
     if (!input.route.isSettled(action)) {
-      const reads = collectiveReadsByGoal.get(gap.goal_id) ?? new Set<string>();
-      const incidence = reads.size === 0 ? 0.90 : reads.size === 1 ? 0.84 : 0.76;
-      reads.add(computeActionKey(action));
-      collectiveReadsByGoal.set(gap.goal_id, reads);
+      if (!urgentHint) reads.add(actionKey);
       actions.push({ ...base, action, incidence });
     }
   }
@@ -142,8 +144,10 @@ function goalTokens(goal: PremiseGoal | undefined, boundValue?: string): readonl
     return tokens.length === 0 && /^[\p{L}\p{N}]$/u.test(normalized) ? [normalized] : tokens;
   };
   const required = Object.values(goal?.required_bindings ?? {}).flatMap(tokensForValue).filter((token) => token !== "caller");
+  const bound = boundValue === undefined ? [] : tokensForValue(boundValue);
+  if (boundValue !== undefined && required.length > 0) return [...bound, ...required];
   const focus = (goal?.focus_tokens ?? []).flatMap(tokensForValue);
-  return [...(boundValue === undefined ? [] : tokensForValue(boundValue)), ...focus, ...required, ...tokenizeNeutral(goal?.predicate ?? "")];
+  return [...bound, ...focus, ...required, ...tokenizeNeutral(goal?.predicate ?? "")];
 }
 
 function bridgeAction(tokens: readonly string[], queryHint?: string): GapLegalAction | null {

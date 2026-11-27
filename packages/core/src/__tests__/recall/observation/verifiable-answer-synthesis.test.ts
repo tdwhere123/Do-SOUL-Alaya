@@ -10,7 +10,7 @@ import {
   synthesizeVerifiableAnswerSupport,
   synthesizeVerifiableEvidenceSummary
 } from "../../../index.js";
-import { catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
+import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 describe("verifiable answer synthesis", () => {
   it("computes exact cardinal component sums (17 + 5 + 1 = 23) and UTC calendar day diffs", () => {
@@ -103,5 +103,92 @@ describe("verifiable answer synthesis", () => {
     expect(subjectMismatchSynth.has_any_non_disqualified_evidence).toBe(false);
     expect(subjectMismatchSynth.abstention_guard).toBe("abstain_only_disqualified_mentions");
     expect(subjectMismatchSynth.disqualified_mentions[0]?.reason).toBe("subject_mismatch");
+  });
+
+  it("joins witnessed aliases once without treating excluded aliases as join values", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }), premise_goals: [
+        { goal_id: "left", required_bindings: { actor: "actor_a" }, join_vars: ["item"] },
+        { goal_id: "right", required_bindings: { actor: "actor_b" }, join_vars: ["item"] }
+      ]
+    };
+    const leftExposure = makeExp("left", "A recorded a collection.");
+    const rightExposure = makeExp("right", "B cataloged a set.");
+    const exposures = [leftExposure, rightExposure];
+    const left = {
+      ...admitObs(catWith(leftExposure, ["collection"]), "left", "collection", "true", [" AＡ　entry ", "second alias"]),
+      effective_at_iso: "2024-01-01T00:00:00Z", bindings: { actor: "actor_a", item: "cataloged collection" }
+    };
+    const right = {
+      ...admitObs(catWith(rightExposure, ["set"]), "right", "set", "true", ["aa_entry", "second-alias"]),
+      effective_at_iso: "2024-01-15T00:00:00Z", bindings: { actor: "actor_b", item: "bound set" }
+    };
+    for (const observations of [[left, right], [right, left]]) {
+      const reduction = reduceTaskEvidence({ contract, observations, exposures });
+      expect(reduction.evidence_synthesis.relational_join).toMatchObject({
+        joined_bindings: [{ item: "bound-set" }], partial_bindings: [], goal_pair_day_delta: null
+      });
+      expect(reduction.operand_gaps.map(({ kind }) => kind)).not.toContain("missing_join_counterpart");
+    }
+
+    const excluded = reduceTaskEvidence({ contract, exposures, observations: [
+      { ...left, compatibility_keys: ["ACTOR_A", "item", "unknown"] },
+      { ...right, compatibility_keys: ["ITEM", "UNKNOWN"], bindings: { ...right.bindings, item: "actor-a" } }
+    ] });
+    expect(excluded.evidence_synthesis.relational_join?.joined_bindings).toEqual([]);
+    expect(excluded.evidence_synthesis.relational_join?.partial_bindings).toHaveLength(2);
+    expect(excluded.operand_gaps.filter(({ kind }) => kind === "missing_join_counterpart")).toHaveLength(2);
+  });
+
+  it("uses explicit endpoint order to report a difference and suppress duration sums", () => {
+    const goals = [{ goal_id: "end", endpoint_order: 1 }, { goal_id: "start", endpoint_order: 0 }] as const;
+    const contract: TaskContract = { ...contractFor({ kind: "open_qa" }), premise_goals: goals };
+    const events = [
+      { goal: "start", value: 6, date: "2024-02-05T00:00:00Z" },
+      { goal: "end", value: 7, date: "2024-02-19T00:00:00Z" }
+    ];
+    const exposures = events.map(({ goal, value }) => makeExp(goal, `Reported ${value} weeks.`));
+    const observations = events.map(({ goal, value, date }, index) => {
+      const excerpt = `${value} weeks`, exposure = exposures[index]!;
+      return {
+        ...admitObs(catWith(exposure, [excerpt]), goal, excerpt), goal_ids: [goal],
+        effective_at_iso: date, measure: { kind: "extensive" as const, value, unit: "weeks" }
+      };
+    });
+    const reduction = reduceTaskEvidence({ contract, observations, exposures });
+    const synthesis = reduction.evidence_synthesis;
+    expect(synthesis.relational_join?.goal_pair_day_delta).toBe(14);
+    expect(synthesis.extensive_sums).toEqual([]);
+    expect(synthesis.numeric_component_terms).toEqual([]);
+    expect(synthesis.numeric_component_sum).toBeNull();
+    expect(formatVerifiableEvidencePromptBlock(synthesis, reduction)).toContain("goal_pair_day_delta=14 goal_pair_weeks=2");
+
+    const incompletePair = { ...contract, premise_goals: [goals[0], { goal_id: "start" }] };
+    const control = reduceTaskEvidence({ contract: incompletePair, observations, exposures }).evidence_synthesis;
+    expect(control.relational_join?.goal_pair_day_delta).toBeNull();
+    expect(control.extensive_sums).toMatchObject([{ total: 13 }]);
+    expect(control.numeric_component_sum).toBe(13);
+
+    const count = reduceTaskEvidence({
+      contract: { ...contract, objective: { kind: "exact_count" } }, observations, exposures
+    }).evidence_synthesis;
+    expect(count.numeric_component_sum).toBe(13);
+  });
+
+  it.each(["subject_mismatch", "binding_conflict"] as const)("renders a role attribution notice for %s", (reason) => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }), premise_goals: [{ goal_id: "target", required_bindings: { actor: "actor_a" } }]
+    };
+    const exposure = makeExp("entry", "A statement about the ledger.");
+    const admitted = admitObs(catWith(exposure, ["ledger"]), "entry", "ledger", reason === "subject_mismatch" ? "false" : "true");
+    const observation = reason === "binding_conflict"
+      ? { ...admitted, goal_ids: ["target"], bindings: { actor: "actor_b" } } : admitted;
+    const reduction = reduceTaskEvidence({ contract, observations: [observation], exposures: [exposure] });
+    expect(reduction.evidence_synthesis.disqualified_mentions).toMatchObject([{ reason }]);
+    const prompt = formatVerifiableEvidencePromptBlock(reduction.evidence_synthesis, reduction);
+    expect(prompt).toContain([
+      "role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE",
+      "[DISQUALIFIED_DO_NOT_ATTRIBUTE_TO_ASKED_SUBJECT]"
+    ].join("\n"));
   });
 });

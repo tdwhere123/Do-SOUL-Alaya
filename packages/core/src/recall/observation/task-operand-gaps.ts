@@ -5,7 +5,7 @@ import {
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 import {
-  observationDayWindow, selectEndpointGoals, type GoalRelation, type RelationalComponent
+  joinDomainValues, observationDayWindow, selectEndpointGoals, type GoalRelation, type RelationalComponent
 } from "./verifiable-relational-algebra.js";
 
 type DistributiveOmit<T, Keys extends PropertyKey> = T extends unknown ? Omit<T, Keys> : never;
@@ -91,22 +91,20 @@ function joinCounterpartObligations(relations: readonly GoalRelation[]): Operand
   const result: OperandObligation[] = [];
   for (const target of relations) {
     for (const joinVar of target.join_vars) {
-      const witnessedValues = (relation: GoalRelation): Map<string, Set<string>> => {
-        const values = new Map<string, Set<string>>();
-        for (const row of relation.rows) {
-          const value = readJoinDomainValue(row.bindings, joinVar);
-          if (row.status !== "witnessed" || value === undefined) continue;
-          const witnesses = values.get(value) ?? new Set<string>();
-          for (const id of row.observation_ids) witnesses.add(id);
-          values.set(value, witnesses);
-        }
-        return values;
-      };
-      const seen = witnessedValues(target);
+      const seen = new Set(target.rows.filter((row) => row.status === "witnessed").flatMap((row) => joinDomainValues(row, joinVar)));
       for (const witness of relations) {
         if (witness === target || !witness.join_vars.includes(joinVar)) continue;
-        for (const [value, witnesses] of witnessedValues(witness)) {
-          if (seen.has(value)) continue;
+        const missing = new Map<string, Set<string>>();
+        for (const row of witness.rows) {
+          if (row.status !== "witnessed") continue;
+          const values = joinDomainValues(row, joinVar);
+          const primary = values[0];
+          if (primary === undefined || values.some((value) => seen.has(value))) continue;
+          const witnesses = missing.get(primary) ?? new Set<string>();
+          for (const id of row.observation_ids) witnesses.add(id);
+          missing.set(primary, witnesses);
+        }
+        for (const [value, witnesses] of missing) {
           result.push({
             kind: "missing_join_counterpart", goal_id: target.goal_id, join_var: joinVar, bound_value: value,
             witness_goal_id: witness.goal_id, witness_observation_ids: [...witnesses].sort()

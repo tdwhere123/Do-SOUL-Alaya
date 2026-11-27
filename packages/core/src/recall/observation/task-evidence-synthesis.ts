@@ -91,11 +91,14 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     (summary, obs) => ({ ...summary, ...representativeFields(obs, speakerFor(obs)) }));
   const latest = contract.objective.kind === "latest" && (state.primary !== null || hasScopedStateOperands(observations, contract))
     ? state.primary : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
-  const extensiveSums = groupExtensiveSums(components, diffEdges, scopeStatus === "exhausted_under_contract" && semanticStatus === "certified_complete");
-  const numericTerms = selectNumericTerms(contract, observations, confirmed, extensiveSums);
+  const endpointDifference = contract.objective.kind !== "exact_count" &&
+    goals.some((goal) => goal.endpoint_order === 0) && goals.some((goal) => goal.endpoint_order === 1);
+  const extensiveSums = endpointDifference ? []
+    : groupExtensiveSums(components, diffEdges, scopeStatus === "exhausted_under_contract" && semanticStatus === "certified_complete");
+  const numericTerms = endpointDifference ? [] : selectNumericTerms(contract, observations, confirmed, extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
-  const relation = summarizePremiseJoin(contract.premise_goals ?? [], components);
+  const relation = summarizePremiseJoin(goals, components);
   const evidence_synthesis: AuthoritativeEvidenceSynthesis = {
     task_revision: contract.task_revision, semantic_status: semanticStatus,
     confirmed_component_count: confirmed.length, candidate_unknown_component_count: candidates.length,

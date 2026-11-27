@@ -163,6 +163,54 @@ describe("premise-goal observation planning", () => {
       .toMatchObject({ kind: "adjacent_turns", root_id: "carrier_b" });
   });
 
+  it("counts settled collective reads while a join counterpart still needs discovery", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }), premise_goals: [
+        { goal_id: "left", required_bindings: { actor: "actor_a" }, join_vars: ["item"] },
+        {
+          goal_id: "right", required_bindings: { actor: "actor_b" }, join_vars: ["item"],
+          focus_tokens: ["catalogue"], predicate: "references inventory"
+        }
+      ]
+    };
+    const exposures = [
+      makeExp("first", "Observed the entries."), makeExp("second", "Reported those records."),
+      makeExp("third", "Noted these listings."), makeExp("right", "Recorded a separate entry.")
+    ];
+    const observations = exposures.map((exposure, index) => {
+      const obs = admitObs(catWith(exposure, []), exposure.root_id, exposure.text);
+      return index < 3 ? {
+        ...obs, bindings: { actor: "actor_a", item: "entry-alpha" }, referent_resolution: "collective_or_deictic" as const
+      } : { ...obs, bindings: { actor: "actor_b", item: "entry-bravo" } };
+    });
+    const input = { contract, observations, exposures };
+    const reduction = reduceTaskEvidence(input);
+    expect(reduction.evidence_synthesis.confirmed_component_count).toBeGreaterThan(0);
+    expect(reduction.operand_gaps).toContainEqual(expect.objectContaining({
+      kind: "missing_join_counterpart", goal_id: "right", bound_value: "entry-alpha"
+    }));
+    const request = { ...input, reduction, bridge_hints: ["probe_one", "probe_two", "probe_three"].map((probe) => ({
+      query_hint: probe, bridge_tokens: [probe]
+    })) };
+    const initial = planTaskObservations(request);
+    expect(initial.gaps.map(({ legal_action }) => legal_action)).toContainEqual({
+      kind: "bridge_recall", query_hint: "entry alpha actor_b", bridge_tokens: ["entry", "alpha", "actor_b"]
+    });
+    const competing = (plan: typeof initial) => plan.gaps.filter(({ legal_action }) => legal_action.kind === "adjacent_turns" ||
+      (legal_action.kind === "bridge_recall" && legal_action.query_hint.startsWith("probe_")));
+    const first = competing(initial).slice(0, 2);
+    expect(first.map(({ legal_action }) => legal_action)).toMatchObject([
+      { kind: "bridge_recall", query_hint: "probe_one" }, { kind: "adjacent_turns", root_id: "first" }
+    ]);
+    const session = createTaskObservationSession({
+      total_budget: 5, max_steps: 5, settled_action_keys: first.map(({ action_key }) => action_key)
+    });
+    expect(competing(planTaskObservations({ ...request, session })).map(({ legal_action }) => legal_action)).toMatchObject([
+      { kind: "bridge_recall", query_hint: "probe_two" }, { kind: "bridge_recall", query_hint: "probe_three" },
+      { kind: "adjacent_turns", root_id: "second" }, { kind: "adjacent_turns", root_id: "third" }
+    ]);
+  });
+
   it("ranks one open-discovery bridge above multiple unknown mentions on a shared carrier", () => {
     const carrier = makeExp("carrier_a", "Observed alpha, bravo, and charlie.");
     const confirmed = makeExp("carrier_b", "Observed delta.");
