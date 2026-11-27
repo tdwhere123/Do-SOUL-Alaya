@@ -290,12 +290,14 @@ export {
 } from "./recall/observation/task-evidence-reducer.js";
 export {
   advanceTaskObservationSession,
+  buildExhaustedScopeCertificate,
   checkObservationReservation,
   computeActionKey,
   createTaskObservationSession,
   findUnopenedMatchingDirectoryClues,
   planTaskObservations,
   thresholdCountingStateCount,
+  type BridgeRecallHint,
   type DirectoryClueEntry,
   type PlanTaskObservationsInput,
   type TaskObservationPlan,
@@ -303,6 +305,15 @@ export {
   type TaskObservationSessionStep,
   type UnreadSpanHint
 } from "./recall/observation/task-gap-operator.js";
+export {
+  extractDiscourseTurnSignals,
+  rankDiscourseHypergraphNeighbors,
+  type DiscourseAnchorSeed,
+  type DiscourseRoundEdge,
+  type DiscourseTurnSignals,
+  type RankDiscourseHypergraphInput,
+  type RankedDiscourseNeighbor
+} from "./recall/observation/discourse-hypergraph-activation.js";
 export {
   computeVersionedIntervalUnionBytes,
   selectJointIntervalUnionPack,

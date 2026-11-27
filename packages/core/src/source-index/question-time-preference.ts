@@ -153,6 +153,53 @@ export type ScoredVectorRoot = Readonly<{
   source: SourceIndexTarget; vector: NonNullable<SourceIndexRootNomination["vector"]>;
 }>;
 
+export type DualLaneVectorCursor = {
+  vectorIndex: number;
+  rawIndex: number;
+  preferRaw: boolean;
+};
+
+/** Alternates mixed best-window vectors with unseen raw-window roots so auxiliary statements cannot starve raw dialogue turns. */
+export function takeDualLaneVectorCandidate(
+  mixed: readonly ScoredVectorRoot[],
+  raw: readonly ScoredVectorRoot[],
+  dualLaneActive: boolean,
+  seenKeys: ReadonlyMap<string, unknown>,
+  cursor: DualLaneVectorCursor
+): ScoredVectorRoot | null {
+  if (!dualLaneActive || raw.length === 0) {
+    return cursor.vectorIndex < mixed.length ? mixed[cursor.vectorIndex++]! : null;
+  }
+  if (cursor.preferRaw) {
+    while (cursor.rawIndex < raw.length) {
+      const candidate = raw[cursor.rawIndex++]!;
+      if (!seenKeys.has(sourceIndexNativeRootKey(candidate.source))) {
+        cursor.preferRaw = false;
+        return candidate;
+      }
+    }
+    cursor.preferRaw = false;
+  }
+  if (cursor.vectorIndex < mixed.length) {
+    cursor.preferRaw = true;
+    return mixed[cursor.vectorIndex++]!;
+  }
+  while (cursor.rawIndex < raw.length) {
+    const candidate = raw[cursor.rawIndex++]!;
+    if (!seenKeys.has(sourceIndexNativeRootKey(candidate.source))) return candidate;
+  }
+  return null;
+}
+
+export function hasPendingVectorCandidate(
+  mixed: readonly ScoredVectorRoot[],
+  raw: readonly ScoredVectorRoot[],
+  dualLaneActive: boolean,
+  cursor: DualLaneVectorCursor
+): boolean {
+  return cursor.vectorIndex < mixed.length || (dualLaneActive && cursor.rawIndex < raw.length);
+}
+
 function compareVectorKey(left: string, right: string): number { return left < right ? -1 : left > right ? 1 : 0; }
 
 export function recordOverflowVectorCandidate(

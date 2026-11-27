@@ -8,6 +8,7 @@ import {
 import {
   buildAnchorScopedFtsMatch,
   buildFtsMatchExpression,
+  buildSegmentedUnicode61MatchExpression,
   buildWorkspaceFtsScopeMatch,
   buildWorkspaceScopedFtsMatch,
   queryFtsLaneRows,
@@ -24,6 +25,15 @@ describe("buildFtsMatchExpression", () => {
   it("ORs quoted tokens and escapes embedded quotes", () => {
     expect(buildFtsMatchExpression(["alpha", "beta"])).toBe('"alpha" OR "beta"');
     expect(buildFtsMatchExpression(['a"b'])).toBe('"a""b"');
+  });
+
+  it("expands >=4-letter non-CJK alphabetic tokens with conservative prefix stems on segmented v2", () => {
+    expect(buildSegmentedUnicode61MatchExpression(["When", "did", "host", "dance", "recipes", "competition"])).toBe(
+      '"When" OR "When"* OR "did" OR "host" OR "host"* OR "dance" OR "danc"* OR "recipes" OR "recip"* OR "competition" OR "competiti"*'
+    );
+    expect(buildSegmentedUnicode61MatchExpression(["部署流水线", "42", 'a"b', "AND", "NEAR"])).toBe(
+      '"部署流水线" OR "42" OR "a""b" OR "AND" OR "NEAR" OR "NEAR"*'
+    );
   });
 });
 

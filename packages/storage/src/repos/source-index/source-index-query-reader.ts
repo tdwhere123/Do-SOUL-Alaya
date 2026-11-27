@@ -14,7 +14,7 @@ import { cachedReadStatement } from "../../sqlite/dynamic-prepared-statement-cac
 import { StorageError } from "../../shared/errors.js";
 import type { SqliteFieldSourceRecordRepo } from "../field/source-repo.js";
 import { decodeValidEmbeddingBlob } from "../memory/embedding-vector-validity.js";
-import { buildFtsMatchExpression, tokenizeFtsQuery } from "../shared/fts-lane-routing.js";
+import { buildFtsMatchExpression, buildSegmentedUnicode61MatchExpression, tokenizeFtsQuery } from "../shared/fts-lane-routing.js";
 import { readBufferField, readIntegerField, readJsonColumn, readFiniteNumberField, readRecord, readStringField } from "../shared/parse-row.js";
 import { readSourceIndexQueryState, sourceIndexEpoch, SOURCE_INDEX_LEXICAL_CURRENT } from "./generation-state.js";
 import { assertIndexPageLimit, guardSourceIndexTarget, SOURCE_INDEX_STANDALONE_BUDGET } from "./native-source.js";
@@ -171,11 +171,15 @@ export function readSourceIndexLexicalCandidates(database: StorageDatabase, work
     const tables = binding === undefined ? { unicode61: "source_index_fts", trigram: "source_index_fts_trigram" }
       : lexicalDomainTables(binding.generation_id);
     generationStatistics = binding !== undefined;
+    const useMorphologicalStems = binding?.representation === "segmented-unicode61.v2";
     const lanes = [
       { lane: "unicode61" as const, table: tables.unicode61, tokens: split.porterTokens },
       { lane: "trigram" as const, table: tables.trigram, tokens: split.trigramTokens }
     ].filter(lane => lane.tokens.length > 0).map(lane => new LexicalLane(database, lane.lane, lane.table,
-      buildFtsMatchExpression(lane.tokens), binding?.generation_id, questionTime));
+      lane.lane === "unicode61" && useMorphologicalStems
+        ? buildSegmentedUnicode61MatchExpression(lane.tokens)
+        : buildFtsMatchExpression(lane.tokens),
+      binding?.generation_id, questionTime));
     meter.ledger.retain(lanes.map(lane => lane.match));
     if (lanes.length === 0) return result("partial", "no_admitted_tokens");
     while (candidates.length < limit && lanes.some(lane => !lane.done)) {
