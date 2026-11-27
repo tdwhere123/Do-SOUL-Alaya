@@ -421,8 +421,10 @@ function resolveRealizationTruth(
       : "planned_or_hypothetical";
     return allowedRealizations.has(eff) ? "true" : "false";
   }
-  if (obs.realization_state === "unknown") return "unknown";
-  return allowedRealizations.has(obs.realization_state) ? "true" : "false";
+  const state = obs.support_role === "scheduled" && obs.realization_state === "unknown"
+    ? "planned_or_hypothetical" : obs.realization_state;
+  if (state === "unknown") return "unknown";
+  return allowedRealizations.has(state) ? "true" : "false";
 }
 
 function aggregateComponentDimension(values: readonly ThreeValuedTruth[]): ThreeValuedTruth | "conflict" {

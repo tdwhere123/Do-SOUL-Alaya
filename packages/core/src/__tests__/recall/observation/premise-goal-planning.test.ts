@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { TaskObservationSessionSchema, type TaskContract } from "@do-soul/alaya-protocol";
 import {
-  advanceTaskObservationSession, createTaskObservationSession, planTaskObservations, reduceTaskEvidence
+  admitGroundedObservation, advanceTaskObservationSession, createTaskObservationSession, planTaskObservations, reduceTaskEvidence, requireHostSpan
 } from "../../../index.js";
 import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 describe("premise-goal observation planning", () => {
-  it("alternates local and bridge reads and pivots after a zero-gain bridge", () => {
+  it("schedules missing premises ahead of speculative local reads at every step", () => {
     const exposures = ["alpha", "bravo", "charlie"].map((term) => makeExp(term, `Evidence for ${term}.`));
     const contract: TaskContract = {
       ...contractFor({ kind: "open_qa" }), query_tokens: ["alpha", "bravo", "charlie"],
@@ -25,8 +25,8 @@ describe("premise-goal observation planning", () => {
     const unread_spans = exposures.map(({ root_id, end_byte }) => ({ root_id, next_offset: end_byte }));
     let session = createTaskObservationSession({ total_budget: 10, max_steps: 6 });
     const expected = [
-      ["open_at", "alpha", 1], ["bridge_recall", "aperture", 0], ["bridge_recall", "beacon", 0],
-      ["open_at", "bravo", 1], ["bridge_recall", "corona", 0], ["open_at", "charlie", 1]
+      ["bridge_recall", "aperture first", 0], ["bridge_recall", "beacon second", 0], ["bridge_recall", "corona third", 0],
+      ["open_at", "alpha", 1], ["open_at", "bravo", 2], ["open_at", "charlie", 3]
     ] as const;
     for (const [index, [kind, target, localSteps]] of expected.entries()) {
       const plan = planTaskObservations({ contract, reduction, observations, exposures, unread_spans, session });
@@ -51,22 +51,103 @@ describe("premise-goal observation planning", () => {
     expect(session.remaining_steps).toBe(0);
   });
 
-  it("synthesizes semi-join counterpart bridge probes for asymmetric join values", () => {
-    const exp = makeExp("e1", "Actor alpha enjoys culinary baking.");
+  it("prioritizes a witnessed semi-join counterpart over speculative reads", () => {
+    const exp = makeExp("e1", "actor_a observed item_alpha.");
     const contract: TaskContract = {
       ...contractFor({ kind: "enumerate" }),
       premise_goals: [
-        { goal_id: "g1", required_bindings: { actor: "alpha" }, join_vars: ["activity"] },
-        { goal_id: "g2", required_bindings: { actor: "beta" }, join_vars: ["activity"] }
+        { goal_id: "g1", required_bindings: { actor: "actor_a" }, join_vars: ["entity"] },
+        { goal_id: "g2", required_bindings: { actor: "actor_b" }, join_vars: ["entity"] }
       ]
     };
-    const obs1 = { ...admitObs(catWith(exp, ["culinary baking"]), "o-a1", "culinary baking"), bindings: { actor: "alpha", activity: "movies" } };
-    const obs2 = { ...admitObs(catWith(exp, ["culinary baking"]), "o-b1", "culinary baking"), bindings: { actor: "beta", activity: "movies" } };
-    const obs3 = { ...admitObs(catWith(exp, ["culinary baking"]), "o-a2", "culinary baking"), bindings: { actor: "alpha", activity: "culinary-baking" } };
+    const obs1 = { ...admitObs(catWith(exp, ["item_alpha"]), "o-a1", "item_alpha"), bindings: { actor: "actor_a", entity: "term_shared" } };
+    const obs2 = { ...admitObs(catWith(exp, ["item_alpha"]), "o-b1", "item_alpha"), bindings: { actor: "actor_b", entity: "term_shared" } };
+    const obs3 = { ...admitObs(catWith(exp, ["item_alpha"]), "o-a2", "item_alpha"), bindings: { actor: "actor_a", entity: "term_local" } };
     const observations = [obs1, obs2, obs3];
     const reduction = reduceTaskEvidence({ contract, observations, exposures: [exp] });
-    const plan = planTaskObservations({ contract, reduction, observations, exposures: [exp] });
-    expect(plan.gaps.some((g) => g.legal_action.kind === "bridge_recall" &&
-      g.legal_action.bridge_tokens.includes("beta") && g.legal_action.bridge_tokens.includes("baking"))).toBe(true);
+    expect(reduction.operand_gaps).toContainEqual(expect.objectContaining({
+      kind: "missing_join_counterpart", goal_id: "g2", join_var: "entity", bound_value: "term_local",
+      witness_goal_id: "g1", witness_observation_ids: ["o-a2"]
+    }));
+    const plan = planTaskObservations({
+      contract, reduction, observations, exposures: [exp], unread_spans: [{ root_id: exp.root_id, next_offset: exp.end_byte }]
+    });
+    expect(plan.gaps[0]).toMatchObject({
+      cited_observation_ids: ["o-a2"],
+      legal_action: { kind: "bridge_recall", bridge_tokens: expect.arrayContaining(["actor_b", "term_local"]) }
+    });
+    expect(plan.gaps[1]?.legal_action.kind).toBe("open_at");
+  });
+
+  it("routes an unbound output to adjacent turns and a goal-focused bridge", () => {
+    const exposure = makeExp("collective", "actor_a reported those members.", "d1", "R01");
+    const catalog = catWith(exposure, ["those members"]);
+    const admitted = admitGroundedObservation(catalog, {
+      observation_id: "collective", task_revision: "rev-plan",
+      root_id: exposure.root_id, source_version: exposure.source_version, content_digest: exposure.content_digest,
+      mention_span_id: requireHostSpan(catalog, "those members").span_id,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }, bindings: { actor: "actor_a" }, referent_resolution: "collective_or_deictic"
+    });
+    if (admitted.status !== "admitted") throw new Error(admitted.reason);
+    const contract: TaskContract = { ...contractFor({ kind: "open_qa" }), premise_goals: [{
+      goal_id: "identify_members", required_bindings: { actor: "actor_a" }, focus_tokens: ["membership"], output_vars: ["member"]
+    }] };
+    const observations = [admitted.observation];
+    const input = { contract, observations, exposures: [exposure] };
+    const reduction = reduceTaskEvidence(input);
+    expect(reduction.evidence_synthesis.relational_join).toMatchObject({
+      goal_satisfaction: [{ goal_id: "identify_members", status: "candidate" }],
+      partial_bindings: [{ goal_id: "identify_members", status: "candidate", missing_vars: ["member"] }]
+    });
+    expect(reduction.evidence_synthesis.disqualified_mentions).toEqual([]);
+    expect(reduction.operand_gaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "unwitnessed_premise_goal", missing_output_vars: ["member"] }),
+      expect.objectContaining({ kind: "unresolved_collective_or_deictic_referent", unbound_vars: ["member"] })
+    ]));
+    const plan = planTaskObservations({ ...input, reduction });
+    expect(plan.gaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ cited_observation_ids: ["collective"], missing_distinction: "holder_attribution",
+        legal_action: expect.objectContaining({ kind: "adjacent_turns", adjacent_turns: 2 }) }),
+      expect.objectContaining({ cited_observation_ids: ["collective"], legal_action: expect.objectContaining({
+        kind: "bridge_recall", bridge_tokens: expect.arrayContaining(["membership", "actor_a"])
+      }) })
+    ]));
+  });
+
+  it("settles equivalent navigation across deliveries with the same text and byte coordinates", () => {
+    const exposures = [
+      makeExp("copy_a", "Observed item alpha", "d1", "R01"),
+      makeExp("copy_b", "Observed item alpha", "d2", "R01"),
+      makeExp("item_c", "Observed item gamma", "d3", "R01")
+    ];
+    const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["observed"] };
+    const input = { contract, observations: [], exposures };
+    const reduction = reduceTaskEvidence(input);
+    const unread_spans = exposures.map(({ root_id, end_byte }) => ({ root_id, next_offset: end_byte, has_next_turn: true }));
+    const initial = planTaskObservations({ ...input, reduction, unread_spans });
+    const firstCarrierActions = initial.gaps.filter(({ legal_action }) =>
+      (legal_action.kind === "open_at" || legal_action.kind === "adjacent_turns") && legal_action.root_id === "copy_a");
+    expect(firstCarrierActions).toHaveLength(2);
+    const session = createTaskObservationSession({
+      total_budget: 5, max_steps: 5, settled_action_keys: firstCarrierActions.map(({ action_key }) => action_key)
+    });
+    const next = planTaskObservations({ ...input, reduction, unread_spans: unread_spans.slice(1), session });
+    expect(next.gaps.map(({ legal_action }) => legal_action)).toMatchObject([{ root_id: "item_c" }, { root_id: "item_c" }]);
+  });
+
+  it("prioritizes a grounded carrier boundary at the exact unread offset", () => {
+    const exposure = { ...makeExp("state_x", "Observed item alpha", "d1", "R01"), more_after: true };
+    const obs = admitObs(catWith(exposure, []), "boundary", exposure.text);
+    const contract = contractFor({ kind: "exact_count" });
+    const input = { contract, observations: [obs], exposures: [exposure] };
+    const reduction = reduceTaskEvidence(input);
+    expect(reduction.operand_gaps).toContainEqual(expect.objectContaining({
+      kind: "truncated_carrier_boundary", observation_id: "boundary", direction: "after"
+    }));
+    expect(planTaskObservations({ ...input, reduction }).gaps[0]).toMatchObject({
+      cited_observation_ids: ["boundary"],
+      legal_action: { kind: "open_at", root_id: exposure.root_id, byte_offset: exposure.end_byte }
+    });
   });
 });

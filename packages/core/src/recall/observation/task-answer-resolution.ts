@@ -1,6 +1,8 @@
 import { canonicalJson, type QualificationResidual, type SemanticStatus, type TaskAnswerBounds, type TaskContract, type TaskEvidenceReduction, type TaskObjective } from "@do-soul/alaya-protocol";
 import type { ScopeValidation } from "./dred-evidence-revision.js";
 
+import { identifyOperandGap, openScopeDiscoveryObligation } from "./task-operand-gaps.js";
+
 type WorldAnswerEvidence = Readonly<{ canonical_set: readonly string[] | null; latest_state: string | null }>;
 
 export function hasInformativeTaskAnswerBound(objective: TaskObjective, status: SemanticStatus, bounds: TaskAnswerBounds): boolean {
@@ -41,9 +43,20 @@ export function revokeCertifiedReduction(
   const nextBounds = { min: reduction.task_answer_bounds.min, max: "unbounded" as const };
   const synced = syncScopeStatusAssumption(reduction.certificate_assumptions, "open");
   for (const assumption of invalidationAssumptions) if (!synced.includes(assumption)) synced.push(assumption);
+  const discovery = openScopeDiscoveryObligation(objective);
+  const operandGaps = discovery !== null && reduction.semantic_status !== "model_conflict" &&
+    !reduction.operand_gaps.some((gap) => gap.kind === "open_scope_discovery_obligation")
+    ? [...reduction.operand_gaps, identifyOperandGap(reduction.task_revision, discovery)] : reduction.operand_gaps;
   return {
     ...reduction,
     semantic_status: nextStatus,
+    evidence_synthesis: {
+      ...reduction.evidence_synthesis, semantic_status: nextStatus,
+      extensive_sums: reduction.evidence_synthesis.extensive_sums.map((sum) => ({ ...sum, certified_complete: false })),
+      intensive_state_resolutions: reduction.evidence_synthesis.intensive_state_resolutions.map((state) =>
+        state.status === "certified" ? { ...state, status: "unique_observed" as const } : state)
+    },
+    operand_gaps: operandGaps,
     scope_status: "open",
     task_answer_bounds: nextBounds,
     has_informative_bound: hasInformativeTaskAnswerBound(objective, nextStatus, nextBounds),

@@ -21,7 +21,7 @@ function emitPunctuationClauses(text: string, sentStart: number, sentEnd: number
   const body = text.slice(sentStart, sentEnd).replace(/[.!?\u3002\uff01\uff1f]+$/u, "");
   const bodyEnd = sentStart + body.length;
   let clauseStart = 0;
-  for (const sep of body.matchAll(/[,;:\u2013\u2014\uff0c\uff1b\uff1a]|\s+-\s+/gu)) {
+  for (const sep of body.matchAll(/(?<!\d)[,:]|[,:](?!\d)|[;\u2013\u2014\uff0c\uff1b\uff1a]|\s+-\s+/gu)) {
     const sepIndex = sep.index ?? 0;
     emit(sentStart + clauseStart, sentStart + sepIndex, "clause");
     clauseStart = sepIndex + sep[0].length;

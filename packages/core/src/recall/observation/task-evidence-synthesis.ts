@@ -1,0 +1,206 @@
+import {
+  compareObservationInstants,
+  type AuthoritativeEvidenceSynthesis, type ConsecutiveDateDelta, type DisqualifiedMentionSummary,
+  type GroundedDifferenceEdge, type GroundedEqualityEdge, type GroundedObservation,
+  type SemanticStatus, type SourceExposureDescriptor, type SynthesizedComponentSummary, type TaskContract, type TaskEvidenceReduction
+} from "@do-soul/alaya-protocol";
+import { evalGuard, evalGuard3, type GuardWorldModel } from "./guard-model.js";
+import {
+  evaluateComponentQualifications, evaluateSingleObservationDimensions, evaluateSingleObservationQualification,
+  partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
+} from "./mention-component-contraction.js";
+import { versionedPinKey } from "./physical-interval-coverage.js";
+import { premiseBindingConflict } from "./premise-bindings.js";
+import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
+import { deriveOperandGaps } from "./task-operand-gaps.js";
+import { hasScopedStateOperands, isWithinLatestCutoff, resolveIntensiveStates } from "./task-state-reduction.js";
+import {
+  computeUtcCalendarDayDiff, mergeConsistentBindings, summarizePremiseJoin, type RelationalComponent
+} from "./verifiable-relational-algebra.js";
+
+type SynthesisEvidence = Readonly<{
+  contract: TaskContract;
+  observations: readonly GroundedObservation[];
+  eqEdges: readonly GroundedEqualityEdge[];
+  diffEdges: readonly GroundedDifferenceEdge[];
+  exposures: readonly SourceExposureDescriptor[];
+  guardModel: GuardWorldModel;
+  semanticStatus: SemanticStatus;
+  scopeStatus: TaskEvidenceReduction["scope_status"];
+}>;
+
+export function emptyConflictSynthesis(taskRevision: string): AuthoritativeEvidenceSynthesis {
+  return {
+    task_revision: taskRevision, semantic_status: "model_conflict",
+    confirmed_component_count: 0, candidate_unknown_component_count: 0,
+    confirmed_canonical_keys: [], confirmed_components: [], candidate_components: [],
+    disqualified_mentions: [], chronological_timeline: [], ordered_state_revisions: [],
+    intensive_state_resolutions: [], latest_active_component: null, earliest_active_component: null,
+    extensive_sums: [], relational_join: null, numeric_component_sum: null, numeric_component_terms: [],
+    consecutive_date_deltas: [], span_days_earliest_to_latest: null,
+    has_any_non_disqualified_evidence: false, abstention_guard: "abstain_no_mentions"
+  };
+}
+
+export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEvidenceReduction, "evidence_synthesis" | "operand_gaps"> {
+  const { contract, observations, semanticStatus, scopeStatus, guardModel } = input;
+  const established = (edge: GroundedEqualityEdge | GroundedDifferenceEdge): boolean => {
+    const guard = edge.guard;
+    if (edge.epistemic_status !== "structural_exact") return false;
+    if (guard === undefined) return true;
+    return guardModel.mode === "exact_under_guard_model"
+      ? guardModel.worlds.every((world) => evalGuard(guard, world))
+      : evalGuard3(guard, guardModel.forcedLiterals) === "true";
+  };
+  const diffEdges = input.diffEdges.filter(established);
+  const eqEdges = input.eqEdges.filter(established);
+  const ctx = synthesisContext(guardModel);
+  const speakerByPin = new Map(input.exposures.map((exp) =>
+    [versionedPinKey(exp), exp.turn_attribution?.speaker ?? exp.turn_attribution?.host_role] as const));
+  const speakerFor = (obs: GroundedObservation): string | null => speakerByPin.get(versionedPinKey(obs)) ?? null;
+  const { components, disqualified } = summarizeComponents(contract, observations, eqEdges, diffEdges, ctx, speakerFor);
+  const summaries = components.map(({ summary }) => summary);
+  const confirmed = summaries.filter((c) => c.qualification === "true");
+  const candidates = summaries.filter((c) => c.qualification === "unknown");
+  const activePool = confirmed.length > 0 ? confirmed : candidates;
+  const nonSuperseded = activePool.filter((c) => !c.superseded);
+  const timeline = activePool.filter((c) => c.effective_iso !== null)
+    .sort((a, b) => (compareObservationInstants(a.effective_iso!, b.effective_iso!) ?? 0) || a.component_id.localeCompare(b.component_id));
+  const activeTimeline = nonSuperseded.length > 0 ? timeline.filter((c) => !c.superseded) : timeline;
+  const earliest = activeTimeline[0] ?? null;
+  const state = resolveIntensiveStates(components, eqEdges, contract, semanticStatus,
+    (summary, obs) => ({ ...summary, ...representativeFields(obs, speakerFor(obs)) }));
+  const latest = contract.objective.kind === "latest" && (state.primary !== null || hasScopedStateOperands(observations, contract))
+    ? state.primary : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
+  const extensiveSums = groupExtensiveSums(components, diffEdges, scopeStatus === "exhausted_under_contract" && semanticStatus === "certified_complete");
+  const numericTerms = selectNumericTerms(contract, observations, confirmed, extensiveSums);
+  const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
+
+  const relation = summarizePremiseJoin(contract.premise_goals ?? [], components);
+  const evidence_synthesis: AuthoritativeEvidenceSynthesis = {
+    task_revision: contract.task_revision, semantic_status: semanticStatus,
+    confirmed_component_count: confirmed.length, candidate_unknown_component_count: candidates.length,
+    confirmed_canonical_keys: confirmed.map((c) => c.canonical_key), confirmed_components: confirmed,
+    candidate_components: candidates, disqualified_mentions: disqualified, chronological_timeline: timeline,
+    ordered_state_revisions: state.revisions, intensive_state_resolutions: state.resolutions,
+    latest_active_component: latest, earliest_active_component: earliest,
+    extensive_sums: extensiveSums, relational_join: relation?.summary ?? null,
+    numeric_component_sum: numericTerms.length >= 2 && Number.isFinite(numericTotal) ? numericTotal : null,
+    numeric_component_terms: numericTerms, consecutive_date_deltas: computeConsecutiveDateDeltas(activeTimeline),
+    span_days_earliest_to_latest: earliest?.effective_iso && latest?.effective_iso
+      ? computeUtcCalendarDayDiff(earliest.effective_iso, latest.effective_iso) : null,
+    has_any_non_disqualified_evidence: activePool.length > 0,
+    abstention_guard: activePool.length > 0 ? "grounded_evidence_present"
+      : disqualified.length > 0 ? "abstain_only_disqualified_mentions" : "abstain_no_mentions"
+  };
+  return {
+    evidence_synthesis,
+    operand_gaps: deriveOperandGaps(contract, components, relation?.relations ?? [], input.exposures, scopeStatus)
+  };
+}
+
+function synthesisContext(guardModel: GuardWorldModel): WorldEvalContext {
+  if (guardModel.mode === "sound_interval_only") {
+    return { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
+  }
+  const first = guardModel.worlds[0]!;
+  if (guardModel.worlds.length === 1) return { kind: "exact", assignment: first };
+  return { kind: "conservative", forcedLiterals: new Map(
+    [...first].filter(([key, value]) => guardModel.worlds.every((world) => world.get(key) === value))
+  ) };
+}
+
+function summarizeComponents(
+  contract: TaskContract, observations: readonly GroundedObservation[],
+  eqEdges: readonly GroundedEqualityEdge[], diffEdges: readonly GroundedDifferenceEdge[], ctx: WorldEvalContext,
+  speakerFor: (obs: GroundedObservation) => string | null
+) {
+  const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
+  const superseded = new Set(observations.flatMap((obs) => obs.supersedes_observation_id !== undefined &&
+    qualifications.get(obs) === "true" && isWithinLatestCutoff(obs, contract) ? [obs.supersedes_observation_id] : []));
+  const components: RelationalComponent[] = [], disqualified: DisqualifiedMentionSummary[] = [];
+  partitionObservationsByEquality(observations, eqEdges).forEach((group, index) => {
+    const evaluation = evaluateComponentQualifications(group, eqEdges, diffEdges, contract, ctx, []);
+    for (const obs of group) {
+      if (qualifications.get(obs) !== "false" && evaluation.qualification !== "false") continue;
+      disqualified.push({
+        observation_id: obs.observation_id, canonical_key: obs.canonical_key ?? obs.verbatim_text.slice(0, 64),
+        speaker: speakerFor(obs),
+        reason: classifyDisqualification(obs, contract, ctx),
+        verbatim_quote: obs.verbatim_text.slice(0, 180)
+      });
+    }
+    if (evaluation.qualification === "false") return;
+    const viable = group.filter((obs) => qualifications.get(obs) !== "false");
+    if (viable.length === 0) return;
+    const confirmed = viable.filter((obs) => qualifications.get(obs) === "true");
+    const pool = confirmed.length > 0 ? confirmed : viable;
+    const withinCutoff = pool.filter((obs) => isWithinLatestCutoff(obs, contract));
+    const representative = selectRepresentative(withinCutoff.length > 0 ? withinCutoff : pool, superseded, contract.objective.kind === "latest");
+    const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict ? "unknown" : evaluation.qualification;
+    const summary: SynthesizedComponentSummary = {
+      component_id: `C${index + 1}`, canonical_key: evaluation.canonical_key, qualification,
+      observation_ids: viable.map((obs) => obs.observation_id), bindings: mergeConsistentBindings(viable),
+      superseded: superseded.has(representative.observation_id), ...representativeFields(representative, speakerFor(representative))
+    };
+    const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed);
+    components.push({ summary, representative, viable, confirmed, confirmed_bindings: confirmedBindings });
+  });
+  return { components, disqualified };
+}
+
+function classifyDisqualification(obs: GroundedObservation, contract: TaskContract, ctx: WorldEvalContext): DisqualifiedMentionSummary["reason"] {
+  const conflict = premiseBindingConflict(obs, contract.premise_goals ?? []);
+  if (conflict !== undefined) return conflict;
+  const evaluation = evaluateSingleObservationDimensions(obs, contract, ctx);
+  if (evaluation.subject === "false") return "subject_mismatch";
+  if (evaluation.category === "false") return "category_mismatch";
+  if (evaluation.realization === "false") return "realization_mismatch";
+  return "outside_temporal_window";
+}
+
+function selectRepresentative(
+  group: readonly GroundedObservation[], superseded: ReadonlySet<string>, latest: boolean
+): GroundedObservation {
+  const ranked = group.map((obs) => ({ obs, instant: resolveEffectiveObservationInstant(obs) }));
+  ranked.sort((left, right) => {
+    const active = Number(superseded.has(left.obs.observation_id)) - Number(superseded.has(right.obs.observation_id));
+    if (active !== 0) return active;
+    if (left.instant === undefined || right.instant === undefined) {
+      const dated = Number(right.instant !== undefined) - Number(left.instant !== undefined);
+      if (dated !== 0) return dated;
+    } else {
+      const time = compareObservationInstants(left.instant, right.instant) ?? 0;
+      if (time !== 0) return latest ? -time : time;
+    }
+    const completeness = (obs: GroundedObservation): number =>
+      Number(obs.state_value !== undefined) + Number(obs.measure !== undefined) + Number(obs.temporal_reading.kind === "interval");
+    return completeness(right.obs) - completeness(left.obs) || left.obs.observation_id.localeCompare(right.obs.observation_id);
+  });
+  return ranked[0]!.obs;
+}
+
+function representativeFields(repObs: GroundedObservation, speaker: string | null) {
+  const reading = repObs.temporal_reading, state = repObs.state_value?.trim();
+  return {
+    representative_quote: repObs.verbatim_text.slice(0, 200), speaker, state_values: state ? [state] : [],
+    numeric_value: repObs.measure?.value ?? parsePureCardinalState(state),
+    measure: repObs.measure ?? null, effective_iso: resolveEffectiveObservationInstant(repObs) ?? null, recorded_at: repObs.recorded_at ?? null,
+    resolved_interval: reading.kind === "interval"
+      ? { start_iso: reading.start_iso, end_iso: reading.end_iso, verbatim_anchor: reading.time_span.text.slice(0, 120) } : null,
+    support_role: repObs.support_role ?? (repObs.realization_state === "planned_or_hypothetical" ? "scheduled" as const : undefined),
+    referent_resolution: repObs.referent_resolution
+  };
+}
+
+function computeConsecutiveDateDeltas(timeline: readonly SynthesizedComponentSummary[]): readonly ConsecutiveDateDelta[] {
+  return timeline.slice(1).flatMap((right, i) => {
+    const left = timeline[i]!;
+    if (left.effective_iso === null || right.effective_iso === null) return [];
+    const days = computeUtcCalendarDayDiff(left.effective_iso, right.effective_iso);
+    return days === null ? [] : [{
+      earlier_key: left.canonical_key, earlier_date: left.effective_iso.slice(0, 10),
+      later_key: right.canonical_key, later_date: right.effective_iso.slice(0, 10), exact_days: days
+    }];
+  });
+}

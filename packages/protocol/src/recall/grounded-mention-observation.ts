@@ -11,6 +11,8 @@ import { utf8ByteLength } from "../shared/utf8-byte-length.js";
 import { TypedEvidenceLocatorSchema, type TypedEvidenceLocator } from "./multimodal-evidence-locator.js";
 import { DeliverySlotSchema, ObservationMeasureSchema, ObservationReadTargetSchema, PremiseGoalSchema, VariableBindingsSchema } from "./task-observation-planning.js";
 
+import { ObservationReferentResolutionSchema, ObservationSupportRoleSchema } from "./observation-operand.js";
+
 export * from "./task-observation-planning.js";
 
 const MINUTE_UTC_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$/u;
@@ -81,6 +83,7 @@ export const SourceExposureDescriptorSchema = z.object({
   locator: TypedEvidenceLocatorSchema.optional(),
   recorded_at: z.string().min(1).max(128).optional(),
   turn_attribution: TurnAttributionSchema.optional(),
+  more_before: z.boolean().optional(), more_after: z.boolean().optional(),
   delivery_slot: DeliverySlotSchema.optional()
 }).strict().superRefine((value, ctx) => {
   if (value.end_byte <= value.start_byte) {
@@ -246,6 +249,8 @@ export const GroundedObservationInputSchema = z.object({
   effective_at_iso: ObservationInstantStringSchema.optional(), recorded_at: z.string().min(1).max(128).optional(),
   bindings: VariableBindingsSchema.optional(), goal_ids: z.array(BoundedIdSchema).max(16).readonly().optional(),
   measure: ObservationMeasureSchema.optional(),
+  support_role: ObservationSupportRoleSchema.optional(),
+  referent_resolution: ObservationReferentResolutionSchema.optional(),
   supersedes_observation_id: BoundedIdSchema.optional(), read_target: ObservationReadTargetSchema.optional()
 }).strict();
 export type GroundedObservationInput = z.infer<typeof GroundedObservationInputSchema>;
@@ -262,6 +267,8 @@ export const GroundedObservationSchema = z.object({
   effective_at_iso: ObservationInstantStringSchema.optional(), recorded_at: z.string().min(1).max(128).optional(),
   bindings: VariableBindingsSchema.optional(), goal_ids: z.array(BoundedIdSchema).max(16).readonly().optional(),
   measure: ObservationMeasureSchema.optional(),
+  support_role: ObservationSupportRoleSchema.optional(),
+  referent_resolution: ObservationReferentResolutionSchema.optional(),
   supersedes_observation_id: BoundedIdSchema.optional(), read_target: ObservationReadTargetSchema.optional()
 }).strict();
 export type GroundedObservation = z.infer<typeof GroundedObservationSchema>;

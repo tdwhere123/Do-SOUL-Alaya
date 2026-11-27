@@ -197,6 +197,8 @@ function admitObservationWithVerifiedCatalog(
     ...(candidate.bindings === undefined ? {} : { bindings: candidate.bindings }),
     ...(candidate.goal_ids === undefined ? {} : { goal_ids: candidate.goal_ids }),
     ...(candidate.measure === undefined ? {} : { measure: candidate.measure }),
+    ...(candidate.support_role === undefined ? {} : { support_role: candidate.support_role }),
+    ...(candidate.referent_resolution === undefined ? {} : { referent_resolution: candidate.referent_resolution }),
     ...(candidate.effective_at_iso === undefined ? {} : { effective_at_iso: candidate.effective_at_iso }),
     ...(exposure.recorded_at === undefined ? {} : { recorded_at: exposure.recorded_at }),
     ...(candidate.supersedes_observation_id === undefined ? {} : { supersedes_observation_id: candidate.supersedes_observation_id }),

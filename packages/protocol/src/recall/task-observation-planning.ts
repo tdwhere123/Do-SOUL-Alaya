@@ -2,6 +2,11 @@ import { z } from "zod";
 import { BoundedIdSchema, NonEmptyStringSchema, NonNegativeIntSchema } from "../shared/schema-primitives.js";
 import type { PackAnytimeBounds, TaskObservationSessionSchema } from "./task-delivery-receipt.js";
 
+import { ObservationSupportRoleSchema, VariableBindingsSchema } from "./observation-operand.js";
+
+export * from "./task-reduction-authority.js";
+export { ObservationMeasureSchema, VariableBindingsSchema, type ObservationMeasure, type VariableBindings } from "./observation-operand.js";
+
 export const DeliverySlotSchema = z.object({ delivery_id: BoundedIdSchema, label: z.string().min(1).max(64) }).strict();
 export type DeliverySlot = z.infer<typeof DeliverySlotSchema>;
 
@@ -19,76 +24,17 @@ export const ObservationReadTargetSchema = z.discriminatedUnion("kind", [
 ]);
 export type ObservationReadTarget = z.infer<typeof ObservationReadTargetSchema>;
 
-export const ObservationMeasureSchema = z.object({
-  value: z.number().finite(),
-  unit: NonEmptyStringSchema.max(64),
-  kind: z.enum(["extensive", "intensive"])
-}).strict();
-export type ObservationMeasure = z.infer<typeof ObservationMeasureSchema>;
-
-export const VariableBindingsSchema = z.record(BoundedIdSchema, NonEmptyStringSchema.max(256))
-  .refine((bindings) => Object.keys(bindings).length <= 16);
-export type VariableBindings = z.infer<typeof VariableBindingsSchema>;
-
 export const PremiseGoalSchema = z.object({
   goal_id: BoundedIdSchema,
   required_bindings: VariableBindingsSchema.optional(),
   join_vars: z.array(BoundedIdSchema).max(8).readonly().optional(),
-  focus_tokens: z.array(NonEmptyStringSchema.max(128)).max(32).readonly().optional()
+  focus_tokens: z.array(NonEmptyStringSchema.max(128)).max(32).readonly().optional(),
+  predicate: NonEmptyStringSchema.max(256).optional(),
+  output_vars: z.array(BoundedIdSchema).max(8).readonly().optional(),
+  support_role: ObservationSupportRoleSchema.optional(),
+  endpoint_order: z.union([z.literal(0), z.literal(1)]).optional()
 }).strict();
 export type PremiseGoal = z.infer<typeof PremiseGoalSchema>;
-
-export type SemanticStatus = "certified_complete" | "partial_with_bounds" | "model_conflict";
-export type GuardEvaluationMode = "exact_under_guard_model" | "sound_interval_only";
-
-export type ObservedCountBounds = Readonly<{
-  min: number;
-  max: number;
-  bound_status: "exact_chromatic" | "clique_lower_bound";
-  feasible_counts?: readonly number[];
-}>;
-
-export type TaskAnswerBounds = Readonly<{
-  min: number;
-  max: number | "unbounded";
-  singleton_answer?: number | string | readonly string[];
-}>;
-
-export type QualificationResidual = Readonly<{
-  unknown_subject_ids: readonly string[];
-  unknown_category_ids: readonly string[];
-  ambiguous_or_undated_temporal_ids: readonly string[];
-  unknown_realization_ids: readonly string[];
-  latest_tie_observation_ids: readonly string[];
-  unresolved_identity_pairs: readonly (readonly [string, string])[];
-  unread_overwrite_risk: boolean;
-}>;
-
-export type EvidenceConflictKind =
-  | "incompatible_guard_constraints"
-  | "internal_equality_difference_conflict"
-  | "state_evolution_candidate"
-  | "tentative_merge_conflict";
-
-export type EvidenceConflictRecord = Readonly<{
-  kind: EvidenceConflictKind;
-  observation_ids: readonly string[];
-  edge_ids: readonly string[];
-  detail: string;
-}>;
-
-export type TaskEvidenceReduction = Readonly<{
-  task_revision: string;
-  semantic_status: SemanticStatus;
-  has_informative_bound: boolean;
-  guard_evaluation_mode: GuardEvaluationMode;
-  observed_count_bounds: ObservedCountBounds;
-  task_answer_bounds: TaskAnswerBounds;
-  scope_status: "open" | "exhausted_under_contract";
-  certificate_assumptions: readonly string[];
-  qualification_residual: QualificationResidual;
-  conflicts: readonly EvidenceConflictRecord[];
-}>;
 
 export const PhysicalByteIntervalSchema = z.object({
   workspace_id: BoundedIdSchema.optional(),

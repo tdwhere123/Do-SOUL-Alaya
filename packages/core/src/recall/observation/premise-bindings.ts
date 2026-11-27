@@ -1,9 +1,6 @@
-import type { GroundedObservation, PremiseGoal, VariableBindings } from "@do-soul/alaya-protocol";
+import type { DisqualificationReason, GroundedObservation, PremiseGoal, VariableBindings } from "@do-soul/alaya-protocol";
 
-type BoundPremise = Readonly<{
-  bindings?: Readonly<VariableBindings> | undefined;
-  goal_ids?: readonly string[] | undefined;
-}>;
+type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referent_resolution" | "support_role">;
 
 export function normalizeBindingValue(value: string): string {
   return value.normalize("NFKC").trim().toLowerCase();
@@ -13,59 +10,63 @@ export function readBinding(bindings: Readonly<VariableBindings> | undefined, ke
   return bindings !== undefined && Object.hasOwn(bindings, key) ? bindings[key] : undefined;
 }
 
-/** Reads a join-variable domain value, rejecting empty strings and degenerate variable-identifier self-bindings. */
+const UNBOUND_VALUE = /^(?:[?*_-]+|\?[^\s]+|\$[a-z_][\w-]*|<[^>]+>|unknown|unbound|placeholder|null|undefined|n\/a)$/iu;
+const SCOPE_KEYS = new Set(["scope", "domain", "jurisdiction", "domain_scope"]);
+
 export function readJoinDomainValue(bindings: Readonly<VariableBindings> | undefined, key: string): string | undefined {
   const raw = readBinding(bindings, key);
   if (raw === undefined) return undefined;
   const norm = normalizeBindingValue(raw);
-  if (norm.length === 0 || norm === normalizeBindingValue(key)) return undefined;
-  return norm;
+  return norm.length === 0 || norm === normalizeBindingValue(key) || UNBOUND_VALUE.test(norm) ? undefined : norm;
 }
 
-function conflictsWithConstants(premise: BoundPremise, goal: PremiseGoal): boolean {
-  return Object.entries(goal.required_bindings ?? {}).some(([key, expected]) => {
-    const actual = readBinding(premise.bindings, key);
-    return actual !== undefined && normalizeBindingValue(actual) !== normalizeBindingValue(expected);
+function conflictingKeys(premise: BoundPremise, goal: PremiseGoal): readonly string[] {
+  return Object.entries(goal.required_bindings ?? {}).flatMap(([key, expected]) => {
+    const actual = readJoinDomainValue(premise.bindings, key);
+    return actual !== undefined && actual !== normalizeBindingValue(expected) ? [key] : [];
   });
 }
 
-function sameRequiredBindings(
-  left: Readonly<VariableBindings> | undefined,
-  right: Readonly<VariableBindings> | undefined
-): boolean {
-  const lEntries = Object.entries(left ?? {}).map(([k, v]) => [k, normalizeBindingValue(v)] as const).sort((a, b) => a[0].localeCompare(b[0]));
-  const rEntries = Object.entries(right ?? {}).map(([k, v]) => [k, normalizeBindingValue(v)] as const).sort((a, b) => a[0].localeCompare(b[0]));
-  if (lEntries.length !== rEntries.length) return false;
-  return lEntries.every(([k, v], i) => rEntries[i]![0] === k && rEntries[i]![1] === v);
+function sameRequiredBindings(left: VariableBindings | undefined, right: VariableBindings | undefined): boolean {
+  const entries = Object.entries(left ?? {});
+  return entries.length === Object.keys(right ?? {}).length && entries.every(([key, value]) => {
+    const other = readBinding(right, key);
+    return other !== undefined && normalizeBindingValue(value) === normalizeBindingValue(other);
+  });
 }
 
-export function matchesPremiseGoal(
-  premise: BoundPremise,
-  goal: PremiseGoal,
-  allGoals?: readonly PremiseGoal[]
-): boolean {
-  if (conflictsWithConstants(premise, goal)) return false;
-  const req = goal.required_bindings;
-  if (req !== undefined && Object.keys(req).length > 0) {
-    if (premise.bindings === undefined || !Object.keys(req).every((key) => readBinding(premise.bindings, key) !== undefined)) {
-      return false;
-    }
+export function evaluatePremiseGoalRow(
+  premise: BoundPremise, goal: PremiseGoal, allGoals: readonly PremiseGoal[]
+): Readonly<{ status: "witnessed" | "candidate" | "unwitnessed"; targeted: boolean; missing_bindings: readonly string[]; missing_output_vars: readonly string[] }> {
+  const required = Object.keys(goal.required_bindings ?? {});
+  const citedOrInferred = premise.goal_ids?.length
+    ? premise.goal_ids.includes(goal.goal_id)
+    : required.some((key) => readBinding(premise.bindings, key) !== undefined) &&
+      allGoals.filter((other) => sameRequiredBindings(goal.required_bindings, other.required_bindings)).length <= 1;
+  const targeted = citedOrInferred && conflictingKeys(premise, goal).length === 0;
+  const missing_bindings = required.filter((key) => readJoinDomainValue(premise.bindings, key) === undefined);
+  const missing_output_vars = (goal.output_vars ?? []).filter((key) => readJoinDomainValue(premise.bindings, key) === undefined);
+  if (!targeted || missing_bindings.length > 0 ||
+    (goal.support_role !== undefined && premise.support_role !== undefined && goal.support_role !== premise.support_role)) {
+    return { status: "unwitnessed", targeted, missing_bindings, missing_output_vars };
   }
-  if ((premise.goal_ids?.length ?? 0) > 0) {
-    return premise.goal_ids!.includes(goal.goal_id);
-  }
-  if (req === undefined || Object.keys(req).length === 0 || premise.bindings === undefined) return false;
-  if (allGoals !== undefined && allGoals.length > 1) {
-    const ambiguous = allGoals.filter((other) => sameRequiredBindings(req, other.required_bindings)).length > 1;
-    if (ambiguous) return false;
-  }
-  return true;
+  const status = missing_output_vars.length > 0 || premise.referent_resolution === "collective_or_deictic" ? "candidate" : "witnessed";
+  return { status, targeted, missing_bindings, missing_output_vars };
+}
+
+export function matchesPremiseGoal(premise: BoundPremise, goal: PremiseGoal, allGoals: readonly PremiseGoal[] = [goal]): boolean {
+  return evaluatePremiseGoalRow(premise, goal, allGoals).status === "witnessed";
+}
+
+export function premiseBindingConflict(obs: GroundedObservation, goals: readonly PremiseGoal[]): DisqualificationReason | undefined {
+  const conflicts = goals.filter((goal) => obs.goal_ids?.length
+    ? obs.goal_ids.includes(goal.goal_id)
+    : Object.keys(goal.required_bindings ?? {}).some((key) => readBinding(obs.bindings, key) !== undefined)
+  ).map((goal) => conflictingKeys(obs, goal));
+  if (conflicts.length === 0 || conflicts.some((keys) => keys.length === 0)) return undefined;
+  return conflicts.flat().some((key) => SCOPE_KEYS.has(key)) ? "scope_conflict" : "binding_conflict";
 }
 
 export function hasConflictingPremiseBindings(obs: GroundedObservation, goals: readonly PremiseGoal[]): boolean {
-  if (obs.bindings === undefined || goals.length === 0) return false;
-  const targeted = goals.filter((goal) => (obs.goal_ids?.length ?? 0) > 0
-    ? obs.goal_ids!.includes(goal.goal_id)
-    : Object.keys(goal.required_bindings ?? {}).some((key) => readBinding(obs.bindings, key) !== undefined));
-  return targeted.length > 0 && targeted.every((goal) => conflictsWithConstants(obs, goal));
+  return premiseBindingConflict(obs, goals) !== undefined;
 }

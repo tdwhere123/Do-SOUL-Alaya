@@ -323,6 +323,7 @@ export {
 export {
   computeUtcCalendarDayDiff,
   formatVerifiableEvidencePromptBlock,
+  synthesizeVerifiableAnswerSupport,
   synthesizeVerifiableEvidenceSummary,
   type ConsecutiveDateDelta,
   type DisqualifiedMentionSummary,

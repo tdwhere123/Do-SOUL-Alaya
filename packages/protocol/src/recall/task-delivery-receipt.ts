@@ -14,6 +14,9 @@ import {
   TaskContractSchema,
   TaskExecutionStatusSchema
 } from "./grounded-mention-observation.js";
+import { ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema } from "./task-reduction-authority.js";
+
+export { ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema };
 
 export const TaskObservationSessionSchema = z
   .object({
@@ -136,27 +139,6 @@ export const DeliveryStageTimingsMsSchema = z
   .strict()
   .readonly();
 export type DeliveryStageTimingsMs = z.infer<typeof DeliveryStageTimingsMsSchema>;
-
-export const SemanticStatusSchema = z.enum(["certified_complete", "partial_with_bounds", "model_conflict"]);
-
-export const ObservedCountBoundsSchema = z
-  .object({
-    min: NonNegativeIntSchema,
-    max: NonNegativeIntSchema,
-    bound_status: z.enum(["exact_chromatic", "clique_lower_bound"]),
-    feasible_counts: z.array(NonNegativeIntSchema).readonly().optional()
-  })
-  .strict()
-  .readonly();
-
-export const TaskAnswerBoundsSchema = z
-  .object({
-    min: NonNegativeIntSchema,
-    max: z.union([NonNegativeIntSchema, z.literal("unbounded")]),
-    singleton_answer: z.union([z.number().finite(), z.string(), z.array(z.string()).readonly()]).optional()
-  })
-  .strict()
-  .readonly();
 
 export const TaskDeliveryReceiptSchema = z
   .object({

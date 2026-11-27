@@ -2,9 +2,19 @@ import { describe, expect, it } from "vitest";
 import type { PackCandidatePassage } from "@do-soul/alaya-protocol";
 import {
   admitGroundedObservation, completePackWithBudgetSlack, computeDirectionalPassageCursors,
-  mergePassageByteFragments, requireHostSpan
+  issueHostSpanCatalog, mergePassageByteFragments, requireHostSpan
 } from "../../../index.js";
 import { catWith, makeExp } from "./task-selector-fixtures.js";
+
+describe("structural clause coverage", () => {
+  it("keeps digit-delimited punctuation inside a clause", () => {
+    const exposure = makeExp("pin", "Approved for $400,000 at 10:30, contingent on inspection.");
+    const catalog = issueHostSpanCatalog(exposure);
+    expect(catalog.spans.filter(({ kind }) => kind === "clause").map(({ text }) => text)).toEqual([
+      "Approved for $400,000 at 10:30", "contingent on inspection"
+    ]);
+  });
+});
 
 describe("passage fragment coverage", () => {
   it("continues at the unread tail when both prefix and tail are open", () => {

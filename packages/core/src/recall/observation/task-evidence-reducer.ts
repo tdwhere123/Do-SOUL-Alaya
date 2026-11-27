@@ -18,6 +18,8 @@ import {
   inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals
 } from "./physical-interval-coverage.js";
+import { assembleEvidenceSynthesis, emptyConflictSynthesis } from "./task-evidence-synthesis.js";
+import { evaluateScopedLatest, hasScopedStateOperands } from "./task-state-reduction.js";
 import { hasInformativeTaskAnswerBound, resolveObjectiveAnswer, syncScopeStatusAssumption } from "./task-answer-resolution.js";
 import { findUnopenedMatchingDirectoryClues, type DirectoryClueEntry } from "./task-gap-operator.js";
 
@@ -99,9 +101,9 @@ export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput):
   if (input.delivered_intervals !== undefined) assumptions.push("evaluated_on_delivered_intervals");
 
   if (guardModel.mode === "exact_under_guard_model") {
-    return reduceExactGuardModel(contract, visible, guardModel, scope, assumptions, unreadSpanCount, unopenedClueCount, input.meter);
+    return reduceExactGuardModel(contract, visible, guardModel, scope, assumptions, unreadSpanCount, unopenedClueCount, input.exposures ?? [], input.meter);
   }
-  return reduceConservativeGuardModel(contract, visible, guardModel, scope, assumptions, unreadSpanCount, unopenedClueCount, input.meter);
+  return reduceConservativeGuardModel(contract, visible, guardModel, scope, assumptions, unreadSpanCount, unopenedClueCount, input.exposures ?? [], input.meter);
 }
 
 function reduceExactGuardModel(
@@ -112,6 +114,7 @@ function reduceExactGuardModel(
   assumptions: readonly string[],
   unreadSpanCount: number,
   unopenedClueCount: number,
+  exposures: readonly SourceExposureDescriptor[],
   meter?: SourceSemanticResourceLedger
 ): ReductionWithGrounding {
   if (guardModel.worlds.length === 0) return incompatibleConstraintsReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions);
@@ -127,7 +130,7 @@ function reduceExactGuardModel(
     if (outcome !== null) outcomes.push(outcome);
   }
   if (outcomes.length === 0) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(allConflicts));
-  return assembleFinalReduction(contract, outcomes, guardModel.mode, true, scope, assumptions, dedupeConflicts(allConflicts), unreadSpanCount, unopenedClueCount, true);
+  return assembleFinalReduction(contract, outcomes, guardModel, true, scope, assumptions, dedupeConflicts(allConflicts), unreadSpanCount, unopenedClueCount, true, visible, exposures);
 }
 
 function reduceConservativeGuardModel(
@@ -138,6 +141,7 @@ function reduceConservativeGuardModel(
   assumptions: readonly string[],
   unreadSpanCount: number,
   unopenedClueCount: number,
+  exposures: readonly SourceExposureDescriptor[],
   meter?: SourceSemanticResourceLedger
 ): ReductionWithGrounding {
   if (guardModel.constraintSatisfiability === "proven_unsatisfiable") {
@@ -149,7 +153,7 @@ function reduceConservativeGuardModel(
   if (guardModel.constraintSatisfiability === "proven_satisfiable" && guardModel.forcedLiterals.size === guardModel.variables.length) {
     const exact = evaluateExactWorld(visible.observations, mustEq, mustDiff, contract, { kind: "exact", assignment: guardModel.forcedLiterals }, conflicts, meter);
     if (exact === null) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
-    return assembleFinalReduction(contract, [exact], guardModel.mode, true, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, true);
+    return assembleFinalReduction(contract, [exact], guardModel, true, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, true, visible, exposures);
   }
 
   const ctx: WorldEvalContext = { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
@@ -167,7 +171,7 @@ function reduceConservativeGuardModel(
     !outcome.residual.ambiguous_or_undated_temporal_ids.length && !outcome.residual.unknown_realization_ids.length &&
     visible.observations.every((o) => evaluateSingleObservationQualification(o, contract, ctx) !== "unknown");
   const canCertifyMode = guardModel.constraintSatisfiability === "proven_satisfiable" && zeroUnknownEdges && zeroUnknownObs;
-  return assembleFinalReduction(contract, [outcome], guardModel.mode, canCertifyMode, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, false);
+  return assembleFinalReduction(contract, [outcome], guardModel, canCertifyMode, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, false, visible, exposures);
 }
 
 function evaluateExactWorld(
@@ -196,7 +200,7 @@ function evaluateExactWorld(
   if (!hasUnknown && minDistinct === maxDistinct && !detIndices.some((idx) => compEval[idx]!.has_distinct_member_canonical_keys)) {
     canonicalSet = detIndices.map((idx) => compEval[idx]!.canonical_key).sort();
   }
-  const latest = evaluateWorldLatest(observations, contract, ctx);
+  const latest = reduceWorldLatest(observations, activeEq, contract, ctx);
   return {
     min: minDistinct,
     max: maxDistinct,
@@ -233,7 +237,7 @@ function evaluateConservativeWorld(
     mayGroups, mustGroups, mustEval, mayDiff, deltaPairs, contract, ctx, meter
   });
   const posIndices = mustEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
-  const latest = evaluateWorldLatest(observations, contract, ctx);
+  const latest = reduceWorldLatest(observations, mustEq, contract, ctx);
   return {
     min: minDistinct,
     max: maxDistinct,
@@ -246,6 +250,17 @@ function evaluateConservativeWorld(
     residual: buildWorldResidual(mustEval, posIndices, deltaPairs, latest.tieIds),
     temporally_grounded_ids: temporallyGroundedIds(observations, contract, ctx)
   };
+}
+
+function reduceWorldLatest(
+  observations: readonly GroundedObservation[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract, ctx: WorldEvalContext
+): ReturnType<typeof evaluateWorldLatest> {
+  if (!hasScopedStateOperands(observations, contract)) return evaluateWorldLatest(observations, contract, ctx);
+  const entries = observations.flatMap((obs) => {
+    const qualification = evaluateSingleObservationQualification(obs, contract, ctx);
+    return qualification === "false" ? [] : [{ obs, qualification }];
+  });
+  return evaluateScopedLatest(entries, equalities, contract);
 }
 
 function temporallyGroundedIds(
@@ -261,14 +276,16 @@ function temporallyGroundedIds(
 function assembleFinalReduction(
   contract: TaskContract,
   outcomes: readonly WorldOutcome[],
-  guardMode: TaskEvidenceReduction["guard_evaluation_mode"],
+  guardModel: GuardWorldModel,
   canCertifyGuardMode: boolean,
   scope: ScopeValidation,
   assumptions: readonly string[],
   conflicts: readonly EvidenceConflictRecord[],
   unreadSpanCount: number,
   unopenedClueCount: number,
-  exactFeasible: boolean
+  exactFeasible: boolean,
+  visible: VisibleSubset,
+  exposures: readonly SourceExposureDescriptor[]
 ): ReductionWithGrounding {
   const minCount = Math.min(...outcomes.map((o) => o.min));
   const maxCount = Math.max(...outcomes.map((o) => o.max));
@@ -293,7 +310,7 @@ function assembleFinalReduction(
     task_revision: contract.task_revision,
     semantic_status: semanticStatus,
     has_informative_bound: hasInformativeTaskAnswerBound(contract.objective, semanticStatus, answer.bounds),
-    guard_evaluation_mode: guardMode,
+    guard_evaluation_mode: guardModel.mode,
     observed_count_bounds: {
       min: minCount, max: maxCount, bound_status: allExactChromatic ? "exact_chromatic" : "clique_lower_bound",
       ...(feasibleCounts === undefined ? {} : { feasible_counts: feasibleCounts })
@@ -302,6 +319,7 @@ function assembleFinalReduction(
     scope_status: finalScopeStatus,
     certificate_assumptions: finalAssumptions,
     qualification_residual: residual,
+    ...assembleEvidenceSynthesis({ contract, ...visible, exposures, guardModel, semanticStatus, scopeStatus: finalScopeStatus }),
     conflicts
   };
   return { reduction, temporal_grounded_count: new Set(outcomes.flatMap((o) => o.temporally_grounded_ids)).size };
@@ -426,7 +444,9 @@ function conflictReduction(taskRevision: string, guardMode: TaskEvidenceReductio
       unknown_subject_ids: [], unknown_category_ids: [], ambiguous_or_undated_temporal_ids: [],
       unknown_realization_ids: [], latest_tie_observation_ids: [], unresolved_identity_pairs: [], unread_overwrite_risk: false
     },
-    conflicts
+    conflicts,
+    evidence_synthesis: emptyConflictSynthesis(taskRevision),
+    operand_gaps: []
   };
   return { reduction, temporal_grounded_count: 0 };
 }

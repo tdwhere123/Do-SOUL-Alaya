@@ -330,7 +330,7 @@ function extractPassageWire(
     const resolved = resolvePassageItemPin(item, passage, companionWire, workspaceId, i, taskObservations);
     if ("error" in resolved) { disclosureInvalid = true; disclosureError = resolved.error; continue; }
     if (resolved.unpinned) unpinnedPublicPassage = true;
-    const { pin } = resolved;
+    const { pin } = resolved, cov = item.coverage;
     if (item.payload_available) {
       for (const frag of item.fragments) {
         const bytes = Buffer.from(frag.text, "utf8");
@@ -339,10 +339,10 @@ function extractPassageWire(
         }
         fragments.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, bytes });
         exposures.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
+          more_before: cov.more_before === true && frag === item.fragments[0], more_after: cov.more_after === true && frag === item.fragments.at(-1),
           ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } }) });
       }
     }
-    const cov = item.coverage;
     if (!item.payload_available || item.open_at !== undefined || cov.more_before === true ||
       cov.more_after === true || cov.more_before === "unknown" || cov.more_after === "unknown") {
       unreadSpans.push({ ...pin, next_offset: item.open_at ?? cov.next_offset ?? 0,

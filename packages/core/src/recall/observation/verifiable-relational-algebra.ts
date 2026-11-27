@@ -1,50 +1,30 @@
 import {
   canonicalJson, normalizeObservationInstantToUtc,
-  type GroundedDifferenceEdge, type GroundedObservation, type PremiseGoal, type VariableBindings
+  type GroundedObservation, type PremiseGoal, type RelationalJoinSummary, type SynthesizedComponentSummary, type VariableBindings
 } from "@do-soul/alaya-protocol";
-import { matchesPremiseGoal, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
-import { buildComponentDeltaPairs } from "./task-evidence-reducer.js";
-import type { SynthesizedComponentSummary } from "./verifiable-answer-synthesis.js";
+import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 
 type Bindings = Readonly<VariableBindings>;
-type PremiseStatus = "witnessed" | "candidate";
+type DayWindow = readonly [string, string];
 export type RelationalComponent = Readonly<{
   summary: SynthesizedComponentSummary;
+  representative: GroundedObservation;
   viable: readonly GroundedObservation[];
   confirmed: readonly GroundedObservation[];
   confirmed_bindings: Bindings;
 }>;
 type GoalRow = Readonly<{
-  component_id: string;
-  effective_iso: string | null;
-  status: PremiseStatus;
-  bindings: Bindings;
+  component_id: string; status: "witnessed" | "candidate"; bindings: Bindings;
+  observation_ids: readonly string[]; windows: readonly DayWindow[]; missing_vars?: readonly string[];
 }>;
-type GoalRelation = Readonly<{ goal_id: string; join_vars: readonly string[]; rows: readonly GoalRow[] }>;
-
-export type RelationalJoinSummary = Readonly<{
-  goal_satisfaction: readonly Readonly<{
-    goal_id: string; status: PremiseStatus | "unwitnessed"; component_ids: readonly string[];
-  }>[];
-  joined_bindings: readonly Bindings[];
-  partial_bindings: readonly Readonly<{
-    goal_id: string; component_id: string; status: PremiseStatus; bindings: Bindings;
-  }>[];
-  goal_pair_day_delta: number | null;
-}>;
-
-export type ExtensiveSum = Readonly<{
-  unit: string;
-  total: number | null;
-  terms: readonly Readonly<{ component_id: string; canonical_key: string; value: number }>[];
-  distinctness: "delta_certified" | "e_quotient_distinct";
-}>;
+export type GoalRelation = Readonly<{ goal_id: string; join_vars: readonly string[]; rows: readonly GoalRow[] }>;
 
 export function mergeConsistentBindings(observations: readonly GroundedObservation[]): Bindings {
   const consistent = new Map<string, string>(), conflicted = new Set<string>();
   for (const { bindings } of observations) {
-    for (const [key, raw] of Object.entries(bindings ?? {})) {
-      const value = normalizeBindingValue(raw), previous = consistent.get(key);
+    for (const key of Object.keys(bindings ?? {})) {
+      const value = readJoinDomainValue(bindings, key), previous = consistent.get(key);
+      if (value === undefined) continue;
       if (previous !== undefined && previous !== value) conflicted.add(key);
       else consistent.set(key, value);
     }
@@ -53,9 +33,7 @@ export function mergeConsistentBindings(observations: readonly GroundedObservati
   return Object.fromEntries(consistent);
 }
 
-export function summarizePremiseJoin(
-  goals: readonly PremiseGoal[], components: readonly RelationalComponent[]
-): RelationalJoinSummary | null {
+export function summarizePremiseJoin(goals: readonly PremiseGoal[], components: readonly RelationalComponent[]) {
   if (goals.length === 0) return null;
   const counts = new Map<string, number>();
   for (const goal of goals) {
@@ -72,27 +50,61 @@ export function summarizePremiseJoin(
       : rows.length > 0 ? "candidate" as const : "unwitnessed" as const,
     component_ids: rows.map((row) => row.component_id)
   }));
-  const partialBindings = relations.flatMap(({ goal_id, join_vars, rows }) => rows
-    .filter((row) => join_vars.length > 0 && !(isCompleteWitness(row, join_vars) &&
-      solutions.some((bindings) => join_vars.every((key) => readJoinDomainValue(bindings, key) === readJoinDomainValue(row.bindings, key)))))
-    .map(({ component_id, status, bindings }) => ({ goal_id, component_id, status, bindings })));
-  const start = relations.length === 2 ? resolveUniqueWitnessedDay(relations[0]!) : null;
-  const end = relations.length === 2 ? resolveUniqueWitnessedDay(relations[1]!) : null;
-  return {
+  const partialBindings = relations.flatMap((relation) => relation.rows
+    .filter((row) => row.missing_vars !== undefined || (relation.join_vars.length > 0 && !participatesInJoin(row, relation, solutions)))
+    .map(({ component_id, status, bindings, missing_vars }) => ({
+      goal_id: relation.goal_id, component_id, status, bindings, ...(missing_vars === undefined ? {} : { missing_vars })
+    })));
+  const dayRange = hasSharedVariables && solutions.length === 0 ? null : resolveGoalDayRange(goals, relations, solutions);
+  const summary: RelationalJoinSummary = {
     goal_satisfaction: goalSatisfaction, joined_bindings: solutions, partial_bindings: partialBindings,
-    goal_pair_day_delta: start !== null && end !== null && (!hasSharedVariables || solutions.length > 0)
-      ? computeUtcCalendarDayDiff(start, end) : null
+    goal_pair_day_range: dayRange,
+    goal_pair_day_delta: dayRange !== null && dayRange[0] === dayRange[1] ? dayRange[0] : null
   };
+  return { summary, relations };
 }
 
-function resolveUniqueWitnessedDay(relation: GoalRelation): string | null {
-  const days = [...new Set(relation.rows
-    .filter((row) => row.status === "witnessed" && row.effective_iso !== null)
-    .flatMap((row) => {
-      const utc = normalizeObservationInstantToUtc(row.effective_iso!);
-      return utc === undefined ? [] : [`${utc.slice(0, 10)}T00:00:00Z`];
-    }))];
-  return days.length === 1 ? days[0]! : null;
+function participatesInJoin(row: GoalRow, relation: GoalRelation, solutions: readonly Bindings[]): boolean {
+  return isCompleteWitness(row, relation.join_vars) && solutions.some((bindings) => relation.join_vars.every(
+    (key) => readJoinDomainValue(bindings, key) === readJoinDomainValue(row.bindings, key)
+  ));
+}
+
+export function selectEndpointGoals(goals: readonly PremiseGoal[]): readonly [PremiseGoal, PremiseGoal] | null {
+  const starts = goals.filter((goal) => goal.endpoint_order === 0);
+  const ends = goals.filter((goal) => goal.endpoint_order === 1);
+  if (starts.length === 1 && ends.length === 1) return [starts[0]!, ends[0]!];
+  return goals.length === 2 ? [goals[0]!, goals[1]!] : null;
+}
+
+function resolveGoalDayRange(
+  goals: readonly PremiseGoal[], relations: readonly GoalRelation[], solutions: readonly Bindings[]
+): readonly [number, number] | null {
+  const endpoints = selectEndpointGoals(goals);
+  if (endpoints === null) return null;
+  const [start, end] = endpoints.map((goal) => {
+    const relation = relations.find((candidate) => candidate.goal_id === goal.goal_id)!;
+    const days = new Map<string, DayWindow>();
+    for (const row of relation.rows) {
+      if (row.status !== "witnessed" || (relation.join_vars.length > 0 && !participatesInJoin(row, relation, solutions))) continue;
+      for (const window of row.windows) days.set(canonicalJson(window), window);
+    }
+    return days.size === 1 ? [...days.values()][0] : undefined;
+  });
+  if (start === undefined || end === undefined) return null;
+  const min = computeUtcCalendarDayDiff(start[1], end[0]);
+  const max = computeUtcCalendarDayDiff(start[0], end[1]);
+  return min === null || max === null ? null : [min, max];
+}
+
+export function observationDayWindow(obs: GroundedObservation): DayWindow | null {
+  const reading = obs.temporal_reading;
+  const interval = reading.kind === "interval" ? reading : undefined;
+  const effective = obs.effective_at_iso && normalizeObservationInstantToUtc(obs.effective_at_iso);
+  const start = effective || (interval && normalizeObservationInstantToUtc(interval.start_iso));
+  const end = effective || (interval && normalizeObservationInstantToUtc(interval.end_iso));
+  if (!start || !end) return null;
+  return [`${start.slice(0, 10)}T00:00:00Z`, `${end.slice(0, 10)}T00:00:00Z`];
 }
 
 function buildGoalRelation(
@@ -100,14 +112,22 @@ function buildGoalRelation(
 ): GoalRelation {
   const rows: GoalRow[] = [];
   for (const { summary, viable, confirmed, confirmed_bindings } of components) {
-    const matches = (obs: GroundedObservation, bindings: Bindings): boolean =>
-      matchesPremiseGoal({ goal_ids: obs.goal_ids, bindings: { ...bindings, ...obs.bindings } }, goal, allGoals);
-    const witness = summary.qualification === "true" && confirmed.some((obs) => matches(obs, confirmed_bindings));
-    if (!witness && !viable.some((obs) => matches(obs, summary.bindings))) continue;
-    const bindings = witness ? confirmed_bindings : summary.bindings;
+    const evaluate = (obs: GroundedObservation, bindings: Bindings) =>
+      evaluatePremiseGoalRow({ ...obs, bindings: { ...bindings, ...obs.bindings } }, goal, allGoals);
+    const witnesses = summary.qualification === "true"
+      ? confirmed.filter((obs) => evaluate(obs, confirmed_bindings).status === "witnessed") : [];
+    const candidates = viable.map((obs) => ({ obs, match: evaluate(obs, summary.bindings) }))
+      .filter(({ match }) => match.status !== "unwitnessed");
+    if (witnesses.length === 0 && candidates.length === 0) continue;
+    const witnessed = witnesses.length > 0;
+    const bindings = witnessed ? confirmed_bindings : summary.bindings;
+    const missing = witnessed ? [] : [...new Set(candidates.flatMap(({ match }) => match.missing_output_vars))];
     rows.push({
-      component_id: summary.component_id, effective_iso: summary.effective_iso,
-      status: witness ? "witnessed" : "candidate", bindings: projectBindings(bindings, joinVars)
+      component_id: summary.component_id, status: witnessed ? "witnessed" : "candidate",
+      observation_ids: witnessed ? witnesses.map((obs) => obs.observation_id) : candidates.map(({ obs }) => obs.observation_id),
+      windows: witnesses.flatMap((obs) => { const days = observationDayWindow(obs); return days === null ? [] : [days]; }),
+      bindings: projectBindings(bindings, [...new Set([...joinVars, ...(goal.output_vars ?? [])])]),
+      ...(missing.length === 0 ? {} : { missing_vars: missing })
     });
   }
   return { goal_id: goal.goal_id, join_vars: joinVars, rows };
@@ -119,7 +139,7 @@ function joinWitnessedRelations(relations: readonly GoalRelation[]): readonly Bi
   const complete = relations.map(({ join_vars, rows }) => {
     const bindings = new Map<string, Bindings>();
     for (const row of rows) {
-      if (isCompleteWitness(row, join_vars)) bindings.set(canonicalJson(row.bindings), row.bindings);
+      if (isCompleteWitness(row, join_vars)) bindings.set(canonicalJson(projectBindings(row.bindings, join_vars)), projectBindings(row.bindings, join_vars));
     }
     return { vars: join_vars, tuples: [...bindings.values()] };
   }).sort((a, b) => a.tuples.length - b.tuples.length);
@@ -148,35 +168,6 @@ function projectBindings(bindings: Bindings, keys: readonly string[]): Bindings 
     const value = readJoinDomainValue(bindings, key);
     return value === undefined ? [] : [[key, value] as const];
   }));
-}
-
-export function groupExtensiveSums(
-  components: readonly SynthesizedComponentSummary[], certifiedDifferences: readonly GroundedDifferenceEdge[]
-): readonly ExtensiveSum[] {
-  const byUnit = new Map<string, SynthesizedComponentSummary[]>();
-  for (const comp of components) {
-    if (comp.superseded || comp.measure?.kind !== "extensive") continue;
-    const unit = comp.measure.unit.normalize("NFC").trim(), group = byUnit.get(unit) ?? [];
-    const duplicate = group.some((prior) =>
-      prior.canonical_key === comp.canonical_key &&
-      prior.measure?.value === comp.measure?.value &&
-      (prior.effective_iso?.slice(0, 10) ?? "") === (comp.effective_iso?.slice(0, 10) ?? "") &&
-      buildComponentDeltaPairs([prior, comp], certifiedDifferences).size === 0
-    );
-    if (duplicate) continue;
-    group.push(comp);
-    byUnit.set(unit, group);
-  }
-  const sums: ExtensiveSum[] = [];
-  for (const [unit, group] of byUnit) {
-    const terms = group.map(({ component_id, canonical_key, measure }) => ({ component_id, canonical_key, value: measure!.value }));
-    const total = terms.reduce((sum, term) => sum + term.value, 0);
-    const pairCount = group.length * (group.length - 1) / 2;
-    const deltaCertified = buildComponentDeltaPairs(group, certifiedDifferences).size === pairCount;
-    sums.push({ unit, total: Number.isFinite(total) ? total : null, terms,
-      distinctness: deltaCertified ? "delta_certified" : "e_quotient_distinct" });
-  }
-  return sums;
 }
 
 export function computeUtcCalendarDayDiff(earlierIso: string, laterIso: string): number | null {

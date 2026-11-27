@@ -2,9 +2,8 @@ import {
   GapLegalActionSchema, canonicalJson,
   type GapLegalAction, type GroundedObservation, type MissingDistinction,
   type ObservationReadTarget, type RoutableObservationReadTarget,
-  type SourceExposureDescriptor, type TaskContract
+  type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
-import { matchesPremiseGoal, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 
 const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}]+/gu;
 const HAN_RE = /\p{Script=Han}/u;
@@ -27,7 +26,7 @@ export type RouteCtx = Readonly<{
   queryTokens: readonly string[]; unreadByRoot: ReadonlyMap<string, readonly UnreadSpanLike[]>;
   exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>; exposedSlots: ReadonlySet<string>;
   exposureWorkspaces: readonly string[]; directoryEntries: readonly DirectoryClueLike[];
-  settledSet: ReadonlySet<string>; unaddressableClues: UnaddressableClue[]; stats: CorpusTokenStats;
+  isSettled: (action: GapLegalAction) => boolean; unaddressableClues: UnaddressableClue[]; stats: CorpusTokenStats;
 }>;
 
 export function tokenizeNeutral(text: string): readonly string[] {
@@ -105,7 +104,7 @@ export function selectRoutableActions(params: Readonly<{
   keySet: ReadonlySet<string>; route: RouteCtx;
 }>): Readonly<{ local: GapLegalAction | null; bridge: GapLegalAction | null }> {
   const { obs, distinction, anchorTokens, keySet, route } = params;
-  const { stats, directoryEntries, unreadByRoot, exposuresByPin, exposedSlots, exposureWorkspaces, settledSet, unaddressableClues } = route;
+  const { stats, directoryEntries, unreadByRoot, exposuresByPin, exposedSlots, exposureWorkspaces, isSettled, unaddressableClues } = route;
   const effectiveKeySet = new Set(filterDistinctive([...keySet], stats));
   const usable = anchorTokens.filter((t) => effectiveKeySet.has(t) || isDistinctiveInCorpus(t, stats));
   const dirHits: Array<{ action: GapLegalAction; score: number; index: number }> = [];
@@ -138,7 +137,7 @@ export function selectRoutableActions(params: Readonly<{
   }
   const localCandidates: GapLegalAction[] = distinction === "holder_attribution"
     ? [...adjList, ...openList, ...dirActions] : [...openList, ...dirActions, ...adjList];
-  const local = localCandidates.find((action) => !settledSet.has(computeActionKey(action))) ?? null;
+  const local = localCandidates.find((action) => !isSettled(action)) ?? null;
 
   let bridge: GapLegalAction | null = null;
   const needsCrossSourceBridge =
@@ -146,98 +145,9 @@ export function selectRoutableActions(params: Readonly<{
   if (anchorTokens.length > 0 && needsCrossSourceBridge) {
     const bridgeTokens = [...effectiveKeySet, ...anchorTokens.filter((t) => !effectiveKeySet.has(t))].slice(0, 6);
     const candidate = GapLegalActionSchema.parse({ kind: "bridge_recall", query_hint: bridgeTokens.join(" "), bridge_tokens: bridgeTokens });
-    if (!settledSet.has(computeActionKey(candidate))) bridge = candidate;
+    if (!isSettled(candidate)) bridge = candidate;
   }
   return { local, bridge };
-}
-
-/** Synthesizes explicit caller bridge hints, unwitnessed premise subgoals, and relational semi-join counterpart probes. */
-export function collectOpenScopeBridgeActions(params: Readonly<{
-  contract: TaskContract; observations: readonly GroundedObservation[]; scopeStatus: "open" | "exhausted_under_contract";
-  route: RouteCtx; bridgeHints?: readonly BridgeRecallHint[]; allowOpenScopeBridge?: boolean;
-}>): Readonly<{ urgent: readonly GapLegalAction[]; fallback: readonly GapLegalAction[] }> {
-  const { contract, observations, scopeStatus, route, bridgeHints, allowOpenScopeBridge } = params;
-  const confirmedObs = observations.filter((o) => o.subject_match === "true" && o.category_match === "true");
-  const allGoals = contract.premise_goals ?? [];
-  const joinCounts = new Map<string, number>();
-  for (const goal of allGoals) {
-    for (const v of new Set(goal.join_vars)) joinCounts.set(v, (joinCounts.get(v) ?? 0) + 1);
-  }
-  const sharedJoinVars = [...joinCounts.entries()].filter(([, c]) => c > 1).map(([v]) => v);
-  const unwitnessed = allGoals.filter((goal) => !confirmedObs.some((obs) =>
-    matchesPremiseGoal(obs, goal, allGoals) &&
-    (goal.join_vars ?? []).filter((v) => sharedJoinVars.includes(v)).every((v) => readJoinDomainValue(obs.bindings, v) !== undefined)
-  ));
-  const counterpartProbes = scopeStatus === "open" && sharedJoinVars.length > 0
-    ? buildSemiJoinCounterpartProbes(allGoals, sharedJoinVars, confirmedObs) : [];
-  const preferBridge = confirmedObs.length === 0 || unwitnessed.length > 0 || counterpartProbes.length > 0 ||
-    (sharedJoinVars.length > 0 && contract.objective.kind === "enumerate");
-  const urgent: GapLegalAction[] = [];
-  const fallback: GapLegalAction[] = [];
-  const addBridge = (queryHint: string, tokens: readonly string[]): void => {
-    if (queryHint.length === 0 || tokens.length === 0) return;
-    const action = GapLegalActionSchema.parse({ kind: "bridge_recall", query_hint: queryHint, bridge_tokens: tokens });
-    if (!route.settledSet.has(computeActionKey(action))) (preferBridge ? urgent : fallback).push(action);
-  };
-
-  if (scopeStatus === "open") {
-    for (const goal of unwitnessed) {
-      const focusTokens = [...new Set((goal.focus_tokens ?? []).map(normalizeBindingValue).filter(Boolean))];
-      const reqTokens = focusTokens.length > 0 ? [] : Object.values(goal.required_bindings ?? {}).flatMap(tokenizeNeutral).filter((t) => t !== "caller");
-      const tokens = [...new Set([...reqTokens, ...focusTokens])].slice(0, 8);
-      addBridge(tokens.join(" "), tokens);
-    }
-  }
-
-  for (const rawHint of bridgeHints ?? []) {
-    const toks = [...new Set(rawHint.bridge_tokens.flatMap((t) => tokenizeNeutral(t)))].slice(0, 12);
-    addBridge(rawHint.query_hint.trim(), toks);
-  }
-
-  if (scopeStatus === "open") {
-    for (const probe of counterpartProbes) addBridge(probe.join(" "), probe);
-  }
-
-  if (allowOpenScopeBridge === true && scopeStatus === "open" && route.queryTokens.length > 0) {
-    const distinctive = filterDistinctive(route.queryTokens, route.stats).slice(0, 8);
-    addBridge(distinctive.join(" "), distinctive);
-  }
-  return { urgent, fallback };
-}
-
-function buildSemiJoinCounterpartProbes(
-  allGoals: readonly NonNullable<TaskContract["premise_goals"]>[number][],
-  sharedJoinVars: readonly string[],
-  confirmedObs: readonly GroundedObservation[]
-): readonly (readonly string[])[] {
-  const valuesByGoal = allGoals.map((goal) => {
-    const set = new Set<string>();
-    for (const obs of confirmedObs) {
-      if (!matchesPremiseGoal(obs, goal, allGoals)) continue;
-      for (const jv of sharedJoinVars) {
-        const val = readJoinDomainValue(obs.bindings, jv);
-        if (val !== undefined) set.add(val);
-      }
-    }
-    return set;
-  });
-  const probes: string[][] = [];
-  for (let targetIdx = 0; targetIdx < allGoals.length; targetIdx += 1) {
-    const targetGoal = allGoals[targetIdx]!;
-    const targetSeen = valuesByGoal[targetIdx]!;
-    const actorTokens = Object.values(targetGoal.required_bindings ?? {}).flatMap(tokenizeNeutral).filter((t) => t !== "caller");
-    const unseenVals = new Set<string>();
-    valuesByGoal.forEach((otherSet, otherIdx) => {
-      if (otherIdx === targetIdx) return;
-      for (const v of otherSet) if (!targetSeen.has(v)) unseenVals.add(v);
-    });
-    for (const val of [...unseenVals].slice(0, 1)) {
-      const valTokens = tokenizeNeutral(val);
-      const combined = [...new Set([...actorTokens, ...valTokens, ...(targetGoal.focus_tokens ?? []).slice(0, 2)])].slice(0, 6);
-      if (combined.length >= 2) probes.push(combined);
-    }
-  }
-  return probes;
 }
 
 export function buildPinnedTarget(exposure: SourceExposureDescriptor, unread: UnreadSpanLike): RoutableObservationReadTarget {

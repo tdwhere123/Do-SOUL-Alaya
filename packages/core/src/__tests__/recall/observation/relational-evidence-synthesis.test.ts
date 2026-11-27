@@ -7,9 +7,13 @@ import {
 import { catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 type ObservationFields = Pick<GroundedObservationInput,
-  "bindings" | "goal_ids" | "measure" | "state_value" | "effective_at_iso" | "supersedes_observation_id">;
+  "bindings" | "goal_ids" | "measure" | "state_value" | "effective_at_iso" | "supersedes_observation_id" |
+  "canonical_key" | "realization_state" | "support_role">;
 
-function observation(id: string, fields: ObservationFields, intervalEnd?: string, recordedAt?: string) {
+function observation(
+  id: string, fields: Omit<ObservationFields, "realization_state"> & Partial<Pick<ObservationFields, "realization_state">>,
+  intervalEnd?: string, recordedAt?: string, intervalStart?: string
+) {
   const quote = `Observation ${id}`;
   const exposure = { ...makeExp(id, `${quote} at the stated time.`), ...(recordedAt === undefined ? {} : { recorded_at: recordedAt }) };
   const catalog = catWith(exposure, [quote, "at the stated time"]);
@@ -19,7 +23,7 @@ function observation(id: string, fields: ObservationFields, intervalEnd?: string
     mention_span_id: requireHostSpan(catalog, quote).span_id,
     subject_match: "true", category_match: "true", realization_state: "realized_current",
     temporal_reading: intervalEnd === undefined ? { kind: "undated" } : {
-      kind: "interval", start_iso: intervalEnd, end_iso: intervalEnd, time_span_id: requireHostSpan(catalog, "at the stated time").span_id
+      kind: "interval", start_iso: intervalStart ?? intervalEnd, end_iso: intervalEnd, time_span_id: requireHostSpan(catalog, "at the stated time").span_id
     },
     ...fields
   });
@@ -102,6 +106,18 @@ describe("relational evidence synthesis", () => {
     expect(summary.relational_join?.joined_bindings).toEqual([]);
     expect(summary.relational_join?.partial_bindings).toHaveLength(6);
   });
+
+  it("excludes an explicit scope contradiction from all premise support", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: [{ goal_id: "target", required_bindings: { domain_scope: "scope_a" } }]
+    };
+    const obs = observation("scope-b", { goal_ids: ["target"], bindings: { domain_scope: "scope_b" } });
+    const { summary, reduction } = synthesize({ contract, observations: [obs] });
+    expect(summary.disqualified_mentions).toMatchObject([{ observation_id: "scope-b", reason: "scope_conflict" }]);
+    expect(summary.abstention_guard).toBe("abstain_only_disqualified_mentions");
+    expect(reduction.observed_count_bounds.max).toBe(0);
+  });
 });
 
 describe("bound temporal coordinates", () => {
@@ -163,6 +179,29 @@ describe("bound temporal coordinates", () => {
       ]
     }).summary;
     expect(degenSynth.relational_join?.joined_bindings).toEqual([]);
+  });
+
+  it("uses declared endpoints and preserves a scheduled interval's date range", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }), allowed_realization_states: ["realized_current", "planned_or_hypothetical"],
+      premise_goals: [
+        { goal_id: "anchor" }, { goal_id: "end", endpoint_order: 1 }, { goal_id: "start", endpoint_order: 0 }
+      ]
+    };
+    const observations = [
+      observation("anchor", { goal_ids: ["anchor"], support_role: "inference_anchor" }),
+      observation("start", { goal_ids: ["start"], support_role: "prerequisite" }, "2023-04-01T00:00:00Z"),
+      observation("end", { goal_ids: ["end"], realization_state: "planned_or_hypothetical" },
+        "2023-05-31T00:00:00Z", "2023-06-01T00:00:00Z", "2023-05-01T00:00:00Z")
+    ];
+    const { summary, reduction } = synthesize({ contract, observations });
+    expect(summary.relational_join).toMatchObject({ goal_pair_day_delta: null, goal_pair_day_range: [30, 60] });
+    expect(summary.confirmed_components[2]?.support_role).toBe("scheduled");
+    const prompt = formatVerifiableEvidencePromptBlock(summary, reduction);
+    expect(prompt).toContain("goal_pair_day_range=[30, 60]");
+    expect(prompt).toContain("[QUALIFIED:SCHEDULED]");
+    expect(prompt).toContain("[QUALIFIED:INFERENCE_ANCHOR]");
+    expect(prompt).toContain("[QUALIFIED:PREREQUISITE]");
   });
 });
 
@@ -226,5 +265,57 @@ describe("typed observation measures", () => {
     expect(summary.ordered_state_revisions.map(({ observation_id, superseded }) => [observation_id, superseded]))
       .toEqual([["old", true], ["current", false]]);
     expect(formatVerifiableEvidencePromptBlock(summary, reduction)).toContain('"superseded":true');
+  });
+
+  it("deduplicates restatements and bounds possible batch membership", () => {
+    const contract = contractFor({ kind: "exact_count" });
+    const day1 = "2023-01-01T00:00:00Z", day2 = "2023-01-02T00:00:00Z", day3 = "2023-01-03T00:00:00Z";
+    const batch = (id: string, value: number, day: string) => observation(id, {
+      canonical_key: `batch-${value}`, measure: { kind: "extensive", unit: "items", value, state_key: "count_x" }
+    }, day);
+    const single = (day?: string) => observation("item_alpha", {
+      measure: { kind: "extensive", unit: "items", value: 1, basis: "singular_instance", state_key: "count_x" }
+    }, day);
+    const first = batch("d1:R01", 17, day1), restatement = batch("d2:R01", 17, day1), second = batch("d2:R02", 5, day2);
+    const result = (observations: readonly ReturnType<typeof observation>[]) => synthesize({ contract, observations }).summary.extensive_sums[0];
+    expect(result([first, restatement])).toMatchObject({
+      total: 17, lower_bound: 17, upper_bound: 17, distinctness: "restatement_deduped", certified_complete: false
+    });
+    expect(result([first, restatement, second, single(day3)])).toMatchObject({
+      total: 23, lower_bound: 23, upper_bound: 23, state_key: "count_x"
+    });
+    expect(result([first, second, single(day1)])).toMatchObject({ total: 22, lower_bound: 22, upper_bound: 23 });
+    expect(result([first, second, single()])).toMatchObject({ total: 22, lower_bound: 22, upper_bound: 23 });
+    const singleOnDay1 = single(day1);
+    const diff: GroundedDifferenceEdge = {
+      edge_id: "batch-exclusion", left_observation_id: first.observation_id, right_observation_id: singleOnDay1.observation_id,
+      supporting_spans: [first.mention_span, singleOnDay1.mention_span], epistemic_status: "structural_exact"
+    };
+    expect(synthesize({ contract, observations: [first, second, singleOnDay1], difference_edges: [diff] }).summary.extensive_sums[0])
+      .toMatchObject({ total: 23, lower_bound: 23, upper_bound: 23 });
+  });
+
+  it("resolves independent intensive dimensions without overwriting the primary state", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "latest" }), premise_goals: [{ goal_id: "primary" }]
+    };
+    const old = observation("old-primary", {
+      goal_ids: ["primary"], state_value: "$350,000", measure: { value: 350_000, unit: "USD", kind: "intensive", state_key: "state_x" }
+    }, "2023-04-01T00:00:00Z", "2023-07-01T00:00:00Z");
+    const current = observation("current-primary", {
+      goal_ids: ["primary"], state_value: "$400,000", measure: { value: 400_000, unit: "USD", kind: "intensive", state_key: "state_x" },
+      supersedes_observation_id: old.observation_id
+    }, "2023-04-20T00:00:00Z");
+    const side = observation("side", {
+      state_value: "$15,000", measure: { value: 15_000, unit: "USD", kind: "intensive", state_key: "state_y" }
+    }, "2023-06-01T00:00:00Z");
+    const { summary, reduction } = synthesize({ contract, observations: [old, current, side] });
+    expect(summary.intensive_state_resolutions).toMatchObject([
+      { state_key: "state_x", numeric_value: 400_000, superseded_observation_ids: ["old-primary"] },
+      { state_key: "state_y", numeric_value: 15_000, superseded_observation_ids: [] }
+    ]);
+    expect(summary.latest_active_component?.numeric_value).toBe(400_000);
+    expect(summary.numeric_component_sum).toBeNull();
+    expect(formatVerifiableEvidencePromptBlock(summary, reduction)).toContain('resolved_state state_key="state_x" value="$400,000"');
   });
 });
