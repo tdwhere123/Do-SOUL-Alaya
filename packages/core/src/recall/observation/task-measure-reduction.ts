@@ -22,6 +22,11 @@ export function parsePureCardinalState(raw: string | undefined): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
+function normalizeExtensiveUnitKey(unit: string): string {
+  if (!/^[a-z][a-z-]{3,}$/u.test(unit) || /(?:ss|us|is)$/u.test(unit) || !unit.endsWith("s")) return unit;
+  return unit.endsWith("ies") && unit.length >= 5 ? `${unit.slice(0, -3)}y` : unit.slice(0, -1);
+}
+
 export function groupExtensiveSums(
   components: readonly RelationalComponent[],
   differences: readonly GroundedDifferenceEdge[], scopeComplete: boolean
@@ -40,7 +45,7 @@ export function groupExtensiveSums(
     if (component.qualification !== "true" || component.superseded || component.measure?.kind !== "extensive") continue;
     const { measure } = component;
     const unit = measure.unit.normalize("NFC").trim();
-    const key = canonicalJson([unit, measure.state_key ?? ""]);
+    const key = canonicalJson([normalizeExtensiveUnitKey(unit), measure.state_key ?? ""]);
     const bucket = buckets.get(key) ?? [];
     const quote = component.representative_quote.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
     bucket.push({

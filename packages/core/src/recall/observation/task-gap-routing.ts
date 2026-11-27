@@ -104,16 +104,21 @@ export function directoryEntrySignature(entry: DirectoryClueLike, workspaceId: s
   if (entry.statement_ids !== undefined && entry.statement_ids.length > 0) {
     return canonicalJson([workspaceId, "stmt", [...new Set(entry.statement_ids.map((id) => id.trim()).filter(Boolean))].sort()]);
   }
-  const line = entry.line.normalize("NFKC").toLowerCase().trim().replace(/^\[?r\d+\]?\s*[:|\-]?\s*/iu, "");
-  return line.length === 0 ? undefined : canonicalJson([workspaceId, "line", line]);
+  const raw = entry.line.normalize("NFKC").toLowerCase().trim()
+    .replace(/^\[?r\d+\]?\s*[:|\-]?\s*/iu, "")
+    .replace(/(?:\u2026|\.{3})\s*$/u, "")
+    .trim();
+  if (raw.length === 0) return undefined;
+  const parts = raw.includes(";") ? raw.split(/\s*;\s*/u).filter((p) => p.length >= 12).sort() : [];
+  return parts.length >= 2 ? canonicalJson([workspaceId, "clauses", parts]) : canonicalJson([workspaceId, "line", raw]);
 }
 
 export function isDirectoryQuoteAlreadyExposed(
   entry: DirectoryClueLike, workspaceId: string, exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
 ): boolean {
   const normalize = (value: string): string => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
-  const quote = normalize(entry.opening_quote ?? "");
-  if (quote.length < 24) return false;
+  const quote = normalize(entry.opening_quote ?? "").replace(/(?:\u2026|\.{3})\s*$/u, "").trim();
+  if (quote.length < 18) return false;
   for (const exposures of exposuresByPin.values()) {
     if (exposures.some((exposure) => exposure.workspace_id === workspaceId && normalize(exposure.text).includes(quote))) return true;
   }

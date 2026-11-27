@@ -55,7 +55,7 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
       opportunities.push({
         obligation: discovery?.gap_id ?? canonicalJson(["bridge_hint", index]), action,
         cited: [], distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT,
-        incidence: urgentHint ? 0.91 : openDiscoveryNeeded ? Math.max(0.82, 0.88 - index * 0.01) : 0.60,
+        incidence: urgentHint ? Math.max(0.83, 0.91 - index * 0.02) : openDiscoveryNeeded ? Math.max(0.82, 0.88 - index * 0.01) : 0.60,
         tieScore: Math.max(0, 10 - index)
       });
     }

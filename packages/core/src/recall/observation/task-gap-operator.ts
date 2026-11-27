@@ -118,7 +118,7 @@ function planUnsettledActions(
   const residual = collectResidualObservationGaps(input, stats, queryTokens);
   const operands = scoreOperandActions({ contract, reduction: input.reduction, route, observations: input.observations,
     hints: input.bridge_hints, allowOpenScopeBridge: input.allow_open_scope_bridge });
-  const residualOps = scoreResidualActions(route, residual);
+  const residualOps = scoreResidualActions(route, residual, operands.hasTargetedProbe);
   const specific = [...residualOps, ...operands.opportunities];
   const navigation = collectScoredUnreadAndDirectoryGaps(input, contract, route, operands.hasTargetedProbe)
     .map(({ action, incidence, tieScore }) => ({
@@ -134,7 +134,7 @@ function directoryQueryTokens(contract: TaskContract): string[] {
 }
 
 function scoreResidualActions(
-  route: RouteCtx, residual: ReturnType<typeof collectResidualObservationGaps>
+  route: RouteCtx, residual: ReturnType<typeof collectResidualObservationGaps>, hasTargetedProbe: boolean
 ): ObservationOpportunity[] {
   const result: ObservationOpportunity[] = [];
   for (const { items, local, bridge, weight } of [
@@ -146,10 +146,13 @@ function scoreResidualActions(
     for (const [incidence, selected] of [[local, actions.local], [bridge, actions.bridge]] as const) {
       for (const { item, action } of selected) {
         const { obs } = item;
+        const cappedIncidence = action.kind === "open_directory_entry" && hasTargetedProbe ? Math.min(incidence, 0.8) : incidence;
         const obligation = action.kind === "open_at" || action.kind === "adjacent_turns"
           ? canonicalJson(["carrier_residual", obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest])
-          : canonicalJson(["obs_residual", obs.observation_id]);
-        result.push({ obligation, action, cited: item.cited, distinction: item.distinction, disagreement: item.disagreement, incidence, weight });
+          : action.kind === "open_directory_entry"
+            ? canonicalJson(["dir_residual", action.target])
+            : canonicalJson(["obs_residual", obs.observation_id]);
+        result.push({ obligation, action, cited: item.cited, distinction: item.distinction, disagreement: item.disagreement, incidence: cappedIncidence, weight });
       }
     }
   }

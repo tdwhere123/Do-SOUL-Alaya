@@ -371,6 +371,12 @@ describe("typed observation measures", () => {
         supporting_spans: [left.mention_span, right.mention_span], epistemic_status: "structural_exact"
       })));
     expect(synthesize({ contract, observations, difference_edges }).summary.extensive_sums[0]?.distinctness).toBe("delta_certified");
+    const inflected = [
+      observation("batch-17", { measure: { value: 17, unit: "items", kind: "extensive", state_key: "count" } }, "2023-05-21T00:00:00Z"),
+      observation("batch-5", { measure: { value: 5, unit: "items", kind: "extensive", state_key: "count" } }, "2023-05-28T00:00:00Z"),
+      observation("single-1", { measure: { value: 1, unit: "item", kind: "extensive", basis: "singular_instance", state_key: "count" } }, "2023-05-30T00:00:00Z")
+    ];
+    expect(synthesize({ contract, observations: inflected }).summary.extensive_sums).toMatchObject([{ total: 23, lower_bound: 23, upper_bound: 23 }]);
   });
 
   it("refuses intensive and mixed-unit sums while reporting each extensive unit separately", () => {

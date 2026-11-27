@@ -40,8 +40,13 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
     const expr = synthesis.numeric_component_terms.map((t) => `${t.value} (${t.canonical_key})`).join(" + ");
     lines.push(`deterministic_numeric_sum=${synthesis.numeric_component_sum} [${expr}]`);
   }
+  const byCompId = new Map([...synthesis.confirmed_components, ...synthesis.candidate_components].map((c) => [c.component_id, c]));
   for (const state of synthesis.intensive_state_resolutions) {
-    lines.push(`resolved_state state_key=${JSON.stringify(state.state_key)} value=${JSON.stringify(state.value)} date=${state.effective_iso?.slice(0, 10) ?? "undated"} status=${state.status} superseded_count=${state.superseded_observation_ids.length} quote=${JSON.stringify(state.representative_quote)}`);
+    const comp = byCompId.get(state.active_component_id);
+    const timeTag = comp?.resolved_interval !== null && comp?.resolved_interval !== undefined
+      ? `date=${state.effective_iso?.slice(0, 10) ?? "undated"}`
+      : `utterance_date=${state.recorded_at?.slice(0, 10) ?? "undated"}`;
+    lines.push(`resolved_state state_key=${JSON.stringify(state.state_key)} value=${JSON.stringify(state.value)} ${timeTag} status=${state.status} superseded_count=${state.superseded_observation_ids.length} quote=${JSON.stringify(state.representative_quote)}`);
   }
   for (const { unit, total, terms, distinctness, lower_bound, upper_bound, state_key } of synthesis.extensive_sums) {
     const bounds = lower_bound === upper_bound ? "" : ` bounds=${lower_bound}..${upper_bound}`;
@@ -69,7 +74,10 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
   }
   const latest = synthesis.latest_active_component;
   if (latest !== null) {
-    lines.push(`latest_observed_state=${JSON.stringify(latest.state_values[0] ?? latest.canonical_key)} date=${latest.effective_iso?.slice(0, 10) ?? "undated"} quote=${JSON.stringify(latest.representative_quote)}`);
+    const latestTimeTag = latest.resolved_interval !== null
+      ? `date=${latest.effective_iso?.slice(0, 10) ?? "undated"}`
+      : `utterance_date=${latest.recorded_at?.slice(0, 10) ?? "undated"}`;
+    lines.push(`latest_observed_state=${JSON.stringify(latest.state_values[0] ?? latest.canonical_key)} ${latestTimeTag} quote=${JSON.stringify(latest.representative_quote)}`);
   }
   if (synthesis.span_days_earliest_to_latest !== null && synthesis.consecutive_date_deltas.length > 0) {
     const deltas = synthesis.consecutive_date_deltas.map((d) =>
