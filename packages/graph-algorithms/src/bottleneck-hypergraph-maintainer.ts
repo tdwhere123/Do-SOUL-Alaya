@@ -37,7 +37,9 @@ interface AndRuleEntry {
   readonly to: number;
   cap: number;
   mu: number;
-  readonly tiedMinima: Set<number>;
+  readonly heap: Int32Array;
+  readonly posInHeap: Int32Array;
+  readonly slotGrades: Float64Array;
 }
 
 interface AxiomEntry {
@@ -51,7 +53,7 @@ type EdgeRef =
   | { readonly kind: "and"; readonly idx: number }
   | { readonly kind: "axiom"; readonly idx: number };
 
-/** Algorithm B: monotonic hypergraph maintainer with tied-minima watcher sets (Theorem 3.4). */
+/** Algorithm B: monotonic hypergraph maintainer with per-AND-edge indexed binary min-heaps (Lemma 1.1(3)). */
 export class MonotonicHypergraphMaintainer {
   public readonly top: number;
   private readonly nodeIds: string[] = [];
@@ -66,7 +68,8 @@ export class MonotonicHypergraphMaintainer {
   private readonly directEdges: DirectRuleEntry[] = [];
   private readonly andEdges: AndRuleEntry[] = [];
   private readonly axioms: AxiomEntry[] = [];
-  private readonly andWatchersByNode: Set<number>[] = [];
+  private readonly andIdxByPremise: number[][] = [];
+  private readonly andSlotByPremise: number[][] = [];
   private readonly edgeRefByStructAndId = new Map<string, EdgeRef>();
   private readonly edgeRefsByUserId = new Map<string, EdgeRef[]>();
   private anonymousEdgeCounter = 0;
@@ -97,7 +100,7 @@ export class MonotonicHypergraphMaintainer {
       }
     }
     if (input.edges !== undefined) {
-      for (const edge of input.edges) this.registerEdge(edge);
+      this.registerEdgesBatch(input.edges);
     }
     this.propagate();
   }
@@ -137,7 +140,8 @@ export class MonotonicHypergraphMaintainer {
       this.witnessesArr.push(undefined);
       this.inQueue.push(0);
       this.directByPremise.push([]);
-      this.andWatchersByNode.push(new Set<number>());
+      this.andIdxByPremise.push([]);
+      this.andSlotByPremise.push([]);
     }
   }
 
@@ -162,7 +166,7 @@ export class MonotonicHypergraphMaintainer {
   }
 
   public addEdges(edges: readonly BottleneckHyperedge[], options?: { readonly propagate?: boolean }): void {
-    for (const edge of edges) this.registerEdge(edge);
+    this.registerEdgesBatch(edges);
     if (options?.propagate !== false) this.propagate();
   }
 
@@ -172,6 +176,16 @@ export class MonotonicHypergraphMaintainer {
     const nextCap = requireGrade(newStrength, this.top);
     for (const ref of refs) this.upgradeEdgeRef(ref, nextCap);
     if (options?.propagate !== false) this.propagate();
+  }
+
+  private registerEdgesBatch(edges: readonly BottleneckHyperedge[]): void {
+    // Counterexample C02: merge 0-premise axioms before non-empty edges heapify initial premise grades.
+    const deferred: BottleneckHyperedge[] = [];
+    for (const edge of edges) {
+      if (edge.kind === "and" && edge.from.length === 0) this.registerEdge(edge);
+      else deferred.push(edge);
+    }
+    for (const edge of deferred) this.registerEdge(edge);
   }
 
   private upgradeEdgeRef(ref: EdgeRef, nextCap: number): void {
@@ -209,49 +223,92 @@ export class MonotonicHypergraphMaintainer {
           premises: [this.nodeIds[p]!]
         });
       }
-      this.notifyAndWatchers(p, val);
+      this.notifyAndEdges(p, val);
     }
     this.queue.length = 0;
     this.queueHead = 0;
   }
 
-  private notifyAndWatchers(p: number, val: number): void {
-    const watchers = this.andWatchersByNode[p]!;
-    if (watchers.size === 0) return;
-    for (const andIdx of [...watchers]) {
-      const entry = this.andEdges[andIdx]!;
-      if (val <= entry.mu) continue;
-      watchers.delete(andIdx);
-      entry.tiedMinima.delete(p);
-      this.watcherRemovals += 1;
-      if (entry.tiedMinima.size === 0) {
-        this.rescanAndRule(andIdx, entry);
+  private notifyAndEdges(p: number, val: number): void {
+    const edgeIndices = this.andIdxByPremise[p]!;
+    const slotIndices = this.andSlotByPremise[p]!;
+    for (let i = 0; i < edgeIndices.length; i += 1) {
+      const entry = this.andEdges[edgeIndices[i]!]!;
+      const slotIdx = slotIndices[i]!;
+      if (val <= entry.slotGrades[slotIdx]!) continue;
+      entry.slotGrades[slotIdx] = val;
+      this.siftDownAndHeap(entry, entry.posInHeap[slotIdx]!);
+      const nextMu = entry.slotGrades[entry.heap[0]!]!;
+      if (nextMu > entry.mu) {
+        entry.mu = nextMu;
+        this.relaxAndRule(entry);
       }
     }
   }
 
-  private rescanAndRule(andIdx: number, entry: AndRuleEntry): void {
-    this.edgeRescans += 1;
-    let minVal = Number.POSITIVE_INFINITY;
-    for (const p of entry.premises) {
+  private heapifyAndRule(andIdx: number, entry: AndRuleEntry): void {
+    const { premises, heap, posInHeap, slotGrades } = entry;
+    const len = premises.length;
+    for (let s = 0; s < len; s += 1) {
+      const p = premises[s]!;
       this.premiseInspections += 1;
-      const v = this.valuesArr[p]!;
-      if (v < minVal) minVal = v;
+      slotGrades[s] = this.valuesArr[p]!;
+      heap[s] = s;
+      posInHeap[s] = s;
+      this.andIdxByPremise[p]!.push(andIdx);
+      this.andSlotByPremise[p]!.push(s);
     }
-    entry.mu = minVal;
-    for (const p of entry.premises) {
-      if (this.valuesArr[p]! === minVal) {
-        entry.tiedMinima.add(p);
-        this.andWatchersByNode[p]!.add(andIdx);
-      }
+    for (let pos = (len >> 1) - 1; pos >= 0; pos -= 1) {
+      this.siftDownAndHeap(entry, pos);
     }
+    entry.mu = slotGrades[heap[0]!]!;
     this.relaxAndRule(entry);
+  }
+
+  private siftDownAndHeap(entry: AndRuleEntry, startPos: number): void {
+    const { heap, posInHeap, slotGrades, premises } = entry;
+    const len = heap.length;
+    let pos = startPos;
+    const movingSlot = heap[pos]!;
+    const movingGrade = slotGrades[movingSlot]!;
+    const movingNode = premises[movingSlot]!;
+    while (true) {
+      const left = pos * 2 + 1;
+      if (left >= len) break;
+      const right = left + 1;
+      let smallestPos = left;
+      let smallestSlot = heap[left]!;
+      let smallestGrade = slotGrades[smallestSlot]!;
+      let smallestNode = premises[smallestSlot]!;
+      this.premiseInspections += 1;
+      if (right < len) {
+        this.premiseInspections += 1;
+        const rightSlot = heap[right]!;
+        const rightGrade = slotGrades[rightSlot]!;
+        const rightNode = premises[rightSlot]!;
+        if (rightGrade < smallestGrade || (rightGrade === smallestGrade && rightNode < smallestNode)) {
+          smallestPos = right;
+          smallestSlot = rightSlot;
+          smallestGrade = rightGrade;
+          smallestNode = rightNode;
+        }
+      }
+      if (movingGrade < smallestGrade || (movingGrade === smallestGrade && movingNode <= smallestNode)) {
+        break;
+      }
+      heap[pos] = smallestSlot;
+      posInHeap[smallestSlot] = pos;
+      pos = smallestPos;
+    }
+    heap[pos] = movingSlot;
+    posInHeap[movingSlot] = pos;
   }
 
   private relaxAndRule(entry: AndRuleEntry): void {
     if (entry.mu < 0) return;
     const candidate = Math.min(entry.cap, entry.mu);
     this.relaxations += 1;
+    if (candidate <= this.valuesArr[entry.to]!) return;
     this.raiseNode(entry.to, candidate, {
       kind: "rule",
       ruleId: entry.ruleId,
@@ -295,9 +352,8 @@ export class MonotonicHypergraphMaintainer {
       return;
     }
     const ruleId = edge.id ?? `inc#${this.anonymousEdgeCounter++}`;
-    let ref: EdgeRef;
     if (edge.kind === "and" && premises.length === 0) {
-      ref = { kind: "axiom", idx: this.axioms.length };
+      const ref: EdgeRef = { kind: "axiom", idx: this.axioms.length };
       this.axioms.push({ ruleId, to, cap });
       this.trackEdgeRef(edge.id, compositeKey, ref);
       this.raiseNode(to, cap, { kind: "rule", ruleId, grade: cap, premises: [] });
@@ -306,10 +362,19 @@ export class MonotonicHypergraphMaintainer {
     if (edge.kind === "or" && premises.length === 0) return;
     if (edge.kind === "and") {
       const idx = this.andEdges.length;
-      const entry: AndRuleEntry = { ruleId, premises, to, cap, mu: -1, tiedMinima: new Set<number>() };
+      const entry: AndRuleEntry = {
+        ruleId,
+        premises,
+        to,
+        cap,
+        mu: -1,
+        heap: new Int32Array(premises.length),
+        posInHeap: new Int32Array(premises.length),
+        slotGrades: new Float64Array(premises.length)
+      };
       this.andEdges.push(entry);
       this.trackEdgeRef(edge.id, compositeKey, { kind: "and", idx });
-      this.rescanAndRule(idx, entry);
+      this.heapifyAndRule(idx, entry);
       return;
     }
     const idx = this.directEdges.length;

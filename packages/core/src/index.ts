@@ -342,3 +342,11 @@ export {
   verifyDecodedDeliveryEvidence,
   type VerifyDecodedDeliveryEvidenceInput
 } from "./recall/observation/delivery-receipt-verifier.js";
+export {
+  completePackWithBudgetSlack,
+  resolveDeterministicSubjectMatch,
+  type CompletePackWithBudgetSlackInput,
+  type CompletePackWithBudgetSlackResult,
+  type ResolveDeterministicSubjectMatchInput,
+  type SubjectMatchDecision
+} from "./recall/observation/pack-budget-slack-completion.js";

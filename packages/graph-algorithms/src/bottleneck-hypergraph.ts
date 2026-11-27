@@ -1,4 +1,4 @@
-import { createFrontier, type PriorityFrontier } from "./bottleneck-hypergraph-frontier.js";
+import { BUCKET_MAX_TOP, createFrontier, type PriorityFrontier } from "./bottleneck-hypergraph-frontier.js";
 
 export type BottleneckHyperedge =
   | { readonly id?: string; readonly kind: "unary"; readonly from: string; readonly to: string; readonly strength: number }
@@ -55,9 +55,12 @@ export function solveBottleneckHypergraph(input: BottleneckHypergraphInput): Bot
   const tentative = new Float64Array(n).fill(-1);
   const settled = new Uint8Array(n);
   const witnesses = new Array<BottleneckWitness | undefined>(n);
-  const frontier = createFrontier(top);
   const seedGrades = collectNormalizedSeeds(nodes.indexById, input.seeds, top);
   const rules = normalizeRules(nodes.indexById, input.edges, top);
+  const frontier = createFrontier(
+    top,
+    top > BUCKET_MAX_TOP ? collectActiveGrades(seedGrades, rules) : undefined
+  );
   const outgoing = buildOutgoingIndex(n, rules);
   const remaining = new Int32Array(rules.length);
   const orEvaluated = new Uint8Array(rules.length);
@@ -170,6 +173,13 @@ export function normalizeRules(
     });
   }
   return rules;
+}
+
+function collectActiveGrades(seeds: ReadonlyMap<number, number>, rules: readonly NormalizedRule[]): number[] {
+  const grades: number[] = [];
+  for (const grade of seeds.values()) grades.push(grade);
+  for (const rule of rules) grades.push(rule.capacity);
+  return grades;
 }
 
 function buildOutgoingIndex(n: number, rules: readonly NormalizedRule[]): number[][] {

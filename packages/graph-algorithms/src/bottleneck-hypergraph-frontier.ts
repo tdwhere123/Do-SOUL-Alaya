@@ -5,25 +5,60 @@ export interface PriorityFrontier {
   popValid(tentative: Float64Array, settled: Uint8Array): { readonly node: number; readonly grade: number } | undefined;
 }
 
-const BUCKET_MAX_TOP = 4096;
+export const BUCKET_MAX_TOP = 4096;
 
-export function createFrontier(top: number): PriorityFrontier {
-  return top <= BUCKET_MAX_TOP ? createBucketFrontier(top) : createHeapFrontier();
+/** Creates an exact bucketed frontier using dense range [0..top] or sparse coordinate compression (Lemma 1.1(2)). */
+export function createFrontier(top: number, activeGrades?: readonly number[]): PriorityFrontier {
+  if (top <= BUCKET_MAX_TOP) {
+    return createRankBucketFrontier(top + 1, (g) => g, (r) => r);
+  }
+  const uniqueGrades = deduplicateSortedGrades(activeGrades ?? []);
+  const rankByGrade = new Map<number, number>();
+  for (let r = 0; r < uniqueGrades.length; r += 1) {
+    rankByGrade.set(uniqueGrades[r]!, r);
+  }
+  return createRankBucketFrontier(
+    uniqueGrades.length,
+    (grade) => {
+      const rank = rankByGrade.get(grade);
+      if (rank === undefined) {
+        throw new RangeError(`grade ${grade} missing from active bottleneck coordinate set`);
+      }
+      return rank;
+    },
+    (rank) => uniqueGrades[rank]!
+  );
 }
 
-function createBucketFrontier(top: number): PriorityFrontier {
-  const buckets: number[][] = Array.from({ length: top + 1 }, () => []);
-  let cursor = top;
+function deduplicateSortedGrades(rawGrades: readonly number[]): number[] {
+  if (rawGrades.length === 0) return [];
+  const sorted = [...rawGrades].sort((a, b) => a - b);
+  const unique: number[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const val = sorted[i]!;
+    if (val !== unique[unique.length - 1]) unique.push(val);
+  }
+  return unique;
+}
+
+function createRankBucketFrontier(
+  bucketCount: number,
+  rankOf: (grade: number) => number,
+  gradeOf: (rank: number) => number
+): PriorityFrontier {
+  const buckets: number[][] = Array.from({ length: bucketCount }, () => []);
+  let cursor = -1;
   const peekValid = (tentative: Float64Array, settled: Uint8Array) => {
     while (cursor >= 0) {
+      const grade = gradeOf(cursor);
       const bucket = buckets[cursor]!;
       while (bucket.length > 0) {
         const node = bucket[bucket.length - 1]!;
-        if (settled[node] === 1 || tentative[node] !== cursor) {
+        if (settled[node] === 1 || tentative[node] !== grade) {
           bucket.pop();
           continue;
         }
-        return { node, grade: cursor };
+        return { node, grade };
       }
       cursor -= 1;
     }
@@ -35,106 +70,23 @@ function createBucketFrontier(top: number): PriorityFrontier {
       for (let u = 0; u < tentative.length; u += 1) {
         const grade = tentative[u]!;
         if (grade >= 0) {
-          buckets[grade]!.push(u);
-          if (grade > cursor) cursor = grade;
+          const rank = rankOf(grade);
+          buckets[rank]!.push(u);
+          if (rank > cursor) cursor = rank;
           pushes += 1;
         }
       }
       return { pushes, comparisons: 0 };
     },
     push(node: number, grade: number): void {
-      buckets[grade]!.push(node);
-      if (grade > cursor) cursor = grade;
+      const rank = rankOf(grade);
+      buckets[rank]!.push(node);
+      if (rank > cursor) cursor = rank;
     },
     peekValid,
     popValid(tentative: Float64Array, settled: Uint8Array) {
       const topEntry = peekValid(tentative, settled);
-      if (topEntry !== undefined) buckets[topEntry.grade]!.pop();
-      return topEntry;
-    }
-  };
-}
-
-function createHeapFrontier(): PriorityFrontier {
-  const nodes: number[] = [];
-  const grades: number[] = [];
-  let heapComparisons = 0;
-  const swap = (a: number, b: number): void => {
-    [nodes[a], nodes[b]] = [nodes[b]!, nodes[a]!];
-    [grades[a], grades[b]] = [grades[b]!, grades[a]!];
-  };
-  const siftUp = (idx: number): void => {
-    while (idx > 0) {
-      const parent = (idx - 1) >> 1;
-      if (grades[parent]! >= grades[idx]!) break;
-      swap(parent, idx);
-      idx = parent;
-    }
-  };
-  const siftDown = (idx: number): void => {
-    const len = nodes.length;
-    while (true) {
-      const left = idx * 2 + 1;
-      const right = left + 1;
-      let largest = idx;
-      if (left < len) {
-        heapComparisons += 1;
-        if (grades[left]! > grades[largest]!) largest = left;
-      }
-      if (right < len) {
-        heapComparisons += 1;
-        if (grades[right]! > grades[largest]!) largest = right;
-      }
-      if (largest === idx) break;
-      swap(idx, largest);
-      idx = largest;
-    }
-  };
-  const popRaw = (): void => {
-    const lastNode = nodes.pop()!;
-    const lastGrade = grades.pop()!;
-    if (nodes.length > 0) {
-      nodes[0] = lastNode;
-      grades[0] = lastGrade;
-      siftDown(0);
-    }
-  };
-  const peekValid = (tentative: Float64Array, settled: Uint8Array) => {
-    while (nodes.length > 0) {
-      const node = nodes[0]!;
-      const grade = grades[0]!;
-      if (settled[node] === 1 || tentative[node] !== grade) {
-        popRaw();
-        continue;
-      }
-      return { node, grade };
-    }
-    return undefined;
-  };
-  return {
-    buildFromTentative(tentative: Float64Array) {
-      for (let u = 0; u < tentative.length; u += 1) {
-        const grade = tentative[u]!;
-        if (grade >= 0) {
-          nodes.push(u);
-          grades.push(grade);
-        }
-      }
-      const startComparisons = heapComparisons;
-      for (let idx = (nodes.length >> 1) - 1; idx >= 0; idx -= 1) {
-        siftDown(idx);
-      }
-      return { pushes: nodes.length, comparisons: heapComparisons - startComparisons };
-    },
-    push(node: number, grade: number): void {
-      nodes.push(node);
-      grades.push(grade);
-      siftUp(nodes.length - 1);
-    },
-    peekValid,
-    popValid(tentative: Float64Array, settled: Uint8Array) {
-      const topEntry = peekValid(tentative, settled);
-      if (topEntry !== undefined) popRaw();
+      if (topEntry !== undefined) buckets[cursor]!.pop();
       return topEntry;
     }
   };

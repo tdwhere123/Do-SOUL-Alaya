@@ -205,9 +205,8 @@ describe("bottleneck hypergraph algorithms A, B, and C", () => {
       expect(maintainer.values.get("head")).toBe(grade);
     }
 
-    expect(maintainer.stats.edgeRescans).toBeLessThanOrEqual(d);
-    expect(maintainer.stats.premiseInspections).toBeLessThanOrEqual(d * k);
-    expect(maintainer.stats.watcherRemovals).toBe((d - 1) * k);
+    expect(maintainer.stats.edgeRescans).toBe(0);
+    expect(maintainer.stats.premiseInspections).toBeLessThanOrEqual(k + 2 * d * k * Math.ceil(Math.log2(k)));
   });
 
   it("avoids delimiter collision in rule signatures between ['a','b'] and ['a\\0b']", () => {
@@ -448,6 +447,144 @@ describe("bottleneck hypergraph algorithms A, B, and C", () => {
     expect(solved.initialQueuePushes).toBe(n);
     expect(solved.initialHeapComparisons).toBeLessThan(2 * n);
     expect(solved.horizon).toBe(4999);
+  });
+
+  it("solves large binary grades (top=1_000_000_000) via sparse coordinate compression matching small-grade isomorphic graph", () => {
+    const scale = 100_000_000;
+    const nodeIds = ["s1", "s2", "a", "b", "c", "d", "unreach"];
+    const smallEdges: BottleneckHyperedge[] = [
+      { id: "id-s1", kind: "identity", from: "s1", to: "a" },
+      { id: "and-ab", kind: "and", from: ["a", "s2"], to: "b", strength: 7 },
+      { id: "or-bc", kind: "or", from: ["b", "unreach"], to: "c", strength: 5 },
+      { id: "ax-d", kind: "and", from: [], to: "d", strength: 3 },
+      { id: "cyc-cd", kind: "unary", from: "d", to: "c", strength: 9 },
+      { id: "cyc-dc", kind: "unary", from: "c", to: "d", strength: 4 }
+    ];
+    const smallInput: BottleneckHypergraphInput = {
+      nodeIds,
+      seeds: new Map([["s1", 10], ["s2", 8]]),
+      edges: smallEdges,
+      bottom: 0,
+      top: 10
+    };
+    const bigEdges: BottleneckHyperedge[] = smallEdges.map((edge) =>
+      edge.kind === "identity" ? edge : { ...edge, strength: edge.strength * scale }
+    );
+    const bigInput: BottleneckHypergraphInput = {
+      nodeIds,
+      seeds: new Map([["s1", 10 * scale], ["s2", 8 * scale]]),
+      edges: bigEdges,
+      bottom: 0,
+      top: 10 * scale
+    };
+
+    const smallSolved = solveBottleneckHypergraph(smallInput);
+    const bigSolved = solveBottleneckHypergraph(bigInput);
+    expect(bigSolved.initialHeapComparisons).toBe(0);
+    expect(bigSolved.settledOrder).toEqual(smallSolved.settledOrder);
+    for (const id of nodeIds) {
+      const sv = smallSolved.values.get(id);
+      const bv = bigSolved.values.get(id);
+      expect(bv).toBe(sv === undefined ? undefined : sv * scale);
+    }
+    assertAcyclicWitnesses(bigSolved.values, bigSolved.witnesses, bigInput);
+
+    const partialSmall = solveBottleneckHypergraph({ ...smallInput, maxSettledSteps: 2 });
+    const partialBig = solveBottleneckHypergraph({ ...bigInput, maxSettledSteps: 2 });
+    expect(partialBig.complete).toBe(false);
+    expect(partialBig.horizon).toBe(partialSmall.horizon! * scale);
+  });
+
+  it("commits strictly higher initial heads on multi-step chain across seeds and deferred axioms (Counterexample C02)", () => {
+    const nodeIds = ["s", "a", "b", "c", "d", "e"];
+    const edges: BottleneckHyperedge[] = [
+      { id: "and-ab", kind: "and", from: ["a", "s"], to: "b", strength: 8 },
+      { id: "and-bc", kind: "and", from: ["b", "s"], to: "c", strength: 7 },
+      { id: "unary-cd", kind: "unary", from: "c", to: "d", strength: 9 },
+      { id: "and-de", kind: "and", from: ["d", "a"], to: "e", strength: 6 },
+      { id: "ax-a", kind: "and", from: [], to: "a", strength: 8 }
+    ];
+    const input: BottleneckHypergraphInput = {
+      nodeIds,
+      bottom: 0,
+      top: 10,
+      seeds: new Map([["s", 9]]),
+      edges
+    };
+    const maintainer = new MonotonicHypergraphMaintainer({
+      ...input,
+      initialValues: new Map([["a", 1], ["b", 1], ["c", 1], ["d", 1], ["e", 1]])
+    });
+    const solved = solveBottleneckHypergraph(input);
+    expectMapsEqual(maintainer.values, solved.values);
+    expect(maintainer.values).toEqual(new Map([["s", 9], ["a", 8], ["b", 8], ["c", 7], ["d", 7], ["e", 6]]));
+    assertAcyclicWitnesses(maintainer.values, maintainer.witnesses, input);
+    expect(maintainer.stats.edgeRescans).toBe(0);
+  });
+
+  it("maintains k=128 premises with zero rescans and O(k log k) inspections on single-upgrade & staggered C03", () => {
+    const k = 128;
+    const premises = Array.from({ length: k }, (_, i) => `p${i}`);
+    const nodeIds = [...premises, "anchor", "head"];
+    const edges: BottleneckHyperedge[] = [
+      { id: "joint", kind: "and", from: [...premises, "anchor"], to: "head", strength: 10 }
+    ];
+    const initialSeeds = new Map<string, number>([
+      ...premises.map((p) => [p, 0] as const),
+      ["anchor", 0]
+    ]);
+    const maintainer = new MonotonicHypergraphMaintainer({
+      nodeIds,
+      bottom: 0,
+      top: 10,
+      seeds: initialSeeds,
+      edges
+    });
+    expect(maintainer.values.get("head")).toBe(0);
+
+    for (const p of premises) {
+      maintainer.raiseSeed(p, 1);
+      expect(maintainer.values.get("head")).toBe(0);
+    }
+    maintainer.raiseSeed("anchor", 1);
+    expect(maintainer.values.get("head")).toBe(1);
+    expect(maintainer.stats.edgeRescans).toBe(0);
+    expect(maintainer.stats.premiseInspections).toBeLessThan(4 * k * Math.ceil(Math.log2(k)));
+
+    const fullSolved = solveBottleneckHypergraph({
+      nodeIds,
+      bottom: 0,
+      top: 10,
+      seeds: new Map([...premises.map((p) => [p, 1] as const), ["anchor", 1]]),
+      edges
+    });
+    expectMapsEqual(maintainer.values, fullSolved.values);
+    assertAcyclicWitnesses(maintainer.values, maintainer.witnesses, {
+      nodeIds,
+      bottom: 0,
+      top: 10,
+      seeds: new Map([...premises.map((p) => [p, 1] as const), ["anchor", 1]]),
+      edges
+    });
+
+    // Staggered distinct-grade single-upgrade family (Theta(k^2) under tied-minima rescans):
+    const staggeredEdges: BottleneckHyperedge[] = [
+      { id: "staggered", kind: "and", from: premises, to: "head", strength: k }
+    ];
+    const staggered = new MonotonicHypergraphMaintainer({
+      nodeIds: [...premises, "head"],
+      bottom: 0,
+      top: k,
+      seeds: new Map(premises.map((p, i) => [p, i])),
+      edges: staggeredEdges
+    });
+    for (let i = 0; i < k; i += 1) {
+      expect(staggered.values.get("head")).toBe(i);
+      staggered.raiseSeed(premises[i]!, k);
+    }
+    expect(staggered.values.get("head")).toBe(k);
+    expect(staggered.stats.edgeRescans).toBe(0);
+    expect(staggered.stats.premiseInspections).toBeLessThan(4 * k * Math.ceil(Math.log2(k)));
   });
 });
 
