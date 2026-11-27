@@ -54,7 +54,8 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
     opportunities.push(...routed);
   }
   const openDiscoveryNeeded = reduction.scope_status === "open" && (urgentHint ||
-    contract.objective.kind === "enumerate" || contract.objective.kind === "exact_count" || contract.objective.kind === "latest" ||
+    contract.objective.kind === "enumerate" || contract.objective.kind === "exact_count" ||
+    contract.objective.kind === "latest" || contract.objective.kind === "open_qa" ||
     (contract.premise_goals ?? []).some((goal) => goal.support_role === "prerequisite"));
   for (const [index, hint] of (input.hints ?? []).entries()) {
     const action = bridgeAction(hint.bridge_tokens.flatMap(tokenizeNeutral), hint.query_hint.trim());

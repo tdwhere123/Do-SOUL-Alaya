@@ -317,5 +317,7 @@ describe("verifiable answer synthesis", () => {
       "role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE",
       "[DISQUALIFIED_DO_NOT_ATTRIBUTE_TO_ASKED_SUBJECT]"
     ].join("\n"));
+    const checkedPrompt = formatVerifiableEvidencePromptBlock(reduction.evidence_synthesis, reduction, checkedOnly);
+    expect(checkedPrompt).toContain("role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE");
   });
 });

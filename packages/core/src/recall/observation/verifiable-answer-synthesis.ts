@@ -65,6 +65,16 @@ export function formatVerifiableEvidencePromptBlock(
   if (unresolvedScopeConflict || missingDomainScope) {
     lines.push("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
   }
+  const hasRoleAttributionExclusion = synthesis.disqualified_mentions.some(
+    ({ reason }) => reason === "subject_mismatch" || reason === "binding_conflict"
+  );
+  if (
+    hasRoleAttributionExclusion &&
+    synthesis.confirmed_components.length === 0 &&
+    synthesis.candidate_components.length === 0
+  ) {
+    lines.push("role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE");
+  }
   if (checkedOnly) {
     lines.push(...formatCheckedAnchors(synthesis.confirmed_components));
     return lines.length === 1 ? "" : [...lines, "[/VERIFIABLE_EVIDENCE_SYNTHESIS]"].join("\n");
@@ -92,7 +102,7 @@ export function formatVerifiableEvidencePromptBlock(
     const qualifier = comp.qualification === "true" ? `QUALIFIED${role}` : "PARTIAL";
     lines.push(`- [${qualifier}] component=${comp.component_id} key=${comp.canonical_key} speaker=${comp.speaker ?? "unknown"} ${anchor}session_recorded=${comp.recorded_at?.slice(0, 10) ?? "unknown"} state=${JSON.stringify(comp.state_values)} quote=${JSON.stringify(comp.representative_quote)}`);
   }
-  if (synthesis.disqualified_mentions.some(({ reason }) => reason === "subject_mismatch" || reason === "binding_conflict")) {
+  if (hasRoleAttributionExclusion && !lines.includes("role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE")) {
     lines.push("role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE");
   }
   if (synthesis.disqualified_mentions.length > 0) lines.push("[DISQUALIFIED_DO_NOT_ATTRIBUTE_TO_ASKED_SUBJECT]");
@@ -128,7 +138,7 @@ function appendStateAndMeasureCalculations(lines: string[], synthesis: Verifiabl
 function formatCheckedAnchors(components: VerifiableEvidenceSynthesis["confirmed_components"]): string[] {
   const anchors = components.filter((comp) =>
     comp.resolved_interval !== null || comp.measure !== null ||
-    (comp.support_role !== undefined && comp.support_role !== "direct")
+    comp.support_role === "inference_anchor"
   ).slice(0, 12);
   return anchors.map(({ resolved_interval, recorded_at, measure, support_role, representative_quote }) => {
     const fields: string[] = [];
