@@ -70,9 +70,8 @@ export function formatVerifiableEvidencePromptBlock(
   );
   if (
     !(unresolvedScopeConflict || missingDomainScope) &&
-    (hasRoleAttributionExclusion || synthesis.abstention_guard === "abstain_only_disqualified_mentions") &&
     synthesis.confirmed_components.length === 0 &&
-    synthesis.candidate_components.length === 0
+    (hasRoleAttributionExclusion || synthesis.abstention_guard === "abstain_only_disqualified_mentions")
   ) {
     lines.push("role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE");
   }
