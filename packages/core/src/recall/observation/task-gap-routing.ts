@@ -141,7 +141,9 @@ export function selectRoutableActions(params: Readonly<{
   const local = localCandidates.find((action) => !settledSet.has(computeActionKey(action))) ?? null;
 
   let bridge: GapLegalAction | null = null;
-  if (anchorTokens.length > 0) {
+  const needsCrossSourceBridge =
+    local === null || distinction !== "temporal_qualification" || obs.subject_match !== "true" || obs.category_match !== "true";
+  if (anchorTokens.length > 0 && needsCrossSourceBridge) {
     const bridgeTokens = [...effectiveKeySet, ...anchorTokens.filter((t) => !effectiveKeySet.has(t))].slice(0, 6);
     const candidate = GapLegalActionSchema.parse({ kind: "bridge_recall", query_hint: bridgeTokens.join(" "), bridge_tokens: bridgeTokens });
     if (!settledSet.has(computeActionKey(candidate))) bridge = candidate;
