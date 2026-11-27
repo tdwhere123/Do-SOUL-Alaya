@@ -12,6 +12,8 @@ import {
 } from "../../../index.js";
 import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
+const checkedOnly = { checked_calculations_only: true } as const;
+
 describe("verifiable answer synthesis", () => {
   it("computes exact cardinal component sums (17 + 5 + 1 = 23) and UTC calendar day diffs", () => {
     const exp1 = { ...makeExp("r-w1", "Measured 17 units in January.", "del-1", "R01"), recorded_at: "2023-01-15T10:00:00Z" };
@@ -60,6 +62,11 @@ describe("verifiable answer synthesis", () => {
     const rendered = formatVerifiableEvidencePromptBlock(synth, reduction);
     expect(rendered).toContain("deterministic_numeric_sum=23");
     expect(rendered).toContain("verbatim_time_phrase=\"in January\"");
+    const checked = formatVerifiableEvidencePromptBlock(synth, reduction, checkedOnly);
+    expect(checked).toContain("deterministic_numeric_sum=23");
+    expect(checked).toContain('- [VERIFIED_ANCHOR] resolved_time=2023-01-15..2023-01-15 verbatim_time_phrase="in January"');
+    expect(checked).not.toContain("deterministic_date_intervals=");
+    expect(checked).not.toContain("quote=\"1 unit\"");
   });
 
   it("selects latest non-superseded state revision and isolates disqualified other-speaker mentions for wrong-subject abstention", () => {
@@ -84,6 +91,10 @@ describe("verifiable answer synthesis", () => {
     const red = reduceTaskEvidence({ contract: latestContract, observations: obsList, exposures: [expOld, expNew] });
     const synth = synthesizeVerifiableEvidenceSummary({ contract: latestContract, reduction: red, observations: obsList, exposures: [expOld, expNew] });
     expect(synth.latest_active_component?.state_values).toEqual(["$400,000"]);
+    const checked = formatVerifiableEvidencePromptBlock(synth, red, checkedOnly);
+    expect(checked).toContain('resolved_state state_key="state_x" value="$400,000"');
+    expect(checked).toContain("superseded_count=1");
+    expect(checked).not.toContain("state_revision=");
 
     // The mention is attributed to a different actor.
     const expActorB = {
@@ -129,6 +140,9 @@ describe("verifiable answer synthesis", () => {
         joined_bindings: [{ item: "bound-set" }], partial_bindings: [], goal_pair_day_delta: null
       });
       expect(reduction.operand_gaps.map(({ kind }) => kind)).not.toContain("missing_join_counterpart");
+      const checked = formatVerifiableEvidencePromptBlock(reduction.evidence_synthesis, reduction, checkedOnly);
+      expect(checked).toContain('joined_bindings=[{"item":"bound-set"}]');
+      expect(checked).not.toContain("partial_bindings=");
     }
 
     const excluded = reduceTaskEvidence({ contract, exposures, observations: [
@@ -162,17 +176,97 @@ describe("verifiable answer synthesis", () => {
     expect(synthesis.numeric_component_terms).toEqual([]);
     expect(synthesis.numeric_component_sum).toBeNull();
     expect(formatVerifiableEvidencePromptBlock(synthesis, reduction)).toContain("goal_pair_day_delta=14 goal_pair_weeks=2");
+    const checked = formatVerifiableEvidencePromptBlock(synthesis, reduction, checkedOnly);
+    expect(checked).toContain("goal_pair_day_delta=14 goal_pair_weeks=2");
+    expect(checked).not.toContain("deterministic_date_intervals=");
 
     const incompletePair = { ...contract, premise_goals: [goals[0], { goal_id: "start" }] };
-    const control = reduceTaskEvidence({ contract: incompletePair, observations, exposures }).evidence_synthesis;
+    const controlReduction = reduceTaskEvidence({ contract: incompletePair, observations, exposures });
+    const control = controlReduction.evidence_synthesis;
     expect(control.relational_join?.goal_pair_day_delta).toBeNull();
     expect(control.extensive_sums).toMatchObject([{ total: 13 }]);
     expect(control.numeric_component_sum).toBe(13);
+    const checkedControl = formatVerifiableEvidencePromptBlock(control, controlReduction, checkedOnly);
+    expect(checkedControl).toContain('extensive_sum=13 unit="weeks"');
+    expect(checkedControl).toContain("deterministic_numeric_sum=13");
 
     const count = reduceTaskEvidence({
       contract: { ...contract, objective: { kind: "exact_count" } }, observations, exposures
     }).evidence_synthesis;
     expect(count.numeric_component_sum).toBe(13);
+  });
+
+  it.each(["explicit", "fallback"] as const)("requires distinct endpoint witnesses for %s selection", (selection) => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: selection === "explicit"
+        ? [{ goal_id: "start", endpoint_order: 0 }, { goal_id: "end", endpoint_order: 1 }]
+        : [{ goal_id: "start" }, { goal_id: "end" }]
+    };
+    const exposure = makeExp("events", "Started the session. Closed the session.");
+    const catalog = catWith(exposure, ["Started the session.", "Closed the session."]);
+    const effective_at_iso = "2024-02-05T00:00:00Z";
+    const start = { ...admitObs(catalog, "start", "Started the session."), goal_ids: ["start"], effective_at_iso };
+    const end = { ...admitObs(catalog, "end", "Closed the session."), goal_ids: ["end"], effective_at_iso };
+    const join = (observations: readonly (typeof start)[]) =>
+      reduceTaskEvidence({ contract, observations, exposures: [exposure] }).evidence_synthesis.relational_join;
+    for (const observations of [
+      [{ ...start, goal_ids: ["start", "end"] }],
+      [start, { ...start, observation_id: "duplicate", goal_ids: ["end"] }]
+    ]) {
+      expect(join(observations)).toMatchObject({
+        goal_satisfaction: [{ status: "witnessed" }, { status: "witnessed" }],
+        goal_pair_day_delta: null, goal_pair_day_range: null
+      });
+    }
+    expect(join([start, end])).toMatchObject({ goal_pair_day_delta: 0, goal_pair_day_range: [0, 0] });
+  });
+
+  it("leaves plain undated mentions and subject mismatches out of the checked block", () => {
+    const exposure = makeExp("entries", "Filed a ledger. Filed a register. Filed a roster.");
+    const catalog = catWith(exposure, ["ledger", "register", "roster"]);
+    const observations = [
+      admitObs(catalog, "ledger", "ledger"),
+      admitObs(catalog, "register", "register", "unknown"),
+      admitObs(catalog, "roster", "roster", "false")
+    ];
+    const reduction = reduceTaskEvidence({ contract: contractFor({ kind: "open_qa" }), observations, exposures: [exposure] });
+    const synthesis = reduction.evidence_synthesis;
+    expect(synthesis).toMatchObject({
+      confirmed_component_count: 1, candidate_unknown_component_count: 1, disqualified_mentions: [{ reason: "subject_mismatch" }]
+    });
+    expect(formatVerifiableEvidencePromptBlock(synthesis, reduction, checkedOnly)).toBe("");
+  });
+
+  it.each(["scope_conflict", "missing_scope"] as const)("keeps the checked scope notice for %s", (reason) => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: [{ goal_id: "local", required_bindings: { domain_scope: "local" } }]
+    };
+    const exposure = makeExp("ledger", "Filed a ledger.");
+    const observation = {
+      ...admitObs(catWith(exposure, ["ledger"]), "ledger", "ledger"), goal_ids: ["local"],
+      ...(reason === "scope_conflict" ? { bindings: { domain_scope: "remote" } } : {})
+    };
+    const reduction = reduceTaskEvidence({ contract, observations: [observation], exposures: [exposure] });
+    expect(formatVerifiableEvidencePromptBlock(reduction.evidence_synthesis, reduction, checkedOnly)).toBe([
+      "[VERIFIABLE_EVIDENCE_SYNTHESIS]",
+      "scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED",
+      "[/VERIFIABLE_EVIDENCE_SYNTHESIS]"
+    ].join("\n"));
+  });
+
+  it("caps checked anchors at twelve confirmed components with explicit support", () => {
+    const exposures = Array.from({ length: 14 }, (_, index) => makeExp(`anchor-${index}`, `Source entry ${index}.`));
+    const observations = exposures.map((exposure, index) => ({
+      ...admitObs(catWith(exposure, []), exposure.root_id, exposure.text, index === 0 ? "unknown" : "true"),
+      support_role: "inference_anchor" as const
+    }));
+    const reduction = reduceTaskEvidence({ contract: contractFor({ kind: "open_qa" }), observations, exposures });
+    const checked = formatVerifiableEvidencePromptBlock(reduction.evidence_synthesis, reduction, checkedOnly);
+    expect(checked.match(/^- \[VERIFIED_ANCHOR\] support_role=inference_anchor/gmu)).toHaveLength(12);
+    expect(checked).not.toContain('quote="Source entry 0."');
+    expect(checked).not.toContain("[PARTIAL]");
   });
 
   it.each(["subject_mismatch", "binding_conflict"] as const)("renders a role attribution notice for %s", (reason) => {

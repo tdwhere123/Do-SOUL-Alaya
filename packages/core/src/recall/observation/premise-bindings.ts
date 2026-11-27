@@ -1,6 +1,9 @@
 import type { DisqualificationReason, GroundedObservation, PremiseGoal, VariableBindings } from "@do-soul/alaya-protocol";
 
-type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referent_resolution" | "support_role">;
+type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referent_resolution" | "support_role"> & Readonly<{
+  verbatim_text?: string;
+  supporting_spans?: readonly { readonly text: string }[];
+}>;
 
 export function normalizeBindingValue(value: string): string {
   return value.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/gu, "-");
@@ -35,6 +38,36 @@ function sameRequiredBindings(left: VariableBindings | undefined, right: Variabl
   });
 }
 
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function lexicalTokens(text: string): readonly string[] {
+  return (text.normalize("NFKC").toLowerCase().match(/\p{Script=Han}+|[\p{L}\p{N}]+/gu) ?? [])
+    .filter((token) => token.length >= 3 || CJK_RE.test(token));
+}
+
+function goalLexicalTokens(goal: PremiseGoal): Set<string> {
+  const constants = new Set(Object.values(goal.required_bindings ?? {}).map(normalizeBindingValue));
+  const tokens = [goal.predicate ?? "", ...(goal.focus_tokens ?? [])].flatMap(lexicalTokens);
+  return new Set(tokens.filter((token) => !constants.has(token)));
+}
+
+function lacksDistinguishingSourceToken(premise: BoundPremise, goal: PremiseGoal, allGoals: readonly PremiseGoal[]): boolean {
+  const text = premise.verbatim_text;
+  if (allGoals.length < 2 || text === undefined || text.trim().length === 0) return false;
+  const siblingTokens = new Set(allGoals.filter((other) =>
+    other.goal_id !== goal.goal_id && sameRequiredBindings(goal.required_bindings, other.required_bindings)
+  ).flatMap((other) => [...goalLexicalTokens(other)]));
+  if (siblingTokens.size === 0) return false;
+  const distinguishing = [...goalLexicalTokens(goal)].filter((token) => !siblingTokens.has(token));
+  if (distinguishing.length === 0) return false;
+  const sourceTokens = lexicalTokens([text, ...(premise.supporting_spans ?? []).map((span) => span.text)].join(" "));
+  return !distinguishing.some((token) => sourceTokens.some((source) =>
+    source === token ||
+    (CJK_RE.test(token) && CJK_RE.test(source) && (source.includes(token) || token.includes(source))) ||
+    (token.length >= 4 && source.length >= 4 && token.slice(0, 4) === source.slice(0, 4))
+  ));
+}
+
 export function evaluatePremiseGoalRow(
   premise: BoundPremise, goal: PremiseGoal, allGoals: readonly PremiseGoal[]
 ): Readonly<{ status: "witnessed" | "candidate" | "unwitnessed"; targeted: boolean; missing_bindings: readonly string[]; missing_output_vars: readonly string[] }> {
@@ -43,7 +76,8 @@ export function evaluatePremiseGoalRow(
     ? premise.goal_ids.includes(goal.goal_id)
     : required.some((key) => readBinding(premise.bindings, key) !== undefined) &&
       allGoals.filter((other) => sameRequiredBindings(goal.required_bindings, other.required_bindings)).length <= 1;
-  const targeted = citedOrInferred && conflictingKeys(premise, goal).length === 0;
+  const targeted = citedOrInferred && conflictingKeys(premise, goal).length === 0 &&
+    !lacksDistinguishingSourceToken(premise, goal, allGoals);
   const missing_bindings = required.filter((key) => readJoinDomainValue(premise.bindings, key) === undefined);
   const missing_output_vars = (goal.output_vars ?? []).filter((key) => readJoinDomainValue(premise.bindings, key) === undefined);
   if (!targeted || missing_bindings.length > 0 ||

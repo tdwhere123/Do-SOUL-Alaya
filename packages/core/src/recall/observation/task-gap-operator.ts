@@ -117,6 +117,7 @@ function planUnsettledActions(
   };
   const residual = collectResidualObservationGaps(input, stats, queryTokens);
   const operands = scoreOperandActions({ contract, reduction: input.reduction, route, observations: input.observations,
+    consecutiveLocalSteps: session.consecutive_local_steps ?? 0,
     hints: input.bridge_hints, allowOpenScopeBridge: input.allow_open_scope_bridge });
   const residualOps = scoreResidualActions(route, residual, operands.hasTargetedProbe);
   const specific = [...residualOps, ...operands.opportunities];

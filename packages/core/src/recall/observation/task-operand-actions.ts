@@ -21,6 +21,7 @@ export const UNREAD_DISAGREEMENT = ["unread_contains_qualifying_evidence", "unre
 type OperandRoute = Readonly<{
   contract: TaskContract; reduction: TaskEvidenceReduction; route: RouteCtx;
   observations: readonly GroundedObservation[]; hints?: readonly BridgeRecallHint[] | undefined;
+  consecutiveLocalSteps: number;
   allowOpenScopeBridge?: boolean | undefined;
 }>;
 
@@ -122,12 +123,10 @@ function routeOperand(
     const reads = collectiveReadsByGoal.get(gap.goal_id) ?? new Set<string>();
     collectiveReadsByGoal.set(gap.goal_id, reads);
     const incidence = reads.size === 0 ? 0.90 : reads.size === 1 ? 0.84 : 0.76;
-    const actionKey = computeActionKey(action);
-    if (urgentHint) reads.add(actionKey);
-    if (!input.route.isSettled(action)) {
-      if (!urgentHint) reads.add(actionKey);
-      actions.push({ ...base, action, incidence });
-    }
+    const settled = input.route.isSettled(action);
+    const countSettled = urgentHint || input.consecutiveLocalSteps >= 1;
+    if (countSettled || !settled) reads.add(computeActionKey(action));
+    if (!settled) actions.push({ ...base, action, incidence });
   }
   const focused = goalTokens(goal);
   const bridge = bridgeAction(focused.length > 0 ? focused

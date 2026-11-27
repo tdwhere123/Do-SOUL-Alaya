@@ -29,14 +29,18 @@ export function synthesizeVerifiableAnswerSupport(reduction: TaskEvidenceReducti
   return reduction.evidence_synthesis;
 }
 
-export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenceSynthesis, reduction: TaskEvidenceReduction): string {
-  const lines = [
-    "[VERIFIABLE_EVIDENCE_SYNTHESIS]",
+export function formatVerifiableEvidencePromptBlock(
+  synthesis: VerifiableEvidenceSynthesis, reduction: TaskEvidenceReduction,
+  options?: Readonly<{ checked_calculations_only?: boolean }>
+): string {
+  const checkedOnly = options?.checked_calculations_only === true;
+  const lines = ["[VERIFIABLE_EVIDENCE_SYNTHESIS]"];
+  if (!checkedOnly) lines.push(
     `semantic_status=${synthesis.semantic_status} scope_status=${reduction.scope_status} abstention_guard=${synthesis.abstention_guard}`,
     `observed_distinct_bounds=[${reduction.observed_count_bounds.min}, ${reduction.observed_count_bounds.max}] confirmed_components=${synthesis.confirmed_component_count} candidate_unknown_components=${synthesis.candidate_unknown_component_count}`
-  ];
+  );
   if (reduction.task_answer_bounds.singleton_answer !== undefined) lines.push(`certified_singleton_answer=${JSON.stringify(reduction.task_answer_bounds.singleton_answer)}`);
-  if (synthesis.numeric_component_sum !== null && synthesis.extensive_sums.length === 0) {
+  if (synthesis.numeric_component_sum !== null && (checkedOnly || synthesis.extensive_sums.length === 0)) {
     const expr = synthesis.numeric_component_terms.map((t) => `${t.value} (${t.canonical_key})`).join(" + ");
     lines.push(`deterministic_numeric_sum=${synthesis.numeric_component_sum} [${expr}]`);
   }
@@ -55,8 +59,12 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
   }
   const join = synthesis.relational_join;
   if (join !== null) {
-    lines.push(`goal_satisfaction=${JSON.stringify(join.goal_satisfaction)}`);
-    lines.push(`joined_bindings=${JSON.stringify(join.joined_bindings)} partial_bindings=${JSON.stringify(join.partial_bindings)}`);
+    if (!checkedOnly) {
+      lines.push(`goal_satisfaction=${JSON.stringify(join.goal_satisfaction)}`);
+      lines.push(`joined_bindings=${JSON.stringify(join.joined_bindings)} partial_bindings=${JSON.stringify(join.partial_bindings)}`);
+    } else if (join.joined_bindings.length > 0) {
+      lines.push(`joined_bindings=${JSON.stringify(join.joined_bindings)}`);
+    }
     if (join.goal_pair_day_delta !== null) {
       const weeks = join.goal_pair_day_delta / 7;
       const weeksStr = Number.isInteger(weeks) ? String(weeks) : weeks.toFixed(2);
@@ -72,6 +80,23 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
   const scopeAbstentionRequired = (unresolvedScopeConflict || missingDomainScope) && synthesis.confirmed_component_count === 0;
   if (unresolvedScopeConflict || missingDomainScope) {
     lines.push("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
+  }
+  if (checkedOnly) {
+    const anchors = synthesis.confirmed_components.filter((comp) =>
+      comp.resolved_interval !== null || comp.measure !== null ||
+      (comp.support_role !== undefined && comp.support_role !== "direct")
+    ).slice(0, 12);
+    for (const { resolved_interval, measure, support_role, representative_quote } of anchors) {
+      const fields = [];
+      if (resolved_interval !== null) {
+        const { start_iso, end_iso, verbatim_anchor } = resolved_interval;
+        fields.push(`resolved_time=${start_iso.slice(0, 10)}..${end_iso.slice(0, 10)} verbatim_time_phrase=${JSON.stringify(verbatim_anchor)}`);
+      }
+      if (measure !== null) fields.push(`measure=${JSON.stringify(measure)}`);
+      if (support_role !== undefined && support_role !== "direct") fields.push(`support_role=${support_role}`);
+      lines.push(`- [VERIFIED_ANCHOR] ${fields.join(" ")} quote=${JSON.stringify(representative_quote)}`);
+    }
+    return lines.length === 1 ? "" : [...lines, "[/VERIFIABLE_EVIDENCE_SYNTHESIS]"].join("\n");
   }
   const latest = scopeAbstentionRequired ? null : synthesis.latest_active_component;
   if (latest !== null) {

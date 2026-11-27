@@ -2,6 +2,7 @@ import {
   canonicalJson, normalizeObservationInstantToUtc,
   type GroundedObservation, type PremiseGoal, type RelationalJoinSummary, type SynthesizedComponentSummary, type VariableBindings
 } from "@do-soul/alaya-protocol";
+import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 
 type Bindings = Readonly<VariableBindings>;
@@ -64,7 +65,7 @@ export function summarizePremiseJoin(goals: readonly PremiseGoal[], components: 
     .map(({ component_id, status, bindings, missing_vars }) => ({
       goal_id: relation.goal_id, component_id, status, bindings, ...(missing_vars === undefined ? {} : { missing_vars })
     })));
-  const dayRange = hasSharedVariables && matched.length === 0 ? null : resolveGoalDayRange(goals, relations, joinedRows);
+  const dayRange = hasSharedVariables && matched.length === 0 ? null : resolveGoalDayRange(goals, relations, joinedRows, components);
   const summary: RelationalJoinSummary = {
     goal_satisfaction: goalSatisfaction, joined_bindings: canonicalizeJoinSolutions(matched, joinedRows), partial_bindings: partialBindings,
     goal_pair_day_range: dayRange,
@@ -86,20 +87,34 @@ export function selectEndpointGoals(goals: readonly PremiseGoal[]): readonly [Pr
 }
 
 function resolveGoalDayRange(
-  goals: readonly PremiseGoal[], relations: readonly GoalRelation[], joinedRows: ReadonlyMap<GoalRow, readonly string[]>
+  goals: readonly PremiseGoal[], relations: readonly GoalRelation[], joinedRows: ReadonlyMap<GoalRow, readonly string[]>,
+  components: readonly RelationalComponent[]
 ): readonly [number, number] | null {
   const endpoints = selectEndpointGoals(goals);
   if (endpoints === null) return null;
+  const witnessIds = new Set<string>();
   const [start, end] = endpoints.map((goal) => {
     const relation = relations.find((candidate) => candidate.goal_id === goal.goal_id)!;
     const days = new Map<string, DayWindow>();
     for (const row of relation.rows) {
       if (row.status !== "witnessed" || (relation.join_vars.length > 0 && !joinedRows.has(row))) continue;
+      for (const id of row.observation_ids) witnessIds.add(id);
       for (const window of row.windows) days.set(canonicalJson(window), window);
     }
     return days.size === 1 ? [...days.values()][0] : undefined;
   });
   if (start === undefined || end === undefined) return null;
+  if (witnessIds.size === 1) return null;
+  const witnessSpans = new Set<string>();
+  for (const { confirmed } of components) {
+    for (const obs of confirmed) {
+      if (witnessIds.has(obs.observation_id)) {
+        witnessSpans.add(canonicalJson([versionedPinKey(obs), obs.mention_span.abs_start, obs.mention_span.abs_end]));
+      }
+    }
+  }
+  // Different extraction IDs for one source span still describe a single witness.
+  if (witnessSpans.size === 1) return null;
   const min = computeUtcCalendarDayDiff(start[1], end[0]);
   const max = computeUtcCalendarDayDiff(start[0], end[1]);
   return min === null || max === null ? null : [min, max];

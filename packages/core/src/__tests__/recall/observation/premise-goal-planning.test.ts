@@ -3,9 +3,48 @@ import { TaskObservationSessionSchema, type TaskContract } from "@do-soul/alaya-
 import {
   admitGroundedObservation, advanceTaskObservationSession, createTaskObservationSession, planTaskObservations, reduceTaskEvidence, requireHostSpan
 } from "../../../index.js";
+import { evaluatePremiseGoalRow } from "../../../recall/observation/premise-bindings.js";
 import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 describe("premise-goal observation planning", () => {
+  it("checks source tokens before accepting same-actor goal nominations", () => {
+    const required_bindings = { actor: "caller" };
+    const start = { goal_id: "g1", required_bindings, focus_tokens: ["alpha", "start"] };
+    const instrument = { goal_id: "g2", required_bindings, focus_tokens: ["alpha", "instrument"] };
+    const goals = [start, instrument];
+    const nomination = { goal_ids: ["g1", "g2"], bindings: required_bindings };
+    const observation = { ...nomination, verbatim_text: "Started alpha session." };
+    expect(evaluatePremiseGoalRow(observation, start, goals)).toMatchObject({ status: "witnessed", targeted: true });
+    expect(evaluatePremiseGoalRow(observation, instrument, goals)).toEqual({
+      status: "unwitnessed", targeted: false, missing_bindings: [], missing_output_vars: []
+    });
+    const withActorToken = { ...instrument, focus_tokens: [...instrument.focus_tokens, "caller"] };
+    expect(evaluatePremiseGoalRow({
+      ...observation, verbatim_text: "Caller started alpha session."
+    }, withActorToken, [start, withActorToken]).status).toBe("unwitnessed");
+    expect(evaluatePremiseGoalRow(nomination, instrument, goals).status).toBe("witnessed");
+    expect(evaluatePremiseGoalRow({
+      ...observation, supporting_spans: [{ text: "ＩＮＳＴＲＵＭＥＮＴ recorded separately." }]
+    }, instrument, goals).status).toBe("witnessed");
+    for (const [predicate, text] of [["琴", "鋼琴演奏"], ["피아노", "피아노연주"], ["ピアノ", "ピアノ演奏"]] as const) {
+      const goal = { goal_id: "g2", required_bindings, predicate };
+      expect(evaluatePremiseGoalRow({
+        ...observation, supporting_spans: [{ text }]
+      }, goal, [start, goal]).status).toBe("witnessed");
+    }
+
+    const support = "Instrument recorded separately.";
+    const exposure = makeExp("session", `${observation.verbatim_text} ${support}`);
+    const catalog = catWith(exposure, [observation.verbatim_text, support]);
+    const grounded = { ...admitObs(catalog, "session", observation.verbatim_text), ...nomination };
+    const contract = { ...contractFor({ kind: "open_qa" }), premise_goals: goals };
+    const satisfaction = (obs: typeof grounded) =>
+      reduceTaskEvidence({ contract, observations: [obs], exposures: [exposure] }).evidence_synthesis.relational_join?.goal_satisfaction;
+    expect(satisfaction(grounded)).toMatchObject([{ status: "witnessed" }, { status: "unwitnessed" }]);
+    expect(satisfaction({ ...grounded, supporting_spans: [requireHostSpan(catalog, support)] }))
+      .toMatchObject([{ status: "witnessed" }, { status: "witnessed" }]);
+  });
+
   it("schedules missing premises ahead of speculative local reads at every step", () => {
     const exposures = ["alpha", "bravo", "charlie"].map((term) => makeExp(term, `Evidence for ${term}.`));
     const contract: TaskContract = {
@@ -156,11 +195,26 @@ describe("premise-goal observation planning", () => {
       { kind: "adjacent_turns", root_id: "carrier_c" },
       { kind: "bridge_recall", query_hint: "actor_a" }
     ]);
+    const first = initial.gaps[0]!;
     const session = createTaskObservationSession({
-      total_budget: 5, max_steps: 5, settled_action_keys: [initial.gaps[0]!.action_key]
+      total_budget: 5, max_steps: 5, settled_action_keys: [first.action_key]
     });
     expect(planTaskObservations({ ...request, session }).gaps[0]?.legal_action)
       .toMatchObject({ kind: "adjacent_turns", root_id: "carrier_b" });
+    expect(planTaskObservations({ ...request, session: { ...session, consecutive_local_steps: 0 } }).gaps[0]?.legal_action)
+      .toMatchObject({ kind: "adjacent_turns", root_id: "carrier_b" });
+
+    const advanced = advanceTaskObservationSession(createTaskObservationSession({ total_budget: 5, max_steps: 5 }), {
+      action_key: first.action_key, action_kind: "adjacent_turns", cost: 1, outcome: "observed",
+      newly_covered_bytes: 3, newly_admitted_count: 0
+    });
+    expect(advanced.consecutive_local_steps).toBe(1);
+    expect(planTaskObservations({ ...request, session: advanced }).gaps.slice(0, 3).map(({ legal_action }) => legal_action))
+      .toMatchObject([
+        { kind: "bridge_recall", query_hint: "probe_one" },
+        { kind: "bridge_recall", query_hint: "probe_two" },
+        { kind: "adjacent_turns", root_id: "carrier_b" }
+      ]);
   });
 
   it("counts settled collective reads while a join counterpart still needs discovery", () => {
