@@ -7,6 +7,7 @@ import {
   type TaskEvidenceReduction, type TaskExecutionStatus, type TaskObservationGap, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
+import { versionedPinKey } from "./physical-interval-coverage.js";
 import { navigationSettlement } from "./task-navigation-settlement.js";
 import { scoreOperandActions, UNREAD_DISAGREEMENT, type ObservationOpportunity } from "./task-operand-actions.js";
 import { assertFiniteNonNegative, checkObservationReservation, createTaskObservationSession } from "./task-observation-session.js";
@@ -15,7 +16,7 @@ import {
   buildCorpusTokenStats, buildExposedSlotKeySet, buildPinnedTarget, computeActionKey, directoryEntrySignature,
   exposureHasInterrogativePrompt, isDistinctiveInCorpus, mergeExposureRanges, resolveDirectorySlotIdentity,
   scoreQueryMatch, selectRoutableActions, tokenizeNeutral, tokensMorphologicallyClose,
-  type BridgeRecallHint, type CorpusTokenStats, type RouteCtx, type UnaddressableClue
+  type BridgeRecallHint, type CorpusTokenStats, type DirectoryClueLike, type RouteCtx, type UnaddressableClue
 } from "./task-gap-routing.js";
 
 export {
@@ -28,10 +29,7 @@ const HAN_RE = /\p{Script=Han}/u;
 const isPrimaryDistinction = (d: MissingDistinction): boolean =>
   d === "temporal_qualification" || d === "holder_attribution" || d === "category_qualification" || d === "realization_state";
 
-export type DirectoryClueEntry = Readonly<{
-  label: string; line: string; opening_quote?: string;
-  delivery_id?: string; workspace_id?: string; tokens?: readonly string[];
-}>;
+export type DirectoryClueEntry = DirectoryClueLike;
 export type UnreadSpanHint = Readonly<{
   root_id: string; next_offset: number; workspace_id?: string; source_version?: string; content_digest?: string;
   label?: string; delivery_id?: string; has_prev_turn?: boolean; has_next_turn?: boolean;
@@ -109,7 +107,7 @@ function planUnsettledActions(
   const queryTokens = [...new Set((contract.query_tokens ?? []).flatMap(tokenizeNeutral))];
   const directoryEntries = input.directory_entries ?? [];
   const stats = buildCorpusTokenStats(input.exposures, directoryEntries);
-  const exposuresByPin = groupBy(input.exposures, (e) => canonicalJson([e.workspace_id, e.root_id, e.source_version, e.content_digest]));
+  const exposuresByPin = groupBy(input.exposures, versionedPinKey);
   const route: RouteCtx = {
     queryTokens, unreadByRoot: groupBy(input.unread_spans ?? [], (u) => u.root_id),
     exposuresByPin, exposedSlots: buildExposedSlotKeySet(input.exposures),
@@ -120,15 +118,14 @@ function planUnsettledActions(
   const residual = collectResidualObservationGaps(input, stats, queryTokens);
   const operands = scoreOperandActions({ contract, reduction: input.reduction, route, observations: input.observations,
     hints: input.bridge_hints, allowOpenScopeBridge: input.allow_open_scope_bridge });
-  const prospects: ObservationOpportunity[] = [
-    ...scoreResidualActions(route, residual),
-    ...operands.opportunities,
-    ...collectScoredUnreadAndDirectoryGaps(input, contract, route, operands.hasTargetedProbe).map(({ action, incidence, tieScore }) => ({
+  const residualOps = scoreResidualActions(route, residual);
+  const specific = [...residualOps, ...operands.opportunities];
+  const navigation = collectScoredUnreadAndDirectoryGaps(input, contract, route, operands.hasTargetedProbe)
+    .map(({ action, incidence, tieScore }) => ({
       action, incidence, tieScore, obligation: "unread_navigation", cited: [],
       distinction: "unread_span" as const, disagreement: UNREAD_DISAGREEMENT
-    }))
-  ];
-  return rankObservationActions(contract.task_revision, prospects, route, actionCost);
+    }));
+  return rankObservationActions(contract.task_revision, [...specific, ...navigation], route, actionCost);
 }
 
 function directoryQueryTokens(contract: TaskContract): string[] {
@@ -147,10 +144,13 @@ function scoreResidualActions(
   ]) {
     const actions = resolveResidualGaps(route, items);
     for (const [incidence, selected] of [[local, actions.local], [bridge, actions.bridge]] as const) {
-      for (const { item, action } of selected) result.push({
-        obligation: canonicalJson(["obs_residual", [...item.cited].sort()]), action,
-        cited: item.cited, distinction: item.distinction, disagreement: item.disagreement, incidence, weight
-      });
+      for (const { item, action } of selected) {
+        const { obs } = item;
+        const obligation = action.kind === "open_at" || action.kind === "adjacent_turns"
+          ? canonicalJson(["carrier_residual", obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest])
+          : canonicalJson(["obs_residual", obs.observation_id]);
+        result.push({ obligation, action, cited: item.cited, distinction: item.distinction, disagreement: item.disagreement, incidence, weight });
+      }
     }
   }
   return result;
@@ -174,9 +174,13 @@ function rankObservationActions(
     byAction.set(key, group);
   }
   const cost = actionCost || 1;
-  const score = (group: RankedAction): number => [...group.terms.entries()]
-    .filter(([obligation]) => obligation !== "unread_navigation" || group.terms.size === 1)
-    .reduce((sum, [, value]) => sum + value, 0) / cost;
+  const score = (group: RankedAction): number => {
+    const navFloor = group.terms.get("unread_navigation") ?? 0;
+    const specificSum = [...group.terms.entries()]
+      .filter(([key]) => key !== "unread_navigation")
+      .reduce((sum, [, value]) => sum + value, 0);
+    return Math.max(navFloor, specificSum) / cost;
+  };
   return [...byAction].sort(([, a], [, b]) => score(b) - score(a) || b.tieScore - a.tieScore)
     .map(([actionKey, { best, cited }]) => TaskObservationGapSchema.parse({
       gap_id: canonicalJson([taskRevision, best.distinction, actionKey]), action_key: actionKey, task_revision: taskRevision,
@@ -228,7 +232,7 @@ function collectResidualObservationGaps(
 function resolveResidualGaps(route: RouteCtx, items: readonly ResidualItem[]): Readonly<{ local: PlannedResidual[]; bridge: PlannedResidual[] }> {
   const local: PlannedResidual[] = [], bridge: PlannedResidual[] = [];
   for (const item of items) {
-    const obsPinExposures = route.exposuresByPin.get(canonicalJson([item.obs.workspace_id, item.obs.root_id, item.obs.source_version, item.obs.content_digest])) ?? [];
+    const obsPinExposures = route.exposuresByPin.get(versionedPinKey(item.obs)) ?? [];
     const extracted = extractObservationAnchorTokens(item.obs, route.queryTokens, obsPinExposures);
     const chosen = selectRoutableActions({ obs: item.obs, distinction: item.distinction, anchorTokens: extracted.anchors, keySet: extracted.keySet, route });
     if (chosen.local !== null) local.push({ item, action: chosen.local });
@@ -240,7 +244,7 @@ function resolveResidualGaps(route: RouteCtx, items: readonly ResidualItem[]): R
 function collectScoredUnreadAndDirectoryGaps(
   input: PlanTaskObservationsInput, contract: TaskContract, route: RouteCtx, hasTargetedProbe: boolean
 ): readonly NavigationMatch[] {
-  const obsByPin = groupBy(input.observations, (o) => canonicalJson([o.workspace_id, o.root_id, o.source_version, o.content_digest]));
+  const obsByPin = groupBy(input.observations, versionedPinKey);
   const candidates: NavigationMatch[] = [];
   const query = directoryQueryTokens(contract);
   for (const [pinKey, exposures] of route.exposuresByPin) {

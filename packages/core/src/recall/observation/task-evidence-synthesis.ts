@@ -10,7 +10,7 @@ import {
   partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { premiseBindingConflict, readBinding } from "./premise-bindings.js";
+import { normalizeBindingValue, premiseBindingConflict, readBinding } from "./premise-bindings.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
 import { hasScopedStateOperands, hasUnanchoredSupersession, isWithinLatestCutoff, resolveIntensiveStates } from "./task-state-reduction.js";
@@ -55,9 +55,23 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const diffEdges = input.diffEdges.filter(established);
   const eqEdges = selectSynthesisEqualityEdges(observations, input.eqEdges, input.diffEdges, contract, guardModel, established);
   const ctx = synthesisContext(guardModel);
-  const speakerByPin = new Map(input.exposures.map((exp) =>
-    [versionedPinKey(exp), exp.turn_attribution?.speaker ?? exp.turn_attribution?.host_role] as const));
-  const speakerFor = (obs: GroundedObservation): string | null => speakerByPin.get(versionedPinKey(obs)) ?? null;
+  const exposuresByPin = new Map<string, SourceExposureDescriptor[]>();
+  for (const exposure of input.exposures) {
+    const key = versionedPinKey(exposure);
+    const group = exposuresByPin.get(key) ?? [];
+    group.push(exposure);
+    exposuresByPin.set(key, group);
+  }
+  const speakerFor = (obs: GroundedObservation): string | null => {
+    const exposures = exposuresByPin.get(versionedPinKey(obs)) ?? [];
+    const exposure = exposures.find((exp) => exp.start_byte <= obs.mention_span.abs_start &&
+      exp.end_byte >= obs.mention_span.abs_end) ?? exposures[0];
+    const attribution = exposure?.turn_attribution;
+    if (attribution?.speaker !== undefined) return attribution.speaker;
+    const actor = obs.bindings?.actor;
+    if (actor !== undefined && normalizeBindingValue(actor) === "assistant") return "assistant";
+    return attribution?.host_role ?? null;
+  };
   const { components, disqualified } = summarizeComponents(contract, observations, eqEdges, diffEdges, ctx, speakerFor);
   const summaries = components.map(({ summary }) => summary);
   const confirmed = summaries.filter((c) => c.qualification === "true");

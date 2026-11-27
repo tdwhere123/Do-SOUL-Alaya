@@ -3,14 +3,14 @@ import type { DisqualificationReason, GroundedObservation, PremiseGoal, Variable
 type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referent_resolution" | "support_role">;
 
 export function normalizeBindingValue(value: string): string {
-  return value.normalize("NFKC").trim().toLowerCase();
+  return value.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/gu, "-");
 }
 
 export function readBinding(bindings: Readonly<VariableBindings> | undefined, key: string): string | undefined {
   return bindings !== undefined && Object.hasOwn(bindings, key) ? bindings[key] : undefined;
 }
 
-const UNBOUND_VALUE = /^(?:[?*_-]+|\?[^\s]+|\$[a-z_][\w-]*|<[^>]+>|unknown|unbound|placeholder|null|undefined|n\/a)$/iu;
+const UNBOUND_VALUE = /^(?:[?*_-]+|\?[^\s]+|\$[a-z_-][\w-]*|<[^>]+>|unknown|unbound|none|placeholder|null|undefined|n\/a)$/iu;
 const SCOPE_KEYS = new Set(["scope", "domain", "jurisdiction", "domain_scope"]);
 
 export function readJoinDomainValue(bindings: Readonly<VariableBindings> | undefined, key: string): string | undefined {
@@ -50,7 +50,11 @@ export function evaluatePremiseGoalRow(
     (goal.support_role !== undefined && premise.support_role !== undefined && goal.support_role !== premise.support_role)) {
     return { status: "unwitnessed", targeted, missing_bindings, missing_output_vars };
   }
-  const status = missing_output_vars.length > 0 || premise.referent_resolution === "collective_or_deictic" ? "candidate" : "witnessed";
+  const joinVars = goal.join_vars ?? [];
+  const unresolvedReferent = premise.referent_resolution === "collective_or_deictic" &&
+    ((goal.output_vars?.length ?? 0) > 0 || joinVars.length === 0 ||
+      joinVars.some((key) => readJoinDomainValue(premise.bindings, key) === undefined));
+  const status = missing_output_vars.length > 0 || unresolvedReferent ? "candidate" : "witnessed";
   return { status, targeted, missing_bindings, missing_output_vars };
 }
 

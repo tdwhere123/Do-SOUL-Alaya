@@ -60,8 +60,11 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
       lines.push(`goal_pair_day_range=[${join.goal_pair_day_range.join(", ")}]`);
     }
   }
-  if (synthesis.disqualified_mentions.some((d) => d.reason === "scope_conflict") &&
-    (synthesis.confirmed_component_count === 0 || (join !== null && join.goal_satisfaction.some((g) => g.status !== "witnessed")))) {
+  const unresolvedScopeConflict = synthesis.disqualified_mentions.some((d) => d.reason === "scope_conflict") &&
+    (synthesis.confirmed_component_count === 0 || (join !== null && join.goal_satisfaction.some((g) => g.status !== "witnessed")));
+  const missingDomainScope = reduction.operand_gaps.some((gap) =>
+    gap.kind === "unwitnessed_premise_goal" && gap.missing_bindings.includes("domain_scope"));
+  if (unresolvedScopeConflict || missingDomainScope) {
     lines.push("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
   }
   const latest = synthesis.latest_active_component;

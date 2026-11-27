@@ -2,7 +2,8 @@ import {
   GapLegalActionSchema, canonicalJson, type GapLegalAction, type GroundedObservation, type MissingDistinction,
   type PremiseGoal, type TaskContract, type TaskEvidenceReduction, type TaskOperandGap
 } from "@do-soul/alaya-protocol";
-import { buildPinnedTarget, filterDistinctive, tokenizeNeutral, type BridgeRecallHint, type RouteCtx } from "./task-gap-routing.js";
+import { versionedPinKey } from "./physical-interval-coverage.js";
+import { buildPinnedTarget, computeActionKey, filterDistinctive, tokenizeNeutral, type BridgeRecallHint, type RouteCtx } from "./task-gap-routing.js";
 
 export type ObservationOpportunity = Readonly<{
   obligation: string;
@@ -32,10 +33,11 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
   const byGoal = new Map((contract.premise_goals ?? []).map((goal) => [goal.goal_id, goal]));
   const discovery = reduction.operand_gaps.find((gap) => gap.kind === "open_scope_discovery_obligation");
   const opportunities: ObservationOpportunity[] = [];
+  const collectiveReadsByGoal = new Map<string | null, Set<string>>();
   let hasTargetedProbe = false;
   for (const gap of reduction.operand_gaps) {
     const goal = gap.goal_id === null ? undefined : byGoal.get(gap.goal_id);
-    const routed = routeOperand(input, gap, goal, byId);
+    const routed = routeOperand(input, gap, goal, byId, collectiveReadsByGoal);
     if ((gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") &&
       routed.some(({ action }) => action.kind === "bridge_recall" && !route.isSettled(action))) hasTargetedProbe = true;
     opportunities.push(...routed);
@@ -43,13 +45,18 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
   const urgentHint = reduction.evidence_synthesis.confirmed_component_count === 0 || reduction.operand_gaps.some(
     (gap) => gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart"
   );
+  const openDiscoveryNeeded = reduction.scope_status === "open" && (urgentHint ||
+    contract.objective.kind === "enumerate" || contract.objective.kind === "exact_count" || contract.objective.kind === "latest" ||
+    (contract.premise_goals ?? []).some((goal) => goal.support_role === "prerequisite"));
   for (const [index, hint] of (input.hints ?? []).entries()) {
     const action = bridgeAction(hint.bridge_tokens.flatMap(tokenizeNeutral), hint.query_hint.trim());
     if (action !== null && !route.isSettled(action)) {
       hasTargetedProbe = true;
       opportunities.push({
         obligation: discovery?.gap_id ?? canonicalJson(["bridge_hint", index]), action,
-        cited: [], distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: urgentHint ? 0.9 : 0.6, tieScore: urgentHint ? 1 : 0
+        cited: [], distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT,
+        incidence: urgentHint ? 0.91 : openDiscoveryNeeded ? Math.max(0.82, 0.88 - index * 0.01) : 0.60,
+        tieScore: Math.max(0, 10 - index)
       });
     }
   }
@@ -64,7 +71,8 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
 }
 
 function routeOperand(
-  input: OperandRoute, gap: TaskOperandGap, goal: PremiseGoal | undefined, byId: ReadonlyMap<string, GroundedObservation>
+  input: OperandRoute, gap: TaskOperandGap, goal: PremiseGoal | undefined, byId: ReadonlyMap<string, GroundedObservation>,
+  collectiveReadsByGoal: Map<string | null, Set<string>>
 ): ObservationOpportunity[] {
   if (gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") {
     if (input.reduction.scope_status !== "open") return [];
@@ -79,8 +87,7 @@ function routeOperand(
   if (gap.kind !== "unresolved_collective_or_deictic_referent" && gap.kind !== "truncated_carrier_boundary") return [];
   const obs = byId.get(gap.observation_id);
   if (obs === undefined) return [];
-  const pin = canonicalJson([obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest]);
-  const exposures = input.route.exposuresByPin.get(pin) ?? [];
+  const exposures = input.route.exposuresByPin.get(versionedPinKey(obs)) ?? [];
   const common = { obligation: gap.gap_id, cited: [obs.observation_id] };
   if (gap.kind === "truncated_carrier_boundary") {
     const exposure = exposures.find((exp) => gap.direction === "before"
@@ -95,7 +102,7 @@ function routeOperand(
     return [{ ...common, action, distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: 1 }];
   }
   const base = {
-    ...common, distinction: "holder_attribution" as const,
+    ...common, obligation: canonicalJson(["collective_referent", gap.goal_id]), distinction: "holder_attribution" as const,
     disagreement: ["referent_resolved", "referent_unresolved"] as const
   };
   const actions: ObservationOpportunity[] = [];
@@ -105,12 +112,18 @@ function routeOperand(
       kind: "adjacent_turns", root_id: obs.root_id, adjacent_turns: 2,
       target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: -1 })
     });
-    actions.push({ ...base, action, incidence: 0.92 });
+    if (!input.route.isSettled(action)) {
+      const reads = collectiveReadsByGoal.get(gap.goal_id) ?? new Set<string>();
+      const incidence = reads.size === 0 ? 0.90 : reads.size === 1 ? 0.84 : 0.76;
+      reads.add(computeActionKey(action));
+      collectiveReadsByGoal.set(gap.goal_id, reads);
+      actions.push({ ...base, action, incidence });
+    }
   }
   const focused = goalTokens(goal);
   const bridge = bridgeAction(focused.length > 0 ? focused
     : [...tokenizeNeutral(obs.canonical_key ?? obs.verbatim_text), ...input.route.queryTokens]);
-  if (bridge !== null) actions.push({ ...base, action: bridge, incidence: 0.88 });
+  if (bridge !== null) actions.push({ ...base, action: bridge, incidence: 0.74 });
   return actions;
 }
 

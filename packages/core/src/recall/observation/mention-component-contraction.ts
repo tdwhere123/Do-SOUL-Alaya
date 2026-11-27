@@ -1,23 +1,12 @@
 import {
-  compareObservationInstants,
-  observationInstantOrderKey,
-  type EvidenceConflictRecord,
-  type GroundedDifferenceEdge,
-  type GroundedEqualityEdge,
-  type GroundedObservation,
-  type PremiseGuardExpr,
-  type TaskContract,
-  type TaskTemporalRequirement,
-  type TemporalReading
+  compareObservationInstants, observationInstantOrderKey,
+  type EvidenceConflictRecord, type GroundedDifferenceEdge, type GroundedEqualityEdge, type GroundedObservation,
+  type PremiseGuardExpr, type TaskContract, type TaskTemporalRequirement, type TemporalReading
 } from "@do-soul/alaya-protocol";
 import {
-  evalGuard,
-  evalGuard3,
-  resolveTruthConservative,
-  resolveTruthInWorld,
-  type ThreeValuedTruth
+  evalGuard, evalGuard3, resolveTruthConservative, resolveTruthInWorld, type ThreeValuedTruth
 } from "./guard-model.js";
-import { hasConflictingPremiseBindings, matchesPremiseGoal } from "./premise-bindings.js";
+import { evaluatePremiseGoalRow, hasConflictingPremiseBindings, normalizeBindingValue } from "./premise-bindings.js";
 
 type TemporalWindowStatus = "within_window" | "outside_window" | "ambiguous_overlap" | "undated";
 type ComponentTemporalStatus = TemporalWindowStatus | "conflict";
@@ -399,9 +388,15 @@ export function evaluateSingleObservationDimensions(
   let subject: ThreeValuedTruth =
     contract.subject_requirement === "any" ? "true" : revisionMatches ? evalTruth(obs.subject_match) : "unknown";
   const goals = contract.premise_goals ?? [];
-  if (contract.subject_requirement === "attributed_match" && revisionMatches && subject === "unknown" &&
-    goals.some((goal) => (goal.required_bindings?.actor !== undefined || goal.required_bindings?.possessor !== undefined) &&
-      matchesPremiseGoal(obs, goal, goals)) && !hasConflictingPremiseBindings(obs, goals)) {
+  const distinctGoalActors = new Set(goals.map((goal) => goal.required_bindings?.actor)
+    .filter((actor): actor is string => actor !== undefined && normalizeBindingValue(actor) !== "caller"));
+  if (contract.subject_requirement === "attributed_match" && revisionMatches &&
+    (subject === "unknown" || (subject === "false" && distinctGoalActors.size >= 2)) &&
+    !hasConflictingPremiseBindings(obs, goals) && goals.some((goal) => {
+      if (goal.required_bindings?.actor === undefined && goal.required_bindings?.possessor === undefined) return false;
+      const row = evaluatePremiseGoalRow(obs, goal, goals);
+      return row.targeted && row.missing_bindings.length === 0;
+    })) {
     subject = "true";
   }
   const category: ThreeValuedTruth = revisionMatches ? evalTruth(obs.category_match) : "unknown";
@@ -429,7 +424,10 @@ function resolveRealizationTruth(
   }
   const state = obs.support_role === "scheduled" && obs.realization_state === "unknown"
     ? "planned_or_hypothetical" : obs.realization_state;
-  if (state === "unknown") return "unknown";
+  if (state === "unknown") {
+    return allowedRealizations.has("realized_current") && allowedRealizations.has("realized_historical") &&
+      allowedRealizations.has("planned_or_hypothetical") ? "true" : "unknown";
+  }
   return allowedRealizations.has(state) ? "true" : "false";
 }
 

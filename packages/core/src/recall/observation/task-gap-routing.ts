@@ -17,6 +17,7 @@ export type BridgeRecallHint = Readonly<{ query_hint: string; bridge_tokens: rea
 export type DirectoryClueLike = Readonly<{
   label: string; line: string; opening_quote?: string;
   delivery_id?: string; workspace_id?: string; tokens?: readonly string[];
+  statement_ids?: readonly string[];
 }>;
 export type UnreadSpanLike = Readonly<{
   root_id: string; next_offset: number; workspace_id?: string; source_version?: string; content_digest?: string;
@@ -100,9 +101,23 @@ export function directoryActionKey(target: RoutableObservationReadTarget): strin
 }
 
 export function directoryEntrySignature(entry: DirectoryClueLike, workspaceId: string): string | undefined {
-  if (entry.line.trim().length === 0) return undefined;
-  return canonicalJson([workspaceId, entry.line.normalize("NFKC").toLowerCase().trim(),
-    (entry.opening_quote ?? "").normalize("NFKC").toLowerCase().trim()]);
+  if (entry.statement_ids !== undefined && entry.statement_ids.length > 0) {
+    return canonicalJson([workspaceId, "stmt", [...new Set(entry.statement_ids.map((id) => id.trim()).filter(Boolean))].sort()]);
+  }
+  const line = entry.line.normalize("NFKC").toLowerCase().trim().replace(/^\[?r\d+\]?\s*[:|\-]?\s*/iu, "");
+  return line.length === 0 ? undefined : canonicalJson([workspaceId, "line", line]);
+}
+
+export function isDirectoryQuoteAlreadyExposed(
+  entry: DirectoryClueLike, workspaceId: string, exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
+): boolean {
+  const normalize = (value: string): string => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
+  const quote = normalize(entry.opening_quote ?? "");
+  if (quote.length < 24) return false;
+  for (const exposures of exposuresByPin.values()) {
+    if (exposures.some((exposure) => exposure.workspace_id === workspaceId && normalize(exposure.text).includes(quote))) return true;
+  }
+  return false;
 }
 
 /**

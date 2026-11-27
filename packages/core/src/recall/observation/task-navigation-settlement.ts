@@ -1,7 +1,10 @@
 import {
   GapLegalActionSchema, canonicalJson, type GapLegalAction, type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
-import { computeActionKey, directoryActionKey, directoryEntrySignature, resolveDirectorySlotIdentity, type DirectoryClueLike } from "./task-gap-routing.js";
+import {
+  computeActionKey, directoryActionKey, directoryEntrySignature, isDirectoryQuoteAlreadyExposed,
+  resolveDirectorySlotIdentity, type DirectoryClueLike
+} from "./task-gap-routing.js";
 
 type LocalNavigation = Extract<GapLegalAction, { kind: "open_at" | "adjacent_turns" }>;
 
@@ -9,7 +12,6 @@ export function navigationSettlement(
   settled: ReadonlySet<string>, exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>,
   directoryEntries: readonly DirectoryClueLike[] = []
 ): (action: GapLegalAction) => boolean {
-  if (settled.size === 0) return () => false;
   const priorDeliveries = new Map<string, Set<string>>();
   for (const key of settled) {
     const action = parseSettledNavigation(key);
@@ -21,15 +23,17 @@ export function navigationSettlement(
     }
   }
   const directorySignatures = new Map<string, string>(), settledDirectorySignatures = new Set<string>();
+  const exposedDirectoryKeys = new Set<string>();
   if (directoryEntries.length > 0) {
     const workspaces = [...new Set([...exposuresByPin.values()].map((entries) => entries[0]?.workspace_id)
       .filter((workspace) => workspace !== undefined))];
     for (const entry of directoryEntries) {
       const slot = resolveDirectorySlotIdentity(entry, workspaces);
       if ("reason" in slot) continue;
+      const key = directoryActionKey({ kind: "delivery_slot", ...slot, label: entry.label });
+      if (isDirectoryQuoteAlreadyExposed(entry, slot.workspace_id, exposuresByPin)) exposedDirectoryKeys.add(key);
       const signature = directoryEntrySignature(entry, slot.workspace_id);
       if (signature === undefined) continue;
-      const key = directoryActionKey({ kind: "delivery_slot", ...slot, label: entry.label });
       directorySignatures.set(key, signature);
       if (settled.has(key)) settledDirectorySignatures.add(signature);
     }
@@ -39,9 +43,9 @@ export function navigationSettlement(
     if (settled.has(key)) return true;
     if (action.kind === "open_directory_entry" && action.target.kind === "delivery_slot") {
       const signature = directorySignatures.get(key);
-      return signature !== undefined && settledDirectorySignatures.has(signature);
+      return exposedDirectoryKeys.has(key) || (signature !== undefined && settledDirectorySignatures.has(signature));
     }
-    return (action.kind === "open_at" || action.kind === "adjacent_turns") &&
+    return priorDeliveries.size > 0 && (action.kind === "open_at" || action.kind === "adjacent_turns") &&
       exposureSignatures(action, exposuresByPin).some(([delivery, signature]) =>
         [...(priorDeliveries.get(signature) ?? [])].some((prior) => prior !== delivery));
   };

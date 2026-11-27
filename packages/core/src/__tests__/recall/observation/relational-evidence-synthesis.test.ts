@@ -4,11 +4,12 @@ import {
   admitGroundedObservation, computeUtcCalendarDayDiff, formatVerifiableEvidencePromptBlock,
   reduceTaskEvidence, requireHostSpan, resolveEffectiveObservationInstant, synthesizeVerifiableEvidenceSummary
 } from "../../../index.js";
-import { catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
+import { readJoinDomainValue } from "../../../recall/observation/premise-bindings.js";
+import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 type ObservationFields = Pick<GroundedObservationInput,
   "bindings" | "goal_ids" | "measure" | "state_value" | "effective_at_iso" | "supersedes_observation_id" |
-  "canonical_key" | "realization_state" | "subject_match" | "support_role">;
+  "canonical_key" | "realization_state" | "subject_match" | "support_role" | "referent_resolution">;
 
 function observation(
   id: string, fields: Omit<ObservationFields, "realization_state"> & Partial<Pick<ObservationFields, "realization_state">>,
@@ -76,16 +77,79 @@ describe("relational evidence synthesis", () => {
     };
     const observations = ["actor_a", "actor_b"].map((actor) =>
       observation(actor, { subject_match: "unknown", bindings: { actor, topic: "topic_shared" } }));
-    const excluded = observation("excluded", { subject_match: "false", bindings: { actor: "actor_a", topic: "topic_shared" } });
+    const excluded = observation("excluded", { subject_match: "false", bindings: { topic: "topic_shared" } });
     const { summary } = synthesize({ contract, observations: [...observations, excluded] });
     expect(summary.relational_join).toMatchObject({
-      joined_bindings: [{ topic: "topic_shared" }],
+      joined_bindings: [{ topic: "topic-shared" }],
       goal_satisfaction: [
         { goal_id: "actor_a", status: "witnessed", component_ids: ["C1"] },
         { goal_id: "actor_b", status: "witnessed", component_ids: ["C2"] }
       ]
     });
     expect(summary.disqualified_mentions).toMatchObject([{ observation_id: "excluded", reason: "subject_mismatch" }]);
+  });
+
+  it("joins concretely bound collective mentions across actor goals and separator spellings", () => {
+    const goals: NonNullable<TaskContract["premise_goals"]> = [
+      { goal_id: "g1", required_bindings: { actor: "actor_a" }, join_vars: ["activity"], output_vars: [] },
+      { goal_id: "g2", required_bindings: { actor: "actor_b" }, join_vars: ["activity"], output_vars: [] }
+    ];
+    const contract: TaskContract = { ...overlapContract, premise_goals: goals };
+    const observations = [
+      { actor: "actor-a", activity: "activity_alpha", member: "member_one" },
+      { actor: "actor_b", activity: "activity-alpha", member: "member_two" }
+    ].map((bindings, index) => observation(`mention_${index}`, {
+      bindings, goal_ids: ["g1", "g2"], subject_match: "false", referent_resolution: "collective_or_deictic"
+    }));
+    const { summary } = synthesize({ contract, observations });
+    expect(summary.disqualified_mentions).toEqual([]);
+    expect(summary.relational_join).toMatchObject({
+      joined_bindings: [{ activity: "activity-alpha" }],
+      goal_satisfaction: [{ goal_id: "g1", status: "witnessed" }, { goal_id: "g2", status: "witnessed" }]
+    });
+    const withOutputs = { ...contract, premise_goals: goals.map((goal) => ({ ...goal, output_vars: ["member"] })) };
+    const candidates = synthesize({ contract: withOutputs, observations }).summary.relational_join;
+    expect(candidates?.goal_satisfaction.map(({ status }) => status)).toEqual(["candidate", "candidate"]);
+    expect(candidates?.joined_bindings).toEqual([]);
+  });
+
+  it.each(["actor_a", "caller"])("preserves negative subject evidence on a single-actor contract for %s", (actor) => {
+    const contract: TaskContract = {
+      ...overlapContract, premise_goals: [{ goal_id: "g1", required_bindings: { actor }, join_vars: ["activity"] }]
+    };
+    const observations = [observation("mention", { subject_match: "false", bindings: { actor, activity: "activity-alpha" } })];
+    expect(synthesize({ contract, observations }).summary.disqualified_mentions).toMatchObject([{ reason: "subject_mismatch" }]);
+  });
+
+  it.each(["unknown", "unbound", "none", "null", "undefined", "n/a", "placeholder", "?x", "$x", "<x>", "?*_-"])(
+    "keeps %s out of the concrete join domain",
+    (value) => expect(readJoinDomainValue({ activity: value }, "activity")).toBeUndefined()
+  );
+
+  it("qualifies an unknown realization only when every concrete state is allowed", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "enumerate" }),
+      allowed_realization_states: ["realized_current", "realized_historical", "planned_or_hypothetical"]
+    };
+    const observations = [observation("mention", { realization_state: "unknown" })];
+    expect(synthesize({ contract, observations }).summary.confirmed_components).toMatchObject([{ qualification: "true" }]);
+    const restricted: TaskContract = { ...contract, allowed_realization_states: ["realized_current", "realized_historical"] };
+    expect(synthesize({ contract: restricted, observations }).summary.candidate_components).toMatchObject([{ qualification: "unknown" }]);
+  });
+
+  it("uses covering attribution and an assistant actor fallback on a shared source pin", () => {
+    const first = "Statement one.", second = "Statement two.";
+    const carrier = makeExp("carrier_a", first + second);
+    const named = { ...carrier, end_byte: Buffer.byteLength(first), text: first, turn_attribution: { speaker: "actor_a" } };
+    const unnamed = {
+      ...carrier, start_byte: named.end_byte, text: second, turn_attribution: { host_role: "user" as const }
+    };
+    const observations = [
+      admitObs(catWith(named, []), "mention_one", first),
+      { ...admitObs(catWith(unnamed, []), "mention_two", second), bindings: { actor: " ＡＳＳＩＳＴＡＮＴ " } }
+    ];
+    const { summary } = synthesize({ contract: contractFor({ kind: "enumerate" }), observations, exposures: [named, unnamed] });
+    expect(summary.confirmed_components).toMatchObject([{ speaker: "actor_a" }, { speaker: "assistant" }]);
   });
 
   it("joins two premise hops through the same entity and rejects a conflicting explicit goal citation", () => {
@@ -137,6 +201,21 @@ describe("relational evidence synthesis", () => {
     expect(summary.disqualified_mentions).toMatchObject([{ observation_id: "scope-b", reason: "scope_conflict" }]);
     expect(summary.abstention_guard).toBe("abstain_only_disqualified_mentions");
     expect(reduction.observed_count_bounds.max).toBe(0);
+    expect(formatVerifiableEvidencePromptBlock(summary, reduction))
+      .toContain("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
+  });
+
+  it("emits a scope abstention notice for an unwitnessed required domain", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: [{ goal_id: "g1", required_bindings: { actor: "actor_a", domain_scope: "scope_local" } }]
+    };
+    const observations = [observation("mention", { goal_ids: ["g1"], bindings: { actor: "actor_a" } })];
+    const { summary, reduction } = synthesize({ contract, observations });
+    expect(summary.disqualified_mentions).toEqual([]);
+    expect(reduction.operand_gaps).toContainEqual(expect.objectContaining({
+      kind: "unwitnessed_premise_goal", missing_bindings: ["domain_scope"]
+    }));
     expect(formatVerifiableEvidencePromptBlock(summary, reduction))
       .toContain("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
   });

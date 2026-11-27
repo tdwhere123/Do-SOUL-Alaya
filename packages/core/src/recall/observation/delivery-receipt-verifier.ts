@@ -254,7 +254,8 @@ function extractOrdinaryWire(wire: SoulMemorySearchResponseWire, workspaceId: st
       unreadSpans.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, next_offset: !span.content_complete ? span.content_end : 0, label, delivery_id: wire.delivery_id });
     }
   }
-  const directoryEntries: DirectoryClueEntry[] = (wire.member_index ?? []).map((line) => ({ label: line.label, line: line.line, delivery_id: wire.delivery_id, workspace_id: workspaceId }));
+  const directoryEntries = (wire.member_index ?? []).map((entry): DirectoryClueEntry =>
+    ({ label: entry.label, line: entry.line, delivery_id: wire.delivery_id, workspace_id: workspaceId, statement_ids: entry.statement_ids }));
   const withinBudgetRows = wire.results.every((r) => r.budget_state.within_budget) && (wire.results.length === 0 || totalRowTokens <= maxRowTokens);
   return {
     encoder_id: deltaAllowed && wire.index?.representation.disclosure_codec === "page_delta" ? "ordinary_page_delta_v2" : "ordinary_wire_v1",
@@ -307,7 +308,7 @@ function extractPassageWire(
   taskObservations: readonly GroundedObservation[]
 ): ExtractedWireDelivery {
   const directoryEntries: DirectoryClueEntry[] = (passage.directory ?? []).map((dir) => ({
-    label: dir.label, line: dir.line, delivery_id: passage.delivery_id, workspace_id: workspaceId,
+    label: dir.label, line: dir.line, delivery_id: passage.delivery_id, workspace_id: workspaceId, statement_ids: dir.statement_ids,
     ...(dir.attribution?.opening_quote === undefined ? {} : { opening_quote: dir.attribution.opening_quote })
   }));
   const compCheck = companionWire === undefined
