@@ -315,6 +315,16 @@ export {
   type RankedDiscourseNeighbor
 } from "./recall/observation/discourse-hypergraph-activation.js";
 export {
+  computeUtcCalendarDayDiff,
+  formatVerifiableEvidencePromptBlock,
+  synthesizeVerifiableEvidenceSummary,
+  type ConsecutiveDateDelta,
+  type DisqualifiedMentionSummary,
+  type SynthesizeVerifiableEvidenceInput,
+  type SynthesizedComponentSummary,
+  type VerifiableEvidenceSynthesis
+} from "./recall/observation/verifiable-answer-synthesis.js";
+export {
   computeVersionedIntervalUnionBytes,
   selectJointIntervalUnionPack,
   type PackTaskContext,
