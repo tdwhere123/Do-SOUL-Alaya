@@ -62,7 +62,7 @@ export function summarizePremiseJoin(
     for (const key of new Set(goal.join_vars)) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const relations = goals.map((goal) => buildGoalRelation(
-    goal, [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort(), components
+    goal, goals, [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort(), components
   ));
   const hasSharedVariables = relations.some((relation) => relation.join_vars.length > 0);
   const solutions = hasSharedVariables ? joinWitnessedRelations(relations) : [];
@@ -88,12 +88,12 @@ export function summarizePremiseJoin(
 }
 
 function buildGoalRelation(
-  goal: PremiseGoal, joinVars: readonly string[], components: readonly RelationalComponent[]
+  goal: PremiseGoal, allGoals: readonly PremiseGoal[], joinVars: readonly string[], components: readonly RelationalComponent[]
 ): GoalRelation {
   const rows: GoalRow[] = [];
   for (const { summary, viable, confirmed, confirmed_bindings } of components) {
     const matches = (obs: GroundedObservation, bindings: Bindings): boolean =>
-      matchesPremiseGoal({ goal_ids: obs.goal_ids, bindings: { ...bindings, ...obs.bindings } }, goal);
+      matchesPremiseGoal({ goal_ids: obs.goal_ids, bindings: { ...bindings, ...obs.bindings } }, goal, allGoals);
     const witness = summary.qualification === "true" && confirmed.some((obs) => matches(obs, confirmed_bindings));
     if (!witness && !viable.some((obs) => matches(obs, summary.bindings))) continue;
     const bindings = witness ? confirmed_bindings : summary.bindings;

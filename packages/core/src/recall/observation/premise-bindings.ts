@@ -20,11 +20,33 @@ function conflictsWithConstants(premise: BoundPremise, goal: PremiseGoal): boole
   });
 }
 
-export function matchesPremiseGoal(premise: BoundPremise, goal: PremiseGoal): boolean {
+function sameRequiredBindings(
+  left: Readonly<VariableBindings> | undefined,
+  right: Readonly<VariableBindings> | undefined
+): boolean {
+  const lEntries = Object.entries(left ?? {}).map(([k, v]) => [k, normalizeBindingValue(v)] as const).sort((a, b) => a[0].localeCompare(b[0]));
+  const rEntries = Object.entries(right ?? {}).map(([k, v]) => [k, normalizeBindingValue(v)] as const).sort((a, b) => a[0].localeCompare(b[0]));
+  if (lEntries.length !== rEntries.length) return false;
+  return lEntries.every(([k, v], i) => rEntries[i]![0] === k && rEntries[i]![1] === v);
+}
+
+export function matchesPremiseGoal(
+  premise: BoundPremise,
+  goal: PremiseGoal,
+  allGoals?: readonly PremiseGoal[]
+): boolean {
   if (conflictsWithConstants(premise, goal)) return false;
-  if (premise.goal_ids?.includes(goal.goal_id) === true) return true;
-  return goal.required_bindings !== undefined && premise.bindings !== undefined &&
-    Object.keys(goal.required_bindings).every((key) => readBinding(premise.bindings, key) !== undefined);
+  if ((premise.goal_ids?.length ?? 0) > 0) {
+    return premise.goal_ids!.includes(goal.goal_id);
+  }
+  const req = goal.required_bindings;
+  if (req === undefined || Object.keys(req).length === 0 || premise.bindings === undefined) return false;
+  if (!Object.keys(req).every((key) => readBinding(premise.bindings, key) !== undefined)) return false;
+  if (allGoals !== undefined && allGoals.length > 1) {
+    const ambiguous = allGoals.filter((other) => sameRequiredBindings(req, other.required_bindings)).length > 1;
+    if (ambiguous) return false;
+  }
+  return true;
 }
 
 export function hasConflictingPremiseBindings(obs: GroundedObservation, goals: readonly PremiseGoal[]): boolean {

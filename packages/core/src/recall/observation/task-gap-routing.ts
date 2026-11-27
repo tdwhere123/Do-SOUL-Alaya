@@ -158,8 +158,9 @@ export function collectOpenScopeBridgeActions(params: Readonly<{
 }>): Readonly<{ urgent: readonly GapLegalAction[]; fallback: readonly GapLegalAction[] }> {
   const { contract, observations, scopeStatus, route, bridgeHints, allowOpenScopeBridge } = params;
   const confirmedObs = observations.filter((o) => o.subject_match === "true" && o.category_match === "true");
-  const unwitnessed = (contract.premise_goals ?? []).filter((goal) =>
-    !confirmedObs.some((obs) => matchesPremiseGoal(obs, goal)));
+  const allGoals = contract.premise_goals ?? [];
+  const unwitnessed = allGoals.filter((goal) =>
+    !confirmedObs.some((obs) => matchesPremiseGoal(obs, goal, allGoals)));
   const preferBridge = confirmedObs.length === 0 || unwitnessed.length > 0;
   const urgent: GapLegalAction[] = [];
   const fallback: GapLegalAction[] = [];

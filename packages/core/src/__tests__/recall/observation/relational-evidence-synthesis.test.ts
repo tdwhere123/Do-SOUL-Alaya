@@ -118,6 +118,22 @@ describe("bound temporal coordinates", () => {
     expect(summary.relational_join?.goal_pair_day_delta).toBe(21);
     expect(formatVerifiableEvidencePromptBlock(summary, reduction)).toContain("goal_pair_day_delta=21");
     expect(computeUtcCalendarDayDiff("0099-12-31T00:00:00Z", "0100-01-01T00:00:00Z")).toBe(1);
+
+    const sameActorGoals: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: [
+        { goal_id: "g1", required_bindings: { actor: "alpha" } },
+        { goal_id: "g2", required_bindings: { actor: "alpha" } }
+      ]
+    };
+    const startObs = observation("g1-start", { goal_ids: ["g1"], bindings: { actor: "alpha" } }, "2023-02-11T00:00:00Z");
+    const endObs = observation("g2-end", { goal_ids: ["g2"], bindings: { actor: "alpha" } }, "2023-03-04T00:00:00Z");
+    const distractorDur = observation("untargeted-dur", {
+      bindings: { actor: "alpha" }, state_value: "6 weeks", measure: { value: 6, unit: "weeks", kind: "intensive" }
+    });
+    const sameActorSynth = synthesize({ contract: sameActorGoals, observations: [startObs, endObs, distractorDur] }).summary;
+    expect(sameActorSynth.relational_join?.goal_pair_day_delta).toBe(21);
+    expect(sameActorSynth.numeric_component_sum).toBeNull();
   });
 });
 
