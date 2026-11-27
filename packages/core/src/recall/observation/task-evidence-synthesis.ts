@@ -10,7 +10,7 @@ import {
   partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { normalizeBindingValue, premiseBindingConflict, readBinding } from "./premise-bindings.js";
+import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
 import { hasScopedStateOperands, hasUnanchoredSupersession, isWithinLatestCutoff, resolveIntensiveStates } from "./task-state-reduction.js";
@@ -76,7 +76,12 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const summaries = components.map(({ summary }) => summary);
   const confirmed = summaries.filter((c) => c.qualification === "true");
   const candidates = summaries.filter((c) => c.qualification === "unknown");
-  const activePool = confirmed.length > 0 ? confirmed : candidates;
+  const goals = contract.premise_goals ?? [];
+  const allGoalsRequireScope = goals.length > 0 && goals.every((goal) => goal.required_bindings?.domain_scope !== undefined);
+  const eligibleCandidates = allGoalsRequireScope
+    ? candidates.filter((c) => readJoinDomainValue(c.bindings, "domain_scope") !== undefined)
+    : candidates;
+  const activePool = confirmed.length > 0 ? confirmed : eligibleCandidates;
   const nonSuperseded = activePool.filter((c) => !c.superseded);
   const timeline = activePool.filter((c) => c.effective_iso !== null)
     .sort((a, b) => (compareObservationInstants(a.effective_iso!, b.effective_iso!) ?? 0) || a.component_id.localeCompare(b.component_id));
@@ -156,8 +161,8 @@ function summarizeComponents(
     const mergedBindings = mergeConsistentBindings(viable);
     const goals = contract.premise_goals ?? [];
     const missingRequiredScopeOrOutput = goals.length > 0 && goals.every((goal) =>
-      (goal.required_bindings?.domain_scope !== undefined && readBinding(mergedBindings, "domain_scope") === undefined) ||
-      (goal.output_vars ?? []).some((key) => readBinding(mergedBindings, key) === undefined)
+      (goal.required_bindings?.domain_scope !== undefined && readJoinDomainValue(mergedBindings, "domain_scope") === undefined) ||
+      (goal.output_vars ?? []).some((key) => readJoinDomainValue(mergedBindings, key) === undefined)
     );
     const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingRequiredScopeOrOutput
       ? "unknown" : evaluation.qualification;

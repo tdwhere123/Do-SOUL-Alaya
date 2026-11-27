@@ -34,10 +34,11 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
   const discovery = reduction.operand_gaps.find((gap) => gap.kind === "open_scope_discovery_obligation");
   const opportunities: ObservationOpportunity[] = [];
   const collectiveReadsByGoal = new Map<string | null, Set<string>>();
+  const counterpartProbesByGoal = new Map<string | null, number>();
   let hasTargetedProbe = false;
   for (const gap of reduction.operand_gaps) {
     const goal = gap.goal_id === null ? undefined : byGoal.get(gap.goal_id);
-    const routed = routeOperand(input, gap, goal, byId, collectiveReadsByGoal);
+    const routed = routeOperand(input, gap, goal, byId, collectiveReadsByGoal, counterpartProbesByGoal);
     if ((gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") &&
       routed.some(({ action }) => action.kind === "bridge_recall" && !route.isSettled(action))) hasTargetedProbe = true;
     opportunities.push(...routed);
@@ -72,16 +73,22 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
 
 function routeOperand(
   input: OperandRoute, gap: TaskOperandGap, goal: PremiseGoal | undefined, byId: ReadonlyMap<string, GroundedObservation>,
-  collectiveReadsByGoal: Map<string | null, Set<string>>
+  collectiveReadsByGoal: Map<string | null, Set<string>>, counterpartProbesByGoal: Map<string | null, number>
 ): ObservationOpportunity[] {
   if (gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") {
     if (input.reduction.scope_status !== "open") return [];
     const counterpart = gap.kind === "missing_join_counterpart";
     const action = bridgeAction(goalTokens(goal, counterpart ? gap.bound_value : undefined));
     if (action === null) return [];
+    let incidence = 0.9;
+    if (counterpart) {
+      const prior = counterpartProbesByGoal.get(gap.goal_id) ?? 0;
+      incidence = prior === 0 ? 0.90 : prior === 1 ? 0.88 : 0.85;
+      counterpartProbesByGoal.set(gap.goal_id, prior + 1);
+    }
     return [{
       obligation: gap.gap_id, action, cited: counterpart ? gap.witness_observation_ids : gap.candidate_observation_ids,
-      distinction: "category_qualification", disagreement: ["premise_witnessed", "premise_unwitnessed"], incidence: 0.9
+      distinction: "category_qualification", disagreement: ["premise_witnessed", "premise_unwitnessed"], incidence
     }];
   }
   if (gap.kind !== "unresolved_collective_or_deictic_referent" && gap.kind !== "truncated_carrier_boundary") return [];

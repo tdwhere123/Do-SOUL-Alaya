@@ -306,4 +306,35 @@ describe("premise-goal observation planning", () => {
       legal_action: { kind: "open_at", root_id: exposure.root_id, byte_offset: exposure.end_byte }
     });
   });
+
+  it("interleaves open-discovery bridge hints with diminishing join-counterpart probes on one goal", () => {
+    const exp = makeExp("e1", "actor_a observed alpha, bravo, and charlie.");
+    const cat = catWith(exp, ["alpha", "bravo", "charlie"]);
+    const contract: TaskContract = {
+      ...contractFor({ kind: "enumerate" }),
+      premise_goals: [
+        { goal_id: "g1", required_bindings: { actor: "actor_a" }, join_vars: ["entity"] },
+        { goal_id: "g2", required_bindings: { actor: "actor_b" }, join_vars: ["entity"] }
+      ]
+    };
+    const observations = ["alpha", "bravo"].map((term, i) => ({
+      ...admitObs(cat, `o-a${i}`, term), bindings: { actor: "actor_a", entity: `item-${term}` }
+    }));
+    const reduction = reduceTaskEvidence({ contract, observations, exposures: [exp] });
+    const request = {
+      contract, reduction, observations, exposures: [exp],
+      bridge_hints: [
+        { query_hint: "facet_one", bridge_tokens: ["facet_one"] },
+        { query_hint: "facet_two", bridge_tokens: ["facet_two"] }
+      ]
+    };
+    const initial = planTaskObservations(request);
+    expect(initial.gaps.slice(0, 5).map(({ legal_action }) => legal_action)).toMatchObject([
+      { kind: "bridge_recall", query_hint: "facet_one" },
+      { kind: "bridge_recall", query_hint: "actor_b" },
+      { kind: "bridge_recall", bridge_tokens: expect.arrayContaining(["actor_b", "item", "alpha"]) },
+      { kind: "bridge_recall", query_hint: "facet_two" },
+      { kind: "bridge_recall", bridge_tokens: expect.arrayContaining(["actor_b", "item", "bravo"]) }
+    ]);
+  });
 });

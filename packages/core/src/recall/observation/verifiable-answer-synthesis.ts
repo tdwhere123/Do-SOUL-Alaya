@@ -69,10 +69,11 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
     (synthesis.confirmed_component_count === 0 || (join !== null && join.goal_satisfaction.some((g) => g.status !== "witnessed")));
   const missingDomainScope = reduction.operand_gaps.some((gap) =>
     gap.kind === "unwitnessed_premise_goal" && gap.missing_bindings.includes("domain_scope"));
+  const scopeAbstentionRequired = (unresolvedScopeConflict || missingDomainScope) && synthesis.confirmed_component_count === 0;
   if (unresolvedScopeConflict || missingDomainScope) {
     lines.push("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
   }
-  const latest = synthesis.latest_active_component;
+  const latest = scopeAbstentionRequired ? null : synthesis.latest_active_component;
   if (latest !== null) {
     const latestTimeTag = latest.resolved_interval !== null
       ? `date=${latest.effective_iso?.slice(0, 10) ?? "undated"}`
@@ -85,7 +86,10 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
     lines.push(`deterministic_date_intervals=[total_span=${synthesis.span_days_earliest_to_latest} days | ${deltas}]`);
   }
   for (const rev of synthesis.ordered_state_revisions.slice(-18)) lines.push(`state_revision=${JSON.stringify(rev)}`);
-  for (const comp of [...synthesis.confirmed_components, ...synthesis.candidate_components].slice(0, 18)) {
+  const visibleComponents = scopeAbstentionRequired
+    ? synthesis.confirmed_components
+    : [...synthesis.confirmed_components, ...synthesis.candidate_components];
+  for (const comp of visibleComponents.slice(0, 18)) {
     const anchor = comp.resolved_interval === null ? ""
       : `resolved_time=${comp.resolved_interval.start_iso.slice(0, 10)}..${comp.resolved_interval.end_iso.slice(0, 10)} verbatim_time_phrase=${JSON.stringify(comp.resolved_interval.verbatim_anchor)} `;
     const role = comp.support_role === undefined || comp.support_role === "direct" ? "" : `:${comp.support_role.toUpperCase()}`;

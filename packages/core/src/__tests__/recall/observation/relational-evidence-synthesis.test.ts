@@ -213,11 +213,14 @@ describe("relational evidence synthesis", () => {
     const observations = [observation("mention", { goal_ids: ["g1"], bindings: { actor: "actor_a" } })];
     const { summary, reduction } = synthesize({ contract, observations });
     expect(summary.disqualified_mentions).toEqual([]);
+    expect(summary.abstention_guard).toBe("abstain_no_mentions");
     expect(reduction.operand_gaps).toContainEqual(expect.objectContaining({
       kind: "unwitnessed_premise_goal", missing_bindings: ["domain_scope"]
     }));
-    expect(formatVerifiableEvidencePromptBlock(summary, reduction))
-      .toContain("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
+    const block = formatVerifiableEvidencePromptBlock(summary, reduction);
+    expect(block).toContain("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
+    expect(block).not.toContain("[PARTIAL]");
+    expect(block).not.toContain("latest_observed_state=");
   });
 
   it("keeps a candidate goal without a scope contradiction", () => {
