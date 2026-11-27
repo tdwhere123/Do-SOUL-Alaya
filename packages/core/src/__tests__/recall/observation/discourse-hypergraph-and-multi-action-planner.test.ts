@@ -170,9 +170,10 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
     expect(plan.gaps.some((g) => g.legal_action.kind === "bridge_recall" && g.legal_action.bridge_tokens.includes("baked"))).toBe(true);
 
     // Settling adjacent_turns immediately advances to bridge_recall on step 2!
+    const adjGap = plan.gaps.find((g) => g.legal_action.kind === "adjacent_turns")!;
     const sess = advanceTaskObservationSession(
       createTaskObservationSession({ total_budget: 10, max_steps: 4 }),
-      { action_key: plan.gaps[0]!.action_key, cost: 1, outcome: "observed" }
+      { action_key: adjGap.action_key, cost: 1, outcome: "observed" }
     );
     const plan2 = planTaskObservations({
       contract, reduction: red, observations: [obsRes.observation], exposures: [exp], unread_spans: unread, session: sess

@@ -360,7 +360,6 @@ export { assertSourceSemanticAccounting, sourceSemanticEvidenceClosure } from ".
 
 export { SOURCE_INTERPRETATION_DEPENDENCY_CONTRACTS, sourceInterpretationDependsOnRecord } from "./garden/source-interpretation-dependency.js";
 export * from "./recall/grounded-mention-observation.js";
-export * from "./recall/task-reduction-authority.js";
 export {
   ObservationMeasureSchema, PremiseGoalSchema, VariableBindingsSchema,
   type ObservationMeasure, type PremiseGoal, type VariableBindings

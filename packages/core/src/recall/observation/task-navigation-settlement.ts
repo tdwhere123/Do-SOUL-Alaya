@@ -50,7 +50,7 @@ function exposureSignatures(
   const pin = canonicalJson([target.workspace_id, target.root_id, target.source_version, target.content_digest]);
   const exposures = exposuresByPin.get(pin) ?? [];
   return exposures.flatMap((exp) => {
-    if (exp.delivery_slot?.delivery_id !== target.delivery_id || exp.delivery_slot.label !== target.label) return [];
+    if (exp.delivery_slot === undefined || exp.delivery_slot.delivery_id !== target.delivery_id || exp.delivery_slot.label !== target.label) return [];
     const text = exp.text.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
     return [[target.delivery_id!, canonicalJson([target.workspace_id, action.kind, coordinate, exp.start_byte, exp.end_byte, text])] as const];
   });

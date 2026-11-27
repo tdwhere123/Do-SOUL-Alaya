@@ -16,8 +16,6 @@ import {
 } from "./grounded-mention-observation.js";
 import { ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema } from "./task-reduction-authority.js";
 
-export { ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema };
-
 export const TaskObservationSessionSchema = z
   .object({
     total_budget: NonNegativeFiniteNumberSchema,

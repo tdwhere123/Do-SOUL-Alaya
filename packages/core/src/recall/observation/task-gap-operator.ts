@@ -146,7 +146,7 @@ function scoreResidualActions(
     const actions = resolveResidualGaps(route, items);
     for (const [incidence, selected] of [[local, actions.local], [bridge, actions.bridge]] as const) {
       for (const { item, action } of selected) result.push({
-        obligation: canonicalJson([item.distinction, [...item.cited].sort()]), action,
+        obligation: canonicalJson(["obs_residual", [...item.cited].sort()]), action,
         cited: item.cited, distinction: item.distinction, disagreement: item.disagreement, incidence, weight
       });
     }
@@ -172,7 +172,9 @@ function rankObservationActions(
     byAction.set(key, group);
   }
   const cost = actionCost || 1;
-  const score = (group: RankedAction): number => [...group.terms.values()].reduce((sum, value) => sum + value, 0) / cost;
+  const score = (group: RankedAction): number => [...group.terms.entries()]
+    .filter(([obligation]) => obligation !== "unread_navigation" || group.terms.size === 1)
+    .reduce((sum, [, value]) => sum + value, 0) / cost;
   return [...byAction].sort(([, a], [, b]) => score(b) - score(a) || b.tieScore - a.tieScore)
     .map(([actionKey, { best, cited }]) => TaskObservationGapSchema.parse({
       gap_id: canonicalJson([taskRevision, best.distinction, actionKey]), action_key: actionKey, task_revision: taskRevision,
