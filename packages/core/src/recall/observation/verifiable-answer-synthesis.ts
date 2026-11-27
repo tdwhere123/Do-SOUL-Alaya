@@ -69,14 +69,16 @@ export function formatVerifiableEvidencePromptBlock(
     ({ reason }) => reason === "subject_mismatch" || reason === "binding_conflict"
   );
   if (
-    hasRoleAttributionExclusion &&
+    !(unresolvedScopeConflict || missingDomainScope) &&
+    (hasRoleAttributionExclusion || synthesis.abstention_guard === "abstain_only_disqualified_mentions") &&
     synthesis.confirmed_components.length === 0 &&
     synthesis.candidate_components.length === 0
   ) {
     lines.push("role_attribution_notice=OTHER_SPEAKER_OR_HOLDER_MENTIONS_EXCLUDED_VERIFY_QUESTION_PREMISE");
   }
   if (checkedOnly) {
-    lines.push(...formatCheckedAnchors(synthesis.confirmed_components));
+    const exactEndpointPairResolved = join?.goal_pair_day_delta !== null && join?.goal_pair_day_delta !== undefined;
+    lines.push(...formatCheckedAnchors(synthesis.confirmed_components, exactEndpointPairResolved));
     return lines.length === 1 ? "" : [...lines, "[/VERIFIABLE_EVIDENCE_SYNTHESIS]"].join("\n");
   }
   const latest = scopeAbstentionRequired ? null : synthesis.latest_active_component;
@@ -135,11 +137,21 @@ function appendStateAndMeasureCalculations(lines: string[], synthesis: Verifiabl
   }
 }
 
-function formatCheckedAnchors(components: VerifiableEvidenceSynthesis["confirmed_components"]): string[] {
-  const anchors = components.filter((comp) =>
-    comp.resolved_interval !== null || comp.measure !== null ||
-    comp.support_role === "inference_anchor"
-  ).slice(0, 12);
+function formatCheckedAnchors(
+  components: VerifiableEvidenceSynthesis["confirmed_components"],
+  exactEndpointPairResolved = false
+): string[] {
+  const anchors = components.filter((comp) => {
+    if (
+      exactEndpointPairResolved &&
+      comp.resolved_interval !== null &&
+      comp.resolved_interval.start_iso.slice(0, 10) !== comp.resolved_interval.end_iso.slice(0, 10) &&
+      comp.measure === null
+    ) {
+      return false;
+    }
+    return comp.resolved_interval !== null || comp.measure !== null || comp.support_role === "inference_anchor";
+  }).slice(0, 12);
   return anchors.map(({ resolved_interval, recorded_at, measure, support_role, representative_quote }) => {
     const fields: string[] = [];
     if (resolved_interval !== null) {
