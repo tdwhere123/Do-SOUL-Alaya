@@ -10,6 +10,7 @@ import type { RelationalComponent } from "./verifiable-relational-algebra.js";
 type StateEntry = Readonly<{ obs: GroundedObservation; qualification: "true" | "unknown" }>;
 type StateGroup = Readonly<{ key: string; entries: readonly StateEntry[] }>;
 type StateOrder = Readonly<{ ordered: readonly StateEntry[]; superseded: ReadonlySet<string>; cyclic: boolean }>;
+type OccurrenceInterval = Readonly<{ start_iso: string; end_iso: string }>;
 
 function explicitStateKey(obs: GroundedObservation): string | undefined {
   return obs.measure?.state_key ?? obs.bindings?.state_key;
@@ -52,17 +53,33 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
   return [...new Set(byId.values())];
 }
 
+function explicitOccurrenceInterval(obs: GroundedObservation): OccurrenceInterval | undefined {
+  if (obs.temporal_reading.kind === "interval") return obs.temporal_reading;
+  const instant = obs.effective_at_iso;
+  return instant === undefined ? undefined : { start_iso: instant, end_iso: instant };
+}
+
 function compareStateOrder(left: StateEntry, right: StateEntry): number {
-  const l = resolveEffectiveObservationInstant(left.obs);
-  const r = resolveEffectiveObservationInstant(right.obs);
+  const l = explicitOccurrenceInterval(left.obs);
+  const r = explicitOccurrenceInterval(right.obs);
   if (l !== undefined && r !== undefined) {
-    const time = compareObservationInstants(l, r) ?? 0;
-    if (time !== 0) return time;
+    if (compareObservationInstants(l.end_iso, r.start_iso) === -1) return -1;
+    if (compareObservationInstants(r.end_iso, l.start_iso) === -1) return 1;
+    return (compareObservationInstants(l.start_iso, r.start_iso) ?? 0) ||
+      (compareObservationInstants(l.end_iso, r.end_iso) ?? 0);
   }
+  // A recording time bounds an undated occurrence from above. An overlap favors the explicit occurrence.
+  if (l !== undefined) return 1;
+  if (r !== undefined) return -1;
   const leftRecorded = left.obs.recorded_at && observationInstantOrderKey(left.obs.recorded_at);
   const rightRecorded = right.obs.recorded_at && observationInstantOrderKey(right.obs.recorded_at);
   return leftRecorded && rightRecorded
-    ? leftRecorded.localeCompare(rightRecorded) : Number(l !== undefined) - Number(r !== undefined);
+    ? leftRecorded.localeCompare(rightRecorded) : Number(Boolean(leftRecorded)) - Number(Boolean(rightRecorded));
+}
+
+/** An unanchored revision cannot establish an overwrite of an explicitly dated occurrence. */
+export function hasUnanchoredSupersession(obs: GroundedObservation, prior: GroundedObservation | undefined): boolean {
+  return prior !== undefined && explicitOccurrenceInterval(obs) === undefined && explicitOccurrenceInterval(prior) !== undefined;
 }
 
 function orderRevisions(group: StateGroup): StateOrder {
@@ -70,7 +87,7 @@ function orderRevisions(group: StateGroup): StateOrder {
   const children = new Map<string, StateEntry[]>(), ready: StateEntry[] = [];
   for (const entry of group.entries) {
     const prior = entry.obs.supersedes_observation_id;
-    if (prior === undefined || !byId.has(prior)) ready.push(entry);
+    if (prior === undefined || !byId.has(prior) || hasUnanchoredSupersession(entry.obs, byId.get(prior)?.obs)) ready.push(entry);
     else {
       const bucket = children.get(prior) ?? [];
       bucket.push(entry);
@@ -83,8 +100,10 @@ function orderRevisions(group: StateGroup): StateOrder {
     const entry = ready.shift()!;
     ordered.push(entry);
     ready.push(...(children.get(entry.obs.observation_id) ?? []));
-    if (entry.qualification === "true" && entry.obs.supersedes_observation_id !== undefined && byId.has(entry.obs.supersedes_observation_id)) {
-      superseded.add(entry.obs.supersedes_observation_id);
+    const prior = entry.obs.supersedes_observation_id;
+    if (entry.qualification === "true" && prior !== undefined && byId.has(prior) &&
+      !hasUnanchoredSupersession(entry.obs, byId.get(prior)?.obs)) {
+      superseded.add(prior);
     }
   }
   const cyclic = ordered.length < group.entries.length;
@@ -133,9 +152,19 @@ function selectActiveRevision(order: StateOrder) {
   const winner = active.filter((entry) => entry.qualification === "true").at(-1) ?? active.at(-1)!;
   const ties = active.filter((other) => other !== winner && other.qualification === "true" &&
     compareStateOrder(other, winner) === 0 && stateValue(other.obs) !== stateValue(winner.obs));
-  const blocked = active.some((other) => other.qualification === "unknown" && (other === winner ||
-    other.obs.supersedes_observation_id === winner.obs.observation_id || resolveEffectiveObservationInstant(other.obs) === undefined ||
-    compareStateOrder(other, winner) >= 0));
+  const occurrence = explicitOccurrenceInterval(winner.obs);
+  const conflictingOverwrite = occurrence !== undefined && order.ordered.some(({ obs }) =>
+    obs.supersedes_observation_id === winner.obs.observation_id && hasUnanchoredSupersession(obs, winner.obs));
+  const blocked = conflictingOverwrite || active.some((other) => {
+    if (other.qualification !== "unknown") return false;
+    const supersedesWinner = other.obs.supersedes_observation_id === winner.obs.observation_id;
+    if (other === winner || supersedesWinner) return true;
+    const recorded = other.obs.recorded_at;
+    if (occurrence !== undefined && explicitOccurrenceInterval(other.obs) === undefined) {
+      return recorded === undefined || compareObservationInstants(recorded, occurrence.start_iso) !== -1;
+    }
+    return resolveEffectiveObservationInstant(other.obs) === undefined || compareStateOrder(other, winner) >= 0;
+  });
   return { winner, ties, blocked };
 }
 

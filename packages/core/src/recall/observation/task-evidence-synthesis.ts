@@ -13,7 +13,7 @@ import { versionedPinKey } from "./physical-interval-coverage.js";
 import { premiseBindingConflict, readBinding } from "./premise-bindings.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
-import { hasScopedStateOperands, isWithinLatestCutoff, resolveIntensiveStates } from "./task-state-reduction.js";
+import { hasScopedStateOperands, hasUnanchoredSupersession, isWithinLatestCutoff, resolveIntensiveStates } from "./task-state-reduction.js";
 import {
   computeUtcCalendarDayDiff, mergeConsistentBindings, summarizePremiseJoin, type RelationalComponent
 } from "./verifiable-relational-algebra.js";
@@ -116,8 +116,10 @@ function summarizeComponents(
   speakerFor: (obs: GroundedObservation) => string | null
 ) {
   const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
+  const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
   const superseded = new Set(observations.flatMap((obs) => obs.supersedes_observation_id !== undefined &&
-    qualifications.get(obs) === "true" && isWithinLatestCutoff(obs, contract) ? [obs.supersedes_observation_id] : []));
+    qualifications.get(obs) === "true" && isWithinLatestCutoff(obs, contract) &&
+    !hasUnanchoredSupersession(obs, byId.get(obs.supersedes_observation_id)) ? [obs.supersedes_observation_id] : []));
   const components: RelationalComponent[] = [], disqualified: DisqualifiedMentionSummary[] = [];
   partitionObservationsByEquality(observations, eqEdges).forEach((group, index) => {
     const evaluation = evaluateComponentQualifications(group, eqEdges, diffEdges, contract, ctx, []);
@@ -139,11 +141,11 @@ function summarizeComponents(
     const representative = selectRepresentative(withinCutoff.length > 0 ? withinCutoff : pool, superseded, contract.objective.kind === "latest");
     const mergedBindings = mergeConsistentBindings(viable);
     const goals = contract.premise_goals ?? [];
-    const missingAllGoalConstants = goals.length > 0 && goals.every((goal) =>
-      Object.keys(goal.required_bindings ?? {}).some((key) => readBinding(mergedBindings, key) === undefined) ||
+    const missingRequiredScopeOrOutput = goals.length > 0 && goals.every((goal) =>
+      (goal.required_bindings?.domain_scope !== undefined && readBinding(mergedBindings, "domain_scope") === undefined) ||
       (goal.output_vars ?? []).some((key) => readBinding(mergedBindings, key) === undefined)
     );
-    const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingAllGoalConstants
+    const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingRequiredScopeOrOutput
       ? "unknown" : evaluation.qualification;
     const summary: SynthesizedComponentSummary = {
       component_id: `C${index + 1}`, canonical_key: evaluation.canonical_key, qualification,

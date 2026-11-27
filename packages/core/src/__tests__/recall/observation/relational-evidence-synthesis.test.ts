@@ -8,7 +8,7 @@ import { catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 type ObservationFields = Pick<GroundedObservationInput,
   "bindings" | "goal_ids" | "measure" | "state_value" | "effective_at_iso" | "supersedes_observation_id" |
-  "canonical_key" | "realization_state" | "support_role">;
+  "canonical_key" | "realization_state" | "subject_match" | "support_role">;
 
 function observation(
   id: string, fields: Omit<ObservationFields, "realization_state"> & Partial<Pick<ObservationFields, "realization_state">>,
@@ -68,6 +68,26 @@ describe("relational evidence synthesis", () => {
     });
   });
 
+  it("witnesses each actor's premise from its own bindings when the overall subject is unknown", () => {
+    const contract: TaskContract = {
+      ...overlapContract,
+      query_tokens: ["topic"],
+      premise_goals: ["actor_a", "actor_b"].map((actor) => ({ goal_id: actor, required_bindings: { actor }, join_vars: ["topic"] }))
+    };
+    const observations = ["actor_a", "actor_b"].map((actor) =>
+      observation(actor, { subject_match: "unknown", bindings: { actor, topic: "topic_shared" } }));
+    const excluded = observation("excluded", { subject_match: "false", bindings: { actor: "actor_a", topic: "topic_shared" } });
+    const { summary } = synthesize({ contract, observations: [...observations, excluded] });
+    expect(summary.relational_join).toMatchObject({
+      joined_bindings: [{ topic: "topic_shared" }],
+      goal_satisfaction: [
+        { goal_id: "actor_a", status: "witnessed", component_ids: ["C1"] },
+        { goal_id: "actor_b", status: "witnessed", component_ids: ["C2"] }
+      ]
+    });
+    expect(summary.disqualified_mentions).toMatchObject([{ observation_id: "excluded", reason: "subject_mismatch" }]);
+  });
+
   it("joins two premise hops through the same entity and rejects a conflicting explicit goal citation", () => {
     const contract: TaskContract = {
       ...overlapContract,
@@ -117,10 +137,59 @@ describe("relational evidence synthesis", () => {
     expect(summary.disqualified_mentions).toMatchObject([{ observation_id: "scope-b", reason: "scope_conflict" }]);
     expect(summary.abstention_guard).toBe("abstain_only_disqualified_mentions");
     expect(reduction.observed_count_bounds.max).toBe(0);
+    expect(formatVerifiableEvidencePromptBlock(summary, reduction))
+      .toContain("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
+  });
+
+  it("keeps a candidate goal without a scope contradiction", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }), query_tokens: ["item"],
+      premise_goals: [{ goal_id: "target", required_bindings: { actor: "actor_a" }, output_vars: ["item"] }]
+    };
+    const obs = observation("item-unknown", { bindings: { actor: "actor_a" } });
+    const { summary, reduction } = synthesize({ contract, observations: [obs] });
+    expect(summary.relational_join?.goal_satisfaction).toMatchObject([{ goal_id: "target", status: "candidate" }]);
+    const prompt = formatVerifiableEvidencePromptBlock(summary, reduction);
+    expect(prompt).not.toContain("ALL_PREMISE_GOALS_UNWITNESSED");
+    expect(prompt).not.toContain("scope_abstention_notice=");
+  });
+
+  it("keeps attributed enumeration evidence qualified without the goal's possessor binding", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "enumerate" }), query_tokens: ["item"],
+      premise_goals: [{ goal_id: "target", required_bindings: { possessor: "actor_a" } }]
+    };
+    const obs = observation("item-alpha", {});
+    const { summary } = synthesize({ contract, observations: [obs] });
+    expect(summary.confirmed_component_count).toBe(1);
   });
 });
 
 describe("bound temporal coordinates", () => {
+  it("prefers an occurrence interval to a recording-time bound and retains order between undated reports", () => {
+    const contract = { ...contractFor({ kind: "latest" }), query_tokens: ["service"] };
+    const bindings = { state_key: "service_state" };
+    const onset = observation("onset", { state_value: "service_alpha", bindings },
+      "2023-04-30T00:00:00Z", "2023-05-26T08:25:00Z", "2023-04-01T00:00:00Z");
+    const retelling = observation("retelling", { state_value: "service_beta", bindings }, undefined, "2023-05-26T08:25:00Z");
+    const earlier = observation("report_a", { state_value: "service_alpha", bindings }, undefined, "2023-05-24T00:00:00Z");
+    const later = observation("report_b", { state_value: "service_beta", bindings }, undefined, "2023-05-27T00:00:00Z");
+    const anchoredLater = observation("onset_b", {
+      state_value: "service_beta", bindings, effective_at_iso: "2023-05-27T00:00:00Z"
+    });
+    const resolve = (observations: readonly typeof onset[]) =>
+      synthesize({ contract, observations }).summary.intensive_state_resolutions[0];
+
+    expect(resolve([onset, retelling])).toMatchObject({ value: "service_alpha", status: "unique_observed" });
+    expect(resolve([later, earlier])).toMatchObject({ value: "service_beta", status: "unique_observed" });
+    expect(resolve([anchoredLater, { ...earlier, category_match: "unknown" }]))
+      .toMatchObject({ value: "service_beta", status: "unique_observed" });
+    expect(resolve([onset, { ...retelling, category_match: "unknown" }]))
+      .toMatchObject({ value: "service_alpha", status: "ambiguous" });
+    expect(resolve([onset, { ...retelling, supersedes_observation_id: onset.observation_id }]))
+      .toMatchObject({ value: "service_alpha", status: "ambiguous", superseded_observation_ids: [] });
+  });
+
   it("differences two bound event coordinates without using later carrier retellings", () => {
     const contract: TaskContract = {
       ...contractFor({ kind: "open_qa" }), premise_goals: [{ goal_id: "first" }, { goal_id: "second" }]

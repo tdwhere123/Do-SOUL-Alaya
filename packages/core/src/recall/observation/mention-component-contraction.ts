@@ -17,7 +17,7 @@ import {
   resolveTruthInWorld,
   type ThreeValuedTruth
 } from "./guard-model.js";
-import { hasConflictingPremiseBindings } from "./premise-bindings.js";
+import { hasConflictingPremiseBindings, matchesPremiseGoal } from "./premise-bindings.js";
 
 type TemporalWindowStatus = "within_window" | "outside_window" | "ambiguous_overlap" | "undated";
 type ComponentTemporalStatus = TemporalWindowStatus | "conflict";
@@ -396,8 +396,14 @@ export function evaluateSingleObservationDimensions(
   const evalGuardExpr = (g: PremiseGuardExpr) =>
     worldContext.kind === "exact" ? (evalGuard(g, worldContext.assignment) ? "true" : "false") : evalGuard3(g, worldContext.forcedLiterals);
   const revisionMatches = obs.task_revision !== undefined && obs.task_revision === contract.task_revision;
-  const subject: ThreeValuedTruth =
+  let subject: ThreeValuedTruth =
     contract.subject_requirement === "any" ? "true" : revisionMatches ? evalTruth(obs.subject_match) : "unknown";
+  const goals = contract.premise_goals ?? [];
+  if (contract.subject_requirement === "attributed_match" && revisionMatches && subject === "unknown" &&
+    goals.some((goal) => (goal.required_bindings?.actor !== undefined || goal.required_bindings?.possessor !== undefined) &&
+      matchesPremiseGoal(obs, goal, goals)) && !hasConflictingPremiseBindings(obs, goals)) {
+    subject = "true";
+  }
   const category: ThreeValuedTruth = revisionMatches ? evalTruth(obs.category_match) : "unknown";
   const realization = resolveRealizationTruth(obs, new Set(contract.allowed_realization_states), evalGuardExpr);
   const tempStatus = evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement);

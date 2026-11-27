@@ -23,33 +23,44 @@ type OperandRoute = Readonly<{
   allowOpenScopeBridge?: boolean | undefined;
 }>;
 
-export function scoreOperandActions(input: OperandRoute): readonly ObservationOpportunity[] {
+export function scoreOperandActions(input: OperandRoute): Readonly<{
+  opportunities: readonly ObservationOpportunity[];
+  hasTargetedProbe: boolean;
+}> {
   const { contract, reduction, route } = input;
   const byId = new Map(input.observations.map((obs) => [obs.observation_id, obs]));
   const byGoal = new Map((contract.premise_goals ?? []).map((goal) => [goal.goal_id, goal]));
   const discovery = reduction.operand_gaps.find((gap) => gap.kind === "open_scope_discovery_obligation");
-  const opportunities = reduction.operand_gaps.flatMap((gap) => {
+  const opportunities: ObservationOpportunity[] = [];
+  let hasTargetedProbe = false;
+  for (const gap of reduction.operand_gaps) {
     const goal = gap.goal_id === null ? undefined : byGoal.get(gap.goal_id);
-    return routeOperand(input, gap, goal, byId);
-  });
+    const routed = routeOperand(input, gap, goal, byId);
+    if ((gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") &&
+      routed.some(({ action }) => action.kind === "bridge_recall" && !route.isSettled(action))) hasTargetedProbe = true;
+    opportunities.push(...routed);
+  }
   const urgentHint = reduction.evidence_synthesis.confirmed_component_count === 0 || reduction.operand_gaps.some(
     (gap) => gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart"
   );
   for (const [index, hint] of (input.hints ?? []).entries()) {
     const action = bridgeAction(hint.bridge_tokens.flatMap(tokenizeNeutral), hint.query_hint.trim());
-    if (action !== null) opportunities.push({
-      obligation: discovery?.gap_id ?? canonicalJson(["bridge_hint", index]), action,
-      cited: [], distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: urgentHint ? 0.9 : 0.6, tieScore: urgentHint ? 1 : 0
-    });
+    if (action !== null && !route.isSettled(action)) {
+      hasTargetedProbe = true;
+      opportunities.push({
+        obligation: discovery?.gap_id ?? canonicalJson(["bridge_hint", index]), action,
+        cited: [], distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: urgentHint ? 0.9 : 0.6, tieScore: urgentHint ? 1 : 0
+      });
+    }
   }
   if (input.allowOpenScopeBridge === true && reduction.scope_status === "open") {
     const action = bridgeAction(filterDistinctive(route.queryTokens, route.stats));
     if (action !== null) opportunities.push({
       obligation: discovery?.gap_id ?? "open_scope_discovery", action,
-      cited: [], distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: 0.9
+      cited: [], distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: 0.55
     });
   }
-  return opportunities;
+  return { opportunities, hasTargetedProbe };
 }
 
 function routeOperand(
@@ -85,7 +96,7 @@ function routeOperand(
   }
   const base = {
     ...common, distinction: "holder_attribution" as const,
-    disagreement: ["referent_resolved", "referent_unresolved"] as const, incidence: 0.85
+    disagreement: ["referent_resolved", "referent_unresolved"] as const
   };
   const actions: ObservationOpportunity[] = [];
   const exposure = exposures.find((exp) => exp.start_byte <= obs.mention_span.abs_start && exp.end_byte >= obs.mention_span.abs_end);
@@ -94,12 +105,12 @@ function routeOperand(
       kind: "adjacent_turns", root_id: obs.root_id, adjacent_turns: 2,
       target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: -1 })
     });
-    actions.push({ ...base, action });
+    actions.push({ ...base, action, incidence: 0.92 });
   }
   const focused = goalTokens(goal);
   const bridge = bridgeAction(focused.length > 0 ? focused
     : [...tokenizeNeutral(obs.canonical_key ?? obs.verbatim_text), ...input.route.queryTokens]);
-  if (bridge !== null) actions.push({ ...base, action: bridge });
+  if (bridge !== null) actions.push({ ...base, action: bridge, incidence: 0.88 });
   return actions;
 }
 

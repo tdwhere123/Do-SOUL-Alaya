@@ -88,11 +88,21 @@ export function exposureHasInterrogativePrompt(exposures: readonly SourceExposur
 /** Canonical action key excluding non-coordinate metadata like matched_tokens. */
 export function computeActionKey(action: GapLegalAction): string {
   switch (action.kind) {
-    case "open_directory_entry": return canonicalJson(["open_directory_entry", action.target]);
+    case "open_directory_entry": return directoryActionKey(action.target);
     case "open_at": return canonicalJson(["open_at", action.root_id, action.byte_offset, action.target]);
     case "adjacent_turns": return canonicalJson(["adjacent_turns", action.root_id, action.adjacent_turns, action.target]);
     case "bridge_recall": return canonicalJson(["bridge_recall", action.query_hint, action.bridge_tokens]);
   }
+}
+
+export function directoryActionKey(target: RoutableObservationReadTarget): string {
+  return canonicalJson(["open_directory_entry", target]);
+}
+
+export function directoryEntrySignature(entry: DirectoryClueLike, workspaceId: string): string | undefined {
+  if (entry.line.trim().length === 0) return undefined;
+  return canonicalJson([workspaceId, entry.line.normalize("NFKC").toLowerCase().trim(),
+    (entry.opening_quote ?? "").normalize("NFKC").toLowerCase().trim()]);
 }
 
 /**

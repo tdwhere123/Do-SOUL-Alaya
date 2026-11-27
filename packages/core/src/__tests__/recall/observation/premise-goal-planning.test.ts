@@ -26,7 +26,7 @@ describe("premise-goal observation planning", () => {
     let session = createTaskObservationSession({ total_budget: 10, max_steps: 6 });
     const expected = [
       ["bridge_recall", "aperture first", 0], ["bridge_recall", "beacon second", 0], ["bridge_recall", "corona third", 0],
-      ["open_at", "alpha", 1], ["open_at", "bravo", 2], ["open_at", "charlie", 3]
+      ["open_at", "bravo", 1], ["open_at", "charlie", 2], ["open_at", "alpha", 3]
     ] as const;
     for (const [index, [kind, target, localSteps]] of expected.entries()) {
       const plan = planTaskObservations({ contract, reduction, observations, exposures, unread_spans, session });
@@ -115,6 +115,42 @@ describe("premise-goal observation planning", () => {
     ]));
   });
 
+  it("reads adjacent turns for a collective referent ahead of a targeted bridge hint", () => {
+    const exposure = makeExp("collective", "actor_a reported those members.", "delivery_a", "R01");
+    const obs = {
+      ...admitObs(catWith(exposure, ["those members"]), "collective", "those members", "unknown"),
+      referent_resolution: "collective_or_deictic" as const
+    };
+    const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["service"] };
+    const input = { contract, observations: [obs], exposures: [exposure] };
+    const reduction = reduceTaskEvidence(input);
+    const plan = planTaskObservations({
+      ...input, reduction, bridge_hints: [{ query_hint: "target_probe", bridge_tokens: ["target_probe"] }]
+    });
+    expect(plan.gaps[0]?.legal_action).toMatchObject({ kind: "adjacent_turns", adjacent_turns: 2 });
+    expect(plan.gaps[1]?.legal_action).toMatchObject({ kind: "bridge_recall", query_hint: "target_probe" });
+  });
+
+  it("prioritizes a distinctive unread carrier after the targeted hint settles", () => {
+    const exposure = makeExp("carrier_a", "Evidence for service_alpha.");
+    const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["service"] };
+    const input = { contract, observations: [], exposures: [exposure] };
+    const reduction = reduceTaskEvidence(input);
+    const request = {
+      ...input, reduction, unread_spans: [{ root_id: exposure.root_id, next_offset: exposure.end_byte }],
+      bridge_hints: [{ query_hint: "target_probe", bridge_tokens: ["target_probe"] }], allow_open_scope_bridge: true
+    };
+    const first = planTaskObservations(request).gaps[0]!;
+    expect(first.legal_action).toMatchObject({ kind: "bridge_recall", query_hint: "target_probe" });
+    const session = createTaskObservationSession({
+      total_budget: 5, max_steps: 5, settled_action_keys: [first.action_key]
+    });
+    expect(planTaskObservations({ ...request, session }).gaps.map(({ legal_action }) => legal_action)).toMatchObject([
+      { kind: "open_at", root_id: "carrier_a", byte_offset: exposure.end_byte },
+      { kind: "bridge_recall", query_hint: "service" }
+    ]);
+  });
+
   it("settles equivalent navigation across deliveries with the same text and byte coordinates", () => {
     const exposures = [
       makeExp("copy_a", "Observed item alpha", "d1", "R01"),
@@ -134,6 +170,29 @@ describe("premise-goal observation planning", () => {
     });
     const next = planTaskObservations({ ...input, reduction, unread_spans: unread_spans.slice(1), session });
     expect(next.gaps.map(({ legal_action }) => legal_action)).toMatchObject([{ root_id: "item_c" }, { root_id: "item_c" }]);
+  });
+
+  it("settles the same directory line and quote across deliveries within its workspace", () => {
+    const exposure = makeExp("carrier_a", "Observed alpha.");
+    const obs = admitObs(catWith(exposure, ["alpha"]), "obs_a", "alpha", "unknown");
+    const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["service"] };
+    const input = { contract, observations: [obs], exposures: [exposure] };
+    const reduction = reduceTaskEvidence(input);
+    const entry = { label: "R01", delivery_id: "delivery_a", line: "Service alpha", opening_quote: "dir_line_1" };
+    const initial = planTaskObservations({ ...input, reduction, directory_entries: [entry] });
+    const opened = initial.gaps.find(({ legal_action }) => legal_action.kind === "open_directory_entry")!;
+    expect(opened.legal_action).toMatchObject({ target: { delivery_id: "delivery_a", label: "R01" } });
+    const session = createTaskObservationSession({ total_budget: 5, max_steps: 5, settled_action_keys: [opened.action_key] });
+    const next = planTaskObservations({
+      ...input, reduction, session, directory_entries: [
+        entry,
+        { ...entry, label: "R02", delivery_id: "delivery_b", line: " SERVICE ALPHA ", opening_quote: " ＤＩＲ_LINE_1 " },
+        { ...entry, label: "R03", delivery_id: "delivery_b", opening_quote: "dir_line_2" },
+        { ...entry, label: "R04", delivery_id: "delivery_c", workspace_id: "workspace_b" }
+      ]
+    });
+    expect(next.gaps.flatMap(({ legal_action }) => legal_action.kind === "open_directory_entry" ? [legal_action.label] : []).sort())
+      .toEqual(["R03", "R04"]);
   });
 
   it("prioritizes a grounded carrier boundary at the exact unread offset", () => {

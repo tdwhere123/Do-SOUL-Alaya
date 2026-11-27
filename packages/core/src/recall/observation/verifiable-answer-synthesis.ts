@@ -51,9 +51,6 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
   const join = synthesis.relational_join;
   if (join !== null) {
     lines.push(`goal_satisfaction=${JSON.stringify(join.goal_satisfaction)}`);
-    if (synthesis.confirmed_component_count === 0 && join.goal_satisfaction.every((g) => g.status !== "witnessed")) {
-      lines.push("unwitnessed_required_premises=ALL_PREMISE_GOALS_UNWITNESSED");
-    }
     lines.push(`joined_bindings=${JSON.stringify(join.joined_bindings)} partial_bindings=${JSON.stringify(join.partial_bindings)}`);
     if (join.goal_pair_day_delta !== null) {
       const weeks = join.goal_pair_day_delta / 7;
@@ -62,6 +59,10 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
     } else if (join.goal_pair_day_range !== null) {
       lines.push(`goal_pair_day_range=[${join.goal_pair_day_range.join(", ")}]`);
     }
+  }
+  if (synthesis.disqualified_mentions.some((d) => d.reason === "scope_conflict") &&
+    (synthesis.confirmed_component_count === 0 || (join !== null && join.goal_satisfaction.some((g) => g.status !== "witnessed")))) {
+    lines.push("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
   }
   const latest = synthesis.latest_active_component;
   if (latest !== null) {

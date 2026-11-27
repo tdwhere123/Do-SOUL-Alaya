@@ -12,7 +12,7 @@ import { scoreOperandActions, UNREAD_DISAGREEMENT, type ObservationOpportunity }
 import { assertFiniteNonNegative, checkObservationReservation, createTaskObservationSession } from "./task-observation-session.js";
 
 import {
-  buildCorpusTokenStats, buildExposedSlotKeySet, buildPinnedTarget, computeActionKey,
+  buildCorpusTokenStats, buildExposedSlotKeySet, buildPinnedTarget, computeActionKey, directoryEntrySignature,
   exposureHasInterrogativePrompt, isDistinctiveInCorpus, mergeExposureRanges, resolveDirectorySlotIdentity,
   scoreQueryMatch, selectRoutableActions, tokenizeNeutral, tokensMorphologicallyClose,
   type BridgeRecallHint, type CorpusTokenStats, type RouteCtx, type UnaddressableClue
@@ -114,14 +114,16 @@ function planUnsettledActions(
     queryTokens, unreadByRoot: groupBy(input.unread_spans ?? [], (u) => u.root_id),
     exposuresByPin, exposedSlots: buildExposedSlotKeySet(input.exposures),
     exposureWorkspaces: [...new Set(input.exposures.map((e) => e.workspace_id))],
-    directoryEntries, isSettled: navigationSettlement(new Set(session.settled_action_keys), exposuresByPin), unaddressableClues, stats
+    directoryEntries, isSettled: navigationSettlement(new Set(session.settled_action_keys), exposuresByPin, directoryEntries),
+    unaddressableClues, stats
   };
   const residual = collectResidualObservationGaps(input, stats, queryTokens);
+  const operands = scoreOperandActions({ contract, reduction: input.reduction, route, observations: input.observations,
+    hints: input.bridge_hints, allowOpenScopeBridge: input.allow_open_scope_bridge });
   const prospects: ObservationOpportunity[] = [
     ...scoreResidualActions(route, residual),
-    ...scoreOperandActions({ contract, reduction: input.reduction, route, observations: input.observations,
-      hints: input.bridge_hints, allowOpenScopeBridge: input.allow_open_scope_bridge }),
-    ...collectScoredUnreadAndDirectoryGaps(input, contract, route).map(({ action, incidence, tieScore }) => ({
+    ...operands.opportunities,
+    ...collectScoredUnreadAndDirectoryGaps(input, contract, route, operands.hasTargetedProbe).map(({ action, incidence, tieScore }) => ({
       action, incidence, tieScore, obligation: "unread_navigation", cited: [],
       distinction: "unread_span" as const, disagreement: UNREAD_DISAGREEMENT
     }))
@@ -236,14 +238,11 @@ function resolveResidualGaps(route: RouteCtx, items: readonly ResidualItem[]): R
 }
 
 function collectScoredUnreadAndDirectoryGaps(
-  input: PlanTaskObservationsInput, contract: TaskContract, route: RouteCtx
+  input: PlanTaskObservationsInput, contract: TaskContract, route: RouteCtx, hasTargetedProbe: boolean
 ): readonly NavigationMatch[] {
   const obsByPin = groupBy(input.observations, (o) => canonicalJson([o.workspace_id, o.root_id, o.source_version, o.content_digest]));
   const candidates: NavigationMatch[] = [];
   const query = directoryQueryTokens(contract);
-  const hasTargetedProbe = input.allow_open_scope_bridge === true || (input.bridge_hints?.length ?? 0) > 0 ||
-    input.reduction.operand_gaps.some((gap) =>
-      gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart");
   for (const [pinKey, exposures] of route.exposuresByPin) {
     const rep = exposures[0]!;
     const hints = route.unreadByRoot.get(rep.root_id) ?? [];
@@ -273,13 +272,14 @@ function collectScoredUnreadAndDirectoryGaps(
   route.unaddressableClues.push(...unopened.unaddressable);
   const seenDirSignatures = new Set<string>();
   for (const item of unopened.routable) {
-    const dirSig = `${item.entry.line.normalize("NFKC").toLowerCase().trim()}\0${(item.entry.opening_quote ?? "").normalize("NFKC").toLowerCase().trim()}`;
-    if (seenDirSignatures.has(dirSig)) continue;
-    seenDirSignatures.add(dirSig);
+    const signature = directoryEntrySignature(item.entry, item.workspace_id);
+    if (signature !== undefined && seenDirSignatures.has(signature)) continue;
     const action = GapLegalActionSchema.parse({
       kind: "open_directory_entry", label: item.entry.label, matched_tokens: item.matched_tokens,
       target: { kind: "delivery_slot", workspace_id: item.workspace_id, delivery_id: item.delivery_id, label: item.entry.label }
     });
+    if (route.isSettled(action)) continue;
+    if (signature !== undefined) seenDirSignatures.add(signature);
     candidates.push({ action, incidence: !hasTargetedProbe && item.has_distinctive ? 0.95 : 0.35, tieScore: item.score });
   }
   return candidates;
