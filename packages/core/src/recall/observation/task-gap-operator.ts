@@ -271,12 +271,16 @@ function collectScoredUnreadAndDirectoryGaps(
   }
   const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? []);
   route.unaddressableClues.push(...unopened.unaddressable);
+  const seenDirSignatures = new Set<string>();
   for (const item of unopened.routable) {
+    const dirSig = `${item.entry.line.normalize("NFKC").toLowerCase().trim()}\0${(item.entry.opening_quote ?? "").normalize("NFKC").toLowerCase().trim()}`;
+    if (seenDirSignatures.has(dirSig)) continue;
+    seenDirSignatures.add(dirSig);
     const action = GapLegalActionSchema.parse({
       kind: "open_directory_entry", label: item.entry.label, matched_tokens: item.matched_tokens,
       target: { kind: "delivery_slot", workspace_id: item.workspace_id, delivery_id: item.delivery_id, label: item.entry.label }
     });
-    candidates.push({ action, incidence: item.has_distinctive ? 0.95 : 0.35, tieScore: item.score });
+    candidates.push({ action, incidence: !hasTargetedProbe && item.has_distinctive ? 0.95 : 0.35, tieScore: item.score });
   }
   return candidates;
 }

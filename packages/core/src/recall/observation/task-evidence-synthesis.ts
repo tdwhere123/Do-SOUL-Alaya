@@ -10,7 +10,7 @@ import {
   partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { premiseBindingConflict } from "./premise-bindings.js";
+import { premiseBindingConflict, readBinding } from "./premise-bindings.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
 import { hasScopedStateOperands, isWithinLatestCutoff, resolveIntensiveStates } from "./task-state-reduction.js";
@@ -53,7 +53,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
       : evalGuard3(guard, guardModel.forcedLiterals) === "true";
   };
   const diffEdges = input.diffEdges.filter(established);
-  const eqEdges = input.eqEdges.filter(established);
+  const eqEdges = selectSynthesisEqualityEdges(observations, input.eqEdges, input.diffEdges, contract, guardModel, established);
   const ctx = synthesisContext(guardModel);
   const speakerByPin = new Map(input.exposures.map((exp) =>
     [versionedPinKey(exp), exp.turn_attribution?.speaker ?? exp.turn_attribution?.host_role] as const));
@@ -137,16 +137,51 @@ function summarizeComponents(
     const pool = confirmed.length > 0 ? confirmed : viable;
     const withinCutoff = pool.filter((obs) => isWithinLatestCutoff(obs, contract));
     const representative = selectRepresentative(withinCutoff.length > 0 ? withinCutoff : pool, superseded, contract.objective.kind === "latest");
-    const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict ? "unknown" : evaluation.qualification;
+    const mergedBindings = mergeConsistentBindings(viable);
+    const goals = contract.premise_goals ?? [];
+    const missingAllGoalConstants = goals.length > 0 && goals.every((goal) =>
+      Object.keys(goal.required_bindings ?? {}).some((key) => readBinding(mergedBindings, key) === undefined) ||
+      (goal.output_vars ?? []).some((key) => readBinding(mergedBindings, key) === undefined)
+    );
+    const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingAllGoalConstants
+      ? "unknown" : evaluation.qualification;
     const summary: SynthesizedComponentSummary = {
       component_id: `C${index + 1}`, canonical_key: evaluation.canonical_key, qualification,
-      observation_ids: viable.map((obs) => obs.observation_id), bindings: mergeConsistentBindings(viable),
+      observation_ids: viable.map((obs) => obs.observation_id), bindings: mergedBindings,
       superseded: superseded.has(representative.observation_id), ...representativeFields(representative, speakerFor(representative))
     };
     const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed);
     components.push({ summary, representative, viable, confirmed, confirmed_bindings: confirmedBindings });
   });
   return { components, disqualified };
+}
+
+function selectSynthesisEqualityEdges(
+  observations: readonly GroundedObservation[], eqEdges: readonly GroundedEqualityEdge[],
+  allDiffEdges: readonly GroundedDifferenceEdge[], contract: TaskContract, guardModel: GuardWorldModel,
+  established: (edge: GroundedEqualityEdge | GroundedDifferenceEdge) => boolean
+): readonly GroundedEqualityEdge[] {
+  const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
+  const diffPairs = new Set(allDiffEdges.flatMap((d) => [
+    `${d.left_observation_id}\0${d.right_observation_id}`, `${d.right_observation_id}\0${d.left_observation_id}`
+  ]));
+  const goals = contract.premise_goals ?? [];
+  return eqEdges.filter((edge) => {
+    if (established(edge)) return true;
+    if (edge.guard !== undefined) {
+      const guardTrue = guardModel.mode === "exact_under_guard_model"
+        ? guardModel.worlds.every((world) => evalGuard(edge.guard!, world))
+        : evalGuard3(edge.guard, guardModel.forcedLiterals) === "true";
+      if (!guardTrue) return false;
+    }
+    if (diffPairs.has(`${edge.left_observation_id}\0${edge.right_observation_id}`)) return false;
+    const left = byId.get(edge.left_observation_id), right = byId.get(edge.right_observation_id);
+    if (left === undefined || right === undefined) return false;
+    if ((left.subject_match === "false") !== (right.subject_match === "false")) return false;
+    if ((left.category_match === "false") !== (right.category_match === "false")) return false;
+    if ((premiseBindingConflict(left, goals) !== undefined) !== (premiseBindingConflict(right, goals) !== undefined)) return false;
+    return true;
+  });
 }
 
 function classifyDisqualification(obs: GroundedObservation, contract: TaskContract, ctx: WorldEvalContext): DisqualifiedMentionSummary["reason"] {
