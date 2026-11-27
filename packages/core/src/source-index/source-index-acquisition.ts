@@ -11,9 +11,9 @@ import {
 } from "@do-soul/alaya-protocol";
 import { createValidatedCosineBatchScorer, isFiniteNonzeroVector } from "../embedding-recall/helpers.js";
 import { CoreError } from "../shared/errors.js";
-import { agreedQuestionTimeHeadPrefix, collectQuestionTimeIndexMembers, hasPendingVectorCandidate, interleaveThreeWayIndexMembers,
+import { agreedQuestionTimeHeadPrefix, collectQuestionTimeIndexMembers, createDualLaneVectorCursor, hasPendingVectorCandidate, interleaveThreeWayIndexMembers,
   preferQuestionTime, rankOverflowVectorCandidates, recordOverflowVectorCandidate, recordedQuestionTime, takeDualLaneVectorCandidate,
-  type QuestionTimeIndexMemberPrefix, type ScoredVectorRoot, type SourcePreferenceRetention } from "./question-time-preference.js";
+  type DualLaneVectorCursor, type QuestionTimeIndexMemberPrefix, type ScoredVectorRoot, type SourcePreferenceRetention } from "./question-time-preference.js";
 import { validateInput, WITNESSED_SOURCE_INDEX_ROOT_CEILING } from "./source-index-acquisition-input.js";
 import { collapseStatementCandidates, evidenceWindow, StatementKeyRetention, quoteStatementAssociation, type EvidenceDemands,
   type StatementAssociation } from "./statement-association.js";
@@ -269,7 +269,7 @@ class AcquisitionQuery {
 
   private nominateRetainedRoots(targetCount: number): QuestionTimeIndexMemberPrefix | undefined {
     const preference = this.input.question_time;
-    const cursor = { lexicalIndex: 0, vectorIndex: 0, takeLexical: true };
+    const cursor = { lexicalIndex: 0, takeLexical: true, ...createDualLaneVectorCursor(0) };
     // Secure the original prefix before optional time reads can exhaust resources.
     const nativePending = this.nominatePrefix(Boolean(preference?.intervals.length), cursor);
     const domain = preference?.intervals.length ? this.repository.readQuestionTimeDomain?.(
@@ -291,7 +291,7 @@ class AcquisitionQuery {
     const listing = targetCount > 0 ? {
       unrestrictedLexical: this.lexicalCandidates, unrestrictedVector: this.vectorCandidates,
       unrestrictedRawVector: this.rawVectorCandidates, unrestrictedStatementVector: this.statementVectorCandidates,
-      cursor: { ...cursor },
+      cursor: { lexicalIndex: cursor.lexicalIndex, vectorIndex: cursor.vectorIndex, takeLexical: cursor.takeLexical },
       originalPrefix: originalEntries.map(([key, row]) => [key, row.source] as const)
     } : undefined;
     // Mid-scan unavailable lanes may still hold partial candidates; those are not a joint unrestricted prefix.
@@ -609,24 +609,25 @@ class AcquisitionQuery {
   }
 
   private nominatePrefix(stopAtRootLimit = false,
-    cursor = { lexicalIndex: 0, vectorIndex: 0, takeLexical: true },
+    cursor: { lexicalIndex: number; takeLexical: boolean } & DualLaneVectorCursor = { lexicalIndex: 0, takeLexical: true, ...createDualLaneVectorCursor(0) },
     protectedHeadKeys: readonly string[] = []): boolean {
-    let { lexicalIndex, takeLexical } = cursor;
-    const vecCursor = { vectorIndex: cursor.vectorIndex, rawIndex: 0, preferRaw: false };
     const dualVec = !this.timeRoute && this.capture?.dualLaneVector === true && this.statementVectorCandidates.length > 0;
     // Question-time lexical leaves tail room for unplaced original head roots; an admitted head shrinks that reservation.
     while ((!stopAtRootLimit || this.nominations.size
         + protectedHeadKeys.filter(key => !this.nominations.has(key)).length < this.input.allowance.max_roots)
       && this.counts.attempted < this.input.allowance.max_attempts &&
-        (lexicalIndex < this.lexicalCandidates.length || hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, vecCursor))) {
-      const vecAvail = hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, vecCursor);
-      const lexicalTurn: boolean = lexicalIndex < this.lexicalCandidates.length && (takeLexical || !vecAvail);
-      takeLexical = !lexicalTurn;
-      const lexical = lexicalTurn ? this.lexicalCandidates[lexicalIndex++]! : null;
-      const vector = lexicalTurn ? null : takeDualLaneVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, vecCursor);
+        (cursor.lexicalIndex < this.lexicalCandidates.length || hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, cursor))) {
+      const vecAvail = hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, cursor);
+      const lexicalTurn: boolean = cursor.lexicalIndex < this.lexicalCandidates.length && (cursor.takeLexical || !vecAvail);
+      cursor.takeLexical = !lexicalTurn;
+      let lexical = lexicalTurn ? this.lexicalCandidates[cursor.lexicalIndex++]! : null;
+      const vector = lexicalTurn ? null : takeDualLaneVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, cursor);
+      if (lexical === null && vector === null && cursor.lexicalIndex < this.lexicalCandidates.length) {
+        lexical = this.lexicalCandidates[cursor.lexicalIndex++]!; cursor.takeLexical = false;
+      }
       if (lexical === null && vector === null) break;
       const source = lexical?.source ?? vector!.source;
-      const channel = lexicalTurn ? "lexical" as const : "vector" as const;
+      const channel = lexical !== null ? "lexical" as const : "vector" as const;
       this.stage = "nomination";
       this.meter.charge(1, 0, "source nomination attempt");
       this.counts.attempted++;
@@ -680,8 +681,7 @@ class AcquisitionQuery {
         this.limited = true; break;
       }
     }
-    Object.assign(cursor, { lexicalIndex, vectorIndex: vecCursor.vectorIndex, takeLexical });
-    const pending = lexicalIndex < this.lexicalCandidates.length || hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, vecCursor);
+    const pending = cursor.lexicalIndex < this.lexicalCandidates.length || hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, cursor);
     if (!stopAtRootLimit) this.limited ||= pending;
     return pending;
   }

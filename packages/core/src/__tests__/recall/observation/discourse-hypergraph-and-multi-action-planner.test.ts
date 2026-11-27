@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  SourceSemanticNominationOccurrenceSchema,
   SourceSemanticResourceLedger,
+  sourceGoldRootIdentity,
   sourceIndexProfileId,
   type SourceIndexAcquisitionInput,
   type SourceIndexQueryRepository,
@@ -19,6 +21,7 @@ import {
   requireHostSpan,
   SourceIndexAcquisition
 } from "../../../index.js";
+import { orderNativeFieldAccess, type NativeRouteLane } from "../../../recall/runtime/native-route-opportunity.js";
 import { configuration, fieldSha256 } from "../../../../../storage/src/__tests__/repos/source-index/source-index-fixture.js";
 import { digest } from "../../source-index/source-index-acquisition-fixture.js";
 import { templateBudget, templateStatement } from "../../source-index/source-template-fixture.js";
@@ -67,12 +70,12 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
     const candidates: SourceIndexVectorRead["candidates"] = [
       ...stmtRows.map((row, i) => ({
         source: row.statement.source,
-        window: { window_id: `ws-${i}`, start_byte: 0, end_byte: 8, content_digest: `sha256:${"a".repeat(64)}` },
+        window: { window_id: digest(`ws-${i}`), start_byte: 0, end_byte: 8, content_digest: `sha256:${"a".repeat(64)}` },
         embedding: Float32Array.of(0.99 - i * 0.005, 0.05)
       })),
       {
         source: rawWinner.source,
-        window: { window_id: "wr-win", start_byte: 0, end_byte: 8, content_digest: `sha256:${"b".repeat(64)}` },
+        window: { window_id: digest("wr-win"), start_byte: 0, end_byte: 8, content_digest: `sha256:${"b".repeat(64)}` },
         embedding: Float32Array.of(0.82, 0.05)
       }
     ];
@@ -102,6 +105,41 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
     expect(dualLane.result.nominations[1]?.source.source_id).toBe("stmt-0");
     // Slot 4 (R04) rescues the #1 raw conversational root!
     expect(dualLane.result.nominations[3]?.source.source_id).toBe("raw-dialogue-winner");
+
+    // Regression: dual-lane vector witness occurrences must have strictly increasing >= 1 native_rank in orderNativeFieldAccess
+    for (const occ of dualLane.witness) {
+      expect(Number.isSafeInteger(occ.route.native_rank) && occ.route.native_rank >= 1).toBe(true);
+      if (occ.source.auxiliary === undefined) {
+        expect(() => SourceSemanticNominationOccurrenceSchema.parse(occ)).not.toThrow();
+      }
+    }
+    const vectorOccurrences = dualLane.witness.filter((occ) => occ.route.kind === "vector");
+    expect(vectorOccurrences.map((occ) => occ.route.native_rank)).toEqual([1, 2, 3, 4]);
+    expect(vectorOccurrences[1]?.source.source_id).toBe("raw-dialogue-winner");
+    expect(vectorOccurrences[2]?.source.source_id).toBe("stmt-1");
+
+    const scope = digest("dance");
+    const lexLane = dualLane.witness
+      .filter((occ) => occ.route.kind === "lexical")
+      .map((occ) => ({ reference: occ.reference, root_key: sourceGoldRootIdentity(occ.source.target), native_rank: occ.route.native_rank }));
+    const vecLane = vectorOccurrences
+      .map((occ) => ({ reference: occ.reference, root_key: sourceGoldRootIdentity(occ.source.target), native_rank: occ.route.native_rank }));
+    const lanes: readonly NativeRouteLane[] = [
+      { lane: "original-lexical", scope, state: "exact-captured", occurrences: lexLane },
+      { lane: "original-vector", scope, state: "exact-captured", occurrences: vecLane },
+      { lane: "hint-lexical", scope, state: "measured-empty" },
+      { lane: "hint-vector", scope, state: "measured-empty" }
+    ];
+    const acquiredKeys = dualLane.result.nominations.map((n) => sourceGoldRootIdentity(n.source.target));
+    const ordered = orderNativeFieldAccess({
+      lanes,
+      memory: { lane: "memory-lexical", scope, state: "measured-empty" },
+      pool: acquiredKeys.map((record_id, idx) => ({ record_id, catalog_position: idx })),
+      acquired_root_keys: acquiredKeys,
+      associations: [...lexLane, ...vecLane].map((occ) => ({ occurrence_reference: occ.reference, root_key: occ.root_key, record_id: occ.root_key })),
+      unvisited_sources: true
+    });
+    expect(ordered.status).toBe("ordered");
   });
 
   it("emits both local adjacent_turns and operand-seeded bridge_recall without starvation, plus open-scope bridge_hints and ScopeCertificate", () => {

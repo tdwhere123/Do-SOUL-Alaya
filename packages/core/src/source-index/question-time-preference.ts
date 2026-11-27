@@ -157,7 +157,35 @@ export type DualLaneVectorCursor = {
   vectorIndex: number;
   rawIndex: number;
   preferRaw: boolean;
+  emittedRank: number;
+  emittedKeys: Set<string>;
 };
+
+export function createDualLaneVectorCursor(vectorIndex = 0): DualLaneVectorCursor {
+  return { vectorIndex, rawIndex: 0, preferRaw: false, emittedRank: 0, emittedKeys: new Set<string>() };
+}
+
+function advanceDualLaneCursors(
+  mixed: readonly ScoredVectorRoot[],
+  raw: readonly ScoredVectorRoot[],
+  seenKeys: ReadonlyMap<string, unknown>,
+  cursor: DualLaneVectorCursor
+): void {
+  while (cursor.vectorIndex < mixed.length && cursor.emittedKeys.has(sourceIndexNativeRootKey(mixed[cursor.vectorIndex]!.source))) {
+    cursor.vectorIndex++;
+  }
+  while (cursor.rawIndex < raw.length) {
+    const key = sourceIndexNativeRootKey(raw[cursor.rawIndex]!.source);
+    if (!seenKeys.has(key) && !cursor.emittedKeys.has(key)) break;
+    cursor.rawIndex++;
+  }
+}
+
+function emitDualLaneVector(candidate: ScoredVectorRoot, cursor: DualLaneVectorCursor): ScoredVectorRoot {
+  cursor.emittedKeys.add(sourceIndexNativeRootKey(candidate.source));
+  const rank = ++cursor.emittedRank;
+  return candidate.vector.rank === rank ? candidate : { source: candidate.source, vector: { ...candidate.vector, rank } };
+}
 
 /** Alternates mixed best-window vectors with unseen raw-window roots so auxiliary statements cannot starve raw dialogue turns. */
 export function takeDualLaneVectorCandidate(
@@ -170,23 +198,18 @@ export function takeDualLaneVectorCandidate(
   if (!dualLaneActive || raw.length === 0) {
     return cursor.vectorIndex < mixed.length ? mixed[cursor.vectorIndex++]! : null;
   }
-  if (cursor.preferRaw) {
-    while (cursor.rawIndex < raw.length) {
-      const candidate = raw[cursor.rawIndex++]!;
-      if (!seenKeys.has(sourceIndexNativeRootKey(candidate.source))) {
-        cursor.preferRaw = false;
-        return candidate;
-      }
-    }
+  advanceDualLaneCursors(mixed, raw, seenKeys, cursor);
+  if (cursor.preferRaw && cursor.rawIndex < raw.length) {
     cursor.preferRaw = false;
+    return emitDualLaneVector(raw[cursor.rawIndex++]!, cursor);
   }
+  cursor.preferRaw = false;
   if (cursor.vectorIndex < mixed.length) {
     cursor.preferRaw = true;
-    return mixed[cursor.vectorIndex++]!;
+    return emitDualLaneVector(mixed[cursor.vectorIndex++]!, cursor);
   }
-  while (cursor.rawIndex < raw.length) {
-    const candidate = raw[cursor.rawIndex++]!;
-    if (!seenKeys.has(sourceIndexNativeRootKey(candidate.source))) return candidate;
+  if (cursor.rawIndex < raw.length) {
+    return emitDualLaneVector(raw[cursor.rawIndex++]!, cursor);
   }
   return null;
 }
@@ -195,9 +218,12 @@ export function hasPendingVectorCandidate(
   mixed: readonly ScoredVectorRoot[],
   raw: readonly ScoredVectorRoot[],
   dualLaneActive: boolean,
+  seenKeys: ReadonlyMap<string, unknown>,
   cursor: DualLaneVectorCursor
 ): boolean {
-  return cursor.vectorIndex < mixed.length || (dualLaneActive && cursor.rawIndex < raw.length);
+  if (!dualLaneActive || raw.length === 0) return cursor.vectorIndex < mixed.length;
+  advanceDualLaneCursors(mixed, raw, seenKeys, cursor);
+  return cursor.vectorIndex < mixed.length || cursor.rawIndex < raw.length;
 }
 
 function compareVectorKey(left: string, right: string): number { return left < right ? -1 : left > right ? 1 : 0; }
@@ -231,7 +257,7 @@ export function rankOverflowVectorCandidates(
       || compareVectorKey(left.source.root_key, right.source.root_key)
       || compareVectorKey(left.vector.window.window_id, right.vector.window.window_id);
   });
-  return ranked;
+  return ranked.map((candidate, index) => ({ ...candidate, vector: { ...candidate.vector, rank: index + 1 } }));
 }
 
 /** Use the saved native order and the final ranked set. Tail reads share the pinned snapshot
