@@ -4,7 +4,7 @@ import {
   type ObservationReadTarget, type RoutableObservationReadTarget,
   type SourceExposureDescriptor, type TaskContract
 } from "@do-soul/alaya-protocol";
-import { matchesPremiseGoal, normalizeBindingValue } from "./premise-bindings.js";
+import { matchesPremiseGoal, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 
 const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}]+/gu;
 const HAN_RE = /\p{Script=Han}/u;
@@ -151,7 +151,7 @@ export function selectRoutableActions(params: Readonly<{
   return { local, bridge };
 }
 
-/** Synthesizes explicit caller bridge hints and open-scope query-seeded bridge_recall actions. */
+/** Synthesizes explicit caller bridge hints, unwitnessed premise subgoals, and relational semi-join counterpart probes. */
 export function collectOpenScopeBridgeActions(params: Readonly<{
   contract: TaskContract; observations: readonly GroundedObservation[]; scopeStatus: "open" | "exhausted_under_contract";
   route: RouteCtx; bridgeHints?: readonly BridgeRecallHint[]; allowOpenScopeBridge?: boolean;
@@ -159,9 +159,19 @@ export function collectOpenScopeBridgeActions(params: Readonly<{
   const { contract, observations, scopeStatus, route, bridgeHints, allowOpenScopeBridge } = params;
   const confirmedObs = observations.filter((o) => o.subject_match === "true" && o.category_match === "true");
   const allGoals = contract.premise_goals ?? [];
-  const unwitnessed = allGoals.filter((goal) =>
-    !confirmedObs.some((obs) => matchesPremiseGoal(obs, goal, allGoals)));
-  const preferBridge = confirmedObs.length === 0 || unwitnessed.length > 0;
+  const joinCounts = new Map<string, number>();
+  for (const goal of allGoals) {
+    for (const v of new Set(goal.join_vars)) joinCounts.set(v, (joinCounts.get(v) ?? 0) + 1);
+  }
+  const sharedJoinVars = [...joinCounts.entries()].filter(([, c]) => c > 1).map(([v]) => v);
+  const unwitnessed = allGoals.filter((goal) => !confirmedObs.some((obs) =>
+    matchesPremiseGoal(obs, goal, allGoals) &&
+    (goal.join_vars ?? []).filter((v) => sharedJoinVars.includes(v)).every((v) => readJoinDomainValue(obs.bindings, v) !== undefined)
+  ));
+  const counterpartProbes = scopeStatus === "open" && sharedJoinVars.length > 0
+    ? buildSemiJoinCounterpartProbes(allGoals, sharedJoinVars, confirmedObs) : [];
+  const preferBridge = confirmedObs.length === 0 || unwitnessed.length > 0 || counterpartProbes.length > 0 ||
+    (sharedJoinVars.length > 0 && contract.objective.kind === "enumerate");
   const urgent: GapLegalAction[] = [];
   const fallback: GapLegalAction[] = [];
   const addBridge = (queryHint: string, tokens: readonly string[]): void => {
@@ -172,9 +182,12 @@ export function collectOpenScopeBridgeActions(params: Readonly<{
 
   if (scopeStatus === "open") {
     for (const goal of unwitnessed) {
-      const tokens = [...new Set((goal.focus_tokens ?? []).map(normalizeBindingValue).filter(Boolean))];
+      const focusTokens = [...new Set((goal.focus_tokens ?? []).map(normalizeBindingValue).filter(Boolean))];
+      const reqTokens = focusTokens.length > 0 ? [] : Object.values(goal.required_bindings ?? {}).flatMap(tokenizeNeutral).filter((t) => t !== "caller");
+      const tokens = [...new Set([...reqTokens, ...focusTokens])].slice(0, 8);
       addBridge(tokens.join(" "), tokens);
     }
+    for (const probe of counterpartProbes) addBridge(probe.join(" "), probe);
   }
 
   for (const rawHint of bridgeHints ?? []) {
@@ -187,6 +200,41 @@ export function collectOpenScopeBridgeActions(params: Readonly<{
     addBridge(distinctive.join(" "), distinctive);
   }
   return { urgent, fallback };
+}
+
+function buildSemiJoinCounterpartProbes(
+  allGoals: readonly NonNullable<TaskContract["premise_goals"]>[number][],
+  sharedJoinVars: readonly string[],
+  confirmedObs: readonly GroundedObservation[]
+): readonly (readonly string[])[] {
+  const valuesByGoal = allGoals.map((goal) => {
+    const set = new Set<string>();
+    for (const obs of confirmedObs) {
+      if (!matchesPremiseGoal(obs, goal, allGoals)) continue;
+      for (const jv of sharedJoinVars) {
+        const val = readJoinDomainValue(obs.bindings, jv);
+        if (val !== undefined) set.add(val);
+      }
+    }
+    return set;
+  });
+  const probes: string[][] = [];
+  for (let targetIdx = 0; targetIdx < allGoals.length; targetIdx += 1) {
+    const targetGoal = allGoals[targetIdx]!;
+    const targetSeen = valuesByGoal[targetIdx]!;
+    const actorTokens = Object.values(targetGoal.required_bindings ?? {}).flatMap(tokenizeNeutral).filter((t) => t !== "caller");
+    const unseenVals = new Set<string>();
+    valuesByGoal.forEach((otherSet, otherIdx) => {
+      if (otherIdx === targetIdx) return;
+      for (const v of otherSet) if (!targetSeen.has(v)) unseenVals.add(v);
+    });
+    for (const val of [...unseenVals].slice(0, 3)) {
+      const valTokens = tokenizeNeutral(val);
+      const combined = [...new Set([...actorTokens, ...valTokens, ...(targetGoal.focus_tokens ?? []).slice(0, 2)])].slice(0, 6);
+      if (combined.length >= 2) probes.push(combined);
+    }
+  }
+  return probes;
 }
 
 export function buildPinnedTarget(exposure: SourceExposureDescriptor, unread: UnreadSpanLike): RoutableObservationReadTarget {

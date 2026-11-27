@@ -50,4 +50,23 @@ describe("premise-goal observation planning", () => {
     }
     expect(session.remaining_steps).toBe(0);
   });
+
+  it("synthesizes semi-join counterpart bridge probes for asymmetric join values", () => {
+    const exp = makeExp("e1", "Actor alpha enjoys culinary baking.");
+    const contract: TaskContract = {
+      ...contractFor({ kind: "enumerate" }),
+      premise_goals: [
+        { goal_id: "g1", required_bindings: { actor: "alpha" }, join_vars: ["activity"] },
+        { goal_id: "g2", required_bindings: { actor: "beta" }, join_vars: ["activity"] }
+      ]
+    };
+    const obs1 = { ...admitObs(catWith(exp, ["culinary baking"]), "o-a1", "culinary baking"), bindings: { actor: "alpha", activity: "movies" } };
+    const obs2 = { ...admitObs(catWith(exp, ["culinary baking"]), "o-b1", "culinary baking"), bindings: { actor: "beta", activity: "movies" } };
+    const obs3 = { ...admitObs(catWith(exp, ["culinary baking"]), "o-a2", "culinary baking"), bindings: { actor: "alpha", activity: "culinary-baking" } };
+    const observations = [obs1, obs2, obs3];
+    const reduction = reduceTaskEvidence({ contract, observations, exposures: [exp] });
+    const plan = planTaskObservations({ contract, reduction, observations, exposures: [exp] });
+    expect(plan.gaps.some((g) => g.legal_action.kind === "bridge_recall" &&
+      g.legal_action.bridge_tokens.includes("beta") && g.legal_action.bridge_tokens.includes("baking"))).toBe(true);
+  });
 });

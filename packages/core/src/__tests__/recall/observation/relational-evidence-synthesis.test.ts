@@ -134,6 +134,35 @@ describe("bound temporal coordinates", () => {
     const sameActorSynth = synthesize({ contract: sameActorGoals, observations: [startObs, endObs, distractorDur] }).summary;
     expect(sameActorSynth.relational_join?.goal_pair_day_delta).toBe(21);
     expect(sameActorSynth.numeric_component_sum).toBeNull();
+
+    // Duplicate witness on same endpoint day still resolves unique 21-day delta; missing required constant is rejected even with goal_ids
+    const startDup = observation("g1-start-dup", { goal_ids: ["g1"], bindings: { actor: "alpha" } }, "2023-02-11T12:00:00Z");
+    const dupDaySynth = synthesize({ contract: sameActorGoals, observations: [startObs, startDup, endObs] }).summary;
+    expect(dupDaySynth.relational_join?.goal_pair_day_delta).toBe(21);
+
+    const missingConstContract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: [{ goal_id: "owned", required_bindings: { actor: "alpha", possessor: "alpha" } }]
+    };
+    const missingPoss = observation("missing-poss", { goal_ids: ["owned"], bindings: { actor: "alpha" } });
+    const missingSynth = synthesize({ contract: missingConstContract, observations: [missingPoss] }).summary;
+    expect(missingSynth.relational_join?.goal_satisfaction[0]?.status).toBe("unwitnessed");
+
+    // Degenerate variable-identifier self-binding ("topic": "topic") is rejected from natural join
+    const degenSynth = synthesize({
+      contract: {
+        ...contractFor({ kind: "open_qa" }),
+        premise_goals: [
+          { goal_id: "left", required_bindings: { actor: "a" }, join_vars: ["topic"] },
+          { goal_id: "right", required_bindings: { actor: "b" }, join_vars: ["topic"] }
+        ]
+      },
+      observations: [
+        observation("deg-a", { bindings: { actor: "a", topic: "topic" } }),
+        observation("deg-b", { bindings: { actor: "b", topic: "topic" } })
+      ]
+    }).summary;
+    expect(degenSynth.relational_join?.joined_bindings).toEqual([]);
   });
 });
 

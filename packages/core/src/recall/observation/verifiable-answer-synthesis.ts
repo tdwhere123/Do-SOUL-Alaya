@@ -126,9 +126,31 @@ function isEstablishedEdge(edge: GroundedEqualityEdge | GroundedDifferenceEdge):
     (edge.guard === undefined || evalGuard3(edge.guard, CONSERVATIVE_EMPTY_CTX.forcedLiterals) === "true");
 }
 
+function selectCompatibleEqualityEdges(
+  observations: readonly GroundedObservation[],
+  equalityEdges: readonly GroundedEqualityEdge[],
+  diffEdges: readonly GroundedDifferenceEdge[]
+): readonly GroundedEqualityEdge[] {
+  const byId = new Map(observations.map((o) => [o.observation_id, o] as const));
+  const diffPairs = new Set(diffEdges.flatMap((d) => [
+    `${d.left_observation_id}\0${d.right_observation_id}`,
+    `${d.right_observation_id}\0${d.left_observation_id}`
+  ]));
+  return equalityEdges.filter((edge) => {
+    if (edge.guard !== undefined && evalGuard3(edge.guard, CONSERVATIVE_EMPTY_CTX.forcedLiterals) !== "true") return false;
+    if (edge.epistemic_status === "structural_exact") return true;
+    if (diffPairs.has(`${edge.left_observation_id}\0${edge.right_observation_id}`)) return false;
+    const left = byId.get(edge.left_observation_id), right = byId.get(edge.right_observation_id);
+    if (left === undefined || right === undefined) return false;
+    if ((left.subject_match === "false") !== (right.subject_match === "false")) return false;
+    if ((left.category_match === "false") !== (right.category_match === "false")) return false;
+    return true;
+  });
+}
+
 function summarizeComponents(input: SynthesizeVerifiableEvidenceInput, diffEdges: readonly GroundedDifferenceEdge[]) {
   const { contract, observations } = input;
-  const eqEdges = (input.equality_edges ?? []).filter(isEstablishedEdge);
+  const eqEdges = selectCompatibleEqualityEdges(observations, input.equality_edges ?? [], diffEdges);
   const qualifications = new Map(observations.map((obs) => [obs,
     evaluateSingleObservationQualification(obs, contract, CONSERVATIVE_EMPTY_CTX)] as const));
   const superseded = new Set(observations.flatMap((obs) =>
@@ -266,7 +288,11 @@ export function formatVerifiableEvidencePromptBlock(synthesis: VerifiableEvidenc
   if (join !== null) {
     lines.push(`goal_satisfaction=${JSON.stringify(join.goal_satisfaction)}`);
     lines.push(`joined_bindings=${JSON.stringify(join.joined_bindings)} partial_bindings=${JSON.stringify(join.partial_bindings)}`);
-    if (join.goal_pair_day_delta !== null) lines.push(`goal_pair_day_delta=${join.goal_pair_day_delta}`);
+    if (join.goal_pair_day_delta !== null) {
+      const weeks = join.goal_pair_day_delta / 7;
+      const weeksStr = Number.isInteger(weeks) ? String(weeks) : weeks.toFixed(2);
+      lines.push(`goal_pair_day_delta=${join.goal_pair_day_delta} goal_pair_weeks=${weeksStr}`);
+    }
   }
   const latest = synthesis.latest_active_component;
   if (latest !== null) {

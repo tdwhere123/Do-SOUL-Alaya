@@ -2,7 +2,7 @@ import {
   canonicalJson, normalizeObservationInstantToUtc,
   type GroundedDifferenceEdge, type GroundedObservation, type PremiseGoal, type VariableBindings
 } from "@do-soul/alaya-protocol";
-import { matchesPremiseGoal, normalizeBindingValue, readBinding } from "./premise-bindings.js";
+import { matchesPremiseGoal, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 import { buildComponentDeltaPairs } from "./task-evidence-reducer.js";
 import type { SynthesizedComponentSummary } from "./verifiable-answer-synthesis.js";
 
@@ -74,17 +74,25 @@ export function summarizePremiseJoin(
   }));
   const partialBindings = relations.flatMap(({ goal_id, join_vars, rows }) => rows
     .filter((row) => join_vars.length > 0 && !(isCompleteWitness(row, join_vars) &&
-      solutions.some((bindings) => join_vars.every((key) => readBinding(bindings, key) === readBinding(row.bindings, key)))))
+      solutions.some((bindings) => join_vars.every((key) => readJoinDomainValue(bindings, key) === readJoinDomainValue(row.bindings, key)))))
     .map(({ component_id, status, bindings }) => ({ goal_id, component_id, status, bindings })));
-  const endpoints = relations.length === 2 && relations.every((relation) =>
-    relation.rows.length === 1 && relation.rows[0]!.status === "witnessed")
-    ? relations.map((relation) => relation.rows[0]!.effective_iso) : [];
-  const [start, end] = endpoints;
+  const start = relations.length === 2 ? resolveUniqueWitnessedDay(relations[0]!) : null;
+  const end = relations.length === 2 ? resolveUniqueWitnessedDay(relations[1]!) : null;
   return {
     goal_satisfaction: goalSatisfaction, joined_bindings: solutions, partial_bindings: partialBindings,
-    goal_pair_day_delta: start && end && (!hasSharedVariables || solutions.length > 0)
+    goal_pair_day_delta: start !== null && end !== null && (!hasSharedVariables || solutions.length > 0)
       ? computeUtcCalendarDayDiff(start, end) : null
   };
+}
+
+function resolveUniqueWitnessedDay(relation: GoalRelation): string | null {
+  const days = [...new Set(relation.rows
+    .filter((row) => row.status === "witnessed" && row.effective_iso !== null)
+    .flatMap((row) => {
+      const utc = normalizeObservationInstantToUtc(row.effective_iso!);
+      return utc === undefined ? [] : [`${utc.slice(0, 10)}T00:00:00Z`];
+    }))];
+  return days.length === 1 ? days[0]! : null;
 }
 
 function buildGoalRelation(
@@ -132,12 +140,12 @@ function joinWitnessedRelations(relations: readonly GoalRelation[]): readonly Bi
 }
 
 function isCompleteWitness(row: GoalRow, keys: readonly string[]): boolean {
-  return row.status === "witnessed" && keys.every((key) => readBinding(row.bindings, key) !== undefined);
+  return row.status === "witnessed" && keys.every((key) => readJoinDomainValue(row.bindings, key) !== undefined);
 }
 
 function projectBindings(bindings: Bindings, keys: readonly string[]): Bindings {
   return Object.fromEntries(keys.flatMap((key) => {
-    const value = readBinding(bindings, key);
+    const value = readJoinDomainValue(bindings, key);
     return value === undefined ? [] : [[key, value] as const];
   }));
 }
@@ -149,6 +157,13 @@ export function groupExtensiveSums(
   for (const comp of components) {
     if (comp.superseded || comp.measure?.kind !== "extensive") continue;
     const unit = comp.measure.unit.normalize("NFC").trim(), group = byUnit.get(unit) ?? [];
+    const duplicate = group.some((prior) =>
+      prior.canonical_key === comp.canonical_key &&
+      prior.measure?.value === comp.measure?.value &&
+      (prior.effective_iso?.slice(0, 10) ?? "") === (comp.effective_iso?.slice(0, 10) ?? "") &&
+      buildComponentDeltaPairs([prior, comp], certifiedDifferences).size === 0
+    );
+    if (duplicate) continue;
     group.push(comp);
     byUnit.set(unit, group);
   }
