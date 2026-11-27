@@ -17,6 +17,7 @@ import {
   resolveTruthInWorld,
   type ThreeValuedTruth
 } from "./guard-model.js";
+import { hasConflictingPremiseBindings } from "./premise-bindings.js";
 
 type TemporalWindowStatus = "within_window" | "outside_window" | "ambiguous_overlap" | "undated";
 type ComponentTemporalStatus = TemporalWindowStatus | "conflict";
@@ -114,12 +115,15 @@ export function sameSpanInstantKey(obs: GroundedObservation): string {
   return `${obs.workspace_id}\0${s.root_id}\0${s.source_version}\0${s.content_digest}\0${s.abs_start}:${s.abs_end}\0${timeKey}`;
 }
 
-/** Returns the observation's effective_at_iso ?? recorded_at if it is a valid UTC ISO instant. */
-function observationTimestamp(obs: Pick<GroundedObservation, "effective_at_iso" | "recorded_at">): string | undefined {
-  const candidate = obs.effective_at_iso ?? obs.recorded_at;
-  if (candidate === undefined) return undefined;
-  return observationInstantOrderKey(candidate) === undefined ? undefined : candidate;
+/** Grounds event coordinates before falling back to the carrier's recording time. */
+export function resolveEffectiveObservationInstant(
+  obs: Pick<GroundedObservation, "effective_at_iso" | "temporal_reading" | "recorded_at">
+): string | undefined {
+  const intervalEnd = obs.temporal_reading.kind === "interval" ? obs.temporal_reading.end_iso : undefined;
+  return [obs.effective_at_iso, intervalEnd, obs.recorded_at]
+    .find((candidate) => candidate !== undefined && observationInstantOrderKey(candidate) !== undefined);
 }
+const observationTimestamp = resolveEffectiveObservationInstant;
 
 /** Partitions observations into connected components under active equality edges. */
 export function partitionObservationsByEquality(
@@ -201,13 +205,14 @@ export function evaluateComponentQualifications(
     (e) => obsIdSet.has(e.left_observation_id) && obsIdSet.has(e.right_observation_id) && e.epistemic_status === "conditional_hypothesis"
   );
   const diffStatus = checkInternalDifferences(obsIdSet, activeDiffEdges, hasConditionalEq, conflicts);
-  const dims = evaluateComponentDimensions(group, contract, worldContext, hasConditionalEq, conflicts);
+  const compatible = group.filter((obs) => !hasConflictingPremiseBindings(obs, contract.premise_goals ?? []));
+  const dims = evaluateComponentDimensions(compatible.length > 0 ? compatible : group, contract, worldContext, hasConditionalEq, conflicts);
   detectSameEntityStateEvolution(group, contract, obsIdSet, activeDiffEdges, conflicts);
 
   const hasTentativeConflict = diffStatus.hasTentativeConflict || dims.hasTentativeConflict;
   const hasStructuralConflict = diffStatus.hasStructuralConflict || dims.hasStructuralConflict;
   let qualification: ThreeValuedTruth;
-  if (dims.subjectTruth === "false" || dims.categoryTruth === "false" || dims.realizationTruth === "false" || dims.temporalTruth === "false") {
+  if (compatible.length === 0 || dims.subjectTruth === "false" || dims.categoryTruth === "false" || dims.realizationTruth === "false" || dims.temporalTruth === "false") {
     qualification = "false";
   } else if (dims.subjectTruth === "true" && dims.categoryTruth === "true" && dims.realizationTruth === "true" && dims.temporalTruth === "true") {
     qualification = "true";
@@ -240,6 +245,7 @@ export function evaluateSingleObservationQualification(
   contract: TaskContract,
   worldContext: WorldEvalContext
 ): ThreeValuedTruth {
+  if (hasConflictingPremiseBindings(obs, contract.premise_goals ?? [])) return "false";
   const dims = evaluateSingleObservationDimensions(obs, contract, worldContext);
   if (dims.subject === "false" || dims.category === "false" || dims.realization === "false" || dims.temporal === "false") {
     return "false";

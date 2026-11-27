@@ -330,9 +330,11 @@ function filterVisibleEvidence(
   return { observations: visibleObs, eqEdges: visibleEq, diffEdges: visibleDiff, constraints: visibleConstraints, hasUncovered };
 }
 
-function buildComponentDeltaPairs(compEval: readonly ComponentEvaluation[], activeDiff: readonly GroundedDifferenceEdge[]): Set<string> {
+export function buildComponentDeltaPairs(
+  components: readonly Pick<ComponentEvaluation, "observation_ids">[], activeDiff: readonly GroundedDifferenceEdge[]
+): Set<string> {
   const compIdxByObs = new Map<string, number>();
-  compEval.forEach((comp, idx) => comp.observation_ids.forEach((id) => compIdxByObs.set(id, idx)));
+  components.forEach((comp, idx) => comp.observation_ids.forEach((id) => compIdxByObs.set(id, idx)));
   const deltaPairs = new Set<string>();
   for (const diff of activeDiff) {
     const l = compIdxByObs.get(diff.left_observation_id);

@@ -305,6 +305,12 @@ export {
   type TaskObservationSessionStep,
   type UnreadSpanHint
 } from "./recall/observation/task-gap-operator.js";
+export { resolveEffectiveObservationInstant } from "./recall/observation/mention-component-contraction.js";
+export {
+  computeDirectionalPassageCursors,
+  mergePassageByteFragments,
+  type PassageByteFragment
+} from "./recall/observation/passage-fragment-merge.js";
 export {
   extractDiscourseTurnSignals,
   rankDiscourseHypergraphNeighbors,

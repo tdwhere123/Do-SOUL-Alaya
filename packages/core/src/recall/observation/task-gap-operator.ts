@@ -33,10 +33,12 @@ export type TaskObservationSessionInput = Readonly<{
   total_budget: number; spent_budget?: number; finalization_reserve?: number; min_envelope?: number;
   max_steps: number; steps_taken?: number; settled_action_keys?: readonly string[];
   failed_action_keys?: readonly string[]; applied_receipt_ids?: readonly string[];
+  consecutive_local_steps?: number; zero_gain_action_keys?: readonly string[];
   last_read_failed?: boolean; cancelled?: boolean;
 }>;
 export type TaskObservationSessionStep = Readonly<{
   receipt_id?: string; action_key: string; cost: number; outcome: "observed" | "read_failed" | "cancelled";
+  action_kind?: GapLegalAction["kind"]; newly_covered_bytes?: number; newly_admitted_count?: number;
 }>;
 export type PlanTaskObservationsInput = Readonly<{
   contract: TaskContract; reduction: TaskEvidenceReduction; observations: readonly GroundedObservation[];
@@ -78,16 +80,18 @@ export function createTaskObservationSession(input: TaskObservationSessionInput)
     assertFiniteNonNegative(v, n);
   }
   if (!Number.isFinite(spent + reserve) || !Number.isFinite(spent + minEnv)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
-  if (![input.max_steps, stepsTaken].every((x) => Number.isSafeInteger(x) && x >= 0)) {
-    throw new CoreError("VALIDATION", "max_steps and steps_taken must be non-negative safe integers");
+  if (![input.max_steps, stepsTaken, input.consecutive_local_steps ?? 0].every((x) => Number.isSafeInteger(x) && x >= 0)) {
+    throw new CoreError("VALIDATION", "session step counts must be non-negative safe integers");
   }
   return {
     total_budget: input.total_budget, spent_budget: spent, finalization_reserve: reserve, min_envelope: minEnv,
     max_steps: input.max_steps, steps_taken: stepsTaken,
     remaining_budget: Math.max(0, input.total_budget - spent), remaining_steps: Math.max(0, input.max_steps - stepsTaken),
-    settled_action_keys: [...new Set(input.settled_action_keys ?? [])].sort(),
+    settled_action_keys: [...new Set(input.settled_action_keys ?? [])],
     failed_action_keys: [...new Set(input.failed_action_keys ?? [])].sort(),
     applied_receipt_ids: [...new Set(input.applied_receipt_ids ?? [])].sort(),
+    ...(input.consecutive_local_steps === undefined ? {} : { consecutive_local_steps: input.consecutive_local_steps }),
+    ...(input.zero_gain_action_keys === undefined ? {} : { zero_gain_action_keys: [...new Set(input.zero_gain_action_keys)] }),
     last_read_failed: input.last_read_failed ?? false, cancelled: input.cancelled ?? false
   };
 }
@@ -116,9 +120,19 @@ export function advanceTaskObservationSession(session: TaskObservationSession, s
   if (!Number.isSafeInteger(nextSteps)) throw new CoreError("VALIDATION", "session step arithmetic overflow");
   const nextReceipts = step.receipt_id === undefined ? session.applied_receipt_ids : [...session.applied_receipt_ids, step.receipt_id].sort();
   let settled = session.settled_action_keys, failed = session.failed_action_keys;
+  let consecutiveLocalSteps = session.consecutive_local_steps, zeroGainKeys = session.zero_gain_action_keys;
   if (step.outcome === "observed") {
-    settled = [...new Set([...settled, step.action_key])].sort();
+    // Keep the most recently settled action last so zero gain applies to the correct step.
+    settled = [...settled.filter((key) => key !== step.action_key), step.action_key];
     failed = failed.filter((k) => k !== step.action_key);
+    if (step.action_kind === "bridge_recall") consecutiveLocalSteps = 0;
+    else if (step.action_kind !== undefined) {
+      consecutiveLocalSteps = (consecutiveLocalSteps ?? 0) + 1;
+      if (!Number.isSafeInteger(consecutiveLocalSteps)) throw new CoreError("VALIDATION", "local step arithmetic overflow");
+    }
+    if (step.newly_covered_bytes === 0 && step.newly_admitted_count === 0) {
+      zeroGainKeys = [...new Set([...(zeroGainKeys ?? []), step.action_key])];
+    }
   } else if (step.outcome === "read_failed") {
     failed = [...new Set([...failed, step.action_key])].sort();
   }
@@ -126,6 +140,8 @@ export function advanceTaskObservationSession(session: TaskObservationSession, s
     ...session, spent_budget: nextSpent, steps_taken: nextSteps,
     remaining_budget: Math.max(0, session.total_budget - nextSpent), remaining_steps: Math.max(0, inputMax(session.max_steps, nextSteps)),
     settled_action_keys: settled, failed_action_keys: failed, applied_receipt_ids: nextReceipts,
+    ...(consecutiveLocalSteps === undefined ? {} : { consecutive_local_steps: consecutiveLocalSteps }),
+    ...(zeroGainKeys === undefined ? {} : { zero_gain_action_keys: zeroGainKeys }),
     last_read_failed: step.outcome === "read_failed", cancelled: session.cancelled || step.outcome === "cancelled"
   };
 }
@@ -227,6 +243,15 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
     const pushRes = (list: readonly PlannedResidual[]): void => list.forEach((r) => registerGap(contract.task_revision, r.item.cited, r.item.disagreement, r.item.distinction, r.action, settledSet, gapsByKey));
     const pushScored = (list: readonly ScoredAction[]): void => list.forEach((c) => registerGap(contract.task_revision, [], ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"], "unread_span", c.action, settledSet, gapsByKey));
     const pushOpenBridge = (list: readonly GapLegalAction[]): void => list.forEach((a) => registerGap(contract.task_revision, [], ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"], "unread_span", a, settledSet, gapsByKey));
+    const lastSettledKey = session.settled_action_keys.at(-1);
+    const lastStepHadZeroGain = lastSettledKey !== undefined && session.zero_gain_action_keys?.includes(lastSettledKey) === true;
+    if (input.reduction.scope_status === "open" && ((session.consecutive_local_steps ?? 0) >= 1 || lastStepHadZeroGain)) {
+      pushRes(primConf.local.filter((r) => r.action.kind === "open_at" && r.action.target.kind === "pinned_source"));
+      const topUrgent = openBridge.urgent[0], topResidual = primConf.bridge[0] ?? primUnconf.bridge[0];
+      if (topUrgent !== undefined) pushOpenBridge([topUrgent]);
+      else if (topResidual !== undefined) pushRes([topResidual]);
+      else pushOpenBridge(openBridge.fallback.slice(0, 1));
+    }
     pushRes(primConf.local); pushScored(scored.distinctive); pushOpenBridge(openBridge.urgent); pushRes(primConf.bridge);
     pushRes(primUnconf.local); pushRes(primUnconf.bridge); pushScored(scored.nonDistinctive); pushRes(sec.local); pushRes(sec.bridge); pushOpenBridge(openBridge.fallback);
   }

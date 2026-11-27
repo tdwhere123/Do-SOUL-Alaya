@@ -17,6 +17,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { assertSpanInContent, isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { CoreError } from "../../shared/errors.js";
+import { emitStructuralSpans, trimCodeUnitRange } from "./structural-span-segmentation.js";
 
 const KIND_PRIORITY: Record<IssuedSpanKind, number> = { exposure: 0, line: 1, sentence: 2, clause: 3 };
 
@@ -193,6 +194,9 @@ function admitObservationWithVerifiedCatalog(
     ...(candidate.realization_guard === undefined ? {} : { realization_guard: candidate.realization_guard }),
     temporal_reading: temporal.reading,
     ...(candidate.state_value === undefined ? {} : { state_value: candidate.state_value }),
+    ...(candidate.bindings === undefined ? {} : { bindings: candidate.bindings }),
+    ...(candidate.goal_ids === undefined ? {} : { goal_ids: candidate.goal_ids }),
+    ...(candidate.measure === undefined ? {} : { measure: candidate.measure }),
     ...(candidate.effective_at_iso === undefined ? {} : { effective_at_iso: candidate.effective_at_iso }),
     ...(exposure.recorded_at === undefined ? {} : { recorded_at: exposure.recorded_at }),
     ...(candidate.supersedes_observation_id === undefined ? {} : { supersedes_observation_id: candidate.supersedes_observation_id }),
@@ -453,41 +457,4 @@ function checkSpanBoundaries(exposure: SourceExposureDescriptor, span: IssuedSpa
 
 function reject(observationId: string, reason: ObservationAdmissionRefusalReason, detail: string): ObservationAdmissionResult & { status: "rejected" } {
   return { status: "rejected", observation_id: observationId, reason, detail };
-}
-
-function emitStructuralSpans(text: string, emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void): void {
-  let lineStart = 0;
-  while (lineStart <= text.length) {
-    const newline = text.indexOf("\n", lineStart);
-    const lineEnd = newline === -1 ? text.length : newline;
-    if (lineEnd > lineStart) emit(lineStart, lineEnd, "line");
-    if (newline === -1) break;
-    lineStart = lineEnd + 1;
-  }
-  for (const sentMatch of text.matchAll(/[^.!?\u3002\uff01\uff1f\n]+(?:[.!?\u3002\uff01\uff1f]+|(?=$|\n))/gu)) {
-    const sentStart = sentMatch.index ?? 0;
-    const sentEnd = sentStart + sentMatch[0].length;
-    emit(sentStart, sentEnd, "sentence");
-    emitPunctuationClauses(text, sentStart, sentEnd, emit);
-  }
-}
-
-function emitPunctuationClauses(text: string, sentStart: number, sentEnd: number, emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void): void {
-  const body = text.slice(sentStart, sentEnd).replace(/[.!?\u3002\uff01\uff1f]+$/u, "");
-  const bodyEnd = sentStart + body.length;
-  let clauseStart = 0;
-  for (const sep of body.matchAll(/[,;:\u2013\u2014\uff0c\uff1b\uff1a]|\s+-\s+/gu)) {
-    const sepIndex = sep.index ?? 0;
-    emit(sentStart + clauseStart, sentStart + sepIndex, "clause");
-    clauseStart = sepIndex + sep[0].length;
-  }
-  if (clauseStart > 0) emit(sentStart + clauseStart, bodyEnd, "clause");
-}
-
-function trimCodeUnitRange(text: string, start: number, end: number): { start: number; end: number } | null {
-  let left = start;
-  let right = end;
-  while (left < right && /\s/u.test(text.charAt(left))) left += 1;
-  while (right > left && /\s/u.test(text.charAt(right - 1))) right -= 1;
-  return right > left ? { start: left, end: right } : null;
 }

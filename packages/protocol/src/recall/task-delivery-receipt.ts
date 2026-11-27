@@ -26,6 +26,8 @@ export const TaskObservationSessionSchema = z
     remaining_budget: NonNegativeFiniteNumberSchema,
     remaining_steps: NonNegativeIntSchema,
     settled_action_keys: z.array(NonEmptyStringSchema).readonly(),
+    consecutive_local_steps: NonNegativeIntSchema.optional(),
+    zero_gain_action_keys: z.array(NonEmptyStringSchema).readonly().optional(),
     failed_action_keys: z.array(NonEmptyStringSchema).readonly(),
     applied_receipt_ids: z.array(BoundedIdSchema).readonly(),
     last_read_failed: z.boolean(),

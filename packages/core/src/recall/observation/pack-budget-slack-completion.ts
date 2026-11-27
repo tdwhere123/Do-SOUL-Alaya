@@ -3,7 +3,7 @@ import type {
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import {
-  computeVersionedIntervalUnionBytes, inferDefaultWorkspaceId, mergeVersionedPhysicalIntervals
+  computeVersionedIntervalUnionBytes, inferDefaultWorkspaceId, mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
 
 export type CompletePackWithBudgetSlackInput = Readonly<{
@@ -13,6 +13,7 @@ export type CompletePackWithBudgetSlackInput = Readonly<{
   catalogs: readonly HostSpanCatalog[];
   observations?: readonly GroundedObservation[];
   page1_count?: number;
+  primary_candidate_ids?: ReadonlySet<string>;
   max_slots: number;
   max_source_bytes: number;
   max_window_bytes?: number;
@@ -89,7 +90,7 @@ function widenCroppedSelectedItems(
   const baseBytes = computeVersionedIntervalUnionBytes(pack, defaultWs);
   const tasks: Array<{ idx: number; exp: SourceExposureDescriptor; firstStart: number; deltaBytes: number }> = [];
   for (let idx = 0; idx < pack.length; idx += 1) {
-    const item = pack[idx]!, exp = matchExposure(item, input.exposures, defaultWs);
+    const item = pack[idx]!, exp = matchExposure(item, input.exposures);
     if (exp === undefined) continue;
     const merged = mergeSamePinIntervals(item.intervals, exp);
     if (merged.length === 1 && merged[0]!.start_byte <= exp.start_byte && merged[0]!.end_byte >= exp.end_byte) continue;
@@ -98,22 +99,57 @@ function widenCroppedSelectedItems(
   }
   tasks.sort((a, b) => a.deltaBytes - b.deltaBytes || a.idx - b.idx);
   for (const task of tasks) {
-    const item = pack[task.idx]!, fullCandidate: PackCandidatePassage = { ...item, intervals: [fullExposureInterval(task.exp)] };
+    let item = pack[task.idx]!;
+    const fullCandidate: PackCandidatePassage = { ...item, intervals: [fullExposureInterval(task.exp)] };
     if (fits(replacePackItem(pack, task.idx, fullCandidate))) {
       pack[task.idx] = fullCandidate;
       widenedIds.push(item.candidate_id);
       continue;
     }
-    if (task.firstStart <= task.exp.start_byte) continue;
-    const prefixEnd = selectOpeningPrefixEnd(task.exp, matchCatalog(input.catalogs, task.exp), task.firstStart, input.min_prefix_span_bytes, input.max_window_bytes);
+    const widened = widenToObservationWitnesses(item, task.exp, input.observations ?? [],
+      (candidate) => fits(replacePackItem(pack, task.idx, candidate)));
+    if (widened !== item) {
+      pack[task.idx] = item = widened;
+      widenedIds.push(item.candidate_id);
+    }
+    const firstStart = Math.min(task.firstStart, ...item.intervals.map((iv) => iv.start_byte));
+    if (firstStart <= task.exp.start_byte) continue;
+    const prefixEnd = selectOpeningPrefixEnd(task.exp, matchCatalog(input.catalogs, task.exp), firstStart, input.min_prefix_span_bytes, input.max_window_bytes);
     if (prefixEnd === undefined) continue;
     const prefixedCandidate: PackCandidatePassage = { ...item, intervals: mergeSamePinIntervals([fullExposureInterval(task.exp, prefixEnd), ...item.intervals], task.exp) };
-    if (fits(replacePackItem(pack, task.idx, prefixedCandidate))) {
+    if (prefixedCandidate.intervals.length <= 64 && fits(replacePackItem(pack, task.idx, prefixedCandidate))) {
       pack[task.idx] = prefixedCandidate;
       prependedIds.push(item.candidate_id);
     }
   }
   return { pack, widenedIds, prependedIds };
+}
+
+function widenToObservationWitnesses(
+  item: PackCandidatePassage, exp: SourceExposureDescriptor, observations: readonly GroundedObservation[],
+  fits: (candidate: PackCandidatePassage) => boolean
+): PackCandidatePassage {
+  let widened = { ...item, intervals: mergeSamePinIntervals(item.intervals, exp) };
+  let changed = false;
+  const pin = versionedPinKey(exp);
+  for (const obs of observations) {
+    if (!isQualifyingOnExposurePin(obs, exp)) continue;
+    const spans = [...obs.supporting_spans,
+      ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])];
+    if (spans.some((span) => versionedPinKey(span, exp.workspace_id) !== pin ||
+      span.abs_start < exp.start_byte || span.abs_end > exp.end_byte)) continue;
+    const missing = spans.filter((span) => !widened.intervals.some((iv) => iv.start_byte <= span.abs_start && span.abs_end <= iv.end_byte));
+    if (missing.length === 0) continue;
+    const intervals = mergeSamePinIntervals([...widened.intervals, ...missing.map((span) => ({
+      ...fullExposureInterval(exp, span.abs_end), start_byte: span.abs_start
+    }))], exp);
+    const candidate = { ...item, intervals };
+    if (intervals.length <= 64 && fits(candidate)) {
+      widened = candidate;
+      changed = true;
+    }
+  }
+  return changed ? widened : item;
 }
 
 function fillUnselectedExposureSlack(
@@ -128,14 +164,19 @@ function fillUnselectedExposureSlack(
     const exp = input.exposures[idx]!, pin = `${exp.root_id}\0${exp.source_version}\0${exp.content_digest}`;
     if (usedRoots.has(exp.root_id) || seenPins.has(pin)) continue;
     seenPins.add(pin);
-    if (overlapsQualifyingObservation(exp, input.observations ?? [])) tier1.push({ exp, idx });
-    else if (idx >= page1Count) tier2.push({ exp, idx });
-    else tier3.push({ exp, idx });
+    if (overlapsQualifyingObservation(exp, input.observations ?? [])) {
+      tier1.push({ exp, idx });
+      continue;
+    }
+    const primary = input.primary_candidate_ids === undefined ? idx < page1Count
+      : input.primary_candidate_ids.has(findTemplateCandidate(exp, input.candidates, usedCandidateIds)?.candidate_id
+        ?? exp.delivery_slot?.label ?? `slack_${exp.root_id}_${idx}`);
+    (primary ? tier3 : tier2).push({ exp, idx });
   }
   for (const { exp, idx } of [...tier1, ...tier2, ...tier3]) {
     if (pack.length >= input.max_slots) break;
     if (usedRoots.has(exp.root_id)) continue;
-    const tpl = findTemplateCandidate(exp, input.candidates, usedCandidateIds, defaultWs);
+    const tpl = findTemplateCandidate(exp, input.candidates, usedCandidateIds);
     const candidateId = allocateUniqueCandidateId(tpl?.candidate_id ?? exp.delivery_slot?.label ?? `slack_${exp.root_id}_${idx}`, usedCandidateIds);
     const label = tpl?.label ?? exp.delivery_slot?.label;
     const baseCandidate: PackCandidatePassage = {
@@ -192,9 +233,8 @@ function selectOpeningPrefixEnd(
   return fallback !== undefined && fallback.abs_end - exp.start_byte <= maxBytes ? fallback.abs_end : undefined;
 }
 
-function matchExposure(candidate: PackCandidatePassage, exposures: readonly SourceExposureDescriptor[], defaultWs: string): SourceExposureDescriptor | undefined {
-  const matching = exposures.filter((exp) => exp.root_id === candidate.root_id && exp.source_version === candidate.source_version && exp.content_digest === candidate.content_digest &&
-    candidate.intervals.every((iv) => (iv.workspace_id ?? exp.workspace_id ?? defaultWs) === exp.workspace_id && exp.start_byte <= iv.start_byte && iv.end_byte <= exp.end_byte));
+function matchExposure(candidate: PackCandidatePassage, exposures: readonly SourceExposureDescriptor[]): SourceExposureDescriptor | undefined {
+  const matching = exposures.filter((exp) => containsCandidateIntervals(exp, candidate));
   if (matching.length <= 1) return matching[0];
   const labeled = matching.filter((exp) => exp.delivery_slot?.label !== undefined && (candidate.label === exp.delivery_slot.label || candidate.candidate_id === exp.delivery_slot.label));
   return labeled.length === 1 ? labeled[0] : matching[0];
@@ -205,18 +245,26 @@ function matchCatalog(catalogs: readonly HostSpanCatalog[], exp: SourceExposureD
     c.exposure.source_version === exp.source_version && c.exposure.content_digest === exp.content_digest && c.exposure.start_byte === exp.start_byte && c.exposure.end_byte === exp.end_byte);
 }
 
-function findTemplateCandidate(exp: SourceExposureDescriptor, candidates: readonly PackCandidatePassage[], usedIds: ReadonlySet<string>, defaultWs: string): PackCandidatePassage | undefined {
-  return candidates.find((c) => !usedIds.has(c.candidate_id) && c.root_id === exp.root_id && c.source_version === exp.source_version &&
-    c.content_digest === exp.content_digest && c.intervals.every((iv) => (iv.workspace_id ?? exp.workspace_id ?? defaultWs) === exp.workspace_id && exp.start_byte <= iv.start_byte && iv.end_byte <= exp.end_byte));
+function findTemplateCandidate(exp: SourceExposureDescriptor, candidates: readonly PackCandidatePassage[], usedIds: ReadonlySet<string>): PackCandidatePassage | undefined {
+  return candidates.find((c) => !usedIds.has(c.candidate_id) && containsCandidateIntervals(exp, c));
+}
+
+function containsCandidateIntervals(exp: SourceExposureDescriptor, candidate: PackCandidatePassage): boolean {
+  const pin = versionedPinKey(exp);
+  return versionedPinKey(candidate, exp.workspace_id) === pin && candidate.intervals.every((iv) =>
+    versionedPinKey(iv, exp.workspace_id) === pin && exp.start_byte <= iv.start_byte && iv.end_byte <= exp.end_byte);
 }
 
 function overlapsQualifyingObservation(exp: SourceExposureDescriptor, observations: readonly GroundedObservation[]): boolean {
   return observations.some((obs) => {
-    if (obs.subject_match === "false" || obs.category_match === "false") return false;
-    if (obs.workspace_id !== exp.workspace_id || obs.root_id !== exp.root_id || obs.source_version !== exp.source_version || obs.content_digest !== exp.content_digest) return false;
+    if (!isQualifyingOnExposurePin(obs, exp)) return false;
     return [obs.mention_span, ...obs.supporting_spans, ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])]
       .some((s) => Math.max(exp.start_byte, s.abs_start) < Math.min(exp.end_byte, s.abs_end));
   });
+}
+
+function isQualifyingOnExposurePin(obs: GroundedObservation, exp: SourceExposureDescriptor): boolean {
+  return obs.subject_match !== "false" && obs.category_match !== "false" && versionedPinKey(obs) === versionedPinKey(exp);
 }
 
 function fullExposureInterval(exp: SourceExposureDescriptor, endByte = exp.end_byte): PhysicalByteInterval {

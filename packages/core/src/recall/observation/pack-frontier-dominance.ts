@@ -6,7 +6,7 @@ import {
   type PremiseGuardExpr
 } from "@do-soul/alaya-protocol";
 import { collectEvidenceGuards } from "./guard-model.js";
-import { canIndependentlyQualify } from "./mention-component-contraction.js";
+import { canIndependentlyQualify, resolveEffectiveObservationInstant } from "./mention-component-contraction.js";
 import {
   inferDefaultWorkspaceId,
   isObservationPhysicallyCovered,
@@ -270,7 +270,7 @@ function computeMaxCoveredOrderKey(
   let maxKey: string | null = null;
   for (const obs of taskContext.observations) {
     if (!isObservationPhysicallyCovered(obs, merged, defaultWs)) continue;
-    const rawTs = obs.effective_at_iso ?? obs.recorded_at;
+    const rawTs = resolveEffectiveObservationInstant(obs);
     if (rawTs === undefined) continue;
     const orderKey = observationInstantOrderKey(rawTs);
     if (orderKey === undefined) continue;

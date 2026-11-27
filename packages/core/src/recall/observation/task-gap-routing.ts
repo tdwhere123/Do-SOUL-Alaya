@@ -4,6 +4,7 @@ import {
   type ObservationReadTarget, type RoutableObservationReadTarget,
   type SourceExposureDescriptor, type TaskContract
 } from "@do-soul/alaya-protocol";
+import { matchesPremiseGoal, normalizeBindingValue } from "./premise-bindings.js";
 
 const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}]+/gu;
 const HAN_RE = /\p{Script=Han}/u;
@@ -153,32 +154,34 @@ export function collectOpenScopeBridgeActions(params: Readonly<{
   contract: TaskContract; observations: readonly GroundedObservation[]; scopeStatus: "open" | "exhausted_under_contract";
   route: RouteCtx; bridgeHints?: readonly BridgeRecallHint[]; allowOpenScopeBridge?: boolean;
 }>): Readonly<{ urgent: readonly GapLegalAction[]; fallback: readonly GapLegalAction[] }> {
-  const { observations, scopeStatus, route, bridgeHints, allowOpenScopeBridge } = params;
-  const hasQualified = observations.some((o) => o.subject_match !== "false" && o.category_match !== "false");
+  const { contract, observations, scopeStatus, route, bridgeHints, allowOpenScopeBridge } = params;
+  const confirmedObs = observations.filter((o) => o.subject_match === "true" && o.category_match === "true");
+  const unwitnessed = (contract.premise_goals ?? []).filter((goal) =>
+    !confirmedObs.some((obs) => matchesPremiseGoal(obs, goal)));
+  const preferBridge = confirmedObs.length === 0 || unwitnessed.length > 0;
   const urgent: GapLegalAction[] = [];
   const fallback: GapLegalAction[] = [];
+  const addBridge = (queryHint: string, tokens: readonly string[]): void => {
+    if (queryHint.length === 0 || tokens.length === 0) return;
+    const action = GapLegalActionSchema.parse({ kind: "bridge_recall", query_hint: queryHint, bridge_tokens: tokens });
+    if (!route.settledSet.has(computeActionKey(action))) (preferBridge ? urgent : fallback).push(action);
+  };
+
+  if (scopeStatus === "open") {
+    for (const goal of unwitnessed) {
+      const tokens = [...new Set((goal.focus_tokens ?? []).map(normalizeBindingValue).filter(Boolean))];
+      addBridge(tokens.join(" "), tokens);
+    }
+  }
 
   for (const rawHint of bridgeHints ?? []) {
     const toks = [...new Set(rawHint.bridge_tokens.flatMap((t) => tokenizeNeutral(t)))].slice(0, 12);
-    const hintText = rawHint.query_hint.trim();
-    if (hintText.length === 0 || toks.length === 0) continue;
-    const action = GapLegalActionSchema.parse({ kind: "bridge_recall", query_hint: hintText, bridge_tokens: toks });
-    if (route.settledSet.has(computeActionKey(action))) continue;
-    (hasQualified ? fallback : urgent).push(action);
+    addBridge(rawHint.query_hint.trim(), toks);
   }
 
   if (allowOpenScopeBridge === true && scopeStatus === "open" && route.queryTokens.length > 0) {
     const distinctive = filterDistinctive(route.queryTokens, route.stats).slice(0, 8);
-    if (distinctive.length > 0) {
-      const action = GapLegalActionSchema.parse({
-        kind: "bridge_recall",
-        query_hint: distinctive.join(" "),
-        bridge_tokens: distinctive
-      });
-      if (!route.settledSet.has(computeActionKey(action))) {
-        (hasQualified ? fallback : urgent).push(action);
-      }
-    }
+    addBridge(distinctive.join(" "), distinctive);
   }
   return { urgent, fallback };
 }
