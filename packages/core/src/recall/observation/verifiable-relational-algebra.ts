@@ -101,7 +101,11 @@ function resolveGoalDayRange(
       for (const id of row.observation_ids) witnessIds.add(id);
       for (const window of row.windows) days.set(canonicalJson(window), window);
     }
-    return days.size === 1 ? [...days.values()][0] : undefined;
+    const windows = [...days.values()];
+    if (days.size <= 1) return windows[0];
+    const exactDays = windows.filter(([startDay, endDay]) => startDay === endDay);
+    const exactDay = exactDays.length === 1 ? exactDays[0] : undefined;
+    return exactDay !== undefined && windows.every(([, endDay]) => endDay >= exactDay[0]) ? exactDay : undefined;
   });
   if (start === undefined || end === undefined) return null;
   if (witnessIds.size === 1) return null;

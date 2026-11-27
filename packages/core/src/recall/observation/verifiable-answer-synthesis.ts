@@ -40,23 +40,7 @@ export function formatVerifiableEvidencePromptBlock(
     `observed_distinct_bounds=[${reduction.observed_count_bounds.min}, ${reduction.observed_count_bounds.max}] confirmed_components=${synthesis.confirmed_component_count} candidate_unknown_components=${synthesis.candidate_unknown_component_count}`
   );
   if (reduction.task_answer_bounds.singleton_answer !== undefined) lines.push(`certified_singleton_answer=${JSON.stringify(reduction.task_answer_bounds.singleton_answer)}`);
-  if (synthesis.numeric_component_sum !== null && (checkedOnly || synthesis.extensive_sums.length === 0)) {
-    const expr = synthesis.numeric_component_terms.map((t) => `${t.value} (${t.canonical_key})`).join(" + ");
-    lines.push(`deterministic_numeric_sum=${synthesis.numeric_component_sum} [${expr}]`);
-  }
-  const byCompId = new Map([...synthesis.confirmed_components, ...synthesis.candidate_components].map((c) => [c.component_id, c]));
-  for (const state of synthesis.intensive_state_resolutions) {
-    const comp = byCompId.get(state.active_component_id);
-    const timeTag = comp?.resolved_interval !== null && comp?.resolved_interval !== undefined
-      ? `date=${state.effective_iso?.slice(0, 10) ?? "undated"}`
-      : `utterance_date=${state.recorded_at?.slice(0, 10) ?? "undated"}`;
-    lines.push(`resolved_state state_key=${JSON.stringify(state.state_key)} value=${JSON.stringify(state.value)} ${timeTag} status=${state.status} superseded_count=${state.superseded_observation_ids.length} quote=${JSON.stringify(state.representative_quote)}`);
-  }
-  for (const { unit, total, terms, distinctness, lower_bound, upper_bound, state_key } of synthesis.extensive_sums) {
-    const bounds = lower_bound === upper_bound ? "" : ` bounds=${lower_bound}..${upper_bound}`;
-    const dimension = state_key === undefined ? "" : ` state_key=${JSON.stringify(state_key)}`;
-    lines.push(`extensive_sum=${total ?? "unrepresentable"} unit=${JSON.stringify(unit)}${dimension}${bounds} distinctness=${distinctness} terms=${JSON.stringify(terms)}`);
-  }
+  appendStateAndMeasureCalculations(lines, synthesis, checkedOnly);
   const join = synthesis.relational_join;
   if (join !== null) {
     if (!checkedOnly) {
@@ -82,20 +66,7 @@ export function formatVerifiableEvidencePromptBlock(
     lines.push("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
   }
   if (checkedOnly) {
-    const anchors = synthesis.confirmed_components.filter((comp) =>
-      comp.resolved_interval !== null || comp.measure !== null ||
-      (comp.support_role !== undefined && comp.support_role !== "direct")
-    ).slice(0, 12);
-    for (const { resolved_interval, measure, support_role, representative_quote } of anchors) {
-      const fields = [];
-      if (resolved_interval !== null) {
-        const { start_iso, end_iso, verbatim_anchor } = resolved_interval;
-        fields.push(`resolved_time=${start_iso.slice(0, 10)}..${end_iso.slice(0, 10)} verbatim_time_phrase=${JSON.stringify(verbatim_anchor)}`);
-      }
-      if (measure !== null) fields.push(`measure=${JSON.stringify(measure)}`);
-      if (support_role !== undefined && support_role !== "direct") fields.push(`support_role=${support_role}`);
-      lines.push(`- [VERIFIED_ANCHOR] ${fields.join(" ")} quote=${JSON.stringify(representative_quote)}`);
-    }
+    lines.push(...formatCheckedAnchors(synthesis.confirmed_components));
     return lines.length === 1 ? "" : [...lines, "[/VERIFIABLE_EVIDENCE_SYNTHESIS]"].join("\n");
   }
   const latest = scopeAbstentionRequired ? null : synthesis.latest_active_component;
@@ -129,4 +100,45 @@ export function formatVerifiableEvidencePromptBlock(
     lines.push(`- [EXCLUDED:${disq.reason}] speaker=${disq.speaker ?? "unknown"} key=${disq.canonical_key} quote=${JSON.stringify(disq.verbatim_quote)}`);
   }
   return [...lines, "[/VERIFIABLE_EVIDENCE_SYNTHESIS]"].join("\n");
+}
+
+function appendStateAndMeasureCalculations(lines: string[], synthesis: VerifiableEvidenceSynthesis, checkedOnly: boolean): void {
+  if (synthesis.numeric_component_sum !== null && (checkedOnly || synthesis.extensive_sums.length === 0)) {
+    const expr = synthesis.numeric_component_terms.map((t) => `${t.value} (${t.canonical_key})`).join(" + ");
+    lines.push(`deterministic_numeric_sum=${synthesis.numeric_component_sum} [${expr}]`);
+  }
+  const byCompId = new Map([...synthesis.confirmed_components, ...synthesis.candidate_components].map((c) => [c.component_id, c]));
+  for (const state of synthesis.intensive_state_resolutions) {
+    if (checkedOnly && state.superseded_observation_ids.length === 0 && state.status !== "certified" &&
+      synthesis.ordered_state_revisions.filter((revision) => revision.state_key === state.state_key).length < 2) continue;
+    const comp = byCompId.get(state.active_component_id);
+    const timeTag = comp?.resolved_interval !== null && comp?.resolved_interval !== undefined
+      ? `date=${state.effective_iso?.slice(0, 10) ?? "undated"}`
+      : `utterance_date=${state.recorded_at?.slice(0, 10) ?? "undated"}`;
+    lines.push(`resolved_state state_key=${JSON.stringify(state.state_key)} value=${JSON.stringify(state.value)} ${timeTag} status=${state.status} superseded_count=${state.superseded_observation_ids.length} quote=${JSON.stringify(state.representative_quote)}`);
+  }
+  for (const { unit, total, terms, distinctness, lower_bound, upper_bound, state_key } of synthesis.extensive_sums) {
+    if (checkedOnly && terms.length < 2) continue;
+    const bounds = lower_bound === upper_bound ? "" : ` bounds=${lower_bound}..${upper_bound}`;
+    const dimension = state_key === undefined ? "" : ` state_key=${JSON.stringify(state_key)}`;
+    lines.push(`extensive_sum=${total ?? "unrepresentable"} unit=${JSON.stringify(unit)}${dimension}${bounds} distinctness=${distinctness} terms=${JSON.stringify(terms)}`);
+  }
+}
+
+function formatCheckedAnchors(components: VerifiableEvidenceSynthesis["confirmed_components"]): string[] {
+  const anchors = components.filter((comp) =>
+    comp.resolved_interval !== null || comp.measure !== null ||
+    (comp.support_role !== undefined && comp.support_role !== "direct")
+  ).slice(0, 12);
+  return anchors.map(({ resolved_interval, recorded_at, measure, support_role, representative_quote }) => {
+    const fields: string[] = [];
+    if (resolved_interval !== null) {
+      const { start_iso, end_iso, verbatim_anchor } = resolved_interval;
+      fields.push(`resolved_time=${start_iso.slice(0, 10)}..${end_iso.slice(0, 10)} verbatim_time_phrase=${JSON.stringify(verbatim_anchor)}`);
+      if (recorded_at !== null) fields.push(`utterance_date=${recorded_at.slice(0, 10)}`);
+    }
+    if (measure !== null) fields.push(`measure=${JSON.stringify(measure)}`);
+    if (support_role !== undefined && support_role !== "direct") fields.push(`support_role=${support_role}`);
+    return `- [VERIFIED_ANCHOR] ${fields.join(" ")} quote=${JSON.stringify(representative_quote)}`;
+  });
 }

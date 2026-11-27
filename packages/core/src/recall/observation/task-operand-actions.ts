@@ -36,11 +36,17 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
   const opportunities: ObservationOpportunity[] = [];
   const collectiveReadsByGoal = new Map<string | null, Set<string>>();
   const counterpartProbesByGoal = new Map<string | null, number>();
+  const truncatedBoundaryIncidences = new Map<string, number>();
   const urgentHint = reduction.evidence_synthesis.confirmed_component_count === 0 || reduction.operand_gaps.some(
     (gap) => gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart"
   );
   let hasTargetedProbe = false;
   for (const gap of reduction.operand_gaps) {
+    if (gap.kind === "truncated_carrier_boundary") {
+      const boundary = routeTruncatedBoundary(input, gap, byId.get(gap.observation_id), truncatedBoundaryIncidences);
+      if (boundary !== null) opportunities.push(boundary);
+      continue;
+    }
     const goal = gap.goal_id === null ? undefined : byGoal.get(gap.goal_id);
     const routed = routeOperand(input, gap, goal, byId, collectiveReadsByGoal, counterpartProbesByGoal, urgentHint);
     if ((gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") &&
@@ -72,6 +78,34 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
   return { opportunities, hasTargetedProbe };
 }
 
+function routeTruncatedBoundary(
+  input: OperandRoute, gap: Extract<TaskOperandGap, { kind: "truncated_carrier_boundary" }>,
+  obs: GroundedObservation | undefined, incidences: Map<string, number>
+): ObservationOpportunity | null {
+  if (obs === undefined) return null;
+  const exposures = input.route.exposuresByPin.get(versionedPinKey(obs)) ?? [];
+  const exposure = exposures.find((exp) => gap.direction === "before"
+    ? exp.more_before === true && exp.start_byte === obs.mention_span.abs_start
+    : exp.more_after === true && exp.end_byte === obs.mention_span.abs_end);
+  if (exposure === undefined) return null;
+  const offset = gap.direction === "before" ? 0 : exposure.end_byte;
+  const action = GapLegalActionSchema.parse({
+    kind: "open_at", root_id: obs.root_id, byte_offset: offset,
+    target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: offset })
+  });
+  if (input.route.isSettled(action)) return null;
+  const actionKey = computeActionKey(action);
+  const truncatedBoundaryCount = incidences.size;
+  const firstFreshRead = truncatedBoundaryCount === 0 && input.consecutiveLocalSteps === 0;
+  const incidence = incidences.get(actionKey) ?? (firstFreshRead ? 0.94 : 0.80);
+  incidences.set(actionKey, incidence);
+  // Citations for the same unread boundary share one scoring obligation.
+  return {
+    obligation: canonicalJson([gap.kind, actionKey]), action, cited: [obs.observation_id],
+    distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence
+  };
+}
+
 function routeOperand(
   input: OperandRoute, gap: TaskOperandGap, goal: PremiseGoal | undefined, byId: ReadonlyMap<string, GroundedObservation>,
   collectiveReadsByGoal: Map<string | null, Set<string>>, counterpartProbesByGoal: Map<string | null, number>, urgentHint: boolean
@@ -92,25 +126,12 @@ function routeOperand(
       distinction: "category_qualification", disagreement: ["premise_witnessed", "premise_unwitnessed"], incidence
     }];
   }
-  if (gap.kind !== "unresolved_collective_or_deictic_referent" && gap.kind !== "truncated_carrier_boundary") return [];
+  if (gap.kind !== "unresolved_collective_or_deictic_referent") return [];
   const obs = byId.get(gap.observation_id);
   if (obs === undefined) return [];
   const exposures = input.route.exposuresByPin.get(versionedPinKey(obs)) ?? [];
-  const common = { obligation: gap.gap_id, cited: [obs.observation_id] };
-  if (gap.kind === "truncated_carrier_boundary") {
-    const exposure = exposures.find((exp) => gap.direction === "before"
-      ? exp.more_before === true && exp.start_byte === obs.mention_span.abs_start
-      : exp.more_after === true && exp.end_byte === obs.mention_span.abs_end);
-    if (exposure === undefined) return [];
-    const offset = gap.direction === "before" ? 0 : exposure.end_byte;
-    const action = GapLegalActionSchema.parse({
-      kind: "open_at", root_id: obs.root_id, byte_offset: offset,
-      target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: offset })
-    });
-    return [{ ...common, action, distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: 1 }];
-  }
   const base = {
-    ...common, obligation: canonicalJson(["collective_referent", gap.goal_id]), distinction: "holder_attribution" as const,
+    cited: [obs.observation_id], obligation: canonicalJson(["collective_referent", gap.goal_id]), distinction: "holder_attribution" as const,
     disagreement: ["referent_resolved", "referent_unresolved"] as const
   };
   const actions: ObservationOpportunity[] = [];

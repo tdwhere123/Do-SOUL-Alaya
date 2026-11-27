@@ -409,6 +409,24 @@ describe("premise-goal observation planning", () => {
     });
   });
 
+  it.each([0, 1])("interleaves unique carrier reads and bridge hints after %i local steps", (localSteps) => {
+    const exposures = ["first", "second"].map((id) => ({ ...makeExp(id, `Observed fragment ${id}`), more_after: true }));
+    const observations = [0, 1, 1].map((index, id) => {
+      const exposure = exposures[index]!;
+      return admitObs(catWith(exposure, []), `fragment-${id}`, exposure.text);
+    });
+    const input = { contract: contractFor({ kind: "exact_count" }), observations, exposures };
+    const session = { ...createTaskObservationSession({ total_budget: 5, max_steps: 5 }), consecutive_local_steps: localSteps };
+    const plan = planTaskObservations({
+      ...input, session, reduction: reduceTaskEvidence(input),
+      bridge_hints: [{ query_hint: "independent_probe", bridge_tokens: ["independent_probe"] }]
+    });
+    const first = { legal_action: { kind: "open_at", root_id: "first" } };
+    const second = { legal_action: { kind: "open_at", root_id: "second" }, cited_observation_ids: ["fragment-1", "fragment-2"] };
+    const bridge = { legal_action: { kind: "bridge_recall", query_hint: "independent_probe" } };
+    expect(plan.gaps.slice(0, 3)).toMatchObject(localSteps === 0 ? [first, bridge, second] : [bridge, first, second]);
+  });
+
   it("interleaves open-discovery bridge hints with diminishing join-counterpart probes on one goal", () => {
     const exp = makeExp("e1", "actor_a observed alpha, bravo, and charlie.");
     const cat = catWith(exp, ["alpha", "bravo", "charlie"]);

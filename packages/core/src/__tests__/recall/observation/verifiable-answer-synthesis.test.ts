@@ -16,7 +16,7 @@ const checkedOnly = { checked_calculations_only: true } as const;
 
 describe("verifiable answer synthesis", () => {
   it("computes exact cardinal component sums (17 + 5 + 1 = 23) and UTC calendar day diffs", () => {
-    const exp1 = { ...makeExp("r-w1", "Measured 17 units in January.", "del-1", "R01"), recorded_at: "2023-01-15T10:00:00Z" };
+    const exp1 = { ...makeExp("r-w1", "Measured 17 units in January.", "del-1", "R01"), recorded_at: "2023-01-16T10:00:00Z" };
     const exp2 = { ...makeExp("r-w2", "Measured 5 units in February.", "del-2", "R02"), recorded_at: "2023-02-10T10:00:00Z" };
     const exp3 = { ...makeExp("r-w3", "Measured 1 unit.", "del-3", "R03"), recorded_at: "2023-02-12T10:00:00Z" };
     const c1 = catWith(exp1, ["17 units", "in January"]);
@@ -64,7 +64,7 @@ describe("verifiable answer synthesis", () => {
     expect(rendered).toContain("verbatim_time_phrase=\"in January\"");
     const checked = formatVerifiableEvidencePromptBlock(synth, reduction, checkedOnly);
     expect(checked).toContain("deterministic_numeric_sum=23");
-    expect(checked).toContain('- [VERIFIED_ANCHOR] resolved_time=2023-01-15..2023-01-15 verbatim_time_phrase="in January"');
+    expect(checked).toContain('- [VERIFIED_ANCHOR] resolved_time=2023-01-15..2023-01-15 verbatim_time_phrase="in January" utterance_date=2023-01-16');
     expect(checked).not.toContain("deterministic_date_intervals=");
     expect(checked).not.toContain("quote=\"1 unit\"");
   });
@@ -236,6 +236,39 @@ describe("verifiable answer synthesis", () => {
       confirmed_component_count: 1, candidate_unknown_component_count: 1, disqualified_mentions: [{ reason: "subject_mismatch" }]
     });
     expect(formatVerifiableEvidencePromptBlock(synthesis, reduction, checkedOnly)).toBe("");
+  });
+
+  it("keeps multi-term sums and repeated states while omitting isolated calculations", () => {
+    const contract = { ...contractFor({ kind: "latest" }), query_tokens: ["record"] };
+    const observations = [
+      ...["pending", "ready", "idle"].map((value, index) => {
+        const exposure = makeExp(value, `Status ${value}.`);
+        return {
+          ...admitObs(catWith(exposure, []), value, exposure.text),
+          state_value: value, bindings: { state_key: index < 2 ? "primary" : "secondary" },
+          effective_at_iso: `2032-02-0${index + 1}T00:00:00Z`
+        };
+      }),
+      ...[2, 4, 1].map((value) => {
+        const unit = value === 1 ? "box" : "items";
+        const exposure = makeExp(`measure-${value}`, `Recorded ${value} ${unit}.`);
+        return {
+          ...admitObs(catWith(exposure, []), exposure.root_id, exposure.text),
+          measure: { kind: "extensive" as const, value, unit }
+        };
+      })
+    ];
+    const reduction = reduceTaskEvidence({ contract, observations });
+    const synthesis = reduction.evidence_synthesis;
+    const full = formatVerifiableEvidencePromptBlock(synthesis, reduction);
+    expect(full).toContain('extensive_sum=1 unit="box"');
+    expect(full).toContain('resolved_state state_key="secondary" value="idle"');
+    const checked = formatVerifiableEvidencePromptBlock(synthesis, reduction, checkedOnly);
+    expect(checked).toContain('extensive_sum=6 unit="items"');
+    expect(checked).toContain('resolved_state state_key="primary" value="ready"');
+    expect(checked).toContain("superseded_count=0");
+    expect(checked).not.toContain("extensive_sum=1");
+    expect(checked).not.toContain('resolved_state state_key="secondary"');
   });
 
   it.each(["scope_conflict", "missing_scope"] as const)("keeps the checked scope notice for %s", (reason) => {

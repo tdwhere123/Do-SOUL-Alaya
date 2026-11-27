@@ -12,7 +12,7 @@ type ObservationFields = Pick<GroundedObservationInput,
   "canonical_key" | "realization_state" | "subject_match" | "support_role" | "referent_resolution">;
 
 function observation(
-  id: string, fields: Omit<ObservationFields, "realization_state"> & Partial<Pick<ObservationFields, "realization_state">>,
+  id: string, fields: Partial<ObservationFields>,
   intervalEnd?: string, recordedAt?: string, intervalStart?: string
 ) {
   const quote = `Observation ${id}`;
@@ -330,6 +330,25 @@ describe("bound temporal coordinates", () => {
       ]
     }).summary;
     expect(degenSynth.relational_join?.joined_bindings).toEqual([]);
+  });
+
+  it.each([
+    ["a retrospective interval", "2032-02-01", "2032-02-10", 14],
+    ["an earlier interval", "2032-02-01", "2032-02-02", null],
+    ["a conflicting exact day", "2032-02-10", "2032-02-10", null]
+  ])("resolves an exact endpoint alongside %s when compatible", (_case, start, end, delta) => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: [{ goal_id: "start", endpoint_order: 0 }, { goal_id: "end", endpoint_order: 1 }]
+    };
+    const iso = (day: string) => `${day}T00:00:00Z`;
+    const observations = [
+      observation("start", { goal_ids: ["start"] }, iso("2032-02-05")),
+      observation("other", { goal_ids: ["start"] }, iso(end), iso("2032-02-25"), iso(start)),
+      observation("end", { goal_ids: ["end"] }, iso("2032-02-19"))
+    ];
+    expect(synthesize({ contract, observations }).summary.relational_join)
+      .toMatchObject({ goal_pair_day_delta: delta, goal_pair_day_range: delta === null ? null : [delta, delta] });
   });
 
   it("uses declared endpoints and preserves a scheduled interval's date range", () => {
