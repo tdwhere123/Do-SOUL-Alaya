@@ -429,7 +429,7 @@ export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContext
   if (record === undefined) return {};
   const receiptRecord = asRecord(record.execution_receipt);
   const calculation = readPublicCalculationDisclosure(record.task_delivery_receipt ?? receiptRecord?.task_delivery_receipt);
-  const memberIndex = readMemberIndex(record.member_index);
+  const memberIndex = readMemberIndex(record.member_index ?? record.directory);
   return {
     ...(memberIndex === undefined ? {} : { memberIndex }),
     ...(calculation === undefined ? {} : { calculation })

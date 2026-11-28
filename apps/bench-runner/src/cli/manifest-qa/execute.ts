@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
-import { bindCallerTaskEvidence } from "@do-soul/alaya-core";
 import { executeProviderChatCompletion } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
@@ -166,18 +165,18 @@ async function evaluateItem(
   maxObservationSteps: number
 ) {
   const clock = item.interpretation_clock ?? item.question_date;
-  const request = recallArgs(item.question, clock);
-  const initial = await callMcpTool(daemon.mcpClient, "soul.recall", request);
+  const initialRequest = recallArgs(item.question, clock, "full", 16);
+  const initial = await callMcpTool(daemon.mcpClient, "soul.recall", initialRequest);
   const grounded = await runGroundedTaskEvidenceRecall({
     question: item.question,
-    questionDate: item.question_date,
+    questionDate: clock,
     initialRecall: initial,
     chat: groundingChat,
     workspaceId: item.workspace_id ?? daemon.workspaceId,
     maxObservationSteps,
     runFollowupRecall: async (taskEvidence) => callMcpTool(daemon.mcpClient, "soul.recall", {
-      ...request,
-      task_evidence: bindCallerTaskEvidence(taskEvidence)
+      ...recallArgs(item.question, clock, "passage", 10),
+      task_evidence: taskEvidence
     })
   });
   const delivered = publicPassages(grounded.finalRecall);
@@ -208,14 +207,20 @@ async function evaluateItem(
   };
 }
 
-function recallArgs(query: string, clock: string | undefined): Record<string, unknown> {
+function recallArgs(
+  query: string,
+  clock: string | undefined,
+  responseView: "full" | "passage",
+  maxResults: number
+): Record<string, unknown> {
   return {
     query,
     ...(clock === undefined || clock.length === 0 ? {} : { source_observed_at: clock }),
+    max_results: maxResults,
     scope_class: "project",
     enumeration_policy: "native_query",
     result_kind_view: "source_only",
-    response_view: "passage",
+    response_view: responseView,
     protocol_version: 1,
     supports_source_evidence: true
   };
@@ -223,7 +228,11 @@ function recallArgs(query: string, clock: string | undefined): Record<string, un
 
 function publicPassages(recall: unknown): QaDeliveredCandidate[] {
   return normalizePublicQaPassages(collectPublicRecallRows(recall).map((row, index) => ({
-    objectId: typeof row.object_id === "string" ? row.object_id : "",
+    objectId: typeof row.object_id === "string" && row.object_id.length > 0
+      ? row.object_id
+      : typeof row.label === "string" && row.label.length > 0
+        ? row.label
+        : `passage-${index + 1}`,
     content: publicRecallContentText(row),
     sourceRank: index + 1,
     ...(row.source_time === undefined ? {} : { source_time: row.source_time as QaDeliveredCandidate["source_time"] }),

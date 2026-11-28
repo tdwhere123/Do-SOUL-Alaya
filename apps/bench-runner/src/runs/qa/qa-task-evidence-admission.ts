@@ -2,43 +2,31 @@ import {
   admitGroundedDifferenceEdge,
   admitGroundedEqualityEdge,
   admitGroundedObservation,
-  fieldContractSha256,
-  issueHostSpanCatalog
+  fieldContractSha256
 } from "@do-soul/alaya-core";
 import {
   CallerTaskEvidenceRequestSchema,
   TASK_EVIDENCE_MAX_OBSERVATION_STEPS,
   TaskContractSchema,
   canonicalJson,
+  compareObservationInstants,
+  ftsSurfaceTokens,
+  normalizeObservationInstantToUtc,
   type CallerTaskEvidenceRequest,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
   type GroundedObservation,
   type GroundedObservationInput,
   type HostSpanCatalog,
-  type SourceExposureDescriptor,
-  type TaskContract
+  type ObservationReadTarget,
+  type PremiseGoal,
+  type TaskContract,
+  type TemporalReadingInput
 } from "@do-soul/alaya-protocol";
-import {
-  asPublicRecord,
-  collectDirectoryRows,
-  collectPublicRecallRows,
-  publicRecallContentText,
-  rowHasSourceEvidencePin,
-  sourceTargetOf
-} from "./qa-public-recall.js";
+import { asPublicRecord } from "./qa-public-recall.js";
+import type { GroundingCatalogs, GroundingProposal } from "./qa-task-evidence-catalog.js";
 
-export interface GroundingCatalogs {
-  readonly catalogs: readonly HostSpanCatalog[];
-  readonly bySpanId: ReadonlyMap<string, HostSpanCatalog>;
-}
-
-export interface GroundingProposal {
-  readonly contract: unknown;
-  readonly mentions: readonly Record<string, unknown>[];
-  readonly equality_edges: readonly Record<string, unknown>[];
-  readonly difference_edges: readonly Record<string, unknown>[];
-}
+const DATE_ONLY_ISO_RE = /^\d{4}-\d{2}-\d{2}$/u;
 
 export interface GroundingAdmission {
   readonly contract: TaskContract | undefined;
@@ -48,70 +36,17 @@ export interface GroundingAdmission {
   readonly rejectedMentions: number;
 }
 
-export function extractPublicCatalogs(
-  recall: unknown,
-  workspaceId: string | undefined
-): GroundingCatalogs {
-  const catalogs: HostSpanCatalog[] = [];
-  const bySpanId = new Map<string, HostSpanCatalog>();
-  for (const [index, row] of collectPublicRecallRows(recall).entries()) {
-    const catalog = catalogFromPublicRow(row, index, workspaceId);
-    if (catalog === undefined) continue;
-    catalogs.push(catalog);
-    for (const span of catalog.spans) {
-      if (!bySpanId.has(span.span_id)) bySpanId.set(span.span_id, catalog);
-    }
-  }
-  return { catalogs, bySpanId };
-}
-
-export function publicDirectorySummary(recall: unknown, limit = 24): readonly string[] {
-  const lines: string[] = [];
-  for (const row of collectDirectoryRows(recall)) {
-    if (typeof row.line !== "string" || row.line.length === 0) continue;
-    const label = typeof row.label === "string" ? row.label : "";
-    const recorded = typeof row.date === "string" ? row.date : "";
-    lines.push(`[${label} | ${recorded}]: ${row.line}`);
-    if (lines.length >= limit) break;
-  }
-  return lines;
-}
-
-export function issuedSpanPromptLines(catalogs: readonly HostSpanCatalog[]): readonly string[] {
-  const lines: string[] = [];
-  for (const [sourceIdx, catalog] of catalogs.entries()) {
-    const recorded = catalog.exposure.recorded_at ?? "";
-    const speaker = catalog.exposure.turn_attribution?.speaker ?? "";
-    for (const span of catalog.spans) {
-      if (span.kind === "clause") continue;
-      lines.push(`[${span.span_id} | ${sourceIdx + 1} | ${recorded} | ${speaker}]: ${span.text}`);
-      if (lines.length >= 48) return lines;
-    }
-  }
-  return lines;
-}
-
-export function parseGroundingProposal(text: string): GroundingProposal | undefined {
-  const parsed = parseJsonObject(text);
-  if (parsed === undefined) return undefined;
-  return {
-    contract: parsed.contract,
-    mentions: recordList(parsed.mentions),
-    equality_edges: recordList(parsed.equality_edges),
-    difference_edges: recordList(parsed.difference_edges)
-  };
-}
-
 export function admitGroundingProposal(
   proposal: GroundingProposal,
   catalogs: GroundingCatalogs,
-  question: string
+  question: string,
+  questionDate?: string
 ): GroundingAdmission {
-  const contract = sanitizeTaskContract(proposal.contract, question);
+  const contract = sanitizeTaskContract(proposal.contract, question, questionDate);
   const admitted: GroundedObservation[] = [];
   let rejectedMentions = 0;
   for (const mention of proposal.mentions) {
-    const observation = admitMention(mention, catalogs);
+    const observation = admitMention(mention, catalogs, contract);
     if (observation === undefined) rejectedMentions += 1;
     else admitted.push(observation);
   }
@@ -142,161 +77,85 @@ export function buildCallerTaskEvidence(
   return parsed.success ? parsed.data : undefined;
 }
 
-export function groundingSystemPrompt(): string {
-  return [
-    "Return one JSON object only.",
-    "Use only the supplied question, date, issued spans, and directory lines.",
-    "Do not invent span_id values.",
-    "Schema:",
-    '{"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence",',
-    '"identity_sort":"occurrence"|"event_episode"|"entity"|"type_category"|"attribute_state",',
-    '"target_unit":string,"premise_goals":[{"goal_id":string,"description":string,"required_bindings":[string],',
-    '"time_constraint":{"relation":string,"reference_iso":string,"window_end_iso":string}}],',
-    '"latest":{"entity_key":string,"attribute_key":string,"as_of_iso":string},',
-    '"temporal_diff":{"unit":"days"|"weeks"|"months"|"years","start_goal_id":string,"end_goal_id":string,"anchor_iso":string},',
-    '"bridge_hints":[string]},',
-    '"mentions":[{"observation_id":string,"span_id":string,"verbatim_text":string,"binding_key":string,',
-    '"entity_binding":string,"holder_binding":"self_user"|"other_person"|"assistant"|"unspecified",',
-    '"polarity":"affirmed"|"negated"|"hypothetical"|"queried",',
-    '"realization":"realized"|"planned_or_intended"|"habitual"|"uncertain",',
-    '"time_binding":{"kind":"point"|"interval"|"anchored_relative"|"unbound","start_iso":string,"end_iso":string},',
-    '"measure":{"value":number,"unit":string,"extensive":boolean},',
-    '"state_update":{"entity_key":string,"attribute_key":string,"value_text":string,"mode":"replace"|"accumulate"|"retract"},',
-    '"satisfied_goal_ids":[string],',
-    '"qualification":{"status":"confirmed"|"guarded"|"disqualified","guard_name":string}}],',
-    '"equality_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}],',
-    '"difference_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string,',
-    '"reason":"explicit_distinct"|"disjoint_time"|"contradictory_attribute"}]}'
-  ].join("\n");
-}
-
-export function groundingUserPrompt(input: {
-  readonly question: string;
-  readonly questionDate?: string;
-  readonly spanLines: readonly string[];
-  readonly directoryLines: readonly string[];
-}): string {
-  const dateLine = input.questionDate === undefined || input.questionDate.length === 0
-    ? ""
-    : `\nquestion_date: ${input.questionDate}`;
-  return `question: ${input.question}${dateLine}\nspans:\n${input.spanLines.join("\n")}\ndirectory:\n${input.directoryLines.join("\n")}`;
-}
-
-function catalogFromPublicRow(
-  row: Record<string, unknown>,
-  index: number,
-  workspaceId: string | undefined
-): HostSpanCatalog | undefined {
-  if (!rowHasSourceEvidencePin(row)) return undefined;
-  const text = publicRecallContentText(row);
-  if (text.length === 0) return undefined;
-  const exposure = buildExposure(row, text, index, workspaceId);
-  if (exposure === undefined) return undefined;
-  try {
-    return issueHostSpanCatalog(exposure);
-  } catch {
-    return undefined;
-  }
-}
-
-function buildExposure(
-  row: Record<string, unknown>,
-  text: string,
-  index: number,
-  workspaceId: string | undefined
-): SourceExposureDescriptor | undefined {
-  const target = sourceTargetOf(row);
-  if (target === undefined) return undefined;
-  const workspace = firstString(asString(target.workspace_id), workspaceId);
-  const rootId = asString(target.root_id);
-  const sourceVersion = asString(target.source_version);
-  const contentDigest = asString(target.content_digest);
-  if (workspace === undefined || rootId === undefined || sourceVersion === undefined || contentDigest === undefined) {
-    return undefined;
-  }
-  const bytes = Buffer.byteLength(text, "utf8");
-  const recorded = publicRecordedAt(row);
-  const speaker = publicSpeaker(row);
-  const moreAfter = publicMoreAfter(row);
-  return {
-    workspace_id: workspace,
-    root_id: rootId,
-    source_version: sourceVersion,
-    content_digest: contentDigest,
-    start_byte: 0,
-    end_byte: bytes,
-    text,
-    ...(recorded === undefined ? {} : { recorded_at: recorded }),
-    ...(speaker === undefined ? {} : { turn_attribution: { speaker } }),
-    ...(moreAfter === undefined ? {} : { more_after: moreAfter }),
-    ...(deliverySlot(row, index) === undefined ? {} : { delivery_slot: deliverySlot(row, index) })
-  };
-}
-
-function deliverySlot(
-  row: Record<string, unknown>,
-  index: number
-): { readonly delivery_id: string; readonly label: string } | undefined {
-  const deliveryId = asString(row.delivery_id);
-  const label = asString(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
-  if (deliveryId === undefined) return undefined;
-  return { delivery_id: deliveryId, label };
-}
-
-function publicRecordedAt(row: Record<string, unknown>): string | undefined {
-  if (typeof row.recorded_at === "string" && row.recorded_at.length > 0) return row.recorded_at;
-  const sourceTime = asPublicRecord(row.source_time);
-  if (sourceTime?.kind === "known" && typeof sourceTime.at === "string") return sourceTime.at;
-  return undefined;
-}
-
-function publicSpeaker(row: Record<string, unknown>): string | undefined {
-  if (typeof row.recorded_role === "string" && row.recorded_role.length > 0) return row.recorded_role;
-  if (typeof row.speaker === "string" && row.speaker.length > 0) return row.speaker;
-  return undefined;
-}
-
-function publicMoreAfter(row: Record<string, unknown>): boolean | undefined {
-  if (row.more_after === true) return true;
-  const coverage = asPublicRecord(row.coverage);
-  return coverage?.more_after === true ? true : undefined;
-}
-
-function sanitizeTaskContract(value: unknown, question: string): TaskContract | undefined {
+function sanitizeTaskContract(
+  value: unknown,
+  question: string,
+  questionDate?: string
+): TaskContract | undefined {
   const record = asPublicRecord(value) ?? {};
-  const parsed = TaskContractSchema.safeParse({
-    contract_version: 1,
+  const queryTokens = collectQueryTokens(question, record.bridge_hints);
+  const identitySort = mapIdentitySort(record.identity_sort);
+  const premiseGoals = mapPremiseGoals(record.premise_goals, record.temporal_diff);
+  const candidate = {
+    contract_version: 1 as const,
     task_revision: "qa-task-1",
     query_digest: fieldContractSha256(canonicalJson(question)),
-    objective: mapObjective(record),
-    ...(mapIdentitySort(record.identity_sort) === undefined
-      ? {}
-      : { identity_sort: mapIdentitySort(record.identity_sort) }),
-    ...(mapPremiseGoals(record.premise_goals) === undefined
-      ? {}
-      : { premise_goals: mapPremiseGoals(record.premise_goals) }),
-    subject_requirement: "any",
-    temporal_requirement: { kind: "any" },
+    ...(queryTokens.length === 0 ? {} : { query_tokens: queryTokens }),
+    objective: mapObjective(record, questionDate),
+    ...(identitySort === undefined ? {} : { identity_sort: identitySort }),
+    ...(premiseGoals === undefined ? {} : { premise_goals: premiseGoals }),
+    subject_requirement: record.subject_requirement === "attributed_match" ? "attributed_match" : "any",
+    temporal_requirement: mapTemporalRequirement(record.time_window, questionDate),
     allowed_realization_states: [
       "realized_current",
       "realized_historical",
       "planned_or_hypothetical"
     ],
     declared_scope: { domain_id: "qa-open", scope_kind: "open_corpus" }
+  };
+  const parsed = TaskContractSchema.safeParse(candidate);
+  if (parsed.success) return parsed.data;
+  const fallback = TaskContractSchema.safeParse({
+    ...candidate,
+    objective: { kind: "open_qa" },
+    subject_requirement: "any",
+    temporal_requirement: { kind: "any" },
+    premise_goals: undefined,
+    identity_sort: undefined
   });
-  return parsed.success ? parsed.data : undefined;
+  return fallback.success ? fallback.data : undefined;
 }
 
-function mapObjective(record: Record<string, unknown>): TaskContract["objective"] {
-  const kind = asString(record.task_kind);
+function collectQueryTokens(question: string, bridgeHints: unknown): string[] {
+  const seen = new Set<string>();
+  const addTokens = (text: string): void => {
+    for (const tok of ftsSurfaceTokens(text.normalize("NFKC").toLowerCase())) {
+      if (tok.text.length >= 2 && tok.text.length <= 128 && seen.size < 64) {
+        seen.add(tok.text);
+      }
+    }
+  };
+  addTokens(question);
+  for (const hint of stringArray(bridgeHints, 16, 128)) addTokens(hint);
+  return [...seen];
+}
+
+function mapObjective(record: Record<string, unknown>, questionDate?: string): TaskContract["objective"] {
+  const kind = asBoundedId(record.task_kind);
   if (kind === "count" || kind === "measure_sum") return { kind: "exact_count" };
   if (kind === "existence") return { kind: "at_least_k", threshold_k: 1 };
   if (kind === "state_latest") {
     const latest = asPublicRecord(record.latest);
-    const asOf = asString(latest?.as_of_iso);
+    const asOf = normalizeInstant(asString(latest?.as_of_iso) ?? questionDate, "end");
     return asOf === undefined ? { kind: "latest" } : { kind: "latest", as_of_iso: asOf };
   }
   return { kind: "open_qa" };
+}
+
+function mapTemporalRequirement(
+  timeWindow: unknown,
+  questionDate?: string
+): TaskContract["temporal_requirement"] {
+  const record = asPublicRecord(timeWindow);
+  const startIso = normalizeInstant(asString(record?.start_iso), "start");
+  const endIso = normalizeInstant(asString(record?.end_iso), "end");
+  const clock = normalizeInstant(questionDate, "end") ?? endIso;
+  if (startIso === undefined || endIso === undefined || clock === undefined) {
+    return { kind: "any" };
+  }
+  const cmp = compareObservationInstants(startIso, endIso);
+  if (cmp === undefined || cmp > 0) return { kind: "any" };
+  return { kind: "within_window", start_iso: startIso, end_iso: endIso, interpretation_clock: clock };
 }
 
 function mapIdentitySort(value: unknown): TaskContract["identity_sort"] | undefined {
@@ -304,51 +163,173 @@ function mapIdentitySort(value: unknown): TaskContract["identity_sort"] | undefi
   if (kind === "entity" || kind === "type_category" || kind === "attribute_state") {
     return { kind: "entity" };
   }
-  if (kind === "occurrence" || kind === "event_episode") return { kind: "event_instance" };
+  if (kind === "event_episode") return { kind: "event_instance" };
   return undefined;
 }
 
-function mapPremiseGoals(value: unknown): TaskContract["premise_goals"] | undefined {
+function mapPremiseGoals(value: unknown, temporalDiff: unknown): readonly PremiseGoal[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  const goals = value.flatMap((item) => {
+  const diff = asPublicRecord(temporalDiff);
+  const startGoal = asBoundedId(diff?.start_goal_id);
+  const endGoal = asBoundedId(diff?.end_goal_id);
+  const goals: PremiseGoal[] = [];
+  for (const item of value.slice(0, 16)) {
     const record = asPublicRecord(item);
-    const goalId = asString(record?.goal_id);
-    return goalId === undefined ? [] : [{ goal_id: goalId }];
-  });
+    const goalId = asBoundedId(record?.goal_id);
+    if (goalId === undefined) continue;
+    const focusTokens = stringArray(record?.focus_tokens, 16, 128);
+    const joinVars = boundedIdArray(record?.join_vars, 8);
+    const outputVars = boundedIdArray(record?.output_vars, 8);
+    const endpointOrder = goalId === startGoal ? 0 : goalId === endGoal ? 1 : undefined;
+    goals.push({
+      goal_id: goalId,
+      ...(focusTokens.length === 0 ? {} : { focus_tokens: focusTokens }),
+      ...(joinVars.length === 0 ? {} : { join_vars: joinVars }),
+      ...(outputVars.length === 0 ? {} : { output_vars: outputVars }),
+      ...(endpointOrder === undefined ? {} : { endpoint_order: endpointOrder })
+    });
+  }
   return goals.length === 0 ? undefined : goals;
 }
 
 function admitMention(
   mention: Record<string, unknown>,
-  catalogs: GroundingCatalogs
+  catalogs: GroundingCatalogs,
+  contract: TaskContract | undefined
 ): GroundedObservation | undefined {
-  const spanId = asString(mention.span_id);
-  const observationId = asString(mention.observation_id);
+  const spanId = asBoundedId(mention.span_id);
+  const observationId = asBoundedId(mention.observation_id);
   if (spanId === undefined || observationId === undefined) return undefined;
   const catalog = catalogs.bySpanId.get(spanId);
   const span = catalog?.spans.find((entry) => entry.span_id === spanId);
   if (catalog === undefined || span === undefined) return undefined;
   const quote = asString(mention.verbatim_text);
   if (quote !== undefined && quote !== span.text) return undefined;
-  const candidate: GroundedObservationInput = {
-    observation_id: observationId,
-    root_id: catalog.exposure.root_id,
-    source_version: catalog.exposure.source_version,
-    content_digest: catalog.exposure.content_digest,
-    mention_span_id: span.span_id,
-    subject_match: mentionPolarity(mention),
-    category_match: mentionCategory(mention),
-    realization_state: mentionRealization(mention),
-    temporal_reading: { kind: "undated" },
-    ...(mapMeasure(mention.measure) === undefined ? {} : { measure: mapMeasure(mention.measure) }),
-    ...(stateValue(mention) === undefined ? {} : { state_value: stateValue(mention) })
-  };
+  const baseCandidate = buildObservationCandidate(mention, observationId, span.span_id, catalog, contract);
+  const primary = tryAdmit(catalog, baseCandidate);
+  if (primary !== undefined) return primary;
+  if (baseCandidate.temporal_reading.kind !== "undated") {
+    return tryAdmit(catalog, { ...baseCandidate, temporal_reading: { kind: "undated" } });
+  }
+  return undefined;
+}
+
+function tryAdmit(catalog: HostSpanCatalog, candidate: GroundedObservationInput): GroundedObservation | undefined {
   try {
     const result = admitGroundedObservation(catalog, candidate);
     return result.status === "admitted" ? result.observation : undefined;
   } catch {
     return undefined;
   }
+}
+
+function buildObservationCandidate(
+  mention: Record<string, unknown>,
+  observationId: string,
+  spanId: string,
+  catalog: HostSpanCatalog,
+  contract: TaskContract | undefined
+): GroundedObservationInput {
+  const canonicalKey = asBoundedId(mention.binding_key) ?? asBoundedId(mention.entity_binding);
+  const temporal = mapTemporalReading(mention.time_binding, spanId, catalog);
+  const effectiveAt = temporal.kind === "interval"
+    ? temporal.start_iso
+    : normalizeInstant(catalog.exposure.recorded_at, "start");
+  const goalIds = boundedIdArray(mention.satisfied_goal_ids, 16);
+  const bindings = mapVariableBindings(mention, contract?.identity_sort);
+  const measure = mapMeasure(mention.measure, mention.state_update);
+  const stateVal = stateValue(mention);
+  const supersedes = asBoundedId(mention.supersedes_observation_id);
+  const readTarget = buildReadTarget(catalog);
+  return {
+    observation_id: observationId,
+    task_revision: contract?.task_revision ?? "qa-task-1",
+    root_id: catalog.exposure.root_id,
+    source_version: catalog.exposure.source_version,
+    content_digest: catalog.exposure.content_digest,
+    mention_span_id: spanId,
+    ...(canonicalKey === undefined ? {} : { canonical_key: canonicalKey }),
+    subject_match: mentionPolarity(mention),
+    category_match: mentionCategory(mention),
+    realization_state: mentionRealization(mention),
+    temporal_reading: temporal,
+    ...(effectiveAt === undefined ? {} : { effective_at_iso: effectiveAt }),
+    ...(catalog.exposure.recorded_at === undefined ? {} : { recorded_at: catalog.exposure.recorded_at }),
+    ...(bindings === undefined ? {} : { bindings }),
+    ...(goalIds.length === 0 ? {} : { goal_ids: goalIds }),
+    ...(measure === undefined ? {} : { measure }),
+    ...(stateVal === undefined ? {} : { state_value: stateVal }),
+    ...(supersedes === undefined ? {} : { supersedes_observation_id: supersedes }),
+    read_target: readTarget
+  };
+}
+
+function buildReadTarget(catalog: HostSpanCatalog): ObservationReadTarget {
+  const slot = catalog.exposure.delivery_slot;
+  return {
+    kind: "pinned_source",
+    workspace_id: catalog.exposure.workspace_id,
+    root_id: catalog.exposure.root_id,
+    source_version: catalog.exposure.source_version,
+    content_digest: catalog.exposure.content_digest,
+    ...(slot === undefined ? {} : { delivery_id: slot.delivery_id, label: slot.label })
+  };
+}
+
+function mapTemporalReading(
+  timeBinding: unknown,
+  fallbackSpanId: string,
+  catalog: HostSpanCatalog
+): TemporalReadingInput {
+  const record = asPublicRecord(timeBinding);
+  if (record === undefined || record.kind === "unbound") return { kind: "undated" };
+  const rawStart = asString(record.start_iso);
+  const rawEnd = asString(record.end_iso) ?? rawStart;
+  const startIso = normalizeInstant(rawStart, "start");
+  const endIso = normalizeInstant(rawEnd, "end");
+  if (startIso === undefined || endIso === undefined) return { kind: "undated" };
+  const cmp = compareObservationInstants(startIso, endIso);
+  if (cmp === undefined || cmp > 0) return { kind: "undated" };
+  const candidateSpanId = asBoundedId(record.time_span_id);
+  const timeSpanId = candidateSpanId !== undefined && catalog.spans.some((s) => s.span_id === candidateSpanId)
+    ? candidateSpanId
+    : fallbackSpanId;
+  return { kind: "interval", start_iso: startIso, end_iso: endIso, time_span_id: timeSpanId };
+}
+
+function mapVariableBindings(
+  mention: Record<string, unknown>,
+  identitySort: TaskContract["identity_sort"]
+): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  const raw = asPublicRecord(mention.bindings);
+  if (raw !== undefined) {
+    for (const [key, val] of Object.entries(raw)) {
+      const k = asBoundedId(key);
+      const v = asString(val);
+      if (k !== undefined && v !== undefined && v.length <= 256 && Object.keys(out).length < 16) {
+        out[k] = v;
+      }
+    }
+  }
+  const update = asPublicRecord(mention.state_update);
+  const sortKey = asString(mention.binding_key) ?? asString(mention.entity_binding);
+  if (
+    (identitySort?.kind === "entity" || identitySort?.kind === "event_instance") &&
+    sortKey !== undefined && sortKey.length <= 256 &&
+    out[identitySort.kind] === undefined && Object.keys(out).length < 16
+  ) {
+    out[identitySort.kind] = sortKey;
+  }
+  const entity = asString(update?.entity_key) ?? asString(mention.entity_binding);
+  const attr = asString(update?.attribute_key);
+  if (entity !== undefined && entity.length <= 256 && out.entity === undefined && Object.keys(out).length < 16) {
+    out.entity = entity;
+  }
+  if (attr !== undefined && attr.length <= 256 && out.attribute === undefined && Object.keys(out).length < 16) {
+    out.attribute = attr;
+  }
+  return Object.keys(out).length === 0 ? undefined : out;
 }
 
 function mentionPolarity(mention: Record<string, unknown>): "true" | "false" | "unknown" {
@@ -368,32 +349,35 @@ function mentionCategory(mention: Record<string, unknown>): "true" | "false" | "
   return "true";
 }
 
-function mentionRealization(
-  mention: Record<string, unknown>
-): GroundedObservation["realization_state"] {
+function mentionRealization(mention: Record<string, unknown>): GroundedObservation["realization_state"] {
   const value = asString(mention.realization);
   if (value === "planned_or_intended") return "planned_or_hypothetical";
   if (value === "uncertain" || value === "habitual") return "unknown";
   return "realized_current";
 }
 
-function mapMeasure(value: unknown): GroundedObservationInput["measure"] | undefined {
+function mapMeasure(
+  value: unknown,
+  stateUpdate: unknown
+): GroundedObservationInput["measure"] | undefined {
   const record = asPublicRecord(value);
   if (record === undefined || typeof record.value !== "number" || !Number.isFinite(record.value)) {
     return undefined;
   }
   const unit = asString(record.unit);
-  if (unit === undefined) return undefined;
+  if (unit === undefined || unit.length > 64) return undefined;
+  const stateKey = asBoundedId(asPublicRecord(stateUpdate)?.attribute_key);
   return {
     value: record.value,
     unit,
-    kind: record.extensive === false ? "intensive" : "extensive"
+    kind: record.extensive === false ? "intensive" : "extensive",
+    ...(stateKey === undefined ? {} : { state_key: stateKey })
   };
 }
 
 function stateValue(mention: Record<string, unknown>): string | undefined {
-  const update = asPublicRecord(mention.state_update);
-  return asString(update?.value_text);
+  const text = asString(asPublicRecord(mention.state_update)?.value_text);
+  return text !== undefined && text.length <= 1024 ? text : undefined;
 }
 
 function admitEqualityEdges(
@@ -404,18 +388,17 @@ function admitEqualityEdges(
 ): GroundedEqualityEdge[] {
   const admitted: GroundedEqualityEdge[] = [];
   for (const [index, edge] of edges.entries()) {
-    const left = asString(edge.left_observation_id);
-    const right = asString(edge.right_observation_id);
-    const witness = asString(edge.witness_span_id);
-    if (left === undefined || right === undefined || witness === undefined) continue;
-    if (!admittedIds.has(left) || !admittedIds.has(right)) continue;
-    if (!catalogs.bySpanId.has(witness)) continue;
+    const left = asBoundedId(edge.left_observation_id);
+    const right = asBoundedId(edge.right_observation_id);
+    if (left === undefined || right === undefined || !admittedIds.has(left) || !admittedIds.has(right)) continue;
+    const witness = asBoundedId(edge.witness_span_id);
+    const spanIds = witness !== undefined && catalogs.bySpanId.has(witness) ? [witness] : undefined;
     try {
       admitted.push(admitGroundedEqualityEdge({
         edge_id: `eq-${index + 1}`,
         left_observation_id: left,
         right_observation_id: right,
-        supporting_span_ids: [witness],
+        ...(spanIds === undefined ? {} : { supporting_span_ids: spanIds }),
         epistemic_status: "structural_exact"
       }, observations, catalogs.catalogs));
     } catch {
@@ -433,21 +416,18 @@ function admitDifferenceEdges(
 ): GroundedDifferenceEdge[] {
   const admitted: GroundedDifferenceEdge[] = [];
   for (const [index, edge] of edges.entries()) {
-    const left = asString(edge.left_observation_id);
-    const right = asString(edge.right_observation_id);
-    const witness = asString(edge.witness_span_id);
-    if (left === undefined || right === undefined || witness === undefined) continue;
-    if (!admittedIds.has(left) || !admittedIds.has(right)) continue;
-    if (!catalogs.bySpanId.has(witness)) continue;
-    const reason = asString(edge.reason);
+    const left = asBoundedId(edge.left_observation_id);
+    const right = asBoundedId(edge.right_observation_id);
+    if (left === undefined || right === undefined || !admittedIds.has(left) || !admittedIds.has(right)) continue;
+    const witness = asBoundedId(edge.witness_span_id);
+    const spanIds = witness !== undefined && catalogs.bySpanId.has(witness) ? [witness] : undefined;
     try {
       admitted.push(admitGroundedDifferenceEdge({
         edge_id: `diff-${index + 1}`,
         left_observation_id: left,
         right_observation_id: right,
-        supporting_span_ids: [witness],
-        epistemic_status: "structural_exact",
-        ...(reason === undefined ? {} : { reason })
+        ...(spanIds === undefined ? {} : { supporting_span_ids: spanIds }),
+        epistemic_status: "structural_exact"
       }, observations, catalogs.catalogs));
     } catch {
       continue;
@@ -456,38 +436,44 @@ function admitDifferenceEdges(
   return admitted;
 }
 
-function parseJsonObject(text: string): Record<string, unknown> | undefined {
-  const trimmed = text.trim();
-  const direct = tryParseRecord(trimmed);
-  if (direct !== undefined) return direct;
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
-  if (start < 0 || end <= start) return undefined;
-  return tryParseRecord(trimmed.slice(start, end + 1));
-}
-
-function tryParseRecord(text: string): Record<string, unknown> | undefined {
-  try {
-    return asPublicRecord(JSON.parse(text));
-  } catch {
-    return undefined;
+function normalizeInstant(value: string | undefined, bound: "start" | "end"): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (DATE_ONLY_ISO_RE.test(trimmed)) {
+    return normalizeObservationInstantToUtc(
+      bound === "start" ? `${trimmed}T00:00:00Z` : `${trimmed}T23:59:59Z`
+    );
   }
-}
-
-function recordList(value: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item) => {
-    const record = asPublicRecord(item);
-    return record === undefined ? [] : [record];
-  });
+  return normalizeObservationInstantToUtc(trimmed);
 }
 
 function asString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-function firstString(...values: readonly (string | undefined)[]): string | undefined {
-  return values.find((value) => value !== undefined && value.length > 0);
+function asBoundedId(value: unknown): string | undefined {
+  const text = asString(value);
+  return text !== undefined && text.length <= 128 && !/\s/u.test(text) ? text : undefined;
+}
+
+function boundedIdArray(value: unknown, maxLen: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    const id = asBoundedId(item);
+    if (id !== undefined && out.length < maxLen) out.push(id);
+  }
+  return out;
+}
+
+function stringArray(value: unknown, maxItems: number, maxChars: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    const s = asString(item);
+    if (s !== undefined && s.length <= maxChars && out.length < maxItems) out.push(s);
+  }
+  return out;
 }
 
 function clampObservationSteps(value: number): number {

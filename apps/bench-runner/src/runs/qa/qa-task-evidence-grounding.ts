@@ -1,16 +1,15 @@
 import type { CallerTaskEvidenceRequest } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import { asPublicRecord, recallOffersTaskEvidenceSurface } from "./qa-public-recall.js";
+import { admitGroundingProposal, buildCallerTaskEvidence } from "./qa-task-evidence-admission.js";
 import {
-  admitGroundingProposal,
-  buildCallerTaskEvidence,
   extractPublicCatalogs,
   groundingSystemPrompt,
   groundingUserPrompt,
   issuedSpanPromptLines,
   parseGroundingProposal,
   publicDirectorySummary
-} from "./qa-task-evidence-admission.js";
+} from "./qa-task-evidence-catalog.js";
 
 export interface TaskEvidenceGroundingStats {
   readonly issuedSpans: number;
@@ -19,6 +18,7 @@ export interface TaskEvidenceGroundingStats {
   readonly admittedEqualityEdges: number;
   readonly admittedDifferenceEdges: number;
   readonly followupInvoked: boolean;
+  readonly followupError?: string;
   readonly parseStatus: "ok" | "unparseable" | "skipped";
 }
 
@@ -69,9 +69,10 @@ export async function runGroundedTaskEvidenceRecall(
     })
   ));
   if (proposal === undefined) return emptyGrounding(input.initialRecall, "unparseable");
-  const admission = admitGroundingProposal(proposal, catalogs, input.question);
+  const admission = admitGroundingProposal(proposal, catalogs, input.question, input.questionDate);
   const taskEvidence = buildCallerTaskEvidence(admission, input.maxObservationSteps ?? 4);
-  const stats = groundingStats(catalogs.catalogs.length, admission, taskEvidence !== undefined, "ok");
+  const totalSpans = catalogs.catalogs.reduce((sum, cat) => sum + cat.spans.length, 0);
+  const stats = groundingStats(totalSpans, admission, taskEvidence !== undefined, "ok");
   if (taskEvidence === undefined) {
     return { finalRecall: input.initialRecall, groundingStats: stats };
   }
@@ -81,11 +82,16 @@ export async function runGroundedTaskEvidenceRecall(
       taskEvidence,
       groundingStats: stats
     };
-  } catch {
-    return { finalRecall: input.initialRecall, taskEvidence, groundingStats: {
-      ...stats,
-      followupInvoked: false
-    } };
+  } catch (error) {
+    return {
+      finalRecall: input.initialRecall,
+      taskEvidence,
+      groundingStats: {
+        ...stats,
+        followupInvoked: false,
+        followupError: error instanceof Error ? error.message : String(error)
+      }
+    };
   }
 }
 
