@@ -1,3 +1,4 @@
+import { explicitRelationProposal, RELATION_QUERY } from "../reference/explicit-relation.fixture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
@@ -30,7 +31,7 @@ import { MEM, WS, openSourceSlice } from "../vertical/source-slice.js";
 const databases = new Set<StorageDatabase>();
 afterEach(() => { for (const database of databases) database.close(); databases.clear(); });
 
-const QUERY = "find observed_log from x to y";
+const QUERY = RELATION_QUERY;
 const CLOCK = "2026-09-07T00:00:00.000Z";
 const DIGEST = `sha256:${"a".repeat(64)}`;
 const OVERSIZED = `needle ${"汉".repeat(80)}`;
@@ -71,7 +72,7 @@ describe("conditional-field actual request cost", () => {
     const transfer = vi.fn();
     let failure: unknown;
     try {
-      runConditionalFieldRecallWithReceipt({ workspace_id: WS, query_text: QUERY,
+      runConditionalFieldRecallWithReceipt({ workspace_id: WS, query_text: QUERY, interpretation_proposal: explicitRelationProposal(QUERY),
         budget: defaultBudget({ work_units, finalization_reserve: 0, min_envelope: 0, page_budget: 1 }),
         result_kind_view: "memory_only", snapshot_id: SNAPSHOT_ID, interpretation_clock: CLOCK,
         as_of: CLOCK, expires_at: FAR_FUTURE_EXPIRY, authorized_scopes: null,
@@ -85,7 +86,7 @@ describe("conditional-field actual request cost", () => {
     expect(JSON.stringify(failure)).not.toMatch(/continuation|delivery_id/u);
   });
 
-  it("pays for useful empty SQLite progress and finishes at the same budget", async () => {
+  it("pays for useful empty SQLite progress at the same budget without closing a partial interpretation", async () => {
     const slice = await openSourceSlice((database) => databases.add(database));
     const readers = readersFor(slice);
     const budget = defaultBudget({ work_units: 48,
@@ -99,7 +100,7 @@ describe("conditional-field actual request cost", () => {
     const pages = collect(readers, budget, 8, executed.index);
     expect(pages.every(page => page.entries.length === 0)).toBe(true);
     expect(pages.at(-1)!.continuation).toBeNull();
-    expect(pages.at(-1)!.completeness.logical_index).toBe("complete");
+    expect(pages.at(-1)!.completeness.logical_index).toBe("open");
   });
 
   it("reports incurred cost when a tiny budget cannot compile the program before facet indexing", async () => {
@@ -340,7 +341,7 @@ describe("conditional-field actual request cost", () => {
     const slice = await openSourceSlice((database) => databases.add(database));
     await plantHub(slice, 8);
     const budget = defaultBudget({ page_budget: 1, work_units: 10_000, finalization_reserve: 512 });
-    const request = { workspace_id: WS, query_text: QUERY, budget, result_kind_view: "memory_only" as const,
+    const request = { workspace_id: WS, query_text: QUERY, interpretation_proposal: explicitRelationProposal(QUERY), budget, result_kind_view: "memory_only" as const,
       snapshot_id: SNAPSHOT_ID, interpretation_clock: CLOCK, as_of: CLOCK,
       expires_at: FAR_FUTURE_EXPIRY, authorized_scopes: null };
     const first = runConditionalFieldRecallWithReceipt({ ...request, readers: readersFor(slice) });
@@ -469,7 +470,7 @@ function recall(readers: ObserverReaders, budget: RequestBudget, continuation: C
   captureBudgetWork?: (work: number | undefined) => void) {
   return runConditionalFieldRecallWithReceipt({
     workspace_id: WS,
-    query_text: QUERY,
+    query_text: QUERY, interpretation_proposal: explicitRelationProposal(QUERY),
     budget,
     result_kind_view: "memory_only",
     snapshot_id: SNAPSHOT_ID,
@@ -497,7 +498,7 @@ function collect(
     const next = runConditionalFieldRecallWithReceipt({
       workspace_id: WS,
       query_text: query,
-      ...(proposal === undefined ? {} : { interpretation_proposal: proposal }),
+      ...(proposal === undefined && query !== QUERY ? {} : { interpretation_proposal: proposal ?? explicitRelationProposal(query) }),
       budget,
       result_kind_view: "memory_only",
       snapshot_id: SNAPSHOT_ID,

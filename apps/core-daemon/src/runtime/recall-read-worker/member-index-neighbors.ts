@@ -2,7 +2,7 @@ import {
   authorizeSourceIndexScope,
   extractDiscourseTurnSignals,
   fieldContractSha256,
-  rankDiscourseHypergraphNeighbors,
+  rankFieldSessionNeighbors,
   RecallService,
   type DiscourseAnchorSeed,
   type DiscourseRoundEdge,
@@ -47,10 +47,11 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
   const edges: DiscourseRoundEdge[] = [];
   const turns = new Map<string, DiscourseTurnSignals>();
   const neighbors: SourceIndexTarget[] = [];
+  const targets = new Map<string, SourceIndexTarget>();
   const targetCap = input.limit ?? NEIGHBOR_CAP;
   try {
     for (const [anchorRank, anchor] of [...new Set(input.anchors)].slice(0, ANCHOR_CAP).entries()) {
-      if (readTurnSignals(records, input.workspaceId, anchor, turns, ledger) === null) continue;
+      if (readTurnSignals(records, input, anchor, turns, targets, ledger) === null) continue;
       anchors.push({ root_id: anchor, anchor_rank: anchorRank, base_grade: 960 });
     }
     let frontier = anchors.map(({ root_id }) => root_id);
@@ -67,9 +68,10 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
               if (row.resolvedAt !== null || row.resolutionKind !== null ||
                   !isRelationValidityActiveAt(row.validity, input.asOf, NO_TIMELESS_POLICIES)) continue;
               const target = row.targetObjectId;
-              const signals = readTurnSignals(records, input.workspaceId, target, turns, ledger);
+              const signals = readTurnSignals(records, input, target, turns, targets, ledger);
+              if (signals === null) continue;
               edges.push({ from_root_id: root, to_root_id: target, relation_kind: kind, grade });
-              if (signals !== null && !input.exclude.has(target) && !expanded.has(target) && next.size < FRONTIER_CAP) {
+              if (!input.exclude.has(target) && !expanded.has(target) && next.size < FRONTIER_CAP) {
                 next.add(target);
               }
             }
@@ -81,12 +83,12 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     }
-    const ranked = rankDiscourseHypergraphNeighbors({
-      anchors, turns, edges, exclude: input.exclude, limit: targetCap * 2, max_hops: MEMBER_MAX_HOPS
+    const ranked = rankFieldSessionNeighbors({
+      anchors, turns, edges, exclude: input.exclude, limit: targetCap * 2, max_hops: MEMBER_MAX_HOPS, meter: ledger
     });
     for (const candidate of ranked) {
-      const source = readNeighbor(records, input, candidate.root_id, ledger);
-      if (source !== null) neighbors.push(source);
+      const source = targets.get(candidate.root_id);
+      if (source !== undefined) neighbors.push(source);
       if (neighbors.length === targetCap) break;
     }
   } catch (error) {
@@ -97,37 +99,23 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
 
 function readTurnSignals(
   records: SqliteFieldSourceRecordRepo,
-  workspaceId: string,
+  input: NeighborInput,
   rootId: string,
   cache: Map<string, DiscourseTurnSignals>,
+  targets: Map<string, SourceIndexTarget>,
   ledger: SourceSemanticResourceLedger
 ): DiscourseTurnSignals | null {
   const cached = cache.get(rootId);
   if (cached !== undefined) return cached;
   ledger.charge(1, 0, "member structural turn currentness");
-  if (records.readTargetAvailability(workspaceId, rootId) !== "ok") return null;
-  const read = records.findByIdBounded(workspaceId, rootId, SIGNAL_SNIPPET_BYTES, 0, {
+  if (records.readTargetAvailability(input.workspaceId, rootId) !== "ok") return null;
+  const read = records.findByIdBounded(input.workspaceId, rootId, SIGNAL_SNIPPET_BYTES, 0, {
     workLimit: ledger.work, nativeByteLimit: ledger.bytes
   });
   if (read === null || read.resourceLimited || read.record === null || read.record.source_body === null) return null;
   ledger.charge(1 + read.dependencyWork, read.nativeBytes + read.metadataBytes, "member structural turn signals");
-  const signals = extractDiscourseTurnSignals(rootId, read.record.source_body, read.bodyBytes, read.record.speaker);
-  cache.set(rootId, signals);
-  return signals;
-}
-
-function readNeighbor(records: SqliteFieldSourceRecordRepo, input: NeighborInput, root: string,
-  ledger: SourceSemanticResourceLedger): SourceIndexTarget | null {
-  ledger.charge(1, 0, "member structural target currentness");
-  if (records.readTargetAvailability(input.workspaceId, root) !== "ok") return null;
-  const read = records.findByIdBounded(input.workspaceId, root, 1, 0, {
-    workLimit: ledger.work, nativeByteLimit: ledger.bytes
-  });
-  if (read === null) return null;
-  ledger.charge(1 + read.dependencyWork, read.nativeBytes + read.metadataBytes, "member structural target identity");
   const row = read.record;
-  if (read.resourceLimited || row === null || row.source_body === null
-    || (input.sourceId !== undefined && row.source_id !== input.sourceId)
+  if ((input.sourceId !== undefined && row.source_id !== input.sourceId)
     || (row.valid_from !== null && (compareUtcInstants(row.valid_from, input.asOf) ?? 1) > 0)
     || (row.valid_to !== null && (compareUtcInstants(input.asOf, row.valid_to) ?? 0) >= 0)) return null;
   const source = sourceIndexTarget(sourceRecallTarget({
@@ -136,5 +124,9 @@ function readNeighbor(records: SqliteFieldSourceRecordRepo, input: NeighborInput
   }), row.source_id, read.bodyBytes);
   try { authorizeSourceIndexScope(row.scope_class, source, input.authorizedScopes ?? null); }
   catch { return null; }
-  return source;
+
+  targets.set(rootId, source);
+  const signals = extractDiscourseTurnSignals(rootId, read.record.source_body, read.bodyBytes, row.speaker);
+  cache.set(rootId, signals);
+  return signals;
 }

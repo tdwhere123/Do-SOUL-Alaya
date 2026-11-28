@@ -2,14 +2,12 @@ import type { AssociativeFactFrame } from "../../associative-fact-frame.js";
 import { groundEvidenceFactFrameObligation } from "../evidence-osf-semantic-completeness.js";
 import { normalizeMemoryObjectKeySurface } from "../../../memory/memory-object-key.js";
 import type { OpenSemanticFactorGraphProposal } from "../../../relations/open-semantic-factor-graph.js";
-import { factFramePreservesSourceObligations } from "./declarative-normalizer.js";
 
 /** Compiles only the independently qualified source obligation, never model identities. */
 export function compileSourceFrameSemanticGraph(
   source: string,
   frame: AssociativeFactFrame
 ): OpenSemanticFactorGraphProposal | null {
-  if (!factFramePreservesSourceObligations(source, frame)) return null;
   const obligation = groundEvidenceFactFrameObligation(source, frame);
   if (obligation === null) return null;
   const slots = [obligation.predicate, ...obligation.arguments];

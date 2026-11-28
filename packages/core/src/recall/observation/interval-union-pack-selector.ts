@@ -29,17 +29,14 @@ import {
   type PackScore
 } from "./pack-frontier-dominance.js";
 import {
-  cancelledPackSelectionResult,
-  computeFallbackInterruptedUb,
   computeVersionedIntervalUnionBytes,
-  indexPackCandidates,
   mergeVersionedPhysicalIntervals,
-  projectPackCandidatesWithExposures,
-  resolvePackIncumbent,
   spanOverlapsMergedIntervals
 } from "./physical-interval-coverage.js";
+import {
+  indexPackCandidates, projectPackCandidatesWithExposures, resolvePackIncumbent, widenSelectedPack, type PackExposureWindowContext
+} from "./pack-candidate-preparation.js";
 import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
-
 export { computeVersionedIntervalUnionBytes };
 
 export type PackTaskContext = Readonly<{
@@ -53,7 +50,6 @@ export type PackTaskContext = Readonly<{
   exposures?: readonly SourceExposureDescriptor[]; catalogs?: readonly HostSpanCatalog[];
   max_window_bytes?: number; max_windows_per_exposure?: number; window_header_cost?: number;
 }>;
-
 export type SelectIntervalUnionPackInput = Readonly<{
   candidates: readonly PackCandidatePassage[];
   max_slots: number;
@@ -97,7 +93,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   const paidFitCache = new Map<string, boolean>();
   const paidFit = (pack: readonly PackCandidatePassage[]): boolean => {
     if (input.fit_pack === undefined) return true;
-    const key = JSON.stringify(pack.map((c) => c.candidate_id));
+    const key = JSON.stringify(pack.map((c) => [c.candidate_id, c.intervals]));
     const cached = paidFitCache.get(key);
     if (cached !== undefined) return cached;
     const fits = input.fit_pack(pack, input.meter);
@@ -219,6 +215,15 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     exhausted = true;
   }
 
+  const widened = !exhausted && !wasCancelled && projected !== undefined && input.fit_pack !== undefined
+    ? widenSelectedPack(bestSelected, parsed, projected.aliasMap, input, input.cancelled,
+      (trial) => {
+        if (!paidFit(trial)) return false;
+        const score = evaluatePack(trial, evalCtx, undefined, input.meter);
+        return score !== null && JSON.stringify({ ...score, interval_union_bytes: bestScore.interval_union_bytes }) === JSON.stringify(bestScore);
+      })
+    : new Set<PackCandidatePassage>();
+
   const interrupted = wasCancelled || exhausted;
   const lowerBoundL = scalarUtility(bestScore, evalCtx);
   const maxFrontierUb = interrupted
@@ -243,7 +248,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     selected_candidate_ids: bestSelected.map((c) => externalId(c.candidate_id)),
     selected_roots: [...new Set(bestSelected.map((c) => c.root_id))],
     total_slots: bestSelected.length,
-    total_interval_union_bytes: bestScore.interval_union_bytes,
+    total_interval_union_bytes: widened.size === 0 ? bestScore.interval_union_bytes : computeVersionedIntervalUnionBytes(bestSelected),
     covered_obligations: bestScore.covered_obligations,
     unlocked_component_count: bestScore.unlocked_component_count,
     certified_min_distinct: bestScore.min_distinct,
@@ -253,7 +258,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     anytime_bounds: anytimeBounds,
     ...(projected === undefined ? {} : { projected_windows: Object.fromEntries(
       bestSelected.flatMap((c) => {
-        const w = projected.windows[c.candidate_id];
+        const w = widened.has(c) ? undefined : projected.windows[c.candidate_id];
         return w === undefined ? [] : [[externalId(c.candidate_id), w]];
       })) })
   };
@@ -288,7 +293,6 @@ function verifyIncumbentPrefixes(params: Readonly<{
   }
   return { selected, score, exhausted };
 }
-
 function emptyPackScore(hasTaskContext: boolean): PackScore {
   return {
     certified_complete: false, unlocked_component_count: 0, min_distinct: 0, max_distinct: 0,
@@ -361,7 +365,6 @@ function evaluatePack(
     has_tentative_conflict: reduction.conflicts.some((c) => c.kind === "tentative_merge_conflict")
   };
 }
-
 function upperGainForCandidate(candidate: PackCandidatePassage, taskContext: PackTaskContext | undefined): number {
   if (taskContext === undefined) return candidate.unlocked_component_ids.length;
   const defaultWs = defaultWorkspaceForContext(taskContext);
@@ -466,4 +469,31 @@ function compareGeneralObjective(candidate: PackScore, incumbent: PackScore, isL
   }
   if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
   return candidate.interval_union_bytes < incumbent.interval_union_bytes;
+}
+
+/** Computes a cheap conservative upper bound used when selection is interrupted before search frontier initialization. */
+function computeFallbackInterruptedUb(
+  candidates: readonly PackCandidatePassage[], maxSlots: number, taskContext: (PackExposureWindowContext & { contract: TaskContract }) | undefined
+): number {
+  if (taskContext === undefined) {
+    return candidates.map((c) => c.unlocked_component_ids.length).sort((a, b) => b - a).slice(0, Math.max(0, maxSlots)).reduce((s, v) => s + v, 0);
+  }
+  const mentionCount = taskContext.observations.filter((o) => o.observation_kind === "instance_mention").length;
+  const rawUb = Math.min(mentionCount, (taskContext.difference_edges?.length ?? 0) + 1);
+  return taskContext.contract.objective.kind === "at_least_k" ? Math.min(rawUb, taskContext.contract.objective.threshold_k) : rawUb;
+}
+
+/** Returns an empty cancelled PackSelectionResult before any projection or search work. */
+function cancelledPackSelectionResult(encoderFitVerified: boolean, upperBoundU = 0): PackSelectionResult {
+  return {
+    status: "incumbent_retained_on_exhaustion",
+    selected_candidate_ids: [], selected_roots: [], total_slots: 0, total_interval_union_bytes: 0,
+    covered_obligations: [], unlocked_component_count: 0, certified_min_distinct: 0, certified_max_distinct: 0,
+    search_nodes_visited: 0, used_incumbent_fallback: true,
+    anytime_bounds: {
+      lower_bound_L: 0, upper_bound_U: upperBoundU, stop_reason: "cancelled",
+      frontier_summary: { unsplit_nodes: 0, pruned_by_upper_bound: 0, pruned_by_shared_dominance: 0, max_frontier_ub: upperBoundU },
+      encoder_fit_verified: encoderFitVerified
+    }
+  };
 }

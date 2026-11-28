@@ -42,11 +42,10 @@ export function selectObservedTemporalProjection(
 export function inspectObservedTemporalProjection(
   matchedText: string,
   extracted: OfficialApiTemporalProjectionDraft | undefined,
-  sourceObservedAt: string | undefined,
+  _sourceObservedAt: string | undefined,
   parseAudit?: OfficialApiTemporalProjectionAudit
 ): OfficialApiTemporalProjectionInspection {
-  const anchor = normalizeSourceObservedAt(sourceObservedAt) === undefined ? undefined : sourceObservedAt?.trim();
-  const candidates = resolveSourceTemporalCandidates(matchedText, anchor);
+  const candidates = resolveSourceTemporalCandidates(matchedText);
   const sourceProjection = candidates.length === 1 ? deriveSourceProjection(candidates[0]!) : undefined;
   if (extracted === undefined) {
     if (parseAudit?.status === "rejected") return temporalInspection(sourceProjection, "rejected", parseAudit.reason);

@@ -1,3 +1,4 @@
+import { requirePositiveByteSpan, sourceByteSpanFields, sourcePinFields } from "./source-byte-span.js";
 import { z } from "zod";
 import {
   BoundedIdSchema,
@@ -73,12 +74,8 @@ export const TurnAttributionSchema = z.object({
 export type TurnAttribution = z.infer<typeof TurnAttributionSchema>;
 
 export const SourceExposureDescriptorSchema = z.object({
-  workspace_id: BoundedIdSchema,
-  root_id: BoundedIdSchema,
-  source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema,
-  start_byte: NonNegativeIntSchema,
-  end_byte: NonNegativeIntSchema,
+  ...sourcePinFields, workspace_id: BoundedIdSchema,
+  ...sourceByteSpanFields,
   text: z.string(),
   locator: TypedEvidenceLocatorSchema.optional(),
   recorded_at: z.string().min(1).max(128).optional(),
@@ -86,10 +83,8 @@ export const SourceExposureDescriptorSchema = z.object({
   more_before: z.boolean().optional(), more_after: z.boolean().optional(),
   delivery_slot: DeliverySlotSchema.optional()
 }).strict().superRefine((value, ctx) => {
-  if (value.end_byte <= value.start_byte) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "end_byte must be > start_byte", path: ["end_byte"] });
-    return;
-  }
+  requirePositiveByteSpan(value, ctx);
+  if (value.end_byte <= value.start_byte) return;
   const actualBytes = utf8ByteLength(value.text);
   if (actualBytes !== value.end_byte - value.start_byte) {
     ctx.addIssue({
@@ -162,12 +157,21 @@ export const TaskDeclaredScopeSchema = z.object({
 }).strict();
 export type TaskDeclaredScope = z.infer<typeof TaskDeclaredScopeSchema>;
 
+export const ObservationIdentitySortSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("entity") }).strict(),
+  z.object({ kind: z.literal("event_instance") }).strict(),
+  z.object({ kind: z.literal("recurrence_slot"), projection: z.enum(["activity_slot", "weekday"]) }).strict(),
+  z.object({ kind: z.literal("holder_item_class"), holders: z.array(NonEmptyStringSchema).min(2).max(16).readonly() }).strict()
+]);
+export type ObservationIdentitySort = z.infer<typeof ObservationIdentitySortSchema>;
+
 export const TaskContractSchema = z.object({
   contract_version: z.literal(1),
   task_revision: BoundedIdSchema,
   query_digest: BoundedIdSchema,
   query_tokens: z.array(NonEmptyStringSchema.max(256)).max(256).readonly().optional(),
   objective: TaskObjectiveSchema,
+  identity_sort: ObservationIdentitySortSchema.optional(),
   premise_goals: z.array(PremiseGoalSchema).max(16).readonly().optional(),
   subject_requirement: z.enum(["any", "attributed_match"]),
   temporal_requirement: TaskTemporalRequirementSchema,

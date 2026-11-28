@@ -24,7 +24,7 @@ import {
   type TaskEvidenceReduction
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
-import { mergeVersionedPhysicalIntervals, versionedPinKey } from "./physical-interval-coverage.js";
+import { mergePinnedByteRuns, mergeVersionedPhysicalIntervals, observationOperandPins, versionedPinKey } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
 import { revokeCertifiedReduction } from "./task-answer-resolution.js";
 import {
@@ -141,23 +141,22 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
   const wireBytes = input.resource_vector.wire_bytes ?? Buffer.byteLength(JSON.stringify(input.wire), "utf8");
   const intervalUnionBytes = input.resource_vector.interval_union_bytes ?? computeMergedByteLength(deliveredIntervals, input.workspace_id);
   const verifyMs = Math.max(0, performance.now() - startedAt);
-  const totalMs = Math.max(input.stage_timings_ms.total_ms, input.stage_timings_ms.compile_ms +
-    input.stage_timings_ms.acquire_ms + input.stage_timings_ms.observe_ms +
-    input.stage_timings_ms.select_ms + input.stage_timings_ms.encode_ms + verifyMs);
+  const { compile_ms, acquire_ms, observe_ms, select_ms, encode_ms, total_ms } = input.stage_timings_ms;
+  const totalMs = Math.max(total_ms, compile_ms + acquire_ms + observe_ms + select_ms + encode_ms + verifyMs);
   return buildFinalDeliveryReceipt({
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds,
-    unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs
+    unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs, recoverableGuards
   });
 }
 
 function buildFinalDeliveryReceipt(args: Readonly<{
   input: VerifyDecodedDeliveryEvidenceInput; extracted: ExtractedWireDelivery;
   recoverableObs: readonly GroundedObservation[]; recoverableEq: readonly GroundedEqualityEdge[];
-  recoverableDiff: readonly GroundedDifferenceEdge[]; droppedObsIds: readonly string[];
+  recoverableDiff: readonly GroundedDifferenceEdge[]; recoverableGuards: readonly GuardConstraint[]; droppedObsIds: readonly string[];
   unopenedLabels: readonly string[]; reduction: TaskEvidenceReduction;
   plan: ReturnType<typeof planTaskObservations>; wireBytes: number; intervalUnionBytes: number; verifyMs: number; totalMs: number;
 }>): TaskDeliveryReceipt {
-  const { input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds, unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs } = args;
+  const { input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards, droppedObsIds, unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs } = args;
   const receiptBody = {
     schema_version: 1 as const,
     workspace_id: input.workspace_id,
@@ -184,6 +183,12 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     semantic_status: reduction.semantic_status,
     has_informative_bound: reduction.has_informative_bound,
     execution_status: plan.execution_status,
+    execution_stop_reason: plan.execution_stop_reason,
+    evidence_synthesis: reduction.evidence_synthesis,
+    operand_pins: recoverableObs.map((obs) => ({ observation_id: obs.observation_id, spans: observationOperandPins(obs, input.workspace_id) })),
+    guard_conditions: recoverableGuards,
+    conditional_on_extraction: reduction.certificate_assumptions.includes("conditional_on_extraction:true"),
+    unresolved_residuals: reduction.operand_gaps,
     observed_count_bounds: reduction.observed_count_bounds,
     task_answer_bounds: reduction.task_answer_bounds,
     scope_status: reduction.scope_status,
@@ -420,22 +425,16 @@ function spanMatchesDeliveredBytes(
   if (frags === undefined || span.abs_end <= span.abs_start) return false;
   const expected = Buffer.from(span.text, "utf8");
   if (expected.length !== span.abs_end - span.abs_start) return false;
-  const target = Buffer.alloc(expected.length);
-  const filled = new Uint8Array(expected.length);
-  for (const frag of frags) {
-    const ovStart = Math.max(span.abs_start, frag.start_byte);
-    const ovEnd = Math.min(span.abs_end, frag.end_byte);
-    if (ovEnd <= ovStart) continue;
-    for (let pos = ovStart; pos < ovEnd; pos += 1) {
-      const byteVal = frag.bytes[pos - frag.start_byte]!;
-      const rel = pos - span.abs_start;
-      if (filled[rel] === 1 && target[rel] !== byteVal) return false;
-      target[rel] = byteVal;
-      filled[rel] = 1;
-    }
-  }
-  for (let i = 0; i < filled.length; i += 1) if (filled[i] !== 1) return false;
-  return target.equals(expected);
+  const overlaps = frags.flatMap((frag) => {
+    const start_byte = Math.max(span.abs_start, frag.start_byte);
+    const end_byte = Math.min(span.abs_end, frag.end_byte);
+    return end_byte <= start_byte ? [] : [{
+      start_byte, end_byte, bytes: frag.bytes.subarray(start_byte - frag.start_byte, end_byte - frag.start_byte)
+    }];
+  });
+  const runs = mergePinnedByteRuns(overlaps);
+  const run = runs?.[0];
+  return runs?.length === 1 && run?.start_byte === span.abs_start && run.end_byte === span.abs_end && run.bytes.equals(expected);
 }
 
 function partitionObservations(

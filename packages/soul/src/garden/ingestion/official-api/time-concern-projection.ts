@@ -27,12 +27,11 @@ export function projectOfficialApiTimeConcern(input: Readonly<{
   if (input.sourceObservedAt === undefined) {
     return unavailable("event_time_unavailable");
   }
-  const sourceObservedAt = input.sourceObservedAt;
   const projection = input.temporalProjection;
   if (projection?.event_time_start === undefined || projection.event_time_end === undefined) {
     return unavailable("event_time_unavailable");
   }
-  const candidate = resolveSourceTemporalCandidates(input.sourceAssertion, sourceObservedAt).find((candidate) => {
+  const candidate = resolveSourceTemporalCandidates(input.sourceAssertion).find((candidate) => {
     return candidate.role === "event" && candidate.projection.event_time_start === projection.event_time_start &&
       candidate.projection.event_time_end === projection.event_time_end;
   });

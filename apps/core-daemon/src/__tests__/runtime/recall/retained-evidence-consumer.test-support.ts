@@ -7,7 +7,7 @@ import {
   type SourceSemanticResourceBudget
 } from "@do-soul/alaya-protocol";
 import { admitSourceSemanticQuery, deliveredSourceSemanticLibraryProof, fieldContractSha256 } from "@do-soul/alaya-core";
-import { evaluateBooleanHypergraph } from "../../../../../../packages/graph-algorithms/src/boolean-hypergraph.js";
+import { solveMaxMinField } from "../../../../../../packages/graph-algorithms/src/max-min-field.js";
 import { verifySourceSemanticLocations } from "../../../../../../packages/core/src/memory/evidence-create/source-semantic-location.js";
 import { sliceUtf8Span } from "../../../../../../packages/core/src/memory/evidence-create/source-span-views.js";
 import { admitSourceSemanticLibraryResponse } from "../../../../../bench-runner/src/runs/measurement/source-semantic-library-measurement.js";
@@ -248,13 +248,13 @@ function conditionalEvidence(query: SourceSemanticQuery, queryId: string, row: P
   if (premise.compatibility === "compatible") seeds.set("external-premise", 1);
   // The consumer declares all inputs necessary within each alternative; AND/OR evaluation remains graph-owned.
   const graph = { nodeIds: [...inputs, ...alternatives, "external-premise", "complete"], seeds, bottom: 0 as const, top: 1,
-    edges: [...required.map((from, index) => ({ kind: "and" as const, from: ["external-premise", ...from],
-      to: alternatives[index]!, strength: 1 })), { kind: "or" as const, from: alternatives, to: "complete", strength: 1 }] };
+    transitions: [], hyperedges: [...required.map((from, index) => ({ id: alternatives[index]!, kind: "and" as const, from: ["external-premise", ...from],
+      to: alternatives[index]!, strength: 1 })), { id: "complete", kind: "or" as const, from: alternatives, to: "complete", strength: 1 }] };
   meter.retain({ ...graph, seeds: [...seeds] }, "consumer finite graph");
   const incidence = inputs.length + required.length * 2;
-  meter.charge((graph.nodeIds.length + 1) * (incidence + graph.edges.length + 1) * 4,
+  meter.charge((graph.nodeIds.length + 1) * (incidence + graph.hyperedges.length + 1) * 4,
     (graph.nodeIds.length + incidence) * 256, "single-grade Boolean closure bound");
-  const values = evaluateBooleanHypergraph(graph);
+  const { values } = solveMaxMinField(graph);
   const complete = alternatives.flatMap((alternative, index) => values.has(alternative) ? [index] : []);
   const result = { premise, complete_alternatives: complete, conditional_evidence_complete: values.has("complete"),
     citations: row.citations.filter(citation => complete.includes(citation.alternative)) };

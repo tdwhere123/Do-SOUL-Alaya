@@ -20,6 +20,8 @@ const conflictKind = z.enum([
 export const ObservedCountBoundsSchema = z.object({
   min: NonNegativeIntSchema, max: NonNegativeIntSchema,
   bound_status: z.enum(["exact_chromatic", "clique_lower_bound"]),
+  bound_precision: z.enum(["exact_chromatic", "witnessed_clique_lower_bound"]).optional(),
+  clique_witness_ids: ids.optional(),
   feasible_counts: z.array(NonNegativeIntSchema).readonly().optional()
 }).strict().readonly();
 export const TaskAnswerBoundsSchema = z.object({
@@ -80,6 +82,10 @@ export const IntensiveStateResolutionSchema = z.object({
   numeric_value: numeric.nullable(), unit: z.string().nullable(), effective_iso: z.string().nullable(),
   recorded_at: z.string().nullable(), representative_quote: z.string(),
   status: z.enum(["unique_observed", "certified", "ambiguous", "undated"]),
+  maximal_alternatives: z.array(z.object({
+    observation_id: BoundedIdSchema, value: z.string(), qualification,
+    occurrence_interval: z.object({ start_iso: z.string(), end_iso: z.string() }).strict().readonly().nullable()
+  }).strict().readonly()).readonly().optional(),
   superseded_observation_ids: ids
 }).strict().readonly();
 export type IntensiveStateResolution = z.infer<typeof IntensiveStateResolutionSchema>;
@@ -107,7 +113,17 @@ export const RelationalJoinSummarySchema = z.object({
   joined_bindings: z.array(bindings).readonly(),
   partial_bindings: z.array(bindingRow).readonly(),
   goal_pair_day_delta: numeric.nullable(),
-  goal_pair_day_range: z.tuple([numeric, numeric]).readonly().nullable()
+  goal_pair_day_range: z.tuple([numeric, numeric]).readonly().nullable(),
+  conditional_endpoint_alternatives: z.array(z.object({
+    bindings, day_range: z.tuple([numeric, numeric]).readonly(),
+    endpoints: z.array(z.object({
+      goal_id: BoundedIdSchema, observation_id: BoundedIdSchema,
+      day_interval: z.tuple([z.string(), z.string()]).readonly()
+    }).strict().readonly()).length(2).readonly(),
+    guards: z.array(z.object({
+      kind: z.literal("category_match"), observation_id: BoundedIdSchema, required_value: z.literal(true)
+    }).strict().readonly()).min(1).readonly()
+  }).strict().readonly()).readonly().optional()
 }).strict().readonly();
 export type RelationalJoinSummary = z.infer<typeof RelationalJoinSummarySchema>;
 
@@ -159,6 +175,11 @@ export const AuthoritativeEvidenceSynthesisSchema = z.object({
   latest_active_component: SynthesizedComponentSummarySchema.nullable(),
   earliest_active_component: SynthesizedComponentSummarySchema.nullable(),
   extensive_sums: z.array(ExtensiveSumSchema).readonly(),
+  identity_quotient: z.object({
+    sort: z.enum(["entity", "event_instance", "recurrence_slot", "holder_item_class"]),
+    witnessed: z.array(z.object({ key: NonEmptyStringSchema, observation_ids: ids }).strict().readonly()).readonly(),
+    observed_count_range: z.tuple([NonNegativeIntSchema, NonNegativeIntSchema]).readonly()
+  }).strict().readonly().optional(),
   relational_join: RelationalJoinSummarySchema.nullable(),
   numeric_component_sum: numeric.nullable(),
   numeric_component_terms: z.array(z.object({ canonical_key: z.string(), value: numeric }).strict().readonly()).readonly(),

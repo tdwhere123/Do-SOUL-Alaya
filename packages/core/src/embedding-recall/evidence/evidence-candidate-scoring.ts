@@ -6,8 +6,7 @@ import {
   hashMemoryContent
 } from "../helpers.js";
 import { EVIDENCE_DOCUMENT_MAX_OPERATOR_ID } from "../constants.js";
-import { compileRecallQueryProbes } from "../../recall/query/recall-query-probes.js";
-import { scoreQueryEvidenceContent } from "./query-evidence-scoring.js";
+import { compileSourceLexicalQuery, scoreSourceLexicalContent } from "../../source-index/source-lexical-navigation.js";
 
 export const EVIDENCE_CANDIDATE_EMBEDDING_TOP_N = 32;
 import {
@@ -178,11 +177,11 @@ function sortLexicalEvidenceEmbeddingCandidates(
   candidates: ScoreEvidenceCandidatesParams["candidates"],
   queryText: string
 ): ScoreEvidenceCandidatesParams["candidates"] {
-  const queryProbes = compileRecallQueryProbes(queryText);
+  const queryProbes = compileSourceLexicalQuery(queryText);
   return Object.freeze([...candidates].sort((left, right) => {
     const scoreDelta =
-      scoreQueryEvidenceContent(right.content, queryProbes) -
-      scoreQueryEvidenceContent(left.content, queryProbes);
+      scoreSourceLexicalContent(right.content, queryProbes) -
+      scoreSourceLexicalContent(left.content, queryProbes);
     if (scoreDelta !== 0) return scoreDelta;
     return compareText(left.candidateKey, right.candidateKey) ||
       compareText(left.evidenceObjectId, right.evidenceObjectId) ||

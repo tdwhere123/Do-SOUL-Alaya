@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { BoundedIdSchema, NonEmptyStringSchema, NonNegativeIntSchema } from "../shared/schema-primitives.js";
+import { sourceByteSpanFields, sourcePinFields } from "./source-byte-span.js";
 import type { PackAnytimeBounds, TaskObservationSessionSchema } from "./task-delivery-receipt.js";
 
 import { ObservationSupportRoleSchema, VariableBindingsSchema } from "./observation-operand.js";
@@ -37,12 +38,7 @@ export const PremiseGoalSchema = z.object({
 export type PremiseGoal = z.infer<typeof PremiseGoalSchema>;
 
 export const PhysicalByteIntervalSchema = z.object({
-  workspace_id: BoundedIdSchema.optional(),
-  root_id: BoundedIdSchema,
-  source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema,
-  start_byte: NonNegativeIntSchema,
-  end_byte: NonNegativeIntSchema
+  ...sourcePinFields, ...sourceByteSpanFields
 }).strict().refine((v) => v.end_byte >= v.start_byte, { message: "end_byte must be >= start_byte" });
 export type PhysicalByteInterval = z.infer<typeof PhysicalByteIntervalSchema>;
 
@@ -98,5 +94,10 @@ export type TaskObservationGap = z.infer<typeof TaskObservationGapSchema>;
 
 export const TaskExecutionStatusSchema = z.enum(["action_available", "action_exhausted", "budget_exhausted", "read_failed", "cancelled"]);
 export type TaskExecutionStatus = z.infer<typeof TaskExecutionStatusSchema>;
+
+export const TaskExecutionStopReasonSchema = z.enum([
+  "no_unresolved_gaps", "no_distinguishing_actions", "action_exhausted", "budget_exhausted", "read_failed", "cancelled"
+]);
+export type TaskExecutionStopReason = z.infer<typeof TaskExecutionStopReasonSchema>;
 
 export type TaskObservationSession = z.infer<typeof TaskObservationSessionSchema>;

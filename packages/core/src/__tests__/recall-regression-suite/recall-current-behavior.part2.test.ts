@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StorageDatabase } from "@do-soul/alaya-storage";
 import { capableRecallConsumerDeclaration, RecallService } from "../../recall/recall-service.js";
-import { compileRecallQueryProbes } from "../../recall/query/recall-query-probes.js";
 import { createSourceBoundRecallFixture, createTaskSurface } from "../recall/recall-service-test-fixtures.js";
 import { createClaimForm } from "../governance/claim-service.test-support.js";
 
@@ -11,14 +10,7 @@ const fixture = () => createSourceBoundRecallFixture((database) => databases.add
 const request = () => ({ taskSurface: createTaskSurface(), workspaceId: "workspace-1",
   strategy: "analyze" as const, queryText: "deployment checklist" });
 
-describe("retained temporal probes and active constraints contract", () => {
-  it.each(["What changed yesterday?", "上周做了什么决定？"])("recognizes a temporal concern in %s", (query) => {
-    expect(compileRecallQueryProbes(query).date_terms.length).toBeGreaterThan(0);
-  });
-  it.each(["recall release checklist", "召回发布检查项"])("does not fabricate a temporal concern in %s", (query) => {
-    expect(compileRecallQueryProbes(query).date_terms).toEqual([]);
-  });
-
+describe("active constraints contract", () => {
   it("returns active constraints outside the structured result page budget", async () => {
     const f = await fixture();
     const id = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001";

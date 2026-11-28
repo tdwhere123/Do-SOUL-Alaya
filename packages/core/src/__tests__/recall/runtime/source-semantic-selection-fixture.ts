@@ -1,4 +1,4 @@
-import { evaluateBooleanHypergraph } from "@do-soul/alaya-graph-algorithms";
+import { evaluateBooleanHypergraph } from "../boolean-hypergraph-oracle.test-support.js";
 import { vi } from "vitest";
 import { encodeSourceDisclosure, sourceDisclosure, buildSourceReferenceCatalog, projectSourceSemanticQuerySupport, sourceGoldRootIdentity,
   sourceReferenceResolver, sourceSemanticInterpretationIdentity, sourceSemanticQueryIdentity,

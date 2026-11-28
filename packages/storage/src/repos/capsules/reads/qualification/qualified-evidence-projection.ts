@@ -1,5 +1,5 @@
 import { buildAttributedAssociativeFactKeyProjections, EvidenceSearchProjectionKindSchema, EvidenceSearchProjectionSchema, groundAssociativeFactFrame, isGardenSourceTurnFallbackV2Receipt, projectGardenSourceTurnFallbackV2AssistantObservations, projectGardenSourceTurnFallbackV2UserContent, parseVerifiedUserAssertionSourceHash, type EvidenceCapsule, type EvidenceSearchProjection, type AssociativeFactFrame, type AssociativeFactKeyProjectionForm, type CandidateMemorySignal, type GardenSourceTurnFallbackVerifiedReceipt, KIND_PROJECTION_KIND_VALUE_LIMIT } from "@do-soul/alaya-protocol";
-import { factFramePreservesSourceObligations } from "@do-soul/alaya-protocol/node/source-frame";
+import { groundCompleteAssociativeFactFrameSlots } from "@do-soul/alaya-protocol/node/source-frame";
 import type {
   EvidenceSearchMatch,
   EvidenceSearchProjectionIdentity,
@@ -233,7 +233,7 @@ function matchRederivedFactKey(
   stored: BoundProjection,
   frame: Readonly<AssociativeFactFrame>
 ): Readonly<RederivedFactKeyProjection> | null {
-  if (capsule.excerpt === null || !factFramePreservesSourceObligations(capsule.excerpt, frame)) return null;
+  if (capsule.excerpt === null || groundCompleteAssociativeFactFrameSlots(frame, capsule.excerpt) === null) return null;
   const attributed = buildAttributedAssociativeFactKeyProjections(frame).find(
     ({ projection }) => projection.projection_id === identity.projection_id
   );

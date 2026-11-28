@@ -1,0 +1,148 @@
+import { describe, expect, it } from "vitest";
+import { SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
+import type { GroundedObservation, TaskContract } from "@do-soul/alaya-protocol";
+import { admitGroundedObservation, reduceTaskEvidence, requireHostSpan, selectJointIntervalUnionPack } from "../../../index.js";
+import { computeChromaticLowerBound } from "../../../recall/observation/chromatic-bound.js";
+import { compileSourceLexicalQuery, scoreSourceLexicalContent } from "../../../source-index/source-lexical-navigation.js";
+import { catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
+
+function observation(id: string, title: string, bindings: GroundedObservation["bindings"], interval?: readonly [string, string]) {
+  const stamp = "2032-01-01";
+  const exposure = makeExp(id, title + " " + stamp);
+  const catalog = catWith(exposure, [title, stamp]);
+  const result = admitGroundedObservation(catalog, {
+    observation_id: id, task_revision: "rev-plan",
+    root_id: id, source_version: exposure.source_version, content_digest: exposure.content_digest,
+    mention_span_id: requireHostSpan(catalog, title).span_id, bindings,
+    category_match: "true", subject_match: "true", realization_state: "realized_current",
+    temporal_reading: interval === undefined ? { kind: "undated" } : {
+      kind: "interval", start_iso: interval[0] + "T00:00:00Z", end_iso: interval[1] + "T00:00:00Z",
+      time_span_id: requireHostSpan(catalog, stamp).span_id
+    }
+  });
+  if (result.status !== "admitted") throw new Error(result.reason);
+  return result.observation;
+}
+
+describe("typed evidence algebra", () => {
+  it("proves three colors for the five-cycle while witnessing only two clique vertices", () => {
+    const graph = [[1, 4], [0, 2], [1, 3], [2, 4], [0, 3]];
+    const result = computeChromaticLowerBound(graph);
+    expect(result).toMatchObject({ minDistinct: 3, bound_precision: "exact_chromatic" });
+    const [first, second] = result.clique_vertices;
+    expect(result.clique_vertices).toHaveLength(2);
+    expect(graph[first!]).toContain(second);
+    const larger = computeChromaticLowerBound([...graph, ...Array.from({ length: 12 }, () => [])]);
+    expect(larger).toMatchObject({ minDistinct: 2, bound_precision: "witnessed_clique_lower_bound" });
+  });
+
+  it.each([
+    ["training", "reading", "review"], ["訓練", "閱讀", "複習"],
+    ["運動", "読書", "練習"], ["entrenamiento", "lectura", "repaso"]
+  ])("projects weekday union and common holder items independently of source language", (one, two, three) => {
+    const observations = [
+      observation("o1", one, { weekday: "1", activity: "a1", recurrence_slot: "r1", holder: "h1", item_class: "i1" }),
+      observation("o2", two, { weekday: "1", activity: "a2", recurrence_slot: "r1", holder: "h2", item_class: "i1" }),
+      observation("o3", three, { weekday: "3", activity: "a1", recurrence_slot: "r2", holder: "h1", item_class: "i2" })
+    ];
+    const contract = contractFor({ kind: "exact_count" });
+    const evaluate = (identity_sort: TaskContract["identity_sort"]) =>
+      reduceTaskEvidence({ contract: { ...contract, identity_sort }, observations }).evidence_synthesis.identity_quotient;
+    expect(evaluate({ kind: "recurrence_slot", projection: "weekday" })).toEqual({
+      sort: "recurrence_slot", observed_count_range: [2, 2],
+      witnessed: [{ key: "1", observation_ids: ["o1", "o2"] }, { key: "3", observation_ids: ["o3"] }]
+    });
+    expect(evaluate({ kind: "recurrence_slot", projection: "activity_slot" })?.observed_count_range).toEqual([3, 3]);
+    expect(evaluate({ kind: "holder_item_class", holders: ["h1", "h2"] })).toEqual({
+      sort: "holder_item_class", observed_count_range: [1, 1], witnessed: [{ key: "i1", observation_ids: ["o1", "o2"] }]
+    });
+    expect(scoreSourceLexicalContent(one, compileSourceLexicalQuery(one))).toBeGreaterThan(0);
+  });
+
+  it("keeps overlapping revisions maximal and materializes them across objectives", () => {
+    const observations = [
+      { ...observation("a", "矛盾更新", { state_key: "d1" }, ["2032-01-02", "2032-01-06"]), state_value: "1" },
+      { ...observation("b", "revisión", { state_key: "d1" }, ["2032-01-04", "2032-01-09"]), state_value: "2" }
+    ];
+    const run = (objective: TaskContract["objective"]) => reduceTaskEvidence({ contract: contractFor(objective), observations }).evidence_synthesis;
+    const latest = run({ kind: "latest" }), open = run({ kind: "open_qa" });
+    expect(latest.intensive_state_resolutions).toEqual(open.intensive_state_resolutions);
+    expect(latest.latest_active_component).toBeNull();
+    expect(latest.intensive_state_resolutions[0]).toMatchObject({
+      status: "ambiguous", maximal_alternatives: [{ observation_id: "a" }, { observation_id: "b" }]
+    });
+    const asOf = reduceTaskEvidence({
+      contract: contractFor({ kind: "latest", as_of_iso: "2032-01-06T00:00:00Z" }), observations
+    });
+    expect(asOf.qualification_residual.latest_tie_observation_ids).toEqual(["a", "b"]);
+  });
+
+  it("publishes a partial quantity with closed extraction coverage when a contributor remains uncertain", () => {
+    const exposures = [makeExp("a", "甲 2032-01-01"), makeExp("b", "乙 2032-01-01")];
+    const observations = [
+      { ...observation("a", "甲", {}), measure: { kind: "extensive" as const, value: 2, unit: "u1" } },
+      { ...observation("b", "乙", {}), measure: { kind: "extensive" as const, value: 3, unit: "u1" }, category_match: "unknown" as const }
+    ];
+    const base = contractFor({ kind: "open_qa" }, "frozen_authorized_subset");
+    const scope_certificate = closedCert(base.declared_scope.domain_id, base.task_revision, exposures, observations);
+    if (scope_certificate.status !== "exhausted_under_contract") throw new Error(scope_certificate.status);
+    const contract = { ...base, declared_scope: { ...base.declared_scope, authorized_inventory_pins: scope_certificate.inventory_pins } };
+    const result = reduceTaskEvidence({ contract, observations, exposures, scope_certificate });
+    expect(result.scope_status).toBe("exhausted_under_contract");
+    expect(result.evidence_synthesis.extensive_sums).toMatchObject([{ total: 2, certified_complete: false }]);
+  });
+
+  it("keeps endpoint uncertainty separate and rejects conditional candidates with incompatible bindings", () => {
+    const contract = { ...contractFor({ kind: "open_qa" }), premise_goals: [
+      { goal_id: "start", endpoint_order: 0 as const, join_vars: ["entity"] },
+      { goal_id: "end", endpoint_order: 1 as const, join_vars: ["entity"] }
+    ] };
+    const makeEndpoint = (id: string, goal: string, entity: string, interval: readonly [string, string]) =>
+      ({ ...observation(id, id, { entity }, interval), goal_ids: [goal] });
+    const start = makeEndpoint("opening", "start", "x1", ["2032-01-01", "2032-01-01"]);
+    const laterStart = makeEndpoint("alternative", "start", "x1", ["2032-01-02", "2032-01-03"]);
+    const end = makeEndpoint("closing", "end", "x1", ["2032-01-10", "2032-01-10"]);
+    const maybe = { ...makeEndpoint("conditional", "end", "x1", ["2032-01-12", "2032-01-12"]), category_match: "unknown" as const };
+    const mismatch = { ...maybe, observation_id: "incompatible", bindings: { entity: "x2" } };
+    const result = reduceTaskEvidence({ contract, observations: [start, laterStart, end, maybe, mismatch] }).evidence_synthesis.relational_join;
+    expect(result).toMatchObject({ goal_pair_day_delta: null, goal_pair_day_range: [7, 9] });
+    expect(result?.conditional_endpoint_alternatives).toHaveLength(2);
+    expect(result?.conditional_endpoint_alternatives?.every((row) => row.guards[0]?.observation_id === "conditional")).toBe(true);
+
+    const threeGoals = { ...contract, premise_goals: [...contract.premise_goals, { goal_id: "link", join_vars: ["entity"] }] };
+    const onlyCandidate = (entity: string) => reduceTaskEvidence({ contract: threeGoals, observations: [start, maybe, {
+      ...observation("link-evidence", "一緒", { entity }), goal_ids: ["link"]
+    }] }).evidence_synthesis.relational_join?.conditional_endpoint_alternatives;
+    expect(onlyCandidate("x1")).toHaveLength(1);
+    expect(onlyCandidate("x2")).toEqual([]);
+  });
+
+  it("widens a projected witness only when the encoder fits the original byte interval", () => {
+    const exp = makeExp("source", "Antes de la reunión. 記録。Después de la reunión.");
+    const catalog = catWith(exp, ["記録"]);
+    const obs = admitGroundedObservation(catalog, {
+      observation_id: "operand", task_revision: "rev-plan", root_id: exp.root_id,
+      source_version: exp.source_version, content_digest: exp.content_digest,
+      mention_span_id: requireHostSpan(catalog, "記録").span_id,
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obs.status !== "admitted") throw new Error(obs.reason);
+    const { abs_start, abs_end } = obs.observation.mention_span;
+    const interval = { workspace_id: exp.workspace_id, root_id: exp.root_id, source_version: exp.source_version,
+      content_digest: exp.content_digest, start_byte: abs_start - 8, end_byte: abs_end + 8 };
+    const availableBytes = interval.end_byte - interval.start_byte;
+    const evaluate = (limit: number) => selectJointIntervalUnionPack({
+      candidates: [{ candidate_id: "slot", root_id: exp.root_id, source_version: exp.source_version,
+        content_digest: exp.content_digest, intervals: [interval], unlocked_component_ids: [], obligation_ids: [], access_position: 0 }],
+      max_slots: 1, max_source_bytes: exp.end_byte,
+      task_context: { contract: contractFor({ kind: "exact_count" }), observations: [obs.observation], exposures: [exp], max_window_bytes: availableBytes },
+      meter: new SourceSemanticResourceLedger({ work_units: 10_000, memory_bytes: 1_000_000 }),
+      fit_pack: (pack) => pack.flatMap(({ intervals }) => intervals).every(({ start_byte, end_byte }) => end_byte - start_byte <= limit)
+    });
+    const narrower = evaluate(12), expanded = evaluate(availableBytes);
+    expect(narrower.projected_windows?.slot?.text).toContain("記録");
+    expect(expanded.projected_windows?.slot).toBeUndefined();
+    expect(expanded.total_interval_union_bytes).toBe(availableBytes);
+    expect(expanded.certified_min_distinct).toBe(narrower.certified_min_distinct);
+  });
+});

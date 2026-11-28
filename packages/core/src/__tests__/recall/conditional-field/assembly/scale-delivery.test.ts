@@ -1,3 +1,4 @@
+import { explicitRelationProposal, RELATION_QUERY } from "../reference/explicit-relation.fixture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalProductIdentityOfEntry, MemoryDimension, type InformationIndex, type RequestBudget } from "@do-soul/alaya-protocol";
 import type { StorageDatabase } from "@do-soul/alaya-storage";
@@ -134,7 +135,7 @@ describe("native lexical delivery at corpus scale", () => {
   it("retains delivered identities when later relation pages discover earlier-sorting targets", async () => {
     const slice = await openSourceSlice((database) => databases.add(database));
     const seed = "ffffffff-ffff-4fff-8fff-000000000001";
-    const query = "find observed_log from x to y";
+    const query = RELATION_QUERY;
     await slice.writeMemory(seed, query, MemoryDimension.FACT);
     const ids: string[] = [];
     for (let index = 0; index < 12; index += 1) {
@@ -205,6 +206,7 @@ function collectPages(readers: ObserverReaders, budget: RequestBudget, maximum: 
   for (let attempt = 0; attempt < maximum; attempt += 1) {
     let charged: number | undefined;
     const executed = runConditionalFieldRecallWithReceipt({ workspace_id: WS, query_text: query, budget,
+      ...(query === RELATION_QUERY ? { interpretation_proposal: explicitRelationProposal(query) } : {}),
       result_kind_view: "memory_only",
       snapshot_id: SNAPSHOT_ID, interpretation_clock: clock, as_of: clock,
       expires_at: "2099-01-01T00:00:00.000Z", readers, continuation,

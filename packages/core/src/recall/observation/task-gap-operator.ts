@@ -4,7 +4,7 @@ import {
   type GapLegalAction, type GroundedEqualityEdge, type GroundedObservation, type MissingDistinction,
   type ObservationReadTarget,
   type SemanticStatus, type SourceExposureDescriptor, type SourceSemanticResourceLedger, type TaskContract,
-  type TaskEvidenceReduction, type TaskExecutionStatus, type TaskObservationGap, type TaskObservationSession
+  type TaskEvidenceReduction, type TaskExecutionStatus, type TaskExecutionStopReason, type TaskObservationGap, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
@@ -45,6 +45,7 @@ export type PlanTaskObservationsInput = Readonly<{
 }>;
 export type TaskObservationPlan = Readonly<{
   semantic_status: SemanticStatus; execution_status: TaskExecutionStatus;
+  execution_stop_reason: TaskExecutionStopReason | null;
   gaps: readonly TaskObservationGap[];
   unaddressable_clues: readonly Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>[];
   residual_horizon: Readonly<{
@@ -92,8 +93,13 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
   input.meter?.charge(input.observations.length + (input.directory_entries?.length ?? 0) + 1, 256, "task observation planning");
   const unaddressableClues: UnaddressableClue[] = [];
   const gaps = reduction.semantic_status === "partial_with_bounds" ? planUnsettledActions(input, contract, session, actionCost, unaddressableClues) : [];
+  const status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, actionCost));
+  const unresolved = reduction.semantic_status !== "certified_complete" && (
+    reduction.conflicts.length > 0 || reduction.scope_status === "open" || reduction.operand_gaps.length > 0 || gaps.length > 0);
+  const stopReason = status === "action_available" ? null : status !== "action_exhausted" ? status
+    : !unresolved ? "no_unresolved_gaps" : session.settled_action_keys.length === 0 ? "no_distinguishing_actions" : "action_exhausted";
   return {
-    semantic_status: reduction.semantic_status, execution_status: TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, actionCost)), gaps,
+    semantic_status: reduction.semantic_status, execution_status: status, execution_stop_reason: stopReason, gaps,
     unaddressable_clues: dedupeUnaddressable(unaddressableClues),
     residual_horizon: { remaining_budget: session.remaining_budget, remaining_steps: session.remaining_steps,
       settled_action_keys: session.settled_action_keys, failed_action_keys: session.failed_action_keys }

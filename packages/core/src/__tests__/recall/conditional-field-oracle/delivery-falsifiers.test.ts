@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { evaluateBooleanHypergraph } from "@do-soul/alaya-graph-algorithms";
+import { evaluateBooleanHypergraph } from "../boolean-hypergraph-oracle.test-support.js";
 import {
   ASSOCIATION_DOMAIN_ID,
   CONDITIONAL_FIELD_SCHEMA_VERSION,

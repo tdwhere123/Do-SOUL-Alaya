@@ -68,7 +68,9 @@ describe("conditional-field query compiler", () => {
   });
 
   it("admits an ordinary open relation proposal without a relation-name catalog", () => {
-    const interpretation = compileOrdinary("find depends_on_build_agent from deployment to build");
+    const interpretation = compileConditionalFieldQuery({ source: "ordinary", text: "依賴關係",
+      relations: [{ relation_kind: "depends_on_build_agent", source_variable: "deployment", target_variable: "build" }],
+      snapshot_id: SNAPSHOT_ID, budget: defaultBudget(), interpretation_clock: INTERPRETATION_CLOCK });
     expect(interpretation.status).toBe("resolved");
     expect(collectRelations(interpretation.program).map((relation) => relation.relation_kind)).toEqual(["depends_on_build_agent"]);
     expect(collectRelations(interpretation.program)[0]?.source_variable).toBe("deployment");

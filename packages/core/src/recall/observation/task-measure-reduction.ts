@@ -1,9 +1,10 @@
 import {
   canonicalJson,
   type AuthoritativeEvidenceSynthesis, type ExtensiveSum, type GroundedDifferenceEdge,
-  type GroundedObservation, type SynthesizedComponentSummary, type TaskContract
+  type SynthesizedComponentSummary
 } from "@do-soul/alaya-protocol";
 import { observationDayWindow, type RelationalComponent } from "./verifiable-relational-algebra.js";
+import { readJoinDomainValue } from "./premise-bindings.js";
 
 const PURE_CARDINAL_STATE_RE = /^\s*([-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s+[\p{L}%$€£¥]+){0,3}\s*$/u;
 
@@ -11,8 +12,7 @@ type MeasuredTerm = Readonly<{
   component: SynthesizedComponentSummary;
   measure: NonNullable<SynthesizedComponentSummary["measure"]>;
   window: ReturnType<typeof observationDayWindow>;
-  quote: string;
-  tokens: ReadonlySet<string>;
+  operandKey: string | undefined;
 }>;
 type TermGroup = MeasuredTerm[];
 
@@ -20,11 +20,6 @@ export function parsePureCardinalState(raw: string | undefined): number | null {
   const number = raw === undefined ? undefined : PURE_CARDINAL_STATE_RE.exec(raw)?.[1];
   const value = number === undefined ? Number.NaN : Number(number.replace(/,/g, ""));
   return Number.isFinite(value) ? value : null;
-}
-
-function normalizeExtensiveUnitKey(unit: string): string {
-  if (!/^[a-z][a-z-]{3,}$/u.test(unit) || /(?:ss|us|is)$/u.test(unit) || !unit.endsWith("s")) return unit;
-  return unit.endsWith("ies") && unit.length >= 5 ? `${unit.slice(0, -3)}y` : unit.slice(0, -1);
 }
 
 export function groupExtensiveSums(
@@ -41,16 +36,15 @@ export function groupExtensiveSums(
     different.set(edge.right_observation_id, right);
   }
   const buckets = new Map<string, MeasuredTerm[]>();
-  for (const { summary: component, representative } of components) {
+  for (const { summary: component, representative, confirmed_bindings } of components) {
     if (component.qualification !== "true" || component.superseded || component.measure?.kind !== "extensive") continue;
     const { measure } = component;
     const unit = measure.unit.normalize("NFC").trim();
-    const key = canonicalJson([normalizeExtensiveUnitKey(unit), measure.state_key ?? ""]);
+    const key = canonicalJson([unit, measure.state_key ?? ""]);
     const bucket = buckets.get(key) ?? [];
-    const quote = component.representative_quote.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
     bucket.push({
       component, measure: { ...measure, unit }, window: observationDayWindow(representative),
-      quote, tokens: new Set(quote.match(/[\p{L}\p{N}]+/gu) ?? [])
+      operandKey: readJoinDomainValue(confirmed_bindings, "measure_id")
     });
     buckets.set(key, bucket);
   }
@@ -105,29 +99,14 @@ function disjointDays(left: MeasuredTerm["window"], right: MeasuredTerm["window"
 }
 
 function isRestatement(left: MeasuredTerm, right: MeasuredTerm): boolean {
-  if (left.measure.value !== right.measure.value ||
-    canonicalJson(left.window) !== canonicalJson(right.window)) return false;
-  if (left.component.canonical_key.trim().normalize("NFKC").toLowerCase() ===
-    right.component.canonical_key.trim().normalize("NFKC").toLowerCase()) return true;
-  if (left.quote.length === 0 || right.quote.length === 0) return false;
-  const substring = (left.quote.includes(right.quote) || right.quote.includes(left.quote)) &&
-    Math.min(left.quote.length, right.quote.length) / Math.max(left.quote.length, right.quote.length) >= 0.8;
-  if (substring) return true;
-  const common = [...left.tokens].filter((token) => right.tokens.has(token)).length;
-  return common > 0 && common / new Set([...left.tokens, ...right.tokens]).size >= 0.8;
+  return left.operandKey !== undefined && left.operandKey === right.operandKey &&
+    left.measure.value === right.measure.value && canonicalJson(left.window) === canonicalJson(right.window);
 }
 
 export function selectNumericTerms(
-  contract: TaskContract, observations: readonly GroundedObservation[], confirmed: readonly SynthesizedComponentSummary[],
   groups: readonly ExtensiveSum[]
 ): AuthoritativeEvidenceSynthesis["numeric_component_terms"] {
-  const active = confirmed.filter((component) => !component.superseded);
-  if (observations.some((obs) => obs.measure !== undefined)) {
-    const group = groups.length === 1 ? groups[0] : undefined;
-    if (contract.objective.kind === "latest" || group === undefined || group.lower_bound !== group.upper_bound ||
-      active.some((component) => component.measure?.kind === "intensive")) return [];
-    return group.terms.map(({ canonical_key, value }) => ({ canonical_key, value }));
-  }
-  return contract.objective.kind === "exact_count" ? active.flatMap((component) =>
-    component.numeric_value === null ? [] : [{ canonical_key: component.canonical_key, value: component.numeric_value }]) : [];
+  const group = groups.length === 1 ? groups[0] : undefined;
+  if (group === undefined || group.lower_bound !== group.upper_bound) return [];
+  return group.terms.map(({ canonical_key, value }) => ({ canonical_key, value }));
 }

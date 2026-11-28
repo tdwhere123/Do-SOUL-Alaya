@@ -12,9 +12,9 @@ import {
   GuardConstraintSchema,
   ScopeCertificateSchema,
   TaskContractSchema,
-  TaskExecutionStatusSchema
+  TaskExecutionStatusSchema, TaskExecutionStopReasonSchema, PhysicalByteIntervalSchema
 } from "./grounded-mention-observation.js";
-import { ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema } from "./task-reduction-authority.js";
+import { AuthoritativeEvidenceSynthesisSchema, ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema, TaskOperandGapSchema } from "./task-reduction-authority.js";
 
 export const TaskObservationSessionSchema = z
   .object({
@@ -164,6 +164,14 @@ export const TaskDeliveryReceiptSchema = z
     semantic_status: SemanticStatusSchema,
     has_informative_bound: z.boolean(),
     execution_status: TaskExecutionStatusSchema,
+    execution_stop_reason: TaskExecutionStopReasonSchema.nullable().optional(),
+    evidence_synthesis: AuthoritativeEvidenceSynthesisSchema.optional(),
+    operand_pins: z.array(z.object({
+      observation_id: BoundedIdSchema, spans: z.array(PhysicalByteIntervalSchema).readonly()
+    }).strict()).readonly().optional(),
+    guard_conditions: z.array(GuardConstraintSchema).readonly().optional(),
+    conditional_on_extraction: z.boolean().optional(),
+    unresolved_residuals: z.array(TaskOperandGapSchema).readonly().optional(),
     observed_count_bounds: ObservedCountBoundsSchema,
     task_answer_bounds: TaskAnswerBoundsSchema,
     scope_status: z.enum(["open", "exhausted_under_contract"]),

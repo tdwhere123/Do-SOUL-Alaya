@@ -9,7 +9,6 @@ import {
   type QueryProgram,
   type QueryTimeWindow
 } from "@do-soul/alaya-protocol";
-import { failedDeploymentVerdict } from "./source-event.js";
 
 export type OpenRelationCapture = Readonly<{
   readonly relation_kind: string;
@@ -141,17 +140,9 @@ export function sourceFactsSatisfyFilters(
   }> | undefined
 ): "true" | "false" | "unresolved" {
   if (facts === undefined) return "unresolved";
-  let unresolved = false;
+  // Legacy stored filters decode, but untyped source prose cannot witness the predicate.
+  let unresolved = filters.event_kind !== undefined;
   const root = facts.root_kind !== undefined;
-  if (filters.event_kind === "failed_deployment") {
-    // Governed memory reads are whole rows; native roots must prove both the
-    // original context and the current read complete, not merely an excerpt.
-    const complete = root ? facts.original_complete === true && facts.content_complete === true &&
-      (facts.content_start ?? 0) === 0 : facts.content_complete;
-    const verdict = failedDeploymentVerdict(facts.content, complete);
-    if (verdict === "false") return "false";
-    unresolved ||= verdict === "unresolved";
-  }
   if (filters.dimension_filter !== undefined && filters.dimension_filter.length > 0) {
     if (root || facts.dimension === undefined) unresolved = true;
     else if (!filters.dimension_filter.includes(facts.dimension)) return "false";
@@ -223,11 +214,6 @@ export function sourceBoundEntityGuard(variable: string, entityId?: string): Gua
     time_scope: "none",
     ...(entityId === undefined ? {} : { entity_id: entityId })
   };
-}
-
-export function proposeOrdinaryRelations(text: string): readonly OpenRelationCapture[] {
-  const match = /^\s*(?:find|show)\s+([\p{L}\p{N}_-]+)\s+from\s+([\p{L}\p{N}_-]+)\s+to\s+([\p{L}\p{N}_-]+)\s*$/iu.exec(text);
-  return match === null ? [] : [{ relation_kind: match[1]!, source_variable: match[2]!, target_variable: match[3]! }];
 }
 
 export function programFromOpenRelations(

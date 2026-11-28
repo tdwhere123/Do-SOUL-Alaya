@@ -16,29 +16,33 @@ function explicitStateKey(obs: GroundedObservation): string | undefined {
   return obs.measure?.state_key ?? obs.bindings?.state_key;
 }
 
-export function isWithinLatestCutoff(obs: GroundedObservation, contract: TaskContract): boolean {
-  if (contract.objective.kind !== "latest" || contract.objective.as_of_iso === undefined) return true;
-  const instant = resolveEffectiveObservationInstant(obs);
-  return instant === undefined || (compareObservationInstants(instant, contract.objective.as_of_iso) ?? 1) <= 0;
+function stateAtCutoff(entry: StateEntry, cutoff: string | undefined): StateEntry | undefined {
+  if (cutoff === undefined) return entry;
+  const interval = explicitOccurrenceInterval(entry.obs);
+  const earliest = interval?.start_iso ?? resolveEffectiveObservationInstant(entry.obs);
+  if (earliest !== undefined && compareObservationInstants(earliest, cutoff) === 1) return undefined;
+  return interval !== undefined && compareObservationInstants(interval.end_iso, cutoff) === 1
+    ? { ...entry, qualification: "unknown" } : entry;
 }
 
-function stateGroups(entries: readonly StateEntry[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract): StateGroup[] {
+function stateGroups(entries: readonly StateEntry[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract, useObjectiveCutoff = false): StateGroup[] {
   const byId = new Map<string, { key: string; explicit: boolean; entries: StateEntry[] }>();
   const byKey = new Map<string, NonNullable<ReturnType<typeof byId.get>>>();
-  for (const entry of entries) {
+  const cutoff = useObjectiveCutoff && contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  for (const original of entries) {
+    const entry = stateAtCutoff(original, cutoff);
+    if (entry === undefined) continue;
     const { obs } = entry;
-    if (obs.measure?.kind === "extensive" || (obs.measure === undefined &&
-      (contract.objective.kind !== "latest" || obs.state_value === undefined))) continue;
-    if (!isWithinLatestCutoff(obs, contract)) continue;
+    if (obs.measure?.kind === "extensive" || (obs.measure === undefined && obs.state_value === undefined)) continue;
     const explicit = explicitStateKey(obs);
-    const key = explicit ?? obs.canonical_key ?? "default_state";
+    // A legacy scalar task has one state dimension even when its values have distinct display keys.
+    const key = explicit ?? (obs.measure?.kind === "intensive" ? obs.canonical_key : undefined) ?? "default_state";
     const group = byKey.get(key) ?? { key, explicit: false, entries: [] };
     group.explicit ||= explicit !== undefined;
     group.entries.push(entry);
     byKey.set(key, group);
     byId.set(obs.observation_id, group);
   }
-  if (contract.objective.kind !== "latest") return [...new Set(byId.values())];
   const connect = (leftId: string, rightId: string): void => {
     const left = byId.get(leftId), right = byId.get(rightId);
     if (left === undefined || right === undefined || left === right || (left.explicit && right.explicit)) return;
@@ -51,19 +55,15 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
   }
   for (const edge of equalities) connect(edge.left_observation_id, edge.right_observation_id);
   return [...new Set(byId.values())].map((group) => {
-    const values = group.entries.filter(({ obs }) => obs.measure?.kind === "intensive" || hasDistinctStateValue(obs, group.key, contract));
+    const values = group.entries.filter(({ obs }) => obs.measure?.kind === "intensive" || hasDistinctStateValue(obs, group.key));
     return values.length === 0 ? group : { ...group, entries: values };
   });
 }
 
-function hasDistinctStateValue(obs: GroundedObservation, groupKey: string, contract: TaskContract): boolean {
-  const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/gu, " ");
+function hasDistinctStateValue(obs: GroundedObservation, groupKey: string): boolean {
+  const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase();
   const value = normalize(obs.state_value ?? "");
-  if (!value || value === normalize(groupKey) || value === normalize(explicitStateKey(obs) ?? "")) return false;
-  const goals = contract.premise_goals ?? [];
-  const applicable = goals.filter((goal) => obs.goal_ids?.includes(goal.goal_id) || goals.length === 1);
-  const topicLabels = applicable.flatMap((goal) => [goal.predicate ?? "", ...(goal.focus_tokens ?? [])]);
-  return !topicLabels.some((label) => value === normalize(label));
+  return value !== "" && value !== normalize(groupKey) && value !== normalize(explicitStateKey(obs) ?? "");
 }
 
 function explicitOccurrenceInterval(obs: GroundedObservation): OccurrenceInterval | undefined {
@@ -78,8 +78,7 @@ function compareStateOrder(left: StateEntry, right: StateEntry): number {
   if (l !== undefined && r !== undefined) {
     if (compareObservationInstants(l.end_iso, r.start_iso) === -1) return -1;
     if (compareObservationInstants(r.end_iso, l.start_iso) === -1) return 1;
-    return (compareObservationInstants(l.start_iso, r.start_iso) ?? 0) ||
-      (compareObservationInstants(l.end_iso, r.end_iso) ?? 0);
+    return 0;
   }
   // A recording time bounds an undated occurrence from above. An overlap favors the explicit occurrence.
   if (l !== undefined) return 1;
@@ -162,33 +161,26 @@ function selectPrimaryGroup(groups: readonly StateGroup[], contract: TaskContrac
 
 function selectActiveRevision(order: StateOrder) {
   const active = order.ordered.filter(({ obs }) => !order.superseded.has(obs.observation_id));
-  const winner = active.filter((entry) => entry.qualification === "true").at(-1) ?? active.at(-1)!;
-  const ties = active.filter((other) => other !== winner && other.qualification === "true" &&
-    compareStateOrder(other, winner) === 0 && stateValue(other.obs) !== stateValue(winner.obs));
-  const occurrence = explicitOccurrenceInterval(winner.obs);
-  const conflictingOverwrite = occurrence !== undefined && order.ordered.some(({ obs }) =>
-    obs.supersedes_observation_id === winner.obs.observation_id && hasUnanchoredSupersession(obs, winner.obs));
-  const blocked = conflictingOverwrite || active.some((other) => {
-    if (other.qualification !== "unknown") return false;
-    const supersedesWinner = other.obs.supersedes_observation_id === winner.obs.observation_id;
-    if (other === winner || supersedesWinner) return true;
-    const recorded = other.obs.recorded_at;
-    if (occurrence !== undefined && explicitOccurrenceInterval(other.obs) === undefined) {
-      return recorded === undefined || compareObservationInstants(recorded, occurrence.start_iso) !== -1;
+  const confirmed = active.filter((entry) => entry.qualification === "true");
+  const maximal = active.filter((entry) => !confirmed.some((other) => {
+    if (other === entry) return false;
+    const recorded = entry.obs.recorded_at;
+    const otherInterval = explicitOccurrenceInterval(other.obs);
+    if (otherInterval !== undefined && explicitOccurrenceInterval(entry.obs) === undefined && entry.qualification === "unknown") {
+      return recorded !== undefined && compareObservationInstants(recorded, otherInterval.start_iso) === -1;
     }
-    return resolveEffectiveObservationInstant(other.obs) === undefined || compareStateOrder(other, winner) >= 0;
-  });
-  return { winner, ties, blocked };
-}
-
-export function hasScopedStateOperands(observations: readonly GroundedObservation[], contract: TaskContract): boolean {
-  return contract.objective.kind === "latest" && ((contract.premise_goals?.length ?? 0) > 0 || observations.some(
-    (obs) => obs.measure !== undefined || obs.supersedes_observation_id !== undefined || explicitStateKey(obs) !== undefined
-  ));
+    return compareStateOrder(entry, other) < 0;
+  }));
+  const winner = maximal.filter((entry) => entry.qualification === "true").at(-1) ?? maximal.at(-1)!;
+  const ties = maximal.filter((other) => other !== winner && stateValue(other.obs) !== stateValue(winner.obs));
+  const blocked = winner.qualification === "unknown" || ties.some((entry) => entry.qualification === "unknown") ||
+    order.ordered.some(({ obs }) =>
+      obs.supersedes_observation_id === winner.obs.observation_id && hasUnanchoredSupersession(obs, winner.obs));
+  return { winner, ties, blocked, maximal };
 }
 
 export function evaluateScopedLatest(entries: readonly StateEntry[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract) {
-  const groups = stateGroups(entries, equalities, contract);
+  const groups = stateGroups(entries, equalities, contract, true);
   const primary = selectPrimaryGroup(groups, contract);
   if (primary === undefined) return { stateValue: null, blockedByUnknown: groups.length > 0, tieIds: [] };
   const order = orderRevisions(primary);
@@ -223,17 +215,23 @@ export function resolveIntensiveStates(
   let primary: SynthesizedComponentSummary | null = null;
   for (const group of groups) {
     const order = orderRevisions(group);
-    const { winner, ties, blocked } = selectActiveRevision(order);
+    const { winner, ties, blocked, maximal } = selectActiveRevision(order);
     const source = byId.get(winner.obs.observation_id)!.summary;
     const summary = { ...summarize(source, winner.obs), qualification: winner.qualification, superseded: false };
-    if (group === primaryGroup) primary = summary;
+    if (group === primaryGroup && !order.cyclic && ties.length === 0 && !blocked) primary = summary;
     resolutions.push({
       state_key: group.key, active_component_id: summary.component_id, value: stateValue(winner.obs),
       numeric_value: summary.numeric_value, unit: summary.measure?.unit ?? null,
       effective_iso: summary.effective_iso, recorded_at: summary.recorded_at, representative_quote: summary.representative_quote,
       status: order.cyclic || ties.length > 0 || blocked ? "ambiguous" : summary.effective_iso === null ? "undated"
         : group === primaryGroup && status === "certified_complete" && contract.objective.kind === "latest" ? "certified" : "unique_observed",
-      superseded_observation_ids: [...order.superseded]
+      superseded_observation_ids: [...order.superseded],
+      maximal_alternatives: (order.cyclic ? group.entries : maximal).map(({ obs, qualification }) => ({
+        observation_id: obs.observation_id,
+        value: stateValue(obs),
+        qualification,
+        occurrence_interval: explicitOccurrenceInterval(obs) ?? null
+      }))
     });
     for (const { obs, qualification } of order.ordered) {
       const instant = resolveEffectiveObservationInstant(obs);

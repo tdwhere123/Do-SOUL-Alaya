@@ -1,3 +1,4 @@
+import { explicitRelationProposal, RELATION_QUERY } from "../../../../../../packages/core/src/__tests__/recall/conditional-field/reference/explicit-relation.fixture.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -306,7 +307,7 @@ describe("native worker actual cost", () => {
     directories.push(directory);
     const filename = join(directory, "field.sqlite");
     const slice = await openSourceSlice((database) => databases.add(database), filename);
-    const relationQuery = "find observed_log from x to y";
+    const relationQuery = RELATION_QUERY;
     const hub = MEM.r;
     const chain = [MEM.c, MEM.h, MEM.u];
     const spokes = [MEM.l, MEM.s, MEM.p, MEM.sb];
@@ -529,6 +530,7 @@ function payload(budget: RequestBudget, query: string) {
   return {
     workspace_id: WS,
     query_text: query,
+    ...(query === RELATION_QUERY ? { interpretation_proposal: explicitRelationProposal(query) } : {}),
     budget,
     requested_budget: budget,
     snapshot_id: `sha256:${"a".repeat(64)}`,

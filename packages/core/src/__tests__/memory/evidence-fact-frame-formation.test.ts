@@ -3,7 +3,6 @@ import { verifyEvidenceFactFrameFormationCapture } from
   "@do-soul/alaya-protocol";
 import { materializeEvidenceFactFrameFormation } from
   "../../memory/evidence-fact-frame-formation.js";
-import { RULE_BASED_EVIDENCE_FACT_FRAME_PROPOSAL_NORMALIZER } from "@do-soul/alaya-protocol/node/source-frame";
 import { replayEvidenceFactFrameFormationCapture } from
   "../../memory/evidence-fact-frame-formation.js";
 import { createHash } from "node:crypto";
@@ -83,13 +82,17 @@ describe("evidence fact-frame formation", () => {
     expect(result.searchProjections).toEqual([]);
   });
 
-  it("derives fact_key projections for a leading-adjunct first-person assertion", () => {
+  it("retains an explicitly proposed leading qualifier in projections", () => {
     const sourceAssertion =
       "By the way, I took my niece to the Natural History Museum on 2/8";
     const result = materializeEvidenceFactFrameFormation({
       sourceAssertion,
       sourceHash: "sha256:source",
-      normalizer: RULE_BASED_EVIDENCE_FACT_FRAME_PROPOSAL_NORMALIZER
+      proposal: { schema_version: 1, source_assertion: sourceAssertion, producer_operator_id: "explicit",
+        fact_frame: { schema_version: 1, slots: [
+          { role: "qualifier", text: "By the way," }, { role: "subject", text: "I" },
+          { role: "relation", text: "took" }, { role: "value", text: "my niece to the Natural History Museum on 2/8" }
+        ] } }
     });
 
     expect(result.capture.status).toBe("formed");
@@ -113,13 +116,13 @@ describe("evidence fact-frame formation", () => {
 
   it("leaves formation unavailable until a normalizer is explicitly injected", () => {
     const normalized = materializeEvidenceFactFrameFormation({
-      sourceAssertion: "I bought a bookshelf from Target.",
+      sourceAssertion: assertion,
       sourceHash: "sha256:source"
     });
     const injected = materializeEvidenceFactFrameFormation({
-      sourceAssertion: "I bought a bookshelf from Target.",
+      sourceAssertion: assertion,
       sourceHash: "sha256:source",
-      normalizer: RULE_BASED_EVIDENCE_FACT_FRAME_PROPOSAL_NORMALIZER
+      normalizer: { operator_id: proposal.producer_operator_id, propose: () => proposal }
     });
     const upstream = materializeEvidenceFactFrameFormation({
       sourceAssertion: assertion,
@@ -130,7 +133,7 @@ describe("evidence fact-frame formation", () => {
     expect(normalized.capture).toMatchObject({ status: "unavailable", producer_operator_id: null });
     expect(injected.capture).toMatchObject({
       status: "formed",
-      producer_operator_id: "rule_based_evidence_fact_frame_normalizer_v4"
+      producer_operator_id: proposal.producer_operator_id
     });
     expect(upstream.capture.producer_operator_id)
       .toBe("structured_formation_parser_v1");

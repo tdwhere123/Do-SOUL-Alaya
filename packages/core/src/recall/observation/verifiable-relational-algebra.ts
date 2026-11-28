@@ -1,9 +1,10 @@
 import {
-  canonicalJson, normalizeObservationInstantToUtc,
+  canonicalJson, compareObservationInstants, normalizeObservationInstantToUtc,
+  type TaskContract,
   type GroundedObservation, type PremiseGoal, type RelationalJoinSummary, type SynthesizedComponentSummary, type VariableBindings
 } from "@do-soul/alaya-protocol";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { evaluatePremiseGoalRow, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
+import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 
 type Bindings = Readonly<VariableBindings>;
 type DayWindow = readonly [string, string];
@@ -17,7 +18,6 @@ export type RelationalComponent = Readonly<{
 type GoalRow = Readonly<{
   component_id: string; status: "witnessed" | "candidate"; bindings: Bindings;
   observation_ids: readonly string[]; windows: readonly DayWindow[]; missing_vars?: readonly string[];
-  join_aliases?: Readonly<{ key: string; values: readonly string[] }>;
 }>;
 export type GoalRelation = Readonly<{ goal_id: string; join_vars: readonly string[]; rows: readonly GoalRow[] }>;
 
@@ -35,7 +35,8 @@ export function mergeConsistentBindings(observations: readonly GroundedObservati
   return Object.fromEntries(consistent);
 }
 
-export function summarizePremiseJoin(goals: readonly PremiseGoal[], components: readonly RelationalComponent[]) {
+export function summarizePremiseJoin(contract: TaskContract, components: readonly RelationalComponent[]) {
+  const goals = contract.premise_goals ?? [];
   if (goals.length === 0) return null;
   const counts = new Map<string, number>();
   for (const goal of goals) {
@@ -46,12 +47,12 @@ export function summarizePremiseJoin(goals: readonly PremiseGoal[], components: 
   ));
   const hasSharedVariables = relations.some((relation) => relation.join_vars.length > 0);
   const matched = hasSharedVariables ? joinWitnessedRelations(relations) : [];
-  const joinedRows = new Map<GoalRow, readonly string[]>();
+  const joinedRows = new Set<GoalRow>();
   for (const relation of relations) {
     if (relation.join_vars.length === 0) continue;
     const keys = new Set(matched.map((bindings) => canonicalJson(projectBindings(bindings, relation.join_vars))));
     for (const row of relation.rows) {
-      if (participatesInJoin(row, relation.join_vars, keys)) joinedRows.set(row, relation.join_vars);
+      if (participatesInJoin(row, relation.join_vars, keys)) joinedRows.add(row);
     }
   }
   const goalSatisfaction = relations.map(({ goal_id, rows }) => ({
@@ -65,17 +66,19 @@ export function summarizePremiseJoin(goals: readonly PremiseGoal[], components: 
     .map(({ component_id, status, bindings, missing_vars }) => ({
       goal_id: relation.goal_id, component_id, status, bindings, ...(missing_vars === undefined ? {} : { missing_vars })
     })));
-  const dayRange = hasSharedVariables && matched.length === 0 ? null : resolveGoalDayRange(goals, relations, joinedRows, components);
+  const endpointProjection = resolveGoalDayRange(contract, relations, matched, components);
+  const dayRange = endpointProjection.range;
   const summary: RelationalJoinSummary = {
-    goal_satisfaction: goalSatisfaction, joined_bindings: canonicalizeJoinSolutions(matched, joinedRows), partial_bindings: partialBindings,
+    goal_satisfaction: goalSatisfaction, joined_bindings: matched, partial_bindings: partialBindings,
     goal_pair_day_range: dayRange,
+    conditional_endpoint_alternatives: endpointProjection.alternatives,
     goal_pair_day_delta: dayRange !== null && dayRange[0] === dayRange[1] ? dayRange[0] : null
   };
   return { summary, relations };
 }
 
 function participatesInJoin(row: GoalRow, vars: readonly string[], matchedKeys: ReadonlySet<string>): boolean {
-  return isCompleteWitness(row, vars) && joinTuples(row, vars).some((tuple) => matchedKeys.has(canonicalJson(tuple)));
+  return isCompleteWitness(row, vars) && matchedKeys.has(canonicalJson(projectBindings(row.bindings, vars)));
 }
 
 export function selectEndpointGoals(goals: readonly PremiseGoal[]): readonly [PremiseGoal, PremiseGoal] | null {
@@ -86,42 +89,90 @@ export function selectEndpointGoals(goals: readonly PremiseGoal[]): readonly [Pr
     goals.every((goal) => (goal.join_vars?.length ?? 0) === 0) ? [goals[0]!, goals[1]!] : null;
 }
 
+type EndpointAlternative = NonNullable<RelationalJoinSummary["conditional_endpoint_alternatives"]>[number];
+type EndpointRow = Readonly<{
+  obs: GroundedObservation; bindings: Bindings; interval: DayWindow; witnessed: boolean;
+}>;
+
 function resolveGoalDayRange(
-  goals: readonly PremiseGoal[], relations: readonly GoalRelation[], joinedRows: ReadonlyMap<GoalRow, readonly string[]>,
+  contract: TaskContract, relations: readonly GoalRelation[], matched: readonly Bindings[],
   components: readonly RelationalComponent[]
-): readonly [number, number] | null {
-  const endpoints = selectEndpointGoals(goals);
-  if (endpoints === null) return null;
-  const witnessIds = new Set<string>();
-  const [start, end] = endpoints.map((goal) => {
-    const relation = relations.find((candidate) => candidate.goal_id === goal.goal_id)!;
-    const days = new Map<string, DayWindow>();
-    for (const row of relation.rows) {
-      if (row.status !== "witnessed" || (relation.join_vars.length > 0 && !joinedRows.has(row))) continue;
-      for (const id of row.observation_ids) witnessIds.add(id);
-      for (const window of row.windows) days.set(canonicalJson(window), window);
-    }
-    const windows = [...days.values()];
-    if (days.size <= 1) return windows[0];
-    const exactDays = windows.filter(([startDay, endDay]) => startDay === endDay);
-    const exactDay = exactDays.length === 1 ? exactDays[0] : undefined;
-    return exactDay !== undefined && windows.every(([, endDay]) => endDay >= exactDay[0]) ? exactDay : undefined;
-  });
-  if (start === undefined || end === undefined) return null;
-  if (witnessIds.size === 1) return null;
-  const witnessSpans = new Set<string>();
-  for (const { confirmed } of components) {
-    for (const obs of confirmed) {
-      if (witnessIds.has(obs.observation_id)) {
-        witnessSpans.add(canonicalJson([versionedPinKey(obs), obs.mention_span.abs_start, obs.mention_span.abs_end]));
+): Readonly<{ range: readonly [number, number] | null; alternatives: readonly EndpointAlternative[] }> {
+  const goals = contract.premise_goals ?? [], endpoints = selectEndpointGoals(goals);
+  if (endpoints === null) return { range: null, alternatives: [] };
+  const [startGoal, endGoal] = endpoints;
+  const startVars = relations.find((relation) => relation.goal_id === startGoal.goal_id)!.join_vars;
+  const endVars = relations.find((relation) => relation.goal_id === endGoal.goal_id)!.join_vars;
+  const starts = endpointRows(startGoal, startVars, contract, components);
+  const ends = endpointRows(endGoal, endVars, contract, components);
+  const shared = startVars.filter((key) => endVars.includes(key));
+  const witnessedRemainder = joinWitnessedRelations(relations.filter(({ goal_id }) =>
+    goal_id !== startGoal.goal_id && goal_id !== endGoal.goal_id));
+  let confirmedRange: readonly [number, number] | null = null;
+  const alternatives: EndpointAlternative[] = [];
+  for (const start of starts) {
+    for (const end of ends) {
+      if (sameWitnessSpan(start.obs, end.obs)) continue;
+      if (shared.some((key) => start.bindings[key] !== end.bindings[key])) continue;
+      const bindings = { ...start.bindings, ...end.bindings };
+      const range = orderedDayRange(start.interval, end.interval);
+      if (range === null) continue;
+      if (start.witnessed && end.witnessed) {
+        if (startVars.length + endVars.length === 0 ||
+          matched.some((assignment) => Object.keys(bindings).every((key) => assignment[key] === bindings[key]))) {
+          confirmedRange = confirmedRange === null ? range
+            : [Math.min(confirmedRange[0], range[0]), Math.max(confirmedRange[1], range[1])];
+        }
+      } else if (witnessedRemainder.some((assignment) => Object.entries(bindings).every(([key, value]) =>
+        assignment[key] === undefined || assignment[key] === value))) {
+        alternatives.push({
+          bindings, day_range: range,
+          endpoints: [
+            { goal_id: startGoal.goal_id, observation_id: start.obs.observation_id, day_interval: start.interval },
+            { goal_id: endGoal.goal_id, observation_id: end.obs.observation_id, day_interval: end.interval }
+          ],
+          guards: [start, end].filter((row) => !row.witnessed).map(({ obs }) => ({
+            kind: "category_match" as const, observation_id: obs.observation_id, required_value: true as const
+          }))
+        });
       }
     }
   }
-  // Different extraction IDs for one source span still describe a single witness.
-  if (witnessSpans.size === 1) return null;
-  const min = computeUtcCalendarDayDiff(start[1], end[0]);
-  const max = computeUtcCalendarDayDiff(start[0], end[1]);
-  return min === null || max === null ? null : [min, max];
+  return { range: confirmedRange, alternatives };
+}
+
+function endpointRows(
+  goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[]
+): EndpointRow[] {
+  return components.flatMap(({ summary, viable, confirmed }) => viable.flatMap((obs) => {
+    const interval = observationDayWindow(obs);
+    const row = evaluatePremiseGoalRow(obs, goal, contract.premise_goals ?? []);
+    if (interval === null || row.status !== "witnessed" ||
+      joinVars.some((key) => readJoinDomainValue(obs.bindings, key) === undefined)) return [];
+    const witnessed = summary.qualification === "true" && confirmed.includes(obs);
+    const anchoredCandidate = obs.category_match === "unknown" && obs.subject_match === "true" &&
+      obs.task_revision === contract.task_revision && obs.temporal_reading.kind === "interval" &&
+      obs.realization_guard === undefined && obs.realization_state !== "unknown" &&
+      contract.allowed_realization_states.includes(obs.realization_state) &&
+      (obs.referent_resolution !== "collective_or_deictic") &&
+      (joinVars.length > 0 || readJoinDomainValue(obs.bindings, "actor") !== undefined ||
+        readJoinDomainValue(obs.bindings, "referent") !== undefined) &&
+      (contract.temporal_requirement.kind === "any" ||
+        (obs.temporal_reading.kind === "interval" &&
+          compareObservationInstants(contract.temporal_requirement.start_iso, obs.temporal_reading.start_iso) !== 1 &&
+          compareObservationInstants(obs.temporal_reading.end_iso, contract.temporal_requirement.end_iso) !== 1));
+    return witnessed || anchoredCandidate ? [{ obs, bindings: projectBindings(obs.bindings ?? {}, joinVars), interval, witnessed }] : [];
+  }));
+}
+
+function sameWitnessSpan(a: GroundedObservation, b: GroundedObservation): boolean {
+  return a.observation_id === b.observation_id || (versionedPinKey(a) === versionedPinKey(b) &&
+    a.mention_span.abs_start === b.mention_span.abs_start && a.mention_span.abs_end === b.mention_span.abs_end);
+}
+
+function orderedDayRange(start: DayWindow, end: DayWindow): readonly [number, number] | null {
+  const min = computeUtcCalendarDayDiff(start[1], end[0]), max = computeUtcCalendarDayDiff(start[0], end[1]);
+  return min === null || max === null || max < 0 ? null : [Math.max(0, min), max];
 }
 
 export function observationDayWindow(obs: GroundedObservation): DayWindow | null {
@@ -149,45 +200,15 @@ function buildGoalRelation(
     const witnessed = witnesses.length > 0;
     const bindings = witnessed ? confirmed_bindings : summary.bindings;
     const missing = witnessed ? [] : [...new Set(candidates.flatMap(({ match }) => match.missing_output_vars))];
-    const joinAliases = witnessed && joinVars.length === 1 ? collectJoinAliases(joinVars[0]!, bindings, witnesses, goal) : undefined;
     rows.push({
       component_id: summary.component_id, status: witnessed ? "witnessed" : "candidate",
       observation_ids: witnessed ? witnesses.map((obs) => obs.observation_id) : candidates.map(({ obs }) => obs.observation_id),
       windows: witnesses.flatMap((obs) => { const days = observationDayWindow(obs); return days === null ? [] : [days]; }),
       bindings: projectBindings(bindings, [...new Set([...joinVars, ...(goal.output_vars ?? [])])]),
-      ...(joinAliases === undefined ? {} : { join_aliases: joinAliases }),
       ...(missing.length === 0 ? {} : { missing_vars: missing })
     });
   }
   return { goal_id: goal.goal_id, join_vars: joinVars, rows };
-}
-
-function collectJoinAliases(key: string, bindings: Bindings, witnesses: readonly GroundedObservation[], goal: PremiseGoal): GoalRow["join_aliases"] {
-  const primary = readJoinDomainValue(bindings, key);
-  if (primary === undefined) return undefined;
-  const actors = new Set([goal.required_bindings?.actor, ...witnesses.map((obs) => obs.bindings?.actor)]
-    .flatMap((actor) => actor === undefined ? [] : [normalizeBindingValue(actor)]));
-  const values = new Set([primary]);
-  for (const { compatibility_keys } of witnesses) {
-    for (const alias of compatibility_keys) {
-      const value = readJoinDomainValue({ [key]: alias }, key);
-      if (value !== undefined && !actors.has(value)) values.add(value);
-    }
-  }
-  return values.size > 1 ? { key, values: [...values] } : undefined;
-}
-
-/** The primary binding comes first and anchors any counterpart probe. */
-export function joinDomainValues(row: GoalRow, key: string): readonly string[] {
-  if (row.join_aliases?.key === key) return row.join_aliases.values;
-  const value = readJoinDomainValue(row.bindings, key);
-  return value === undefined ? [] : [value];
-}
-
-function joinTuples(row: GoalRow, vars: readonly string[]): readonly Bindings[] {
-  if (vars.length !== 1) return [projectBindings(row.bindings, vars)];
-  const key = vars[0]!;
-  return joinDomainValues(row, key).map((value) => ({ [key]: value }));
 }
 
 function joinWitnessedRelations(relations: readonly GoalRelation[]): readonly Bindings[] {
@@ -197,7 +218,8 @@ function joinWitnessedRelations(relations: readonly GoalRelation[]): readonly Bi
     const bindings = new Map<string, Bindings>();
     for (const row of rows) {
       if (!isCompleteWitness(row, join_vars)) continue;
-      for (const tuple of joinTuples(row, join_vars)) bindings.set(canonicalJson(tuple), tuple);
+      const tuple = projectBindings(row.bindings, join_vars);
+      bindings.set(canonicalJson(tuple), tuple);
     }
     return { vars: join_vars, tuples: [...bindings.values()] };
   }).sort((a, b) => a.tuples.length - b.tuples.length);
@@ -215,47 +237,6 @@ function joinWitnessedRelations(relations: readonly GoalRelation[]): readonly Bi
     for (const key of vars) boundVars.add(key);
   }
   return solutions;
-}
-
-function canonicalizeJoinSolutions(solutions: readonly Bindings[], joinedRows: ReadonlyMap<GoalRow, readonly string[]>): readonly Bindings[] {
-  const classesByKey = new Map<string, Map<string, Set<string>>>();
-  // Build equivalence classes after matching so aliases cannot manufacture a join with no common witness value.
-  for (const { join_aliases } of joinedRows.keys()) {
-    if (join_aliases === undefined) continue;
-    const { key, values } = join_aliases;
-    const classes = classesByKey.get(key) ?? new Map<string, Set<string>>();
-    for (const value of values) {
-      if (!classes.has(value)) classes.set(value, new Set([value]));
-    }
-    for (const value of values.slice(1)) mergeValueClasses(classes, values[0]!, value);
-    classesByKey.set(key, classes);
-  }
-  if (classesByKey.size === 0) return solutions;
-  const representatives = new Map<Set<string>, string>();
-  for (const [{ bindings }, vars] of joinedRows) {
-    for (const key of vars) {
-      const primary = bindings[key]!;
-      const group = classesByKey.get(key)?.get(primary);
-      if (group === undefined) continue;
-      const previous = representatives.get(group);
-      if (previous === undefined || primary < previous) representatives.set(group, primary);
-    }
-  }
-  const canonical = solutions.map((bindings) => Object.fromEntries(Object.entries(bindings).map(([key, value]) => {
-    const group = classesByKey.get(key)?.get(value);
-    return [key, group === undefined ? value : representatives.get(group)!];
-  })));
-  return [...new Map(canonical.map((bindings) => [canonicalJson(bindings), bindings])).values()];
-}
-
-function mergeValueClasses(classes: Map<string, Set<string>>, left: string, right: string): void {
-  const a = classes.get(left)!, b = classes.get(right)!;
-  if (a === b) return;
-  const [larger, smaller] = a.size >= b.size ? [a, b] : [b, a];
-  for (const value of smaller) {
-    larger.add(value);
-    classes.set(value, larger);
-  }
 }
 
 function isCompleteWitness(row: GoalRow, keys: readonly string[]): boolean {

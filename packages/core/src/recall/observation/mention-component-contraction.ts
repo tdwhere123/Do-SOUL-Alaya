@@ -440,41 +440,6 @@ function aggregateComponentDimension(values: readonly ThreeValuedTruth[]): Three
   return "unknown";
 }
 
-/** Evaluates per-observation latest state within <= as_of_iso without cross-observation realization transfer. */
-export function evaluateWorldLatest(
-  observations: readonly GroundedObservation[],
-  contract: TaskContract,
-  ctx: WorldEvalContext
-): Readonly<{ stateValue: string | null; blockedByUnknown: boolean; tieIds: readonly string[] }> {
-  if (contract.objective.kind !== "latest" || observations.length === 0) {
-    return { stateValue: null, blockedByUnknown: false, tieIds: [] };
-  }
-  const asOf = contract.objective.as_of_iso;
-  const definiteTimed: Array<{ obs: GroundedObservation; ts: string }> = [];
-  const undatedOrUnknown: Array<{ obs: GroundedObservation; ts?: string }> = [];
-  for (const obs of observations) {
-    const q = evaluateSingleObservationQualification(obs, contract, ctx);
-    if (q === "false") continue;
-    const ts = observationTimestamp(obs);
-    if (ts !== undefined && asOf !== undefined && (compareObservationInstants(ts, asOf) ?? 1) > 0) continue;
-    if (q === "true" && ts !== undefined) definiteTimed.push({ obs, ts });
-    else undatedOrUnknown.push({ obs, ...(ts === undefined ? {} : { ts }) });
-  }
-  if (definiteTimed.length === 0) return { stateValue: null, blockedByUnknown: undatedOrUnknown.length > 0, tieIds: [] };
-
-  let maxTs = definiteTimed[0]!.ts;
-  for (const item of definiteTimed) if ((compareObservationInstants(item.ts, maxTs) ?? 0) > 0) maxTs = item.ts;
-
-  const blockedByUnknown = undatedOrUnknown.some((u) => u.ts === undefined || (compareObservationInstants(u.ts, maxTs) ?? 0) >= 0);
-  const atMax = definiteTimed.filter((item) => compareObservationInstants(item.ts, maxTs) === 0);
-  const supersededIds = new Set(atMax.flatMap((item) => (item.obs.supersedes_observation_id ? [item.obs.supersedes_observation_id] : [])));
-  const winners = atMax.filter((item) => !supersededIds.has(item.obs.observation_id));
-  if (winners.some((item) => item.obs.state_value === undefined)) return { stateValue: null, blockedByUnknown: true, tieIds: [] };
-  const uniqueValues = [...new Set(winners.map((item) => item.obs.state_value!))];
-  if (uniqueValues.length > 1) return { stateValue: null, blockedByUnknown: false, tieIds: winners.map((w) => w.obs.observation_id).sort() };
-  return { stateValue: blockedByUnknown ? null : uniqueValues[0]!, blockedByUnknown, tieIds: [] };
-}
-
 /** Finds the maximal observation timestamp <= as_of_iso (when set). */
 export function findMaxTimestamp(observations: readonly GroundedObservation[], contract: TaskContract): string | undefined {
   const asOf = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;

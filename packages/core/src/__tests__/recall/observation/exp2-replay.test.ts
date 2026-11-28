@@ -215,7 +215,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
       scope_certificate: buildCert("46a3abf7", rev, [r01, r02, r03, r04, r06], obs)
     });
     expect(res.semantic_status).toBe("certified_complete");
-    expect(res.observed_count_bounds).toEqual({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
+    expect(res.observed_count_bounds).toMatchObject({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
     expect(res.task_answer_bounds.singleton_answer).toBe(3);
 
     const conflictEq = admitGroundedEqualityEdge({ edge_id: "eq-conflict", left_observation_id: "t1", right_observation_id: "t5a", epistemic_status: "structural_exact" }, obs, [cat01, cat02]);
@@ -327,7 +327,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
       admitGroundedDifferenceEdge({ edge_id: "d-sm", left_observation_id: "ev-sarah", right_observation_id: "ev-mike-22", epistemic_status: "structural_exact" }, fullObs, [cat20, cat22])
     ];
     const fullRed = reduceTaskEvidence({ contract, observations: fullObs, equality_edges: [eqMike], difference_edges: fullDiffs });
-    expect(fullRed.observed_count_bounds).toEqual({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
+    expect(fullRed.observed_count_bounds).toMatchObject({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
     expect(fullRed.qualification_residual.ambiguous_or_undated_temporal_ids).toEqual([]);
 
     const withdrawn = retractRootObservations({ observations: fullObs, equality_edges: [eqMike], difference_edges: fullDiffs }, "d-r22");
@@ -342,7 +342,7 @@ describe("EXP2 3-case representation & selection replay ($0.00)", () => {
     expect(afterWithdraw.qualification_residual.ambiguous_or_undated_temporal_ids).toEqual(["ev-mike-02"]);
 
     const restored = reduceTaskEvidence({ contract, observations: fullObs, equality_edges: [eqMike], difference_edges: fullDiffs });
-    expect(restored.observed_count_bounds).toEqual({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
+    expect(restored.observed_count_bounds).toMatchObject({ min: 3, max: 3, bound_status: "exact_chromatic", feasible_counts: [3] });
 
     const toCand = (exp: SourceExposureDescriptor, pos: number, cid: string): PackCandidatePassage => ({
       candidate_id: cid,

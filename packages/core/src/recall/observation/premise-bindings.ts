@@ -9,7 +9,7 @@ export function normalizeBindingValue(value: string): string {
   return value.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/gu, "-");
 }
 
-export function readBinding(bindings: Readonly<VariableBindings> | undefined, key: string): string | undefined {
+function readBinding(bindings: Readonly<VariableBindings> | undefined, key: string): string | undefined {
   return bindings !== undefined && Object.hasOwn(bindings, key) ? bindings[key] : undefined;
 }
 

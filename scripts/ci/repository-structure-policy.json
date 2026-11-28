@@ -1115,14 +1115,14 @@
     {
       "specifier": "@do-soul/alaya-protocol",
       "path": "packages/protocol/src/index.ts",
-      "expected_count": 3365,
-      "expected_sha256": "faa9fb08a24c3b60810c527995c018795c81639cb5681dd0c346031a4cdc6b5b"
+      "expected_count": 3369,
+      "expected_sha256": "f0a41fa0aad17fbe516cbde0aead4552358944729b03b43fde2bf812f9fa9c12"
     },
     {
       "specifier": "@do-soul/alaya-graph-algorithms",
       "path": "packages/graph-algorithms/src/index.ts",
-      "expected_count": 24,
-      "expected_sha256": "f37d8d3c4b5f092db356640115eff9a5b3de921b35c6327fa43d02763d398679"
+      "expected_count": 16,
+      "expected_sha256": "619080c995b9f3f549ea7ebf221d3e1ae1523dd6f4bddc07284ef5394d2fa235"
     },
     {
       "specifier": "@do-soul/alaya-cjk-segmentation",
@@ -1133,8 +1133,8 @@
     {
       "specifier": "@do-soul/alaya-core",
       "path": "packages/core/src/index.ts",
-      "expected_count": 1109,
-      "expected_sha256": "e282511dad0ab2f994a21201fe51206b7602eb9cbb9467ec4cba9cd42b26c008"
+      "expected_count": 1065,
+      "expected_sha256": "1afd56f9e1e0fa4390a76d5cd536b801e556d1c403bbabdfda2168605686676e"
     },
     {
       "specifier": "@do-soul/alaya-engine-gateway",

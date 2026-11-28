@@ -150,6 +150,13 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
     };
 
     const pdReceipt = verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: pageDeltaWire });
+    const { scope_certificate: _certificate, ...openEvidence } = evidence;
+    const verifiedOpen = verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: pageDeltaWire, task_evidence: openEvidence });
+    expect(verifiedOpen).toMatchObject({
+      scope_status: "open",
+      evidence_synthesis: { confirmed_component_count: 2 },
+      operand_pins: [{ observation_id: "f-obs-1" }, { observation_id: "f-obs-2" }]
+    });
     const projectedPassage = projectPassageRecallResponse(pageDeltaWire);
     const psvReceipt = verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: projectedPassage, companion_wire: pageDeltaWire });
     expect(psvReceipt.semantic_status).toBe("certified_complete");
@@ -243,7 +250,10 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
     expect(verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: droppedFragPassage, companion_wire: pageDeltaWire }).dropped_or_stale_observation_ids).toContain("f-obs-2");
 
     const truncatedWire = { ...pageDeltaWire, results: pageDeltaWire.results.map((r, idx) => idx === 1 && r.target.kind === "source_evidence" && r.target.span !== undefined ? { ...r, content_preview: "dog ", target: { ...r.target, span: { ...r.target.span, content_end: 4, content_complete: false } } } : r) };
-    expect(verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: truncatedWire }).dropped_or_stale_observation_ids).toContain("f-obs-2");
+    const truncatedReceipt = verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: truncatedWire, task_evidence: openEvidence });
+    expect(truncatedReceipt.dropped_or_stale_observation_ids).toContain("f-obs-2");
+    expect(truncatedReceipt.evidence_synthesis?.confirmed_component_count).toBeLessThan(2);
+    expect(truncatedReceipt.operand_pins?.map(({ observation_id }) => observation_id)).not.toContain("f-obs-2");
 
     const brokenDeltaWire = { ...pageDeltaWire, results: pageDeltaWire.results.map((r, idx) => idx === 0 ? { ...r, source_disclosure: { v: 2 as const, "4": NOW } } : r) };
     expect(verifyDecodedDeliveryEvidence({ ...baseVerifyOpts, wire: brokenDeltaWire }).scope_status).toBe("open");

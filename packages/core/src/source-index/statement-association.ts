@@ -1,4 +1,4 @@
-import { statementEventIntervals } from "@do-soul/alaya-graph-algorithms";
+import { calendarLiteralPattern, parseAbsoluteTemporalWindow } from "@do-soul/alaya-graph-algorithms";
 import { EVIDENCE_CONDITION_LIMITS, hostOccurrenceIsMessage, sourceIndexNativeRootKey, SourceSemanticResourceExhausted, type EvidenceCondition, type HostOccurrence,
   type QuestionTimePreference, type SourceIndexLexicalCandidate, type SourceIndexQueryVector, type SourceIndexStatementWitnessRead,
   type SourceIndexTarget, type SourceSemanticResourceBudget, type SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
@@ -47,7 +47,11 @@ export function evidenceWindow(preference: QuestionTimePreference | undefined): 
  * with none stated, a session before the window violates (a reported event precedes its session), else unknown. */
 function keyTime(statement: string, session: number | null, window: EvidenceWindow): "satisfied" | "violated" | "unknown" {
   if (session === null) return "unknown";
-  const days = statementEventIntervals(statement, session);
+  const toUtcDay = (ms: number) => Math.floor(ms / 86_400_000) * 86_400_000;
+  const days = [...statement.matchAll(calendarLiteralPattern())].flatMap(([literal]) => {
+    const parsed = parseAbsoluteTemporalWindow(literal);
+    return parsed === null ? [] : [{ startDay: toUtcDay(parsed.startMs), endDay: toUtcDay(parsed.endMs) }];
+  });
   if (days.length > 0) return days.some(span => window.intervals.some(([from, to]) => span.startDay <= to && span.endDay >= from))
     ? "satisfied" : "violated";
   return session < window.earliest ? "violated" : "unknown";

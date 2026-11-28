@@ -9,11 +9,12 @@ import {
   evaluateComponentQualifications, evaluateSingleObservationDimensions, evaluateSingleObservationQualification,
   partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
+import { projectIdentityQuotient } from "./observation-identity-quotient.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
-import { hasScopedStateOperands, hasUnanchoredSupersession, isWithinLatestCutoff, resolveIntensiveStates } from "./task-state-reduction.js";
+import { hasUnanchoredSupersession, resolveIntensiveStates } from "./task-state-reduction.js";
 import {
   computeUtcCalendarDayDiff, mergeConsistentBindings, summarizePremiseJoin, type RelationalComponent
 } from "./verifiable-relational-algebra.js";
@@ -89,16 +90,13 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const earliest = activeTimeline[0] ?? null;
   const state = resolveIntensiveStates(components, eqEdges, contract, semanticStatus,
     (summary, obs) => ({ ...summary, ...representativeFields(obs, speakerFor(obs)) }));
-  const latest = contract.objective.kind === "latest" && (state.primary !== null || hasScopedStateOperands(observations, contract))
-    ? state.primary : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
-  const endpointDifference = contract.objective.kind !== "exact_count" &&
-    goals.some((goal) => goal.endpoint_order === 0) && goals.some((goal) => goal.endpoint_order === 1);
-  const extensiveSums = endpointDifference ? []
-    : groupExtensiveSums(components, diffEdges, scopeStatus === "exhausted_under_contract" && semanticStatus === "certified_complete");
-  const numericTerms = endpointDifference ? [] : selectNumericTerms(contract, observations, confirmed, extensiveSums);
+  const latest = state.resolutions.length > 0 ? state.primary : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
+  const extensiveSums = groupExtensiveSums(components, diffEdges,
+    scopeStatus === "exhausted_under_contract" && candidates.length === 0);
+  const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
-  const relation = summarizePremiseJoin(goals, components);
+  const relation = summarizePremiseJoin(contract, components);
   const evidence_synthesis: AuthoritativeEvidenceSynthesis = {
     task_revision: contract.task_revision, semantic_status: semanticStatus,
     confirmed_component_count: confirmed.length, candidate_unknown_component_count: candidates.length,
@@ -106,7 +104,10 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     candidate_components: candidates, disqualified_mentions: disqualified, chronological_timeline: timeline,
     ordered_state_revisions: state.revisions, intensive_state_resolutions: state.resolutions,
     latest_active_component: latest, earliest_active_component: earliest,
-    extensive_sums: extensiveSums, relational_join: relation?.summary ?? null,
+    extensive_sums: extensiveSums,
+    ...(contract.identity_sort === undefined ? {} : { identity_quotient: projectIdentityQuotient(contract.identity_sort,
+      observations.map((observation) => ({ observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx) }))) }),
+    relational_join: relation?.summary ?? null,
     numeric_component_sum: numericTerms.length >= 2 && Number.isFinite(numericTotal) ? numericTotal : null,
     numeric_component_terms: numericTerms, consecutive_date_deltas: computeConsecutiveDateDeltas(activeTimeline),
     span_days_earliest_to_latest: earliest?.effective_iso && latest?.effective_iso
@@ -140,7 +141,7 @@ function summarizeComponents(
   const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
   const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
   const superseded = new Set(observations.flatMap((obs) => obs.supersedes_observation_id !== undefined &&
-    qualifications.get(obs) === "true" && isWithinLatestCutoff(obs, contract) &&
+    qualifications.get(obs) === "true" &&
     !hasUnanchoredSupersession(obs, byId.get(obs.supersedes_observation_id)) ? [obs.supersedes_observation_id] : []));
   const components: RelationalComponent[] = [], disqualified: DisqualifiedMentionSummary[] = [];
   partitionObservationsByEquality(observations, eqEdges).forEach((group, index) => {
@@ -159,8 +160,7 @@ function summarizeComponents(
     if (viable.length === 0) return;
     const confirmed = viable.filter((obs) => qualifications.get(obs) === "true");
     const pool = confirmed.length > 0 ? confirmed : viable;
-    const withinCutoff = pool.filter((obs) => isWithinLatestCutoff(obs, contract));
-    const representative = selectRepresentative(withinCutoff.length > 0 ? withinCutoff : pool, superseded, contract.objective.kind === "latest");
+    const representative = selectRepresentative(pool, superseded);
     const mergedBindings = mergeConsistentBindings(viable);
     const goals = contract.premise_goals ?? [];
     const missingRequiredScopeOrOutput = goals.length > 0 && goals.every((goal) =>
@@ -219,7 +219,7 @@ function classifyDisqualification(obs: GroundedObservation, contract: TaskContra
 }
 
 function selectRepresentative(
-  group: readonly GroundedObservation[], superseded: ReadonlySet<string>, latest: boolean
+  group: readonly GroundedObservation[], superseded: ReadonlySet<string>
 ): GroundedObservation {
   const ranked = group.map((obs) => ({ obs, instant: resolveEffectiveObservationInstant(obs) }));
   ranked.sort((left, right) => {
@@ -230,7 +230,7 @@ function selectRepresentative(
       if (dated !== 0) return dated;
     } else {
       const time = compareObservationInstants(left.instant, right.instant) ?? 0;
-      if (time !== 0) return latest ? -time : time;
+      if (time !== 0) return time;
     }
     const completeness = (obs: GroundedObservation): number =>
       Number(obs.state_value !== undefined) + Number(obs.measure !== undefined) + Number(obs.temporal_reading.kind === "interval");

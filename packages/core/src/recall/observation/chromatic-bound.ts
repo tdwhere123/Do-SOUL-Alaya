@@ -35,34 +35,41 @@ export function buildReducedAdjacency(
   return adj;
 }
 
-/** Computes exact chi(G) for m <= 16 or greedy clique lower bound omega(G) for m > 16. */
+type ChromaticBound = Readonly<{
+  minDistinct: number;
+  boundStatus: "exact_chromatic" | "clique_lower_bound";
+  bound_precision: "exact_chromatic" | "witnessed_clique_lower_bound";
+  clique_vertices: readonly number[];
+}>;
+
+/** Exact coloring for small graphs, with a separate, explicitly witnessed clique lower bound. */
 export function computeChromaticLowerBound(
   adjacency: readonly (readonly number[])[],
   meter?: SourceSemanticResourceLedger
-): Readonly<{ minDistinct: number; boundStatus: "exact_chromatic" | "clique_lower_bound" }> {
+): ChromaticBound {
   const n = adjacency.length;
-  if (n <= 1) return { minDistinct: n, boundStatus: "exact_chromatic" };
-  const cliqueSize = greedyCliqueSize(adjacency);
-  if (n > EXACT_CHROMATIC_VERTEX_LIMIT) {
-    meter?.charge(n * n, n * 16, "greedy clique lower bound");
-    return { minDistinct: cliqueSize, boundStatus: "clique_lower_bound" };
+  meter?.charge(n * n, n * 16, "greedy clique lower bound");
+  const clique_vertices = greedyCliqueWitness(adjacency);
+  if (n > EXACT_CHROMATIC_VERTEX_LIMIT && clique_vertices.length < n) {
+    return { minDistinct: clique_vertices.length, boundStatus: "clique_lower_bound",
+      bound_precision: "witnessed_clique_lower_bound", clique_vertices };
   }
-  if (cliqueSize === n) return { minDistinct: n, boundStatus: "exact_chromatic" };
-  return { minDistinct: exactChromaticNumber(adjacency, cliqueSize, meter), boundStatus: "exact_chromatic" };
+  const minDistinct = clique_vertices.length === n ? n : exactChromaticNumber(adjacency, clique_vertices.length, meter);
+  return { minDistinct, boundStatus: "exact_chromatic", bound_precision: "exact_chromatic", clique_vertices };
 }
 
-function greedyCliqueSize(adjacency: readonly (readonly number[])[]): number {
+function greedyCliqueWitness(adjacency: readonly (readonly number[])[]): readonly number[] {
   const n = adjacency.length;
   const neighborSets = adjacency.map((list) => new Set(list));
   const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => adjacency[b]!.length - adjacency[a]!.length);
-  let best = 1;
+  let best: number[] = [];
   for (const seed of order) {
     const clique = [seed];
     for (const candidate of order) {
       if (candidate === seed) continue;
       if (clique.every((member) => neighborSets[member]!.has(candidate))) clique.push(candidate);
     }
-    if (clique.length > best) best = clique.length;
+    if (clique.length > best.length) best = clique;
   }
   return best;
 }
@@ -150,15 +157,15 @@ export function computeConservativeGraphBounds(params: Readonly<{
   contract: TaskContract;
   ctx: WorldEvalContext;
   meter?: SourceSemanticResourceLedger;
-}>): Readonly<{ minDistinct: number; maxDistinct: number; boundStatus: "exact_chromatic" | "clique_lower_bound" }> {
+}>): ChromaticBound & Readonly<{ maxDistinct: number; clique_witness_ids: readonly string[] }> {
   const { mayGroups, mustGroups, mustEval, mayDiff, deltaPairs, contract, ctx, meter } = params;
   const mayCompByObs = new Map<string, number>();
   mayGroups.forEach((grp, idx) => grp.forEach((o) => mayCompByObs.set(o.observation_id, idx)));
   const blocked = findBlockedConservativeMayComps(mayGroups, mayCompByObs, mayDiff, contract, ctx);
   const reps = pickConservativeLowerRepresentatives(mustEval, mayCompByObs, blocked, deltaPairs);
-  const { minDistinct, boundStatus } = computeChromaticLowerBound(buildReducedAdjacency(reps, deltaPairs), meter);
+  const bound = computeChromaticLowerBound(buildReducedAdjacency(reps, deltaPairs), meter);
   const maxDistinct = computeConservativeMaxDistinct(mayGroups, mustGroups, contract, ctx);
-  return { minDistinct, maxDistinct, boundStatus };
+  return { ...bound, maxDistinct, clique_witness_ids: bound.clique_vertices.map((vertex) => mustEval[reps[vertex]!]!.observation_ids[0]!) };
 }
 
 function findBlockedConservativeMayComps(

@@ -16,7 +16,7 @@ import {
   createTaskObservationSession,
   extractDiscourseTurnSignals,
   planTaskObservations,
-  rankDiscourseHypergraphNeighbors,
+  rankFieldSessionNeighbors,
   reduceTaskEvidence,
   requireHostSpan,
   SourceIndexAcquisition
@@ -28,7 +28,7 @@ import { templateBudget, templateStatement } from "../../source-index/source-tem
 import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observation Planner", () => {
-  it("promotes Q&A prompt-reply and compact anaphoric antecedent turns above uncoupled drift and beats degree-matched Shuffle", () => {
+  it("ranks interrogative reply turns and preserves bounded session distance", () => {
     const turns = new Map([
       ["anchor-prompt", extractDiscourseTurnSignals("anchor-prompt", "User: Joanna: Have you tried any new ice cream recipes?", 56)],
       ["anchor-flat", extractDiscourseTurnSignals("anchor-flat", "User: Joanna: I went to the park yesterday afternoon.", 54)],
@@ -41,7 +41,7 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
       { from_root_id: "anchor-prompt", to_root_id: "reply-gold", relation_kind: "next_round_in_session" as const, grade: 900 },
       { from_root_id: "reply-gold", to_root_id: "reply-2hop", relation_kind: "next_round_in_session" as const, grade: 900 }
     ];
-    const ranked = rankDiscourseHypergraphNeighbors({
+    const ranked = rankFieldSessionNeighbors({
       anchors: [
         { root_id: "anchor-flat", anchor_rank: 0, base_grade: 960 },
         { root_id: "anchor-prompt", anchor_rank: 1, base_grade: 960 }
@@ -65,12 +65,12 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
       anchors: [{ root_id: "turn-0", anchor_rank: 0 }],
       turns: new Map(), edges, exclude: new Set(["turn-0"]), limit: 10
     };
-    const sequence = rankDiscourseHypergraphNeighbors(input);
+    const sequence = rankFieldSessionNeighbors(input);
     expect(sequence.map(({ root_id, min_hop_distance }) => [root_id, min_hop_distance])).toEqual([
       ["turn-1", 1], ["turn-2", 2], ["turn-3", 3], ["turn-4", 4]
     ]);
     expect(sequence.map(({ grade }) => grade)).toEqual([850, 820, 790, 760]);
-    expect(rankDiscourseHypergraphNeighbors({ ...input, max_hops: 2 }).map(({ root_id }) => root_id))
+    expect(rankFieldSessionNeighbors({ ...input, max_hops: 2 }).map(({ root_id }) => root_id))
       .toEqual(["turn-1", "turn-2"]);
   });
 

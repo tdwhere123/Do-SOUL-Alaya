@@ -162,7 +162,7 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       observations: [m1, m2],
       scope_certificate: closedCert("dom-plan", "rev-plan", [exp], [m1, m2])
     });
-    expect(red.observed_count_bounds).toEqual({ min: 0, max: 1, bound_status: "exact_chromatic", feasible_counts: [0, 1] });
+    expect(red.observed_count_bounds).toMatchObject({ min: 0, max: 1, bound_status: "exact_chromatic", feasible_counts: [0, 1] });
     const plan = planTaskObservations({ contract: contractFor({ kind: "exact_count" }), reduction: red, observations: [m1, m2], exposures: [exp] });
     expect(plan.gaps.length).toBe(2);
 

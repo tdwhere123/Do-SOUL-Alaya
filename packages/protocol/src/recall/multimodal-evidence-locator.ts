@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { requirePositiveByteSpan, sourceByteSpanFields, sourcePinFields } from "./source-byte-span.js";
 import {
   BoundedIdSchema,
   NonNegativeFiniteNumberSchema,
@@ -8,11 +9,8 @@ import {
 
 export const TextUtf8SpanLocatorSchema = z.object({
   modality: z.literal("text_utf8_span"),
-  start_byte: NonNegativeIntSchema,
-  end_byte: NonNegativeIntSchema
-}).strict().superRefine((v, ctx) => {
-  if (v.end_byte <= v.start_byte) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "end_byte must be > start_byte", path: ["end_byte"] });
-});
+  ...sourceByteSpanFields
+}).strict().superRefine(requirePositiveByteSpan);
 export type TextUtf8SpanLocator = z.infer<typeof TextUtf8SpanLocatorSchema>;
 
 export const ImageCropLocatorSchema = z.object({
@@ -74,10 +72,7 @@ export const ProjectionFidelitySchema = z.enum(["lossless_exact", "lossy_with_ra
 export type ProjectionFidelity = z.infer<typeof ProjectionFidelitySchema>;
 
 export const MultimodalSourcePinSchema = z.object({
-  workspace_id: BoundedIdSchema.optional(),
-  root_id: BoundedIdSchema,
-  source_version: BoundedIdSchema,
-  content_digest: BoundedIdSchema,
+  ...sourcePinFields,
   expected_clock_rate_hz: z.number().finite().positive().optional(),
   expected_image_width: PositiveIntSchema.optional(),
   expected_image_height: PositiveIntSchema.optional(),

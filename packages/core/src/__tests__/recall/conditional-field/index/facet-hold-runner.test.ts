@@ -1,3 +1,4 @@
+import { explicitRelationProposal } from "../reference/explicit-relation.fixture.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryDimension, type Continuation, type InformationIndex, type RequestBudget } from "@do-soul/alaya-protocol";
 import type { StorageDatabase } from "@do-soul/alaya-storage";
@@ -66,7 +67,7 @@ describe("runner facet hold does not trap a truncated-open index", () => {
 function recall(readers: ObserverReaders, budget: RequestBudget, continuation: Continuation | null = null) {
   return runConditionalFieldRecallWithReceipt({
     workspace_id: WS,
-    query_text: QUERY,
+    query_text: QUERY, interpretation_proposal: explicitRelationProposal(QUERY),
     budget,
     result_kind_view: "memory_only",
     snapshot_id: SNAPSHOT_ID,

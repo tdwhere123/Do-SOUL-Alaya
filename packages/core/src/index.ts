@@ -105,7 +105,6 @@ export * from "./memory/object-keys/mint/mint.js";
 export * from "./memory/object-keys/write-service.js";
 export * from "./memory/object-keys/retrofit/retrofit.js";
 export * from "./semantic/open-semantic-factor-formation.js";
-export { RULE_BASED_EVIDENCE_FACT_FRAME_NORMALIZER_OPERATOR_ID, RULE_BASED_EVIDENCE_FACT_FRAME_PROPOSAL_NORMALIZER } from "@do-soul/alaya-protocol/node/source-frame";
 export * from "./tooling/extension-registry-service.js";
 export * from "./shared/file-path.js";
 export * from "./recall/runtime/global-memory-recall-port.js";
@@ -307,30 +306,15 @@ export {
 } from "./recall/observation/task-gap-operator.js";
 export { resolveEffectiveObservationInstant } from "./recall/observation/mention-component-contraction.js";
 export {
-  computeDirectionalPassageCursors,
-  mergePassageByteFragments,
-  type PassageByteFragment
-} from "./recall/observation/passage-fragment-merge.js";
-export {
   extractDiscourseTurnSignals,
-  rankDiscourseHypergraphNeighbors,
+  rankFieldSessionNeighbors,
   type DiscourseAnchorSeed,
   type DiscourseRoundEdge,
   type DiscourseTurnSignals,
-  type RankDiscourseHypergraphInput,
-  type RankedDiscourseNeighbor
-} from "./recall/observation/discourse-hypergraph-activation.js";
-export {
-  computeUtcCalendarDayDiff,
-  formatVerifiableEvidencePromptBlock,
-  synthesizeVerifiableAnswerSupport,
-  synthesizeVerifiableEvidenceSummary,
-  type ConsecutiveDateDelta,
-  type DisqualifiedMentionSummary,
-  type SynthesizeVerifiableEvidenceInput,
-  type SynthesizedComponentSummary,
-  type VerifiableEvidenceSynthesis
-} from "./recall/observation/verifiable-answer-synthesis.js";
+  type FieldSessionNavigationInput,
+  type FieldSessionNeighbor
+} from "./recall/conditional-field/engine/field-session-navigation.js";
+export { computeUtcCalendarDayDiff } from "./recall/observation/verifiable-relational-algebra.js";
 export {
   computeVersionedIntervalUnionBytes,
   selectJointIntervalUnionPack,
@@ -338,43 +322,6 @@ export {
   type SelectIntervalUnionPackInput
 } from "./recall/observation/interval-union-pack-selector.js";
 export {
-  computeVideoDecodeClosureCost,
-  solveGuillotineImageCropCover,
-  solveProperIntervalWindowCover,
-  solveQuadtreeImageCropCover,
-  solveVideoSegmentCover,
-  type Box2D,
-  type GuillotineCropCoverInput,
-  type ImageCropCoverResult,
-  type Interval1D,
-  type ProperIntervalCoverInput,
-  type ProperIntervalCoverResult,
-  type QuadtreeCropCoverInput,
-  type QuadtreeCropNode,
-  type VideoClosureCostInput,
-  type VideoClosureCostResult,
-  type VideoSegment,
-  type VideoSegmentCoverInput,
-  type VideoSegmentCoverResult
-} from "./recall/observation/multimodal-window-cover.js";
-export {
-  verifyMultimodalBundleSufficiency,
-  verifyOutOfTreeExplorationSafety,
-  type ExplorationSafetyViolation,
-  type MultimodalBundleVerificationResult,
-  type MultimodalObservationRequirement,
-  type OutOfTreeExplorationSafetyResult,
-  type VerifyMultimodalBundleInput
-} from "./recall/observation/multimodal-simulation-verifier.js";
-export {
   verifyDecodedDeliveryEvidence,
   type VerifyDecodedDeliveryEvidenceInput
 } from "./recall/observation/delivery-receipt-verifier.js";
-export {
-  completePackWithBudgetSlack,
-  resolveDeterministicSubjectMatch,
-  type CompletePackWithBudgetSlackInput,
-  type CompletePackWithBudgetSlackResult,
-  type ResolveDeterministicSubjectMatchInput,
-  type SubjectMatchDecision
-} from "./recall/observation/pack-budget-slack-completion.js";

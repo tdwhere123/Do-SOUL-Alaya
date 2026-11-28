@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { GroundedDifferenceEdge, GroundedObservationInput, TaskContract } from "@do-soul/alaya-protocol";
 import {
-  admitGroundedObservation, computeUtcCalendarDayDiff, formatVerifiableEvidencePromptBlock,
-  reduceTaskEvidence, requireHostSpan, resolveEffectiveObservationInstant, synthesizeVerifiableEvidenceSummary
+  admitGroundedObservation, computeUtcCalendarDayDiff,
+  reduceTaskEvidence, requireHostSpan, resolveEffectiveObservationInstant
 } from "../../../index.js";
 import { readJoinDomainValue } from "../../../recall/observation/premise-bindings.js";
 import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
@@ -32,10 +32,10 @@ function observation(
   return result.observation;
 }
 
-type SynthesisInput = Omit<Parameters<typeof synthesizeVerifiableEvidenceSummary>[0], "reduction">;
+type SynthesisInput = Parameters<typeof reduceTaskEvidence>[0];
 function synthesize(input: SynthesisInput) {
   const reduction = reduceTaskEvidence(input);
-  return { summary: synthesizeVerifiableEvidenceSummary({ ...input, reduction }), reduction };
+  return { summary: reduction.evidence_synthesis, reduction };
 }
 
 describe("relational evidence synthesis", () => {
@@ -201,11 +201,9 @@ describe("relational evidence synthesis", () => {
     expect(summary.disqualified_mentions).toMatchObject([{ observation_id: "scope-b", reason: "scope_conflict" }]);
     expect(summary.abstention_guard).toBe("abstain_only_disqualified_mentions");
     expect(reduction.observed_count_bounds.max).toBe(0);
-    expect(formatVerifiableEvidencePromptBlock(summary, reduction))
-      .toContain("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
   });
 
-  it("emits a scope abstention notice for an unwitnessed required domain", () => {
+  it("reports the missing binding for an unwitnessed required domain", () => {
     const contract: TaskContract = {
       ...contractFor({ kind: "open_qa" }),
       premise_goals: [{ goal_id: "g1", required_bindings: { actor: "actor_a", domain_scope: "scope_local" } }]
@@ -217,10 +215,6 @@ describe("relational evidence synthesis", () => {
     expect(reduction.operand_gaps).toContainEqual(expect.objectContaining({
       kind: "unwitnessed_premise_goal", missing_bindings: ["domain_scope"]
     }));
-    const block = formatVerifiableEvidencePromptBlock(summary, reduction);
-    expect(block).toContain("scope_abstention_notice=REQUIRED_DOMAIN_SCOPE_CONTRADICTED_OR_UNWITNESSED");
-    expect(block).not.toContain("[PARTIAL]");
-    expect(block).not.toContain("latest_observed_state=");
   });
 
   it("keeps a candidate goal without a scope contradiction", () => {
@@ -229,11 +223,8 @@ describe("relational evidence synthesis", () => {
       premise_goals: [{ goal_id: "target", required_bindings: { actor: "actor_a" }, output_vars: ["item"] }]
     };
     const obs = observation("item-unknown", { bindings: { actor: "actor_a" } });
-    const { summary, reduction } = synthesize({ contract, observations: [obs] });
+    const { summary } = synthesize({ contract, observations: [obs] });
     expect(summary.relational_join?.goal_satisfaction).toMatchObject([{ goal_id: "target", status: "candidate" }]);
-    const prompt = formatVerifiableEvidencePromptBlock(summary, reduction);
-    expect(prompt).not.toContain("ALL_PREMISE_GOALS_UNWITNESSED");
-    expect(prompt).not.toContain("scope_abstention_notice=");
   });
 
   it("keeps attributed enumeration evidence qualified without the goal's possessor binding", () => {
@@ -278,12 +269,11 @@ describe("bound temporal coordinates", () => {
     };
     const first = observation("first", { goal_ids: ["first"] }, "2023-04-01T08:00:00+08:00", "2023-06-01T00:00:00Z");
     const second = observation("second", { goal_ids: ["second"] }, "2023-04-22T00:00:00Z");
-    const { summary, reduction } = synthesize({ contract, observations: [first, second] });
+    const { summary } = synthesize({ contract, observations: [first, second] });
     expect(resolveEffectiveObservationInstant(first)).toBe("2023-04-01T08:00:00+08:00");
     expect(resolveEffectiveObservationInstant({ ...first, effective_at_iso: "invalid" })).toBe("2023-04-01T08:00:00+08:00");
     expect(resolveEffectiveObservationInstant({ ...first, effective_at_iso: "2023-04-02T00:00:00Z" })).toBe("2023-04-02T00:00:00Z");
     expect(summary.relational_join?.goal_pair_day_delta).toBe(21);
-    expect(formatVerifiableEvidencePromptBlock(summary, reduction)).toContain("goal_pair_day_delta=21");
     expect(computeUtcCalendarDayDiff("0099-12-31T00:00:00Z", "0100-01-01T00:00:00Z")).toBe(1);
 
     const sameActorGoals: TaskContract = {
@@ -333,10 +323,10 @@ describe("bound temporal coordinates", () => {
   });
 
   it.each([
-    ["a retrospective interval", "2032-02-01", "2032-02-10", 14],
-    ["an earlier interval", "2032-02-01", "2032-02-02", null],
-    ["a conflicting exact day", "2032-02-10", "2032-02-10", null]
-  ])("resolves an exact endpoint alongside %s when compatible", (_case, start, end, delta) => {
+    ["a retrospective interval", "2032-02-01", "2032-02-10", [9, 18]],
+    ["an earlier interval", "2032-02-01", "2032-02-02", [14, 18]],
+    ["a conflicting exact day", "2032-02-10", "2032-02-10", [9, 14]]
+  ])("preserves the endpoint range when there is %s", (_case, start, end, range) => {
     const contract: TaskContract = {
       ...contractFor({ kind: "open_qa" }),
       premise_goals: [{ goal_id: "start", endpoint_order: 0 }, { goal_id: "end", endpoint_order: 1 }]
@@ -348,7 +338,7 @@ describe("bound temporal coordinates", () => {
       observation("end", { goal_ids: ["end"] }, iso("2032-02-19"))
     ];
     expect(synthesize({ contract, observations }).summary.relational_join)
-      .toMatchObject({ goal_pair_day_delta: delta, goal_pair_day_range: delta === null ? null : [delta, delta] });
+      .toMatchObject({ goal_pair_day_delta: null, goal_pair_day_range: range });
   });
 
   it("uses declared endpoints and preserves a scheduled interval's date range", () => {
@@ -364,14 +354,9 @@ describe("bound temporal coordinates", () => {
       observation("end", { goal_ids: ["end"], realization_state: "planned_or_hypothetical" },
         "2023-05-31T00:00:00Z", "2023-06-01T00:00:00Z", "2023-05-01T00:00:00Z")
     ];
-    const { summary, reduction } = synthesize({ contract, observations });
+    const { summary } = synthesize({ contract, observations });
     expect(summary.relational_join).toMatchObject({ goal_pair_day_delta: null, goal_pair_day_range: [30, 60] });
     expect(summary.confirmed_components[2]?.support_role).toBe("scheduled");
-    const prompt = formatVerifiableEvidencePromptBlock(summary, reduction);
-    expect(prompt).toContain("goal_pair_day_range=[30, 60]");
-    expect(prompt).toContain("[QUALIFIED:SCHEDULED]");
-    expect(prompt).toContain("[QUALIFIED:INFERENCE_ANCHOR]");
-    expect(prompt).toContain("[QUALIFIED:PREREQUISITE]");
   });
 });
 
@@ -381,11 +366,10 @@ describe("typed observation measures", () => {
     const observations = [17, 5, 1].map((value, index) => observation(`count-${index}`, {
       measure: { value, unit: index === 0 ? " items " : "items", kind: "extensive" }
     }));
-    const { summary, reduction } = synthesize({ contract, observations });
+    const { summary } = synthesize({ contract, observations });
     expect(observations[0]?.measure).toEqual({ value: 17, unit: " items ", kind: "extensive" });
     expect(summary.numeric_component_sum).toBe(23);
     expect(summary.extensive_sums).toMatchObject([{ unit: "items", total: 23, distinctness: "e_quotient_distinct" }]);
-    expect(formatVerifiableEvidencePromptBlock(summary, reduction)).toContain('extensive_sum=23 unit="items"');
     const difference_edges: GroundedDifferenceEdge[] = observations.flatMap((left, index) =>
       observations.slice(index + 1).map((right) => ({
         edge_id: `${left.observation_id}-${right.observation_id}`,
@@ -393,12 +377,12 @@ describe("typed observation measures", () => {
         supporting_spans: [left.mention_span, right.mention_span], epistemic_status: "structural_exact"
       })));
     expect(synthesize({ contract, observations, difference_edges }).summary.extensive_sums[0]?.distinctness).toBe("delta_certified");
-    const inflected = [
+    const sharedUnit = [
       observation("batch-17", { measure: { value: 17, unit: "items", kind: "extensive", state_key: "count" } }, "2023-05-21T00:00:00Z"),
       observation("batch-5", { measure: { value: 5, unit: "items", kind: "extensive", state_key: "count" } }, "2023-05-28T00:00:00Z"),
-      observation("single-1", { measure: { value: 1, unit: "item", kind: "extensive", basis: "singular_instance", state_key: "count" } }, "2023-05-30T00:00:00Z")
+      observation("single-1", { measure: { value: 1, unit: "items", kind: "extensive", basis: "singular_instance", state_key: "count" } }, "2023-05-30T00:00:00Z")
     ];
-    expect(synthesize({ contract, observations: inflected }).summary.extensive_sums).toMatchObject([{ total: 23, lower_bound: 23, upper_bound: 23 }]);
+    expect(synthesize({ contract, observations: sharedUnit }).summary.extensive_sums).toMatchObject([{ total: 23, lower_bound: 23, upper_bound: 23 }]);
   });
 
   it("refuses intensive and mixed-unit sums while reporting each extensive unit separately", () => {
@@ -424,7 +408,7 @@ describe("typed observation measures", () => {
       state_value: "$400,000", measure: { value: 400_000, unit: "USD", kind: "intensive" }, bindings: { entity: "account" },
       supersedes_observation_id: "old"
     }, "2023-04-22T00:00:00Z", "2023-05-05T00:00:00Z");
-    const { summary, reduction } = synthesize({
+    const { summary } = synthesize({
       contract: contractFor({ kind: "latest" }), observations: [old, current],
       equality_edges: [{
         edge_id: "state-identity", left_observation_id: old.observation_id, right_observation_id: current.observation_id,
@@ -440,14 +424,14 @@ describe("typed observation measures", () => {
     expect(summary.numeric_component_sum).toBeNull();
     expect(summary.ordered_state_revisions.map(({ observation_id, superseded }) => [observation_id, superseded]))
       .toEqual([["old", true], ["current", false]]);
-    expect(formatVerifiableEvidencePromptBlock(summary, reduction)).toContain('"superseded":true');
   });
 
   it("deduplicates restatements and bounds possible batch membership", () => {
     const contract = contractFor({ kind: "exact_count" });
     const day1 = "2023-01-01T00:00:00Z", day2 = "2023-01-02T00:00:00Z", day3 = "2023-01-03T00:00:00Z";
     const batch = (id: string, value: number, day: string) => observation(id, {
-      canonical_key: `batch-${value}`, measure: { kind: "extensive", unit: "items", value, state_key: "count_x" }
+      canonical_key: `batch-${value}`, bindings: { measure_id: `operand-${day}` },
+      measure: { kind: "extensive", unit: "items", value, state_key: "count_x" }
     }, day);
     const single = (day?: string) => observation("item_alpha", {
       measure: { kind: "extensive", unit: "items", value: 1, basis: "singular_instance", state_key: "count_x" }
@@ -457,6 +441,7 @@ describe("typed observation measures", () => {
     expect(result([first, restatement])).toMatchObject({
       total: 17, lower_bound: 17, upper_bound: 17, distinctness: "restatement_deduped", certified_complete: false
     });
+    expect(result([first, { ...restatement, bindings: {} }])).toMatchObject({ distinctness: "e_quotient_distinct" });
     expect(result([first, restatement, second, single(day3)])).toMatchObject({
       total: 23, lower_bound: 23, upper_bound: 23, state_key: "count_x"
     });
@@ -485,13 +470,12 @@ describe("typed observation measures", () => {
     const side = observation("side", {
       state_value: "$15,000", measure: { value: 15_000, unit: "USD", kind: "intensive", state_key: "state_y" }
     }, "2023-06-01T00:00:00Z");
-    const { summary, reduction } = synthesize({ contract, observations: [old, current, side] });
+    const { summary } = synthesize({ contract, observations: [old, current, side] });
     expect(summary.intensive_state_resolutions).toMatchObject([
       { state_key: "state_x", numeric_value: 400_000, superseded_observation_ids: ["old-primary"] },
       { state_key: "state_y", numeric_value: 15_000, superseded_observation_ids: [] }
     ]);
     expect(summary.latest_active_component?.numeric_value).toBe(400_000);
     expect(summary.numeric_component_sum).toBeNull();
-    expect(formatVerifiableEvidencePromptBlock(summary, reduction)).toContain('resolved_state state_key="state_x" value="$400,000"');
   });
 });

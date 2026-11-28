@@ -11,15 +11,16 @@ import { validateScopeCertificate, type ScopeValidation } from "./dred-evidence-
 import { addRelationRetractionGuards, collectEvidenceGuards, evalGuard, evalGuard3, prepareGuardWorldModel, type GuardWorldModel } from "./guard-model.js";
 import {
   evaluateComponentQualifications, evaluateSingleObservationQualification, evaluateTemporalReading,
-  evaluateWorldLatest, findMaxTimestamp, hasStructuralSubgraphConflict,
+  findMaxTimestamp, hasStructuralSubgraphConflict,
   partitionObservationsByEquality, type ComponentEvaluation, type WorldEvalContext
 } from "./mention-component-contraction.js";
+import { projectIdentityQuotient } from "./observation-identity-quotient.js";
 import {
   inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals
 } from "./physical-interval-coverage.js";
 import { assembleEvidenceSynthesis, emptyConflictSynthesis } from "./task-evidence-synthesis.js";
-import { evaluateScopedLatest, hasScopedStateOperands } from "./task-state-reduction.js";
+import { evaluateScopedLatest } from "./task-state-reduction.js";
 import { hasInformativeTaskAnswerBound, resolveObjectiveAnswer, syncScopeStatusAssumption } from "./task-answer-resolution.js";
 import { findUnopenedMatchingDirectoryClues, type DirectoryClueEntry } from "./task-gap-operator.js";
 
@@ -50,6 +51,7 @@ type WorldOutcome = Readonly<{
   min: number;
   max: number;
   bound_status: "exact_chromatic" | "clique_lower_bound";
+  clique_witness_ids: readonly string[];
   has_unresolved_tentative_conflict: boolean;
   canonical_set: readonly string[] | null;
   latest_state: string | null;
@@ -192,19 +194,26 @@ function evaluateExactWorld(
   const deltaPairs = buildComponentDeltaPairs(compEval, activeDiff);
   const detIndices = compEval.map((c, idx) => (c.qualification === "true" ? idx : -1)).filter((idx) => idx >= 0);
   const posIndices = compEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
-  const { minDistinct, boundStatus } = computeChromaticLowerBound(buildReducedAdjacency(detIndices, deltaPairs), meter);
+  const identity = worldIdentityProjection(observations, contract, ctx);
+  const bound = identity === undefined ? computeChromaticLowerBound(buildReducedAdjacency(detIndices, deltaPairs), meter) : undefined;
+  const minDistinct = identity?.observed_count_range[0] ?? bound!.minDistinct;
+  const maxDistinct = identity?.observed_count_range[1] ?? posIndices.length;
+  const cliqueWitnessIds = identity?.witnessed.map((row) => row.observation_ids[0]!) ??
+    bound!.clique_vertices.map((vertex) => compEval[detIndices[vertex]!]!.observation_ids[0]!);
   const hasUnknown = compEval.some((c) => c.qualification === "unknown");
-  const maxDistinct = posIndices.length;
-
   let canonicalSet: readonly string[] | null = null;
-  if (!hasUnknown && minDistinct === maxDistinct && !detIndices.some((idx) => compEval[idx]!.has_distinct_member_canonical_keys)) {
-    canonicalSet = detIndices.map((idx) => compEval[idx]!.canonical_key).sort();
+  if (!hasUnknown && minDistinct === maxDistinct) {
+    if (identity !== undefined) canonicalSet = identity.witnessed.map(({ key }) => key);
+    else if (!detIndices.some((idx) => compEval[idx]!.has_distinct_member_canonical_keys)) {
+      canonicalSet = detIndices.map((idx) => compEval[idx]!.canonical_key).sort();
+    }
   }
   const latest = reduceWorldLatest(observations, activeEq, contract, ctx);
   return {
     min: minDistinct,
     max: maxDistinct,
-    bound_status: boundStatus,
+    bound_status: bound?.boundStatus ?? "exact_chromatic",
+    clique_witness_ids: cliqueWitnessIds,
     has_unresolved_tentative_conflict: false,
     canonical_set: canonicalSet,
     latest_state: latest.stateValue,
@@ -233,15 +242,17 @@ function evaluateConservativeWorld(
 
   const mayGroups = partitionObservationsByEquality(observations, mayEq);
   const deltaPairs = buildComponentDeltaPairs(mustEval, mustDiff);
-  const { minDistinct, maxDistinct, boundStatus } = computeConservativeGraphBounds({
+  const identity = worldIdentityProjection(observations, contract, ctx);
+  const bound = identity === undefined ? computeConservativeGraphBounds({
     mayGroups, mustGroups, mustEval, mayDiff, deltaPairs, contract, ctx, meter
-  });
+  }) : undefined;
   const posIndices = mustEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
   const latest = reduceWorldLatest(observations, mustEq, contract, ctx);
   return {
-    min: minDistinct,
-    max: maxDistinct,
-    bound_status: boundStatus,
+    min: identity?.observed_count_range[0] ?? bound!.minDistinct,
+    max: identity?.observed_count_range[1] ?? bound!.maxDistinct,
+    bound_status: bound?.boundStatus ?? "exact_chromatic",
+    clique_witness_ids: identity?.witnessed.map((row) => row.observation_ids[0]!) ?? bound!.clique_witness_ids,
     has_unresolved_tentative_conflict: mustEval.some((c) => c.has_tentative_conflict),
     canonical_set: null,
     latest_state: latest.stateValue,
@@ -252,10 +263,16 @@ function evaluateConservativeWorld(
   };
 }
 
+function worldIdentityProjection(observations: readonly GroundedObservation[], contract: TaskContract, ctx: WorldEvalContext) {
+  if (contract.identity_sort === undefined) return undefined;
+  return projectIdentityQuotient(contract.identity_sort, observations.map((observation) => ({
+    observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx)
+  })));
+}
+
 function reduceWorldLatest(
   observations: readonly GroundedObservation[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract, ctx: WorldEvalContext
-): ReturnType<typeof evaluateWorldLatest> {
-  if (!hasScopedStateOperands(observations, contract)) return evaluateWorldLatest(observations, contract, ctx);
+): ReturnType<typeof evaluateScopedLatest> {
   const entries = observations.flatMap((obs) => {
     const qualification = evaluateSingleObservationQualification(obs, contract, ctx);
     return qualification === "false" ? [] : [{ obs, qualification }];
@@ -290,6 +307,7 @@ function assembleFinalReduction(
   const minCount = Math.min(...outcomes.map((o) => o.min));
   const maxCount = Math.max(...outcomes.map((o) => o.max));
   const allExactChromatic = outcomes.every((o) => o.bound_status === "exact_chromatic");
+  const sharedClique = outcomes[0]!.clique_witness_ids.filter((id) => outcomes.every((outcome) => outcome.clique_witness_ids.includes(id)));
   const hasTentative = outcomes.some((o) => o.has_unresolved_tentative_conflict);
   const feasibleCounts = exactFeasible && allExactChromatic && !hasTentative ? computeFeasibleCountsUnion(outcomes) : undefined;
   const hasPendingReads = unreadSpanCount > 0 || unopenedClueCount > 0;
@@ -313,6 +331,8 @@ function assembleFinalReduction(
     guard_evaluation_mode: guardModel.mode,
     observed_count_bounds: {
       min: minCount, max: maxCount, bound_status: allExactChromatic ? "exact_chromatic" : "clique_lower_bound",
+      bound_precision: allExactChromatic ? "exact_chromatic" : "witnessed_clique_lower_bound",
+      ...(sharedClique.length === 0 ? {} : { clique_witness_ids: sharedClique }),
       ...(feasibleCounts === undefined ? {} : { feasible_counts: feasibleCounts })
     },
     task_answer_bounds: answer.bounds,
@@ -348,7 +368,7 @@ function filterVisibleEvidence(
   return { observations: visibleObs, eqEdges: visibleEq, diffEdges: visibleDiff, constraints: visibleConstraints, hasUncovered };
 }
 
-export function buildComponentDeltaPairs(
+function buildComponentDeltaPairs(
   components: readonly Pick<ComponentEvaluation, "observation_ids">[], activeDiff: readonly GroundedDifferenceEdge[]
 ): Set<string> {
   const compIdxByObs = new Map<string, number>();
@@ -436,7 +456,7 @@ function conflictReduction(taskRevision: string, guardMode: TaskEvidenceReductio
     semantic_status: "model_conflict",
     has_informative_bound: false,
     guard_evaluation_mode: guardMode,
-    observed_count_bounds: { min: 0, max: 0, bound_status: "exact_chromatic", feasible_counts: [] },
+    observed_count_bounds: { min: 0, max: 0, bound_status: "exact_chromatic", bound_precision: "exact_chromatic", feasible_counts: [] },
     task_answer_bounds: { min: 0, max: 0 },
     scope_status: scopeStatus,
     certificate_assumptions: assumptions,

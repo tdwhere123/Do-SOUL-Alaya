@@ -5,7 +5,7 @@ import {
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 import {
-  joinDomainValues, observationDayWindow, selectEndpointGoals, type GoalRelation, type RelationalComponent
+  observationDayWindow, selectEndpointGoals, type GoalRelation, type RelationalComponent
 } from "./verifiable-relational-algebra.js";
 
 type DistributiveOmit<T, Keys extends PropertyKey> = T extends unknown ? Omit<T, Keys> : never;
@@ -91,18 +91,17 @@ function joinCounterpartObligations(relations: readonly GoalRelation[]): Operand
   const result: OperandObligation[] = [];
   for (const target of relations) {
     for (const joinVar of target.join_vars) {
-      const seen = new Set(target.rows.filter((row) => row.status === "witnessed").flatMap((row) => joinDomainValues(row, joinVar)));
+      const seen = new Set(target.rows.filter((row) => row.status === "witnessed").map((row) => row.bindings[joinVar]));
       for (const witness of relations) {
         if (witness === target || !witness.join_vars.includes(joinVar)) continue;
         const missing = new Map<string, Set<string>>();
         for (const row of witness.rows) {
           if (row.status !== "witnessed") continue;
-          const values = joinDomainValues(row, joinVar);
-          const primary = values[0];
-          if (primary === undefined || values.some((value) => seen.has(value))) continue;
-          const witnesses = missing.get(primary) ?? new Set<string>();
+          const value = row.bindings[joinVar];
+          if (value === undefined || seen.has(value)) continue;
+          const witnesses = missing.get(value) ?? new Set<string>();
           for (const id of row.observation_ids) witnesses.add(id);
-          missing.set(primary, witnesses);
+          missing.set(value, witnesses);
         }
         for (const [value, witnesses] of missing) {
           result.push({
