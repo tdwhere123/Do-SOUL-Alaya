@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -49,9 +49,32 @@ describe("manifest-qa items and held-out", () => {
       .map((item) => item.question_id)).toEqual(["p1"]);
   });
 
-  it("refuses held-out snapshot path tokens", () => {
+  it("refuses held-out snapshot path tokens including symlinked paths before creating cache or out dirs", async () => {
     expect(() => assertNotHeldOut("/tmp/source-access/snap.sqlite")).toThrow(/held-out/);
     expect(() => assertNotHeldOut("/tmp/recall-baseline-parity/x.db")).toThrow(/held-out/);
+
+    const root = mkdtempSync(join(tmpdir(), "manifest-qa-heldout-"));
+    roots.push(root);
+    const hiddenHeldOut = join(root, "source-access-vault");
+    mkdirSync(hiddenHeldOut, { recursive: true });
+    const fakeSnap = join(hiddenHeldOut, "source-index.sqlite");
+    writeFileSync(fakeSnap, "sqlite");
+    const benignAlias = join(root, "benign-link");
+    symlinkSync(hiddenHeldOut, benignAlias);
+
+    expect(() => assertNotHeldOut(join(benignAlias, "source-index.sqlite"))).toThrow(/held-out/);
+
+    const manifestPath = join(root, "manifest.json");
+    const chainCfgPath = join(root, "chain.json");
+    writeFileSync(chainCfgPath, JSON.stringify({ snapshot_path: join(benignAlias, "source-index.sqlite") }));
+    writeFileSync(manifestPath, JSON.stringify({
+      items: [{ question_id: "q-held", question: "Q?", gold_answer: "A", chain_config_path: chainCfgPath }]
+    }));
+    const outDir = join(root, "never-created-out");
+    const cacheFile = join(root, "never-created-cache.sqlite");
+    expect(await runCli(["manifest-qa", "--manifest", manifestPath, "--out", outDir, "--cache-sqlite", cacheFile])).toBe(2);
+    expect(existsSync(outDir)).toBe(false);
+    expect(existsSync(cacheFile)).toBe(false);
   });
 });
 

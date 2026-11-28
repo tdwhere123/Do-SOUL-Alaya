@@ -206,7 +206,8 @@ async function deliverBenchRecallResponse(
     deliveryId,
     results,
     recallResult,
-    invoke.budget
+    invoke.budget,
+    opts.task_evidence
   );
   return {
     ...response,
@@ -393,7 +394,11 @@ async function recordBenchRecallDelivery(
   results: readonly MemorySearchResult[],
   recallResult: BenchRecallServiceResult
 ): Promise<string> {
-  const deliveryId = `delivery_${randomUUID()}`;
+  const receiptId = recallResult.execution_receipt?.task_delivery_receipt?.delivery_id;
+  const rawIssuedId = receiptId ?? recallResult.issued_delivery_id;
+  const deliveryId = rawIssuedId !== undefined
+    ? (rawIssuedId.startsWith("delivery_") ? rawIssuedId : `delivery_${rawIssuedId}`)
+    : `delivery_${randomUUID()}`;
   const deliveredObjects = dedupeDeliveredObjects([
     ...results.flatMap((result) => result.object_id === undefined
       ? []

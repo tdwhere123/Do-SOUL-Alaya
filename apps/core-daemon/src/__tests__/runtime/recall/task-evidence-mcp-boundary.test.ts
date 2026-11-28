@@ -496,6 +496,34 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         });
         const openParsed = SoulRecallPassageResponseSchema.parse(openRaw);
         expect(openParsed.task_delivery_receipt?.scope_status).toBe("open");
+
+        // Explicit empty authorized_inventory_pins: [] on a nonempty container must fail closed -> open
+        const emptyPinsRaw = await callSoulRecall(client, {
+          ...capableRecallConsumerDeclaration(),
+          query: "Session batch Ledger Vault",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 4,
+          response_view: "passage",
+          task_evidence: {
+            mode: "select",
+            contract: makeContract({
+              task_revision: "rev-closed-1",
+              objective: { kind: "exact_count" },
+              declared_scope: {
+                domain_id: "fixed-audit",
+                scope_kind: "frozen_authorized_subset",
+                authorized_inventory_pins: []
+              },
+              query_tokens: ["Session", "batch", "Ledger", "Vault"]
+            }),
+            observations: [obs0, obs1],
+            difference_edges: [diffClosed]
+          }
+        });
+        const emptyPinsParsed = SoulRecallPassageResponseSchema.parse(emptyPinsRaw);
+        expect(emptyPinsParsed.task_delivery_receipt?.scope_status).toBe("open");
       });
     });
   });
@@ -735,6 +763,45 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         expect(openResult.isError).toBeUndefined();
         const opened = SoulOpenPointerResponseSchema.parse((openResult.structuredContent as { output: unknown }).output);
         expect(opened.content.content).toContain("Voucher batch date");
+
+        // Evicting Page-1 in-field r0 in favor of out-of-field r1 under max_results=1 keeps Page-2 continuation valid and delivers evicted r0
+        const evictPage1Raw = await callSoulRecall(client, {
+          ...capableRecallConsumerDeclaration(),
+          query: "Harbor Labs initial batch voucher",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 1,
+          task_evidence: {
+            mode: "select",
+            contract: makeContract({
+              task_revision: "rev-split-1",
+              objective: { kind: "exact_count" },
+              declared_scope: { domain_id: "split-conv", scope_kind: "open_corpus" },
+              query_tokens: ["Harbor", "Labs", "Voucher", "batch", "date"]
+            }),
+            observations: [obs1],
+            max_observation_steps: 3
+          }
+        }, getLastErr);
+        const evictPage1 = SoulMemorySearchResponseSchema.parse(evictPage1Raw);
+        expect(evictPage1.results).toHaveLength(1);
+        expect(evictPage1.results[0]?.content_preview).toContain("Voucher batch date");
+        expect(evictPage1.index?.continuation).not.toBeNull();
+
+        const resumedPage2Raw = await callSoulRecall(client, {
+          ...capableRecallConsumerDeclaration(),
+          query: "Harbor Labs initial batch voucher",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 1,
+          continuation: evictPage1.index!.continuation
+        }, getLastErr);
+        const resumedPage2 = SoulMemorySearchResponseSchema.parse(resumedPage2Raw);
+        expect(resumedPage2.index?.completeness.logical_index).not.toBe("invalidated");
+        expect(resumedPage2.results).toHaveLength(1);
+        expect(resumedPage2.results[0]?.content_preview).toContain("Harbor Labs archived");
       });
     });
   }, 30_000);

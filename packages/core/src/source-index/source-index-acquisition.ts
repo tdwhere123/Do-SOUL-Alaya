@@ -11,9 +11,9 @@ import {
 } from "@do-soul/alaya-protocol";
 import { createValidatedCosineBatchScorer, isFiniteNonzeroVector } from "../embedding-recall/helpers.js";
 import { CoreError } from "../shared/errors.js";
-import { agreedQuestionTimeHeadPrefix, collectQuestionTimeIndexMembers, createDualLaneVectorCursor, hasPendingVectorCandidate, interleaveThreeWayIndexMembers,
-  preferQuestionTime, rankOverflowVectorCandidates, recordOverflowVectorCandidate, recordedQuestionTime, takeDualLaneVectorCandidate,
-  type DualLaneVectorCursor, type QuestionTimeIndexMemberPrefix, type ScoredVectorRoot, type SourcePreferenceRetention } from "./question-time-preference.js";
+import { agreedQuestionTimeHeadPrefix, collectQuestionTimeIndexMembers, interleaveThreeWayIndexMembers,
+  preferQuestionTime, rankOverflowVectorCandidates, recordOverflowVectorCandidate, recordedQuestionTime,
+  type QuestionTimeIndexMemberPrefix, type ScoredVectorRoot, type SourcePreferenceRetention } from "./question-time-preference.js";
 import { validateInput, WITNESSED_SOURCE_INDEX_ROOT_CEILING } from "./source-index-acquisition-input.js";
 import { collapseStatementCandidates, evidenceWindow, StatementKeyRetention, quoteStatementAssociation, type EvidenceDemands,
   type StatementAssociation } from "./statement-association.js";
@@ -38,7 +38,6 @@ type AcquisitionCapture = Readonly<{
   view: "original" | "hint"; grouped: boolean; retained: SourceSemanticNominationOccurrence[];
   progress: { lexical: number; vector: number }; associate?: EvidenceDemands;
   preferenceRetention?: SourcePreferenceRetention; observationSourceId?: string; indexMembers?: number;
-  dualLaneVector?: boolean;
 }>;
 
 /** Snapshot nomination coordinator. prepareQuery runs before the caller-owned read snapshot;
@@ -101,13 +100,13 @@ export class SourceIndexAcquisition {
    */
   public nominateWithWitness(input: SourceIndexAcquisitionInput, admitScope: SourceIndexScopeAdmission,
     view: "original" | "hint" = "original", observer?: SourceIndexAcquisitionObserver, associate?: EvidenceDemands,
-    preferenceRetention?: SourcePreferenceRetention, observationSourceId?: string, indexMembers = 0, dualLaneVector = false) {
+    preferenceRetention?: SourcePreferenceRetention, observationSourceId?: string, indexMembers = 0) {
     validateInput(input, admitScope, WITNESSED_SOURCE_INDEX_ROOT_CEILING);
     const retained: SourceSemanticNominationOccurrence[] = [];
     const query = new AcquisitionQuery(this.repository, this.sha256, input, admitScope, undefined,
       observer, { view, grouped: false, retained, progress: { lexical: 0, vector: 0 }, associate: view === "original" ? associate : undefined,
         ...(view === "original" && preferenceRetention !== undefined ? { preferenceRetention } : {}), observationSourceId,
-        indexMembers: view === "original" ? indexMembers : 0, dualLaneVector: view === "original" && dualLaneVector });
+        indexMembers: view === "original" ? indexMembers : 0 });
     const result = query.run();
     return { result, witness: retained, ...(indexMembers > 0 && view === "original" ? { index_members: query.indexMembers } : {}),
       ...(query.questionTimeOrder === undefined ? {}
@@ -194,7 +193,7 @@ class AcquisitionQuery {
 
   run(captureOnly = false): SourceIndexAcquisitionResult {
     const targetCount = this.capture?.indexMembers ?? 0;
-    if (!captureOnly && (targetCount > 0 || this.capture?.dualLaneVector === true)) {
+    if (!captureOnly && targetCount > 0) {
       this.listingMeter = new SourceSemanticResourceLedger({ work_units: 524_288, memory_bytes: 8 * 1024 * 1024 });
     }
     let listing: QuestionTimeIndexMemberPrefix | undefined;
@@ -269,7 +268,7 @@ class AcquisitionQuery {
 
   private nominateRetainedRoots(targetCount: number): QuestionTimeIndexMemberPrefix | undefined {
     const preference = this.input.question_time;
-    const cursor = { lexicalIndex: 0, takeLexical: true, ...createDualLaneVectorCursor(0) };
+    const cursor = { lexicalIndex: 0, vectorIndex: 0, takeLexical: true };
     // Secure the original prefix before optional time reads can exhaust resources.
     const nativePending = this.nominatePrefix(Boolean(preference?.intervals.length), cursor);
     const domain = preference?.intervals.length ? this.repository.readQuestionTimeDomain?.(
@@ -474,7 +473,7 @@ class AcquisitionQuery {
   private scanVectors(): void {
     if (this.queryVector === null) return;
     const best = new Map<string, ScoredRoot>();
-    const trackOverflow = (this.capture?.indexMembers ?? 0) > 0 || this.capture?.dualLaneVector === true;
+    const trackOverflow = (this.capture?.indexMembers ?? 0) > 0;
     const bestRaw = trackOverflow ? new Map<string, ScoredRoot>() : undefined;
     const bestStatement = trackOverflow ? new Map<string, ScoredRoot>() : undefined;
     let cursor: SourceIndexVectorCursor | null = null, remaining = this.input.allowance.max_vector_windows;
@@ -609,19 +608,18 @@ class AcquisitionQuery {
   }
 
   private nominatePrefix(stopAtRootLimit = false,
-    cursor: { lexicalIndex: number; takeLexical: boolean } & DualLaneVectorCursor = { lexicalIndex: 0, takeLexical: true, ...createDualLaneVectorCursor(0) },
+    cursor = { lexicalIndex: 0, vectorIndex: 0, takeLexical: true },
     protectedHeadKeys: readonly string[] = []): boolean {
-    const dualVec = !this.timeRoute && this.capture?.dualLaneVector === true && this.statementVectorCandidates.length > 0;
     // Question-time lexical leaves tail room for unplaced original head roots; an admitted head shrinks that reservation.
     while ((!stopAtRootLimit || this.nominations.size
         + protectedHeadKeys.filter(key => !this.nominations.has(key)).length < this.input.allowance.max_roots)
       && this.counts.attempted < this.input.allowance.max_attempts &&
-        (cursor.lexicalIndex < this.lexicalCandidates.length || hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, cursor))) {
-      const vecAvail = hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, cursor);
+        (cursor.lexicalIndex < this.lexicalCandidates.length || cursor.vectorIndex < this.vectorCandidates.length)) {
+      const vecAvail = cursor.vectorIndex < this.vectorCandidates.length;
       const lexicalTurn: boolean = cursor.lexicalIndex < this.lexicalCandidates.length && (cursor.takeLexical || !vecAvail);
       cursor.takeLexical = !lexicalTurn;
       let lexical = lexicalTurn ? this.lexicalCandidates[cursor.lexicalIndex++]! : null;
-      const vector = lexicalTurn ? null : takeDualLaneVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, cursor);
+      const vector = lexicalTurn ? null : (cursor.vectorIndex < this.vectorCandidates.length ? this.vectorCandidates[cursor.vectorIndex++]! : null);
       if (lexical === null && vector === null && cursor.lexicalIndex < this.lexicalCandidates.length) {
         lexical = this.lexicalCandidates[cursor.lexicalIndex++]!; cursor.takeLexical = false;
       }
@@ -681,7 +679,7 @@ class AcquisitionQuery {
         this.limited = true; break;
       }
     }
-    const pending = cursor.lexicalIndex < this.lexicalCandidates.length || hasPendingVectorCandidate(this.vectorCandidates, this.rawVectorCandidates, dualVec, this.nominations, cursor);
+    const pending = cursor.lexicalIndex < this.lexicalCandidates.length || cursor.vectorIndex < this.vectorCandidates.length;
     if (!stopAtRootLimit) this.limited ||= pending;
     return pending;
   }

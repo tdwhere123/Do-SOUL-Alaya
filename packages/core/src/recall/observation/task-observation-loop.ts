@@ -1,6 +1,8 @@
 import {
   TASK_EVIDENCE_MAX_OBSERVATION_STEPS,
+  TaskDeliveryReceiptSchema,
   canonicalJson,
+  renderPassageRecallText,
   type CallerTaskEvidenceRequest,
   type GroundedObservation,
   type IssuedSpanEntry,
@@ -8,10 +10,15 @@ import {
   type RecallTaskEvidenceContext,
   type ScopeCertificate,
   type ScopeInventoryPin,
+  type SoulMemorySearchCompactResponse,
+  type SoulMemorySearchResponseWire,
+  type SoulRecallPassageResponse,
   type SourceExposureDescriptor,
   type TaskContract,
+  type TaskDeliveryReceipt,
   type TaskObservationGap
 } from "@do-soul/alaya-protocol";
+import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals } from "./physical-interval-coverage.js";
 import {
   buildExhaustedScopeCertificate,
@@ -78,7 +85,7 @@ export function buildVerifiedContainerScopeCertificate(params: Readonly<{
     return { status: "open", reason: "unverified_or_incomplete_container_manifest" };
   }
   const proposedPins = params.contract.declared_scope.authorized_inventory_pins;
-  if (proposedPins !== undefined && proposedPins.length > 0) {
+  if (proposedPins !== undefined) {
     const actualKeys = new Set(pins.map(pinKey));
     const proposedKeys = new Set(proposedPins.map(pinKey));
     if (proposedKeys.size !== proposedPins.length || proposedKeys.size !== actualKeys.size ||
@@ -201,4 +208,36 @@ function allManifestPinsFullyCovered(
     }
   }
   return true;
+}
+
+/** Converges wire_bytes, within_wire_budget, and receipt_digest over the final envelope with task_delivery_receipt attached. */
+export function reconcileAttachedReceiptWireBudget(
+  payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse | Record<string, unknown>,
+  baseReceipt: TaskDeliveryReceipt,
+  maxEncodedBytes: number
+): TaskDeliveryReceipt {
+  const isPassage = "response_view" in payload && payload.response_view === "passage";
+  const rowsWithinBudget = baseReceipt.within_wire_budget;
+  let receipt = baseReceipt;
+  for (let pass = 0; pass < 3; pass += 1) {
+    const finalEnvelope = { ...payload, task_delivery_receipt: receipt };
+    const actualJsonBytes = Buffer.byteLength(JSON.stringify(finalEnvelope), "utf8");
+    const textFits = !isPassage
+      || Buffer.byteLength(renderPassageRecallText(finalEnvelope as SoulRecallPassageResponse), "utf8") <= maxEncodedBytes;
+    const nextWithinBudget = rowsWithinBudget && actualJsonBytes <= maxEncodedBytes && textFits;
+    if (pass > 0 && receipt.resource_vector.wire_bytes === actualJsonBytes && receipt.within_wire_budget === nextWithinBudget) {
+      return receipt;
+    }
+    const { receipt_digest: _oldDigest, ...body } = receipt;
+    const updated = {
+      ...body,
+      within_wire_budget: nextWithinBudget,
+      resource_vector: { ...body.resource_vector, wire_bytes: actualJsonBytes }
+    };
+    receipt = TaskDeliveryReceiptSchema.parse({
+      ...updated,
+      receipt_digest: fieldContractSha256(canonicalJson(updated))
+    });
+  }
+  return receipt;
 }

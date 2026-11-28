@@ -215,6 +215,7 @@ describe("runGroundedTaskEvidenceRecall", () => {
         response_view: "full",
         max_results: 10
       });
+      let capturedTaskEvidence: Parameters<NonNullable<Parameters<typeof runGroundedTaskEvidenceRecall>[0]["runFollowupRecall"]>>[0] | undefined;
       const grounded = await runGroundedTaskEvidenceRecall({
         question: "项目总支出多少欧元？",
         questionDate: now,
@@ -252,12 +253,15 @@ describe("runGroundedTaskEvidenceRecall", () => {
             }]
           });
         },
-        runFollowupRecall: async (taskEvidence) => callMcpTool(daemon.mcpClient, "soul.recall", {
-          ...baseArgs,
-          response_view: "passage",
-          max_results: 10,
-          task_evidence: taskEvidence
-        })
+        runFollowupRecall: async (taskEvidence) => {
+          capturedTaskEvidence = taskEvidence;
+          return callMcpTool(daemon.mcpClient, "soul.recall", {
+            ...baseArgs,
+            response_view: "passage",
+            max_results: 10,
+            task_evidence: taskEvidence
+          });
+        }
       });
 
       expect(grounded.groundingStats.followupError).toBeUndefined();
@@ -291,6 +295,33 @@ describe("runGroundedTaskEvidenceRecall", () => {
       expect(capturedReaderPrompt).toContain("evidence_synthesis=");
       expect(capturedReaderPrompt).toContain("\"total\":50");
       expect(verdict.correct).toBe(true);
+
+      // Direct BenchDaemonHandle.recall with task_evidence aligns response.delivery_id and wire_bytes with task_delivery_receipt
+      const directBenchRecall = await daemon.recall("项目 支出 欧元", {
+        interpretationClock: now,
+        enumeration_policy: "native_query",
+        result_kind_view: "source_only",
+        maxResults: 10,
+        task_evidence: capturedTaskEvidence
+      });
+      expect(directBenchRecall.task_delivery_receipt).toBeDefined();
+      expect(directBenchRecall.delivery_id).toBe(directBenchRecall.task_delivery_receipt?.delivery_id);
+      expect(directBenchRecall.task_delivery_receipt?.evidence_synthesis?.extensive_sums[0]?.total).toBe(50);
+      const { encodeRecallPageResponse } = await import("@do-soul/alaya-core");
+      const expectedWire = {
+        ...encodeRecallPageResponse({
+          delivery_id: directBenchRecall.delivery_id,
+          index: directBenchRecall.index!,
+          results: directBenchRecall.results,
+          active_constraints: directBenchRecall.active_constraints ?? [],
+          active_constraints_count: directBenchRecall.active_constraints_count ?? null,
+          active_constraints_completeness: directBenchRecall.active_constraints_completeness ?? "incomplete",
+          degradation_reason: directBenchRecall.degradation_reason ?? null,
+          ...(directBenchRecall.member_index === undefined ? {} : { member_index: directBenchRecall.member_index })
+        }),
+        task_delivery_receipt: directBenchRecall.task_delivery_receipt
+      };
+      expect(directBenchRecall.task_delivery_receipt?.resource_vector.wire_bytes).toBe(Buffer.byteLength(JSON.stringify(expectedWire), "utf8"));
     } finally {
       await daemon.shutdown().catch(() => undefined);
       await rm(dataDirRoot, { recursive: true, force: true });

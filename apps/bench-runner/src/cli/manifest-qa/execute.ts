@@ -23,7 +23,16 @@ import { assertNotHeldOut } from "./held-out.js";
 import { loadManifestItems, type ManifestQaItem } from "./items.js";
 
 export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
+  assertNotHeldOut(args.manifest);
+  assertNotHeldOut(args.out);
+  if (args.cacheSqlite !== undefined) assertNotHeldOut(args.cacheSqlite);
   const items = loadManifestItems(args);
+  for (const item of items) {
+    const raw = loadConfig(item);
+    const snapshotPath = String(raw.snapshot_path);
+    assertNotHeldOut(snapshotPath);
+    refuseOverlap(args.out, snapshotPath);
+  }
   mkdirSync(args.out, { recursive: true });
   const scratch = join(args.out, "_scratch_snapshots");
   const cache = openCompletionCache(args.cacheSqlite);
@@ -104,8 +113,7 @@ function cachedChat(
 function groupItems(items: readonly ManifestQaItem[], out: string, scratch: string) {
   const groups = new Map<string, { config: ReturnType<typeof bindConfig>; items: ManifestQaItem[] }>();
   for (const item of items) {
-    const config = bindConfig(item, scratch);
-    refuseOverlap(out, config.snapshot_path);
+    const config = bindConfig(item, out, scratch);
     const key = `${config.snapshot_path}\0${config.workspace_id}`;
     const group = groups.get(key);
     if (group === undefined) groups.set(key, { config, items: [item] });
@@ -114,11 +122,11 @@ function groupItems(items: readonly ManifestQaItem[], out: string, scratch: stri
   return [...groups.values()];
 }
 
-function bindConfig(item: ManifestQaItem, scratch: string) {
+function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
   const raw = loadConfig(item);
-  assertNotHeldOut(String(raw.snapshot_path));
-  if (item.chain_config_path !== undefined) assertNotHeldOut(item.chain_config_path);
   const snapshotPath = String(raw.snapshot_path);
+  assertNotHeldOut(snapshotPath);
+  refuseOverlap(out, snapshotPath);
   const sha256 = hashRegularFileNoFollow(snapshotPath);
   const copy = join(scratch, sha256, "source-index.sqlite");
   if (!existsSync(copy)) {
@@ -144,6 +152,7 @@ function bindConfig(item: ManifestQaItem, scratch: string) {
 
 function loadConfig(item: ManifestQaItem): Record<string, unknown> {
   if (item.chain_config_path !== undefined) {
+    assertNotHeldOut(item.chain_config_path);
     return JSON.parse(readFileSync(item.chain_config_path, "utf8")) as Record<string, unknown>;
   }
   if (item.config !== undefined) return item.config;

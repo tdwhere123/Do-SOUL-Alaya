@@ -25,15 +25,25 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
     sourceHostInventory: ({ rootId, authorizedScopes, ...input }) => authorizedScopes === undefined
       ? { status: "unavailable", nativeBytes: 0, work: 0, memory: 0, rowsRead: 0 }
       : records.readHostInventory({ ...input, recordId: rootId, authorizedScopes }),
-    containerInventory: ({ workspaceId, domainId, authorizedScopes, proposedPins }) =>
-      records.readContainerManifest({ workspaceId, domainId, authorizedScopes, proposedPins }),
-    adjacentSourceRoots: ({ workspaceId, rootId, steps, asOf, byteLimit, authorizedScopes }) => {
+    containerInventory: ({ workspaceId, domainId, authorizedScopes, proposedPins, workLimit }) =>
+      records.readContainerManifest({ workspaceId, domainId, authorizedScopes, proposedPins, workLimit }),
+    adjacentSourceRoots: ({ workspaceId, rootId, steps, asOf, byteLimit, nativeByteLimit, workLimit, authorizedScopes }) => {
       if (authorizedScopes === undefined || authorizedScopes?.length === 0) {
-        return { rows: [], rowsRead: 0, bytesRead: 0, unavailable: true };
+        return { rows: [], rowsRead: 0, bytesRead: 0, nativeWork: 0, unavailable: true };
+      }
+      if (workLimit !== undefined && workLimit < 1) {
+        return { rows: [], rowsRead: 0, bytesRead: 0, nativeWork: 0, unavailable: true };
       }
       const anchor = records.findById(workspaceId, rootId);
       if (anchor === null || (authorizedScopes !== null && (anchor.scope_class === null || !authorizedScopes.includes(anchor.scope_class)))) {
-        return { rows: [], rowsRead: 1, bytesRead: 0 };
+        return { rows: [], rowsRead: 1, bytesRead: 0, nativeWork: 1 };
+      }
+      let nativeWork = 1;
+      let rowsRead = 1;
+      let nativeBytes = 0;
+      const remainingWork = workLimit === undefined ? undefined : Math.max(0, workLimit - 1);
+      if (remainingWork !== undefined && remainingWork < 1) {
+        return { rows: [], rowsRead, bytesRead: 0, nativeWork };
       }
       const adjacent = sourceRoots.readAdjacentSourceTargets({
         workspaceId,
@@ -41,15 +51,24 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
         steps,
         asOf,
         remainingByteBudget: byteLimit,
-        anchorScopeClass: anchor.scope_class
+        anchorScopeClass: anchor.scope_class,
+        onRead: (read) => {
+          nativeWork += read.nativeVisits;
+          rowsRead += read.rowVisits;
+          nativeBytes += read.bytesRead;
+        },
+        allowance: {
+          ...(remainingWork === undefined ? {} : { workLimit: remainingWork }),
+          ...(nativeByteLimit === undefined ? {} : { nativeByteLimit })
+        }
       });
-      let bytesRead = 0;
+      let contentBytes = 0;
       const rows = adjacent.map((entry) => {
         const obsRow = toSourceRootObserverRow(entry.row);
-        bytesRead += Buffer.byteLength(entry.row.content ?? "", "utf8");
+        contentBytes += Buffer.byteLength(entry.row.content ?? "", "utf8");
         return { relation: entry.relation, step: entry.step, row: obsRow };
       });
-      return { rows, rowsRead: adjacent.length + 1, bytesRead };
+      return { rows, rowsRead, bytesRead: Math.max(contentBytes, nativeBytes), nativeWork };
     },
     sourceDependencies: input => readSourceDependencyDelivery(new SqliteSourceIndexRepository(database, fieldContractSha256), input),
     sourceRoots: (input) => {

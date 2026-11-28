@@ -74,7 +74,7 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
       .toEqual(["turn-1", "turn-2"]);
   });
 
-  it("reserves raw-window vector nominations in passage dualLaneVector mode when auxiliary statements crowd best", () => {
+  it("retains three-way raw, statement, and lexical overflow directory members when statements crowd top vector ranks", () => {
     const empty = { work: 0, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" as const };
     const lexicalRows = Array.from({ length: 8 }, (_, i) => templateStatement(`lex-${i}`));
     const stmtRows = Array.from({ length: 12 }, (_, i) => templateStatement(`stmt-${i}`));
@@ -115,29 +115,26 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
       vector: { status: "available", profile: config.profile, profile_id: profileId, input_digest: digest("dance"), embedding: Float32Array.of(1, 0) }
     };
     const acquisition = new SourceIndexAcquisition(repository, fieldSha256);
-    const singleLane = acquisition.nominateWithWitness(input, () => "admitted", "original", undefined, undefined, undefined, undefined, 0, false);
-    const dualLane = acquisition.nominateWithWitness(input, () => "admitted", "original", undefined, undefined, undefined, undefined, 0, true);
-    expect(singleLane.result.nominations.map((n) => n.source.source_id)).not.toContain("raw-dialogue-winner");
-    expect(dualLane.result.nominations.map((n) => n.source.source_id)).toContain("raw-dialogue-winner");
-    // Slot 2 (R02) still preserves the overall top mixed/statement winner!
-    expect(dualLane.result.nominations[1]?.source.source_id).toBe("stmt-0");
-    // Slot 4 (R04) rescues the #1 raw conversational root!
-    expect(dualLane.result.nominations[3]?.source.source_id).toBe("raw-dialogue-winner");
+    const singlePage = acquisition.nominateWithWitness(input, () => "admitted", "original", undefined, undefined, undefined, undefined, 0);
+    const withOverflow = acquisition.nominateWithWitness(input, () => "admitted", "original", undefined, undefined, undefined, undefined, 16);
+    expect(singlePage.result.nominations.map((n) => n.source.source_id)).not.toContain("raw-dialogue-winner");
+    expect(withOverflow.result.nominations[1]?.source.source_id).toBe("stmt-0");
+    expect((withOverflow.index_members ?? []).map((m) => m.source_id)).toContain("raw-dialogue-winner");
 
-    // Regression: dual-lane vector witness occurrences must have strictly increasing >= 1 native_rank in orderNativeFieldAccess
-    for (const occ of dualLane.witness) {
+    for (const occ of withOverflow.witness) {
       expect(Number.isSafeInteger(occ.route.native_rank) && occ.route.native_rank >= 1).toBe(true);
       if (occ.source.auxiliary === undefined) {
         expect(() => SourceSemanticNominationOccurrenceSchema.parse(occ)).not.toThrow();
       }
     }
-    const vectorOccurrences = dualLane.witness.filter((occ) => occ.route.kind === "vector");
+    const vectorOccurrences = withOverflow.witness.filter((occ) => occ.route.kind === "vector");
     expect(vectorOccurrences.map((occ) => occ.route.native_rank)).toEqual([1, 2, 3, 4]);
-    expect(vectorOccurrences[1]?.source.source_id).toBe("raw-dialogue-winner");
-    expect(vectorOccurrences[2]?.source.source_id).toBe("stmt-1");
+    expect(vectorOccurrences[1]?.source.source_id).toBe("stmt-1");
+    expect(withOverflow.index_members?.[0]?.source_id).toBe("lex-4");
+    expect(withOverflow.index_members?.[1]?.source_id).toBe("raw-dialogue-winner");
 
     const scope = digest("dance");
-    const lexLane = dualLane.witness
+    const lexLane = withOverflow.witness
       .filter((occ) => occ.route.kind === "lexical")
       .map((occ) => ({ reference: occ.reference, root_key: sourceGoldRootIdentity(occ.source.target), native_rank: occ.route.native_rank }));
     const vecLane = vectorOccurrences
@@ -148,7 +145,7 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
       { lane: "hint-lexical", scope, state: "measured-empty" },
       { lane: "hint-vector", scope, state: "measured-empty" }
     ];
-    const acquiredKeys = dualLane.result.nominations.map((n) => sourceGoldRootIdentity(n.source.target));
+    const acquiredKeys = withOverflow.result.nominations.map((n) => sourceGoldRootIdentity(n.source.target));
     const ordered = orderNativeFieldAccess({
       lanes,
       memory: { lane: "memory-lexical", scope, state: "measured-empty" },

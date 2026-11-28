@@ -76,5 +76,29 @@ describe("container inventory manifest verification", () => {
     });
     expect(exactProposal.status).toBe("verified_complete");
     expect(exactProposal.pins).toHaveLength(2);
+
+    const emptyProposal = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "conv-dup",
+      authorizedScopes: ["project"],
+      proposedPins: []
+    });
+    expect(emptyProposal).toMatchObject({
+      status: "open",
+      pins: [],
+      reason: "caller_pin_mismatch"
+    });
+
+    const workCapped = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "conv-dup",
+      authorizedScopes: ["project"],
+      workLimit: 1
+    });
+    expect(workCapped).toMatchObject({
+      status: "open",
+      pins: [],
+      reason: "resource_limited"
+    });
   });
 });

@@ -3,7 +3,7 @@ import {
   type PremiseGuardExpr, type TaskContract,
   type GroundedObservation, type PremiseGoal, type RelationalJoinSummary, type SynthesizedComponentSummary, type VariableBindings
 } from "@do-soul/alaya-protocol";
-import { evalGuard, evalGuard3, prepareGuardWorldModel, type GuardWorldModel } from "./guard-model.js";
+import { areGuardsJointlySatisfiable, type GuardWorldModel } from "./guard-model.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 
@@ -159,47 +159,40 @@ function collectObsGuards(obs: GroundedObservation): PremiseGuardExpr[] {
   return guards;
 }
 
-function remainderSupportsWorld(
-  remainderRelations: readonly GoalRelation[], bindings: Bindings,
-  obsById: ReadonlyMap<string, GroundedObservation>, world: ReadonlyMap<string, boolean> | null,
-  forcedLiterals?: ReadonlyMap<string, boolean>
-): boolean {
-  const compatible = (row: GoalRow): boolean =>
-    row.missing_vars === undefined &&
-    Object.entries(bindings).every(([k, v]) => row.bindings[k] === undefined || row.bindings[k] === v);
-  const obsPasses = (row: GoalRow, obs: GroundedObservation): boolean => {
-    const guards = collectObsGuards(obs);
-    if (row.status !== "witnessed" && guards.length === 0) return false;
-    if (world !== null) return guards.every((g) => evalGuard(g, world));
-    return guards.every((g) => evalGuard3(g, forcedLiterals ?? new Map()) !== "false");
-  };
-  return remainderRelations.every((rel) => rel.rows.some((row) =>
-    compatible(row) && row.observation_ids.some((id) => {
-      const obs = obsById.get(id);
-      return obs !== undefined && obsPasses(row, obs);
-    })
-  ));
-}
-
 function endpointsJointlySatisfiableInWorld(
   startObs: GroundedObservation, endObs: GroundedObservation, remainderRelations: readonly GoalRelation[],
-  bindings: Bindings, obsById: ReadonlyMap<string, GroundedObservation>, guardModel?: GuardWorldModel
+  initialBindings: Bindings, obsById: ReadonlyMap<string, GroundedObservation>, guardModel?: GuardWorldModel
 ): boolean {
-  const endpointGuards = [...collectObsGuards(startObs), ...collectObsGuards(endObs)];
-  if (guardModel?.mode === "exact_under_guard_model") {
-    return guardModel.worlds.some((world) =>
-      endpointGuards.every((g) => evalGuard(g, world)) &&
-      remainderSupportsWorld(remainderRelations, bindings, obsById, world)
-    );
-  }
-  const forced = guardModel?.forcedLiterals ?? new Map<string, boolean>();
-  if (guardModel?.mode === "sound_interval_only" && guardModel.constraintSatisfiability === "proven_unsatisfiable") return false;
-  if (endpointGuards.some((g) => evalGuard3(g, forced) === "false")) return false;
-  if (!remainderSupportsWorld(remainderRelations, bindings, obsById, null, forced)) return false;
-  const localModel = prepareGuardWorldModel([], endpointGuards);
-  return localModel.mode !== "exact_under_guard_model" ||
-    localModel.worlds.some((w) => [...forced].every(([k, v]) => w.get(k) === v) &&
-      endpointGuards.every((g) => evalGuard(g, w)));
+  const baseGuards = [...collectObsGuards(startObs), ...collectObsGuards(endObs)];
+  if (!areGuardsJointlySatisfiable(baseGuards, guardModel)) return false;
+  const searchRemainder = (
+    relIndex: number,
+    currentBindings: Bindings,
+    accumulatedGuards: readonly PremiseGuardExpr[]
+  ): boolean => {
+    if (relIndex >= remainderRelations.length) {
+      return areGuardsJointlySatisfiable(accumulatedGuards, guardModel);
+    }
+    const rel = remainderRelations[relIndex]!;
+    for (const row of rel.rows) {
+      if (row.missing_vars !== undefined) continue;
+      if (!Object.entries(currentBindings).every(([k, v]) => row.bindings[k] === undefined || row.bindings[k] === v)) {
+        continue;
+      }
+      const nextBindings: Bindings = { ...currentBindings, ...row.bindings };
+      for (const obsId of row.observation_ids) {
+        const obs = obsById.get(obsId);
+        if (obs === undefined) continue;
+        const obsGuards = collectObsGuards(obs);
+        if (row.status !== "witnessed" && obsGuards.length === 0) continue;
+        const nextGuards = obsGuards.length === 0 ? accumulatedGuards : [...accumulatedGuards, ...obsGuards];
+        if (!areGuardsJointlySatisfiable(nextGuards, guardModel)) continue;
+        if (searchRemainder(relIndex + 1, nextBindings, nextGuards)) return true;
+      }
+    }
+    return false;
+  };
+  return searchRemainder(0, initialBindings, baseGuards);
 }
 
 function endpointRows(

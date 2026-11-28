@@ -46,7 +46,7 @@ export function remainingRequestWorkUnits(input: ConditionalFieldRecallRequest, 
   return Math.max(0, input.budget.work_units - Math.trunc(spent));
 }
 
-function availableLoopWork(input: ConditionalFieldRecallRequest, cost: RequestCostLedger, finalizationReserve: number): number {
+export function availableLoopWork(input: ConditionalFieldRecallRequest, cost: RequestCostLedger, finalizationReserve: number): number {
   return Math.max(0, remainingRequestWorkUnits(input, cost) - Math.max(0, finalizationReserve));
 }
 
@@ -184,9 +184,11 @@ function executeAdjacentTurns(
   }
   const page = input.readers.adjacentSourceRoots({
     workspaceId: input.workspace_id, rootId: gap.root_id, steps: gap.adjacent_turns,
-    asOf: input.as_of, byteLimit: Math.min(16_384, budgetMaxTokens), authorizedScopes: input.authorized_scopes
+    asOf: input.as_of, byteLimit: Math.min(16_384, budgetMaxTokens),
+    nativeByteLimit: Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2)),
+    workLimit: available, authorizedScopes: input.authorized_scopes
   });
-  const work = Math.max(1, page.rowsRead);
+  const work = Math.max(1, page.nativeWork ?? page.rowsRead);
   chargePayloadWork(cost, work, page.rowsRead, page.bytesRead);
   if (page.unavailable || page.rows.length === 0) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   let newlyCoveredBytes = 0;

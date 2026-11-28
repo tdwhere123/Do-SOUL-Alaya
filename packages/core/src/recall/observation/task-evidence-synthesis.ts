@@ -92,7 +92,12 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const earliest = activeTimeline[0] ?? null;
   const state = resolveIntensiveStates(components, eqEdges, contract, semanticStatus,
     (summary, obs) => ({ ...summary, ...representativeFields(obs, speakerFor(obs), quoteFor(obs)) }));
-  const latest = state.resolutions.length > 0 ? state.primary : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
+  const latestCutoffIso = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  const latestFallback = latestCutoffIso !== undefined
+    ? activeTimeline.filter((c) => c.effective_iso !== null &&
+        (compareObservationInstants(c.effective_iso, latestCutoffIso) ?? 1) <= 0).at(-1) ?? null
+    : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
+  const latest = state.resolutions.length > 0 ? state.primary : latestFallback;
   const extensiveSums = groupExtensiveSums(components, diffEdges,
     scopeStatus === "exhausted_under_contract" && candidates.length === 0);
   const numericTerms = selectNumericTerms(extensiveSums);

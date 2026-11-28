@@ -358,8 +358,7 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
         }
       }, observer === undefined ? undefined : input.sourceId,
       invocation === "original" && capacity !== undefined
-        ? (isPassage ? PASSAGE_MEMBER_INDEX_OVERFLOW : MEMBER_INDEX_OVERFLOW) : 0,
-      invocation === "original" && isPassage);
+        ? (isPassage ? PASSAGE_MEMBER_INDEX_OVERFLOW : MEMBER_INDEX_OVERFLOW) : 0);
     meter.charge(capture.result.resources.work, capture.result.resources.memory_bytes, "source native acquisition");
     return capture;
   };

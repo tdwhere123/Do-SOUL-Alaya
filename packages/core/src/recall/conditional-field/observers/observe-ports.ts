@@ -186,6 +186,7 @@ type AdjacentSourceRootsObserverPage = Readonly<{
   }>[];
   readonly rowsRead: number;
   readonly bytesRead: number;
+  readonly nativeWork?: number;
   readonly unavailable?: boolean;
 }>;
 
@@ -334,6 +335,8 @@ export type ObserverReaders = Readonly<{
     readonly steps: 1 | 2;
     readonly asOf: string;
     readonly byteLimit: number;
+    readonly nativeByteLimit?: number;
+    readonly workLimit?: number;
     readonly authorizedScopes: readonly string[] | null | undefined;
   }>) => AdjacentSourceRootsObserverPage;
   readonly containerInventory?: (input: Readonly<{
@@ -341,6 +344,7 @@ export type ObserverReaders = Readonly<{
     readonly domainId: string;
     readonly authorizedScopes: readonly string[] | null | undefined;
     readonly proposedPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
+    readonly workLimit?: number;
   }>) => ContainerInventoryManifest;
   readonly renderMemberIndex?: (input: Readonly<{
     readonly deliveredRootIds: readonly string[];

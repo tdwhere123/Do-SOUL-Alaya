@@ -1,20 +1,26 @@
 import { InformationIndexSchema, sharedProductIdentity, productStateKeyFromIndexEntry, indexEntryCacheKey, indexMemoryObjectId, type Continuation, type InformationIndex } from "@do-soul/alaya-protocol";
-import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
+import { projectFieldDelta, type FieldEngineState } from "../conditional-field/engine/field-engine.js";
+import { compareText } from "../../shared/compare-text.js";
 import { CoreError } from "../../shared/errors.js";
 import {
   bindCommittedDelivery,
   committedAllocatorOf,
   committedProductStatesOf,
   committedRevisionsOf,
+  productComponentState,
   type EmittedProductLedger
 } from "../conditional-field/index/product-component-diff.js";
 import type { ObserverReaders } from "../conditional-field/observers/observe.js";
 import {
+  encodeResumeCursor,
+  facetIndexStillOpen,
   mergeCommittedRevisions,
   bindIssuedDeliveryId,
   type EmittedRevisions,
   issuedDeliveryIdOf,
+  observationSettled,
   prepareFieldCommit,
+  productIdOfEntry,
   replayIssuedDelivery,
   rememberIssuedDelivery,
   retainCommittedRevisions,
@@ -33,7 +39,7 @@ const INDEX_SOURCE_METADATA = new WeakMap<InformationIndex, Readonly<Record<stri
 const INDEX_PASSAGE_ENRICHMENT = new WeakMap<InformationIndex, Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>>();
 const PENDING_ISSUE = new WeakMap<InformationIndex, PendingIssuedDelivery>();
 const PREPARED_FIELD = new WeakMap<InformationIndex, () => void>();
-const PREPARED_FIELD_REBIND = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => void>();
+const PREPARED_FIELD_REBIND = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => InformationIndex>();
 const PREPARED_BYTES = new WeakMap<InformationIndex, number>();
 const PREPARED_WORKSPACE = new WeakMap<InformationIndex, string>();
 const PREPARED_DEADLINE = new WeakMap<InformationIndex, number>();
@@ -123,7 +129,9 @@ export function stageIndexSourceValidation(index: InformationIndex, validate: ()
 }
 
 export function stageIndexField(index: InformationIndex, commit: () => void, state: FieldEngineState,
-  request: ConditionalFieldRecallRequest, deadline: number, executionKey?: string): void {
+  request: ConditionalFieldRecallRequest, deadline: number, executionKey?: string,
+  priorProgress?: ProjectionProgress,
+  onRebindState?: (previous: FieldEngineState, next: FieldEngineState) => void): void {
   PREPARED_FIELD.set(index, () => {
     if (Date.now() >= deadline) throw new CoreError("CONFLICT", "Recall preparation expired");
     commit();
@@ -131,14 +139,73 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
   if (executionKey !== undefined) {
     PREPARED_FIELD_REBIND.set(index, (nextIndex) => {
       const progress = state.projection_progress;
+      const fieldValues = state.binding.kind === "bound" ? state.binding.snapshot.values : projectFieldDelta(state).accepted_states;
+      const fieldProductIds = new Set(fieldValues.map((value) => sharedProductIdentity(value.state)));
+      const acceptingFieldIds = new Set(fieldValues.filter((value) => value.accepting).map((value) => sharedProductIdentity(value.state)));
+      const inFieldEntries = nextIndex.entries.filter((entry) => fieldProductIds.has(productIdOfEntry(entry)));
+      const nextInFieldIds = new Set(inFieldEntries.map(productIdOfEntry));
+      const evictedInField = index.entries.some((entry) =>
+        fieldProductIds.has(productIdOfEntry(entry)) && !nextInFieldIds.has(productIdOfEntry(entry)));
       const updatedState: FieldEngineState = progress === undefined ? state : (() => {
-        const merged = mergeCommittedRevisions(progress.delivered_entries, nextIndex.entries, progress.revision_ratchet);
-        const retained = retainCommittedRevisions(progress, merged, false, progress.delivered_products, progress.revision_allocator);
-        return { ...state, projection_progress: retained.progress };
+        const baseDelivered = priorProgress?.delivered_entries ?? {};
+        const baseProducts = priorProgress?.delivered_products;
+        const baseAllocator = priorProgress?.revision_allocator;
+        const baseRatchet = priorProgress?.revision_ratchet ?? 0;
+        const merged = mergeCommittedRevisions(baseDelivered, inFieldEntries, baseRatchet);
+        const nextProducts: Record<string, import("../conditional-field/index/product-component-diff.js").ProductComponentState> = { ...(baseProducts ?? {}) };
+        for (const entry of inFieldEntries) {
+          nextProducts[productIdOfEntry(entry)] = productComponentState(entry);
+        }
+        const baseProgress: ProjectionProgress = {
+          ...progress,
+          offset: evictedInField ? 0 : progress.offset,
+          delivered_entries: baseDelivered,
+          revision_ratchet: baseRatchet,
+          ...(baseProducts === undefined ? {} : { delivered_products: baseProducts }),
+          ...(baseAllocator === undefined ? {} : { revision_allocator: baseAllocator })
+        };
+        const retained = retainCommittedRevisions(baseProgress, merged, priorProgress === undefined, nextProducts, baseAllocator);
+        const reboundState = { ...state, projection_progress: retained.progress };
+        onRebindState?.(state, reboundState);
+        return reboundState;
       })();
-      const nextCommit = prepareFieldCommit(updatedState, nextIndex.continuation ?? request.continuation ?? null,
-        nextIndex, executionKey, request.workspace_id, deadline);
-      stageIndexField(nextIndex, nextCommit, updatedState, request, deadline, executionKey);
+      const committedMap = updatedState.projection_progress?.delivered_entries ?? {};
+      const remainingInField = [...acceptingFieldIds].filter((id) => committedMap[id] === undefined).length;
+      const needsContinuation = nextIndex.completeness.logical_index !== "invalidated" &&
+        (remainingInField > 0 || !observationSettled(updatedState) || facetIndexStillOpen(updatedState));
+      const view = state.interpretation.view;
+      const nextOrd = updatedState.projection_progress?.revision_allocator?.next_revision_ordinal ?? 1;
+      const emittedKeys = Object.keys(committedMap).sort(compareText);
+      const nextCursor = encodeResumeCursor(emittedKeys.length, emittedKeys, nextOrd)
+        ?? `p${updatedState.projection_progress?.offset ?? 0}r${updatedState.projection_progress?.generation ?? 0}`;
+      const reboundContinuation = !needsContinuation
+        ? null
+        : sealRetainedContinuation({
+            schema_version: 1,
+            continuation_id: "payload",
+            query_id: nextIndex.query_id,
+            snapshot_id: nextIndex.snapshot_id,
+            result_version: nextIndex.result_version,
+            expires_at: request.expires_at,
+            cursor: nextCursor,
+            interpretation_id: nextIndex.interpretation_id,
+            interpretation_clock: request.interpretation_clock,
+            authorized_scopes: request.authorized_scopes,
+            enumeration_policy: view.enumeration_policy,
+            result_kind_view: view.result_kind_view,
+            ...(view.protocol_version === undefined ? {} : { protocol_version: view.protocol_version }),
+            ...(view.supported_result_kinds === undefined ? {} : { supported_result_kinds: view.supported_result_kinds }),
+            ...(view.cap_contracts === undefined ? {} : { cap_contracts: view.cap_contracts }),
+            ...(view.claim_demands === undefined ? {} : { claim_demands: view.claim_demands }),
+            emitted_revisions: committedMap
+          });
+      const reboundIndex: InformationIndex = reboundContinuation === nextIndex.continuation
+        ? nextIndex
+        : { ...nextIndex, continuation: reboundContinuation };
+      const nextCommit = prepareFieldCommit(updatedState, reboundIndex.continuation ?? request.continuation ?? null,
+        reboundIndex, executionKey, request.workspace_id, deadline);
+      stageIndexField(reboundIndex, nextCommit, updatedState, request, deadline, executionKey, priorProgress, onRebindState);
+      return reboundIndex;
     });
   }
   PREPARED_BYTES.set(index, Math.max(PREPARED_BYTES.get(index) ?? 0, recallRetentionBytes({ state, request })));
@@ -223,27 +290,32 @@ export function stageIssuedDelivery(index: InformationIndex, pending: PendingIss
 }
 
 /** Transfers prepared commit/validation/retention bindings to an updated InformationIndex produced by the observation loop. */
-export function transferPreparedIndexState(fromIndex: InformationIndex, toIndex: InformationIndex): void {
-  if (fromIndex === toIndex) return;
-  const pending = PENDING_ISSUE.get(fromIndex);
-  if (pending !== undefined) { PENDING_ISSUE.set(toIndex, pending); PENDING_ISSUE.delete(fromIndex); }
+export function transferPreparedIndexState(fromIndex: InformationIndex, toIndex: InformationIndex): InformationIndex {
+  if (fromIndex === toIndex) return toIndex;
   const rebind = PREPARED_FIELD_REBIND.get(fromIndex);
+  let targetIndex = toIndex;
   if (rebind !== undefined) {
-    rebind(toIndex);
+    targetIndex = rebind(toIndex);
     PREPARED_FIELD.delete(fromIndex);
     PREPARED_FIELD_REBIND.delete(fromIndex);
   } else {
     const field = PREPARED_FIELD.get(fromIndex);
-    if (field !== undefined) { PREPARED_FIELD.set(toIndex, field); PREPARED_FIELD.delete(fromIndex); }
+    if (field !== undefined) { PREPARED_FIELD.set(targetIndex, field); PREPARED_FIELD.delete(fromIndex); }
   }
+  const pending = PENDING_ISSUE.get(fromIndex);
+  if (pending !== undefined) { PENDING_ISSUE.set(targetIndex, pending); PENDING_ISSUE.delete(fromIndex); }
   const validate = VALIDATE_SOURCE.get(fromIndex);
-  if (validate !== undefined) { VALIDATE_SOURCE.set(toIndex, validate); VALIDATE_SOURCE.delete(fromIndex); }
+  if (validate !== undefined) { VALIDATE_SOURCE.set(targetIndex, validate); VALIDATE_SOURCE.delete(fromIndex); }
   const bytes = PREPARED_BYTES.get(fromIndex);
-  if (bytes !== undefined) { PREPARED_BYTES.set(toIndex, bytes); PREPARED_BYTES.delete(fromIndex); }
+  if (bytes !== undefined) {
+    PREPARED_BYTES.set(targetIndex, Math.max(PREPARED_BYTES.get(targetIndex) ?? 0, bytes));
+    PREPARED_BYTES.delete(fromIndex);
+  }
   const ws = PREPARED_WORKSPACE.get(fromIndex);
-  if (ws !== undefined) { PREPARED_WORKSPACE.set(toIndex, ws); PREPARED_WORKSPACE.delete(fromIndex); }
+  if (ws !== undefined) { PREPARED_WORKSPACE.set(targetIndex, ws); PREPARED_WORKSPACE.delete(fromIndex); }
   const deadline = PREPARED_DEADLINE.get(fromIndex);
-  if (deadline !== undefined) { PREPARED_DEADLINE.set(toIndex, deadline); PREPARED_DEADLINE.delete(fromIndex); }
+  if (deadline !== undefined) { PREPARED_DEADLINE.set(targetIndex, deadline); PREPARED_DEADLINE.delete(fromIndex); }
+  return targetIndex;
 }
 
 export function commitIssuedDelivery(input: Readonly<{

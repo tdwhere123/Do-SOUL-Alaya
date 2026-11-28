@@ -1,11 +1,19 @@
 import type { AlayaDaemonRuntime } from "@do-soul/alaya";
-import { encodeIndexResults, frameEncodedIndex, type ConditionalFieldExecutionReceipt } from "@do-soul/alaya-core";
+import {
+  bindCallerTaskEvidence,
+  encodeIndexResults,
+  encodeRecallPageResponse,
+  frameEncodedIndex,
+  verifyFinalRecallDeliveryReceipt,
+  type ConditionalFieldExecutionReceipt
+} from "@do-soul/alaya-core";
 import {
   InformationIndexSchema,
   indexEntryCacheKey,
   RequestBudgetSchema,
   SoulMemorySearchResponseSchema,
   sameRecallTarget,
+  type CallerTaskEvidenceRequest,
   type InformationIndex,
   type MemorySearchResult,
   type RecallPolicy,
@@ -88,7 +96,8 @@ export function buildBenchRecallResponse(
   deliveryId: string,
   results: readonly MemorySearchResult[],
   recallResult: BenchRecallServiceResult,
-  requestBudget: RequestBudget
+  requestBudget: RequestBudget,
+  taskEvidence?: CallerTaskEvidenceRequest
 ): SoulMemorySearchResponse & {
   readonly diagnostics?: unknown;
   readonly provider_calls: 0;
@@ -114,12 +123,55 @@ export function buildBenchRecallResponse(
     total_count: results.length,
     degradation_reason: recallResult.degradation_reason
   });
-  const withTaskSurface = SoulMemorySearchResponseSchema.safeParse({
+  const baseWithMembers = {
     ...response,
-    ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index }),
-    ...(taskReceipt === undefined ? {} : { task_delivery_receipt: taskReceipt })
+    ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
+  };
+  let verifiedTaskReceipt = taskReceipt;
+  if (taskReceipt !== undefined && receipt !== undefined) {
+    if (taskReceipt.delivery_id !== deliveryId) {
+      throw new Error(`bench recall delivery_id (${deliveryId}) contradicts task_delivery_receipt (${taskReceipt.delivery_id})`);
+    }
+    if (taskEvidence === undefined) {
+      throw new Error("bench recall task_delivery_receipt requires caller task_evidence for final envelope verification");
+    }
+    const maxEncodedBytes = taskReceipt.resource_vector.max_encoded_bytes;
+    const maxTotalTokens = taskReceipt.resource_vector.max_total_tokens;
+    const wireEnvelope = encodeRecallPageResponse({
+      delivery_id: deliveryId,
+      index,
+      results,
+      active_constraints: recallResult.active_constraints ?? [],
+      active_constraints_count: recallResult.active_constraints_count ?? null,
+      active_constraints_completeness: recallResult.active_constraints_completeness ?? "incomplete",
+      degradation_reason: recallResult.degradation_reason ?? null,
+      ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
+    });
+    verifiedTaskReceipt = verifyFinalRecallDeliveryReceipt({
+      payload: wireEnvelope,
+      companionWire: wireEnvelope,
+      workspaceId: receipt.workspace_id,
+      snapshotId: index.snapshot_id,
+      taskEvidence: bindCallerTaskEvidence(taskEvidence),
+      priorReceipt: taskReceipt,
+      ...(receipt.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: receipt.verified_scope_certificate }),
+      ...(receipt.verified_session === undefined ? {} : { verifiedSession: receipt.verified_session }),
+      maxEncodedBytes,
+      maxTotalTokens,
+      pageBudget: budget.page_budget,
+      providerCalls: recallResult.provider_calls
+    });
+  }
+  const withTaskSurface = SoulMemorySearchResponseSchema.safeParse({
+    ...baseWithMembers,
+    ...(verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt })
   });
   const parsed = withTaskSurface.success ? withTaskSurface.data : response;
+  const parsedExecutionReceipt = ConditionalFieldExecutionReceiptSchema.parse(
+    receiptWithHandleRss(verifiedTaskReceipt === undefined || recallResult.execution_receipt === undefined
+      ? recallResult.execution_receipt
+      : { ...recallResult.execution_receipt, task_delivery_receipt: verifiedTaskReceipt })
+  );
   return {
     ...parsed,
     // The receipt schema retains the declared preparation state and refuses an
@@ -128,9 +180,7 @@ export function buildBenchRecallResponse(
     provider_calls: 0,
     garden_enqueue: recallResult.garden_enqueue,
     request_budget: budget,
-    execution_receipt: ConditionalFieldExecutionReceiptSchema.parse(
-      receiptWithHandleRss(recallResult.execution_receipt)
-    ),
+    execution_receipt: parsedExecutionReceipt,
     ...(recallResult.diagnostics === undefined ? {} : { diagnostics: recallResult.diagnostics })
   };
 }

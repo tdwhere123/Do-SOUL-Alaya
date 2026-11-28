@@ -248,8 +248,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
     };
     if (!params.defer_delivery) await acknowledge(encoded.index, previews);
     const issuedDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
-    if (sent.task_evidence !== undefined && executionReceipt !== undefined &&
-      (fieldDeps(context).conditionalFieldPort !== undefined || sent.response_view === "passage" || memberIndex !== undefined)) {
+    if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
       const priorReceipt = executionReceipt.task_delivery_receipt;
       executionReceipt = {
         ...executionReceipt,
@@ -561,7 +560,11 @@ function runCompiledConditionalFieldRecall(
       Date.parse(input.expires_at) - Date.parse(input.lifetime_now ?? new Date().toISOString())));
     const deadline = Date.now() + leaseMs;
     stageIndexField(index, prepareFieldCommit(retained, index.continuation ?? input.continuation ?? null,
-      index, progressDelivery.query_key, input.workspace_id, deadline), retained, input, deadline, progressDelivery.query_key);
+      index, progressDelivery.query_key, input.workspace_id, deadline), retained, input, deadline,
+      progressDelivery.query_key, assessed.projection_progress, (prev, next) => {
+        const pinVal = FIELD_SOURCE_PINS.get(prev);
+        if (pinVal !== undefined) FIELD_SOURCE_PINS.set(next, pinVal);
+      });
   }
   cost.recordRetainedLevels(retainedFieldLevels(retained, input.budget.memory_bytes));
   return index;

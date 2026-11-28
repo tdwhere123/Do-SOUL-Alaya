@@ -12,12 +12,14 @@ export type GuardWorldModel =
       mode: "exact_under_guard_model";
       variables: readonly string[];
       worlds: readonly ReadonlyMap<string, boolean>[];
+      constraints?: readonly PremiseGuardExpr[];
     }>
   | Readonly<{
       mode: "sound_interval_only";
       variables: readonly string[];
       forcedLiterals: ReadonlyMap<string, boolean>;
       constraintSatisfiability: ConstraintSatisfiability;
+      constraints?: readonly PremiseGuardExpr[];
     }>;
 
 function collectGuardVariables(exprs: readonly PremiseGuardExpr[]): readonly string[] {
@@ -146,7 +148,7 @@ export function prepareGuardWorldModel(
         worlds.push(assignment);
       }
     }
-    return { mode: "exact_under_guard_model", variables, worlds };
+    return { mode: "exact_under_guard_model", variables, worlds, constraints };
   }
 
   const forced = extractForcedLiterals(constraints);
@@ -155,7 +157,8 @@ export function prepareGuardWorldModel(
       mode: "sound_interval_only",
       variables,
       forcedLiterals: new Map(),
-      constraintSatisfiability: "proven_unsatisfiable"
+      constraintSatisfiability: "proven_unsatisfiable",
+      constraints
     };
   }
   const constraintValues = constraints.map((c) => evalGuard3(c, forced));
@@ -168,8 +171,94 @@ export function prepareGuardWorldModel(
     mode: "sound_interval_only",
     variables,
     forcedLiterals: forced,
-    constraintSatisfiability
+    constraintSatisfiability,
+    constraints
   };
+}
+
+/** Checks whether a joint tuple of guard expressions is simultaneously satisfiable under the guard model. */
+export function areGuardsJointlySatisfiable(
+  guards: readonly PremiseGuardExpr[],
+  model?: GuardWorldModel
+): boolean {
+  if (model?.mode === "exact_under_guard_model") {
+    const modelVars = new Set(model.variables);
+    const guardVars = collectGuardVariables(guards);
+    if (guardVars.every((v) => modelVars.has(v))) {
+      return model.worlds.some((world) => guards.every((g) => evalGuard(g, world)));
+    }
+  }
+  if (model?.mode === "sound_interval_only" && model.constraintSatisfiability === "proven_unsatisfiable") {
+    return false;
+  }
+  const allFormulas = [...(model?.constraints ?? []), ...guards];
+  if (allFormulas.length === 0) return true;
+  const initialAssignment = new Map<string, boolean>(
+    model?.mode === "sound_interval_only" ? model.forcedLiterals : []
+  );
+  const allVars = collectGuardVariables(allFormulas);
+  let remainingNodes = 4096;
+
+  const propagateUnits = (state: Map<string, boolean>): boolean => {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const expr of allFormulas) {
+        const val = evalGuard3(expr, state);
+        if (val === "false") return false;
+        if (val === "true") continue;
+        if (expr.op === "var" && !state.has(expr.var_id)) {
+          state.set(expr.var_id, true);
+          changed = true;
+        } else if (expr.op === "not" && expr.arg.op === "var" && !state.has(expr.arg.var_id)) {
+          state.set(expr.arg.var_id, false);
+          changed = true;
+        } else if (expr.op === "and") {
+          for (const child of expr.args) {
+            if (child.op === "var" && !state.has(child.var_id)) {
+              state.set(child.var_id, true);
+              changed = true;
+            } else if (child.op === "not" && child.arg.op === "var" && !state.has(child.arg.var_id)) {
+              state.set(child.arg.var_id, false);
+              changed = true;
+            }
+          }
+        } else if (expr.op === "or") {
+          const unknownArgs = expr.args.filter((child) => evalGuard3(child, state) === "unknown");
+          if (unknownArgs.length === 1) {
+            const unit = unknownArgs[0]!;
+            if (unit.op === "var" && !state.has(unit.var_id)) {
+              state.set(unit.var_id, true);
+              changed = true;
+            } else if (unit.op === "not" && unit.arg.op === "var" && !state.has(unit.arg.var_id)) {
+              state.set(unit.arg.var_id, false);
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  const search = (current: Map<string, boolean>): boolean => {
+    if (remainingNodes <= 0) return false;
+    remainingNodes -= 1;
+    if (!propagateUnits(current)) return false;
+    if (allFormulas.every((expr) => evalGuard3(expr, current) === "true")) return true;
+    const nextVar = allVars.find((v) => !current.has(v));
+    if (nextVar === undefined) {
+      return allFormulas.every((expr) => evalGuard(expr, current));
+    }
+    const branchTrue = new Map(current);
+    branchTrue.set(nextVar, true);
+    if (search(branchTrue)) return true;
+    const branchFalse = new Map(current);
+    branchFalse.set(nextVar, false);
+    return search(branchFalse);
+  };
+
+  return search(initialAssignment);
 }
 
 /** Evaluates a QualificationTruth in one concrete Boolean world. */

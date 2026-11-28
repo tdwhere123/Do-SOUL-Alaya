@@ -30,6 +30,7 @@ import { sourceFactKey } from "../conditional-field/engine/binding-environment.j
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import { verifyDecodedDeliveryEvidence } from "../observation/delivery-receipt-verifier.js";
+import { reconcileAttachedReceiptWireBudget } from "../observation/task-observation-loop.js";
 import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
 import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
@@ -290,7 +291,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   };
   const fallbackPhaseWork = actual === undefined ? 0 : Object.values(actual.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
   const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
-  return verifyDecodedDeliveryEvidence({
+  const baseReceipt = verifyDecodedDeliveryEvidence({
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
     workspace_id: input.workspace_id, request_digest: params.requestDigest, snapshot_id: index.snapshot_id,
@@ -298,7 +299,12 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
     ...(sel?.anytime_bounds === undefined ? {} : { anytime_bounds: sel.anytime_bounds }),
     candidate_count: sel?.candidate_count ?? index.entries.length, selected_roots: sel?.selected_roots ?? sourceRoots,
     task_evidence: effectiveTaskEvidence, stage_timings_ms: stageTimingsMs,
+    ...(params.verifiedScopeCertificate?.status === "exhausted_under_contract"
+      && params.verifiedScopeCertificate.closure_basis === "complete_authorized_inventory"
+      ? { container_manifest_verified: true }
+      : {}),
     resource_vector: {
+      wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
       page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)),
       memory_bytes_spent: Math.max(0, Math.trunc(actual?.charged_retained_bytes ?? 0)), native_bytes_read: Math.max(0, Math.trunc(actual?.native_bytes ?? 0)),
@@ -306,6 +312,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       garden_enqueue: 0, open_actions_taken: effectiveTaskEvidence.session?.steps_taken ?? 0
     }
   });
+  return reconcileAttachedReceiptWireBudget(passage ?? wire, baseReceipt, budget.max_encoded_bytes);
 }
 
 function buildCandidateInfos(

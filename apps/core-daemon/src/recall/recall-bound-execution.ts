@@ -16,6 +16,7 @@ export type RecallBoundSideEffectMode = "production_mcp" | "benchmark";
 type BoundRecallFieldOptions = Pick<ConditionalFieldRecallParams,
   "pageBudget" | "queryText" | "interpretationClock" | "since" | "until" |
   "continuation" | "cancelled" | "budget" | "enumeration_policy" | "result_kind_view" | "cap_contracts" |
+  "task_evidence" | "response_view" |
   "protocol_version" | "supported_result_kinds" | "supports_source_evidence" |
   "supports_product_updates"
 >;
@@ -99,6 +100,8 @@ export async function invokeBoundRecall<TRecallResult>(
     ...(params.enumeration_policy === undefined ? {} : { enumeration_policy: params.enumeration_policy }),
     ...(params.cap_contracts === undefined ? {} : { cap_contracts: params.cap_contracts }),
     ...(params.result_kind_view === undefined ? {} : { result_kind_view: params.result_kind_view }),
+    ...(params.task_evidence === undefined ? {} : { task_evidence: params.task_evidence }),
+    ...(params.response_view === undefined ? {} : { response_view: params.response_view }),
     ...(params.protocol_version === undefined ? {} : { protocol_version: params.protocol_version }),
     ...(params.supported_result_kinds === undefined
       ? {}

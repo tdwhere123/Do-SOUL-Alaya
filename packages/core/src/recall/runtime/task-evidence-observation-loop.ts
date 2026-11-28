@@ -1,11 +1,8 @@
 import { performance } from "node:perf_hooks";
 import {
   SourceSemanticResourceLedger,
-  TaskDeliveryReceiptSchema,
-  canonicalJson,
   indexEntryCacheKey,
   projectPassageRecallResponse,
-  renderPassageRecallText,
   type BoundedActiveConstraintsResult,
   type DeliveryStageTimingsMs,
   type GapLegalAction,
@@ -20,7 +17,6 @@ import {
   type SoulRecallPassageResponse,
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
-import { fieldContractSha256 } from "../../shared/field-hash.js";
 import type { ContainerInventoryManifest, ObserverMemberIndexSurface } from "../conditional-field/observers/observe-ports.js";
 import { verifyDecodedDeliveryWithPlan, type VerifiedDecodedDelivery } from "../observation/delivery-receipt-verifier.js";
 import { selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
@@ -29,7 +25,8 @@ import {
   buildVerifiedContainerScopeCertificate,
   collectCandidateObligationIds,
   initializeTaskObservationSession,
-  pickNextObservationAction
+  pickNextObservationAction,
+  reconcileAttachedReceiptWireBudget
 } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
@@ -41,7 +38,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
 import { readSelectionDiagnostics, recordSelectionDiagnostics } from "./task-evidence-page-selection.js";
-import { executeGapAction, remainingRequestWorkUnits, type PoolSlot } from "./task-observation-actions.js";
+import { availableLoopWork, executeGapAction, remainingRequestWorkUnits, type PoolSlot } from "./task-observation-actions.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
@@ -66,14 +63,15 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const baseTask: RecallTaskEvidenceContext = maybeTask;
   const { input, initialIndex, cost, deliveryId, requestDigest, pendingRequestDigest } = params;
   const budget = deliveryBudgetOf(input);
-  const manifest = queryContainerManifest(input, baseTask, cost);
+  const finalReserve = framingReserve(input.budget.page_budget);
+  const manifest = queryContainerManifest(input, baseTask, cost, finalReserve);
   const pool = buildInitialPool(initialIndex, input);
   let selectedRootIds = [...new Set(initialIndex.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : [])))];
   let currentSurface = refreshMemberSurface(input, initialIndex);
   let session = initializeTaskObservationSession({
     maxObservationSteps: baseTask.max_observation_steps,
     remainingWorkUnits: remainingRequestWorkUnits(input, cost),
-    finalizationReserve: framingReserve(input.budget.page_budget),
+    finalizationReserve: finalReserve,
     cancelled: input.cancelled === true
   });
   let verifiedCert = baseTask.scope_certificate;
@@ -147,7 +145,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         input, baseTask, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds, acquiredRoots: stepOutcome.addedRootIds,
         budget, nonSourceEntries: pool.nonSourceEntries, deliveryId,
         ...(pendingRequestDigest === undefined ? {} : { pendingRequestDigest }),
-        cost, requestDigest,
+        cost, requestDigest, finalizationReserve: session.finalization_reserve,
         ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {})
       });
       repackWork = repacked.spentWork;
@@ -166,7 +164,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     latestEval = runEval();
   }
 
-  if (currentIndex !== initialIndex) transferPreparedIndexState(initialIndex, currentIndex);
+  if (currentIndex !== initialIndex) {
+    currentIndex = transferPreparedIndexState(initialIndex, currentIndex);
+    latestEval = runEval();
+  }
   attachIndexSurfaces(currentIndex, currentPreviews, currentMetadata, currentEnrichment);
   if (selectionDiagnostics !== undefined) recordSelectionDiagnostics(currentIndex, selectionDiagnostics);
 
@@ -239,44 +240,36 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
       open_actions_taken: params.verifiedSession?.steps_taken ?? priorReceipt?.resource_vector?.open_actions_taken ?? 0
     }
   }).receipt;
-  const rowsWithinBudget = baseReceipt.within_wire_budget;
-  let receipt = baseReceipt;
-  for (let pass = 0; pass < 3; pass += 1) {
-    const finalEnvelope = { ...payload, task_delivery_receipt: receipt };
-    const actualJsonBytes = Buffer.byteLength(JSON.stringify(finalEnvelope), "utf8");
-    const textFits = !isPassage
-      || Buffer.byteLength(renderPassageRecallText(finalEnvelope as SoulRecallPassageResponse), "utf8") <= params.maxEncodedBytes;
-    const nextWithinBudget = rowsWithinBudget && actualJsonBytes <= params.maxEncodedBytes && textFits;
-    if (pass > 0 && receipt.resource_vector.wire_bytes === actualJsonBytes && receipt.within_wire_budget === nextWithinBudget) {
-      return receipt;
-    }
-    receipt = rebuildReceiptWireBudget(receipt, actualJsonBytes, nextWithinBudget);
-  }
-  return receipt;
-}
-
-function rebuildReceiptWireBudget(receipt: TaskDeliveryReceipt, wireBytes: number, withinWireBudget: boolean): TaskDeliveryReceipt {
-  const { receipt_digest: _oldDigest, ...body } = receipt;
-  const updated = {
-    ...body,
-    within_wire_budget: withinWireBudget,
-    resource_vector: { ...body.resource_vector, wire_bytes: wireBytes }
-  };
-  return TaskDeliveryReceiptSchema.parse({
-    ...updated,
-    receipt_digest: fieldContractSha256(canonicalJson(updated))
-  });
+  return reconcileAttachedReceiptWireBudget(payload, baseReceipt, params.maxEncodedBytes);
 }
 
 function estimateActionWorkReserve(action: GapLegalAction): number {
   return action.kind === "bridge_recall" ? 2 : 1;
 }
 
-function queryContainerManifest(input: ConditionalFieldRecallRequest, task: RecallTaskEvidenceContext, cost: RequestCostLedger): ContainerInventoryManifest | undefined {
+function queryContainerManifest(
+  input: ConditionalFieldRecallRequest,
+  task: RecallTaskEvidenceContext,
+  cost: RequestCostLedger,
+  finalizationReserve: number
+): ContainerInventoryManifest | undefined {
   if (task.contract.declared_scope.scope_kind !== "frozen_authorized_subset" || input.readers.containerInventory === undefined) return undefined;
+  const available = availableLoopWork(input, cost, finalizationReserve);
+  if (available < 1) {
+    return {
+      status: "open",
+      domainId: task.contract.declared_scope.domain_id,
+      pins: [],
+      pendingRoundCount: 0,
+      rowsRead: 0,
+      bytesRead: 0,
+      reason: "resource_limited"
+    };
+  }
   const manifest = input.readers.containerInventory({
     workspaceId: input.workspace_id, domainId: task.contract.declared_scope.domain_id,
-    authorizedScopes: input.authorized_scopes, proposedPins: task.contract.declared_scope.authorized_inventory_pins
+    authorizedScopes: input.authorized_scopes, proposedPins: task.contract.declared_scope.authorized_inventory_pins,
+    workLimit: available
   });
   const manifestWork = Math.max(0, manifest.rowsRead);
   cost.add("payload", { budget_work: manifestWork, native_rows: manifest.rowsRead, native_bytes: manifest.bytesRead });
@@ -325,15 +318,18 @@ function repackWithAcquiredCandidates(params: Readonly<{
   pendingRequestDigest?: string;
   cost: RequestCostLedger;
   requestDigest: string;
+  finalizationReserve: number;
   manifestPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
 }>) {
-  const { input, baseTask, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, deliveryId, pendingRequestDigest, cost, requestDigest, manifestPins } = params;
+  const { input, baseTask, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, deliveryId, pendingRequestDigest, cost, requestDigest, finalizationReserve, manifestPins } = params;
   const maxSourceSlots = Math.max(0, input.budget.page_budget - nonSourceEntries.length);
-  if (maxSourceSlots === 0) {
+  const remainingWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, finalizationReserve)));
+  if (maxSourceSlots === 0 || remainingWork < 2) {
+    const fallbackRoots = maxSourceSlots === 0 ? ([] as string[]) : [...incumbentRoots];
     return {
-      selectedRootIds: [] as string[],
-      assembled: assembleCandidateIndex(baseIndex, pool, [], nonSourceEntries),
-      diagnostics: { candidate_count: pool.byRoot.size, selected_roots: [] as string[], select_ms: 0 },
+      selectedRootIds: fallbackRoots,
+      assembled: assembleCandidateIndex(baseIndex, pool, fallbackRoots, nonSourceEntries),
+      diagnostics: { candidate_count: pool.byRoot.size, selected_roots: fallbackRoots, select_ms: 0 },
       spentWork: 0
     };
   }
@@ -350,7 +346,6 @@ function repackWithAcquiredCandidates(params: Readonly<{
     return cand;
   });
   const incumbentIds = incumbentRoots.flatMap((r) => { const c = candByRoot.get(r); return c === undefined ? [] : [c.candidate_id]; });
-  const remainingWork = Math.max(1, Math.min(64_000, remainingRequestWorkUnits(input, cost)));
   const repackMeter = new SourceSemanticResourceLedger({
     work_units: remainingWork,
     memory_bytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes))
@@ -367,6 +362,9 @@ function repackWithAcquiredCandidates(params: Readonly<{
       ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate })
     },
     fit_pack: (selected) => {
+      const assemblyWork = Math.max(1, selected.length);
+      if (repackMeter.work < assemblyWork) return false;
+      repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
       const trial = assembleCandidateIndex(baseIndex, pool, selected.map((c) => c.root_id), nonSourceEntries);
       const trialSurface = refreshMemberSurface(input, trial.index);
       const trialDeliveryId = (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, trial.index) : issuedDeliveryIdOf(trial.index)) ?? deliveryId;
@@ -378,6 +376,12 @@ function repackWithAcquiredCandidates(params: Readonly<{
         catch { return false; }
       }
       const trialPayload = passage ?? wire;
+      const verifyWork = Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(trialPayload), "utf8") / 4096));
+      if (repackMeter.work < verifyWork) {
+        if (repackMeter.work > 0) repackMeter.charge(repackMeter.work, 0, "repack fit_pack exhausted");
+        return false;
+      }
+      repackMeter.charge(verifyWork, 0, "repack fit_pack receipt verification");
       const trialReceipt = verifyFinalRecallDeliveryReceipt({
         payload: trialPayload,
         companionWire: wire,

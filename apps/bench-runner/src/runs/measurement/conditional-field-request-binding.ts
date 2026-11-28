@@ -7,7 +7,9 @@ import {
   QueryViewSchema,
   RequestBudgetSchema,
   ResultKindViewSchema,
+  ScopeCertificateSchema,
   TaskDeliveryReceiptSchema,
+  TaskObservationSessionSchema,
   capContractId,
   type RequestBudget
 } from "@do-soul/alaya-protocol";
@@ -80,6 +82,8 @@ export const ConditionalFieldExecutionReceiptSchema = z.object({
   worker: WorkerReceipt.optional(),
   actual: ActualReceipt.optional(),
   query_preparation: SourceSemanticQueryPreparationSchema.optional(),
+  verified_scope_certificate: ScopeCertificateSchema.optional(),
+  verified_session: TaskObservationSessionSchema.optional(),
   task_delivery_receipt: TaskDeliveryReceiptSchema.optional()
 }).strict().readonly().superRefine((receipt, context) => {
   const compiled = compileConditionalFieldQuery(receipt.compile_input);

@@ -199,5 +199,51 @@ describe("typed evidence algebra", () => {
       contract: threeGoalContract, observations: [guardedStart, guardedEndIncompat, thirdWitness]
     }).evidence_synthesis.relational_join;
     expect(incompat?.conditional_endpoint_alternatives).toEqual([]);
+
+    // Remainder-only shared variable consistency across 2 non-endpoint goals + >6-var joint guard conflict
+    const fourGoalContract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: [
+        { goal_id: "start", endpoint_order: 0, join_vars: [] },
+        { goal_id: "end", endpoint_order: 1, join_vars: [] },
+        { goal_id: "remA", join_vars: ["mid"] },
+        { goal_id: "remB", join_vars: ["mid"] }
+      ]
+    };
+    const remAlpha = { ...observation("ra", "rem-a", { actor: "a", mid: "alpha" }), goal_ids: ["remA"] };
+    const remBeta = { ...observation("rb", "rem-b", { actor: "a", mid: "beta" }), goal_ids: ["remB"] };
+    const remAlpha2 = { ...observation("rb-match", "rem-b-ok", { actor: "a", mid: "alpha" }), goal_ids: ["remB"] };
+    const remDisjoint = reduceTaskEvidence({
+      contract: fourGoalContract,
+      observations: [guardedStart, guardedEndCompat, remAlpha, remBeta]
+    }).evidence_synthesis.relational_join;
+    expect(remDisjoint?.conditional_endpoint_alternatives).toEqual([]);
+
+    const eightVarGuards = ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"].map((id) => ({
+      expr: { op: "or" as const, args: [{ op: "var" as const, var_id: id }, { op: "not" as const, arg: { op: "var" as const, var_id: id } }] },
+      provenance: { kind: "contract_prior" as const, basis_ref: `c-${id}` }
+    }));
+    const largeWorldIncompat = reduceTaskEvidence({
+      contract: fourGoalContract,
+      observations: [guardedStart, guardedEndIncompat, remAlpha, remAlpha2],
+      guard_constraints: eightVarGuards
+    }).evidence_synthesis.relational_join;
+    expect(largeWorldIncompat?.conditional_endpoint_alternatives).toEqual([]);
+    const largeWorldCompat = reduceTaskEvidence({
+      contract: fourGoalContract,
+      observations: [guardedStart, guardedEndCompat, remAlpha, remAlpha2],
+      guard_constraints: eightVarGuards
+    }).evidence_synthesis.relational_join;
+    expect(largeWorldCompat?.conditional_endpoint_alternatives).toHaveLength(1);
+  });
+
+  it("enforces latest.as_of_iso cutoff on fallback latest_active_component when all observations postdate cutoff", () => {
+    const futureObs = observation("fut-1", "future-event", { actor: "a" }, ["2035-06-10", "2035-06-10"]);
+    const undatedObs = observation("und-1", "undated-event", { actor: "a" });
+    const postCutoff = reduceTaskEvidence({
+      contract: contractFor({ kind: "latest", as_of_iso: "2035-01-01T00:00:00Z" }),
+      observations: [futureObs, undatedObs]
+    });
+    expect(postCutoff.evidence_synthesis.latest_active_component).toBeNull();
   });
 });

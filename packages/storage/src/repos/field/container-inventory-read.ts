@@ -26,6 +26,7 @@ export type ContainerManifestReadInput = Readonly<{
   readonly domainId: string;
   readonly authorizedScopes: readonly string[] | null | undefined;
   readonly proposedPins?: readonly ScopeInventoryPin[];
+  readonly workLimit?: number;
 }>;
 
 export type ContainerManifestReadResult = Readonly<{
@@ -45,6 +46,7 @@ export function readContainerInventoryManifest(
   input: ContainerManifestReadInput
 ): ContainerManifestReadResult {
   const { workspaceId, domainId, authorizedScopes, proposedPins } = input;
+  const maxWork = input.workLimit === undefined ? Infinity : Math.max(0, Math.trunc(input.workLimit));
   let rowsRead = 0;
   let bytesRead = 0;
   const fail = (status: "unavailable" | "open", reason: string, pendingRoundCount = 0): ContainerManifestReadResult => ({
@@ -54,48 +56,56 @@ export function readContainerInventoryManifest(
   if (authorizedScopes === undefined || authorizedScopes?.length === 0) {
     return fail("unavailable", "unauthorized_scopes");
   }
+  if (maxWork < 1) {
+    return fail("open", "resource_limited");
+  }
 
   return database.connection.transaction(() => {
+    const roundLimit = Number.isFinite(maxWork) ? Math.min(1025, maxWork + 1) : 1025;
     const roundRows = parseRows(
       cachedReadStatement(database, `
         SELECT round_index, root_id, state FROM host_session_rounds
         WHERE workspace_id = ? AND container_key = ?
-        ORDER BY round_index LIMIT 1025
-      `).all(workspaceId, domainId),
+        ORDER BY round_index LIMIT ?
+      `).all(workspaceId, domainId, roundLimit),
       containerRoundParser,
       "host session container round"
     );
     rowsRead += roundRows.length;
+    if (rowsRead > maxWork) return fail("open", "resource_limited");
     if (roundRows.length > 1024) return fail("open", "container_exceeds_limit");
 
     if (roundRows.length > 0) {
       const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
       if (pendingCount > 0) return fail("open", "pending_container_rounds", pendingCount);
       if (roundRows.some((r) => r.state !== "done")) return fail("open", "erased_or_incomplete_container_round");
-      return verifyRootIdsAsPins(records, workspaceId, roundRows.map((r) => r.root_id), authorizedScopes, proposedPins, domainId, rowsRead, bytesRead);
+      return verifyRootIdsAsPins(records, workspaceId, roundRows.map((r) => r.root_id), authorizedScopes, proposedPins, domainId, rowsRead, bytesRead, maxWork);
     }
 
+    const prefixLimit = Number.isFinite(maxWork) ? Math.min(1025, Math.max(1, maxWork - rowsRead + 1)) : 1025;
     const prefixRows = parseRows(
       cachedReadStatement(database, `
         SELECT DISTINCT source_id FROM source_records
         WHERE workspace_id = ? AND (source_id = ? OR source_id LIKE ? ESCAPE '\\')
-        ORDER BY source_id LIMIT 1025
-      `).all(workspaceId, domainId, `${escapeLike(domainId)}:%`),
+        ORDER BY source_id LIMIT ?
+      `).all(workspaceId, domainId, `${escapeLike(domainId)}:%`, prefixLimit),
       sourceIdParser,
       "container source id"
     );
     rowsRead += prefixRows.length;
+    if (rowsRead > maxWork) return fail("open", "resource_limited");
     if (prefixRows.length > 1024) return fail("open", "container_exceeds_limit");
     if (prefixRows.length > 0) {
       const currentIds: string[] = [];
       for (const { source_id } of prefixRows) {
+        if (rowsRead + 1 > maxWork) return fail("open", "resource_limited");
         const current = records.findCurrent(workspaceId, source_id);
         rowsRead += 1;
         if (current === null) continue;
         currentIds.push(current.record_id);
       }
       if (currentIds.length === 0) return fail("unavailable", "no_active_container_records");
-      return verifyRootIdsAsPins(records, workspaceId, currentIds, authorizedScopes, proposedPins, domainId, rowsRead, bytesRead);
+      return verifyRootIdsAsPins(records, workspaceId, currentIds, authorizedScopes, proposedPins, domainId, rowsRead, bytesRead, maxWork);
     }
 
     return fail("open", "container_not_found");
@@ -110,7 +120,8 @@ function verifyRootIdsAsPins(
   proposedPins: readonly ScopeInventoryPin[] | undefined,
   domainId: string,
   initialRowsRead: number,
-  initialBytesRead: number
+  initialBytesRead: number,
+  maxWork: number
 ): ContainerManifestReadResult {
   let rowsRead = initialRowsRead;
   let bytesRead = initialBytesRead;
@@ -119,12 +130,16 @@ function verifyRootIdsAsPins(
   for (const rootId of rootIds) {
     if (seenRoots.has(rootId)) continue;
     seenRoots.add(rootId);
+    if (rowsRead + 2 > maxWork) {
+      return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "resource_limited" };
+    }
     const row = records.findById(workspaceId, rootId);
     rowsRead += 1;
     if (row === null || row.source_body === null) {
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
     }
     const current = records.findCurrent(workspaceId, row.source_id);
+    rowsRead += 1;
     if (current === null || current.record_id !== row.record_id) {
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "stale_container_member_revision" };
     }
@@ -141,7 +156,7 @@ function verifyRootIdsAsPins(
       byte_length: byteLength
     });
   }
-  if (proposedPins !== undefined && proposedPins.length > 0 && !pinsMatch(pins, proposedPins)) {
+  if (proposedPins !== undefined && !pinsMatch(pins, proposedPins)) {
     return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "caller_pin_mismatch" };
   }
   return { status: "verified_complete", domainId, pins, pendingRoundCount: 0, rowsRead, bytesRead };
