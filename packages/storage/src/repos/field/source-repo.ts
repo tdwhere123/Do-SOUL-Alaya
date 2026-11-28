@@ -258,7 +258,10 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
   }
 
   public readContainerManifest(input: ContainerManifestReadInput): ContainerManifestReadResult {
-    return readContainerInventoryManifest(this.database, this, input);
+    return readContainerInventoryManifest(this.database, this, input, {
+      hostStructure: this.hostStructureColumn,
+      representation: this.representationColumn
+    });
   }
 
   public getHostInventory(workspaceId: string, recordId: string): string | null {

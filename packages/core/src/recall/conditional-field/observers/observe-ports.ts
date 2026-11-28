@@ -345,9 +345,11 @@ export type ObserverReaders = Readonly<{
     readonly authorizedScopes: readonly string[] | null | undefined;
     readonly proposedPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
     readonly workLimit?: number;
+    readonly nativeByteLimit?: number;
   }>) => ContainerInventoryManifest;
   readonly renderMemberIndex?: (input: Readonly<{
     readonly deliveredRootIds: readonly string[];
+    readonly deliveredSourceEntries?: readonly Readonly<{ readonly label: string; readonly rootId: string }>[];
     readonly shownCount: number;
     readonly isPassage: boolean;
   }>) => ObserverMemberIndexSurface | undefined;

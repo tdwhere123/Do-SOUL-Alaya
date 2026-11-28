@@ -245,6 +245,12 @@ function instrumentObserverReaders(
     }),
     ...(readers.measureStoredPairs === undefined ? {} : {
       measureStoredPairs: (input) => chargeNativePage(counters, readers.measureStoredPairs!(input))
+    }),
+    ...(readers.adjacentSourceRoots === undefined ? {} : {
+      adjacentSourceRoots: (input) => chargeNativePage(counters, readers.adjacentSourceRoots!(input))
+    }),
+    ...(readers.containerInventory === undefined ? {} : {
+      containerInventory: (input) => chargeNativePage(counters, readers.containerInventory!(input))
     })
   };
 }

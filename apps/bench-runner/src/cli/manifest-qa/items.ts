@@ -97,10 +97,33 @@ function openAdmittedRegularDescriptor(rawPath: string, label: string): Admitted
   }
 }
 
+export function assertLiveAdmittedDescriptorPath(
+  source: AdmittedRegularFile & Readonly<{ readonly fd: number }>,
+  label: string,
+  phase: string
+): void {
+  const st = fstatSync(source.fd);
+  if (!sameStatIdentity(st, source)) {
+    throw new AlayaError("CONFLICT", `${label} descriptor changed ${phase}: ${source.realPath}`);
+  }
+  if (process.platform === "linux") {
+    const livePath = realpathSync.native(`/proc/self/fd/${source.fd}`);
+    assertNotHeldOut(livePath);
+    if (livePath !== source.realPath) {
+      throw new AlayaError("CONFLICT", `${label} path drifted ${phase}: ${livePath}`);
+    }
+  }
+  const pathStat = lstatSync(source.realPath, { throwIfNoEntry: false });
+  if (pathStat === undefined || pathStat.isSymbolicLink() || !sameStatIdentity(pathStat, source)) {
+    throw new AlayaError("CONFLICT", `${label} pathname no longer binds admitted inode ${phase}: ${source.realPath}`);
+  }
+}
+
 function readAllBytesFromDescriptor(opened: AdmittedRegularFile & Readonly<{ readonly fd: number }>, label: string): Buffer {
   if (opened.size > MAX_TEXT_ARTIFACT_BYTES) {
     throw new AlayaError("VALIDATION", `${label} exceeds max size (${opened.size} > ${MAX_TEXT_ARTIFACT_BYTES})`);
   }
+  assertLiveAdmittedDescriptorPath(opened, label, "before read");
   const buf = Buffer.allocUnsafe(opened.size);
   let offset = 0;
   while (offset < opened.size) {
@@ -108,16 +131,17 @@ function readAllBytesFromDescriptor(opened: AdmittedRegularFile & Readonly<{ rea
     if (n <= 0) break;
     offset += n;
   }
-  const after = fstatSync(opened.fd);
-  if (offset !== opened.size || !sameStatIdentity(after, opened)) {
+  if (offset !== opened.size) {
     throw new AlayaError("CONFLICT", `${label} mutated or unlinked while reading: ${opened.realPath}`);
   }
+  assertLiveAdmittedDescriptorPath(opened, label, "after read");
   return buf;
 }
 
 export function openAndHashAdmittedRegularFile(rawPath: string, label: string): OpenAdmittedRegularFile {
   const opened = openAdmittedRegularDescriptor(rawPath, label);
   try {
+    assertLiveAdmittedDescriptorPath(opened, label, "before hash");
     const hash = createHash("sha256");
     const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
     let offset = 0;
@@ -127,10 +151,10 @@ export function openAndHashAdmittedRegularFile(rawPath: string, label: string): 
       hash.update(chunk.subarray(0, n));
       offset += n;
     }
-    const after = fstatSync(opened.fd);
-    if (offset !== opened.size || !sameStatIdentity(after, opened)) {
+    if (offset !== opened.size) {
       throw new AlayaError("CONFLICT", `${label} mutated or unlinked while hashing: ${opened.realPath}`);
     }
+    assertLiveAdmittedDescriptorPath(opened, label, "after hash");
     return { ...opened, sha256: hash.digest("hex") };
   } catch (error) {
     closeSync(opened.fd);
@@ -139,17 +163,7 @@ export function openAndHashAdmittedRegularFile(rawPath: string, label: string): 
 }
 
 export function copyFromOpenAdmittedFile(source: OpenAdmittedRegularFile, targetPath: string, label: string): void {
-  const before = fstatSync(source.fd);
-  if (!sameStatIdentity(before, source)) {
-    throw new AlayaError("CONFLICT", `${label} descriptor changed before copy: ${source.realPath}`);
-  }
-  if (process.platform === "linux") {
-    const livePath = realpathSync.native(`/proc/self/fd/${source.fd}`);
-    assertNotHeldOut(livePath);
-    if (livePath !== source.realPath) {
-      throw new AlayaError("CONFLICT", `${label} path drifted before copy: ${livePath}`);
-    }
-  }
+  assertLiveAdmittedDescriptorPath(source, label, "before copy");
   mkdirSync(dirname(targetPath), { recursive: true });
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     rmSync(`${targetPath}${suffix}`, { force: true });
@@ -183,10 +197,7 @@ export function copyFromOpenAdmittedFile(source: OpenAdmittedRegularFile, target
       throw new AlayaError("CONFLICT", `${label} digest drifted during descriptor copy`);
     }
     fsyncSync(targetFd);
-    const after = fstatSync(source.fd);
-    if (!sameStatIdentity(after, source)) {
-      throw new AlayaError("CONFLICT", `${label} mutated or unlinked during copy: ${source.realPath}`);
-    }
+    assertLiveAdmittedDescriptorPath(source, label, "after copy");
   } catch (error) {
     failed = true;
     throw error;

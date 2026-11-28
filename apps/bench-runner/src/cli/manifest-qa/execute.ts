@@ -26,33 +26,30 @@ import {
 
 export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
   const openSnapshots = new Map<string, OpenAdmittedRegularFile>();
-  let boundOut: string;
-  let boundCacheSqlite: string | undefined;
-  let preflighted: ReturnType<typeof preflightManifestQaRun>["preflighted"];
-  try {
-    const admitted = preflightManifestQaRun(rawArgs, openSnapshots);
-    boundOut = admitted.boundOut;
-    boundCacheSqlite = admitted.boundCacheSqlite;
-    preflighted = admitted.preflighted;
-  } catch (error) {
-    closeAllOpenSnapshots(openSnapshots);
-    throw error;
-  }
-
-  ensureContainedPhysicalDirectory(boundOut, boundOut, "out", false);
-  const scratch = join(boundOut, "_scratch_snapshots");
-  const sessionsRoot = join(boundOut, "_sessions");
-  prepareContainedScratchDirectory(boundOut, scratch);
-  ensureContainedPhysicalDirectory(boundOut, sessionsRoot, "_sessions", true);
-  const cache = openCompletionCache(boundCacheSqlite);
-  const answer = cachedChat(resolveQaChatConfig(), cache, rawArgs.usdCap, false);
-  const judge = cachedChat(resolveQaJudgeChatConfig(), cache, rawArgs.usdCap, false);
-  const grounding = cachedChat(resolveQaChatConfig(), cache, rawArgs.usdCap, true);
+  let cache: CompletionCache | undefined;
+  let boundOut: string | undefined;
+  let scratch: string | undefined;
+  let outputsReady = false;
   const verdicts: Record<string, unknown>[] = [];
   const receipts: Record<string, unknown>[] = [];
   try {
-    const grouped = bindManifestQaGroups(preflighted, boundOut, scratch);
+    const admitted = preflightManifestQaRun(rawArgs, openSnapshots);
+    const answerCfg = resolveQaChatConfig();
+    const judgeCfg = resolveQaJudgeChatConfig();
+    boundOut = admitted.boundOut;
+    ensureContainedPhysicalDirectory(boundOut, boundOut, "out", false);
+    scratch = join(boundOut, "_scratch_snapshots");
+    const sessionsRoot = join(boundOut, "_sessions");
+    prepareContainedScratchDirectory(boundOut, scratch);
+    ensureContainedPhysicalDirectory(boundOut, sessionsRoot, "_sessions", true);
+    const grouped = bindManifestQaGroups(admitted.preflighted, boundOut, scratch);
     closeAllOpenSnapshots(openSnapshots);
+
+    cache = openCompletionCache(admitted.boundCacheSqlite);
+    outputsReady = true;
+    const answer = cachedChat(answerCfg, cache, rawArgs.usdCap, false);
+    const judge = cachedChat(judgeCfg, cache, rawArgs.usdCap, false);
+    const grounding = cachedChat(answerCfg, cache, rawArgs.usdCap, true);
     for (const [groupIndex, group] of grouped.entries()) {
       const groupSessionRoot = join(
         sessionsRoot,
@@ -71,11 +68,18 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
     }
   } finally {
     closeAllOpenSnapshots(openSnapshots);
-    writeOutputs(boundOut, verdicts, receipts, cache.stats);
-    cache.close();
-    const scratchEntry = lstatSync(scratch, { throwIfNoEntry: false });
-    if (scratchEntry !== undefined && !scratchEntry.isSymbolicLink() && isKernelPhysicalNamedPath(scratch) && isKernelContainedPath(boundOut, scratch)) {
-      rmSync(scratch, { recursive: true, force: true });
+    try {
+      if (outputsReady && boundOut !== undefined && cache !== undefined) {
+        writeOutputs(boundOut, verdicts, receipts, cache.stats);
+      }
+    } finally {
+      cache?.close();
+      if (boundOut !== undefined && scratch !== undefined) {
+        const scratchEntry = lstatSync(scratch, { throwIfNoEntry: false });
+        if (scratchEntry !== undefined && !scratchEntry.isSymbolicLink() && isKernelPhysicalNamedPath(scratch) && isKernelContainedPath(boundOut, scratch)) {
+          rmSync(scratch, { recursive: true, force: true });
+        }
+      }
     }
   }
   return 0;
@@ -171,14 +175,18 @@ async function evaluateItem(
   }, answerChat, judgeChat);
   const receipt = asPublicRecord(grounded.finalRecall);
   const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
+  const scopeKind = grounded.taskEvidence?.contract.declared_scope.scope_kind;
   return {
     verdict: { ...verdict, cohort: item.cohort, category: item.category },
     receipt: {
       question_id: item.question_id,
       cohort: item.cohort,
       task_delivery_receipt: taskReceipt !== undefined,
+      ...(scopeKind === undefined ? {} : { scope_kind: scopeKind }),
+      semantic_status: taskReceipt?.semantic_status,
       scope_status: taskReceipt?.scope_status,
       execution_stop_reason: taskReceipt?.execution_stop_reason,
+      within_wire_budget: taskReceipt?.within_wire_budget,
       groundingStats: grounded.groundingStats,
       delivered_count: delivered.length
     }
@@ -260,6 +268,19 @@ function writeRegularOutputNoFollow(target: string, content: string, label: stri
   }
 }
 
+export function isFalseCertifiedCompleteReceipt(row: Record<string, unknown>): boolean {
+  if (row.scope_kind === "open_corpus" &&
+      (row.semantic_status === "certified_complete" || row.scope_status === "exhausted_under_contract")) {
+    return true;
+  }
+  if (row.semantic_status !== "certified_complete") {
+    return false;
+  }
+  return row.scope_status !== "exhausted_under_contract" ||
+    row.execution_stop_reason !== "no_unresolved_gaps" ||
+    row.within_wire_budget === false;
+}
+
 function buildSummary(
   verdicts: readonly Record<string, unknown>[],
   receipts: readonly Record<string, unknown>[],
@@ -283,9 +304,7 @@ function buildSummary(
       task_receipt_attached: receipts.filter((row) => row.task_delivery_receipt === true).length,
       admitted_mentions: sum(receipts, (row) => Number(asPublicRecord(row.groundingStats)?.admittedMentions ?? 0)),
       rejected_mentions: sum(receipts, (row) => Number(asPublicRecord(row.groundingStats)?.rejectedMentions ?? 0)),
-      false_certified_complete: receipts.filter((row) =>
-        row.scope_status === "exhausted_under_contract" && row.execution_stop_reason !== undefined &&
-        row.execution_stop_reason !== null && row.execution_stop_reason !== "complete").length
+      false_certified_complete: receipts.filter(isFalseCertifiedCompleteReceipt).length
     },
     held_out_cases: 0,
     usd: stats

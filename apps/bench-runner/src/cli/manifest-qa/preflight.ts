@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
@@ -8,6 +8,7 @@ import {
   writeChainArtifact,
   type SemanticChainConfig
 } from "../../runs/recall-measurement/contract.js";
+import { verifySemanticChainSourceIndexReport } from "../../runs/recall-measurement/source-index-binding.js";
 import { semanticChainCacheInputPaths } from "../../runs/recall-measurement/inputs.js";
 import { readCurrentExtractionAuthorityRevision } from "../../runs/extraction/authority/inspection.js";
 import type { ManifestQaArgs } from "./args.js";
@@ -19,6 +20,7 @@ import {
   resolveKernelPath
 } from "./held-out.js";
 import {
+  assertLiveAdmittedDescriptorPath,
   copyFromOpenAdmittedFile,
   openAndHashAdmittedRegularFile,
   parseManifestItemsFromText,
@@ -170,6 +172,16 @@ function bindConfig(
   const rawSourceIndex = asPublicRecord(raw.source_index);
   let boundSourceIndex = rawSourceIndex;
   if (rawSourceIndex !== undefined && preparation !== undefined) {
+    // Validate the ORIGINAL config-to-receipt and SQLite generation bindings BEFORE rebinding paths to scratch.
+    const originalConfigForVerification = SemanticChainConfigSchema.parse({
+      ...raw,
+      ...(item.interpretation_clock === undefined ? {} : { interpretation_clock: item.interpretation_clock }),
+      consumer_revision: current,
+      snapshot_sha256: sha256,
+      consumer_snapshot_path: copy
+    });
+    verifySemanticChainSourceIndexReport(originalConfigForVerification, preparation.payload, copy);
+
     const prepCopy = join(digestDir, `source-index-preparation-${preparation.sha256}.json`);
     assertNotHeldOut(prepCopy);
     assertNoSymlinkOrHardLinkTarget(prepCopy, "scratch preparation copy");
@@ -292,9 +304,9 @@ function preflightAndAdmitItemConfig(
     boundSnapshot = openAndHashAdmittedRegularFile(rawSnapshotPath, "snapshot_path");
     openSnapshots.set(boundSnapshot.realPath, boundSnapshot);
   } else {
+    assertLiveAdmittedDescriptorPath(boundSnapshot, "snapshot_path", "during preflight reuse");
     const st = lstatSync(snapKey);
-    const liveFdStat = fstatSync(boundSnapshot.fd);
-    if (st.isSymbolicLink() || !sameStatIdentity(st, boundSnapshot) || !sameStatIdentity(liveFdStat, boundSnapshot)) {
+    if (st.isSymbolicLink() || !sameStatIdentity(st, boundSnapshot)) {
       throw new AlayaError("CONFLICT", `snapshot_path inode changed: ${snapKey}`);
     }
   }
@@ -302,7 +314,7 @@ function preflightAndAdmitItemConfig(
   if (Object.hasOwn(raw, "snapshot_sha256") && raw.snapshot_sha256 !== undefined && raw.snapshot_sha256 !== boundSnapshot.sha256) {
     throw new AlayaError("CONFLICT", "snapshot_sha256 does not match snapshot file");
   }
-  const preparation = validateAndAdmitPreparationPath(args, raw, prepCache);
+  const preparation = validateAndAdmitPreparationPath(args, raw, boundSnapshot, prepCache);
   return {
     item,
     rawConfig: raw,
@@ -355,6 +367,7 @@ function validateSuppliedConfigRevisionAndSchema(
 function validateAndAdmitPreparationPath(
   args: ManifestQaArgs,
   raw: Record<string, unknown>,
+  snapshot: OpenAdmittedRegularFile,
   prepCache: Map<string, AdmittedPreparationArtifact>
 ): AdmittedPreparationArtifact | undefined {
   const sourceIndex = asPublicRecord(raw.source_index);
@@ -365,34 +378,43 @@ function validateAndAdmitPreparationPath(
   assertNotHeldOut(prepPath);
   assertNoSymlinkOrHardLinkTarget(prepPath, "source_index.preparation_path");
   const key = resolveKernelPath(prepPath);
-  const existing = prepCache.get(key);
-  if (existing !== undefined) {
+  let admitted = prepCache.get(key);
+  if (admitted !== undefined) {
     assertNoSymlinkOrHardLinkTarget(key, "source_index.preparation_path");
     const st = lstatSync(key);
-    if (!sameStatIdentity(st, existing)) {
+    if (!sameStatIdentity(st, admitted)) {
       throw new AlayaError("CONFLICT", `preparation_path inode changed: ${key}`);
     }
-    return existing;
-  }
-  const readPrep = readAdmittedRegularUtf8File(prepPath, "source_index.preparation_path");
-  validateInputPathAgainstOutAndCache(args, readPrep.realPath);
-  const payload = parseChainArtifactEnvelope(readPrep.text);
-  for (const nested of [payload.snapshot_path, asPublicRecord(payload.execution)?.cache_root]) {
-    if (typeof nested === "string" && nested.length > 0) {
-      validateInputPathAgainstOutAndCache(args, nested);
+  } else {
+    const readPrep = readAdmittedRegularUtf8File(prepPath, "source_index.preparation_path");
+    validateInputPathAgainstOutAndCache(args, readPrep.realPath);
+    const payload = parseChainArtifactEnvelope(readPrep.text);
+    for (const nested of [payload.snapshot_path, asPublicRecord(payload.execution)?.cache_root]) {
+      if (typeof nested === "string" && nested.length > 0) {
+        validateInputPathAgainstOutAndCache(args, nested);
+      }
     }
+    admitted = {
+      realPath: readPrep.realPath,
+      dev: readPrep.dev,
+      ino: readPrep.ino,
+      size: readPrep.size,
+      mtimeMs: readPrep.mtimeMs,
+      ctimeMs: readPrep.ctimeMs,
+      sha256: readPrep.sha256,
+      payload
+    };
+    prepCache.set(readPrep.realPath, admitted);
   }
-  const admitted: AdmittedPreparationArtifact = {
-    realPath: readPrep.realPath,
-    dev: readPrep.dev,
-    ino: readPrep.ino,
-    size: readPrep.size,
-    mtimeMs: readPrep.mtimeMs,
-    ctimeMs: readPrep.ctimeMs,
-    sha256: readPrep.sha256,
-    payload
-  };
-  prepCache.set(readPrep.realPath, admitted);
+  // Enforce original config-to-receipt binding before creating out or cache directories.
+  if (chainIdentity(admitted.payload) !== sourceIndex.preparation_identity) {
+    throw new AlayaError("CONFLICT", "Source preparation receipt changed");
+  }
+  if (admitted.payload.snapshot_path !== raw.snapshot_path ||
+      admitted.payload.snapshot_sha256 !== snapshot.sha256 ||
+      admitted.payload.workspace_id !== raw.workspace_id) {
+    throw new AlayaError("CONFLICT", "Source execution does not bind the sealed active generation");
+  }
   return admitted;
 }
 

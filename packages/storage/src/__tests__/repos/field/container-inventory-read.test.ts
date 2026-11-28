@@ -102,4 +102,39 @@ describe("container inventory manifest verification", () => {
       reason: "resource_limited"
     });
   });
+
+  it("verifies prefix-matched container pins via bounded metadata without materializing source_body and enforces nativeByteLimit", () => {
+    const database = openFieldDatabase();
+    databases.push(database);
+    const records = new SqliteFieldSourceRecordRepo(database, fieldSha256);
+    const largeBody = "x".repeat(100_000);
+    const rec = records.insert({
+      ...hashedRecord("workspace-1", largeBody, "doc-pref:part-1"),
+      scope_class: "project"
+    });
+
+    const verified = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "doc-pref",
+      authorizedScopes: ["project"],
+      nativeByteLimit: 4_096
+    });
+    expect(verified.status).toBe("verified_complete");
+    expect(verified.pins).toEqual([pinForRecord(rec)]);
+    expect(verified.bytesRead).toBeGreaterThan(0);
+    expect(verified.bytesRead).toBeLessThan(2_048);
+
+    const byteCapped = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "doc-pref",
+      authorizedScopes: ["project"],
+      nativeByteLimit: 40
+    });
+    expect(byteCapped).toMatchObject({
+      status: "open",
+      pins: [],
+      reason: "resource_limited"
+    });
+    expect(byteCapped.bytesRead).toBeLessThanOrEqual(40);
+  });
 });

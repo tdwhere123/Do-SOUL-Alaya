@@ -196,3 +196,160 @@ it("delivers explicit max_results: 24 from 24 nominated roots while defaulting o
     expect(parsed.items.every(item => item.kind === "source_passage" && item.coverage.next_offset === null)).toBe(true);
   });
 }, 60_000);
+
+it("binds passage continuity to actual rendered row labels across governed items and preserves continuity on continuation pages", async () => {
+  const { createHash } = await import("node:crypto");
+  const { MemoryDimension } = await import("@do-soul/alaya-protocol");
+  const { EventPublisher, RelationAssertionService } = await import("@do-soul/alaya-core");
+  const { SqliteEventLogRepo, SqliteMemoryEntryRepo, SqliteRelationAssertionRepo } = await import("@do-soul/alaya-storage");
+  const { createMemory } = await import("../../mcp-memory/tool/mcp-memory-tool-handler-fixture.js");
+  const { materializeWorkspaceSessionStructuralRelations } = await import("../../../runtime/garden-wiring/session-structural-relations.js");
+  const { runConditionalFieldWorkerRecall } = await import("../../../runtime/recall-read-worker/observer-operations.js");
+  const { createRecallReadWorkerRuntime } = await import("../../../runtime/recall-read-worker/runtime.js");
+
+  const sessionSources = [
+    { id: "host-session:conv-s:0", text: "needle alpha turn zero", eventTime: "2020-01-01T00:00:00.000Z", vector: [1, 0, 0] },
+    { id: "host-session:conv-s:1", text: "needle alpha turn one", eventTime: "2020-01-01T00:01:00.000Z", vector: [1, 0, 0] },
+    { id: "host-session:conv-s:2", text: "needle alpha turn two", eventTime: "2020-01-01T00:02:00.000Z", vector: [1, 0, 0] }
+  ];
+
+  await withIndexedSources(sessionSources, async (fixture) => {
+    const eventLogRepo = new SqliteEventLogRepo(fixture.database);
+    const memId = "70a0b18b-5f8b-4fd2-a1b0-97ce48113fca";
+    await eventLogRepo.append({
+      event_type: "soul.memory.created",
+      entity_type: "memory_entry",
+      entity_id: memId,
+      workspace_id: WS,
+      run_id: "run-1",
+      caused_by: "test",
+      payload_json: { object_id: memId }
+    });
+    const memRepo = new SqliteMemoryEntryRepo(fixture.database);
+    await memRepo.create(createMemory({
+      object_id: memId,
+      workspace_id: WS,
+      run_id: "run-1",
+      scope_class: "project",
+      dimension: MemoryDimension.FACT,
+      content: "needle alpha governed summary",
+      created_at: CLOCK,
+      updated_at: CLOCK
+    }));
+    const rootBySourceId = new Map(fixture.targets.map((t) => [t.source_id, t.target.root_id]));
+    const insertMsg = fixture.database.connection.prepare(
+      `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+       VALUES (?, 'conv-s', ?, ?, 'session', 'conv-s', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
+    );
+    for (const [idx, src] of sessionSources.entries()) {
+      const digest = createHash("sha256").update(src.text, "utf8").digest("hex");
+      insertMsg.run(WS, src.id, idx, src.eventTime, digest, CLOCK, idx, rootBySourceId.get(src.id)!);
+    }
+    const eventPublisher = new EventPublisher({
+      eventLogRepo,
+      runtimeNotifier: { notify: async () => undefined, notifyEntry: async () => undefined },
+      runHotStateService: { apply: () => undefined }
+    });
+    const assertionService = new RelationAssertionService({
+      repo: new SqliteRelationAssertionRepo(fixture.database),
+      eventPublisher,
+      eventHistory: eventLogRepo
+    });
+    await materializeWorkspaceSessionStructuralRelations({
+      database: fixture.database,
+      assertionService,
+      workspaceId: WS,
+      admittedAt: CLOCK
+    });
+
+    const runtime = createRecallReadWorkerRuntime(fixture.database);
+    const mixedPayload = {
+      workspace_id: WS,
+      query_text: "needle alpha",
+      prepared_query: await fixture.prepareQuery({
+        navigation: "needle alpha",
+        signal: new AbortController().signal,
+        remainingMs: () => 60_000
+      }),
+      snapshot_id: `sha256:${"c".repeat(64)}`,
+      interpretation_clock: CLOCK,
+      as_of: CLOCK,
+      expires_at: "2099-01-01T00:00:00.000Z",
+      budget: {
+        schema_version: 1 as const,
+        work_units: 20_000,
+        memory_bytes: 16 * 1024 * 1024,
+        page_budget: 2,
+        finalization_reserve: 2_000,
+        min_envelope: 256
+      },
+      authorized_scopes: { mode: "named" as const, scopes: ["project" as const] },
+      enumeration_policy: "native_query" as const,
+      result_kind_view: "mixed" as const,
+      response_view: "passage" as const,
+      protocol_version: 1 as const,
+      supports_source_evidence: true as const,
+      delivery_budget: { max_total_tokens: 4_000, max_encoded_bytes: 200_000 }
+    };
+    const page1 = runConditionalFieldWorkerRecall(runtime, mixedPayload);
+    const hasGoverned = page1.index.entries.some((entry) => entry.target.kind !== "source_evidence");
+    expect(hasGoverned).toBe(true);
+    const sourcePositions1 = page1.index.entries
+      .map((entry, idx) => ({ entry, label: `R${String(idx + 1).padStart(2, "0")}` }))
+      .filter((x) => x.entry.target.kind === "source_evidence");
+    expect(sourcePositions1.length).toBeGreaterThan(0);
+    for (const sp of sourcePositions1) {
+      expect(page1.continuity_by_label?.[sp.label]).toBeDefined();
+    }
+    if (page1.index.entries[0]?.target.kind !== "source_evidence") {
+      expect(page1.continuity_by_label?.R01).toBeUndefined();
+      expect(sourcePositions1[0]!.label).not.toBe("R01");
+    }
+
+    // Also verify end-to-end through built Worker + RecallService + MCP passage projection across Page 1 (mixed) and Page 2 (continuation)
+    const client = await fixture.openClient();
+    const service = new RecallService({
+      ...createDependencies().dependencies,
+      now: () => CLOCK,
+      readSnapshot: client.readSnapshot,
+      conditionalFieldPort: client.conditionalFieldPort,
+      activeConstraintsPort: client.activeConstraintsPort
+    });
+    const handler = createMcpMemoryToolHandler({ ...createDeps(), now: () => CLOCK, recallService: service });
+    const callPassage = async (extra: Record<string, unknown>) => {
+      const out = await handler.call({
+        toolName: "soul.recall",
+        arguments: {
+          ...capableRecallConsumerDeclaration(),
+          query: "needle alpha",
+          max_results: 2,
+          scope_class: "project",
+          result_kind_view: "mixed",
+          response_view: "passage",
+          ...extra
+        },
+        context: { workspaceId: WS, runId: "run-1", sessionId: "mixed-cont-session", agentTarget: "codex" }
+      });
+      if (!out.ok) throw new Error(JSON.stringify(out.error));
+      return SoulRecallPassageResponseSchema.parse(out.output);
+    };
+
+    const mcpPage1 = await callPassage({});
+    const mcpSource1 = mcpPage1.items.filter((item) => item.kind === "source_passage");
+    expect(mcpPage1.items.some((item) => item.kind !== "source_passage")).toBe(true);
+    expect(mcpSource1.length).toBeGreaterThan(0);
+    for (const item of mcpSource1) {
+      expect(item.continuity).toBeDefined();
+      expect(item.continuity?.has_prev_turn === true || item.continuity?.has_next_turn === true).toBe(true);
+    }
+    expect(mcpPage1.continuation).not.toBeNull();
+
+    const mcpPage2 = await callPassage({ continuation: mcpPage1.continuation });
+    const mcpSource2 = mcpPage2.items.filter((item) => item.kind === "source_passage");
+    expect(mcpSource2.length).toBeGreaterThan(0);
+    for (const item of mcpSource2) {
+      expect(item.continuity).toBeDefined();
+      expect(item.continuity?.has_prev_turn === true || item.continuity?.has_next_turn === true).toBe(true);
+    }
+  });
+}, 60_000);

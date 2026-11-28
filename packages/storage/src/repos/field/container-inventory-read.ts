@@ -1,25 +1,17 @@
-import type { ScopeInventoryPin } from "@do-soul/alaya-protocol";
+import type { ScopeInventoryPin, SourceScopeClass } from "@do-soul/alaya-protocol";
 import type { StorageDatabase } from "../../sqlite/db.js";
 import { cachedReadStatement } from "../../sqlite/dynamic-prepared-statement-cache.js";
-import { parseRows, readIntegerField, readRecord, readStringField, type RowParser } from "../shared/parse-row.js";
+import { fieldSourceRecordParser } from "./mappers/mappers.js";
+import {
+  CURRENT_SOURCE_RECORD_ORDER as CURRENT_ORDER,
+  readSourceProjectionDependencies,
+  SOURCE_RECORD_METADATA_BYTE_MAX as METADATA_MAX,
+  SOURCE_RECORD_METADATA_COLUMNS as COLUMNS
+} from "./source-representation-read.js";
 import type { SqliteFieldSourceRecordRepo } from "./source-repo.js";
 
-const containerRoundParser: RowParser<{ round_index: number; root_id: string; state: string }> = {
-  parse(value) {
-    const r = readRecord(value, "host session container round");
-    return {
-      round_index: readIntegerField(r, "round_index"),
-      root_id: readStringField(r, "root_id"),
-      state: readStringField(r, "state")
-    };
-  }
-};
-
-const sourceIdParser: RowParser<{ source_id: string }> = {
-  parse(value) {
-    return { source_id: readStringField(readRecord(value, "container source id"), "source_id") };
-  }
-};
+const QUOTE_BYTES = 24;
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export type ContainerManifestReadInput = Readonly<{
   readonly workspaceId: string;
@@ -27,6 +19,7 @@ export type ContainerManifestReadInput = Readonly<{
   readonly authorizedScopes: readonly string[] | null | undefined;
   readonly proposedPins?: readonly ScopeInventoryPin[];
   readonly workLimit?: number;
+  readonly nativeByteLimit?: number;
 }>;
 
 export type ContainerManifestReadResult = Readonly<{
@@ -39,14 +32,40 @@ export type ContainerManifestReadResult = Readonly<{
   readonly reason?: string;
 }>;
 
-/** Verifies finite-container membership strictly against SQLite source records and host session rounds. */
+type SchemaColumns = Readonly<{
+  readonly hostStructure: boolean;
+  readonly representation: boolean;
+}>;
+
+function decodeBlobText(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  if (!(value instanceof Uint8Array)) return undefined;
+  try {
+    return UTF8_STRICT.decode(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveSchemaColumns(database: StorageDatabase, provided?: SchemaColumns): SchemaColumns {
+  if (provided !== undefined) return provided;
+  const cols = cachedReadStatement(database, "PRAGMA table_info(source_records)").all() as { name: string }[];
+  return {
+    hostStructure: cols.some((c) => c.name === "host_structure_json"),
+    representation: cols.some((c) => c.name === "source_representation_json")
+  };
+}
+
+/** Verifies finite-container membership strictly against bounded SQLite metadata without materializing source_body. */
 export function readContainerInventoryManifest(
   database: StorageDatabase,
-  records: SqliteFieldSourceRecordRepo,
-  input: ContainerManifestReadInput
+  _records: SqliteFieldSourceRecordRepo,
+  input: ContainerManifestReadInput,
+  providedColumns?: SchemaColumns
 ): ContainerManifestReadResult {
   const { workspaceId, domainId, authorizedScopes, proposedPins } = input;
   const maxWork = input.workLimit === undefined ? Infinity : Math.max(0, Math.trunc(input.workLimit));
+  const maxBytes = input.nativeByteLimit === undefined ? Infinity : Math.max(0, Math.trunc(input.nativeByteLimit));
   let rowsRead = 0;
   let bytesRead = 0;
   const fail = (status: "unavailable" | "open", reason: string, pendingRoundCount = 0): ContainerManifestReadResult => ({
@@ -56,22 +75,40 @@ export function readContainerInventoryManifest(
   if (authorizedScopes === undefined || authorizedScopes?.length === 0) {
     return fail("unavailable", "unauthorized_scopes");
   }
-  if (maxWork < 1) {
+  if (maxWork < 1 || maxBytes < QUOTE_BYTES) {
     return fail("open", "resource_limited");
   }
 
+  const columns = resolveSchemaColumns(database, providedColumns);
+
   return database.connection.transaction(() => {
     const roundLimit = Number.isFinite(maxWork) ? Math.min(1025, maxWork) : 1025;
-    const roundRows = parseRows(
-      cachedReadStatement(database, `
-        SELECT round_index, root_id, state FROM host_session_rounds
-        WHERE workspace_id = ? AND container_key = ?
-        ORDER BY round_index LIMIT ?
-      `).all(workspaceId, domainId, roundLimit),
-      containerRoundParser,
-      "host session container round"
-    );
-    rowsRead += roundRows.length;
+    const roundStmt = cachedReadStatement(database, `
+      WITH _lim(max_row_bytes) AS (VALUES (?))
+      SELECT round_index,
+        CASE WHEN (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0) + 16) <= (SELECT max_row_bytes FROM _lim)
+          THEN CAST(root_id AS BLOB) END AS root_id,
+        CASE WHEN (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0) + 16) <= (SELECT max_row_bytes FROM _lim)
+          THEN CAST(state AS BLOB) END AS state,
+        (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0) + 16) AS row_bytes
+      FROM host_session_rounds
+      WHERE workspace_id = ? AND container_key = ?
+      ORDER BY round_index LIMIT ?
+    `);
+    const roundRows: { root_id: string; state: string }[] = [];
+    const initialMaxRoundBytes = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead) : METADATA_MAX;
+    for (const raw of roundStmt.iterate(initialMaxRoundBytes, workspaceId, domainId, roundLimit) as IterableIterator<Record<string, unknown>>) {
+      rowsRead += 1;
+      const rowBytes = typeof raw.row_bytes === "number" ? raw.row_bytes : QUOTE_BYTES;
+      const rootId = decodeBlobText(raw.root_id);
+      const state = decodeBlobText(raw.state);
+      if (typeof rootId !== "string" || typeof state !== "string" || bytesRead + rowBytes > maxBytes) {
+        bytesRead += Math.min(QUOTE_BYTES, Math.max(0, maxBytes - bytesRead));
+        return fail("open", "resource_limited");
+      }
+      bytesRead += rowBytes;
+      roundRows.push({ root_id: rootId, state });
+    }
     if (rowsRead >= maxWork) return fail("open", "resource_limited");
     if (roundRows.length > 1024) return fail("open", "container_exceeds_limit");
 
@@ -79,83 +116,181 @@ export function readContainerInventoryManifest(
       const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
       if (pendingCount > 0) return fail("open", "pending_container_rounds", pendingCount);
       if (roundRows.some((r) => r.state !== "done")) return fail("open", "erased_or_incomplete_container_round");
-      return verifyRootIdsAsPins(records, workspaceId, roundRows.map((r) => r.root_id), authorizedScopes, proposedPins, domainId, rowsRead, bytesRead, maxWork);
+      return verifyBoundedMembers(
+        database, columns, workspaceId, { kind: "roots", ids: roundRows.map((r) => r.root_id) },
+        authorizedScopes, proposedPins, domainId, rowsRead, bytesRead, maxWork, maxBytes
+      );
     }
 
-    if (maxWork - rowsRead < 1) return fail("open", "resource_limited");
+    if (maxWork - rowsRead < 1 || maxBytes - bytesRead < QUOTE_BYTES) {
+      return fail("open", "resource_limited");
+    }
     const prefixLimit = Number.isFinite(maxWork) ? Math.min(1025, maxWork - rowsRead) : 1025;
-    const prefixRows = parseRows(
-      cachedReadStatement(database, `
-        SELECT DISTINCT source_id FROM source_records
-        WHERE workspace_id = ? AND (source_id = ? OR source_id LIKE ? ESCAPE '\\')
-        ORDER BY source_id LIMIT ?
-      `).all(workspaceId, domainId, `${escapeLike(domainId)}:%`, prefixLimit),
-      sourceIdParser,
-      "container source id"
-    );
-    rowsRead += prefixRows.length;
-    if (rowsRead >= maxWork) return fail("open", "resource_limited");
-    if (prefixRows.length > 1024) return fail("open", "container_exceeds_limit");
-    if (prefixRows.length > 0) {
-      const currentIds: string[] = [];
-      for (const { source_id } of prefixRows) {
-        if (rowsRead + 1 > maxWork) return fail("open", "resource_limited");
-        const current = records.findCurrent(workspaceId, source_id);
-        rowsRead += 1;
-        if (current === null) continue;
-        currentIds.push(current.record_id);
+    const prefixStmt = cachedReadStatement(database, `
+      WITH _lim(max_row_bytes) AS (VALUES (?))
+      SELECT
+        CASE WHEN (COALESCE(octet_length(source_id), 0) + 16) <= (SELECT max_row_bytes FROM _lim)
+          THEN CAST(source_id AS BLOB) END AS source_id,
+        (COALESCE(octet_length(source_id), 0) + 16) AS row_bytes
+      FROM source_records
+      WHERE workspace_id = ? AND (source_id = ? OR source_id LIKE ? ESCAPE '\\')
+      GROUP BY source_id
+      ORDER BY source_id LIMIT ?
+    `);
+    const sourceIds: string[] = [];
+    const maxPrefixRowBytes = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead) : METADATA_MAX;
+    for (const raw of prefixStmt.iterate(maxPrefixRowBytes, workspaceId, domainId, `${escapeLike(domainId)}:%`, prefixLimit) as IterableIterator<Record<string, unknown>>) {
+      rowsRead += 1;
+      const rowBytes = typeof raw.row_bytes === "number" ? raw.row_bytes : QUOTE_BYTES;
+      const sourceId = decodeBlobText(raw.source_id);
+      if (typeof sourceId !== "string" || bytesRead + rowBytes > maxBytes) {
+        bytesRead += Math.min(QUOTE_BYTES, Math.max(0, maxBytes - bytesRead));
+        return fail("open", "resource_limited");
       }
-      if (currentIds.length === 0) return fail("unavailable", "no_active_container_records");
-      return verifyRootIdsAsPins(records, workspaceId, currentIds, authorizedScopes, proposedPins, domainId, rowsRead, bytesRead, maxWork);
+      bytesRead += rowBytes;
+      sourceIds.push(sourceId);
     }
+    if (rowsRead >= maxWork) return fail("open", "resource_limited");
+    if (sourceIds.length > 1024) return fail("open", "container_exceeds_limit");
+    if (sourceIds.length === 0) return fail("open", "container_not_found");
 
-    return fail("open", "container_not_found");
+    return verifyBoundedMembers(
+      database, columns, workspaceId, { kind: "sources", ids: sourceIds },
+      authorizedScopes, proposedPins, domainId, rowsRead, bytesRead, maxWork, maxBytes
+    );
   })();
 }
 
-function verifyRootIdsAsPins(
-  records: SqliteFieldSourceRecordRepo,
+function verifyBoundedMembers(
+  database: StorageDatabase,
+  columns: SchemaColumns,
   workspaceId: string,
-  rootIds: readonly string[],
+  targets: Readonly<{ kind: "roots" | "sources"; ids: readonly string[] }>,
   authorizedScopes: readonly string[] | null,
   proposedPins: readonly ScopeInventoryPin[] | undefined,
   domainId: string,
   initialRowsRead: number,
   initialBytesRead: number,
-  maxWork: number
+  maxWork: number,
+  maxBytes: number
 ): ContainerManifestReadResult {
   let rowsRead = initialRowsRead;
   let bytesRead = initialBytesRead;
   const pins: ScopeInventoryPin[] = [];
-  const seenRoots = new Set<string>();
-  for (const rootId of rootIds) {
-    if (seenRoots.has(rootId)) continue;
-    seenRoots.add(rootId);
-    if (rowsRead + 2 > maxWork) {
+  const seen = new Set<string>();
+  const value = (col: string) =>
+    (col === "host_structure_json" && !columns.hostStructure) ||
+    (col === "source_representation_json" && !columns.representation) ? "NULL" : col;
+  const metaSize = COLUMNS.map((col) => `COALESCE(octet_length(${value(col)}), 0)`).join(" + ");
+  const boundedExpr = (expr: string) => expr === "NULL"
+    ? "NULL"
+    : `CASE typeof(${expr}) WHEN 'text' THEN CAST(${expr} AS BLOB) WHEN 'null' THEN NULL ELSE 1 END`;
+
+  const byIdSql = `WITH _lim(max_bytes) AS (VALUES (?))
+    SELECT ${COLUMNS.map((col) =>
+      `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
+      (${metaSize}) AS metadata_bytes,
+      CASE WHEN retained_content_bytes IS NOT NULL THEN 1 WHEN typeof(source_body) = 'text' THEN 1 ELSE 0 END AS retained,
+      CASE WHEN retained_content_bytes IS NOT NULL THEN retained_content_bytes
+           WHEN typeof(source_body) = 'text' THEN octet_length(source_body)
+           ELSE NULL END AS body_bytes,
+      CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN (
+        SELECT current.record_id = source_records.record_id FROM source_records current INDEXED BY idx_source_records_current
+        WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
+        ORDER BY ${CURRENT_ORDER.replaceAll("source_records.", "current.")} LIMIT 1
+      ) END AS is_current
+    FROM source_records WHERE workspace_id = ? AND record_id = ? LIMIT 1`;
+
+  const byCurrentSourceSql = `WITH _lim(max_bytes) AS (VALUES (?))
+    SELECT ${COLUMNS.map((col) =>
+      `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
+      (${metaSize}) AS metadata_bytes,
+      CASE WHEN retained_content_bytes IS NOT NULL THEN 1 WHEN typeof(source_body) = 'text' THEN 1 ELSE 0 END AS retained,
+      CASE WHEN retained_content_bytes IS NOT NULL THEN retained_content_bytes
+           WHEN typeof(source_body) = 'text' THEN octet_length(source_body)
+           ELSE NULL END AS body_bytes,
+      1 AS is_current
+    FROM source_records INDEXED BY idx_source_records_current
+    WHERE source_records.workspace_id = ? AND source_records.source_id = ?
+    ORDER BY ${CURRENT_ORDER} LIMIT 1`;
+
+  const stepWork = targets.kind === "roots" ? 2 : 1;
+  let activeSourceCount = 0;
+
+  for (const id of targets.ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const remainingBytes = maxBytes - bytesRead;
+    if (rowsRead + stepWork > maxWork || remainingBytes < QUOTE_BYTES) {
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "resource_limited" };
     }
-    const row = records.findById(workspaceId, rootId);
-    rowsRead += 1;
-    if (row === null || row.source_body === null) {
+    const admissibleMeta = Math.min(METADATA_MAX, remainingBytes - QUOTE_BYTES);
+    const raw = (targets.kind === "roots"
+      ? cachedReadStatement(database, byIdSql).get(admissibleMeta, workspaceId, id)
+      : cachedReadStatement(database, byCurrentSourceSql).get(admissibleMeta, workspaceId, id)) as Record<string, unknown> | undefined;
+    rowsRead += stepWork;
+    if (raw === undefined) {
+      if (targets.kind === "sources") continue;
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
     }
-    const current = records.findCurrent(workspaceId, row.source_id);
-    rowsRead += 1;
-    if (current === null || current.record_id !== row.record_id) {
+    const measuredMeta = typeof raw.metadata_bytes === "number" ? raw.metadata_bytes : undefined;
+    if (measuredMeta === undefined || measuredMeta > METADATA_MAX) {
+      bytesRead += QUOTE_BYTES;
+      return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
+    }
+    if (measuredMeta > admissibleMeta) {
+      bytesRead += QUOTE_BYTES;
+      return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "resource_limited" };
+    }
+    bytesRead += measuredMeta + QUOTE_BYTES;
+    if (raw.retained !== 1 || typeof raw.body_bytes !== "number" || raw.body_bytes < 0) {
+      if (targets.kind === "sources") continue;
+      return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
+    }
+    if (raw.is_current !== 1) {
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "stale_container_member_revision" };
     }
-    if (authorizedScopes !== null && (row.scope_class === null || !authorizedScopes.includes(row.scope_class))) {
+    const decoded: Record<string, string | null> = {};
+    let parsedRecord: ReturnType<typeof fieldSourceRecordParser.parse>;
+    try {
+      for (const col of COLUMNS) {
+        const text = decodeBlobText(raw[col]);
+        if (text === undefined) throw new TypeError(`invalid metadata field ${col}`);
+        decoded[col] = text;
+      }
+      parsedRecord = fieldSourceRecordParser.parse({ ...decoded, source_body: null });
+    } catch {
+      return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
+    }
+    const deps = readSourceProjectionDependencies(database, parsedRecord, CURRENT_ORDER, {
+      workLimit: maxWork - rowsRead,
+      nativeByteLimit: maxBytes - bytesRead,
+      baseByteReservation: 0
+    });
+    rowsRead += deps.rowsRead;
+    bytesRead += deps.metadataBytes;
+    if (deps.resourceLimited) {
+      return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "resource_limited" };
+    }
+    if (!deps.available) {
+      if (targets.kind === "sources") continue;
+      return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
+    }
+    activeSourceCount += 1;
+    if (authorizedScopes !== null && (parsedRecord.scope_class === null || !authorizedScopes.includes(parsedRecord.scope_class as SourceScopeClass))) {
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "unauthorized_container_member" };
     }
-    const byteLength = Buffer.byteLength(row.source_body, "utf8");
-    bytesRead += byteLength;
     pins.push({
       workspace_id: workspaceId,
-      root_id: row.record_id,
-      source_version: row.source_version,
-      content_digest: row.content_digest,
-      byte_length: byteLength
+      root_id: parsedRecord.record_id,
+      source_version: parsedRecord.source_version,
+      content_digest: parsedRecord.content_digest,
+      byte_length: raw.body_bytes
     });
+  }
+
+  if (targets.kind === "sources" && activeSourceCount === 0) {
+    return { status: "unavailable", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "no_active_container_records" };
   }
   if (proposedPins !== undefined && !pinsMatch(pins, proposedPins)) {
     return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "caller_pin_mismatch" };

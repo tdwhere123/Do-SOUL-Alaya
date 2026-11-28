@@ -345,7 +345,9 @@ function queryContainerManifest(
 ): ContainerInventoryManifest | undefined {
   if (task.contract.declared_scope.scope_kind !== "frozen_authorized_subset" || input.readers.containerInventory === undefined) return undefined;
   const available = availableLoopWork(input, cost, finalizationReserve);
-  if (available < 1) {
+  const snap = cost.snapshot();
+  const availableBytes = Math.max(0, input.budget.memory_bytes - snap.native_bytes - snap.charged_retained_bytes);
+  if (available < 1 || availableBytes < 24) {
     return {
       status: "open",
       domainId: task.contract.declared_scope.domain_id,
@@ -359,10 +361,15 @@ function queryContainerManifest(
   const manifest = input.readers.containerInventory({
     workspaceId: input.workspace_id, domainId: task.contract.declared_scope.domain_id,
     authorizedScopes: input.authorized_scopes, proposedPins: task.contract.declared_scope.authorized_inventory_pins,
-    workLimit: available
+    workLimit: available, nativeByteLimit: availableBytes
   });
   const manifestWork = Math.min(available, Math.max(0, manifest.rowsRead));
-  cost.add("payload", { budget_work: manifestWork, native_rows: manifest.rowsRead, native_bytes: manifest.bytesRead });
+  cost.add("payload", {
+    budget_work: manifestWork,
+    native_visits: manifest.rowsRead,
+    native_rows: manifest.rowsRead,
+    native_bytes: manifest.bytesRead
+  });
   if (manifestWork > 0) cost.addFieldBudgetWork(manifestWork);
   return manifest;
 }
@@ -410,9 +417,16 @@ function buildInitialPool(index: InformationIndex, input: ConditionalFieldRecall
 
 function refreshMemberSurface(input: ConditionalFieldRecallRequest, index: InformationIndex): ObserverMemberIndexSurface | undefined {
   if (input.readers.renderMemberIndex === undefined) return undefined;
+  const deliveredSourceEntries = index.entries.flatMap((entry, idx) =>
+    entry.target.kind === "source_evidence"
+      ? [{ label: `R${String(idx + 1).padStart(2, "0")}`, rootId: entry.target.root_id }]
+      : []
+  );
   return input.readers.renderMemberIndex({
-    deliveredRootIds: index.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : [])),
-    shownCount: index.entries.length, isPassage: input.response_view === "passage"
+    deliveredRootIds: deliveredSourceEntries.map((entry) => entry.rootId),
+    deliveredSourceEntries,
+    shownCount: index.entries.length,
+    isPassage: input.response_view === "passage"
   });
 }
 

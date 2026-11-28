@@ -69,7 +69,16 @@ export function inspectSemanticChainSourceIndex(filename: string, workspace: str
 export function assertSemanticChainSourceIndex(config: SemanticChainConfig, filename = config.consumer_snapshot_path ?? config.snapshot_path): void {
   const binding = config.source_index;
   if (binding === undefined) return;
-  const report = readChainArtifact(binding.preparation_path);
+  verifySemanticChainSourceIndexReport(config, readChainArtifact(binding.preparation_path), filename);
+}
+
+export function verifySemanticChainSourceIndexReport(
+  config: SemanticChainConfig,
+  report: unknown,
+  filename = config.consumer_snapshot_path ?? config.snapshot_path
+): void {
+  const binding = config.source_index;
+  if (binding === undefined) return;
   if (report === undefined || chainIdentity(report) !== binding.preparation_identity) {
     throw new AlayaError("CONFLICT", "Source preparation receipt changed");
   }

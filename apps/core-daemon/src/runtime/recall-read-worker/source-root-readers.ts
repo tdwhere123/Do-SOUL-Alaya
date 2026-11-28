@@ -25,8 +25,8 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
     sourceHostInventory: ({ rootId, authorizedScopes, ...input }) => authorizedScopes === undefined
       ? { status: "unavailable", nativeBytes: 0, work: 0, memory: 0, rowsRead: 0 }
       : records.readHostInventory({ ...input, recordId: rootId, authorizedScopes }),
-    containerInventory: ({ workspaceId, domainId, authorizedScopes, proposedPins, workLimit }) =>
-      records.readContainerManifest({ workspaceId, domainId, authorizedScopes, proposedPins, workLimit }),
+    containerInventory: ({ workspaceId, domainId, authorizedScopes, proposedPins, workLimit, nativeByteLimit }) =>
+      records.readContainerManifest({ workspaceId, domainId, authorizedScopes, proposedPins, workLimit, nativeByteLimit }),
     adjacentSourceRoots: ({ workspaceId, rootId, steps, asOf, byteLimit, nativeByteLimit, workLimit, authorizedScopes }) => {
       if (authorizedScopes === undefined || authorizedScopes?.length === 0) {
         return { rows: [], rowsRead: 0, bytesRead: 0, nativeWork: 0, unavailable: true };

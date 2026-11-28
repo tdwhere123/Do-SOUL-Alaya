@@ -20,6 +20,7 @@ import {
 } from "../../cli/manifest-qa/preflight.js";
 import * as cacheModule from "../../cli/manifest-qa/cache.js";
 import { openCompletionCache } from "../../cli/manifest-qa/cache.js";
+import { isFalseCertifiedCompleteReceipt } from "../../cli/manifest-qa/execute.js";
 import { runCli } from "../../cli/index.js";
 import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
 
@@ -403,6 +404,165 @@ describe("manifest-qa CLI", () => {
         daemonWorkspace = d.workspaceId;
       });
       expect(daemonWorkspace).toBe(f1.admitted.plan.config.workspace_id);
+
+      // Post-copy / parent-rename check rejects ancestor directory rename even when (dev, ino, nlink, mtime, ctime) stay identical
+      const parentMoveBase = join(runRoot, "parent-move-base");
+      const dirBefore = join(parentMoveBase, "dir-a");
+      const dirAfter = join(parentMoveBase, "dir-b");
+      mkdirSync(dirBefore, { recursive: true });
+      const fileInDir = join(dirBefore, "snap.bin");
+      writeFileSync(fileInDir, "immutable-bytes");
+      const openedInDir = openAndHashAdmittedRegularFile(fileInDir, "snapshot_path");
+      try {
+        renameSync(dirBefore, dirAfter);
+        expect(() => copyFromOpenAdmittedFile(openedInDir, join(parentMoveBase, "copy.bin"), "snapshot_path")).toThrow(/path drifted|pathname no longer binds/);
+      } finally {
+        try { closeSync(openedInDir.fd); } catch { /* Closed */ }
+      }
+
+      // Setup failure (regular file at <out>/_scratch_snapshots) leaks zero snapshot descriptors in /proc/self/fd
+      const badSetupOut = join(runRoot, "out-regular-scratch-blocker");
+      mkdirSync(badSetupOut, { recursive: true });
+      writeFileSync(join(badSetupOut, "_scratch_snapshots"), "not-a-directory");
+      const fdsBefore = process.platform === "linux" ? readdirSync("/proc/self/fd").length : 0;
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", badSetupOut, "--cache-sqlite", join(runRoot, "never-opened-setup-cache.sqlite"), "--usd-cap", "0"
+      ])).toBe(2);
+      if (process.platform === "linux") {
+        const leakedToSnap = readdirSync("/proc/self/fd").filter((fd) => {
+          try {
+            const target = readFileSync(`/proc/self/fdinfo/${fd}`, "utf8");
+            return target.length >= 0 && resolveKernelPath(`/proc/self/fd/${fd}`) === resolveKernelPath(f1.admitted.plan.config.snapshot_path);
+          } catch {
+            return false;
+          }
+        });
+        expect(leakedToSnap).toEqual([]);
+        expect(readdirSync("/proc/self/fd").length).toBeLessThanOrEqual(fdsBefore);
+      }
+
+      // Rejects stale preparation_identity and receipt naming a different snapshot_path before creating out or cache
+      const { writeChainArtifact } = await import("../../runs/recall-measurement/contract.js");
+      const siDir = join(runRoot, "si-preflight-check");
+      mkdirSync(siDir, { recursive: true });
+      const validProfile = {
+        provider_kind: "local_onnx",
+        model_id: "local-model",
+        model_revision: "rev-1",
+        artifact_digest: `sha256:${"a".repeat(64)}`,
+        tokenizer_revision: "tok-1",
+        dimensions: 3,
+        preprocessing: "none",
+        normalization: "l2",
+        max_input_tokens: 512,
+        windowing: "utf8-byte-windows.v1" as const,
+        window_bytes: 512
+      };
+      const wrongSnapReceiptPath = join(siDir, "prep-wrong-snap.json");
+      const wrongSnapPayload = {
+        contract: "semantic-chain-source-preparation-v1",
+        snapshot_path: join(siDir, "different-snapshot.sqlite"),
+        snapshot_sha256: snapSha,
+        workspace_id: f1.admitted.plan.config.workspace_id,
+        execution: { cache_root: join(siDir, "cache"), model_id: "local-model" },
+        index: {
+          configuration: { revision: "cfg-1", profile: validProfile },
+          config_id: "c".repeat(64),
+          profile_id: "p".repeat(64),
+          selection_revision: 1,
+          generation_id: "g".repeat(64),
+          source_epoch: 1,
+          status: "ready" as const,
+          enumeration_complete: true,
+          target_count: 1,
+          completed_count: 1
+        },
+        setup: { status: "settled", binding: { status: "ready", profile_id: "p".repeat(64), profile: validProfile } }
+      };
+      writeChainArtifact(wrongSnapReceiptPath, wrongSnapPayload);
+      let siErr = "";
+      const prevErr = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array) => {
+        siErr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stderr.write;
+      try {
+        const staleIdOut = join(runRoot, "never-created-stale-id-out");
+        const staleIdManifest = join(runRoot, "manifest-stale-prep-id.json");
+        writeFileSync(staleIdManifest, JSON.stringify({
+          items: [{
+            question_id: "q-stale-id",
+            question: QUESTION,
+            gold_answer: "A",
+            config: {
+              ...f1.admitted.plan.config,
+              snapshot_sha256: snapSha,
+              source_index: {
+                kind: "cached_local",
+                cache_root: join(siDir, "cache"),
+                model_id: "local-model",
+                preparation_path: wrongSnapReceiptPath,
+                preparation_identity: "0".repeat(64),
+                index: wrongSnapPayload.index
+              }
+            }
+          }]
+        }));
+        expect(await runCli(["manifest-qa", "--manifest", staleIdManifest, "--out", staleIdOut])).toBe(2);
+        expect(siErr).toContain("Source preparation receipt changed");
+        expect(existsSync(staleIdOut)).toBe(false);
+
+        siErr = "";
+        const wrongSnapOut = join(runRoot, "never-created-wrong-snap-out");
+        const wrongSnapManifest = join(runRoot, "manifest-wrong-snap-prep.json");
+        writeFileSync(wrongSnapManifest, JSON.stringify({
+          items: [{
+            question_id: "q-wrong-snap",
+            question: QUESTION,
+            gold_answer: "A",
+            config: {
+              ...f1.admitted.plan.config,
+              snapshot_sha256: snapSha,
+              source_index: {
+                kind: "cached_local",
+                cache_root: join(siDir, "cache"),
+                model_id: "local-model",
+                preparation_path: wrongSnapReceiptPath,
+                preparation_identity: chainIdentity(wrongSnapPayload),
+                index: wrongSnapPayload.index
+              }
+            }
+          }]
+        }));
+        expect(await runCli(["manifest-qa", "--manifest", wrongSnapManifest, "--out", wrongSnapOut])).toBe(2);
+        expect(siErr).toContain("Source execution does not bind the sealed active generation");
+        expect(existsSync(wrongSnapOut)).toBe(false);
+      } finally {
+        process.stderr.write = prevErr;
+      }
+
+      // Summary false_certified_complete accepts valid exhausted certification (no_unresolved_gaps) and flags premature/open-corpus certification
+      expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "frozen_authorized_subset",
+        semantic_status: "certified_complete",
+        scope_status: "exhausted_under_contract",
+        execution_stop_reason: "no_unresolved_gaps",
+        within_wire_budget: true
+      })).toBe(false);
+      expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "frozen_authorized_subset",
+        semantic_status: "certified_complete",
+        scope_status: "exhausted_under_contract",
+        execution_stop_reason: "budget_exhausted",
+        within_wire_budget: true
+      })).toBe(true);
+      expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "open_corpus",
+        semantic_status: "certified_complete",
+        scope_status: "exhausted_under_contract",
+        execution_stop_reason: "no_unresolved_gaps",
+        within_wire_budget: true
+      })).toBe(true);
 
       // Refuses symlinked _scratch_snapshots/<sha256> digest directory before copying snapshot or checking consumer_revision
       const symlinkScratchOut = join(runRoot, "out-symlink-scratch");
