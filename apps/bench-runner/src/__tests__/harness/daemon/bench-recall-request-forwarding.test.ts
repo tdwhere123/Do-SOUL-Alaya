@@ -38,7 +38,9 @@ const OPTIONAL_INVOKE_KEYS = [
   "timeFilter",
   "enumeration_policy",
   "cap_contracts",
-  "result_kind_view"
+  "result_kind_view",
+  "task_evidence",
+  "response_view"
 ] as const;
 
 const budget: NonNullable<BenchRecallOptions["budget"]> = {
@@ -109,6 +111,19 @@ describe("prepareBenchRecallRequest forwarding", () => {
     expect(invoke.timeFilter).toBe(timeFilter);
     expect(invoke.enumeration_policy).toBe("native_query");
     expect(invoke.result_kind_view).toBe("mixed");
+  });
+
+  it("forwards task_evidence and response_view only when supplied", () => {
+    const omitted = prepareBenchRecallRequest(requestInput(), "needle");
+    expect(Object.hasOwn(omitted, "task_evidence")).toBe(false);
+    expect(Object.hasOwn(omitted, "response_view")).toBe(false);
+    const task_evidence = { mode: "select" as const, contract: { contract_version: 1 as const } };
+    const invoke = prepareBenchRecallRequest(requestInput(), "needle", {
+      response_view: "passage",
+      task_evidence: task_evidence as never
+    });
+    expect(invoke.response_view).toBe("passage");
+    expect(invoke.task_evidence).toBe(task_evidence);
   });
 
   it("forwards continuation: null as an own property rather than omitting it", () => {

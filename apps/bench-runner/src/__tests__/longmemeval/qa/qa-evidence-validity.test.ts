@@ -17,7 +17,9 @@ function input() {
     objectId: `m${index}`, objectKind: "memory_entry", sessionId: index < 2 ? "same" : `s${index}`,
     content: `fact-${index}`, hasAnswer: index === 11
   }));
-  return { question, isAbstention: false, results: entries.map((entry) => ({ object_id: entry.objectId })),
+  return { question, isAbstention: false, results: entries.map((entry) => ({
+    object_id: entry.objectId, content_preview: entry.content
+  })),
     goldMemoryIds: ["m11"], goldObjectIdentities: [{ objectKind: "memory_entry" as const, objectId: "m11" }],
     sidecar: new Map(entries.map((entry) => [buildLongMemEvalSidecarKey(entry.objectKind, entry.objectId), entry])) };
 }
@@ -41,10 +43,11 @@ it.each([false, true])("attributes withheld gold to clipping even when another g
     vi.stubEnv("ALAYA_BENCH_QA_DUMP", join(root, "qa.jsonl"));
     vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", "45");
     const fixture = input();
-    const first = fixture.sidecar.get(buildLongMemEvalSidecarKey("memory_entry", "m0"))!;
-    if (!anotherGoldExposed) fixture.sidecar.set(buildLongMemEvalSidecarKey("memory_entry", "m0"), { ...first, content: "x".repeat(100) });
+    const results = anotherGoldExposed
+      ? fixture.results
+      : fixture.results.map((row, index) => index === 0 ? { ...row, content_preview: "x".repeat(100) } : row);
     const calls: string[] = [];
-    await scoreLongMemEvalQaIfRequested({ ...fixture, goldMemoryIds: ["m1"],
+    await scoreLongMemEvalQaIfRequested({ ...fixture, results, goldMemoryIds: ["m1"],
       goldObjectIdentities: (anotherGoldExposed ? ["m0", "m1"] : ["m1"]).map((objectId) => ({ objectKind: "memory_entry" as const, objectId })), qaChat: async (_system, user) => {
         calls.push(user); return calls.length === 1 ? "wrong" : "no";
       } });

@@ -9,9 +9,9 @@ import {
 } from "./contract.js";
 
 const COORDINATE_FIELDS = ["query_coordinates", "interpretation_proposal"] as const;
-const MISPLACED_COORDINATE_FIELDS = ["question_time", "evidence_conditions", "evidence_relation"] as const;
+const MISPLACED_COORDINATE_FIELDS = ["question_time", "evidence_conditions", "evidence_relation", "task_evidence"] as const;
 const CALLABLE_RECALL_BASE_FIELDS = ["query", "max_results", "since", "until", "response_view", "continuation"] as const;
-const CALLABLE_RECALL_COORDINATE_FIELDS = [...CALLABLE_RECALL_BASE_FIELDS, "query_coordinates"] as const;
+const CALLABLE_RECALL_COORDINATE_FIELDS = [...CALLABLE_RECALL_BASE_FIELDS, "query_coordinates", "task_evidence"] as const;
 const CALLABLE_OPEN_POINTER_FIELDS = [
   "delivery_id",
   "label",
@@ -40,6 +40,11 @@ const PASSAGE_ISO_TIME_SCHEMA = {
   type: "string",
   nullable: true,
   format: "date-time"
+} as const;
+const CALLABLE_TASK_EVIDENCE_SCHEMA = {
+  type: "object",
+  additionalProperties: true,
+  description: "Caller-bound task evidence for a follow-up soul.recall. Mentions must cite issued span_id values from the prior catalog."
 } as const;
 
 const NON_CALLABLE_INSTRUCTION_PATTERNS = [
@@ -162,13 +167,14 @@ function projectCallableReadOnlyTool(
       : CALLABLE_RECALL_COORDINATE_FIELDS;
     next.description = profile === "plain_query"
       ? 'Start with soul.recall {"query": "..."}. Parameters: query (string), max_results (int, default 10), since/until (ISO UTC), response_view ("compact"|"full"), continuation (from prior page for next page). Returns ranked results and optional member_index with delivery_id and R-labels.'
-      : 'Start with soul.recall {"query": "..."}. Optional query_coordinates: {"question_time":{"intervals":[{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]},"evidence_conditions":[{"statement":"...","speaker":"user"|"assistant","anchors":["..."]}],"evidence_relation":"derived"}. Parameters: query, max_results (default 10), since/until (ISO UTC), response_view ("compact"|"full"), continuation (from prior page for next page).';
+      : 'Start with soul.recall {"query": "..."}. Optional query_coordinates: {"question_time":{"intervals":[{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]},"evidence_conditions":[{"statement":"...","speaker":"user"|"assistant","anchors":["..."]}],"evidence_relation":"derived"}. Optional task_evidence cites issued span_id values from the prior catalog. Parameters: query, max_results (default 10), since/until (ISO UTC), response_view ("compact"|"full"), continuation (from prior page for next page).';
     if (passage) next.description = String(next.description)
       .replace('"compact"|"full"', '"passage"|"compact"|"full"')
       .replace("default 10", "default 10; 6,000 B passage page budget, up to 24 in passage view for broad sweeps")
       .replace("Returns ranked results and optional member_index with delivery_id and R-labels.",
         "Passage view returns source fragments, coverage and a directory with delivery_id and R-labels.");
     retainSchemaProperties(next, keepFields);
+    compactCallableTaskEvidence(next);
     if (passage || profile === "plain_query") simplifyRecallToolProperties(next, passage);
     return next;
   }
@@ -193,10 +199,21 @@ export function callableToolParameters(
     ? (passage ? CALLABLE_OPEN_POINTER_PASSAGE_FIELDS : CALLABLE_OPEN_POINTER_FIELDS)
     : (profile === "plain_query" ? CALLABLE_RECALL_BASE_FIELDS : CALLABLE_RECALL_COORDINATE_FIELDS);
   retainSchemaProperties(projected, allowedFields);
+  compactCallableTaskEvidence(projected);
   if (tool === "soul.recall" && (passage || profile === "plain_query")) {
     simplifyRecallToolProperties(projected, passage);
   }
   return projected.inputSchema;
+}
+
+function compactCallableTaskEvidence(tool: Record<string, unknown>): void {
+  const schema = isPlainObject(tool.inputSchema)
+    ? tool.inputSchema
+    : isPlainObject(tool.input_schema)
+      ? tool.input_schema
+      : null;
+  if (schema === null || !isPlainObject(schema.properties) || !("task_evidence" in schema.properties)) return;
+  schema.properties.task_evidence = { ...CALLABLE_TASK_EVIDENCE_SCHEMA };
 }
 
 function simplifyRecallToolProperties(tool: Record<string, unknown>, passage: boolean): void {

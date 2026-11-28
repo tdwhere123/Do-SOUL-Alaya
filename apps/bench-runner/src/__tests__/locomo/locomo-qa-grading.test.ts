@@ -65,7 +65,7 @@ describe("LoCoMo runner", () => {
     expect(factualJudgeUser).not.toContain("Explanation:");
   });
 
-  it("keeps category-3 LoCoMo QA on the label-blind reader and still widens recall", async () => {
+  it("keeps category-3 LoCoMo QA on the label-blind reader without type-based widening", async () => {
     vi.stubEnv("ALAYA_BENCH_QA_WIDE_AGG", "1");
     loadLocomoMock.mockResolvedValue([
       {
@@ -107,7 +107,7 @@ describe("LoCoMo runner", () => {
     expect(result.payload.kpi.r_at_5).toBe(1);
     expect(
       (recall.mock.calls[0] as unknown as unknown[] | undefined)?.[1]
-    ).toMatchObject({ maxResults: 20 });
+    ).toMatchObject({ maxResults: 10 });
     expect(result.payload.kpi.qa_metrics).toMatchObject({
       answer_model: "answer-test",
       judge_model: "judge-test",

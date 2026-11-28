@@ -98,6 +98,11 @@ export function buildBenchRecallResponse(
 } {
   const budget = RequestBudgetSchema.parse(requestBudget);
   const index = frameEncodedIndex(validateBenchRecallIndex(recallResult, budget), results);
+  const receipt = recallResult.execution_receipt;
+  const taskReceipt = receipt !== undefined && typeof receipt === "object" &&
+    "task_delivery_receipt" in receipt
+    ? receipt.task_delivery_receipt
+    : undefined;
   const response = SoulMemorySearchResponseSchema.parse({
     delivery_id: deliveryId,
     protocol_version: 1,
@@ -109,8 +114,14 @@ export function buildBenchRecallResponse(
     total_count: results.length,
     degradation_reason: recallResult.degradation_reason
   });
-  return {
+  const withTaskSurface = SoulMemorySearchResponseSchema.safeParse({
     ...response,
+    ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index }),
+    ...(taskReceipt === undefined ? {} : { task_delivery_receipt: taskReceipt })
+  });
+  const parsed = withTaskSurface.success ? withTaskSurface.data : response;
+  return {
+    ...parsed,
     // The receipt schema retains the declared preparation state and refuses an
     // unparseable one, so this literal is the measured zero admitted above, not
     // a substitute for missing preparation evidence.

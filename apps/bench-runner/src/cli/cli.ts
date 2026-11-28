@@ -22,6 +22,7 @@ import {
 } from "./cli-commands.js";
 import { runWp1MeasurementClosureCli } from
   "../runs/recall-measurement/verifiable-replay/wp1-measurement-closure-cli.js";
+import { runManifestQaCommand } from "./manifest-qa/command.js";
 
 const HELP_TEXT = `alaya-bench-runner — daemon-attached benchmark harness
 
@@ -67,6 +68,8 @@ Usage:
   alaya-bench-runner openai-batch --workload live-mcp --work-root <dir> --spend-cap <json> --input <jsonl> [--output <answered.jsonl>] [--offset N] [--limit N] [--retry-incomplete]
   alaya-bench-runner c54-wp1-measurement-closure [--alaya-root <path>] [--worktree-root <path>] [--output-dir <path>]
     Offline $0 WP1 measurement closure. Writes JSONL/JSON/MD. Does not overwrite EXP2/CF2/D23 sources.
+  alaya-bench-runner manifest-qa --manifest <path> --out <dir> [--cohorts panel24,lme60,locomo60] [--question-ids <csv>] [--limit N] [--cache-sqlite <path>] [--usd-cap N] [--max-observation-steps N]
+    Official sealed-snapshot cohort QA. Public soul.recall + task_evidence grounding + universal reader. Refuses held-out snapshot paths.
   alaya-bench-runner --help
 
 Variants:
@@ -114,6 +117,7 @@ export async function runCli(argv: ReadonlyArray<string>): Promise<number> {
   }
   if (command === "source-snapshot") return runSourceSnapshotCommand(rest);
   if (command === "c54-wp1-measurement-closure") return runWp1MeasurementClosureCli(rest);
+  if (command === "manifest-qa") return runManifestQaCommand(rest);
   const opts = parseCommandFlags(rest);
   if (opts === null) return 2;
   const compatibilityError = commandFlagCompatibilityError(command, opts);

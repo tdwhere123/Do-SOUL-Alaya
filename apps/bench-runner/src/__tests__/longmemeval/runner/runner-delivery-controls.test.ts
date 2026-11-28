@@ -3,8 +3,7 @@ import { recallOptionsForPolicyShape } from "../../../datasets/longmemeval/runne
 import {
   dedupeQaDeliveredCandidates,
   resolveQaDeliveryBudget,
-  shouldDedupQaDelivery,
-  WIDE_QA_DELIVERY_QUESTION_TYPES
+  shouldDedupQaDelivery
 } from "../../../datasets/longmemeval/runner/question/runner-question.js";
 
 afterEach(() => {
@@ -32,49 +31,25 @@ describe("recallOptionsForPolicyShape", () => {
 });
 
 describe("resolveQaDeliveryBudget", () => {
-  it("keeps precise question types at the default narrow budget", () => {
-    expect(resolveQaDeliveryBudget("temporal-reasoning")).toEqual({
+  it("uses a uniform label-blind budget of 10", () => {
+    expect(resolveQaDeliveryBudget()).toEqual({
       deliverK: 10,
       useWideDelivery: false
     });
   });
 
-  it("widens aggregation-style question types to 20 when ALAYA_BENCH_QA_WIDE_AGG is enabled", () => {
+  it("does not widen on ALAYA_BENCH_QA_WIDE_AGG", () => {
     vi.stubEnv("ALAYA_BENCH_QA_WIDE_AGG", "1");
-    expect(resolveQaDeliveryBudget("multi-session")).toEqual({
-      deliverK: 20,
-      useWideDelivery: true
-    });
-    expect(resolveQaDeliveryBudget("knowledge-update")).toEqual({
-      deliverK: 20,
-      useWideDelivery: true
-    });
-    expect(resolveQaDeliveryBudget("temporal-reasoning")).toEqual({
+    expect(resolveQaDeliveryBudget()).toEqual({
       deliverK: 10,
       useWideDelivery: false
     });
   });
 
-  it("lets the global ALAYA_BENCH_QA_DELIVER_K override every type", () => {
+  it("lets the global ALAYA_BENCH_QA_DELIVER_K override the whole run", () => {
     vi.stubEnv("ALAYA_BENCH_QA_DELIVER_K", "17");
-    expect(resolveQaDeliveryBudget("temporal-reasoning")).toEqual({
+    expect(resolveQaDeliveryBudget()).toEqual({
       deliverK: 17,
-      useWideDelivery: true
-    });
-  });
-
-  it("includes locomo-aggregation in the wide-delivery set", () => {
-    expect(WIDE_QA_DELIVERY_QUESTION_TYPES.has("locomo-aggregation")).toBe(true);
-  });
-
-  it("widens locomo-aggregation only when ALAYA_BENCH_QA_WIDE_AGG is set", () => {
-    expect(resolveQaDeliveryBudget("locomo-aggregation")).toEqual({
-      deliverK: 10,
-      useWideDelivery: false
-    });
-    vi.stubEnv("ALAYA_BENCH_QA_WIDE_AGG", "1");
-    expect(resolveQaDeliveryBudget("locomo-aggregation")).toEqual({
-      deliverK: 20,
       useWideDelivery: true
     });
   });

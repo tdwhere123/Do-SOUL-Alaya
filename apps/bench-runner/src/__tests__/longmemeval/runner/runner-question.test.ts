@@ -62,7 +62,7 @@ describe("runLongMemEvalQuestion QA delivery", () => {
       .toMatch(/\[bench_profile\].*relation_projection_checkpoint=/u);
   });
 
-  it("dedupes the gold-only runner path before building QA context", async () => {
+  it("ignores gold-only substitution and dedupes public recall passages", async () => {
     vi.stubEnv("ALAYA_BENCH_DELIVER_GOLD_ONLY", "1");
 
     const question: LongMemEvalQuestion = {
@@ -129,9 +129,25 @@ describe("runLongMemEvalQuestion QA delivery", () => {
       keptPairs: 0,
       admitted: 0
     }));
-    const recall = vi.fn(async () =>
-      buildRecallResult("delivery-1", ["memory-decoy-1"])
-    );
+    const recall = vi.fn(async () => {
+      const base = buildRecallResult("delivery-1", [
+        "memory-gold-1",
+        "memory-gold-2",
+        "memory-gold-3"
+      ]);
+      const previews: Record<string, string> = {
+        "memory-gold-1": "Duplicated gold turn.",
+        "memory-gold-2": "Duplicated gold turn.",
+        "memory-gold-3": "Unique gold turn."
+      };
+      return {
+        ...base,
+        results: base.results.map((row) => ({
+          ...row,
+          content_preview: previews[row.object_id ?? ""] ?? row.content_preview
+        }))
+      };
+    });
 
     const workspace = {
       workspaceId: "workspace-q-gold-only",
@@ -231,9 +247,9 @@ describe("buildQaDeliveredCandidates sourceRank honesty", () => {
     // first memory_entry at rank 2. The delivered candidate's sourceRank must be
     // its original full-list position (2), not its memory-entry-filtered position (1).
     const results = [
-      { object_id: "capsule-1", object_kind: "synthesis_capsule" },
-      { object_id: "memory-1", object_kind: "memory_entry" },
-      { object_id: "memory-2", object_kind: "memory_entry" }
+      { object_id: "capsule-1", object_kind: "synthesis_capsule", content_preview: "capsule" },
+      { object_id: "memory-1", object_kind: "memory_entry", content_preview: "first fact" },
+      { object_id: "memory-2", object_kind: "memory_entry", content_preview: "second fact" }
     ];
     const sidecar = new Map<string, { content?: string; sessionId?: string | null }>([
       ["memory-1", { content: "first fact", sessionId: "session-a" }],
@@ -317,8 +333,8 @@ describe("buildQaDeliveredCandidates sourceRank honesty", () => {
 
   it("delivers source evidence content without borrowing a same-id memory rank", () => {
     const results = [
-      { object_id: "shared-object", object_kind: "memory_entry" },
-      { object_id: "shared-object", object_kind: "evidence_capsule" }
+      { object_id: "shared-object", object_kind: "memory_entry", content_preview: "memory distractor" },
+      { object_id: "shared-object", object_kind: "evidence_capsule", content_preview: "assistant source answer" }
     ];
     const byIdentity = new Map([
       ["memory_entry:shared-object", {

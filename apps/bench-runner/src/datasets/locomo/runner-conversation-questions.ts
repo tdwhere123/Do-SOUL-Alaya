@@ -11,7 +11,14 @@ import {
   type QaDeliveredCandidate,
   type QaQuestionVerdict
 } from "../../runs/qa/qa-harness.js";
-import { publicRecallReaderExtras } from "../../runs/qa/qa-answer-context.js";
+import type { QaChatFn } from "../../runs/qa/qa-chat.js";
+import { normalizePublicQaPassages, publicRecallReaderExtras } from "../../runs/qa/qa-answer-context.js";
+import { collectPublicRecallRows, publicRecallContentText } from "../../runs/qa/qa-public-recall.js";
+import {
+  runGroundedTaskEvidenceRecall,
+  shouldRunTaskEvidenceGrounding
+} from "../../runs/qa/qa-task-evidence-grounding.js";
+import { bindCallerTaskEvidence } from "@do-soul/alaya-core";
 import { resolveQaDeliveryBudget } from "../longmemeval/runner/question/runner-question.js";
 import { extractRecallTokenEconomy } from "../../runs/qa/recall-token-economy.js";
 import type { LocomoQa, LocomoSample } from "./dataset.js";
@@ -228,9 +235,10 @@ async function recordQaOutcome(
 ): Promise<void> {
   const qaConfig = input.opts.qa;
   if (qaConfig === undefined) return;
-  const delivered = buildPublicQaPassages(input.seeded, result);
+  const grounded = await maybeGroundLocomoQa(input, context, result, qaConfig.chat);
+  const delivered = buildPublicQaPassages(grounded.recallResult, result.pointers);
   const questionType = resolveLocomoQaQuestionType(context.qa);
-  const extras = publicRecallReaderExtras(result.recallResult);
+  const extras = publicRecallReaderExtras(grounded.recallResult);
   const qaVerdict = await scoreQaQuestion(
     {
       ...buildQaQuestionInput(input, context, questionType, delivered),
@@ -245,15 +253,6 @@ async function recordQaOutcome(
     ? computeRetrievalHits(input.seeded, context.evidenceSet, result).hit5
     : null;
   writeQaDumpIfRequested(context, hitAt5, delivered, qaVerdict);
-}
-
-function asRecallRows(recallResult: unknown): readonly Record<string, unknown>[] {
-  if (recallResult === null || typeof recallResult !== "object") return [];
-  if (!("results" in recallResult)) return [];
-  const results = (recallResult as { readonly results?: unknown }).results;
-  if (!Array.isArray(results)) return [];
-  return results.filter((row): row is Record<string, unknown> =>
-    row !== null && typeof row === "object" && !Array.isArray(row));
 }
 
 function publicObjectId(row: Record<string, unknown>): string {
@@ -282,53 +281,35 @@ function publicObjectKind(
 }
 
 function buildPublicQaPassages(
-  seeded: LocomoSeededConversation,
-  result: QaResult
+  recallResult: unknown,
+  pointers: QaResult["pointers"]
 ): QaDeliveredCandidate[] {
-  const rows = asRecallRows(result.recallResult);
+  const rows = collectPublicRecallRows(recallResult);
   if (rows.length === 0) {
-    return result.pointers.map((pointer, index) => mapPointerPassage(seeded, pointer, index));
+    return pointers.map((pointer, index) => ({
+      objectId: pointer.object_id ?? "",
+      content: "",
+      sessionId: null,
+      sourceRank: index + 1
+    }));
   }
-  return rows.map((row, index) => mapRecallPassage(seeded, row, index));
-}
-
-function mapPointerPassage(
-  seeded: LocomoSeededConversation,
-  pointer: QaResult["pointers"][number],
-  index: number
-): QaDeliveredCandidate {
-  if (pointer.object_id === undefined) {
-    return { objectId: "", content: "", sessionId: null, sourceRank: index + 1 };
-  }
-  const date = seeded.dateByMemoryId.get(pointer.object_id);
-  return {
-    objectId: pointer.object_id,
-    content: seeded.contentByMemoryId.get(pointer.object_id) ?? "",
-    sessionId: seeded.sessionByMemoryId.get(pointer.object_id) ?? null,
-    sourceRank: index + 1,
-    ...(date === undefined || date === null ? {} : { eventDate: date })
-  };
+  return normalizePublicQaPassages(rows.map((row, index) => mapRecallPassage(row, index)));
 }
 
 function mapRecallPassage(
-  seeded: LocomoSeededConversation,
   row: Record<string, unknown>,
   index: number
 ): QaDeliveredCandidate {
-  const objectId = publicObjectId(row);
-  const preview = typeof row.content_preview === "string" ? row.content_preview : "";
-  const sidecar = objectId.length > 0 ? seeded.contentByMemoryId.get(objectId) ?? "" : "";
-  const date = objectId.length > 0 ? seeded.dateByMemoryId.get(objectId) : undefined;
   const objectKind = publicObjectKind(row);
   return {
-    objectId,
+    objectId: publicObjectId(row),
     ...(objectKind === undefined ? {} : { objectKind }),
-    content: preview.length > 0 ? preview : sidecar,
-    sessionId: objectId.length > 0 ? seeded.sessionByMemoryId.get(objectId) ?? null : null,
+    content: publicRecallContentText(row),
+    sessionId: null,
     sourceRank: index + 1,
     ...(row.source_time === undefined ? {} : { source_time: row.source_time as QaDeliveredCandidate["source_time"] }),
     ...(row.source_disclosure === undefined ? {} : { source_disclosure: row.source_disclosure }),
-    ...(date === undefined || date === null ? {} : { eventDate: date })
+    ...(row.recorded_at === undefined ? {} : { recorded_at: row.recorded_at as string | null })
   };
 }
 
@@ -378,11 +359,40 @@ function writeQaDumpIfRequested(
   );
 }
 
+async function maybeGroundLocomoQa(
+  input: Parameters<typeof runLocomoConversationQuestions>[0],
+  context: ReturnType<typeof buildQuestionContext>,
+  result: QaResult,
+  chat: QaChatFn
+): Promise<{ readonly recallResult: unknown }> {
+  const initialRecall = result.recallResult;
+  if (!shouldRunTaskEvidenceGrounding({
+    qaChat: chat,
+    runFollowupRecall: async () => initialRecall,
+    initialRecall,
+    disabled: process.env.ALAYA_BENCH_DISABLE_TASK_EVIDENCE === "1"
+  })) {
+    return { recallResult: initialRecall };
+  }
+  const grounded = await runGroundedTaskEvidenceRecall({
+    question: context.qa.question,
+    questionDate: input.seeded.conversationNowDate,
+    initialRecall,
+    chat,
+    workspaceId: input.workspace.workspaceId,
+    runFollowupRecall: async (taskEvidence) => input.workspace.recall(context.qa.question, {
+      maxResults: resolveQaDeliveryBudget().deliverK,
+      task_evidence: bindCallerTaskEvidence(taskEvidence)
+    })
+  });
+  return { recallResult: grounded.finalRecall };
+}
+
 async function runQuestion(
   workspace: BenchWorkspaceHandle,
   qa: LocomoQa
 ): Promise<QaResult> {
-  const { deliverK } = resolveQaDeliveryBudget(resolveLocomoQaQuestionType(qa));
+  const { deliverK } = resolveQaDeliveryBudget();
   const recallStart = monotonicNowNs();
   const recallResult = await workspace.recall(qa.question, { maxResults: deliverK });
   const latencyMs = monotonicElapsedMs(recallStart);

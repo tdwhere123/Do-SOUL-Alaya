@@ -793,12 +793,12 @@ it("sends byte-identical outgoing provider requests across hidden metadata at th
     const normalizeEphemeralRecallHandles = (body: string): string => {
       expect(body).toMatch(/\\"delivery_id\\":\\"delivery_[0-9a-f]+\\"/u);
       expect(body).toMatch(/\\"continuation_id\\":\\"[0-9a-f-]+\\"/u);
-      expect(body).toMatch(/\\"capability\\":\\"[0-9a-f]+\\"/u);
+      expect(body).toMatch(/\\"capability\\":\\"(?:cap_)?[0-9a-f]+\\"/u);
       expect(body).toMatch(/\\"expires_at\\":\\"\d{4}-\d{2}-\d{2}T[^"\\]+Z\\"/u);
       return body
         .replace(/\\"delivery_id\\":\\"delivery_[0-9a-f]+\\"/gu, '\\"delivery_id\\":\\"<DELIVERY>\\"')
         .replace(/\\"continuation_id\\":\\"[0-9a-f-]+\\"/gu, '\\"continuation_id\\":\\"<CONTINUATION>\\"')
-        .replace(/\\"capability\\":\\"[0-9a-f]+\\"/gu, '\\"capability\\":\\"<CAPABILITY>\\"')
+        .replace(/\\"capability\\":\\"(?:cap_)?[0-9a-f]+\\"/gu, '\\"capability\\":\\"<CAPABILITY>\\"')
         .replace(/\\"expires_at\\":\\"\d{4}-\d{2}-\d{2}T[^"\\]+Z\\"/gu, '\\"expires_at\\":\\"<TTL>\\"');
     };
     const baselineTurn1Body = capturedRequestBodies[0]!;
@@ -943,6 +943,7 @@ it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable
     "query_coordinates",
     "response_view",
     "since",
+    "task_evidence",
     "until"
   ]);
   expect(projectedRecall.inputSchema.properties).not.toHaveProperty("interpretation_proposal");
