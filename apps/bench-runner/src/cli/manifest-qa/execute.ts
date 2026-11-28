@@ -1,7 +1,7 @@
 import { closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync, openSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
-import { executeProviderChatCompletion } from "@do-soul/alaya-engine-gateway";
+import { executeProviderChatCompletion, ProviderChatCompletionError } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { scoreQaQuestion, type QaDeliveredCandidate } from "../../runs/qa/qa-harness.js";
@@ -33,8 +33,8 @@ import {
 } from "./preflight.js";
 import { buildSummary, isValidEvaluatedVerdict, type SummaryRunMeta } from "./summary.js";
 
-const MAX_PAID_RETRIES = 2;
-const RETRY_DELAYS_MS = [400, 800] as const;
+const MAX_PAID_RETRIES = 3;
+const RETRY_DELAYS_MS = [800, 2000, 4000] as const;
 const MAX_OUTPUT_TOKENS = 1600;
 
 export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
@@ -189,8 +189,21 @@ function releaseExclusiveOutLock(
 }
 
 function isRetryableAttemptError(error: unknown): boolean {
+  if (error instanceof ProviderChatCompletionError) {
+    if (error.kind === "aborted") return false;
+    if (error.kind === "timeout" || error.kind === "network_error" || error.kind === "body_read_error") {
+      return true;
+    }
+    if (error.kind === "http_error" && error.httpStatus !== null) {
+      return error.httpStatus === 408 || error.httpStatus === 429 || (error.httpStatus >= 500 && error.httpStatus <= 504);
+    }
+  }
   const msg = error instanceof Error ? error.message : String(error);
-  return /(?:429|500|502|503|504|ECONNRESET|ETIMEDOUT|fetch failed|network)/iu.test(msg);
+  const causeMsg = error instanceof Error && error.cause !== undefined
+    ? (error.cause instanceof Error ? error.cause.message : String(error.cause))
+    : "";
+  return /(?:408|429|500|502|503|504|ECONNRESET|ETIMEDOUT|UND_ERR_|timed out|timeout|fetch failed|network)/iu
+    .test(`${msg}\n${causeMsg}`);
 }
 
 function delayMs(ms: number): Promise<void> {
@@ -247,6 +260,7 @@ function cachedChat(
           userPrompt: user,
           temperature: 0,
           maxOutputTokens: MAX_OUTPUT_TOKENS,
+          timeoutMs: 90_000,
           mode: "json",
           jsonObject,
           env: process.env

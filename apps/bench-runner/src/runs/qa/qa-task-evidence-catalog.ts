@@ -20,7 +20,8 @@ import {
 } from "./qa-public-recall.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
-const MAX_PROMPT_SPANS = 192;
+const MAX_PROMPT_SPANS = 160;
+const MAX_PROMPT_SPAN_CHARS = 28_000;
 
 export interface SpanRefBinding {
   readonly catalog: HostSpanCatalog;
@@ -126,19 +127,74 @@ export function publicDirectorySummary(recall: unknown, limit = 24): readonly st
   return lines;
 }
 
+interface PromptSpanCandidate {
+  readonly catalogIdx: number;
+  readonly relStart: number;
+  readonly relEnd: number;
+  readonly line: string;
+}
+
+function leafPromptSpansForCatalog(catalog: HostSpanCatalog): readonly IssuedSpanEntry[] {
+  const nonClause = catalog.spans.filter((span) => span.kind !== "clause");
+  return nonClause.filter((span) =>
+    !nonClause.some(
+      (other) =>
+        other !== span &&
+        other.rel_start >= span.rel_start &&
+        other.rel_end <= span.rel_end &&
+        other.rel_end - other.rel_start < span.rel_end - span.rel_start
+    )
+  );
+}
+
+/**
+ * Format finest non-`clause` non-containing spans across catalogs for grounding prompts,
+ * using round-robin selection within char and span caps so later catalogs stay represented.
+ */
 export function issuedSpanPromptLines(catalogs: readonly HostSpanCatalog[]): readonly string[] {
-  const lines: string[] = [];
-  for (const [sourceIdx, catalog] of catalogs.entries()) {
-    const srcNum = sourceIdx + 1;
+  const perCatalog: PromptSpanCandidate[][] = catalogs.map((catalog, catalogIdx) => {
+    const srcNum = catalogIdx + 1;
     const recorded = catalog.exposure.recorded_at ?? "";
     const speaker = catalog.exposure.turn_attribution?.speaker ?? "";
-    for (const span of catalog.spans) {
-      if (span.kind === "clause") continue;
-      lines.push(`[C${srcNum}:${span.span_id} | src=${srcNum} | recorded=${recorded} | speaker=${speaker}]: ${span.text}`);
-      if (lines.length >= MAX_PROMPT_SPANS) return lines;
+    return leafPromptSpansForCatalog(catalog).map((span) => ({
+      catalogIdx,
+      relStart: span.rel_start,
+      relEnd: span.rel_end,
+      line: `[C${srcNum}:${span.span_id} | src=${srcNum} | recorded=${recorded} | speaker=${speaker}]: ${span.text}`
+    }));
+  });
+
+  const selected: PromptSpanCandidate[] = [];
+  const exhausted = new Array<boolean>(catalogs.length).fill(false);
+  let totalChars = 0;
+
+  for (let round = 0; selected.length < MAX_PROMPT_SPANS; round += 1) {
+    let addedInRound = false;
+    for (let catalogIdx = 0; catalogIdx < perCatalog.length; catalogIdx += 1) {
+      if (exhausted[catalogIdx]) continue;
+      const candidate = perCatalog[catalogIdx]![round];
+      if (candidate === undefined) {
+        exhausted[catalogIdx] = true;
+        continue;
+      }
+      if (totalChars + candidate.line.length > MAX_PROMPT_SPAN_CHARS) {
+        exhausted[catalogIdx] = true;
+        continue;
+      }
+      selected.push(candidate);
+      totalChars += candidate.line.length;
+      addedInRound = true;
+      if (selected.length >= MAX_PROMPT_SPANS) break;
     }
+    if (!addedInRound) break;
   }
-  return lines;
+
+  selected.sort((left, right) =>
+    left.catalogIdx - right.catalogIdx ||
+    left.relStart - right.relStart ||
+    left.relEnd - right.relEnd
+  );
+  return selected.map((item) => item.line);
 }
 
 export function parseGroundingProposal(text: string): GroundingProposal | undefined {

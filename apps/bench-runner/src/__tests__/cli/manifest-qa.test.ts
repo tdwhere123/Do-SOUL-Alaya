@@ -435,6 +435,70 @@ describe("manifest-qa CLI", () => {
       } finally {
         unmeteredSpy.mockRestore();
       }
+
+      // Transient provider timeout retries cleanly and succeeds within --usd-cap
+      let timeoutAttemptCount = 0;
+      const retrySpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+        timeoutAttemptCount += 1;
+        if (timeoutAttemptCount === 1) {
+          throw new Error("provider chat completion timed out");
+        }
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const parsed = JSON.parse(rawBody) as {
+          messages?: Array<{ role?: string; content?: string }>;
+          response_format?: { type?: string };
+        };
+        const systemPrompt = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+        const userPrompt = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+        const isJudge = userPrompt.includes("GOLD") || systemPrompt.includes("grader") || systemPrompt.includes("Judge");
+        const isGrounding = parsed.response_format?.type === "json_object";
+        const content = isGrounding
+          ? JSON.stringify({
+              contract: {
+                objective: { kind: "open_qa" },
+                scope_kind: "open_corpus",
+                domain_id: "qa-test",
+                subject_filter: null,
+                category_filter: null,
+                temporal_requirement: { kind: "any" },
+                realization_policy: "asserted_only",
+                query_tokens: ["project"]
+              },
+              observations: [],
+              equality_edges: [],
+              difference_edges: []
+            })
+          : isJudge ? "yes" : "Alpha";
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-retry-test",
+            object: "chat.completion",
+            created: 1,
+            model: "gpt-4o-mini",
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      });
+      try {
+        const retryOut = join(runRoot, "out-timeout-retry");
+        expect(await runCli([
+          "manifest-qa", "--manifest", manifest, "--out", retryOut, "--limit", "1", "--usd-cap", "1.0"
+        ])).toBe(0);
+        const retrySummary = JSON.parse(readFileSync(join(retryOut, "summary.json"), "utf8")) as {
+          status: string;
+          complete: boolean;
+          overall: { total: number; correct: number };
+          usd: { failed_attempts: number };
+        };
+        expect(retrySummary.status).toBe("complete");
+        expect(retrySummary.complete).toBe(true);
+        expect(retrySummary.overall).toMatchObject({ total: 1, correct: 1 });
+        expect(retrySummary.usd.failed_attempts).toBe(1);
+      } finally {
+        retrySpy.mockRestore();
+      }
       process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:9/v1";
       process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
 

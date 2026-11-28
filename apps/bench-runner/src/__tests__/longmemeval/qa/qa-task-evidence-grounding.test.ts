@@ -755,6 +755,113 @@ describe("runGroundedTaskEvidenceRecall", () => {
     expect(merged[0]).toMatchObject({ sessionId: "sess-2", speaker: "assistant" });
     expect(merged[1]).toMatchObject({ sessionId: "sess-1", speaker: "user" });
   });
+
+  it("emits non-redundant leaf spans in issuedSpanPromptLines while preserving C1:S1 in bySpanRef and balancing catalogs round-robin", () => {
+    const multiText = "First sentence here. Second sentence here.\nThird line alone.";
+    const multiRecall = {
+      delivery_id: "del-leaf-test",
+      results: [{
+        object_kind: "source_evidence",
+        payload_available: true,
+        content_preview: multiText,
+        source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" },
+        target: {
+          kind: "source_evidence",
+          workspace_id: "ws-qa",
+          root_kind: "source_record",
+          root_id: "root-multi",
+          source_version: "v1",
+          content_digest: DIGEST,
+          evidence_object_id: null,
+          span: {
+            content_start: 0,
+            content_end: Buffer.byteLength(multiText, "utf8"),
+            retained_extent: "body",
+            content_complete: true,
+            original_complete: true
+          }
+        }
+      }]
+    };
+    const catalogs = extractPublicCatalogs(multiRecall, "ws-qa");
+    const exposureSpan = catalogs.catalogs[0]!.spans.find((span) => span.kind === "exposure");
+    expect(exposureSpan).toBeDefined();
+    expect(catalogs.bySpanRef.has("C1:S1")).toBe(true);
+    expect(catalogs.bySpanRef.has(`C1:${exposureSpan!.span_id}`)).toBe(true);
+
+    const promptLines = issuedSpanPromptLines(catalogs.catalogs);
+    expect(promptLines).toHaveLength(3);
+    expect(promptLines[0]).toMatch(/^\[C1:S\d+ \| .*?\]: First sentence here\.$/u);
+    expect(promptLines[1]).toMatch(/^\[C1:S\d+ \| .*?\]: Second sentence here\.$/u);
+    expect(promptLines[2]).toMatch(/^\[C1:S\d+ \| .*?\]: Third line alone\.$/u);
+    expect(promptLines.some((line) => line.startsWith(`[C1:${exposureSpan!.span_id} `))).toBe(false);
+
+    // Long earlier catalog does not starve later catalogs under MAX_PROMPT_SPAN_CHARS
+    const longSentences = Array.from(
+      { length: 28 },
+      (_, idx) => `Sentence ${String(idx + 1).padStart(2, "0")} ${"x".repeat(1200)}.`
+    ).join(" ");
+    const cappedRecall = {
+      delivery_id: "del-cap-test",
+      results: [
+        {
+          object_kind: "source_evidence",
+          payload_available: true,
+          content_preview: longSentences,
+          source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" },
+          target: {
+            kind: "source_evidence",
+            workspace_id: "ws-qa",
+            root_kind: "source_record",
+            root_id: "root-long-1",
+            source_version: "v1",
+            content_digest: DIGEST,
+            evidence_object_id: null,
+            span: {
+              content_start: 0,
+              content_end: Buffer.byteLength(longSentences, "utf8"),
+              retained_extent: "body",
+              content_complete: true,
+              original_complete: true
+            }
+          }
+        },
+        {
+          object_kind: "source_evidence",
+          payload_available: true,
+          content_preview: "Buddy moved to Austin. Oscar likes tuna.",
+          source_time: { kind: "known", at: "2023-06-06T10:00:00.000Z" },
+          target: {
+            kind: "source_evidence",
+            workspace_id: "ws-qa",
+            root_kind: "source_record",
+            root_id: "root-short-2",
+            source_version: "v1",
+            content_digest: `sha256:${"b".repeat(64)}`,
+            evidence_object_id: null,
+            span: {
+              content_start: 0,
+              content_end: Buffer.byteLength("Buddy moved to Austin. Oscar likes tuna.", "utf8"),
+              retained_extent: "body",
+              content_complete: true,
+              original_complete: true
+            }
+          }
+        }
+      ]
+    };
+    const cappedCatalogs = extractPublicCatalogs(cappedRecall, "ws-qa");
+    const cappedLines = issuedSpanPromptLines(cappedCatalogs.catalogs);
+    const totalChars = cappedLines.reduce((sum, line) => sum + line.length, 0);
+    expect(cappedLines.length).toBeLessThanOrEqual(160);
+    expect(totalChars).toBeLessThanOrEqual(28_000);
+    expect(cappedLines.some((line) => line.startsWith("[C1:"))).toBe(true);
+    expect(cappedLines.some((line) => line.includes("Buddy moved to Austin."))).toBe(true);
+    expect(cappedLines.some((line) => line.includes("Oscar likes tuna."))).toBe(true);
+    const firstC2Idx = cappedLines.findIndex((line) => line.startsWith("[C2:"));
+    const lastC1Idx = cappedLines.reduce((last, line, idx) => (line.startsWith("[C1:") ? idx : last), -1);
+    expect(firstC2Idx).toBeGreaterThan(lastC1Idx);
+  });
 });
 
 describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
