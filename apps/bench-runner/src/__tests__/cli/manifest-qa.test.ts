@@ -19,8 +19,8 @@ import {
   prepareContainedScratchDirectory
 } from "../../cli/manifest-qa/preflight.js";
 import * as cacheModule from "../../cli/manifest-qa/cache.js";
-import { openCompletionCache } from "../../cli/manifest-qa/cache.js";
-import { isFalseCertifiedCompleteReceipt } from "../../cli/manifest-qa/summary.js";
+import { openCompletionCache, requireQaModelPricing, resolveQaModelPricing } from "../../cli/manifest-qa/cache.js";
+import { buildSummary, isFalseCertifiedCompleteReceipt, isFalseScopeClosureReceipt } from "../../cli/manifest-qa/summary.js";
 import { runCli } from "../../cli/index.js";
 import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
 
@@ -307,9 +307,11 @@ describe("manifest-qa CLI", () => {
     const savedUrl = process.env.ALAYA_QA_PROVIDER_URL;
     const savedKey = process.env.ALAYA_QA_API_KEY;
     const savedModel = process.env.ALAYA_QA_MODEL;
+    const savedJudge = process.env.ALAYA_QA_JUDGE_MODEL;
     process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:9";
     process.env.ALAYA_QA_API_KEY = "unused-under-zero-cap";
     process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
+    process.env.ALAYA_QA_JUDGE_MODEL = "gpt-4o-mini";
     try {
       const outDir = join(runRoot, "out");
       const cacheDb = join(runRoot, "cache.sqlite");
@@ -331,13 +333,27 @@ describe("manifest-qa CLI", () => {
       expect(summary.completed_total).toBe(0);
       expect(summary.overall).toMatchObject({ planned: 2, total: 0, accuracy: null });
 
-      // Refuses unpriced models fail-closed when --usd-cap is set, and rejects insufficient micro-caps before attempting network calls
-      process.env.ALAYA_QA_MODEL = "unknown-unpriced-model";
+      // Refuses unpriced provider URLs and unknown model snapshots fail-closed when --usd-cap > 0, and rejects insufficient micro-caps before network calls
+      expect(resolveQaModelPricing("https://api.openai.com/v1", "gpt-4o-2099-01-01")).toBeUndefined();
+      expect(resolveQaModelPricing("http://127.0.0.1:9/v1", "gpt-4o-mini")).toBeUndefined();
+      expect(requireQaModelPricing("https://api.openai.com/v1", "gpt-4o-2024-05-13")).toEqual({
+        inputUsdPerMillion: 5.0,
+        outputUsdPerMillion: 15.0
+      });
+      const unpricedProviderOut = join(runRoot, "out-unpriced-provider");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", unpricedProviderOut, "--usd-cap", "1.0"
+      ])).toBe(2);
+      expect(existsSync(unpricedProviderOut)).toBe(false);
+
+      process.env.ALAYA_QA_PROVIDER_URL = "https://api.openai.com/v1";
+      process.env.ALAYA_QA_MODEL = "gpt-4o-2099-01-01";
       const unpricedOut = join(runRoot, "out-unpriced");
       expect(await runCli([
         "manifest-qa", "--manifest", manifest, "--out", unpricedOut, "--usd-cap", "1.0"
       ])).toBe(2);
       expect(existsSync(unpricedOut)).toBe(false);
+
       process.env.ALAYA_QA_MODEL = "gpt-4o";
       const microCapOut = join(runRoot, "out-micro-cap");
       expect(await runCli([
@@ -350,6 +366,76 @@ describe("manifest-qa CLI", () => {
       expect(microSummary.status).toBe("aborted");
       expect(microSummary.usd.api_calls).toBe(0);
       expect(microSummary.usd.estimated_usd).toBe(0);
+
+      // Missing usage from gateway retains full worst-case reservation without refund; malformed judge verdict suppresses complete/accuracy and fails run
+      process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
+      process.env.ALAYA_QA_JUDGE_MODEL = "gpt-4o-mini";
+      const unmeteredSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const parsed = JSON.parse(rawBody) as {
+          messages?: Array<{ role?: string; content?: string }>;
+          response_format?: { type?: string };
+        };
+        const systemPrompt = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+        const userPrompt = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+        const isJudge = userPrompt.includes("GOLD") || systemPrompt.includes("grader") || systemPrompt.includes("Judge");
+        const isGrounding = parsed.response_format?.type === "json_object";
+        const content = isGrounding
+          ? JSON.stringify({
+              contract: {
+                objective: { kind: "open_qa" },
+                scope_kind: "open_corpus",
+                domain_id: "qa-test",
+                subject_filter: null,
+                category_filter: null,
+                temporal_requirement: { kind: "any" },
+                realization_policy: "asserted_only",
+                query_tokens: ["project"]
+              },
+              observations: [],
+              equality_edges: [],
+              difference_edges: []
+            })
+          : isJudge ? "MAYBE_UNJUDGED" : "Alpha";
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-test",
+            object: "chat.completion",
+            created: 1,
+            model: "gpt-4o-mini",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      });
+      try {
+        const malformedJudgeOut = join(runRoot, "out-malformed-judge-unmetered");
+        expect(await runCli([
+          "manifest-qa", "--manifest", manifest, "--out", malformedJudgeOut, "--limit", "1", "--usd-cap", "1.0"
+        ])).toBe(2);
+        const malformedSummary = JSON.parse(readFileSync(join(malformedJudgeOut, "summary.json"), "utf8")) as {
+          status: string;
+          complete: boolean;
+          planned_total: number;
+          completed_total: number;
+          invalid_verdict_total: number;
+          overall: { planned: number; total: number; invalid: number; accuracy: number | null };
+          usd: { api_calls: number; unmetered_calls: number; estimated_usd: number };
+        };
+        expect(malformedSummary.status).toBe("aborted");
+        expect(malformedSummary.complete).toBe(false);
+        expect(malformedSummary.planned_total).toBe(1);
+        expect(malformedSummary.completed_total).toBe(0);
+        expect(malformedSummary.invalid_verdict_total).toBe(1);
+        expect(malformedSummary.overall).toMatchObject({ planned: 1, total: 0, invalid: 1, accuracy: null });
+        expect(malformedSummary.usd.api_calls).toBeGreaterThanOrEqual(2);
+        expect(malformedSummary.usd.unmetered_calls).toBe(malformedSummary.usd.api_calls);
+        // Full worst-case output token reservation (1600 tokens * $0.60/1M = $0.00096 per call) is retained without refund
+        expect(malformedSummary.usd.estimated_usd).toBeGreaterThanOrEqual(malformedSummary.usd.api_calls * 0.00096);
+      } finally {
+        unmeteredSpy.mockRestore();
+      }
+      process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:9/v1";
       process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
 
       // Refuses symlinked group session directory under _sessions before daemon startup
@@ -653,6 +739,53 @@ describe("manifest-qa CLI", () => {
         within_wire_budget: true
       })).toBe(true);
       expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "open_corpus",
+        objective_kind: "at_least_k",
+        threshold_k: 2,
+        semantic_status: "certified_complete",
+        scope_status: "open",
+        execution_stop_reason: "no_unresolved_gaps",
+        within_wire_budget: true,
+        task_answer_bounds: { min: 2, max: 1, singleton_answer: "true" }
+      })).toBe(true);
+      expect(isFalseScopeClosureReceipt({
+        scope_kind: "open_corpus",
+        semantic_status: "partial_with_bounds",
+        scope_status: "exhausted_under_contract"
+      })).toBe(true);
+      expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "open_corpus",
+        semantic_status: "partial_with_bounds",
+        scope_status: "exhausted_under_contract"
+      })).toBe(false);
+      const directMalformedSummary = buildSummary(
+        [{ cohort: "lme60", questionType: "temporal-reasoning", evaluatorValidity: "malformed", correct: null, isAbstention: false }],
+        [],
+        { api_calls: 0, unmetered_calls: 0, failed_attempts: 0, cache_hits: 0, prompt_tokens: 0, completion_tokens: 0, estimated_usd: 0 },
+        {
+          status: "complete",
+          plannedItems: [{
+            question_id: "q1",
+            cohort: "lme60",
+            question: "Q?",
+            gold_answer: "A",
+            question_date: "",
+            question_type: "temporal-reasoning",
+            is_abstention: false
+          }]
+        }
+      );
+      expect(directMalformedSummary).toMatchObject({
+        status: "incomplete",
+        complete: false,
+        planned_total: 1,
+        completed_total: 0,
+        invalid_verdict_total: 1,
+        overall: { planned: 1, total: 0, invalid: 1, accuracy: null },
+        lme60: { planned: 1, total: 0, invalid: 1, accuracy: null },
+        lme60_by_type: { "temporal-reasoning": { planned: 1, total: 0, invalid: 1, accuracy: null } }
+      });
+      expect(isFalseCertifiedCompleteReceipt({
         scope_kind: "frozen_authorized_subset",
         semantic_status: "certified_complete",
         scope_status: "exhausted_under_contract",
@@ -761,8 +894,9 @@ describe("manifest-qa CLI", () => {
       if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
       if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;
       if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;
+      if (savedJudge === undefined) delete process.env.ALAYA_QA_JUDGE_MODEL; else process.env.ALAYA_QA_JUDGE_MODEL = savedJudge;
     }
-  }, 30_000);
+  }, 45_000);
 
   it("executes multiple snapshot and clock groups end-to-end without cross-item clock inheritance and replays cached runs at $0", async () => {
     const f1 = await nativeRecallFixture("Alpha project was mentioned on 2023-09-10.");

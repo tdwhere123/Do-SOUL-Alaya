@@ -9,6 +9,20 @@ export const SOURCE_RECORD_METADATA_COLUMNS = ["record_id", "workspace_id", "sou
   "attribution_context_json", "source_representation_json", "host_structure_json"] as const;
 export const CURRENT_SOURCE_RECORD_ORDER = "alaya_utc_order_key(source_records.recorded_at) DESC, source_records.record_id DESC";
 
+/** Shared SQLite availability columns enforcing erase barriers and dependency quarantine on a source_records row. */
+export function sourceRecordEraseAndQuarantineColumnsSql(tableAlias = "source_records"): string {
+  return `EXISTS(
+    SELECT 1 FROM projection_erase_barriers b
+    WHERE b.workspace_id = ${tableAlias}.workspace_id
+      AND b.subject_kind = 'source_record' AND b.subject_id = ${tableAlias}.record_id
+  ) AS erased,
+  EXISTS(
+    SELECT 1 FROM privacy_current_quarantine q
+    WHERE q.workspace_id = ${tableAlias}.workspace_id
+      AND q.object_kind = 'source_record' AND q.object_id = ${tableAlias}.record_id
+  ) AS quarantined`;
+}
+
 export type SourceRecordReadAllowance = Readonly<{
   workLimit?: number;
   nativeByteLimit?: number;

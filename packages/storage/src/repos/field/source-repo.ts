@@ -21,7 +21,7 @@ import {
 } from "./retained-source-chunks.js";
 import { readSourceProjectionDependencies, SOURCE_RECORD_METADATA_BYTE_MAX as SOURCE_METADATA_BYTE_MAX,
   SOURCE_RECORD_METADATA_COLUMNS as SOURCE_METADATA_COLUMNS, CURRENT_SOURCE_RECORD_ORDER as CURRENT_RECORD_ORDER,
-  type SourceRecordReadAllowance } from "./source-representation-read.js";
+  sourceRecordEraseAndQuarantineColumnsSql, type SourceRecordReadAllowance } from "./source-representation-read.js";
 import {
   parseOptionalRow,
   parseRows,
@@ -597,16 +597,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     const raw = cachedReadStatement(this.database, `
       SELECT
         source_body IS NOT NULL AS has_body,
-        EXISTS(
-          SELECT 1 FROM projection_erase_barriers b
-          WHERE b.workspace_id = source_records.workspace_id
-            AND b.subject_kind = 'source_record' AND b.subject_id = source_records.record_id
-        ) AS erased,
-        EXISTS(
-          SELECT 1 FROM privacy_current_quarantine q
-          WHERE q.workspace_id = source_records.workspace_id
-            AND q.object_kind = 'source_record' AND q.object_id = source_records.record_id
-        ) AS quarantined,
+        ${sourceRecordEraseAndQuarantineColumnsSql("source_records")},
         (
           SELECT current.record_id FROM source_records current INDEXED BY idx_source_records_current
           WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id

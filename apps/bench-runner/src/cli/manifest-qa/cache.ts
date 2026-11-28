@@ -17,6 +17,7 @@ export interface QaModelPricing {
 
 export interface CompletionCacheStats {
   api_calls: number;
+  unmetered_calls: number;
   failed_attempts: number;
   cache_hits: number;
   prompt_tokens: number;
@@ -27,9 +28,10 @@ export interface CompletionCacheStats {
 export interface CompletionCache {
   readonly stats: CompletionCacheStats;
   get(input: CompletionCacheKey): string | undefined;
-  put(input: CompletionCacheKey, content: string, usage: CompletionCacheUsage): void;
+  put(input: CompletionCacheKey, content: string, usage?: CompletionCacheUsage): void;
   reserveAttemptUsd(upperUsd: number): void;
   settleReservedAttempt(reservedUsd: number, usage: CompletionCacheUsage, actualUsd: number): void;
+  settleUnmeteredAttempt(): void;
   failReservedAttempt(): void;
   close(): void;
 }
@@ -44,27 +46,62 @@ export interface CompletionCacheKey {
   readonly messages: readonly { readonly role: string; readonly content: string }[];
 }
 
-const KNOWN_QA_MODEL_PRICING: ReadonlyArray<readonly [RegExp, QaModelPricing]> = [
-  [/^gpt-4o-mini(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.60 }],
-  [/^gpt-4o(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 2.50, outputUsdPerMillion: 10.00 }],
-  [/^gpt-4\.1-nano(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 0.10, outputUsdPerMillion: 0.40 }],
-  [/^gpt-4\.1-mini(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 0.40, outputUsdPerMillion: 1.60 }],
-  [/^gpt-4\.1(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 2.00, outputUsdPerMillion: 8.00 }],
-  [/^o[34]-mini(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 1.10, outputUsdPerMillion: 4.40 }]
-];
+const KNOWN_OPENAI_V1_MODEL_PRICING: Readonly<Record<string, QaModelPricing>> = Object.freeze({
+  "gpt-4o-mini": { inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.60 },
+  "gpt-4o-mini-2024-07-18": { inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.60 },
+  "gpt-4o": { inputUsdPerMillion: 2.50, outputUsdPerMillion: 10.00 },
+  "gpt-4o-2024-08-06": { inputUsdPerMillion: 2.50, outputUsdPerMillion: 10.00 },
+  "gpt-4o-2024-11-20": { inputUsdPerMillion: 2.50, outputUsdPerMillion: 10.00 },
+  "gpt-4o-2024-05-13": { inputUsdPerMillion: 5.00, outputUsdPerMillion: 15.00 },
+  "gpt-4.1-nano": { inputUsdPerMillion: 0.10, outputUsdPerMillion: 0.40 },
+  "gpt-4.1-nano-2025-04-14": { inputUsdPerMillion: 0.10, outputUsdPerMillion: 0.40 },
+  "gpt-4.1-mini": { inputUsdPerMillion: 0.40, outputUsdPerMillion: 1.60 },
+  "gpt-4.1-mini-2025-04-14": { inputUsdPerMillion: 0.40, outputUsdPerMillion: 1.60 },
+  "gpt-4.1": { inputUsdPerMillion: 2.00, outputUsdPerMillion: 8.00 },
+  "gpt-4.1-2025-04-14": { inputUsdPerMillion: 2.00, outputUsdPerMillion: 8.00 }
+});
 
-export function resolveQaModelPricing(model: string): QaModelPricing | undefined {
-  const normalized = model.trim();
-  for (const [pattern, pricing] of KNOWN_QA_MODEL_PRICING) {
-    if (pattern.test(normalized)) return pricing;
+export function normalizePricedProviderRoute(providerUrl: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(providerUrl.trim());
+  } catch {
+    return undefined;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0
+  ) {
+    return undefined;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname.replace(/\/+$/u, "");
+  if (host === "api.openai.com" && (parsed.port === "" || parsed.port === "443") && path === "/v1") {
+    return "https://api.openai.com/v1";
   }
   return undefined;
 }
 
-export function requireQaModelPricing(model: string): QaModelPricing {
-  const pricing = resolveQaModelPricing(model);
+export function resolveQaModelPricing(providerUrl: string, model: string): QaModelPricing | undefined {
+  if (normalizePricedProviderRoute(providerUrl) !== "https://api.openai.com/v1") {
+    return undefined;
+  }
+  const normalizedModel = model.trim();
+  return Object.hasOwn(KNOWN_OPENAI_V1_MODEL_PRICING, normalizedModel)
+    ? KNOWN_OPENAI_V1_MODEL_PRICING[normalizedModel]
+    : undefined;
+}
+
+export function requireQaModelPricing(providerUrl: string, model: string): QaModelPricing {
+  const pricing = resolveQaModelPricing(providerUrl, model);
   if (pricing === undefined) {
-    throw new AlayaError("VALIDATION", `unpriced QA model '${model}'; configure a known priced model before running paid or capped QA`);
+    throw new AlayaError(
+      "VALIDATION",
+      `unpriced QA provider/model combination ('${providerUrl}', '${model}'); configure a verified priced provider route and exact model/snapshot`
+    );
   }
   return pricing;
 }
@@ -84,6 +121,7 @@ const CREATE_SQL = `CREATE TABLE IF NOT EXISTS bench_qa_completion_cache (
 export function openCompletionCache(path: string | undefined): CompletionCache {
   const stats: CompletionCacheStats = {
     api_calls: 0,
+    unmetered_calls: 0,
     failed_attempts: 0,
     cache_hits: 0,
     prompt_tokens: 0,
@@ -143,8 +181,8 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
         max_tokens: input.maxTokens,
         messages_json: canonicalJson(input.messages),
         content,
-        prompt_tokens: usage.prompt_tokens,
-        completion_tokens: usage.completion_tokens,
+        prompt_tokens: usage?.prompt_tokens ?? null,
+        completion_tokens: usage?.completion_tokens ?? null,
         created_at: new Date().toISOString()
       });
     },
@@ -156,6 +194,10 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
       stats.prompt_tokens += usage.prompt_tokens;
       stats.completion_tokens += usage.completion_tokens;
       stats.estimated_usd = Math.max(0, stats.estimated_usd - reservedUsd) + actualUsd;
+    },
+    settleUnmeteredAttempt() {
+      stats.api_calls += 1;
+      stats.unmetered_calls += 1;
     },
     failReservedAttempt() {
       stats.failed_attempts += 1;
@@ -194,6 +236,10 @@ function memoryCache(stats: CompletionCacheStats): CompletionCache {
       stats.prompt_tokens += usage.prompt_tokens;
       stats.completion_tokens += usage.completion_tokens;
       stats.estimated_usd = Math.max(0, stats.estimated_usd - reservedUsd) + actualUsd;
+    },
+    settleUnmeteredAttempt() {
+      stats.api_calls += 1;
+      stats.unmetered_calls += 1;
     },
     failReservedAttempt() {
       stats.failed_attempts += 1;

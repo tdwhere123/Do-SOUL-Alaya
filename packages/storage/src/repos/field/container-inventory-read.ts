@@ -6,7 +6,8 @@ import {
   CURRENT_SOURCE_RECORD_ORDER as CURRENT_ORDER,
   readSourceProjectionDependencies,
   SOURCE_RECORD_METADATA_BYTE_MAX as METADATA_MAX,
-  SOURCE_RECORD_METADATA_COLUMNS as COLUMNS
+  SOURCE_RECORD_METADATA_COLUMNS as COLUMNS,
+  sourceRecordEraseAndQuarantineColumnsSql
 } from "./source-representation-read.js";
 import type { SqliteFieldSourceRecordRepo } from "./source-repo.js";
 
@@ -299,16 +300,7 @@ function verifyBoundedMembers(
       `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
       (${metaSize}) AS metadata_bytes,
       typeof(source_body) = 'text' AS retained,
-      EXISTS(
-        SELECT 1 FROM projection_erase_barriers b
-        WHERE b.workspace_id = source_records.workspace_id
-          AND b.subject_kind = 'source_record' AND b.subject_id = source_records.record_id
-      ) AS erased,
-      EXISTS(
-        SELECT 1 FROM privacy_current_quarantine q
-        WHERE q.workspace_id = source_records.workspace_id
-          AND q.object_kind = 'source_record' AND q.object_id = source_records.record_id
-      ) AS quarantined,
+      ${sourceRecordEraseAndQuarantineColumnsSql("source_records")},
       CASE WHEN typeof(source_body) = 'text' AND typeof(retained_content_bytes) = 'integer' AND retained_content_bytes = octet_length(source_body)
            THEN retained_content_bytes ELSE NULL END AS body_bytes,
       CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN (
@@ -323,16 +315,7 @@ function verifyBoundedMembers(
       `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
       (${metaSize}) AS metadata_bytes,
       typeof(source_body) = 'text' AS retained,
-      EXISTS(
-        SELECT 1 FROM projection_erase_barriers b
-        WHERE b.workspace_id = source_records.workspace_id
-          AND b.subject_kind = 'source_record' AND b.subject_id = source_records.record_id
-      ) AS erased,
-      EXISTS(
-        SELECT 1 FROM privacy_current_quarantine q
-        WHERE q.workspace_id = source_records.workspace_id
-          AND q.object_kind = 'source_record' AND q.object_id = source_records.record_id
-      ) AS quarantined,
+      ${sourceRecordEraseAndQuarantineColumnsSql("source_records")},
       CASE WHEN typeof(source_body) = 'text' AND typeof(retained_content_bytes) = 'integer' AND retained_content_bytes = octet_length(source_body)
            THEN retained_content_bytes ELSE NULL END AS body_bytes,
       1 AS is_current

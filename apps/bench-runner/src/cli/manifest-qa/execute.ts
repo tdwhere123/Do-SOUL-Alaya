@@ -31,7 +31,7 @@ import {
   preflightManifestQaRun,
   prepareContainedScratchDirectory
 } from "./preflight.js";
-import { buildSummary, type SummaryRunMeta } from "./summary.js";
+import { buildSummary, isValidEvaluatedVerdict, type SummaryRunMeta } from "./summary.js";
 
 const MAX_PAID_RETRIES = 2;
 const RETRY_DELAYS_MS = [400, 800] as const;
@@ -57,12 +57,12 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
     plannedItems = admitted.preflighted.map((entry) => entry.item);
     const answerCfg = resolveQaChatConfig();
     const judgeCfg = resolveQaJudgeChatConfig();
-    const answerPricing = rawArgs.usdCap !== undefined
-      ? requireQaModelPricing(answerCfg.model)
-      : resolveQaModelPricing(answerCfg.model);
-    const judgePricing = rawArgs.usdCap !== undefined
-      ? requireQaModelPricing(judgeCfg.model)
-      : resolveQaModelPricing(judgeCfg.model);
+    const answerPricing = rawArgs.usdCap !== undefined && rawArgs.usdCap > 0
+      ? requireQaModelPricing(answerCfg.url, answerCfg.model)
+      : resolveQaModelPricing(answerCfg.url, answerCfg.model);
+    const judgePricing = rawArgs.usdCap !== undefined && rawArgs.usdCap > 0
+      ? requireQaModelPricing(judgeCfg.url, judgeCfg.model)
+      : resolveQaModelPricing(judgeCfg.url, judgeCfg.model);
 
     boundOut = admitted.boundOut;
     ensureContainedPhysicalDirectory(boundOut, boundOut, "out", false);
@@ -99,6 +99,9 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
           receipts.push(row.receipt);
         }
       });
+    }
+    if (verdicts.some((row) => !isValidEvaluatedVerdict(row))) {
+      throw new AlayaError("CONFLICT", "manifest-qa encountered malformed or empty judge verdicts");
     }
     runStatus = "complete";
   } catch (error) {
@@ -219,7 +222,7 @@ function cachedChat(
     if (usdCap !== undefined && usdCap <= 0) {
       throw new AlayaError("CONFLICT", `usd cap exhausted before paid call: ${cache.stats.estimated_usd} >= ${usdCap}`);
     }
-    const pricing = resolvedPricing ?? requireQaModelPricing(config.model);
+    const pricing = resolvedPricing ?? requireQaModelPricing(config.url, config.model);
     const upperInputTokens = Buffer.byteLength(JSON.stringify(key.messages), "utf8") + 256;
     const upperAttemptUsd = estimateCompletionUsd(
       { prompt_tokens: upperInputTokens, completion_tokens: MAX_OUTPUT_TOKENS },
@@ -253,16 +256,29 @@ function cachedChat(
           retryHttpStatuses: [],
           retryNetworkErrors: false
         });
-        const usage = {
-          prompt_tokens: execution.result.usage?.inputTokens ?? upperInputTokens,
-          completion_tokens: execution.result.usage?.outputTokens ?? Math.max(1, Buffer.byteLength(execution.result.text, "utf8"))
-        };
-        const actualUsd = estimateCompletionUsd(usage, pricing);
-        cache.settleReservedAttempt(upperAttemptUsd, usage, actualUsd);
-        if (usdCap !== undefined && cache.stats.estimated_usd > usdCap) {
-          throw new AlayaError("CONFLICT", `usd cap exceeded after call: ${cache.stats.estimated_usd} > ${usdCap}`);
+        const providerUsage = execution.result.usage;
+        if (providerUsage !== undefined) {
+          const billedUsage = {
+            prompt_tokens: providerUsage.inputTokens,
+            completion_tokens: Math.max(
+              providerUsage.outputTokens,
+              providerUsage.totalTokens - providerUsage.inputTokens
+            )
+          };
+          const actualUsd = estimateCompletionUsd(billedUsage, pricing);
+          cache.settleReservedAttempt(upperAttemptUsd, billedUsage, actualUsd);
+          if (usdCap !== undefined && cache.stats.estimated_usd > usdCap) {
+            throw new AlayaError("CONFLICT", `usd cap exceeded after call: ${cache.stats.estimated_usd} > ${usdCap}`);
+          }
+          cache.put(key, execution.result.text, billedUsage);
+        } else {
+          // Without validated provider usage, retain the full worst-case attempt reservation without refund.
+          cache.settleUnmeteredAttempt();
+          if (usdCap !== undefined && cache.stats.estimated_usd > usdCap) {
+            throw new AlayaError("CONFLICT", `usd cap exceeded after unmetered call: ${cache.stats.estimated_usd} > ${usdCap}`);
+          }
+          cache.put(key, execution.result.text);
         }
-        cache.put(key, execution.result.text, usage);
         return execution.result.text;
       } catch (error) {
         // Keep the worst-case reservation debited on failed provider attempts so retries remain strictly bounded.

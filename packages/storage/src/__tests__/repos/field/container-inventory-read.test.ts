@@ -285,5 +285,32 @@ describe("container inventory manifest verification", () => {
       pins: [],
       reason: "missing_or_erased_container_member"
     });
+
+    // Privacy quarantine on a still-retained source_record also keeps container open on both sources and roots paths
+    const quarantineRec = records.insert({ ...hashedRecord("workspace-1", "quarantined body", "quarantine-doc:0"), scope_class: "project" });
+    database.connection.prepare(
+      "INSERT INTO host_session_rounds (workspace_id, container_key, round_index, root_id, state) VALUES ('workspace-1', 'quarantine-rounds', 0, ?, 'done')"
+    ).run(quarantineRec.record_id);
+    database.connection.prepare(
+      "INSERT INTO privacy_dependency_quarantine (workspace_id, object_kind, object_id) VALUES ('workspace-1', 'source_record', ?)"
+    ).run(quarantineRec.record_id);
+    expect(readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "quarantine-doc",
+      authorizedScopes: ["project"]
+    })).toMatchObject({
+      status: "open",
+      pins: [],
+      reason: "missing_or_erased_container_member"
+    });
+    expect(readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "quarantine-rounds",
+      authorizedScopes: ["project"]
+    })).toMatchObject({
+      status: "open",
+      pins: [],
+      reason: "missing_or_erased_container_member"
+    });
   });
 });
