@@ -1,5 +1,4 @@
 import {
-  CJK_SCRIPT_PATTERN,
   tokenizeFtsQuery as tokenizeFtsQueryPolicy,
   type FtsLaneRankRow
 } from "@do-soul/alaya-protocol";
@@ -14,31 +13,12 @@ export {
   splitFtsLanes
 } from "@do-soul/alaya-protocol";
 
-const MORPHOLOGICAL_ALPHA_TOKEN_PATTERN = /^\p{L}+$/u;
-
 function quoteFtsLiteral(value: string): string {
   return `"${value.replace(/"/g, '""')}"`;
 }
 
 export function buildFtsMatchExpression(tokens: readonly string[]): string {
   return tokens.map((token) => quoteFtsLiteral(token)).join(" OR ");
-}
-
-/** Expands non-CJK alphabetic tokens (>=4 code units) with a conservative prefix stem on segmented v2 indexes. */
-export function buildSegmentedUnicode61MatchExpression(tokens: readonly string[]): string {
-  const clauses: string[] = [];
-  for (const token of tokens) {
-    clauses.push(quoteFtsLiteral(token));
-    if (
-      token.length >= 4 &&
-      MORPHOLOGICAL_ALPHA_TOKEN_PATTERN.test(token) &&
-      !CJK_SCRIPT_PATTERN.test(token)
-    ) {
-      const stemLength = token.length >= 7 ? token.length - 2 : token.length >= 5 ? token.length - 1 : 4;
-      clauses.push(`${quoteFtsLiteral(token.slice(0, Math.max(4, stemLength)))}*`);
-    }
-  }
-  return [...new Set(clauses)].join(" OR ");
 }
 
 export function buildWorkspaceFtsScopeMatch(workspaceId: string): string {
