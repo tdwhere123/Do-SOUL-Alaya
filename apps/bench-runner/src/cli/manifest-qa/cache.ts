@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
 import Database from "better-sqlite3";
-import { canonicalJson } from "@do-soul/alaya-protocol";
+import { AlayaError, canonicalJson } from "@do-soul/alaya-protocol";
+import { assertNotHeldOut } from "./held-out.js";
 
 export interface CompletionCacheUsage {
   prompt_tokens: number;
@@ -47,6 +49,10 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
     api_calls: 0, cache_hits: 0, prompt_tokens: 0, completion_tokens: 0, estimated_usd: 0
   };
   if (path === undefined) return memoryCache(stats);
+  assertNotHeldOut(path);
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    throw new AlayaError("CONFLICT", `refusing symlink completion cache path: ${path}`);
+  }
   const db = new Database(path);
   db.exec(CREATE_SQL);
   const select = db.prepare(

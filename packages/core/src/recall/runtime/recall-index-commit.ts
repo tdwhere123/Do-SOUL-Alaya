@@ -40,6 +40,7 @@ const INDEX_PASSAGE_ENRICHMENT = new WeakMap<InformationIndex, Readonly<Record<s
 const PENDING_ISSUE = new WeakMap<InformationIndex, PendingIssuedDelivery>();
 const PREPARED_FIELD = new WeakMap<InformationIndex, () => void>();
 const PREPARED_FIELD_REBIND = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => InformationIndex>();
+const PREPARED_CONTINUATION_PREVIEW = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => Continuation | null>();
 const PREPARED_BYTES = new WeakMap<InformationIndex, number>();
 const PREPARED_WORKSPACE = new WeakMap<InformationIndex, string>();
 const PREPARED_DEADLINE = new WeakMap<InformationIndex, number>();
@@ -116,6 +117,7 @@ function releasePreparation(retained: InformationIndex): void {
   // preparation closures. WeakMap values otherwise remain live through index.
   PREPARED_FIELD.delete(retained);
   PREPARED_FIELD_REBIND.delete(retained);
+  PREPARED_CONTINUATION_PREVIEW.delete(retained);
   VALIDATE_SOURCE.delete(retained);
   PENDING_ISSUE.delete(retained);
   PREPARED_BYTES.delete(retained);
@@ -137,7 +139,7 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
     commit();
   });
   if (executionKey !== undefined) {
-    PREPARED_FIELD_REBIND.set(index, (nextIndex) => {
+    const computeReboundPlan = (nextIndex: InformationIndex) => {
       const progress = state.projection_progress;
       const fieldValues = state.binding.kind === "bound" ? state.binding.snapshot.values : projectFieldDelta(state).accepted_states;
       const fieldProductIds = new Set(fieldValues.map((value) => sharedProductIdentity(value.state)));
@@ -165,9 +167,7 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
           ...(baseAllocator === undefined ? {} : { revision_allocator: baseAllocator })
         };
         const retained = retainCommittedRevisions(baseProgress, merged, priorProgress === undefined, nextProducts, baseAllocator);
-        const reboundState = { ...state, projection_progress: retained.progress };
-        onRebindState?.(state, reboundState);
-        return reboundState;
+        return { ...state, projection_progress: retained.progress };
       })();
       const committedMap = updatedState.projection_progress?.delivered_entries ?? {};
       const remainingInField = [...acceptingFieldIds].filter((id) => committedMap[id] === undefined).length;
@@ -178,33 +178,32 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
       const emittedKeys = Object.keys(committedMap).sort(compareText);
       const nextCursor = encodeResumeCursor(emittedKeys.length, emittedKeys, nextOrd)
         ?? `p${updatedState.projection_progress?.offset ?? 0}r${updatedState.projection_progress?.generation ?? 0}`;
-      const reboundContinuation = !needsContinuation
-        ? null
-        : sealRetainedContinuation({
-            schema_version: 1,
-            continuation_id: "payload",
-            query_id: nextIndex.query_id,
-            snapshot_id: nextIndex.snapshot_id,
-            result_version: nextIndex.result_version,
-            expires_at: request.expires_at,
-            cursor: nextCursor,
-            interpretation_id: nextIndex.interpretation_id,
-            interpretation_clock: request.interpretation_clock,
-            authorized_scopes: request.authorized_scopes,
-            enumeration_policy: view.enumeration_policy,
-            result_kind_view: view.result_kind_view,
-            ...(view.protocol_version === undefined ? {} : { protocol_version: view.protocol_version }),
-            ...(view.supported_result_kinds === undefined ? {} : { supported_result_kinds: view.supported_result_kinds }),
-            ...(view.cap_contracts === undefined ? {} : { cap_contracts: view.cap_contracts }),
-            ...(view.claim_demands === undefined ? {} : { claim_demands: view.claim_demands }),
-            emitted_revisions: committedMap
-          });
-      const reboundIndex: InformationIndex = reboundContinuation === nextIndex.continuation
-        ? nextIndex
-        : { ...nextIndex, continuation: reboundContinuation };
-      const nextCommit = prepareFieldCommit(updatedState, reboundIndex.continuation ?? request.continuation ?? null,
-        reboundIndex, executionKey, request.workspace_id, deadline);
-      stageIndexField(reboundIndex, nextCommit, updatedState, request, deadline, executionKey, priorProgress, onRebindState);
+      const unsealedControl: Omit<Continuation, "emitted_revisions"> = {
+        schema_version: 1, continuation_id: "00000000-0000-4000-8000-000000000000",
+        query_id: nextIndex.query_id, snapshot_id: nextIndex.snapshot_id, result_version: nextIndex.result_version,
+        expires_at: request.expires_at, cursor: nextCursor, interpretation_id: nextIndex.interpretation_id,
+        interpretation_clock: request.interpretation_clock, authorized_scopes: request.authorized_scopes,
+        enumeration_policy: view.enumeration_policy, result_kind_view: view.result_kind_view,
+        ...(view.protocol_version === undefined ? {} : { protocol_version: view.protocol_version }),
+        ...(view.supported_result_kinds === undefined ? {} : { supported_result_kinds: view.supported_result_kinds }),
+        ...(view.cap_contracts === undefined ? {} : { cap_contracts: view.cap_contracts }),
+        ...(view.claim_demands === undefined ? {} : { claim_demands: view.claim_demands })
+      };
+      return { updatedState, committedMap, needsContinuation, unsealedControl };
+    };
+    PREPARED_CONTINUATION_PREVIEW.set(index, (nextIndex) => {
+      const plan = computeReboundPlan(nextIndex);
+      return plan.needsContinuation ? { ...plan.unsealedControl, capability: `cap_${"0".repeat(32)}` } : null;
+    });
+    PREPARED_FIELD_REBIND.set(index, (nextIndex) => {
+      const plan = computeReboundPlan(nextIndex);
+      if (plan.updatedState !== state) onRebindState?.(state, plan.updatedState);
+      const reboundContinuation = plan.needsContinuation
+        ? sealRetainedContinuation({ ...plan.unsealedControl, continuation_id: "payload", emitted_revisions: plan.committedMap })
+        : null;
+      const reboundIndex: InformationIndex = reboundContinuation === nextIndex.continuation ? nextIndex : { ...nextIndex, continuation: reboundContinuation };
+      const nextCommit = prepareFieldCommit(plan.updatedState, reboundIndex.continuation ?? request.continuation ?? null, reboundIndex, executionKey, request.workspace_id, deadline);
+      stageIndexField(reboundIndex, nextCommit, plan.updatedState, request, deadline, executionKey, priorProgress, onRebindState);
       return reboundIndex;
     });
   }
@@ -289,6 +288,16 @@ export function stageIssuedDelivery(index: InformationIndex, pending: PendingIss
   PENDING_ISSUE.set(index, pending);
 }
 
+/** Previews the exact wire-sized rebound continuation for candidate entries without mutating retained capabilities. */
+export function previewPreparedIndexContinuation(fromIndex: InformationIndex, candidateIndex: InformationIndex): InformationIndex {
+  const preview = PREPARED_CONTINUATION_PREVIEW.get(fromIndex);
+  if (preview === undefined) return candidateIndex;
+  const nextContinuation = preview(candidateIndex);
+  return nextContinuation === candidateIndex.continuation
+    ? candidateIndex
+    : { ...candidateIndex, continuation: nextContinuation };
+}
+
 /** Transfers prepared commit/validation/retention bindings to an updated InformationIndex produced by the observation loop. */
 export function transferPreparedIndexState(fromIndex: InformationIndex, toIndex: InformationIndex): InformationIndex {
   if (fromIndex === toIndex) return toIndex;
@@ -298,9 +307,11 @@ export function transferPreparedIndexState(fromIndex: InformationIndex, toIndex:
     targetIndex = rebind(toIndex);
     PREPARED_FIELD.delete(fromIndex);
     PREPARED_FIELD_REBIND.delete(fromIndex);
+    PREPARED_CONTINUATION_PREVIEW.delete(fromIndex);
   } else {
     const field = PREPARED_FIELD.get(fromIndex);
     if (field !== undefined) { PREPARED_FIELD.set(targetIndex, field); PREPARED_FIELD.delete(fromIndex); }
+    PREPARED_CONTINUATION_PREVIEW.delete(fromIndex);
   }
   const pending = PENDING_ISSUE.get(fromIndex);
   if (pending !== undefined) { PENDING_ISSUE.set(targetIndex, pending); PENDING_ISSUE.delete(fromIndex); }

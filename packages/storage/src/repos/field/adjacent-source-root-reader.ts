@@ -40,6 +40,7 @@ type AdjacentWalkInput = Readonly<{
   readonly steps: 1 | 2;
   readonly asOf: string;
   readonly resolvedScopeClass: string | null;
+  readonly authorizedScopes?: readonly string[] | null;
   readonly onRead?: AdjacentReadReporter;
 }>;
 
@@ -172,6 +173,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly asOf: string;
   readonly remainingByteBudget: number;
   readonly anchorScopeClass?: string | null;
+  readonly authorizedScopes?: readonly string[] | null;
   readonly onRead?: AdjacentReadReporter;
   readonly allowance?: SourceRecordReadAllowance;
 }>): readonly AdjacentSourceRootEntry[] {
@@ -193,6 +195,12 @@ export function readAdjacentSourceRoots(input: Readonly<{
     ...(Number.isFinite(state.remainingNativeBytes) ? { nativeByteLimit: state.remainingNativeBytes } : {})
   });
   if (!scopeResolution.ok) return [];
+  if (input.authorizedScopes !== undefined) {
+    if (scopeResolution.scopeClass === null) return [];
+    if (input.authorizedScopes !== null && !input.authorizedScopes.includes(scopeResolution.scopeClass)) {
+      return [];
+    }
+  }
   const walkInput: AdjacentWalkInput = {
     records: input.records,
     relations,
@@ -202,6 +210,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
     steps,
     asOf,
     resolvedScopeClass: scopeResolution.scopeClass,
+    authorizedScopes: input.authorizedScopes,
     onRead: recordRead
   };
   const previous = walkAdjacentDirection(walkInput, "prev_round_in_session", steps, state).reverse();
@@ -295,7 +304,7 @@ function walkAdjacentDirection(
 ): AdjacentSourceRootEntry[] {
   const collected: AdjacentSourceRootEntry[] = [];
   let currentAnchor = input.rootId;
-  for (let step = 1; step <= input.steps && state.remainingBytes > 0 && state.remainingWork >= 1; step += 1) {
+  for (let step = 1; step <= input.steps && state.remainingBytes > 0 && state.remainingWork >= 1 && state.remainingNativeBytes >= 128; step += 1) {
     const potentialSlots = (input.steps - step + 1) + trailingSlots;
     const turnBudget = Math.min(MAX_ADJACENT_BYTES_PER_TURN, state.remainingBytes,
       Math.max(1, Math.floor(state.remainingBytes / Math.max(1, potentialSlots))));
@@ -303,16 +312,16 @@ function walkAdjacentDirection(
       ? Math.min(RELATION_READ_LIMIT, Math.max(1, Math.trunc(state.remainingWork)))
       : RELATION_READ_LIMIT;
     const page = input.relations.read(input.workspaceId, currentAnchor, relation, relLimit, relLimit, null, input.asOf);
-    input.onRead?.({ nativeVisits: Math.max(1, page.rawRows.length), bytesRead: 0, rowVisits: page.rawRows.length });
+    input.onRead?.({ nativeVisits: Math.max(1, page.nativeVisits), bytesRead: page.nativeBytes, rowVisits: page.rowsRead });
     const obs = selectUnambiguousAdjacentCandidate({
       workspaceId: input.workspaceId,
       read: page,
       direction: relation,
       sourceRootId: currentAnchor,
       asOf: input.asOf,
-      canAttestFallback: () => state.remainingWork >= 1,
+      canAttestFallback: () => state.remainingWork >= 2 && state.remainingNativeBytes >= 128,
       hasConsecutiveHostSessionRounds: (src, tgt, dir) => {
-        input.onRead?.({ nativeVisits: 1, bytesRead: 0, rowVisits: 1 });
+        input.onRead?.({ nativeVisits: 2, bytesRead: 128, rowVisits: 2 });
         return input.relations.hasConsecutiveHostSessionRounds(input.workspaceId, src, tgt, dir);
       }
     });
@@ -327,6 +336,7 @@ function walkAdjacentDirection(
       observation: obs,
       asOf: input.asOf,
       anchorScopeClass: input.resolvedScopeClass,
+      authorizedScopes: input.authorizedScopes,
       byteBudget: turnBudget,
       onRead: input.onRead,
       allowance: {

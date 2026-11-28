@@ -161,8 +161,17 @@ function summarizeComponents(
 ) {
   const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
   const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
+  const latestCutoffIso = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  const completedByLatestCutoff = (obs: GroundedObservation): boolean => {
+    if (latestCutoffIso === undefined) return true;
+    const endIso = obs.temporal_reading.kind === "interval"
+      ? obs.temporal_reading.end_iso
+      : resolveEffectiveObservationInstant(obs);
+    return endIso !== undefined && (compareObservationInstants(endIso, latestCutoffIso) ?? 1) <= 0;
+  };
   const superseded = new Set(observations.flatMap((obs) => obs.supersedes_observation_id !== undefined &&
     qualifications.get(obs) === "true" &&
+    completedByLatestCutoff(obs) &&
     !hasUnanchoredSupersession(obs, byId.get(obs.supersedes_observation_id)) ? [obs.supersedes_observation_id] : []));
   const components: RelationalComponent[] = [], disqualified: DisqualifiedMentionSummary[] = [];
   partitionObservationsByEquality(observations, eqEdges).forEach((group, index) => {
@@ -182,7 +191,7 @@ function summarizeComponents(
     if (viable.length === 0) return;
     const confirmed = viable.filter((obs) => qualifications.get(obs) === "true");
     const pool = confirmed.length > 0 ? confirmed : viable;
-    const representative = selectRepresentative(pool, superseded);
+    const representative = selectRepresentative(pool, superseded, latestCutoffIso);
     const mergedBindings = mergeConsistentBindings(viable);
     const goals = contract.premise_goals ?? [];
     const missingRequiredScopeOrOutput = goals.length > 0 && goals.every((goal) =>
@@ -241,9 +250,18 @@ function classifyDisqualification(obs: GroundedObservation, contract: TaskContra
 }
 
 function selectRepresentative(
-  group: readonly GroundedObservation[], superseded: ReadonlySet<string>
+  group: readonly GroundedObservation[], superseded: ReadonlySet<string>, latestCutoffIso?: string
 ): GroundedObservation {
-  const ranked = group.map((obs) => ({ obs, instant: resolveEffectiveObservationInstant(obs) }));
+  const preCutoff = latestCutoffIso === undefined
+    ? group
+    : group.filter((obs) => {
+        const start = obs.temporal_reading.kind === "interval"
+          ? obs.temporal_reading.start_iso
+          : resolveEffectiveObservationInstant(obs);
+        return start !== undefined && (compareObservationInstants(start, latestCutoffIso) ?? 1) <= 0;
+      });
+  const effectiveGroup = preCutoff.length > 0 ? preCutoff : group;
+  const ranked = effectiveGroup.map((obs) => ({ obs, instant: resolveEffectiveObservationInstant(obs) }));
   ranked.sort((left, right) => {
     const active = Number(superseded.has(left.obs.observation_id)) - Number(superseded.has(right.obs.observation_id));
     if (active !== 0) return active;

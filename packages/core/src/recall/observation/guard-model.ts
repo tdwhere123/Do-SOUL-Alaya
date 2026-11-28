@@ -193,62 +193,157 @@ export function areGuardsJointlySatisfiable(
   }
   const allFormulas = [...(model?.constraints ?? []), ...guards];
   if (allFormulas.length === 0) return true;
-  const initialAssignment = new Map<string, boolean>(
+  const baseAssignment = new Map<string, boolean>(
     model?.mode === "sound_interval_only" ? model.forcedLiterals : []
   );
-  const allVars = collectGuardVariables(allFormulas);
-  let remainingNodes = 4096;
+  if (!propagateFormulaUnits(allFormulas, baseAssignment)) return false;
 
-  const propagateUnits = (state: Map<string, boolean>): boolean => {
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const expr of allFormulas) {
-        const val = evalGuard3(expr, state);
-        if (val === "false") return false;
-        if (val === "true") continue;
-        if (expr.op === "var" && !state.has(expr.var_id)) {
-          state.set(expr.var_id, true);
-          changed = true;
-        } else if (expr.op === "not" && expr.arg.op === "var" && !state.has(expr.arg.var_id)) {
-          state.set(expr.arg.var_id, false);
-          changed = true;
-        } else if (expr.op === "and") {
-          for (const child of expr.args) {
-            if (child.op === "var" && !state.has(child.var_id)) {
-              state.set(child.var_id, true);
-              changed = true;
-            } else if (child.op === "not" && child.arg.op === "var" && !state.has(child.arg.var_id)) {
-              state.set(child.arg.var_id, false);
-              changed = true;
-            }
-          }
-        } else if (expr.op === "or") {
-          const unknownArgs = expr.args.filter((child) => evalGuard3(child, state) === "unknown");
-          if (unknownArgs.length === 1) {
-            const unit = unknownArgs[0]!;
-            if (unit.op === "var" && !state.has(unit.var_id)) {
-              state.set(unit.var_id, true);
-              changed = true;
-            } else if (unit.op === "not" && unit.arg.op === "var" && !state.has(unit.arg.var_id)) {
-              state.set(unit.arg.var_id, false);
-              changed = true;
-            }
+  const activeFormulas: PremiseGuardExpr[] = [];
+  const formulaVars: string[][] = [];
+  for (const expr of allFormulas) {
+    const tri = evalGuard3(expr, baseAssignment);
+    if (tri === "false") return false;
+    if (tri === "true") continue;
+    const freeVars = collectGuardVariables([expr]).filter((v) => !baseAssignment.has(v));
+    if (freeVars.length === 0) {
+      if (!evalGuard(expr, baseAssignment)) return false;
+      continue;
+    }
+    activeFormulas.push(expr);
+    formulaVars.push(freeVars);
+  }
+  if (activeFormulas.length === 0) return true;
+
+  // Partition coupled formulas into independent connected variable components so disjoint guards never multiply exponentially.
+  const varToFormulas = new Map<string, number[]>();
+  formulaVars.forEach((vars, idx) => {
+    for (const v of vars) {
+      const list = varToFormulas.get(v) ?? [];
+      list.push(idx);
+      varToFormulas.set(v, list);
+    }
+  });
+  const visitedFormula = new Set<number>();
+  const visitedVar = new Set<string>();
+  for (let i = 0; i < activeFormulas.length; i += 1) {
+    if (visitedFormula.has(i)) continue;
+    const compFormulaIndices: number[] = [];
+    const compVars: string[] = [];
+    const queue = [i];
+    visitedFormula.add(i);
+    while (queue.length > 0) {
+      const fIdx = queue.pop()!;
+      compFormulaIndices.push(fIdx);
+      for (const v of formulaVars[fIdx]!) {
+        if (visitedVar.has(v)) continue;
+        visitedVar.add(v);
+        compVars.push(v);
+        for (const neighborIdx of varToFormulas.get(v) ?? []) {
+          if (!visitedFormula.has(neighborIdx)) {
+            visitedFormula.add(neighborIdx);
+            queue.push(neighborIdx);
           }
         }
       }
     }
-    return true;
-  };
+    compVars.sort((a, b) => (varToFormulas.get(b)!.length - varToFormulas.get(a)!.length) || a.localeCompare(b));
+    const compFormulas = compFormulaIndices.map((idx) => activeFormulas[idx]!);
+    if (!solveGuardComponent(compFormulas, compVars, baseAssignment)) return false;
+  }
+  return true;
+}
 
+function propagateFormulaUnits(formulas: readonly PremiseGuardExpr[], state: Map<string, boolean>): boolean {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const expr of formulas) {
+      const val = evalGuard3(expr, state);
+      if (val === "false") return false;
+      if (val === "true") continue;
+      if (expr.op === "var" && !state.has(expr.var_id)) {
+        state.set(expr.var_id, true);
+        changed = true;
+      } else if (expr.op === "not" && expr.arg.op === "var" && !state.has(expr.arg.var_id)) {
+        state.set(expr.arg.var_id, false);
+        changed = true;
+      } else if (expr.op === "and") {
+        for (const child of expr.args) {
+          if (child.op === "var" && !state.has(child.var_id)) {
+            state.set(child.var_id, true);
+            changed = true;
+          } else if (child.op === "not" && child.arg.op === "var" && !state.has(child.arg.var_id)) {
+            state.set(child.arg.var_id, false);
+            changed = true;
+          }
+        }
+      } else if (expr.op === "or") {
+        const unknownArgs = expr.args.filter((child) => evalGuard3(child, state) === "unknown");
+        if (unknownArgs.length === 1) {
+          const unit = unknownArgs[0]!;
+          if (unit.op === "var" && !state.has(unit.var_id)) {
+            state.set(unit.var_id, true);
+            changed = true;
+          } else if (unit.op === "not" && unit.arg.op === "var" && !state.has(unit.arg.var_id)) {
+            state.set(unit.arg.var_id, false);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function collectPolarities(expr: PremiseGuardExpr, polarity: boolean, state: ReadonlyMap<string, boolean>, pos: Set<string>, neg: Set<string>): void {
+  switch (expr.op) {
+    case "const":
+      return;
+    case "var":
+      if (state.has(expr.var_id)) return;
+      if (polarity) pos.add(expr.var_id);
+      else neg.add(expr.var_id);
+      return;
+    case "not":
+      collectPolarities(expr.arg, !polarity, state, pos, neg);
+      return;
+    case "and":
+    case "or":
+      for (const child of expr.args) collectPolarities(child, polarity, state, pos, neg);
+  }
+}
+
+function solveGuardComponent(
+  formulas: readonly PremiseGuardExpr[],
+  orderedVars: readonly string[],
+  baseState: ReadonlyMap<string, boolean>
+): boolean {
+  let remainingNodes = 65_536;
   const search = (current: Map<string, boolean>): boolean => {
-    if (remainingNodes <= 0) return false;
+    if (remainingNodes <= 0) {
+      // Conservative soundness for unproven guarded candidate retention: never falsify satisfiability when search cap hits.
+      return true;
+    }
     remainingNodes -= 1;
-    if (!propagateUnits(current)) return false;
-    if (allFormulas.every((expr) => evalGuard3(expr, current) === "true")) return true;
-    const nextVar = allVars.find((v) => !current.has(v));
+    if (!propagateFormulaUnits(formulas, current)) return false;
+    const unresolved = formulas.filter((expr) => evalGuard3(expr, current) !== "true");
+    if (unresolved.length === 0) return true;
+
+    const pos = new Set<string>(), neg = new Set<string>();
+    for (const expr of unresolved) collectPolarities(expr, true, current, pos, neg);
+    let assignedPure = false;
+    for (const v of orderedVars) {
+      if (current.has(v)) continue;
+      const hasPos = pos.has(v), hasNeg = neg.has(v);
+      if (hasPos && !hasNeg) { current.set(v, true); assignedPure = true; }
+      else if (hasNeg && !hasPos) { current.set(v, false); assignedPure = true; }
+    }
+    if (assignedPure) return search(current);
+
+    const nextVar = orderedVars.find((v) => !current.has(v) && (pos.has(v) || neg.has(v)))
+      ?? orderedVars.find((v) => !current.has(v));
     if (nextVar === undefined) {
-      return allFormulas.every((expr) => evalGuard(expr, current));
+      return unresolved.every((expr) => evalGuard(expr, current));
     }
     const branchTrue = new Map(current);
     branchTrue.set(nextVar, true);
@@ -257,8 +352,7 @@ export function areGuardsJointlySatisfiable(
     branchFalse.set(nextVar, false);
     return search(branchFalse);
   };
-
-  return search(initialAssignment);
+  return search(new Map(baseState));
 }
 
 /** Evaluates a QualificationTruth in one concrete Boolean world. */

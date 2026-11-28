@@ -61,7 +61,7 @@ export function readContainerInventoryManifest(
   }
 
   return database.connection.transaction(() => {
-    const roundLimit = Number.isFinite(maxWork) ? Math.min(1025, maxWork + 1) : 1025;
+    const roundLimit = Number.isFinite(maxWork) ? Math.min(1025, maxWork) : 1025;
     const roundRows = parseRows(
       cachedReadStatement(database, `
         SELECT round_index, root_id, state FROM host_session_rounds
@@ -72,17 +72,18 @@ export function readContainerInventoryManifest(
       "host session container round"
     );
     rowsRead += roundRows.length;
-    if (rowsRead > maxWork) return fail("open", "resource_limited");
     if (roundRows.length > 1024) return fail("open", "container_exceeds_limit");
 
     if (roundRows.length > 0) {
+      if (rowsRead >= maxWork) return fail("open", "resource_limited");
       const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
       if (pendingCount > 0) return fail("open", "pending_container_rounds", pendingCount);
       if (roundRows.some((r) => r.state !== "done")) return fail("open", "erased_or_incomplete_container_round");
       return verifyRootIdsAsPins(records, workspaceId, roundRows.map((r) => r.root_id), authorizedScopes, proposedPins, domainId, rowsRead, bytesRead, maxWork);
     }
 
-    const prefixLimit = Number.isFinite(maxWork) ? Math.min(1025, Math.max(1, maxWork - rowsRead + 1)) : 1025;
+    if (maxWork - rowsRead < 1) return fail("open", "resource_limited");
+    const prefixLimit = Number.isFinite(maxWork) ? Math.min(1025, maxWork - rowsRead) : 1025;
     const prefixRows = parseRows(
       cachedReadStatement(database, `
         SELECT DISTINCT source_id FROM source_records
@@ -93,9 +94,9 @@ export function readContainerInventoryManifest(
       "container source id"
     );
     rowsRead += prefixRows.length;
-    if (rowsRead > maxWork) return fail("open", "resource_limited");
     if (prefixRows.length > 1024) return fail("open", "container_exceeds_limit");
     if (prefixRows.length > 0) {
+      if (rowsRead >= maxWork) return fail("open", "resource_limited");
       const currentIds: string[] = [];
       for (const { source_id } of prefixRows) {
         if (rowsRead + 1 > maxWork) return fail("open", "resource_limited");

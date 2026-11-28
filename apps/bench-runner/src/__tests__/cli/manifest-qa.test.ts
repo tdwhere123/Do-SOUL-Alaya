@@ -75,6 +75,35 @@ describe("manifest-qa items and held-out", () => {
     expect(await runCli(["manifest-qa", "--manifest", manifestPath, "--out", outDir, "--cache-sqlite", cacheFile])).toBe(2);
     expect(existsSync(outDir)).toBe(false);
     expect(existsSync(cacheFile)).toBe(false);
+
+    // Also refuses held-out source_index.preparation_path, cache aliasing snapshot_path, and symlinked output artifacts
+    const cleanSnap = join(root, "clean-snap.sqlite");
+    writeFileSync(cleanSnap, "immutable-snapshot-bytes");
+    const heldPrepCfg = join(root, "chain-prep-held.json");
+    writeFileSync(heldPrepCfg, JSON.stringify({
+      snapshot_path: cleanSnap,
+      source_index: { preparation_path: join(benignAlias, "preparation.json") }
+    }));
+    const prepManifest = join(root, "manifest-prep.json");
+    writeFileSync(prepManifest, JSON.stringify({
+      items: [{ question_id: "q-prep", question: "Q?", gold_answer: "A", chain_config_path: heldPrepCfg }]
+    }));
+    expect(await runCli(["manifest-qa", "--manifest", prepManifest, "--out", outDir])).toBe(2);
+    expect(existsSync(outDir)).toBe(false);
+
+    const cleanCfg = join(root, "chain-clean.json");
+    writeFileSync(cleanCfg, JSON.stringify({ snapshot_path: cleanSnap }));
+    const cleanManifest = join(root, "manifest-clean.json");
+    writeFileSync(cleanManifest, JSON.stringify({
+      items: [{ question_id: "q-clean", question: "Q?", gold_answer: "A", chain_config_path: cleanCfg }]
+    }));
+    expect(await runCli(["manifest-qa", "--manifest", cleanManifest, "--out", outDir, "--cache-sqlite", cleanSnap])).toBe(2);
+    expect(existsSync(outDir)).toBe(false);
+
+    const symlinkOut = join(root, "out-with-symlink");
+    mkdirSync(symlinkOut, { recursive: true });
+    symlinkSync(cleanSnap, join(symlinkOut, "verdicts.jsonl"));
+    expect(await runCli(["manifest-qa", "--manifest", cleanManifest, "--out", symlinkOut])).toBe(2);
   });
 });
 

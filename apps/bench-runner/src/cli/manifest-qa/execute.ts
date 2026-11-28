@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion } from "@do-soul/alaya-engine-gateway";
@@ -10,8 +10,10 @@ import { asPublicRecord, collectPublicRecallRows, publicRecallContentText } from
 import { runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
 import {
   SemanticChainConfigSchema,
+  readChainArtifact,
   withSemanticChainDaemon
 } from "../../runs/recall-measurement/contract.js";
+import { semanticChainCacheInputPaths } from "../../runs/recall-measurement/inputs.js";
 import { readCurrentExtractionAuthorityRevision } from "../../runs/extraction/authority/inspection.js";
 import { copyRegularFileNoFollow, hashRegularFileNoFollow } from "../../runs/snapshot/bound-file.js";
 import { canonicalPath, canonicalPathsOverlap } from "../../runs/fs/opened-contained-path.js";
@@ -22,16 +24,13 @@ import { openCompletionCache, type CompletionCache, type CompletionCacheKey } fr
 import { assertNotHeldOut } from "./held-out.js";
 import { loadManifestItems, type ManifestQaItem } from "./items.js";
 
+const OUTPUT_ARTIFACT_NAMES = ["verdicts.jsonl", "receipts.jsonl", "summary.json", "_scratch_snapshots", "_sessions"] as const;
+
 export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
-  assertNotHeldOut(args.manifest);
-  assertNotHeldOut(args.out);
-  if (args.cacheSqlite !== undefined) assertNotHeldOut(args.cacheSqlite);
+  preflightManifestQaPaths(args);
   const items = loadManifestItems(args);
   for (const item of items) {
-    const raw = loadConfig(item);
-    const snapshotPath = String(raw.snapshot_path);
-    assertNotHeldOut(snapshotPath);
-    refuseOverlap(args.out, snapshotPath);
+    preflightItemConfigPaths(args, item);
   }
   mkdirSync(args.out, { recursive: true });
   const scratch = join(args.out, "_scratch_snapshots");
@@ -159,9 +158,72 @@ function loadConfig(item: ManifestQaItem): Record<string, unknown> {
   throw new Error(`${item.question_id} missing chain config`);
 }
 
+function assertNoSymlinkTarget(filePath: string, label: string): void {
+  if (lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    throw new AlayaError("CONFLICT", `refusing symlink target for ${label}: ${filePath}`);
+  }
+}
+
+function preflightManifestQaPaths(args: ManifestQaArgs): void {
+  assertNotHeldOut(args.manifest);
+  assertNoSymlinkTarget(args.manifest, "manifest");
+  assertNotHeldOut(args.out);
+  assertNoSymlinkTarget(args.out, "out directory");
+  refuseOverlap(args.out, args.manifest);
+  for (const name of OUTPUT_ARTIFACT_NAMES) {
+    const outChild = join(args.out, name);
+    assertNotHeldOut(outChild);
+    assertNoSymlinkTarget(outChild, name);
+    if (args.cacheSqlite !== undefined && canonicalPathsOverlap(canonicalPath(args.cacheSqlite), canonicalPath(outChild))) {
+      throw new AlayaError("CONFLICT", `completion cache overlaps output artifact ${name}`);
+    }
+  }
+  if (args.cacheSqlite !== undefined) {
+    assertNotHeldOut(args.cacheSqlite);
+    assertNoSymlinkTarget(args.cacheSqlite, "cache-sqlite");
+    if (canonicalPathsOverlap(canonicalPath(args.cacheSqlite), canonicalPath(args.manifest))) {
+      throw new AlayaError("CONFLICT", "completion cache overlaps manifest path");
+    }
+  }
+}
+
+function collectRawConfigInputPaths(item: ManifestQaItem, raw: Record<string, unknown>): string[] {
+  const paths = new Set<string>();
+  if (item.chain_config_path !== undefined) paths.add(item.chain_config_path);
+  if (typeof raw.snapshot_path !== "string" || raw.snapshot_path.length === 0) {
+    throw new AlayaError("VALIDATION", `${item.question_id} missing snapshot_path`);
+  }
+  paths.add(raw.snapshot_path);
+  for (const p of semanticChainCacheInputPaths({ config: raw })) paths.add(p);
+  const sourceIndex = asPublicRecord(raw.source_index);
+  if (typeof sourceIndex?.preparation_path === "string" && sourceIndex.preparation_path.length > 0) {
+    const prepPath = sourceIndex.preparation_path;
+    paths.add(prepPath);
+    assertNotHeldOut(prepPath);
+    if (existsSync(prepPath)) {
+      const prep = asPublicRecord(readChainArtifact(prepPath));
+      if (typeof prep?.snapshot_path === "string" && prep.snapshot_path.length > 0) paths.add(prep.snapshot_path);
+      const execRec = asPublicRecord(prep?.execution);
+      if (typeof execRec?.cache_root === "string" && execRec.cache_root.length > 0) paths.add(execRec.cache_root);
+    }
+  }
+  return [...paths];
+}
+
+function preflightItemConfigPaths(args: ManifestQaArgs, item: ManifestQaItem): void {
+  const raw = loadConfig(item);
+  for (const inputPath of collectRawConfigInputPaths(item, raw)) {
+    assertNotHeldOut(inputPath);
+    refuseOverlap(args.out, inputPath);
+    if (args.cacheSqlite !== undefined && canonicalPathsOverlap(canonicalPath(args.cacheSqlite), canonicalPath(inputPath))) {
+      throw new AlayaError("CONFLICT", `completion cache overlaps input path: ${inputPath}`);
+    }
+  }
+}
+
 function refuseOverlap(out: string, snapshotPath: string): void {
   if (canonicalPathsOverlap(canonicalPath(out), canonicalPath(snapshotPath))) {
-    throw new AlayaError("CONFLICT", "output directory overlaps a snapshot path");
+    throw new AlayaError("CONFLICT", "output directory overlaps an input or snapshot path");
   }
 }
 
@@ -256,9 +318,17 @@ function writeOutputs(
   receipts: readonly Record<string, unknown>[],
   stats: CompletionCache["stats"]
 ): void {
-  writeFileSync(join(out, "verdicts.jsonl"), verdicts.map((row) => JSON.stringify(row)).join("\n") + (verdicts.length > 0 ? "\n" : ""));
-  writeFileSync(join(out, "receipts.jsonl"), receipts.map((row) => JSON.stringify(row)).join("\n") + (receipts.length > 0 ? "\n" : ""));
-  writeFileSync(join(out, "summary.json"), `${JSON.stringify(buildSummary(verdicts, receipts, stats), null, 2)}\n`);
+  const entries: readonly (readonly [string, string])[] = [
+    ["verdicts.jsonl", verdicts.map((row) => JSON.stringify(row)).join("\n") + (verdicts.length > 0 ? "\n" : "")],
+    ["receipts.jsonl", receipts.map((row) => JSON.stringify(row)).join("\n") + (receipts.length > 0 ? "\n" : "")],
+    ["summary.json", `${JSON.stringify(buildSummary(verdicts, receipts, stats), null, 2)}\n`]
+  ];
+  for (const [name, content] of entries) {
+    const target = join(out, name);
+    assertNotHeldOut(target);
+    assertNoSymlinkTarget(target, name);
+    writeFileSync(target, content);
+  }
 }
 
 function buildSummary(

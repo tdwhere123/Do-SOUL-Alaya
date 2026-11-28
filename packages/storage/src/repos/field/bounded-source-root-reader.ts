@@ -177,6 +177,7 @@ export class SqliteSourceRootRecallReader {
     asOf: string;
     remainingByteBudget: number;
     anchorScopeClass?: string | null;
+    authorizedScopes?: readonly string[] | null;
     onRead?: (read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>) => void;
     allowance?: SourceRecordReadAllowance;
   }) {

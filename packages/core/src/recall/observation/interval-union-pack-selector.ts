@@ -101,6 +101,9 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     return fits;
   };
 
+  const rawIncumbent = resolvePackIncumbent(input.incumbent_candidate_ids, indexPackCandidates(parsed), input.max_slots, input.max_source_bytes);
+  let fitVerifiedForSelection = input.fit_pack === undefined;
+
   try {
     // Theorem 6(1): project exposure windows inside resource accounting before joint interval-union search.
     projected = !preCancelled && ctx?.exposures !== undefined && ctx.exposures.length > 0
@@ -140,6 +143,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective))) {
         bestSelected = init.selected;
         bestScore = init.score;
+        fitVerifiedForSelection = true;
       }
       exhausted = init.exhausted;
     }
@@ -165,6 +169,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
           ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective))) {
           bestSelected = [...frame.current];
           bestScore = currentScore;
+          fitVerifiedForSelection = true;
         }
       }
       if (frame.current.length >= input.max_slots || frame.index >= ordered.length) {
@@ -213,6 +218,12 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     exhausted = true;
+    if (bestSelected.length === 0 && rawIncumbent.length > 0) {
+      if (input.fit_pack === undefined || paidFit(rawIncumbent)) {
+        bestSelected = [...rawIncumbent];
+        fitVerifiedForSelection = true;
+      }
+    }
   }
 
   const widened = !exhausted && !wasCancelled && projected !== undefined && input.fit_pack !== undefined
@@ -239,7 +250,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       pruned_by_shared_dominance: prunedBySharedDominance,
       max_frontier_ub: maxFrontierUb
     },
-    encoder_fit_verified: input.fit_pack !== undefined
+    encoder_fit_verified: fitVerifiedForSelection
   };
 
   const externalId = (id: string): string => projected?.aliasMap.get(id) ?? id;
@@ -275,7 +286,10 @@ function verifyIncumbentPrefixes(params: Readonly<{
   let selected: PackCandidatePassage[] = [];
   let score: PackScore | null = null;
   let exhausted = false;
-  for (let len = 1; len <= incumbent.length; len += 1) {
+  const lengths = incumbent.length <= 1
+    ? (incumbent.length === 1 ? [1] : [])
+    : [incumbent.length, ...Array.from({ length: incumbent.length - 1 }, (_, idx) => incumbent.length - 1 - idx)];
+  for (const len of lengths) {
     const prefix = incumbent.slice(0, len);
     try {
       if (!paidFit(prefix)) continue;
@@ -285,6 +299,7 @@ function verifyIncumbentPrefixes(params: Readonly<{
         selected = prefix;
         score = prefixScore;
       }
+      if (len === incumbent.length) break;
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       exhausted = true;

@@ -219,7 +219,7 @@ export function reconcileAttachedReceiptWireBudget(
   const isPassage = "response_view" in payload && payload.response_view === "passage";
   const rowsWithinBudget = baseReceipt.within_wire_budget;
   let receipt = baseReceipt;
-  for (let pass = 0; pass < 3; pass += 1) {
+  for (let pass = 0; pass < 8; pass += 1) {
     const finalEnvelope = { ...payload, task_delivery_receipt: receipt };
     const actualJsonBytes = Buffer.byteLength(JSON.stringify(finalEnvelope), "utf8");
     const textFits = !isPassage

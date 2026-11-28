@@ -34,31 +34,23 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
       if (workLimit !== undefined && workLimit < 1) {
         return { rows: [], rowsRead: 0, bytesRead: 0, nativeWork: 0, unavailable: true };
       }
-      const anchor = records.findById(workspaceId, rootId);
-      if (anchor === null || (authorizedScopes !== null && (anchor.scope_class === null || !authorizedScopes.includes(anchor.scope_class)))) {
-        return { rows: [], rowsRead: 1, bytesRead: 0, nativeWork: 1 };
-      }
-      let nativeWork = 1;
-      let rowsRead = 1;
+      let nativeWork = 0;
+      let rowsRead = 0;
       let nativeBytes = 0;
-      const remainingWork = workLimit === undefined ? undefined : Math.max(0, workLimit - 1);
-      if (remainingWork !== undefined && remainingWork < 1) {
-        return { rows: [], rowsRead, bytesRead: 0, nativeWork };
-      }
       const adjacent = sourceRoots.readAdjacentSourceTargets({
         workspaceId,
         rootId,
         steps,
         asOf,
         remainingByteBudget: byteLimit,
-        anchorScopeClass: anchor.scope_class,
+        authorizedScopes,
         onRead: (read) => {
           nativeWork += read.nativeVisits;
           rowsRead += read.rowVisits;
           nativeBytes += read.bytesRead;
         },
         allowance: {
-          ...(remainingWork === undefined ? {} : { workLimit: remainingWork }),
+          ...(workLimit === undefined ? {} : { workLimit }),
           ...(nativeByteLimit === undefined ? {} : { nativeByteLimit })
         }
       });

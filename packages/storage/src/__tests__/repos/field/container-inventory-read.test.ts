@@ -98,6 +98,7 @@ describe("container inventory manifest verification", () => {
     expect(workCapped).toMatchObject({
       status: "open",
       pins: [],
+      rowsRead: 1,
       reason: "resource_limited"
     });
   });

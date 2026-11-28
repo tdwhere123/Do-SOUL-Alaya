@@ -235,9 +235,31 @@ describe("typed evidence algebra", () => {
       guard_constraints: eightVarGuards
     }).evidence_synthesis.relational_join;
     expect(largeWorldCompat?.conditional_endpoint_alternatives).toHaveLength(1);
+
+    // Missing shared remainder variable cannot act as a wildcard, and 14-var satisfiable guard retains alternative
+    const remMissingMid = { ...observation("rb-unbound", "rem-b-unbound", { actor: "a" }), goal_ids: ["remB"] };
+    const missingMidRes = reduceTaskEvidence({
+      contract: fourGoalContract,
+      observations: [guardedStart, guardedEndCompat, remAlpha, remMissingMid]
+    }).evidence_synthesis.relational_join;
+    expect(missingMidRes?.conditional_endpoint_alternatives).toEqual([]);
+
+    const fourteenVarGuards = Array.from({ length: 14 }, (_, idx) => {
+      const id = `gv${idx + 1}`;
+      return {
+        expr: { op: "or" as const, args: [{ op: "var" as const, var_id: id }, { op: "not" as const, arg: { op: "var" as const, var_id: id } }] },
+        provenance: { kind: "contract_prior" as const, basis_ref: `c14-${id}` }
+      };
+    });
+    const fourteenVarCompat = reduceTaskEvidence({
+      contract: fourGoalContract,
+      observations: [guardedStart, guardedEndCompat, remAlpha, remAlpha2],
+      guard_constraints: fourteenVarGuards
+    }).evidence_synthesis.relational_join;
+    expect(fourteenVarCompat?.conditional_endpoint_alternatives).toHaveLength(1);
   });
 
-  it("enforces latest.as_of_iso cutoff on fallback latest_active_component when all observations postdate cutoff", () => {
+  it("enforces latest.as_of_iso cutoff on fallback latest_active_component and ignores post-cutoff supersession", () => {
     const futureObs = observation("fut-1", "future-event", { actor: "a" }, ["2035-06-10", "2035-06-10"]);
     const undatedObs = observation("und-1", "undated-event", { actor: "a" });
     const postCutoff = reduceTaskEvidence({
@@ -245,5 +267,66 @@ describe("typed evidence algebra", () => {
       observations: [futureObs, undatedObs]
     });
     expect(postCutoff.evidence_synthesis.latest_active_component).toBeNull();
+
+    const jan1Obs = observation("jan-1", "jan1-event", { actor: "a" }, ["2035-01-01", "2035-01-01"]);
+    const jan3Superseder = {
+      ...observation("jan-3", "jan3-event", { actor: "a" }, ["2035-01-03", "2035-01-03"]),
+      supersedes_observation_id: "jan-1"
+    };
+    const asOfJan2 = reduceTaskEvidence({
+      contract: contractFor({ kind: "latest", as_of_iso: "2035-01-02T00:00:00Z" }),
+      observations: [jan1Obs, jan3Superseder]
+    });
+    expect(asOfJan2.evidence_synthesis.latest_active_component?.observation_ids).toEqual(["jan-1"]);
+  });
+
+  it("retains incumbent without fit_pack on 2-unit exhaustion and converges receipt wire_bytes across 10k digit/flag boundary", async () => {
+    const { reconcileAttachedReceiptWireBudget } = await import("../../../recall/observation/task-observation-loop.js");
+    const { verifyDecodedDeliveryEvidence } = await import("../../../recall/observation/delivery-receipt-verifier.js");
+    const { encodeRecallPageResponse } = await import("../../../recall/runtime/recall-page-encoding.js");
+
+    const tinySel = selectJointIntervalUnionPack({
+      candidates: [{
+        candidate_id: "inc-0", root_id: "r-inc", source_version: "v1", content_digest: `sha256:${"c".repeat(64)}`,
+        intervals: [{ workspace_id: "ws-typed", root_id: "r-inc", source_version: "v1", content_digest: `sha256:${"c".repeat(64)}`, start_byte: 0, end_byte: 16 }],
+        unlocked_component_ids: [], obligation_ids: ["obs:o1"], access_position: 0
+      }],
+      incumbent_candidate_ids: ["inc-0"],
+      max_slots: 1,
+      max_source_bytes: 1024,
+      task_context: { contract: contractFor({ kind: "open_qa" }), observations: [observation("o1", "x", { actor: "a" })] },
+      meter: new SourceSemanticResourceLedger({ work_units: 2, memory_bytes: 65_536 })
+    });
+    expect(tinySel.status).toBe("incumbent_retained_on_exhaustion");
+    expect(tinySel.selected_candidate_ids).toEqual(["inc-0"]);
+
+    const wireStub = encodeRecallPageResponse({
+      delivery_id: "delivery_boundary_10k",
+      index: {
+        schema_version: 1, query_id: "qry:v1:test", snapshot_id: "snap:v1:test",
+        result_version: "ordinary-native-field.v1", entries: [], completeness: {
+          schema_version: 1, logical_index: "complete", observed_coverage: "complete",
+          interpretation_coverage: "complete", transport: "complete", payload: "complete", representation: "complete"
+        }, continuation: null, representation: { schema_version: 1, policy: "construct_index_then_page_then_payload", page_budget: 1, identity_tie_break: "serialization" }
+      },
+      results: [], active_constraints: [], active_constraints_count: 0, active_constraints_completeness: "complete", degradation_reason: null
+    });
+    const baseReceipt = verifyDecodedDeliveryEvidence({
+      wire: wireStub, workspace_id: "ws-typed", request_digest: "req-10k", snapshot_id: "snap:v1:test",
+      program_kind: "native_query", selector_mode: "select", candidate_count: 0, selected_roots: [],
+      task_evidence: { mode: "select", contract: contractFor({ kind: "open_qa" }), observations: [] },
+      stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+      resource_vector: {
+        max_encoded_bytes: 10_000, max_total_tokens: 10_000, max_total_tokens_unit: "utf8_bytes",
+        page_budget: 1, work_units_spent: 1, memory_bytes_spent: 1, native_bytes_read: 0, provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
+      }
+    });
+    const currentLen = Buffer.byteLength(JSON.stringify({ ...wireStub, padding: "", task_delivery_receipt: baseReceipt }), "utf8");
+    const padLen = Math.max(0, 9_999 - currentLen);
+    const paddedPayload = { ...wireStub, padding: "x".repeat(padLen) };
+    const converged = reconcileAttachedReceiptWireBudget(paddedPayload, baseReceipt, 10_000);
+    const finalBytes = Buffer.byteLength(JSON.stringify({ ...paddedPayload, task_delivery_receipt: converged }), "utf8");
+    expect(converged.resource_vector.wire_bytes).toBe(finalBytes);
+    expect(converged.within_wire_budget).toBe(finalBytes <= 10_000);
   });
 });

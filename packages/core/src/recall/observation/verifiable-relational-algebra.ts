@@ -176,7 +176,8 @@ function endpointsJointlySatisfiableInWorld(
     const rel = remainderRelations[relIndex]!;
     for (const row of rel.rows) {
       if (row.missing_vars !== undefined) continue;
-      if (!Object.entries(currentBindings).every(([k, v]) => row.bindings[k] === undefined || row.bindings[k] === v)) {
+      if (rel.join_vars.some((key) => readJoinDomainValue(row.bindings, key) === undefined)) continue;
+      if (!Object.entries(row.bindings).every(([k, v]) => currentBindings[k] === undefined || currentBindings[k] === v)) {
         continue;
       }
       const nextBindings: Bindings = { ...currentBindings, ...row.bindings };

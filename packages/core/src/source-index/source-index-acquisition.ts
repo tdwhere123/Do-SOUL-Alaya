@@ -618,11 +618,8 @@ class AcquisitionQuery {
       const vecAvail = cursor.vectorIndex < this.vectorCandidates.length;
       const lexicalTurn: boolean = cursor.lexicalIndex < this.lexicalCandidates.length && (cursor.takeLexical || !vecAvail);
       cursor.takeLexical = !lexicalTurn;
-      let lexical = lexicalTurn ? this.lexicalCandidates[cursor.lexicalIndex++]! : null;
+      const lexical = lexicalTurn ? this.lexicalCandidates[cursor.lexicalIndex++]! : null;
       const vector = lexicalTurn ? null : (cursor.vectorIndex < this.vectorCandidates.length ? this.vectorCandidates[cursor.vectorIndex++]! : null);
-      if (lexical === null && vector === null && cursor.lexicalIndex < this.lexicalCandidates.length) {
-        lexical = this.lexicalCandidates[cursor.lexicalIndex++]!; cursor.takeLexical = false;
-      }
       if (lexical === null && vector === null) break;
       const source = lexical?.source ?? vector!.source;
       const channel = lexical !== null ? "lexical" as const : "vector" as const;

@@ -31,7 +31,7 @@ import {
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, transferPreparedIndexState } from "./recall-index-commit.js";
+import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation, transferPreparedIndexState } from "./recall-index-commit.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, framingReserve } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
@@ -81,60 +81,56 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   let currentMetadata: Record<string, RecallSourceMetadata> = { ...captureIndexSourceMetadata(initialIndex) };
   let currentEnrichment = captureIndexPassageEnrichment(initialIndex);
 
-  const effectiveDeliveryIdFor = (idx: InformationIndex): string => {
-    const computed = pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, idx) : issuedDeliveryIdOf(idx);
-    return computed ?? deliveryId;
-  };
+  const effectiveDeliveryIdFor = (idx: InformationIndex): string =>
+    (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, idx) : issuedDeliveryIdOf(idx)) ?? deliveryId;
 
   const runEval = (): VerifiedDecodedDelivery => {
-    const activeDeliveryId = effectiveDeliveryIdFor(currentIndex);
-    const wire = buildWireForAssembly(currentIndex, currentPreviews, currentMetadata, currentSurface, budget.max_total_tokens, activeDeliveryId, input.governance);
+    const wire = buildWireForAssembly(currentIndex, currentPreviews, currentMetadata, currentSurface, budget.max_total_tokens, effectiveDeliveryIdFor(currentIndex), input.governance);
     const projectionOpts = buildProjectionOpts(currentEnrichment, currentSurface);
     const passage = input.response_view === "passage" ? projectPassageRecallResponse(wire, projectionOpts) : undefined;
-    const baseEval = verifyDecodedDeliveryWithPlan({
+    const buildVerifyInput = (cert: ScopeCertificate | undefined, manifestVerified?: boolean) => ({
       wire: passage ?? wire,
       ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
-      workspace_id: input.workspace_id,
-      request_digest: requestDigest,
-      snapshot_id: currentIndex.snapshot_id,
-      program_kind: input.enumeration_policy ?? "native_query",
-      selector_mode: baseTask.mode,
+      workspace_id: input.workspace_id, request_digest: requestDigest, snapshot_id: currentIndex.snapshot_id,
+      program_kind: input.enumeration_policy ?? "native_query", selector_mode: baseTask.mode,
       ...(selectionDiagnostics?.anytime_bounds === undefined ? {} : { anytime_bounds: selectionDiagnostics.anytime_bounds }),
       candidate_count: Math.max(pool.byRoot.size, selectionDiagnostics?.candidate_count ?? currentIndex.entries.length),
       selected_roots: selectedRootIds,
-      task_evidence: { ...baseTask, session, ...(verifiedCert === undefined ? {} : { scope_certificate: verifiedCert }) },
+      task_evidence: { ...baseTask, session, ...(cert === undefined ? {} : { scope_certificate: cert }) },
+      ...(manifestVerified === undefined ? {} : { container_manifest_verified: manifestVerified }),
       stage_timings_ms: buildStageTimings(cost.snapshot(), selectionDiagnostics?.select_ms ?? 0),
       resource_vector: buildResourceVector(input, budget, cost, session.steps_taken)
     });
+    const baseEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert));
     if (baseTask.contract.declared_scope.scope_kind !== "frozen_authorized_subset" || manifest === undefined) return baseEval;
-    const candidateCert = buildVerifiedContainerScopeCertificate({
+    verifiedCert = buildVerifiedContainerScopeCertificate({
       contract: baseTask.contract, manifestStatus: manifest.status, manifestPins: manifest.pins,
       pendingRoundCount: manifest.pendingRoundCount, exposures: baseEval.exposures, observations: baseTask.observations, checkedThroughIso: input.as_of
     });
-    verifiedCert = candidateCert;
-    return verifyDecodedDeliveryWithPlan({
-      wire: passage ?? wire,
-      ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
-      workspace_id: input.workspace_id,
-      request_digest: requestDigest,
-      snapshot_id: currentIndex.snapshot_id,
-      program_kind: input.enumeration_policy ?? "native_query",
-      selector_mode: baseTask.mode,
-      ...(selectionDiagnostics?.anytime_bounds === undefined ? {} : { anytime_bounds: selectionDiagnostics.anytime_bounds }),
-      candidate_count: Math.max(pool.byRoot.size, selectionDiagnostics?.candidate_count ?? currentIndex.entries.length),
-      selected_roots: selectedRootIds,
-      task_evidence: { ...baseTask, session, scope_certificate: candidateCert },
-      container_manifest_verified: manifest.status === "verified_complete",
-      stage_timings_ms: buildStageTimings(cost.snapshot(), selectionDiagnostics?.select_ms ?? 0),
-      resource_vector: buildResourceVector(input, budget, cost, session.steps_taken)
-    });
+    return verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert, manifest.status === "verified_complete"));
+  };
+
+  const captureCheckpoint = () => ({
+    index: currentIndex, previews: new Map(currentPreviews), metadata: { ...currentMetadata },
+    enrichment: currentEnrichment === undefined ? undefined : structuredClone(currentEnrichment),
+    surface: currentSurface, selectedRootIds: [...selectedRootIds], diagnostics: selectionDiagnostics,
+    poolByRoot: clonePoolByRoot(pool.byRoot)
+  });
+  const restoreCheckpoint = (cp: ReturnType<typeof captureCheckpoint>, restorePool: boolean) => {
+    if (restorePool) restorePoolByRoot(pool.byRoot, cp.poolByRoot);
+    currentIndex = cp.index; currentPreviews = cp.previews; currentMetadata = cp.metadata;
+    currentEnrichment = cp.enrichment; currentSurface = cp.surface;
+    selectedRootIds = cp.selectedRootIds; selectionDiagnostics = cp.diagnostics;
   };
 
   let latestEval = runEval();
+  const initialFitsBudget = latestEval.receipt.within_wire_budget;
+  const initialCheckpoint = captureCheckpoint();
   while (session.remaining_steps > 0 && !session.cancelled && latestEval.plan.execution_status === "action_available") {
     const gap = pickNextObservationAction(latestEval.plan, session, latestEval.exposures, latestEval.directory_entries);
-    if (gap === undefined) break;
-    if (!checkObservationReservation(session, estimateActionWorkReserve(gap.legal_action)).allowed) break;
+    if (gap === undefined || !checkObservationReservation(session, estimateActionWorkReserve(gap.legal_action)).allowed) break;
+    const prevFitsBudget = latestEval.receipt.within_wire_budget;
+    const stepBackup = captureCheckpoint();
     const stepOutcome = executeGapAction({
       input, gap: gap.legal_action, pool, budgetMaxTokens: budget.max_total_tokens,
       memberIndex: currentSurface?.member_index, cost, finalizationReserve: session.finalization_reserve
@@ -142,31 +138,37 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     let repackWork = 0;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
       const repacked = repackWithAcquiredCandidates({
-        input, baseTask, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds, acquiredRoots: stepOutcome.addedRootIds,
-        budget, nonSourceEntries: pool.nonSourceEntries, deliveryId,
-        ...(pendingRequestDigest === undefined ? {} : { pendingRequestDigest }),
-        cost, requestDigest, finalizationReserve: session.finalization_reserve,
-        ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {})
+        input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds, acquiredRoots: stepOutcome.addedRootIds,
+        budget, nonSourceEntries: pool.nonSourceEntries, deliveryId, ...(pendingRequestDigest === undefined ? {} : { pendingRequestDigest }),
+        cost, requestDigest, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {})
       });
       repackWork = repacked.spentWork;
-      selectedRootIds = repacked.selectedRootIds;
-      selectionDiagnostics = repacked.diagnostics;
-      currentSurface = refreshMemberSurface(input, repacked.assembled.index);
-      currentIndex = repacked.assembled.index;
-      currentPreviews = repacked.assembled.previews;
-      currentMetadata = repacked.assembled.metadata;
-      currentEnrichment = repacked.assembled.enrichment;
+      if (repacked.retainIncumbentBackup) restorePoolByRoot(pool.byRoot, stepBackup.poolByRoot);
+      else {
+        selectedRootIds = repacked.selectedRootIds; selectionDiagnostics = repacked.diagnostics;
+        currentSurface = refreshMemberSurface(input, repacked.assembled.index); currentIndex = repacked.assembled.index;
+        currentPreviews = repacked.assembled.previews; currentMetadata = repacked.assembled.metadata; currentEnrichment = repacked.assembled.enrichment;
+      }
     }
     session = advanceTaskObservationSession(session, {
       action_key: gap.action_key, cost: Math.max(1, stepOutcome.workCost + repackWork), outcome: stepOutcome.outcome,
       action_kind: gap.legal_action.kind, newly_covered_bytes: stepOutcome.newlyCoveredBytes, newly_admitted_count: stepOutcome.addedRootIds.length
     });
     latestEval = runEval();
+    if (prevFitsBudget && !latestEval.receipt.within_wire_budget) {
+      restoreCheckpoint(stepBackup, true);
+      latestEval = runEval();
+    }
   }
 
   if (currentIndex !== initialIndex) {
-    currentIndex = transferPreparedIndexState(initialIndex, currentIndex);
-    latestEval = runEval();
+    if (initialFitsBudget && !latestEval.receipt.within_wire_budget) {
+      restoreCheckpoint(initialCheckpoint, false);
+      latestEval = runEval();
+    } else {
+      currentIndex = transferPreparedIndexState(initialIndex, currentIndex);
+      latestEval = runEval();
+    }
   }
   attachIndexSurfaces(currentIndex, currentPreviews, currentMetadata, currentEnrichment);
   if (selectionDiagnostics !== undefined) recordSelectionDiagnostics(currentIndex, selectionDiagnostics);
@@ -271,10 +273,27 @@ function queryContainerManifest(
     authorizedScopes: input.authorized_scopes, proposedPins: task.contract.declared_scope.authorized_inventory_pins,
     workLimit: available
   });
-  const manifestWork = Math.max(0, manifest.rowsRead);
+  const manifestWork = Math.min(available, Math.max(0, manifest.rowsRead));
   cost.add("payload", { budget_work: manifestWork, native_rows: manifest.rowsRead, native_bytes: manifest.bytesRead });
   if (manifestWork > 0) cost.addFieldBudgetWork(manifestWork);
   return manifest;
+}
+
+function clonePoolByRoot(source: ReadonlyMap<string, PoolSlot>): Map<string, PoolSlot> {
+  const copy = new Map<string, PoolSlot>();
+  for (const [k, v] of source) {
+    copy.set(k, {
+      ...v,
+      ...(v.metadata === undefined ? {} : { metadata: { ...v.metadata } }),
+      ...(v.extra_fragments === undefined ? {} : { extra_fragments: v.extra_fragments.map((f) => ({ ...f })) })
+    });
+  }
+  return copy;
+}
+
+function restorePoolByRoot(target: Map<string, PoolSlot>, backup: ReadonlyMap<string, PoolSlot>): void {
+  target.clear();
+  for (const [k, v] of backup) target.set(k, v);
 }
 
 function buildInitialPool(index: InformationIndex, input: ConditionalFieldRecallRequest) {
@@ -310,7 +329,7 @@ function refreshMemberSurface(input: ConditionalFieldRecallRequest, index: Infor
 }
 
 function repackWithAcquiredCandidates(params: Readonly<{
-  input: ConditionalFieldRecallRequest; baseTask: RecallTaskEvidenceContext; baseIndex: InformationIndex;
+  input: ConditionalFieldRecallRequest; baseTask: RecallTaskEvidenceContext; originIndex: InformationIndex; baseIndex: InformationIndex;
   pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>;
   incumbentRoots: readonly string[]; acquiredRoots: readonly string[];
   budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>;
@@ -321,16 +340,17 @@ function repackWithAcquiredCandidates(params: Readonly<{
   finalizationReserve: number;
   manifestPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
 }>) {
-  const { input, baseTask, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, deliveryId, pendingRequestDigest, cost, requestDigest, finalizationReserve, manifestPins } = params;
+  const { input, baseTask, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, deliveryId, pendingRequestDigest, cost, requestDigest, finalizationReserve, manifestPins } = params;
   const maxSourceSlots = Math.max(0, input.budget.page_budget - nonSourceEntries.length);
   const remainingWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, finalizationReserve)));
   if (maxSourceSlots === 0 || remainingWork < 2) {
     const fallbackRoots = maxSourceSlots === 0 ? ([] as string[]) : [...incumbentRoots];
     return {
       selectedRootIds: fallbackRoots,
-      assembled: assembleCandidateIndex(baseIndex, pool, fallbackRoots, nonSourceEntries),
+      assembled: assembleCandidateIndex(originIndex, baseIndex, pool, fallbackRoots, nonSourceEntries),
       diagnostics: { candidate_count: pool.byRoot.size, selected_roots: fallbackRoots, select_ms: 0 },
-      spentWork: 0
+      spentWork: 0,
+      retainIncumbentBackup: maxSourceSlots > 0
     };
   }
   const byCandId = new Map<string, PoolSlot>(), candByRoot = new Map<string, PackCandidatePassage>();
@@ -365,7 +385,7 @@ function repackWithAcquiredCandidates(params: Readonly<{
       const assemblyWork = Math.max(1, selected.length);
       if (repackMeter.work < assemblyWork) return false;
       repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
-      const trial = assembleCandidateIndex(baseIndex, pool, selected.map((c) => c.root_id), nonSourceEntries);
+      const trial = assembleCandidateIndex(originIndex, baseIndex, pool, selected.map((c) => c.root_id), nonSourceEntries);
       const trialSurface = refreshMemberSurface(input, trial.index);
       const trialDeliveryId = (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, trial.index) : issuedDeliveryIdOf(trial.index)) ?? deliveryId;
       const wire = buildWireForAssembly(trial.index, trial.previews, trial.metadata, trialSurface, budget.max_total_tokens, trialDeliveryId, input.governance);
@@ -413,14 +433,22 @@ function repackWithAcquiredCandidates(params: Readonly<{
     const t = byCandId.get(id)?.entry.target;
     return t?.kind === "source_evidence" ? [t.root_id] : [];
   });
+  const retainIncumbentBackup = selection.used_incumbent_fallback && selectedRootIds.length === 0 && incumbentRoots.length > 0;
   return {
-    selectedRootIds, assembled: assembleCandidateIndex(baseIndex, pool, selectedRootIds, nonSourceEntries),
+    selectedRootIds, assembled: assembleCandidateIndex(originIndex, baseIndex, pool, selectedRootIds, nonSourceEntries),
     diagnostics: { ...(selection.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }), candidate_count: candidates.length, selected_roots: selectedRootIds, select_ms: Math.max(0, performance.now() - startedAt) },
-    spentWork: repackMeter.spentWork
+    spentWork: repackMeter.spentWork,
+    retainIncumbentBackup
   };
 }
 
-function assembleCandidateIndex(baseIndex: InformationIndex, pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>, selectedRootIds: readonly string[], nonSourceOverride?: readonly IndexEntry[]) {
+function assembleCandidateIndex(
+  originIndex: InformationIndex,
+  baseIndex: InformationIndex,
+  pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>,
+  selectedRootIds: readonly string[],
+  nonSourceOverride?: readonly IndexEntry[]
+) {
   const entries: IndexEntry[] = [];
   const previews = new Map<string, string>();
   const metadata: Record<string, RecallSourceMetadata> = {};
@@ -435,10 +463,11 @@ function assembleCandidateIndex(baseIndex: InformationIndex, pool: Readonly<{ by
     if (slot.extra_fragments !== undefined && slot.extra_fragments.length > 0) enrichment[key] = { extra_fragments: slot.extra_fragments };
   }
   entries.push(...(nonSourceOverride ?? pool.nonSourceEntries));
-  const index: InformationIndex = {
+  const rawIndex: InformationIndex = {
     ...baseIndex, entries,
     representation: { ...baseIndex.representation, ...(entries.length > 1 ? { disclosure_codec: "page_delta" as const } : {}) }
   };
+  const index = previewPreparedIndexContinuation(originIndex, rawIndex);
   return { index, previews, metadata, ...(Object.keys(enrichment).length === 0 ? {} : { enrichment }) };
 }
 
