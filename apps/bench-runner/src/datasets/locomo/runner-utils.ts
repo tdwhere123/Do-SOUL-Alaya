@@ -95,11 +95,6 @@ export function resolveLocomoQaQuestionType(qa: LocomoQa): string {
   return "locomo-factual";
 }
 
-export function readPositiveEnv(name: string, fallback: number): number {
-  const raw = Number(process.env[name]);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback;
-}
-
 export function buildLocomoQuestionId(sampleId: string, qaIndex: number): string {
   return `${sampleId}:${qaIndex + 1}`;
 }

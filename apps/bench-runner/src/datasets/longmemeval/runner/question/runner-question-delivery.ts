@@ -3,8 +3,7 @@ import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
 import { buildLongMemEvalSidecarKey, type LongMemEvalSidecarEntry } from "../runner-helpers.js";
 import { scoreQaQuestion, type QaDeliveredCandidate, type QaQuestionVerdict } from "../../../../runs/qa/qa-harness.js";
 import type { QaChatFn } from "../../../../runs/qa/qa-chat.js";
-import { selectRelevantMemories } from "../../../../runs/qa/qa-llm-filter.js";
-import { buildQaSupportPack } from "../../../../runs/qa/qa-support-pack.js";
+import { publicRecallReaderExtras } from "../../../../runs/qa/qa-answer-context.js";
 import { normalizeQaDeliveryContent } from "./delivery/qa-delivery-content.js";
 import { dumpQaDeliveryDiagnostic } from "./delivery/qa-delivery-diagnostics.js";
 import type { LongMemEvalGoldObjectIdentity } from
@@ -16,12 +15,6 @@ export const WIDE_QA_DELIVERY_QUESTION_TYPES = new Set([
   "multi-session",
   "locomo-aggregation"
 ]);
-
-/** Read a positive-integer env override, else the fallback. */
-function readPositiveIntEnv(name: string, fallback: number): number {
-  const raw = Number(process.env[name]);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback;
-}
 
 export function shouldDedupQaDelivery(): boolean {
   return !isEnvFlagDisabled(
@@ -81,6 +74,11 @@ export function dedupeQaDeliveredCandidates(
 interface QaSourceRecallPointer {
   readonly object_id?: string;
   readonly object_kind?: string | null;
+  readonly content_preview?: string;
+  readonly source_time?: QaDeliveredCandidate["source_time"];
+  readonly source_disclosure?: unknown;
+  readonly recorded_at?: string | null;
+  readonly target?: { readonly kind?: string; readonly root_id?: string; readonly object_id?: string };
 }
 
 interface QaSidecarContent {
@@ -150,6 +148,21 @@ function resolveQaCandidateLookup(input: Parameters<typeof buildQaDeliveredCandi
     (objectKind === "memory_entry" ? input.lookupMemoryEntry(objectId) : undefined);
 }
 
+function isDeliverableObjectKind(
+  objectKind: string
+): objectKind is NonNullable<QaDeliveredCandidate["objectKind"]> {
+  return objectKind === "memory_entry" ||
+    objectKind === "synthesis_capsule" ||
+    objectKind === "evidence_capsule" ||
+    objectKind === "source_evidence";
+}
+
+function publicRecallObjectId(result: QaSourceRecallPointer): string | undefined {
+  if (typeof result.object_id === "string" && result.object_id.length > 0) return result.object_id;
+  const rootId = result.target?.root_id;
+  return typeof rootId === "string" && rootId.length > 0 ? rootId : undefined;
+}
+
 function buildDeliveryCandidates(
   results: readonly QaSourceRecallPointer[],
   lookupCandidate: QaCandidateLookup
@@ -157,17 +170,23 @@ function buildDeliveryCandidates(
   const candidates: QaSourceCandidate[] = [];
   for (const [index, result] of results.entries()) {
     const objectKind = result.object_kind ?? "memory_entry";
-    if (objectKind !== "memory_entry" && objectKind !== "synthesis_capsule" &&
-        objectKind !== "evidence_capsule") continue;
-    if (result.object_id === undefined) continue;
-    const entry = lookupCandidate(objectKind, result.object_id);
+    if (!isDeliverableObjectKind(objectKind)) continue;
+    const objectId = publicRecallObjectId(result);
+    if (objectId === undefined) continue;
+    const entry = objectKind === "source_evidence"
+      ? undefined
+      : lookupCandidate(objectKind, objectId);
+    const preview = typeof result.content_preview === "string" ? result.content_preview : "";
     candidates.push({
-      objectId: result.object_id,
+      objectId,
       objectKind,
-      content: entry?.content ?? "",
+      content: preview.length > 0 ? preview : entry?.content ?? "",
       sessionId: entry?.sessionId ?? null,
       sourceRank: index + 1,
-      ...(entry?.eventDate === undefined ? {} : { eventDate: entry.eventDate })
+      ...(entry?.eventDate === undefined ? {} : { eventDate: entry.eventDate }),
+      ...(result.source_time === undefined ? {} : { source_time: result.source_time }),
+      ...(result.source_disclosure === undefined ? {} : { source_disclosure: result.source_disclosure }),
+      ...(result.recorded_at === undefined ? {} : { recorded_at: result.recorded_at })
     });
   }
   return candidates;
@@ -260,22 +279,6 @@ function selectSessionSpread<T extends { readonly sessionId: string | null }>(
   return picked;
 }
 
-function buildQaSupportCandidatesFromSidecar(
-  sidecar: ReadonlyMap<string, LongMemEvalSidecarEntry>
-): QaSourceCandidate[] {
-  return [...sidecar.values()]
-    .filter((entry) =>
-      entry.objectKind === "memory_entry" ||
-      entry.objectKind === "evidence_capsule")
-    .map((entry) => ({
-      objectId: entry.objectId,
-      objectKind: entry.objectKind,
-      content: entry.content ?? "",
-      sessionId: entry.sessionId,
-      ...(entry.eventDate === undefined ? {} : { eventDate: entry.eventDate })
-    }));
-}
-
 export function isBenchProfileEnabled(): boolean {
   return parseEnvBoolean(process.env[BENCH_PROFILE_ENV], BENCH_PROFILE_ENV);
 }
@@ -305,28 +308,13 @@ interface QaDeliverySelection {
   readonly goldEligibleCandidates: QaSourceCandidate[];
 }
 
-async function resolveQaDeliverySelection(input: {
+function resolveQaDeliverySelection(input: {
   readonly question: LongMemEvalQuestion;
-  readonly qaChat: QaChatFn;
   readonly results: readonly QaSourceRecallPointer[];
   readonly goldMemoryIds: readonly string[];
   readonly goldObjectIdentities: readonly LongMemEvalGoldObjectIdentity[];
   readonly sidecar: ReadonlyMap<string, LongMemEvalSidecarEntry>;
-}): Promise<QaDeliverySelection> {
-  const candidates = buildQaDeliveryCandidatesForQuestion(input);
-  const goldOnlyRequested = parseEnvBoolean(process.env.ALAYA_BENCH_DELIVER_GOLD_ONLY, "ALAYA_BENCH_DELIVER_GOLD_ONLY");
-  const delivered = await refineQaDeliveryCandidates(
-    input,
-    candidates,
-    goldOnlyRequested
-  );
-  return {
-    delivered,
-    goldEligibleCandidates: candidates.goldEligibleCandidates
-  };
-}
-
-function buildQaDeliveryCandidatesForQuestion(input: Parameters<typeof resolveQaDeliverySelection>[0]) {
+}): QaDeliverySelection {
   const candidates = buildQaDeliveredCandidates({
     results: input.results,
     goldMemoryIds: input.goldMemoryIds,
@@ -336,40 +324,22 @@ function buildQaDeliveryCandidatesForQuestion(input: Parameters<typeof resolveQa
     lookupCandidate: (objectKind, objectId) =>
       input.sidecar.get(buildLongMemEvalSidecarKey(objectKind, objectId))
   });
-  return { ...candidates, supportCandidates: buildQaSupportCandidatesFromSidecar(input.sidecar) };
-}
-
-async function refineQaDeliveryCandidates(
-  input: Parameters<typeof resolveQaDeliverySelection>[0],
-  candidates: ReturnType<typeof buildQaDeliveryCandidatesForQuestion>,
-  goldOnlyRequested: boolean
-): Promise<QaDeliveredCandidate[]> {
-  let delivered = selectInitialQaDelivery(
+  const goldOnlyRequested = parseEnvBoolean(
+    process.env.ALAYA_BENCH_DELIVER_GOLD_ONLY,
+    "ALAYA_BENCH_DELIVER_GOLD_ONLY"
+  );
+  const delivered = selectInitialQaDelivery(
     candidates.deliveryCandidates,
     candidates.goldOnly,
     input.question.question_type,
     goldOnlyRequested
   );
-  if (!goldOnlyRequested && parseEnvBoolean(process.env.ALAYA_BENCH_QA_LLM_FILTER, "ALAYA_BENCH_QA_LLM_FILTER")) {
-    delivered = await applyQaLlmFilter(
-      input.question.question,
-      candidates.deliveryCandidates,
-      delivered,
-      input.qaChat
-    );
-  }
-  if (!goldOnlyRequested && parseEnvBoolean(process.env.ALAYA_BENCH_QA_SUPPORT_PACK, "ALAYA_BENCH_QA_SUPPORT_PACK")) {
-    delivered = buildQaSupportPack({
-      questionType: input.question.question_type,
-      selected: delivered,
-      widePool: candidates.deliveryCandidates,
-      supportPool: candidates.supportCandidates,
-      maxDeliver: readPositiveIntEnv("ALAYA_BENCH_QA_SUPPORT_PACK_MAX", 16)
-    });
-  }
-  return goldOnlyRequested && shouldDedupQaDelivery()
-    ? dedupeQaDeliveredCandidates(delivered)
-    : delivered;
+  return {
+    delivered: goldOnlyRequested && shouldDedupQaDelivery()
+      ? dedupeQaDeliveredCandidates(delivered)
+      : delivered,
+    goldEligibleCandidates: candidates.goldEligibleCandidates
+  };
 }
 
 function selectInitialQaDelivery(
@@ -390,54 +360,29 @@ function selectInitialQaDelivery(
       : deliveryPool.slice(0, deliverK);
 }
 
-// Agent-side LLM relevance filter: retrieve WIDE (catch precise-class gold
-// buried at rank 12-15), let an LLM pick the few relevant memories, deliver
-// NARROW clean context. Decouples retrieve-width from deliver-width — the
-// semantic selection fusion ranking can't do. Default off.
-async function applyQaLlmFilter(
-  question: string,
-  deliveryCandidates: readonly QaDeliveredCandidate[],
-  delivered: QaDeliveredCandidate[],
-  qaChat: QaChatFn
-): Promise<QaDeliveredCandidate[]> {
-  const filterK = readPositiveIntEnv("ALAYA_BENCH_QA_LLM_FILTER_K", 30);
-  const filterM = readPositiveIntEnv("ALAYA_BENCH_QA_LLM_FILTER_M", 8);
-  const widePool: QaDeliveredCandidate[] = shouldDedupQaDelivery()
-    ? dedupeQaDeliveredCandidates(deliveryCandidates, filterK)
-    : deliveryCandidates
-        .filter((cand) => normalizeQaDeliveryContent(cand.content).length > 0)
-        .slice(0, filterK);
-  const selected = await selectRelevantMemories(question, widePool, filterM, qaChat);
-  if (selected.length === 0) {
-    return delivered;
-  }
-  return shouldDedupQaDelivery()
-    ? dedupeQaDeliveredCandidates(selected, filterM)
-    : selected.slice(0, filterM);
-}
-
 export async function scoreLongMemEvalQaIfRequested(input: {
   readonly question: LongMemEvalQuestion;
   readonly qaChat?: QaChatFn;
   readonly qaJudgeChat?: QaChatFn;
   readonly isAbstention: boolean;
-  readonly results: readonly { readonly object_id?: string; readonly object_kind?: string | null }[];
+  readonly results: readonly QaSourceRecallPointer[];
   readonly goldMemoryIds: readonly string[];
   readonly goldObjectIdentities: readonly LongMemEvalGoldObjectIdentity[];
   readonly sidecar: ReadonlyMap<string, LongMemEvalSidecarEntry>;
+  readonly recallResponse?: unknown;
 }): Promise<QaQuestionVerdict | undefined> {
   const { results, goldMemoryIds, goldObjectIdentities, sidecar, isAbstention } = input;
   if (input.qaChat === undefined) {
     return undefined;
   }
-  const { delivered, goldEligibleCandidates } = await resolveQaDeliverySelection({
+  const { delivered, goldEligibleCandidates } = resolveQaDeliverySelection({
     question: input.question,
-    qaChat: input.qaChat,
     results,
     goldMemoryIds,
     goldObjectIdentities,
     sidecar
   });
+  const extras = publicRecallReaderExtras(input.recallResponse);
   const qaVerdict = await scoreQaQuestion(
     {
       questionId: input.question.question_id,
@@ -446,7 +391,8 @@ export async function scoreLongMemEvalQaIfRequested(input: {
       question: input.question.question,
       questionDate: input.question.question_date,
       goldAnswer: input.question.answer,
-      delivered
+      delivered,
+      ...extras
     },
     input.qaChat,
     input.qaJudgeChat ?? input.qaChat

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { STEP_OPENAPI_QUOTE_BASIS, stepQuoteBasis } from "../../extraction/authority/step-quote.js";
 import { estimatedSemanticProviderUpperUsd } from "../../provider-request/request-binding.js";
-import { answerSystemFor, buildJudgePrompt, judgeIsCorrect } from "../../qa/qa-harness.js";
+import { ANSWER_SYSTEM_UNIVERSAL, buildJudgePrompt, judgeIsCorrect } from "../../qa/qa-harness.js";
 import {
   TEXT_MCP_PROVIDER_SESSION_CONTRACT, type TextMcpProviderSessionGrant
 } from "./session-authority.js";
@@ -170,7 +170,7 @@ export function pairedMcpSliceJudgePrompt(input: Readonly<{
   questionType: string; isAbstention: boolean; question: string; goldAnswer: string; modelAnswer: string;
 }>) {
   return {
-    answer_system: answerSystemFor(input.questionType, input.isAbstention),
+    answer_system: ANSWER_SYSTEM_UNIVERSAL,
     judge: buildJudgePrompt(input)
   };
 }

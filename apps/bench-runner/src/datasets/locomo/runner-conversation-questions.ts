@@ -1,5 +1,4 @@
 import { appendFileSync } from "node:fs";
-import { parseEnvBoolean } from "@do-soul/alaya-protocol";
 import type { BenchRecallTokenEconomy } from "../../harness/recall/recall-diagnostics-schema.js";
 import { monotonicElapsedMs, monotonicNowNs } from "../../shared/monotonic.js";
 import type { BenchEmbeddingMode, BenchWorkspaceHandle } from "../../harness/daemon.js";
@@ -12,8 +11,7 @@ import {
   type QaDeliveredCandidate,
   type QaQuestionVerdict
 } from "../../runs/qa/qa-harness.js";
-import { selectRelevantMemories } from "../../runs/qa/qa-llm-filter.js";
-import { buildQaSupportPack } from "../../runs/qa/qa-support-pack.js";
+import { publicRecallReaderExtras } from "../../runs/qa/qa-answer-context.js";
 import { resolveQaDeliveryBudget } from "../longmemeval/runner/question/runner-question.js";
 import { extractRecallTokenEconomy } from "../../runs/qa/recall-token-economy.js";
 import type { LocomoQa, LocomoSample } from "./dataset.js";
@@ -23,7 +21,6 @@ import {
   buildLocomoQuestionId,
   hasLocomoRetrievalEvidence,
   isLocomoAbstentionQa,
-  readPositiveEnv,
   resolveLocomoGoldMemoryIds,
   resolveLocomoQaGoldAnswer,
   resolveLocomoQaQuestionType,
@@ -231,16 +228,14 @@ async function recordQaOutcome(
 ): Promise<void> {
   const qaConfig = input.opts.qa;
   if (qaConfig === undefined) return;
-  const widePool = buildWideQaPool(input.seeded, result);
+  const delivered = buildPublicQaPassages(input.seeded, result);
   const questionType = resolveLocomoQaQuestionType(context.qa);
-  const delivered = await selectDeliveredQaCandidates(
-    context.qa.question,
-    questionType,
-    widePool,
-    qaConfig
-  );
+  const extras = publicRecallReaderExtras(result.recallResult);
   const qaVerdict = await scoreQaQuestion(
-    buildQaQuestionInput(input, context, questionType, delivered),
+    {
+      ...buildQaQuestionInput(input, context, questionType, delivered),
+      ...extras
+    },
     qaConfig.chat,
     qaConfig.judgeChat ?? qaConfig.chat
   );
@@ -252,63 +247,89 @@ async function recordQaOutcome(
   writeQaDumpIfRequested(context, hitAt5, delivered, qaVerdict);
 }
 
-function buildWideQaPool(
+function asRecallRows(recallResult: unknown): readonly Record<string, unknown>[] {
+  if (recallResult === null || typeof recallResult !== "object") return [];
+  if (!("results" in recallResult)) return [];
+  const results = (recallResult as { readonly results?: unknown }).results;
+  if (!Array.isArray(results)) return [];
+  return results.filter((row): row is Record<string, unknown> =>
+    row !== null && typeof row === "object" && !Array.isArray(row));
+}
+
+function publicObjectId(row: Record<string, unknown>): string {
+  if (typeof row.object_id === "string" && row.object_id.length > 0) return row.object_id;
+  const target = row.target;
+  if (target !== null && typeof target === "object" && !Array.isArray(target) && "root_id" in target) {
+    const rootId = (target as { readonly root_id?: unknown }).root_id;
+    if (typeof rootId === "string" && rootId.length > 0) return rootId;
+  }
+  return "";
+}
+
+function publicObjectKind(
+  row: Record<string, unknown>
+): QaDeliveredCandidate["objectKind"] {
+  const kind = row.object_kind;
+  if (
+    kind === "memory_entry" ||
+    kind === "synthesis_capsule" ||
+    kind === "evidence_capsule" ||
+    kind === "source_evidence"
+  ) {
+    return kind;
+  }
+  return undefined;
+}
+
+function buildPublicQaPassages(
   seeded: LocomoSeededConversation,
   result: QaResult
 ): QaDeliveredCandidate[] {
-  return result.pointers.map((pointer, index) => {
-    if (pointer.object_id === undefined) {
-      return {
-        objectId: "",
-        content: "",
-        sessionId: null,
-        sourceRank: index + 1
-      };
-    }
-    const date = seeded.dateByMemoryId.get(pointer.object_id);
-    return {
-      objectId: pointer.object_id,
-      content: seeded.contentByMemoryId.get(pointer.object_id) ?? "",
-      sessionId: seeded.sessionByMemoryId.get(pointer.object_id) ?? null,
-      sourceRank: index + 1,
-      ...(date === undefined || date === null ? {} : { eventDate: date })
-    };
-  });
-}
-
-async function selectDeliveredQaCandidates(
-  question: string,
-  questionType: string,
-  widePool: readonly QaDeliveredCandidate[],
-  qaConfig: NonNullable<LocomoRunOptions["qa"]>
-): Promise<QaDeliveredCandidate[]> {
-  let delivered = await applyQaLlmFilter(question, widePool, qaConfig);
-  if (parseEnvBoolean(process.env.ALAYA_BENCH_QA_SUPPORT_PACK, "ALAYA_BENCH_QA_SUPPORT_PACK")) {
-    delivered = buildQaSupportPack({
-      questionType,
-      selected: delivered,
-      widePool,
-      maxDeliver: readPositiveEnv("ALAYA_BENCH_QA_SUPPORT_PACK_MAX", 16)
-    });
+  const rows = asRecallRows(result.recallResult);
+  if (rows.length === 0) {
+    return result.pointers.map((pointer, index) => mapPointerPassage(seeded, pointer, index));
   }
-  return delivered;
+  return rows.map((row, index) => mapRecallPassage(seeded, row, index));
 }
 
-async function applyQaLlmFilter(
-  question: string,
-  widePool: readonly QaDeliveredCandidate[],
-  qaConfig: NonNullable<LocomoRunOptions["qa"]>
-): Promise<QaDeliveredCandidate[]> {
-  if (!parseEnvBoolean(process.env.ALAYA_BENCH_QA_LLM_FILTER, "ALAYA_BENCH_QA_LLM_FILTER")) return [...widePool];
-  const filterK = readPositiveEnv("ALAYA_BENCH_QA_LLM_FILTER_K", 30);
-  const filterM = readPositiveEnv("ALAYA_BENCH_QA_LLM_FILTER_M", 8);
-  const selected = await selectRelevantMemories(
-    question,
-    widePool.slice(0, filterK),
-    filterM,
-    qaConfig.chat
-  );
-  return selected.length > 0 ? selected : [...widePool];
+function mapPointerPassage(
+  seeded: LocomoSeededConversation,
+  pointer: QaResult["pointers"][number],
+  index: number
+): QaDeliveredCandidate {
+  if (pointer.object_id === undefined) {
+    return { objectId: "", content: "", sessionId: null, sourceRank: index + 1 };
+  }
+  const date = seeded.dateByMemoryId.get(pointer.object_id);
+  return {
+    objectId: pointer.object_id,
+    content: seeded.contentByMemoryId.get(pointer.object_id) ?? "",
+    sessionId: seeded.sessionByMemoryId.get(pointer.object_id) ?? null,
+    sourceRank: index + 1,
+    ...(date === undefined || date === null ? {} : { eventDate: date })
+  };
+}
+
+function mapRecallPassage(
+  seeded: LocomoSeededConversation,
+  row: Record<string, unknown>,
+  index: number
+): QaDeliveredCandidate {
+  const objectId = publicObjectId(row);
+  const preview = typeof row.content_preview === "string" ? row.content_preview : "";
+  const sidecar = objectId.length > 0 ? seeded.contentByMemoryId.get(objectId) ?? "" : "";
+  const date = objectId.length > 0 ? seeded.dateByMemoryId.get(objectId) : undefined;
+  const objectKind = publicObjectKind(row);
+  return {
+    objectId,
+    ...(objectKind === undefined ? {} : { objectKind }),
+    content: preview.length > 0 ? preview : sidecar,
+    sessionId: objectId.length > 0 ? seeded.sessionByMemoryId.get(objectId) ?? null : null,
+    sourceRank: index + 1,
+    ...(row.source_time === undefined ? {} : { source_time: row.source_time as QaDeliveredCandidate["source_time"] }),
+    ...(row.source_disclosure === undefined ? {} : { source_disclosure: row.source_disclosure }),
+    ...(date === undefined || date === null ? {} : { eventDate: date })
+  };
 }
 
 function buildQaQuestionInput(

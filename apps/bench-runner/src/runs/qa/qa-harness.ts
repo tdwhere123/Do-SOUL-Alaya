@@ -1,136 +1,52 @@
 /**
- * @anchor longmemeval-qa-harness — end-to-end QA scoring on top of REAL recall.
+ * End-to-end QA scoring on top of public recall delivery.
  *
- * Aligns the bench with how SOTA memory systems report (LLM-judge QA accuracy,
- * not retrieval R@5): the delivered top-k recall content becomes the answer
- * model's memory context, a chat model answers, and an LLM-judge grades the
- * answer against gold. The QA path is OFF by default and only runs when the
- * caller passes a `QaChatFn`; a normal recall bench never touches it, so recall
- * metrics and kpi bytes are unchanged.
+ * The reader (answering stage) is label-blind: one fixed system prompt over the
+ * user question and the public recall evidence. Evaluation metadata
+ * (`questionType`, category, `isAbstention`, gold) is withheld until the judge
+ * stage, after the model answer is frozen.
  *
- * Question-type口径 follows LongMemEval's own `get_anscheck_prompt`: the judge
- * template is selected per `question_type` (preference grades against a rubric,
- * temporal tolerates day off-by-one, knowledge-update accepts the latest value,
- * abstention checks the model identified the question as unanswerable). Without
- * this split, preference questions (gold = a personalization rubric) get judged
- * as factual lookups and the whole category scores zero — measuring the answer
- * model's phrasing, not the memory system.
+ * Judge口径 follows LongMemEval's `get_anscheck_prompt`: the judge template is
+ * selected per `question_type` (preference grades against a rubric, temporal
+ * tolerates day off-by-one, knowledge-update accepts the latest value,
+ * abstention checks the model identified the question as unanswerable).
  *
- * Abstention (`_abs`) questions have no answer in the haystack; the correct
- * behaviour is to abstain. We route them to the abstention judge template (an
- * LLM-judge, matching the official metric) rather than a string match.
+ * The QA path is OFF by default and only runs when the caller passes a
+ * `QaChatFn`; a normal recall bench never touches it.
  *
  * see also: apps/bench-runner/src/runs/qa/qa-chat.ts — chat primitive
  * see also: apps/bench-runner/src/diagnostics/abstention.ts — `_abs` semantics
  */
 import type { QaChatFn } from "./qa-chat.js";
-import { isEnvFlagDisabled, parseDefaultOnFlag, parseEnvBoolean } from "@do-soul/alaya-protocol";
-import { buildQaAnswerContextReceipt, type QaContextExposure } from "./qa-answer-context.js";
+import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
+import {
+  buildQaAnswerContextReceipt,
+  normalizePublicQaPassages,
+  type QaAnswerContextExtras,
+  type QaContextExposure
+} from "./qa-answer-context.js";
 
-/** Default answer口径: ground strictly in context, abstain when truly absent. */
-const ANSWER_SYSTEM_DEFAULT =
-  "Answer the user's question using ONLY the provided memory context. Be concise; if the answer is genuinely not in the context, say you don't know.";
 /**
- * Universal question-only answer discipline (dataset-agnostic, independent of
- * questionType / category / isAbstention / gold). Matches Track 2's core
- * answering discipline so Track 1 and Track 2 can be compared under identical
- * question-only instructions.
+ * Fixed, label-blind, language-agnostic reader. Receives only the question and
+ * public recall evidence; does not branch on questionType / category / abstention.
  */
 export const ANSWER_SYSTEM_UNIVERSAL =
-  "Answer the user's question grounded strictly in the provided sources.\n" +
-  "Rules:\n" +
-  '1. Verify exact speaker, entity, and person attribution. For factual questions about an event, attribute, or specific person not supported by the sources (or attributed to a different person), clearly say you don\'t know rather than guessing or substituting another person. When the question explicitly asks what a person would likely think, prefer, or do (e.g., "would ... likely", preferences, or recommendations), give a concise inference grounded strictly in THAT specific person\'s stated traits, interests, or experiences in the sources.\n' +
-  "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's recorded event time (its `recorded=` / `source_time.at` timestamp), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.\n" +
-  "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.";
-
-export type QaPromptMode = "legacy_typed" | "universal";
-/**
- * Preference answer口径: the gold is a personalization rubric, not a fact in the
- * context. The model must turn the user's stated history/preferences into a
- * concrete tailored recommendation instead of abstaining for lack of a literal
- * lookup — otherwise the whole preference category reads as "I don't know".
- */
-const ANSWER_SYSTEM_PREFERENCE =
-  "You are personalizing to one user. Use their preferences and history in the memory context to give a concrete recommendation tailored to what THIS user would prefer. Ground it in their stated preferences; do not give generic advice and do not refuse.";
-/**
- * Temporal answer口径: an elapsed-time/ordering answer is never a literal string
- * in the context — it must be computed from the recorded dates. Under the
- * default 口径 the model reads that as "not in the context" and abstains
- * (oracle probe 2026-06-12: half the temporal failures were "I don't know"
- * with the needed dated memories delivered). Rule shape follows Mem0's
- * evaluation ANSWER_PROMPT (resolve relative phrases against the memory's own
- * timestamp, worked example, show the calculation, latest memory wins).
- */
-const ANSWER_SYSTEM_TEMPORAL =
-  "Answer the user's question using ONLY the provided memory context. " +
-  "Each memory is prefixed with the date it was recorded; the current date accompanies the question.\n" +
-  "Rules:\n" +
-  "1. Relative phrases INSIDE a memory ('yesterday', 'last week', 'a month ago') are relative to THAT memory's recorded date — resolve them to absolute dates first. Example: a memory recorded on 2023/05/04 saying 'I went to India last year' means the trip was in 2022.\n" +
-  "2. For elapsed time, durations, or event ordering: list the relevant absolute dates, then compute the answer step by step from those dates and the current date.\n" +
-  "3. If memories conflict, trust the most recently recorded one.\n" +
-  "Commit to the computation the dates support; do not answer 'I don't know' when the relevant dated memories are present — only abstain when no relevant dated memory exists. " +
-  "Show the brief date calculation, then end with the final answer in one short sentence.";
-/** Temporal 口径 for a WIDE delivery: the context holds many dated memories,
- * most irrelevant. A precise date answer is hurt by extra dates unless the
- * reader first filters to the events the question is actually about. Adds a
- * relevance-filter step to the temporal rules. Gated by
- * ALAYA_BENCH_QA_TEMPORAL_ENUM, default off. */
-const ANSWER_SYSTEM_TEMPORAL_ENUM =
-  "Answer the user's question using ONLY the provided memory context. " +
-  "Each memory is prefixed with the date it was recorded; the current date accompanies the question. " +
-  "The context contains MANY dated memories, most unrelated to the question.\n" +
-  "Rules:\n" +
-  "1. FIRST list only the memories that are actually about the event(s) the question asks about; ignore every other dated memory. If two memories describe the same event, keep the most recently recorded one.\n" +
-  "2. Relative phrases INSIDE a memory ('yesterday', 'last week') are relative to THAT memory's recorded date — resolve them to absolute dates first.\n" +
-  "3. For elapsed time, durations, or ordering: take the absolute dates of ONLY the relevant events, then compute step by step against the current date.\n" +
-  "Commit to the computation those dates support; only abstain when no relevant dated memory exists. " +
-  "Show the short list of relevant dates and the calculation, then the final answer in one sentence.";
-/** Multi-session aggregation 口径: a count/sum/compare answer is derived, never
- * a literal string, so the default 口径 makes the model abstain or under-count
- * when the components are present. General aggregation guidance (mirrors the
- * temporal 口径); default for multi-session, opt out with
- * ALAYA_BENCH_QA_AGG_PROMPT=0. */
-const ANSWER_SYSTEM_AGGREGATION =
-  "Answer the user's question using ONLY the provided memory context. " +
-  "The question asks you to aggregate across the whole history (count, total, compare, or average), so the answer is almost never written in any single memory — you must derive it.\n" +
-  "Rules:\n" +
-  "1. First enumerate EVERY memory relevant to the question as a short list. The context often repeats the same underlying event across several entries — treat entries describing the same item/event as ONE and count distinct items only.\n" +
-  "2. Then compute: for 'how many' count the distinct items; for 'how much/total' sum the amounts; for 'which … most/least' compare the values across all candidates; for 'average' sum then divide.\n" +
-  "3. Count items even when mentioned only in passing or framed differently — an attempt, a plan, a free one, a fix all count if the question's scope includes them; prominence of the mention does not decide.\n" +
-  "Commit to the total the enumerated items support; do not answer 'I don't know' when relevant memories are present — only abstain when no relevant memory exists at all. " +
-  "Show the brief enumeration and calculation, then end with the final answer in one short sentence.";
-
-/** knowledge-update 口径 (v2): the attribute has changed over time, so the
- * answer is the LATEST recorded value, not the first one found. Gated by
- * ALAYA_BENCH_QA_V2_PROMPTS so the matrix can isolate the prompt lever. */
-const ANSWER_SYSTEM_KNOWLEDGE_UPDATE =
-  "Answer using ONLY the provided memory context. The asked attribute or item may have been updated over time. " +
-  "First gather every memory about that attribute/item, sort them by recorded date, and answer with the value from the MOST RECENT applicable memory. " +
-  "Mention an older value only if the question asks for history. Do not answer with a stale value when a later update exists.";
-/** factual/list 口径 (v2): a list question is wrong if partial. Forces an
- * exhaustive enumeration before the final answer. */
-const ANSWER_SYSTEM_FACTUAL =
-  "Answer using ONLY the provided memory context. First identify the exact memory or memories that contain the answer. " +
-  "If the question asks for a list or set, enumerate ALL matching items found anywhere in the context before answering — a partial list is wrong. " +
-  "Then give the final answer concisely.";
-/** LoCoMo open-domain 口径 (v2): category 4 may ask for general world knowledge
- * about an entity the conversation identifies, so ONLY-context wrongly
- * suppresses the model's own knowledge. Memory anchors the entity; general
- * knowledge may answer — but never invent conversation-specific facts. */
-const ANSWER_SYSTEM_LOCOMO_OPEN_DOMAIN =
-  "Use the memory context to identify the entity or event the user asks about. " +
-  "If the question then asks for general world knowledge about that entity, answer from your general knowledge, but never invent conversation-specific facts that the memory does not support. " +
-  "If the memory context does not identify the entity, say you don't know.";
+  "Answer the user's question using only the provided recall evidence.\n" +
+  "Reply in the same language as the question.\n" +
+  "Use speakers, entities, times, counts, and quoted text exactly as the evidence states.\n" +
+  "Resolve relative time expressions against that source's recorded time, not the current date.\n" +
+  "When dated sources disagree about an attribute, use the most recently dated value.\n" +
+  "If the evidence does not support an answer, say you do not know.";
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
 const JUDGE_SYSTEM =
   "You are a strict grader for a question-answering system. Follow the instruction exactly and reply with one word: yes or no.";
 
-/** One delivered recall result with its full memory content, in rank order. */
+/** One delivered recall result with its issued passage, in rank order. */
 export interface QaDeliveredCandidate {
   readonly objectId: string;
-  readonly objectKind?: "memory_entry" | "synthesis_capsule" | "evidence_capsule";
-  /** Full seeded content for this object_id (empty when unmapped). */
+  readonly objectKind?: "memory_entry" | "synthesis_capsule" | "evidence_capsule" | "source_evidence";
+  /** Issued public passage text for this result (empty when unmapped). */
   readonly content: string;
   /**
    * Session date this memory is from (LongMemEval `haystack_dates`). Prefixed
@@ -144,11 +60,20 @@ export interface QaDeliveredCandidate {
   /** 1-based natural recall rank of this candidate; surfaced so the reader and
    * the dump can see delivery order independent of array position. */
   readonly sourceRank?: number;
+  readonly source_time?: {
+    readonly kind: "known";
+    readonly at: string;
+  } | {
+    readonly kind: "unknown";
+    readonly reason: string;
+  };
+  readonly source_disclosure?: unknown;
+  readonly recorded_at?: string | null;
 }
 
 export interface QaQuestionInput {
   readonly questionId: string;
-  /** LongMemEval `question_type`; selects the answer + judge template. */
+  /** LongMemEval `question_type`; selects the judge template only. */
   readonly questionType: string;
   /** Dataset-owned abstention semantics; callers classify, scorer consumes. */
   readonly isAbstention: boolean;
@@ -161,8 +86,10 @@ export interface QaQuestionInput {
   readonly questionDate: string;
   /** Gold answer / preference rubric / abstention explanation. */
   readonly goldAnswer: string;
-  /** Delivered top-k candidates (rank order) with content. */
+  /** Issued public passages (rank order) with content. */
   readonly delivered: readonly QaDeliveredCandidate[];
+  readonly memberIndex?: QaAnswerContextExtras["memberIndex"];
+  readonly calculation?: QaAnswerContextExtras["calculation"];
 }
 
 export interface QaQuestionVerdict {
@@ -232,23 +159,19 @@ function envExplicitlyDisabled(name: string): boolean {
 }
 
 export function buildQaDeliverySettings(): QaDeliverySettings {
-  const llmFilterEnabled = envEnabled("ALAYA_BENCH_QA_LLM_FILTER");
-  const supportPackEnabled = envEnabled("ALAYA_BENCH_QA_SUPPORT_PACK");
   return {
     deliver_k_override: positiveIntEnv("ALAYA_BENCH_QA_DELIVER_K"),
     wide_agg_enabled: envEnabled("ALAYA_BENCH_QA_WIDE_AGG"),
     gold_only_enabled: envEnabled("ALAYA_BENCH_DELIVER_GOLD_ONLY"),
     dedup_delivery_enabled: !envExplicitlyDisabled("ALAYA_BENCH_QA_DEDUP_DELIVERY"),
     session_spread_enabled: envEnabled("ALAYA_BENCH_QA_SESSION_SPREAD"),
-    llm_filter_enabled: llmFilterEnabled,
-    llm_filter_k: llmFilterEnabled ? positiveIntEnv("ALAYA_BENCH_QA_LLM_FILTER_K") ?? 30 : null,
-    llm_filter_m: llmFilterEnabled ? positiveIntEnv("ALAYA_BENCH_QA_LLM_FILTER_M") ?? 8 : null,
-    support_pack_enabled: supportPackEnabled,
-    support_pack_max: supportPackEnabled
-      ? positiveIntEnv("ALAYA_BENCH_QA_SUPPORT_PACK_MAX") ?? 16
-      : null,
-    v2_prompts_enabled: envEnabled("ALAYA_BENCH_QA_V2_PROMPTS"),
-    temporal_enum_enabled: envEnabled("ALAYA_BENCH_QA_TEMPORAL_ENUM")
+    llm_filter_enabled: false,
+    llm_filter_k: null,
+    llm_filter_m: null,
+    support_pack_enabled: false,
+    support_pack_max: null,
+    v2_prompts_enabled: false,
+    temporal_enum_enabled: false
   };
 }
 
@@ -261,58 +184,6 @@ export function buildQaDeliverySettings(): QaDeliverySettings {
  */
 export function judgeIsCorrect(verdict: string): boolean {
   return /\byes\b/iu.test(verdict) && !/\bno\b/iu.test(verdict);
-}
-
-/** Pick the answer system prompt: preference needs personalization, temporal
- * needs license to compute from dates. Abstention always keeps the default
- * (those questions must be recognized as unanswerable, not computed through). */
-function v2PromptsEnabled(): boolean {
-  return envEnabled("ALAYA_BENCH_QA_V2_PROMPTS");
-}
-
-export function answerSystemFor(questionType: string, isAbstention: boolean): string {
-  if (isAbstention) {
-    // Strict: abstention never inherits a v2 prompt — the gold behaviour is to
-    // say "I don't know", so the default 口径 must win even when v2 is on.
-    return ANSWER_SYSTEM_DEFAULT;
-  }
-  if (questionType === "single-session-preference") {
-    return ANSWER_SYSTEM_PREFERENCE;
-  }
-  if (questionType === "temporal-reasoning") {
-    return envEnabled("ALAYA_BENCH_QA_TEMPORAL_ENUM")
-      ? ANSWER_SYSTEM_TEMPORAL_ENUM
-      : ANSWER_SYSTEM_TEMPORAL;
-  }
-  const v2 = v2PromptsEnabled();
-  if (v2 && questionType === "knowledge-update") {
-    return ANSWER_SYSTEM_KNOWLEDGE_UPDATE;
-  }
-  if (v2 && questionType === "locomo-open-domain") {
-    return ANSWER_SYSTEM_LOCOMO_OPEN_DOMAIN;
-  }
-  // multi-session is LongMemEval's aggregation/comparison category; the
-  // aggregation 口径 is the default for it (like temporal/preference), opt out
-  // with ALAYA_BENCH_QA_AGG_PROMPT=0 for A/B.
-  if (
-    (questionType === "multi-session" ||
-      questionType === "locomo-aggregation") &&
-    parseDefaultOnFlag(
-      process.env.ALAYA_BENCH_QA_AGG_PROMPT,
-      "ALAYA_BENCH_QA_AGG_PROMPT"
-    )
-  ) {
-    return ANSWER_SYSTEM_AGGREGATION;
-  }
-  if (
-    v2 &&
-    (questionType === "single-session-user" ||
-      questionType === "single-session-assistant" ||
-      questionType === "locomo-factual")
-  ) {
-    return ANSWER_SYSTEM_FACTUAL;
-  }
-  return ANSWER_SYSTEM_DEFAULT;
 }
 
 /**
@@ -418,21 +289,14 @@ function buildStandardJudgeInstruction(questionType: string): string {
   return base + extra;
 }
 
-/** LongMemEval answer prompt: per-type system instruction (or universal question-only when `promptMode === "universal"`) plus dated memory context user prompt. */
+/** Label-blind reader prompt: question + public recall evidence only. */
 export function buildAnswerPrompt(input: Readonly<{
-  questionType: string;
-  isAbstention: boolean;
   questionDate: string;
   context: string;
   question: string;
-  promptMode?: QaPromptMode;
 }>): Readonly<{ system: string; user: string }> {
   return {
-    system:
-      input.promptMode === "universal"
-        ? ANSWER_SYSTEM_UNIVERSAL
-        : answerSystemFor(input.questionType, input.isAbstention),
-    // question date = "now"; temporal Qs anchor elapsed-day math against it.
+    system: ANSWER_SYSTEM_UNIVERSAL,
     user: `Current date: ${input.questionDate}\n\nMemory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:`
   };
 }
@@ -451,7 +315,7 @@ export function parseJudgeVerdict(judgeVerdict: string): Readonly<{
 }
 
 /**
- * Score one question end-to-end: answer over delivered context, then an
+ * Score one question end-to-end: answer over delivered public context, then an
  * LLM-judge with the per-type template. Pure aside from the two injected chat
  * calls, so unit tests pass a fake QaChatFn and assert wiring with zero network.
  */
@@ -462,10 +326,14 @@ export async function scoreQaQuestion(
   // gpt-4o); defaults to the answer chat for backward compatibility.
   judgeChat: QaChatFn = chat
 ): Promise<QaQuestionVerdict> {
-  const { context, exposures, clipped } = buildQaAnswerContextReceipt(input.delivered);
+  const { context, exposures, clipped } = buildQaAnswerContextReceipt(
+    normalizePublicQaPassages(input.delivered),
+    {
+      ...(input.memberIndex === undefined ? {} : { memberIndex: input.memberIndex }),
+      ...(input.calculation === undefined ? {} : { calculation: input.calculation })
+    }
+  );
   const answerPrompt = buildAnswerPrompt({
-    questionType: input.questionType,
-    isAbstention: input.isAbstention,
     questionDate: input.questionDate,
     context,
     question: input.question

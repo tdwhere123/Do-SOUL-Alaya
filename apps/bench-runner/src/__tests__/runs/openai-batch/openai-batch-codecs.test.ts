@@ -642,7 +642,7 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
     ].join("\n");
 
     const rows = parseSingleRoundDeliveryJsonl(jsonl);
-    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, promptMode: "universal" });
+    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI });
     expect(workset.plan.lines).toHaveLength(3);
 
     const lmeUser = workset.plan.lines[0]!.body.messages[1]!.content;
@@ -665,14 +665,13 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
     expect(locomoUser).toContain("[Memory 1 | recorded=2023-05-08T13:56:00.000Z | rank=1]");
     expect(locomoUser).toContain("[Memory 2 | rank=2]\nUndated snippet.");
 
-    // Universal promptMode produces identical question-only systemPrompt regardless of questionType/isAbstention
+    // The reader system prompt is identical regardless of questionType/isAbstention
     for (const line of workset.plan.lines) {
       expect(line.body.messages[0]!.content).toBe(ANSWER_SYSTEM_UNIVERSAL);
     }
     const universalAbstention = prepareSingleRoundQaBatchWorkset({
       rows: [{ ...rows[0]!, question_type: "single-session-preference", is_abstention: true }],
-      limits: LIMITS_MINI,
-      promptMode: "universal"
+      limits: LIMITS_MINI
     });
     expect(universalAbstention.plan.lines[0]!.body.messages[0]!.content).toBe(ANSWER_SYSTEM_UNIVERSAL);
     expect(universalAbstention.plan.lines[0]!.body.messages[1]!.content).toBe(lmeUser);
@@ -745,7 +744,7 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
       })
     ].join("\n"));
 
-    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, promptMode: "universal" });
+    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI });
     expect(workset.plan.lines).toHaveLength(2);
 
     const caseAUser = workset.plan.lines[0]!.body.messages[1]!.content;
@@ -832,7 +831,7 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
       })
     ].join("\n"));
 
-    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, promptMode: "universal" });
+    const workset = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI });
     expect(workset.plan.lines).toHaveLength(2);
 
     const arrayUser = workset.plan.lines[0]!.body.messages[1]!.content;
@@ -846,7 +845,7 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
     expect(v3User).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z | rank=3]\nfirst_page result 2 v2 delta inheriting anchor");
   });
 
-  it("preserves historical batch plan identity when promptMode is omitted or legacy_typed while distinguishing universal", () => {
+  it("keeps batch plan identity independent of questionType and abstention labels", () => {
     const rows: SingleRoundDeliveryRow[] = [
       {
         question_id: "plan_compat_1",
@@ -859,23 +858,22 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
         cohort: "lme"
       }
     ];
+    const preference: SingleRoundDeliveryRow[] = [{
+      ...rows[0]!,
+      question_type: "single-session-preference",
+      is_abstention: true
+    }];
 
-    const omitted = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, window: "w1" });
-    const explicitLegacy = prepareSingleRoundQaBatchWorkset({
-      rows,
+    const factual = prepareSingleRoundQaBatchWorkset({ rows, limits: LIMITS_MINI, window: "w1" });
+    const labeled = prepareSingleRoundQaBatchWorkset({
+      rows: preference,
       limits: LIMITS_MINI,
-      window: "w1",
-      promptMode: "legacy_typed"
-    });
-    const universal = prepareSingleRoundQaBatchWorkset({
-      rows,
-      limits: LIMITS_MINI,
-      window: "w1",
-      promptMode: "universal"
+      window: "w1"
     });
 
-    expect(explicitLegacy.plan.identity).toBe(omitted.plan.identity);
-    expect(explicitLegacy.plan.lines).toEqual(omitted.plan.lines);
-    expect(universal.plan.identity).not.toBe(omitted.plan.identity);
+    expect(labeled.plan.lines[0]!.body.messages[0]!.content).toBe(
+      factual.plan.lines[0]!.body.messages[0]!.content
+    );
+    expect(labeled.plan.lines[0]!.body.messages[0]!.content).toBe(ANSWER_SYSTEM_UNIVERSAL);
   });
 });

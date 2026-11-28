@@ -174,7 +174,7 @@ describe("scoreQaQuestion (answerable, factual)", () => {
 });
 
 describe("scoreQaQuestion (preference uses rubric template)", () => {
-  it("picks the preference answer prompt and grades against a rubric", async () => {
+  it("keeps the reader label-blind and grades preference against a rubric", async () => {
     const { chat, calls } = fakeChat(["Try Adobe Premiere Pro tutorials.", "yes"]);
     const verdict = await scoreQaQuestion(
       {
@@ -190,13 +190,12 @@ describe("scoreQaQuestion (preference uses rubric template)", () => {
     );
     expect(verdict.correct).toBe(true);
     expect(verdict.questionType).toBe("single-session-preference");
-    // answer side uses the personalization prompt, not the abstain-friendly one.
-    expect(calls[0]?.system).toContain("personalizing");
+    expect(calls[0]?.system).toBe(ANSWER_SYSTEM_UNIVERSAL);
     // judge side frames gold as a Rubric, not a Correct Answer.
     expect(calls[1]?.user).toContain("Rubric: The user would prefer");
   });
 
-  it("routes LoCoMo aggregation questions through the aggregation answer prompt", async () => {
+  it("keeps the reader label-blind for aggregation questions", async () => {
     const { chat, calls } = fakeChat(["There are 2 projects.", "yes"]);
     const verdict = await scoreQaQuestion(
       {
@@ -214,7 +213,7 @@ describe("scoreQaQuestion (preference uses rubric template)", () => {
       chat
     );
     expect(verdict.correct).toBe(true);
-    expect(calls[0]?.system).toContain("aggregate across the whole history");
+    expect(calls[0]?.system).toBe(ANSWER_SYSTEM_UNIVERSAL);
   });
 });
 
@@ -396,23 +395,18 @@ function qaChatResponse(content: string): Response {
   }), { headers: { "content-type": "application/json" } });
 }
 
-describe("buildAnswerPrompt universal mode", () => {
-  it("defaults to legacy_typed and produces byte-identical question-only prompts under universal across questionType/isAbstention", () => {
+describe("buildAnswerPrompt reader invariance", () => {
+  it("uses one label-blind reader prompt regardless of questionType or abstention", () => {
     const base = {
       questionDate: "2023/08/10",
       context: "[Memory 1 | recorded=2023-05-08T13:56:00.000Z | rank=1]\nCaroline went yesterday.",
       question: "When did Caroline go?"
     };
-    const legacyTemp = buildAnswerPrompt({ ...base, questionType: "temporal-reasoning", isAbstention: false });
-    const legacyAbs = buildAnswerPrompt({ ...base, questionType: "temporal-reasoning", isAbstention: true });
-    expect(legacyTemp.system).not.toBe(legacyAbs.system);
-    expect(legacyTemp.system).not.toBe(ANSWER_SYSTEM_UNIVERSAL);
-
     const variants = [
-      buildAnswerPrompt({ ...base, questionType: "temporal-reasoning", isAbstention: false, promptMode: "universal" }),
-      buildAnswerPrompt({ ...base, questionType: "single-session-preference", isAbstention: false, promptMode: "universal" }),
-      buildAnswerPrompt({ ...base, questionType: "multi-session", isAbstention: true, promptMode: "universal" }),
-      buildAnswerPrompt({ ...base, questionType: "knowledge-update", isAbstention: false, promptMode: "universal" })
+      buildAnswerPrompt(base),
+      buildAnswerPrompt(base),
+      buildAnswerPrompt(base),
+      buildAnswerPrompt(base)
     ];
     for (const v of variants) {
       expect(v.system).toBe(ANSWER_SYSTEM_UNIVERSAL);

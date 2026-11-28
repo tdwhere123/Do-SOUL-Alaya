@@ -1,3 +1,10 @@
+import {
+  SOURCE_DISCLOSURE_CODEC_VERSION,
+  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION,
+  SourceDisclosureSchema,
+  sourceDisclosure,
+  type SourceDisclosure
+} from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 
 export interface QaContextExposure {
@@ -7,26 +14,402 @@ export interface QaContextExposure {
   readonly includedContentChars: number;
 }
 
-/** Record the exact selected content exposed after applying the prompt cap. */
-export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[]) {
+export interface QaMemberIndexLine {
+  readonly label?: string;
+  readonly date?: string | null;
+  readonly line: string;
+}
+
+export interface QaObservedCountBounds {
+  readonly min: number;
+  readonly max: number;
+  readonly bound_status?: string;
+  readonly feasible_counts?: readonly number[];
+}
+
+export interface QaTaskAnswerBounds {
+  readonly min: number;
+  readonly max: number | "unbounded";
+  readonly singleton_answer?: unknown;
+}
+
+export interface QaUnresolvedResiduals {
+  readonly dropped_or_stale_observation_ids?: readonly string[];
+  readonly unopened_directory_labels?: readonly string[];
+  readonly recoverable_observation_ids?: readonly string[];
+}
+
+export interface QaPublicCalculationDisclosure {
+  readonly scope_status?: string;
+  readonly semantic_status?: string;
+  readonly has_informative_bound?: boolean;
+  readonly observed_count_bounds?: QaObservedCountBounds;
+  readonly task_answer_bounds?: QaTaskAnswerBounds;
+  readonly unresolved?: QaUnresolvedResiduals;
+}
+
+export interface QaAnswerContextExtras {
+  readonly memberIndex?: readonly QaMemberIndexLine[];
+  readonly calculation?: QaPublicCalculationDisclosure;
+}
+
+export interface QaPublicPassage extends QaDeliveredCandidate {
+  readonly source_time?: {
+    readonly kind: "known";
+    readonly at: string;
+  } | {
+    readonly kind: "unknown";
+    readonly reason: string;
+  };
+  readonly source_disclosure?: unknown;
+  readonly recorded_at?: string | null;
+}
+
+const SourceTimeEntrySchema = {
+  parse(value: unknown): QaPublicPassage["source_time"] | undefined {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    if (record.kind === "known" && typeof record.at === "string") {
+      return { kind: "known", at: record.at };
+    }
+    if (record.kind === "unknown" && typeof record.reason === "string") {
+      return { kind: "unknown", reason: record.reason };
+    }
+    return undefined;
+  }
+};
+
+const SourceDisclosureDeltaSlotSchema = {
+  parse(value: unknown): Record<string, unknown> | undefined {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    if (record.v !== SOURCE_DISCLOSURE_DELTA_CODEC_VERSION) return undefined;
+    return record;
+  }
+};
+
+function contextCap(): number {
   const raw = Number(process.env.ALAYA_BENCH_QA_CONTEXT_CHARS);
-  const cap = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 60_000;
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 60_000;
+}
+
+function decodeDisclosureSlot(
+  rawSlot: unknown,
+  anchor: SourceDisclosure | undefined
+): SourceDisclosure | undefined {
+  if (Array.isArray(rawSlot)) {
+    const parsed = SourceDisclosureSchema.safeParse(rawSlot);
+    return parsed.success ? parsed.data : undefined;
+  }
+  const delta = SourceDisclosureDeltaSlotSchema.parse(rawSlot);
+  if (delta === undefined || anchor === undefined) return undefined;
+  const tuple = [
+    SOURCE_DISCLOSURE_CODEC_VERSION,
+    Object.hasOwn(delta, "1") && delta["1"] !== undefined ? delta["1"] : anchor[1],
+    Object.hasOwn(delta, "2") && delta["2"] !== undefined ? delta["2"] : anchor[2],
+    Object.hasOwn(delta, "3") && delta["3"] !== undefined ? delta["3"] : anchor[3],
+    Object.hasOwn(delta, "4") && delta["4"] !== undefined ? delta["4"] : anchor[4],
+    Object.hasOwn(delta, "5") && delta["5"] !== undefined ? delta["5"] : anchor[5],
+    Object.hasOwn(delta, "6") && delta["6"] !== undefined ? delta["6"] : anchor[6],
+    Object.hasOwn(delta, "7") && delta["7"] !== undefined ? delta["7"] : anchor[7],
+    Object.hasOwn(delta, "8") && delta["8"] !== undefined ? delta["8"] : anchor[8]
+  ];
+  const parsed = SourceDisclosureSchema.safeParse(tuple);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function decodePageDisclosures(
+  delivered: readonly QaPublicPassage[]
+): (SourceDisclosure | undefined)[] {
+  let anchor: SourceDisclosure | undefined;
+  return delivered.map((candidate) => {
+    if (candidate.source_disclosure === undefined) return undefined;
+    const decoded = decodeDisclosureSlot(candidate.source_disclosure, anchor);
+    if (decoded !== undefined) anchor ??= decoded;
+    return decoded;
+  });
+}
+
+function knownTime(value: string | undefined): string | undefined {
+  return value !== undefined && value.trim().length > 0 ? value : undefined;
+}
+
+function resolveCandidateEventDate(
+  candidate: QaPublicPassage,
+  decodedDisclosure: SourceDisclosure | undefined
+): string | undefined {
+  const fromEvent = knownTime(candidate.eventDate);
+  if (fromEvent !== undefined) return fromEvent;
+  if (candidate.source_time !== undefined) {
+    const parsedTime = SourceTimeEntrySchema.parse(candidate.source_time);
+    if (parsedTime !== undefined) {
+      return parsedTime.kind === "known" ? knownTime(parsedTime.at) : undefined;
+    }
+  }
+  if (decodedDisclosure !== undefined) {
+    const disclosedTime = sourceDisclosure(decodedDisclosure).source_time;
+    return disclosedTime?.kind === "known" ? knownTime(disclosedTime.at) : undefined;
+  }
+  return typeof candidate.recorded_at === "string" ? knownTime(candidate.recorded_at) : undefined;
+}
+
+/** Resolve disclosed timestamps onto `eventDate` without inventing unknown times. */
+export function normalizePublicQaPassages(
+  delivered: readonly QaPublicPassage[]
+): QaDeliveredCandidate[] {
+  const decodedDisclosures = decodePageDisclosures(delivered);
+  return delivered.map((candidate, index) => {
+    const eventDate = resolveCandidateEventDate(candidate, decodedDisclosures[index]);
+    return {
+      objectId: candidate.objectId,
+      ...(candidate.objectKind === undefined ? {} : { objectKind: candidate.objectKind }),
+      content: candidate.content,
+      ...(candidate.sessionId === undefined ? {} : { sessionId: candidate.sessionId }),
+      ...(candidate.sourceRank === undefined ? {} : { sourceRank: candidate.sourceRank }),
+      ...(eventDate === undefined ? {} : { eventDate })
+    };
+  });
+}
+
+function stitchPassages(delivered: readonly QaDeliveredCandidate[], cap: number) {
   const exposures: QaContextExposure[] = [];
   let text = "";
   for (const [index, candidate] of delivered.filter((item) => item.content.length > 0).entries()) {
     const parts = [`Memory ${index + 1}`];
-    if (candidate.eventDate !== undefined && candidate.eventDate.length > 0) parts.push(`recorded=${candidate.eventDate}`);
-    if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) parts.push(`session=${candidate.sessionId}`);
+    if (candidate.eventDate !== undefined && candidate.eventDate.length > 0) {
+      parts.push(`recorded=${candidate.eventDate}`);
+    }
+    if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) {
+      parts.push(`session=${candidate.sessionId}`);
+    }
     parts.push(`rank=${candidate.sourceRank ?? index + 1}`);
     text += `${index === 0 ? "" : "\n\n"}[${parts.join(" | ")}]\n`;
-    exposures.push({ objectId: candidate.objectId, objectKind: candidate.objectKind ?? "memory_entry",
+    exposures.push({
+      objectId: candidate.objectId,
+      objectKind: candidate.objectKind ?? "memory_entry",
       contentChars: candidate.content.length,
-      includedContentChars: Math.max(0, Math.min(candidate.content.length, cap - text.length)) });
+      includedContentChars: Math.max(0, Math.min(candidate.content.length, cap - text.length))
+    });
     text += candidate.content;
   }
-  return { context: text.slice(0, cap), exposures, clipped: text.length > cap };
+  return { text, exposures };
+}
+
+function renderMemberIndex(memberIndex: readonly QaMemberIndexLine[]): string {
+  if (memberIndex.length === 0) return "";
+  const lines = memberIndex.map((item, idx) => {
+    const label = item.label ?? `M${idx + 1}`;
+    const datePart = typeof item.date === "string" && item.date.length > 0 ? ` | recorded=${item.date}` : "";
+    return `[${label}${datePart}] ${item.line}`;
+  });
+  return `[Member Index]\n${lines.join("\n")}`;
+}
+
+function assignedLine(key: string, value: unknown): string[] {
+  return value === undefined ? [] : [`${key}=${formatPublicValue(value)}`];
+}
+
+function formatPublicValue(value: unknown): string {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return JSON.stringify(value);
+}
+
+function renderCountBounds(bounds: QaObservedCountBounds | undefined): string[] {
+  if (bounds === undefined) return [];
+  return [
+    ...assignedLine("observed_count_bounds.min", bounds.min),
+    ...assignedLine("observed_count_bounds.max", bounds.max),
+    ...assignedLine("observed_count_bounds.bound_status", bounds.bound_status),
+    ...assignedLine("observed_count_bounds.feasible_counts", bounds.feasible_counts)
+  ];
+}
+
+function renderAnswerBounds(bounds: QaTaskAnswerBounds | undefined): string[] {
+  if (bounds === undefined) return [];
+  return [
+    ...assignedLine("task_answer_bounds.min", bounds.min),
+    ...assignedLine("task_answer_bounds.max", bounds.max),
+    ...assignedLine("task_answer_bounds.singleton_answer", bounds.singleton_answer)
+  ];
+}
+
+function renderUnresolved(unresolved: QaUnresolvedResiduals | undefined): string[] {
+  if (unresolved === undefined) return [];
+  return [
+    ...assignedLine("unresolved.dropped_or_stale_observation_ids", unresolved.dropped_or_stale_observation_ids),
+    ...assignedLine("unresolved.unopened_directory_labels", unresolved.unopened_directory_labels),
+    ...assignedLine("unresolved.recoverable_observation_ids", unresolved.recoverable_observation_ids)
+  ];
+}
+
+function renderCalculation(calculation: QaPublicCalculationDisclosure | undefined): string {
+  if (calculation === undefined) return "";
+  const lines = [
+    ...assignedLine("scope_status", calculation.scope_status),
+    ...assignedLine("semantic_status", calculation.semantic_status),
+    ...assignedLine("has_informative_bound", calculation.has_informative_bound),
+    ...renderCountBounds(calculation.observed_count_bounds),
+    ...renderAnswerBounds(calculation.task_answer_bounds),
+    ...renderUnresolved(calculation.unresolved)
+  ];
+  return lines.length === 0 ? "" : `[Public calculation]\n${lines.join("\n")}`;
+}
+
+function appendSection(base: string, section: string): string {
+  if (section.length === 0) return base;
+  return base.length > 0 ? `${base}\n\n${section}` : section;
+}
+
+/** Record the exact selected content exposed after applying the prompt cap. */
+export function buildQaAnswerContextReceipt(
+  delivered: readonly QaDeliveredCandidate[],
+  extras: QaAnswerContextExtras = {}
+) {
+  const cap = contextCap();
+  const { text, exposures } = stitchPassages(delivered, cap);
+  const combined = appendSection(
+    appendSection(text, renderMemberIndex(extras.memberIndex ?? [])),
+    renderCalculation(extras.calculation)
+  );
+  return {
+    context: combined.slice(0, cap),
+    exposures,
+    clipped: combined.length > cap
+  };
 }
 
 export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[]): string {
   return buildQaAnswerContextReceipt(delivered).context;
+}
+
+export function formatPublicRecallContext(
+  delivered: readonly QaPublicPassage[],
+  extras: QaAnswerContextExtras = {}
+): { readonly context: string; readonly contextChars: number; readonly clipped: boolean } {
+  const receipt = buildQaAnswerContextReceipt(normalizePublicQaPassages(delivered), extras);
+  return { context: receipt.context, contextChars: receipt.context.length, clipped: receipt.clipped };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function optionalString(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function optionalBoolean(record: Record<string, unknown>, key: string): boolean | undefined {
+  const value = record[key];
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function optionalNumber(record: Record<string, unknown>, key: string): number | undefined {
+  const value = record[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function optionalStringList(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.every((item) => typeof item === "string") ? value : undefined;
+}
+
+function optionalNumberList(value: unknown): readonly number[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.every((item) => typeof item === "number" && Number.isFinite(item)) ? value : undefined;
+}
+
+function readCountBounds(value: unknown): QaObservedCountBounds | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const min = optionalNumber(record, "min");
+  const max = optionalNumber(record, "max");
+  if (min === undefined || max === undefined) return undefined;
+  const boundStatus = optionalString(record, "bound_status");
+  const feasible = optionalNumberList(record.feasible_counts);
+  return {
+    min,
+    max,
+    ...(boundStatus === undefined ? {} : { bound_status: boundStatus }),
+    ...(feasible === undefined ? {} : { feasible_counts: feasible })
+  };
+}
+
+function readAnswerBounds(value: unknown): QaTaskAnswerBounds | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const min = optionalNumber(record, "min");
+  const max = record.max === "unbounded" ? "unbounded" : optionalNumber(record, "max");
+  if (min === undefined || max === undefined) return undefined;
+  return {
+    min,
+    max,
+    ...(record.singleton_answer === undefined ? {} : { singleton_answer: record.singleton_answer })
+  };
+}
+
+function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals | undefined {
+  const dropped = optionalStringList(record.dropped_or_stale_observation_ids);
+  const unopened = optionalStringList(record.unopened_directory_labels);
+  const recoverable = optionalStringList(record.recoverable_observation_ids);
+  if (dropped === undefined && unopened === undefined && recoverable === undefined) return undefined;
+  return {
+    ...(dropped === undefined ? {} : { dropped_or_stale_observation_ids: dropped }),
+    ...(unopened === undefined ? {} : { unopened_directory_labels: unopened }),
+    ...(recoverable === undefined ? {} : { recoverable_observation_ids: recoverable })
+  };
+}
+
+/** Copy present public calculation/scope/residual fields; omit when none are attached. */
+export function readPublicCalculationDisclosure(
+  value: unknown
+): QaPublicCalculationDisclosure | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const scopeStatus = optionalString(record, "scope_status");
+  const semanticStatus = optionalString(record, "semantic_status");
+  const informative = optionalBoolean(record, "has_informative_bound");
+  const observed = readCountBounds(record.observed_count_bounds);
+  const answers = readAnswerBounds(record.task_answer_bounds);
+  const unresolved = readUnresolved(record);
+  const calculation: QaPublicCalculationDisclosure = {
+    ...(scopeStatus === undefined ? {} : { scope_status: scopeStatus }),
+    ...(semanticStatus === undefined ? {} : { semantic_status: semanticStatus }),
+    ...(informative === undefined ? {} : { has_informative_bound: informative }),
+    ...(observed === undefined ? {} : { observed_count_bounds: observed }),
+    ...(answers === undefined ? {} : { task_answer_bounds: answers }),
+    ...(unresolved === undefined ? {} : { unresolved })
+  };
+  return Object.keys(calculation).length === 0 ? undefined : calculation;
+}
+
+function readMemberIndex(value: unknown): QaMemberIndexLine[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const lines: QaMemberIndexLine[] = [];
+  for (const item of value) {
+    const record = asRecord(item);
+    if (record === undefined || typeof record.line !== "string") continue;
+    lines.push({
+      line: record.line,
+      ...(typeof record.label === "string" ? { label: record.label } : {}),
+      ...(record.date === null || typeof record.date === "string" ? { date: record.date } : {})
+    });
+  }
+  return lines.length === 0 ? undefined : lines;
+}
+
+/** Pull optional public member_index and task_delivery_receipt fields from a recall response. */
+export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContextExtras {
+  const record = asRecord(recallResult);
+  if (record === undefined) return {};
+  const receiptRecord = asRecord(record.execution_receipt);
+  const calculation = readPublicCalculationDisclosure(receiptRecord?.task_delivery_receipt);
+  const memberIndex = readMemberIndex(record.member_index);
+  return {
+    ...(memberIndex === undefined ? {} : { memberIndex }),
+    ...(calculation === undefined ? {} : { calculation })
+  };
 }

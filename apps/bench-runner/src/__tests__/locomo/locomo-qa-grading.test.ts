@@ -65,7 +65,7 @@ describe("LoCoMo runner", () => {
     expect(factualJudgeUser).not.toContain("Explanation:");
   });
 
-  it("routes category-3 LoCoMo QA through the aggregation answer prompt", async () => {
+  it("keeps category-3 LoCoMo QA on the label-blind reader and still widens recall", async () => {
     vi.stubEnv("ALAYA_BENCH_QA_WIDE_AGG", "1");
     loadLocomoMock.mockResolvedValue([
       {
@@ -115,8 +115,9 @@ describe("LoCoMo runner", () => {
         wide_agg_enabled: true
       })
     });
-    const aggregationAnswerSystem =
+    const readerSystem =
       ((qaChat.mock.calls[0] as unknown as string[] | undefined)?.[0] ?? "");
-    expect(aggregationAnswerSystem).toContain("aggregate across the whole history");
+    expect(readerSystem).toContain("Reply in the same language as the question.");
+    expect(readerSystem).not.toContain("aggregate across the whole history");
   });
 });

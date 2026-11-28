@@ -1,16 +1,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { AlayaError } from "@do-soul/alaya-protocol";
 import {
-  AlayaError,
-  SOURCE_DISCLOSURE_CODEC_VERSION,
-  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION,
-  SourceDisclosureSchema,
-  sourceDisclosure,
-  type SourceDisclosure
-} from "@do-soul/alaya-protocol";
-import { buildQaAnswerContextReceipt } from "../../qa/qa-answer-context.js";
-import { buildAnswerPrompt, type QaDeliveredCandidate, type QaPromptMode } from "../../qa/qa-harness.js";
+  formatPublicRecallContext,
+  normalizePublicQaPassages,
+  type QaMemberIndexLine,
+  type QaPublicPassage
+} from "../../qa/qa-answer-context.js";
+import { buildAnswerPrompt, type QaDeliveredCandidate } from "../../qa/qa-harness.js";
 import type {
   OpenAiBatchHttp,
   OpenAiBatchLimits,
@@ -39,24 +37,10 @@ const SourceTimeEntrySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("unknown"), reason: z.string() }).strict()
 ]);
 
-const SourceDisclosureDeltaSlotSchema = z
-  .object({
-    v: z.literal(SOURCE_DISCLOSURE_DELTA_CODEC_VERSION),
-    "1": z.unknown().optional(),
-    "2": z.unknown().optional(),
-    "3": z.unknown().optional(),
-    "4": z.unknown().optional(),
-    "5": z.unknown().optional(),
-    "6": z.unknown().optional(),
-    "7": z.unknown().optional(),
-    "8": z.unknown().optional()
-  })
-  .strict();
-
 const DeliveredCandidateSchema = z
   .object({
     objectId: z.string(),
-    objectKind: z.enum(["memory_entry", "synthesis_capsule", "evidence_capsule"]).optional(),
+    objectKind: z.enum(["memory_entry", "synthesis_capsule", "evidence_capsule", "source_evidence"]).optional(),
     content: z.string(),
     eventDate: z.string().optional(),
     sessionId: z.string().nullable().optional(),
@@ -152,7 +136,8 @@ function mapFirstPageResultsToCandidates(
     const objectKind =
       result.object_kind === "memory_entry" ||
       result.object_kind === "synthesis_capsule" ||
-      result.object_kind === "evidence_capsule"
+      result.object_kind === "evidence_capsule" ||
+      result.object_kind === "source_evidence"
         ? result.object_kind
         : undefined;
     return {
@@ -167,118 +152,36 @@ function mapFirstPageResultsToCandidates(
   });
 }
 
-function decodeDisclosureSlot(
-  rawSlot: unknown,
-  anchor: SourceDisclosure | undefined
-): SourceDisclosure | undefined {
-  if (Array.isArray(rawSlot)) {
-    const parsed = SourceDisclosureSchema.safeParse(rawSlot);
-    return parsed.success ? parsed.data : undefined;
-  }
-  const deltaParsed = SourceDisclosureDeltaSlotSchema.safeParse(rawSlot);
-  if (!deltaParsed.success || anchor === undefined) return undefined;
-  const delta = deltaParsed.data;
-  const tuple = [
-    SOURCE_DISCLOSURE_CODEC_VERSION,
-    Object.hasOwn(delta, "1") && delta["1"] !== undefined ? delta["1"] : anchor[1],
-    Object.hasOwn(delta, "2") && delta["2"] !== undefined ? delta["2"] : anchor[2],
-    Object.hasOwn(delta, "3") && delta["3"] !== undefined ? delta["3"] : anchor[3],
-    Object.hasOwn(delta, "4") && delta["4"] !== undefined ? delta["4"] : anchor[4],
-    Object.hasOwn(delta, "5") && delta["5"] !== undefined ? delta["5"] : anchor[5],
-    Object.hasOwn(delta, "6") && delta["6"] !== undefined ? delta["6"] : anchor[6],
-    Object.hasOwn(delta, "7") && delta["7"] !== undefined ? delta["7"] : anchor[7],
-    Object.hasOwn(delta, "8") && delta["8"] !== undefined ? delta["8"] : anchor[8]
-  ];
-  const parsed = SourceDisclosureSchema.safeParse(tuple);
-  return parsed.success ? parsed.data : undefined;
-}
-
-function decodePageDisclosures(
-  delivered: readonly (QaDeliveredCandidate & Partial<SingleRoundCandidateInput>)[]
-): (SourceDisclosure | undefined)[] {
-  let anchor: SourceDisclosure | undefined;
-  return delivered.map((candidate) => {
-    if (candidate.source_disclosure === undefined) return undefined;
-    const decoded = decodeDisclosureSlot(candidate.source_disclosure, anchor);
-    if (decoded !== undefined) {
-      anchor ??= decoded;
-    }
-    return decoded;
-  });
-}
-
-function resolveCandidateEventDate(
-  candidate: QaDeliveredCandidate & Partial<SingleRoundCandidateInput>,
-  decodedDisclosure: SourceDisclosure | undefined
-): string | undefined {
-  if (typeof candidate.eventDate === "string" && candidate.eventDate.trim().length > 0) {
-    return candidate.eventDate;
-  }
-  if (candidate.source_time !== undefined) {
-    const parsedTime = SourceTimeEntrySchema.safeParse(candidate.source_time);
-    if (parsedTime.success) {
-      return parsedTime.data.kind === "known" && parsedTime.data.at.trim().length > 0
-        ? parsedTime.data.at
-        : undefined;
-    }
-  }
-  if (decodedDisclosure !== undefined) {
-    const disclosedTime = sourceDisclosure(decodedDisclosure).source_time;
-    return disclosedTime?.kind === "known" && disclosedTime.at.trim().length > 0
-      ? disclosedTime.at
-      : undefined;
-  }
-  if (typeof candidate.recorded_at === "string" && candidate.recorded_at.trim().length > 0) {
-    return candidate.recorded_at;
-  }
-  return undefined;
-}
-
 /**
  * Resolve every known source timestamp (`eventDate`, `source_time`, `source_disclosure`,
  * or `recorded_at`) onto `QaDeliveredCandidate.eventDate`, leaving unknown/undisclosed times omitted.
  */
 export function normalizeSingleRoundDeliveredCandidates(
-  delivered: readonly (QaDeliveredCandidate & Partial<SingleRoundCandidateInput>)[]
+  delivered: readonly QaPublicPassage[]
 ): QaDeliveredCandidate[] {
-  // Decode the full page's source_disclosure sequence first so earlier results carrying
-  // eventDate or source_time never skip capturing the page anchor for later v2 deltas.
-  const decodedDisclosures = decodePageDisclosures(delivered);
-  return delivered.map((candidate, index) => {
-    const eventDate = resolveCandidateEventDate(candidate, decodedDisclosures[index]);
-    return {
-      objectId: candidate.objectId,
-      ...(candidate.objectKind === undefined ? {} : { objectKind: candidate.objectKind }),
-      content: candidate.content,
-      ...(candidate.sessionId === undefined ? {} : { sessionId: candidate.sessionId }),
-      ...(candidate.sourceRank === undefined ? {} : { sourceRank: candidate.sourceRank }),
-      ...(eventDate === undefined ? {} : { eventDate })
-    };
-  });
+  return normalizePublicQaPassages(delivered);
+}
+
+function toMemberIndexLines(
+  memberIndex: readonly z.infer<typeof MemberIndexItemSchema>[] | undefined
+): readonly QaMemberIndexLine[] | undefined {
+  if (memberIndex === undefined || memberIndex.length === 0) return undefined;
+  return memberIndex.map((item) => ({
+    line: item.line,
+    ...(item.label === undefined ? {} : { label: item.label }),
+    ...(item.date === undefined ? {} : { date: item.date })
+  }));
 }
 
 /** Format `page1` slots + optional `member_index` lines into the single-round QA memory context. */
 export function formatSingleRoundRecallContext(
-  delivered: readonly (QaDeliveredCandidate & Partial<SingleRoundCandidateInput>)[],
+  delivered: readonly QaPublicPassage[],
   memberIndex?: readonly z.infer<typeof MemberIndexItemSchema>[]
 ): { readonly context: string; readonly contextChars: number; readonly clipped: boolean } {
-  const normalized = normalizeSingleRoundDeliveredCandidates(delivered);
-  const base = buildQaAnswerContextReceipt(normalized);
-  if (memberIndex === undefined || memberIndex.length === 0) {
-    return { context: base.context, contextChars: base.context.length, clipped: base.clipped };
-  }
-  const rawCap = Number(process.env.ALAYA_BENCH_QA_CONTEXT_CHARS);
-  const cap = Number.isFinite(rawCap) && rawCap > 0 ? Math.floor(rawCap) : 60_000;
-  const header = base.context.length > 0 ? "\n\n[Member Index]\n" : "[Member Index]\n";
-  const lines = memberIndex.map((item, idx) => {
-    const label = item.label ?? `M${idx + 1}`;
-    const datePart = typeof item.date === "string" && item.date.length > 0 ? ` | recorded=${item.date}` : "";
-    return `[${label}${datePart}] ${item.line}`;
+  const lines = toMemberIndexLines(memberIndex);
+  return formatPublicRecallContext(delivered, {
+    ...(lines === undefined ? {} : { memberIndex: lines })
   });
-  const combined = `${base.context}${header}${lines.join("\n")}`;
-  const clipped = base.clipped || combined.length > cap;
-  const context = combined.slice(0, cap);
-  return { context, contextChars: context.length, clipped };
 }
 
 export function parseSingleRoundDeliveryJsonl(jsonl: string): SingleRoundDeliveryRow[] {
@@ -297,7 +200,6 @@ export function prepareSingleRoundQaBatchWorkset(input: {
   readonly window?: string;
   readonly offset?: number;
   readonly requestLimit?: number;
-  readonly promptMode?: QaPromptMode;
 }): PreparedSingleRoundQaWorkset {
   const model = input.model ?? "gpt-4o-mini";
   const start = input.offset ?? 0;
@@ -313,12 +215,9 @@ export function prepareSingleRoundQaBatchWorkset(input: {
     const memberIndex = row.member_index ?? row.first_page?.member_index;
     const formatted = formatSingleRoundRecallContext(delivered, memberIndex);
     const prompt = buildAnswerPrompt({
-      questionType: row.question_type,
-      isAbstention: row.is_abstention,
       questionDate: row.question_date,
       context: formatted.context,
-      question: row.question,
-      ...(input.promptMode === undefined ? {} : { promptMode: input.promptMode })
+      question: row.question
     });
     const customId = `qa_${openAiBatchDigest(`${row.cohort ?? ""}:${row.question_id}`).slice(0, 48)}`;
     if (rowsByCustomId.has(customId)) {
@@ -351,9 +250,6 @@ export function prepareSingleRoundQaBatchWorkset(input: {
       workload: "single-round-qa",
       window: input.window ?? "default",
       model,
-      ...(input.promptMode === undefined || input.promptMode === "legacy_typed"
-        ? {}
-        : { promptMode: input.promptMode }),
       limits: input.limits,
       requests: lines.map((l) => [l.customId, l.requestSha256])
     })
