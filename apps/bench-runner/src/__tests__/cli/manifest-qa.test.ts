@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseManifestQaArgs } from "../../cli/manifest-qa/args.js";
-import { loadManifestItems } from "../../cli/manifest-qa/items.js";
-import { assertNotHeldOut } from "../../cli/manifest-qa/held-out.js";
+import { admitExistingRegularInputFile, loadManifestItems, readAdmittedRegularUtf8File } from "../../cli/manifest-qa/items.js";
+import { assertNotHeldOut, resolveKernelPath } from "../../cli/manifest-qa/held-out.js";
 import * as cacheModule from "../../cli/manifest-qa/cache.js";
 import { openCompletionCache } from "../../cli/manifest-qa/cache.js";
 import { runCli } from "../../cli/index.js";
@@ -230,6 +230,27 @@ describe("completion cache", () => {
     expect(replay.get(key)).toBe("hello");
     expect(replay.stats.cache_hits).toBe(1);
     replay.close();
+
+    // Neutral symlink/../file probe selects kernel right target rather than lexical left target, and POSIX backslash cache filename stays a single file
+    const leftDir = join(root, "left-holder");
+    const rightSub = join(root, "right-holder", "sub");
+    mkdirSync(leftDir, { recursive: true });
+    mkdirSync(rightSub, { recursive: true });
+    writeFileSync(join(leftDir, "target.txt"), "left");
+    writeFileSync(join(root, "right-holder", "target.txt"), "right");
+    symlinkSync(rightSub, join(leftDir, "sym"));
+    const probePath = `${join(leftDir, "sym")}/../target.txt`;
+    expect(readAdmittedRegularUtf8File(probePath, "probe").text).toBe("right");
+    expect(admitExistingRegularInputFile(probePath, "probe").realPath).toBe(resolveKernelPath(probePath));
+    expect(resolveKernelPath(probePath)).toContain("right-holder");
+
+    if (process.platform !== "win32") {
+      const backslashCachePath = join(root, "left\\cache.sqlite");
+      const bsCache = openCompletionCache(backslashCachePath);
+      bsCache.close();
+      expect(existsSync(backslashCachePath)).toBe(true);
+      expect(existsSync(join(root, "left"))).toBe(false);
+    }
   });
 });
 

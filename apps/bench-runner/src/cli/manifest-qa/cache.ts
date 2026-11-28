@@ -56,7 +56,7 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
       if (entry?.isSymbolicLink() === true) {
         throw new AlayaError("CONFLICT", `refusing symlink completion cache path: ${target}`);
       }
-      if (entry !== undefined && !entry.isDirectory() && entry.nlink > 1) {
+      if (entry !== undefined && !entry.isDirectory() && entry.nlink !== 1) {
         throw new AlayaError("CONFLICT", `refusing hard-linked completion cache path: ${target}`);
       }
     }

@@ -3,68 +3,75 @@ import { AlayaError } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { isAbstentionQuestionId } from "../../diagnostics/abstention.js";
 import type { ManifestQaArgs } from "./args.js";
-import { assertNotHeldOut } from "./held-out.js";
+import { assertNotHeldOut, resolveKernelPath } from "./held-out.js";
 
-export function readAdmittedRegularUtf8File(rawPath: string, label: string): Readonly<{ realPath: string; text: string }> {
+export type AdmittedRegularFile = Readonly<{
+  readonly realPath: string;
+  readonly dev: number;
+  readonly ino: number;
+}>;
+
+function openAdmittedRegularDescriptor(rawPath: string, label: string): Readonly<{ fd: number; realPath: string; dev: number; ino: number }> {
   assertNotHeldOut(rawPath);
   const rawEntry = lstatSync(rawPath, { throwIfNoEntry: false });
-  if (rawEntry?.isSymbolicLink() === true) {
-    throw new AlayaError("CONFLICT", `refusing symlink target for ${label}: ${rawPath}`);
-  }
-  if (rawEntry !== undefined && !rawEntry.isDirectory() && rawEntry.nlink > 1) {
-    throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${rawPath}`);
-  }
-  let realPath: string;
-  try {
-    realPath = realpathSync(rawPath);
-  } catch {
+  if (rawEntry === undefined) {
     throw new AlayaError("VALIDATION", `missing or unreadable ${label}: ${rawPath}`);
   }
-  assertNotHeldOut(realPath);
-  const fd = openSync(realPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  if (rawEntry.isSymbolicLink()) {
+    throw new AlayaError("CONFLICT", `refusing symlink target for ${label}: ${rawPath}`);
+  }
+  if (!rawEntry.isFile()) {
+    throw new AlayaError("VALIDATION", `${label} is not a regular file: ${rawPath}`);
+  }
+  if (rawEntry.nlink !== 1) {
+    throw new AlayaError("CONFLICT", `refusing non-unique link count (${rawEntry.nlink}) for ${label}: ${rawPath}`);
+  }
+  const fd = openSync(rawPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
-      throw new AlayaError("VALIDATION", `${label} is not a regular file: ${realPath}`);
+      throw new AlayaError("VALIDATION", `${label} is not a regular file: ${rawPath}`);
     }
-    if (st.nlink > 1) {
-      throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${realPath}`);
+    if (st.nlink !== 1) {
+      throw new AlayaError("CONFLICT", `refusing hard-linked or unlinked target (${st.nlink}) for ${label}: ${rawPath}`);
     }
-    return { realPath, text: readFileSync(fd, "utf8") };
-  } finally {
+    if (st.dev !== rawEntry.dev || st.ino !== rawEntry.ino) {
+      throw new AlayaError("CONFLICT", `concurrent target replacement detected for ${label}: ${rawPath}`);
+    }
+    const nativeReal = realpathSync.native(rawPath);
+    const fdPath = process.platform === "linux" ? realpathSync.native(`/proc/self/fd/${fd}`) : nativeReal;
+    const walkedPath = resolveKernelPath(rawPath);
+    if (fdPath !== nativeReal || walkedPath !== nativeReal) {
+      throw new AlayaError("CONFLICT", `kernel path mismatch for ${label}: ${rawPath}`);
+    }
+    assertNotHeldOut(fdPath);
+    const verifyStat = lstatSync(fdPath);
+    if (verifyStat.isSymbolicLink() || !verifyStat.isFile() || verifyStat.nlink !== 1 || verifyStat.dev !== st.dev || verifyStat.ino !== st.ino) {
+      throw new AlayaError("CONFLICT", `physical inode verification failed for ${label}: ${fdPath}`);
+    }
+    return { fd, realPath: fdPath, dev: st.dev, ino: st.ino };
+  } catch (error) {
     closeSync(fd);
+    throw error;
   }
 }
 
-export function admitExistingRegularInputFile(rawPath: string, label: string): string {
-  assertNotHeldOut(rawPath);
-  const rawEntry = lstatSync(rawPath, { throwIfNoEntry: false });
-  if (rawEntry?.isSymbolicLink() === true) {
-    throw new AlayaError("CONFLICT", `refusing symlink target for ${label}: ${rawPath}`);
-  }
-  if (rawEntry !== undefined && !rawEntry.isDirectory() && rawEntry.nlink > 1) {
-    throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${rawPath}`);
-  }
-  let realPath: string;
+export function readAdmittedRegularUtf8File(
+  rawPath: string,
+  label: string
+): AdmittedRegularFile & Readonly<{ readonly text: string }> {
+  const opened = openAdmittedRegularDescriptor(rawPath, label);
   try {
-    realPath = realpathSync(rawPath);
-  } catch {
-    throw new AlayaError("VALIDATION", `missing or unreadable ${label}: ${rawPath}`);
-  }
-  assertNotHeldOut(realPath);
-  const fd = openSync(realPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) {
-      throw new AlayaError("VALIDATION", `${label} is not a regular file: ${realPath}`);
-    }
-    if (st.nlink > 1) {
-      throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${realPath}`);
-    }
-    return realPath;
+    return { realPath: opened.realPath, dev: opened.dev, ino: opened.ino, text: readFileSync(opened.fd, "utf8") };
   } finally {
-    closeSync(fd);
+    closeSync(opened.fd);
   }
+}
+
+export function admitExistingRegularInputFile(rawPath: string, label: string): AdmittedRegularFile {
+  const opened = openAdmittedRegularDescriptor(rawPath, label);
+  closeSync(opened.fd);
+  return { realPath: opened.realPath, dev: opened.dev, ino: opened.ino };
 }
 
 export const MANIFEST_COHORTS = ["panel24", "lme60", "locomo60"] as const;

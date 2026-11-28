@@ -1,7 +1,9 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { AlayaError } from "@do-soul/alaya-protocol";
 
 const HELD_OUT_MARKERS = ["source-access", "recall-baseline-parity"] as const;
+const MAX_SYMLINK_HOPS = 40;
 
 function checkHeldOutString(candidate: string): void {
   for (const marker of HELD_OUT_MARKERS) {
@@ -11,23 +13,23 @@ function checkHeldOutString(candidate: string): void {
   }
 }
 
-/**
- * Resolves `filePath` left-to-right matching OS kernel traversal (resolving symlinks
- * BEFORE applying subsequent `..` segments, unlike lexical `path.resolve`).
- * Optionally invokes `onStep` at every intermediate resolved prefix.
- */
-export function resolveKernelPath(filePath: string, onStep?: (resolvedStep: string) => void): string {
-  onStep?.(filePath);
-  try {
-    const direct = realpathSync(filePath);
-    onStep?.(direct);
-  } catch {
-    // Fall through to component-by-component traversal so intermediate prefixes and missing tails are checked too.
-  }
-  const rawSegments = filePath.split(/[\\/]+/u);
-  let current = isAbsolute(filePath) ? sep : realpathSync(process.cwd());
+function splitPlatformSegments(rawPath: string): string[] {
+  return process.platform === "win32" ? rawPath.split(/[\\/]+/u) : rawPath.split(/\/+/u);
+}
+
+function rootOf(rawPath: string): string {
+  return process.platform === "win32" ? parse(rawPath).root : "/";
+}
+
+function walkKernelSegments(
+  baseDir: string,
+  rawPath: string,
+  onStep: ((resolvedStep: string) => void) | undefined,
+  state: { hops: number }
+): string {
+  let current = baseDir;
   onStep?.(current);
-  for (const seg of rawSegments) {
+  for (const seg of splitPlatformSegments(rawPath)) {
     if (seg.length === 0 || seg === ".") continue;
     if (seg === "..") {
       current = dirname(current);
@@ -41,21 +43,39 @@ export function resolveKernelPath(filePath: string, onStep?: (resolvedStep: stri
       current = candidate;
       continue;
     }
-    try {
-      current = realpathSync(candidate);
-      onStep?.(current);
-    } catch {
-      if (entry.isSymbolicLink()) {
-        const target = readlinkSync(candidate);
-        onStep?.(target);
-        current = isAbsolute(target) ? target : join(dirname(candidate), target);
-        onStep?.(current);
-      } else {
-        current = candidate;
+    if (entry.isSymbolicLink()) {
+      if (state.hops >= MAX_SYMLINK_HOPS) {
+        throw new AlayaError("CONFLICT", `symlink loop limit exceeded while resolving: ${rawPath}`);
       }
+      state.hops += 1;
+      const target = readlinkSync(candidate);
+      onStep?.(target);
+      const nextBase = isAbsolute(target) ? rootOf(target) : dirname(candidate);
+      current = walkKernelSegments(nextBase, target, onStep, state);
+      onStep?.(current);
+    } else {
+      current = candidate;
     }
   }
   return current;
+}
+
+/**
+ * Resolves `filePath` left-to-right matching OS kernel traversal (expanding symlinks via
+ * `readlinkSync` BEFORE applying subsequent `..` segments, and using `realpathSync.native`
+ * rather than Node's lexical JS `realpathSync`). Preserves `\` in POSIX filenames.
+ */
+export function resolveKernelPath(filePath: string, onStep?: (resolvedStep: string) => void): string {
+  onStep?.(filePath);
+  const startBase = isAbsolute(filePath) ? rootOf(filePath) : realpathSync.native(process.cwd());
+  const walked = walkKernelSegments(startBase, filePath, onStep, { hops: 0 });
+  try {
+    const nativeResolved = realpathSync.native(filePath);
+    onStep?.(nativeResolved);
+    return nativeResolved;
+  } catch {
+    return walked;
+  }
 }
 
 export function assertNotHeldOut(filePath: string): void {

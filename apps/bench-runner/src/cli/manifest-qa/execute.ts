@@ -23,16 +23,27 @@ import type { BenchDaemonHandle } from "../../harness/daemon.js";
 import type { ManifestQaArgs } from "./args.js";
 import { openCompletionCache, type CompletionCache, type CompletionCacheKey } from "./cache.js";
 import { assertNotHeldOut, resolveKernelPath } from "./held-out.js";
-import { admitExistingRegularInputFile, loadManifestItems, readAdmittedRegularUtf8File, type ManifestQaItem } from "./items.js";
+import {
+  admitExistingRegularInputFile,
+  loadManifestItems,
+  readAdmittedRegularUtf8File,
+  type AdmittedRegularFile,
+  type ManifestQaItem
+} from "./items.js";
 
 const OUTPUT_ARTIFACT_NAMES = ["verdicts.jsonl", "receipts.jsonl", "summary.json", "_scratch_snapshots", "_sessions"] as const;
+
+type PreflightedManifestItem = Readonly<{
+  readonly item: ManifestQaItem;
+  readonly rawConfig: Record<string, unknown>;
+  readonly snapshot: AdmittedRegularFile & Readonly<{ readonly sha256: string }>;
+  readonly preparation?: AdmittedRegularFile & Readonly<{ readonly sha256: string }>;
+}>;
 
 export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
   preflightManifestQaPaths(args);
   const items = loadManifestItems(args);
-  for (const item of items) {
-    preflightItemConfigPaths(args, item);
-  }
+  const preflighted = items.map((item) => preflightAndAdmitItemConfig(args, item));
   ensureContainedPhysicalDirectory(args.out, args.out, "out", false);
   const scratch = join(args.out, "_scratch_snapshots");
   const sessionsRoot = join(args.out, "_sessions");
@@ -45,7 +56,7 @@ export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
   const verdicts: Record<string, unknown>[] = [];
   const receipts: Record<string, unknown>[] = [];
   try {
-    for (const [groupIndex, group] of groupItems(items, args.out, scratch).entries()) {
+    for (const [groupIndex, group] of groupItems(preflighted, args.out, scratch).entries()) {
       const groupSessionRoot = join(
         sessionsRoot,
         `group-${String(groupIndex + 1).padStart(4, "0")}-${chainIdentity(group.config).slice(0, 16)}`
@@ -123,49 +134,70 @@ function cachedChat(
   };
 }
 
-function groupItems(items: readonly ManifestQaItem[], out: string, scratch: string) {
+function groupItems(preflighted: readonly PreflightedManifestItem[], out: string, scratch: string) {
   const groups = new Map<string, { config: ReturnType<typeof bindConfig>; items: ManifestQaItem[] }>();
-  for (const item of items) {
-    const config = bindConfig(item, out, scratch);
+  for (const entry of preflighted) {
+    const config = bindConfig(entry, out, scratch);
     const key = chainIdentity(config);
     const group = groups.get(key);
-    if (group === undefined) groups.set(key, { config, items: [item] });
-    else group.items.push(item);
+    if (group === undefined) groups.set(key, { config, items: [entry.item] });
+    else group.items.push(entry.item);
   }
   return [...groups.values()];
 }
 
-function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
-  const raw = loadConfig(item);
-  const rawSnapshotPath = String(raw.snapshot_path);
-  assertNotHeldOut(rawSnapshotPath);
-  const current = readCurrentExtractionAuthorityRevision();
-  validateSuppliedConfigRevisionAndSchema(item, raw, current);
-  const snapshotPath = admitExistingRegularInputFile(rawSnapshotPath, "snapshot_path");
-  refuseOverlap(out, snapshotPath);
-  const sha256 = hashRegularFileNoFollow(snapshotPath);
-  if (Object.hasOwn(raw, "snapshot_sha256") && raw.snapshot_sha256 !== undefined && raw.snapshot_sha256 !== sha256) {
-    throw new AlayaError("CONFLICT", "snapshot_sha256 does not match snapshot file");
+function verifySameAdmittedInode(admitted: AdmittedRegularFile, label: string): void {
+  const current = admitExistingRegularInputFile(admitted.realPath, label);
+  if (current.realPath !== admitted.realPath || current.dev !== admitted.dev || current.ino !== admitted.ino) {
+    throw new AlayaError("CONFLICT", `inode changed after preflight for ${label}: ${admitted.realPath}`);
   }
+}
+
+function bindConfig(prepared: PreflightedManifestItem, out: string, scratch: string) {
+  const { item, rawConfig: raw, snapshot, preparation } = prepared;
+  const current = readCurrentExtractionAuthorityRevision();
+  verifySameAdmittedInode(snapshot, "snapshot_path");
+  refuseOverlap(out, snapshot.realPath);
+  const { sha256 } = snapshot;
   const digestDir = join(scratch, sha256);
   ensureContainedPhysicalDirectory(out, digestDir, "scratch snapshot digest directory", true);
   const copy = join(digestDir, "source-index.sqlite");
   assertNotHeldOut(copy);
   assertNoSymlinkOrHardLinkTarget(copy, "scratch snapshot copy");
   if (!existsSync(copy)) {
-    copyRegularFileNoFollow({ sourcePath: snapshotPath, targetPath: copy, expectedSha256: sha256 });
+    copyRegularFileNoFollow({ sourcePath: snapshot.realPath, targetPath: copy, expectedSha256: sha256 });
   } else if (hashRegularFileNoFollow(copy) !== sha256) {
     throw new AlayaError("CONFLICT", "scratch snapshot digest drifted");
   }
   if (!isPhysicalNamedPath(copy) || !isContainedPath(out, copy)) {
     throw new AlayaError("CONFLICT", `refusing uncontained scratch snapshot copy: ${copy}`);
   }
+
+  const rawSourceIndex = asPublicRecord(raw.source_index);
+  let boundSourceIndex = rawSourceIndex;
+  if (rawSourceIndex !== undefined && preparation !== undefined) {
+    verifySameAdmittedInode(preparation, "source_index.preparation_path");
+    const prepCopy = join(digestDir, "source-index-preparation.json");
+    assertNotHeldOut(prepCopy);
+    assertNoSymlinkOrHardLinkTarget(prepCopy, "scratch preparation copy");
+    if (!existsSync(prepCopy)) {
+      copyRegularFileNoFollow({ sourcePath: preparation.realPath, targetPath: prepCopy, expectedSha256: preparation.sha256 });
+    } else if (hashRegularFileNoFollow(prepCopy) !== preparation.sha256) {
+      throw new AlayaError("CONFLICT", "scratch preparation digest drifted");
+    }
+    if (!isPhysicalNamedPath(prepCopy) || !isContainedPath(out, prepCopy)) {
+      throw new AlayaError("CONFLICT", `refusing uncontained scratch preparation copy: ${prepCopy}`);
+    }
+    boundSourceIndex = { ...rawSourceIndex, preparation_path: prepCopy };
+  }
+
   return SemanticChainConfigSchema.parse({
     ...raw,
+    ...(boundSourceIndex === undefined ? {} : { source_index: boundSourceIndex }),
     ...(item.interpretation_clock === undefined ? {} : { interpretation_clock: item.interpretation_clock }),
     consumer_revision: current,
-    ...(raw.source_index === undefined ? { snapshot_path: copy, snapshot_sha256: sha256 } : {
-      snapshot_path: snapshotPath,
+    ...(rawSourceIndex === undefined ? { snapshot_path: copy, snapshot_sha256: sha256 } : {
+      snapshot_path: snapshot.realPath,
       snapshot_sha256: sha256,
       consumer_snapshot_path: copy
     })
@@ -263,12 +295,12 @@ function preflightManifestQaPaths(args: ManifestQaArgs): void {
   if (lstatSync(args.out, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
     throw new AlayaError("CONFLICT", `refusing symlink target for out directory: ${args.out}`);
   }
-  refuseOverlap(args.out, boundManifest);
+  refuseOverlap(args.out, boundManifest.realPath);
   for (const name of OUTPUT_ARTIFACT_NAMES) {
     const outChild = join(args.out, name);
     assertNotHeldOut(outChild);
     assertNoSymlinkOrHardLinkTarget(outChild, name);
-    if (sameExistingInode(outChild, boundManifest)) {
+    if (sameExistingInode(outChild, boundManifest.realPath)) {
       throw new AlayaError("CONFLICT", `output artifact ${name} shares inode with manifest`);
     }
     if (args.cacheSqlite !== undefined) {
@@ -285,7 +317,7 @@ function preflightManifestQaPaths(args: ManifestQaArgs): void {
       assertNoSymlinkOrHardLinkTarget(cacheCandidate, "cache-sqlite");
       const resolvedCache = resolveKernelPath(cacheCandidate);
       assertNoSymlinkOrHardLinkTarget(resolvedCache, "cache-sqlite");
-      if (canonicalPathsOverlap(resolvedCache, resolveKernelPath(boundManifest)) || sameExistingInode(cacheCandidate, boundManifest)) {
+      if (canonicalPathsOverlap(resolvedCache, boundManifest.realPath) || sameExistingInode(cacheCandidate, boundManifest.realPath)) {
         throw new AlayaError("CONFLICT", "completion cache overlaps manifest path");
       }
     }
@@ -347,23 +379,25 @@ function collectRawConfigInputPaths(item: ManifestQaItem, raw: Record<string, un
   return [...paths];
 }
 
-function validateAndCollectPreparationPaths(args: ManifestQaArgs, raw: Record<string, unknown>): void {
+function validateAndAdmitPreparationPath(
+  args: ManifestQaArgs,
+  raw: Record<string, unknown>
+): (AdmittedRegularFile & Readonly<{ readonly sha256: string }>) | undefined {
   const sourceIndex = asPublicRecord(raw.source_index);
-  if (typeof sourceIndex?.preparation_path === "string" && sourceIndex.preparation_path.length > 0) {
-    const prepPath = sourceIndex.preparation_path;
-    assertNotHeldOut(prepPath);
-    assertNoSymlinkOrHardLinkTarget(prepPath, "source_index.preparation_path");
-    if (lstatSync(prepPath, { throwIfNoEntry: false }) !== undefined) {
-      const boundPrepPath = admitExistingRegularInputFile(prepPath, "source_index.preparation_path");
-      validateInputPathAgainstOutAndCache(args, boundPrepPath);
-      const prep = asPublicRecord(readChainArtifact(boundPrepPath));
-      for (const nested of [prep?.snapshot_path, asPublicRecord(prep?.execution)?.cache_root]) {
-        if (typeof nested === "string" && nested.length > 0) {
-          validateInputPathAgainstOutAndCache(args, nested);
-        }
-      }
+  if (typeof sourceIndex?.preparation_path !== "string" || sourceIndex.preparation_path.length === 0) {
+    return undefined;
+  }
+  const prepPath = sourceIndex.preparation_path;
+  const boundPrep = admitExistingRegularInputFile(prepPath, "source_index.preparation_path");
+  validateInputPathAgainstOutAndCache(args, boundPrep.realPath);
+  const prepSha256 = hashRegularFileNoFollow(boundPrep.realPath);
+  const prep = asPublicRecord(readChainArtifact(boundPrep.realPath));
+  for (const nested of [prep?.snapshot_path, asPublicRecord(prep?.execution)?.cache_root]) {
+    if (typeof nested === "string" && nested.length > 0) {
+      validateInputPathAgainstOutAndCache(args, nested);
     }
   }
+  return { ...boundPrep, sha256: prepSha256 };
 }
 
 function validateInputPathAgainstOutAndCache(args: ManifestQaArgs, inputPath: string): void {
@@ -385,15 +419,25 @@ function validateInputPathAgainstOutAndCache(args: ManifestQaArgs, inputPath: st
   }
 }
 
-function preflightItemConfigPaths(args: ManifestQaArgs, item: ManifestQaItem): void {
+function preflightAndAdmitItemConfig(args: ManifestQaArgs, item: ManifestQaItem): PreflightedManifestItem {
   const raw = loadConfig(item);
   for (const inputPath of collectRawConfigInputPaths(item, raw)) {
     validateInputPathAgainstOutAndCache(args, inputPath);
   }
   validateSuppliedConfigRevisionAndSchema(item, raw, readCurrentExtractionAuthorityRevision());
-  const boundSnapshotPath = admitExistingRegularInputFile(String(raw.snapshot_path), "snapshot_path");
-  validateInputPathAgainstOutAndCache(args, boundSnapshotPath);
-  validateAndCollectPreparationPaths(args, raw);
+  const boundSnapshot = admitExistingRegularInputFile(String(raw.snapshot_path), "snapshot_path");
+  validateInputPathAgainstOutAndCache(args, boundSnapshot.realPath);
+  const snapshotSha256 = hashRegularFileNoFollow(boundSnapshot.realPath);
+  if (Object.hasOwn(raw, "snapshot_sha256") && raw.snapshot_sha256 !== undefined && raw.snapshot_sha256 !== snapshotSha256) {
+    throw new AlayaError("CONFLICT", "snapshot_sha256 does not match snapshot file");
+  }
+  const preparation = validateAndAdmitPreparationPath(args, raw);
+  return {
+    item,
+    rawConfig: raw,
+    snapshot: { ...boundSnapshot, sha256: snapshotSha256 },
+    ...(preparation === undefined ? {} : { preparation })
+  };
 }
 
 function refuseOverlap(out: string, targetPath: string): void {
