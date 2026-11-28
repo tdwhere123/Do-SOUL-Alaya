@@ -36,8 +36,8 @@ export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
   ensureContainedPhysicalDirectory(args.out, args.out, "out", false);
   const scratch = join(args.out, "_scratch_snapshots");
   const sessionsRoot = join(args.out, "_sessions");
-  ensureContainedPhysicalDirectory(args.out, scratch, "_scratch_snapshots", false);
-  ensureContainedPhysicalDirectory(args.out, sessionsRoot, "_sessions", false);
+  ensureContainedPhysicalDirectory(args.out, scratch, "_scratch_snapshots", true);
+  ensureContainedPhysicalDirectory(args.out, sessionsRoot, "_sessions", true);
   const cache = openCompletionCache(args.cacheSqlite);
   const answer = cachedChat(resolveQaChatConfig(), cache, args.usdCap, false);
   const judge = cachedChat(resolveQaJudgeChatConfig(), cache, args.usdCap, false);
@@ -64,7 +64,10 @@ export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
   } finally {
     writeOutputs(args.out, verdicts, receipts, cache.stats);
     cache.close();
-    rmSync(scratch, { recursive: true, force: true });
+    const scratchEntry = lstatSync(scratch, { throwIfNoEntry: false });
+    if (scratchEntry !== undefined && !scratchEntry.isSymbolicLink() && isPhysicalNamedPath(scratch) && isContainedPath(args.out, scratch)) {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   }
   return 0;
 }
@@ -137,17 +140,24 @@ function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
   const snapshotPath = String(raw.snapshot_path);
   assertNotHeldOut(snapshotPath);
   refuseOverlap(out, snapshotPath);
+  const current = readCurrentExtractionAuthorityRevision();
+  const existing = typeof raw.consumer_revision === "string" ? raw.consumer_revision : undefined;
+  if (existing !== undefined && existing !== current) {
+    throw new AlayaError("CONFLICT", "snapshot already binds a different consumer revision");
+  }
   const sha256 = hashRegularFileNoFollow(snapshotPath);
-  const copy = join(scratch, sha256, "source-index.sqlite");
+  const digestDir = join(scratch, sha256);
+  ensureContainedPhysicalDirectory(out, digestDir, "scratch snapshot digest directory", true);
+  const copy = join(digestDir, "source-index.sqlite");
+  assertNotHeldOut(copy);
+  assertNoSymlinkOrHardLinkTarget(copy, "scratch snapshot copy");
   if (!existsSync(copy)) {
     copyRegularFileNoFollow({ sourcePath: snapshotPath, targetPath: copy, expectedSha256: sha256 });
   } else if (hashRegularFileNoFollow(copy) !== sha256) {
     throw new AlayaError("CONFLICT", "scratch snapshot digest drifted");
   }
-  const current = readCurrentExtractionAuthorityRevision();
-  const existing = typeof raw.consumer_revision === "string" ? raw.consumer_revision : undefined;
-  if (existing !== undefined && existing !== current) {
-    throw new AlayaError("CONFLICT", "snapshot already binds a different consumer revision");
+  if (!isPhysicalNamedPath(copy) || !isContainedPath(out, copy)) {
+    throw new AlayaError("CONFLICT", `refusing uncontained scratch snapshot copy: ${copy}`);
   }
   return SemanticChainConfigSchema.parse({
     ...raw,
@@ -159,6 +169,20 @@ function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
       consumer_snapshot_path: copy
     })
   });
+}
+
+function inspectContainedTree(rootDir: string, dirPath: string, label: string): void {
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    const childPath = join(dirPath, entry.name);
+    assertNotHeldOut(childPath);
+    assertNoSymlinkOrHardLinkTarget(childPath, `${label}/${entry.name}`);
+    if (!isPhysicalNamedPath(childPath) || !isContainedPath(rootDir, childPath)) {
+      throw new AlayaError("CONFLICT", `refusing uncontained entry in ${label}: ${childPath}`);
+    }
+    if (entry.isDirectory()) {
+      inspectContainedTree(rootDir, childPath, `${label}/${entry.name}`);
+    }
+  }
 }
 
 function ensureContainedPhysicalDirectory(
@@ -173,14 +197,7 @@ function ensureContainedPhysicalDirectory(
     throw new AlayaError("CONFLICT", `refusing non-directory or symlink target for ${label}: ${targetDir}`);
   }
   if (inspectChildren && existing?.isDirectory() === true) {
-    for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
-      const childPath = join(targetDir, entry.name);
-      assertNotHeldOut(childPath);
-      assertNoSymlinkOrHardLinkTarget(childPath, `${label}/${entry.name}`);
-      if (!isPhysicalNamedPath(childPath) || !isContainedPath(rootDir, childPath)) {
-        throw new AlayaError("CONFLICT", `refusing uncontained entry in ${label}: ${childPath}`);
-      }
-    }
+    inspectContainedTree(rootDir, targetDir, label);
   }
   mkdirSync(targetDir, { recursive: true });
   if (!isPhysicalNamedPath(targetDir) || (targetDir !== rootDir && !isContainedPath(rootDir, targetDir))) {

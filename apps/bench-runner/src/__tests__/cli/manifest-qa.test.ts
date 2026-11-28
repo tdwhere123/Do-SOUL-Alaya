@@ -236,6 +236,26 @@ describe("manifest-qa CLI", () => {
         "manifest-qa", "--manifest", manifest, "--out", symlinkGroupOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
       ])).toBe(2);
       expect(readdirSync(externalTarget)).toEqual([]);
+
+      // Refuses symlinked _scratch_snapshots/<sha256> digest directory before copying snapshot or checking consumer_revision
+      const symlinkScratchOut = join(runRoot, "out-symlink-scratch");
+      const externalScratchSink = join(runRoot, "external-scratch-sink");
+      mkdirSync(join(symlinkScratchOut, "_scratch_snapshots"), { recursive: true });
+      mkdirSync(externalScratchSink, { recursive: true });
+      symlinkSync(externalScratchSink, join(symlinkScratchOut, "_scratch_snapshots", snapSha));
+      const badRevManifest = join(runRoot, "manifest-bad-rev.json");
+      writeFileSync(badRevManifest, JSON.stringify({
+        items: [{
+          question_id: "q-bad-rev",
+          question: QUESTION,
+          gold_answer: "A",
+          config: { ...f1.admitted.plan.config, consumer_revision: "stale-foreign-revision" }
+        }]
+      }));
+      expect(await runCli([
+        "manifest-qa", "--manifest", badRevManifest, "--out", symlinkScratchOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(2);
+      expect(readdirSync(externalScratchSink)).toEqual([]);
     } finally {
       if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
       if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;

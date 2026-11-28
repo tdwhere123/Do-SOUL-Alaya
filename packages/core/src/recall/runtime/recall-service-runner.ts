@@ -48,6 +48,7 @@ import {
   captureIndexPassageEnrichment,
   captureIndexPreviews,
   captureIndexSourceMetadata,
+  discardPreparedIndexState,
   issueRetainedIndex,
   stageIndexSourceValidation,
   stageIndexField,
@@ -213,7 +214,14 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
             const settled = await port.acknowledge!(
               preparationId, issued, captured, params.abortSignal, settledEnrichment, passageProjection
             );
-            if (settled !== undefined && executionReceipt !== undefined) Object.assign(executionReceipt, settled);
+            if (settled !== undefined && executionReceipt !== undefined) {
+              const verifiedTaskReceipt = executionReceipt.task_delivery_receipt;
+              Object.assign(
+                executionReceipt,
+                settled,
+                verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt }
+              );
+            }
           };
           discard = async () => { await port.discard!(preparationId); };
         }
@@ -246,7 +254,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       issueDeferred?.({ index: issued, previews: captured, metadata: sourceMetadata,
         ...(effectiveEnrichment === undefined ? {} : { passageEnrichment: effectiveEnrichment }) });
     };
-    const preAckDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
+    const settledDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
     const buildFinalTaskReceipt = (deliveryId: string | undefined, dir: typeof memberIndex) =>
       buildTaskDeliveryReceiptForExecution({
         input: governedRequest, index: encoded.index, selectionIndex: index, priorReceipt: executionReceipt?.task_delivery_receipt,
@@ -258,27 +266,27 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         ...(executionReceipt?.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: executionReceipt.verified_scope_certificate }),
         ...(executionReceipt?.verified_session === undefined ? {} : { verifiedSession: executionReceipt.verified_session })
       });
+    let finalTaskReceipt = executionReceipt?.task_delivery_receipt;
     if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
-      let preAckReceipt = buildFinalTaskReceipt(preAckDeliveryId, memberIndex);
-      if (preAckReceipt !== undefined && !preAckReceipt.within_wire_budget && memberIndex !== undefined) {
+      finalTaskReceipt = buildFinalTaskReceipt(settledDeliveryId, memberIndex);
+      if (finalTaskReceipt !== undefined && !finalTaskReceipt.within_wire_budget && memberIndex !== undefined) {
         memberIndex = undefined;
-        preAckReceipt = buildFinalTaskReceipt(preAckDeliveryId, undefined);
+        finalTaskReceipt = buildFinalTaskReceipt(settledDeliveryId, undefined);
       }
-      if (preAckReceipt !== undefined && !preAckReceipt.within_wire_budget) {
+      if (finalTaskReceipt !== undefined && !finalTaskReceipt.within_wire_budget) {
+        if (discard === undefined) discardPreparedIndexState(index);
         throw pageResourceRefusal({
           message: "Recall output budget cannot carry its required public envelope",
-          available_bytes: preAckReceipt.resource_vector.max_encoded_bytes,
-          required_bytes: preAckReceipt.resource_vector.wire_bytes
+          available_bytes: finalTaskReceipt.resource_vector.max_encoded_bytes,
+          required_bytes: finalTaskReceipt.resource_vector.wire_bytes
         });
       }
+      executionReceipt = { ...executionReceipt, task_delivery_receipt: finalTaskReceipt };
     }
     if (!params.defer_delivery) await acknowledge(encoded.index, previews);
-    const issuedDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
+    const issuedDeliveryId = settledDeliveryId ?? issuedDeliveryIdOf(index);
     if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
-      executionReceipt = {
-        ...executionReceipt,
-        task_delivery_receipt: buildFinalTaskReceipt(issuedDeliveryId, memberIndex)
-      };
+      executionReceipt = { ...executionReceipt, task_delivery_receipt: finalTaskReceipt };
     }
     return {
       ...encoded,

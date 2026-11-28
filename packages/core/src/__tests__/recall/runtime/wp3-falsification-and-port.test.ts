@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { performance } from "node:perf_hooks";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TaskDeliveryReceiptSchema,
   canonicalJson,
@@ -357,5 +358,80 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
     expect(`delivery_${preparedDeliveryId(receipt.request_digest, res.index)}`).toBe(receipt.delivery_id);
     expect(receipt.anytime_bounds).toMatchObject({ lower_bound_L: 2, upper_bound_U: 2, stop_reason: "optimal_exhausted", encoder_fit_verified: true });
     expect(receipt.resource_vector.provider_calls).toBe(0);
+
+    // Direct RecallService.recall finalizes and verifies the exact returned receipt BEFORE acknowledging delivery across all views
+    for (const view of ["full", "compact", "passage"] as const) {
+      let useLongFloats = false;
+      let tick = 0;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+        tick += 1;
+        return useLongFloats ? 100 + tick * 1.12345678901234 : 1;
+      });
+      try {
+        let ackCalls = 0;
+        let discardCalls = 0;
+        const measurePort: ConditionalFieldRecallPort = {
+          recall: async (input) => {
+            const transported = JSON.parse(JSON.stringify(input)) as typeof input;
+            const executed = runConditionalFieldRecallWithReceipt({ ...transported, readers: portReaders }, { issue: "defer" });
+            return JSON.parse(JSON.stringify({
+              preparation_id: `prep-measure-${view}`,
+              index: executed.index, previews: Object.fromEntries(captureIndexPreviews(executed.index, portReaders, WS)),
+              source_metadata: captureIndexSourceMetadata(executed.index),
+              ...(executed.delivery_id === undefined ? {} : { issued_delivery_id: executed.delivery_id }),
+              execution_receipt: executed.execution_receipt
+            })) as ReturnType<ConditionalFieldRecallPort["recall"]> extends Promise<infer R> ? R : never;
+          },
+          acknowledge: async () => { ackCalls += 1; },
+          discard: async () => { discardCalls += 1; }
+        };
+        const measureService = new RecallService({ ...createDependencies().dependencies, now: () => NOW, conditionalFieldPort: measurePort });
+        const intRes = await measureService.recall({
+          workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
+          pageBudget: 1, result_kind_view: "source_only", response_view: view,
+          task_evidence: { mode: "produce_only", contract, observations: [obs1] },
+          ...capableRecallConsumerDeclaration()
+        });
+        const intBytes = intRes.execution_receipt!.task_delivery_receipt!.resource_vector.wire_bytes;
+        const capBytes = intBytes + 4;
+
+        ackCalls = 0;
+        discardCalls = 0;
+        useLongFloats = false;
+        let preparationReturned = false;
+        const tightPort: ConditionalFieldRecallPort = {
+          recall: async (input) => {
+            const transported = JSON.parse(JSON.stringify(input)) as typeof input;
+            const { delivery_budget: _workerCap, ...workerInput } = transported;
+            void _workerCap;
+            const executed = runConditionalFieldRecallWithReceipt({ ...workerInput, readers: portReaders }, { issue: "defer" });
+            useLongFloats = true;
+            preparationReturned = true;
+            return JSON.parse(JSON.stringify({
+              preparation_id: `prep-tight-${view}`,
+              index: executed.index, previews: Object.fromEntries(captureIndexPreviews(executed.index, portReaders, WS)),
+              source_metadata: captureIndexSourceMetadata(executed.index),
+              ...(executed.delivery_id === undefined ? {} : { issued_delivery_id: executed.delivery_id }),
+              execution_receipt: executed.execution_receipt
+            })) as ReturnType<ConditionalFieldRecallPort["recall"]> extends Promise<infer R> ? R : never;
+          },
+          acknowledge: async () => { ackCalls += 1; },
+          discard: async () => { discardCalls += 1; }
+        };
+        const strictService = new RecallService({ ...createDependencies().dependencies, now: () => NOW, conditionalFieldPort: tightPort });
+        await expect(strictService.recall({
+          workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
+          pageBudget: 1, result_kind_view: "source_only", response_view: view,
+          delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: capBytes },
+          task_evidence: { mode: "produce_only", contract, observations: [obs1] },
+          ...capableRecallConsumerDeclaration()
+        } as never)).rejects.toThrow("Recall output budget cannot carry its required public envelope");
+        expect(preparationReturned).toBe(true);
+        expect(ackCalls).toBe(0);
+        expect(discardCalls).toBe(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    }
   });
 });

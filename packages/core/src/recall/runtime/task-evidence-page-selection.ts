@@ -316,7 +316,12 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       garden_enqueue: 0, open_actions_taken: effectiveTaskEvidence.session?.steps_taken ?? 0
     }
   });
-  return reconcileAttachedReceiptWireBudget(deliveredPayload, baseReceipt, budget.max_encoded_bytes);
+  const reconciled = reconcileAttachedReceiptWireBudget(deliveredPayload, baseReceipt, budget.max_encoded_bytes);
+  if (passage !== undefined && reconciled.within_wire_budget) {
+    const renderedBytes = Buffer.byteLength(renderPassageRecallText({ ...passage, task_delivery_receipt: reconciled }), "utf8");
+    if (renderedBytes > budget.max_encoded_bytes) return { ...reconciled, within_wire_budget: false };
+  }
+  return reconciled;
 }
 
 function buildCandidateInfos(
