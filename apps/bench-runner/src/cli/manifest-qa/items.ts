@@ -1,8 +1,71 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { AlayaError } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { isAbstentionQuestionId } from "../../diagnostics/abstention.js";
 import type { ManifestQaArgs } from "./args.js";
+import { assertNotHeldOut } from "./held-out.js";
+
+export function readAdmittedRegularUtf8File(rawPath: string, label: string): Readonly<{ realPath: string; text: string }> {
+  assertNotHeldOut(rawPath);
+  const rawEntry = lstatSync(rawPath, { throwIfNoEntry: false });
+  if (rawEntry?.isSymbolicLink() === true) {
+    throw new AlayaError("CONFLICT", `refusing symlink target for ${label}: ${rawPath}`);
+  }
+  if (rawEntry !== undefined && !rawEntry.isDirectory() && rawEntry.nlink > 1) {
+    throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${rawPath}`);
+  }
+  let realPath: string;
+  try {
+    realPath = realpathSync(rawPath);
+  } catch {
+    throw new AlayaError("VALIDATION", `missing or unreadable ${label}: ${rawPath}`);
+  }
+  assertNotHeldOut(realPath);
+  const fd = openSync(realPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new AlayaError("VALIDATION", `${label} is not a regular file: ${realPath}`);
+    }
+    if (st.nlink > 1) {
+      throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${realPath}`);
+    }
+    return { realPath, text: readFileSync(fd, "utf8") };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function admitExistingRegularInputFile(rawPath: string, label: string): string {
+  assertNotHeldOut(rawPath);
+  const rawEntry = lstatSync(rawPath, { throwIfNoEntry: false });
+  if (rawEntry?.isSymbolicLink() === true) {
+    throw new AlayaError("CONFLICT", `refusing symlink target for ${label}: ${rawPath}`);
+  }
+  if (rawEntry !== undefined && !rawEntry.isDirectory() && rawEntry.nlink > 1) {
+    throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${rawPath}`);
+  }
+  let realPath: string;
+  try {
+    realPath = realpathSync(rawPath);
+  } catch {
+    throw new AlayaError("VALIDATION", `missing or unreadable ${label}: ${rawPath}`);
+  }
+  assertNotHeldOut(realPath);
+  const fd = openSync(realPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new AlayaError("VALIDATION", `${label} is not a regular file: ${realPath}`);
+    }
+    if (st.nlink > 1) {
+      throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${realPath}`);
+    }
+    return realPath;
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export const MANIFEST_COHORTS = ["panel24", "lme60", "locomo60"] as const;
 
@@ -24,7 +87,8 @@ export interface ManifestQaItem {
 }
 
 export function loadManifestItems(args: ManifestQaArgs): ManifestQaItem[] {
-  const parsed = JSON.parse(readFileSync(args.manifest, "utf8")) as unknown;
+  const { text } = readAdmittedRegularUtf8File(args.manifest, "manifest");
+  const parsed = JSON.parse(text) as unknown;
   const record = asPublicRecord(parsed);
   if (record === undefined) throw new Error("manifest must be a JSON object");
   const selected = new Set(args.cohorts ?? presentCohorts(record));
@@ -93,7 +157,7 @@ function parseItem(value: unknown, cohort: string, index: number): ManifestQaIte
     ...(asString(record.run_id) === undefined ? {} : { run_id: asString(record.run_id) }),
     ...(asString(record.chain_config_path) === undefined
       ? {}
-      : { chain_config_path: resolve(asString(record.chain_config_path)!) }),
+      : { chain_config_path: asString(record.chain_config_path)! }),
     ...(config === undefined ? {} : { config })
   };
 }
@@ -102,8 +166,7 @@ function snapshotPathOf(
   record: Record<string, unknown>,
   config: Record<string, unknown> | undefined
 ): string | undefined {
-  const path = asString(record.snapshot_path) ?? asString(config?.snapshot_path);
-  return path === undefined ? undefined : resolve(path);
+  return asString(record.snapshot_path) ?? asString(config?.snapshot_path);
 }
 
 function asString(value: unknown): string | undefined {

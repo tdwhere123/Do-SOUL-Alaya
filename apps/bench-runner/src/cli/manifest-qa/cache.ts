@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import Database from "better-sqlite3";
 import { AlayaError, canonicalJson } from "@do-soul/alaya-protocol";
-import { assertNotHeldOut } from "./held-out.js";
+import { assertNotHeldOut, resolveKernelPath } from "./held-out.js";
 
 export interface CompletionCacheUsage {
   prompt_tokens: number;
@@ -51,15 +51,17 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
   if (path === undefined) return memoryCache(stats);
   for (const candidate of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
     assertNotHeldOut(candidate);
-    const entry = lstatSync(candidate, { throwIfNoEntry: false });
-    if (entry?.isSymbolicLink() === true) {
-      throw new AlayaError("CONFLICT", `refusing symlink completion cache path: ${candidate}`);
-    }
-    if (entry !== undefined && !entry.isDirectory() && entry.nlink > 1) {
-      throw new AlayaError("CONFLICT", `refusing hard-linked completion cache path: ${candidate}`);
+    for (const target of [candidate, resolveKernelPath(candidate)]) {
+      const entry = lstatSync(target, { throwIfNoEntry: false });
+      if (entry?.isSymbolicLink() === true) {
+        throw new AlayaError("CONFLICT", `refusing symlink completion cache path: ${target}`);
+      }
+      if (entry !== undefined && !entry.isDirectory() && entry.nlink > 1) {
+        throw new AlayaError("CONFLICT", `refusing hard-linked completion cache path: ${target}`);
+      }
     }
   }
-  const db = new Database(path);
+  const db = new Database(resolveKernelPath(path));
   db.exec(CREATE_SQL);
   const select = db.prepare(
     "SELECT content FROM bench_qa_completion_cache WHERE cache_key = ?"

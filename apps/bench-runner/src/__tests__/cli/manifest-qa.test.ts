@@ -152,12 +152,63 @@ describe("manifest-qa items and held-out", () => {
     expect(await runCli(["manifest-qa", "--manifest", nestedHeldManifest, "--out", outDir])).toBe(2);
     expect(existsSync(outDir)).toBe(false);
 
-    // Rejects hard-linked --cache-sqlite without mutating the target file
+    // Rejects hard-linked --cache-sqlite, chain_config_path, and snapshot_path without mutating target files
     const hardLinkedCache = join(root, "hardlinked-cache.sqlite");
     linkSync(cleanSnap, hardLinkedCache);
     expect(() => openCompletionCache(hardLinkedCache)).toThrow(/hard-linked/);
     expect(await runCli(["manifest-qa", "--manifest", cleanManifest, "--out", outDir, "--cache-sqlite", hardLinkedCache])).toBe(2);
+    expect(await runCli(["manifest-qa", "--manifest", cleanManifest, "--out", outDir])).toBe(2);
     expect(readFileSync(cleanSnap, "utf8")).toBe("immutable-snapshot-bytes");
+
+    const singleSnap = join(root, "single-snap.sqlite");
+    writeFileSync(singleSnap, "single-snapshot-bytes");
+    const realChainCfg = join(root, "real-chain.json");
+    writeFileSync(realChainCfg, JSON.stringify({ snapshot_path: singleSnap }));
+    const hardLinkedChainCfg = join(root, "hardlinked-chain.json");
+    linkSync(realChainCfg, hardLinkedChainCfg);
+    const hardLinkCfgManifest = join(root, "manifest-hl-cfg.json");
+    writeFileSync(hardLinkCfgManifest, JSON.stringify({
+      items: [{ question_id: "q-hl-cfg", question: "Q?", gold_answer: "A", chain_config_path: hardLinkedChainCfg }]
+    }));
+    expect(await runCli(["manifest-qa", "--manifest", hardLinkCfgManifest, "--out", outDir])).toBe(2);
+    expect(existsSync(outDir)).toBe(false);
+
+    // Rejects symlink/../file parent divergence where path.resolve would point to a benign decoy while kernel opens held-out
+    const heldSub = join(hiddenHeldOut, "nested", "leaf");
+    mkdirSync(heldSub, { recursive: true });
+    writeFileSync(join(hiddenHeldOut, "nested", "secret-prep.json"), JSON.stringify({ snapshot_path: singleSnap }));
+    const decoyDir = join(root, "decoy-holder");
+    mkdirSync(decoyDir, { recursive: true });
+    writeFileSync(join(decoyDir, "secret-prep.json"), JSON.stringify({ snapshot_path: singleSnap }));
+    symlinkSync(heldSub, join(decoyDir, "hop"));
+    const symDotDotPath = `${join(decoyDir, "hop")}/../secret-prep.json`;
+    expect(() => assertNotHeldOut(symDotDotPath)).toThrow(/held-out/);
+
+    // Also binds preparation_path preflight and read to the same kernel-resolved file when symlink/.. redirects into outDir
+    const overlapOutDir = join(root, "overlap-out");
+    mkdirSync(join(overlapOutDir, "sub"), { recursive: true });
+    writeFileSync(join(overlapOutDir, "prep.json"), JSON.stringify({ snapshot_path: singleSnap }));
+    writeFileSync(join(decoyDir, "prep.json"), JSON.stringify({ snapshot_path: singleSnap }));
+    symlinkSync(join(overlapOutDir, "sub"), join(decoyDir, "out-hop"));
+    const overlapPrepManifest = join(root, "manifest-overlap-prep.json");
+    writeFileSync(overlapPrepManifest, JSON.stringify({
+      items: [{
+        question_id: "q-ov-prep",
+        question: "Q?",
+        gold_answer: "A",
+        config: {
+          snapshot_path: singleSnap,
+          source_index: {
+            cache_root: join(root, "si-clean"),
+            model_id: "m",
+            source_scope: "shared",
+            preparation_path: `${join(decoyDir, "out-hop")}/../prep.json`,
+            index: { vector_dimension: 3, entry_count: 0 }
+          }
+        }
+      }]
+    }));
+    expect(await runCli(["manifest-qa", "--manifest", overlapPrepManifest, "--out", overlapOutDir])).toBe(2);
   });
 });
 
