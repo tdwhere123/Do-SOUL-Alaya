@@ -16,7 +16,9 @@ import {
   SoulMemorySearchCompactResponseSchema,
   SoulMemorySearchRequestSchema,
   SoulMemorySearchResponseSchema,
+  SoulOpenPointerResponseSchema,
   SoulRecallPassageResponseSchema,
+  renderPassageRecallText,
   type GroundedObservation,
   type HostSpanCatalog,
   type SourceExposureDescriptor,
@@ -592,10 +594,21 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
     const turn1Text = "Voucher batch date is 2026-09-14 with finalized count confirmation.";
     await withIndexedSources([
       { id: "host-session:split-conv:r0", text: turn0Text, eventTime: "2026-09-10T10:00:00Z", vector: [1, 0, 0] },
-      { id: "host-session:split-conv:r1", text: turn1Text, eventTime: "2026-09-14T10:00:00Z", vector: [0, 1, 0] }
+      { id: "host-session:split-conv:r1", text: turn1Text, eventTime: "2026-09-14T10:00:00Z", vector: [0, 1, 0], indexed: false }
     ], async (fixture) => {
       const target0 = fixture.targets.find((t) => t.source_id === "host-session:split-conv:r0")!;
-      const target1 = fixture.targets.find((t) => t.source_id === "host-session:split-conv:r1")!;
+      const allRecords = new SqliteFieldSourceRecordRepo(fixture.database, fieldContractSha256).listByWorkspace(WS);
+      const target1Row = allRecords.find((r) => r.source_id === "host-session:split-conv:r1")!;
+      const target1 = {
+        target: {
+          workspace_id: WS,
+          root_kind: "source_record" as const,
+          root_id: target1Row.record_id,
+          source_version: target1Row.source_version,
+          content_digest: target1Row.content_digest,
+          evidence_object_id: null
+        }
+      };
       const insertMsg = fixture.database.connection.prepare(
         `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
          VALUES (?, 'split-conv', ?, ?, 'session', 'split-conv', 'user', 'complete', 'original_bytes', ?, ?, 'run-split', 'test', ?, NULL, ?, ?)`
@@ -622,7 +635,15 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
       });
 
       const exp0 = exposureForTarget(target0, turn0Text);
-      const exp1 = exposureForTarget(target1, turn1Text);
+      const exp1: SourceExposureDescriptor = {
+        workspace_id: WS,
+        root_id: target1.target.root_id,
+        source_version: target1.target.source_version,
+        content_digest: target1.target.content_digest,
+        start_byte: 0,
+        end_byte: Buffer.byteLength(turn1Text, "utf8"),
+        text: turn1Text
+      };
       const obs0 = admitMeasureObservation({
         catalog: catalogForSubspans(exp0, ["initial batch voucher"]),
         observationId: "obs-split-0", subspan: "initial batch voucher", taskRevision: "rev-split-1",
@@ -653,7 +674,7 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
           scope_class: "project",
           dimension: null,
           domain_tags: null,
-          max_results: 1,
+          max_results: 2,
           response_view: "passage",
           task_evidence: {
             mode: "select",
@@ -666,42 +687,54 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
             max_observation_steps: 0
           }
         };
-        // With max_observation_steps = 0 and max_results = 1: stops cleanly at budget_exhausted
+        // Initial Page 1 nominates only 1 matching root even with max_results = 2 -> stops at budget_exhausted
         const zeroStepsRaw = await callSoulRecall(client, zeroStepArgs, getLastErr);
         const zeroSteps = SoulRecallPassageResponseSchema.parse(zeroStepsRaw);
         expect(zeroSteps.items).toHaveLength(1);
         expect(zeroSteps.task_delivery_receipt?.execution_status).toBe("budget_exhausted");
         expect(zeroSteps.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
 
-        // With max_observation_steps = 3: executes bounded adjacent/directory step and delivers BOTH witnesses joined
-        const multiStepRaw = await callSoulRecall(client, {
-          ...capableRecallConsumerDeclaration(),
-          query: "Harbor Labs initial batch voucher",
-          scope_class: "project",
-          dimension: null,
-          domain_tags: null,
+        // Requesting max_results = 1 strictly honors the page slot ceiling even with max_observation_steps = 3
+        const cappedOneRaw = await callSoulRecall(client, {
+          ...zeroStepArgs,
           max_results: 1,
-          response_view: "passage",
-          task_evidence: {
-            mode: "select",
-            contract,
-            observations: [obs0, obs1],
-            equality_edges: [{
-              edge_id: "eq-split-voucher", left_observation_id: obs0.observation_id, right_observation_id: obs1.observation_id,
-              supporting_spans: [obs0.mention_span, obs1.mention_span], epistemic_status: "structural_exact"
-            }],
-            max_observation_steps: 3
-          }
+          task_evidence: { ...zeroStepArgs.task_evidence, max_observation_steps: 3 }
+        }, getLastErr);
+        const cappedOne = SoulRecallPassageResponseSchema.parse(cappedOneRaw);
+        expect(cappedOne.items.length).toBeLessThanOrEqual(1);
+        expect(cappedOne.task_delivery_receipt?.resource_vector.delivered_slot_count).toBeLessThanOrEqual(1);
+
+        // With max_results = 2 and max_observation_steps = 3: bounded step discovers r1, repacks within page_budget, and aligns delivery handles
+        const multiStepRaw = await callSoulRecall(client, {
+          ...zeroStepArgs,
+          max_results: 2,
+          task_evidence: { ...zeroStepArgs.task_evidence, max_observation_steps: 3 }
         }, getLastErr);
         const multiStep = SoulRecallPassageResponseSchema.parse(multiStepRaw);
         const receipt = multiStep.task_delivery_receipt!;
         expect(multiStep.items).toHaveLength(2);
         expect(receipt.resource_vector.open_actions_taken).toBeGreaterThanOrEqual(1);
+        expect(receipt.resource_vector.work_units_spent).toBeGreaterThan(
+          zeroSteps.task_delivery_receipt!.resource_vector.work_units_spent
+        );
         expect(receipt.dropped_or_stale_observation_ids).toEqual([]);
         expect(receipt.recoverable_observation_ids).toEqual(["obs-split-0", "obs-split-1"]);
         expect(receipt.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
         expect(receipt.scope_status).toBe("exhausted_under_contract");
         expect(receipt.semantic_status).toBe("certified_complete");
+
+        // Post-repack delivery_id + newly acquired label open cleanly via soul.open_pointer
+        const secondItem = multiStep.items[1]!;
+        if (secondItem.kind !== "source_passage" || secondItem.label === undefined) {
+          throw new Error("Expected second repacked item to carry source_passage label");
+        }
+        const openResult = await client.callTool({
+          name: "soul.open_pointer",
+          arguments: { delivery_id: multiStep.delivery_id, label: secondItem.label }
+        });
+        expect(openResult.isError).toBeUndefined();
+        const opened = SoulOpenPointerResponseSchema.parse((openResult.structuredContent as { output: unknown }).output);
+        expect(opened.content.content).toContain("Voucher batch date");
       });
     });
   }, 30_000);
@@ -782,5 +815,48 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
       expect(r.evidence_synthesis?.extensive_sums[0]?.lower_bound).toBe(50);
       expect(r.evidence_synthesis?.extensive_sums[0]?.upper_bound).toBe(50);
     }
+  }, 30_000);
+
+  it("Case 6: accounts for serialized task_delivery_receipt and rendered footer within passage max_encoded_bytes", async () => {
+    const t1Text = `Anchor project spend is 45 EUR for final passage framing check.`;
+    await withIndexedSources([{ id: "src-budget-1", text: t1Text, vector: [1, 0, 0] }], async (fixture) => {
+      const target1 = fixture.targets.find((t) => t.source_id === "src-budget-1")!;
+      const exp1 = exposureForTarget(target1, t1Text);
+      const obs1 = admitMeasureObservation({
+        catalog: catalogForSubspans(exp1, ["45 EUR"]),
+        observationId: "obs-budget-1", subspan: "45 EUR", taskRevision: "rev-budget-1",
+        canonicalKey: "budget-anchor", measureValue: 45, measureUnit: "EUR"
+      });
+      const workerClient = await fixture.openClient();
+      await withMcpClient(fixture.database, workerClient, async (client, getLastErr) => {
+        const raw = await callSoulRecall(client, {
+          ...capableRecallConsumerDeclaration(),
+          query: "Anchor project spend 45 EUR",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 2,
+          response_view: "passage",
+          task_evidence: {
+            mode: "select",
+            contract: makeContract({
+              task_revision: "rev-budget-1",
+              objective: { kind: "exact_count" },
+              declared_scope: { domain_id: "budget-domain", scope_kind: "open_corpus" },
+              query_tokens: ["Anchor", "project", "spend"]
+            }),
+            observations: [obs1]
+          }
+        }, getLastErr);
+        const parsed = SoulRecallPassageResponseSchema.parse(raw);
+        const receipt = parsed.task_delivery_receipt!;
+        const serializedBytes = Buffer.byteLength(JSON.stringify(parsed), "utf8");
+        const renderedBytes = Buffer.byteLength(renderPassageRecallText(parsed), "utf8");
+        expect(receipt.within_wire_budget).toBe(true);
+        expect(receipt.resource_vector.wire_bytes).toBe(serializedBytes);
+        expect(serializedBytes).toBeLessThanOrEqual(receipt.resource_vector.max_encoded_bytes);
+        expect(renderedBytes).toBeLessThanOrEqual(receipt.resource_vector.max_encoded_bytes);
+      });
+    });
   }, 30_000);
 });

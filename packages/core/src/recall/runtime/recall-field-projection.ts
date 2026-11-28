@@ -28,7 +28,7 @@ import { continuationConsumerIdentity } from "./recall-consumer-compatibility.js
 import { CoreError } from "../../shared/errors.js";
 import { sourceDeliveryConditions } from "./source-delivery-prefix.js";
 import { prepareInitialPageDeltaPacking } from "./page-delta-packing.js";
-import { recordIndexTaskSelection, selectTaskEvidencePageOrder } from "./task-evidence-page-selection.js";
+import { measureTaskDeliveryReceiptOverhead, recordIndexTaskSelection, selectTaskEvidencePageOrder } from "./task-evidence-page-selection.js";
 
 const RESULT_VERSION = ORDINARY_NATIVE_FIELD_RESULT_VERSION;
 
@@ -210,6 +210,9 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
       fitted = context.cost.time("index", () => fitProjectedRecallPage({ index: indexForFit,
         previews: candidate.payload.previews, metadata: candidate.payload.sourceMetadata,
         request: current.input, request_digest: context.requestDigest, meter,
+        ...(current.input.task_evidence === undefined ? {} : {
+          receipt_headroom_bytes: (wire) => measureTaskDeliveryReceiptOverhead(current.input, wire, context.requestDigest)
+        }),
         ...(firstMessageOnly ? { first_recorded_message_only: true } : {}) }));
     } finally {
       context.cost.add("index", { budget_work: meter.spentWork, charged_retained_bytes: meter.spentBytes });

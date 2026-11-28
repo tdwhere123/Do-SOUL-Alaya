@@ -98,13 +98,7 @@ export function readContainerInventoryManifest(
       return verifyRootIdsAsPins(records, workspaceId, currentIds, authorizedScopes, proposedPins, domainId, rowsRead, bytesRead);
     }
 
-    if (proposedPins === undefined || proposedPins.length === 0) {
-      return fail("unavailable", "no_verified_container_manifest");
-    }
-    if (proposedPins.some((p) => p.workspace_id !== workspaceId)) {
-      return fail("open", "cross_workspace_pin_rejected");
-    }
-    return verifyRootIdsAsPins(records, workspaceId, proposedPins.map((p) => p.root_id), authorizedScopes, proposedPins, domainId, rowsRead, bytesRead);
+    return fail("open", "container_not_found");
   })();
 }
 
@@ -154,9 +148,11 @@ function verifyRootIdsAsPins(
 }
 
 function pinsMatch(actual: readonly ScopeInventoryPin[], proposed: readonly ScopeInventoryPin[]): boolean {
-  if (actual.length !== proposed.length) return false;
-  const set = new Set(actual.map((p) => `${p.workspace_id}\0${p.root_id}\0${p.source_version}\0${p.content_digest}\0${p.byte_length}`));
-  return proposed.every((p) => set.has(`${p.workspace_id}\0${p.root_id}\0${p.source_version}\0${p.content_digest}\0${p.byte_length}`));
+  const key = (p: ScopeInventoryPin): string => `${p.workspace_id}\0${p.root_id}\0${p.source_version}\0${p.content_digest}\0${p.byte_length}`;
+  const actualSet = new Set(actual.map(key));
+  const proposedSet = new Set(proposed.map(key));
+  if (proposedSet.size !== proposed.length || proposedSet.size !== actualSet.size) return false;
+  return [...proposedSet].every((k) => actualSet.has(k));
 }
 
 function escapeLike(value: string): string {

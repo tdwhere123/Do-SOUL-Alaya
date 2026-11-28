@@ -14,6 +14,7 @@ import {
   bindIssuedDeliveryId,
   type EmittedRevisions,
   issuedDeliveryIdOf,
+  prepareFieldCommit,
   replayIssuedDelivery,
   rememberIssuedDelivery,
   retainCommittedRevisions,
@@ -32,6 +33,7 @@ const INDEX_SOURCE_METADATA = new WeakMap<InformationIndex, Readonly<Record<stri
 const INDEX_PASSAGE_ENRICHMENT = new WeakMap<InformationIndex, Readonly<Record<string, import("./passage-match-enrichment.js").PassageItemEnrichment>>>();
 const PENDING_ISSUE = new WeakMap<InformationIndex, PendingIssuedDelivery>();
 const PREPARED_FIELD = new WeakMap<InformationIndex, () => void>();
+const PREPARED_FIELD_REBIND = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => void>();
 const PREPARED_BYTES = new WeakMap<InformationIndex, number>();
 const PREPARED_WORKSPACE = new WeakMap<InformationIndex, string>();
 const PREPARED_DEADLINE = new WeakMap<InformationIndex, number>();
@@ -107,6 +109,7 @@ function releasePreparation(retained: InformationIndex): void {
   // Settled retry records retain the result, never the source-reader or field
   // preparation closures. WeakMap values otherwise remain live through index.
   PREPARED_FIELD.delete(retained);
+  PREPARED_FIELD_REBIND.delete(retained);
   VALIDATE_SOURCE.delete(retained);
   PENDING_ISSUE.delete(retained);
   PREPARED_BYTES.delete(retained);
@@ -120,11 +123,24 @@ export function stageIndexSourceValidation(index: InformationIndex, validate: ()
 }
 
 export function stageIndexField(index: InformationIndex, commit: () => void, state: FieldEngineState,
-  request: ConditionalFieldRecallRequest, deadline: number): void {
+  request: ConditionalFieldRecallRequest, deadline: number, executionKey?: string): void {
   PREPARED_FIELD.set(index, () => {
     if (Date.now() >= deadline) throw new CoreError("CONFLICT", "Recall preparation expired");
     commit();
   });
+  if (executionKey !== undefined) {
+    PREPARED_FIELD_REBIND.set(index, (nextIndex) => {
+      const progress = state.projection_progress;
+      const updatedState: FieldEngineState = progress === undefined ? state : (() => {
+        const merged = mergeCommittedRevisions(progress.delivered_entries, nextIndex.entries, progress.revision_ratchet);
+        const retained = retainCommittedRevisions(progress, merged, false, progress.delivered_products, progress.revision_allocator);
+        return { ...state, projection_progress: retained.progress };
+      })();
+      const nextCommit = prepareFieldCommit(updatedState, nextIndex.continuation ?? request.continuation ?? null,
+        nextIndex, executionKey, request.workspace_id, deadline);
+      stageIndexField(nextIndex, nextCommit, updatedState, request, deadline, executionKey);
+    });
+  }
   PREPARED_BYTES.set(index, Math.max(PREPARED_BYTES.get(index) ?? 0, recallRetentionBytes({ state, request })));
   PREPARED_WORKSPACE.set(index, request.workspace_id);
   PREPARED_DEADLINE.set(index, deadline);
@@ -211,8 +227,15 @@ export function transferPreparedIndexState(fromIndex: InformationIndex, toIndex:
   if (fromIndex === toIndex) return;
   const pending = PENDING_ISSUE.get(fromIndex);
   if (pending !== undefined) { PENDING_ISSUE.set(toIndex, pending); PENDING_ISSUE.delete(fromIndex); }
-  const field = PREPARED_FIELD.get(fromIndex);
-  if (field !== undefined) { PREPARED_FIELD.set(toIndex, field); PREPARED_FIELD.delete(fromIndex); }
+  const rebind = PREPARED_FIELD_REBIND.get(fromIndex);
+  if (rebind !== undefined) {
+    rebind(toIndex);
+    PREPARED_FIELD.delete(fromIndex);
+    PREPARED_FIELD_REBIND.delete(fromIndex);
+  } else {
+    const field = PREPARED_FIELD.get(fromIndex);
+    if (field !== undefined) { PREPARED_FIELD.set(toIndex, field); PREPARED_FIELD.delete(fromIndex); }
+  }
   const validate = VALIDATE_SOURCE.get(fromIndex);
   if (validate !== undefined) { VALIDATE_SOURCE.set(toIndex, validate); VALIDATE_SOURCE.delete(fromIndex); }
   const bytes = PREPARED_BYTES.get(fromIndex);

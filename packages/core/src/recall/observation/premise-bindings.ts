@@ -13,14 +13,13 @@ function readBinding(bindings: Readonly<VariableBindings> | undefined, key: stri
   return bindings !== undefined && Object.hasOwn(bindings, key) ? bindings[key] : undefined;
 }
 
-const UNBOUND_VALUE = /^(?:[?*_-]+|\?[^\s]+|\$[a-z_-][\w-]*|<[^>]+>|unknown|unbound|none|placeholder|null|undefined|n\/a)$/iu;
 const SCOPE_KEYS = new Set(["scope", "domain", "jurisdiction", "domain_scope"]);
 
 export function readJoinDomainValue(bindings: Readonly<VariableBindings> | undefined, key: string): string | undefined {
   const raw = readBinding(bindings, key);
   if (raw === undefined) return undefined;
   const norm = normalizeBindingValue(raw);
-  return norm.length === 0 || norm === normalizeBindingValue(key) || UNBOUND_VALUE.test(norm) ? undefined : norm;
+  return norm.length === 0 ? undefined : norm;
 }
 
 function conflictingKeys(premise: BoundPremise, goal: PremiseGoal): readonly string[] {

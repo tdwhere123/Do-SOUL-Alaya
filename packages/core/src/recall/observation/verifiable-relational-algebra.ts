@@ -1,8 +1,9 @@
 import {
   canonicalJson, compareObservationInstants, normalizeObservationInstantToUtc,
-  type TaskContract,
+  type PremiseGuardExpr, type TaskContract,
   type GroundedObservation, type PremiseGoal, type RelationalJoinSummary, type SynthesizedComponentSummary, type VariableBindings
 } from "@do-soul/alaya-protocol";
+import { evalGuard, evalGuard3, prepareGuardWorldModel, type GuardWorldModel } from "./guard-model.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 
@@ -35,7 +36,11 @@ export function mergeConsistentBindings(observations: readonly GroundedObservati
   return Object.fromEntries(consistent);
 }
 
-export function summarizePremiseJoin(contract: TaskContract, components: readonly RelationalComponent[]) {
+export function summarizePremiseJoin(
+  contract: TaskContract,
+  components: readonly RelationalComponent[],
+  guardModel?: GuardWorldModel
+) {
   const goals = contract.premise_goals ?? [];
   if (goals.length === 0) return null;
   const counts = new Map<string, number>();
@@ -66,7 +71,7 @@ export function summarizePremiseJoin(contract: TaskContract, components: readonl
     .map(({ component_id, status, bindings, missing_vars }) => ({
       goal_id: relation.goal_id, component_id, status, bindings, ...(missing_vars === undefined ? {} : { missing_vars })
     })));
-  const endpointProjection = resolveGoalDayRange(contract, relations, matched, components);
+  const endpointProjection = resolveGoalDayRange(contract, relations, matched, components, guardModel);
   const dayRange = endpointProjection.range;
   const summary: RelationalJoinSummary = {
     goal_satisfaction: goalSatisfaction, joined_bindings: matched, partial_bindings: partialBindings,
@@ -96,7 +101,7 @@ type EndpointRow = Readonly<{
 
 function resolveGoalDayRange(
   contract: TaskContract, relations: readonly GoalRelation[], matched: readonly Bindings[],
-  components: readonly RelationalComponent[]
+  components: readonly RelationalComponent[], guardModel?: GuardWorldModel
 ): Readonly<{ range: readonly [number, number] | null; alternatives: readonly EndpointAlternative[] }> {
   const goals = contract.premise_goals ?? [], endpoints = selectEndpointGoals(goals);
   if (endpoints === null) return { range: null, alternatives: [] };
@@ -106,8 +111,10 @@ function resolveGoalDayRange(
   const starts = endpointRows(startGoal, startVars, contract, components);
   const ends = endpointRows(endGoal, endVars, contract, components);
   const shared = startVars.filter((key) => endVars.includes(key));
-  const witnessedRemainder = joinWitnessedRelations(relations.filter(({ goal_id }) =>
-    goal_id !== startGoal.goal_id && goal_id !== endGoal.goal_id));
+  const remainderRelations = relations.filter(({ goal_id }) =>
+    goal_id !== startGoal.goal_id && goal_id !== endGoal.goal_id);
+  const witnessedRemainder = joinWitnessedRelations(remainderRelations);
+  const obsById = new Map(components.flatMap(({ viable }) => viable.map((obs) => [obs.observation_id, obs] as const)));
   let confirmedRange: readonly [number, number] | null = null;
   const alternatives: EndpointAlternative[] = [];
   for (const start of starts) {
@@ -117,14 +124,17 @@ function resolveGoalDayRange(
       const bindings = { ...start.bindings, ...end.bindings };
       const range = orderedDayRange(start.interval, end.interval);
       if (range === null) continue;
+      const bindingsCompatible = (assignment: Bindings): boolean =>
+        Object.entries(bindings).every(([key, value]) => assignment[key] === undefined || assignment[key] === value);
       if (start.witnessed && end.witnessed) {
-        if (startVars.length + endVars.length === 0 ||
-          matched.some((assignment) => Object.keys(bindings).every((key) => assignment[key] === bindings[key]))) {
+        const remainderOk = remainderRelations.length === 0 || witnessedRemainder.some(bindingsCompatible);
+        const endpointOk = startVars.length + endVars.length === 0 ||
+          matched.some((assignment) => Object.keys(bindings).every((key) => assignment[key] === bindings[key]));
+        if (remainderOk && endpointOk) {
           confirmedRange = confirmedRange === null ? range
             : [Math.min(confirmedRange[0], range[0]), Math.max(confirmedRange[1], range[1])];
         }
-      } else if (witnessedRemainder.some((assignment) => Object.entries(bindings).every(([key, value]) =>
-        assignment[key] === undefined || assignment[key] === value))) {
+      } else if (endpointsJointlySatisfiableInWorld(start.obs, end.obs, remainderRelations, bindings, obsById, guardModel)) {
         alternatives.push({
           bindings, day_range: range,
           endpoints: [
@@ -141,6 +151,57 @@ function resolveGoalDayRange(
   return { range: confirmedRange, alternatives };
 }
 
+function collectObsGuards(obs: GroundedObservation): PremiseGuardExpr[] {
+  const guards: PremiseGuardExpr[] = [];
+  if (typeof obs.subject_match !== "string") guards.push(obs.subject_match.guard);
+  if (typeof obs.category_match !== "string") guards.push(obs.category_match.guard);
+  if (obs.realization_guard !== undefined) guards.push(obs.realization_guard);
+  return guards;
+}
+
+function remainderSupportsWorld(
+  remainderRelations: readonly GoalRelation[], bindings: Bindings,
+  obsById: ReadonlyMap<string, GroundedObservation>, world: ReadonlyMap<string, boolean> | null,
+  forcedLiterals?: ReadonlyMap<string, boolean>
+): boolean {
+  const compatible = (row: GoalRow): boolean =>
+    row.missing_vars === undefined &&
+    Object.entries(bindings).every(([k, v]) => row.bindings[k] === undefined || row.bindings[k] === v);
+  const obsPasses = (row: GoalRow, obs: GroundedObservation): boolean => {
+    const guards = collectObsGuards(obs);
+    if (row.status !== "witnessed" && guards.length === 0) return false;
+    if (world !== null) return guards.every((g) => evalGuard(g, world));
+    return guards.every((g) => evalGuard3(g, forcedLiterals ?? new Map()) !== "false");
+  };
+  return remainderRelations.every((rel) => rel.rows.some((row) =>
+    compatible(row) && row.observation_ids.some((id) => {
+      const obs = obsById.get(id);
+      return obs !== undefined && obsPasses(row, obs);
+    })
+  ));
+}
+
+function endpointsJointlySatisfiableInWorld(
+  startObs: GroundedObservation, endObs: GroundedObservation, remainderRelations: readonly GoalRelation[],
+  bindings: Bindings, obsById: ReadonlyMap<string, GroundedObservation>, guardModel?: GuardWorldModel
+): boolean {
+  const endpointGuards = [...collectObsGuards(startObs), ...collectObsGuards(endObs)];
+  if (guardModel?.mode === "exact_under_guard_model") {
+    return guardModel.worlds.some((world) =>
+      endpointGuards.every((g) => evalGuard(g, world)) &&
+      remainderSupportsWorld(remainderRelations, bindings, obsById, world)
+    );
+  }
+  const forced = guardModel?.forcedLiterals ?? new Map<string, boolean>();
+  if (guardModel?.mode === "sound_interval_only" && guardModel.constraintSatisfiability === "proven_unsatisfiable") return false;
+  if (endpointGuards.some((g) => evalGuard3(g, forced) === "false")) return false;
+  if (!remainderSupportsWorld(remainderRelations, bindings, obsById, null, forced)) return false;
+  const localModel = prepareGuardWorldModel([], endpointGuards);
+  return localModel.mode !== "exact_under_guard_model" ||
+    localModel.worlds.some((w) => [...forced].every(([k, v]) => w.get(k) === v) &&
+      endpointGuards.every((g) => evalGuard(g, w)));
+}
+
 function endpointRows(
   goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[]
 ): EndpointRow[] {
@@ -150,9 +211,10 @@ function endpointRows(
     if (interval === null || row.status !== "witnessed" ||
       joinVars.some((key) => readJoinDomainValue(obs.bindings, key) === undefined)) return [];
     const witnessed = summary.qualification === "true" && confirmed.includes(obs);
-    const anchoredCandidate = obs.category_match === "unknown" && obs.subject_match === "true" &&
+    const anchoredCandidate = obs.category_match !== "false" &&
+      obs.subject_match !== "false" && obs.subject_match !== "unknown" &&
       obs.task_revision === contract.task_revision && obs.temporal_reading.kind === "interval" &&
-      obs.realization_guard === undefined && obs.realization_state !== "unknown" &&
+      obs.realization_state !== "unknown" &&
       contract.allowed_realization_states.includes(obs.realization_state) &&
       (obs.referent_resolution !== "collective_or_deictic") &&
       (joinVars.length > 0 || readJoinDomainValue(obs.bindings, "actor") !== undefined ||

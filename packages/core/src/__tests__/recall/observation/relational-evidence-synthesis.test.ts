@@ -121,9 +121,14 @@ describe("relational evidence synthesis", () => {
     expect(synthesize({ contract, observations }).summary.disqualified_mentions).toMatchObject([{ reason: "subject_mismatch" }]);
   });
 
-  it.each(["unknown", "unbound", "none", "null", "undefined", "n/a", "placeholder", "?x", "$x", "<x>", "?*_-"])(
-    "keeps %s out of the concrete join domain",
+  it.each(["", "   ", "\t\n"])(
+    "keeps empty/whitespace %s out of the concrete join domain",
     (value) => expect(readJoinDomainValue({ activity: value }, "activity")).toBeUndefined()
+  );
+
+  it.each(["unknown", "unbound", "none", "null", "undefined", "n/a", "placeholder", "?x", "$x", "<x>", "不明", "未定", "ninguno"])(
+    "preserves non-empty concrete strings like %s without an English word blacklist",
+    (value) => expect(readJoinDomainValue({ activity: value }, "activity")).toBe(value)
   );
 
   it("qualifies an unknown realization only when every concrete state is allowed", () => {
@@ -305,7 +310,7 @@ describe("bound temporal coordinates", () => {
     const missingSynth = synthesize({ contract: missingConstContract, observations: [missingPoss] }).summary;
     expect(missingSynth.relational_join?.goal_satisfaction[0]?.status).toBe("unwitnessed");
 
-    // Degenerate variable-identifier self-binding ("topic": "topic") is rejected from natural join
+    // Literal values equal to a binding slot name ("topic": "topic") remain ordinary concrete join values
     const degenSynth = synthesize({
       contract: {
         ...contractFor({ kind: "open_qa" }),
@@ -319,7 +324,7 @@ describe("bound temporal coordinates", () => {
         observation("deg-b", { bindings: { actor: "b", topic: "topic" } })
       ]
     }).summary;
-    expect(degenSynth.relational_join?.joined_bindings).toEqual([]);
+    expect(degenSynth.relational_join?.joined_bindings).toEqual([{ topic: "topic" }]);
   });
 
   it.each([
@@ -477,5 +482,36 @@ describe("typed observation measures", () => {
     ]);
     expect(summary.latest_active_component?.numeric_value).toBe(400_000);
     expect(summary.numeric_component_sum).toBeNull();
+  });
+
+  it("enforces contract as_of_iso in both resolveIntensiveStates and evaluateScopedLatest", () => {
+    const asOf = "2032-01-05T00:00:00Z";
+    const contract = contractFor({ kind: "latest", as_of_iso: asOf });
+    const before = observation("before-cutoff", {
+      state_value: "alpha",
+      bindings: { state_key: "mode" }
+    }, "2032-01-01T00:00:00Z");
+    const after = observation("after-cutoff", {
+      state_value: "beta",
+      bindings: { state_key: "mode" }
+    }, "2032-01-10T00:00:00Z");
+    const { reduction, summary } = synthesize({ contract, observations: [before, after] });
+    expect(reduction.observed_count_bounds.min).toBe(1);
+    expect(summary.intensive_state_resolutions[0]).toMatchObject({ status: "unique_observed", value: "alpha" });
+    expect(summary.latest_active_component?.observation_ids).toEqual(["before-cutoff"]);
+  });
+
+  it("sources representative and disqualified quotes from verified span/exposure bytes rather than tampered verbatim_text", () => {
+    const exp = makeExp("verified_src", "Delivered source states 42 units.");
+    const obs = admitObs(catWith(exp, ["42 units"]), "obs-verified", "42 units");
+    const tampered = { ...obs, verbatim_text: "tampered ungrounded string" };
+    const { summary } = synthesize({ contract: contractFor({ kind: "enumerate" }), observations: [tampered], exposures: [exp] });
+    expect(summary.confirmed_components[0]?.representative_quote).toBe("42 units");
+    const disqualified = synthesize({
+      contract: contractFor({ kind: "enumerate" }),
+      observations: [{ ...tampered, subject_match: "false" }],
+      exposures: [exp]
+    }).summary.disqualified_mentions;
+    expect(disqualified[0]?.verbatim_quote).toBe("42 units");
   });
 });

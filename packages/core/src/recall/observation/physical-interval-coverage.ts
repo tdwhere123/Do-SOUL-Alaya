@@ -217,6 +217,9 @@ type ByteFragment = MergedByteRange & Readonly<{ bytes: Buffer }>;
 
 /** Canonical byte runs for one version pin, with gaps preserved and conflicting overlaps rejected. */
 export function mergePinnedByteRuns(fragments: readonly ByteFragment[]): ByteFragment[] | undefined {
+  for (const f of fragments) {
+    if (f.end_byte > f.start_byte && f.bytes.length !== f.end_byte - f.start_byte) return undefined;
+  }
   const sorted = fragments.filter((f) => f.end_byte > f.start_byte).sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
   const runs: ByteFragment[] = [];
   for (let first = 0; first < sorted.length;) {

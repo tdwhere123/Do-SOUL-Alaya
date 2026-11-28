@@ -70,6 +70,35 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     const k2 = computeActionKey({ kind: "open_directory_entry", label: "R02", matched_tokens: ["animals"], target: { kind: "delivery_slot", workspace_id: "ws-1", delivery_id: "del-2", label: "R02" } });
     expect(k1).toBe(k2);
 
+    // Physical follow-up keys remain invariant when delivery_id or label shift after repacking
+    const openAtBefore = computeActionKey({
+      kind: "open_at",
+      root_id: "r-a",
+      byte_offset: 0,
+      target: { kind: "pinned_source", workspace_id: "ws-1", root_id: "r-a", source_version: "v1", content_digest: "dig-r-a", delivery_id: "del-1", label: "R01" }
+    });
+    const openAtAfter = computeActionKey({
+      kind: "open_at",
+      root_id: "r-a",
+      byte_offset: 0,
+      target: { kind: "pinned_source", workspace_id: "ws-1", root_id: "r-a", source_version: "v1", content_digest: "dig-r-a", delivery_id: "del-2", label: "R02" }
+    });
+    expect(openAtBefore).toBe(openAtAfter);
+
+    const adjBefore = computeActionKey({
+      kind: "adjacent_turns",
+      root_id: "r-a",
+      adjacent_turns: 2,
+      target: { kind: "pinned_source", workspace_id: "ws-1", root_id: "r-a", source_version: "v1", content_digest: "dig-r-a", delivery_id: "del-1", label: "R01" }
+    });
+    const adjAfter = computeActionKey({
+      kind: "adjacent_turns",
+      root_id: "r-a",
+      adjacent_turns: 2,
+      target: { kind: "pinned_source", workspace_id: "ws-1", root_id: "r-a", source_version: "v1", content_digest: "dig-r-a", delivery_id: "del-2", label: "R02" }
+    });
+    expect(adjBefore).toBe(adjAfter);
+
     // Finite budget rejection, retryable read_failed, idempotent receipt_id, and settled action fallthrough
     expect(() => createTaskObservationSession({ total_budget: Number.POSITIVE_INFINITY, max_steps: 2 })).toThrow();
     const topGap = plan.gaps[0]!;

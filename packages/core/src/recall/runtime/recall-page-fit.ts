@@ -127,6 +127,7 @@ export function fitProjectedRecallPage(input: Readonly<{
   /** A measured ordinary envelope may be reused while adding optional prerequisites. */
   ordinary_fit?: RecallPageFit;
   first_recorded_message_only?: boolean;
+  receipt_headroom_bytes?: (wire: ReturnType<typeof encodeRecallPageResponse>) => number;
 }>): RecallPageFit {
   const budget = deliveryBudgetOf(input.request);
   // Projection can prefetch metadata for roots outside this trial width. Only
@@ -199,7 +200,14 @@ export function fitProjectedRecallPage(input: Readonly<{
     }) : input.request.encode_page(captureRecallData(index), codecPreviews(previews),
       captureRecallData(sourceMetadata), codecMeter);
     };
-    let bytes = input.ordinary_fit?.bytes ?? framing.measure(encode(results, metadata));
+    const measureEncoded = (envelope: ReturnType<typeof encode>): number => {
+      const base = framing.measure(envelope);
+      const headroom = input.request.encode_page === undefined && input.receipt_headroom_bytes !== undefined
+        ? input.receipt_headroom_bytes(envelope as ReturnType<typeof encodeRecallPageResponse>)
+        : 0;
+      return base + headroom;
+    };
+    let bytes = input.ordinary_fit?.bytes ?? measureEncoded(encode(results, metadata));
     let resultCount = input.ordinary_fit?.result_count ?? results.length;
     const surplus = Math.max(0, budget.max_encoded_bytes - bytes);
     if (surplus > 0 && Object.values(sourceMetadata).some(row => row.semantic_dependencies !== undefined)) {
@@ -210,7 +218,9 @@ export function fitProjectedRecallPage(input: Readonly<{
           const fittedMetadata = encodedDependencyMetadata(sourceMetadata, input.index, optional);
           const optionalFraming = new RecallEnvelopeFraming(input.meter);
           optionalFraming.begin();
-          const measured = optionalFraming.measure(encode(optional, fittedMetadata));
+          const optEnv = encode(optional, fittedMetadata);
+          const measured = optionalFraming.measure(optEnv) + (input.request.encode_page === undefined && input.receipt_headroom_bytes !== undefined
+            ? input.receipt_headroom_bytes(optEnv as ReturnType<typeof encodeRecallPageResponse>) : 0);
           // A codec can contribute extra framing. Keep the already fitted ordinary
           // envelope if optional prerequisites exceed its actual residual.
           if (measured <= budget.max_encoded_bytes) {

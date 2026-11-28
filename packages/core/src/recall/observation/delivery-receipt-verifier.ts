@@ -437,15 +437,15 @@ function indexFragmentsByPin(fragments: readonly DeliveredByteFragment[], defaul
   return map;
 }
 
-function spanMatchesDeliveredBytes(
+function recoverDeliveredSpanBytes(
   span: IssuedSpanEntry,
   byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
   defaultWorkspaceId: string
-): boolean {
+): Buffer | undefined {
   const frags = byPin.get(versionedPinKey(span, defaultWorkspaceId));
-  if (frags === undefined || span.abs_end <= span.abs_start) return false;
+  if (frags === undefined || span.abs_end <= span.abs_start) return undefined;
   const expected = Buffer.from(span.text, "utf8");
-  if (expected.length !== span.abs_end - span.abs_start) return false;
+  if (expected.length !== span.abs_end - span.abs_start) return undefined;
   const overlaps = frags.flatMap((frag) => {
     const start_byte = Math.max(span.abs_start, frag.start_byte);
     const end_byte = Math.min(span.abs_end, frag.end_byte);
@@ -455,7 +455,17 @@ function spanMatchesDeliveredBytes(
   });
   const runs = mergePinnedByteRuns(overlaps);
   const run = runs?.[0];
-  return runs?.length === 1 && run?.start_byte === span.abs_start && run.end_byte === span.abs_end && run.bytes.equals(expected);
+  return runs?.length === 1 && run?.start_byte === span.abs_start && run.end_byte === span.abs_end && run.bytes.equals(expected)
+    ? run.bytes
+    : undefined;
+}
+
+function spanMatchesDeliveredBytes(
+  span: IssuedSpanEntry,
+  byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
+  defaultWorkspaceId: string
+): boolean {
+  return recoverDeliveredSpanBytes(span, byPin, defaultWorkspaceId) !== undefined;
 }
 
 function partitionObservations(
@@ -466,11 +476,17 @@ function partitionObservations(
   const recoverableObs: GroundedObservation[] = [];
   const droppedObsIds: string[] = [];
   for (const obs of observations) {
-    const checkSpan = (s: IssuedSpanEntry): boolean =>
+    const spanPinMatches = (s: IssuedSpanEntry): boolean =>
       s.root_id === obs.root_id && s.source_version === obs.source_version && s.content_digest === obs.content_digest &&
-      (s.workspace_id === undefined || s.workspace_id === obs.workspace_id) &&
-      spanMatchesDeliveredBytes(s, byPin, obs.workspace_id ?? defaultWorkspaceId);
-    const ok = readTargetMatchesObsPin(obs.read_target, obs) && checkSpan(obs.mention_span) &&
+      (s.workspace_id === undefined || s.workspace_id === obs.workspace_id);
+    const checkSpan = (s: IssuedSpanEntry): boolean =>
+      spanPinMatches(s) && spanMatchesDeliveredBytes(s, byPin, obs.workspace_id ?? defaultWorkspaceId);
+    const mentionBytes = spanPinMatches(obs.mention_span)
+      ? recoverDeliveredSpanBytes(obs.mention_span, byPin, obs.workspace_id ?? defaultWorkspaceId)
+      : undefined;
+    const verbatimMatches = mentionBytes !== undefined &&
+      (obs.verbatim_text === undefined || Buffer.from(obs.verbatim_text, "utf8").equals(mentionBytes));
+    const ok = readTargetMatchesObsPin(obs.read_target, obs) && verbatimMatches &&
       obs.supporting_spans.every(checkSpan) &&
       (obs.temporal_reading.kind !== "interval" || checkSpan(obs.temporal_reading.time_span));
     if (ok) recoverableObs.push(obs);

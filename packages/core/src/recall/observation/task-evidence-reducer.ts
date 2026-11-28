@@ -14,7 +14,7 @@ import {
   findMaxTimestamp, hasStructuralSubgraphConflict,
   partitionObservationsByEquality, type ComponentEvaluation, type WorldEvalContext
 } from "./mention-component-contraction.js";
-import { projectIdentityQuotient } from "./observation-identity-quotient.js";
+import { projectIdentityQuotient, sortStructuralEdges } from "./observation-identity-quotient.js";
 import {
   inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals
@@ -159,7 +159,10 @@ function reduceConservativeGuardModel(
   }
 
   const ctx: WorldEvalContext = { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
-  if (hasStructuralSubgraphConflict(visible.observations, mustEq, mustDiff, contract, ctx, conflicts)) {
+  const sortEdges = sortEdgesForWorld(visible.observations, contract, ctx);
+  const effectiveMustEq = sortEdges.eqEdges.length === 0 ? mustEq : [...mustEq, ...sortEdges.eqEdges];
+  const effectiveMustDiff = sortEdges.diffEdges.length === 0 ? mustDiff : [...mustDiff, ...sortEdges.diffEdges];
+  if (hasStructuralSubgraphConflict(visible.observations, effectiveMustEq, effectiveMustDiff, contract, ctx, conflicts)) {
     return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
   }
 
@@ -185,30 +188,45 @@ function evaluateExactWorld(
   conflicts: EvidenceConflictRecord[],
   meter?: SourceSemanticResourceLedger
 ): WorldOutcome | null {
-  meter?.charge(activeEq.length + activeDiff.length, 64, "world edge scan");
-  if (hasStructuralSubgraphConflict(observations, activeEq, activeDiff, contract, ctx, conflicts)) return null;
-  const groups = partitionObservationsByEquality(observations, activeEq);
-  const compEval = groups.map((group) => evaluateComponentQualifications(group, activeEq, activeDiff, contract, ctx, conflicts));
+  const sortEdges = sortEdgesForWorld(observations, contract, ctx);
+  const mergedEq = sortEdges.eqEdges.length === 0 ? activeEq : [...activeEq, ...sortEdges.eqEdges];
+  const mergedDiff = sortEdges.diffEdges.length === 0 ? activeDiff : [...activeDiff, ...sortEdges.diffEdges];
+  meter?.charge(mergedEq.length + mergedDiff.length, 64, "world edge scan");
+  if (hasStructuralSubgraphConflict(observations, mergedEq, mergedDiff, contract, ctx, conflicts)) return null;
+  const groups = partitionObservationsByEquality(observations, mergedEq);
+  const compEval = groups.map((group) => evaluateComponentQualifications(group, mergedEq, mergedDiff, contract, ctx, conflicts));
   if (compEval.some((c) => c.has_structural_conflict || c.has_tentative_conflict)) return null;
 
-  const deltaPairs = buildComponentDeltaPairs(compEval, activeDiff);
+  const deltaPairs = buildComponentDeltaPairs(compEval, mergedDiff);
   const detIndices = compEval.map((c, idx) => (c.qualification === "true" ? idx : -1)).filter((idx) => idx >= 0);
   const posIndices = compEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
-  const identity = worldIdentityProjection(observations, contract, ctx);
-  const bound = identity === undefined ? computeChromaticLowerBound(buildReducedAdjacency(detIndices, deltaPairs), meter) : undefined;
-  const minDistinct = identity?.observed_count_range[0] ?? bound!.minDistinct;
-  const maxDistinct = identity?.observed_count_range[1] ?? posIndices.length;
-  const cliqueWitnessIds = identity?.witnessed.map((row) => row.observation_ids[0]!) ??
+  const holderIdentity = contract.identity_sort?.kind === "holder_item_class"
+    ? worldIdentityProjection(observations, contract, ctx)
+    : undefined;
+  const bound = holderIdentity === undefined ? computeChromaticLowerBound(buildReducedAdjacency(detIndices, deltaPairs), meter) : undefined;
+  const minDistinct = holderIdentity?.observed_count_range[0] ?? bound!.minDistinct;
+  const rawMaxDistinct = holderIdentity?.observed_count_range[1] ?? posIndices.length;
+  const maxDistinct = applyWeekdayCap(contract.identity_sort, rawMaxDistinct);
+  if (minDistinct > maxDistinct) {
+    conflicts.push({
+      kind: "internal_equality_difference_conflict",
+      observation_ids: detIndices.flatMap((idx) => compEval[idx]!.observation_ids),
+      edge_ids: [],
+      detail: `lower bound ${String(minDistinct)} exceeds identity sort ceiling ${String(maxDistinct)}`
+    });
+    return null;
+  }
+  const cliqueWitnessIds = holderIdentity?.witnessed.map((row) => row.observation_ids[0]!) ??
     bound!.clique_vertices.map((vertex) => compEval[detIndices[vertex]!]!.observation_ids[0]!);
   const hasUnknown = compEval.some((c) => c.qualification === "unknown");
   let canonicalSet: readonly string[] | null = null;
   if (!hasUnknown && minDistinct === maxDistinct) {
-    if (identity !== undefined) canonicalSet = identity.witnessed.map(({ key }) => key);
+    if (holderIdentity !== undefined) canonicalSet = holderIdentity.witnessed.map(({ key }) => key);
     else if (!detIndices.some((idx) => compEval[idx]!.has_distinct_member_canonical_keys)) {
       canonicalSet = detIndices.map((idx) => compEval[idx]!.canonical_key).sort();
     }
   }
-  const latest = reduceWorldLatest(observations, activeEq, contract, ctx);
+  const latest = reduceWorldLatest(observations, mergedEq, contract, ctx);
   return {
     min: minDistinct,
     max: maxDistinct,
@@ -235,24 +253,42 @@ function evaluateConservativeWorld(
   conflicts: EvidenceConflictRecord[],
   meter?: SourceSemanticResourceLedger
 ): WorldOutcome | null {
-  meter?.charge(mayEq.length + mayDiff.length, 64, "conservative edge scan");
-  const mustGroups = partitionObservationsByEquality(observations, mustEq);
-  const mustEval = mustGroups.map((group) => evaluateComponentQualifications(group, mustEq, mustDiff, contract, ctx, conflicts));
+  const sortEdges = sortEdgesForWorld(observations, contract, ctx);
+  const mergedMustEq = sortEdges.eqEdges.length === 0 ? mustEq : [...mustEq, ...sortEdges.eqEdges];
+  const mergedMustDiff = sortEdges.diffEdges.length === 0 ? mustDiff : [...mustDiff, ...sortEdges.diffEdges];
+  const mergedMayEq = sortEdges.eqEdges.length === 0 ? mayEq : [...mayEq, ...sortEdges.eqEdges];
+  const mergedMayDiff = sortEdges.diffEdges.length === 0 ? mayDiff : [...mayDiff, ...sortEdges.diffEdges];
+  meter?.charge(mergedMayEq.length + mergedMayDiff.length, 64, "conservative edge scan");
+  const mustGroups = partitionObservationsByEquality(observations, mergedMustEq);
+  const mustEval = mustGroups.map((group) => evaluateComponentQualifications(group, mergedMustEq, mergedMustDiff, contract, ctx, conflicts));
   if (mustEval.some((c) => c.has_structural_conflict)) return null;
 
-  const mayGroups = partitionObservationsByEquality(observations, mayEq);
-  const deltaPairs = buildComponentDeltaPairs(mustEval, mustDiff);
-  const identity = worldIdentityProjection(observations, contract, ctx);
-  const bound = identity === undefined ? computeConservativeGraphBounds({
-    mayGroups, mustGroups, mustEval, mayDiff, deltaPairs, contract, ctx, meter
+  const mayGroups = partitionObservationsByEquality(observations, mergedMayEq);
+  const deltaPairs = buildComponentDeltaPairs(mustEval, mergedMustDiff);
+  const holderIdentity = contract.identity_sort?.kind === "holder_item_class"
+    ? worldIdentityProjection(observations, contract, ctx)
+    : undefined;
+  const bound = holderIdentity === undefined ? computeConservativeGraphBounds({
+    mayGroups, mustGroups, mustEval, mayDiff: mergedMayDiff, deltaPairs, contract, ctx, meter
   }) : undefined;
+  const minDistinct = holderIdentity?.observed_count_range[0] ?? bound!.minDistinct;
+  const maxDistinct = applyWeekdayCap(contract.identity_sort, holderIdentity?.observed_count_range[1] ?? bound!.maxDistinct);
+  if (minDistinct > maxDistinct) {
+    conflicts.push({
+      kind: "internal_equality_difference_conflict",
+      observation_ids: mustEval.filter((c) => c.qualification === "true").flatMap((c) => c.observation_ids),
+      edge_ids: [],
+      detail: `lower bound ${String(minDistinct)} exceeds identity sort ceiling ${String(maxDistinct)}`
+    });
+    return null;
+  }
   const posIndices = mustEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
-  const latest = reduceWorldLatest(observations, mustEq, contract, ctx);
+  const latest = reduceWorldLatest(observations, mergedMustEq, contract, ctx);
   return {
-    min: identity?.observed_count_range[0] ?? bound!.minDistinct,
-    max: identity?.observed_count_range[1] ?? bound!.maxDistinct,
+    min: minDistinct,
+    max: maxDistinct,
     bound_status: bound?.boundStatus ?? "exact_chromatic",
-    clique_witness_ids: identity?.witnessed.map((row) => row.observation_ids[0]!) ?? bound!.clique_witness_ids,
+    clique_witness_ids: holderIdentity?.witnessed.map((row) => row.observation_ids[0]!) ?? bound!.clique_witness_ids,
     has_unresolved_tentative_conflict: mustEval.some((c) => c.has_tentative_conflict),
     canonical_set: null,
     latest_state: latest.stateValue,
@@ -261,6 +297,19 @@ function evaluateConservativeWorld(
     residual: buildWorldResidual(mustEval, posIndices, deltaPairs, latest.tieIds),
     temporally_grounded_ids: temporallyGroundedIds(observations, contract, ctx)
   };
+}
+
+function sortEdgesForWorld(
+  observations: readonly GroundedObservation[], contract: TaskContract, ctx: WorldEvalContext
+): ReturnType<typeof sortStructuralEdges> {
+  if (contract.identity_sort === undefined) return { eqEdges: [], diffEdges: [] };
+  return sortStructuralEdges(contract.identity_sort, observations.map((observation) => ({
+    observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx)
+  })));
+}
+
+function applyWeekdayCap(sort: TaskContract["identity_sort"], maxDistinct: number): number {
+  return sort?.kind === "recurrence_slot" && sort.projection === "weekday" ? Math.min(7, maxDistinct) : maxDistinct;
 }
 
 function worldIdentityProjection(observations: readonly GroundedObservation[], contract: TaskContract, ctx: WorldEvalContext) {
@@ -339,7 +388,10 @@ function assembleFinalReduction(
     scope_status: finalScopeStatus,
     certificate_assumptions: finalAssumptions,
     qualification_residual: residual,
-    ...assembleEvidenceSynthesis({ contract, ...visible, exposures, guardModel, semanticStatus, scopeStatus: finalScopeStatus }),
+    ...assembleEvidenceSynthesis({
+      contract, ...visible, exposures, guardModel, semanticStatus, scopeStatus: finalScopeStatus,
+      observedCountBounds: { min: minCount, max: maxCount }
+    }),
     conflicts
   };
   return { reduction, temporal_grounded_count: new Set(outcomes.flatMap((o) => o.temporally_grounded_ids)).size };

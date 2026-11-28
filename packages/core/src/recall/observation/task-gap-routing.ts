@@ -86,12 +86,22 @@ export function exposureHasInterrogativePrompt(exposures: readonly SourceExposur
   return exposures.some((e) => INTERROGATIVE_PUNCT_RE.test(e.text));
 }
 
-/** Canonical action key excluding non-coordinate metadata like matched_tokens. */
+function canonicalPinnedActionTarget(target: RoutableObservationReadTarget): RoutableObservationReadTarget {
+  return target.kind !== "pinned_source" ? target : {
+    kind: "pinned_source",
+    workspace_id: target.workspace_id,
+    root_id: target.root_id,
+    source_version: target.source_version,
+    content_digest: target.content_digest
+  };
+}
+
+/** Canonical action key excluding non-coordinate metadata like matched_tokens or shifting delivery slot labels. */
 export function computeActionKey(action: GapLegalAction): string {
   switch (action.kind) {
     case "open_directory_entry": return directoryActionKey(action.target);
-    case "open_at": return canonicalJson(["open_at", action.root_id, action.byte_offset, action.target]);
-    case "adjacent_turns": return canonicalJson(["adjacent_turns", action.root_id, action.adjacent_turns, action.target]);
+    case "open_at": return canonicalJson(["open_at", action.root_id, action.byte_offset, canonicalPinnedActionTarget(action.target)]);
+    case "adjacent_turns": return canonicalJson(["adjacent_turns", action.root_id, action.adjacent_turns, canonicalPinnedActionTarget(action.target)]);
     case "bridge_recall": return canonicalJson(["bridge_recall", action.query_hint, action.bridge_tokens]);
   }
 }

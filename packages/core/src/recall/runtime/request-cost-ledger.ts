@@ -158,8 +158,12 @@ export class RequestCostLedger {
   /** Internal transfer uses the owner's balance, not partial phase subtotals.
    * This is not an extension of the versioned wire receipt. */
   public captureBudgetWork(capture?: (work: number | undefined) => void): void {
-    try { capture?.(this.fieldBudgetWork === undefined ? undefined : this.fieldBudgetWork + this.reservedBudgetWork); }
+    try { capture?.(this.totalBudgetWork()); }
     catch { /* A failed measurement consumer cannot change field issuance. */ }
+  }
+
+  public totalBudgetWork(): number | undefined {
+    return this.fieldBudgetWork === undefined ? undefined : this.fieldBudgetWork + this.reservedBudgetWork;
   }
 
   public markAfterProjection(): void {

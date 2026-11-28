@@ -13,8 +13,6 @@ export {
   type MaxMinPreparedGraph,
   type MaxMinInput,
   type MaxMinTransition,
-  type MaxMinHyperedge,
-  type MaxMinWitness,
   type MaxMinWorkItem
 } from "./max-min-field.js";
 export { MaxMinWorkQueue } from "./max-min-work-queue.js";

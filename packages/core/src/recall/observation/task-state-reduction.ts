@@ -211,7 +211,7 @@ export function resolveIntensiveStates(
       entries.push({ obs, qualification: component.summary.qualification === "true" && component.confirmed.includes(obs) ? "true" : "unknown" });
     }
   }
-  const groups = stateGroups(entries, equalities, contract);
+  const groups = stateGroups(entries, equalities, contract, true);
   const primaryGroup = selectPrimaryGroup(groups, contract);
   const revisions: StateRevisionSummary[] = [], resolutions: IntensiveStateResolution[] = [];
   let primary: SynthesizedComponentSummary | null = null;

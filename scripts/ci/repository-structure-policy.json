@@ -1121,8 +1121,8 @@
     {
       "specifier": "@do-soul/alaya-graph-algorithms",
       "path": "packages/graph-algorithms/src/index.ts",
-      "expected_count": 16,
-      "expected_sha256": "619080c995b9f3f549ea7ebf221d3e1ae1523dd6f4bddc07284ef5394d2fa235"
+      "expected_count": 14,
+      "expected_sha256": "8d3e8594ac350e32f64b3064b89a087eb1bd225fc771595b4b71fbc873328bb5"
     },
     {
       "specifier": "@do-soul/alaya-cjk-segmentation",

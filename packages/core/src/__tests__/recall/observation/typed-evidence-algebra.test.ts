@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
-import type { GroundedObservation, TaskContract } from "@do-soul/alaya-protocol";
+import type { GroundedDifferenceEdge, GroundedObservation, TaskContract } from "@do-soul/alaya-protocol";
 import { admitGroundedObservation, reduceTaskEvidence, requireHostSpan, selectJointIntervalUnionPack } from "../../../index.js";
 import { computeChromaticLowerBound } from "../../../recall/observation/chromatic-bound.js";
 import { compileSourceLexicalQuery, scoreSourceLexicalContent } from "../../../source-index/source-lexical-navigation.js";
@@ -144,5 +144,60 @@ describe("typed evidence algebra", () => {
     expect(expanded.projected_windows?.slot).toBeUndefined();
     expect(expanded.total_interval_union_bytes).toBe(availableBytes);
     expect(expanded.certified_min_distinct).toBe(narrower.certified_min_distinct);
+  });
+
+  it("uses chromatic lower bounds for unbound entity sorts and rejects sort-key internal difference conflicts", () => {
+    const unboundNodes = ["u0", "u1", "u2", "u3", "u4"].map((id) => observation(id, `unbound-${id}`, {}));
+    const cycleEdges: GroundedDifferenceEdge[] = [0, 1, 2, 3, 4].map((i) => {
+      const a = unboundNodes[i]!, b = unboundNodes[(i + 1) % 5]!;
+      return {
+        edge_id: `c5-${i}`, left_observation_id: a.observation_id, right_observation_id: b.observation_id,
+        supporting_spans: [a.mention_span, b.mention_span], epistemic_status: "structural_exact"
+      };
+    });
+    const entityContract = { ...contractFor({ kind: "exact_count" }), identity_sort: { kind: "entity" as const } };
+    const unboundC5 = reduceTaskEvidence({ contract: entityContract, observations: unboundNodes, difference_edges: cycleEdges });
+    expect(unboundC5.observed_count_bounds).toMatchObject({ min: 3, max: 5, bound_status: "exact_chromatic" });
+
+    const left = observation("e-left", "dup-left", { entity: "same-entity" });
+    const right = observation("e-right", "dup-right", { entity: "same-entity" });
+    const conflict = reduceTaskEvidence({
+      contract: entityContract,
+      observations: [left, right],
+      difference_edges: [{
+        edge_id: "diff-same-entity", left_observation_id: left.observation_id, right_observation_id: right.observation_id,
+        supporting_spans: [left.mention_span, right.mention_span], epistemic_status: "structural_exact"
+      }]
+    });
+    expect(conflict.semantic_status).toBe("model_conflict");
+  });
+
+  it("withholds confirmed multi-goal endpoint deltas on empty remainder goals and checks joint guard worlds", () => {
+    const threeGoalContract: TaskContract = {
+      ...contractFor({ kind: "open_qa" }),
+      premise_goals: [
+        { goal_id: "start", endpoint_order: 0, join_vars: [] },
+        { goal_id: "end", endpoint_order: 1, join_vars: [] },
+        { goal_id: "third", join_vars: [] }
+      ]
+    };
+    const s = { ...observation("s1", "start", { actor: "a" }, ["2032-01-01", "2032-01-01"]), goal_ids: ["start"] };
+    const e = { ...observation("e1", "end", { actor: "a" }, ["2032-01-05", "2032-01-05"]), goal_ids: ["end"] };
+    const missingThird = reduceTaskEvidence({ contract: threeGoalContract, observations: [s, e] }).evidence_synthesis.relational_join;
+    expect(missingThird?.goal_pair_day_range).toBeNull();
+    expect(missingThird?.goal_pair_day_delta).toBeNull();
+
+    const thirdWitness = { ...observation("t1", "third", { actor: "a" }), goal_ids: ["third"] };
+    const guardedStart = { ...s, observation_id: "sg", category_match: { kind: "guarded" as const, guard: { op: "var" as const, var_id: "g" } } };
+    const guardedEndCompat = { ...e, observation_id: "eg-compat", subject_match: { kind: "guarded" as const, guard: { op: "var" as const, var_id: "g" } } };
+    const guardedEndIncompat = { ...e, observation_id: "eg-incompat", subject_match: { kind: "guarded" as const, guard: { op: "not" as const, arg: { op: "var" as const, var_id: "g" } } } };
+    const compat = reduceTaskEvidence({
+      contract: threeGoalContract, observations: [guardedStart, guardedEndCompat, thirdWitness]
+    }).evidence_synthesis.relational_join;
+    expect(compat?.conditional_endpoint_alternatives).toHaveLength(1);
+    const incompat = reduceTaskEvidence({
+      contract: threeGoalContract, observations: [guardedStart, guardedEndIncompat, thirdWitness]
+    }).evidence_synthesis.relational_join;
+    expect(incompat?.conditional_endpoint_alternatives).toEqual([]);
   });
 });

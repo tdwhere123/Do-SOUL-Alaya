@@ -10,7 +10,7 @@ import {
   partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import { projectIdentityQuotient } from "./observation-identity-quotient.js";
-import { versionedPinKey } from "./physical-interval-coverage.js";
+import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
@@ -28,6 +28,7 @@ type SynthesisEvidence = Readonly<{
   guardModel: GuardWorldModel;
   semanticStatus: SemanticStatus;
   scopeStatus: TaskEvidenceReduction["scope_status"];
+  observedCountBounds?: Readonly<{ min: number; max: number }>;
 }>;
 
 export function emptyConflictSynthesis(taskRevision: string): AuthoritativeEvidenceSynthesis {
@@ -73,7 +74,8 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     if (actor !== undefined && normalizeBindingValue(actor) === "assistant") return "assistant";
     return attribution?.host_role ?? null;
   };
-  const { components, disqualified } = summarizeComponents(contract, observations, eqEdges, diffEdges, ctx, speakerFor);
+  const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin);
+  const { components, disqualified } = summarizeComponents(contract, observations, eqEdges, diffEdges, ctx, speakerFor, quoteFor);
   const summaries = components.map(({ summary }) => summary);
   const confirmed = summaries.filter((c) => c.qualification === "true");
   const candidates = summaries.filter((c) => c.qualification === "unknown");
@@ -89,14 +91,28 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const activeTimeline = nonSuperseded.length > 0 ? timeline.filter((c) => !c.superseded) : timeline;
   const earliest = activeTimeline[0] ?? null;
   const state = resolveIntensiveStates(components, eqEdges, contract, semanticStatus,
-    (summary, obs) => ({ ...summary, ...representativeFields(obs, speakerFor(obs)) }));
+    (summary, obs) => ({ ...summary, ...representativeFields(obs, speakerFor(obs), quoteFor(obs)) }));
   const latest = state.resolutions.length > 0 ? state.primary : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
   const extensiveSums = groupExtensiveSums(components, diffEdges,
     scopeStatus === "exhausted_under_contract" && candidates.length === 0);
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
-  const relation = summarizePremiseJoin(contract, components);
+  const relation = summarizePremiseJoin(contract, components, guardModel);
+  const rawIdentity = contract.identity_sort === undefined ? undefined : projectIdentityQuotient(
+    contract.identity_sort,
+    observations.map((observation) => ({ observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx) }))
+  );
+  const identityQuotient = rawIdentity !== undefined && input.observedCountBounds !== undefined &&
+    contract.identity_sort?.kind !== "holder_item_class"
+    ? {
+        ...rawIdentity,
+        observed_count_range: [
+          Math.max(rawIdentity.observed_count_range[0], input.observedCountBounds.min),
+          Math.min(rawIdentity.observed_count_range[1], input.observedCountBounds.max)
+        ] as const
+      }
+    : rawIdentity;
   const evidence_synthesis: AuthoritativeEvidenceSynthesis = {
     task_revision: contract.task_revision, semantic_status: semanticStatus,
     confirmed_component_count: confirmed.length, candidate_unknown_component_count: candidates.length,
@@ -105,8 +121,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     ordered_state_revisions: state.revisions, intensive_state_resolutions: state.resolutions,
     latest_active_component: latest, earliest_active_component: earliest,
     extensive_sums: extensiveSums,
-    ...(contract.identity_sort === undefined ? {} : { identity_quotient: projectIdentityQuotient(contract.identity_sort,
-      observations.map((observation) => ({ observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx) }))) }),
+    ...(identityQuotient === undefined ? {} : { identity_quotient: identityQuotient }),
     relational_join: relation?.summary ?? null,
     numeric_component_sum: numericTerms.length >= 2 && Number.isFinite(numericTotal) ? numericTotal : null,
     numeric_component_terms: numericTerms, consecutive_date_deltas: computeConsecutiveDateDeltas(activeTimeline),
@@ -136,7 +151,8 @@ function synthesisContext(guardModel: GuardWorldModel): WorldEvalContext {
 function summarizeComponents(
   contract: TaskContract, observations: readonly GroundedObservation[],
   eqEdges: readonly GroundedEqualityEdge[], diffEdges: readonly GroundedDifferenceEdge[], ctx: WorldEvalContext,
-  speakerFor: (obs: GroundedObservation) => string | null
+  speakerFor: (obs: GroundedObservation) => string | null,
+  quoteFor: (obs: GroundedObservation) => string
 ) {
   const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
   const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
@@ -148,11 +164,12 @@ function summarizeComponents(
     const evaluation = evaluateComponentQualifications(group, eqEdges, diffEdges, contract, ctx, []);
     for (const obs of group) {
       if (qualifications.get(obs) !== "false" && evaluation.qualification !== "false") continue;
+      const verifiedQuote = quoteFor(obs);
       disqualified.push({
-        observation_id: obs.observation_id, canonical_key: obs.canonical_key ?? obs.verbatim_text.slice(0, 64),
+        observation_id: obs.observation_id, canonical_key: obs.canonical_key ?? verifiedQuote.slice(0, 64),
         speaker: speakerFor(obs),
         reason: classifyDisqualification(obs, contract, ctx),
-        verbatim_quote: obs.verbatim_text.slice(0, 180)
+        verbatim_quote: verifiedQuote.slice(0, 180)
       });
     }
     if (evaluation.qualification === "false") return;
@@ -172,7 +189,7 @@ function summarizeComponents(
     const summary: SynthesizedComponentSummary = {
       component_id: `C${index + 1}`, canonical_key: evaluation.canonical_key, qualification,
       observation_ids: viable.map((obs) => obs.observation_id), bindings: mergedBindings,
-      superseded: superseded.has(representative.observation_id), ...representativeFields(representative, speakerFor(representative))
+      superseded: superseded.has(representative.observation_id), ...representativeFields(representative, speakerFor(representative), quoteFor(representative))
     };
     const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed);
     components.push({ summary, representative, viable, confirmed, confirmed_bindings: confirmedBindings });
@@ -239,10 +256,34 @@ function selectRepresentative(
   return ranked[0]!.obs;
 }
 
-function representativeFields(repObs: GroundedObservation, speaker: string | null) {
+/** Slices verified quote bytes from delivered exposures when covered, never raw untrusted verbatim_text. */
+function verifiedDeliveredQuote(
+  obs: GroundedObservation,
+  exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
+): string {
+  const span = obs.mention_span;
+  const exps = exposuresByPin.get(versionedPinKey(span, obs.workspace_id)) ?? [];
+  if (exps.length > 0 && span.abs_end > span.abs_start) {
+    const overlaps = exps.flatMap((exp) => {
+      const start_byte = Math.max(span.abs_start, exp.start_byte);
+      const end_byte = Math.min(span.abs_end, exp.end_byte);
+      if (end_byte <= start_byte) return [];
+      const buf = Buffer.from(exp.text, "utf8");
+      if (buf.length !== exp.end_byte - exp.start_byte) return [];
+      return [{ start_byte, end_byte, bytes: buf.subarray(start_byte - exp.start_byte, end_byte - exp.start_byte) }];
+    });
+    const runs = mergePinnedByteRuns(overlaps);
+    if (runs?.length === 1 && runs[0]!.start_byte === span.abs_start && runs[0]!.end_byte === span.abs_end) {
+      return runs[0]!.bytes.toString("utf8");
+    }
+  }
+  return span.text;
+}
+
+function representativeFields(repObs: GroundedObservation, speaker: string | null, verifiedQuote: string) {
   const reading = repObs.temporal_reading, state = repObs.state_value?.trim();
   return {
-    representative_quote: repObs.verbatim_text.slice(0, 200), speaker, state_values: state ? [state] : [],
+    representative_quote: verifiedQuote.slice(0, 200), speaker, state_values: state ? [state] : [],
     numeric_value: repObs.measure?.value ?? parsePureCardinalState(state),
     measure: repObs.measure ?? null, effective_iso: resolveEffectiveObservationInstant(repObs) ?? null, recorded_at: repObs.recorded_at ?? null,
     resolved_interval: reading.kind === "interval"

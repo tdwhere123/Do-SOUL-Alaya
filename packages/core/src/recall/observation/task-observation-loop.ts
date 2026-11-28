@@ -45,11 +45,12 @@ export function bindCallerTaskEvidence(caller: CallerTaskEvidenceRequest): Recal
 export function initializeTaskObservationSession(params: Readonly<{
   maxObservationSteps?: number;
   remainingWorkUnits: number;
+  finalizationReserve?: number;
   cancelled?: boolean;
 }>): TaskObservationSession {
   const maxSteps = Math.min(TASK_EVIDENCE_MAX_OBSERVATION_STEPS, Math.max(0, Math.trunc(params.maxObservationSteps ?? 0)));
   const totalBudget = Math.max(0, Math.trunc(params.remainingWorkUnits));
-  const finalizationReserve = Math.min(totalBudget, 8);
+  const finalizationReserve = Math.min(totalBudget, Math.max(0, Math.trunc(params.finalizationReserve ?? 8)));
   return createTaskObservationSession({
     total_budget: totalBudget,
     finalization_reserve: finalizationReserve,
@@ -75,6 +76,15 @@ export function buildVerifiedContainerScopeCertificate(params: Readonly<{
   const pins = params.manifestPins ?? [];
   if (params.manifestStatus !== "verified_complete" || (params.pendingRoundCount ?? 0) > 0 || pins.length === 0) {
     return { status: "open", reason: "unverified_or_incomplete_container_manifest" };
+  }
+  const proposedPins = params.contract.declared_scope.authorized_inventory_pins;
+  if (proposedPins !== undefined && proposedPins.length > 0) {
+    const actualKeys = new Set(pins.map(pinKey));
+    const proposedKeys = new Set(proposedPins.map(pinKey));
+    if (proposedKeys.size !== proposedPins.length || proposedKeys.size !== actualKeys.size ||
+      ![...proposedKeys].every((k) => actualKeys.has(k))) {
+      return { status: "open", reason: "caller_pin_mismatch" };
+    }
   }
   const deliveredExposures = filterExposuresToManifest(params.exposures, pins);
   if (!allManifestPinsFullyCovered(pins, deliveredExposures)) {

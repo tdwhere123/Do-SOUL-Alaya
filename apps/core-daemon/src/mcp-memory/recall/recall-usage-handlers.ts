@@ -25,6 +25,7 @@ import {
   type MemoryEntry,
   type PassageContinuity,
   type PassageDirectoryAttribution,
+  type ProjectPassageRecallOptions,
   type RecallCandidate,
   type RecallPolicy,
   type SoulActiveConstraint,
@@ -36,6 +37,7 @@ import {
   type SoulRecallHostContext,
   type SoulRecallPassageResponse,
   type SoulReportContextUsageRequest,
+  type TaskDeliveryReceipt,
   type UsageProofRecord,
   type UsageReport
 } from "@do-soul/alaya-protocol";
@@ -251,6 +253,26 @@ async function executeRecall(
     const encoded = encodeRecallHandlerResults(recallResult, policyOverride);
     assertRecallProductUpdateCompatibility(request, encoded.index.product_updates);
     const delivery = buildRecallDelivery(params, context, encoded.results, { ...recallResult, index: encoded.index });
+    const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
+    const buildReceipt = (
+      payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse,
+      companionWire: SoulMemorySearchResponseWire,
+      companionProjectionOptions?: ProjectPassageRecallOptions
+    ) => verifyFinalRecallDeliveryReceipt({
+      payload,
+      companionWire,
+      ...(companionProjectionOptions === undefined ? {} : { companionProjectionOptions }),
+      workspaceId: context.workspaceId,
+      snapshotId: encoded.index.snapshot_id,
+      taskEvidence: bindCallerTaskEvidence(request.task_evidence!),
+      priorReceipt: recallResult.execution_receipt?.task_delivery_receipt,
+      verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
+      verifiedSession: recallResult.execution_receipt?.verified_session,
+      maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
+      maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
+      pageBudget: request.max_results,
+      providerCalls: recallResult.provider_calls ?? null
+    });
     const preparedPassage = request.response_view === "passage"
       ? prepareFinalPassageResponse({
           deliveryId: delivery.deliveryId,
@@ -258,7 +280,8 @@ async function executeRecall(
           encodedIndex: encoded.index,
           recallResult,
           explainabilityPartial: encoded.explainabilityPartial,
-          policyOverride
+          policyOverride,
+          ...(request.task_evidence === undefined ? {} : { buildReceipt })
         })
       : undefined;
     const effectiveRecallResult = preparedPassage === undefined
@@ -317,30 +340,11 @@ async function executeRecall(
     if (request.task_evidence === undefined) {
       return basePayload;
     }
-    const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
-    const receipt = verifyFinalRecallDeliveryReceipt({
-      payload: basePayload,
-      companionWire: response,
-      ...(preparedPassage === undefined ? {} : {
-        companionProjectionOptions: {
-          ...(preparedPassage.includeContinuity && recallResult.continuity_by_label !== undefined
-            ? { continuityByLabel: recallResult.continuity_by_label } : {}),
-          ...(preparedPassage.includeAttribution && recallResult.directory_attribution_by_label !== undefined
-            ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
-          ...(preparedPassage.enrichment === undefined ? {} : { enrichmentByEntryKey: preparedPassage.enrichment })
-        }
-      }),
-      workspaceId: context.workspaceId,
-      snapshotId: encoded.index.snapshot_id,
-      taskEvidence: bindCallerTaskEvidence(request.task_evidence),
-      priorReceipt: recallResult.execution_receipt?.task_delivery_receipt,
-      verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
-      verifiedSession: recallResult.execution_receipt?.verified_session,
-      maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
-      maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
-      pageBudget: request.max_results,
-      providerCalls: recallResult.provider_calls ?? null
-    });
+    const receipt = preparedPassage?.receipt ?? buildReceipt(
+      basePayload,
+      response,
+      preparedPassage === undefined ? undefined : preparedPassage.projectionOptions
+    );
     return { ...basePayload, task_delivery_receipt: receipt };
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
@@ -538,15 +542,22 @@ function prepareFinalPassageResponse(input: Readonly<{
   readonly recallResult: RecallServiceResult;
   readonly explainabilityPartial: boolean;
   readonly policyOverride: RecallPolicy;
+  readonly buildReceipt?: (
+    payload: SoulRecallPassageResponse,
+    companionWire: SoulMemorySearchResponseWire,
+    companionProjectionOptions?: ProjectPassageRecallOptions
+  ) => TaskDeliveryReceipt;
 }>): Readonly<{
   readonly wire: SoulMemorySearchResponseWire;
   readonly passage: SoulRecallPassageResponse;
+  readonly projectionOptions: ProjectPassageRecallOptions;
+  readonly receipt?: TaskDeliveryReceipt;
   readonly includeDirectory: boolean;
   readonly includeContinuity: boolean;
   readonly includeAttribution: boolean;
   readonly enrichment: RecallServiceResult["passage_enrichment"];
 }> {
-  const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, policyOverride } = input;
+  const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, policyOverride, buildReceipt } = input;
   const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
   const maxTotalTokens = compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens;
   const maxEncodedBytes = compileBudget?.max_encoded_bytes ?? 1_000_000;
@@ -565,6 +576,8 @@ function prepareFinalPassageResponse(input: Readonly<{
   }>): Readonly<{
     readonly wire: SoulMemorySearchResponseWire;
     readonly passage: SoulRecallPassageResponse;
+    readonly projectionOptions: ProjectPassageRecallOptions;
+    readonly receipt?: TaskDeliveryReceipt;
     readonly enrichment: RecallServiceResult["passage_enrichment"];
     readonly jsonBytes: number;
     readonly textBytes: number;
@@ -572,20 +585,24 @@ function prepareFinalPassageResponse(input: Readonly<{
     try {
       const wire = opts.includeDirectory ? wireWithDir : wireWithoutDir;
       const enrichment = filterPassageEnrichment(recallResult.passage_enrichment, opts.includeFragments, opts.includeOpenAt);
-      const passage = projectPassageRecallResponse(wire, {
+      const projectionOptions: ProjectPassageRecallOptions = {
         ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
           ? { continuityByLabel: recallResult.continuity_by_label } : {}),
         ...(opts.includeAttribution && recallResult.directory_attribution_by_label !== undefined
           ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
         ...(enrichment === undefined ? {} : { enrichmentByEntryKey: enrichment })
-      });
-      const jsonBytes = Buffer.byteLength(JSON.stringify(passage), "utf8");
-      const textBytes = Buffer.byteLength(renderPassageRecallText(passage), "utf8");
+      };
+      const passage = projectPassageRecallResponse(wire, projectionOptions);
+      const receipt = buildReceipt?.(passage, wire, projectionOptions);
+      if (receipt !== undefined && !receipt.within_wire_budget) return undefined;
+      const measuredEnvelope = receipt === undefined ? passage : { ...passage, task_delivery_receipt: receipt };
+      const jsonBytes = Buffer.byteLength(JSON.stringify(measuredEnvelope), "utf8");
+      const textBytes = Buffer.byteLength(renderPassageRecallText(measuredEnvelope), "utf8");
       if (jsonBytes > maxEncodedBytes || textBytes > maxEncodedBytes) return undefined;
       if (enrichment !== undefined) {
         const enrichRowCharge = passageEnrichmentRowCharge({
           enrichment,
-          jsonBytes,
+          jsonBytes: Buffer.byteLength(JSON.stringify(passage), "utf8"),
           projectBaselineJsonBytes: (addressOnlyEnrichment) => {
             const baselinePassage = projectPassageRecallResponse(wire, {
               ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
@@ -599,7 +616,11 @@ function prepareFinalPassageResponse(input: Readonly<{
         });
         if (enrichRowCharge > remainingRowBytes) return undefined;
       }
-      return { wire, passage, enrichment, jsonBytes, textBytes };
+      return {
+        wire, passage, projectionOptions,
+        ...(receipt === undefined ? {} : { receipt }),
+        enrichment, jsonBytes, textBytes
+      };
     } catch {
       return undefined;
     }
@@ -618,6 +639,8 @@ function prepareFinalPassageResponse(input: Readonly<{
       return {
         wire: measured.wire,
         passage: measured.passage,
+        projectionOptions: measured.projectionOptions,
+        ...(measured.receipt === undefined ? {} : { receipt: measured.receipt }),
         includeDirectory: step.includeDirectory,
         includeContinuity: step.includeContinuity,
         includeAttribution: step.includeAttribution,

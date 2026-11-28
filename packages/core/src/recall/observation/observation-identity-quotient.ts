@@ -1,11 +1,61 @@
 import {
-  canonicalJson, type AuthoritativeEvidenceSynthesis, type GroundedObservation, type ObservationIdentitySort
+  canonicalJson, type AuthoritativeEvidenceSynthesis, type GroundedDifferenceEdge,
+  type GroundedEqualityEdge, type GroundedObservation, type ObservationIdentitySort
 } from "@do-soul/alaya-protocol";
 import type { ThreeValuedTruth } from "./guard-model.js";
 import { normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 
 type IdentityEntry = Readonly<{ observation: GroundedObservation; qualification: ThreeValuedTruth }>;
 type IdentityQuotient = NonNullable<AuthoritativeEvidenceSynthesis["identity_quotient"]>;
+
+/** Emits structural_exact edges from the selected identity_sort without fabricating edges for unbound mentions. */
+export function sortStructuralEdges(
+  sort: ObservationIdentitySort,
+  entries: readonly IdentityEntry[]
+): Readonly<{ eqEdges: GroundedEqualityEdge[]; diffEdges: GroundedDifferenceEdge[] }> {
+  const groups = new Map<string, GroundedObservation[]>();
+  for (const { observation, qualification } of entries) {
+    if (qualification === "false") continue;
+    const key = sortedIdentityKey(sort, observation);
+    if (key === undefined) continue;
+    const list = groups.get(key) ?? [];
+    list.push(observation);
+    groups.set(key, list);
+  }
+  const eqEdges: GroundedEqualityEdge[] = [];
+  const reps: { key: string; obs: GroundedObservation }[] = [];
+  for (const [key, list] of groups) {
+    const anchor = list[0]!;
+    reps.push({ key, obs: anchor });
+    for (let i = 1; i < list.length; i += 1) {
+      const member = list[i]!;
+      eqEdges.push({
+        edge_id: `sort:eq:${sort.kind}:${eqEdges.length}`,
+        left_observation_id: anchor.observation_id,
+        right_observation_id: member.observation_id,
+        epistemic_status: "structural_exact",
+        supporting_spans: [anchor.mention_span, member.mention_span]
+      });
+    }
+  }
+  const diffEdges: GroundedDifferenceEdge[] = [];
+  if (sort.kind !== "holder_item_class") {
+    for (let i = 0; i < reps.length; i += 1) {
+      for (let j = i + 1; j < reps.length; j += 1) {
+        const left = reps[i]!.obs, right = reps[j]!.obs;
+        diffEdges.push({
+          edge_id: `sort:diff:${sort.kind}:${diffEdges.length}`,
+          left_observation_id: left.observation_id,
+          right_observation_id: right.observation_id,
+          epistemic_status: "structural_exact",
+          supporting_spans: [left.mention_span, right.mention_span],
+          reason: `distinct ${sort.kind} quotient keys`
+        });
+      }
+    }
+  }
+  return { eqEdges, diffEdges };
+}
 
 /** Contract-selected identity uses structured operands, never lexical equivalence or a display label. */
 export function projectIdentityQuotient(sort: ObservationIdentitySort, entries: readonly IdentityEntry[]): IdentityQuotient {

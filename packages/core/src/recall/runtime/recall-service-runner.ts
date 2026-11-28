@@ -395,33 +395,32 @@ export function runConditionalFieldRecallWithReceipt(
   cost.markAfterProjection();
   let execution_receipt: ConditionalFieldExecutionReceipt = { ...receiptBase, actual: cost.snapshot() };
   const pending = pendingIssuedDeliveryOf(index);
-  const deliveryIdForReceipt = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
-  let authoritativeBudgetWork: number | undefined;
   const captureAuthoritativeWork = (): void => {
     cost.captureBudgetWork((work) => {
-      authoritativeBudgetWork = work;
       capture_budget_work?.(work);
     });
   };
   let loopSurface: import("../conditional-field/observers/observe-ports.js").ObserverMemberIndexSurface | undefined;
   const attachTaskReceipt = (): void => {
     if (input.task_evidence === undefined) return;
+    const preLoopDeliveryId = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
     const loopResult = runTaskEvidenceObservationLoop({
       input,
       initialIndex: index,
       cost,
       executionReceipt: execution_receipt,
-      deliveryId: deliveryIdForReceipt ?? "delivery_unset",
+      deliveryId: preLoopDeliveryId ?? "delivery_unset",
       requestDigest: recallDeliveryIdentity(input).request_digest,
-      ...(authoritativeBudgetWork === undefined ? {} : { authoritativeBudgetWork })
+      ...(pending?.request_digest === undefined ? {} : { pendingRequestDigest: pending.request_digest })
     });
     index = loopResult.index;
     execution_receipt = loopResult.execution_receipt;
     loopSurface = loopResult.surface;
   };
   if (issue === "defer") {
-    captureAuthoritativeWork();
     attachTaskReceipt();
+    captureAuthoritativeWork();
+    const deliveryIdForReceipt = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
     return { index, execution_receipt, delivery_id: deliveryIdForReceipt, execution_id: pending?.query_key,
       ...(loopSurface === undefined ? {} : { surface: loopSurface }),
       retained_bytes: preparedFieldRetentionBytes(index), retain_until: preparedFieldDeadline(index), issue: (issued) => {
@@ -432,6 +431,7 @@ export function runConditionalFieldRecallWithReceipt(
       } finally { Object.assign(execution_receipt, { actual: cost.snapshot() }); }
     } };
   }
+  attachTaskReceipt();
   try { issueRetainedIndex(index); }
   catch (error) {
     cost.invalidateBudgetWork();
@@ -439,7 +439,6 @@ export function runConditionalFieldRecallWithReceipt(
   }
   Object.assign(execution_receipt, { actual: cost.snapshot() });
   captureAuthoritativeWork();
-  attachTaskReceipt();
   return { index, execution_receipt, ...(loopSurface === undefined ? {} : { surface: loopSurface }) };
 }
 
@@ -562,7 +561,7 @@ function runCompiledConditionalFieldRecall(
       Date.parse(input.expires_at) - Date.parse(input.lifetime_now ?? new Date().toISOString())));
     const deadline = Date.now() + leaseMs;
     stageIndexField(index, prepareFieldCommit(retained, index.continuation ?? input.continuation ?? null,
-      index, progressDelivery.query_key, input.workspace_id, deadline), retained, input, deadline);
+      index, progressDelivery.query_key, input.workspace_id, deadline), retained, input, deadline, progressDelivery.query_key);
   }
   cost.recordRetainedLevels(retainedFieldLevels(retained, input.budget.memory_bytes));
   return index;

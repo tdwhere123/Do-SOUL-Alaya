@@ -274,7 +274,15 @@ export const GroundedObservationSchema = z.object({
   support_role: ObservationSupportRoleSchema.optional(),
   referent_resolution: ObservationReferentResolutionSchema.optional(),
   supersedes_observation_id: BoundedIdSchema.optional(), read_target: ObservationReadTargetSchema.optional()
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  if (value.verbatim_text !== value.mention_span.text) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "verbatim_text must match mention_span.text",
+      path: ["verbatim_text"]
+    });
+  }
+});
 export type GroundedObservation = z.infer<typeof GroundedObservationSchema>;
 
 export type ObservationAdmissionRefusalReason =
