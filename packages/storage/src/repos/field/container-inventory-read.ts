@@ -12,7 +12,16 @@ import type { SqliteFieldSourceRecordRepo } from "./source-repo.js";
 
 const QUOTE_BYTES = 24;
 const MAX_CONTAINER_MEMBERS = 1024;
+const HOST_SESSION_DOMAIN_PREFIX = "host-session:";
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function candidateHostSessionLedgerKeys(domainId: string): readonly string[] {
+  if (domainId.startsWith(HOST_SESSION_DOMAIN_PREFIX)) {
+    const stripped = domainId.slice(HOST_SESSION_DOMAIN_PREFIX.length);
+    return stripped.length > 0 ? [stripped, domainId] : [domainId];
+  }
+  return [domainId];
+}
 
 export const PREFIX_FIRST_RANGE_SQL = `
   WITH _lim(max_payload_bytes) AS (VALUES (?))
@@ -134,50 +143,55 @@ export function readContainerInventoryManifest(
       WHERE workspace_id = ? AND container_key = ? AND round_index IS NULL LIMIT 1
     `);
 
+    const ledgerKeys = candidateHostSessionLedgerKeys(domainId);
     const roundRows: { root_id: string; state: string }[] = [];
-    let lastRoundIndex: number | undefined;
-    while (roundRows.length <= MAX_CONTAINER_MEMBERS) {
+    for (const ledgerKey of ledgerKeys) {
+      let lastRoundIndex: number | undefined;
+      while (roundRows.length <= MAX_CONTAINER_MEMBERS) {
+        if (rowsRead >= maxWork || maxBytes - bytesRead < QUOTE_BYTES) {
+          return fail("open", "resource_limited");
+        }
+        const admissiblePayload = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead - QUOTE_BYTES) : METADATA_MAX;
+        const raw = (lastRoundIndex === undefined
+          ? firstRoundStmt.get(admissiblePayload, workspaceId, ledgerKey)
+          : nextRoundStmt.get(admissiblePayload, workspaceId, ledgerKey, lastRoundIndex)) as Record<string, unknown> | undefined;
+        if (raw === undefined) break;
+        rowsRead += 1;
+        const payloadBytes = typeof raw.payload_bytes === "number" ? raw.payload_bytes : undefined;
+        const rootId = decodeBlobText(raw.root_id);
+        const state = decodeBlobText(raw.state);
+        if (payloadBytes === undefined || payloadBytes > admissiblePayload || typeof rootId !== "string" || typeof state !== "string") {
+          bytesRead += QUOTE_BYTES;
+          return fail("open", "resource_limited");
+        }
+        bytesRead += QUOTE_BYTES + payloadBytes;
+        roundRows.push({ root_id: rootId, state });
+        lastRoundIndex = typeof raw.round_index === "number" ? raw.round_index : undefined;
+        if (lastRoundIndex === undefined) {
+          return fail("open", "erased_or_incomplete_container_round");
+        }
+        if (rowsRead >= maxWork) {
+          return fail("open", "resource_limited");
+        }
+      }
+      if (roundRows.length > MAX_CONTAINER_MEMBERS) return fail("open", "container_exceeds_limit");
+    }
+
+    // Check all candidate host-session ledger keys for unpaired or erased unbound messages before certifying or falling through.
+    for (const ledgerKey of ledgerKeys) {
       if (rowsRead >= maxWork || maxBytes - bytesRead < QUOTE_BYTES) {
         return fail("open", "resource_limited");
       }
-      const admissiblePayload = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead - QUOTE_BYTES) : METADATA_MAX;
-      const raw = (lastRoundIndex === undefined
-        ? firstRoundStmt.get(admissiblePayload, workspaceId, domainId)
-        : nextRoundStmt.get(admissiblePayload, workspaceId, domainId, lastRoundIndex)) as Record<string, unknown> | undefined;
-      if (raw === undefined) break;
-      rowsRead += 1;
-      const payloadBytes = typeof raw.payload_bytes === "number" ? raw.payload_bytes : undefined;
-      const rootId = decodeBlobText(raw.root_id);
-      const state = decodeBlobText(raw.state);
-      if (payloadBytes === undefined || payloadBytes > admissiblePayload || typeof rootId !== "string" || typeof state !== "string") {
+      const unboundMsg = unboundMessageStmt.get(workspaceId, ledgerKey) as { erased?: number } | undefined;
+      if (unboundMsg !== undefined) {
+        rowsRead += 1;
         bytesRead += QUOTE_BYTES;
-        return fail("open", "resource_limited");
+        const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
+        if (unboundMsg.erased === 1) {
+          return fail("open", "erased_or_incomplete_container_round", pendingCount);
+        }
+        return fail("open", "pending_container_rounds", pendingCount + 1);
       }
-      bytesRead += QUOTE_BYTES + payloadBytes;
-      roundRows.push({ root_id: rootId, state });
-      lastRoundIndex = typeof raw.round_index === "number" ? raw.round_index : undefined;
-      if (lastRoundIndex === undefined) {
-        return fail("open", "erased_or_incomplete_container_round");
-      }
-      if (rowsRead >= maxWork) {
-        return fail("open", "resource_limited");
-      }
-    }
-    if (roundRows.length > MAX_CONTAINER_MEMBERS) return fail("open", "container_exceeds_limit");
-
-    // Check for any unpaired trailing or erased unbound host-session message before certifying or falling through.
-    if (rowsRead >= maxWork || maxBytes - bytesRead < QUOTE_BYTES) {
-      return fail("open", "resource_limited");
-    }
-    const unboundMsg = unboundMessageStmt.get(workspaceId, domainId) as { erased?: number } | undefined;
-    if (unboundMsg !== undefined) {
-      rowsRead += 1;
-      bytesRead += QUOTE_BYTES;
-      const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
-      if (unboundMsg.erased === 1) {
-        return fail("open", "erased_or_incomplete_container_round", pendingCount);
-      }
-      return fail("open", "pending_container_rounds", pendingCount + 1);
     }
 
     if (roundRows.length > 0) {
@@ -285,6 +299,16 @@ function verifyBoundedMembers(
       `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
       (${metaSize}) AS metadata_bytes,
       typeof(source_body) = 'text' AS retained,
+      EXISTS(
+        SELECT 1 FROM projection_erase_barriers b
+        WHERE b.workspace_id = source_records.workspace_id
+          AND b.subject_kind = 'source_record' AND b.subject_id = source_records.record_id
+      ) AS erased,
+      EXISTS(
+        SELECT 1 FROM privacy_current_quarantine q
+        WHERE q.workspace_id = source_records.workspace_id
+          AND q.object_kind = 'source_record' AND q.object_id = source_records.record_id
+      ) AS quarantined,
       CASE WHEN typeof(source_body) = 'text' AND typeof(retained_content_bytes) = 'integer' AND retained_content_bytes = octet_length(source_body)
            THEN retained_content_bytes ELSE NULL END AS body_bytes,
       CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN (
@@ -299,6 +323,16 @@ function verifyBoundedMembers(
       `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
       (${metaSize}) AS metadata_bytes,
       typeof(source_body) = 'text' AS retained,
+      EXISTS(
+        SELECT 1 FROM projection_erase_barriers b
+        WHERE b.workspace_id = source_records.workspace_id
+          AND b.subject_kind = 'source_record' AND b.subject_id = source_records.record_id
+      ) AS erased,
+      EXISTS(
+        SELECT 1 FROM privacy_current_quarantine q
+        WHERE q.workspace_id = source_records.workspace_id
+          AND q.object_kind = 'source_record' AND q.object_id = source_records.record_id
+      ) AS quarantined,
       CASE WHEN typeof(source_body) = 'text' AND typeof(retained_content_bytes) = 'integer' AND retained_content_bytes = octet_length(source_body)
            THEN retained_content_bytes ELSE NULL END AS body_bytes,
       1 AS is_current
@@ -333,7 +367,14 @@ function verifyBoundedMembers(
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "resource_limited" };
     }
     bytesRead += measuredMeta + QUOTE_BYTES;
-    if (raw.retained !== 1 || typeof raw.body_bytes !== "number" || !Number.isSafeInteger(raw.body_bytes) || raw.body_bytes < 0) {
+    if (
+      raw.retained !== 1 ||
+      raw.erased === 1 ||
+      raw.quarantined === 1 ||
+      typeof raw.body_bytes !== "number" ||
+      !Number.isSafeInteger(raw.body_bytes) ||
+      raw.body_bytes < 0
+    ) {
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
     }
     if (raw.is_current !== 1) {

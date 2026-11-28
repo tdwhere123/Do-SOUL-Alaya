@@ -12,7 +12,15 @@ import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measur
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
 import type { ManifestQaArgs } from "./args.js";
-import { openCompletionCache, type CompletionCache, type CompletionCacheKey } from "./cache.js";
+import {
+  estimateCompletionUsd,
+  openCompletionCache,
+  requireQaModelPricing,
+  resolveQaModelPricing,
+  type CompletionCache,
+  type CompletionCacheKey,
+  type QaModelPricing
+} from "./cache.js";
 import { assertNotHeldOut, isKernelContainedPath, isKernelPhysicalNamedPath } from "./held-out.js";
 import type { ManifestQaItem, OpenAdmittedRegularFile } from "./items.js";
 import {
@@ -23,6 +31,11 @@ import {
   preflightManifestQaRun,
   prepareContainedScratchDirectory
 } from "./preflight.js";
+import { buildSummary, type SummaryRunMeta } from "./summary.js";
+
+const MAX_PAID_RETRIES = 2;
+const RETRY_DELAYS_MS = [400, 800] as const;
+const MAX_OUTPUT_TOKENS = 1600;
 
 export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
   const openSnapshots = new Map<string, OpenAdmittedRegularFile>();
@@ -34,12 +47,23 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
   let scratch: string | undefined;
   let scratchOwned = false;
   let outputsReady = false;
+  let plannedItems: readonly ManifestQaItem[] = [];
+  let runStatus: "complete" | "aborted" = "aborted";
+  let abortReason: string | undefined;
   const verdicts: Record<string, unknown>[] = [];
   const receipts: Record<string, unknown>[] = [];
   try {
     const admitted = preflightManifestQaRun(rawArgs, openSnapshots);
+    plannedItems = admitted.preflighted.map((entry) => entry.item);
     const answerCfg = resolveQaChatConfig();
     const judgeCfg = resolveQaJudgeChatConfig();
+    const answerPricing = rawArgs.usdCap !== undefined
+      ? requireQaModelPricing(answerCfg.model)
+      : resolveQaModelPricing(answerCfg.model);
+    const judgePricing = rawArgs.usdCap !== undefined
+      ? requireQaModelPricing(judgeCfg.model)
+      : resolveQaModelPricing(judgeCfg.model);
+
     boundOut = admitted.boundOut;
     ensureContainedPhysicalDirectory(boundOut, boundOut, "out", false);
     const claimed = acquireExclusiveOutLock(boundOut);
@@ -57,9 +81,9 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
 
     cache = openCompletionCache(admitted.boundCacheSqlite);
     outputsReady = true;
-    const answer = cachedChat(answerCfg, cache, rawArgs.usdCap, false);
-    const judge = cachedChat(judgeCfg, cache, rawArgs.usdCap, false);
-    const grounding = cachedChat(answerCfg, cache, rawArgs.usdCap, true);
+    const answer = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, false);
+    const judge = cachedChat(judgeCfg, judgePricing, cache, rawArgs.usdCap, false);
+    const grounding = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, true);
     for (const [groupIndex, group] of grouped.entries()) {
       const groupSessionRoot = join(
         sessionsRoot,
@@ -76,11 +100,19 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
         }
       });
     }
+    runStatus = "complete";
+  } catch (error) {
+    abortReason = error instanceof Error ? error.message : String(error);
+    throw error;
   } finally {
     closeAllOpenSnapshots(openSnapshots);
     try {
       if (outputsReady && boundOut !== undefined && cache !== undefined) {
-        writeOutputs(boundOut, verdicts, receipts, cache.stats);
+        writeOutputs(boundOut, verdicts, receipts, cache.stats, {
+          status: runStatus,
+          plannedItems,
+          ...(abortReason === undefined ? {} : { abortReason })
+        });
       }
     } finally {
       cache?.close();
@@ -153,8 +185,18 @@ function releaseExclusiveOutLock(
   }
 }
 
+function isRetryableAttemptError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /(?:429|500|502|503|504|ECONNRESET|ETIMEDOUT|fetch failed|network)/iu.test(msg);
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function cachedChat(
   config: ReturnType<typeof resolveQaChatConfig>,
+  resolvedPricing: QaModelPricing | undefined,
   cache: CompletionCache,
   usdCap: number | undefined,
   jsonObject: boolean
@@ -164,7 +206,7 @@ function cachedChat(
       providerUrl: config.url,
       model: config.model,
       temperature: 0,
-      maxTokens: 1600,
+      maxTokens: MAX_OUTPUT_TOKENS,
       mode: "json",
       jsonObject,
       messages: [
@@ -174,36 +216,65 @@ function cachedChat(
     };
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
-    if (usdCap !== undefined && (usdCap <= 0 || cache.stats.estimated_usd >= usdCap)) {
+    if (usdCap !== undefined && usdCap <= 0) {
       throw new AlayaError("CONFLICT", `usd cap exhausted before paid call: ${cache.stats.estimated_usd} >= ${usdCap}`);
     }
-    const execution = await executeProviderChatCompletion({
-      providerUrl: config.url,
-      apiKey: config.apiKey,
-      model: config.model,
-      systemPrompt: system,
-      userPrompt: user,
-      temperature: 0,
-      maxOutputTokens: 1600,
-      mode: "json",
-      jsonObject,
-      env: process.env
-    }, {
-      maxRetries: 2,
-      retryDelaysMs: [400, 800],
-      retryHttpStatuses: [429, 500, 502, 503, 504],
-      retryNetworkErrors: true
-    });
-    const usage = {
-      prompt_tokens: execution.result.usage?.inputTokens ?? 0,
-      completion_tokens: execution.result.usage?.outputTokens ?? 0
-    };
-    cache.addCost(usage);
-    if (usdCap !== undefined && cache.stats.estimated_usd > usdCap) {
-      throw new AlayaError("CONFLICT", `usd cap exceeded after call: ${cache.stats.estimated_usd} > ${usdCap}`);
+    const pricing = resolvedPricing ?? requireQaModelPricing(config.model);
+    const upperInputTokens = Buffer.byteLength(JSON.stringify(key.messages), "utf8") + 256;
+    const upperAttemptUsd = estimateCompletionUsd(
+      { prompt_tokens: upperInputTokens, completion_tokens: MAX_OUTPUT_TOKENS },
+      pricing
+    );
+
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= MAX_PAID_RETRIES; attempt += 1) {
+      if (usdCap !== undefined && cache.stats.estimated_usd + upperAttemptUsd > usdCap) {
+        throw new AlayaError(
+          "CONFLICT",
+          `usd cap cannot fund paid attempt (${config.model}): ${cache.stats.estimated_usd} + ${upperAttemptUsd} > ${usdCap}`
+        );
+      }
+      cache.reserveAttemptUsd(upperAttemptUsd);
+      try {
+        const execution = await executeProviderChatCompletion({
+          providerUrl: config.url,
+          apiKey: config.apiKey,
+          model: config.model,
+          systemPrompt: system,
+          userPrompt: user,
+          temperature: 0,
+          maxOutputTokens: MAX_OUTPUT_TOKENS,
+          mode: "json",
+          jsonObject,
+          env: process.env
+        }, {
+          maxRetries: 0,
+          retryDelaysMs: [],
+          retryHttpStatuses: [],
+          retryNetworkErrors: false
+        });
+        const usage = {
+          prompt_tokens: execution.result.usage?.inputTokens ?? upperInputTokens,
+          completion_tokens: execution.result.usage?.outputTokens ?? Math.max(1, Buffer.byteLength(execution.result.text, "utf8"))
+        };
+        const actualUsd = estimateCompletionUsd(usage, pricing);
+        cache.settleReservedAttempt(upperAttemptUsd, usage, actualUsd);
+        if (usdCap !== undefined && cache.stats.estimated_usd > usdCap) {
+          throw new AlayaError("CONFLICT", `usd cap exceeded after call: ${cache.stats.estimated_usd} > ${usdCap}`);
+        }
+        cache.put(key, execution.result.text, usage);
+        return execution.result.text;
+      } catch (error) {
+        // Keep the worst-case reservation debited on failed provider attempts so retries remain strictly bounded.
+        cache.failReservedAttempt();
+        lastError = error;
+        if (attempt >= MAX_PAID_RETRIES || !isRetryableAttemptError(error)) {
+          throw error;
+        }
+        await delayMs(RETRY_DELAYS_MS[attempt] ?? 800);
+      }
     }
-    cache.put(key, execution.result.text, usage);
-    return execution.result.text;
+    throw lastError;
   };
 }
 
@@ -247,6 +318,8 @@ async function evaluateItem(
   const receipt = asPublicRecord(grounded.finalRecall);
   const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
   const scopeKind = grounded.taskEvidence?.contract.declared_scope.scope_kind;
+  const objective = grounded.taskEvidence?.contract.objective;
+  const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
   return {
     verdict: { ...verdict, cohort: item.cohort, category: item.category },
     receipt: {
@@ -254,10 +327,15 @@ async function evaluateItem(
       cohort: item.cohort,
       task_delivery_receipt: taskReceipt !== undefined,
       ...(scopeKind === undefined ? {} : { scope_kind: scopeKind }),
+      ...(objective === undefined ? {} : {
+        objective_kind: objective.kind,
+        ...(objective.kind === "at_least_k" ? { threshold_k: objective.threshold_k } : {})
+      }),
       semantic_status: taskReceipt?.semantic_status,
       scope_status: taskReceipt?.scope_status,
       execution_stop_reason: taskReceipt?.execution_stop_reason,
       within_wire_budget: taskReceipt?.within_wire_budget,
+      ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
       groundingStats: grounded.groundingStats,
       delivered_count: delivered.length
     }
@@ -302,12 +380,13 @@ function writeOutputs(
   out: string,
   verdicts: readonly Record<string, unknown>[],
   receipts: readonly Record<string, unknown>[],
-  stats: CompletionCache["stats"]
+  stats: CompletionCache["stats"],
+  meta: SummaryRunMeta
 ): void {
   const entries: readonly (readonly [string, string])[] = [
     ["verdicts.jsonl", verdicts.map((row) => JSON.stringify(row)).join("\n") + (verdicts.length > 0 ? "\n" : "")],
     ["receipts.jsonl", receipts.map((row) => JSON.stringify(row)).join("\n") + (receipts.length > 0 ? "\n" : "")],
-    ["summary.json", `${JSON.stringify(buildSummary(verdicts, receipts, stats), null, 2)}\n`]
+    ["summary.json", `${JSON.stringify(buildSummary(verdicts, receipts, stats, meta), null, 2)}\n`]
   ];
   for (const [name, content] of entries) {
     const target = join(out, name);
@@ -337,82 +416,4 @@ function writeRegularOutputNoFollow(target: string, content: string, label: stri
   } finally {
     closeSync(fd);
   }
-}
-
-export function isFalseCertifiedCompleteReceipt(row: Record<string, unknown>): boolean {
-  if (row.scope_kind === "open_corpus" &&
-      (row.semantic_status === "certified_complete" || row.scope_status === "exhausted_under_contract")) {
-    return true;
-  }
-  if (row.semantic_status !== "certified_complete") {
-    return false;
-  }
-  return row.scope_status !== "exhausted_under_contract" ||
-    row.execution_stop_reason !== "no_unresolved_gaps" ||
-    row.within_wire_budget !== true;
-}
-
-function buildSummary(
-  verdicts: readonly Record<string, unknown>[],
-  receipts: readonly Record<string, unknown>[],
-  stats: CompletionCache["stats"]
-) {
-  const byCohort: Record<string, ReturnType<typeof emptyTally>> = {};
-  for (const row of verdicts) {
-    const cohort = String(row.cohort ?? "items");
-    byCohort[cohort] = addTally(byCohort[cohort] ?? emptyTally(), row);
-  }
-  return {
-    overall: tallyAll(verdicts),
-    panel24: byCohort.panel24 ?? emptyTally(),
-    lme60: byCohort.lme60 ?? emptyTally(),
-    locomo60: byCohort.locomo60 ?? emptyTally(),
-    answerable: tallyAll(verdicts.filter((row) => row.isAbstention !== true)),
-    abstention: tallyAll(verdicts.filter((row) => row.isAbstention === true)),
-    lme60_by_type: groupBy(verdicts.filter((row) => row.cohort === "lme60"), "questionType"),
-    locomo60_by_cat: groupBy(verdicts.filter((row) => row.cohort === "locomo60"), "category"),
-    audit: {
-      task_receipt_attached: receipts.filter((row) => row.task_delivery_receipt === true).length,
-      admitted_mentions: sum(receipts, (row) => Number(asPublicRecord(row.groundingStats)?.admittedMentions ?? 0)),
-      rejected_mentions: sum(receipts, (row) => Number(asPublicRecord(row.groundingStats)?.rejectedMentions ?? 0)),
-      false_certified_complete: receipts.filter(isFalseCertifiedCompleteReceipt).length
-    },
-    held_out_cases: 0,
-    usd: stats
-  };
-}
-
-interface CohortTally {
-  total: number;
-  correct: number;
-  accuracy: number | null;
-}
-
-function emptyTally(): CohortTally {
-  return { total: 0, correct: 0, accuracy: null };
-}
-
-function addTally(state: CohortTally, row: Record<string, unknown>): CohortTally {
-  const total = state.total + 1;
-  const correct = state.correct + (row.correct === true ? 1 : 0);
-  return { total, correct, accuracy: total === 0 ? null : correct / total };
-}
-
-function tallyAll(rows: readonly Record<string, unknown>[]): CohortTally {
-  let state = emptyTally();
-  for (const row of rows) state = addTally(state, row);
-  return state;
-}
-
-function groupBy(rows: readonly Record<string, unknown>[], key: string): Record<string, CohortTally> {
-  const grouped: Record<string, CohortTally> = {};
-  for (const row of rows) {
-    const label = String(row[key] ?? "unknown");
-    grouped[label] = addTally(Object.hasOwn(grouped, label) ? grouped[label]! : emptyTally(), row);
-  }
-  return grouped;
-}
-
-function sum(rows: readonly Record<string, unknown>[], read: (row: Record<string, unknown>) => number): number {
-  return rows.reduce((total, row) => total + read(row), 0);
 }

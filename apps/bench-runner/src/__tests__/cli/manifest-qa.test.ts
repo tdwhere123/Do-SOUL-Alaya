@@ -20,7 +20,7 @@ import {
 } from "../../cli/manifest-qa/preflight.js";
 import * as cacheModule from "../../cli/manifest-qa/cache.js";
 import { openCompletionCache } from "../../cli/manifest-qa/cache.js";
-import { isFalseCertifiedCompleteReceipt } from "../../cli/manifest-qa/execute.js";
+import { isFalseCertifiedCompleteReceipt } from "../../cli/manifest-qa/summary.js";
 import { runCli } from "../../cli/index.js";
 import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
 
@@ -316,8 +316,41 @@ describe("manifest-qa CLI", () => {
       expect(await runCli([
         "manifest-qa", "--manifest", manifest, "--out", outDir, "--cache-sqlite", cacheDb, "--usd-cap", "0"
       ])).toBe(2);
-      const summary = JSON.parse(readFileSync(join(outDir, "summary.json"), "utf8")) as { usd: { api_calls: number } };
+      const summary = JSON.parse(readFileSync(join(outDir, "summary.json"), "utf8")) as {
+        status: string;
+        complete: boolean;
+        planned_total: number;
+        completed_total: number;
+        overall: { planned: number; total: number; accuracy: number | null };
+        usd: { api_calls: number };
+      };
       expect(summary.usd.api_calls).toBe(0);
+      expect(summary.status).toBe("aborted");
+      expect(summary.complete).toBe(false);
+      expect(summary.planned_total).toBe(2);
+      expect(summary.completed_total).toBe(0);
+      expect(summary.overall).toMatchObject({ planned: 2, total: 0, accuracy: null });
+
+      // Refuses unpriced models fail-closed when --usd-cap is set, and rejects insufficient micro-caps before attempting network calls
+      process.env.ALAYA_QA_MODEL = "unknown-unpriced-model";
+      const unpricedOut = join(runRoot, "out-unpriced");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", unpricedOut, "--usd-cap", "1.0"
+      ])).toBe(2);
+      expect(existsSync(unpricedOut)).toBe(false);
+      process.env.ALAYA_QA_MODEL = "gpt-4o";
+      const microCapOut = join(runRoot, "out-micro-cap");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", microCapOut, "--cache-sqlite", cacheDb, "--usd-cap", "0.0001"
+      ])).toBe(2);
+      const microSummary = JSON.parse(readFileSync(join(microCapOut, "summary.json"), "utf8")) as {
+        status: string;
+        usd: { api_calls: number; estimated_usd: number };
+      };
+      expect(microSummary.status).toBe("aborted");
+      expect(microSummary.usd.api_calls).toBe(0);
+      expect(microSummary.usd.estimated_usd).toBe(0);
+      process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
 
       // Refuses symlinked group session directory under _sessions before daemon startup
       const symlinkGroupOut = join(runRoot, "out-symlink-group");
@@ -566,14 +599,45 @@ describe("manifest-qa CLI", () => {
         process.stderr.write = prevErr;
       }
 
-      // Summary false_certified_complete accepts valid exhausted certification (no_unresolved_gaps) and flags premature/open-corpus certification
+      // Summary false_certified_complete accepts valid exhausted certification and valid at_least_k positive witness on open scope
+      expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "open_corpus",
+        objective_kind: "at_least_k",
+        threshold_k: 1,
+        semantic_status: "certified_complete",
+        scope_status: "open",
+        execution_stop_reason: "no_unresolved_gaps",
+        within_wire_budget: true,
+        task_answer_bounds: { min: 1, max: "unbounded", singleton_answer: "true" }
+      })).toBe(false);
+      expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "open_corpus",
+        objective_kind: "at_least_k",
+        threshold_k: 2,
+        semantic_status: "certified_complete",
+        scope_status: "open",
+        execution_stop_reason: "no_unresolved_gaps",
+        within_wire_budget: true,
+        task_answer_bounds: { min: 1, max: "unbounded", singleton_answer: "true" }
+      })).toBe(true);
       expect(isFalseCertifiedCompleteReceipt({
         scope_kind: "frozen_authorized_subset",
+        objective_kind: "exact_count",
         semantic_status: "certified_complete",
         scope_status: "exhausted_under_contract",
         execution_stop_reason: "no_unresolved_gaps",
-        within_wire_budget: true
+        within_wire_budget: true,
+        task_answer_bounds: { min: 2, max: 2, singleton_answer: 2 }
       })).toBe(false);
+      expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "frozen_authorized_subset",
+        objective_kind: "exact_count",
+        semantic_status: "certified_complete",
+        scope_status: "exhausted_under_contract",
+        execution_stop_reason: "no_unresolved_gaps",
+        within_wire_budget: true,
+        task_answer_bounds: { min: 1, max: 2 }
+      })).toBe(true);
       expect(isFalseCertifiedCompleteReceipt({
         scope_kind: "frozen_authorized_subset",
         semantic_status: "certified_complete",

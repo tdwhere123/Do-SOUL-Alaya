@@ -10,8 +10,14 @@ export interface CompletionCacheUsage {
   completion_tokens: number;
 }
 
+export interface QaModelPricing {
+  readonly inputUsdPerMillion: number;
+  readonly outputUsdPerMillion: number;
+}
+
 export interface CompletionCacheStats {
   api_calls: number;
+  failed_attempts: number;
   cache_hits: number;
   prompt_tokens: number;
   completion_tokens: number;
@@ -22,7 +28,9 @@ export interface CompletionCache {
   readonly stats: CompletionCacheStats;
   get(input: CompletionCacheKey): string | undefined;
   put(input: CompletionCacheKey, content: string, usage: CompletionCacheUsage): void;
-  addCost(usage: CompletionCacheUsage): void;
+  reserveAttemptUsd(upperUsd: number): void;
+  settleReservedAttempt(reservedUsd: number, usage: CompletionCacheUsage, actualUsd: number): void;
+  failReservedAttempt(): void;
   close(): void;
 }
 
@@ -36,8 +44,30 @@ export interface CompletionCacheKey {
   readonly messages: readonly { readonly role: string; readonly content: string }[];
 }
 
-const DEFAULT_QA_INPUT_PRICE_USD_PER_MILLION = 0.15;
-const DEFAULT_QA_OUTPUT_PRICE_USD_PER_MILLION = 0.6;
+const KNOWN_QA_MODEL_PRICING: ReadonlyArray<readonly [RegExp, QaModelPricing]> = [
+  [/^gpt-4o-mini(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.60 }],
+  [/^gpt-4o(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 2.50, outputUsdPerMillion: 10.00 }],
+  [/^gpt-4\.1-nano(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 0.10, outputUsdPerMillion: 0.40 }],
+  [/^gpt-4\.1-mini(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 0.40, outputUsdPerMillion: 1.60 }],
+  [/^gpt-4\.1(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 2.00, outputUsdPerMillion: 8.00 }],
+  [/^o[34]-mini(?:-\d{4}-\d{2}-\d{2})?$/u, { inputUsdPerMillion: 1.10, outputUsdPerMillion: 4.40 }]
+];
+
+export function resolveQaModelPricing(model: string): QaModelPricing | undefined {
+  const normalized = model.trim();
+  for (const [pattern, pricing] of KNOWN_QA_MODEL_PRICING) {
+    if (pattern.test(normalized)) return pricing;
+  }
+  return undefined;
+}
+
+export function requireQaModelPricing(model: string): QaModelPricing {
+  const pricing = resolveQaModelPricing(model);
+  if (pricing === undefined) {
+    throw new AlayaError("VALIDATION", `unpriced QA model '${model}'; configure a known priced model before running paid or capped QA`);
+  }
+  return pricing;
+}
 
 const CREATE_SQL = `CREATE TABLE IF NOT EXISTS bench_qa_completion_cache (
   cache_key TEXT PRIMARY KEY,
@@ -53,7 +83,12 @@ const CREATE_SQL = `CREATE TABLE IF NOT EXISTS bench_qa_completion_cache (
 
 export function openCompletionCache(path: string | undefined): CompletionCache {
   const stats: CompletionCacheStats = {
-    api_calls: 0, cache_hits: 0, prompt_tokens: 0, completion_tokens: 0, estimated_usd: 0
+    api_calls: 0,
+    failed_attempts: 0,
+    cache_hits: 0,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    estimated_usd: 0
   };
   if (path === undefined) return memoryCache(stats);
   for (const candidate of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
@@ -113,8 +148,17 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
         created_at: new Date().toISOString()
       });
     },
-    addCost(usage) {
-      addUsage(stats, usage);
+    reserveAttemptUsd(upperUsd) {
+      stats.estimated_usd += upperUsd;
+    },
+    settleReservedAttempt(reservedUsd, usage, actualUsd) {
+      stats.api_calls += 1;
+      stats.prompt_tokens += usage.prompt_tokens;
+      stats.completion_tokens += usage.completion_tokens;
+      stats.estimated_usd = Math.max(0, stats.estimated_usd - reservedUsd) + actualUsd;
+    },
+    failReservedAttempt() {
+      stats.failed_attempts += 1;
     },
     close() {
       db.close();
@@ -122,10 +166,10 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
   };
 }
 
-export function estimateCompletionUsd(usage: CompletionCacheUsage): number {
+export function estimateCompletionUsd(usage: CompletionCacheUsage, pricing: QaModelPricing): number {
   return (
-    usage.prompt_tokens * DEFAULT_QA_INPUT_PRICE_USD_PER_MILLION +
-    usage.completion_tokens * DEFAULT_QA_OUTPUT_PRICE_USD_PER_MILLION
+    usage.prompt_tokens * pricing.inputUsdPerMillion +
+    usage.completion_tokens * pricing.outputUsdPerMillion
   ) / 1_000_000;
 }
 
@@ -142,18 +186,20 @@ function memoryCache(stats: CompletionCacheStats): CompletionCache {
     put(input, content) {
       rows.set(cacheKey(input), content);
     },
-    addCost(usage) {
-      addUsage(stats, usage);
+    reserveAttemptUsd(upperUsd) {
+      stats.estimated_usd += upperUsd;
+    },
+    settleReservedAttempt(reservedUsd, usage, actualUsd) {
+      stats.api_calls += 1;
+      stats.prompt_tokens += usage.prompt_tokens;
+      stats.completion_tokens += usage.completion_tokens;
+      stats.estimated_usd = Math.max(0, stats.estimated_usd - reservedUsd) + actualUsd;
+    },
+    failReservedAttempt() {
+      stats.failed_attempts += 1;
     },
     close() {}
   };
-}
-
-function addUsage(stats: CompletionCacheStats, usage: CompletionCacheUsage): void {
-  stats.api_calls += 1;
-  stats.prompt_tokens += usage.prompt_tokens;
-  stats.completion_tokens += usage.completion_tokens;
-  stats.estimated_usd += estimateCompletionUsd(usage);
 }
 
 function cacheKey(input: CompletionCacheKey): string {

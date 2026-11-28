@@ -257,5 +257,33 @@ describe("container inventory manifest verification", () => {
       pendingRoundCount: 1,
       reason: "pending_container_rounds"
     });
+    const withCanonicalHostPrefix = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "host-session:tail-conv",
+      authorizedScopes: ["project"]
+    });
+    expect(withCanonicalHostPrefix).toMatchObject({
+      status: "open",
+      pins: [],
+      pendingRoundCount: 1,
+      reason: "pending_container_rounds"
+    });
+
+    // Erase barrier on a still-retained source_record also keeps container open
+    const barrierRec = records.insert({ ...hashedRecord("workspace-1", "barrier body", "barrier-doc:0"), scope_class: "project" });
+    database.connection.prepare(
+      `INSERT INTO projection_erase_barriers
+       (barrier_id, receipt_identity, workspace_id, generation_id, subject_kind, subject_id, erased_at)
+       VALUES ('b-1', 'r-1', 'workspace-1', NULL, 'source_record', ?, '2026-01-01T00:00:00.000Z')`
+    ).run(barrierRec.record_id);
+    expect(readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "barrier-doc",
+      authorizedScopes: ["project"]
+    })).toMatchObject({
+      status: "open",
+      pins: [],
+      reason: "missing_or_erased_container_member"
+    });
   });
 });
