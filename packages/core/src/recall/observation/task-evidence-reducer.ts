@@ -11,7 +11,7 @@ import { validateScopeCertificate, type ScopeValidation } from "./dred-evidence-
 import { addRelationRetractionGuards, collectEvidenceGuards, evalGuard, evalGuard3, prepareGuardWorldModel, type GuardWorldModel } from "./guard-model.js";
 import {
   evaluateComponentQualifications, evaluateSingleObservationQualification, evaluateTemporalReading,
-  findMaxTimestamp, hasStructuralSubgraphConflict,
+  findMaxTimestamp, hasStructuralSubgraphConflict, partitionEvidenceByLatestAsOf,
   partitionObservationsByEquality, type ComponentEvaluation, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import { projectIdentityQuotient, sortStructuralEdges } from "./observation-identity-quotient.js";
@@ -41,6 +41,7 @@ export type ReduceTaskEvidenceInput = Readonly<{
 
 type VisibleSubset = Readonly<{
   observations: readonly GroundedObservation[];
+  postCutoffObservations: readonly GroundedObservation[];
   eqEdges: readonly GroundedEqualityEdge[];
   diffEdges: readonly GroundedDifferenceEdge[];
   constraints: readonly GuardConstraint[];
@@ -78,7 +79,16 @@ export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput):
 
   const instanceObs = input.observations.filter((o) => o.observation_kind === "instance_mention");
   const defaultWs = inferDefaultWorkspaceId(input.observations, contract.declared_scope.authorized_inventory_pins);
-  const visibleEvidence = filterVisibleEvidence(instanceObs, eqEdges, diffEdges, guardConstraints, input.delivered_intervals, defaultWs);
+  const rawVisible = filterVisibleEvidence(instanceObs, eqEdges, diffEdges, guardConstraints, input.delivered_intervals, defaultWs);
+  const horizon = partitionEvidenceByLatestAsOf(rawVisible.observations, rawVisible.eqEdges, rawVisible.diffEdges, contract);
+  const visibleEvidence = {
+    observations: horizon.inHorizonObservations,
+    postCutoffObservations: horizon.postCutoffObservations,
+    eqEdges: horizon.inHorizonEqEdges,
+    diffEdges: horizon.inHorizonDiffEdges,
+    constraints: rawVisible.constraints,
+    hasUncovered: rawVisible.hasUncovered
+  };
   const unopenedDirs = findUnopenedMatchingDirectoryClues(contract, input.exposures ?? [], input.directory_entries ?? []);
   const unopenedClueCount = Math.max(input.unopened_clue_count ?? 0, unopenedDirs.routable.length);
   const unreadSpanCount = input.unread_span_count ?? 0;
@@ -93,7 +103,7 @@ export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput):
   });
 
   const relationGuards = addRelationRetractionGuards(visibleEvidence.eqEdges, visibleEvidence.diffEdges, () => [
-    ...guardConstraints.map((c) => c.expr), ...collectEvidenceGuards(input.observations, [...eqEdges, ...diffEdges])
+    ...guardConstraints.map((c) => c.expr), ...collectEvidenceGuards(visibleEvidence.observations, [...visibleEvidence.eqEdges, ...visibleEvidence.diffEdges])
   ]);
   const visible = { ...visibleEvidence, ...relationGuards };
   const constraintExprs = visible.constraints.map((c) => c.expr);
@@ -417,7 +427,7 @@ function filterVisibleEvidence(
     visibleObs.length < observations.length || visibleEq.length < eqEdges.length ||
     visibleDiff.length < diffEdges.length || visibleConstraints.length < constraints.length
   );
-  return { observations: visibleObs, eqEdges: visibleEq, diffEdges: visibleDiff, constraints: visibleConstraints, hasUncovered };
+  return { observations: visibleObs, postCutoffObservations: [], eqEdges: visibleEq, diffEdges: visibleDiff, constraints: visibleConstraints, hasUncovered };
 }
 
 function buildComponentDeltaPairs(

@@ -1,7 +1,6 @@
 import {
   PackCandidatePassageSchema,
   SourceSemanticResourceExhausted,
-  SourceSemanticResourceLedger,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
   type GroundedObservation,
@@ -12,6 +11,7 @@ import {
   type PackSelectionResult,
   type ScopeCertificate,
   type SourceExposureDescriptor,
+  type SourceSemanticResourceLedger,
   type TaskContract,
   type TaskObjective
 } from "@do-soul/alaya-protocol";
@@ -75,11 +75,12 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   const fallbackUb = computeFallbackInterruptedUb(parsed, input.max_slots, ctx);
   const preCancelled = input.cancelled?.() === true;
   if (preCancelled && (input.incumbent_candidate_ids === undefined || input.incumbent_candidate_ids.length === 0)) {
-    return cancelledPackSelectionResult(false, fallbackUb);
+    return cancelledPackSelectionResult(false, fallbackUb, ctx !== undefined);
   }
   let bestSelected: PackCandidatePassage[] = [];
   let emptyScore: PackScore | null = emptyPackScore(ctx !== undefined);
   let bestScore: PackScore = emptyScore;
+  let scoreVerified = ctx === undefined;
   let nodesVisited = 0;
   let prunedByUpperBound = 0;
   let prunedBySharedDominance = 0;
@@ -137,13 +138,19 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     input.meter.charge(1, 64, "interval-union pack admission");
     if (evalCtx !== undefined) {
       emptyScore = evaluatePack([], evalCtx, 0, input.meter);
-      if (emptyScore !== null) bestScore = emptyScore;
+      if (emptyScore !== null) {
+        bestScore = emptyScore;
+        scoreVerified = true;
+      } else {
+        scoreVerified = false;
+      }
     }
     if (incumbent.length > 0) {
       const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter });
       if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective))) {
         bestSelected = init.selected;
         bestScore = init.score;
+        scoreVerified = true;
         fitVerifiedForSelection = hasEncoderFit;
       }
       exhausted = init.exhausted;
@@ -170,6 +177,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
           ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective))) {
           bestSelected = [...frame.current];
           bestScore = currentScore;
+          scoreVerified = true;
           fitVerifiedForSelection = hasEncoderFit;
         }
       }
@@ -231,12 +239,10 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
         }
       }
       if (rawFits) {
-        const rawScore = evaluateFallbackIncumbentScore(rawIncumbent, evalCtx);
-        if (rawScore !== null) {
-          bestSelected = [...rawIncumbent];
-          bestScore = rawScore;
-          fitVerifiedForSelection = hasEncoderFit;
-        }
+        bestSelected = [...rawIncumbent];
+        bestScore = evaluatePack(rawIncumbent, undefined, computeVersionedIntervalUnionBytes(rawIncumbent))!;
+        scoreVerified = evalCtx === undefined;
+        fitVerifiedForSelection = hasEncoderFit;
       }
     }
   }
@@ -251,7 +257,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     : new Set<PackCandidatePassage>();
 
   const interrupted = wasCancelled || exhausted;
-  const lowerBoundL = scalarUtility(bestScore, evalCtx);
+  const lowerBoundL = scoreVerified ? scalarUtility(bestScore, evalCtx) : 0;
   const maxFrontierUb = interrupted
     ? (stack.length > 0 ? stack.reduce((max, f) => Math.max(max, f.scalarUb), 0) : fallbackUb)
     : lowerBoundL;
@@ -277,8 +283,9 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     total_interval_union_bytes: widened.size === 0 ? bestScore.interval_union_bytes : computeVersionedIntervalUnionBytes(bestSelected),
     covered_obligations: bestScore.covered_obligations,
     unlocked_component_count: bestScore.unlocked_component_count,
-    certified_min_distinct: bestScore.min_distinct,
-    certified_max_distinct: bestScore.max_distinct,
+    certified_min_distinct: scoreVerified ? bestScore.min_distinct : 0,
+    certified_max_distinct: scoreVerified ? bestScore.max_distinct : null,
+    score_verified: scoreVerified,
     search_nodes_visited: nodesVisited,
     used_incumbent_fallback: interrupted,
     anytime_bounds: anytimeBounds,
@@ -319,26 +326,6 @@ function verifyIncumbentPrefixes(params: Readonly<{
   }
   return { selected, score, exhausted };
 }
-function evaluateFallbackIncumbentScore(
-  selected: readonly PackCandidatePassage[],
-  taskContext: PackTaskContext | undefined
-): PackScore | null {
-  const intervalBytes = computeVersionedIntervalUnionBytes(selected);
-  if (taskContext === undefined) return evaluatePack(selected, undefined, intervalBytes);
-  try {
-    return evaluatePack(
-      selected,
-      taskContext,
-      intervalBytes,
-      new SourceSemanticResourceLedger({ work_units: Math.max(64, selected.length * 16), memory_bytes: 262_144 })
-    );
-  } catch (error) {
-    if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
-    const base = evaluatePack(selected, undefined, intervalBytes)!;
-    return { ...base, residual_count: 1 };
-  }
-}
-
 function emptyPackScore(hasTaskContext: boolean): PackScore {
   return {
     certified_complete: false, unlocked_component_count: 0, min_distinct: 0, max_distinct: 0,
@@ -530,11 +517,13 @@ function computeFallbackInterruptedUb(
 }
 
 /** Returns an empty cancelled PackSelectionResult before any projection or search work. */
-function cancelledPackSelectionResult(encoderFitVerified: boolean, upperBoundU = 0): PackSelectionResult {
+function cancelledPackSelectionResult(encoderFitVerified: boolean, upperBoundU = 0, hasTaskContext = false): PackSelectionResult {
   return {
     status: "incumbent_retained_on_exhaustion",
     selected_candidate_ids: [], selected_roots: [], total_slots: 0, total_interval_union_bytes: 0,
-    covered_obligations: [], unlocked_component_count: 0, certified_min_distinct: 0, certified_max_distinct: 0,
+    covered_obligations: [], unlocked_component_count: 0, certified_min_distinct: 0,
+    certified_max_distinct: hasTaskContext ? null : 0,
+    score_verified: !hasTaskContext,
     search_nodes_visited: 0, used_incumbent_fallback: true,
     anytime_bounds: {
       lower_bound_L: 0, upper_bound_U: upperBoundU, stop_reason: "cancelled",

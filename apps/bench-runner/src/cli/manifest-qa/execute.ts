@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { AlayaError } from "@do-soul/alaya-protocol";
+import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
@@ -10,6 +10,7 @@ import { asPublicRecord, collectPublicRecallRows, publicRecallContentText } from
 import { runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
 import {
   SemanticChainConfigSchema,
+  chainIdentity,
   readChainArtifact,
   withSemanticChainDaemon
 } from "../../runs/recall-measurement/contract.js";
@@ -41,10 +42,18 @@ export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
   const verdicts: Record<string, unknown>[] = [];
   const receipts: Record<string, unknown>[] = [];
   try {
-    for (const group of groupItems(items, args.out, scratch)) {
-      await withSemanticChainDaemon(group.config, join(args.out, "_sessions"), async (daemon) => {
+    for (const [groupIndex, group] of groupItems(items, args.out, scratch).entries()) {
+      const groupSessionRoot = join(
+        args.out,
+        "_sessions",
+        `group-${String(groupIndex + 1).padStart(4, "0")}-${chainIdentity(group.config).slice(0, 16)}`
+      );
+      mkdirSync(groupSessionRoot, { recursive: true });
+      await withSemanticChainDaemon(group.config, groupSessionRoot, async (daemon) => {
         for (const item of group.items) {
-          const row = await evaluateItem(daemon, item, grounding, answer, judge, args.maxObservationSteps);
+          const row = await evaluateItem(
+            daemon, item, group.config.interpretation_clock, grounding, answer, judge, args.maxObservationSteps
+          );
           verdicts.push(row.verdict);
           receipts.push(row.receipt);
         }
@@ -76,8 +85,8 @@ function cachedChat(
     };
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
-    if (usdCap !== undefined && cache.stats.estimated_usd > usdCap) {
-      throw new Error(`usd cap exceeded before call: ${cache.stats.estimated_usd} > ${usdCap}`);
+    if (usdCap !== undefined && (usdCap <= 0 || cache.stats.estimated_usd >= usdCap)) {
+      throw new Error(`usd cap exhausted before paid call: ${cache.stats.estimated_usd} >= ${usdCap}`);
     }
     const execution = await executeProviderChatCompletion({
       providerUrl: config.url,
@@ -214,22 +223,33 @@ function preflightManifestQaPaths(args: ManifestQaArgs): void {
 
 function collectDeclaredConfigRootPaths(raw: Record<string, unknown>): string[] {
   const declared: string[] = [];
-  const pushIfString = (v: unknown): void => {
+  const pushFileIfString = (v: unknown): void => {
     if (typeof v === "string" && v.length > 0) declared.push(v);
   };
-  pushIfString(raw.snapshot_path);
-  pushIfString(raw.consumer_snapshot_path);
-  pushIfString(raw.query_cache_root);
-  pushIfString(raw.correspondence_cache_root);
+  const pushCacheRootIfString = (v: unknown): void => {
+    if (typeof v === "string" && v.length > 0) {
+      declared.push(
+        v,
+        join(v, "provider-raw"),
+        join(v, "provider-raw-continuations"),
+        join(v, "proposals"),
+        join(v, "attempt-ledger")
+      );
+    }
+  };
+  pushFileIfString(raw.snapshot_path);
+  pushFileIfString(raw.consumer_snapshot_path);
+  pushCacheRootIfString(raw.query_cache_root);
+  pushCacheRootIfString(raw.correspondence_cache_root);
   const sourceIndex = asPublicRecord(raw.source_index);
-  pushIfString(sourceIndex?.cache_root);
-  pushIfString(sourceIndex?.preparation_path);
-  pushIfString(asPublicRecord(sourceIndex?.memory)?.cache_root);
-  pushIfString(asPublicRecord(raw.query_workset)?.revision_parent_cache_root);
-  pushIfString(asPublicRecord(raw.correspondence_workset)?.revision_parent_cache_root);
+  pushCacheRootIfString(sourceIndex?.cache_root);
+  pushFileIfString(sourceIndex?.preparation_path);
+  pushCacheRootIfString(asPublicRecord(sourceIndex?.memory)?.cache_root);
+  pushCacheRootIfString(asPublicRecord(raw.query_workset)?.revision_parent_cache_root);
+  pushCacheRootIfString(asPublicRecord(raw.correspondence_workset)?.revision_parent_cache_root);
   if (Array.isArray(raw.correspondence_cache_owners)) {
     for (const owner of raw.correspondence_cache_owners) {
-      pushIfString(asPublicRecord(owner)?.cache_root);
+      pushCacheRootIfString(asPublicRecord(owner)?.cache_root);
     }
   }
   return declared;
@@ -262,7 +282,7 @@ function collectRawConfigInputPaths(item: ManifestQaItem, raw: Record<string, un
       }
     }
   }
-  for (const p of semanticChainCacheInputPaths({ config: raw })) {
+  for (const p of semanticChainCacheInputPaths({ config: raw }, { noFollowDirectories: true, validatePath: assertNotHeldOut })) {
     assertNotHeldOut(p);
     paths.add(p);
   }
@@ -298,23 +318,25 @@ function refuseOverlap(out: string, snapshotPath: string): void {
 async function evaluateItem(
   daemon: BenchDaemonHandle,
   item: ManifestQaItem,
+  configClock: string | undefined,
   groundingChat: QaChatFn,
   answerChat: QaChatFn,
   judgeChat: QaChatFn,
   maxObservationSteps: number
 ) {
-  const clock = item.interpretation_clock ?? item.question_date;
-  const initialRequest = recallArgs(item.question, clock, "full", 16);
+  const isoCandidate = item.interpretation_clock ?? configClock ?? item.question_date;
+  const isoClock = IsoDatetimeStringSchema.safeParse(isoCandidate).success ? isoCandidate : undefined;
+  const initialRequest = recallArgs(item.question, isoClock, "full", 16);
   const initial = await callMcpTool(daemon.mcpClient, "soul.recall", initialRequest);
   const grounded = await runGroundedTaskEvidenceRecall({
     question: item.question,
-    questionDate: clock,
+    questionDate: isoClock ?? item.question_date,
     initialRecall: initial,
     chat: groundingChat,
     workspaceId: item.workspace_id ?? daemon.workspaceId,
     maxObservationSteps,
     runFollowupRecall: async (taskEvidence) => callMcpTool(daemon.mcpClient, "soul.recall", {
-      ...recallArgs(item.question, clock, "passage", 10),
+      ...recallArgs(item.question, isoClock, "passage", 10),
       task_evidence: taskEvidence
     })
   });

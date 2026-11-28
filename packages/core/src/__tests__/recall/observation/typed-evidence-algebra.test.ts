@@ -292,9 +292,26 @@ describe("typed evidence algebra", () => {
     });
     expect(candidateOnlyJan2.evidence_synthesis.latest_active_component?.observation_ids).toEqual(["jan-1"]);
     expect(withPostCutoffConfirmed.evidence_synthesis.latest_active_component?.observation_ids).toEqual(["jan-1"]);
+
+    // Post-cutoff observations and edges cannot induce model_conflict or merge pre-cutoff components as of Jan 2
+    const jan1Alt = observation("jan-1-b", "jan1-alt", { actor: "a" }, ["2035-01-01", "2035-01-01"]);
+    const withPostCutoffConflictAndBridge = reduceTaskEvidence({
+      contract: contractFor({ kind: "latest", as_of_iso: "2035-01-02T00:00:00Z" }),
+      observations: [jan1Obs, jan1Alt, jan3Superseder],
+      equality_edges: [
+        { edge_id: "eq-f1", left_observation_id: "jan-1", right_observation_id: "jan-3", supporting_spans: [jan1Obs.mention_span], epistemic_status: "structural_exact" },
+        { edge_id: "eq-f2", left_observation_id: "jan-1-b", right_observation_id: "jan-3", supporting_spans: [jan1Alt.mention_span], epistemic_status: "structural_exact" }
+      ],
+      difference_edges: [
+        { edge_id: "df-f1", left_observation_id: "jan-1", right_observation_id: "jan-3", supporting_spans: [jan1Obs.mention_span], epistemic_status: "structural_exact" }
+      ]
+    });
+    expect(withPostCutoffConflictAndBridge.semantic_status).toBe("partial_with_bounds");
+    expect(withPostCutoffConflictAndBridge.evidence_synthesis.confirmed_component_count).toBe(2);
+    expect(withPostCutoffConflictAndBridge.evidence_synthesis.disqualified_mentions.map((d) => d.observation_id)).toEqual(["jan-3"]);
   });
 
-  it("retains incumbent without fit_pack on 0/2-unit exhaustion with accurate bytes and encoder_fit_verified: false, and converges receipt wire_bytes across 10k digit/flag boundary", async () => {
+  it("retains incumbent without fit_pack on 0/2-unit exhaustion with accurate bytes, explicit unverified max, and encoder_fit_verified: false, and converges receipt wire_bytes across 10k digit/flag boundary", async () => {
     const { reconcileAttachedReceiptWireBudget } = await import("../../../recall/observation/task-observation-loop.js");
     const { verifyDecodedDeliveryEvidence } = await import("../../../recall/observation/delivery-receipt-verifier.js");
     const { encodeRecallPageResponse } = await import("../../../recall/runtime/recall-page-encoding.js");
@@ -315,6 +332,7 @@ describe("typed evidence algebra", () => {
     expect(zeroWorkSel.total_interval_union_bytes).toBe(16);
     expect(zeroWorkSel.covered_obligations).toEqual(["obs:o1"]);
     expect(zeroWorkSel.unlocked_component_count).toBe(1);
+    expect(zeroWorkSel.score_verified).toBe(true);
     expect(zeroWorkSel.anytime_bounds?.encoder_fit_verified).toBe(false);
 
     const tinySel = selectJointIntervalUnionPack({
@@ -332,6 +350,9 @@ describe("typed evidence algebra", () => {
     expect(tinySel.status).toBe("incumbent_retained_on_exhaustion");
     expect(tinySel.selected_candidate_ids).toEqual(["inc-0"]);
     expect(tinySel.total_interval_union_bytes).toBe(16);
+    expect(tinySel.score_verified).toBe(false);
+    expect(tinySel.certified_min_distinct).toBe(0);
+    expect(tinySel.certified_max_distinct).toBeNull();
     expect(tinySel.anytime_bounds?.encoder_fit_verified).toBe(false);
 
     const wireStub = encodeRecallPageResponse({

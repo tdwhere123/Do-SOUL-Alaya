@@ -402,11 +402,60 @@ export function evaluateSingleObservationDimensions(
   const category: ThreeValuedTruth = revisionMatches ? evalTruth(obs.category_match) : "unknown";
   const realization = resolveRealizationTruth(obs, new Set(contract.allowed_realization_states), evalGuardExpr);
   const tempStatus = evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement);
-  const temporal: ThreeValuedTruth =
+  let temporal: ThreeValuedTruth =
     contract.temporal_requirement.kind === "any" ? "true"
       : tempStatus === "within_window" ? "true"
         : tempStatus === "outside_window" ? "false" : "unknown";
+  if (contract.objective.kind === "latest" && contract.objective.as_of_iso !== undefined) {
+    const cutoff = contract.objective.as_of_iso;
+    if (startsAfterLatestAsOf(obs, cutoff)) temporal = "false";
+    else if (obs.temporal_reading.kind === "interval" && (compareObservationInstants(obs.temporal_reading.end_iso, cutoff) ?? 0) > 0 && temporal === "true") {
+      temporal = "unknown";
+    }
+  }
   return { subject, category, realization, temporal };
+}
+
+function startsAfterLatestAsOf(obs: GroundedObservation, asOfIso: string): boolean {
+  const startIso = obs.temporal_reading.kind === "interval"
+    ? obs.temporal_reading.start_iso
+    : resolveEffectiveObservationInstant(obs);
+  return startIso !== undefined && (compareObservationInstants(startIso, asOfIso) ?? 0) > 0;
+}
+
+export function partitionEvidenceByLatestAsOf(
+  observations: readonly GroundedObservation[],
+  eqEdges: readonly GroundedEqualityEdge[],
+  diffEdges: readonly GroundedDifferenceEdge[],
+  contract: TaskContract
+): Readonly<{
+  inHorizonObservations: readonly GroundedObservation[];
+  postCutoffObservations: readonly GroundedObservation[];
+  inHorizonEqEdges: readonly GroundedEqualityEdge[];
+  inHorizonDiffEdges: readonly GroundedDifferenceEdge[];
+}> {
+  const asOfIso = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  if (asOfIso === undefined) {
+    return {
+      inHorizonObservations: observations,
+      postCutoffObservations: [],
+      inHorizonEqEdges: eqEdges,
+      inHorizonDiffEdges: diffEdges
+    };
+  }
+  const inHorizonObservations: GroundedObservation[] = [];
+  const postCutoffObservations: GroundedObservation[] = [];
+  for (const obs of observations) {
+    if (startsAfterLatestAsOf(obs, asOfIso)) postCutoffObservations.push(obs);
+    else inHorizonObservations.push(obs);
+  }
+  const inHorizonIds = new Set(inHorizonObservations.map((o) => o.observation_id));
+  return {
+    inHorizonObservations,
+    postCutoffObservations,
+    inHorizonEqEdges: eqEdges.filter((e) => inHorizonIds.has(e.left_observation_id) && inHorizonIds.has(e.right_observation_id)),
+    inHorizonDiffEdges: diffEdges.filter((d) => inHorizonIds.has(d.left_observation_id) && inHorizonIds.has(d.right_observation_id))
+  };
 }
 
 function resolveRealizationTruth(

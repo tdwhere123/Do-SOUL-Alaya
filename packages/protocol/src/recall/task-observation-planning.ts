@@ -54,7 +54,8 @@ export type PackSelectionResult = Readonly<{
   status: "optimal" | "incumbent_retained_on_exhaustion";
   selected_candidate_ids: readonly string[]; selected_roots: readonly string[];
   total_slots: number; total_interval_union_bytes: number; covered_obligations: readonly string[];
-  unlocked_component_count: number; certified_min_distinct: number; certified_max_distinct: number;
+  unlocked_component_count: number; certified_min_distinct: number; certified_max_distinct: number | null;
+  score_verified: boolean;
   search_nodes_visited: number; used_incumbent_fallback: boolean;
   anytime_bounds?: PackAnytimeBounds;
   projected_windows?: Readonly<Record<string, Readonly<{ text: string; fragments: readonly Readonly<{ start_byte: number; end_byte: number; text: string }>[] }>>>;

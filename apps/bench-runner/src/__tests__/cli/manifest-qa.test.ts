@@ -7,6 +7,7 @@ import { loadManifestItems } from "../../cli/manifest-qa/items.js";
 import { assertNotHeldOut } from "../../cli/manifest-qa/held-out.js";
 import { openCompletionCache } from "../../cli/manifest-qa/cache.js";
 import { runCli } from "../../cli/index.js";
+import { nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -126,6 +127,30 @@ describe("manifest-qa items and held-out", () => {
     expect(await runCli(["manifest-qa", "--manifest", heldQueryManifest, "--out", outDir])).toBe(2);
     expect(existsSync(outDir)).toBe(false);
 
+    // Rejects nested symlink under clean query_cache_root/provider-raw pointing to held-out BEFORE opendirSync
+    const cleanQueryCacheRoot = join(root, "clean-query-cache");
+    mkdirSync(cleanQueryCacheRoot, { recursive: true });
+    symlinkSync(hiddenHeldOut, join(cleanQueryCacheRoot, "provider-raw"));
+    const nestedHeldCfg = join(root, "chain-nested-held.json");
+    writeFileSync(nestedHeldCfg, JSON.stringify({
+      snapshot_path: cleanSnap,
+      max_output_tokens: 512,
+      query_cache_root: cleanQueryCacheRoot,
+      query_workset: {
+        kind: "query_semantics",
+        model: "gpt-4o-mini",
+        request_profile: "json_schema_strict",
+        provider_url: "https://api.openai.com/v1",
+        items: [{ original_query: "Q?" }]
+      }
+    }));
+    const nestedHeldManifest = join(root, "manifest-nested-held.json");
+    writeFileSync(nestedHeldManifest, JSON.stringify({
+      items: [{ question_id: "q-nh", question: "Q?", gold_answer: "A", chain_config_path: nestedHeldCfg }]
+    }));
+    expect(await runCli(["manifest-qa", "--manifest", nestedHeldManifest, "--out", outDir])).toBe(2);
+    expect(existsSync(outDir)).toBe(false);
+
     // Rejects hard-linked --cache-sqlite without mutating the target file
     const hardLinkedCache = join(root, "hardlinked-cache.sqlite");
     linkSync(cleanSnap, hardLinkedCache);
@@ -136,7 +161,7 @@ describe("manifest-qa items and held-out", () => {
 });
 
 describe("completion cache", () => {
-  it("returns the stored completion on an exact key hit", () => {
+  it("returns the stored completion on an exact key hit and refuses paid misses when --usd-cap 0", async () => {
     const root = mkdtempSync(join(tmpdir(), "qa-cache-"));
     roots.push(root);
     const path = join(root, "cache.sqlite");
@@ -160,4 +185,38 @@ describe("manifest-qa CLI", () => {
   it("exits 2 without required flags", async () => {
     expect(await runCli(["manifest-qa"])).toBe(2);
   });
+
+  it("refuses paid cache misses under --usd-cap 0 before making any provider call and isolates distinct snapshot groups", async () => {
+    const f1 = await nativeRecallFixture("Alpha launch date is 2023-09-10.");
+    const f2 = await nativeRecallFixture("Beta launch date is 2023-09-11.");
+    roots.push(f1.root, f2.root);
+    const runRoot = mkdtempSync(join(tmpdir(), "manifest-qa-zero-cap-"));
+    roots.push(runRoot);
+    const manifest = join(runRoot, "manifest.json");
+    writeFileSync(manifest, JSON.stringify({
+      items: [
+        { question_id: "q1", question: "When was Alpha launched?", question_date: "2023/09/13 (Wed) 00:00", question_type: "single-session-user", gold_answer: "2023-09-10", config: f1.admitted.plan.config },
+        { question_id: "q2", question: "When was Beta launched?", question_date: "2023/09/13 (Wed) 00:00", question_type: "single-session-user", gold_answer: "2023-09-11", config: f2.admitted.plan.config }
+      ]
+    }));
+    const savedUrl = process.env.ALAYA_QA_PROVIDER_URL;
+    const savedKey = process.env.ALAYA_QA_API_KEY;
+    const savedModel = process.env.ALAYA_QA_MODEL;
+    process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:9";
+    process.env.ALAYA_QA_API_KEY = "unused-under-zero-cap";
+    process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
+    try {
+      const outDir = join(runRoot, "out");
+      const cacheDb = join(runRoot, "cache.sqlite");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", outDir, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(2);
+      const summary = JSON.parse(readFileSync(join(outDir, "summary.json"), "utf8")) as { usd: { api_calls: number } };
+      expect(summary.usd.api_calls).toBe(0);
+    } finally {
+      if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
+      if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;
+      if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;
+    }
+  }, 30_000);
 });

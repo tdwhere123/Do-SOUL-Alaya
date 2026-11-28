@@ -14,16 +14,25 @@ import { ExtractionAttemptLimitError } from "../extraction/authority/attempt-led
 import { join } from "node:path";
 
 /** Retained plans expose readable cache inputs without admitting the plan or its execution state. */
-export function semanticChainCacheInputPaths(value: unknown): readonly string[] {
+export function semanticChainCacheInputPaths(
+  value: unknown,
+  options?: Readonly<{ readonly noFollowDirectories?: boolean; readonly validatePath?: (path: string) => void }>
+): readonly string[] {
+  const noFollow = options?.noFollowDirectories ?? false;
+  const validatePath = options?.validatePath;
   const paths: string[] = [];
+  const pushValidated = (p: string): void => {
+    validatePath?.(p);
+    paths.push(p);
+  };
   const privateSnapshot = retainedArtifactPathField(value, "config", "consumer_snapshot_path");
-  if (privateSnapshot !== undefined) paths.push(privateSnapshot);
+  if (privateSnapshot !== undefined) pushValidated(privateSnapshot);
   for (const key of ["cache_root", "preparation_path"] as const) {
     const path = retainedArtifactPathField(value, "config", "source_index", key);
-    if (path !== undefined) paths.push(path);
+    if (path !== undefined) pushValidated(path);
   }
   const memoryCache = retainedArtifactPathField(value, "config", "source_index", "memory", "cache_root");
-  if (memoryCache !== undefined) paths.push(memoryCache);
+  if (memoryCache !== undefined) pushValidated(memoryCache);
   const tokens = retainedArtifactField(value, "config", "max_output_tokens");
   const generationCap = retainedArtifactField(value, "config", "correspondence_generation", "max_output_tokens");
   const correspondenceTokens = typeof generationCap === "number" ? generationCap : tokens;
@@ -35,11 +44,11 @@ export function semanticChainCacheInputPaths(value: unknown): readonly string[] 
     if (rootKeys[1] === "correspondence_cache_root" && Array.isArray(owners)) continue;
     const root = retainedArtifactPathField(value, ...rootKeys);
     if (root === undefined) continue;
-    paths.push(root);
+    pushValidated(root);
     const workset = SemanticProposalWorksetSchema.safeParse(retainedArtifactField(value, ...worksetKeys));
     const cap = rootKeys[1] === "correspondence_cache_root" ? correspondenceTokens : tokens;
     if (workset.success && typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= 65536) {
-      paths.push(...semanticProposalCacheInputPaths(workset.data, root, cap));
+      paths.push(...semanticProposalCacheInputPaths(workset.data, root, cap, noFollow, validatePath));
     }
   }
   const workset = SemanticProposalWorksetSchema.safeParse(retainedArtifactField(value, "correspondence_workset"));
@@ -48,11 +57,14 @@ export function semanticChainCacheInputPaths(value: unknown): readonly string[] 
     for (const owner of owners) {
       if (typeof owner !== "object" || owner === null || typeof owner.key !== "string" ||
           typeof owner.cache_root !== "string") continue;
+      validatePath?.(owner.cache_root);
       const items = workset.data.items.filter(item => {
         try { return materializeSemanticProposalLines({ ...workset.data, items: [item] }, correspondenceTokens)[0]?.key === owner.key; }
         catch { return false; }
       });
-      if (items.length === 1) paths.push(...semanticProposalCacheInputPaths({ ...workset.data, items }, owner.cache_root, correspondenceTokens));
+      if (items.length === 1) {
+        paths.push(...semanticProposalCacheInputPaths({ ...workset.data, items }, owner.cache_root, correspondenceTokens, noFollow, validatePath));
+      }
     }
   }
   return paths;

@@ -96,8 +96,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     selectedRoots: readonly string[],
     candCount: number,
     diag: typeof selectionDiagnostics,
-    updateCert: boolean
+    updateCert: boolean,
+    sessionOverride?: TaskObservationSession
   ): VerifiedDecodedDelivery => {
+    const activeSession = sessionOverride ?? session;
     const wire = buildWireForAssembly(idx, previews, metadata, surface, budget.max_total_tokens, effectiveDeliveryIdFor(idx), input.governance);
     const projectionOpts = buildProjectionOpts(enrichment, surface);
     const passage = input.response_view === "passage" ? projectPassageRecallResponse(wire, projectionOpts) : undefined;
@@ -111,10 +113,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       ...(diag?.anytime_bounds === undefined ? {} : { anytime_bounds: diag.anytime_bounds }),
       candidate_count: Math.max(pool.byRoot.size, candCount),
       selected_roots: selectedRoots,
-      task_evidence: { ...baseTask, session, ...(cert === undefined ? {} : { scope_certificate: cert }) },
+      task_evidence: { ...baseTask, session: activeSession, ...(cert === undefined ? {} : { scope_certificate: cert }) },
       ...(manifestVerified === undefined ? {} : { container_manifest_verified: manifestVerified }),
       stage_timings_ms: buildStageTimings(cost.snapshot(), diag?.select_ms ?? 0),
-      resource_vector: buildResourceVector(input, budget, cost, session.steps_taken)
+      resource_vector: buildResourceVector(input, budget, cost, activeSession.steps_taken)
     });
     let rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert));
     if (baseTask.contract.declared_scope.scope_kind === "frozen_authorized_subset" && manifest !== undefined) {
@@ -152,7 +154,6 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   };
 
   let latestEval = runEval();
-  const initialFitsBudget = latestEval.receipt.within_wire_budget;
   const initialCheckpoint = captureCheckpoint();
   while (session.remaining_steps > 0 && !session.cancelled && latestEval.plan.execution_status === "action_available") {
     const gap = pickNextObservationAction(latestEval.plan, session, latestEval.exposures, latestEval.directory_entries);
@@ -165,6 +166,17 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     });
     let repackWork = 0;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
+      const maxRepackWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, session.finalization_reserve)));
+      const projectedSession = advanceTaskObservationSession(session, {
+        action_key: gap.action_key, cost: Math.max(1, stepOutcome.workCost + maxRepackWork), outcome: stepOutcome.outcome,
+        action_kind: gap.legal_action.kind, newly_covered_bytes: stepOutcome.newlyCoveredBytes, newly_admitted_count: stepOutcome.addedRootIds.length
+      });
+      const capN = Math.max(99, pool.byRoot.size);
+      const worstCaseAnytime = {
+        lower_bound_L: capN, upper_bound_U: capN, stop_reason: "budget_interrupted" as const,
+        frontier_summary: { unsplit_nodes: capN, pruned_by_upper_bound: capN, pruned_by_shared_dominance: capN, max_frontier_ub: capN },
+        encoder_fit_verified: false
+      };
       const repacked = repackWithAcquiredCandidates({
         input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds,
         budget, nonSourceEntries: pool.nonSourceEntries,
@@ -172,8 +184,9 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         fitCandidate: (trial, selected) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
           return evaluateCandidateDelivery(
-            trial.index, trial.previews, trial.metadata, trial.enrichment, trialSurface,
-            selected, pool.byRoot.size, undefined, false
+            trial.index, trial.previews, trial.metadata, trial.enrichment, trialSurface, selected, pool.byRoot.size,
+            { anytime_bounds: worstCaseAnytime, candidate_count: pool.byRoot.size, selected_roots: selected, select_ms: 999 },
+            false, projectedSession
           ).receipt.within_wire_budget;
         }
       });
@@ -197,14 +210,14 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   }
 
   if (currentIndex !== initialIndex) {
-    if (initialFitsBudget && !latestEval.receipt.within_wire_budget) {
+    if (!latestEval.receipt.within_wire_budget) {
       restoreCheckpoint(initialCheckpoint, false);
       latestEval = runEval();
     } else {
       const transferred = transferPreparedIndexStateWithRollback(initialIndex, currentIndex);
       currentIndex = transferred.index;
       latestEval = runEval();
-      if (initialFitsBudget && !latestEval.receipt.within_wire_budget) {
+      if (!latestEval.receipt.within_wire_budget) {
         transferred.rollback();
         restoreCheckpoint(initialCheckpoint, false);
         latestEval = runEval();

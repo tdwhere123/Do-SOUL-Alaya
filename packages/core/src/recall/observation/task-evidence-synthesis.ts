@@ -7,7 +7,7 @@ import {
 import { evalGuard, evalGuard3, type GuardWorldModel } from "./guard-model.js";
 import {
   evaluateComponentQualifications, evaluateSingleObservationDimensions, evaluateSingleObservationQualification,
-  partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
+  partitionEvidenceByLatestAsOf, partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import { projectIdentityQuotient } from "./observation-identity-quotient.js";
 import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
@@ -22,6 +22,7 @@ import {
 type SynthesisEvidence = Readonly<{
   contract: TaskContract;
   observations: readonly GroundedObservation[];
+  postCutoffObservations?: readonly GroundedObservation[];
   eqEdges: readonly GroundedEqualityEdge[];
   diffEdges: readonly GroundedDifferenceEdge[];
   exposures: readonly SourceExposureDescriptor[];
@@ -45,7 +46,10 @@ export function emptyConflictSynthesis(taskRevision: string): AuthoritativeEvide
 }
 
 export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEvidenceReduction, "evidence_synthesis" | "operand_gaps"> {
-  const { contract, observations, semanticStatus, scopeStatus, guardModel } = input;
+  const { contract, semanticStatus, scopeStatus, guardModel } = input;
+  const horizon = partitionEvidenceByLatestAsOf(input.observations, input.eqEdges, input.diffEdges, contract);
+  const observations = horizon.inHorizonObservations;
+  const postCutoffObservations = [...(input.postCutoffObservations ?? []), ...horizon.postCutoffObservations];
   const established = (edge: GroundedEqualityEdge | GroundedDifferenceEdge): boolean => {
     const guard = edge.guard;
     if (edge.epistemic_status !== "structural_exact") return false;
@@ -54,8 +58,8 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
       ? guardModel.worlds.every((world) => evalGuard(guard, world))
       : evalGuard3(guard, guardModel.forcedLiterals) === "true";
   };
-  const diffEdges = input.diffEdges.filter(established);
-  const eqEdges = selectSynthesisEqualityEdges(observations, input.eqEdges, input.diffEdges, contract, guardModel, established);
+  const diffEdges = horizon.inHorizonDiffEdges.filter(established);
+  const eqEdges = selectSynthesisEqualityEdges(observations, horizon.inHorizonEqEdges, horizon.inHorizonDiffEdges, contract, guardModel, established);
   const ctx = synthesisContext(guardModel);
   const exposuresByPin = new Map<string, SourceExposureDescriptor[]>();
   for (const exposure of input.exposures) {
@@ -75,7 +79,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     return attribution?.host_role ?? null;
   };
   const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin);
-  const { components, disqualified } = summarizeComponents(contract, observations, eqEdges, diffEdges, ctx, speakerFor, quoteFor);
+  const { components, disqualified } = summarizeComponents(contract, observations, postCutoffObservations, eqEdges, diffEdges, ctx, speakerFor, quoteFor);
   const summaries = components.map(({ summary }) => summary);
   const confirmed = summaries.filter((c) => c.qualification === "true");
   const candidates = summaries.filter((c) => c.qualification === "unknown");
@@ -154,7 +158,7 @@ function synthesisContext(guardModel: GuardWorldModel): WorldEvalContext {
 }
 
 function summarizeComponents(
-  contract: TaskContract, observations: readonly GroundedObservation[],
+  contract: TaskContract, observations: readonly GroundedObservation[], postCutoffObservations: readonly GroundedObservation[],
   eqEdges: readonly GroundedEqualityEdge[], diffEdges: readonly GroundedDifferenceEdge[], ctx: WorldEvalContext,
   speakerFor: (obs: GroundedObservation) => string | null,
   quoteFor: (obs: GroundedObservation) => string
@@ -162,13 +166,6 @@ function summarizeComponents(
   const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
   const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
   const latestCutoffIso = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
-  const startsAfterLatestCutoff = (obs: GroundedObservation): boolean => {
-    if (latestCutoffIso === undefined) return false;
-    const startIso = obs.temporal_reading.kind === "interval"
-      ? obs.temporal_reading.start_iso
-      : resolveEffectiveObservationInstant(obs);
-    return startIso !== undefined && (compareObservationInstants(startIso, latestCutoffIso) ?? 0) > 0;
-  };
   const completedByLatestCutoff = (obs: GroundedObservation): boolean => {
     if (latestCutoffIso === undefined) return true;
     const endIso = obs.temporal_reading.kind === "interval"
@@ -180,20 +177,17 @@ function summarizeComponents(
     qualifications.get(obs) === "true" &&
     completedByLatestCutoff(obs) &&
     !hasUnanchoredSupersession(obs, byId.get(obs.supersedes_observation_id)) ? [obs.supersedes_observation_id] : []));
-  const components: RelationalComponent[] = [], disqualified: DisqualifiedMentionSummary[] = [];
+  const components: RelationalComponent[] = [];
+  const disqualified: DisqualifiedMentionSummary[] = postCutoffObservations.map((obs) => {
+    const verifiedQuote = quoteFor(obs);
+    return {
+      observation_id: obs.observation_id, canonical_key: obs.canonical_key ?? verifiedQuote.slice(0, 64),
+      speaker: speakerFor(obs), reason: "outside_temporal_window", verbatim_quote: verifiedQuote.slice(0, 180)
+    };
+  });
   partitionObservationsByEquality(observations, eqEdges).forEach((group, index) => {
+    const evaluation = evaluateComponentQualifications(group, eqEdges, diffEdges, contract, ctx, []);
     for (const obs of group) {
-      if (!startsAfterLatestCutoff(obs)) continue;
-      const verifiedQuote = quoteFor(obs);
-      disqualified.push({
-        observation_id: obs.observation_id, canonical_key: obs.canonical_key ?? verifiedQuote.slice(0, 64),
-        speaker: speakerFor(obs), reason: "outside_temporal_window", verbatim_quote: verifiedQuote.slice(0, 180)
-      });
-    }
-    const inHorizonGroup = group.filter((obs) => !startsAfterLatestCutoff(obs));
-    if (inHorizonGroup.length === 0) return;
-    const evaluation = evaluateComponentQualifications(inHorizonGroup, eqEdges, diffEdges, contract, ctx, []);
-    for (const obs of inHorizonGroup) {
       if (qualifications.get(obs) !== "false" && evaluation.qualification !== "false") continue;
       const verifiedQuote = quoteFor(obs);
       disqualified.push({
@@ -204,7 +198,7 @@ function summarizeComponents(
       });
     }
     if (evaluation.qualification === "false") return;
-    const viable = inHorizonGroup.filter((obs) => qualifications.get(obs) !== "false");
+    const viable = group.filter((obs) => qualifications.get(obs) !== "false");
     if (viable.length === 0) return;
     const confirmed = viable.filter((obs) => qualifications.get(obs) === "true" && completedByLatestCutoff(obs));
     const pool = confirmed.length > 0 ? confirmed : viable;

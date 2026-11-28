@@ -27,8 +27,13 @@ export function semanticProposalLookup(
 
 /** Physical inputs of the proposal reader, retained independently of their semantic admission. */
 export function semanticProposalCacheInputPaths(
-  workset: SemanticProposalWorkset, cacheRoot: string, maxOutputTokens: number, noFollowDirectories = false
+  workset: SemanticProposalWorkset,
+  cacheRoot: string,
+  maxOutputTokens: number,
+  noFollowDirectories = false,
+  validatePath?: (path: string) => void
 ): readonly string[] {
+  validatePath?.(cacheRoot);
   const paths = [cacheRoot];
   for (const item of workset.items) {
     // A malformed sibling request must not erase independently readable cache paths.
@@ -36,16 +41,24 @@ export function semanticProposalCacheInputPaths(
     try { line = materializeSemanticProposalLines({ ...workset, items: [item] }, maxOutputTokens)[0]!; }
     catch { continue; }
     const shard = semanticProposalShardPath(cacheRoot, line.key);
-    paths.push(dirname(shard), shard, ledgerPath(cacheRoot,
-      semanticProposalLookup(workset, line, maxOutputTokens).attempt_lineage_digest!),
-      ...providerRawAttemptInputPaths(cacheRoot, line.key, noFollowDirectories));
+    const shardDir = dirname(shard);
+    const ledger = ledgerPath(cacheRoot, semanticProposalLookup(workset, line, maxOutputTokens).attempt_lineage_digest!);
+    validatePath?.(shardDir);
+    validatePath?.(shard);
+    validatePath?.(ledger);
+    paths.push(shardDir, shard, ledger, ...providerRawAttemptInputPaths(cacheRoot, line.key, noFollowDirectories, validatePath));
     if (line.request.revision !== undefined && workset.revision_parent_cache_root !== undefined) {
       const parent = resolveSemanticProposalRevisionParent(workset, item, maxOutputTokens);
       const parentRoot = workset.revision_parent_cache_root;
       const parentShard = semanticProposalShardPath(parentRoot, parent.key);
-      paths.push(parentRoot, dirname(parentShard), parentShard,
-        ledgerPath(parentRoot, semanticProposalLookup(workset, parent, maxOutputTokens).attempt_lineage_digest!),
-        ...providerRawAttemptInputPaths(parentRoot, parent.key, noFollowDirectories));
+      const parentShardDir = dirname(parentShard);
+      const parentLedger = ledgerPath(parentRoot, semanticProposalLookup(workset, parent, maxOutputTokens).attempt_lineage_digest!);
+      validatePath?.(parentRoot);
+      validatePath?.(parentShardDir);
+      validatePath?.(parentShard);
+      validatePath?.(parentLedger);
+      paths.push(parentRoot, parentShardDir, parentShard, parentLedger,
+        ...providerRawAttemptInputPaths(parentRoot, parent.key, noFollowDirectories, validatePath));
     }
   }
   return paths;
