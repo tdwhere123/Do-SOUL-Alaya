@@ -79,6 +79,30 @@ export function projectIdentityQuotient(sort: ObservationIdentitySort, entries: 
   };
 }
 
+/** Sound upper bound on distinct count accounting for both explicit difference_edges and contract.identity_sort. */
+export function upperBoundDistinctWithIdentitySort(
+  sort: ObservationIdentitySort | undefined,
+  observations: readonly GroundedObservation[],
+  explicitDiffEdgeCount: number
+): number {
+  const instanceObs = observations.filter((o) => o.observation_kind === "instance_mention");
+  if (instanceObs.length === 0) return 0;
+  if (sort === undefined) return Math.min(instanceObs.length, explicitDiffEdgeCount + 1);
+  if (sort.kind === "holder_item_class") {
+    return projectIdentityQuotient(
+      sort,
+      instanceObs.map((observation) => ({ observation, qualification: "true" }))
+    ).observed_count_range[0];
+  }
+  const distinctKeys = new Set<string>();
+  for (const obs of instanceObs) {
+    const key = sortedIdentityKey(sort, obs);
+    if (key !== undefined) distinctKeys.add(key);
+  }
+  const raw = Math.min(instanceObs.length, Math.max(1, distinctKeys.size) + explicitDiffEdgeCount);
+  return sort.kind === "recurrence_slot" && sort.projection === "weekday" ? Math.min(7, raw) : raw;
+}
+
 function sortedIdentityKey(sort: ObservationIdentitySort, observation: GroundedObservation): string | undefined {
   const binding = (key: string) => readJoinDomainValue(observation.bindings, key);
   if (sort.kind === "entity" || sort.kind === "event_instance") return binding(sort.kind);

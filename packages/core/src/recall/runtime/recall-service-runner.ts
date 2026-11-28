@@ -22,7 +22,7 @@ import {
 import { type ObserverReaders } from "../conditional-field/observers/observe.js";
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { projectFromField, annotatePublicIndex, invalidatedPublicIndex } from "./recall-field-projection.js";
-import { deliveryBudgetOf } from "./recall-page-fit.js";
+import { deliveryBudgetOf, pageResourceRefusal } from "./recall-page-fit.js";
 import { observedRecallProgressDelivery, prepareRecallProgressDelivery, progressExecutionBudget,
   type RecallObservationWorkBlock, type RecallProgressDelivery } from "./recall-progress-delivery.js";
 import {
@@ -246,22 +246,38 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       issueDeferred?.({ index: issued, previews: captured, metadata: sourceMetadata,
         ...(effectiveEnrichment === undefined ? {} : { passageEnrichment: effectiveEnrichment }) });
     };
+    const preAckDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
+    const buildFinalTaskReceipt = (deliveryId: string | undefined, dir: typeof memberIndex) =>
+      buildTaskDeliveryReceiptForExecution({
+        input: governedRequest, index: encoded.index, selectionIndex: index, priorReceipt: executionReceipt?.task_delivery_receipt,
+        previews, metadata: sourceMetadata, governance,
+        deliveryId, memberIndex: dir, passageEnrichment, continuityByLabel,
+        directoryAttributionByLabel, actual: executionReceipt?.actual,
+        requestDigest: executionReceipt?.task_delivery_receipt?.request_digest ?? recallDeliveryIdentity(governedRequest).request_digest,
+        programKind: governedRequest.enumeration_policy ?? "native_query",
+        ...(executionReceipt?.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: executionReceipt.verified_scope_certificate }),
+        ...(executionReceipt?.verified_session === undefined ? {} : { verifiedSession: executionReceipt.verified_session })
+      });
+    if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
+      let preAckReceipt = buildFinalTaskReceipt(preAckDeliveryId, memberIndex);
+      if (preAckReceipt !== undefined && !preAckReceipt.within_wire_budget && memberIndex !== undefined) {
+        memberIndex = undefined;
+        preAckReceipt = buildFinalTaskReceipt(preAckDeliveryId, undefined);
+      }
+      if (preAckReceipt !== undefined && !preAckReceipt.within_wire_budget) {
+        throw pageResourceRefusal({
+          message: "Recall output budget cannot carry its required public envelope",
+          available_bytes: preAckReceipt.resource_vector.max_encoded_bytes,
+          required_bytes: preAckReceipt.resource_vector.wire_bytes
+        });
+      }
+    }
     if (!params.defer_delivery) await acknowledge(encoded.index, previews);
     const issuedDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
     if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
-      const priorReceipt = executionReceipt.task_delivery_receipt;
       executionReceipt = {
         ...executionReceipt,
-        task_delivery_receipt: buildTaskDeliveryReceiptForExecution({
-          input: governedRequest, index: encoded.index, selectionIndex: index, priorReceipt,
-          previews, metadata: sourceMetadata, governance,
-          deliveryId: issuedDeliveryId, memberIndex, passageEnrichment, continuityByLabel,
-          directoryAttributionByLabel, actual: executionReceipt.actual,
-          requestDigest: priorReceipt?.request_digest ?? recallDeliveryIdentity(governedRequest).request_digest,
-          programKind: governedRequest.enumeration_policy ?? "native_query",
-          ...(executionReceipt.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: executionReceipt.verified_scope_certificate }),
-          ...(executionReceipt.verified_session === undefined ? {} : { verifiedSession: executionReceipt.verified_session })
-        })
+        task_delivery_receipt: buildFinalTaskReceipt(issuedDeliveryId, memberIndex)
       };
     }
     return {

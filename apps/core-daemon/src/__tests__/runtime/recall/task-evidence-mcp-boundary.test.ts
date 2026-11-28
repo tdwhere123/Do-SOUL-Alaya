@@ -949,6 +949,122 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         const steppedBytes = Buffer.byteLength(JSON.stringify(steppedParsed), "utf8");
         expect(steppedParsed.task_delivery_receipt!.within_wire_budget).toBe(true);
         expect(steppedParsed.task_delivery_receipt!.resource_vector.wire_bytes).toBe(steppedBytes);
+
+        // Full and compact views also attach wire-budget-reconciled receipts
+        for (const view of ["full", "compact"] as const) {
+          const viewRaw = await callSoulRecall(client, {
+            ...capableRecallConsumerDeclaration(),
+            query: "Anchor project spend 45 EUR",
+            scope_class: "project",
+            dimension: null,
+            domain_tags: null,
+            max_results: 2,
+            response_view: view,
+            task_evidence: {
+              mode: "select",
+              contract: makeContract({
+                task_revision: `rev-budget-${view}`,
+                objective: { kind: "exact_count" },
+                declared_scope: { domain_id: "budget-domain", scope_kind: "open_corpus" },
+                query_tokens: ["Anchor", "project", "spend"]
+              }),
+              observations: [obs1]
+            }
+          }, getLastErr);
+          const viewParsed = view === "compact"
+            ? SoulMemorySearchCompactResponseSchema.parse(viewRaw)
+            : SoulMemorySearchResponseSchema.parse(viewRaw);
+          const viewBytes = Buffer.byteLength(JSON.stringify(viewParsed), "utf8");
+          expect(viewParsed.task_delivery_receipt!.within_wire_budget).toBe(true);
+          expect(viewParsed.task_delivery_receipt!.resource_vector.wire_bytes).toBe(viewBytes);
+        }
+
+        // Oversized full and compact final receipt envelopes refuse BEFORE acknowledging or recording delivery
+        for (const view of ["full", "compact"] as const) {
+          const tightDeps = createDeps();
+          const recordDeliverySpy = vi.spyOn(tightDeps.trustStateRecorder, "recordDelivery");
+          let acknowledgeCalls = 0;
+          let discardCalls = 0;
+          const realRecallService = new RecallService({
+            ...createDependencies().dependencies,
+            now: () => CLOCK,
+            readSnapshot: workerClient.readSnapshot,
+            conditionalFieldPort: workerClient.conditionalFieldPort,
+            activeConstraintsPort: workerClient.activeConstraintsPort
+          });
+          const tightHandler = createMcpMemoryToolHandler({
+            ...tightDeps,
+            now: () => CLOCK,
+            fieldSource: new SqliteSourceRootRecallReader(
+              new SqliteFieldSourceRecordRepo(fixture.database, fieldContractSha256),
+              new SqliteEvidenceCapsuleRepo(fixture.database),
+              new SqliteRelationRecallReader(fixture.database)
+            ),
+            recallService: {
+              recall: async (recallParams) => {
+                const res = await realRecallService.recall(recallParams);
+                const origDiscard = res.discard_delivery;
+                return {
+                  ...res,
+                  acknowledge_delivery: async () => { acknowledgeCalls += 1; },
+                  discard_delivery: async () => { discardCalls += 1; await origDiscard?.(); },
+                  execution_receipt: res.execution_receipt === undefined ? undefined : {
+                    ...res.execution_receipt,
+                    compile_input: {
+                      ...res.execution_receipt.compile_input,
+                      view: {
+                        ...res.execution_receipt.compile_input.view!,
+                        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 256 }
+                      }
+                    }
+                  }
+                };
+              }
+            }
+          });
+          const cToS = new PassThrough();
+          const sToC = new PassThrough();
+          const tightServer = await runAlayaMcpStdioServer({
+            memoryToolHandler: tightHandler,
+            contextProvider: () => ({ workspaceId: WS, runId: null, agentTarget: "codex", sessionId: "tight-envelope-boundary" }),
+            stdin: cToS,
+            stdout: sToC
+          });
+          const tightClient = new Client({ name: "tight-envelope-client", version: "1.0.0" }, { capabilities: {} });
+          await tightClient.connect(new PipeClientTransport(sToC, cToS));
+          try {
+            const tightRes = await tightClient.callTool({
+              name: "soul.recall",
+              arguments: {
+                ...capableRecallConsumerDeclaration(),
+                query: "Anchor project spend 45 EUR",
+                scope_class: "project",
+                dimension: null,
+                domain_tags: null,
+                max_results: 2,
+                response_view: view,
+                task_evidence: {
+                  mode: "select",
+                  contract: makeContract({
+                    task_revision: `rev-overflow-${view}`,
+                    objective: { kind: "exact_count" },
+                    declared_scope: { domain_id: "budget-domain", scope_kind: "open_corpus" }
+                  }),
+                  observations: [obs1]
+                }
+              }
+            });
+            expect(tightRes.isError).toBe(true);
+            const errBody = JSON.parse((tightRes.content as { text: string }[])[0]!.text) as { ok: boolean; error?: { code?: string } };
+            expect(errBody).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+          } finally {
+            await tightClient.close();
+            await tightServer.close();
+          }
+          expect(acknowledgeCalls).toBe(0);
+          expect(recordDeliverySpy).not.toHaveBeenCalled();
+          expect(discardCalls).toBe(1);
+        }
       });
     });
   }, 30_000);

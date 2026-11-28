@@ -1,13 +1,14 @@
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseManifestQaArgs } from "../../cli/manifest-qa/args.js";
 import { loadManifestItems } from "../../cli/manifest-qa/items.js";
 import { assertNotHeldOut } from "../../cli/manifest-qa/held-out.js";
+import * as cacheModule from "../../cli/manifest-qa/cache.js";
 import { openCompletionCache } from "../../cli/manifest-qa/cache.js";
 import { runCli } from "../../cli/index.js";
-import { nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
+import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -213,10 +214,152 @@ describe("manifest-qa CLI", () => {
       ])).toBe(2);
       const summary = JSON.parse(readFileSync(join(outDir, "summary.json"), "utf8")) as { usd: { api_calls: number } };
       expect(summary.usd.api_calls).toBe(0);
+
+      // Refuses symlinked group session directory under _sessions before daemon startup
+      const symlinkGroupOut = join(runRoot, "out-symlink-group");
+      const externalTarget = join(runRoot, "external-session-sink");
+      mkdirSync(join(symlinkGroupOut, "_sessions"), { recursive: true });
+      mkdirSync(externalTarget, { recursive: true });
+      const { chainIdentity } = await import("../../runs/recall-measurement/contract.js");
+      const { readCurrentExtractionAuthorityRevision } = await import("../../runs/extraction/authority/inspection.js");
+      const { hashRegularFileNoFollow } = await import("../../runs/snapshot/bound-file.js");
+      const snapSha = hashRegularFileNoFollow(f1.admitted.plan.config.snapshot_path);
+      const predictedBound = {
+        ...f1.admitted.plan.config,
+        consumer_revision: readCurrentExtractionAuthorityRevision(),
+        snapshot_sha256: snapSha,
+        consumer_snapshot_path: join(symlinkGroupOut, "_scratch_snapshots", snapSha, "source-index.sqlite")
+      };
+      const predictedGroupName = `group-0001-${chainIdentity(predictedBound).slice(0, 16)}`;
+      symlinkSync(externalTarget, join(symlinkGroupOut, "_sessions", predictedGroupName));
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", symlinkGroupOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(2);
+      expect(readdirSync(externalTarget)).toEqual([]);
     } finally {
       if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
       if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;
       if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;
     }
   }, 30_000);
+
+  it("executes multiple snapshot and clock groups end-to-end without cross-item clock inheritance and replays cached runs at $0", async () => {
+    const f1 = await nativeRecallFixture("Alpha project was mentioned on 2023-09-10.");
+    const f2 = await nativeRecallFixture("Beta project was mentioned on 2023-09-11.");
+    roots.push(f1.root, f2.root);
+    const seenPrompts: string[] = [];
+
+    const runRoot = mkdtempSync(join(tmpdir(), "manifest-qa-multigroup-"));
+    roots.push(runRoot);
+    const clockA = "2020-01-01T00:00:00.000Z";
+    const clockB = "2035-09-15T00:00:00.000Z";
+    const clockC = "2035-09-20T00:00:00.000Z";
+    const manifest = join(runRoot, "manifest.json");
+    writeFileSync(manifest, JSON.stringify({
+      items: [
+        {
+          question_id: "q-clock-a",
+          question: QUESTION,
+          question_type: "single-session-user",
+          gold_answer: "Alpha project",
+          config: { ...f1.admitted.plan.config, interpretation_clock: clockA }
+        },
+        {
+          question_id: "q-clock-b",
+          question: QUESTION,
+          question_type: "single-session-user",
+          gold_answer: "Alpha project",
+          config: { ...f1.admitted.plan.config, interpretation_clock: clockB }
+        },
+        {
+          question_id: "q-snap-2",
+          question: QUESTION,
+          question_type: "single-session-user",
+          gold_answer: "Beta project",
+          config: { ...f2.admitted.plan.config, interpretation_clock: clockC }
+        }
+      ]
+    }));
+
+    const savedUrl = process.env.ALAYA_QA_PROVIDER_URL;
+    const savedKey = process.env.ALAYA_QA_API_KEY;
+    const savedModel = process.env.ALAYA_QA_MODEL;
+    const savedJudge = process.env.ALAYA_QA_JUDGE_MODEL;
+    process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:9/v1";
+    process.env.ALAYA_QA_API_KEY = "unused-provider-free-key";
+    process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
+    process.env.ALAYA_QA_JUDGE_MODEL = "gpt-4o-mini";
+    try {
+      const warmOut = join(runRoot, "out-warm");
+      const cacheDb = join(runRoot, "cache.sqlite");
+      const realOpenCache = openCompletionCache;
+      const cacheSpy = vi.spyOn(cacheModule, "openCompletionCache").mockImplementation((dbPath) => {
+        const inner = realOpenCache(dbPath);
+        return {
+          ...inner,
+          get(key) {
+            const hit = inner.get(key);
+            if (hit !== undefined) return hit;
+            const sysText = key.messages.find((m) => m.role === "system")?.content ?? "";
+            const userText = key.messages.find((m) => m.role === "user")?.content ?? "";
+            seenPrompts.push(userText);
+            const synthetic = sysText.includes("task_evidence") || userText.includes("HostSpanCatalog") || userText.includes("catalog")
+              ? JSON.stringify({
+                  contract: {
+                    objective: { kind: "open_qa" },
+                    scope_kind: "open_corpus",
+                    domain_id: "qa-test",
+                    subject_filter: null,
+                    category_filter: null,
+                    temporal_requirement: { kind: "any" },
+                    realization_policy: "asserted_only",
+                    query_tokens: ["project", "mentioned"]
+                  },
+                  observations: [],
+                  equality_edges: [],
+                  difference_edges: []
+                })
+              : userText.includes("GOLD") || sysText.includes("grader") || sysText.includes("Judge")
+                ? "yes"
+                : userText.includes("Beta")
+                  ? "Beta project"
+                  : "Alpha project";
+            inner.put(key, synthetic, { prompt_tokens: 10, completion_tokens: 2 });
+            return inner.get(key);
+          }
+        };
+      });
+
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", warmOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(0);
+      cacheSpy.mockRestore();
+
+      const groupDirs = readdirSync(join(warmOut, "_sessions")).sort();
+      expect(groupDirs).toHaveLength(3);
+      expect(seenPrompts.some((p) => p.includes(clockA))).toBe(true);
+      expect(seenPrompts.some((p) => p.includes(clockB))).toBe(true);
+      expect(seenPrompts.some((p) => p.includes(clockC))).toBe(true);
+
+      // Replay with zero mocks and --usd-cap 0 succeeds purely from completion cache across all 3 groups
+      const replayOut = join(runRoot, "out-replay");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", replayOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(0);
+      const summary = JSON.parse(readFileSync(join(replayOut, "summary.json"), "utf8")) as {
+        overall: { total: number; correct: number };
+        usd: { api_calls: number; cache_hits: number };
+      };
+      expect(summary.overall.total).toBe(3);
+      expect(summary.overall.correct).toBe(3);
+      expect(summary.usd.api_calls).toBe(0);
+      expect(summary.usd.cache_hits).toBe(6);
+    } finally {
+      vi.restoreAllMocks();
+      if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
+      if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;
+      if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;
+      if (savedJudge === undefined) delete process.env.ALAYA_QA_JUDGE_MODEL; else process.env.ALAYA_QA_JUDGE_MODEL = savedJudge;
+    }
+  }, 45_000);
 });

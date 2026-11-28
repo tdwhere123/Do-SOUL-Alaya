@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion } from "@do-soul/alaya-engine-gateway";
@@ -17,7 +17,7 @@ import {
 import { semanticChainCacheInputPaths } from "../../runs/recall-measurement/inputs.js";
 import { readCurrentExtractionAuthorityRevision } from "../../runs/extraction/authority/inspection.js";
 import { copyRegularFileNoFollow, hashRegularFileNoFollow } from "../../runs/snapshot/bound-file.js";
-import { canonicalPath, canonicalPathsOverlap } from "../../runs/fs/opened-contained-path.js";
+import { canonicalPath, canonicalPathsOverlap, isContainedPath, isPhysicalNamedPath } from "../../runs/fs/opened-contained-path.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
 import type { ManifestQaArgs } from "./args.js";
@@ -33,8 +33,11 @@ export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
   for (const item of items) {
     preflightItemConfigPaths(args, item);
   }
-  mkdirSync(args.out, { recursive: true });
+  ensureContainedPhysicalDirectory(args.out, args.out, "out", false);
   const scratch = join(args.out, "_scratch_snapshots");
+  const sessionsRoot = join(args.out, "_sessions");
+  ensureContainedPhysicalDirectory(args.out, scratch, "_scratch_snapshots", false);
+  ensureContainedPhysicalDirectory(args.out, sessionsRoot, "_sessions", false);
   const cache = openCompletionCache(args.cacheSqlite);
   const answer = cachedChat(resolveQaChatConfig(), cache, args.usdCap, false);
   const judge = cachedChat(resolveQaJudgeChatConfig(), cache, args.usdCap, false);
@@ -44,11 +47,10 @@ export async function runManifestQa(args: ManifestQaArgs): Promise<number> {
   try {
     for (const [groupIndex, group] of groupItems(items, args.out, scratch).entries()) {
       const groupSessionRoot = join(
-        args.out,
-        "_sessions",
+        sessionsRoot,
         `group-${String(groupIndex + 1).padStart(4, "0")}-${chainIdentity(group.config).slice(0, 16)}`
       );
-      mkdirSync(groupSessionRoot, { recursive: true });
+      ensureContainedPhysicalDirectory(args.out, groupSessionRoot, "group session", true);
       await withSemanticChainDaemon(group.config, groupSessionRoot, async (daemon) => {
         for (const item of group.items) {
           const row = await evaluateItem(
@@ -122,7 +124,7 @@ function groupItems(items: readonly ManifestQaItem[], out: string, scratch: stri
   const groups = new Map<string, { config: ReturnType<typeof bindConfig>; items: ManifestQaItem[] }>();
   for (const item of items) {
     const config = bindConfig(item, out, scratch);
-    const key = `${config.snapshot_path}\0${config.workspace_id}`;
+    const key = chainIdentity(config);
     const group = groups.get(key);
     if (group === undefined) groups.set(key, { config, items: [item] });
     else group.items.push(item);
@@ -149,6 +151,7 @@ function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
   }
   return SemanticChainConfigSchema.parse({
     ...raw,
+    ...(item.interpretation_clock === undefined ? {} : { interpretation_clock: item.interpretation_clock }),
     consumer_revision: current,
     ...(raw.source_index === undefined ? { snapshot_path: copy, snapshot_sha256: sha256 } : {
       snapshot_path: snapshotPath,
@@ -156,6 +159,33 @@ function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
       consumer_snapshot_path: copy
     })
   });
+}
+
+function ensureContainedPhysicalDirectory(
+  rootDir: string,
+  targetDir: string,
+  label: string,
+  inspectChildren: boolean
+): void {
+  assertNotHeldOut(targetDir);
+  const existing = lstatSync(targetDir, { throwIfNoEntry: false });
+  if (existing !== undefined && (existing.isSymbolicLink() || !existing.isDirectory())) {
+    throw new AlayaError("CONFLICT", `refusing non-directory or symlink target for ${label}: ${targetDir}`);
+  }
+  if (inspectChildren && existing?.isDirectory() === true) {
+    for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+      const childPath = join(targetDir, entry.name);
+      assertNotHeldOut(childPath);
+      assertNoSymlinkOrHardLinkTarget(childPath, `${label}/${entry.name}`);
+      if (!isPhysicalNamedPath(childPath) || !isContainedPath(rootDir, childPath)) {
+        throw new AlayaError("CONFLICT", `refusing uncontained entry in ${label}: ${childPath}`);
+      }
+    }
+  }
+  mkdirSync(targetDir, { recursive: true });
+  if (!isPhysicalNamedPath(targetDir) || (targetDir !== rootDir && !isContainedPath(rootDir, targetDir))) {
+    throw new AlayaError("CONFLICT", `refusing uncontained directory for ${label}: ${targetDir}`);
+  }
 }
 
 function loadConfig(item: ManifestQaItem): Record<string, unknown> {
@@ -347,7 +377,7 @@ async function evaluateItem(
     questionType: item.question_type,
     isAbstention: item.is_abstention,
     question: item.question,
-    questionDate: item.question_date,
+    questionDate: item.question_date.length > 0 ? item.question_date : (isoClock ?? ""),
     goldAnswer: item.gold_answer,
     delivered,
     ...extras

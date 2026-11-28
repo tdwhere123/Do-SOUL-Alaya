@@ -16,6 +16,7 @@ import {
   type TaskObjective
 } from "@do-soul/alaya-protocol";
 import { canIndependentlyQualify } from "./mention-component-contraction.js";
+import { upperBoundDistinctWithIdentitySort } from "./observation-identity-quotient.js";
 import {
   allowsSharedDominance,
   buildSharedSignatureAndPrivCost,
@@ -103,13 +104,21 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     return fits;
   };
 
-  const rawIncumbent = resolvePackIncumbent(input.incumbent_candidate_ids, indexPackCandidates(parsed), input.max_slots, input.max_source_bytes);
+  const hasExposures = ctx?.exposures !== undefined && ctx.exposures.length > 0;
+  let fallbackIncumbent = resolvePackIncumbent(
+    input.incumbent_candidate_ids,
+    indexPackCandidates(parsed),
+    input.max_slots,
+    input.max_source_bytes,
+    undefined,
+    hasExposures
+  );
   let fitVerifiedForSelection = false;
 
   try {
     // Theorem 6(1): project exposure windows inside resource accounting before joint interval-union search.
-    projected = !preCancelled && ctx?.exposures !== undefined && ctx.exposures.length > 0
-      ? projectPackCandidatesWithExposures(parsed, ctx, input.max_source_bytes, input.meter, input.cancelled)
+    projected = !preCancelled && hasExposures
+      ? projectPackCandidatesWithExposures(parsed, ctx!, input.max_source_bytes, input.meter, input.cancelled)
       : undefined;
     if (projected?.cancelled === true) { wasCancelled = true; projected = undefined; }
     if (projected !== undefined && projected.aliasMap.size > 0 && ctx?.candidate_observation_ids !== undefined) {
@@ -122,7 +131,15 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     }
     const candidates = projected?.candidates ?? parsed;
     const byId = indexPackCandidates(candidates);
-    const incumbent = resolvePackIncumbent(input.incumbent_candidate_ids, byId, input.max_slots, input.max_source_bytes, projected?.aliasMap);
+    const incumbent = resolvePackIncumbent(
+      input.incumbent_candidate_ids,
+      byId,
+      input.max_slots,
+      input.max_source_bytes,
+      projected?.aliasMap,
+      wasCancelled && hasExposures && projected === undefined
+    );
+    fallbackIncumbent = incumbent;
     const potentialByCandidate = new Map<string, number>();
     let ordered: PackCandidatePassage[] = [];
     let suffixIndex: ReturnType<typeof buildSuffixInteractionIndex> | undefined;
@@ -230,17 +247,17 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     exhausted = true;
-    if (bestSelected.length === 0 && rawIncumbent.length > 0) {
+    if (bestSelected.length === 0 && fallbackIncumbent.length > 0) {
       let rawFits = !hasEncoderFit;
       if (hasEncoderFit) {
-        try { rawFits = paidFit(rawIncumbent); } catch (fitErr) {
+        try { rawFits = paidFit(fallbackIncumbent); } catch (fitErr) {
           if (!(fitErr instanceof SourceSemanticResourceExhausted)) throw fitErr;
           rawFits = false;
         }
       }
       if (rawFits) {
-        bestSelected = [...rawIncumbent];
-        bestScore = evaluatePack(rawIncumbent, undefined, computeVersionedIntervalUnionBytes(rawIncumbent))!;
+        bestSelected = [...fallbackIncumbent];
+        bestScore = evaluatePack(fallbackIncumbent, undefined, computeVersionedIntervalUnionBytes(fallbackIncumbent))!;
         scoreVerified = evalCtx === undefined;
         fitVerifiedForSelection = hasEncoderFit;
       }
@@ -511,8 +528,11 @@ function computeFallbackInterruptedUb(
   if (taskContext === undefined) {
     return candidates.map((c) => c.unlocked_component_ids.length).sort((a, b) => b - a).slice(0, Math.max(0, maxSlots)).reduce((s, v) => s + v, 0);
   }
-  const mentionCount = taskContext.observations.filter((o) => o.observation_kind === "instance_mention").length;
-  const rawUb = Math.min(mentionCount, (taskContext.difference_edges?.length ?? 0) + 1);
+  const rawUb = upperBoundDistinctWithIdentitySort(
+    taskContext.contract.identity_sort,
+    taskContext.observations,
+    taskContext.difference_edges?.length ?? 0
+  );
   return taskContext.contract.objective.kind === "at_least_k" ? Math.min(rawUb, taskContext.contract.objective.threshold_k) : rawUb;
 }
 

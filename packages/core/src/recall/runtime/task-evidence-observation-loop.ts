@@ -34,9 +34,9 @@ import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execu
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
 import { passageEnrichmentRowCharge } from "./passage-match-budget.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
+import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, discardPreparedIndexState, previewPreparedIndexContinuation, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
-import { deliveryBudgetOf, framingReserve } from "./recall-page-fit.js";
+import { deliveryBudgetOf, framingReserve, pageResourceRefusal } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
@@ -97,7 +97,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     candCount: number,
     diag: typeof selectionDiagnostics,
     updateCert: boolean,
-    sessionOverride?: TaskObservationSession
+    sessionOverride?: TaskObservationSession,
+    worstCaseOverhead?: Readonly<{ extraWorkUnits: number; extraMemoryBytes: number; minStageMs: number }>
   ): VerifiedDecodedDelivery => {
     const activeSession = sessionOverride ?? session;
     const wire = buildWireForAssembly(idx, previews, metadata, surface, budget.max_total_tokens, effectiveDeliveryIdFor(idx), input.governance);
@@ -105,6 +106,22 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     const passage = input.response_view === "passage" ? projectPassageRecallResponse(wire, projectionOpts) : undefined;
     const compact = input.response_view === "compact" ? projectCompactRecallResponse(wire) : undefined;
     const deliveredPayload = compact ?? passage ?? wire;
+    const baseTimings = buildStageTimings(cost.snapshot(), diag?.select_ms ?? 0);
+    const stageTimings = worstCaseOverhead === undefined ? baseTimings : {
+      compile_ms: Math.max(baseTimings.compile_ms, worstCaseOverhead.minStageMs),
+      acquire_ms: Math.max(baseTimings.acquire_ms, worstCaseOverhead.minStageMs),
+      observe_ms: Math.max(baseTimings.observe_ms, worstCaseOverhead.minStageMs),
+      select_ms: Math.max(baseTimings.select_ms, worstCaseOverhead.minStageMs),
+      encode_ms: Math.max(baseTimings.encode_ms, worstCaseOverhead.minStageMs),
+      verify_ms: worstCaseOverhead.minStageMs,
+      total_ms: worstCaseOverhead.minStageMs * 6
+    };
+    const baseVector = buildResourceVector(input, budget, cost, activeSession.steps_taken);
+    const resourceVector = worstCaseOverhead === undefined ? baseVector : {
+      ...baseVector,
+      work_units_spent: baseVector.work_units_spent + worstCaseOverhead.extraWorkUnits,
+      memory_bytes_spent: baseVector.memory_bytes_spent + worstCaseOverhead.extraMemoryBytes
+    };
     const buildVerifyInput = (cert: ScopeCertificate | undefined, manifestVerified?: boolean) => ({
       wire: passage ?? wire,
       ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
@@ -115,8 +132,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       selected_roots: selectedRoots,
       task_evidence: { ...baseTask, session: activeSession, ...(cert === undefined ? {} : { scope_certificate: cert }) },
       ...(manifestVerified === undefined ? {} : { container_manifest_verified: manifestVerified }),
-      stage_timings_ms: buildStageTimings(cost.snapshot(), diag?.select_ms ?? 0),
-      resource_vector: buildResourceVector(input, budget, cost, activeSession.steps_taken)
+      stage_timings_ms: stageTimings,
+      resource_vector: resourceVector
     });
     let rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert));
     if (baseTask.contract.declared_scope.scope_kind === "frozen_authorized_subset" && manifest !== undefined) {
@@ -183,10 +200,15 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         cost, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
         fitCandidate: (trial, selected) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
+          const trialOverhead = {
+            extraWorkUnits: maxRepackWork,
+            extraMemoryBytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes)),
+            minStageMs: 99_999
+          };
           return evaluateCandidateDelivery(
             trial.index, trial.previews, trial.metadata, trial.enrichment, trialSurface, selected, pool.byRoot.size,
-            { anytime_bounds: worstCaseAnytime, candidate_count: pool.byRoot.size, selected_roots: selected, select_ms: 999 },
-            false, projectedSession
+            { anytime_bounds: worstCaseAnytime, candidate_count: pool.byRoot.size, selected_roots: selected, select_ms: 99_999 },
+            false, projectedSession, trialOverhead
           ).receipt.within_wire_budget;
         }
       });
@@ -223,6 +245,18 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         latestEval = runEval();
       }
     }
+  }
+  if (!latestEval.receipt.within_wire_budget && currentSurface !== undefined) {
+    currentSurface = undefined;
+    latestEval = runEval();
+  }
+  if (!latestEval.receipt.within_wire_budget) {
+    discardPreparedIndexState(currentIndex);
+    throw pageResourceRefusal({
+      message: "Recall output budget cannot carry its required public envelope",
+      available_bytes: budget.max_encoded_bytes,
+      required_bytes: latestEval.receipt.resource_vector.wire_bytes
+    });
   }
   attachIndexSurfaces(currentIndex, currentPreviews, currentMetadata, currentEnrichment);
   if (selectionDiagnostics !== undefined) recordSelectionDiagnostics(currentIndex, selectionDiagnostics);

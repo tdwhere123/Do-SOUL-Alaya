@@ -7,6 +7,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { collectEvidenceGuards } from "./guard-model.js";
 import { canIndependentlyQualify, resolveEffectiveObservationInstant } from "./mention-component-contraction.js";
+import { upperBoundDistinctWithIdentitySort } from "./observation-identity-quotient.js";
 import {
   inferDefaultWorkspaceId,
   isObservationPhysicallyCovered,
@@ -283,8 +284,9 @@ function computeMaxCoveredOrderKey(
 /** Checks that private task evidence remains independent of identical suffixes. */
 export function allowsSharedDominance(taskContext: PackTaskContext | undefined): boolean {
   if (taskContext === undefined) return true;
-  // Contraction, world elimination, scope closure and latest ties can change the value of private evidence.
+  // Contraction, world elimination, scope closure, identity_sort edges and latest ties can change private evidence value.
   return taskContext.contract.objective.kind !== "latest" &&
+    taskContext.contract.identity_sort === undefined &&
     taskContext.scope_certificate?.status !== "exhausted_under_contract" &&
     (taskContext.equality_edges?.length ?? 0) === 0 &&
     (taskContext.difference_edges?.length ?? 0) === 0 &&
@@ -364,9 +366,17 @@ export function evaluateSubtreeBound(params: Readonly<{
     return { scalarUb: maxUnlocked, canBeat };
   }
   const defaultWs = defaultWorkspaceForContext(taskContext);
-  const maxPossibleMax = countCoverableMentionComponents([...current, ...remaining], taskContext, defaultWs);
-  // A nonempty graph with m difference edges is colorable with at most m + 1 colors.
-  const maxPossibleMin = Math.min(maxPossibleMax, (taskContext.difference_edges?.length ?? 0) + 1);
+  const coverableQualifyingObs = collectCoverableMentionObservations([...current, ...remaining], taskContext, defaultWs);
+  const maxPossibleMax = coverableQualifyingObs.length;
+  // Bound chromatic min_distinct using both contract.identity_sort and explicit difference_edges.
+  const maxPossibleMin = Math.min(
+    maxPossibleMax,
+    upperBoundDistinctWithIdentitySort(
+      taskContext.contract.identity_sort,
+      coverableQualifyingObs,
+      taskContext.difference_edges?.length ?? 0
+    )
+  );
   const scalarUb = taskContext.contract.objective.kind === "at_least_k"
     ? Math.min(maxPossibleMin, taskContext.contract.objective.threshold_k)
     : maxPossibleMin;
@@ -389,9 +399,9 @@ function candidateUnionBytes(candidate: PackCandidatePassage, defaultWs: string)
   return bytes;
 }
 
-function countCoverableMentionComponents(
+function collectCoverableMentionObservations(
   reachable: readonly PackCandidatePassage[], taskContext: PackTaskContext, defaultWs: string
-): number {
+) {
   const intervals = reachable.flatMap((c) => c.intervals);
   const merged = mergeVersionedPhysicalIntervals(intervals, defaultWs);
   // Nominations can narrow a multi-workspace context and change the reducer's default for unpinned intervals.
@@ -412,7 +422,7 @@ function countCoverableMentionComponents(
     equalityEndpoints.add(edge.right_observation_id);
   }
   // Equality can combine realization and time from separately disqualified mentions.
-  return coverableObs.filter((o) => equalityEndpoints.has(o.observation_id) || canIndependentlyQualify(o, taskContext.contract)).length;
+  return coverableObs.filter((o) => equalityEndpoints.has(o.observation_id) || canIndependentlyQualify(o, taskContext.contract));
 }
 
 function canReachBetterScore(

@@ -384,4 +384,68 @@ describe("typed evidence algebra", () => {
     expect(converged.resource_vector.wire_bytes).toBe(finalBytes);
     expect(converged.within_wire_budget).toBe(finalBytes <= 10_000);
   });
+
+  it("accounts for reducer-derived identity_sort distinctions in cancelled bounds and branch-and-bound pruning", () => {
+    const exp1 = makeExp("r1", "Alpha Beta 2032-01-01             ");
+    const cat1 = catWith(exp1, ["Alpha", "Beta"]);
+    const admitOn = (exp: ReturnType<typeof makeExp>, cat: ReturnType<typeof catWith>, id: string, token: string, entity: string) => {
+      const res = admitGroundedObservation(cat, {
+        observation_id: id, task_revision: "rev-plan",
+        root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest,
+        mention_span_id: requireHostSpan(cat, token).span_id,
+        bindings: { actor: "u1", entity },
+        category_match: "true", subject_match: "true", realization_state: "realized_current",
+        temporal_reading: { kind: "undated" }
+      });
+      if (res.status !== "admitted") throw new Error(res.reason);
+      return res.observation;
+    };
+    const obsA1 = admitOn(exp1, cat1, "e-a1", "Alpha", "ent-alpha");
+    const obsB1 = admitOn(exp1, cat1, "e-b1", "Beta", "ent-beta");
+    const obsA2 = observation("r2", "Alpha", { actor: "u1", entity: "ent-alpha" });
+    const obsB3 = observation("r3", "Beta", { actor: "u1", entity: "ent-beta" });
+    const obsC4 = observation("r4", "Gamma", { actor: "u1", entity: "ent-gamma" });
+    const candFor = (id: string, obs: GroundedObservation, pos: number, endByte: number) => ({
+      candidate_id: id, root_id: obs.root_id, source_version: obs.source_version, content_digest: obs.content_digest,
+      intervals: [{
+        workspace_id: obs.workspace_id, root_id: obs.root_id, source_version: obs.source_version,
+        content_digest: obs.content_digest, start_byte: 0, end_byte: endByte
+      }],
+      unlocked_component_ids: [], obligation_ids: [`obs:${id}`], access_position: pos
+    });
+    const entitySortContract: TaskContract = {
+      ...contractFor({ kind: "exact_count" }),
+      identity_sort: { kind: "entity" }
+    };
+    // r1 alone yields 2 entities (32 bytes), while r2+r3+r4 yields all 3 entities (3*16 = 48 bytes <= 48; r1+r4 = 48 only yields 3 if r1+r4 fits, so give r1 36B so r1+r4 = 52 > 48!).
+    const candidates = [
+      candFor("c-two", obsA1, 0, 36),
+      candFor("c-a", obsA2, 1, 16),
+      candFor("c-b", obsB3, 2, 16),
+      candFor("c-c", obsC4, 3, 16)
+    ];
+    const cancelledSel = selectJointIntervalUnionPack({
+      candidates,
+      max_slots: 3,
+      max_source_bytes: 48,
+      task_context: { contract: entitySortContract, observations: [obsA1, obsB1, obsA2, obsB3, obsC4] },
+      meter: new SourceSemanticResourceLedger({ work_units: 10_000, memory_bytes: 65_536 }),
+      cancelled: () => true
+    });
+    expect(cancelledSel.anytime_bounds?.stop_reason).toBe("cancelled");
+    expect(cancelledSel.anytime_bounds?.upper_bound_U).toBe(3);
+
+    const optimalSel = selectJointIntervalUnionPack({
+      candidates,
+      max_slots: 3,
+      max_source_bytes: 48,
+      task_context: { contract: entitySortContract, observations: [obsA1, obsB1, obsA2, obsB3, obsC4] },
+      meter: new SourceSemanticResourceLedger({ work_units: 10_000, memory_bytes: 65_536 })
+    });
+    expect(optimalSel.anytime_bounds?.stop_reason).toBe("optimal_exhausted");
+    expect(optimalSel.certified_min_distinct).toBe(3);
+    expect(optimalSel.anytime_bounds?.lower_bound_L).toBe(3);
+    expect(optimalSel.anytime_bounds?.upper_bound_U).toBe(3);
+    expect(optimalSel.selected_roots).toEqual(["r2", "r3", "r4"]);
+  });
 });

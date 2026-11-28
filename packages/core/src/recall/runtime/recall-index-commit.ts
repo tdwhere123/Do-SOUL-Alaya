@@ -349,6 +349,14 @@ export function transferPreparedIndexStateWithRollback(
   return { index: targetIndex, rollback };
 }
 
+/** Releases unissued prepared state and any staged continuation capability when final envelope fitting refuses delivery. */
+export function discardPreparedIndexState(index: InformationIndex): void {
+  if (index.continuation !== null) {
+    recallExecutionRetention.discardStagedCapability(index.continuation.continuation_id);
+  }
+  releasePreparation(index);
+}
+
 export function commitIssuedDelivery(input: Readonly<{
   readonly query_key: string;
   readonly workspace?: string;

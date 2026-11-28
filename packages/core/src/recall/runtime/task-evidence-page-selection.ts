@@ -5,6 +5,7 @@ import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   indexEntryCacheKey,
+  projectCompactRecallResponse,
   projectPassageRecallResponse,
   renderPassageRecallText,
   sourceIndexEntry,
@@ -278,6 +279,10 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   const passage = input.response_view === "passage"
     ? projectPassageRecallResponse(wire, projectionOpts)
     : undefined;
+  const compact = input.response_view === "compact"
+    ? projectCompactRecallResponse(wire)
+    : undefined;
+  const deliveredPayload = compact ?? passage ?? wire;
   const encodeMs = Math.max(0, performance.now() - encodeStartedAt) + (actual?.phases.payload.inclusive_ms ?? 0);
   const sel = SELECTION_BY_INDEX.get(params.selectionIndex ?? index) ?? (params.priorReceipt === undefined ? undefined : {
     ...(params.priorReceipt.anytime_bounds === undefined ? {} : { anytime_bounds: params.priorReceipt.anytime_bounds }),
@@ -311,7 +316,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       garden_enqueue: 0, open_actions_taken: effectiveTaskEvidence.session?.steps_taken ?? 0
     }
   });
-  return reconcileAttachedReceiptWireBudget(passage ?? wire, baseReceipt, budget.max_encoded_bytes);
+  return reconcileAttachedReceiptWireBudget(deliveredPayload, baseReceipt, budget.max_encoded_bytes);
 }
 
 function buildCandidateInfos(
@@ -473,6 +478,8 @@ function checkRealEncoderFit(
     degradation_reason: null
   });
   const passage = input.response_view === "passage" ? projectPassageRecallResponse(wire) : undefined;
+  const compact = input.response_view === "compact" ? projectCompactRecallResponse(wire) : undefined;
+  const targetPayload = compact ?? passage ?? wire;
   const worstCaseAnytime = {
     lower_bound_L: selected.length,
     upper_bound_U: Math.max(selected.length, totalValues),
@@ -498,20 +505,20 @@ function checkRealEncoderFit(
     candidate_count: totalValues,
     selected_roots: selected.map((c) => c.root_id),
     task_evidence: { ...input.task_evidence, ...(sessionStub === undefined ? {} : { session: sessionStub }) },
-    stage_timings_ms: { compile_ms: 10, acquire_ms: 10, observe_ms: 10, select_ms: 10, encode_ms: 10, verify_ms: 10, total_ms: 60 },
+    stage_timings_ms: { compile_ms: 99999, acquire_ms: 99999, observe_ms: 99999, select_ms: 99999, encode_ms: 99999, verify_ms: 99999, total_ms: 599994 },
     resource_vector: {
       wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
-      page_budget: input.budget.page_budget, work_units_spent: 100, memory_bytes_spent: 4096, native_bytes_read: 4096,
-      provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
+      page_budget: input.budget.page_budget, work_units_spent: 999999, memory_bytes_spent: 9999999, native_bytes_read: 9999999,
+      provider_calls: 99, garden_enqueue: 0, open_actions_taken: 0
     }
   });
   const trialReceipt = baseTrialReceipt === undefined
     ? undefined
-    : reconcileAttachedReceiptWireBudget(passage ?? wire, baseTrialReceipt, budget.max_encoded_bytes);
+    : reconcileAttachedReceiptWireBudget(targetPayload, baseTrialReceipt, budget.max_encoded_bytes);
   if (trialReceipt !== undefined && !trialReceipt.within_wire_budget) return false;
-  const payloadWithReceipt = trialReceipt === undefined ? (passage ?? wire) : { ...(passage ?? wire), task_delivery_receipt: trialReceipt };
-  const measuredBytes = passage === undefined
+  const payloadWithReceipt = trialReceipt === undefined ? targetPayload : { ...targetPayload, task_delivery_receipt: trialReceipt };
+  const measuredBytes = passage === undefined && compact === undefined
     ? framing.measure(payloadWithReceipt)
     : (() => {
         const before = framing.measuredBytes;

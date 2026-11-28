@@ -289,7 +289,7 @@ export function indexPackCandidates(candidates: readonly PackCandidatePassage[])
 /** Validates and resolves incumbent candidate IDs against slot, root, and byte budgets. */
 export function resolvePackIncumbent(
   incumbentIds: readonly string[] | undefined, byId: ReadonlyMap<string, PackCandidatePassage>, maxSlots: number, maxSourceBytes: number,
-  aliasMap?: ReadonlyMap<string, string>
+  aliasMap?: ReadonlyMap<string, string>, allowBytePrefixBeforeProjection = false
 ): PackCandidatePassage[] {
   if (incumbentIds === undefined || incumbentIds.length === 0) return [];
   const primary = incumbentIds.map((id) => {
@@ -304,6 +304,15 @@ export function resolvePackIncumbent(
     return computeVersionedIntervalUnionBytes(list) <= maxSourceBytes;
   };
   if (check(primary)) return primary;
+  if (allowBytePrefixBeforeProjection) {
+    const prefix: PackCandidatePassage[] = [];
+    for (const item of primary) {
+      const next = [...prefix, item];
+      if (computeVersionedIntervalUnionBytes(next) > maxSourceBytes) break;
+      prefix.push(item);
+    }
+    return prefix;
+  }
   const altByOrig = new Map<string, string>();
   for (const [altId, origId] of aliasMap ?? []) altByOrig.set(origId, altId);
   const fallback = incumbentIds.map((id) => {

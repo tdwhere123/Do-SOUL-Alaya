@@ -275,20 +275,24 @@ async function executeRecall(
     });
     const preparedPassage = request.response_view === "passage"
       ? prepareFinalPassageResponse({
-          deliveryId: delivery.deliveryId,
-          encodedResults: encoded.results,
-          encodedIndex: encoded.index,
-          recallResult,
-          explainabilityPartial: encoded.explainabilityPartial,
-          policyOverride,
+          deliveryId: delivery.deliveryId, encodedResults: encoded.results, encodedIndex: encoded.index,
+          recallResult, explainabilityPartial: encoded.explainabilityPartial, policyOverride,
           ...(request.task_evidence === undefined ? {} : { buildReceipt })
         })
       : undefined;
-    const effectiveRecallResult = preparedPassage === undefined
-      ? recallResult
-      : { ...recallResult, ...(preparedPassage.includeDirectory ? {} : { member_index: undefined }) };
-    const response = preparedPassage?.wire ?? buildRecallResponse(delivery.deliveryId, encoded.results,
-      { ...effectiveRecallResult, index: encoded.index }, encoded.explainabilityPartial);
+    const preparedStandard = preparedPassage === undefined
+      ? prepareFinalStandardResponse({
+          deliveryId: delivery.deliveryId, encodedResults: encoded.results, encodedIndex: encoded.index,
+          recallResult, explainabilityPartial: encoded.explainabilityPartial,
+          isCompact: request.response_view === "compact",
+          maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
+          ...(request.task_evidence === undefined ? {} : { buildReceipt })
+        })
+      : undefined;
+    const response = preparedPassage?.wire ?? preparedStandard!.wire;
+    const finalEnvelope = preparedPassage !== undefined
+      ? (preparedPassage.receipt === undefined ? preparedPassage.passage : { ...preparedPassage.passage, task_delivery_receipt: preparedPassage.receipt })
+      : preparedStandard!.envelope;
     throwIfAborted(context.abortSignal);
     await recallResult.acknowledge_delivery?.(
       encoded.index,
@@ -335,17 +339,7 @@ async function executeRecall(
       latencyMs: Date.now() - recallStartedAt,
       context
     });
-    const finalCompact = request.response_view === "compact" ? projectCompactRecallResponse(response) : undefined;
-    const basePayload = finalCompact ?? preparedPassage?.passage ?? response;
-    if (request.task_evidence === undefined) {
-      return basePayload;
-    }
-    const receipt = preparedPassage?.receipt ?? buildReceipt(
-      basePayload,
-      response,
-      preparedPassage === undefined ? undefined : preparedPassage.projectionOptions
-    );
-    return { ...basePayload, task_delivery_receipt: receipt };
+    return finalEnvelope;
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
     throw error;
@@ -650,6 +644,25 @@ function prepareFinalPassageResponse(input: Readonly<{
   }
   // Never acknowledge, record, or return an oversized or unprojectable base passage.
   throw new AlayaError("CONFLICT", "Recall passage output budget cannot carry its required public envelope");
+}
+
+function prepareFinalStandardResponse(input: Readonly<{
+  deliveryId: string; encodedResults: readonly RecallSearchResult[];
+  encodedIndex: NonNullable<RecallServiceResult["index"]>; recallResult: RecallServiceResult;
+  explainabilityPartial: boolean; isCompact: boolean; maxEncodedBytes: number;
+  buildReceipt?: (payload: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse, companionWire: SoulMemorySearchResponseWire) => TaskDeliveryReceipt;
+}>): Readonly<{ wire: SoulMemorySearchResponseWire; envelope: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse }> {
+  const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, isCompact, maxEncodedBytes, buildReceipt } = input;
+  for (const includeDirectory of recallResult.member_index !== undefined ? [true, false] : [true]) {
+    const candidate = includeDirectory ? recallResult : { ...recallResult, member_index: undefined };
+    const wire = buildRecallResponse(deliveryId, encodedResults, { ...candidate, index: encodedIndex }, explainabilityPartial);
+    const basePayload = isCompact ? projectCompactRecallResponse(wire) : wire;
+    if (buildReceipt === undefined) return { wire, envelope: basePayload };
+    const receipt = buildReceipt(basePayload, wire);
+    const envelope = { ...basePayload, task_delivery_receipt: receipt };
+    if (receipt.within_wire_budget && Buffer.byteLength(JSON.stringify(envelope), "utf8") <= maxEncodedBytes) return { wire, envelope };
+  }
+  throw new AlayaError("CONFLICT", "Recall output budget cannot carry its required public envelope");
 }
 
 export function createReportContextUsageHandler(params: Readonly<{
