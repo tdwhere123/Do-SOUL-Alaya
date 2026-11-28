@@ -136,5 +136,61 @@ describe("container inventory manifest verification", () => {
       reason: "resource_limited"
     });
     expect(byteCapped.bytesRead).toBeLessThanOrEqual(40);
+
+    // Partial/erased prefix member keeps container open instead of certifying only surviving pins
+    const rec2 = records.insert({
+      ...hashedRecord("workspace-1", "second part", "doc-pref:part-2"),
+      scope_class: "project"
+    });
+    database.connection.prepare(
+      "UPDATE source_records SET source_body = NULL WHERE workspace_id = ? AND record_id = ?"
+    ).run("workspace-1", rec2.record_id);
+    const partialAfterErase = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "doc-pref",
+      authorizedScopes: ["project"],
+      proposedPins: [pinForRecord(rec)]
+    });
+    expect(partialAfterErase).toMatchObject({
+      status: "open",
+      pins: [],
+      reason: "missing_or_erased_container_member"
+    });
+
+    // Multi-row host_session_rounds enforces remaining nativeByteLimit BEFORE transferring subsequent row columns
+    const rA = records.insert({ ...hashedRecord("workspace-1", "a", `host-session:tight:${"a".repeat(45)}`), scope_class: "project" });
+    const rB = records.insert({ ...hashedRecord("workspace-1", "b", `host-session:tight:${"b".repeat(45)}`), scope_class: "project" });
+    const insTight = database.connection.prepare(
+      `INSERT INTO host_session_rounds (workspace_id, container_key, round_index, root_id, state) VALUES ('workspace-1', 'tight-rounds', ?, ?, 'done')`
+    );
+    insTight.run(0, rA.record_id);
+    insTight.run(1, rB.record_id);
+    const preSeekRefused = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "tight-rounds",
+      authorizedScopes: ["project"],
+      nativeByteLimit: 120
+    });
+    expect(preSeekRefused).toMatchObject({
+      status: "open",
+      pins: [],
+      rowsRead: 1,
+      bytesRead: 99,
+      reason: "resource_limited"
+    });
+
+    const secondRowGuarded = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "tight-rounds",
+      authorizedScopes: ["project"],
+      nativeByteLimit: 140
+    });
+    expect(secondRowGuarded).toMatchObject({
+      status: "open",
+      pins: [],
+      rowsRead: 2,
+      bytesRead: 123,
+      reason: "resource_limited"
+    });
   });
 });

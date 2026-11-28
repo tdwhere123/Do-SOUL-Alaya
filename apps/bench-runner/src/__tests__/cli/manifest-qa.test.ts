@@ -233,9 +233,12 @@ describe("completion cache", () => {
     const path = join(root, "cache.sqlite");
     const cache = openCompletionCache(path);
     const key = {
+      providerUrl: "https://api.example.test/v1",
       model: "m",
       temperature: 0,
       maxTokens: 1600,
+      mode: "json",
+      jsonObject: false,
       messages: [{ role: "system", content: "s" }, { role: "user", content: "u" }]
     };
     cache.put(key, "hello", { prompt_tokens: 2, completion_tokens: 1 });
@@ -420,14 +423,17 @@ describe("manifest-qa CLI", () => {
         try { closeSync(openedInDir.fd); } catch { /* Closed */ }
       }
 
-      // Setup failure (regular file at <out>/_scratch_snapshots) leaks zero snapshot descriptors in /proc/self/fd
+      // Setup failure (regular file at <out>/_scratch_snapshots) leaks zero snapshot descriptors AND preserves pre-existing file untouched
       const badSetupOut = join(runRoot, "out-regular-scratch-blocker");
       mkdirSync(badSetupOut, { recursive: true });
-      writeFileSync(join(badSetupOut, "_scratch_snapshots"), "not-a-directory");
+      const blockerPath = join(badSetupOut, "_scratch_snapshots");
+      writeFileSync(blockerPath, "not-a-directory");
       const fdsBefore = process.platform === "linux" ? readdirSync("/proc/self/fd").length : 0;
       expect(await runCli([
         "manifest-qa", "--manifest", manifest, "--out", badSetupOut, "--cache-sqlite", join(runRoot, "never-opened-setup-cache.sqlite"), "--usd-cap", "0"
       ])).toBe(2);
+      expect(existsSync(blockerPath)).toBe(true);
+      expect(readFileSync(blockerPath, "utf8")).toBe("not-a-directory");
       if (process.platform === "linux") {
         const leakedToSnap = readdirSync("/proc/self/fd").filter((fd) => {
           try {
@@ -562,6 +568,12 @@ describe("manifest-qa CLI", () => {
         scope_status: "exhausted_under_contract",
         execution_stop_reason: "no_unresolved_gaps",
         within_wire_budget: true
+      })).toBe(true);
+      expect(isFalseCertifiedCompleteReceipt({
+        scope_kind: "frozen_authorized_subset",
+        semantic_status: "certified_complete",
+        scope_status: "exhausted_under_contract",
+        execution_stop_reason: "no_unresolved_gaps"
       })).toBe(true);
 
       // Refuses symlinked _scratch_snapshots/<sha256> digest directory before copying snapshot or checking consumer_revision
@@ -780,6 +792,13 @@ describe("manifest-qa CLI", () => {
       expect(summary.overall.correct).toBe(3);
       expect(summary.usd.api_calls).toBe(0);
       expect(summary.usd.cache_hits).toBe(6);
+
+      // Changing ALAYA_QA_PROVIDER_URL misses the completion cache rather than reusing completions across endpoints
+      process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:10/v1";
+      const diffEndpointOut = join(runRoot, "out-diff-endpoint");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", diffEndpointOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(2);
     } finally {
       vi.restoreAllMocks();
       if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;

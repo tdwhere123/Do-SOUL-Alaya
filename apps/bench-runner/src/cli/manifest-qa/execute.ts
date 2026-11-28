@@ -29,6 +29,7 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
   let cache: CompletionCache | undefined;
   let boundOut: string | undefined;
   let scratch: string | undefined;
+  let scratchOwned = false;
   let outputsReady = false;
   const verdicts: Record<string, unknown>[] = [];
   const receipts: Record<string, unknown>[] = [];
@@ -38,9 +39,11 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
     const judgeCfg = resolveQaJudgeChatConfig();
     boundOut = admitted.boundOut;
     ensureContainedPhysicalDirectory(boundOut, boundOut, "out", false);
-    scratch = join(boundOut, "_scratch_snapshots");
+    const scratchPath = join(boundOut, "_scratch_snapshots");
     const sessionsRoot = join(boundOut, "_sessions");
-    prepareContainedScratchDirectory(boundOut, scratch);
+    prepareContainedScratchDirectory(boundOut, scratchPath);
+    scratch = scratchPath;
+    scratchOwned = true;
     ensureContainedPhysicalDirectory(boundOut, sessionsRoot, "_sessions", true);
     const grouped = bindManifestQaGroups(admitted.preflighted, boundOut, scratch);
     closeAllOpenSnapshots(openSnapshots);
@@ -74,9 +77,10 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
       }
     } finally {
       cache?.close();
-      if (boundOut !== undefined && scratch !== undefined) {
+      if (scratchOwned && boundOut !== undefined && scratch !== undefined) {
         const scratchEntry = lstatSync(scratch, { throwIfNoEntry: false });
-        if (scratchEntry !== undefined && !scratchEntry.isSymbolicLink() && isKernelPhysicalNamedPath(scratch) && isKernelContainedPath(boundOut, scratch)) {
+        if (scratchEntry?.isDirectory() === true && !scratchEntry.isSymbolicLink() &&
+            isKernelPhysicalNamedPath(scratch) && isKernelContainedPath(boundOut, scratch)) {
           rmSync(scratch, { recursive: true, force: true });
         }
       }
@@ -93,9 +97,12 @@ function cachedChat(
 ): QaChatFn {
   return async (system, user) => {
     const key: CompletionCacheKey = {
+      providerUrl: config.url,
       model: config.model,
       temperature: 0,
       maxTokens: 1600,
+      mode: "json",
+      jsonObject,
       messages: [
         { role: "system", content: system },
         { role: "user", content: user }
@@ -278,7 +285,7 @@ export function isFalseCertifiedCompleteReceipt(row: Record<string, unknown>): b
   }
   return row.scope_status !== "exhausted_under_contract" ||
     row.execution_stop_reason !== "no_unresolved_gaps" ||
-    row.within_wire_budget === false;
+    row.within_wire_budget !== true;
 }
 
 function buildSummary(

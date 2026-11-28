@@ -253,6 +253,12 @@ function preflightManifestQaPathsAndLoad(rawArgs: ManifestQaArgs): Readonly<{
     const outChild = join(boundOut, name);
     assertNotHeldOut(outChild);
     assertNoSymlinkOrHardLinkTarget(outChild, name);
+    if (name === "_scratch_snapshots" || name === "_sessions") {
+      const childEntry = lstatSync(outChild, { throwIfNoEntry: false });
+      if (childEntry !== undefined && !childEntry.isDirectory()) {
+        throw new AlayaError("CONFLICT", `refusing non-directory target for ${name}: ${outChild}`);
+      }
+    }
     if (sameExistingInode(outChild, boundManifest.realPath)) {
       throw new AlayaError("CONFLICT", `output artifact ${name} shares inode with manifest`);
     }

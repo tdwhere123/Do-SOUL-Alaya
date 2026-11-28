@@ -27,9 +27,12 @@ export interface CompletionCache {
 }
 
 export interface CompletionCacheKey {
+  readonly providerUrl: string;
   readonly model: string;
   readonly temperature: number;
   readonly maxTokens: number;
+  readonly mode: string;
+  readonly jsonObject: boolean;
   readonly messages: readonly { readonly role: string; readonly content: string }[];
 }
 
@@ -155,9 +158,12 @@ function addUsage(stats: CompletionCacheStats, usage: CompletionCacheUsage): voi
 
 function cacheKey(input: CompletionCacheKey): string {
   return createHash("sha256").update(canonicalJson({
+    providerUrl: input.providerUrl,
     model: input.model,
     temperature: input.temperature,
     maxTokens: input.maxTokens,
+    mode: input.mode,
+    jsonObject: input.jsonObject,
     messages: input.messages
   }), "utf8").digest("hex");
 }

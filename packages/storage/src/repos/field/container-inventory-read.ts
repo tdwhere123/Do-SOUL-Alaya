@@ -11,6 +11,7 @@ import {
 import type { SqliteFieldSourceRecordRepo } from "./source-repo.js";
 
 const QUOTE_BYTES = 24;
+const MAX_CONTAINER_MEMBERS = 1024;
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export type ContainerManifestReadInput = Readonly<{
@@ -82,35 +83,61 @@ export function readContainerInventoryManifest(
   const columns = resolveSchemaColumns(database, providedColumns);
 
   return database.connection.transaction(() => {
-    const roundLimit = Number.isFinite(maxWork) ? Math.min(1025, maxWork) : 1025;
-    const roundStmt = cachedReadStatement(database, `
-      WITH _lim(max_row_bytes) AS (VALUES (?))
+    const firstRoundStmt = cachedReadStatement(database, `
+      WITH _lim(max_payload_bytes) AS (VALUES (?))
       SELECT round_index,
-        CASE WHEN (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0) + 16) <= (SELECT max_row_bytes FROM _lim)
+        CASE WHEN (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0)) <= (SELECT max_payload_bytes FROM _lim)
           THEN CAST(root_id AS BLOB) END AS root_id,
-        CASE WHEN (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0) + 16) <= (SELECT max_row_bytes FROM _lim)
+        CASE WHEN (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0)) <= (SELECT max_payload_bytes FROM _lim)
           THEN CAST(state AS BLOB) END AS state,
-        (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0) + 16) AS row_bytes
+        (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0)) AS payload_bytes
       FROM host_session_rounds
       WHERE workspace_id = ? AND container_key = ?
-      ORDER BY round_index LIMIT ?
+      ORDER BY round_index ASC LIMIT 1
     `);
+    const nextRoundStmt = cachedReadStatement(database, `
+      WITH _lim(max_payload_bytes) AS (VALUES (?))
+      SELECT round_index,
+        CASE WHEN (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0)) <= (SELECT max_payload_bytes FROM _lim)
+          THEN CAST(root_id AS BLOB) END AS root_id,
+        CASE WHEN (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0)) <= (SELECT max_payload_bytes FROM _lim)
+          THEN CAST(state AS BLOB) END AS state,
+        (COALESCE(octet_length(root_id), 0) + COALESCE(octet_length(state), 0)) AS payload_bytes
+      FROM host_session_rounds
+      WHERE workspace_id = ? AND container_key = ? AND round_index > ?
+      ORDER BY round_index ASC LIMIT 1
+    `);
+
     const roundRows: { root_id: string; state: string }[] = [];
-    const initialMaxRoundBytes = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead) : METADATA_MAX;
-    for (const raw of roundStmt.iterate(initialMaxRoundBytes, workspaceId, domainId, roundLimit) as IterableIterator<Record<string, unknown>>) {
-      rowsRead += 1;
-      const rowBytes = typeof raw.row_bytes === "number" ? raw.row_bytes : QUOTE_BYTES;
-      const rootId = decodeBlobText(raw.root_id);
-      const state = decodeBlobText(raw.state);
-      if (typeof rootId !== "string" || typeof state !== "string" || bytesRead + rowBytes > maxBytes) {
-        bytesRead += Math.min(QUOTE_BYTES, Math.max(0, maxBytes - bytesRead));
+    let lastRoundIndex: number | undefined;
+    while (roundRows.length <= MAX_CONTAINER_MEMBERS) {
+      if (rowsRead >= maxWork || maxBytes - bytesRead < QUOTE_BYTES) {
         return fail("open", "resource_limited");
       }
-      bytesRead += rowBytes;
+      const admissiblePayload = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead - QUOTE_BYTES) : METADATA_MAX;
+      const raw = (lastRoundIndex === undefined
+        ? firstRoundStmt.get(admissiblePayload, workspaceId, domainId)
+        : nextRoundStmt.get(admissiblePayload, workspaceId, domainId, lastRoundIndex)) as Record<string, unknown> | undefined;
+      if (raw === undefined) break;
+      rowsRead += 1;
+      const payloadBytes = typeof raw.payload_bytes === "number" ? raw.payload_bytes : undefined;
+      const rootId = decodeBlobText(raw.root_id);
+      const state = decodeBlobText(raw.state);
+      if (payloadBytes === undefined || payloadBytes > admissiblePayload || typeof rootId !== "string" || typeof state !== "string") {
+        bytesRead += QUOTE_BYTES;
+        return fail("open", "resource_limited");
+      }
+      bytesRead += QUOTE_BYTES + payloadBytes;
       roundRows.push({ root_id: rootId, state });
+      lastRoundIndex = typeof raw.round_index === "number" ? raw.round_index : undefined;
+      if (lastRoundIndex === undefined) {
+        return fail("open", "erased_or_incomplete_container_round");
+      }
+      if (rowsRead >= maxWork) {
+        return fail("open", "resource_limited");
+      }
     }
-    if (rowsRead >= maxWork) return fail("open", "resource_limited");
-    if (roundRows.length > 1024) return fail("open", "container_exceeds_limit");
+    if (roundRows.length > MAX_CONTAINER_MEMBERS) return fail("open", "container_exceeds_limit");
 
     if (roundRows.length > 0) {
       const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
@@ -122,36 +149,56 @@ export function readContainerInventoryManifest(
       );
     }
 
-    if (maxWork - rowsRead < 1 || maxBytes - bytesRead < QUOTE_BYTES) {
-      return fail("open", "resource_limited");
-    }
-    const prefixLimit = Number.isFinite(maxWork) ? Math.min(1025, maxWork - rowsRead) : 1025;
-    const prefixStmt = cachedReadStatement(database, `
-      WITH _lim(max_row_bytes) AS (VALUES (?))
+    const firstPrefixStmt = cachedReadStatement(database, `
+      WITH _lim(max_payload_bytes) AS (VALUES (?))
       SELECT
-        CASE WHEN (COALESCE(octet_length(source_id), 0) + 16) <= (SELECT max_row_bytes FROM _lim)
+        CASE WHEN COALESCE(octet_length(source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
           THEN CAST(source_id AS BLOB) END AS source_id,
-        (COALESCE(octet_length(source_id), 0) + 16) AS row_bytes
+        COALESCE(octet_length(source_id), 0) AS payload_bytes
       FROM source_records
       WHERE workspace_id = ? AND (source_id = ? OR source_id LIKE ? ESCAPE '\\')
       GROUP BY source_id
-      ORDER BY source_id LIMIT ?
+      ORDER BY source_id ASC LIMIT 1
     `);
+    const nextPrefixStmt = cachedReadStatement(database, `
+      WITH _lim(max_payload_bytes) AS (VALUES (?))
+      SELECT
+        CASE WHEN COALESCE(octet_length(source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
+          THEN CAST(source_id AS BLOB) END AS source_id,
+        COALESCE(octet_length(source_id), 0) AS payload_bytes
+      FROM source_records
+      WHERE workspace_id = ? AND (source_id = ? OR source_id LIKE ? ESCAPE '\\') AND source_id > ?
+      GROUP BY source_id
+      ORDER BY source_id ASC LIMIT 1
+    `);
+
     const sourceIds: string[] = [];
-    const maxPrefixRowBytes = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead) : METADATA_MAX;
-    for (const raw of prefixStmt.iterate(maxPrefixRowBytes, workspaceId, domainId, `${escapeLike(domainId)}:%`, prefixLimit) as IterableIterator<Record<string, unknown>>) {
-      rowsRead += 1;
-      const rowBytes = typeof raw.row_bytes === "number" ? raw.row_bytes : QUOTE_BYTES;
-      const sourceId = decodeBlobText(raw.source_id);
-      if (typeof sourceId !== "string" || bytesRead + rowBytes > maxBytes) {
-        bytesRead += Math.min(QUOTE_BYTES, Math.max(0, maxBytes - bytesRead));
+    let lastSourceId: string | undefined;
+    const escapedPrefix = `${escapeLike(domainId)}:%`;
+    while (sourceIds.length <= MAX_CONTAINER_MEMBERS) {
+      if (rowsRead >= maxWork || maxBytes - bytesRead < QUOTE_BYTES) {
         return fail("open", "resource_limited");
       }
-      bytesRead += rowBytes;
+      const admissiblePayload = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead - QUOTE_BYTES) : METADATA_MAX;
+      const raw = (lastSourceId === undefined
+        ? firstPrefixStmt.get(admissiblePayload, workspaceId, domainId, escapedPrefix)
+        : nextPrefixStmt.get(admissiblePayload, workspaceId, domainId, escapedPrefix, lastSourceId)) as Record<string, unknown> | undefined;
+      if (raw === undefined) break;
+      rowsRead += 1;
+      const payloadBytes = typeof raw.payload_bytes === "number" ? raw.payload_bytes : undefined;
+      const sourceId = decodeBlobText(raw.source_id);
+      if (payloadBytes === undefined || payloadBytes > admissiblePayload || typeof sourceId !== "string") {
+        bytesRead += QUOTE_BYTES;
+        return fail("open", "resource_limited");
+      }
+      bytesRead += QUOTE_BYTES + payloadBytes;
       sourceIds.push(sourceId);
+      lastSourceId = sourceId;
+      if (rowsRead >= maxWork) {
+        return fail("open", "resource_limited");
+      }
     }
-    if (rowsRead >= maxWork) return fail("open", "resource_limited");
-    if (sourceIds.length > 1024) return fail("open", "container_exceeds_limit");
+    if (sourceIds.length > MAX_CONTAINER_MEMBERS) return fail("open", "container_exceeds_limit");
     if (sourceIds.length === 0) return fail("open", "container_not_found");
 
     return verifyBoundedMembers(
@@ -190,10 +237,8 @@ function verifyBoundedMembers(
     SELECT ${COLUMNS.map((col) =>
       `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
       (${metaSize}) AS metadata_bytes,
-      CASE WHEN retained_content_bytes IS NOT NULL THEN 1 WHEN typeof(source_body) = 'text' THEN 1 ELSE 0 END AS retained,
-      CASE WHEN retained_content_bytes IS NOT NULL THEN retained_content_bytes
-           WHEN typeof(source_body) = 'text' THEN octet_length(source_body)
-           ELSE NULL END AS body_bytes,
+      typeof(source_body) = 'text' AS retained,
+      CASE WHEN typeof(source_body) = 'text' THEN COALESCE(retained_content_bytes, octet_length(source_body)) ELSE NULL END AS body_bytes,
       CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN (
         SELECT current.record_id = source_records.record_id FROM source_records current INDEXED BY idx_source_records_current
         WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
@@ -205,17 +250,14 @@ function verifyBoundedMembers(
     SELECT ${COLUMNS.map((col) =>
       `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
       (${metaSize}) AS metadata_bytes,
-      CASE WHEN retained_content_bytes IS NOT NULL THEN 1 WHEN typeof(source_body) = 'text' THEN 1 ELSE 0 END AS retained,
-      CASE WHEN retained_content_bytes IS NOT NULL THEN retained_content_bytes
-           WHEN typeof(source_body) = 'text' THEN octet_length(source_body)
-           ELSE NULL END AS body_bytes,
+      typeof(source_body) = 'text' AS retained,
+      CASE WHEN typeof(source_body) = 'text' THEN COALESCE(retained_content_bytes, octet_length(source_body)) ELSE NULL END AS body_bytes,
       1 AS is_current
     FROM source_records INDEXED BY idx_source_records_current
     WHERE source_records.workspace_id = ? AND source_records.source_id = ?
     ORDER BY ${CURRENT_ORDER} LIMIT 1`;
 
   const stepWork = targets.kind === "roots" ? 2 : 1;
-  let activeSourceCount = 0;
 
   for (const id of targets.ids) {
     if (seen.has(id)) continue;
@@ -230,7 +272,6 @@ function verifyBoundedMembers(
       : cachedReadStatement(database, byCurrentSourceSql).get(admissibleMeta, workspaceId, id)) as Record<string, unknown> | undefined;
     rowsRead += stepWork;
     if (raw === undefined) {
-      if (targets.kind === "sources") continue;
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
     }
     const measuredMeta = typeof raw.metadata_bytes === "number" ? raw.metadata_bytes : undefined;
@@ -244,7 +285,6 @@ function verifyBoundedMembers(
     }
     bytesRead += measuredMeta + QUOTE_BYTES;
     if (raw.retained !== 1 || typeof raw.body_bytes !== "number" || raw.body_bytes < 0) {
-      if (targets.kind === "sources") continue;
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
     }
     if (raw.is_current !== 1) {
@@ -273,10 +313,8 @@ function verifyBoundedMembers(
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "resource_limited" };
     }
     if (!deps.available) {
-      if (targets.kind === "sources") continue;
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
     }
-    activeSourceCount += 1;
     if (authorizedScopes !== null && (parsedRecord.scope_class === null || !authorizedScopes.includes(parsedRecord.scope_class as SourceScopeClass))) {
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "unauthorized_container_member" };
     }
@@ -289,9 +327,6 @@ function verifyBoundedMembers(
     });
   }
 
-  if (targets.kind === "sources" && activeSourceCount === 0) {
-    return { status: "unavailable", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "no_active_container_records" };
-  }
   if (proposedPins !== undefined && !pinsMatch(pins, proposedPins)) {
     return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "caller_pin_mismatch" };
   }
