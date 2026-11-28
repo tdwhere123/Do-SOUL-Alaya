@@ -256,6 +256,22 @@ describe("manifest-qa CLI", () => {
         "manifest-qa", "--manifest", badRevManifest, "--out", symlinkScratchOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
       ])).toBe(2);
       expect(readdirSync(externalScratchSink)).toEqual([]);
+
+      // Also rejects non-string malformed consumer_revision (e.g. 42) before snapshot hashing or copying
+      const nonStringRevManifest = join(runRoot, "manifest-num-rev.json");
+      const numRevOut = join(runRoot, "out-num-rev");
+      writeFileSync(nonStringRevManifest, JSON.stringify({
+        items: [{
+          question_id: "q-num-rev",
+          question: QUESTION,
+          gold_answer: "A",
+          config: { ...f1.admitted.plan.config, snapshot_path: join(runRoot, "missing-never-opened.sqlite"), consumer_revision: 42 }
+        }]
+      }));
+      expect(await runCli([
+        "manifest-qa", "--manifest", nonStringRevManifest, "--out", numRevOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(2);
+      expect(existsSync(numRevOut)).toBe(false);
     } finally {
       if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
       if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;

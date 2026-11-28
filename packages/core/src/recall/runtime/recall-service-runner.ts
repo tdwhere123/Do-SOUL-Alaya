@@ -281,12 +281,12 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
           required_bytes: finalTaskReceipt.resource_vector.wire_bytes
         });
       }
-      executionReceipt = { ...executionReceipt, task_delivery_receipt: finalTaskReceipt };
+      Object.assign(executionReceipt, { task_delivery_receipt: finalTaskReceipt });
     }
     if (!params.defer_delivery) await acknowledge(encoded.index, previews);
     const issuedDeliveryId = settledDeliveryId ?? issuedDeliveryIdOf(index);
     if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
-      executionReceipt = { ...executionReceipt, task_delivery_receipt: finalTaskReceipt };
+      Object.assign(executionReceipt, { task_delivery_receipt: finalTaskReceipt });
     }
     return {
       ...encoded,

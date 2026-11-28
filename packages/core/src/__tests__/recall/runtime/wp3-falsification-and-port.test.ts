@@ -433,5 +433,25 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
         nowSpy.mockRestore();
       }
     }
+
+    // In-process direct RecallService.recall preserves settled post-acknowledgement actual native_visits alongside verified task_delivery_receipt
+    const inProcessService = new RecallService({
+      ...createDependencies().dependencies,
+      now: () => NOW,
+      observerReaders: portReaders
+    });
+    const plainInProcess = await inProcessService.recall({
+      workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
+      pageBudget: 2, result_kind_view: "source_only",
+      ...capableRecallConsumerDeclaration()
+    });
+    const taskInProcess = await inProcessService.recall({
+      workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
+      pageBudget: 2, result_kind_view: "source_only",
+      task_evidence: { mode: "produce_only", contract: { ...contract, declared_scope: { domain_id: "dom-open", scope_kind: "open_corpus" } }, observations: [obs1] },
+      ...capableRecallConsumerDeclaration()
+    });
+    expect(taskInProcess.execution_receipt?.task_delivery_receipt?.within_wire_budget).toBe(true);
+    expect(taskInProcess.execution_receipt!.actual!.native_visits).toBeGreaterThanOrEqual(plainInProcess.execution_receipt!.actual!.native_visits);
   });
 });

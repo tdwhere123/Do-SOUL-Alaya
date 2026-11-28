@@ -141,10 +141,7 @@ function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
   assertNotHeldOut(snapshotPath);
   refuseOverlap(out, snapshotPath);
   const current = readCurrentExtractionAuthorityRevision();
-  const existing = typeof raw.consumer_revision === "string" ? raw.consumer_revision : undefined;
-  if (existing !== undefined && existing !== current) {
-    throw new AlayaError("CONFLICT", "snapshot already binds a different consumer revision");
-  }
+  validateSuppliedConfigRevisionAndSchema(item, raw, current);
   const sha256 = hashRegularFileNoFollow(snapshotPath);
   const digestDir = join(scratch, sha256);
   ensureContainedPhysicalDirectory(out, digestDir, "scratch snapshot digest directory", true);
@@ -168,6 +165,29 @@ function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
       snapshot_sha256: sha256,
       consumer_snapshot_path: copy
     })
+  });
+}
+
+function validateSuppliedConfigRevisionAndSchema(
+  item: ManifestQaItem,
+  raw: Record<string, unknown>,
+  currentRevision: string
+): void {
+  if (Object.hasOwn(raw, "consumer_revision") && raw.consumer_revision !== undefined) {
+    if (typeof raw.consumer_revision !== "string" || raw.consumer_revision.trim().length === 0) {
+      throw new AlayaError("VALIDATION", `${item.question_id} invalid consumer_revision`);
+    }
+    if (raw.consumer_revision !== currentRevision) {
+      throw new AlayaError("CONFLICT", "snapshot already binds a different consumer revision");
+    }
+  }
+  SemanticChainConfigSchema.parse({
+    ...raw,
+    ...(item.interpretation_clock === undefined ? {} : { interpretation_clock: item.interpretation_clock }),
+    consumer_revision: currentRevision,
+    snapshot_sha256: typeof raw.snapshot_sha256 === "string" && /^[0-9a-f]{64}$/u.test(raw.snapshot_sha256)
+      ? raw.snapshot_sha256
+      : "0".repeat(64)
   });
 }
 
@@ -354,6 +374,7 @@ function preflightItemConfigPaths(args: ManifestQaArgs, item: ManifestQaItem): v
       }
     }
   }
+  validateSuppliedConfigRevisionAndSchema(item, raw, readCurrentExtractionAuthorityRevision());
 }
 
 function refuseOverlap(out: string, snapshotPath: string): void {
