@@ -8,6 +8,7 @@ import {
   type ConditionalFieldExecutionReceipt
 } from "@do-soul/alaya-core";
 import {
+  AlayaError,
   InformationIndexSchema,
   indexEntryCacheKey,
   RequestBudgetSchema,
@@ -130,10 +131,10 @@ export function buildBenchRecallResponse(
   let verifiedTaskReceipt = taskReceipt;
   if (taskReceipt !== undefined && receipt !== undefined) {
     if (taskReceipt.delivery_id !== deliveryId) {
-      throw new Error(`bench recall delivery_id (${deliveryId}) contradicts task_delivery_receipt (${taskReceipt.delivery_id})`);
+      throw new AlayaError("CONFLICT", `bench recall delivery_id (${deliveryId}) contradicts task_delivery_receipt (${taskReceipt.delivery_id})`);
     }
     if (taskEvidence === undefined) {
-      throw new Error("bench recall task_delivery_receipt requires caller task_evidence for final envelope verification");
+      throw new AlayaError("VALIDATION", "bench recall task_delivery_receipt requires caller task_evidence for final envelope verification");
     }
     const maxEncodedBytes = taskReceipt.resource_vector.max_encoded_bytes;
     const maxTotalTokens = taskReceipt.resource_vector.max_total_tokens;

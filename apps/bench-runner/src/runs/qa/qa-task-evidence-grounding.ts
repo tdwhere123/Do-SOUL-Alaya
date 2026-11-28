@@ -42,9 +42,8 @@ export function shouldRunTaskEvidenceGrounding(input: {
   readonly qaChat?: QaChatFn;
   readonly runFollowupRecall?: GroundedTaskEvidenceRecallInput["runFollowupRecall"];
   readonly initialRecall: unknown;
-  readonly disabled?: boolean;
 }): boolean {
-  if (input.disabled === true || input.qaChat === undefined || input.runFollowupRecall === undefined) {
+  if (input.qaChat === undefined || input.runFollowupRecall === undefined) {
     return false;
   }
   return recallOffersTaskEvidenceSurface(input.initialRecall);

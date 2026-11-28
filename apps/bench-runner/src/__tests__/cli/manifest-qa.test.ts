@@ -1,10 +1,23 @@
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseManifestQaArgs } from "../../cli/manifest-qa/args.js";
-import { admitExistingRegularInputFile, loadManifestItems, readAdmittedRegularUtf8File } from "../../cli/manifest-qa/items.js";
-import { assertNotHeldOut, resolveKernelPath } from "../../cli/manifest-qa/held-out.js";
+import {
+  admitExistingRegularInputFile,
+  copyFromOpenAdmittedFile,
+  loadManifestItems,
+  openAndHashAdmittedRegularFile,
+  readAdmittedRegularUtf8File,
+  type OpenAdmittedRegularFile
+} from "../../cli/manifest-qa/items.js";
+import { assertNotHeldOut, isKernelContainedPath, resolveKernelPath } from "../../cli/manifest-qa/held-out.js";
+import {
+  bindManifestQaGroups,
+  closeAllOpenSnapshots,
+  preflightManifestQaRun,
+  prepareContainedScratchDirectory
+} from "../../cli/manifest-qa/preflight.js";
 import * as cacheModule from "../../cli/manifest-qa/cache.js";
 import { openCompletionCache } from "../../cli/manifest-qa/cache.js";
 import { runCli } from "../../cli/index.js";
@@ -244,6 +257,21 @@ describe("completion cache", () => {
     expect(admitExistingRegularInputFile(probePath, "probe").realPath).toBe(resolveKernelPath(probePath));
     expect(resolveKernelPath(probePath)).toContain("right-holder");
 
+    // CLI parser preserves raw --manifest / --out / --cache-sqlite strings without lexical resolve() collapsing symlink/..
+    const rawCliParsed = parseManifestQaArgs(["--manifest", probePath, "--out", `${join(leftDir, "sym")}/../out`, "--cache-sqlite", `${join(leftDir, "sym")}/../c.db`]);
+    expect(rawCliParsed.manifest).toBe(probePath);
+    expect(rawCliParsed.out).toBe(`${join(leftDir, "sym")}/../out`);
+    expect(rawCliParsed.cacheSqlite).toBe(`${join(leftDir, "sym")}/../c.db`);
+    const manifestLeftDir = join(root, "manifest-left");
+    const manifestRightSub = join(root, "manifest-right", "sub");
+    mkdirSync(manifestLeftDir, { recursive: true });
+    mkdirSync(manifestRightSub, { recursive: true });
+    writeFileSync(join(manifestLeftDir, "m.json"), JSON.stringify({ items: [{ question_id: "left-q", question: "Left?" }] }));
+    writeFileSync(join(root, "manifest-right", "m.json"), JSON.stringify({ items: [{ question_id: "right-q", question: "Right?" }] }));
+    symlinkSync(manifestRightSub, join(manifestLeftDir, "sym"));
+    const symDotDotManifest = `${join(manifestLeftDir, "sym")}/../m.json`;
+    expect(loadManifestItems(parseManifestQaArgs(["--manifest", symDotDotManifest, "--out", join(root, "o")])).map((i) => i.question_id)).toEqual(["right-q"]);
+
     if (process.platform !== "win32") {
       const backslashCachePath = join(root, "left\\cache.sqlite");
       const bsCache = openCompletionCache(backslashCachePath);
@@ -299,8 +327,8 @@ describe("manifest-qa CLI", () => {
       const predictedBound = {
         ...f1.admitted.plan.config,
         consumer_revision: readCurrentExtractionAuthorityRevision(),
-        snapshot_sha256: snapSha,
-        consumer_snapshot_path: join(symlinkGroupOut, "_scratch_snapshots", snapSha, "source-index.sqlite")
+        snapshot_path: join(symlinkGroupOut, "_scratch_snapshots", snapSha, "source-index.sqlite"),
+        snapshot_sha256: snapSha
       };
       const predictedGroupName = `group-0001-${chainIdentity(predictedBound).slice(0, 16)}`;
       symlinkSync(externalTarget, join(symlinkGroupOut, "_sessions", predictedGroupName));
@@ -308,6 +336,73 @@ describe("manifest-qa CLI", () => {
         "manifest-qa", "--manifest", manifest, "--out", symlinkGroupOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
       ])).toBe(2);
       expect(readdirSync(externalTarget)).toEqual([]);
+
+      // CLI end-to-end refuses --manifest / --out / --cache-sqlite traversing symlink/.. through held-out even when lexical resolve() would look clean
+      const heldHopTarget = join(runRoot, "source-access-cli", "sub");
+      mkdirSync(heldHopTarget, { recursive: true });
+      const cleanHopHolder = join(runRoot, "clean-cli-holder");
+      mkdirSync(cleanHopHolder, { recursive: true });
+      writeFileSync(join(cleanHopHolder, "decoy.json"), JSON.stringify({ items: [{ question_id: "d", question: QUESTION }] }));
+      writeFileSync(join(runRoot, "source-access-cli", "decoy.json"), JSON.stringify({ items: [{ question_id: "h", question: QUESTION }] }));
+      symlinkSync(heldHopTarget, join(cleanHopHolder, "hop"));
+      expect(await runCli([
+        "manifest-qa", "--manifest", `${join(cleanHopHolder, "hop")}/../decoy.json`, "--out", join(runRoot, "never-cli-out")
+      ])).toBe(2);
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", `${join(cleanHopHolder, "hop")}/../out-via-held`
+      ])).toBe(2);
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", join(runRoot, "never-cli-out-2"), "--cache-sqlite", `${join(cleanHopHolder, "hop")}/../c.sqlite`
+      ])).toBe(2);
+
+      // Single-open descriptor copy refuses pathname replacement and binds scratch snapshot so external snapshot is never reopened after copy
+      const swapDir = join(runRoot, "swap-check");
+      mkdirSync(swapDir, { recursive: true });
+      const swapTarget = join(swapDir, "snap.bin");
+      const replacement = join(swapDir, "replacement.bin");
+      writeFileSync(swapTarget, "original-bytes");
+      writeFileSync(replacement, "replaced-bytes");
+      const openedSnap = openAndHashAdmittedRegularFile(swapTarget, "snapshot_path");
+      try {
+        renameSync(replacement, swapTarget);
+        expect(() => copyFromOpenAdmittedFile(openedSnap, join(swapDir, "copied.bin"), "snapshot_path")).toThrow(/descriptor changed|mutated or unlinked/);
+      } finally {
+        try { closeSync(openedSnap.fd); } catch { /* Closed */ }
+      }
+
+      const isoRoot = join(runRoot, "isolated-external");
+      mkdirSync(isoRoot, { recursive: true });
+      const extSnap = join(isoRoot, "external-snap.sqlite");
+      writeFileSync(extSnap, readFileSync(f1.admitted.plan.config.snapshot_path));
+      const extSnapSha = hashRegularFileNoFollow(extSnap);
+      const isoManifest = join(isoRoot, "manifest.json");
+      const isoOut = process.platform === "win32" ? join(isoRoot, "out-dir") : join(isoRoot, "out\\dir");
+      writeFileSync(isoManifest, JSON.stringify({
+        items: [{
+          question_id: "q-iso",
+          question: QUESTION,
+          gold_answer: "A",
+          config: { ...f1.admitted.plan.config, snapshot_path: extSnap, snapshot_sha256: extSnapSha }
+        }]
+      }));
+      const openSnaps = new Map<string, OpenAdmittedRegularFile>();
+      const preflighted = preflightManifestQaRun(parseManifestQaArgs(["--manifest", isoManifest, "--out", isoOut]), openSnaps);
+      const isoScratch = join(preflighted.boundOut, "_scratch_snapshots");
+      mkdirSync(preflighted.boundOut, { recursive: true });
+      prepareContainedScratchDirectory(preflighted.boundOut, isoScratch);
+      const groups = bindManifestQaGroups(preflighted.preflighted, preflighted.boundOut, isoScratch);
+      closeAllOpenSnapshots(openSnaps);
+      // Delete external snapshot completely after scratch binding; assertChainSnapshot and withSemanticChainDaemon still succeed!
+      rmSync(extSnap);
+      expect(existsSync(extSnap)).toBe(false);
+      expect(isKernelContainedPath(preflighted.boundOut, groups[0]!.config.snapshot_path)).toBe(true);
+      const { assertChainSnapshot, withSemanticChainDaemon } = await import("../../runs/recall-measurement/contract.js");
+      expect(() => assertChainSnapshot(groups[0]!.config)).not.toThrow();
+      let daemonWorkspace = "";
+      await withSemanticChainDaemon(groups[0]!.config, join(preflighted.boundOut, "_sessions", "g1"), async (d) => {
+        daemonWorkspace = d.workspaceId;
+      });
+      expect(daemonWorkspace).toBe(f1.admitted.plan.config.workspace_id);
 
       // Refuses symlinked _scratch_snapshots/<sha256> digest directory before copying snapshot or checking consumer_revision
       const symlinkScratchOut = join(runRoot, "out-symlink-scratch");

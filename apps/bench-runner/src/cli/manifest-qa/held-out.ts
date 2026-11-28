@@ -1,5 +1,5 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 
 const HELD_OUT_MARKERS = ["source-access", "recall-baseline-parity"] as const;
@@ -8,7 +8,7 @@ const MAX_SYMLINK_HOPS = 40;
 function checkHeldOutString(candidate: string): void {
   for (const marker of HELD_OUT_MARKERS) {
     if (candidate.includes(marker)) {
-      throw new Error(`held-out path refused (${marker}): ${candidate}`);
+      throw new AlayaError("CONFLICT", `held-out path refused (${marker}): ${candidate}`);
     }
   }
 }
@@ -83,4 +83,33 @@ export function assertNotHeldOut(filePath: string): void {
   checkHeldOutString(resolve(filePath));
   const physical = resolveKernelPath(filePath, checkHeldOutString);
   checkHeldOutString(physical);
+}
+
+export function isKernelPhysicalNamedPath(input: string): boolean {
+  if (input.includes("\0")) return false;
+  try {
+    const named = lstatSync(input);
+    if (named.isSymbolicLink()) return false;
+    const physical = lstatSync(realpathSync.native(input));
+    return named.dev === physical.dev && named.ino === physical.ino;
+  } catch {
+    return false;
+  }
+}
+
+export function isKernelContainedPath(rootDir: string, candidate: string): boolean {
+  if (rootDir.includes("\0") || candidate.includes("\0")) return false;
+  const realRoot = resolveKernelPath(rootDir);
+  const realCandidate = resolveKernelPath(candidate);
+  const rel = relative(realRoot, realCandidate);
+  return rel.length > 0 && !isAbsolute(rel) && !rel.split(sep).includes("..");
+}
+
+export function kernelPathsOverlap(left: string, right: string): boolean {
+  const realLeft = resolveKernelPath(left);
+  const realRight = resolveKernelPath(right);
+  const rel = relative(realLeft, realRight);
+  if (rel === "") return true;
+  const rev = relative(realRight, realLeft);
+  return [rel, rev].some((value) => value !== "" && !isAbsolute(value) && !value.split(sep).includes(".."));
 }

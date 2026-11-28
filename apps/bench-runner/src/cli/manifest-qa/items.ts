@@ -1,4 +1,19 @@
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  writeSync,
+  type Stats
+} from "node:fs";
+import { dirname } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { isAbstentionQuestionId } from "../../diagnostics/abstention.js";
@@ -9,9 +24,27 @@ export type AdmittedRegularFile = Readonly<{
   readonly realPath: string;
   readonly dev: number;
   readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
 }>;
 
-function openAdmittedRegularDescriptor(rawPath: string, label: string): Readonly<{ fd: number; realPath: string; dev: number; ino: number }> {
+export type OpenAdmittedRegularFile = AdmittedRegularFile & Readonly<{
+  readonly fd: number;
+  readonly sha256: string;
+}>;
+
+const MAX_TEXT_ARTIFACT_BYTES = 32 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 64 * 1024;
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+export function sameStatIdentity(st: Stats, ref: AdmittedRegularFile): boolean {
+  return st.isFile() && st.nlink === 1 &&
+    st.dev === ref.dev && st.ino === ref.ino &&
+    st.size === ref.size && st.mtimeMs === ref.mtimeMs && st.ctimeMs === ref.ctimeMs;
+}
+
+function openAdmittedRegularDescriptor(rawPath: string, label: string): AdmittedRegularFile & Readonly<{ readonly fd: number }> {
   assertNotHeldOut(rawPath);
   const rawEntry = lstatSync(rawPath, { throwIfNoEntry: false });
   if (rawEntry === undefined) {
@@ -49,20 +82,147 @@ function openAdmittedRegularDescriptor(rawPath: string, label: string): Readonly
     if (verifyStat.isSymbolicLink() || !verifyStat.isFile() || verifyStat.nlink !== 1 || verifyStat.dev !== st.dev || verifyStat.ino !== st.ino) {
       throw new AlayaError("CONFLICT", `physical inode verification failed for ${label}: ${fdPath}`);
     }
-    return { fd, realPath: fdPath, dev: st.dev, ino: st.ino };
+    return {
+      fd,
+      realPath: fdPath,
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs
+    };
   } catch (error) {
     closeSync(fd);
     throw error;
   }
 }
 
+function readAllBytesFromDescriptor(opened: AdmittedRegularFile & Readonly<{ readonly fd: number }>, label: string): Buffer {
+  if (opened.size > MAX_TEXT_ARTIFACT_BYTES) {
+    throw new AlayaError("VALIDATION", `${label} exceeds max size (${opened.size} > ${MAX_TEXT_ARTIFACT_BYTES})`);
+  }
+  const buf = Buffer.allocUnsafe(opened.size);
+  let offset = 0;
+  while (offset < opened.size) {
+    const n = readSync(opened.fd, buf, offset, opened.size - offset, offset);
+    if (n <= 0) break;
+    offset += n;
+  }
+  const after = fstatSync(opened.fd);
+  if (offset !== opened.size || !sameStatIdentity(after, opened)) {
+    throw new AlayaError("CONFLICT", `${label} mutated or unlinked while reading: ${opened.realPath}`);
+  }
+  return buf;
+}
+
+export function openAndHashAdmittedRegularFile(rawPath: string, label: string): OpenAdmittedRegularFile {
+  const opened = openAdmittedRegularDescriptor(rawPath, label);
+  try {
+    const hash = createHash("sha256");
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let offset = 0;
+    for (;;) {
+      const n = readSync(opened.fd, chunk, 0, chunk.length, offset);
+      if (n <= 0) break;
+      hash.update(chunk.subarray(0, n));
+      offset += n;
+    }
+    const after = fstatSync(opened.fd);
+    if (offset !== opened.size || !sameStatIdentity(after, opened)) {
+      throw new AlayaError("CONFLICT", `${label} mutated or unlinked while hashing: ${opened.realPath}`);
+    }
+    return { ...opened, sha256: hash.digest("hex") };
+  } catch (error) {
+    closeSync(opened.fd);
+    throw error;
+  }
+}
+
+export function copyFromOpenAdmittedFile(source: OpenAdmittedRegularFile, targetPath: string, label: string): void {
+  const before = fstatSync(source.fd);
+  if (!sameStatIdentity(before, source)) {
+    throw new AlayaError("CONFLICT", `${label} descriptor changed before copy: ${source.realPath}`);
+  }
+  if (process.platform === "linux") {
+    const livePath = realpathSync.native(`/proc/self/fd/${source.fd}`);
+    assertNotHeldOut(livePath);
+    if (livePath !== source.realPath) {
+      throw new AlayaError("CONFLICT", `${label} path drifted before copy: ${livePath}`);
+    }
+  }
+  mkdirSync(dirname(targetPath), { recursive: true });
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    rmSync(`${targetPath}${suffix}`, { force: true });
+  }
+  const targetFd = openSync(
+    targetPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+    0o600
+  );
+  let failed = false;
+  try {
+    const targetStat = fstatSync(targetFd);
+    if (!targetStat.isFile() || targetStat.nlink !== 1) {
+      throw new AlayaError("CONFLICT", `scratch copy target is not a unique regular file: ${targetPath}`);
+    }
+    const hash = createHash("sha256");
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let offset = 0;
+    for (;;) {
+      const n = readSync(source.fd, chunk, 0, chunk.length, offset);
+      if (n <= 0) break;
+      hash.update(chunk.subarray(0, n));
+      let written = 0;
+      while (written < n) {
+        written += writeSync(targetFd, chunk, written, n - written);
+      }
+      offset += n;
+    }
+    const digest = hash.digest("hex");
+    if (offset !== source.size || digest !== source.sha256) {
+      throw new AlayaError("CONFLICT", `${label} digest drifted during descriptor copy`);
+    }
+    fsyncSync(targetFd);
+    const after = fstatSync(source.fd);
+    if (!sameStatIdentity(after, source)) {
+      throw new AlayaError("CONFLICT", `${label} mutated or unlinked during copy: ${source.realPath}`);
+    }
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    closeSync(targetFd);
+    if (failed) rmSync(targetPath, { force: true });
+  }
+}
+
 export function readAdmittedRegularUtf8File(
   rawPath: string,
   label: string
-): AdmittedRegularFile & Readonly<{ readonly text: string }> {
+): AdmittedRegularFile & Readonly<{ readonly text: string; readonly sha256: string }> {
   const opened = openAdmittedRegularDescriptor(rawPath, label);
   try {
-    return { realPath: opened.realPath, dev: opened.dev, ino: opened.ino, text: readFileSync(opened.fd, "utf8") };
+    const bytes = readAllBytesFromDescriptor(opened, label);
+    if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+      throw new AlayaError("VALIDATION", `${label} contains UTF-8 BOM`);
+    }
+    let text: string;
+    try {
+      text = STRICT_UTF8.decode(bytes);
+    } catch {
+      throw new AlayaError("VALIDATION", `${label} contains invalid UTF-8`);
+    }
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    return {
+      realPath: opened.realPath,
+      dev: opened.dev,
+      ino: opened.ino,
+      size: opened.size,
+      mtimeMs: opened.mtimeMs,
+      ctimeMs: opened.ctimeMs,
+      text,
+      sha256
+    };
   } finally {
     closeSync(opened.fd);
   }
@@ -71,7 +231,14 @@ export function readAdmittedRegularUtf8File(
 export function admitExistingRegularInputFile(rawPath: string, label: string): AdmittedRegularFile {
   const opened = openAdmittedRegularDescriptor(rawPath, label);
   closeSync(opened.fd);
-  return { realPath: opened.realPath, dev: opened.dev, ino: opened.ino };
+  return {
+    realPath: opened.realPath,
+    dev: opened.dev,
+    ino: opened.ino,
+    size: opened.size,
+    mtimeMs: opened.mtimeMs,
+    ctimeMs: opened.ctimeMs
+  };
 }
 
 export const MANIFEST_COHORTS = ["panel24", "lme60", "locomo60"] as const;
@@ -93,11 +260,10 @@ export interface ManifestQaItem {
   readonly config?: Record<string, unknown>;
 }
 
-export function loadManifestItems(args: ManifestQaArgs): ManifestQaItem[] {
-  const { text } = readAdmittedRegularUtf8File(args.manifest, "manifest");
+export function parseManifestItemsFromText(args: ManifestQaArgs, text: string): ManifestQaItem[] {
   const parsed = JSON.parse(text) as unknown;
   const record = asPublicRecord(parsed);
-  if (record === undefined) throw new Error("manifest must be a JSON object");
+  if (record === undefined) throw new AlayaError("VALIDATION", "manifest must be a JSON object");
   const selected = new Set(args.cohorts ?? presentCohorts(record));
   const items = collectCohortItems(record, selected);
   const filtered = args.questionIds === undefined
@@ -106,11 +272,16 @@ export function loadManifestItems(args: ManifestQaArgs): ManifestQaItem[] {
   return args.limit === undefined ? filtered : filtered.slice(0, args.limit);
 }
 
+export function loadManifestItems(args: ManifestQaArgs): ManifestQaItem[] {
+  const { text } = readAdmittedRegularUtf8File(args.manifest, "manifest");
+  return parseManifestItemsFromText(args, text);
+}
+
 function presentCohorts(record: Record<string, unknown>): string[] {
   const named = MANIFEST_COHORTS.filter((cohort) => record[cohort] !== undefined);
   if (named.length > 0) return named;
   if (Array.isArray(record.items)) return ["items"];
-  throw new Error("manifest has no panel24, lme60, locomo60, or items");
+  throw new AlayaError("VALIDATION", "manifest has no panel24, lme60, locomo60, or items");
 }
 
 function collectCohortItems(
@@ -135,15 +306,15 @@ function cohortValue(value: unknown): unknown {
 }
 
 function readItemList(value: unknown, cohort: string): ManifestQaItem[] {
-  if (!Array.isArray(value)) throw new Error(`manifest cohort '${cohort}' is not an item list`);
+  if (!Array.isArray(value)) throw new AlayaError("VALIDATION", `manifest cohort '${cohort}' is not an item list`);
   return value.map((item, index) => parseItem(item, cohort, index));
 }
 
 function parseItem(value: unknown, cohort: string, index: number): ManifestQaItem {
   const record = asPublicRecord(value);
-  if (record === undefined) throw new Error(`${cohort}[${index}] is not an object`);
+  if (record === undefined) throw new AlayaError("VALIDATION", `${cohort}[${index}] is not an object`);
   const question = asString(record.question);
-  if (question === undefined) throw new Error(`${cohort}[${index}] missing question`);
+  if (question === undefined) throw new AlayaError("VALIDATION", `${cohort}[${index}] missing question`);
   const questionId = asString(record.question_id) ?? `${cohort}-${index + 1}`;
   const config = asPublicRecord(record.config) ?? asPublicRecord(record.chain_config);
   const workspaceId = asString(record.workspace_id) ?? asString(config?.workspace_id);

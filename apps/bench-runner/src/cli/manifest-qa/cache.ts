@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import Database from "better-sqlite3";
 import { AlayaError, canonicalJson } from "@do-soul/alaya-protocol";
 import { assertNotHeldOut, resolveKernelPath } from "./held-out.js";
@@ -32,6 +33,9 @@ export interface CompletionCacheKey {
   readonly messages: readonly { readonly role: string; readonly content: string }[];
 }
 
+const DEFAULT_QA_INPUT_PRICE_USD_PER_MILLION = 0.15;
+const DEFAULT_QA_OUTPUT_PRICE_USD_PER_MILLION = 0.6;
+
 const CREATE_SQL = `CREATE TABLE IF NOT EXISTS bench_qa_completion_cache (
   cache_key TEXT PRIMARY KEY,
   model TEXT NOT NULL,
@@ -61,8 +65,22 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
       }
     }
   }
-  const db = new Database(resolveKernelPath(path));
-  db.exec(CREATE_SQL);
+  const resolvedPath = resolveKernelPath(path);
+  const beforeStat = lstatSync(resolvedPath, { throwIfNoEntry: false });
+  assertNotHeldOut(dirname(resolvedPath));
+  mkdirSync(dirname(resolvedPath), { recursive: true });
+  const db = new Database(resolvedPath);
+  try {
+    const afterStat = lstatSync(resolvedPath);
+    if (afterStat.isSymbolicLink() || !afterStat.isFile() || afterStat.nlink !== 1 ||
+        (beforeStat !== undefined && (afterStat.dev !== beforeStat.dev || afterStat.ino !== beforeStat.ino))) {
+      throw new AlayaError("CONFLICT", `completion cache inode verification failed: ${resolvedPath}`);
+    }
+    db.exec(CREATE_SQL);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   const select = db.prepare(
     "SELECT content FROM bench_qa_completion_cache WHERE cache_key = ?"
   );
@@ -102,9 +120,10 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
 }
 
 export function estimateCompletionUsd(usage: CompletionCacheUsage): number {
-  const inputPrice = envPrice("ALAYA_QA_INPUT_PRICE_USD_PER_MILLION", 0.15);
-  const outputPrice = envPrice("ALAYA_QA_OUTPUT_PRICE_USD_PER_MILLION", 0.6);
-  return (usage.prompt_tokens * inputPrice + usage.completion_tokens * outputPrice) / 1_000_000;
+  return (
+    usage.prompt_tokens * DEFAULT_QA_INPUT_PRICE_USD_PER_MILLION +
+    usage.completion_tokens * DEFAULT_QA_OUTPUT_PRICE_USD_PER_MILLION
+  ) / 1_000_000;
 }
 
 function memoryCache(stats: CompletionCacheStats): CompletionCache {
@@ -141,9 +160,4 @@ function cacheKey(input: CompletionCacheKey): string {
     maxTokens: input.maxTokens,
     messages: input.messages
   }), "utf8").digest("hex");
-}
-
-function envPrice(name: string, fallback: number): number {
-  const raw = Number(process.env[name]);
-  return Number.isFinite(raw) && raw >= 0 ? raw : fallback;
 }

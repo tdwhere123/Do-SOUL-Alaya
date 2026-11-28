@@ -408,8 +408,7 @@ async function maybeGroundLongMemEvalQa(input: {
   if (!shouldRunTaskEvidenceGrounding({
     qaChat: input.qaChat,
     runFollowupRecall: async () => initialRecall,
-    initialRecall,
-    disabled: process.env.ALAYA_BENCH_DISABLE_TASK_EVIDENCE === "1"
+    initialRecall
   })) {
     return { results: input.results, recallResponse: input.recallResponse };
   }

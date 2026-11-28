@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { AlayaError } from "@do-soul/alaya-protocol";
 import {
   matchFlagToken,
   nextIndex,
@@ -74,18 +74,18 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
       index = nextIndex(index, token);
       continue;
     }
-    throw new Error(`unknown flag '${token}'`);
+    throw new AlayaError("VALIDATION", `unknown flag '${token}'`);
   }
   if (manifest === undefined || out === undefined) {
-    throw new Error("manifest-qa requires --manifest <path> and --out <dir>");
+    throw new AlayaError("VALIDATION", "manifest-qa requires --manifest <path> and --out <dir>");
   }
   return {
-    manifest: resolve(manifest),
-    out: resolve(out),
+    manifest,
+    out,
     ...(cohorts === undefined ? {} : { cohorts }),
     ...(questionIds === undefined ? {} : { questionIds }),
     ...(limit === undefined ? {} : { limit }),
-    ...(cacheSqlite === undefined ? {} : { cacheSqlite: resolve(cacheSqlite) }),
+    ...(cacheSqlite === undefined ? {} : { cacheSqlite }),
     ...(usdCap === undefined ? {} : { usdCap }),
     maxObservationSteps
   };
@@ -97,6 +97,8 @@ function splitCsv(value: string): string[] {
 
 function parseUsdCap(raw: string): number {
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 0) throw new Error("--usd-cap must be a non-negative number");
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new AlayaError("VALIDATION", "--usd-cap must be a non-negative number");
+  }
   return parsed;
 }

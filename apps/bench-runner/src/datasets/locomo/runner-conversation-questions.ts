@@ -369,8 +369,7 @@ async function maybeGroundLocomoQa(
   if (!shouldRunTaskEvidenceGrounding({
     qaChat: chat,
     runFollowupRecall: async () => initialRecall,
-    initialRecall,
-    disabled: process.env.ALAYA_BENCH_DISABLE_TASK_EVIDENCE === "1"
+    initialRecall
   })) {
     return { recallResult: initialRecall };
   }

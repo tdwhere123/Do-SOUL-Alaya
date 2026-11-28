@@ -1875,10 +1875,6 @@
     "max": 1,
     "reason": "remaining production throw new Error; convert to AlayaError family"
   },
-  "packages/graph-algorithms/src/boolean-hypergraph.ts": {
-    "max": 1,
-    "reason": "remaining production throw new Error; convert to AlayaError family"
-  },
   "packages/graph-algorithms/src/index.ts": {
     "max": 2,
     "reason": "remaining production throw new Error; convert to AlayaError family"
