@@ -192,5 +192,21 @@ describe("container inventory manifest verification", () => {
       bytesRead: 123,
       reason: "resource_limited"
     });
+
+    // Prefix range cursor skips unrelated workspace records via idx_source_records_current in O(log N)
+    for (let i = 0; i < 40; i += 1) {
+      records.insert({ ...hashedRecord("workspace-1", "noise", `aaa-noise:${i}`), scope_class: "project" });
+      records.insert({ ...hashedRecord("workspace-1", "noise", `zzz-noise:${i}`), scope_class: "project" });
+    }
+    const targetRec = records.insert({ ...hashedRecord("workspace-1", "needle", "mmm-target:0"), scope_class: "project" });
+    const boundedRange = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "mmm-target",
+      authorizedScopes: ["project"],
+      workLimit: 5
+    });
+    expect(boundedRange.status).toBe("verified_complete");
+    expect(boundedRange.pins).toEqual([pinForRecord(targetRec)]);
+    expect(boundedRange.rowsRead).toBe(2);
   });
 });

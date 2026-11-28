@@ -149,16 +149,25 @@ export function readContainerInventoryManifest(
       );
     }
 
+    const exactPrefixStmt = cachedReadStatement(database, `
+      WITH _lim(max_payload_bytes) AS (VALUES (?))
+      SELECT
+        CASE WHEN COALESCE(octet_length(source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
+          THEN CAST(source_id AS BLOB) END AS source_id,
+        COALESCE(octet_length(source_id), 0) AS payload_bytes
+      FROM source_records INDEXED BY idx_source_records_current
+      WHERE workspace_id = ? AND source_id = ?
+      ORDER BY ${CURRENT_ORDER} LIMIT 1
+    `);
     const firstPrefixStmt = cachedReadStatement(database, `
       WITH _lim(max_payload_bytes) AS (VALUES (?))
       SELECT
         CASE WHEN COALESCE(octet_length(source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
           THEN CAST(source_id AS BLOB) END AS source_id,
         COALESCE(octet_length(source_id), 0) AS payload_bytes
-      FROM source_records
-      WHERE workspace_id = ? AND (source_id = ? OR source_id LIKE ? ESCAPE '\\')
-      GROUP BY source_id
-      ORDER BY source_id ASC LIMIT 1
+      FROM source_records INDEXED BY idx_source_records_current
+      WHERE workspace_id = ? AND source_id >= ? AND source_id < ?
+      ORDER BY source_id ASC, ${CURRENT_ORDER} LIMIT 1
     `);
     const nextPrefixStmt = cachedReadStatement(database, `
       WITH _lim(max_payload_bytes) AS (VALUES (?))
@@ -166,37 +175,52 @@ export function readContainerInventoryManifest(
         CASE WHEN COALESCE(octet_length(source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
           THEN CAST(source_id AS BLOB) END AS source_id,
         COALESCE(octet_length(source_id), 0) AS payload_bytes
-      FROM source_records
-      WHERE workspace_id = ? AND (source_id = ? OR source_id LIKE ? ESCAPE '\\') AND source_id > ?
-      GROUP BY source_id
-      ORDER BY source_id ASC LIMIT 1
+      FROM source_records INDEXED BY idx_source_records_current
+      WHERE workspace_id = ? AND source_id > ? AND source_id < ?
+      ORDER BY source_id ASC, ${CURRENT_ORDER} LIMIT 1
     `);
 
     const sourceIds: string[] = [];
-    let lastSourceId: string | undefined;
-    const escapedPrefix = `${escapeLike(domainId)}:%`;
+    const consumePrefixSeek = (raw: Record<string, unknown> | undefined): "empty" | "ok" | "limited" => {
+      if (raw === undefined) return "empty";
+      rowsRead += 1;
+      const admissiblePayload = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead - QUOTE_BYTES) : METADATA_MAX;
+      const payloadBytes = typeof raw.payload_bytes === "number" ? raw.payload_bytes : undefined;
+      const sourceId = decodeBlobText(raw.source_id);
+      if (payloadBytes === undefined || payloadBytes > admissiblePayload || typeof sourceId !== "string") {
+        bytesRead += QUOTE_BYTES;
+        return "limited";
+      }
+      bytesRead += QUOTE_BYTES + payloadBytes;
+      sourceIds.push(sourceId);
+      return rowsRead >= maxWork ? "limited" : "ok";
+    };
+
+    if (rowsRead >= maxWork || maxBytes - bytesRead < QUOTE_BYTES) {
+      return fail("open", "resource_limited");
+    }
+    const exactAdmissible = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead - QUOTE_BYTES) : METADATA_MAX;
+    const exactStatus = consumePrefixSeek(
+      exactPrefixStmt.get(exactAdmissible, workspaceId, domainId) as Record<string, unknown> | undefined
+    );
+    if (exactStatus === "limited") return fail("open", "resource_limited");
+
+    // In UTF-8 binary collation, ':' is 0x3A and ';' is 0x3B, bounding `${domainId}:*` as an exact index range.
+    const rangeStart = `${domainId}:`;
+    const rangeEnd = `${domainId};`;
+    let lastRangeSourceId: string | undefined;
     while (sourceIds.length <= MAX_CONTAINER_MEMBERS) {
       if (rowsRead >= maxWork || maxBytes - bytesRead < QUOTE_BYTES) {
         return fail("open", "resource_limited");
       }
       const admissiblePayload = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead - QUOTE_BYTES) : METADATA_MAX;
-      const raw = (lastSourceId === undefined
-        ? firstPrefixStmt.get(admissiblePayload, workspaceId, domainId, escapedPrefix)
-        : nextPrefixStmt.get(admissiblePayload, workspaceId, domainId, escapedPrefix, lastSourceId)) as Record<string, unknown> | undefined;
-      if (raw === undefined) break;
-      rowsRead += 1;
-      const payloadBytes = typeof raw.payload_bytes === "number" ? raw.payload_bytes : undefined;
-      const sourceId = decodeBlobText(raw.source_id);
-      if (payloadBytes === undefined || payloadBytes > admissiblePayload || typeof sourceId !== "string") {
-        bytesRead += QUOTE_BYTES;
-        return fail("open", "resource_limited");
-      }
-      bytesRead += QUOTE_BYTES + payloadBytes;
-      sourceIds.push(sourceId);
-      lastSourceId = sourceId;
-      if (rowsRead >= maxWork) {
-        return fail("open", "resource_limited");
-      }
+      const raw = (lastRangeSourceId === undefined
+        ? firstPrefixStmt.get(admissiblePayload, workspaceId, rangeStart, rangeEnd)
+        : nextPrefixStmt.get(admissiblePayload, workspaceId, lastRangeSourceId, rangeEnd)) as Record<string, unknown> | undefined;
+      const status = consumePrefixSeek(raw);
+      if (status === "empty") break;
+      if (status === "limited") return fail("open", "resource_limited");
+      lastRangeSourceId = sourceIds.at(-1);
     }
     if (sourceIds.length > MAX_CONTAINER_MEMBERS) return fail("open", "container_exceeds_limit");
     if (sourceIds.length === 0) return fail("open", "container_not_found");
@@ -339,8 +363,4 @@ function pinsMatch(actual: readonly ScopeInventoryPin[], proposed: readonly Scop
   const proposedSet = new Set(proposed.map(key));
   if (proposedSet.size !== proposed.length || proposedSet.size !== actualSet.size) return false;
   return [...proposedSet].every((k) => actualSet.has(k));
-}
-
-function escapeLike(value: string): string {
-  return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }

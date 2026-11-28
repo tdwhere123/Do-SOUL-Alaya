@@ -434,6 +434,15 @@ describe("manifest-qa CLI", () => {
       ])).toBe(2);
       expect(existsSync(blockerPath)).toBe(true);
       expect(readFileSync(blockerPath, "utf8")).toBe("not-a-directory");
+
+      const nonEmptyScratchOut = join(runRoot, "out-nonempty-scratch-dir");
+      mkdirSync(join(nonEmptyScratchOut, "_scratch_snapshots"), { recursive: true });
+      const keepFile = join(nonEmptyScratchOut, "_scratch_snapshots", "keep.txt");
+      writeFileSync(keepFile, "preserve-me");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", nonEmptyScratchOut, "--usd-cap", "0"
+      ])).toBe(2);
+      expect(readFileSync(keepFile, "utf8")).toBe("preserve-me");
       if (process.platform === "linux") {
         const leakedToSnap = readdirSync("/proc/self/fd").filter((fd) => {
           try {

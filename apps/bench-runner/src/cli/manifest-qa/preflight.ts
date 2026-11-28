@@ -1,4 +1,4 @@
-import { closeSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
@@ -93,8 +93,9 @@ export function closeAllOpenSnapshots(openSnapshots: Map<string, OpenAdmittedReg
 
 export function prepareContainedScratchDirectory(boundOut: string, scratch: string): void {
   ensureContainedPhysicalDirectory(boundOut, scratch, "_scratch_snapshots", true);
-  rmSync(scratch, { recursive: true, force: true });
-  ensureContainedPhysicalDirectory(boundOut, scratch, "_scratch_snapshots", false);
+  if (readdirSync(scratch).length > 0) {
+    throw new AlayaError("CONFLICT", `refusing non-empty pre-existing _scratch_snapshots directory: ${scratch}`);
+  }
 }
 
 export function bindManifestQaGroups(
