@@ -83,6 +83,7 @@ import {
   recallConsumerViewIdentity
 } from "./recall-consumer-compatibility.js";
 import { buildTaskDeliveryReceiptForExecution } from "./task-evidence-page-selection.js";
+import { runTaskEvidenceObservationLoop } from "./task-evidence-observation-loop.js";
 
 export type {
   ConditionalFieldRecallRequest,
@@ -230,6 +231,9 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       executionReceipt = executed.execution_receipt;
       issueDeferred = executed.issue;
       preparedId = executed.delivery_id;
+      memberIndex = executed.surface?.member_index;
+      continuityByLabel = executed.surface?.continuity_by_label;
+      directoryAttributionByLabel = executed.surface?.directory_attribution_by_label;
       previews = captureIndexPreviews(recalled, governedRequest.readers, governedRequest.workspace_id);
       sourceMetadata = captureIndexSourceMetadata(recalled);
       passageEnrichment = captureIndexPassageEnrichment(recalled);
@@ -255,7 +259,9 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
           deliveryId: issuedDeliveryId, memberIndex, passageEnrichment, continuityByLabel,
           directoryAttributionByLabel, actual: executionReceipt.actual,
           requestDigest: priorReceipt?.request_digest ?? recallDeliveryIdentity(governedRequest).request_digest,
-          programKind: governedRequest.enumeration_policy ?? "native_query"
+          programKind: governedRequest.enumeration_policy ?? "native_query",
+          ...(executionReceipt.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: executionReceipt.verified_scope_certificate }),
+          ...(executionReceipt.verified_session === undefined ? {} : { verifiedSession: executionReceipt.verified_session })
         })
       };
     }
@@ -295,6 +301,7 @@ export function runConditionalFieldRecallWithReceipt(
   readonly execution_id?: string;
   readonly retained_bytes?: number;
   readonly retain_until?: number;
+  readonly surface?: import("../conditional-field/observers/observe-ports.js").ObserverMemberIndexSurface;
   readonly issue?: (issued: Readonly<{
     readonly index: InformationIndex;
     readonly previews: ReadonlyMap<string, string>;
@@ -386,7 +393,7 @@ export function runConditionalFieldRecallWithReceipt(
     throw attachIncurredExecutionReceipt(error, { ...receiptBase, actual: cost.snapshot() });
   }
   cost.markAfterProjection();
-  const execution_receipt: ConditionalFieldExecutionReceipt = { ...receiptBase, actual: cost.snapshot() };
+  let execution_receipt: ConditionalFieldExecutionReceipt = { ...receiptBase, actual: cost.snapshot() };
   const pending = pendingIssuedDeliveryOf(index);
   const deliveryIdForReceipt = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
   let authoritativeBudgetWork: number | undefined;
@@ -396,23 +403,27 @@ export function runConditionalFieldRecallWithReceipt(
       capture_budget_work?.(work);
     });
   };
+  let loopSurface: import("../conditional-field/observers/observe-ports.js").ObserverMemberIndexSurface | undefined;
   const attachTaskReceipt = (): void => {
     if (input.task_evidence === undefined) return;
-    Object.assign(execution_receipt, {
-      task_delivery_receipt: buildTaskDeliveryReceiptForExecution({
-        input, index, previews: captureIndexPreviews(index, input.readers, input.workspace_id),
-        metadata: captureIndexSourceMetadata(index), deliveryId: deliveryIdForReceipt,
-        passageEnrichment: captureIndexPassageEnrichment(index), actual: execution_receipt.actual,
-        ...(authoritativeBudgetWork === undefined ? {} : { authoritativeBudgetWork }),
-        requestDigest: recallDeliveryIdentity(input).request_digest,
-        programKind: input.enumeration_policy ?? "native_query"
-      })
+    const loopResult = runTaskEvidenceObservationLoop({
+      input,
+      initialIndex: index,
+      cost,
+      executionReceipt: execution_receipt,
+      deliveryId: deliveryIdForReceipt ?? "delivery_unset",
+      requestDigest: recallDeliveryIdentity(input).request_digest,
+      ...(authoritativeBudgetWork === undefined ? {} : { authoritativeBudgetWork })
     });
+    index = loopResult.index;
+    execution_receipt = loopResult.execution_receipt;
+    loopSurface = loopResult.surface;
   };
   if (issue === "defer") {
     captureAuthoritativeWork();
     attachTaskReceipt();
     return { index, execution_receipt, delivery_id: deliveryIdForReceipt, execution_id: pending?.query_key,
+      ...(loopSurface === undefined ? {} : { surface: loopSurface }),
       retained_bytes: preparedFieldRetentionBytes(index), retain_until: preparedFieldDeadline(index), issue: (issued) => {
       try { return issueRetainedIndex(index, issued); }
       catch (error) {
@@ -429,7 +440,7 @@ export function runConditionalFieldRecallWithReceipt(
   Object.assign(execution_receipt, { actual: cost.snapshot() });
   captureAuthoritativeWork();
   attachTaskReceipt();
-  return { index, execution_receipt };
+  return { index, execution_receipt, ...(loopSurface === undefined ? {} : { surface: loopSurface }) };
 }
 
 

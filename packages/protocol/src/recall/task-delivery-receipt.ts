@@ -37,6 +37,22 @@ export const TaskObservationSessionSchema = z
   .strict()
   .readonly();
 
+export const TASK_EVIDENCE_MAX_OBSERVATION_STEPS = 9;
+
+export const CallerTaskEvidenceRequestSchema = z
+  .object({
+    mode: z.enum(["produce_only", "select"]).default("select"),
+    contract: TaskContractSchema,
+    observations: z.array(GroundedObservationSchema).max(512).readonly().optional(),
+    equality_edges: z.array(GroundedEqualityEdgeSchema).max(512).readonly().optional(),
+    difference_edges: z.array(GroundedDifferenceEdgeSchema).max(512).readonly().optional(),
+    guard_constraints: z.array(GuardConstraintSchema).max(256).readonly().optional(),
+    max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional()
+  })
+  .strict()
+  .readonly();
+export type CallerTaskEvidenceRequest = z.infer<typeof CallerTaskEvidenceRequestSchema>;
+
 export const RecallTaskEvidenceContextSchema = z
   .object({
     mode: z.enum(["produce_only", "select"]),
@@ -47,7 +63,8 @@ export const RecallTaskEvidenceContextSchema = z
     guard_constraints: z.array(GuardConstraintSchema).max(256).readonly().optional(),
     scope_certificate: ScopeCertificateSchema.optional(),
     observation_producer: BoundedIdSchema.optional(),
-    session: TaskObservationSessionSchema.optional()
+    session: TaskObservationSessionSchema.optional(),
+    max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional()
   })
   .strict()
   .readonly();

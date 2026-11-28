@@ -178,6 +178,33 @@ export type NativeSourceNomination = Readonly<{
   association_retained_bytes?: number;
 }>;
 
+type AdjacentSourceRootsObserverPage = Readonly<{
+  readonly rows: readonly Readonly<{
+    readonly relation: "prev_round_in_session" | "next_round_in_session";
+    readonly step: 1 | 2;
+    readonly row: SourceRootObserverRow;
+  }>[];
+  readonly rowsRead: number;
+  readonly bytesRead: number;
+  readonly unavailable?: boolean;
+}>;
+
+export type ContainerInventoryManifest = Readonly<{
+  readonly status: "verified_complete" | "unavailable" | "open";
+  readonly domainId: string;
+  readonly pins: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
+  readonly pendingRoundCount: number;
+  readonly rowsRead: number;
+  readonly bytesRead: number;
+  readonly reason?: string;
+}>;
+
+export type ObserverMemberIndexSurface = Readonly<{
+  readonly member_index: readonly import("@do-soul/alaya-protocol").RecallMemberIndexLine[];
+  readonly continuity_by_label?: Readonly<Record<string, import("@do-soul/alaya-protocol").PassageContinuity>>;
+  readonly directory_attribution_by_label?: Readonly<Record<string, import("@do-soul/alaya-protocol").PassageDirectoryAttribution>>;
+}>;
+
 export type ObserverReaders = Readonly<{
   readonly nominateSources?: (input: Readonly<{
     workspaceId: string; query: string; authorizedScopes: readonly string[] | null;
@@ -301,6 +328,25 @@ export type ObserverReaders = Readonly<{
     readonly workLimit?: number;
   }>) => StoredPairMeasurement;
   readonly measureStoredPairs?: (input: MeasureStoredPairsInput) => StoredPairsMeasurement;
+  readonly adjacentSourceRoots?: (input: Readonly<{
+    readonly workspaceId: string;
+    readonly rootId: string;
+    readonly steps: 1 | 2;
+    readonly asOf: string;
+    readonly byteLimit: number;
+    readonly authorizedScopes: readonly string[] | null | undefined;
+  }>) => AdjacentSourceRootsObserverPage;
+  readonly containerInventory?: (input: Readonly<{
+    readonly workspaceId: string;
+    readonly domainId: string;
+    readonly authorizedScopes: readonly string[] | null | undefined;
+    readonly proposedPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
+  }>) => ContainerInventoryManifest;
+  readonly renderMemberIndex?: (input: Readonly<{
+    readonly deliveredRootIds: readonly string[];
+    readonly shownCount: number;
+    readonly isPassage: boolean;
+  }>) => ObserverMemberIndexSurface | undefined;
 }>;
 
 export type ObserverWorkReceipt = Readonly<{

@@ -67,7 +67,9 @@ function hasDistinctStateValue(obs: GroundedObservation, groupKey: string): bool
 }
 
 function explicitOccurrenceInterval(obs: GroundedObservation): OccurrenceInterval | undefined {
-  if (obs.temporal_reading.kind === "interval") return obs.temporal_reading;
+  if (obs.temporal_reading.kind === "interval") {
+    return { start_iso: obs.temporal_reading.start_iso, end_iso: obs.temporal_reading.end_iso };
+  }
   const instant = obs.effective_at_iso;
   return instant === undefined ? undefined : { start_iso: instant, end_iso: instant };
 }

@@ -30,6 +30,7 @@ import { interpretationIdentity } from "../conditional-field/query/compile-query
 import { verifyDecodedDeliveryEvidence } from "../observation/delivery-receipt-verifier.js";
 import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
+import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
 import { preparedDeliveryId } from "./index-continuation.js";
 import { sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
@@ -74,6 +75,16 @@ const SELECTION_BY_INDEX = new WeakMap<InformationIndex, TaskSelectionDiagnostic
 export function recordIndexTaskSelection(index: InformationIndex, originState: FieldEngineState): void {
   const cached = SELECTION_BY_ORIGIN.get(originState);
   if (cached !== undefined) SELECTION_BY_INDEX.set(index, reconcileCommittedSelection(index, cached));
+}
+
+/** Records updated selection diagnostics produced by bounded multi-step continuation packing. */
+export function recordSelectionDiagnostics(index: InformationIndex, diagnostics: TaskSelectionDiagnostics): void {
+  SELECTION_BY_INDEX.set(index, diagnostics);
+}
+
+/** Reads cached selection diagnostics attached to an InformationIndex, if any. */
+export function readSelectionDiagnostics(index: InformationIndex): TaskSelectionDiagnostics | undefined {
+  return SELECTION_BY_INDEX.get(index);
 }
 
 function reconcileCommittedSelection(index: InformationIndex, cached: CachedTaskSelection): TaskSelectionDiagnostics {
@@ -232,9 +243,16 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   authoritativeBudgetWork?: number;
   requestDigest: string;
   programKind: string;
+  verifiedScopeCertificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
+  verifiedSession?: RecallTaskEvidenceContext["session"];
 }>): TaskDeliveryReceipt | undefined {
   const { input, index, previews, metadata, governance, memberIndex, actual } = params;
   if (input.task_evidence === undefined) return undefined;
+  const effectiveTaskEvidence: RecallTaskEvidenceContext = {
+    ...input.task_evidence,
+    ...(params.verifiedScopeCertificate === undefined ? {} : { scope_certificate: params.verifiedScopeCertificate }),
+    ...(params.verifiedSession === undefined ? {} : { session: params.verifiedSession })
+  };
 
   const encodeStartedAt = performance.now();
   const budget = deliveryBudgetOf(input);
@@ -277,13 +295,13 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
     program_kind: params.programKind, selector_mode: input.task_evidence.mode,
     ...(sel?.anytime_bounds === undefined ? {} : { anytime_bounds: sel.anytime_bounds }),
     candidate_count: sel?.candidate_count ?? index.entries.length, selected_roots: sel?.selected_roots ?? sourceRoots,
-    task_evidence: input.task_evidence, stage_timings_ms: stageTimingsMs,
+    task_evidence: effectiveTaskEvidence, stage_timings_ms: stageTimingsMs,
     resource_vector: {
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
       page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)),
       memory_bytes_spent: Math.max(0, Math.trunc(actual?.charged_retained_bytes ?? 0)), native_bytes_read: Math.max(0, Math.trunc(actual?.native_bytes ?? 0)),
       provider_calls: input.prepared_query?.receipt.external_api_attempts === null ? null : Math.max(0, input.prepared_query?.receipt.external_api_attempts ?? 0),
-      garden_enqueue: 0, open_actions_taken: input.task_evidence.session?.steps_taken ?? 0
+      garden_enqueue: 0, open_actions_taken: effectiveTaskEvidence.session?.steps_taken ?? 0
     }
   });
 }
@@ -336,11 +354,14 @@ function buildCandidateInfos(
       }
     }
     const endByte = startByte + Buffer.byteLength(preview, "utf8");
+    const intervals = [{ workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest, start_byte: startByte, end_byte: endByte }];
+    const obligationIds = input.task_evidence === undefined ? [] : collectCandidateObligationIds({
+      intervals, workspaceId: input.workspace_id, taskEvidence: input.task_evidence
+    });
     infos.push({
       candidate: {
         candidate_id: candidateId, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-        intervals: [{ workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest, start_byte: startByte, end_byte: endByte }],
-        unlocked_component_ids: [], obligation_ids: [], access_position: accessPos
+        intervals, unlocked_component_ids: [], obligation_ids: obligationIds, access_position: accessPos
       },
       value, preview, start_byte: startByte, end_byte: endByte, retained_extent: retainedExtent,
       content_complete: contentComplete, original_complete: originalComplete,

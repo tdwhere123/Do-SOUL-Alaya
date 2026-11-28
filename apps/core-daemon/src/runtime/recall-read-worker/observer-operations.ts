@@ -120,6 +120,43 @@ export function runConditionalFieldWorkerRecall(
   const inReadSnapshot = <T>(fn: () => T): T =>
     runtime.database.connection.inTransaction ? fn() : runtime.database.connection.transaction(fn)();
   const measured = withWorkerActualCost(readers, (instrumented, recordExternalRead) => {
+    const computeMemberSurface = (deliveredRootIds: readonly string[], shownCount: number) => {
+      const inputs = firstPage ? assembled?.memberInputs() : undefined;
+      if (inputs === undefined) return undefined;
+      return inReadSnapshot(() => {
+        const renderedMembers = renderPageMemberIndexWithAttribution(
+          new SqliteSourceIndexRepository(runtime.database, fieldContractSha256),
+          runtime.database,
+          {
+            workspaceId, asOf: payload.as_of, sourceId: payload.source_id, authorizedScopes,
+            delivered: new Set(deliveredRootIds), shown: shownCount,
+            memberInputs: isPassage ? { ...inputs, includeAttribution: true } : inputs
+          }
+        );
+        const lines = renderedMembers?.lines;
+        const visibleEntries = !isPassage ? [] : [
+          ...deliveredRootIds.map((rootId, offset) => ({ label: `R${String(offset + 1).padStart(2, "0")}`, rootId })),
+          ...(lines ?? []).map((line) => ({ label: line.label, rootId: line.root_id }))
+        ];
+        const continuity = isPassage && visibleEntries.length > 0
+          ? resolveVisibleMemberContinuity(runtime.database, {
+            workspaceId, asOf: payload.as_of, authorizedScopes, visibleEntries, onRead: recordExternalRead
+          })
+          : undefined;
+        return {
+          member_index: lines ?? [],
+          ...(isPassage && renderedMembers?.attributionByLabel !== undefined
+            ? { directory_attribution_by_label: renderedMembers.attributionByLabel } : {}),
+          ...(continuity === undefined ? {} : { continuity_by_label: continuity })
+        };
+      });
+    };
+    const readersWithSurface: ObserverReaders = firstPage && payload.task_evidence !== undefined
+      ? {
+          ...instrumented,
+          renderMemberIndex: ({ deliveredRootIds, shownCount }) => computeMemberSurface(deliveredRootIds, shownCount)
+        }
+      : instrumented;
     const recallExecuted = runConditionalFieldRecallWithReceipt({
       workspace_id: workspaceId,
       query_text: payload.query_text,
@@ -146,7 +183,7 @@ export function runConditionalFieldWorkerRecall(
       as_of: payload.as_of,
       expires_at: payload.expires_at,
       ...(payload.lifetime_now === undefined ? {} : { lifetime_now: payload.lifetime_now }),
-      readers: instrumented,
+      readers: readersWithSurface,
       ...(payload.since === undefined ? {} : { since: payload.since }),
       ...(payload.until === undefined ? {} : { until: payload.until }),
       ...(payload.time_field === undefined ? {} : { time_field: payload.time_field }),
@@ -183,34 +220,10 @@ export function runConditionalFieldWorkerRecall(
       ...(payload.task_evidence === undefined ? {} : { task_evidence: payload.task_evidence })
     }, { issue: "defer", capture_budget_work: adapters.capture_budget_work,
       structural_discovery: adapters.structural_discovery });
-    const memberInputs = firstPage ? assembled?.memberInputs() : undefined;
-    const surface = inReadSnapshot(() => {
-      const renderedMembers = memberInputs === undefined ? undefined
-        : renderPageMemberIndexWithAttribution(new SqliteSourceIndexRepository(runtime.database, fieldContractSha256), runtime.database, {
-          workspaceId, asOf: payload.as_of, sourceId: payload.source_id,
-          authorizedScopes,
-          delivered: new Set(recallExecuted.index.entries.flatMap(entry => entry.target.kind === "source_evidence" ? [entry.target.root_id] : [])),
-          shown: recallExecuted.index.entries.length,
-          memberInputs: isPassage ? { ...memberInputs, includeAttribution: true } : memberInputs
-        });
-      const lines = renderedMembers?.lines;
-      const visibleEntries = !isPassage ? [] : [
-        ...recallExecuted.index.entries.flatMap((entry, offset) => entry.target.kind === "source_evidence"
-          ? [{ label: `R${String(offset + 1).padStart(2, "0")}`, rootId: entry.target.root_id }]
-          : []),
-        ...(lines ?? []).map((line) => ({ label: line.label, rootId: line.root_id }))
-      ];
-      const continuity = isPassage && visibleEntries.length > 0
-        ? resolveVisibleMemberContinuity(runtime.database, {
-          workspaceId, asOf: payload.as_of, authorizedScopes, visibleEntries, onRead: recordExternalRead
-        })
-        : undefined;
-      return {
-        member_index: lines,
-        directory_attribution_by_label: isPassage ? renderedMembers?.attributionByLabel : undefined,
-        continuity_by_label: continuity
-      };
-    });
+    const surface = recallExecuted.surface ?? computeMemberSurface(
+      recallExecuted.index.entries.flatMap(entry => entry.target.kind === "source_evidence" ? [entry.target.root_id] : []),
+      recallExecuted.index.entries.length
+    ) ?? { member_index: [] };
     return { ...recallExecuted, surface };
   });
   const executed = measured;

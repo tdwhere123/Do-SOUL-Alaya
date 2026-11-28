@@ -325,3 +325,5 @@ export {
   verifyDecodedDeliveryEvidence,
   type VerifyDecodedDeliveryEvidenceInput
 } from "./recall/observation/delivery-receipt-verifier.js";
+export { bindCallerTaskEvidence } from "./recall/observation/task-observation-loop.js";
+export { verifyFinalRecallDeliveryReceipt } from "./recall/runtime/task-evidence-observation-loop.js";

@@ -51,6 +51,7 @@ export type VerifyDecodedDeliveryEvidenceInput = Readonly<{
   resource_vector: Omit<DeliveryResourceVector, "wire_bytes" | "delivered_slot_count" | "interval_union_bytes"> &
     Partial<Pick<DeliveryResourceVector, "wire_bytes" | "delivered_slot_count" | "interval_union_bytes">>;
   encoder_id?: TaskDeliveryReceipt["encoder_id"];
+  container_manifest_verified?: boolean;
 }>;
 
 type DeliveredByteFragment = Readonly<{
@@ -77,8 +78,20 @@ type ExtractedWireDelivery = Readonly<{
   unpinned_public_passage?: boolean;
 }>;
 
+export type VerifiedDecodedDelivery = Readonly<{
+  receipt: TaskDeliveryReceipt;
+  plan: ReturnType<typeof planTaskObservations>;
+  exposures: readonly SourceExposureDescriptor[];
+  directory_entries: readonly DirectoryClueEntry[];
+}>;
+
 /** Reconstructs delivered bytes strictly from decoded wire surfaces, verifies UTF-8 spans, and mints TaskDeliveryReceipt. */
 export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEvidenceInput): TaskDeliveryReceipt {
+  return verifyDecodedDeliveryWithPlan(input).receipt;
+}
+
+/** Verifies decoded delivery bytes and returns the resulting TaskDeliveryReceipt together with the observation plan. */
+export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEvidenceInput): VerifiedDecodedDelivery {
   const startedAt = performance.now();
   const extracted = isPassageWire(input.wire)
     ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, input.companion_projection_options, input.task_evidence.observations)
@@ -109,16 +122,23 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
     droppedEq > 0 || droppedDiff > 0 || droppedGuards > 0 ||
     (unpinnedPublic && input.task_evidence.scope_certificate?.status === "exhausted_under_contract");
 
+  const effectiveCert = forcedOpen !== undefined ? forcedOpen : input.task_evidence.scope_certificate;
+  const certExposures = input.container_manifest_verified === true && effectiveCert?.status === "exhausted_under_contract"
+    ? (() => {
+        const pinRoots = new Set(effectiveCert.inventory_pins.map((p) => `${p.workspace_id}\0${p.root_id}`));
+        return extracted.exposures.filter((e) => pinRoots.has(`${e.workspace_id}\0${e.root_id}`));
+      })()
+    : extracted.exposures;
+
   let reduction = reduceTaskEvidence({
     contract: input.task_evidence.contract,
     observations: recoverableObs,
     equality_edges: recoverableEq,
     difference_edges: recoverableDiff,
     guard_constraints: recoverableGuards,
-    ...(forcedOpen !== undefined ? { scope_certificate: forcedOpen }
-      : input.task_evidence.scope_certificate === undefined ? {} : { scope_certificate: input.task_evidence.scope_certificate }),
+    ...(effectiveCert === undefined ? {} : { scope_certificate: effectiveCert }),
     delivered_intervals: deliveredIntervals,
-    exposures: extracted.exposures,
+    exposures: certExposures,
     directory_entries: extracted.directory_entries,
     unread_span_count: extracted.unread_spans.length
   });
@@ -143,10 +163,11 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
   const verifyMs = Math.max(0, performance.now() - startedAt);
   const { compile_ms, acquire_ms, observe_ms, select_ms, encode_ms, total_ms } = input.stage_timings_ms;
   const totalMs = Math.max(total_ms, compile_ms + acquire_ms + observe_ms + select_ms + encode_ms + verifyMs);
-  return buildFinalDeliveryReceipt({
+  const receipt = buildFinalDeliveryReceipt({
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds,
     unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs, recoverableGuards
   });
+  return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries };
 }
 
 function buildFinalDeliveryReceipt(args: Readonly<{

@@ -119,7 +119,8 @@ export function projectPassageRecallResponse(
           ...(continuity === undefined ? {} : { continuity })
         };
       })
-    })
+    }),
+    ...(wire.task_delivery_receipt === undefined ? {} : { task_delivery_receipt: wire.task_delivery_receipt })
   });
 }
 

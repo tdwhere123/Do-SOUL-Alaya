@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { StagedWarningArraySchema } from "../governance/staged-warning.js";
+import { TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
 import {
   ConditionalFieldIdSchema,
   SchemaVersionSchema
@@ -362,7 +363,8 @@ export const SoulRecallPassageResponseSchema = z
     product_updates: z.array(PassageProductUpdateSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
     shared_qualifiers: PassageSharedQualifiersSchema.optional(),
     items: z.array(PassageItemSchema).readonly(),
-    directory: z.array(PassageDirectoryEntrySchema).max(128).readonly().optional()
+    directory: z.array(PassageDirectoryEntrySchema).max(128).readonly().optional(),
+    task_delivery_receipt: TaskDeliveryReceiptSchema.optional()
   })
   .strict()
   .superRefine(validateRecallPassageResponse)

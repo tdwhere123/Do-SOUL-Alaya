@@ -3,17 +3,21 @@ import { fieldContractSha256, readSourceDependencyDelivery, toSourceRootObserver
 import {
   SqliteEvidenceCapsuleRepo,
   SqliteFieldSourceRecordRepo,
+  SqliteRelationRecallReader,
   SqliteSourceIndexRepository,
   SqliteSourceRootRecallReader,
   type StorageDatabase
 } from "@do-soul/alaya-storage";
 
 export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReaders, "sourceRootMetadataByteLimit"
-  | "sourceRootChunkByteLimit" | "sourceRoots" | "sourceRoot" | "sourceHostInventory" | "sourceDependencies"> {
+  | "sourceRootChunkByteLimit" | "sourceRoots" | "sourceRoot" | "sourceHostInventory" | "sourceDependencies"
+  | "adjacentSourceRoots" | "containerInventory"> {
   const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
+  const relations = new SqliteRelationRecallReader(database);
   const sourceRoots = new SqliteSourceRootRecallReader(
     records,
-    new SqliteEvidenceCapsuleRepo(database)
+    new SqliteEvidenceCapsuleRepo(database),
+    relations
   );
   return {
     sourceRootMetadataByteLimit: 8192,
@@ -21,6 +25,32 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
     sourceHostInventory: ({ rootId, authorizedScopes, ...input }) => authorizedScopes === undefined
       ? { status: "unavailable", nativeBytes: 0, work: 0, memory: 0, rowsRead: 0 }
       : records.readHostInventory({ ...input, recordId: rootId, authorizedScopes }),
+    containerInventory: ({ workspaceId, domainId, authorizedScopes, proposedPins }) =>
+      records.readContainerManifest({ workspaceId, domainId, authorizedScopes, proposedPins }),
+    adjacentSourceRoots: ({ workspaceId, rootId, steps, asOf, byteLimit, authorizedScopes }) => {
+      if (authorizedScopes === undefined || authorizedScopes?.length === 0) {
+        return { rows: [], rowsRead: 0, bytesRead: 0, unavailable: true };
+      }
+      const anchor = records.findById(workspaceId, rootId);
+      if (anchor === null || (authorizedScopes !== null && (anchor.scope_class === null || !authorizedScopes.includes(anchor.scope_class)))) {
+        return { rows: [], rowsRead: 1, bytesRead: 0 };
+      }
+      const adjacent = sourceRoots.readAdjacentSourceTargets({
+        workspaceId,
+        rootId,
+        steps,
+        asOf,
+        remainingByteBudget: byteLimit,
+        anchorScopeClass: anchor.scope_class
+      });
+      let bytesRead = 0;
+      const rows = adjacent.map((entry) => {
+        const obsRow = toSourceRootObserverRow(entry.row);
+        bytesRead += Buffer.byteLength(entry.row.content ?? "", "utf8");
+        return { relation: entry.relation, step: entry.step, row: obsRow };
+      });
+      return { rows, rowsRead: adjacent.length + 1, bytesRead };
+    },
     sourceDependencies: input => readSourceDependencyDelivery(new SqliteSourceIndexRepository(database, fieldContractSha256), input),
     sourceRoots: (input) => {
       const page = sourceRoots.page({

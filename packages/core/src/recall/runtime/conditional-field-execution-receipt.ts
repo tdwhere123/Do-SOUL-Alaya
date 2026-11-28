@@ -19,6 +19,8 @@ export interface ConditionalFieldExecutionReceipt {
   readonly actual?: RequestActualCost;
   readonly query_preparation?: import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation;
   readonly task_delivery_receipt?: import("@do-soul/alaya-protocol").TaskDeliveryReceipt;
+  readonly verified_scope_certificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
+  readonly verified_session?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext["session"];
 }
 
 /** Preserve the incurred request receipt through the existing refusal boundary.

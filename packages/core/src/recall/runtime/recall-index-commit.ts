@@ -206,6 +206,23 @@ export function stageIssuedDelivery(index: InformationIndex, pending: PendingIss
   PENDING_ISSUE.set(index, pending);
 }
 
+/** Transfers prepared commit/validation/retention bindings to an updated InformationIndex produced by the observation loop. */
+export function transferPreparedIndexState(fromIndex: InformationIndex, toIndex: InformationIndex): void {
+  if (fromIndex === toIndex) return;
+  const pending = PENDING_ISSUE.get(fromIndex);
+  if (pending !== undefined) { PENDING_ISSUE.set(toIndex, pending); PENDING_ISSUE.delete(fromIndex); }
+  const field = PREPARED_FIELD.get(fromIndex);
+  if (field !== undefined) { PREPARED_FIELD.set(toIndex, field); PREPARED_FIELD.delete(fromIndex); }
+  const validate = VALIDATE_SOURCE.get(fromIndex);
+  if (validate !== undefined) { VALIDATE_SOURCE.set(toIndex, validate); VALIDATE_SOURCE.delete(fromIndex); }
+  const bytes = PREPARED_BYTES.get(fromIndex);
+  if (bytes !== undefined) { PREPARED_BYTES.set(toIndex, bytes); PREPARED_BYTES.delete(fromIndex); }
+  const ws = PREPARED_WORKSPACE.get(fromIndex);
+  if (ws !== undefined) { PREPARED_WORKSPACE.set(toIndex, ws); PREPARED_WORKSPACE.delete(fromIndex); }
+  const deadline = PREPARED_DEADLINE.get(fromIndex);
+  if (deadline !== undefined) { PREPARED_DEADLINE.set(toIndex, deadline); PREPARED_DEADLINE.delete(fromIndex); }
+}
+
 export function commitIssuedDelivery(input: Readonly<{
   readonly query_key: string;
   readonly workspace?: string;

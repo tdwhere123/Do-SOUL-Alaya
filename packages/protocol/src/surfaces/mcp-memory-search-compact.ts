@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { HostDependencyExposureSchema } from "../conversation/host-dependency-exposure.js";
 import { StagedWarningArraySchema } from "../governance/staged-warning.js";
+import { TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
 import {
   ConditionalFieldIdSchema,
   SchemaVersionSchema
@@ -181,7 +182,8 @@ export const SoulMemorySearchCompactResponseSchema = z
     continuation: ContinuationSchema.nullable().optional(),
     disclosure_codec: z.enum(["literal", "page_delta"]).optional(),
     results: z.array(CompactMemorySearchResultSchema).readonly(),
-    member_index: z.array(CompactRecallMemberIndexLineSchema).max(128).readonly().optional()
+    member_index: z.array(CompactRecallMemberIndexLineSchema).max(128).readonly().optional(),
+    task_delivery_receipt: TaskDeliveryReceiptSchema.optional()
   })
   .strict()
   .superRefine((response, context) => {
@@ -232,7 +234,8 @@ export function projectCompactRecallResponse(
       projectCompactResult(row, consumeMatchingIndexEntry(row, indexLookup), offset + 1, addressMode)),
     ...(wire.member_index === undefined ? {} : {
       member_index: wire.member_index.map((line) => projectCompactMemberLine(line, addressMode))
-    })
+    }),
+    ...(wire.task_delivery_receipt === undefined ? {} : { task_delivery_receipt: wire.task_delivery_receipt })
   });
 }
 

@@ -1,4 +1,4 @@
-import { assertRecallConsumerCompatibility, bindCallerQueryCoordinates } from "@do-soul/alaya-core";
+import { assertRecallConsumerCompatibility, bindCallerQueryCoordinates, bindCallerTaskEvidence } from "@do-soul/alaya-core";
 import {
   AlayaError,
   ContinuationSchema,
@@ -92,7 +92,10 @@ export async function runProductionBoundRecall(input: Readonly<{
       : { supports_product_updates: input.request.supports_product_updates }),
     ...(input.request.response_view === undefined
       ? {}
-      : { response_view: input.request.response_view })
+      : { response_view: input.request.response_view }),
+    ...(input.request.task_evidence === undefined
+      ? {}
+      : { task_evidence: bindCallerTaskEvidence(input.request.task_evidence) })
   });
 }
 

@@ -1,6 +1,8 @@
 import {
   assertRecallProductUpdateCompatibility,
+  bindCallerTaskEvidence,
   encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex, passageEnrichmentRowCharge,
+  verifyFinalRecallDeliveryReceipt,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
   type EventPublisher,
@@ -106,6 +108,7 @@ export interface RecallUsageHandlerDependencies {
       readonly result_kind_view?: import("@do-soul/alaya-protocol").ResultKindView;
       readonly interpretation_proposal?: import("@do-soul/alaya-protocol").QueryInterpretationProposal;
       readonly payload_continuation?: import("@do-soul/alaya-protocol").PayloadContinuationRequest;
+      readonly task_evidence?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext;
     }): Promise<Readonly<{
       readonly candidates: readonly Readonly<RecallCandidate>[];
       readonly active_constraints: readonly Readonly<SoulActiveConstraint>[];
@@ -309,9 +312,36 @@ async function executeRecall(
       latencyMs: Date.now() - recallStartedAt,
       context
     });
-    if (request.response_view === "compact") return projectCompactRecallResponse(response);
-    if (preparedPassage !== undefined) return preparedPassage.passage;
-    return response;
+    const finalCompact = request.response_view === "compact" ? projectCompactRecallResponse(response) : undefined;
+    const basePayload = finalCompact ?? preparedPassage?.passage ?? response;
+    if (request.task_evidence === undefined) {
+      return basePayload;
+    }
+    const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
+    const receipt = verifyFinalRecallDeliveryReceipt({
+      payload: basePayload,
+      companionWire: response,
+      ...(preparedPassage === undefined ? {} : {
+        companionProjectionOptions: {
+          ...(preparedPassage.includeContinuity && recallResult.continuity_by_label !== undefined
+            ? { continuityByLabel: recallResult.continuity_by_label } : {}),
+          ...(preparedPassage.includeAttribution && recallResult.directory_attribution_by_label !== undefined
+            ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
+          ...(preparedPassage.enrichment === undefined ? {} : { enrichmentByEntryKey: preparedPassage.enrichment })
+        }
+      }),
+      workspaceId: context.workspaceId,
+      snapshotId: encoded.index.snapshot_id,
+      taskEvidence: bindCallerTaskEvidence(request.task_evidence),
+      priorReceipt: recallResult.execution_receipt?.task_delivery_receipt,
+      verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
+      verifiedSession: recallResult.execution_receipt?.verified_session,
+      maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
+      maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
+      pageBudget: request.max_results,
+      providerCalls: recallResult.provider_calls ?? null
+    });
+    return { ...basePayload, task_delivery_receipt: receipt };
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
     throw error;

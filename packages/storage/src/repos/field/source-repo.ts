@@ -1,4 +1,9 @@
 import { readHostInventory, type HostInventoryReadInput, type HostInventoryReadResult } from "./host-inventory-read.js";
+import {
+  readContainerInventoryManifest,
+  type ContainerManifestReadInput,
+  type ContainerManifestReadResult
+} from "./container-inventory-read.js";
 import { StorageError } from "../../shared/errors.js";
 import { readSourceDeliveryBoundaries } from "./source-delivery-boundaries.js";
 import type { FieldContractSha256 } from "@do-soul/alaya-protocol";
@@ -250,6 +255,10 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
   public readHostInventory(input: HostInventoryReadInput): HostInventoryReadResult {
     return readHostInventory(this.database, input, this.sha256,
       { hostStructure: this.hostStructureColumn, representation: this.representationColumn });
+  }
+
+  public readContainerManifest(input: ContainerManifestReadInput): ContainerManifestReadResult {
+    return readContainerInventoryManifest(this.database, this, input);
   }
 
   public getHostInventory(workspaceId: string, recordId: string): string | null {

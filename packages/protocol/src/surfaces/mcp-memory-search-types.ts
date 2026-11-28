@@ -42,6 +42,7 @@ import {
   payloadContinuationSharedFields,
   refinePayloadContinuationRequest
 } from "../recall/conditional-field/index-view.js";
+import { CallerTaskEvidenceRequestSchema, TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
 import {
   AssociationCapContractSchema,
   ClaimDemandSchema,
@@ -375,7 +376,8 @@ const SoulMemorySearchRequestShape = z
     supports_source_evidence: z.boolean().optional(),
     supports_product_updates: z.boolean().optional(),
     cap_contracts: z.array(AssociationCapContractSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
-    claim_demands: z.array(ClaimDemandSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional()
+    claim_demands: z.array(ClaimDemandSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
+    task_evidence: CallerTaskEvidenceRequestSchema.optional()
   })
   .strict()
   .superRefine((value, context) => {
@@ -510,7 +512,8 @@ const soulMemorySearchResponseCommonFields = {
   order_status: OrderStatusSchema.optional(),
   page_purpose: PagePurposeSchema.optional(),
   product_updates: z.array(ProductUpdateSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
-  member_index: z.array(RecallMemberIndexLineSchema).max(128).readonly().optional()
+  member_index: z.array(RecallMemberIndexLineSchema).max(128).readonly().optional(),
+  task_delivery_receipt: TaskDeliveryReceiptSchema.optional()
 } as const;
 
 const DecodedSoulMemorySearchResponseSchema = z

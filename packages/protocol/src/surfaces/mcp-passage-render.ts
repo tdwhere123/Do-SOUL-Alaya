@@ -146,6 +146,15 @@ function appendRecallMetaLines(
         : `[CONTINUATION | next_page=true | cursor=${headerToken(response.continuation.cursor)} | expires_at=${headerToken(response.continuation.expires_at)} | continuation_json=${quotePassageText(JSON.stringify(response.continuation))}]`
     );
   }
+  if (response.task_delivery_receipt !== undefined) {
+    const r = response.task_delivery_receipt;
+    const stop = r.execution_stop_reason ? ` | stop=${headerToken(r.execution_stop_reason)}` : "";
+    const answerMin = r.task_answer_bounds.min ?? "null";
+    const answerMax = r.task_answer_bounds.max ?? "null";
+    lines.push(
+      `[TASK DELIVERY | semantic_status=${headerToken(r.semantic_status)} | scope_status=${headerToken(r.scope_status)} | execution_status=${headerToken(r.execution_status)}${stop} | observed=${r.observed_count_bounds.min}..${r.observed_count_bounds.max ?? "open"} | answer=${answerMin}..${answerMax}]`
+    );
+  }
 }
 
 function appendProductUpdateLines(lines: string[], updates: readonly PassageProductUpdate[]): void {

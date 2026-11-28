@@ -93,9 +93,9 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
   input.meter?.charge(input.observations.length + (input.directory_entries?.length ?? 0) + 1, 256, "task observation planning");
   const unaddressableClues: UnaddressableClue[] = [];
   const gaps = reduction.semantic_status === "partial_with_bounds" ? planUnsettledActions(input, contract, session, actionCost, unaddressableClues) : [];
-  const status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, actionCost));
   const unresolved = reduction.semantic_status !== "certified_complete" && (
     reduction.conflicts.length > 0 || reduction.scope_status === "open" || reduction.operand_gaps.length > 0 || gaps.length > 0);
+  const status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, actionCost, unresolved));
   const stopReason = status === "action_available" ? null : status !== "action_exhausted" ? status
     : !unresolved ? "no_unresolved_gaps" : session.settled_action_keys.length === 0 ? "no_distinguishing_actions" : "action_exhausted";
   return {
@@ -349,11 +349,19 @@ function extractObservationAnchorTokens(
   return { anchors, keySet };
 }
 
-function resolveExecutionStatus(session: TaskObservationSession, gaps: readonly TaskObservationGap[], actionCostEstimate: number): TaskExecutionStatus {
+function resolveExecutionStatus(
+  session: TaskObservationSession,
+  gaps: readonly TaskObservationGap[],
+  actionCostEstimate: number,
+  unresolved: boolean
+): TaskExecutionStatus {
   if (session.cancelled) return "cancelled";
   if (session.last_read_failed) return "read_failed";
+  if (unresolved && (session.remaining_steps === 0 || !checkObservationReservation(session, actionCostEstimate).allowed)) {
+    return "budget_exhausted";
+  }
   if (gaps.length === 0) return "action_exhausted";
-  return checkObservationReservation(session, actionCostEstimate).allowed ? "action_available" : "budget_exhausted";
+  return "action_available";
 }
 function dedupeUnaddressable(clues: readonly UnaddressableClue[]): readonly UnaddressableClue[] {
   const seen = new Set<string>();
