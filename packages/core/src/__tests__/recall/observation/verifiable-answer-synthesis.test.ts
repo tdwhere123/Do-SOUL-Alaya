@@ -271,6 +271,25 @@ describe("verifiable answer synthesis", () => {
     expect(checked).not.toContain('resolved_state state_key="secondary"');
   });
 
+  it("keeps explicit state revisions ahead of a later topic echo in the same dimension", () => {
+    const contract: TaskContract = {
+      ...contractFor({ kind: "latest" }),
+      premise_goals: [{ goal_id: "setting", predicate: "setting", focus_tokens: ["setting"] }]
+    };
+    const observations = ["12", "about 14", "setting"].map((value, index) => {
+      const exposure = makeExp(`setting-${index}`, `Reported ${value}.`);
+      return {
+        ...admitObs(catWith(exposure, []), exposure.root_id, exposure.text),
+        state_value: value, bindings: { state_key: "setting" }, goal_ids: ["setting"],
+        effective_at_iso: `2032-02-04T0${index}:00:00Z`,
+        ...(index === 0 ? { measure: { kind: "intensive" as const, value: 12, unit: "units", state_key: "setting" } } : {})
+      };
+    });
+    const { evidence_synthesis: synthesis } = reduceTaskEvidence({ contract, observations });
+    expect(synthesis.intensive_state_resolutions[0]).toMatchObject({ value: "about 14", status: "unique_observed" });
+    expect(synthesis.ordered_state_revisions.map(({ observation_id }) => observation_id)).not.toContain("setting-2");
+  });
+
   it.each(["scope_conflict", "missing_scope"] as const)("keeps the checked scope notice for %s", (reason) => {
     const contract: TaskContract = {
       ...contractFor({ kind: "open_qa" }),

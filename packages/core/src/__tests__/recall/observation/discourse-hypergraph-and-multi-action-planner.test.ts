@@ -56,6 +56,24 @@ describe("WP-C Discourse Hypergraph, Dual-Lane Nomination & Multi-Action Observa
     expect(ranked.map((r) => r.root_id)).toEqual(["reply-gold", "drift-same-speaker", "reply-2hop"]);
   });
 
+  it("reaches four turns with monotone path grades and excludes paths past the selected limit", () => {
+    const edges = Array.from({ length: 5 }, (_, i) => ({
+      from_root_id: `turn-${i}`, to_root_id: `turn-${i + 1}`,
+      relation_kind: "next_round_in_session" as const, grade: i === 0 ? 850 : 930
+    }));
+    const input = {
+      anchors: [{ root_id: "turn-0", anchor_rank: 0 }],
+      turns: new Map(), edges, exclude: new Set(["turn-0"]), limit: 10
+    };
+    const sequence = rankDiscourseHypergraphNeighbors(input);
+    expect(sequence.map(({ root_id, min_hop_distance }) => [root_id, min_hop_distance])).toEqual([
+      ["turn-1", 1], ["turn-2", 2], ["turn-3", 3], ["turn-4", 4]
+    ]);
+    expect(sequence.map(({ grade }) => grade)).toEqual([850, 820, 790, 760]);
+    expect(rankDiscourseHypergraphNeighbors({ ...input, max_hops: 2 }).map(({ root_id }) => root_id))
+      .toEqual(["turn-1", "turn-2"]);
+  });
+
   it("reserves raw-window vector nominations in passage dualLaneVector mode when auxiliary statements crowd best", () => {
     const empty = { work: 0, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" as const };
     const lexicalRows = Array.from({ length: 8 }, (_, i) => templateStatement(`lex-${i}`));

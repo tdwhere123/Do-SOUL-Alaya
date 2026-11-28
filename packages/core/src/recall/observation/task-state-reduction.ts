@@ -50,7 +50,20 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
     if (obs.supersedes_observation_id !== undefined) connect(obs.observation_id, obs.supersedes_observation_id);
   }
   for (const edge of equalities) connect(edge.left_observation_id, edge.right_observation_id);
-  return [...new Set(byId.values())];
+  return [...new Set(byId.values())].map((group) => {
+    const values = group.entries.filter(({ obs }) => obs.measure?.kind === "intensive" || hasDistinctStateValue(obs, group.key, contract));
+    return values.length === 0 ? group : { ...group, entries: values };
+  });
+}
+
+function hasDistinctStateValue(obs: GroundedObservation, groupKey: string, contract: TaskContract): boolean {
+  const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/gu, " ");
+  const value = normalize(obs.state_value ?? "");
+  if (!value || value === normalize(groupKey) || value === normalize(explicitStateKey(obs) ?? "")) return false;
+  const goals = contract.premise_goals ?? [];
+  const applicable = goals.filter((goal) => obs.goal_ids?.includes(goal.goal_id) || goals.length === 1);
+  const topicLabels = applicable.flatMap((goal) => [goal.predicate ?? "", ...(goal.focus_tokens ?? [])]);
+  return !topicLabels.some((label) => value === normalize(label));
 }
 
 function explicitOccurrenceInterval(obs: GroundedObservation): OccurrenceInterval | undefined {

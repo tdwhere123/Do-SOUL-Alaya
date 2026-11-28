@@ -60,15 +60,14 @@ function createAssertionService(database: StorageDatabase) {
   };
 }
 
-function insertSessionRounds(
-  database: StorageDatabase, r0: string, r1: string, t0: string, t1: string
-) {
+function insertSessionRounds(database: StorageDatabase, rounds: readonly { root: string; time: string }[]) {
   const insertMsg = database.connection.prepare(
     `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
      VALUES (?, 'conv-key', ?, ?, 'session', 'conv', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
   );
-  insertMsg.run(WS, "msg-0", 0, t0, sha256Hex("r0"), CLOCK, 0, r0);
-  insertMsg.run(WS, "msg-1", 1, t1, sha256Hex("r1"), CLOCK, 1, r1);
+  for (const [index, { root, time }] of rounds.entries()) {
+    insertMsg.run(WS, `msg-${index}`, index, time, sha256Hex(`r${index}`), CLOCK, index, root);
+  }
 }
 
 function pageRoots(index: { entries: readonly { target: { kind: string; root_id?: string; object_id?: string } }[] }) {
@@ -84,7 +83,7 @@ it("hides future-admitted relation kinds from asOf and compiles EPSILON until th
     const { database } = fixture;
     const r0 = fixture.targets.find(row => row.source_id === sources[0]!.id)!.target.root_id;
     const r1 = fixture.targets.find(row => row.source_id === sources[1]!.id)!.target.root_id;
-    insertSessionRounds(database, r0, r1, sources[0]!.eventTime, sources[1]!.eventTime);
+    insertSessionRounds(database, [{ root: r0, time: sources[0]!.eventTime }, { root: r1, time: sources[1]!.eventTime }]);
     const { assertionService } = createAssertionService(database);
     await materializeWorkspaceSessionStructuralRelations({
       database, assertionService, workspaceId: WS, useSourceRecordedTime: true
@@ -125,7 +124,7 @@ it("does not starve mixed or source_only page-1 hydration under dense memory_ent
     const { database } = fixture;
     const r0 = fixture.targets.find(row => row.source_id === sources[0]!.id)!.target.root_id;
     const r1 = fixture.targets.find(row => row.source_id === sources[1]!.id)!.target.root_id;
-    insertSessionRounds(database, r0, r1, sources[0]!.eventTime, sources[1]!.eventTime);
+    insertSessionRounds(database, [{ root: r0, time: sources[0]!.eventTime }, { root: r1, time: sources[1]!.eventTime }]);
     const { assertionService, eventLogRepo } = createAssertionService(database);
     await materializeWorkspaceSessionStructuralRelations({ database, assertionService, workspaceId: WS, admittedAt: CLOCK });
     const insertMemory = database.connection.prepare(
@@ -251,6 +250,28 @@ it("exposes a Soft-grade non-pool graph neighbor in member_index with an openabl
     const parsed = SoulOpenPointerResponseSchema.parse(opened.output);
     expect(parsed.object_kind).toBe("source_evidence");
     expect(parsed.content.content).toContain("third vault");
+  });
+});
+
+it("reads a fourth session neighbor from SQLite and respects the traversal limit", async () => {
+  const sources = Array.from({ length: 6 }, (_, index) => ({
+    id: `host-session:chain:r${index}`, text: `User: Entry ${index} is ready.`,
+    eventTime: `2026-09-10T10:0${index}:00.000Z`, vector: [1, 0, 0] as const
+  }));
+  await withIndexedSources(sources, async ({ database, targets }) => {
+    const rounds = sources.map((source) => ({
+      root: targets.find((row) => row.source_id === source.id)!.target.root_id, time: source.eventTime
+    }));
+    insertSessionRounds(database, rounds);
+    const { assertionService } = createAssertionService(database);
+    await materializeWorkspaceSessionStructuralRelations({ database, assertionService, workspaceId: WS, admittedAt: CLOCK });
+    const anchor = rounds[0]!.root;
+    const neighbors = collectSoftStructuralNeighbors(database, {
+      workspaceId: WS, asOf: CLOCK, authorizedScopes: ["project"], anchors: [anchor], exclude: new Set([anchor])
+    });
+    const roots = neighbors.map((neighbor) => neighbor.target.root_id);
+    expect(roots).toContain(rounds[4]!.root);
+    expect(roots).not.toContain(rounds[5]!.root);
   });
 });
 
