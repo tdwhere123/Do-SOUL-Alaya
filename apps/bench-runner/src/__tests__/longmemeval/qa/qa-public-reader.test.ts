@@ -8,6 +8,7 @@ import {
 import {
   buildQaAnswerContextReceipt,
   formatPublicRecallContext,
+  publicRecallReaderExtras,
   readPublicCalculationDisclosure
 } from "../../../runs/qa/qa-answer-context.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
@@ -136,6 +137,29 @@ describe("public recall passages reach the reader intact", () => {
     expect(formatted.context).toContain("semantic_status=partial_with_bounds");
     expect(formatted.context).toContain("task_answer_bounds.singleton_answer=7 May 2023");
     expect(formatted.context).toContain("unresolved.dropped_or_stale_observation_ids=[\"obs-stale\"]");
+  });
+
+  it("extracts top-level public task_delivery_receipt and evidence_synthesis from MCP responses", () => {
+    const extras = publicRecallReaderExtras({
+      member_index: [{ label: "R03", date: "2026-09-14", line: "Voucher batch date is 2026-09-14" }],
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        execution_status: "budget_exhausted",
+        execution_stop_reason: "budget_exhausted",
+        conditional_on_extraction: false,
+        has_informative_bound: true,
+        observed_count_bounds: { min: 2, max: 2, bound_status: "exact_chromatic", feasible_counts: [2] },
+        task_answer_bounds: { min: 2, max: "unbounded" },
+        evidence_synthesis: { extensive_sums: [{ unit: "EUR", total: 200, lower_bound: 200, upper_bound: 200 }] },
+        unresolved_residuals: [{ kind: "missing_time_anchor", observation_id: "obs-1" }]
+      }
+    });
+    const formatted = formatPublicRecallContext(PASSAGES, extras);
+    expect(formatted.context).toContain("scope_status=open");
+    expect(formatted.context).toContain("execution_stop_reason=budget_exhausted");
+    expect(formatted.context).toContain("\"extensive_sums\":[{\"unit\":\"EUR\",\"total\":200");
+    expect(formatted.context).toContain("unresolved.operand_gaps=[{\"kind\":\"missing_time_anchor\",\"observation_id\":\"obs-1\"}]");
   });
 
   it("does not invent a calculation block when none is attached", () => {

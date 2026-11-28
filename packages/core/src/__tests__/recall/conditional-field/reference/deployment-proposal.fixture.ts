@@ -11,7 +11,8 @@ export const deploymentClaimDemands: readonly ClaimDemand[] = [{ variable: "h", 
 export function deploymentProposal(query: string,
   interval = { start: YESTERDAY_START, end: YESTERDAY_END }) {
   const anchor: ProposedGuard = { schema_version: 1, kind: "interval_relation", variable: "r", time_scope: "anchor",
-    interval: { ...interval, time_domain: "calendar_day" } };
+    interval: { ...interval, time_domain: "calendar_day" },
+    predicate_name: "source.literal.nfc.v1", entity_id: "failed" };
   const item = (variable: string): ProposedGuard => ({ schema_version: 1, kind: "query_predicate", variable, time_scope: "none" });
   const relation = (kind: string, source: string, target: string, guard: ProposedGuard): ProposedQueryProgram => ({
     schema_version: 1, kind: "relation", relation_kind: kind, source_variable: source, target_variable: target,

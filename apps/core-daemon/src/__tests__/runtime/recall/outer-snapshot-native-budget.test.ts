@@ -166,7 +166,7 @@ function trackNativePinQueries(database: StorageDatabase): string[] {
   const prepare = database.connection.prepare.bind(database.connection);
   vi.spyOn(database.connection, "prepare").mockImplementation((sql) => {
     const statement = prepare(sql);
-    if (/SELECT observable_epoch|SELECT json_array\(/u.test(sql)) {
+    if (/SELECT observable_epoch|FROM temporal_governance_watermark|SELECT json_array\(/u.test(sql)) {
       const get = statement.get.bind(statement);
       vi.spyOn(statement, "get").mockImplementation((...params) => {
         queries.push(sql);

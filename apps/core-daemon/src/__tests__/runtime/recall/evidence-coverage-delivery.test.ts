@@ -50,7 +50,7 @@ async function publishedRounds(providerKind = "local_onnx", keyRole: "user" | "a
   await env.processSession(env.provider(text => {
     if (text.includes(`Round ${unkeyedRound}`)) return [];
     return (keyRole === "user" ? text.startsWith("Round ") : text.startsWith("Noted."))
-      ? [{ text: `The user planted a garden bed (${text.slice(0, 7)})${text.startsWith("Round 6") ? " today" : ""}.`, relation: "garden" }] : [];
+      ? [{ text: `The user planted a garden bed (${text.slice(0, 7)})${text.startsWith("Round 6") ? ` on ${DAY}` : ""}.`, relation: "garden" }] : [];
   }));
   const roots = env.roots();
   expect(roots).toHaveLength(ROUNDS);

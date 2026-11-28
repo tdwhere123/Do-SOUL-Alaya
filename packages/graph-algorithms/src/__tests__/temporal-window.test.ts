@@ -15,8 +15,12 @@ describe("typed calendar windows", () => {
     });
   });
 
-  it.each(["on 2032-02-29", "日期2032-02-29", "2032-02-29に", "el 2032-02-29"])("discovers the same literal in %s", (text) => {
+  it.each(["on 2032-02-29", "2032-02-29: summary", "日期2032-02-29", "2032-02-29に", "el 2032-02-29"])("discovers the same literal in %s", (text) => {
     expect([...text.matchAll(calendarLiteralPattern())].map(([value]) => value)).toEqual(["2032-02-29"]);
+  });
+
+  it("rejects colon-digit suffixes that look like malformed time fields", () => {
+    expect([...("2032-02-29:12".matchAll(calendarLiteralPattern()))]).toEqual([]);
   });
 
   it("applies a calendar day offset against the local anchor clock", () => {

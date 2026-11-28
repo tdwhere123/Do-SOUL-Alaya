@@ -186,22 +186,22 @@ describe("statement key retention and evidence coverage", () => {
       keys.forEach((id, i) => retained.consider("a", 1 - i / 10, Float32Array.of(1, i), key(id)));
       return retained.associate(["a", "z"], witnesses(facts, session), window)!;
     };
-    // "last Saturday" said on 2023-03-06 is 2023-03-04: inside March, necessary with that key's cosine.
-    const inside = run("2023-03-06T10:00:00.000Z", { k0: ["user", [], "Last Saturday I ran a 5K."], k1: ["user", [], "I like running."] }, ["k0", "k1"]);
+    // 2023-03-04 said on 2023-03-06 is inside March, necessary with that key's cosine.
+    const inside = run("2023-03-06T10:00:00.000Z", { k0: ["user", [], "2023-03-04: I ran a 5K."], k1: ["user", [], "I like running."] }, ["k0", "k1"]);
     expect(inside.coverage).toEqual([[1], [null]]);
     expect(inside.possible).toEqual([[true], [true]]);
     // A stated day outside the window violates; an undated key after the window opens is possible.
-    const outside = run("2023-04-20T10:00:00.000Z", { k0: ["user", [], "On April 2 I ran a 5K."], k1: ["user", [], "I like running."] }, ["k0", "k1"]);
+    const outside = run("2023-04-20T10:00:00.000Z", { k0: ["user", [], "2023-04-02: I ran a 5K."], k1: ["user", [], "I like running."] }, ["k0", "k1"]);
     expect(outside.coverage).toEqual([[null], [null]]);
     expect(outside.possible).toEqual([[true], [true]]);
     // A session before the window bounds an undated report; an assistant key never witnesses a user condition.
-    const before = run("2023-02-10T10:00:00.000Z", { k0: ["user", [], "I like running."], k1: ["assistant", [], "On March 3 you ran."] }, ["k0", "k1"]);
+    const before = run("2023-02-10T10:00:00.000Z", { k0: ["user", [], "I like running."], k1: ["assistant", [], "2023-03-03: you ran."] }, ["k0", "k1"]);
     expect(before.possible).toEqual([[false], [true]]);
-    expect(run(null, { k0: ["user", [], "On April 2 I ran a 5K."] }, ["k0"]).possible).toEqual([[true], [true]]);
+    expect(run(null, { k0: ["user", [], "2023-04-02: I ran a 5K."] }, ["k0"]).possible).toEqual([[true], [true]]);
     // Without a window the matrix has no possible dimension and time is not read.
     const plain = new StatementKeyRetention(meter(), noRefusal, ready([1, 0]));
     plain.consider("a", 1, Float32Array.of(1, 0), key("k0"));
-    expect(plain.associate(["a"], witnesses({ k0: ["user", [], "On April 2 I ran."] }, "2023-04-20T10:00:00.000Z"))).not.toHaveProperty("possible");
+    expect(plain.associate(["a"], witnesses({ k0: ["user", [], "2023-04-02: I ran."] }, "2023-04-20T10:00:00.000Z"))).not.toHaveProperty("possible");
   });
 
   it("keeps each cell's witnessing host-message span only under a derived relation", () => {

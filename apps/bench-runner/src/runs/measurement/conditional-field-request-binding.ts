@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   EnumerationPolicySchema,
+  InformationIndexSchema,
   SourceSemanticQueryPreparationSchema,
   QueryInterpretationProposalSchema,
   QueryViewSchema,
@@ -13,7 +14,7 @@ import {
 import { compileConditionalFieldQuery, interpretationIdentity, fieldContractSha256 } from "@do-soul/alaya-core";
 
 const Id = z.string().min(1);
-const Digest = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
+const SnapshotId = InformationIndexSchema.unwrap().shape.snapshot_id;
 const Clock = z.iso.datetime();
 const Filters = {
   since: Clock.optional(), until: Clock.optional(),
@@ -65,11 +66,11 @@ const WorkerReceipt = z.object({
 export const ConditionalFieldExecutionReceiptSchema = z.object({
   schema_version: z.literal(1), workspace_id: Id, requested_budget: RequestBudgetSchema,
   compile_input: z.object({ source: z.literal("ordinary"), text: z.string(),
-    snapshot_id: Digest, budget: RequestBudgetSchema, interpretation_clock: Clock, ...Filters,
+    snapshot_id: SnapshotId, budget: RequestBudgetSchema, interpretation_clock: Clock, ...Filters,
     view: QueryViewSchema.optional(),
     interpretation_proposal: QueryInterpretationProposalSchema.optional()
   }).strict().readonly(),
-  query_id: Id, interpretation_id: Id, snapshot_id: Digest, interpretation_clock: Clock,
+  query_id: Id, interpretation_id: Id, snapshot_id: SnapshotId, interpretation_clock: Clock,
   native_visits: NonNegInt.optional(),
   bytes_read: NonNegInt.optional(),
   row_visits: NonNegInt.optional(),

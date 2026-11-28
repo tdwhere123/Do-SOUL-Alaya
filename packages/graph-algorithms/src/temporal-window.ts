@@ -32,7 +32,7 @@ export function parseAbsoluteTemporalWindow(value: string, offsetMinutes = 0): T
 
 /** Discover unambiguous machine-format navigation literals. Bare numbers are not dates in free text. */
 export function calendarLiteralPattern(): RegExp {
-  return new RegExp(String.raw`(?<!\p{N})\d{4}-\d{2}(?:-\d{2}(?:${ISO_TIME})?)?(?![\p{N}T:+]|\.\p{N}|-(?!\d{4}-\d{2}))`, "gu");
+  return new RegExp(String.raw`(?<!\p{N})\d{4}-\d{2}(?:-\d{2}(?:${ISO_TIME})?)?(?![\p{N}T+]|:\p{N}|\.\p{N}|-(?!\d{4}-\d{2}))`, "gu");
 }
 
 export function resolveRelativeTemporalWindow(

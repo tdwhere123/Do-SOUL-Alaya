@@ -37,14 +37,19 @@ export interface QaUnresolvedResiduals {
   readonly dropped_or_stale_observation_ids?: readonly string[];
   readonly unopened_directory_labels?: readonly string[];
   readonly recoverable_observation_ids?: readonly string[];
+  readonly operand_gaps?: readonly unknown[];
 }
 
 export interface QaPublicCalculationDisclosure {
   readonly scope_status?: string;
   readonly semantic_status?: string;
+  readonly execution_status?: string;
+  readonly execution_stop_reason?: string | null;
+  readonly conditional_on_extraction?: boolean;
   readonly has_informative_bound?: boolean;
   readonly observed_count_bounds?: QaObservedCountBounds;
   readonly task_answer_bounds?: QaTaskAnswerBounds;
+  readonly evidence_synthesis?: unknown;
   readonly unresolved?: QaUnresolvedResiduals;
 }
 
@@ -240,7 +245,8 @@ function renderUnresolved(unresolved: QaUnresolvedResiduals | undefined): string
   return [
     ...assignedLine("unresolved.dropped_or_stale_observation_ids", unresolved.dropped_or_stale_observation_ids),
     ...assignedLine("unresolved.unopened_directory_labels", unresolved.unopened_directory_labels),
-    ...assignedLine("unresolved.recoverable_observation_ids", unresolved.recoverable_observation_ids)
+    ...assignedLine("unresolved.recoverable_observation_ids", unresolved.recoverable_observation_ids),
+    ...assignedLine("unresolved.operand_gaps", unresolved.operand_gaps)
   ];
 }
 
@@ -249,9 +255,13 @@ function renderCalculation(calculation: QaPublicCalculationDisclosure | undefine
   const lines = [
     ...assignedLine("scope_status", calculation.scope_status),
     ...assignedLine("semantic_status", calculation.semantic_status),
+    ...assignedLine("execution_status", calculation.execution_status),
+    ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
+    ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction),
     ...assignedLine("has_informative_bound", calculation.has_informative_bound),
     ...renderCountBounds(calculation.observed_count_bounds),
     ...renderAnswerBounds(calculation.task_answer_bounds),
+    ...assignedLine("evidence_synthesis", calculation.evidence_synthesis),
     ...renderUnresolved(calculation.unresolved)
   ];
   return lines.length === 0 ? "" : `[Public calculation]\n${lines.join("\n")}`;
@@ -355,11 +365,15 @@ function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals 
   const dropped = optionalStringList(record.dropped_or_stale_observation_ids);
   const unopened = optionalStringList(record.unopened_directory_labels);
   const recoverable = optionalStringList(record.recoverable_observation_ids);
-  if (dropped === undefined && unopened === undefined && recoverable === undefined) return undefined;
+  const gaps = Array.isArray(record.unresolved_residuals) && record.unresolved_residuals.length > 0
+    ? record.unresolved_residuals
+    : undefined;
+  if (dropped === undefined && unopened === undefined && recoverable === undefined && gaps === undefined) return undefined;
   return {
     ...(dropped === undefined ? {} : { dropped_or_stale_observation_ids: dropped }),
     ...(unopened === undefined ? {} : { unopened_directory_labels: unopened }),
-    ...(recoverable === undefined ? {} : { recoverable_observation_ids: recoverable })
+    ...(recoverable === undefined ? {} : { recoverable_observation_ids: recoverable }),
+    ...(gaps === undefined ? {} : { operand_gaps: gaps })
   };
 }
 
@@ -371,16 +385,24 @@ export function readPublicCalculationDisclosure(
   if (record === undefined) return undefined;
   const scopeStatus = optionalString(record, "scope_status");
   const semanticStatus = optionalString(record, "semantic_status");
+  const executionStatus = optionalString(record, "execution_status");
+  const stopReason = record.execution_stop_reason === null ? null : optionalString(record, "execution_stop_reason");
+  const conditionalOnExtraction = optionalBoolean(record, "conditional_on_extraction");
   const informative = optionalBoolean(record, "has_informative_bound");
   const observed = readCountBounds(record.observed_count_bounds);
   const answers = readAnswerBounds(record.task_answer_bounds);
+  const synthesis = asRecord(record.evidence_synthesis);
   const unresolved = readUnresolved(record);
   const calculation: QaPublicCalculationDisclosure = {
     ...(scopeStatus === undefined ? {} : { scope_status: scopeStatus }),
     ...(semanticStatus === undefined ? {} : { semantic_status: semanticStatus }),
+    ...(executionStatus === undefined ? {} : { execution_status: executionStatus }),
+    ...(stopReason === undefined ? {} : { execution_stop_reason: stopReason }),
+    ...(conditionalOnExtraction === undefined ? {} : { conditional_on_extraction: conditionalOnExtraction }),
     ...(informative === undefined ? {} : { has_informative_bound: informative }),
     ...(observed === undefined ? {} : { observed_count_bounds: observed }),
     ...(answers === undefined ? {} : { task_answer_bounds: answers }),
+    ...(synthesis === undefined ? {} : { evidence_synthesis: synthesis }),
     ...(unresolved === undefined ? {} : { unresolved })
   };
   return Object.keys(calculation).length === 0 ? undefined : calculation;
@@ -406,7 +428,7 @@ export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContext
   const record = asRecord(recallResult);
   if (record === undefined) return {};
   const receiptRecord = asRecord(record.execution_receipt);
-  const calculation = readPublicCalculationDisclosure(receiptRecord?.task_delivery_receipt);
+  const calculation = readPublicCalculationDisclosure(record.task_delivery_receipt ?? receiptRecord?.task_delivery_receipt);
   const memberIndex = readMemberIndex(record.member_index);
   return {
     ...(memberIndex === undefined ? {} : { memberIndex }),
