@@ -30,10 +30,9 @@ import { sourceFactKey } from "../conditional-field/engine/binding-environment.j
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import { verifyDecodedDeliveryEvidence } from "../observation/delivery-receipt-verifier.js";
-import { reconcileAttachedReceiptWireBudget } from "../observation/task-observation-loop.js";
+import { collectCandidateObligationIds, initializeTaskObservationSession, reconcileAttachedReceiptWireBudget } from "../observation/task-observation-loop.js";
 import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
-import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
 import { preparedDeliveryId } from "./index-continuation.js";
 import { sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
@@ -474,7 +473,20 @@ function checkRealEncoderFit(
     degradation_reason: null
   });
   const passage = input.response_view === "passage" ? projectPassageRecallResponse(wire) : undefined;
-  const trialReceipt = input.task_evidence === undefined ? undefined : verifyDecodedDeliveryEvidence({
+  const worstCaseAnytime = {
+    lower_bound_L: selected.length,
+    upper_bound_U: Math.max(selected.length, totalValues),
+    stop_reason: "budget_interrupted" as const,
+    frontier_summary: { unsplit_nodes: totalValues, pruned_by_upper_bound: totalValues, pruned_by_shared_dominance: 0, max_frontier_ub: totalValues },
+    encoder_fit_verified: false
+  };
+  const sessionStub = input.task_evidence === undefined ? undefined : initializeTaskObservationSession({
+    maxObservationSteps: input.task_evidence.max_observation_steps,
+    remainingWorkUnits: 0,
+    finalizationReserve: 1,
+    cancelled: false
+  });
+  const baseTrialReceipt = input.task_evidence === undefined ? undefined : verifyDecodedDeliveryEvidence({
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire }),
     workspace_id: input.workspace_id,
@@ -482,16 +494,22 @@ function checkRealEncoderFit(
     snapshot_id: framed.snapshot_id,
     program_kind: input.enumeration_policy ?? "native_query",
     selector_mode: input.task_evidence.mode,
+    anytime_bounds: worstCaseAnytime,
     candidate_count: totalValues,
     selected_roots: selected.map((c) => c.root_id),
-    task_evidence: input.task_evidence,
-    stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+    task_evidence: { ...input.task_evidence, ...(sessionStub === undefined ? {} : { session: sessionStub }) },
+    stage_timings_ms: { compile_ms: 10, acquire_ms: 10, observe_ms: 10, select_ms: 10, encode_ms: 10, verify_ms: 10, total_ms: 60 },
     resource_vector: {
+      wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
-      page_budget: input.budget.page_budget, work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: 0,
-      provider_calls: null, garden_enqueue: 0, open_actions_taken: 0
+      page_budget: input.budget.page_budget, work_units_spent: 100, memory_bytes_spent: 4096, native_bytes_read: 4096,
+      provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
     }
   });
+  const trialReceipt = baseTrialReceipt === undefined
+    ? undefined
+    : reconcileAttachedReceiptWireBudget(passage ?? wire, baseTrialReceipt, budget.max_encoded_bytes);
+  if (trialReceipt !== undefined && !trialReceipt.within_wire_budget) return false;
   const payloadWithReceipt = trialReceipt === undefined ? (passage ?? wire) : { ...(passage ?? wire), task_delivery_receipt: trialReceipt };
   const measuredBytes = passage === undefined
     ? framing.measure(payloadWithReceipt)
@@ -516,23 +534,38 @@ export function measureTaskDeliveryReceiptOverhead(
 ): number {
   if (input.task_evidence === undefined) return 0;
   const budget = deliveryBudgetOf(input);
-  const receipt = verifyDecodedDeliveryEvidence({
+  const rawReceipt = verifyDecodedDeliveryEvidence({
     wire,
     workspace_id: input.workspace_id,
     request_digest: requestDigest,
     snapshot_id: wire.index?.snapshot_id ?? "snap_unknown",
     program_kind: input.enumeration_policy ?? "native_query",
     selector_mode: input.task_evidence.mode,
-    candidate_count: wire.results.length,
+    anytime_bounds: {
+      lower_bound_L: wire.results.length, upper_bound_U: Math.max(2, wire.results.length), stop_reason: "budget_interrupted",
+      frontier_summary: { unsplit_nodes: 2, pruned_by_upper_bound: 2, pruned_by_shared_dominance: 0, max_frontier_ub: 2 },
+      encoder_fit_verified: false
+    },
+    candidate_count: Math.max(2, wire.results.length),
     selected_roots: wire.results.flatMap((r) => (r.target.kind === "source_evidence" ? [r.target.root_id] : [])),
-    task_evidence: input.task_evidence,
-    stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+    task_evidence: {
+      ...input.task_evidence,
+      session: initializeTaskObservationSession({
+        maxObservationSteps: input.task_evidence.max_observation_steps,
+        remainingWorkUnits: 0,
+        finalizationReserve: 1,
+        cancelled: false
+      })
+    },
+    stage_timings_ms: { compile_ms: 10, acquire_ms: 10, observe_ms: 10, select_ms: 10, encode_ms: 10, verify_ms: 10, total_ms: 60 },
     resource_vector: {
+      wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
-      page_budget: input.budget.page_budget, work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: 0,
-      provider_calls: null, garden_enqueue: 0, open_actions_taken: 0
+      page_budget: input.budget.page_budget, work_units_spent: 100, memory_bytes_spent: 4096, native_bytes_read: 4096,
+      provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
     }
   });
+  const receipt = reconcileAttachedReceiptWireBudget(wire, rawReceipt, budget.max_encoded_bytes);
   const baseBytes = Buffer.byteLength(JSON.stringify(wire), "utf8");
   const withReceiptBytes = Buffer.byteLength(JSON.stringify({ ...wire, task_delivery_receipt: receipt }), "utf8");
   return Math.max(0, withReceiptBytes - baseBytes);

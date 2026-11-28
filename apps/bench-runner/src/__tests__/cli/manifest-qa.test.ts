@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -104,6 +104,34 @@ describe("manifest-qa items and held-out", () => {
     mkdirSync(symlinkOut, { recursive: true });
     symlinkSync(cleanSnap, join(symlinkOut, "verdicts.jsonl"));
     expect(await runCli(["manifest-qa", "--manifest", cleanManifest, "--out", symlinkOut])).toBe(2);
+
+    // Rejects held-out query_cache_root before directory-scanning provider-raw attempts
+    const heldQueryCacheCfg = join(root, "chain-held-query-cache.json");
+    writeFileSync(heldQueryCacheCfg, JSON.stringify({
+      snapshot_path: cleanSnap,
+      max_output_tokens: 512,
+      query_cache_root: join(benignAlias, "query-cache"),
+      query_workset: {
+        kind: "query_semantics",
+        model: "gpt-4o-mini",
+        request_profile: "json_schema_strict",
+        provider_url: "https://api.openai.com/v1",
+        items: [{ original_query: "Q?" }]
+      }
+    }));
+    const heldQueryManifest = join(root, "manifest-held-query.json");
+    writeFileSync(heldQueryManifest, JSON.stringify({
+      items: [{ question_id: "q-hq", question: "Q?", gold_answer: "A", chain_config_path: heldQueryCacheCfg }]
+    }));
+    expect(await runCli(["manifest-qa", "--manifest", heldQueryManifest, "--out", outDir])).toBe(2);
+    expect(existsSync(outDir)).toBe(false);
+
+    // Rejects hard-linked --cache-sqlite without mutating the target file
+    const hardLinkedCache = join(root, "hardlinked-cache.sqlite");
+    linkSync(cleanSnap, hardLinkedCache);
+    expect(() => openCompletionCache(hardLinkedCache)).toThrow(/hard-linked/);
+    expect(await runCli(["manifest-qa", "--manifest", cleanManifest, "--out", outDir, "--cache-sqlite", hardLinkedCache])).toBe(2);
+    expect(readFileSync(cleanSnap, "utf8")).toBe("immutable-snapshot-bytes");
   });
 });
 

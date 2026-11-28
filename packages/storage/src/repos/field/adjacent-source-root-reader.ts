@@ -8,6 +8,7 @@ import type {
   RelationReadResult,
   SqliteRelationRecallReader
 } from "../path/reads/relation-assertion/bounded-reader.js";
+import { StorageError } from "../../shared/errors.js";
 import { BOUNDED_SOURCE_RECORD_READ_WORK, type BoundedSourceRecordRead, type SqliteFieldSourceRecordRepo } from "./source-repo.js";
 import type { SourceRootRow, SqliteSourceRootRecallReader } from "./bounded-source-root-reader.js";
 import { RETAINED_SOURCE_READ_RESERVATION } from "./retained-source-chunks.js";
@@ -16,6 +17,8 @@ import type { SourceRecordReadAllowance } from "./source-representation-read.js"
 const NO_TIMELESS_POLICIES = new Set<string>();
 const RELATION_READ_LIMIT = 8;
 const MAX_ADJACENT_BYTES_PER_TURN = 4096;
+const TARGET_OPEN_WORK_RESERVE = BOUNDED_SOURCE_RECORD_READ_WORK * 2 + 1;
+const TARGET_OPEN_NATIVE_BYTE_RESERVE = RETAINED_SOURCE_READ_RESERVATION + 256;
 export const ADJACENT_PROBE_MIN_BYTES = 4;
 
 type AdjacentSourceRootEntry = Readonly<{
@@ -304,31 +307,75 @@ function walkAdjacentDirection(
 ): AdjacentSourceRootEntry[] {
   const collected: AdjacentSourceRootEntry[] = [];
   let currentAnchor = input.rootId;
-  for (let step = 1; step <= input.steps && state.remainingBytes > 0 && state.remainingWork >= 1 && state.remainingNativeBytes >= 128; step += 1) {
+  for (
+    let step = 1;
+    step <= input.steps &&
+    state.remainingBytes > 0 &&
+    state.remainingWork >= TARGET_OPEN_WORK_RESERVE + 5 &&
+    state.remainingNativeBytes >= TARGET_OPEN_NATIVE_BYTE_RESERVE + 512;
+    step += 1
+  ) {
     const potentialSlots = (input.steps - step + 1) + trailingSlots;
     const turnBudget = Math.min(MAX_ADJACENT_BYTES_PER_TURN, state.remainingBytes,
       Math.max(1, Math.floor(state.remainingBytes / Math.max(1, potentialSlots))));
-    const relLimit = Number.isFinite(state.remainingWork)
-      ? Math.min(RELATION_READ_LIMIT, Math.max(1, Math.trunc(state.remainingWork)))
+    const relWorkBudget = state.remainingWork - TARGET_OPEN_WORK_RESERVE;
+    const relByteBudget = state.remainingNativeBytes - TARGET_OPEN_NATIVE_BYTE_RESERVE;
+    const limitPerPair = Number.isFinite(relWorkBudget)
+      ? Math.min(RELATION_READ_LIMIT, Math.max(1, Math.floor((relWorkBudget - 1) / 4)))
       : RELATION_READ_LIMIT;
-    const page = input.relations.read(input.workspaceId, currentAnchor, relation, relLimit, relLimit, null, input.asOf);
-    input.onRead?.({ nativeVisits: Math.max(1, page.nativeVisits), bytesRead: page.nativeBytes, rowVisits: page.rowsRead });
+    const maxRelBytes = Number.isFinite(relByteBudget)
+      ? Math.min(262_144, Math.max(256, Math.floor(relByteBudget / 2)))
+      : 262_144;
+    let page: RelationReadResult | undefined;
+    const batchReads: { nativeVisits: number; nativeBytes: number; rowsRead: number }[] = [];
+    try {
+      page = input.relations
+        .readBatchBySubjects(input.workspaceId, [currentAnchor], [relation], limitPerPair, input.asOf, {
+          maxBytes: maxRelBytes,
+          onRead: (stats) => batchReads.push(stats)
+        })
+        .get(currentAnchor)
+        ?.get(relation);
+      for (const stats of batchReads) {
+        input.onRead?.({ nativeVisits: stats.nativeVisits, bytesRead: stats.nativeBytes, rowVisits: stats.rowsRead });
+      }
+    } catch (error) {
+      if (error instanceof StorageError && error.code === "RESOURCE_LIMIT") {
+        const preflight = batchReads[0];
+        const visits = preflight?.nativeVisits ?? 1;
+        const locatorBytes = Math.min(Math.max(128, Math.trunc(relByteBudget)), Math.max(128, visits * 256));
+        input.onRead?.({ nativeVisits: visits, bytesRead: locatorBytes, rowVisits: preflight?.rowsRead ?? 0 });
+        break;
+      }
+      throw error;
+    }
     const obs = selectUnambiguousAdjacentCandidate({
       workspaceId: input.workspaceId,
       read: page,
       direction: relation,
       sourceRootId: currentAnchor,
       asOf: input.asOf,
-      canAttestFallback: () => state.remainingWork >= 2 && state.remainingNativeBytes >= 128,
-      hasConsecutiveHostSessionRounds: (src, tgt, dir) => {
-        input.onRead?.({ nativeVisits: 2, bytesRead: 128, rowVisits: 2 });
-        return input.relations.hasConsecutiveHostSessionRounds(input.workspaceId, src, tgt, dir);
-      }
+      canAttestFallback: () =>
+        state.remainingWork >= TARGET_OPEN_WORK_RESERVE + 2 &&
+        state.remainingNativeBytes >= TARGET_OPEN_NATIVE_BYTE_RESERVE + 128,
+      hasConsecutiveHostSessionRounds: (src, tgt, dir) =>
+        input.relations.hasConsecutiveHostSessionRounds(input.workspaceId, src, tgt, dir, (stats) => {
+          input.onRead?.({
+            nativeVisits: Math.max(2, stats.nativeVisits),
+            bytesRead: Math.max(128, stats.nativeBytes),
+            rowVisits: Math.max(1, stats.rowsRead)
+          });
+        })
     });
     if (obs === null) break;
     const candidateId = obs.targetObjectId;
     if (state.seen.has(candidateId)) break;
-    if (state.remainingWork < BOUNDED_SOURCE_RECORD_READ_WORK) break;
+    if (
+      state.remainingWork < TARGET_OPEN_WORK_RESERVE ||
+      state.remainingNativeBytes < TARGET_OPEN_NATIVE_BYTE_RESERVE
+    ) {
+      break;
+    }
     const verified = verifyEligibleAdjacentTarget({
       records: input.records,
       openCurrent: input.openCurrent,

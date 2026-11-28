@@ -278,12 +278,44 @@ describe("typed evidence algebra", () => {
       observations: [jan1Obs, jan3Superseder]
     });
     expect(asOfJan2.evidence_synthesis.latest_active_component?.observation_ids).toEqual(["jan-1"]);
+
+    // Even when Jan 1 is an unconfirmed candidate ("unknown") and Jan 3 is a confirmed ("true") superseder,
+    // Jan 3 is outside the Jan 2 horizon and must not displace the Jan 1 candidate pool.
+    const jan1Unknown = { ...jan1Obs, category_match: "unknown" as const };
+    const candidateOnlyJan2 = reduceTaskEvidence({
+      contract: contractFor({ kind: "latest", as_of_iso: "2035-01-02T00:00:00Z" }),
+      observations: [jan1Unknown]
+    });
+    const withPostCutoffConfirmed = reduceTaskEvidence({
+      contract: contractFor({ kind: "latest", as_of_iso: "2035-01-02T00:00:00Z" }),
+      observations: [jan1Unknown, jan3Superseder]
+    });
+    expect(candidateOnlyJan2.evidence_synthesis.latest_active_component?.observation_ids).toEqual(["jan-1"]);
+    expect(withPostCutoffConfirmed.evidence_synthesis.latest_active_component?.observation_ids).toEqual(["jan-1"]);
   });
 
-  it("retains incumbent without fit_pack on 2-unit exhaustion and converges receipt wire_bytes across 10k digit/flag boundary", async () => {
+  it("retains incumbent without fit_pack on 0/2-unit exhaustion with accurate bytes and encoder_fit_verified: false, and converges receipt wire_bytes across 10k digit/flag boundary", async () => {
     const { reconcileAttachedReceiptWireBudget } = await import("../../../recall/observation/task-observation-loop.js");
     const { verifyDecodedDeliveryEvidence } = await import("../../../recall/observation/delivery-receipt-verifier.js");
     const { encodeRecallPageResponse } = await import("../../../recall/runtime/recall-page-encoding.js");
+
+    const zeroWorkSel = selectJointIntervalUnionPack({
+      candidates: [{
+        candidate_id: "inc-0", root_id: "r-inc", source_version: "v1", content_digest: `sha256:${"c".repeat(64)}`,
+        intervals: [{ workspace_id: "ws-typed", root_id: "r-inc", source_version: "v1", content_digest: `sha256:${"c".repeat(64)}`, start_byte: 0, end_byte: 16 }],
+        unlocked_component_ids: ["u-inc"], obligation_ids: ["obs:o1"], access_position: 0
+      }],
+      incumbent_candidate_ids: ["inc-0"],
+      max_slots: 1,
+      max_source_bytes: 1024,
+      meter: new SourceSemanticResourceLedger({ work_units: 0, memory_bytes: 65_536 })
+    });
+    expect(zeroWorkSel.status).toBe("incumbent_retained_on_exhaustion");
+    expect(zeroWorkSel.selected_candidate_ids).toEqual(["inc-0"]);
+    expect(zeroWorkSel.total_interval_union_bytes).toBe(16);
+    expect(zeroWorkSel.covered_obligations).toEqual(["obs:o1"]);
+    expect(zeroWorkSel.unlocked_component_count).toBe(1);
+    expect(zeroWorkSel.anytime_bounds?.encoder_fit_verified).toBe(false);
 
     const tinySel = selectJointIntervalUnionPack({
       candidates: [{
@@ -299,6 +331,8 @@ describe("typed evidence algebra", () => {
     });
     expect(tinySel.status).toBe("incumbent_retained_on_exhaustion");
     expect(tinySel.selected_candidate_ids).toEqual(["inc-0"]);
+    expect(tinySel.total_interval_union_bytes).toBe(16);
+    expect(tinySel.anytime_bounds?.encoder_fit_verified).toBe(false);
 
     const wireStub = encodeRecallPageResponse({
       delivery_id: "delivery_boundary_10k",

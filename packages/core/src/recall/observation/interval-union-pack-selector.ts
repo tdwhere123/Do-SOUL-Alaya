@@ -1,6 +1,7 @@
 import {
   PackCandidatePassageSchema,
   SourceSemanticResourceExhausted,
+  SourceSemanticResourceLedger,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
   type GroundedObservation,
@@ -11,7 +12,6 @@ import {
   type PackSelectionResult,
   type ScopeCertificate,
   type SourceExposureDescriptor,
-  type SourceSemanticResourceLedger,
   type TaskContract,
   type TaskObjective
 } from "@do-soul/alaya-protocol";
@@ -75,7 +75,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   const fallbackUb = computeFallbackInterruptedUb(parsed, input.max_slots, ctx);
   const preCancelled = input.cancelled?.() === true;
   if (preCancelled && (input.incumbent_candidate_ids === undefined || input.incumbent_candidate_ids.length === 0)) {
-    return cancelledPackSelectionResult(input.fit_pack !== undefined, fallbackUb);
+    return cancelledPackSelectionResult(false, fallbackUb);
   }
   let bestSelected: PackCandidatePassage[] = [];
   let emptyScore: PackScore | null = emptyPackScore(ctx !== undefined);
@@ -90,6 +90,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   const stack: FrontierFrame[] = [];
   const dominanceBuckets = new Map<string, DominanceEntry[]>();
   const objective = ctx?.contract.objective;
+  const hasEncoderFit = input.fit_pack !== undefined;
   const paidFitCache = new Map<string, boolean>();
   const paidFit = (pack: readonly PackCandidatePassage[]): boolean => {
     if (input.fit_pack === undefined) return true;
@@ -102,7 +103,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   };
 
   const rawIncumbent = resolvePackIncumbent(input.incumbent_candidate_ids, indexPackCandidates(parsed), input.max_slots, input.max_source_bytes);
-  let fitVerifiedForSelection = input.fit_pack === undefined;
+  let fitVerifiedForSelection = false;
 
   try {
     // Theorem 6(1): project exposure windows inside resource accounting before joint interval-union search.
@@ -143,7 +144,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective))) {
         bestSelected = init.selected;
         bestScore = init.score;
-        fitVerifiedForSelection = true;
+        fitVerifiedForSelection = hasEncoderFit;
       }
       exhausted = init.exhausted;
     }
@@ -169,7 +170,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
           ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective))) {
           bestSelected = [...frame.current];
           bestScore = currentScore;
-          fitVerifiedForSelection = true;
+          fitVerifiedForSelection = hasEncoderFit;
         }
       }
       if (frame.current.length >= input.max_slots || frame.index >= ordered.length) {
@@ -215,13 +216,27 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       stack.push({ index: frame.index + 1, current: frame.current, usedRoots: frame.usedRoots, scalarUb: excludeUb });
       if (includeChild !== undefined) stack.push(includeChild);
     }
+    if (!wasCancelled && !exhausted && hasEncoderFit && bestSelected.length === 0) {
+      fitVerifiedForSelection = emptyScore !== null && paidFit([]);
+    }
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     exhausted = true;
     if (bestSelected.length === 0 && rawIncumbent.length > 0) {
-      if (input.fit_pack === undefined || paidFit(rawIncumbent)) {
-        bestSelected = [...rawIncumbent];
-        fitVerifiedForSelection = true;
+      let rawFits = !hasEncoderFit;
+      if (hasEncoderFit) {
+        try { rawFits = paidFit(rawIncumbent); } catch (fitErr) {
+          if (!(fitErr instanceof SourceSemanticResourceExhausted)) throw fitErr;
+          rawFits = false;
+        }
+      }
+      if (rawFits) {
+        const rawScore = evaluateFallbackIncumbentScore(rawIncumbent, evalCtx);
+        if (rawScore !== null) {
+          bestSelected = [...rawIncumbent];
+          bestScore = rawScore;
+          fitVerifiedForSelection = hasEncoderFit;
+        }
       }
     }
   }
@@ -286,10 +301,7 @@ function verifyIncumbentPrefixes(params: Readonly<{
   let selected: PackCandidatePassage[] = [];
   let score: PackScore | null = null;
   let exhausted = false;
-  const lengths = incumbent.length <= 1
-    ? (incumbent.length === 1 ? [1] : [])
-    : [incumbent.length, ...Array.from({ length: incumbent.length - 1 }, (_, idx) => incumbent.length - 1 - idx)];
-  for (const len of lengths) {
+  for (let len = 1; len <= incumbent.length; len += 1) {
     const prefix = incumbent.slice(0, len);
     try {
       if (!paidFit(prefix)) continue;
@@ -299,7 +311,6 @@ function verifyIncumbentPrefixes(params: Readonly<{
         selected = prefix;
         score = prefixScore;
       }
-      if (len === incumbent.length) break;
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       exhausted = true;
@@ -308,6 +319,26 @@ function verifyIncumbentPrefixes(params: Readonly<{
   }
   return { selected, score, exhausted };
 }
+function evaluateFallbackIncumbentScore(
+  selected: readonly PackCandidatePassage[],
+  taskContext: PackTaskContext | undefined
+): PackScore | null {
+  const intervalBytes = computeVersionedIntervalUnionBytes(selected);
+  if (taskContext === undefined) return evaluatePack(selected, undefined, intervalBytes);
+  try {
+    return evaluatePack(
+      selected,
+      taskContext,
+      intervalBytes,
+      new SourceSemanticResourceLedger({ work_units: Math.max(64, selected.length * 16), memory_bytes: 262_144 })
+    );
+  } catch (error) {
+    if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    const base = evaluatePack(selected, undefined, intervalBytes)!;
+    return { ...base, residual_count: 1 };
+  }
+}
+
 function emptyPackScore(hasTaskContext: boolean): PackScore {
   return {
     certified_complete: false, unlocked_component_count: 0, min_distinct: 0, max_distinct: 0,

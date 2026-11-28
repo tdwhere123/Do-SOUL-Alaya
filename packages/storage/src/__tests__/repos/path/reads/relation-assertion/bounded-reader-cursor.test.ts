@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { initDatabase, type StorageDatabase } from "../../../../../sqlite/db.js";
 import { SqliteRelationRecallReader } from "../../../../../repos/path/reads/relation-assertion/bounded-reader.js";
+import { readAdjacentSourceRoots } from "../../../../../repos/field/adjacent-source-root-reader.js";
+import { readContainerInventoryManifest } from "../../../../../repos/field/container-inventory-read.js";
+import { SqliteFieldSourceRecordRepo } from "../../../../../repos/field/source-repo.js";
 import { SqliteWorkspaceRepo } from "../../../../../repos/runtime/workspace-repo.js";
-import { WorkspaceKind, WorkspaceState } from "@do-soul/alaya-protocol";
+import { WorkspaceKind, WorkspaceState, canonicalJson } from "@do-soul/alaya-protocol";
+import { createHash } from "node:crypto";
 
 const databases = new Set<StorageDatabase>();
 
@@ -227,6 +231,72 @@ describe("SqliteRelationRecallReader cursor", () => {
     const row = reader.read("workspace-1", "vega", "owns", 1).observations[0];
     expect(row?.sourceObservations).toEqual([{ source_id: "event-assert-01", source_sha256: digest }]);
     expect(row?.resultObjectId).toBe("person-01");
+  });
+
+  it("preserves adjacent target-open reserves and refuses oversized relation receipts before materialization", () => {
+    const database = openDatabase();
+    const sha = (v: string) => `sha256:${createHash("sha256").update(canonicalJson(v)).digest("hex")}`;
+    const records = new SqliteFieldSourceRecordRepo(database, sha);
+    const reader = new SqliteRelationRecallReader(database);
+    const hugeReceipt = JSON.stringify({
+      operator_id: "session_structural_relation_v1",
+      parameters: { container_key: "c1", prev_round: 0, next_round: 1, padding: "x".repeat(32_768) },
+      decision: { relation_kind: "next_round_in_session", source_object_id: "rec-a", target_object_id: "rec-b" },
+      source_observations: [{ source_kind: "event_log_entry", source_id: "ev-1", source_sha256: "a".repeat(64) }]
+    });
+    database.connection.prepare(`
+      INSERT INTO relation_assertions (assertion_id, workspace_id, admission_event_id, identity_key, anchors_json, relation_kind, validity_json, formation_receipt_json, admitted_at)
+      VALUES ('adj-huge', 'workspace-1', 'ev-adj', 'id-adj', ?, 'next_round_in_session', ?, ?, '2026-01-01T00:00:00.000Z')
+    `).run(
+      JSON.stringify({ source_anchor: { kind: "object", object_id: "rec-a" }, target_anchor: { kind: "object", object_id: "rec-b" } }),
+      JSON.stringify({ kind: "open", valid_from: "2026-01-01T00:00:00.000Z" }),
+      hugeReceipt
+    );
+    database.connection.prepare(`
+      INSERT INTO relation_assertion_evidence (assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at)
+      VALUES ('adj-huge', 'evid-adj', 'soul.signal.emitted', 'ev-adj', '2026-01-01T00:00:00.000Z')
+    `).run();
+
+    // Work allowance at or below target-open reserve (5) does not consume reserve on relation reads
+    const reserveReads: { nativeVisits: number; bytesRead: number; rowVisits: number }[] = [];
+    const underReserve = readAdjacentSourceRoots({
+      records, relations: reader, openCurrent: () => ({ status: "not_found" }),
+      workspaceId: "workspace-1", rootId: "rec-a", steps: 1, asOf: "2026-02-01T00:00:00.000Z",
+      remainingByteBudget: 2048, anchorScopeClass: "project", authorizedScopes: ["project"],
+      onRead: (r) => reserveReads.push(r), allowance: { workLimit: 6, nativeByteLimit: 16_384 }
+    });
+    expect(underReserve).toEqual([]);
+    expect(reserveReads).toEqual([]);
+
+    // Tight nativeByteLimit aborts at locator preflight before materializing the 32 KiB receipt
+    const byteReads: { nativeVisits: number; bytesRead: number; rowVisits: number }[] = [];
+    const overByte = readAdjacentSourceRoots({
+      records, relations: reader, openCurrent: () => ({ status: "not_found" }),
+      workspaceId: "workspace-1", rootId: "rec-a", steps: 1, asOf: "2026-02-01T00:00:00.000Z",
+      remainingByteBudget: 2048, anchorScopeClass: "project", authorizedScopes: ["project"],
+      onRead: (r) => byteReads.push(r), allowance: { workLimit: 32, nativeByteLimit: 14_000 }
+    });
+    expect(overByte).toEqual([]);
+    const totalBytesCharged = byteReads.reduce((sum, r) => sum + r.bytesRead, 0);
+    expect(totalBytesCharged).toBeLessThan(1024);
+  });
+
+  it("reports resource_limited rather than container_exceeds_limit when maxWork = 1025 is exhausted at 1025 rows", () => {
+    const database = openDatabase();
+    const sha = (v: string) => `sha256:${createHash("sha256").update(canonicalJson(v)).digest("hex")}`;
+    const records = new SqliteFieldSourceRecordRepo(database, sha);
+    const insRound = database.connection.prepare(
+      `INSERT INTO host_session_rounds (workspace_id, container_key, round_index, root_id, state) VALUES ('workspace-1', 'big-rounds', ?, ?, 'done')`
+    );
+    for (let i = 0; i < 1030; i += 1) insRound.run(i, `root-${i}`);
+    const atSimulLimit = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1", domainId: "big-rounds", authorizedScopes: ["project"], workLimit: 1025
+    });
+    expect(atSimulLimit).toMatchObject({ status: "open", reason: "resource_limited", rowsRead: 1025 });
+    const aboveLimit = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1", domainId: "big-rounds", authorizedScopes: ["project"], workLimit: 5000
+    });
+    expect(aboveLimit).toMatchObject({ status: "open", reason: "container_exceeds_limit", rowsRead: 1025 });
   });
 });
 

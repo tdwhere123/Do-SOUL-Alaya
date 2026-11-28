@@ -49,9 +49,15 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
     api_calls: 0, cache_hits: 0, prompt_tokens: 0, completion_tokens: 0, estimated_usd: 0
   };
   if (path === undefined) return memoryCache(stats);
-  assertNotHeldOut(path);
-  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
-    throw new AlayaError("CONFLICT", `refusing symlink completion cache path: ${path}`);
+  for (const candidate of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
+    assertNotHeldOut(candidate);
+    const entry = lstatSync(candidate, { throwIfNoEntry: false });
+    if (entry?.isSymbolicLink() === true) {
+      throw new AlayaError("CONFLICT", `refusing symlink completion cache path: ${candidate}`);
+    }
+    if (entry !== undefined && !entry.isDirectory() && entry.nlink > 1) {
+      throw new AlayaError("CONFLICT", `refusing hard-linked completion cache path: ${candidate}`);
+    }
   }
   const db = new Database(path);
   db.exec(CREATE_SQL);

@@ -158,54 +158,113 @@ function loadConfig(item: ManifestQaItem): Record<string, unknown> {
   throw new Error(`${item.question_id} missing chain config`);
 }
 
-function assertNoSymlinkTarget(filePath: string, label: string): void {
-  if (lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+function assertNoSymlinkOrHardLinkTarget(filePath: string, label: string): void {
+  const entry = lstatSync(filePath, { throwIfNoEntry: false });
+  if (entry?.isSymbolicLink() === true) {
     throw new AlayaError("CONFLICT", `refusing symlink target for ${label}: ${filePath}`);
   }
+  if (entry !== undefined && !entry.isDirectory() && entry.nlink > 1) {
+    throw new AlayaError("CONFLICT", `refusing hard-linked target for ${label}: ${filePath}`);
+  }
+}
+
+function sameExistingInode(left: string, right: string): boolean {
+  const a = lstatSync(left, { throwIfNoEntry: false });
+  const b = lstatSync(right, { throwIfNoEntry: false });
+  return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
+function cacheSidecarPaths(cacheSqlite: string): readonly string[] {
+  return [cacheSqlite, `${cacheSqlite}-wal`, `${cacheSqlite}-shm`, `${cacheSqlite}-journal`];
 }
 
 function preflightManifestQaPaths(args: ManifestQaArgs): void {
   assertNotHeldOut(args.manifest);
-  assertNoSymlinkTarget(args.manifest, "manifest");
+  assertNoSymlinkOrHardLinkTarget(args.manifest, "manifest");
   assertNotHeldOut(args.out);
-  assertNoSymlinkTarget(args.out, "out directory");
+  if (lstatSync(args.out, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    throw new AlayaError("CONFLICT", `refusing symlink target for out directory: ${args.out}`);
+  }
   refuseOverlap(args.out, args.manifest);
   for (const name of OUTPUT_ARTIFACT_NAMES) {
     const outChild = join(args.out, name);
     assertNotHeldOut(outChild);
-    assertNoSymlinkTarget(outChild, name);
-    if (args.cacheSqlite !== undefined && canonicalPathsOverlap(canonicalPath(args.cacheSqlite), canonicalPath(outChild))) {
-      throw new AlayaError("CONFLICT", `completion cache overlaps output artifact ${name}`);
+    assertNoSymlinkOrHardLinkTarget(outChild, name);
+    if (sameExistingInode(outChild, args.manifest)) {
+      throw new AlayaError("CONFLICT", `output artifact ${name} shares inode with manifest`);
+    }
+    if (args.cacheSqlite !== undefined) {
+      for (const cacheCandidate of cacheSidecarPaths(args.cacheSqlite)) {
+        if (canonicalPathsOverlap(canonicalPath(cacheCandidate), canonicalPath(outChild)) || sameExistingInode(cacheCandidate, outChild)) {
+          throw new AlayaError("CONFLICT", `completion cache overlaps output artifact ${name}`);
+        }
+      }
     }
   }
   if (args.cacheSqlite !== undefined) {
-    assertNotHeldOut(args.cacheSqlite);
-    assertNoSymlinkTarget(args.cacheSqlite, "cache-sqlite");
-    if (canonicalPathsOverlap(canonicalPath(args.cacheSqlite), canonicalPath(args.manifest))) {
-      throw new AlayaError("CONFLICT", "completion cache overlaps manifest path");
+    for (const cacheCandidate of cacheSidecarPaths(args.cacheSqlite)) {
+      assertNotHeldOut(cacheCandidate);
+      assertNoSymlinkOrHardLinkTarget(cacheCandidate, "cache-sqlite");
+      if (canonicalPathsOverlap(canonicalPath(cacheCandidate), canonicalPath(args.manifest)) || sameExistingInode(cacheCandidate, args.manifest)) {
+        throw new AlayaError("CONFLICT", "completion cache overlaps manifest path");
+      }
     }
   }
 }
 
+function collectDeclaredConfigRootPaths(raw: Record<string, unknown>): string[] {
+  const declared: string[] = [];
+  const pushIfString = (v: unknown): void => {
+    if (typeof v === "string" && v.length > 0) declared.push(v);
+  };
+  pushIfString(raw.snapshot_path);
+  pushIfString(raw.consumer_snapshot_path);
+  pushIfString(raw.query_cache_root);
+  pushIfString(raw.correspondence_cache_root);
+  const sourceIndex = asPublicRecord(raw.source_index);
+  pushIfString(sourceIndex?.cache_root);
+  pushIfString(sourceIndex?.preparation_path);
+  pushIfString(asPublicRecord(sourceIndex?.memory)?.cache_root);
+  pushIfString(asPublicRecord(raw.query_workset)?.revision_parent_cache_root);
+  pushIfString(asPublicRecord(raw.correspondence_workset)?.revision_parent_cache_root);
+  if (Array.isArray(raw.correspondence_cache_owners)) {
+    for (const owner of raw.correspondence_cache_owners) {
+      pushIfString(asPublicRecord(owner)?.cache_root);
+    }
+  }
+  return declared;
+}
+
 function collectRawConfigInputPaths(item: ManifestQaItem, raw: Record<string, unknown>): string[] {
   const paths = new Set<string>();
-  if (item.chain_config_path !== undefined) paths.add(item.chain_config_path);
+  if (item.chain_config_path !== undefined) {
+    assertNotHeldOut(item.chain_config_path);
+    paths.add(item.chain_config_path);
+  }
   if (typeof raw.snapshot_path !== "string" || raw.snapshot_path.length === 0) {
     throw new AlayaError("VALIDATION", `${item.question_id} missing snapshot_path`);
   }
-  paths.add(raw.snapshot_path);
-  for (const p of semanticChainCacheInputPaths({ config: raw })) paths.add(p);
+  // Validate every declared config root/file against Held-out BEFORE directory-scanning cache inventory.
+  for (const declaredPath of collectDeclaredConfigRootPaths(raw)) {
+    assertNotHeldOut(declaredPath);
+    paths.add(declaredPath);
+  }
   const sourceIndex = asPublicRecord(raw.source_index);
   if (typeof sourceIndex?.preparation_path === "string" && sourceIndex.preparation_path.length > 0) {
     const prepPath = sourceIndex.preparation_path;
-    paths.add(prepPath);
-    assertNotHeldOut(prepPath);
     if (existsSync(prepPath)) {
       const prep = asPublicRecord(readChainArtifact(prepPath));
-      if (typeof prep?.snapshot_path === "string" && prep.snapshot_path.length > 0) paths.add(prep.snapshot_path);
-      const execRec = asPublicRecord(prep?.execution);
-      if (typeof execRec?.cache_root === "string" && execRec.cache_root.length > 0) paths.add(execRec.cache_root);
+      for (const nested of [prep?.snapshot_path, asPublicRecord(prep?.execution)?.cache_root]) {
+        if (typeof nested === "string" && nested.length > 0) {
+          assertNotHeldOut(nested);
+          paths.add(nested);
+        }
+      }
     }
+  }
+  for (const p of semanticChainCacheInputPaths({ config: raw })) {
+    assertNotHeldOut(p);
+    paths.add(p);
   }
   return [...paths];
 }
@@ -215,8 +274,17 @@ function preflightItemConfigPaths(args: ManifestQaArgs, item: ManifestQaItem): v
   for (const inputPath of collectRawConfigInputPaths(item, raw)) {
     assertNotHeldOut(inputPath);
     refuseOverlap(args.out, inputPath);
-    if (args.cacheSqlite !== undefined && canonicalPathsOverlap(canonicalPath(args.cacheSqlite), canonicalPath(inputPath))) {
-      throw new AlayaError("CONFLICT", `completion cache overlaps input path: ${inputPath}`);
+    for (const name of OUTPUT_ARTIFACT_NAMES) {
+      if (sameExistingInode(join(args.out, name), inputPath)) {
+        throw new AlayaError("CONFLICT", `output artifact ${name} shares inode with input path: ${inputPath}`);
+      }
+    }
+    if (args.cacheSqlite !== undefined) {
+      for (const cacheCandidate of cacheSidecarPaths(args.cacheSqlite)) {
+        if (canonicalPathsOverlap(canonicalPath(cacheCandidate), canonicalPath(inputPath)) || sameExistingInode(cacheCandidate, inputPath)) {
+          throw new AlayaError("CONFLICT", `completion cache overlaps input path: ${inputPath}`);
+        }
+      }
     }
   }
 }
@@ -326,7 +394,7 @@ function writeOutputs(
   for (const [name, content] of entries) {
     const target = join(out, name);
     assertNotHeldOut(target);
-    assertNoSymlinkTarget(target, name);
+    assertNoSymlinkOrHardLinkTarget(target, name);
     writeFileSync(target, content);
   }
 }

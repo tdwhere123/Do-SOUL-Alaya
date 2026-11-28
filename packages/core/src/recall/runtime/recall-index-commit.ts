@@ -298,35 +298,55 @@ export function previewPreparedIndexContinuation(fromIndex: InformationIndex, ca
     : { ...candidateIndex, continuation: nextContinuation };
 }
 
-/** Transfers prepared commit/validation/retention bindings to an updated InformationIndex produced by the observation loop. */
-export function transferPreparedIndexState(fromIndex: InformationIndex, toIndex: InformationIndex): InformationIndex {
-  if (fromIndex === toIndex) return toIndex;
-  const rebind = PREPARED_FIELD_REBIND.get(fromIndex);
+/** Transfers prepared commit/validation/retention bindings with a lossless rollback handle. */
+export function transferPreparedIndexStateWithRollback(
+  fromIndex: InformationIndex,
+  toIndex: InformationIndex
+): Readonly<{ readonly index: InformationIndex; readonly rollback: () => void }> {
+  if (fromIndex === toIndex) return { index: toIndex, rollback: () => {} };
+  const origField = PREPARED_FIELD.get(fromIndex);
+  const origRebind = PREPARED_FIELD_REBIND.get(fromIndex);
+  const origPreview = PREPARED_CONTINUATION_PREVIEW.get(fromIndex);
+  const origPending = PENDING_ISSUE.get(fromIndex);
+  const origValidate = VALIDATE_SOURCE.get(fromIndex);
+  const origBytes = PREPARED_BYTES.get(fromIndex);
+  const origWs = PREPARED_WORKSPACE.get(fromIndex);
+  const origDeadline = PREPARED_DEADLINE.get(fromIndex);
+
   let targetIndex = toIndex;
-  if (rebind !== undefined) {
-    targetIndex = rebind(toIndex);
+  if (origRebind !== undefined) {
+    targetIndex = origRebind(toIndex);
     PREPARED_FIELD.delete(fromIndex);
     PREPARED_FIELD_REBIND.delete(fromIndex);
     PREPARED_CONTINUATION_PREVIEW.delete(fromIndex);
   } else {
-    const field = PREPARED_FIELD.get(fromIndex);
-    if (field !== undefined) { PREPARED_FIELD.set(targetIndex, field); PREPARED_FIELD.delete(fromIndex); }
+    if (origField !== undefined) { PREPARED_FIELD.set(targetIndex, origField); PREPARED_FIELD.delete(fromIndex); }
     PREPARED_CONTINUATION_PREVIEW.delete(fromIndex);
   }
-  const pending = PENDING_ISSUE.get(fromIndex);
-  if (pending !== undefined) { PENDING_ISSUE.set(targetIndex, pending); PENDING_ISSUE.delete(fromIndex); }
-  const validate = VALIDATE_SOURCE.get(fromIndex);
-  if (validate !== undefined) { VALIDATE_SOURCE.set(targetIndex, validate); VALIDATE_SOURCE.delete(fromIndex); }
-  const bytes = PREPARED_BYTES.get(fromIndex);
-  if (bytes !== undefined) {
-    PREPARED_BYTES.set(targetIndex, Math.max(PREPARED_BYTES.get(targetIndex) ?? 0, bytes));
+  if (origPending !== undefined) { PENDING_ISSUE.set(targetIndex, origPending); PENDING_ISSUE.delete(fromIndex); }
+  if (origValidate !== undefined) { VALIDATE_SOURCE.set(targetIndex, origValidate); VALIDATE_SOURCE.delete(fromIndex); }
+  if (origBytes !== undefined) {
+    PREPARED_BYTES.set(targetIndex, Math.max(PREPARED_BYTES.get(targetIndex) ?? 0, origBytes));
     PREPARED_BYTES.delete(fromIndex);
   }
-  const ws = PREPARED_WORKSPACE.get(fromIndex);
-  if (ws !== undefined) { PREPARED_WORKSPACE.set(targetIndex, ws); PREPARED_WORKSPACE.delete(fromIndex); }
-  const deadline = PREPARED_DEADLINE.get(fromIndex);
-  if (deadline !== undefined) { PREPARED_DEADLINE.set(targetIndex, deadline); PREPARED_DEADLINE.delete(fromIndex); }
-  return targetIndex;
+  if (origWs !== undefined) { PREPARED_WORKSPACE.set(targetIndex, origWs); PREPARED_WORKSPACE.delete(fromIndex); }
+  if (origDeadline !== undefined) { PREPARED_DEADLINE.set(targetIndex, origDeadline); PREPARED_DEADLINE.delete(fromIndex); }
+
+  const rollback = (): void => {
+    if (targetIndex.continuation !== null) {
+      recallExecutionRetention.discardStagedCapability(targetIndex.continuation.continuation_id);
+    }
+    releasePreparation(targetIndex);
+    if (origField !== undefined) PREPARED_FIELD.set(fromIndex, origField);
+    if (origRebind !== undefined) PREPARED_FIELD_REBIND.set(fromIndex, origRebind);
+    if (origPreview !== undefined) PREPARED_CONTINUATION_PREVIEW.set(fromIndex, origPreview);
+    if (origPending !== undefined) PENDING_ISSUE.set(fromIndex, origPending);
+    if (origValidate !== undefined) VALIDATE_SOURCE.set(fromIndex, origValidate);
+    if (origBytes !== undefined) PREPARED_BYTES.set(fromIndex, origBytes);
+    if (origWs !== undefined) PREPARED_WORKSPACE.set(fromIndex, origWs);
+    if (origDeadline !== undefined) PREPARED_DEADLINE.set(fromIndex, origDeadline);
+  };
+  return { index: targetIndex, rollback };
 }
 
 export function commitIssuedDelivery(input: Readonly<{

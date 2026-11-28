@@ -2,7 +2,9 @@ import { performance } from "node:perf_hooks";
 import {
   SourceSemanticResourceLedger,
   indexEntryCacheKey,
+  projectCompactRecallResponse,
   projectPassageRecallResponse,
+  renderPassageRecallText,
   type BoundedActiveConstraintsResult,
   type DeliveryStageTimingsMs,
   type GapLegalAction,
@@ -30,8 +32,9 @@ import {
 } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
+import { passageEnrichmentRowCharge } from "./passage-match-budget.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation, transferPreparedIndexState } from "./recall-index-commit.js";
+import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, framingReserve } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
@@ -84,31 +87,56 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const effectiveDeliveryIdFor = (idx: InformationIndex): string =>
     (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, idx) : issuedDeliveryIdOf(idx)) ?? deliveryId;
 
-  const runEval = (): VerifiedDecodedDelivery => {
-    const wire = buildWireForAssembly(currentIndex, currentPreviews, currentMetadata, currentSurface, budget.max_total_tokens, effectiveDeliveryIdFor(currentIndex), input.governance);
-    const projectionOpts = buildProjectionOpts(currentEnrichment, currentSurface);
+  const evaluateCandidateDelivery = (
+    idx: InformationIndex,
+    previews: ReadonlyMap<string, string>,
+    metadata: Readonly<Record<string, RecallSourceMetadata>>,
+    enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined,
+    surface: ObserverMemberIndexSurface | undefined,
+    selectedRoots: readonly string[],
+    candCount: number,
+    diag: typeof selectionDiagnostics,
+    updateCert: boolean
+  ): VerifiedDecodedDelivery => {
+    const wire = buildWireForAssembly(idx, previews, metadata, surface, budget.max_total_tokens, effectiveDeliveryIdFor(idx), input.governance);
+    const projectionOpts = buildProjectionOpts(enrichment, surface);
     const passage = input.response_view === "passage" ? projectPassageRecallResponse(wire, projectionOpts) : undefined;
+    const compact = input.response_view === "compact" ? projectCompactRecallResponse(wire) : undefined;
+    const deliveredPayload = compact ?? passage ?? wire;
     const buildVerifyInput = (cert: ScopeCertificate | undefined, manifestVerified?: boolean) => ({
       wire: passage ?? wire,
       ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
-      workspace_id: input.workspace_id, request_digest: requestDigest, snapshot_id: currentIndex.snapshot_id,
+      workspace_id: input.workspace_id, request_digest: requestDigest, snapshot_id: idx.snapshot_id,
       program_kind: input.enumeration_policy ?? "native_query", selector_mode: baseTask.mode,
-      ...(selectionDiagnostics?.anytime_bounds === undefined ? {} : { anytime_bounds: selectionDiagnostics.anytime_bounds }),
-      candidate_count: Math.max(pool.byRoot.size, selectionDiagnostics?.candidate_count ?? currentIndex.entries.length),
-      selected_roots: selectedRootIds,
+      ...(diag?.anytime_bounds === undefined ? {} : { anytime_bounds: diag.anytime_bounds }),
+      candidate_count: Math.max(pool.byRoot.size, candCount),
+      selected_roots: selectedRoots,
       task_evidence: { ...baseTask, session, ...(cert === undefined ? {} : { scope_certificate: cert }) },
       ...(manifestVerified === undefined ? {} : { container_manifest_verified: manifestVerified }),
-      stage_timings_ms: buildStageTimings(cost.snapshot(), selectionDiagnostics?.select_ms ?? 0),
+      stage_timings_ms: buildStageTimings(cost.snapshot(), diag?.select_ms ?? 0),
       resource_vector: buildResourceVector(input, budget, cost, session.steps_taken)
     });
-    const baseEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert));
-    if (baseTask.contract.declared_scope.scope_kind !== "frozen_authorized_subset" || manifest === undefined) return baseEval;
-    verifiedCert = buildVerifiedContainerScopeCertificate({
-      contract: baseTask.contract, manifestStatus: manifest.status, manifestPins: manifest.pins,
-      pendingRoundCount: manifest.pendingRoundCount, exposures: baseEval.exposures, observations: baseTask.observations, checkedThroughIso: input.as_of
-    });
-    return verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert, manifest.status === "verified_complete"));
+    let rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert));
+    if (baseTask.contract.declared_scope.scope_kind === "frozen_authorized_subset" && manifest !== undefined) {
+      const nextCert = buildVerifiedContainerScopeCertificate({
+        contract: baseTask.contract, manifestStatus: manifest.status, manifestPins: manifest.pins,
+        pendingRoundCount: manifest.pendingRoundCount, exposures: rawEval.exposures, observations: baseTask.observations, checkedThroughIso: input.as_of
+      });
+      if (updateCert) verifiedCert = nextCert;
+      rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(nextCert, manifest.status === "verified_complete"));
+    }
+    let receipt = reconcileAttachedReceiptWireBudget(deliveredPayload, rawEval.receipt, budget.max_encoded_bytes);
+    if (passage !== undefined && receipt.within_wire_budget && !fitsPassageHandlerEnvelope(wire, passage, surface, enrichment, receipt, budget)) {
+      receipt = { ...receipt, within_wire_budget: false };
+    }
+    return { ...rawEval, receipt };
   };
+
+  const runEval = (): VerifiedDecodedDelivery =>
+    evaluateCandidateDelivery(
+      currentIndex, currentPreviews, currentMetadata, currentEnrichment, currentSurface,
+      selectedRootIds, selectionDiagnostics?.candidate_count ?? currentIndex.entries.length, selectionDiagnostics, true
+    );
 
   const captureCheckpoint = () => ({
     index: currentIndex, previews: new Map(currentPreviews), metadata: { ...currentMetadata },
@@ -138,9 +166,16 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     let repackWork = 0;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
       const repacked = repackWithAcquiredCandidates({
-        input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds, acquiredRoots: stepOutcome.addedRootIds,
-        budget, nonSourceEntries: pool.nonSourceEntries, deliveryId, ...(pendingRequestDigest === undefined ? {} : { pendingRequestDigest }),
-        cost, requestDigest, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {})
+        input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds,
+        budget, nonSourceEntries: pool.nonSourceEntries,
+        cost, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
+        fitCandidate: (trial, selected) => {
+          const trialSurface = refreshMemberSurface(input, trial.index);
+          return evaluateCandidateDelivery(
+            trial.index, trial.previews, trial.metadata, trial.enrichment, trialSurface,
+            selected, pool.byRoot.size, undefined, false
+          ).receipt.within_wire_budget;
+        }
       });
       repackWork = repacked.spentWork;
       if (repacked.retainIncumbentBackup) restorePoolByRoot(pool.byRoot, stepBackup.poolByRoot);
@@ -166,8 +201,14 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       restoreCheckpoint(initialCheckpoint, false);
       latestEval = runEval();
     } else {
-      currentIndex = transferPreparedIndexState(initialIndex, currentIndex);
+      const transferred = transferPreparedIndexStateWithRollback(initialIndex, currentIndex);
+      currentIndex = transferred.index;
       latestEval = runEval();
+      if (initialFitsBudget && !latestEval.receipt.within_wire_budget) {
+        transferred.rollback();
+        restoreCheckpoint(initialCheckpoint, false);
+        latestEval = runEval();
+      }
     }
   }
   attachIndexSurfaces(currentIndex, currentPreviews, currentMetadata, currentEnrichment);
@@ -331,16 +372,15 @@ function refreshMemberSurface(input: ConditionalFieldRecallRequest, index: Infor
 function repackWithAcquiredCandidates(params: Readonly<{
   input: ConditionalFieldRecallRequest; baseTask: RecallTaskEvidenceContext; originIndex: InformationIndex; baseIndex: InformationIndex;
   pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>;
-  incumbentRoots: readonly string[]; acquiredRoots: readonly string[];
+  incumbentRoots: readonly string[];
   budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>;
-  nonSourceEntries: readonly IndexEntry[]; deliveryId: string;
-  pendingRequestDigest?: string;
+  nonSourceEntries: readonly IndexEntry[];
   cost: RequestCostLedger;
-  requestDigest: string;
   finalizationReserve: number;
   manifestPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
+  fitCandidate: (trial: ReturnType<typeof assembleCandidateIndex>, selectedRootIds: readonly string[]) => boolean;
 }>) {
-  const { input, baseTask, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, deliveryId, pendingRequestDigest, cost, requestDigest, finalizationReserve, manifestPins } = params;
+  const { input, baseTask, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, cost, finalizationReserve, manifestPins, fitCandidate } = params;
   const maxSourceSlots = Math.max(0, input.budget.page_budget - nonSourceEntries.length);
   const remainingWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, finalizationReserve)));
   if (maxSourceSlots === 0 || remainingWork < 2) {
@@ -385,43 +425,16 @@ function repackWithAcquiredCandidates(params: Readonly<{
       const assemblyWork = Math.max(1, selected.length);
       if (repackMeter.work < assemblyWork) return false;
       repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
-      const trial = assembleCandidateIndex(originIndex, baseIndex, pool, selected.map((c) => c.root_id), nonSourceEntries);
-      const trialSurface = refreshMemberSurface(input, trial.index);
-      const trialDeliveryId = (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, trial.index) : issuedDeliveryIdOf(trial.index)) ?? deliveryId;
-      const wire = buildWireForAssembly(trial.index, trial.previews, trial.metadata, trialSurface, budget.max_total_tokens, trialDeliveryId, input.governance);
-      const projectionOpts = buildProjectionOpts(trial.enrichment, trialSurface);
-      let passage: SoulRecallPassageResponse | undefined;
-      if (input.response_view === "passage") {
-        try { passage = projectPassageRecallResponse(wire, projectionOpts); }
-        catch { return false; }
-      }
-      const trialPayload = passage ?? wire;
-      const verifyWork = Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(trialPayload), "utf8") / 4096));
+      const selectedRoots = selected.map((c) => c.root_id);
+      const trial = assembleCandidateIndex(originIndex, baseIndex, pool, selectedRoots, nonSourceEntries);
+      const verifyWork = Math.max(1, selectedRoots.length + 1);
       if (repackMeter.work < verifyWork) {
         if (repackMeter.work > 0) repackMeter.charge(repackMeter.work, 0, "repack fit_pack exhausted");
         return false;
       }
       repackMeter.charge(verifyWork, 0, "repack fit_pack receipt verification");
-      const trialReceipt = verifyFinalRecallDeliveryReceipt({
-        payload: trialPayload,
-        companionWire: wire,
-        ...(passage === undefined ? {} : { companionProjectionOptions: projectionOpts }),
-        workspaceId: input.workspace_id,
-        snapshotId: trial.index.snapshot_id,
-        taskEvidence: baseTask,
-        priorReceipt: {
-          request_digest: requestDigest,
-          program_kind: input.enumeration_policy ?? "native_query",
-          selector_mode: baseTask.mode,
-          candidate_count: candidates.length,
-          selected_roots: selected.map((c) => c.root_id)
-        },
-        maxEncodedBytes: budget.max_encoded_bytes,
-        maxTotalTokens: budget.max_total_tokens,
-        pageBudget: input.budget.page_budget,
-        providerCalls: input.prepared_query?.receipt.external_api_attempts ?? 0
-      });
-      return trialReceipt.within_wire_budget;
+      try { return fitCandidate(trial, selectedRoots); }
+      catch { return false; }
     },
     meter: repackMeter
   });
@@ -440,6 +453,30 @@ function repackWithAcquiredCandidates(params: Readonly<{
     spentWork: repackMeter.spentWork,
     retainIncumbentBackup
   };
+}
+
+function fitsPassageHandlerEnvelope(
+  wire: SoulMemorySearchResponseWire,
+  passage: SoulRecallPassageResponse,
+  surface: ObserverMemberIndexSurface | undefined,
+  enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined,
+  receipt: TaskDeliveryReceipt,
+  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>
+): boolean {
+  const envelope = { ...passage, task_delivery_receipt: receipt };
+  if (Buffer.byteLength(renderPassageRecallText(envelope), "utf8") > budget.max_encoded_bytes) return false;
+  if (enrichment !== undefined) {
+    const baseUsedRowBytes = wire.results.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
+    const remainingRowBytes = Math.max(0, budget.max_total_tokens - baseUsedRowBytes);
+    const enrichCharge = passageEnrichmentRowCharge({
+      enrichment,
+      jsonBytes: Buffer.byteLength(JSON.stringify(passage), "utf8"),
+      projectBaselineJsonBytes: (addressOnly) =>
+        Buffer.byteLength(JSON.stringify(projectPassageRecallResponse(wire, buildProjectionOpts(addressOnly, surface))), "utf8")
+    });
+    if (enrichCharge > remainingRowBytes) return false;
+  }
+  return true;
 }
 
 function assembleCandidateIndex(

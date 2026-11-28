@@ -923,6 +923,32 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         expect(receipt.resource_vector.wire_bytes).toBe(serializedBytes);
         expect(serializedBytes).toBeLessThanOrEqual(receipt.resource_vector.max_encoded_bytes);
         expect(renderedBytes).toBeLessThanOrEqual(receipt.resource_vector.max_encoded_bytes);
+
+        // Multi-step observation repack also checks attached receipt + rendered passage envelope and rolls back if tight max_encoded_bytes would overflow
+        const steppedRaw = await callSoulRecall(client, {
+          ...capableRecallConsumerDeclaration(),
+          query: "Anchor project spend 45 EUR",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 2,
+          response_view: "passage",
+          task_evidence: {
+            mode: "select",
+            contract: makeContract({
+              task_revision: "rev-budget-2",
+              objective: { kind: "exact_count" },
+              declared_scope: { domain_id: "budget-domain", scope_kind: "open_corpus" },
+              query_tokens: ["Anchor", "project", "spend", "unopened_token"]
+            }),
+            observations: [obs1],
+            max_observation_steps: 2
+          }
+        }, getLastErr);
+        const steppedParsed = SoulRecallPassageResponseSchema.parse(steppedRaw);
+        const steppedBytes = Buffer.byteLength(JSON.stringify(steppedParsed), "utf8");
+        expect(steppedParsed.task_delivery_receipt!.within_wire_budget).toBe(true);
+        expect(steppedParsed.task_delivery_receipt!.resource_vector.wire_bytes).toBe(steppedBytes);
       });
     });
   }, 30_000);

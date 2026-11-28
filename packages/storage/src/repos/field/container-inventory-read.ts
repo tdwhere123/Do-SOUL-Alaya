@@ -72,10 +72,10 @@ export function readContainerInventoryManifest(
       "host session container round"
     );
     rowsRead += roundRows.length;
+    if (rowsRead >= maxWork) return fail("open", "resource_limited");
     if (roundRows.length > 1024) return fail("open", "container_exceeds_limit");
 
     if (roundRows.length > 0) {
-      if (rowsRead >= maxWork) return fail("open", "resource_limited");
       const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
       if (pendingCount > 0) return fail("open", "pending_container_rounds", pendingCount);
       if (roundRows.some((r) => r.state !== "done")) return fail("open", "erased_or_incomplete_container_round");
@@ -94,9 +94,9 @@ export function readContainerInventoryManifest(
       "container source id"
     );
     rowsRead += prefixRows.length;
+    if (rowsRead >= maxWork) return fail("open", "resource_limited");
     if (prefixRows.length > 1024) return fail("open", "container_exceeds_limit");
     if (prefixRows.length > 0) {
-      if (rowsRead >= maxWork) return fail("open", "resource_limited");
       const currentIds: string[] = [];
       for (const { source_id } of prefixRows) {
         if (rowsRead + 1 > maxWork) return fail("open", "resource_limited");

@@ -65,6 +65,9 @@ export class RecallExecutionRetention {
     }
     this.unattachedCapabilities.set(continuationId, capability);
   }
+  discardStagedCapability(continuationId: string): void {
+    this.unattachedCapabilities.delete(continuationId);
+  }
   capabilityFor(continuationId: string): string | undefined {
     this.sweep();
     const retained = this.capabilitiesById.get(continuationId);

@@ -162,6 +162,13 @@ function summarizeComponents(
   const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
   const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
   const latestCutoffIso = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  const startsAfterLatestCutoff = (obs: GroundedObservation): boolean => {
+    if (latestCutoffIso === undefined) return false;
+    const startIso = obs.temporal_reading.kind === "interval"
+      ? obs.temporal_reading.start_iso
+      : resolveEffectiveObservationInstant(obs);
+    return startIso !== undefined && (compareObservationInstants(startIso, latestCutoffIso) ?? 0) > 0;
+  };
   const completedByLatestCutoff = (obs: GroundedObservation): boolean => {
     if (latestCutoffIso === undefined) return true;
     const endIso = obs.temporal_reading.kind === "interval"
@@ -175,8 +182,18 @@ function summarizeComponents(
     !hasUnanchoredSupersession(obs, byId.get(obs.supersedes_observation_id)) ? [obs.supersedes_observation_id] : []));
   const components: RelationalComponent[] = [], disqualified: DisqualifiedMentionSummary[] = [];
   partitionObservationsByEquality(observations, eqEdges).forEach((group, index) => {
-    const evaluation = evaluateComponentQualifications(group, eqEdges, diffEdges, contract, ctx, []);
     for (const obs of group) {
+      if (!startsAfterLatestCutoff(obs)) continue;
+      const verifiedQuote = quoteFor(obs);
+      disqualified.push({
+        observation_id: obs.observation_id, canonical_key: obs.canonical_key ?? verifiedQuote.slice(0, 64),
+        speaker: speakerFor(obs), reason: "outside_temporal_window", verbatim_quote: verifiedQuote.slice(0, 180)
+      });
+    }
+    const inHorizonGroup = group.filter((obs) => !startsAfterLatestCutoff(obs));
+    if (inHorizonGroup.length === 0) return;
+    const evaluation = evaluateComponentQualifications(inHorizonGroup, eqEdges, diffEdges, contract, ctx, []);
+    for (const obs of inHorizonGroup) {
       if (qualifications.get(obs) !== "false" && evaluation.qualification !== "false") continue;
       const verifiedQuote = quoteFor(obs);
       disqualified.push({
@@ -187,9 +204,9 @@ function summarizeComponents(
       });
     }
     if (evaluation.qualification === "false") return;
-    const viable = group.filter((obs) => qualifications.get(obs) !== "false");
+    const viable = inHorizonGroup.filter((obs) => qualifications.get(obs) !== "false");
     if (viable.length === 0) return;
-    const confirmed = viable.filter((obs) => qualifications.get(obs) === "true");
+    const confirmed = viable.filter((obs) => qualifications.get(obs) === "true" && completedByLatestCutoff(obs));
     const pool = confirmed.length > 0 ? confirmed : viable;
     const representative = selectRepresentative(pool, superseded, latestCutoffIso);
     const mergedBindings = mergeConsistentBindings(viable);
@@ -198,7 +215,8 @@ function summarizeComponents(
       (goal.required_bindings?.domain_scope !== undefined && readJoinDomainValue(mergedBindings, "domain_scope") === undefined) ||
       (goal.output_vars ?? []).some((key) => readJoinDomainValue(mergedBindings, key) === undefined)
     );
-    const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingRequiredScopeOrOutput
+    const straddlingOnly = evaluation.qualification === "true" && confirmed.length === 0;
+    const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingRequiredScopeOrOutput || straddlingOnly
       ? "unknown" : evaluation.qualification;
     const summary: SynthesizedComponentSummary = {
       component_id: `C${index + 1}`, canonical_key: evaluation.canonical_key, qualification,

@@ -217,7 +217,7 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     const res = await service.recall({
       workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
       policyOverride: capPolicy, pageBudget: 2, result_kind_view: "source_only",
-      delivery_budget: { max_total_tokens: 5000, max_encoded_bytes: 8700 },
+      delivery_budget: { max_total_tokens: 5000, max_encoded_bytes: 9000 },
       task_evidence: { mode: "select", contract, observations: [obs1, obs2], difference_edges: [diff] },
       ...capableRecallConsumerDeclaration()
     } as Parameters<RecallService["recall"]>[0]);
@@ -226,7 +226,8 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     expect(committedRoots.length).toBe(1);
     expect(receipt.selected_roots).toEqual(committedRoots);
     expect(receipt.within_wire_budget).toBe(true);
-    expect(receipt.resource_vector.wire_bytes).toBeLessThanOrEqual(8700);
+    expect(receipt.resource_vector.wire_bytes).toBeGreaterThan(8000);
+    expect(receipt.resource_vector.wire_bytes).toBeLessThanOrEqual(9000);
     expect(receipt.anytime_bounds!.lower_bound_L).toBe(1);
     expect(receipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(receipt.anytime_bounds!.upper_bound_U);
   });
