@@ -14,6 +14,28 @@ const QUOTE_BYTES = 24;
 const MAX_CONTAINER_MEMBERS = 1024;
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+export const PREFIX_FIRST_RANGE_SQL = `
+  WITH _lim(max_payload_bytes) AS (VALUES (?))
+  SELECT
+    CASE WHEN COALESCE(octet_length(source_records.source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
+      THEN CAST(source_records.source_id AS BLOB) END AS source_id_blob,
+    COALESCE(octet_length(source_records.source_id), 0) AS payload_bytes
+  FROM source_records INDEXED BY idx_source_records_current
+  WHERE source_records.workspace_id = ? AND source_records.source_id >= ? AND source_records.source_id < ?
+  ORDER BY source_records.source_id ASC, ${CURRENT_ORDER} LIMIT 1
+`;
+
+export const PREFIX_NEXT_RANGE_SQL = `
+  WITH _lim(max_payload_bytes) AS (VALUES (?))
+  SELECT
+    CASE WHEN COALESCE(octet_length(source_records.source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
+      THEN CAST(source_records.source_id AS BLOB) END AS source_id_blob,
+    COALESCE(octet_length(source_records.source_id), 0) AS payload_bytes
+  FROM source_records INDEXED BY idx_source_records_current
+  WHERE source_records.workspace_id = ? AND source_records.source_id > ? AND source_records.source_id < ?
+  ORDER BY source_records.source_id ASC, ${CURRENT_ORDER} LIMIT 1
+`;
+
 export type ContainerManifestReadInput = Readonly<{
   readonly workspaceId: string;
   readonly domainId: string;
@@ -107,6 +129,10 @@ export function readContainerInventoryManifest(
       WHERE workspace_id = ? AND container_key = ? AND round_index > ?
       ORDER BY round_index ASC LIMIT 1
     `);
+    const unboundMessageStmt = cachedReadStatement(database, `
+      SELECT erased FROM host_session_messages INDEXED BY idx_host_session_messages_round
+      WHERE workspace_id = ? AND container_key = ? AND round_index IS NULL LIMIT 1
+    `);
 
     const roundRows: { root_id: string; state: string }[] = [];
     let lastRoundIndex: number | undefined;
@@ -139,6 +165,21 @@ export function readContainerInventoryManifest(
     }
     if (roundRows.length > MAX_CONTAINER_MEMBERS) return fail("open", "container_exceeds_limit");
 
+    // Check for any unpaired trailing or erased unbound host-session message before certifying or falling through.
+    if (rowsRead >= maxWork || maxBytes - bytesRead < QUOTE_BYTES) {
+      return fail("open", "resource_limited");
+    }
+    const unboundMsg = unboundMessageStmt.get(workspaceId, domainId) as { erased?: number } | undefined;
+    if (unboundMsg !== undefined) {
+      rowsRead += 1;
+      bytesRead += QUOTE_BYTES;
+      const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
+      if (unboundMsg.erased === 1) {
+        return fail("open", "erased_or_incomplete_container_round", pendingCount);
+      }
+      return fail("open", "pending_container_rounds", pendingCount + 1);
+    }
+
     if (roundRows.length > 0) {
       const pendingCount = roundRows.filter((r) => r.state === "pending" || r.state === "erased_pending").length;
       if (pendingCount > 0) return fail("open", "pending_container_rounds", pendingCount);
@@ -152,33 +193,15 @@ export function readContainerInventoryManifest(
     const exactPrefixStmt = cachedReadStatement(database, `
       WITH _lim(max_payload_bytes) AS (VALUES (?))
       SELECT
-        CASE WHEN COALESCE(octet_length(source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
-          THEN CAST(source_id AS BLOB) END AS source_id,
-        COALESCE(octet_length(source_id), 0) AS payload_bytes
+        CASE WHEN COALESCE(octet_length(source_records.source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
+          THEN CAST(source_records.source_id AS BLOB) END AS source_id_blob,
+        COALESCE(octet_length(source_records.source_id), 0) AS payload_bytes
       FROM source_records INDEXED BY idx_source_records_current
-      WHERE workspace_id = ? AND source_id = ?
+      WHERE source_records.workspace_id = ? AND source_records.source_id = ?
       ORDER BY ${CURRENT_ORDER} LIMIT 1
     `);
-    const firstPrefixStmt = cachedReadStatement(database, `
-      WITH _lim(max_payload_bytes) AS (VALUES (?))
-      SELECT
-        CASE WHEN COALESCE(octet_length(source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
-          THEN CAST(source_id AS BLOB) END AS source_id,
-        COALESCE(octet_length(source_id), 0) AS payload_bytes
-      FROM source_records INDEXED BY idx_source_records_current
-      WHERE workspace_id = ? AND source_id >= ? AND source_id < ?
-      ORDER BY source_id ASC, ${CURRENT_ORDER} LIMIT 1
-    `);
-    const nextPrefixStmt = cachedReadStatement(database, `
-      WITH _lim(max_payload_bytes) AS (VALUES (?))
-      SELECT
-        CASE WHEN COALESCE(octet_length(source_id), 0) <= (SELECT max_payload_bytes FROM _lim)
-          THEN CAST(source_id AS BLOB) END AS source_id,
-        COALESCE(octet_length(source_id), 0) AS payload_bytes
-      FROM source_records INDEXED BY idx_source_records_current
-      WHERE workspace_id = ? AND source_id > ? AND source_id < ?
-      ORDER BY source_id ASC, ${CURRENT_ORDER} LIMIT 1
-    `);
+    const firstPrefixStmt = cachedReadStatement(database, PREFIX_FIRST_RANGE_SQL);
+    const nextPrefixStmt = cachedReadStatement(database, PREFIX_NEXT_RANGE_SQL);
 
     const sourceIds: string[] = [];
     const consumePrefixSeek = (raw: Record<string, unknown> | undefined): "empty" | "ok" | "limited" => {
@@ -186,7 +209,7 @@ export function readContainerInventoryManifest(
       rowsRead += 1;
       const admissiblePayload = Number.isFinite(maxBytes) ? Math.max(0, maxBytes - bytesRead - QUOTE_BYTES) : METADATA_MAX;
       const payloadBytes = typeof raw.payload_bytes === "number" ? raw.payload_bytes : undefined;
-      const sourceId = decodeBlobText(raw.source_id);
+      const sourceId = decodeBlobText(raw.source_id_blob);
       if (payloadBytes === undefined || payloadBytes > admissiblePayload || typeof sourceId !== "string") {
         bytesRead += QUOTE_BYTES;
         return "limited";
@@ -262,7 +285,8 @@ function verifyBoundedMembers(
       `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
       (${metaSize}) AS metadata_bytes,
       typeof(source_body) = 'text' AS retained,
-      CASE WHEN typeof(source_body) = 'text' THEN COALESCE(retained_content_bytes, octet_length(source_body)) ELSE NULL END AS body_bytes,
+      CASE WHEN typeof(source_body) = 'text' AND typeof(retained_content_bytes) = 'integer' AND retained_content_bytes = octet_length(source_body)
+           THEN retained_content_bytes ELSE NULL END AS body_bytes,
       CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN (
         SELECT current.record_id = source_records.record_id FROM source_records current INDEXED BY idx_source_records_current
         WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
@@ -275,7 +299,8 @@ function verifyBoundedMembers(
       `CASE WHEN (${metaSize}) <= (SELECT max_bytes FROM _lim) THEN ${boundedExpr(value(col))} END AS ${col}`).join(", ")},
       (${metaSize}) AS metadata_bytes,
       typeof(source_body) = 'text' AS retained,
-      CASE WHEN typeof(source_body) = 'text' THEN COALESCE(retained_content_bytes, octet_length(source_body)) ELSE NULL END AS body_bytes,
+      CASE WHEN typeof(source_body) = 'text' AND typeof(retained_content_bytes) = 'integer' AND retained_content_bytes = octet_length(source_body)
+           THEN retained_content_bytes ELSE NULL END AS body_bytes,
       1 AS is_current
     FROM source_records INDEXED BY idx_source_records_current
     WHERE source_records.workspace_id = ? AND source_records.source_id = ?
@@ -308,7 +333,7 @@ function verifyBoundedMembers(
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "resource_limited" };
     }
     bytesRead += measuredMeta + QUOTE_BYTES;
-    if (raw.retained !== 1 || typeof raw.body_bytes !== "number" || raw.body_bytes < 0) {
+    if (raw.retained !== 1 || typeof raw.body_bytes !== "number" || !Number.isSafeInteger(raw.body_bytes) || raw.body_bytes < 0) {
       return { status: "open", domainId, pins: [], pendingRoundCount: 0, rowsRead, bytesRead, reason: "missing_or_erased_container_member" };
     }
     if (raw.is_current !== 1) {

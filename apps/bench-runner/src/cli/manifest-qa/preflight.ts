@@ -36,7 +36,8 @@ export const OUTPUT_ARTIFACT_NAMES = [
   "receipts.jsonl",
   "summary.json",
   "_scratch_snapshots",
-  "_sessions"
+  "_sessions",
+  ".manifest-qa.lock"
 ] as const;
 
 type AdmittedPreparationArtifact = AdmittedRegularFile & Readonly<{
@@ -92,9 +93,21 @@ export function closeAllOpenSnapshots(openSnapshots: Map<string, OpenAdmittedReg
 }
 
 export function prepareContainedScratchDirectory(boundOut: string, scratch: string): void {
-  ensureContainedPhysicalDirectory(boundOut, scratch, "_scratch_snapshots", true);
-  if (readdirSync(scratch).length > 0) {
-    throw new AlayaError("CONFLICT", `refusing non-empty pre-existing _scratch_snapshots directory: ${scratch}`);
+  assertNotHeldOut(scratch);
+  const preExisting = lstatSync(scratch, { throwIfNoEntry: false });
+  if (preExisting !== undefined) {
+    throw new AlayaError("CONFLICT", `refusing pre-existing _scratch_snapshots entry: ${scratch}`);
+  }
+  try {
+    mkdirSync(scratch, { recursive: false, mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
+      throw new AlayaError("CONFLICT", `concurrent or pre-existing _scratch_snapshots claim refused: ${scratch}`);
+    }
+    throw error;
+  }
+  if (!isKernelPhysicalNamedPath(scratch) || !isKernelContainedPath(boundOut, scratch)) {
+    throw new AlayaError("CONFLICT", `refusing uncontained directory for _scratch_snapshots: ${scratch}`);
   }
 }
 

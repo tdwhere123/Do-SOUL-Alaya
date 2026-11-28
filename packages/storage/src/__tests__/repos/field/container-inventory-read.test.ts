@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ScopeInventoryPin } from "@do-soul/alaya-protocol";
 import type { StorageDatabase } from "../../../sqlite/db.js";
 import { SqliteFieldSourceRecordRepo } from "../../../repos/field/source-repo.js";
-import { readContainerInventoryManifest } from "../../../repos/field/container-inventory-read.js";
+import {
+  PREFIX_FIRST_RANGE_SQL,
+  PREFIX_NEXT_RANGE_SQL,
+  readContainerInventoryManifest
+} from "../../../repos/field/container-inventory-read.js";
 import { fieldSha256, hashedRecord, openFieldDatabase } from "./field-contract-fixture.js";
 
 const databases: StorageDatabase[] = [];
@@ -208,5 +212,50 @@ describe("container inventory manifest verification", () => {
     expect(boundedRange.status).toBe("verified_complete");
     expect(boundedRange.pins).toEqual([pinForRecord(targetRec)]);
     expect(boundedRange.rowsRead).toBe(2);
+
+    // Prefix range cursor query plans use covering index order directly without TEMP B-TREE sorting
+    for (const sql of [PREFIX_FIRST_RANGE_SQL, PREFIX_NEXT_RANGE_SQL]) {
+      const plan = database.connection.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(1024, "workspace-1", "mmm-target:", "mmm-target;") as { detail: string }[];
+      expect(plan.some((p) => p.detail.includes("TEMP B-TREE"))).toBe(false);
+      expect(plan.some((p) => p.detail.includes("idx_source_records_current"))).toBe(true);
+    }
+
+    // Invalid or mismatched retained_content_bytes (float or stale integer) fails open on both sources and roots paths
+    const badLenRec = records.insert({ ...hashedRecord("workspace-1", "seven77", "bad-len:0"), scope_class: "project" });
+    database.connection.prepare("INSERT INTO host_session_rounds (workspace_id, container_key, round_index, root_id, state) VALUES ('workspace-1', 'bad-len-rounds', 0, ?, 'done')").run(badLenRec.record_id);
+    for (const badVal of [1.5, 3]) {
+      database.connection.prepare("UPDATE source_records SET retained_content_bytes = ? WHERE workspace_id = 'workspace-1' AND record_id = ?").run(badVal, badLenRec.record_id);
+      expect(readContainerInventoryManifest(database, records, {
+        workspaceId: "workspace-1",
+        domainId: "bad-len",
+        authorizedScopes: ["project"]
+      }).status).toBe("open");
+      expect(readContainerInventoryManifest(database, records, {
+        workspaceId: "workspace-1",
+        domainId: "bad-len-rounds",
+        authorizedScopes: ["project"]
+      }).status).toBe("open");
+    }
+
+    // Unpaired trailing host_session_messages row (round_index IS NULL) keeps host-session container open with pendingRoundCount: 1
+    const closedRoundRoot = records.insert({ ...hashedRecord("workspace-1", "closed turn", "host-session:tail-conv:r0"), scope_class: "project" });
+    database.connection.prepare(
+      "INSERT INTO host_session_rounds (workspace_id, container_key, round_index, root_id, state) VALUES ('workspace-1', 'tail-conv', 0, ?, 'done')"
+    ).run(closedRoundRoot.record_id);
+    database.connection.prepare(
+      `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+       VALUES ('workspace-1', 'tail-conv', 'msg-tail', 1, 'session', 'tail-conv', 'user', 'complete', 'original_bytes', NULL, 'd', 'run-1', 'test', '2026-01-01T00:00:00.000Z', 'trailing user question', NULL, NULL)`
+    ).run();
+    const withUnboundTail = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1",
+      domainId: "tail-conv",
+      authorizedScopes: ["project"]
+    });
+    expect(withUnboundTail).toMatchObject({
+      status: "open",
+      pins: [],
+      pendingRoundCount: 1,
+      reason: "pending_container_rounds"
+    });
   });
 });

@@ -28,6 +28,9 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
   const openSnapshots = new Map<string, OpenAdmittedRegularFile>();
   let cache: CompletionCache | undefined;
   let boundOut: string | undefined;
+  let lockPath: string | undefined;
+  let lockFd: number | undefined;
+  let lockIno: { readonly dev: number; readonly ino: number } | undefined;
   let scratch: string | undefined;
   let scratchOwned = false;
   let outputsReady = false;
@@ -39,6 +42,10 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
     const judgeCfg = resolveQaJudgeChatConfig();
     boundOut = admitted.boundOut;
     ensureContainedPhysicalDirectory(boundOut, boundOut, "out", false);
+    const claimed = acquireExclusiveOutLock(boundOut);
+    lockPath = claimed.lockPath;
+    lockFd = claimed.fd;
+    lockIno = { dev: claimed.dev, ino: claimed.ino };
     const scratchPath = join(boundOut, "_scratch_snapshots");
     const sessionsRoot = join(boundOut, "_sessions");
     prepareContainedScratchDirectory(boundOut, scratchPath);
@@ -77,16 +84,73 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
       }
     } finally {
       cache?.close();
-      if (scratchOwned && boundOut !== undefined && scratch !== undefined) {
-        const scratchEntry = lstatSync(scratch, { throwIfNoEntry: false });
-        if (scratchEntry?.isDirectory() === true && !scratchEntry.isSymbolicLink() &&
-            isKernelPhysicalNamedPath(scratch) && isKernelContainedPath(boundOut, scratch)) {
-          rmSync(scratch, { recursive: true, force: true });
+      try {
+        if (scratchOwned && boundOut !== undefined && scratch !== undefined) {
+          const scratchEntry = lstatSync(scratch, { throwIfNoEntry: false });
+          if (scratchEntry?.isDirectory() === true && !scratchEntry.isSymbolicLink() &&
+              isKernelPhysicalNamedPath(scratch) && isKernelContainedPath(boundOut, scratch)) {
+            rmSync(scratch, { recursive: true, force: true });
+          }
         }
+      } finally {
+        releaseExclusiveOutLock(boundOut, lockPath, lockFd, lockIno);
       }
     }
   }
   return 0;
+}
+
+function acquireExclusiveOutLock(boundOut: string): Readonly<{
+  readonly lockPath: string;
+  readonly fd: number;
+  readonly dev: number;
+  readonly ino: number;
+}> {
+  const lockPath = join(boundOut, ".manifest-qa.lock");
+  assertNotHeldOut(lockPath);
+  assertNoSymlinkOrHardLinkTarget(lockPath, ".manifest-qa.lock");
+  let fd: number;
+  try {
+    fd = openSync(
+      lockPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+      0o600
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
+      throw new AlayaError("CONFLICT", `output directory is already claimed by another manifest-qa run: ${boundOut}`);
+    }
+    throw error;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || !isKernelPhysicalNamedPath(lockPath) || !isKernelContainedPath(boundOut, lockPath)) {
+      throw new AlayaError("CONFLICT", `output lock is not a unique contained regular file: ${lockPath}`);
+    }
+    return { lockPath, fd, dev: st.dev, ino: st.ino };
+  } catch (error) {
+    try { closeSync(fd); } catch { /* Closed */ }
+    rmSync(lockPath, { force: true });
+    throw error;
+  }
+}
+
+function releaseExclusiveOutLock(
+  boundOut: string | undefined,
+  lockPath: string | undefined,
+  lockFd: number | undefined,
+  lockIno: { readonly dev: number; readonly ino: number } | undefined
+): void {
+  if (lockFd !== undefined) {
+    try { closeSync(lockFd); } catch { /* Already closed */ }
+  }
+  if (boundOut === undefined || lockPath === undefined || lockIno === undefined) return;
+  const st = lstatSync(lockPath, { throwIfNoEntry: false });
+  if (st !== undefined && !st.isSymbolicLink() && st.isFile() && st.nlink === 1 &&
+      st.dev === lockIno.dev && st.ino === lockIno.ino &&
+      isKernelPhysicalNamedPath(lockPath) && isKernelContainedPath(boundOut, lockPath)) {
+    rmSync(lockPath, { force: true });
+  }
 }
 
 function cachedChat(

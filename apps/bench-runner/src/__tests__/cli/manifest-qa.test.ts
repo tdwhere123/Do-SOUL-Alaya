@@ -443,6 +443,16 @@ describe("manifest-qa CLI", () => {
         "manifest-qa", "--manifest", manifest, "--out", nonEmptyScratchOut, "--usd-cap", "0"
       ])).toBe(2);
       expect(readFileSync(keepFile, "utf8")).toBe("preserve-me");
+
+      // Exclusive scratch & output lock: an existing empty _scratch_snapshots or active .manifest-qa.lock refuses without touching owner's scratch
+      const exclusiveOut = join(runRoot, "out-exclusive-claim");
+      mkdirSync(exclusiveOut, { recursive: true });
+      prepareContainedScratchDirectory(exclusiveOut, join(exclusiveOut, "_scratch_snapshots"));
+      const activeSnapMarker = join(exclusiveOut, "_scratch_snapshots", "active-owner.bin");
+      writeFileSync(activeSnapMarker, "owned-by-run-1");
+      expect(() => prepareContainedScratchDirectory(exclusiveOut, join(exclusiveOut, "_scratch_snapshots"))).toThrow(/pre-existing|refused/);
+      expect(await runCli(["manifest-qa", "--manifest", manifest, "--out", exclusiveOut, "--usd-cap", "0"])).toBe(2);
+      expect(readFileSync(activeSnapMarker, "utf8")).toBe("owned-by-run-1");
       if (process.platform === "linux") {
         const leakedToSnap = readdirSync("/proc/self/fd").filter((fd) => {
           try {
