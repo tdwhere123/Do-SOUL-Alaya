@@ -158,6 +158,22 @@ function resolveCandidateEventDate(
   return typeof candidate.recorded_at === "string" ? knownTime(candidate.recorded_at) : undefined;
 }
 
+function resolveCandidateSessionId(
+  candidate: QaPublicPassage,
+  decodedDisclosure: SourceDisclosure | undefined
+): string | null | undefined {
+  if (typeof candidate.sessionId === "string" && candidate.sessionId.trim().length > 0) {
+    return candidate.sessionId.trim();
+  }
+  if (decodedDisclosure !== undefined) {
+    const disclosed = sourceDisclosure(decodedDisclosure) as Record<string, unknown>;
+    if (typeof disclosed.source_id === "string" && disclosed.source_id.trim().length > 0) {
+      return disclosed.source_id.trim();
+    }
+  }
+  return candidate.sessionId;
+}
+
 /** Resolve disclosed timestamps onto `eventDate` without inventing unknown times. */
 export function normalizePublicQaPassages(
   delivered: readonly QaPublicPassage[]
@@ -165,11 +181,16 @@ export function normalizePublicQaPassages(
   const decodedDisclosures = decodePageDisclosures(delivered);
   return delivered.map((candidate, index) => {
     const eventDate = resolveCandidateEventDate(candidate, decodedDisclosures[index]);
+    const sessionId = resolveCandidateSessionId(candidate, decodedDisclosures[index]);
+    const speaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0
+      ? candidate.speaker.trim()
+      : candidate.speaker;
     return {
       objectId: candidate.objectId,
       ...(candidate.objectKind === undefined ? {} : { objectKind: candidate.objectKind }),
       content: candidate.content,
-      ...(candidate.sessionId === undefined ? {} : { sessionId: candidate.sessionId }),
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(speaker === undefined ? {} : { speaker }),
       ...(candidate.sourceRank === undefined ? {} : { sourceRank: candidate.sourceRank }),
       ...(eventDate === undefined ? {} : { eventDate })
     };
@@ -186,6 +207,9 @@ function stitchPassages(delivered: readonly QaDeliveredCandidate[], cap: number)
     }
     if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) {
       parts.push(`session=${candidate.sessionId}`);
+    }
+    if (typeof candidate.speaker === "string" && candidate.speaker.length > 0) {
+      parts.push(`speaker=${candidate.speaker}`);
     }
     parts.push(`rank=${candidate.sourceRank ?? index + 1}`);
     text += `${index === 0 ? "" : "\n\n"}[${parts.join(" | ")}]\n`;

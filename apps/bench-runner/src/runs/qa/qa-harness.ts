@@ -30,13 +30,14 @@ import {
  * Fixed, label-blind, language-agnostic reader. Receives only the question and
  * public recall evidence; does not branch on questionType / category / abstention.
  */
-export const ANSWER_SYSTEM_UNIVERSAL =
-  "Answer the user's question using only the provided recall evidence.\n" +
-  "Reply in the same language as the question.\n" +
-  "Use speakers, entities, times, counts, and quoted text exactly as the evidence states.\n" +
-  "Resolve relative time expressions against that source's recorded time, not the current date.\n" +
-  "When dated sources disagree about an attribute, use the most recently dated value.\n" +
-  "If the evidence does not support an answer, say you do not know.";
+export const ANSWER_SYSTEM_UNIVERSAL = [
+  "Answer the user's question using only the provided recall evidence and any [Public calculation] disclosures.",
+  "Reply in the same language as the question, citing speakers, entities, times, counts, and quoted text faithfully.",
+  "1. Exact subject, holder & relation binding: Verify that the asked person/entity and the asked relation match the evidence. Never transfer one person's action, attribute, schedule, or plan onto another person, and never conjoin unrelated statements into an unsupported relation. If the specific asked subject or relation is not established by the evidence, state clearly that the provided information is insufficient.",
+  "2. Realization & modality precision: Distinguish completed, attended, made, bought, or worked-on items from missed, skipped, declined, merely offered, liked, or unexecuted items. Exclude missed or merely-offered items from completed/attended counts, while including owned or in-progress items when asked what was bought or worked on.",
+  "3. Complete cross-passage enumeration & anchored time: Scan every delivered passage before answering counts, totals, lists, feelings, or quotes so no qualifying item or facet is omitted or double-counted. Resolve relative dates and durations against that source's `recorded` timestamp or the specific anchor event asked about (not the current date unless the question asks relative to today), and use the most recently dated state when sources update an attribute.",
+  "4. Personalization & direct factual entailment: When asked for personalized suggestions or advice, actively tailor recommendations to the user's stated preferences, habits, or ingredients while strictly avoiding anything the evidence indicates they dislike or avoid. When a factual answer follows by direct entailment or arithmetic from explicit facts in the evidence, state that grounded answer rather than abstaining."
+].join("\n");
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
 const JUDGE_SYSTEM =
@@ -57,6 +58,8 @@ export interface QaDeliveredCandidate {
   /** Session this memory belongs to; surfaced in the header for cross-session
    * enumeration (aggregation) and failure-split analysis. */
   readonly sessionId?: string | null;
+  /** Recorded speaker/role attribution surfaced in the passage header. */
+  readonly speaker?: string | null;
   /** 1-based natural recall rank of this candidate; surfaced so the reader and
    * the dump can see delivery order independent of array position. */
   readonly sourceRank?: number;

@@ -8,7 +8,14 @@ import { startBenchDaemon } from "../../../harness/daemon.js";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
 import { publicRecallReaderExtras } from "../../../runs/qa/qa-answer-context.js";
 import { scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
-import { collectPublicRecallRows, publicRecallContentText } from "../../../runs/qa/qa-public-recall.js";
+import {
+  collectOpenPointerRows,
+  collectPublicRecallRows,
+  extractVerifiableRowFragments,
+  mergeDeliveredPassages,
+  publicRecallContentText
+} from "../../../runs/qa/qa-public-recall.js";
+import { extractPublicCatalogs, issuedSpanPromptLines } from "../../../runs/qa/qa-task-evidence-catalog.js";
 import { runGroundedTaskEvidenceRecall } from "../../../runs/qa/qa-task-evidence-grounding.js";
 import { scoreLongMemEvalQaIfRequested } from "../../../datasets/longmemeval/runner/question/runner-question-delivery.js";
 import { prepareSourceRecordLexicalIndex } from "../../harness/recall/source-records-worker-fixture.js";
@@ -222,7 +229,7 @@ describe("runGroundedTaskEvidenceRecall", () => {
         initialRecall: initial,
         workspaceId: daemon.workspaceId,
         chat: async (_sys, user) => {
-          const spanMatches = [...user.matchAll(/\[([^|\s]+)\s*\|\s*(\d+)\s*\|[^\]]*\]:\s*(.+)/gu)];
+          const spanMatches = [...user.matchAll(/\[([^|\s]+)\s*\|\s*src=(\d+)\s*\|[^\]]*\]:\s*(.+)/gu)];
           const m1 = spanMatches.find((m) => m[3]?.includes("30 欧元"));
           const m2 = spanMatches.find((m) => m[3]?.includes("20 欧元"));
           return JSON.stringify({
@@ -327,6 +334,427 @@ describe("runGroundedTaskEvidenceRecall", () => {
       await rm(dataDirRoot, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("binds C1:S1 and C2:S1 across distinct pins with identical quotes, decodes Codec v2 deltas, and rejects synthetic offsets", async () => {
+    const sharedText = "I adopted Buddy at Northside Shelter.";
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const digestB = `sha256:${"b".repeat(64)}`;
+    const recall = {
+      delivery_id: "del-cross-pin",
+      results: [
+        {
+          object_kind: "source_evidence",
+          payload_available: true,
+          content_preview: sharedText,
+          extra_fragments: ["unpositioned-note", { text: "also-unpositioned" }],
+          source_disclosure: [
+            1,
+            "original_body",
+            "checked_record",
+            null,
+            "2023-08-10T00:00:00.000Z",
+            { kind: "known", at: "2023-05-02T10:00:00.000Z" },
+            { kind: "open", from: "2023-05-02T10:00:00.000Z" },
+            "within_interval",
+            { kind: "source_only", qualification: "not_current_proof" }
+          ],
+          target: {
+            kind: "source_evidence",
+            workspace_id: "ws-qa",
+            root_kind: "source_record",
+            root_id: "root-alpha",
+            source_version: "v1",
+            content_digest: digestA,
+            evidence_object_id: null,
+            span: {
+              content_start: 0,
+              content_end: Buffer.byteLength(sharedText, "utf8"),
+              retained_extent: "body",
+              content_complete: true,
+              original_complete: true
+            }
+          }
+        },
+        {
+          object_kind: "source_evidence",
+          payload_available: true,
+          content_preview: sharedText,
+          source_disclosure: {
+            v: 2,
+            "5": { kind: "known", at: "2023-05-09T14:30:00.000Z" },
+            "6": { kind: "open", from: "2023-05-09T14:30:00.000Z" }
+          },
+          target: {
+            kind: "source_evidence",
+            workspace_id: "ws-qa",
+            root_kind: "source_record",
+            root_id: "root-beta",
+            source_version: "v1",
+            content_digest: digestB,
+            evidence_object_id: null,
+            span: {
+              content_start: 0,
+              content_end: Buffer.byteLength(sharedText, "utf8"),
+              retained_extent: "body",
+              content_complete: true,
+              original_complete: true
+            }
+          }
+        }
+      ]
+    };
+
+    // Verifiable coordinates never invent 1_000_000 offsets, while reader text keeps untyped extras.
+    const rows = collectPublicRecallRows(recall);
+    expect(extractVerifiableRowFragments(rows[0]!)).toHaveLength(1);
+    expect(publicRecallContentText(rows[0]!)).toContain("unpositioned-note");
+
+    // Codec v2 delta preserves slot 2's timestamp instead of inheriting slot 1's anchor.
+    const catalogs = extractPublicCatalogs(recall, "ws-qa");
+    expect(catalogs.catalogs).toHaveLength(2);
+    expect(catalogs.catalogs[0]!.exposure.recorded_at).toBe("2023-05-02T10:00:00.000Z");
+    expect(catalogs.catalogs[1]!.exposure.recorded_at).toBe("2023-05-09T14:30:00.000Z");
+    expect(catalogs.bySpanRef.has("S1")).toBe(false);
+    expect(catalogs.bySpanRef.get("C1:S1")?.catalog.exposure.root_id).toBe("root-alpha");
+    expect(catalogs.bySpanRef.get("C2:S1")?.catalog.exposure.root_id).toBe("root-beta");
+    const promptLines = issuedSpanPromptLines(catalogs.catalogs);
+    expect(promptLines[0]).toContain("[C1:S1 | src=1 | recorded=2023-05-02T10:00:00.000Z | speaker=]:");
+    expect(promptLines[1]).toContain("[C2:S1 | src=2 | recorded=2023-05-09T14:30:00.000Z | speaker=]:");
+
+    const followup = vi.fn(async (taskEvidence) => ({ ...recall, taskEvidence }));
+    const grounded = await runGroundedTaskEvidenceRecall({
+      question: "How many times was Buddy adopted?",
+      questionDate: "2023-08-10T00:00:00.000Z",
+      initialRecall: recall,
+      workspaceId: "ws-qa",
+      chat: async () => JSON.stringify({
+        contract: { task_kind: "count", identity_sort: "occurrence" },
+        mentions: [
+          {
+            observation_id: "obs-1",
+            span_id: "C1:S1",
+            verbatim_text: "adopted Buddy",
+            binding_key: "adopt-1",
+            polarity: "affirmed",
+            realization: "realized"
+          },
+          {
+            observation_id: "obs-2",
+            span_id: "C2:S1",
+            verbatim_text: "adopted Buddy",
+            binding_key: "adopt-2",
+            polarity: "affirmed",
+            realization: "realized"
+          },
+          {
+            observation_id: "obs-dup",
+            span_id: "C1:S1",
+            verbatim_text: "Northside Shelter",
+            binding_key: "adopt-1",
+            polarity: "affirmed",
+            realization: "realized"
+          },
+          {
+            observation_id: "obs-ambig",
+            span_id: "S1",
+            verbatim_text: "adopted Buddy",
+            binding_key: "adopt-ambig"
+          },
+          {
+            observation_id: "obs-bad-quote",
+            span_id: "C1:S1",
+            verbatim_text: "Southside Clinic",
+            binding_key: "adopt-bad"
+          }
+        ],
+        equality_edges: [],
+        difference_edges: [{
+          left_observation_id: "obs-1",
+          right_observation_id: "obs-2",
+          witness_span_id: "C1:S1"
+        }]
+      }),
+      runFollowupRecall: followup
+    });
+
+    expect(grounded.groundingStats.admittedMentions).toBe(2);
+    expect(grounded.groundingStats.rejectedMentions).toBe(2);
+    expect(grounded.groundingStats.admittedDifferenceEdges).toBe(1);
+    const observations = grounded.taskEvidence?.observations ?? [];
+    expect(observations.map((o) => o.root_id)).toEqual(["root-alpha", "root-beta"]);
+    expect(observations[0]?.verbatim_text).toBe(sharedText);
+    expect(observations[1]?.verbatim_text).toBe(sharedText);
+  });
+
+  it("executes bridge recall, open_pointer expansion, Pass-2 re-grounding, and preserves cumulative passages without Hop-1 displacement", async () => {
+    const hop1Prefix = "User: I went to Oakwood Clinic";
+    const hop1Suffix = " yesterday for my eye checkup.";
+    const hop1Adj = "Assistant: How did Oakwood Clinic go?";
+    const dir17Text = "Dr. Patel prescribed Tobramycin drops.";
+    const hop2Text = "Pick up Tobramycin at Main St Pharmacy.";
+    const digest1 = `sha256:${"1".repeat(64)}`;
+    const digestAdj = `sha256:${"2".repeat(64)}`;
+    const digest17 = `sha256:${"3".repeat(64)}`;
+    const digest2 = `sha256:${"4".repeat(64)}`;
+
+    const initialRecall = {
+      delivery_id: "del-hop1",
+      results: [{
+        object_kind: "source_evidence",
+        payload_available: true,
+        content_preview: hop1Prefix,
+        source_id: "sess-1",
+        speaker: "user",
+        source_time: { kind: "known", at: "2023-06-01T09:00:00.000Z" },
+        target: {
+          kind: "source_evidence",
+          workspace_id: "ws-qa",
+          root_kind: "source_record",
+          root_id: "root-hop1",
+          source_version: "v1",
+          content_digest: digest1,
+          evidence_object_id: null,
+          span: {
+            content_start: 0,
+            content_end: Buffer.byteLength(hop1Prefix, "utf8"),
+            retained_extent: "body",
+            content_complete: false,
+            original_complete: true
+          }
+        }
+      }],
+      member_index: [{
+        label: "R17",
+        root_id: "root-dir17",
+        date: "2023-06-01T09:05:00.000Z",
+        line: "Dr. Patel prescribed eye drops",
+        producer: "source-statements-v1",
+        in_pool: false,
+        source_target: {
+          root_kind: "source_record",
+          root_id: "root-dir17",
+          source_version: "v1",
+          content_digest: digest17,
+          evidence_object_id: null
+        }
+      }]
+    };
+
+    const fullOpenContinuation = {
+      object_kind: "source_evidence",
+      target: {
+        kind: "source_evidence",
+        workspace_id: "ws-qa",
+        root_kind: "source_record",
+        root_id: "root-hop1",
+        source_version: "v1",
+        content_digest: digest1,
+        evidence_object_id: null,
+        span: {
+          content_start: Buffer.byteLength(hop1Prefix, "utf8"),
+          content_end: Buffer.byteLength(hop1Prefix + hop1Suffix, "utf8"),
+          retained_extent: "body",
+          content_complete: true,
+          original_complete: true
+        }
+      },
+      content: {
+        object_kind: "source_evidence",
+        schema_version: 1,
+        content: hop1Suffix,
+        domain_tags: [],
+        evidence_refs: [],
+        source_time: { kind: "known", at: "2023-06-01T09:00:00.000Z" },
+        span: {
+          content_start: Buffer.byteLength(hop1Prefix, "utf8"),
+          content_end: Buffer.byteLength(hop1Prefix + hop1Suffix, "utf8"),
+          retained_extent: "body",
+          content_complete: true,
+          original_complete: true
+        }
+      },
+      adjacent_context: [{
+        relation: "next_round_in_session",
+        step: 1,
+        target: {
+          kind: "source_evidence",
+          workspace_id: "ws-qa",
+          root_kind: "source_record",
+          root_id: "root-hop1-adj",
+          source_version: "v1",
+          content_digest: digestAdj,
+          evidence_object_id: null
+        },
+        content: hop1Adj,
+        span: {
+          content_start: 0,
+          content_end: Buffer.byteLength(hop1Adj, "utf8"),
+          retained_extent: "body",
+          content_complete: true,
+          original_complete: true
+        },
+        source_time: { kind: "known", at: "2023-06-01T09:01:00.000Z" }
+      }]
+    };
+
+    const passageOpenDir17 = {
+      response_view: "passage",
+      passage_version: 1,
+      passage_kind: "read",
+      delivery_id: "del-hop1",
+      label: "R17",
+      item: {
+        kind: "source_passage",
+        label: "R17",
+        source_time: { kind: "known", at: "2023-06-01T09:05:00.000Z" },
+        recorded_role: "assistant",
+        payload_available: true,
+        fragments: [{
+          start_byte: 0,
+          end_byte: Buffer.byteLength(dir17Text, "utf8"),
+          text: dir17Text,
+          recorded_role: "assistant"
+        }],
+        coverage: {
+          covered_intervals: [{ start_byte: 0, end_byte: Buffer.byteLength(dir17Text, "utf8") }],
+          retained_extent: "body",
+          more_before: false,
+          more_after: false,
+          next_offset: null,
+          original_fidelity: "original_body"
+        },
+        source_target: {
+          root_kind: "source_record",
+          root_id: "root-dir17",
+          source_version: "v1",
+          content_digest: digest17,
+          evidence_object_id: null
+        }
+      }
+    };
+
+    expect(collectOpenPointerRows(fullOpenContinuation)).toHaveLength(2);
+    expect(collectOpenPointerRows(passageOpenDir17)).toHaveLength(1);
+
+    const bridgeRecallResp = {
+      delivery_id: "del-bridge",
+      results: [{
+        object_kind: "source_evidence",
+        payload_available: true,
+        content_preview: hop2Text,
+        source_id: "sess-2",
+        recorded_role: "assistant",
+        source_time: { kind: "known", at: "2023-06-02T11:00:00.000Z" },
+        target: {
+          kind: "source_evidence",
+          workspace_id: "ws-qa",
+          root_kind: "source_record",
+          root_id: "root-hop2",
+          source_version: "v1",
+          content_digest: digest2,
+          evidence_object_id: null,
+          span: {
+            content_start: 0,
+            content_end: Buffer.byteLength(hop2Text, "utf8"),
+            retained_extent: "body",
+            content_complete: true,
+            original_complete: true
+          }
+        }
+      }]
+    };
+
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      if (args.label === "R17") return passageOpenDir17;
+      return fullOpenContinuation;
+    });
+    const runBridgeRecall = vi.fn(async () => bridgeRecallResp);
+    const runFollowupRecall = vi.fn(async () => bridgeRecallResp);
+
+    let chatPass = 0;
+    const grounded = await runGroundedTaskEvidenceRecall({
+      question: "Where should I pick up the drops prescribed after Oakwood Clinic?",
+      questionDate: "2023-06-15T00:00:00.000Z",
+      initialRecall,
+      workspaceId: "ws-qa",
+      runOpenPointer,
+      runBridgeRecall,
+      runFollowupRecall,
+      chat: async (_sys, user) => {
+        chatPass += 1;
+        if (chatPass === 1) {
+          return JSON.stringify({
+            contract: {
+              task_kind: "open_qa",
+              time_window: { start_iso: "2023-06-01", end_iso: "2023-06-30" }
+            },
+            bridge_queries: ["Oakwood Clinic drops pharmacy"],
+            open_directory_labels: ["R17"],
+            expand_adjacent_sources: [1],
+            mentions: [{
+              observation_id: "obs-hop1",
+              span_id: "C1:S1",
+              verbatim_text: "Oakwood Clinic",
+              binding_key: "clinic-visit"
+            }],
+            equality_edges: [],
+            difference_edges: []
+          });
+        }
+        const matches = [...user.matchAll(/\[([^|\s]+)\s*\|\s*src=(\d+)\s*\|[^\]]*\]:\s*(.+)/gu)];
+        const hop1Span = matches.find((m) => m[3]?.includes("Oakwood Clinic"))?.[1] ?? "C1:S1";
+        const hop2Span = matches.find((m) => m[3]?.includes("Main St Pharmacy"))?.[1] ?? "";
+        return JSON.stringify({
+          contract: {
+            task_kind: "open_qa",
+            time_window: { start_iso: "2023-06-01", end_iso: "2023-06-30" }
+          },
+          mentions: [
+            {
+              observation_id: "obs-hop1",
+              span_id: hop1Span,
+              verbatim_text: "Oakwood Clinic",
+              binding_key: "clinic-visit"
+            },
+            {
+              observation_id: "obs-hop2",
+              span_id: hop2Span,
+              verbatim_text: "Main St Pharmacy",
+              binding_key: "pharmacy-pickup"
+            }
+          ],
+          equality_edges: [],
+          difference_edges: []
+        });
+      }
+    });
+
+    expect(chatPass).toBe(2);
+    expect(runOpenPointer).toHaveBeenCalledTimes(2);
+    expect(runBridgeRecall).toHaveBeenCalledWith({
+      query: "Oakwood Clinic drops pharmacy",
+      questionTimeIntervals: [{ start: "2023-06-01", end: "2023-06-30" }]
+    });
+    expect(runFollowupRecall).toHaveBeenCalledWith(
+      expect.anything(),
+      { questionTimeIntervals: [{ start: "2023-06-01", end: "2023-06-30" }] }
+    );
+    expect(grounded.groundingStats.regrounded).toBe(true);
+    expect(grounded.groundingStats.admittedMentions).toBe(2);
+    expect(grounded.taskEvidence?.observations?.map((o) => o.root_id)).toEqual(["root-hop1", "root-hop2"]);
+
+    // Cumulative preservation retains Hop-1 prefix, continuation, adjacent turn, and R17 without duplicating Hop-2.
+    const merged = mergeDeliveredPassages(grounded.finalRecall, grounded.accumulatedRecalls);
+    expect(merged.map((p) => p.objectId)).toEqual([
+      "root-hop2",
+      "root-hop1",
+      "root-hop1",
+      "root-hop1-adj",
+      "root-dir17"
+    ]);
+    expect(merged[0]).toMatchObject({ sessionId: "sess-2", speaker: "assistant" });
+    expect(merged[1]).toMatchObject({ sessionId: "sess-1", speaker: "user" });
+  });
 });
 
 describe("scoreLongMemEvalQaIfRequested grounding gate", () => {

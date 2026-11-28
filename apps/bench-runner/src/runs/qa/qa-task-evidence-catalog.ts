@@ -1,24 +1,36 @@
 import { issueHostSpanCatalog } from "@do-soul/alaya-core";
 import {
+  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION,
   SourceDisclosureSchema,
+  decodePageSourceDisclosure,
   sourceDisclosure,
   type HostSpanCatalog,
+  type IssuedSpanEntry,
   type SourceDisclosure,
   type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 import {
   asPublicRecord,
   collectDirectoryRows,
-  collectPublicRecallRows,
-  extractRowFragments,
+  collectResponseRows,
+  extractVerifiableRowFragments,
   rowHasSourceEvidencePin,
   sourceTargetOf,
   type PublicRowFragment
 } from "./qa-public-recall.js";
 
+const RECALL_LABEL_RE = /^R\d{2,4}$/u;
+const MAX_PROMPT_SPANS = 192;
+
+export interface SpanRefBinding {
+  readonly catalog: HostSpanCatalog;
+  readonly span: IssuedSpanEntry;
+}
+
 export interface GroundingCatalogs {
   readonly catalogs: readonly HostSpanCatalog[];
   readonly bySpanId: ReadonlyMap<string, HostSpanCatalog>;
+  readonly bySpanRef: ReadonlyMap<string, SpanRefBinding>;
 }
 
 export interface GroundingProposal {
@@ -26,28 +38,80 @@ export interface GroundingProposal {
   readonly mentions: readonly Record<string, unknown>[];
   readonly equality_edges: readonly Record<string, unknown>[];
   readonly difference_edges: readonly Record<string, unknown>[];
+  readonly bridge_queries?: readonly string[];
+  readonly open_directory_labels?: readonly string[];
+  readonly expand_adjacent_sources?: readonly number[];
 }
 
 export function extractPublicCatalogs(
   recall: unknown,
   workspaceId: string | undefined
 ): GroundingCatalogs {
+  const catalogs = deduplicateHostSpanCatalogs(extractCatalogListFromResponse(recall, workspaceId));
+  return indexGroundingCatalogs(catalogs);
+}
+
+/** Extract verifiable HostSpanCatalog entries from one `soul.recall` or `soul.open_pointer` response. */
+export function extractCatalogListFromResponse(
+  response: unknown,
+  workspaceId: string | undefined
+): HostSpanCatalog[] {
   const catalogs: HostSpanCatalog[] = [];
-  const bySpanId = new Map<string, HostSpanCatalog>();
-  const rows = collectPublicRecallRows(recall);
-  const topDeliveryId = asString(asPublicRecord(recall)?.delivery_id);
+  const rows = collectResponseRows(response);
+  const topDeliveryId = asString(asPublicRecord(response)?.delivery_id);
   let anchorDisclosure: SourceDisclosure | undefined;
   for (const [index, row] of rows.entries()) {
     const decoded = decodeRowDisclosure(row.source_disclosure, anchorDisclosure);
     if (decoded !== undefined) anchorDisclosure ??= decoded;
     for (const catalog of catalogsFromPublicRow(row, index, workspaceId, topDeliveryId, decoded)) {
       catalogs.push(catalog);
-      for (const span of catalog.spans) {
-        if (!bySpanId.has(span.span_id)) bySpanId.set(span.span_id, catalog);
+    }
+  }
+  return catalogs;
+}
+
+/** Deduplicate catalogs across responses by physical `(workspace_id, root_id, source_version, content_digest, start_byte, end_byte)`. */
+export function deduplicateHostSpanCatalogs(
+  catalogs: readonly HostSpanCatalog[]
+): HostSpanCatalog[] {
+  const seen = new Set<string>();
+  const out: HostSpanCatalog[] = [];
+  for (const catalog of catalogs) {
+    const key = catalogSliceKey(catalog);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(catalog);
+  }
+  return out;
+}
+
+export function catalogSliceKey(catalog: HostSpanCatalog): string {
+  const exp = catalog.exposure;
+  return `${exp.workspace_id}\0${exp.root_id}\0${exp.source_version}\0${exp.content_digest}\0${exp.start_byte}\0${exp.end_byte}`;
+}
+
+/** Assign `C1..Ck` catalog prefixes and index `bySpanRef` (`C<n>:S<m>`, plus unique bare `S<m>`). */
+export function indexGroundingCatalogs(catalogs: readonly HostSpanCatalog[]): GroundingCatalogs {
+  const bySpanId = new Map<string, HostSpanCatalog>();
+  const bySpanRef = new Map<string, SpanRefBinding>();
+  const ambiguousBare = new Set<string>();
+
+  for (const [idx, catalog] of catalogs.entries()) {
+    const catalogTag = `C${idx + 1}`;
+    for (const span of catalog.spans) {
+      bySpanRef.set(`${catalogTag}:${span.span_id}`, { catalog, span });
+      if (ambiguousBare.has(span.span_id)) continue;
+      if (bySpanRef.has(span.span_id)) {
+        bySpanRef.delete(span.span_id);
+        bySpanId.delete(span.span_id);
+        ambiguousBare.add(span.span_id);
+      } else {
+        bySpanRef.set(span.span_id, { catalog, span });
+        bySpanId.set(span.span_id, catalog);
       }
     }
   }
-  return { catalogs, bySpanId };
+  return { catalogs, bySpanId, bySpanRef };
 }
 
 export function publicDirectorySummary(recall: unknown, limit = 24): readonly string[] {
@@ -65,12 +129,13 @@ export function publicDirectorySummary(recall: unknown, limit = 24): readonly st
 export function issuedSpanPromptLines(catalogs: readonly HostSpanCatalog[]): readonly string[] {
   const lines: string[] = [];
   for (const [sourceIdx, catalog] of catalogs.entries()) {
+    const srcNum = sourceIdx + 1;
     const recorded = catalog.exposure.recorded_at ?? "";
     const speaker = catalog.exposure.turn_attribution?.speaker ?? "";
     for (const span of catalog.spans) {
       if (span.kind === "clause") continue;
-      lines.push(`[${span.span_id} | ${sourceIdx + 1} | ${recorded} | ${speaker}]: ${span.text}`);
-      if (lines.length >= 64) return lines;
+      lines.push(`[C${srcNum}:${span.span_id} | src=${srcNum} | recorded=${recorded} | speaker=${speaker}]: ${span.text}`);
+      if (lines.length >= MAX_PROMPT_SPANS) return lines;
     }
   }
   return lines;
@@ -79,11 +144,17 @@ export function issuedSpanPromptLines(catalogs: readonly HostSpanCatalog[]): rea
 export function parseGroundingProposal(text: string): GroundingProposal | undefined {
   const parsed = parseJsonObject(text);
   if (parsed === undefined) return undefined;
+  const bridgeQueries = parseBridgeQueries(parsed.bridge_queries);
+  const openDirectoryLabels = parseDirectoryLabels(parsed.open_directory_labels);
+  const expandAdjacentSources = parseAdjacentSourceIndices(parsed.expand_adjacent_sources);
   return {
     contract: parsed.contract,
     mentions: recordList(parsed.mentions),
     equality_edges: recordList(parsed.equality_edges),
-    difference_edges: recordList(parsed.difference_edges)
+    difference_edges: recordList(parsed.difference_edges),
+    ...(bridgeQueries === undefined ? {} : { bridge_queries: bridgeQueries }),
+    ...(openDirectoryLabels === undefined ? {} : { open_directory_labels: openDirectoryLabels }),
+    ...(expandAdjacentSources === undefined ? {} : { expand_adjacent_sources: expandAdjacentSources })
   };
 }
 
@@ -91,7 +162,8 @@ export function groundingSystemPrompt(): string {
   return [
     "Return one JSON object only.",
     "Use only the supplied question, question_date, issued spans, and directory lines.",
-    "Never invent span_id values; cite exact span_id strings from spans.",
+    "Never invent span_id values; cite exact C<n>:S<m> span_id strings from spans (e.g. C1:S1, C2:S3).",
+    "Optional navigation fields when evidence is incomplete: bridge_queries (up to 3 focused follow-up queries for missing multi-hop links, entity attributes, or multi-session items), open_directory_labels (up to 3 matching directory labels like \"R17\"), expand_adjacent_sources (up to 2 1-based src integers needing adjacent turns or continuation).",
     "Schema:",
     '{"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence",',
     '"identity_sort":"occurrence"|"event_episode"|"entity"|"type_category"|"attribute_state",',
@@ -101,6 +173,9 @@ export function groundingSystemPrompt(): string {
     '"latest":{"entity_key":string,"attribute_key":string,"as_of_iso":string},',
     '"temporal_diff":{"start_goal_id":string,"end_goal_id":string},',
     '"bridge_hints":[string]},',
+    '"bridge_queries":[string],',
+    '"open_directory_labels":[string],',
+    '"expand_adjacent_sources":[number],',
     '"mentions":[{"observation_id":string,"span_id":string,"verbatim_text":string,"binding_key":string,',
     '"entity_binding":string,"holder_binding":"self_user"|"other_person"|"assistant"|"unspecified",',
     '"polarity":"affirmed"|"negated"|"hypothetical"|"queried",',
@@ -136,7 +211,7 @@ function catalogsFromPublicRow(
 ): HostSpanCatalog[] {
   if (!rowHasSourceEvidencePin(row)) return [];
   const out: HostSpanCatalog[] = [];
-  for (const fragment of extractRowFragments(row)) {
+  for (const fragment of extractVerifiableRowFragments(row)) {
     const exposure = buildFragmentExposure(row, fragment, index, workspaceId, topDeliveryId, decodedDisclosure);
     if (exposure === undefined) continue;
     try {
@@ -198,9 +273,20 @@ function decodeRowDisclosure(
   rawSlot: unknown,
   anchor: SourceDisclosure | undefined
 ): SourceDisclosure | undefined {
-  if (!Array.isArray(rawSlot)) return anchor;
-  const parsed = SourceDisclosureSchema.safeParse(rawSlot);
-  return parsed.success ? parsed.data : undefined;
+  if (rawSlot === undefined || rawSlot === null) return undefined;
+  if (Array.isArray(rawSlot)) {
+    const parsed = SourceDisclosureSchema.safeParse(rawSlot);
+    return parsed.success ? parsed.data : undefined;
+  }
+  const record = asPublicRecord(rawSlot);
+  if (record === undefined || record.v !== SOURCE_DISCLOSURE_DELTA_CODEC_VERSION || anchor === undefined) {
+    return undefined;
+  }
+  try {
+    return decodePageSourceDisclosure(rawSlot as Parameters<typeof decodePageSourceDisclosure>[0], anchor);
+  } catch {
+    return undefined;
+  }
 }
 
 function publicRecordedAt(
@@ -234,6 +320,50 @@ function publicMoreAfter(
   if (coverage?.more_after === true) return true;
   const span = asPublicRecord(target.span);
   return span?.content_complete === false ? true : undefined;
+}
+
+function parseBridgeQueries(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    const text = asString(item)?.trim();
+    if (text === undefined || text.length === 0 || text.length > 256) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+    if (out.length >= 3) break;
+  }
+  return out.length === 0 ? undefined : out;
+}
+
+function parseDirectoryLabels(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    const label = asString(item)?.trim();
+    if (label === undefined || !RECALL_LABEL_RE.test(label) || seen.has(label)) continue;
+    seen.add(label);
+    out.push(label);
+    if (out.length >= 3) break;
+  }
+  return out.length === 0 ? undefined : out;
+}
+
+function parseAdjacentSourceIndices(value: unknown): readonly number[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const item of value) {
+    const num = typeof item === "number" ? item : typeof item === "string" ? Number(item.trim()) : NaN;
+    if (!Number.isSafeInteger(num) || num < 1 || seen.has(num)) continue;
+    seen.add(num);
+    out.push(num);
+    if (out.length >= 2) break;
+  }
+  return out.length === 0 ? undefined : out;
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | undefined {

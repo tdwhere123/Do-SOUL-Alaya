@@ -44,18 +44,31 @@ export function admitGroundingProposal(
 ): GroundingAdmission {
   const contract = sanitizeTaskContract(proposal.contract, question, questionDate);
   const admitted: GroundedObservation[] = [];
+  const seenObservationKeys = new Map<string, string>();
+  const idRemap = new Map<string, string>();
   let rejectedMentions = 0;
   for (const mention of proposal.mentions) {
     const observation = admitMention(mention, catalogs, contract);
-    if (observation === undefined) rejectedMentions += 1;
-    else admitted.push(observation);
+    if (observation === undefined) {
+      rejectedMentions += 1;
+      continue;
+    }
+    const dedupKey = `${observation.root_id}\0${observation.mention_span.span_id}\0${observation.canonical_key ?? ""}`;
+    const existingId = seenObservationKeys.get(dedupKey);
+    if (existingId !== undefined) {
+      idRemap.set(observation.observation_id, existingId);
+      continue;
+    }
+    seenObservationKeys.set(dedupKey, observation.observation_id);
+    idRemap.set(observation.observation_id, observation.observation_id);
+    admitted.push(observation);
   }
   const admittedIds = new Set(admitted.map((row) => row.observation_id));
   return {
     contract,
     observations: admitted,
-    equality_edges: admitEqualityEdges(proposal.equality_edges, admitted, admittedIds, catalogs),
-    difference_edges: admitDifferenceEdges(proposal.difference_edges, admitted, admittedIds, catalogs),
+    equality_edges: admitRelationEdges("eq", proposal.equality_edges, admitted, admittedIds, idRemap, catalogs, admitGroundedEqualityEdge),
+    difference_edges: admitRelationEdges("diff", proposal.difference_edges, admitted, admittedIds, idRemap, catalogs, admitGroundedDifferenceEdge),
     rejectedMentions
   };
 }
@@ -197,15 +210,21 @@ function admitMention(
   catalogs: GroundingCatalogs,
   contract: TaskContract | undefined
 ): GroundedObservation | undefined {
-  const spanId = asBoundedId(mention.span_id);
+  const spanRef = asBoundedId(mention.span_id);
   const observationId = asBoundedId(mention.observation_id);
-  if (spanId === undefined || observationId === undefined) return undefined;
-  const catalog = catalogs.bySpanId.get(spanId);
-  const span = catalog?.spans.find((entry) => entry.span_id === spanId);
-  if (catalog === undefined || span === undefined) return undefined;
+  if (spanRef === undefined || observationId === undefined) return undefined;
+  const binding = catalogs.bySpanRef.get(spanRef);
+  if (binding === undefined) return undefined;
+  const { catalog, span } = binding;
   const quote = asString(mention.verbatim_text);
-  if (quote !== undefined && quote !== span.text) return undefined;
-  const baseCandidate = buildObservationCandidate(mention, observationId, span.span_id, catalog, contract);
+  if (
+    quote !== undefined &&
+    !span.text.includes(quote) &&
+    !span.text.normalize("NFKC").includes(quote.normalize("NFKC"))
+  ) {
+    return undefined;
+  }
+  const baseCandidate = buildObservationCandidate(mention, observationId, span.span_id, catalog, catalogs, contract);
   const primary = tryAdmit(catalog, baseCandidate);
   if (primary !== undefined) return primary;
   if (baseCandidate.temporal_reading.kind !== "undated") {
@@ -228,10 +247,11 @@ function buildObservationCandidate(
   observationId: string,
   spanId: string,
   catalog: HostSpanCatalog,
+  catalogs: GroundingCatalogs,
   contract: TaskContract | undefined
 ): GroundedObservationInput {
   const canonicalKey = asBoundedId(mention.binding_key) ?? asBoundedId(mention.entity_binding);
-  const temporal = mapTemporalReading(mention.time_binding, spanId, catalog);
+  const temporal = mapTemporalReading(mention.time_binding, spanId, catalog, catalogs);
   const effectiveAt = temporal.kind === "interval"
     ? temporal.start_iso
     : normalizeInstant(catalog.exposure.recorded_at, "start");
@@ -279,7 +299,8 @@ function buildReadTarget(catalog: HostSpanCatalog): ObservationReadTarget {
 function mapTemporalReading(
   timeBinding: unknown,
   fallbackSpanId: string,
-  catalog: HostSpanCatalog
+  catalog: HostSpanCatalog,
+  catalogs: GroundingCatalogs
 ): TemporalReadingInput {
   const record = asPublicRecord(timeBinding);
   if (record === undefined || record.kind === "unbound") return { kind: "undated" };
@@ -290,11 +311,14 @@ function mapTemporalReading(
   if (startIso === undefined || endIso === undefined) return { kind: "undated" };
   const cmp = compareObservationInstants(startIso, endIso);
   if (cmp === undefined || cmp > 0) return { kind: "undated" };
-  const candidateSpanId = asBoundedId(record.time_span_id);
-  const timeSpanId = candidateSpanId !== undefined && catalog.spans.some((s) => s.span_id === candidateSpanId)
-    ? candidateSpanId
-    : fallbackSpanId;
-  return { kind: "interval", start_iso: startIso, end_iso: endIso, time_span_id: timeSpanId };
+  const candidateSpanRef = asBoundedId(record.time_span_id);
+  const refBinding = candidateSpanRef === undefined ? undefined : catalogs.bySpanRef.get(candidateSpanRef);
+  const sameCatalogSpanId = refBinding !== undefined && refBinding.catalog === catalog
+    ? refBinding.span.span_id
+    : candidateSpanRef !== undefined && catalog.spans.some((s) => s.span_id === candidateSpanRef)
+      ? candidateSpanRef
+      : undefined;
+  return { kind: "interval", start_iso: startIso, end_iso: endIso, time_span_id: sameCatalogSpanId ?? fallbackSpanId };
 }
 
 function mapVariableBindings(
@@ -380,53 +404,41 @@ function stateValue(mention: Record<string, unknown>): string | undefined {
   return text !== undefined && text.length <= 1024 ? text : undefined;
 }
 
-function admitEqualityEdges(
+function admitRelationEdges<T>(
+  prefix: "eq" | "diff",
   edges: readonly Record<string, unknown>[],
   observations: readonly GroundedObservation[],
   admittedIds: ReadonlySet<string>,
-  catalogs: GroundingCatalogs
-): GroundedEqualityEdge[] {
-  const admitted: GroundedEqualityEdge[] = [];
+  idRemap: ReadonlyMap<string, string>,
+  catalogs: GroundingCatalogs,
+  admitFn: (
+    input: {
+      edge_id: string;
+      left_observation_id: string;
+      right_observation_id: string;
+      supporting_spans?: readonly GroundedObservation["mention_span"][];
+      epistemic_status: "structural_exact";
+    },
+    observations: readonly GroundedObservation[],
+    catalogs: readonly HostSpanCatalog[]
+  ) => T
+): T[] {
+  const admitted: T[] = [];
   for (const [index, edge] of edges.entries()) {
-    const left = asBoundedId(edge.left_observation_id);
-    const right = asBoundedId(edge.right_observation_id);
-    if (left === undefined || right === undefined || !admittedIds.has(left) || !admittedIds.has(right)) continue;
+    const rawLeft = asBoundedId(edge.left_observation_id);
+    const rawRight = asBoundedId(edge.right_observation_id);
+    if (rawLeft === undefined || rawRight === undefined) continue;
+    const left = idRemap.get(rawLeft) ?? rawLeft;
+    const right = idRemap.get(rawRight) ?? rawRight;
+    if (left === right || !admittedIds.has(left) || !admittedIds.has(right)) continue;
     const witness = asBoundedId(edge.witness_span_id);
-    const spanIds = witness !== undefined && catalogs.bySpanId.has(witness) ? [witness] : undefined;
+    const binding = witness === undefined ? undefined : catalogs.bySpanRef.get(witness);
     try {
-      admitted.push(admitGroundedEqualityEdge({
-        edge_id: `eq-${index + 1}`,
+      admitted.push(admitFn({
+        edge_id: `${prefix}-${index + 1}`,
         left_observation_id: left,
         right_observation_id: right,
-        ...(spanIds === undefined ? {} : { supporting_span_ids: spanIds }),
-        epistemic_status: "structural_exact"
-      }, observations, catalogs.catalogs));
-    } catch {
-      continue;
-    }
-  }
-  return admitted;
-}
-
-function admitDifferenceEdges(
-  edges: readonly Record<string, unknown>[],
-  observations: readonly GroundedObservation[],
-  admittedIds: ReadonlySet<string>,
-  catalogs: GroundingCatalogs
-): GroundedDifferenceEdge[] {
-  const admitted: GroundedDifferenceEdge[] = [];
-  for (const [index, edge] of edges.entries()) {
-    const left = asBoundedId(edge.left_observation_id);
-    const right = asBoundedId(edge.right_observation_id);
-    if (left === undefined || right === undefined || !admittedIds.has(left) || !admittedIds.has(right)) continue;
-    const witness = asBoundedId(edge.witness_span_id);
-    const spanIds = witness !== undefined && catalogs.bySpanId.has(witness) ? [witness] : undefined;
-    try {
-      admitted.push(admitGroundedDifferenceEdge({
-        edge_id: `diff-${index + 1}`,
-        left_observation_id: left,
-        right_observation_id: right,
-        ...(spanIds === undefined ? {} : { supporting_span_ids: spanIds }),
+        ...(binding === undefined ? {} : { supporting_spans: [binding.span] }),
         epistemic_status: "structural_exact"
       }, observations, catalogs.catalogs));
     } catch {

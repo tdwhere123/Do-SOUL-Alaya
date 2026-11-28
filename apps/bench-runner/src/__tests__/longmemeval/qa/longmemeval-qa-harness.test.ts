@@ -74,6 +74,22 @@ describe("qa-harness context stitching", () => {
       "[Memory 1 | recorded=2023/01/08 (Sun) 12:49 | session=session-3 | rank=7]\nvisited MoMA\n\n[Memory 2 | rank=2]\nno date fact"
     );
   });
+
+  it("includes speaker attribution in the passage header when provided", () => {
+    const ctx = buildQaAnswerContext([
+      {
+        objectId: "a",
+        content: "I bought watercolor brushes.",
+        eventDate: "2023-05-08T13:56:00.000Z",
+        sessionId: "sess-1",
+        speaker: "user",
+        sourceRank: 1
+      }
+    ]);
+    expect(ctx).toBe(
+      "[Memory 1 | recorded=2023-05-08T13:56:00.000Z | session=sess-1 | speaker=user | rank=1]\nI bought watercolor brushes."
+    );
+  });
 });
 
 describe("qa-harness judge verdict (one-word yes/no)", () => {

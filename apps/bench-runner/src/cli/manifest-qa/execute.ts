@@ -5,8 +5,8 @@ import { executeProviderChatCompletion } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { scoreQaQuestion, type QaDeliveredCandidate } from "../../runs/qa/qa-harness.js";
-import { normalizePublicQaPassages, publicRecallReaderExtras } from "../../runs/qa/qa-answer-context.js";
-import { asPublicRecord, collectPublicRecallRows, publicRecallContentText } from "../../runs/qa/qa-public-recall.js";
+import { publicRecallReaderExtras } from "../../runs/qa/qa-answer-context.js";
+import { asPublicRecord, mergeDeliveredPassages } from "../../runs/qa/qa-public-recall.js";
 import { runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
@@ -314,12 +314,25 @@ async function evaluateItem(
     chat: groundingChat,
     workspaceId: item.workspace_id ?? daemon.workspaceId,
     maxObservationSteps,
-    runFollowupRecall: async (taskEvidence) => callMcpTool(daemon.mcpClient, "soul.recall", {
-      ...recallArgs(item.question, isoClock, "passage", 10),
+    runBridgeRecall: async ({ query, questionTimeIntervals }) => callMcpTool(daemon.mcpClient, "soul.recall", {
+      ...recallArgs(query, isoClock, "full", 16),
+      ...(questionTimeIntervals !== undefined && questionTimeIntervals.length > 0
+        ? { query_coordinates: { question_time: { intervals: questionTimeIntervals } } }
+        : {})
+    }),
+    runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", {
+      ...args,
+      response_view: "full"
+    }),
+    runFollowupRecall: async (taskEvidence, extras) => callMcpTool(daemon.mcpClient, "soul.recall", {
+      ...recallArgs(item.question, isoClock, "full", 16),
+      ...(extras?.questionTimeIntervals !== undefined && extras.questionTimeIntervals.length > 0
+        ? { query_coordinates: { question_time: { intervals: extras.questionTimeIntervals } } }
+        : {}),
       task_evidence: taskEvidence
     })
   });
-  const delivered = publicPassages(grounded.finalRecall);
+  const delivered = publicPassages(grounded.finalRecall, grounded.accumulatedRecalls);
   const extras = publicRecallReaderExtras(grounded.finalRecall);
   const verdict = await scoreQaQuestion({
     questionId: item.question_id,
@@ -377,19 +390,8 @@ function recallArgs(
   };
 }
 
-function publicPassages(recall: unknown): QaDeliveredCandidate[] {
-  return normalizePublicQaPassages(collectPublicRecallRows(recall).map((row, index) => ({
-    objectId: typeof row.object_id === "string" && row.object_id.length > 0
-      ? row.object_id
-      : typeof row.label === "string" && row.label.length > 0
-        ? row.label
-        : `passage-${index + 1}`,
-    content: publicRecallContentText(row),
-    sourceRank: index + 1,
-    ...(row.source_time === undefined ? {} : { source_time: row.source_time as QaDeliveredCandidate["source_time"] }),
-    ...(row.source_disclosure === undefined ? {} : { source_disclosure: row.source_disclosure }),
-    ...(row.recorded_at === undefined ? {} : { recorded_at: row.recorded_at as string | null })
-  })));
+function publicPassages(recall: unknown, accumulatedRecalls: readonly unknown[] = []): QaDeliveredCandidate[] {
+  return mergeDeliveredPassages(recall, accumulatedRecalls);
 }
 
 function writeOutputs(
