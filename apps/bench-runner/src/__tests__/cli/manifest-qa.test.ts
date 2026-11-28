@@ -272,6 +272,69 @@ describe("manifest-qa CLI", () => {
         "manifest-qa", "--manifest", nonStringRevManifest, "--out", numRevOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
       ])).toBe(2);
       expect(existsSync(numRevOut)).toBe(false);
+
+      // Rejects malformed consumer_revision BEFORE reading preparation_path bytes, and rejects malformed snapshot_sha256 BEFORE creating out or cache
+      const binaryPrepFile = join(runRoot, "binary-invalid-utf8.bin");
+      writeFileSync(binaryPrepFile, Buffer.from([0xff, 0xfe, 0xfd]));
+      const badRevWithBinaryPrep = join(runRoot, "manifest-bad-rev-bin-prep.json");
+      const binPrepOut = join(runRoot, "out-bin-prep");
+      const binPrepCache = join(runRoot, "never-created-bin-prep-cache.sqlite");
+      let capturedStderr = "";
+      const origErrWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array) => {
+        capturedStderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stderr.write;
+      try {
+        writeFileSync(badRevWithBinaryPrep, JSON.stringify({
+          items: [{
+            question_id: "q-bin-prep-rev",
+            question: QUESTION,
+            gold_answer: "A",
+            config: {
+              ...f1.admitted.plan.config,
+              consumer_revision: 42,
+              source_index: {
+                cache_root: join(runRoot, "si-cache"),
+                model_id: "m",
+                source_scope: "shared",
+                preparation_path: binaryPrepFile,
+                index: { vector_dimension: 3, entry_count: 0 }
+              }
+            }
+          }]
+        }));
+        expect(await runCli([
+          "manifest-qa", "--manifest", badRevWithBinaryPrep, "--out", binPrepOut, "--cache-sqlite", binPrepCache, "--usd-cap", "0"
+        ])).toBe(2);
+        expect(capturedStderr).toContain("invalid consumer_revision");
+        expect(capturedStderr).not.toContain("invalid UTF-8");
+        expect(existsSync(binPrepOut)).toBe(false);
+        expect(existsSync(binPrepCache)).toBe(false);
+
+        const badDigestManifest = join(runRoot, "manifest-bad-digest.json");
+        const badDigestOut = join(runRoot, "out-bad-digest");
+        const badDigestCache = join(runRoot, "never-created-bad-digest-cache.sqlite");
+        writeFileSync(badDigestManifest, JSON.stringify({
+          items: [{
+            question_id: "q-bad-digest",
+            question: QUESTION,
+            gold_answer: "A",
+            config: {
+              ...f1.admitted.plan.config,
+              snapshot_path: join(runRoot, "missing-never-opened-2.sqlite"),
+              snapshot_sha256: 42
+            }
+          }]
+        }));
+        expect(await runCli([
+          "manifest-qa", "--manifest", badDigestManifest, "--out", badDigestOut, "--cache-sqlite", badDigestCache, "--usd-cap", "0"
+        ])).toBe(2);
+        expect(existsSync(badDigestOut)).toBe(false);
+        expect(existsSync(badDigestCache)).toBe(false);
+      } finally {
+        process.stderr.write = origErrWrite;
+      }
     } finally {
       if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
       if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;

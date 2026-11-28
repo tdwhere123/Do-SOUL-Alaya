@@ -143,6 +143,9 @@ function bindConfig(item: ManifestQaItem, out: string, scratch: string) {
   const current = readCurrentExtractionAuthorityRevision();
   validateSuppliedConfigRevisionAndSchema(item, raw, current);
   const sha256 = hashRegularFileNoFollow(snapshotPath);
+  if (Object.hasOwn(raw, "snapshot_sha256") && raw.snapshot_sha256 !== undefined && raw.snapshot_sha256 !== sha256) {
+    throw new AlayaError("CONFLICT", "snapshot_sha256 does not match snapshot file");
+  }
   const digestDir = join(scratch, sha256);
   ensureContainedPhysicalDirectory(out, digestDir, "scratch snapshot digest directory", true);
   const copy = join(digestDir, "source-index.sqlite");
@@ -181,13 +184,12 @@ function validateSuppliedConfigRevisionAndSchema(
       throw new AlayaError("CONFLICT", "snapshot already binds a different consumer revision");
     }
   }
+  const hasExplicitDigest = Object.hasOwn(raw, "snapshot_sha256") && raw.snapshot_sha256 !== undefined;
   SemanticChainConfigSchema.parse({
     ...raw,
     ...(item.interpretation_clock === undefined ? {} : { interpretation_clock: item.interpretation_clock }),
     consumer_revision: currentRevision,
-    snapshot_sha256: typeof raw.snapshot_sha256 === "string" && /^[0-9a-f]{64}$/u.test(raw.snapshot_sha256)
-      ? raw.snapshot_sha256
-      : "0".repeat(64)
+    ...(hasExplicitDigest ? {} : { snapshot_sha256: "0".repeat(64) })
   });
 }
 
@@ -336,19 +338,6 @@ function collectRawConfigInputPaths(item: ManifestQaItem, raw: Record<string, un
     assertNotHeldOut(declaredPath);
     paths.add(declaredPath);
   }
-  const sourceIndex = asPublicRecord(raw.source_index);
-  if (typeof sourceIndex?.preparation_path === "string" && sourceIndex.preparation_path.length > 0) {
-    const prepPath = sourceIndex.preparation_path;
-    if (existsSync(prepPath)) {
-      const prep = asPublicRecord(readChainArtifact(prepPath));
-      for (const nested of [prep?.snapshot_path, asPublicRecord(prep?.execution)?.cache_root]) {
-        if (typeof nested === "string" && nested.length > 0) {
-          assertNotHeldOut(nested);
-          paths.add(nested);
-        }
-      }
-    }
-  }
   for (const p of semanticChainCacheInputPaths({ config: raw }, { noFollowDirectories: true, validatePath: assertNotHeldOut })) {
     assertNotHeldOut(p);
     paths.add(p);
@@ -356,25 +345,52 @@ function collectRawConfigInputPaths(item: ManifestQaItem, raw: Record<string, un
   return [...paths];
 }
 
-function preflightItemConfigPaths(args: ManifestQaArgs, item: ManifestQaItem): void {
-  const raw = loadConfig(item);
-  for (const inputPath of collectRawConfigInputPaths(item, raw)) {
-    assertNotHeldOut(inputPath);
-    refuseOverlap(args.out, inputPath);
-    for (const name of OUTPUT_ARTIFACT_NAMES) {
-      if (sameExistingInode(join(args.out, name), inputPath)) {
-        throw new AlayaError("CONFLICT", `output artifact ${name} shares inode with input path: ${inputPath}`);
-      }
-    }
-    if (args.cacheSqlite !== undefined) {
-      for (const cacheCandidate of cacheSidecarPaths(args.cacheSqlite)) {
-        if (canonicalPathsOverlap(canonicalPath(cacheCandidate), canonicalPath(inputPath)) || sameExistingInode(cacheCandidate, inputPath)) {
-          throw new AlayaError("CONFLICT", `completion cache overlaps input path: ${inputPath}`);
+function collectNestedPreparationPaths(raw: Record<string, unknown>): string[] {
+  const nestedPaths: string[] = [];
+  const sourceIndex = asPublicRecord(raw.source_index);
+  if (typeof sourceIndex?.preparation_path === "string" && sourceIndex.preparation_path.length > 0) {
+    const prepPath = sourceIndex.preparation_path;
+    assertNotHeldOut(prepPath);
+    assertNoSymlinkOrHardLinkTarget(prepPath, "source_index.preparation_path");
+    if (existsSync(prepPath)) {
+      const prep = asPublicRecord(readChainArtifact(prepPath));
+      for (const nested of [prep?.snapshot_path, asPublicRecord(prep?.execution)?.cache_root]) {
+        if (typeof nested === "string" && nested.length > 0) {
+          assertNotHeldOut(nested);
+          nestedPaths.push(nested);
         }
       }
     }
   }
+  return nestedPaths;
+}
+
+function validateInputPathAgainstOutAndCache(args: ManifestQaArgs, inputPath: string): void {
+  assertNotHeldOut(inputPath);
+  refuseOverlap(args.out, inputPath);
+  for (const name of OUTPUT_ARTIFACT_NAMES) {
+    if (sameExistingInode(join(args.out, name), inputPath)) {
+      throw new AlayaError("CONFLICT", `output artifact ${name} shares inode with input path: ${inputPath}`);
+    }
+  }
+  if (args.cacheSqlite !== undefined) {
+    for (const cacheCandidate of cacheSidecarPaths(args.cacheSqlite)) {
+      if (canonicalPathsOverlap(canonicalPath(cacheCandidate), canonicalPath(inputPath)) || sameExistingInode(cacheCandidate, inputPath)) {
+        throw new AlayaError("CONFLICT", `completion cache overlaps input path: ${inputPath}`);
+      }
+    }
+  }
+}
+
+function preflightItemConfigPaths(args: ManifestQaArgs, item: ManifestQaItem): void {
+  const raw = loadConfig(item);
+  for (const inputPath of collectRawConfigInputPaths(item, raw)) {
+    validateInputPathAgainstOutAndCache(args, inputPath);
+  }
   validateSuppliedConfigRevisionAndSchema(item, raw, readCurrentExtractionAuthorityRevision());
+  for (const nestedPath of collectNestedPreparationPaths(raw)) {
+    validateInputPathAgainstOutAndCache(args, nestedPath);
+  }
 }
 
 function refuseOverlap(out: string, snapshotPath: string): void {
