@@ -37,7 +37,9 @@ import { buildSummary, isValidEvaluatedVerdict, type SummaryRunMeta } from "./su
 
 const MAX_PAID_RETRIES = 3;
 const RETRY_DELAYS_MS = [800, 2000, 4000] as const;
-const MAX_OUTPUT_TOKENS = 1600;
+const GROUNDING_MAX_OUTPUT_TOKENS = 4096;
+const ANSWER_MAX_OUTPUT_TOKENS = 2800;
+const JUDGE_MAX_OUTPUT_TOKENS = 1600;
 
 export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
   const openSnapshots = new Map<string, OpenAdmittedRegularFile>();
@@ -83,9 +85,9 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
 
     cache = openCompletionCache(admitted.boundCacheSqlite);
     outputsReady = true;
-    const answer = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, false);
-    const judge = cachedChat(judgeCfg, judgePricing, cache, rawArgs.usdCap, false);
-    const grounding = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, true);
+    const answer = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, ANSWER_MAX_OUTPUT_TOKENS, true);
+    const judge = cachedChat(judgeCfg, judgePricing, cache, rawArgs.usdCap, JUDGE_MAX_OUTPUT_TOKENS, false);
+    const grounding = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, GROUNDING_MAX_OUTPUT_TOKENS, true);
     for (const [groupIndex, group] of grouped.entries()) {
       const groupSessionRoot = join(
         sessionsRoot,
@@ -217,6 +219,7 @@ function cachedChat(
   resolvedPricing: QaModelPricing | undefined,
   cache: CompletionCache,
   usdCap: number | undefined,
+  maxOutputTokens: number,
   jsonObject: boolean
 ): QaChatFn {
   return async (system, user) => {
@@ -224,7 +227,7 @@ function cachedChat(
       providerUrl: config.url,
       model: config.model,
       temperature: 0,
-      maxTokens: MAX_OUTPUT_TOKENS,
+      maxTokens: maxOutputTokens,
       mode: "json",
       jsonObject,
       messages: [
@@ -240,7 +243,7 @@ function cachedChat(
     const pricing = resolvedPricing ?? requireQaModelPricing(config.url, config.model);
     const upperInputTokens = Buffer.byteLength(JSON.stringify(key.messages), "utf8") + 256;
     const upperAttemptUsd = estimateCompletionUsd(
-      { prompt_tokens: upperInputTokens, completion_tokens: MAX_OUTPUT_TOKENS },
+      { prompt_tokens: upperInputTokens, completion_tokens: maxOutputTokens },
       pricing
     );
 
@@ -261,7 +264,7 @@ function cachedChat(
           systemPrompt: system,
           userPrompt: user,
           temperature: 0,
-          maxOutputTokens: MAX_OUTPUT_TOKENS,
+          maxOutputTokens,
           timeoutMs: 90_000,
           mode: "json",
           jsonObject,
@@ -357,7 +360,7 @@ async function evaluateItem(
     bridgeResponses: grounded.roundBreakdown.bridgeResponses,
     admittedRootIds,
     workspaceId,
-    passageCharBudget: 42_000
+    passageCharBudget: 38_000
   });
   const baseExtras = publicRecallReaderExtras(grounded.finalRecall);
   const calculation = mergeCumulativeCalculation(baseExtras.calculation, grounded, packed.deliveredIntervals);

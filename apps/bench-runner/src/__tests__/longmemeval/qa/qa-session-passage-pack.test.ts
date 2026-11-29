@@ -420,4 +420,79 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(reduction.evidence_synthesis.extensive_sums[0]?.total).toBe(40);
     expect(reduction.evidence_synthesis.span_days_earliest_to_latest).toBe(2);
   });
+
+  it("preserves middle User turns verbatim while compacting long Assistant essays across multi-turn sessions", () => {
+    const midUserTurn = "User: Also, I bought a vintage Leica M6 last Tuesday for 440 euros.";
+    const longAssistant1 = `Assistant: ${"Detailed camera history essay. ".repeat(30)}`;
+    const longAssistant2 = `Assistant: ${"Further lens recommendation treatise. ".repeat(30)}`;
+    const multiTurnSession = [
+      "User: Hi there!",
+      longAssistant1,
+      midUserTurn,
+      longAssistant2
+    ].join("\n");
+    const tier0MultiTurn = [
+      "User: I moved from my home country four years ago.",
+      `Assistant: ${"Welcoming essay about moving abroad. ".repeat(25)}`
+    ].join("\n");
+
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: {
+        results: [
+          makePinnedRow("tier0-session", tier0MultiTurn, { sourceId: "host-session:t0:r1", digest: DIGEST_A }),
+          makePinnedRow("tier2-session", multiTurnSession, { sourceId: "host-session:t2:r1", digest: DIGEST_B })
+        ]
+      },
+      initialRecall: { results: [] },
+      admittedRootIds: new Set(["tier0-session"]),
+      workspaceId: "ws-pack",
+      passageCharBudget: 1_800
+    });
+
+    const t0 = packed.passages.find((p) => p.objectId === "tier0-session")!;
+    const t2 = packed.passages.find((p) => p.objectId === "tier2-session")!;
+    expect(t2.content).toContain(midUserTurn);
+    expect(t2.content).toContain("\n[...]");
+    expect(t2.content.length).toBeLessThan(multiTurnSession.length);
+    expect(t0.content).toContain("User: I moved from my home country four years ago.");
+  });
+
+  it("bounds noisy bridge tail rows to <= 48 passages while preserving all Tier 0 witnesses and same-session siblings", () => {
+    const bridgeResponses = Array.from({ length: 6 }, (_, bIdx) => ({
+      results: Array.from({ length: 12 }, (__, rIdx) => {
+        const id = `bridge-${bIdx}-rank-${rIdx}`;
+        return makePinnedRow(id, `Bridge ${bIdx} rank ${rIdx} content.`, {
+          sourceId: bIdx === 5 && (rIdx === 10 || rIdx === 11) ? "host-session:witness-sess:r1" : `host-session:b${bIdx}-r${rIdx}:r1`,
+          digest: DIGEST_C
+        });
+      })
+    }));
+    const finalRecall = {
+      results: Array.from({ length: 16 }, (_, i) =>
+        makePinnedRow(`final-${i}`, `Final ${i} content.`, {
+          sourceId: i === 15 ? "host-session:witness-sess:r0" : `host-session:fin-${i}:r1`,
+          digest: DIGEST_A
+        })
+      )
+    };
+    const initialRecall = {
+      results: Array.from({ length: 12 }, (_, i) =>
+        makePinnedRow(`init-${i}`, `Init ${i} content.`, {
+          sourceId: `host-session:init-${i}:r1`,
+          digest: DIGEST_B
+        })
+      )
+    };
+    const admittedId = "bridge-5-rank-11";
+    const packed = packDeliveredPassagesForReader({
+      finalRecall,
+      initialRecall,
+      bridgeResponses,
+      admittedRootIds: new Set([admittedId]),
+      workspaceId: "ws-pack"
+    });
+    expect(packed.passages.length).toBeLessThanOrEqual(48);
+    expect(packed.passages.some((p) => p.objectId === admittedId)).toBe(true);
+    expect(packed.passages.some((p) => p.objectId === "final-15")).toBe(true);
+  });
 });

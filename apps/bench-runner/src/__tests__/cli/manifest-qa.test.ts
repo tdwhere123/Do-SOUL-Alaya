@@ -381,7 +381,7 @@ describe("manifest-qa CLI", () => {
         const systemPrompt = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
         const userPrompt = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
         const isJudge = userPrompt.includes("GOLD") || systemPrompt.includes("grader") || systemPrompt.includes("Judge");
-        const isGrounding = parsed.response_format?.type === "json_object";
+        const isGrounding = systemPrompt.includes("C<n>:S<m>") || userPrompt.includes("\nspans:\n") || systemPrompt.includes("task_evidence") || userPrompt.includes("HostSpanCatalog");
         const content = isGrounding
           ? JSON.stringify({
               contract: {
@@ -398,7 +398,15 @@ describe("manifest-qa CLI", () => {
               equality_edges: [],
               difference_edges: []
             })
-          : isJudge ? "MAYBE_UNJUDGED" : "Alpha";
+          : isJudge
+            ? "MAYBE_UNJUDGED"
+            : JSON.stringify({
+                evidence_ledger: [],
+                coreference_and_calculations: "",
+                premise_checks: [],
+                must_abstain: false,
+                final_answer: "Alpha"
+              });
         return new Response(
           JSON.stringify({
             id: "chatcmpl-test",
@@ -453,7 +461,7 @@ describe("manifest-qa CLI", () => {
         const systemPrompt = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
         const userPrompt = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
         const isJudge = userPrompt.includes("GOLD") || systemPrompt.includes("grader") || systemPrompt.includes("Judge");
-        const isGrounding = parsed.response_format?.type === "json_object";
+        const isGrounding = systemPrompt.includes("C<n>:S<m>") || userPrompt.includes("\nspans:\n") || systemPrompt.includes("task_evidence") || userPrompt.includes("HostSpanCatalog");
         const content = isGrounding
           ? JSON.stringify({
               contract: {
@@ -470,7 +478,15 @@ describe("manifest-qa CLI", () => {
               equality_edges: [],
               difference_edges: []
             })
-          : isJudge ? "yes" : "Alpha";
+          : isJudge
+            ? "yes"
+            : JSON.stringify({
+                evidence_ledger: [],
+                coreference_and_calculations: "",
+                premise_checks: [],
+                must_abstain: false,
+                final_answer: "Alpha"
+              });
         return new Response(
           JSON.stringify({
             id: "chatcmpl-retry-test",
@@ -1024,7 +1040,7 @@ describe("manifest-qa CLI", () => {
             const sysText = key.messages.find((m) => m.role === "system")?.content ?? "";
             const userText = key.messages.find((m) => m.role === "user")?.content ?? "";
             seenPrompts.push(userText);
-            const synthetic = sysText.includes("task_evidence") || userText.includes("HostSpanCatalog") || userText.includes("catalog")
+            const synthetic = sysText.includes("C<n>:S<m>") || userText.includes("\nspans:\n") || sysText.includes("task_evidence") || userText.includes("HostSpanCatalog") || userText.includes("catalog")
               ? JSON.stringify({
                   contract: {
                     objective: { kind: "open_qa" },
@@ -1042,9 +1058,13 @@ describe("manifest-qa CLI", () => {
                 })
               : userText.includes("GOLD") || sysText.includes("grader") || sysText.includes("Judge")
                 ? "yes"
-                : userText.includes("Beta")
-                  ? "Beta project"
-                  : "Alpha project";
+                : JSON.stringify({
+                    evidence_ledger: [],
+                    coreference_and_calculations: "",
+                    premise_checks: [],
+                    must_abstain: false,
+                    final_answer: userText.includes("Beta") ? "Beta project" : "Alpha project"
+                  });
             inner.put(key, synthetic, { prompt_tokens: 10, completion_tokens: 2 });
             return inner.get(key);
           }

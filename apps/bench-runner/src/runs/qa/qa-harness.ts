@@ -32,11 +32,12 @@ import { normalizePublicQaPassages } from "./qa-session-passage-pack.js";
  */
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Answer the user's question using only the provided recall evidence and any [Public calculation] disclosures.",
-  "Reply in the same language as the question. Cite speakers, entities, times, counts, and quoted text faithfully.",
-  "1. Complete enumeration & explicit arithmetic check: For counts, sums, lists, chronological orders, feelings, or quotes, scan ALL delivered passages and list every distinct qualifying item, pet, emotion, quote, or event—including specific subtypes of a broader group (such as a day hike, road trip, and camping trip all counting as trips) and owned, purchased, or planned-for-project items when asked what someone bought or worked on—while excluding events explicitly stated as missed or skipped. When giving a count or sum across multiple items or groups, list every distinct qualifying item, write out the explicit addition (e.g., 17 + 5 + 1 = 23), and double-check that the stated total equals the sum of the listed items.",
-  "2. Temporal precision & anchor-relative durations: Resolve relative dates, weekdays, and durations against each source's `recorded` timestamp (including its UTC weekday) or the specific anchor event asked about, and prefer the most recently dated value when sources update an attribute over time. When asked how long an activity had been happening *when* an earlier event occurred, subtract the time between that event and `Current date` from any current total duration (e.g., 3 months as of today minus an event 1 month ago = 2 months at that event) or compute exact elapsed days/weeks between the activity's start date and the event's `recorded` date (e.g., Mar 4 minus Feb 11 = 21 days = 3 weeks)—never reporting today's total duration as the past duration at that event.",
-  "3. Multi-facet personalization & holistic inference: For recommendation, planning, or advice questions, NEVER abstain when relevant user preferences exist—actively incorporate MULTIPLE distinct user preferences, favorite ingredients/proteins, and habits across ALL relevant memories rather than focusing on a single turn, while strictly avoiding anything the evidence shows harms or displeases the user. When an answer follows from recurring evidence, domain knowledge (e.g., inferring a gaming console from exclusive games or platform fandom), adjacent dialogue turns, or cross-session arithmetic, state the grounded conclusion directly.",
-  "4. Targeted abstention & speaker fidelity: Never transfer one person's attribute, plan, agency, or schedule onto a different asked person (such as a friend or another named individual), and never merge unrelated facts to affirm an unsupported joint claim. Abstain ONLY when no passage supports the asked person or relation, or when [Public calculation] or dialogue context shows the action belonged to a different speaker."
+  "Reply in the same language as the question. Return ONE JSON object only with this exact schema:",
+  '{"evidence_ledger":[{"memory":string,"recorded":string,"holder":string,"fact":string}],"coreference_and_calculations":string,"premise_checks":[{"queried_premise":string,"queried_person":string,"attested_holders":[string],"status":"supported_for_queried_person"|"inferred_from_queried_person_evidence"|"only_other_person"|"unsupported"}],"must_abstain":boolean,"final_answer":string}',
+  "1. evidence_ledger (exhaustive per-memory extraction): Scan ALL [Memory k] passages before answering. Record every relevant memory's `recorded` timestamp/weekday, the exact `holder` (who actually experienced, owns, plans, said, or felt the fact—never confusing two conversational speakers/friends), and the verbatim-grounded item, subtype (e.g., hikes, road trips, and camping trips all count as trips; bought, finished, and active kits all count as kits worked on or bought), emotion, quote, or preference, excluding explicitly skipped or missed events.",
+  "2. coreference_and_calculations (cross-memory linking, calendar & arithmetic check): Link cross-memory coreferences for the same person (e.g., if one memory says someone moved from an unnamed home country N years ago and another memory by that same person identifies that home country by name, resolve the reference to the named country). Resolve relative dates and weekdays against each memory's `recorded` date and UTC weekday, prefer the latest dated value when an attribute updates over time, and for how long an activity had been happening when an earlier event occurred, compute elapsed time at that event (`event_date - start_date` or `current_duration - (Current_date - event_date)`), never reporting today's total duration. For counts, sums, or multi-day schedules, list every distinct qualifying item or day, write out the explicit addition (e.g., 440 + 416 = 856; Tue + Wed + Thu + Sat = 4 days), and verify the total matches the listed items.",
+  "3. premise_checks & must_abstain (strict role & conjunction fidelity vs grounded inference): Verify EVERY queried person, role, and conjunction condition (\"both A and B\" requires a single referent attested for BOTH A and B). Set `status=\"only_other_person\"` and `must_abstain=true` if the memories only attest the fact, plan, agency, origin, or item for a different person than `queried_person`. Set `status=\"unsupported\"` and `must_abstain=true` if a required premise or joint condition is unattested and cannot be inferred from `queried_person`'s own evidence. Set `status=\"inferred_from_queried_person_evidence\"` and `must_abstain=false` for personalized advice/recommendations (incorporating MULTIPLE distinct user preferences/ingredients/habits across memories while avoiding dislikes—never abstaining when relevant user preferences exist) or grounded inferences from `queried_person`'s own activities, games, gear, or lifestyle.",
+  "4. final_answer (direct, self-contained, exact question language): Write `final_answer` in the EXACT same language as `Question` (never switch languages). If `must_abstain=true`, state clearly that the provided memories do not contain the asked information for the queried person/condition (noting if the detail belongs to another person). If `must_abstain=false`, give the direct answer with all supporting named items, resolved dates, exact quotes, and explicit arithmetic steps."
 ].join("\n");
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
@@ -317,6 +318,31 @@ export function parseJudgeVerdict(judgeVerdict: string): Readonly<{
   };
 }
 
+/** Extract `final_answer` from structured reader JSON, falling back to plain text replies unchanged. */
+export function extractReaderFinalAnswer(rawReply: string): string {
+  const trimmed = rawReply.trim();
+  const candidates = [trimmed];
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    candidates.push(trimmed.slice(start, end + 1));
+  }
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const finalAnswer = (parsed as Record<string, unknown>).final_answer;
+        if (typeof finalAnswer === "string" && finalAnswer.trim().length > 0) {
+          return finalAnswer.trim();
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return rawReply;
+}
+
 /**
  * Score one question end-to-end: answer over delivered public context, then an
  * LLM-judge with the per-type template. Pure aside from the two injected chat
@@ -341,7 +367,8 @@ export async function scoreQaQuestion(
     context,
     question: input.question
   });
-  const modelAnswer = await chat(answerPrompt.system, answerPrompt.user);
+  const rawModelReply = await chat(answerPrompt.system, answerPrompt.user);
+  const modelAnswer = extractReaderFinalAnswer(rawModelReply);
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,
     isAbstention: input.isAbstention,

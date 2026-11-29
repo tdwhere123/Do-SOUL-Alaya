@@ -3,6 +3,7 @@ import {
   ANSWER_SYSTEM_UNIVERSAL,
   buildAnswerPrompt,
   buildJudgePrompt,
+  extractReaderFinalAnswer,
   scoreQaQuestion
 } from "../../../runs/qa/qa-harness.js";
 import {
@@ -253,5 +254,76 @@ describe("post-answer judge still dispatches official rubrics", () => {
     });
     expect(update.user).toContain("updated answer is the required one");
     expect(update.user).toContain("Correct Answer: Seattle");
+  });
+});
+
+describe("structured reader JSON extraction and abstention_guard suppression", () => {
+  it("extracts final_answer from structured JSON (answered, abstained, and fenced) and falls back to plain text", async () => {
+    const answeredJson = JSON.stringify({
+      evidence_ledger: [{ memory: "Memory 1", recorded: "2023-05-08", holder: "Caroline", fact: "packed suitcase" }],
+      coreference_and_calculations: "Direct match",
+      premise_checks: [{ queried_premise: "suitcase", queried_person: "Caroline", attested_holders: ["Caroline"], status: "supported_for_queried_person" }],
+      must_abstain: false,
+      final_answer: "  Blue suitcase  "
+    });
+    const abstainedJson = "```json\n" + JSON.stringify({
+      evidence_ledger: [{ memory: "Memory 1", recorded: "2023-05-08", holder: "Caroline", fact: "went yesterday" }],
+      coreference_and_calculations: "Asked about Melanie, evidence only attests Caroline",
+      premise_checks: [{ queried_premise: "went", queried_person: "Melanie", attested_holders: ["Caroline"], status: "only_other_person" }],
+      must_abstain: true,
+      final_answer: "The provided memories do not contain this information for Melanie (only Caroline is attested)."
+    }) + "\n```";
+    expect(extractReaderFinalAnswer(answeredJson)).toBe("Blue suitcase");
+    expect(extractReaderFinalAnswer(abstainedJson)).toBe(
+      "The provided memories do not contain this information for Melanie (only Caroline is attested)."
+    );
+    expect(extractReaderFinalAnswer("Plain text Paris")).toBe("Plain text Paris");
+    expect(extractReaderFinalAnswer(JSON.stringify({ final_answer: "   " }))).toBe(JSON.stringify({ final_answer: "   " }));
+
+    const { chat } = fakeChat([abstainedJson, "yes"]);
+    const verdict = await scoreQaQuestion(
+      {
+        questionId: "q-abs",
+        questionType: "single-session-user",
+        isAbstention: true,
+        question: "Where did Melanie go?",
+        questionDate: "2023/08/10",
+        goldAnswer: "Only Caroline went.",
+        delivered: PASSAGES
+      },
+      chat
+    );
+    expect(verdict.modelAnswer).toBe(
+      "The provided memories do not contain this information for Melanie (only Caroline is attested)."
+    );
+    expect(verdict.correct).toBe(true);
+  });
+
+  it("never emits evidence_synthesis.abstention_guard in [Public calculation]", () => {
+    const receipt = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          confirmed_component_count: 1,
+          candidate_unknown_component_count: 0,
+          abstention_guard: "grounded_evidence_present"
+        }
+      }
+    });
+    expect(receipt.context).toContain("evidence_synthesis.confirmed_component_count=1");
+    expect(receipt.context).not.toContain("abstention_guard");
+    expect(receipt.context).not.toContain("grounded_evidence_present");
+
+    const onlyGuard = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        evidence_synthesis: {
+          abstention_guard: "grounded_evidence_present"
+        }
+      }
+    });
+    expect(onlyGuard.context).not.toContain("abstention_guard");
+    expect(onlyGuard.context).not.toContain("grounded_evidence_present");
   });
 });

@@ -18,10 +18,17 @@ import {
 
 const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
-const MAX_PASSAGE_PACK_CHARS = 42_000;
+const SPEAKER_TURN_SPLIT_RE = /(?=\n(?:User|Assistant):\s)/u;
+const MAX_PASSAGE_PACK_CHARS = 38_000;
+const MAX_PACKED_PASSAGES = 48;
 const COMPACT_TRIGGER_CHARS = 1_200;
 const COMPACT_HEAD_CHARS = 820;
 const COMPACT_TAIL_CHARS = 280;
+const USER_TURN_VERBATIM_LIMIT = 1_100;
+const USER_TURN_HEAD_CHARS = 760;
+const USER_TURN_TAIL_CHARS = 240;
+const ASSISTANT_TURN_VERBATIM_LIMIT = 520;
+const ASSISTANT_TURN_HEAD_CHARS = 360;
 
 export interface QaPublicPassage extends QaDeliveredCandidate {
   readonly source_time?: { readonly kind: "known"; readonly at: string } | { readonly kind: "unknown"; readonly reason: string };
@@ -107,7 +114,8 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
   const hasRoundBreakdown = input.initialRecall !== undefined ||
     (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
   const { staged, deliveredIntervals } = stagePassagesForPacking(input, hasRoundBreakdown);
-  const ordered = orderBySessionGroups(staged);
+  const grouped = orderBySessionGroups(staged);
+  const ordered = hasRoundBreakdown ? boundOrderedPassages(grouped, MAX_PACKED_PASSAGES) : grouped;
   const tierByObjectId = new Map<string, 0 | 1 | 2>();
   for (const entry of ordered) {
     const prev = tierByObjectId.get(entry.candidate.objectId);
@@ -120,6 +128,25 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
     ? basePassages
     : compactLowerTierDistractors(basePassages, tierByObjectId, input.passageCharBudget);
   return { passages, deliveredIntervals, tierByObjectId };
+}
+
+function boundOrderedPassages(ordered: readonly StagedPassageEntry[], maxCount: number): StagedPassageEntry[] {
+  if (ordered.length <= maxCount) return [...ordered];
+  const protectedPrefixes = new Set<string>();
+  for (const entry of ordered) {
+    if (entry.tier === 0 && entry.sessionPrefix !== undefined) protectedPrefixes.add(entry.sessionPrefix);
+  }
+  const isProtected = (entry: StagedPassageEntry): boolean =>
+    entry.tier === 0 || (entry.sessionPrefix !== undefined && protectedPrefixes.has(entry.sessionPrefix));
+  const dropped = new Set<number>();
+  const excess = ordered.length - maxCount;
+  for (const targetTier of [2, 1] as const) {
+    for (let i = ordered.length - 1; i >= 0 && dropped.size < excess; i -= 1) {
+      const entry = ordered[i]!;
+      if (entry.tier === targetTier && !isProtected(entry)) dropped.add(i);
+    }
+  }
+  return ordered.filter((_, idx) => !dropped.has(idx));
 }
 
 function stagePassagesForPacking(
@@ -163,18 +190,30 @@ function stagePassagesForPacking(
     });
     return true;
   };
+  const isAdmittedRow = (item: NormalizedResponseRow): boolean =>
+    input.admittedRootIds !== undefined &&
+    ((item.rootId !== undefined && input.admittedRootIds.has(item.rootId)) || input.admittedRootIds.has(item.candidate.objectId));
   if (hasRoundBreakdown) {
-    const finalTopCount = Math.min(10, finalRows.length);
+    const finalTopCount = Math.min(12, finalRows.length);
     for (let i = 0; i < finalTopCount; i += 1) acceptEntry(finalRows[i]!, 1);
     for (const rows of pointerGroups) for (const item of rows) acceptEntry(item, 1);
     const remainingBridgeRows: NormalizedResponseRow[] = [];
     for (const rows of bridgeGroups) {
       let novelTier1 = 0;
-      for (const item of rows) if (novelTier1 < 2 && acceptEntry(item, 1)) novelTier1 += 1; else remainingBridgeRows.push(item);
+      let keptTail = 0;
+      for (const item of rows) {
+        if (isAdmittedRow(item)) acceptEntry(item, 1);
+        else if (novelTier1 < 2) { if (acceptEntry(item, 1)) novelTier1 += 1; }
+        else if (keptTail < 3) { remainingBridgeRows.push(item); keptTail += 1; }
+      }
     }
     for (let i = finalTopCount; i < finalRows.length; i += 1) acceptEntry(finalRows[i]!, 2);
     for (const item of remainingBridgeRows) acceptEntry(item, 2);
-    for (const item of initialRows) acceptEntry(item, 2);
+    let initialTier2 = 0;
+    for (const item of initialRows) {
+      if (isAdmittedRow(item)) acceptEntry(item, 2);
+      else if (initialTier2 < 8 && acceptEntry(item, 2)) initialTier2 += 1;
+    }
   } else {
     for (const item of finalRows) acceptEntry(item, 1);
     for (const rows of fallbackGroups) for (const item of rows) acceptEntry(item, 2);
@@ -182,29 +221,61 @@ function stagePassagesForPacking(
   return { staged, deliveredIntervals };
 }
 
-/** Compacts lower-tier boilerplate when stitched passage text exceeds the safe budget, preserving Tier 0 and top-8 Tier 1 verbatim. */
+function compactMultiTurnSegments(content: string, compactLongUser: boolean): string | undefined {
+  const segments = content.split(SPEAKER_TURN_SPLIT_RE);
+  if (segments.length < 2) return undefined;
+  return segments.map((segment) => {
+    if (segment.startsWith("User:") || segment.startsWith("\nUser:")) {
+      if (!compactLongUser || segment.length <= USER_TURN_VERBATIM_LIMIT) return segment;
+      return `${segment.slice(0, USER_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-USER_TURN_TAIL_CHARS)}`;
+    }
+    return segment.length > ASSISTANT_TURN_VERBATIM_LIMIT
+      ? `${segment.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]`
+      : segment;
+  }).join("");
+}
+
+function compactPassageContent(content: string): string {
+  const multiTurn = compactMultiTurnSegments(content, true);
+  if (multiTurn !== undefined) return multiTurn;
+  return `${content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${content.slice(-COMPACT_TAIL_CHARS)}`;
+}
+
+/** Compacts lower-tier boilerplate when stitched passage text exceeds the safe budget, keeping User turns intact. */
 export function compactLowerTierDistractors(
   passages: readonly QaDeliveredCandidate[],
   tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
   passageCharBudget: number
 ): QaDeliveredCandidate[] {
   const effectiveCap = Math.min(passageCharBudget, MAX_PASSAGE_PACK_CHARS);
-  if (passages.reduce((sum, item) => sum + item.content.length, 0) <= effectiveCap) return [...passages];
+  let totalChars = passages.reduce((sum, item) => sum + item.content.length, 0);
+  if (totalChars <= effectiveCap) return [...passages];
   let tier1KeptVerbatim = 0;
-  return passages.map((item) => {
+  const top8Tier1Indices: number[] = [];
+  const tier0Indices: number[] = [];
+  const result = passages.map((item, idx) => {
     const tier = tierByObjectId.get(item.objectId) ?? 2;
-    if (tier === 0) return item;
-    if (tier === 1) {
-      const keepFull = tier1KeptVerbatim < 8;
+    if (tier === 0) { tier0Indices.push(idx); return item; }
+    if (tier === 1 && tier1KeptVerbatim < 8) {
       tier1KeptVerbatim += 1;
-      if (keepFull) return item;
+      top8Tier1Indices.push(idx);
+      return item;
     }
     if (item.content.length <= COMPACT_TRIGGER_CHARS) return item;
-    return {
-      ...item,
-      content: `${item.content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${item.content.slice(-COMPACT_TAIL_CHARS)}`
-    };
+    const compacted = compactPassageContent(item.content);
+    totalChars -= item.content.length - compacted.length;
+    return { ...item, content: compacted };
   });
+  for (const idx of [...top8Tier1Indices, ...tier0Indices]) {
+    if (totalChars <= effectiveCap) break;
+    const item = result[idx]!;
+    const compacted = compactMultiTurnSegments(item.content, false);
+    if (compacted !== undefined && compacted.length < item.content.length) {
+      totalChars -= item.content.length - compacted.length;
+      result[idx] = { ...item, content: compacted };
+    }
+  }
+  return result;
 }
 
 function normalizeOneResponse(response: unknown, sessionByRootId: Map<string, string>): NormalizedResponseRow[] {

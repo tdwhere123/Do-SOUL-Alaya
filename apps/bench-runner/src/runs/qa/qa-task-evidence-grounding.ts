@@ -113,7 +113,7 @@ export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceR
       intervals = pickIntervals(proposal2.contract, intervals);
       const round2Extras = await runAcquisitionRound(
         input, [input.initialRecall, ...state.pointerResponses, ...state.bridgeResponses], proposal2, catalogs2, intervals, state,
-        { maxAdj: 3, maxDir: 2, maxCut: 0, maxBridge: 3, autoShort: false, postBridgeAutoShort: 0 }
+        { maxAdj: 4, maxDir: 2, maxCut: 0, maxBridge: 3, autoShort: false, postBridgeAutoShort: 2 }
       );
       if (round2Extras.length > 0) {
         const combined2 = mergeNewCatalogs(combined1.catalogs, round2Extras, workspaceId);

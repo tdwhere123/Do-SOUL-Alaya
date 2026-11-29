@@ -5,7 +5,7 @@ import {
   type QaPublicPassage
 } from "./qa-session-passage-pack.js";
 
-const MAX_EVIDENCE_SYNTHESIS_CHARS = 6_000;
+const MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000;
 
 export interface QaContextExposure {
   readonly objectId: string;
@@ -153,15 +153,17 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
   if (rec === undefined) return assignedLine("evidence_synthesis", synthesis);
   const lines: string[] = [
     ...assignedLine("evidence_synthesis.confirmed_component_count", rec.confirmed_component_count),
-    ...assignedLine("evidence_synthesis.candidate_unknown_component_count", rec.candidate_unknown_component_count),
-    ...assignedLine("evidence_synthesis.abstention_guard", rec.abstention_guard)
+    ...assignedLine("evidence_synthesis.candidate_unknown_component_count", rec.candidate_unknown_component_count)
   ];
   appendExtensiveSumLines(lines, rec);
   appendTimelineLines(lines, rec.chronological_timeline);
   appendDateDeltaLines(lines, rec.consecutive_date_deltas, rec.span_days_earliest_to_latest);
   appendStateLines(lines, rec.intensive_state_resolutions, rec.latest_active_component);
   appendDisqualifiedLines(lines, rec.disqualified_mentions);
-  if (lines.length === 0) return assignedLine("evidence_synthesis", synthesis);
+  if (lines.length === 0) {
+    const { abstention_guard: _omitted, ...rest } = rec;
+    return Object.keys(rest).length === 0 ? [] : assignedLine("evidence_synthesis", rest);
+  }
   return boundSynthesisLines(lines, MAX_EVIDENCE_SYNTHESIS_CHARS);
 }
 
