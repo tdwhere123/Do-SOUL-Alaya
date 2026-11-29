@@ -293,7 +293,7 @@ function buildOpenPointerRequests(
     const req = catalog === undefined ? undefined : buildAdjacentOpenRequest(catalog, state.openedAdjacentRoots, sourceTargetByRoot);
     if (req !== undefined) { requests.push(req); expandedCount += 1; }
   }
-  if (limits.autoShort && (proposal.expand_adjacent_sources?.length ?? 0) < limits.maxAdj && expandedCount < limits.maxAdj) {
+  if (limits.autoShort && expandedCount < limits.maxAdj) {
     for (const catalog of catalogs.catalogs) {
       if (expandedCount >= limits.maxAdj) break;
       if (Buffer.byteLength(catalog.exposure.text, "utf8") >= 900) continue;

@@ -127,6 +127,20 @@ function normalizeQuoteText(text: string): string {
   return text.replace(/\s+/gu, " ").trim().toLowerCase();
 }
 
+function extractQuoteProbe(normQuote: string): string {
+  const stripped = normQuote.replace(/^(?:user|assistant)\s*:\s*(?:[^:\r\n]{1,24}:\s*)?/iu, "").trim();
+  const segments = stripped.split(/(?:\.\.\.|…)/u).map((seg) => seg.trim()).filter((seg) => seg.length > 0);
+  const best = segments.reduce((longest, curr) => (curr.length > longest.length ? curr : longest), stripped);
+  return best.slice(0, 22);
+}
+
+function hasQuoteTokenSupport(normQuote: string, normContent: string): boolean {
+  const tokens = [...new Set(normQuote.match(/[\p{L}\p{N}]{4,}/gu) ?? [])].filter((tok) => tok !== "user" && tok !== "assistant");
+  if (tokens.length < 2) return false;
+  const matched = tokens.filter((tok) => normContent.includes(tok)).length;
+  return matched / tokens.length >= 0.5;
+}
+
 function resolveHitIndex(
   rawHit: Record<string, unknown>,
   chunkLength: number,
@@ -139,10 +153,13 @@ function resolveHitIndex(
   }
   const normQuote = normalizeQuoteText(rawHit.quote);
   if (normQuote.length < 18) return { kind: "accepted", idx };
-  const probe = normQuote.slice(0, 20);
-  if (normChunkContents[idx]?.includes(probe)) return { kind: "accepted", idx };
+  const probe = extractQuoteProbe(normQuote);
+  if (probe.length < 14 || normChunkContents[idx]?.includes(probe)) return { kind: "accepted", idx };
   const matchedIdx = normChunkContents.findIndex((content) => content.includes(probe));
   if (matchedIdx >= 0 && matchedIdx < chunkLength) return { kind: "accepted", idx: matchedIdx };
+  if (normChunkContents[idx] !== undefined && hasQuoteTokenSupport(normQuote, normChunkContents[idx]!)) {
+    return { kind: "accepted", idx };
+  }
   return { kind: "out_of_batch" };
 }
 
