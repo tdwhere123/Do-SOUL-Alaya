@@ -219,7 +219,7 @@ export function groundingSystemPrompt(): string {
     "Return one JSON object only.",
     "Use only the supplied question, question_date, issued spans, and directory lines.",
     "Never invent span_id values; cite exact C<n>:S<m> span_id strings from spans (e.g. C1:S1, C2:S3).",
-    "Optional navigation fields when evidence is incomplete: bridge_queries (up to 3 focused follow-up queries for missing multi-hop links, entity attributes, or multi-session items), open_directory_labels (up to 3 matching directory labels like \"R17\"), expand_adjacent_sources (up to 2 1-based src integers needing adjacent turns or continuation).",
+    "Navigation fields: ALWAYS include 3 to 5 diverse bridge_queries (covering alternate phrasings, entity-attribute pairs, subtypes, or missing multi-session items not yet fully answered by the current spans), plus relevant open_directory_labels (up to 3 matching directory labels like \"R17\") and expand_adjacent_sources (up to 3 1-based src integers needing adjacent turns or continuation).",
     "Schema:",
     '{"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence",',
     '"identity_sort":"occurrence"|"event_episode"|"entity"|"type_category"|"attribute_state",',
@@ -389,7 +389,7 @@ function parseBridgeQueries(value: unknown): readonly string[] | undefined {
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(text);
-    if (out.length >= 3) break;
+    if (out.length >= 5) break;
   }
   return out.length === 0 ? undefined : out;
 }
@@ -417,7 +417,7 @@ function parseAdjacentSourceIndices(value: unknown): readonly number[] | undefin
     if (!Number.isSafeInteger(num) || num < 1 || seen.has(num)) continue;
     seen.add(num);
     out.push(num);
-    if (out.length >= 2) break;
+    if (out.length >= 3) break;
   }
   return out.length === 0 ? undefined : out;
 }

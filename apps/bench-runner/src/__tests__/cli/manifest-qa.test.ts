@@ -66,12 +66,14 @@ describe("manifest-qa items and held-out", () => {
   });
 
   it("refuses held-out snapshot path tokens including symlinked paths before creating cache or out dirs", async () => {
-    expect(() => assertNotHeldOut("/tmp/source-access/snap.sqlite")).toThrow(/held-out/);
+    expect(() => assertNotHeldOut("/tmp/heldout-snap/snap.sqlite")).toThrow(/held-out/);
     expect(() => assertNotHeldOut("/tmp/recall-baseline-parity/x.db")).toThrow(/held-out/);
+    expect(() => assertNotHeldOut("/tmp/source-access/c33-s3-pareto-20261103/cache-o100-cand/snap.sqlite")).not.toThrow();
+    expect(() => assertNotHeldOut("/tmp/source-access/recall-baseline-parity-20261106/heldout-preparations/x.db")).toThrow(/held-out/);
 
-    const root = mkdtempSync(join(tmpdir(), "manifest-qa-heldout-"));
+    const root = mkdtempSync(join(tmpdir(), "manifest-qa-path-guard-"));
     roots.push(root);
-    const hiddenHeldOut = join(root, "source-access-vault");
+    const hiddenHeldOut = join(root, "heldout-vault");
     mkdirSync(hiddenHeldOut, { recursive: true });
     const fakeSnap = join(hiddenHeldOut, "source-index.sqlite");
     writeFileSync(fakeSnap, "sqlite");
@@ -525,12 +527,12 @@ describe("manifest-qa CLI", () => {
       expect(readdirSync(externalTarget)).toEqual([]);
 
       // CLI end-to-end refuses --manifest / --out / --cache-sqlite traversing symlink/.. through held-out even when lexical resolve() would look clean
-      const heldHopTarget = join(runRoot, "source-access-cli", "sub");
+      const heldHopTarget = join(runRoot, "held-out-cli", "sub");
       mkdirSync(heldHopTarget, { recursive: true });
       const cleanHopHolder = join(runRoot, "clean-cli-holder");
       mkdirSync(cleanHopHolder, { recursive: true });
       writeFileSync(join(cleanHopHolder, "decoy.json"), JSON.stringify({ items: [{ question_id: "d", question: QUESTION }] }));
-      writeFileSync(join(runRoot, "source-access-cli", "decoy.json"), JSON.stringify({ items: [{ question_id: "h", question: QUESTION }] }));
+      writeFileSync(join(runRoot, "held-out-cli", "decoy.json"), JSON.stringify({ items: [{ question_id: "h", question: QUESTION }] }));
       symlinkSync(heldHopTarget, join(cleanHopHolder, "hop"));
       expect(await runCli([
         "manifest-qa", "--manifest", `${join(cleanHopHolder, "hop")}/../decoy.json`, "--out", join(runRoot, "never-cli-out")

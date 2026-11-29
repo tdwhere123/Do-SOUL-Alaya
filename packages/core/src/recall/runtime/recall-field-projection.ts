@@ -475,7 +475,8 @@ function prepareMembershipNavigation(context: ProjectionContext) {
       meter: navigationMeter,
       cost,
       requestDigest: context.requestDigest,
-      reserveWorkForFraming: framingReserve(targetSlots) + targetSlots * (2 + MEMORY_PAYLOAD_READ_RESERVE) + Math.min(snapshot.values.length, 8) + 16
+      reserveWorkForFraming: framingReserve(targetSlots) + targetSlots * (2 + MEMORY_PAYLOAD_READ_RESERVE) + Math.min(snapshot.values.length, 8) + 16,
+      reserveMemoryBytes: Math.max(32_768, (input.budget.page_budget + 2) * 1024)
     });
   } finally {
     payload.remainingMemoryBytes = navigationMeter.bytes;
@@ -575,9 +576,8 @@ function projectMembershipCandidate(context: ProjectionContext) {
     payload_work_per_entry: MEMORY_PAYLOAD_READ_RESERVE,
     // Truncated source chunks stay retryable so payload_continuation can fetch the next offset.
     finalize_payload: (entries, allowance) => cost.time("payload", () => {
-      // Reserve the passage membership ledger before source hydration can spend its bytes.
-      const hold = input.response_view === "passage"
-        ? Math.min(payload.remainingMemoryBytes, deliveryRetention(entries).required_bytes) : 0;
+      // Reserve the membership delivery retention ledger across all response views before source hydration can spend its bytes.
+      const hold = Math.min(payload.remainingMemoryBytes, deliveryRetention(entries).required_bytes);
       payload.remainingMemoryBytes -= hold;
       try {
         const result = payload.finalize(entries, allowance);

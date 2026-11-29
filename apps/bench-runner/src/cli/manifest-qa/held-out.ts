@@ -2,12 +2,13 @@ import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 
-const HELD_OUT_MARKERS = ["source-access", "recall-baseline-parity"] as const;
+const HELD_OUT_MARKERS = ["recall-baseline-parity", "heldout", "held-out", "held_out"] as const;
 const MAX_SYMLINK_HOPS = 40;
 
 function checkHeldOutString(candidate: string): void {
+  const lower = candidate.toLowerCase();
   for (const marker of HELD_OUT_MARKERS) {
-    if (candidate.includes(marker)) {
+    if (lower.includes(marker)) {
       throw new AlayaError("CONFLICT", `held-out path refused (${marker}): ${candidate}`);
     }
   }

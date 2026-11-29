@@ -191,12 +191,7 @@ async function acquireBoundedEvidence(
     }
   }
   if (input.runBridgeRecall !== undefined) {
-    const seenQueries = new Set<string>([input.question.trim().toLowerCase()]);
-    for (const rawQuery of (proposal.bridge_queries ?? []).slice(0, 3)) {
-      const query = rawQuery.trim();
-      const key = query.toLowerCase();
-      if (query.length === 0 || seenQueries.has(key)) continue;
-      seenQueries.add(key);
+    for (const query of collectBridgeQueries(input.question, proposal)) {
       try {
         bridgeResponses.push(await input.runBridgeRecall({
           query,
@@ -212,6 +207,47 @@ async function acquireBoundedEvidence(
     bridgeResponses,
     extraResponses: [...pointerResponses, ...bridgeResponses]
   };
+}
+
+function collectBridgeQueries(question: string, proposal: GroundingProposal): string[] {
+  const seen = new Set<string>([question.trim().toLowerCase()]);
+  const out: string[] = [];
+  const add = (raw: string | undefined): void => {
+    if (out.length >= 5) return;
+    const query = raw?.trim();
+    if (query === undefined || query.length === 0) return;
+    const key = query.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(query);
+  };
+  for (const rawQuery of proposal.bridge_queries ?? []) add(rawQuery);
+  const contract = asPublicRecord(proposal.contract);
+  if (Array.isArray(contract?.bridge_hints)) {
+    for (const item of contract.bridge_hints) {
+      if (typeof item === "string") {
+        add(item);
+        continue;
+      }
+      const obj = asPublicRecord(item);
+      if (obj === undefined) continue;
+      const hint = asNonEmptyString(obj.query_hint);
+      if (hint !== undefined) add(hint);
+      else if (Array.isArray(obj.bridge_tokens)) {
+        const joined = obj.bridge_tokens.map(asNonEmptyString).filter((t): t is string => t !== undefined).join(" ");
+        add(joined);
+      }
+    }
+  }
+  if (Array.isArray(contract?.premise_goals)) {
+    for (const goal of contract.premise_goals) {
+      const tokens = asPublicRecord(goal)?.focus_tokens;
+      if (!Array.isArray(tokens)) continue;
+      const joined = tokens.map(asNonEmptyString).filter((t): t is string => t !== undefined).join(" ");
+      add(joined);
+    }
+  }
+  return out;
 }
 
 function buildOpenPointerRequests(
@@ -262,32 +298,54 @@ function buildOpenPointerRequests(
     }
   }
 
-  // 3. Expand up to 2 1-based src=<catalogIdx> indices needing adjacent_turns or continuation.
+  // 3. Expand up to 3 1-based src=<catalogIdx> indices needing adjacent_turns or continuation.
   let expandedCount = 0;
   for (const srcIdx of proposal.expand_adjacent_sources ?? []) {
-    if (expandedCount >= 2) break;
+    if (expandedCount >= 3) break;
     const catalog = pass1Catalogs.catalogs[srcIdx - 1];
     if (catalog === undefined) continue;
-    const rootId = catalog.exposure.root_id;
-    if (openedAdjacentRoots.has(rootId)) continue;
-    const sourceTarget = sourceTargetByRoot.get(rootId);
-    const slot = catalog.exposure.delivery_slot;
-    const addr = sourceTarget !== undefined
-      ? { source_target: sourceTarget }
-      : slot !== undefined
-        ? { delivery_id: slot.delivery_id, label: slot.label }
-        : undefined;
-    if (addr === undefined) continue;
-    requests.push({
-      ...addr,
-      adjacent_turns: 2,
-      ...(catalog.exposure.more_after === true ? { start_offset: catalog.exposure.end_byte } : {})
-    });
-    openedAdjacentRoots.add(rootId);
+    const req = buildAdjacentOpenRequest(catalog, openedAdjacentRoots, sourceTargetByRoot);
+    if (req === undefined) continue;
+    requests.push(req);
     expandedCount += 1;
   }
 
+  // 4. Automatically expand short dialogue exposures (<900B) when fewer than 3 explicit expansions were requested.
+  if ((proposal.expand_adjacent_sources?.length ?? 0) < 3 && expandedCount < 3) {
+    for (const catalog of pass1Catalogs.catalogs) {
+      if (expandedCount >= 3) break;
+      if (Buffer.byteLength(catalog.exposure.text, "utf8") >= 900) continue;
+      const req = buildAdjacentOpenRequest(catalog, openedAdjacentRoots, sourceTargetByRoot);
+      if (req === undefined) continue;
+      requests.push(req);
+      expandedCount += 1;
+    }
+  }
+
   return requests;
+}
+
+function buildAdjacentOpenRequest(
+  catalog: HostSpanCatalog,
+  openedAdjacentRoots: Set<string>,
+  sourceTargetByRoot: ReadonlyMap<string, Record<string, unknown>>
+): Record<string, unknown> | undefined {
+  const rootId = catalog.exposure.root_id;
+  if (openedAdjacentRoots.has(rootId)) return undefined;
+  const sourceTarget = sourceTargetByRoot.get(rootId);
+  const slot = catalog.exposure.delivery_slot;
+  const addr = sourceTarget !== undefined
+    ? { source_target: sourceTarget }
+    : slot !== undefined
+      ? { delivery_id: slot.delivery_id, label: slot.label }
+      : undefined;
+  if (addr === undefined) return undefined;
+  openedAdjacentRoots.add(rootId);
+  return {
+    ...addr,
+    adjacent_turns: 2,
+    ...(catalog.exposure.more_after === true ? { start_offset: catalog.exposure.end_byte } : {})
+  };
 }
 
 function buildOpenAddress(

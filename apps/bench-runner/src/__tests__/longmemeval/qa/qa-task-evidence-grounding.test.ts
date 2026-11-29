@@ -894,4 +894,101 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     expect(chat).toHaveBeenCalledTimes(2);
     expect(workspace.recall).not.toHaveBeenCalled();
   });
+
+  it("collects bridge queries from bridge_queries, contract.bridge_hints, and premise_goals up to 5 calls and auto-expands short <900B turns", async () => {
+    const shortA = "User: We installed Marley flooring in the hallway.";
+    const shortB = "User: I tried vanilla swirl yesterday.";
+    const longC = `User: ${"long context ".repeat(90)}`;
+    const makeRow = (id: string, text: string, idx: number) => ({
+      object_kind: "source_evidence",
+      payload_available: true,
+      content_preview: text,
+      source_time: { kind: "known", at: `2023-07-0${idx + 1}T10:00:00.000Z` },
+      target: {
+        kind: "source_evidence",
+        workspace_id: "ws-qa",
+        root_kind: "source_record",
+        root_id: id,
+        source_version: "v1",
+        content_digest: `sha256:${String(idx + 1).repeat(64)}`,
+        evidence_object_id: null,
+        span: {
+          content_start: 0,
+          content_end: Buffer.byteLength(text, "utf8"),
+          retained_extent: "body",
+          content_complete: true,
+          original_complete: true
+        }
+      }
+    });
+    const initialRecall = {
+      delivery_id: "del-bridge-hints",
+      results: [
+        makeRow("root-short-a", shortA, 0),
+        makeRow("root-long-c", longC, 1),
+        makeRow("root-short-b", shortB, 2)
+      ]
+    };
+    const openCalls: Record<string, unknown>[] = [];
+    const bridgeQueries: string[] = [];
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      openCalls.push(args);
+      return {};
+    });
+    const runBridgeRecall = vi.fn(async (args: { readonly query: string }) => {
+      bridgeQueries.push(args.query);
+      return { results: [] };
+    });
+    const runFollowupRecall = vi.fn(async () => initialRecall);
+
+    const grounded = await runGroundedTaskEvidenceRecall({
+      question: "What flooring did we install?",
+      questionDate: "2023-08-01T00:00:00.000Z",
+      initialRecall,
+      workspaceId: "ws-qa",
+      runOpenPointer,
+      runBridgeRecall,
+      runFollowupRecall,
+      chat: async () => JSON.stringify({
+        contract: {
+          task_kind: "open_qa",
+          bridge_hints: [
+            "hallway renovation flooring",
+            { query_hint: "Marley oak plank" },
+            { bridge_tokens: ["flooring", "installer"] }
+          ],
+          premise_goals: [
+            { goal_id: "g1", focus_tokens: ["hallway", "date", "quote"], join_vars: [], output_vars: [] },
+            { goal_id: "g2", focus_tokens: ["extra", "ignored", "sixth"], join_vars: [], output_vars: [] }
+          ]
+        },
+        bridge_queries: ["What flooring did we install?", "kitchen floor remodel"],
+        mentions: [{
+          observation_id: "obs-1",
+          span_id: "C1:S1",
+          verbatim_text: "Marley flooring",
+          binding_key: "flooring"
+        }],
+        equality_edges: [],
+        difference_edges: []
+      })
+    });
+
+    expect(runBridgeRecall).toHaveBeenCalledTimes(5);
+    expect(bridgeQueries).toEqual([
+      "kitchen floor remodel",
+      "hallway renovation flooring",
+      "Marley oak plank",
+      "flooring installer",
+      "hallway date quote"
+    ]);
+    // Auto-expands only the 2 short (<900B) exposures, skipping longC (>=900B).
+    expect(runOpenPointer).toHaveBeenCalledTimes(2);
+    expect(openCalls).toEqual([
+      expect.objectContaining({ adjacent_turns: 2, source_target: expect.objectContaining({ root_id: "root-short-a" }) }),
+      expect.objectContaining({ adjacent_turns: 2, source_target: expect.objectContaining({ root_id: "root-short-b" }) })
+    ]);
+    expect(grounded.groundingStats.bridgeRecallCalls).toBe(5);
+    expect(grounded.groundingStats.openPointerCalls).toBe(2);
+  });
 });

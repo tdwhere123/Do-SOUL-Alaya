@@ -158,6 +158,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
   cost: RequestCostLedger;
   requestDigest: string;
   reserveWorkForFraming: number;
+  reserveMemoryBytes?: number;
 }>): Readonly<{ size: number; at(index: number): FieldValue | undefined }> | undefined {
   const { originState, state, input, interpretation, snapshot, baseOrderedValues, meter, cost } = params;
   if (input.task_evidence?.mode !== "select" || input.continuation != null || input.payload_continuation !== undefined) {
@@ -170,7 +171,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
   const allValues = materializeOrderedValues(baseOrderedValues, snapshot);
   const childMeter = new SourceSemanticResourceLedger({
     work_units: Math.max(0, meter.work - params.reserveWorkForFraming),
-    memory_bytes: Math.max(0, meter.bytes)
+    memory_bytes: Math.max(0, meter.bytes - (params.reserveMemoryBytes ?? 32_768))
   });
   try {
     const infos = buildCandidateInfos(allValues, state, input, childMeter, cost);
@@ -324,6 +325,27 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   return reconciled;
 }
 
+function collectReferencedRootIds(taskEvidence: RecallTaskEvidenceContext | undefined): Set<string> {
+  const roots = new Set<string>();
+  if (taskEvidence === undefined) return roots;
+  for (const obs of taskEvidence.observations) roots.add(obs.root_id);
+  for (const edge of taskEvidence.equality_edges ?? []) {
+    for (const span of edge.supporting_spans) roots.add(span.root_id);
+  }
+  for (const edge of taskEvidence.difference_edges ?? []) {
+    for (const span of edge.supporting_spans) roots.add(span.root_id);
+  }
+  for (const guard of taskEvidence.guard_constraints ?? []) {
+    if (guard.provenance.kind === "source_witness") {
+      for (const span of guard.provenance.supporting_spans) roots.add(span.root_id);
+    }
+  }
+  for (const pin of taskEvidence.contract.declared_scope.authorized_inventory_pins ?? []) {
+    roots.add(pin.root_id);
+  }
+  return roots;
+}
+
 function buildCandidateInfos(
   allValues: readonly FieldValue[],
   state: FieldEngineState,
@@ -332,22 +354,29 @@ function buildCandidateInfos(
   cost: RequestCostLedger
 ): CandidatePayloadInfo[] {
   const budget = deliveryBudgetOf(input);
+  const referencedRootIds = collectReferencedRootIds(input.task_evidence);
+  const maxRankedCandidates = Math.max(48, input.budget.page_budget * 3);
   const infos: CandidatePayloadInfo[] = [];
+  let acceptingSourceRank = 0;
   let accessPos = 0;
   for (const value of allValues) {
     if (!value.accepting || value.state.target.kind !== "source_evidence") continue;
     const t = value.state.target;
+    const rank = acceptingSourceRank;
+    acceptingSourceRank += 1;
+    if (rank >= maxRankedCandidates && !referencedRootIds.has(t.root_id)) continue;
     const candidateId = `cand-${accessPos}`;
     const range = input.readers.sourceRootPayloadRange?.(t);
     const facts = state.source_facts?.get(sourceFactKey(t));
+    const reuseFacts = facts?.content !== undefined && range === undefined;
     let preview = facts?.content ?? "";
-    let startByte = range?.start_byte ?? 0;
-    let contentComplete = true;
-    let originalComplete = true;
-    let retainedExtent: "body" | "excerpt" | "gist" = "body";
+    let startByte = range?.start_byte ?? (reuseFacts ? (facts.content_start ?? 0) : 0);
+    let contentComplete = reuseFacts ? (facts.content_complete ?? true) : true;
+    let originalComplete = reuseFacts ? (facts.original_complete ?? true) : true;
+    let retainedExtent: "body" | "excerpt" | "gist" = reuseFacts ? (facts.retained_extent ?? "body") : "body";
     let candMeta = facts === undefined ? undefined : sourceMetadataFrom(facts, input.as_of, t.root_kind);
 
-    if (input.readers.sourceRoot !== undefined) {
+    if (input.readers.sourceRoot !== undefined && !reuseFacts) {
       try {
         const byteLimit = range !== undefined ? Math.max(1, range.end_byte - range.start_byte) : Math.min(65_536, budget.max_encoded_bytes);
         const page = input.readers.sourceRoot({
@@ -379,7 +408,7 @@ function buildCandidateInfos(
     infos.push({
       candidate: {
         candidate_id: candidateId, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-        intervals, unlocked_component_ids: [], obligation_ids: obligationIds, access_position: accessPos
+        intervals, unlocked_component_ids: [], obligation_ids: obligationIds, access_position: rank
       },
       value, preview, start_byte: startByte, end_byte: endByte, retained_extent: retainedExtent,
       content_complete: contentComplete, original_complete: originalComplete,
