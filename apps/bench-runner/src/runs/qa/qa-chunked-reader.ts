@@ -3,6 +3,8 @@ import type { QaChatFn } from "./qa-chat.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import {
   buildQaAnswerContextReceipt,
+  formatPassageHeaderParts,
+  parseUtcCalendarDayMs,
   type QaAnswerContextExtras,
   type QaContextExposure
 } from "./qa-answer-context.js";
@@ -11,58 +13,78 @@ import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 const FAST_PATH_MAX_PASSAGES = 16;
 const FAST_PATH_MAX_CONTEXT_CHARS = 12_000;
 const MAP_CHUNK_MAX_PASSAGES = 12;
-const MAP_CHUNK_MAX_CHARS = 9_000;
+const MAP_CHUNK_MAX_CHARS = 9_500;
 const MAP_CONCURRENCY = 3;
 const MAX_PASSAGE_SLICE_CHARS = 10_000;
-const MAX_DISTILLED_CONTEXT_CHARS = 36_000;
-const MAX_SELECTED_PASSAGES = 24;
-const ANCHOR_COUNT = 3;
-const ANCHOR_SNIPPET_CHARS = 180;
-const MAX_ANCHOR_PREVIEW_CHARS = 600;
+const MAX_DISTILLED_CONTEXT_CHARS = 42_000;
+const ANCHOR_COUNT = 2;
+const BRIDGE_SNIPPET_CHARS = 180;
+const MAX_BRIDGE_CONTEXT_CHARS = 420;
 const SHORT_TURN_MAX_CHARS = 600;
+const BATCH_HANDLE_RE = /^B(\d+)$/iu;
 
 const MAP_SYSTEM_UNIVERSAL = [
-  "Scan ONLY Memory batch for ANY [Memory k] passage containing direct or indirect evidence bearing on Question (with Current date and Anchor preview given for cross-hop context).",
-  'Return ONE JSON object only with this exact schema: {"memory_nums":[number]}. Return {"memory_nums":[]} when no passage in Memory batch relates.',
-  "List the integer k of EVERY [Memory k] in Memory batch containing direct OR indirect evidence for Question:",
-  "(a) Every qualifying item or subtype across sessions (trips/hikes/camping, kits, tanks, workout days, novels/page counts, hobbies, recipes made, events, pets, emotions, verbatim quotes, and User preferences).",
-  "(b) Cross-hop bridge clues matching entities, venues, conferences, or countries in Anchor preview (e.g., a conference's submission date mentioned while reviewing, or a speaker's home country mentioned via a gift), `recorded` date/month matches, games/gear implying console/status, and counterparty turns showing a different speaker holds a presupposed topic."
+  "Scan ONLY Memory batch ([B1] .. [Bm]) for ANY passage with direct or indirect evidence bearing on Question (using Current date and Bridge context for cross-hop entity/venue/place bridging).",
+  'Return ONE JSON object only with this exact schema: {"hits":[{"handle":"B1","quote":string,"reason":string}]}. Return {"hits":[]} when no passage in Memory batch relates.',
+  "Select every passage in Memory batch containing direct OR indirect clues for Question:",
+  "(a) Every qualifying item or subtype across sessions (trips, outings, kits, habitats, workout days, books/page counts, hobbies, recipes, events, pets, emotions, verbatim speech/encouragement lines, and User preferences).",
+  "(b) Cross-hop entity, venue, deadline, or origin bridges matching Bridge context, `recorded`/`delta_days` matches, item-to-category clues (e.g. owned titles/gear implying platform or status), and counterparty turns showing who actually holds a presupposed topic.",
+  "Keep `quote` (short verbatim excerpt) and `reason` (brief justification) concise; emit ONLY batch-local handles `B1`..`Bm` present in Memory batch."
 ].join("\n");
 
-function formatPassageBlock(candidate: QaDeliveredCandidate, memoryNum: number): string {
-  const parts = [`Memory ${memoryNum}`];
-  const formattedDate = formatIsoWithUtcWeekday(candidate.eventDate);
-  if (formattedDate !== undefined && formattedDate.length > 0) parts.push(`recorded=${formattedDate}`);
-  if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) parts.push(`session=${candidate.sessionId}`);
-  if (typeof candidate.speaker === "string" && candidate.speaker.length > 0) parts.push(`speaker=${candidate.speaker}`);
-  parts.push(`rank=${candidate.sourceRank ?? memoryNum}`);
+export interface MapBatchParseResult {
+  readonly status: "valid_empty" | "valid_hits" | "invalid_output";
+  readonly localIndices: number[];
+}
+
+function formatMapBatchBlock(
+  candidate: QaDeliveredCandidate,
+  localNum: number,
+  globalNum: number,
+  questionDayMs?: number
+): string {
+  const parts = formatPassageHeaderParts(candidate, globalNum, questionDayMs, `B${localNum}`);
   return `[${parts.join(" | ")}]\n${candidate.content.slice(0, MAX_PASSAGE_SLICE_CHARS)}`;
 }
 
-function buildAnchorPreview(nonEmpty: readonly QaDeliveredCandidate[]): string {
-  const blocks = nonEmpty.slice(0, ANCHOR_COUNT).map((candidate, index) => {
+function buildBridgeContext(nonEmpty: readonly QaDeliveredCandidate[]): string {
+  const lines = nonEmpty.slice(0, ANCHOR_COUNT).map((candidate) => {
     const recorded = formatIsoWithUtcWeekday(candidate.eventDate) ?? "undated";
-    return `[Memory ${index + 1} | recorded=${recorded}]\n${candidate.content.slice(0, ANCHOR_SNIPPET_CHARS)}`;
+    const snippet = candidate.content.slice(0, BRIDGE_SNIPPET_CHARS).replace(/\s+/gu, " ").trim();
+    return `- (recorded=${recorded}) ${snippet}`;
   });
-  return blocks.join("\n\n").slice(0, MAX_ANCHOR_PREVIEW_CHARS);
+  return lines.join("\n").slice(0, MAX_BRIDGE_CONTEXT_CHARS);
 }
 
-function partitionChunks(blocks: readonly string[]): string[] {
-  const chunks: string[] = [];
-  let current: string[] = [];
+function partitionChunkIndices(nonEmpty: readonly QaDeliveredCandidate[], questionDayMs?: number): number[][] {
+  const chunks: number[][] = [];
+  let current: number[] = [];
   let currentLen = 0;
-  for (const block of blocks) {
+  for (let globalIdx = 0; globalIdx < nonEmpty.length; globalIdx += 1) {
+    const candidate = nonEmpty[globalIdx]!;
+    const blockLen = formatMapBatchBlock(candidate, current.length + 1, globalIdx + 1, questionDayMs).length;
     const sep = current.length === 0 ? 0 : 2;
-    if (current.length > 0 && (current.length >= MAP_CHUNK_MAX_PASSAGES || currentLen + sep + block.length > MAP_CHUNK_MAX_CHARS)) {
-      chunks.push(current.join("\n\n"));
-      current = [];
-      currentLen = 0;
+    if (current.length > 0 && (current.length >= MAP_CHUNK_MAX_PASSAGES || currentLen + sep + blockLen > MAP_CHUNK_MAX_CHARS)) {
+      chunks.push(current);
+      current = [globalIdx];
+      currentLen = formatMapBatchBlock(candidate, 1, globalIdx + 1, questionDayMs).length;
+    } else {
+      currentLen += sep + blockLen;
+      current.push(globalIdx);
     }
-    currentLen += (current.length === 0 ? 0 : 2) + block.length;
-    current.push(block);
   }
-  if (current.length > 0) chunks.push(current.join("\n\n"));
+  if (current.length > 0) chunks.push(current);
   return chunks;
+}
+
+function formatChunkText(
+  nonEmpty: readonly QaDeliveredCandidate[],
+  chunkIndices: readonly number[],
+  questionDayMs?: number
+): string {
+  return chunkIndices
+    .map((globalIdx, localIdx) => formatMapBatchBlock(nonEmpty[globalIdx]!, localIdx + 1, globalIdx + 1, questionDayMs))
+    .join("\n\n");
 }
 
 function parseJsonObjectLenient(rawReply: string): Record<string, unknown> | undefined {
@@ -82,42 +104,60 @@ function parseJsonObjectLenient(rawReply: string): Record<string, unknown> | und
   return undefined;
 }
 
-function asValidMemoryNum(raw: unknown, maxMemoryNum: number): number | undefined {
-  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= maxMemoryNum ? raw : undefined;
+function parseBatchHandle(raw: unknown, chunkLength: number, allowBareInt: boolean): number | undefined {
+  if (typeof raw === "string") {
+    const match = BATCH_HANDLE_RE.exec(raw.trim());
+    if (match === null) return undefined;
+    const num = Number(match[1]);
+    return Number.isInteger(num) && num >= 1 && num <= chunkLength ? num - 1 : undefined;
+  }
+  if (allowBareInt && typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= chunkLength) {
+    return raw - 1;
+  }
+  return undefined;
 }
 
-/** Parse `{"memory_nums":[number]}` (or fallback `{"hits":[{"memory_num":number}]}`) into valid 1-based passage numbers. */
-export function parseMapSelectedNums(rawReply: string, maxMemoryNum: number): number[] {
+/** Parse Map batch JSON `{"hits":[{"handle":"B1",...}]}` into explicit validity status and 0-based local indices. */
+export function parseMapBatchHits(rawReply: string, chunkLength: number): MapBatchParseResult {
   const parsed = parseJsonObjectLenient(rawReply);
-  if (parsed === undefined) return [];
+  if (parsed === undefined) return { status: "invalid_output", localIndices: [] };
   const seen = new Set<number>();
-  const nums: number[] = [];
-  const addNum = (raw: unknown): void => {
-    const num = asValidMemoryNum(raw, maxMemoryNum);
-    if (num !== undefined && !seen.has(num)) {
-      seen.add(num);
-      nums.push(num);
+  const localIndices: number[] = [];
+  const addLocal = (raw: unknown, allowBareInt: boolean): void => {
+    const idx = parseBatchHandle(raw, chunkLength, allowBareInt);
+    if (idx !== undefined && !seen.has(idx)) {
+      seen.add(idx);
+      localIndices.push(idx);
     }
   };
-  if (Array.isArray(parsed.memory_nums)) {
-    for (const rawNum of parsed.memory_nums) addNum(rawNum);
-  }
-  if (nums.length === 0 && Array.isArray(parsed.hits)) {
+  if (Array.isArray(parsed.hits)) {
+    if (parsed.hits.length === 0) return { status: "valid_empty", localIndices: [] };
     for (const rawHit of parsed.hits) {
       if (rawHit !== null && typeof rawHit === "object" && !Array.isArray(rawHit)) {
-        addNum((rawHit as Record<string, unknown>).memory_num);
+        addLocal((rawHit as Record<string, unknown>).handle, false);
       }
     }
+    return localIndices.length > 0
+      ? { status: "valid_hits", localIndices }
+      : { status: "invalid_output", localIndices: [] };
   }
-  return nums;
+  for (const field of [parsed.handles, parsed.memory_nums]) {
+    if (Array.isArray(field)) {
+      for (const item of field) addLocal(item, true);
+    }
+  }
+  return localIndices.length > 0
+    ? { status: "valid_hits", localIndices }
+    : { status: "invalid_output", localIndices: [] };
 }
 
 async function runMapChunks(
-  chunks: readonly string[],
-  anchorPreview: string,
+  nonEmpty: readonly QaDeliveredCandidate[],
+  chunks: readonly (readonly number[])[],
+  bridgeContext: string,
   questionDate: string,
   question: string,
-  maxMemoryNum: number,
+  questionDayMs: number | undefined,
   chat: QaChatFn
 ): Promise<number[]> {
   const perChunk: number[][] = new Array(chunks.length);
@@ -126,11 +166,21 @@ async function runMapChunks(
     Array.from({ length: Math.min(MAP_CONCURRENCY, chunks.length) }, async () => {
       while (nextIndex < chunks.length) {
         const idx = nextIndex++;
+        const chunkIndices = chunks[idx]!;
+        const chunkText = formatChunkText(nonEmpty, chunkIndices, questionDayMs);
         const prompt =
           `Current date: ${questionDate}\n\nQuestion: ${question}\n\n` +
-          `Anchor preview (top-ranked memories for multi-hop entity/venue/place bridging):\n${anchorPreview}\n\n` +
-          `Memory batch:\n${chunks[idx]!}`;
-        perChunk[idx] = parseMapSelectedNums(await chat(MAP_SYSTEM_UNIVERSAL, prompt), maxMemoryNum);
+          `Bridge context (unnumbered top-ranked snippets for cross-hop entity/venue/place bridging):\n${bridgeContext}\n\n` +
+          `Memory batch:\n${chunkText}`;
+        const parsed = parseMapBatchHits(await chat(MAP_SYSTEM_UNIVERSAL, prompt), chunkIndices.length);
+        if (parsed.status === "valid_hits") {
+          perChunk[idx] = parsed.localIndices.map((localIdx) => chunkIndices[localIdx]!);
+        } else if (parsed.status === "valid_empty") {
+          perChunk[idx] = [];
+        } else {
+          // Malformed Map output never silently drops a batch: fall back to first 2 verbatim entries.
+          perChunk[idx] = chunkIndices.slice(0, 2);
+        }
       }
     })
   );
@@ -145,27 +195,23 @@ function sessionPrefixOf(sessionId: string | null | undefined): string | undefin
   return match !== null ? match[1]! : trimmed;
 }
 
-function selectPassageNums(directNums: readonly number[], nonEmpty: readonly QaDeliveredCandidate[]): number[] {
-  const directSorted = [...new Set(directNums)].sort((a, b) => a - b);
-  const anchorNums = Array.from({ length: Math.min(ANCHOR_COUNT, nonEmpty.length) }, (_, idx) => idx + 1);
-  const neighborNums: number[] = [];
-  for (const memoryNum of directSorted) {
-    const curr = nonEmpty[memoryNum - 1];
+function selectDistilledIndices(directIndices: readonly number[], nonEmpty: readonly QaDeliveredCandidate[]): number[] {
+  const selected = new Set<number>(directIndices);
+  for (let i = 0; i < Math.min(ANCHOR_COUNT, nonEmpty.length); i += 1) {
+    selected.add(i);
+  }
+  for (const idx of directIndices) {
+    const curr = nonEmpty[idx];
     const currPrefix = curr !== undefined && curr.content.length <= SHORT_TURN_MAX_CHARS ? sessionPrefixOf(curr.sessionId) : undefined;
     if (currPrefix === undefined) continue;
-    for (const neighborNum of [memoryNum - 1, memoryNum + 1]) {
-      const neighbor = nonEmpty[neighborNum - 1];
+    for (const neighborIdx of [idx - 1, idx + 1]) {
+      const neighbor = nonEmpty[neighborIdx];
       if (neighbor !== undefined && neighbor.content.length <= SHORT_TURN_MAX_CHARS && sessionPrefixOf(neighbor.sessionId) === currPrefix) {
-        neighborNums.push(neighborNum);
+        selected.add(neighborIdx);
       }
     }
   }
-  const capped = new Set<number>();
-  for (const num of [...directSorted, ...anchorNums, ...neighborNums]) {
-    if (capped.size >= MAX_SELECTED_PASSAGES) break;
-    capped.add(num);
-  }
-  return [...capped];
+  return [...selected];
 }
 
 function compareInstantAsc(a: string | undefined, b: string | undefined): number {
@@ -173,34 +219,10 @@ function compareInstantAsc(a: string | undefined, b: string | undefined): number
   return a !== undefined ? -1 : b !== undefined ? 1 : 0;
 }
 
-function renderDistilledContext(
-  calcSection: string,
-  blocks: readonly string[],
-  selectedNumsSorted: readonly number[]
-): string {
-  let out = calcSection;
-  let appended = 0;
-  for (const memoryNum of selectedNumsSorted) {
-    const block = blocks[memoryNum - 1];
-    if (block === undefined) continue;
-    const sep = out.length > 0 ? "\n\n" : "";
-    if (out.length + sep.length + block.length <= MAX_DISTILLED_CONTEXT_CHARS) {
-      out += sep + block;
-      appended += 1;
-    } else {
-      if (appended === 0 && out.length + sep.length < MAX_DISTILLED_CONTEXT_CHARS) {
-        out += sep + block.slice(0, MAX_DISTILLED_CONTEXT_CHARS - out.length - sep.length);
-      }
-      break;
-    }
-  }
-  return out.length > MAX_DISTILLED_CONTEXT_CHARS ? out.slice(0, MAX_DISTILLED_CONTEXT_CHARS) : out;
-}
-
 /**
  * Build a distilled QA answer context: fast-paths small recall packs unchanged,
- * and runs a label-blind chunked Map-Reduce pass that selects pure verbatim
- * passages in chronological order without synthetic summary paraphrases.
+ * and runs a label-blind chunked Map-Reduce pass with batch-local `B1..Bm` handles
+ * that selects pure verbatim passages in chronological order without synthetic notes.
  */
 export async function buildDistilledQaAnswerContext(input: {
   readonly delivered: readonly QaDeliveredCandidate[];
@@ -215,25 +237,32 @@ export async function buildDistilledQaAnswerContext(input: {
   if (nonEmpty.length <= FAST_PATH_MAX_PASSAGES && fullReceipt.context.length <= FAST_PATH_MAX_CONTEXT_CHARS) {
     return fullReceipt;
   }
-  const blocks = nonEmpty.map((candidate, index) => formatPassageBlock(candidate, index + 1));
-  const chunks = partitionChunks(blocks);
+  const questionDayMs = parseUtcCalendarDayMs(input.questionDate);
+  const chunks = partitionChunkIndices(nonEmpty, questionDayMs);
   if (chunks.length === 0) return fullReceipt;
-  const anchorPreview = buildAnchorPreview(nonEmpty);
-  const directNums = await runMapChunks(chunks, anchorPreview, input.questionDate, input.question, nonEmpty.length, input.chat);
-  if (directNums.length === 0) return fullReceipt;
+  const bridgeContext = buildBridgeContext(nonEmpty);
+  const directIndices = await runMapChunks(
+    nonEmpty,
+    chunks,
+    bridgeContext,
+    input.questionDate,
+    input.question,
+    questionDayMs,
+    input.chat
+  );
+  if (directIndices.length === 0) return fullReceipt;
 
-  const eventUtc = (memoryNum: number): string | undefined => {
-    const d = nonEmpty[memoryNum - 1]?.eventDate;
+  const eventUtc = (idx: number): string | undefined => {
+    const d = nonEmpty[idx]?.eventDate;
     return d !== undefined ? normalizeObservationInstantToUtc(d) : undefined;
   };
-  const selectedNumsSorted = selectPassageNums(directNums, nonEmpty).sort(
+  const selectedSorted = selectDistilledIndices(directIndices, nonEmpty).sort(
     (a, b) => compareInstantAsc(eventUtc(a), eventUtc(b)) || a - b
   );
-  const calcSection =
-    extras.calculation !== undefined ? buildQaAnswerContextReceipt([], { calculation: extras.calculation }).context : "";
-  return {
-    context: renderDistilledContext(calcSection, blocks, selectedNumsSorted),
-    exposures: fullReceipt.exposures,
-    clipped: fullReceipt.clipped
-  };
+  const selectedCandidates = selectedSorted.map((idx) => nonEmpty[idx]!);
+  return buildQaAnswerContextReceipt(selectedCandidates, {
+    ...(extras.calculation === undefined ? {} : { calculation: extras.calculation }),
+    questionDate: input.questionDate,
+    maxChars: MAX_DISTILLED_CONTEXT_CHARS
+  });
 }

@@ -730,7 +730,7 @@ describe("runGroundedTaskEvidenceRecall", () => {
     });
 
     expect(chatPass).toBe(2);
-    expect(runOpenPointer).toHaveBeenCalledTimes(3);
+    expect(runOpenPointer).toHaveBeenCalledTimes(4);
     expect(runBridgeRecall).toHaveBeenCalledWith({
       query: "Oakwood Clinic drops pharmacy",
       questionTimeIntervals: [{ start: "2023-06-01", end: "2023-06-30" }]

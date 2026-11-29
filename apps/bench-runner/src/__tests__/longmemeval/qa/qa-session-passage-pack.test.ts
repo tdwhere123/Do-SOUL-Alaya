@@ -289,6 +289,70 @@ describe("2-round adaptive grounding and adjacent walk continuation", () => {
     expect(grounded.roundBreakdown.pointerResponses).toHaveLength(5);
     expect(grounded.roundBreakdown.bridgeResponses).toHaveLength(2);
   });
+
+  it("prioritizes postResps ahead of openResps in continuation and advances on step === 1 when step === 2 is absent", async () => {
+    const initialRecall = {
+      delivery_id: "del-init-step1",
+      results: [makePinnedRow("host-session:s1:r1", "User: Short initial turn.", {
+        sourceId: "host-session:s1:r1",
+        sourceTime: { kind: "known", at: "2023-06-01T10:00:00.000Z" }
+      })]
+    };
+    const bridgeResp = {
+      delivery_id: "del-bridge-step1",
+      results: [
+        makePinnedRow("host-session:b1:r1", "User: Bridge hit one.", { sourceId: "host-session:b1:r1", digest: DIGEST_B }),
+        makePinnedRow("host-session:b2:r1", "User: Bridge hit two.", { sourceId: "host-session:b2:r1", digest: DIGEST_C })
+      ]
+    };
+    const makeStep1Resp = (rootId: string, text: string, nextRootId?: string, nextText?: string) => ({
+      object_kind: "source_evidence",
+      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: rootId, source_version: "v1", content_digest: DIGEST_A },
+      content: { object_kind: "source_evidence", content: text, span: { content_start: 0, content_end: text.length, retained_extent: "body", content_complete: true, original_complete: true } },
+      adjacent_context: nextRootId === undefined ? [] : [{
+        relation: "next_round_in_session",
+        step: 1,
+        target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: nextRootId, source_version: "v1", content_digest: DIGEST_B },
+        content: nextText ?? "",
+        span: { content_start: 0, content_end: (nextText ?? "").length, retained_extent: "body", content_complete: true, original_complete: true }
+      }]
+    });
+    const openedRoots: string[] = [];
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      const rootId = (args.source_target as { root_id?: string } | undefined)?.root_id ?? "";
+      openedRoots.push(rootId);
+      if (rootId === "host-session:s1:r1") return makeStep1Resp(rootId, "User: Short initial turn.", "host-session:s1:r2", "User: Init next.");
+      if (rootId === "host-session:b1:r1") return makeStep1Resp(rootId, "User: Bridge hit one.", "host-session:b1:r2", "User: Bridge 1 next.");
+      if (rootId === "host-session:b2:r1") return makeStep1Resp(rootId, "User: Bridge hit two.", "host-session:b2:r2", "User: Bridge 2 next.");
+      return makeStep1Resp(rootId, "User: Leaf turn.");
+    });
+    let pass = 0;
+    await runGroundedTaskEvidenceRecall({
+      question: "What happened next?",
+      initialRecall,
+      workspaceId: "ws-pack",
+      runOpenPointer,
+      runBridgeRecall: async () => bridgeResp,
+      runFollowupRecall: async () => ({ results: [] }),
+      chat: async () => {
+        pass += 1;
+        return JSON.stringify({
+          contract: { task_kind: "open_qa" },
+          ...(pass === 1 ? { bridge_queries: ["bridge step1"] } : {}),
+          mentions: [], equality_edges: [], difference_edges: []
+        });
+      }
+    });
+    // Bridge post-open continuations (b1:r2, b2:r2) are requested ahead of openResp continuation (s1:r2), within limit=3.
+    expect(openedRoots.slice(0, 6)).toEqual([
+      "host-session:s1:r1",
+      "host-session:b1:r1",
+      "host-session:b2:r1",
+      "host-session:b1:r2",
+      "host-session:b2:r2",
+      "host-session:s1:r2"
+    ]);
+  });
 });
 
 describe("tiered session passage packing, compaction, and unclipped calculation rendering", () => {
@@ -590,5 +654,53 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(bridgeIdx).toBeGreaterThanOrEqual(0);
     expect(lateTailIdx).toBeGreaterThan(bridgeIdx);
     expect(packed.tierByObjectId.get("host-session:ptr-4:r22")).toBe(2);
+  });
+
+  it("deduplicates substring-contained passages sharing the same date or turn while upgrading tier", () => {
+    const subTurn = "User: I adopted a rescued greyhound named Pepper last weekend.";
+    const fullTurn = `${subTurn}\nAssistant: Congratulations on adopting Pepper!`;
+    const shortSub = "User: Yes, thank you!"; // < 24 chars, should NOT be dropped
+    const shortFull = `${shortSub}\nAssistant: Anytime.`;
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: {
+        results: [
+          {
+            object_id: "mem-sub",
+            object_kind: "memory_entry",
+            content_preview: subTurn,
+            source_id: "host-session:s9:r1",
+            source_time: { kind: "known", at: "2023-07-12T10:00:00.000Z" }
+          },
+          {
+            object_id: "mem-short",
+            object_kind: "memory_entry",
+            content_preview: shortSub,
+            source_id: "host-session:s9:r2",
+            source_time: { kind: "known", at: "2023-07-12T10:05:00.000Z" }
+          }
+        ]
+      },
+      initialRecall: {
+        results: [
+          makePinnedRow("src-full", fullTurn, {
+            sourceId: "host-session:s9:r1",
+            sourceTime: { kind: "known", at: "2023-07-12T10:00:00.000Z" },
+            digest: DIGEST_A
+          }),
+          makePinnedRow("src-short-full", shortFull, {
+            sourceId: "host-session:s9:r2",
+            sourceTime: { kind: "known", at: "2023-07-12T10:05:00.000Z" },
+            digest: DIGEST_B
+          })
+        ]
+      },
+      admittedRootIds: new Set(["mem-sub"]),
+      workspaceId: "ws-pack"
+    });
+    expect(packed.passages.some((p) => p.objectId === "mem-sub")).toBe(false);
+    expect(packed.passages.some((p) => p.objectId === "src-full")).toBe(true);
+    expect(packed.tierByObjectId.get("src-full")).toBe(0);
+    expect(packed.passages.some((p) => p.objectId === "mem-short")).toBe(true);
+    expect(packed.passages.some((p) => p.objectId === "src-short-full")).toBe(true);
   });
 });

@@ -8,11 +8,13 @@ import {
 } from "../../../runs/qa/qa-harness.js";
 import {
   buildQaAnswerContextReceipt,
+  formatPassageHeaderParts,
   formatPublicRecallContext,
+  parseUtcCalendarDayMs,
   publicRecallReaderExtras,
   readPublicCalculationDisclosure
 } from "../../../runs/qa/qa-answer-context.js";
-import { buildDistilledQaAnswerContext } from "../../../runs/qa/qa-chunked-reader.js";
+import { buildDistilledQaAnswerContext, parseMapBatchHits } from "../../../runs/qa/qa-chunked-reader.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 
 function fakeChat(replies: readonly string[]): {
@@ -280,6 +282,24 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     );
     expect(extractReaderFinalAnswer("Plain text Paris")).toBe("Plain text Paris");
     expect(extractReaderFinalAnswer(JSON.stringify({ final_answer: "   " }))).toBe(JSON.stringify({ final_answer: "   " }));
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          joins_and_calendar_math: "May 13-14, the weekend after May 5",
+          final_answer: "  when   did  the event happen? "
+        }),
+        "When did the event happen?"
+      )
+    ).toBe("May 13-14, the weekend after May 5");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          reasoning_and_calculations: "Computed legacy field answer",
+          final_answer: ""
+        }),
+        "What is the answer?"
+      )
+    ).toBe("Computed legacy field answer");
 
     const { chat } = fakeChat([abstainedJson, "yes"]);
     const verdict = await scoreQaQuestion(
@@ -327,9 +347,75 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     expect(onlyGuard.context).not.toContain("abstention_guard");
     expect(onlyGuard.context).not.toContain("grounded_evidence_present");
   });
+  it("formats delta_days headers, resolves dialogue speaker names, and enforces maxChars", () => {
+    expect(parseUtcCalendarDayMs("2023-06-01T15:00:00.000Z")).toBe(Date.UTC(2023, 5, 1));
+    expect(parseUtcCalendarDayMs("2023/06/01 (Thu) 09:00")).toBe(Date.UTC(2023, 5, 1));
+    expect(parseUtcCalendarDayMs("2023-02-30")).toBeUndefined();
+    const parts = formatPassageHeaderParts(
+      {
+        objectId: "dlg-1",
+        content: "User: Alice: Let's meet at noon.",
+        eventDate: "2023-05-25T10:00:00.000Z",
+        sessionId: "sess-dlg",
+        speaker: "user",
+        sourceRank: 4
+      },
+      1,
+      parseUtcCalendarDayMs("2023-06-01")
+    );
+    expect(parts).toEqual([
+      "Memory 1",
+      "recorded=2023-05-25T10:00:00.000Z (2023-05-25 Thu)",
+      "delta_days=7d_before_current",
+      "session=sess-dlg",
+      "speaker=Alice",
+      "rank=4"
+    ]);
+
+    const futureParts = formatPassageHeaderParts(
+      { objectId: "fut-1", content: "Upcoming event", eventDate: "2023-06-04T00:00:00.000Z" },
+      2,
+      parseUtcCalendarDayMs("2023-06-01"),
+      "B2"
+    );
+    expect(futureParts).toContain("B2");
+    expect(futureParts).toContain("delta_days=3d_after_current");
+
+    const capped = buildQaAnswerContextReceipt(
+      [
+        { objectId: "c1", content: "A".repeat(400), eventDate: "2023-05-25T10:00:00.000Z" },
+        { objectId: "c2", content: "B".repeat(400), eventDate: "2023-05-26T10:00:00.000Z" }
+      ],
+      { questionDate: "2023-06-01", maxChars: 500 }
+    );
+    expect(capped.context.length).toBeLessThanOrEqual(500);
+    expect(capped.clipped).toBe(true);
+    expect(capped.context).toContain("delta_days=7d_before_current");
+    expect(capped.exposures).toHaveLength(2);
+    expect(capped.exposures[1]!.includedContentChars).toBe(0);
+  });
 });
 
 describe("chunked map-reduce reader", () => {
+  it("parses batch-local B1..Bm hits with explicit states and rejects out-of-batch handles", () => {
+    expect(parseMapBatchHits('{"hits":[]}', 12)).toEqual({ status: "valid_empty", localIndices: [] });
+    expect(
+      parseMapBatchHits(
+        '```json\n{"hits":[{"handle":"B1","quote":"q1","reason":"r1"},{"handle":"b12","quote":"q12","reason":"r12"},{"handle":"B13","quote":"bad","reason":"oob"}]}\n```',
+        12
+      )
+    ).toEqual({ status: "valid_hits", localIndices: [0, 11] });
+    expect(parseMapBatchHits('{"hits":[{"handle":"B13"},{"handle":"B0"},{"handle":"Memory 1"}]}', 12)).toEqual({
+      status: "invalid_output",
+      localIndices: []
+    });
+    expect(parseMapBatchHits("not json", 12)).toEqual({ status: "invalid_output", localIndices: [] });
+    expect(parseMapBatchHits('{"memory_nums":[1,12,13]}', 12)).toEqual({
+      status: "valid_hits",
+      localIndices: [0, 11]
+    });
+  });
+
   it("bypasses chunked Map calls for small passage lists (<=16 passages and <=12000 chars)", async () => {
     const smallPassages = Array.from({ length: 16 }, (_, idx) => ({
       objectId: `sm-${idx + 1}`,
@@ -360,8 +446,8 @@ describe("chunked map-reduce reader", () => {
     expect(verdict.contextExposure).toHaveLength(16);
   });
 
-  it("runs bounded Map calls with Anchor preview and emits pure verbatim chronological Reduce context across 25 passages", async () => {
-    const largePassages = Array.from({ length: 25 }, (_, idx) => {
+  it("uses B1..Bm batch handles, unnumbered Bridge context, >24 passage retention, and exact distilled exposures", async () => {
+    const largePassages = Array.from({ length: 28 }, (_, idx) => {
       const num = idx + 1;
       if (num === 2) {
         return {
@@ -383,7 +469,7 @@ describe("chunked map-reduce reader", () => {
       }
       return {
         objectId: `lg-${num}`,
-        content: `Unrelated filler note ${num}`,
+        content: `Painting log entry ${num}`,
         eventDate: `2023-03-${String((num % 28) + 1).padStart(2, "0")}T10:00:00.000Z`,
         sourceRank: num
       };
@@ -396,10 +482,11 @@ describe("chunked map-reduce reader", () => {
         return JSON.stringify({ final_answer: "Oil painting in January, watercolor brushes in May." });
       }
       if (user.includes("Memory batch:")) {
-        const memoryNums: number[] = [];
-        if (user.includes("\n[Memory 2 |")) memoryNums.push(2);
-        if (user.includes("\n[Memory 23 |")) memoryNums.push(23);
-        return JSON.stringify({ memory_nums: memoryNums });
+        const hits: { handle: string; quote: string; reason: string }[] = [];
+        for (const match of user.matchAll(/\[(B\d+)\s*\|/gu)) {
+          hits.push({ handle: match[1]!, quote: "synthetic witness quote", reason: "synthetic note never leaked" });
+        }
+        return JSON.stringify({ hits });
       }
       return "yes";
     };
@@ -422,39 +509,33 @@ describe("chunked map-reduce reader", () => {
     const reduceCalls = calls.filter((c) => c.system === ANSWER_SYSTEM_UNIVERSAL);
     expect(mapCalls).toHaveLength(3);
     for (const mapCall of mapCalls) {
-      expect(mapCall.user).toContain("Anchor preview (top-ranked memories for multi-hop entity/venue/place bridging):");
-      expect(mapCall.user).toContain("User bought watercolor brushes in May.");
+      const bridgeSection = mapCall.user.split("Memory batch:")[0]!;
+      expect(bridgeSection).toContain("Bridge context");
+      expect(bridgeSection).toContain("User bought watercolor brushes in May.");
+      expect(bridgeSection).not.toMatch(/\[Memory \d+|\[B\d+/u);
       expect(mapCall.user).not.toContain("[Member Index]");
+      expect(mapCall.user).toContain("[B1 |");
+      expect(mapCall.user).not.toContain("[Memory 1 |");
     }
     expect(reduceCalls).toHaveLength(1);
     expect(calls).toHaveLength(5);
 
     const reduceUser = reduceCalls[0]!.user;
-    expect(reduceUser).not.toContain("[Candidate Evidence Map]");
+    expect(reduceUser).not.toContain("synthetic witness quote");
+    expect(reduceUser).not.toContain("synthetic note never leaked");
     expect(reduceUser).not.toContain("[Member Index]");
     expect(reduceUser).toContain("User started oil painting in January.");
     expect(reduceUser).toContain("User bought watercolor brushes in May.");
-    expect(reduceUser.indexOf("[Memory 23 |")).toBeLessThan(reduceUser.indexOf("[Memory 1 |"));
-    expect(reduceUser.indexOf("[Memory 1 |")).toBeLessThan(reduceUser.indexOf("[Memory 2 |"));
-    expect(verdict.contextExposure).toHaveLength(25);
+    expect(reduceUser).toContain("delta_days=142d_before_current");
+    expect(reduceUser).toContain("delta_days=24d_before_current");
+    // All 28 passages selected (no MAX_SELECTED_PASSAGES=24 eviction) and ordered chronologically.
+    expect(verdict.contextExposure).toHaveLength(28);
+    expect(verdict.contextExposure[0]!.objectId).toBe("lg-23");
+    expect(verdict.contextExposure[verdict.contextExposure.length - 1]!.objectId).toBe("lg-2");
     expect(verdict.correct).toBe(true);
-
-    const fallbackHitsChat = fakeChat([
-      JSON.stringify({ hits: [{ memory_num: 2 }] }),
-      JSON.stringify({ hits: [{ memory_num: 23 }] }),
-      JSON.stringify({ hits: [] })
-    ]);
-    const fallbackResult = await buildDistilledQaAnswerContext({
-      delivered: largePassages,
-      question: "What painting activities did I do?",
-      questionDate: "2023-06-01",
-      chat: fallbackHitsChat.chat
-    });
-    expect(fallbackResult.context).not.toContain("[Candidate Evidence Map]");
-    expect(fallbackResult.context.indexOf("[Memory 23 |")).toBeLessThan(fallbackResult.context.indexOf("[Memory 2 |"));
   });
 
-  it("falls back safely to fullReceipt when Map replies return empty memory_nums or malformed text", async () => {
+  it("falls back to fullReceipt on valid_empty and preserves slice(0, 2) verbatim fallback on invalid_output", async () => {
     const passages = Array.from({ length: 20 }, (_, idx) => ({
       objectId: `fb-${idx + 1}`,
       content: `Fallback passage ${idx + 1}`,
@@ -463,7 +544,7 @@ describe("chunked map-reduce reader", () => {
     }));
     const fullReceipt = buildQaAnswerContextReceipt(passages);
 
-    const emptyHitsChat = fakeChat([JSON.stringify({ memory_nums: [] }), JSON.stringify({ memory_nums: [] })]);
+    const emptyHitsChat = fakeChat([JSON.stringify({ hits: [] }), JSON.stringify({ hits: [] })]);
     const emptyResult = await buildDistilledQaAnswerContext({
       delivered: passages,
       question: "Anything?",
@@ -482,7 +563,10 @@ describe("chunked map-reduce reader", () => {
       chat: malformedChat.chat
     });
     expect(malformedChat.calls).toHaveLength(2);
-    expect(malformedResult.context).toBe(fullReceipt.context);
-    expect(malformedResult.exposures).toHaveLength(20);
+    // Chunk 0 (0..11) -> slice(0,2) = fb-1, fb-2; Chunk 1 (12..19) -> slice(0,2) = fb-13, fb-14.
+    expect(malformedResult.exposures.map((e) => e.objectId)).toEqual(["fb-1", "fb-2", "fb-13", "fb-14"]);
+    expect(malformedResult.context).toContain("Fallback passage 13");
+    expect(malformedResult.context).toContain("Fallback passage 14");
+    expect(malformedResult.clipped).toBe(false);
   });
 });

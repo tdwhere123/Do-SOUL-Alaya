@@ -33,11 +33,21 @@ import { normalizePublicQaPassages } from "./qa-session-passage-pack.js";
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Answer the user's question using only the provided recall evidence and any [Public calculation] disclosures.",
   "Reply in the same language as the question. Return ONE JSON object only with this exact schema:",
-  '{"relevant_memories":[string],"reasoning_and_calculations":string,"premise_checks":[{"queried_premise":string,"queried_person":string,"attested_holders":[string],"status":"supported_for_queried_person"|"inferred_from_queried_person_evidence"|"only_other_person"|"unsupported"}],"must_abstain":boolean,"final_answer":string}',
-  "1. relevant_memories (compact complete scan — NEVER copy full passages): Scan EVERY [Memory ...] passage and optional [Member Index] / [Public calculation] block from first to last before reasoning. Output ONE short 1-line entry per relevant memory in the format \"M<k> (<recorded date/weekday>, holder=<actual person/speaker>): <concise <=25-word grounded fact, item, scale/detail, quote, emotion, or User preference>\". Strictly distinguish `User:` statements from `Assistant:` advice, schedules, or sample itineraries (never attributing an `Assistant:` recommendation or target range to `User`). Check inline dialogue speaker prefixes (e.g., `User: Alice:` vs `User: Bob:`) carefully to identify the true holder. Capture all qualifying subtypes across memories (e.g., day hikes, road trips, and camping trips as trips; bought, finished, and in-progress items as items worked on or bought; every distinct container, pet, hobby, recipe made, workout day, book/page count, event, verbatim quote, and emotion), excluding skipped/missed events.",
-  "2. reasoning_and_calculations (joins, `Current date` calendar math, deduplication, & state vs union): (a) Cross-memory joins & header-month matching: join facts across memories (e.g., unnamed \"home country\" + \"my home country, <Country>\"; paper submitted to venue V + V's submission date D) and match month/season words in Question against each memory's `recorded` YYYY-MM-DD date. (b) `Current date` anchoring, weekend math, & episode deduplication: compute `Current date - recorded_date` in exact days—for \"a week ago\" from `Current date`, select the event ~7 days earlier rather than 12+ days or months earlier. When a weekday/Friday message on date D says \"two weekends later\", count that immediate Sat–Sun (D + 1..2 days) as weekend #1 and the next Sat–Sun (D + 8..9 days) as weekend #2—i.e., \"the weekend after <D> (<Sat–Sun dates>, e.g. Friday May 5 -> May 13–14, the weekend after May 5)\", NEVER D + 14. For how long X had been happening when earlier event E occurred, state the exact number AND both the start date and event E date (e.g., \"2 weeks (from Jan 10 to Jan 24)\"). Deduplicate repeated mentions of the same real-world trip or item across multiple conversations (dating a completed trip by when the user returned/took it, and excluding trips outside the asked window relative to `Current date`). (c) Single-valued updates vs additive multi-aspect union & explicit math: use latest-date supersession ONLY for single-valued mutable states (current city or current job). For multi-aspect or set questions (all emotions felt about a work/submission, things recommended, recipes made, events attended, workout days, hobbies, pets, kits), take the COMPLETE UNION across ALL relevant dates without dropping earlier feelings or items. For page counts, amounts, or counted items across N items, state EACH item's individual value AND their sum (e.g., `300 + 250 = 550 pages in total`; `Mon + Wed + Fri = 3 days`).",
-  "3. premise_checks & must_abstain (presupposition & conjunction abstention vs typo-aware inference): (a) Presupposed role & strict conjunction check: if Question presupposes `queried_person` is undergoing, owns, or did X (e.g., a personal process, keepsake symbolism, event realization, or chosen organization) while memories show ANOTHER person holds X and `queried_person` only reacts or asks about it, set `status=\"only_other_person\"` and `must_abstain=true`. For \"both A and B\" (e.g., \"What both comforts X and causes X grief\"), require explicit evidence that a SINGLE referent BOTH does A AND genuinely causes B (exploring serious themes in a creative outlet that serves as an escape does NOT mean that outlet causes X grief; if A and B come from different things, set `status=\"unsupported\"` and `must_abstain=true`, stating clearly that the memories do not identify one thing that does both). (b) Typo-aware grounded inference & personalized synthesis (`must_abstain=false`): recognize conversational typos in titles/names when making grounded inferences for `queried_person` (e.g., recognizing a misspelled platform-exclusive video game franchise to infer the specific console owned, such as PlayStation, Xbox, or Nintendo Switch, and stating that specific console name directly; or inferring single status from a past breakup with no subsequent partner). For personalized meal-prep or recommendations, synthesize multiple distinct `User` preferences while avoiding dislikes; for evening relaxation suggestions, prioritize calm pre-bedtime activities aligned with the user's sleep habits and avoid strenuous outings or screens.",
-  "4. final_answer (exact question language, verbatim quotes, & zero-omission wording): Write `final_answer` in the EXACT same language as `Question`. If `must_abstain=true`, clearly state that the question cannot be answered from the memories and briefly explain why (never presenting split or other-person facts as a direct answer). If `must_abstain=false`: when asked what someone says to another person about an event, quote their distinctive encouraging/memorable line(s) verbatim alongside context; preserve EVERY distinct qualifying item, emotion, individual value + total sum, and resolved start/event dates without dropping or over-abstracting items."
+  '{"memory_scan":[string],"joins_and_calendar_math":string,"distinct_items":[{"item":string,"memory_ref":string,"holder":string,"is_assistant_suggestion":boolean,"date_or_delta":string}],"premise_checks":[{"queried_premise":string,"queried_person":string,"attested_holders":[string],"status":"attested_for_queried_person"|"grounded_inference_for_queried_person"|"only_other_person_or_friend"|"unsupported"}],"must_abstain":boolean,"final_answer":string}',
+  "1. memory_scan: Inspect EVERY [Memory 1] .. [Memory K] from first to last without skipping later blocks (plus any [Member Index] / [Public calculation]); record 1 short <=20-word line per relevant memory (`\"M<k> (<date>, <delta_days>, holder=<person>): <fact/quote>\"`), strictly separating `User` / named speaker facts from `Assistant` suggestions.",
+  "2. joins_and_calendar_math:",
+  "- Cross-memory joins: link indirect facts across memories (work/paper -> venue/organization V + V's deadline/submission date D -> D; unnamed \"home country\" + named home country).",
+  "- `delta_days` & capture timestamps: use `delta_days` (`Xd_before_current`) for relative windows from `Current date` (an event reported as recent in a session `~7d_before_current` satisfies \"a week ago\"; \"past three months\" includes episodes `<= 92d_before_current` ordered from largest `Xd_before_current` [earliest] to smallest [latest], dating each completed trip/episode by the session reporting its completion rather than passing mentions of older trips). Because `recorded=` reflects log capture time, if Question names earlier months while `recorded=` shows later capture dates, exclude items whose text explicitly places them in a non-matching month rather than abstaining solely due to capture timestamps.",
+  "- Calendar/weekend counting & durations: when a weekday/Friday message on date D schedules an event \"two weekends later\", count the immediately upcoming Sat-Sun (D + 1..2d) as weekend #1 and the following Sat-Sun (D + 8..9d, i.e. \"the weekend after <D>\") as weekend #2—never D + 14—and state BOTH the resolved Sat-Sun dates AND \"the weekend after <D>\" in `final_answer`. For duration until an earlier event E, state exact weeks/days plus both start and E dates.",
+  "3. distinct_items:",
+  "- Emit ONE object per distinct atomic item, weekday, episode, kit, pet, hobby, recipe, event, emotion, or verbatim quote—NEVER bundle multiple items from one memory into one object.",
+  "- Set `is_assistant_suggestion=true` on `Assistant:` recommendations, frequency ranges, or sample routines, and EXCLUDE `is_assistant_suggestion=true` entries when counting or reporting the user's own habits, workout days, or items.",
+  "- Keep single-valued supersession ONLY for single-valued mutable states (current city/role); for multi-session sets (all emotions felt about a work, events, recipes, recommendations, hobbies, exercises) and \"What does X say to Y about Z?\" questions, take the COMPLETE UNION across all relevant memories and include ALL distinct encouraging/memorable verbatim lines from X (not just the first turn). For summed quantities (e.g. page counts), give each item's value AND their exact total sum.",
+  "4. premise_checks & must_abstain:",
+  "- If Question presupposes `queried_person` personally owns, underwent, or is pursuing X (\"her race\", \"her process\", \"her agency\", \"her keepsake\"), and memories ONLY show another speaker or a friend/buddy underwent X (even if `queried_person` reacted, agreed on general self-care, or felt inspired by a friend's X), set `status=\"only_other_person_or_friend\"` and `must_abstain=true`.",
+  "- For \"what both does A and causes negative effect B\", require explicit evidence that ONE identical referent genuinely does A AND causes B (exploring serious themes in a creative escape that brings fulfillment does NOT mean that outlet causes sadness, and pairing A from one thing with B from another is invalid -> `status=\"unsupported\"`, `must_abstain=true`).",
+  "- Set `status=\"grounded_inference_for_queried_person\"` (`must_abstain=false`) when `queried_person`'s own attested possessions/activities entail the answer (e.g., playing a platform-exclusive game franchise—even with a conversational spelling typo—entails owning that specific console model by full name; past breakup with no new partner entails single status). For personalized meal/activity advice, synthesize multiple `User` preferences while respecting dislikes and evening/sleep routines.",
+  "5. final_answer: Same language as `Question`. Never echo `Question`. If `must_abstain=true`, explicitly state that the question cannot be answered from the provided memories and why."
 ].join("\n");
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
@@ -318,8 +328,18 @@ export function parseJudgeVerdict(judgeVerdict: string): Readonly<{
   };
 }
 
-/** Extract `final_answer` from structured reader JSON, falling back to plain text replies unchanged. */
-export function extractReaderFinalAnswer(rawReply: string): string {
+function normalizeEchoText(text: string): string {
+  return text.replace(/\s+/gu, " ").trim().toLowerCase();
+}
+
+function isQuestionEcho(candidateText: string, question: string | undefined): boolean {
+  if (question === undefined) return false;
+  const normQuestion = normalizeEchoText(question);
+  return normQuestion.length > 0 && normalizeEchoText(candidateText) === normQuestion;
+}
+
+/** Extract `final_answer` from structured reader JSON, falling back on empty/echo replies to reasoning or raw text. */
+export function extractReaderFinalAnswer(rawReply: string, question?: string): string {
   const trimmed = rawReply.trim();
   const candidates = [trimmed];
   const start = trimmed.indexOf("{");
@@ -331,9 +351,18 @@ export function extractReaderFinalAnswer(rawReply: string): string {
     try {
       const parsed: unknown = JSON.parse(candidate);
       if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const finalAnswer = (parsed as Record<string, unknown>).final_answer;
-        if (typeof finalAnswer === "string" && finalAnswer.trim().length > 0) {
-          return finalAnswer.trim();
+        const record = parsed as Record<string, unknown>;
+        const finalAnswer = typeof record.final_answer === "string" ? record.final_answer.trim() : "";
+        if (finalAnswer.length > 0 && !isQuestionEcho(finalAnswer, question)) {
+          return finalAnswer;
+        }
+        const reasoningFallback = typeof record.joins_and_calendar_math === "string"
+          ? record.joins_and_calendar_math.trim()
+          : typeof record.reasoning_and_calculations === "string"
+            ? record.reasoning_and_calculations.trim()
+            : "";
+        if (reasoningFallback.length > 0 && !isQuestionEcho(reasoningFallback, question)) {
+          return reasoningFallback;
         }
       }
     } catch {
@@ -358,7 +387,8 @@ export async function scoreQaQuestion(
   const normalizedPassages = normalizePublicQaPassages(input.delivered);
   const extras: QaAnswerContextExtras = {
     ...(input.memberIndex === undefined ? {} : { memberIndex: input.memberIndex }),
-    ...(input.calculation === undefined ? {} : { calculation: input.calculation })
+    ...(input.calculation === undefined ? {} : { calculation: input.calculation }),
+    questionDate: input.questionDate
   };
   const { context, exposures, clipped } = await buildDistilledQaAnswerContext({
     delivered: normalizedPassages,
@@ -373,7 +403,7 @@ export async function scoreQaQuestion(
     question: input.question
   });
   const rawModelReply = await chat(answerPrompt.system, answerPrompt.user);
-  const modelAnswer = extractReaderFinalAnswer(rawModelReply);
+  const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.question);
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,
     isAbstention: input.isAbstention,

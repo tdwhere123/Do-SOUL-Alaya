@@ -182,10 +182,10 @@ async function runAcquisitionRound(
     ? await runBatch(buildPostBridgeShortRequests(bridgeResps, state.openedAdjacentRoots, limits.postBridgeAutoShort), state.pointerResponses, input.runOpenPointer)
     : [];
   const contResps: unknown[] = [];
-  let frontier: unknown[] = [...openResps, ...postResps];
+  let frontier: unknown[] = [...postResps, ...openResps];
   const continuationHops = limits.autoShort ? 2 : 1;
   for (let hop = 0; hop < continuationHops && frontier.length > 0; hop += 1) {
-    const contReqs = buildContinuationShortRequests(frontier, state.openedAdjacentRoots, 2);
+    const contReqs = buildContinuationShortRequests(frontier, state.openedAdjacentRoots, 3);
     if (contReqs.length === 0) break;
     frontier = await runBatch(contReqs, state.pointerResponses, input.runOpenPointer);
     contResps.push(...frontier);
@@ -320,9 +320,12 @@ function buildContinuationShortRequests(pointerResponses: readonly unknown[], op
     const rows = collectOpenPointerRows(resp);
     const centerText = rows[0] === undefined ? "" : publicRecallContentText(rows[0]);
     if (centerText.length === 0 || Buffer.byteLength(centerText, "utf8") >= 900) continue;
-    const nextStep2 = rows.slice(1).find((row) => row.relation === "next_round_in_session" && row.step === 2);
-    if (nextStep2 === undefined) continue;
-    const req = shortAdjacentOpenRequest(nextStep2, openedAdjacentRoots);
+    const nextRow = rows
+      .slice(1)
+      .filter((row) => row.relation === "next_round_in_session" && typeof row.step === "number" && Number.isInteger(row.step) && row.step >= 1)
+      .sort((a, b) => Number(b.step) - Number(a.step))[0];
+    if (nextRow === undefined) continue;
+    const req = shortAdjacentOpenRequest(nextRow, openedAdjacentRoots);
     if (req !== undefined) requests.push(req);
   }
   return requests;

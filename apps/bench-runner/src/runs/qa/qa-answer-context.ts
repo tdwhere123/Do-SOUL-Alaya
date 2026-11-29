@@ -1,3 +1,4 @@
+import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import {
   formatIsoWithUtcWeekday,
@@ -56,6 +57,69 @@ export interface QaPublicCalculationDisclosure {
 export interface QaAnswerContextExtras {
   readonly memberIndex?: readonly QaMemberIndexLine[];
   readonly calculation?: QaPublicCalculationDisclosure;
+  readonly questionDate?: string;
+  readonly maxChars?: number;
+}
+
+const MS_PER_DAY = 86_400_000;
+const DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
+
+/** Parse an ISO-8601 instant or `YYYY-MM-DD` / `YYYY/MM/DD` prefix into UTC midnight milliseconds. */
+export function parseUtcCalendarDayMs(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const utc = normalizeObservationInstantToUtc(trimmed);
+  let y: number;
+  let m: number;
+  let d: number;
+  if (utc !== undefined) {
+    y = Number(utc.slice(0, 4));
+    m = Number(utc.slice(5, 7));
+    d = Number(utc.slice(8, 10));
+  } else {
+    const match = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:\b|T)/u.exec(trimmed);
+    if (match === null) return undefined;
+    y = Number(match[1]);
+    m = Number(match[2]);
+    d = Number(match[3]);
+  }
+  const ms = Date.UTC(y, m - 1, d);
+  const dt = new Date(ms);
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? ms : undefined;
+}
+
+function resolveDialogueSpeaker(candidate: QaDeliveredCandidate): string | undefined {
+  const rawSpeaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0
+    ? candidate.speaker.trim()
+    : undefined;
+  if (rawSpeaker === undefined || rawSpeaker.toLowerCase() === "user") {
+    const match = DIALOGUE_SPEAKER_RE.exec(candidate.content);
+    if (match !== null && match[1]!.trim().length > 0) return match[1]!.trim();
+  }
+  return rawSpeaker;
+}
+
+/** Format bracketed passage header parts (`Memory k` or custom handle, `recorded`, `delta_days`, `session`, `speaker`, `rank`). */
+export function formatPassageHeaderParts(
+  candidate: QaDeliveredCandidate,
+  memoryNum: number,
+  questionDayMs?: number,
+  handleLabel = `Memory ${memoryNum}`
+): string[] {
+  const parts = [handleLabel];
+  const formattedDate = formatIsoWithUtcWeekday(candidate.eventDate);
+  if (formattedDate !== undefined && formattedDate.length > 0) parts.push(`recorded=${formattedDate}`);
+  const eventDayMs = parseUtcCalendarDayMs(candidate.eventDate);
+  if (questionDayMs !== undefined && eventDayMs !== undefined) {
+    const delta = Math.round((questionDayMs - eventDayMs) / MS_PER_DAY);
+    parts.push(`delta_days=${delta >= 0 ? `${delta}d_before_current` : `${-delta}d_after_current`}`);
+  }
+  if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) parts.push(`session=${candidate.sessionId}`);
+  const speaker = resolveDialogueSpeaker(candidate);
+  if (speaker !== undefined && speaker.length > 0) parts.push(`speaker=${speaker}`);
+  parts.push(`rank=${candidate.sourceRank ?? memoryNum}`);
+  return parts;
 }
 
 function contextCap(): number {
@@ -65,18 +129,14 @@ function contextCap(): number {
 
 function stitchPassages(
   delivered: readonly QaDeliveredCandidate[],
-  effectivePassageCap: number
+  effectivePassageCap: number,
+  questionDayMs?: number
 ): { readonly text: string; readonly exposures: QaContextExposure[]; readonly clipped: boolean } {
   const exposures: QaContextExposure[] = [];
   let text = "";
   let clipped = false;
   for (const [index, candidate] of delivered.filter((item) => item.content.length > 0).entries()) {
-    const parts = [`Memory ${index + 1}`];
-    const formattedDate = formatIsoWithUtcWeekday(candidate.eventDate);
-    if (formattedDate !== undefined && formattedDate.length > 0) parts.push(`recorded=${formattedDate}`);
-    if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) parts.push(`session=${candidate.sessionId}`);
-    if (typeof candidate.speaker === "string" && candidate.speaker.length > 0) parts.push(`speaker=${candidate.speaker}`);
-    parts.push(`rank=${candidate.sourceRank ?? index + 1}`);
+    const parts = formatPassageHeaderParts(candidate, index + 1, questionDayMs);
     const header = `${text.length === 0 ? "" : "\n\n"}[${parts.join(" | ")}]\n`;
     const remaining = Math.max(0, effectivePassageCap - (text.length + header.length));
     const includedContentChars = Math.min(candidate.content.length, remaining);
@@ -298,11 +358,9 @@ function appendSection(base: string, section: string): string {
 }
 
 /** Record the exact selected content exposed after applying the prompt cap. */
-export function buildQaAnswerContextReceipt(
-  delivered: readonly QaDeliveredCandidate[],
-  extras: QaAnswerContextExtras = {}
-) {
-  const cap = contextCap();
+export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], extras: QaAnswerContextExtras = {}) {
+  const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
+  const questionDayMs = parseUtcCalendarDayMs(extras.questionDate);
   const calcSection = renderCalculation(extras.calculation);
   const memberSection = renderMemberIndex(extras.memberIndex ?? []);
   const prefixLen = calcSection.length > 0 ? calcSection.length + 2 : 0;
@@ -310,14 +368,10 @@ export function buildQaAnswerContextReceipt(
   const reservedOverhead = prefixLen + suffixLen;
   const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
   const effectivePassageCap = Math.min(passageBudget, Math.max(0, cap - prefixLen));
-  const { text, exposures, clipped: passagesClipped } = stitchPassages(delivered, effectivePassageCap);
+  const { text, exposures, clipped: passagesClipped } = stitchPassages(delivered, effectivePassageCap, questionDayMs);
   const combined = appendSection(appendSection(calcSection, text), memberSection);
   const context = combined.slice(0, cap);
-  return {
-    context,
-    exposures,
-    clipped: passagesClipped || combined.length > cap
-  };
+  return { context, exposures, clipped: passagesClipped || combined.length > cap };
 }
 
 export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[]): string {
@@ -333,62 +387,42 @@ export function formatPublicRecallContext(
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 const optionalString = (record: Record<string, unknown>, key: string): string | undefined =>
   typeof record[key] === "string" ? (record[key] as string) : undefined;
-
 const optionalBoolean = (record: Record<string, unknown>, key: string): boolean | undefined =>
   typeof record[key] === "boolean" ? (record[key] as boolean) : undefined;
-
 const optionalNumber = (record: Record<string, unknown>, key: string): number | undefined =>
   typeof record[key] === "number" && Number.isFinite(record[key]) ? (record[key] as number) : undefined;
-
 const optionalStringList = (value: unknown): readonly string[] | undefined =>
   Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
-
 const optionalNumberList = (value: unknown): readonly number[] | undefined =>
   Array.isArray(value) && value.every((item) => typeof item === "number" && Number.isFinite(item)) ? value : undefined;
 
 function readCountBounds(value: unknown): QaObservedCountBounds | undefined {
   const record = asRecord(value);
   if (record === undefined) return undefined;
-  const min = optionalNumber(record, "min");
-  const max = optionalNumber(record, "max");
+  const min = optionalNumber(record, "min"), max = optionalNumber(record, "max");
   if (min === undefined || max === undefined) return undefined;
-  const boundStatus = optionalString(record, "bound_status");
-  const feasible = optionalNumberList(record.feasible_counts);
-  return {
-    min,
-    max,
-    ...(boundStatus === undefined ? {} : { bound_status: boundStatus }),
-    ...(feasible === undefined ? {} : { feasible_counts: feasible })
-  };
+  const boundStatus = optionalString(record, "bound_status"), feasible = optionalNumberList(record.feasible_counts);
+  return { min, max, ...(boundStatus === undefined ? {} : { bound_status: boundStatus }), ...(feasible === undefined ? {} : { feasible_counts: feasible }) };
 }
 
 function readAnswerBounds(value: unknown): QaTaskAnswerBounds | undefined {
   const record = asRecord(value);
   if (record === undefined) return undefined;
-  const min = optionalNumber(record, "min");
-  const max = record.max === "unbounded" ? "unbounded" : optionalNumber(record, "max");
+  const min = optionalNumber(record, "min"), max = record.max === "unbounded" ? "unbounded" : optionalNumber(record, "max");
   if (min === undefined || max === undefined) return undefined;
-  return {
-    min,
-    max,
-    ...(record.singleton_answer === undefined ? {} : { singleton_answer: record.singleton_answer })
-  };
+  return { min, max, ...(record.singleton_answer === undefined ? {} : { singleton_answer: record.singleton_answer }) };
 }
 
 function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals | undefined {
   const dropped = optionalStringList(record.dropped_or_stale_observation_ids);
   const unopened = optionalStringList(record.unopened_directory_labels);
   const recoverable = optionalStringList(record.recoverable_observation_ids);
-  const gaps = Array.isArray(record.unresolved_residuals) && record.unresolved_residuals.length > 0
-    ? record.unresolved_residuals
-    : undefined;
+  const gaps = Array.isArray(record.unresolved_residuals) && record.unresolved_residuals.length > 0 ? record.unresolved_residuals : undefined;
   if (dropped === undefined && unopened === undefined && recoverable === undefined && gaps === undefined) return undefined;
   return {
     ...(dropped === undefined ? {} : { dropped_or_stale_observation_ids: dropped }),
@@ -399,21 +433,15 @@ function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals 
 }
 
 /** Copy present public calculation/scope/residual fields; omit when none are attached. */
-export function readPublicCalculationDisclosure(
-  value: unknown
-): QaPublicCalculationDisclosure | undefined {
+export function readPublicCalculationDisclosure(value: unknown): QaPublicCalculationDisclosure | undefined {
   const record = asRecord(value);
   if (record === undefined) return undefined;
-  const scopeStatus = optionalString(record, "scope_status");
-  const semanticStatus = optionalString(record, "semantic_status");
+  const scopeStatus = optionalString(record, "scope_status"), semanticStatus = optionalString(record, "semantic_status");
   const executionStatus = optionalString(record, "execution_status");
   const stopReason = record.execution_stop_reason === null ? null : optionalString(record, "execution_stop_reason");
-  const conditionalOnExtraction = optionalBoolean(record, "conditional_on_extraction");
-  const informative = optionalBoolean(record, "has_informative_bound");
-  const observed = readCountBounds(record.observed_count_bounds);
-  const answers = readAnswerBounds(record.task_answer_bounds);
-  const synthesis = asRecord(record.evidence_synthesis);
-  const unresolved = readUnresolved(record);
+  const conditionalOnExtraction = optionalBoolean(record, "conditional_on_extraction"), informative = optionalBoolean(record, "has_informative_bound");
+  const observed = readCountBounds(record.observed_count_bounds), answers = readAnswerBounds(record.task_answer_bounds);
+  const synthesis = asRecord(record.evidence_synthesis), unresolved = readUnresolved(record);
   const calculation: QaPublicCalculationDisclosure = {
     ...(scopeStatus === undefined ? {} : { scope_status: scopeStatus }),
     ...(semanticStatus === undefined ? {} : { semantic_status: semanticStatus }),
@@ -451,8 +479,5 @@ export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContext
   const receiptRecord = asRecord(record.execution_receipt);
   const calculation = readPublicCalculationDisclosure(record.task_delivery_receipt ?? receiptRecord?.task_delivery_receipt);
   const memberIndex = readMemberIndex(record.member_index ?? record.directory);
-  return {
-    ...(memberIndex === undefined ? {} : { memberIndex }),
-    ...(calculation === undefined ? {} : { calculation })
-  };
+  return { ...(memberIndex === undefined ? {} : { memberIndex }), ...(calculation === undefined ? {} : { calculation }) };
 }

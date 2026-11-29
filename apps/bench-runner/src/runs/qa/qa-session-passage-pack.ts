@@ -1,20 +1,9 @@
 import {
-  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION,
-  SourceDisclosureSchema,
-  decodePageSourceDisclosure,
-  normalizeObservationInstantToUtc,
-  sourceDisclosure,
-  type PhysicalByteInterval,
-  type SourceDisclosure
+  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema, decodePageSourceDisclosure,
+  normalizeObservationInstantToUtc, sourceDisclosure, type PhysicalByteInterval, type SourceDisclosure
 } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
-import {
-  asPublicRecord,
-  collectResponseRows,
-  sourceTargetOf,
-  toQaPublicPassage,
-  verifiableRowIntervals
-} from "./qa-public-recall.js";
+import { asPublicRecord, collectResponseRows, sourceTargetOf, toQaPublicPassage, verifiableRowIntervals } from "./qa-public-recall.js";
 
 const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
@@ -73,15 +62,11 @@ export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[])
   return delivered.map((candidate, index) => {
     const eventDate = resolveCandidateEventDate(candidate, decodedDisclosures[index]);
     const sessionId = resolveCandidateSessionId(candidate, decodedDisclosures[index]);
-    const speaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0
-      ? candidate.speaker.trim()
-      : candidate.speaker;
+    const speaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0 ? candidate.speaker.trim() : candidate.speaker;
     return {
-      objectId: candidate.objectId,
+      objectId: candidate.objectId, content: candidate.content,
       ...(candidate.objectKind === undefined ? {} : { objectKind: candidate.objectKind }),
-      content: candidate.content,
-      ...(sessionId === undefined ? {} : { sessionId }),
-      ...(speaker === undefined ? {} : { speaker }),
+      ...(sessionId === undefined ? {} : { sessionId }), ...(speaker === undefined ? {} : { speaker }),
       ...(candidate.sourceRank === undefined ? {} : { sourceRank: candidate.sourceRank }),
       ...(eventDate === undefined ? {} : { eventDate })
     };
@@ -114,7 +99,7 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
   const hasRoundBreakdown = input.initialRecall !== undefined ||
     (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
   const { staged, deliveredIntervals } = stagePassagesForPacking(input, hasRoundBreakdown);
-  const grouped = orderBySessionGroups(staged);
+  const grouped = deduplicateContainedPassages(orderBySessionGroups(staged));
   const ordered = hasRoundBreakdown ? boundOrderedPassages(grouped, MAX_PACKED_PASSAGES) : grouped;
   const tierByObjectId = new Map<string, 0 | 1 | 2>();
   for (const entry of ordered) {
@@ -130,20 +115,48 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
   return { passages, deliveredIntervals, tierByObjectId };
 }
 
+function sameTurnOrDate(a: StagedPassageEntry, b: StagedPassageEntry): boolean {
+  const dateA = a.candidate.eventDate?.trim() ?? "";
+  if (dateA.length > 0 && dateA === (b.candidate.eventDate?.trim() ?? "")) return true;
+  return a.sessionPrefix !== undefined && a.sessionPrefix.length > 0 &&
+    a.sessionPrefix === b.sessionPrefix && a.turnIndex !== undefined && a.turnIndex === b.turnIndex;
+}
+
+function deduplicateContainedPassages(entries: readonly StagedPassageEntry[]): StagedPassageEntry[] {
+  const trimmed = entries.map((entry) => entry.candidate.content.trim());
+  const tiers: Array<0 | 1 | 2> = entries.map((entry) => entry.tier);
+  const dropped = new Array<boolean>(entries.length).fill(false);
+  const order = entries.map((_, idx) => idx).sort((a, b) =>
+    trimmed[a]!.length - trimmed[b]!.length || entries[b]!.discoveryOrder - entries[a]!.discoveryOrder
+  );
+  for (const i of order) {
+    const textA = trimmed[i]!;
+    if (dropped[i] || textA.length < 24) continue;
+    for (let j = 0; j < entries.length; j += 1) {
+      if (i === j || dropped[j]) continue;
+      const textB = trimmed[j]!;
+      if (textB.length < textA.length) continue;
+      if (textB.length === textA.length && (entries[j]!.discoveryOrder > entries[i]!.discoveryOrder ||
+        (entries[j]!.discoveryOrder === entries[i]!.discoveryOrder && j > i))) continue;
+      if (sameTurnOrDate(entries[i]!, entries[j]!) && textB.includes(textA)) {
+        dropped[i] = true;
+        tiers[j] = Math.min(tiers[j]!, tiers[i]!) as 0 | 1 | 2;
+        break;
+      }
+    }
+  }
+  return entries.flatMap((entry, idx) => (dropped[idx] ? [] : [{ ...entry, tier: tiers[idx]! }]));
+}
+
 function boundOrderedPassages(ordered: readonly StagedPassageEntry[], maxCount: number): StagedPassageEntry[] {
   if (ordered.length <= maxCount) return [...ordered];
-  const protectedPrefixes = new Set<string>();
-  for (const entry of ordered) {
-    if (entry.tier === 0 && entry.sessionPrefix !== undefined) protectedPrefixes.add(entry.sessionPrefix);
-  }
-  const isProtected = (entry: StagedPassageEntry): boolean =>
-    entry.tier === 0 || (entry.sessionPrefix !== undefined && protectedPrefixes.has(entry.sessionPrefix));
+  const protectedPrefixes = new Set(ordered.flatMap((e) => (e.tier === 0 && e.sessionPrefix !== undefined ? [e.sessionPrefix] : [])));
+  const isProtected = (e: StagedPassageEntry): boolean => e.tier === 0 || (e.sessionPrefix !== undefined && protectedPrefixes.has(e.sessionPrefix));
   const dropped = new Set<number>();
   const excess = ordered.length - maxCount;
   for (const targetTier of [2, 1] as const) {
     for (let i = ordered.length - 1; i >= 0 && dropped.size < excess; i -= 1) {
-      const entry = ordered[i]!;
-      if (entry.tier === targetTier && !isProtected(entry)) dropped.add(i);
+      if (ordered[i]!.tier === targetTier && !isProtected(ordered[i]!)) dropped.add(i);
     }
   }
   return ordered.filter((_, idx) => !dropped.has(idx));
@@ -180,14 +193,11 @@ function stagePassagesForPacking(
       if (seenFallback.has(fallbackKey)) return false;
       seenFallback.add(fallbackKey);
     }
-    const isAdmitted = isAdmittedRow(item);
     const enriched = enrichCandidateSession(candidate, rootId, sessionByRootId);
     const parsedTurn = parseSessionTurn(enriched.sessionId ?? enriched.objectId);
     staged.push({
-      candidate: staged.length === 0 || (baseTier === 1 && !hasRoundBreakdown)
-        ? enriched
-        : { ...enriched, sourceRank: enriched.sourceRank ?? staged.length + 1 },
-      tier: isAdmitted ? 0 : baseTier, discoveryOrder: staged.length, byteStart: intervals[0]?.start ?? 0,
+      candidate: staged.length === 0 || (baseTier === 1 && !hasRoundBreakdown) ? enriched : { ...enriched, sourceRank: enriched.sourceRank ?? staged.length + 1 },
+      tier: isAdmittedRow(item) ? 0 : baseTier, discoveryOrder: staged.length, byteStart: intervals[0]?.start ?? 0,
       sessionPrefix: parsedTurn?.prefix, turnIndex: parsedTurn?.turnIndex
     });
     return true;
@@ -242,16 +252,13 @@ function compactPassageContent(content: string): string {
 
 /** Compacts lower-tier boilerplate when stitched passage text exceeds the safe budget, keeping User turns intact. */
 export function compactLowerTierDistractors(
-  passages: readonly QaDeliveredCandidate[],
-  tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
-  passageCharBudget: number
+  passages: readonly QaDeliveredCandidate[], tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>, passageCharBudget: number
 ): QaDeliveredCandidate[] {
   const effectiveCap = Math.min(passageCharBudget, MAX_PASSAGE_PACK_CHARS);
   let totalChars = passages.reduce((sum, item) => sum + item.content.length, 0);
   if (totalChars <= effectiveCap) return [...passages];
   let tier1KeptVerbatim = 0;
-  const top8Tier1Indices: number[] = [];
-  const tier0Indices: number[] = [];
+  const top8Tier1Indices: number[] = [], tier0Indices: number[] = [];
   const result = passages.map((item, idx) => {
     const tier = tierByObjectId.get(item.objectId) ?? 2;
     if (tier === 0) { tier0Indices.push(idx); return item; }
@@ -263,17 +270,15 @@ export function compactLowerTierDistractors(
   });
   for (const idx of [...top8Tier1Indices, ...tier0Indices]) {
     if (totalChars <= effectiveCap) break;
-    const item = result[idx]!;
-    const compacted = compactMultiTurnSegments(item.content, false);
+    const item = result[idx]!, compacted = compactMultiTurnSegments(item.content, false);
     if (compacted !== undefined && compacted.length < item.content.length) {
       totalChars -= item.content.length - compacted.length;
       result[idx] = { ...item, content: compacted };
     }
   }
   for (let i = result.length - 1; i >= 0 && totalChars > effectiveCap; i -= 1) {
-    const item = result[i]!;
-    if ((tierByObjectId.get(item.objectId) ?? 2) === 0) continue;
-    totalChars -= item.content.length;
+    if ((tierByObjectId.get(result[i]!.objectId) ?? 2) === 0) continue;
+    totalChars -= result[i]!.content.length;
     result.splice(i, 1);
   }
   return result;
@@ -414,11 +419,8 @@ function orderBySessionGroups(entries: readonly StagedPassageEntry[]): StagedPas
 }
 
 function recordDeliveredIntervals(
-  out: PhysicalByteInterval[],
-  target: Record<string, unknown> | undefined,
-  rootId: string,
-  intervals: readonly { start: number; end: number }[],
-  fallbackWorkspaceId: string | undefined
+  out: PhysicalByteInterval[], target: Record<string, unknown> | undefined, rootId: string,
+  intervals: readonly { start: number; end: number }[], fallbackWorkspaceId: string | undefined
 ): void {
   const sourceVersion = typeof target?.source_version === "string" ? target.source_version : undefined;
   const contentDigest = typeof target?.content_digest === "string" ? target.content_digest : undefined;
@@ -446,9 +448,7 @@ function decodePageDisclosures(delivered: readonly QaPublicPassage[]): (SourceDi
   });
 }
 
-function knownTime(value: string | undefined): string | undefined {
-  return value !== undefined && value.trim().length > 0 ? value : undefined;
-}
+const knownTime = (value: string | undefined): string | undefined => value !== undefined && value.trim().length > 0 ? value : undefined;
 
 function resolveCandidateEventDate(candidate: QaPublicPassage, decodedDisclosure: SourceDisclosure | undefined): string | undefined {
   const fromEvent = knownTime(candidate.eventDate);
