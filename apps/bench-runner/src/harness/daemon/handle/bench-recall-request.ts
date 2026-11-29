@@ -97,7 +97,8 @@ function buildBenchRecallPolicy(
   const basePolicy = buildBenchDiagnosticRecallPolicy(
     taskSurfaceId,
     opts.maxResults ?? 10,
-    opts.conflictAwareness ?? true
+    opts.conflictAwareness ?? true,
+    opts.task_evidence?.max_source_bytes
   );
   return applyBenchRecallWeightOverrides(basePolicy, recallWeightOverrides);
 }

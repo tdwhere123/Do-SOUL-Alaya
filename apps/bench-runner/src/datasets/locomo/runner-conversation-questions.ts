@@ -12,7 +12,8 @@ import {
   type QaQuestionVerdict
 } from "../../runs/qa/qa-harness.js";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
-import { publicRecallReaderExtras } from "../../runs/qa/qa-answer-context.js";
+import { publicRecallReaderExtras, selectReaderCalculationDisclosure } from "../../runs/qa/qa-answer-context.js";
+import type { GroundingAdmission } from "../../runs/qa/qa-task-evidence-admission.js";
 import { normalizePublicQaPassages } from "../../runs/qa/qa-session-passage-pack.js";
 import { collectPublicRecallRows, publicRecallContentText } from "../../runs/qa/qa-public-recall.js";
 import {
@@ -239,7 +240,12 @@ async function recordQaOutcome(
   const grounded = await maybeGroundLocomoQa(input, context, result, qaConfig.chat);
   const delivered = buildPublicQaPassages(grounded.recallResult, result.pointers);
   const questionType = resolveLocomoQaQuestionType(context.qa);
-  const extras = publicRecallReaderExtras(grounded.recallResult);
+  const rawExtras = publicRecallReaderExtras(grounded.recallResult);
+  const calculation = selectReaderCalculationDisclosure(grounded.recallResult, grounded.admission);
+  const extras = {
+    ...(rawExtras.memberIndex === undefined ? {} : { memberIndex: rawExtras.memberIndex }),
+    ...(calculation === undefined ? {} : { calculation })
+  };
   const qaVerdict = await scoreQaQuestion(
     {
       ...buildQaQuestionInput(input, context, questionType, delivered),
@@ -365,7 +371,7 @@ async function maybeGroundLocomoQa(
   context: ReturnType<typeof buildQuestionContext>,
   result: QaResult,
   chat: QaChatFn
-): Promise<{ readonly recallResult: unknown }> {
+): Promise<{ readonly recallResult: unknown; readonly admission?: GroundingAdmission }> {
   const initialRecall = result.recallResult;
   if (!shouldRunTaskEvidenceGrounding({
     qaChat: chat,
@@ -380,12 +386,13 @@ async function maybeGroundLocomoQa(
     initialRecall,
     chat,
     workspaceId: input.workspace.workspaceId,
+    chunkedGrounding: true,
     runFollowupRecall: async (taskEvidence) => input.workspace.recall(context.qa.question, {
-      maxResults: resolveQaDeliveryBudget().deliverK,
+      maxResults: Math.max(resolveQaDeliveryBudget().deliverK, 48),
       task_evidence: bindCallerTaskEvidence(taskEvidence)
     })
   });
-  return { recallResult: grounded.finalRecall };
+  return { recallResult: grounded.finalRecall, admission: grounded.admission };
 }
 
 async function runQuestion(

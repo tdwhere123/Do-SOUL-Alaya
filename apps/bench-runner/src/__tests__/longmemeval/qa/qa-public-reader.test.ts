@@ -12,7 +12,8 @@ import {
   formatPublicRecallContext,
   parseUtcCalendarDayMs,
   publicRecallReaderExtras,
-  readPublicCalculationDisclosure
+  readPublicCalculationDisclosure,
+  selectReaderCalculationDisclosure
 } from "../../../runs/qa/qa-answer-context.js";
 import { buildDistilledQaAnswerContext, buildBridgeEntityHint, convergeQaCandidates, parseMapBatchHits } from "../../../runs/qa/qa-chunked-reader.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
@@ -600,8 +601,8 @@ describe("chunked map-reduce reader", () => {
     expect(verdict.contextExposure).toHaveLength(16);
   });
 
-  it("uses B1..Bm batch handles, unnumbered Bridge context, >24 passage retention, and exact distilled exposures", async () => {
-    const largePassages = Array.from({ length: 28 }, (_, idx) => {
+  it("uses B1..Bm batch handles, unnumbered Bridge context, >64 passage retention, and exact distilled exposures", async () => {
+    const largePassages = Array.from({ length: 68 }, (_, idx) => {
       const num = idx + 1;
       if (num === 2) {
         return {
@@ -661,7 +662,7 @@ describe("chunked map-reduce reader", () => {
 
     const mapCalls = calls.filter((c) => c.user.includes("Memory batch:"));
     const reduceCalls = calls.filter((c) => c.system === ANSWER_SYSTEM_UNIVERSAL);
-    expect(mapCalls).toHaveLength(3);
+    expect(mapCalls).toHaveLength(6);
     for (const mapCall of mapCalls) {
       const bridgeSection = mapCall.user.split("Memory batch:")[0]!;
       expect(bridgeSection).toContain("Related entity names in top memories: May");
@@ -673,7 +674,7 @@ describe("chunked map-reduce reader", () => {
       expect(mapCall.user).not.toContain("[Memory 1 |");
     }
     expect(reduceCalls).toHaveLength(1);
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(8);
 
     const reduceUser = reduceCalls[0]!.user;
     expect(reduceUser).not.toContain("synthetic witness quote");
@@ -684,43 +685,57 @@ describe("chunked map-reduce reader", () => {
     expect(reduceUser).toContain("User bought watercolor brushes in May.");
     expect(reduceUser).toContain("delta_days=142d_before_current");
     expect(reduceUser).toContain("delta_days=24d_before_current");
-    // All 28 passages selected (no MAX_SELECTED_PASSAGES=24 eviction) and ordered chronologically.
-    expect(verdict.contextExposure).toHaveLength(28);
+    expect(verdict.contextExposure).toHaveLength(68);
     expect(verdict.contextExposure[0]!.objectId).toBe("lg-23");
     expect(verdict.contextExposure[verdict.contextExposure.length - 1]!.objectId).toBe("lg-2");
     expect(verdict.correct).toBe(true);
   });
 
-  it("falls back to fullReceipt on valid_empty and preserves slice(0, 2) verbatim fallback on invalid_output", async () => {
-    const passages = Array.from({ length: 20 }, (_, idx) => ({
+  it("preserves full context on <=64 passages and <=42000 chars without invoking Map, and runs Map when >64 passages", async () => {
+    const mediumPassages = Array.from({ length: 20 }, (_, idx) => ({
       objectId: `fb-${idx + 1}`,
       content: `Fallback passage ${idx + 1}`,
-      eventDate: `2023-04-${String(idx + 1).padStart(2, "0")}T10:00:00.000Z`,
+      eventDate: `2023-05-${String((idx % 20) + 1).padStart(2, "0")}T10:00:00.000Z`,
       sourceRank: idx + 1
     }));
-    const fullReceipt = buildQaAnswerContextReceipt(passages);
+    const mediumChat = fakeChat([]);
+    const mediumResult = await buildDistilledQaAnswerContext({
+      delivered: mediumPassages,
+      question: "Anything?",
+      questionDate: "2023-06-01",
+      chat: mediumChat.chat
+    });
+    expect(mediumChat.calls).toHaveLength(0);
+    expect(mediumResult.exposures).toHaveLength(20);
 
-    const emptyHitsChat = fakeChat([JSON.stringify({ hits: [] }), JSON.stringify({ hits: [] })]);
+    const largePassages = Array.from({ length: 66 }, (_, idx) => ({
+      objectId: `fb-${idx + 1}`,
+      content: `Fallback passage ${idx + 1}`,
+      eventDate: new Date(Date.UTC(2023, 3, 1 + idx, 10, 0, 0)).toISOString(),
+      sourceRank: idx + 1
+    }));
+    const fullReceipt = buildQaAnswerContextReceipt(largePassages);
+
+    const emptyHitsChat = fakeChat(Array.from({ length: 6 }, () => JSON.stringify({ hits: [] })));
     const emptyResult = await buildDistilledQaAnswerContext({
-      delivered: passages,
+      delivered: largePassages,
       question: "Anything?",
       questionDate: "2023-06-01",
       chat: emptyHitsChat.chat
     });
-    expect(emptyHitsChat.calls).toHaveLength(2);
+    expect(emptyHitsChat.calls).toHaveLength(6);
     expect(emptyResult.context).toBe(fullReceipt.context);
-    expect(emptyResult.exposures).toHaveLength(20);
+    expect(emptyResult.exposures).toHaveLength(66);
 
-    const malformedChat = fakeChat(["not json at all", "{broken"]);
+    const malformedChat = fakeChat(["not json at all", "{broken", "{broken", "{broken", "{broken", "{broken"]);
     const malformedResult = await buildDistilledQaAnswerContext({
-      delivered: passages,
+      delivered: largePassages,
       question: "Anything?",
       questionDate: "2023-06-01",
       chat: malformedChat.chat
     });
-    expect(malformedChat.calls).toHaveLength(2);
-    // Preserves top-4 anchors (fb-1..fb-4) plus Chunk 1 slice(0,2) = fb-13, fb-14.
-    expect(malformedResult.exposures.map((e) => e.objectId)).toEqual(["fb-1", "fb-2", "fb-3", "fb-4", "fb-13", "fb-14"]);
+    expect(malformedChat.calls).toHaveLength(6);
+    expect(malformedResult.exposures.slice(0, 6).map((e) => e.objectId)).toEqual(["fb-1", "fb-2", "fb-3", "fb-4", "fb-13", "fb-14"]);
     expect(malformedResult.context).toContain("Fallback passage 13");
     expect(malformedResult.context).toContain("Fallback passage 14");
     expect(malformedResult.clipped).toBe(false);
@@ -729,7 +744,7 @@ describe("chunked map-reduce reader", () => {
   it("pins verbatim Map excerpts without crossing User/Assistant turn boundaries and tags deterministic segment speakers", async () => {
     const longPrefix = "Earlier context ".repeat(14); // 224 chars before matched clause
     const longSuffix = " trailing reflection ".repeat(10); // 210 chars after matched clause
-    const passages = Array.from({ length: 18 }, (_, idx) => {
+    const passages = Array.from({ length: 66 }, (_, idx) => {
       if (idx === 5) {
         return {
           objectId: "dlg-named",
@@ -786,7 +801,7 @@ describe("chunked map-reduce reader", () => {
     });
 
     const mapCalls = calls.filter((c) => c.user.includes("Memory batch:"));
-    expect(mapCalls).toHaveLength(2);
+    expect(mapCalls).toHaveLength(6);
     expect(mapCalls[0]!.system).toContain('{"hits":[{"handle":"B<k>","quote":string,"reason":string}]}');
 
     const pinnedIdx = distilled.context.indexOf("[Pinned Verbatim Excerpts]");
@@ -807,7 +822,7 @@ describe("chunked map-reduce reader", () => {
 
   it("pins primary non-Assistant turn slices (<= 260 chars) for anchor and +-1 neighbor passages without direct mapHits", async () => {
     const longAnchorBody = "Detailed context about weekend travel plans and camping equipment ".repeat(6);
-    const passages = Array.from({ length: 18 }, (_, idx) => {
+    const passages = Array.from({ length: 66 }, (_, idx) => {
       if (idx === 0) {
         return {
           objectId: "anchor-long",
@@ -927,7 +942,7 @@ describe("chunked map-reduce reader", () => {
     expect(receipt.context).toContain("evidence_synthesis.confirmed_components:");
     expect(receipt.context).toContain('bindings=venue=neurips,date=2023-05-17]: "NeurIPS submission deadline is May 17."');
     expect(receipt.context).toContain('evidence_synthesis.relational_join.joined_bindings=[{"venue":"neurips"}]');
-    expect(receipt.context).toContain('evidence_synthesis.relational_join.witnessed_outputs=[{"venue":"neurips","date":"2023-05-17"}]');
+    expect(receipt.context).not.toContain("witnessed_outputs");
     expect(receipt.context).toContain("evidence_synthesis.relational_join.goal_pair_day_delta=9");
     expect(receipt.context).not.toContain("abstention_guard");
 
@@ -939,10 +954,10 @@ describe("chunked map-reduce reader", () => {
     expect(zhHint).toContain("东京");
 
     const mapChat = vi.fn(async () => JSON.stringify({ hits: [{ handle: "B1", quote: "Passage 1", reason: "hit" }] }));
-    const large = Array.from({ length: 18 }, (_, i) => ({
+    const large = Array.from({ length: 66 }, (_, i) => ({
       objectId: `cv-${i + 1}`,
       content: `Passage ${i + 1} with detail`,
-      eventDate: `2023-05-${String(i + 1).padStart(2, "0")}T10:00:00.000Z`
+      eventDate: `2023-05-${String((i % 20) + 1).padStart(2, "0")}T10:00:00.000Z`
     }));
     const converged = await convergeQaCandidates({ delivered: large, question: "Which passage?", questionDate: "2023-06-01", chat: mapChat });
     expect(converged.mapInvoked).toBe(true);
@@ -1018,7 +1033,7 @@ describe("chunked map-reduce reader", () => {
     expect(explicitAndMixed.context).toContain("[chat_recorded=2023-05-10T10:00:00.000Z (2023-05-10 Wed) | speaker=Maya | key=book-1 | qual=true]");
   });
 
-  it("renders candidate_components and candidate_measure_sum when confirmed_component_count=0 while omitting abstention_guard, and preserves memberIndex in buildDistilledQaAnswerContext", async () => {
+  it("renders candidate_components without client-side candidate_measure_sum while omitting abstention_guard, and preserves memberIndex in buildDistilledQaAnswerContext", async () => {
     const candReceipt = buildQaAnswerContextReceipt(PASSAGES, {
       calculation: {
         scope_status: "open",
@@ -1035,10 +1050,10 @@ describe("chunked map-reduce reader", () => {
               representative_quote: "I finished a 416-page novel."
             },
             {
-              component_id: "C2", canonical_key: "the-power", speaker: "Maya",
+              component_id: "C2", canonical_key: "second-novel", speaker: "Maya",
               effective_iso: "2023-05-12T10:00:00.000Z", resolved_interval: null,
               measure: { value: 384, unit: "pages", kind: "extensive" },
-              representative_quote: "Also read The Power (384 pages)."
+              representative_quote: "Also read another novel (384 pages)."
             }
           ]
         }
@@ -1046,13 +1061,13 @@ describe("chunked map-reduce reader", () => {
     });
     expect(candReceipt.context).toContain("evidence_synthesis.candidate_components:");
     expect(candReceipt.context).toContain("measure=416 pages");
-    expect(candReceipt.context).toContain("evidence_synthesis.candidate_measure_sum=800 pages (terms=[novel-416=416, the-power=384])");
+    expect(candReceipt.context).not.toContain("candidate_measure_sum");
     expect(candReceipt.context).not.toContain("abstention_guard");
 
-    const large = Array.from({ length: 18 }, (_, i) => ({
+    const large = Array.from({ length: 66 }, (_, i) => ({
       objectId: `mi-${i + 1}`,
       content: `Passage ${i + 1} with detail`,
-      eventDate: `2023-05-${String(i + 1).padStart(2, "0")}T10:00:00.000Z`
+      eventDate: `2023-05-${String((i % 20) + 1).padStart(2, "0")}T10:00:00.000Z`
     }));
     const distilled = await buildDistilledQaAnswerContext({
       delivered: large,
@@ -1065,7 +1080,7 @@ describe("chunked map-reduce reader", () => {
     expect(distilled.context).toContain("[R19 | recorded=2023-05-01] 4 years, since I moved from my home country");
   });
 
-  it("emits distinct_count for recurrence_slot weekdays, appends <=900-char [Verified Synthesis Recap] after [Member Index] on >4000-char contexts, and exposes evidence_ledger schema", () => {
+  it("emits distinct_count for recurrence_slot weekdays without synthetic recap, gates disclosure via selectReaderCalculationDisclosure, and exposes qualifying_operands schema", () => {
     const longFiller = "Detailed conversation turn padding about weekly schedule and events. ".repeat(75);
     const receipt = buildQaAnswerContextReceipt(
       [{ objectId: "p-long", content: longFiller, eventDate: "2023-05-10T10:00:00.000Z" }],
@@ -1096,19 +1111,41 @@ describe("chunked map-reduce reader", () => {
     );
     expect(receipt.context.indexOf("[Public calculation]")).toBe(0);
     expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=recurrence_slot range=[4, 4] distinct_count=4 witnessed=[2, 3, 4, 6]");
+    expect(receipt.context).not.toContain("[Verified Synthesis Recap]");
     const memberIdx = receipt.context.indexOf("[Member Index]");
-    const recapIdx = receipt.context.indexOf("[Verified Synthesis Recap]");
     expect(memberIdx).toBeGreaterThan(0);
-    expect(recapIdx).toBeGreaterThan(memberIdx);
-    const recapBlock = receipt.context.slice(recapIdx);
-    expect(recapBlock.length).toBeLessThanOrEqual(900);
-    expect(recapBlock).toContain("distinct_count=4");
-    expect(recapBlock).toContain("yoga-class-wednesday");
 
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"evidence_ledger":[string],"reasoning":string,"must_abstain":boolean,"final_answer":string}');
+    const openRecall = {
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: { confirmed_component_count: 1, relational_join: { joined_bindings: [] } }
+      }
+    };
+    const closedRecall = {
+      task_delivery_receipt: {
+        scope_status: "exhausted_under_contract",
+        semantic_status: "certified_complete",
+        evidence_synthesis: { confirmed_component_count: 1 }
+      }
+    };
+    const baseContract = {
+      contract_version: 1 as const, task_revision: "t1", query_digest: "q1",
+      subject_requirement: "attributed_match" as const,
+      temporal_requirement: { kind: "any" as const },
+      allowed_realization_states: ["realized_current" as const],
+      declared_scope: { domain_id: "qa", scope_kind: "open_corpus" as const }
+    };
+    expect(selectReaderCalculationDisclosure(openRecall, { contract: { ...baseContract, objective: { kind: "open_qa" } } })).toBeUndefined();
+    expect(selectReaderCalculationDisclosure(openRecall, { contract: { ...baseContract, objective: { kind: "exact_count" } } })).toBeDefined();
+    expect(selectReaderCalculationDisclosure(openRecall, { contract: { ...baseContract, objective: { kind: "open_qa" } }, rawTaskKind: "temporal_diff" })).toBeDefined();
+    expect(selectReaderCalculationDisclosure(closedRecall, { contract: { ...baseContract, objective: { kind: "open_qa" } } })).toBeDefined();
+
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"qualifying_operands":');
     expect(extractReaderFinalAnswer(JSON.stringify({
-      evidence_ledger: ["identity_quotient distinct_count=4 witnessed=[2, 3, 4, 6]"],
-      reasoning: "4 distinct weekdays",
+      qualifying_operands: [{ operand: "Tuesday", status: "qualifying", source: "Memory 1" }],
+      reasoning_and_math: "4 distinct weekdays",
+      premise_checks: [{ queried_premise: "yoga days", queried_person: "User", attested_holders: ["User"], status: "grounded" }],
       must_abstain: false,
       final_answer: "4 days a week"
     }))).toBe("4 days a week");

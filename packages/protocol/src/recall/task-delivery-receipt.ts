@@ -3,7 +3,8 @@ import {
   BoundedIdSchema,
   NonEmptyStringSchema,
   NonNegativeFiniteNumberSchema,
-  NonNegativeIntSchema
+  NonNegativeIntSchema,
+  PositiveIntSchema
 } from "../shared/schema-primitives.js";
 import {
   GroundedDifferenceEdgeSchema,
@@ -47,7 +48,8 @@ export const CallerTaskEvidenceRequestSchema = z
     equality_edges: z.array(GroundedEqualityEdgeSchema).max(512).readonly().optional(),
     difference_edges: z.array(GroundedDifferenceEdgeSchema).max(512).readonly().optional(),
     guard_constraints: z.array(GuardConstraintSchema).max(256).readonly().optional(),
-    max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional()
+    max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional(),
+    max_source_bytes: PositiveIntSchema.max(65_536).optional()
   })
   .strict()
   .readonly();
@@ -64,7 +66,8 @@ export const RecallTaskEvidenceContextSchema = z
     scope_certificate: ScopeCertificateSchema.optional(),
     observation_producer: BoundedIdSchema.optional(),
     session: TaskObservationSessionSchema.optional(),
-    max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional()
+    max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional(),
+    max_source_bytes: PositiveIntSchema.max(65_536).optional()
   })
   .strict()
   .readonly();

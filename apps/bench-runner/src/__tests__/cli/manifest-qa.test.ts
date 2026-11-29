@@ -65,6 +65,44 @@ describe("manifest-qa items and held-out", () => {
       .map((item) => item.question_id)).toEqual(["p1"]);
   });
 
+  it("normalizes numeric and boolean gold answers, handles abstention null answers, and fails closed on empty answerable gold", () => {
+    const root = mkdtempSync(join(tmpdir(), "manifest-qa-gold-"));
+    roots.push(root);
+    const manifest = join(root, "manifest.json");
+    writeFileSync(manifest, JSON.stringify({
+      items: [
+        { question_id: "q-num", question: "How many?", answer: 1300 },
+        { question_id: "q-small", question: "Count?", answer: 3 },
+        { question_id: "q-zero", question: "Zero?", answer: 0 },
+        { question_id: "q-bool", question: "Yes?", answer: true },
+        { question_id: "q-abs_abs", question: "Missing?", answer: null, is_abstention: true }
+      ]
+    }));
+    const items = loadManifestItems(parseManifestQaArgs(["--manifest", manifest, "--out", join(root, "out")]));
+    expect(items.map((item) => item.gold_answer)).toEqual([
+      "1300",
+      "3",
+      "0",
+      "true",
+      "The conversation does not provide sufficient information to answer this question."
+    ]);
+
+    const badManifest = join(root, "bad-manifest.json");
+    writeFileSync(badManifest, JSON.stringify({
+      items: [{ question_id: "q-empty", question: "Empty gold?", answer: null }]
+    }));
+    expect(() => loadManifestItems(parseManifestQaArgs(["--manifest", badManifest, "--out", join(root, "out")])))
+      .toThrow(/missing gold_answer for answerable question/);
+
+    const devManifest = ".do-it/bench-runs/openai-gpt-4o-mini/c55-wp-d-verifiable-qa-eval/manifest_dev120.json";
+    if (existsSync(devManifest)) {
+      const devItems = loadManifestItems(parseManifestQaArgs(["--manifest", devManifest, "--out", join(root, "out")]));
+      expect(devItems).toHaveLength(144);
+      expect(devItems.find((item) => item.question_id === "a2f3aa27")?.gold_answer).toBe("1300");
+      expect(devItems.find((item) => item.question_id === "6e984301")?.gold_answer).toBe("3");
+    }
+  });
+
   it("refuses held-out snapshot path tokens including symlinked paths before creating cache or out dirs", async () => {
     expect(() => assertNotHeldOut("/tmp/heldout-snap/snap.sqlite")).toThrow(/held-out/);
     expect(() => assertNotHeldOut("/tmp/recall-baseline-parity/x.db")).toThrow(/held-out/);
@@ -272,8 +310,8 @@ describe("completion cache", () => {
     const manifestRightSub = join(root, "manifest-right", "sub");
     mkdirSync(manifestLeftDir, { recursive: true });
     mkdirSync(manifestRightSub, { recursive: true });
-    writeFileSync(join(manifestLeftDir, "m.json"), JSON.stringify({ items: [{ question_id: "left-q", question: "Left?" }] }));
-    writeFileSync(join(root, "manifest-right", "m.json"), JSON.stringify({ items: [{ question_id: "right-q", question: "Right?" }] }));
+    writeFileSync(join(manifestLeftDir, "m.json"), JSON.stringify({ items: [{ question_id: "left-q", question: "Left?", gold_answer: "Left" }] }));
+    writeFileSync(join(root, "manifest-right", "m.json"), JSON.stringify({ items: [{ question_id: "right-q", question: "Right?", gold_answer: "Right" }] }));
     symlinkSync(manifestRightSub, join(manifestLeftDir, "sym"));
     const symDotDotManifest = `${join(manifestLeftDir, "sym")}/../m.json`;
     expect(loadManifestItems(parseManifestQaArgs(["--manifest", symDotDotManifest, "--out", join(root, "o")])).map((i) => i.question_id)).toEqual(["right-q"]);

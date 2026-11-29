@@ -5,6 +5,7 @@ import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from 
 import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import { framingReserve } from "../../../recall/runtime/recall-page-fit.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { executeGapAction, type PoolSlot } from "../../../recall/runtime/task-observation-actions.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID }
@@ -381,26 +382,47 @@ describe("observation action safety invariants", () => {
     } as unknown as ConditionalFieldRecallRequest);
 
     // (c) input.as_of (2023-10-01) overrides initialIndex.as_of (2023-11-01) and rejects valid_from=2023-10-15
+    const futureText = "bridge post-cutoff note";
+    const expFuture = {
+      workspace_id: "ws-safety", root_id: "root-future-bridge", source_version: "v1",
+      content_digest: DIG_P, start_byte: 0, end_byte: Buffer.byteLength(futureText, "utf8"), text: futureText
+    };
+    const catFuture = issueHostSpanCatalog(expFuture, {
+      requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(futureText, "utf8") }]
+    });
+    const obsFutureBridge = admitGroundedObservation(catFuture, {
+      observation_id: "obs-future-bridge", task_revision: "rev-loop-safety", root_id: "root-future-bridge",
+      source_version: "v1", content_digest: DIG_P,
+      mention_span_id: requireHostSpan(catFuture, futureText).span_id,
+      canonical_key: "future-bridge", compatibility_keys: ["bridge"],
+      subject_match: "true", category_match: "true",
+      realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsFutureBridge.status !== "admitted") throw new Error(obsFutureBridge.reason);
     const futureBridgeTarget = sourceRecallTarget({
       workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-future-bridge",
       source_version: "v1", content_digest: DIG_P, evidence_object_id: null
     });
+    const asOfBase = makeLoopReq({
+      nominateSources: () => ({ result: null, witness: [], admitted_roots: [futureBridgeTarget] }),
+      sourceRoot: (req) => ({
+        row: {
+          kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
+          revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
+          content: req.rootId === "root-seed" ? seedText : futureText,
+          content_start: 0, content_end: req.rootId === "root-seed" ? 18 : 23,
+          content_complete: true, original_complete: true, event_time: "2023-10-15T00:00:00.000Z",
+          valid_from: req.rootId === "root-seed" ? "2023-09-01T00:00:00.000Z" : "2023-10-15T00:00:00.000Z",
+          valid_to: null
+        },
+        unavailable: false, rowsRead: 1, bytesRead: 23
+      })
+    });
     const asOfLoop = runTaskEvidenceObservationLoop({
-      input: makeLoopReq({
-        nominateSources: () => ({ result: null, witness: [], admitted_roots: [futureBridgeTarget] }),
-        sourceRoot: (req) => ({
-          row: {
-            kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
-            revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
-            content: req.rootId === "root-seed" ? seedText : "bridge post-cutoff note",
-            content_start: 0, content_end: req.rootId === "root-seed" ? 18 : 23,
-            content_complete: true, original_complete: true, event_time: "2023-10-15T00:00:00.000Z",
-            valid_from: req.rootId === "root-seed" ? "2023-09-01T00:00:00.000Z" : "2023-10-15T00:00:00.000Z",
-            valid_to: null
-          },
-          unavailable: false, rowsRead: 1, bytesRead: 23
-        })
-      }),
+      input: {
+        ...asOfBase,
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsFutureBridge.observation], max_observation_steps: 2 }
+      } as unknown as ConditionalFieldRecallRequest,
       initialIndex: { ...seedRun.index, as_of: "2023-11-01T00:00:00.000Z" },
       cost: new RequestCostLedger(),
       executionReceipt: seedRun.execution_receipt,
@@ -409,7 +431,8 @@ describe("observation action safety invariants", () => {
     });
     expect(asOfLoop.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
 
-    // (d) 2-target bridge_recall where Target #1 hydrates cleanly and Target #2 hits work floor retains Target #1 and stops with budget_exhausted
+    // (d) Tight-work boundary (page_budget=2, work_units=framingReserve(2)+7): nominate debits 1, Target #1 debits 5 (leaving 1 loop unit),
+    // hydrateAvail holds back 1 before Target #2 and breaks with hitResourceLimit=true; incremental fallback packs Target #1 with 1 unit, keeping framingReserve(2) intact.
     const b1Text = "bridge first target hydrated";
     const expB1 = {
       workspace_id: "ws-safety", root_id: "root-bridge-1", source_version: "v1",
@@ -435,12 +458,17 @@ describe("observation action safety invariants", () => {
       workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-bridge-2",
       source_version: "v1", content_digest: DIG_C, evidence_object_id: null
     });
+    const reserve2 = framingReserve(2);
+    const totalTightWork = reserve2 + 7;
+    const sourceRootCalls: string[] = [];
+    const partialCost = new RequestCostLedger();
     const partialLoopReq = makeLoopReq({
-      nominateSources: () => ({ result: null, witness: [], admitted_roots: [bridgeTarget1, bridgeTarget2] }),
+      nominateSources: () => ({
+        result: null, witness: [], admitted_roots: [bridgeTarget1, bridgeTarget2],
+        acquisition_resources: { work: 1, memory_bytes: 64, native_bytes: 64, sql_internal_work: "unknown" }
+      }),
       sourceRoot: (req) => {
-        if (req.rootId === "root-bridge-2") {
-          return { row: null, rowsRead: 1, bytesRead: 32, unavailable: false, resourceLimited: true };
-        }
+        sourceRootCalls.push(req.rootId);
         const isSeed = req.rootId === "root-seed";
         const txt = isSeed ? seedText : b1Text;
         return {
@@ -450,23 +478,119 @@ describe("observation action safety invariants", () => {
             content: txt, content_start: 0, content_end: Buffer.byteLength(txt, "utf8"),
             content_complete: true, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
           },
-          unavailable: false, rowsRead: 1, bytesRead: Buffer.byteLength(txt, "utf8")
+          unavailable: false, rowsRead: 1, nativeWork: 5, bytesRead: Buffer.byteLength(txt, "utf8")
         };
       }
     });
     const partialLoop = runTaskEvidenceObservationLoop({
       input: {
         ...partialLoopReq,
-        task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsB1.observation], max_observation_steps: 2 }
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: totalTightWork, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2, min_envelope: 2 },
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
       } as unknown as ConditionalFieldRecallRequest,
       initialIndex: seedRun.index,
-      cost: new RequestCostLedger(),
+      cost: partialCost,
       executionReceipt: seedRun.execution_receipt,
       deliveryId: "del-partial-retain",
       requestDigest: "req-partial-retain"
     });
+    expect(sourceRootCalls).toEqual(["root-bridge-1"]);
     expect(partialLoop.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed", "root-bridge-1"]);
     expect(partialLoop.execution_receipt.verified_session?.settled_action_keys).toEqual([]);
     expect(partialLoop.execution_receipt.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
+    expect(totalTightWork - (partialCost.totalBudgetWork() ?? 0)).toBeGreaterThanOrEqual(reserve2);
+
+    // (e) hydrateCallerPinnedObservations hydrates caller-submitted pinned GroundedObservation roots absent from initialIndex into delivery & receipt
+    const pinnedLoop = runTaskEvidenceObservationLoop({
+      input: {
+        ...makeLoopReq({
+          sourceRoot: (req) => {
+            const isSeed = req.rootId === "root-seed";
+            const txt = isSeed ? seedText : b1Text;
+            return {
+              row: {
+                kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
+                revision: "v1", digest: isSeed ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
+                content: txt, content_start: 0, content_end: Buffer.byteLength(txt, "utf8"),
+                content_complete: true, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+              },
+              unavailable: false, rowsRead: 1, bytesRead: Buffer.byteLength(txt, "utf8")
+            };
+          }
+        }),
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsB1.observation], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index,
+      cost: new RequestCostLedger(),
+      executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-pinned-prehydrate",
+      requestDigest: "req-pinned-prehydrate"
+    });
+    expect(pinnedLoop.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed", "root-bridge-1"]);
+    expect(pinnedLoop.execution_receipt.task_delivery_receipt?.selected_roots).toEqual(["root-seed", "root-bridge-1"]);
+    expect(pinnedLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 2 });
+  });
+
+  it("hydrates missing pool slot in executeOpenAt when pin matches and fails closed on pin mismatch", () => {
+    const target = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-open-missing",
+      source_version: "v1", content_digest: DIG_P, evidence_object_id: null
+    });
+    const gap = {
+      kind: "open_at" as const,
+      root_id: target.root_id,
+      byte_offset: 0,
+      target: {
+        kind: "pinned_source" as const,
+        workspace_id: "ws-safety",
+        root_id: target.root_id,
+        source_version: "v1",
+        content_digest: DIG_P,
+        delivery_id: "del-1",
+        label: "R01"
+      }
+    };
+    const mismatchPool = { byRoot: new Map<string, PoolSlot>() };
+    const mismatchRes = executeGapAction({
+      input: makeBaseInput({
+        sourceRoot: () => ({
+          row: {
+            kind: "source_record", workspace_id: "ws-safety", root_id: target.root_id,
+            revision: "v2", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+            content: "stale revision text", content_start: 0, content_end: 19,
+            content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+          },
+          unavailable: false, rowsRead: 1, bytesRead: 19
+        })
+      }),
+      gap,
+      pool: mismatchPool,
+      budgetMaxTokens: 4096,
+      cost: new RequestCostLedger()
+    });
+    expect(mismatchRes.outcome).toBe("read_failed");
+    expect(mismatchPool.byRoot.has(target.root_id)).toBe(false);
+
+    const okPool = { byRoot: new Map<string, PoolSlot>() };
+    const okRes = executeGapAction({
+      input: makeBaseInput({
+        sourceRoot: () => ({
+          row: {
+            kind: "source_record", workspace_id: "ws-safety", root_id: target.root_id,
+            revision: "v1", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+            content: "hydrated missing slot", content_start: 0, content_end: 21,
+            content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+          },
+          unavailable: false, rowsRead: 1, bytesRead: 21
+        })
+      }),
+      gap,
+      pool: okPool,
+      budgetMaxTokens: 4096,
+      cost: new RequestCostLedger()
+    });
+    expect(okRes.outcome).toBe("observed");
+    expect(okRes.addedRootIds).toEqual([target.root_id]);
+    expect(okPool.byRoot.get(target.root_id)?.preview).toBe("hydrated missing slot");
   });
 });

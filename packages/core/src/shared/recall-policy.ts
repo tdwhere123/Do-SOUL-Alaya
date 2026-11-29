@@ -50,7 +50,10 @@ export type RecallPolicyEmbeddingStateInput = Readonly<{
 export type MemorySearchRecallPolicyInput = Readonly<Pick<
   RecallPolicyBuilderInput,
   "runtimeId" | "taskSurfaceId" | "maxResults" | "filters" | "deliveryPath"
-> & { readonly responseView?: SoulMemorySearchRequest["response_view"] }>;
+> & {
+  readonly responseView?: SoulMemorySearchRequest["response_view"];
+  readonly maxTotalTokens?: number;
+}>;
 
 export function buildMemorySearchRecallPolicy(
   input: MemorySearchRecallPolicyInput
@@ -58,8 +61,8 @@ export function buildMemorySearchRecallPolicy(
   const policy = buildRecallPolicy({
     ...input,
     conflictAwareness: true,
-    maxTotalTokens: input.responseView === "passage"
-      ? PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS : DEFAULT_MEMORY_SEARCH_MAX_TOTAL_TOKENS
+    maxTotalTokens: input.maxTotalTokens ?? (input.responseView === "passage"
+      ? PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS : DEFAULT_MEMORY_SEARCH_MAX_TOTAL_TOKENS)
   });
   return applyRecallPolicyEmbeddingState(policy, { embeddingEnabled: false });
 }

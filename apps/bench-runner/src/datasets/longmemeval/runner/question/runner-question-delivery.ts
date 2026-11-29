@@ -3,7 +3,8 @@ import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
 import { buildLongMemEvalSidecarKey, type LongMemEvalSidecarEntry } from "../runner-helpers.js";
 import { scoreQaQuestion, type QaDeliveredCandidate, type QaQuestionVerdict } from "../../../../runs/qa/qa-harness.js";
 import type { QaChatFn } from "../../../../runs/qa/qa-chat.js";
-import { publicRecallReaderExtras } from "../../../../runs/qa/qa-answer-context.js";
+import { publicRecallReaderExtras, selectReaderCalculationDisclosure } from "../../../../runs/qa/qa-answer-context.js";
+import type { GroundingAdmission } from "../../../../runs/qa/qa-task-evidence-admission.js";
 import { normalizePublicQaPassages } from "../../../../runs/qa/qa-session-passage-pack.js";
 import { collectPublicRecallRows, publicRecallContentText } from "../../../../runs/qa/qa-public-recall.js";
 import {
@@ -366,7 +367,12 @@ export async function scoreLongMemEvalQaIfRequested(input: {
     goldObjectIdentities,
     sidecar
   });
-  const extras = publicRecallReaderExtras(grounded.recallResponse);
+  const rawExtras = publicRecallReaderExtras(grounded.recallResponse);
+  const calculation = selectReaderCalculationDisclosure(grounded.recallResponse, grounded.admission);
+  const extras = {
+    ...(rawExtras.memberIndex === undefined ? {} : { memberIndex: rawExtras.memberIndex }),
+    ...(calculation === undefined ? {} : { calculation })
+  };
   const qaVerdict = await scoreQaQuestion(
     {
       questionId: input.question.question_id,
@@ -401,7 +407,7 @@ async function maybeGroundLongMemEvalQa(input: {
   readonly recallResponse?: unknown;
   readonly workspace?: BenchWorkspaceHandle;
   readonly recallOptions?: BenchRecallOptions;
-}): Promise<{ readonly results: readonly QaSourceRecallPointer[]; readonly recallResponse: unknown }> {
+}): Promise<{ readonly results: readonly QaSourceRecallPointer[]; readonly recallResponse: unknown; readonly admission?: GroundingAdmission }> {
   const initialRecall = input.recallResponse ?? { results: input.results };
   if (input.qaChat === undefined || input.workspace === undefined) {
     return { results: input.results, recallResponse: input.recallResponse };
@@ -419,14 +425,17 @@ async function maybeGroundLongMemEvalQa(input: {
     initialRecall,
     chat: input.qaChat,
     workspaceId: input.workspace.workspaceId,
+    chunkedGrounding: true,
     runFollowupRecall: async (taskEvidence) => input.workspace!.recall(input.question.question, {
       ...input.recallOptions,
+      maxResults: Math.max(input.recallOptions?.maxResults ?? resolveQaDeliveryBudget().deliverK, 48),
       task_evidence: bindCallerTaskEvidence(taskEvidence)
     })
   });
   const rows = collectPublicRecallRows(grounded.finalRecall);
   return {
     results: rows.length > 0 ? rows : input.results,
-    recallResponse: grounded.finalRecall
+    recallResponse: grounded.finalRecall,
+    admission: grounded.admission
   };
 }

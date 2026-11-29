@@ -20,7 +20,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { ContainerInventoryManifest, ObserverMemberIndexSurface } from "../conditional-field/observers/observe-ports.js";
 import { verifyDecodedDeliveryWithPlan, type VerifiedDecodedDelivery } from "../observation/delivery-receipt-verifier.js";
-import { selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
+import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { advanceTaskObservationSession, checkObservationReservation } from "../observation/task-gap-operator.js";
 import { estimateActionWorkReserve } from "../observation/task-observation-session.js";
 import {
@@ -41,7 +41,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
 import { readSelectionDiagnostics, recordSelectionDiagnostics } from "./task-evidence-page-selection.js";
-import { availableLoopWork, executeGapAction, remainingRequestWorkUnits, type PoolSlot } from "./task-observation-actions.js";
+import { availableLoopWork, executeGapAction, hydrateCallerPinnedObservations, remainingRequestWorkUnits, type PoolSlot } from "./task-observation-actions.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
@@ -75,6 +75,22 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const finalReserve = framingReserve(input.budget.page_budget);
   const manifest = queryContainerManifest(input, baseTask, cost, finalReserve);
   const pool = buildInitialPool(initialIndex, input);
+  let selectionDiagnostics = readSelectionDiagnostics(initialIndex);
+  const evaluatedRoots = new Set(selectionDiagnostics?.evaluated_roots ?? []);
+  const acquiredRootIds = new Set<string>();
+  const preHydrated = baseTask.mode === "select" && input.readers.sourceRoot !== undefined && input.cancelled !== true
+    ? hydrateCallerPinnedObservations({
+        input,
+        observations: baseTask.observations,
+        pool,
+        budgetMaxTokens: budget.max_total_tokens,
+        cost,
+        finalReserve,
+        effectiveAsOf: input.as_of ?? initialIndex.as_of,
+        excludedRootIds: evaluatedRoots
+      })
+    : { addedRootIds: [] as string[], newlyCoveredBytes: 0, hitResourceLimit: false };
+  for (const id of preHydrated.addedRootIds) acquiredRootIds.add(id);
   let selectedRootIds = [...new Set(initialIndex.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : [])))];
   let currentSurface = refreshMemberSurface(input, initialIndex);
   let session = initializeTaskObservationSession({
@@ -84,7 +100,6 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     cancelled: input.cancelled === true
   });
   let verifiedCert = baseTask.scope_certificate;
-  let selectionDiagnostics = readSelectionDiagnostics(initialIndex);
   let currentIndex = initialIndex;
   let currentPreviews = captureIndexPreviews(initialIndex, input.readers, input.workspace_id);
   let currentMetadata: Record<string, RecallSourceMetadata> = { ...captureIndexSourceMetadata(initialIndex) };
@@ -176,9 +191,57 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     selectedRootIds = cp.selectedRootIds; selectionDiagnostics = cp.diagnostics;
   };
 
-  let latestEval = runEval();
   const initialCheckpoint = captureCheckpoint();
-  while (session.remaining_steps > 0 && !session.cancelled && latestEval.plan.execution_status === "action_available") {
+  if (preHydrated.addedRootIds.length > 0) {
+    const preRepackBudget = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, session.finalization_reserve)));
+    const preCapN = Math.max(99, pool.byRoot.size);
+    const preAnytime = {
+      lower_bound_L: preCapN, upper_bound_U: preCapN, stop_reason: "budget_interrupted" as const,
+      frontier_summary: { unsplit_nodes: preCapN, pruned_by_upper_bound: preCapN, pruned_by_shared_dominance: preCapN, max_frontier_ub: preCapN },
+      encoder_fit_verified: false
+    };
+    const preRepacked = repackWithAcquiredCandidates({
+      input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds,
+      budget, nonSourceEntries: pool.nonSourceEntries,
+      cost, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
+      addedRootIds: preHydrated.addedRootIds, newlyCoveredBytes: preHydrated.newlyCoveredBytes, trialAcquiredRootIds: acquiredRootIds,
+      fitCandidate: (trial, selected, extraWorkOverride) => {
+        const trialSurface = refreshMemberSurface(input, trial.index);
+        const trialOverhead = {
+          extraWorkUnits: extraWorkOverride ?? preRepackBudget,
+          extraMemoryBytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes)),
+          minStageMs: 99_999
+        };
+        return evaluateCandidateDelivery(
+          trial.index, trial.previews, trial.metadata, trial.enrichment, trialSurface, selected, pool.byRoot.size,
+          { anytime_bounds: preAnytime, candidate_count: pool.byRoot.size, selected_roots: selected, select_ms: 99_999 },
+          false, session, trialOverhead
+        ).receipt.within_wire_budget;
+      }
+    });
+    if (!preRepacked.retainIncumbentBackup) {
+      selectedRootIds = preRepacked.selectedRootIds; selectionDiagnostics = preRepacked.diagnostics;
+      currentSurface = refreshMemberSurface(input, preRepacked.assembled.index); currentIndex = preRepacked.assembled.index;
+      currentPreviews = preRepacked.assembled.previews; currentMetadata = preRepacked.assembled.metadata; currentEnrichment = preRepacked.assembled.enrichment;
+    }
+    session = initializeTaskObservationSession({
+      maxObservationSteps: baseTask.max_observation_steps,
+      remainingWorkUnits: remainingRequestWorkUnits(input, cost),
+      finalizationReserve: finalReserve,
+      cancelled: input.cancelled === true
+    });
+  }
+  if (preHydrated.hitResourceLimit) {
+    session = advanceTaskObservationSession(session, {
+      action_key: "hydrate_caller_pinned",
+      cost: 0,
+      outcome: "resource_limited",
+      newly_covered_bytes: preHydrated.newlyCoveredBytes,
+      newly_admitted_count: preHydrated.addedRootIds.length
+    });
+  }
+  let latestEval = runEval();
+  while (!preHydrated.hitResourceLimit && session.remaining_steps > 0 && !session.cancelled && latestEval.plan.execution_status === "action_available") {
     const gap = pickNextObservationAction(latestEval.plan, session, latestEval.exposures, latestEval.directory_entries);
     if (gap === undefined || !checkObservationReservation(session, estimateActionWorkReserve(gap.legal_action)).allowed) break;
     const prevFitsBudget = latestEval.receipt.within_wire_budget;
@@ -211,14 +274,16 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         frontier_summary: { unsplit_nodes: capN, pruned_by_upper_bound: capN, pruned_by_shared_dominance: capN, max_frontier_ub: capN },
         encoder_fit_verified: false
       };
+      const trialAcquiredRootIds = new Set([...acquiredRootIds, ...stepOutcome.addedRootIds]);
       const repacked = repackWithAcquiredCandidates({
         input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds,
         budget, nonSourceEntries: pool.nonSourceEntries,
         cost, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
-        fitCandidate: (trial, selected) => {
+        addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds,
+        fitCandidate: (trial, selected, extraWorkOverride) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
           const trialOverhead = {
-            extraWorkUnits: maxRepackWork,
+            extraWorkUnits: extraWorkOverride ?? maxRepackWork,
             extraMemoryBytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes)),
             minStageMs: 99_999
           };
@@ -233,6 +298,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       if (repacked.retainIncumbentBackup) restorePoolByRoot(pool.byRoot, stepBackup.poolByRoot);
       else {
         repackedAccepted = true;
+        for (const id of stepOutcome.addedRootIds) acquiredRootIds.add(id);
         selectedRootIds = repacked.selectedRootIds; selectionDiagnostics = repacked.diagnostics;
         currentSurface = refreshMemberSurface(input, repacked.assembled.index); currentIndex = repacked.assembled.index;
         currentPreviews = repacked.assembled.previews; currentMetadata = repacked.assembled.metadata; currentEnrichment = repacked.assembled.enrichment;
@@ -501,12 +567,21 @@ function repackWithAcquiredCandidates(params: Readonly<{
   cost: RequestCostLedger;
   finalizationReserve: number;
   manifestPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
-  fitCandidate: (trial: ReturnType<typeof assembleCandidateIndex>, selectedRootIds: readonly string[]) => boolean;
+  addedRootIds: readonly string[];
+  newlyCoveredBytes: number;
+  trialAcquiredRootIds: ReadonlySet<string>;
+  fitCandidate: (trial: ReturnType<typeof assembleCandidateIndex>, selectedRootIds: readonly string[], extraWorkOverride?: number) => boolean;
 }>) {
-  const { input, baseTask, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, cost, finalizationReserve, manifestPins, fitCandidate } = params;
+  const {
+    input, baseTask, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, cost, finalizationReserve,
+    manifestPins, addedRootIds, newlyCoveredBytes, trialAcquiredRootIds, fitCandidate
+  } = params;
   const maxSourceSlots = Math.max(0, input.budget.page_budget - nonSourceEntries.length);
   const remainingWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, finalizationReserve)));
-  if (maxSourceSlots === 0 || remainingWork < 2) {
+  const selectorWork = addedRootIds.length > 0
+    ? (remainingWork >= 3 ? Math.min(4_000, remainingWork - 1) : 0)
+    : (remainingWork >= 2 ? Math.min(4_000, remainingWork) : 0);
+  if (maxSourceSlots === 0 || (selectorWork < 2 && !(addedRootIds.length > 0 || newlyCoveredBytes > 0))) {
     const fallbackRoots = maxSourceSlots === 0 ? ([] as string[]) : [...incumbentRoots];
     return {
       selectedRootIds: fallbackRoots,
@@ -520,61 +595,97 @@ function repackWithAcquiredCandidates(params: Readonly<{
   const candidates: PackCandidatePassage[] = [...pool.byRoot.values()].map((slot, pos) => {
     const t = slot.entry.target as Extract<IndexEntry["target"], { kind: "source_evidence" }>;
     const intervals = [{ workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest, start_byte: slot.start_byte, end_byte: slot.end_byte }];
+    const baseObligations = collectCandidateObligationIds({ intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) });
     const cand: PackCandidatePassage = {
       candidate_id: `cand-loop-${pos}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
       intervals, unlocked_component_ids: [], access_position: pos,
-      obligation_ids: collectCandidateObligationIds({ intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) })
+      obligation_ids: baseObligations.length === 0 && trialAcquiredRootIds.has(t.root_id) ? [`acquired:${t.root_id}`] : baseObligations
     };
     byCandId.set(cand.candidate_id, slot); candByRoot.set(t.root_id, cand);
     return cand;
   });
-  const incumbentIds = incumbentRoots.flatMap((r) => { const c = candByRoot.get(r); return c === undefined ? [] : [c.candidate_id]; });
-  const repackMeter = new SourceSemanticResourceLedger({
-    work_units: remainingWork,
-    memory_bytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes))
-  });
   const startedAt = performance.now();
-  const selection = selectJointIntervalUnionPack({
-    candidates, max_slots: maxSourceSlots, max_source_bytes: budget.max_total_tokens,
-    ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
-    task_context: {
-      contract: baseTask.contract, observations: baseTask.observations,
-      ...(baseTask.equality_edges === undefined ? {} : { equality_edges: baseTask.equality_edges }),
-      ...(baseTask.difference_edges === undefined ? {} : { difference_edges: baseTask.difference_edges }),
-      ...(baseTask.guard_constraints === undefined ? {} : { guard_constraints: baseTask.guard_constraints }),
-      ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate })
-    },
-    fit_pack: (selected) => {
-      const assemblyWork = Math.max(1, selected.length);
-      if (repackMeter.work < assemblyWork) return false;
-      repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
-      const selectedRoots = selected.map((c) => c.root_id);
-      const trial = assembleCandidateIndex(originIndex, baseIndex, pool, selectedRoots, nonSourceEntries);
-      const verifyWork = Math.max(1, selectedRoots.length + 1);
-      if (repackMeter.work < verifyWork) {
-        if (repackMeter.work > 0) repackMeter.charge(repackMeter.work, 0, "repack fit_pack exhausted");
-        return false;
-      }
-      repackMeter.charge(verifyWork, 0, "repack fit_pack receipt verification");
-      try { return fitCandidate(trial, selectedRoots); }
-      catch { return false; }
-    },
-    meter: repackMeter
-  });
-  if (repackMeter.spentWork > 0) {
-    cost.add("index", { budget_work: repackMeter.spentWork });
-    cost.addFieldBudgetWork(repackMeter.spentWork);
+  let spentWork = 0;
+  let selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
+  let selectedRootIds: string[] = [];
+  if (selectorWork >= 2) {
+    const incumbentIds = incumbentRoots.flatMap((r) => { const c = candByRoot.get(r); return c === undefined ? [] : [c.candidate_id]; });
+    const repackMeter = new SourceSemanticResourceLedger({
+      work_units: selectorWork,
+      memory_bytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes))
+    });
+    selection = selectJointIntervalUnionPack({
+      candidates, max_slots: maxSourceSlots, max_source_bytes: budget.max_total_tokens,
+      ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
+      task_context: {
+        contract: baseTask.contract, observations: baseTask.observations,
+        ...(baseTask.equality_edges === undefined ? {} : { equality_edges: baseTask.equality_edges }),
+        ...(baseTask.difference_edges === undefined ? {} : { difference_edges: baseTask.difference_edges }),
+        ...(baseTask.guard_constraints === undefined ? {} : { guard_constraints: baseTask.guard_constraints }),
+        ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate })
+      },
+      fit_pack: (selected) => {
+        const assemblyWork = Math.max(1, selected.length);
+        if (repackMeter.work < assemblyWork) return false;
+        repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
+        const selectedRoots = selected.map((c) => c.root_id);
+        const trial = assembleCandidateIndex(originIndex, baseIndex, pool, selectedRoots, nonSourceEntries);
+        const verifyWork = Math.max(1, selectedRoots.length + 1);
+        if (repackMeter.work < verifyWork) {
+          if (repackMeter.work > 0) repackMeter.charge(repackMeter.work, 0, "repack fit_pack exhausted");
+          return false;
+        }
+        repackMeter.charge(verifyWork, 0, "repack fit_pack receipt verification");
+        try { return fitCandidate(trial, selectedRoots); }
+        catch { return false; }
+      },
+      meter: repackMeter
+    });
+    if (repackMeter.spentWork > 0) {
+      cost.add("index", { budget_work: repackMeter.spentWork });
+      cost.addFieldBudgetWork(repackMeter.spentWork);
+      spentWork += repackMeter.spentWork;
+    }
+    selectedRootIds = selection.selected_candidate_ids.flatMap((id) => {
+      const t = byCandId.get(id)?.entry.target;
+      return t?.kind === "source_evidence" ? [t.root_id] : [];
+    });
   }
-  const selectedRootIds = selection.selected_candidate_ids.flatMap((id) => {
-    const t = byCandId.get(id)?.entry.target;
-    return t?.kind === "source_evidence" ? [t.root_id] : [];
-  });
-  const retainIncumbentBackup = selection.used_incumbent_fallback && selectedRootIds.length === 0 && incumbentRoots.length > 0;
+  const needsIncrementalFallback = (addedRootIds.length > 0 || newlyCoveredBytes > 0)
+    && (selectorWork < 2 || (selection?.anytime_bounds?.stop_reason === "budget_interrupted"
+      && addedRootIds.some((id) => !selectedRootIds.includes(id))));
+  if (needsIncrementalFallback) {
+    const baseKeep = (selectedRootIds.length > 0 ? selectedRootIds : incumbentRoots)
+      .filter((r) => pool.byRoot.has(r)).slice(0, maxSourceSlots);
+    const incrementalRoots = [...baseKeep];
+    for (const id of addedRootIds) {
+      if (incrementalRoots.length >= maxSourceSlots) break;
+      if (!incrementalRoots.includes(id) && pool.byRoot.has(id)) incrementalRoots.push(id);
+    }
+    const incrementalCands = incrementalRoots.flatMap((r) => { const c = candByRoot.get(r); return c === undefined ? [] : [c]; });
+    if (incrementalRoots.length > 0 && availableLoopWork(input, cost, finalizationReserve) >= 1
+      && computeVersionedIntervalUnionBytes(incrementalCands, input.workspace_id) <= budget.max_total_tokens) {
+      cost.add("index", { budget_work: 1 });
+      cost.addFieldBudgetWork(1);
+      spentWork += 1;
+      const trial = assembleCandidateIndex(originIndex, baseIndex, pool, incrementalRoots, nonSourceEntries);
+      let fits = false;
+      try { fits = fitCandidate(trial, incrementalRoots, 0); } catch { fits = false; }
+      if (fits) {
+        return {
+          selectedRootIds: incrementalRoots, assembled: trial,
+          diagnostics: { candidate_count: pool.byRoot.size, selected_roots: incrementalRoots, select_ms: Math.max(0, performance.now() - startedAt) },
+          spentWork, retainIncumbentBackup: false
+        };
+      }
+    }
+  }
+  const retainIncumbentBackup = selection === undefined || (selection.used_incumbent_fallback && selectedRootIds.length === 0 && incumbentRoots.length > 0);
+  const finalRoots = selection === undefined ? [...incumbentRoots] : selectedRootIds;
   return {
-    selectedRootIds, assembled: assembleCandidateIndex(originIndex, baseIndex, pool, selectedRootIds, nonSourceEntries),
-    diagnostics: { ...(selection.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }), candidate_count: candidates.length, selected_roots: selectedRootIds, select_ms: Math.max(0, performance.now() - startedAt) },
-    spentWork: repackMeter.spentWork,
-    retainIncumbentBackup
+    selectedRootIds: finalRoots, assembled: assembleCandidateIndex(originIndex, baseIndex, pool, finalRoots, nonSourceEntries),
+    diagnostics: { ...(selection?.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }), candidate_count: candidates.length, selected_roots: finalRoots, select_ms: Math.max(0, performance.now() - startedAt) },
+    spentWork, retainIncumbentBackup
   };
 }
 

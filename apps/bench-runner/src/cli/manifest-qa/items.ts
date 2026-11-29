@@ -327,16 +327,21 @@ function parseItem(value: unknown, cohort: string, index: number): ManifestQaIte
   const question = asString(record.question);
   if (question === undefined) throw new AlayaError("VALIDATION", `${cohort}[${index}] missing question`);
   const questionId = asString(record.question_id) ?? `${cohort}-${index + 1}`;
+  const isAbstention = record.is_abstention === true || isAbstentionQuestionId(questionId);
+  const rawGold = asGoldAnswer(record.gold_answer) ?? asGoldAnswer(record.answer);
+  if (!isAbstention && (rawGold === undefined || rawGold.trim().length === 0)) {
+    throw new AlayaError("VALIDATION", `${cohort}[${index}] (${questionId}) missing gold_answer for answerable question`);
+  }
   const config = asPublicRecord(record.config) ?? asPublicRecord(record.chain_config);
   const workspaceId = asString(record.workspace_id) ?? asString(config?.workspace_id);
   return {
     question_id: questionId,
     cohort,
     question,
-    gold_answer: asString(record.gold_answer) ?? asString(record.answer) ?? "",
+    gold_answer: rawGold ?? "The conversation does not provide sufficient information to answer this question.",
     question_date: asString(record.question_date) ?? asString(record.interpretation_clock) ?? "",
     question_type: asString(record.question_type) ?? "open-qa",
-    is_abstention: record.is_abstention === true || isAbstentionQuestionId(questionId),
+    is_abstention: isAbstention,
     ...(record.category === undefined ? {} : { category: record.category as string | number }),
     ...(asString(record.interpretation_clock) === undefined
       ? {}
@@ -356,6 +361,13 @@ function snapshotPathOf(
   config: Record<string, unknown> | undefined
 ): string | undefined {
   return asString(record.snapshot_path) ?? asString(config?.snapshot_path);
+}
+
+function asGoldAnswer(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim().length > 0 ? value : undefined;
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : undefined;
+  if (typeof value === "boolean") return String(value);
+  return undefined;
 }
 
 function asString(value: unknown): string | undefined {

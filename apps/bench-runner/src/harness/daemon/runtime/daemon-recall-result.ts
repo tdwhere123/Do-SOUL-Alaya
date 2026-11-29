@@ -8,7 +8,8 @@ import type { RecallPolicy } from "@do-soul/alaya-protocol";
 export function buildBenchDiagnosticRecallPolicy(
   taskSurfaceId: string,
   maxResultsInput: number,
-  conflictAwareness = true
+  conflictAwareness = true,
+  maxTotalTokens?: number
 ): RecallPolicy {
   const maxResults = Math.max(maxResultsInput, 1);
   const productInput = {
@@ -19,7 +20,8 @@ export function buildBenchDiagnosticRecallPolicy(
       scopeFilter: null,
       dimensionFilter: null,
       domainTagFilter: null
-    }
+    },
+    ...(maxTotalTokens === undefined ? {} : { maxTotalTokens })
   } as const;
   if (conflictAwareness) {
     return buildMemorySearchRecallPolicy(productInput);
@@ -27,7 +29,7 @@ export function buildBenchDiagnosticRecallPolicy(
   return buildRecallPolicyCore({
     ...productInput,
     conflictAwareness,
-    maxTotalTokens: 2_000,
+    maxTotalTokens: maxTotalTokens ?? 2_000,
     coarseFloor: 0
   });
 }

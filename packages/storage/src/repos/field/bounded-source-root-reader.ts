@@ -127,7 +127,9 @@ export class SqliteSourceRootRecallReader {
     const after = input.afterCursor;
     const pinned = parseContentCursor(after);
     if (pinned !== null) {
-      if ((input.workLimit ?? Infinity) < BOUNDED_SOURCE_RECORD_READ_WORK) return emptyPage(true, after);
+      if ((input.workLimit ?? Infinity) < BOUNDED_SOURCE_RECORD_READ_WORK) {
+        return { ...emptyPage(true, after), resourceLimited: true };
+      }
       return this.pageFromContentCursor(input.workspaceId, pinned, after!, byteLimit,
         { workLimit: input.workLimit, nativeByteLimit });
     }

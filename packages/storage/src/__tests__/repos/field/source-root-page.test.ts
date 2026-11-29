@@ -169,6 +169,74 @@ describe("bounded source-root pages", () => {
     expect(rest?.content_end).toBe(Buffer.byteLength(body, "utf8"));
   });
 
+  it("surfaces resourceLimited=true on a pinned content-offset cursor with workLimit=1 and resumes on funded retry", () => {
+    const database = openFieldDatabase();
+    tracked.add(database);
+    const records = new SqliteFieldSourceRecordRepo(database, fieldSha256);
+    const capsules = new SqliteEvidenceCapsuleRepo(database);
+    const needle = "NEEDLE_AFTER_FUNDED_RETRY";
+    const body = `${"a".repeat(65_536)}${needle}`;
+    const row = records.insert(hashedRecord("workspace-1", body, "src-content-cursor-budget"));
+    const reader = new SqliteSourceRootRecallReader(records, capsules);
+    const first = reader.page({
+      workspaceId: "workspace-1",
+      limit: 1,
+      nativeLimit: 1,
+      afterCursor: null,
+      byteLimit: 65_536
+    });
+    const head = first.rows.find((candidate) => candidate.root_id === row.record_id);
+    expect(head?.content_complete).toBe(false);
+    const afterCursor = encodeContentCursor({
+      kind: "source_record",
+      rootId: row.record_id,
+      offset: head!.content_end
+    });
+
+    const starved = reader.page({
+      workspaceId: "workspace-1",
+      limit: 1,
+      nativeLimit: 1,
+      afterCursor,
+      byteLimit: 65_536,
+      workLimit: 1
+    });
+    expect(starved.rows).toEqual([]);
+    expect(starved.truncated).toBe(true);
+    expect(starved.committedThrough).toBe(afterCursor);
+    expect(starved.resourceLimited).toBe(true);
+
+    let cursor = afterCursor;
+    let combinedTail = "";
+    let lastRow = head;
+    while (lastRow !== undefined && !lastRow.content_complete) {
+      const resumed = reader.page({
+        workspaceId: "workspace-1",
+        limit: 1,
+        nativeLimit: 1,
+        afterCursor: cursor,
+        byteLimit: 65_536,
+        workLimit: 100
+      });
+      expect(resumed.resourceLimited).not.toBe(true);
+      const next = resumed.rows.find((candidate) => candidate.root_id === row.record_id);
+      expect(next).toBeDefined();
+      expect(next?.content_start).toBe(lastRow.content_end);
+      combinedTail += next?.content ?? "";
+      lastRow = next;
+      if (next !== undefined && !next.content_complete) {
+        cursor = encodeContentCursor({
+          kind: "source_record",
+          rootId: row.record_id,
+          offset: next.content_end
+        });
+      }
+    }
+    expect(combinedTail).toContain(needle);
+    expect(lastRow?.content_complete).toBe(true);
+    expect(lastRow?.content_end).toBe(Buffer.byteLength(body, "utf8"));
+  });
+
   it("maps persisted scope_class and leaves omitted scope unset", () => {
     const database = openFieldDatabase();
     tracked.add(database);

@@ -48,6 +48,7 @@ type TaskSelectionDiagnostics = Readonly<{
   anytime_bounds?: PackAnytimeBounds;
   candidate_count: number;
   selected_roots: readonly string[];
+  evaluated_roots?: readonly string[];
   select_ms: number;
 }>;
 
@@ -214,6 +215,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       ...(selection.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }),
       candidate_count: infos.length,
       selected_roots: selection.selected_roots,
+      evaluated_roots: [...new Set(infos.map((i) => i.candidate.root_id))],
       select_ms: Math.max(0, performance.now() - startedAt)
     };
     const outcome: CachedTaskSelection = {

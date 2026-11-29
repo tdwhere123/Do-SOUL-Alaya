@@ -46,6 +46,7 @@ export function bindCallerTaskEvidence(caller: CallerTaskEvidenceRequest): Recal
     ...(caller.difference_edges === undefined ? {} : { difference_edges: caller.difference_edges }),
     ...(caller.guard_constraints === undefined ? {} : { guard_constraints: caller.guard_constraints }),
     ...(steps === undefined ? {} : { max_observation_steps: steps }),
+    ...(caller.max_source_bytes === undefined ? {} : { max_source_bytes: caller.max_source_bytes }),
     observation_producer: "caller_proposed"
   };
 }

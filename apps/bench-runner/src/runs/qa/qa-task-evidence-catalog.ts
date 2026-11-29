@@ -56,8 +56,9 @@ export function extractFocusedCatalogsForRoots(
       collected.push({ row, index, topDeliveryId, decoded, matched: rootId !== undefined && allowedRootIds.has(rootId) });
     }
   }
-  const hasMatched = collected.some((entry) => entry.matched);
-  const selected = hasMatched ? collected.filter((entry) => entry.matched) : collected;
+  const selected = allowedRootIds.size > 0
+    ? collected.filter((entry) => entry.matched)
+    : collected;
   const rawCatalogs: HostSpanCatalog[] = [];
   for (const { row, index, topDeliveryId, decoded } of selected) {
     if (!rowHasSourceEvidencePin(row)) continue;

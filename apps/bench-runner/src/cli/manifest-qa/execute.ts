@@ -1,16 +1,13 @@
 import { closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync, openSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { reduceTaskEvidence } from "@do-soul/alaya-core";
 import { AlayaError, IsoDatetimeStringSchema, ftsSurfaceTokens } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion, ProviderChatCompletionError } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
-import { publicRecallReaderExtras, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
-import { convergeQaCandidates } from "../../runs/qa/qa-chunked-reader.js";
+import { publicRecallReaderExtras, selectReaderCalculationDisclosure, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { packDeliveredPassagesForReader } from "../../runs/qa/qa-session-passage-pack.js";
-import { runFocusedTaskEvidenceExtraction } from "../../runs/qa/qa-focused-chunk-extraction.js";
 import { runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
@@ -270,6 +267,7 @@ async function evaluateItem(
     chat: groundingChat,
     workspaceId: item.workspace_id ?? daemon.workspaceId,
     maxObservationSteps,
+    chunkedGrounding: true,
     runBridgeRecall: async ({ query, questionTimeIntervals }) => callMcpTool(daemon.mcpClient, "soul.recall", {
       ...recallArgs(query, isoClock, "full", 16),
       ...(questionTimeIntervals !== undefined && questionTimeIntervals.length > 0
@@ -281,7 +279,7 @@ async function evaluateItem(
       response_view: "full"
     }),
     runFollowupRecall: async (taskEvidence, extras) => callMcpTool(daemon.mcpClient, "soul.recall", {
-      ...recallArgs(item.question, isoClock, "full", 16),
+      ...recallArgs(item.question, isoClock, "full", 48),
       ...(extras?.questionTimeIntervals !== undefined && extras.questionTimeIntervals.length > 0
         ? { query_coordinates: { question_time: { intervals: extras.questionTimeIntervals } } }
         : {}),
@@ -290,62 +288,43 @@ async function evaluateItem(
   });
   const workspaceId = item.workspace_id ?? daemon.workspaceId;
   const admittedRootIds = new Set(grounded.admittedObservations.map((obs) => obs.root_id));
-  const packed = packDeliveredPassagesForReader({
-    finalRecall: grounded.finalRecall,
-    initialRecall: grounded.roundBreakdown.initialRecall,
-    pointerResponses: grounded.roundBreakdown.pointerResponses,
-    bridgeResponses: grounded.roundBreakdown.bridgeResponses,
-    admittedRootIds,
-    workspaceId,
-    passageCharBudget: 46_000
-  });
+  const readerCalculation = selectReaderCalculationDisclosure(grounded.finalRecall, grounded.admission);
+  const packed = readerCalculation !== undefined
+    ? packDeliveredPassagesForReader({
+        finalRecall: grounded.finalRecall,
+        admittedRootIds,
+        workspaceId,
+        passageCharBudget: 40_000
+      })
+    : packDeliveredPassagesForReader({
+        finalRecall: grounded.finalRecall,
+        initialRecall: grounded.roundBreakdown.initialRecall,
+        pointerResponses: grounded.roundBreakdown.pointerResponses,
+        bridgeResponses: grounded.roundBreakdown.bridgeResponses,
+        admittedRootIds,
+        workspaceId,
+        passageCharBudget: 40_000
+      });
   const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
-  const converged = await convergeQaCandidates({ delivered: packed.passages, question: item.question, questionDate, chat: answerChat });
-  const focused = await runFocusedTaskEvidenceExtraction({
-    question: item.question,
-    questionDate: isoClock ?? item.question_date,
-    responses: [grounded.finalRecall, ...grounded.accumulatedRecalls],
-    convergedRootIds: new Set(converged.candidates.map((c) => c.objectId)),
-    workspaceId,
-    chat: groundingChat
-  });
-  const baseExtras = publicRecallReaderExtras(grounded.finalRecall);
   const mergedMemberIndex = mergeMemberIndex(
     [grounded.finalRecall, grounded.roundBreakdown.initialRecall, ...grounded.roundBreakdown.bridgeResponses],
     item.question,
-    converged.candidates.map((c) => c.content)
+    packed.passages.map((c) => c.content)
   );
-  const calculation = mergeCumulativeCalculation(baseExtras.calculation, grounded, focused, packed.deliveredIntervals);
-  const confirmedCount = (asPublicRecord(calculation?.evidence_synthesis)?.confirmed_component_count as number | undefined) ?? 0;
-  const readerCalculation = calculation?.scope_status === "exhausted_under_contract"
-    ? calculation
-    : calculation?.evidence_synthesis !== undefined
-      ? {
-          scope_status: calculation.scope_status ?? "open",
-          semantic_status: calculation.semantic_status ?? "partial_with_bounds",
-          conditional_on_extraction: true,
-          ...(calculation.observed_count_bounds !== undefined && confirmedCount > 0
-            ? { observed_count_bounds: calculation.observed_count_bounds }
-            : {}),
-          evidence_synthesis: calculation.evidence_synthesis
-        }
-      : undefined;
   const extras = {
     ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
     ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
-    ...(converged.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: converged.pinnedExcerpts }),
     alreadyConverged: true
   };
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
-    question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: converged.candidates, ...extras
+    question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: packed.passages, ...extras
   }, answerChat, judgeChat);
   const receipt = asPublicRecord(grounded.finalRecall);
   const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
   const scopeKind = grounded.taskEvidence?.contract.declared_scope.scope_kind;
   const objective = grounded.taskEvidence?.contract.objective;
   const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
-  const focusedSynthesis = asPublicRecord(calculation?.evidence_synthesis);
   return {
     verdict: { ...verdict, cohort: item.cohort, category: item.category },
     receipt: {
@@ -356,13 +335,7 @@ async function evaluateItem(
       execution_stop_reason: taskReceipt?.execution_stop_reason, within_wire_budget: taskReceipt?.within_wire_budget,
       ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
       groundingStats: grounded.groundingStats,
-      focusedExtraction: {
-        parseStatus: focused.parseStatus, issuedSpans: focused.issuedSpans, admittedMentions: focused.admission.observations.length,
-        ...(focusedSynthesis?.confirmed_component_count === undefined ? {} : { confirmedComponentCount: focusedSynthesis.confirmed_component_count }),
-        ...(focusedSynthesis?.numeric_component_sum === undefined ? {} : { numericComponentSum: focusedSynthesis.numeric_component_sum }),
-        ...(focusedSynthesis?.abstention_guard === undefined ? {} : { abstentionGuard: focusedSynthesis.abstention_guard })
-      },
-      delivered_count: converged.candidates.length
+      delivered_count: packed.passages.length
     }
   };
 }
@@ -386,47 +359,6 @@ function mergeMemberIndex(
     for (const t of lToks) if (qToks.has(t)) score += 3; else if (cToks.has(t)) score += 1;
     return { entry, idx, score };
   }).sort((a, b) => b.score - a.score || a.idx - b.idx).slice(0, 24).map((x) => x.entry);
-}
-
-function mergeCumulativeCalculation(
-  base: ReturnType<typeof publicRecallReaderExtras>["calculation"],
-  grounded: Awaited<ReturnType<typeof runGroundedTaskEvidenceRecall>>,
-  focused: Awaited<ReturnType<typeof runFocusedTaskEvidenceExtraction>>,
-  deliveredIntervals: ReturnType<typeof packDeliveredPassagesForReader>["deliveredIntervals"]
-) {
-  const useFocused = focused.parseStatus === "ok" && focused.admission.contract !== undefined &&
-    (focused.admission.observations.length > 0 || grounded.admittedObservations.length === 0);
-  if (!useFocused && (grounded.taskEvidence === undefined || grounded.admittedObservations.length === 0)) return base;
-  const cumulative = useFocused
-    ? reduceTaskEvidence({
-        contract: focused.admission.contract!,
-        observations: focused.admission.observations,
-        equality_edges: focused.admission.equality_edges,
-        difference_edges: focused.admission.difference_edges,
-        guard_constraints: [],
-        delivered_intervals: deliveredIntervals,
-        exposures: focused.exposures
-      })
-    : reduceTaskEvidence({
-        contract: grounded.taskEvidence!.contract,
-        observations: grounded.admittedObservations,
-        equality_edges: grounded.taskEvidence!.equality_edges ?? [],
-        difference_edges: grounded.taskEvidence!.difference_edges ?? [],
-        guard_constraints: [],
-        delivered_intervals: deliveredIntervals,
-        exposures: grounded.admittedExposures
-      });
-  return {
-    ...(base ?? {
-      scope_status: cumulative.scope_status,
-      semantic_status: cumulative.semantic_status,
-      conditional_on_extraction: true,
-      has_informative_bound: cumulative.has_informative_bound
-    }),
-    observed_count_bounds: cumulative.observed_count_bounds,
-    task_answer_bounds: cumulative.task_answer_bounds,
-    evidence_synthesis: cumulative.evidence_synthesis
-  };
 }
 
 function recallArgs(

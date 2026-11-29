@@ -1,6 +1,7 @@
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { formatIsoWithUtcWeekday, normalizePublicQaPassages, type QaPublicPassage } from "./qa-session-passage-pack.js";
+import type { GroundingAdmission } from "./qa-task-evidence-admission.js";
 
 const MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000;
 
@@ -140,8 +141,8 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
   ];
   appendIdentityQuotientLines(lines, rec.identity_quotient);
   appendConfirmedComponentLines(lines, rec.confirmed_components);
-  appendCandidateComponentLines(lines, rec.candidate_components, rec.confirmed_component_count);
-  appendRelationalJoinLines(lines, rec.relational_join, rec.confirmed_components);
+  appendCandidateComponentLines(lines, rec.candidate_components);
+  appendRelationalJoinLines(lines, rec.relational_join);
   appendExtensiveSumLines(lines, rec);
   appendTimelineLines(lines, rec.chronological_timeline, rec.confirmed_components);
   appendDateDeltaLines(lines, rec.consecutive_date_deltas, rec.span_days_earliest_to_latest);
@@ -190,31 +191,16 @@ function appendConfirmedComponentLines(lines: string[], rawComponents: unknown):
   }
 }
 
-function collectCandidateMeasureSums(rawCandidates: unknown): string[] {
-  if (!Array.isArray(rawCandidates)) return [];
-  const byUnit = new Map<string, Array<{ key: string; value: number }>>();
-  for (const rawItem of rawCandidates) {
-    const item = asRecord(rawItem), m = item === undefined ? undefined : asRecord(item.measure);
-    if (m === undefined || typeof m.value !== "number" || !Number.isFinite(m.value) || typeof m.unit !== "string" || m.unit.trim().length === 0 || m.kind === "intensive") continue;
-    const unit = m.unit.trim().toLowerCase(), bucket = byUnit.get(unit) ?? [];
-    bucket.push({ key: String(item!.canonical_key ?? item!.component_id ?? ""), value: m.value });
-    byUnit.set(unit, bucket);
-  }
-  return [...byUnit].filter(([, t]) => t.length >= 2).map(([u, t]) =>
-    `evidence_synthesis.candidate_measure_sum=${t.reduce((a, x) => a + x.value, 0)} ${u} (terms=[${t.map((x) => `${x.key}=${x.value}`).join(", ")}])`);
-}
-
-function appendCandidateComponentLines(lines: string[], rawCandidates: unknown, confirmedCount: unknown): void {
+function appendCandidateComponentLines(lines: string[], rawCandidates: unknown): void {
   if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) return;
   lines.push("evidence_synthesis.candidate_components:");
   for (const rawItem of rawCandidates.slice(0, 12)) {
     const item = asRecord(rawItem);
     if (item !== undefined) lines.push(formatComponentLine(item, true));
   }
-  if (confirmedCount === 0) lines.push(...collectCandidateMeasureSums(rawCandidates));
 }
 
-function appendRelationalJoinLines(lines: string[], rawJoin: unknown, rawComponents: unknown): void {
+function appendRelationalJoinLines(lines: string[], rawJoin: unknown): void {
   const rj = asRecord(rawJoin);
   if (rj === undefined) return;
   const joined = Array.isArray(rj.joined_bindings) ? rj.joined_bindings : [];
@@ -223,21 +209,6 @@ function appendRelationalJoinLines(lines: string[], rawJoin: unknown, rawCompone
   if (joined.length === 0 && delta === null && range === null) return;
   if (joined.length > 0) {
     lines.push(`evidence_synthesis.relational_join.joined_bindings=${JSON.stringify(joined)}`);
-    const comps = Array.isArray(rawComponents) ? rawComponents.map(asRecord).filter((c): c is Record<string, unknown> => c !== undefined) : [];
-    const outputs: Record<string, string>[] = [];
-    for (const rawTuple of joined) {
-      const tuple = asRecord(rawTuple);
-      if (tuple === undefined) continue;
-      for (const comp of comps) {
-        const cb = asRecord(comp.bindings);
-        if (cb === undefined) continue;
-        const matches = Object.entries(tuple).every(([k, v]) => cb[k] === v);
-        if (!matches) continue;
-        const extra = Object.fromEntries(Object.entries(cb).filter(([k, v]) => typeof v === "string" && tuple[k] === undefined)) as Record<string, string>;
-        if (Object.keys(extra).length > 0) outputs.push({ ...(tuple as Record<string, string>), ...extra });
-      }
-    }
-    if (outputs.length > 0) lines.push(`evidence_synthesis.relational_join.witnessed_outputs=${JSON.stringify(outputs)}`);
   }
   if (delta !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_delta=${delta}`);
   if (range !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_range=${JSON.stringify(range)}`);
@@ -357,46 +328,18 @@ function appendSection(base: string, section: string): string {
   return section.length === 0 ? base : base.length > 0 ? `${base}\n\n${section}` : section;
 }
 
-function renderSynthesisRecap(synthesis: unknown): string {
-  const rec = asRecord(synthesis);
-  if (rec === undefined) return "";
-  const lines: string[] = [];
-  appendIdentityQuotientLines(lines, rec.identity_quotient);
-  appendExtensiveSumLines(lines, rec);
-  if (rec.confirmed_component_count === 0) lines.push(...collectCandidateMeasureSums(rec.candidate_components));
-  const joinLines: string[] = [];
-  appendRelationalJoinLines(joinLines, rec.relational_join, rec.confirmed_components);
-  lines.push(...joinLines.filter((l) => l.includes("witnessed_outputs") || l.includes("goal_pair_day")));
-  for (const [label, raw] of [["confirmed", rec.confirmed_components], ["candidate", rec.candidate_components]] as const) {
-    if (!Array.isArray(raw)) continue;
-    for (const entry of raw.slice(0, 12)) {
-      const item = asRecord(entry);
-      if (item === undefined) continue;
-      const key = String(item.canonical_key ?? item.component_id ?? ""), quote = String(item.representative_quote ?? "").slice(0, 90);
-      lines.push(`- [${label} key=${key}${formatMeasurePart(item.measure)}]: "${quote}"`);
-    }
-  }
-  if (lines.length === 0) return "";
-  const body = boundSynthesisLines(lines, 900 - "[Verified Synthesis Recap]\n".length).join("\n");
-  return body.length === 0 ? "" : `[Verified Synthesis Recap]\n${body}`;
-}
-
 /** Record the exact selected content exposed after applying the prompt cap. */
 export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], extras: QaAnswerContextExtras = {}) {
   const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
   const questionDayMs = parseUtcCalendarDayMs(extras.questionDate);
   const prefixSection = appendSection(renderCalculation(extras.calculation), renderPinnedExcerpts(extras.pinnedExcerpts ?? []));
   const memberSection = renderMemberIndex(extras.memberIndex ?? []);
-  const candidateRecap = renderSynthesisRecap(extras.calculation?.evidence_synthesis);
-  const rawPassageChars = delivered.reduce((sum, item) => sum + item.content.length, 0);
-  const reserveRecap = candidateRecap.length > 0 && rawPassageChars > 4_000 ? candidateRecap.length + 2 : 0;
   const prefixLen = prefixSection.length > 0 ? prefixSection.length + 2 : 0;
-  const suffixLen = (memberSection.length > 0 ? memberSection.length + 2 : 0) + reserveRecap;
+  const suffixLen = memberSection.length > 0 ? memberSection.length + 2 : 0;
   const reservedOverhead = prefixLen + suffixLen;
   const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
   const { text, exposures, clipped: passagesClipped } = stitchPassages(delivered, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
-  const recapSection = text.length > 4_000 ? candidateRecap : "";
-  const combined = appendSection(appendSection(appendSection(prefixSection, text), memberSection), recapSection);
+  const combined = appendSection(appendSection(prefixSection, text), memberSection);
   const context = combined.slice(0, cap);
   return { context, exposures, clipped: passagesClipped || combined.length > cap };
 }
@@ -485,4 +428,27 @@ export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContext
   const calculation = readPublicCalculationDisclosure(record.task_delivery_receipt ?? asRecord(record.execution_receipt)?.task_delivery_receipt);
   const memberIndex = readMemberIndex(record.member_index ?? record.directory);
   return { ...(memberIndex === undefined ? {} : { memberIndex }), ...(calculation === undefined ? {} : { calculation }) };
+}
+
+/** Exposes Core's public calculation disclosure only under closed scope or replayable synthesis contracts (Def. 2.1a + Cor. S.4a). */
+export function selectReaderCalculationDisclosure(
+  recallResult: unknown,
+  admission?: Pick<GroundingAdmission, "contract" | "rawTaskKind">
+): QaPublicCalculationDisclosure | undefined {
+  const base = publicRecallReaderExtras(recallResult).calculation;
+  if (base === undefined) return undefined;
+  if (base.scope_status === "exhausted_under_contract") return base;
+  const synthesis = asRecord(base.evidence_synthesis);
+  const contract = admission?.contract;
+  if (synthesis === undefined || contract === undefined) return undefined;
+  const relationalJoin = asRecord(synthesis.relational_join);
+  const hasRelationalJoin = (Array.isArray(relationalJoin?.joined_bindings) && relationalJoin.joined_bindings.length > 0)
+    || (typeof relationalJoin?.goal_pair_day_delta === "number" && Number.isFinite(relationalJoin.goal_pair_day_delta));
+  const replayableContract = contract.objective.kind === "exact_count"
+    || admission?.rawTaskKind === "temporal_diff"
+    || contract.identity_sort?.kind === "holder_item_class"
+    || contract.identity_sort?.kind === "recurrence_slot"
+    || contract.temporal_requirement.kind === "within_window"
+    || hasRelationalJoin;
+  return replayableContract ? base : undefined;
 }

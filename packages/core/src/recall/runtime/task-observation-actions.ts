@@ -2,6 +2,7 @@ import {
   sourceIndexEntry,
   sourceRecallTarget,
   type GapLegalAction,
+  type GroundedObservation,
   type IndexEntry,
   type RecallMemberIndexLine,
   type SourceEvidenceRootKind
@@ -138,7 +139,12 @@ function executeOpenAt(
     const newlyCoveredBytes = mergeChunkIntoSlot(slot, chunkStart, chunkEnd, chunkText, page.row.content_complete !== false, page.row.role, budgetMaxTokens);
     return { outcome: "observed", workCost: work, newlyCoveredBytes, addedRootIds: [gap.root_id] };
   }
-  return { outcome: "observed", workCost: work, newlyCoveredBytes: chunkEnd - chunkStart, addedRootIds: [] };
+  if (gap.target.kind === "pinned_source" &&
+    (page.row.revision !== gap.target.source_version || page.row.digest !== gap.target.content_digest)) {
+    return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
+  }
+  const added = upsertHydratedRowIntoPool(input, pool, page.row, budgetMaxTokens);
+  return { outcome: "observed", workCost: work, newlyCoveredBytes: added, addedRootIds: added > 0 ? [page.row.root_id] : [] };
 }
 
 function mergeChunkIntoSlot(
@@ -307,7 +313,8 @@ function executeBridgeRecall(
     if (pool.byRoot.has(t.root_id)) continue;
     const rem = availableLoopWork(input, cost, finalizationReserve);
     const remBytes = remainingLoopMemoryBytes(input, cost);
-    if (rem < 1 || remBytes < 1) {
+    const hydrateAvail = addedRootIds.length > 0 ? rem - 1 : rem;
+    if (hydrateAvail < 1 || remBytes < 1) {
       hitResourceLimit = true;
       break;
     }
@@ -316,7 +323,7 @@ function executeBridgeRecall(
       revision: t.source_version, digest: t.content_digest, evidenceObjectId: t.evidence_object_id,
       offset: 0, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
       nativeByteLimit: Math.min(remBytes, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
-      workLimit: rem
+      workLimit: hydrateAvail
     });
     const resourceLimited = page.resourceLimited === true && !page.unavailable;
     const w = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
@@ -489,4 +496,79 @@ function upsertHydratedRowIntoPool(
     metadata: sourceMetadataFrom(row, input.as_of, row.kind)
   });
   return Math.max(0, endByte - startByte);
+}
+
+/** Hydrates caller-submitted pinned observation roots absent from initialIndex while preserving repack & framing work. */
+export function hydrateCallerPinnedObservations(params: Readonly<{
+  input: ConditionalFieldRecallRequest;
+  observations: readonly GroundedObservation[];
+  pool: Readonly<{ byRoot: Map<string, PoolSlot>; templateEntry?: IndexEntry }>;
+  budgetMaxTokens: number;
+  cost: RequestCostLedger;
+  finalReserve: number;
+  effectiveAsOf: string | undefined;
+  excludedRootIds?: ReadonlySet<string>;
+}>): Readonly<{ addedRootIds: string[]; newlyCoveredBytes: number; hitResourceLimit: boolean }> {
+  const { input, observations, pool, budgetMaxTokens, cost, finalReserve, effectiveAsOf, excludedRootIds } = params;
+  if (input.readers.sourceRoot === undefined) {
+    return { addedRootIds: [], newlyCoveredBytes: 0, hitResourceLimit: false };
+  }
+  const maxTargets = Math.min(64, Math.max(16, input.budget.page_budget * 2));
+  const targets: Array<{ root_id: string; source_version: string; content_digest: string }> = [];
+  const seen = new Set<string>();
+  for (const obs of observations) {
+    if (seen.has(obs.root_id) || pool.byRoot.has(obs.root_id) || excludedRootIds?.has(obs.root_id) === true) continue;
+    seen.add(obs.root_id);
+    targets.push({ root_id: obs.root_id, source_version: obs.source_version, content_digest: obs.content_digest });
+    if (targets.length >= maxTargets) break;
+  }
+  const addedRootIds: string[] = [];
+  let newlyCoveredBytes = 0;
+  let hitResourceLimit = false;
+  for (const t of targets) {
+    if (pool.byRoot.has(t.root_id)) continue;
+    const rem = availableLoopWork(input, cost, finalReserve);
+    const remBytes = remainingLoopMemoryBytes(input, cost);
+    if (rem < 2 || remBytes < 1) {
+      hitResourceLimit = true;
+      break;
+    }
+    const readRoot = (rootKind: SourceEvidenceRootKind, workLimit: number, bytesLeft: number) =>
+      input.readers.sourceRoot!({
+        purpose: "payload", workspaceId: input.workspace_id, rootKind, rootId: t.root_id,
+        revision: t.source_version, digest: t.content_digest, offset: 0,
+        byteLimit: Math.min(16_384, budgetMaxTokens, bytesLeft),
+        nativeByteLimit: Math.min(bytesLeft, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
+        workLimit
+      });
+    let page = readRoot("source_record", rem - 1, remBytes);
+    let resourceLimited = page.resourceLimited === true && !page.unavailable;
+    let work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
+    chargePayloadWork(cost, work, page.rowsRead, chargedPageBytes(page));
+    if (resourceLimited) {
+      hitResourceLimit = true;
+      break;
+    }
+    if (page.row === null) {
+      const remAfter = availableLoopWork(input, cost, finalReserve);
+      const remBytesAfter = remainingLoopMemoryBytes(input, cost);
+      if (remAfter >= 2 && remBytesAfter >= 1) {
+        page = readRoot("evidence_capsule", remAfter - 1, remBytesAfter);
+        resourceLimited = page.resourceLimited === true && !page.unavailable;
+        work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
+        chargePayloadWork(cost, work, page.rowsRead, chargedPageBytes(page));
+        if (resourceLimited) {
+          hitResourceLimit = true;
+          break;
+        }
+      }
+    }
+    if (page.unavailable || page.row === null) continue;
+    if (page.row.revision !== t.source_version || page.row.digest !== t.content_digest) continue;
+    if (!sourceObservationRowEligible(input.authorized_scopes, effectiveAsOf, page.row)) continue;
+    const added = upsertHydratedRowIntoPool(input, pool, page.row, budgetMaxTokens);
+    if (added > 0) addedRootIds.push(page.row.root_id);
+    newlyCoveredBytes += added;
+  }
+  return { addedRootIds, newlyCoveredBytes, hitResourceLimit };
 }

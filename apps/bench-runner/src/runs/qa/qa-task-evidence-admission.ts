@@ -22,6 +22,7 @@ const SPAN_REF_ECHO_RE = /^C\d+:S\d+$/iu;
 
 export interface GroundingAdmission {
   readonly contract: TaskContract | undefined;
+  readonly rawTaskKind?: string;
   readonly observations: readonly GroundedObservation[];
   readonly equality_edges: readonly GroundedEqualityEdge[];
   readonly difference_edges: readonly GroundedDifferenceEdge[];
@@ -67,18 +68,26 @@ export function admitGroundingProposal(
   const synth = synthesizeCrossChunkEdges(entries, explicitEq, explicitDiff, catalogs, contract, rawTaskKind);
   const equalityEdges = [...explicitEq, ...synth.equality_edges];
   return {
-    contract, rejectedMentions, equality_edges: equalityEdges,
+    contract,
+    ...(rawTaskKind === undefined ? {} : { rawTaskKind }),
+    rejectedMentions,
+    equality_edges: equalityEdges,
     observations: unifyEquatedSortBindings(entries, equalityEdges, contract?.identity_sort),
     difference_edges: [...explicitDiff, ...synth.difference_edges]
   };
 }
 
-export function buildCallerTaskEvidence(admission: GroundingAdmission, maxObservationSteps: number): CallerTaskEvidenceRequest | undefined {
+export function buildCallerTaskEvidence(
+  admission: GroundingAdmission,
+  maxObservationSteps: number,
+  options?: { readonly maxSourceBytes?: number }
+): CallerTaskEvidenceRequest | undefined {
   if (admission.contract === undefined) return undefined;
   const parsed = CallerTaskEvidenceRequestSchema.safeParse({
     mode: "select", contract: admission.contract, observations: admission.observations,
     equality_edges: admission.equality_edges, difference_edges: admission.difference_edges,
-    guard_constraints: [], max_observation_steps: clampObservationSteps(maxObservationSteps)
+    guard_constraints: [], max_observation_steps: clampObservationSteps(maxObservationSteps),
+    ...(options?.maxSourceBytes === undefined ? {} : { max_source_bytes: options.maxSourceBytes })
   });
   return parsed.success ? parsed.data : undefined;
 }
@@ -121,7 +130,7 @@ function sanitizeTaskContract(value: unknown, question: string, questionDate?: s
   const parsed = TaskContractSchema.safeParse(candidate);
   if (parsed.success) return parsed.data;
   const fallback = TaskContractSchema.safeParse({
-    ...candidate, objective: { kind: "open_qa" }, subject_requirement: "any",
+    ...candidate, objective: { kind: "open_qa" },
     temporal_requirement: { kind: "any" }, premise_goals: undefined, identity_sort: undefined
   });
   return fallback.success ? fallback.data : undefined;
@@ -140,7 +149,7 @@ function collectQueryTokens(question: string, bridgeHints: unknown): string[] {
 function mapObjective(record: Record<string, unknown>, questionDate?: string): TaskContract["objective"] {
   const kind = asBoundedId(record.task_kind);
   if (kind === "count" || kind === "measure_sum") return { kind: "exact_count" };
-  if (kind === "existence") return { kind: "at_least_k", threshold_k: 1 };
+  if (kind === "existence" && record.is_polar_yes_no === true) return { kind: "at_least_k", threshold_k: 1 };
   if (kind === "state_latest") {
     const asOf = normalizeInstant(questionDate, "end") ?? normalizeInstant(asString(asPublicRecord(record.latest)?.as_of_iso), "end");
     return asOf === undefined ? { kind: "latest" } : { kind: "latest", as_of_iso: asOf };
@@ -267,7 +276,11 @@ function buildObservationCandidate(
   const temporal = mapTemporalReading(mention, spanId, catalog, catalogs, contract);
   const effectiveAt = temporal.kind === "interval" ? temporal.start_iso : undefined;
   const goalIds = boundedIdArray(mention.satisfied_goal_ids ?? mention.goal_ids, 16), bindings = mapVariableBindings(mention, contract?.identity_sort);
-  const measure = rawTaskKind === "count" || contract?.identity_sort?.kind === "recurrence_slot" ? undefined : mapMeasure(mention.measure, mention.state_update, rawTaskKind === "measure_sum");
+  const measure = contract?.identity_sort?.kind === "recurrence_slot"
+    ? undefined
+    : rawTaskKind === "measure_sum" || asPublicRecord(mention.measure)?.value !== undefined
+      ? mapMeasure(mention.measure, mention.state_update, rawTaskKind === "measure_sum")
+      : undefined;
   const stateVal = stateValue(mention), supersedes = asBoundedId(mention.supersedes_observation_id), slot = catalog.exposure.delivery_slot;
   return {
     observation_id: observationId, task_revision: contract?.task_revision ?? "qa-task-1",

@@ -62,6 +62,7 @@ export function buildRecallPolicy(
     maxResults: request.max_results,
     responseView: request.response_view,
     filters,
+    ...(request.task_evidence?.max_source_bytes === undefined ? {} : { maxTotalTokens: request.task_evidence.max_source_bytes }),
     ...(deliveryPath === undefined ? {} : { deliveryPath })
   });
 }
