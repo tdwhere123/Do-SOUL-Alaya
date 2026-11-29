@@ -22,10 +22,12 @@ import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals } from "./physical-interval-coverage.js";
 import {
   buildExhaustedScopeCertificate,
+  checkObservationReservation,
   createTaskObservationSession,
   type DirectoryClueEntry,
   type TaskObservationPlan
 } from "./task-gap-operator.js";
+import { estimateActionWorkReserve } from "./task-observation-session.js";
 import { mergeExposureRanges } from "./task-gap-routing.js";
 import { navigationSettlement } from "./task-navigation-settlement.js";
 
@@ -165,7 +167,11 @@ export function pickNextObservationAction(
   const settled = new Set(session.settled_action_keys);
   const failed = new Set(session.failed_action_keys);
   const isSettled = navigationSettlement(settled, exposuresByPin, directoryEntries);
-  return plan.gaps.find((gap) => !failed.has(gap.action_key) && !isSettled(gap.legal_action));
+  return plan.gaps.find((gap) =>
+    !failed.has(gap.action_key) &&
+    !isSettled(gap.legal_action) &&
+    checkObservationReservation(session, estimateActionWorkReserve(gap.legal_action)).allowed
+  );
 }
 
 function pinKey(pin: Pick<ScopeInventoryPin, "workspace_id" | "root_id" | "source_version" | "content_digest" | "byte_length">): string {

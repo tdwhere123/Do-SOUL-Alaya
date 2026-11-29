@@ -476,7 +476,7 @@ function prepareMembershipNavigation(context: ProjectionContext) {
       cost,
       requestDigest: context.requestDigest,
       reserveWorkForFraming: framingReserve(targetSlots) + targetSlots * (2 + MEMORY_PAYLOAD_READ_RESERVE) + Math.min(snapshot.values.length, 8) + 16,
-      reserveMemoryBytes: Math.max(32_768, (input.budget.page_budget + 2) * 1024)
+      reserveMemoryBytes: Math.min(Math.max(32_768, (input.budget.page_budget + 2) * 1024), Math.floor(navigationMeter.bytes / 2))
     });
   } finally {
     payload.remainingMemoryBytes = navigationMeter.bytes;

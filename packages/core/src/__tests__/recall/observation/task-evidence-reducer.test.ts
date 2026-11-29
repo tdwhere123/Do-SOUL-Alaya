@@ -1,9 +1,10 @@
-import type { GuardConstraint, PremiseGuardExpr, ScopeCertificate, ScopeExtractionReceipt } from "@do-soul/alaya-protocol";
+import { TaskTemporalRequirementSchema, type GuardConstraint, type PremiseGuardExpr, type ScopeCertificate, type ScopeExtractionReceipt } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
 import {
   admitGroundedDifferenceEdge, admitGroundedEqualityEdge, admitGroundedObservation, computeExtractionCoverageDigest,
   computeInventoryManifestDigest, reduceTaskEvidence, requireHostSpan
 } from "../../../index.js";
+import { evaluateTemporalReading } from "../../../recall/observation/mention-component-contraction.js";
 import {
   baseContract, bruteForceCountOracle, catalogWithSubs, makeClosedCert, makeExposure, mustAdmit, priorGuard
 } from "./task-evidence-fixtures.js";
@@ -418,5 +419,62 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
     expect(puExceeded.certificate_assumptions).toContain("scope_status:open");
     expect(puExceeded.certificate_assumptions).toContain("scope_invalidated:prior_uniqueness_exceeded");
     expect(puExceeded.certificate_assumptions).not.toContain("scope_status:exhausted_under_contract");
+  });
+
+  it("evaluates multi-interval within_window.intervals, disqualifies gaps between intervals, and sums surviving measures", () => {
+    const exp = makeExposure({
+      root_id: "r-multi-win",
+      text: "Jan novel 416 pages. Feb novel 300 pages. Mar novel 440 pages."
+    });
+    const cat = catalogWithSubs(exp, ["Jan novel 416 pages", "Feb novel 300 pages", "Mar novel 440 pages"]);
+    const admitNovel = (id: string, sub: string, pages: number, dayIso: string) => {
+      const spanId = requireHostSpan(cat, sub).span_id;
+      const res = admitGroundedObservation(cat, {
+        observation_id: id, task_revision: "rev-1", root_id: exp.root_id, source_version: exp.source_version,
+        content_digest: exp.content_digest, mention_span_id: spanId, canonical_key: `${id}-novel`,
+        subject_match: "true", category_match: "true", realization_state: "realized_current",
+        measure: { value: pages, unit: "pages", kind: "extensive" },
+        temporal_reading: { kind: "interval", start_iso: `${dayIso}T00:00:00Z`, end_iso: `${dayIso}T23:59:59Z`, time_span_id: spanId }
+      });
+      if (res.status !== "admitted") throw new Error(res.reason);
+      return res.observation;
+    };
+    const janObs = admitNovel("jan-1", "Jan novel 416 pages", 416, "2023-01-10");
+    const febObs = admitNovel("feb-1", "Feb novel 300 pages", 300, "2023-02-14");
+    const marObs = admitNovel("mar-1", "Mar novel 440 pages", 440, "2023-03-20");
+    const multiReq = TaskTemporalRequirementSchema.parse({
+      kind: "within_window",
+      start_iso: "2023-01-01T00:00:00Z",
+      end_iso: "2023-03-31T23:59:59Z",
+      intervals: [
+        { start_iso: "2023-01-01T00:00:00Z", end_iso: "2023-01-31T23:59:59Z" },
+        { start_iso: "2023-03-01T00:00:00Z", end_iso: "2023-03-31T23:59:59Z" }
+      ],
+      interpretation_clock: "2023-04-01T00:00:00Z"
+    });
+    expect(evaluateTemporalReading(janObs.temporal_reading, multiReq)).toBe("within_window");
+    expect(evaluateTemporalReading(febObs.temporal_reading, multiReq)).toBe("outside_window");
+    expect(evaluateTemporalReading(marObs.temporal_reading, multiReq)).toBe("within_window");
+    expect(TaskTemporalRequirementSchema.safeParse({
+      kind: "within_window",
+      start_iso: "2023-01-01T00:00:00Z",
+      end_iso: "2023-03-31T23:59:59Z",
+      intervals: [{ start_iso: "2023-04-01T00:00:00Z", end_iso: "2023-04-10T00:00:00Z" }],
+      interpretation_clock: "2023-04-01T00:00:00Z"
+    }).success).toBe(false);
+
+    const diffJM = admitGroundedDifferenceEdge({
+      edge_id: "d-jm", left_observation_id: "jan-1", right_observation_id: "mar-1", epistemic_status: "structural_exact"
+    }, [janObs, marObs], [cat]);
+    const contract = baseContract({ objective: { kind: "exact_count" }, temporal_requirement: multiReq });
+    const reduction = reduceTaskEvidence({
+      contract,
+      observations: [janObs, febObs, marObs],
+      difference_edges: [diffJM],
+      scope_certificate: makeClosedCert("dom-1", "rev-1", [exp], [janObs, febObs, marObs])
+    });
+    expect(reduction.observed_count_bounds).toMatchObject({ min: 2, max: 2 });
+    expect(reduction.evidence_synthesis.numeric_component_sum).toBe(856);
+    expect(reduction.evidence_synthesis.disqualified_mentions.map((d) => d.observation_id)).toEqual(["feb-1"]);
   });
 });

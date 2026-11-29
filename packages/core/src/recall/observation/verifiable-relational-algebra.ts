@@ -1,9 +1,10 @@
 import {
-  canonicalJson, compareObservationInstants, normalizeObservationInstantToUtc,
+  canonicalJson, normalizeObservationInstantToUtc,
   type PremiseGuardExpr, type TaskContract,
   type GroundedObservation, type PremiseGoal, type RelationalJoinSummary, type SynthesizedComponentSummary, type VariableBindings
 } from "@do-soul/alaya-protocol";
 import { areGuardsJointlySatisfiable, type GuardWorldModel } from "./guard-model.js";
+import { evaluateTemporalReading } from "./mention-component-contraction.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 
@@ -214,9 +215,7 @@ function endpointRows(
       (joinVars.length > 0 || readJoinDomainValue(obs.bindings, "actor") !== undefined ||
         readJoinDomainValue(obs.bindings, "referent") !== undefined) &&
       (contract.temporal_requirement.kind === "any" ||
-        (obs.temporal_reading.kind === "interval" &&
-          compareObservationInstants(contract.temporal_requirement.start_iso, obs.temporal_reading.start_iso) !== 1 &&
-          compareObservationInstants(obs.temporal_reading.end_iso, contract.temporal_requirement.end_iso) !== 1));
+        evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement) === "within_window");
     return witnessed || anchoredCandidate ? [{ obs, bindings: projectBindings(obs.bindings ?? {}, joinVars), interval, witnessed }] : [];
   }));
 }

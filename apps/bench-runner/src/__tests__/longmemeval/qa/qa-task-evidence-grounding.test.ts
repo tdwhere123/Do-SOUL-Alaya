@@ -15,7 +15,13 @@ import {
   mergeDeliveredPassages,
   publicRecallContentText
 } from "../../../runs/qa/qa-public-recall.js";
-import { extractPublicCatalogs, issuedSpanPromptLines } from "../../../runs/qa/qa-task-evidence-catalog.js";
+import {
+  extractFocusedCatalogsForRoots,
+  extractPublicCatalogs,
+  focusedSpanPromptLines,
+  issuedSpanPromptLines
+} from "../../../runs/qa/qa-task-evidence-catalog.js";
+import { admitGroundingProposal } from "../../../runs/qa/qa-task-evidence-admission.js";
 import { runGroundedTaskEvidenceRecall } from "../../../runs/qa/qa-task-evidence-grounding.js";
 import { scoreLongMemEvalQaIfRequested } from "../../../datasets/longmemeval/runner/question/runner-question-delivery.js";
 import { prepareSourceRecordLexicalIndex } from "../../harness/recall/source-records-worker-fixture.js";
@@ -1055,5 +1061,117 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     });
     // C5 from proposal.mentions is expanded first, followed by [1, 2, 3, 4] up to maxAdj=5.
     expect(openedRoots).toEqual(["root-5", "root-1", "root-2", "root-3", "root-4"]);
+  });
+
+  it("applies all 6 admitGroundingProposal fixes and splits focused speaker-isolated UTF-8 sub-fragments without byte gaps", () => {
+    const multiTurn =
+      "User: Maya: I work out on Tuesdays and Thursdays, finished a 416-page novel, and bought a 1/72 B-29 bomber kit.\n" +
+      "Assistant: Try adding a Sunday stretch!\n" +
+      "User: Also, I plan to paint next week.";
+    const recall = {
+      delivery_id: "del-focused",
+      results: [
+        {
+          object_kind: "source_evidence",
+          payload_available: true,
+          content_preview: multiTurn,
+          speaker: "user",
+          source_time: { kind: "known", at: "2023-03-15T10:00:00.000Z" },
+          target: {
+            kind: "source_evidence",
+            workspace_id: "ws-qa",
+            root_kind: "source_record",
+            root_id: "root-multi",
+            source_version: "v1",
+            content_digest: DIGEST,
+            evidence_object_id: null,
+            span: { content_start: 0, content_end: Buffer.byteLength(multiTurn, "utf8"), content_complete: true, original_complete: true }
+          }
+        },
+        {
+          object_kind: "source_evidence",
+          payload_available: true,
+          content_preview: "User: Distractor root",
+          source_time: { kind: "known", at: "2023-01-01T10:00:00.000Z" },
+          target: {
+            kind: "source_evidence",
+            workspace_id: "ws-qa",
+            root_kind: "source_record",
+            root_id: "root-skip",
+            source_version: "v1",
+            content_digest: `sha256:${"c".repeat(64)}`,
+            evidence_object_id: null,
+            span: { content_start: 0, content_end: 21, content_complete: true, original_complete: true }
+          }
+        }
+      ]
+    };
+
+    const focused = extractFocusedCatalogsForRoots([recall], "ws-qa", new Set(["root-multi"]));
+    expect(focused.catalogs).toHaveLength(3);
+    expect(focused.catalogs.map((c) => c.exposure.turn_attribution?.speaker)).toEqual(["Maya", "Assistant", "user"]);
+    expect(focused.catalogs[0]!.exposure.end_byte).toBe(focused.catalogs[1]!.exposure.start_byte);
+    expect(focused.catalogs[1]!.exposure.end_byte).toBe(focused.catalogs[2]!.exposure.start_byte);
+    expect(focused.catalogs[2]!.exposure.end_byte).toBe(Buffer.byteLength(multiTurn, "utf8"));
+    const spanLines = focusedSpanPromptLines(focused.catalogs, Date.UTC(2023, 2, 22));
+    expect(spanLines[0]).toContain("delta_days=7d_before_current");
+
+    const admission = admitGroundingProposal({
+      contract: {
+        task_kind: "count",
+        identity_sort: "weekday_slot",
+        subject_requirement: "attributed_match",
+        include_planned: false,
+        time_windows: [
+          { start_iso: "2023-01-01", end_iso: "2023-01-31" },
+          { start_iso: "2023-03-01", end_iso: "2023-03-31" }
+        ]
+      },
+      mentions: [
+        { observation_id: "w-tue", span_id: "C1:S1", binding_key: "workout", realization: "habitual", bindings: { weekday: 2 }, holder_binding: "self_user" },
+        { observation_id: "w-thu", span_id: "C1:S1", binding_key: "workout", realization: "habitual", bindings: { weekday: 4 }, holder_binding: "self_user" },
+        { observation_id: "m-kit", span_id: "C1:S1", binding_key: "1/72 B-29 bomber", holder_binding: "self_user", measure: { value: 416, unit: "Pages", extensive: true }, state_update: { attribute_key: "novel" } },
+        { observation_id: "m-dup1", span_id: "C1:S1", binding_key: "adopt-1", holder_binding: "self_user" },
+        { observation_id: "m-dup2", span_id: "C1:S1", binding_key: "adopt-1", holder_binding: "self_user" },
+        { observation_id: "m-asst", span_id: "C2:S1", binding_key: "Sunday stretch", holder_binding: "assistant" },
+        { observation_id: "m-plan", span_id: "C3:S1", binding_key: "paint plan", realization: "planned_or_intended", holder_binding: "self_user" }
+      ],
+      equality_edges: [],
+      difference_edges: []
+    }, focused, "How many days/items?", "2023/05/30 (Tue) 19:21");
+
+    expect(admission.contract?.allowed_realization_states).toEqual(["realized_current", "realized_historical"]);
+    expect(admission.contract?.identity_sort).toEqual({ kind: "recurrence_slot", projection: "weekday" });
+    expect(admission.contract?.temporal_requirement).toMatchObject({
+      kind: "within_window",
+      interpretation_clock: "2023-05-30T19:21:00Z"
+    });
+    if (admission.contract?.temporal_requirement.kind === "within_window") {
+      expect(admission.contract.temporal_requirement.intervals).toHaveLength(2);
+    }
+    // w-tue & w-thu kept on same span; m-dup2 deduped against m-dup1; m-kit got slugged key + normalized extensive measure without state_key
+    expect(admission.observations.map((o) => o.observation_id)).toEqual(["w-tue", "w-thu", "m-kit", "m-dup1", "m-asst", "m-plan"]);
+    expect(admission.observations.find((o) => o.observation_id === "w-tue")?.realization_state).toBe("realized_current");
+    expect(admission.observations.find((o) => o.observation_id === "w-tue")?.bindings).toMatchObject({ weekday: "2" });
+    expect(admission.observations.find((o) => o.observation_id === "m-kit")?.canonical_key).toBe("1/72-b-29-bomber");
+    expect(admission.observations.find((o) => o.observation_id === "m-kit")?.measure).toEqual({ value: 416, unit: "pages", kind: "extensive" });
+    expect(admission.observations.find((o) => o.observation_id === "m-asst")?.subject_match).toBe("false");
+
+    // holder_item_class & premise_goals output_vars clearing on bridge goals
+    const joinAdmission = admitGroundingProposal({
+      contract: {
+        task_kind: "open_qa",
+        identity_sort: "holder_item_class",
+        required_holders: ["P", "Q"],
+        premise_goals: [
+          { goal_id: "g1", join_vars: ["venue"], output_vars: ["date"] },
+          { goal_id: "g2", join_vars: ["venue"], output_vars: ["date"] }
+        ]
+      },
+      mentions: [], equality_edges: [], difference_edges: []
+    }, focused, "When was the deadline?");
+    expect(joinAdmission.contract?.identity_sort).toEqual({ kind: "holder_item_class", holders: ["P", "Q"] });
+    expect(joinAdmission.contract?.premise_goals?.[0]?.output_vars).toBeUndefined();
+    expect(joinAdmission.contract?.premise_goals?.[1]?.output_vars).toEqual(["date"]);
   });
 });

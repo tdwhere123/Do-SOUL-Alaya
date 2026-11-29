@@ -133,10 +133,28 @@ export const TaskTemporalRequirementSchema = z.discriminatedUnion("kind", [
     kind: z.literal("within_window"),
     start_iso: ObservationInstantStringSchema,
     end_iso: ObservationInstantStringSchema,
+    intervals: z.array(z.object({
+      start_iso: ObservationInstantStringSchema,
+      end_iso: ObservationInstantStringSchema
+    }).strict()).min(1).max(16).readonly().optional(),
     interpretation_clock: NonEmptyStringSchema.max(128)
   }).strict().superRefine((value, ctx) => {
     const cmp = compareObservationInstants(value.start_iso, value.end_iso);
     if (cmp === undefined || cmp > 0) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "start_iso must be <= end_iso", path: ["end_iso"] });
+    for (const [idx, iv] of (value.intervals ?? []).entries()) {
+      const ivCmp = compareObservationInstants(iv.start_iso, iv.end_iso);
+      if (ivCmp === undefined || ivCmp > 0) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "interval start_iso must be <= end_iso", path: ["intervals", idx, "end_iso"] });
+      }
+      const startBounds = compareObservationInstants(iv.start_iso, value.start_iso);
+      if (startBounds === undefined || startBounds < 0) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "interval start_iso must be >= outer start_iso", path: ["intervals", idx, "start_iso"] });
+      }
+      const endBounds = compareObservationInstants(iv.end_iso, value.end_iso);
+      if (endBounds === undefined || endBounds > 0) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "interval end_iso must be <= outer end_iso", path: ["intervals", idx, "end_iso"] });
+      }
+    }
   })
 ]);
 export type TaskTemporalRequirement = z.infer<typeof TaskTemporalRequirementSchema>;

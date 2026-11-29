@@ -7,7 +7,6 @@ import {
   renderPassageRecallText,
   type BoundedActiveConstraintsResult,
   type DeliveryStageTimingsMs,
-  type GapLegalAction,
   type IndexEntry,
   type InformationIndex,
   type PackCandidatePassage,
@@ -23,6 +22,7 @@ import type { ContainerInventoryManifest, ObserverMemberIndexSurface } from "../
 import { verifyDecodedDeliveryWithPlan, type VerifiedDecodedDelivery } from "../observation/delivery-receipt-verifier.js";
 import { selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { advanceTaskObservationSession, checkObservationReservation } from "../observation/task-gap-operator.js";
+import { estimateActionWorkReserve } from "../observation/task-observation-session.js";
 import {
   buildVerifiedContainerScopeCertificate,
   collectCandidateObligationIds,
@@ -34,7 +34,7 @@ import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execu
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
 import { passageEnrichmentRowCharge } from "./passage-match-budget.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, discardPreparedIndexState, previewPreparedIndexContinuation, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
+import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, discardPreparedIndexState, preparedFieldRetentionBytes, previewPreparedIndexContinuation, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, framingReserve, pageResourceRefusal } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
@@ -236,12 +236,33 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       restoreCheckpoint(initialCheckpoint, false);
       latestEval = runEval();
     } else {
+      const prevRetained = preparedFieldRetentionBytes(initialIndex);
       const transferred = transferPreparedIndexStateWithRollback(initialIndex, currentIndex);
-      currentIndex = transferred.index;
-      latestEval = runEval();
-      if (!latestEval.receipt.within_wire_budget) {
+      const retentionDelta = Math.max(0, preparedFieldRetentionBytes(transferred.index) - prevRetained);
+      const snap = cost.snapshot();
+      const fitsMemory = snap.native_bytes + snap.charged_retained_bytes + retentionDelta <= input.budget.memory_bytes;
+      const trialEval = evaluateCandidateDelivery(
+        transferred.index,
+        currentPreviews,
+        currentMetadata,
+        currentEnrichment,
+        currentSurface,
+        selectedRootIds,
+        selectionDiagnostics?.candidate_count ?? transferred.index.entries.length,
+        selectionDiagnostics,
+        true,
+        undefined,
+        retentionDelta > 0 ? { extraWorkUnits: 0, extraMemoryBytes: retentionDelta, minStageMs: 0 } : undefined
+      );
+      if (!fitsMemory || !trialEval.receipt.within_wire_budget) {
         transferred.rollback();
         restoreCheckpoint(initialCheckpoint, false);
+        latestEval = runEval();
+      } else {
+        if (retentionDelta > 0) {
+          cost.add("index", { charged_retained_bytes: retentionDelta });
+        }
+        currentIndex = transferred.index;
         latestEval = runEval();
       }
     }
@@ -331,10 +352,6 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
     }
   }).receipt;
   return reconcileAttachedReceiptWireBudget(payload, baseReceipt, params.maxEncodedBytes);
-}
-
-function estimateActionWorkReserve(action: GapLegalAction): number {
-  return action.kind === "bridge_recall" ? 2 : 1;
 }
 
 function queryContainerManifest(

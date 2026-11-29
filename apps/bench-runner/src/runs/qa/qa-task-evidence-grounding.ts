@@ -6,13 +6,15 @@ import {
   type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
+import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
 import {
   asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectResponseRows, publicRecallContentText,
   recallOffersTaskEvidenceSurface, rowHasSourceEvidencePin, sourceTargetOf
 } from "./qa-public-recall.js";
-import { admitGroundingProposal, buildCallerTaskEvidence } from "./qa-task-evidence-admission.js";
+import { admitGroundingProposal, buildCallerTaskEvidence, type GroundingAdmission } from "./qa-task-evidence-admission.js";
 import {
-  catalogSliceKey, deduplicateHostSpanCatalogs, extractCatalogListFromResponse,
+  catalogSliceKey, deduplicateHostSpanCatalogs, extractCatalogListFromResponse, extractFocusedCatalogsForRoots,
+  focusedExtractionSystemPrompt, focusedExtractionUserPrompt, focusedSpanPromptLines,
   groundingSystemPrompt, groundingUserPrompt, indexGroundingCatalogs, issuedSpanPromptLines,
   parseGroundingProposal, publicDirectorySummary, type GroundingCatalogs, type GroundingProposal
 } from "./qa-task-evidence-catalog.js";
@@ -81,6 +83,25 @@ export function shouldRunTaskEvidenceGrounding(input: {
   readonly initialRecall: unknown;
 }): boolean {
   return input.qaChat !== undefined && input.runFollowupRecall !== undefined && recallOffersTaskEvidenceSurface(input.initialRecall);
+}
+
+export async function runFocusedTaskEvidenceExtraction(input: {
+  readonly question: string; readonly questionDate?: string; readonly responses: readonly unknown[];
+  readonly convergedRootIds: ReadonlySet<string>; readonly workspaceId?: string; readonly chat: QaChatFn;
+}): Promise<{ readonly admission: GroundingAdmission; readonly exposures: readonly SourceExposureDescriptor[]; readonly issuedSpans: number; readonly parseStatus: "ok" | "unparseable" | "skipped" }> {
+  const workspaceId = input.workspaceId ?? input.responses.map(publicWorkspaceId).find((w) => w !== undefined);
+  const catalogs = extractFocusedCatalogsForRoots(input.responses, workspaceId, input.convergedRootIds);
+  const issuedSpans = catalogs.catalogs.reduce((sum, cat) => sum + cat.spans.length, 0);
+  const exposures = catalogs.catalogs.map((cat) => cat.exposure);
+  const empty: GroundingAdmission = { contract: undefined, observations: [], equality_edges: [], difference_edges: [], rejectedMentions: 0 };
+  if (catalogs.catalogs.length === 0) return { admission: empty, exposures: [], issuedSpans: 0, parseStatus: "skipped" };
+  const spanLines = focusedSpanPromptLines(catalogs.catalogs, parseUtcCalendarDayMs(input.questionDate));
+  const proposal = parseGroundingProposal(await input.chat(
+    focusedExtractionSystemPrompt(),
+    focusedExtractionUserPrompt({ question: input.question, questionDate: input.questionDate, spanLines })
+  ));
+  if (proposal === undefined) return { admission: empty, exposures, issuedSpans, parseStatus: "unparseable" };
+  return { admission: admitGroundingProposal(proposal, catalogs, input.question, input.questionDate), exposures, issuedSpans, parseStatus: "ok" };
 }
 
 export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceRecallInput): Promise<GroundedTaskEvidenceRecall> {

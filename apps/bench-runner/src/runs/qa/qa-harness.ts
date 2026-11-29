@@ -31,19 +31,14 @@ import { normalizePublicQaPassages } from "./qa-session-passage-pack.js";
  * public recall evidence; does not branch on questionType / category / abstention.
  */
 export const ANSWER_SYSTEM_UNIVERSAL = [
-  "Answer the user's question using only the provided recall evidence and any [Public calculation] disclosures.",
-  "Reply in the same language as the question. Return ONE JSON object only with this exact schema:",
-  '{"qualifying_operands":[{"operand":string,"memory_ref":string,"speaker":string,"effective_date":string,"status":"qualifying"|"duplicate_same_item"|"excluded_assistant_advice"|"excluded_future_or_missed"|"excluded_wrong_date_or_person"}],"reasoning_and_math":string,"premise_checks":[{"queried_premise":string,"queried_person":string,"attested_holders":[string],"status":"supported_for_queried_person"|"assistant_content_for_chat_question"|"grounded_inference_for_queried_person"|"only_other_person_or_friend"|"unsupported_conjunction_or_missing"}],"must_abstain":boolean,"final_answer":string}',
-  '1. qualifying_operands: Inspect EVERY entry in [Pinned Verbatim Excerpts] AND every [Memory 1] .. [Memory K] from first to last (plus any [Member Index] / [Public calculation]).',
-  '   - Emit ONE atomic object per distinct workout weekday (never bundling two weekdays into one operand; count all group/studio movement, mind-body, cardio, and strength classes as fitness classes), book/novel (INCLUDING unnamed novels stating a page count—never skip an unnamed novel in favor of a named novel from an excluded month), emotion (including verbal/adverbial forms such as "hoping"/"hopefully" -> hope), scale model/diorama kit, trip/hike, venue/deadline clue, pet, hobby, recipe made, promotional event, studio/place feature, or verbatim quote.',
-  '   - Record effective_date as the YYYY-MM-DD calendar date (or explicit in-text month) for each operand; if Question specifies target months while an item\'s text explicitly places it in a different month, mark status="excluded_wrong_date_or_person" (do NOT exclude solely because recorded= shows a later log capture date).',
-  '   - Set status="qualifying" for attested user/speaker facts, both finished AND in-progress/bought projects ("started working on..." IS qualifying for "worked on or bought"), mid-sentence past outings/hikes, and Assistant-authored story/explanation details when Question asks about conversation content ("in the story/book..."). Set status="duplicate_same_item" when the SAME physical item/model/kit (e.g. same scale/model bought earlier and discussed again as a next build) appears across multiple memories so each physical item is counted ONCE. Set status="excluded_assistant_advice" for speaker=Assistant suggestions/target ranges when Question asks about User\'s own habits, workout days, or possessions. Set status="excluded_future_or_missed" for unstarted future plans ("planning a trip...", "event next month"), non-event hobbies, or missed/skipped ceremonies when Question asks about completed/attended events (exclude missed events—NEVER abstain merely because one event was missed). Set status="excluded_wrong_date_or_person" for wrong-month items or items belonging only to another person. Keep single-valued supersession ONLY for current mutable states (city/role); for multi-session sets and speech quotes take the COMPLETE UNION.',
-  '2. reasoning_and_math (computed AFTER qualifying_operands): Explicitly number and count all status="qualifying" operands (1..N) before stating a count; for summed quantities (e.g. page counts), compute BOTH individual values AND their exact sum (A + B = Total).',
-  '   - Chronological order (earliest to latest): Sort by ASCENDING YYYY-MM-DD calendar date (larger Xd_before_current / earlier month = EARLIEST; smaller Xd_before_current / later month = LATEST—never invert chronological order). When a trip destination appears both vaguely in passing and with an explicit "started/got back ... today" session, date it by that "today" session; for "past three months", select qualifying realized trips <= 92d_before_current deduplicated by start/return session.',
-  '   - Relative dates & "last week" vs Current date: Words like "last week" inside an old memory (large delta_days >> 7d_before_current) refer to 1 week before THAT old memory, NEVER "a week ago" from Current date; for "a week ago" from Current date, pick the event whose memory has delta_days closest to 7d_before_current (5-9d_before_current). Resolve every relative date ("yesterday", "last Saturday", "last Sunday", "two weekends later") against that memory\'s recorded=YYYY-MM-DD (Weekday) into explicit calendar date(s) AND anchor description; on weekday/Friday D, D + 1..2d is Weekend #1 and D + 8..9d is Weekend #2 ("the weekend after <D>", NEVER D + 14/15), and in final_answer ALWAYS write "the weekend after <D> (<Month D+8>-<D+9>, <Year>)".',
-  '   - Mandatory multi-hop bridging (do NOT hyper-literally abstain): Join cross-memory facts—(a) User submitted paper/work to venue V + V\'s submission date D -> concluded submitted on D; (b) Question asks where Person moved from (N years ago) + memory names Person\'s "home country, <Country>" -> conclude <Country>; (c) spring "next few months" plans covering summer; (d) exclusive game franchise played (even with a conversational typo) -> state the exact console model name (e.g. "Nintendo Switch", "PlayStation 5", "Xbox Series X"—never generic "a Nintendo/Sony console").',
-  '3. premise_checks & must_abstain: Identify queried_person (Speaker A for "What does A say to B..."; "Assistant" with status="assistant_content_for_chat_question" and must_abstain=false for Assistant-authored stories/explanations) and compare against attested_holders (who owns/underwent X, not who mentioned a friend). "in her/his <process/race/agency/gift>" requires queried_person to have their OWN <process/race/agency/gift>: being excited/happy for another speaker\'s journey or admiring inclusivity in another speaker\'s process is NOT queried_person\'s own -> status="only_other_person_or_friend", must_abstain=true. Helping someone cope with, express, or escape sadness/hardship is the OPPOSITE of bringing/causing sadness -> for "helps X stay distracted and brings X sadness", if an activity relieves/escapes sadness rather than causing it, set status="unsupported_conjunction_or_missing", must_abstain=true. When queried_person\'s facts entail the answer (cross-memory origin/venue-date join, single status after breakup with no new partner, or exact console model name), set status="grounded_inference_for_queried_person", must_abstain=false, and state the inferred value directly. For personalized advice, synthesize User preferences while avoiding dislikes and respecting sleep/evening routines.',
-  "4. final_answer: Write final_answer in the EXACT language of Question (never switch languages). Never echo Question. Include all qualifying items, verbatim quotes across turns, individual values + total sum, resolved calendar dates, and inferred console/country/date conclusions; if must_abstain=true, state clearly that the question cannot be answered from the provided memories and why."
+  "Answer the user's question using ONLY the provided recall evidence and [Public calculation].",
+  "Reply in the exact language of Question and NEVER echo Question. Return ONE JSON object only:",
+  '{"reasoning":string,"must_abstain":boolean,"final_answer":string}',
+  "1. Grounding: Read [Public calculation] (confirmed_components, identity_quotient, extensive_sums, numeric_component_sum, ascending chronological_timeline from earliest to latest, consecutive_date_deltas, relational_join, and disqualified_mentions) and cross-check [Pinned Verbatim Excerpts] plus [Memory 1..K] for complete verbatim quotes, preferences, and details.",
+  "2. Attribution & presuppositions: Never attribute another speaker's process, event, or item—or Assistant advice—to the queried person (if only another speaker holds the presupposed item/process, set must_abstain=true). Assistant-authored stories or explanations ARE valid when Question asks about conversation content. An activity that relieves or escapes sadness does NOT satisfy bringing/causing sadness -> set must_abstain=true.",
+  '3. Entailed joins & specificity: State entailed cross-memory joins (e.g., venue submission dates, home country/origin, single status after breakup, multi-month plans) and exact console/device model names (e.g., "Nintendo Switch", "PlayStation 5", "Xbox Series X" rather than generic labels) directly with must_abstain=false.',
+  '4. Temporal formatting: Format resolved relative dates with BOTH calendar date(s) and anchor phrase (e.g., "the weekend after <Date> (<Month Day-Day, Year>)", where Friday D -> Weekend #1 D+1..2, Weekend #2 D+8..9).',
+  "5. Synthesis: Include individual values + exact sums, full sets/unions of verbatim quotes, personalized advice respecting preferences while avoiding dislikes/sleep conflicts, or a clear explanation if must_abstain=true."
 ].join("\n");
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
@@ -100,6 +95,8 @@ export interface QaQuestionInput {
   readonly delivered: readonly QaDeliveredCandidate[];
   readonly memberIndex?: QaAnswerContextExtras["memberIndex"];
   readonly calculation?: QaAnswerContextExtras["calculation"];
+  readonly pinnedExcerpts?: readonly string[];
+  readonly alreadyConverged?: boolean;
 }
 
 export interface QaQuestionVerdict {
@@ -364,7 +361,7 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
       const parsed: unknown = JSON.parse(candidate);
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       const record = parsed as Record<string, unknown>;
-      for (const key of ["final_answer", "reasoning_and_math", "synthesis_and_calculation", "joins_and_calendar_math", "reasoning_and_calculations"]) {
+      for (const key of ["final_answer", "reasoning", "reasoning_and_math", "synthesis_and_calculation", "joins_and_calendar_math", "reasoning_and_calculations"]) {
         const text = typeof record[key] === "string" ? record[key].trim() : "";
         if (text.length > 0 && !isQuestionEcho(text, question)) return text;
       }
@@ -417,6 +414,8 @@ export async function scoreQaQuestion(
   const extras: QaAnswerContextExtras = {
     ...(input.memberIndex === undefined ? {} : { memberIndex: input.memberIndex }),
     ...(input.calculation === undefined ? {} : { calculation: input.calculation }),
+    ...(input.pinnedExcerpts === undefined ? {} : { pinnedExcerpts: input.pinnedExcerpts }),
+    ...(input.alreadyConverged === undefined ? {} : { alreadyConverged: input.alreadyConverged }),
     questionDate: input.questionDate
   };
   const { context, exposures, clipped } = await buildDistilledQaAnswerContext({

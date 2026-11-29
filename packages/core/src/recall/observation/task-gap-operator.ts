@@ -1,12 +1,13 @@
 import {
   GapLegalActionSchema, TaskContractSchema, TaskExecutionStatusSchema, TaskObservationGapSchema,
-  canonicalJson, compareObservationInstants,
+  canonicalJson,
   type GapLegalAction, type GroundedEqualityEdge, type GroundedObservation, type MissingDistinction,
   type ObservationReadTarget,
   type SemanticStatus, type SourceExposureDescriptor, type SourceSemanticResourceLedger, type TaskContract,
   type TaskEvidenceReduction, type TaskExecutionStatus, type TaskExecutionStopReason, type TaskObservationGap, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
+import { evaluateTemporalReading } from "./mention-component-contraction.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { navigationSettlement } from "./task-navigation-settlement.js";
 import { scoreOperandActions, UNREAD_DISAGREEMENT, type ObservationOpportunity } from "./task-operand-actions.js";
@@ -93,9 +94,16 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
   input.meter?.charge(input.observations.length + (input.directory_entries?.length ?? 0) + 1, 256, "task observation planning");
   const unaddressableClues: UnaddressableClue[] = [];
   const gaps = reduction.semantic_status === "partial_with_bounds" ? planUnsettledActions(input, contract, session, actionCost, unaddressableClues) : [];
+  const settled = new Set(session.settled_action_keys);
+  const failed = new Set(session.failed_action_keys);
+  const isSettled = navigationSettlement(settled, groupBy(input.exposures, versionedPinKey), input.directory_entries ?? []);
+  const executableGaps = gaps.filter((g) => !failed.has(g.action_key) && !isSettled(g.legal_action));
+  const minRequiredReserve = executableGaps.length > 0
+    ? Math.min(...executableGaps.map((g) => (g.legal_action.kind === "bridge_recall" ? Math.max(actionCost, 2) : actionCost)))
+    : actionCost;
   const unresolved = reduction.semantic_status !== "certified_complete" && (
-    reduction.conflicts.length > 0 || reduction.scope_status === "open" || reduction.operand_gaps.length > 0 || gaps.length > 0);
-  const status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, actionCost, unresolved));
+    reduction.conflicts.length > 0 || reduction.scope_status === "open" || reduction.operand_gaps.length > 0 || executableGaps.length > 0);
+  const status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, executableGaps, minRequiredReserve, unresolved));
   const stopReason = status === "action_available" ? null : status !== "action_exhausted" ? status
     : !unresolved ? "no_unresolved_gaps" : session.settled_action_keys.length === 0 ? "no_distinguishing_actions" : "action_exhausted";
   return {
@@ -320,8 +328,7 @@ function hasDatedCounterpart(
   }
   const req = contract.temporal_requirement;
   const inWin = (tr: Extract<GroundedObservation["temporal_reading"], { kind: "interval" }>): boolean =>
-    req.kind !== "within_window" || ((compareObservationInstants(tr.start_iso, req.start_iso) ?? -1) >= 0 &&
-      (compareObservationInstants(tr.end_iso, req.end_iso) ?? 1) <= 0);
+    req.kind !== "within_window" || evaluateTemporalReading(tr, req) === "within_window";
   return observations.some((other) => other.observation_id !== obs.observation_id && other.temporal_reading.kind === "interval" &&
     other.subject_match !== "false" && other.category_match !== "false" &&
     (linked.has(other.observation_id) || (
@@ -351,16 +358,19 @@ function extractObservationAnchorTokens(
 
 function resolveExecutionStatus(
   session: TaskObservationSession,
-  gaps: readonly TaskObservationGap[],
-  actionCostEstimate: number,
+  executableGaps: readonly TaskObservationGap[],
+  minRequiredReserve: number,
   unresolved: boolean
 ): TaskExecutionStatus {
   if (session.cancelled) return "cancelled";
   if (session.last_read_failed) return "read_failed";
-  if (unresolved && (session.remaining_steps === 0 || !checkObservationReservation(session, actionCostEstimate).allowed)) {
+  if (executableGaps.length > 0 && !checkObservationReservation(session, minRequiredReserve).allowed) {
     return "budget_exhausted";
   }
-  if (gaps.length === 0) return "action_exhausted";
+  if (unresolved && (session.remaining_steps === 0 || !checkObservationReservation(session, minRequiredReserve).allowed)) {
+    return "budget_exhausted";
+  }
+  if (executableGaps.length === 0) return "action_exhausted";
   return "action_available";
 }
 function dedupeUnaddressable(clues: readonly UnaddressableClue[]): readonly UnaddressableClue[] {

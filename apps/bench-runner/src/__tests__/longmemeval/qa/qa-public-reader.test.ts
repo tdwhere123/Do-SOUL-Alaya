@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ANSWER_SYSTEM_UNIVERSAL,
   buildAnswerPrompt,
@@ -14,7 +14,7 @@ import {
   publicRecallReaderExtras,
   readPublicCalculationDisclosure
 } from "../../../runs/qa/qa-answer-context.js";
-import { buildDistilledQaAnswerContext, buildBridgeEntityHint, parseMapBatchHits } from "../../../runs/qa/qa-chunked-reader.js";
+import { buildDistilledQaAnswerContext, buildBridgeEntityHint, convergeQaCandidates, parseMapBatchHits } from "../../../runs/qa/qa-chunked-reader.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 
 function fakeChat(replies: readonly string[]): {
@@ -880,5 +880,67 @@ describe("chunked map-reduce reader", () => {
     expect(pinnedLines[1]).toContain('speaker=Assistant]: "Assistant: Here is a brief summary of your previous notes."');
     expect(pinnedLines[4]).toContain('Memory 5 | recorded=2023-05-10T10:00:00.000Z (2023-05-10 Wed) | delta_days=22d_before_current | speaker=Sam]: "User: Sam: Any fun plans for the summer?"');
     expect(pinnedLines[5]).toContain('Memory 6 | recorded=2023-05-10T10:05:00.000Z (2023-05-10 Wed) | delta_days=22d_before_current | speaker=Maya]: "User: Maya: Yes! I am heading to Oregon for a ten-day coastal camping trip."');
+  });
+
+  it("renders identity_quotient, confirmed_components, and relational_join in [Public calculation] while omitting abstention_guard, and extracts CJK bridge entity hints", async () => {
+    const receipt = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          confirmed_component_count: 2,
+          candidate_unknown_component_count: 0,
+          abstention_guard: "grounded_evidence_present",
+          identity_quotient: {
+            sort: "holder_item_class",
+            observed_count_range: [2, 2],
+            witnessed: [{ key: "P:art", observation_ids: ["o1"] }, { key: "Q:tea", observation_ids: ["o2"] }]
+          },
+          confirmed_components: [{
+            component_id: "C1", canonical_key: "venue-deadline", speaker: "Maya",
+            effective_iso: "2023-05-08T10:00:00.000Z", bindings: { venue: "neurips", date: "2023-05-17" },
+            representative_quote: "NeurIPS submission deadline is May 17."
+          }],
+          relational_join: {
+            joined_bindings: [{ venue: "neurips" }],
+            goal_pair_day_delta: 9,
+            goal_pair_day_range: [9, 9]
+          }
+        }
+      }
+    });
+    expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=holder_item_class range=[2, 2] witnessed=[P:art, Q:tea]");
+    expect(receipt.context).toContain("evidence_synthesis.confirmed_components:");
+    expect(receipt.context).toContain('bindings=venue=neurips,date=2023-05-17]: "NeurIPS submission deadline is May 17."');
+    expect(receipt.context).toContain('evidence_synthesis.relational_join.joined_bindings=[{"venue":"neurips"}]');
+    expect(receipt.context).toContain('evidence_synthesis.relational_join.witnessed_outputs=[{"venue":"neurips","date":"2023-05-17"}]');
+    expect(receipt.context).toContain("evidence_synthesis.relational_join.goal_pair_day_delta=9");
+    expect(receipt.context).not.toContain("abstention_guard");
+
+    const zhHint = buildBridgeEntityHint(
+      [{ objectId: "zh-1", content: "用户昨天在东京大学参加了人工智能研讨会。" }],
+      "研讨会在哪里举行？"
+    );
+    expect(zhHint.length).toBeGreaterThan(0);
+    expect(zhHint).toContain("东京");
+
+    const mapChat = vi.fn(async () => JSON.stringify({ hits: [{ handle: "B1", quote: "Passage 1", reason: "hit" }] }));
+    const large = Array.from({ length: 18 }, (_, i) => ({
+      objectId: `cv-${i + 1}`,
+      content: `Passage ${i + 1} with detail`,
+      eventDate: `2023-05-${String(i + 1).padStart(2, "0")}T10:00:00.000Z`
+    }));
+    const converged = await convergeQaCandidates({ delivered: large, question: "Which passage?", questionDate: "2023-06-01", chat: mapChat });
+    expect(converged.mapInvoked).toBe(true);
+    const mapCallsBefore = mapChat.mock.calls.length;
+    const reused = await buildDistilledQaAnswerContext({
+      delivered: converged.candidates,
+      extras: { alreadyConverged: true, pinnedExcerpts: converged.pinnedExcerpts },
+      question: "Which passage?",
+      questionDate: "2023-06-01",
+      chat: mapChat
+    });
+    expect(mapChat.mock.calls.length).toBe(mapCallsBefore);
+    expect(reused.context).toContain("[Pinned Verbatim Excerpts]");
   });
 });

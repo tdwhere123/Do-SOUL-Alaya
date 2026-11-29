@@ -8,6 +8,7 @@ import {
   planTaskObservations, reduceTaskEvidence, requireHostSpan,
   selectJointIntervalUnionPack, thresholdCountingStateCount, verifyDecodedDeliveryEvidence
 } from "../../../index.js";
+import { pickNextObservationAction } from "../../../recall/observation/task-observation-loop.js";
 import { admitObs, catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 function explicitBrzozowskiCount(n: number, k: number, h: number): number {
@@ -818,5 +819,43 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     if (clubRes.status !== "admitted") throw new Error(clubRes.reason);
     const wContract: TaskContract = { ...contractFor({ kind: "exact_count" }), temporal_requirement: { kind: "within_window", start_iso: "2023-05-01T00:00:00Z", end_iso: "2023-05-31T23:59:59Z", interpretation_clock: "2023-05-31T23:59:59Z" } };
     expect(planTaskObservations({ contract: wContract, reduction: reduceTaskEvidence({ contract: wContract, observations: [famObs, clubRes.observation] }), observations: [famObs, clubRes.observation], exposures: [famExp, clubExp] }).gaps.some((g) => g.missing_distinction === "temporal_qualification")).toBe(true);
+  });
+
+  it("reports budget_exhausted when only a 2-unit bridge_recall exists under 1-unit remaining budget, and skips unreservable bridge_recall in favor of 1-unit local gaps", () => {
+    const exp = makeExp("r-br1", "caroline mentioned something important", "del-br1", "R01");
+    const cat = catWith(exp, ["something important"]);
+    const obsRes = admitGroundedObservation(cat, {
+      observation_id: "obs-br1", task_revision: "rev-plan", root_id: exp.root_id,
+      source_version: exp.source_version, content_digest: exp.content_digest,
+      mention_span_id: requireHostSpan(cat, "something important").span_id,
+      canonical_key: "caroline", compatibility_keys: ["home-country"],
+      subject_match: "true", category_match: "unknown", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }
+    });
+    if (obsRes.status !== "admitted") throw new Error(obsRes.reason);
+    const contract: TaskContract = { ...contractFor({ kind: "exact_count" }), query_tokens: ["caroline"] };
+    const reduction = reduceTaskEvidence({ contract, observations: [obsRes.observation], exposures: [exp] });
+
+    const oneUnitSession = createTaskObservationSession({ total_budget: 1, max_steps: 3 });
+    const bridgeOnlyPlan = planTaskObservations({
+      contract, reduction, observations: [obsRes.observation], exposures: [exp], session: oneUnitSession
+    });
+    expect(bridgeOnlyPlan.gaps.every((g) => g.legal_action.kind === "bridge_recall")).toBe(true);
+    expect(bridgeOnlyPlan.execution_status).toBe("budget_exhausted");
+    expect(bridgeOnlyPlan.execution_stop_reason).toBe("budget_exhausted");
+
+    const fillers = Array.from({ length: 4 }, (_, i) => makeExp(`r-brf-${i}`, `caroline chat ${i}`, `del-brf-${i}`, `BF${i}`));
+    const dir = [
+      { label: "D-car", delivery_id: "del-dcar", line: "caroline hobby update" },
+      { label: "D-other", delivery_id: "del-doth", line: "unrelated weather note" }
+    ];
+    const mixedPlan = planTaskObservations({
+      contract, reduction, observations: [obsRes.observation], exposures: [...fillers, exp],
+      directory_entries: dir, session: oneUnitSession
+    });
+    expect(mixedPlan.gaps[0]?.legal_action.kind).toBe("bridge_recall");
+    expect(mixedPlan.execution_status).toBe("action_available");
+    const picked = pickNextObservationAction(mixedPlan, oneUnitSession, [...fillers, exp], dir);
+    expect(picked?.legal_action.kind).toBe("open_directory_entry");
   });
 });

@@ -7,9 +7,10 @@ import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
 import { publicRecallReaderExtras } from "../../runs/qa/qa-answer-context.js";
+import { convergeQaCandidates } from "../../runs/qa/qa-chunked-reader.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { packDeliveredPassagesForReader } from "../../runs/qa/qa-session-passage-pack.js";
-import { runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
+import { runFocusedTaskEvidenceExtraction, runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
@@ -139,26 +140,15 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
   return 0;
 }
 
-function acquireExclusiveOutLock(boundOut: string): Readonly<{
-  readonly lockPath: string;
-  readonly fd: number;
-  readonly dev: number;
-  readonly ino: number;
-}> {
+function acquireExclusiveOutLock(boundOut: string): Readonly<{ readonly lockPath: string; readonly fd: number; readonly dev: number; readonly ino: number }> {
   const lockPath = join(boundOut, ".manifest-qa.lock");
   assertNotHeldOut(lockPath);
   assertNoSymlinkOrHardLinkTarget(lockPath, ".manifest-qa.lock");
   let fd: number;
   try {
-    fd = openSync(
-      lockPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-      0o600
-    );
+    fd = openSync(lockPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
-      throw new AlayaError("CONFLICT", `output directory is already claimed by another manifest-qa run: ${boundOut}`);
-    }
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") throw new AlayaError("CONFLICT", `output directory is already claimed by another manifest-qa run: ${boundOut}`);
     throw error;
   }
   try {
@@ -175,19 +165,13 @@ function acquireExclusiveOutLock(boundOut: string): Readonly<{
 }
 
 function releaseExclusiveOutLock(
-  boundOut: string | undefined,
-  lockPath: string | undefined,
-  lockFd: number | undefined,
-  lockIno: { readonly dev: number; readonly ino: number } | undefined
+  boundOut: string | undefined, lockPath: string | undefined, lockFd: number | undefined, lockIno: { readonly dev: number; readonly ino: number } | undefined
 ): void {
-  if (lockFd !== undefined) {
-    try { closeSync(lockFd); } catch { /* Already closed */ }
-  }
+  if (lockFd !== undefined) try { closeSync(lockFd); } catch { /* Already closed */ }
   if (boundOut === undefined || lockPath === undefined || lockIno === undefined) return;
   const st = lstatSync(lockPath, { throwIfNoEntry: false });
   if (st !== undefined && !st.isSymbolicLink() && st.isFile() && st.nlink === 1 &&
-      st.dev === lockIno.dev && st.ino === lockIno.ino &&
-      isKernelPhysicalNamedPath(lockPath) && isKernelContainedPath(boundOut, lockPath)) {
+      st.dev === lockIno.dev && st.ino === lockIno.ino && isKernelPhysicalNamedPath(lockPath) && isKernelContainedPath(boundOut, lockPath)) {
     rmSync(lockPath, { force: true });
   }
 }
@@ -195,65 +179,35 @@ function releaseExclusiveOutLock(
 function isRetryableAttemptError(error: unknown): boolean {
   if (error instanceof ProviderChatCompletionError) {
     if (error.kind === "aborted") return false;
-    if (error.kind === "timeout" || error.kind === "network_error" || error.kind === "body_read_error") {
-      return true;
-    }
-    if (error.kind === "http_error" && error.httpStatus !== null) {
-      return error.httpStatus === 408 || error.httpStatus === 429 || (error.httpStatus >= 500 && error.httpStatus <= 504);
-    }
+    if (error.kind === "timeout" || error.kind === "network_error" || error.kind === "body_read_error") return true;
+    if (error.kind === "http_error" && error.httpStatus !== null) return error.httpStatus === 408 || error.httpStatus === 429 || (error.httpStatus >= 500 && error.httpStatus <= 504);
   }
   const msg = error instanceof Error ? error.message : String(error);
-  const causeMsg = error instanceof Error && error.cause !== undefined
-    ? (error.cause instanceof Error ? error.cause.message : String(error.cause))
-    : "";
-  return /(?:408|429|500|502|503|504|ECONNRESET|ETIMEDOUT|UND_ERR_|timed out|timeout|fetch failed|network)/iu
-    .test(`${msg}\n${causeMsg}`);
+  const causeMsg = error instanceof Error && error.cause !== undefined ? (error.cause instanceof Error ? error.cause.message : String(error.cause)) : "";
+  return /(?:408|429|500|502|503|504|ECONNRESET|ETIMEDOUT|UND_ERR_|timed out|timeout|fetch failed|network)/iu.test(`${msg}\n${causeMsg}`);
 }
 
-function delayMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+function delayMs(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
 function cachedChat(
-  config: ReturnType<typeof resolveQaChatConfig>,
-  resolvedPricing: QaModelPricing | undefined,
-  cache: CompletionCache,
-  usdCap: number | undefined,
-  maxOutputTokens: number,
-  jsonObject: boolean
+  config: ReturnType<typeof resolveQaChatConfig>, resolvedPricing: QaModelPricing | undefined, cache: CompletionCache,
+  usdCap: number | undefined, maxOutputTokens: number, jsonObject: boolean
 ): QaChatFn {
   return async (system, user) => {
     const key: CompletionCacheKey = {
-      providerUrl: config.url,
-      model: config.model,
-      temperature: 0,
-      maxTokens: maxOutputTokens,
-      mode: "json",
-      jsonObject,
-      messages: [
-        { role: "system", content: system },
-        { role: "user", content: user }
-      ]
+      providerUrl: config.url, model: config.model, temperature: 0, maxTokens: maxOutputTokens, mode: "json", jsonObject,
+      messages: [{ role: "system", content: system }, { role: "user", content: user }]
     };
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
-    if (usdCap !== undefined && usdCap <= 0) {
-      throw new AlayaError("CONFLICT", `usd cap exhausted before paid call: ${cache.stats.estimated_usd} >= ${usdCap}`);
-    }
+    if (usdCap !== undefined && usdCap <= 0) throw new AlayaError("CONFLICT", `usd cap exhausted before paid call: ${cache.stats.estimated_usd} >= ${usdCap}`);
     const pricing = resolvedPricing ?? requireQaModelPricing(config.url, config.model);
     const upperInputTokens = Buffer.byteLength(JSON.stringify(key.messages), "utf8") + 256;
-    const upperAttemptUsd = estimateCompletionUsd(
-      { prompt_tokens: upperInputTokens, completion_tokens: maxOutputTokens },
-      pricing
-    );
-
+    const upperAttemptUsd = estimateCompletionUsd({ prompt_tokens: upperInputTokens, completion_tokens: maxOutputTokens }, pricing);
     let lastError: unknown;
     for (let attempt = 0; attempt <= MAX_PAID_RETRIES; attempt += 1) {
       if (usdCap !== undefined && cache.stats.estimated_usd + upperAttemptUsd > usdCap) {
-        throw new AlayaError(
-          "CONFLICT",
-          `usd cap cannot fund paid attempt (${config.model}): ${cache.stats.estimated_usd} + ${upperAttemptUsd} > ${usdCap}`
-        );
+        throw new AlayaError("CONFLICT", `usd cap cannot fund paid attempt (${config.model}): ${cache.stats.estimated_usd} + ${upperAttemptUsd} > ${usdCap}`);
       }
       cache.reserveAttemptUsd(upperAttemptUsd);
       try {
@@ -362,46 +316,61 @@ async function evaluateItem(
     workspaceId,
     passageCharBudget: 46_000
   });
+  const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
+  const converged = await convergeQaCandidates({ delivered: packed.passages, question: item.question, questionDate, chat: answerChat });
+  const focused = await runFocusedTaskEvidenceExtraction({
+    question: item.question,
+    questionDate: isoClock ?? item.question_date,
+    responses: [grounded.finalRecall, ...grounded.accumulatedRecalls],
+    convergedRootIds: new Set(converged.candidates.map((c) => c.objectId)),
+    workspaceId,
+    chat: groundingChat
+  });
   const baseExtras = publicRecallReaderExtras(grounded.finalRecall);
-  const calculation = mergeCumulativeCalculation(baseExtras.calculation, grounded, packed.deliveredIntervals);
-  const readerCalculation = calculation?.scope_status === "exhausted_under_contract" ? calculation : undefined;
+  const calculation = mergeCumulativeCalculation(baseExtras.calculation, grounded, focused, packed.deliveredIntervals);
+  const readerCalculation = calculation?.scope_status === "exhausted_under_contract"
+    ? calculation
+    : calculation?.evidence_synthesis !== undefined
+      ? {
+          scope_status: calculation.scope_status ?? "open",
+          semantic_status: calculation.semantic_status ?? "partial_with_bounds",
+          conditional_on_extraction: true,
+          evidence_synthesis: calculation.evidence_synthesis
+        }
+      : undefined;
   const extras = {
     ...(baseExtras.memberIndex === undefined ? {} : { memberIndex: baseExtras.memberIndex }),
-    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation })
+    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
+    ...(converged.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: converged.pinnedExcerpts }),
+    alreadyConverged: true
   };
   const verdict = await scoreQaQuestion({
-    questionId: item.question_id,
-    questionType: item.question_type,
-    isAbstention: item.is_abstention,
-    question: item.question,
-    questionDate: item.question_date.length > 0 ? item.question_date : (isoClock ?? ""),
-    goldAnswer: item.gold_answer,
-    delivered: packed.passages,
-    ...extras
+    questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
+    question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: converged.candidates, ...extras
   }, answerChat, judgeChat);
   const receipt = asPublicRecord(grounded.finalRecall);
   const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
   const scopeKind = grounded.taskEvidence?.contract.declared_scope.scope_kind;
   const objective = grounded.taskEvidence?.contract.objective;
   const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
+  const focusedSynthesis = asPublicRecord(calculation?.evidence_synthesis);
   return {
     verdict: { ...verdict, cohort: item.cohort, category: item.category },
     receipt: {
-      question_id: item.question_id,
-      cohort: item.cohort,
-      task_delivery_receipt: taskReceipt !== undefined,
+      question_id: item.question_id, cohort: item.cohort, task_delivery_receipt: taskReceipt !== undefined,
       ...(scopeKind === undefined ? {} : { scope_kind: scopeKind }),
-      ...(objective === undefined ? {} : {
-        objective_kind: objective.kind,
-        ...(objective.kind === "at_least_k" ? { threshold_k: objective.threshold_k } : {})
-      }),
-      semantic_status: taskReceipt?.semantic_status,
-      scope_status: taskReceipt?.scope_status,
-      execution_stop_reason: taskReceipt?.execution_stop_reason,
-      within_wire_budget: taskReceipt?.within_wire_budget,
+      ...(objective === undefined ? {} : { objective_kind: objective.kind, ...(objective.kind === "at_least_k" ? { threshold_k: objective.threshold_k } : {}) }),
+      semantic_status: taskReceipt?.semantic_status, scope_status: taskReceipt?.scope_status,
+      execution_stop_reason: taskReceipt?.execution_stop_reason, within_wire_budget: taskReceipt?.within_wire_budget,
       ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
       groundingStats: grounded.groundingStats,
-      delivered_count: packed.passages.length
+      focusedExtraction: {
+        parseStatus: focused.parseStatus, issuedSpans: focused.issuedSpans, admittedMentions: focused.admission.observations.length,
+        ...(focusedSynthesis?.confirmed_component_count === undefined ? {} : { confirmedComponentCount: focusedSynthesis.confirmed_component_count }),
+        ...(focusedSynthesis?.numeric_component_sum === undefined ? {} : { numericComponentSum: focusedSynthesis.numeric_component_sum }),
+        ...(focusedSynthesis?.abstention_guard === undefined ? {} : { abstentionGuard: focusedSynthesis.abstention_guard })
+      },
+      delivered_count: converged.candidates.length
     }
   };
 }
@@ -409,18 +378,31 @@ async function evaluateItem(
 function mergeCumulativeCalculation(
   base: ReturnType<typeof publicRecallReaderExtras>["calculation"],
   grounded: Awaited<ReturnType<typeof runGroundedTaskEvidenceRecall>>,
+  focused: Awaited<ReturnType<typeof runFocusedTaskEvidenceExtraction>>,
   deliveredIntervals: ReturnType<typeof packDeliveredPassagesForReader>["deliveredIntervals"]
 ) {
-  if (grounded.taskEvidence === undefined || grounded.admittedObservations.length === 0) return base;
-  const cumulative = reduceTaskEvidence({
-    contract: grounded.taskEvidence.contract,
-    observations: grounded.admittedObservations,
-    equality_edges: grounded.taskEvidence.equality_edges ?? [],
-    difference_edges: grounded.taskEvidence.difference_edges ?? [],
-    guard_constraints: [],
-    delivered_intervals: deliveredIntervals,
-    exposures: grounded.admittedExposures
-  });
+  const useFocused = focused.parseStatus === "ok" && focused.admission.contract !== undefined &&
+    (focused.admission.observations.length > 0 || grounded.admittedObservations.length === 0);
+  if (!useFocused && (grounded.taskEvidence === undefined || grounded.admittedObservations.length === 0)) return base;
+  const cumulative = useFocused
+    ? reduceTaskEvidence({
+        contract: focused.admission.contract!,
+        observations: focused.admission.observations,
+        equality_edges: focused.admission.equality_edges,
+        difference_edges: focused.admission.difference_edges,
+        guard_constraints: [],
+        delivered_intervals: deliveredIntervals,
+        exposures: focused.exposures
+      })
+    : reduceTaskEvidence({
+        contract: grounded.taskEvidence!.contract,
+        observations: grounded.admittedObservations,
+        equality_edges: grounded.taskEvidence!.equality_edges ?? [],
+        difference_edges: grounded.taskEvidence!.difference_edges ?? [],
+        guard_constraints: [],
+        delivered_intervals: deliveredIntervals,
+        exposures: grounded.admittedExposures
+      });
   return {
     ...(base ?? {
       scope_status: cumulative.scope_status,

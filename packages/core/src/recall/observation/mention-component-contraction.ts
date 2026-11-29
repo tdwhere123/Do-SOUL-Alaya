@@ -32,19 +32,24 @@ export type ComponentEvaluation = Readonly<{
   unknown_realization_ids: readonly string[];
 }>;
 
-/** Evaluates a grounded temporal reading against a TaskContract's UTC ISO window via pure interval arithmetic. */
+/** Evaluates a grounded temporal reading against a TaskContract's UTC ISO window(s) via pure interval arithmetic. */
 export function evaluateTemporalReading(reading: TemporalReading, requirement: TaskTemporalRequirement): TemporalWindowStatus {
   if (requirement.kind === "any") return reading.kind === "undated" ? "undated" : "within_window";
   if (reading.kind === "undated") return "undated";
-  const startVsWinStart = compareObservationInstants(reading.start_iso, requirement.start_iso);
-  const endVsWinEnd = compareObservationInstants(reading.end_iso, requirement.end_iso);
-  const endVsWinStart = compareObservationInstants(reading.end_iso, requirement.start_iso);
-  const startVsWinEnd = compareObservationInstants(reading.start_iso, requirement.end_iso);
-  if (startVsWinStart === undefined || endVsWinEnd === undefined || endVsWinStart === undefined || startVsWinEnd === undefined) {
+  const windows = requirement.intervals !== undefined && requirement.intervals.length > 0
+    ? requirement.intervals
+    : [{ start_iso: requirement.start_iso, end_iso: requirement.end_iso }];
+  const compared = windows.map((w) => ({
+    startVsWinStart: compareObservationInstants(reading.start_iso, w.start_iso),
+    endVsWinEnd: compareObservationInstants(reading.end_iso, w.end_iso),
+    endVsWinStart: compareObservationInstants(reading.end_iso, w.start_iso),
+    startVsWinEnd: compareObservationInstants(reading.start_iso, w.end_iso)
+  }));
+  if (compared.some((c) => c.startVsWinStart === undefined || c.endVsWinEnd === undefined || c.endVsWinStart === undefined || c.startVsWinEnd === undefined)) {
     return "undated";
   }
-  if (startVsWinStart >= 0 && endVsWinEnd <= 0) return "within_window";
-  if (endVsWinStart < 0 || startVsWinEnd > 0) return "outside_window";
+  if (compared.some((c) => c.startVsWinStart! >= 0 && c.endVsWinEnd! <= 0)) return "within_window";
+  if (compared.every((c) => c.endVsWinStart! < 0 || c.startVsWinEnd! > 0)) return "outside_window";
   return "ambiguous_overlap";
 }
 

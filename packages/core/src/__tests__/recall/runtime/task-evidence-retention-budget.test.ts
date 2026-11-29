@@ -17,6 +17,8 @@ import {
   issueHostSpanCatalog,
   requireHostSpan
 } from "../../../index.js";
+import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { fieldSha256, hashedOriginalRecord } from "../../../../../../packages/storage/src/__tests__/repos/field/field-contract-fixture.js";
 import { readersFor } from "../conditional-field-oracle/bound-producer.js";
 import { NOW, WS, openSourceSlice } from "../conditional-field/vertical/source-slice.js";
@@ -194,5 +196,110 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
     expect(fullReceipt.candidate_count).toBeLessThanOrEqual(49);
     // Avoids hydrating candidates redundantly during selection (120 observe + 4 final payload = 124, well below 240+).
     expect(sourceRootReads).toBeLessThan(140);
+
+    // 3. Tiny synthetic memory_bytes (< 64 KiB) is not starved upfront by reserveMemoryBytes.
+    const tinyRes = await service.recall({
+      ...baseRecallParams,
+      budget: {
+        schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+        work_units: 32_000,
+        memory_bytes: 28_000,
+        page_budget: 2,
+        finalization_reserve: 50,
+        min_envelope: 5
+      }
+    });
+    const tinyReceipt = TaskDeliveryReceiptSchema.parse(tinyRes.execution_receipt?.task_delivery_receipt);
+    expect(tinyReceipt.within_wire_budget).toBe(true);
+  });
+
+  it("charges positive repacked retention delta within memory_bytes and rolls back without leaking cost when over memory_bytes", async () => {
+    const slice = await openSourceSlice((db) => databases.add(db));
+    const repo = new SqliteFieldSourceRecordRepo(slice.database, fieldSha256);
+    const records = [
+      hashedOriginalRecord(WS, `cat alpha ${"detail ".repeat(12)}`, "src-delta-1"),
+      hashedOriginalRecord(WS, `cat beta ${"extra ".repeat(12)}`, "src-delta-2")
+    ];
+    for (const rec of records) repo.insert(rec);
+    const baseReaders = readersFor(slice);
+    const service = new RecallService({
+      ...createDependencies().dependencies,
+      now: () => NOW,
+      observerReaders: {
+        ...baseReaders,
+        snapshotPin: () => ({ source_revision: "rev-delta", applied_at: NOW }),
+        nominateSources: () => {
+          const targets = records.map((r) =>
+            sourceRecallTarget({
+              workspace_id: WS, root_kind: "source_record", root_id: r.record_id,
+              source_version: r.source_version, content_digest: r.content_digest, evidence_object_id: r.evidence_object_id
+            })
+          );
+          return {
+            result: null, witness: [], admitted_roots: targets,
+            catalog_positions: Object.fromEntries(targets.map((t, idx) => [sourceGoldRootIdentity(t), idx]))
+          };
+        }
+      }
+    });
+
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-delta", query_digest: "qd-delta",
+      query_tokens: ["cat", "beta"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-delta", scope_kind: "open_corpus" }
+    };
+    const basePolicy = service.buildDefaultPolicy("chat", "delta-1", NOW);
+    const policy: RecallPolicy = {
+      ...basePolicy,
+      coarse_filter: { ...basePolicy.coarse_filter, deterministic_match: { ...basePolicy.coarse_filter.deterministic_match, scope_filter: null } },
+      fine_assessment: { ...basePolicy.fine_assessment, budgets: { ...basePolicy.fine_assessment.budgets, max_entries: 2, max_total_tokens: 4096 } }
+    };
+    const res = await service.recall({
+      workspaceId: WS,
+      taskSurface: { ...createTaskSurface(), display_name: "cat" },
+      strategy: "chat",
+      queryText: "cat",
+      policyOverride: policy,
+      pageBudget: 1,
+      enumeration_policy: "native_query",
+      result_kind_view: "source_only",
+      response_view: "full",
+      budget: {
+        schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+        work_units: 64_000, memory_bytes: 512_000, page_budget: 1, finalization_reserve: 50, min_envelope: 5
+      },
+      task_evidence: { mode: "select", contract, observations: [], max_observation_steps: 2 },
+      ...capableRecallConsumerDeclaration()
+    });
+    const initialIndex = res.index!;
+    const tightBudget = {
+      schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+      work_units: 64_000,
+      memory_bytes: 64_000,
+      page_budget: 1,
+      finalization_reserve: 50,
+      min_envelope: 5
+    };
+    const cost = new RequestCostLedger();
+    cost.add("index", { native_bytes: tightBudget.memory_bytes });
+    const beforeCharge = cost.snapshot().charged_retained_bytes;
+    const loopRes = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: WS, query_text: "cat", authorized_scopes: ["project"], budget: tightBudget,
+        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+        snapshot_id: initialIndex.snapshot_id, interpretation_clock: NOW, as_of: NOW, expires_at: "2030-01-01T00:00:00.000Z",
+        readers: baseReaders, enumeration_policy: "native_query", response_view: "full",
+        task_evidence: { mode: "select", contract, observations: [], max_observation_steps: 1 }
+      } as unknown as Parameters<typeof runTaskEvidenceObservationLoop>[0]["input"],
+      initialIndex,
+      cost,
+      executionReceipt: res.execution_receipt!,
+      deliveryId: res.execution_receipt?.task_delivery_receipt?.delivery_id ?? "del-tight",
+      requestDigest: "req-tight"
+    });
+    expect(loopRes.index.entries.length).toBe(initialIndex.entries.length);
+    expect(cost.snapshot().charged_retained_bytes).toBe(beforeCharge);
   });
 });

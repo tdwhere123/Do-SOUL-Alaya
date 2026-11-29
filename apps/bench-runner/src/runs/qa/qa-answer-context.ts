@@ -58,6 +58,7 @@ export interface QaAnswerContextExtras {
   readonly memberIndex?: readonly QaMemberIndexLine[];
   readonly calculation?: QaPublicCalculationDisclosure;
   readonly pinnedExcerpts?: readonly string[];
+  readonly alreadyConverged?: boolean;
   readonly questionDate?: string;
   readonly maxChars?: number;
 }
@@ -91,9 +92,7 @@ export function parseUtcCalendarDayMs(raw: string | undefined): number | undefin
 }
 
 function resolveDialogueSpeaker(candidate: QaDeliveredCandidate): string | undefined {
-  const rawSpeaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0
-    ? candidate.speaker.trim()
-    : undefined;
+  const rawSpeaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0 ? candidate.speaker.trim() : undefined;
   if (rawSpeaker === undefined || rawSpeaker.toLowerCase() === "user") {
     const match = DIALOGUE_SPEAKER_RE.exec(candidate.content);
     if (match !== null && match[1]!.trim().length > 0) return match[1]!.trim();
@@ -103,10 +102,7 @@ function resolveDialogueSpeaker(candidate: QaDeliveredCandidate): string | undef
 
 /** Format bracketed passage header parts (`Memory k` or custom handle, `recorded`, `delta_days`, `session`, `speaker`, `rank`). */
 export function formatPassageHeaderParts(
-  candidate: QaDeliveredCandidate,
-  memoryNum: number,
-  questionDayMs?: number,
-  handleLabel = `Memory ${memoryNum}`
+  candidate: QaDeliveredCandidate, memoryNum: number, questionDayMs?: number, handleLabel = `Memory ${memoryNum}`
 ): string[] {
   const parts = [handleLabel];
   const formattedDate = formatIsoWithUtcWeekday(candidate.eventDate);
@@ -129,28 +125,20 @@ function contextCap(): number {
 }
 
 function stitchPassages(
-  delivered: readonly QaDeliveredCandidate[],
-  effectivePassageCap: number,
-  questionDayMs?: number
+  delivered: readonly QaDeliveredCandidate[], effectivePassageCap: number, questionDayMs?: number
 ): { readonly text: string; readonly exposures: QaContextExposure[]; readonly clipped: boolean } {
   const exposures: QaContextExposure[] = [];
-  let text = "";
-  let clipped = false;
+  let text = "", clipped = false;
   for (const [index, candidate] of delivered.filter((item) => item.content.length > 0).entries()) {
-    const parts = formatPassageHeaderParts(candidate, index + 1, questionDayMs);
-    const header = `${text.length === 0 ? "" : "\n\n"}[${parts.join(" | ")}]\n`;
+    const header = `${text.length === 0 ? "" : "\n\n"}[${formatPassageHeaderParts(candidate, index + 1, questionDayMs).join(" | ")}]\n`;
     const remaining = Math.max(0, effectivePassageCap - (text.length + header.length));
     const includedContentChars = Math.min(candidate.content.length, remaining);
     if (includedContentChars < candidate.content.length) clipped = true;
     exposures.push({
-      objectId: candidate.objectId,
-      objectKind: candidate.objectKind ?? "memory_entry",
-      contentChars: candidate.content.length,
-      includedContentChars
+      objectId: candidate.objectId, objectKind: candidate.objectKind ?? "memory_entry",
+      contentChars: candidate.content.length, includedContentChars
     });
-    if (remaining > 0) {
-      text += header + candidate.content.slice(0, remaining);
-    }
+    if (remaining > 0) text += header + candidate.content.slice(0, remaining);
   }
   return { text, exposures, clipped };
 }
@@ -158,12 +146,8 @@ function stitchPassages(
 function renderMemberIndex(memberIndex: readonly QaMemberIndexLine[]): string {
   if (memberIndex.length === 0) return "";
   const lines = memberIndex.map((item, idx) => {
-    const label = item.label ?? `M${idx + 1}`;
-    const formatted = typeof item.date === "string" && item.date.length > 0
-      ? formatIsoWithUtcWeekday(item.date)
-      : undefined;
-    const datePart = formatted !== undefined && formatted.length > 0 ? ` | recorded=${formatted}` : "";
-    return `[${label}${datePart}] ${item.line}`;
+    const formatted = typeof item.date === "string" && item.date.length > 0 ? formatIsoWithUtcWeekday(item.date) : undefined;
+    return `[${item.label ?? `M${idx + 1}`}${formatted ? ` | recorded=${formatted}` : ""}] ${item.line}`;
   });
   return `[Member Index]\n${lines.join("\n")}`;
 }
@@ -180,27 +164,21 @@ function formatPublicValue(value: unknown): string {
 }
 
 function renderCountBounds(bounds: QaObservedCountBounds | undefined): string[] {
-  if (bounds === undefined) return [];
-  return [
-    ...assignedLine("observed_count_bounds.min", bounds.min),
-    ...assignedLine("observed_count_bounds.max", bounds.max),
-    ...assignedLine("observed_count_bounds.bound_status", bounds.bound_status),
-    ...assignedLine("observed_count_bounds.feasible_counts", bounds.feasible_counts)
+  return bounds === undefined ? [] : [
+    ...assignedLine("observed_count_bounds.min", bounds.min), ...assignedLine("observed_count_bounds.max", bounds.max),
+    ...assignedLine("observed_count_bounds.bound_status", bounds.bound_status), ...assignedLine("observed_count_bounds.feasible_counts", bounds.feasible_counts)
   ];
 }
 
 function renderAnswerBounds(bounds: QaTaskAnswerBounds | undefined): string[] {
-  if (bounds === undefined) return [];
-  return [
-    ...assignedLine("task_answer_bounds.min", bounds.min),
-    ...assignedLine("task_answer_bounds.max", bounds.max),
+  return bounds === undefined ? [] : [
+    ...assignedLine("task_answer_bounds.min", bounds.min), ...assignedLine("task_answer_bounds.max", bounds.max),
     ...assignedLine("task_answer_bounds.singleton_answer", bounds.singleton_answer)
   ];
 }
 
 function renderUnresolved(unresolved: QaUnresolvedResiduals | undefined): string[] {
-  if (unresolved === undefined) return [];
-  return [
+  return unresolved === undefined ? [] : [
     ...assignedLine("unresolved.dropped_or_stale_observation_ids", unresolved.dropped_or_stale_observation_ids),
     ...assignedLine("unresolved.unopened_directory_labels", unresolved.unopened_directory_labels),
     ...assignedLine("unresolved.recoverable_observation_ids", unresolved.recoverable_observation_ids),
@@ -216,6 +194,9 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
     ...assignedLine("evidence_synthesis.confirmed_component_count", rec.confirmed_component_count),
     ...assignedLine("evidence_synthesis.candidate_unknown_component_count", rec.candidate_unknown_component_count)
   ];
+  appendIdentityQuotientLines(lines, rec.identity_quotient);
+  appendConfirmedComponentLines(lines, rec.confirmed_components);
+  appendRelationalJoinLines(lines, rec.relational_join, rec.confirmed_components);
   appendExtensiveSumLines(lines, rec);
   appendTimelineLines(lines, rec.chronological_timeline);
   appendDateDeltaLines(lines, rec.consecutive_date_deltas, rec.span_days_earliest_to_latest);
@@ -228,6 +209,60 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
   return boundSynthesisLines(lines, MAX_EVIDENCE_SYNTHESIS_CHARS);
 }
 
+function appendIdentityQuotientLines(lines: string[], rawIq: unknown): void {
+  const iq = asRecord(rawIq);
+  if (iq === undefined) return;
+  const range = Array.isArray(iq.observed_count_range) ? iq.observed_count_range : [];
+  const witnessed = Array.isArray(iq.witnessed)
+    ? iq.witnessed.flatMap((w) => { const wr = asRecord(w); return typeof wr?.key === "string" ? [wr.key] : []; }).join(", ")
+    : "";
+  lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}] witnessed=[${witnessed}]`);
+}
+
+function appendConfirmedComponentLines(lines: string[], rawComponents: unknown): void {
+  if (!Array.isArray(rawComponents) || rawComponents.length === 0) return;
+  lines.push("evidence_synthesis.confirmed_components:");
+  for (const rawItem of rawComponents.slice(0, 20)) {
+    const item = asRecord(rawItem);
+    if (item === undefined) continue;
+    const when = formatIsoWithUtcWeekday(typeof item.effective_iso === "string" ? item.effective_iso : undefined) ?? "undated";
+    const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
+    const key = String(item.canonical_key ?? item.component_id ?? "");
+    const bEntries = Object.entries(asRecord(item.bindings) ?? {}).filter(([, v]) => typeof v === "string" && v.length > 0);
+    const bindingsPart = bEntries.length > 0 ? ` | bindings=${bEntries.map(([k, v]) => `${k}=${String(v)}`).join(",")}` : "";
+    lines.push(`  - [key=${key} | when=${when} | speaker=${speaker}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`);
+  }
+}
+
+function appendRelationalJoinLines(lines: string[], rawJoin: unknown, rawComponents: unknown): void {
+  const rj = asRecord(rawJoin);
+  if (rj === undefined) return;
+  const joined = Array.isArray(rj.joined_bindings) ? rj.joined_bindings : [];
+  const delta = typeof rj.goal_pair_day_delta === "number" && Number.isFinite(rj.goal_pair_day_delta) ? rj.goal_pair_day_delta : null;
+  const range = Array.isArray(rj.goal_pair_day_range) ? rj.goal_pair_day_range : null;
+  if (joined.length === 0 && delta === null && range === null) return;
+  if (joined.length > 0) {
+    lines.push(`evidence_synthesis.relational_join.joined_bindings=${JSON.stringify(joined)}`);
+    const comps = Array.isArray(rawComponents) ? rawComponents.map(asRecord).filter((c): c is Record<string, unknown> => c !== undefined) : [];
+    const outputs: Record<string, string>[] = [];
+    for (const rawTuple of joined) {
+      const tuple = asRecord(rawTuple);
+      if (tuple === undefined) continue;
+      for (const comp of comps) {
+        const cb = asRecord(comp.bindings);
+        if (cb === undefined) continue;
+        const matches = Object.entries(tuple).every(([k, v]) => cb[k] === v);
+        if (!matches) continue;
+        const extra = Object.fromEntries(Object.entries(cb).filter(([k, v]) => typeof v === "string" && tuple[k] === undefined)) as Record<string, string>;
+        if (Object.keys(extra).length > 0) outputs.push({ ...(tuple as Record<string, string>), ...extra });
+      }
+    }
+    if (outputs.length > 0) lines.push(`evidence_synthesis.relational_join.witnessed_outputs=${JSON.stringify(outputs)}`);
+  }
+  if (delta !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_delta=${delta}`);
+  if (range !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_range=${JSON.stringify(range)}`);
+}
+
 function appendExtensiveSumLines(lines: string[], rec: Record<string, unknown>): void {
   if (Array.isArray(rec.extensive_sums) && rec.extensive_sums.length > 0) {
     lines.push("evidence_synthesis.extensive_sums:");
@@ -235,26 +270,19 @@ function appendExtensiveSumLines(lines: string[], rec: Record<string, unknown>):
       const s = asRecord(rawSum);
       if (s === undefined) continue;
       const stateKey = typeof s.state_key === "string" ? ` (${s.state_key})` : "";
-      const terms = Array.isArray(s.terms)
-        ? s.terms.flatMap((t) => {
-            const tr = asRecord(t);
-            return tr === undefined ? [] : [`${String(tr.canonical_key ?? tr.component_id ?? "")}=${String(tr.value ?? "")}`];
-          }).join(", ")
-        : "";
-      const termsPart = terms.length > 0 ? ` terms=[${terms}]` : "";
-      lines.push(`  - ${String(s.unit ?? "")}${stateKey}: total=${String(s.total ?? "null")} bounds=[${String(s.lower_bound ?? "")}, ${String(s.upper_bound ?? "")}]${termsPart}`);
+      const terms = Array.isArray(s.terms) ? s.terms.flatMap((t) => {
+        const tr = asRecord(t);
+        return tr === undefined ? [] : [`${String(tr.canonical_key ?? tr.component_id ?? "")}=${String(tr.value ?? "")}`];
+      }).join(", ") : "";
+      lines.push(`  - ${String(s.unit ?? "")}${stateKey}: total=${String(s.total ?? "null")} bounds=[${String(s.lower_bound ?? "")}, ${String(s.upper_bound ?? "")}]${terms.length > 0 ? ` terms=[${terms}]` : ""}`);
     }
   }
-  if (typeof rec.numeric_component_sum === "number") {
-    lines.push(`evidence_synthesis.numeric_component_sum=${rec.numeric_component_sum}`);
-  }
+  if (typeof rec.numeric_component_sum === "number") lines.push(`evidence_synthesis.numeric_component_sum=${rec.numeric_component_sum}`);
   if (Array.isArray(rec.numeric_component_terms) && rec.numeric_component_terms.length > 0) {
-    const terms = rec.numeric_component_terms
-      .flatMap((t) => {
-        const tr = asRecord(t);
-        return tr === undefined ? [] : [`${String(tr.canonical_key ?? "")}=${String(tr.value ?? "")}`];
-      })
-      .join(", ");
+    const terms = rec.numeric_component_terms.flatMap((t) => {
+      const tr = asRecord(t);
+      return tr === undefined ? [] : [`${String(tr.canonical_key ?? "")}=${String(tr.value ?? "")}`];
+    }).join(", ");
     if (terms.length > 0) lines.push(`evidence_synthesis.numeric_component_terms=[${terms}]`);
   }
 }
@@ -267,10 +295,7 @@ function appendTimelineLines(lines: string[], timeline: unknown): void {
     if (item === undefined) continue;
     const when = formatIsoWithUtcWeekday(typeof item.effective_iso === "string" ? item.effective_iso : undefined) ?? "undated";
     const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
-    const key = String(item.canonical_key ?? item.component_id ?? "");
-    const qual = String(item.qualification ?? "unknown");
-    const quote = String(item.representative_quote ?? "");
-    lines.push(`  - [${when} | speaker=${speaker} | key=${key} | qual=${qual}]: "${quote}"`);
+    lines.push(`  - [${when} | speaker=${speaker} | key=${String(item.canonical_key ?? item.component_id ?? "")} | qual=${String(item.qualification ?? "unknown")}]: "${String(item.representative_quote ?? "")}"`);
   }
 }
 
@@ -285,9 +310,7 @@ function appendDateDeltaLines(lines: string[], deltas: unknown, spanDays: unknow
       lines.push(`  - ${String(d.earlier_key ?? "")} (${eDate}) -> ${String(d.later_key ?? "")} (${lDate}): ${String(d.exact_days ?? "")} days`);
     }
   }
-  if (typeof spanDays === "number" && Number.isFinite(spanDays)) {
-    lines.push(`evidence_synthesis.span_days_earliest_to_latest=${spanDays}`);
-  }
+  if (typeof spanDays === "number" && Number.isFinite(spanDays)) lines.push(`evidence_synthesis.span_days_earliest_to_latest=${spanDays}`);
 }
 
 function appendStateLines(lines: string[], resolutions: unknown, latestRaw: unknown): void {
@@ -339,16 +362,11 @@ function boundSynthesisLines(lines: readonly string[], maxChars: number): string
 function renderCalculation(calculation: QaPublicCalculationDisclosure | undefined): string {
   if (calculation === undefined) return "";
   const lines = [
-    ...assignedLine("scope_status", calculation.scope_status),
-    ...assignedLine("semantic_status", calculation.semantic_status),
-    ...assignedLine("execution_status", calculation.execution_status),
-    ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
-    ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction),
-    ...assignedLine("has_informative_bound", calculation.has_informative_bound),
-    ...renderCountBounds(calculation.observed_count_bounds),
-    ...renderAnswerBounds(calculation.task_answer_bounds),
-    ...renderEvidenceSynthesis(calculation.evidence_synthesis),
-    ...renderUnresolved(calculation.unresolved)
+    ...assignedLine("scope_status", calculation.scope_status), ...assignedLine("semantic_status", calculation.semantic_status),
+    ...assignedLine("execution_status", calculation.execution_status), ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
+    ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction), ...assignedLine("has_informative_bound", calculation.has_informative_bound),
+    ...renderCountBounds(calculation.observed_count_bounds), ...renderAnswerBounds(calculation.task_answer_bounds),
+    ...renderEvidenceSynthesis(calculation.evidence_synthesis), ...renderUnresolved(calculation.unresolved)
   ];
   return lines.length === 0 ? "" : `[Public calculation]\n${lines.join("\n")}`;
 }
@@ -360,24 +378,20 @@ function renderPinnedExcerpts(lines: readonly string[]): string {
 }
 
 function appendSection(base: string, section: string): string {
-  if (section.length === 0) return base;
-  return base.length > 0 ? `${base}\n\n${section}` : section;
+  return section.length === 0 ? base : base.length > 0 ? `${base}\n\n${section}` : section;
 }
 
 /** Record the exact selected content exposed after applying the prompt cap. */
 export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], extras: QaAnswerContextExtras = {}) {
   const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
   const questionDayMs = parseUtcCalendarDayMs(extras.questionDate);
-  const calcSection = renderCalculation(extras.calculation);
-  const pinnedSection = renderPinnedExcerpts(extras.pinnedExcerpts ?? []);
-  const prefixSection = appendSection(calcSection, pinnedSection);
+  const prefixSection = appendSection(renderCalculation(extras.calculation), renderPinnedExcerpts(extras.pinnedExcerpts ?? []));
   const memberSection = renderMemberIndex(extras.memberIndex ?? []);
   const prefixLen = prefixSection.length > 0 ? prefixSection.length + 2 : 0;
   const suffixLen = memberSection.length > 0 ? memberSection.length + 2 : 0;
   const reservedOverhead = prefixLen + suffixLen;
   const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
-  const effectivePassageCap = Math.min(passageBudget, Math.max(0, cap - prefixLen));
-  const { text, exposures, clipped: passagesClipped } = stitchPassages(delivered, effectivePassageCap, questionDayMs);
+  const { text, exposures, clipped: passagesClipped } = stitchPassages(delivered, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
   const combined = appendSection(appendSection(prefixSection, text), memberSection);
   const context = combined.slice(0, cap);
   return { context, exposures, clipped: passagesClipped || combined.length > cap };
@@ -411,25 +425,21 @@ const optionalNumberList = (value: unknown): readonly number[] | undefined =>
   Array.isArray(value) && value.every((item) => typeof item === "number" && Number.isFinite(item)) ? value : undefined;
 
 function readCountBounds(value: unknown): QaObservedCountBounds | undefined {
-  const record = asRecord(value);
-  if (record === undefined) return undefined;
-  const min = optionalNumber(record, "min"), max = optionalNumber(record, "max");
-  if (min === undefined || max === undefined) return undefined;
-  const boundStatus = optionalString(record, "bound_status"), feasible = optionalNumberList(record.feasible_counts);
+  const r = asRecord(value), min = r && optionalNumber(r, "min"), max = r && optionalNumber(r, "max");
+  if (r === undefined || min === undefined || max === undefined) return undefined;
+  const boundStatus = optionalString(r, "bound_status"), feasible = optionalNumberList(r.feasible_counts);
   return { min, max, ...(boundStatus === undefined ? {} : { bound_status: boundStatus }), ...(feasible === undefined ? {} : { feasible_counts: feasible }) };
 }
 
 function readAnswerBounds(value: unknown): QaTaskAnswerBounds | undefined {
-  const record = asRecord(value);
-  if (record === undefined) return undefined;
-  const min = optionalNumber(record, "min"), max = record.max === "unbounded" ? "unbounded" : optionalNumber(record, "max");
+  const r = asRecord(value), min = r && optionalNumber(r, "min");
+  const max = r === undefined ? undefined : r.max === "unbounded" ? "unbounded" : optionalNumber(r, "max");
   if (min === undefined || max === undefined) return undefined;
-  return { min, max, ...(record.singleton_answer === undefined ? {} : { singleton_answer: record.singleton_answer }) };
+  return { min, max, ...(r!.singleton_answer === undefined ? {} : { singleton_answer: r!.singleton_answer }) };
 }
 
 function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals | undefined {
-  const dropped = optionalStringList(record.dropped_or_stale_observation_ids);
-  const unopened = optionalStringList(record.unopened_directory_labels);
+  const dropped = optionalStringList(record.dropped_or_stale_observation_ids), unopened = optionalStringList(record.unopened_directory_labels);
   const recoverable = optionalStringList(record.recoverable_observation_ids);
   const gaps = Array.isArray(record.unresolved_residuals) && record.unresolved_residuals.length > 0 ? record.unresolved_residuals : undefined;
   if (dropped === undefined && unopened === undefined && recoverable === undefined && gaps === undefined) return undefined;
@@ -452,32 +462,23 @@ export function readPublicCalculationDisclosure(value: unknown): QaPublicCalcula
   const observed = readCountBounds(record.observed_count_bounds), answers = readAnswerBounds(record.task_answer_bounds);
   const synthesis = asRecord(record.evidence_synthesis), unresolved = readUnresolved(record);
   const calculation: QaPublicCalculationDisclosure = {
-    ...(scopeStatus === undefined ? {} : { scope_status: scopeStatus }),
-    ...(semanticStatus === undefined ? {} : { semantic_status: semanticStatus }),
-    ...(executionStatus === undefined ? {} : { execution_status: executionStatus }),
-    ...(stopReason === undefined ? {} : { execution_stop_reason: stopReason }),
+    ...(scopeStatus === undefined ? {} : { scope_status: scopeStatus }), ...(semanticStatus === undefined ? {} : { semantic_status: semanticStatus }),
+    ...(executionStatus === undefined ? {} : { execution_status: executionStatus }), ...(stopReason === undefined ? {} : { execution_stop_reason: stopReason }),
     ...(conditionalOnExtraction === undefined ? {} : { conditional_on_extraction: conditionalOnExtraction }),
     ...(informative === undefined ? {} : { has_informative_bound: informative }),
-    ...(observed === undefined ? {} : { observed_count_bounds: observed }),
-    ...(answers === undefined ? {} : { task_answer_bounds: answers }),
-    ...(synthesis === undefined ? {} : { evidence_synthesis: synthesis }),
-    ...(unresolved === undefined ? {} : { unresolved })
+    ...(observed === undefined ? {} : { observed_count_bounds: observed }), ...(answers === undefined ? {} : { task_answer_bounds: answers }),
+    ...(synthesis === undefined ? {} : { evidence_synthesis: synthesis }), ...(unresolved === undefined ? {} : { unresolved })
   };
   return Object.keys(calculation).length === 0 ? undefined : calculation;
 }
 
 function readMemberIndex(value: unknown): QaMemberIndexLine[] | undefined {
   if (!Array.isArray(value) || value.length === 0) return undefined;
-  const lines: QaMemberIndexLine[] = [];
-  for (const item of value) {
-    const record = asRecord(item);
-    if (record === undefined || typeof record.line !== "string") continue;
-    lines.push({
-      line: record.line,
-      ...(typeof record.label === "string" ? { label: record.label } : {}),
-      ...(record.date === null || typeof record.date === "string" ? { date: record.date } : {})
-    });
-  }
+  const lines = value.flatMap((item) => {
+    const r = asRecord(item);
+    if (r === undefined || typeof r.line !== "string") return [];
+    return [{ line: r.line, ...(typeof r.label === "string" ? { label: r.label } : {}), ...(r.date === null || typeof r.date === "string" ? { date: r.date } : {}) }];
+  });
   return lines.length === 0 ? undefined : lines;
 }
 
@@ -485,8 +486,7 @@ function readMemberIndex(value: unknown): QaMemberIndexLine[] | undefined {
 export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContextExtras {
   const record = asRecord(recallResult);
   if (record === undefined) return {};
-  const receiptRecord = asRecord(record.execution_receipt);
-  const calculation = readPublicCalculationDisclosure(record.task_delivery_receipt ?? receiptRecord?.task_delivery_receipt);
+  const calculation = readPublicCalculationDisclosure(record.task_delivery_receipt ?? asRecord(record.execution_receipt)?.task_delivery_receipt);
   const memberIndex = readMemberIndex(record.member_index ?? record.directory);
   return { ...(memberIndex === undefined ? {} : { memberIndex }), ...(calculation === undefined ? {} : { calculation }) };
 }

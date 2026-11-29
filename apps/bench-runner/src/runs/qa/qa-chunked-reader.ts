@@ -1,4 +1,4 @@
-import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
+import { ftsSurfaceTokens, normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import {
@@ -23,6 +23,7 @@ const MAX_BRIDGE_ENTITY_HINT_CHARS = 200;
 const SHORT_TURN_MAX_CHARS = 600;
 const BATCH_HANDLE_RE = /^B(\d+)$/iu;
 const ENTITY_TOKEN_RE = /\b(?:[\p{Lu}]{2,12}|[\p{Lu}][\p{Ll}]+(?:\s+[\p{Lu}][\p{Ll}]+){0,2})\b/gu;
+const CJK_HANGUL_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
 const MAP_SYSTEM_UNIVERSAL = [
   "Scan ONLY Memory batch ([B1] .. [Bm]) for ANY passage with direct or indirect evidence bearing on Question (using Current date and any Related entity names for cross-hop entity/venue/place bridging).",
@@ -44,24 +45,35 @@ function formatMapBatchBlock(candidate: QaDeliveredCandidate, localNum: number, 
   return `[${parts.join(" | ")}]\n${candidate.content.slice(0, MAX_PASSAGE_SLICE_CHARS)}`;
 }
 
-/** Extract deduplicated proper-noun and acronym tokens from top-ranked candidates, excluding speaker labels and question terms. */
+/** Extract deduplicated proper-noun and acronym tokens (or selective CJK/Hangul surface tokens when absent) from top-ranked candidates. */
 export function buildBridgeEntityHint(nonEmpty: readonly QaDeliveredCandidate[], question: string): string {
   const lowerQuestion = question.toLowerCase();
   const seen = new Set<string>();
   const tokens: string[] = [];
   let totalChars = 0;
+  const tryPush = (token: string, lower: string): boolean => {
+    if (lower === "user" || lower === "assistant" || lowerQuestion.includes(lower) || seen.has(lower)) return true;
+    if (token.length > MAX_BRIDGE_ENTITY_HINT_CHARS) return true;
+    const addedLen = tokens.length === 0 ? token.length : 2 + token.length;
+    if (totalChars + addedLen > MAX_BRIDGE_ENTITY_HINT_CHARS) return false;
+    seen.add(lower);
+    tokens.push(token);
+    totalChars += addedLen;
+    return tokens.length < MAX_BRIDGE_ENTITY_TOKENS;
+  };
   for (const candidate of nonEmpty.slice(0, BRIDGE_ENTITY_SCAN_COUNT)) {
     for (const match of candidate.content.matchAll(ENTITY_TOKEN_RE)) {
       const token = match[0].trim();
-      const lower = token.toLowerCase();
-      if (lower === "user" || lower === "assistant" || lowerQuestion.includes(lower) || seen.has(lower)) continue;
-      if (token.length > MAX_BRIDGE_ENTITY_HINT_CHARS) continue;
-      const addedLen = tokens.length === 0 ? token.length : 2 + token.length;
-      if (totalChars + addedLen > MAX_BRIDGE_ENTITY_HINT_CHARS) return tokens.join(", ");
-      seen.add(lower);
-      tokens.push(token);
-      totalChars += addedLen;
-      if (tokens.length >= MAX_BRIDGE_ENTITY_TOKENS) return tokens.join(", ");
+      if (!tryPush(token, token.toLowerCase())) return tokens.join(", ");
+    }
+  }
+  const topCandidates = nonEmpty.slice(0, BRIDGE_ENTITY_SCAN_COUNT);
+  if (tokens.length === 0 && topCandidates.some((c) => CJK_HANGUL_RE.test(c.content))) {
+    for (const candidate of topCandidates) {
+      for (const tok of ftsSurfaceTokens(candidate.content.normalize("NFKC").toLowerCase())) {
+        if (tok.text.length < 2) continue;
+        if (!tryPush(tok.text, tok.text)) return tokens.join(", ");
+      }
     }
   }
   return tokens.join(", ");
@@ -327,30 +339,30 @@ function buildPinnedExcerpts(
 }
 
 /**
- * Build a distilled QA answer context: fast-paths small recall packs unchanged,
- * and runs a label-blind chunked Map-Reduce pass with batch-local `B1..Bm` handles
- * that selects pure verbatim passages in chronological order without synthetic notes.
+ * Converge large candidate sets via label-blind chunked Map scanning (`B1..Bm`),
+ * returning chronologically ordered candidates plus verbatim pinned excerpts.
  */
-export async function buildDistilledQaAnswerContext(input: {
+export async function convergeQaCandidates(input: {
   readonly delivered: readonly QaDeliveredCandidate[];
-  readonly extras?: QaAnswerContextExtras;
   readonly question: string;
   readonly questionDate: string;
   readonly chat: QaChatFn;
-}): Promise<{ readonly context: string; readonly exposures: QaContextExposure[]; readonly clipped: boolean }> {
-  const extras = input.extras ?? {};
-  const fullReceipt = buildQaAnswerContextReceipt(input.delivered, extras);
+}): Promise<{
+  readonly candidates: readonly QaDeliveredCandidate[];
+  readonly pinnedExcerpts: readonly string[];
+  readonly mapInvoked: boolean;
+}> {
   const nonEmpty = input.delivered.filter((item) => item.content.length > 0);
-  if (nonEmpty.length <= FAST_PATH_MAX_PASSAGES && fullReceipt.context.length <= FAST_PATH_MAX_CONTEXT_CHARS) {
-    return fullReceipt;
+  const baseReceipt = buildQaAnswerContextReceipt(nonEmpty, { questionDate: input.questionDate });
+  if (nonEmpty.length <= FAST_PATH_MAX_PASSAGES && baseReceipt.context.length <= FAST_PATH_MAX_CONTEXT_CHARS) {
+    return { candidates: nonEmpty, pinnedExcerpts: [], mapInvoked: false };
   }
   const questionDayMs = parseUtcCalendarDayMs(input.questionDate);
   const chunks = partitionChunkIndices(nonEmpty, questionDayMs);
-  if (chunks.length === 0) return fullReceipt;
+  if (chunks.length === 0) return { candidates: nonEmpty, pinnedExcerpts: [], mapInvoked: false };
   const entityHint = buildBridgeEntityHint(nonEmpty, input.question);
   const { directIndices, mapHits } = await runMapChunks(nonEmpty, chunks, entityHint, input.questionDate, input.question, questionDayMs, input.chat);
-  if (directIndices.length === 0) return fullReceipt;
-
+  if (directIndices.length === 0) return { candidates: nonEmpty, pinnedExcerpts: [], mapInvoked: false };
   const eventUtc = (idx: number): string | undefined => {
     const d = nonEmpty[idx]?.eventDate;
     return d !== undefined ? normalizeObservationInstantToUtc(d) : undefined;
@@ -360,9 +372,43 @@ export async function buildDistilledQaAnswerContext(input: {
   );
   const selectedCandidates = selectedSorted.map((idx) => nonEmpty[idx]!);
   const pinnedExcerpts = buildPinnedExcerpts(selectedSorted, nonEmpty, mapHits, questionDayMs);
-  return buildQaAnswerContextReceipt(selectedCandidates, {
+  return { candidates: selectedCandidates, pinnedExcerpts, mapInvoked: true };
+}
+
+/**
+ * Build a distilled QA answer context: fast-paths small or already-converged recall packs,
+ * and otherwise runs a label-blind chunked Map-Reduce pass with batch-local `B1..Bm` handles.
+ */
+export async function buildDistilledQaAnswerContext(input: {
+  readonly delivered: readonly QaDeliveredCandidate[];
+  readonly extras?: QaAnswerContextExtras;
+  readonly question: string;
+  readonly questionDate: string;
+  readonly chat: QaChatFn;
+}): Promise<{ readonly context: string; readonly exposures: QaContextExposure[]; readonly clipped: boolean }> {
+  const extras = input.extras ?? {};
+  if (extras.alreadyConverged === true) {
+    return buildQaAnswerContextReceipt(input.delivered, {
+      ...extras,
+      questionDate: input.questionDate,
+      maxChars: MAX_DISTILLED_CONTEXT_CHARS
+    });
+  }
+  const fullReceipt = buildQaAnswerContextReceipt(input.delivered, extras);
+  const nonEmpty = input.delivered.filter((item) => item.content.length > 0);
+  if (nonEmpty.length <= FAST_PATH_MAX_PASSAGES && fullReceipt.context.length <= FAST_PATH_MAX_CONTEXT_CHARS) {
+    return fullReceipt;
+  }
+  const converged = await convergeQaCandidates({
+    delivered: nonEmpty,
+    question: input.question,
+    questionDate: input.questionDate,
+    chat: input.chat
+  });
+  if (!converged.mapInvoked) return fullReceipt;
+  return buildQaAnswerContextReceipt(converged.candidates, {
     ...(extras.calculation === undefined ? {} : { calculation: extras.calculation }),
-    ...(pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts }),
+    ...(converged.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: converged.pinnedExcerpts }),
     questionDate: input.questionDate,
     maxChars: MAX_DISTILLED_CONTEXT_CHARS
   });
