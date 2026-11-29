@@ -34,7 +34,7 @@ import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execu
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
 import { passageEnrichmentRowCharge } from "./passage-match-budget.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, discardPreparedIndexState, preparedFieldRetentionBytes, previewPreparedIndexContinuation, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
+import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, committedRevisionRetentionBytes, discardPreparedIndexState, previewPreparedIndexContinuation, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
 import { deliveryBudgetOf, framingReserve, pageResourceRefusal } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
@@ -181,6 +181,15 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       input, gap: gap.legal_action, pool, budgetMaxTokens: budget.max_total_tokens,
       memberIndex: currentSurface?.member_index, cost, finalizationReserve: session.finalization_reserve
     });
+    if (stepOutcome.outcome === "resource_limited") {
+      session = advanceTaskObservationSession(session, {
+        action_key: gap.action_key, cost: stepOutcome.workCost, outcome: "resource_limited",
+        action_kind: gap.legal_action.kind, newly_covered_bytes: 0, newly_admitted_count: 0
+      });
+      restoreCheckpoint(stepBackup, true);
+      latestEval = runEval();
+      break;
+    }
     let repackWork = 0;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
       const maxRepackWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, session.finalization_reserve)));
@@ -236,9 +245,9 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       restoreCheckpoint(initialCheckpoint, false);
       latestEval = runEval();
     } else {
-      const prevRetained = preparedFieldRetentionBytes(initialIndex);
+      const prevRevisionBytes = committedRevisionRetentionBytes(initialIndex);
       const transferred = transferPreparedIndexStateWithRollback(initialIndex, currentIndex);
-      const retentionDelta = Math.max(0, preparedFieldRetentionBytes(transferred.index) - prevRetained);
+      const retentionDelta = Math.max(0, committedRevisionRetentionBytes(transferred.index) - prevRevisionBytes);
       const snap = cost.snapshot();
       const fitsMemory = snap.native_bytes + snap.charged_retained_bytes + retentionDelta <= input.budget.memory_bytes;
       const trialEval = evaluateCandidateDelivery(

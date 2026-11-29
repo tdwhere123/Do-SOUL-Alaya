@@ -188,6 +188,7 @@ type AdjacentSourceRootsObserverPage = Readonly<{
   readonly bytesRead: number;
   readonly nativeWork?: number;
   readonly unavailable?: boolean;
+  readonly resourceLimited?: boolean;
 }>;
 
 export type ContainerInventoryManifest = Readonly<{

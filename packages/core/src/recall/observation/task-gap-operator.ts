@@ -330,9 +330,9 @@ function hasDatedCounterpart(
   const inWin = (tr: Extract<GroundedObservation["temporal_reading"], { kind: "interval" }>): boolean =>
     req.kind !== "within_window" || evaluateTemporalReading(tr, req) === "within_window";
   return observations.some((other) => other.observation_id !== obs.observation_id && other.temporal_reading.kind === "interval" &&
-    other.subject_match !== "false" && other.category_match !== "false" &&
+    other.subject_match !== "false" && other.category_match !== "false" && inWin(other.temporal_reading) &&
     (linked.has(other.observation_id) || (
-      other.root_id !== obs.root_id && inWin(other.temporal_reading) &&
+      other.root_id !== obs.root_id &&
       ((obs.canonical_key !== undefined && obs.canonical_key === other.canonical_key) ||
         (obs.compatibility_keys.length > 0 && other.compatibility_keys.length > 0 && compat(other).some((t) => obsCompat.has(t)))))));
 }

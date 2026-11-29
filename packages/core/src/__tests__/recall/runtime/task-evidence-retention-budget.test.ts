@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   TaskDeliveryReceiptSchema,
+  productStateKeyFromIndexEntry,
   sourceGoldRootIdentity,
   sourceRecallTarget,
   type HostSpanCatalog,
@@ -18,6 +19,7 @@ import {
   requireHostSpan
 } from "../../../index.js";
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import { committedRevisionRetentionBytes, stageIndexField, transferPreparedIndexStateWithRollback } from "../../../recall/runtime/recall-index-commit.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { fieldSha256, hashedOriginalRecord } from "../../../../../../packages/storage/src/__tests__/repos/field/field-contract-fixture.js";
 import { readersFor } from "../conditional-field-oracle/bound-producer.js";
@@ -301,5 +303,223 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
     });
     expect(loopRes.index.entries.length).toBe(initialIndex.entries.length);
     expect(cost.snapshot().charged_retained_bytes).toBe(beforeCharge);
+  });
+
+  it("caps action read memory allowances, treats resourceLimited as budget_exhausted leaving targets unsettled, and tracks exact rebound revision bytes", async () => {
+    const slice = await openSourceSlice((db) => databases.add(db));
+    const repo = new SqliteFieldSourceRecordRepo(slice.database, fieldSha256);
+    const rec = { ...hashedOriginalRecord(WS, "caroline moved four years ago from home country", "src-rl-1"), scope_class: "project" as const };
+    repo.insert(rec);
+    const baseReaders = readersFor(slice);
+    const service = new RecallService({
+      ...createDependencies().dependencies,
+      now: () => NOW,
+      observerReaders: {
+        ...baseReaders,
+        snapshotPin: () => ({ source_revision: "rev-rl", applied_at: NOW }),
+        nominateSources: () => ({
+          result: null,
+          witness: [],
+          admitted_roots: [sourceRecallTarget({
+            workspace_id: WS, root_kind: "source_record", root_id: rec.record_id,
+            source_version: rec.source_version, content_digest: rec.content_digest, evidence_object_id: rec.evidence_object_id
+          })]
+        })
+      }
+    });
+    const exp = makeExp(rec.record_id, rec.source_version, rec.content_digest, rec.source_body!);
+    const cat = catWith(exp, ["caroline moved"]);
+    const obs = admitGroundedObservation(cat, {
+      observation_id: "obs-rl-1", task_revision: "rev-rl", root_id: exp.root_id,
+      source_version: exp.source_version, content_digest: exp.content_digest,
+      mention_span_id: requireHostSpan(cat, "caroline moved").span_id,
+      canonical_key: "caroline", compatibility_keys: ["home-country"],
+      subject_match: "true", category_match: "unknown",
+      realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obs.status !== "admitted") throw new Error(obs.reason);
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-rl", query_digest: "qd-rl",
+      query_tokens: ["caroline"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-rl", scope_kind: "open_corpus" }
+    };
+    const basePolicy = service.buildDefaultPolicy("chat", "rl-1", NOW);
+    const policy: RecallPolicy = {
+      ...basePolicy,
+      coarse_filter: { ...basePolicy.coarse_filter, deterministic_match: { ...basePolicy.coarse_filter.deterministic_match, scope_filter: null } },
+      fine_assessment: { ...basePolicy.fine_assessment, budgets: { ...basePolicy.fine_assessment.budgets, max_entries: 2, max_total_tokens: 4096 } }
+    };
+    const res = await service.recall({
+      workspaceId: WS,
+      taskSurface: { ...createTaskSurface(), display_name: "caroline" },
+      strategy: "chat",
+      queryText: "caroline",
+      policyOverride: policy,
+      pageBudget: 1,
+      enumeration_policy: "native_query",
+      result_kind_view: "source_only",
+      response_view: "full",
+      budget: {
+        schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+        work_units: 64_000, memory_bytes: 512_000, page_budget: 1, finalization_reserve: 50, min_envelope: 5
+      },
+      task_evidence: { mode: "select", contract, observations: [obs.observation], max_observation_steps: 2 },
+      ...capableRecallConsumerDeclaration()
+    });
+    const initialIndex = res.index!;
+    const rec2 = { ...hashedOriginalRecord(WS, "caroline home country sweden detail", "src-rl-2"), scope_class: "project" as const };
+    repo.insert(rec2);
+
+    // 1. Tight memory caps nativeByteLimit on bridge sourceRoots & sourceRoot, and resourceLimited -> budget_exhausted (leaving target unsettled)
+    const seenHydrateLimits: Array<{ byteLimit?: number; nativeByteLimit?: number }> = [];
+    const rlReaders: NonNullable<Parameters<typeof runTaskEvidenceObservationLoop>[0]["input"]["readers"]> = {
+      ...baseReaders,
+      sourceRoots: (args) => {
+        expect(args.nativeByteLimit).toBe(12_500);
+        const page = baseReaders.sourceRoots!(args);
+        return { ...page, bytesRead: 200 };
+      },
+      sourceRoot: (args) => {
+        seenHydrateLimits.push({ byteLimit: args.byteLimit, nativeByteLimit: args.nativeByteLimit });
+        return { row: null, rowsRead: 0, bytesRead: 0, unavailable: false, resourceLimited: true };
+      }
+    };
+    const cost1 = new RequestCostLedger();
+    cost1.add("index", { native_bytes: 10_000 });
+    const rlLoop = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: WS, query_text: "caroline", authorized_scopes: ["project"],
+        budget: {
+          schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+          work_units: 64_000, memory_bytes: 22_500, page_budget: 1, finalization_reserve: 50, min_envelope: 5
+        },
+        delivery_budget: { max_total_tokens: 8192, max_encoded_bytes: 32_768 },
+        snapshot_id: initialIndex.snapshot_id, interpretation_clock: NOW, as_of: NOW, expires_at: "2030-01-01T00:00:00.000Z",
+        readers: rlReaders,
+        enumeration_policy: "native_query", response_view: "full",
+        task_evidence: { mode: "select", contract, observations: [obs.observation], max_observation_steps: 2 }
+      } as unknown as Parameters<typeof runTaskEvidenceObservationLoop>[0]["input"],
+      initialIndex,
+      cost: cost1,
+      executionReceipt: res.execution_receipt!,
+      deliveryId: res.execution_receipt?.task_delivery_receipt?.delivery_id ?? "del-rl",
+      requestDigest: "req-rl"
+    });
+    expect(seenHydrateLimits[0]?.byteLimit).toBe(8192);
+    expect(seenHydrateLimits[0]?.nativeByteLimit).toBe(12_300);
+    expect(rlLoop.execution_receipt.verified_session?.last_read_failed).toBe(false);
+    expect(rlLoop.execution_receipt.verified_session?.settled_action_keys).toEqual([]);
+    expect(rlLoop.execution_receipt.verified_session?.failed_action_keys).toEqual([]);
+    expect(rlLoop.execution_receipt.task_delivery_receipt?.execution_status).toBe("budget_exhausted");
+    expect(rlLoop.execution_receipt.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
+
+    // 1b. Real SQLite sourceRoots receiving nativeByteLimit < 12_288 returns resourceLimited -> budget_exhausted
+    const costSqliteRl = new RequestCostLedger();
+    costSqliteRl.add("index", { native_bytes: 10_000 });
+    const sqliteRlLoop = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: WS, query_text: "caroline", authorized_scopes: ["project"],
+        budget: {
+          schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+          work_units: 64_000, memory_bytes: 16_000, page_budget: 1, finalization_reserve: 50, min_envelope: 5
+        },
+        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+        snapshot_id: initialIndex.snapshot_id, interpretation_clock: NOW, as_of: NOW, expires_at: "2030-01-01T00:00:00.000Z",
+        readers: baseReaders,
+        enumeration_policy: "native_query", response_view: "full",
+        task_evidence: { mode: "select", contract, observations: [obs.observation], max_observation_steps: 2 }
+      } as unknown as Parameters<typeof runTaskEvidenceObservationLoop>[0]["input"],
+      initialIndex,
+      cost: costSqliteRl,
+      executionReceipt: res.execution_receipt!,
+      deliveryId: res.execution_receipt?.task_delivery_receipt?.delivery_id ?? "del-rl-sqlite",
+      requestDigest: "req-rl-sqlite"
+    });
+    expect(sqliteRlLoop.execution_receipt.task_delivery_receipt?.execution_status).toBe("budget_exhausted");
+    expect(sqliteRlLoop.execution_receipt.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
+
+    // 1c. Zero remaining memory skips bridge discovery/hydration completely and emits budget_exhausted
+    let calledZeroMem = false;
+    const costZero = new RequestCostLedger();
+    costZero.add("index", { native_bytes: 12_500 });
+    const zeroMemLoop = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: WS, query_text: "caroline", authorized_scopes: ["project"],
+        budget: {
+          schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
+          work_units: 64_000, memory_bytes: 12_500, page_budget: 1, finalization_reserve: 50, min_envelope: 5
+        },
+        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+        snapshot_id: initialIndex.snapshot_id, interpretation_clock: NOW, as_of: NOW, expires_at: "2030-01-01T00:00:00.000Z",
+        readers: {
+          ...baseReaders,
+          sourceRoots: () => { calledZeroMem = true; throw new Error("should not call"); },
+          sourceRoot: () => { calledZeroMem = true; throw new Error("should not call"); }
+        },
+        enumeration_policy: "native_query", response_view: "full",
+        task_evidence: { mode: "select", contract, observations: [obs.observation], max_observation_steps: 2 }
+      } as unknown as Parameters<typeof runTaskEvidenceObservationLoop>[0]["input"],
+      initialIndex,
+      cost: costZero,
+      executionReceipt: res.execution_receipt!,
+      deliveryId: res.execution_receipt?.task_delivery_receipt?.delivery_id ?? "del-rl0",
+      requestDigest: "req-rl0"
+    });
+    expect(calledZeroMem).toBe(false);
+    expect(zeroMemLoop.execution_receipt.task_delivery_receipt?.execution_status).toBe("budget_exhausted");
+    expect(zeroMemLoop.execution_receipt.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
+
+    // 2. Exact rebound revision-retention delta deducts only new revision bytes from FieldEngineState.remaining_memory_bytes
+    let reboundRemaining: number | undefined;
+    const baseState = {
+      query_id: initialIndex.query_id,
+      snapshot_id: initialIndex.snapshot_id,
+      epoch: 1,
+      interpretation: {
+        schema_version: 1,
+        view: { enumeration_policy: "native_query", result_kind_view: "source_only" }
+      },
+      remaining_memory_bytes: 50_000,
+      remaining_work: [],
+      memory_exhausted: false,
+      last_observer_status: "exhausted",
+      facets: [],
+      binding: {
+        kind: "bound",
+        snapshot: {
+          values: initialIndex.entries.map((entry) => ({
+            accepting: true,
+            state: productStateKeyFromIndexEntry(entry)
+          })),
+          facets: []
+        }
+      },
+      projection_progress: {
+        revision: "projection-generation:1",
+        input_references: [],
+        generation: 1,
+        offset: 0,
+        delivered_entries: {}
+      }
+    } as unknown as Parameters<typeof stageIndexField>[2];
+    const reqArg = {
+      workspace_id: WS,
+      expires_at: "2030-01-01T00:00:00.000Z",
+      interpretation_clock: NOW,
+      authorized_scopes: ["project"]
+    } as unknown as Parameters<typeof stageIndexField>[3];
+    stageIndexField(initialIndex, () => {}, baseState, reqArg, Date.now() + 60_000, "exec-rev-delta", undefined, (_prev, next) => {
+      reboundRemaining = next.remaining_memory_bytes;
+    });
+    const beforeBytes = committedRevisionRetentionBytes(initialIndex);
+    const nextIndex = { ...initialIndex, entries: [...initialIndex.entries] };
+    const xfer = transferPreparedIndexStateWithRollback(initialIndex, nextIndex);
+    const afterBytes = committedRevisionRetentionBytes(xfer.index);
+    expect(afterBytes).toBeGreaterThan(beforeBytes);
+    expect(reboundRemaining).toBe(50_000 - (afterBytes - beforeBytes));
+    xfer.rollback();
+    expect(committedRevisionRetentionBytes(initialIndex)).toBe(beforeBytes);
   });
 });

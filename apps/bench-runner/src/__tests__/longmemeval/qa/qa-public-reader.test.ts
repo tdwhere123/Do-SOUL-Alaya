@@ -382,6 +382,19 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
       "The provided memories do not contain this information for Melanie (only Caroline is attested)."
     );
     expect(verdict.correct).toBe(true);
+
+    // must_abstain=true never falls back to reasoning when final_answer is empty and frames affirmative non-abstaining final_answer
+    expect(extractReaderFinalAnswer(JSON.stringify({
+      reasoning: "Caroline adopted, Melanie did not.",
+      must_abstain: true,
+      final_answer: ""
+    }), "What did Melanie adopt?")).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(extractReaderFinalAnswer(JSON.stringify({
+      must_abstain: true,
+      final_answer: "Melanie is excited about Caroline's adoption journey."
+    }), "What did Melanie adopt?")).toBe(
+      "The provided memories do not contain information to answer this question (Melanie is excited about Caroline's adoption journey.)"
+    );
   });
 
   it("never emits evidence_synthesis.abstention_guard in [Public calculation]", () => {

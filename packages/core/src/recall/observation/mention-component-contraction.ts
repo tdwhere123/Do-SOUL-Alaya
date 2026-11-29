@@ -36,9 +36,10 @@ export type ComponentEvaluation = Readonly<{
 export function evaluateTemporalReading(reading: TemporalReading, requirement: TaskTemporalRequirement): TemporalWindowStatus {
   if (requirement.kind === "any") return reading.kind === "undated" ? "undated" : "within_window";
   if (reading.kind === "undated") return "undated";
-  const windows = requirement.intervals !== undefined && requirement.intervals.length > 0
+  const rawWindows = requirement.intervals !== undefined && requirement.intervals.length > 0
     ? requirement.intervals
     : [{ start_iso: requirement.start_iso, end_iso: requirement.end_iso }];
+  const windows = coalesceTemporalWindows(rawWindows);
   const compared = windows.map((w) => ({
     startVsWinStart: compareObservationInstants(reading.start_iso, w.start_iso),
     endVsWinEnd: compareObservationInstants(reading.end_iso, w.end_iso),
@@ -51,6 +52,24 @@ export function evaluateTemporalReading(reading: TemporalReading, requirement: T
   if (compared.some((c) => c.startVsWinStart! >= 0 && c.endVsWinEnd! <= 0)) return "within_window";
   if (compared.every((c) => c.endVsWinStart! < 0 || c.startVsWinEnd! > 0)) return "outside_window";
   return "ambiguous_overlap";
+}
+
+function coalesceTemporalWindows(
+  raw: readonly Readonly<{ start_iso: string; end_iso: string }>[]
+): readonly Readonly<{ start_iso: string; end_iso: string }>[] {
+  if (raw.length <= 1) return raw;
+  const sorted = [...raw].sort((a, b) => compareObservationInstants(a.start_iso, b.start_iso) ?? 0);
+  const merged: Array<{ start_iso: string; end_iso: string }> = [{ start_iso: sorted[0]!.start_iso, end_iso: sorted[0]!.end_iso }];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const next = sorted[i]!;
+    const cur = merged[merged.length - 1]!;
+    if ((compareObservationInstants(next.start_iso, cur.end_iso) ?? 1) <= 0) {
+      cur.end_iso = (compareObservationInstants(next.end_iso, cur.end_iso) ?? -1) > 0 ? next.end_iso : cur.end_iso;
+    } else {
+      merged.push({ start_iso: next.start_iso, end_iso: next.end_iso });
+    }
+  }
+  return merged;
 }
 
 function combineComponentRealization(

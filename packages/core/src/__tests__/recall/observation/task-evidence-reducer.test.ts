@@ -476,5 +476,20 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
     expect(reduction.observed_count_bounds).toMatchObject({ min: 2, max: 2 });
     expect(reduction.evidence_synthesis.numeric_component_sum).toBe(856);
     expect(reduction.evidence_synthesis.disqualified_mentions.map((d) => d.observation_id)).toEqual(["feb-1"]);
+
+    // Coalesces overlapping/touching intervals while preserving true gaps
+    const overlappingReq = TaskTemporalRequirementSchema.parse({
+      kind: "within_window",
+      start_iso: "2023-01-01T00:00:00Z",
+      end_iso: "2023-01-20T23:59:59Z",
+      intervals: [
+        { start_iso: "2023-01-01T00:00:00Z", end_iso: "2023-01-10T23:59:59Z" },
+        { start_iso: "2023-01-05T00:00:00Z", end_iso: "2023-01-20T23:59:59Z" }
+      ],
+      interpretation_clock: "2023-01-25T00:00:00Z"
+    });
+    expect(evaluateTemporalReading({
+      kind: "interval", start_iso: "2023-01-03T00:00:00Z", end_iso: "2023-01-12T23:59:59Z", time_span: janObs.mention_span
+    }, overlappingReq)).toBe("within_window");
   });
 });

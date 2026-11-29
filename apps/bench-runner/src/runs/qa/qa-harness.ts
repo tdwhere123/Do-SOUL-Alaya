@@ -38,7 +38,8 @@ export const ANSWER_SYSTEM_UNIVERSAL = [
   "2. Attribution & presuppositions: Never attribute another speaker's process, event, or item—or Assistant advice—to the queried person (if only another speaker holds the presupposed item/process, set must_abstain=true). Assistant-authored stories or explanations ARE valid when Question asks about conversation content. An activity that relieves or escapes sadness does NOT satisfy bringing/causing sadness -> set must_abstain=true.",
   '3. Entailed joins & specificity: State entailed cross-memory joins (e.g., venue submission dates, home country/origin, single status after breakup, multi-month plans) and exact console/device model names (e.g., "Nintendo Switch", "PlayStation 5", "Xbox Series X" rather than generic labels) directly with must_abstain=false.',
   '4. Temporal formatting: Format resolved relative dates with BOTH calendar date(s) and anchor phrase (e.g., "the weekend after <Date> (<Month Day-Day, Year>)", where Friday D -> Weekend #1 D+1..2, Weekend #2 D+8..9).',
-  "5. Synthesis: Include individual values + exact sums, full sets/unions of verbatim quotes, personalized advice respecting preferences while avoiding dislikes/sleep conflicts, or a clear explanation if must_abstain=true."
+  "5. Synthesis: Include individual values + exact sums, full sets/unions of verbatim quotes, personalized advice respecting preferences while avoiding dislikes/sleep conflicts, or a clear explanation if must_abstain=true.",
+  "6. Abstention output: When must_abstain=true, final_answer MUST explicitly state (in Question's language) that the question cannot be answered because the provided memories do not contain this information for the queried person/criteria—NEVER leave final_answer empty and NEVER output an affirmative statement about another person's facts when must_abstain=true."
 ].join("\n");
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
@@ -213,11 +214,9 @@ function buildJudgeUser(
   return buildStandardJudgeUser(questionType, question, gold, answer);
 }
 
-function buildAbstentionJudgeUser(
-  question: string,
-  gold: string,
-  answer: string
-): string {
+const ABSTENTION_PHRASE_RE = /\b(?:cannot|can't|not\s+(?:enough|sufficient|provided|mentioned|available|able|specified)|no\s+(?:information|mention|record|evidence)|unanswerable|unknown|do\s+not\s+(?:contain|provide|have|mention|know)|doesn't\s+(?:provide|mention|state|say)|does\s+not\s+(?:provide|mention|state|say))\b|无法|不能|未提|没有.*信息|不足|不明|情報.*ない|わかりません|no\s+(?:hay|se\s+menciona|dispone)/iu;
+
+function buildAbstentionJudgeUser(question: string, gold: string, answer: string): string {
   return (
     "I will give you an unanswerable question, an explanation, and a response from a model. " +
     "Please answer yes if the model correctly identifies the question as unanswerable. " +
@@ -253,12 +252,7 @@ function buildPreferenceJudgeUser(
   );
 }
 
-function buildStandardJudgeUser(
-  questionType: string,
-  question: string,
-  gold: string,
-  answer: string
-): string {
+function buildStandardJudgeUser(questionType: string, question: string, gold: string, answer: string): string {
   return (
     buildStandardJudgeInstruction(questionType) +
     `\n\nQuestion: ${question}\n\nCorrect Answer: ${gold}\n\nModel Response: ${answer}\n\n` +
@@ -270,10 +264,7 @@ function buildStandardJudgeUser(
 export function buildJudgePrompt(input: Readonly<{
   questionType: string; isAbstention: boolean; question: string; goldAnswer: string; modelAnswer: string;
 }>): Readonly<{ system: string; user: string }> {
-  return {
-    system: JUDGE_SYSTEM,
-    user: buildJudgeUser(input.questionType, input.isAbstention, input.question, input.goldAnswer, input.modelAnswer)
-  };
+  return { system: JUDGE_SYSTEM, user: buildJudgeUser(input.questionType, input.isAbstention, input.question, input.goldAnswer, input.modelAnswer) };
 }
 
 function buildStandardJudgeInstruction(questionType: string): string {
@@ -297,28 +288,14 @@ function buildStandardJudgeInstruction(questionType: string): string {
 }
 
 /** Label-blind reader prompt: question + public recall evidence only. */
-export function buildAnswerPrompt(input: Readonly<{
-  questionDate: string;
-  context: string;
-  question: string;
-}>): Readonly<{ system: string; user: string }> {
-  return {
-    system: ANSWER_SYSTEM_UNIVERSAL,
-    user: `Current date: ${input.questionDate}\n\nMemory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:`
-  };
+export function buildAnswerPrompt(input: Readonly<{ questionDate: string; context: string; question: string }>): Readonly<{ system: string; user: string }> {
+  return { system: ANSWER_SYSTEM_UNIVERSAL, user: `Current date: ${input.questionDate}\n\nMemory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:` };
 }
 
 /** Parse raw judge verdict text into typed validity and correctness. */
-export function parseJudgeVerdict(judgeVerdict: string): Readonly<{
-  correct: boolean | null;
-  evaluatorValidity: "valid" | "empty" | "malformed";
-}> {
-  const evaluatorValidity = judgeVerdict.trim().length === 0 ? "empty"
-    : /\b(?:yes|no)\b/iu.test(judgeVerdict) ? "valid" : "malformed";
-  return {
-    correct: evaluatorValidity === "valid" ? judgeIsCorrect(judgeVerdict) : null,
-    evaluatorValidity
-  };
+export function parseJudgeVerdict(judgeVerdict: string): Readonly<{ correct: boolean | null; evaluatorValidity: "valid" | "empty" | "malformed" }> {
+  const evaluatorValidity = judgeVerdict.trim().length === 0 ? "empty" : /\b(?:yes|no)\b/iu.test(judgeVerdict) ? "valid" : "malformed";
+  return { correct: evaluatorValidity === "valid" ? judgeIsCorrect(judgeVerdict) : null, evaluatorValidity };
 }
 
 function normalizeEchoText(text: string): string {
@@ -361,6 +338,16 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
       const parsed: unknown = JSON.parse(candidate);
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       const record = parsed as Record<string, unknown>;
+      if (record.must_abstain === true) {
+        const ans = typeof record.final_answer === "string" ? record.final_answer.trim() : "";
+        if (ans.length === 0 || isQuestionEcho(ans, question)) {
+          return "The provided memories do not contain sufficient information to answer this question.";
+        }
+        if (!ABSTENTION_PHRASE_RE.test(ans)) {
+          return `The provided memories do not contain information to answer this question (${ans})`;
+        }
+        return ans;
+      }
       for (const key of ["final_answer", "reasoning", "reasoning_and_math", "synthesis_and_calculation", "joins_and_calendar_math", "reasoning_and_calculations"]) {
         const text = typeof record[key] === "string" ? record[key].trim() : "";
         if (text.length > 0 && !isQuestionEcho(text, question)) return text;
@@ -370,15 +357,11 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
         if (joinedOperands.length > 0 && !isQuestionEcho(joinedOperands, question)) return joinedOperands;
       }
       if (Array.isArray(record.distinct_items)) {
-        const seen = new Set<string>();
-        const items: string[] = [];
+        const seen = new Set<string>(), items: string[] = [];
         for (const entry of record.distinct_items) {
           if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
           const item = typeof (entry as Record<string, unknown>).item === "string" ? String((entry as Record<string, unknown>).item).trim() : "";
-          if (item.length > 0 && !seen.has(item)) {
-            seen.add(item);
-            items.push(item);
-          }
+          if (item.length > 0 && !seen.has(item)) { seen.add(item); items.push(item); }
         }
         const joinedItems = items.join(", ");
         if (joinedItems.length > 0 && !isQuestionEcho(joinedItems, question)) return joinedItems;

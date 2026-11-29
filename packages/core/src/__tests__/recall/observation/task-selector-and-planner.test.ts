@@ -858,4 +858,58 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     const picked = pickNextObservationAction(mixedPlan, oneUnitSession, [...fillers, exp], dir);
     expect(picked?.legal_action.kind).toBe("open_directory_entry");
   });
+
+  it("requires inWin on equality-linked counterparts in hasDatedCounterpart and leaves resource_limited steps unsettled as budget_exhausted", () => {
+    const winContract: TaskContract = {
+      ...contractFor({ kind: "exact_count" }),
+      temporal_requirement: {
+        kind: "within_window",
+        start_iso: "2023-05-01T00:00:00Z",
+        end_iso: "2023-05-31T23:59:59Z",
+        interpretation_clock: "2023-05-31T23:59:59Z"
+      }
+    };
+    const expUndated = makeExp("r-eq-und", "luna undated", "del-eqund", "R01");
+    const obsUndated = admitObs(catWith(expUndated, ["luna"]), "eq-und", "luna");
+    const expOut = makeExp("r-eq-out", "luna on 2023-04-10", "del-eqout", "R02");
+    const catOut = catWith(expOut, ["luna", "2023-04-10"]);
+    const outRes = admitGroundedObservation(catOut, {
+      observation_id: "eq-out", task_revision: "rev-plan", root_id: expOut.root_id,
+      source_version: expOut.source_version, content_digest: expOut.content_digest,
+      mention_span_id: requireHostSpan(catOut, "luna").span_id, canonical_key: "luna",
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "interval", start_iso: "2023-04-10T00:00:00Z", end_iso: "2023-04-10T23:59:59Z", time_span_id: requireHostSpan(catOut, "2023-04-10").span_id }
+    });
+    if (outRes.status !== "admitted") throw new Error(outRes.reason);
+    const eqOut = admitGroundedEqualityEdge({
+      edge_id: "eq-out-link", left_observation_id: "eq-und", right_observation_id: "eq-out", epistemic_status: "structural_exact"
+    }, [obsUndated, outRes.observation], [catWith(expUndated, ["luna"]), catOut]);
+    const outPlan = planTaskObservations({
+      contract: winContract,
+      reduction: reduceTaskEvidence({ contract: winContract, observations: [obsUndated, outRes.observation], equality_edges: [eqOut] }),
+      observations: [obsUndated, outRes.observation],
+      equality_edges: [eqOut],
+      exposures: [expUndated, expOut],
+      directory_entries: [{ label: "D-luna", delivery_id: "del-dluna", line: "luna date" }]
+    });
+    expect(outPlan.gaps.some((g) => g.missing_distinction === "temporal_qualification")).toBe(true);
+
+    const sess = createTaskObservationSession({ total_budget: 10, finalization_reserve: 2, max_steps: 4 });
+    const rlSess = advanceTaskObservationSession(sess, { action_key: outPlan.gaps[0]!.action_key, cost: 0, outcome: "resource_limited" });
+    expect(rlSess.last_read_failed).toBe(false);
+    expect(rlSess.settled_action_keys).toEqual([]);
+    expect(rlSess.failed_action_keys).toEqual([]);
+    expect(checkObservationReservation(rlSess, 1).allowed).toBe(false);
+    const rlPlan = planTaskObservations({
+      contract: winContract,
+      reduction: reduceTaskEvidence({ contract: winContract, observations: [obsUndated, outRes.observation], equality_edges: [eqOut] }),
+      observations: [obsUndated, outRes.observation],
+      equality_edges: [eqOut],
+      exposures: [expUndated, expOut],
+      directory_entries: [{ label: "D-luna", delivery_id: "del-dluna", line: "luna date" }],
+      session: rlSess
+    });
+    expect(rlPlan.execution_status).toBe("budget_exhausted");
+    expect(rlPlan.execution_stop_reason).toBe("budget_exhausted");
+  });
 });

@@ -1174,4 +1174,80 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     expect(joinAdmission.contract?.premise_goals?.[0]?.output_vars).toBeUndefined();
     expect(joinAdmission.contract?.premise_goals?.[1]?.output_vars).toEqual(["date"]);
   });
+
+  it("closes all 5 micro-probe causal defects: verified quote-snapping, no questionDate echo, clean item_id, forced measure_sum extensive, no undated effective_at, and primary-first focusedSpanPromptLines", () => {
+    const swedenBody = "User: Caroline: We moved from Sweden four years ago. Today we went hiking.";
+    const assistantEssay = Array.from({ length: 12 }, (_, idx) => `Assistant point ${idx + 1}: ${"long essay ".repeat(350)}.`).join(" ");
+    const recall = {
+      delivery_id: "del-micro-probes",
+      results: [
+        {
+          object_kind: "source_evidence", payload_available: true,
+          content_preview: `Assistant: ${assistantEssay}\n${swedenBody}`,
+          source_time: { kind: "known", at: "2023-04-01T10:00:00.000Z" },
+          target: {
+            kind: "source_evidence", workspace_id: "ws-qa", root_kind: "source_record", root_id: "root-probe-1",
+            source_version: "v1", content_digest: DIGEST, evidence_object_id: null,
+            span: { content_start: 0, content_end: Buffer.byteLength(`Assistant: ${assistantEssay}\n${swedenBody}`, "utf8"), content_complete: true, original_complete: true }
+          }
+        },
+        {
+          object_kind: "source_evidence", payload_available: true,
+          content_preview: "User: Maya: I finished The Nightingale (440 pages) and another novel (416 pages).",
+          source_time: { kind: "known", at: "2023-04-05T10:00:00.000Z" },
+          target: {
+            kind: "source_evidence", workspace_id: "ws-qa", root_kind: "source_record", root_id: "root-probe-2",
+            source_version: "v1", content_digest: `sha256:${"d".repeat(64)}`, evidence_object_id: null,
+            span: { content_start: 0, content_end: 82, content_complete: true, original_complete: true }
+          }
+        }
+      ]
+    };
+
+    const focused = extractFocusedCatalogsForRoots([recall], "ws-qa", new Set(["root-probe-1", "root-probe-2"]));
+    const lines = focusedSpanPromptLines(focused.catalogs, Date.UTC(2023, 5, 1));
+    expect(lines.some((l) => l.startsWith("=== C2 |") && l.includes("speaker=Caroline"))).toBe(true);
+    expect(lines.some((l) => l.includes("Sweden"))).toBe(true);
+    expect(lines.some((l) => l.includes("The Nightingale"))).toBe(true);
+
+    // Off-by-one span ref C2:S99 snaps inside C2 to the span containing "Sweden"; ambiguous/non-cited quote >= 16 chars snaps globally if unique
+    const swedenAdmission = admitGroundingProposal({
+      contract: {
+        task_kind: "open_qa",
+        time_window: { start_iso: "2023-06-01", end_iso: "2023-06-01" }
+      },
+      mentions: [
+        { observation_id: "obs-sweden", span_id: "C2:S99", verbatim_text: "Sweden", item_id: "sweden", holder_binding: "self_user" },
+        { observation_id: "obs-cross", span_id: "C1:S99", verbatim_text: "The Nightingale (440 pages)", binding_key: "self-user", entity_binding: "C17:S5", holder_binding: "self_user" }
+      ],
+      equality_edges: [],
+      difference_edges: []
+    }, focused, "Where did Caroline move from?", "2023-06-01T12:00:00Z");
+
+    expect(swedenAdmission.contract?.temporal_requirement).toEqual({ kind: "any" });
+    expect(swedenAdmission.observations).toHaveLength(2);
+    expect(swedenAdmission.observations[0]?.canonical_key).toBe("sweden");
+    expect(swedenAdmission.observations[0]?.effective_at_iso).toBeUndefined();
+    expect(swedenAdmission.observations[1]?.canonical_key).toBeUndefined();
+    expect(swedenAdmission.observations[1]?.bindings?.entity).toBeUndefined();
+
+    // 0-second point time_window rejected, conjunction_intersection mapped, and measure_sum forces extensive=true
+    const sumAdmission = admitGroundingProposal({
+      contract: {
+        task_kind: "measure_sum",
+        identity_sort: "conjunction_intersection",
+        required_predicates: ["relaxes", "energizes"],
+        time_window: { start_iso: "2023-04-05T10:00:00Z", end_iso: "2023-04-05T10:00:00Z" }
+      },
+      mentions: [
+        { observation_id: "b1", span_id: "C3:S1", verbatim_text: "440 pages", item_id: "nightingale-440p", measure: { value: 440, unit: "pages", extensive: false } },
+        { observation_id: "b2", span_id: "C3:S1", verbatim_text: "416 pages", item_id: "jan-novel-416p", measure: { value: 416, unit: "pages", extensive: false } }
+      ],
+      equality_edges: [],
+      difference_edges: []
+    }, focused, "How many total pages did Maya read?", "2023-06-01");
+    expect(sumAdmission.contract?.temporal_requirement).toEqual({ kind: "any" });
+    expect(sumAdmission.contract?.identity_sort).toEqual({ kind: "holder_item_class", holders: ["relaxes", "energizes"] });
+    expect(sumAdmission.observations.every((o) => o.measure?.kind === "extensive")).toBe(true);
+  });
 });

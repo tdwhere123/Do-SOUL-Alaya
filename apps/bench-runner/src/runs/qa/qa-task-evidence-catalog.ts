@@ -1,31 +1,19 @@
 import { issueHostSpanCatalog } from "@do-soul/alaya-core";
 import {
-  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION,
-  SourceDisclosureSchema,
-  compareObservationInstants,
-  decodePageSourceDisclosure,
-  sourceDisclosure,
-  type HostSpanCatalog,
-  type IssuedSpanEntry,
-  type SourceDisclosure,
-  type SourceExposureDescriptor
+  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema, compareObservationInstants, decodePageSourceDisclosure,
+  sourceDisclosure, type HostSpanCatalog, type IssuedSpanEntry, type SourceDisclosure, type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
 import {
-  asPublicRecord,
-  collectDirectoryRows,
-  collectResponseRows,
-  extractVerifiableRowFragments,
-  rowHasSourceEvidencePin,
-  sourceTargetOf,
-  type PublicRowFragment
+  asPublicRecord, collectDirectoryRows, collectResponseRows, extractVerifiableRowFragments,
+  rowHasSourceEvidencePin, sourceTargetOf, type PublicRowFragment
 } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_PROMPT_SPANS = 280;
 const MAX_PROMPT_SPAN_CHARS = 36_000;
-const FOCUSED_MAX_SPANS = 360;
+const FOCUSED_MAX_SPANS = 420;
 const FOCUSED_MAX_CHARS = 42_000;
 const MS_PER_DAY = 86_400_000;
 
@@ -59,9 +47,7 @@ export function extractPublicCatalogs(
 }
 
 export function extractFocusedCatalogsForRoots(
-  responses: readonly unknown[],
-  workspaceId: string | undefined,
-  allowedRootIds: ReadonlySet<string>
+  responses: readonly unknown[], workspaceId: string | undefined, allowedRootIds: ReadonlySet<string>
 ): GroundingCatalogs {
   const collected: Array<{ row: Record<string, unknown>; index: number; topDeliveryId: string | undefined; decoded: SourceDisclosure | undefined; matched: boolean }> = [];
   for (const response of responses) {
@@ -129,10 +115,7 @@ function compareCatalogRecordedAsc(a: HostSpanCatalog, b: HostSpanCatalog): numb
 }
 
 /** Extract verifiable HostSpanCatalog entries from one `soul.recall` or `soul.open_pointer` response. */
-export function extractCatalogListFromResponse(
-  response: unknown,
-  workspaceId: string | undefined
-): HostSpanCatalog[] {
+export function extractCatalogListFromResponse(response: unknown, workspaceId: string | undefined): HostSpanCatalog[] {
   const catalogs: HostSpanCatalog[] = [];
   const rows = collectResponseRows(response);
   const topDeliveryId = asString(asPublicRecord(response)?.delivery_id);
@@ -140,24 +123,17 @@ export function extractCatalogListFromResponse(
   for (const [index, row] of rows.entries()) {
     const decoded = decodeRowDisclosure(row.source_disclosure, anchorDisclosure);
     if (decoded !== undefined) anchorDisclosure ??= decoded;
-    for (const catalog of catalogsFromPublicRow(row, index, workspaceId, topDeliveryId, decoded)) {
-      catalogs.push(catalog);
-    }
+    for (const catalog of catalogsFromPublicRow(row, index, workspaceId, topDeliveryId, decoded)) catalogs.push(catalog);
   }
   return catalogs;
 }
 
 /** Deduplicate catalogs across responses by physical `(workspace_id, root_id, source_version, content_digest, start_byte, end_byte)`. */
-export function deduplicateHostSpanCatalogs(
-  catalogs: readonly HostSpanCatalog[]
-): HostSpanCatalog[] {
-  const seen = new Set<string>();
-  const out: HostSpanCatalog[] = [];
+export function deduplicateHostSpanCatalogs(catalogs: readonly HostSpanCatalog[]): HostSpanCatalog[] {
+  const seen = new Set<string>(), out: HostSpanCatalog[] = [];
   for (const catalog of catalogs) {
     const key = catalogSliceKey(catalog);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(catalog);
+    if (!seen.has(key)) { seen.add(key); out.push(catalog); }
   }
   return out;
 }
@@ -213,13 +189,7 @@ interface PromptSpanCandidate {
 function leafPromptSpansForCatalog(catalog: HostSpanCatalog): readonly IssuedSpanEntry[] {
   const nonClause = catalog.spans.filter((span) => span.kind !== "clause");
   return nonClause.filter((span) =>
-    !nonClause.some(
-      (other) =>
-        other !== span &&
-        other.rel_start >= span.rel_start &&
-        other.rel_end <= span.rel_end &&
-        other.rel_end - other.rel_start < span.rel_end - span.rel_start
-    )
+    !nonClause.some((o) => o !== span && o.rel_start >= span.rel_start && o.rel_end <= span.rel_end && o.rel_end - o.rel_start < span.rel_end - span.rel_start)
   );
 }
 
@@ -231,8 +201,55 @@ export function issuedSpanPromptLines(catalogs: readonly HostSpanCatalog[]): rea
   return formatSpanLines(catalogs, MAX_PROMPT_SPANS, MAX_PROMPT_SPAN_CHARS, undefined);
 }
 
+function catalogHeaderParts(catalog: HostSpanCatalog, questionDayMs: number | undefined): string {
+  const recorded = formatIsoWithUtcWeekday(catalog.exposure.recorded_at) ?? "";
+  const speaker = catalog.exposure.turn_attribution?.speaker ?? "";
+  const eventDayMs = questionDayMs !== undefined ? parseUtcCalendarDayMs(catalog.exposure.recorded_at) : undefined;
+  let deltaPart = "";
+  if (questionDayMs !== undefined && eventDayMs !== undefined) {
+    const d = Math.round((questionDayMs - eventDayMs) / MS_PER_DAY);
+    deltaPart = ` | delta_days=${d >= 0 ? `${d}d_before_current` : `${-d}d_after_current`}`;
+  }
+  return `recorded=${recorded}${deltaPart} | speaker=${speaker}`;
+}
+
 export function focusedSpanPromptLines(catalogs: readonly HostSpanCatalog[], questionDayMs?: number): readonly string[] {
-  return formatSpanLines(catalogs, FOCUSED_MAX_SPANS, FOCUSED_MAX_CHARS, questionDayMs);
+  const groups = catalogs.map((catalog, catalogIdx) => {
+    const srcNum = catalogIdx + 1;
+    const isAssistant = (catalog.exposure.turn_attribution?.speaker ?? "").toLowerCase() === "assistant";
+    const header = `=== C${srcNum} | ${catalogHeaderParts(catalog, questionDayMs)} ===`;
+    const spans = leafPromptSpansForCatalog(catalog).slice(0, isAssistant ? 6 : 32).map((span) => `[C${srcNum}:${span.span_id}] ${span.text}`);
+    return { catalogIdx, isAssistant, header, spans };
+  });
+  const accepted = new Map<number, { header: string; lines: string[] }>();
+  let spanCount = 0, totalChars = 0;
+  for (const g of groups) {
+    if (g.isAssistant || g.spans.length === 0) continue;
+    if (spanCount >= FOCUSED_MAX_SPANS || totalChars + g.header.length + g.spans[0]!.length > FOCUSED_MAX_CHARS) continue;
+    const lines: string[] = [];
+    totalChars += g.header.length;
+    for (const s of g.spans) {
+      if (spanCount >= FOCUSED_MAX_SPANS || totalChars + s.length > FOCUSED_MAX_CHARS) break;
+      lines.push(s); spanCount += 1; totalChars += s.length;
+    }
+    if (lines.length > 0) accepted.set(g.catalogIdx, { header: g.header, lines });
+  }
+  const asstGroups = groups.filter((g) => g.isAssistant && g.spans.length > 0);
+  for (let round = 0; round < 6 && spanCount < FOCUSED_MAX_SPANS; round += 1) {
+    let added = false;
+    for (const g of asstGroups) {
+      const s = g.spans[round];
+      if (s === undefined) continue;
+      const existing = accepted.get(g.catalogIdx);
+      const extraCost = (existing === undefined ? g.header.length : 0) + s.length;
+      if (spanCount >= FOCUSED_MAX_SPANS || totalChars + extraCost > FOCUSED_MAX_CHARS) continue;
+      const bucket = existing ?? { header: g.header, lines: [] };
+      if (existing === undefined) accepted.set(g.catalogIdx, bucket);
+      bucket.lines.push(s); spanCount += 1; totalChars += extraCost; added = true;
+    }
+    if (!added) break;
+  }
+  return [...accepted.entries()].sort(([a], [b]) => a - b).flatMap(([, g]) => [g.header, ...g.lines]);
 }
 
 function formatSpanLines(
@@ -240,18 +257,10 @@ function formatSpanLines(
 ): readonly string[] {
   const perCatalog: PromptSpanCandidate[][] = catalogs.map((catalog, catalogIdx) => {
     const srcNum = catalogIdx + 1;
-    const recorded = formatIsoWithUtcWeekday(catalog.exposure.recorded_at) ?? "";
-    const speaker = catalog.exposure.turn_attribution?.speaker ?? "";
-    const eventDayMs = questionDayMs !== undefined ? parseUtcCalendarDayMs(catalog.exposure.recorded_at) : undefined;
-    const deltaPart = questionDayMs !== undefined && eventDayMs !== undefined
-      ? (() => {
-          const d = Math.round((questionDayMs - eventDayMs) / MS_PER_DAY);
-          return ` | delta_days=${d >= 0 ? `${d}d_before_current` : `${-d}d_after_current`}`;
-        })()
-      : "";
+    const meta = catalogHeaderParts(catalog, questionDayMs);
     return leafPromptSpansForCatalog(catalog).map((span) => ({
       catalogIdx, relStart: span.rel_start, relEnd: span.rel_end,
-      line: `[C${srcNum}:${span.span_id} | src=${srcNum} | recorded=${recorded}${deltaPart} | speaker=${speaker}]: ${span.text}`
+      line: `[C${srcNum}:${span.span_id} | src=${srcNum} | ${meta}]: ${span.text}`
     }));
   });
   const selected: PromptSpanCandidate[] = [], exhausted = new Array<boolean>(catalogs.length).fill(false);
@@ -262,12 +271,9 @@ function formatSpanLines(
       if (exhausted[catalogIdx]) continue;
       const candidate = perCatalog[catalogIdx]![round];
       if (candidate === undefined || totalChars + candidate.line.length > maxChars) {
-        exhausted[catalogIdx] = true;
-        continue;
+        exhausted[catalogIdx] = true; continue;
       }
-      selected.push(candidate);
-      totalChars += candidate.line.length;
-      addedInRound = true;
+      selected.push(candidate); totalChars += candidate.line.length; addedInRound = true;
       if (selected.length >= maxSpans) break;
     }
     if (!addedInRound) break;
@@ -342,19 +348,15 @@ export function groundingUserPrompt(input: {
 export function focusedExtractionSystemPrompt(): string {
   return [
     "Return ONE JSON object only with schema:",
-    '{"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence","identity_sort":"occurrence"|"event_episode"|"entity"|"weekday_slot"|"holder_item_class","required_holders":[string],"subject_requirement":"any"|"attributed_match","include_planned":boolean,"time_window":{"start_iso":string,"end_iso":string},"time_windows":[{"start_iso":string,"end_iso":string}],"premise_goals":[{"goal_id":string,"focus_tokens":[string],"join_vars":[string],"output_vars":[string]}],"latest":{"entity_key":string,"attribute_key":string,"as_of_iso":string},"temporal_diff":{"start_goal_id":string,"end_goal_id":string}},"mentions":[{"observation_id":string,"span_id":string,"verbatim_text":string,"binding_key":string,"entity_binding":string,"holder_binding":"self_user"|"other_person"|"assistant"|"unspecified","polarity":"affirmed"|"negated"|"hypothetical"|"queried","realization":"realized"|"planned_or_intended"|"habitual"|"uncertain","time_binding":{"kind":"point"|"interval"|"unbound","start_iso":string,"end_iso":string,"time_span_id":string},"measure":{"value":number,"unit":string,"extensive":boolean},"state_update":{"entity_key":string,"attribute_key":string,"value_text":string},"bindings":{},"satisfied_goal_ids":[string],"supersedes_observation_id":string,"qualification":{"status":"confirmed"|"guarded"|"disqualified"}}],"equality_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}],"difference_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}]}',
-    'Rules: cite exact C<n>:S<m> span_id values. Set subject_requirement="attributed_match" when Question asks about User or a specific named speaker ("any" only when asking about Assistant-authored story/book/explanation content); set include_planned=false for completed/past/attended events, counts, or sums (true only for future/upcoming/scheduled plans); use time_windows for multiple disjoint periods and time_window for one relative window ("a week ago" -> [question_date-9d, question_date-5d], "past three months" -> [question_date-92d, question_date]).',
-    'For weekday_slot emit one mention per distinct weekday with bindings:{"weekday":"1".."7"} (1=Mon..7=Sun) and realization:"habitual". For conjunctions ("helps X do P and brings X Q"), use identity_sort:"holder_item_class", required_holders:["P","Q"], bindings:{"holder":"P"|"Q","item_class":slug}, never marking an activity that relieves/escapes Q as bringing Q (or set qualification:{"status":"disqualified"}).',
-    'Emit a separate mention (distinct observation_id) for EVERY qualifying item across C1..Ck even on the same span, INCLUDING unnamed quantified items (e.g. unnamed novel with page count) and verbal/adverbial emotions; give identical entity_binding/binding_key + equality_edges to mentions of the SAME physical item/kit/trip, and difference_edges between distinct items.',
-    'Set holder_binding="self_user" for User/queried speaker facts, "other_person" for another person/friend, "assistant" for Assistant advice. Resolve relative dates ("yesterday","last month","last week","two weekends later" on Friday D -> Weekend #1 D+1..D+2, Weekend #2 D+8..D+9) against THAT span\'s recorded date (not question_date when delta_days is old); if text states an explicit finished month, date time_binding to that month. For cross-memory premise joins, emit two premise_goals sharing join_vars (put output_vars ONLY on the second goal), set bindings with both vars, and tag satisfied_goal_ids.'
+    '{"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence","identity_sort":"occurrence"|"event_episode"|"entity"|"weekday_slot"|"conjunction_intersection","required_predicates":[string],"subject_requirement":"any"|"attributed_match","include_planned":boolean,"time_window":null|{"start_iso":string,"end_iso":string},"time_windows":[{"start_iso":string,"end_iso":string}],"premise_goals":[{"goal_id":string,"focus_tokens":[string],"join_vars":[string],"output_vars":[string]}],"latest":{"entity_key":string,"attribute_key":string,"as_of_iso":string},"temporal_diff":{"start_goal_id":string,"end_goal_id":string}},"mentions":[{"observation_id":string,"span_id":string,"verbatim_text":string,"item_id":string,"holder_binding":"self_user"|"other_person"|"assistant"|"unspecified","polarity":"affirmed"|"negated"|"hypothetical"|"queried","realization":"realized"|"planned_or_intended"|"habitual"|"uncertain","time_binding":{"kind":"point"|"interval"|"unbound","start_iso":string,"end_iso":string,"time_span_id":string},"measure":{"value":number,"unit":string,"extensive":true},"state_update":{"entity_key":string,"attribute_key":string,"value_text":string},"bindings":{},"satisfied_goal_ids":[string],"supersedes_observation_id":string,"qualification":{"status":"confirmed"|"guarded"|"disqualified"}}],"equality_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}],"difference_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}]}',
+    '1) Spans & time_window: cite exact C<n>:S<m> span_id values from [C<n>:S<m>] span lines under === C<n> | ... === headers. Set subject_requirement="attributed_match" when Question asks about User or a specific named speaker ("any" only for Assistant-authored story/book/explanation content); set include_planned=false for completed/past/attended events, counts, or sums (true only for future/upcoming/scheduled plans). time_window MUST be null (and time_windows:[]) UNLESS Question explicitly restricts events to a calendar month/season/recent range ("in January and March", "in the past three months", "a week ago" -> [question_date-9d, question_date-5d], "past three months" -> [question_date-92d, question_date]). NEVER set time_window on all-time counts ("How many X have I..."), "When did...", "Where did...", "How many days a week...", or general factual/conjunction questions!',
+    '2) identity_sort: use "entity" for distinct physical objects/kits/books/items, "event_episode" for distinct trips/events, "weekday_slot" (emitting one mention per distinct weekday with bindings:{"weekday":"1".."7"} 1=Mon..7=Sun and realization:"habitual", NEVER bundling multiple weekdays into one measure:3 mention!) for "how many days a week", and "conjunction_intersection" (required_predicates:[P,Q], bindings:{"holder":P|Q,"item_class":slug}) ONLY when Question requires ONE item/activity to satisfy TWO predicates simultaneously (never marking an activity that relieves/escapes Q as bringing Q, or set qualification:{"status":"disqualified"}).',
+    '3) item_id & completeness: emit a separate mention (distinct observation_id) for EVERY qualifying item across C1..Ck even on the same span, INCLUDING unnamed quantified items (e.g. unnamed novel with page count) and verbal/adverbial emotions; give each distinct specific item/kit/book/trip/venue/country its own specific slug (e.g. "revell-f15-eagle", "spitfire-mkv", "tiger-i-tank", "b29-bomber", "69-camaro", "muir-woods-hike", "big-sur-road-trip", "yosemite-camping", "jan-novel-416p", "nightingale-440p", "sweden" — NEVER generic category words like "model_kit" or "trip", and NEVER "self_user"!), giving cross-session mentions of the SAME physical item/trip the exact same item_id + equality_edges and distinct items difference_edges.',
+    '4) time_binding & joins: set holder_binding="self_user" for User/queried speaker facts, "other_person" for another person/friend, "assistant" for Assistant advice. Set time_binding:{"kind":"unbound"} when a speaker reminisces about an older undated past event ("before that, I submitted to ACL", "four years ago from my home country", "I recently got back from Yosemite" without a specific day when another session gives "got back ... today") — NEVER copy the span\'s recorded chat date onto an older undated past event! Only set kind:"point"|"interval" when the text states when that event happened ("today", "yesterday", "last weekend", "in late April", "in January", "February 1st", "two weekends later" on Friday D -> Weekend #1 D+1..D+2, Weekend #2 D+8..D+9), resolving relative dates against THAT span\'s recorded date (not question_date when delta_days is old). For "When did I submit X?" across two memories (submitted X to venue V + venue V submission date D), emit BOTH mentions and link them via two premise_goals sharing join_vars:["venue"] with output_vars:["submission_date"] ONLY on the venue-date goal, set bindings with both vars, and tag satisfied_goal_ids.'
   ].join("\n");
 }
 
-export function focusedExtractionUserPrompt(input: {
-  readonly question: string;
-  readonly questionDate?: string;
-  readonly spanLines: readonly string[];
-}): string {
+export function focusedExtractionUserPrompt(input: { readonly question: string; readonly questionDate?: string; readonly spanLines: readonly string[] }): string {
   const formattedDate = formatIsoWithUtcWeekday(input.questionDate);
   const dateLine = formattedDate === undefined || formattedDate.length === 0 ? "" : `\nquestion_date: ${formattedDate}`;
   return `question: ${input.question}${dateLine}\nspans:\n${input.spanLines.join("\n")}`;
@@ -368,8 +370,7 @@ function catalogsFromPublicRow(
   const out: HostSpanCatalog[] = [];
   for (const fragment of extractVerifiableRowFragments(row)) {
     const exposure = buildFragmentExposure(row, fragment, index, workspaceId, topDeliveryId, decodedDisclosure);
-    if (exposure === undefined) continue;
-    try { out.push(issueHostSpanCatalog(exposure)); } catch { continue; }
+    if (exposure !== undefined) { try { out.push(issueHostSpanCatalog(exposure)); } catch { continue; } }
   }
   return out;
 }
@@ -441,10 +442,8 @@ function parseBridgeQueries(value: unknown): readonly string[] | undefined {
   const seen = new Set<string>(), out: string[] = [];
   for (const item of value) {
     const text = asString(item)?.trim();
-    if (text === undefined || text.length === 0 || text.length > 256) continue;
-    const key = text.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key); out.push(text);
+    if (text === undefined || text.length === 0 || text.length > 256 || seen.has(text.toLowerCase())) continue;
+    seen.add(text.toLowerCase()); out.push(text);
     if (out.length >= 6) break;
   }
   return out.length === 0 ? undefined : out;
@@ -480,15 +479,10 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
   const start = trimmed.indexOf("{"), end = trimmed.lastIndexOf("}");
   return start >= 0 && end > start ? tryParseRecord(trimmed.slice(start, end + 1)) : undefined;
 }
-
 function tryParseRecord(text: string): Record<string, unknown> | undefined {
   try { return asPublicRecord(JSON.parse(text)); } catch { return undefined; }
 }
-
 function recordList(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.flatMap((item) => { const r = asPublicRecord(item); return r === undefined ? [] : [r]; }) : [];
 }
-
-function asString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
+function asString(value: unknown): string | undefined { return typeof value === "string" && value.length > 0 ? value : undefined; }

@@ -42,6 +42,7 @@ const PREPARED_FIELD = new WeakMap<InformationIndex, () => void>();
 const PREPARED_FIELD_REBIND = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => InformationIndex>();
 const PREPARED_CONTINUATION_PREVIEW = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => Continuation | null>();
 const PREPARED_BYTES = new WeakMap<InformationIndex, number>();
+const COMMITTED_REVISION_BYTES = new WeakMap<InformationIndex, number>();
 const PREPARED_WORKSPACE = new WeakMap<InformationIndex, string>();
 const PREPARED_DEADLINE = new WeakMap<InformationIndex, number>();
 const VALIDATE_SOURCE = new WeakMap<InformationIndex, () => void>();
@@ -121,6 +122,7 @@ function releasePreparation(retained: InformationIndex): void {
   VALIDATE_SOURCE.delete(retained);
   PENDING_ISSUE.delete(retained);
   PREPARED_BYTES.delete(retained);
+  COMMITTED_REVISION_BYTES.delete(retained);
   PREPARED_WORKSPACE.delete(retained);
   PREPARED_DEADLINE.delete(retained);
 }
@@ -138,6 +140,14 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
     if (Date.now() >= deadline) throw new CoreError("CONFLICT", "Recall preparation expired");
     commit();
   });
+  const origRevisionBytes = COMMITTED_REVISION_BYTES.get(index) ?? (state.projection_progress === undefined ? 0 : retainCommittedRevisions(
+    state.projection_progress,
+    state.projection_progress.delivered_entries,
+    priorProgress === undefined,
+    state.projection_progress.delivered_products,
+    state.projection_progress.revision_allocator
+  ).bytes);
+  COMMITTED_REVISION_BYTES.set(index, origRevisionBytes);
   if (executionKey !== undefined) {
     const computeReboundPlan = (nextIndex: InformationIndex) => {
       const progress = state.projection_progress;
@@ -148,6 +158,7 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
       const nextInFieldIds = new Set(inFieldEntries.map(productIdOfEntry));
       const evictedInField = index.entries.some((entry) =>
         fieldProductIds.has(productIdOfEntry(entry)) && !nextInFieldIds.has(productIdOfEntry(entry)));
+      let nextRevisionBytes = origRevisionBytes;
       const updatedState: FieldEngineState = progress === undefined ? state : (() => {
         const baseDelivered = priorProgress?.delivered_entries ?? {};
         const baseProducts = priorProgress?.delivered_products;
@@ -167,7 +178,15 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
           ...(baseAllocator === undefined ? {} : { revision_allocator: baseAllocator })
         };
         const retained = retainCommittedRevisions(baseProgress, merged, priorProgress === undefined, nextProducts, baseAllocator);
-        return { ...state, projection_progress: retained.progress };
+        nextRevisionBytes = retained.bytes;
+        const revisionByteDelta = Math.max(0, nextRevisionBytes - origRevisionBytes);
+        return {
+          ...state,
+          projection_progress: retained.progress,
+          ...(state.remaining_memory_bytes === undefined ? {} : {
+            remaining_memory_bytes: Math.max(0, state.remaining_memory_bytes - revisionByteDelta)
+          })
+        };
       })();
       const committedMap = updatedState.projection_progress?.delivered_entries ?? {};
       const remainingInField = [...acceptingFieldIds].filter((id) => committedMap[id] === undefined).length;
@@ -189,7 +208,7 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
         ...(view.cap_contracts === undefined ? {} : { cap_contracts: view.cap_contracts }),
         ...(view.claim_demands === undefined ? {} : { claim_demands: view.claim_demands })
       };
-      return { updatedState, committedMap, needsContinuation, unsealedControl };
+      return { updatedState, committedMap, needsContinuation, unsealedControl, nextRevisionBytes };
     };
     PREPARED_CONTINUATION_PREVIEW.set(index, (nextIndex) => {
       const plan = computeReboundPlan(nextIndex);
@@ -203,6 +222,7 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
         : null;
       const reboundIndex: InformationIndex = reboundContinuation === nextIndex.continuation ? nextIndex : { ...nextIndex, continuation: reboundContinuation };
       const nextCommit = prepareFieldCommit(plan.updatedState, reboundIndex.continuation ?? request.continuation ?? null, reboundIndex, executionKey, request.workspace_id, deadline);
+      COMMITTED_REVISION_BYTES.set(reboundIndex, plan.nextRevisionBytes);
       stageIndexField(reboundIndex, nextCommit, plan.updatedState, request, deadline, executionKey, priorProgress, onRebindState);
       return reboundIndex;
     });
@@ -212,6 +232,7 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
   PREPARED_DEADLINE.set(index, deadline);
 }
 
+export function committedRevisionRetentionBytes(index: InformationIndex): number { return COMMITTED_REVISION_BYTES.get(index) ?? 0; }
 export function preparedFieldRetentionBytes(index: InformationIndex): number { return PREPARED_BYTES.get(index) ?? 0; }
 export function preparedFieldDeadline(index: InformationIndex): number | undefined { return PREPARED_DEADLINE.get(index); }
 
@@ -310,6 +331,7 @@ export function transferPreparedIndexStateWithRollback(
   const origPending = PENDING_ISSUE.get(fromIndex);
   const origValidate = VALIDATE_SOURCE.get(fromIndex);
   const origBytes = PREPARED_BYTES.get(fromIndex);
+  const origRevBytes = COMMITTED_REVISION_BYTES.get(fromIndex);
   const origWs = PREPARED_WORKSPACE.get(fromIndex);
   const origDeadline = PREPARED_DEADLINE.get(fromIndex);
 
@@ -322,7 +344,9 @@ export function transferPreparedIndexStateWithRollback(
   } else {
     if (origField !== undefined) { PREPARED_FIELD.set(targetIndex, origField); PREPARED_FIELD.delete(fromIndex); }
     PREPARED_CONTINUATION_PREVIEW.delete(fromIndex);
+    if (origRevBytes !== undefined) COMMITTED_REVISION_BYTES.set(targetIndex, origRevBytes);
   }
+  COMMITTED_REVISION_BYTES.delete(fromIndex);
   if (origPending !== undefined) { PENDING_ISSUE.set(targetIndex, origPending); PENDING_ISSUE.delete(fromIndex); }
   if (origValidate !== undefined) { VALIDATE_SOURCE.set(targetIndex, origValidate); VALIDATE_SOURCE.delete(fromIndex); }
   if (origBytes !== undefined) {
@@ -343,6 +367,7 @@ export function transferPreparedIndexStateWithRollback(
     if (origPending !== undefined) PENDING_ISSUE.set(fromIndex, origPending);
     if (origValidate !== undefined) VALIDATE_SOURCE.set(fromIndex, origValidate);
     if (origBytes !== undefined) PREPARED_BYTES.set(fromIndex, origBytes);
+    if (origRevBytes !== undefined) COMMITTED_REVISION_BYTES.set(fromIndex, origRevBytes);
     if (origWs !== undefined) PREPARED_WORKSPACE.set(fromIndex, origWs);
     if (origDeadline !== undefined) PREPARED_DEADLINE.set(fromIndex, origDeadline);
   };
@@ -509,6 +534,7 @@ export function commitPreparedIndex(input: Readonly<{
   }
   input.payload.remainingMemoryBytes -= prepared.retention_bytes;
   input.cost.add("index", { charged_retained_bytes: prepared.retention_bytes });
+  COMMITTED_REVISION_BYTES.set(input.index, prepared.retention_bytes);
   if (prepared.pending !== undefined) PENDING_ISSUE.set(input.index, prepared.pending);
   // The fitted previews are exactly what the public surface displays for this page;
   // the payload retains the full hydrated previews so a later page never reuses a

@@ -14,7 +14,7 @@ export type TaskObservationSessionInput = Readonly<{
   last_read_failed?: boolean; cancelled?: boolean;
 }>;
 export type TaskObservationSessionStep = Readonly<{
-  receipt_id?: string; action_key: string; cost: number; outcome: "observed" | "read_failed" | "cancelled";
+  receipt_id?: string; action_key: string; cost: number; outcome: "observed" | "read_failed" | "resource_limited" | "cancelled";
   action_kind?: GapLegalAction["kind"]; newly_covered_bytes?: number; newly_admitted_count?: number;
 }>;
 /** Theorem 2 Eq. (4.1): exact coarsest Brzozowski state count N_{n,k,h} under bounded insertion horizon h. */
@@ -69,11 +69,14 @@ export function checkObservationReservation(session: TaskObservationSession, wor
   return { allowed: true };
 }
 
-/** Advances a TaskObservationSession idempotently per receipt_id, distinguishing observed from read_failed. */
+/** Advances a TaskObservationSession idempotently per receipt_id, distinguishing observed, read_failed, and resource_limited. */
 export function advanceTaskObservationSession(session: TaskObservationSession, step: TaskObservationSessionStep): TaskObservationSession {
   assertFiniteNonNegative(step.cost, "step.cost");
   if (step.receipt_id !== undefined && session.applied_receipt_ids.includes(step.receipt_id)) return session;
-  const nextSpent = session.spent_budget + step.cost, nextSteps = session.steps_taken + 1;
+  const effectiveCost = step.outcome === "resource_limited"
+    ? Math.max(step.cost, Math.max(0, session.total_budget - session.spent_budget - session.finalization_reserve))
+    : step.cost;
+  const nextSpent = session.spent_budget + effectiveCost, nextSteps = session.steps_taken + 1;
   if (!Number.isFinite(nextSpent)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
   if (!Number.isSafeInteger(nextSteps)) throw new CoreError("VALIDATION", "session step arithmetic overflow");
   const nextReceipts = step.receipt_id === undefined ? session.applied_receipt_ids : [...session.applied_receipt_ids, step.receipt_id].sort();

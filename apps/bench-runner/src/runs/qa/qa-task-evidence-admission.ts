@@ -28,6 +28,8 @@ import type { GroundingCatalogs, GroundingProposal } from "./qa-task-evidence-ca
 
 const DATE_ONLY_ISO_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const FLEX_DATE_RE = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:[^\d]+(\d{2}):(\d{2})(?::(\d{2}))?)?/u;
+const HOLDER_ECHO_RE = /^(?:self[_-]user|other[_-]person|assistant|unspecified)$/iu;
+const SPAN_REF_ECHO_RE = /^C\d+:S\d+$/iu;
 
 export interface GroundingAdmission {
   readonly contract: TaskContract | undefined;
@@ -40,13 +42,15 @@ export interface GroundingAdmission {
 export function admitGroundingProposal(
   proposal: GroundingProposal, catalogs: GroundingCatalogs, question: string, questionDate?: string
 ): GroundingAdmission {
+  const contractRecord = asPublicRecord(proposal.contract);
+  const rawTaskKind = asBoundedId(contractRecord?.task_kind);
   const contract = sanitizeTaskContract(proposal.contract, question, questionDate);
   const admitted: GroundedObservation[] = [];
   const seenObservationKeys = new Map<string, string>();
   const idRemap = new Map<string, string>();
   let rejectedMentions = 0;
   for (const mention of proposal.mentions) {
-    const observation = admitMention(mention, catalogs, contract);
+    const observation = admitMention(mention, catalogs, contract, rawTaskKind);
     if (observation === undefined) { rejectedMentions += 1; continue; }
     const dedupKey = `${observation.root_id}\0${observation.mention_span.span_id}\0${observation.canonical_key ?? observation.observation_id}\0${observation.bindings?.weekday ?? ""}\0${observation.bindings?.holder ?? ""}\0${observation.bindings?.item_class ?? ""}`;
     const existingId = seenObservationKeys.get(dedupKey);
@@ -78,7 +82,7 @@ export function buildCallerTaskEvidence(admission: GroundingAdmission, maxObserv
 function sanitizeTaskContract(value: unknown, question: string, questionDate?: string): TaskContract | undefined {
   const record = asPublicRecord(value) ?? {};
   const queryTokens = collectQueryTokens(question, record.bridge_hints);
-  const identitySort = mapIdentitySort(record.identity_sort, record.required_holders);
+  const identitySort = mapIdentitySort(record.identity_sort, record.required_predicates ?? record.required_holders);
   const premiseGoals = mapPremiseGoals(record.premise_goals, record.temporal_diff);
   const taskKind = asBoundedId(record.task_kind);
   const allowedRealizationStates: TaskContract["allowed_realization_states"] =
@@ -134,17 +138,22 @@ function mapObjective(record: Record<string, unknown>, questionDate?: string): T
 }
 
 function mapTemporalRequirement(timeWindow: unknown, timeWindows: unknown, questionDate?: string): TaskContract["temporal_requirement"] {
-  const rawList = Array.isArray(timeWindows) && timeWindows.length > 0 ? timeWindows.slice(0, 16) : timeWindow !== undefined ? [timeWindow] : [];
+  const rawList = Array.isArray(timeWindows) && timeWindows.length > 0 ? timeWindows.slice(0, 16) : timeWindow !== undefined && timeWindow !== null ? [timeWindow] : [];
   const valid: Array<{ start_iso: string; end_iso: string }> = [];
   for (const item of rawList) {
     const rec = asPublicRecord(item);
-    const startIso = normalizeInstant(asString(rec?.start_iso), "start");
-    const endIso = normalizeInstant(asString(rec?.end_iso) ?? asString(rec?.start_iso), "end");
+    const rawStart = asString(rec?.start_iso), rawEnd = asString(rec?.end_iso) ?? rawStart;
+    const startIso = normalizeInstant(rawStart, "start"), endIso = normalizeInstant(rawEnd, "end");
     if (startIso === undefined || endIso === undefined) continue;
+    if (rawStart !== undefined && !DATE_ONLY_ISO_RE.test(rawStart.trim()) && startIso === endIso) continue;
     const cmp = compareObservationInstants(startIso, endIso);
     if (cmp !== undefined && cmp <= 0) valid.push({ start_iso: startIso, end_iso: endIso });
   }
   if (valid.length === 0) return { kind: "any" };
+  const qDay = normalizeInstant(questionDate, "end")?.slice(0, 10);
+  if (valid.length === 1 && qDay !== undefined && valid[0]!.start_iso.slice(0, 10) === qDay && valid[0]!.end_iso.slice(0, 10) === qDay) {
+    return { kind: "any" };
+  }
   valid.sort((a, b) => compareObservationInstants(a.start_iso, b.start_iso) ?? 0);
   let minStart = valid[0]!.start_iso, maxEnd = valid[0]!.end_iso;
   for (const iv of valid.slice(1)) {
@@ -155,13 +164,13 @@ function mapTemporalRequirement(timeWindow: unknown, timeWindows: unknown, quest
   return { kind: "within_window", start_iso: minStart, end_iso: maxEnd, ...(valid.length >= 2 ? { intervals: valid } : {}), interpretation_clock: clock };
 }
 
-function mapIdentitySort(value: unknown, requiredHolders?: unknown): TaskContract["identity_sort"] | undefined {
+function mapIdentitySort(value: unknown, requiredPredicates?: unknown): TaskContract["identity_sort"] | undefined {
   const kind = asString(value);
   if (kind === "weekday_slot") return { kind: "recurrence_slot", projection: "weekday" };
   if (kind === "activity_slot") return { kind: "recurrence_slot", projection: "activity_slot" };
-  if (kind === "holder_item_class") {
-    const holders = stringArray(requiredHolders, 16, 128);
-    return holders.length >= 2 ? { kind: "holder_item_class", holders } : undefined;
+  if (kind === "conjunction_intersection" || kind === "holder_item_class") {
+    const holders = stringArray(requiredPredicates, 16, 128);
+    return holders.length >= 2 ? { kind: "holder_item_class", holders } : holders.length === 1 ? { kind: "entity" } : undefined;
   }
   if (kind === "event_episode" || kind === "event_instance") return { kind: "event_instance" };
   if (kind === "entity" || kind === "type_category" || kind === "attribute_state") return { kind: "entity" };
@@ -204,26 +213,43 @@ function mapPremiseGoals(value: unknown, temporalDiff: unknown): readonly Premis
   return goals;
 }
 
+function spanMatchesQuote(spanText: string, quote: string): boolean {
+  return spanText.includes(quote) || spanText.normalize("NFKC").includes(quote.normalize("NFKC"));
+}
+
+function snapSpanByQuote(
+  catalogs: GroundingCatalogs, spanRef: string, directCatalog: HostSpanCatalog | undefined, quote: string
+): GroundingCatalogs["bySpanRef"] extends ReadonlyMap<string, infer V> ? V | undefined : never {
+  const catMatch = /^C(\d+):/iu.exec(spanRef);
+  const cited = directCatalog ?? (catMatch !== null ? catalogs.catalogs[Number(catMatch[1]) - 1] : undefined);
+  const shortest = (matches: readonly { catalog: HostSpanCatalog; span: HostSpanCatalog["spans"][number] }[]) =>
+    [...matches].sort((a, b) => a.span.text.length - b.span.text.length)[0];
+  if (cited !== undefined) {
+    const local = cited.spans.filter((s) => s.kind !== "exposure" && spanMatchesQuote(s.text, quote)).map((span) => ({ catalog: cited, span }));
+    if (local.length > 0) return shortest(local);
+  }
+  if (quote.length >= 16) {
+    const global = catalogs.catalogs.flatMap((catalog) =>
+      catalog.spans.filter((s) => s.kind !== "exposure" && spanMatchesQuote(s.text, quote)).map((span) => ({ catalog, span }))
+    );
+    if (global.length > 0 && new Set(global.map((m) => m.catalog)).size === 1) return shortest(global);
+  }
+  return undefined;
+}
+
 function admitMention(
-  mention: Record<string, unknown>,
-  catalogs: GroundingCatalogs,
-  contract: TaskContract | undefined
+  mention: Record<string, unknown>, catalogs: GroundingCatalogs, contract: TaskContract | undefined, rawTaskKind?: string
 ): GroundedObservation | undefined {
-  const spanRef = asBoundedId(mention.span_id);
-  const observationId = asBoundedId(mention.observation_id);
+  const spanRef = asBoundedId(mention.span_id), observationId = asBoundedId(mention.observation_id);
   if (spanRef === undefined || observationId === undefined) return undefined;
-  const binding = catalogs.bySpanRef.get(spanRef);
+  const directBinding = catalogs.bySpanRef.get(spanRef);
+  const quote = asString(mention.verbatim_text);
+  const binding = quote === undefined ? directBinding
+    : directBinding !== undefined && spanMatchesQuote(directBinding.span.text, quote) ? directBinding
+      : snapSpanByQuote(catalogs, spanRef, directBinding?.catalog, quote);
   if (binding === undefined) return undefined;
   const { catalog, span } = binding;
-  const quote = asString(mention.verbatim_text);
-  if (
-    quote !== undefined &&
-    !span.text.includes(quote) &&
-    !span.text.normalize("NFKC").includes(quote.normalize("NFKC"))
-  ) {
-    return undefined;
-  }
-  const baseCandidate = buildObservationCandidate(mention, observationId, span.span_id, catalog, catalogs, contract);
+  const baseCandidate = buildObservationCandidate(mention, observationId, span.span_id, catalog, catalogs, contract, rawTaskKind);
   const primary = tryAdmit(catalog, baseCandidate);
   if (primary !== undefined) return primary;
   if (baseCandidate.temporal_reading.kind !== "undated") {
@@ -233,24 +259,21 @@ function admitMention(
 }
 
 function tryAdmit(catalog: HostSpanCatalog, candidate: GroundedObservationInput): GroundedObservation | undefined {
-  try {
-    const result = admitGroundedObservation(catalog, candidate);
-    return result.status === "admitted" ? result.observation : undefined;
-  } catch {
-    return undefined;
-  }
+  try { const result = admitGroundedObservation(catalog, candidate); return result.status === "admitted" ? result.observation : undefined; }
+  catch { return undefined; }
 }
 
 function buildObservationCandidate(
   mention: Record<string, unknown>, observationId: string, spanId: string,
-  catalog: HostSpanCatalog, catalogs: GroundingCatalogs, contract: TaskContract | undefined
+  catalog: HostSpanCatalog, catalogs: GroundingCatalogs, contract: TaskContract | undefined, rawTaskKind?: string
 ): GroundedObservationInput {
-  const canonicalKey = asCanonicalId(mention.binding_key) ?? asCanonicalId(mention.entity_binding);
+  const rawKey = cleanEntityId(mention.item_id) ?? cleanEntityId(mention.binding_key) ?? cleanEntityId(mention.entity_binding);
+  const canonicalKey = asCanonicalId(rawKey);
   const temporal = mapTemporalReading(mention.time_binding, spanId, catalog, catalogs);
-  const effectiveAt = temporal.kind === "interval" ? temporal.start_iso : normalizeInstant(catalog.exposure.recorded_at, "start");
+  const effectiveAt = temporal.kind === "interval" ? temporal.start_iso : undefined;
   const goalIds = boundedIdArray(mention.satisfied_goal_ids, 16);
   const bindings = mapVariableBindings(mention, contract?.identity_sort);
-  const measure = mapMeasure(mention.measure, mention.state_update);
+  const measure = mapMeasure(mention.measure, mention.state_update, rawTaskKind === "measure_sum");
   const stateVal = stateValue(mention), supersedes = asBoundedId(mention.supersedes_observation_id);
   return {
     observation_id: observationId, task_revision: contract?.task_revision ?? "qa-task-1",
@@ -303,10 +326,7 @@ function mapTemporalReading(
   return { kind: "interval", start_iso: startIso, end_iso: endIso, time_span_id: sameCatalogSpanId ?? fallbackSpanId };
 }
 
-function mapVariableBindings(
-  mention: Record<string, unknown>,
-  identitySort: TaskContract["identity_sort"]
-): Record<string, string> | undefined {
+function mapVariableBindings(mention: Record<string, unknown>, identitySort: TaskContract["identity_sort"]): Record<string, string> | undefined {
   const out: Record<string, string> = {};
   const raw = asPublicRecord(mention.bindings);
   if (raw !== undefined) {
@@ -317,22 +337,14 @@ function mapVariableBindings(
     }
   }
   const update = asPublicRecord(mention.state_update);
-  const sortKey = asString(mention.binding_key) ?? asString(mention.entity_binding);
-  if (
-    (identitySort?.kind === "entity" || identitySort?.kind === "event_instance") &&
-    sortKey !== undefined && sortKey.length <= 256 &&
-    out[identitySort.kind] === undefined && Object.keys(out).length < 16
-  ) {
+  const sortKey = cleanEntityId(mention.item_id) ?? cleanEntityId(mention.binding_key) ?? cleanEntityId(mention.entity_binding);
+  if ((identitySort?.kind === "entity" || identitySort?.kind === "event_instance") && sortKey !== undefined && sortKey.length <= 256 && out[identitySort.kind] === undefined && Object.keys(out).length < 16) {
     out[identitySort.kind] = sortKey;
   }
-  const entity = asString(update?.entity_key) ?? asString(mention.entity_binding);
+  const entity = cleanEntityId(update?.entity_key) ?? cleanEntityId(mention.item_id) ?? cleanEntityId(mention.entity_binding);
   const attr = asString(update?.attribute_key);
-  if (entity !== undefined && entity.length <= 256 && out.entity === undefined && Object.keys(out).length < 16) {
-    out.entity = entity;
-  }
-  if (attr !== undefined && attr.length <= 256 && out.attribute === undefined && Object.keys(out).length < 16) {
-    out.attribute = attr;
-  }
+  if (entity !== undefined && entity.length <= 256 && out.entity === undefined && Object.keys(out).length < 16) out.entity = entity;
+  if (attr !== undefined && attr.length <= 256 && out.attribute === undefined && Object.keys(out).length < 16) out.attribute = attr;
   return Object.keys(out).length === 0 ? undefined : out;
 }
 
@@ -369,12 +381,12 @@ function mentionRealization(mention: Record<string, unknown>): GroundedObservati
   return "realized_current";
 }
 
-function mapMeasure(value: unknown, stateUpdate: unknown): GroundedObservationInput["measure"] | undefined {
+function mapMeasure(value: unknown, stateUpdate: unknown, forceExtensive = false): GroundedObservationInput["measure"] | undefined {
   const record = asPublicRecord(value);
   if (record === undefined || typeof record.value !== "number" || !Number.isFinite(record.value)) return undefined;
   const rawUnit = asString(record.unit);
   if (rawUnit === undefined || rawUnit.length > 64) return undefined;
-  const intensive = record.extensive === false;
+  const intensive = !forceExtensive && record.extensive === false;
   const unit = intensive ? rawUnit : rawUnit.trim().toLowerCase();
   const stateKey = intensive ? asBoundedId(asPublicRecord(stateUpdate)?.attribute_key) : undefined;
   return { value: record.value, unit, kind: intensive ? "intensive" : "extensive", ...(stateKey === undefined ? {} : { state_key: stateKey }) };
@@ -386,45 +398,24 @@ function stateValue(mention: Record<string, unknown>): string | undefined {
 }
 
 function admitRelationEdges<T>(
-  prefix: "eq" | "diff",
-  edges: readonly Record<string, unknown>[],
-  observations: readonly GroundedObservation[],
-  admittedIds: ReadonlySet<string>,
-  idRemap: ReadonlyMap<string, string>,
-  catalogs: GroundingCatalogs,
-  admitFn: (
-    input: {
-      edge_id: string;
-      left_observation_id: string;
-      right_observation_id: string;
-      supporting_spans?: readonly GroundedObservation["mention_span"][];
-      epistemic_status: "structural_exact";
-    },
-    observations: readonly GroundedObservation[],
-    catalogs: readonly HostSpanCatalog[]
-  ) => T
+  prefix: "eq" | "diff", edges: readonly Record<string, unknown>[], observations: readonly GroundedObservation[],
+  admittedIds: ReadonlySet<string>, idRemap: ReadonlyMap<string, string>, catalogs: GroundingCatalogs,
+  admitFn: (input: { edge_id: string; left_observation_id: string; right_observation_id: string; supporting_spans?: readonly GroundedObservation["mention_span"][]; epistemic_status: "structural_exact" },
+    observations: readonly GroundedObservation[], catalogs: readonly HostSpanCatalog[]) => T
 ): T[] {
   const admitted: T[] = [];
   for (const [index, edge] of edges.entries()) {
-    const rawLeft = asBoundedId(edge.left_observation_id);
-    const rawRight = asBoundedId(edge.right_observation_id);
+    const rawLeft = asBoundedId(edge.left_observation_id), rawRight = asBoundedId(edge.right_observation_id);
     if (rawLeft === undefined || rawRight === undefined) continue;
-    const left = idRemap.get(rawLeft) ?? rawLeft;
-    const right = idRemap.get(rawRight) ?? rawRight;
+    const left = idRemap.get(rawLeft) ?? rawLeft, right = idRemap.get(rawRight) ?? rawRight;
     if (left === right || !admittedIds.has(left) || !admittedIds.has(right)) continue;
-    const witness = asBoundedId(edge.witness_span_id);
-    const binding = witness === undefined ? undefined : catalogs.bySpanRef.get(witness);
+    const witness = asBoundedId(edge.witness_span_id), binding = witness === undefined ? undefined : catalogs.bySpanRef.get(witness);
     try {
       admitted.push(admitFn({
-        edge_id: `${prefix}-${index + 1}`,
-        left_observation_id: left,
-        right_observation_id: right,
-        ...(binding === undefined ? {} : { supporting_spans: [binding.span] }),
-        epistemic_status: "structural_exact"
+        edge_id: `${prefix}-${index + 1}`, left_observation_id: left, right_observation_id: right,
+        ...(binding === undefined ? {} : { supporting_spans: [binding.span] }), epistemic_status: "structural_exact"
       }, observations, catalogs.catalogs));
-    } catch {
-      continue;
-    }
+    } catch { continue; }
   }
   return admitted;
 }
@@ -444,9 +435,11 @@ function normalizeInstant(value: string | undefined, bound: "start" | "end"): st
   return normalizeObservationInstantToUtc(`${y}-${mo}-${d}T${h}:${min}:${sec}Z`);
 }
 
-function asString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+function cleanEntityId(value: unknown): string | undefined {
+  const text = asString(value);
+  return text === undefined || HOLDER_ECHO_RE.test(text) || SPAN_REF_ECHO_RE.test(text) ? undefined : text;
 }
+function asString(value: unknown): string | undefined { return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined; }
 
 function asBoundedId(value: unknown): string | undefined {
   const text = asString(value);

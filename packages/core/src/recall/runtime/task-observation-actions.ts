@@ -11,7 +11,7 @@ import { sourceScopeEligible } from "../conditional-field/observers/observation-
 import type { SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
 import { mergePinnedByteRuns } from "../observation/physical-interval-coverage.js";
 import { tokenizeNeutral } from "../observation/task-gap-routing.js";
-import { sourceMetadataFrom } from "./index-payload.js";
+import { MEMORY_PAYLOAD_READ_RESERVE, sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
@@ -32,11 +32,16 @@ export type PoolSlot = {
 };
 
 export type ActionExecutionOutcome = Readonly<{
-  outcome: "observed" | "read_failed";
+  outcome: "observed" | "read_failed" | "resource_limited";
   workCost: number;
   newlyCoveredBytes: number;
   addedRootIds: string[];
 }>;
+
+function remainingLoopMemoryBytes(input: ConditionalFieldRecallRequest, cost: RequestCostLedger): number {
+  const snap = cost.snapshot();
+  return Math.max(0, input.budget.memory_bytes - snap.native_bytes - snap.charged_retained_bytes);
+}
 
 /** Computes remaining work budget on RequestCostLedger from budgeted work minus spent phases and field work. */
 export function remainingRequestWorkUnits(input: ConditionalFieldRecallRequest, cost: RequestCostLedger): number {
@@ -86,9 +91,13 @@ function executeOpenAt(
   cost: RequestCostLedger,
   finalizationReserve: number
 ): ActionExecutionOutcome {
-  const available = availableLoopWork(input, cost, finalizationReserve);
-  if (input.readers.sourceRoot === undefined || available < 1) {
+  if (input.readers.sourceRoot === undefined) {
     return { outcome: "read_failed", workCost: 1, newlyCoveredBytes: 0, addedRootIds: [] };
+  }
+  const available = availableLoopWork(input, cost, finalizationReserve);
+  const remBytes = remainingLoopMemoryBytes(input, cost);
+  if (available < 1 || remBytes < 1) {
+    return { outcome: "resource_limited", workCost: 0, newlyCoveredBytes: 0, addedRootIds: [] };
   }
   const slot = pool.byRoot.get(gap.root_id);
   const rootKind: SourceEvidenceRootKind = slot?.entry.target.kind === "source_evidence" ? slot.entry.target.root_kind : "source_record";
@@ -97,12 +106,14 @@ function executeOpenAt(
   const page = input.readers.sourceRoot({
     purpose: "payload", workspaceId: input.workspace_id, rootKind, rootId: gap.root_id,
     ...(rev === undefined ? {} : { revision: rev }), ...(dig === undefined ? {} : { digest: dig }),
-    offset: gap.byte_offset, byteLimit: Math.min(16_384, budgetMaxTokens),
-    nativeByteLimit: Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2)),
+    offset: gap.byte_offset, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+    nativeByteLimit: Math.min(remBytes, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
     workLimit: available
   });
-  const work = Math.max(1, page.nativeWork ?? page.rowsRead);
+  const resourceLimited = page.resourceLimited === true && !page.unavailable;
+  const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
   chargePayloadWork(cost, work, page.rowsRead, page.bytesRead);
+  if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.row?.content === undefined) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   const chunkText = page.row.content;
   const chunkStart = page.row.content_start ?? gap.byte_offset;
@@ -178,18 +189,24 @@ function executeAdjacentTurns(
   cost: RequestCostLedger,
   finalizationReserve: number
 ): ActionExecutionOutcome {
-  const available = availableLoopWork(input, cost, finalizationReserve);
-  if (input.readers.adjacentSourceRoots === undefined || available < 1) {
+  if (input.readers.adjacentSourceRoots === undefined) {
     return { outcome: "read_failed", workCost: 1, newlyCoveredBytes: 0, addedRootIds: [] };
+  }
+  const available = availableLoopWork(input, cost, finalizationReserve);
+  const remBytes = remainingLoopMemoryBytes(input, cost);
+  if (available < 1 || remBytes < 1) {
+    return { outcome: "resource_limited", workCost: 0, newlyCoveredBytes: 0, addedRootIds: [] };
   }
   const page = input.readers.adjacentSourceRoots({
     workspaceId: input.workspace_id, rootId: gap.root_id, steps: gap.adjacent_turns,
-    asOf: input.as_of, byteLimit: Math.min(16_384, budgetMaxTokens),
-    nativeByteLimit: Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2)),
+    asOf: input.as_of, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+    nativeByteLimit: Math.min(remBytes, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
     workLimit: available, authorizedScopes: input.authorized_scopes
   });
-  const work = Math.max(1, page.nativeWork ?? page.rowsRead);
+  const resourceLimited = page.resourceLimited === true && !page.unavailable;
+  const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
   chargePayloadWork(cost, work, page.rowsRead, page.bytesRead);
+  if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.rows.length === 0) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   let newlyCoveredBytes = 0;
   const addedRootIds: string[] = [];
@@ -213,19 +230,25 @@ function executeOpenDirectoryEntry(
 ): ActionExecutionOutcome {
   const line = memberIndex?.find((l) => l.label === gap.target.label);
   const srcTarget = line?.source_target;
-  const available = availableLoopWork(input, cost, finalizationReserve);
-  if (srcTarget === undefined || input.readers.sourceRoot === undefined || available < 1) {
+  if (srcTarget === undefined || input.readers.sourceRoot === undefined) {
     return { outcome: "read_failed", workCost: 1, newlyCoveredBytes: 0, addedRootIds: [] };
+  }
+  const available = availableLoopWork(input, cost, finalizationReserve);
+  const remBytes = remainingLoopMemoryBytes(input, cost);
+  if (available < 1 || remBytes < 1) {
+    return { outcome: "resource_limited", workCost: 0, newlyCoveredBytes: 0, addedRootIds: [] };
   }
   const page = input.readers.sourceRoot({
     purpose: "payload", workspaceId: input.workspace_id, rootKind: srcTarget.root_kind, rootId: srcTarget.root_id,
     revision: srcTarget.source_version, digest: srcTarget.content_digest, evidenceObjectId: srcTarget.evidence_object_id,
-    offset: 0, byteLimit: Math.min(16_384, budgetMaxTokens),
-    nativeByteLimit: Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2)),
+    offset: 0, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+    nativeByteLimit: Math.min(remBytes, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
     workLimit: available
   });
-  const work = Math.max(1, page.nativeWork ?? page.rowsRead);
+  const resourceLimited = page.resourceLimited === true && !page.unavailable;
+  const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
   chargePayloadWork(cost, work, page.rowsRead, page.bytesRead);
+  if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.row === null) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (!sourceScopeEligible(input.authorized_scopes, page.row.scope_class)) {
     return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
@@ -242,32 +265,56 @@ function executeBridgeRecall(
   cost: RequestCostLedger,
   finalizationReserve: number
 ): ActionExecutionOutcome {
+  const available = availableLoopWork(input, cost, finalizationReserve);
+  if (available < 2 || remainingLoopMemoryBytes(input, cost) < 1) {
+    return { outcome: "resource_limited", workCost: 0, newlyCoveredBytes: 0, addedRootIds: [] };
+  }
   const collected = collectBridgeCandidateTargets(input, gap, cost, finalizationReserve);
-  if (collected.targets.length === 0 || input.readers.sourceRoot === undefined) {
+  if (collected.targets.length === 0) {
+    return collected.resourceLimited
+      ? { outcome: "resource_limited", workCost: collected.workCost, newlyCoveredBytes: 0, addedRootIds: [] }
+      : { outcome: "read_failed", workCost: Math.max(1, collected.workCost), newlyCoveredBytes: 0, addedRootIds: [] };
+  }
+  if (input.readers.sourceRoot === undefined) {
     return { outcome: "read_failed", workCost: Math.max(1, collected.workCost), newlyCoveredBytes: 0, addedRootIds: [] };
   }
   let newlyCoveredBytes = 0;
   let workCost = collected.workCost;
+  let hydratedAny = false;
+  let hitResourceLimit = collected.resourceLimited;
   const addedRootIds: string[] = [];
   for (const t of collected.targets) {
     if (pool.byRoot.has(t.root_id)) continue;
     const rem = availableLoopWork(input, cost, finalizationReserve);
-    if (rem < 1) break;
+    const remBytes = remainingLoopMemoryBytes(input, cost);
+    if (rem < 1 || remBytes < 1) {
+      hitResourceLimit = true;
+      break;
+    }
     const page = input.readers.sourceRoot({
       purpose: "payload", workspaceId: input.workspace_id, rootKind: t.root_kind, rootId: t.root_id,
       revision: t.source_version, digest: t.content_digest, evidenceObjectId: t.evidence_object_id,
-      offset: 0, byteLimit: Math.min(16_384, budgetMaxTokens),
-      nativeByteLimit: Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2)),
+      offset: 0, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+      nativeByteLimit: Math.min(remBytes, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
       workLimit: rem
     });
-    const w = Math.max(1, page.nativeWork ?? page.rowsRead);
+    const resourceLimited = page.resourceLimited === true && !page.unavailable;
+    const w = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
     workCost += w;
     chargePayloadWork(cost, w, page.rowsRead, page.bytesRead);
+    if (resourceLimited) {
+      hitResourceLimit = true;
+      break;
+    }
     if (page.unavailable || page.row === null) continue;
     if (!sourceScopeEligible(input.authorized_scopes, page.row.scope_class)) continue;
     const added = upsertHydratedRowIntoPool(input, pool, page.row, budgetMaxTokens);
+    hydratedAny = true;
     if (added > 0) addedRootIds.push(page.row.root_id);
     newlyCoveredBytes += added;
+  }
+  if (!hydratedAny && hitResourceLimit) {
+    return { outcome: "resource_limited", workCost, newlyCoveredBytes: 0, addedRootIds: [] };
   }
   return { outcome: "observed", workCost: Math.max(1, workCost), newlyCoveredBytes, addedRootIds };
 }
@@ -287,11 +334,15 @@ function collectBridgeCandidateTargets(
     targets.push(t);
   };
   let workCost = 0;
-  const availableForNom = availableLoopWork(input, cost, finalizationReserve);
-  if (input.readers.nominateSources !== undefined && input.authorized_scopes !== undefined && availableForNom > 0) {
+  let resourceLimited = false;
+  const hydrateHoldFor = (avail: number): number => (avail >= MEMORY_PAYLOAD_READ_RESERVE + 1 ? MEMORY_PAYLOAD_READ_RESERVE : 1);
+  const availableBeforeNom = availableLoopWork(input, cost, finalizationReserve);
+  const availableForNom = Math.max(0, availableBeforeNom - hydrateHoldFor(availableBeforeNom));
+  const remBytesForNom = remainingLoopMemoryBytes(input, cost);
+  if (input.readers.nominateSources !== undefined && input.authorized_scopes !== undefined && availableForNom > 0 && remBytesForNom >= 1) {
     const nom = input.readers.nominateSources({
       workspaceId: input.workspace_id, query, authorizedScopes: input.authorized_scopes,
-      budget: { work_units: Math.min(2048, availableForNom), memory_bytes: Math.min(65_536, Math.max(1024, input.budget.memory_bytes)) }
+      budget: { work_units: Math.min(2048, availableForNom), memory_bytes: Math.min(65_536, remBytesForNom) }
     });
     const nomRes = nom.acquisition_resources ?? nom.result?.resources;
     const nomWork = Math.max(0, nomRes?.work ?? 0);
@@ -306,29 +357,36 @@ function collectBridgeCandidateTargets(
       if (r.source.target.kind === "source_evidence") pushTarget(r.source.target);
     }
   }
-  const availableForEnum = availableLoopWork(input, cost, finalizationReserve);
-  if (input.readers.sourceRoots !== undefined && availableForEnum > 0) {
-    const page = input.readers.sourceRoots({
-      workspaceId: input.workspace_id, query, limit: 32, nativeLimit: 64, afterCursor: null,
-      workLimit: availableForEnum
-    });
-    const srWork = Math.max(0, page.nativeWork ?? page.nativeVisits ?? page.rowsRead);
-    chargePayloadWork(cost, srWork, page.rowsRead, page.bytesRead, page.nativeVisits);
-    workCost += srWork;
-    const bridgeSet = new Set(gap.bridge_tokens.flatMap(tokenizeNeutral));
-    for (const row of page.rows) {
-      if (!sourceScopeEligible(input.authorized_scopes, row.scope_class)) continue;
-      if (bridgeSet.size > 0 && row.content !== undefined) {
-        const docTokens = new Set(tokenizeNeutral(row.content));
-        if (![...bridgeSet].some((tok) => docTokens.has(tok))) continue;
-      }
-      pushTarget({
-        root_kind: row.kind, root_id: row.root_id, source_version: row.revision,
-        content_digest: row.digest, evidence_object_id: row.evidence_object_id
+  const availableBeforeEnum = availableLoopWork(input, cost, finalizationReserve);
+  const availableForEnum = Math.max(0, availableBeforeEnum - hydrateHoldFor(availableBeforeEnum));
+  const remBytesForEnum = remainingLoopMemoryBytes(input, cost);
+  if (input.readers.sourceRoots !== undefined) {
+    if (availableForEnum > 0 && remBytesForEnum >= 1) {
+      const page = input.readers.sourceRoots({
+        workspaceId: input.workspace_id, query, limit: 32, nativeLimit: 64, afterCursor: null,
+        workLimit: availableForEnum, nativeByteLimit: remBytesForEnum
       });
+      const srWork = Math.max(0, page.nativeWork ?? page.nativeVisits ?? page.rowsRead);
+      chargePayloadWork(cost, srWork, page.rowsRead, page.bytesRead, page.nativeVisits);
+      workCost += srWork;
+      if (page.resourceLimited === true && !page.unavailable) resourceLimited = true;
+      const bridgeSet = new Set(gap.bridge_tokens.flatMap(tokenizeNeutral));
+      for (const row of page.rows) {
+        if (!sourceScopeEligible(input.authorized_scopes, row.scope_class)) continue;
+        if (bridgeSet.size > 0 && row.content !== undefined) {
+          const docTokens = new Set(tokenizeNeutral(row.content));
+          if (![...bridgeSet].some((tok) => docTokens.has(tok))) continue;
+        }
+        pushTarget({
+          root_kind: row.kind, root_id: row.root_id, source_version: row.revision,
+          content_digest: row.digest, evidence_object_id: row.evidence_object_id
+        });
+      }
+    } else {
+      resourceLimited = true;
     }
   }
-  return { targets: targets.slice(0, 4), workCost };
+  return { targets: targets.slice(0, 4), workCost, resourceLimited };
 }
 
 function upsertHydratedRowIntoPool(
