@@ -136,6 +136,7 @@ function stagePassagesForPacking(
   const bridgeGroups = (input.bridgeResponses ?? []).map((resp) => normalizeOneResponse(resp, sessionByRootId));
   const initialRows = input.initialRecall !== undefined ? normalizeOneResponse(input.initialRecall, sessionByRootId) : [];
   const fallbackGroups = !hasRoundBreakdown ? (input.fallbackAccumulated ?? []).map((r) => normalizeOneResponse(r, sessionByRootId)) : [];
+  assignPointerComponentSessions([...pointerGroups, ...fallbackGroups], sessionByRootId);
 
   const acceptEntry = (item: NormalizedResponseRow, baseTier: 1 | 2): boolean => {
     const { candidate, target, rootId, intervals } = item;
@@ -224,6 +225,62 @@ function normalizeOneResponse(response: unknown, sessionByRootId: Map<string, st
   }
   inferAdjacentRowSessions(rows, out, sessionByRootId);
   return out;
+}
+
+function assignPointerComponentSessions(
+  pointerGroups: readonly (readonly NormalizedResponseRow[])[],
+  sessionByRootId: Map<string, string>
+): void {
+  const adjEdges = new Map<string, Array<{ to: string; delta: number }>>();
+  const addEdge = (from: string, to: string, delta: number): void => {
+    const list = adjEdges.get(from) ?? [];
+    list.push({ to, delta });
+    adjEdges.set(from, list);
+  };
+  for (const group of pointerGroups) {
+    const primaryRoot = group[0]?.rootId;
+    if (primaryRoot === undefined || group.length < 2) continue;
+    for (let i = 1; i < group.length; i += 1) {
+      const item = group[i]!;
+      const step = item.row.step;
+      if (item.rootId === undefined || typeof step !== "number" || !Number.isSafeInteger(step)) continue;
+      const delta = item.row.relation === "next_round_in_session" ? step
+        : item.row.relation === "prev_round_in_session" ? -step : undefined;
+      if (delta === undefined) continue;
+      addEdge(primaryRoot, item.rootId, delta);
+      addEdge(item.rootId, primaryRoot, -delta);
+    }
+  }
+  const visited = new Set<string>();
+  let compIdx = 0;
+  for (const startRoot of adjEdges.keys()) {
+    if (visited.has(startRoot)) continue;
+    compIdx += 1;
+    const offsets = new Map<string, number>([[startRoot, 0]]);
+    const queue: string[] = [startRoot];
+    visited.add(startRoot);
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      const base = offsets.get(curr)!;
+      for (const edge of adjEdges.get(curr) ?? []) {
+        if (visited.has(edge.to)) continue;
+        visited.add(edge.to);
+        offsets.set(edge.to, base + edge.delta);
+        queue.push(edge.to);
+      }
+    }
+    const anchor = [...offsets.entries()].find(([root]) => parseSessionTurn(sessionByRootId.get(root)) !== undefined);
+    const parsedAnchor = anchor === undefined ? undefined : parseSessionTurn(sessionByRootId.get(anchor[0]));
+    const minOffset = Math.min(...offsets.values());
+    for (const [root, rel] of offsets) {
+      if (sessionByRootId.has(root)) continue;
+      if (parsedAnchor !== undefined && anchor !== undefined) {
+        const idx = parsedAnchor.turnIndex + (rel - anchor[1]);
+        if (idx >= 0) { sessionByRootId.set(root, `${parsedAnchor.prefix}:r${idx}`); continue; }
+      }
+      sessionByRootId.set(root, `pointer-session-${compIdx}:r${rel - minOffset}`);
+    }
+  }
 }
 
 function inferAdjacentRowSessions(

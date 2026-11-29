@@ -287,6 +287,34 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(compacted[0]!.content).toBe(packed.passages[0]!.content);
   });
 
+  it("groups sha256 root_id turns chronologically via transitive open_pointer prev/next adjacency without source_id", () => {
+    const shaR6 = `sha256:${"6".repeat(64)}`;
+    const shaR7 = `sha256:${"7".repeat(64)}`;
+    const shaR8 = `sha256:${"8".repeat(64)}`;
+    const shaR9 = `sha256:${"9".repeat(64)}`;
+    const initialRecall = { results: [makePinnedRow(shaR6, "Melanie: Any fun plans for the summer?", { digest: shaR6 })] };
+    const bridgeResp = { results: [makePinnedRow(shaR8, "Melanie: Wow, that agency looks great!", { digest: shaR8 })] };
+    const openR7 = {
+      object_kind: "source_evidence",
+      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: shaR7, source_version: "v1", content_digest: shaR7 },
+      content: { object_kind: "source_evidence", content: "Caroline: Researching adoption agencies.", span: { content_start: 0, content_end: 40, retained_extent: "body", content_complete: true, original_complete: true } },
+      adjacent_context: [
+        { relation: "prev_round_in_session", step: 1, target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: shaR6, source_version: "v1", content_digest: shaR6 }, content: "Melanie: Any fun plans for the summer?", span: { content_start: 0, content_end: 38, retained_extent: "body", content_complete: true, original_complete: true } },
+        { relation: "next_round_in_session", step: 1, target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: shaR8, source_version: "v1", content_digest: shaR8 }, content: "Melanie: Wow, that agency looks great!", span: { content_start: 0, content_end: 38, retained_extent: "body", content_complete: true, original_complete: true } },
+        { relation: "next_round_in_session", step: 2, target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: shaR9, source_version: "v1", content_digest: shaR9 }, content: "Caroline: Thanks, Mel!", span: { content_start: 0, content_end: 22, retained_extent: "body", content_complete: true, original_complete: true } }
+      ]
+    };
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: { results: [] },
+      initialRecall,
+      pointerResponses: [openR7],
+      bridgeResponses: [bridgeResp],
+      admittedRootIds: new Set([shaR7]),
+      workspaceId: "ws-pack"
+    });
+    expect(packed.passages.map((p) => p.objectId)).toEqual([shaR6, shaR7, shaR8, shaR9]);
+  });
+
   it("places [Public calculation] before passages so it is never clipped and renders structured synthesis + cumulative reduction", () => {
     vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", "8200");
     const longFiller = "Filler paragraph. ".repeat(600);

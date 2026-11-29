@@ -2,7 +2,8 @@ import {
   QuestionTimeIntervalSchema,
   type CallerTaskEvidenceRequest,
   type GroundedObservation,
-  type HostSpanCatalog
+  type HostSpanCatalog,
+  type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import {
@@ -40,6 +41,7 @@ export interface GroundedTaskEvidenceRecall {
   readonly accumulatedRecalls: readonly unknown[];
   readonly roundBreakdown: { readonly initialRecall: unknown; readonly pointerResponses: readonly unknown[]; readonly bridgeResponses: readonly unknown[] };
   readonly admittedObservations: readonly GroundedObservation[];
+  readonly admittedExposures: readonly SourceExposureDescriptor[];
   readonly taskEvidence?: CallerTaskEvidenceRequest;
   readonly groundingStats: TaskEvidenceGroundingStats;
 }
@@ -141,15 +143,16 @@ async function finalizeGroundedRecall(
   const stats = groundingStats(totalSpans, admission, taskEvidence !== undefined, "ok", {
     openPointerCalls: state.pointerResponses.length, bridgeRecallCalls: state.bridgeResponses.length, regrounded
   });
+  const admittedExposures = catalogs.catalogs.map((cat) => cat.exposure);
   if (taskEvidence === undefined) {
-    return { finalRecall: input.initialRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, groundingStats: stats };
+    return { finalRecall: input.initialRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, admittedExposures, groundingStats: stats };
   }
   try {
     const finalRecall = await input.runFollowupRecall(taskEvidence, intervals.length > 0 ? { questionTimeIntervals: intervals } : undefined);
-    return { finalRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, taskEvidence, groundingStats: stats };
+    return { finalRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, admittedExposures, taskEvidence, groundingStats: stats };
   } catch (error) {
     return {
-      finalRecall: input.initialRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, taskEvidence,
+      finalRecall: input.initialRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, admittedExposures, taskEvidence,
       groundingStats: { ...stats, followupInvoked: false, followupError: error instanceof Error ? error.message : String(error) }
     };
   }
@@ -382,7 +385,7 @@ function mergeDirectorySummaries(recalls: readonly unknown[], limit = 32): reado
 function emptyGrounding(initialRecall: unknown, parseStatus: TaskEvidenceGroundingStats["parseStatus"]): GroundedTaskEvidenceRecall {
   return {
     finalRecall: initialRecall, accumulatedRecalls: [initialRecall],
-    roundBreakdown: { initialRecall, pointerResponses: [], bridgeResponses: [] }, admittedObservations: [],
+    roundBreakdown: { initialRecall, pointerResponses: [], bridgeResponses: [] }, admittedObservations: [], admittedExposures: [],
     groundingStats: groundingStats(0, { observations: [], equality_edges: [], difference_edges: [], rejectedMentions: 0 }, false, parseStatus)
   };
 }

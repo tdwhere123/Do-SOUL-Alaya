@@ -414,7 +414,8 @@ function mergeCumulativeCalculation(
     equality_edges: grounded.taskEvidence.equality_edges ?? [],
     difference_edges: grounded.taskEvidence.difference_edges ?? [],
     guard_constraints: [],
-    delivered_intervals: deliveredIntervals
+    delivered_intervals: deliveredIntervals,
+    exposures: grounded.admittedExposures
   });
   return {
     ...(base ?? {
