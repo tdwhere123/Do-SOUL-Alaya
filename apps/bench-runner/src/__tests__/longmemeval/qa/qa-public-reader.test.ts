@@ -14,7 +14,7 @@ import {
   publicRecallReaderExtras,
   readPublicCalculationDisclosure
 } from "../../../runs/qa/qa-answer-context.js";
-import { buildDistilledQaAnswerContext, parseMapBatchHits } from "../../../runs/qa/qa-chunked-reader.js";
+import { buildDistilledQaAnswerContext, buildBridgeEntityHint, parseMapBatchHits } from "../../../runs/qa/qa-chunked-reader.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 
 function fakeChat(replies: readonly string[]): {
@@ -300,6 +300,35 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
         "What is the answer?"
       )
     ).toBe("Computed legacy field answer");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          distinct_items: [{ item: "Item A" }],
+          synthesis_and_calculation: "1. Item A = 12 pages",
+          final_answer: ""
+        }),
+        "How many pages?"
+      )
+    ).toBe("1. Item A = 12 pages");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          distinct_items: [{ item: "Sketchbook" }, { item: "Sketchbook" }, { item: "Watercolor set" }]
+        }),
+        "What items?"
+      )
+    ).toBe("Sketchbook, Watercolor set");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          memory_scan: [
+            "M1 (2023-05-08, 7d_before_current, holder=user): Bought brushes.",
+            "M2 (2023-05-09, holder=user): Painted landscape."
+          ]
+        }),
+        "What did I do?"
+      )
+    ).toBe("Bought brushes. Painted landscape.");
 
     const { chat } = fakeChat([abstainedJson, "yes"]);
     const verdict = await scoreQaQuestion(
@@ -416,6 +445,68 @@ describe("chunked map-reduce reader", () => {
     });
   });
 
+  it("verifies Map quotes against batch passages, snaps off-by-one handles, and isolates out-of-batch hallucinations", () => {
+    const chunkContents = [
+      "User: I attended a local workshop in March.",
+      "User: My camera lens arrived in April.",
+      "User: I visited the botanical conservatory yesterday."
+    ];
+    // Exact quote in B1 keeps idx 0
+    expect(
+      parseMapBatchHits(
+        JSON.stringify({ hits: [{ handle: "B1", quote: "attended a local workshop in March", reason: "match" }] }),
+        3,
+        chunkContents
+      )
+    ).toEqual({ status: "valid_hits", localIndices: [0] });
+    // Off-by-one handle B2 whose quote actually lives in B3 snaps to idx 2
+    expect(
+      parseMapBatchHits(
+        JSON.stringify({ hits: [{ handle: "B2", quote: "visited the botanical conservatory yesterday", reason: "off-by-one" }] }),
+        3,
+        chunkContents
+      )
+    ).toEqual({ status: "valid_hits", localIndices: [2] });
+    // Out-of-batch hallucinated quote with valid B<k> handle becomes valid_empty (no B1..B2 fallback pollution)
+    expect(
+      parseMapBatchHits(
+        JSON.stringify({ hits: [{ handle: "B1", quote: "completely fabricated sentence outside this batch", reason: "hallucinated" }] }),
+        3,
+        chunkContents
+      )
+    ).toEqual({ status: "valid_empty", localIndices: [] });
+    // Invalid handle or malformed JSON remains invalid_output
+    expect(
+      parseMapBatchHits(
+        JSON.stringify({ hits: [{ handle: "Memory 1", quote: "attended a local workshop in March", reason: "bad handle" }] }),
+        3,
+        chunkContents
+      )
+    ).toEqual({ status: "invalid_output", localIndices: [] });
+    expect(parseMapBatchHits("{bad json", 3, chunkContents)).toEqual({ status: "invalid_output", localIndices: [] });
+  });
+
+  it("extracts token-only bridge entity hints from top 3 candidates without sentences", () => {
+    const hint = buildBridgeEntityHint(
+      [
+        { objectId: "1", content: "User: We met at Oakwood Clinic about IEEE review." },
+        { objectId: "2", content: "Assistant: Check UNESCO dates with Dr. Patel." },
+        { objectId: "3", content: "User: Also visited Harbor Park and Oakwood Clinic." },
+        { objectId: "4", content: "User: Ignored fourth candidate FourthEntity." }
+      ],
+      "When is the UNESCO deadline?"
+    );
+    expect(hint).toContain("Oakwood Clinic");
+    expect(hint).toContain("IEEE");
+    expect(hint).toContain("Harbor Park");
+    expect(hint).not.toContain("User");
+    expect(hint).not.toContain("Assistant");
+    expect(hint).not.toContain("UNESCO");
+    expect(hint).not.toContain("FourthEntity");
+    expect(hint.length).toBeLessThanOrEqual(200);
+    expect(buildBridgeEntityHint([{ objectId: "1", content: "user: only lowercase words here." }], "anything?")).toBe("");
+  });
+
   it("bypasses chunked Map calls for small passage lists (<=16 passages and <=12000 chars)", async () => {
     const smallPassages = Array.from({ length: 16 }, (_, idx) => ({
       objectId: `sm-${idx + 1}`,
@@ -483,8 +574,8 @@ describe("chunked map-reduce reader", () => {
       }
       if (user.includes("Memory batch:")) {
         const hits: { handle: string; quote: string; reason: string }[] = [];
-        for (const match of user.matchAll(/\[(B\d+)\s*\|/gu)) {
-          hits.push({ handle: match[1]!, quote: "synthetic witness quote", reason: "synthetic note never leaked" });
+        for (const match of user.matchAll(/\[(B\d+)\s*\|[^\]]*\]\n([^\n]+)/gu)) {
+          hits.push({ handle: match[1]!, quote: match[2]!, reason: "synthetic note never leaked" });
         }
         return JSON.stringify({ hits });
       }
@@ -510,8 +601,9 @@ describe("chunked map-reduce reader", () => {
     expect(mapCalls).toHaveLength(3);
     for (const mapCall of mapCalls) {
       const bridgeSection = mapCall.user.split("Memory batch:")[0]!;
-      expect(bridgeSection).toContain("Bridge context");
-      expect(bridgeSection).toContain("User bought watercolor brushes in May.");
+      expect(bridgeSection).toContain("Related entity names in top memories: May");
+      expect(bridgeSection).not.toContain("Bridge context");
+      expect(bridgeSection).not.toContain("User bought watercolor brushes in May.");
       expect(bridgeSection).not.toMatch(/\[Memory \d+|\[B\d+/u);
       expect(mapCall.user).not.toContain("[Member Index]");
       expect(mapCall.user).toContain("[B1 |");
@@ -563,8 +655,8 @@ describe("chunked map-reduce reader", () => {
       chat: malformedChat.chat
     });
     expect(malformedChat.calls).toHaveLength(2);
-    // Chunk 0 (0..11) -> slice(0,2) = fb-1, fb-2; Chunk 1 (12..19) -> slice(0,2) = fb-13, fb-14.
-    expect(malformedResult.exposures.map((e) => e.objectId)).toEqual(["fb-1", "fb-2", "fb-13", "fb-14"]);
+    // Preserves top-4 anchors (fb-1..fb-4) plus Chunk 1 slice(0,2) = fb-13, fb-14.
+    expect(malformedResult.exposures.map((e) => e.objectId)).toEqual(["fb-1", "fb-2", "fb-3", "fb-4", "fb-13", "fb-14"]);
     expect(malformedResult.context).toContain("Fallback passage 13");
     expect(malformedResult.context).toContain("Fallback passage 14");
     expect(malformedResult.clipped).toBe(false);

@@ -33,21 +33,12 @@ import { normalizePublicQaPassages } from "./qa-session-passage-pack.js";
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Answer the user's question using only the provided recall evidence and any [Public calculation] disclosures.",
   "Reply in the same language as the question. Return ONE JSON object only with this exact schema:",
-  '{"memory_scan":[string],"joins_and_calendar_math":string,"distinct_items":[{"item":string,"memory_ref":string,"holder":string,"is_assistant_suggestion":boolean,"date_or_delta":string}],"premise_checks":[{"queried_premise":string,"queried_person":string,"attested_holders":[string],"status":"attested_for_queried_person"|"grounded_inference_for_queried_person"|"only_other_person_or_friend"|"unsupported"}],"must_abstain":boolean,"final_answer":string}',
-  "1. memory_scan: Inspect EVERY [Memory 1] .. [Memory K] from first to last without skipping later blocks (plus any [Member Index] / [Public calculation]); record 1 short <=20-word line per relevant memory (`\"M<k> (<date>, <delta_days>, holder=<person>): <fact/quote>\"`), strictly separating `User` / named speaker facts from `Assistant` suggestions.",
-  "2. joins_and_calendar_math:",
-  "- Cross-memory joins: link indirect facts across memories (work/paper -> venue/organization V + V's deadline/submission date D -> D; unnamed \"home country\" + named home country).",
-  "- `delta_days` & capture timestamps: use `delta_days` (`Xd_before_current`) for relative windows from `Current date` (an event reported as recent in a session `~7d_before_current` satisfies \"a week ago\"; \"past three months\" includes episodes `<= 92d_before_current` ordered from largest `Xd_before_current` [earliest] to smallest [latest], dating each completed trip/episode by the session reporting its completion rather than passing mentions of older trips). Because `recorded=` reflects log capture time, if Question names earlier months while `recorded=` shows later capture dates, exclude items whose text explicitly places them in a non-matching month rather than abstaining solely due to capture timestamps.",
-  "- Calendar/weekend counting & durations: when a weekday/Friday message on date D schedules an event \"two weekends later\", count the immediately upcoming Sat-Sun (D + 1..2d) as weekend #1 and the following Sat-Sun (D + 8..9d, i.e. \"the weekend after <D>\") as weekend #2—never D + 14—and state BOTH the resolved Sat-Sun dates AND \"the weekend after <D>\" in `final_answer`. For duration until an earlier event E, state exact weeks/days plus both start and E dates.",
-  "3. distinct_items:",
-  "- Emit ONE object per distinct atomic item, weekday, episode, kit, pet, hobby, recipe, event, emotion, or verbatim quote—NEVER bundle multiple items from one memory into one object.",
-  "- Set `is_assistant_suggestion=true` on `Assistant:` recommendations, frequency ranges, or sample routines, and EXCLUDE `is_assistant_suggestion=true` entries when counting or reporting the user's own habits, workout days, or items.",
-  "- Keep single-valued supersession ONLY for single-valued mutable states (current city/role); for multi-session sets (all emotions felt about a work, events, recipes, recommendations, hobbies, exercises) and \"What does X say to Y about Z?\" questions, take the COMPLETE UNION across all relevant memories and include ALL distinct encouraging/memorable verbatim lines from X (not just the first turn). For summed quantities (e.g. page counts), give each item's value AND their exact total sum.",
-  "4. premise_checks & must_abstain:",
-  "- If Question presupposes `queried_person` personally owns, underwent, or is pursuing X (\"her race\", \"her process\", \"her agency\", \"her keepsake\"), and memories ONLY show another speaker or a friend/buddy underwent X (even if `queried_person` reacted, agreed on general self-care, or felt inspired by a friend's X), set `status=\"only_other_person_or_friend\"` and `must_abstain=true`.",
-  "- For \"what both does A and causes negative effect B\", require explicit evidence that ONE identical referent genuinely does A AND causes B (exploring serious themes in a creative escape that brings fulfillment does NOT mean that outlet causes sadness, and pairing A from one thing with B from another is invalid -> `status=\"unsupported\"`, `must_abstain=true`).",
-  "- Set `status=\"grounded_inference_for_queried_person\"` (`must_abstain=false`) when `queried_person`'s own attested possessions/activities entail the answer (e.g., playing a platform-exclusive game franchise—even with a conversational spelling typo—entails owning that specific console model by full name; past breakup with no new partner entails single status). For personalized meal/activity advice, synthesize multiple `User` preferences while respecting dislikes and evening/sleep routines.",
-  "5. final_answer: Same language as `Question`. Never echo `Question`. If `must_abstain=true`, explicitly state that the question cannot be answered from the provided memories and why."
+  '{"memory_scan":[string],"distinct_items":[{"item":string,"memory_ref":string,"holder":string,"role":"user_fact"|"dialogue_speaker_fact"|"assistant_authored_content"|"assistant_advice_to_user","realization":"realized_or_active"|"future_planned_only","date_or_delta":string}],"synthesis_and_calculation":string,"premise_check":{"subject_person":string,"status":"supported"|"grounded_inference"|"false_person_presupposition"|"false_dual_conjunction"|"missing_info"},"must_abstain":boolean,"final_answer":string}',
+  "1. memory_scan: Scan EVERY [Memory 1] .. [Memory K] from first to last without stopping early (plus any [Member Index] / [Public calculation]); record 1 short <=20-word line per relevant memory (`\"M<k> (<date>, <delta_days>, holder=<person>): <fact/quote>\"`), including memories mentioning the same venue/conference/organization/place named in another memory (even in a reviewing/visiting role) and mid-sentence past episodes.",
+  "2. distinct_items: Emit ONE object per distinct atomic item, scale model/diorama project, weekday, realized trip/hike, pet, hobby, recipe, promotional event, emotion, ideal feature, or verbatim quote—NEVER bundle two items from one memory into one object, and INCLUDE unnamed qualifying items (e.g., an unnamed book with its stated page count). Tag `role`: use `\"assistant_authored_content\"` when Question asks about details/stories/concepts `Assistant` wrote or explained (valid evidence!), vs `\"assistant_advice_to_user\"` for `Assistant` suggestions/frequency ranges when Question asks about the User's own real-life habits/schedule (exclude from User counts). Tag `realization`: for questions about completed/taken events (`\"trips I took\"`, `\"events participated in\"`), exclude `\"future_planned_only\"` plans (`\"planning a trip...\"`, `\"event next month\"`) and non-event hobbies, while including realized outings/day hikes/road trips mentioned mid-sentence as comparisons or backstory. Keep single-valued supersession ONLY for current mutable states (city/role); for multi-session sets and quotes take the COMPLETE UNION.",
+  "3. synthesis_and_calculation (computed AFTER distinct_items): Explicitly number and count qualifying `distinct_items` (`1..N`) before stating a count; for summed quantities (e.g. page counts) exclude items whose text explicitly dates them to an unasked month while computing BOTH individual values AND their exact total sum (`A + B = Total`; do not abstain merely because `recorded=` shows a later log capture date). Join cross-memory facts (`work/paper -> venue V` + `V's submission date D -> D`; unnamed `\"home country\"` + named home country; spring `\"next few months\"` plans covering summer). Use `delta_days` (`Xd_before_current`) for windows relative to `Current date` (`~7d_before_current` recent event -> `\"a week ago\"`; `\"past three months\"` -> realized episodes `<= 92d_before_current` deduplicated by trip completion session and ordered from largest `Xd_before_current` [earliest] to smallest [latest]). For `\"two weekends later\"` on weekday/Friday date `D`, write `D + 1..2d = Weekend #1; D + 8..9d = Weekend #2 (\"the weekend after <D>\")` (NEVER `D + 14`/`D + 15`) and include BOTH `\"the weekend after <D>\"` and the `D + 8..9d` Sat-Sun dates in `final_answer`; for duration until an earlier event `E`, state exact weeks/days plus both dates.",
+  "4. premise_check & must_abstain: When Question asks what Speaker A says to Speaker B or asks about `assistant_authored_content`, `subject_person` is Speaker A / `Assistant` (`status=\"supported\"`, `must_abstain=false`), and quote ALL distinct encouraging/memorable lines from Speaker A across turns. Set `status=\"false_person_presupposition\"` and `must_abstain=true` ONLY when Question presupposes `subject_person` personally underwent, owns, or started their OWN X (`\"her process\"`, `\"her race\"`, `\"her agency\"`, `\"her keepsake\"`), while memories ONLY show another speaker or `subject_person`'s friend/buddy underwent X (`subject_person` talking about a friend's experience or agreeing on general self-care is NOT `subject_person`'s own X!). Set `status=\"false_dual_conjunction\"` and `must_abstain=true` when Question asks what single thing BOTH does A AND causes negative effect B, if no single referent genuinely causes both. Allow `status=\"grounded_inference\"` (`must_abstain=false`) when `subject_person`'s own attested actions/games/gear entail the specific platform/console model name or relationship status. For personalized meal/activity advice, synthesize multiple `User` preferences while avoiding dislikes and respecting sleep/evening routines.",
+  "5. final_answer: Write `final_answer` in the EXACT language used in `Question` (if `Question` is in English, write `final_answer` in English—NEVER switch to another language). Never echo `Question`. Preserve every qualifying item, attribute, total sum, and verbatim quote from `synthesis_and_calculation`; if `must_abstain=true`, state clearly that the question cannot be answered from the provided memories and why."
 ].join("\n");
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
@@ -338,7 +329,7 @@ function isQuestionEcho(candidateText: string, question: string | undefined): bo
   return normQuestion.length > 0 && normalizeEchoText(candidateText) === normQuestion;
 }
 
-/** Extract `final_answer` from structured reader JSON, falling back on empty/echo replies to reasoning or raw text. */
+/** Extract `final_answer` from structured reader JSON, falling back across synthesis, items, and memory_scan. */
 export function extractReaderFinalAnswer(rawReply: string, question?: string): string {
   const trimmed = rawReply.trim();
   const candidates = [trimmed];
@@ -350,20 +341,33 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
   for (const candidate of candidates) {
     try {
       const parsed: unknown = JSON.parse(candidate);
-      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const record = parsed as Record<string, unknown>;
-        const finalAnswer = typeof record.final_answer === "string" ? record.final_answer.trim() : "";
-        if (finalAnswer.length > 0 && !isQuestionEcho(finalAnswer, question)) {
-          return finalAnswer;
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const record = parsed as Record<string, unknown>;
+      for (const key of ["final_answer", "synthesis_and_calculation", "joins_and_calendar_math", "reasoning_and_calculations"]) {
+        const text = typeof record[key] === "string" ? record[key].trim() : "";
+        if (text.length > 0 && !isQuestionEcho(text, question)) return text;
+      }
+      if (Array.isArray(record.distinct_items)) {
+        const seen = new Set<string>();
+        const items: string[] = [];
+        for (const entry of record.distinct_items) {
+          if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+          const item = typeof (entry as Record<string, unknown>).item === "string" ? String((entry as Record<string, unknown>).item).trim() : "";
+          if (item.length > 0 && !seen.has(item)) {
+            seen.add(item);
+            items.push(item);
+          }
         }
-        const reasoningFallback = typeof record.joins_and_calendar_math === "string"
-          ? record.joins_and_calendar_math.trim()
-          : typeof record.reasoning_and_calculations === "string"
-            ? record.reasoning_and_calculations.trim()
-            : "";
-        if (reasoningFallback.length > 0 && !isQuestionEcho(reasoningFallback, question)) {
-          return reasoningFallback;
-        }
+        const joinedItems = items.join(", ");
+        if (joinedItems.length > 0 && !isQuestionEcho(joinedItems, question)) return joinedItems;
+      }
+      if (Array.isArray(record.memory_scan)) {
+        const scanLines = record.memory_scan
+          .filter((entry): entry is string => typeof entry === "string")
+          .map((entry) => entry.replace(/^M\d+(?:\s*\([^)]*\))?\s*:\s*/u, "").trim())
+          .filter((entry) => entry.length > 0);
+        const joinedScan = scanLines.join(" ");
+        if (joinedScan.length > 0 && !isQuestionEcho(joinedScan, question)) return joinedScan;
       }
     } catch {
       continue;

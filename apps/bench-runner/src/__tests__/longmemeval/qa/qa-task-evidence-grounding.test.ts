@@ -992,4 +992,68 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     expect(grounded.groundingStats.bridgeRecallCalls).toBe(6);
     expect(grounded.groundingStats.openPointerCalls).toBe(2);
   });
+
+  it("prioritizes short catalogs cited in proposal.mentions ahead of generic expand_adjacent_sources up to maxAdj=5", async () => {
+    const makeShortRow = (id: string, text: string, idx: number) => ({
+      object_kind: "source_evidence",
+      payload_available: true,
+      content_preview: text,
+      source_time: { kind: "known", at: `2023-07-${String(idx + 1).padStart(2, "0")}T10:00:00.000Z` },
+      target: {
+        kind: "source_evidence",
+        workspace_id: "ws-qa",
+        root_kind: "source_record",
+        root_id: id,
+        source_version: "v1",
+        content_digest: `sha256:${String(idx + 1).repeat(64)}`,
+        evidence_object_id: null,
+        span: {
+          content_start: 0,
+          content_end: Buffer.byteLength(text, "utf8"),
+          retained_extent: "body",
+          content_complete: true,
+          original_complete: true
+        }
+      }
+    });
+    const initialRecall = {
+      delivery_id: "del-mentions-priority",
+      results: [
+        makeShortRow("root-1", "User: First short note.", 0),
+        makeShortRow("root-2", "User: Second short note.", 1),
+        makeShortRow("root-3", "User: Third short note.", 2),
+        makeShortRow("root-4", "User: Fourth short note.", 3),
+        makeShortRow("root-5", "User: Fifth short note mentions creative juices.", 4),
+        makeShortRow("root-6", "User: Sixth short note.", 5)
+      ]
+    };
+    const openedRoots: string[] = [];
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      const rootId = (args.source_target as { root_id?: string } | undefined)?.root_id ?? "";
+      openedRoots.push(rootId);
+      return {};
+    });
+    await runGroundedTaskEvidenceRecall({
+      question: "What sparked creative juices?",
+      questionDate: "2023-08-01T00:00:00.000Z",
+      initialRecall,
+      workspaceId: "ws-qa",
+      runOpenPointer,
+      runFollowupRecall: async () => initialRecall,
+      chat: async () => JSON.stringify({
+        contract: { task_kind: "open_qa" },
+        expand_adjacent_sources: [1, 2, 3, 4],
+        mentions: [{
+          observation_id: "obs-c5",
+          span_id: "C5:S1",
+          verbatim_text: "creative juices",
+          binding_key: "creative"
+        }],
+        equality_edges: [],
+        difference_edges: []
+      })
+    });
+    // C5 from proposal.mentions is expanded first, followed by [1, 2, 3, 4] up to maxAdj=5.
+    expect(openedRoots).toEqual(["root-5", "root-1", "root-2", "root-3", "root-4"]);
+  });
 });

@@ -8,7 +8,6 @@ import {
   type QaAnswerContextExtras,
   type QaContextExposure
 } from "./qa-answer-context.js";
-import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 
 const FAST_PATH_MAX_PASSAGES = 16;
 const FAST_PATH_MAX_CONTEXT_CHARS = 12_000;
@@ -17,19 +16,21 @@ const MAP_CHUNK_MAX_CHARS = 9_500;
 const MAP_CONCURRENCY = 3;
 const MAX_PASSAGE_SLICE_CHARS = 10_000;
 const MAX_DISTILLED_CONTEXT_CHARS = 42_000;
-const ANCHOR_COUNT = 2;
-const BRIDGE_SNIPPET_CHARS = 180;
-const MAX_BRIDGE_CONTEXT_CHARS = 420;
+const ANCHOR_COUNT = 4;
+const BRIDGE_ENTITY_SCAN_COUNT = 3;
+const MAX_BRIDGE_ENTITY_TOKENS = 12;
+const MAX_BRIDGE_ENTITY_HINT_CHARS = 200;
 const SHORT_TURN_MAX_CHARS = 600;
 const BATCH_HANDLE_RE = /^B(\d+)$/iu;
+const ENTITY_TOKEN_RE = /\b(?:[\p{Lu}]{2,12}|[\p{Lu}][\p{Ll}]+(?:\s+[\p{Lu}][\p{Ll}]+){0,2})\b/gu;
 
 const MAP_SYSTEM_UNIVERSAL = [
-  "Scan ONLY Memory batch ([B1] .. [Bm]) for ANY passage with direct or indirect evidence bearing on Question (using Current date and Bridge context for cross-hop entity/venue/place bridging).",
-  'Return ONE JSON object only with this exact schema: {"hits":[{"handle":"B1","quote":string,"reason":string}]}. Return {"hits":[]} when no passage in Memory batch relates.',
+  "Scan ONLY Memory batch ([B1] .. [Bm]) for ANY passage with direct or indirect evidence bearing on Question (using Current date and any Related entity names for cross-hop entity/venue/place bridging).",
+  'Return ONE JSON object only with this exact schema: {"hits":[{"handle":"B<k>","quote":string,"reason":string}]} where B<k> (e.g. B2, B7, B11) is the exact bracketed handle from Memory batch and quote is copied verbatim from inside that [B<k>] passage. Return {"hits":[]} when no passage in Memory batch relates.',
   "Select every passage in Memory batch containing direct OR indirect clues for Question:",
-  "(a) Every qualifying item or subtype across sessions (trips, outings, kits, habitats, workout days, books/page counts, hobbies, recipes, events, pets, emotions, verbatim speech/encouragement lines, and User preferences).",
-  "(b) Cross-hop entity, venue, deadline, or origin bridges matching Bridge context, `recorded`/`delta_days` matches, item-to-category clues (e.g. owned titles/gear implying platform or status), and counterparty turns showing who actually holds a presupposed topic.",
-  "Keep `quote` (short verbatim excerpt) and `reason` (brief justification) concise; emit ONLY batch-local handles `B1`..`Bm` present in Memory batch."
+  '(a) Every qualifying item or subtype across sessions (trips, clause-embedded past trips/hikes/activities, multi-month plans such as "next few months", outings, kits, habitats, workout days, books/page counts, hobbies, recipes, events, pets, emotions, verbatim speech/encouragement lines, and User preferences).',
+  "(b) Cross-hop entity, venue, deadline, or origin bridges matching related entity names, `recorded`/`delta_days` matches, item-to-category clues (e.g. owned titles/gear implying platform or status), and counterparty turns showing who actually holds a presupposed topic.",
+  "Keep `quote` (short verbatim excerpt copied from the matching [B<k>] passage) and `reason` (brief justification) concise; emit ONLY batch-local handles `B1`..`Bm` present in Memory batch."
 ].join("\n");
 
 export interface MapBatchParseResult {
@@ -37,23 +38,32 @@ export interface MapBatchParseResult {
   readonly localIndices: number[];
 }
 
-function formatMapBatchBlock(
-  candidate: QaDeliveredCandidate,
-  localNum: number,
-  globalNum: number,
-  questionDayMs?: number
-): string {
+function formatMapBatchBlock(candidate: QaDeliveredCandidate, localNum: number, globalNum: number, questionDayMs?: number): string {
   const parts = formatPassageHeaderParts(candidate, globalNum, questionDayMs, `B${localNum}`);
   return `[${parts.join(" | ")}]\n${candidate.content.slice(0, MAX_PASSAGE_SLICE_CHARS)}`;
 }
 
-function buildBridgeContext(nonEmpty: readonly QaDeliveredCandidate[]): string {
-  const lines = nonEmpty.slice(0, ANCHOR_COUNT).map((candidate) => {
-    const recorded = formatIsoWithUtcWeekday(candidate.eventDate) ?? "undated";
-    const snippet = candidate.content.slice(0, BRIDGE_SNIPPET_CHARS).replace(/\s+/gu, " ").trim();
-    return `- (recorded=${recorded}) ${snippet}`;
-  });
-  return lines.join("\n").slice(0, MAX_BRIDGE_CONTEXT_CHARS);
+/** Extract deduplicated proper-noun and acronym tokens from top-ranked candidates, excluding speaker labels and question terms. */
+export function buildBridgeEntityHint(nonEmpty: readonly QaDeliveredCandidate[], question: string): string {
+  const lowerQuestion = question.toLowerCase();
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  let totalChars = 0;
+  for (const candidate of nonEmpty.slice(0, BRIDGE_ENTITY_SCAN_COUNT)) {
+    for (const match of candidate.content.matchAll(ENTITY_TOKEN_RE)) {
+      const token = match[0].trim();
+      const lower = token.toLowerCase();
+      if (lower === "user" || lower === "assistant" || lowerQuestion.includes(lower) || seen.has(lower)) continue;
+      if (token.length > MAX_BRIDGE_ENTITY_HINT_CHARS) continue;
+      const addedLen = tokens.length === 0 ? token.length : 2 + token.length;
+      if (totalChars + addedLen > MAX_BRIDGE_ENTITY_HINT_CHARS) return tokens.join(", ");
+      seen.add(lower);
+      tokens.push(token);
+      totalChars += addedLen;
+      if (tokens.length >= MAX_BRIDGE_ENTITY_TOKENS) return tokens.join(", ");
+    }
+  }
+  return tokens.join(", ");
 }
 
 function partitionChunkIndices(nonEmpty: readonly QaDeliveredCandidate[], questionDayMs?: number): number[][] {
@@ -77,11 +87,7 @@ function partitionChunkIndices(nonEmpty: readonly QaDeliveredCandidate[], questi
   return chunks;
 }
 
-function formatChunkText(
-  nonEmpty: readonly QaDeliveredCandidate[],
-  chunkIndices: readonly number[],
-  questionDayMs?: number
-): string {
+function formatChunkText(nonEmpty: readonly QaDeliveredCandidate[], chunkIndices: readonly number[], questionDayMs?: number): string {
   return chunkIndices
     .map((globalIdx, localIdx) => formatMapBatchBlock(nonEmpty[globalIdx]!, localIdx + 1, globalIdx + 1, questionDayMs))
     .join("\n\n");
@@ -117,50 +123,68 @@ function parseBatchHandle(raw: unknown, chunkLength: number, allowBareInt: boole
   return undefined;
 }
 
-/** Parse Map batch JSON `{"hits":[{"handle":"B1",...}]}` into explicit validity status and 0-based local indices. */
-export function parseMapBatchHits(rawReply: string, chunkLength: number): MapBatchParseResult {
+function normalizeQuoteText(text: string): string {
+  return text.replace(/\s+/gu, " ").trim().toLowerCase();
+}
+
+function resolveHitIndex(
+  rawHit: Record<string, unknown>,
+  chunkLength: number,
+  normChunkContents: readonly string[] | undefined
+): { readonly kind: "accepted"; readonly idx: number } | { readonly kind: "out_of_batch" } | { readonly kind: "invalid_handle" } {
+  const idx = parseBatchHandle(rawHit.handle, chunkLength, false);
+  if (idx === undefined) return { kind: "invalid_handle" };
+  if (normChunkContents === undefined || typeof rawHit.quote !== "string") {
+    return { kind: "accepted", idx };
+  }
+  const normQuote = normalizeQuoteText(rawHit.quote);
+  if (normQuote.length < 18) return { kind: "accepted", idx };
+  const probe = normQuote.slice(0, 20);
+  if (normChunkContents[idx]?.includes(probe)) return { kind: "accepted", idx };
+  const matchedIdx = normChunkContents.findIndex((content) => content.includes(probe));
+  if (matchedIdx >= 0 && matchedIdx < chunkLength) return { kind: "accepted", idx: matchedIdx };
+  return { kind: "out_of_batch" };
+}
+
+/** Parse Map batch JSON `{"hits":[{"handle":"B<k>",...}]}` with optional quote-grounded handle verification. */
+export function parseMapBatchHits(rawReply: string, chunkLength: number, chunkContents?: readonly string[]): MapBatchParseResult {
   const parsed = parseJsonObjectLenient(rawReply);
   if (parsed === undefined) return { status: "invalid_output", localIndices: [] };
   const seen = new Set<number>();
   const localIndices: number[] = [];
-  const addLocal = (raw: unknown, allowBareInt: boolean): void => {
-    const idx = parseBatchHandle(raw, chunkLength, allowBareInt);
-    if (idx !== undefined && !seen.has(idx)) {
-      seen.add(idx);
-      localIndices.push(idx);
-    }
-  };
+  const pushUnique = (idx: number): void => { if (!seen.has(idx)) { seen.add(idx); localIndices.push(idx); } };
   if (Array.isArray(parsed.hits)) {
     if (parsed.hits.length === 0) return { status: "valid_empty", localIndices: [] };
+    const normChunkContents = chunkContents?.map(normalizeQuoteText);
+    let outOfBatchCount = 0;
+    let invalidHandleCount = 0;
     for (const rawHit of parsed.hits) {
-      if (rawHit !== null && typeof rawHit === "object" && !Array.isArray(rawHit)) {
-        addLocal((rawHit as Record<string, unknown>).handle, false);
-      }
+      if (rawHit === null || typeof rawHit !== "object" || Array.isArray(rawHit)) { invalidHandleCount += 1; continue; }
+      const res = resolveHitIndex(rawHit as Record<string, unknown>, chunkLength, normChunkContents);
+      if (res.kind === "accepted") pushUnique(res.idx);
+      else if (res.kind === "out_of_batch") outOfBatchCount += 1;
+      else invalidHandleCount += 1;
     }
-    return localIndices.length > 0
-      ? { status: "valid_hits", localIndices }
-      : { status: "invalid_output", localIndices: [] };
+    if (localIndices.length > 0) return { status: "valid_hits", localIndices };
+    if (outOfBatchCount > 0 && invalidHandleCount === 0) return { status: "valid_empty", localIndices: [] };
+    return { status: "invalid_output", localIndices: [] };
   }
   for (const field of [parsed.handles, parsed.memory_nums]) {
-    if (Array.isArray(field)) {
-      for (const item of field) addLocal(item, true);
+    if (!Array.isArray(field)) continue;
+    for (const item of field) {
+      const idx = parseBatchHandle(item, chunkLength, true);
+      if (idx !== undefined) pushUnique(idx);
     }
   }
-  return localIndices.length > 0
-    ? { status: "valid_hits", localIndices }
-    : { status: "invalid_output", localIndices: [] };
+  return localIndices.length > 0 ? { status: "valid_hits", localIndices } : { status: "invalid_output", localIndices: [] };
 }
 
 async function runMapChunks(
-  nonEmpty: readonly QaDeliveredCandidate[],
-  chunks: readonly (readonly number[])[],
-  bridgeContext: string,
-  questionDate: string,
-  question: string,
-  questionDayMs: number | undefined,
-  chat: QaChatFn
+  nonEmpty: readonly QaDeliveredCandidate[], chunks: readonly (readonly number[])[], entityHint: string,
+  questionDate: string, question: string, questionDayMs: number | undefined, chat: QaChatFn
 ): Promise<number[]> {
   const perChunk: number[][] = new Array(chunks.length);
+  const hintSection = entityHint.length > 0 ? `Related entity names in top memories: ${entityHint}\n\n` : "";
   let nextIndex = 0;
   await Promise.all(
     Array.from({ length: Math.min(MAP_CONCURRENCY, chunks.length) }, async () => {
@@ -168,19 +192,12 @@ async function runMapChunks(
         const idx = nextIndex++;
         const chunkIndices = chunks[idx]!;
         const chunkText = formatChunkText(nonEmpty, chunkIndices, questionDayMs);
-        const prompt =
-          `Current date: ${questionDate}\n\nQuestion: ${question}\n\n` +
-          `Bridge context (unnumbered top-ranked snippets for cross-hop entity/venue/place bridging):\n${bridgeContext}\n\n` +
-          `Memory batch:\n${chunkText}`;
-        const parsed = parseMapBatchHits(await chat(MAP_SYSTEM_UNIVERSAL, prompt), chunkIndices.length);
-        if (parsed.status === "valid_hits") {
-          perChunk[idx] = parsed.localIndices.map((localIdx) => chunkIndices[localIdx]!);
-        } else if (parsed.status === "valid_empty") {
-          perChunk[idx] = [];
-        } else {
-          // Malformed Map output never silently drops a batch: fall back to first 2 verbatim entries.
-          perChunk[idx] = chunkIndices.slice(0, 2);
-        }
+        const chunkContents = chunkIndices.map((gi) => nonEmpty[gi]!.content);
+        const prompt = `Current date: ${questionDate}\n\nQuestion: ${question}\n\n${hintSection}Memory batch:\n${chunkText}`;
+        const parsed = parseMapBatchHits(await chat(MAP_SYSTEM_UNIVERSAL, prompt), chunkIndices.length, chunkContents);
+        if (parsed.status === "valid_hits") perChunk[idx] = parsed.localIndices.map((localIdx) => chunkIndices[localIdx]!);
+        else if (parsed.status === "valid_empty") perChunk[idx] = [];
+        else perChunk[idx] = chunkIndices.slice(0, 2); // Malformed Map output falls back to first 2 verbatim entries.
       }
     })
   );
@@ -240,16 +257,8 @@ export async function buildDistilledQaAnswerContext(input: {
   const questionDayMs = parseUtcCalendarDayMs(input.questionDate);
   const chunks = partitionChunkIndices(nonEmpty, questionDayMs);
   if (chunks.length === 0) return fullReceipt;
-  const bridgeContext = buildBridgeContext(nonEmpty);
-  const directIndices = await runMapChunks(
-    nonEmpty,
-    chunks,
-    bridgeContext,
-    input.questionDate,
-    input.question,
-    questionDayMs,
-    input.chat
-  );
+  const entityHint = buildBridgeEntityHint(nonEmpty, input.question);
+  const directIndices = await runMapChunks(nonEmpty, chunks, entityHint, input.questionDate, input.question, questionDayMs, input.chat);
   if (directIndices.length === 0) return fullReceipt;
 
   const eventUtc = (idx: number): string | undefined => {

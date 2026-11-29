@@ -99,7 +99,7 @@ export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceR
   };
   let intervals: readonly QuestionTimeIntervalArg[] = extractQuestionTimeIntervals(proposal1.contract);
   await runAcquisitionRound(input, [input.initialRecall], proposal1, pass1Catalogs, intervals, state,
-    { maxAdj: 4, maxDir: 3, maxCut: 2, maxBridge: 6, autoShort: true, postBridgeAutoShort: 4 });
+    { maxAdj: 5, maxDir: 3, maxCut: 2, maxBridge: 6, autoShort: true, postBridgeAutoShort: 4 });
 
   const combined1 = mergeNewCatalogs(initialCatalogList, [...state.pointerResponses, ...state.bridgeResponses], workspaceId);
   let activeCatalogs = pass1Catalogs;
@@ -113,7 +113,7 @@ export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceR
       intervals = pickIntervals(proposal2.contract, intervals);
       const round2Extras = await runAcquisitionRound(
         input, [input.initialRecall, ...state.pointerResponses, ...state.bridgeResponses], proposal2, catalogs2, intervals, state,
-        { maxAdj: 4, maxDir: 2, maxCut: 0, maxBridge: 3, autoShort: false, postBridgeAutoShort: 2 }
+        { maxAdj: 4, maxDir: 2, maxCut: 0, maxBridge: 3, autoShort: true, postBridgeAutoShort: 2 }
       );
       if (round2Extras.length > 0) {
         const combined2 = mergeNewCatalogs(combined1.catalogs, round2Extras, workspaceId);
@@ -185,7 +185,7 @@ async function runAcquisitionRound(
   let frontier: unknown[] = [...postResps, ...openResps];
   const continuationHops = limits.autoShort ? 2 : 1;
   for (let hop = 0; hop < continuationHops && frontier.length > 0; hop += 1) {
-    const contReqs = buildContinuationShortRequests(frontier, state.openedAdjacentRoots, 3);
+    const contReqs = buildContinuationShortRequests(frontier, state.openedAdjacentRoots, 4);
     if (contReqs.length === 0) break;
     frontier = await runBatch(contReqs, state.pointerResponses, input.runOpenPointer);
     contResps.push(...frontier);
@@ -267,8 +267,27 @@ function buildOpenPointerRequests(
     else continue;
     if (dirRoot !== undefined) state.openedAdjacentRoots.add(dirRoot);
   }
-  let expandedCount = 0;
+  const seenAdjNums = new Set<number>();
+  const mentionShortCatalogNums: number[] = [];
+  for (const mention of proposal.mentions) {
+    const match = /^C(\d+):/u.exec(String(mention.span_id ?? ""));
+    if (match === null) continue;
+    const srcIdx = Number(match[1]);
+    if (!Number.isSafeInteger(srcIdx) || srcIdx < 1 || seenAdjNums.has(srcIdx)) continue;
+    const catalog = catalogs.catalogs[srcIdx - 1];
+    if (catalog === undefined || Buffer.byteLength(catalog.exposure.text, "utf8") >= 900) continue;
+    seenAdjNums.add(srcIdx);
+    mentionShortCatalogNums.push(srcIdx);
+  }
+  const orderedAdjNums = [...mentionShortCatalogNums];
   for (const srcIdx of proposal.expand_adjacent_sources ?? []) {
+    if (!seenAdjNums.has(srcIdx)) {
+      seenAdjNums.add(srcIdx);
+      orderedAdjNums.push(srcIdx);
+    }
+  }
+  let expandedCount = 0;
+  for (const srcIdx of orderedAdjNums) {
     if (expandedCount >= limits.maxAdj) break;
     const catalog = catalogs.catalogs[srcIdx - 1];
     const req = catalog === undefined ? undefined : buildAdjacentOpenRequest(catalog, state.openedAdjacentRoots, sourceTargetByRoot);
