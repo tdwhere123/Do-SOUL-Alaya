@@ -646,23 +646,23 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
     expect(workset.plan.lines).toHaveLength(3);
 
     const lmeUser = workset.plan.lines[0]!.body.messages[1]!.content;
-    expect(lmeUser).toContain("[Memory 1 | recorded=2023-03-15T09:30:00.000Z (2023-03-15 Wed) | rank=1]");
-    expect(lmeUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=2]");
-    expect(lmeUser).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=3]");
+    expect(lmeUser).toContain("[Memory 1 | recorded=2023-03-15T09:30:00.000Z (2023-03-15 Wed) | delta_days=148d_before_current | rank=1]");
+    expect(lmeUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=2]");
+    expect(lmeUser).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=3]");
     expect(lmeUser).toContain("[Memory 4 | rank=4]\nunknown via delta source_time");
     expect(lmeUser).toContain("[Memory 5 | rank=5]\nunknown via source_time");
-    expect(lmeUser).toContain("[Memory 6 | recorded=2023-05-01T08:00:00.000Z (2023-05-01 Mon) | rank=6]");
+    expect(lmeUser).toContain("[Memory 6 | recorded=2023-05-01T08:00:00.000Z (2023-05-01 Mon) | delta_days=101d_before_current | rank=6]");
     expect(lmeUser).toContain("[Memory 7 | rank=7]\ngenuinely undisclosed");
     // Must never substitute question_date for unknown/undisclosed memories
     expect(lmeUser).not.toContain("recorded=2023/08/10");
     expect(lmeUser).not.toContain("recorded=2023-08-10");
 
     const fpUser = workset.plan.lines[1]!.body.messages[1]!.content;
-    expect(fpUser).toContain("[Memory 1 | recorded=2023-03-15T00:00:00.000Z (2023-03-15 Wed) | rank=1]");
+    expect(fpUser).toContain("[Memory 1 | recorded=2023-03-15T00:00:00.000Z (2023-03-15 Wed) | delta_days=148d_before_current | rank=1]");
     expect(fpUser).toContain("[Memory 2 | rank=2]\nfirst_page unknown date");
 
     const locomoUser = workset.plan.lines[2]!.body.messages[1]!.content;
-    expect(locomoUser).toContain("[Memory 1 | recorded=2023-05-08T13:56:00.000Z (2023-05-08 Mon) | rank=1]");
+    expect(locomoUser).toContain("[Memory 1 | recorded=2023-05-08T13:56:00.000Z (2023-05-08 Mon) | delta_days=167d_before_current | rank=1]");
     expect(locomoUser).toContain("[Memory 2 | rank=2]\nUndated snippet.");
 
     // The reader system prompt is identical regardless of questionType/isAbstention
@@ -748,12 +748,12 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
     expect(workset.plan.lines).toHaveLength(2);
 
     const caseAUser = workset.plan.lines[0]!.body.messages[1]!.content;
-    expect(caseAUser).toContain("[Memory 1 | recorded=2023-04-01T08:00:00.000Z (2023-04-01 Sat) | rank=1]\nresult 0 with eventDate + v1 disclosure");
-    expect(caseAUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=2]\nresult 1 with only v2 delta");
+    expect(caseAUser).toContain("[Memory 1 | recorded=2023-04-01T08:00:00.000Z (2023-04-01 Sat) | delta_days=131d_before_current | rank=1]\nresult 0 with eventDate + v1 disclosure");
+    expect(caseAUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=2]\nresult 1 with only v2 delta");
 
     const caseBUser = workset.plan.lines[1]!.body.messages[1]!.content;
-    expect(caseBUser).toContain("[Memory 1 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=1]\nfirst_page result 0 with source_time + v1 disclosure");
-    expect(caseBUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=2]\nfirst_page result 1 with only v2 delta");
+    expect(caseBUser).toContain("[Memory 1 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=1]\nfirst_page result 0 with source_time + v1 disclosure");
+    expect(caseBUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=2]\nfirst_page result 1 with only v2 delta");
   });
 
   it("tolerates malformed source_disclosure slots on JSONL intake without losing later valid anchor or delta inheritance", () => {
@@ -836,13 +836,13 @@ describe("OpenAI Batch 3-Workload Codecs", () => {
 
     const arrayUser = workset.plan.lines[0]!.body.messages[1]!.content;
     expect(arrayUser).toContain("[Memory 1 | rank=1]\nresult 0 malformed array slot");
-    expect(arrayUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=2]\nresult 1 valid full anchor");
-    expect(arrayUser).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=3]\nresult 2 v2 delta inheriting anchor");
+    expect(arrayUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=2]\nresult 1 valid full anchor");
+    expect(arrayUser).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=3]\nresult 2 v2 delta inheriting anchor");
 
     const v3User = workset.plan.lines[1]!.body.messages[1]!.content;
     expect(v3User).toContain("[Memory 1 | rank=1]\nfirst_page result 0 malformed delta v3");
-    expect(v3User).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=2]\nfirst_page result 1 valid full anchor");
-    expect(v3User).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | rank=3]\nfirst_page result 2 v2 delta inheriting anchor");
+    expect(v3User).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=2]\nfirst_page result 1 valid full anchor");
+    expect(v3User).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun) | delta_days=130d_before_current | rank=3]\nfirst_page result 2 v2 delta inheriting anchor");
   });
 
   it("keeps batch plan identity independent of questionType and abstention labels", () => {

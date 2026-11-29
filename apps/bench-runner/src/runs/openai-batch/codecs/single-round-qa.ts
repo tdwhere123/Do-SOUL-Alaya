@@ -10,7 +10,7 @@ import {
   normalizePublicQaPassages,
   type QaPublicPassage
 } from "../../qa/qa-session-passage-pack.js";
-import { buildAnswerPrompt, type QaDeliveredCandidate } from "../../qa/qa-harness.js";
+import { buildAnswerPrompt, extractReaderFinalAnswer, type QaDeliveredCandidate } from "../../qa/qa-harness.js";
 import type {
   OpenAiBatchHttp,
   OpenAiBatchLimits,
@@ -178,11 +178,13 @@ function toMemberIndexLines(
 /** Format `page1` slots + optional `member_index` lines into the single-round QA memory context. */
 export function formatSingleRoundRecallContext(
   delivered: readonly QaPublicPassage[],
-  memberIndex?: readonly z.infer<typeof MemberIndexItemSchema>[]
+  memberIndex?: readonly z.infer<typeof MemberIndexItemSchema>[],
+  questionDate?: string
 ): { readonly context: string; readonly contextChars: number; readonly clipped: boolean } {
   const lines = toMemberIndexLines(memberIndex);
   return formatPublicRecallContext(delivered, {
-    ...(lines === undefined ? {} : { memberIndex: lines })
+    ...(lines === undefined ? {} : { memberIndex: lines }),
+    ...(questionDate === undefined ? {} : { questionDate })
   });
 }
 
@@ -215,7 +217,7 @@ export function prepareSingleRoundQaBatchWorkset(input: {
   for (const row of sliced) {
     const delivered = row.delivered ?? row.page1 ?? mapFirstPageResultsToCandidates(row.first_page?.results);
     const memberIndex = row.member_index ?? row.first_page?.member_index;
-    const formatted = formatSingleRoundRecallContext(delivered, memberIndex);
+    const formatted = formatSingleRoundRecallContext(delivered, memberIndex, row.question_date);
     const prompt = buildAnswerPrompt({
       questionDate: row.question_date,
       context: formatted.context,
@@ -300,7 +302,7 @@ export async function executeSingleRoundQaBatch(input: {
         question: row.question,
         question_date: row.question_date,
         gold_answer: row.gold_answer,
-        model_answer: content.trim(),
+        model_answer: extractReaderFinalAnswer(content, row.question).trim(),
         context_chars: contextChars,
         context_clipped: contextClipped,
         ...(row.cohort === undefined ? {} : { cohort: row.cohort }),
