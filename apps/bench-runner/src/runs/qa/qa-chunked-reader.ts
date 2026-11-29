@@ -36,6 +36,7 @@ const MAP_SYSTEM_UNIVERSAL = [
 export interface MapBatchParseResult {
   readonly status: "valid_empty" | "valid_hits" | "invalid_output";
   readonly localIndices: number[];
+  readonly acceptedHits?: readonly { readonly localIdx: number; readonly quote: string }[];
 }
 
 function formatMapBatchBlock(candidate: QaDeliveredCandidate, localNum: number, globalNum: number, questionDayMs?: number): string {
@@ -94,18 +95,14 @@ function formatChunkText(nonEmpty: readonly QaDeliveredCandidate[], chunkIndices
 }
 
 function parseJsonObjectLenient(rawReply: string): Record<string, unknown> | undefined {
-  const trimmed = rawReply.trim();
-  const candidates = [trimmed];
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
+  const trimmed = rawReply.trim(), candidates = [trimmed];
+  const start = trimmed.indexOf("{"), end = trimmed.lastIndexOf("}");
   if (start >= 0 && end > start) candidates.push(trimmed.slice(start, end + 1));
   for (const candidate of candidates) {
     try {
       const parsed: unknown = JSON.parse(candidate);
       if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+    } catch { continue; }
   }
   return undefined;
 }
@@ -117,10 +114,7 @@ function parseBatchHandle(raw: unknown, chunkLength: number, allowBareInt: boole
     const num = Number(match[1]);
     return Number.isInteger(num) && num >= 1 && num <= chunkLength ? num - 1 : undefined;
   }
-  if (allowBareInt && typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= chunkLength) {
-    return raw - 1;
-  }
-  return undefined;
+  return allowBareInt && typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= chunkLength ? raw - 1 : undefined;
 }
 
 function normalizeQuoteText(text: string): string {
@@ -173,18 +167,19 @@ export function parseMapBatchHits(rawReply: string, chunkLength: number, chunkCo
   if (Array.isArray(parsed.hits)) {
     if (parsed.hits.length === 0) return { status: "valid_empty", localIndices: [] };
     const normChunkContents = chunkContents?.map(normalizeQuoteText);
-    let outOfBatchCount = 0;
-    let invalidHandleCount = 0;
+    const acceptedHits: { readonly localIdx: number; readonly quote: string }[] = [];
+    let outOfBatchCount = 0, invalidHandleCount = 0;
     for (const rawHit of parsed.hits) {
       if (rawHit === null || typeof rawHit !== "object" || Array.isArray(rawHit)) { invalidHandleCount += 1; continue; }
-      const res = resolveHitIndex(rawHit as Record<string, unknown>, chunkLength, normChunkContents);
-      if (res.kind === "accepted") pushUnique(res.idx);
-      else if (res.kind === "out_of_batch") outOfBatchCount += 1;
+      const hitObj = rawHit as Record<string, unknown>, res = resolveHitIndex(hitObj, chunkLength, normChunkContents);
+      if (res.kind === "accepted") {
+        pushUnique(res.idx);
+        if (typeof hitObj.quote === "string" && hitObj.quote.trim().length > 0) acceptedHits.push({ localIdx: res.idx, quote: hitObj.quote.trim() });
+      } else if (res.kind === "out_of_batch") outOfBatchCount += 1;
       else invalidHandleCount += 1;
     }
-    if (localIndices.length > 0) return { status: "valid_hits", localIndices };
-    if (outOfBatchCount > 0 && invalidHandleCount === 0) return { status: "valid_empty", localIndices: [] };
-    return { status: "invalid_output", localIndices: [] };
+    if (localIndices.length > 0) return { status: "valid_hits", localIndices, ...(acceptedHits.length > 0 ? { acceptedHits } : {}) };
+    return outOfBatchCount > 0 && invalidHandleCount === 0 ? { status: "valid_empty", localIndices: [] } : { status: "invalid_output", localIndices: [] };
   }
   for (const field of [parsed.handles, parsed.memory_nums]) {
     if (!Array.isArray(field)) continue;
@@ -199,8 +194,9 @@ export function parseMapBatchHits(rawReply: string, chunkLength: number, chunkCo
 async function runMapChunks(
   nonEmpty: readonly QaDeliveredCandidate[], chunks: readonly (readonly number[])[], entityHint: string,
   questionDate: string, question: string, questionDayMs: number | undefined, chat: QaChatFn
-): Promise<number[]> {
+): Promise<{ readonly directIndices: number[]; readonly mapHits: readonly { readonly globalIdx: number; readonly quote: string }[] }> {
   const perChunk: number[][] = new Array(chunks.length);
+  const perChunkHits: { readonly globalIdx: number; readonly quote: string }[][] = new Array(chunks.length);
   const hintSection = entityHint.length > 0 ? `Related entity names in top memories: ${entityHint}\n\n` : "";
   let nextIndex = 0;
   await Promise.all(
@@ -212,28 +208,28 @@ async function runMapChunks(
         const chunkContents = chunkIndices.map((gi) => nonEmpty[gi]!.content);
         const prompt = `Current date: ${questionDate}\n\nQuestion: ${question}\n\n${hintSection}Memory batch:\n${chunkText}`;
         const parsed = parseMapBatchHits(await chat(MAP_SYSTEM_UNIVERSAL, prompt), chunkIndices.length, chunkContents);
-        if (parsed.status === "valid_hits") perChunk[idx] = parsed.localIndices.map((localIdx) => chunkIndices[localIdx]!);
-        else if (parsed.status === "valid_empty") perChunk[idx] = [];
-        else perChunk[idx] = chunkIndices.slice(0, 2); // Malformed Map output falls back to first 2 verbatim entries.
+        if (parsed.status === "valid_hits") {
+          perChunk[idx] = parsed.localIndices.map((localIdx) => chunkIndices[localIdx]!);
+          perChunkHits[idx] = (parsed.acceptedHits ?? []).map((h) => ({ globalIdx: chunkIndices[h.localIdx]!, quote: h.quote }));
+        } else {
+          perChunkHits[idx] = [];
+          perChunk[idx] = parsed.status === "valid_empty" ? [] : chunkIndices.slice(0, 2); // Malformed Map output falls back to first 2 verbatim entries.
+        }
       }
     })
   );
-  return perChunk.flat();
+  return { directIndices: perChunk.flat(), mapHits: perChunkHits.flat() };
 }
 
 function sessionPrefixOf(sessionId: string | null | undefined): string | undefined {
-  if (typeof sessionId !== "string") return undefined;
-  const trimmed = sessionId.trim();
+  const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
   if (trimmed.length === 0) return undefined;
-  const match = /^(.+):r\d+$/u.exec(trimmed);
-  return match !== null ? match[1]! : trimmed;
+  return /^(.+):r\d+$/u.exec(trimmed)?.[1] ?? trimmed;
 }
 
 function selectDistilledIndices(directIndices: readonly number[], nonEmpty: readonly QaDeliveredCandidate[]): number[] {
   const selected = new Set<number>(directIndices);
-  for (let i = 0; i < Math.min(ANCHOR_COUNT, nonEmpty.length); i += 1) {
-    selected.add(i);
-  }
+  for (let i = 0; i < Math.min(ANCHOR_COUNT, nonEmpty.length); i += 1) selected.add(i);
   for (const idx of directIndices) {
     const curr = nonEmpty[idx];
     const currPrefix = curr !== undefined && curr.content.length <= SHORT_TURN_MAX_CHARS ? sessionPrefixOf(curr.sessionId) : undefined;
@@ -248,9 +244,57 @@ function selectDistilledIndices(directIndices: readonly number[], nonEmpty: read
   return [...selected];
 }
 
-function compareInstantAsc(a: string | undefined, b: string | undefined): number {
-  if (a !== undefined && b !== undefined) return a < b ? -1 : a > b ? 1 : 0;
-  return a !== undefined ? -1 : b !== undefined ? 1 : 0;
+const compareInstantAsc = (a: string | undefined, b: string | undefined): number =>
+  a !== undefined && b !== undefined ? (a < b ? -1 : a > b ? 1 : 0) : a !== undefined ? -1 : b !== undefined ? 1 : 0;
+
+function extractVerbatimTurnSlice(content: string, rawQuote: string): { readonly seg: string; readonly slice: string } | undefined {
+  const segments = content.split(/(?=\n(?:User|Assistant):\s)/u).map((s) => s.trim()).filter((s) => s.length > 0);
+  if (segments.length === 0) return undefined;
+  const normQ = normalizeQuoteText(rawQuote);
+  const lowers = segments.map((s) => s.replace(/\s+/gu, " ").trim().toLowerCase());
+  let segIdx = -1, offset = 0;
+  for (const needle of [normQ, extractQuoteProbe(normQ)]) {
+    if (needle.length === 0) continue;
+    segIdx = lowers.findIndex((s) => s.includes(needle));
+    if (segIdx >= 0) { offset = lowers[segIdx]!.indexOf(needle); break; }
+  }
+  if (segIdx < 0) {
+    segIdx = 0;
+    const toks = [...new Set(normQ.match(/[\p{L}\p{N}]{3,}/gu) ?? [])].filter((t) => t !== "user" && t !== "assistant");
+    let best = 0;
+    lowers.forEach((s, i) => {
+      const pos = toks.map((t) => s.indexOf(t)).filter((p) => p >= 0);
+      if (pos.length > best) { best = pos.length; segIdx = i; offset = Math.min(...pos); }
+    });
+  }
+  const seg = segments[segIdx]!, segText = seg.replace(/\s+/gu, " ").trim();
+  if (segText.length <= 320) return { seg, slice: segText };
+  const clamped = Math.min(offset, segText.length), start = Math.max(0, clamped - 120), end = Math.min(segText.length, clamped + 200);
+  return { seg, slice: `${start > 0 ? "..." : ""}${segText.slice(start, end).trim()}${end < segText.length ? "..." : ""}` };
+}
+
+function buildPinnedExcerpts(
+  selectedSorted: readonly number[], nonEmpty: readonly QaDeliveredCandidate[],
+  mapHits: readonly { readonly globalIdx: number; readonly quote: string }[], questionDayMs: number | undefined
+): string[] {
+  const posByGlobal = new Map(selectedSorted.map((gi, pos) => [gi, pos]));
+  const ordered = mapHits
+    .flatMap((h) => { const pos = posByGlobal.get(h.globalIdx); return pos === undefined ? [] : [{ pos, c: nonEmpty[h.globalIdx]!, q: h.quote }]; })
+    .sort((a, b) => a.pos - b.pos);
+  const seen = new Set<string>(), lines: string[] = [];
+  for (const { pos, c, q } of ordered) {
+    const extracted = extractVerbatimTurnSlice(c.content, q);
+    if (extracted === undefined || seen.has(`${pos}\0${extracted.slice}`)) continue;
+    seen.add(`${pos}\0${extracted.slice}`);
+    const isAsst = extracted.seg.startsWith("Assistant:");
+    const m = isAsst ? null : /^User:\s*([^:\r\n]{1,32}):\s/u.exec(extracted.seg);
+    const segSpeaker = isAsst ? "Assistant" : m !== null && m[1]!.trim().length > 0 ? m[1]!.trim() : c.speaker?.trim() || "User";
+    const meta = formatPassageHeaderParts(c, pos + 1, questionDayMs).filter(
+      (p) => p.startsWith("Memory ") || p.startsWith("recorded=") || p.startsWith("delta_days=")
+    );
+    lines.push(`- [${[...meta, `speaker=${segSpeaker}`].join(" | ")}]: "${extracted.slice}"`);
+  }
+  return lines;
 }
 
 /**
@@ -275,7 +319,7 @@ export async function buildDistilledQaAnswerContext(input: {
   const chunks = partitionChunkIndices(nonEmpty, questionDayMs);
   if (chunks.length === 0) return fullReceipt;
   const entityHint = buildBridgeEntityHint(nonEmpty, input.question);
-  const directIndices = await runMapChunks(nonEmpty, chunks, entityHint, input.questionDate, input.question, questionDayMs, input.chat);
+  const { directIndices, mapHits } = await runMapChunks(nonEmpty, chunks, entityHint, input.questionDate, input.question, questionDayMs, input.chat);
   if (directIndices.length === 0) return fullReceipt;
 
   const eventUtc = (idx: number): string | undefined => {
@@ -286,8 +330,10 @@ export async function buildDistilledQaAnswerContext(input: {
     (a, b) => compareInstantAsc(eventUtc(a), eventUtc(b)) || a - b
   );
   const selectedCandidates = selectedSorted.map((idx) => nonEmpty[idx]!);
+  const pinnedExcerpts = buildPinnedExcerpts(selectedSorted, nonEmpty, mapHits, questionDayMs);
   return buildQaAnswerContextReceipt(selectedCandidates, {
     ...(extras.calculation === undefined ? {} : { calculation: extras.calculation }),
+    ...(pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts }),
     questionDate: input.questionDate,
     maxChars: MAX_DISTILLED_CONTEXT_CHARS
   });

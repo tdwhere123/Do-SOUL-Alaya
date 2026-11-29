@@ -9,7 +9,7 @@ const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
 const SPEAKER_TURN_SPLIT_RE = /(?=\n(?:User|Assistant):\s)/u;
 const MAX_PASSAGE_PACK_CHARS = 46_000;
-const MAX_PACKED_PASSAGES = 96;
+const MAX_PACKED_PASSAGES = 144;
 const COMPACT_TRIGGER_CHARS = 1_200;
 const COMPACT_HEAD_CHARS = 820;
 const COMPACT_TAIL_CHARS = 280;

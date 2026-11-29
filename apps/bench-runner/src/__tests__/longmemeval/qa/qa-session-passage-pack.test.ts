@@ -568,12 +568,12 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(t0.content).toContain("User: I moved from my home country four years ago.");
   });
 
-  it("bounds noisy bridge tail rows to <= 96 passages while preserving all Tier 0 witnesses and same-session siblings", () => {
-    const bridgeResponses = Array.from({ length: 8 }, (_, bIdx) => ({
+  it("bounds noisy bridge tail rows to <= 144 passages while preserving all Tier 0 witnesses and same-session siblings", () => {
+    const bridgeResponses = Array.from({ length: 16 }, (_, bIdx) => ({
       results: Array.from({ length: 12 }, (__, rIdx) => {
         const id = `bridge-${bIdx}-rank-${rIdx}`;
         return makePinnedRow(id, `Bridge ${bIdx} rank ${rIdx} content.`, {
-          sourceId: bIdx === 7 && (rIdx === 10 || rIdx === 11) ? "host-session:witness-sess:r1" : `host-session:b${bIdx}-r${rIdx}:r1`,
+          sourceId: bIdx === 15 && (rIdx === 10 || rIdx === 11) ? "host-session:witness-sess:r1" : `host-session:b${bIdx}-r${rIdx}:r1`,
           digest: DIGEST_C
         });
       })
@@ -594,7 +594,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
         })
       )
     };
-    const admittedId = "bridge-7-rank-11";
+    const admittedId = "bridge-15-rank-11";
     const packed = packDeliveredPassagesForReader({
       finalRecall,
       initialRecall,
@@ -602,7 +602,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       admittedRootIds: new Set([admittedId]),
       workspaceId: "ws-pack"
     });
-    expect(packed.passages.length).toBeLessThanOrEqual(96);
+    expect(packed.passages.length).toBeLessThanOrEqual(144);
     expect(packed.passages.some((p) => p.objectId === admittedId)).toBe(true);
     expect(packed.passages.some((p) => p.objectId === "final-23")).toBe(true);
   });
@@ -645,7 +645,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       passageCharBudget: 46_000
     });
     expect(packed.passages.length).toBeGreaterThan(48);
-    expect(packed.passages.length).toBeLessThanOrEqual(96);
+    expect(packed.passages.length).toBeLessThanOrEqual(144);
     expect(packed.passages.reduce((sum, p) => sum + p.content.length, 0)).toBeLessThanOrEqual(46_000);
     expect(packed.tierByObjectId.get("bridge-hit-1")).toBe(1);
     expect(packed.tierByObjectId.get("bridge-hit-2")).toBe(1);

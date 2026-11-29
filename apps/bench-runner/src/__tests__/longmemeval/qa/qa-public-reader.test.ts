@@ -303,6 +303,40 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     expect(
       extractReaderFinalAnswer(
         JSON.stringify({
+          qualifying_operands: [{ operand: "Item A", status: "qualifying" }],
+          reasoning_and_math: "1. Item A = 12 pages",
+          final_answer: ""
+        }),
+        "How many pages?"
+      )
+    ).toBe("1. Item A = 12 pages");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          qualifying_operands: [
+            { operand: "Excluded plan", status: "excluded_future_or_missed" },
+            { operand: "Sketchbook", status: "qualifying" },
+            { operand: "Sketchbook", status: "qualifying" },
+            { operand: "Watercolor set", status: "qualifying" }
+          ]
+        }),
+        "What items?"
+      )
+    ).toBe("Sketchbook, Watercolor set");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          qualifying_operands: [
+            { operand: "Fallback item A", status: "excluded_future_or_missed" },
+            { operand: "Fallback item B" }
+          ]
+        }),
+        "What items?"
+      )
+    ).toBe("Fallback item A, Fallback item B");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
           distinct_items: [{ item: "Item A" }],
           synthesis_and_calculation: "1. Item A = 12 pages",
           final_answer: ""
@@ -433,7 +467,14 @@ describe("chunked map-reduce reader", () => {
         '```json\n{"hits":[{"handle":"B1","quote":"q1","reason":"r1"},{"handle":"b12","quote":"q12","reason":"r12"},{"handle":"B13","quote":"bad","reason":"oob"}]}\n```',
         12
       )
-    ).toEqual({ status: "valid_hits", localIndices: [0, 11] });
+    ).toEqual({
+      status: "valid_hits",
+      localIndices: [0, 11],
+      acceptedHits: [
+        { localIdx: 0, quote: "q1" },
+        { localIdx: 11, quote: "q12" }
+      ]
+    });
     expect(parseMapBatchHits('{"hits":[{"handle":"B13"},{"handle":"B0"},{"handle":"Memory 1"}]}', 12)).toEqual({
       status: "invalid_output",
       localIndices: []
@@ -458,7 +499,11 @@ describe("chunked map-reduce reader", () => {
         3,
         chunkContents
       )
-    ).toEqual({ status: "valid_hits", localIndices: [0] });
+    ).toEqual({
+      status: "valid_hits",
+      localIndices: [0],
+      acceptedHits: [{ localIdx: 0, quote: "attended a local workshop in March" }]
+    });
     // Off-by-one handle B2 whose quote actually lives in B3 snaps to idx 2
     expect(
       parseMapBatchHits(
@@ -466,7 +511,11 @@ describe("chunked map-reduce reader", () => {
         3,
         chunkContents
       )
-    ).toEqual({ status: "valid_hits", localIndices: [2] });
+    ).toEqual({
+      status: "valid_hits",
+      localIndices: [2],
+      acceptedHits: [{ localIdx: 2, quote: "visited the botanical conservatory yesterday" }]
+    });
     // Out-of-batch hallucinated quote with valid B<k> handle becomes valid_empty (no B1..B2 fallback pollution)
     expect(
       parseMapBatchHits(
@@ -660,5 +709,84 @@ describe("chunked map-reduce reader", () => {
     expect(malformedResult.context).toContain("Fallback passage 13");
     expect(malformedResult.context).toContain("Fallback passage 14");
     expect(malformedResult.clipped).toBe(false);
+  });
+
+  it("pins verbatim Map excerpts without crossing User/Assistant turn boundaries and tags deterministic segment speakers", async () => {
+    const longPrefix = "Earlier context ".repeat(14); // 224 chars before matched clause
+    const longSuffix = " trailing reflection ".repeat(10); // 210 chars after matched clause
+    const passages = Array.from({ length: 18 }, (_, idx) => {
+      if (idx === 5) {
+        return {
+          objectId: "dlg-named",
+          content:
+            `User: Maya: ${longPrefix}I just finished a 416-page novel, but before that, I read another paperback.${longSuffix}\n` +
+            "Assistant: That sounds like a great reading streak! Have you considered journaling your notes?",
+          eventDate: "2023-05-10T10:00:00.000Z",
+          speaker: "user",
+          sourceRank: 6
+        };
+      }
+      if (idx === 14) {
+        return {
+          objectId: "dlg-asst",
+          content:
+            "User: Tell me a brief tip for evening focus.\n" +
+            "Assistant: Dim warm lights thirty minutes before reading and keep a single notebook nearby.",
+          eventDate: "2023-05-12T10:00:00.000Z",
+          speaker: "user",
+          sourceRank: 15
+        };
+      }
+      return {
+        objectId: `pad-${idx + 1}`,
+        content: `Unrelated log entry ${idx + 1}`,
+        eventDate: `2023-05-${String((idx % 20) + 1).padStart(2, "0")}T10:00:00.000Z`,
+        sourceRank: idx + 1
+      };
+    });
+
+    const calls: { system: string; user: string }[] = [];
+    const chat: QaChatFn = async (system, user) => {
+      calls.push({ system, user });
+      if (user.includes("Memory batch:")) {
+        const hits: { handle: string; quote: string; reason: string }[] = [];
+        for (const match of user.matchAll(/\[(B\d+)\s*\|[^\]]*\]\n([^\n]+(?:\nAssistant:[^\n]+)?)/gu)) {
+          if (match[2]!.includes("416-page novel")) {
+            hits.push({ handle: match[1]!, quote: "I read another paperback", reason: "book count" });
+          } else if (match[2]!.includes("Dim warm lights")) {
+            hits.push({ handle: match[1]!, quote: "Dim warm lights thirty minutes before reading", reason: "tip" });
+          }
+        }
+        return JSON.stringify({ hits });
+      }
+      return "yes";
+    };
+
+    const distilled = await buildDistilledQaAnswerContext({
+      delivered: passages,
+      extras: { calculation: { scope_status: "open" } },
+      question: "What did Maya read?",
+      questionDate: "2023-06-01",
+      chat
+    });
+
+    const mapCalls = calls.filter((c) => c.user.includes("Memory batch:"));
+    expect(mapCalls).toHaveLength(2);
+    expect(mapCalls[0]!.system).toContain('{"hits":[{"handle":"B<k>","quote":string,"reason":string}]}');
+
+    const pinnedIdx = distilled.context.indexOf("[Pinned Verbatim Excerpts]");
+    const calcIdx = distilled.context.indexOf("[Public calculation]");
+    const mem1Idx = distilled.context.indexOf("[Memory 1 |");
+    expect(calcIdx).toBeGreaterThanOrEqual(0);
+    expect(pinnedIdx).toBeGreaterThan(calcIdx);
+    expect(mem1Idx).toBeGreaterThan(pinnedIdx);
+
+    const pinnedBlock = distilled.context.slice(pinnedIdx, mem1Idx);
+    expect(pinnedBlock).toContain("speaker=Maya]: \"...");
+    expect(pinnedBlock).toContain("Earlier context");
+    expect(pinnedBlock).toContain("I just finished a 416-page novel, but before that, I read another paperback.");
+    expect(pinnedBlock).not.toContain("great reading streak");
+    expect(pinnedBlock).toContain('speaker=Assistant]: "Assistant: Dim warm lights thirty minutes before reading and keep a single notebook nearby."');
+    expect(pinnedBlock).not.toContain("Tell me a brief tip");
   });
 });
