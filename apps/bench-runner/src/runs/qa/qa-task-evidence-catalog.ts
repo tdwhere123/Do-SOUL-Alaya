@@ -13,8 +13,6 @@ import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_PROMPT_SPANS = 280;
 const MAX_PROMPT_SPAN_CHARS = 36_000;
-const FOCUSED_MAX_SPANS = 420;
-const FOCUSED_MAX_CHARS = 42_000;
 const MS_PER_DAY = 86_400_000;
 
 export interface SpanRefBinding { readonly catalog: HostSpanCatalog; readonly span: IssuedSpanEntry }
@@ -195,7 +193,7 @@ interface PromptSpanCandidate {
   readonly line: string;
 }
 
-function leafPromptSpansForCatalog(catalog: HostSpanCatalog): readonly IssuedSpanEntry[] {
+export function leafPromptSpansForCatalog(catalog: HostSpanCatalog): readonly IssuedSpanEntry[] {
   const nonClause = catalog.spans.filter((span) => span.kind !== "clause");
   return nonClause.filter((span) =>
     !nonClause.some((o) => o !== span && o.rel_start >= span.rel_start && o.rel_end <= span.rel_end && o.rel_end - o.rel_start < span.rel_end - span.rel_start)
@@ -210,7 +208,7 @@ export function issuedSpanPromptLines(catalogs: readonly HostSpanCatalog[]): rea
   return formatSpanLines(catalogs, MAX_PROMPT_SPANS, MAX_PROMPT_SPAN_CHARS, undefined);
 }
 
-function catalogHeaderParts(catalog: HostSpanCatalog, questionDayMs: number | undefined): string {
+export function catalogHeaderParts(catalog: HostSpanCatalog, questionDayMs: number | undefined, timeField = "recorded"): string {
   const recorded = formatIsoWithUtcWeekday(catalog.exposure.recorded_at) ?? "";
   const speaker = catalog.exposure.turn_attribution?.speaker ?? "";
   const eventDayMs = questionDayMs !== undefined ? parseUtcCalendarDayMs(catalog.exposure.recorded_at) : undefined;
@@ -219,46 +217,7 @@ function catalogHeaderParts(catalog: HostSpanCatalog, questionDayMs: number | un
     const d = Math.round((questionDayMs - eventDayMs) / MS_PER_DAY);
     deltaPart = ` | delta_days=${d >= 0 ? `${d}d_before_current` : `${-d}d_after_current`}`;
   }
-  return `recorded=${recorded}${deltaPart} | speaker=${speaker}`;
-}
-
-export function focusedSpanPromptLines(catalogs: readonly HostSpanCatalog[], questionDayMs?: number): readonly string[] {
-  const groups = catalogs.map((catalog, catalogIdx) => {
-    const srcNum = catalogIdx + 1;
-    const isAssistant = (catalog.exposure.turn_attribution?.speaker ?? "").toLowerCase() === "assistant";
-    const header = `=== C${srcNum} | ${catalogHeaderParts(catalog, questionDayMs)} ===`;
-    const spans = leafPromptSpansForCatalog(catalog).slice(0, isAssistant ? 6 : 32).map((span) => `[C${srcNum}:${span.span_id}] ${span.text}`);
-    return { catalogIdx, isAssistant, header, spans };
-  });
-  const accepted = new Map<number, { header: string; lines: string[] }>();
-  let spanCount = 0, totalChars = 0;
-  for (const g of groups) {
-    if (g.isAssistant || g.spans.length === 0) continue;
-    if (spanCount >= FOCUSED_MAX_SPANS || totalChars + g.header.length + g.spans[0]!.length > FOCUSED_MAX_CHARS) continue;
-    const lines: string[] = [];
-    totalChars += g.header.length;
-    for (const s of g.spans) {
-      if (spanCount >= FOCUSED_MAX_SPANS || totalChars + s.length > FOCUSED_MAX_CHARS) break;
-      lines.push(s); spanCount += 1; totalChars += s.length;
-    }
-    if (lines.length > 0) accepted.set(g.catalogIdx, { header: g.header, lines });
-  }
-  const asstGroups = groups.filter((g) => g.isAssistant && g.spans.length > 0);
-  for (let round = 0; round < 6 && spanCount < FOCUSED_MAX_SPANS; round += 1) {
-    let added = false;
-    for (const g of asstGroups) {
-      const s = g.spans[round];
-      if (s === undefined) continue;
-      const existing = accepted.get(g.catalogIdx);
-      const extraCost = (existing === undefined ? g.header.length : 0) + s.length;
-      if (spanCount >= FOCUSED_MAX_SPANS || totalChars + extraCost > FOCUSED_MAX_CHARS) continue;
-      const bucket = existing ?? { header: g.header, lines: [] };
-      if (existing === undefined) accepted.set(g.catalogIdx, bucket);
-      bucket.lines.push(s); spanCount += 1; totalChars += extraCost; added = true;
-    }
-    if (!added) break;
-  }
-  return [...accepted.entries()].sort(([a], [b]) => a - b).flatMap(([, g]) => [g.header, ...g.lines]);
+  return `${timeField}=${recorded}${deltaPart} | speaker=${speaker}`;
 }
 
 function formatSpanLines(
@@ -352,23 +311,6 @@ export function groundingUserPrompt(input: {
     ? ""
     : `\nquestion_date: ${formattedDate}`;
   return `question: ${input.question}${dateLine}\nspans:\n${input.spanLines.join("\n")}\ndirectory:\n${input.directoryLines.join("\n")}`;
-}
-
-export function focusedExtractionSystemPrompt(): string {
-  return [
-    "Return ONE JSON object only:",
-    '{"catalog_hits":["C<n>: <brief item/event/weekday/clue>"],"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence","identity_sort":"occurrence"|"event_episode"|"entity"|"weekday_slot"|"conjunction_intersection","required_predicates":[string],"subject_requirement":"any"|"attributed_match","include_planned":boolean,"time_window":null|{"start_iso":string,"end_iso":string},"time_windows":[{"start_iso":string,"end_iso":string}],"premise_goals":[{"goal_id":string,"focus_tokens":[string],"join_vars":[string],"output_vars":[string]}],"temporal_diff":null|{"start_goal_id":string,"end_goal_id":string}},"mentions":[{"span_id":"C<n>:S<m>","quote":string,"item_id":string,"holder":"self_user"|"other_person"|"assistant","status":"realized"|"habitual"|"planned"|"negated"|"disqualified","date_iso":null|string,"end_iso":null|string,"weekday":null|1|2|3|4|5|6|7,"measure":null|{"value":number,"unit":string},"bindings":{},"goal_ids":[string]}],"equality_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}],"difference_edges":[]}',
-    '1) catalog_hits FIRST: scan EVERY === C1 === .. === Ck === in order and list EVERY catalog containing a relevant item, subtype, clause-embedded past outing/hike ("similar to the trail I hiked at X"), in-progress build ("started working on X"), finished item, unnamed item with a quantity ("416-page novel"), weekly class day ("yoga class on Wednesdays"), emotion (including "hoping"->hope), origin/home country, or cross-hop venue/deadline clue.',
-    '2) mentions: emit ONE atomic mention per distinct item or per distinct weekday for EVERY entry in catalog_hits (NEVER bundle 2 items like B-29 + \'69 Camaro or 2 weekdays like Tuesday + Thursday into one mention—emit separate mentions on the same span_id with distinct item_id or weekday!). Set subject_requirement="attributed_match" when Question asks about User or a named speaker ("any" only for Assistant-authored story/explanation content); set include_planned=false for completed/past events, counts, or sums (true only for future/scheduled plans). Set holder="self_user" for User/queried speaker, "other_person" for another person, "assistant" for Assistant advice.',
-    '3) identity_sort & weekday: use "entity" for distinct physical objects/kits/books/items (measure:null on "count"), "event_episode" for distinct trips/events, "weekday_slot" with weekday: 1..7 (1=Mon,2=Tue,3=Wed,4=Thu,5=Fri,6=Sat,7=Sun, status:"habitual", measure:null) for "how many days a week", and "conjunction_intersection" (required_predicates:[P,Q], bindings:{"holder":P|Q,"item_class":slug}) ONLY when Question requires ONE item to satisfy TWO predicates simultaneously (activities that relieve/escape Q get status:"disqualified"). For cross-hop joins ("When did I submit X?" across submitted-to-venue V + venue-V-date D), emit BOTH mentions, link via two premise_goals sharing join_vars:["venue"] with output_vars:["submission_date"] ONLY on the venue-date goal, set bindings, and tag goal_ids.',
-    '4) item_id & date_iso: give each specific item/trip/kit/book/country its true specific slug (NEVER rename a trip after a future wish in the next sentence, NEVER use "trip"/"model_kit"/"self_user"). When the same trip/item appears vaguely ("recently got back from Yosemite") in one catalog and with an explicit completion anchor ("got back from Yosemite today") in another catalog, give BOTH mentions the EXACT SAME item_id ("yosemite-camping") and set date_iso: null on the vague mention and date_iso to that catalog\'s recorded date ONLY on the "today"/anchored mention! Set date_iso: null whenever a speaker reminisces about an older undated past event ("before that, I submitted to ACL", "four years ago", "my home country, Sweden"); otherwise resolve explicit temporal anchors ("today", "yesterday", "last weekend", "in late April", "two weekends later" on Friday D -> D+8..D+9) against THAT catalog\'s recorded date. Set time_window: null (and time_windows: []) unless Question explicitly filters by calendar month/season/recent range ("in January and March", "past three months" -> [question_date-92d, question_date], "a week ago" -> [question_date-9d, question_date-5d]).'
-  ].join("\n");
-}
-
-export function focusedExtractionUserPrompt(input: { readonly question: string; readonly questionDate?: string; readonly spanLines: readonly string[] }): string {
-  const formattedDate = formatIsoWithUtcWeekday(input.questionDate);
-  const dateLine = formattedDate === undefined || formattedDate.length === 0 ? "" : `\nquestion_date: ${formattedDate}`;
-  return `question: ${input.question}${dateLine}\nspans:\n${input.spanLines.join("\n")}`;
 }
 
 function catalogsFromPublicRow(
@@ -479,7 +421,7 @@ function parseAdjacentSourceIndices(value: unknown): readonly number[] | undefin
   }
   return out.length === 0 ? undefined : out;
 }
-function parseJsonObject(text: string): Record<string, unknown> | undefined {
+export function parseJsonObject(text: string): Record<string, unknown> | undefined {
   const trimmed = text.trim(), direct = tryParseRecord(trimmed);
   if (direct !== undefined) return direct;
   const start = trimmed.indexOf("{"), end = trimmed.lastIndexOf("}");

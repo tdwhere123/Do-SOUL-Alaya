@@ -18,11 +18,12 @@ import {
 import {
   extractFocusedCatalogsForRoots,
   extractPublicCatalogs,
-  focusedSpanPromptLines,
   issuedSpanPromptLines
 } from "../../../runs/qa/qa-task-evidence-catalog.js";
+import { partitionFocusedCatalogChunks, runFocusedTaskEvidenceExtraction } from "../../../runs/qa/qa-focused-chunk-extraction.js";
 import { admitGroundingProposal } from "../../../runs/qa/qa-task-evidence-admission.js";
-import { runGroundedTaskEvidenceRecall } from "../../../runs/qa/qa-task-evidence-grounding.js";
+import { extractQuestionTimeIntervals, runGroundedTaskEvidenceRecall } from "../../../runs/qa/qa-task-evidence-grounding.js";
+import { reduceTaskEvidence } from "@do-soul/alaya-core";
 import { scoreLongMemEvalQaIfRequested } from "../../../datasets/longmemeval/runner/question/runner-question-delivery.js";
 import { prepareSourceRecordLexicalIndex } from "../../harness/recall/source-records-worker-fixture.js";
 
@@ -1113,7 +1114,7 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     expect(focused.catalogs[0]!.exposure.end_byte).toBe(focused.catalogs[1]!.exposure.start_byte);
     expect(focused.catalogs[1]!.exposure.end_byte).toBe(focused.catalogs[2]!.exposure.start_byte);
     expect(focused.catalogs[2]!.exposure.end_byte).toBe(Buffer.byteLength(multiTurn, "utf8"));
-    const spanLines = focusedSpanPromptLines(focused.catalogs, Date.UTC(2023, 2, 22));
+    const spanLines = partitionFocusedCatalogChunks(focused.catalogs, "attributed_match", Date.UTC(2023, 2, 22))[0]!.spanLines;
     expect(spanLines[0]).toContain("delta_days=7d_before_current");
 
     const admission = admitGroundingProposal({
@@ -1205,7 +1206,7 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     };
 
     const focused = extractFocusedCatalogsForRoots([recall], "ws-qa", new Set(["root-probe-1", "root-probe-2"]));
-    const lines = focusedSpanPromptLines(focused.catalogs, Date.UTC(2023, 5, 1));
+    const lines = partitionFocusedCatalogChunks(focused.catalogs, "attributed_match", Date.UTC(2023, 5, 1)).flatMap((c) => c.spanLines);
     expect(lines.some((l) => l.startsWith("=== C2 |") && l.includes("speaker=Caroline"))).toBe(true);
     expect(lines.some((l) => l.includes("Sweden"))).toBe(true);
     expect(lines.some((l) => l.includes("The Nightingale"))).toBe(true);
@@ -1316,5 +1317,151 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
       difference_edges: []
     }, deduped, "What is Caroline's home country?", "2023-06-01");
     expect(latestAdmission.contract?.objective).toEqual({ kind: "latest", as_of_iso: "2023-06-01T23:59:59Z" });
+  });
+
+  it("compiles contract haystack-free, chunks <=6 catalogs, expands conjunction predicates, applies causal session_logged windowing, synthesizes cross-chunk edges, and guards pre-corpus questionTimeIntervals", async () => {
+    const makeEvRow = (id: string, text: string, recordedAt: string) => ({
+      object_kind: "source_evidence", payload_available: true, content_preview: text, speaker: "user",
+      source_time: { kind: "known", at: recordedAt },
+      target: {
+        kind: "source_evidence", workspace_id: "ws-qa", root_kind: "source_record", root_id: id,
+        source_version: "v1", content_digest: DIGEST, evidence_object_id: null,
+        span: { content_start: 0, content_end: Buffer.byteLength(text, "utf8"), content_complete: true, original_complete: true }
+      }
+    });
+
+    // 1. Pre-corpus questionTimeIntervals guard: 2019-10-22 ignored when catalogs are in 2023, kept when within 180d or undated
+    const recentCatalog = extractFocusedCatalogsForRoots(
+      [{ results: [makeEvRow("root-t1", "User: Moved four years ago.", "2023-05-08T10:00:00.000Z")] }],
+      "ws-qa", new Set(["root-t1"])
+    ).catalogs;
+    expect(extractQuestionTimeIntervals({ time_window: { start_iso: "2019-10-22", end_iso: "2019-10-22" } }, recentCatalog)).toEqual([]);
+    expect(extractQuestionTimeIntervals({ time_window: { start_iso: "2023-03-01", end_iso: "2023-03-31" } }, recentCatalog)).toEqual([
+      { start: "2023-03-01", end: "2023-03-31" }
+    ]);
+    expect(extractQuestionTimeIntervals({ time_window: { start_iso: "2019-10-22", end_iso: "2019-10-22" } })).toEqual([
+      { start: "2019-10-22", end: "2019-10-22" }
+    ]);
+
+    // 2. Contract-first + multi-chunk (<=6 catalogs/chunk) extraction + cross-chunk equality merge across 8 catalogs
+    const eightCatalogRecall = {
+      delivery_id: "del-8",
+      results: [
+        makeEvRow("r1", "User: Recently got back from Yosemite.", "2023-03-05T10:00:00.000Z"),
+        makeEvRow("r2", "User: Note two.", "2023-03-06T10:00:00.000Z"),
+        makeEvRow("r3", "User: Note three.", "2023-03-07T10:00:00.000Z"),
+        makeEvRow("r4", "User: Note four.", "2023-03-08T10:00:00.000Z"),
+        makeEvRow("r5", "User: Note five.", "2023-03-09T10:00:00.000Z"),
+        makeEvRow("r6", "User: Note six.", "2023-03-10T10:00:00.000Z"),
+        makeEvRow("r7", "User: Got back from Yosemite today!", "2023-03-11T10:00:00.000Z"),
+        makeEvRow("r8", "Assistant: Sounds fun!", "2023-03-11T10:05:00.000Z")
+      ]
+    };
+    const chunkPrompts: string[] = [];
+    const focusedRes = await runFocusedTaskEvidenceExtraction({
+      question: "What trips did I take in March?",
+      questionDate: "2023-06-01",
+      responses: [eightCatalogRecall],
+      convergedRootIds: new Set(["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"]),
+      workspaceId: "ws-qa",
+      chat: async (_sys, user) => {
+        if (!user.includes("spans:\n")) {
+          return JSON.stringify({
+            task_kind: "count", identity_sort: "event_episode", subject_requirement: "attributed_match",
+            include_planned: false, time_window: { start_iso: "2023-03-01", end_iso: "2023-03-31" }
+          });
+        }
+        chunkPrompts.push(user);
+        const c1Ref = /\[(C1:S\d+)\]/u.exec(user)?.[1];
+        if (c1Ref !== undefined) {
+          return JSON.stringify({
+            mentions: [{
+              span_id: c1Ref, quote: "Recently got back from Yosemite.", item_id: "yosemite",
+              holder: "self_user", status: "realized", date_iso: null, date_basis: "none"
+            }]
+          });
+        }
+        const c7Ref = /\[(C7:S\d+)\]/u.exec(user)?.[1];
+        if (c7Ref !== undefined) {
+          return JSON.stringify({
+            mentions: [{
+              span_id: c7Ref, quote: "Got back from Yosemite today!", item_id: "yosemite-camping-trip",
+              holder: "self_user", status: "realized", date_iso: "2023-03-11", date_basis: "explicit_or_deictic"
+            }]
+          });
+        }
+        return JSON.stringify({ mentions: [] });
+      }
+    });
+    expect(focusedRes.parseStatus).toBe("ok");
+    expect(chunkPrompts).toHaveLength(2);
+    expect(chunkPrompts[0]).not.toContain("=== C7 |");
+    expect(chunkPrompts[1]).not.toContain("=== C8 |"); // Assistant excluded under attributed_match
+    expect(focusedRes.admission.observations).toHaveLength(2);
+    expect(focusedRes.admission.equality_edges).toHaveLength(1);
+    const eqReduced = reduceTaskEvidence({
+      contract: focusedRes.admission.contract!,
+      observations: focusedRes.admission.observations,
+      equality_edges: focusedRes.admission.equality_edges,
+      difference_edges: focusedRes.admission.difference_edges,
+      guard_constraints: [],
+      exposures: focusedRes.exposures
+    });
+    expect(eqReduced.evidence_synthesis.confirmed_component_count).toBe(1);
+
+    // 3. Conjunction expansion (single predicate satisfied -> range [0, 0]; 0 predicates -> disqualified)
+    const conjCatalogs = extractFocusedCatalogsForRoots([{
+      results: [makeEvRow("rc1", "User: Reading helps me escape sadness, and painting is relaxing.", "2023-05-01T10:00:00.000Z")]
+    }], "ws-qa", new Set(["rc1"]));
+    const conjAdmission = admitGroundingProposal({
+      contract: {
+        task_kind: "open_qa", identity_sort: "conjunction_intersection",
+        required_predicates: ["brings_sadness", "relaxing"], subject_requirement: "attributed_match"
+      },
+      mentions: [
+        { span_id: "C1:S1", quote: "Reading helps me escape sadness", item_id: "reading", holder: "self_user", status: "realized", satisfied_predicates: [] },
+        { span_id: "C1:S1", quote: "painting is relaxing", item_id: "painting", holder: "self_user", status: "realized", satisfied_predicates: ["relaxing"] }
+      ],
+      equality_edges: [], difference_edges: []
+    }, conjCatalogs, "What activity brings sadness and is relaxing?");
+    const conjReduced = reduceTaskEvidence({
+      contract: conjAdmission.contract!, observations: conjAdmission.observations,
+      equality_edges: conjAdmission.equality_edges, difference_edges: conjAdmission.difference_edges,
+      guard_constraints: [], exposures: conjCatalogs.catalogs.map((c) => c.exposure)
+    });
+    expect(conjReduced.evidence_synthesis.identity_quotient).toMatchObject({
+      sort: "holder_item_class", observed_count_range: [0, 0]
+    });
+    expect(conjReduced.evidence_synthesis.disqualified_mentions).toHaveLength(1);
+
+    // 4. Causal session_logged rule: post-window session -> undated candidate; pre-window session -> outside_temporal_window disqualified
+    const timeCatalogs = extractFocusedCatalogsForRoots([{
+      results: [
+        makeEvRow("rt-post", "User: I finished a 416-page novel.", "2023-05-10T10:00:00.000Z"),
+        makeEvRow("rt-pre", "User: I finished a 300-page novel.", "2023-02-20T10:00:00.000Z")
+      ]
+    }], "ws-qa", new Set(["rt-post", "rt-pre"]));
+    const timeAdmission = admitGroundingProposal({
+      contract: {
+        task_kind: "measure_sum", identity_sort: "entity", subject_requirement: "attributed_match",
+        time_window: { start_iso: "2023-03-01", end_iso: "2023-03-31" }
+      },
+      mentions: [
+        { span_id: "C2:S1", quote: "finished a 416-page novel", item_id: "novel-416", holder: "self_user", status: "realized", date_iso: "2023-05-10", date_basis: "session_logged", measure: { value: 416, unit: "pages" } },
+        { span_id: "C1:S1", quote: "finished a 300-page novel", item_id: "novel-300", holder: "self_user", status: "realized", date_iso: "2023-02-20", date_basis: "session_logged", measure: { value: 300, unit: "pages" } }
+      ],
+      equality_edges: [], difference_edges: []
+    }, timeCatalogs, "How many total pages did I read in March?");
+    const postObs = timeAdmission.observations.find((o) => o.canonical_key === "novel-416");
+    const preObs = timeAdmission.observations.find((o) => o.canonical_key === "novel-300");
+    expect(postObs?.temporal_reading.kind).toBe("undated");
+    expect(preObs?.temporal_reading.kind).toBe("interval");
+    const timeReduced = reduceTaskEvidence({
+      contract: timeAdmission.contract!, observations: timeAdmission.observations,
+      equality_edges: timeAdmission.equality_edges, difference_edges: timeAdmission.difference_edges,
+      guard_constraints: [], exposures: timeCatalogs.catalogs.map((c) => c.exposure)
+    });
+    expect(timeReduced.evidence_synthesis.candidate_components).toHaveLength(1);
+    expect(timeReduced.evidence_synthesis.disqualified_mentions).toMatchObject([{ reason: "outside_temporal_window" }]);
   });
 });

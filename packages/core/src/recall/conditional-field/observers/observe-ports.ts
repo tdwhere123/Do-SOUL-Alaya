@@ -214,6 +214,7 @@ export type ObserverReaders = Readonly<{
   readonly nominateSources?: (input: Readonly<{
     workspaceId: string; query: string; authorizedScopes: readonly string[] | null;
     budget: { work_units: number; memory_bytes: number };
+    funding?: "allowance" | "request";
     /** Query-lease source restriction, carried into acquisition identity and cost. */
     sourceId?: string;
     /** Prepared access hint; a discovery proposal, never proof of relevance. */

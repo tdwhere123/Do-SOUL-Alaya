@@ -1,16 +1,17 @@
 import { closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync, openSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { reduceTaskEvidence } from "@do-soul/alaya-core";
-import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
+import { AlayaError, IsoDatetimeStringSchema, ftsSurfaceTokens } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion, ProviderChatCompletionError } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
-import { publicRecallReaderExtras } from "../../runs/qa/qa-answer-context.js";
+import { publicRecallReaderExtras, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
 import { convergeQaCandidates } from "../../runs/qa/qa-chunked-reader.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { packDeliveredPassagesForReader } from "../../runs/qa/qa-session-passage-pack.js";
-import { runFocusedTaskEvidenceExtraction, runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
+import { runFocusedTaskEvidenceExtraction } from "../../runs/qa/qa-focused-chunk-extraction.js";
+import { runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
@@ -212,31 +213,15 @@ function cachedChat(
       cache.reserveAttemptUsd(upperAttemptUsd);
       try {
         const execution = await executeProviderChatCompletion({
-          providerUrl: config.url,
-          apiKey: config.apiKey,
-          model: config.model,
-          systemPrompt: system,
-          userPrompt: user,
-          temperature: 0,
-          maxOutputTokens,
-          timeoutMs: 90_000,
-          mode: "json",
-          jsonObject,
-          env: process.env
-        }, {
-          maxRetries: 0,
-          retryDelaysMs: [],
-          retryHttpStatuses: [],
-          retryNetworkErrors: false
-        });
+          providerUrl: config.url, apiKey: config.apiKey, model: config.model,
+          systemPrompt: system, userPrompt: user, temperature: 0, maxOutputTokens,
+          timeoutMs: 90_000, mode: "json", jsonObject, env: process.env
+        }, { maxRetries: 0, retryDelaysMs: [], retryHttpStatuses: [], retryNetworkErrors: false });
         const providerUsage = execution.result.usage;
         if (providerUsage !== undefined) {
           const billedUsage = {
             prompt_tokens: providerUsage.inputTokens,
-            completion_tokens: Math.max(
-              providerUsage.outputTokens,
-              providerUsage.totalTokens - providerUsage.inputTokens
-            )
+            completion_tokens: Math.max(providerUsage.outputTokens, providerUsage.totalTokens - providerUsage.inputTokens)
           };
           const actualUsd = estimateCompletionUsd(billedUsage, pricing);
           cache.settleReservedAttempt(upperAttemptUsd, billedUsage, actualUsd);
@@ -257,9 +242,7 @@ function cachedChat(
         // Keep the worst-case reservation debited on failed provider attempts so retries remain strictly bounded.
         cache.failReservedAttempt();
         lastError = error;
-        if (attempt >= MAX_PAID_RETRIES || !isRetryableAttemptError(error)) {
-          throw error;
-        }
+        if (attempt >= MAX_PAID_RETRIES || !isRetryableAttemptError(error)) throw error;
         await delayMs(RETRY_DELAYS_MS[attempt] ?? 800);
       }
     }
@@ -327,6 +310,11 @@ async function evaluateItem(
     chat: groundingChat
   });
   const baseExtras = publicRecallReaderExtras(grounded.finalRecall);
+  const mergedMemberIndex = mergeMemberIndex(
+    [grounded.finalRecall, grounded.roundBreakdown.initialRecall, ...grounded.roundBreakdown.bridgeResponses],
+    item.question,
+    converged.candidates.map((c) => c.content)
+  );
   const calculation = mergeCumulativeCalculation(baseExtras.calculation, grounded, focused, packed.deliveredIntervals);
   const readerCalculation = calculation?.scope_status === "exhausted_under_contract"
     ? calculation
@@ -339,7 +327,7 @@ async function evaluateItem(
         }
       : undefined;
   const extras = {
-    ...(baseExtras.memberIndex === undefined ? {} : { memberIndex: baseExtras.memberIndex }),
+    ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
     ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
     ...(converged.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: converged.pinnedExcerpts }),
     alreadyConverged: true
@@ -373,6 +361,27 @@ async function evaluateItem(
       delivered_count: converged.candidates.length
     }
   };
+}
+
+function mergeMemberIndex(
+  recalls: readonly unknown[], question: string, candidateTexts: readonly string[]
+): readonly QaMemberIndexLine[] {
+  const seen = new Set<string>();
+  const entries: QaMemberIndexLine[] = [];
+  for (const recall of recalls) {
+    for (const entry of publicRecallReaderExtras(recall).memberIndex ?? []) {
+      if (!seen.has(entry.line)) { seen.add(entry.line); entries.push(entry); }
+    }
+  }
+  if (entries.length <= 24) return entries;
+  const toks = (s: string) => new Set(ftsSurfaceTokens(s.normalize("NFKC").toLowerCase()).map((t) => t.text).filter((t) => t.length >= 2));
+  const qToks = toks(question), cToks = toks(candidateTexts.join(" "));
+  return entries.map((entry, idx) => {
+    const lToks = toks(entry.line);
+    let score = 0;
+    for (const t of lToks) if (qToks.has(t)) score += 3; else if (cToks.has(t)) score += 1;
+    return { entry, idx, score };
+  }).sort((a, b) => b.score - a.score || a.idx - b.idx).slice(0, 24).map((x) => x.entry);
 }
 
 function mergeCumulativeCalculation(

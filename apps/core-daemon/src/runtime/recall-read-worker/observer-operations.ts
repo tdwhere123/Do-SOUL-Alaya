@@ -296,18 +296,20 @@ function workerReaders(runtime: RecallReadWorkerRuntime, payload: ConditionalFie
       nominateSources: input => nominateNativeSources(
         runtime.database,
         input,
-        payload.prepared_query?.vector ?? { status: "unavailable", reason: "embedding_preparation_unwired" },
+        input.funding === "request"
+          ? { status: "unavailable", reason: "embedding_preparation_unwired" }
+          : (payload.prepared_query?.vector ?? { status: "unavailable", reason: "embedding_preparation_unwired" }),
         observer,
-        "allowance",
-        payload.prepared_query?.evidence,
-        firstPage ? inputs => { memberInputs ??= inputs; } : undefined,
-        isPassage
+        input.funding === "request" ? "request" : "allowance",
+        input.funding === "request" ? undefined : payload.prepared_query?.evidence,
+        input.funding === "request" ? undefined : (firstPage ? inputs => { memberInputs ??= inputs; } : undefined),
+        input.funding === "request" ? false : isPassage
       )
     };
   const readers: ObserverReaders = observer === undefined || base.nominateSources === undefined ? base : {
     ...base, nominateSources: input => {
       const nomination = base.nominateSources!(input);
-      observer.nomination(nomination);
+      if (input.funding !== "request") observer.nomination(nomination);
       return nomination;
     }
   };
@@ -539,7 +541,17 @@ export function createConditionalFieldObserverReaders(database: StorageDatabase,
   `);
   return {
     permittedTimelessPolicyIds: () => permittedTimelessPolicyIds,
-    nominateSources: input => nominateNativeSources(database, input, queryVector, observer, acquisitionFunding, evidence, onMemberIndex),
+    nominateSources: input => nominateNativeSources(
+      database,
+      input,
+      input.funding === "request"
+        ? { status: "unavailable", reason: "embedding_preparation_unwired" }
+        : queryVector,
+      observer,
+      input.funding ?? acquisitionFunding,
+      input.funding === "request" ? undefined : evidence,
+      input.funding === "request" ? undefined : onMemberIndex
+    ),
     lexical: (input) => memory.lexical(
       input.workspaceId,
       input.query,

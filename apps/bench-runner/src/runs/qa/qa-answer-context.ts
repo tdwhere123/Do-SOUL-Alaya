@@ -4,59 +4,25 @@ import { formatIsoWithUtcWeekday, normalizePublicQaPassages, type QaPublicPassag
 
 const MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000;
 
-export interface QaContextExposure {
-  readonly objectId: string;
-  readonly objectKind: string;
-  readonly contentChars: number;
-  readonly includedContentChars: number;
-}
-
-export interface QaMemberIndexLine {
-  readonly label?: string;
-  readonly date?: string | null;
-  readonly line: string;
-}
-
-export interface QaObservedCountBounds {
-  readonly min: number;
-  readonly max: number;
-  readonly bound_status?: string;
-  readonly feasible_counts?: readonly number[];
-}
-
-export interface QaTaskAnswerBounds {
-  readonly min: number;
-  readonly max: number | "unbounded";
-  readonly singleton_answer?: unknown;
-}
-
+export interface QaContextExposure { readonly objectId: string; readonly objectKind: string; readonly contentChars: number; readonly includedContentChars: number }
+export interface QaMemberIndexLine { readonly label?: string; readonly date?: string | null; readonly line: string }
+export interface QaObservedCountBounds { readonly min: number; readonly max: number; readonly bound_status?: string; readonly feasible_counts?: readonly number[] }
+export interface QaTaskAnswerBounds { readonly min: number; readonly max: number | "unbounded"; readonly singleton_answer?: unknown }
 export interface QaUnresolvedResiduals {
-  readonly dropped_or_stale_observation_ids?: readonly string[];
-  readonly unopened_directory_labels?: readonly string[];
-  readonly recoverable_observation_ids?: readonly string[];
-  readonly operand_gaps?: readonly unknown[];
+  readonly dropped_or_stale_observation_ids?: readonly string[]; readonly unopened_directory_labels?: readonly string[];
+  readonly recoverable_observation_ids?: readonly string[]; readonly operand_gaps?: readonly unknown[];
 }
-
 export interface QaPublicCalculationDisclosure {
-  readonly scope_status?: string;
-  readonly semantic_status?: string;
-  readonly execution_status?: string;
-  readonly execution_stop_reason?: string | null;
-  readonly conditional_on_extraction?: boolean;
-  readonly has_informative_bound?: boolean;
-  readonly observed_count_bounds?: QaObservedCountBounds;
-  readonly task_answer_bounds?: QaTaskAnswerBounds;
-  readonly evidence_synthesis?: unknown;
-  readonly unresolved?: QaUnresolvedResiduals;
+  readonly scope_status?: string; readonly semantic_status?: string; readonly execution_status?: string;
+  readonly execution_stop_reason?: string | null; readonly conditional_on_extraction?: boolean;
+  readonly has_informative_bound?: boolean; readonly observed_count_bounds?: QaObservedCountBounds;
+  readonly task_answer_bounds?: QaTaskAnswerBounds; readonly evidence_synthesis?: unknown; readonly unresolved?: QaUnresolvedResiduals;
 }
 
 export interface QaAnswerContextExtras {
-  readonly memberIndex?: readonly QaMemberIndexLine[];
-  readonly calculation?: QaPublicCalculationDisclosure;
-  readonly pinnedExcerpts?: readonly string[];
-  readonly alreadyConverged?: boolean;
-  readonly questionDate?: string;
-  readonly maxChars?: number;
+  readonly memberIndex?: readonly QaMemberIndexLine[]; readonly calculation?: QaPublicCalculationDisclosure;
+  readonly pinnedExcerpts?: readonly string[]; readonly alreadyConverged?: boolean;
+  readonly questionDate?: string; readonly maxChars?: number;
 }
 
 const MS_PER_DAY = 86_400_000;
@@ -135,22 +101,13 @@ function stitchPassages(
 
 function renderMemberIndex(memberIndex: readonly QaMemberIndexLine[]): string {
   if (memberIndex.length === 0) return "";
-  const lines = memberIndex.map((item, idx) => {
+  return `[Member Index]\n${memberIndex.map((item, idx) => {
     const formatted = typeof item.date === "string" && item.date.length > 0 ? formatIsoWithUtcWeekday(item.date) : undefined;
     return `[${item.label ?? `M${idx + 1}`}${formatted ? ` | recorded=${formatted}` : ""}] ${item.line}`;
-  });
-  return `[Member Index]\n${lines.join("\n")}`;
+  }).join("\n")}`;
 }
-
 function assignedLine(key: string, value: unknown): string[] {
-  return value === undefined ? [] : [`${key}=${formatPublicValue(value)}`];
-}
-
-function formatPublicValue(value: unknown): string {
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  return JSON.stringify(value);
+  return value === undefined ? [] : [`${key}=${typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : JSON.stringify(value)}`];
 }
 
 function renderCountBounds(bounds: QaObservedCountBounds | undefined): string[] {
@@ -159,14 +116,12 @@ function renderCountBounds(bounds: QaObservedCountBounds | undefined): string[] 
     ...assignedLine("observed_count_bounds.bound_status", bounds.bound_status), ...assignedLine("observed_count_bounds.feasible_counts", bounds.feasible_counts)
   ];
 }
-
 function renderAnswerBounds(bounds: QaTaskAnswerBounds | undefined): string[] {
   return bounds === undefined ? [] : [
     ...assignedLine("task_answer_bounds.min", bounds.min), ...assignedLine("task_answer_bounds.max", bounds.max),
     ...assignedLine("task_answer_bounds.singleton_answer", bounds.singleton_answer)
   ];
 }
-
 function renderUnresolved(unresolved: QaUnresolvedResiduals | undefined): string[] {
   return unresolved === undefined ? [] : [
     ...assignedLine("unresolved.dropped_or_stale_observation_ids", unresolved.dropped_or_stale_observation_ids),
@@ -175,7 +130,6 @@ function renderUnresolved(unresolved: QaUnresolvedResiduals | undefined): string
     ...assignedLine("unresolved.operand_gaps", unresolved.operand_gaps)
   ];
 }
-
 function renderEvidenceSynthesis(synthesis: unknown): string[] {
   if (synthesis === undefined) return [];
   const rec = asRecord(synthesis);
@@ -186,6 +140,7 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
   ];
   appendIdentityQuotientLines(lines, rec.identity_quotient);
   appendConfirmedComponentLines(lines, rec.confirmed_components);
+  appendCandidateComponentLines(lines, rec.candidate_components, rec.confirmed_component_count);
   appendRelationalJoinLines(lines, rec.relational_join, rec.confirmed_components);
   appendExtensiveSumLines(lines, rec);
   appendTimelineLines(lines, rec.chronological_timeline, rec.confirmed_components);
@@ -209,19 +164,56 @@ function appendIdentityQuotientLines(lines: string[], rawIq: unknown): void {
   lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}] witnessed=[${witnessed}]`);
 }
 
+function formatMeasurePart(rawMeasure: unknown): string {
+  const m = asRecord(rawMeasure);
+  if (m === undefined || typeof m.value !== "number" || !Number.isFinite(m.value)) return "";
+  return typeof m.unit === "string" && m.unit.length > 0 ? ` | measure=${m.value} ${m.unit}` : "";
+}
+
+function formatComponentLine(item: Record<string, unknown>, forceChatRecorded = false): string {
+  const rawWhen = typeof item.effective_iso === "string" ? item.effective_iso
+    : typeof item.recorded_at === "string" ? item.recorded_at : undefined;
+  const when = formatIsoWithUtcWeekday(rawWhen) ?? "undated";
+  const hasExplicitInterval = !forceChatRecorded && asRecord(item.resolved_interval) !== undefined;
+  const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
+  const key = String(item.canonical_key ?? item.component_id ?? "");
+  const bEntries = Object.entries(asRecord(item.bindings) ?? {}).filter(([, v]) => typeof v === "string" && v.length > 0);
+  const bindingsPart = bEntries.length > 0 ? ` | bindings=${bEntries.map(([k, v]) => `${k}=${String(v)}`).join(",")}` : "";
+  return `  - [key=${key} | ${hasExplicitInterval ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${speaker}${formatMeasurePart(item.measure)}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`;
+}
+
 function appendConfirmedComponentLines(lines: string[], rawComponents: unknown): void {
   if (!Array.isArray(rawComponents) || rawComponents.length === 0) return;
   lines.push("evidence_synthesis.confirmed_components:");
   for (const rawItem of rawComponents.slice(0, 20)) {
     const item = asRecord(rawItem);
+    if (item !== undefined) lines.push(formatComponentLine(item));
+  }
+}
+
+function appendCandidateComponentLines(lines: string[], rawCandidates: unknown, confirmedCount: unknown): void {
+  if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) return;
+  lines.push("evidence_synthesis.candidate_components:");
+  const byUnit = new Map<string, Array<{ key: string; value: number }>>();
+  for (const [idx, rawItem] of rawCandidates.entries()) {
+    const item = asRecord(rawItem);
     if (item === undefined) continue;
-    const when = formatIsoWithUtcWeekday(typeof item.effective_iso === "string" ? item.effective_iso : undefined) ?? "undated";
-    const hasExplicitInterval = asRecord(item.resolved_interval) !== undefined;
-    const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
-    const key = String(item.canonical_key ?? item.component_id ?? "");
-    const bEntries = Object.entries(asRecord(item.bindings) ?? {}).filter(([, v]) => typeof v === "string" && v.length > 0);
-    const bindingsPart = bEntries.length > 0 ? ` | bindings=${bEntries.map(([k, v]) => `${k}=${String(v)}`).join(",")}` : "";
-    lines.push(`  - [key=${key} | ${hasExplicitInterval ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${speaker}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`);
+    if (idx < 12) lines.push(formatComponentLine(item, true));
+    const m = asRecord(item.measure);
+    if (m !== undefined && typeof m.value === "number" && Number.isFinite(m.value)
+      && typeof m.unit === "string" && m.unit.trim().length > 0 && m.kind !== "intensive") {
+      const unit = m.unit.trim().toLowerCase();
+      const bucket = byUnit.get(unit) ?? [];
+      bucket.push({ key: String(item.canonical_key ?? item.component_id ?? ""), value: m.value });
+      byUnit.set(unit, bucket);
+    }
+  }
+  if (confirmedCount === 0) {
+    for (const [unit, terms] of byUnit) {
+      if (terms.length < 2) continue;
+      const sum = terms.reduce((acc, t) => acc + t.value, 0);
+      lines.push(`evidence_synthesis.candidate_measure_sum=${sum} ${unit} (terms=[${terms.map((t) => `${t.key}=${t.value}`).join(", ")}])`);
+    }
   }
 }
 
@@ -398,10 +390,7 @@ export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[])
   return buildQaAnswerContextReceipt(delivered).context;
 }
 
-export function formatPublicRecallContext(
-  delivered: readonly QaPublicPassage[],
-  extras: QaAnswerContextExtras = {}
-): { readonly context: string; readonly contextChars: number; readonly clipped: boolean } {
+export function formatPublicRecallContext(delivered: readonly QaPublicPassage[], extras: QaAnswerContextExtras = {}) {
   const receipt = buildQaAnswerContextReceipt(normalizePublicQaPassages(delivered), extras);
   return { context: receipt.context, contextChars: receipt.context.length, clipped: receipt.clipped };
 }
@@ -409,7 +398,6 @@ export function formatPublicRecallContext(
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
-
 const optionalString = (record: Record<string, unknown>, key: string): string | undefined =>
   typeof record[key] === "string" ? (record[key] as string) : undefined;
 const optionalBoolean = (record: Record<string, unknown>, key: string): boolean | undefined =>
@@ -473,8 +461,9 @@ function readMemberIndex(value: unknown): QaMemberIndexLine[] | undefined {
   if (!Array.isArray(value) || value.length === 0) return undefined;
   const lines = value.flatMap((item) => {
     const r = asRecord(item);
-    if (r === undefined || typeof r.line !== "string") return [];
-    return [{ line: r.line, ...(typeof r.label === "string" ? { label: r.label } : {}), ...(r.date === null || typeof r.date === "string" ? { date: r.date } : {}) }];
+    return r !== undefined && typeof r.line === "string"
+      ? [{ line: r.line, ...(typeof r.label === "string" ? { label: r.label } : {}), ...(r.date === null || typeof r.date === "string" ? { date: r.date } : {}) }]
+      : [];
   });
   return lines.length === 0 ? undefined : lines;
 }

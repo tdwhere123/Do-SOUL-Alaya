@@ -407,6 +407,7 @@ export async function buildDistilledQaAnswerContext(input: {
   });
   if (!converged.mapInvoked) return fullReceipt;
   return buildQaAnswerContextReceipt(converged.candidates, {
+    ...(extras.memberIndex === undefined ? {} : { memberIndex: extras.memberIndex }),
     ...(extras.calculation === undefined ? {} : { calculation: extras.calculation }),
     ...(converged.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: converged.pinnedExcerpts }),
     questionDate: input.questionDate,

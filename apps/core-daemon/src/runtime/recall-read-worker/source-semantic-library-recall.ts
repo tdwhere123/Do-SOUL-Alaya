@@ -182,6 +182,7 @@ function libraryReaders(runtime: RecallReadWorkerRuntime, payload: SourceSemanti
   const adapter: ObserverReaders = {
     ...base,
     nominateSources: input => {
+      if (input.funding === "request") return base.nominateSources!(input);
       const reused = reusedNomination(boundPool, input.sourceId, meter);
       const nomination = reused ?? base.nominateSources!(input);
       if (nomination.result !== null && reused === undefined) capture.result = nomination.result;

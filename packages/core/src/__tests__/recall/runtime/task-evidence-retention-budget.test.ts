@@ -718,6 +718,7 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
 
     // 4. MEMORY_PAYLOAD_READ_RESERVE is held across BOTH discovery legs (no drop from 6 to 1)
     let nomBudgetSeen: number | undefined;
+    let nomFundingSeen: string | undefined;
     let enumCalledWithReducedHold = false;
     const holdCostZero = new RequestCostLedger();
     const holdZeroRes = executeGapAction({
@@ -735,9 +736,10 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
       input: makeLoopInput({
         nominateSources: (args) => {
           nomBudgetSeen = args.budget.work_units;
+          nomFundingSeen = args.funding;
           return {
             result: null, witness: [], admitted_roots: [],
-            acquisition_resources: { work: 2, memory_bytes: 0, native_bytes: 64, sql_internal_work: "unknown" }
+            acquisition_resources: { work: 2, memory_bytes: 96, native_bytes: 64, sql_internal_work: "unknown" }
           };
         },
         sourceRoots: () => {
@@ -749,6 +751,8 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
       pool: { byRoot: new Map() }, budgetMaxTokens: 4096, cost: holdCostTwo, finalizationReserve: 10
     });
     expect(nomBudgetSeen).toBe(2);
+    expect(nomFundingSeen).toBe("request");
+    expect(holdCostTwo.snapshot().native_bytes).toBeGreaterThanOrEqual(96);
     expect(enumCalledWithReducedHold).toBe(false);
     expect(holdTwoRes.outcome).toBe("resource_limited");
   });

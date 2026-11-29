@@ -678,7 +678,8 @@ describe("chunked map-reduce reader", () => {
     const reduceUser = reduceCalls[0]!.user;
     expect(reduceUser).not.toContain("synthetic witness quote");
     expect(reduceUser).not.toContain("synthetic note never leaked");
-    expect(reduceUser).not.toContain("[Member Index]");
+    expect(reduceUser).toContain("[Member Index]");
+    expect(reduceUser).toContain("Synthetic index line");
     expect(reduceUser).toContain("User started oil painting in January.");
     expect(reduceUser).toContain("User bought watercolor brushes in May.");
     expect(reduceUser).toContain("delta_days=142d_before_current");
@@ -1015,5 +1016,52 @@ describe("chunked map-reduce reader", () => {
     expect(explicitAndMixed.context).toContain("evidence_synthesis.chronological_timeline:");
     expect(explicitAndMixed.context).toContain("[event_date=2023-04-02T00:00:00.000Z (2023-04-02 Sun) | speaker=Maya | key=book-2 | qual=true]");
     expect(explicitAndMixed.context).toContain("[chat_recorded=2023-05-10T10:00:00.000Z (2023-05-10 Wed) | speaker=Maya | key=book-1 | qual=true]");
+  });
+
+  it("renders candidate_components and candidate_measure_sum when confirmed_component_count=0 while omitting abstention_guard, and preserves memberIndex in buildDistilledQaAnswerContext", async () => {
+    const candReceipt = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        evidence_synthesis: {
+          confirmed_component_count: 0,
+          candidate_unknown_component_count: 2,
+          abstention_guard: "grounded_evidence_present",
+          confirmed_components: [],
+          candidate_components: [
+            {
+              component_id: "C1", canonical_key: "novel-416", speaker: "Maya",
+              effective_iso: "2023-05-10T10:00:00.000Z", resolved_interval: null,
+              measure: { value: 416, unit: "pages", kind: "extensive" },
+              representative_quote: "I finished a 416-page novel."
+            },
+            {
+              component_id: "C2", canonical_key: "the-power", speaker: "Maya",
+              effective_iso: "2023-05-12T10:00:00.000Z", resolved_interval: null,
+              measure: { value: 384, unit: "pages", kind: "extensive" },
+              representative_quote: "Also read The Power (384 pages)."
+            }
+          ]
+        }
+      }
+    });
+    expect(candReceipt.context).toContain("evidence_synthesis.candidate_components:");
+    expect(candReceipt.context).toContain("measure=416 pages");
+    expect(candReceipt.context).toContain("evidence_synthesis.candidate_measure_sum=800 pages (terms=[novel-416=416, the-power=384])");
+    expect(candReceipt.context).not.toContain("abstention_guard");
+
+    const large = Array.from({ length: 18 }, (_, i) => ({
+      objectId: `mi-${i + 1}`,
+      content: `Passage ${i + 1} with detail`,
+      eventDate: `2023-05-${String(i + 1).padStart(2, "0")}T10:00:00.000Z`
+    }));
+    const distilled = await buildDistilledQaAnswerContext({
+      delivered: large,
+      extras: { memberIndex: [{ label: "R19", date: "2023-05-01", line: "4 years, since I moved from my home country" }] },
+      question: "Where did I move from?",
+      questionDate: "2023-06-01",
+      chat: async () => JSON.stringify({ hits: [{ handle: "B1", quote: "Passage 1", reason: "hit" }] })
+    });
+    expect(distilled.context).toContain("[Member Index]");
+    expect(distilled.context).toContain("[R19 | recorded=2023-05-01] 4 years, since I moved from my home country");
   });
 });

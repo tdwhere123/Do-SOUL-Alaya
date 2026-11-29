@@ -342,12 +342,12 @@ function collectBridgeCandidateTargets(
   const remBytesForNom = remainingLoopMemoryBytes(input, cost);
   if (input.readers.nominateSources !== undefined && input.authorized_scopes !== undefined && availableForNom > 0 && remBytesForNom >= 1) {
     const nom = input.readers.nominateSources({
-      workspaceId: input.workspace_id, query, authorizedScopes: input.authorized_scopes,
+      workspaceId: input.workspace_id, query, authorizedScopes: input.authorized_scopes, funding: "request",
       budget: { work_units: Math.min(2048, availableForNom), memory_bytes: Math.min(65_536, remBytesForNom) }
     });
     const nomRes = nom.acquisition_resources ?? nom.result?.resources;
     const nomWork = Math.max(0, nomRes?.work ?? 0);
-    const nomBytes = Math.max(0, nomRes?.native_bytes ?? 0);
+    const nomBytes = Math.max(0, nomRes?.native_bytes ?? 0, nomRes?.memory_bytes ?? 0);
     if (nomWork > 0 || nomBytes > 0) {
       cost.add("acquire", { budget_work: nomWork, native_visits: nomWork, native_bytes: nomBytes });
       if (nomWork > 0) cost.addFieldBudgetWork(nomWork);

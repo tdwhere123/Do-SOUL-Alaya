@@ -11,16 +11,16 @@ import {
   asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectResponseRows, publicRecallContentText,
   recallOffersTaskEvidenceSurface, rowHasSourceEvidencePin, sourceTargetOf
 } from "./qa-public-recall.js";
-import { admitGroundingProposal, buildCallerTaskEvidence, type GroundingAdmission } from "./qa-task-evidence-admission.js";
+import { admitGroundingProposal, buildCallerTaskEvidence } from "./qa-task-evidence-admission.js";
 import {
-  catalogSliceKey, deduplicateHostSpanCatalogs, extractCatalogListFromResponse, extractFocusedCatalogsForRoots,
-  focusedExtractionSystemPrompt, focusedExtractionUserPrompt, focusedSpanPromptLines,
+  catalogSliceKey, deduplicateHostSpanCatalogs, extractCatalogListFromResponse,
   groundingSystemPrompt, groundingUserPrompt, indexGroundingCatalogs, issuedSpanPromptLines,
   parseGroundingProposal, publicDirectorySummary, type GroundingCatalogs, type GroundingProposal
 } from "./qa-task-evidence-catalog.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const DATE_PREFIX_RE = /^(\d{4}-\d{2}-\d{2})(?:$|T)/u;
+const PRE_CORPUS_WINDOW_GUARD_MS = 180 * 86_400_000;
 
 export interface QuestionTimeIntervalArg { readonly start: string; readonly end: string }
 
@@ -85,25 +85,6 @@ export function shouldRunTaskEvidenceGrounding(input: {
   return input.qaChat !== undefined && input.runFollowupRecall !== undefined && recallOffersTaskEvidenceSurface(input.initialRecall);
 }
 
-export async function runFocusedTaskEvidenceExtraction(input: {
-  readonly question: string; readonly questionDate?: string; readonly responses: readonly unknown[];
-  readonly convergedRootIds: ReadonlySet<string>; readonly workspaceId?: string; readonly chat: QaChatFn;
-}): Promise<{ readonly admission: GroundingAdmission; readonly exposures: readonly SourceExposureDescriptor[]; readonly issuedSpans: number; readonly parseStatus: "ok" | "unparseable" | "skipped" }> {
-  const workspaceId = input.workspaceId ?? input.responses.map(publicWorkspaceId).find((w) => w !== undefined);
-  const catalogs = extractFocusedCatalogsForRoots(input.responses, workspaceId, input.convergedRootIds);
-  const issuedSpans = catalogs.catalogs.reduce((sum, cat) => sum + cat.spans.length, 0);
-  const exposures = catalogs.catalogs.map((cat) => cat.exposure);
-  const empty: GroundingAdmission = { contract: undefined, observations: [], equality_edges: [], difference_edges: [], rejectedMentions: 0 };
-  if (catalogs.catalogs.length === 0) return { admission: empty, exposures: [], issuedSpans: 0, parseStatus: "skipped" };
-  const spanLines = focusedSpanPromptLines(catalogs.catalogs, parseUtcCalendarDayMs(input.questionDate));
-  const proposal = parseGroundingProposal(await input.chat(
-    focusedExtractionSystemPrompt(),
-    focusedExtractionUserPrompt({ question: input.question, questionDate: input.questionDate, spanLines })
-  ));
-  if (proposal === undefined) return { admission: empty, exposures, issuedSpans, parseStatus: "unparseable" };
-  return { admission: admitGroundingProposal(proposal, catalogs, input.question, input.questionDate), exposures, issuedSpans, parseStatus: "ok" };
-}
-
 export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceRecallInput): Promise<GroundedTaskEvidenceRecall> {
   const workspaceId = input.workspaceId ?? publicWorkspaceId(input.initialRecall);
   const initialCatalogList = deduplicateHostSpanCatalogs(extractCatalogListFromResponse(input.initialRecall, workspaceId));
@@ -118,7 +99,7 @@ export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceR
     openedAdjacentRoots: new Set(), openedDirectoryLabels: new Set(),
     executedBridgeQueries: new Set([input.question.trim().toLowerCase()]), pointerResponses: [], bridgeResponses: []
   };
-  let intervals: readonly QuestionTimeIntervalArg[] = extractQuestionTimeIntervals(proposal1.contract);
+  let intervals: readonly QuestionTimeIntervalArg[] = extractQuestionTimeIntervals(proposal1.contract, pass1Catalogs.catalogs);
   await runAcquisitionRound(input, [input.initialRecall], proposal1, pass1Catalogs, intervals, state,
     { maxAdj: 5, maxDir: 3, maxCut: 2, maxBridge: 6, autoShort: true, postBridgeAutoShort: 4 });
 
@@ -131,7 +112,7 @@ export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceR
     const proposal2 = await runGroundingPass(input, catalogs2, [input.initialRecall, ...state.bridgeResponses]);
     if (proposal2 !== undefined) {
       activeCatalogs = catalogs2; activeProposal = proposal2; regrounded = true;
-      intervals = pickIntervals(proposal2.contract, intervals);
+      intervals = pickIntervals(proposal2.contract, intervals, catalogs2.catalogs);
       const round2Extras = await runAcquisitionRound(
         input, [input.initialRecall, ...state.pointerResponses, ...state.bridgeResponses], proposal2, catalogs2, intervals, state,
         { maxAdj: 4, maxDir: 2, maxCut: 0, maxBridge: 3, autoShort: true, postBridgeAutoShort: 2 }
@@ -143,7 +124,7 @@ export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceR
           const proposal3 = await runGroundingPass(input, catalogs3, [input.initialRecall, ...state.bridgeResponses]);
           if (proposal3 !== undefined) {
             activeCatalogs = catalogs3; activeProposal = proposal3;
-            intervals = pickIntervals(proposal3.contract, intervals);
+            intervals = pickIntervals(proposal3.contract, intervals, catalogs3.catalogs);
           }
         }
       }
@@ -427,12 +408,19 @@ function mergeNewCatalogs(baseCatalogs: readonly HostSpanCatalog[], responses: r
   return { catalogs, hasNew: catalogs.some((cat) => !baseKeys.has(catalogSliceKey(cat))) };
 }
 
-function pickIntervals(contract: unknown, current: readonly QuestionTimeIntervalArg[]): readonly QuestionTimeIntervalArg[] {
-  const next = extractQuestionTimeIntervals(contract);
+function pickIntervals(
+  contract: unknown,
+  current: readonly QuestionTimeIntervalArg[],
+  catalogs?: readonly HostSpanCatalog[]
+): readonly QuestionTimeIntervalArg[] {
+  const next = extractQuestionTimeIntervals(contract, catalogs);
   return next.length > 0 ? next : current;
 }
 
-function extractQuestionTimeIntervals(contract: unknown): QuestionTimeIntervalArg[] {
+export function extractQuestionTimeIntervals(
+  contract: unknown,
+  catalogs?: readonly HostSpanCatalog[]
+): QuestionTimeIntervalArg[] {
   const window = asPublicRecord(asPublicRecord(contract)?.time_window);
   if (window === undefined) return [];
   const rawStart = asNonEmptyString(window.start_iso), rawEnd = asNonEmptyString(window.end_iso) ?? rawStart;
@@ -440,7 +428,19 @@ function extractQuestionTimeIntervals(contract: unknown): QuestionTimeIntervalAr
   const endMatch = rawEnd === undefined ? null : DATE_PREFIX_RE.exec(rawEnd);
   if (startMatch === null || endMatch === null) return [];
   const parsed = QuestionTimeIntervalSchema.safeParse({ start: startMatch[1], end: endMatch[1] });
-  return parsed.success ? [parsed.data] : [];
+  if (!parsed.success) return [];
+  let minCatalogDayMs: number | undefined;
+  if (catalogs !== undefined) {
+    for (const cat of catalogs) {
+      const dayMs = parseUtcCalendarDayMs(cat.exposure.recorded_at);
+      if (dayMs !== undefined && (minCatalogDayMs === undefined || dayMs < minCatalogDayMs)) minCatalogDayMs = dayMs;
+    }
+  }
+  const endDayMs = parseUtcCalendarDayMs(parsed.data.end);
+  if (minCatalogDayMs !== undefined && endDayMs !== undefined && minCatalogDayMs - endDayMs > PRE_CORPUS_WINDOW_GUARD_MS) {
+    return [];
+  }
+  return [parsed.data];
 }
 
 function mergeDirectorySummaries(recalls: readonly unknown[], limit = 32): readonly string[] {
