@@ -12,6 +12,7 @@ import {
   publicRecallReaderExtras,
   readPublicCalculationDisclosure
 } from "../../../runs/qa/qa-answer-context.js";
+import { buildDistilledQaAnswerContext } from "../../../runs/qa/qa-chunked-reader.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 
 function fakeChat(replies: readonly string[]): {
@@ -325,5 +326,160 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     });
     expect(onlyGuard.context).not.toContain("abstention_guard");
     expect(onlyGuard.context).not.toContain("grounded_evidence_present");
+  });
+});
+
+describe("chunked map-reduce reader", () => {
+  it("bypasses chunked Map calls for small passage lists (<=16 passages and <=12000 chars)", async () => {
+    const smallPassages = Array.from({ length: 16 }, (_, idx) => ({
+      objectId: `sm-${idx + 1}`,
+      content: `Short passage ${idx + 1}`,
+      eventDate: `2023-05-${String(idx + 1).padStart(2, "0")}T10:00:00.000Z`,
+      sourceRank: idx + 1
+    }));
+    const { chat, calls } = fakeChat([
+      JSON.stringify({ final_answer: "Short passage 1" }),
+      "yes"
+    ]);
+    const verdict = await scoreQaQuestion(
+      {
+        questionId: "small-pack",
+        questionType: "single-session-user",
+        isAbstention: false,
+        question: "What happened first?",
+        questionDate: "2023-06-01",
+        goldAnswer: "Short passage 1",
+        delivered: smallPassages
+      },
+      chat
+    );
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.system).toBe(ANSWER_SYSTEM_UNIVERSAL);
+    expect(calls[0]!.user).not.toContain("[Candidate Evidence Map]");
+    expect(verdict.correct).toBe(true);
+    expect(verdict.contextExposure).toHaveLength(16);
+  });
+
+  it("runs bounded Map calls and chronologically orders distilled Reduce context across 25 passages", async () => {
+    const largePassages = Array.from({ length: 25 }, (_, idx) => {
+      const num = idx + 1;
+      if (num === 2) {
+        return {
+          objectId: "lg-2",
+          content: "User bought watercolor brushes in May.",
+          eventDate: "2023-05-08T10:00:00.000Z",
+          speaker: "user",
+          sourceRank: 2
+        };
+      }
+      if (num === 23) {
+        return {
+          objectId: "lg-23",
+          content: "User started oil painting in January.",
+          eventDate: "2023-01-10T10:00:00.000Z",
+          speaker: "user",
+          sourceRank: 23
+        };
+      }
+      return {
+        objectId: `lg-${num}`,
+        content: `Unrelated filler note ${num}`,
+        eventDate: `2023-03-${String((num % 28) + 1).padStart(2, "0")}T10:00:00.000Z`,
+        sourceRank: num
+      };
+    });
+
+    const calls: { system: string; user: string }[] = [];
+    const chat: QaChatFn = async (system, user) => {
+      calls.push({ system, user });
+      if (system === ANSWER_SYSTEM_UNIVERSAL) {
+        return JSON.stringify({ final_answer: "Oil painting in January, watercolor brushes in May." });
+      }
+      if (user.includes("Memory batch:")) {
+        const hits: Record<string, unknown>[] = [];
+        if (user.includes("[Memory 2 |")) {
+          hits.push({
+            memory_num: 2,
+            ref_label: "M2",
+            recorded: "2023-05-08T10:00:00.000Z (2023-05-08 Mon)",
+            holder: "user",
+            quote: "User bought watercolor brushes in May.",
+            note: "Bought watercolor brushes"
+          });
+        }
+        if (user.includes("[Memory 23 |")) {
+          hits.push({
+            memory_num: 23,
+            ref_label: "M23",
+            recorded: "2023-01-10T10:00:00.000Z (2023-01-10 Tue)",
+            holder: "user",
+            quote: "User started oil painting in January.",
+            note: "Started oil painting"
+          });
+        }
+        return JSON.stringify({ hits });
+      }
+      return "yes";
+    };
+
+    const verdict = await scoreQaQuestion(
+      {
+        questionId: "large-pack",
+        questionType: "multi-session",
+        isAbstention: false,
+        question: "What painting activities did I do?",
+        questionDate: "2023-06-01",
+        goldAnswer: "Oil painting and watercolor brushes",
+        delivered: largePassages
+      },
+      chat
+    );
+
+    const mapCalls = calls.filter((c) => c.user.includes("Memory batch:"));
+    const reduceCalls = calls.filter((c) => c.system === ANSWER_SYSTEM_UNIVERSAL);
+    expect(mapCalls).toHaveLength(3);
+    expect(reduceCalls).toHaveLength(1);
+    expect(calls).toHaveLength(5);
+
+    const reduceUser = reduceCalls[0]!.user;
+    expect(reduceUser).toContain("[Candidate Evidence Map]");
+    expect(reduceUser).toContain("User started oil painting in January.");
+    expect(reduceUser).toContain("User bought watercolor brushes in May.");
+    expect(reduceUser.indexOf("[M23 |")).toBeLessThan(reduceUser.indexOf("[M2 |"));
+    expect(reduceUser.indexOf("[Memory 23 |")).toBeLessThan(reduceUser.indexOf("[Memory 2 |"));
+    expect(verdict.contextExposure).toHaveLength(25);
+    expect(verdict.correct).toBe(true);
+  });
+
+  it("falls back safely to fullReceipt when Map replies return empty hits or malformed text", async () => {
+    const passages = Array.from({ length: 20 }, (_, idx) => ({
+      objectId: `fb-${idx + 1}`,
+      content: `Fallback passage ${idx + 1}`,
+      eventDate: `2023-04-${String(idx + 1).padStart(2, "0")}T10:00:00.000Z`,
+      sourceRank: idx + 1
+    }));
+    const fullReceipt = buildQaAnswerContextReceipt(passages);
+
+    const emptyHitsChat = fakeChat([JSON.stringify({ hits: [] }), JSON.stringify({ hits: [] })]);
+    const emptyResult = await buildDistilledQaAnswerContext({
+      delivered: passages,
+      question: "Anything?",
+      questionDate: "2023-06-01",
+      chat: emptyHitsChat.chat
+    });
+    expect(emptyHitsChat.calls).toHaveLength(2);
+    expect(emptyResult.context).toBe(fullReceipt.context);
+    expect(emptyResult.exposures).toHaveLength(20);
+
+    const malformedChat = fakeChat(["not json at all", "{broken"]);
+    const malformedResult = await buildDistilledQaAnswerContext({
+      delivered: passages,
+      question: "Anything?",
+      questionDate: "2023-06-01",
+      chat: malformedChat.chat
+    });
+    expect(malformedChat.calls).toHaveLength(2);
+    expect(malformedResult.context).toBe(fullReceipt.context);
+    expect(malformedResult.exposures).toHaveLength(20);
   });
 });
