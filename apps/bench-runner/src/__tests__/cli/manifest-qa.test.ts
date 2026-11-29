@@ -401,8 +401,8 @@ describe("manifest-qa CLI", () => {
           : isJudge
             ? "MAYBE_UNJUDGED"
             : JSON.stringify({
-                evidence_ledger: [],
-                coreference_and_calculations: "",
+                relevant_memories: [],
+                reasoning_and_calculations: "",
                 premise_checks: [],
                 must_abstain: false,
                 final_answer: "Alpha"
@@ -481,8 +481,8 @@ describe("manifest-qa CLI", () => {
           : isJudge
             ? "yes"
             : JSON.stringify({
-                evidence_ledger: [],
-                coreference_and_calculations: "",
+                relevant_memories: [],
+                reasoning_and_calculations: "",
                 premise_checks: [],
                 must_abstain: false,
                 final_answer: "Alpha"
@@ -1059,8 +1059,8 @@ describe("manifest-qa CLI", () => {
               : userText.includes("GOLD") || sysText.includes("grader") || sysText.includes("Judge")
                 ? "yes"
                 : JSON.stringify({
-                    evidence_ledger: [],
-                    coreference_and_calculations: "",
+                    relevant_memories: [],
+                    reasoning_and_calculations: "",
                     premise_checks: [],
                     must_abstain: false,
                     final_answer: userText.includes("Beta") ? "Beta project" : "Alpha project"
@@ -1081,6 +1081,9 @@ describe("manifest-qa CLI", () => {
       expect(seenPrompts.some((p) => p.includes(clockA))).toBe(true);
       expect(seenPrompts.some((p) => p.includes(clockB))).toBe(true);
       expect(seenPrompts.some((p) => p.includes(clockC))).toBe(true);
+      expect(seenPrompts.some((p) => p.includes("[Public calculation]"))).toBe(false);
+      const warmReceipts = readFileSync(join(warmOut, "receipts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { scope_status?: string });
+      expect(warmReceipts.every((r) => r.scope_status !== "exhausted_under_contract")).toBe(true);
 
       // Replay with zero mocks and --usd-cap 0 succeeds purely from completion cache across all 3 groups
       const replayOut = join(runRoot, "out-replay");

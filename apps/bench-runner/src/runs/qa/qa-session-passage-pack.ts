@@ -19,8 +19,8 @@ import {
 const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
 const SPEAKER_TURN_SPLIT_RE = /(?=\n(?:User|Assistant):\s)/u;
-const MAX_PASSAGE_PACK_CHARS = 38_000;
-const MAX_PACKED_PASSAGES = 48;
+const MAX_PASSAGE_PACK_CHARS = 46_000;
+const MAX_PACKED_PASSAGES = 96;
 const COMPACT_TRIGGER_CHARS = 1_200;
 const COMPACT_HEAD_CHARS = 820;
 const COMPACT_TAIL_CHARS = 280;
@@ -165,6 +165,9 @@ function stagePassagesForPacking(
   const fallbackGroups = !hasRoundBreakdown ? (input.fallbackAccumulated ?? []).map((r) => normalizeOneResponse(r, sessionByRootId)) : [];
   assignPointerComponentSessions([...pointerGroups, ...fallbackGroups], sessionByRootId);
 
+  const isAdmittedRow = (item: NormalizedResponseRow): boolean =>
+    input.admittedRootIds !== undefined &&
+    ((item.rootId !== undefined && input.admittedRootIds.has(item.rootId)) || input.admittedRootIds.has(item.candidate.objectId));
   const acceptEntry = (item: NormalizedResponseRow, baseTier: 1 | 2): boolean => {
     const { candidate, target, rootId, intervals } = item;
     if (rootId !== undefined && intervals.length > 0) {
@@ -177,8 +180,7 @@ function stagePassagesForPacking(
       if (seenFallback.has(fallbackKey)) return false;
       seenFallback.add(fallbackKey);
     }
-    const isAdmitted = input.admittedRootIds !== undefined &&
-      ((rootId !== undefined && input.admittedRootIds.has(rootId)) || input.admittedRootIds.has(candidate.objectId));
+    const isAdmitted = isAdmittedRow(item);
     const enriched = enrichCandidateSession(candidate, rootId, sessionByRootId);
     const parsedTurn = parseSessionTurn(enriched.sessionId ?? enriched.objectId);
     staged.push({
@@ -190,29 +192,28 @@ function stagePassagesForPacking(
     });
     return true;
   };
-  const isAdmittedRow = (item: NormalizedResponseRow): boolean =>
-    input.admittedRootIds !== undefined &&
-    ((item.rootId !== undefined && input.admittedRootIds.has(item.rootId)) || input.admittedRootIds.has(item.candidate.objectId));
   if (hasRoundBreakdown) {
     const finalTopCount = Math.min(12, finalRows.length);
     for (let i = 0; i < finalTopCount; i += 1) acceptEntry(finalRows[i]!, 1);
-    for (const rows of pointerGroups) for (const item of rows) acceptEntry(item, 1);
     const remainingBridgeRows: NormalizedResponseRow[] = [];
     for (const rows of bridgeGroups) {
-      let novelTier1 = 0;
-      let keptTail = 0;
+      let novelTier1 = 0, keptTail = 0;
       for (const item of rows) {
         if (isAdmittedRow(item)) acceptEntry(item, 1);
-        else if (novelTier1 < 2) { if (acceptEntry(item, 1)) novelTier1 += 1; }
-        else if (keptTail < 3) { remainingBridgeRows.push(item); keptTail += 1; }
+        else if (novelTier1 < 3) { if (acceptEntry(item, 1)) novelTier1 += 1; }
+        else if (keptTail < 5) { remainingBridgeRows.push(item); keptTail += 1; }
       }
+    }
+    for (const rows of pointerGroups) {
+      if (rows[0] !== undefined) acceptEntry(rows[0], 1);
+      for (const item of rows.slice(1)) acceptEntry(item, isAdmittedRow(item) || staged.length < 40 ? 1 : 2);
     }
     for (let i = finalTopCount; i < finalRows.length; i += 1) acceptEntry(finalRows[i]!, 2);
     for (const item of remainingBridgeRows) acceptEntry(item, 2);
     let initialTier2 = 0;
     for (const item of initialRows) {
       if (isAdmittedRow(item)) acceptEntry(item, 2);
-      else if (initialTier2 < 8 && acceptEntry(item, 2)) initialTier2 += 1;
+      else if (initialTier2 < 12 && acceptEntry(item, 2)) initialTier2 += 1;
     }
   } else {
     for (const item of finalRows) acceptEntry(item, 1);
@@ -229,9 +230,7 @@ function compactMultiTurnSegments(content: string, compactLongUser: boolean): st
       if (!compactLongUser || segment.length <= USER_TURN_VERBATIM_LIMIT) return segment;
       return `${segment.slice(0, USER_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-USER_TURN_TAIL_CHARS)}`;
     }
-    return segment.length > ASSISTANT_TURN_VERBATIM_LIMIT
-      ? `${segment.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]`
-      : segment;
+    return segment.length > ASSISTANT_TURN_VERBATIM_LIMIT ? `${segment.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]` : segment;
   }).join("");
 }
 
@@ -256,11 +255,7 @@ export function compactLowerTierDistractors(
   const result = passages.map((item, idx) => {
     const tier = tierByObjectId.get(item.objectId) ?? 2;
     if (tier === 0) { tier0Indices.push(idx); return item; }
-    if (tier === 1 && tier1KeptVerbatim < 8) {
-      tier1KeptVerbatim += 1;
-      top8Tier1Indices.push(idx);
-      return item;
-    }
+    if (tier === 1 && tier1KeptVerbatim < 8) { tier1KeptVerbatim += 1; top8Tier1Indices.push(idx); return item; }
     if (item.content.length <= COMPACT_TRIGGER_CHARS) return item;
     const compacted = compactPassageContent(item.content);
     totalChars -= item.content.length - compacted.length;
@@ -274,6 +269,12 @@ export function compactLowerTierDistractors(
       totalChars -= item.content.length - compacted.length;
       result[idx] = { ...item, content: compacted };
     }
+  }
+  for (let i = result.length - 1; i >= 0 && totalChars > effectiveCap; i -= 1) {
+    const item = result[i]!;
+    if ((tierByObjectId.get(item.objectId) ?? 2) === 0) continue;
+    totalChars -= item.content.length;
+    result.splice(i, 1);
   }
   return result;
 }
@@ -304,22 +305,16 @@ function assignPointerComponentSessions(
 ): void {
   const adjEdges = new Map<string, Array<{ to: string; delta: number }>>();
   const addEdge = (from: string, to: string, delta: number): void => {
-    const list = adjEdges.get(from) ?? [];
-    list.push({ to, delta });
-    adjEdges.set(from, list);
+    const list = adjEdges.get(from) ?? []; list.push({ to, delta }); adjEdges.set(from, list);
   };
   for (const group of pointerGroups) {
     const primaryRoot = group[0]?.rootId;
     if (primaryRoot === undefined || group.length < 2) continue;
     for (let i = 1; i < group.length; i += 1) {
-      const item = group[i]!;
-      const step = item.row.step;
+      const item = group[i]!, step = item.row.step;
       if (item.rootId === undefined || typeof step !== "number" || !Number.isSafeInteger(step)) continue;
-      const delta = item.row.relation === "next_round_in_session" ? step
-        : item.row.relation === "prev_round_in_session" ? -step : undefined;
-      if (delta === undefined) continue;
-      addEdge(primaryRoot, item.rootId, delta);
-      addEdge(item.rootId, primaryRoot, -delta);
+      const delta = item.row.relation === "next_round_in_session" ? step : item.row.relation === "prev_round_in_session" ? -step : undefined;
+      if (delta !== undefined) { addEdge(primaryRoot, item.rootId, delta); addEdge(item.rootId, primaryRoot, -delta); }
     }
   }
   const visited = new Set<string>();
@@ -331,13 +326,10 @@ function assignPointerComponentSessions(
     const queue: string[] = [startRoot];
     visited.add(startRoot);
     while (queue.length > 0) {
-      const curr = queue.shift()!;
-      const base = offsets.get(curr)!;
+      const curr = queue.shift()!, base = offsets.get(curr)!;
       for (const edge of adjEdges.get(curr) ?? []) {
         if (visited.has(edge.to)) continue;
-        visited.add(edge.to);
-        offsets.set(edge.to, base + edge.delta);
-        queue.push(edge.to);
+        visited.add(edge.to); offsets.set(edge.to, base + edge.delta); queue.push(edge.to);
       }
     }
     const anchor = [...offsets.entries()].find(([root]) => parseSessionTurn(sessionByRootId.get(root)) !== undefined);

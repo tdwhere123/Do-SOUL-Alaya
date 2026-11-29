@@ -260,15 +260,15 @@ describe("post-answer judge still dispatches official rubrics", () => {
 describe("structured reader JSON extraction and abstention_guard suppression", () => {
   it("extracts final_answer from structured JSON (answered, abstained, and fenced) and falls back to plain text", async () => {
     const answeredJson = JSON.stringify({
-      evidence_ledger: [{ memory: "Memory 1", recorded: "2023-05-08", holder: "Caroline", fact: "packed suitcase" }],
-      coreference_and_calculations: "Direct match",
+      relevant_memories: ["M1 (2023-05-08, holder=Caroline): packed suitcase"],
+      reasoning_and_calculations: "Direct match",
       premise_checks: [{ queried_premise: "suitcase", queried_person: "Caroline", attested_holders: ["Caroline"], status: "supported_for_queried_person" }],
       must_abstain: false,
       final_answer: "  Blue suitcase  "
     });
     const abstainedJson = "```json\n" + JSON.stringify({
-      evidence_ledger: [{ memory: "Memory 1", recorded: "2023-05-08", holder: "Caroline", fact: "went yesterday" }],
-      coreference_and_calculations: "Asked about Melanie, evidence only attests Caroline",
+      relevant_memories: ["M1 (2023-05-08, holder=Caroline): went yesterday"],
+      reasoning_and_calculations: "Asked about Melanie, evidence only attests Caroline",
       premise_checks: [{ queried_premise: "went", queried_person: "Melanie", attested_holders: ["Caroline"], status: "only_other_person" }],
       must_abstain: true,
       final_answer: "The provided memories do not contain this information for Melanie (only Caroline is attested)."

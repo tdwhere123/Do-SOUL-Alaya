@@ -360,13 +360,14 @@ async function evaluateItem(
     bridgeResponses: grounded.roundBreakdown.bridgeResponses,
     admittedRootIds,
     workspaceId,
-    passageCharBudget: 38_000
+    passageCharBudget: 46_000
   });
   const baseExtras = publicRecallReaderExtras(grounded.finalRecall);
   const calculation = mergeCumulativeCalculation(baseExtras.calculation, grounded, packed.deliveredIntervals);
+  const readerCalculation = calculation?.scope_status === "exhausted_under_contract" ? calculation : undefined;
   const extras = {
-    ...baseExtras,
-    ...(calculation === undefined ? {} : { calculation })
+    ...(baseExtras.memberIndex === undefined ? {} : { memberIndex: baseExtras.memberIndex }),
+    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation })
   };
   const verdict = await scoreQaQuestion({
     questionId: item.question_id,

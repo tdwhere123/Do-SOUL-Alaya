@@ -274,7 +274,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       bridgeResponses: [],
       admittedRootIds: new Set(["host-session:s1:r7"]),
       workspaceId: "ws-pack",
-      passageCharBudget: 1_500
+      passageCharBudget: 16_000
     });
     expect(packed.passages.slice(0, 2).map((p) => p.objectId)).toEqual(["host-session:s1:r6", "host-session:s1:r7"]);
     expect(packed.passages[1]!.content).toBe(r7Text);
@@ -285,6 +285,10 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
 
     const compacted = compactLowerTierDistractors(packed.passages, packed.tierByObjectId, 100_000);
     expect(compacted[0]!.content).toBe(packed.passages[0]!.content);
+
+    const droppedToBudget = compactLowerTierDistractors(packed.passages, packed.tierByObjectId, 2_500);
+    expect(droppedToBudget.some((p) => p.objectId === "host-session:s1:r7")).toBe(true);
+    expect(droppedToBudget.reduce((sum, p) => sum + p.content.length, 0)).toBeLessThanOrEqual(2_500);
   });
 
   it("groups sha256 root_id turns chronologically via transitive open_pointer prev/next adjacency without source_id", () => {
@@ -457,33 +461,33 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(t0.content).toContain("User: I moved from my home country four years ago.");
   });
 
-  it("bounds noisy bridge tail rows to <= 48 passages while preserving all Tier 0 witnesses and same-session siblings", () => {
-    const bridgeResponses = Array.from({ length: 6 }, (_, bIdx) => ({
+  it("bounds noisy bridge tail rows to <= 96 passages while preserving all Tier 0 witnesses and same-session siblings", () => {
+    const bridgeResponses = Array.from({ length: 8 }, (_, bIdx) => ({
       results: Array.from({ length: 12 }, (__, rIdx) => {
         const id = `bridge-${bIdx}-rank-${rIdx}`;
         return makePinnedRow(id, `Bridge ${bIdx} rank ${rIdx} content.`, {
-          sourceId: bIdx === 5 && (rIdx === 10 || rIdx === 11) ? "host-session:witness-sess:r1" : `host-session:b${bIdx}-r${rIdx}:r1`,
+          sourceId: bIdx === 7 && (rIdx === 10 || rIdx === 11) ? "host-session:witness-sess:r1" : `host-session:b${bIdx}-r${rIdx}:r1`,
           digest: DIGEST_C
         });
       })
     }));
     const finalRecall = {
-      results: Array.from({ length: 16 }, (_, i) =>
+      results: Array.from({ length: 24 }, (_, i) =>
         makePinnedRow(`final-${i}`, `Final ${i} content.`, {
-          sourceId: i === 15 ? "host-session:witness-sess:r0" : `host-session:fin-${i}:r1`,
+          sourceId: i === 23 ? "host-session:witness-sess:r0" : `host-session:fin-${i}:r1`,
           digest: DIGEST_A
         })
       )
     };
     const initialRecall = {
-      results: Array.from({ length: 12 }, (_, i) =>
+      results: Array.from({ length: 20 }, (_, i) =>
         makePinnedRow(`init-${i}`, `Init ${i} content.`, {
           sourceId: `host-session:init-${i}:r1`,
           digest: DIGEST_B
         })
       )
     };
-    const admittedId = "bridge-5-rank-11";
+    const admittedId = "bridge-7-rank-11";
     const packed = packDeliveredPassagesForReader({
       finalRecall,
       initialRecall,
@@ -491,8 +495,57 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       admittedRootIds: new Set([admittedId]),
       workspaceId: "ws-pack"
     });
-    expect(packed.passages.length).toBeLessThanOrEqual(48);
+    expect(packed.passages.length).toBeLessThanOrEqual(96);
     expect(packed.passages.some((p) => p.objectId === admittedId)).toBe(true);
-    expect(packed.passages.some((p) => p.objectId === "final-15")).toBe(true);
+    expect(packed.passages.some((p) => p.objectId === "final-23")).toBe(true);
+  });
+
+  it("stages bridgeResponses top hits ahead of pointerResponses adjacent tail turns and fits > 48 short turns within 46_000 chars", () => {
+    const pointerResponses = Array.from({ length: 5 }, (_, pIdx) => ({
+      object_kind: "source_evidence",
+      target: {
+        kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record",
+        root_id: `host-session:ptr-${pIdx}:r10`, source_version: "v1", content_digest: DIGEST_A
+      },
+      content: {
+        object_kind: "source_evidence",
+        content: `Speaker: Pointer anchor ${pIdx} short turn.`,
+        span: { content_start: 0, content_end: 38, retained_extent: "body", content_complete: true, original_complete: true }
+      },
+      adjacent_context: Array.from({ length: 12 }, (__, adjIdx) => ({
+        relation: "next_round_in_session",
+        step: adjIdx + 1,
+        target: {
+          kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record",
+          root_id: `host-session:ptr-${pIdx}:r${11 + adjIdx}`, source_version: "v1", content_digest: DIGEST_B
+        },
+        content: `Speaker: Pointer ${pIdx} adjacent tail turn ${adjIdx}.`,
+        span: { content_start: 0, content_end: 45, retained_extent: "body", content_complete: true, original_complete: true }
+      }))
+    }));
+    const bridgeResponses = [{
+      results: [
+        makePinnedRow("bridge-hit-1", "Speaker: Met by the water at Muir Woods.", { sourceId: "host-session:locomo-b1:r1", digest: DIGEST_C }),
+        makePinnedRow("bridge-hit-2", "Speaker: Ordered chocolate and vanilla swirl.", { sourceId: "host-session:locomo-b2:r1", digest: DIGEST_C })
+      ]
+    }];
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: { results: [] },
+      initialRecall: { results: [] },
+      pointerResponses,
+      bridgeResponses,
+      workspaceId: "ws-pack",
+      passageCharBudget: 46_000
+    });
+    expect(packed.passages.length).toBeGreaterThan(48);
+    expect(packed.passages.length).toBeLessThanOrEqual(96);
+    expect(packed.passages.reduce((sum, p) => sum + p.content.length, 0)).toBeLessThanOrEqual(46_000);
+    expect(packed.tierByObjectId.get("bridge-hit-1")).toBe(1);
+    expect(packed.tierByObjectId.get("bridge-hit-2")).toBe(1);
+    const bridgeIdx = packed.passages.findIndex((p) => p.objectId === "bridge-hit-1");
+    const lateTailIdx = packed.passages.findIndex((p) => p.objectId === "host-session:ptr-4:r22");
+    expect(bridgeIdx).toBeGreaterThanOrEqual(0);
+    expect(lateTailIdx).toBeGreaterThan(bridgeIdx);
+    expect(packed.tierByObjectId.get("host-session:ptr-4:r22")).toBe(2);
   });
 });
