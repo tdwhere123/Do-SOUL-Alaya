@@ -9,9 +9,9 @@ import {
   type GroundingProposal
 } from "./qa-task-evidence-catalog.js";
 
-const MAX_CHUNK_CATALOGS = 6;
-const MAX_CHUNK_CHARS = 4_200;
-const CHUNK_CONCURRENCY = 3;
+const MAX_CHUNK_CATALOGS = 3;
+const MAX_CHUNK_CHARS = 2_800;
+const CHUNK_CONCURRENCY = 4;
 const MAX_SPANS_PER_CATALOG = 28;
 
 export interface FocusedCatalogChunk {
@@ -35,13 +35,15 @@ function contractCompilerSystemPrompt(): string {
 function chunkExtractionSystemPrompt(): string {
   return [
     "Return ONE JSON object only (no markdown):",
-    '{"mentions":[{"span_id":"C<n>:S<m>","quote":string,"item_id":string,"holder":"self_user"|"other_person"|"assistant","status":"realized"|"habitual"|"planned"|"negated"|"disqualified","date_iso":null|string,"end_iso":null|string,"date_basis":"explicit_or_deictic"|"session_logged"|"none","weekday":null|1|2|3|4|5|6|7,"measure":null|{"value":number,"unit":string},"satisfied_predicates":[string],"bindings":{},"goal_ids":[string]}]}',
+    '{"mentions":[{"span_id":"C<n>:S<m>","quote":string,"item_id":string,"holder":"queried_subject"|"different_person"|"assistant","status":"realized"|"habitual"|"planned"|"negated"|"disqualified","date_iso":null|string,"end_iso":null|string,"date_basis":"explicit_or_deictic"|"session_logged"|"none","weekday":null|1|2|3|4|5|6|7,"measure":null|{"value":number,"unit":string},"satisfied_predicates":[string],"bindings":{},"goal_ids":[string]}]}',
     "Rules:",
-    '- Inspect EVERY catalog in this batch and emit ONE separate mention per distinct qualifying item, kit, book (including unnamed items with a quantity like "416-page novel" AND named books like "The Power" in the same sentence), past or clause-embedded trip/hike ("similar to the Dipsea Trail I hiked at Muir Woods"), in-progress build ("working on a diorama featuring X"), distinct weekday (1=Mon..7=Sun, emitting separate mentions for Tuesday=2, Wednesday=3, Thursday=4, Saturday=6), origin/home country ("my home country, Sweden"), or cross-hop venue/deadline clue.',
+    '- Inspect EVERY catalog in this batch. Split coordinated items or days in a single sentence into MULTIPLE separate objects in "mentions" citing the same span_id (e.g. "got this kit and a \'69 Camaro" -> 2 mention objects; "Zumba on Tuesdays and Thursdays" -> 2 mention objects with weekday:2 and weekday:4; unnamed "416-page novel" AND named "The Power" -> 2 mention objects).',
+    '- Extract ONLY items matching Question\'s target category (e.g. actual trips/outings when Question asks about trips, NOT gym routines). Include past or clause-embedded items ("similar to the Dipsea Trail I hiked at Muir Woods"), in-progress builds ("working on a diorama featuring X"), origin/home country ("my home country, Sweden"), and cross-hop venue/deadline clues.',
+    '- Set status="planned" for unexecuted intentions/thoughts ("thinking of", "going to", "planning to", "want to", "considering").',
     '- Cite exact [C<n>:S<m>] span_id and copy an exact verbatim substring in quote. Give each item/event its specific slug in item_id (never generic placeholders).',
-    '- Set holder="other_person" when another speaker holds the queried attribute/process (e.g. Caroline when Question asks about Melanie), "assistant" for Assistant suggestions, and "self_user" for User/queried person.',
+    '- holder: "queried_subject" when held by the person Question asks about (whether "I/my" OR a named speaker like Caroline/Joanna when Question asks about them!); "different_person" ONLY when held by a DIFFERENT person than the one Question asks about (e.g. Caroline\'s own adoption excitement when Question asks about Melanie); "assistant" for Assistant suggestion/advice.',
     '- For conjunction_intersection, populate satisfied_predicates ONLY with predicates from required_predicates genuinely affirmed for that item (an activity that relieves/escapes sadness does NOT satisfy bringing/causing sadness -> omit that predicate; if an item satisfies zero required_predicates or relieves what Question requires causing, set status:"disqualified").',
-    '- Set date_basis="explicit_or_deictic" ONLY when the quote contains an explicit calendar month/date ("in December" -> 2022-12-01..2022-12-31, "February 1st" -> 2023-02-01, "15th February") or explicit deictic day phrase ("today", "yesterday", "last weekend", "last Friday", "two weekends later") resolved against chat_logged; set date_basis="session_logged" (date_iso = chat_logged date) ONLY for immediate completion ("just finished", "just got back from") with no explicit date word; set date_basis="none" (date_iso: null) for undated reminiscences ("before that, I submitted to ACL", "recently got back from Yosemite", "when I spent two nights at...", "my home country, Sweden") and habitual routines ("on Wednesdays").'
+    '- date_basis: "explicit_or_deictic" ONLY when the quote itself states a calendar month/date ("in December" -> 2022-12-01..2022-12-31, "February 1st" -> 2023-02-01) or explicit relative day word ("today", "yesterday", "last weekend", "last Friday", "two weekends later") resolved against chat_logged; "session_logged" (date_iso = chat_logged date) ONLY for immediate completion with no day word ("just finished"); "none" (date_iso: null) for vague past reminiscences ("recently got back from...", "before that...", "when I spent two nights at...", "home country") and habitual weekly routines ("on Wednesdays").'
   ].join("\n");
 }
 
@@ -131,7 +133,7 @@ async function mapWithConcurrency<TIn, TOut>(
   return results;
 }
 
-/** Compile contract from question alone, then extract verifiable mentions per <=6-catalog chunk. */
+/** Compile contract from question alone, then extract verifiable mentions per <=3-catalog chunk. */
 export async function runFocusedTaskEvidenceExtraction(input: {
   readonly question: string;
   readonly questionDate?: string;
@@ -162,8 +164,11 @@ export async function runFocusedTaskEvidenceExtraction(input: {
   const contractSummary = summarizeContractForChunk(compiledContract);
   const system = chunkExtractionSystemPrompt();
   const dateLine = questionDateLine(input.questionDate);
+  const weekdayDirective = compiledContract.identity_sort === "weekday_slot"
+    ? '\nweekday_slot directive: EVERY recurring routine mention MUST set integer weekday (1=Mon,2=Tue,3=Wed,4=Thu,5=Fri,6=Sat,7=Sun) and status="habitual"; emit separate mentions for each distinct day.'
+    : "";
   const chunkResults = await mapWithConcurrency(chunks, CHUNK_CONCURRENCY, async (chunk) => {
-    const user = `question: ${input.question}${dateLine}\ncontract: ${contractSummary}\nspans:\n${chunk.spanLines.join("\n")}`;
+    const user = `question: ${input.question}${dateLine}\ncontract: ${contractSummary}${weekdayDirective}\nspans:\n${chunk.spanLines.join("\n")}`;
     return parseJsonObject(await input.chat(system, user));
   });
 

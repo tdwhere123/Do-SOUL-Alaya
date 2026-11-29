@@ -7,7 +7,7 @@ import {
   type SourceEvidenceRootKind
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
-import { sourceScopeEligible } from "../conditional-field/observers/observation-admission.js";
+import { sourceObservationRowEligible } from "../conditional-field/observers/observation-admission.js";
 import type { SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
 import { mergePinnedByteRuns } from "../observation/physical-interval-coverage.js";
 import { tokenizeNeutral } from "../observation/task-gap-routing.js";
@@ -55,6 +55,12 @@ export function availableLoopWork(input: ConditionalFieldRecallRequest, cost: Re
   return Math.max(0, remainingRequestWorkUnits(input, cost) - Math.max(0, finalizationReserve));
 }
 
+function chargedPageBytes(
+  page: Readonly<{ bytesRead: number; metadataBytes?: number; nativeBytes?: number }>
+): number {
+  return Math.max(page.bytesRead + (page.metadataBytes ?? 0), page.nativeBytes ?? 0);
+}
+
 function chargePayloadWork(
   cost: RequestCostLedger,
   work: number,
@@ -75,12 +81,13 @@ export function executeGapAction(params: Readonly<{
   memberIndex?: readonly RecallMemberIndexLine[];
   cost: RequestCostLedger;
   finalizationReserve?: number;
+  effectiveAsOf?: string;
 }>): ActionExecutionOutcome {
-  const { input, gap, pool, budgetMaxTokens, memberIndex, cost, finalizationReserve = 0 } = params;
-  if (gap.kind === "open_at") return executeOpenAt(input, gap, pool, budgetMaxTokens, cost, finalizationReserve);
-  if (gap.kind === "adjacent_turns") return executeAdjacentTurns(input, gap, pool, budgetMaxTokens, cost, finalizationReserve);
-  if (gap.kind === "open_directory_entry") return executeOpenDirectoryEntry(input, gap, pool, budgetMaxTokens, memberIndex, cost, finalizationReserve);
-  return executeBridgeRecall(input, gap, pool, budgetMaxTokens, cost, finalizationReserve);
+  const { input, gap, pool, budgetMaxTokens, memberIndex, cost, finalizationReserve = 0, effectiveAsOf = input.as_of } = params;
+  if (gap.kind === "open_at") return executeOpenAt(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf);
+  if (gap.kind === "adjacent_turns") return executeAdjacentTurns(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf);
+  if (gap.kind === "open_directory_entry") return executeOpenDirectoryEntry(input, gap, pool, budgetMaxTokens, memberIndex, cost, finalizationReserve, effectiveAsOf);
+  return executeBridgeRecall(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf);
 }
 
 function executeOpenAt(
@@ -89,7 +96,8 @@ function executeOpenAt(
   pool: Readonly<{ byRoot: Map<string, PoolSlot> }>,
   budgetMaxTokens: number,
   cost: RequestCostLedger,
-  finalizationReserve: number
+  finalizationReserve: number,
+  effectiveAsOf: string | undefined
 ): ActionExecutionOutcome {
   if (input.readers.sourceRoot === undefined) {
     return { outcome: "read_failed", workCost: 1, newlyCoveredBytes: 0, addedRootIds: [] };
@@ -112,9 +120,12 @@ function executeOpenAt(
   });
   const resourceLimited = page.resourceLimited === true && !page.unavailable;
   const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
-  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead + (page.metadataBytes ?? 0));
+  chargePayloadWork(cost, work, page.rowsRead, chargedPageBytes(page));
   if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.row?.content === undefined) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
+  if (!sourceObservationRowEligible(input.authorized_scopes, effectiveAsOf, page.row)) {
+    return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
+  }
   const chunkText = page.row.content;
   const chunkStart = page.row.content_start ?? gap.byte_offset;
   const chunkEnd = page.row.content_end ?? (chunkStart + Buffer.byteLength(chunkText, "utf8"));
@@ -187,7 +198,8 @@ function executeAdjacentTurns(
   pool: Readonly<{ byRoot: Map<string, PoolSlot>; templateEntry?: IndexEntry }>,
   budgetMaxTokens: number,
   cost: RequestCostLedger,
-  finalizationReserve: number
+  finalizationReserve: number,
+  effectiveAsOf: string | undefined
 ): ActionExecutionOutcome {
   if (input.readers.adjacentSourceRoots === undefined) {
     return { outcome: "read_failed", workCost: 1, newlyCoveredBytes: 0, addedRootIds: [] };
@@ -199,22 +211,27 @@ function executeAdjacentTurns(
   }
   const page = input.readers.adjacentSourceRoots({
     workspaceId: input.workspace_id, rootId: gap.root_id, steps: gap.adjacent_turns,
-    asOf: input.as_of, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+    asOf: effectiveAsOf ?? input.as_of, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
     nativeByteLimit: Math.min(remBytes, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
     workLimit: available, authorizedScopes: input.authorized_scopes
   });
   const resourceLimited = page.resourceLimited === true && !page.unavailable;
   const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
-  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead + (page.metadataBytes ?? 0));
+  chargePayloadWork(cost, work, page.rowsRead, chargedPageBytes(page));
   if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.rows.length === 0) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   let newlyCoveredBytes = 0;
+  let eligibleCount = 0;
   const addedRootIds: string[] = [];
   for (const adj of page.rows) {
-    if (!sourceScopeEligible(input.authorized_scopes, adj.row.scope_class)) continue;
+    if (!sourceObservationRowEligible(input.authorized_scopes, effectiveAsOf, adj.row)) continue;
+    eligibleCount += 1;
     const added = upsertHydratedRowIntoPool(input, pool, adj.row, budgetMaxTokens);
     if (added > 0) addedRootIds.push(adj.row.root_id);
     newlyCoveredBytes += added;
+  }
+  if (eligibleCount === 0) {
+    return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   }
   return { outcome: "observed", workCost: work, newlyCoveredBytes, addedRootIds };
 }
@@ -226,7 +243,8 @@ function executeOpenDirectoryEntry(
   budgetMaxTokens: number,
   memberIndex: readonly RecallMemberIndexLine[] | undefined,
   cost: RequestCostLedger,
-  finalizationReserve: number
+  finalizationReserve: number,
+  effectiveAsOf: string | undefined
 ): ActionExecutionOutcome {
   const line = memberIndex?.find((l) => l.label === gap.target.label);
   const srcTarget = line?.source_target;
@@ -247,10 +265,10 @@ function executeOpenDirectoryEntry(
   });
   const resourceLimited = page.resourceLimited === true && !page.unavailable;
   const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
-  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead + (page.metadataBytes ?? 0));
+  chargePayloadWork(cost, work, page.rowsRead, chargedPageBytes(page));
   if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.row === null) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
-  if (!sourceScopeEligible(input.authorized_scopes, page.row.scope_class)) {
+  if (!sourceObservationRowEligible(input.authorized_scopes, effectiveAsOf, page.row)) {
     return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   }
   const added = upsertHydratedRowIntoPool(input, pool, page.row, budgetMaxTokens);
@@ -263,24 +281,26 @@ function executeBridgeRecall(
   pool: Readonly<{ byRoot: Map<string, PoolSlot>; templateEntry?: IndexEntry }>,
   budgetMaxTokens: number,
   cost: RequestCostLedger,
-  finalizationReserve: number
+  finalizationReserve: number,
+  effectiveAsOf: string | undefined
 ): ActionExecutionOutcome {
   const available = availableLoopWork(input, cost, finalizationReserve);
   if (available < MEMORY_PAYLOAD_READ_RESERVE + 1 || remainingLoopMemoryBytes(input, cost) < 1) {
     return { outcome: "resource_limited", workCost: 0, newlyCoveredBytes: 0, addedRootIds: [] };
   }
-  const collected = collectBridgeCandidateTargets(input, gap, cost, finalizationReserve);
+  const collected = collectBridgeCandidateTargets(input, gap, cost, finalizationReserve, effectiveAsOf);
+  if (collected.resourceLimited) {
+    return { outcome: "resource_limited", workCost: collected.workCost, newlyCoveredBytes: 0, addedRootIds: [] };
+  }
   if (collected.targets.length === 0) {
-    return collected.resourceLimited
-      ? { outcome: "resource_limited", workCost: collected.workCost, newlyCoveredBytes: 0, addedRootIds: [] }
-      : { outcome: "read_failed", workCost: Math.max(1, collected.workCost), newlyCoveredBytes: 0, addedRootIds: [] };
+    return { outcome: "read_failed", workCost: Math.max(1, collected.workCost), newlyCoveredBytes: 0, addedRootIds: [] };
   }
   if (input.readers.sourceRoot === undefined) {
     return { outcome: "read_failed", workCost: Math.max(1, collected.workCost), newlyCoveredBytes: 0, addedRootIds: [] };
   }
   let newlyCoveredBytes = 0;
   let workCost = collected.workCost;
-  let hitResourceLimit = collected.resourceLimited;
+  let hitResourceLimit = false;
   const addedRootIds: string[] = [];
   for (const t of collected.targets) {
     if (pool.byRoot.has(t.root_id)) continue;
@@ -300,13 +320,13 @@ function executeBridgeRecall(
     const resourceLimited = page.resourceLimited === true && !page.unavailable;
     const w = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
     workCost += w;
-    chargePayloadWork(cost, w, page.rowsRead, page.bytesRead + (page.metadataBytes ?? 0));
+    chargePayloadWork(cost, w, page.rowsRead, chargedPageBytes(page));
     if (resourceLimited) {
       hitResourceLimit = true;
       break;
     }
     if (page.unavailable || page.row === null) continue;
-    if (!sourceScopeEligible(input.authorized_scopes, page.row.scope_class)) continue;
+    if (!sourceObservationRowEligible(input.authorized_scopes, effectiveAsOf, page.row)) continue;
     const added = upsertHydratedRowIntoPool(input, pool, page.row, budgetMaxTokens);
     if (added > 0) addedRootIds.push(page.row.root_id);
     newlyCoveredBytes += added;
@@ -321,7 +341,8 @@ function collectBridgeCandidateTargets(
   input: ConditionalFieldRecallRequest,
   gap: Extract<GapLegalAction, { kind: "bridge_recall" }>,
   cost: RequestCostLedger,
-  finalizationReserve: number
+  finalizationReserve: number,
+  effectiveAsOf: string | undefined
 ) {
   const query = gap.bridge_tokens.length > 0 ? gap.bridge_tokens.join(" ") : gap.query_hint;
   const targets: Array<{ root_kind: SourceEvidenceRootKind; root_id: string; source_version: string; content_digest: string; evidence_object_id: string | null }> = [];
@@ -367,22 +388,22 @@ function collectBridgeCandidateTargets(
       if (r.source.target.kind === "source_evidence") pushTarget(r.source.target);
     }
   }
-  const availableBeforeEnum = availableLoopWork(input, cost, finalizationReserve);
-  const availableForEnum = Math.max(0, availableBeforeEnum - hydrateHold);
-  const remBytesForEnum = remainingLoopMemoryBytes(input, cost);
-  if (input.readers.sourceRoots !== undefined) {
+  if (targets.length === 0 && !resourceLimited && input.readers.sourceRoots !== undefined) {
+    const availableBeforeEnum = availableLoopWork(input, cost, finalizationReserve);
+    const availableForEnum = Math.max(0, availableBeforeEnum - hydrateHold);
+    const remBytesForEnum = remainingLoopMemoryBytes(input, cost);
     if (availableForEnum > 0 && remBytesForEnum >= 1) {
       const page = input.readers.sourceRoots({
         workspaceId: input.workspace_id, query, limit: 32, nativeLimit: 64, afterCursor: null,
         workLimit: availableForEnum, nativeByteLimit: remBytesForEnum
       });
       const srWork = Math.max(0, page.nativeWork ?? page.nativeVisits ?? page.rowsRead);
-      chargePayloadWork(cost, srWork, page.rowsRead, Math.max(page.bytesRead, page.nativeBytes ?? 0), page.nativeVisits);
+      chargePayloadWork(cost, srWork, page.rowsRead, chargedPageBytes(page), page.nativeVisits);
       workCost += srWork;
       if (page.resourceLimited === true && !page.unavailable) resourceLimited = true;
       const bridgeSet = new Set(gap.bridge_tokens.flatMap(tokenizeNeutral));
       for (const row of page.rows) {
-        if (!sourceScopeEligible(input.authorized_scopes, row.scope_class)) continue;
+        if (!sourceObservationRowEligible(input.authorized_scopes, effectiveAsOf, row)) continue;
         if (bridgeSet.size > 0 && row.content !== undefined) {
           const docTokens = new Set(tokenizeNeutral(row.content));
           if (![...bridgeSet].some((tok) => docTokens.has(tok))) continue;

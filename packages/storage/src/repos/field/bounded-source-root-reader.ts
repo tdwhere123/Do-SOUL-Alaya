@@ -179,6 +179,7 @@ export class SqliteSourceRootRecallReader {
     anchorScopeClass?: string | null;
     authorizedScopes?: readonly string[] | null;
     onRead?: (read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>) => void;
+    onResourceLimited?: () => void;
     allowance?: SourceRecordReadAllowance;
   }) {
     return readAdjacentSourceRoots({ ...input, records: this.records, relations: this.relations,

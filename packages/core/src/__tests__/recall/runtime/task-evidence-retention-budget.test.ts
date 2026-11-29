@@ -381,7 +381,7 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
       sourceRoots: (args) => {
         expect(args.nativeByteLimit).toBe(12_500);
         const page = baseReaders.sourceRoots!(args);
-        return { ...page, bytesRead: 200 };
+        return { ...page, bytesRead: 200, metadataBytes: 0, resourceLimited: false };
       },
       sourceRoot: (args) => {
         seenHydrateLimits.push({ byteLimit: args.byteLimit, nativeByteLimit: args.nativeByteLimit });

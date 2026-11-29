@@ -425,7 +425,16 @@ export function runConditionalFieldRecallWithReceipt(
   };
   let loopSurface: import("../conditional-field/observers/observe-ports.js").ObserverMemberIndexSurface | undefined;
   const attachTaskReceipt = (): void => {
-    if (input.task_evidence === undefined) return;
+    if (
+      input.task_evidence === undefined
+      || input.authorized_scopes === undefined
+      || index.completeness.logical_index === "invalidated"
+      || interpretation.status === "resource_rejected"
+      || interpretation.status === "malformed"
+      || interpretation.status === "unsupported"
+    ) {
+      return;
+    }
     const preLoopDeliveryId = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
     const loopResult = runTaskEvidenceObservationLoop({
       input,

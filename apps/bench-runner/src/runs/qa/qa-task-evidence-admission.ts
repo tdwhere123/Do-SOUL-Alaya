@@ -1,21 +1,24 @@
 import {
-  admitGroundedDifferenceEdge, admitGroundedEqualityEdge, admitGroundedObservation, fieldContractSha256
+  admitGroundedDifferenceEdge, admitGroundedEqualityEdge, fieldContractSha256
 } from "@do-soul/alaya-core";
 import {
   CallerTaskEvidenceRequestSchema, TASK_EVIDENCE_MAX_OBSERVATION_STEPS, TaskContractSchema,
   canonicalJson, compareObservationInstants, ftsSurfaceTokens, normalizeObservationInstantToUtc,
   type CallerTaskEvidenceRequest, type GroundedDifferenceEdge, type GroundedEqualityEdge,
   type GroundedObservation, type GroundedObservationInput, type HostSpanCatalog,
-  type ObservationReadTarget, type PremiseGoal, type TaskContract, type TemporalReadingInput
+  type PremiseGoal, type TaskContract, type TemporalReadingInput
 } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "./qa-public-recall.js";
 import type { GroundingCatalogs, GroundingProposal } from "./qa-task-evidence-catalog.js";
+import {
+  asCanonicalId, normSlug, synthesizeCrossChunkEdges, tryAdmit, unifyEquatedSortBindings,
+  type AdmittedEntry
+} from "./qa-task-evidence-equality.js";
 
 const DATE_ONLY_ISO_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const FLEX_DATE_RE = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:[^\d]+(\d{2}):(\d{2})(?::(\d{2}))?)?/u;
-const HOLDER_ECHO_RE = /^(?:self[_-]user|other[_-]person|assistant|unspecified)$/iu;
+const HOLDER_ECHO_RE = /^(?:self[_-]user|other[_-]person|queried[_-]subject|different[_-]person|assistant|unspecified)$/iu;
 const SPAN_REF_ECHO_RE = /^C\d+:S\d+$/iu;
-const SEVEN_DAYS_MS = 7 * 86_400_000;
 
 export interface GroundingAdmission {
   readonly contract: TaskContract | undefined;
@@ -61,7 +64,7 @@ export function admitGroundingProposal(
   const admitted = entries.map((e) => e.obs), admittedIds = new Set(admitted.map((r) => r.observation_id));
   const explicitEq = admitRelationEdges("eq", proposal.equality_edges, admitted, admittedIds, idRemap, catalogs, admitGroundedEqualityEdge);
   const explicitDiff = admitRelationEdges("diff", proposal.difference_edges, admitted, admittedIds, idRemap, catalogs, admitGroundedDifferenceEdge);
-  const synth = synthesizeCrossChunkEdges(admitted, explicitEq, explicitDiff, catalogs, contract, rawTaskKind);
+  const synth = synthesizeCrossChunkEdges(entries, explicitEq, explicitDiff, catalogs, contract, rawTaskKind);
   const equalityEdges = [...explicitEq, ...synth.equality_edges];
   return {
     contract, rejectedMentions, equality_edges: equalityEdges,
@@ -69,8 +72,6 @@ export function admitGroundingProposal(
     difference_edges: [...explicitDiff, ...synth.difference_edges]
   };
 }
-
-type AdmittedEntry = { readonly obs: GroundedObservation; readonly catalog: HostSpanCatalog; readonly candidate: GroundedObservationInput };
 
 export function buildCallerTaskEvidence(admission: GroundingAdmission, maxObservationSteps: number): CallerTaskEvidenceRequest | undefined {
   if (admission.contract === undefined) return undefined;
@@ -82,8 +83,6 @@ export function buildCallerTaskEvidence(admission: GroundingAdmission, maxObserv
   return parsed.success ? parsed.data : undefined;
 }
 
-const normSlug = (v: string) => v.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/gu, "-");
-const pairKey = (a: string, b: string) => (a < b ? `${a}\0${b}` : `${b}\0${a}`);
 function expandConjunctionMentions(
   mention: Record<string, unknown>, contract: TaskContract | undefined
 ): readonly Readonly<{ mention: Record<string, unknown>; forceCategoryFalse: boolean }>[] {
@@ -102,83 +101,6 @@ function expandConjunctionMentions(
     forceCategoryFalse: false
   }));
 }
-function computeDistinctiveTokens(active: readonly GroundedObservation[]): ReadonlySet<string>[] {
-  const tokenLists = active.map((o) => o.canonical_key === undefined ? []
-    : ftsSurfaceTokens(o.canonical_key.normalize("NFKC").toLowerCase()).map((t) => t.text).filter((t) => t.length >= 2 || /^\d+$/u.test(t)));
-  const keyFreq = new Map<string, number>(), seenKeys = new Set<string>();
-  active.forEach((o, i) => {
-    if (o.canonical_key === undefined || seenKeys.has(o.canonical_key)) return;
-    seenKeys.add(o.canonical_key);
-    for (const tok of new Set(tokenLists[i]!)) keyFreq.set(tok, (keyFreq.get(tok) ?? 0) + 1);
-  });
-  const boilerplate = seenKeys.size >= 3 ? new Set([...keyFreq].filter(([, c]) => c >= 3).map(([t]) => t)) : new Set<string>();
-  return tokenLists.map((toks) => { const f = toks.filter((t) => !boilerplate.has(t)); return new Set(f.length >= 1 ? f : toks); });
-}
-function canAutoEquate(a: GroundedObservation, b: GroundedObservation, tokA: ReadonlySet<string>, tokB: ReadonlySet<string>): boolean {
-  const keyMatch = (a.canonical_key !== undefined && a.canonical_key === b.canonical_key)
-    || (tokA.size > 0 && tokB.size > 0 && ([...tokA].every((t) => tokB.has(t)) || [...tokB].every((t) => tokA.has(t))));
-  if (!keyMatch || (a.measure !== undefined && b.measure !== undefined && a.measure.value !== b.measure.value)) return false;
-  return !(a.temporal_reading.kind === "interval" && b.temporal_reading.kind === "interval"
-    && Math.abs(Date.parse(a.temporal_reading.start_iso) - Date.parse(b.temporal_reading.start_iso)) > SEVEN_DAYS_MS);
-}
-function buildEqUnionFind(observations: readonly GroundedObservation[], eqEdges: readonly GroundedEqualityEdge[]) {
-  const parent = new Map(observations.map((o) => [o.observation_id, o.observation_id]));
-  const find = (id: string): string => { let cur = id; while (parent.get(cur) !== cur) cur = parent.get(cur)!; return cur; };
-  const union = (a: string, b: string): void => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra < rb ? rb : ra, ra < rb ? ra : rb); };
-  for (const e of eqEdges) if (parent.has(e.left_observation_id) && parent.has(e.right_observation_id)) union(e.left_observation_id, e.right_observation_id);
-  return { find, union };
-}
-function unifyEquatedSortBindings(
-  entries: readonly AdmittedEntry[], eqEdges: readonly GroundedEqualityEdge[], sort: TaskContract["identity_sort"]
-): readonly GroundedObservation[] {
-  if ((sort?.kind !== "entity" && sort?.kind !== "event_instance") || eqEdges.length === 0) return entries.map((e) => e.obs);
-  const keyField = sort.kind, { find } = buildEqUnionFind(entries.map((e) => e.obs), eqEdges), compKey = new Map<string, string>();
-  for (const { obs } of entries) {
-    const val = obs.bindings?.[keyField], root = find(obs.observation_id);
-    if (val !== undefined && (!compKey.has(root) || val.localeCompare(compKey.get(root)!) < 0)) compKey.set(root, val);
-  }
-  return entries.map(({ obs, catalog, candidate }) => {
-    const target = compKey.get(find(obs.observation_id));
-    return target === undefined || obs.bindings?.[keyField] === target ? obs
-      : tryAdmit(catalog, { ...candidate, bindings: { ...(candidate.bindings ?? {}), [keyField]: target } }) ?? obs;
-  });
-}
-
-function synthesizeCrossChunkEdges(
-  admitted: readonly GroundedObservation[], existingEq: readonly GroundedEqualityEdge[],
-  existingDiff: readonly GroundedDifferenceEdge[], catalogs: GroundingCatalogs,
-  contract: TaskContract | undefined, rawTaskKind: string | undefined
-): Readonly<{ equality_edges: GroundedEqualityEdge[]; difference_edges: GroundedDifferenceEdge[] }> {
-  const diffPairs = new Set(existingDiff.map((d) => pairKey(d.left_observation_id, d.right_observation_id)));
-  const { find, union } = buildEqUnionFind(admitted, existingEq);
-  const active = admitted.filter((o) => o.subject_match !== "false" && o.category_match !== "false"
-    && (contract === undefined || o.realization_state === "unknown" || contract.allowed_realization_states.includes(o.realization_state)));
-  const eqOut: GroundedEqualityEdge[] = [], diffOut: GroundedDifferenceEdge[] = [];
-  if (contract?.identity_sort?.kind === "entity" || contract?.identity_sort?.kind === "event_instance") {
-    const tokSets = computeDistinctiveTokens(active);
-    for (let i = 0; i < active.length; i += 1) {
-      for (let j = i + 1; j < active.length; j += 1) {
-        const a = active[i]!, b = active[j]!;
-        if (find(a.observation_id) === find(b.observation_id) || diffPairs.has(pairKey(a.observation_id, b.observation_id)) || !canAutoEquate(a, b, tokSets[i]!, tokSets[j]!)) continue;
-        try { eqOut.push(admitGroundedEqualityEdge({ edge_id: `auto-eq-${eqOut.length + 1}`, left_observation_id: a.observation_id,
-          right_observation_id: b.observation_id, epistemic_status: "structural_exact" }, admitted, catalogs.catalogs)); union(a.observation_id, b.observation_id); } catch { continue; }
-      }
-    }
-  }
-  if (rawTaskKind === "measure_sum") {
-    const measured = active.filter((o) => o.measure?.kind === "extensive" && o.canonical_key !== undefined);
-    for (let i = 0; i < measured.length; i += 1) {
-      for (let j = i + 1; j < measured.length; j += 1) {
-        const a = measured[i]!, b = measured[j]!, pk = pairKey(a.observation_id, b.observation_id);
-        if (a.canonical_key === b.canonical_key || find(a.observation_id) === find(b.observation_id) || diffPairs.has(pk)) continue;
-        try { diffOut.push(admitGroundedDifferenceEdge({ edge_id: `auto-diff-${diffOut.length + 1}`, left_observation_id: a.observation_id,
-          right_observation_id: b.observation_id, epistemic_status: "structural_exact" }, admitted, catalogs.catalogs)); diffPairs.add(pk); } catch { continue; }
-      }
-    }
-  }
-  return { equality_edges: eqOut, difference_edges: diffOut };
-}
-
 function sanitizeTaskContract(value: unknown, question: string, questionDate?: string): TaskContract | undefined {
   const record = asPublicRecord(value) ?? {}, taskKind = asBoundedId(record.task_kind);
   const queryTokens = collectQueryTokens(question, record.bridge_hints);
@@ -283,8 +205,17 @@ function mapPremiseGoals(value: unknown, temporalDiff: unknown): readonly Premis
   }
   return goals;
 }
+const alnumFold = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 function spanMatchesQuote(spanText: string, quote: string): boolean {
-  return spanText.includes(quote) || spanText.normalize("NFKC").includes(quote.normalize("NFKC"));
+  if (spanText.includes(quote) || spanText.normalize("NFKC").includes(quote.normalize("NFKC"))) return true;
+  const foldedQuote = alnumFold(quote);
+  return foldedQuote.length >= 6 && alnumFold(spanText).includes(foldedQuote);
+}
+function spanMatchesQuoteTokens(spanText: string, quote: string): boolean {
+  const qToks = ftsSurfaceTokens(quote.normalize("NFKC").toLowerCase()).map((t) => t.text);
+  if (qToks.length === 0) return false;
+  const sSet = new Set(ftsSurfaceTokens(spanText.normalize("NFKC").toLowerCase()).map((t) => t.text));
+  return qToks.filter((t) => sSet.has(t)).length * 2 >= qToks.length;
 }
 function snapSpanByQuote(
   catalogs: GroundingCatalogs, spanRef: string, directCatalog: HostSpanCatalog | undefined, quote: string
@@ -313,20 +244,20 @@ function admitMention(
   const directBinding = catalogs.bySpanRef.get(spanRef), quote = asString(mention.verbatim_text) ?? asString(mention.quote);
   const binding = quote === undefined ? directBinding
     : directBinding !== undefined && spanMatchesQuote(directBinding.span.text, quote) ? directBinding
-      : snapSpanByQuote(catalogs, spanRef, directBinding?.catalog, quote);
+      : snapSpanByQuote(catalogs, spanRef, directBinding?.catalog, quote)
+        ?? (directBinding !== undefined && spanMatchesQuoteTokens(directBinding.span.text, quote) ? directBinding : undefined);
   if (binding === undefined) return undefined;
   const { catalog, span } = binding;
+  const timeBinding = asPublicRecord(mention.time_binding);
+  const explicitTemporal = mention.date_basis === "explicit_or_deictic"
+    || (timeBinding?.kind !== undefined && timeBinding.kind !== "unbound");
   const base = buildObservationCandidate(mention, observationId, span.span_id, catalog, catalogs, contract, rawTaskKind, forceCategoryFalse);
   const primary = tryAdmit(catalog, base);
-  if (primary !== undefined) return { obs: primary, catalog, candidate: base };
+  if (primary !== undefined) return { obs: primary, catalog, candidate: base, explicitTemporal };
   if (base.temporal_reading.kind === "undated") return undefined;
   const undated = { ...base, temporal_reading: { kind: "undated" as const } };
   const fallback = tryAdmit(catalog, undated);
-  return fallback === undefined ? undefined : { obs: fallback, catalog, candidate: undated };
-}
-function tryAdmit(catalog: HostSpanCatalog, candidate: GroundedObservationInput): GroundedObservation | undefined {
-  try { const result = admitGroundedObservation(catalog, candidate); return result.status === "admitted" ? result.observation : undefined; }
-  catch { return undefined; }
+  return fallback === undefined ? undefined : { obs: fallback, catalog, candidate: undated, explicitTemporal };
 }
 function buildObservationCandidate(
   mention: Record<string, unknown>, observationId: string, spanId: string, catalog: HostSpanCatalog,
@@ -364,10 +295,10 @@ function mapTemporalReading(
   const rawEnd = hasBinding ? (asString(record.end_iso) ?? rawStart) : (asString(mention.end_iso) ?? fallbackDate);
   const startIso = normalizeInstant(rawStart, "start"), endIso = normalizeInstant(rawEnd, "end");
   if (startIso === undefined || endIso === undefined || (compareObservationInstants(startIso, endIso) ?? 1) > 0) return { kind: "undated" };
-  const dateBasis = asString(mention.date_basis), quote = (asString(mention.verbatim_text) ?? asString(mention.quote) ?? "").toLowerCase();
+  const dateBasis = asString(mention.date_basis);
   const recDay = normalizeInstant(catalog.exposure.recorded_at, "start")?.slice(0, 10);
   const isSessionLogged = dateBasis === "session_logged"
-    || (dateBasis !== "explicit_or_deictic" && recDay !== undefined && startIso.slice(0, 10) === recDay && !/\btoday\b/u.test(quote));
+    || (dateBasis !== "explicit_or_deictic" && recDay !== undefined && startIso.slice(0, 10) === recDay);
   if (isSessionLogged && contract?.temporal_requirement.kind === "within_window"
     && (compareObservationInstants(startIso, contract.temporal_requirement.end_iso) ?? 0) > 0) return { kind: "undated" };
   const candidateSpanRef = hasBinding ? asBoundedId(record.time_span_id) : undefined;
@@ -412,7 +343,7 @@ function mentionSubjectMatch(mention: Record<string, unknown>, contract: TaskCon
   const base = mentionPolarity(mention);
   if (base === "true" && contract?.subject_requirement === "attributed_match") {
     const holder = asString(mention.holder_binding) ?? asString(mention.holder);
-    if (holder === "other_person" || holder === "assistant") return "false";
+    if (holder === "different_person" || holder === "other_person" || holder === "assistant") return "false";
   }
   return base;
 }
@@ -471,14 +402,6 @@ function asString(value: unknown): string | undefined { return typeof value === 
 function asBoundedId(value: unknown): string | undefined {
   const text = asString(value);
   return text !== undefined && text.length <= 128 && !/\s/u.test(text) ? text : undefined;
-}
-function asCanonicalId(value: unknown): string | undefined {
-  const bounded = asBoundedId(value);
-  if (bounded !== undefined) return bounded;
-  const text = asString(value);
-  if (text === undefined) return undefined;
-  const slug = text.normalize("NFKC").toLowerCase().replace(/\s+/gu, "-").slice(0, 128);
-  return slug.length > 0 ? slug : undefined;
 }
 function boundedIdArray(value: unknown, maxLen: number): string[] {
   return Array.isArray(value) ? value.flatMap((x) => { const id = asBoundedId(x); return id === undefined ? [] : [id]; }).slice(0, maxLen) : [];

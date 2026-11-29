@@ -31,12 +31,16 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
       if (authorizedScopes === undefined || authorizedScopes?.length === 0) {
         return { rows: [], rowsRead: 0, bytesRead: 0, nativeWork: 0, unavailable: true };
       }
-      if (workLimit !== undefined && workLimit < 1) {
-        return { rows: [], rowsRead: 0, bytesRead: 0, nativeWork: 0, unavailable: true };
+      if (
+        (workLimit !== undefined && workLimit < 1) ||
+        (nativeByteLimit !== undefined && nativeByteLimit < 1)
+      ) {
+        return { rows: [], rowsRead: 0, bytesRead: 0, nativeWork: 0, unavailable: false, resourceLimited: true };
       }
       let nativeWork = 0;
       let rowsRead = 0;
       let nativeBytes = 0;
+      let resourceLimited = false;
       const adjacent = sourceRoots.readAdjacentSourceTargets({
         workspaceId,
         rootId,
@@ -49,6 +53,9 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
           rowsRead += read.rowVisits;
           nativeBytes += read.bytesRead;
         },
+        onResourceLimited: () => {
+          resourceLimited = true;
+        },
         allowance: {
           ...(workLimit === undefined ? {} : { workLimit }),
           ...(nativeByteLimit === undefined ? {} : { nativeByteLimit })
@@ -60,7 +67,13 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
         contentBytes += Buffer.byteLength(entry.row.content ?? "", "utf8");
         return { relation: entry.relation, step: entry.step, row: obsRow };
       });
-      return { rows, rowsRead, bytesRead: Math.max(contentBytes, nativeBytes), nativeWork };
+      return {
+        rows,
+        rowsRead,
+        bytesRead: Math.max(contentBytes, nativeBytes),
+        nativeWork,
+        ...(resourceLimited ? { resourceLimited: true } : {})
+      };
     },
     sourceDependencies: input => readSourceDependencyDelivery(new SqliteSourceIndexRepository(database, fieldContractSha256), input),
     sourceRoots: (input) => {
@@ -84,7 +97,8 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
         nativeWork: page.nativeWork,
         truncated: page.truncated,
         committedThrough: page.committedThrough,
-        unavailable: page.unavailable
+        unavailable: page.unavailable,
+        resourceLimited: page.resourceLimited
       };
     },
     sourceRoot: (input) => {
@@ -109,11 +123,13 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
         input.purpose === "payload",
         input.firstDeliveryUnit === true
       );
+      const pageNativeBytes = "nativeBytes" in page && typeof page.nativeBytes === "number" ? page.nativeBytes : undefined;
       return {
         row: page.row === null ? null : toSourceRootObserverRow(page.row),
         rowsRead: page.rowsRead,
         bytesRead: page.bytesRead,
         metadataBytes: page.metadataBytes,
+        ...(pageNativeBytes === undefined ? {} : { nativeBytes: pageNativeBytes }),
         nativeWork: page.nativeWork,
         unavailable: page.unavailable,
         resourceLimited: page.resourceLimited

@@ -1154,7 +1154,7 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     expect(admission.observations.map((o) => o.observation_id)).toEqual(["w-tue", "w-thu", "m-kit", "m-dup1", "m-asst", "m-plan"]);
     expect(admission.observations.find((o) => o.observation_id === "w-tue")?.realization_state).toBe("realized_current");
     expect(admission.observations.find((o) => o.observation_id === "w-tue")?.bindings).toMatchObject({ weekday: "2" });
-    expect(admission.observations.find((o) => o.observation_id === "m-kit")?.canonical_key).toBe("1/72-b-29-bomber");
+    expect(admission.observations.find((o) => o.observation_id === "m-kit")?.canonical_key).toBe("1-72-b-29-bomber");
     expect(admission.observations.find((o) => o.observation_id === "m-kit")?.measure).toBeUndefined();
     expect(admission.observations.find((o) => o.observation_id === "m-asst")?.subject_match).toBe("false");
 
@@ -1394,9 +1394,9 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
       }
     });
     expect(focusedRes.parseStatus).toBe("ok");
-    expect(chunkPrompts).toHaveLength(2);
+    expect(chunkPrompts).toHaveLength(3);
     expect(chunkPrompts[0]).not.toContain("=== C7 |");
-    expect(chunkPrompts[1]).not.toContain("=== C8 |"); // Assistant excluded under attributed_match
+    expect(chunkPrompts.every((p) => !p.includes("=== C8 |"))).toBe(true); // Assistant excluded under attributed_match
     expect(focusedRes.admission.observations).toHaveLength(2);
     expect(focusedRes.admission.equality_edges).toHaveLength(1);
     const eqReduced = reduceTaskEvidence({
@@ -1463,5 +1463,84 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     });
     expect(timeReduced.evidence_synthesis.candidate_components).toHaveLength(1);
     expect(timeReduced.evidence_synthesis.disqualified_mentions).toMatchObject([{ reason: "outside_temporal_window" }]);
+  });
+
+  it("normalizes underscore/alphanumeric slugs, preserves single-letter model tokens, tolerates punctuation in quotes, handles queried_subject/different_person, injects weekday_slot directive, and merges session_logged with explicit_or_deictic across >7d", async () => {
+    const makeEvRow = (id: string, text: string, recordedAt: string) => ({
+      object_kind: "source_evidence", payload_available: true, content_preview: text, speaker: "user",
+      source_time: { kind: "known", at: recordedAt },
+      target: {
+        kind: "source_evidence", workspace_id: "ws-qa", root_kind: "source_record", root_id: id,
+        source_version: "v1", content_digest: DIGEST, evidence_object_id: null,
+        span: { content_start: 0, content_end: Buffer.byteLength(text, "utf8"), content_complete: true, original_complete: true }
+      }
+    });
+
+    const catalogs = extractFocusedCatalogsForRoots([{
+      results: [
+        makeEvRow("r-kit-1", "User: Built an F15 kit and a '69 Camaro.", "2023-04-01T10:00:00.000Z"),
+        makeEvRow("r-kit-2", "User: Painted the Revell F15 Eagle kit.", "2023-04-02T10:00:00.000Z"),
+        makeEvRow("r-spit", "User: Working on a Spitfire Mk. V fighter.", "2023-04-03T10:00:00.000Z"),
+        makeEvRow("r-trip-1", "User: Recently got back from Yosemite.", "2023-04-20T10:00:00.000Z"),
+        makeEvRow("r-trip-2", "User: Got back from Yosemite today!", "2023-05-15T10:00:00.000Z")
+      ]
+    }], "ws-qa", new Set(["r-kit-1", "r-kit-2", "r-spit", "r-trip-1", "r-trip-2"]));
+
+    // 1. Underscore/alphanumeric slug tokenization + single-letter token ("f"+"15") + same-span distinct items never auto-equated + punctuation tolerance + queried_subject vs different_person
+    const kitAdmission = admitGroundingProposal({
+      contract: { task_kind: "count", identity_sort: "entity", subject_requirement: "attributed_match" },
+      mentions: [
+        { span_id: "C1:S1", quote: "F15 kit", item_id: "f15_kit", holder: "queried_subject", status: "realized" },
+        { span_id: "C1:S1", quote: "'69 Camaro", item_id: "camaro_69", holder: "queried_subject", status: "realized" },
+        { span_id: "C2:S1", quote: "Revell F15 Eagle kit", item_id: "revell_f15_eagle_kit", holder: "queried_subject", status: "realized" },
+        { span_id: "C3:S3", quote: "Spitfire Mk.V", item_id: "spitfire_mk_v", holder: "queried_subject", status: "realized" },
+        { span_id: "C3:S3", quote: "Working Spitfire", item_id: "other_fighter", holder: "different_person", status: "realized" }
+      ],
+      equality_edges: [],
+      difference_edges: []
+    }, catalogs, "How many model kits did Caroline build?");
+    expect(kitAdmission.observations.map((o) => o.canonical_key)).toEqual([
+      "f-15-kit", "camaro-69", "f-15-kit", "spitfire-mk-v", "other-fighter"
+    ]);
+    expect(kitAdmission.observations[4]?.subject_match).toBe("false");
+    expect(kitAdmission.equality_edges).toHaveLength(1);
+    expect(kitAdmission.equality_edges[0]).toMatchObject({ left_observation_id: "obs-1", right_observation_id: "obs-3" });
+
+    // 2. session_logged vs explicit_or_deictic equality merge across >7d drops the earlier session_logged date so sole effective date is 2023-05-15
+    const tripAdmission = admitGroundingProposal({
+      contract: { task_kind: "open_qa", identity_sort: "event_episode", subject_requirement: "attributed_match" },
+      mentions: [
+        { span_id: "C4:S1", quote: "Recently got back from Yosemite.", item_id: "yosemite_solo_camping_trip", holder: "queried_subject", status: "realized", date_iso: "2023-04-20", date_basis: "session_logged" },
+        { span_id: "C5:S1", quote: "Got back from Yosemite today!", item_id: "yosemite_trip", holder: "queried_subject", status: "realized", date_iso: "2023-05-15", date_basis: "explicit_or_deictic" }
+      ],
+      equality_edges: [],
+      difference_edges: []
+    }, catalogs, "When did I visit Yosemite?");
+    expect(tripAdmission.equality_edges).toHaveLength(1);
+    const earlierTrip = tripAdmission.observations.find((o) => o.root_id === "r-trip-1");
+    const anchoredTrip = tripAdmission.observations.find((o) => o.root_id === "r-trip-2");
+    expect(earlierTrip?.canonical_key).toBe("yosemite-solo-camping-trip");
+    expect(anchoredTrip?.canonical_key).toBe("yosemite-solo-camping-trip");
+    expect(earlierTrip?.temporal_reading.kind).toBe("undated");
+    expect(earlierTrip?.effective_at_iso).toBeUndefined();
+    expect(anchoredTrip?.temporal_reading.kind).toBe("interval");
+    expect(anchoredTrip?.effective_at_iso).toContain("2023-05-15");
+
+    // 3. weekday_slot directive injection in runFocusedTaskEvidenceExtraction
+    const prompts: string[] = [];
+    await runFocusedTaskEvidenceExtraction({
+      question: "How many days a week do I do Zumba?",
+      responses: [{ results: [makeEvRow("r-zumba", "User: I do Zumba on Tuesdays and Thursdays.", "2023-05-01T10:00:00.000Z")] }],
+      convergedRootIds: new Set(["r-zumba"]),
+      workspaceId: "ws-qa",
+      chat: async (_sys, user) => {
+        if (!user.includes("spans:\n")) {
+          return JSON.stringify({ task_kind: "count", identity_sort: "weekday_slot", subject_requirement: "attributed_match", include_planned: false });
+        }
+        prompts.push(user);
+        return JSON.stringify({ mentions: [] });
+      }
+    });
+    expect(prompts[0]).toContain("weekday_slot directive:");
   });
 });

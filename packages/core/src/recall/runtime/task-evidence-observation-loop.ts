@@ -62,7 +62,13 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   pendingRequestDigest?: string;
 }>): TaskObservationLoopResult {
   const maybeTask = params.input.task_evidence;
-  if (maybeTask === undefined) return { index: params.initialIndex, execution_receipt: params.executionReceipt };
+  if (
+    maybeTask === undefined
+    || params.initialIndex.completeness.logical_index === "invalidated"
+    || params.input.authorized_scopes === undefined
+  ) {
+    return { index: params.initialIndex, execution_receipt: params.executionReceipt };
+  }
   const baseTask: RecallTaskEvidenceContext = maybeTask;
   const { input, initialIndex, cost, deliveryId, requestDigest, pendingRequestDigest } = params;
   const budget = deliveryBudgetOf(input);
@@ -179,7 +185,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     const stepBackup = captureCheckpoint();
     const stepOutcome = executeGapAction({
       input, gap: gap.legal_action, pool, budgetMaxTokens: budget.max_total_tokens,
-      memberIndex: currentSurface?.member_index, cost, finalizationReserve: session.finalization_reserve
+      memberIndex: currentSurface?.member_index, cost, finalizationReserve: session.finalization_reserve,
+      effectiveAsOf: initialIndex.as_of ?? input.as_of
     });
     if (stepOutcome.outcome === "resource_limited") {
       session = advanceTaskObservationSession(session, {
@@ -369,7 +376,13 @@ function queryContainerManifest(
   cost: RequestCostLedger,
   finalizationReserve: number
 ): ContainerInventoryManifest | undefined {
-  if (task.contract.declared_scope.scope_kind !== "frozen_authorized_subset" || input.readers.containerInventory === undefined) return undefined;
+  if (
+    task.contract.declared_scope.scope_kind !== "frozen_authorized_subset"
+    || input.readers.containerInventory === undefined
+    || input.authorized_scopes === undefined
+  ) {
+    return undefined;
+  }
   const available = availableLoopWork(input, cost, finalizationReserve);
   const snap = cost.snapshot();
   const availableBytes = Math.max(0, input.budget.memory_bytes - snap.native_bytes - snap.charged_retained_bytes);

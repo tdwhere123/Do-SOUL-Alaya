@@ -160,8 +160,10 @@ describe("ordinary acquisition allowance and field page accounting", () => {
     const gapCost = new RequestCostLedger();
     let seenFunding: string | undefined;
     let seenNomWork: number | undefined;
+    const sourceRootSpy = vi.fn(readers.sourceRoot!);
     const wrappedReaders = {
       ...readers,
+      sourceRoot: sourceRootSpy,
       nominateSources: (inp: Parameters<NonNullable<typeof readers.nominateSources>>[0]) => {
         seenFunding = inp.funding;
         seenNomWork = inp.budget.work_units;
@@ -183,7 +185,47 @@ describe("ordinary acquisition allowance and field page accounting", () => {
     expect(seenFunding).toBe("request");
     expect(seenNomWork).toBe(1);
     expect(gapCost.snapshot().phases.acquire?.budget_work ?? 0).toBeLessThanOrEqual(1);
-    expect(gapCost.totalBudgetWork() ?? 0).toBeLessThanOrEqual(1 + MEMORY_PAYLOAD_READ_RESERVE);
-    expect(gapRes.outcome).not.toBe("budget_exhausted");
+    expect(gapCost.totalBudgetWork() ?? 0).toBeLessThanOrEqual(1);
+    expect(gapRes.outcome).toBe("resource_limited");
+    expect(sourceRootSpy).not.toHaveBeenCalled();
+
+    const gapCost2 = new RequestCostLedger();
+    const lexicalReaders = createConditionalFieldObserverReaders(env.database, [], undefined, undefined, "allowance");
+    const sourceRootSpy2 = vi.fn(lexicalReaders.sourceRoot!);
+    const gapRes2 = env.database.connection.transaction(() => executeGapAction({
+      input: {
+        ...request,
+        readers: { ...lexicalReaders, sourceRoot: sourceRootSpy2 },
+        budget: { ...request.budget, work_units: 100 + MEMORY_PAYLOAD_READ_RESERVE + 2000, finalization_reserve: 100 }
+      } as unknown as Parameters<typeof executeGapAction>[0]["input"],
+      gap: { kind: "bridge_recall", query_hint: "needle", bridge_tokens: ["needle"] },
+      pool: { byRoot: new Map() },
+      budgetMaxTokens: 4096,
+      cost: gapCost2,
+      finalizationReserve: 100
+    }))();
+    expect(gapRes2.outcome).toBe("observed");
+    expect(gapRes2.addedRootIds.length).toBeGreaterThan(0);
+    expect(sourceRootSpy2).toHaveBeenCalled();
+    expect(quoteSpy).not.toHaveBeenCalled();
+  });
+
+  it("forwards resourceLimited from sourceRoots and adjacentSourceRoots under sub-minimum work or nativeByte limits", () => {
+    const { env, vector } = prepared();
+    const readers = createConditionalFieldObserverReaders(env.database, [], vector, undefined, "allowance");
+    const srPage = readers.sourceRoots!({
+      workspaceId: WORKSPACE, query: "needle", limit: 4, nativeLimit: 4, afterCursor: null, nativeByteLimit: 100
+    });
+    expect(srPage.resourceLimited).toBe(true);
+    const adjLowWork = readers.adjacentSourceRoots!({
+      workspaceId: WORKSPACE, rootId: "lexical", steps: 1, asOf: "2026-09-07T00:00:00.000Z",
+      byteLimit: 4096, workLimit: 0, authorizedScopes: ["project"]
+    });
+    expect(adjLowWork).toMatchObject({ rows: [], unavailable: false, resourceLimited: true });
+    const adjLowBytes = readers.adjacentSourceRoots!({
+      workspaceId: WORKSPACE, rootId: "lexical", steps: 1, asOf: "2026-09-07T00:00:00.000Z",
+      byteLimit: 4096, nativeByteLimit: 0, authorizedScopes: ["project"]
+    });
+    expect(adjLowBytes).toMatchObject({ rows: [], unavailable: false, resourceLimited: true });
   });
 });

@@ -32,6 +32,7 @@ type AdjacentWalkState = {
   remainingBytes: number;
   remainingWork: number;
   remainingNativeBytes: number;
+  resourceLimited: boolean;
 };
 
 type AdjacentWalkInput = Readonly<{
@@ -84,13 +85,14 @@ export function resolveAnchorScopeClass(
   anchorScopeClass?: string | null,
   onRead?: AdjacentReadReporter,
   allowance?: SourceRecordReadAllowance
-): Readonly<{ readonly ok: true; readonly scopeClass: string | null } | { readonly ok: false }> {
+): Readonly<{ readonly ok: true; readonly scopeClass: string | null } | { readonly ok: false; readonly resourceLimited?: boolean }> {
   if (anchorScopeClass !== undefined) {
     return { ok: true, scopeClass: anchorScopeClass };
   }
-  if (!canReadAdjacentHead(allowance)) return { ok: false };
+  if (!canReadAdjacentHead(allowance)) return { ok: false, resourceLimited: true };
   const anchorHead = readAdjacentSourceHead(records, workspaceId, rootId, onRead, allowance);
-  if (anchorHead === null || anchorHead.resourceLimited || anchorHead.record === null) {
+  if (anchorHead?.resourceLimited) return { ok: false, resourceLimited: true };
+  if (anchorHead === null || anchorHead.record === null) {
     return { ok: false };
   }
   return { ok: true, scopeClass: anchorHead.record.scope_class ?? null };
@@ -178,6 +180,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly anchorScopeClass?: string | null;
   readonly authorizedScopes?: readonly string[] | null;
   readonly onRead?: AdjacentReadReporter;
+  readonly onResourceLimited?: () => void;
   readonly allowance?: SourceRecordReadAllowance;
 }>): readonly AdjacentSourceRootEntry[] {
   const { relations, workspaceId, rootId, steps, asOf, remainingByteBudget } = input;
@@ -185,9 +188,14 @@ export function readAdjacentSourceRoots(input: Readonly<{
     seen: new Set<string>([rootId]),
     remainingBytes: Math.max(0, remainingByteBudget),
     remainingWork: input.allowance?.workLimit === undefined ? Infinity : Math.max(0, Math.trunc(input.allowance.workLimit)),
-    remainingNativeBytes: input.allowance?.nativeByteLimit === undefined ? Infinity : Math.max(0, Math.trunc(input.allowance.nativeByteLimit))
+    remainingNativeBytes: input.allowance?.nativeByteLimit === undefined ? Infinity : Math.max(0, Math.trunc(input.allowance.nativeByteLimit)),
+    resourceLimited: false
   };
-  if (relations === undefined || remainingByteBudget < 1 || state.remainingWork < 1) return [];
+  if (relations === undefined) return [];
+  if (remainingByteBudget < 1 || state.remainingWork < 1 || state.remainingNativeBytes < 1) {
+    input.onResourceLimited?.();
+    return [];
+  }
   const recordRead: AdjacentReadReporter = (read) => {
     state.remainingWork = Math.max(0, state.remainingWork - read.nativeVisits);
     state.remainingNativeBytes = Math.max(0, state.remainingNativeBytes - read.bytesRead);
@@ -197,7 +205,10 @@ export function readAdjacentSourceRoots(input: Readonly<{
     ...(Number.isFinite(state.remainingWork) ? { workLimit: state.remainingWork } : {}),
     ...(Number.isFinite(state.remainingNativeBytes) ? { nativeByteLimit: state.remainingNativeBytes } : {})
   });
-  if (!scopeResolution.ok) return [];
+  if (!scopeResolution.ok) {
+    if (scopeResolution.resourceLimited) input.onResourceLimited?.();
+    return [];
+  }
   if (input.authorizedScopes !== undefined) {
     if (scopeResolution.scopeClass === null) return [];
     if (input.authorizedScopes !== null && !input.authorizedScopes.includes(scopeResolution.scopeClass)) {
@@ -218,6 +229,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
   };
   const previous = walkAdjacentDirection(walkInput, "prev_round_in_session", steps, state).reverse();
   const next = walkAdjacentDirection(walkInput, "next_round_in_session", 0, state);
+  if (state.resourceLimited) input.onResourceLimited?.();
   return [...previous, ...next];
 }
 
@@ -307,14 +319,15 @@ function walkAdjacentDirection(
 ): AdjacentSourceRootEntry[] {
   const collected: AdjacentSourceRootEntry[] = [];
   let currentAnchor = input.rootId;
-  for (
-    let step = 1;
-    step <= input.steps &&
-    state.remainingBytes > 0 &&
-    state.remainingWork >= TARGET_OPEN_WORK_RESERVE + 5 &&
-    state.remainingNativeBytes >= TARGET_OPEN_NATIVE_BYTE_RESERVE + 512;
-    step += 1
-  ) {
+  for (let step = 1; step <= input.steps; step += 1) {
+    if (
+      state.remainingBytes <= 0 ||
+      state.remainingWork < TARGET_OPEN_WORK_RESERVE + 5 ||
+      state.remainingNativeBytes < TARGET_OPEN_NATIVE_BYTE_RESERVE + 512
+    ) {
+      state.resourceLimited = true;
+      break;
+    }
     const potentialSlots = (input.steps - step + 1) + trailingSlots;
     const turnBudget = Math.min(MAX_ADJACENT_BYTES_PER_TURN, state.remainingBytes,
       Math.max(1, Math.floor(state.remainingBytes / Math.max(1, potentialSlots))));
@@ -345,19 +358,24 @@ function walkAdjacentDirection(
         const visits = preflight?.nativeVisits ?? 1;
         const locatorBytes = Math.min(Math.max(128, Math.trunc(relByteBudget)), Math.max(128, visits * 256));
         input.onRead?.({ nativeVisits: visits, bytesRead: locatorBytes, rowVisits: preflight?.rowsRead ?? 0 });
+        state.resourceLimited = true;
         break;
       }
       throw error;
     }
+    let attestationLimited = false;
     const obs = selectUnambiguousAdjacentCandidate({
       workspaceId: input.workspaceId,
       read: page,
       direction: relation,
       sourceRootId: currentAnchor,
       asOf: input.asOf,
-      canAttestFallback: () =>
-        state.remainingWork >= TARGET_OPEN_WORK_RESERVE + 2 &&
-        state.remainingNativeBytes >= TARGET_OPEN_NATIVE_BYTE_RESERVE + 128,
+      canAttestFallback: () => {
+        const allowed = state.remainingWork >= TARGET_OPEN_WORK_RESERVE + 2 &&
+          state.remainingNativeBytes >= TARGET_OPEN_NATIVE_BYTE_RESERVE + 128;
+        if (!allowed) attestationLimited = true;
+        return allowed;
+      },
       hasConsecutiveHostSessionRounds: (src, tgt, dir) =>
         input.relations.hasConsecutiveHostSessionRounds(input.workspaceId, src, tgt, dir, (stats) => {
           input.onRead?.({
@@ -367,13 +385,17 @@ function walkAdjacentDirection(
           });
         })
     });
-    if (obs === null) break;
+    if (obs === null) {
+      if (attestationLimited) state.resourceLimited = true;
+      break;
+    }
     const candidateId = obs.targetObjectId;
     if (state.seen.has(candidateId)) break;
     if (
       state.remainingWork < TARGET_OPEN_WORK_RESERVE ||
       state.remainingNativeBytes < TARGET_OPEN_NATIVE_BYTE_RESERVE
     ) {
+      state.resourceLimited = true;
       break;
     }
     const verified = verifyEligibleAdjacentTarget({
@@ -391,7 +413,10 @@ function walkAdjacentDirection(
         ...(Number.isFinite(state.remainingNativeBytes) ? { nativeByteLimit: state.remainingNativeBytes } : {})
       }
     });
-    if (verified.status !== "eligible") break;
+    if (verified.status !== "eligible") {
+      if (verified.status === "budget_exhausted") state.resourceLimited = true;
+      break;
+    }
     state.remainingBytes = Math.max(0, state.remainingBytes - Buffer.byteLength(verified.row.content ?? "", "utf8"));
     state.seen.add(candidateId);
     currentAnchor = candidateId;
