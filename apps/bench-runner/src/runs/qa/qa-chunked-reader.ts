@@ -12,30 +12,22 @@ const FAST_PATH_MAX_PASSAGES = 16;
 const FAST_PATH_MAX_CONTEXT_CHARS = 12_000;
 const MAP_CHUNK_MAX_PASSAGES = 12;
 const MAP_CHUNK_MAX_CHARS = 9_000;
-const MAP_CHUNK_WITH_INDEX_MAX_CHARS = 10_500;
 const MAP_CONCURRENCY = 3;
 const MAX_PASSAGE_SLICE_CHARS = 10_000;
 const MAX_DISTILLED_CONTEXT_CHARS = 36_000;
+const MAX_SELECTED_PASSAGES = 24;
+const ANCHOR_COUNT = 3;
+const ANCHOR_SNIPPET_CHARS = 180;
+const MAX_ANCHOR_PREVIEW_CHARS = 600;
 const SHORT_TURN_MAX_CHARS = 600;
 
 const MAP_SYSTEM_UNIVERSAL = [
-  "Scan ONLY the supplied batch of [Memory k] passages (and optional [Member Index]) for ANY direct or indirect evidence bearing on Question (with Current date given).",
-  'Return ONE JSON object only with this exact schema: {"hits":[{"memory_num":number,"ref_label":string,"recorded":string,"holder":string,"quote":string,"note":string}]}. Return {"hits":[]} when nothing in this batch relates.',
-  "Maximize multi-hop recall:",
-  "(a) Extract every qualifying item and subtype (e.g., hikes, road trips, and camping trips all count as trips; bought, finished, and in-progress kits all count as kits; every tank, workout day, novel/page count, hobby, recipe made, pet, emotion, quote, and User food/meal/activity preference).",
-  "(b) Extract indirect bridge and presupposition clues: personal origins or home countries (even if mentioned via a family gift or keepsake), conference/venue dates (even if mentioned while reviewing), games/controllers/activities implying platform or status, and passages where a DIFFERENT person/speaker than the one asked about holds the queried process/item/attribute (record the true `holder` accurately).",
-  "(c) Check each memory's `recorded` timestamp/month as well as its body text (e.g., `recorded=2023-01-...` is a January event and `recorded=2023-05-...` is late-spring/summer planning even if the month name is not repeated in the body). Keep `quote` <= 35 verbatim words and `note` <= 20 words."
+  "Scan ONLY Memory batch for ANY [Memory k] passage containing direct or indirect evidence bearing on Question (with Current date and Anchor preview given for cross-hop context).",
+  'Return ONE JSON object only with this exact schema: {"memory_nums":[number]}. Return {"memory_nums":[]} when no passage in Memory batch relates.',
+  "List the integer k of EVERY [Memory k] in Memory batch containing direct OR indirect evidence for Question:",
+  "(a) Every qualifying item or subtype across sessions (trips/hikes/camping, kits, tanks, workout days, novels/page counts, hobbies, recipes made, events, pets, emotions, verbatim quotes, and User preferences).",
+  "(b) Cross-hop bridge clues matching entities, venues, conferences, or countries in Anchor preview (e.g., a conference's submission date mentioned while reviewing, or a speaker's home country mentioned via a gift), `recorded` date/month matches, games/gear implying console/status, and counterparty turns showing a different speaker holds a presupposed topic."
 ].join("\n");
-
-interface ParsedMapHit {
-  readonly memoryNum?: number;
-  readonly refLabel: string;
-  readonly recorded: string;
-  readonly holder: string;
-  readonly quote: string;
-  readonly note: string;
-  readonly order: number;
-}
 
 function formatPassageBlock(candidate: QaDeliveredCandidate, memoryNum: number): string {
   const parts = [`Memory ${memoryNum}`];
@@ -47,7 +39,15 @@ function formatPassageBlock(candidate: QaDeliveredCandidate, memoryNum: number):
   return `[${parts.join(" | ")}]\n${candidate.content.slice(0, MAX_PASSAGE_SLICE_CHARS)}`;
 }
 
-function partitionChunks(blocks: readonly string[], memberIndexText: string): string[] {
+function buildAnchorPreview(nonEmpty: readonly QaDeliveredCandidate[]): string {
+  const blocks = nonEmpty.slice(0, ANCHOR_COUNT).map((candidate, index) => {
+    const recorded = formatIsoWithUtcWeekday(candidate.eventDate) ?? "undated";
+    return `[Memory ${index + 1} | recorded=${recorded}]\n${candidate.content.slice(0, ANCHOR_SNIPPET_CHARS)}`;
+  });
+  return blocks.join("\n\n").slice(0, MAX_ANCHOR_PREVIEW_CHARS);
+}
+
+function partitionChunks(blocks: readonly string[]): string[] {
   const chunks: string[] = [];
   let current: string[] = [];
   let currentLen = 0;
@@ -62,14 +62,6 @@ function partitionChunks(blocks: readonly string[], memberIndexText: string): st
     current.push(block);
   }
   if (current.length > 0) chunks.push(current.join("\n\n"));
-  if (memberIndexText.length > 0) {
-    const lastIdx = chunks.length - 1;
-    if (lastIdx >= 0 && chunks[lastIdx]!.length + 2 + memberIndexText.length <= MAP_CHUNK_WITH_INDEX_MAX_CHARS) {
-      chunks[lastIdx] = `${chunks[lastIdx]!}\n\n${memberIndexText}`;
-    } else {
-      chunks.push(memberIndexText);
-    }
-  }
   return chunks;
 }
 
@@ -90,49 +82,55 @@ function parseJsonObjectLenient(rawReply: string): Record<string, unknown> | und
   return undefined;
 }
 
-function parseMapReply(rawReply: string, maxMemoryNum: number, orderOffset: number): ParsedMapHit[] {
+function asValidMemoryNum(raw: unknown, maxMemoryNum: number): number | undefined {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= maxMemoryNum ? raw : undefined;
+}
+
+/** Parse `{"memory_nums":[number]}` (or fallback `{"hits":[{"memory_num":number}]}`) into valid 1-based passage numbers. */
+export function parseMapSelectedNums(rawReply: string, maxMemoryNum: number): number[] {
   const parsed = parseJsonObjectLenient(rawReply);
-  if (parsed === undefined || !Array.isArray(parsed.hits)) return [];
-  const hits: ParsedMapHit[] = [];
-  for (const rawHit of parsed.hits) {
-    if (rawHit === null || typeof rawHit !== "object" || Array.isArray(rawHit)) continue;
-    const rec = rawHit as Record<string, unknown>;
-    const rawNum = rec.memory_num;
-    const memoryNum =
-      typeof rawNum === "number" && Number.isInteger(rawNum) && rawNum >= 1 && rawNum <= maxMemoryNum ? rawNum : undefined;
-    const str = (key: string): string => (typeof rec[key] === "string" ? (rec[key] as string).trim() : "");
-    const [refLabel, recorded, holder, quote, note] = [str("ref_label"), str("recorded"), str("holder"), str("quote"), str("note")];
-    const isIndexHit =
-      memoryNum === undefined && refLabel.length > 0 && (rawNum == null || rawNum === 0) && (note.length > 0 || quote.length > 0);
-    if (memoryNum === undefined && !isIndexHit) continue;
-    hits.push({
-      ...(memoryNum === undefined ? {} : { memoryNum }),
-      refLabel: refLabel.length > 0 ? refLabel : `M${memoryNum}`,
-      recorded,
-      holder,
-      quote,
-      note,
-      order: orderOffset + hits.length
-    });
+  if (parsed === undefined) return [];
+  const seen = new Set<number>();
+  const nums: number[] = [];
+  const addNum = (raw: unknown): void => {
+    const num = asValidMemoryNum(raw, maxMemoryNum);
+    if (num !== undefined && !seen.has(num)) {
+      seen.add(num);
+      nums.push(num);
+    }
+  };
+  if (Array.isArray(parsed.memory_nums)) {
+    for (const rawNum of parsed.memory_nums) addNum(rawNum);
   }
-  return hits;
+  if (nums.length === 0 && Array.isArray(parsed.hits)) {
+    for (const rawHit of parsed.hits) {
+      if (rawHit !== null && typeof rawHit === "object" && !Array.isArray(rawHit)) {
+        addNum((rawHit as Record<string, unknown>).memory_num);
+      }
+    }
+  }
+  return nums;
 }
 
 async function runMapChunks(
   chunks: readonly string[],
+  anchorPreview: string,
   questionDate: string,
   question: string,
   maxMemoryNum: number,
   chat: QaChatFn
-): Promise<ParsedMapHit[]> {
-  const perChunk: ParsedMapHit[][] = new Array(chunks.length);
+): Promise<number[]> {
+  const perChunk: number[][] = new Array(chunks.length);
   let nextIndex = 0;
   await Promise.all(
     Array.from({ length: Math.min(MAP_CONCURRENCY, chunks.length) }, async () => {
       while (nextIndex < chunks.length) {
         const idx = nextIndex++;
-        const prompt = `Current date: ${questionDate}\n\nQuestion: ${question}\n\nMemory batch:\n${chunks[idx]!}`;
-        perChunk[idx] = parseMapReply(await chat(MAP_SYSTEM_UNIVERSAL, prompt), maxMemoryNum, idx * 1_000);
+        const prompt =
+          `Current date: ${questionDate}\n\nQuestion: ${question}\n\n` +
+          `Anchor preview (top-ranked memories for multi-hop entity/venue/place bridging):\n${anchorPreview}\n\n` +
+          `Memory batch:\n${chunks[idx]!}`;
+        perChunk[idx] = parseMapSelectedNums(await chat(MAP_SYSTEM_UNIVERSAL, prompt), maxMemoryNum);
       }
     })
   );
@@ -147,37 +145,27 @@ function sessionPrefixOf(sessionId: string | null | undefined): string | undefin
   return match !== null ? match[1]! : trimmed;
 }
 
-function selectPassageNums(hits: readonly ParsedMapHit[], nonEmpty: readonly QaDeliveredCandidate[]): number[] {
-  const selected = new Set<number>();
-  for (const hit of hits) {
-    if (hit.memoryNum !== undefined) selected.add(hit.memoryNum);
-  }
-  for (const memoryNum of [...selected]) {
+function selectPassageNums(directNums: readonly number[], nonEmpty: readonly QaDeliveredCandidate[]): number[] {
+  const directSorted = [...new Set(directNums)].sort((a, b) => a - b);
+  const anchorNums = Array.from({ length: Math.min(ANCHOR_COUNT, nonEmpty.length) }, (_, idx) => idx + 1);
+  const neighborNums: number[] = [];
+  for (const memoryNum of directSorted) {
     const curr = nonEmpty[memoryNum - 1];
     const currPrefix = curr !== undefined && curr.content.length <= SHORT_TURN_MAX_CHARS ? sessionPrefixOf(curr.sessionId) : undefined;
     if (currPrefix === undefined) continue;
     for (const neighborNum of [memoryNum - 1, memoryNum + 1]) {
       const neighbor = nonEmpty[neighborNum - 1];
       if (neighbor !== undefined && neighbor.content.length <= SHORT_TURN_MAX_CHARS && sessionPrefixOf(neighbor.sessionId) === currPrefix) {
-        selected.add(neighborNum);
+        neighborNums.push(neighborNum);
       }
     }
   }
-  if (selected.size < 4) {
-    const target = Math.min(6, nonEmpty.length);
-    for (let num = 1; num <= nonEmpty.length && selected.size < target; num += 1) selected.add(num);
+  const capped = new Set<number>();
+  for (const num of [...directSorted, ...anchorNums, ...neighborNums]) {
+    if (capped.size >= MAX_SELECTED_PASSAGES) break;
+    capped.add(num);
   }
-  return [...selected];
-}
-
-function parseInstantSortKey(rawDate: string | undefined): string | undefined {
-  if (typeof rawDate !== "string") return undefined;
-  const trimmed = rawDate.trim();
-  if (trimmed.length === 0) return undefined;
-  const direct = normalizeObservationInstantToUtc(trimmed);
-  if (direct !== undefined) return direct;
-  const token = trimmed.split(/\s+/u)[0] ?? "";
-  return normalizeObservationInstantToUtc(token) ?? (/^\d{4}-\d{2}-\d{2}$/u.test(token) ? `${token}T00:00:00Z` : undefined);
+  return [...capped];
 }
 
 function compareInstantAsc(a: string | undefined, b: string | undefined): number {
@@ -187,22 +175,10 @@ function compareInstantAsc(a: string | undefined, b: string | undefined): number
 
 function renderDistilledContext(
   calcSection: string,
-  sortedHits: readonly ParsedMapHit[],
-  nonEmpty: readonly QaDeliveredCandidate[],
   blocks: readonly string[],
   selectedNumsSorted: readonly number[]
 ): string {
-  const hitLines = sortedHits.map((hit) => {
-    const candidate = hit.memoryNum !== undefined ? nonEmpty[hit.memoryNum - 1] : undefined;
-    const label = hit.memoryNum !== undefined ? `M${hit.memoryNum}` : hit.refLabel;
-    const recorded = hit.recorded.length > 0 ? hit.recorded : (formatIsoWithUtcWeekday(candidate?.eventDate) ?? "undated");
-    const speaker = typeof candidate?.speaker === "string" && candidate.speaker.length > 0 ? candidate.speaker : "unknown";
-    const holder = hit.holder.length > 0 ? hit.holder : speaker;
-    const quotePart = hit.quote.length > 0 ? ` ("${hit.quote}")` : "";
-    return `- [${label} | recorded=${recorded} | holder=${holder}]: ${hit.note.length > 0 ? hit.note : "relevant"}${quotePart}`;
-  });
-  let out = [...(calcSection.length > 0 ? [calcSection] : []), `[Candidate Evidence Map]\n${hitLines.join("\n")}`].join("\n\n");
-  if (out.length >= MAX_DISTILLED_CONTEXT_CHARS) return out.slice(0, MAX_DISTILLED_CONTEXT_CHARS);
+  let out = calcSection;
   let appended = 0;
   for (const memoryNum of selectedNumsSorted) {
     const block = blocks[memoryNum - 1];
@@ -218,13 +194,13 @@ function renderDistilledContext(
       break;
     }
   }
-  return out;
+  return out.length > MAX_DISTILLED_CONTEXT_CHARS ? out.slice(0, MAX_DISTILLED_CONTEXT_CHARS) : out;
 }
 
 /**
  * Build a distilled QA answer context: fast-paths small recall packs unchanged,
- * and runs a label-blind chunked Map-Reduce pass over large packs to prevent
- * single-pass attention occlusion.
+ * and runs a label-blind chunked Map-Reduce pass that selects pure verbatim
+ * passages in chronological order without synthetic summary paraphrases.
  */
 export async function buildDistilledQaAnswerContext(input: {
   readonly delivered: readonly QaDeliveredCandidate[];
@@ -240,31 +216,23 @@ export async function buildDistilledQaAnswerContext(input: {
     return fullReceipt;
   }
   const blocks = nonEmpty.map((candidate, index) => formatPassageBlock(candidate, index + 1));
-  const memberIndexText =
-    extras.memberIndex !== undefined && extras.memberIndex.length > 0
-      ? buildQaAnswerContextReceipt([], { memberIndex: extras.memberIndex }).context
-      : "";
-  const chunks = partitionChunks(blocks, memberIndexText);
+  const chunks = partitionChunks(blocks);
   if (chunks.length === 0) return fullReceipt;
-  const hits = await runMapChunks(chunks, input.questionDate, input.question, nonEmpty.length, input.chat);
-  if (hits.length === 0) return fullReceipt;
+  const anchorPreview = buildAnchorPreview(nonEmpty);
+  const directNums = await runMapChunks(chunks, anchorPreview, input.questionDate, input.question, nonEmpty.length, input.chat);
+  if (directNums.length === 0) return fullReceipt;
 
-  const eventUtc = (memoryNum: number | undefined): string | undefined => {
-    const d = memoryNum !== undefined ? nonEmpty[memoryNum - 1]?.eventDate : undefined;
+  const eventUtc = (memoryNum: number): string | undefined => {
+    const d = nonEmpty[memoryNum - 1]?.eventDate;
     return d !== undefined ? normalizeObservationInstantToUtc(d) : undefined;
   };
-  const selectedNumsSorted = selectPassageNums(hits, nonEmpty).sort(
+  const selectedNumsSorted = selectPassageNums(directNums, nonEmpty).sort(
     (a, b) => compareInstantAsc(eventUtc(a), eventUtc(b)) || a - b
   );
-  const sortedHits = [...hits].sort((a, b) => {
-    const cmp = compareInstantAsc(eventUtc(a.memoryNum) ?? parseInstantSortKey(a.recorded), eventUtc(b.memoryNum) ?? parseInstantSortKey(b.recorded));
-    if (cmp !== 0) return cmp;
-    return (a.memoryNum ?? Number.MAX_SAFE_INTEGER) - (b.memoryNum ?? Number.MAX_SAFE_INTEGER) || a.order - b.order;
-  });
   const calcSection =
     extras.calculation !== undefined ? buildQaAnswerContextReceipt([], { calculation: extras.calculation }).context : "";
   return {
-    context: renderDistilledContext(calcSection, sortedHits, nonEmpty, blocks, selectedNumsSorted),
+    context: renderDistilledContext(calcSection, blocks, selectedNumsSorted),
     exposures: fullReceipt.exposures,
     clipped: fullReceipt.clipped
   };

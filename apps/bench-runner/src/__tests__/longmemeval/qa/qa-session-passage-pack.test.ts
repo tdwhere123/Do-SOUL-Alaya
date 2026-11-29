@@ -149,7 +149,7 @@ describe("source_time strict priority and UTC weekday formatting", () => {
 });
 
 describe("2-round adaptive grounding and adjacent walk continuation", () => {
-  it("runs post-bridge <900B open_pointer, Round-2 unseen expand_adjacent_sources walk, and Pass-3 re-grounding", async () => {
+  it("runs 2-hop chained <900B next_round_in_session continuation, Round-2 unseen expand_adjacent_sources walk, and Pass-3 re-grounding", async () => {
     const initialRecall = {
       delivery_id: "del-init",
       results: [makePinnedRow("host-session:s1:r1", "Long initial note " + "x".repeat(950), {
@@ -183,15 +183,51 @@ describe("2-round adaptive grounding and adjacent walk continuation", () => {
       adjacent_context: [{
         relation: "next_round_in_session", step: 2,
         target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r11", source_version: "v1", content_digest: DIGEST_C },
-        content: "User: I named the screenplay Cedar Echoes.",
-        span: { content_start: 0, content_end: 42, retained_extent: "body", content_complete: true, original_complete: true },
+        content: "User: Almost done with the final scene.",
+        span: { content_start: 0, content_end: 39, retained_extent: "body", content_complete: true, original_complete: true },
         source_time: { kind: "known", at: "2023-06-02T10:04:00.000Z" }
       }]
     };
+    const openR11 = {
+      object_kind: "source_evidence",
+      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r11", source_version: "v1", content_digest: DIGEST_C },
+      content: { object_kind: "source_evidence", content: "User: Almost done with the final scene.", source_time: { kind: "known", at: "2023-06-02T10:04:00.000Z" }, span: { content_start: 0, content_end: 39, retained_extent: "body", content_complete: true, original_complete: true } },
+      adjacent_context: [{
+        relation: "next_round_in_session", step: 2,
+        target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r13", source_version: "v1", content_digest: DIGEST_A },
+        content: "User: Ready to pick a title now.",
+        span: { content_start: 0, content_end: 32, retained_extent: "body", content_complete: true, original_complete: true },
+        source_time: { kind: "known", at: "2023-06-02T10:06:00.000Z" }
+      }]
+    };
+    const openR13 = {
+      object_kind: "source_evidence",
+      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r13", source_version: "v1", content_digest: DIGEST_A },
+      content: { object_kind: "source_evidence", content: "User: Ready to pick a title now.", source_time: { kind: "known", at: "2023-06-02T10:06:00.000Z" }, span: { content_start: 0, content_end: 32, retained_extent: "body", content_complete: true, original_complete: true } },
+      adjacent_context: [{
+        relation: "next_round_in_session", step: 2,
+        target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r15", source_version: "v1", content_digest: DIGEST_B },
+        content: "User: I named the screenplay Cedar Echoes.",
+        span: { content_start: 0, content_end: 42, retained_extent: "body", content_complete: true, original_complete: true },
+        source_time: { kind: "known", at: "2023-06-02T10:08:00.000Z" }
+      }]
+    };
+    const openR15 = {
+      object_kind: "source_evidence",
+      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r15", source_version: "v1", content_digest: DIGEST_B },
+      content: { object_kind: "source_evidence", content: "User: I named the screenplay Cedar Echoes.", source_time: { kind: "known", at: "2023-06-02T10:08:00.000Z" }, span: { content_start: 0, content_end: 42, retained_extent: "body", content_complete: true, original_complete: true } },
+      adjacent_context: []
+    };
 
+    const openedRoots: string[] = [];
     const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
-      const rootId = (args.source_target as { root_id?: string } | undefined)?.root_id;
-      return rootId === "host-session:s2:r9" ? openR9 : openR7;
+      const rootId = (args.source_target as { root_id?: string } | undefined)?.root_id ?? "";
+      openedRoots.push(rootId);
+      if (rootId === "host-session:s2:r9") return openR9;
+      if (rootId === "host-session:s2:r11") return openR11;
+      if (rootId === "host-session:s2:r13") return openR13;
+      if (rootId === "host-session:s2:r15") return openR15;
+      return openR7;
     });
     const runBridgeRecall = vi.fn(async ({ query }: { readonly query: string }) =>
       query === "screenplay title" ? bridgeResp : { results: [] }
@@ -217,20 +253,20 @@ describe("2-round adaptive grounding and adjacent walk continuation", () => {
           });
         }
         if (chatPass === 2) {
-          const r9Match = /\[(C\d+:S\d+)\s*\|\s*src=(\d+)[^\]]*\]:\s*User: Let's keep going on the third act\./u.exec(user);
+          const r13Match = /\[(C\d+:S\d+)\s*\|\s*src=(\d+)[^\]]*\]:\s*User: Ready to pick a title now\./u.exec(user);
           return JSON.stringify({
             contract: { task_kind: "open_qa" },
             bridge_queries: ["screenplay title", "Cedar screenplay"],
-            expand_adjacent_sources: [Number(r9Match?.[2] ?? 3)],
+            expand_adjacent_sources: [Number(r13Match?.[2] ?? 5)],
             mentions: [], equality_edges: [], difference_edges: []
           });
         }
-        const r11Match = /\[(C\d+:S\d+)\s*\|\s*src=\d+[^\]]*\]:\s*User: I named the screenplay Cedar Echoes\./u.exec(user);
+        const r15Match = /\[(C\d+:S\d+)\s*\|\s*src=\d+[^\]]*\]:\s*User: I named the screenplay Cedar Echoes\./u.exec(user);
         return JSON.stringify({
           contract: { task_kind: "open_qa" },
           mentions: [{
             observation_id: "obs-title",
-            span_id: r11Match?.[1] ?? "",
+            span_id: r15Match?.[1] ?? "",
             verbatim_text: "Cedar Echoes",
             binding_key: "screenplay-title"
           }],
@@ -241,9 +277,16 @@ describe("2-round adaptive grounding and adjacent walk continuation", () => {
 
     expect(chatPass).toBe(3);
     expect(runBridgeRecall).toHaveBeenCalledTimes(2);
-    expect(runOpenPointer).toHaveBeenCalledTimes(2);
-    expect(grounded.admittedObservations.map((o) => o.root_id)).toEqual(["host-session:s2:r11"]);
-    expect(grounded.roundBreakdown.pointerResponses).toHaveLength(2);
+    expect(runOpenPointer).toHaveBeenCalledTimes(5);
+    expect(openedRoots).toEqual([
+      "host-session:s2:r7",
+      "host-session:s2:r9",
+      "host-session:s2:r11",
+      "host-session:s2:r13",
+      "host-session:s2:r15"
+    ]);
+    expect(grounded.admittedObservations.map((o) => o.root_id)).toEqual(["host-session:s2:r15"]);
+    expect(grounded.roundBreakdown.pointerResponses).toHaveLength(5);
     expect(grounded.roundBreakdown.bridgeResponses).toHaveLength(2);
   });
 });

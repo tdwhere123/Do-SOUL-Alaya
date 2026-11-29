@@ -7,7 +7,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import {
-  asPublicRecord, collectDirectoryRows, collectResponseRows, publicRecallContentText,
+  asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectResponseRows, publicRecallContentText,
   recallOffersTaskEvidenceSurface, rowHasSourceEvidencePin, sourceTargetOf
 } from "./qa-public-recall.js";
 import { admitGroundingProposal, buildCallerTaskEvidence } from "./qa-task-evidence-admission.js";
@@ -181,7 +181,16 @@ async function runAcquisitionRound(
   const postResps = limits.postBridgeAutoShort > 0 && bridgeResps.length > 0
     ? await runBatch(buildPostBridgeShortRequests(bridgeResps, state.openedAdjacentRoots, limits.postBridgeAutoShort), state.pointerResponses, input.runOpenPointer)
     : [];
-  return [...openResps, ...bridgeResps, ...postResps];
+  const contResps: unknown[] = [];
+  let frontier: unknown[] = [...openResps, ...postResps];
+  const continuationHops = limits.autoShort ? 2 : 1;
+  for (let hop = 0; hop < continuationHops && frontier.length > 0; hop += 1) {
+    const contReqs = buildContinuationShortRequests(frontier, state.openedAdjacentRoots, 2);
+    if (contReqs.length === 0) break;
+    frontier = await runBatch(contReqs, state.pointerResponses, input.runOpenPointer);
+    contResps.push(...frontier);
+  }
+  return [...openResps, ...bridgeResps, ...postResps, ...contResps];
 }
 
 async function runBatch<TArg>(argsList: readonly TArg[], sink: unknown[], fn: ((arg: TArg) => Promise<unknown>) | undefined): Promise<unknown[]> {
@@ -276,6 +285,18 @@ function buildOpenPointerRequests(
   return requests;
 }
 
+function shortAdjacentOpenRequest(row: Record<string, unknown>, openedAdjacentRoots: Set<string>): Record<string, unknown> | undefined {
+  if (row.payload_available === false || !rowHasSourceEvidencePin(row)) return undefined;
+  const text = publicRecallContentText(row);
+  if (text.length === 0 || Buffer.byteLength(text, "utf8") >= 900) return undefined;
+  const target = sourceTargetOf(row), strictTarget = target === undefined ? undefined : toStrictSourceOpenTarget(target);
+  if (strictTarget === undefined) return undefined;
+  const rootId = String(strictTarget.root_id);
+  if (openedAdjacentRoots.has(rootId)) return undefined;
+  openedAdjacentRoots.add(rootId);
+  return { source_target: strictTarget, adjacent_turns: 2 };
+}
+
 function buildPostBridgeShortRequests(bridgeResponses: readonly unknown[], openedAdjacentRoots: Set<string>, limit: number): Record<string, unknown>[] {
   const rowLists = bridgeResponses.map((resp) => collectResponseRows(resp));
   const maxLen = rowLists.reduce((max, list) => Math.max(max, list.length), 0);
@@ -284,16 +305,25 @@ function buildPostBridgeShortRequests(bridgeResponses: readonly unknown[], opene
     for (const rows of rowLists) {
       if (requests.length >= limit) break;
       const row = rows[rowIdx];
-      if (row === undefined || row.payload_available === false || !rowHasSourceEvidencePin(row)) continue;
-      const text = publicRecallContentText(row);
-      if (text.length === 0 || Buffer.byteLength(text, "utf8") >= 900) continue;
-      const target = sourceTargetOf(row), strictTarget = target === undefined ? undefined : toStrictSourceOpenTarget(target);
-      if (strictTarget === undefined) continue;
-      const rootId = String(strictTarget.root_id);
-      if (openedAdjacentRoots.has(rootId)) continue;
-      openedAdjacentRoots.add(rootId);
-      requests.push({ source_target: strictTarget, adjacent_turns: 2 });
+      if (row === undefined) continue;
+      const req = shortAdjacentOpenRequest(row, openedAdjacentRoots);
+      if (req !== undefined) requests.push(req);
     }
+  }
+  return requests;
+}
+
+function buildContinuationShortRequests(pointerResponses: readonly unknown[], openedAdjacentRoots: Set<string>, limit: number): Record<string, unknown>[] {
+  const requests: Record<string, unknown>[] = [];
+  for (const resp of pointerResponses) {
+    if (requests.length >= limit) break;
+    const rows = collectOpenPointerRows(resp);
+    const centerText = rows[0] === undefined ? "" : publicRecallContentText(rows[0]);
+    if (centerText.length === 0 || Buffer.byteLength(centerText, "utf8") >= 900) continue;
+    const nextStep2 = rows.slice(1).find((row) => row.relation === "next_round_in_session" && row.step === 2);
+    if (nextStep2 === undefined) continue;
+    const req = shortAdjacentOpenRequest(nextStep2, openedAdjacentRoots);
+    if (req !== undefined) requests.push(req);
   }
   return requests;
 }

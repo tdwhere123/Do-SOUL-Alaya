@@ -360,7 +360,7 @@ describe("chunked map-reduce reader", () => {
     expect(verdict.contextExposure).toHaveLength(16);
   });
 
-  it("runs bounded Map calls and chronologically orders distilled Reduce context across 25 passages", async () => {
+  it("runs bounded Map calls with Anchor preview and emits pure verbatim chronological Reduce context across 25 passages", async () => {
     const largePassages = Array.from({ length: 25 }, (_, idx) => {
       const num = idx + 1;
       if (num === 2) {
@@ -396,28 +396,10 @@ describe("chunked map-reduce reader", () => {
         return JSON.stringify({ final_answer: "Oil painting in January, watercolor brushes in May." });
       }
       if (user.includes("Memory batch:")) {
-        const hits: Record<string, unknown>[] = [];
-        if (user.includes("[Memory 2 |")) {
-          hits.push({
-            memory_num: 2,
-            ref_label: "M2",
-            recorded: "2023-05-08T10:00:00.000Z (2023-05-08 Mon)",
-            holder: "user",
-            quote: "User bought watercolor brushes in May.",
-            note: "Bought watercolor brushes"
-          });
-        }
-        if (user.includes("[Memory 23 |")) {
-          hits.push({
-            memory_num: 23,
-            ref_label: "M23",
-            recorded: "2023-01-10T10:00:00.000Z (2023-01-10 Tue)",
-            holder: "user",
-            quote: "User started oil painting in January.",
-            note: "Started oil painting"
-          });
-        }
-        return JSON.stringify({ hits });
+        const memoryNums: number[] = [];
+        if (user.includes("\n[Memory 2 |")) memoryNums.push(2);
+        if (user.includes("\n[Memory 23 |")) memoryNums.push(23);
+        return JSON.stringify({ memory_nums: memoryNums });
       }
       return "yes";
     };
@@ -430,7 +412,8 @@ describe("chunked map-reduce reader", () => {
         question: "What painting activities did I do?",
         questionDate: "2023-06-01",
         goldAnswer: "Oil painting and watercolor brushes",
-        delivered: largePassages
+        delivered: largePassages,
+        memberIndex: [{ label: "R14", date: "2023-01-10", line: "Synthetic index line" }]
       },
       chat
     );
@@ -438,20 +421,40 @@ describe("chunked map-reduce reader", () => {
     const mapCalls = calls.filter((c) => c.user.includes("Memory batch:"));
     const reduceCalls = calls.filter((c) => c.system === ANSWER_SYSTEM_UNIVERSAL);
     expect(mapCalls).toHaveLength(3);
+    for (const mapCall of mapCalls) {
+      expect(mapCall.user).toContain("Anchor preview (top-ranked memories for multi-hop entity/venue/place bridging):");
+      expect(mapCall.user).toContain("User bought watercolor brushes in May.");
+      expect(mapCall.user).not.toContain("[Member Index]");
+    }
     expect(reduceCalls).toHaveLength(1);
     expect(calls).toHaveLength(5);
 
     const reduceUser = reduceCalls[0]!.user;
-    expect(reduceUser).toContain("[Candidate Evidence Map]");
+    expect(reduceUser).not.toContain("[Candidate Evidence Map]");
+    expect(reduceUser).not.toContain("[Member Index]");
     expect(reduceUser).toContain("User started oil painting in January.");
     expect(reduceUser).toContain("User bought watercolor brushes in May.");
-    expect(reduceUser.indexOf("[M23 |")).toBeLessThan(reduceUser.indexOf("[M2 |"));
-    expect(reduceUser.indexOf("[Memory 23 |")).toBeLessThan(reduceUser.indexOf("[Memory 2 |"));
+    expect(reduceUser.indexOf("[Memory 23 |")).toBeLessThan(reduceUser.indexOf("[Memory 1 |"));
+    expect(reduceUser.indexOf("[Memory 1 |")).toBeLessThan(reduceUser.indexOf("[Memory 2 |"));
     expect(verdict.contextExposure).toHaveLength(25);
     expect(verdict.correct).toBe(true);
+
+    const fallbackHitsChat = fakeChat([
+      JSON.stringify({ hits: [{ memory_num: 2 }] }),
+      JSON.stringify({ hits: [{ memory_num: 23 }] }),
+      JSON.stringify({ hits: [] })
+    ]);
+    const fallbackResult = await buildDistilledQaAnswerContext({
+      delivered: largePassages,
+      question: "What painting activities did I do?",
+      questionDate: "2023-06-01",
+      chat: fallbackHitsChat.chat
+    });
+    expect(fallbackResult.context).not.toContain("[Candidate Evidence Map]");
+    expect(fallbackResult.context.indexOf("[Memory 23 |")).toBeLessThan(fallbackResult.context.indexOf("[Memory 2 |"));
   });
 
-  it("falls back safely to fullReceipt when Map replies return empty hits or malformed text", async () => {
+  it("falls back safely to fullReceipt when Map replies return empty memory_nums or malformed text", async () => {
     const passages = Array.from({ length: 20 }, (_, idx) => ({
       objectId: `fb-${idx + 1}`,
       content: `Fallback passage ${idx + 1}`,
@@ -460,7 +463,7 @@ describe("chunked map-reduce reader", () => {
     }));
     const fullReceipt = buildQaAnswerContextReceipt(passages);
 
-    const emptyHitsChat = fakeChat([JSON.stringify({ hits: [] }), JSON.stringify({ hits: [] })]);
+    const emptyHitsChat = fakeChat([JSON.stringify({ memory_nums: [] }), JSON.stringify({ memory_nums: [] })]);
     const emptyResult = await buildDistilledQaAnswerContext({
       delivered: passages,
       question: "Anything?",
