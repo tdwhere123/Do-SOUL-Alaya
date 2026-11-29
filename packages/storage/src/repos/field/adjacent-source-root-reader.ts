@@ -352,6 +352,10 @@ function walkAdjacentDirection(
       for (const stats of batchReads) {
         input.onRead?.({ nativeVisits: stats.nativeVisits, bytesRead: stats.nativeBytes, rowVisits: stats.rowsRead });
       }
+      if (page?.truncated === true && limitPerPair < RELATION_READ_LIMIT) {
+        state.resourceLimited = true;
+        break;
+      }
     } catch (error) {
       if (error instanceof StorageError && error.code === "RESOURCE_LIMIT") {
         const preflight = batchReads[0];

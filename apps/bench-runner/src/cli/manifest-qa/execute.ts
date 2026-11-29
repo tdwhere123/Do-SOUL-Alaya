@@ -316,6 +316,7 @@ async function evaluateItem(
     converged.candidates.map((c) => c.content)
   );
   const calculation = mergeCumulativeCalculation(baseExtras.calculation, grounded, focused, packed.deliveredIntervals);
+  const confirmedCount = (asPublicRecord(calculation?.evidence_synthesis)?.confirmed_component_count as number | undefined) ?? 0;
   const readerCalculation = calculation?.scope_status === "exhausted_under_contract"
     ? calculation
     : calculation?.evidence_synthesis !== undefined
@@ -323,6 +324,9 @@ async function evaluateItem(
           scope_status: calculation.scope_status ?? "open",
           semantic_status: calculation.semantic_status ?? "partial_with_bounds",
           conditional_on_extraction: true,
+          ...(calculation.observed_count_bounds !== undefined && confirmedCount > 0
+            ? { observed_count_bounds: calculation.observed_count_bounds }
+            : {}),
           evidence_synthesis: calculation.evidence_synthesis
         }
       : undefined;

@@ -1064,4 +1064,53 @@ describe("chunked map-reduce reader", () => {
     expect(distilled.context).toContain("[Member Index]");
     expect(distilled.context).toContain("[R19 | recorded=2023-05-01] 4 years, since I moved from my home country");
   });
+
+  it("emits distinct_count for recurrence_slot weekdays, appends <=900-char [Verified Synthesis Recap] after [Member Index] on >4000-char contexts, and exposes evidence_ledger schema", () => {
+    const longFiller = "Detailed conversation turn padding about weekly schedule and events. ".repeat(75);
+    const receipt = buildQaAnswerContextReceipt(
+      [{ objectId: "p-long", content: longFiller, eventDate: "2023-05-10T10:00:00.000Z" }],
+      {
+        memberIndex: [{ label: "R01", date: "2023-05-10", line: "Yoga on Tuesday, Wednesday, Thursday, Saturday" }],
+        calculation: {
+          scope_status: "open",
+          semantic_status: "partial_with_bounds",
+          evidence_synthesis: {
+            confirmed_component_count: 4,
+            candidate_unknown_component_count: 0,
+            identity_quotient: {
+              sort: "recurrence_slot",
+              observed_count_range: [4, 4],
+              witnessed: [
+                { key: "2", observation_ids: ["o1"] },
+                { key: "3", observation_ids: ["o2"] },
+                { key: "4", observation_ids: ["o3"] },
+                { key: "6", observation_ids: ["o4"] }
+              ]
+            },
+            confirmed_components: [
+              { component_id: "c1", canonical_key: "yoga-class-wednesday", representative_quote: "I have yoga on Wednesday mornings as well as Tuesday, Thursday, and Saturday." }
+            ]
+          }
+        }
+      }
+    );
+    expect(receipt.context.indexOf("[Public calculation]")).toBe(0);
+    expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=recurrence_slot range=[4, 4] distinct_count=4 witnessed=[2, 3, 4, 6]");
+    const memberIdx = receipt.context.indexOf("[Member Index]");
+    const recapIdx = receipt.context.indexOf("[Verified Synthesis Recap]");
+    expect(memberIdx).toBeGreaterThan(0);
+    expect(recapIdx).toBeGreaterThan(memberIdx);
+    const recapBlock = receipt.context.slice(recapIdx);
+    expect(recapBlock.length).toBeLessThanOrEqual(900);
+    expect(recapBlock).toContain("distinct_count=4");
+    expect(recapBlock).toContain("yoga-class-wednesday");
+
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"evidence_ledger":[string],"reasoning":string,"must_abstain":boolean,"final_answer":string}');
+    expect(extractReaderFinalAnswer(JSON.stringify({
+      evidence_ledger: ["identity_quotient distinct_count=4 witnessed=[2, 3, 4, 6]"],
+      reasoning: "4 distinct weekdays",
+      must_abstain: false,
+      final_answer: "4 days a week"
+    }))).toBe("4 days a week");
+  });
 });

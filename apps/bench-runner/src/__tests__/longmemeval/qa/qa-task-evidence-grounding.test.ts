@@ -1543,4 +1543,64 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     });
     expect(prompts[0]).toContain("weekday_slot directive:");
   });
+
+  it("admits shared_or_world_fact and in_progress, passes target_category to chunks, and merges approximated YYYY-MM-01 with specific non-1st dates", async () => {
+    const makeEvRow = (id: string, text: string, recordedAt: string) => ({
+      object_kind: "source_evidence", payload_available: true, content_preview: text, speaker: "user",
+      source_time: { kind: "known", at: recordedAt },
+      target: {
+        kind: "source_evidence", workspace_id: "ws-qa", root_kind: "source_record", root_id: id,
+        source_version: "v1", content_digest: DIGEST, evidence_object_id: null,
+        span: { content_start: 0, content_end: Buffer.byteLength(text, "utf8"), content_complete: true, original_complete: true }
+      }
+    });
+    const catalogs = extractFocusedCatalogsForRoots([{
+      results: [
+        makeEvRow("r-acl", "User: I'm reviewing for ACL, and their submission date was February 1st.", "2023-05-10T10:00:00.000Z"),
+        makeEvRow("r-tiger", "User: I started working on a diorama featuring a 1/16 scale German Tiger I tank.", "2023-05-12T10:00:00.000Z"),
+        makeEvRow("r-yos-1", "User: I recently got back from a solo camping trip to Yosemite.", "2023-04-20T10:00:00.000Z"),
+        makeEvRow("r-yos-2", "User: Got back from Yosemite on May 15!", "2023-05-16T10:00:00.000Z")
+      ]
+    }], "ws-qa", new Set(["r-acl", "r-tiger", "r-yos-1", "r-yos-2"]));
+
+    const mixedAdmission = admitGroundingProposal({
+      contract: { task_kind: "open_qa", identity_sort: "event_episode", subject_requirement: "attributed_match", include_planned: false },
+      mentions: [
+        { span_id: "C1:S1", quote: "their submission date was February 1st", item_id: "acl-submission-date", holder: "shared_or_world_fact", status: "realized", date_iso: "2023-02-01", date_basis: "explicit_or_deictic" },
+        { span_id: "C2:S1", quote: "1/16 scale German Tiger I tank", item_id: "1-16-german-tiger-i", holder: "queried_subject", status: "in_progress" },
+        { span_id: "C3:S1", quote: "solo camping trip to Yosemite", item_id: "yosemite-camping-trip", holder: "queried_subject", status: "realized", date_iso: "2023-04-01", date_basis: "explicit_or_deictic" },
+        { span_id: "C4:S1", quote: "Got back from Yosemite on May 15!", item_id: "yosemite", holder: "queried_subject", status: "realized", date_iso: "2023-05-15", date_basis: "explicit_or_deictic" }
+      ],
+      equality_edges: [],
+      difference_edges: []
+    }, catalogs, "When did I visit Yosemite?");
+
+    const aclObs = mixedAdmission.observations.find((o) => o.root_id === "r-acl");
+    const tigerObs = mixedAdmission.observations.find((o) => o.root_id === "r-tiger");
+    const yos1 = mixedAdmission.observations.find((o) => o.root_id === "r-yos-1");
+    const yos2 = mixedAdmission.observations.find((o) => o.root_id === "r-yos-2");
+    expect(aclObs?.subject_match).toBe("true");
+    expect(tigerObs?.realization_state).toBe("realized_current");
+    expect(mixedAdmission.equality_edges).toHaveLength(1);
+    expect(yos1?.temporal_reading.kind).toBe("undated");
+    expect(yos1?.effective_at_iso).toBeUndefined();
+    expect(yos2?.temporal_reading.kind).toBe("interval");
+    expect(yos2?.effective_at_iso).toContain("2023-05-15");
+
+    const chunkPrompts: string[] = [];
+    await runFocusedTaskEvidenceExtraction({
+      question: "How many model kits have I worked on or bought?",
+      responses: [{ results: [makeEvRow("r-t", "User: Working on a Tiger I tank.", "2023-05-12T10:00:00.000Z")] }],
+      convergedRootIds: new Set(["r-t"]),
+      workspaceId: "ws-qa",
+      chat: async (_sys, user) => {
+        if (!user.includes("spans:\n")) {
+          return JSON.stringify({ task_kind: "count", target_category: "model kit worked on or bought", identity_sort: "entity", subject_requirement: "attributed_match", include_planned: false });
+        }
+        chunkPrompts.push(user);
+        return JSON.stringify({ mentions: [] });
+      }
+    });
+    expect(chunkPrompts[0]).toContain('"target_category":"model kit worked on or bought"');
+  });
 });

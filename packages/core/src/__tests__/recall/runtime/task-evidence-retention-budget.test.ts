@@ -649,7 +649,7 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
     expect(dirRes.outcome).toBe("read_failed");
     expect(dirCost.snapshot().native_bytes).toBe(200);
 
-    // 2. Partial bridge hydration hitResourceLimit (target 1 hydrated, target 2 resourceLimited) -> budget_exhausted, unsettled action, pool rolled back, incurred cost preserved
+    // 2. Partial bridge hydration hitResourceLimit (target 1 hydrated, target 2 resourceLimited) -> budget_exhausted, unsettled action, page_budget=1 retains seedRec, incurred cost preserved
     const partialCost = new RequestCostLedger();
     const partialLoop = runTaskEvidenceObservationLoop({
       input: makeLoopInput({

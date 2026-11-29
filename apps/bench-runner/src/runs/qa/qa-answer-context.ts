@@ -158,10 +158,9 @@ function appendIdentityQuotientLines(lines: string[], rawIq: unknown): void {
   const iq = asRecord(rawIq);
   if (iq === undefined) return;
   const range = Array.isArray(iq.observed_count_range) ? iq.observed_count_range : [];
-  const witnessed = Array.isArray(iq.witnessed)
-    ? iq.witnessed.flatMap((w) => { const wr = asRecord(w); return typeof wr?.key === "string" ? [wr.key] : []; }).join(", ")
-    : "";
-  lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}] witnessed=[${witnessed}]`);
+  const keys = Array.isArray(iq.witnessed) ? iq.witnessed.flatMap((w) => { const wr = asRecord(w); return typeof wr?.key === "string" ? [wr.key] : []; }) : [];
+  const distinctPart = iq.sort === "recurrence_slot" && keys.some((k) => /^[1-7]$/u.test(k)) && range[0] !== undefined ? ` distinct_count=${String(range[0])}` : "";
+  lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}]${distinctPart} witnessed=[${keys.join(", ")}]`);
 }
 
 function formatMeasurePart(rawMeasure: unknown): string {
@@ -191,30 +190,28 @@ function appendConfirmedComponentLines(lines: string[], rawComponents: unknown):
   }
 }
 
+function collectCandidateMeasureSums(rawCandidates: unknown): string[] {
+  if (!Array.isArray(rawCandidates)) return [];
+  const byUnit = new Map<string, Array<{ key: string; value: number }>>();
+  for (const rawItem of rawCandidates) {
+    const item = asRecord(rawItem), m = item === undefined ? undefined : asRecord(item.measure);
+    if (m === undefined || typeof m.value !== "number" || !Number.isFinite(m.value) || typeof m.unit !== "string" || m.unit.trim().length === 0 || m.kind === "intensive") continue;
+    const unit = m.unit.trim().toLowerCase(), bucket = byUnit.get(unit) ?? [];
+    bucket.push({ key: String(item!.canonical_key ?? item!.component_id ?? ""), value: m.value });
+    byUnit.set(unit, bucket);
+  }
+  return [...byUnit].filter(([, t]) => t.length >= 2).map(([u, t]) =>
+    `evidence_synthesis.candidate_measure_sum=${t.reduce((a, x) => a + x.value, 0)} ${u} (terms=[${t.map((x) => `${x.key}=${x.value}`).join(", ")}])`);
+}
+
 function appendCandidateComponentLines(lines: string[], rawCandidates: unknown, confirmedCount: unknown): void {
   if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) return;
   lines.push("evidence_synthesis.candidate_components:");
-  const byUnit = new Map<string, Array<{ key: string; value: number }>>();
-  for (const [idx, rawItem] of rawCandidates.entries()) {
+  for (const rawItem of rawCandidates.slice(0, 12)) {
     const item = asRecord(rawItem);
-    if (item === undefined) continue;
-    if (idx < 12) lines.push(formatComponentLine(item, true));
-    const m = asRecord(item.measure);
-    if (m !== undefined && typeof m.value === "number" && Number.isFinite(m.value)
-      && typeof m.unit === "string" && m.unit.trim().length > 0 && m.kind !== "intensive") {
-      const unit = m.unit.trim().toLowerCase();
-      const bucket = byUnit.get(unit) ?? [];
-      bucket.push({ key: String(item.canonical_key ?? item.component_id ?? ""), value: m.value });
-      byUnit.set(unit, bucket);
-    }
+    if (item !== undefined) lines.push(formatComponentLine(item, true));
   }
-  if (confirmedCount === 0) {
-    for (const [unit, terms] of byUnit) {
-      if (terms.length < 2) continue;
-      const sum = terms.reduce((acc, t) => acc + t.value, 0);
-      lines.push(`evidence_synthesis.candidate_measure_sum=${sum} ${unit} (terms=[${terms.map((t) => `${t.key}=${t.value}`).join(", ")}])`);
-    }
-  }
+  if (confirmedCount === 0) lines.push(...collectCandidateMeasureSums(rawCandidates));
 }
 
 function appendRelationalJoinLines(lines: string[], rawJoin: unknown, rawComponents: unknown): void {
@@ -253,38 +250,29 @@ function appendExtensiveSumLines(lines: string[], rec: Record<string, unknown>):
       const s = asRecord(rawSum);
       if (s === undefined) continue;
       const stateKey = typeof s.state_key === "string" ? ` (${s.state_key})` : "";
-      const terms = Array.isArray(s.terms) ? s.terms.flatMap((t) => {
-        const tr = asRecord(t);
-        return tr === undefined ? [] : [`${String(tr.canonical_key ?? tr.component_id ?? "")}=${String(tr.value ?? "")}`];
-      }).join(", ") : "";
+      const terms = Array.isArray(s.terms) ? s.terms.flatMap((t) => { const tr = asRecord(t); return tr ? [`${String(tr.canonical_key ?? tr.component_id ?? "")}=${String(tr.value ?? "")}`] : []; }).join(", ") : "";
       lines.push(`  - ${String(s.unit ?? "")}${stateKey}: total=${String(s.total ?? "null")} bounds=[${String(s.lower_bound ?? "")}, ${String(s.upper_bound ?? "")}]${terms.length > 0 ? ` terms=[${terms}]` : ""}`);
     }
   }
   if (typeof rec.numeric_component_sum === "number") lines.push(`evidence_synthesis.numeric_component_sum=${rec.numeric_component_sum}`);
   if (Array.isArray(rec.numeric_component_terms) && rec.numeric_component_terms.length > 0) {
-    const terms = rec.numeric_component_terms.flatMap((t) => {
-      const tr = asRecord(t);
-      return tr === undefined ? [] : [`${String(tr.canonical_key ?? "")}=${String(tr.value ?? "")}`];
-    }).join(", ");
+    const terms = rec.numeric_component_terms.flatMap((t) => { const tr = asRecord(t); return tr ? [`${String(tr.canonical_key ?? "")}=${String(tr.value ?? "")}`] : []; }).join(", ");
     if (terms.length > 0) lines.push(`evidence_synthesis.numeric_component_terms=[${terms}]`);
   }
 }
 
 function appendTimelineLines(lines: string[], timeline: unknown, confirmedComponents?: unknown): void {
   if (!Array.isArray(timeline) || timeline.length === 0) return;
-  const hasExplicitTimelineInterval = timeline.some((raw) => asRecord(asRecord(raw)?.resolved_interval) !== undefined);
-  const datedCount = Array.isArray(confirmedComponents)
-    ? confirmedComponents.filter((raw) => { const r = asRecord(raw); return typeof r?.effective_iso === "string" && r.effective_iso.length > 0; }).length
-    : 0;
-  if (!hasExplicitTimelineInterval && datedCount < 2) return;
+  const hasExplicit = timeline.some((raw) => asRecord(asRecord(raw)?.resolved_interval) !== undefined);
+  const datedCount = Array.isArray(confirmedComponents) ? confirmedComponents.filter((raw) => { const r = asRecord(raw); return typeof r?.effective_iso === "string" && r.effective_iso.length > 0; }).length : 0;
+  if (!hasExplicit && datedCount < 2) return;
   lines.push("evidence_synthesis.chronological_timeline:");
   for (const rawItem of timeline.slice(0, 24)) {
     const item = asRecord(rawItem);
     if (item === undefined) continue;
     const when = formatIsoWithUtcWeekday(typeof item.effective_iso === "string" ? item.effective_iso : undefined) ?? "undated";
-    const hasExplicitInterval = asRecord(item.resolved_interval) !== undefined;
     const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
-    lines.push(`  - [${hasExplicitInterval ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${speaker} | key=${String(item.canonical_key ?? item.component_id ?? "")} | qual=${String(item.qualification ?? "unknown")}]: "${String(item.representative_quote ?? "")}"`);
+    lines.push(`  - [${asRecord(item.resolved_interval) ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${speaker} | key=${String(item.canonical_key ?? item.component_id ?? "")} | qual=${String(item.qualification ?? "unknown")}]: "${String(item.representative_quote ?? "")}"`);
   }
 }
 
@@ -317,8 +305,7 @@ function appendStateLines(lines: string[], resolutions: unknown, latestRaw: unkn
   if (latest !== undefined) {
     const when = formatIsoWithUtcWeekday(typeof latest.effective_iso === "string" ? latest.effective_iso : undefined) ?? "undated";
     const speaker = typeof latest.speaker === "string" && latest.speaker.length > 0 ? latest.speaker : "unknown";
-    const key = String(latest.canonical_key ?? latest.component_id ?? "");
-    lines.push(`evidence_synthesis.latest_active_component=[${when} | speaker=${speaker} | key=${key}]: "${String(latest.representative_quote ?? "")}"`);
+    lines.push(`evidence_synthesis.latest_active_component=[${when} | speaker=${speaker} | key=${String(latest.canonical_key ?? latest.component_id ?? "")}]: "${String(latest.representative_quote ?? "")}"`);
   }
 }
 
@@ -370,18 +357,46 @@ function appendSection(base: string, section: string): string {
   return section.length === 0 ? base : base.length > 0 ? `${base}\n\n${section}` : section;
 }
 
+function renderSynthesisRecap(synthesis: unknown): string {
+  const rec = asRecord(synthesis);
+  if (rec === undefined) return "";
+  const lines: string[] = [];
+  appendIdentityQuotientLines(lines, rec.identity_quotient);
+  appendExtensiveSumLines(lines, rec);
+  if (rec.confirmed_component_count === 0) lines.push(...collectCandidateMeasureSums(rec.candidate_components));
+  const joinLines: string[] = [];
+  appendRelationalJoinLines(joinLines, rec.relational_join, rec.confirmed_components);
+  lines.push(...joinLines.filter((l) => l.includes("witnessed_outputs") || l.includes("goal_pair_day")));
+  for (const [label, raw] of [["confirmed", rec.confirmed_components], ["candidate", rec.candidate_components]] as const) {
+    if (!Array.isArray(raw)) continue;
+    for (const entry of raw.slice(0, 12)) {
+      const item = asRecord(entry);
+      if (item === undefined) continue;
+      const key = String(item.canonical_key ?? item.component_id ?? ""), quote = String(item.representative_quote ?? "").slice(0, 90);
+      lines.push(`- [${label} key=${key}${formatMeasurePart(item.measure)}]: "${quote}"`);
+    }
+  }
+  if (lines.length === 0) return "";
+  const body = boundSynthesisLines(lines, 900 - "[Verified Synthesis Recap]\n".length).join("\n");
+  return body.length === 0 ? "" : `[Verified Synthesis Recap]\n${body}`;
+}
+
 /** Record the exact selected content exposed after applying the prompt cap. */
 export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], extras: QaAnswerContextExtras = {}) {
   const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
   const questionDayMs = parseUtcCalendarDayMs(extras.questionDate);
   const prefixSection = appendSection(renderCalculation(extras.calculation), renderPinnedExcerpts(extras.pinnedExcerpts ?? []));
   const memberSection = renderMemberIndex(extras.memberIndex ?? []);
+  const candidateRecap = renderSynthesisRecap(extras.calculation?.evidence_synthesis);
+  const rawPassageChars = delivered.reduce((sum, item) => sum + item.content.length, 0);
+  const reserveRecap = candidateRecap.length > 0 && rawPassageChars > 4_000 ? candidateRecap.length + 2 : 0;
   const prefixLen = prefixSection.length > 0 ? prefixSection.length + 2 : 0;
-  const suffixLen = memberSection.length > 0 ? memberSection.length + 2 : 0;
+  const suffixLen = (memberSection.length > 0 ? memberSection.length + 2 : 0) + reserveRecap;
   const reservedOverhead = prefixLen + suffixLen;
   const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
   const { text, exposures, clipped: passagesClipped } = stitchPassages(delivered, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
-  const combined = appendSection(appendSection(prefixSection, text), memberSection);
+  const recapSection = text.length > 4_000 ? candidateRecap : "";
+  const combined = appendSection(appendSection(appendSection(prefixSection, text), memberSection), recapSection);
   const context = combined.slice(0, cap);
   return { context, exposures, clipped: passagesClipped || combined.length > cap };
 }
@@ -395,9 +410,8 @@ export function formatPublicRecallContext(delivered: readonly QaPublicPassage[],
   return { context: receipt.context, contextChars: receipt.context.length, clipped: receipt.clipped };
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 const optionalString = (record: Record<string, unknown>, key: string): string | undefined =>
   typeof record[key] === "string" ? (record[key] as string) : undefined;
 const optionalBoolean = (record: Record<string, unknown>, key: string): boolean | undefined =>
@@ -415,14 +429,11 @@ function readCountBounds(value: unknown): QaObservedCountBounds | undefined {
   const boundStatus = optionalString(r, "bound_status"), feasible = optionalNumberList(r.feasible_counts);
   return { min, max, ...(boundStatus === undefined ? {} : { bound_status: boundStatus }), ...(feasible === undefined ? {} : { feasible_counts: feasible }) };
 }
-
 function readAnswerBounds(value: unknown): QaTaskAnswerBounds | undefined {
   const r = asRecord(value), min = r && optionalNumber(r, "min");
   const max = r === undefined ? undefined : r.max === "unbounded" ? "unbounded" : optionalNumber(r, "max");
-  if (min === undefined || max === undefined) return undefined;
-  return { min, max, ...(r!.singleton_answer === undefined ? {} : { singleton_answer: r!.singleton_answer }) };
+  return min === undefined || max === undefined ? undefined : { min, max, ...(r!.singleton_answer === undefined ? {} : { singleton_answer: r!.singleton_answer }) };
 }
-
 function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals | undefined {
   const dropped = optionalStringList(record.dropped_or_stale_observation_ids), unopened = optionalStringList(record.unopened_directory_labels);
   const recoverable = optionalStringList(record.recoverable_observation_ids);
@@ -458,13 +469,12 @@ export function readPublicCalculationDisclosure(value: unknown): QaPublicCalcula
 }
 
 function readMemberIndex(value: unknown): QaMemberIndexLine[] | undefined {
-  if (!Array.isArray(value) || value.length === 0) return undefined;
-  const lines = value.flatMap((item) => {
+  const lines = Array.isArray(value) ? value.flatMap((item) => {
     const r = asRecord(item);
     return r !== undefined && typeof r.line === "string"
       ? [{ line: r.line, ...(typeof r.label === "string" ? { label: r.label } : {}), ...(r.date === null || typeof r.date === "string" ? { date: r.date } : {}) }]
       : [];
-  });
+  }) : [];
   return lines.length === 0 ? undefined : lines;
 }
 

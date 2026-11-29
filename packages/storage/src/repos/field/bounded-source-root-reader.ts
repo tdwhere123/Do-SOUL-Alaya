@@ -389,7 +389,10 @@ export class SqliteSourceRootRecallReader {
     while (result.nativeVisits < limit && (!next.recordsDone || !next.capsulesDone)) {
       const takeCapsule = next.recordsDone || !next.capsulesDone && next.nextFamily === "capsule";
       const minimum = BOUNDED_SOURCE_RECORD_READ_WORK;
-      if (workLimit - (result.nativeWork ?? 0) < minimum) break;
+      if (workLimit - (result.nativeWork ?? 0) < minimum) {
+        result = { ...result, resourceLimited: true };
+        break;
+      }
       if (nativeByteLimit - result.bytesRead - (result.metadataBytes ?? 0) < RETAINED_SOURCE_READ_RESERVATION) {
         result = { ...result, resourceLimited: true };
         break;

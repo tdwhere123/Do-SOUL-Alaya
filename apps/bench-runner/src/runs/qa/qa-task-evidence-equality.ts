@@ -49,6 +49,11 @@ function computeDistinctiveTokens(active: readonly GroundedObservation[]): Reado
   return tokenLists.map((toks) => { const f = toks.filter((t) => !boilerplate.has(t)); return new Set(f.length >= 1 ? f : toks); });
 }
 
+const isPointMonthFirst = (tr: GroundedObservation["temporal_reading"]): boolean =>
+  tr.kind === "interval" && tr.start_iso.slice(8, 10) === "01" && tr.start_iso.slice(0, 10) === tr.end_iso.slice(0, 10);
+const isSpecificNonFirstInterval = (tr: GroundedObservation["temporal_reading"]): boolean =>
+  tr.kind === "interval" && tr.start_iso.slice(8, 10) !== "01";
+
 function canAutoEquate(
   a: GroundedObservation, b: GroundedObservation, tokA: ReadonlySet<string>, tokB: ReadonlySet<string>,
   explicitA: boolean, explicitB: boolean
@@ -57,8 +62,10 @@ function canAutoEquate(
   const keyMatch = (a.canonical_key !== undefined && a.canonical_key === b.canonical_key)
     || (tokA.size > 0 && tokB.size > 0 && ([...tokA].every((t) => tokB.has(t)) || [...tokB].every((t) => tokA.has(t))));
   if (!keyMatch || (a.measure !== undefined && b.measure !== undefined && a.measure.value !== b.measure.value)) return false;
-  return !(explicitA && explicitB && a.temporal_reading.kind === "interval" && b.temporal_reading.kind === "interval"
-    && Math.abs(Date.parse(a.temporal_reading.start_iso) - Date.parse(b.temporal_reading.start_iso)) > SEVEN_DAYS_MS);
+  if (!(explicitA && explicitB && a.temporal_reading.kind === "interval" && b.temporal_reading.kind === "interval")) return true;
+  if (Math.abs(Date.parse(a.temporal_reading.start_iso) - Date.parse(b.temporal_reading.start_iso)) <= SEVEN_DAYS_MS) return true;
+  return (isPointMonthFirst(a.temporal_reading) && isSpecificNonFirstInterval(b.temporal_reading))
+    || (isPointMonthFirst(b.temporal_reading) && isSpecificNonFirstInterval(a.temporal_reading));
 }
 
 function buildEqUnionFind(observations: readonly GroundedObservation[], eqEdges: readonly GroundedEqualityEdge[]) {
@@ -76,16 +83,25 @@ export function unifyEquatedSortBindings(
   const keyField = sort?.kind === "entity" || sort?.kind === "event_instance" ? sort.kind : undefined;
   const { find } = buildEqUnionFind(entries.map((e) => e.obs), eqEdges);
   const compKey = new Map<string, string>(), anchoredRoots = new Set<string>();
+  const strongAnchoredRoots = new Set<string>(), specificNonFirstRoots = new Set<string>();
   for (const { obs, explicitTemporal } of entries) {
     const root = find(obs.observation_id);
-    if (explicitTemporal && obs.temporal_reading.kind === "interval") anchoredRoots.add(root);
+    if (obs.temporal_reading.kind === "interval") {
+      if (isSpecificNonFirstInterval(obs.temporal_reading)) specificNonFirstRoots.add(root);
+      if (explicitTemporal) {
+        anchoredRoots.add(root);
+        if (!isPointMonthFirst(obs.temporal_reading)) strongAnchoredRoots.add(root);
+      }
+    }
     const val = keyField === undefined ? undefined : obs.bindings?.[keyField];
     if (val !== undefined && (!compKey.has(root) || val.localeCompare(compKey.get(root)!) < 0)) compKey.set(root, val);
   }
   return entries.map(({ obs, catalog, candidate, explicitTemporal }) => {
     const root = find(obs.observation_id), target = compKey.get(root);
     const canonicalTarget = target === undefined ? undefined : (asCanonicalId(target) ?? target);
-    const dropDate = !explicitTemporal && obs.temporal_reading.kind === "interval" && anchoredRoots.has(root);
+    const dropWeakMonthFirst = isPointMonthFirst(obs.temporal_reading) && specificNonFirstRoots.has(root);
+    const effectiveAnchored = specificNonFirstRoots.has(root) ? strongAnchoredRoots.has(root) : anchoredRoots.has(root);
+    const dropDate = obs.temporal_reading.kind === "interval" && (dropWeakMonthFirst || (!explicitTemporal && effectiveAnchored));
     const needsKey = keyField !== undefined && target !== undefined && (obs.bindings?.[keyField] !== target || obs.canonical_key !== canonicalTarget);
     if (!dropDate && !needsKey) return obs;
     const base = dropDate ? (({ effective_at_iso: _dropped, ...rest }) => rest)(candidate) : candidate;

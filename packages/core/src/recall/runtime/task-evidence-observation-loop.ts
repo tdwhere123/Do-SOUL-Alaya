@@ -186,7 +186,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     const stepOutcome = executeGapAction({
       input, gap: gap.legal_action, pool, budgetMaxTokens: budget.max_total_tokens,
       memberIndex: currentSurface?.member_index, cost, finalizationReserve: session.finalization_reserve,
-      effectiveAsOf: initialIndex.as_of ?? input.as_of
+      effectiveAsOf: input.as_of ?? initialIndex.as_of
     });
     if (stepOutcome.outcome === "resource_limited") {
       session = advanceTaskObservationSession(session, {
@@ -198,6 +198,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       break;
     }
     let repackWork = 0;
+    let repackedAccepted = false;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
       const maxRepackWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, session.finalization_reserve)));
       const projectedSession = advanceTaskObservationSession(session, {
@@ -231,10 +232,32 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       repackWork = repacked.spentWork;
       if (repacked.retainIncumbentBackup) restorePoolByRoot(pool.byRoot, stepBackup.poolByRoot);
       else {
+        repackedAccepted = true;
         selectedRootIds = repacked.selectedRootIds; selectionDiagnostics = repacked.diagnostics;
         currentSurface = refreshMemberSurface(input, repacked.assembled.index); currentIndex = repacked.assembled.index;
         currentPreviews = repacked.assembled.previews; currentMetadata = repacked.assembled.metadata; currentEnrichment = repacked.assembled.enrichment;
       }
+    }
+    if (stepOutcome.interruptedByResourceLimit === true) {
+      if (!repackedAccepted) {
+        restoreCheckpoint(stepBackup, true);
+        session = advanceTaskObservationSession(session, {
+          action_key: gap.action_key, cost: Math.max(1, stepOutcome.workCost + repackWork), outcome: "resource_limited",
+          action_kind: gap.legal_action.kind, newly_covered_bytes: 0, newly_admitted_count: 0
+        });
+        latestEval = runEval();
+        break;
+      }
+      session = advanceTaskObservationSession(session, {
+        action_key: gap.action_key, cost: Math.max(1, stepOutcome.workCost + repackWork), outcome: "resource_limited",
+        action_kind: gap.legal_action.kind, newly_covered_bytes: stepOutcome.newlyCoveredBytes, newly_admitted_count: stepOutcome.addedRootIds.length
+      });
+      latestEval = runEval();
+      if (prevFitsBudget && !latestEval.receipt.within_wire_budget) {
+        restoreCheckpoint(stepBackup, true);
+        latestEval = runEval();
+      }
+      break;
     }
     session = advanceTaskObservationSession(session, {
       action_key: gap.action_key, cost: Math.max(1, stepOutcome.workCost + repackWork), outcome: stepOutcome.outcome,

@@ -36,6 +36,7 @@ export type ActionExecutionOutcome = Readonly<{
   workCost: number;
   newlyCoveredBytes: number;
   addedRootIds: string[];
+  readonly interruptedByResourceLimit?: boolean;
 }>;
 
 function remainingLoopMemoryBytes(input: ConditionalFieldRecallRequest, cost: RequestCostLedger): number {
@@ -331,10 +332,16 @@ function executeBridgeRecall(
     if (added > 0) addedRootIds.push(page.row.root_id);
     newlyCoveredBytes += added;
   }
-  if (hitResourceLimit) {
+  if (hitResourceLimit && addedRootIds.length === 0) {
     return { outcome: "resource_limited", workCost, newlyCoveredBytes: 0, addedRootIds: [] };
   }
-  return { outcome: "observed", workCost: Math.max(1, workCost), newlyCoveredBytes, addedRootIds };
+  return {
+    outcome: "observed",
+    workCost: Math.max(1, workCost),
+    newlyCoveredBytes,
+    addedRootIds,
+    ...(hitResourceLimit ? { interruptedByResourceLimit: true } : {})
+  };
 }
 
 function collectBridgeCandidateTargets(

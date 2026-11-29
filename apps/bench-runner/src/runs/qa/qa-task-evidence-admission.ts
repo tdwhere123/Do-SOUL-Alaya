@@ -17,7 +17,7 @@ import {
 
 const DATE_ONLY_ISO_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const FLEX_DATE_RE = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:[^\d]+(\d{2}):(\d{2})(?::(\d{2}))?)?/u;
-const HOLDER_ECHO_RE = /^(?:self[_-]user|other[_-]person|queried[_-]subject|different[_-]person|assistant|unspecified)$/iu;
+const HOLDER_ECHO_RE = /^(?:self[_-]user|other[_-]person|queried[_-]subject|shared[_-]or[_-]world[_-]fact|different[_-]person|assistant|unspecified)$/iu;
 const SPAN_REF_ECHO_RE = /^C\d+:S\d+$/iu;
 
 export interface GroundingAdmission {
@@ -349,7 +349,10 @@ function mentionSubjectMatch(mention: Record<string, unknown>, contract: TaskCon
 }
 function mentionRealization(mention: Record<string, unknown>): GroundedObservation["realization_state"] {
   const value = asString(mention.realization) ?? asString(mention.status);
-  return value === "planned_or_intended" || value === "planned" ? "planned_or_hypothetical" : value === "uncertain" ? "unknown" : "realized_current";
+  if (value === "planned_or_intended" || value === "planned") return "planned_or_hypothetical";
+  if (value === "uncertain") return "unknown";
+  // "realized", "in_progress", and "habitual" all qualify as realized_current.
+  return "realized_current";
 }
 function mapMeasure(value: unknown, stateUpdate: unknown, forceExtensive = false): GroundedObservationInput["measure"] | undefined {
   const record = asPublicRecord(value);
