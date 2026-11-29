@@ -445,7 +445,9 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
             numeric_component_terms: [{ canonical_key: "ticket", value: 42 }],
             chronological_timeline: [{
               component_id: "c1", canonical_key: "ticket", qualification: "true",
-              effective_iso: "2023-05-25T13:14:00.000Z", speaker: "user", representative_quote: "Bought ticket"
+              effective_iso: "2023-05-25T13:14:00.000Z",
+              resolved_interval: { start_iso: "2023-05-25T13:14:00.000Z", end_iso: "2023-05-25T13:14:00.000Z", verbatim_anchor: "Bought ticket" },
+              speaker: "user", representative_quote: "Bought ticket"
             }],
             consecutive_date_deltas: [{
               earlier_key: "start", earlier_date: "2023-05-20T00:00:00.000Z",

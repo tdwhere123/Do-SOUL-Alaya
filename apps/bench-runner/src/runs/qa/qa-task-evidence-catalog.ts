@@ -17,11 +17,7 @@ const FOCUSED_MAX_SPANS = 420;
 const FOCUSED_MAX_CHARS = 42_000;
 const MS_PER_DAY = 86_400_000;
 
-export interface SpanRefBinding {
-  readonly catalog: HostSpanCatalog;
-  readonly span: IssuedSpanEntry;
-}
-
+export interface SpanRefBinding { readonly catalog: HostSpanCatalog; readonly span: IssuedSpanEntry }
 export interface GroundingCatalogs {
   readonly catalogs: readonly HostSpanCatalog[];
   readonly bySpanId: ReadonlyMap<string, HostSpanCatalog>;
@@ -76,7 +72,7 @@ export function extractFocusedCatalogsForRoots(
       }
     }
   }
-  return indexGroundingCatalogs(deduplicateHostSpanCatalogs(rawCatalogs).sort(compareCatalogRecordedAsc));
+  return indexGroundingCatalogs(dropContainedCatalogs(deduplicateHostSpanCatalogs(rawCatalogs)).sort(compareCatalogRecordedAsc));
 }
 
 function resolveSubFragmentSpeaker(text: string, fallback: string | undefined): string | undefined {
@@ -136,6 +132,19 @@ export function deduplicateHostSpanCatalogs(catalogs: readonly HostSpanCatalog[]
     if (!seen.has(key)) { seen.add(key); out.push(catalog); }
   }
   return out;
+}
+
+function dropContainedCatalogs(catalogs: readonly HostSpanCatalog[]): HostSpanCatalog[] {
+  return catalogs.filter((cat) => {
+    const ce = cat.exposure, cLen = ce.end_byte - ce.start_byte, cSp = ce.turn_attribution?.speaker ?? "";
+    return !catalogs.some((other) => {
+      if (other === cat) return false;
+      const oe = other.exposure;
+      return oe.workspace_id === ce.workspace_id && oe.root_id === ce.root_id && oe.source_version === ce.source_version
+        && oe.content_digest === ce.content_digest && (oe.turn_attribution?.speaker ?? "") === cSp
+        && oe.start_byte <= ce.start_byte && oe.end_byte >= ce.end_byte && oe.end_byte - oe.start_byte > cLen;
+    });
+  });
 }
 
 export function catalogSliceKey(catalog: HostSpanCatalog): string {
@@ -347,12 +356,12 @@ export function groundingUserPrompt(input: {
 
 export function focusedExtractionSystemPrompt(): string {
   return [
-    "Return ONE JSON object only with schema:",
-    '{"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence","identity_sort":"occurrence"|"event_episode"|"entity"|"weekday_slot"|"conjunction_intersection","required_predicates":[string],"subject_requirement":"any"|"attributed_match","include_planned":boolean,"time_window":null|{"start_iso":string,"end_iso":string},"time_windows":[{"start_iso":string,"end_iso":string}],"premise_goals":[{"goal_id":string,"focus_tokens":[string],"join_vars":[string],"output_vars":[string]}],"latest":{"entity_key":string,"attribute_key":string,"as_of_iso":string},"temporal_diff":{"start_goal_id":string,"end_goal_id":string}},"mentions":[{"observation_id":string,"span_id":string,"verbatim_text":string,"item_id":string,"holder_binding":"self_user"|"other_person"|"assistant"|"unspecified","polarity":"affirmed"|"negated"|"hypothetical"|"queried","realization":"realized"|"planned_or_intended"|"habitual"|"uncertain","time_binding":{"kind":"point"|"interval"|"unbound","start_iso":string,"end_iso":string,"time_span_id":string},"measure":{"value":number,"unit":string,"extensive":true},"state_update":{"entity_key":string,"attribute_key":string,"value_text":string},"bindings":{},"satisfied_goal_ids":[string],"supersedes_observation_id":string,"qualification":{"status":"confirmed"|"guarded"|"disqualified"}}],"equality_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}],"difference_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}]}',
-    '1) Spans & time_window: cite exact C<n>:S<m> span_id values from [C<n>:S<m>] span lines under === C<n> | ... === headers. Set subject_requirement="attributed_match" when Question asks about User or a specific named speaker ("any" only for Assistant-authored story/book/explanation content); set include_planned=false for completed/past/attended events, counts, or sums (true only for future/upcoming/scheduled plans). time_window MUST be null (and time_windows:[]) UNLESS Question explicitly restricts events to a calendar month/season/recent range ("in January and March", "in the past three months", "a week ago" -> [question_date-9d, question_date-5d], "past three months" -> [question_date-92d, question_date]). NEVER set time_window on all-time counts ("How many X have I..."), "When did...", "Where did...", "How many days a week...", or general factual/conjunction questions!',
-    '2) identity_sort: use "entity" for distinct physical objects/kits/books/items, "event_episode" for distinct trips/events, "weekday_slot" (emitting one mention per distinct weekday with bindings:{"weekday":"1".."7"} 1=Mon..7=Sun and realization:"habitual", NEVER bundling multiple weekdays into one measure:3 mention!) for "how many days a week", and "conjunction_intersection" (required_predicates:[P,Q], bindings:{"holder":P|Q,"item_class":slug}) ONLY when Question requires ONE item/activity to satisfy TWO predicates simultaneously (never marking an activity that relieves/escapes Q as bringing Q, or set qualification:{"status":"disqualified"}).',
-    '3) item_id & completeness: emit a separate mention (distinct observation_id) for EVERY qualifying item across C1..Ck even on the same span, INCLUDING unnamed quantified items (e.g. unnamed novel with page count) and verbal/adverbial emotions; give each distinct specific item/kit/book/trip/venue/country its own specific slug (e.g. "revell-f15-eagle", "spitfire-mkv", "tiger-i-tank", "b29-bomber", "69-camaro", "muir-woods-hike", "big-sur-road-trip", "yosemite-camping", "jan-novel-416p", "nightingale-440p", "sweden" — NEVER generic category words like "model_kit" or "trip", and NEVER "self_user"!), giving cross-session mentions of the SAME physical item/trip the exact same item_id + equality_edges and distinct items difference_edges.',
-    '4) time_binding & joins: set holder_binding="self_user" for User/queried speaker facts, "other_person" for another person/friend, "assistant" for Assistant advice. Set time_binding:{"kind":"unbound"} when a speaker reminisces about an older undated past event ("before that, I submitted to ACL", "four years ago from my home country", "I recently got back from Yosemite" without a specific day when another session gives "got back ... today") — NEVER copy the span\'s recorded chat date onto an older undated past event! Only set kind:"point"|"interval" when the text states when that event happened ("today", "yesterday", "last weekend", "in late April", "in January", "February 1st", "two weekends later" on Friday D -> Weekend #1 D+1..D+2, Weekend #2 D+8..D+9), resolving relative dates against THAT span\'s recorded date (not question_date when delta_days is old). For "When did I submit X?" across two memories (submitted X to venue V + venue V submission date D), emit BOTH mentions and link them via two premise_goals sharing join_vars:["venue"] with output_vars:["submission_date"] ONLY on the venue-date goal, set bindings with both vars, and tag satisfied_goal_ids.'
+    "Return ONE JSON object only:",
+    '{"catalog_hits":["C<n>: <brief item/event/weekday/clue>"],"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence","identity_sort":"occurrence"|"event_episode"|"entity"|"weekday_slot"|"conjunction_intersection","required_predicates":[string],"subject_requirement":"any"|"attributed_match","include_planned":boolean,"time_window":null|{"start_iso":string,"end_iso":string},"time_windows":[{"start_iso":string,"end_iso":string}],"premise_goals":[{"goal_id":string,"focus_tokens":[string],"join_vars":[string],"output_vars":[string]}],"temporal_diff":null|{"start_goal_id":string,"end_goal_id":string}},"mentions":[{"span_id":"C<n>:S<m>","quote":string,"item_id":string,"holder":"self_user"|"other_person"|"assistant","status":"realized"|"habitual"|"planned"|"negated"|"disqualified","date_iso":null|string,"end_iso":null|string,"weekday":null|1|2|3|4|5|6|7,"measure":null|{"value":number,"unit":string},"bindings":{},"goal_ids":[string]}],"equality_edges":[{"left_observation_id":string,"right_observation_id":string,"witness_span_id":string}],"difference_edges":[]}',
+    '1) catalog_hits FIRST: scan EVERY === C1 === .. === Ck === in order and list EVERY catalog containing a relevant item, subtype, clause-embedded past outing/hike ("similar to the trail I hiked at X"), in-progress build ("started working on X"), finished item, unnamed item with a quantity ("416-page novel"), weekly class day ("yoga class on Wednesdays"), emotion (including "hoping"->hope), origin/home country, or cross-hop venue/deadline clue.',
+    '2) mentions: emit ONE atomic mention per distinct item or per distinct weekday for EVERY entry in catalog_hits (NEVER bundle 2 items like B-29 + \'69 Camaro or 2 weekdays like Tuesday + Thursday into one mention—emit separate mentions on the same span_id with distinct item_id or weekday!). Set subject_requirement="attributed_match" when Question asks about User or a named speaker ("any" only for Assistant-authored story/explanation content); set include_planned=false for completed/past events, counts, or sums (true only for future/scheduled plans). Set holder="self_user" for User/queried speaker, "other_person" for another person, "assistant" for Assistant advice.',
+    '3) identity_sort & weekday: use "entity" for distinct physical objects/kits/books/items (measure:null on "count"), "event_episode" for distinct trips/events, "weekday_slot" with weekday: 1..7 (1=Mon,2=Tue,3=Wed,4=Thu,5=Fri,6=Sat,7=Sun, status:"habitual", measure:null) for "how many days a week", and "conjunction_intersection" (required_predicates:[P,Q], bindings:{"holder":P|Q,"item_class":slug}) ONLY when Question requires ONE item to satisfy TWO predicates simultaneously (activities that relieve/escape Q get status:"disqualified"). For cross-hop joins ("When did I submit X?" across submitted-to-venue V + venue-V-date D), emit BOTH mentions, link via two premise_goals sharing join_vars:["venue"] with output_vars:["submission_date"] ONLY on the venue-date goal, set bindings, and tag goal_ids.',
+    '4) item_id & date_iso: give each specific item/trip/kit/book/country its true specific slug (NEVER rename a trip after a future wish in the next sentence, NEVER use "trip"/"model_kit"/"self_user"). When the same trip/item appears vaguely ("recently got back from Yosemite") in one catalog and with an explicit completion anchor ("got back from Yosemite today") in another catalog, give BOTH mentions the EXACT SAME item_id ("yosemite-camping") and set date_iso: null on the vague mention and date_iso to that catalog\'s recorded date ONLY on the "today"/anchored mention! Set date_iso: null whenever a speaker reminisces about an older undated past event ("before that, I submitted to ACL", "four years ago", "my home country, Sweden"); otherwise resolve explicit temporal anchors ("today", "yesterday", "last weekend", "in late April", "two weekends later" on Friday D -> D+8..D+9) against THAT catalog\'s recorded date. Set time_window: null (and time_windows: []) unless Question explicitly filters by calendar month/season/recent range ("in January and March", "past three months" -> [question_date-92d, question_date], "a week ago" -> [question_date-9d, question_date-5d]).'
   ].join("\n");
 }
 
@@ -448,7 +457,6 @@ function parseBridgeQueries(value: unknown): readonly string[] | undefined {
   }
   return out.length === 0 ? undefined : out;
 }
-
 function parseDirectoryLabels(value: unknown): readonly string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const seen = new Set<string>(), out: string[] = [];
@@ -460,7 +468,6 @@ function parseDirectoryLabels(value: unknown): readonly string[] | undefined {
   }
   return out.length === 0 ? undefined : out;
 }
-
 function parseAdjacentSourceIndices(value: unknown): readonly number[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const seen = new Set<number>(), out: number[] = [];
@@ -472,16 +479,13 @@ function parseAdjacentSourceIndices(value: unknown): readonly number[] | undefin
   }
   return out.length === 0 ? undefined : out;
 }
-
 function parseJsonObject(text: string): Record<string, unknown> | undefined {
   const trimmed = text.trim(), direct = tryParseRecord(trimmed);
   if (direct !== undefined) return direct;
   const start = trimmed.indexOf("{"), end = trimmed.lastIndexOf("}");
   return start >= 0 && end > start ? tryParseRecord(trimmed.slice(start, end + 1)) : undefined;
 }
-function tryParseRecord(text: string): Record<string, unknown> | undefined {
-  try { return asPublicRecord(JSON.parse(text)); } catch { return undefined; }
-}
+function tryParseRecord(text: string): Record<string, unknown> | undefined { try { return asPublicRecord(JSON.parse(text)); } catch { return undefined; } }
 function recordList(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.flatMap((item) => { const r = asPublicRecord(item); return r === undefined ? [] : [r]; }) : [];
 }

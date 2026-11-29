@@ -110,6 +110,7 @@ export type SourceRootHydrateObserverPage = Readonly<{
   readonly rowsRead: number;
   readonly bytesRead: number;
   readonly metadataBytes?: number;
+  readonly nativeBytes?: number;
   readonly nativeWork?: number;
   readonly unavailable: boolean;
   readonly resourceLimited?: boolean;
@@ -186,6 +187,8 @@ type AdjacentSourceRootsObserverPage = Readonly<{
   }>[];
   readonly rowsRead: number;
   readonly bytesRead: number;
+  readonly metadataBytes?: number;
+  readonly nativeBytes?: number;
   readonly nativeWork?: number;
   readonly unavailable?: boolean;
   readonly resourceLimited?: boolean;

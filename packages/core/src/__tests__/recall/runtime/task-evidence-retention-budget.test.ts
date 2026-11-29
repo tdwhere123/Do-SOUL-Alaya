@@ -19,8 +19,10 @@ import {
   requireHostSpan
 } from "../../../index.js";
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import { MEMORY_PAYLOAD_READ_RESERVE } from "../../../recall/runtime/index-payload.js";
 import { committedRevisionRetentionBytes, stageIndexField, transferPreparedIndexStateWithRollback } from "../../../recall/runtime/recall-index-commit.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
+import { executeGapAction } from "../../../recall/runtime/task-observation-actions.js";
 import { fieldSha256, hashedOriginalRecord } from "../../../../../../packages/storage/src/__tests__/repos/field/field-contract-fixture.js";
 import { readersFor } from "../conditional-field-oracle/bound-producer.js";
 import { NOW, WS, openSourceSlice } from "../conditional-field/vertical/source-slice.js";
@@ -521,5 +523,233 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
     expect(reboundRemaining).toBe(50_000 - (afterBytes - beforeBytes));
     xfer.rollback();
     expect(committedRevisionRetentionBytes(initialIndex)).toBe(beforeBytes);
+  });
+
+  it("debits metadataBytes and nativeBytes before outcome checks, propagates partial bridge hitResourceLimit and nomination resource_refusals as budget_exhausted, and holds MEMORY_PAYLOAD_READ_RESERVE across both discovery legs", async () => {
+    const slice = await openSourceSlice((db) => databases.add(db));
+    const repo = new SqliteFieldSourceRecordRepo(slice.database, fieldSha256);
+    const seedRec = { ...hashedOriginalRecord(WS, "caroline moved four years ago from home country", "src-br-seed"), scope_class: "project" as const };
+    const bridgeA = { ...hashedOriginalRecord(WS, "caroline home country sweden note alpha", "src-br-a"), scope_class: "project" as const };
+    const bridgeB = { ...hashedOriginalRecord(WS, "caroline home country sweden note beta", "src-br-b"), scope_class: "project" as const };
+    for (const r of [seedRec, bridgeA, bridgeB]) repo.insert(r);
+
+    const baseReaders = readersFor(slice);
+    const seedService = new RecallService({
+      ...createDependencies().dependencies,
+      now: () => NOW,
+      observerReaders: {
+        ...baseReaders,
+        snapshotPin: () => ({ source_revision: "rev-br-edge", applied_at: NOW }),
+        nominateSources: () => ({
+          result: null,
+          witness: [],
+          admitted_roots: [sourceRecallTarget({
+            workspace_id: WS, root_kind: "source_record", root_id: seedRec.record_id,
+            source_version: seedRec.source_version, content_digest: seedRec.content_digest, evidence_object_id: seedRec.evidence_object_id
+          })]
+        })
+      }
+    });
+    const expSeed = makeExp(seedRec.record_id, seedRec.source_version, seedRec.content_digest, seedRec.source_body!);
+    const catSeed = catWith(expSeed, ["caroline moved"]);
+    const obsSeed = admitGroundedObservation(catSeed, {
+      observation_id: "obs-br-seed", task_revision: "rev-br-edge", root_id: expSeed.root_id,
+      source_version: expSeed.source_version, content_digest: expSeed.content_digest,
+      mention_span_id: requireHostSpan(catSeed, "caroline moved").span_id,
+      canonical_key: "caroline", compatibility_keys: ["home-country"],
+      subject_match: "true", category_match: "unknown",
+      realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsSeed.status !== "admitted") throw new Error(obsSeed.reason);
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-br-edge", query_digest: "qd-br-edge",
+      query_tokens: ["caroline"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-br-edge", scope_kind: "open_corpus" }
+    };
+    const basePolicy = seedService.buildDefaultPolicy("chat", "br-edge", NOW);
+    const policy: RecallPolicy = {
+      ...basePolicy,
+      coarse_filter: { ...basePolicy.coarse_filter, deterministic_match: { ...basePolicy.coarse_filter.deterministic_match, scope_filter: null } },
+      fine_assessment: { ...basePolicy.fine_assessment, budgets: { ...basePolicy.fine_assessment.budgets, max_entries: 2, max_total_tokens: 4096 } }
+    };
+    const res = await seedService.recall({
+      workspaceId: WS,
+      taskSurface: { ...createTaskSurface(), display_name: "caroline" },
+      strategy: "chat",
+      queryText: "caroline",
+      policyOverride: policy,
+      pageBudget: 1,
+      enumeration_policy: "native_query",
+      result_kind_view: "source_only",
+      response_view: "full",
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 512_000, page_budget: 1, finalization_reserve: 50, min_envelope: 5 },
+      task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 },
+      ...capableRecallConsumerDeclaration()
+    });
+    const initialIndex = res.index!;
+    const makeLoopInput = (readers: NonNullable<Parameters<typeof runTaskEvidenceObservationLoop>[0]["input"]["readers"]>, workUnits = 64_000) => ({
+      workspace_id: WS,
+      query_text: "caroline",
+      authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: workUnits, memory_bytes: 256_000, page_budget: 1, finalization_reserve: 10, min_envelope: 2 },
+      delivery_budget: { max_total_tokens: 8192, max_encoded_bytes: 32_768 },
+      snapshot_id: initialIndex.snapshot_id,
+      interpretation_clock: NOW,
+      as_of: NOW,
+      expires_at: "2030-01-01T00:00:00.000Z",
+      readers,
+      enumeration_policy: "native_query",
+      response_view: "full",
+      task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
+    } as unknown as Parameters<typeof runTaskEvidenceObservationLoop>[0]["input"]);
+
+    // 1. Direct metadataBytes & nativeBytes debits before outcome checks across open_at, adjacent_turns, open_directory_entry, and bridge sourceRoots
+    const openAtCost = new RequestCostLedger();
+    const openAtRes = executeGapAction({
+      input: makeLoopInput({
+        sourceRoot: () => ({ row: null, rowsRead: 1, bytesRead: 40, metadataBytes: 310, unavailable: true })
+      }),
+      gap: {
+        kind: "open_at", root_id: seedRec.record_id, byte_offset: 0,
+        target: { kind: "pinned_source", workspace_id: WS, root_id: seedRec.record_id, source_version: seedRec.source_version, content_digest: seedRec.content_digest, delivery_id: "del-oa", label: "R01" }
+      },
+      pool: { byRoot: new Map() }, budgetMaxTokens: 4096, cost: openAtCost
+    });
+    expect(openAtRes.outcome).toBe("read_failed");
+    expect(openAtCost.snapshot().native_bytes).toBe(350);
+
+    const adjCost = new RequestCostLedger();
+    const adjRes = executeGapAction({
+      input: makeLoopInput({
+        adjacentSourceRoots: () => ({ rows: [], rowsRead: 1, bytesRead: 50, metadataBytes: 250, unavailable: false, resourceLimited: true })
+      }),
+      gap: {
+        kind: "adjacent_turns", root_id: seedRec.record_id, adjacent_turns: 1,
+        target: { kind: "pinned_source", workspace_id: WS, root_id: seedRec.record_id, source_version: seedRec.source_version, content_digest: seedRec.content_digest, delivery_id: "del-adj", label: "R01" }
+      },
+      pool: { byRoot: new Map() }, budgetMaxTokens: 4096, cost: adjCost
+    });
+    expect(adjRes.outcome).toBe("resource_limited");
+    expect(adjCost.snapshot().native_bytes).toBe(300);
+
+    const dirCost = new RequestCostLedger();
+    const dirRes = executeGapAction({
+      input: makeLoopInput({
+        sourceRoot: () => ({ row: null, rowsRead: 1, bytesRead: 25, metadataBytes: 175, unavailable: true })
+      }),
+      gap: { kind: "open_directory_entry", label: "R02", matched_tokens: ["caroline"], target: { kind: "delivery_slot", workspace_id: WS, label: "R02", delivery_id: "del-dir" } },
+      memberIndex: [{
+        label: "R02", root_id: bridgeA.record_id, date: null, line: "dir line", producer: "first-message", in_pool: false,
+        source_target: { root_kind: "source_record", root_id: bridgeA.record_id, source_version: bridgeA.source_version, content_digest: bridgeA.content_digest, evidence_object_id: bridgeA.evidence_object_id }
+      }],
+      pool: { byRoot: new Map() }, budgetMaxTokens: 4096, cost: dirCost
+    });
+    expect(dirRes.outcome).toBe("read_failed");
+    expect(dirCost.snapshot().native_bytes).toBe(200);
+
+    // 2. Partial bridge hydration hitResourceLimit (target 1 hydrated, target 2 resourceLimited) -> budget_exhausted, unsettled action, pool rolled back, incurred cost preserved
+    const partialCost = new RequestCostLedger();
+    const partialLoop = runTaskEvidenceObservationLoop({
+      input: makeLoopInput({
+        ...baseReaders,
+        sourceRoots: () => ({
+          rows: [
+            { kind: "source_record", workspace_id: WS, root_id: bridgeA.record_id, revision: bridgeA.source_version, digest: bridgeA.content_digest, evidence_object_id: bridgeA.evidence_object_id, scope_class: "project", content: bridgeA.source_body! },
+            { kind: "source_record", workspace_id: WS, root_id: bridgeB.record_id, revision: bridgeB.source_version, digest: bridgeB.content_digest, evidence_object_id: bridgeB.evidence_object_id, scope_class: "project", content: bridgeB.source_body! }
+          ],
+          nativeVisits: 2, nativeBytes: 4_000, rowsRead: 2, bytesRead: 120, truncated: false, unavailable: false
+        }),
+        sourceRoot: (req) => {
+          if (req.rootId === bridgeB.record_id) {
+            return { row: null, rowsRead: 1, bytesRead: 64, metadataBytes: 256, unavailable: false, resourceLimited: true };
+          }
+          const base = baseReaders.sourceRoot!(req);
+          return { ...base, metadataBytes: 180 };
+        }
+      }),
+      initialIndex,
+      cost: partialCost,
+      executionReceipt: res.execution_receipt!,
+      deliveryId: "del-partial",
+      requestDigest: "req-partial"
+    });
+    expect(partialLoop.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual([seedRec.record_id]);
+    expect(partialLoop.execution_receipt.verified_session?.settled_action_keys).toEqual([]);
+    expect(partialLoop.execution_receipt.verified_session?.failed_action_keys).toEqual([]);
+    expect(partialLoop.execution_receipt.task_delivery_receipt?.execution_status).toBe("budget_exhausted");
+    expect(partialLoop.execution_receipt.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
+    expect(partialCost.snapshot().native_bytes).toBeGreaterThanOrEqual(4_000 + 64 + 256 + 180);
+
+    // 3. Nomination resource_refusals with 0 targets propagates resource_limited -> budget_exhausted
+    const nomRefusalCost = new RequestCostLedger();
+    const nomRefusalLoop = runTaskEvidenceObservationLoop({
+      input: makeLoopInput({
+        ...baseReaders,
+        sourceRoots: undefined,
+        nominateSources: () => ({
+          result: {
+            policy: "source-index-interleaved-prefix.v1",
+            navigation_digest: null,
+            completion: "partial",
+            nominations: [],
+            accounting: { attempted: 0, admitted: 0, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0, resource_refused: 1, stale: 0, nomination_limit: 0 },
+            resources: { work: 1, memory_bytes: 0, native_bytes: 128, sql_internal_work: "unknown" },
+            resource_refusals: [{ stage: "lexical", phase: "read_budget" }],
+            lexical: { completion: "partial", index_coverage: "partial", reason: "read_budget", limitations: [], tokenization: null },
+            vector: { completion: "not_run", state: null, reason: "read_budget", inspected_windows: 0, invalid_windows: 0, validation: "not_run", ranking: "exact_over_inspected_subset", input: { status: "unavailable", reason: "read_budget" } },
+            limitations: []
+          },
+          witness: [],
+          admitted_roots: []
+        })
+      }),
+      initialIndex,
+      cost: nomRefusalCost,
+      executionReceipt: res.execution_receipt!,
+      deliveryId: "del-nom-refusal",
+      requestDigest: "req-nom-refusal"
+    });
+    expect(nomRefusalLoop.execution_receipt.verified_session?.settled_action_keys).toEqual([]);
+    expect(nomRefusalLoop.execution_receipt.verified_session?.failed_action_keys).toEqual([]);
+    expect(nomRefusalLoop.execution_receipt.task_delivery_receipt?.execution_status).toBe("budget_exhausted");
+    expect(nomRefusalLoop.execution_receipt.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
+
+    // 4. MEMORY_PAYLOAD_READ_RESERVE is held across BOTH discovery legs (no drop from 6 to 1)
+    let nomBudgetSeen: number | undefined;
+    let enumCalledWithReducedHold = false;
+    const holdCostZero = new RequestCostLedger();
+    const holdZeroRes = executeGapAction({
+      input: makeLoopInput({
+        nominateSources: () => { throw new Error("should not call nominateSources when available <= MEMORY_PAYLOAD_READ_RESERVE"); },
+        sourceRoots: () => { throw new Error("should not call sourceRoots when available <= MEMORY_PAYLOAD_READ_RESERVE"); }
+      }, 10 + MEMORY_PAYLOAD_READ_RESERVE),
+      gap: { kind: "bridge_recall", query_hint: "caroline", bridge_tokens: ["caroline"] },
+      pool: { byRoot: new Map() }, budgetMaxTokens: 4096, cost: holdCostZero, finalizationReserve: 10
+    });
+    expect(holdZeroRes.outcome).toBe("resource_limited");
+
+    const holdCostTwo = new RequestCostLedger();
+    const holdTwoRes = executeGapAction({
+      input: makeLoopInput({
+        nominateSources: (args) => {
+          nomBudgetSeen = args.budget.work_units;
+          return {
+            result: null, witness: [], admitted_roots: [],
+            acquisition_resources: { work: 2, memory_bytes: 0, native_bytes: 64, sql_internal_work: "unknown" }
+          };
+        },
+        sourceRoots: () => {
+          enumCalledWithReducedHold = true;
+          return { rows: [], nativeVisits: 0, nativeBytes: 0, rowsRead: 0, bytesRead: 0, truncated: false };
+        }
+      }, 10 + MEMORY_PAYLOAD_READ_RESERVE + 2),
+      gap: { kind: "bridge_recall", query_hint: "caroline", bridge_tokens: ["caroline"] },
+      pool: { byRoot: new Map() }, budgetMaxTokens: 4096, cost: holdCostTwo, finalizationReserve: 10
+    });
+    expect(nomBudgetSeen).toBe(2);
+    expect(enumCalledWithReducedHold).toBe(false);
+    expect(holdTwoRes.outcome).toBe("resource_limited");
   });
 });

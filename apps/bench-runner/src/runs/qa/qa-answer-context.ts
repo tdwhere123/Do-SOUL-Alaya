@@ -1,10 +1,6 @@
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
-import {
-  formatIsoWithUtcWeekday,
-  normalizePublicQaPassages,
-  type QaPublicPassage
-} from "./qa-session-passage-pack.js";
+import { formatIsoWithUtcWeekday, normalizePublicQaPassages, type QaPublicPassage } from "./qa-session-passage-pack.js";
 
 const MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000;
 
@@ -72,19 +68,13 @@ export function parseUtcCalendarDayMs(raw: string | undefined): number | undefin
   const trimmed = raw.trim();
   if (trimmed.length === 0) return undefined;
   const utc = normalizeObservationInstantToUtc(trimmed);
-  let y: number;
-  let m: number;
-  let d: number;
+  let y: number, m: number, d: number;
   if (utc !== undefined) {
-    y = Number(utc.slice(0, 4));
-    m = Number(utc.slice(5, 7));
-    d = Number(utc.slice(8, 10));
+    y = Number(utc.slice(0, 4)); m = Number(utc.slice(5, 7)); d = Number(utc.slice(8, 10));
   } else {
     const match = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:\b|T)/u.exec(trimmed);
     if (match === null) return undefined;
-    y = Number(match[1]);
-    m = Number(match[2]);
-    d = Number(match[3]);
+    y = Number(match[1]); m = Number(match[2]); d = Number(match[3]);
   }
   const ms = Date.UTC(y, m - 1, d);
   const dt = new Date(ms);
@@ -198,7 +188,7 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
   appendConfirmedComponentLines(lines, rec.confirmed_components);
   appendRelationalJoinLines(lines, rec.relational_join, rec.confirmed_components);
   appendExtensiveSumLines(lines, rec);
-  appendTimelineLines(lines, rec.chronological_timeline);
+  appendTimelineLines(lines, rec.chronological_timeline, rec.confirmed_components);
   appendDateDeltaLines(lines, rec.consecutive_date_deltas, rec.span_days_earliest_to_latest);
   appendStateLines(lines, rec.intensive_state_resolutions, rec.latest_active_component);
   appendDisqualifiedLines(lines, rec.disqualified_mentions);
@@ -226,11 +216,12 @@ function appendConfirmedComponentLines(lines: string[], rawComponents: unknown):
     const item = asRecord(rawItem);
     if (item === undefined) continue;
     const when = formatIsoWithUtcWeekday(typeof item.effective_iso === "string" ? item.effective_iso : undefined) ?? "undated";
+    const hasExplicitInterval = asRecord(item.resolved_interval) !== undefined;
     const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
     const key = String(item.canonical_key ?? item.component_id ?? "");
     const bEntries = Object.entries(asRecord(item.bindings) ?? {}).filter(([, v]) => typeof v === "string" && v.length > 0);
     const bindingsPart = bEntries.length > 0 ? ` | bindings=${bEntries.map(([k, v]) => `${k}=${String(v)}`).join(",")}` : "";
-    lines.push(`  - [key=${key} | when=${when} | speaker=${speaker}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`);
+    lines.push(`  - [key=${key} | ${hasExplicitInterval ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${speaker}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`);
   }
 }
 
@@ -287,15 +278,21 @@ function appendExtensiveSumLines(lines: string[], rec: Record<string, unknown>):
   }
 }
 
-function appendTimelineLines(lines: string[], timeline: unknown): void {
+function appendTimelineLines(lines: string[], timeline: unknown, confirmedComponents?: unknown): void {
   if (!Array.isArray(timeline) || timeline.length === 0) return;
+  const hasExplicitTimelineInterval = timeline.some((raw) => asRecord(asRecord(raw)?.resolved_interval) !== undefined);
+  const datedCount = Array.isArray(confirmedComponents)
+    ? confirmedComponents.filter((raw) => { const r = asRecord(raw); return typeof r?.effective_iso === "string" && r.effective_iso.length > 0; }).length
+    : 0;
+  if (!hasExplicitTimelineInterval && datedCount < 2) return;
   lines.push("evidence_synthesis.chronological_timeline:");
   for (const rawItem of timeline.slice(0, 24)) {
     const item = asRecord(rawItem);
     if (item === undefined) continue;
     const when = formatIsoWithUtcWeekday(typeof item.effective_iso === "string" ? item.effective_iso : undefined) ?? "undated";
+    const hasExplicitInterval = asRecord(item.resolved_interval) !== undefined;
     const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
-    lines.push(`  - [${when} | speaker=${speaker} | key=${String(item.canonical_key ?? item.component_id ?? "")} | qual=${String(item.qualification ?? "unknown")}]: "${String(item.representative_quote ?? "")}"`);
+    lines.push(`  - [${hasExplicitInterval ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${speaker} | key=${String(item.canonical_key ?? item.component_id ?? "")} | qual=${String(item.qualification ?? "unknown")}]: "${String(item.representative_quote ?? "")}"`);
   }
 }
 

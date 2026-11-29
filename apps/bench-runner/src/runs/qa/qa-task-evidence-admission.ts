@@ -1,27 +1,12 @@
 import {
-  admitGroundedDifferenceEdge,
-  admitGroundedEqualityEdge,
-  admitGroundedObservation,
-  fieldContractSha256
+  admitGroundedDifferenceEdge, admitGroundedEqualityEdge, admitGroundedObservation, fieldContractSha256
 } from "@do-soul/alaya-core";
 import {
-  CallerTaskEvidenceRequestSchema,
-  TASK_EVIDENCE_MAX_OBSERVATION_STEPS,
-  TaskContractSchema,
-  canonicalJson,
-  compareObservationInstants,
-  ftsSurfaceTokens,
-  normalizeObservationInstantToUtc,
-  type CallerTaskEvidenceRequest,
-  type GroundedDifferenceEdge,
-  type GroundedEqualityEdge,
-  type GroundedObservation,
-  type GroundedObservationInput,
-  type HostSpanCatalog,
-  type ObservationReadTarget,
-  type PremiseGoal,
-  type TaskContract,
-  type TemporalReadingInput
+  CallerTaskEvidenceRequestSchema, TASK_EVIDENCE_MAX_OBSERVATION_STEPS, TaskContractSchema,
+  canonicalJson, compareObservationInstants, ftsSurfaceTokens, normalizeObservationInstantToUtc,
+  type CallerTaskEvidenceRequest, type GroundedDifferenceEdge, type GroundedEqualityEdge,
+  type GroundedObservation, type GroundedObservationInput, type HostSpanCatalog,
+  type ObservationReadTarget, type PremiseGoal, type TaskContract, type TemporalReadingInput
 } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "./qa-public-recall.js";
 import type { GroundingCatalogs, GroundingProposal } from "./qa-task-evidence-catalog.js";
@@ -46,15 +31,27 @@ export function admitGroundingProposal(
   const rawTaskKind = asBoundedId(contractRecord?.task_kind);
   const contract = sanitizeTaskContract(proposal.contract, question, questionDate);
   const admitted: GroundedObservation[] = [];
+  const usedObsIds = new Set<string>();
   const seenObservationKeys = new Map<string, string>();
   const idRemap = new Map<string, string>();
   let rejectedMentions = 0;
-  for (const mention of proposal.mentions) {
-    const observation = admitMention(mention, catalogs, contract, rawTaskKind);
+  for (const [idx, mention] of proposal.mentions.entries()) {
+    const rawObsId = asBoundedId(mention.observation_id) ?? `obs-${idx + 1}`;
+    let uniqueObsId = rawObsId;
+    for (let suffix = idx + 1; usedObsIds.has(uniqueObsId); suffix += 1) {
+      const tag = `_${suffix}`;
+      uniqueObsId = `${rawObsId.slice(0, 128 - tag.length)}${tag}`;
+    }
+    const observation = admitMention(mention, uniqueObsId, catalogs, contract, rawTaskKind);
     if (observation === undefined) { rejectedMentions += 1; continue; }
     const dedupKey = `${observation.root_id}\0${observation.mention_span.span_id}\0${observation.canonical_key ?? observation.observation_id}\0${observation.bindings?.weekday ?? ""}\0${observation.bindings?.holder ?? ""}\0${observation.bindings?.item_class ?? ""}`;
     const existingId = seenObservationKeys.get(dedupKey);
-    if (existingId !== undefined) { idRemap.set(observation.observation_id, existingId); continue; }
+    if (existingId !== undefined) {
+      idRemap.set(observation.observation_id, existingId);
+      if (rawObsId !== observation.observation_id && !idRemap.has(rawObsId)) idRemap.set(rawObsId, existingId);
+      continue;
+    }
+    usedObsIds.add(observation.observation_id);
     seenObservationKeys.set(dedupKey, observation.observation_id);
     idRemap.set(observation.observation_id, observation.observation_id);
     admitted.push(observation);
@@ -130,8 +127,7 @@ function mapObjective(record: Record<string, unknown>, questionDate?: string): T
   if (kind === "count" || kind === "measure_sum") return { kind: "exact_count" };
   if (kind === "existence") return { kind: "at_least_k", threshold_k: 1 };
   if (kind === "state_latest") {
-    const latest = asPublicRecord(record.latest);
-    const asOf = normalizeInstant(asString(latest?.as_of_iso) ?? questionDate, "end");
+    const asOf = normalizeInstant(questionDate, "end") ?? normalizeInstant(asString(asPublicRecord(record.latest)?.as_of_iso), "end");
     return asOf === undefined ? { kind: "latest" } : { kind: "latest", as_of_iso: asOf };
   }
   return { kind: "open_qa" };
@@ -238,12 +234,12 @@ function snapSpanByQuote(
 }
 
 function admitMention(
-  mention: Record<string, unknown>, catalogs: GroundingCatalogs, contract: TaskContract | undefined, rawTaskKind?: string
+  mention: Record<string, unknown>, observationId: string, catalogs: GroundingCatalogs, contract: TaskContract | undefined, rawTaskKind?: string
 ): GroundedObservation | undefined {
-  const spanRef = asBoundedId(mention.span_id), observationId = asBoundedId(mention.observation_id);
-  if (spanRef === undefined || observationId === undefined) return undefined;
+  const spanRef = asBoundedId(mention.span_id);
+  if (spanRef === undefined) return undefined;
   const directBinding = catalogs.bySpanRef.get(spanRef);
-  const quote = asString(mention.verbatim_text);
+  const quote = asString(mention.verbatim_text) ?? asString(mention.quote);
   const binding = quote === undefined ? directBinding
     : directBinding !== undefined && spanMatchesQuote(directBinding.span.text, quote) ? directBinding
       : snapSpanByQuote(catalogs, spanRef, directBinding?.catalog, quote);
@@ -269,11 +265,13 @@ function buildObservationCandidate(
 ): GroundedObservationInput {
   const rawKey = cleanEntityId(mention.item_id) ?? cleanEntityId(mention.binding_key) ?? cleanEntityId(mention.entity_binding);
   const canonicalKey = asCanonicalId(rawKey);
-  const temporal = mapTemporalReading(mention.time_binding, spanId, catalog, catalogs);
+  const temporal = mapTemporalReading(mention.time_binding, mention.date_iso, mention.end_iso, spanId, catalog, catalogs);
   const effectiveAt = temporal.kind === "interval" ? temporal.start_iso : undefined;
-  const goalIds = boundedIdArray(mention.satisfied_goal_ids, 16);
+  const goalIds = boundedIdArray(mention.satisfied_goal_ids ?? mention.goal_ids, 16);
   const bindings = mapVariableBindings(mention, contract?.identity_sort);
-  const measure = mapMeasure(mention.measure, mention.state_update, rawTaskKind === "measure_sum");
+  const measure = rawTaskKind === "count" || contract?.identity_sort?.kind === "recurrence_slot"
+    ? undefined
+    : mapMeasure(mention.measure, mention.state_update, rawTaskKind === "measure_sum");
   const stateVal = stateValue(mention), supersedes = asBoundedId(mention.supersedes_observation_id);
   return {
     observation_id: observationId, task_revision: contract?.task_revision ?? "qa-task-1",
@@ -303,20 +301,24 @@ function buildReadTarget(catalog: HostSpanCatalog): ObservationReadTarget {
 
 function mapTemporalReading(
   timeBinding: unknown,
+  rawDateIso: unknown,
+  rawEndIso: unknown,
   fallbackSpanId: string,
   catalog: HostSpanCatalog,
   catalogs: GroundingCatalogs
 ): TemporalReadingInput {
   const record = asPublicRecord(timeBinding);
-  if (record === undefined || record.kind === "unbound") return { kind: "undated" };
-  const rawStart = asString(record.start_iso);
-  const rawEnd = asString(record.end_iso) ?? rawStart;
+  const hasBinding = record !== undefined && record.kind !== "unbound";
+  const fallbackDate = asString(rawDateIso);
+  if (!hasBinding && fallbackDate === undefined) return { kind: "undated" };
+  const rawStart = hasBinding ? asString(record.start_iso) : fallbackDate;
+  const rawEnd = hasBinding ? (asString(record.end_iso) ?? rawStart) : (asString(rawEndIso) ?? fallbackDate);
   const startIso = normalizeInstant(rawStart, "start");
   const endIso = normalizeInstant(rawEnd, "end");
   if (startIso === undefined || endIso === undefined) return { kind: "undated" };
   const cmp = compareObservationInstants(startIso, endIso);
   if (cmp === undefined || cmp > 0) return { kind: "undated" };
-  const candidateSpanRef = asBoundedId(record.time_span_id);
+  const candidateSpanRef = hasBinding ? asBoundedId(record.time_span_id) : undefined;
   const refBinding = candidateSpanRef === undefined ? undefined : catalogs.bySpanRef.get(candidateSpanRef);
   const sameCatalogSpanId = refBinding !== undefined && refBinding.catalog === catalog
     ? refBinding.span.span_id
@@ -336,6 +338,10 @@ function mapVariableBindings(mention: Record<string, unknown>, identitySort: Tas
       if (k !== undefined && v !== undefined && v.length <= 256 && Object.keys(out).length < 16) out[k] = v;
     }
   }
+  const rawWeekday = mention.weekday;
+  const weekdayValid = (typeof rawWeekday === "number" && Number.isInteger(rawWeekday) && rawWeekday >= 1 && rawWeekday <= 7)
+    || (typeof rawWeekday === "string" && /^[1-7]$/u.test(rawWeekday.trim()));
+  if (weekdayValid && out.weekday === undefined && Object.keys(out).length < 16) out.weekday = String(rawWeekday).trim();
   const update = asPublicRecord(mention.state_update);
   const sortKey = cleanEntityId(mention.item_id) ?? cleanEntityId(mention.binding_key) ?? cleanEntityId(mention.entity_binding);
   if ((identitySort?.kind === "entity" || identitySort?.kind === "event_instance") && sortKey !== undefined && sortKey.length <= 256 && out[identitySort.kind] === undefined && Object.keys(out).length < 16) {
@@ -352,6 +358,8 @@ function mentionPolarity(mention: Record<string, unknown>): "true" | "false" | "
   const polarity = asString(mention.polarity);
   if (polarity === "negated") return "false";
   if (polarity === "hypothetical" || polarity === "queried") return "unknown";
+  const leanStatus = asString(mention.status);
+  if (leanStatus === "negated" || leanStatus === "disqualified") return "false";
   const status = asString(asPublicRecord(mention.qualification)?.status);
   if (status === "disqualified") return "false";
   if (status === "guarded") return "unknown";
@@ -359,8 +367,9 @@ function mentionPolarity(mention: Record<string, unknown>): "true" | "false" | "
 }
 
 function mentionCategory(mention: Record<string, unknown>): "true" | "false" | "unknown" {
+  const leanStatus = asString(mention.status);
   const status = asString(asPublicRecord(mention.qualification)?.status);
-  if (status === "disqualified") return "false";
+  if (status === "disqualified" || leanStatus === "disqualified") return "false";
   if (status === "guarded") return "unknown";
   return "true";
 }
@@ -368,15 +377,15 @@ function mentionCategory(mention: Record<string, unknown>): "true" | "false" | "
 function mentionSubjectMatch(mention: Record<string, unknown>, contract: TaskContract | undefined): "true" | "false" | "unknown" {
   const base = mentionPolarity(mention);
   if (base === "true" && contract?.subject_requirement === "attributed_match") {
-    const holder = asString(mention.holder_binding);
+    const holder = asString(mention.holder_binding) ?? asString(mention.holder);
     if (holder === "other_person" || holder === "assistant") return "false";
   }
   return base;
 }
 
 function mentionRealization(mention: Record<string, unknown>): GroundedObservation["realization_state"] {
-  const value = asString(mention.realization);
-  if (value === "planned_or_intended") return "planned_or_hypothetical";
+  const value = asString(mention.realization) ?? asString(mention.status);
+  if (value === "planned_or_intended" || value === "planned") return "planned_or_hypothetical";
   if (value === "uncertain") return "unknown";
   return "realized_current";
 }

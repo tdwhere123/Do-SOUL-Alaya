@@ -956,4 +956,64 @@ describe("chunked map-reduce reader", () => {
     expect(mapChat.mock.calls.length).toBe(mapCallsBefore);
     expect(reused.context).toContain("[Pinned Verbatim Excerpts]");
   });
+
+  it("distinguishes event_date= vs chat_recorded= in confirmed_components and gates chronological_timeline on explicit intervals or >=2 dated components", () => {
+    const singleUndatedInterval = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        evidence_synthesis: {
+          confirmed_components: [{
+            component_id: "c1", canonical_key: "book-1", speaker: "Maya",
+            effective_iso: "2023-05-10T10:00:00.000Z", resolved_interval: null,
+            representative_quote: "I finished an older 856-page novel."
+          }],
+          chronological_timeline: [{
+            component_id: "c1", canonical_key: "book-1", qualification: "true",
+            effective_iso: "2023-05-10T10:00:00.000Z", resolved_interval: null,
+            speaker: "Maya", representative_quote: "I finished an older 856-page novel."
+          }]
+        }
+      }
+    });
+    expect(singleUndatedInterval.context).toContain("chat_recorded=2023-05-10T10:00:00.000Z");
+    expect(singleUndatedInterval.context).not.toContain("event_date=");
+    expect(singleUndatedInterval.context).not.toContain("evidence_synthesis.chronological_timeline:");
+
+    const explicitAndMixed = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        evidence_synthesis: {
+          confirmed_components: [
+            {
+              component_id: "c1", canonical_key: "book-1", speaker: "Maya",
+              effective_iso: "2023-05-10T10:00:00.000Z", resolved_interval: null,
+              representative_quote: "Finished an older novel."
+            },
+            {
+              component_id: "c2", canonical_key: "book-2", speaker: "Maya",
+              effective_iso: "2023-04-02T00:00:00.000Z",
+              resolved_interval: { start_iso: "2023-04-02T00:00:00Z", end_iso: "2023-04-02T23:59:59Z", verbatim_anchor: "April 2" },
+              representative_quote: "Finished second book on April 2."
+            }
+          ],
+          chronological_timeline: [
+            {
+              component_id: "c2", canonical_key: "book-2", qualification: "true",
+              effective_iso: "2023-04-02T00:00:00.000Z",
+              resolved_interval: { start_iso: "2023-04-02T00:00:00Z", end_iso: "2023-04-02T23:59:59Z", verbatim_anchor: "April 2" },
+              speaker: "Maya", representative_quote: "Finished second book on April 2."
+            },
+            {
+              component_id: "c1", canonical_key: "book-1", qualification: "true",
+              effective_iso: "2023-05-10T10:00:00.000Z", resolved_interval: null,
+              speaker: "Maya", representative_quote: "Finished an older novel."
+            }
+          ]
+        }
+      }
+    });
+    expect(explicitAndMixed.context).toContain("evidence_synthesis.chronological_timeline:");
+    expect(explicitAndMixed.context).toContain("[event_date=2023-04-02T00:00:00.000Z (2023-04-02 Sun) | speaker=Maya | key=book-2 | qual=true]");
+    expect(explicitAndMixed.context).toContain("[chat_recorded=2023-05-10T10:00:00.000Z (2023-05-10 Wed) | speaker=Maya | key=book-1 | qual=true]");
+  });
 });

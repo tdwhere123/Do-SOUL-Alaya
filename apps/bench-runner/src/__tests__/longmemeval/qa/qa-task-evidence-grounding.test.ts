@@ -1149,12 +1149,12 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     if (admission.contract?.temporal_requirement.kind === "within_window") {
       expect(admission.contract.temporal_requirement.intervals).toHaveLength(2);
     }
-    // w-tue & w-thu kept on same span; m-dup2 deduped against m-dup1; m-kit got slugged key + normalized extensive measure without state_key
+    // w-tue & w-thu kept on same span; m-dup2 deduped against m-dup1; m-kit got slugged key and count/weekday_slot strips measure
     expect(admission.observations.map((o) => o.observation_id)).toEqual(["w-tue", "w-thu", "m-kit", "m-dup1", "m-asst", "m-plan"]);
     expect(admission.observations.find((o) => o.observation_id === "w-tue")?.realization_state).toBe("realized_current");
     expect(admission.observations.find((o) => o.observation_id === "w-tue")?.bindings).toMatchObject({ weekday: "2" });
     expect(admission.observations.find((o) => o.observation_id === "m-kit")?.canonical_key).toBe("1/72-b-29-bomber");
-    expect(admission.observations.find((o) => o.observation_id === "m-kit")?.measure).toEqual({ value: 416, unit: "pages", kind: "extensive" });
+    expect(admission.observations.find((o) => o.observation_id === "m-kit")?.measure).toBeUndefined();
     expect(admission.observations.find((o) => o.observation_id === "m-asst")?.subject_match).toBe("false");
 
     // holder_item_class & premise_goals output_vars clearing on bridge goals
@@ -1249,5 +1249,72 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     expect(sumAdmission.contract?.temporal_requirement).toEqual({ kind: "any" });
     expect(sumAdmission.contract?.identity_sort).toEqual({ kind: "holder_item_class", holders: ["relaxes", "energizes"] });
     expect(sumAdmission.observations.every((o) => o.measure?.kind === "extensive")).toBe(true);
+  });
+
+  it("handles lean mention keys, unique observation_id minting, state_latest questionDate precedence, count measure stripping, and byte-contained catalog deduplication", () => {
+    const fullTurn = "User: Maya: I practice yoga on Tuesdays and Thursdays, finished a 416-page novel, and hope to visit Sweden.";
+    const subSlice = "I practice yoga on Tuesdays and Thursdays";
+    const subStart = Buffer.byteLength("User: Maya: ", "utf8");
+    const subEnd = subStart + Buffer.byteLength(subSlice, "utf8");
+    const makeRow = (text: string, start: number, end: number) => ({
+      object_kind: "source_evidence",
+      payload_available: true,
+      content_preview: text,
+      recorded_role: "Maya",
+      source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
+      target: {
+        kind: "source_evidence",
+        workspace_id: "ws-qa",
+        root_kind: "source_record",
+        root_id: "root-contained",
+        source_version: "v1",
+        content_digest: DIGEST,
+        evidence_object_id: null,
+        span: { content_start: start, content_end: end, content_complete: true, original_complete: true }
+      }
+    });
+    const deduped = extractFocusedCatalogsForRoots(
+      [{ results: [makeRow(subSlice, subStart, subEnd)] }, { results: [makeRow(fullTurn, 0, Buffer.byteLength(fullTurn, "utf8"))] }],
+      "ws-qa",
+      new Set(["root-contained"])
+    );
+    expect(deduped.catalogs).toHaveLength(1);
+    expect(deduped.catalogs[0]!.exposure.start_byte).toBe(0);
+
+    const leanWeekdayAdmission = admitGroundingProposal({
+      contract: { task_kind: "count", identity_sort: "weekday_slot", subject_requirement: "attributed_match", include_planned: false },
+      mentions: [
+        { observation_id: "C1:S1", span_id: "C1:S1", quote: "Tuesdays", item_id: "yoga-tue", holder: "self_user", status: "habitual", weekday: 2, measure: { value: 2, unit: "days" }, date_iso: null },
+        { observation_id: "C1:S1", span_id: "C1:S1", quote: "Thursdays", item_id: "yoga-thu", holder: "self_user", status: "habitual", weekday: 4, measure: { value: 2, unit: "days" }, date_iso: null },
+        { span_id: "C1:S1", quote: "416-page novel", item_id: "novel-416p", holder: "self_user", status: "realized", date_iso: "2023-05-08", measure: { value: 416, unit: "pages" } },
+        { span_id: "C1:S1", quote: "hope to visit Sweden", item_id: "sweden-trip", holder: "other_person", status: "planned", goal_ids: ["g1"] },
+        { span_id: "C1:S1", quote: "yoga", item_id: "neg-yoga", holder: "self_user", status: "negated" },
+        { span_id: "C1:S1", quote: "yoga", item_id: "disq-yoga", holder: "self_user", status: "disqualified" }
+      ],
+      equality_edges: [],
+      difference_edges: []
+    }, deduped, "How many days a week do I do yoga?", "2023-06-01");
+
+    expect(leanWeekdayAdmission.observations).toHaveLength(6);
+    expect(new Set(leanWeekdayAdmission.observations.map((o) => o.observation_id)).size).toBe(6);
+    expect(leanWeekdayAdmission.observations[0]!.observation_id).toBe("C1:S1");
+    expect(leanWeekdayAdmission.observations[1]!.observation_id).toBe("C1:S1_2");
+    expect(leanWeekdayAdmission.observations[0]!.bindings).toMatchObject({ weekday: "2" });
+    expect(leanWeekdayAdmission.observations[1]!.bindings).toMatchObject({ weekday: "4" });
+    expect(leanWeekdayAdmission.observations.every((o) => o.measure === undefined)).toBe(true);
+    expect(leanWeekdayAdmission.observations[2]!.temporal_reading.kind).toBe("interval");
+    expect(leanWeekdayAdmission.observations[3]!.realization_state).toBe("planned_or_hypothetical");
+    expect(leanWeekdayAdmission.observations[3]!.subject_match).toBe("false");
+    expect(leanWeekdayAdmission.observations[3]!.goal_ids).toEqual(["g1"]);
+    expect(leanWeekdayAdmission.observations[4]!.subject_match).toBe("false");
+    expect(leanWeekdayAdmission.observations[5]!.category_match).toBe("false");
+
+    const latestAdmission = admitGroundingProposal({
+      contract: { task_kind: "state_latest", latest: { entity_key: "caroline", attribute_key: "home_country", as_of_iso: "2019-10-22" } },
+      mentions: [{ span_id: "C1:S1", quote: "Sweden", item_id: "sweden", holder: "self_user", status: "realized" }],
+      equality_edges: [],
+      difference_edges: []
+    }, deduped, "What is Caroline's home country?", "2023-06-01");
+    expect(latestAdmission.contract?.objective).toEqual({ kind: "latest", as_of_iso: "2023-06-01T23:59:59Z" });
   });
 });

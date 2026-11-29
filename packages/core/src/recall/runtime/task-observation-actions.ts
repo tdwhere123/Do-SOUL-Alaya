@@ -112,7 +112,7 @@ function executeOpenAt(
   });
   const resourceLimited = page.resourceLimited === true && !page.unavailable;
   const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
-  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead);
+  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead + (page.metadataBytes ?? 0));
   if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.row?.content === undefined) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   const chunkText = page.row.content;
@@ -205,7 +205,7 @@ function executeAdjacentTurns(
   });
   const resourceLimited = page.resourceLimited === true && !page.unavailable;
   const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
-  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead);
+  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead + (page.metadataBytes ?? 0));
   if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.rows.length === 0) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   let newlyCoveredBytes = 0;
@@ -247,7 +247,7 @@ function executeOpenDirectoryEntry(
   });
   const resourceLimited = page.resourceLimited === true && !page.unavailable;
   const work = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
-  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead);
+  chargePayloadWork(cost, work, page.rowsRead, page.bytesRead + (page.metadataBytes ?? 0));
   if (resourceLimited) return { outcome: "resource_limited", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (page.unavailable || page.row === null) return { outcome: "read_failed", workCost: work, newlyCoveredBytes: 0, addedRootIds: [] };
   if (!sourceScopeEligible(input.authorized_scopes, page.row.scope_class)) {
@@ -266,7 +266,7 @@ function executeBridgeRecall(
   finalizationReserve: number
 ): ActionExecutionOutcome {
   const available = availableLoopWork(input, cost, finalizationReserve);
-  if (available < 2 || remainingLoopMemoryBytes(input, cost) < 1) {
+  if (available < MEMORY_PAYLOAD_READ_RESERVE + 1 || remainingLoopMemoryBytes(input, cost) < 1) {
     return { outcome: "resource_limited", workCost: 0, newlyCoveredBytes: 0, addedRootIds: [] };
   }
   const collected = collectBridgeCandidateTargets(input, gap, cost, finalizationReserve);
@@ -280,7 +280,6 @@ function executeBridgeRecall(
   }
   let newlyCoveredBytes = 0;
   let workCost = collected.workCost;
-  let hydratedAny = false;
   let hitResourceLimit = collected.resourceLimited;
   const addedRootIds: string[] = [];
   for (const t of collected.targets) {
@@ -301,7 +300,7 @@ function executeBridgeRecall(
     const resourceLimited = page.resourceLimited === true && !page.unavailable;
     const w = resourceLimited ? Math.max(0, page.nativeWork ?? page.rowsRead) : Math.max(1, page.nativeWork ?? page.rowsRead);
     workCost += w;
-    chargePayloadWork(cost, w, page.rowsRead, page.bytesRead);
+    chargePayloadWork(cost, w, page.rowsRead, page.bytesRead + (page.metadataBytes ?? 0));
     if (resourceLimited) {
       hitResourceLimit = true;
       break;
@@ -309,11 +308,10 @@ function executeBridgeRecall(
     if (page.unavailable || page.row === null) continue;
     if (!sourceScopeEligible(input.authorized_scopes, page.row.scope_class)) continue;
     const added = upsertHydratedRowIntoPool(input, pool, page.row, budgetMaxTokens);
-    hydratedAny = true;
     if (added > 0) addedRootIds.push(page.row.root_id);
     newlyCoveredBytes += added;
   }
-  if (!hydratedAny && hitResourceLimit) {
+  if (hitResourceLimit) {
     return { outcome: "resource_limited", workCost, newlyCoveredBytes: 0, addedRootIds: [] };
   }
   return { outcome: "observed", workCost: Math.max(1, workCost), newlyCoveredBytes, addedRootIds };
@@ -335,9 +333,12 @@ function collectBridgeCandidateTargets(
   };
   let workCost = 0;
   let resourceLimited = false;
-  const hydrateHoldFor = (avail: number): number => (avail >= MEMORY_PAYLOAD_READ_RESERVE + 1 ? MEMORY_PAYLOAD_READ_RESERVE : 1);
+  const hydrateHold = MEMORY_PAYLOAD_READ_RESERVE;
   const availableBeforeNom = availableLoopWork(input, cost, finalizationReserve);
-  const availableForNom = Math.max(0, availableBeforeNom - hydrateHoldFor(availableBeforeNom));
+  if (availableBeforeNom <= hydrateHold || remainingLoopMemoryBytes(input, cost) < 1) {
+    return { targets: [], workCost: 0, resourceLimited: true };
+  }
+  const availableForNom = Math.max(0, availableBeforeNom - hydrateHold);
   const remBytesForNom = remainingLoopMemoryBytes(input, cost);
   if (input.readers.nominateSources !== undefined && input.authorized_scopes !== undefined && availableForNom > 0 && remBytesForNom >= 1) {
     const nom = input.readers.nominateSources({
@@ -352,13 +353,22 @@ function collectBridgeCandidateTargets(
       if (nomWork > 0) cost.addFieldBudgetWork(nomWork);
       workCost += nomWork;
     }
+    if (
+      nom.result !== null &&
+      (nom.result.accounting.resource_refused > 0 ||
+        nom.result.resource_refusals.length > 0 ||
+        nom.result.lexical.reason === "read_budget" ||
+        nom.result.vector.reason === "read_budget")
+    ) {
+      resourceLimited = true;
+    }
     for (const r of nom.admitted_roots ?? []) pushTarget(r);
     for (const r of nom.result?.nominations ?? []) {
       if (r.source.target.kind === "source_evidence") pushTarget(r.source.target);
     }
   }
   const availableBeforeEnum = availableLoopWork(input, cost, finalizationReserve);
-  const availableForEnum = Math.max(0, availableBeforeEnum - hydrateHoldFor(availableBeforeEnum));
+  const availableForEnum = Math.max(0, availableBeforeEnum - hydrateHold);
   const remBytesForEnum = remainingLoopMemoryBytes(input, cost);
   if (input.readers.sourceRoots !== undefined) {
     if (availableForEnum > 0 && remBytesForEnum >= 1) {
@@ -367,7 +377,7 @@ function collectBridgeCandidateTargets(
         workLimit: availableForEnum, nativeByteLimit: remBytesForEnum
       });
       const srWork = Math.max(0, page.nativeWork ?? page.nativeVisits ?? page.rowsRead);
-      chargePayloadWork(cost, srWork, page.rowsRead, page.bytesRead, page.nativeVisits);
+      chargePayloadWork(cost, srWork, page.rowsRead, Math.max(page.bytesRead, page.nativeBytes ?? 0), page.nativeVisits);
       workCost += srWork;
       if (page.resourceLimited === true && !page.unavailable) resourceLimited = true;
       const bridgeSet = new Set(gap.bridge_tokens.flatMap(tokenizeNeutral));
