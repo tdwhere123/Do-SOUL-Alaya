@@ -4,10 +4,12 @@ import { z } from "zod";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import {
   formatPublicRecallContext,
-  normalizePublicQaPassages,
-  type QaMemberIndexLine,
-  type QaPublicPassage
+  type QaMemberIndexLine
 } from "../../qa/qa-answer-context.js";
+import {
+  normalizePublicQaPassages,
+  type QaPublicPassage
+} from "../../qa/qa-session-passage-pack.js";
 import { buildAnswerPrompt, type QaDeliveredCandidate } from "../../qa/qa-harness.js";
 import type {
   OpenAiBatchHttp,

@@ -18,10 +18,11 @@ import {
   sourceTargetOf,
   type PublicRowFragment
 } from "./qa-public-recall.js";
+import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
-const MAX_PROMPT_SPANS = 160;
-const MAX_PROMPT_SPAN_CHARS = 28_000;
+const MAX_PROMPT_SPANS = 280;
+const MAX_PROMPT_SPAN_CHARS = 36_000;
 
 export interface SpanRefBinding {
   readonly catalog: HostSpanCatalog;
@@ -154,7 +155,7 @@ function leafPromptSpansForCatalog(catalog: HostSpanCatalog): readonly IssuedSpa
 export function issuedSpanPromptLines(catalogs: readonly HostSpanCatalog[]): readonly string[] {
   const perCatalog: PromptSpanCandidate[][] = catalogs.map((catalog, catalogIdx) => {
     const srcNum = catalogIdx + 1;
-    const recorded = catalog.exposure.recorded_at ?? "";
+    const recorded = formatIsoWithUtcWeekday(catalog.exposure.recorded_at) ?? "";
     const speaker = catalog.exposure.turn_attribution?.speaker ?? "";
     return leafPromptSpansForCatalog(catalog).map((span) => ({
       catalogIdx,
@@ -219,7 +220,8 @@ export function groundingSystemPrompt(): string {
     "Return one JSON object only.",
     "Use only the supplied question, question_date, issued spans, and directory lines.",
     "Never invent span_id values; cite exact C<n>:S<m> span_id strings from spans (e.g. C1:S1, C2:S3).",
-    "Navigation fields: ALWAYS include 3 to 5 diverse bridge_queries (covering alternate phrasings, entity-attribute pairs, subtypes, or missing multi-session items not yet fully answered by the current spans), plus relevant open_directory_labels (up to 3 matching directory labels like \"R17\") and expand_adjacent_sources (up to 3 1-based src integers needing adjacent turns or continuation).",
+    "Navigation fields: include up to 6 diverse bridge_queries covering missing multi-session premises, entity full names/aliases discovered in spans, standard spelling variants if the question has a typo, subtypes, and related activities; include relevant open_directory_labels (up to 3 matching directory labels like \"R17\") and expand_adjacent_sources (up to 4 1-based src integers whenever a source is part of a multi-turn Q&A exchange or hints at adjacent reaction/details).",
+    "Extraction rules: extract every qualifying C<n>:S<m> mention across all catalogs, set measure ({value, unit, extensive}) on counted/measured quantities, and resolve relative dates in time_binding against each span's recorded date and weekday.",
     "Schema:",
     '{"contract":{"task_kind":"open_qa"|"count"|"measure_sum"|"temporal_diff"|"state_latest"|"existence",',
     '"identity_sort":"occurrence"|"event_episode"|"entity"|"type_category"|"attribute_state",',
@@ -252,9 +254,10 @@ export function groundingUserPrompt(input: {
   readonly spanLines: readonly string[];
   readonly directoryLines: readonly string[];
 }): string {
-  const dateLine = input.questionDate === undefined || input.questionDate.length === 0
+  const formattedDate = formatIsoWithUtcWeekday(input.questionDate);
+  const dateLine = formattedDate === undefined || formattedDate.length === 0
     ? ""
-    : `\nquestion_date: ${input.questionDate}`;
+    : `\nquestion_date: ${formattedDate}`;
   return `question: ${input.question}${dateLine}\nspans:\n${input.spanLines.join("\n")}\ndirectory:\n${input.directoryLines.join("\n")}`;
 }
 
@@ -349,16 +352,19 @@ function publicRecordedAt(
   row: Record<string, unknown>,
   decodedDisclosure: SourceDisclosure | undefined
 ): string | undefined {
-  if (typeof row.recorded_at === "string" && row.recorded_at.length > 0) return row.recorded_at;
   const sourceTime = asPublicRecord(row.source_time);
-  if (sourceTime?.kind === "known" && typeof sourceTime.at === "string" && sourceTime.at.length > 0) {
-    return sourceTime.at;
+  if (sourceTime !== undefined) {
+    if (sourceTime.kind === "known" && typeof sourceTime.at === "string" && sourceTime.at.length > 0) {
+      return sourceTime.at;
+    }
+    if (sourceTime.kind === "unknown") return undefined;
   }
   if (decodedDisclosure !== undefined) {
     const disclosed = sourceDisclosure(decodedDisclosure).source_time;
     if (disclosed?.kind === "known" && disclosed.at.length > 0) return disclosed.at;
+    if (disclosed?.kind === "unknown") return undefined;
   }
-  return undefined;
+  return typeof row.recorded_at === "string" && row.recorded_at.length > 0 ? row.recorded_at : undefined;
 }
 
 function publicSpeaker(row: Record<string, unknown>): string | undefined {
@@ -389,7 +395,7 @@ function parseBridgeQueries(value: unknown): readonly string[] | undefined {
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(text);
-    if (out.length >= 5) break;
+    if (out.length >= 6) break;
   }
   return out.length === 0 ? undefined : out;
 }
@@ -417,7 +423,7 @@ function parseAdjacentSourceIndices(value: unknown): readonly number[] | undefin
     if (!Number.isSafeInteger(num) || num < 1 || seen.has(num)) continue;
     seen.add(num);
     out.push(num);
-    if (out.length >= 3) break;
+    if (out.length >= 4) break;
   }
   return out.length === 0 ? undefined : out;
 }

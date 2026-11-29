@@ -299,8 +299,8 @@ describe("runGroundedTaskEvidenceRecall", () => {
       }, async () => "yes");
 
       expect(capturedReaderPrompt).toContain("[Public calculation]");
-      expect(capturedReaderPrompt).toContain("evidence_synthesis=");
-      expect(capturedReaderPrompt).toContain("\"total\":50");
+      expect(capturedReaderPrompt).toContain("evidence_synthesis.extensive_sums:");
+      expect(capturedReaderPrompt).toContain("total=50");
       expect(verdict.correct).toBe(true);
 
       // Direct BenchDaemonHandle.recall with task_evidence aligns response.delivery_id and wire_bytes with task_delivery_receipt
@@ -418,8 +418,8 @@ describe("runGroundedTaskEvidenceRecall", () => {
     expect(catalogs.bySpanRef.get("C1:S1")?.catalog.exposure.root_id).toBe("root-alpha");
     expect(catalogs.bySpanRef.get("C2:S1")?.catalog.exposure.root_id).toBe("root-beta");
     const promptLines = issuedSpanPromptLines(catalogs.catalogs);
-    expect(promptLines[0]).toContain("[C1:S1 | src=1 | recorded=2023-05-02T10:00:00.000Z | speaker=]:");
-    expect(promptLines[1]).toContain("[C2:S1 | src=2 | recorded=2023-05-09T14:30:00.000Z | speaker=]:");
+    expect(promptLines[0]).toContain("[C1:S1 | src=1 | recorded=2023-05-02T10:00:00.000Z (2023-05-02 Tue) | speaker=]:");
+    expect(promptLines[1]).toContain("[C2:S1 | src=2 | recorded=2023-05-09T14:30:00.000Z (2023-05-09 Tue) | speaker=]:");
 
     const followup = vi.fn(async (taskEvidence) => ({ ...recall, taskEvidence }));
     const grounded = await runGroundedTaskEvidenceRecall({
@@ -730,7 +730,7 @@ describe("runGroundedTaskEvidenceRecall", () => {
     });
 
     expect(chatPass).toBe(2);
-    expect(runOpenPointer).toHaveBeenCalledTimes(2);
+    expect(runOpenPointer).toHaveBeenCalledTimes(3);
     expect(runBridgeRecall).toHaveBeenCalledWith({
       query: "Oakwood Clinic drops pharmacy",
       questionTimeIntervals: [{ start: "2023-06-01", end: "2023-06-30" }]
@@ -853,8 +853,8 @@ describe("runGroundedTaskEvidenceRecall", () => {
     const cappedCatalogs = extractPublicCatalogs(cappedRecall, "ws-qa");
     const cappedLines = issuedSpanPromptLines(cappedCatalogs.catalogs);
     const totalChars = cappedLines.reduce((sum, line) => sum + line.length, 0);
-    expect(cappedLines.length).toBeLessThanOrEqual(160);
-    expect(totalChars).toBeLessThanOrEqual(28_000);
+    expect(cappedLines.length).toBeLessThanOrEqual(280);
+    expect(totalChars).toBeLessThanOrEqual(36_000);
     expect(cappedLines.some((line) => line.startsWith("[C1:"))).toBe(true);
     expect(cappedLines.some((line) => line.includes("Buddy moved to Austin."))).toBe(true);
     expect(cappedLines.some((line) => line.includes("Oscar likes tuna."))).toBe(true);
@@ -895,7 +895,7 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
     expect(workspace.recall).not.toHaveBeenCalled();
   });
 
-  it("collects bridge queries from bridge_queries, contract.bridge_hints, and premise_goals up to 5 calls and auto-expands short <900B turns", async () => {
+  it("collects bridge queries from bridge_queries, contract.bridge_hints, and premise_goals up to 6 calls and auto-expands short <900B turns", async () => {
     const shortA = "User: We installed Marley flooring in the hallway.";
     const shortB = "User: I tried vanilla swirl yesterday.";
     const longC = `User: ${"long context ".repeat(90)}`;
@@ -974,13 +974,14 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
       })
     });
 
-    expect(runBridgeRecall).toHaveBeenCalledTimes(5);
+    expect(runBridgeRecall).toHaveBeenCalledTimes(6);
     expect(bridgeQueries).toEqual([
       "kitchen floor remodel",
       "hallway renovation flooring",
       "Marley oak plank",
       "flooring installer",
-      "hallway date quote"
+      "hallway date quote",
+      "extra ignored sixth"
     ]);
     // Auto-expands only the 2 short (<900B) exposures, skipping longC (>=900B).
     expect(runOpenPointer).toHaveBeenCalledTimes(2);
@@ -988,7 +989,7 @@ describe("scoreLongMemEvalQaIfRequested grounding gate", () => {
       expect.objectContaining({ adjacent_turns: 2, source_target: expect.objectContaining({ root_id: "root-short-a" }) }),
       expect.objectContaining({ adjacent_turns: 2, source_target: expect.objectContaining({ root_id: "root-short-b" }) })
     ]);
-    expect(grounded.groundingStats.bridgeRecallCalls).toBe(5);
+    expect(grounded.groundingStats.bridgeRecallCalls).toBe(6);
     expect(grounded.groundingStats.openPointerCalls).toBe(2);
   });
 });

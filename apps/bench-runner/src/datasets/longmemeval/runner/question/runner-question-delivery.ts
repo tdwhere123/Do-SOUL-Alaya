@@ -3,7 +3,8 @@ import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
 import { buildLongMemEvalSidecarKey, type LongMemEvalSidecarEntry } from "../runner-helpers.js";
 import { scoreQaQuestion, type QaDeliveredCandidate, type QaQuestionVerdict } from "../../../../runs/qa/qa-harness.js";
 import type { QaChatFn } from "../../../../runs/qa/qa-chat.js";
-import { normalizePublicQaPassages, publicRecallReaderExtras } from "../../../../runs/qa/qa-answer-context.js";
+import { publicRecallReaderExtras } from "../../../../runs/qa/qa-answer-context.js";
+import { normalizePublicQaPassages } from "../../../../runs/qa/qa-session-passage-pack.js";
 import { collectPublicRecallRows, publicRecallContentText } from "../../../../runs/qa/qa-public-recall.js";
 import {
   runGroundedTaskEvidenceRecall,

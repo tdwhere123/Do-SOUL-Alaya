@@ -158,7 +158,8 @@ describe("public recall passages reach the reader intact", () => {
     const formatted = formatPublicRecallContext(PASSAGES, extras);
     expect(formatted.context).toContain("scope_status=open");
     expect(formatted.context).toContain("execution_stop_reason=budget_exhausted");
-    expect(formatted.context).toContain("\"extensive_sums\":[{\"unit\":\"EUR\",\"total\":200");
+    expect(formatted.context).toContain("evidence_synthesis.extensive_sums:");
+    expect(formatted.context).toContain("- EUR: total=200 bounds=[200, 200]");
     expect(formatted.context).toContain("unresolved.operand_gaps=[{\"kind\":\"missing_time_anchor\",\"observation_id\":\"obs-1\"}]");
   });
 
@@ -203,7 +204,7 @@ describe("public recall passages reach the reader intact", () => {
     ]);
     expect(formatted.context).toContain("[Memory 1 | rank=1]\nunknown via source_time");
     expect(formatted.context).toContain("[Memory 2 | rank=2]\nunknown via disclosure");
-    expect(formatted.context).toContain("[Memory 3 | recorded=2023-05-01T08:00:00.000Z | rank=3]");
+    expect(formatted.context).toContain("[Memory 3 | recorded=2023-05-01T08:00:00.000Z (2023-05-01 Mon) | rank=3]");
     expect(formatted.context).not.toContain("recorded=2023-08-10");
   });
 });

@@ -1,35 +1,25 @@
-import { QuestionTimeIntervalSchema, type CallerTaskEvidenceRequest, type HostSpanCatalog } from "@do-soul/alaya-protocol";
+import {
+  QuestionTimeIntervalSchema,
+  type CallerTaskEvidenceRequest,
+  type GroundedObservation,
+  type HostSpanCatalog
+} from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import {
-  asPublicRecord,
-  collectDirectoryRows,
-  collectResponseRows,
-  recallOffersTaskEvidenceSurface,
-  rowHasSourceEvidencePin,
-  sourceTargetOf
+  asPublicRecord, collectDirectoryRows, collectResponseRows, publicRecallContentText,
+  recallOffersTaskEvidenceSurface, rowHasSourceEvidencePin, sourceTargetOf
 } from "./qa-public-recall.js";
 import { admitGroundingProposal, buildCallerTaskEvidence } from "./qa-task-evidence-admission.js";
 import {
-  catalogSliceKey,
-  deduplicateHostSpanCatalogs,
-  extractCatalogListFromResponse,
-  groundingSystemPrompt,
-  groundingUserPrompt,
-  indexGroundingCatalogs,
-  issuedSpanPromptLines,
-  parseGroundingProposal,
-  publicDirectorySummary,
-  type GroundingCatalogs,
-  type GroundingProposal
+  catalogSliceKey, deduplicateHostSpanCatalogs, extractCatalogListFromResponse,
+  groundingSystemPrompt, groundingUserPrompt, indexGroundingCatalogs, issuedSpanPromptLines,
+  parseGroundingProposal, publicDirectorySummary, type GroundingCatalogs, type GroundingProposal
 } from "./qa-task-evidence-catalog.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const DATE_PREFIX_RE = /^(\d{4}-\d{2}-\d{2})(?:$|T)/u;
 
-export interface QuestionTimeIntervalArg {
-  readonly start: string;
-  readonly end: string;
-}
+export interface QuestionTimeIntervalArg { readonly start: string; readonly end: string }
 
 export interface TaskEvidenceGroundingStats {
   readonly issuedSpans: number;
@@ -48,6 +38,8 @@ export interface TaskEvidenceGroundingStats {
 export interface GroundedTaskEvidenceRecall {
   readonly finalRecall: unknown;
   readonly accumulatedRecalls: readonly unknown[];
+  readonly roundBreakdown: { readonly initialRecall: unknown; readonly pointerResponses: readonly unknown[]; readonly bridgeResponses: readonly unknown[] };
+  readonly admittedObservations: readonly GroundedObservation[];
   readonly taskEvidence?: CallerTaskEvidenceRequest;
   readonly groundingStats: TaskEvidenceGroundingStats;
 }
@@ -57,17 +49,28 @@ export interface GroundedTaskEvidenceRecallInput {
   readonly questionDate?: string;
   readonly initialRecall: unknown;
   readonly chat: QaChatFn;
-  readonly runFollowupRecall: (
-    taskEvidence: CallerTaskEvidenceRequest,
-    extras?: { readonly questionTimeIntervals?: readonly QuestionTimeIntervalArg[] }
-  ) => Promise<unknown>;
-  readonly runBridgeRecall?: (args: {
-    readonly query: string;
-    readonly questionTimeIntervals?: readonly QuestionTimeIntervalArg[];
-  }) => Promise<unknown>;
+  readonly runFollowupRecall: (taskEvidence: CallerTaskEvidenceRequest, extras?: { readonly questionTimeIntervals?: readonly QuestionTimeIntervalArg[] }) => Promise<unknown>;
+  readonly runBridgeRecall?: (args: { readonly query: string; readonly questionTimeIntervals?: readonly QuestionTimeIntervalArg[] }) => Promise<unknown>;
   readonly runOpenPointer?: (args: Record<string, unknown>) => Promise<unknown>;
   readonly maxObservationSteps?: number;
   readonly workspaceId?: string;
+}
+
+interface AcquisitionState {
+  readonly openedAdjacentRoots: Set<string>;
+  readonly openedDirectoryLabels: Set<string>;
+  readonly executedBridgeQueries: Set<string>;
+  readonly pointerResponses: unknown[];
+  readonly bridgeResponses: unknown[];
+}
+
+interface RoundLimits {
+  readonly maxAdj: number;
+  readonly maxDir: number;
+  readonly maxCut: number;
+  readonly maxBridge: number;
+  readonly autoShort: boolean;
+  readonly postBridgeAutoShort: number;
 }
 
 export function shouldRunTaskEvidenceGrounding(input: {
@@ -75,344 +78,288 @@ export function shouldRunTaskEvidenceGrounding(input: {
   readonly runFollowupRecall?: GroundedTaskEvidenceRecallInput["runFollowupRecall"];
   readonly initialRecall: unknown;
 }): boolean {
-  if (input.qaChat === undefined || input.runFollowupRecall === undefined) {
-    return false;
-  }
-  return recallOffersTaskEvidenceSurface(input.initialRecall);
+  return input.qaChat !== undefined && input.runFollowupRecall !== undefined && recallOffersTaskEvidenceSurface(input.initialRecall);
 }
 
-export async function runGroundedTaskEvidenceRecall(
-  input: GroundedTaskEvidenceRecallInput
-): Promise<GroundedTaskEvidenceRecall> {
+export async function runGroundedTaskEvidenceRecall(input: GroundedTaskEvidenceRecallInput): Promise<GroundedTaskEvidenceRecall> {
   const workspaceId = input.workspaceId ?? publicWorkspaceId(input.initialRecall);
-  const initialCatalogList = deduplicateHostSpanCatalogs(
-    extractCatalogListFromResponse(input.initialRecall, workspaceId)
-  );
+  const initialCatalogList = deduplicateHostSpanCatalogs(extractCatalogListFromResponse(input.initialRecall, workspaceId));
   const pass1Catalogs = indexGroundingCatalogs(initialCatalogList);
-  const initialDirectoryLines = publicDirectorySummary(input.initialRecall);
-  if (pass1Catalogs.catalogs.length === 0 && initialDirectoryLines.length === 0) {
+  if (pass1Catalogs.catalogs.length === 0 && publicDirectorySummary(input.initialRecall).length === 0) {
     return emptyGrounding(input.initialRecall, "skipped");
   }
-
-  const proposal1 = parseGroundingProposal(await input.chat(
-    groundingSystemPrompt(),
-    groundingUserPrompt({
-      question: input.question,
-      questionDate: input.questionDate,
-      spanLines: issuedSpanPromptLines(pass1Catalogs.catalogs),
-      directoryLines: initialDirectoryLines
-    })
-  ));
+  const proposal1 = await runGroundingPass(input, pass1Catalogs, [input.initialRecall]);
   if (proposal1 === undefined) return emptyGrounding(input.initialRecall, "unparseable");
 
-  let questionTimeIntervals = extractQuestionTimeIntervals(proposal1.contract);
-  const acquired = await acquireBoundedEvidence(input, proposal1, pass1Catalogs, questionTimeIntervals);
-  const accumulatedRecalls = [input.initialRecall, ...acquired.pointerResponses, ...acquired.bridgeResponses];
+  const state: AcquisitionState = {
+    openedAdjacentRoots: new Set(), openedDirectoryLabels: new Set(),
+    executedBridgeQueries: new Set([input.question.trim().toLowerCase()]), pointerResponses: [], bridgeResponses: []
+  };
+  let intervals: readonly QuestionTimeIntervalArg[] = extractQuestionTimeIntervals(proposal1.contract);
+  await runAcquisitionRound(input, [input.initialRecall], proposal1, pass1Catalogs, intervals, state,
+    { maxAdj: 4, maxDir: 3, maxCut: 2, maxBridge: 6, autoShort: true, postBridgeAutoShort: 4 });
 
-  const initialSliceKeys = new Set(initialCatalogList.map(catalogSliceKey));
-  const extraCatalogs = acquired.extraResponses.flatMap((resp) => extractCatalogListFromResponse(resp, workspaceId));
-  const combinedCatalogList = deduplicateHostSpanCatalogs([...initialCatalogList, ...extraCatalogs]);
-  const hasNewCatalogs = combinedCatalogList.some((cat) => !initialSliceKeys.has(catalogSliceKey(cat)));
-
-  let activeCatalogs: GroundingCatalogs = pass1Catalogs;
-  let activeProposal: GroundingProposal = proposal1;
+  const combined1 = mergeNewCatalogs(initialCatalogList, [...state.pointerResponses, ...state.bridgeResponses], workspaceId);
+  let activeCatalogs = pass1Catalogs;
+  let activeProposal = proposal1;
   let regrounded = false;
-  if (hasNewCatalogs) {
-    const combinedCatalogs = indexGroundingCatalogs(combinedCatalogList);
-    const combinedDirLines = mergeDirectorySummaries([input.initialRecall, ...acquired.bridgeResponses]);
-    const proposal2 = parseGroundingProposal(await input.chat(
-      groundingSystemPrompt(),
-      groundingUserPrompt({
-        question: input.question,
-        questionDate: input.questionDate,
-        spanLines: issuedSpanPromptLines(combinedCatalogs.catalogs),
-        directoryLines: combinedDirLines
-      })
-    ));
+  if (combined1.hasNew) {
+    const catalogs2 = indexGroundingCatalogs(combined1.catalogs);
+    const proposal2 = await runGroundingPass(input, catalogs2, [input.initialRecall, ...state.bridgeResponses]);
     if (proposal2 !== undefined) {
-      activeCatalogs = combinedCatalogs;
-      activeProposal = proposal2;
-      regrounded = true;
-      const updatedIntervals = extractQuestionTimeIntervals(proposal2.contract);
-      if (updatedIntervals.length > 0) questionTimeIntervals = updatedIntervals;
+      activeCatalogs = catalogs2; activeProposal = proposal2; regrounded = true;
+      intervals = pickIntervals(proposal2.contract, intervals);
+      const round2Extras = await runAcquisitionRound(
+        input, [input.initialRecall, ...state.pointerResponses, ...state.bridgeResponses], proposal2, catalogs2, intervals, state,
+        { maxAdj: 3, maxDir: 2, maxCut: 0, maxBridge: 3, autoShort: false, postBridgeAutoShort: 0 }
+      );
+      if (round2Extras.length > 0) {
+        const combined2 = mergeNewCatalogs(combined1.catalogs, round2Extras, workspaceId);
+        if (combined2.hasNew) {
+          const catalogs3 = indexGroundingCatalogs(combined2.catalogs);
+          const proposal3 = await runGroundingPass(input, catalogs3, [input.initialRecall, ...state.bridgeResponses]);
+          if (proposal3 !== undefined) {
+            activeCatalogs = catalogs3; activeProposal = proposal3;
+            intervals = pickIntervals(proposal3.contract, intervals);
+          }
+        }
+      }
     }
   }
+  return finalizeGroundedRecall(input, activeProposal, activeCatalogs, state, intervals, regrounded);
+}
 
-  const admission = admitGroundingProposal(activeProposal, activeCatalogs, input.question, input.questionDate);
+async function finalizeGroundedRecall(
+  input: GroundedTaskEvidenceRecallInput, proposal: GroundingProposal, catalogs: GroundingCatalogs,
+  state: AcquisitionState, intervals: readonly QuestionTimeIntervalArg[], regrounded: boolean
+): Promise<GroundedTaskEvidenceRecall> {
+  const accumulatedRecalls = [input.initialRecall, ...state.pointerResponses, ...state.bridgeResponses];
+  const roundBreakdown = { initialRecall: input.initialRecall, pointerResponses: state.pointerResponses, bridgeResponses: state.bridgeResponses };
+  const admission = admitGroundingProposal(proposal, catalogs, input.question, input.questionDate);
   const taskEvidence = buildCallerTaskEvidence(admission, input.maxObservationSteps ?? 4);
-  const totalSpans = activeCatalogs.catalogs.reduce((sum, cat) => sum + cat.spans.length, 0);
+  const totalSpans = catalogs.catalogs.reduce((sum, cat) => sum + cat.spans.length, 0);
   const stats = groundingStats(totalSpans, admission, taskEvidence !== undefined, "ok", {
-    openPointerCalls: acquired.pointerResponses.length,
-    bridgeRecallCalls: acquired.bridgeResponses.length,
-    regrounded
+    openPointerCalls: state.pointerResponses.length, bridgeRecallCalls: state.bridgeResponses.length, regrounded
   });
   if (taskEvidence === undefined) {
-    return { finalRecall: input.initialRecall, accumulatedRecalls, groundingStats: stats };
+    return { finalRecall: input.initialRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, groundingStats: stats };
   }
   try {
-    const finalRecall = await input.runFollowupRecall(
-      taskEvidence,
-      questionTimeIntervals.length > 0 ? { questionTimeIntervals } : undefined
-    );
-    return { finalRecall, accumulatedRecalls, taskEvidence, groundingStats: stats };
+    const finalRecall = await input.runFollowupRecall(taskEvidence, intervals.length > 0 ? { questionTimeIntervals: intervals } : undefined);
+    return { finalRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, taskEvidence, groundingStats: stats };
   } catch (error) {
     return {
-      finalRecall: input.initialRecall,
-      accumulatedRecalls,
-      taskEvidence,
-      groundingStats: {
-        ...stats,
-        followupInvoked: false,
-        followupError: error instanceof Error ? error.message : String(error)
-      }
+      finalRecall: input.initialRecall, accumulatedRecalls, roundBreakdown, admittedObservations: admission.observations, taskEvidence,
+      groundingStats: { ...stats, followupInvoked: false, followupError: error instanceof Error ? error.message : String(error) }
     };
   }
 }
 
-async function acquireBoundedEvidence(
-  input: GroundedTaskEvidenceRecallInput,
-  proposal: GroundingProposal,
-  pass1Catalogs: GroundingCatalogs,
-  questionTimeIntervals: readonly QuestionTimeIntervalArg[]
-): Promise<{
-  readonly pointerResponses: unknown[];
-  readonly bridgeResponses: unknown[];
-  readonly extraResponses: unknown[];
-}> {
-  const pointerResponses: unknown[] = [];
-  const bridgeResponses: unknown[] = [];
-  if (input.runOpenPointer !== undefined) {
-    for (const args of buildOpenPointerRequests(input.initialRecall, proposal, pass1Catalogs)) {
-      try {
-        pointerResponses.push(await input.runOpenPointer(args));
-      } catch {
-        continue;
-      }
-    }
-  }
-  if (input.runBridgeRecall !== undefined) {
-    for (const query of collectBridgeQueries(input.question, proposal)) {
-      try {
-        bridgeResponses.push(await input.runBridgeRecall({
-          query,
-          ...(questionTimeIntervals.length > 0 ? { questionTimeIntervals } : {})
-        }));
-      } catch {
-        continue;
-      }
-    }
-  }
-  return {
-    pointerResponses,
-    bridgeResponses,
-    extraResponses: [...pointerResponses, ...bridgeResponses]
-  };
+async function runGroundingPass(
+  input: GroundedTaskEvidenceRecallInput, catalogs: GroundingCatalogs, directorySources: readonly unknown[]
+): Promise<GroundingProposal | undefined> {
+  return parseGroundingProposal(await input.chat(groundingSystemPrompt(), groundingUserPrompt({
+    question: input.question, questionDate: input.questionDate,
+    spanLines: issuedSpanPromptLines(catalogs.catalogs), directoryLines: mergeDirectorySummaries(directorySources)
+  })));
 }
 
-function collectBridgeQueries(question: string, proposal: GroundingProposal): string[] {
-  const seen = new Set<string>([question.trim().toLowerCase()]);
+async function runAcquisitionRound(
+  input: GroundedTaskEvidenceRecallInput, sourceResponses: readonly unknown[], proposal: GroundingProposal,
+  catalogs: GroundingCatalogs, intervals: readonly QuestionTimeIntervalArg[], state: AcquisitionState, limits: RoundLimits
+): Promise<unknown[]> {
+  const openReqs = buildOpenPointerRequests(sourceResponses, proposal, catalogs, state, limits);
+  const openResps = await runBatch(openReqs, state.pointerResponses, input.runOpenPointer);
+  const queries = collectBridgeQueries(proposal, state.executedBridgeQueries, limits.maxBridge);
+  const bridgeResps = await runBatch(
+    queries.map((query) => ({ query, ...(intervals.length > 0 ? { questionTimeIntervals: intervals } : {}) })),
+    state.bridgeResponses, input.runBridgeRecall
+  );
+  const postResps = limits.postBridgeAutoShort > 0 && bridgeResps.length > 0
+    ? await runBatch(buildPostBridgeShortRequests(bridgeResps, state.openedAdjacentRoots, limits.postBridgeAutoShort), state.pointerResponses, input.runOpenPointer)
+    : [];
+  return [...openResps, ...bridgeResps, ...postResps];
+}
+
+async function runBatch<TArg>(argsList: readonly TArg[], sink: unknown[], fn: ((arg: TArg) => Promise<unknown>) | undefined): Promise<unknown[]> {
+  if (fn === undefined) return [];
+  const added: unknown[] = [];
+  for (const arg of argsList) {
+    try { const resp = await fn(arg); sink.push(resp); added.push(resp); } catch { continue; }
+  }
+  return added;
+}
+
+function collectBridgeQueries(proposal: GroundingProposal, executedQueries: Set<string>, maxQueries: number): string[] {
   const out: string[] = [];
   const add = (raw: string | undefined): void => {
-    if (out.length >= 5) return;
+    if (out.length >= maxQueries) return;
     const query = raw?.trim();
     if (query === undefined || query.length === 0) return;
     const key = query.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
+    if (executedQueries.has(key)) return;
+    executedQueries.add(key);
     out.push(query);
   };
   for (const rawQuery of proposal.bridge_queries ?? []) add(rawQuery);
   const contract = asPublicRecord(proposal.contract);
   if (Array.isArray(contract?.bridge_hints)) {
     for (const item of contract.bridge_hints) {
-      if (typeof item === "string") {
-        add(item);
-        continue;
-      }
+      if (typeof item === "string") { add(item); continue; }
       const obj = asPublicRecord(item);
       if (obj === undefined) continue;
       const hint = asNonEmptyString(obj.query_hint);
       if (hint !== undefined) add(hint);
-      else if (Array.isArray(obj.bridge_tokens)) {
-        const joined = obj.bridge_tokens.map(asNonEmptyString).filter((t): t is string => t !== undefined).join(" ");
-        add(joined);
-      }
+      else if (Array.isArray(obj.bridge_tokens)) add(obj.bridge_tokens.map(asNonEmptyString).filter((t): t is string => t !== undefined).join(" "));
     }
   }
   if (Array.isArray(contract?.premise_goals)) {
     for (const goal of contract.premise_goals) {
       const tokens = asPublicRecord(goal)?.focus_tokens;
-      if (!Array.isArray(tokens)) continue;
-      const joined = tokens.map(asNonEmptyString).filter((t): t is string => t !== undefined).join(" ");
-      add(joined);
+      if (Array.isArray(tokens)) add(tokens.map(asNonEmptyString).filter((t): t is string => t !== undefined).join(" "));
     }
   }
   return out;
 }
 
 function buildOpenPointerRequests(
-  initialRecall: unknown,
-  proposal: GroundingProposal,
-  pass1Catalogs: GroundingCatalogs
+  sourceResponses: readonly unknown[], proposal: GroundingProposal, catalogs: GroundingCatalogs,
+  state: AcquisitionState, limits: RoundLimits
 ): Record<string, unknown>[] {
   const requests: Record<string, unknown>[] = [];
-  const topDeliveryId = asNonEmptyString(asPublicRecord(initialRecall)?.delivery_id);
-  const rows = collectResponseRows(initialRecall);
-  const directoryRows = collectDirectoryRows(initialRecall);
-  const openedAdjacentRoots = new Set<string>();
-  const sourceTargetByRoot = indexSourceTargets(rows, directoryRows);
+  const primaryResp = sourceResponses[0];
+  const primaryDeliveryId = asNonEmptyString(asPublicRecord(primaryResp)?.delivery_id);
+  const sourceTargetByRoot = indexSourceTargets(sourceResponses);
 
-  // 1. Automatically detect up to 2 cut-span continuations on top results.
-  let cutContinuations = 0;
-  for (const [index, row] of rows.entries()) {
-    if (cutContinuations >= 2) break;
-    if (!rowHasSourceEvidencePin(row)) continue;
-    const target = sourceTargetOf(row);
-    const span = asPublicRecord(target?.span);
-    if (span?.content_complete !== false || typeof span.content_end !== "number" || !Number.isSafeInteger(span.content_end)) {
-      continue;
-    }
-    const addr = buildOpenAddress(target, row, index, topDeliveryId);
-    if (addr === undefined) continue;
-    requests.push({ ...addr, start_offset: span.content_end, adjacent_turns: 2 });
-    if (typeof target?.root_id === "string") openedAdjacentRoots.add(target.root_id);
-    cutContinuations += 1;
-  }
-
-  // 2. Open up to 3 relevant directory/member_index labels.
-  const openedLabels = new Set<string>();
-  for (const label of (proposal.open_directory_labels ?? []).slice(0, 3)) {
-    if (!RECALL_LABEL_RE.test(label) || openedLabels.has(label)) continue;
-    openedLabels.add(label);
-    const dirRow = directoryRows.find((entry) => entry.label === label);
-    const dirTarget = asPublicRecord(dirRow?.source_target);
-    if (topDeliveryId !== undefined) {
-      requests.push({ delivery_id: topDeliveryId, label, adjacent_turns: 2 });
-      if (typeof dirRow?.root_id === "string") openedAdjacentRoots.add(dirRow.root_id);
-    } else if (dirTarget !== undefined) {
-      const sourceTarget = toStrictSourceOpenTarget(dirTarget);
-      if (sourceTarget !== undefined) {
-        requests.push({ source_target: sourceTarget, adjacent_turns: 2 });
-        if (typeof dirTarget.root_id === "string") openedAdjacentRoots.add(dirTarget.root_id);
-      }
+  if (limits.maxCut > 0) {
+    for (const [index, row] of collectResponseRows(primaryResp).entries()) {
+      if (requests.length >= limits.maxCut) break;
+      if (!rowHasSourceEvidencePin(row)) continue;
+      const target = sourceTargetOf(row), span = asPublicRecord(target?.span);
+      if (span?.content_complete !== false || typeof span.content_end !== "number" || !Number.isSafeInteger(span.content_end)) continue;
+      const addr = buildOpenAddress(target, row, index, primaryDeliveryId);
+      if (addr === undefined) continue;
+      requests.push({ ...addr, start_offset: span.content_end, adjacent_turns: 2 });
+      if (typeof target?.root_id === "string") state.openedAdjacentRoots.add(target.root_id);
     }
   }
-
-  // 3. Expand up to 3 1-based src=<catalogIdx> indices needing adjacent_turns or continuation.
+  for (const label of (proposal.open_directory_labels ?? []).slice(0, limits.maxDir)) {
+    if (!RECALL_LABEL_RE.test(label) || state.openedDirectoryLabels.has(label)) continue;
+    const match = findDirectoryEntry(sourceResponses, label);
+    const dirRoot = typeof match?.row.root_id === "string" ? match.row.root_id : undefined;
+    if (dirRoot !== undefined && state.openedAdjacentRoots.has(dirRoot)) continue;
+    state.openedDirectoryLabels.add(label);
+    const strictTarget = match?.target === undefined ? undefined : toStrictSourceOpenTarget(match.target);
+    if (match?.deliveryId !== undefined) requests.push({ delivery_id: match.deliveryId, label, adjacent_turns: 2 });
+    else if (strictTarget !== undefined) requests.push({ source_target: strictTarget, adjacent_turns: 2 });
+    else continue;
+    if (dirRoot !== undefined) state.openedAdjacentRoots.add(dirRoot);
+  }
   let expandedCount = 0;
   for (const srcIdx of proposal.expand_adjacent_sources ?? []) {
-    if (expandedCount >= 3) break;
-    const catalog = pass1Catalogs.catalogs[srcIdx - 1];
-    if (catalog === undefined) continue;
-    const req = buildAdjacentOpenRequest(catalog, openedAdjacentRoots, sourceTargetByRoot);
-    if (req === undefined) continue;
-    requests.push(req);
-    expandedCount += 1;
+    if (expandedCount >= limits.maxAdj) break;
+    const catalog = catalogs.catalogs[srcIdx - 1];
+    const req = catalog === undefined ? undefined : buildAdjacentOpenRequest(catalog, state.openedAdjacentRoots, sourceTargetByRoot);
+    if (req !== undefined) { requests.push(req); expandedCount += 1; }
   }
-
-  // 4. Automatically expand short dialogue exposures (<900B) when fewer than 3 explicit expansions were requested.
-  if ((proposal.expand_adjacent_sources?.length ?? 0) < 3 && expandedCount < 3) {
-    for (const catalog of pass1Catalogs.catalogs) {
-      if (expandedCount >= 3) break;
+  if (limits.autoShort && (proposal.expand_adjacent_sources?.length ?? 0) < limits.maxAdj && expandedCount < limits.maxAdj) {
+    for (const catalog of catalogs.catalogs) {
+      if (expandedCount >= limits.maxAdj) break;
       if (Buffer.byteLength(catalog.exposure.text, "utf8") >= 900) continue;
-      const req = buildAdjacentOpenRequest(catalog, openedAdjacentRoots, sourceTargetByRoot);
-      if (req === undefined) continue;
-      requests.push(req);
-      expandedCount += 1;
+      const req = buildAdjacentOpenRequest(catalog, state.openedAdjacentRoots, sourceTargetByRoot);
+      if (req !== undefined) { requests.push(req); expandedCount += 1; }
     }
   }
-
   return requests;
 }
 
-function buildAdjacentOpenRequest(
-  catalog: HostSpanCatalog,
-  openedAdjacentRoots: Set<string>,
-  sourceTargetByRoot: ReadonlyMap<string, Record<string, unknown>>
-): Record<string, unknown> | undefined {
-  const rootId = catalog.exposure.root_id;
-  if (openedAdjacentRoots.has(rootId)) return undefined;
-  const sourceTarget = sourceTargetByRoot.get(rootId);
-  const slot = catalog.exposure.delivery_slot;
-  const addr = sourceTarget !== undefined
-    ? { source_target: sourceTarget }
-    : slot !== undefined
-      ? { delivery_id: slot.delivery_id, label: slot.label }
-      : undefined;
-  if (addr === undefined) return undefined;
-  openedAdjacentRoots.add(rootId);
-  return {
-    ...addr,
-    adjacent_turns: 2,
-    ...(catalog.exposure.more_after === true ? { start_offset: catalog.exposure.end_byte } : {})
-  };
+function buildPostBridgeShortRequests(bridgeResponses: readonly unknown[], openedAdjacentRoots: Set<string>, limit: number): Record<string, unknown>[] {
+  const rowLists = bridgeResponses.map((resp) => collectResponseRows(resp));
+  const maxLen = rowLists.reduce((max, list) => Math.max(max, list.length), 0);
+  const requests: Record<string, unknown>[] = [];
+  for (let rowIdx = 0; rowIdx < maxLen && requests.length < limit; rowIdx += 1) {
+    for (const rows of rowLists) {
+      if (requests.length >= limit) break;
+      const row = rows[rowIdx];
+      if (row === undefined || row.payload_available === false || !rowHasSourceEvidencePin(row)) continue;
+      const text = publicRecallContentText(row);
+      if (text.length === 0 || Buffer.byteLength(text, "utf8") >= 900) continue;
+      const target = sourceTargetOf(row), strictTarget = target === undefined ? undefined : toStrictSourceOpenTarget(target);
+      if (strictTarget === undefined) continue;
+      const rootId = String(strictTarget.root_id);
+      if (openedAdjacentRoots.has(rootId)) continue;
+      openedAdjacentRoots.add(rootId);
+      requests.push({ source_target: strictTarget, adjacent_turns: 2 });
+    }
+  }
+  return requests;
 }
 
-function buildOpenAddress(
-  target: Record<string, unknown> | undefined,
-  row: Record<string, unknown>,
-  index: number,
-  topDeliveryId: string | undefined
-): Record<string, unknown> | undefined {
-  if (target !== undefined) {
-    const strictTarget = toStrictSourceOpenTarget(target);
-    if (strictTarget !== undefined) return { source_target: strictTarget };
-  }
-  const deliveryId = asNonEmptyString(row.delivery_id) ?? topDeliveryId;
-  const label = asNonEmptyString(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
-  if (deliveryId !== undefined && RECALL_LABEL_RE.test(label)) {
-    return { delivery_id: deliveryId, label };
+function findDirectoryEntry(responses: readonly unknown[], label: string) {
+  for (const resp of responses) {
+    const deliveryId = asNonEmptyString(asPublicRecord(resp)?.delivery_id);
+    for (const entry of collectDirectoryRows(resp)) {
+      if (entry.label === label) return { row: entry, target: asPublicRecord(entry.source_target), deliveryId };
+    }
   }
   return undefined;
 }
 
-function indexSourceTargets(
-  rows: readonly Record<string, unknown>[],
-  directoryRows: readonly Record<string, unknown>[]
-): Map<string, Record<string, unknown>> {
+function buildAdjacentOpenRequest(catalog: HostSpanCatalog, openedAdjacentRoots: Set<string>, sourceTargetByRoot: ReadonlyMap<string, Record<string, unknown>>): Record<string, unknown> | undefined {
+  const rootId = catalog.exposure.root_id;
+  if (openedAdjacentRoots.has(rootId)) return undefined;
+  const sourceTarget = sourceTargetByRoot.get(rootId), slot = catalog.exposure.delivery_slot;
+  const addr = sourceTarget !== undefined ? { source_target: sourceTarget } : slot !== undefined ? { delivery_id: slot.delivery_id, label: slot.label } : undefined;
+  if (addr === undefined) return undefined;
+  openedAdjacentRoots.add(rootId);
+  return { ...addr, adjacent_turns: 2, ...(catalog.exposure.more_after === true ? { start_offset: catalog.exposure.end_byte } : {}) };
+}
+
+function buildOpenAddress(target: Record<string, unknown> | undefined, row: Record<string, unknown>, index: number, topDeliveryId: string | undefined): Record<string, unknown> | undefined {
+  const strictTarget = target === undefined ? undefined : toStrictSourceOpenTarget(target);
+  if (strictTarget !== undefined) return { source_target: strictTarget };
+  const deliveryId = asNonEmptyString(row.delivery_id) ?? topDeliveryId, label = asNonEmptyString(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
+  return deliveryId !== undefined && RECALL_LABEL_RE.test(label) ? { delivery_id: deliveryId, label } : undefined;
+}
+
+function indexSourceTargets(responses: readonly unknown[]): Map<string, Record<string, unknown>> {
   const byRoot = new Map<string, Record<string, unknown>>();
-  for (const row of rows) {
-    const target = sourceTargetOf(row);
-    const strictTarget = target === undefined ? undefined : toStrictSourceOpenTarget(target);
-    if (strictTarget !== undefined && typeof target?.root_id === "string" && !byRoot.has(target.root_id)) {
-      byRoot.set(target.root_id, strictTarget);
-    }
-  }
-  for (const dir of directoryRows) {
-    const target = asPublicRecord(dir.source_target);
-    const strictTarget = target === undefined ? undefined : toStrictSourceOpenTarget(target);
-    if (strictTarget !== undefined && typeof target?.root_id === "string" && !byRoot.has(target.root_id)) {
-      byRoot.set(target.root_id, strictTarget);
-    }
+  const addTarget = (target: Record<string, unknown> | undefined) => {
+    const strict = target === undefined ? undefined : toStrictSourceOpenTarget(target);
+    if (strict !== undefined && typeof target?.root_id === "string" && !byRoot.has(target.root_id)) byRoot.set(target.root_id, strict);
+  };
+  for (const resp of responses) {
+    for (const row of collectResponseRows(resp)) addTarget(sourceTargetOf(row));
+    for (const dir of collectDirectoryRows(resp)) addTarget(asPublicRecord(dir.source_target));
   }
   return byRoot;
 }
 
 function toStrictSourceOpenTarget(target: Record<string, unknown>): Record<string, unknown> | undefined {
-  const rootKind = asNonEmptyString(target.root_kind);
-  const rootId = asNonEmptyString(target.root_id);
-  const sourceVersion = asNonEmptyString(target.source_version);
-  const contentDigest = asNonEmptyString(target.content_digest);
-  if (rootKind === undefined || rootId === undefined || sourceVersion === undefined || contentDigest === undefined) {
-    return undefined;
-  }
+  const rootKind = asNonEmptyString(target.root_kind), rootId = asNonEmptyString(target.root_id);
+  const sourceVersion = asNonEmptyString(target.source_version), contentDigest = asNonEmptyString(target.content_digest);
+  if (rootKind === undefined || rootId === undefined || sourceVersion === undefined || contentDigest === undefined) return undefined;
   return {
-    root_kind: rootKind,
-    root_id: rootId,
-    source_version: sourceVersion,
-    content_digest: contentDigest,
-    ...(target.evidence_object_id === null || typeof target.evidence_object_id === "string"
-      ? { evidence_object_id: target.evidence_object_id }
-      : {})
+    root_kind: rootKind, root_id: rootId, source_version: sourceVersion, content_digest: contentDigest,
+    ...(target.evidence_object_id === null || typeof target.evidence_object_id === "string" ? { evidence_object_id: target.evidence_object_id } : {})
   };
 }
 
+function mergeNewCatalogs(baseCatalogs: readonly HostSpanCatalog[], responses: readonly unknown[], workspaceId: string | undefined) {
+  const baseKeys = new Set(baseCatalogs.map(catalogSliceKey));
+  const catalogs = deduplicateHostSpanCatalogs([...baseCatalogs, ...responses.flatMap((r) => extractCatalogListFromResponse(r, workspaceId))]);
+  return { catalogs, hasNew: catalogs.some((cat) => !baseKeys.has(catalogSliceKey(cat))) };
+}
+
+function pickIntervals(contract: unknown, current: readonly QuestionTimeIntervalArg[]): readonly QuestionTimeIntervalArg[] {
+  const next = extractQuestionTimeIntervals(contract);
+  return next.length > 0 ? next : current;
+}
+
 function extractQuestionTimeIntervals(contract: unknown): QuestionTimeIntervalArg[] {
-  const record = asPublicRecord(contract);
-  const window = asPublicRecord(record?.time_window);
+  const window = asPublicRecord(asPublicRecord(contract)?.time_window);
   if (window === undefined) return [];
-  const rawStart = asNonEmptyString(window.start_iso);
-  const rawEnd = asNonEmptyString(window.end_iso) ?? rawStart;
+  const rawStart = asNonEmptyString(window.start_iso), rawEnd = asNonEmptyString(window.end_iso) ?? rawStart;
   const startMatch = rawStart === undefined ? null : DATE_PREFIX_RE.exec(rawStart);
   const endMatch = rawEnd === undefined ? null : DATE_PREFIX_RE.exec(rawEnd);
   if (startMatch === null || endMatch === null) return [];
@@ -421,61 +368,35 @@ function extractQuestionTimeIntervals(contract: unknown): QuestionTimeIntervalAr
 }
 
 function mergeDirectorySummaries(recalls: readonly unknown[], limit = 32): readonly string[] {
-  const seen = new Set<string>();
-  const merged: string[] = [];
+  const seen = new Set<string>(), merged: string[] = [];
   for (const recall of recalls) {
     for (const line of publicDirectorySummary(recall, limit)) {
       if (seen.has(line)) continue;
-      seen.add(line);
-      merged.push(line);
+      seen.add(line); merged.push(line);
       if (merged.length >= limit) return merged;
     }
   }
   return merged;
 }
 
-function emptyGrounding(
-  initialRecall: unknown,
-  parseStatus: TaskEvidenceGroundingStats["parseStatus"]
-): GroundedTaskEvidenceRecall {
+function emptyGrounding(initialRecall: unknown, parseStatus: TaskEvidenceGroundingStats["parseStatus"]): GroundedTaskEvidenceRecall {
   return {
-    finalRecall: initialRecall,
-    accumulatedRecalls: [initialRecall],
-    groundingStats: groundingStats(0, {
-      contract: undefined,
-      observations: [],
-      equality_edges: [],
-      difference_edges: [],
-      rejectedMentions: 0
-    }, false, parseStatus)
+    finalRecall: initialRecall, accumulatedRecalls: [initialRecall],
+    roundBreakdown: { initialRecall, pointerResponses: [], bridgeResponses: [] }, admittedObservations: [],
+    groundingStats: groundingStats(0, { observations: [], equality_edges: [], difference_edges: [], rejectedMentions: 0 }, false, parseStatus)
   };
 }
 
 function groundingStats(
   issuedSpans: number,
-  admission: {
-    readonly observations: readonly unknown[];
-    readonly equality_edges: readonly unknown[];
-    readonly difference_edges: readonly unknown[];
-    readonly rejectedMentions: number;
-    readonly contract?: unknown;
-  },
-  followupInvoked: boolean,
-  parseStatus: TaskEvidenceGroundingStats["parseStatus"],
-  extras?: {
-    readonly openPointerCalls: number;
-    readonly bridgeRecallCalls: number;
-    readonly regrounded: boolean;
-  }
+  admission: { readonly observations: readonly unknown[]; readonly equality_edges: readonly unknown[]; readonly difference_edges: readonly unknown[]; readonly rejectedMentions: number },
+  followupInvoked: boolean, parseStatus: TaskEvidenceGroundingStats["parseStatus"],
+  extras?: { readonly openPointerCalls: number; readonly bridgeRecallCalls: number; readonly regrounded: boolean }
 ): TaskEvidenceGroundingStats {
   return {
-    issuedSpans,
-    admittedMentions: admission.observations.length,
-    rejectedMentions: admission.rejectedMentions,
-    admittedEqualityEdges: admission.equality_edges.length,
-    admittedDifferenceEdges: admission.difference_edges.length,
-    followupInvoked,
-    parseStatus,
+    issuedSpans, admittedMentions: admission.observations.length, rejectedMentions: admission.rejectedMentions,
+    admittedEqualityEdges: admission.equality_edges.length, admittedDifferenceEdges: admission.difference_edges.length,
+    followupInvoked, parseStatus,
     ...(extras === undefined || extras.openPointerCalls === 0 ? {} : { openPointerCalls: extras.openPointerCalls }),
     ...(extras === undefined || extras.bridgeRecallCalls === 0 ? {} : { bridgeRecallCalls: extras.bridgeRecallCalls }),
     ...(extras === undefined || !extras.regrounded ? {} : { regrounded: true })
@@ -484,10 +405,7 @@ function groundingStats(
 
 function publicWorkspaceId(recall: unknown): string | undefined {
   const record = asPublicRecord(recall);
-  if (typeof record?.workspace_id === "string" && record.workspace_id.length > 0) {
-    return record.workspace_id;
-  }
-  return undefined;
+  return typeof record?.workspace_id === "string" && record.workspace_id.length > 0 ? record.workspace_id : undefined;
 }
 
 function asNonEmptyString(value: unknown): string | undefined {

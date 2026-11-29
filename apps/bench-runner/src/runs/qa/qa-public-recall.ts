@@ -1,6 +1,6 @@
 /** Public recall-row readers for QA delivery and task-evidence grounding. */
-import { normalizePublicQaPassages, type QaPublicPassage } from "./qa-answer-context.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
+import { packDeliveredPassagesForReader, type QaPublicPassage } from "./qa-session-passage-pack.js";
 
 const OMITTED_PAYLOAD_MARKER = "[source payload omitted]";
 
@@ -112,14 +112,20 @@ export function collectOpenPointerRows(openResp: unknown): readonly Record<strin
     (mergedTarget !== undefined ? "source_evidence" : "memory_entry");
   const objectId = firstNonEmptyString([record.object_id, content.object_id, topTarget?.root_id]) ?? "";
   const available = text.length > 0 && text !== OMITTED_PAYLOAD_MARKER;
+  const contentDisclosure = content.source_disclosure ?? record.source_disclosure;
+  const contentSourceTime = content.source_time ?? record.source_time;
+  const contentRecordedAt = contentSourceTime === undefined && contentDisclosure === undefined
+    ? firstNonEmptyString([content.recorded_at, record.recorded_at])
+    : firstNonEmptyString([content.recorded_at]);
   rows.push({
     ...(objectId.length > 0 ? { object_id: objectId } : {}),
     object_kind: objectKind,
     content_preview: available ? text : "",
     payload_available: available,
     ...(mergedTarget === undefined ? {} : { target: mergedTarget }),
-    ...(content.source_disclosure === undefined ? {} : { source_disclosure: content.source_disclosure }),
-    ...(content.source_time === undefined ? {} : { source_time: content.source_time }),
+    ...(contentDisclosure === undefined ? {} : { source_disclosure: contentDisclosure }),
+    ...(contentSourceTime === undefined ? {} : { source_time: contentSourceTime }),
+    ...(contentRecordedAt === undefined ? {} : { recorded_at: contentRecordedAt }),
     ...copyAttributionFields(content, record)
   });
   for (const adj of collectRecordArray(record.adjacent_context)) {
@@ -131,6 +137,9 @@ export function collectOpenPointerRows(openResp: unknown): readonly Record<strin
     const adjText = typeof adj.content === "string" ? adj.content : "";
     const adjAvailable = adjText.length > 0 && adjText !== OMITTED_PAYLOAD_MARKER;
     const adjRootId = firstNonEmptyString([adjTarget?.root_id]);
+    const adjRecordedAt = adj.source_time === undefined && adj.source_disclosure === undefined
+      ? firstNonEmptyString([adj.recorded_at])
+      : undefined;
     rows.push({
       ...(adjRootId === undefined ? {} : { object_id: adjRootId }),
       object_kind: "source_evidence",
@@ -139,6 +148,7 @@ export function collectOpenPointerRows(openResp: unknown): readonly Record<strin
       ...(target === undefined ? {} : { target }),
       ...(adj.source_disclosure === undefined ? {} : { source_disclosure: adj.source_disclosure }),
       ...(adj.source_time === undefined ? {} : { source_time: adj.source_time }),
+      ...(adjRecordedAt === undefined ? {} : { recorded_at: adjRecordedAt }),
       ...(adj.relation === undefined ? {} : { relation: adj.relation }),
       ...(adj.step === undefined ? {} : { step: adj.step }),
       ...copyAttributionFields(adj, record)
@@ -162,37 +172,10 @@ export function mergeDeliveredPassages(
   finalRecall: unknown,
   accumulatedRecalls: readonly unknown[] = []
 ): QaDeliveredCandidate[] {
-  const coveredByRoot = new Map<string, Array<{ start: number; end: number }>>();
-  const seenFallback = new Set<string>();
-  const merged: QaDeliveredCandidate[] = [];
-  const sources = [finalRecall, ...accumulatedRecalls];
-
-  for (const [respIdx, resp] of sources.entries()) {
-    const isPrimary = respIdx === 0;
-    const rows = collectResponseRows(resp);
-    if (rows.length === 0) continue;
-    const rawPassages = rows.map((row, index) => toQaPublicPassage(row, index));
-    const normalized = normalizePublicQaPassages(rawPassages);
-    for (let i = 0; i < rows.length; i += 1) {
-      const candidate = normalized[i]!;
-      if (candidate.content.trim().length === 0) continue;
-      const row = rows[i]!;
-      const target = sourceTargetOf(row);
-      const rootId = typeof target?.root_id === "string" && target.root_id.length > 0 ? target.root_id : undefined;
-      const intervals = verifiableRowIntervals(row, target);
-      if (rootId !== undefined && intervals.length > 0) {
-        const covered = coveredByRoot.get(rootId) ?? [];
-        if (intervals.every((iv) => isIntervalCovered(covered, iv))) continue;
-        coveredByRoot.set(rootId, coalesceIntervals([...covered, ...intervals]));
-      } else {
-        const fallbackKey = `${candidate.objectId}\0${candidate.eventDate ?? ""}\0${candidate.content.trim()}`;
-        if (seenFallback.has(fallbackKey)) continue;
-        seenFallback.add(fallbackKey);
-      }
-      merged.push(isPrimary ? candidate : { ...candidate, sourceRank: merged.length + 1 });
-    }
-  }
-  return merged;
+  return packDeliveredPassagesForReader({
+    finalRecall,
+    fallbackAccumulated: accumulatedRecalls
+  }).passages;
 }
 
 export function recallOffersTaskEvidenceSurface(recall: unknown): boolean {
@@ -255,7 +238,7 @@ function collectPassageOpenPointerRows(record: Record<string, unknown>): Record<
   return rows;
 }
 
-function toQaPublicPassage(row: Record<string, unknown>, index: number): QaPublicPassage {
+export function toQaPublicPassage(row: Record<string, unknown>, index: number): QaPublicPassage {
   const target = sourceTargetOf(row);
   const objectKind = validObjectKind(row.object_kind);
   const sessionId = firstNonEmptyString([row.source_id, target?.source_id, row.session_id]);
@@ -273,7 +256,7 @@ function toQaPublicPassage(row: Record<string, unknown>, index: number): QaPubli
   };
 }
 
-function verifiableRowIntervals(
+export function verifiableRowIntervals(
   row: Record<string, unknown>,
   target: Record<string, unknown> | undefined
 ): { start: number; end: number }[] {
@@ -287,29 +270,6 @@ function verifiableRowIntervals(
     return [{ start: span.content_start, end: span.content_end }];
   }
   return [];
-}
-
-function isIntervalCovered(
-  covered: readonly { start: number; end: number }[],
-  iv: { start: number; end: number }
-): boolean {
-  return covered.some((c) => c.start <= iv.start && iv.end <= c.end);
-}
-
-function coalesceIntervals(intervals: { start: number; end: number }[]): { start: number; end: number }[] {
-  if (intervals.length <= 1) return intervals;
-  const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
-  const out: { start: number; end: number }[] = [sorted[0]!];
-  for (let i = 1; i < sorted.length; i += 1) {
-    const curr = sorted[i]!;
-    const last = out[out.length - 1]!;
-    if (curr.start <= last.end) {
-      last.end = Math.max(last.end, curr.end);
-    } else {
-      out.push({ start: curr.start, end: curr.end });
-    }
-  }
-  return out;
 }
 
 function readablePreviewText(value: unknown): string {

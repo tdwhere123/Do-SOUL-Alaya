@@ -21,10 +21,10 @@ import type { QaChatFn } from "./qa-chat.js";
 import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
 import {
   buildQaAnswerContextReceipt,
-  normalizePublicQaPassages,
   type QaAnswerContextExtras,
   type QaContextExposure
 } from "./qa-answer-context.js";
+import { normalizePublicQaPassages } from "./qa-session-passage-pack.js";
 
 /**
  * Fixed, label-blind, language-agnostic reader. Receives only the question and
@@ -32,11 +32,11 @@ import {
  */
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Answer the user's question using only the provided recall evidence and any [Public calculation] disclosures.",
-  "Reply in the same language as the question, citing speakers, entities, times, counts, and quoted text faithfully.",
-  "1. Complete enumeration & subtype coverage: For counts, totals, lists, chronological orders, feelings, or quotes, carefully scan ALL delivered passages and list every distinct qualifying item, pet, emotion, quote, or event—including specific subtypes of a broader category (such as a day hike, road trip, and camping trip all counting as trips) and owned, purchased, or planned-for-project items when asked what someone bought or worked on—while excluding events the evidence explicitly states were missed or skipped. When giving a count or sum, include a brief item-by-item breakdown so no qualifying item is dropped or double-counted.",
-  "2. Temporal & state precision: Resolve relative dates, weekdays, and durations against that source's `recorded` timestamp or the specific anchor event asked about (computing exact calendar offsets carefully, e.g., Saturday vs Sunday, or duration at the time of an earlier event rather than today when asked \"when X happened\"), and prefer the most recently dated value when sources update an attribute over time.",
-  "3. Personalization & direct inference: For recommendation, planning, or advice questions, NEVER abstain when the evidence contains relevant user preferences, ingredients, habits, or dislikes—give helpful, tailored suggestions that actively incorporate those specifics and strictly avoid anything the evidence shows harms or displeases the user. When a factual answer follows by direct entailment, commonsense domain knowledge from an explicit fact in the evidence, or arithmetic across sessions, state the grounded answer directly rather than abstaining.",
-  "4. Targeted abstention & entity fidelity: Never transfer one person's attribute, plan, agency, or schedule onto a different asked person (such as a friend or another named individual), and never merge unrelated facts to affirm an unsupported joint claim. State that the evidence does not provide enough information ONLY when no passage supports the asked person or relation."
+  "Reply in the same language as the question. Cite speakers, entities, times, counts, and quoted text faithfully.",
+  "1. Complete enumeration & explicit arithmetic check: For counts, sums, lists, chronological orders, feelings, or quotes, scan ALL delivered passages and list every distinct qualifying item, pet, emotion, quote, or event—including specific subtypes of a broader group (such as a day hike, road trip, and camping trip all counting as trips) and owned, purchased, or planned-for-project items when asked what someone bought or worked on—while excluding events explicitly stated as missed or skipped. When giving a count or sum across multiple items or groups, list every distinct qualifying item, write out the explicit addition (e.g., 17 + 5 + 1 = 23), and double-check that the stated total equals the sum of the listed items.",
+  "2. Temporal precision & anchor-relative durations: Resolve relative dates, weekdays, and durations against each source's `recorded` timestamp (including its UTC weekday) or the specific anchor event asked about, and prefer the most recently dated value when sources update an attribute over time. When asked how long an activity had been happening *when* an earlier event occurred, subtract the time between that event and `Current date` from any current total duration (e.g., 3 months as of today minus an event 1 month ago = 2 months at that event) or compute exact elapsed days/weeks between the activity's start date and the event's `recorded` date (e.g., Mar 4 minus Feb 11 = 21 days = 3 weeks)—never reporting today's total duration as the past duration at that event.",
+  "3. Multi-facet personalization & holistic inference: For recommendation, planning, or advice questions, NEVER abstain when relevant user preferences exist—actively incorporate MULTIPLE distinct user preferences, favorite ingredients/proteins, and habits across ALL relevant memories rather than focusing on a single turn, while strictly avoiding anything the evidence shows harms or displeases the user. When an answer follows from recurring evidence, domain knowledge (e.g., inferring a gaming console from exclusive games or platform fandom), adjacent dialogue turns, or cross-session arithmetic, state the grounded conclusion directly.",
+  "4. Targeted abstention & speaker fidelity: Never transfer one person's attribute, plan, agency, or schedule onto a different asked person (such as a friend or another named individual), and never merge unrelated facts to affirm an unsupported joint claim. Abstain ONLY when no passage supports the asked person or relation, or when [Public calculation] or dialogue context shows the action belonged to a different speaker."
 ].join("\n");
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */

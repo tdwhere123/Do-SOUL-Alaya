@@ -87,7 +87,7 @@ describe("qa-harness context stitching", () => {
       }
     ]);
     expect(ctx).toBe(
-      "[Memory 1 | recorded=2023-05-08T13:56:00.000Z | session=sess-1 | speaker=user | rank=1]\nI bought watercolor brushes."
+      "[Memory 1 | recorded=2023-05-08T13:56:00.000Z (2023-05-08 Mon) | session=sess-1 | speaker=user | rank=1]\nI bought watercolor brushes."
     );
   });
 });

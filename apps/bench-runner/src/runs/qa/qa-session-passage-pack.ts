@@ -1,0 +1,370 @@
+import {
+  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION,
+  SourceDisclosureSchema,
+  decodePageSourceDisclosure,
+  normalizeObservationInstantToUtc,
+  sourceDisclosure,
+  type PhysicalByteInterval,
+  type SourceDisclosure
+} from "@do-soul/alaya-protocol";
+import type { QaDeliveredCandidate } from "./qa-harness.js";
+import {
+  asPublicRecord,
+  collectResponseRows,
+  sourceTargetOf,
+  toQaPublicPassage,
+  verifiableRowIntervals
+} from "./qa-public-recall.js";
+
+const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
+const MAX_PASSAGE_PACK_CHARS = 42_000;
+const COMPACT_TRIGGER_CHARS = 1_200;
+const COMPACT_HEAD_CHARS = 820;
+const COMPACT_TAIL_CHARS = 280;
+
+export interface QaPublicPassage extends QaDeliveredCandidate {
+  readonly source_time?: { readonly kind: "known"; readonly at: string } | { readonly kind: "unknown"; readonly reason: string };
+  readonly source_disclosure?: unknown;
+  readonly recorded_at?: string | null;
+}
+
+export interface PackDeliveredPassagesInput {
+  readonly finalRecall: unknown;
+  readonly initialRecall?: unknown;
+  readonly pointerResponses?: readonly unknown[];
+  readonly bridgeResponses?: readonly unknown[];
+  readonly fallbackAccumulated?: readonly unknown[];
+  readonly admittedRootIds?: ReadonlySet<string>;
+  readonly workspaceId?: string;
+  readonly passageCharBudget?: number;
+}
+
+export interface PackedDeliveredPassages {
+  readonly passages: QaDeliveredCandidate[];
+  readonly deliveredIntervals: PhysicalByteInterval[];
+  readonly tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>;
+}
+
+/** Formats valid ISO-8601 instants with UTC calendar date and weekday, leaving non-ISO strings verbatim. */
+export function formatIsoWithUtcWeekday(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const utc = normalizeObservationInstantToUtc(trimmed);
+  if (utc === undefined) return raw;
+  const datePart = utc.slice(0, 10);
+  const weekday = UTC_WEEKDAYS[
+    new Date(Date.UTC(Number(datePart.slice(0, 4)), Number(datePart.slice(5, 7)) - 1, Number(datePart.slice(8, 10)))).getUTCDay()
+  ];
+  return weekday === undefined ? raw : `${raw} (${datePart} ${weekday})`;
+}
+
+/** Resolve disclosed timestamps onto `eventDate` without inventing unknown times. */
+export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[]): QaDeliveredCandidate[] {
+  const decodedDisclosures = decodePageDisclosures(delivered);
+  return delivered.map((candidate, index) => {
+    const eventDate = resolveCandidateEventDate(candidate, decodedDisclosures[index]);
+    const sessionId = resolveCandidateSessionId(candidate, decodedDisclosures[index]);
+    const speaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0
+      ? candidate.speaker.trim()
+      : candidate.speaker;
+    return {
+      objectId: candidate.objectId,
+      ...(candidate.objectKind === undefined ? {} : { objectKind: candidate.objectKind }),
+      content: candidate.content,
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(speaker === undefined ? {} : { speaker }),
+      ...(candidate.sourceRank === undefined ? {} : { sourceRank: candidate.sourceRank }),
+      ...(eventDate === undefined ? {} : { eventDate })
+    };
+  });
+}
+
+interface NormalizedResponseRow {
+  readonly candidate: QaDeliveredCandidate;
+  readonly row: Record<string, unknown>;
+  readonly target: Record<string, unknown> | undefined;
+  readonly rootId: string | undefined;
+  readonly intervals: readonly { start: number; end: number }[];
+}
+
+interface StagedPassageEntry {
+  readonly candidate: QaDeliveredCandidate;
+  readonly tier: 0 | 1 | 2;
+  readonly discoveryOrder: number;
+  readonly byteStart: number;
+  readonly sessionPrefix: string | undefined;
+  readonly turnIndex: number | undefined;
+}
+
+/**
+ * Deduplicates passages per response across grounding rounds, assigns priority tiers
+ * (Tier 0 admitted witnesses, Tier 1 final/pointer/bridge top hits, Tier 2 remaining),
+ * and groups same-session `host-session:<id>:r<turnIdx>` turns chronologically.
+ */
+export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput): PackedDeliveredPassages {
+  const hasRoundBreakdown = input.initialRecall !== undefined ||
+    (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
+  const { staged, deliveredIntervals } = stagePassagesForPacking(input, hasRoundBreakdown);
+  const ordered = orderBySessionGroups(staged);
+  const tierByObjectId = new Map<string, 0 | 1 | 2>();
+  for (const entry of ordered) {
+    const prev = tierByObjectId.get(entry.candidate.objectId);
+    if (prev === undefined || entry.tier < prev) tierByObjectId.set(entry.candidate.objectId, entry.tier);
+  }
+  const basePassages = ordered.map((entry, idx) =>
+    hasRoundBreakdown ? { ...entry.candidate, sourceRank: entry.candidate.sourceRank ?? idx + 1 } : entry.candidate
+  );
+  const passages = input.passageCharBudget === undefined
+    ? basePassages
+    : compactLowerTierDistractors(basePassages, tierByObjectId, input.passageCharBudget);
+  return { passages, deliveredIntervals, tierByObjectId };
+}
+
+function stagePassagesForPacking(
+  input: PackDeliveredPassagesInput,
+  hasRoundBreakdown: boolean
+): { readonly staged: StagedPassageEntry[]; readonly deliveredIntervals: PhysicalByteInterval[] } {
+  const coveredByRoot = new Map<string, Array<{ start: number; end: number }>>();
+  const seenFallback = new Set<string>();
+  const deliveredIntervals: PhysicalByteInterval[] = [];
+  const staged: StagedPassageEntry[] = [];
+  const sessionByRootId = new Map<string, string>();
+  const finalRows = normalizeOneResponse(input.finalRecall, sessionByRootId);
+  const pointerGroups = (input.pointerResponses ?? []).map((resp) => normalizeOneResponse(resp, sessionByRootId));
+  const bridgeGroups = (input.bridgeResponses ?? []).map((resp) => normalizeOneResponse(resp, sessionByRootId));
+  const initialRows = input.initialRecall !== undefined ? normalizeOneResponse(input.initialRecall, sessionByRootId) : [];
+  const fallbackGroups = !hasRoundBreakdown ? (input.fallbackAccumulated ?? []).map((r) => normalizeOneResponse(r, sessionByRootId)) : [];
+
+  const acceptEntry = (item: NormalizedResponseRow, baseTier: 1 | 2): boolean => {
+    const { candidate, target, rootId, intervals } = item;
+    if (rootId !== undefined && intervals.length > 0) {
+      const covered = coveredByRoot.get(rootId) ?? [];
+      if (intervals.every((iv) => isIntervalCovered(covered, iv))) return false;
+      coveredByRoot.set(rootId, coalesceIntervals([...covered, ...intervals]));
+      recordDeliveredIntervals(deliveredIntervals, target, rootId, intervals, input.workspaceId);
+    } else {
+      const fallbackKey = `${candidate.objectId}\0${candidate.eventDate ?? ""}\0${candidate.content.trim()}`;
+      if (seenFallback.has(fallbackKey)) return false;
+      seenFallback.add(fallbackKey);
+    }
+    const isAdmitted = input.admittedRootIds !== undefined &&
+      ((rootId !== undefined && input.admittedRootIds.has(rootId)) || input.admittedRootIds.has(candidate.objectId));
+    const enriched = enrichCandidateSession(candidate, rootId, sessionByRootId);
+    const parsedTurn = parseSessionTurn(enriched.sessionId ?? enriched.objectId);
+    staged.push({
+      candidate: staged.length === 0 || (baseTier === 1 && !hasRoundBreakdown)
+        ? enriched
+        : { ...enriched, sourceRank: enriched.sourceRank ?? staged.length + 1 },
+      tier: isAdmitted ? 0 : baseTier, discoveryOrder: staged.length, byteStart: intervals[0]?.start ?? 0,
+      sessionPrefix: parsedTurn?.prefix, turnIndex: parsedTurn?.turnIndex
+    });
+    return true;
+  };
+  if (hasRoundBreakdown) {
+    const finalTopCount = Math.min(10, finalRows.length);
+    for (let i = 0; i < finalTopCount; i += 1) acceptEntry(finalRows[i]!, 1);
+    for (const rows of pointerGroups) for (const item of rows) acceptEntry(item, 1);
+    const remainingBridgeRows: NormalizedResponseRow[] = [];
+    for (const rows of bridgeGroups) {
+      let novelTier1 = 0;
+      for (const item of rows) if (novelTier1 < 2 && acceptEntry(item, 1)) novelTier1 += 1; else remainingBridgeRows.push(item);
+    }
+    for (let i = finalTopCount; i < finalRows.length; i += 1) acceptEntry(finalRows[i]!, 2);
+    for (const item of remainingBridgeRows) acceptEntry(item, 2);
+    for (const item of initialRows) acceptEntry(item, 2);
+  } else {
+    for (const item of finalRows) acceptEntry(item, 1);
+    for (const rows of fallbackGroups) for (const item of rows) acceptEntry(item, 2);
+  }
+  return { staged, deliveredIntervals };
+}
+
+/** Compacts lower-tier boilerplate when stitched passage text exceeds the safe budget, preserving Tier 0 and top-8 Tier 1 verbatim. */
+export function compactLowerTierDistractors(
+  passages: readonly QaDeliveredCandidate[],
+  tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
+  passageCharBudget: number
+): QaDeliveredCandidate[] {
+  const effectiveCap = Math.min(passageCharBudget, MAX_PASSAGE_PACK_CHARS);
+  if (passages.reduce((sum, item) => sum + item.content.length, 0) <= effectiveCap) return [...passages];
+  let tier1KeptVerbatim = 0;
+  return passages.map((item) => {
+    const tier = tierByObjectId.get(item.objectId) ?? 2;
+    if (tier === 0) return item;
+    if (tier === 1) {
+      const keepFull = tier1KeptVerbatim < 8;
+      tier1KeptVerbatim += 1;
+      if (keepFull) return item;
+    }
+    if (item.content.length <= COMPACT_TRIGGER_CHARS) return item;
+    return {
+      ...item,
+      content: `${item.content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${item.content.slice(-COMPACT_TAIL_CHARS)}`
+    };
+  });
+}
+
+function normalizeOneResponse(response: unknown, sessionByRootId: Map<string, string>): NormalizedResponseRow[] {
+  const rows = collectResponseRows(response);
+  if (rows.length === 0) return [];
+  const normalized = normalizePublicQaPassages(rows.map((row, index) => toQaPublicPassage(row, index)));
+  const out: NormalizedResponseRow[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const candidate = normalized[i]!;
+    if (candidate.content.trim().length === 0) continue;
+    const row = rows[i]!;
+    const target = sourceTargetOf(row);
+    const rootId = typeof target?.root_id === "string" && target.root_id.length > 0 ? target.root_id : undefined;
+    if (rootId !== undefined && typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) {
+      sessionByRootId.set(rootId, candidate.sessionId);
+    }
+    out.push({ candidate, row, target, rootId, intervals: verifiableRowIntervals(row, target) });
+  }
+  inferAdjacentRowSessions(rows, out, sessionByRootId);
+  return out;
+}
+
+function inferAdjacentRowSessions(
+  rows: readonly Record<string, unknown>[],
+  normalizedRows: readonly NormalizedResponseRow[],
+  sessionByRootId: Map<string, string>
+): void {
+  const primaryTarget = rows[0] === undefined ? undefined : sourceTargetOf(rows[0]);
+  const primaryRootId = typeof primaryTarget?.root_id === "string" ? primaryTarget.root_id : undefined;
+  const parsedPrimary = parseSessionTurn(primaryRootId === undefined ? undefined : sessionByRootId.get(primaryRootId));
+  if (parsedPrimary === undefined) return;
+  for (const item of normalizedRows) {
+    if (item.rootId === undefined || sessionByRootId.has(item.rootId)) continue;
+    const step = item.row.step;
+    if (typeof step !== "number" || !Number.isSafeInteger(step)) continue;
+    const delta = item.row.relation === "next_round_in_session" ? step : item.row.relation === "prev_round_in_session" ? -step : undefined;
+    if (delta !== undefined && parsedPrimary.turnIndex + delta >= 0) {
+      sessionByRootId.set(item.rootId, `${parsedPrimary.prefix}:r${parsedPrimary.turnIndex + delta}`);
+    }
+  }
+}
+
+function enrichCandidateSession(
+  candidate: QaDeliveredCandidate,
+  rootId: string | undefined,
+  sessionByRootId: ReadonlyMap<string, string>
+): QaDeliveredCandidate {
+  if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) return candidate;
+  const mapped = rootId === undefined ? undefined : sessionByRootId.get(rootId);
+  if (mapped !== undefined) return { ...candidate, sessionId: mapped };
+  if (rootId !== undefined && SESSION_TURN_RE.test(rootId)) return { ...candidate, sessionId: rootId };
+  return candidate;
+}
+
+function parseSessionTurn(value: string | null | undefined): { readonly prefix: string; readonly turnIndex: number } | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = SESSION_TURN_RE.exec(value);
+  if (match === null) return undefined;
+  const turnIndex = Number(match[2]);
+  return Number.isSafeInteger(turnIndex) ? { prefix: match[1]!, turnIndex } : undefined;
+}
+
+function orderBySessionGroups(entries: readonly StagedPassageEntry[]): StagedPassageEntry[] {
+  const groups = new Map<string, { bestTier: 0 | 1 | 2; bestOrder: number; items: StagedPassageEntry[]; isSession: boolean }>();
+  for (const entry of entries) {
+    const isSession = entry.sessionPrefix !== undefined;
+    const key = isSession ? `sess:${entry.sessionPrefix}` : `solo:${entry.discoveryOrder}`;
+    const existing = groups.get(key);
+    if (existing === undefined) {
+      groups.set(key, { bestTier: entry.tier, bestOrder: entry.discoveryOrder, items: [entry], isSession });
+    } else {
+      if (entry.tier < existing.bestTier || (entry.tier === existing.bestTier && entry.discoveryOrder < existing.bestOrder)) {
+        existing.bestTier = entry.tier;
+        existing.bestOrder = entry.discoveryOrder;
+      }
+      existing.items.push(entry);
+    }
+  }
+  const sorted = [...groups.values()].sort((l, r) => l.bestTier - r.bestTier || l.bestOrder - r.bestOrder);
+  const out: StagedPassageEntry[] = [];
+  for (const group of sorted) {
+    if (group.isSession && group.items.length > 1) {
+      group.items.sort((l, r) => (l.turnIndex ?? 0) - (r.turnIndex ?? 0) || l.byteStart - r.byteStart || l.discoveryOrder - r.discoveryOrder);
+    }
+    out.push(...group.items);
+  }
+  return out;
+}
+
+function recordDeliveredIntervals(
+  out: PhysicalByteInterval[],
+  target: Record<string, unknown> | undefined,
+  rootId: string,
+  intervals: readonly { start: number; end: number }[],
+  fallbackWorkspaceId: string | undefined
+): void {
+  const sourceVersion = typeof target?.source_version === "string" ? target.source_version : undefined;
+  const contentDigest = typeof target?.content_digest === "string" ? target.content_digest : undefined;
+  if (sourceVersion === undefined || contentDigest === undefined) return;
+  const workspaceId = typeof target?.workspace_id === "string" && target.workspace_id.length > 0 ? target.workspace_id : fallbackWorkspaceId;
+  for (const iv of intervals) {
+    if (iv.end < iv.start) continue;
+    out.push({ ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }), root_id: rootId, source_version: sourceVersion, content_digest: contentDigest, start_byte: iv.start, end_byte: iv.end });
+  }
+}
+
+function decodePageDisclosures(delivered: readonly QaPublicPassage[]): (SourceDisclosure | undefined)[] {
+  let anchor: SourceDisclosure | undefined;
+  return delivered.map((candidate) => {
+    const rawSlot = candidate.source_disclosure;
+    if (rawSlot === undefined || rawSlot === null) return undefined;
+    if (Array.isArray(rawSlot)) {
+      const parsed = SourceDisclosureSchema.safeParse(rawSlot);
+      if (parsed.success) { anchor ??= parsed.data; return parsed.data; }
+      return undefined;
+    }
+    const record = asPublicRecord(rawSlot);
+    if (record === undefined || record.v !== SOURCE_DISCLOSURE_DELTA_CODEC_VERSION || anchor === undefined) return undefined;
+    try { return decodePageSourceDisclosure(rawSlot as Parameters<typeof decodePageSourceDisclosure>[0], anchor); } catch { return undefined; }
+  });
+}
+
+function knownTime(value: string | undefined): string | undefined {
+  return value !== undefined && value.trim().length > 0 ? value : undefined;
+}
+
+function resolveCandidateEventDate(candidate: QaPublicPassage, decodedDisclosure: SourceDisclosure | undefined): string | undefined {
+  const fromEvent = knownTime(candidate.eventDate);
+  if (fromEvent !== undefined) return fromEvent;
+  const sourceTime = asPublicRecord(candidate.source_time);
+  if (sourceTime !== undefined) {
+    if (sourceTime.kind === "known" && typeof sourceTime.at === "string") return knownTime(sourceTime.at);
+    if (sourceTime.kind === "unknown") return undefined;
+  }
+  if (decodedDisclosure !== undefined) {
+    const disclosedTime = sourceDisclosure(decodedDisclosure).source_time;
+    return disclosedTime?.kind === "known" ? knownTime(disclosedTime.at) : undefined;
+  }
+  return typeof candidate.recorded_at === "string" ? knownTime(candidate.recorded_at) : undefined;
+}
+
+function resolveCandidateSessionId(candidate: QaPublicPassage, decodedDisclosure: SourceDisclosure | undefined): string | null | undefined {
+  if (typeof candidate.sessionId === "string" && candidate.sessionId.trim().length > 0) return candidate.sessionId.trim();
+  if (decodedDisclosure !== undefined) {
+    const disclosed = sourceDisclosure(decodedDisclosure) as Record<string, unknown>;
+    if (typeof disclosed.source_id === "string" && disclosed.source_id.trim().length > 0) return disclosed.source_id.trim();
+  }
+  return candidate.sessionId;
+}
+
+const isIntervalCovered = (covered: readonly { start: number; end: number }[], iv: { start: number; end: number }): boolean =>
+  covered.some((c) => c.start <= iv.start && iv.end <= c.end);
+
+function coalesceIntervals(intervals: { start: number; end: number }[]): { start: number; end: number }[] {
+  if (intervals.length <= 1) return intervals;
+  const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
+  const out: { start: number; end: number }[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const curr = sorted[i]!, last = out[out.length - 1]!;
+    if (curr.start <= last.end) last.end = Math.max(last.end, curr.end);
+    else out.push({ start: curr.start, end: curr.end });
+  }
+  return out;
+}
