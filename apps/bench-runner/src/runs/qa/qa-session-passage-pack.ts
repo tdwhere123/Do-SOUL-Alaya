@@ -211,7 +211,7 @@ function stagePassagesForPacking(
       for (const item of rows) {
         if (isAdmittedRow(item)) acceptEntry(item, 1);
         else if (novelTier1 < 3) { if (acceptEntry(item, 1)) novelTier1 += 1; }
-        else if (keptTail < 5) { remainingBridgeRows.push(item); keptTail += 1; }
+        else if (keptTail < 10) { remainingBridgeRows.push(item); keptTail += 1; }
       }
     }
     for (const rows of pointerGroups) {

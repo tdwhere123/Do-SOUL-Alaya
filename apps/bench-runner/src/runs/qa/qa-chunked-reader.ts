@@ -273,26 +273,55 @@ function extractVerbatimTurnSlice(content: string, rawQuote: string): { readonly
   return { seg, slice: `${start > 0 ? "..." : ""}${segText.slice(start, end).trim()}${end < segText.length ? "..." : ""}` };
 }
 
+function extractPrimaryTurnSlice(content: string): { readonly seg: string; readonly slice: string } | undefined {
+  const segments = content.split(/(?=\n(?:User|Assistant):\s)/u).map((s) => s.trim()).filter((s) => s.length > 0);
+  if (segments.length === 0) return undefined;
+  const seg = segments.find((s) => !s.startsWith("Assistant:")) ?? segments[0]!;
+  const segText = seg.replace(/\s+/gu, " ").trim();
+  const slice = segText.length <= 260 ? segText : `${segText.slice(0, 257).trimEnd()}...`;
+  return { seg, slice };
+}
+
+function formatPinnedExcerptLine(pos: number, c: QaDeliveredCandidate, seg: string, slice: string, questionDayMs: number | undefined): string {
+  const isAsst = seg.startsWith("Assistant:");
+  const m = isAsst ? null : /^User:\s*([^:\r\n]{1,32}):\s/u.exec(seg);
+  const segSpeaker = isAsst ? "Assistant" : m !== null && m[1]!.trim().length > 0 ? m[1]!.trim() : c.speaker?.trim() || "User";
+  const meta = formatPassageHeaderParts(c, pos + 1, questionDayMs).filter(
+    (p) => p.startsWith("Memory ") || p.startsWith("recorded=") || p.startsWith("delta_days=")
+  );
+  return `- [${[...meta, `speaker=${segSpeaker}`].join(" | ")}]: "${slice}"`;
+}
+
 function buildPinnedExcerpts(
   selectedSorted: readonly number[], nonEmpty: readonly QaDeliveredCandidate[],
   mapHits: readonly { readonly globalIdx: number; readonly quote: string }[], questionDayMs: number | undefined
 ): string[] {
+  const hitsByPos = new Map<number, string[]>();
   const posByGlobal = new Map(selectedSorted.map((gi, pos) => [gi, pos]));
-  const ordered = mapHits
-    .flatMap((h) => { const pos = posByGlobal.get(h.globalIdx); return pos === undefined ? [] : [{ pos, c: nonEmpty[h.globalIdx]!, q: h.quote }]; })
-    .sort((a, b) => a.pos - b.pos);
+  for (const h of mapHits) {
+    const pos = posByGlobal.get(h.globalIdx);
+    if (pos === undefined) continue;
+    const list = hitsByPos.get(pos) ?? [];
+    list.push(h.quote);
+    hitsByPos.set(pos, list);
+  }
   const seen = new Set<string>(), lines: string[] = [];
-  for (const { pos, c, q } of ordered) {
-    const extracted = extractVerbatimTurnSlice(c.content, q);
-    if (extracted === undefined || seen.has(`${pos}\0${extracted.slice}`)) continue;
-    seen.add(`${pos}\0${extracted.slice}`);
-    const isAsst = extracted.seg.startsWith("Assistant:");
-    const m = isAsst ? null : /^User:\s*([^:\r\n]{1,32}):\s/u.exec(extracted.seg);
-    const segSpeaker = isAsst ? "Assistant" : m !== null && m[1]!.trim().length > 0 ? m[1]!.trim() : c.speaker?.trim() || "User";
-    const meta = formatPassageHeaderParts(c, pos + 1, questionDayMs).filter(
-      (p) => p.startsWith("Memory ") || p.startsWith("recorded=") || p.startsWith("delta_days=")
-    );
-    lines.push(`- [${[...meta, `speaker=${segSpeaker}`].join(" | ")}]: "${extracted.slice}"`);
+  for (let pos = 0; pos < selectedSorted.length; pos += 1) {
+    const c = nonEmpty[selectedSorted[pos]!]!;
+    const quotes = hitsByPos.get(pos);
+    if (quotes !== undefined && quotes.length > 0) {
+      for (const q of quotes) {
+        const extracted = extractVerbatimTurnSlice(c.content, q);
+        if (extracted === undefined || seen.has(`${pos}\0${extracted.slice}`)) continue;
+        seen.add(`${pos}\0${extracted.slice}`);
+        lines.push(formatPinnedExcerptLine(pos, c, extracted.seg, extracted.slice, questionDayMs));
+      }
+    } else {
+      const extracted = extractPrimaryTurnSlice(c.content);
+      if (extracted === undefined || seen.has(`${pos}\0${extracted.slice}`)) continue;
+      seen.add(`${pos}\0${extracted.slice}`);
+      lines.push(formatPinnedExcerptLine(pos, c, extracted.seg, extracted.slice, questionDayMs));
+    }
   }
   return lines;
 }

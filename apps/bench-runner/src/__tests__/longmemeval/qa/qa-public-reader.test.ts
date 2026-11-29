@@ -315,6 +315,7 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
         JSON.stringify({
           qualifying_operands: [
             { operand: "Excluded plan", status: "excluded_future_or_missed" },
+            { operand: "Duplicate kit", status: "duplicate_same_item" },
             { operand: "Sketchbook", status: "qualifying" },
             { operand: "Sketchbook", status: "qualifying" },
             { operand: "Watercolor set", status: "qualifying" }
@@ -776,7 +777,7 @@ describe("chunked map-reduce reader", () => {
 
     const pinnedIdx = distilled.context.indexOf("[Pinned Verbatim Excerpts]");
     const calcIdx = distilled.context.indexOf("[Public calculation]");
-    const mem1Idx = distilled.context.indexOf("[Memory 1 |");
+    const mem1Idx = distilled.context.indexOf("\n[Memory 1 |");
     expect(calcIdx).toBeGreaterThanOrEqual(0);
     expect(pinnedIdx).toBeGreaterThan(calcIdx);
     expect(mem1Idx).toBeGreaterThan(pinnedIdx);
@@ -788,5 +789,96 @@ describe("chunked map-reduce reader", () => {
     expect(pinnedBlock).not.toContain("great reading streak");
     expect(pinnedBlock).toContain('speaker=Assistant]: "Assistant: Dim warm lights thirty minutes before reading and keep a single notebook nearby."');
     expect(pinnedBlock).not.toContain("Tell me a brief tip");
+  });
+
+  it("pins primary non-Assistant turn slices (<= 260 chars) for anchor and +-1 neighbor passages without direct mapHits", async () => {
+    const longAnchorBody = "Detailed context about weekend travel plans and camping equipment ".repeat(6);
+    const passages = Array.from({ length: 18 }, (_, idx) => {
+      if (idx === 0) {
+        return {
+          objectId: "anchor-long",
+          content: `Assistant: Welcome back!\nUser: Elena: ${longAnchorBody}`,
+          eventDate: "2023-05-01T10:00:00.000Z",
+          speaker: "user",
+          sourceRank: 1
+        };
+      }
+      if (idx === 1) {
+        return {
+          objectId: "anchor-asst-only",
+          content: "Assistant: Here is a brief summary of your previous notes.",
+          eventDate: "2023-05-02T10:00:00.000Z",
+          speaker: "assistant",
+          sourceRank: 2
+        };
+      }
+      if (idx === 10) {
+        return {
+          objectId: "sess-prompt",
+          sessionId: "sess-summer:r1",
+          content: "User: Sam: Any fun plans for the summer?",
+          eventDate: "2023-05-10T10:00:00.000Z",
+          speaker: "user",
+          sourceRank: 11
+        };
+      }
+      if (idx === 11) {
+        return {
+          objectId: "sess-neighbor-reply",
+          sessionId: "sess-summer:r2",
+          content: "User: Maya: Yes! I am heading to Oregon for a ten-day coastal camping trip.",
+          eventDate: "2023-05-10T10:05:00.000Z",
+          speaker: "user",
+          sourceRank: 12
+        };
+      }
+      return {
+        objectId: `filler-${idx + 1}`,
+        content: `Neutral log entry ${idx + 1}`,
+        eventDate: `2023-05-${String((idx % 20) + 1).padStart(2, "0")}T10:00:00.000Z`,
+        sourceRank: idx + 1
+      };
+    });
+
+    const chat: QaChatFn = async (_system, user) => {
+      if (user.includes("Memory batch:")) {
+        const hits: { handle: string; quote: string; reason: string }[] = [];
+        for (const match of user.matchAll(/\[(B\d+)\s*\|[^\]]*\]\n([^\n]+)/gu)) {
+          if (match[2]!.includes("Any fun plans for the summer?")) {
+            hits.push({ handle: match[1]!, quote: "Any fun plans for the summer?", reason: "summer query" });
+          }
+        }
+        return JSON.stringify({ hits });
+      }
+      return "yes";
+    };
+
+    const distilled = await buildDistilledQaAnswerContext({
+      delivered: passages,
+      question: "What are the summer plans?",
+      questionDate: "2023-06-01",
+      chat
+    });
+
+    const pinnedIdx = distilled.context.indexOf("[Pinned Verbatim Excerpts]");
+    const mem1Idx = distilled.context.indexOf("\n[Memory 1 |");
+    expect(pinnedIdx).toBeGreaterThanOrEqual(0);
+    expect(mem1Idx).toBeGreaterThan(pinnedIdx);
+
+    const pinnedLines = distilled.context
+      .slice(pinnedIdx, mem1Idx)
+      .split("\n")
+      .filter((line) => line.startsWith("- [Memory "));
+    // 4 anchors (indices 0..3) + sess-prompt (idx 10) + +-1 neighbor sess-neighbor-reply (idx 11) = 6 memories
+    expect(pinnedLines).toHaveLength(6);
+    expect(pinnedLines[0]).toContain("Memory 1");
+    expect(pinnedLines[0]).toContain("speaker=Elena]: \"User: Elena: Detailed context");
+    const anchorQuote = /\]: "(.+)"$/u.exec(pinnedLines[0]!)?.[1] ?? "";
+    expect(anchorQuote.length).toBeGreaterThan(200);
+    expect(anchorQuote.length).toBeLessThanOrEqual(260);
+    expect(anchorQuote.endsWith("...")).toBe(true);
+    expect(pinnedLines[1]).toContain('speaker=Assistant]: "Assistant: Here is a brief summary of your previous notes."');
+    expect(pinnedLines[4]).toContain('Memory 5 | recorded=2023-05-10T10:00:00.000Z (2023-05-10 Wed) | delta_days=22d_before_current | speaker=Sam]: "User: Sam: Any fun plans for the summer?"');
+    expect(pinnedLines[5]).toContain('Memory 6 | recorded=2023-05-10T10:05:00.000Z (2023-05-10 Wed) | delta_days=22d_before_current | speaker=Maya]: "User: Maya: Yes! I am heading to Oregon for a ten-day coastal camping trip."');
   });
 });
