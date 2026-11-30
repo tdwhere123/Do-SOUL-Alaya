@@ -2226,6 +2226,26 @@ describe("chunked map-reduce reader", () => {
         "Did Marco buy ‘Love and War’ at the publishers’ sale?"
       )
     ).toBe('No — Elena (bought "Love and War" at the publishers\' sale).');
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ ...fakePolarCheck[0], queried_premise: "bought ‘The Writers’ room’" }],
+          must_abstain: true,
+          final_answer: "Elena bought it."
+        }),
+        "Did Marco buy ‘The Writers’ room in Paris’?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ ...fakePolarCheck[0], queried_premise: "bought ‘The Writers’ room in Paris’" }],
+          must_abstain: true,
+          final_answer: "Elena bought it."
+        }),
+        "Did Marco buy ‘The Writers’ room in Paris’?"
+      )
+    ).toBe("No — Elena (bought ‘The Writers’ room in Paris’).");
 
     // Script-proportion & language-marker selection prevents Han proper nouns from flipping English abstentions and handles Spanish/JA/ZH/record.question_language
     expect(
@@ -2504,6 +2524,12 @@ describe("chunked map-reduce reader", () => {
         "Did Ana comment?"
       )
     ).toBe("The provided memories do not contain sufficient information to answer this question for Ana.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Inconnu" }),
+        "Alors, comment va Ana ?"
+      )
+    ).toBe("Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question.");
 
     // Mixed abstention + affirmative second sentence, em-dash, or contrastive clause renders ledger abstention cleanly
     for (const leakedFinalAnswer of [

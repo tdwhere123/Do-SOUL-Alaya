@@ -251,10 +251,10 @@ const foldStem = (tok: string): string => {
   const f = tok.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
   return IRREGULAR_VERB_STEMS[f] ?? f;
 };
-function extractBindingTokens(text: string, exclude: ReadonlySet<string>): string[] {
-  const seen = new Set<string>();
+function extractOrderedBindingTokens(text: string, exclude: ReadonlySet<string>): string[] {
+  const seq: string[] = [];
   const add = (tok: string) => {
-    if (!PREMISE_STOPWORDS.has(tok) && !exclude.has(tok)) seen.add(tok);
+    if (!PREMISE_STOPWORDS.has(tok) && !exclude.has(tok)) seq.push(tok);
   };
   for (const m of text.normalize("NFKC").matchAll(CJK_OR_WORD_RE)) {
     const seg = m[0];
@@ -269,31 +269,33 @@ function extractBindingTokens(text: string, exclude: ReadonlySet<string>): strin
       if (stem.length >= 2) add(stem);
     }
   }
-  return [...seen];
+  return seq;
 }
 const bindingTokensMatch = (a: string, b: string): boolean =>
   a === b || (!HAN_CHAR_RE.test(a) && !HAN_CHAR_RE.test(b) && a.length >= 4 && b.length >= 4 && a.slice(0, Math.max(4, Math.min(a.length, b.length) - 2)) === b.slice(0, Math.max(4, Math.min(a.length, b.length) - 2)));
-const extractQuotedTitles = (s: string): string[] =>
-  [...s.normalize("NFKC").matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).toLowerCase().replace(/\s+/gu, " ").trim());
+function isOrderedBindingSubseq(sub: readonly string[], sup: readonly string[]): boolean {
+  let i = 0;
+  for (const t of sup) {
+    if (i < sub.length && bindingTokensMatch(sub[i]!, t)) i += 1;
+  }
+  return i === sub.length;
+}
 function polarPremiseBindsToQuestion(premise: string, qp: string, question: string): boolean {
   const exclude = new Set(normTokenList(qp).map(foldStem));
-  const premiseTokens = extractBindingTokens(premise, exclude), questionTokens = extractBindingTokens(question, exclude);
-  if (premiseTokens.length < 2 || !premiseTokens.every((pt) => questionTokens.some((qt) => bindingTokensMatch(pt, qt)))) return false;
-  const quoted: string[] = [];
-  const masked = question.normalize("NFKC").replace(QUOTED_SPAN_RE, (m) => { quoted.push(m); return `\uE000${quoted.length - 1}\uE001`; });
-  const coreQuestion = masked
-    .replace(/\s+\b(?:when|where|while|before|after|during|for|in|on|at|with|from|cuando|donde|mientras|para|en|con)\b(?![^\uE000]*\uE000).*$/iu, "")
-    .replace(/\uE000(\d+)\uE001/gu, (_, i) => quoted[Number(i)]!);
-  const coreQTokens = extractBindingTokens(coreQuestion, exclude);
-  if (coreQTokens.length < 2 || !coreQTokens.every((qt) => premiseTokens.some((pt) => bindingTokensMatch(pt, qt)))) return false;
-  const pTitles = extractQuotedTitles(premise), qTitles = extractQuotedTitles(question);
-  if ((pTitles.length > 0 || qTitles.length > 0) && (pTitles.length !== qTitles.length || !pTitles.every((t, i) => t === qTitles[i]))) return false;
-  const unquotedQ = stripQuotedSpans(question), normQ = question.normalize("NFKC").replace(/\s+/gu, " ").trim();
-  if (unquotedQ.length > 0 && unquotedQ !== normQ) {
-    const uqP = extractBindingTokens(stripQuotedSpans(premise), exclude), uqQ = extractBindingTokens(unquotedQ, exclude);
-    if (!uqP.some((pt) => uqQ.some((qt) => bindingTokensMatch(pt, qt)))) return false;
+  const normQ = question.normalize("NFKC");
+  const lastQuoteIdx = [...normQ.matchAll(/(?!(?<=\p{L})['\u2019](?=\p{L}))["'\u2018\u2019\u201c\u201d«»「」『』《》]/gu)].pop()?.index ?? -1;
+  const coreQuestion =
+    lastQuoteIdx < 0
+      ? normQ.replace(/\s+\b(?:when|where|while|before|after|during|for|in|on|at|with|from|cuando|donde|mientras|para|en|con)\b.*$/iu, "")
+      : normQ.slice(0, lastQuoteIdx + 1) + normQ.slice(lastQuoteIdx + 1).replace(/\s+\b(?:when|where|while|before|after|during|cuando|donde|mientras)\b.*$/iu, "");
+  const pSeq = extractOrderedBindingTokens(premise, exclude);
+  const fullQSeq = extractOrderedBindingTokens(normQ, exclude);
+  const coreQSeq = extractOrderedBindingTokens(coreQuestion, exclude);
+  if (pSeq.length < 2 || coreQSeq.length < 2) return false;
+  if (pSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t)) && coreQSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t))) {
+    return new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
   }
-  return true;
+  return isOrderedBindingSubseq(coreQSeq, pSeq) && isOrderedBindingSubseq(pSeq, fullQSeq);
 }
 function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined): string | undefined {
   if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) return undefined;
@@ -338,16 +340,16 @@ const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", 
 const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
   ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:por\s+qué|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/giu, 2],
   ["es", /(?<![\p{L}\p{N}_])(?:está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
-  ["fr", /^\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
-  ["fr", /(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était)(?![\p{L}\p{N}_])/giu, 1],
+  ["fr", /(?:^|[,;:—–-])\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
+  ["fr", /(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])/giu, 1],
   ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|woher|wohin|wieso|weshalb|wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
   ["de", /(?<![\p{L}\p{N}_])(?:wen|wem|wessen|wurde[ns]?|für|über|nicht|keine[nsmr]?|dieses|dieser|diese|ist|sind|hat|haben)(?![\p{L}\p{N}_])/giu, 1],
-  ["pt", /^\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são|qual|quais)(?![\p{L}\p{N}_])/giu, 2],
-  ["pt", /^\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:isso|isto|aquilo|você|foi|tem)(?![\p{L}\p{N}_])/giu, 1],
-  ["it", /^\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:perché|quale|quali)(?![\p{L}\p{N}_])/giu, 2],
-  ["it", /^\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:è|ha|hanno|sono)(?![\p{L}\p{N}_])/giu, 1],
-  ["en", /^\s*(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should)(?![\p{L}\p{N}_])/giu, 2],
-  ["en", /^\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
+  ["pt", /(?:^|[,;:—–-])\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são|qual|quais)(?![\p{L}\p{N}_])/giu, 2],
+  ["pt", /(?:^|[,;:—–-])\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:isso|isto|aquilo|você|foi|tem)(?![\p{L}\p{N}_])/giu, 1],
+  ["it", /(?:^|[,;:—–-])\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:perché|quale|quali)(?![\p{L}\p{N}_])/giu, 2],
+  ["it", /(?:^|[,;:—–-])\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:è|ha|hanno|sono)(?![\p{L}\p{N}_])/giu, 1],
+  ["en", /(?:^|[,;:—–-])\s*(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should)(?![\p{L}\p{N}_])/giu, 2],
+  ["en", /(?:^|[,;:—–-])\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
 ];
 
 function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {
