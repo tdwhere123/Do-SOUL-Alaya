@@ -3,6 +3,7 @@ import {
   constants as fsConstants,
   fstatSync,
   fsyncSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -10,6 +11,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
+import { assertQuiescentMainDb } from "../../runs/snapshot/recall-eval/workspace-slice/slice-snapshot.js";
 import {
   assertNotHeldOut,
   isKernelContainedPath,
@@ -20,6 +22,7 @@ import {
 import {
   openAndHashAdmittedRegularFile,
   readAdmittedRegularUtf8File,
+  sameStatIdentity,
   type OpenAdmittedRegularFile
 } from "../manifest-qa/items.js";
 import {
@@ -29,11 +32,14 @@ import {
 } from "../manifest-qa/preflight.js";
 import type { PreproduceManifestArgs } from "./args.js";
 import {
+  asNonEmptyString,
   asObjectRecord,
   assertAdmittedSnapshotDigests,
   assertDerivedTargetSafe,
   buildDerivedPreparationEnvelope,
+  buildExpectedPreparationBinding,
   loadManifestForPreproduction,
+  parseAndVerifyPreparationEnvelope,
   rewriteConfigObject,
   rewriteManifestItem,
   shortKeyHash,
@@ -48,28 +54,33 @@ import {
   type MaterializeSnapshotResult
 } from "./materialize.js";
 
+type AdmittedPrepFile = ReturnType<typeof readAdmittedRegularUtf8File>;
+
+interface PreflightResult {
+  readonly boundOutDir: string;
+  readonly boundManifestOut: string;
+  readonly loaded: LoadedManifestDocument;
+  readonly snapshotShaByKey: ReadonlyMap<string, string>;
+  readonly admittedInputDevInos: ReadonlySet<string>;
+}
+
 export async function runPreproduceManifest(args: PreproduceManifestArgs): Promise<number> {
   const openSnapshots = new Map<string, OpenAdmittedRegularFile>();
   try {
     const preflight = preflightPreproduceInputs(args, openSnapshots);
     ensureContainedPhysicalDirectory(preflight.boundOutDir, preflight.boundOutDir, "out-dir", false);
-    ensureContainedPhysicalDirectory(
-      preflight.boundOutDir,
-      join(preflight.boundOutDir, "snapshots"),
-      "snapshots",
-      false
-    );
+    ensureContainedPhysicalDirectory(preflight.boundOutDir, join(preflight.boundOutDir, "snapshots"), "snapshots", false);
     const materialized = await materializeUniqueSnapshots(preflight.boundOutDir, preflight.loaded.items, openSnapshots);
     closeAllOpenSnapshots(openSnapshots);
 
-    const rewrittenManifest = buildRewrittenManifest(preflight.boundOutDir, preflight.loaded, materialized);
+    const rewrittenManifest = buildRewrittenManifest(preflight, materialized);
     const receiptPath = join(preflight.boundOutDir, "preproduction_receipt.json");
     assertDerivedTargetSafe(receiptPath, "preproduction_receipt.json");
     assertDerivedTargetSafe(preflight.boundManifestOut, "manifest-out");
 
     const receipt = buildPreproductionReceipt(preflight, materialized);
-    writeRegularOutputNoFollow(preflight.boundManifestOut, `${JSON.stringify(rewrittenManifest, null, 2)}\n`, "manifest-out");
-    writeRegularOutputNoFollow(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, "preproduction_receipt.json");
+    writeRegularOutputNoFollow(preflight.boundManifestOut, `${JSON.stringify(rewrittenManifest, null, 2)}\n`, "manifest-out", preflight.admittedInputDevInos);
+    writeRegularOutputNoFollow(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, "preproduction_receipt.json", preflight.admittedInputDevInos);
     return 0;
   } finally {
     closeAllOpenSnapshots(openSnapshots);
@@ -79,11 +90,7 @@ export async function runPreproduceManifest(args: PreproduceManifestArgs): Promi
 function preflightPreproduceInputs(
   args: PreproduceManifestArgs,
   openSnapshots: Map<string, OpenAdmittedRegularFile>
-): Readonly<{
-  readonly boundOutDir: string;
-  readonly boundManifestOut: string;
-  readonly loaded: LoadedManifestDocument;
-}> {
+): PreflightResult {
   assertNotHeldOut(args.manifest);
   assertNotHeldOut(args.outDir);
   assertNotHeldOut(args.manifestOut);
@@ -98,25 +105,92 @@ function preflightPreproduceInputs(
   assertDirectoryTargetNotSymlink(dirname(boundManifestOut), "manifest-out parent");
 
   const loaded = loadManifestForPreproduction(args.manifest);
+  const admittedInputDevInos = new Set<string>(loaded.inputDevInos);
   validateOutputNonOverlap(boundOutDir, boundManifestOut, loaded.inputPaths);
 
+  const snapshotShaByKey = admitAndCheckSnapshots(loaded.items, boundOutDir, boundManifestOut, openSnapshots, admittedInputDevInos);
+  assertAdmittedSnapshotDigests(loaded.items, openSnapshots);
+  verifyItemPreparations(loaded.items, openSnapshots, boundOutDir, boundManifestOut, admittedInputDevInos);
+  return { boundOutDir, boundManifestOut, loaded, snapshotShaByKey, admittedInputDevInos };
+}
+
+function admitAndCheckSnapshots(
+  items: readonly ParsedPreproduceItem[],
+  boundOutDir: string,
+  boundManifestOut: string,
+  openSnapshots: Map<string, OpenAdmittedRegularFile>,
+  admittedInputDevInos: Set<string>
+): Map<string, string> {
   const prefixCheck = new Map<string, string>();
-  for (const item of loaded.items) {
+  const snapshotShaByKey = new Map<string, string>();
+  for (const item of items) {
     const key = resolveKernelPath(item.snapshotPath);
-    if (!openSnapshots.has(key)) {
-      const opened = openAndHashAdmittedRegularFile(item.snapshotPath, "snapshot_path");
+    let opened = openSnapshots.get(key);
+    if (opened === undefined) {
+      opened = openAndHashAdmittedRegularFile(item.snapshotPath, "snapshot_path");
+      openSnapshots.set(key, opened);
+      admittedInputDevInos.add(`${opened.dev}:${opened.ino}`);
       validateOutputNonOverlap(boundOutDir, boundManifestOut, [opened.realPath]);
+      assertQuiescentMainDb(opened.realPath);
       const prefix12 = opened.sha256.slice(0, 12);
       const priorSha = prefixCheck.get(prefix12);
       if (priorSha !== undefined && priorSha !== opened.sha256) {
         throw new AlayaError("CONFLICT", `snapshot sha256 prefix12 collision (${prefix12})`);
       }
       prefixCheck.set(prefix12, opened.sha256);
-      openSnapshots.set(key, opened);
+    }
+    snapshotShaByKey.set(key, opened.sha256);
+  }
+  return snapshotShaByKey;
+}
+
+function verifyItemPreparations(
+  items: readonly ParsedPreproduceItem[],
+  openSnapshots: ReadonlyMap<string, OpenAdmittedRegularFile>,
+  boundOutDir: string,
+  boundManifestOut: string,
+  admittedInputDevInos: Set<string>
+): void {
+  const prepFileCache = new Map<string, AdmittedPrepFile>();
+  for (const item of items) {
+    const opened = openSnapshots.get(resolveKernelPath(item.snapshotPath))!;
+    for (const cfg of [item.inlineConfig, item.inlineChainConfig, item.chainConfigObject]) {
+      if (cfg === undefined) continue;
+      const sourceIndex = asObjectRecord(cfg.source_index);
+      const prepPath = asNonEmptyString(sourceIndex?.preparation_path);
+      if (sourceIndex === undefined || prepPath === undefined) continue;
+      const admitted = readPreparationOnce(prepPath, prepFileCache, admittedInputDevInos);
+      validateOutputNonOverlap(boundOutDir, boundManifestOut, [admitted.realPath]);
+      const binding = buildExpectedPreparationBinding(cfg, item, sourceIndex, opened.sha256);
+      const payload = parseAndVerifyPreparationEnvelope(admitted.text, binding);
+      for (const nested of [payload.snapshot_path, asObjectRecord(payload.execution)?.cache_root]) {
+        if (typeof nested === "string" && nested.length > 0) assertNotHeldOut(nested);
+      }
     }
   }
-  assertAdmittedSnapshotDigests(loaded.items, openSnapshots);
-  return { boundOutDir, boundManifestOut, loaded };
+}
+
+function readPreparationOnce(
+  prepPath: string,
+  cache: Map<string, AdmittedPrepFile>,
+  admittedInputDevInos: Set<string>
+): AdmittedPrepFile {
+  assertNotHeldOut(prepPath);
+  assertNoSymlinkOrHardLinkTarget(prepPath, "source_index.preparation_path");
+  const key = resolveKernelPath(prepPath);
+  const cached = cache.get(key);
+  if (cached !== undefined) {
+    assertNoSymlinkOrHardLinkTarget(key, "source_index.preparation_path");
+    const st = lstatSync(key);
+    if (!sameStatIdentity(st, cached)) {
+      throw new AlayaError("CONFLICT", `preparation_path inode changed: ${key}`);
+    }
+    return cached;
+  }
+  const admitted = readAdmittedRegularUtf8File(prepPath, "source_index.preparation_path");
+  admittedInputDevInos.add(`${admitted.dev}:${admitted.ino}`);
+  cache.set(admitted.realPath, admitted);
+  return admitted;
 }
 
 function assertDirectoryTargetNotSymlink(dirPath: string, label: string): void {
@@ -127,11 +201,7 @@ function assertDirectoryTargetNotSymlink(dirPath: string, label: string): void {
   }
 }
 
-function validateOutputNonOverlap(
-  boundOutDir: string,
-  boundManifestOut: string,
-  inputPaths: readonly string[]
-): void {
+function validateOutputNonOverlap(boundOutDir: string, boundManifestOut: string, inputPaths: readonly string[]): void {
   const snapshotsDir = join(boundOutDir, "snapshots");
   const receiptPath = join(boundOutDir, "preproduction_receipt.json");
   assertDerivedTargetSafe(snapshotsDir, "snapshots");
@@ -155,24 +225,28 @@ async function materializeUniqueSnapshots(
   items: readonly ParsedPreproduceItem[],
   openSnapshots: ReadonlyMap<string, OpenAdmittedRegularFile>
 ): Promise<ReadonlyMap<string, MaterializeSnapshotResult>> {
-  const bySnapshot = new Map<string, { source: OpenAdmittedRegularFile; workspaces: (string | undefined)[]; dedupKeys: Set<string> }>();
+  const bySha256 = new Map<string, {
+    source: OpenAdmittedRegularFile;
+    workspaces: (string | undefined)[];
+    seenWorkspaces: Set<string>;
+  }>();
   for (const item of items) {
-    const key = resolveKernelPath(item.snapshotPath);
-    const source = openSnapshots.get(key)!;
-    const dedupKey = `${key}\u0000${item.workspaceId ?? ""}`;
-    let entry = bySnapshot.get(key);
+    const source = openSnapshots.get(resolveKernelPath(item.snapshotPath))!;
+    const shaKey = source.sha256;
+    const wsKey = item.workspaceId ?? "\u0000";
+    let entry = bySha256.get(shaKey);
     if (entry === undefined) {
-      entry = { source, workspaces: [], dedupKeys: new Set() };
-      bySnapshot.set(key, entry);
+      entry = { source, workspaces: [], seenWorkspaces: new Set() };
+      bySha256.set(shaKey, entry);
     }
-    if (!entry.dedupKeys.has(dedupKey)) {
-      entry.dedupKeys.add(dedupKey);
+    if (!entry.seenWorkspaces.has(wsKey)) {
+      entry.seenWorkspaces.add(wsKey);
       entry.workspaces.push(item.workspaceId);
     }
   }
   const results = new Map<string, MaterializeSnapshotResult>();
-  for (const [key, entry] of bySnapshot) {
-    results.set(key, await materializeDerivedSnapshot({
+  for (const [shaKey, entry] of bySha256) {
+    results.set(shaKey, await materializeDerivedSnapshot({
       boundOutDir,
       source: entry.source,
       requestedWorkspaceIds: entry.workspaces
@@ -182,32 +256,34 @@ async function materializeUniqueSnapshots(
 }
 
 function buildRewrittenManifest(
-  boundOutDir: string,
-  loaded: LoadedManifestDocument,
+  preflight: PreflightResult,
   materialized: ReadonlyMap<string, MaterializeSnapshotResult>
 ): Record<string, unknown> {
   const prepCache = new Map<string, DerivedPreparationRewrite>();
   const configCache = new Map<string, string>();
   const itemLookup = new Map<string, ParsedPreproduceItem>(
-    loaded.items.map((item) => [`${item.cohort}\u0000${item.index}`, item])
+    preflight.loaded.items.map((item) => [`${item.cohort}\u0000${item.index}`, item])
   );
-  const nextDoc: Record<string, unknown> = { ...loaded.document };
-  for (const cohort of loaded.cohortKeys) {
-    const rawValue = loaded.document[cohort];
+  const nextDoc: Record<string, unknown> = { ...preflight.loaded.document };
+  for (const cohort of preflight.loaded.cohortKeys) {
+    const rawValue = preflight.loaded.document[cohort];
     const rewriteEntry = (rawEntry: unknown, index: number): unknown => {
       const parsed = itemLookup.get(`${cohort}\u0000${index}`)!;
-      const mat = materialized.get(resolveKernelPath(parsed.snapshotPath))!;
+      const sourceSha = preflight.snapshotShaByKey.get(resolveKernelPath(parsed.snapshotPath))!;
+      const mat = materialized.get(sourceSha)!;
       const target: RewrittenSnapshotTarget = {
         derivedPath: mat.derivedPath,
         derivedSha256: mat.derivedSha256,
         workspaceId: parsed.workspaceId ?? mat.resolvedWorkspaces[0] ?? "",
         prefix12: mat.prefix12
       };
-      const rewritePreparation = (sourceIndex: Record<string, unknown>) =>
-        rewriteSourceIndexPreparation(boundOutDir, sourceIndex, target, prepCache);
+      const rewritePreparation = (ownerConfig: Record<string, unknown>, sourceIndex: Record<string, unknown>) =>
+        rewriteSourceIndexPreparation(
+          preflight.boundOutDir, ownerConfig, parsed, sourceIndex, sourceSha, target, prepCache, preflight.admittedInputDevInos
+        );
       const derivedChainConfigPath = parsed.chainConfigPath === undefined
         ? undefined
-        : writeDerivedChainConfig(boundOutDir, parsed, target, rewritePreparation, configCache);
+        : writeDerivedChainConfig(preflight.boundOutDir, parsed, target, rewritePreparation, configCache, preflight.admittedInputDevInos);
       return rewriteManifestItem(asObjectRecord(rawEntry)!, target, {
         ...(derivedChainConfigPath === undefined ? {} : { derivedChainConfigPath }),
         rewritePreparation
@@ -225,9 +301,13 @@ function buildRewrittenManifest(
 
 function rewriteSourceIndexPreparation(
   boundOutDir: string,
+  ownerConfig: Record<string, unknown>,
+  parsed: ParsedPreproduceItem,
   sourceIndex: Record<string, unknown>,
+  sourceSha: string,
   target: RewrittenSnapshotTarget,
-  prepCache: Map<string, DerivedPreparationRewrite>
+  prepCache: Map<string, DerivedPreparationRewrite>,
+  admittedInputDevInos: ReadonlySet<string>
 ): Record<string, unknown> {
   if (typeof sourceIndex.preparation_path !== "string" || sourceIndex.preparation_path.length === 0) {
     return sourceIndex;
@@ -236,26 +316,24 @@ function rewriteSourceIndexPreparation(
   let rewritten = prepCache.get(cacheKey);
   if (rewritten === undefined) {
     const admitted = readAdmittedRegularUtf8File(sourceIndex.preparation_path, "source_index.preparation_path");
-    const envelope = buildDerivedPreparationEnvelope(admitted.text, target.derivedPath, target.derivedSha256);
+    const binding = buildExpectedPreparationBinding(ownerConfig, parsed, sourceIndex, sourceSha);
+    const envelope = buildDerivedPreparationEnvelope(admitted.text, target.derivedPath, target.derivedSha256, binding);
     const derivedPath = join(boundOutDir, "snapshots", target.prefix12, `source-index-preparation-${shortKeyHash(cacheKey)}.json`);
     assertDerivedTargetSafe(derivedPath, "derived preparation");
-    writeRegularOutputNoFollow(derivedPath, envelope.text, "derived preparation");
+    writeRegularOutputNoFollow(derivedPath, envelope.text, "derived preparation", admittedInputDevInos);
     rewritten = { derivedPath, derivedIdentity: envelope.identity };
     prepCache.set(cacheKey, rewritten);
   }
-  return {
-    ...sourceIndex,
-    preparation_path: rewritten.derivedPath,
-    preparation_identity: rewritten.derivedIdentity
-  };
+  return { ...sourceIndex, preparation_path: rewritten.derivedPath, preparation_identity: rewritten.derivedIdentity };
 }
 
 function writeDerivedChainConfig(
   boundOutDir: string,
   parsed: ParsedPreproduceItem,
   target: RewrittenSnapshotTarget,
-  rewritePreparation: (sourceIndex: Record<string, unknown>) => Record<string, unknown>,
-  configCache: Map<string, string>
+  rewritePreparation: (ownerConfig: Record<string, unknown>, sourceIndex: Record<string, unknown>) => Record<string, unknown>,
+  configCache: Map<string, string>,
+  admittedInputDevInos: ReadonlySet<string>
 ): string {
   const cacheKey = `${parsed.chainConfigRealPath!}\u0000${target.derivedSha256}`;
   const existing = configCache.get(cacheKey);
@@ -265,7 +343,7 @@ function writeDerivedChainConfig(
   const derivedPath = join(configsDir, `${shortKeyHash(cacheKey)}-chain-config.json`);
   assertDerivedTargetSafe(derivedPath, "derived chain_config_path");
   const updated = rewriteConfigObject(parsed.chainConfigObject!, target, rewritePreparation);
-  writeRegularOutputNoFollow(derivedPath, `${JSON.stringify(updated, null, 2)}\n`, "derived chain_config_path");
+  writeRegularOutputNoFollow(derivedPath, `${JSON.stringify(updated, null, 2)}\n`, "derived chain_config_path", admittedInputDevInos);
   if (!isKernelPhysicalNamedPath(derivedPath) || !isKernelContainedPath(boundOutDir, derivedPath)) {
     throw new AlayaError("CONFLICT", `refusing uncontained derived chain_config_path: ${derivedPath}`);
   }
@@ -274,7 +352,7 @@ function writeDerivedChainConfig(
 }
 
 function buildPreproductionReceipt(
-  preflight: Readonly<{ readonly boundOutDir: string; readonly boundManifestOut: string; readonly loaded: LoadedManifestDocument }>,
+  preflight: PreflightResult,
   materialized: ReadonlyMap<string, MaterializeSnapshotResult>
 ): Record<string, unknown> {
   const snapshots: DerivedSnapshotReceipt[] = [...materialized.values()].map((entry) => entry.receipt);
@@ -292,19 +370,24 @@ function buildPreproductionReceipt(
   };
 }
 
-function writeRegularOutputNoFollow(target: string, content: string, label: string): void {
+function writeRegularOutputNoFollow(
+  target: string,
+  content: string,
+  label: string,
+  admittedInputDevInos: ReadonlySet<string>
+): void {
   mkdirSync(dirname(target), { recursive: true });
   const bytes = Buffer.from(content, "utf8");
-  const fd = openSync(
-    target,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
-    0o600
-  );
+  const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600);
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.nlink !== 1) {
       throw new AlayaError("CONFLICT", `output target is not a unique regular file (${label}): ${target}`);
     }
+    if (admittedInputDevInos.has(`${st.dev}:${st.ino}`)) {
+      throw new AlayaError("CONFLICT", `output target shares inode with admitted input (${label}): ${target}`);
+    }
+    ftruncateSync(fd, 0);
     let written = 0;
     while (written < bytes.length) {
       written += writeSync(fd, bytes, written, bytes.length - written);

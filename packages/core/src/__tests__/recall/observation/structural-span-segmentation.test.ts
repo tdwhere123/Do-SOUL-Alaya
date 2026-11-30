@@ -67,4 +67,21 @@ describe("multilingual structural sub-clause span segmentation", () => {
       "contingent on inspection"
     ]);
   });
+
+  it("preserves Unicode decimal digit punctuation in １２:３０ and １,２００ while splitting surrounding CJK clauses", () => {
+    expect(clausesOf("１２:３０")).toEqual([]);
+    expect(clausesOf("１,２００")).toEqual([]);
+    expect(clausesOf("時間：１２:３０（東京）、予算１,２００円。")).toEqual([
+      "時間",
+      "１２:３０",
+      "東京",
+      "予算１,２００円"
+    ]);
+    expect(clausesOf("時間：１２:３０（東京）、晴れ")).toEqual([
+      "時間",
+      "１２:３０",
+      "東京",
+      "晴れ"
+    ]);
+  });
 });

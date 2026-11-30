@@ -21,6 +21,8 @@ export interface ParsedPreproduceItem {
   readonly chainConfigPath?: string;
   readonly chainConfigRealPath?: string;
   readonly chainConfigObject?: Record<string, unknown>;
+  readonly inlineConfig?: Record<string, unknown>;
+  readonly inlineChainConfig?: Record<string, unknown>;
 }
 
 export interface RewrittenSnapshotTarget {
@@ -35,12 +37,21 @@ export interface DerivedPreparationRewrite {
   readonly derivedIdentity: string;
 }
 
+export interface ExpectedPreparationBinding {
+  readonly hasExpectedIdentity?: boolean;
+  readonly expectedIdentity?: unknown;
+  readonly originalSnapshotPath?: string;
+  readonly originalSnapshotSha256?: string;
+  readonly workspaceId?: string;
+}
+
 export interface LoadedManifestDocument {
   readonly manifestRealPath: string;
   readonly document: Record<string, unknown>;
   readonly cohortKeys: readonly string[];
   readonly items: readonly ParsedPreproduceItem[];
   readonly inputPaths: readonly string[];
+  readonly inputDevInos: readonly string[];
 }
 
 export function asObjectRecord(value: unknown): Record<string, unknown> | undefined {
@@ -49,7 +60,7 @@ export function asObjectRecord(value: unknown): Record<string, unknown> | undefi
     : undefined;
 }
 
-function asNonEmptyString(value: unknown): string | undefined {
+export function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
@@ -69,18 +80,44 @@ function extractCohortArray(value: unknown, cohort: string): unknown[] {
   throw new AlayaError("VALIDATION", `manifest cohort '${cohort}' is not an item list`);
 }
 
-function validatePreparationPath(config: Record<string, unknown> | undefined, inputPaths: Set<string>): void {
-  const sourceIndex = asObjectRecord(config?.source_index);
-  const prepPath = asNonEmptyString(sourceIndex?.preparation_path);
-  if (prepPath === undefined) return;
-  assertNotHeldOut(prepPath);
-  assertNoSymlinkOrHardLinkTarget(prepPath, "source_index.preparation_path");
-  inputPaths.add(resolveKernelPath(prepPath));
+function registerDeclaredInputPath(
+  rawValue: unknown,
+  label: string,
+  inputPaths: Set<string>,
+  inputDevInos: Set<string>
+): void {
+  const candidate = asNonEmptyString(rawValue);
+  if (candidate === undefined) return;
+  assertNotHeldOut(candidate);
+  assertNoSymlinkOrHardLinkTarget(candidate, label);
+  const resolved = resolveKernelPath(candidate);
+  assertNotHeldOut(resolved);
+  assertNoSymlinkOrHardLinkTarget(resolved, label);
+  inputPaths.add(resolved);
+  const st = lstatSync(resolved, { throwIfNoEntry: false });
+  if (st !== undefined && !st.isDirectory()) {
+    inputDevInos.add(`${st.dev}:${st.ino}`);
+  }
+}
+
+function registerCarrierInputPaths(
+  carrier: Record<string, unknown> | undefined,
+  inputPaths: Set<string>,
+  inputDevInos: Set<string>
+): void {
+  if (carrier === undefined) return;
+  registerDeclaredInputPath(carrier.snapshot_path, "snapshot_path", inputPaths, inputDevInos);
+  registerDeclaredInputPath(carrier.consumer_snapshot_path, "consumer_snapshot_path", inputPaths, inputDevInos);
+  registerDeclaredInputPath(carrier.chain_config_path, "chain_config_path", inputPaths, inputDevInos);
+  const sourceIndex = asObjectRecord(carrier.source_index);
+  registerDeclaredInputPath(sourceIndex?.preparation_path, "source_index.preparation_path", inputPaths, inputDevInos);
 }
 
 function loadChainConfigOnce(
   chainConfigPath: string,
-  cache: Map<string, Readonly<{ realPath: string; parsed: Record<string, unknown> }>>
+  cache: Map<string, Readonly<{ realPath: string; parsed: Record<string, unknown> }>>,
+  inputPaths: Set<string>,
+  inputDevInos: Set<string>
 ): Readonly<{ realPath: string; parsed: Record<string, unknown> }> {
   assertNotHeldOut(chainConfigPath);
   const key = resolveKernelPath(chainConfigPath);
@@ -91,6 +128,8 @@ function loadChainConfigOnce(
     return cached;
   }
   const admitted = readAdmittedRegularUtf8File(chainConfigPath, "chain_config_path");
+  inputPaths.add(admitted.realPath);
+  inputDevInos.add(`${admitted.dev}:${admitted.ino}`);
   const parsed = asObjectRecord(JSON.parse(admitted.text));
   if (parsed === undefined) {
     throw new AlayaError("VALIDATION", `chain_config_path is not a JSON object: ${chainConfigPath}`);
@@ -100,35 +139,46 @@ function loadChainConfigOnce(
   return entry;
 }
 
+function firstCarrierString(
+  carriers: ReadonlyArray<Record<string, unknown> | undefined>,
+  key: string
+): string | undefined {
+  for (const carrier of carriers) {
+    const value = asNonEmptyString(carrier?.[key]);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
 function parsePreproduceItem(
   rawItem: unknown,
   cohort: string,
   index: number,
   configCache: Map<string, Readonly<{ realPath: string; parsed: Record<string, unknown> }>>,
-  inputPaths: Set<string>
+  inputPaths: Set<string>,
+  inputDevInos: Set<string>
 ): ParsedPreproduceItem {
   const item = asObjectRecord(rawItem);
   if (item === undefined) throw new AlayaError("VALIDATION", `${cohort}[${index}] is not an object`);
   const questionId = asNonEmptyString(item.question_id) ?? `${cohort}-${index + 1}`;
-  const inlineConfig = asObjectRecord(item.config) ?? asObjectRecord(item.chain_config);
+  const inlineConfig = asObjectRecord(item.config);
+  const inlineChainConfig = asObjectRecord(item.chain_config);
   const chainConfigPath = asNonEmptyString(item.chain_config_path);
-  const loadedCfg = chainConfigPath === undefined ? undefined : loadChainConfigOnce(chainConfigPath, configCache);
-  if (loadedCfg !== undefined) inputPaths.add(loadedCfg.realPath);
+  const loadedCfg = chainConfigPath === undefined
+    ? undefined
+    : loadChainConfigOnce(chainConfigPath, configCache, inputPaths, inputDevInos);
 
-  const effectiveCfg = loadedCfg?.parsed ?? inlineConfig;
-  const snapshotPath = asNonEmptyString(item.snapshot_path) ?? asNonEmptyString(effectiveCfg?.snapshot_path);
+  for (const carrier of [item, inlineConfig, inlineChainConfig, loadedCfg?.parsed]) {
+    registerCarrierInputPaths(carrier, inputPaths, inputDevInos);
+  }
+
+  const carriers = [item, loadedCfg?.parsed, inlineConfig, inlineChainConfig];
+  const snapshotPath = firstCarrierString(carriers, "snapshot_path");
   if (snapshotPath === undefined) {
     throw new AlayaError("VALIDATION", `${cohort}[${index}] (${questionId}) missing snapshot_path`);
   }
-  assertNotHeldOut(snapshotPath);
-  const consumerSnap = asNonEmptyString(effectiveCfg?.consumer_snapshot_path);
-  if (consumerSnap !== undefined) assertNotHeldOut(consumerSnap);
-  validatePreparationPath(inlineConfig, inputPaths);
-  validatePreparationPath(loadedCfg?.parsed, inputPaths);
-
-  const expectedSnapshotSha256 =
-    asNonEmptyString(item.snapshot_sha256) ?? asNonEmptyString(effectiveCfg?.snapshot_sha256);
-  const workspaceId = asNonEmptyString(item.workspace_id) ?? asNonEmptyString(effectiveCfg?.workspace_id);
+  const expectedSnapshotSha256 = firstCarrierString(carriers, "snapshot_sha256");
+  const workspaceId = firstCarrierString(carriers, "workspace_id");
   return {
     cohort,
     index,
@@ -137,6 +187,8 @@ function parsePreproduceItem(
     ...(expectedSnapshotSha256 === undefined ? {} : { expectedSnapshotSha256 }),
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(chainConfigPath === undefined ? {} : { chainConfigPath }),
+    ...(inlineConfig === undefined ? {} : { inlineConfig }),
+    ...(inlineChainConfig === undefined ? {} : { inlineChainConfig }),
     ...(loadedCfg === undefined ? {} : { chainConfigRealPath: loadedCfg.realPath, chainConfigObject: loadedCfg.parsed })
   };
 }
@@ -149,11 +201,12 @@ export function loadManifestForPreproduction(manifestPath: string): LoadedManife
   const cohortKeys = resolveCohortKeys(document);
   const configCache = new Map<string, Readonly<{ realPath: string; parsed: Record<string, unknown> }>>();
   const inputPaths = new Set<string>([admitted.realPath]);
+  const inputDevInos = new Set<string>([`${admitted.dev}:${admitted.ino}`]);
   const items: ParsedPreproduceItem[] = [];
   for (const cohort of cohortKeys) {
     const rawList = extractCohortArray(document[cohort], cohort);
     for (let index = 0; index < rawList.length; index += 1) {
-      items.push(parsePreproduceItem(rawList[index], cohort, index, configCache, inputPaths));
+      items.push(parsePreproduceItem(rawList[index], cohort, index, configCache, inputPaths, inputDevInos));
     }
   }
   return {
@@ -161,7 +214,8 @@ export function loadManifestForPreproduction(manifestPath: string): LoadedManife
     document,
     cohortKeys,
     items,
-    inputPaths: [...inputPaths]
+    inputPaths: [...inputPaths],
+    inputDevInos: [...inputDevInos]
   };
 }
 
@@ -183,12 +237,68 @@ export function assertAdmittedSnapshotDigests(
   }
 }
 
+export function buildExpectedPreparationBinding(
+  config: Record<string, unknown>,
+  item: ParsedPreproduceItem,
+  sourceIndex: Record<string, unknown>,
+  openedSnapshotSha256: string
+): ExpectedPreparationBinding {
+  const hasExpectedIdentity =
+    Object.hasOwn(sourceIndex, "preparation_identity") && sourceIndex.preparation_identity !== undefined;
+  const originalSnapshotPath = asNonEmptyString(config.snapshot_path) ?? item.snapshotPath;
+  const workspaceId = asNonEmptyString(config.workspace_id) ?? item.workspaceId;
+  return {
+    hasExpectedIdentity,
+    ...(hasExpectedIdentity ? { expectedIdentity: sourceIndex.preparation_identity } : {}),
+    originalSnapshotPath,
+    originalSnapshotSha256: openedSnapshotSha256,
+    ...(workspaceId === undefined ? {} : { workspaceId })
+  };
+}
+
+export function parseAndVerifyPreparationEnvelope(
+  rawText: string,
+  binding: ExpectedPreparationBinding = {}
+): Record<string, unknown> {
+  const envelope = asObjectRecord(JSON.parse(rawText));
+  if (
+    envelope === undefined ||
+    typeof envelope.identity !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(envelope.identity) ||
+    !Object.hasOwn(envelope, "payload")
+  ) {
+    throw new AlayaError("VALIDATION", "invalid source_index preparation envelope");
+  }
+  const payload = asObjectRecord(envelope.payload);
+  if (payload === undefined) {
+    throw new AlayaError("VALIDATION", "source_index preparation payload must be an object");
+  }
+  const actualIdentity = chainIdentity(payload);
+  if (actualIdentity !== envelope.identity) {
+    throw new AlayaError("CONFLICT", "semantic chain artifact identity mismatch");
+  }
+  if (binding.hasExpectedIdentity && actualIdentity !== binding.expectedIdentity) {
+    throw new AlayaError("CONFLICT", "Source preparation receipt changed");
+  }
+  if (
+    (binding.originalSnapshotPath !== undefined && payload.snapshot_path !== binding.originalSnapshotPath) ||
+    (binding.originalSnapshotSha256 !== undefined && payload.snapshot_sha256 !== binding.originalSnapshotSha256) ||
+    (binding.workspaceId !== undefined && payload.workspace_id !== binding.workspaceId)
+  ) {
+    throw new AlayaError("CONFLICT", "Source execution does not bind the sealed active generation");
+  }
+  return payload;
+}
+
 export function rewriteManifestItem(
   rawItem: Record<string, unknown>,
   target: RewrittenSnapshotTarget,
   options: Readonly<{
     readonly derivedChainConfigPath?: string;
-    readonly rewritePreparation: (sourceIndex: Record<string, unknown>) => Record<string, unknown>;
+    readonly rewritePreparation: (
+      config: Record<string, unknown>,
+      sourceIndex: Record<string, unknown>
+    ) => Record<string, unknown>;
   }>
 ): Record<string, unknown> {
   const next: Record<string, unknown> = {
@@ -213,7 +323,10 @@ export function rewriteManifestItem(
 export function rewriteConfigObject(
   config: Record<string, unknown>,
   target: RewrittenSnapshotTarget,
-  rewritePreparation: (sourceIndex: Record<string, unknown>) => Record<string, unknown>
+  rewritePreparation: (
+    ownerConfig: Record<string, unknown>,
+    sourceIndex: Record<string, unknown>
+  ) => Record<string, unknown>
 ): Record<string, unknown> {
   const updated: Record<string, unknown> = {
     ...config,
@@ -225,7 +338,7 @@ export function rewriteConfigObject(
   }
   const sourceIndex = asObjectRecord(updated.source_index);
   if (sourceIndex !== undefined) {
-    updated.source_index = rewritePreparation(sourceIndex);
+    updated.source_index = rewritePreparation(config, sourceIndex);
   }
   return updated;
 }
@@ -233,16 +346,10 @@ export function rewriteConfigObject(
 export function buildDerivedPreparationEnvelope(
   rawText: string,
   derivedPath: string,
-  derivedSha256: string
+  derivedSha256: string,
+  binding: ExpectedPreparationBinding = {}
 ): Readonly<{ readonly text: string; readonly identity: string }> {
-  const parsed = asObjectRecord(JSON.parse(rawText));
-  if (parsed === undefined || !Object.hasOwn(parsed, "payload")) {
-    throw new AlayaError("VALIDATION", "invalid source_index preparation envelope");
-  }
-  const payload = asObjectRecord(parsed.payload);
-  if (payload === undefined) {
-    throw new AlayaError("VALIDATION", "source_index preparation payload must be an object");
-  }
+  const payload = parseAndVerifyPreparationEnvelope(rawText, binding);
   const nextPayload = {
     ...payload,
     snapshot_path: derivedPath,

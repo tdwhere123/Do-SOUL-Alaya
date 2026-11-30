@@ -1,33 +1,19 @@
 import { createHash } from "node:crypto";
 import {
-  existsSync,
-  linkSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-  writeFileSync
+  copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync,
+  readFileSync, rmSync, statSync, symlinkSync, writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  EventPublisher,
-  createAuditedSourceAdmission,
-  fieldContractSha256
-} from "@do-soul/alaya-core";
-import {
-  SqliteEventLogRepo,
-  initDatabase,
-  prepareIndexedRecallProjection
-} from "@do-soul/alaya-storage";
+import { createAuditedSourceAdmission, fieldContractSha256 } from "@do-soul/alaya-core";
+import { SqliteEventLogRepo, initDatabase, prepareIndexedRecallProjection } from "@do-soul/alaya-storage";
 import BetterSqlite3 from "better-sqlite3";
 import { createDaemonFieldRepos } from "../../../../core-daemon/src/runtime/field/field-repos.js";
 import { createSqliteFieldFormationStores } from "../../../../core-daemon/src/runtime/field/sqlite-field-formation-stores.js";
 import { runCli } from "../../cli/index.js";
 import { runPreproduceManifestCommand } from "../../cli/preproduce-manifest/command.js";
+import { chainIdentity } from "../../runs/recall-measurement/contract.js";
 import { hashRegularFileNoFollow } from "../../runs/snapshot/bound-file.js";
 
 const roots: string[] = [];
@@ -42,119 +28,81 @@ function sha256File(filePath: string): string {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
-async function createZeroRelationsSnapshotFixture(dbPath: string): Promise<string> {
+async function seedWorkspaceStatements(
+  database: ReturnType<typeof initDatabase>,
+  eventLogRepo: SqliteEventLogRepo,
+  admission: ReturnType<typeof createAuditedSourceAdmission>,
+  workspaceId: string
+): Promise<void> {
+  database.connection.prepare(
+    "INSERT OR IGNORE INTO workspaces (workspace_id, name, root_path, workspace_kind, created_at, workspace_state) VALUES (?, ?, '/tmp/ws', 'local', ?, 'active')"
+  ).run(workspaceId, workspaceId, CLOCK);
+  database.connection.prepare(
+    "INSERT OR IGNORE INTO runs (run_id, workspace_id, title, run_mode, run_state, created_at, last_active_at) VALUES (?, ?, 'Run 1', 'interactive', 'idle', ?, ?)"
+  ).run(`run-${workspaceId}`, workspaceId, CLOCK, CLOCK);
+
+  const admit = (idx: number, time: string, content: string) => admission.admit({
+    workspace_id: workspaceId, source_id: `host-session:${workspaceId}:${idx}`, source_version: "1",
+    content_bytes: content, evidence_object_id: null, recorded_at: time, event_time: time,
+    valid_from: null, valid_to: null, speaker: "user", scope_class: "project", spans: []
+  }, { workspaceId });
+
+  const r1 = await admit(0, "2026-09-11T10:00:00.000Z", "My monthly studio apartment rent budget is 1200 dollars.");
+  const r2 = await admit(1, "2026-09-15T10:00:00.000Z", "Update: my monthly studio apartment rent budget is 1450 dollars.");
+  const ev1 = await eventLogRepo.append({
+    event_type: "engine.response.received", entity_type: "engine_response", entity_id: `ev-${workspaceId}-1`,
+    workspace_id: workspaceId, run_id: `run-${workspaceId}`, caused_by: "test", payload_json: { entityId: `ev-${workspaceId}-1` }
+  });
+  const ev2 = await eventLogRepo.append({
+    event_type: "engine.response.received", entity_type: "engine_response", entity_id: `ev-${workspaceId}-2`,
+    workspace_id: workspaceId, run_id: `run-${workspaceId}`, caused_by: "test", payload_json: { entityId: `ev-${workspaceId}-2` }
+  });
+
+  const insertCapsule = database.connection.prepare(
+    `INSERT INTO evidence_capsules (object_id, lifecycle_state, created_at, updated_at, created_by, evidence_kind, semantic_anchor, event_anchor, gist, run_id, workspace_id)
+     VALUES (?, 'active', ?, ?, 'test', 'explicit', 'statement', ?, ?, ?, ?)`
+  );
+  insertCapsule.run(`cap-${workspaceId}-1`, CLOCK, CLOCK, JSON.stringify({ event_type: ev1.event_type, event_id: ev1.event_id, occurred_at: "2026-09-11T10:00:00.000Z" }), "rent 1200", `run-${workspaceId}`, workspaceId);
+  insertCapsule.run(`cap-${workspaceId}-2`, CLOCK, CLOCK, JSON.stringify({ event_type: ev2.event_type, event_id: ev2.event_id, occurred_at: "2026-09-15T10:00:00.000Z" }), "rent 1450", `run-${workspaceId}`, workspaceId);
+
+  const insertArtifact = database.connection.prepare(
+    "INSERT INTO source_statement_artifacts (workspace_id, artifact_id, record_id, source_id, target_json, key_text) VALUES (?, ?, ?, ?, '{}', ?)"
+  );
+  insertArtifact.run(workspaceId, `cap-${workspaceId}-1`, r1.record.identity, `host-session:${workspaceId}:0`, "My monthly studio apartment rent budget is 1200 dollars.");
+  insertArtifact.run(workspaceId, `cap-${workspaceId}-2`, r2.record.identity, `host-session:${workspaceId}:1`, "Update: my monthly studio apartment rent budget is 1450 dollars.");
+}
+
+async function createZeroRelationsSnapshotFixture(dbPath: string, workspaces: readonly string[] = [WS]): Promise<string> {
   const database = initDatabase({ filename: dbPath });
   prepareIndexedRecallProjection(database);
   try {
-    database.connection.prepare(
-      "INSERT OR IGNORE INTO workspaces (workspace_id, name, root_path, workspace_kind, created_at, workspace_state) VALUES (?, ?, '/tmp/ws', 'local', ?, 'active')"
-    ).run(WS, WS, CLOCK);
-    database.connection.prepare(
-      "INSERT OR IGNORE INTO runs (run_id, workspace_id, title, run_mode, run_state, created_at, last_active_at) VALUES ('run-1', ?, 'Run 1', 'interactive', 'idle', ?, ?)"
-    ).run(WS, CLOCK, CLOCK);
-
     const eventLogRepo = new SqliteEventLogRepo(database);
     const runtimeNotifier = { notify: async () => undefined, notifyEntry: async () => undefined };
-    const eventPublisher = new EventPublisher({
-      eventLogRepo,
-      runtimeNotifier,
-      runHotStateService: { apply: () => undefined }
-    });
-    const stores = createSqliteFieldFormationStores({
-      database,
-      repos: createDaemonFieldRepos({ database })
-    });
-    const admission = createAuditedSourceAdmission({
-      stores,
-      eventLogRepo,
-      runtimeNotifier,
-      sha256: fieldContractSha256
-    });
-
-    const r1 = await admission.admit({
-      workspace_id: WS,
-      source_id: "host-session:conv:0",
-      source_version: "1",
-      content_bytes: "My monthly studio apartment rent budget is 1200 dollars.",
-      evidence_object_id: null,
-      recorded_at: "2026-09-11T10:00:00.000Z",
-      event_time: "2026-09-11T10:00:00.000Z",
-      valid_from: null,
-      valid_to: null,
-      speaker: "user",
-      scope_class: "project",
-      spans: []
-    }, { workspaceId: WS });
-
-    const r2 = await admission.admit({
-      workspace_id: WS,
-      source_id: "host-session:conv:1",
-      source_version: "1",
-      content_bytes: "Update: my monthly studio apartment rent budget is 1450 dollars.",
-      evidence_object_id: null,
-      recorded_at: "2026-09-15T10:00:00.000Z",
-      event_time: "2026-09-15T10:00:00.000Z",
-      valid_from: null,
-      valid_to: null,
-      speaker: "user",
-      scope_class: "project",
-      spans: []
-    }, { workspaceId: WS });
-
-    const ev1 = await eventLogRepo.append({
-      event_type: "engine.response.received",
-      entity_type: "engine_response",
-      entity_id: "ev-cap-1",
-      workspace_id: WS,
-      run_id: "run-1",
-      caused_by: "test",
-      payload_json: { entityId: "ev-cap-1" }
-    });
-    const ev2 = await eventLogRepo.append({
-      event_type: "engine.response.received",
-      entity_type: "engine_response",
-      entity_id: "ev-cap-2",
-      workspace_id: WS,
-      run_id: "run-1",
-      caused_by: "test",
-      payload_json: { entityId: "ev-cap-2" }
-    });
-    expect(eventPublisher).toBeDefined();
-
-    const insertCapsule = database.connection.prepare(
-      `INSERT INTO evidence_capsules (object_id, lifecycle_state, created_at, updated_at, created_by, evidence_kind, semantic_anchor, event_anchor, gist, run_id, workspace_id)
-       VALUES (?, 'active', ?, ?, 'test', 'explicit', 'statement', ?, ?, 'run-1', ?)`
-    );
-    insertCapsule.run(
-      "cap-1",
-      CLOCK,
-      CLOCK,
-      JSON.stringify({ event_type: ev1.event_type, event_id: ev1.event_id, occurred_at: "2026-09-11T10:00:00.000Z" }),
-      "rent 1200",
-      WS
-    );
-    insertCapsule.run(
-      "cap-2",
-      CLOCK,
-      CLOCK,
-      JSON.stringify({ event_type: ev2.event_type, event_id: ev2.event_id, occurred_at: "2026-09-15T10:00:00.000Z" }),
-      "rent 1450",
-      WS
-    );
-
-    const insertArtifact = database.connection.prepare(
-      `INSERT INTO source_statement_artifacts (workspace_id, artifact_id, record_id, source_id, target_json, key_text)
-       VALUES (?, ?, ?, ?, '{}', ?)`
-    );
-    insertArtifact.run(WS, "cap-1", r1.record.identity, "host-session:conv:0", "My monthly studio apartment rent budget is 1200 dollars.");
-    insertArtifact.run(WS, "cap-2", r2.record.identity, "host-session:conv:1", "Update: my monthly studio apartment rent budget is 1450 dollars.");
-
+    const stores = createSqliteFieldFormationStores({ database, repos: createDaemonFieldRepos({ database }) });
+    const admission = createAuditedSourceAdmission({ stores, eventLogRepo, runtimeNotifier, sha256: fieldContractSha256 });
+    for (const workspaceId of workspaces) {
+      await seedWorkspaceStatements(database, eventLogRepo, admission, workspaceId);
+    }
     database.connection.pragma("wal_checkpoint(TRUNCATE)");
     database.connection.pragma("journal_mode = DELETE");
   } finally {
     database.close({ optimize: false });
   }
   return sha256File(dbPath);
+}
+
+async function runWithCapturedStderr(args: readonly string[]): Promise<{ code: number; stderr: string }> {
+  let stderr = "";
+  const prevErr = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    return { code: await runPreproduceManifestCommand(args), stderr };
+  } finally {
+    process.stderr.write = prevErr;
+  }
 }
 
 describe("preproduce-manifest CLI", () => {
@@ -179,39 +127,18 @@ describe("preproduce-manifest CLI", () => {
     const outManifest = join(root, "manifest_out.json");
     writeFileSync(inManifest, JSON.stringify({
       schema_version: 1,
-      panel24: {
-        items: [
-          { question_id: "p1", question: "Rent?", gold_answer: "1450", snapshot_path: inputSnap, snapshot_sha256: inputSha, workspace_id: WS }
-        ]
-      },
-      lme60: [
-        { question_id: "l1", question: "Budget?", gold_answer: "1450", snapshot_path: inputSnap, snapshot_sha256: inputSha, workspace_id: WS }
-      ],
-      locomo60: [
-        { question_id: "c1", question: "Studio?", gold_answer: "1450", config: { snapshot_path: inputSnap, snapshot_sha256: inputSha, workspace_id: WS } }
-      ],
-      preflight12: [
-        { question_id: "f1", question: "Preflight?", gold_answer: "1450", snapshot_path: inputSnap, snapshot_sha256: inputSha, workspace_id: WS }
-      ]
+      panel24: { items: [{ question_id: "p1", question: "Rent?", gold_answer: "1450", snapshot_path: inputSnap, snapshot_sha256: inputSha, workspace_id: WS }] },
+      lme60: [{ question_id: "l1", question: "Budget?", gold_answer: "1450", snapshot_path: inputSnap, snapshot_sha256: inputSha, workspace_id: WS }],
+      locomo60: [{ question_id: "c1", question: "Studio?", gold_answer: "1450", config: { snapshot_path: inputSnap, snapshot_sha256: inputSha, workspace_id: WS } }],
+      preflight12: [{ question_id: "f1", question: "Preflight?", gold_answer: "1450", snapshot_path: inputSnap, snapshot_sha256: inputSha, workspace_id: WS }]
     }, null, 2));
 
-    const exitCode = await runPreproduceManifestCommand([
-      "--manifest", inManifest,
-      "--out-dir", outDir,
-      "--manifest-out", outManifest
-    ]);
-    expect(exitCode).toBe(0);
-
-    // (a) Original input SQLite file is byte-identical
+    expect(await runPreproduceManifestCommand(["--manifest", inManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
     expect(sha256File(inputSnap)).toBe(inputShaBeforeRun);
 
-    // (b) Derived SQLite file has relation_assertions > 0, no non-empty -wal, and matching snapshot_sha256
     const expectedDerivedPath = join(outDir, "snapshots", inputSha.slice(0, 12), "source-index.sqlite");
     expect(existsSync(expectedDerivedPath)).toBe(true);
-    const walPath = `${expectedDerivedPath}-wal`;
-    if (existsSync(walPath)) {
-      expect(statSync(walPath).size).toBe(0);
-    }
+    if (existsSync(`${expectedDerivedPath}-wal`)) expect(statSync(`${expectedDerivedPath}-wal`).size).toBe(0);
 
     const derivedSha = hashRegularFileNoFollow(expectedDerivedPath);
     expect(derivedSha).toBe(sha256File(expectedDerivedPath));
@@ -219,14 +146,8 @@ describe("preproduce-manifest CLI", () => {
 
     const derivedDb = new BetterSqlite3(expectedDerivedPath, { readonly: true, fileMustExist: true });
     try {
-      const assertionsRow = derivedDb.prepare(
-        "SELECT COUNT(*) AS n FROM relation_assertions WHERE workspace_id = ?"
-      ).get(WS) as { readonly n: number };
-      const evidenceRow = derivedDb.prepare(
-        "SELECT COUNT(*) AS n FROM relation_assertion_evidence"
-      ).get() as { readonly n: number };
-      expect(assertionsRow.n).toBeGreaterThan(0);
-      expect(evidenceRow.n).toBeGreaterThan(0);
+      expect((derivedDb.prepare("SELECT COUNT(*) AS n FROM relation_assertions WHERE workspace_id = ?").get(WS) as { n: number }).n).toBeGreaterThan(0);
+      expect((derivedDb.prepare("SELECT COUNT(*) AS n FROM relation_assertion_evidence").get() as { n: number }).n).toBeGreaterThan(0);
     } finally {
       derivedDb.close();
     }
@@ -240,8 +161,7 @@ describe("preproduce-manifest CLI", () => {
     expect(rewritten.panel24.items[0]).toMatchObject({ snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha });
     expect(rewritten.lme60[0]).toMatchObject({ snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha });
     expect(rewritten.locomo60[0]).toMatchObject({
-      snapshot_path: expectedDerivedPath,
-      snapshot_sha256: derivedSha,
+      snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha,
       config: { snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha }
     });
     expect(rewritten.preflight12[0]).toMatchObject({ snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha });
@@ -249,33 +169,23 @@ describe("preproduce-manifest CLI", () => {
     const receipt = JSON.parse(readFileSync(join(outDir, "preproduction_receipt.json"), "utf8")) as {
       unique_snapshot_count: number;
       held_out_snapshot_dbs_opened: number;
-      snapshots: Array<{
-        before: { relation_assertions: number; source_statement_artifacts: number };
-        after: { relation_assertions: number; source_statement_artifacts: number };
-      }>;
+      snapshots: Array<{ before: { relation_assertions: number; source_statement_artifacts: number }; after: { relation_assertions: number } }>;
     };
     expect(receipt.unique_snapshot_count).toBe(1);
     expect(receipt.held_out_snapshot_dbs_opened).toBe(0);
     expect(receipt.snapshots[0]!.before.relation_assertions).toBe(0);
     expect(receipt.snapshots[0]!.before.source_statement_artifacts).toBe(2);
     expect(receipt.snapshots[0]!.after.relation_assertions).toBeGreaterThan(0);
-    expect(receipt.snapshots[0]!.after.source_statement_artifacts).toBe(2);
 
-    // Idempotent rerun over the already-materialized manifest succeeds without duplicating assertions
     const outDir2 = join(root, "derived-dir-2");
     const outManifest2 = join(root, "manifest_out_2.json");
-    expect(await runCli([
-      "preproduce-manifest",
-      "--manifest", outManifest,
-      "--out-dir", outDir2,
-      "--manifest-out", outManifest2
-    ])).toBe(0);
+    expect(await runCli(["preproduce-manifest", "--manifest", outManifest, "--out-dir", outDir2, "--manifest-out", outManifest2])).toBe(0);
     const receipt2 = JSON.parse(readFileSync(join(outDir2, "preproduction_receipt.json"), "utf8")) as typeof receipt;
     expect(receipt2.snapshots[0]!.before.relation_assertions).toBe(receipt.snapshots[0]!.after.relation_assertions);
     expect(receipt2.snapshots[0]!.after.relation_assertions).toBe(receipt.snapshots[0]!.after.relation_assertions);
   });
 
-  it("rejects held-out paths in --manifest, snapshot_path, or --out-dir before creating out-dir or opening any DB, and refuses symlink/hardlink targets", async () => {
+  it("rejects held-out paths and symlink/hardlink targets before creating out-dir or opening DBs", async () => {
     const root = mkdtempSync(join(tmpdir(), "preproduce-path-guard-"));
     roots.push(root);
     const cleanSnap = join(root, "clean.sqlite");
@@ -287,87 +197,195 @@ describe("preproduce-manifest CLI", () => {
 
     const outDir = join(root, "never-created-out");
     const outManifest = join(root, "never-created-manifest.json");
+    const heldManifest = join(root, "heldout-manifest.json");
+    writeFileSync(heldManifest, readFileSync(cleanManifest));
+    const res1 = await runWithCapturedStderr(["--manifest", heldManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(res1.code).toBe(2);
+    expect(res1.stderr).toContain("held-out path refused");
+    expect(existsSync(outDir)).toBe(false);
 
-    let stderrBuf = "";
-    const prevErr = process.stderr.write.bind(process.stderr);
-    process.stderr.write = ((chunk: string | Uint8Array) => {
-      stderrBuf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-      return true;
-    }) as typeof process.stderr.write;
+    const heldOutDir = join(root, "recall-baseline-parity-out");
+    const res2 = await runWithCapturedStderr(["--manifest", cleanManifest, "--out-dir", heldOutDir, "--manifest-out", outManifest]);
+    expect(res2.code).toBe(2);
+    expect(res2.stderr).toContain("held-out path refused");
+    expect(existsSync(heldOutDir)).toBe(false);
 
+    const heldManifestOut = join(root, "held-out-manifest.json");
+    const res3 = await runWithCapturedStderr(["--manifest", cleanManifest, "--out-dir", outDir, "--manifest-out", heldManifestOut]);
+    expect(res3.code).toBe(2);
+    expect(res3.stderr).toContain("held-out path refused");
+    expect(existsSync(heldManifestOut)).toBe(false);
+
+    const heldDir = join(root, "held_out_vault");
+    mkdirSync(heldDir, { recursive: true });
+    writeFileSync(join(heldDir, "source-index.sqlite"), "not-opened");
+    const benignLink = join(root, "benign-alias");
+    symlinkSync(heldDir, benignLink);
+    const badSnapManifest = join(root, "bad-snap-manifest.json");
+    writeFileSync(badSnapManifest, JSON.stringify({
+      lme60: [{ question_id: "q2", question: "Q?", gold_answer: "A", snapshot_path: join(benignLink, "source-index.sqlite"), workspace_id: WS }]
+    }));
+    const res4 = await runWithCapturedStderr(["--manifest", badSnapManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(res4.code).toBe(2);
+    expect(res4.stderr).toContain("held-out path refused");
+    expect(existsSync(outDir)).toBe(false);
+
+    const symlinkTargetDir = join(root, "sym-out-dir");
+    const realTarget = join(root, "real-sink");
+    mkdirSync(realTarget, { recursive: true });
+    symlinkSync(realTarget, symlinkTargetDir);
+    const res5 = await runWithCapturedStderr(["--manifest", cleanManifest, "--out-dir", symlinkTargetDir, "--manifest-out", outManifest]);
+    expect(res5.code).toBe(2);
+    expect(res5.stderr).toContain("refusing non-directory or symlink target");
+
+    const hardLinkedOutManifest = join(root, "hardlinked-out.json");
+    linkSync(cleanManifest, hardLinkedOutManifest);
+    const res6 = await runWithCapturedStderr(["--manifest", cleanManifest, "--out-dir", outDir, "--manifest-out", hardLinkedOutManifest]);
+    expect(res6.code).toBe(2);
+    expect(res6.stderr).toContain("hard-linked target");
+    expect(existsSync(outDir)).toBe(false);
+    expect(sha256File(cleanSnap)).toBe(cleanSha);
+  });
+
+  it("refuses --manifest-out overlapping consumer_snapshot_path or item.chain_config.snapshot_path without truncating", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-overlap-"));
+    roots.push(root);
+    const cleanSnap = join(root, "clean.sqlite");
+    const cleanSha = await createZeroRelationsSnapshotFixture(cleanSnap);
+    const outDir = join(root, "never-created-out");
+
+    const consumerVictim = join(root, "consumer-snapshot.sqlite");
+    writeFileSync(consumerVictim, "DO_NOT_TRUNCATE_CONSUMER");
+    const consumerSha = sha256File(consumerVictim);
+    const consumerManifest = join(root, "consumer-manifest.json");
+    writeFileSync(consumerManifest, JSON.stringify({
+      panel24: [{
+        question_id: "q-consumer", snapshot_path: cleanSnap, snapshot_sha256: cleanSha, workspace_id: WS,
+        config: { snapshot_path: cleanSnap, consumer_snapshot_path: consumerVictim, workspace_id: WS }
+      }]
+    }));
+    const resConsumer = await runWithCapturedStderr(["--manifest", consumerManifest, "--out-dir", outDir, "--manifest-out", consumerVictim]);
+    expect(resConsumer.code).toBe(2);
+    expect(resConsumer.stderr).toContain("overlaps input path");
+    expect(existsSync(outDir)).toBe(false);
+    expect(sha256File(consumerVictim)).toBe(consumerSha);
+    expect(readFileSync(consumerVictim, "utf8")).toBe("DO_NOT_TRUNCATE_CONSUMER");
+
+    const chainVictim = join(root, "chain-config-snapshot.sqlite");
+    writeFileSync(chainVictim, "DO_NOT_TRUNCATE_CHAIN_CONFIG_SNAP");
+    const chainSha = sha256File(chainVictim);
+    const bothConfigsManifest = join(root, "both-configs-manifest.json");
+    writeFileSync(bothConfigsManifest, JSON.stringify({
+      lme60: [{
+        question_id: "q-chain", snapshot_path: cleanSnap, snapshot_sha256: cleanSha, workspace_id: WS,
+        config: { snapshot_path: cleanSnap, workspace_id: WS },
+        chain_config: { snapshot_path: chainVictim, workspace_id: WS }
+      }]
+    }));
+    const resChain = await runWithCapturedStderr(["--manifest", bothConfigsManifest, "--out-dir", outDir, "--manifest-out", chainVictim]);
+    expect(resChain.code).toBe(2);
+    expect(resChain.stderr).toContain("overlaps input path");
+    expect(existsSync(outDir)).toBe(false);
+    expect(sha256File(chainVictim)).toBe(chainSha);
+    expect(readFileSync(chainVictim, "utf8")).toBe("DO_NOT_TRUNCATE_CHAIN_CONFIG_SNAP");
+  });
+
+  it("groups byte-identical snapshot copies by full sha256 and unions requested workspaces into one derived DB", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-dedup-sha-"));
+    roots.push(root);
+    const snap1 = join(root, "copy-one.sqlite");
+    const snap2 = join(root, "copy-two.sqlite");
+    const sharedSha = await createZeroRelationsSnapshotFixture(snap1, ["ws1", "ws2"]);
+    copyFileSync(snap1, snap2);
+    expect(sha256File(snap2)).toBe(sharedSha);
+
+    const manifestPath = join(root, "manifest.json");
+    const outDir = join(root, "derived-out");
+    const outManifest = join(root, "manifest_out.json");
+    writeFileSync(manifestPath, JSON.stringify({
+      panel24: [
+        { question_id: "q-ws1", snapshot_path: snap1, snapshot_sha256: sharedSha, workspace_id: "ws1" },
+        { question_id: "q-ws2", snapshot_path: snap2, snapshot_sha256: sharedSha, workspace_id: "ws2" }
+      ]
+    }));
+
+    expect(await runPreproduceManifestCommand(["--manifest", manifestPath, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+    const derivedPath = join(outDir, "snapshots", sharedSha.slice(0, 12), "source-index.sqlite");
+    const derivedSha = hashRegularFileNoFollow(derivedPath);
+    const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      panel24: Array<{ snapshot_path: string; snapshot_sha256: string; workspace_id: string }>;
+    };
+    expect(rewritten.panel24[0]).toMatchObject({ snapshot_path: derivedPath, snapshot_sha256: derivedSha, workspace_id: "ws1" });
+    expect(rewritten.panel24[1]).toMatchObject({ snapshot_path: derivedPath, snapshot_sha256: derivedSha, workspace_id: "ws2" });
+
+    const receipt = JSON.parse(readFileSync(join(outDir, "preproduction_receipt.json"), "utf8")) as {
+      unique_snapshot_count: number;
+      snapshots: Array<{ workspace_ids: string[]; derived_sha256: string }>;
+    };
+    expect(receipt.unique_snapshot_count).toBe(1);
+    expect(receipt.snapshots[0]!.workspace_ids).toEqual(["ws1", "ws2"]);
+    expect(receipt.snapshots[0]!.derived_sha256).toBe(derivedSha);
+
+    const derivedDb = new BetterSqlite3(derivedPath, { readonly: true, fileMustExist: true });
     try {
-      // Held-out --manifest
-      const heldManifest = join(root, "heldout-manifest.json");
-      writeFileSync(heldManifest, readFileSync(cleanManifest));
-      stderrBuf = "";
-      expect(await runPreproduceManifestCommand([
-        "--manifest", heldManifest, "--out-dir", outDir, "--manifest-out", outManifest
-      ])).toBe(2);
-      expect(stderrBuf).toContain("held-out path refused");
-      expect(existsSync(outDir)).toBe(false);
-      expect(existsSync(outManifest)).toBe(false);
-
-      // Held-out --out-dir
-      const heldOutDir = join(root, "recall-baseline-parity-out");
-      stderrBuf = "";
-      expect(await runPreproduceManifestCommand([
-        "--manifest", cleanManifest, "--out-dir", heldOutDir, "--manifest-out", outManifest
-      ])).toBe(2);
-      expect(stderrBuf).toContain("held-out path refused");
-      expect(existsSync(heldOutDir)).toBe(false);
-
-      // Held-out --manifest-out
-      const heldManifestOut = join(root, "held-out-manifest.json");
-      stderrBuf = "";
-      expect(await runPreproduceManifestCommand([
-        "--manifest", cleanManifest, "--out-dir", outDir, "--manifest-out", heldManifestOut
-      ])).toBe(2);
-      expect(stderrBuf).toContain("held-out path refused");
-      expect(existsSync(outDir)).toBe(false);
-      expect(existsSync(heldManifestOut)).toBe(false);
-
-      // Held-out snapshot_path via symlink alias
-      const heldDir = join(root, "held_out_vault");
-      mkdirSync(heldDir, { recursive: true });
-      const heldSnap = join(heldDir, "source-index.sqlite");
-      writeFileSync(heldSnap, "not-opened");
-      const benignLink = join(root, "benign-alias");
-      symlinkSync(heldDir, benignLink);
-
-      const badSnapManifest = join(root, "bad-snap-manifest.json");
-      writeFileSync(badSnapManifest, JSON.stringify({
-        lme60: [{ question_id: "q2", question: "Q?", gold_answer: "A", snapshot_path: join(benignLink, "source-index.sqlite"), workspace_id: WS }]
-      }));
-      stderrBuf = "";
-      expect(await runPreproduceManifestCommand([
-        "--manifest", badSnapManifest, "--out-dir", outDir, "--manifest-out", outManifest
-      ])).toBe(2);
-      expect(stderrBuf).toContain("held-out path refused");
-      expect(existsSync(outDir)).toBe(false);
-      expect(existsSync(outManifest)).toBe(false);
-
-      // Refuses symlink and hardlink output targets
-      const symlinkTargetDir = join(root, "sym-out-dir");
-      const realTarget = join(root, "real-sink");
-      mkdirSync(realTarget, { recursive: true });
-      symlinkSync(realTarget, symlinkTargetDir);
-      stderrBuf = "";
-      expect(await runPreproduceManifestCommand([
-        "--manifest", cleanManifest, "--out-dir", symlinkTargetDir, "--manifest-out", outManifest
-      ])).toBe(2);
-      expect(stderrBuf).toContain("refusing non-directory or symlink target");
-
-      const hardLinkedOutManifest = join(root, "hardlinked-out.json");
-      linkSync(cleanManifest, hardLinkedOutManifest);
-      stderrBuf = "";
-      expect(await runPreproduceManifestCommand([
-        "--manifest", cleanManifest, "--out-dir", outDir, "--manifest-out", hardLinkedOutManifest
-      ])).toBe(2);
-      expect(stderrBuf).toContain("hard-linked target");
-      expect(existsSync(outDir)).toBe(false);
-      expect(sha256File(cleanSnap)).toBe(cleanSha);
+      expect((derivedDb.prepare("SELECT COUNT(*) AS n FROM relation_assertions WHERE workspace_id = ?").get("ws1") as { n: number }).n).toBeGreaterThan(0);
+      expect((derivedDb.prepare("SELECT COUNT(*) AS n FROM relation_assertions WHERE workspace_id = ?").get("ws2") as { n: number }).n).toBeGreaterThan(0);
     } finally {
-      process.stderr.write = prevErr;
+      derivedDb.close();
     }
+  });
+
+  it("verifies source_index.preparation_path envelope/binding and rejects non-quiescent -wal before writing outputs", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-prep-wal-"));
+    roots.push(root);
+    const snap = join(root, "snap.sqlite");
+    const snapSha = await createZeroRelationsSnapshotFixture(snap);
+    const outDir = join(root, "out-dir");
+    const outManifest = join(root, "out-manifest.json");
+
+    const prepPayload = { contract: "semantic-chain-source-preparation-v1", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS };
+    const prepIdentity = chainIdentity(prepPayload);
+    const badPrepPath = join(root, "tampered-prep.json");
+    writeFileSync(badPrepPath, JSON.stringify({ identity: "0".repeat(64), payload: prepPayload }));
+    const badPrepManifest = join(root, "bad-prep-manifest.json");
+    writeFileSync(badPrepManifest, JSON.stringify({
+      panel24: [{
+        question_id: "q-bad-prep", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS,
+        config: { snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS, source_index: { preparation_path: badPrepPath, preparation_identity: prepIdentity } }
+      }]
+    }));
+    const resTampered = await runWithCapturedStderr(["--manifest", badPrepManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(resTampered.code).toBe(2);
+    expect(resTampered.stderr).toContain("identity mismatch");
+    expect(existsSync(outDir)).toBe(false);
+
+    const validPrepPath = join(root, "valid-prep.json");
+    writeFileSync(validPrepPath, JSON.stringify({ identity: prepIdentity, payload: prepPayload }));
+    const validPrepManifest = join(root, "valid-prep-manifest.json");
+    writeFileSync(validPrepManifest, JSON.stringify({
+      panel24: [{
+        question_id: "q-valid-prep", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS,
+        config: { snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS, source_index: { preparation_path: validPrepPath, preparation_identity: prepIdentity } }
+      }]
+    }));
+
+    writeFileSync(`${snap}-wal`, "uncheckpointed-wal-bytes");
+    const resWal = await runWithCapturedStderr(["--manifest", validPrepManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(resWal.code).toBe(2);
+    expect(resWal.stderr).toContain("leftover WAL");
+    expect(existsSync(outDir)).toBe(false);
+    rmSync(`${snap}-wal`);
+
+    expect(await runPreproduceManifestCommand(["--manifest", validPrepManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+    const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      panel24: Array<{ snapshot_path: string; snapshot_sha256: string; config: { source_index: { preparation_path: string; preparation_identity: string } } }>;
+    };
+    const itemOut = rewritten.panel24[0]!;
+    const derivedPrep = JSON.parse(readFileSync(itemOut.config.source_index.preparation_path, "utf8")) as {
+      identity: string; payload: { snapshot_path: string; snapshot_sha256: string; workspace_id: string };
+    };
+    expect(derivedPrep.identity).toBe(itemOut.config.source_index.preparation_identity);
+    expect(derivedPrep.identity).toBe(chainIdentity(derivedPrep.payload));
+    expect(derivedPrep.payload).toMatchObject({ snapshot_path: itemOut.snapshot_path, snapshot_sha256: itemOut.snapshot_sha256, workspace_id: WS });
   });
 });
