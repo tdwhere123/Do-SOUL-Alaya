@@ -41,7 +41,7 @@ export function extractRowFragments(row: Record<string, unknown>): readonly Publ
 }
 
 /** Verifiable-coordinate-only fragments for physical interval tracking (never synthetic offsets). */
-function extractVerifiableRowFragments(row: Record<string, unknown>): readonly PublicRowFragment[] {
+export function extractVerifiableRowFragments(row: Record<string, unknown>): readonly PublicRowFragment[] {
   if (row.payload_available === false) return [];
   const typedFragments = collectTypedFragments(row.fragments, true);
   if (typedFragments.length > 0) return typedFragments;
@@ -449,8 +449,14 @@ function speakerFromUnknown(value: unknown): string | undefined {
   if (typeof value === "string" && value.trim().length > 0) return value.trim();
   const rec = asPublicRecord(value);
   if (rec === undefined) return undefined;
-  const direct = firstNonEmptyString([rec.speaker, rec.recorded_role]);
-  return direct ?? (rec.attribution === undefined || rec.attribution === value ? undefined : speakerFromUnknown(rec.attribution));
+  const nested = rec.attribution === value ? undefined : asPublicRecord(rec.attribution);
+  return firstNonEmptyString([
+    rec.speaker,
+    rec.recorded_role,
+    typeof rec.attribution === "string" ? rec.attribution : undefined,
+    nested?.speaker,
+    nested?.recorded_role
+  ]);
 }
 
 function applyDirectorySpeakers(

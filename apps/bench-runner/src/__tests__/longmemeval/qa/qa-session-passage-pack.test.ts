@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
-import { collectOpenPointerRows, toQaPublicPassage } from "../../../runs/qa/qa-public-recall.js";
+import { collectOpenPointerRows, collectPublicRecallRows, toQaPublicPassage } from "../../../runs/qa/qa-public-recall.js";
 import {
   compactLowerTierDistractors,
   formatIsoWithUtcWeekday,
@@ -574,5 +574,115 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     });
     expect(dated.passages.some((p) => p.objectId === "mem-short-date")).toBe(false);
     expect(dated.passages.some((p) => p.objectId === pinnedId)).toBe(true);
+  });
+
+  it("preserves uncovered disjoint discovery fragments after a partial byte-zero open", () => {
+    const covered = "c".repeat(240);
+    const disjoint = "d".repeat(200);
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: {
+        response_view: "passage",
+        delivery_id: "del",
+        items: [{
+          kind: "source_passage",
+          label: "R04",
+          payload_available: true,
+          fragments: [
+            { start_byte: 180, end_byte: 420, text: covered },
+            { start_byte: 30_000, end_byte: 30_200, text: disjoint }
+          ]
+        }]
+      },
+      openedSlotCoverage: new Map([
+        ["del:R04", { completeFromZero: false, intervals: [{ start: 0, end: 24_576 }] }]
+      ])
+    });
+    const row = packed.passages.find((p) => p.objectId === "del:R04");
+    expect(row?.content).toBe(disjoint);
+    expect(row?.content.includes(covered)).toBe(false);
+  });
+
+  it("does not calendar-day-deduplicate distinct speakers or session prefixes", () => {
+    const shared = "I adopted a rescued greyhound named Pepper last weekend.";
+    const longer = `${shared}\nWe also bought a new leash the same afternoon.`;
+    const speakers = packDeliveredPassagesForReader({
+      finalRecall: {
+        results: [
+          {
+            object_id: "mem-alice",
+            object_kind: "memory_entry",
+            speaker: "Alice",
+            content_preview: shared,
+            source_time: { kind: "known", at: "2023-07-12T10:00:00.000Z" }
+          },
+          {
+            object_id: "mem-bob",
+            object_kind: "memory_entry",
+            speaker: "Bob",
+            content_preview: longer,
+            source_time: { kind: "known", at: "2023-07-12T11:00:00.000Z" }
+          }
+        ]
+      }
+    });
+    expect(speakers.passages.map((p) => p.objectId).sort()).toEqual(["mem-alice", "mem-bob"]);
+
+    const headerSpeakers = packDeliveredPassagesForReader({
+      finalRecall: {
+        results: [
+          {
+            object_id: "mem-header-a",
+            object_kind: "memory_entry",
+            content_preview: `User: Alice: ${shared}`,
+            source_time: { kind: "known", at: "2023-07-12T10:00:00.000Z" }
+          },
+          {
+            object_id: "mem-header-b",
+            object_kind: "memory_entry",
+            content_preview: `User: Bob: ${longer}`,
+            source_time: { kind: "known", at: "2023-07-12T11:00:00.000Z" }
+          }
+        ]
+      }
+    });
+    expect(headerSpeakers.passages.map((p) => p.objectId).sort()).toEqual(["mem-header-a", "mem-header-b"]);
+
+    const sessions = packDeliveredPassagesForReader({
+      finalRecall: {
+        results: [
+          {
+            object_id: "mem-a",
+            object_kind: "memory_entry",
+            content_preview: shared,
+            source_id: "chat-alpha:r1",
+            source_time: { kind: "known", at: "2023-07-12T10:00:00.000Z" }
+          },
+          {
+            object_id: "mem-b",
+            object_kind: "memory_entry",
+            content_preview: longer,
+            source_id: "chat-beta:r1",
+            source_time: { kind: "known", at: "2023-07-12T11:00:00.000Z" }
+          }
+        ]
+      }
+    });
+    expect(sessions.passages.map((p) => p.objectId).sort()).toEqual(["mem-a", "mem-b"]);
+  });
+
+  it("does not stack-overflow on cyclic directory attribution objects", () => {
+    const attrB: Record<string, unknown> = {};
+    const attrA: Record<string, unknown> = { attribution: attrB };
+    attrB.attribution = attrA;
+    expect(() => collectPublicRecallRows({
+      delivery_id: "del-cycle",
+      directory_attribution_by_label: { R01: attrA },
+      items: [{
+        kind: "source_passage",
+        label: "R01",
+        payload_available: true,
+        fragments: [{ start_byte: 0, end_byte: 12, text: "hello world!" }]
+      }]
+    })).not.toThrow();
   });
 });

@@ -1134,6 +1134,8 @@ describe("chunked map-reduce reader", () => {
 
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"qualifying_operands":');
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("Polar counter-attribution");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("exclusively to another person");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("non-exclusive activity");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("latest-dated");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("relative anchor expression");
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Plesiosaur|\bACL\b/u);
