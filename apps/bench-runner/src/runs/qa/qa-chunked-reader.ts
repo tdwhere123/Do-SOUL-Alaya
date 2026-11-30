@@ -22,6 +22,7 @@ const MAX_BRIDGE_ENTITY_TOKENS = 12;
 const MAX_BRIDGE_ENTITY_HINT_CHARS = 200;
 const SHORT_TURN_MAX_CHARS = 600;
 const BATCH_HANDLE_RE = /^B(\d+)$/iu;
+const PRIORITY_ENTITY_RE = /\b(?:[\p{Lu}]{2,12}|[\p{Lu}][\p{Ll}]+(?:\s+[\p{Lu}][\p{Ll}]+)+)\b|(?<![.!?\n]\s*)(?<!^)(?<!:\s*)\b[\p{Lu}][\p{Ll}]{2,}\b/gu;
 const ENTITY_TOKEN_RE = /\b(?:[\p{Lu}]{2,12}|[\p{Lu}][\p{Ll}]+(?:\s+[\p{Lu}][\p{Ll}]+){0,2})\b/gu;
 const CJK_HANGUL_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
@@ -66,10 +67,12 @@ export function buildBridgeEntityHint(
     return tokens.length < MAX_BRIDGE_ENTITY_TOKENS;
   };
   const topCandidates = nonEmpty.slice(0, scanCount);
-  for (const candidate of topCandidates) {
-    for (const match of candidate.content.matchAll(ENTITY_TOKEN_RE)) {
-      const token = match[0].trim();
-      if (!tryPush(token, token.toLowerCase())) return tokens.join(", ");
+  for (const pattern of [PRIORITY_ENTITY_RE, ENTITY_TOKEN_RE]) {
+    for (const candidate of topCandidates) {
+      for (const match of candidate.content.matchAll(pattern)) {
+        const token = match[0].trim();
+        if (!tryPush(token, token.toLowerCase())) return tokens.join(", ");
+      }
     }
   }
   if (tokens.length === 0 && topCandidates.some((c) => CJK_HANGUL_RE.test(c.content))) {
