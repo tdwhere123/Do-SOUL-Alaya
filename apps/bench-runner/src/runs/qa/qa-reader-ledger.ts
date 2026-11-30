@@ -240,7 +240,7 @@ const IRREGULAR_VERB_STEMS: Record<string, string> = {
 };
 const CJK_OR_WORD_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[^\P{L}\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|\p{N}+/gu;
 const foldWord = (tok: string): string => tok.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
-const foldUnquotedDateBounds = (s: string): string => { const q: string[] = []; return s.replace(QUOTED_SPAN_RE, (m) => `\uE000${q.push(m) - 1}\uE000`).replace(/(?<=(?:\p{N}|[零〇一二两兩三四五六七八九十百千万萬億亿半])\s*(?:(?![吗嗎吧か的了是在之以前後后内外上下第初从從自到至不非未没沒而並])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]){0,4}\s*)[之以]?([前後后内外上下])/gu, (_, b: string) => (b === "後" ? "后" : b)).replace(/\uE000(\d+)\uE000/gu, (_, i) => q[Number(i)]!); };
+const foldUnquotedDateBounds = (s: string): string => { const q: string[] = []; return s.replace(QUOTED_SPAN_RE, (m) => `\uE000${q.push(m) - 1}\uE000`).replace(/(?<=(?:\p{N}|[零〇一二两兩三四五六七八九十百千万萬億亿半])\s*(?:(?![吗嗎吧か的了是在之以前後后内外上下第从從自到至不非未没沒而並])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]){0,4}\s*)[之以]?([前後后内外上下])/gu, (_, b: string) => (b === "後" ? "后" : b)).replace(/\uE000(\d+)\uE000/gu, (_, i) => q[Number(i)]!); };
 function extractOrderedBindingTokens(text: string): string[] {
   const seq: string[] = [];
   const add = (tok: string) => { if (!CJK_POLAR_PARTICLES.has(tok)) seq.push(tok); };
