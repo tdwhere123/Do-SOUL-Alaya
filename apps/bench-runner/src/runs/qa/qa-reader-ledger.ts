@@ -55,7 +55,7 @@ function matchesHolderIdentity(a: string, b: string): boolean {
   }
   const short = toksA.length < toksB.length ? toksA : toksB;
   const long = toksA.length < toksB.length ? toksB : toksA;
-  if (short.length === 1) return short[0] === long[0];
+  if (short.length === 1) return ([...short[0]!].length >= 2 || HAN_CHAR_RE.test(short[0]!)) && short[0] === long[0];
   if (short[0] !== long[0]) return false;
   let li = 0;
   for (const st of short) {
@@ -120,6 +120,19 @@ function appearsInQuestionSurface(name: string, question: string): boolean {
   return false;
 }
 
+function recognizedHolderAppearsInQuestion(holder: string, question: string): boolean {
+  if (appearsInQuestionSurface(holder, question)) return true;
+  const normHolder = holder.normalize("NFKC");
+  const hRaw = ftsSurfaceTokens(normHolder);
+  for (let p = 1; p < hRaw.length; p += 1) {
+    const prefixText = normHolder.slice(hRaw[0]!.start, hRaw[p - 1]!.end);
+    if (matchesHolderIdentity(prefixText, holder) && appearsInQuestionSurface(prefixText, question)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeEchoText(text: string): string {
   return text.replace(/\s+/gu, " ").trim().toLowerCase();
 }
@@ -174,7 +187,7 @@ function findPolarCounterOverride(checks: readonly Record<string, unknown>[], qu
         if ((check.is_third_person_named_subject === true || !GENERIC_HOLDERS.has(qp.toLowerCase())) && !appearsInQuestionSurface(qp, question!)) {
           continue;
         }
-        if (namedHolders.some((h) => appearsInQuestionSurface(h, question!))) {
+        if (namedHolders.some((h) => recognizedHolderAppearsInQuestion(h, question!))) {
           continue;
         }
       }

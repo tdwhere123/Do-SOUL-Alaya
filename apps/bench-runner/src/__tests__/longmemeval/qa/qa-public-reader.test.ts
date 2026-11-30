@@ -1736,5 +1736,26 @@ describe("chunked map-reduce reader", () => {
     );
     expect(bothInQuestionPolar).toBe("Cannot confirm whether Elena painted this canvas.");
     expect(bothInQuestionPolar).not.toMatch(/^No\b/u);
+
+    // 16. Symmetry guard: "Marco Rossi" matches shorter form "Marco" in question and preserves abstention
+    const fullHolderInQuestionPolar = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "painted this canvas",
+          is_polar_yes_no: true,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Elena",
+          attested_holders: ["Marco Rossi"],
+          utterance_kind: "asserted_state_or_action",
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Cannot confirm whether Elena painted this canvas."
+      }),
+      "Did Marco paint this canvas for Elena?"
+    );
+    expect(fullHolderInQuestionPolar).toBe("Cannot confirm whether Elena painted this canvas.");
+    expect(fullHolderInQuestionPolar).not.toMatch(/^No\b/u);
   });
 });
