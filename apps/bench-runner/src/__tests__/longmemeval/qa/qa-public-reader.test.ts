@@ -1811,7 +1811,7 @@ describe("chunked map-reduce reader", () => {
     expect(reverseSubseqHolderInQuestionPolar).not.toMatch(/^No\b/u);
   });
 
-  it("enforces Wave D ledger rules: schema ordering, partial unattested non-abstention, recommendation answer, and split/other abstention", () => {
+  it("enforces Wave D ledger rules: schema ordering, conjunction soundness, recommendation answer, directed actor, and abstention", () => {
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toContain("utterance_kind");
     const itemsIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"distinct_items"');
     const reasonIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"reasoning_and_calculations"');
@@ -1819,40 +1819,27 @@ describe("chunked map-reduce reader", () => {
     expect(itemsIdx).toBeGreaterThan(-1);
     expect(reasonIdx).toBeGreaterThan(itemsIdx);
     expect(checksIdx).toBeGreaterThan(reasonIdx);
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("D0 + (E_date - t1)");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("grounded_inference_for_queried_person");
 
-    // Partial unattested auxiliary check alongside attested check must NOT force abstention when must_abstain=false
-    const partialAux = extractReaderFinalAnswer(
+    // 2-check conjunction [attested_for_queried_person, unattested] DOES force abstention even when must_abstain=false
+    const splitConjunction = extractReaderFinalAnswer(
       JSON.stringify({
         memory_scan: ["M1 (2023-06-01, -5 days, holder=user): owns an espresso grinder"],
         distinct_items: [{ item: "Burr espresso grinder", memory_ref: "M1", holder: "user", is_assistant_suggestion: false, is_unexecuted_plan_or_missed: false, date_or_delta: "2023-06-01" }],
-        reasoning_and_calculations: "User already owns a burr grinder; roast pairing fits directly.",
+        reasoning_and_calculations: "User owns a burr grinder, but second required ongoing process check was never attested.",
         premise_checks: [
           { queried_premise: "owns coffee equipment", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: ["user"], status: "attested_for_queried_person" },
-          { queried_premise: "stated preferred roast weight", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: [], status: "unattested" }
+          { queried_premise: "since starting barista course", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: [], status: "unattested" }
         ],
         must_abstain: false,
-        final_answer: "Try medium-roast beans dialed finely for your burr grinder."
+        final_answer: "Using medium-roast beans since starting the barista course."
       }),
-      "What beans should I buy for my coffee setup?"
+      "What beans have I been using since starting my barista course?"
     );
-    expect(partialAux).toBe("Try medium-roast beans dialed finely for your burr grinder.");
+    expect(splitConjunction).toContain("do not contain information to answer this question");
 
-    // All-unattested checks force abstention even when must_abstain=false
-    const allUnattested = extractReaderFinalAnswer(
-      JSON.stringify({
-        reasoning_and_calculations: "No attested record found.",
-        premise_checks: [
-          { queried_premise: "joined swimming team", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: [], status: "unattested" }
-        ],
-        must_abstain: false,
-        final_answer: "Joined last spring."
-      }),
-      "When did I join the swimming team?"
-    );
-    expect(allUnattested).toContain("do not contain information to answer this question");
-
-    // Advice/recommendation grounded in user items does not abstain
+    // Recommendation/advice grounded in user items does not abstain
     const recommendation = extractReaderFinalAnswer(
       JSON.stringify({
         distinct_items: [{ item: "Fresh basil and chickpeas", memory_ref: "M2", holder: "user", is_assistant_suggestion: false, is_unexecuted_plan_or_missed: false, date_or_delta: "2023-06-02" }],
@@ -1865,17 +1852,29 @@ describe("chunked map-reduce reader", () => {
     );
     expect(recommendation).toBe("Make a warm chickpea and basil skillet, leaving out mushrooms.");
 
-    // Explicit only_other_person_or_friend check forces abstention
-    const onlyOther = extractReaderFinalAnswer(
+    // Directed actor X -> Y succeeds when X is queried_person and attested holder
+    const directedActor = extractReaderFinalAnswer(
       JSON.stringify({
-        reasoning_and_calculations: "Only Noah owns the kayak.",
+        reasoning_and_calculations: "Iris specifically recommended this handbook to Julian.",
+        premise_checks: [{ queried_premise: "Iris recommended a book to Julian", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: true, queried_person: "Iris", attested_holders: ["Iris"], status: "attested_for_queried_person" }],
+        must_abstain: false,
+        final_answer: "The Coastal Field Guide."
+      }),
+      "What book did Iris recommend to Julian?"
+    );
+    expect(directedActor).toBe("The Coastal Field Guide.");
+
+    // Unqueried bystander holding premise (queried_person="Lena", attested_holders=["Noah"]) forces abstention
+    const bystander = extractReaderFinalAnswer(
+      JSON.stringify({
+        reasoning_and_calculations: "Noah recommended the guide, not Lena.",
         premise_checks: [{ queried_premise: "owns a touring kayak", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: true, queried_person: "Lena", attested_holders: ["Noah"], status: "only_other_person_or_friend" }],
         must_abstain: false,
         final_answer: "Green hull."
       }),
       "What color is Lena's touring kayak?"
     );
-    expect(onlyOther).toContain("do not contain information to answer this question");
+    expect(bystander).toContain("do not contain information to answer this question");
   });
 
   it("removes hitPrefixes sibling expansion in selectDistilledIndices while keeping <=600-char immediate neighbors", async () => {

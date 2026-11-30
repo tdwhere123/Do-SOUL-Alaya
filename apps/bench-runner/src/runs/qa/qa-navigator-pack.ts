@@ -383,13 +383,18 @@ export function compactPostMapDistilledPassages(
   const quotedRefs = new Set<QaDeliveredCandidate>(), assistantQuotedRefs = new Set<QaDeliveredCandidate>();
   const quotedIds = new Set<string>(), assistantQuotedIds = new Set<string>();
   for (const q of matchedQuotes) {
-    const isAsstSeg = q.seg?.trimStart().startsWith("Assistant:") === true;
+    let seg = q.seg;
+    if (seg === undefined) {
+      if (q.candidate !== undefined) seg = extractVerbatimTurnSlice(q.candidate.content, q.quote)?.seg;
+      else for (const cand of rawDistilledPassages) {
+        if (cand.objectId === q.objectId && (seg = extractVerbatimTurnSlice(cand.content, q.quote)?.seg) !== undefined) break;
+      }
+    }
+    const isAsstSeg = seg?.trimStart().startsWith("Assistant:") === true;
     if (q.candidate !== undefined) {
-      quotedRefs.add(q.candidate);
-      if (isAsstSeg) assistantQuotedRefs.add(q.candidate);
+      quotedRefs.add(q.candidate); if (isAsstSeg) assistantQuotedRefs.add(q.candidate);
     } else {
-      quotedIds.add(q.objectId);
-      if (isAsstSeg) assistantQuotedIds.add(q.objectId);
+      quotedIds.add(q.objectId); if (isAsstSeg) assistantQuotedIds.add(q.objectId);
     }
   }
   const hasOriginOrId = (cand: QaDeliveredCandidate, refs: ReadonlySet<QaDeliveredCandidate>, ids: ReadonlySet<string>): boolean => {

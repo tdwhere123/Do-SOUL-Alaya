@@ -1261,5 +1261,20 @@ describe("qa-public-navigator", () => {
     const excerpts = buildPostMergePinnedExcerpts(compacted, matchedQuotes, "2023-06-10");
     expect(excerpts.some((e) => e.includes("My verified camping gear fact"))).toBe(true);
     expect(excerpts.some((e) => e.includes("critical assistant tip"))).toBe(true);
+
+    // Also preserves Assistant: turns verbatim when callers supply { objectId, quote } without q.seg or q.candidate
+    const noSegCompacted = compactPostMapDistilledPassages(
+      raw,
+      new Map(raw.map((c) => [c.objectId, 1 as const])),
+      [
+        { objectId: "cand-user-quoted", quote: "verified camping gear fact" },
+        { objectId: "cand-asst-quoted", quote: "critical assistant tip" },
+        ...padCands.map((c, i) => ({ objectId: c.objectId, quote: `Quoted filler fact ${i}`, candidate: c }))
+      ],
+      22_000
+    );
+    expect(noSegCompacted[0]!.content).toContain("\n[...]\n");
+    expect(noSegCompacted[1]).toBe(candB);
+    expect(noSegCompacted[1]!.content).toBe(asstQuotedEssay);
   });
 });

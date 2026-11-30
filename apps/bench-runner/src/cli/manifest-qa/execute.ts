@@ -327,7 +327,9 @@ function mergeMemberIndex(
     }
   }
   if (!mapInvoked && entries.length <= 24) return entries;
-  const toks = (s: string) => new Set(ftsSurfaceTokens(s.normalize("NFKC").toLowerCase()).map((t) => t.text).filter((t) => t.length >= 2));
+  const toks = (s: string) => new Set(
+    ftsSurfaceTokens(s.normalize("NFKC").toLowerCase()).map((t) => t.text).filter((t) => t.length >= 2 || /\p{Script=Han}/u.test(t))
+  );
   const qToks = toks(question);
   if (mapInvoked) {
     return entries.map((entry, idx) => {
