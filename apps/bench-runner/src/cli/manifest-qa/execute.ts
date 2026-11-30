@@ -255,14 +255,14 @@ async function evaluateItem(
 ) {
   const isoCandidate = item.interpretation_clock ?? configClock ?? item.question_date;
   const isoClock = IsoDatetimeStringSchema.safeParse(isoCandidate).success ? isoCandidate : undefined;
-  const initialRequest = recallArgs(item.question, isoClock, "passage", 24);
+  const initialRequest = recallArgs(item.question, isoClock, "full", 20);
   const initial = await callMcpTool(daemon.mcpClient, "soul.recall", initialRequest);
   const acquired = await acquirePublicQaPassages({
     question: item.question,
     initialRecall: initial,
     runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", {
       ...args,
-      response_view: "passage"
+      response_view: "full"
     })
   });
   const workspaceId = item.workspace_id ?? daemon.workspaceId;
@@ -271,8 +271,7 @@ async function evaluateItem(
     finalRecall: acquired.finalRecall,
     pointerResponses: acquired.pointerResponses,
     workspaceId,
-    maxPackedPassages: 36,
-    passageCharBudget: 36_000
+    passageCharBudget: 46_000
   });
   const receipt = asPublicRecord(acquired.finalRecall);
   const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);

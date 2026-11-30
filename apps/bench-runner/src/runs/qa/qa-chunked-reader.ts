@@ -9,8 +9,8 @@ import {
   type QaContextExposure
 } from "./qa-answer-context.js";
 
-const FAST_PATH_MAX_PASSAGES = 64;
-const FAST_PATH_MAX_CONTEXT_CHARS = 42_000;
+const FAST_PATH_MAX_PASSAGES = 16;
+const FAST_PATH_MAX_CONTEXT_CHARS = 12_000;
 const MAP_CHUNK_MAX_PASSAGES = 12;
 const MAP_CHUNK_MAX_CHARS = 9_500;
 const MAP_CONCURRENCY = 3;
