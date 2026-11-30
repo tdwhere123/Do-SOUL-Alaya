@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
+import { extractVerbatimTurnSlice } from "../../../runs/qa/qa-chunked-reader.js";
 import {
   buildPostMergePinnedExcerpts,
   MAX_DISTILLED_UNION_CHARS,
@@ -717,5 +719,73 @@ describe("qa-public-navigator", () => {
     expect(excerpts[3]).toContain("[Memory 4 |");
     expect(excerpts[3]).toContain("speaker=Speaker4]");
     expect(excerpts[3]).toContain("crucial late fact 4 at 9200");
+  });
+
+  it("reserves minimal quote cores across 32 quoted candidates so 4 multi-turn quotes in one 10k passage stay pinned and unclipped", () => {
+    const turnPad = "m".repeat(190);
+    const tailPad = "n".repeat(190);
+    const quotePhrases = [
+      "verified clue alpha one",
+      "verified clue beta two",
+      "verified clue gamma three",
+      "verified clue delta four"
+    ];
+    const turns = quotePhrases.map(
+      (phrase, i) => `User: MultiSpeaker${i + 1}: ${turnPad} ${phrase} ${tailPad}`
+    );
+    expect(turns.every((t) => t.length > 380)).toBe(true);
+    const multiQuoteCand = {
+      objectId: "cand-multi-1",
+      content: `${turns.join("\n")}\n${"z".repeat(8_500)}`.slice(0, 10_000),
+      eventDate: "2023-05-01T10:00:00.000Z",
+      sourceRank: 1
+    };
+    const otherCands = Array.from({ length: 31 }, (_, i) => ({
+      objectId: `cand-${i + 2}`,
+      content: `User: OtherSpeaker${i + 2}: isolated fact ${i + 2} `.padEnd(10_000, "k"),
+      eventDate: `2023-05-${String((i % 20) + 2).padStart(2, "0")}T10:00:00.000Z`,
+      sourceRank: i + 2
+    }));
+    const all32 = [multiQuoteCand, ...otherCands];
+    const matchedQuotes = [
+      ...quotePhrases.map((quote) => {
+        const ext = extractVerbatimTurnSlice(multiQuoteCand.content, quote)!;
+        expect(ext.slice.length).toBeGreaterThanOrEqual(320);
+        return { objectId: multiQuoteCand.objectId, quote, candidate: multiQuoteCand, seg: ext.seg, slice: ext.slice };
+      }),
+      ...otherCands.map((cand, i) => {
+        const quote = `isolated fact ${i + 2}`;
+        const ext = extractVerbatimTurnSlice(cand.content, quote)!;
+        return { objectId: cand.objectId, quote, candidate: cand, seg: ext.seg, slice: ext.slice };
+      })
+    ];
+
+    const merged = mergeTopAnchorsWithMapHits(all32, all32, matchedQuotes);
+    expect(merged).toHaveLength(32);
+    expect(merged.reduce((sum, c) => sum + c.content.length, 0)).toBeLessThanOrEqual(MAX_DISTILLED_UNION_CHARS);
+    for (const phrase of quotePhrases) {
+      expect(merged[0]!.content).toContain(phrase);
+    }
+
+    const excerpts = buildPostMergePinnedExcerpts(merged, matchedQuotes, "2023-06-01T00:00:00.000Z");
+    const mem1Excerpts = excerpts.filter((line) => line.startsWith("[Memory 1 |"));
+    expect(mem1Excerpts).toHaveLength(4);
+    for (const [idx, phrase] of quotePhrases.entries()) {
+      expect(mem1Excerpts[idx]).toContain(phrase);
+      expect(mem1Excerpts[idx]).toContain(`speaker=MultiSpeaker${idx + 1}]`);
+    }
+
+    const receipt = buildQaAnswerContextReceipt(merged, {
+      questionDate: "2023-06-01T00:00:00.000Z",
+      pinnedExcerpts: excerpts,
+      maxChars: 42_000
+    });
+    for (const phrase of quotePhrases) {
+      expect(receipt.context).toContain(phrase);
+    }
+    const pinnedBlock = receipt.context.slice(receipt.context.indexOf("[Pinned Verbatim Excerpts]"));
+    for (const phrase of quotePhrases) {
+      expect(pinnedBlock).toContain(phrase);
+    }
   });
 });

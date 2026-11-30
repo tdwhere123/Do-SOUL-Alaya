@@ -42,14 +42,89 @@ function formatCompactVerifiedTurn(seg: string, slice: string): string {
   return snippet;
 }
 
-function boundQuotedCandidate(
-  cand: QaDeliveredCandidate,
-  perQuotedCap: number,
+function extractProbeClause(normQuote: string): string {
+  const stripped = normQuote.replace(/^(?:user|assistant)\s*:\s*(?:[^:\r\n]{1,24}:\s*)?/iu, "").trim();
+  const segments = stripped.split(/(?:\.\.\.|…)/u).map((seg) => seg.trim()).filter((seg) => seg.length > 0);
+  const best = segments.reduce((longest, curr) => (curr.length > longest.length ? curr : longest), stripped);
+  return best.slice(0, 22);
+}
+
+function locateQuoteSpanInSeg(segText: string, rawQuote: string): { readonly start: number; readonly end: number } | undefined {
+  const lowerSeg = segText.toLowerCase();
+  const normQ = rawQuote.replace(/\s+/gu, " ").trim().toLowerCase();
+  if (normQ.length >= 2) {
+    const idx = lowerSeg.indexOf(normQ);
+    if (idx >= 0) return { start: idx, end: idx + normQ.length };
+  }
+  if (normQ.length >= 14) {
+    const probe = extractProbeClause(normQ);
+    if (probe.length >= 12) {
+      const idx = lowerSeg.indexOf(probe);
+      if (idx >= 0) return { start: idx, end: idx + probe.length };
+    }
+  }
+  return undefined;
+}
+
+function extractMinimalVerifiedCore(seg: string, rawQuote: string, maxBudget?: number): string | undefined {
+  const segText = seg.replace(/\s+/gu, " ").trim();
+  const span = locateQuoteSpanInSeg(segText, rawQuote);
+  if (span === undefined) return undefined;
+  const speakerPrefix = /^(?:Assistant:\s*|User:\s*(?:[^:\r\n]{1,32}:\s*)?)/u.exec(segText)?.[0] ?? "";
+  const coreStart = Math.max(speakerPrefix.length, span.start);
+  const coreSpan = segText.slice(coreStart, span.end);
+  if (maxBudget !== undefined && segText.length <= maxBudget) return segText;
+  const leadDots = coreStart > speakerPrefix.length ? "..." : "";
+  if (maxBudget === undefined) return `${speakerPrefix}${leadDots}${coreSpan}`;
+  const avail = Math.max(0, maxBudget - speakerPrefix.length - 6);
+  if (avail <= coreSpan.length) {
+    const fittedLead = speakerPrefix.length + leadDots.length + coreSpan.length <= maxBudget ? leadDots : "";
+    return `${speakerPrefix}${fittedLead}${coreSpan}`;
+  }
+  const extra = avail - coreSpan.length;
+  let winStart = Math.max(speakerPrefix.length, coreStart - Math.floor(extra / 2));
+  const winEnd = Math.min(segText.length, winStart + avail);
+  winStart = Math.max(speakerPrefix.length, winEnd - avail);
+  const body = segText.slice(winStart, winEnd).trim();
+  return `${speakerPrefix}${winStart > speakerPrefix.length ? "..." : ""}${body}${winEnd < segText.length ? "..." : ""}`;
+}
+
+function extractVerbatimQuoteWindowInRetained(seg: string, rawQuote: string, normContent: string): string | undefined {
+  const segText = seg.replace(/\s+/gu, " ").trim();
+  const span = locateQuoteSpanInSeg(segText, rawQuote);
+  if (span === undefined) return undefined;
+  const core = segText.slice(span.start, span.end);
+  if (core.length === 0 || !normContent.includes(core)) return undefined;
+  let winStart = span.start;
+  let winEnd = span.end;
+  while (winEnd - winStart < 280) {
+    let grew = false;
+    if (winStart > 0 && normContent.includes(segText.slice(winStart - 1, winEnd))) {
+      winStart -= 1;
+      grew = true;
+    }
+    if (winEnd - winStart < 280 && winEnd < segText.length && normContent.includes(segText.slice(winStart, winEnd + 1))) {
+      winEnd += 1;
+      grew = true;
+    }
+    if (!grew) break;
+  }
+  const body = segText.slice(winStart, winEnd).trim();
+  return `${winStart > 0 ? "..." : ""}${body}${winEnd < segText.length ? "..." : ""}`;
+}
+
+interface VerifiedQuotedTurn {
+  readonly seg: string;
+  readonly slice: string;
+  readonly quote: string;
+  readonly minCore: string;
+}
+
+function collectVerifiedQuotedTurns(
+  visible: string,
   quotesForCand: readonly ConvergeQaMatchedQuote[]
-): QaDeliveredCandidate {
-  const visible = cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS);
-  if (visible.length <= perQuotedCap) return registerBounded(cand, visible);
-  const verified: Array<{ readonly seg: string; readonly slice: string }> = [];
+): VerifiedQuotedTurn[] {
+  const verified: VerifiedQuotedTurn[] = [];
   const seenSnippets = new Set<string>();
   for (const q of quotesForCand) {
     const ext = q.seg !== undefined && q.slice !== undefined
@@ -59,21 +134,45 @@ function boundQuotedCandidate(
     const snippet = normalizeExcerptSnippet(ext.slice);
     if (snippet.length === 0 || seenSnippets.has(snippet)) continue;
     seenSnippets.add(snippet);
-    verified.push(ext);
+    const minCore = extractMinimalVerifiedCore(ext.seg, q.quote) ?? formatCompactVerifiedTurn(ext.seg, ext.slice);
+    verified.push({ seg: ext.seg, slice: ext.slice, quote: q.quote, minCore });
   }
-  const head = visible.slice(0, perQuotedCap);
+  return verified;
+}
+
+function minQuotedFloorChars(visibleLength: number, verified: readonly VerifiedQuotedTurn[]): number {
+  if (verified.length === 0) return 0;
+  const rawFloor = verified.reduce((sum, item) => sum + item.minCore.length, 0) + (verified.length - 1);
+  return Math.min(visibleLength, rawFloor);
+}
+
+function boundQuotedCandidate(
+  cand: QaDeliveredCandidate,
+  capForCand: number,
+  verified: readonly VerifiedQuotedTurn[]
+): QaDeliveredCandidate {
+  const visible = cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS);
+  if (visible.length <= capForCand) return registerBounded(cand, visible);
+  const head = visible.slice(0, capForCand);
   const normHead = head.replace(/\s+/gu, " ");
-  if ([...seenSnippets].every((snippet) => normHead.includes(snippet))) {
+  if (verified.every((item) => normHead.includes(normalizeExcerptSnippet(item.slice)))) {
     return registerBounded(cand, head);
   }
-  const turnParts = verified.map((v) => formatCompactVerifiedTurn(v.seg, v.slice));
-  const tailBlock = turnParts.join("\n").slice(0, perQuotedCap);
   const sep = "\n[...]\n";
-  const prefixBudget = perQuotedCap - tailBlock.length - sep.length;
-  const compactContent = prefixBudget >= 40
-    ? `${visible.slice(0, prefixBudget).trimEnd()}${sep}${tailBlock}`
-    : tailBlock;
-  return registerBounded(cand, compactContent.slice(0, perQuotedCap));
+  const prependPrefix = (block: string): string => {
+    const prefixBudget = capForCand - block.length - sep.length;
+    return prefixBudget >= 40 ? `${visible.slice(0, prefixBudget).trimEnd()}${sep}${block}` : block;
+  };
+  const turnBlock = verified.map((v) => formatCompactVerifiedTurn(v.seg, v.slice)).join("\n");
+  if (turnBlock.length <= capForCand) {
+    return registerBounded(cand, prependPrefix(turnBlock).slice(0, capForCand));
+  }
+  const minTotal = verified.reduce((sum, v) => sum + v.minCore.length, 0) + (verified.length - 1);
+  const perSurplus = Math.floor(Math.max(0, capForCand - minTotal) / verified.length);
+  const narrowedBlock = verified
+    .map((v) => extractMinimalVerifiedCore(v.seg, v.quote, v.minCore.length + perSurplus) ?? v.minCore)
+    .join("\n");
+  return registerBounded(cand, prependPrefix(narrowedBlock).slice(0, capForCand));
 }
 
 export interface CandidateSpanMenuEntry {
@@ -186,16 +285,29 @@ export function mergeTopAnchorsWithMapHits(
     (sum, cand) => sum + Math.min(cand.content.length, MAX_SINGLE_UNION_PASSAGE_CHARS),
     0
   );
-  const perQuotedCap = quotedList.length === 0 || rawQuotedSum <= MAX_DISTILLED_UNION_CHARS
-    ? MAX_SINGLE_UNION_PASSAGE_CHARS
-    : Math.floor(MAX_DISTILLED_UNION_CHARS / quotedList.length);
-  const boundedQuotedByCand = new Map<QaDeliveredCandidate, QaDeliveredCandidate>();
-  let remainingQuotedChars = 0;
+  const verifiedByCand = new Map<QaDeliveredCandidate, VerifiedQuotedTurn[]>();
+  const minFloorByCand = new Map<QaDeliveredCandidate, number>();
+  let totalMinFloor = 0;
   for (const cand of quotedList) {
+    const visible = cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS);
     const quotesForCand = matchedQuotes.filter(
       (q) => q.candidate === cand || (q.candidate === undefined && q.objectId === cand.objectId)
     );
-    const bounded = boundQuotedCandidate(cand, perQuotedCap, quotesForCand);
+    const verified = collectVerifiedQuotedTurns(visible, quotesForCand);
+    const floor = minQuotedFloorChars(visible.length, verified);
+    verifiedByCand.set(cand, verified);
+    minFloorByCand.set(cand, floor);
+    totalMinFloor += floor;
+  }
+  const remainingSurplus = Math.max(0, MAX_DISTILLED_UNION_CHARS - totalMinFloor);
+  const baseSurplus = quotedList.length === 0 ? 0 : Math.floor(remainingSurplus / quotedList.length);
+  const boundedQuotedByCand = new Map<QaDeliveredCandidate, QaDeliveredCandidate>();
+  let remainingQuotedChars = 0;
+  for (const cand of quotedList) {
+    const capForCand = rawQuotedSum <= MAX_DISTILLED_UNION_CHARS
+      ? MAX_SINGLE_UNION_PASSAGE_CHARS
+      : Math.min(MAX_SINGLE_UNION_PASSAGE_CHARS, (minFloorByCand.get(cand) ?? 0) + baseSurplus);
+    const bounded = boundQuotedCandidate(cand, capForCand, verifiedByCand.get(cand) ?? []);
     boundedQuotedByCand.set(cand, bounded);
     remainingQuotedChars += bounded.content.length;
   }
@@ -290,9 +402,11 @@ export function buildPostMergePinnedExcerpts(
     if (hit === undefined) continue;
     const extracted = item.seg !== undefined && item.slice !== undefined
       ? (() => {
-          const stripped = normalizeExcerptSnippet(item.slice);
           const normContent = hit.candidate.content.replace(/\s+/gu, " ");
-          return stripped.length > 0 && normContent.includes(stripped) ? { seg: item.seg, slice: item.slice } : undefined;
+          const stripped = normalizeExcerptSnippet(item.slice);
+          if (stripped.length > 0 && normContent.includes(stripped)) return { seg: item.seg, slice: item.slice };
+          const core = extractVerbatimQuoteWindowInRetained(item.seg, item.quote, normContent);
+          return core !== undefined ? { seg: item.seg, slice: core } : undefined;
         })()
       : extractVerbatimTurnSlice(hit.candidate.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS), item.quote);
     if (extracted === undefined || extracted.slice.length === 0) continue;
