@@ -277,7 +277,11 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
   const exclude = new Set(normTokenList(qp).map(foldStem));
   const premiseTokens = extractBindingTokens(premise, exclude), questionTokens = extractBindingTokens(question, exclude);
   if (premiseTokens.length < 2 || !premiseTokens.every((pt) => questionTokens.some((qt) => bindingTokensMatch(pt, qt)))) return false;
-  const coreQuestion = question.normalize("NFKC").replace(/\s+\b(?:when|where|while|before|after|during|for|in|on|at|with|from|cuando|donde|mientras|para|en|con)\b.*$/iu, "");
+  const quoted: string[] = [];
+  const masked = question.normalize("NFKC").replace(QUOTED_SPAN_RE, (m) => { quoted.push(m); return `\uE000${quoted.length - 1}\uE001`; });
+  const coreQuestion = masked
+    .replace(/\s+\b(?:when|where|while|before|after|during|for|in|on|at|with|from|cuando|donde|mientras|para|en|con)\b.*$/iu, "")
+    .replace(/\uE000(\d+)\uE001/gu, (_, i) => quoted[Number(i)]!);
   const coreQTokens = extractBindingTokens(coreQuestion, exclude);
   if (coreQTokens.length < 2 || !coreQTokens.every((qt) => premiseTokens.some((pt) => bindingTokensMatch(pt, qt)))) return false;
   const unquotedQ = stripQuotedSpans(question), normQ = question.normalize("NFKC").replace(/\s+/gu, " ").trim();
@@ -329,18 +333,16 @@ const SUPPORTED_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "zh", "ja", "k
 const CJK_ABSTENTION_LANGS = new Set<AbstentionLang>(["zh", "ja", "ko"]);
 const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", "pt", "it"]);
 const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
-  ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo|está[ns]?|pintó|compró)(?![\p{L}\p{N}_])/giu, 3],
-  ["es", /(?<![\p{L}\p{N}_])(?:estuvo|tiene[ns]?|hizo|dijo|viv[eió])(?![\p{L}\p{N}_])/giu, 1],
-  ["fr", /(?<![\p{L}\p{N}_])(?:est-ce|où)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 3],
-  ["fr", /(?<![\p{L}\p{N}_])(?:quel(?:le)?s?|quoi|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])/giu, 1],
-  ["de", /[äöüß]/giu, 3],
-  ["de", /(?<![\p{L}\p{N}_])(?:was\s+(?:hat|ist|sind|haben|wurde)|welche[rsnm]?|warum|wann|wie\s+viel|wurde|haben\s+sie)(?![\p{L}\p{N}_])/giu, 1],
-  ["pt", /(?<![\p{L}\p{N}_])(?:não|são)(?![\p{L}\p{N}_])/giu, 3],
+  ["es", /[¿¡]|(?<![\p{L}\p{N}_])por\s+qué(?![\p{L}\p{N}_])/giu, 2],
+  ["es", /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo|está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
+  ["fr", /(?<![\p{L}\p{N}_])est-ce(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
+  ["fr", /(?<![\p{L}\p{N}_])(?:quel(?:le)?s?|quoi|où|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle|dans|avec|chez)(?![\p{L}\p{N}_])/giu, 1],
+  ["de", /(?<![\p{L}\p{N}_])(?:wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
+  ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|woher|wohin|wieso|weshalb|wurde[ns]?|für|über|nicht|keine[nsmr]?)(?![\p{L}\p{N}_])/giu, 1],
   ["pt", /^\s*onde(?![\p{L}\p{N}_])/giu, 2],
-  ["pt", /(?<![\p{L}\p{N}_])(?:quem|qual|quais)(?![\p{L}\p{N}_])/giu, 1],
-  ["it", /(?<![\p{L}\p{N}_])(?:perché|è)(?![\p{L}\p{N}_])/giu, 3],
+  ["pt", /(?<![\p{L}\p{N}_])(?:quem|qual|quais|não|são)(?![\p{L}\p{N}_])/giu, 1],
   ["it", /^\s*dove(?![\p{L}\p{N}_])/giu, 2],
-  ["it", /(?<![\p{L}\p{N}_])(?:chi|quale|quali)(?![\p{L}\p{N}_])/giu, 1],
+  ["it", /(?<![\p{L}\p{N}_])(?:perché|chi|quale|quali|è)(?![\p{L}\p{N}_])/giu, 1],
   ["en", /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
 ];
 
