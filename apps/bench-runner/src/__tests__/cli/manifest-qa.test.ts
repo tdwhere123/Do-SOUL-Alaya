@@ -1198,5 +1198,15 @@ describe("manifest-qa CLI", () => {
     const mixedMatched = mergeMemberIndex([mixedScriptRecall], "Where was PyCon?", [], true);
     expect(mixedMatched).toHaveLength(8);
     expect(mixedMatched[0]?.line).toBe("2023-06-15: PyCon大会在东京举行。");
+
+    const scxRecall = {
+      member_index: [
+        ...Array.from({ length: 9 }, (_, i) => ({ line: `2023-07-0${i + 1}: 散歩コース、ヒーロー映画の話題。` })),
+        { line: "2023-07-15: 駅前の店でコーヒーを買いました。" }
+      ]
+    };
+    const scxMatched = mergeMemberIndex([scxRecall], "コーヒーはどこで買いましたか？", [], true);
+    expect(scxMatched).toHaveLength(8);
+    expect(scxMatched[0]?.line).toBe("2023-07-15: 駅前の店でコーヒーを買いました。");
   });
 });

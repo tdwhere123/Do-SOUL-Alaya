@@ -316,9 +316,9 @@ async function evaluateItem(
   return verdictRow;
 }
 
-const SUB_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
-const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
-const HAN_CHAR_RE = /\p{Script=Han}/u;
+const SUB_RUN_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[^\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+/gu;
+const CJK_SCRIPT_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u;
+const HAN_CHAR_RE = /\p{scx=Han}/u;
 
 export function mergeMemberIndex(
   recalls: readonly unknown[], question: string, candidateTexts: readonly string[], mapInvoked: boolean
@@ -342,7 +342,7 @@ export function mergeMemberIndex(
             for (let i = 0; i < chars.length - 1; i += 1) out.add(`${chars[i]!}${chars[i + 1]!}`);
             for (const ch of chars) if (HAN_CHAR_RE.test(ch)) out.add(ch);
           }
-        } else if (sub.length >= 2) out.add(sub);
+        } else if ([...sub].length >= 2) out.add(sub);
       }
     }
     return out;
