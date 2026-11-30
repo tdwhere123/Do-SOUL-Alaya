@@ -14,7 +14,7 @@ const CONTINUATION_BYTE_BUDGET = 24_576;
 const DEFAULT_MAX_OPEN_POINTER_CALLS = 10;
 const MAX_INCOMPLETE_CONTINUATIONS = 6;
 const MAX_DIRECTORY_OPENS = 5;
-const MAX_SHORT_TURN_ADJACENT = 4;
+const MAX_SHORT_TURN_ADJACENT = 5;
 const OMITTED_PAYLOAD_MARKER = "[source payload omitted]";
 
 export interface PlannedOpenPointerCall {
@@ -39,6 +39,7 @@ export type OpenedSlotCoverage = Readonly<{
 export interface PublicQaAcquisitionResult {
   readonly finalRecall: unknown;
   readonly pointerResponses: readonly unknown[];
+  readonly shortTurnResponseIndices?: readonly number[];
   readonly openedSlotKeys: ReadonlySet<string>;
   readonly openedSlotRootIds: ReadonlyMap<string, string>;
   readonly openedSlotCoverage: ReadonlyMap<string, OpenedSlotCoverage>;
@@ -251,17 +252,35 @@ export function collectZeroPrefixCoveredRootIds(
   return covered;
 }
 
+function orderFrontierResponseIndices(
+  total: number,
+  priorityIndices?: readonly number[]
+): number[] {
+  const seen = new Set<number>();
+  const ordered: number[] = [];
+  for (const idx of priorityIndices ?? []) {
+    if (Number.isInteger(idx) && idx >= 0 && idx < total && !seen.has(idx)) {
+      seen.add(idx);
+      ordered.push(idx);
+    }
+  }
+  for (let i = 0; i < total; i += 1) {
+    if (!seen.has(i)) ordered.push(i);
+  }
+  return ordered;
+}
+
 /** Plans bounded 2-hop radius-2 frontier continuations over short opened pointer turns (`step === 2`). */
 export function planAdjacentFrontierContinuations(
   pointerResponses: readonly unknown[],
   openedRootIds: Set<string>,
-  maxCalls = 4
+  maxCalls = 4,
+  priorityIndices?: readonly number[]
 ): readonly Record<string, unknown>[] {
   if (maxCalls <= 0) return [];
-  const out: Record<string, unknown>[] = [];
-  for (const resp of pointerResponses) {
-    if (out.length >= maxCalls) break;
-    const rec = asPublicRecord(resp);
+  const eligibleAdjacent: (readonly unknown[])[] = [];
+  for (const idx of orderFrontierResponseIndices(pointerResponses.length, priorityIndices)) {
+    const rec = asPublicRecord(pointerResponses[idx]);
     const contentRec = asPublicRecord(rec?.content);
     const primaryText = typeof contentRec?.content === "string"
       ? contentRec.content
@@ -277,21 +296,26 @@ export function planAdjacentFrontierContinuations(
     ) {
       continue;
     }
-    const adjacent = Array.isArray(rec?.adjacent_context) ? rec.adjacent_context : [];
-    for (const rawAdj of adjacent) {
-      if (out.length >= maxCalls) break;
-      const adj = asPublicRecord(rawAdj);
-      if (adj === undefined || adj.step !== 2) continue;
-      const cleanTarget = parseCleanSourceTarget(adj.target);
-      if (cleanTarget === undefined || openedRootIds.has(cleanTarget.root_id)) continue;
-      const adjText = typeof adj.content === "string" ? adj.content : "";
-      if (adjText === OMITTED_PAYLOAD_MARKER || Buffer.byteLength(adjText, "utf8") >= SHORT_TURN_MAX_UTF8_BYTES) continue;
-      openedRootIds.add(cleanTarget.root_id);
-      out.push({
-        source_target: cleanTarget,
-        byte_budget: CONTINUATION_BYTE_BUDGET,
-        adjacent_turns: 2
-      });
+    eligibleAdjacent.push(Array.isArray(rec?.adjacent_context) ? rec.adjacent_context : []);
+  }
+  const out: Record<string, unknown>[] = [];
+  const tryPushAdj = (adj: Record<string, unknown>): void => {
+    const cleanTarget = parseCleanSourceTarget(adj.target);
+    if (cleanTarget === undefined || openedRootIds.has(cleanTarget.root_id)) return;
+    const adjText = typeof adj.content === "string" ? adj.content : "";
+    if (adjText === OMITTED_PAYLOAD_MARKER || Buffer.byteLength(adjText, "utf8") >= SHORT_TURN_MAX_UTF8_BYTES) return;
+    openedRootIds.add(cleanTarget.root_id);
+    out.push({ source_target: cleanTarget, byte_budget: CONTINUATION_BYTE_BUDGET, adjacent_turns: 2 });
+  };
+  for (const nextOnly of [true, false] as const) {
+    for (const adjacent of eligibleAdjacent) {
+      for (const rawAdj of adjacent) {
+        if (out.length >= maxCalls) return out;
+        const adj = asPublicRecord(rawAdj);
+        if (adj === undefined || adj.step !== 2) continue;
+        if (nextOnly ? adj.relation !== "next_round_in_session" : adj.relation === "next_round_in_session") continue;
+        tryPushAdj(adj);
+      }
     }
   }
   return out;
@@ -342,6 +366,7 @@ export async function acquirePublicQaPassages(
         input.preferZeroStartUnderBytes ?? 0
       );
   const pointerResponses: unknown[] = [];
+  const shortTurnResponseIndices: number[] = [];
   const openedSlotKeys = new Set<string>();
   const openedSlotRootIds = new Map<string, string>();
   const openedSlotCoverage = new Map<string, OpenedSlotCoverage>();
@@ -352,11 +377,15 @@ export async function acquirePublicQaPassages(
   for (const step of planned) {
     try {
       const response = await input.runOpenPointer!(step.args);
+      const responseIdx = pointerResponses.length;
       pointerResponses.push(response);
       recordOpenedPointerSlot(step.args, response, openedSlotKeys, openedSlotRootIds, openedSlotCoverage);
       if (step.kind === "continue_incomplete") incompleteContinuations += 1;
       else if (step.kind === "open_directory") directoryOpens += 1;
-      else shortTurnExpansions += 1;
+      else {
+        shortTurnExpansions += 1;
+        shortTurnResponseIndices.push(responseIdx);
+      }
     } catch {
       openPointerFailures += 1;
     }
@@ -364,6 +393,7 @@ export async function acquirePublicQaPassages(
   return {
     finalRecall: input.initialRecall,
     pointerResponses,
+    shortTurnResponseIndices,
     openedSlotKeys,
     openedSlotRootIds,
     openedSlotCoverage,
@@ -378,7 +408,7 @@ export async function acquirePublicQaPassages(
   };
 }
 
-function recordOpenedPointerSlot(
+export function recordOpenedPointerSlot(
   args: Record<string, unknown>,
   response: unknown,
   openedSlotKeys: Set<string>,

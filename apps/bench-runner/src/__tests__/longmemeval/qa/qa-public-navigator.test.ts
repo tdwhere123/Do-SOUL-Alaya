@@ -946,4 +946,136 @@ describe("qa-public-navigator", () => {
     expect(excerpts[1]).toContain("speaker=Νίκος]");
     expect(excerpts[1]).toContain("ΟΣΑ και άλλα");
   });
+
+  it("offers Unopened directory lines (D01..) from bridgeResponses to Call 2, opens selected directory_refs as Tier 0, and compacts post-Map", async () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const digestB = `sha256:${"b".repeat(64)}`;
+    const longRelevantAsst = `Assistant: ${"Historical context before key clue. ".repeat(40)}Key target organization is Pacific Marine Reserve. ${"Additional filler prose. ".repeat(30)}`;
+    const longDistractorAsst = `Assistant: ${"Unrelated long assistant essay about gardening techniques and soil chemistry. ".repeat(35)}`;
+    expect(longRelevantAsst.length).toBeGreaterThan(2_000);
+    expect(longRelevantAsst.length).toBeLessThanOrEqual(2_600);
+    expect(longDistractorAsst.length).toBeGreaterThan(2_000);
+
+    const initialRecall = {
+      response_view: "passage",
+      delivery_id: "del-init-dir",
+      items: Array.from({ length: 16 }, (_, i) => ({
+        kind: "source_passage",
+        rank: i + 1,
+        label: `R${String(i + 1).padStart(2, "0")}`,
+        source_time: { kind: "known", at: `2023-05-${String(i + 1).padStart(2, "0")}T10:00:00.000Z` },
+        payload_available: true,
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: `sha256:init-${i + 1}`, source_version: "v1", content_digest: digestA },
+        fragments: [{ start_byte: 0, end_byte: 3000, text: `User: Filler note ${i + 1}.\n${longDistractorAsst}` }],
+        coverage: { covered_intervals: [{ start_byte: 0, end_byte: 3000 }], more_after: false, next_offset: null }
+      }))
+    };
+    const bridgeRecall = {
+      response_view: "passage",
+      delivery_id: "del-bridge-dir",
+      items: [
+        {
+          kind: "source_passage",
+          rank: 1,
+          label: "R01",
+          source_time: { kind: "known", at: "2023-05-20T10:00:00.000Z" },
+          payload_available: true,
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:br-r01", source_version: "v1", content_digest: digestA },
+          fragments: [{ start_byte: 0, end_byte: 60, text: "User: We visited a coastal reserve on Tuesday." }],
+          coverage: { covered_intervals: [{ start_byte: 0, end_byte: 60 }], more_after: false, next_offset: null }
+        }
+      ],
+      directory: [
+        {
+          kind: "directory_statement",
+          label: "R32",
+          date: "2023-05-21",
+          line: "Talked about Pacific Marine Sanctuary.",
+          in_pool: false
+        }
+      ]
+    };
+
+    const openedLabels: string[] = [];
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      openedLabels.push(`${String(args.delivery_id)}:${String(args.label)}`);
+      if (args.delivery_id === "del-bridge-dir" && args.label === "R32") {
+        return {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:dir-r32-root", source_version: "v1", content_digest: digestB },
+          content: {
+            content: `User: Tell me about the sanctuary.\n${longRelevantAsst}`,
+            span: { content_start: 0, content_end: 2400, content_complete: true },
+            source_time: { kind: "known", at: "2023-05-21T10:00:00.000Z" }
+          }
+        };
+      }
+      return {
+        object_kind: "source_evidence",
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: `sha256:ptr-${String(args.label)}`, source_version: "v1", content_digest: digestA },
+        content: { content: "User: Short opened turn.", span: { content_start: 0, content_end: 24, content_complete: true } }
+      };
+    });
+
+    let call2UserPrompt = "";
+    let mapSawUncompactedDistractor = false;
+    const chat = vi.fn(async (system: string, user: string) => {
+      if (system.includes("bridge_queries")) {
+        return JSON.stringify({
+          question_time_intervals: [],
+          evidence_conditions: [],
+          bridge_queries: ["coastal habitat trip"],
+          directory_labels: [],
+          objective_kind: "open_qa",
+          identity_sort: "entity"
+        });
+      }
+      if (user.includes("Candidate spans:")) {
+        call2UserPrompt = user;
+        return JSON.stringify({ observations: [], directory_refs: ["D01"] });
+      }
+      if (user.includes("Memory batch:")) {
+        if (user.includes("Unrelated long assistant essay about gardening techniques and soil chemistry.")) {
+          mapSawUncompactedDistractor = true;
+        }
+        const hits: { handle: string; quote: string; reason: string }[] = [];
+        for (const m of user.matchAll(/\[(B\d+)\s*\|[^\]]*\]\n([^\n]+(?:\nAssistant:[^\n]+)?)/gu)) {
+          if (m[2]!.includes("Pacific Marine Reserve")) {
+            hits.push({ handle: m[1]!, quote: "Key target organization is Pacific Marine Reserve.", reason: "target org" });
+          } else if (m[2]!.includes("Filler note 5.") || m[2]!.includes("Filler note 6.") || m[2]!.includes("Filler note 7.")) {
+            hits.push({ handle: m[1]!, quote: "", reason: "unquoted distractor check" });
+          }
+        }
+        return JSON.stringify({ hits });
+      }
+      return JSON.stringify({});
+    });
+
+    const nav = await runPublicQaNavigation({
+      question: "Which reserve did Elena visit?",
+      questionDate: "2023-06-01T00:00:00.000Z",
+      chat,
+      runRecall: vi.fn(async (args: Record<string, unknown>) => {
+        if (args.query === "coastal habitat trip") return bridgeRecall;
+        return initialRecall;
+      }),
+      runOpenPointer
+    });
+
+    expect(call2UserPrompt).toContain("Unopened directory lines:");
+    expect(call2UserPrompt).toContain("[D01 | date=2023-05-21] Talked about Pacific Marine Sanctuary.");
+    expect(openedLabels).toContain("del-bridge-dir:R32");
+    expect(mapSawUncompactedDistractor).toBe(true);
+    expect(nav.mapInvoked).toBe(true);
+    const r32 = nav.distilledPassages.find((p) => p.objectId === "sha256:dir-r32-root");
+    expect(r32).toBeDefined();
+    expect(r32!.content).toContain("Pacific Marine Reserve");
+    const totalDistilledChars = nav.distilledPassages.reduce((s, p) => s + p.content.length, 0);
+    expect(totalDistilledChars).toBeLessThanOrEqual(28_000);
+    // Unquoted rank>4 distractor is compacted post-Map while Tier-0 R32 (>2000 chars) stays unclipped
+    const keptDistractor = nav.distilledPassages.find((p) => p.objectId === "sha256:init-6");
+    expect(keptDistractor).toBeDefined();
+    expect(keptDistractor!.content).toContain("\n[...]\n");
+    expect(nav.pinnedExcerpts.some((line) => line.includes("Pacific Marine Reserve"))).toBe(true);
+  });
 });

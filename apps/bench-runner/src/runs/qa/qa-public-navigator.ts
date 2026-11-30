@@ -1,41 +1,31 @@
 import {
-  CallerObservationProposalSchema,
-  CallerQueryCoordinatesSchema,
-  CallerTaskEvidenceRequestSchema,
-  type CallerObservationProposal,
-  type CallerQueryCoordinates,
-  type CallerTaskEvidenceRequest,
-  type ObservationIdentitySort,
-  type TaskObjective
+  CallerObservationProposalSchema, CallerQueryCoordinatesSchema, CallerTaskEvidenceRequestSchema,
+  type CallerObservationProposal, type CallerQueryCoordinates, type CallerTaskEvidenceRequest,
+  type ObservationIdentitySort, type TaskObjective
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import { convergeQaCandidates } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import {
-  buildPostMergePinnedExcerpts,
-  collectCandidateSpanMenu,
-  mergeTopAnchorsWithMapHits,
-  surfaceTokenSet,
-  type CandidateSpanMenuEntry
+  buildPostMergePinnedExcerpts, collectCandidateSpanMenu, collectUnopenedDirectoryMenu,
+  compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, surfaceTokenSet,
+  type CandidateSpanMenuEntry, type UnopenedDirectoryMenuEntry
 } from "./qa-navigator-pack.js";
 import {
-  acquirePublicQaPassages,
-  collectZeroPrefixCoveredRootIds,
-  planAdjacentFrontierContinuations,
-  type OpenedSlotCoverage,
-  type PublicQaAcquisitionResult,
-  type PublicQaAcquisitionStats
+  acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, planAdjacentFrontierContinuations, recordOpenedPointerSlot,
+  type OpenedSlotCoverage, type PublicQaAcquisitionStats
 } from "./qa-public-acquisition.js";
-import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
+import { asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
+const DIRECTORY_REF_RE = /^D\d{2,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
 const MAX_TASK_EVIDENCE_OBSERVATION_STEPS = 4;
-const MAX_BRIDGE_QUERIES = 3;
+const MAX_BRIDGE_QUERIES = 4;
 const MAX_DIRECTORY_LABELS = 4;
-const MAX_OPEN_POINTER_TOTAL = 18;
+const MAX_OPEN_POINTER_TOTAL = 20;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
 const CORPUS_DATE_SLACK_MS = 14 * 86_400_000;
 const COORDINATE_PLANNER_SYSTEM = [
@@ -43,15 +33,15 @@ const COORDINATE_PLANNER_SYSTEM = [
   "Return ONE JSON object only with this exact schema:",
   '{"question_time_intervals":[],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot"}',
   "1. question_time_intervals: DEFAULT TO []. Emit [{\"start\":\"YYYY-MM-DD\",\"end\":\"YYYY-MM-DD\"}] ONLY when Question restricts a recent relative conversation window anchored to Current date (e.g. past N days/weeks/months, last week/month; widen by +-3 days). NEVER emit intervals for open-ended 'When/Where/How many...' questions or historical years/months recounted in later conversations.",
-  "2. bridge_queries (0..3 concise search queries, <=10 words each): Use singular base nouns and natural conversational verbs—NEVER meta-words ('list', 'count', 'order', 'how many') or calendar month names that live in timestamps. (a) If an initial snippet links Question to an unnamed or indirect referent (e.g. unnamed origin, place, organization, title, or person), query `<subject> <intermediate referent>` to retrieve the second hop. (b) If Question counts, sums, orders, or lists instances of a category across sessions, emit 1-3 complementary queries using singular category nouns, concrete subtypes, and completion/schedule phrasing.",
+  "2. bridge_queries (1..4 complementary search queries, <=10 words each): Combine the queried person's name (when named) with concrete first-person conversational words a speaker actually says in chat. NEVER echo abstract analytical labels from Question ('status', 'situation', 'background', 'activity', 'category', 'count', 'list', 'events', 'items', 'order', 'how many') or calendar month names that live in timestamps. (a) When initial snippets mention an indirect or unnamed referent (origin, place, organization, work, or person), emit a second-hop `<subject> <unnamed referent>` query. (b) Translate any abstract category or multi-item question into 2..4 distinct everyday life, object, or action angles (singular base nouns and everyday verbs) so separate sessions surface.",
   "3. directory_labels (0..4 labels like R25 or R06): Select Directory labels not yet in pool, or Initial snippet labels whose adjacent turns in the same session likely contain the missing detail.",
   "4. evidence_conditions (0..2 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 short anchor words."
 ].join("\n");
 const PROPOSAL_GROUNDING_SYSTEM = [
-  "Select candidate span handles [C01..Ck] that mention candidate instances, facts, schedule slots, quantities, updates, or holder attributions relevant to Question.",
+  "Select candidate span handles [C01..Ck] that mention candidate instances, facts, schedule slots, quantities, updates, or holder attributions relevant to Question, plus unopened directory refs [D01..Dm] when relevant.",
   "Return ONE JSON object only:",
-  '{"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","entity_slug":string}]}',
-  "Include only refs present in Candidate spans (up to 12). Set subject_match='false' when the statement belongs only to another person/speaker, and realization_state='planned_or_hypothetical' for unexecuted plans. Keep entity_slug lowercase alphanumeric (e.g. item_a) when distinct identity is clear, else empty string."
+  '{"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","entity_slug":string}],"directory_refs":[string]}',
+  "Include only refs present in Candidate spans (up to 12). Set subject_match='false' when the statement belongs only to another person/speaker, and realization_state='planned_or_hypothetical' for unexecuted plans. Keep entity_slug lowercase alphanumeric (e.g. item_a) when distinct identity is clear, else empty string. Also emit directory_refs (0..4 D<m> refs from Unopened directory lines, or [] when none) whose directory statement directly or indirectly bears on Question (such as specific titles, works, organizations, or attributes not yet in Candidate spans)."
 ].join("\n");
 
 export interface NavigationPlan {
@@ -227,8 +217,12 @@ export async function planPublicRecallNavigation(input: Readonly<{
 }
 
 async function buildTaskEvidenceProposals(input: Readonly<{
-  question: string; questionDate: string; plan: NavigationPlan; menu: readonly CandidateSpanMenuEntry[]; chat: QaChatFn;
-}>): Promise<{ readonly request: CallerTaskEvidenceRequest; readonly status: "ok" | "empty" | "fallback"; readonly count: number }> {
+  question: string; questionDate: string; plan: NavigationPlan;
+  menu: readonly CandidateSpanMenuEntry[]; dirMenu: readonly UnopenedDirectoryMenuEntry[]; chat: QaChatFn;
+}>): Promise<{
+  readonly request: CallerTaskEvidenceRequest; readonly status: "ok" | "empty" | "fallback";
+  readonly count: number; readonly directoryRefs: readonly string[];
+}> {
   const baseContract = {
     objective: input.plan.objective,
     ...(input.plan.identitySort === undefined ? {} : { identity_sort: input.plan.identitySort })
@@ -236,17 +230,25 @@ async function buildTaskEvidenceProposals(input: Readonly<{
   const fallback = (status: "empty" | "fallback") => ({
     request: CallerTaskEvidenceRequestSchema.parse({
       mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: baseContract
-    }), status, count: 0
+    }), status, count: 0, directoryRefs: [] as readonly string[]
   });
-  if (input.menu.length === 0) return fallback("empty");
+  if (input.menu.length === 0 && input.dirMenu.length === 0) return fallback("empty");
   const byRef = new Map(input.menu.map((m) => [m.ref, m]));
-  const menuText = input.menu.map((m) => `[${m.ref}] "${m.text.replace(/\s+/gu, " ").trim()}"`).join("\n");
+  const dirByRef = new Map(input.dirMenu.map((d) => [d.ref, d]));
+  const menuText = input.menu.length > 0
+    ? input.menu.map((m) => `[${m.ref}] "${m.text.replace(/\s+/gu, " ").trim()}"`).join("\n")
+    : "(none)";
+  const dirSection = input.dirMenu.length > 0
+    ? `\n\nUnopened directory lines:\n${input.dirMenu.map((d) => `[${d.ref}${d.date ? ` | date=${d.date}` : ""}] ${d.line.replace(/\s+/gu, " ").trim().slice(0, 200)}`).join("\n")}`
+    : "";
   try {
-    const raw = await input.chat(PROPOSAL_GROUNDING_SYSTEM, `Current date: ${input.questionDate}\nQuestion: ${input.question}\n\nCandidate spans:\n${menuText}`);
+    const raw = await input.chat(PROPOSAL_GROUNDING_SYSTEM, `Current date: ${input.questionDate}\nQuestion: ${input.question}\n\nCandidate spans:\n${menuText}${dirSection}`);
     const parsed = parseJsonLenient(raw);
-    if (parsed === undefined || !Array.isArray(parsed.observations)) return fallback("fallback");
+    if (parsed === undefined || (!Array.isArray(parsed.observations) && !Array.isArray(parsed.directory_refs))) {
+      return fallback("fallback");
+    }
     const proposals: CallerObservationProposal[] = [], seenRefs = new Set<string>();
-    for (const rawObs of parsed.observations.slice(0, 12)) {
+    for (const rawObs of Array.isArray(parsed.observations) ? parsed.observations.slice(0, 12) : []) {
       const obs = asPublicRecord(rawObs);
       const ref = typeof obs?.ref === "string" ? obs.ref.trim().toUpperCase() : "";
       const target = byRef.get(ref);
@@ -267,81 +269,121 @@ async function buildTaskEvidenceProposals(input: Readonly<{
       });
       if (cand.success) proposals.push(cand.data);
     }
+    const directoryRefs: string[] = [], seenDirRefs = new Set<string>();
+    for (const rawRef of Array.isArray(parsed.directory_refs) ? parsed.directory_refs : []) {
+      if (typeof rawRef !== "string") continue;
+      const ref = rawRef.trim().toUpperCase();
+      if (!DIRECTORY_REF_RE.test(ref) || !dirByRef.has(ref) || seenDirRefs.has(ref)) continue;
+      seenDirRefs.add(ref);
+      directoryRefs.push(ref);
+      if (directoryRefs.length >= MAX_DIRECTORY_LABELS) break;
+    }
     return {
       request: CallerTaskEvidenceRequestSchema.parse({
         mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: baseContract,
         ...(proposals.length === 0 ? {} : { observation_proposals: proposals })
       }),
       status: proposals.length > 0 ? "ok" : "empty",
-      count: proposals.length
+      count: proposals.length,
+      directoryRefs
     };
   } catch {
     return fallback("fallback");
   }
 }
 
+interface HybridPointerAcquisitionState {
+  readonly pointerResponses: unknown[];
+  readonly initialShortTurnIndices: readonly number[];
+  readonly stats: {
+    openPointerAttempts: number; openPointerCalls: number; openPointerFailures: number;
+    incompleteContinuations: number; directoryOpens: number; shortTurnExpansions: number;
+  };
+  readonly openedSlotKeys: Set<string>;
+  readonly openedSlotRootIds: Map<string, string>;
+  readonly openedSlotCoverage: Map<string, OpenedSlotCoverage>;
+}
+
 async function acquireHybridPointers(input: Readonly<{
   question: string; initialRecall: unknown; directoryLabels: readonly string[];
   bridgeQueries: readonly string[]; bridgeResponses: readonly unknown[];
-  runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
-}>): Promise<{
-  readonly pointerResponses: unknown[]; readonly stats: PublicQaAcquisitionStats;
-  readonly openedSlotKeys: ReadonlySet<string>; readonly openedSlotRootIds: ReadonlyMap<string, string>;
-  readonly openedSlotCoverage: ReadonlyMap<string, OpenedSlotCoverage>;
-}> {
-  const openFullPointer = async (args: Record<string, unknown>) =>
-    input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
-  const openedSlotKeys = new Set<string>();
-  const openedSlotRootIds = new Map<string, string>();
-  const openedSlotCoverage = new Map<string, OpenedSlotCoverage>();
-  const mergeOpenedSlots = (acq: PublicQaAcquisitionResult): void => {
+  openFullPointer: (args: Record<string, unknown>) => Promise<unknown>;
+}>): Promise<HybridPointerAcquisitionState> {
+  const openedSlotKeys = new Set<string>(), openedSlotRootIds = new Map<string, string>(), openedSlotCoverage = new Map<string, OpenedSlotCoverage>();
+  const pointerResponses: unknown[] = [];
+  const stats = { openPointerAttempts: 0, openPointerCalls: 0, openPointerFailures: 0, incompleteContinuations: 0, directoryOpens: 0, shortTurnExpansions: 0 };
+  const mergeAcq = (acq: Awaited<ReturnType<typeof acquirePublicQaPassages>>): void => {
     for (const key of acq.openedSlotKeys) openedSlotKeys.add(key);
     for (const [key, rootId] of acq.openedSlotRootIds) openedSlotRootIds.set(key, rootId);
     for (const [key, cov] of acq.openedSlotCoverage) openedSlotCoverage.set(key, cov);
+    pointerResponses.push(...acq.pointerResponses);
+    stats.openPointerAttempts += acq.stats.openPointerAttempts;
+    stats.openPointerCalls += acq.stats.openPointerCalls;
+    stats.openPointerFailures += acq.stats.openPointerFailures;
+    stats.incompleteContinuations += acq.stats.incompleteContinuations;
+    stats.directoryOpens += acq.stats.directoryOpens;
+    stats.shortTurnExpansions += acq.stats.shortTurnExpansions;
   };
   const initialAcq = await acquirePublicQaPassages({
     question: input.question, initialRecall: input.initialRecall,
     preferredDirectoryLabels: input.directoryLabels, preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
-    maxOpenPointerCalls: 10, runOpenPointer: openFullPointer
+    maxOpenPointerCalls: 9, runOpenPointer: input.openFullPointer
   });
-  mergeOpenedSlots(initialAcq);
-  const pointerResponses = [...initialAcq.pointerResponses];
-  let { openPointerAttempts, openPointerCalls, openPointerFailures, incompleteContinuations, directoryOpens, shortTurnExpansions } = initialAcq.stats;
+  mergeAcq(initialAcq);
   for (const [idx, br] of input.bridgeResponses.entries()) {
-    const rem = MAX_OPEN_POINTER_TOTAL - openPointerAttempts;
+    const rem = MAX_OPEN_POINTER_TOTAL - 6 - stats.openPointerAttempts;
     if (rem <= 0) break;
-    const brAcq = await acquirePublicQaPassages({
+    mergeAcq(await acquirePublicQaPassages({
       question: `${input.question} ${input.bridgeQueries[idx] ?? ""}`, initialRecall: br,
       preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
-      maxOpenPointerCalls: Math.min(2, rem), runOpenPointer: openFullPointer
-    });
-    mergeOpenedSlots(brAcq);
-    pointerResponses.push(...brAcq.pointerResponses);
-    openPointerAttempts += brAcq.stats.openPointerAttempts;
-    openPointerCalls += brAcq.stats.openPointerCalls;
-    openPointerFailures += brAcq.stats.openPointerFailures;
-    incompleteContinuations += brAcq.stats.incompleteContinuations;
-    directoryOpens += brAcq.stats.directoryOpens;
-    shortTurnExpansions += brAcq.stats.shortTurnExpansions;
+      maxOpenPointerCalls: Math.min(2, rem), runOpenPointer: input.openFullPointer
+    }));
   }
-  const openedRootIds = collectZeroPrefixCoveredRootIds(pointerResponses, openedSlotRootIds, openedSlotCoverage);
-  const remFrontier = MAX_OPEN_POINTER_TOTAL - openPointerAttempts;
+  return { pointerResponses, initialShortTurnIndices: initialAcq.shortTurnResponseIndices ?? [], openedSlotKeys, openedSlotRootIds, openedSlotCoverage, stats };
+}
+
+async function openPostBridgeDirectoriesAndFrontier(
+  pointerAcq: HybridPointerAcquisitionState,
+  selectedDirRefs: readonly string[],
+  dirMenu: readonly UnopenedDirectoryMenuEntry[],
+  openFullPointer: (args: Record<string, unknown>) => Promise<unknown>
+): Promise<ReadonlySet<string>> {
+  const dirByRef = new Map(dirMenu.map((d) => [d.ref, d]));
+  const postBridgeDirRootIds = new Set<string>(), prependedDirResponses: unknown[] = [];
+  const maxDirOpens = Math.min(3, MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts);
+  for (const ref of selectedDirRefs) {
+    if (prependedDirResponses.length >= maxDirOpens || pointerAcq.stats.openPointerAttempts >= MAX_OPEN_POINTER_TOTAL) break;
+    const entry = dirByRef.get(ref);
+    if (entry === undefined) continue;
+    const args = { delivery_id: entry.deliveryId, label: entry.label, byte_budget: 24_576, adjacent_turns: 2 };
+    pointerAcq.stats.openPointerAttempts += 1;
+    try {
+      const resp = await openFullPointer(args);
+      prependedDirResponses.push(resp);
+      pointerAcq.stats.openPointerCalls += 1;
+      pointerAcq.stats.directoryOpens += 1;
+      recordOpenedPointerSlot(args, resp, pointerAcq.openedSlotKeys, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
+      const rootId = pointerAcq.openedSlotRootIds.get(`${entry.deliveryId}:${entry.label}`) ??
+        asPublicRecord(asPublicRecord(resp)?.target)?.root_id ??
+        asPublicRecord(collectOpenPointerRows(resp)[0]?.target)?.root_id;
+      if (typeof rootId === "string" && rootId.length > 0) postBridgeDirRootIds.add(rootId);
+    } catch { pointerAcq.stats.openPointerFailures += 1; }
+  }
+  if (prependedDirResponses.length > 0) pointerAcq.pointerResponses.unshift(...prependedDirResponses);
+  const shiftedPriorityIndices = pointerAcq.initialShortTurnIndices.map((idx) => idx + prependedDirResponses.length);
+  const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
+  const remFrontier = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts;
   if (remFrontier > 0) {
-    for (const frontierArgs of planAdjacentFrontierContinuations(pointerResponses, openedRootIds, Math.min(4, remFrontier))) {
-      openPointerAttempts += 1;
+    for (const frontierArgs of planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(4, remFrontier), shiftedPriorityIndices)) {
+      pointerAcq.stats.openPointerAttempts += 1;
       try {
-        pointerResponses.push(await openFullPointer(frontierArgs));
-        openPointerCalls += 1;
-        shortTurnExpansions += 1;
-      } catch {
-        openPointerFailures += 1;
-      }
+        pointerAcq.pointerResponses.push(await openFullPointer(frontierArgs));
+        pointerAcq.stats.openPointerCalls += 1;
+        pointerAcq.stats.shortTurnExpansions += 1;
+      } catch { pointerAcq.stats.openPointerFailures += 1; }
     }
   }
-  return {
-    pointerResponses, openedSlotKeys, openedSlotRootIds, openedSlotCoverage,
-    stats: { openPointerAttempts, openPointerCalls, openPointerFailures, incompleteContinuations, directoryOpens, shortTurnExpansions }
-  };
+  return postBridgeDirRootIds;
 }
 
 function collectAdmittedObjectKeys(
@@ -374,15 +416,21 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       includeIssuedSpans: true, ...(plan.queryCoordinates === undefined ? {} : { queryCoordinates: plan.queryCoordinates })
     })));
   }
+  const openFullPointer = async (args: Record<string, unknown>) =>
+    input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
   const pointerAcq = await acquireHybridPointers({
     question: input.question, initialRecall, directoryLabels: plan.directoryLabels,
-    bridgeQueries, bridgeResponses, runOpenPointer: input.runOpenPointer
+    bridgeQueries, bridgeResponses, openFullPointer
   });
   const focusTokens = surfaceTokenSet([input.question, ...bridgeQueries].join(" "));
   const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens);
+  const dirMenu = collectUnopenedDirectoryMenu([initialRecall, ...bridgeResponses], pointerAcq.openedSlotKeys);
   const proposed = await buildTaskEvidenceProposals({
-    question: input.question, questionDate: input.questionDate, plan, menu, chat: input.chat
+    question: input.question, questionDate: input.questionDate, plan, menu, dirMenu, chat: input.chat
   });
+  const postBridgeDirRootIds = await openPostBridgeDirectoriesAndFrontier(
+    pointerAcq, proposed.directoryRefs, dirMenu, openFullPointer
+  );
   const finalQueryCoordinates = plan.queryCoordinates?.question_time !== undefined
     ? { question_time: plan.queryCoordinates.question_time }
     : undefined;
@@ -405,20 +453,27 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     }));
   }
 
+  const admittedRootIds = new Set([
+    ...collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds),
+    ...postBridgeDirRootIds
+  ]);
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
-    admittedRootIds: collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds),
+    admittedRootIds,
     openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,
     ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-    maxPackedPassages: 56, passageCharBudget: 44_000
+    maxPackedPassages: 60
   });
   const totalPackedChars = packed.passages.reduce((sum, item) => sum + item.content.length, 0);
   const converged = packed.passages.length > 16 || totalPackedChars > 18_000
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
     : { candidates: packed.passages, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
-  const distilledPassages = converged.mapInvoked
+  const rawDistilledPassages = converged.mapInvoked
     ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages, converged.matchedQuotes)
     : [...packed.passages];
+  const distilledPassages = compactPostMapDistilledPassages(
+    rawDistilledPassages, packed.tierByObjectId, converged.matchedQuotes, 28_000
+  );
   const pinnedExcerpts = converged.mapInvoked
     ? buildPostMergePinnedExcerpts(distilledPassages, converged.matchedQuotes, input.questionDate)
     : [];

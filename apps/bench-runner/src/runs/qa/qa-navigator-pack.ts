@@ -3,10 +3,12 @@ import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
 import { extractVerbatimTurnSlice, formatPinnedExcerptLine, locateVerbatimQuoteSpan, type ConvergeQaMatchedQuote } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
-import { asPublicRecord } from "./qa-public-recall.js";
+import { asPublicRecord, collectDirectoryRows } from "./qa-public-recall.js";
+import { compactLowerTierDistractors } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_SPAN_MENU = 24;
+const MAX_DIRECTORY_MENU = 24;
 export const TOP_TIER_ANCHOR_PASSAGES = 4;
 export const MAX_DISTILLED_UNION_PASSAGES = 32;
 export const MAX_DISTILLED_UNION_CHARS = 34_000;
@@ -353,6 +355,70 @@ export function mergeTopAnchorsWithMapHits(
     addCandidate(cand, bounded);
   }
   return out;
+}
+
+export interface UnopenedDirectoryMenuEntry {
+  readonly ref: string;
+  readonly deliveryId: string;
+  readonly label: string;
+  readonly date?: string;
+  readonly line: string;
+}
+
+/** Collects up to 24 unique unopened out-of-pool directory lines across initial and bridge recall pages (`D01..D24`). */
+export function collectUnopenedDirectoryMenu(
+  recalls: readonly unknown[],
+  openedSlotKeys: ReadonlySet<string>
+): readonly UnopenedDirectoryMenuEntry[] {
+  const seenSlots = new Set<string>();
+  const out: UnopenedDirectoryMenuEntry[] = [];
+  for (const recall of recalls) {
+    const rec = asPublicRecord(recall);
+    const deliveryId = typeof rec?.delivery_id === "string" && rec.delivery_id.length > 0 ? rec.delivery_id : undefined;
+    if (deliveryId === undefined) continue;
+    for (const entry of collectDirectoryRows(recall)) {
+      if (out.length >= MAX_DIRECTORY_MENU) return out;
+      const label = typeof entry.label === "string" && RECALL_LABEL_RE.test(entry.label) ? entry.label : undefined;
+      const line = typeof entry.line === "string" ? entry.line.trim() : "";
+      if (label === undefined || line.length === 0 || entry.in_pool === true) continue;
+      const slotKey = `${deliveryId}:${label}`;
+      if (openedSlotKeys.has(slotKey) || seenSlots.has(slotKey)) continue;
+      seenSlots.add(slotKey);
+      const date = typeof entry.date === "string" && entry.date.trim().length > 0 ? entry.date.trim().slice(0, 10) : undefined;
+      out.push({ ref: `D${String(out.length + 1).padStart(2, "0")}`, deliveryId, label, ...(date === undefined ? {} : { date }), line });
+    }
+  }
+  return out;
+}
+
+/** Promotes Map-quoted candidates to tier 0 and compacts lower-tier distractors post-Map while keeping origin links. */
+export function compactPostMapDistilledPassages(
+  rawDistilledPassages: readonly QaDeliveredCandidate[],
+  baseTierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
+  matchedQuotes: readonly ConvergeQaMatchedQuote[],
+  charBudget = 28_000
+): QaDeliveredCandidate[] {
+  const postMapTierMap = new Map<string, 0 | 1 | 2>(baseTierByObjectId);
+  for (const q of matchedQuotes) {
+    postMapTierMap.set(q.objectId, 0);
+  }
+  const compacted = compactLowerTierDistractors(rawDistilledPassages, postMapTierMap, charBudget);
+  const rawSet = new Set(rawDistilledPassages);
+  let rawIdx = 0;
+  for (const item of compacted) {
+    if (rawSet.has(item)) {
+      while (rawIdx < rawDistilledPassages.length && rawDistilledPassages[rawIdx] !== item) rawIdx += 1;
+      rawIdx += 1;
+      continue;
+    }
+    while (rawIdx < rawDistilledPassages.length && rawDistilledPassages[rawIdx]!.objectId !== item.objectId) rawIdx += 1;
+    const rawItem = rawDistilledPassages[rawIdx];
+    if (rawItem !== undefined) {
+      BOUNDED_ORIGIN.set(item, BOUNDED_ORIGIN.get(rawItem) ?? rawItem);
+      rawIdx += 1;
+    }
+  }
+  return compacted;
 }
 
 /**

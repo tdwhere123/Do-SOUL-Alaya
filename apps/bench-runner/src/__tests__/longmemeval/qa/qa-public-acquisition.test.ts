@@ -527,4 +527,74 @@ describe("qa-public-acquisition", () => {
     expect(covered.has("root-zero-prefix")).toBe(true);
     expect(covered.has("root-slot-zero")).toBe(true);
   });
+
+  it("prioritizes expand_short_turn anchors first and walks step-2 next_round_in_session breadth-first before prev_round_in_session", async () => {
+    const digest = `sha256:${"e".repeat(64)}`;
+    const recall = {
+      response_view: "passage",
+      delivery_id: "del-prio",
+      items: [
+        {
+          kind: "source_passage",
+          label: "R01",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 24, text: "User: R01 short prompt." }],
+          coverage: { more_after: false, next_offset: null }
+        },
+        {
+          kind: "source_passage",
+          label: "R02",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 24, text: "User: R02 short prompt." }],
+          coverage: { more_after: false, next_offset: null }
+        }
+      ],
+      directory: [
+        {
+          kind: "directory_statement",
+          label: "R25",
+          line: "R25 directory match about prompt.",
+          in_pool: false
+        }
+      ]
+    };
+    const acquired = await acquirePublicQaPassages({
+      question: "What happened after the prompt?",
+      initialRecall: recall,
+      preferredDirectoryLabels: ["R25"],
+      runOpenPointer: async (args) => {
+        const label = String(args.label);
+        if (label === "R25") {
+          return {
+            target: { root_kind: "source_record", root_id: "root-r25", source_version: "v1", content_digest: digest },
+            content: { content: "Short R25 directory turn.", span: { content_start: 0, content_end: 25, content_complete: true } },
+            adjacent_context: [
+              { relation: "prev_round_in_session", step: 2, target: { root_kind: "source_record", root_id: "root-r25-prev", source_version: "v1", content_digest: digest }, content: "R25 prev2." },
+              { relation: "next_round_in_session", step: 2, target: { root_kind: "source_record", root_id: "root-r25-next", source_version: "v1", content_digest: digest }, content: "R25 next2." }
+            ]
+          };
+        }
+        return {
+          target: { root_kind: "source_record", root_id: `root-${label.toLowerCase()}`, source_version: "v1", content_digest: digest },
+          content: { content: `Short ${label} turn.`, span: { content_start: 0, content_end: 15, content_complete: true } },
+          adjacent_context: [
+            { relation: "prev_round_in_session", step: 2, target: { root_kind: "source_record", root_id: `root-${label.toLowerCase()}-prev2`, source_version: "v1", content_digest: digest }, content: `${label} prev2.` },
+            { relation: "next_round_in_session", step: 2, target: { root_kind: "source_record", root_id: `root-${label.toLowerCase()}-next2`, source_version: "v1", content_digest: digest }, content: `${label} next2.` }
+          ]
+        };
+      }
+    });
+    // pointerResponses[0] is R25 directory open; [1], [2] are shortTurn expansions R01, R02
+    expect(acquired.shortTurnResponseIndices).toEqual([1, 2]);
+    const frontier = planAdjacentFrontierContinuations(
+      acquired.pointerResponses,
+      new Set(["root-r25", "root-r01", "root-r02"]),
+      2,
+      acquired.shortTurnResponseIndices
+    );
+    expect(frontier.map((c) => (c.source_target as { root_id: string }).root_id)).toEqual([
+      "root-r01-next2",
+      "root-r02-next2"
+    ]);
+  });
 });

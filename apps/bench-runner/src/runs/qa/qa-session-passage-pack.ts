@@ -226,7 +226,7 @@ function stagePassagesForPacking(
     let initialTier2 = 0;
     for (const item of initialRows) {
       if (isAdmittedRow(item)) take(item, 2);
-      else if (initialTier2 < 12) { take(item, 2); initialTier2 += 1; }
+      else if (initialTier2 < 18 && take(item, 2)) initialTier2 += 1;
     }
     for (const item of deferredUnpinned) acceptEntry(item, 2);
   } else {

@@ -1160,12 +1160,13 @@ describe("chunked map-reduce reader", () => {
     expect(selectReaderCalculationDisclosure(openRecall)).toBeUndefined();
     expect(selectReaderCalculationDisclosure(closedRecall)).toBeDefined();
 
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"qualifying_operands":');
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("Polar counter-attribution");
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("exclusively to another person");
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("non-exclusive activity");
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("latest-dated");
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("relative anchor expression");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"memory_scan":');
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('"distinct_items"');
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('"premise_checks"');
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("is_polar_yes_no");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("singular_exclusive_object");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("is_third_person_named_subject");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("exclusive_other_person_counter_evidence");
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Plesiosaur|\bACL\b/u);
     expect(extractReaderFinalAnswer(JSON.stringify({
       qualifying_operands: [{ operand: "Tuesday", status: "qualifying", source: "Memory 1" }],
@@ -1310,5 +1311,100 @@ describe("chunked map-reduce reader", () => {
     expect(postMerged).toHaveLength(1);
     expect(postMerged[0]).toContain("speaker=Alice]");
     expect(postMerged[0]).not.toContain("speaker=Bob]");
+  });
+
+  it("enforces deterministic premise_checks accountability and polar exclusive counter-attribution in extractReaderFinalAnswer", () => {
+    // 1. Forces abstention when is_third_person_named_subject=true has mismatched queried_person vs attested_holders even if must_abstain=false
+    const mismatch = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "adopted a child",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Melanie",
+          attested_holders: ["Caroline"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Caroline adopted a child."
+      }),
+      "When did Melanie adopt a child?"
+    );
+    expect(mismatch).toContain("do not contain information to answer this question");
+
+    // 2. Forces abstention when LLM overwrites queried_person="Anna" + attested_holders=["Anna"] for question about Clara
+    const overwrittenSubject = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "researched agency",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Anna",
+          attested_holders: ["Anna"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Anna researched Horizon Agency."
+      }),
+      "What agency did Clara research?"
+    );
+    expect(overwrittenSubject).toContain("do not contain information to answer this question");
+
+    // 3. Forces abstention on utterance_kind="question_or_reaction_to_other" when non-polar
+    const reactionOnly = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "started ceramics",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Clara",
+          attested_holders: ["Clara"],
+          utterance_kind: "question_or_reaction_to_other",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Clara congratulated Anna."
+      }),
+      "Where did Clara take ceramics?"
+    );
+    expect(reactionOnly).toContain("do not contain information to answer this question");
+
+    // 4. Overrides false must_abstain=true to "No — ..." on polar singular exclusive counter-evidence
+    const polarOverride = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "painted the sunset canvas",
+          is_polar_yes_no: true,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Marco",
+          attested_holders: ["Elena"],
+          utterance_kind: "asserted_state_or_action",
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Cannot be determined."
+      }),
+      "Did Marco paint the sunset canvas?"
+    );
+    expect(polarOverride).toBe("No — Elena (painted the sunset canvas).");
+
+    // 5. Filters out assistant suggestions and unexecuted plans in distinct_items fallback
+    const distinctFallback = extractReaderFinalAnswer(
+      JSON.stringify({
+        distinct_items: [
+          { item: "Assistant yoga plan", is_assistant_suggestion: true, is_unexecuted_plan_or_missed: false },
+          { item: "Missed pottery class", is_assistant_suggestion: false, is_unexecuted_plan_or_missed: true },
+          { item: "Watercolor sketchbook", is_assistant_suggestion: false, is_unexecuted_plan_or_missed: false }
+        ]
+      }),
+      "What items did I use?"
+    );
+    expect(distinctFallback).toBe("Watercolor sketchbook");
   });
 });

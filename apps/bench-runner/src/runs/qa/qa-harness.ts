@@ -24,21 +24,10 @@ import {
   type QaContextExposure
 } from "./qa-answer-context.js";
 import { buildDistilledQaAnswerContext } from "./qa-chunked-reader.js";
+import { ANSWER_SYSTEM_UNIVERSAL, extractReaderFinalAnswer } from "./qa-reader-ledger.js";
 import { normalizePublicQaPassages } from "./qa-session-passage-pack.js";
 
-/**
- * Fixed, label-blind, language-agnostic reader. Receives only the question and
- * public recall evidence; does not branch on questionType / category / abstention.
- */
-export const ANSWER_SYSTEM_UNIVERSAL = [
-  "Answer the user's question using ONLY the provided [Memory 1..K] passages, [Pinned Verbatim Excerpts], [Member Index], and [Public calculation].",
-  "Reply in the same language as the question. NEVER echo the question. Return ONE JSON object only:",
-  '{"qualifying_operands":[{"operand":string,"status":"qualifying"|"excluded_future_or_missed"|"excluded_out_of_window"|"excluded_other_person"|"duplicate_same_item","source":string}],"reasoning_and_math":string,"premise_checks":[{"queried_premise":string,"queried_person":string,"witnessed_referent":string,"status":"attested_same_referent"|"entailed_cross_memory_join"|"other_person_only"|"split_across_referents"|"unattested"}],"must_abstain":boolean,"final_answer":string}',
-  "1. Complete scan: Read EVERY [Memory 1] .. [Memory K], [Pinned Verbatim Excerpts], [Member Index], and [Public calculation] from first to last—never skip an earlier or later memory. Emit one atomic `qualifying_operands` entry per candidate item, unnamed or named work/book with a stated measure, recurring weekly activity/class weekday across all sessions, completed trip/hike/outing, project/kit (both finished and started/bought count as `\"qualifying\"` when asked what was worked on or bought), attended ceremony (exclude missed/skipped ones as `\"excluded_future_or_missed\"` without abstaining), hobby linked to the asked action, pet, recipe made, promotional event, emotion, place feature, or verbatim quote. Set `status: \"excluded_future_or_missed\"` for unexecuted plans, missed/skipped events, or assistant-drafted future schedules without completion evidence; `status: \"excluded_out_of_window\"` ONLY when an item is explicitly dated in-text to a month/year outside the asked window (NEVER exclude an item merely because `recorded=` is a later chat date); and `status: \"excluded_other_person\"` for items/habits belonging only to another speaker or Assistant suggestions/advice when asking about the User's own habits or items. A later partial reminder list never cancels another weekday's recurring activity from an earlier memory unless explicitly quit/dropped.",
-  "2. Arithmetic, durations, updates & relative dates: Resolve cross-memory and [Member Index] joins (`status: \"entailed_cross_memory_join\"`, `must_abstain: false`) when one memory mentions an unnamed origin, venue, or category and another supplies its specific proper name or date. Number ONLY `status: \"qualifying\"` operands (1..N) before stating a count; NEVER include `excluded_*` operands in counts, sums, timelines, or `final_answer`. For multi-item totals/measures within requested months, sum ALL qualifying items (named and unnamed) matching those months (`v1 + v2 = Total`, stating both individual values and Total). For \"how many days/weeks/months had X been happening when Y occurred\", compute the exact calendar difference `(D_Y - D_X)` between X's start date `D_X` and Y's occurrence date `D_Y`—never copy a conflicting later self-summary duration from another turn. For 'earliest to latest' order, sort `qualifying` events strictly by ascending `recorded` ISO date YYYY-MM-DD (oldest first, newest last—NEVER sort ascending by `delta_days`). For mutable quantities/states (\"now\" / current count or status), prefer the latest-dated `recorded=` memory (reporting updated approximate milestones such as \"close to N (up from M)\" rather than reverting to M, and entailed post-transition status such as single status after a breakup or single-parenthood with no new partner). For relative weekend offsets anchored to date D (using D's weekday from recorded=), Weekend #1 is the first Saturday–Sunday on or immediately after D, and Weekend #N is 7*(N-1) days after Weekend #1; state BOTH the relative expression anchored to D and the resolved Saturday–Sunday calendar dates. Infer a specific console/device model from exclusive software/games the person actually plays rather than incidental background objects in photos.",
-  "3. Immutable `queried_person`, recommendations & premise checks: Copy `queried_person` verbatim from Question (NEVER overwrite `queried_person` with another speaker) and record who actually owns/underwent/considers the presupposed action/process in `witnessed_referent` (or `\"none\"` when absent). Recommendations/advice (\"What should I...\", \"Suggest...\"): set `must_abstain: false` whenever memories provide the user's preferences, homegrown/owned ingredients, or habits, and ground the recommendation directly in those items (a future suggestion does NOT require a past `witnessed_referent` of that meal/activity). Speaker presupposition abstention: when a non-polar Question presupposes `queried_person` personally underwent, realized, owns, or is considering X, and memories show only another speaker (`witnessed_referent != queried_person`) holds X (even if `queried_person` replied with encouragement or general agreement), you MUST set `status: \"other_person_only\"` and `must_abstain: true`. Conjoined predicates ('What <verb1> AND <verb2>?'): verify each predicate separately (`status: \"split_across_referents\"` or `\"unattested\"` -> `must_abstain: true` when no single referent satisfies all). Polar counter-attribution (Yes/No questions): answer `\"No\"` (`must_abstain: false`) ONLY on explicit negation for `queried_person` (citing `queried_person`'s negated statement) OR when a singular specific object/photo item is attributed exclusively to another person Y != `queried_person` (citing Y); if Question asks generally whether X has ever done a non-exclusive activity while memories only mention Y doing it, set `witnessed_referent: \"none\"` and `must_abstain: true`. Speech quotes: when asked what speaker A says/tells speaker B, include A's exact verbatim quote(s) alongside key points.",
-  "4. Final answer: When `must_abstain: false`, state the direct, specific, complete answer in the question's language (exact proper names, device/model names, counts, individual values + exact sum, chronological earliest-to-latest list, relative anchor expression + resolved calendar dates, or verbatim quote). When `must_abstain: true`, `final_answer` MUST explicitly state in the question's language that the provided memories do not contain enough information to answer this question for the queried person or combined condition."
-].join("\n");
+export { ANSWER_SYSTEM_UNIVERSAL, extractReaderFinalAnswer };
 
 /** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
 const JUDGE_SYSTEM =
@@ -212,8 +201,6 @@ function buildJudgeUser(
   return buildStandardJudgeUser(questionType, question, gold, answer);
 }
 
-const ABSTENTION_PHRASE_RE = /\b(?:cannot|can't|not\s+(?:enough|sufficient|provided|mentioned|available|able|specified)|no\s+(?:information|mention|record|evidence)|unanswerable|unknown|do\s+not\s+(?:contain|provide|have|mention|know)|doesn't\s+(?:provide|mention|state|say)|does\s+not\s+(?:provide|mention|state|say))\b|无法|不能|未提|没有.*信息|不足|不明|情報.*ない|わかりません|no\s+(?:hay|se\s+menciona|dispone)/iu;
-
 function buildAbstentionJudgeUser(question: string, gold: string, answer: string): string {
   return (
     "I will give you an unanswerable question, an explanation, and a response from a model. " +
@@ -294,89 +281,6 @@ export function buildAnswerPrompt(input: Readonly<{ questionDate: string; contex
 export function parseJudgeVerdict(judgeVerdict: string): Readonly<{ correct: boolean | null; evaluatorValidity: "valid" | "empty" | "malformed" }> {
   const evaluatorValidity = judgeVerdict.trim().length === 0 ? "empty" : /\b(?:yes|no)\b/iu.test(judgeVerdict) ? "valid" : "malformed";
   return { correct: evaluatorValidity === "valid" ? judgeIsCorrect(judgeVerdict) : null, evaluatorValidity };
-}
-
-function normalizeEchoText(text: string): string {
-  return text.replace(/\s+/gu, " ").trim().toLowerCase();
-}
-
-function isQuestionEcho(candidateText: string, question: string | undefined): boolean {
-  if (question === undefined) return false;
-  const normQuestion = normalizeEchoText(question);
-  return normQuestion.length > 0 && normalizeEchoText(candidateText) === normQuestion;
-}
-
-function collectOperandTexts(entries: readonly unknown[]): string {
-  const qualifying: string[] = [];
-  const anyOperands: string[] = [];
-  const seenQ = new Set<string>();
-  const seenAny = new Set<string>();
-  for (const entry of entries) {
-    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const rec = entry as Record<string, unknown>;
-    const operand = typeof rec.operand === "string" ? rec.operand.trim() : "";
-    if (operand.length === 0) continue;
-    if (rec.status === "qualifying" && !seenQ.has(operand)) { seenQ.add(operand); qualifying.push(operand); }
-    if (!seenAny.has(operand)) { seenAny.add(operand); anyOperands.push(operand); }
-  }
-  return (qualifying.length > 0 ? qualifying : anyOperands).join(", ");
-}
-
-/** Extract `final_answer` from structured reader JSON, falling back across math, operands, synthesis, items, and memory_scan. */
-export function extractReaderFinalAnswer(rawReply: string, question?: string): string {
-  const trimmed = rawReply.trim();
-  const candidates = [trimmed];
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    candidates.push(trimmed.slice(start, end + 1));
-  }
-  for (const candidate of candidates) {
-    try {
-      const parsed: unknown = JSON.parse(candidate);
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      const record = parsed as Record<string, unknown>;
-      if (record.must_abstain === true) {
-        const ans = typeof record.final_answer === "string" ? record.final_answer.trim() : "";
-        if (ans.length === 0 || isQuestionEcho(ans, question)) {
-          return "The provided memories do not contain sufficient information to answer this question.";
-        }
-        if (!ABSTENTION_PHRASE_RE.test(ans)) {
-          return `The provided memories do not contain information to answer this question (${ans})`;
-        }
-        return ans;
-      }
-      for (const key of ["final_answer", "reasoning", "reasoning_and_math", "synthesis_and_calculation", "joins_and_calendar_math", "reasoning_and_calculations"]) {
-        const text = typeof record[key] === "string" ? record[key].trim() : "";
-        if (text.length > 0 && !isQuestionEcho(text, question)) return text;
-      }
-      if (Array.isArray(record.qualifying_operands)) {
-        const joinedOperands = collectOperandTexts(record.qualifying_operands);
-        if (joinedOperands.length > 0 && !isQuestionEcho(joinedOperands, question)) return joinedOperands;
-      }
-      if (Array.isArray(record.distinct_items)) {
-        const seen = new Set<string>(), items: string[] = [];
-        for (const entry of record.distinct_items) {
-          if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
-          const item = typeof (entry as Record<string, unknown>).item === "string" ? String((entry as Record<string, unknown>).item).trim() : "";
-          if (item.length > 0 && !seen.has(item)) { seen.add(item); items.push(item); }
-        }
-        const joinedItems = items.join(", ");
-        if (joinedItems.length > 0 && !isQuestionEcho(joinedItems, question)) return joinedItems;
-      }
-      if (Array.isArray(record.memory_scan)) {
-        const scanLines = record.memory_scan
-          .filter((entry): entry is string => typeof entry === "string")
-          .map((entry) => entry.replace(/^M\d+(?:\s*\([^)]*\))?\s*:\s*/u, "").trim())
-          .filter((entry) => entry.length > 0);
-        const joinedScan = scanLines.join(" ");
-        if (joinedScan.length > 0 && !isQuestionEcho(joinedScan, question)) return joinedScan;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return rawReply;
 }
 
 /**
