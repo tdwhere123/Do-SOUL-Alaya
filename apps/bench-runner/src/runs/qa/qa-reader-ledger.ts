@@ -35,20 +35,38 @@ const ANSWER_TEXT_KEYS = [
   "reasoning_and_calculations"
 ] as const;
 
+const ALPHA_TOKEN_RE = /^\p{L}+$/u;
+const HAN_CHAR_RE = /\p{Script=Han}/u;
+
 function normTokenSet(text: string): ReadonlySet<string> {
   const out = new Set<string>();
   for (const tok of ftsSurfaceTokens(text.normalize("NFKC").toLowerCase())) {
-    if (tok.text.length >= 2) out.add(tok.text);
+    if (tok.text.length >= 2 || HAN_CHAR_RE.test(tok.text)) out.add(tok.text);
   }
   return out;
+}
+
+function tokensMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!ALPHA_TOKEN_RE.test(a) || !ALPHA_TOKEN_RE.test(b)) return false;
+  const cpA = [...a], cpB = [...b];
+  if (cpA.length < 4 || cpB.length < 4) return false;
+  const need = Math.max(4, Math.min(cpA.length, cpB.length) - 1);
+  for (let i = 0; i < need; i += 1) {
+    if (cpA[i] !== cpB[i]) return false;
+  }
+  return true;
 }
 
 function sharesSurfaceToken(a: string, b: string): boolean {
   const setA = normTokenSet(a);
   if (setA.size === 0) return false;
   const setB = normTokenSet(b);
-  for (const tok of setA) {
-    if (setB.has(tok)) return true;
+  for (const tokA of setA) {
+    if (setB.has(tokA)) return true;
+    for (const tokB of setB) {
+      if (tokensMatch(tokA, tokB)) return true;
+    }
   }
   return false;
 }
@@ -82,6 +100,9 @@ function extractHolders(check: Record<string, unknown>, excludeUserAssistant: bo
 }
 
 function findPolarCounterOverride(checks: readonly Record<string, unknown>[]): string | undefined {
+  if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) {
+    return undefined;
+  }
   for (const check of checks) {
     if (
       check.is_polar_yes_no === true &&

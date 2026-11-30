@@ -171,23 +171,15 @@ function boundQuotedCandidate(
 }
 
 export interface CandidateSpanMenuEntry {
-  readonly ref: string;
-  readonly text: string;
-  readonly deliveryId?: string;
-  readonly label?: string;
-  readonly sourceTarget?: SourceOpenTarget;
-  readonly startByte: number;
-  readonly endByte: number;
-  readonly spanId: string;
+  readonly ref: string; readonly text: string; readonly deliveryId?: string; readonly label?: string;
+  readonly sourceTarget?: SourceOpenTarget; readonly startByte: number; readonly endByte: number; readonly spanId: string;
 }
 
 export const surfaceTokenSet = (text: string): Set<string> =>
   new Set(ftsSurfaceTokens(text.normalize("NFKC").toLowerCase()).map((tok) => tok.text).filter((tok) => tok.length >= 2));
 
 export function collectCandidateSpanMenu(
-  passageRecalls: readonly unknown[],
-  pointerResponses: readonly unknown[],
-  focusTokens: ReadonlySet<string>
+  passageRecalls: readonly unknown[], pointerResponses: readonly unknown[], focusTokens: ReadonlySet<string>
 ): CandidateSpanMenuEntry[] {
   const scored: Array<CandidateSpanMenuEntry & { readonly score: number }> = [];
   const seenSpanIds = new Set<string>();
@@ -224,9 +216,8 @@ export function collectCandidateSpanMenu(
   }
   for (const ptr of pointerResponses) {
     const rec = asPublicRecord(ptr);
-    const collectPointerSlice = (rawTarget: unknown, rawSpan: unknown, rawIssued: unknown): void => {
-      const target = parseCleanSourceTarget(rawTarget);
-      const span = asPublicRecord(rawSpan);
+    const collectSlice = (rawTarget: unknown, rawSpan: unknown, rawIssued: unknown): void => {
+      const target = parseCleanSourceTarget(rawTarget), span = asPublicRecord(rawSpan);
       if (target === undefined || typeof span?.content_start !== "number" || typeof span?.content_end !== "number" || !Array.isArray(rawIssued)) return;
       for (const item of rawIssued) {
         const sp = asPublicRecord(item);
@@ -236,15 +227,14 @@ export function collectCandidateSpanMenu(
       }
     };
     const content = asPublicRecord(rec?.content);
-    collectPointerSlice(rec?.target, content?.span, content?.issued_spans);
+    collectSlice(rec?.target, content?.span, content?.issued_spans);
     for (const rawAdj of Array.isArray(rec?.adjacent_context) ? rec.adjacent_context : []) {
       const adj = asPublicRecord(rawAdj);
-      collectPointerSlice(adj?.target, adj?.span, adj?.issued_spans);
+      collectSlice(adj?.target, adj?.span, adj?.issued_spans);
     }
   }
   return scored.sort((a, b) => b.score - a.score).slice(0, MAX_SPAN_MENU).map(({ score: _s, ...entry }, idx) => ({
-    ...entry,
-    ref: `C${String(idx + 1).padStart(2, "0")}`
+    ...entry, ref: `C${String(idx + 1).padStart(2, "0")}`
   }));
 }
 
@@ -358,67 +348,84 @@ export function mergeTopAnchorsWithMapHits(
 }
 
 export interface UnopenedDirectoryMenuEntry {
-  readonly ref: string;
-  readonly deliveryId: string;
-  readonly label: string;
-  readonly date?: string;
-  readonly line: string;
+  readonly ref: string; readonly deliveryId: string; readonly label: string; readonly date?: string; readonly line: string;
 }
 
-/** Collects up to 24 unique unopened out-of-pool directory lines across initial and bridge recall pages (`D01..D24`). */
+/** Collects up to 24 unique unopened out-of-pool directory lines round-robin across recall pages (`D01..D24`). */
 export function collectUnopenedDirectoryMenu(
-  recalls: readonly unknown[],
-  openedSlotKeys: ReadonlySet<string>
+  recalls: readonly unknown[], openedSlotKeys: ReadonlySet<string>
 ): readonly UnopenedDirectoryMenuEntry[] {
-  const seenSlots = new Set<string>();
-  const out: UnopenedDirectoryMenuEntry[] = [];
+  const queues: Array<Array<Omit<UnopenedDirectoryMenuEntry, "ref">>> = [];
   for (const recall of recalls) {
     const rec = asPublicRecord(recall);
     const deliveryId = typeof rec?.delivery_id === "string" && rec.delivery_id.length > 0 ? rec.delivery_id : undefined;
     if (deliveryId === undefined) continue;
+    const items: Array<Omit<UnopenedDirectoryMenuEntry, "ref">> = [];
     for (const entry of collectDirectoryRows(recall)) {
-      if (out.length >= MAX_DIRECTORY_MENU) return out;
       const label = typeof entry.label === "string" && RECALL_LABEL_RE.test(entry.label) ? entry.label : undefined;
       const line = typeof entry.line === "string" ? entry.line.trim() : "";
       if (label === undefined || line.length === 0 || entry.in_pool === true) continue;
-      const slotKey = `${deliveryId}:${label}`;
-      if (openedSlotKeys.has(slotKey) || seenSlots.has(slotKey)) continue;
-      seenSlots.add(slotKey);
       const date = typeof entry.date === "string" && entry.date.trim().length > 0 ? entry.date.trim().slice(0, 10) : undefined;
-      out.push({ ref: `D${String(out.length + 1).padStart(2, "0")}`, deliveryId, label, ...(date === undefined ? {} : { date }), line });
+      items.push({ deliveryId, label, ...(date === undefined ? {} : { date }), line });
     }
+    if (items.length > 0) queues.push(items);
+  }
+  const seenSlots = new Set<string>(), seenLines = new Set<string>(), out: UnopenedDirectoryMenuEntry[] = [], cursors = queues.map(() => 0);
+  while (out.length < MAX_DIRECTORY_MENU) {
+    let progressed = false;
+    for (let i = 0; i < queues.length && out.length < MAX_DIRECTORY_MENU; i += 1) {
+      const q = queues[i]!;
+      while (cursors[i]! < q.length) {
+        const item = q[cursors[i]!]!;
+        cursors[i] = cursors[i]! + 1;
+        const slotKey = `${item.deliveryId}:${item.label}`, lineKey = `${item.date ?? ""}\0${item.line}`;
+        if (openedSlotKeys.has(slotKey) || seenSlots.has(slotKey) || seenLines.has(lineKey)) continue;
+        seenSlots.add(slotKey); seenLines.add(lineKey);
+        out.push({ ref: `D${String(out.length + 1).padStart(2, "0")}`, ...item });
+        progressed = true;
+        break;
+      }
+    }
+    if (!progressed) break;
   }
   return out;
 }
 
-/** Promotes Map-quoted candidates to tier 0 and compacts lower-tier distractors post-Map while keeping origin links. */
+/** Keeps Map-quoted candidates completely untouched while compacting only unquoted distractors post-Map. */
 export function compactPostMapDistilledPassages(
-  rawDistilledPassages: readonly QaDeliveredCandidate[],
-  baseTierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
-  matchedQuotes: readonly ConvergeQaMatchedQuote[],
-  charBudget = 28_000
+  rawDistilledPassages: readonly QaDeliveredCandidate[], baseTierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
+  matchedQuotes: readonly ConvergeQaMatchedQuote[], charBudget = 28_000
 ): QaDeliveredCandidate[] {
-  const postMapTierMap = new Map<string, 0 | 1 | 2>(baseTierByObjectId);
-  for (const q of matchedQuotes) {
-    postMapTierMap.set(q.objectId, 0);
-  }
-  const compacted = compactLowerTierDistractors(rawDistilledPassages, postMapTierMap, charBudget);
-  const rawSet = new Set(rawDistilledPassages);
-  let rawIdx = 0;
-  for (const item of compacted) {
-    if (rawSet.has(item)) {
-      while (rawIdx < rawDistilledPassages.length && rawDistilledPassages[rawIdx] !== item) rawIdx += 1;
-      rawIdx += 1;
-      continue;
+  const quotedRefs = new Set<QaDeliveredCandidate>(matchedQuotes.flatMap((q) => (q.candidate === undefined ? [] : [q.candidate])));
+  const quotedIds = new Set<string>(matchedQuotes.flatMap((q) => (q.candidate === undefined ? [q.objectId] : [])));
+  const isQuoted = (cand: QaDeliveredCandidate): boolean => {
+    if (quotedRefs.has(cand)) return true;
+    const origin = BOUNDED_ORIGIN.get(cand);
+    return (origin !== undefined && quotedRefs.has(origin)) || quotedIds.has(cand.objectId);
+  };
+  const unquoted: QaDeliveredCandidate[] = [];
+  let quotedChars = 0;
+  const quotedFlags = rawDistilledPassages.map((cand) => {
+    const quoted = isQuoted(cand);
+    if (quoted) quotedChars += cand.content.length;
+    else unquoted.push(cand);
+    return quoted;
+  });
+  if (unquoted.length === 0) return [...rawDistilledPassages];
+  const compactedUnquoted = compactLowerTierDistractors(unquoted, baseTierByObjectId, Math.max(0, charBudget - quotedChars));
+  const sameSlot = (a: QaDeliveredCandidate, b: QaDeliveredCandidate): boolean =>
+    a === b || (a.objectId === b.objectId && a.sourceRank === b.sourceRank && a.eventDate === b.eventDate && a.sessionId === b.sessionId);
+  const out: QaDeliveredCandidate[] = [];
+  let uIdx = 0;
+  for (let i = 0; i < rawDistilledPassages.length; i += 1) {
+    const cand = rawDistilledPassages[i]!;
+    if (quotedFlags[i]) out.push(cand);
+    else if (uIdx < compactedUnquoted.length && sameSlot(cand, compactedUnquoted[uIdx]!)) {
+      out.push(compactedUnquoted[uIdx]!);
+      uIdx += 1;
     }
-    while (rawIdx < rawDistilledPassages.length && rawDistilledPassages[rawIdx]!.objectId !== item.objectId) rawIdx += 1;
-    const rawItem = rawDistilledPassages[rawIdx];
-    if (rawItem !== undefined) {
-      BOUNDED_ORIGIN.set(item, BOUNDED_ORIGIN.get(rawItem) ?? rawItem);
-      rawIdx += 1;
-    }
   }
-  return compacted;
+  return out;
 }
 
 /**

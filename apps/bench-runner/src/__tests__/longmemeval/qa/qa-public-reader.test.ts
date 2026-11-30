@@ -1406,5 +1406,57 @@ describe("chunked map-reduce reader", () => {
       "What items did I use?"
     );
     expect(distinctFallback).toBe("Watercolor sketchbook");
+
+    // 6. Matches inflected Greek proper name ("Νίκος" vs "Νίκου") without false abstention
+    const inflectedGreek = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "έφτιαξε το σκίτσο",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Νίκος",
+          attested_holders: ["Νίκου"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Στο εργαστήριο."
+      }),
+      "Πού έφτιαξε ο Νίκος το σκίτσο;"
+    );
+    expect(inflectedGreek).toBe("Στο εργαστήριο.");
+
+    // 7. Refuses polar counter-attribution override when a second premise check is unattested
+    const conjoinedPolarUnattested = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [
+          {
+            queried_premise: "painted the sunset canvas",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Marco",
+            attested_holders: ["Elena"],
+            utterance_kind: "asserted_state_or_action",
+            status: "exclusive_other_person_counter_evidence"
+          },
+          {
+            queried_premise: "sold it in Rome",
+            is_polar_yes_no: true,
+            singular_exclusive_object: false,
+            is_third_person_named_subject: true,
+            queried_person: "Marco",
+            attested_holders: [],
+            utterance_kind: "none",
+            status: "unattested"
+          }
+        ],
+        must_abstain: true,
+        final_answer: "The provided memories do not contain enough information to answer this combined question."
+      }),
+      "Did Marco paint the sunset canvas and sell it in Rome?"
+    );
+    expect(conjoinedPolarUnattested).toContain("do not contain enough information");
   });
 });

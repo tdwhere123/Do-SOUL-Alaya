@@ -424,7 +424,10 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   });
   const focusTokens = surfaceTokenSet([input.question, ...bridgeQueries].join(" "));
   const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens);
-  const dirMenu = collectUnopenedDirectoryMenu([initialRecall, ...bridgeResponses], pointerAcq.openedSlotKeys);
+  const dirMenu = collectUnopenedDirectoryMenu(
+    [...bridgeResponses, initialRecall],
+    new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()])
+  );
   const proposed = await buildTaskEvidenceProposals({
     question: input.question, questionDate: input.questionDate, plan, menu, dirMenu, chat: input.chat
   });

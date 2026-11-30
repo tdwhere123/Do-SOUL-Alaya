@@ -3,6 +3,8 @@ import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.
 import { convergeQaCandidates, extractVerbatimTurnSlice, locateVerbatimQuoteSpan } from "../../../runs/qa/qa-chunked-reader.js";
 import {
   buildPostMergePinnedExcerpts,
+  collectUnopenedDirectoryMenu,
+  compactPostMapDistilledPassages,
   MAX_DISTILLED_UNION_CHARS,
   MAX_DISTILLED_UNION_PASSAGES,
   mergeTopAnchorsWithMapHits
@@ -1042,7 +1044,7 @@ describe("qa-public-navigator", () => {
         for (const m of user.matchAll(/\[(B\d+)\s*\|[^\]]*\]\n([^\n]+(?:\nAssistant:[^\n]+)?)/gu)) {
           if (m[2]!.includes("Pacific Marine Reserve")) {
             hits.push({ handle: m[1]!, quote: "Key target organization is Pacific Marine Reserve.", reason: "target org" });
-          } else if (m[2]!.includes("Filler note 5.") || m[2]!.includes("Filler note 6.") || m[2]!.includes("Filler note 7.")) {
+          } else if (m[2]!.includes("Filler note 5.") || m[2]!.includes("Filler note 6.") || m[2]!.includes("Filler note 7.") || m[2]!.includes("Filler note 8.")) {
             hits.push({ handle: m[1]!, quote: "", reason: "unquoted distractor check" });
           }
         }
@@ -1077,5 +1079,54 @@ describe("qa-public-navigator", () => {
     expect(keptDistractor).toBeDefined();
     expect(keptDistractor!.content).toContain("\n[...]\n");
     expect(nav.pinnedExcerpts.some((line) => line.includes("Pacific Marine Reserve"))).toBe(true);
+  });
+
+  it("round-robins bridge-first directory menus across 30-row initialRecall and keeps 4000-char Map-quoted Assistant turns unclipped", () => {
+    const initialRecall = {
+      delivery_id: "del-init-30",
+      directory: Array.from({ length: 30 }, (_, i) => ({
+        label: `R${String(i + 1).padStart(2, "0")}`,
+        date: "2023-05-01",
+        line: `Initial directory filler ${i + 1}`,
+        in_pool: false
+      }))
+    };
+    const bridge0 = {
+      delivery_id: "del-b0",
+      directory: [{ label: "R01", date: "2023-05-02", line: "Bridge zero unique note", in_pool: false }]
+    };
+    const bridge1 = {
+      delivery_id: "del-b1",
+      directory: [{ label: "R01", date: "2023-05-02", line: "Bridge zero unique note", in_pool: false }] // duplicate line
+    };
+    const bridge2 = {
+      delivery_id: "del-b2",
+      directory: [{ label: "R32", date: "2023-05-03", line: "Bridge two crucial venue clue", in_pool: false }]
+    };
+    const menu = collectUnopenedDirectoryMenu([bridge0, bridge1, bridge2, initialRecall], new Set());
+    expect(menu).toHaveLength(24);
+    expect(menu.some((e) => e.deliveryId === "del-b2" && e.label === "R32")).toBe(true);
+    expect(menu.filter((e) => e.line === "Bridge zero unique note")).toHaveLength(1);
+
+    const lateQuote = "verified quote at char 2200";
+    const paddedAsst = `Assistant: ${"a".repeat(2_189)}${lateQuote}${"b".repeat(1_800)}`;
+    expect(paddedAsst.length).toBeGreaterThan(3_900);
+    expect(paddedAsst.indexOf(lateQuote)).toBe(2_200);
+    const quotedCand = { objectId: "quoted-4k", content: paddedAsst, sourceRank: 1 };
+    const distractors = Array.from({ length: 12 }, (_, i) => ({
+      objectId: `dist-${i + 1}`,
+      content: `User: Note ${i + 1}\nAssistant: ${"Distractor filler prose. ".repeat(120)}`,
+      sourceRank: i + 2
+    }));
+    const raw = [quotedCand, ...distractors];
+    const postMap = compactPostMapDistilledPassages(
+      raw,
+      new Map(raw.map((c, idx) => [c.objectId, idx === 0 ? 0 : 2])),
+      [{ objectId: "quoted-4k", quote: lateQuote, candidate: quotedCand }],
+      28_000
+    );
+    expect(postMap[0]).toBe(quotedCand);
+    expect(postMap[0]!.content).toBe(paddedAsst);
+    expect(postMap[0]!.content).toContain(lateQuote);
   });
 });
