@@ -203,7 +203,6 @@ function extractHolders(check: Record<string, unknown>, excludeUserAssistant: bo
   return out;
 }
 const QUOTED_SPAN_RE = /"[^"\r\n]{1,120}"|(?<!\p{L})'(?:[^'\r\n]|'(?=\p{L})|(?<=s)'(?=\s+\p{Lu})){1,120}'(?!\p{L})|\u201c[^\u201d\r\n]{1,120}\u201d|\u2018(?:[^\u2018\u2019\r\n]|\u2019(?=\p{L})|(?<=s)\u2019(?=\s+\p{Lu})){1,120}\u2019(?!\p{L})|«[^»\r\n]{1,120}»|「[^」\r\n]{1,120}」|『[^』\r\n]{1,120}』|《[^》\r\n]{1,120}》/gu;
-
 function stripQuotedSpans(text: string): string {
   return text.replace(QUOTED_SPAN_RE, " ").replace(/\s+/gu, " ").trim();
 }
@@ -241,7 +240,7 @@ const IRREGULAR_VERB_STEMS: Record<string, string> = {
 };
 const CJK_OR_WORD_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[^\P{L}\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|\p{N}+/gu;
 const foldWord = (tok: string): string => tok.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
-const foldUnquotedDateBounds = (s: string): string => { const q: string[] = []; return s.replace(QUOTED_SPAN_RE, (m) => `\uE000${q.push(m) - 1}\uE000`).replace(/(?<=(?:\p{N}|[零〇一二两兩三四五六七八九十百千万萬億亿])\s*(?:(?![吗嗎吧か的了是在之以前後后内外上下初末底中第初从從自到至不非未没沒而並])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]){0,4}\s*)[之以]?([前後后内外上下])/gu, (_, b: string) => (b === "後" ? "后" : b)).replace(/\uE000(\d+)\uE000/gu, (_, i) => q[Number(i)]!); };
+const foldUnquotedDateBounds = (s: string): string => { const q: string[] = []; return s.replace(QUOTED_SPAN_RE, (m) => `\uE000${q.push(m) - 1}\uE000`).replace(/(?<=(?:\p{N}|[零〇一二两兩三四五六七八九十百千万萬億亿半])\s*(?:(?![吗嗎吧か的了是在之以前後后内外上下初末底中第初从從自到至不非未没沒而並])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]){0,4}\s*)[之以]?([前後后内外上下])/gu, (_, b: string) => (b === "後" ? "后" : b)).replace(/\uE000(\d+)\uE000/gu, (_, i) => q[Number(i)]!); };
 function extractOrderedBindingTokens(text: string): string[] {
   const seq: string[] = [];
   const add = (tok: string) => { if (!CJK_POLAR_PARTICLES.has(tok)) seq.push(tok); };
@@ -296,8 +295,9 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
     const qTitles = [...normQ.matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
     const pTitles = [...premise.normalize("NFKC").matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
     if ((qTitles.length > 0 || pTitles.length > 0) && (qTitles.length !== pTitles.length || !qTitles.every((t, i) => t === pTitles[i]))) return false;
-    const cjkNumBinds = (s: string) => Array.from(foldUnquotedDateBounds(s.normalize("NFKC")).replace(QUOTED_SPAN_RE, "\0").replace(/\s+/gu, "").matchAll(/(?<neg>(?:而?不是|[并並]非|非|未|不|[没沒])[在从從于於]?)?(?<dir>[从從自到至])?(?<core>(?:[第初])?(?:\p{N}+|[零〇一二两兩三四五六七八九十百千万萬億亿]+)(?:(?:(?![吗嗎吧か的了是在前后内外上下初末底中第初从從自到至不非未没沒而並])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]){1,4}(?=[前后内外上下初末底中])|(?:[个個]?(?:月|星?期|[礼禮]拜|小?[时時])|分[钟鐘鍾]?|秒[钟鐘鍾]?|(?![吗嗎吧か的了是在前后内外上下初末底中])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}])半?)?(?:的?(?:\p{N}+|[零〇一二两兩三四五六七八九十百千万萬億亿]+)(?:[个個]?(?:月|星?期|[礼禮]拜|小?[时時])|分[钟鐘鍾]?|秒[钟鐘鍾]?|[月日号號天周週时時点點刻])半?)*)(?<bound>[前后内外上下初末底中])?/gu), (m) => `${m.groups!.neg ? "!" : ""}${m.groups!.dir ?? ""}${m.groups!.core!.replace(/的/gu, "")}${m.groups!.bound ?? ""}`).sort().join("\0");
-    return cjkNumBinds(qWithoutSubject) === cjkNumBinds(premise.normalize("NFKC")) && new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
+    const normCjkContrast = (s: string) => foldUnquotedDateBounds(s.normalize("NFKC")).replace(/\s+/gu, "").replace(/不是(?<b>[^，。？！；]+?(?:[年月日号號天周週时時分秒点點次钟鐘鍾月期拜半]|[前后内外上下初末底中]))而是(?<a>[^，。？！；]+?(?:[年月日号號天周週时時分秒点點次钟鐘鍾月期拜半]|[前后内外上下初末底中]))/gu, "$<a>而不是$<b>"), qBase = normCjkContrast(qWithoutSubject), cm = /^(?<topic>[^是]+?)(?<![不非])是(?<rest>.+)$/u.exec(qBase), pNormSeq = extractOrderedBindingTokens(normCjkContrast(premise));
+    const cands = [qBase, ...(cm ? [`${cm.groups!.rest!}${cm.groups!.topic!}`] : [])].flatMap((s) => [s, s.replace(/(?<ord>第[\p{N}零〇一二两兩三四五六七八九十百]+\p{scx=Han})在?(?<tm>[\p{N}零〇一二两兩三四五六七八九十百]+[年月日号號周週])/u, "$<tm>$<ord>")]);
+    return new Set(pNormSeq).size >= 2 && cands.some((c) => { const cSeq = extractOrderedBindingTokens(c); return cSeq.length === pNormSeq.length && cSeq.every((t, i) => t === pNormSeq[i]); });
   }
   const allowHeadVerbInflect = !/^\s*["'\u2018\u201c«「『《]/u.test(coreQuestion), allow3sg = /^\s*does\b/iu.test(normQ);
   return isOrderedBindingSubseq(coreQSeq, pSeq, allowHeadVerbInflect, allow3sg) && isOrderedBindingSubseq(pSeq, fullQSeq, allowHeadVerbInflect, allow3sg);
