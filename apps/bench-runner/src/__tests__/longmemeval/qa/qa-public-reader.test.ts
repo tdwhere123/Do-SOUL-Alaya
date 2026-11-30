@@ -1969,12 +1969,22 @@ describe("chunked map-reduce reader", () => {
 
     // Non-polar Spanish ¿Qué..., prepositional ¿Con qué..., English prepositional wh, and CJK wh-in-situ preserve abstention
     const esWh = extractReaderFinalAnswer(rawReply, "¿Qué pintó Marco?");
-    expect(esWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(esWh).toBe(
+      "Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta sobre Marco."
+    );
     expect(esWh).not.toMatch(/^No\b/u);
 
     const esPrepWh = extractReaderFinalAnswer(rawReply, "¿Con qué herramienta pintó Marco este cuadro?");
-    expect(esPrepWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(esPrepWh).toBe(
+      "Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta sobre Marco."
+    );
     expect(esPrepWh).not.toMatch(/^No\b/u);
+
+    const esEmbeddedWh = extractReaderFinalAnswer(rawReply, "¿Puedes decirme cuándo pintó Marco este lienzo?");
+    expect(esEmbeddedWh).toBe(
+      "Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta sobre Marco."
+    );
+    expect(esEmbeddedWh).not.toMatch(/^No\b/u);
 
     const enPrepWh = extractReaderFinalAnswer(rawReply, "With what brush did Marco paint this canvas?");
     expect(enPrepWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
@@ -1993,9 +2003,81 @@ describe("chunked map-reduce reader", () => {
     );
     expect(indirectEmbeddedWh).not.toMatch(/^No\b/u);
 
-    // Valid polar Spanish ¿Pintó... and CJK ...吗？ allow polar counter-attribution
+    const epistemicEmbeddedWhen = extractReaderFinalAnswer(
+      rawReply,
+      "Do you know when Marco painted this canvas?"
+    );
+    expect(epistemicEmbeddedWhen).toBe(
+      "The provided memories do not contain sufficient information to answer this question for Marco."
+    );
+    expect(epistemicEmbeddedWhen).not.toMatch(/^No\b/u);
+
+    // Valid polar Spanish ¿Pintó..., CJK ...吗？, and English/Spanish polar questions with adverbial modifiers allow polar counter-attribution
     expect(extractReaderFinalAnswer(rawReply, "¿Pintó Marco este lienzo?")).toBe("No — Elena (painted this canvas).");
     expect(extractReaderFinalAnswer(rawReply, "这幅画是Marco画的吗？")).toBe("No — Elena (painted this canvas).");
+    expect(extractReaderFinalAnswer(rawReply, "Did Marco paint this canvas when he lived in Rome?")).toBe(
+      "No — Elena (painted this canvas)."
+    );
+    expect(extractReaderFinalAnswer(rawReply, "¿Pintó Marco este lienzo cuando vivía en Roma?")).toBe(
+      "No — Elena (painted this canvas)."
+    );
+
+    // Script-proportion & language-marker selection prevents Han proper nouns from flipping English abstentions and handles Spanish/JA/ZH/record.question_language
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown" }),
+        "When did I visit 東京?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Desconocido" }),
+        "¿Dónde vive Ana?"
+      )
+    ).toBe("Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "vive en Madrid",
+            queried_person: "Ana",
+            status: "unsupported_conjunction_or_missing"
+          }],
+          must_abstain: true,
+          final_answer: "Desconocido"
+        }),
+        "¿Dónde vive Ana?"
+      )
+    ).toBe("Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta sobre Ana.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "不明" }),
+        "PyConはどこで開催されましたか？"
+      )
+    ).toBe("提供された記憶にはこの質問に答えるための十分な情報がありません。");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown" }),
+        "When did I visit トーキョー for conference?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Inconnu" }),
+        "Où habite Claire ?"
+      )
+    ).toBe("Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unbekannt", question_language: "es" })
+      )
+    ).toBe("Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown", question_language: "zh" }),
+        "When did I visit 東京?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
 
     // Mixed abstention + affirmative second sentence, em-dash, or contrastive clause renders ledger abstention cleanly
     for (const leakedFinalAnswer of [

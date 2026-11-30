@@ -21,7 +21,9 @@ const WH_OPENER_RE = new RegExp(
   "iu"
 );
 const POLITE_REQUEST_RE = /^(?:can|could|would|will)\s+you\b/iu;
-const WH_ANYWHERE_RE = /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|whether|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo|quel(?:le)?s?|quoi|où|quand|comment|pourquoi)(?![\p{L}\p{N}_])/iu;
+const ES_ACCENTED_WH_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/iu;
+const EMBEDDED_WH_REQUEST_RE = /(?<![\p{L}\p{N}_])(?:tell|say|share|explain|describe|show|remind|clarify|confirm|indicate|mention|state|specify|know|remember|recall|see|hear|heard|find\s+out|let\s+(?:me|us)\s+know|savoir|savez|sais|dire|dites|expliquer|raconter|decir(?:me|nos)?|explicar|contar|saber|sabes)(?:\s+(?:me|us|moi|nous))?(?:\s+(?:with|for|to|from|in|on|at|by|about|of|con|para|por|de|en|avec|pour|dans|sur))?\s+(?:what|which|where|when|who|whom|whose|why|how|whether|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
+const NON_MODIFIER_WH_RE = /(?<![\p{L}\p{N}_])(?:what|whom|whose|why|how)(?![\p{L}\p{N}_])/iu;
 const CJK_WH_IN_SITU_RE = /什么|什麼|哪(?:里|裡|儿|兒|个|個|些|种|種|位|家)?|谁|誰|何时|何時|为什么|為什麼|怎么|怎麼|如何|多少|几(?=个|個|本|次|天|年|月|周|週|人|位|家|点|點|岁|歲)|幾|なに|何(?:を|が|に|で|と|から|まで|人|回|個|日|月|年|時)|どこ|いつ|だれ|誰|なぜ|どうして|どの|どれ|どんな|いくら/u;
 const POLAR_AUX_OPENER_RE = /^(?:did|do|does|is|are|was|were|am|has|have|had|can|could|will|would|should|may|might|must|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|hadn't|can't|couldn't|won't|wouldn't|shouldn't|est-ce\s+que)\b/iu;
 const CJK_POLAR_RE = /(?:[吗嗎吧]\s*[?？]?$|か\s*[?？]?$|是不是|有没有|有沒有|是否|([\p{scx=Han}])(?:不|没|沒)\1)/u;
@@ -207,7 +209,14 @@ function hasPositivePolarQuestionEvidence(question: string | undefined): boolean
   const q = question.normalize("NFKC").trim();
   if (q.length === 0) return false;
   const lead = q.replace(/^["'\u2018\u201c(\s]+/u, "");
-  if (POLITE_REQUEST_RE.test(lead) || WH_OPENER_RE.test(lead) || WH_ANYWHERE_RE.test(q) || CJK_WH_IN_SITU_RE.test(q)) {
+  if (
+    POLITE_REQUEST_RE.test(lead) ||
+    WH_OPENER_RE.test(lead) ||
+    ES_ACCENTED_WH_RE.test(q) ||
+    CJK_WH_IN_SITU_RE.test(q) ||
+    EMBEDDED_WH_REQUEST_RE.test(q) ||
+    NON_MODIFIER_WH_RE.test(q)
+  ) {
     return false;
   }
   return POLAR_AUX_OPENER_RE.test(lead) || lead.startsWith("¿") || CJK_POLAR_RE.test(q);
@@ -252,7 +261,38 @@ function shouldForceAbstain(checks: readonly Record<string, unknown>[], question
   return false;
 }
 
-function formatAbstentionReply(checks: readonly Record<string, unknown>[], question: string | undefined): string {
+type AbstentionLang = "en" | "zh" | "ja" | "ko" | "es" | "fr" | "de";
+const SUPPORTED_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "zh", "ja", "ko", "es", "fr", "de"]);
+const ES_MARKER_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|dónde|adónde|cuándo|cómo|cuál(?:es)?|cuánt[oa]s?|está[ns]?|estuvo|tiene[ns]?|hizo|viv[eió]|pintó|compró|dijo)(?![\p{L}\p{N}_])/iu;
+const FR_MARKER_RE = /(?<![\p{L}\p{N}_])(?:est-ce|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/iu;
+const DE_MARKER_RE = /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|wie\s+viel|wurde|haben\s+sie|für|über)(?![\p{L}\p{N}_])/iu;
+const EN_QUESTION_MARKER_RE = /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|do|is|are|was|were|has|have|had|can|could|would|should|will|the|this|that|for|with|from)(?![\p{L}\p{N}_])/iu;
+
+function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {
+  const rawRecLang = typeof record?.question_language === "string" ? record.question_language.trim().toLowerCase() : "";
+  const recordLang = SUPPORTED_ABSTENTION_LANGS.has(rawRecLang as AbstentionLang) ? (rawRecLang as AbstentionLang) : undefined;
+  if (question === undefined) return recordLang ?? "en";
+  const q = question.normalize("NFKC").trim();
+  if (q.length === 0) return recordLang ?? "en";
+  const latin = (q.match(/\p{Script=Latin}/gu) ?? []).length;
+  const han = (q.match(/\p{Script=Han}/gu) ?? []).length;
+  const kana = (q.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
+  const hangul = (q.match(/\p{Script=Hangul}/gu) ?? []).length;
+  if (kana > 0 && han + kana >= latin) return "ja";
+  if (kana === 0 && han > 0 && han >= latin) return "zh";
+  if (hangul > 0 && hangul >= latin) return "ko";
+  if (/[¿¡]/u.test(q) || ES_MARKER_RE.test(q)) return "es";
+  if (FR_MARKER_RE.test(q)) return "fr";
+  if (DE_MARKER_RE.test(q)) return "de";
+  if (!EN_QUESTION_MARKER_RE.test(q) && recordLang !== undefined) return recordLang;
+  return "en";
+}
+
+function formatAbstentionReply(
+  checks: readonly Record<string, unknown>[],
+  question: string | undefined,
+  record?: Record<string, unknown>
+): string {
   let namedQp: string | undefined;
   for (const check of checks) {
     const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
@@ -261,19 +301,36 @@ function formatAbstentionReply(checks: readonly Record<string, unknown>[], quest
       break;
     }
   }
-  if (question !== undefined && /[\p{scx=Hiragana}\p{scx=Katakana}]/u.test(question)) {
-    return namedQp !== undefined
-      ? `提供された記憶には${namedQp}に関するこの質問に答えるための十分な情報がありません。`
-      : "提供された記憶にはこの質問に答えるための十分な情報がありません。";
+  switch (detectAbstentionLanguage(question, record)) {
+    case "ja":
+      return namedQp !== undefined
+        ? `提供された記憶には${namedQp}に関するこの質問に答えるための十分な情報がありません。`
+        : "提供された記憶にはこの質問に答えるための十分な情報がありません。";
+    case "zh":
+      return namedQp !== undefined
+        ? `提供的记忆中没有关于${namedQp}回答此问题的足够信息。`
+        : "提供的记忆中没有回答此问题的足够信息。";
+    case "ko":
+      return namedQp !== undefined
+        ? `제공된 기억에는 ${namedQp}에 관한 이 질문에 답하기에 충분한 정보가 없습니다.`
+        : "제공된 기억에는 이 질문에 답하기에 충분한 정보가 없습니다.";
+    case "es":
+      return namedQp !== undefined
+        ? `Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta sobre ${namedQp}.`
+        : "Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta.";
+    case "fr":
+      return namedQp !== undefined
+        ? `Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question concernant ${namedQp}.`
+        : "Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question.";
+    case "de":
+      return namedQp !== undefined
+        ? `Die vorliegenden Erinnerungen enthalten nicht genügend Informationen, um diese Frage zu ${namedQp} zu beantworten.`
+        : "Die vorliegenden Erinnerungen enthalten nicht genügend Informationen, um diese Frage zu beantworten.";
+    case "en":
+      return namedQp !== undefined
+        ? `The provided memories do not contain sufficient information to answer this question for ${namedQp}.`
+        : "The provided memories do not contain sufficient information to answer this question.";
   }
-  if (question !== undefined && /\p{scx=Han}/u.test(question)) {
-    return namedQp !== undefined
-      ? `提供的记忆中没有关于${namedQp}回答此问题的足够信息。`
-      : "提供的记忆中没有回答此问题的足够信息。";
-  }
-  return namedQp !== undefined
-    ? `The provided memories do not contain sufficient information to answer this question for ${namedQp}.`
-    : "The provided memories do not contain sufficient information to answer this question.";
 }
 
 function collectOperandTexts(entries: readonly unknown[]): string {
@@ -320,10 +377,10 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
         : [];
       if (record.must_abstain === true) {
         const polarOverride = findPolarCounterOverride(checks, question);
-        return polarOverride ?? formatAbstentionReply(checks, question);
+        return polarOverride ?? formatAbstentionReply(checks, question, record);
       }
       if (shouldForceAbstain(checks, question)) {
-        return formatAbstentionReply(checks, question);
+        return formatAbstentionReply(checks, question, record);
       }
       for (const key of ANSWER_TEXT_KEYS) {
         const text = typeof record[key] === "string" ? record[key].trim() : "";
