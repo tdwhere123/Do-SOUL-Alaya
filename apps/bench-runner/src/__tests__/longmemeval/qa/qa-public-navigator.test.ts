@@ -1277,4 +1277,116 @@ describe("qa-public-navigator", () => {
     expect(noSegCompacted[1]).toBe(candB);
     expect(noSegCompacted[1]!.content).toBe(asstQuotedEssay);
   });
+
+  it("allocates follow-up pointers round-robin across eligible pages before spending a second open on one page", async () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const makePage = (deliveryId: string, slots: string[]) => ({
+      response_view: "passage",
+      delivery_id: deliveryId,
+      items: slots.map((rootId, idx) => ({
+        kind: "source_passage",
+        rank: idx + 1,
+        label: `R${String(idx + 1).padStart(2, "0")}`,
+        source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" },
+        payload_available: false,
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: rootId, source_version: "v1", content_digest: digestA },
+        fragments: [{ start_byte: 0, end_byte: 24, text: `User: Snippet ${rootId}`, issued_spans: [] }],
+        coverage: { covered_intervals: [], more_after: true, next_offset: 0 }
+      })),
+      directory: []
+    });
+    const runScenario = async (fq2Slots: string[]) => {
+      const opened: Array<{ deliveryId: string; label: string }> = [];
+      const chat = vi.fn(async (_sys: string, user: string) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({ question_time_intervals: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+        }
+        if (user.includes("Candidate spans:")) {
+          return JSON.stringify({
+            observations: [{ ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current" }],
+            directory_refs: [],
+            followup_queries: ["followup alpha", "followup beta"]
+          });
+        }
+        return JSON.stringify({ hits: [] });
+      });
+      const runRecall = vi.fn(async (args: Record<string, unknown>) => {
+        if (args.query === "followup alpha") return makePage("del-fq0", ["sha256:fq0-a", "sha256:fq0-b"]);
+        if (args.query === "followup beta") return makePage("del-fq1", fq2Slots);
+        return {
+          response_view: args.response_view ?? "passage",
+          delivery_id: args.task_evidence ? "del-final" : "del-init",
+          items: [{
+            kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" },
+            payload_available: true,
+            target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-root", source_version: "v1", content_digest: digestA },
+            fragments: [{
+              start_byte: 0, end_byte: 38, text: "User: Initial followup details anchor.",
+              issued_spans: [{ span_id: "sp_2222333344445555_S1", start_byte: 0, end_byte: 38, text: "User: Initial followup details anchor.", root_id: "sha256:init-root" }]
+            }],
+            coverage: { covered_intervals: [{ start_byte: 0, end_byte: 38 }], more_after: false, next_offset: null }
+          }],
+          directory: []
+        };
+      });
+      const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+        const deliveryId = String(args.delivery_id);
+        const label = String(args.label);
+        opened.push({ deliveryId, label });
+        return {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: `sha256:${deliveryId}-${label}`, source_version: "v1", content_digest: digestA },
+          content: { content: `User: Opened ${deliveryId} ${label}.`, span: { content_start: 0, content_end: 30, content_complete: true } }
+        };
+      });
+      await runPublicQaNavigation({
+        question: "Find both followup details",
+        questionDate: "2023-06-12T00:00:00.000Z",
+        chat, runRecall, runOpenPointer
+      });
+      return opened.filter((o) => o.deliveryId === "del-fq0" || o.deliveryId === "del-fq1");
+    };
+
+    expect(await runScenario(["sha256:fq1-a", "sha256:fq1-b"])).toEqual([
+      { deliveryId: "del-fq0", label: "R01" },
+      { deliveryId: "del-fq1", label: "R01" }
+    ]);
+    expect(await runScenario([])).toEqual([
+      { deliveryId: "del-fq0", label: "R01" },
+      { deliveryId: "del-fq0", label: "R02" }
+    ]);
+  });
+
+  it("preserves Assistant turns >560 chars per-turn across shared objectIds even without q.seg or q.candidate", () => {
+    const sharedP1 = {
+      objectId: "shared-obj",
+      content: `User: My verified clay wheel studio note.\nAssistant: ${"X".repeat(260)} unquoted assistant essay ${"Y".repeat(360)}`,
+      sourceRank: 1
+    };
+    const sharedP2 = {
+      objectId: "shared-obj",
+      content: `User: Short unrelated prompt.\nAssistant: ${"Z".repeat(260)} verified clay wheel studio note ${"W".repeat(360)}`,
+      sourceRank: 2
+    };
+    const pads = Array.from({ length: 14 }, (_, i) => ({
+      objectId: `p-pad-${i}`,
+      content: `User: Padding line ${i} ${"k".repeat(950)}`,
+      sourceRank: 3 + i
+    }));
+    const raw = [sharedP1, sharedP2, ...pads];
+    expect(raw.reduce((s, c) => s + c.content.length, 0)).toBeGreaterThan(14_000);
+    const compacted = compactPostMapDistilledPassages(
+      raw,
+      new Map(raw.map((c) => [c.objectId, 1 as const])),
+      [
+        { objectId: "shared-obj", quote: "verified clay wheel studio note" },
+        ...pads.map((c, i) => ({ objectId: c.objectId, quote: `Padding line ${i}`, candidate: c }))
+      ],
+      22_000
+    );
+    expect(compacted[0]!.content).toContain("User: My verified clay wheel studio note.");
+    expect(compacted[0]!.content).toContain("\n[...]\n");
+    expect(compacted[1]).toBe(sharedP2);
+    expect(compacted[1]!.content).toBe(sharedP2.content);
+  });
 });

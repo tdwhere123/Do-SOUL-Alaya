@@ -316,7 +316,10 @@ async function evaluateItem(
   return verdictRow;
 }
 
-function mergeMemberIndex(
+const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const HAN_CHAR_RE = /\p{Script=Han}/u;
+
+export function mergeMemberIndex(
   recalls: readonly unknown[], question: string, candidateTexts: readonly string[], mapInvoked: boolean
 ): readonly QaMemberIndexLine[] {
   const seen = new Set<string>();
@@ -327,16 +330,29 @@ function mergeMemberIndex(
     }
   }
   if (!mapInvoked && entries.length <= 24) return entries;
-  const toks = (s: string) => new Set(
-    ftsSurfaceTokens(s.normalize("NFKC").toLowerCase()).map((t) => t.text).filter((t) => t.length >= 2 || /\p{Script=Han}/u.test(t))
-  );
+  const toks = (s: string): ReadonlySet<string> => {
+    const out = new Set<string>();
+    for (const tok of ftsSurfaceTokens(s.normalize("NFKC").toLowerCase())) {
+      const t = tok.text;
+      if (CJK_SCRIPT_RE.test(t)) {
+        const chars = [...t];
+        if (chars.length === 1) out.add(chars[0]!);
+        else {
+          for (let i = 0; i < chars.length - 1; i += 1) out.add(`${chars[i]!}${chars[i + 1]!}`);
+          for (const ch of chars) if (HAN_CHAR_RE.test(ch)) out.add(ch);
+        }
+      } else if (t.length >= 2) out.add(t);
+    }
+    return out;
+  };
   const qToks = toks(question);
   if (mapInvoked) {
-    return entries.map((entry, idx) => {
+    const matched = entries.map((entry, idx) => {
       let qMatches = 0;
       for (const t of toks(entry.line)) if (qToks.has(t)) qMatches += 1;
       return { entry, idx, qMatches };
     }).filter((x) => x.qMatches > 0).sort((a, b) => b.qMatches - a.qMatches || a.idx - b.idx).slice(0, 8).map((x) => x.entry);
+    return matched.length > 0 ? matched : entries.slice(0, Math.min(4, entries.length));
   }
   const cToks = toks(candidateTexts.join(" "));
   return entries.map((entry, idx) => {

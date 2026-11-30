@@ -12,8 +12,8 @@ import {
   type CandidateSpanMenuEntry, type UnopenedDirectoryMenuEntry
 } from "./qa-navigator-pack.js";
 import {
-  acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, planAdjacentFrontierContinuations, recordOpenedPointerSlot,
-  type OpenedSlotCoverage, type PublicQaAcquisitionStats
+  acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, planAdjacentFrontierContinuations,
+  planDeterministicOpenPointers, recordOpenedPointerSlot, type OpenedSlotCoverage, type PublicQaAcquisitionStats
 } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
@@ -349,47 +349,59 @@ async function openPostBridgeDirectoriesAndFrontier(
 ): Promise<ReadonlySet<string>> {
   const dirByRef = new Map(dirMenu.map((d) => [d.ref, d]));
   const postBridgeDirRootIds = new Set<string>(), prependedDirResponses: unknown[] = [];
+  const tryOpen = async (
+    args: Record<string, unknown>, kind: "continue_incomplete" | "open_directory" | "expand_short_turn", dest: unknown[] = pointerAcq.pointerResponses
+  ): Promise<unknown> => {
+    pointerAcq.stats.openPointerAttempts += 1;
+    try {
+      const resp = await openFullPointer(args);
+      dest.push(resp); pointerAcq.stats.openPointerCalls += 1;
+      if (kind === "continue_incomplete") pointerAcq.stats.incompleteContinuations += 1;
+      else if (kind === "open_directory") pointerAcq.stats.directoryOpens += 1;
+      else pointerAcq.stats.shortTurnExpansions += 1;
+      recordOpenedPointerSlot(args, resp, pointerAcq.openedSlotKeys, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
+      return resp;
+    } catch { pointerAcq.stats.openPointerFailures += 1; return undefined; }
+  };
   const maxDirOpens = Math.min(3, MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts);
   for (const ref of selectedDirRefs) {
     if (prependedDirResponses.length >= maxDirOpens || pointerAcq.stats.openPointerAttempts >= MAX_OPEN_POINTER_TOTAL) break;
     const entry = dirByRef.get(ref);
     if (entry === undefined) continue;
-    const args = { delivery_id: entry.deliveryId, label: entry.label, byte_budget: 24_576, adjacent_turns: 2 };
-    pointerAcq.stats.openPointerAttempts += 1;
-    try {
-      const resp = await openFullPointer(args);
-      prependedDirResponses.push(resp);
-      pointerAcq.stats.openPointerCalls += 1;
-      pointerAcq.stats.directoryOpens += 1;
-      recordOpenedPointerSlot(args, resp, pointerAcq.openedSlotKeys, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
-      const rootId = pointerAcq.openedSlotRootIds.get(`${entry.deliveryId}:${entry.label}`) ??
-        asPublicRecord(asPublicRecord(resp)?.target)?.root_id ?? asPublicRecord(collectOpenPointerRows(resp)[0]?.target)?.root_id;
-      if (typeof rootId === "string" && rootId.length > 0) postBridgeDirRootIds.add(rootId);
-    } catch { pointerAcq.stats.openPointerFailures += 1; }
+    const resp = await tryOpen({ delivery_id: entry.deliveryId, label: entry.label, byte_budget: 24_576, adjacent_turns: 2 }, "open_directory", prependedDirResponses);
+    if (resp === undefined) continue;
+    const rootId = pointerAcq.openedSlotRootIds.get(`${entry.deliveryId}:${entry.label}`) ??
+      asPublicRecord(asPublicRecord(resp)?.target)?.root_id ?? asPublicRecord(collectOpenPointerRows(resp)[0]?.target)?.root_id;
+    if (typeof rootId === "string" && rootId.length > 0) postBridgeDirRootIds.add(rootId);
   }
   if (prependedDirResponses.length > 0) pointerAcq.pointerResponses.unshift(...prependedDirResponses);
-  let followupOpensUsed = 0;
-  for (const fq of followupRecalls) {
-    const remFollowup = Math.min(MAX_FOLLOWUP_QUERIES - followupOpensUsed, MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts);
-    if (remFollowup <= 0) break;
-    const fqAcq = await acquirePublicQaPassages({
-      question: fq.query, initialRecall: fq.response,
-      preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES, maxOpenPointerCalls: remFollowup, runOpenPointer: openFullPointer
-    });
-    followupOpensUsed += fqAcq.stats.openPointerAttempts;
-    mergeAcquisitionState(pointerAcq, fqAcq);
+  const seenFollowupKeys = new Set<string>();
+  const followupQueues = followupRecalls.map((fq) =>
+    planDeterministicOpenPointers(fq.response, fq.query, MAX_FOLLOWUP_QUERIES, [], PREFER_ZERO_START_UNDER_BYTES).filter((step) => {
+      const d = typeof step.args.delivery_id === "string" ? step.args.delivery_id : "";
+      const l = typeof step.args.label === "string" ? step.args.label : "";
+      const slotKey = d.length > 0 && l.length > 0 ? `${d}:${l}` : "";
+      if (slotKey.length > 0 && (typeof step.args.start_offset === "number" ? step.args.start_offset : 0) === 0 &&
+        (pointerAcq.openedSlotKeys.has(slotKey) || pointerAcq.openedSlotCoverage.get(slotKey)?.completeFromZero === true)) return false;
+      const callKey = `${d}\0${l}\0${String(step.args.start_offset ?? "")}`;
+      if (seenFollowupKeys.has(callKey)) return false;
+      seenFollowupKeys.add(callKey);
+      return true;
+    })
+  );
+  for (let round = 0, used = 0; round < MAX_FOLLOWUP_QUERIES && used < MAX_FOLLOWUP_QUERIES; round += 1) {
+    for (const queue of followupQueues) {
+      const step = queue[round];
+      if (step === undefined || used >= MAX_FOLLOWUP_QUERIES || pointerAcq.stats.openPointerAttempts >= MAX_OPEN_POINTER_TOTAL) continue;
+      used += 1; await tryOpen(step.args, step.kind);
+    }
   }
   const shiftedPriorityIndices = pointerAcq.initialShortTurnIndices.map((idx) => idx + prependedDirResponses.length);
   const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
   const remFrontier = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts;
   if (remFrontier > 0) {
     for (const frontierArgs of planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(4, remFrontier), shiftedPriorityIndices)) {
-      pointerAcq.stats.openPointerAttempts += 1;
-      try {
-        pointerAcq.pointerResponses.push(await openFullPointer(frontierArgs));
-        pointerAcq.stats.openPointerCalls += 1;
-        pointerAcq.stats.shortTurnExpansions += 1;
-      } catch { pointerAcq.stats.openPointerFailures += 1; }
+      await tryOpen(frontierArgs, "expand_short_turn");
     }
   }
   return postBridgeDirRootIds;

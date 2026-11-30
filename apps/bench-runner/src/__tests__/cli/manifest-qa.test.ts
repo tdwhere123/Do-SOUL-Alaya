@@ -21,6 +21,7 @@ import {
 import * as cacheModule from "../../cli/manifest-qa/cache.js";
 import { openCompletionCache, requireQaModelPricing, resolveQaModelPricing } from "../../cli/manifest-qa/cache.js";
 import { buildSummary, isFalseCertifiedCompleteReceipt, isFalseScopeClosureReceipt } from "../../cli/manifest-qa/summary.js";
+import { mergeMemberIndex } from "../../cli/manifest-qa/execute.js";
 import { runCli } from "../../cli/index.js";
 import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
 
@@ -1164,4 +1165,28 @@ describe("manifest-qa CLI", () => {
       if (savedJudge === undefined) delete process.env.ALAYA_QA_JUDGE_MODEL; else process.env.ALAYA_QA_JUDGE_MODEL = savedJudge;
     }
   }, 45_000);
+
+  it("matches unspaced CJK sub-tokens and uses a bounded fallback when mapInvoked has zero overlap in mergeMemberIndex", () => {
+    const recall = {
+      member_index: [
+        { line: "2023-05-01: 今天天气晴朗，去公园散步。" },
+        { line: "2023-05-02: 他在社区中心学陶艺。" },
+        { line: "2023-05-03: 晚饭买了西红柿和鸡蛋。" },
+        { line: "2023-05-04: 周末打算去图书馆看书。" },
+        { line: "2023-05-05: 帮邻居照顾了一只猫。" }
+      ]
+    };
+    const cjkMatched = mergeMemberIndex([recall], "他在哪里学陶艺？", [], true);
+    expect(cjkMatched.length).toBeGreaterThanOrEqual(1);
+    expect(cjkMatched[0]?.line).toBe("2023-05-02: 他在社区中心学陶艺。");
+
+    const englishFallback = mergeMemberIndex([recall], "What astronomy telescope did I buy?", [], true);
+    expect(englishFallback).toHaveLength(4);
+    expect(englishFallback.map((e) => e.line)).toEqual([
+      "2023-05-01: 今天天气晴朗，去公园散步。",
+      "2023-05-02: 他在社区中心学陶艺。",
+      "2023-05-03: 晚饭买了西红柿和鸡蛋。",
+      "2023-05-04: 周末打算去图书馆看书。"
+    ]);
+  });
 });

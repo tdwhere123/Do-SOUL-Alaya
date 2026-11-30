@@ -358,7 +358,9 @@ export function collectUnopenedDirectoryMenu(
   return out;
 }
 
-function compactAssistantTurnsIfUnquoted(cand: QaDeliveredCandidate): QaDeliveredCandidate {
+function compactAssistantTurnsIfUnquoted(
+  cand: QaDeliveredCandidate, candQuotes: readonly ConvergeQaMatchedQuote[]
+): QaDeliveredCandidate {
   const parts = cand.content.split(/(?=\n(?:User|Assistant):\s)/u);
   if (parts.length < 2) return cand;
   let changed = false;
@@ -366,6 +368,8 @@ function compactAssistantTurnsIfUnquoted(cand: QaDeliveredCandidate): QaDelivere
     const prefix = rawSeg.startsWith("\n") ? "\n" : "";
     const turn = prefix.length > 0 ? rawSeg.slice(1) : rawSeg;
     if (!turn.startsWith("Assistant:") || turn.length <= 560) return rawSeg;
+    const normTurn = turn.replace(/\s+/gu, " ").trim();
+    if (candQuotes.some((q) => locateVerbatimQuoteSpan(normTurn, q.quote) !== undefined)) return rawSeg;
     changed = true;
     return `${prefix}${turn.slice(0, 380)}\n[...]\n${turn.slice(-140)}`;
   });
@@ -380,37 +384,17 @@ export function compactPostMapDistilledPassages(
   rawDistilledPassages: readonly QaDeliveredCandidate[], baseTierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
   matchedQuotes: readonly ConvergeQaMatchedQuote[], charBudget = 22_000
 ): QaDeliveredCandidate[] {
-  const quotedRefs = new Set<QaDeliveredCandidate>(), assistantQuotedRefs = new Set<QaDeliveredCandidate>();
-  const quotedIds = new Set<string>(), assistantQuotedIds = new Set<string>();
-  for (const q of matchedQuotes) {
-    let seg = q.seg;
-    if (seg === undefined) {
-      if (q.candidate !== undefined) seg = extractVerbatimTurnSlice(q.candidate.content, q.quote)?.seg;
-      else for (const cand of rawDistilledPassages) {
-        if (cand.objectId === q.objectId && (seg = extractVerbatimTurnSlice(cand.content, q.quote)?.seg) !== undefined) break;
-      }
-    }
-    const isAsstSeg = seg?.trimStart().startsWith("Assistant:") === true;
-    if (q.candidate !== undefined) {
-      quotedRefs.add(q.candidate); if (isAsstSeg) assistantQuotedRefs.add(q.candidate);
-    } else {
-      quotedIds.add(q.objectId); if (isAsstSeg) assistantQuotedIds.add(q.objectId);
-    }
-  }
-  const hasOriginOrId = (cand: QaDeliveredCandidate, refs: ReadonlySet<QaDeliveredCandidate>, ids: ReadonlySet<string>): boolean => {
-    if (refs.has(cand)) return true;
-    const origin = BOUNDED_ORIGIN.get(cand);
-    return (origin !== undefined && refs.has(origin)) || ids.has(cand.objectId);
-  };
   const compactLongAssistantTurns = rawDistilledPassages.reduce((s, c) => s + c.content.length, 0) > 14_000;
   const prepared: QaDeliveredCandidate[] = [];
   const unquoted: QaDeliveredCandidate[] = [];
   let quotedChars = 0;
   const quotedFlags = rawDistilledPassages.map((cand) => {
-    const quoted = hasOriginOrId(cand, quotedRefs, quotedIds);
-    if (!quoted) { prepared.push(cand); unquoted.push(cand); return false; }
-    const nextCand = compactLongAssistantTurns && !hasOriginOrId(cand, assistantQuotedRefs, assistantQuotedIds)
-      ? compactAssistantTurnsIfUnquoted(cand) : cand;
+    const origin = BOUNDED_ORIGIN.get(cand);
+    const candQuotes = matchedQuotes.filter(
+      (q) => q.candidate === cand || (origin !== undefined && q.candidate === origin) || (q.candidate === undefined && q.objectId === cand.objectId)
+    );
+    if (candQuotes.length === 0) { prepared.push(cand); unquoted.push(cand); return false; }
+    const nextCand = compactLongAssistantTurns ? compactAssistantTurnsIfUnquoted(cand, candQuotes) : cand;
     prepared.push(nextCand);
     quotedChars += nextCand.content.length;
     return true;
