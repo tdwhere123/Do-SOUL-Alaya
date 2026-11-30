@@ -22,7 +22,7 @@ const WH_OPENER_RE = new RegExp(
 );
 const POLITE_REQUEST_RE = /^(?:can|could|would|will)\s+you\b/iu;
 const ES_ACCENTED_WH_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/iu;
-const EMBEDDED_WH_REQUEST_RE = /(?<![\p{L}\p{N}_])(?:tell|say|share|explain|describe|show|remind|clarify|confirm|indicate|mention|state|specify|know|remember|recall|see|hear|heard|find\s+out|let\s+(?:me|us)\s+know|ask|asked|asks|asking|wonder|wondered|inquire|inquired|preguntar|preguntó|demander|demandé|savoir|savez|sais|dire|dites|expliquer|raconter|decir(?:me|nos)?|explicar|contar|saber|sabes)(?:\s+(?:me|us|moi|nous))?(?:\s+(?:with|for|to|from|in|on|at|by|about|of|con|para|por|de|en|avec|pour|dans|sur))?\s+(?:what|which|where|when|who|whom|whose|why|how|whether|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
+const EMBEDDED_WH_REQUEST_RE = /(?<![\p{L}\p{N}_])(?:tell|told|say|said|share|shared|explain|explained|describe|described|show|showed|remind|reminded|clarify|confirm|indicate|mention|mentioned|state|stated|specify|know|knew|known|remember|remembered|recall|recalled|recollect|find\s+out|let\s+(?:me|us)\s+know|ask|asked|asks|asking|wonder|wondered|inquire|inquired|savoir|savez|sais|dire|dites|expliquer|raconter|demander|demandé|decir(?:me|nos)?|explicar|contar|saber|sabes|preguntar|preguntó|recordar|recuerdas)[^.;:!?]{0,48}\s+(?:what|which|where|when|who|whom|whose|why|how|whether|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
 const NON_MODIFIER_WH_RE = /(?<![\p{L}\p{N}_])(?:what|whom|whose|why|how)(?![\p{L}\p{N}_])/iu;
 const CJK_WH_IN_SITU_RE = /什么|什麼|哪(?:里|裡|儿|兒|个|個|些|种|種|位|家)?|谁|誰|何时|何時|为什么|為什麼|怎么|怎麼|如何|多少|几(?=个|個|本|次|天|年|月|周|週|人|位|家|点|點|岁|歲)|幾|なに|何(?:を|が|に|で|と|から|まで|人|回|個|日|月|年|時)|どこ|いつ|だれ|誰|なぜ|どうして|どの|どれ|どんな|いくら/u;
 const POLAR_AUX_OPENER_RE = /^(?:did|do|does|is|are|was|were|am|has|have|had|can|could|will|would|should|may|might|must|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|hadn't|can't|couldn't|won't|wouldn't|shouldn't|est-ce\s+que)\b/iu;
@@ -204,22 +204,30 @@ function extractHolders(check: Record<string, unknown>, excludeUserAssistant: bo
   return out;
 }
 
+const QUOTED_SPAN_RE = /"[^"\r\n]{1,120}"|(?<!\p{L})'[^'\r\n]{1,120}'(?!\p{L})|\u201c[^\u201d\r\n]{1,120}\u201d|\u2018[^\u2019\r\n]{1,120}\u2019|«[^»\r\n]{1,120}»|「[^」\r\n]{1,120}」|『[^』\r\n]{1,120}』|《[^》\r\n]{1,120}》/gu;
+
+function stripQuotedSpans(text: string): string {
+  return text.replace(QUOTED_SPAN_RE, " ").replace(/\s+/gu, " ").trim();
+}
+
 function hasPositivePolarQuestionEvidence(question: string | undefined): boolean {
   if (question === undefined) return true;
   const q = question.normalize("NFKC").trim();
   if (q.length === 0) return false;
-  const lead = q.replace(/^["'\u2018\u201c(\s]+/u, "");
+  const outer = stripQuotedSpans(q);
+  const effectiveQ = outer.length > 0 ? outer : q;
+  const lead = effectiveQ.replace(/^["'\u2018\u201c(\s]+/u, "");
   if (
     POLITE_REQUEST_RE.test(lead) ||
     WH_OPENER_RE.test(lead) ||
-    ES_ACCENTED_WH_RE.test(q) ||
-    CJK_WH_IN_SITU_RE.test(q) ||
-    EMBEDDED_WH_REQUEST_RE.test(q) ||
-    NON_MODIFIER_WH_RE.test(q)
+    ES_ACCENTED_WH_RE.test(effectiveQ) ||
+    CJK_WH_IN_SITU_RE.test(effectiveQ) ||
+    EMBEDDED_WH_REQUEST_RE.test(effectiveQ) ||
+    NON_MODIFIER_WH_RE.test(effectiveQ)
   ) {
     return false;
   }
-  return POLAR_AUX_OPENER_RE.test(lead) || lead.startsWith("¿") || CJK_POLAR_RE.test(q);
+  return POLAR_AUX_OPENER_RE.test(lead) || lead.startsWith("¿") || CJK_POLAR_RE.test(effectiveQ);
 }
 function isEffectivePolarCounter(check: Record<string, unknown>, question: string | undefined): boolean {
   return check.is_polar_yes_no === true && hasPositivePolarQuestionEvidence(question) &&
@@ -278,24 +286,26 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   if (question === undefined) return recordLang ?? "en";
   const q = question.normalize("NFKC").trim();
   if (q.length === 0) return recordLang ?? "en";
-  const latin = (q.match(/\p{Script=Latin}/gu) ?? []).length;
-  const han = (q.match(/\p{Script=Han}/gu) ?? []).length;
-  const kana = (q.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
-  const hangul = (q.match(/\p{Script=Hangul}/gu) ?? []).length;
+  const outer = stripQuotedSpans(q);
+  const effectiveQ = outer.length > 0 ? outer : q;
+  const latin = (effectiveQ.match(/\p{Script=Latin}/gu) ?? []).length;
+  const han = (effectiveQ.match(/\p{Script=Han}/gu) ?? []).length;
+  const kana = (effectiveQ.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
+  const hangul = (effectiveQ.match(/\p{Script=Hangul}/gu) ?? []).length;
+  const cjk = han + kana + hangul;
+  if (recordLang !== undefined) {
+    if (CJK_ABSTENTION_LANGS.has(recordLang) && cjk > 0 && cjk * 2 >= latin) return recordLang;
+    if (LATIN_ABSTENTION_LANGS.has(recordLang) && latin >= cjk) return recordLang;
+  }
   if (kana > 0 && han + kana >= latin) return "ja";
   if (kana === 0 && han > 0 && han >= latin) return "zh";
   if (hangul > 0 && hangul >= latin) return "ko";
-  const filteredRecLang =
-    recordLang !== undefined && latin > (han + kana + hangul) * 2 && CJK_ABSTENTION_LANGS.has(recordLang)
-      ? undefined
-      : recordLang;
-  if (/[¿¡]/u.test(q) || ES_STRICT_MARKER_RE.test(q)) return "es";
-  if (filteredRecLang !== undefined && LATIN_ABSTENTION_LANGS.has(filteredRecLang)) return filteredRecLang;
-  if (FR_MARKER_RE.test(q)) return "fr";
-  if (DE_MARKER_RE.test(q)) return "de";
-  if (PT_MARKER_RE.test(q)) return "pt";
-  if (IT_MARKER_RE.test(q)) return "it";
-  if (ES_SHARED_VERB_RE.test(q)) return "es";
+  if (/[¿¡]/u.test(effectiveQ) || ES_STRICT_MARKER_RE.test(effectiveQ)) return "es";
+  if (FR_MARKER_RE.test(effectiveQ)) return "fr";
+  if (DE_MARKER_RE.test(effectiveQ)) return "de";
+  if (PT_MARKER_RE.test(effectiveQ)) return "pt";
+  if (IT_MARKER_RE.test(effectiveQ)) return "it";
+  if (ES_SHARED_VERB_RE.test(effectiveQ)) return "es";
   return "en";
 }
 

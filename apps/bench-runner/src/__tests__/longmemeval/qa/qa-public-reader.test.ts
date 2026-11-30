@@ -2022,10 +2022,22 @@ describe("chunked map-reduce reader", () => {
     );
     expect(askedEmbeddedWhere).not.toMatch(/^No\b/u);
 
-    // Valid polar Spanish ¿Pintó..., CJK ...吗？, and English/Spanish polar questions with adverbial modifiers allow polar counter-attribution
+    const interveningAdverbWhen = extractReaderFinalAnswer(
+      rawReply,
+      "Do you remember exactly when Marco painted this canvas?"
+    );
+    expect(interveningAdverbWhen).toBe(
+      "The provided memories do not contain sufficient information to answer this question for Marco."
+    );
+    expect(interveningAdverbWhen).not.toMatch(/^No\b/u);
+
+    // Valid polar Spanish ¿Pintó..., CJK ...吗？, and English/Spanish polar questions with adverbial modifiers or quoted wh-titles allow polar counter-attribution
     expect(extractReaderFinalAnswer(rawReply, "¿Pintó Marco este lienzo?")).toBe("No — Elena (painted this canvas).");
     expect(extractReaderFinalAnswer(rawReply, "这幅画是Marco画的吗？")).toBe("No — Elena (painted this canvas).");
     expect(extractReaderFinalAnswer(rawReply, "Did Marco paint this canvas when he lived in Rome?")).toBe(
+      "No — Elena (painted this canvas)."
+    );
+    expect(extractReaderFinalAnswer(rawReply, "Did Marco buy ‘What Dreams May Come’?")).toBe(
       "No — Elena (painted this canvas)."
     );
     expect(extractReaderFinalAnswer(rawReply, "¿Pintó Marco este lienzo cuando vivía en Roma?")).toBe(
@@ -2086,6 +2098,18 @@ describe("chunked map-reduce reader", () => {
       extractReaderFinalAnswer(
         JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown", question_language: "zh" }),
         "When did I visit 東京?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown", question_language: "en" }),
+        "Where did Ana display ‘¿Qué ves?’"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown" }),
+        "Where did Ana display ‘¿Qué ves?’"
       )
     ).toBe("The provided memories do not contain sufficient information to answer this question.");
     expect(
