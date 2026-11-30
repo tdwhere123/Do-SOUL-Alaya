@@ -79,10 +79,15 @@ export function assertDerivedTargetSafe(targetPath: string, label: string): void
 }
 
 export function assertDerivedSqliteTargetClean(derivedPath: string): void {
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+  assertNotHeldOut(derivedPath);
+  assertNoSymlinkOrHardLinkTarget(derivedPath, "derived snapshot");
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
     const candidate = `${derivedPath}${suffix}`;
     assertNotHeldOut(candidate);
     assertNoSymlinkOrHardLinkTarget(candidate, `derived snapshot${suffix}`);
+    if (lstatSync(candidate, { throwIfNoEntry: false }) !== undefined) {
+      throw new AlayaError("CONFLICT", `refusing pre-existing SQLite sidecar (${candidate})`);
+    }
   }
   assertNotHeldOut(dirname(derivedPath));
 }
@@ -91,11 +96,6 @@ export function cleanupSqliteSidecars(dbPath: string): void {
   for (const suffix of ["-wal", "-shm", "-journal"]) {
     rmSync(`${dbPath}${suffix}`, { force: true });
   }
-}
-
-export function cleanupStagedSqliteFiles(stagedPath: string): void {
-  rmSync(stagedPath, { force: true });
-  cleanupSqliteSidecars(stagedPath);
 }
 
 export function validateWritableOutputTarget(
@@ -194,7 +194,7 @@ export function copyAdmittedFdToExclusiveTemp(
       try { closeSync(outFd); } catch { /* Already closed */ }
     }
     if (created) {
-      cleanupStagedSqliteFiles(stagedPath);
+      rmSync(stagedPath, { force: true });
     }
     throw error;
   }
@@ -246,6 +246,7 @@ export function writeTempAndRenameNoFollow(
 }
 
 export interface StagedDerivedSnapshot {
+  readonly stageDir: string;
   readonly stagedPath: string;
   readonly derivedPath: string;
   readonly derivedSha256: string;
@@ -293,11 +294,10 @@ export function commitStagedOutputs(
       "derived snapshot",
       admittedInputDevInos
     );
-    if (alreadyExists) {
-      cleanupStagedSqliteFiles(mat.stagedPath);
-    } else {
+    if (!alreadyExists) {
       renameSync(mat.stagedPath, mat.derivedPath);
     }
+    rmSync(mat.stageDir, { recursive: true, force: true });
     if (!isKernelPhysicalNamedPath(mat.derivedPath) || !isKernelContainedPath(boundOutDir, mat.derivedPath)) {
       throw new AlayaError("CONFLICT", `refusing uncontained derived snapshot copy: ${mat.derivedPath}`);
     }

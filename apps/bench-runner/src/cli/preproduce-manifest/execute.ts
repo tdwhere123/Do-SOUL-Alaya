@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import BetterSqlite3 from "better-sqlite3";
 import { AlayaError } from "@do-soul/alaya-protocol";
@@ -23,7 +23,6 @@ import {
   assertDerivedTargetSafe,
   assertDirectoryTargetNotSymlink,
   assertParentDirectoryWritableIfExists,
-  cleanupStagedSqliteFiles,
   commitStagedOutputs,
   queueStagedWrite,
   sha256Utf8,
@@ -108,7 +107,7 @@ export async function runPreproduceManifest(args: PreproduceManifestArgs): Promi
     return 0;
   } finally {
     for (const mat of pendingStagedSnapshots) {
-      cleanupStagedSqliteFiles(mat.stagedPath);
+      rmSync(mat.stageDir, { recursive: true, force: true });
     }
     closeAllOpenSnapshots(openSnapshots);
   }

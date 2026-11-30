@@ -1,5 +1,5 @@
 import { lstatSync } from "node:fs";
-import { AlayaError } from "@do-soul/alaya-protocol";
+import { AlayaError, canonicalJson } from "@do-soul/alaya-protocol";
 import { chainIdentity } from "../../runs/recall-measurement/contract.js";
 import { assertNotHeldOut, resolveKernelPath } from "../manifest-qa/held-out.js";
 import {
@@ -368,6 +368,6 @@ export function buildDerivedPreparationEnvelope(
   const nextIdentity = chainIdentity(nextPayload);
   return {
     identity: nextIdentity,
-    text: `${JSON.stringify({ identity: nextIdentity, payload: nextPayload })}\n`
+    text: `${canonicalJson({ identity: nextIdentity, payload: nextPayload })}\n`
   };
 }

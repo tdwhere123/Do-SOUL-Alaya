@@ -477,7 +477,7 @@ describe("preproduce-manifest CLI", () => {
     expect(retryRes.code).toBe(2);
     expect(retryRes.stderr).toContain("unique workspace_id");
     expect({ d1: sha256File(derived1), d2: sha256File(derived2), m: sha256File(outManifest), r: sha256File(receiptPath) }).toEqual(prior);
-    expect(readdirSync(join(outDir, "snapshots")).some((name) => name.includes(".tmp-"))).toBe(false);
+    expect(readdirSync(join(outDir, "snapshots")).some((name) => name.startsWith(".stage-") || name.includes(".tmp-"))).toBe(false);
     expect(readdirSync(dirname(derived1)).some((name) => name.includes(".tmp-"))).toBe(false);
     expect(readdirSync(dirname(derived2)).some((name) => name.includes(".tmp-"))).toBe(false);
 
@@ -486,7 +486,7 @@ describe("preproduce-manifest CLI", () => {
       writeFileSync(`${snap1}-wal`, "late-wal-write");
       await expect(materializeDerivedSnapshot({ boundOutDir: outDir, source: opened, requestedWorkspaceIds: ["ws-one"] })).rejects.toThrow("leftover WAL");
       expect(sha256File(derived1)).toBe(prior.d1);
-      expect(readdirSync(join(outDir, "snapshots")).some((name) => name.includes(".tmp-"))).toBe(false);
+      expect(readdirSync(join(outDir, "snapshots")).some((name) => name.startsWith(".stage-") || name.includes(".tmp-"))).toBe(false);
     } finally {
       closeSync(opened.fd);
       rmSync(`${snap1}-wal`, { force: true });
@@ -593,9 +593,54 @@ describe("preproduce-manifest CLI", () => {
         receipt: sha256File(receiptPath),
         dbV1: sha256File(dbV1Path)
       }).toEqual(priorHashes);
-      expect(readdirSync(join(outDir, "snapshots")).some((name) => name.includes(".tmp-"))).toBe(false);
+      expect(readdirSync(join(outDir, "snapshots")).some((name) => name.startsWith(".stage-") || name.includes(".tmp-"))).toBe(false);
     } finally {
       chmodSync(roDir, 0o755);
+    }
+  });
+
+  it("canonicalizes derived preparation envelopes across key-reordered receipts and leaves zero .stage-* dirs on success or destination-guard failure", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-canonical-stage-"));
+    roots.push(root);
+    const snap = join(root, "snap.sqlite");
+    const snapSha = await createZeroRelationsSnapshotFixture(snap);
+
+    const payloadA = { contract: "semantic-chain-source-preparation-v1", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS };
+    const payloadB = { workspace_id: WS, snapshot_sha256: snapSha, snapshot_path: snap, contract: "semantic-chain-source-preparation-v1" };
+    const prepId = chainIdentity(payloadA);
+    expect(chainIdentity(payloadB)).toBe(prepId);
+
+    const prepA = join(root, "prep-a.json");
+    const prepB = join(root, "prep-b.json");
+    writeFileSync(prepA, JSON.stringify({ identity: prepId, payload: payloadA }));
+    writeFileSync(prepB, JSON.stringify({ payload: payloadB, identity: prepId }));
+
+    const manifestPath = join(root, "manifest.json");
+    const outDir = join(root, "out-dir");
+    const outManifest = join(root, "manifest_out.json");
+    writeFileSync(manifestPath, JSON.stringify({
+      panel24: [
+        { question_id: "q1", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS, config: { snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS, source_index: { preparation_path: prepA, preparation_identity: prepId } } },
+        { question_id: "q2", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS, config: { snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS, source_index: { preparation_path: prepB, preparation_identity: prepId } } }
+      ]
+    }));
+
+    expect(await runPreproduceManifestCommand(["--manifest", manifestPath, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+    const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      panel24: Array<{ snapshot_sha256: string; config: { source_index: { preparation_path: string; preparation_identity: string } } }>;
+    };
+    expect(rewritten.panel24[0]!.config.source_index).toEqual(rewritten.panel24[1]!.config.source_index);
+    expect(readdirSync(join(outDir, "snapshots")).some((name) => name.startsWith(".stage-") || name.includes(".tmp-"))).toBe(false);
+
+    const multiSnap = join(root, "multi-ws.sqlite");
+    await createZeroRelationsSnapshotFixture(multiSnap, ["ws-one", "ws-two"]);
+    const guardOutDir = join(root, "guard-fail-out");
+    const opened = openAndHashAdmittedRegularFile(multiSnap, "snapshot_path");
+    try {
+      await expect(materializeDerivedSnapshot({ boundOutDir: guardOutDir, source: opened, requestedWorkspaceIds: [undefined] })).rejects.toThrow("unique workspace_id");
+      expect(readdirSync(join(guardOutDir, "snapshots")).some((name) => name.startsWith(".stage-") || name.includes(".tmp-"))).toBe(false);
+    } finally {
+      closeSync(opened.fd);
     }
   });
 });
