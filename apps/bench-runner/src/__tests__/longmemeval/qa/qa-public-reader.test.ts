@@ -691,39 +691,22 @@ describe("chunked map-reduce reader", () => {
     expect(verdict.correct).toBe(true);
   });
 
-  it("preserves full context on <=16 passages and <=12000 chars (or alreadyConverged) without invoking Map, and runs Map above threshold", async () => {
-    const fastPathPassages = Array.from({ length: 16 }, (_, idx) => ({
-      objectId: `fb-${idx + 1}`,
-      content: `Fallback passage ${idx + 1}`,
-      eventDate: `2023-05-${String((idx % 16) + 1).padStart(2, "0")}T10:00:00.000Z`,
-      sourceRank: idx + 1
-    }));
-    const fastPathChat = fakeChat([]);
-    const fastPathResult = await buildDistilledQaAnswerContext({
-      delivered: fastPathPassages,
-      question: "Anything?",
-      questionDate: "2023-06-01",
-      chat: fastPathChat.chat
-    });
-    expect(fastPathChat.calls).toHaveLength(0);
-    expect(fastPathResult.exposures).toHaveLength(16);
-
-    const preConvergedPassages = Array.from({ length: 20 }, (_, idx) => ({
+  it("preserves full context on <=64 passages and <=42000 chars without invoking Map, and runs Map when >64 passages", async () => {
+    const mediumPassages = Array.from({ length: 20 }, (_, idx) => ({
       objectId: `fb-${idx + 1}`,
       content: `Fallback passage ${idx + 1}`,
       eventDate: `2023-05-${String((idx % 20) + 1).padStart(2, "0")}T10:00:00.000Z`,
       sourceRank: idx + 1
     }));
-    const preConvergedChat = fakeChat([]);
-    const preConvergedResult = await buildDistilledQaAnswerContext({
-      delivered: preConvergedPassages,
-      extras: { alreadyConverged: true },
+    const mediumChat = fakeChat([]);
+    const mediumResult = await buildDistilledQaAnswerContext({
+      delivered: mediumPassages,
       question: "Anything?",
       questionDate: "2023-06-01",
-      chat: preConvergedChat.chat
+      chat: mediumChat.chat
     });
-    expect(preConvergedChat.calls).toHaveLength(0);
-    expect(preConvergedResult.exposures).toHaveLength(20);
+    expect(mediumChat.calls).toHaveLength(0);
+    expect(mediumResult.exposures).toHaveLength(20);
 
     const largePassages = Array.from({ length: 66 }, (_, idx) => ({
       objectId: `fb-${idx + 1}`,

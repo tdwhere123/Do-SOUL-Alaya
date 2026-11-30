@@ -8,11 +8,11 @@ import {
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const SHORT_TURN_MAX_UTF8_BYTES = 600;
-const CONTINUATION_BYTE_BUDGET = 32_768;
-const DEFAULT_MAX_OPEN_POINTER_CALLS = 12;
-const MAX_INCOMPLETE_CONTINUATIONS = 6;
-const MAX_DIRECTORY_OPENS = 5;
-const MAX_SHORT_TURN_ADJACENT = 3;
+const CONTINUATION_BYTE_BUDGET = 12_288;
+const DEFAULT_MAX_OPEN_POINTER_CALLS = 6;
+const MAX_INCOMPLETE_CONTINUATIONS = 3;
+const MAX_DIRECTORY_OPENS = 3;
+const MAX_SHORT_TURN_ADJACENT = 2;
 
 export interface PlannedOpenPointerCall {
   readonly kind: "continue_incomplete" | "open_directory" | "expand_short_turn";
@@ -74,14 +74,12 @@ function collectIncompleteContinuations(
       : undefined;
     const coverage = asPublicRecord(row.coverage);
     const targetSpan = asPublicRecord(asPublicRecord(row.target)?.span);
-    const isIncomplete = row.payload_available === false
-      || coverage?.more_after === true
-      || targetSpan?.content_complete === false;
-    const startOffset = openAt !== undefined
-      ? openAt
-      : isIncomplete
-        ? 0
+    const fallbackOffset = coverage?.more_after === true && typeof coverage.next_offset === "number"
+      ? coverage.next_offset
+      : targetSpan?.content_complete === false && typeof targetSpan.content_end === "number"
+        ? targetSpan.content_end
         : undefined;
+    const startOffset = openAt ?? fallbackOffset;
     if (startOffset === undefined || !Number.isSafeInteger(startOffset) || startOffset < 0) continue;
     candidates.push({ label, startOffset, hasOpenAt: openAt !== undefined, rank: index });
   }
@@ -129,12 +127,7 @@ function collectDirectoryOpens(
     usedLabels.add(candidate.label);
     out.push({
       kind: "open_directory",
-      args: {
-        delivery_id: deliveryId,
-        label: candidate.label,
-        byte_budget: CONTINUATION_BYTE_BUDGET,
-        adjacent_turns: 2
-      }
+      args: { delivery_id: deliveryId, label: candidate.label, adjacent_turns: 2 }
     });
   }
   return out;
