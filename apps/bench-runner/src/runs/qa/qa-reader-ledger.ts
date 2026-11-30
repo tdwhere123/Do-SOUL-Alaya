@@ -273,6 +273,8 @@ function extractBindingTokens(text: string, exclude: ReadonlySet<string>): strin
 }
 const bindingTokensMatch = (a: string, b: string): boolean =>
   a === b || (!HAN_CHAR_RE.test(a) && !HAN_CHAR_RE.test(b) && a.length >= 4 && b.length >= 4 && a.slice(0, Math.max(4, Math.min(a.length, b.length) - 2)) === b.slice(0, Math.max(4, Math.min(a.length, b.length) - 2)));
+const extractQuotedTitles = (s: string): string[] =>
+  [...s.normalize("NFKC").matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).toLowerCase().replace(/\s+/gu, " ").trim());
 function polarPremiseBindsToQuestion(premise: string, qp: string, question: string): boolean {
   const exclude = new Set(normTokenList(qp).map(foldStem));
   const premiseTokens = extractBindingTokens(premise, exclude), questionTokens = extractBindingTokens(question, exclude);
@@ -284,6 +286,8 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
     .replace(/\uE000(\d+)\uE001/gu, (_, i) => quoted[Number(i)]!);
   const coreQTokens = extractBindingTokens(coreQuestion, exclude);
   if (coreQTokens.length < 2 || !coreQTokens.every((qt) => premiseTokens.some((pt) => bindingTokensMatch(pt, qt)))) return false;
+  const pTitles = extractQuotedTitles(premise), qTitles = extractQuotedTitles(coreQuestion);
+  if ((pTitles.length > 0 || qTitles.length > 0) && (pTitles.length !== qTitles.length || !pTitles.every((t, i) => t === qTitles[i]))) return false;
   const unquotedQ = stripQuotedSpans(question), normQ = question.normalize("NFKC").replace(/\s+/gu, " ").trim();
   if (unquotedQ.length > 0 && unquotedQ !== normQ) {
     const uqP = extractBindingTokens(stripQuotedSpans(premise), exclude), uqQ = extractBindingTokens(unquotedQ, exclude);
@@ -338,12 +342,12 @@ const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number
   ["fr", /(?<![\p{L}\p{N}_])est-ce(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
   ["fr", /(?<![\p{L}\p{N}_])(?:quel(?:le)?s?|quoi|où|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle|dans|avec|chez)(?![\p{L}\p{N}_])/giu, 1],
   ["de", /(?<![\p{L}\p{N}_])(?:wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
-  ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|woher|wohin|wieso|weshalb|wurde[ns]?|für|über|nicht|keine[nsmr]?)(?![\p{L}\p{N}_])/giu, 1],
-  ["pt", /^\s*onde(?![\p{L}\p{N}_])/giu, 2],
-  ["pt", /(?<![\p{L}\p{N}_])(?:quem|qual|quais|não|são)(?![\p{L}\p{N}_])/giu, 1],
-  ["it", /^\s*dove(?![\p{L}\p{N}_])/giu, 2],
-  ["it", /(?<![\p{L}\p{N}_])(?:perché|chi|quale|quali|è)(?![\p{L}\p{N}_])/giu, 1],
-  ["en", /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
+  ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|wen|wem|wessen|warum|wann|woher|wohin|wieso|weshalb|wurde[ns]?|für|über|nicht|keine[nsmr]?|dieses|dieser|diese)(?![\p{L}\p{N}_])/giu, 1],
+  ["pt", /^\s*(?:onde|quem)(?![\p{L}\p{N}_])/giu, 2],
+  ["pt", /(?<![\p{L}\p{N}_])(?:qual|quais|não|são)(?![\p{L}\p{N}_])/giu, 1],
+  ["it", /^\s*(?:dove|chi)(?![\p{L}\p{N}_])/giu, 2],
+  ["it", /(?<![\p{L}\p{N}_])(?:perché|quale|quali|è)(?![\p{L}\p{N}_])/giu, 1],
+  ["en", /^\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
 ];
 
 function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {
@@ -362,18 +366,23 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   if (kana > 0 && han + kana >= latin) return "ja";
   if (kana === 0 && han > 0 && han >= latin) return "zh";
   if (hangul > 0 && hangul >= latin) return "ko";
+  const markerText = effectiveQ !== effectiveQ.toUpperCase() ? effectiveQ.replace(/(?<=\S\s+)\p{Lu}[\p{Ll}\p{M}]*/gu, " ") : effectiveQ;
   const scores: Record<string, number> = {};
   for (const [lang, re, weight] of LATIN_MARKER_RULES) {
-    const hits = (effectiveQ.match(re) ?? []).length;
+    const hits = (markerText.match(re) ?? []).length;
     if (hits > 0) scores[lang] = (scores[lang] ?? 0) + hits * weight;
   }
   const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
-  if (ranked.length > 0 && ranked[0]![1] > (ranked[1]?.[1] ?? 0)) return ranked[0]![0] as AbstentionLang;
-  if (recordLang !== undefined) {
-    if (CJK_ABSTENTION_LANGS.has(recordLang) && cjk > 0) return recordLang;
-    if (LATIN_ABSTENTION_LANGS.has(recordLang) && latin >= cjk) return recordLang;
+  const bestLang = ranked[0]?.[0] as AbstentionLang | undefined;
+  const bestScore = ranked[0]?.[1] ?? 0;
+  const secondScore = ranked[1]?.[1] ?? 0;
+  const scriptOk = recordLang !== undefined &&
+    ((CJK_ABSTENTION_LANGS.has(recordLang) && cjk > 0 && cjk * 2 >= latin) || (LATIN_ABSTENTION_LANGS.has(recordLang) && latin >= cjk));
+  if (scriptOk) {
+    if (bestLang !== undefined && bestLang !== recordLang && bestScore >= 2 && bestScore > secondScore) return bestLang;
+    return recordLang;
   }
-  return "en";
+  return bestLang !== undefined && bestScore > secondScore ? bestLang : "en";
 }
 
 const ABSTENTION_TEMPLATES: Record<AbstentionLang, readonly [string, (qp: string) => string, string]> = {
