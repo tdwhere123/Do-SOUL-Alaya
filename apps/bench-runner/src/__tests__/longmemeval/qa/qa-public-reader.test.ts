@@ -1695,5 +1695,46 @@ describe("chunked map-reduce reader", () => {
       "Where did A. Chen travel?"
     );
     expect(validInitialPass).toBe("Kyoto.");
+
+    // 14. Contiguous name-span matching rejects split "A" + "Chen" across "Did B. Chen buy ticket A?"
+    const splitInitialTrap = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "bought ticket A",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "A. Chen",
+          attested_holders: ["A. Chen"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "A. Chen took route 5."
+      }),
+      "What route did B. Chen take to gate A?"
+    );
+    expect(splitInitialTrap).toContain("do not contain information to answer this question");
+
+    // 15. Polar override preserves abstention when holder also appears in question (uncertain grammatical role)
+    const bothInQuestionPolar = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "painted this canvas",
+          is_polar_yes_no: true,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Elena",
+          attested_holders: ["Marco"],
+          utterance_kind: "asserted_state_or_action",
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Cannot confirm whether Elena painted this canvas."
+      }),
+      "Did Marco paint this canvas for Elena?"
+    );
+    expect(bothInQuestionPolar).toBe("Cannot confirm whether Elena painted this canvas.");
+    expect(bothInQuestionPolar).not.toMatch(/^No\b/u);
   });
 });

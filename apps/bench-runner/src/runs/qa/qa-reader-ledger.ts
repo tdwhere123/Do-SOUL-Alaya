@@ -37,6 +37,7 @@ const ANSWER_TEXT_KEYS = [
 
 const ALPHA_TOKEN_RE = /^\p{L}+$/u;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
+const NAME_CONNECTOR_RE = /^[\s.'\u2019-]+$/u;
 
 function normTokenList(text: string): readonly string[] {
   const normalized = text.normalize("NFKC").toLowerCase().replace(/\u03c2/gu, "\u03c3");
@@ -65,40 +66,31 @@ function matchesHolderIdentity(a: string, b: string): boolean {
   return true;
 }
 
-function tokenMatchesInQuestion(
+function rawTokenMatchesNameToken(
   na: string,
-  qTokens: readonly string[],
-  qSet: ReadonlySet<string>,
+  rawTok: FtsSurfaceToken,
   rawQ: string,
-  rawQTokens: readonly FtsSurfaceToken[],
   questionIsAllLower: boolean
 ): boolean {
+  const qt = rawTok.text.toLowerCase().replace(/\u03c2/gu, "\u03c3");
   if (HAN_CHAR_RE.test(na)) {
-    return qSet.has(na) || qTokens.some((qt) => HAN_CHAR_RE.test(qt) && qt.includes(na));
+    return qt === na || (HAN_CHAR_RE.test(qt) && qt.includes(na));
   }
   const cpA = [...na];
   if (cpA.length === 1 && ALPHA_TOKEN_RE.test(na)) {
     const isCased = na.toUpperCase() !== na.toLowerCase();
-    if (!isCased || questionIsAllLower) return qSet.has(na);
-    return rawQTokens.some((rawTok) => {
-      const folded = rawTok.text.toLowerCase().replace(/\u03c2/gu, "\u03c3");
-      return [...folded].length === 1 && folded === na && (rawTok.text !== rawTok.text.toLowerCase() || rawQ[rawTok.end] === ".");
-    });
+    if (!isCased || questionIsAllLower) return qt === na;
+    return [...qt].length === 1 && qt === na && (rawTok.text !== rawTok.text.toLowerCase() || rawQ[rawTok.end] === ".");
   }
-  if (qSet.has(na)) return true;
-  if (!ALPHA_TOKEN_RE.test(na) || cpA.length < 5) return false;
-  for (const qt of qTokens) {
-    if (!ALPHA_TOKEN_RE.test(qt)) continue;
-    const cpB = [...qt];
-    if (cpB.length < 5 || Math.abs(cpA.length - cpB.length) > 1) continue;
-    const need = Math.max(cpA.length, cpB.length) - 1;
-    let match = true;
-    for (let i = 0; i < need; i += 1) {
-      if (cpA[i] !== cpB[i]) { match = false; break; }
-    }
-    if (match) return true;
+  if (qt === na) return true;
+  if (!ALPHA_TOKEN_RE.test(na) || cpA.length < 5 || !ALPHA_TOKEN_RE.test(qt)) return false;
+  const cpB = [...qt];
+  if (cpB.length < 5 || Math.abs(cpA.length - cpB.length) > 1) return false;
+  const need = Math.max(cpA.length, cpB.length) - 1;
+  for (let i = 0; i < need; i += 1) {
+    if (cpA[i] !== cpB[i]) return false;
   }
-  return false;
+  return true;
 }
 
 function appearsInQuestionSurface(name: string, question: string): boolean {
@@ -106,10 +98,26 @@ function appearsInQuestionSurface(name: string, question: string): boolean {
   if (nameTokens.length === 0) return false;
   const rawQ = question.normalize("NFKC");
   const rawQTokens = ftsSurfaceTokens(rawQ);
-  const qTokens = normTokenList(rawQ);
-  const qSet = new Set(qTokens);
   const questionIsAllLower = rawQ === rawQ.toLowerCase();
-  return nameTokens.every((na) => tokenMatchesInQuestion(na, qTokens, qSet, rawQ, rawQTokens, questionIsAllLower));
+  if (nameTokens.length === 1) {
+    return rawQTokens.some((tok) => rawTokenMatchesNameToken(nameTokens[0]!, tok, rawQ, questionIsAllLower));
+  }
+  const m = nameTokens.length;
+  for (let k = 0; k <= rawQTokens.length - m; k += 1) {
+    let allMatch = true;
+    for (let j = 0; j < m; j += 1) {
+      if (!rawTokenMatchesNameToken(nameTokens[j]!, rawQTokens[k + j]!, rawQ, questionIsAllLower)) {
+        allMatch = false;
+        break;
+      }
+      if (j < m - 1 && !NAME_CONNECTOR_RE.test(rawQ.slice(rawQTokens[k + j]!.end, rawQTokens[k + j + 1]!.start))) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) return true;
+  }
+  return false;
 }
 
 function normalizeEchoText(text: string): string {
@@ -162,12 +170,13 @@ function findPolarCounterOverride(checks: readonly Record<string, unknown>[], qu
       ) {
         continue;
       }
-      if (
-        hasQuestion &&
-        (check.is_third_person_named_subject === true || !GENERIC_HOLDERS.has(qp.toLowerCase())) &&
-        !appearsInQuestionSurface(qp, question!)
-      ) {
-        continue;
+      if (hasQuestion) {
+        if ((check.is_third_person_named_subject === true || !GENERIC_HOLDERS.has(qp.toLowerCase())) && !appearsInQuestionSurface(qp, question!)) {
+          continue;
+        }
+        if (namedHolders.some((h) => appearsInQuestionSurface(h, question!))) {
+          continue;
+        }
       }
       const premise = typeof check.queried_premise === "string" ? check.queried_premise.trim() : "";
       return premise.length > 0
