@@ -2256,7 +2256,11 @@ describe("chunked map-reduce reader", () => {
       ["watched ‘Dune 2’", "Did Marco watch ‘Dune 2’?", "No — Elena (watched ‘Dune 2’)."],
       ["went without tea", "Did Marco go with tea?", "The provided memories do not contain sufficient information to answer this question for Marco."],
       ["watched ‘Flying’", "Did Marco watch ‘Fly’?", "The provided memories do not contain sufficient information to answer this question for Marco."],
-      ["watched ‘Fly’", "Did Marco watch ‘Fly’?", "No — Elena (watched ‘Fly’)."]
+      ["watched ‘Fly’", "Did Marco watch ‘Fly’?", "No — Elena (watched ‘Fly’)."],
+      ["bought ‘雨后’", "Did Marco buy ‘雨以后’?", "The provided memories do not contain sufficient information to answer this question for Marco."],
+      ["bought ‘雨以后’", "Did Marco buy ‘雨以后’?", "No — Elena (bought ‘雨以后’)."],
+      ["bought ‘2020年后’", "Did Marco buy ‘2020年以后’?", "The provided memories do not contain sufficient information to answer this question for Marco."],
+      ["bought ‘2020年以后’", "Did Marco buy ‘2020年以后’?", "No — Elena (bought ‘2020年以后’)."]
     ] as const) {
       expect(
         extractReaderFinalAnswer(
@@ -2382,7 +2386,8 @@ describe("chunked map-reduce reader", () => {
       ["2020年以前而不是2020年以后写了《春雨》", "《春雨》是王在2020年以后而不是2020年以前写的吗？", "提供的记忆中没有关于王回答此问题的足够信息。"],
       ["2020年以后而不是2020年以前写了《春雨》", "《春雨》是王在2020年以后而不是2020年以前写的吗？", "No — 李 (2020年以后而不是2020年以前写了《春雨》)."],
       ["2020年后而不是2020年前写了《春雨》", "《春雨》是王在2020年以后而不是2020年以前写的吗？", "No — 李 (2020年后而不是2020年前写了《春雨》)."],
-      ["买了春雨这幅画", "王买了春之雨这幅画吗？", "提供的记忆中没有关于王回答此问题的足够信息。"]
+      ["买了春雨这幅画", "王买了春之雨这幅画吗？", "提供的记忆中没有关于王回答此问题的足够信息。"],
+      ["买了雨后这幅画", "王买了雨以后这幅画吗？", "提供的记忆中没有关于王回答此问题的足够信息。"]
     ] as const) {
       expect(
         extractReaderFinalAnswer(
