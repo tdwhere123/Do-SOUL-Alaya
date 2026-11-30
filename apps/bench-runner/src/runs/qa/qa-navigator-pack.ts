@@ -9,9 +9,9 @@ import { compactLowerTierDistractors } from "./qa-session-passage-pack.js";
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_SPAN_MENU = 24;
 const MAX_DIRECTORY_MENU = 24;
-export const TOP_TIER_ANCHOR_PASSAGES = 4;
+export const TOP_TIER_ANCHOR_PASSAGES = 2;
 export const MAX_DISTILLED_UNION_PASSAGES = 32;
-export const MAX_DISTILLED_UNION_CHARS = 34_000;
+export const MAX_DISTILLED_UNION_CHARS = 26_000;
 const MAX_SINGLE_UNION_PASSAGE_CHARS = 10_000;
 const MAX_POST_MERGE_PINNED_QUOTES = 14;
 const MAX_POST_MERGE_QUOTE_CHARS = 280;
@@ -247,45 +247,29 @@ export function mergeTopAnchorsWithMapHits(
   allPacked: readonly QaDeliveredCandidate[],
   matchedQuotes: readonly ConvergeQaMatchedQuote[] = []
 ): QaDeliveredCandidate[] {
-  const matchedCandidates = new Set(
-    matchedQuotes.flatMap((q) => (q.candidate !== undefined ? [q.candidate] : []))
-  );
-  const fallbackObjectIds = new Set(
-    matchedQuotes.flatMap((q) => (q.candidate === undefined ? [q.objectId] : []))
-  );
-  const isMatched = (c: QaDeliveredCandidate): boolean =>
-    matchedCandidates.has(c) || fallbackObjectIds.has(c.objectId);
+  const matchedCandidates = new Set(matchedQuotes.flatMap((q) => (q.candidate !== undefined ? [q.candidate] : [])));
+  const fallbackObjectIds = new Set(matchedQuotes.flatMap((q) => (q.candidate === undefined ? [q.objectId] : [])));
+  const isMatched = (c: QaDeliveredCandidate): boolean => matchedCandidates.has(c) || fallbackObjectIds.has(c.objectId);
   const anchors = allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES);
-  const quotedList: QaDeliveredCandidate[] = [];
-  const quotedSet = new Set<QaDeliveredCandidate>();
+  const quotedList: QaDeliveredCandidate[] = [], quotedSet = new Set<QaDeliveredCandidate>();
   const pushQuoted = (cand: QaDeliveredCandidate): void => {
     if (quotedSet.has(cand) || quotedList.length >= MAX_DISTILLED_UNION_PASSAGES) return;
-    quotedSet.add(cand);
-    quotedList.push(cand);
+    quotedSet.add(cand); quotedList.push(cand);
   };
   for (const cand of anchors) if (isMatched(cand)) pushQuoted(cand);
   for (const cand of convergedCandidates) if (isMatched(cand)) pushQuoted(cand);
 
-  const rawQuotedSum = quotedList.reduce(
-    (sum, cand) => sum + Math.min(cand.content.length, MAX_SINGLE_UNION_PASSAGE_CHARS),
-    0
-  );
-  const verifiedByCand = new Map<QaDeliveredCandidate, VerifiedQuotedTurn[]>();
-  const minFloorByCand = new Map<QaDeliveredCandidate, number>();
+  const rawQuotedSum = quotedList.reduce((sum, cand) => sum + Math.min(cand.content.length, MAX_SINGLE_UNION_PASSAGE_CHARS), 0);
+  const verifiedByCand = new Map<QaDeliveredCandidate, VerifiedQuotedTurn[]>(), minFloorByCand = new Map<QaDeliveredCandidate, number>();
   let totalMinFloor = 0;
   for (const cand of quotedList) {
     const visible = cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS);
-    const quotesForCand = matchedQuotes.filter(
-      (q) => q.candidate === cand || (q.candidate === undefined && q.objectId === cand.objectId)
-    );
+    const quotesForCand = matchedQuotes.filter((q) => q.candidate === cand || (q.candidate === undefined && q.objectId === cand.objectId));
     const verified = collectVerifiedQuotedTurns(visible, quotesForCand);
     const floor = minQuotedFloorChars(visible.length, verified);
-    verifiedByCand.set(cand, verified);
-    minFloorByCand.set(cand, floor);
-    totalMinFloor += floor;
+    verifiedByCand.set(cand, verified); minFloorByCand.set(cand, floor); totalMinFloor += floor;
   }
-  const remainingSurplus = Math.max(0, MAX_DISTILLED_UNION_CHARS - totalMinFloor);
-  const baseSurplus = quotedList.length === 0 ? 0 : Math.floor(remainingSurplus / quotedList.length);
+  const baseSurplus = quotedList.length === 0 ? 0 : Math.floor(Math.max(0, MAX_DISTILLED_UNION_CHARS - totalMinFloor) / quotedList.length);
   const boundedQuotedByCand = new Map<QaDeliveredCandidate, QaDeliveredCandidate>();
   let remainingQuotedChars = 0;
   for (const cand of quotedList) {
@@ -293,56 +277,37 @@ export function mergeTopAnchorsWithMapHits(
       ? MAX_SINGLE_UNION_PASSAGE_CHARS
       : Math.min(MAX_SINGLE_UNION_PASSAGE_CHARS, (minFloorByCand.get(cand) ?? 0) + baseSurplus);
     const bounded = boundQuotedCandidate(cand, capForCand, verifiedByCand.get(cand) ?? []);
-    boundedQuotedByCand.set(cand, bounded);
-    remainingQuotedChars += bounded.content.length;
+    boundedQuotedByCand.set(cand, bounded); remainingQuotedChars += bounded.content.length;
   }
   let remainingQuotedCount = quotedList.length;
 
-  const kept = new Set<QaDeliveredCandidate>();
-  const out: QaDeliveredCandidate[] = [];
+  const kept = new Set<QaDeliveredCandidate>(), out: QaDeliveredCandidate[] = [];
   let chars = 0;
   const addCandidate = (cand: QaDeliveredCandidate, bounded: QaDeliveredCandidate): void => {
-    kept.add(cand);
-    out.push(bounded);
-    chars += bounded.content.length;
-    if (quotedSet.has(cand)) {
-      remainingQuotedCount -= 1;
-      remainingQuotedChars -= bounded.content.length;
-    }
+    kept.add(cand); out.push(bounded); chars += bounded.content.length;
+    if (quotedSet.has(cand)) { remainingQuotedCount -= 1; remainingQuotedChars -= bounded.content.length; }
   };
   for (const cand of anchors) {
     if (kept.has(cand)) continue;
     if (quotedSet.has(cand)) {
       const bounded = boundedQuotedByCand.get(cand)!;
-      if (out.length < MAX_DISTILLED_UNION_PASSAGES && chars + bounded.content.length <= MAX_DISTILLED_UNION_CHARS) {
-        addCandidate(cand, bounded);
-      }
+      if (out.length < MAX_DISTILLED_UNION_PASSAGES && chars + bounded.content.length <= MAX_DISTILLED_UNION_CHARS) addCandidate(cand, bounded);
     } else {
       const bounded = boundUnionCandidate(cand);
-      if (
-        !isMatched(cand) &&
-        out.length + 1 + remainingQuotedCount <= MAX_DISTILLED_UNION_PASSAGES &&
-        chars + bounded.content.length + remainingQuotedChars <= MAX_DISTILLED_UNION_CHARS
-      ) {
+      if (!isMatched(cand) && out.length + 1 + remainingQuotedCount <= MAX_DISTILLED_UNION_PASSAGES && chars + bounded.content.length + remainingQuotedChars <= MAX_DISTILLED_UNION_CHARS) {
         addCandidate(cand, bounded);
       }
     }
   }
-  const quotedConverged = convergedCandidates.filter((c) => !kept.has(c) && quotedSet.has(c));
-  const otherConverged = convergedCandidates.filter((c) => !kept.has(c) && !isMatched(c));
-  for (const cand of quotedConverged) {
-    if (kept.has(cand) || out.length >= MAX_DISTILLED_UNION_PASSAGES) continue;
+  for (const cand of convergedCandidates) {
+    if (kept.has(cand) || !quotedSet.has(cand) || out.length >= MAX_DISTILLED_UNION_PASSAGES) continue;
     const bounded = boundedQuotedByCand.get(cand)!;
-    if (chars + bounded.content.length > MAX_DISTILLED_UNION_CHARS) continue;
-    addCandidate(cand, bounded);
+    if (chars + bounded.content.length <= MAX_DISTILLED_UNION_CHARS) addCandidate(cand, bounded);
   }
-  for (const cand of otherConverged) {
-    if (kept.has(cand)) continue;
+  for (const cand of convergedCandidates) {
+    if (kept.has(cand) || isMatched(cand)) continue;
     const bounded = boundUnionCandidate(cand);
-    if (out.length >= MAX_DISTILLED_UNION_PASSAGES || chars + bounded.content.length > MAX_DISTILLED_UNION_CHARS) {
-      continue;
-    }
-    addCandidate(cand, bounded);
+    if (out.length < MAX_DISTILLED_UNION_PASSAGES && chars + bounded.content.length <= MAX_DISTILLED_UNION_CHARS) addCandidate(cand, bounded);
   }
   return out;
 }
@@ -380,15 +345,12 @@ export function collectUnopenedDirectoryMenu(
     for (let i = 0; i < queues.length && out.length < MAX_DIRECTORY_MENU; i += 1) {
       const q = queues[i]!;
       while (cursors[i]! < q.length) {
-        const { stmtKey, ...item } = q[cursors[i]!]!;
-        cursors[i] = cursors[i]! + 1;
+        const { stmtKey, ...item } = q[cursors[i]!]!; cursors[i] = cursors[i]! + 1;
         const slotKey = `${item.deliveryId}:${item.label}`;
         if (openedSlotKeys.has(slotKey) || seenSlots.has(slotKey) || (stmtKey !== undefined && seenStmts.has(stmtKey))) continue;
-        seenSlots.add(slotKey);
-        if (stmtKey !== undefined) seenStmts.add(stmtKey);
+        seenSlots.add(slotKey); if (stmtKey !== undefined) seenStmts.add(stmtKey);
         out.push({ ref: `D${String(out.length + 1).padStart(2, "0")}`, ...item });
-        progressed = true;
-        break;
+        progressed = true; break;
       }
     }
     if (!progressed) break;
@@ -396,34 +358,66 @@ export function collectUnopenedDirectoryMenu(
   return out;
 }
 
-/** Keeps Map-quoted candidates completely untouched while compacting only unquoted distractors post-Map. */
+function compactAssistantTurnsIfUnquoted(cand: QaDeliveredCandidate): QaDeliveredCandidate {
+  const parts = cand.content.split(/(?=\n(?:User|Assistant):\s)/u);
+  if (parts.length < 2) return cand;
+  let changed = false;
+  const nextParts = parts.map((rawSeg) => {
+    const prefix = rawSeg.startsWith("\n") ? "\n" : "";
+    const turn = prefix.length > 0 ? rawSeg.slice(1) : rawSeg;
+    if (!turn.startsWith("Assistant:") || turn.length <= 560) return rawSeg;
+    changed = true;
+    return `${prefix}${turn.slice(0, 380)}\n[...]\n${turn.slice(-140)}`;
+  });
+  if (!changed) return cand;
+  const compacted = { ...cand, content: nextParts.join("") };
+  BOUNDED_ORIGIN.set(compacted, BOUNDED_ORIGIN.get(cand) ?? cand);
+  return compacted;
+}
+
+/** Keeps Map-quoted User/Assistant-hit turns verbatim while compacting long unquoted Assistant turns and lower-tier distractors. */
 export function compactPostMapDistilledPassages(
   rawDistilledPassages: readonly QaDeliveredCandidate[], baseTierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
-  matchedQuotes: readonly ConvergeQaMatchedQuote[], charBudget = 28_000
+  matchedQuotes: readonly ConvergeQaMatchedQuote[], charBudget = 22_000
 ): QaDeliveredCandidate[] {
-  const quotedRefs = new Set<QaDeliveredCandidate>(matchedQuotes.flatMap((q) => (q.candidate === undefined ? [] : [q.candidate])));
-  const quotedIds = new Set<string>(matchedQuotes.flatMap((q) => (q.candidate === undefined ? [q.objectId] : [])));
-  const isQuoted = (cand: QaDeliveredCandidate): boolean => {
-    if (quotedRefs.has(cand)) return true;
+  const quotedRefs = new Set<QaDeliveredCandidate>(), assistantQuotedRefs = new Set<QaDeliveredCandidate>();
+  const quotedIds = new Set<string>(), assistantQuotedIds = new Set<string>();
+  for (const q of matchedQuotes) {
+    const isAsstSeg = q.seg?.trimStart().startsWith("Assistant:") === true;
+    if (q.candidate !== undefined) {
+      quotedRefs.add(q.candidate);
+      if (isAsstSeg) assistantQuotedRefs.add(q.candidate);
+    } else {
+      quotedIds.add(q.objectId);
+      if (isAsstSeg) assistantQuotedIds.add(q.objectId);
+    }
+  }
+  const hasOriginOrId = (cand: QaDeliveredCandidate, refs: ReadonlySet<QaDeliveredCandidate>, ids: ReadonlySet<string>): boolean => {
+    if (refs.has(cand)) return true;
     const origin = BOUNDED_ORIGIN.get(cand);
-    return (origin !== undefined && quotedRefs.has(origin)) || quotedIds.has(cand.objectId);
+    return (origin !== undefined && refs.has(origin)) || ids.has(cand.objectId);
   };
+  const compactLongAssistantTurns = rawDistilledPassages.reduce((s, c) => s + c.content.length, 0) > 14_000;
+  const prepared: QaDeliveredCandidate[] = [];
   const unquoted: QaDeliveredCandidate[] = [];
   let quotedChars = 0;
   const quotedFlags = rawDistilledPassages.map((cand) => {
-    const quoted = isQuoted(cand);
-    if (quoted) quotedChars += cand.content.length;
-    else unquoted.push(cand);
-    return quoted;
+    const quoted = hasOriginOrId(cand, quotedRefs, quotedIds);
+    if (!quoted) { prepared.push(cand); unquoted.push(cand); return false; }
+    const nextCand = compactLongAssistantTurns && !hasOriginOrId(cand, assistantQuotedRefs, assistantQuotedIds)
+      ? compactAssistantTurnsIfUnquoted(cand) : cand;
+    prepared.push(nextCand);
+    quotedChars += nextCand.content.length;
+    return true;
   });
-  if (unquoted.length === 0) return [...rawDistilledPassages];
+  if (unquoted.length === 0) return prepared;
   const compactedUnquoted = compactLowerTierDistractors(unquoted, baseTierByObjectId, Math.max(0, charBudget - quotedChars));
   const sameSlot = (a: QaDeliveredCandidate, b: QaDeliveredCandidate): boolean =>
     a === b || (a.objectId === b.objectId && a.sourceRank === b.sourceRank && a.eventDate === b.eventDate && a.sessionId === b.sessionId);
   const out: QaDeliveredCandidate[] = [];
   let uIdx = 0;
-  for (let i = 0; i < rawDistilledPassages.length; i += 1) {
-    const cand = rawDistilledPassages[i]!;
+  for (let i = 0; i < prepared.length; i += 1) {
+    const cand = prepared[i]!;
     if (quotedFlags[i]) out.push(cand);
     else if (uIdx < compactedUnquoted.length && sameSlot(cand, compactedUnquoted[uIdx]!)) out.push(compactedUnquoted[uIdx++]!);
   }

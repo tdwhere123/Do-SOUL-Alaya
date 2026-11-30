@@ -269,7 +269,10 @@ describe("qa-public-navigator", () => {
       c.response_view === "passage" && c.max_results === 24 && c.include_issued_spans === true
     )).toBe(true);
     const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
-    expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeDefined();
+    expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeUndefined();
+    expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.question_time).toEqual({
+      intervals: [{ start: "2023-06-01", end: "2023-06-30" }]
+    });
     expect(recallArgs.filter((c) => c.task_evidence !== undefined)).toEqual([
       expect.objectContaining({
         response_view: "full",
@@ -436,8 +439,8 @@ describe("qa-public-navigator", () => {
     const unhitNonAnchorIdx = nav.distilledPassages.findIndex((p) => p.content.includes("Routine daily log entry number 8"));
     expect(frontierIdx).toBeGreaterThan(0);
     expect(rowingIdx).toBeGreaterThan(0);
-    expect(unhitAnchorIdx).toBeGreaterThan(0);
-    expect(unhitAnchorIdx).toBeLessThanOrEqual(4);
+    expect(unhitAnchorIdx).toBe(0);
+    expect(nav.distilledPassages.filter((p) => p.content.includes("Routine daily log entry")).length).toBeLessThanOrEqual(2);
     expect(unhitNonAnchorIdx).toBe(-1);
     expect(nav.pinnedExcerpts.some((line) => line.startsWith(`[Memory ${frontierIdx} | recorded=`) && line.includes("speaker=Elena]"))).toBe(true);
     expect(nav.pinnedExcerpts.some((line) => line.startsWith(`[Memory ${rowingIdx} | recorded=`) && line.includes("speaker=Elena]"))).toBe(true);
@@ -479,15 +482,15 @@ describe("qa-public-navigator", () => {
     )).toEqual([]);
   });
 
-  it("keeps all 18 Map-quoted candidates alongside 4 unquoted anchors within MAX_DISTILLED_UNION_PASSAGES/CHARS", () => {
+  it("keeps all 14 Map-quoted candidates alongside 2 unquoted anchors within MAX_DISTILLED_UNION_PASSAGES/CHARS", () => {
     expect(MAX_DISTILLED_UNION_PASSAGES).toBe(32);
-    expect(MAX_DISTILLED_UNION_CHARS).toBe(34_000);
-    const anchors = Array.from({ length: 4 }, (_, i) => ({
+    expect(MAX_DISTILLED_UNION_CHARS).toBe(26_000);
+    const anchors = Array.from({ length: 2 }, (_, i) => ({
       objectId: `anchor-${i + 1}`,
       content: `User: Unquoted anchor ${i + 1} `.padEnd(1_500, "a"),
       sourceRank: i + 1
     }));
-    const quoted = Array.from({ length: 18 }, (_, i) => ({
+    const quoted = Array.from({ length: 14 }, (_, i) => ({
       objectId: `quoted-${i + 1}`,
       content: `User: Map-quoted candidate ${i + 1} `.padEnd(1_500, "b"),
       sourceRank: 10 + i
@@ -499,17 +502,17 @@ describe("qa-public-navigator", () => {
       candidate
     }));
     const merged = mergeTopAnchorsWithMapHits(quoted, allPacked, matchedQuotes);
-    expect(merged).toHaveLength(22);
+    expect(merged).toHaveLength(16);
     for (const q of quoted) expect(merged).toContain(q);
     for (const a of anchors) expect(merged).toContain(a);
 
     // Near char ceiling: unquoted anchors must NOT evict Map-quoted candidates
     const tightQuoted = Array.from({ length: 18 }, (_, i) => ({
       objectId: `tight-q-${i + 1}`,
-      content: `User: Tight quote ${i + 1} `.padEnd(1_850, "c"),
+      content: `User: Tight quote ${i + 1} `.padEnd(1_400, "c"),
       sourceRank: 10 + i
     }));
-    const tightAnchors = Array.from({ length: 4 }, (_, i) => ({
+    const tightAnchors = Array.from({ length: 2 }, (_, i) => ({
       objectId: `tight-a-${i + 1}`,
       content: `User: Heavy unquoted anchor ${i + 1} `.padEnd(1_500, "d"),
       sourceRank: i + 1
@@ -1044,7 +1047,9 @@ describe("qa-public-navigator", () => {
         for (const m of user.matchAll(/\[(B\d+)\s*\|[^\]]*\]\n([^\n]+(?:\nAssistant:[^\n]+)?)/gu)) {
           if (m[2]!.includes("Pacific Marine Reserve")) {
             hits.push({ handle: m[1]!, quote: "Key target organization is Pacific Marine Reserve.", reason: "target org" });
-          } else if (m[2]!.includes("Filler note 5.") || m[2]!.includes("Filler note 6.") || m[2]!.includes("Filler note 7.") || m[2]!.includes("Filler note 8.")) {
+          } else if (
+            ["5", "6", "7", "8", "9", "10", "11", "12"].some((n) => m[2]!.includes(`Filler note ${n}.`))
+          ) {
             hits.push({ handle: m[1]!, quote: "", reason: "unquoted distractor check" });
           }
         }
@@ -1073,9 +1078,9 @@ describe("qa-public-navigator", () => {
     expect(r32).toBeDefined();
     expect(r32!.content).toContain("Pacific Marine Reserve");
     const totalDistilledChars = nav.distilledPassages.reduce((s, p) => s + p.content.length, 0);
-    expect(totalDistilledChars).toBeLessThanOrEqual(28_000);
-    // Unquoted rank>4 distractor is compacted post-Map while Tier-0 R32 (>2000 chars) stays unclipped
-    const keptDistractor = nav.distilledPassages.find((p) => p.objectId === "sha256:init-6");
+    expect(totalDistilledChars).toBeLessThanOrEqual(22_000);
+    // Lower-ranked unquoted distractor (#5+ in unquoted queue) compacts post-Map while Tier-0 R32 (>2000 chars) stays unclipped
+    const keptDistractor = nav.distilledPassages.find((p) => p.objectId === "sha256:init-8");
     expect(keptDistractor).toBeDefined();
     expect(keptDistractor!.content).toContain("\n[...]\n");
     expect(nav.pinnedExcerpts.some((line) => line.includes("Pacific Marine Reserve"))).toBe(true);
@@ -1131,10 +1136,130 @@ describe("qa-public-navigator", () => {
       raw,
       new Map(raw.map((c, idx) => [c.objectId, idx === 0 ? 0 : 2])),
       [{ objectId: "quoted-4k", quote: lateQuote, candidate: quotedCand }],
-      28_000
+      22_000
     );
     expect(postMap[0]).toBe(quotedCand);
     expect(postMap[0]!.content).toBe(paddedAsst);
     expect(postMap[0]!.content).toContain(lateQuote);
+  });
+
+  it("executes deduplicated followup_queries with question_time-only coords and opens up to 2 followup pointers", async () => {
+    const chat = vi.fn(async (_system: string, user: string) => {
+      if (user.includes("Directory lines:")) {
+        return JSON.stringify({
+          question_time_intervals: [{ start: "2023-06-01", end: "2023-06-15" }],
+          evidence_conditions: [{ statement: "User named work title", speaker: "user", anchors: ["title"] }],
+          bridge_queries: ["project milestone notebook"],
+          directory_labels: [],
+          objective_kind: "open_qa"
+        });
+      }
+      if (user.includes("Candidate spans:")) {
+        return JSON.stringify({
+          observations: [{ ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "atlas" }],
+          directory_refs: [],
+          followup_queries: ["Project Milestone Notebook", "Atlas conference deadline", "Atlas venue city", "extra fourth ignored"]
+        });
+      }
+      return JSON.stringify({ quotes: [] });
+    });
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const recallCalls: Array<Record<string, unknown>> = [];
+    const runRecall = vi.fn(async (args: Record<string, unknown>) => {
+      recallCalls.push(args);
+      if (args.query === "Atlas conference deadline") {
+        return {
+          response_view: "passage",
+          delivery_id: "del-f1",
+          items: [{
+            kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" },
+            payload_available: false,
+            target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:followup-r1", source_version: "v1", content_digest: digestA },
+            fragments: [{ start_byte: 0, end_byte: 38, text: "User: Atlas submission deadline snippet", issued_spans: [] }],
+            coverage: { covered_intervals: [], more_after: true, next_offset: 0 }
+          }],
+          directory: []
+        };
+      }
+      return {
+        response_view: "passage",
+        delivery_id: `del-${recallCalls.length}`,
+        items: [{
+          kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" },
+          payload_available: true,
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-atlas", source_version: "v1", content_digest: digestA },
+          fragments: [{
+            start_byte: 0, end_byte: 37, text: "User: Working on project Atlas notes.",
+            issued_spans: [{ span_id: "sp_1111222233334444_S1", start_byte: 0, end_byte: 37, text: "User: Working on project Atlas notes.", root_id: "sha256:init-atlas" }]
+          }],
+          coverage: { covered_intervals: [{ start_byte: 0, end_byte: 37 }], more_after: false, next_offset: null }
+        }],
+        directory: []
+      };
+    });
+    const runOpenPointer = vi.fn(async () => ({
+      object_kind: "source_evidence",
+      target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:followup-r1", source_version: "v1", content_digest: digestA },
+      content: {
+        content: "User: Atlas conference submission closes June 20.",
+        span: { content_start: 0, content_end: 49, content_complete: true },
+        source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" }
+      }
+    }));
+    const nav = await runPublicQaNavigation({
+      question: "When is my Atlas deadline?",
+      questionDate: "2023-06-12T00:00:00.000Z",
+      isoClock: "2023-06-12T00:00:00.000Z",
+      chat, runRecall, runOpenPointer
+    });
+    const queries = recallCalls.filter((c) => c.task_evidence === undefined).map((c) => c.query);
+    expect(queries).toEqual([
+      "When is my Atlas deadline?",
+      "project milestone notebook",
+      "Atlas conference deadline",
+      "Atlas venue city"
+    ]);
+    for (const c of recallCalls.filter((x) => x.query !== "When is my Atlas deadline?")) {
+      expect((c.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeUndefined();
+    }
+    expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({
+      delivery_id: "del-f1",
+      label: "R01"
+    }));
+    expect(nav.stats.bridgeRecallCalls).toBe(3);
+    expect(nav.distilledPassages.some((p) => p.content.includes("closes June 20"))).toBe(true);
+  });
+
+  it("compacts >560-char unquoted Assistant essays in User-quoted passages while preserving User/Assistant-quoted turns and BOUNDED_ORIGIN", () => {
+    const userQuotedEssay = `User: My verified camping gear fact.\nAssistant: ${"L".repeat(260)} midpoint details ${"R".repeat(360)}`;
+    const asstQuotedEssay = `User: Short question.\nAssistant: ${"A".repeat(220)} critical assistant tip ${"B".repeat(380)}`;
+    const candA = { objectId: "cand-user-quoted", content: userQuotedEssay, sourceRank: 1, eventDate: "2023-06-01T10:00:00.000Z" };
+    const candB = { objectId: "cand-asst-quoted", content: asstQuotedEssay, sourceRank: 2, eventDate: "2023-06-02T10:00:00.000Z" };
+    const padCands = Array.from({ length: 14 }, (_, i) => ({
+      objectId: `pad-${i}`,
+      content: `User: Quoted filler fact ${i} ${"x".repeat(950)}`,
+      sourceRank: 3 + i
+    }));
+    const raw = [candA, candB, ...padCands];
+    expect(raw.reduce((s, c) => s + c.content.length, 0)).toBeGreaterThan(14_000);
+    const matchedQuotes = [
+      { objectId: "cand-user-quoted", seg: "User: My verified camping gear fact.", slice: "My verified camping gear fact.", quote: "verified camping gear fact", candidate: candA },
+      { objectId: "cand-asst-quoted", seg: `Assistant: ${"A".repeat(220)} critical assistant tip ${"B".repeat(380)}`, slice: "critical assistant tip", quote: "critical assistant tip", candidate: candB },
+      ...padCands.map((c, i) => ({ objectId: c.objectId, seg: c.content, slice: `Quoted filler fact ${i}`, quote: `Quoted filler fact ${i}`, candidate: c }))
+    ];
+    const compacted = compactPostMapDistilledPassages(
+      raw,
+      new Map(raw.map((c) => [c.objectId, 1 as const])),
+      matchedQuotes,
+      22_000
+    );
+    expect(compacted[0]!.content).toContain("User: My verified camping gear fact.");
+    expect(compacted[0]!.content).toContain("\n[...]\n");
+    expect(compacted[0]!.content.length).toBeLessThan(candA.content.length);
+    expect(compacted[1]).toBe(candB);
+    expect(compacted[1]!.content).toBe(asstQuotedEssay);
+    const excerpts = buildPostMergePinnedExcerpts(compacted, matchedQuotes, "2023-06-10");
+    expect(excerpts.some((e) => e.includes("My verified camping gear fact"))).toBe(true);
+    expect(excerpts.some((e) => e.includes("critical assistant tip"))).toBe(true);
   });
 });

@@ -256,29 +256,15 @@ function selectDistilledIndices(
   if (includeTopAnchors) {
     for (let i = 0; i < Math.min(ANCHOR_COUNT, nonEmpty.length); i += 1) selected.add(i);
   }
-  const hitPrefixes = new Map<string, number>();
   for (const idx of directIndices) {
     const curr = nonEmpty[idx];
-    if (curr === undefined) continue;
+    if (curr === undefined || curr.content.length > SHORT_TURN_MAX_CHARS) continue;
     const currPrefix = sessionPrefixOf(curr.sessionId);
     if (currPrefix === undefined) continue;
-    if (!includeTopAnchors && !currPrefix.startsWith("delivery_")) hitPrefixes.set(currPrefix, 0);
-    if (curr.content.length > SHORT_TURN_MAX_CHARS) continue;
     for (const neighborIdx of [idx - 1, idx + 1]) {
       const neighbor = nonEmpty[neighborIdx];
       if (neighbor !== undefined && neighbor.content.length <= SHORT_TURN_MAX_CHARS && sessionPrefixOf(neighbor.sessionId) === currPrefix) {
         selected.add(neighborIdx);
-      }
-    }
-  }
-  if (hitPrefixes.size > 0) {
-    for (let i = 0; i < nonEmpty.length; i += 1) {
-      if (selected.has(i)) continue;
-      const p = sessionPrefixOf(nonEmpty[i]!.sessionId);
-      const count = p === undefined ? undefined : hitPrefixes.get(p);
-      if (p !== undefined && count !== undefined && count < 3) {
-        selected.add(i);
-        hitPrefixes.set(p, count + 1);
       }
     }
   }

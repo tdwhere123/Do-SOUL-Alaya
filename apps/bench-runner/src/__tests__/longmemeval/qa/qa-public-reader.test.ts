@@ -1354,25 +1354,35 @@ describe("chunked map-reduce reader", () => {
     );
     expect(overwrittenSubject).toContain("do not contain information to answer this question");
 
-    // 3. Forces abstention on utterance_kind="question_or_reaction_to_other" when non-polar
-    const reactionOnly = extractReaderFinalAnswer(
+    // 3. Forces abstention on status="split_across_referents" or "only_other_person_or_friend" even alongside attested check
+    const splitPremise = extractReaderFinalAnswer(
       JSON.stringify({
-        premise_checks: [{
-          queried_premise: "started ceramics",
-          is_polar_yes_no: false,
-          singular_exclusive_object: false,
-          is_third_person_named_subject: true,
-          queried_person: "Clara",
-          attested_holders: ["Clara"],
-          utterance_kind: "question_or_reaction_to_other",
-          status: "attested_for_queried_person"
-        }],
+        premise_checks: [
+          {
+            queried_premise: "started ceramics",
+            is_polar_yes_no: false,
+            singular_exclusive_object: false,
+            is_third_person_named_subject: true,
+            queried_person: "Clara",
+            attested_holders: ["Clara"],
+            status: "attested_for_queried_person"
+          },
+          {
+            queried_premise: "conjoined event hosted by Clara",
+            is_polar_yes_no: false,
+            singular_exclusive_object: false,
+            is_third_person_named_subject: true,
+            queried_person: "Clara",
+            attested_holders: ["Anna"],
+            status: "split_across_referents"
+          }
+        ],
         must_abstain: false,
         final_answer: "Clara congratulated Anna."
       }),
       "Where did Clara take ceramics?"
     );
-    expect(reactionOnly).toContain("do not contain information to answer this question");
+    expect(splitPremise).toContain("do not contain information to answer this question");
 
     // 4. Overrides false must_abstain=true to "No — ..." on polar singular exclusive counter-evidence
     const polarOverride = extractReaderFinalAnswer(
@@ -1799,5 +1809,97 @@ describe("chunked map-reduce reader", () => {
     );
     expect(reverseSubseqHolderInQuestionPolar).toBe("Cannot confirm whether Elena painted this canvas.");
     expect(reverseSubseqHolderInQuestionPolar).not.toMatch(/^No\b/u);
+  });
+
+  it("enforces Wave D ledger rules: schema ordering, partial unattested non-abstention, recommendation answer, and split/other abstention", () => {
+    expect(ANSWER_SYSTEM_UNIVERSAL).not.toContain("utterance_kind");
+    const itemsIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"distinct_items"');
+    const reasonIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"reasoning_and_calculations"');
+    const checksIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"premise_checks"');
+    expect(itemsIdx).toBeGreaterThan(-1);
+    expect(reasonIdx).toBeGreaterThan(itemsIdx);
+    expect(checksIdx).toBeGreaterThan(reasonIdx);
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("grounded_inference_for_queried_person");
+
+    // Partial unattested auxiliary check alongside attested check must NOT force abstention when must_abstain=false
+    const partialAux = extractReaderFinalAnswer(
+      JSON.stringify({
+        memory_scan: ["M1 (2023-06-01, -5 days, holder=user): owns an espresso grinder"],
+        distinct_items: [{ item: "Burr espresso grinder", memory_ref: "M1", holder: "user", is_assistant_suggestion: false, is_unexecuted_plan_or_missed: false, date_or_delta: "2023-06-01" }],
+        reasoning_and_calculations: "User already owns a burr grinder; roast pairing fits directly.",
+        premise_checks: [
+          { queried_premise: "owns coffee equipment", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: ["user"], status: "attested_for_queried_person" },
+          { queried_premise: "stated preferred roast weight", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: [], status: "unattested" }
+        ],
+        must_abstain: false,
+        final_answer: "Try medium-roast beans dialed finely for your burr grinder."
+      }),
+      "What beans should I buy for my coffee setup?"
+    );
+    expect(partialAux).toBe("Try medium-roast beans dialed finely for your burr grinder.");
+
+    // All-unattested checks force abstention even when must_abstain=false
+    const allUnattested = extractReaderFinalAnswer(
+      JSON.stringify({
+        reasoning_and_calculations: "No attested record found.",
+        premise_checks: [
+          { queried_premise: "joined swimming team", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: [], status: "unattested" }
+        ],
+        must_abstain: false,
+        final_answer: "Joined last spring."
+      }),
+      "When did I join the swimming team?"
+    );
+    expect(allUnattested).toContain("do not contain information to answer this question");
+
+    // Advice/recommendation grounded in user items does not abstain
+    const recommendation = extractReaderFinalAnswer(
+      JSON.stringify({
+        distinct_items: [{ item: "Fresh basil and chickpeas", memory_ref: "M2", holder: "user", is_assistant_suggestion: false, is_unexecuted_plan_or_missed: false, date_or_delta: "2023-06-02" }],
+        reasoning_and_calculations: "Combining chickpeas with basil matches user's stocked pantry without mushrooms.",
+        premise_checks: [{ queried_premise: "has user pantry ingredients", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: ["user"], status: "grounded_inference_for_queried_person" }],
+        must_abstain: false,
+        final_answer: "Make a warm chickpea and basil skillet, leaving out mushrooms."
+      }),
+      "What should I cook tonight?"
+    );
+    expect(recommendation).toBe("Make a warm chickpea and basil skillet, leaving out mushrooms.");
+
+    // Explicit only_other_person_or_friend check forces abstention
+    const onlyOther = extractReaderFinalAnswer(
+      JSON.stringify({
+        reasoning_and_calculations: "Only Noah owns the kayak.",
+        premise_checks: [{ queried_premise: "owns a touring kayak", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: true, queried_person: "Lena", attested_holders: ["Noah"], status: "only_other_person_or_friend" }],
+        must_abstain: false,
+        final_answer: "Green hull."
+      }),
+      "What color is Lena's touring kayak?"
+    );
+    expect(onlyOther).toContain("do not contain information to answer this question");
+  });
+
+  it("removes hitPrefixes sibling expansion in selectDistilledIndices while keeping <=600-char immediate neighbors", async () => {
+    const delivered = [
+      { objectId: "sess-1", sessionId: "sess_alpha:r0", content: `User: Unrelated opener in same session. ${"x".repeat(650)}`, eventDate: "2023-06-01T10:00:00.000Z" },
+      { objectId: "sess-2", sessionId: "sess_alpha:r1", content: "User: Short neighbor before hit.", eventDate: "2023-06-01T10:01:00.000Z" },
+      { objectId: "sess-3", sessionId: "sess_alpha:r2", content: "User: Exact passport renewal fee was $130.", eventDate: "2023-06-01T10:02:00.000Z" },
+      { objectId: "sess-4", sessionId: "sess_alpha:r3", content: `User: Long unrelated turn after hit. ${"y".repeat(650)}`, eventDate: "2023-06-01T10:03:00.000Z" },
+      { objectId: "sess-5", sessionId: "sess_alpha:r4", content: "User: Distant short turn in same session prefix.", eventDate: "2023-06-01T10:04:00.000Z" }
+    ];
+    const { chat } = fakeChat([
+      JSON.stringify({ hits: [{ handle: "B3", quote: "Exact passport renewal fee was $130." }] })
+    ]);
+    const res = await convergeQaCandidates({
+      delivered,
+      question: "How much was my passport renewal fee?",
+      questionDate: "2023-06-10T00:00:00.000Z",
+      chat,
+      forceMap: true
+    });
+    const keptIds = res.candidates.map((c) => c.objectId);
+    expect(keptIds).toEqual(["sess-2", "sess-3"]);
+    expect(keptIds).not.toContain("sess-1");
+    expect(keptIds).not.toContain("sess-4");
+    expect(keptIds).not.toContain("sess-5");
   });
 });

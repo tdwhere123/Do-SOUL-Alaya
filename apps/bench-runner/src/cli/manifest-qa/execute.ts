@@ -294,7 +294,8 @@ async function evaluateItem(
   const mergedMemberIndex = mergeMemberIndex(
     [nav.finalRecall, nav.initialRecall, ...nav.bridgeResponses],
     item.question,
-    nav.distilledPassages.map((c) => c.content)
+    nav.distilledPassages.map((c) => c.content),
+    nav.mapInvoked
   );
   const extras = {
     ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
@@ -316,7 +317,7 @@ async function evaluateItem(
 }
 
 function mergeMemberIndex(
-  recalls: readonly unknown[], question: string, candidateTexts: readonly string[]
+  recalls: readonly unknown[], question: string, candidateTexts: readonly string[], mapInvoked: boolean
 ): readonly QaMemberIndexLine[] {
   const seen = new Set<string>();
   const entries: QaMemberIndexLine[] = [];
@@ -325,9 +326,17 @@ function mergeMemberIndex(
       if (!seen.has(entry.line)) { seen.add(entry.line); entries.push(entry); }
     }
   }
-  if (entries.length <= 24) return entries;
+  if (!mapInvoked && entries.length <= 24) return entries;
   const toks = (s: string) => new Set(ftsSurfaceTokens(s.normalize("NFKC").toLowerCase()).map((t) => t.text).filter((t) => t.length >= 2));
-  const qToks = toks(question), cToks = toks(candidateTexts.join(" "));
+  const qToks = toks(question);
+  if (mapInvoked) {
+    return entries.map((entry, idx) => {
+      let qMatches = 0;
+      for (const t of toks(entry.line)) if (qToks.has(t)) qMatches += 1;
+      return { entry, idx, qMatches };
+    }).filter((x) => x.qMatches > 0).sort((a, b) => b.qMatches - a.qMatches || a.idx - b.idx).slice(0, 8).map((x) => x.entry);
+  }
+  const cToks = toks(candidateTexts.join(" "));
   return entries.map((entry, idx) => {
     const lToks = toks(entry.line);
     let score = 0;
