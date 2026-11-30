@@ -21,8 +21,8 @@ import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-se
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
-const MIN_CONVERGED_PASSAGES = 6;
-const BACKUP_RETENTION_CHARS = 10_000;
+const MIN_CONVERGED_PASSAGES = 12;
+const BACKUP_RETENTION_CHARS = 15_000;
 const MAX_BRIDGE_QUERIES = 3;
 const MAX_DIRECTORY_LABELS = 4;
 const MAX_SPAN_MENU = 24;
@@ -445,7 +445,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds: collectAdmittedObjectKeys(effectiveTaskEvidence),
     ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-    maxPackedPassages: 60, passageCharBudget: 28_000
+    maxPackedPassages: 60, passageCharBudget: 24_000
   });
   const converged = packed.passages.length > 10
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })

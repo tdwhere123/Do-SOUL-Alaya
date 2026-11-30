@@ -30,8 +30,8 @@ const MAP_SYSTEM_UNIVERSAL = [
   "Scan ONLY Memory batch ([B1] .. [Bm]) for ANY passage with direct or indirect evidence bearing on Question (using Current date and any Related entity names for cross-turn or cross-session bridging).",
   'Return ONE JSON object only with this exact schema: {"hits":[{"handle":"B<k>","quote":string,"reason":string}]} where B<k> (e.g. B2, B7, B11) is the exact bracketed handle from Memory batch and quote is copied verbatim from inside that [B<k>] passage. Return {"hits":[]} when no passage in Memory batch relates.',
   "Select every passage in Memory batch containing direct OR indirect clues for Question:",
-  "(a) Any candidate instance, event, schedule slot, quantity, state update, preference, or verbatim statement relevant to Question across sessions (including unnamed instances and subordinate or past-tense clauses).",
-  "(b) Cross-memory bridging clues that name or define an unnamed/indirect referent, origin, place, or group from another turn, temporal (`recorded` / `delta_days`) anchors, or speaker/holder attribution clues (including turns showing whether a presupposed fact belongs to another speaker or third party).",
+  "(a) Any candidate instance, event/outing, recurring weekly session/slot, quantity, state update, preference, or verbatim statement relevant to Question across sessions (including unnamed instances and subordinate or past-tense clauses).",
+  "(b) Any passage mentioning an entity/acronym in Related entity names—or defining an unnamed origin, place, or group from another turn—that supplies a date, deadline, location, attribute, or speaker/holder attribution clue.",
   "Keep `quote` (short verbatim excerpt copied from the matching [B<k>] passage) and `reason` (brief justification) concise; emit ONLY batch-local handles `B1`..`Bm` present in Memory batch."
 ].join("\n");
 
@@ -262,14 +262,29 @@ function selectDistilledIndices(
   if (includeTopAnchors) {
     for (let i = 0; i < Math.min(ANCHOR_COUNT, nonEmpty.length); i += 1) selected.add(i);
   }
+  const hitPrefixes = new Map<string, number>();
   for (const idx of directIndices) {
     const curr = nonEmpty[idx];
-    const currPrefix = curr !== undefined && curr.content.length <= SHORT_TURN_MAX_CHARS ? sessionPrefixOf(curr.sessionId) : undefined;
+    if (curr === undefined) continue;
+    const currPrefix = sessionPrefixOf(curr.sessionId);
     if (currPrefix === undefined) continue;
+    if (!includeTopAnchors && !currPrefix.startsWith("delivery_")) hitPrefixes.set(currPrefix, 0);
+    if (curr.content.length > SHORT_TURN_MAX_CHARS) continue;
     for (const neighborIdx of [idx - 1, idx + 1]) {
       const neighbor = nonEmpty[neighborIdx];
       if (neighbor !== undefined && neighbor.content.length <= SHORT_TURN_MAX_CHARS && sessionPrefixOf(neighbor.sessionId) === currPrefix) {
         selected.add(neighborIdx);
+      }
+    }
+  }
+  if (hitPrefixes.size > 0) {
+    for (let i = 0; i < nonEmpty.length; i += 1) {
+      if (selected.has(i)) continue;
+      const p = sessionPrefixOf(nonEmpty[i]!.sessionId);
+      const count = p === undefined ? undefined : hitPrefixes.get(p);
+      if (p !== undefined && count !== undefined && count < 3) {
+        selected.add(i);
+        hitPrefixes.set(p, count + 1);
       }
     }
   }
