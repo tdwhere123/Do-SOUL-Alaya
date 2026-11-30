@@ -231,5 +231,24 @@ describe("qa-public-acquisition", () => {
     });
     expect([...acquired.openedSlotKeys]).toEqual(["del-mid:R04"]);
     expect(acquired.openedSlotRootIds.get("del-mid:R04")).toBe("sha256:opened-root");
+
+    const emptyOpened = await acquirePublicQaPassages({
+      question: "Who spoke first in this turn?",
+      initialRecall: recall,
+      preferZeroStartUnderBytes: 18_432,
+      runOpenPointer: async () => ({
+        object_kind: "source_evidence",
+        target: {
+          kind: "source_evidence",
+          root_kind: "source_record",
+          root_id: "sha256:opened-root",
+          source_version: "v1",
+          content_digest: `sha256:${"c".repeat(64)}`
+        },
+        content: { content: "[source payload omitted]", span: { content_start: 0, content_end: 0, content_complete: false } }
+      })
+    });
+    expect([...emptyOpened.openedSlotKeys]).toEqual([]);
+    expect(emptyOpened.openedSlotRootIds.get("del-mid:R04")).toBe("sha256:opened-root");
   });
 });

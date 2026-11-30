@@ -2,6 +2,7 @@ import { ftsSurfaceTokens } from "@do-soul/alaya-protocol";
 import {
   asPublicRecord,
   collectDirectoryRows,
+  collectOpenPointerRows,
   collectPublicRecallRows,
   publicRecallContentText
 } from "./qa-public-recall.js";
@@ -278,7 +279,11 @@ function recordOpenedPointerSlot(
   const label = typeof args.label === "string" ? args.label : undefined;
   if (deliveryId === undefined || label === undefined || label.length === 0) return;
   const slotKey = `${deliveryId}:${label}`;
-  openedSlotKeys.add(slotKey);
-  const rootId = asPublicRecord(asPublicRecord(response)?.target)?.root_id;
+  const primaryRow = collectOpenPointerRows(response)[0];
+  const rootId = asPublicRecord(asPublicRecord(response)?.target)?.root_id ?? asPublicRecord(primaryRow?.target)?.root_id;
   if (typeof rootId === "string" && rootId.length > 0) openedSlotRootIds.set(slotKey, rootId);
+  const startOffset = typeof args.start_offset === "number" ? args.start_offset : 0;
+  if (startOffset === 0 && typeof rootId === "string" && rootId.length > 0 && primaryRow?.payload_available === true) {
+    openedSlotKeys.add(slotKey);
+  }
 }
