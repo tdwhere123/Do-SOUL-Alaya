@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { BoundedIdSchema, NonEmptyStringSchema, NonNegativeIntSchema } from "../shared/schema-primitives.js";
+import { ConditionalFieldIdSchema, Sha256DigestSchema } from "./conditional-field/common.js";
+import { SourceEvidenceRootKindSchema } from "./conditional-field/product-identity.js";
 import { sourceByteSpanFields, sourcePinFields } from "./source-byte-span.js";
 import type { PackAnytimeBounds, TaskObservationSessionSchema } from "./task-delivery-receipt.js";
 
@@ -7,6 +9,21 @@ import { ObservationSupportRoleSchema, VariableBindingsSchema } from "./observat
 
 export * from "./task-reduction-authority.js";
 export { ObservationMeasureSchema, VariableBindingsSchema, type ObservationMeasure, type VariableBindings } from "./observation-operand.js";
+
+export const RecallLabelSchema = z.string().regex(/^R\d{2,4}$/u);
+
+/** Workspace-omitted source target handle for opening a member_index root via soul.open_pointer. */
+export const SourceOpenTargetSchema = z
+  .object({
+    root_kind: SourceEvidenceRootKindSchema,
+    root_id: ConditionalFieldIdSchema,
+    source_version: ConditionalFieldIdSchema,
+    content_digest: Sha256DigestSchema,
+    evidence_object_id: ConditionalFieldIdSchema.nullable().optional()
+  })
+  .strict()
+  .readonly();
+export type SourceOpenTarget = z.infer<typeof SourceOpenTargetSchema>;
 
 export const DeliverySlotSchema = z.object({ delivery_id: BoundedIdSchema, label: z.string().min(1).max(64) }).strict();
 export type DeliverySlot = z.infer<typeof DeliverySlotSchema>;

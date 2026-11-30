@@ -104,6 +104,7 @@ export function upperBoundDistinctWithIdentitySort(
 }
 
 function sortedIdentityKey(sort: ObservationIdentitySort, observation: GroundedObservation): string | undefined {
+  if (observation.referent_resolution === "collective_or_deictic") return undefined;
   const binding = (key: string) => readJoinDomainValue(observation.bindings, key);
   if (sort.kind === "entity" || sort.kind === "event_instance") return binding(sort.kind);
   if (sort.kind === "holder_item_class") {

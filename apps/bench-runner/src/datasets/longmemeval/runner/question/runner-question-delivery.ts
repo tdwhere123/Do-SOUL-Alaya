@@ -4,14 +4,8 @@ import { buildLongMemEvalSidecarKey, type LongMemEvalSidecarEntry } from "../run
 import { scoreQaQuestion, type QaDeliveredCandidate, type QaQuestionVerdict } from "../../../../runs/qa/qa-harness.js";
 import type { QaChatFn } from "../../../../runs/qa/qa-chat.js";
 import { publicRecallReaderExtras, selectReaderCalculationDisclosure } from "../../../../runs/qa/qa-answer-context.js";
-import type { GroundingAdmission } from "../../../../runs/qa/qa-task-evidence-admission.js";
 import { normalizePublicQaPassages } from "../../../../runs/qa/qa-session-passage-pack.js";
-import { collectPublicRecallRows, publicRecallContentText } from "../../../../runs/qa/qa-public-recall.js";
-import {
-  runGroundedTaskEvidenceRecall,
-  shouldRunTaskEvidenceGrounding
-} from "../../../../runs/qa/qa-task-evidence-grounding.js";
-import { bindCallerTaskEvidence } from "@do-soul/alaya-core";
+import { publicRecallContentText } from "../../../../runs/qa/qa-public-recall.js";
 import type { BenchRecallOptions, BenchWorkspaceHandle } from "../../../../harness/daemon.js";
 import { normalizeQaDeliveryContent } from "./delivery/qa-delivery-content.js";
 import { dumpQaDeliveryDiagnostic } from "./delivery/qa-delivery-diagnostics.js";
@@ -359,16 +353,15 @@ export async function scoreLongMemEvalQaIfRequested(input: {
   if (input.qaChat === undefined) {
     return undefined;
   }
-  const grounded = await maybeGroundLongMemEvalQa(input);
   const { delivered, goldEligibleCandidates } = resolveQaDeliverySelection({
     question: input.question,
-    results: grounded.results,
+    results: input.results,
     goldMemoryIds,
     goldObjectIdentities,
     sidecar
   });
-  const rawExtras = publicRecallReaderExtras(grounded.recallResponse);
-  const calculation = selectReaderCalculationDisclosure(grounded.recallResponse, grounded.admission);
+  const rawExtras = publicRecallReaderExtras(input.recallResponse);
+  const calculation = selectReaderCalculationDisclosure(input.recallResponse);
   const extras = {
     ...(rawExtras.memberIndex === undefined ? {} : { memberIndex: rawExtras.memberIndex }),
     ...(calculation === undefined ? {} : { calculation })
@@ -398,45 +391,4 @@ export async function scoreLongMemEvalQaIfRequested(input: {
     });
   }
   return qaVerdict;
-}
-
-async function maybeGroundLongMemEvalQa(input: {
-  readonly question: LongMemEvalQuestion;
-  readonly qaChat?: QaChatFn;
-  readonly results: readonly QaSourceRecallPointer[];
-  readonly recallResponse?: unknown;
-  readonly workspace?: BenchWorkspaceHandle;
-  readonly recallOptions?: BenchRecallOptions;
-}): Promise<{ readonly results: readonly QaSourceRecallPointer[]; readonly recallResponse: unknown; readonly admission?: GroundingAdmission }> {
-  const initialRecall = input.recallResponse ?? { results: input.results };
-  if (input.qaChat === undefined || input.workspace === undefined) {
-    return { results: input.results, recallResponse: input.recallResponse };
-  }
-  if (!shouldRunTaskEvidenceGrounding({
-    qaChat: input.qaChat,
-    runFollowupRecall: async () => initialRecall,
-    initialRecall
-  })) {
-    return { results: input.results, recallResponse: input.recallResponse };
-  }
-  const grounded = await runGroundedTaskEvidenceRecall({
-    question: input.question.question,
-    questionDate: input.question.question_date,
-    initialRecall,
-    chat: input.qaChat,
-    workspaceId: input.workspace.workspaceId,
-    chunkedGrounding: true,
-    runBridgeRecall: async ({ query }) => input.workspace!.recall(query, { maxResults: 16 }),
-    runFollowupRecall: async (taskEvidence) => input.workspace!.recall(input.question.question, {
-      ...input.recallOptions,
-      maxResults: Math.max(input.recallOptions?.maxResults ?? resolveQaDeliveryBudget().deliverK, 48),
-      task_evidence: bindCallerTaskEvidence(taskEvidence)
-    })
-  });
-  const rows = collectPublicRecallRows(grounded.finalRecall);
-  return {
-    results: rows.length > 0 ? rows : input.results,
-    recallResponse: grounded.finalRecall,
-    admission: grounded.admission
-  };
 }

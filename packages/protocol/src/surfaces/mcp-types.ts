@@ -128,6 +128,7 @@ export {
 export {
   projectPassageOpenPointerResponse,
   projectPassageRecallResponse,
+  type FragmentSpanIssuer,
   type ProjectPassageOpenPointerOptions,
   type ProjectPassageRecallOptions
 } from "./mcp-passage-projection.js";

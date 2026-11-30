@@ -7,15 +7,121 @@ import {
   PositiveIntSchema
 } from "../shared/schema-primitives.js";
 import {
+  EpistemicStatusSchema,
   GroundedDifferenceEdgeSchema,
   GroundedEqualityEdgeSchema,
   GroundedObservationSchema,
   GuardConstraintSchema,
+  IssuedSpanKindSchema,
+  ObservationIdentitySortSchema,
+  ObservationInstantStringSchema,
+  ObservationKindSchema,
+  ObservationMeasureSchema,
+  ObservationRealizationStateSchema,
+  PhysicalByteIntervalSchema,
+  PremiseGoalSchema,
+  PremiseGuardExprSchema,
+  QualificationTruthSchema,
+  RealizationStateSchema,
+  RecallLabelSchema,
   ScopeCertificateSchema,
+  SourceOpenTargetSchema,
   TaskContractSchema,
-  TaskExecutionStatusSchema, TaskExecutionStopReasonSchema, PhysicalByteIntervalSchema
+  TaskDeclaredScopeSchema,
+  TaskExecutionStatusSchema,
+  TaskExecutionStopReasonSchema,
+  TaskObjectiveSchema,
+  TaskTemporalRequirementSchema,
+  TemporalReadingInputSchema,
+  VariableBindingsSchema
 } from "./grounded-mention-observation.js";
+import { ObservationReferentResolutionSchema, ObservationSupportRoleSchema } from "./observation-operand.js";
 import { AuthoritativeEvidenceSynthesisSchema, ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema, TaskOperandGapSchema } from "./task-reduction-authority.js";
+
+export const PublicIssuedSpanSchema = z.object({
+  span_id: BoundedIdSchema, rel_start: NonNegativeIntSchema, rel_end: NonNegativeIntSchema,
+  abs_start: NonNegativeIntSchema, abs_end: NonNegativeIntSchema,
+  kind: IssuedSpanKindSchema, text: NonEmptyStringSchema
+}).strict().readonly();
+export type PublicIssuedSpan = z.infer<typeof PublicIssuedSpanSchema>;
+
+export const CallerTaskContractInputSchema = z.object({
+  contract_version: z.literal(1).default(1),
+  task_revision: BoundedIdSchema.default("caller-task-1"),
+  query_digest: BoundedIdSchema.optional(),
+  query_tokens: z.array(NonEmptyStringSchema.max(256)).max(256).readonly().optional(),
+  objective: TaskObjectiveSchema,
+  identity_sort: ObservationIdentitySortSchema.optional(),
+  premise_goals: z.array(PremiseGoalSchema).max(16).readonly().optional(),
+  subject_requirement: z.enum(["any", "attributed_match"]).default("any"),
+  temporal_requirement: TaskTemporalRequirementSchema.default({ kind: "any" }),
+  allowed_realization_states: z.array(RealizationStateSchema).min(1).max(3).readonly().default(["realized_current", "realized_historical"]),
+  declared_scope: TaskDeclaredScopeSchema.default({ domain_id: "recall-open", scope_kind: "open_corpus" })
+}).strict().readonly();
+export type CallerTaskContractInput = z.infer<typeof CallerTaskContractInputSchema>;
+
+export const CallerObservationProposalSchema = z.object({
+  delivery_id: BoundedIdSchema.optional(),
+  label: RecallLabelSchema.optional(),
+  source_target: SourceOpenTargetSchema.optional(),
+  exposure_start_byte: NonNegativeIntSchema.optional(),
+  exposure_end_byte: PositiveIntSchema.optional(),
+  observation_id: BoundedIdSchema,
+  task_revision: BoundedIdSchema.optional(),
+  mention_span_id: BoundedIdSchema,
+  supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
+  caller_quote: z.string().max(65536).optional(),
+  observation_kind: ObservationKindSchema.optional(),
+  canonical_key: BoundedIdSchema.optional(),
+  compatibility_keys: z.array(BoundedIdSchema).max(32).readonly().optional(),
+  subject_match: QualificationTruthSchema.default("true"),
+  category_match: QualificationTruthSchema.default("true"),
+  realization_state: ObservationRealizationStateSchema.default("realized_current"),
+  realization_guard: PremiseGuardExprSchema.optional(),
+  temporal_reading: TemporalReadingInputSchema.default({ kind: "undated" }),
+  state_value: NonEmptyStringSchema.max(1024).optional(),
+  effective_at_iso: ObservationInstantStringSchema.optional(),
+  bindings: VariableBindingsSchema.optional(),
+  goal_ids: z.array(BoundedIdSchema).max(16).readonly().optional(),
+  measure: ObservationMeasureSchema.optional(),
+  support_role: ObservationSupportRoleSchema.optional(),
+  referent_resolution: ObservationReferentResolutionSchema.optional(),
+  supersedes_observation_id: BoundedIdSchema.optional()
+}).strict().superRefine((value, ctx) => {
+  const hasDeliveryId = value.delivery_id !== undefined, hasLabel = value.label !== undefined;
+  if (hasDeliveryId !== hasLabel) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "delivery_id and label must be provided together", path: [hasDeliveryId ? "label" : "delivery_id"] });
+    return;
+  }
+  const hasDeliveryLabel = hasDeliveryId && hasLabel, hasSourceTarget = value.source_target !== undefined;
+  if (hasDeliveryLabel === hasSourceTarget) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "observation proposal requires exactly one of (delivery_id and label) or source_target", path: [hasSourceTarget ? "source_target" : "delivery_id"] });
+  }
+  if ((value.exposure_start_byte !== undefined) !== (value.exposure_end_byte !== undefined)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "exposure_start_byte and exposure_end_byte must be provided together", path: [value.exposure_start_byte !== undefined ? "exposure_end_byte" : "exposure_start_byte"] });
+  } else if (value.exposure_start_byte !== undefined && value.exposure_end_byte !== undefined && value.exposure_end_byte <= value.exposure_start_byte) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "exposure_end_byte must be > exposure_start_byte", path: ["exposure_end_byte"] });
+  }
+}).readonly();
+export type CallerObservationProposal = z.infer<typeof CallerObservationProposalSchema>;
+
+export const CallerEqualityEdgeProposalSchema = z.object({
+  edge_id: BoundedIdSchema, left_observation_id: BoundedIdSchema, right_observation_id: BoundedIdSchema,
+  supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
+  guard: PremiseGuardExprSchema.optional(),
+  epistemic_status: EpistemicStatusSchema.default("structural_exact"),
+  compatibility_keys: z.array(BoundedIdSchema).max(32).readonly().optional()
+}).strict().readonly();
+export type CallerEqualityEdgeProposal = z.infer<typeof CallerEqualityEdgeProposalSchema>;
+
+export const CallerDifferenceEdgeProposalSchema = z.object({
+  edge_id: BoundedIdSchema, left_observation_id: BoundedIdSchema, right_observation_id: BoundedIdSchema,
+  supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
+  guard: PremiseGuardExprSchema.optional(),
+  epistemic_status: EpistemicStatusSchema.default("structural_exact"),
+  reason: NonEmptyStringSchema.max(256).optional()
+}).strict().readonly();
+export type CallerDifferenceEdgeProposal = z.infer<typeof CallerDifferenceEdgeProposalSchema>;
 
 export const TaskObservationSessionSchema = z
   .object({
@@ -43,10 +149,13 @@ export const TASK_EVIDENCE_MAX_OBSERVATION_STEPS = 9;
 export const CallerTaskEvidenceRequestSchema = z
   .object({
     mode: z.enum(["produce_only", "select"]).default("select"),
-    contract: TaskContractSchema,
+    contract: CallerTaskContractInputSchema,
     observations: z.array(GroundedObservationSchema).max(512).readonly().optional(),
     equality_edges: z.array(GroundedEqualityEdgeSchema).max(512).readonly().optional(),
     difference_edges: z.array(GroundedDifferenceEdgeSchema).max(512).readonly().optional(),
+    observation_proposals: z.array(CallerObservationProposalSchema).max(512).readonly().optional(),
+    equality_proposals: z.array(CallerEqualityEdgeProposalSchema).max(512).readonly().optional(),
+    difference_proposals: z.array(CallerDifferenceEdgeProposalSchema).max(512).readonly().optional(),
     guard_constraints: z.array(GuardConstraintSchema).max(256).readonly().optional(),
     max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional(),
     max_source_bytes: PositiveIntSchema.max(65_536).optional()

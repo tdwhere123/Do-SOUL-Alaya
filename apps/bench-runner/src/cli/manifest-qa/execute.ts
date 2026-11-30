@@ -6,9 +6,9 @@ import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
 import { publicRecallReaderExtras, selectReaderCalculationDisclosure, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
-import { asPublicRecord, collectPublicRecallRows, collectResponseRows } from "../../runs/qa/qa-public-recall.js";
+import { acquirePublicQaPassages } from "../../runs/qa/qa-public-acquisition.js";
+import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { packDeliveredPassagesForReader } from "../../runs/qa/qa-session-passage-pack.js";
-import { runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
@@ -36,7 +36,6 @@ import { buildSummary, isValidEvaluatedVerdict, type SummaryRunMeta } from "./su
 
 const MAX_PAID_RETRIES = 3;
 const RETRY_DELAYS_MS = [800, 2000, 4000] as const;
-const GROUNDING_MAX_OUTPUT_TOKENS = 4096;
 const ANSWER_MAX_OUTPUT_TOKENS = 2800;
 const JUDGE_MAX_OUTPUT_TOKENS = 1600;
 
@@ -86,7 +85,6 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
     outputsReady = true;
     const answer = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, ANSWER_MAX_OUTPUT_TOKENS, true);
     const judge = cachedChat(judgeCfg, judgePricing, cache, rawArgs.usdCap, JUDGE_MAX_OUTPUT_TOKENS, false);
-    const grounding = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, GROUNDING_MAX_OUTPUT_TOKENS, true);
     for (const [groupIndex, group] of grouped.entries()) {
       const groupSessionRoot = join(
         sessionsRoot,
@@ -95,11 +93,11 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
       ensureContainedPhysicalDirectory(boundOut, groupSessionRoot, "group session", true);
       await withSemanticChainDaemon(group.config, groupSessionRoot, async (daemon) => {
         for (const item of group.items) {
-          const row = await evaluateItem(
-            daemon, item, group.config.interpretation_clock, grounding, answer, judge, rawArgs.maxObservationSteps
+          const verdict = await evaluateItem(
+            daemon, item, group.config.interpretation_clock, answer, judge,
+            (receiptRow) => receipts.push(receiptRow)
           );
-          verdicts.push(row.verdict);
-          receipts.push(row.receipt);
+          verdicts.push(verdict);
         }
       });
     }
@@ -251,152 +249,61 @@ async function evaluateItem(
   daemon: BenchDaemonHandle,
   item: ManifestQaItem,
   configClock: string | undefined,
-  groundingChat: QaChatFn,
   answerChat: QaChatFn,
   judgeChat: QaChatFn,
-  maxObservationSteps: number
+  onReceipt: (receiptRow: Record<string, unknown>) => void
 ) {
   const isoCandidate = item.interpretation_clock ?? configClock ?? item.question_date;
   const isoClock = IsoDatetimeStringSchema.safeParse(isoCandidate).success ? isoCandidate : undefined;
-  const initialRequest = recallArgs(item.question, isoClock, "full", 16);
+  const initialRequest = recallArgs(item.question, isoClock, "passage", 24);
   const initial = await callMcpTool(daemon.mcpClient, "soul.recall", initialRequest);
-  const grounded = await runGroundedTaskEvidenceRecall({
+  const acquired = await acquirePublicQaPassages({
     question: item.question,
-    questionDate: isoClock ?? item.question_date,
     initialRecall: initial,
-    chat: groundingChat,
-    workspaceId: item.workspace_id ?? daemon.workspaceId,
-    maxObservationSteps,
-    chunkedGrounding: true,
-    runBridgeRecall: async ({ query, questionTimeIntervals }) => callMcpTool(daemon.mcpClient, "soul.recall", {
-      ...recallArgs(query, isoClock, "full", 16),
-      ...(questionTimeIntervals !== undefined && questionTimeIntervals.length > 0
-        ? { query_coordinates: { question_time: { intervals: questionTimeIntervals } } }
-        : {})
-    }),
     runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", {
       ...args,
-      response_view: "full"
-    }),
-    runFollowupRecall: async (taskEvidence, extras) => callMcpTool(daemon.mcpClient, "soul.recall", {
-      ...recallArgs(item.question, isoClock, "full", 48),
-      ...(extras?.questionTimeIntervals !== undefined && extras.questionTimeIntervals.length > 0
-        ? { query_coordinates: { question_time: { intervals: extras.questionTimeIntervals } } }
-        : {}),
-      task_evidence: taskEvidence
+      response_view: "passage"
     })
   });
   const workspaceId = item.workspace_id ?? daemon.workspaceId;
-  const admittedRootIds = new Set(grounded.admittedObservations.map((obs) => obs.root_id));
-  const readerCalculation = selectReaderCalculationDisclosure(grounded.finalRecall, grounded.admission);
-  const filteredSupp = readerCalculation === undefined
-    ? filterOpenQaSupplementaryResponses({
-        finalRecall: grounded.finalRecall,
-        initialRecall: grounded.roundBreakdown.initialRecall,
-        pointerResponses: grounded.roundBreakdown.pointerResponses,
-        bridgeResponses: grounded.roundBreakdown.bridgeResponses,
-        admittedRootIds
-      })
-    : undefined;
-  const packed = readerCalculation !== undefined
-    ? packDeliveredPassagesForReader({
-        finalRecall: grounded.finalRecall,
-        admittedRootIds,
-        workspaceId,
-        passageCharBudget: 40_000
-      })
-    : packDeliveredPassagesForReader({
-        finalRecall: grounded.finalRecall,
-        initialRecall: filteredSupp!.initialRecall,
-        pointerResponses: filteredSupp!.pointerResponses,
-        bridgeResponses: filteredSupp!.bridgeResponses,
-        admittedRootIds,
-        workspaceId,
-        maxPackedPassages: 28,
-        passageCharBudget: 32_000
-      });
+  const readerCalculation = selectReaderCalculationDisclosure(acquired.finalRecall);
+  const packed = packDeliveredPassagesForReader({
+    finalRecall: acquired.finalRecall,
+    pointerResponses: acquired.pointerResponses,
+    workspaceId,
+    maxPackedPassages: 36,
+    passageCharBudget: 36_000
+  });
+  const receipt = asPublicRecord(acquired.finalRecall);
+  const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
+  const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
+  const receiptRow: Record<string, unknown> = {
+    question_id: item.question_id, cohort: item.cohort, task_delivery_receipt: taskReceipt !== undefined,
+    semantic_status: taskReceipt?.semantic_status, scope_status: taskReceipt?.scope_status,
+    execution_stop_reason: taskReceipt?.execution_stop_reason, within_wire_budget: taskReceipt?.within_wire_budget,
+    ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
+    acquisitionStats: acquired.stats,
+    delivered_count: packed.passages.length,
+    scored: false
+  };
+  onReceipt(receiptRow);
   const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
   const mergedMemberIndex = mergeMemberIndex(
-    [grounded.finalRecall, grounded.roundBreakdown.initialRecall, ...grounded.roundBreakdown.bridgeResponses],
+    [acquired.finalRecall],
     item.question,
     packed.passages.map((c) => c.content)
   );
   const extras = {
     ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
-    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
-    alreadyConverged: true
+    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation })
   };
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
     question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: packed.passages, ...extras
   }, answerChat, judgeChat);
-  const receipt = asPublicRecord(grounded.finalRecall);
-  const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
-  const scopeKind = grounded.taskEvidence?.contract.declared_scope.scope_kind;
-  const objective = grounded.taskEvidence?.contract.objective;
-  const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
-  return {
-    verdict: { ...verdict, cohort: item.cohort, category: item.category },
-    receipt: {
-      question_id: item.question_id, cohort: item.cohort, task_delivery_receipt: taskReceipt !== undefined,
-      ...(scopeKind === undefined ? {} : { scope_kind: scopeKind }),
-      ...(objective === undefined ? {} : { objective_kind: objective.kind, ...(objective.kind === "at_least_k" ? { threshold_k: objective.threshold_k } : {}) }),
-      semantic_status: taskReceipt?.semantic_status, scope_status: taskReceipt?.scope_status,
-      execution_stop_reason: taskReceipt?.execution_stop_reason, within_wire_budget: taskReceipt?.within_wire_budget,
-      ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
-      groundingStats: grounded.groundingStats,
-      delivered_count: packed.passages.length
-    }
-  };
-}
-
-const SESSION_TURN_ROOT_RE = /^(.+):r(\d+)$/u;
-
-function responseRowRootAndObjectId(row: Record<string, unknown>): { readonly rootId?: string; readonly objectId?: string } {
-  const target = asPublicRecord(row.target);
-  const rootId = typeof target?.root_id === "string" && target.root_id.length > 0 ? target.root_id : undefined;
-  const objectId = typeof row.object_id === "string" && row.object_id.length > 0 ? row.object_id : undefined;
-  return { ...(rootId === undefined ? {} : { rootId }), ...(objectId === undefined ? {} : { objectId }) };
-}
-
-function filterOpenQaSupplementaryResponses(params: Readonly<{
-  finalRecall: unknown;
-  initialRecall: unknown;
-  pointerResponses: readonly unknown[];
-  bridgeResponses: readonly unknown[];
-  admittedRootIds: ReadonlySet<string>;
-}>) {
-  const keepIds = new Set<string>(params.admittedRootIds);
-  const anchorIds = new Set<string>(params.admittedRootIds);
-  for (const row of collectPublicRecallRows(params.finalRecall).slice(0, 6)) {
-    const { rootId, objectId } = responseRowRootAndObjectId(row);
-    if (rootId !== undefined) anchorIds.add(rootId);
-    if (objectId !== undefined) anchorIds.add(objectId);
-  }
-  for (const anchor of anchorIds) {
-    keepIds.add(anchor);
-    const match = SESSION_TURN_ROOT_RE.exec(anchor);
-    if (match === null) continue;
-    const turnIdx = Number(match[2]);
-    if (!Number.isSafeInteger(turnIdx)) continue;
-    if (turnIdx > 0) keepIds.add(`${match[1]}:r${turnIdx - 1}`);
-    keepIds.add(`${match[1]}:r${turnIdx + 1}`);
-  }
-  const rowInKeepSet = (row: Record<string, unknown>): boolean => {
-    const { rootId, objectId } = responseRowRootAndObjectId(row);
-    return (rootId !== undefined && keepIds.has(rootId)) || (objectId !== undefined && keepIds.has(objectId));
-  };
-  const initialRows = collectPublicRecallRows(params.initialRecall);
-  const filteredInitial = { results: initialRows.filter((row, idx) => idx < 8 || rowInKeepSet(row)) };
-  const filteredPointer = params.pointerResponses.flatMap((resp) => {
-    const kept = collectResponseRows(resp).filter(rowInKeepSet);
-    return kept.length > 0 ? [{ results: kept }] : [];
-  });
-  const filteredBridge = params.bridgeResponses.flatMap((resp) => {
-    const kept = collectPublicRecallRows(resp).filter(rowInKeepSet);
-    return kept.length > 0 ? [{ results: kept }] : [];
-  });
-  return { initialRecall: filteredInitial, pointerResponses: filteredPointer, bridgeResponses: filteredBridge };
+  const verdictRow = { ...verdict, cohort: item.cohort, category: item.category };
+  receiptRow.scored = isValidEvaluatedVerdict(verdictRow);
+  return verdictRow;
 }
 
 function mergeMemberIndex(

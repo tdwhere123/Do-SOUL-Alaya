@@ -5,6 +5,7 @@ import {
   stableCanonicalStringify,
   type SourceDeliveredSpan
 } from "../recall/conditional-field/product-identity.js";
+import { type PublicIssuedSpan } from "../recall/task-delivery-receipt.js";
 import {
   decodePageSourceDisclosure,
   sourceDisclosure,
@@ -49,11 +50,17 @@ type PassageItemEnrichment = Readonly<{
   readonly extra_fragments?: readonly PassageItemEnrichmentFragment[];
 }>;
 
+export type FragmentSpanIssuer = (
+  fragment: Readonly<{ start_byte: number; end_byte: number; text: string }>,
+  sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>
+) => readonly PublicIssuedSpan[];
+
 export type ProjectPassageRecallOptions = Readonly<{
   readonly continuityByLabel?: Readonly<Record<string, PassageContinuity>>;
   readonly directoryAttributionByLabel?: Readonly<Record<string, PassageDirectoryAttribution>>;
   readonly enrichmentByEntryKey?: Readonly<Record<string, PassageItemEnrichment>>;
   readonly enrichmentByLabel?: Readonly<Record<string, PassageItemEnrichment>>;
+  readonly issueFragmentSpans?: FragmentSpanIssuer;
 }>;
 
 export type ProjectPassageOpenPointerOptions =
@@ -63,8 +70,9 @@ export type ProjectPassageOpenPointerOptions =
       readonly label: string;
       readonly as_of?: string;
       readonly adjacent_bindings?: readonly Readonly<{ readonly delivery_id: string; readonly label: string }>[];
+      readonly issueFragmentSpans?: FragmentSpanIssuer;
     }>
-  | Readonly<{ readonly address_mode: "source_target" | "object_id"; readonly as_of?: string }>;
+  | Readonly<{ readonly address_mode: "source_target" | "object_id"; readonly as_of?: string; readonly issueFragmentSpans?: FragmentSpanIssuer }>;
 
 /** Lossless reading projection of a full `soul.recall` wire response into `passage` view. */
 export function projectPassageRecallResponse(
@@ -149,11 +157,15 @@ export function projectPassageOpenPointerResponse(
   const item = projectSourceSliceItem({
     label: isLabelMode ? options.label : undefined,
     sourceTarget,
+    sourcePin: response.target?.kind === "source_evidence"
+      ? { root_id: response.target.root_id, source_version: response.target.source_version, content_digest: response.target.content_digest }
+      : undefined,
     text: response.content.content,
     payloadAvailable: response.content.content !== null || response.content.span?.content_complete === true,
     span: response.content.span,
     sourceTime: response.content.source_time,
-    disclosure
+    disclosure,
+    issueFragmentSpans: options?.issueFragmentSpans
   });
   const adjacent = (response.adjacent_context ?? []).map((adj, idx) => {
     const binding = isLabelMode ? options.adjacent_bindings?.[idx] : undefined;
@@ -168,11 +180,15 @@ export function projectPassageOpenPointerResponse(
       passage: projectSourceSliceItem({
         label: binding?.label,
         sourceTarget: adjTarget,
+        sourcePin: adj.target.kind === "source_evidence"
+          ? { root_id: adj.target.root_id, source_version: adj.target.source_version, content_digest: adj.target.content_digest }
+          : undefined,
         text: adj.content,
         payloadAvailable: adj.content !== null || adj.span.content_complete === true,
         span: adj.span,
         sourceTime: adj.source_time,
-        disclosure: adjDisclosure
+        disclosure: adjDisclosure,
+        issueFragmentSpans: options?.issueFragmentSpans
       })
     };
   });
@@ -239,6 +255,11 @@ function projectRecallPassageItem(
   return projectSourceSliceItem({
     rank,
     label,
+    sourcePin: {
+      root_id: row.target.root_id,
+      source_version: row.target.source_version,
+      content_digest: row.target.content_digest
+    },
     text,
     payloadAvailable,
     span,
@@ -258,7 +279,8 @@ function projectRecallPassageItem(
       row.target.workspace_id
     ),
     lookupReasons: row.source_lookup_reasons?.map(sanitizeLookupReason),
-    evidencePointers: row.evidence_pointers
+    evidencePointers: row.evidence_pointers,
+    issueFragmentSpans: options?.issueFragmentSpans
   });
 }
 
@@ -281,6 +303,7 @@ function projectSourceSliceItem(input: Readonly<{
   readonly rank?: number;
   readonly label?: string;
   readonly sourceTarget?: SourceOpenTarget;
+  readonly sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>;
   readonly text: string | null;
   readonly payloadAvailable: boolean;
   readonly span?: SourceDeliveredSpan;
@@ -296,6 +319,7 @@ function projectSourceSliceItem(input: Readonly<{
   readonly warnings?: StagedWarningArray;
   readonly lookupReasons?: readonly PassageSourceLookupReason[];
   readonly evidencePointers?: readonly string[];
+  readonly issueFragmentSpans?: FragmentSpanIssuer;
 }>): PassageSourceItem {
   const coverageAndFragments = deriveCoverageAndFragments(input);
   const openAt = resolveValidOpenAt(input.openAt, coverageAndFragments.coverage);
@@ -366,7 +390,9 @@ function deriveCoverageAndFragments(input: Readonly<{
   readonly text: string | null;
   readonly payloadAvailable: boolean;
   readonly span?: SourceDeliveredSpan;
+  readonly sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>;
   readonly extraFragments?: readonly PassageItemEnrichmentFragment[];
+  readonly issueFragmentSpans?: FragmentSpanIssuer;
 }>): { readonly payload_available: boolean; readonly fragments: readonly PassageFragment[]; readonly coverage: PassageCoverage } {
   const span = input.span;
   const fidelity: PassageCoverage["original_fidelity"] = span === undefined
@@ -407,10 +433,16 @@ function deriveCoverageAndFragments(input: Readonly<{
   if (span.content_end < span.content_start || input.text === null || input.text.length === 0) {
     return unavailable(span.retained_extent);
   }
-  const fragments = mergeSortedFragments(
+  const rawFragments = mergeSortedFragments(
     { start_byte: span.content_start, end_byte: span.content_end, text: input.text },
     input.extraFragments
   );
+  const fragments = input.issueFragmentSpans === undefined || input.sourcePin === undefined
+    ? rawFragments
+    : rawFragments.map((frag) => {
+        const issued = input.issueFragmentSpans!({ start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text }, input.sourcePin);
+        return issued.length === 0 ? frag : { ...frag, issued_spans: issued };
+      });
   const completeFragmentEnds = new Set<number>();
   if (input.extraFragments !== undefined) {
     for (const extra of input.extraFragments) {

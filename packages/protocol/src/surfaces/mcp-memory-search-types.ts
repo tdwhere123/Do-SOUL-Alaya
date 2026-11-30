@@ -42,7 +42,9 @@ import {
   payloadContinuationSharedFields,
   refinePayloadContinuationRequest
 } from "../recall/conditional-field/index-view.js";
-import { CallerTaskEvidenceRequestSchema, TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
+import { CallerTaskEvidenceRequestSchema, PublicIssuedSpanSchema, TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
+import { RecallLabelSchema, SourceOpenTargetSchema, type SourceOpenTarget } from "../recall/task-observation-planning.js";
+export { RecallLabelSchema, SourceOpenTargetSchema, type SourceOpenTarget };
 import {
   AssociationCapContractSchema,
   ClaimDemandSchema,
@@ -53,14 +55,9 @@ import {
   ResultKindViewSchema
 } from "../recall/conditional-field/query.js";
 import {
-  ConditionalFieldIdSchema,
-  Sha256DigestSchema
-} from "../recall/conditional-field/common.js";
-import {
   RecallTargetKindSchema,
   RecallTargetRefSchema,
-  SourceDeliveredSpanSchema,
-  SourceEvidenceRootKindSchema
+  SourceDeliveredSpanSchema
 } from "../recall/conditional-field/product-identity.js";
 
 export const SoulMemorySearchDegradationReasonSchema = z.enum([
@@ -107,7 +104,8 @@ const memorySearchResultFields = {
   // see also: staged-warning.ts (schema),
   // recall-candidate.ts (producer-side field).
   staged_warnings: StagedWarningArraySchema.optional(),
-  source_time: SourceDisclosedTimeSchema.optional()
+  source_time: SourceDisclosedTimeSchema.optional(),
+  issued_spans: z.array(PublicIssuedSpanSchema).readonly().optional()
 } as const;
 
 function refineMemorySearchResultTarget(
@@ -272,21 +270,6 @@ export const CallerQueryCoordinatesSchema = z
   .readonly();
 export type CallerQueryCoordinates = z.infer<typeof CallerQueryCoordinatesSchema>;
 
-export const RecallLabelSchema = z.string().regex(/^R\d{2,4}$/u);
-
-/** Workspace-omitted source target handle for opening a member_index root via soul.open_pointer. */
-export const SourceOpenTargetSchema = z
-  .object({
-    root_kind: SourceEvidenceRootKindSchema,
-    root_id: ConditionalFieldIdSchema,
-    source_version: ConditionalFieldIdSchema,
-    content_digest: Sha256DigestSchema,
-    evidence_object_id: ConditionalFieldIdSchema.nullable().optional()
-  })
-  .strict()
-  .readonly();
-export type SourceOpenTarget = z.infer<typeof SourceOpenTargetSchema>;
-
 /** Compact workspace-omitted payload expansion request using `results[i].source_target`. */
 export const CompactPayloadContinuationRequestSchema = z
   .object({
@@ -352,6 +335,7 @@ const SoulMemorySearchRequestShape = z
     // Page budget for the information index, not a ranking tau.
     max_results: NonNegativeIntSchema.max(1000).default(10),
     response_view: z.enum(["full", "compact", "passage"]).optional(),
+    include_issued_spans: z.boolean().optional(),
     // Compiler hints for the ordinary-language query; not global associated-item predicates.
     since: IsoDatetimeStringSchema.nullable().optional(),
     until: IsoDatetimeStringSchema.nullable().optional(),

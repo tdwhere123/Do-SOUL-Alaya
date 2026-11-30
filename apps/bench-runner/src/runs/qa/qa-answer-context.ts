@@ -1,7 +1,6 @@
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { formatIsoWithUtcWeekday, normalizePublicQaPassages, type QaPublicPassage } from "./qa-session-passage-pack.js";
-import type { GroundingAdmission } from "./qa-task-evidence-admission.js";
 
 const MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000;
 
@@ -430,25 +429,10 @@ export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContext
   return { ...(memberIndex === undefined ? {} : { memberIndex }), ...(calculation === undefined ? {} : { calculation }) };
 }
 
-/** Exposes Core's public calculation disclosure only under closed scope or replayable synthesis contracts (Def. 2.1a + Cor. S.4a). */
+/** Exposes Core's public calculation disclosure strictly under verified closed scope (`exhausted_under_contract`). */
 export function selectReaderCalculationDisclosure(
-  recallResult: unknown,
-  admission?: Pick<GroundingAdmission, "contract" | "rawTaskKind">
+  recallResult: unknown
 ): QaPublicCalculationDisclosure | undefined {
   const base = publicRecallReaderExtras(recallResult).calculation;
-  if (base === undefined) return undefined;
-  if (base.scope_status === "exhausted_under_contract") return base;
-  const synthesis = asRecord(base.evidence_synthesis);
-  const contract = admission?.contract;
-  if (synthesis === undefined || contract === undefined) return undefined;
-  const relationalJoin = asRecord(synthesis.relational_join);
-  const hasRelationalJoin = (Array.isArray(relationalJoin?.joined_bindings) && relationalJoin.joined_bindings.length > 0)
-    || (typeof relationalJoin?.goal_pair_day_delta === "number" && Number.isFinite(relationalJoin.goal_pair_day_delta));
-  const replayableContract = contract.objective.kind === "exact_count"
-    || admission?.rawTaskKind === "temporal_diff"
-    || contract.identity_sort?.kind === "holder_item_class"
-    || contract.identity_sort?.kind === "recurrence_slot"
-    || contract.temporal_requirement.kind === "within_window"
-    || hasRelationalJoin;
-  return replayableContract ? base : undefined;
+  return base?.scope_status === "exhausted_under_contract" ? base : undefined;
 }

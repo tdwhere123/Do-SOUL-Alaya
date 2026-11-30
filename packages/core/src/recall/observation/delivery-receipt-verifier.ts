@@ -208,7 +208,9 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     evidence_synthesis: reduction.evidence_synthesis,
     operand_pins: recoverableObs.map((obs) => ({ observation_id: obs.observation_id, spans: observationOperandPins(obs, input.workspace_id) })),
     guard_conditions: recoverableGuards,
-    conditional_on_extraction: reduction.certificate_assumptions.includes("conditional_on_extraction:true"),
+    conditional_on_extraction:
+      reduction.certificate_assumptions.includes("conditional_on_extraction:true") ||
+      (reduction.scope_status === "open" && recoverableObs.length > 0),
     unresolved_residuals: reduction.operand_gaps,
     observed_count_bounds: reduction.observed_count_bounds,
     task_answer_bounds: reduction.task_answer_bounds,

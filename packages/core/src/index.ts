@@ -260,12 +260,18 @@ export {
 export {
   admitGroundedObservation,
   admitGroundedObservations,
+  computeExposureSlicePin,
   isBareCountNumeral,
   issueHostSpanCatalog,
+  issuePublicSpansForSlice,
+  parsePinnedPublicSpanPin,
+  prepareVerifiedEdgeCatalogIndex,
   requireHostSpan,
   verifyCatalogBoundToExposure,
+  type EdgeAdmissionOptions,
   type ObservationAdmissionOptions,
-  type SpanCatalogOptions
+  type SpanCatalogOptions,
+  type VerifiedEdgeCatalogIndex
 } from "./recall/observation/span-catalog.js";
 export {
   admitGroundedDifferenceEdge,

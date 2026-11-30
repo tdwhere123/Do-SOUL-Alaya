@@ -1,0 +1,136 @@
+import { describe, expect, it, vi } from "vitest";
+import { acquirePublicQaPassages, planDeterministicOpenPointers } from "../../../runs/qa/qa-public-acquisition.js";
+
+describe("qa-public-acquisition", () => {
+  it("plans bounded deterministic open_pointer calls for incomplete passages, matching directory rows, and short turns", async () => {
+    const initialRecall = {
+      response_view: "passage",
+      passage_version: 1,
+      passage_kind: "page",
+      delivery_id: "del-passage-1",
+      total_count: 3,
+      items: [
+        {
+          kind: "source_passage",
+          rank: 1,
+          label: "R01",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 620, text: "x".repeat(620) }],
+          open_at: 4800,
+          coverage: {
+            covered_intervals: [{ start_byte: 0, end_byte: 620 }],
+            retained_extent: "body",
+            more_before: false,
+            more_after: true,
+            next_offset: 620,
+            original_fidelity: "original_body"
+          }
+        },
+        {
+          kind: "source_passage",
+          rank: 2,
+          label: "R02",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 42, text: "User: Did you confirm the Berlin venue?" }],
+          coverage: {
+            covered_intervals: [{ start_byte: 0, end_byte: 42 }],
+            retained_extent: "body",
+            more_before: false,
+            more_after: false,
+            next_offset: null,
+            original_fidelity: "original_body"
+          }
+        }
+      ],
+      directory: [
+        {
+          kind: "directory_statement",
+          label: "R09",
+          date: "2026-09-12",
+          line: "Confirmed Berlin conference venue booking for October.",
+          producer: "source-statements-v1",
+          in_pool: false
+        },
+        {
+          kind: "directory_statement",
+          label: "R02",
+          date: "2026-09-10",
+          line: "Berlin venue question already in pool.",
+          producer: "source-statements-v1",
+          in_pool: true
+        }
+      ]
+    };
+
+    const planned = planDeterministicOpenPointers(initialRecall, "Which Berlin venue was booked?");
+    expect(planned).toEqual([
+      {
+        kind: "continue_incomplete",
+        args: { delivery_id: "del-passage-1", label: "R01", start_offset: 4800, byte_budget: 12_288, adjacent_turns: 2 }
+      },
+      {
+        kind: "open_directory",
+        args: { delivery_id: "del-passage-1", label: "R09", adjacent_turns: 2 }
+      },
+      {
+        kind: "expand_short_turn",
+        args: { delivery_id: "del-passage-1", label: "R02", adjacent_turns: 2 }
+      }
+    ]);
+
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => ({
+      response_view: "passage",
+      passage_version: 1,
+      passage_kind: "read",
+      delivery_id: args.delivery_id,
+      label: args.label,
+      item: {
+        kind: "source_passage",
+        label: args.label,
+        payload_available: true,
+        fragments: [{ start_byte: 0, end_byte: 18, text: "Opened turn slice." }],
+        coverage: {
+          covered_intervals: [{ start_byte: 0, end_byte: 18 }],
+          retained_extent: "body",
+          more_before: false,
+          more_after: false,
+          next_offset: null,
+          original_fidelity: "original_body"
+        }
+      }
+    }));
+
+    const acquired = await acquirePublicQaPassages({
+      question: "Which Berlin venue was booked?",
+      initialRecall,
+      runOpenPointer
+    });
+    expect(runOpenPointer).toHaveBeenCalledTimes(3);
+    expect(acquired.pointerResponses).toHaveLength(3);
+    expect(acquired.stats).toEqual({
+      openPointerAttempts: 3,
+      openPointerCalls: 3,
+      openPointerFailures: 0,
+      incompleteContinuations: 1,
+      directoryOpens: 1,
+      shortTurnExpansions: 1
+    });
+
+    const flakyAcquired = await acquirePublicQaPassages({
+      question: "Which Berlin venue was booked?",
+      initialRecall,
+      runOpenPointer: async (args) => {
+        if (args.label === "R09") throw new Error("transient pointer failure");
+        return await runOpenPointer(args);
+      }
+    });
+    expect(flakyAcquired.stats).toEqual({
+      openPointerAttempts: 3,
+      openPointerCalls: 2,
+      openPointerFailures: 1,
+      incompleteContinuations: 1,
+      directoryOpens: 0,
+      shortTurnExpansions: 1
+    });
+  });
+});

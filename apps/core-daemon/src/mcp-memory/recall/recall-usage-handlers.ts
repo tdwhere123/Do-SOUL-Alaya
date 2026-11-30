@@ -1,7 +1,6 @@
 import {
   assertRecallProductUpdateCompatibility,
-  bindCallerTaskEvidence,
-  encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex, passageEnrichmentRowCharge,
+  encodeIndexResults, frameEncodedIndex,
   verifyFinalRecallDeliveryReceipt,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
@@ -18,9 +17,7 @@ import {
   TaskObjectSurfaceSchema,
   UsageReportSchema,
   indexEntryCacheKey,
-  projectCompactRecallResponse,
-  projectPassageRecallResponse,
-  renderPassageRecallText,
+  type projectPassageRecallResponse,
   type ContextDeliveryRecord,
   type MemoryEntry,
   type PassageContinuity,
@@ -37,7 +34,6 @@ import {
   type SoulRecallHostContext,
   type SoulRecallPassageResponse,
   type SoulReportContextUsageRequest,
-  type TaskDeliveryReceipt,
   type UsageProofRecord,
   type UsageReport
 } from "@do-soul/alaya-protocol";
@@ -45,18 +41,19 @@ import { throwIfAborted } from "@do-soul/alaya-engine-gateway";
 import { requireUsageDeliveryScope } from "../../trust/state.js";
 import {
   sourceMetadataForRecallResult,
-  resolveMcpDegradationReason,
-  selectRecallMcpHonestyDiagnostics,
   type RecallMcpHonestyDiagnostics
 } from "./recall-result.js";
 import {
   buildRecallPolicy,
   buildSourceTargetPayloadContinuation,
   dedupeDeliveredObjectIdentities,
+  prepareFinalPassageResponse,
+  prepareFinalStandardResponse,
   uniqueObjectIds
 } from "./recall-usage-recall-support.js";
 import { runProductionBoundRecall } from "./recall-bound-service.js";
 import type { RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
+import { recallSessionScopeKey, resolveDaemonCallerTaskEvidence } from "./recall-task-evidence-binding.js";
 import { ToolNotFoundError } from "../tool/mcp-tool-error.js";
 import {
   emitContextUsageReportedTelemetry,
@@ -229,24 +226,37 @@ async function executeRecall(
   context: RecallUsageToolCallContext
 ): Promise<SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse | SoulRecallPassageResponse> {
   const recallStartedAt = Date.now();
+  if (request.response_view === "compact" && request.include_issued_spans === true) {
+    throw new AlayaError("VALIDATION", 'include_issued_spans is only supported on "full" and "passage" response_view');
+  }
+  const sessionKey = recallSessionScopeKey(context);
   const resolvedRequest = resolveRecallContinuation(
     resolveRecallPayloadContinuation(
       request,
       context.workspaceId,
+      sessionKey,
       params.deliveryLabelStore
     ),
     context.workspaceId,
+    sessionKey,
     params.deliveryLabelStore
   );
   const taskSurface = buildTaskSurface(resolvedRequest, params.generateId);
-  const policyOverride = buildRecallPolicy(resolvedRequest, taskSurface.runtime_id, params.generateId());
+  const resolvedEvidenceBundle = await resolveDaemonCallerTaskEvidence({
+    request: resolvedRequest, workspaceId: context.workspaceId, sessionKey, now: params.now,
+    fieldSource: params.deps.fieldSource, deliveryLabelStore: params.deliveryLabelStore
+  });
+  const resolvedTaskEvidence = resolvedEvidenceBundle?.taskEvidence;
+  const requestForPolicy = resolvedEvidenceBundle?.policyMaxSourceBytes === undefined || resolvedRequest.task_evidence === undefined
+    ? resolvedRequest
+    : {
+        ...resolvedRequest,
+        task_evidence: { ...resolvedRequest.task_evidence, max_source_bytes: resolvedEvidenceBundle.policyMaxSourceBytes }
+      };
+  const policyOverride = buildRecallPolicy(requestForPolicy, taskSurface.runtime_id, params.generateId());
   const recallResult = await runProductionBoundRecall({
-    deps: params.deps,
-    request: resolvedRequest,
-    context,
-    taskSurface,
-    policyOverride,
-    now: params.now
+    deps: params.deps, request: resolvedRequest, context, taskSurface, policyOverride, now: params.now,
+    ...(resolvedTaskEvidence === undefined ? {} : { resolvedTaskEvidence })
   });
   try {
     throwIfAborted(context.abortSignal);
@@ -254,6 +264,35 @@ async function executeRecall(
     assertRecallProductUpdateCompatibility(request, encoded.index.product_updates);
     const delivery = buildRecallDelivery(params, context, encoded.results, { ...recallResult, index: encoded.index });
     const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
+    const basePriorReceipt = recallResult.execution_receipt?.task_delivery_receipt;
+    const mergedPriorReceipt = resolvedEvidenceBundle === undefined || (
+      resolvedEvidenceBundle.nativeBytesRead === 0 && resolvedEvidenceBundle.workUnitsSpent === 0 && resolvedEvidenceBundle.memoryBytesSpent === 0
+    )
+      ? basePriorReceipt
+      : {
+          request_digest: basePriorReceipt?.request_digest ?? "final_delivery",
+          program_kind: basePriorReceipt?.program_kind ?? "native_query",
+          selector_mode: basePriorReceipt?.selector_mode ?? resolvedTaskEvidence!.mode,
+          candidate_count: basePriorReceipt?.candidate_count ?? encoded.results.length,
+          selected_roots: basePriorReceipt?.selected_roots ?? [],
+          ...(basePriorReceipt?.anytime_bounds === undefined ? {} : { anytime_bounds: basePriorReceipt.anytime_bounds }),
+          ...(basePriorReceipt?.stage_timings_ms === undefined ? {} : { stage_timings_ms: basePriorReceipt.stage_timings_ms }),
+          resource_vector: {
+            wire_bytes: basePriorReceipt?.resource_vector?.wire_bytes ?? 0,
+            max_encoded_bytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
+            max_total_tokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
+            max_total_tokens_unit: "utf8_bytes" as const,
+            delivered_slot_count: basePriorReceipt?.resource_vector?.delivered_slot_count ?? encoded.results.length,
+            interval_union_bytes: basePriorReceipt?.resource_vector?.interval_union_bytes ?? 0,
+            page_budget: request.max_results,
+            work_units_spent: (basePriorReceipt?.resource_vector?.work_units_spent ?? 0) + resolvedEvidenceBundle.workUnitsSpent,
+            memory_bytes_spent: (basePriorReceipt?.resource_vector?.memory_bytes_spent ?? 0) + resolvedEvidenceBundle.memoryBytesSpent,
+            native_bytes_read: (basePriorReceipt?.resource_vector?.native_bytes_read ?? 0) + resolvedEvidenceBundle.nativeBytesRead,
+            provider_calls: recallResult.provider_calls ?? null,
+            garden_enqueue: 0 as const,
+            open_actions_taken: basePriorReceipt?.resource_vector?.open_actions_taken ?? 0
+          }
+        };
     const buildReceipt = (
       payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse,
       companionWire: SoulMemorySearchResponseWire,
@@ -264,8 +303,8 @@ async function executeRecall(
       ...(companionProjectionOptions === undefined ? {} : { companionProjectionOptions }),
       workspaceId: context.workspaceId,
       snapshotId: encoded.index.snapshot_id,
-      taskEvidence: bindCallerTaskEvidence(request.task_evidence!),
-      priorReceipt: recallResult.execution_receipt?.task_delivery_receipt,
+      taskEvidence: resolvedTaskEvidence!,
+      priorReceipt: mergedPriorReceipt,
       verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
       verifiedSession: recallResult.execution_receipt?.verified_session,
       maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
@@ -273,11 +312,13 @@ async function executeRecall(
       pageBudget: request.max_results,
       providerCalls: recallResult.provider_calls ?? null
     });
+    const includeIssuedSpans = request.include_issued_spans === true;
     const preparedPassage = request.response_view === "passage"
       ? prepareFinalPassageResponse({
           deliveryId: delivery.deliveryId, encodedResults: encoded.results, encodedIndex: encoded.index,
           recallResult, explainabilityPartial: encoded.explainabilityPartial, policyOverride,
-          ...(request.task_evidence === undefined ? {} : { buildReceipt })
+          workspaceId: context.workspaceId, includeIssuedSpans,
+          ...(resolvedTaskEvidence === undefined ? {} : { buildReceipt })
         })
       : undefined;
     const preparedStandard = preparedPassage === undefined
@@ -285,8 +326,9 @@ async function executeRecall(
           deliveryId: delivery.deliveryId, encodedResults: encoded.results, encodedIndex: encoded.index,
           recallResult, explainabilityPartial: encoded.explainabilityPartial,
           isCompact: request.response_view === "compact",
+          workspaceId: context.workspaceId, includeIssuedSpans,
           maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
-          ...(request.task_evidence === undefined ? {} : { buildReceipt })
+          ...(resolvedTaskEvidence === undefined ? {} : { buildReceipt })
         })
       : undefined;
     const response = preparedPassage?.wire ?? preparedStandard!.wire;
@@ -323,12 +365,15 @@ async function executeRecall(
           onSnapshotChecked: () => recordDeliveryPinCost(recallResult)
         });
     }
+    throwIfAborted(context.abortSignal);
     const recordedContinuation = response.index?.continuation;
     params.deliveryLabelStore?.record({
       workspaceId: context.workspaceId,
+      sessionKey,
       deliveryId: delivery.deliveryId,
       asOf: response.index?.as_of ?? response.results[0]?.time_state ?? params.now(),
       results: response.results,
+      ...(preparedPassage === undefined ? {} : { passageItems: preparedPassage.passage.items }),
       ...(response.member_index === undefined ? {} : { memberIndex: response.member_index }),
       ...(recordedContinuation === undefined ? {} : { continuation: recordedContinuation })
     });
@@ -349,11 +394,12 @@ async function executeRecall(
 function resolveRecallContinuation(
   request: SoulMemorySearchRequest,
   workspaceId: string,
+  sessionKey: string,
   deliveryLabelStore?: RecallDeliveryLabelStore
 ): SoulMemorySearchRequest {
   if (typeof request.continuation !== "string") return request;
   const resolved =
-    deliveryLabelStore?.resolveContinuation(workspaceId, request.continuation) ??
+    deliveryLabelStore?.resolveContinuation(workspaceId, request.continuation, sessionKey) ??
     ({ status: "delivery_not_found" } as const);
   if (resolved.status === "delivery_not_found") {
     throw new ToolNotFoundError(`Recall delivery not found or expired: ${request.continuation}`);
@@ -370,12 +416,13 @@ function resolveRecallContinuation(
 function resolveRecallPayloadContinuation(
   request: SoulMemorySearchRequest,
   workspaceId: string,
+  sessionKey: string,
   deliveryLabelStore?: RecallDeliveryLabelStore
 ): SoulMemorySearchRequest {
   const cont = request.payload_continuation;
   if (cont === undefined || !("delivery_id" in cont)) return request;
   const resolved =
-    deliveryLabelStore?.resolve(workspaceId, cont.delivery_id, cont.label) ??
+    deliveryLabelStore?.resolve(workspaceId, cont.delivery_id, cont.label, sessionKey) ??
     ({ status: "delivery_not_found" } as const);
   if (resolved.status === "delivery_not_found") {
     throw new ToolNotFoundError(`Recall delivery not found or expired: ${cont.delivery_id}`);
@@ -479,190 +526,6 @@ function recallDeliveryRunId(context: RecallUsageToolCallContext): string | null
   // Local tools generate a fresh invocation ID on every command. Their runless
   // deliveries are bound to the workspace and agent by the opaque delivery ID.
   return context.runId ?? (context.sessionId.startsWith("tools-cli-") ? null : context.sessionId);
-}
-
-function buildRecallResponse(
-  deliveryId: string,
-  results: readonly RecallSearchResult[],
-  recallResult: RecallServiceResult,
-  explainabilityPartial: boolean
-): SoulMemorySearchResponseWire {
-  const honestyDiagnostics = selectRecallMcpHonestyDiagnostics(recallResult.diagnostics);
-  return encodeRecallPageResponse({
-    delivery_id: deliveryId,
-    results,
-    active_constraints: recallResult.active_constraints,
-    active_constraints_count: recallResult.active_constraints_count,
-    ...(recallResult.active_constraints_completeness === undefined ? {} : {
-      active_constraints_completeness: recallResult.active_constraints_completeness
-    }),
-    degradation_reason: resolveMcpDegradationReason(
-      {
-        degradation_reason: recallResult.degradation_reason,
-        diagnostics: honestyDiagnostics
-      },
-      explainabilityPartial
-    ),
-    index: recallResult.index,
-    ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
-  });
-}
-
-function filterPassageEnrichment(
-  enrichment: RecallServiceResult["passage_enrichment"],
-  includeFragments: boolean,
-  includeOpenAt: boolean
-): RecallServiceResult["passage_enrichment"] {
-  if (enrichment === undefined || (!includeFragments && !includeOpenAt)) return undefined;
-  const filtered: Record<string, NonNullable<RecallServiceResult["passage_enrichment"]>[string]> = {};
-  for (const [key, item] of Object.entries(enrichment)) {
-    const next = {
-      ...(includeOpenAt && item.open_at !== undefined ? { open_at: item.open_at } : {}),
-      ...(includeFragments && item.extra_fragments !== undefined && item.extra_fragments.length > 0
-        ? { extra_fragments: item.extra_fragments }
-        : {})
-    };
-    if (next.open_at !== undefined || next.extra_fragments !== undefined) {
-      filtered[key] = next;
-    }
-  }
-  return Object.keys(filtered).length === 0 ? undefined : filtered;
-}
-
-function prepareFinalPassageResponse(input: Readonly<{
-  readonly deliveryId: string;
-  readonly encodedResults: readonly RecallSearchResult[];
-  readonly encodedIndex: NonNullable<RecallServiceResult["index"]>;
-  readonly recallResult: RecallServiceResult;
-  readonly explainabilityPartial: boolean;
-  readonly policyOverride: RecallPolicy;
-  readonly buildReceipt?: (
-    payload: SoulRecallPassageResponse,
-    companionWire: SoulMemorySearchResponseWire,
-    companionProjectionOptions?: ProjectPassageRecallOptions
-  ) => TaskDeliveryReceipt;
-}>): Readonly<{
-  readonly wire: SoulMemorySearchResponseWire;
-  readonly passage: SoulRecallPassageResponse;
-  readonly projectionOptions: ProjectPassageRecallOptions;
-  readonly receipt?: TaskDeliveryReceipt;
-  readonly includeDirectory: boolean;
-  readonly includeContinuity: boolean;
-  readonly includeAttribution: boolean;
-  readonly enrichment: RecallServiceResult["passage_enrichment"];
-}> {
-  const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, policyOverride, buildReceipt } = input;
-  const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
-  const maxTotalTokens = compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens;
-  const maxEncodedBytes = compileBudget?.max_encoded_bytes ?? 1_000_000;
-  const baseUsedRowBytes = encodedResults.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
-  const remainingRowBytes = Math.max(0, maxTotalTokens - baseUsedRowBytes);
-
-  const wireWithoutDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex, member_index: undefined }, explainabilityPartial);
-  const wireWithDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex }, explainabilityPartial);
-
-  const measure = (opts: Readonly<{
-    readonly includeDirectory: boolean;
-    readonly includeContinuity: boolean;
-    readonly includeAttribution: boolean;
-    readonly includeOpenAt: boolean;
-    readonly includeFragments: boolean;
-  }>): Readonly<{
-    readonly wire: SoulMemorySearchResponseWire;
-    readonly passage: SoulRecallPassageResponse;
-    readonly projectionOptions: ProjectPassageRecallOptions;
-    readonly receipt?: TaskDeliveryReceipt;
-    readonly enrichment: RecallServiceResult["passage_enrichment"];
-    readonly jsonBytes: number;
-    readonly textBytes: number;
-  }> | undefined => {
-    try {
-      const wire = opts.includeDirectory ? wireWithDir : wireWithoutDir;
-      const enrichment = filterPassageEnrichment(recallResult.passage_enrichment, opts.includeFragments, opts.includeOpenAt);
-      const projectionOptions: ProjectPassageRecallOptions = {
-        ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
-          ? { continuityByLabel: recallResult.continuity_by_label } : {}),
-        ...(opts.includeAttribution && recallResult.directory_attribution_by_label !== undefined
-          ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
-        ...(enrichment === undefined ? {} : { enrichmentByEntryKey: enrichment })
-      };
-      const passage = projectPassageRecallResponse(wire, projectionOptions);
-      const receipt = buildReceipt?.(passage, wire, projectionOptions);
-      if (receipt !== undefined && !receipt.within_wire_budget) return undefined;
-      const measuredEnvelope = receipt === undefined ? passage : { ...passage, task_delivery_receipt: receipt };
-      const jsonBytes = Buffer.byteLength(JSON.stringify(measuredEnvelope), "utf8");
-      const textBytes = Buffer.byteLength(renderPassageRecallText(measuredEnvelope), "utf8");
-      if (jsonBytes > maxEncodedBytes || textBytes > maxEncodedBytes) return undefined;
-      if (enrichment !== undefined) {
-        const enrichRowCharge = passageEnrichmentRowCharge({
-          enrichment,
-          jsonBytes: Buffer.byteLength(JSON.stringify(passage), "utf8"),
-          projectBaselineJsonBytes: (addressOnlyEnrichment) => {
-            const baselinePassage = projectPassageRecallResponse(wire, {
-              ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
-                ? { continuityByLabel: recallResult.continuity_by_label } : {}),
-              ...(opts.includeAttribution && recallResult.directory_attribution_by_label !== undefined
-                ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
-              ...(addressOnlyEnrichment === undefined ? {} : { enrichmentByEntryKey: addressOnlyEnrichment })
-            });
-            return Buffer.byteLength(JSON.stringify(baselinePassage), "utf8");
-          }
-        });
-        if (enrichRowCharge > remainingRowBytes) return undefined;
-      }
-      return {
-        wire, passage, projectionOptions,
-        ...(receipt === undefined ? {} : { receipt }),
-        enrichment, jsonBytes, textBytes
-      };
-    } catch {
-      return undefined;
-    }
-  };
-
-  const ladder: readonly Parameters<typeof measure>[0][] = [
-    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: true, includeFragments: true },
-    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: true, includeFragments: false },
-    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: false, includeFragments: false },
-    { includeDirectory: true, includeContinuity: false, includeAttribution: false, includeOpenAt: false, includeFragments: false },
-    { includeDirectory: false, includeContinuity: false, includeAttribution: false, includeOpenAt: false, includeFragments: false }
-  ];
-  for (const step of ladder) {
-    const measured = measure(step);
-    if (measured !== undefined) {
-      return {
-        wire: measured.wire,
-        passage: measured.passage,
-        projectionOptions: measured.projectionOptions,
-        ...(measured.receipt === undefined ? {} : { receipt: measured.receipt }),
-        includeDirectory: step.includeDirectory,
-        includeContinuity: step.includeContinuity,
-        includeAttribution: step.includeAttribution,
-        enrichment: measured.enrichment
-      };
-    }
-  }
-  // Never acknowledge, record, or return an oversized or unprojectable base passage.
-  throw new AlayaError("CONFLICT", "Recall passage output budget cannot carry its required public envelope");
-}
-
-function prepareFinalStandardResponse(input: Readonly<{
-  deliveryId: string; encodedResults: readonly RecallSearchResult[];
-  encodedIndex: NonNullable<RecallServiceResult["index"]>; recallResult: RecallServiceResult;
-  explainabilityPartial: boolean; isCompact: boolean; maxEncodedBytes: number;
-  buildReceipt?: (payload: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse, companionWire: SoulMemorySearchResponseWire) => TaskDeliveryReceipt;
-}>): Readonly<{ wire: SoulMemorySearchResponseWire; envelope: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse }> {
-  const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, isCompact, maxEncodedBytes, buildReceipt } = input;
-  for (const includeDirectory of recallResult.member_index !== undefined ? [true, false] : [true]) {
-    const candidate = includeDirectory ? recallResult : { ...recallResult, member_index: undefined };
-    const wire = buildRecallResponse(deliveryId, encodedResults, { ...candidate, index: encodedIndex }, explainabilityPartial);
-    const basePayload = isCompact ? projectCompactRecallResponse(wire) : wire;
-    if (buildReceipt === undefined) return { wire, envelope: basePayload };
-    const receipt = buildReceipt(basePayload, wire);
-    const envelope = { ...basePayload, task_delivery_receipt: receipt };
-    if (receipt.within_wire_budget && Buffer.byteLength(JSON.stringify(envelope), "utf8") <= maxEncodedBytes) return { wire, envelope };
-  }
-  throw new AlayaError("CONFLICT", "Recall output budget cannot carry its required public envelope");
 }
 
 export function createReportContextUsageHandler(params: Readonly<{

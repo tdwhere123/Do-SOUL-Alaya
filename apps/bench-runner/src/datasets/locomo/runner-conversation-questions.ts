@@ -13,14 +13,8 @@ import {
 } from "../../runs/qa/qa-harness.js";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { publicRecallReaderExtras, selectReaderCalculationDisclosure } from "../../runs/qa/qa-answer-context.js";
-import type { GroundingAdmission } from "../../runs/qa/qa-task-evidence-admission.js";
 import { normalizePublicQaPassages } from "../../runs/qa/qa-session-passage-pack.js";
 import { collectPublicRecallRows, publicRecallContentText } from "../../runs/qa/qa-public-recall.js";
-import {
-  runGroundedTaskEvidenceRecall,
-  shouldRunTaskEvidenceGrounding
-} from "../../runs/qa/qa-task-evidence-grounding.js";
-import { bindCallerTaskEvidence } from "@do-soul/alaya-core";
 import { resolveQaDeliveryBudget } from "../longmemeval/runner/question/runner-question.js";
 import { extractRecallTokenEconomy } from "../../runs/qa/recall-token-economy.js";
 import type { LocomoQa, LocomoSample } from "./dataset.js";
@@ -237,11 +231,10 @@ async function recordQaOutcome(
 ): Promise<void> {
   const qaConfig = input.opts.qa;
   if (qaConfig === undefined) return;
-  const grounded = await maybeGroundLocomoQa(input, context, result, qaConfig.chat);
-  const delivered = buildPublicQaPassages(grounded.recallResult, result.pointers);
+  const delivered = buildPublicQaPassages(result.recallResult, result.pointers);
   const questionType = resolveLocomoQaQuestionType(context.qa);
-  const rawExtras = publicRecallReaderExtras(grounded.recallResult);
-  const calculation = selectReaderCalculationDisclosure(grounded.recallResult, grounded.admission);
+  const rawExtras = publicRecallReaderExtras(result.recallResult);
+  const calculation = selectReaderCalculationDisclosure(result.recallResult);
   const extras = {
     ...(rawExtras.memberIndex === undefined ? {} : { memberIndex: rawExtras.memberIndex }),
     ...(calculation === undefined ? {} : { calculation })
@@ -364,36 +357,6 @@ function writeQaDumpIfRequested(
       }))
     }) + "\n"
   );
-}
-
-async function maybeGroundLocomoQa(
-  input: Parameters<typeof runLocomoConversationQuestions>[0],
-  context: ReturnType<typeof buildQuestionContext>,
-  result: QaResult,
-  chat: QaChatFn
-): Promise<{ readonly recallResult: unknown; readonly admission?: GroundingAdmission }> {
-  const initialRecall = result.recallResult;
-  if (!shouldRunTaskEvidenceGrounding({
-    qaChat: chat,
-    runFollowupRecall: async () => initialRecall,
-    initialRecall
-  })) {
-    return { recallResult: initialRecall };
-  }
-  const grounded = await runGroundedTaskEvidenceRecall({
-    question: context.qa.question,
-    questionDate: input.seeded.conversationNowDate,
-    initialRecall,
-    chat,
-    workspaceId: input.workspace.workspaceId,
-    chunkedGrounding: true,
-    runBridgeRecall: async ({ query }) => input.workspace.recall(query, { maxResults: 16 }),
-    runFollowupRecall: async (taskEvidence) => input.workspace.recall(context.qa.question, {
-      maxResults: Math.max(resolveQaDeliveryBudget().deliverK, 48),
-      task_evidence: bindCallerTaskEvidence(taskEvidence)
-    })
-  });
-  return { recallResult: grounded.finalRecall, admission: grounded.admission };
 }
 
 async function runQuestion(

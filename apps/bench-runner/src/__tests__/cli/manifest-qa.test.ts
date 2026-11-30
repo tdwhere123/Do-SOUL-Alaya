@@ -34,21 +34,21 @@ describe("manifest-qa args", () => {
     expect(() => parseManifestQaArgs([])).toThrow(/--manifest/);
   });
 
-  it("parses optional filters and cache flags", () => {
+  it("parses optional filters and cache flags and rejects retired observation flag", () => {
     const parsed = parseManifestQaArgs([
       "--manifest", "/tmp/m.json",
       "--out", "/tmp/out",
       "--cohorts", "panel24,lme60",
       "--question-ids", "q1,q2",
       "--limit", "3",
-      "--usd-cap", "1.5",
-      "--max-observation-steps", "2"
+      "--usd-cap", "1.5"
     ]);
     expect(parsed.cohorts).toEqual(["panel24", "lme60"]);
     expect(parsed.questionIds).toEqual(["q1", "q2"]);
     expect(parsed.limit).toBe(3);
     expect(parsed.usdCap).toBe(1.5);
-    expect(parsed.maxObservationSteps).toBe(2);
+    expect(() => parseManifestQaArgs(["--manifest", "/tmp/m.json", "--out", "/tmp/out", "--max-observation-steps", "2"]))
+      .toThrow(/unknown flag/);
   });
 });
 
@@ -476,6 +476,10 @@ describe("manifest-qa CLI", () => {
         expect(malformedSummary.completed_total).toBe(0);
         expect(malformedSummary.invalid_verdict_total).toBe(1);
         expect(malformedSummary.overall).toMatchObject({ planned: 1, total: 0, invalid: 1, accuracy: null });
+        const malformedReceipts = readFileSync(join(malformedJudgeOut, "receipts.jsonl"), "utf8")
+          .trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { scored?: boolean });
+        expect(malformedReceipts).toHaveLength(1);
+        expect(malformedReceipts[0]?.scored).toBe(false);
         expect(malformedSummary.usd.api_calls).toBeGreaterThanOrEqual(2);
         expect(malformedSummary.usd.unmetered_calls).toBe(malformedSummary.usd.api_calls);
         // Full worst-case output token reservation (1600 tokens * $0.60/1M = $0.00096 per call) is retained without refund

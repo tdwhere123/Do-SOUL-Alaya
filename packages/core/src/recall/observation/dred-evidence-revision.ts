@@ -21,7 +21,12 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
-import { admitGroundedObservations, resolveVerifiedEdgeSpans, type ObservationAdmissionOptions } from "./span-catalog.js";
+import {
+  admitGroundedObservations,
+  resolveVerifiedEdgeSpans,
+  type EdgeAdmissionOptions,
+  type ObservationAdmissionOptions
+} from "./span-catalog.js";
 
 export type GroundedEdgeInputBase = Readonly<{
   edge_id: string;
@@ -83,9 +88,10 @@ export function computeExtractionCoverageDigest(receipts: readonly ScopeExtracti
 export function admitGroundedEqualityEdge(
   input: GroundedEqualityEdgeInput,
   observations: readonly GroundedObservation[],
-  catalogs: readonly HostSpanCatalog[]
+  catalogs: readonly HostSpanCatalog[],
+  options?: EdgeAdmissionOptions
 ): GroundedEqualityEdge {
-  const supportingSpans = resolveVerifiedEdgeSpans(input, observations, catalogs);
+  const supportingSpans = resolveVerifiedEdgeSpans(input, observations, catalogs, options);
   return GroundedEqualityEdgeSchema.parse({
     edge_id: input.edge_id,
     left_observation_id: input.left_observation_id,
@@ -101,9 +107,10 @@ export function admitGroundedEqualityEdge(
 export function admitGroundedDifferenceEdge(
   input: GroundedDifferenceEdgeInput,
   observations: readonly GroundedObservation[],
-  catalogs: readonly HostSpanCatalog[]
+  catalogs: readonly HostSpanCatalog[],
+  options?: EdgeAdmissionOptions
 ): GroundedDifferenceEdge {
-  const supportingSpans = resolveVerifiedEdgeSpans(input, observations, catalogs);
+  const supportingSpans = resolveVerifiedEdgeSpans(input, observations, catalogs, options);
   return GroundedDifferenceEdgeSchema.parse({
     edge_id: input.edge_id,
     left_observation_id: input.left_observation_id,

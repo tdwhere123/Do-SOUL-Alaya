@@ -55,9 +55,9 @@ function closeSchema(schema: JsonSchema): JsonSchema {
 
 export function strictActionSchema(profile?: TextMcpCallerCapabilityProfile): JsonSchema {
   const recall = callableToolParameters("soul.recall", profile) as JsonSchema;
-  // The public cursor includes a revision map with producer-defined keys.
-  // Carry the complete cursor as opaque JSON instead of exposing an open object.
-  const recallArguments = closeSchema({ ...recall, properties: { ...recall.properties, continuation: { type: "string" } } });
+  // The public cursor and task_evidence bag contain open/polymorphic fields; keep strict_json_schema closed.
+  const { task_evidence: _taskEvidence, ...strictRecallProperties } = recall.properties ?? {};
+  const recallArguments = closeSchema({ ...recall, properties: { ...strictRecallProperties, continuation: { type: "string" } } });
   const openArguments = closeSchema(callableToolParameters("soul.open_pointer") as JsonSchema);
   return closedObject({
     action: { type: "string", enum: ["read", "answer"] },

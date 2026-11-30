@@ -1,18 +1,40 @@
+import { computeExposureSlicePin } from "@do-soul/alaya-core";
 import {
   AlayaError,
   stableCanonicalStringify,
   type Continuation,
   type MemorySearchPageResultWire,
+  type PassageItem,
   type RecallMemberIndexLine,
   type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
 
 const DEFAULT_MAX_DELIVERIES = 256;
 
+export type DeliveredByteSpan = Readonly<{ readonly startByte: number; readonly endByte: number }>;
+
 export type RecallDeliveryLabelResolution =
-  | Readonly<{ readonly status: "found"; readonly sourceTarget: SourceOpenTarget; readonly asOf: string }>
+  | Readonly<{
+      readonly status: "found";
+      readonly sourceTarget: SourceOpenTarget;
+      readonly asOf: string;
+      readonly deliveredSpan?: DeliveredByteSpan;
+      readonly deliveredSlices: readonly DeliveredByteSpan[];
+    }>
   | Readonly<{ readonly status: "delivery_not_found" }>
   | Readonly<{ readonly status: "label_not_found" }>;
+
+export type RecallTargetSlicesResolution = Readonly<{
+  readonly asOf: string;
+  readonly deliveredSlices: readonly DeliveredByteSpan[];
+}>;
+
+export type RecallPinnedSliceResolution = Readonly<{
+  readonly sourceTarget: SourceOpenTarget;
+  readonly asOf: string;
+  readonly deliveredSpan: DeliveredByteSpan;
+  readonly deliverySlot?: Readonly<{ readonly delivery_id: string; readonly label: string }>;
+}>;
 
 export type RecallContinuationResolution =
   | Readonly<{ readonly status: "found"; readonly continuation: Continuation }>
@@ -33,41 +55,49 @@ export type FamilyTargetBinding = Readonly<{
 export interface RecallDeliveryLabelStore {
   record(input: Readonly<{
     readonly workspaceId: string;
+    readonly sessionKey?: string;
     readonly deliveryId: string;
     readonly asOf: string;
     readonly results: readonly MemorySearchPageResultWire[];
+    readonly passageItems?: readonly PassageItem[];
     readonly memberIndex?: readonly RecallMemberIndexLine[];
     readonly continuation?: Continuation | null;
   }>): void;
+  recordOpenedSlice(input: Readonly<{
+    readonly workspaceId: string;
+    readonly sessionKey?: string;
+    readonly deliveryId?: string;
+    readonly label?: string;
+    readonly sourceTarget: SourceOpenTarget;
+    readonly asOf: string;
+    readonly deliveredSpan: DeliveredByteSpan;
+  }>): void;
   recordChildDelivery(input: Readonly<{
     readonly workspaceId: string;
+    readonly sessionKey?: string;
     readonly parentDeliveryId: string;
     readonly childDeliveryId?: string;
     readonly createChildDeliveryId?: () => string;
     readonly asOf?: string;
-    readonly entries: readonly Readonly<{ readonly label: string; readonly sourceTarget: SourceOpenTarget }>[];
+    readonly entries: readonly Readonly<{ readonly label: string; readonly sourceTarget: SourceOpenTarget; readonly deliveredSpan?: DeliveredByteSpan }>[];
   }>): RecordedChildDelivery;
-  findLabelForTarget(
-    workspaceId: string,
-    deliveryId: string,
-    target: SourceOpenTarget
-  ): string | undefined;
-  findBindingInFamily(
-    workspaceId: string,
-    deliveryId: string,
-    target: SourceOpenTarget
-  ): FamilyTargetBinding | undefined;
-  resolve(workspaceId: string, deliveryId: string, label: string): RecallDeliveryLabelResolution;
-  resolveContinuation(workspaceId: string, deliveryIdOrAlias: string): RecallContinuationResolution;
+  findLabelForTarget(workspaceId: string, deliveryId: string, target: SourceOpenTarget): string | undefined;
+  findBindingInFamily(workspaceId: string, deliveryId: string, target: SourceOpenTarget): FamilyTargetBinding | undefined;
+  resolve(workspaceId: string, deliveryId: string, label: string, sessionKey?: string): RecallDeliveryLabelResolution;
+  resolveTargetSlices(workspaceId: string, target: SourceOpenTarget, sessionKey?: string): RecallTargetSlicesResolution | undefined;
+  resolveSliceByPin(workspaceId: string, pin16: string, sessionKey?: string): RecallPinnedSliceResolution | undefined;
+  resolveContinuation(workspaceId: string, deliveryIdOrAlias: string, sessionKey?: string): RecallContinuationResolution;
 }
 
 type StoredDeliveryEntry = Readonly<{
   readonly workspaceId: string;
+  readonly sessionKey?: string;
   readonly deliveryId: string;
   readonly alias?: string;
   readonly rootDeliveryId: string;
   readonly asOf: string;
   readonly targetsByLabel: ReadonlyMap<string, SourceOpenTarget>;
+  readonly slicesByLabel: Map<string, DeliveredByteSpan[]>;
   readonly continuation: Continuation | null;
   readonly childDedupeKey?: string;
 }>;
@@ -85,6 +115,59 @@ export function createRecallDeliveryLabelStore(
   const nextAliasOrdinalByWorkspace = new Map<string, number>();
   const childIdByDedupeKey = new Map<string, string>();
   const childIdsByRootKey = new Map<string, Set<string>>();
+  const slicesByTargetKey = new Map<string, { sessionKey?: string; asOf: string; slices: DeliveredByteSpan[] }>();
+  const slicesByPinKey = new Map<string, { sessionKey?: string; sourceTarget: SourceOpenTarget; asOf: string; deliveredSpan: DeliveredByteSpan; deliverySlot?: { delivery_id: string; label: string } }>();
+
+  const targetSliceMapKey = (workspaceId: string, sessionKey: string | undefined, target: SourceOpenTarget): string =>
+    stableCanonicalStringify([workspaceId, sessionKey ?? null, normalizeSourceTarget(target)]);
+
+  const pinSliceMapKey = (workspaceId: string, sessionKey: string | undefined, pin16: string): string =>
+    stableCanonicalStringify([workspaceId, sessionKey ?? null, pin16]);
+
+  const sessionMatches = (entrySessionKey: string | undefined, querySessionKey: string | undefined): boolean =>
+    entrySessionKey === undefined || querySessionKey === entrySessionKey;
+
+  const appendUniqueSlice = (list: DeliveredByteSpan[], span: DeliveredByteSpan): void => {
+    if (span.endByte <= span.startByte) return;
+    if (!list.some((s) => s.startByte === span.startByte && s.endByte === span.endByte)) list.push(span);
+  };
+
+  const recordTargetAndPinSlice = (
+    workspaceId: string, sessionKey: string | undefined, target: SourceOpenTarget,
+    asOf: string, span: DeliveredByteSpan, deliverySlot?: { delivery_id: string; label: string }
+  ): void => {
+    if (span.endByte <= span.startByte) return;
+    const tKey = targetSliceMapKey(workspaceId, sessionKey, target);
+    const existing = slicesByTargetKey.get(tKey);
+    if (existing !== undefined) {
+      slicesByTargetKey.delete(tKey);
+      appendUniqueSlice(existing.slices, span);
+      slicesByTargetKey.set(tKey, { ...(sessionKey === undefined ? {} : { sessionKey }), asOf, slices: existing.slices });
+    } else {
+      slicesByTargetKey.set(tKey, { ...(sessionKey === undefined ? {} : { sessionKey }), asOf, slices: [span] });
+      while (slicesByTargetKey.size > maxDeliveries * 8) {
+        const oldest = slicesByTargetKey.keys().next().value;
+        if (oldest === undefined) break;
+        slicesByTargetKey.delete(oldest);
+      }
+    }
+    const pin16 = computeExposureSlicePin({
+      workspace_id: workspaceId, root_id: target.root_id, source_version: target.source_version,
+      content_digest: target.content_digest, start_byte: span.startByte, end_byte: span.endByte
+    });
+    const pKey = pinSliceMapKey(workspaceId, sessionKey, pin16);
+    slicesByPinKey.delete(pKey);
+    slicesByPinKey.set(pKey, {
+      ...(sessionKey === undefined ? {} : { sessionKey }),
+      sourceTarget: target, asOf, deliveredSpan: span,
+      ...(deliverySlot === undefined ? {} : { deliverySlot })
+    });
+    while (slicesByPinKey.size > maxDeliveries * 16) {
+      const oldest = slicesByPinKey.keys().next().value;
+      if (oldest === undefined) break;
+      slicesByPinKey.delete(oldest);
+    }
+  };
 
   const resolveEntry = (workspaceId: string, deliveryIdOrAlias: string): { key: string; entry: StoredDeliveryEntry } | undefined => {
     const directKey = deliveryKey(workspaceId, deliveryIdOrAlias);
@@ -111,11 +194,31 @@ export function createRecallDeliveryLabelStore(
   return {
     record(input) {
       const targetsByLabel = new Map<string, SourceOpenTarget>();
+      const slicesByLabel = new Map<string, DeliveredByteSpan[]>();
+      const addLabelSlice = (label: string, target: SourceOpenTarget, span: DeliveredByteSpan): void => {
+        if (span.endByte <= span.startByte) return;
+        const list = slicesByLabel.get(label) ?? [];
+        appendUniqueSlice(list, span);
+        slicesByLabel.set(label, list);
+        recordTargetAndPinSlice(input.workspaceId, input.sessionKey, target, input.asOf, span, { delivery_id: input.deliveryId, label });
+      };
       for (let offset = 0; offset < input.results.length; offset += 1) {
         const row = input.results[offset]!;
         if (row.target.kind !== "source_evidence") continue;
         const label = `R${String(offset + 1).padStart(2, "0")}`;
-        bindLabel(targetsByLabel, label, normalizeSourceTarget(row.target), input.deliveryId);
+        const normalizedTarget = normalizeSourceTarget(row.target);
+        bindLabel(targetsByLabel, label, normalizedTarget, input.deliveryId);
+        if (row.payload_available === true && row.target.span !== undefined && row.target.span.content_end > row.target.span.content_start) {
+          addLabelSlice(label, normalizedTarget, { startByte: row.target.span.content_start, endByte: row.target.span.content_end });
+        }
+      }
+      for (const pItem of input.passageItems ?? []) {
+        if (pItem.kind !== "source_passage" || pItem.label === undefined) continue;
+        const target = targetsByLabel.get(pItem.label);
+        if (target === undefined) continue;
+        for (const frag of pItem.fragments) {
+          addLabelSlice(pItem.label, target, { startByte: frag.start_byte, endByte: frag.end_byte });
+        }
       }
       for (const line of input.memberIndex ?? []) {
         if (line.source_target === undefined) continue;
@@ -127,23 +230,36 @@ export function createRecallDeliveryLabelStore(
       const existing = entries.get(key);
       const alias = existing === undefined ? allocateAlias(input.workspaceId) : existing.alias;
       storeEntry({
-        entries,
-        deliveryIdByAlias,
-        childIdByDedupeKey,
-        childIdsByRootKey,
-        maxDeliveries,
-        workspaceId: input.workspaceId,
-        key,
-        deliveryId: input.deliveryId,
-        ...(alias === undefined ? {} : { alias }),
-        rootDeliveryId: input.deliveryId,
-        asOf: input.asOf,
-        targetsByLabel,
-        continuation
+        entries, deliveryIdByAlias, childIdByDedupeKey, childIdsByRootKey, maxDeliveries,
+        workspaceId: input.workspaceId, ...(input.sessionKey === undefined ? {} : { sessionKey: input.sessionKey }),
+        key, deliveryId: input.deliveryId, ...(alias === undefined ? {} : { alias }), rootDeliveryId: input.deliveryId,
+        asOf: input.asOf, targetsByLabel, slicesByLabel, continuation
       });
       if (existing === undefined && alias !== undefined) {
         deliveryIdByAlias.set(deliveryKey(input.workspaceId, alias), input.deliveryId);
       }
+    },
+
+    recordOpenedSlice(input) {
+      if (input.deliveredSpan.endByte <= input.deliveredSpan.startByte) return;
+      const normalizedTarget = normalizeSourceTarget(input.sourceTarget);
+      let effectiveSessionKey = input.sessionKey;
+      let deliverySlot: { delivery_id: string; label: string } | undefined;
+      if (input.deliveryId !== undefined && input.label !== undefined) {
+        const resolved = resolveEntry(input.workspaceId, input.deliveryId);
+        if (resolved !== undefined && sessionMatches(resolved.entry.sessionKey, input.sessionKey)) {
+          effectiveSessionKey ??= resolved.entry.sessionKey;
+          const bound = resolved.entry.targetsByLabel.get(input.label);
+          if (bound !== undefined && stableCanonicalStringify(bound) === stableCanonicalStringify(normalizedTarget)) {
+            const list = resolved.entry.slicesByLabel.get(input.label) ?? [];
+            appendUniqueSlice(list, input.deliveredSpan);
+            resolved.entry.slicesByLabel.set(input.label, list);
+            refreshRecency(entries, resolved.key, resolved.entry);
+            deliverySlot = { delivery_id: resolved.entry.deliveryId, label: input.label };
+          }
+        }
+      }
+      recordTargetAndPinSlice(input.workspaceId, effectiveSessionKey, normalizedTarget, input.asOf, input.deliveredSpan, deliverySlot);
     },
 
     recordChildDelivery(input) {
@@ -151,52 +267,71 @@ export function createRecallDeliveryLabelStore(
         throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
       }
       const resolvedParent = resolveEntry(input.workspaceId, input.parentDeliveryId);
-      if (resolvedParent === undefined) {
+      if (resolvedParent === undefined || !sessionMatches(resolvedParent.entry.sessionKey, input.sessionKey)) {
         throw new AlayaError("NOT_FOUND", `Recall delivery not found or expired: ${input.parentDeliveryId}`);
       }
       const parentEntry = resolvedParent.entry;
+      const effectiveSessionKey = input.sessionKey ?? parentEntry.sessionKey;
       if (input.asOf !== undefined && input.asOf !== parentEntry.asOf) {
         throw new AlayaError("CONFLICT", "Child delivery clock must match parent delivery clock");
       }
       const effectiveAsOf = parentEntry.asOf;
       const rootDeliveryId = parentEntry.rootDeliveryId;
       const canonicalEntries = input.entries
-        .map((item) => ({ label: item.label, sourceTarget: normalizeSourceTarget(item.sourceTarget) }))
+        .map((item) => ({
+          label: item.label,
+          sourceTarget: normalizeSourceTarget(item.sourceTarget),
+          ...(item.deliveredSpan === undefined ? {} : { deliveredSpan: item.deliveredSpan })
+        }))
         .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
       const targetsByLabel = new Map<string, SourceOpenTarget>();
+      const slicesByLabel = new Map<string, DeliveredByteSpan[]>();
       for (const item of canonicalEntries) {
         bindLabel(targetsByLabel, item.label, item.sourceTarget, input.childDeliveryId ?? parentEntry.deliveryId);
+        if (item.deliveredSpan !== undefined && item.deliveredSpan.endByte > item.deliveredSpan.startByte) {
+          slicesByLabel.set(item.label, [item.deliveredSpan]);
+        }
       }
+      const registerChildSlicesWithId = (cid: string): void => {
+        for (const item of canonicalEntries) {
+          if (item.deliveredSpan !== undefined && item.deliveredSpan.endByte > item.deliveredSpan.startByte) {
+            recordTargetAndPinSlice(input.workspaceId, effectiveSessionKey, item.sourceTarget, effectiveAsOf, item.deliveredSpan, { delivery_id: cid, label: item.label });
+          }
+        }
+      };
       if (input.childDeliveryId !== undefined) {
-        if (input.childDeliveryId.length === 0) {
-          throw new AlayaError("VALIDATION", "Child delivery id must be non-empty");
-        }
-        if (input.childDeliveryId === rootDeliveryId) {
-          throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
-        }
+        if (input.childDeliveryId.length === 0) throw new AlayaError("VALIDATION", "Child delivery id must be non-empty");
+        if (input.childDeliveryId === rootDeliveryId) throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
         const explicitKey = deliveryKey(input.workspaceId, input.childDeliveryId);
         const existingById = entries.get(explicitKey);
         if (existingById !== undefined) {
-          if (existingById.rootDeliveryId !== rootDeliveryId) {
-            throw new AlayaError("CONFLICT", "Recall delivery label binding already exists under a different parent family");
+          if (existingById.rootDeliveryId !== rootDeliveryId) throw new AlayaError("CONFLICT", "Recall delivery label binding already exists under a different parent family");
+          if (!sameDeliveryEntry(existingById, rootDeliveryId, effectiveAsOf, targetsByLabel, null)) throw new AlayaError("CONFLICT", "Recall delivery label binding already exists with different targets or clock");
+          for (const [lbl, list] of slicesByLabel) {
+            const cur = existingById.slicesByLabel.get(lbl) ?? [];
+            for (const sp of list) appendUniqueSlice(cur, sp);
+            existingById.slicesByLabel.set(lbl, cur);
           }
-          if (!sameDeliveryEntry(existingById, rootDeliveryId, effectiveAsOf, targetsByLabel, null)) {
-            throw new AlayaError("CONFLICT", "Recall delivery label binding already exists with different targets or clock");
-          }
+          registerChildSlicesWithId(input.childDeliveryId);
           refreshRecency(entries, explicitKey, existingById);
           return { deliveryId: input.childDeliveryId, asOf: existingById.asOf, targetsByLabel: existingById.targetsByLabel };
         }
       }
       const dedupeKey = stableCanonicalStringify({
-        workspaceId: input.workspaceId,
-        rootDeliveryId,
-        entries: canonicalEntries
+        workspaceId: input.workspaceId, sessionKey: effectiveSessionKey ?? null, rootDeliveryId,
+        entries: canonicalEntries.map(({ label, sourceTarget }) => ({ label, sourceTarget }))
       });
       const existingChildId = childIdByDedupeKey.get(dedupeKey);
       if (existingChildId !== undefined) {
         const existingKey = deliveryKey(input.workspaceId, existingChildId);
         const existingEntry = entries.get(existingKey);
         if (existingEntry !== undefined && existingEntry.asOf === effectiveAsOf) {
+          for (const [lbl, list] of slicesByLabel) {
+            const cur = existingEntry.slicesByLabel.get(lbl) ?? [];
+            for (const sp of list) appendUniqueSlice(cur, sp);
+            existingEntry.slicesByLabel.set(lbl, cur);
+          }
+          registerChildSlicesWithId(existingChildId);
           refreshRecency(entries, existingKey, existingEntry);
           return { deliveryId: existingChildId, asOf: existingEntry.asOf, targetsByLabel: existingEntry.targetsByLabel };
         }
@@ -204,28 +339,17 @@ export function createRecallDeliveryLabelStore(
       }
 
       const childDeliveryId = input.childDeliveryId ?? input.createChildDeliveryId?.();
-      if (childDeliveryId === undefined || childDeliveryId.length === 0) {
-        throw new AlayaError("VALIDATION", "Child delivery id generator is required");
-      }
-      if (childDeliveryId === parentEntry.deliveryId || childDeliveryId === rootDeliveryId) {
-        throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
-      }
+      if (childDeliveryId === undefined || childDeliveryId.length === 0) throw new AlayaError("VALIDATION", "Child delivery id generator is required");
+      if (childDeliveryId === parentEntry.deliveryId || childDeliveryId === rootDeliveryId) throw new AlayaError("CONFLICT", "Child delivery id must differ from parent delivery id");
       const childKey = deliveryKey(input.workspaceId, childDeliveryId);
       storeEntry({
-        entries,
-        deliveryIdByAlias,
-        childIdByDedupeKey,
-        childIdsByRootKey,
-        maxDeliveries,
-        workspaceId: input.workspaceId,
-        key: childKey,
-        deliveryId: childDeliveryId,
-        rootDeliveryId,
-        asOf: effectiveAsOf,
-        targetsByLabel,
-        continuation: null,
-        childDedupeKey: dedupeKey
+        entries, deliveryIdByAlias, childIdByDedupeKey, childIdsByRootKey, maxDeliveries,
+        workspaceId: input.workspaceId, ...(effectiveSessionKey === undefined ? {} : { sessionKey: effectiveSessionKey }),
+        key: childKey, deliveryId: childDeliveryId,
+        rootDeliveryId, asOf: effectiveAsOf, targetsByLabel, slicesByLabel,
+        continuation: null, childDedupeKey: dedupeKey
       });
+      registerChildSlicesWithId(childDeliveryId);
       childIdByDedupeKey.set(dedupeKey, childDeliveryId);
       const rootKey = deliveryKey(input.workspaceId, rootDeliveryId);
       let familyChildren = childIdsByRootKey.get(rootKey);
@@ -282,19 +406,44 @@ export function createRecallDeliveryLabelStore(
       return undefined;
     },
 
-    resolve(workspaceId, deliveryId, label) {
+    resolve(workspaceId, deliveryId, label, sessionKey) {
       const resolved = resolveEntry(workspaceId, deliveryId);
-      if (resolved === undefined) return { status: "delivery_not_found" };
-      // Refresh recency on read so actively navigated deliveries are retained.
+      if (resolved === undefined || !sessionMatches(resolved.entry.sessionKey, sessionKey)) return { status: "delivery_not_found" };
       refreshRecency(entries, resolved.key, resolved.entry);
       const sourceTarget = resolved.entry.targetsByLabel.get(label);
       if (sourceTarget === undefined) return { status: "label_not_found" };
-      return { status: "found", sourceTarget, asOf: resolved.entry.asOf };
+      const slices = resolved.entry.slicesByLabel.get(label) ?? [];
+      const deliveredSpan = slices[0];
+      return {
+        status: "found",
+        sourceTarget,
+        asOf: resolved.entry.asOf,
+        ...(deliveredSpan === undefined ? {} : { deliveredSpan }),
+        deliveredSlices: [...slices]
+      };
     },
 
-    resolveContinuation(workspaceId, deliveryIdOrAlias) {
+    resolveTargetSlices(workspaceId, target, sessionKey) {
+      const found = slicesByTargetKey.get(targetSliceMapKey(workspaceId, sessionKey, target))
+        ?? (sessionKey !== undefined ? slicesByTargetKey.get(targetSliceMapKey(workspaceId, undefined, target)) : undefined);
+      return found === undefined ? undefined : { asOf: found.asOf, deliveredSlices: [...found.slices] };
+    },
+
+    resolveSliceByPin(workspaceId, pin16, sessionKey) {
+      const found = slicesByPinKey.get(pinSliceMapKey(workspaceId, sessionKey, pin16))
+        ?? (sessionKey !== undefined ? slicesByPinKey.get(pinSliceMapKey(workspaceId, undefined, pin16)) : undefined);
+      if (found === undefined) return undefined;
+      return {
+        sourceTarget: found.sourceTarget,
+        asOf: found.asOf,
+        deliveredSpan: found.deliveredSpan,
+        ...(found.deliverySlot === undefined ? {} : { deliverySlot: found.deliverySlot })
+      };
+    },
+
+    resolveContinuation(workspaceId, deliveryIdOrAlias, sessionKey) {
       const resolved = resolveEntry(workspaceId, deliveryIdOrAlias);
-      if (resolved === undefined) return { status: "delivery_not_found" };
+      if (resolved === undefined || !sessionMatches(resolved.entry.sessionKey, sessionKey)) return { status: "delivery_not_found" };
       refreshRecency(entries, resolved.key, resolved.entry);
       if (resolved.entry.continuation === null) return { status: "no_continuation" };
       return { status: "found", continuation: resolved.entry.continuation };
@@ -321,12 +470,14 @@ function storeEntry(params: Readonly<{
   readonly childIdsByRootKey: Map<string, Set<string>>;
   readonly maxDeliveries: number;
   readonly workspaceId: string;
+  readonly sessionKey?: string;
   readonly key: string;
   readonly deliveryId: string;
   readonly alias?: string;
   readonly rootDeliveryId: string;
   readonly asOf: string;
   readonly targetsByLabel: ReadonlyMap<string, SourceOpenTarget>;
+  readonly slicesByLabel: Map<string, DeliveredByteSpan[]>;
   readonly continuation: Continuation | null;
   readonly childDedupeKey?: string;
 }>): void {
@@ -339,17 +490,25 @@ function storeEntry(params: Readonly<{
     if (!sameDeliveryEntry(existing, params.rootDeliveryId, params.asOf, params.targetsByLabel, params.continuation)) {
       throw new AlayaError("CONFLICT", "Recall delivery label binding already exists with different targets or clock");
     }
-    // Idempotent replay: refresh LRU position without mutating original binding.
+    for (const [lbl, list] of params.slicesByLabel) {
+      const cur = existing.slicesByLabel.get(lbl) ?? [];
+      for (const sp of list) {
+        if (!cur.some((s) => s.startByte === sp.startByte && s.endByte === sp.endByte)) cur.push(sp);
+      }
+      existing.slicesByLabel.set(lbl, cur);
+    }
     refreshRecency(entries, key, existing);
     return;
   }
   entries.set(key, {
     workspaceId: params.workspaceId,
+    ...(params.sessionKey === undefined ? {} : { sessionKey: params.sessionKey }),
     deliveryId: params.deliveryId,
     ...(params.alias === undefined ? {} : { alias: params.alias }),
     rootDeliveryId: params.rootDeliveryId,
     asOf: params.asOf,
     targetsByLabel: params.targetsByLabel,
+    slicesByLabel: params.slicesByLabel,
     continuation: params.continuation,
     ...(params.childDedupeKey === undefined ? {} : { childDedupeKey: params.childDedupeKey })
   });

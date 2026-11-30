@@ -345,6 +345,13 @@ function appendFragmentLines(lines: string[], item: PassageSourceItem): void {
     for (const line of frag.text.split("\n")) {
       lines.push(`  | ${quotePassageText(line)}`);
     }
+    if (frag.issued_spans !== undefined) {
+      for (const span of frag.issued_spans) {
+        lines.push(
+          `[SPAN ${headerToken(span.span_id)} | bytes ${span.abs_start}..${span.abs_end} | kind=${headerToken(span.kind)} | text=${quotePassageText(span.text)}]`
+        );
+      }
+    }
   }
   if (item.coverage.more_after === true) {
     const lastEnd = item.fragments[item.fragments.length - 1]!.end_byte;

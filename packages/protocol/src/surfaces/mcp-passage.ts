@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { StagedWarningArraySchema } from "../governance/staged-warning.js";
-import { TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
+import { PublicIssuedSpanSchema, TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
 import {
   ConditionalFieldIdSchema,
   SchemaVersionSchema
@@ -59,7 +59,8 @@ export const PassageFragmentSchema = z
     end_byte: NonNegativeIntSchema,
     text: NonEmptyStringSchema,
     recorded_role: BoundedLabelSchema.optional(),
-    opening_quote: NonEmptyStringSchema.optional()
+    opening_quote: NonEmptyStringSchema.optional(),
+    issued_spans: z.array(PublicIssuedSpanSchema).readonly().optional()
   })
   .strict()
   .superRefine((value, context) => {

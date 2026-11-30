@@ -164,15 +164,20 @@ export function buildSummary(
       plannedLocomoByCat,
       isCompleteRun
     ),
-    audit: {
-      task_receipt_attached: receipts.filter((row) => row.task_delivery_receipt === true).length,
-      certified_complete_count: receipts.filter((row) => row.semantic_status === "certified_complete").length,
-      exhausted_scope_count: receipts.filter((row) => row.scope_status === "exhausted_under_contract").length,
-      admitted_mentions: sum(receipts, (row) => Number(asPublicRecord(row.groundingStats)?.admittedMentions ?? 0)),
-      rejected_mentions: sum(receipts, (row) => Number(asPublicRecord(row.groundingStats)?.rejectedMentions ?? 0)),
-      false_scope_closure: receipts.filter(isFalseScopeClosureReceipt).length,
-      false_certified_complete: receipts.filter(isFalseCertifiedCompleteReceipt).length
-    },
+    audit: (() => {
+      const taskReceiptCount = receipts.filter((row) => row.task_delivery_receipt === true).length;
+      return {
+        task_evidence_exercised: taskReceiptCount > 0,
+        task_receipt_attached: taskReceiptCount,
+        certified_complete_count: taskReceiptCount > 0 ? receipts.filter((row) => row.semantic_status === "certified_complete").length : null,
+        exhausted_scope_count: taskReceiptCount > 0 ? receipts.filter((row) => row.scope_status === "exhausted_under_contract").length : null,
+        false_scope_closure: taskReceiptCount > 0 ? receipts.filter(isFalseScopeClosureReceipt).length : null,
+        false_certified_complete: taskReceiptCount > 0 ? receipts.filter(isFalseCertifiedCompleteReceipt).length : null,
+        open_pointer_attempts: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerAttempts ?? 0)),
+        open_pointer_calls: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerCalls ?? 0)),
+        open_pointer_failures: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerFailures ?? 0))
+      };
+    })(),
     held_out_cases: 0,
     usd: stats
   };

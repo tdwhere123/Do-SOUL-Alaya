@@ -40,8 +40,8 @@ export function extractRowFragments(row: Record<string, unknown>): readonly Publ
   return out;
 }
 
-/** Verifiable-coordinate-only fragments for HostSpanCatalog issuance (never synthetic offsets). */
-export function extractVerifiableRowFragments(row: Record<string, unknown>): readonly PublicRowFragment[] {
+/** Verifiable-coordinate-only fragments for physical interval tracking (never synthetic offsets). */
+function extractVerifiableRowFragments(row: Record<string, unknown>): readonly PublicRowFragment[] {
   if (row.payload_available === false) return [];
   const typedFragments = collectTypedFragments(row.fragments, true);
   if (typedFragments.length > 0) return typedFragments;
@@ -176,16 +176,6 @@ export function mergeDeliveredPassages(
     finalRecall,
     fallbackAccumulated: accumulatedRecalls
   }).passages;
-}
-
-export function recallOffersTaskEvidenceSurface(recall: unknown): boolean {
-  const record = asPublicRecord(recall);
-  if (record === undefined) return false;
-  if (collectDirectoryRows(record).length > 0) return true;
-  return [
-    ...collectPublicRecallRows(record),
-    ...collectRecordArray(asPublicRecord(record.index)?.entries)
-  ].some(rowHasSourceEvidencePin);
 }
 
 export function collectDirectoryRows(recall: unknown): readonly Record<string, unknown>[] {

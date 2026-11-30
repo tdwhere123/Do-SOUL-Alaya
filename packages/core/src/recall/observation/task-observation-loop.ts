@@ -4,6 +4,8 @@ import {
   canonicalJson,
   renderPassageRecallText,
   type CallerTaskEvidenceRequest,
+  type GroundedDifferenceEdge,
+  type GroundedEqualityEdge,
   type GroundedObservation,
   type IssuedSpanEntry,
   type PhysicalByteInterval,
@@ -34,16 +36,33 @@ import { navigationSettlement } from "./task-navigation-settlement.js";
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
 /** Binds untrusted MCP caller task_evidence proposals without trusting caller scope certificates or sessions. */
-export function bindCallerTaskEvidence(caller: CallerTaskEvidenceRequest): RecallTaskEvidenceContext {
+export function bindCallerTaskEvidence(
+  caller: CallerTaskEvidenceRequest,
+  options?: Readonly<{
+    queryText?: string;
+    resolvedObservations?: readonly GroundedObservation[];
+    resolvedEqualityEdges?: readonly GroundedEqualityEdge[];
+    resolvedDifferenceEdges?: readonly GroundedDifferenceEdge[];
+  }>
+): RecallTaskEvidenceContext {
   const steps = caller.max_observation_steps === undefined
     ? undefined
     : Math.min(TASK_EVIDENCE_MAX_OBSERVATION_STEPS, Math.max(0, caller.max_observation_steps));
+  const contract: TaskContract = {
+    ...caller.contract,
+    query_digest: caller.contract.query_digest ?? fieldContractSha256(canonicalJson(options?.queryText ?? ""))
+  };
+  const observations = [...(caller.observations ?? []), ...(options?.resolvedObservations ?? [])];
+  const hasEquality = caller.equality_edges !== undefined || (options?.resolvedEqualityEdges?.length ?? 0) > 0;
+  const hasDifference = caller.difference_edges !== undefined || (options?.resolvedDifferenceEdges?.length ?? 0) > 0;
+  const equalityEdges = [...(caller.equality_edges ?? []), ...(options?.resolvedEqualityEdges ?? [])];
+  const differenceEdges = [...(caller.difference_edges ?? []), ...(options?.resolvedDifferenceEdges ?? [])];
   return {
     mode: caller.mode,
-    contract: caller.contract,
-    observations: caller.observations ?? [],
-    ...(caller.equality_edges === undefined ? {} : { equality_edges: caller.equality_edges }),
-    ...(caller.difference_edges === undefined ? {} : { difference_edges: caller.difference_edges }),
+    contract,
+    observations,
+    ...(hasEquality ? { equality_edges: equalityEdges } : {}),
+    ...(hasDifference ? { difference_edges: differenceEdges } : {}),
     ...(caller.guard_constraints === undefined ? {} : { guard_constraints: caller.guard_constraints }),
     ...(steps === undefined ? {} : { max_observation_steps: steps }),
     ...(caller.max_source_bytes === undefined ? {} : { max_source_bytes: caller.max_source_bytes }),

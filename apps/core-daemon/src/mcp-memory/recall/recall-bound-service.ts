@@ -4,6 +4,7 @@ import {
   ContinuationSchema,
   QueryInterpretationProposalSchema,
   type RecallPolicy,
+  type RecallTaskEvidenceContext,
   type SoulMemorySearchRequest,
   type TaskObjectSurface
 } from "@do-soul/alaya-protocol";
@@ -20,6 +21,7 @@ export async function runProductionBoundRecall(input: Readonly<{
   readonly taskSurface: Readonly<TaskObjectSurface>;
   readonly policyOverride: RecallPolicy;
   readonly now?: () => string;
+  readonly resolvedTaskEvidence?: RecallTaskEvidenceContext;
 }>): Promise<Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>> {
   assertRecallConsumerCompatibility(input.request);
   if (typeof input.request.continuation === "string") {
@@ -93,9 +95,11 @@ export async function runProductionBoundRecall(input: Readonly<{
     ...(input.request.response_view === undefined
       ? {}
       : { response_view: input.request.response_view }),
-    ...(input.request.task_evidence === undefined
-      ? {}
-      : { task_evidence: bindCallerTaskEvidence(input.request.task_evidence) })
+    ...(input.resolvedTaskEvidence !== undefined
+      ? { task_evidence: input.resolvedTaskEvidence }
+      : input.request.task_evidence !== undefined
+        ? { task_evidence: bindCallerTaskEvidence(input.request.task_evidence, { queryText: input.request.query }) }
+        : {})
   });
 }
 

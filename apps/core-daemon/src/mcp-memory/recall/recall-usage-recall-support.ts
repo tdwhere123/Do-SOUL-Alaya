@@ -1,19 +1,36 @@
 import {
   AlayaError,
   PayloadContinuationRequestSchema,
+  projectCompactRecallResponse,
+  projectPassageRecallResponse,
+  renderPassageRecallText,
   sameRecallTarget,
   type PayloadContinuationRequest,
+  type ProjectPassageRecallOptions,
   type RecallPolicy,
   type RecallTargetRef,
   type SoulContextObjectIdentity,
+  type SoulMemorySearchCompactResponse,
   type SoulMemorySearchRequest,
+  type SoulMemorySearchResponse,
+  type SoulMemorySearchResponseWire,
+  type SoulRecallPassageResponse,
   type SourceDeliveredSpan,
-  type SourceOpenTarget
+  type SourceOpenTarget,
+  type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import {
   buildMemorySearchRecallPolicy,
-  resolveRecallPolicyFiltersFromSearchRequest,
+  encodeRecallPageResponse,
+  passageEnrichmentRowCharge,
+  resolveRecallPolicyFiltersFromSearchRequest
 } from "@do-soul/alaya-core";
+import { resolveMcpDegradationReason, selectRecallMcpHonestyDiagnostics } from "./recall-result.js";
+import { attachWireIssuedSpans, buildPassageSpanIssuer } from "./recall-task-evidence-binding.js";
+import type { RecallUsageHandlerDependencies } from "./recall-usage-handlers.js";
+
+type RecallServiceResult = Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>;
+type RecallSearchResult = SoulMemorySearchResponse["results"][number];
 
 export type DeliveredObjectIdentity = SoulContextObjectIdentity;
 
@@ -114,4 +131,221 @@ export function normalizeRecallPayloadContinuation(
   }
   const { source_target, ...rest } = payloadContinuation;
   return buildSourceTargetPayloadContinuation(rest, source_target, workspaceId);
+}
+
+function buildRecallResponse(
+  deliveryId: string,
+  results: readonly RecallSearchResult[],
+  recallResult: RecallServiceResult,
+  explainabilityPartial: boolean
+): SoulMemorySearchResponseWire {
+  const honestyDiagnostics = selectRecallMcpHonestyDiagnostics(recallResult.diagnostics);
+  return encodeRecallPageResponse({
+    delivery_id: deliveryId,
+    results,
+    active_constraints: recallResult.active_constraints,
+    active_constraints_count: recallResult.active_constraints_count,
+    ...(recallResult.active_constraints_completeness === undefined ? {} : {
+      active_constraints_completeness: recallResult.active_constraints_completeness
+    }),
+    degradation_reason: resolveMcpDegradationReason(
+      {
+        degradation_reason: recallResult.degradation_reason,
+        diagnostics: honestyDiagnostics
+      },
+      explainabilityPartial
+    ),
+    index: recallResult.index,
+    ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
+  });
+}
+
+function filterPassageEnrichment(
+  enrichment: RecallServiceResult["passage_enrichment"],
+  includeFragments: boolean,
+  includeOpenAt: boolean
+): RecallServiceResult["passage_enrichment"] {
+  if (enrichment === undefined || (!includeFragments && !includeOpenAt)) return undefined;
+  const filtered: Record<string, NonNullable<RecallServiceResult["passage_enrichment"]>[string]> = {};
+  for (const [key, item] of Object.entries(enrichment)) {
+    const next = {
+      ...(includeOpenAt && item.open_at !== undefined ? { open_at: item.open_at } : {}),
+      ...(includeFragments && item.extra_fragments !== undefined && item.extra_fragments.length > 0
+        ? { extra_fragments: item.extra_fragments }
+        : {})
+    };
+    if (next.open_at !== undefined || next.extra_fragments !== undefined) {
+      filtered[key] = next;
+    }
+  }
+  return Object.keys(filtered).length === 0 ? undefined : filtered;
+}
+
+export function prepareFinalPassageResponse(input: Readonly<{
+  readonly deliveryId: string;
+  readonly encodedResults: readonly RecallSearchResult[];
+  readonly encodedIndex: NonNullable<RecallServiceResult["index"]>;
+  readonly recallResult: RecallServiceResult;
+  readonly explainabilityPartial: boolean;
+  readonly policyOverride: RecallPolicy;
+  readonly workspaceId: string;
+  readonly includeIssuedSpans: boolean;
+  readonly buildReceipt?: (
+    payload: SoulRecallPassageResponse,
+    companionWire: SoulMemorySearchResponseWire,
+    companionProjectionOptions?: ProjectPassageRecallOptions
+  ) => TaskDeliveryReceipt;
+}>): Readonly<{
+  readonly wire: SoulMemorySearchResponseWire;
+  readonly passage: SoulRecallPassageResponse;
+  readonly projectionOptions: ProjectPassageRecallOptions;
+  readonly receipt?: TaskDeliveryReceipt;
+  readonly includeDirectory: boolean;
+  readonly includeContinuity: boolean;
+  readonly includeAttribution: boolean;
+  readonly enrichment: RecallServiceResult["passage_enrichment"];
+}> {
+  const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, policyOverride, workspaceId, includeIssuedSpans, buildReceipt } = input;
+  const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
+  const maxTotalTokens = compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens;
+  const maxEncodedBytes = compileBudget?.max_encoded_bytes ?? 1_000_000;
+  const baseUsedRowBytes = encodedResults.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
+  const remainingRowBytes = Math.max(0, maxTotalTokens - baseUsedRowBytes);
+
+  const wireWithoutDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex, member_index: undefined }, explainabilityPartial);
+  const wireWithDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex }, explainabilityPartial);
+
+  const measureBase = (opts: Readonly<{
+    readonly includeDirectory: boolean;
+    readonly includeContinuity: boolean;
+    readonly includeAttribution: boolean;
+    readonly includeOpenAt: boolean;
+    readonly includeFragments: boolean;
+  }>): Readonly<{
+    readonly wire: SoulMemorySearchResponseWire;
+    readonly passage: SoulRecallPassageResponse;
+    readonly baseProjectionOptions: ProjectPassageRecallOptions;
+    readonly receipt?: TaskDeliveryReceipt;
+    readonly enrichment: RecallServiceResult["passage_enrichment"];
+  }> | undefined => {
+    try {
+      const wire = opts.includeDirectory ? wireWithDir : wireWithoutDir;
+      const enrichment = filterPassageEnrichment(recallResult.passage_enrichment, opts.includeFragments, opts.includeOpenAt);
+      const baseProjectionOptions: ProjectPassageRecallOptions = {
+        ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
+          ? { continuityByLabel: recallResult.continuity_by_label } : {}),
+        ...(opts.includeAttribution && recallResult.directory_attribution_by_label !== undefined
+          ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
+        ...(enrichment === undefined ? {} : { enrichmentByEntryKey: enrichment })
+      };
+      const passage = projectPassageRecallResponse(wire, baseProjectionOptions);
+      const receipt = buildReceipt?.(passage, wire, baseProjectionOptions);
+      if (receipt !== undefined && !receipt.within_wire_budget) return undefined;
+      const measuredEnvelope = receipt === undefined ? passage : { ...passage, task_delivery_receipt: receipt };
+      const jsonBytes = Buffer.byteLength(JSON.stringify(measuredEnvelope), "utf8");
+      const textBytes = Buffer.byteLength(renderPassageRecallText(measuredEnvelope), "utf8");
+      if (jsonBytes > maxEncodedBytes || textBytes > maxEncodedBytes) return undefined;
+      if (enrichment !== undefined) {
+        const enrichRowCharge = passageEnrichmentRowCharge({
+          enrichment,
+          jsonBytes: Buffer.byteLength(JSON.stringify(passage), "utf8"),
+          projectBaselineJsonBytes: (addressOnlyEnrichment) => {
+            const baselinePassage = projectPassageRecallResponse(wire, {
+              ...baseProjectionOptions,
+              ...(addressOnlyEnrichment === undefined ? {} : { enrichmentByEntryKey: addressOnlyEnrichment })
+            });
+            return Buffer.byteLength(JSON.stringify(baselinePassage), "utf8");
+          }
+        });
+        if (enrichRowCharge > remainingRowBytes) return undefined;
+      }
+      return { wire, passage, baseProjectionOptions, ...(receipt === undefined ? {} : { receipt }), enrichment };
+    } catch {
+      return undefined;
+    }
+  };
+
+  const ladder: readonly Parameters<typeof measureBase>[0][] = [
+    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: true, includeFragments: true },
+    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: true, includeFragments: false },
+    { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: false, includeFragments: false },
+    { includeDirectory: true, includeContinuity: false, includeAttribution: false, includeOpenAt: false, includeFragments: false },
+    { includeDirectory: false, includeContinuity: false, includeAttribution: false, includeOpenAt: false, includeFragments: false }
+  ];
+  for (const step of ladder) {
+    const measured = measureBase(step);
+    if (measured !== undefined) {
+      if (!includeIssuedSpans) {
+        return {
+          wire: measured.wire,
+          passage: measured.passage,
+          projectionOptions: measured.baseProjectionOptions,
+          ...(measured.receipt === undefined ? {} : { receipt: measured.receipt }),
+          includeDirectory: step.includeDirectory,
+          includeContinuity: step.includeContinuity,
+          includeAttribution: step.includeAttribution,
+          enrichment: measured.enrichment
+        };
+      }
+      const projectionOptions: ProjectPassageRecallOptions = {
+        ...measured.baseProjectionOptions,
+        issueFragmentSpans: buildPassageSpanIssuer(workspaceId)
+      };
+      const passageWithSpans = projectPassageRecallResponse(measured.wire, projectionOptions);
+      const receiptWithSpans = buildReceipt?.(passageWithSpans, measured.wire, projectionOptions);
+      const envelopeWithSpans = receiptWithSpans === undefined ? passageWithSpans : { ...passageWithSpans, task_delivery_receipt: receiptWithSpans };
+      const jsonBytes = Buffer.byteLength(JSON.stringify(envelopeWithSpans), "utf8");
+      const textBytes = Buffer.byteLength(renderPassageRecallText(envelopeWithSpans), "utf8");
+      if ((receiptWithSpans !== undefined && !receiptWithSpans.within_wire_budget) || jsonBytes > maxEncodedBytes || textBytes > maxEncodedBytes) {
+        throw new AlayaError("VALIDATION", "Requested issued_spans exceed max_encoded_bytes for the selected recall passage; omit include_issued_spans or reduce max_results");
+      }
+      return {
+        wire: measured.wire,
+        passage: passageWithSpans,
+        projectionOptions,
+        ...(receiptWithSpans === undefined ? {} : { receipt: receiptWithSpans }),
+        includeDirectory: step.includeDirectory,
+        includeContinuity: step.includeContinuity,
+        includeAttribution: step.includeAttribution,
+        enrichment: measured.enrichment
+      };
+    }
+  }
+  // Never acknowledge, record, or return an oversized or unprojectable base passage.
+  throw new AlayaError("CONFLICT", "Recall passage output budget cannot carry its required public envelope");
+}
+
+export function prepareFinalStandardResponse(input: Readonly<{
+  deliveryId: string; encodedResults: readonly RecallSearchResult[];
+  encodedIndex: NonNullable<RecallServiceResult["index"]>; recallResult: RecallServiceResult;
+  explainabilityPartial: boolean; isCompact: boolean; workspaceId: string; includeIssuedSpans: boolean; maxEncodedBytes: number;
+  buildReceipt?: (payload: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse, companionWire: SoulMemorySearchResponseWire) => TaskDeliveryReceipt;
+}>): Readonly<{ wire: SoulMemorySearchResponseWire; envelope: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse }> {
+  const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, isCompact, workspaceId, includeIssuedSpans, maxEncodedBytes, buildReceipt } = input;
+  for (const includeDirectory of recallResult.member_index !== undefined ? [true, false] : [true]) {
+    const candidate = includeDirectory ? recallResult : { ...recallResult, member_index: undefined };
+    const baseWire = buildRecallResponse(deliveryId, encodedResults, { ...candidate, index: encodedIndex }, explainabilityPartial);
+    const basePayload = isCompact ? projectCompactRecallResponse(baseWire) : baseWire;
+    if (buildReceipt !== undefined) {
+      const baseReceipt = buildReceipt(basePayload, baseWire);
+      const baseEnvelope = { ...basePayload, task_delivery_receipt: baseReceipt };
+      if (!baseReceipt.within_wire_budget || Buffer.byteLength(JSON.stringify(baseEnvelope), "utf8") > maxEncodedBytes) continue;
+      if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: baseEnvelope };
+      const wireWithSpans = attachWireIssuedSpans(baseWire, workspaceId);
+      const receiptWithSpans = buildReceipt(wireWithSpans, wireWithSpans);
+      const envelopeWithSpans = { ...wireWithSpans, task_delivery_receipt: receiptWithSpans };
+      if (!receiptWithSpans.within_wire_budget || Buffer.byteLength(JSON.stringify(envelopeWithSpans), "utf8") > maxEncodedBytes) {
+        throw new AlayaError("VALIDATION", "Requested issued_spans exceed max_encoded_bytes for the selected recall page; omit include_issued_spans or reduce max_results");
+      }
+      return { wire: wireWithSpans, envelope: envelopeWithSpans };
+    }
+    if (Buffer.byteLength(JSON.stringify(basePayload), "utf8") > maxEncodedBytes) continue;
+    if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: basePayload };
+    const wireWithSpans = attachWireIssuedSpans(baseWire, workspaceId);
+    if (Buffer.byteLength(JSON.stringify(wireWithSpans), "utf8") > maxEncodedBytes) {
+      throw new AlayaError("VALIDATION", "Requested issued_spans exceed max_encoded_bytes for the selected recall page; omit include_issued_spans or reduce max_results");
+    }
+    return { wire: wireWithSpans, envelope: wireWithSpans };
+  }
+  throw new AlayaError("CONFLICT", "Recall output budget cannot carry its required public envelope");
 }

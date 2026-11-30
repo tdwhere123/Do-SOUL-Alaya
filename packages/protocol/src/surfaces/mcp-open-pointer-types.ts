@@ -7,6 +7,7 @@ import {
   sourceDisclosure
 } from "../recall/source-disclosure.js";
 import { RecallTargetRefSchema, SourceDeliveredSpanSchema } from "../recall/conditional-field/product-identity.js";
+import { PublicIssuedSpanSchema } from "../recall/task-delivery-receipt.js";
 import {
   BoundedContentSchema,
   BoundedIdSchema,
@@ -36,7 +37,8 @@ const SoulOpenPointerRequestShape = z
     start_offset: NonNegativeIntSchema.optional(),
     byte_budget: z.number().int().min(1).max(65536).optional(),
     adjacent_turns: z.number().int().min(0).max(2).optional(),
-    response_view: z.enum(["full", "passage"]).optional()
+    response_view: z.enum(["full", "passage"]).optional(),
+    include_issued_spans: z.boolean().optional()
   })
   .strict()
   .superRefine((value, context) => {
@@ -128,7 +130,8 @@ export const SoulOpenPointerContentSchema = z
     text_disclosures: EvidenceTextDisclosuresSchema.optional(),
     source_disclosure: SourceDisclosureSchema.optional(),
     source_time: SourceDisclosedTimeSchema.optional(),
-    span: SourceDeliveredSpanSchema.optional()
+    span: SourceDeliveredSpanSchema.optional(),
+    issued_spans: z.array(PublicIssuedSpanSchema).readonly().optional()
   })
   .strict()
   .superRefine((value, context) => {
@@ -161,7 +164,8 @@ export const SoulOpenPointerAdjacentTurnSchema = z
     content: BoundedContentSchema.nullable(),
     span: SourceDeliveredSpanSchema,
     source_disclosure: SourceDisclosureSchema,
-    source_time: SourceDisclosedTimeSchema.optional()
+    source_time: SourceDisclosedTimeSchema.optional(),
+    issued_spans: z.array(PublicIssuedSpanSchema).readonly().optional()
   })
   .strict()
   .superRefine((value, context) => {

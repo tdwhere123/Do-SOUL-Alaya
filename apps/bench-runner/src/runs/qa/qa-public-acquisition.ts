@@ -1,0 +1,216 @@
+import { ftsSurfaceTokens } from "@do-soul/alaya-protocol";
+import {
+  asPublicRecord,
+  collectDirectoryRows,
+  collectPublicRecallRows,
+  publicRecallContentText
+} from "./qa-public-recall.js";
+
+const RECALL_LABEL_RE = /^R\d{2,4}$/u;
+const SHORT_TURN_MAX_UTF8_BYTES = 600;
+const CONTINUATION_BYTE_BUDGET = 12_288;
+const DEFAULT_MAX_OPEN_POINTER_CALLS = 6;
+const MAX_INCOMPLETE_CONTINUATIONS = 3;
+const MAX_DIRECTORY_OPENS = 3;
+const MAX_SHORT_TURN_ADJACENT = 2;
+
+export interface PlannedOpenPointerCall {
+  readonly kind: "continue_incomplete" | "open_directory" | "expand_short_turn";
+  readonly args: Record<string, unknown>;
+}
+
+export interface PublicQaAcquisitionStats {
+  readonly openPointerAttempts: number;
+  readonly openPointerCalls: number;
+  readonly openPointerFailures: number;
+  readonly incompleteContinuations: number;
+  readonly directoryOpens: number;
+  readonly shortTurnExpansions: number;
+}
+
+export interface PublicQaAcquisitionResult {
+  readonly finalRecall: unknown;
+  readonly pointerResponses: readonly unknown[];
+  readonly stats: PublicQaAcquisitionStats;
+}
+
+export interface AcquirePublicQaPassagesInput {
+  readonly question: string;
+  readonly initialRecall: unknown;
+  readonly runOpenPointer?: (args: Record<string, unknown>) => Promise<unknown>;
+  readonly maxOpenPointerCalls?: number;
+}
+
+function surfaceTokens(text: string): ReadonlySet<string> {
+  return new Set(
+    ftsSurfaceTokens(text.normalize("NFKC").toLowerCase())
+      .map((tok) => tok.text)
+      .filter((tok) => tok.length >= 2)
+  );
+}
+
+function countOverlap(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
+  let hits = 0;
+  for (const token of left) {
+    if (right.has(token)) hits += 1;
+  }
+  return hits;
+}
+
+function validLabel(value: unknown): string | undefined {
+  return typeof value === "string" && RECALL_LABEL_RE.test(value) ? value : undefined;
+}
+
+function collectIncompleteContinuations(
+  rows: readonly Record<string, unknown>[],
+  deliveryId: string,
+  usedLabels: Set<string>
+): PlannedOpenPointerCall[] {
+  const candidates: Array<{ readonly label: string; readonly startOffset: number; readonly hasOpenAt: boolean; readonly rank: number }> = [];
+  for (const [index, row] of rows.entries()) {
+    const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
+    const openAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0
+      ? row.open_at
+      : undefined;
+    const coverage = asPublicRecord(row.coverage);
+    const targetSpan = asPublicRecord(asPublicRecord(row.target)?.span);
+    const fallbackOffset = coverage?.more_after === true && typeof coverage.next_offset === "number"
+      ? coverage.next_offset
+      : targetSpan?.content_complete === false && typeof targetSpan.content_end === "number"
+        ? targetSpan.content_end
+        : undefined;
+    const startOffset = openAt ?? fallbackOffset;
+    if (startOffset === undefined || !Number.isSafeInteger(startOffset) || startOffset < 0) continue;
+    candidates.push({ label, startOffset, hasOpenAt: openAt !== undefined, rank: index });
+  }
+  candidates.sort((a, b) => Number(b.hasOpenAt) - Number(a.hasOpenAt) || a.rank - b.rank);
+  const out: PlannedOpenPointerCall[] = [];
+  for (const cand of candidates.slice(0, MAX_INCOMPLETE_CONTINUATIONS)) {
+    usedLabels.add(cand.label);
+    out.push({
+      kind: "continue_incomplete",
+      args: {
+        delivery_id: deliveryId,
+        label: cand.label,
+        start_offset: cand.startOffset,
+        byte_budget: CONTINUATION_BYTE_BUDGET,
+        adjacent_turns: 2
+      }
+    });
+  }
+  return out;
+}
+
+function collectDirectoryOpens(
+  directoryRows: readonly Record<string, unknown>[],
+  questionTokens: ReadonlySet<string>,
+  deliveryId: string,
+  usedLabels: Set<string>
+): PlannedOpenPointerCall[] {
+  if (questionTokens.size === 0) return [];
+  const scored = directoryRows
+    .map((entry, idx) => {
+      const label = validLabel(entry.label);
+      const line = typeof entry.line === "string" ? entry.line : "";
+      const inPool = entry.in_pool === true;
+      const score = label !== undefined && !inPool && line.length > 0
+        ? countOverlap(surfaceTokens(line), questionTokens)
+        : 0;
+      return { label, idx, score };
+    })
+    .filter((entry): entry is { readonly label: string; readonly idx: number; readonly score: number } =>
+      entry.label !== undefined && entry.score > 0 && !usedLabels.has(entry.label))
+    .sort((a, b) => b.score - a.score || a.idx - b.idx);
+
+  const out: PlannedOpenPointerCall[] = [];
+  for (const candidate of scored.slice(0, MAX_DIRECTORY_OPENS)) {
+    usedLabels.add(candidate.label);
+    out.push({
+      kind: "open_directory",
+      args: { delivery_id: deliveryId, label: candidate.label, adjacent_turns: 2 }
+    });
+  }
+  return out;
+}
+
+function collectShortTurnExpansions(
+  rows: readonly Record<string, unknown>[],
+  deliveryId: string,
+  usedLabels: Set<string>
+): PlannedOpenPointerCall[] {
+  const out: PlannedOpenPointerCall[] = [];
+  for (const [index, row] of rows.entries()) {
+    if (out.length >= MAX_SHORT_TURN_ADJACENT) break;
+    const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
+    if (usedLabels.has(label)) continue;
+    const textBytes = Buffer.byteLength(publicRecallContentText(row), "utf8");
+    if (textBytes <= 0 || textBytes >= SHORT_TURN_MAX_UTF8_BYTES) continue;
+    usedLabels.add(label);
+    out.push({
+      kind: "expand_short_turn",
+      args: { delivery_id: deliveryId, label, adjacent_turns: 2 }
+    });
+  }
+  return out;
+}
+
+/** Deterministically plans bounded public `soul.open_pointer` follow-ups without LLM calls. */
+export function planDeterministicOpenPointers(
+  initialRecall: unknown,
+  question: string,
+  maxCalls = DEFAULT_MAX_OPEN_POINTER_CALLS
+): readonly PlannedOpenPointerCall[] {
+  const record = asPublicRecord(initialRecall);
+  const deliveryId = typeof record?.delivery_id === "string" && record.delivery_id.length > 0
+    ? record.delivery_id
+    : undefined;
+  if (deliveryId === undefined || maxCalls <= 0) return [];
+  const usedLabels = new Set<string>();
+  const rows = collectPublicRecallRows(initialRecall);
+  const continuations = collectIncompleteContinuations(rows, deliveryId, usedLabels);
+  const directoryOpens = collectDirectoryOpens(
+    collectDirectoryRows(initialRecall),
+    surfaceTokens(question),
+    deliveryId,
+    usedLabels
+  );
+  const shortTurns = collectShortTurnExpansions(rows, deliveryId, usedLabels);
+  return [...continuations, ...directoryOpens, ...shortTurns].slice(0, maxCalls);
+}
+
+/** Executes bounded deterministic `soul.open_pointer` follow-ups over a public `soul.recall` page. */
+export async function acquirePublicQaPassages(
+  input: AcquirePublicQaPassagesInput
+): Promise<PublicQaAcquisitionResult> {
+  const planned = input.runOpenPointer === undefined
+    ? []
+    : planDeterministicOpenPointers(input.initialRecall, input.question, input.maxOpenPointerCalls);
+  const pointerResponses: unknown[] = [];
+  let openPointerFailures = 0;
+  let incompleteContinuations = 0;
+  let directoryOpens = 0;
+  let shortTurnExpansions = 0;
+  for (const step of planned) {
+    try {
+      const response = await input.runOpenPointer!(step.args);
+      pointerResponses.push(response);
+      if (step.kind === "continue_incomplete") incompleteContinuations += 1;
+      else if (step.kind === "open_directory") directoryOpens += 1;
+      else shortTurnExpansions += 1;
+    } catch {
+      openPointerFailures += 1;
+    }
+  }
+  return {
+    finalRecall: input.initialRecall,
+    pointerResponses,
+    stats: {
+      openPointerAttempts: planned.length,
+      openPointerCalls: pointerResponses.length,
+      openPointerFailures,
+      incompleteContinuations,
+      directoryOpens,
+      shortTurnExpansions
+    }
+  };
+}

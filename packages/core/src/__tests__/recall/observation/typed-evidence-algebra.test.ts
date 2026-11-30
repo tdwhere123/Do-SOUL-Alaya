@@ -448,4 +448,29 @@ describe("typed evidence algebra", () => {
     expect(optimalSel.anytime_bounds?.upper_bound_U).toBe(3);
     expect(optimalSel.selected_roots).toEqual(["r2", "r3", "r4"]);
   });
+
+  it("never emits fabricated structural_exact diffEdges for collective_or_deictic mentions under entity or event_instance sorts", () => {
+    const concrete = observation("c1", "ConcreteItem", { entity: "ent-1", event_instance: "ev-1" });
+    const collectiveA = {
+      ...observation("d1", "ThoseItems", { entity: "ent-2", event_instance: "ev-2" }),
+      referent_resolution: "collective_or_deictic" as const
+    };
+    const collectiveB = {
+      ...observation("d2", "BothTrips", { entity: "ent-3", event_instance: "ev-3" }),
+      referent_resolution: "collective_or_deictic" as const
+    };
+    for (const sort of [{ kind: "entity" as const }, { kind: "event_instance" as const }]) {
+      const reduced = reduceTaskEvidence({
+        contract: { ...contractFor({ kind: "exact_count" }), identity_sort: sort },
+        observations: [concrete, collectiveA, collectiveB]
+      });
+      expect(reduced.evidence_synthesis.identity_quotient).toEqual({
+        sort: sort.kind,
+        observed_count_range: [1, 3],
+        witnessed: [{ key: sort.kind === "entity" ? "ent-1" : "ev-1", observation_ids: ["c1"] }]
+      });
+      expect(reduced.observed_count_bounds.min).toBe(1);
+      expect(reduced.observed_count_bounds.max).toBe(3);
+    }
+  });
 });

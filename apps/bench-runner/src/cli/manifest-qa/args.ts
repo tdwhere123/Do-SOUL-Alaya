@@ -14,7 +14,6 @@ export interface ManifestQaArgs {
   readonly limit?: number;
   readonly cacheSqlite?: string;
   readonly usdCap?: number;
-  readonly maxObservationSteps: number;
 }
 
 export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs {
@@ -25,7 +24,6 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
   let limit: number | undefined;
   let cacheSqlite: string | undefined;
   let usdCap: number | undefined;
-  let maxObservationSteps = 4;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
     if (matchFlagToken(token, "--manifest")) {
@@ -66,14 +64,6 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
       index = nextIndex(index, token);
       continue;
     }
-    if (matchFlagToken(token, "--max-observation-steps")) {
-      maxObservationSteps = parsePositiveInt(
-        readRequiredFlagValue(args, index, token, "--max-observation-steps", "--max-observation-steps requires a positive integer"),
-        "--max-observation-steps"
-      ) ?? 4;
-      index = nextIndex(index, token);
-      continue;
-    }
     throw new AlayaError("VALIDATION", `unknown flag '${token}'`);
   }
   if (manifest === undefined || out === undefined) {
@@ -86,8 +76,7 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
     ...(questionIds === undefined ? {} : { questionIds }),
     ...(limit === undefined ? {} : { limit }),
     ...(cacheSqlite === undefined ? {} : { cacheSqlite }),
-    ...(usdCap === undefined ? {} : { usdCap }),
-    maxObservationSteps
+    ...(usdCap === undefined ? {} : { usdCap })
   };
 }
 

@@ -1129,17 +1129,8 @@ describe("chunked map-reduce reader", () => {
         evidence_synthesis: { confirmed_component_count: 1 }
       }
     };
-    const baseContract = {
-      contract_version: 1 as const, task_revision: "t1", query_digest: "q1",
-      subject_requirement: "attributed_match" as const,
-      temporal_requirement: { kind: "any" as const },
-      allowed_realization_states: ["realized_current" as const],
-      declared_scope: { domain_id: "qa", scope_kind: "open_corpus" as const }
-    };
-    expect(selectReaderCalculationDisclosure(openRecall, { contract: { ...baseContract, objective: { kind: "open_qa" } } })).toBeUndefined();
-    expect(selectReaderCalculationDisclosure(openRecall, { contract: { ...baseContract, objective: { kind: "exact_count" } } })).toBeDefined();
-    expect(selectReaderCalculationDisclosure(openRecall, { contract: { ...baseContract, objective: { kind: "open_qa" } }, rawTaskKind: "temporal_diff" })).toBeDefined();
-    expect(selectReaderCalculationDisclosure(closedRecall, { contract: { ...baseContract, objective: { kind: "open_qa" } } })).toBeDefined();
+    expect(selectReaderCalculationDisclosure(openRecall)).toBeUndefined();
+    expect(selectReaderCalculationDisclosure(closedRecall)).toBeDefined();
 
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"qualifying_operands":');
     expect(extractReaderFinalAnswer(JSON.stringify({

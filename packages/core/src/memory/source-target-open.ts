@@ -45,12 +45,25 @@ type OpenCurrentSourceTargetResult =
   | { readonly status: "conflict"; readonly reason: string }
   | { readonly status: "unavailable"; readonly reason: string };
 
+export type SourceTargetReadStats = Readonly<{
+  readonly nativeVisits: number;
+  readonly bytesRead: number;
+  readonly rowVisits: number;
+}>;
+
+export type SourceTargetReadAllowance = Readonly<{
+  readonly workLimit?: number;
+  readonly nativeByteLimit?: number;
+}>;
+
 export type SourceTargetOpenPort = Readonly<{
   openCurrentSourceTarget?(
     workspaceId: string,
     target: SourceEvidenceTarget,
     byteLimit?: number,
-    offset?: number
+    offset?: number,
+    onRead?: (read: SourceTargetReadStats) => void,
+    allowance?: SourceTargetReadAllowance
   ): OpenCurrentSourceTargetResult | Promise<OpenCurrentSourceTargetResult>;
   readAdjacentSourceTargets?(input: Readonly<{
     readonly workspaceId: string;
@@ -59,6 +72,8 @@ export type SourceTargetOpenPort = Readonly<{
     readonly asOf: string;
     readonly remainingByteBudget: number;
     readonly anchorScopeClass?: string | null;
+    readonly onRead?: (read: SourceTargetReadStats) => void;
+    readonly allowance?: SourceTargetReadAllowance;
   }>): readonly AdjacentSourceRootEntry[] | Promise<readonly AdjacentSourceRootEntry[]>;
   isCurrentTarget(
     workspaceId: string,
@@ -69,15 +84,24 @@ export type SourceTargetOpenPort = Readonly<{
     target: SourceEvidenceTarget,
     byteLimit?: number,
     offset?: number,
-    nativeByteLimit?: number
+    nativeByteLimit?: number,
+    workLimit?: number
   ): Readonly<{
     readonly row: OpenSourceRootRow | null;
     readonly unavailable: boolean;
     readonly resourceLimited?: boolean;
+    readonly rowsRead?: number;
+    readonly bytesRead?: number;
+    readonly metadataBytes?: number;
+    readonly nativeWork?: number;
   }> | Promise<Readonly<{
     readonly row: OpenSourceRootRow | null;
     readonly unavailable: boolean;
     readonly resourceLimited?: boolean;
+    readonly rowsRead?: number;
+    readonly bytesRead?: number;
+    readonly metadataBytes?: number;
+    readonly nativeWork?: number;
   }>>;
 }>;
 
@@ -96,6 +120,8 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
   readonly byteBudget?: number;
   readonly adjacentTurns?: number;
   readonly evaluatedAsOf: string;
+  readonly onRead?: (read: SourceTargetReadStats) => void;
+  readonly allowance?: SourceTargetReadAllowance;
 }>): Promise<SoulOpenPointerResponse> {
   const byteBudget = input.byteBudget ?? DEFAULT_OPEN_SOURCE_BYTE_BUDGET;
   const startOffset = input.startOffset ?? 0;
@@ -108,7 +134,9 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
     content_digest: input.sourceTarget.content_digest,
     evidence_object_id: input.sourceTarget.evidence_object_id ?? null
   });
-  const outcome = await readCurrentTarget(input.reader, input.workspaceId, scopedTarget, byteBudget, startOffset);
+  const outcome = await readCurrentTarget(
+    input.reader, input.workspaceId, scopedTarget, byteBudget, startOffset, input.onRead, input.allowance
+  );
   if (outcome.status === "not_found") {
     throw new CoreError("NOT_FOUND", `Pointer source target not found: ${scopedTarget.root_id}`);
   }
@@ -132,7 +160,9 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
           steps,
           asOf: input.evaluatedAsOf,
           remainingByteBudget: remainingBytes,
-          ...(outcome.row.scope_class === undefined ? {} : { anchorScopeClass: outcome.row.scope_class })
+          ...(outcome.row.scope_class === undefined ? {} : { anchorScopeClass: outcome.row.scope_class }),
+          ...(input.onRead === undefined ? {} : { onRead: input.onRead }),
+          ...(input.allowance === undefined ? {} : { allowance: input.allowance })
         })
       : [];
   return buildSourceOpenPointerResponse(outcome.row, input.workspaceId, input.evaluatedAsOf, adjacentEntries);
@@ -143,23 +173,37 @@ async function readCurrentTarget(
   workspaceId: string,
   target: SourceEvidenceTarget,
   byteBudget: number,
-  startOffset: number
+  startOffset: number,
+  onRead?: (read: SourceTargetReadStats) => void,
+  allowance?: SourceTargetReadAllowance
 ): Promise<OpenCurrentSourceTargetResult> {
   if (reader.openCurrentSourceTarget !== undefined) {
-    return await reader.openCurrentSourceTarget(workspaceId, target, byteBudget, startOffset);
+    return await reader.openCurrentSourceTarget(workspaceId, target, byteBudget, startOffset, onRead, allowance);
   }
   if (reader.hydrate === undefined) {
     throw new AlayaError("UNAVAILABLE", "Source target reader is not available.");
   }
+  if (allowance?.workLimit !== undefined && allowance.workLimit < 1) {
+    return { status: "unavailable", reason: "resource_limited" };
+  }
   const current = await reader.isCurrentTarget(workspaceId, target);
   if (!current) return { status: "not_found" };
+  const nativeLimit = allowance?.nativeByteLimit ?? (byteBudget + SOURCE_OPEN_NATIVE_RESERVATION);
   const page = await reader.hydrate(
     workspaceId,
     target,
     byteBudget,
     startOffset,
-    byteBudget + SOURCE_OPEN_NATIVE_RESERVATION
+    nativeLimit,
+    allowance?.workLimit
   );
+  if (page.row !== null && !page.unavailable) {
+    onRead?.({
+      nativeVisits: Math.max(1, page.nativeWork ?? page.rowsRead ?? 1),
+      bytesRead: (page.bytesRead ?? Buffer.byteLength(page.row.content ?? "", "utf8")) + (page.metadataBytes ?? 0),
+      rowVisits: page.rowsRead ?? 1
+    });
+  }
   if (page.row !== null && !page.unavailable) {
     return { status: "ok", row: page.row };
   }

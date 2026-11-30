@@ -4,6 +4,7 @@ import {
   HostSpanCatalogSchema,
   SourceExposureDescriptorSchema,
   canonicalJson,
+  deepFreeze,
   type GroundedObservation,
   type GroundedObservationInput,
   type HostSpanCatalog,
@@ -12,18 +13,37 @@ import {
   type ObservationAdmissionRefusalReason,
   type ObservationAdmissionResult,
   type ObservationReadTarget,
+  type PublicIssuedSpan,
   type SourceExposureDescriptor,
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { assertSpanInContent, isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { CoreError } from "../../shared/errors.js";
+import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { emitStructuralSpans, trimCodeUnitRange } from "./structural-span-segmentation.js";
 
 const KIND_PRIORITY: Record<IssuedSpanKind, number> = { exposure: 0, line: 1, sentence: 2, clause: 3 };
+const PINNED_PUBLIC_SPAN_ID_RE = /^sp_([0-9a-f]{16})_S[1-9]\d*$/u;
+const verifiedCatalogs = new WeakSet<HostSpanCatalog>();
 
 export type SpanCatalogOptions = Readonly<{
   requested_subspans?: readonly Readonly<{ rel_start: number; rel_end: number; kind?: IssuedSpanKind }>[];
+  pin_span_ids?: boolean;
 }>;
+
+/** Computes the 16-hex slice pin binding a public span handle to its exact workspace, root, version, digest, and byte slice. */
+export function computeExposureSlicePin(
+  exposure: Pick<SourceExposureDescriptor, "workspace_id" | "root_id" | "source_version" | "content_digest" | "start_byte" | "end_byte">
+): string {
+  return fieldContractSha256(
+    canonicalJson(["public-slice-v1", exposure.workspace_id, exposure.root_id, exposure.source_version, exposure.content_digest, exposure.start_byte, exposure.end_byte])
+  ).slice(0, 16);
+}
+
+/** Extracts the 16-hex slice pin from a server-issued public `span_id`, or `undefined` if unpinned/malformed. */
+export function parsePinnedPublicSpanPin(spanId: string): string | undefined {
+  return PINNED_PUBLIC_SPAN_ID_RE.exec(spanId)?.[1];
+}
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
@@ -83,11 +103,27 @@ export function issueHostSpanCatalog(
     addByteRange(checked.start_offset, checked.end_offset, custom.kind ?? "clause");
   }
 
+  const prefix = options?.pin_span_ids === true ? `sp_${computeExposureSlicePin(exposure)}_S` : "S";
   const spans = [...byRange.values()]
     .sort((left, right) => left.rel_start - left.rel_start || left.rel_end - right.rel_end)
-    .map((span, index) => ({ ...span, span_id: `S${index + 1}` }));
+    .map((span, index) => ({ ...span, span_id: `${prefix}${index + 1}` }));
   meter?.retain(spans, "host span catalog entries");
-  return HostSpanCatalogSchema.parse({ exposure, spans });
+  const validated = deepFreeze(HostSpanCatalogSchema.parse({ exposure, spans }));
+  verifiedCatalogs.add(validated);
+  return validated;
+}
+
+/** Issues host-grounded public span handles for a delivered UTF-8 slice via issueHostSpanCatalog. */
+export function issuePublicSpansForSlice(
+  input: Readonly<{ workspaceId: string; rootId: string; sourceVersion: string; contentDigest: string; startByte: number; endByte: number; text: string }>
+): readonly PublicIssuedSpan[] {
+  const catalog = issueHostSpanCatalog({
+    workspace_id: input.workspaceId, root_id: input.rootId, source_version: input.sourceVersion,
+    content_digest: input.contentDigest, start_byte: input.startByte, end_byte: input.endByte, text: input.text
+  }, { pin_span_ids: true });
+  return catalog.spans.map((s) => ({
+    span_id: s.span_id, rel_start: s.rel_start, rel_end: s.rel_end, abs_start: s.abs_start, abs_end: s.abs_end, kind: s.kind, text: s.text
+  }));
 }
 
 /** Finds an issued span in a host catalog matching exact text (or throws if absent). */
@@ -99,6 +135,7 @@ export function requireHostSpan(catalog: HostSpanCatalog, exactText: string): Is
 
 /** Verifies every span in a HostSpanCatalog binds verbatim to its exposure's bytes and version/digest pins. */
 export function verifyCatalogBoundToExposure(catalogInput: HostSpanCatalog): HostSpanCatalog {
+  if (verifiedCatalogs.has(catalogInput)) return catalogInput;
   const parsed = HostSpanCatalogSchema.safeParse(catalogInput);
   if (!parsed.success) throw new CoreError("VALIDATION", `invalid host span catalog: ${parsed.error.message}`);
   const catalog = parsed.data;
@@ -108,16 +145,12 @@ export function verifyCatalogBoundToExposure(catalogInput: HostSpanCatalog): Hos
   for (const span of catalog.spans) {
     if (seenSpanIds.has(span.span_id)) throw new CoreError("VALIDATION", `duplicate catalog span_id ${span.span_id}`);
     seenSpanIds.add(span.span_id);
-    if (
-      span.root_id !== exposure.root_id || span.source_version !== exposure.source_version || span.content_digest !== exposure.content_digest ||
-      (span.workspace_id !== undefined && span.workspace_id !== exposure.workspace_id)
-    ) {
+    if (span.root_id !== exposure.root_id || span.source_version !== exposure.source_version || span.content_digest !== exposure.content_digest ||
+        (span.workspace_id !== undefined && span.workspace_id !== exposure.workspace_id)) {
       throw new CoreError("VALIDATION", `catalog span ${span.span_id} pin mismatch against exposure`);
     }
-    if (
-      span.rel_start < 0 || span.rel_end <= span.rel_start || span.rel_end > exposureBytes.length ||
-      span.abs_start !== exposure.start_byte + span.rel_start || span.abs_end !== exposure.start_byte + span.rel_end
-    ) {
+    if (span.rel_start < 0 || span.rel_end <= span.rel_start || span.rel_end > exposureBytes.length ||
+        span.abs_start !== exposure.start_byte + span.rel_start || span.abs_end !== exposure.start_byte + span.rel_end) {
       throw new CoreError("VALIDATION", `catalog span ${span.span_id} offsets outside exposure bounds`);
     }
     if (!isUtf8Boundary(exposureBytes, span.rel_start) || !isUtf8Boundary(exposureBytes, span.rel_end)) {
@@ -127,7 +160,9 @@ export function verifyCatalogBoundToExposure(catalogInput: HostSpanCatalog): Hos
       throw new CoreError("VALIDATION", `catalog span ${span.span_id} text does not match exposure bytes`);
     }
   }
-  return catalog;
+  const frozen = deepFreeze(catalog);
+  verifiedCatalogs.add(frozen);
+  return frozen;
 }
 
 /** Admits a single GroundedObservation verified against a host span catalog and pinned exposure. */
@@ -210,49 +245,85 @@ function admitObservationWithVerifiedCatalog(
 }
 
 export type GroundedEdgeSpanInput = Readonly<{
-  edge_id: string;
-  left_observation_id: string;
-  right_observation_id: string;
-  supporting_span_ids?: readonly string[];
-  supporting_spans?: readonly IssuedSpanEntry[];
+  edge_id: string; left_observation_id: string; right_observation_id: string;
+  supporting_span_ids?: readonly string[]; supporting_spans?: readonly IssuedSpanEntry[];
 }>;
+
+export type VerifiedEdgeCatalogIndex = Readonly<{
+  readonly verifiedByPin: ReadonlyMap<string, readonly HostSpanCatalog[]>;
+  readonly endpointSpansByPin: ReadonlyMap<string, ReadonlyMap<string, readonly IssuedSpanEntry[]>>;
+  readonly allSpansById: ReadonlyMap<string, readonly IssuedSpanEntry[]>;
+  readonly exactSpansByJson: ReadonlyMap<string, IssuedSpanEntry>;
+  readonly obsMap: ReadonlyMap<string, GroundedObservation>;
+}>;
+
+export type EdgeAdmissionOptions = Readonly<{
+  readonly meter?: SourceSemanticResourceLedger;
+  readonly catalogIndex?: VerifiedEdgeCatalogIndex;
+}>;
+
+/** Builds and meters a reusable verified span index across observations and HostSpanCatalogs once per batch. */
+export function prepareVerifiedEdgeCatalogIndex(
+  observations: readonly GroundedObservation[], catalogs: readonly HostSpanCatalog[], meter?: SourceSemanticResourceLedger
+): VerifiedEdgeCatalogIndex {
+  const obsMap = new Map(observations.map((o) => [o.observation_id, o]));
+  meter?.charge(1 + observations.length, 64 + observations.length * 32, "edge observation map");
+  const verifiedByPin = new Map<string, HostSpanCatalog[]>();
+  const endpointSpansByPin = new Map<string, Map<string, IssuedSpanEntry[]>>();
+  const allSpansById = new Map<string, IssuedSpanEntry[]>();
+  const exactSpansByJson = new Map<string, IssuedSpanEntry>();
+  for (const cat of catalogs) {
+    const v = verifyCatalogBoundToExposure(cat);
+    meter?.charge(1 + v.spans.length, 64 + v.spans.length * 64, "edge span catalog index");
+    const key = canonicalJson([v.exposure.workspace_id, v.exposure.root_id, v.exposure.source_version, v.exposure.content_digest]);
+    (verifiedByPin.get(key) ?? (verifiedByPin.set(key, []), verifiedByPin.get(key)!)).push(v);
+    let pinMap = endpointSpansByPin.get(key);
+    if (pinMap === undefined) { pinMap = new Map(); endpointSpansByPin.set(key, pinMap); }
+    for (const s of v.spans) {
+      (pinMap.get(s.span_id) ?? (pinMap.set(s.span_id, []), pinMap.get(s.span_id)!)).push(s);
+      (allSpansById.get(s.span_id) ?? (allSpansById.set(s.span_id, []), allSpansById.get(s.span_id)!)).push(s);
+      exactSpansByJson.set(canonicalJson(s), s);
+      if (s.workspace_id !== undefined) exactSpansByJson.set(canonicalJson({ ...s, workspace_id: undefined }), s);
+    }
+  }
+  return { verifiedByPin, endpointSpansByPin, allSpansById, exactSpansByJson, obsMap };
+}
 
 /** Verifies edge endpoints, catalog bindings (merging multi-fragment catalogs per pin), and supporting spans. */
 export function resolveVerifiedEdgeSpans(
-  input: GroundedEdgeSpanInput,
-  observations: readonly GroundedObservation[],
-  catalogs: readonly HostSpanCatalog[]
+  input: GroundedEdgeSpanInput, observations: readonly GroundedObservation[],
+  catalogs: readonly HostSpanCatalog[], options?: EdgeAdmissionOptions
 ): readonly IssuedSpanEntry[] {
   if (input.left_observation_id === input.right_observation_id) {
     throw new CoreError("VALIDATION", `edge ${input.edge_id} cannot connect an observation to itself`);
   }
-  const obsMap = new Map(observations.map((o) => [o.observation_id, o]));
-  const left = obsMap.get(input.left_observation_id);
-  const right = obsMap.get(input.right_observation_id);
+  const idx = options?.catalogIndex ?? prepareVerifiedEdgeCatalogIndex(observations, catalogs, options?.meter);
+  const effectiveSupportCount = input.supporting_spans !== undefined && input.supporting_spans.length > 0
+    ? input.supporting_spans.length
+    : input.supporting_span_ids !== undefined && input.supporting_span_ids.length > 0
+      ? input.supporting_span_ids.length
+      : 2;
+  options?.meter?.charge(1 + effectiveSupportCount, 256, "grounded edge admission");
+  const left = idx.obsMap.get(input.left_observation_id), right = idx.obsMap.get(input.right_observation_id);
   if (left === undefined || right === undefined) {
     throw new CoreError("NOT_FOUND", `edge endpoints (${input.left_observation_id}, ${input.right_observation_id}) must exist`);
   }
-  const verifiedByPin = new Map<string, HostSpanCatalog[]>();
-  for (const cat of catalogs) {
-    const v = verifyCatalogBoundToExposure(cat);
-    const key = canonicalJson([v.exposure.workspace_id, v.exposure.root_id, v.exposure.source_version, v.exposure.content_digest]);
-    (verifiedByPin.get(key) ?? (verifiedByPin.set(key, []), verifiedByPin.get(key)!)).push(v);
-  }
   if (input.supporting_spans !== undefined && input.supporting_spans.length > 0) {
-    return dedupeVerifiedSpans(input.supporting_spans.map((span) => verifySpanAgainstCatalogs(span, verifiedByPin, observations)));
+    return dedupeVerifiedSpans(input.supporting_spans.map((span) => verifySpanInIndex(span, idx)));
   }
   if (input.supporting_span_ids === undefined || input.supporting_span_ids.length === 0) {
-    return dedupeVerifiedSpans([verifySpanAgainstCatalogs(left.mention_span, verifiedByPin, observations), verifySpanAgainstCatalogs(right.mention_span, verifiedByPin, observations)]);
+    return dedupeVerifiedSpans([verifySpanInIndex(left.mention_span, idx, left.workspace_id), verifySpanInIndex(right.mention_span, idx, right.workspace_id)]);
   }
-  const endpointCatalogs = [left, right].flatMap((o) => verifiedByPin.get(canonicalJson([o.workspace_id, o.root_id, o.source_version, o.content_digest])) ?? []);
-  const searchCatalogs = endpointCatalogs.length > 0 ? [...new Set(endpointCatalogs)] : [...verifiedByPin.values()].flat();
-  const spansById = new Map<string, IssuedSpanEntry[]>();
-  for (const cat of searchCatalogs) {
-    for (const span of cat.spans) (spansById.get(span.span_id) ?? (spansById.set(span.span_id, []), spansById.get(span.span_id)!)).push(span);
-  }
+  const leftKey = canonicalJson([left.workspace_id, left.root_id, left.source_version, left.content_digest]);
+  const rightKey = canonicalJson([right.workspace_id, right.root_id, right.source_version, right.content_digest]);
   return dedupeVerifiedSpans(input.supporting_span_ids.map((id) => {
-    const matches = spansById.get(id) ?? [];
+    const endpointMatches = [
+      ...(idx.endpointSpansByPin.get(leftKey)?.get(id) ?? []),
+      ...(leftKey === rightKey ? [] : (idx.endpointSpansByPin.get(rightKey)?.get(id) ?? []))
+    ];
+    const matches = endpointMatches.length > 0 ? endpointMatches : (idx.allSpansById.get(id) ?? []);
     if (matches.length === 0) throw new CoreError("NOT_FOUND", `supporting span_id ${id} not found in verified catalogs`);
+    options?.meter?.charge(matches.length, 0, "edge span candidate check");
     const distinct = new Set(matches.map((m) => canonicalJson([m.workspace_id, m.root_id, m.source_version, m.content_digest, m.abs_start, m.abs_end, m.text])));
     if (distinct.size > 1) throw new CoreError("VALIDATION", `ambiguous or conflicting supporting span_id ${id}; pass verified supporting_spans`);
     return matches[0]!;
@@ -260,8 +331,7 @@ export function resolveVerifiedEdgeSpans(
 }
 
 function dedupeVerifiedSpans(spans: readonly IssuedSpanEntry[]): readonly IssuedSpanEntry[] {
-  const seen = new Set<string>();
-  const out: IssuedSpanEntry[] = [];
+  const seen = new Set<string>(), out: IssuedSpanEntry[] = [];
   for (const span of spans) {
     const key = canonicalJson(span);
     if (!seen.has(key)) { seen.add(key); out.push(span); }
@@ -269,25 +339,12 @@ function dedupeVerifiedSpans(spans: readonly IssuedSpanEntry[]): readonly Issued
   return out;
 }
 
-function verifySpanAgainstCatalogs(
-  span: IssuedSpanEntry,
-  verifiedByPin: ReadonlyMap<string, readonly HostSpanCatalog[]>,
-  observations: readonly GroundedObservation[]
-): IssuedSpanEntry {
-  const matchingObs = observations.find(
-    (o) => (span.workspace_id === undefined || o.workspace_id === span.workspace_id) &&
-      o.root_id === span.root_id && o.source_version === span.source_version && o.content_digest === span.content_digest
-  );
-  const candidates = matchingObs !== undefined
-    ? (verifiedByPin.get(canonicalJson([matchingObs.workspace_id, span.root_id, span.source_version, span.content_digest])) ?? [])
-    : [...verifiedByPin.values()].flat().filter(
-        (c) => (span.workspace_id === undefined || c.exposure.workspace_id === span.workspace_id) &&
-          c.exposure.root_id === span.root_id && c.exposure.source_version === span.source_version && c.exposure.content_digest === span.content_digest
-      );
-  for (const cat of candidates) {
-    const found = cat.spans.find((s) => canonicalJson(s) === canonicalJson(span));
-    if (found !== undefined) return found;
-  }
+function verifySpanInIndex(span: IssuedSpanEntry, idx: VerifiedEdgeCatalogIndex, fallbackWorkspaceId?: string): IssuedSpanEntry {
+  const normalized = span.workspace_id === undefined && fallbackWorkspaceId !== undefined
+    ? { ...span, workspace_id: fallbackWorkspaceId }
+    : span;
+  const found = idx.exactSpansByJson.get(canonicalJson(normalized)) ?? idx.exactSpansByJson.get(canonicalJson(span));
+  if (found !== undefined) return found;
   throw new CoreError("VALIDATION", `supporting span ${span.span_id} (${span.root_id}@${span.source_version}) is not verified in supplied HostSpanCatalogs`);
 }
 

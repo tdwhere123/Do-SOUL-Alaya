@@ -1,14 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { reduceTaskEvidence } from "@do-soul/alaya-core";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
-import { collectOpenPointerRows } from "../../../runs/qa/qa-public-recall.js";
+import { collectOpenPointerRows, toQaPublicPassage } from "../../../runs/qa/qa-public-recall.js";
 import {
   compactLowerTierDistractors,
   formatIsoWithUtcWeekday,
+  normalizePublicQaPassages,
   packDeliveredPassagesForReader
 } from "../../../runs/qa/qa-session-passage-pack.js";
-import { extractPublicCatalogs, groundingUserPrompt } from "../../../runs/qa/qa-task-evidence-catalog.js";
-import { runGroundedTaskEvidenceRecall } from "../../../runs/qa/qa-task-evidence-grounding.js";
 
 const DIGEST_A = `sha256:${"a".repeat(64)}`;
 const DIGEST_B = `sha256:${"b".repeat(64)}`;
@@ -60,12 +58,6 @@ describe("source_time strict priority and UTC weekday formatting", () => {
     expect(formatIsoWithUtcWeekday("2023/05/30 (Tue) 21:36")).toBe("2023/05/30 (Tue) 21:36");
     expect(formatIsoWithUtcWeekday("2023-05-09")).toBe("2023-05-09");
     expect(formatIsoWithUtcWeekday(undefined)).toBeUndefined();
-    expect(groundingUserPrompt({
-      question: "When?",
-      questionDate: "2023-05-25T13:14:00.000Z",
-      spanLines: [],
-      directoryLines: []
-    })).toContain("question_date: 2023-05-25T13:14:00.000Z (2023-05-25 Thu)");
   });
 
   it("prioritizes source_time and Codec v2 source_disclosure over batch recorded_at and never falls back on unknown", () => {
@@ -102,8 +94,8 @@ describe("source_time strict priority and UTC weekday formatting", () => {
       ]
     };
 
-    const catalogs = extractPublicCatalogs(recall, "ws-pack");
-    expect(catalogs.catalogs.map((c) => c.exposure.recorded_at)).toEqual([
+    const normalized = normalizePublicQaPassages(recall.results.map((row, idx) => toQaPublicPassage(row, idx)));
+    expect(normalized.map((c) => c.eventDate)).toEqual([
       "2023-05-25T13:14:00.000Z",
       undefined,
       "2023-05-01T10:00:00.000Z",
@@ -145,213 +137,6 @@ describe("source_time strict priority and UTC weekday formatting", () => {
     expect(rows[0]!.source_time).toEqual({ kind: "known", at: "2023-05-10T10:00:00.000Z" });
     expect(rows[1]!.source_time).toEqual({ kind: "unknown", reason: "not_recorded" });
     expect(rows[1]!.recorded_at).toBeUndefined();
-  });
-});
-
-describe("2-round adaptive grounding and adjacent walk continuation", () => {
-  it("runs 2-hop chained <900B next_round_in_session continuation, Round-2 unseen expand_adjacent_sources walk, and Pass-3 re-grounding", async () => {
-    const initialRecall = {
-      delivery_id: "del-init",
-      results: [makePinnedRow("host-session:s1:r1", "Long initial note " + "x".repeat(950), {
-        sourceId: "host-session:s1:r1",
-        sourceTime: { kind: "known", at: "2023-06-01T10:00:00.000Z" }
-      })]
-    };
-    const bridgeResp = {
-      delivery_id: "del-bridge",
-      results: [makePinnedRow("host-session:s2:r7", "User: Working on my screenplay today.", {
-        sourceId: "host-session:s2:r7",
-        sourceTime: { kind: "known", at: "2023-06-02T10:00:00.000Z" }
-      })]
-    };
-    const openR7 = {
-      object_kind: "source_evidence",
-      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r7", source_version: "v1", content_digest: DIGEST_A },
-      content: { object_kind: "source_evidence", content: "User: Working on my screenplay today.", source_time: { kind: "known", at: "2023-06-02T10:00:00.000Z" }, span: { content_start: 0, content_end: 37, retained_extent: "body", content_complete: true, original_complete: true } },
-      adjacent_context: [{
-        relation: "next_round_in_session", step: 2,
-        target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r9", source_version: "v1", content_digest: DIGEST_B },
-        content: "User: Let's keep going on the third act.",
-        span: { content_start: 0, content_end: 40, retained_extent: "body", content_complete: true, original_complete: true },
-        source_time: { kind: "known", at: "2023-06-02T10:02:00.000Z" }
-      }]
-    };
-    const openR9 = {
-      object_kind: "source_evidence",
-      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r9", source_version: "v1", content_digest: DIGEST_B },
-      content: { object_kind: "source_evidence", content: "User: Let's keep going on the third act.", source_time: { kind: "known", at: "2023-06-02T10:02:00.000Z" }, span: { content_start: 0, content_end: 40, retained_extent: "body", content_complete: true, original_complete: true } },
-      adjacent_context: [{
-        relation: "next_round_in_session", step: 2,
-        target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r11", source_version: "v1", content_digest: DIGEST_C },
-        content: "User: Almost done with the final scene.",
-        span: { content_start: 0, content_end: 39, retained_extent: "body", content_complete: true, original_complete: true },
-        source_time: { kind: "known", at: "2023-06-02T10:04:00.000Z" }
-      }]
-    };
-    const openR11 = {
-      object_kind: "source_evidence",
-      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r11", source_version: "v1", content_digest: DIGEST_C },
-      content: { object_kind: "source_evidence", content: "User: Almost done with the final scene.", source_time: { kind: "known", at: "2023-06-02T10:04:00.000Z" }, span: { content_start: 0, content_end: 39, retained_extent: "body", content_complete: true, original_complete: true } },
-      adjacent_context: [{
-        relation: "next_round_in_session", step: 2,
-        target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r13", source_version: "v1", content_digest: DIGEST_A },
-        content: "User: Ready to pick a title now.",
-        span: { content_start: 0, content_end: 32, retained_extent: "body", content_complete: true, original_complete: true },
-        source_time: { kind: "known", at: "2023-06-02T10:06:00.000Z" }
-      }]
-    };
-    const openR13 = {
-      object_kind: "source_evidence",
-      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r13", source_version: "v1", content_digest: DIGEST_A },
-      content: { object_kind: "source_evidence", content: "User: Ready to pick a title now.", source_time: { kind: "known", at: "2023-06-02T10:06:00.000Z" }, span: { content_start: 0, content_end: 32, retained_extent: "body", content_complete: true, original_complete: true } },
-      adjacent_context: [{
-        relation: "next_round_in_session", step: 2,
-        target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r15", source_version: "v1", content_digest: DIGEST_B },
-        content: "User: I named the screenplay Cedar Echoes.",
-        span: { content_start: 0, content_end: 42, retained_extent: "body", content_complete: true, original_complete: true },
-        source_time: { kind: "known", at: "2023-06-02T10:08:00.000Z" }
-      }]
-    };
-    const openR15 = {
-      object_kind: "source_evidence",
-      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: "host-session:s2:r15", source_version: "v1", content_digest: DIGEST_B },
-      content: { object_kind: "source_evidence", content: "User: I named the screenplay Cedar Echoes.", source_time: { kind: "known", at: "2023-06-02T10:08:00.000Z" }, span: { content_start: 0, content_end: 42, retained_extent: "body", content_complete: true, original_complete: true } },
-      adjacent_context: []
-    };
-
-    const openedRoots: string[] = [];
-    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
-      const rootId = (args.source_target as { root_id?: string } | undefined)?.root_id ?? "";
-      openedRoots.push(rootId);
-      if (rootId === "host-session:s2:r9") return openR9;
-      if (rootId === "host-session:s2:r11") return openR11;
-      if (rootId === "host-session:s2:r13") return openR13;
-      if (rootId === "host-session:s2:r15") return openR15;
-      return openR7;
-    });
-    const runBridgeRecall = vi.fn(async ({ query }: { readonly query: string }) =>
-      query === "screenplay title" ? bridgeResp : { results: [] }
-    );
-    const runFollowupRecall = vi.fn(async () => ({ results: [] }));
-
-    let chatPass = 0;
-    const grounded = await runGroundedTaskEvidenceRecall({
-      question: "What is the screenplay title?",
-      questionDate: "2023-06-10T00:00:00.000Z",
-      initialRecall,
-      workspaceId: "ws-pack",
-      runOpenPointer,
-      runBridgeRecall,
-      runFollowupRecall,
-      chat: async (_sys, user) => {
-        chatPass += 1;
-        if (chatPass === 1) {
-          return JSON.stringify({
-            contract: { task_kind: "open_qa" },
-            bridge_queries: ["screenplay title"],
-            mentions: [], equality_edges: [], difference_edges: []
-          });
-        }
-        if (chatPass === 2) {
-          const r13Match = /\[(C\d+:S\d+)\s*\|\s*src=(\d+)[^\]]*\]:\s*User: Ready to pick a title now\./u.exec(user);
-          return JSON.stringify({
-            contract: { task_kind: "open_qa" },
-            bridge_queries: ["screenplay title", "Cedar screenplay"],
-            expand_adjacent_sources: [Number(r13Match?.[2] ?? 5)],
-            mentions: [], equality_edges: [], difference_edges: []
-          });
-        }
-        const r15Match = /\[(C\d+:S\d+)\s*\|\s*src=\d+[^\]]*\]:\s*User: I named the screenplay Cedar Echoes\./u.exec(user);
-        return JSON.stringify({
-          contract: { task_kind: "open_qa" },
-          mentions: [{
-            observation_id: "obs-title",
-            span_id: r15Match?.[1] ?? "",
-            verbatim_text: "Cedar Echoes",
-            binding_key: "screenplay-title"
-          }],
-          equality_edges: [], difference_edges: []
-        });
-      }
-    });
-
-    expect(chatPass).toBe(3);
-    expect(runBridgeRecall).toHaveBeenCalledTimes(2);
-    expect(runOpenPointer).toHaveBeenCalledTimes(5);
-    expect(openedRoots).toEqual([
-      "host-session:s2:r7",
-      "host-session:s2:r9",
-      "host-session:s2:r11",
-      "host-session:s2:r13",
-      "host-session:s2:r15"
-    ]);
-    expect(grounded.admittedObservations.map((o) => o.root_id)).toEqual(["host-session:s2:r15"]);
-    expect(grounded.roundBreakdown.pointerResponses).toHaveLength(5);
-    expect(grounded.roundBreakdown.bridgeResponses).toHaveLength(2);
-  });
-
-  it("prioritizes postResps ahead of openResps in continuation and advances on step === 1 when step === 2 is absent", async () => {
-    const initialRecall = {
-      delivery_id: "del-init-step1",
-      results: [makePinnedRow("host-session:s1:r1", "User: Short initial turn.", {
-        sourceId: "host-session:s1:r1",
-        sourceTime: { kind: "known", at: "2023-06-01T10:00:00.000Z" }
-      })]
-    };
-    const bridgeResp = {
-      delivery_id: "del-bridge-step1",
-      results: [
-        makePinnedRow("host-session:b1:r1", "User: Bridge hit one.", { sourceId: "host-session:b1:r1", digest: DIGEST_B }),
-        makePinnedRow("host-session:b2:r1", "User: Bridge hit two.", { sourceId: "host-session:b2:r1", digest: DIGEST_C })
-      ]
-    };
-    const makeStep1Resp = (rootId: string, text: string, nextRootId?: string, nextText?: string) => ({
-      object_kind: "source_evidence",
-      target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: rootId, source_version: "v1", content_digest: DIGEST_A },
-      content: { object_kind: "source_evidence", content: text, span: { content_start: 0, content_end: text.length, retained_extent: "body", content_complete: true, original_complete: true } },
-      adjacent_context: nextRootId === undefined ? [] : [{
-        relation: "next_round_in_session",
-        step: 1,
-        target: { kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record", root_id: nextRootId, source_version: "v1", content_digest: DIGEST_B },
-        content: nextText ?? "",
-        span: { content_start: 0, content_end: (nextText ?? "").length, retained_extent: "body", content_complete: true, original_complete: true }
-      }]
-    });
-    const openedRoots: string[] = [];
-    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
-      const rootId = (args.source_target as { root_id?: string } | undefined)?.root_id ?? "";
-      openedRoots.push(rootId);
-      if (rootId === "host-session:s1:r1") return makeStep1Resp(rootId, "User: Short initial turn.", "host-session:s1:r2", "User: Init next.");
-      if (rootId === "host-session:b1:r1") return makeStep1Resp(rootId, "User: Bridge hit one.", "host-session:b1:r2", "User: Bridge 1 next.");
-      if (rootId === "host-session:b2:r1") return makeStep1Resp(rootId, "User: Bridge hit two.", "host-session:b2:r2", "User: Bridge 2 next.");
-      return makeStep1Resp(rootId, "User: Leaf turn.");
-    });
-    let pass = 0;
-    await runGroundedTaskEvidenceRecall({
-      question: "What happened next?",
-      initialRecall,
-      workspaceId: "ws-pack",
-      runOpenPointer,
-      runBridgeRecall: async () => bridgeResp,
-      runFollowupRecall: async () => ({ results: [] }),
-      chat: async () => {
-        pass += 1;
-        return JSON.stringify({
-          contract: { task_kind: "open_qa" },
-          ...(pass === 1 ? { bridge_queries: ["bridge step1"] } : {}),
-          mentions: [], equality_edges: [], difference_edges: []
-        });
-      }
-    });
-    // Bridge post-open continuations (b1:r2, b2:r2) are requested ahead of openResp continuation (s1:r2), within limit=3.
-    expect(openedRoots.slice(0, 6)).toEqual([
-      "host-session:s1:r1",
-      "host-session:b1:r1",
-      "host-session:b2:r1",
-      "host-session:b1:r2",
-      "host-session:b2:r2",
-      "host-session:s1:r2"
-    ]);
   });
 });
 
@@ -471,67 +256,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(includedLen).toBeGreaterThan(0);
     expect(includedLen).toBeLessThan(longFiller.length);
     expect(receipt.context).toContain(longFiller.slice(0, includedLen));
-  });
-
-  it("reduces cumulative multi-hop observations via reduceTaskEvidence with open scope", async () => {
-    const r1 = {
-      results: [makePinnedRow("root-1", "User spent 15 USD on coffee.", {
-        sourceTime: { kind: "known", at: "2023-05-01T10:00:00.000Z" }
-      })]
-    };
-    const r2 = {
-      results: [makePinnedRow("root-2", "User spent 25 USD on lunch.", {
-        sourceTime: { kind: "known", at: "2023-05-03T12:00:00.000Z" },
-        digest: DIGEST_B
-      })]
-    };
-    const grounded = await runGroundedTaskEvidenceRecall({
-      question: "How much did I spend?",
-      questionDate: "2023-05-10T00:00:00.000Z",
-      initialRecall: r1,
-      workspaceId: "ws-pack",
-      runBridgeRecall: async () => r2,
-      runFollowupRecall: async () => ({ results: [] }),
-      chat: async (_sys, user) => {
-        const m1 = /\[(C\d+:S\d+)[^\]]*\]:\s*User spent 15 USD on coffee\./u.exec(user);
-        const m2 = /\[(C\d+:S\d+)[^\]]*\]:\s*User spent 25 USD on lunch\./u.exec(user);
-        if (m2 === null) {
-          return JSON.stringify({
-            contract: { task_kind: "measure_sum", identity_sort: "occurrence" },
-            bridge_queries: ["spent USD lunch"],
-            mentions: [], equality_edges: [], difference_edges: []
-          });
-        }
-        return JSON.stringify({
-          contract: { task_kind: "measure_sum", identity_sort: "occurrence" },
-          mentions: [
-            { observation_id: "o1", span_id: m1![1], binding_key: "coffee", polarity: "affirmed", realization: "realized", measure: { value: 15, unit: "USD", extensive: true } },
-            { observation_id: "o2", span_id: m2[1], binding_key: "lunch", polarity: "affirmed", realization: "realized", measure: { value: 25, unit: "USD", extensive: true } }
-          ],
-          equality_edges: [],
-          difference_edges: [{ left_observation_id: "o1", right_observation_id: "o2", witness_span_id: m1![1] }]
-        });
-      }
-    });
-    const packed = packDeliveredPassagesForReader({
-      finalRecall: grounded.finalRecall,
-      initialRecall: grounded.roundBreakdown.initialRecall,
-      pointerResponses: grounded.roundBreakdown.pointerResponses,
-      bridgeResponses: grounded.roundBreakdown.bridgeResponses,
-      admittedRootIds: new Set(grounded.admittedObservations.map((o) => o.root_id)),
-      workspaceId: "ws-pack"
-    });
-    const reduction = reduceTaskEvidence({
-      contract: grounded.taskEvidence!.contract,
-      observations: grounded.admittedObservations,
-      equality_edges: grounded.taskEvidence!.equality_edges ?? [],
-      difference_edges: grounded.taskEvidence!.difference_edges ?? [],
-      guard_constraints: [],
-      delivered_intervals: packed.deliveredIntervals
-    });
-    expect(reduction.scope_status).toBe("open");
-    expect(reduction.evidence_synthesis.extensive_sums[0]?.total).toBe(40);
-    expect(reduction.evidence_synthesis.span_days_earliest_to_latest).toBe(2);
   });
 
   it("preserves middle User turns verbatim while compacting long Assistant essays across multi-turn sessions", () => {
