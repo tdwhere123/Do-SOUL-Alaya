@@ -232,7 +232,7 @@ function isEffectivePolarCounter(check: Record<string, unknown>, question: strin
   return check.is_polar_yes_no === true && hasPositivePolarQuestionEvidence(question) &&
     check.singular_exclusive_object === true && check.status === "exclusive_other_person_counter_evidence";
 }
-const CJK_POLAR_PARTICLES = new Set(["吗", "嗎", "吧", "か", "的", "了", "是", "在"]);
+const CJK_POLAR_PARTICLES = new Set(["吗", "嗎", "吧", "か", "的", "了", "是", "在", "之"]);
 const IRREGULAR_VERB_STEMS: Record<string, string> = {
   bought: "buy", made: "make", wrote: "write", written: "write", built: "build", drew: "draw", drawn: "draw", took: "take", taken: "take",
   gave: "give", given: "give", sold: "sell", won: "win", wore: "wear", worn: "wear", chose: "choose", chosen: "choose", broke: "break",
@@ -296,7 +296,7 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
     const qTitles = [...normQ.matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
     const pTitles = [...premise.normalize("NFKC").matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
     if ((qTitles.length > 0 || pTitles.length > 0) && (qTitles.length !== pTitles.length || !qTitles.every((t, i) => t === pTitles[i]))) return false;
-    const cjkNumBinds = (s: string) => Array.from(s.replace(QUOTED_SPAN_RE, "\0").replace(/\s+/gu, "").matchAll(/(?<neg>(?:而?不是|并非|非|未|不|没)[在从于]?)?(?<dir>[从自到至])?(?<core>(?:[第初])?(?:\p{N}+|[零〇一二两三四五六七八九十百千万億亿]+)(?:(?![吗嗎吧か的了是在])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}])?[前後后初末底]?)/gu), (m) => `${m.groups!.neg ? "!" : ""}${m.groups!.dir ?? ""}${m.groups!.core!}`).sort().join("\0");
+    const cjkNumBinds = (s: string) => Array.from(s.replace(QUOTED_SPAN_RE, "\0").replace(/\s+/gu, "").matchAll(/(?<neg>(?:而?不是|并非|非|未|不|没)[在从于]?)?(?<dir>[从自到至])?(?<core>(?:[第初])?(?:\p{N}+|[零〇一二两三四五六七八九十百千万億亿]+)(?:(?![吗嗎吧か的了是在之以前後后内外上下初末底中])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}])?(?:(?:\p{N}+|[零〇一二两三四五六七八九十百千万億亿]+)[月日号號时時分秒点點])*)(?:[之以]?(?<b1>[前後后内外上下])|(?<b2>[初末底中]))?/gu), (m) => `${m.groups!.neg ? "!" : ""}${m.groups!.dir ?? ""}${m.groups!.core!}${(m.groups!.b1 ?? m.groups!.b2 ?? "").replace("後", "后")}`).sort().join("\0");
     return cjkNumBinds(qWithoutSubject) === cjkNumBinds(premise.normalize("NFKC")) && new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
   }
   const allowHeadVerbInflect = !/^\s*["'\u2018\u201c«「『《]/u.test(coreQuestion), allow3sg = /^\s*does\b/iu.test(normQ);
