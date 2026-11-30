@@ -1967,10 +1967,18 @@ describe("chunked map-reduce reader", () => {
       final_answer: "Elena painted it."
     });
 
-    // Non-polar Spanish ¿Qué... and CJK wh-in-situ preserve abstention (never "No — Elena")
+    // Non-polar Spanish ¿Qué..., prepositional ¿Con qué..., English prepositional wh, and CJK wh-in-situ preserve abstention
     const esWh = extractReaderFinalAnswer(rawReply, "¿Qué pintó Marco?");
     expect(esWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
     expect(esWh).not.toMatch(/^No\b/u);
+
+    const esPrepWh = extractReaderFinalAnswer(rawReply, "¿Con qué herramienta pintó Marco este cuadro?");
+    expect(esPrepWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(esPrepWh).not.toMatch(/^No\b/u);
+
+    const enPrepWh = extractReaderFinalAnswer(rawReply, "With what brush did Marco paint this canvas?");
+    expect(enPrepWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(enPrepWh).not.toMatch(/^No\b/u);
 
     const zhWh = extractReaderFinalAnswer(rawReply, "Marco 在哪里买了这幅画？");
     expect(zhWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
@@ -1980,7 +1988,7 @@ describe("chunked map-reduce reader", () => {
     expect(extractReaderFinalAnswer(rawReply, "¿Pintó Marco este lienzo?")).toBe("No — Elena (painted this canvas).");
     expect(extractReaderFinalAnswer(rawReply, "这幅画是Marco画的吗？")).toBe("No — Elena (painted this canvas).");
 
-    // Mixed abstention + affirmative second sentence scrubs leaked claim even when premise_checks is empty
+    // Mixed abstention + affirmative second sentence or contrastive clause scrubs leaked claim (with checks or empty checks)
     const leaked = extractReaderFinalAnswer(
       JSON.stringify({
         premise_checks: [],
@@ -1991,5 +1999,34 @@ describe("chunked map-reduce reader", () => {
     );
     expect(leaked).toBe("The provided memories do not contain sufficient information to answer this question.");
     expect(leaked).not.toContain("Elena painted it");
+
+    for (const checks of [
+      [{
+        queried_premise: "painted for Elena",
+        is_polar_yes_no: false,
+        singular_exclusive_object: false,
+        is_third_person_named_subject: true,
+        queried_person: "Marco",
+        witnessed_referent: "Elena",
+        attested_holders: ["Elena"],
+        status: "only_other_person_or_friend"
+      }],
+      []
+    ]) {
+      const compoundLeak = extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: checks,
+          must_abstain: true,
+          final_answer: "There is no evidence Marco painted it, but Elena painted it."
+        }),
+        "What did Marco paint for Elena?"
+      );
+      expect(compoundLeak).toBe(
+        checks.length > 0
+          ? "The provided memories do not contain sufficient information to answer this question for Marco."
+          : "The provided memories do not contain sufficient information to answer this question."
+      );
+      expect(compoundLeak).not.toContain("Elena painted it");
+    }
   });
 });

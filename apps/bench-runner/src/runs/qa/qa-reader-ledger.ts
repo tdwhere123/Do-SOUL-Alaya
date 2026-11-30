@@ -16,10 +16,16 @@ export const ANSWER_SYSTEM_UNIVERSAL = [
 ].join("\n");
 
 const ABSTENTION_PHRASE_RE = /\b(?:cannot|can't|not\s+(?:enough|sufficient|provided|mentioned|available|able|specified)|no\s+(?:information|mention|record|evidence)|unanswerable|unknown|do\s+not\s+(?:contain|provide|have|mention|know)|doesn't\s+(?:provide|mention|state|say)|does\s+not\s+(?:provide|mention|state|say))\b|无法|不能|未提|没有.*信息|不足|不明|情報.*ない|わかりません|no\s+(?:hay|se\s+menciona|dispone)/iu;
-const WH_OPENER_RE = /^¿?\s*(?:what|which|where|when|who|whom|whose|why|how|qu[eé]|qui[eé]n(?:es)?|d[oó]nde|cu[aá]ndo|c[oó]mo|cu[aá]l(?:es)?|cu[aá]nto[as]?|por\s+qu[eé]|quel(?:le)?s?|quoi|o[uù]|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
+const WH_PREP_PREFIX = "(?:(?:with|for|to|from|in|on|at|by|about|of|into|over|under|con|para|por|de|desde|en|a|sin|sobre|hasta|hacia|avec|pour|dans|sur|chez|sans|par)\\s+)?";
+const WH_OPENER_RE = new RegExp(
+  `^¿?\\s*${WH_PREP_PREFIX}(?:what|which|where|when|who|whom|whose|why|how|qu[eé]|qui[eé]n(?:es)?|d[oó]nde|cu[aá]ndo|c[oó]mo|cu[aá]l(?:es)?|cu[aá]nto[as]?|por\\s+qu[eé]|quel(?:le)?s?|quoi|o[uù]|quand|comment|pourquoi|qui)(?![\\p{L}\\p{N}_])`,
+  "iu"
+);
+const ES_ACCENTED_WH_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/iu;
 const CJK_WH_IN_SITU_RE = /什么|什麼|哪(?:里|裡|儿|兒|个|個|些|种|種|位|家)?|谁|誰|何时|何時|为什么|為什麼|怎么|怎麼|如何|多少|几(?=个|個|本|次|天|年|月|周|週|人|位|家|点|點|岁|歲)|幾|なに|何(?:を|が|に|で|と|から|まで|人|回|個|日|月|年|時)|どこ|いつ|だれ|誰|なぜ|どうして|どの|どれ|どんな|いくら/u;
 const POLAR_AUX_OPENER_RE = /^(?:did|do|does|is|are|was|were|am|has|have|had|can|could|will|would|should|may|might|must|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|hadn't|can't|couldn't|won't|wouldn't|shouldn't|est-ce\s+que)\b/iu;
 const CJK_POLAR_RE = /(?:[吗嗎吧]\s*[?？]?$|か\s*[?？]?$|是不是|有没有|有沒有|是否|([\p{scx=Han}])(?:不|没|沒)\1)/u;
+const CLAUSE_SPLIT_RE = /(?:[.!?。！？;；]+|\s+[—–-]\s+|,?\s*\b(?:but|however|though|although|yet|whereas|pero|aunque|sin\s+embargo|mais|pourtant|cependant)\b|,\s*\b(?:while|and)\b|[，、]?\s*(?:但|但是|不过|然而|只是|可是)|[、，]?\s*(?:しかし|ただ|ただし|でも|けれど))\s*/iu;
 const UNSUPPORTED_PREMISE_STATUSES = new Set([
   "only_other_person_or_friend",
   "only_other_person",
@@ -202,7 +208,7 @@ function hasPositivePolarQuestionEvidence(question: string | undefined): boolean
   const q = question.normalize("NFKC").trim();
   if (q.length === 0) return false;
   const lead = q.replace(/^["'\u2018\u201c(\s]+/u, "");
-  if (WH_OPENER_RE.test(lead) || CJK_WH_IN_SITU_RE.test(q)) return false;
+  if (WH_OPENER_RE.test(lead) || ES_ACCENTED_WH_RE.test(q) || CJK_WH_IN_SITU_RE.test(q)) return false;
   return POLAR_AUX_OPENER_RE.test(lead) || lead.startsWith("¿") || CJK_POLAR_RE.test(q);
 }
 function isEffectivePolarCounter(check: Record<string, unknown>, question: string | undefined): boolean {
@@ -249,13 +255,14 @@ function hasLeakedHolderOrAffirmation(ans: string, checks: readonly Record<strin
   for (const check of checks) {
     const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
     for (const h of extractHolders(check, true)) {
-      const hiddenThirdParty = question === undefined || !recognizedHolderAppearsInQuestion(h, question);
-      if (hiddenThirdParty && (normTokenList(qp).length === 0 || !matchesHolderIdentity(h, qp)) && recognizedHolderAppearsInQuestion(h, ans)) {
+      const isRealOtherHolder =
+        question === undefined || appearsInQuestionSurface(qp, question) || !recognizedHolderAppearsInQuestion(h, question);
+      if (isRealOtherHolder && (normTokenList(qp).length === 0 || !matchesHolderIdentity(h, qp)) && recognizedHolderAppearsInQuestion(h, ans)) {
         return true;
       }
     }
   }
-  const clauses = ans.split(/(?:[.!?。！？]+)\s*/u).map((s) => s.trim()).filter((s) => s.length > 0);
+  const clauses = ans.split(CLAUSE_SPLIT_RE).map((s) => s.trim()).filter((s) => s.length > 0);
   return clauses.length === 0 || clauses.some((clause) => !ABSTENTION_PHRASE_RE.test(clause));
 }
 
