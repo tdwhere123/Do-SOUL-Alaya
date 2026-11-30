@@ -187,4 +187,49 @@ describe("qa-public-acquisition", () => {
       }
     ]);
   });
+
+  it("opens mid-turn passage fragments at byte 0 and records opened slot keys", async () => {
+    const recall = {
+      response_view: "passage",
+      delivery_id: "del-mid",
+      items: [
+        {
+          kind: "source_passage",
+          label: "R04",
+          payload_available: true,
+          fragments: [{ start_byte: 180, end_byte: 420, text: "continued turn body without the opening speaker header" }],
+          coverage: { more_after: false, next_offset: null }
+        }
+      ]
+    };
+    const planned = planDeterministicOpenPointers(recall, "Who spoke first in this turn?", 8, [], 18_432);
+    expect(planned).toEqual([
+      {
+        kind: "continue_incomplete",
+        args: { delivery_id: "del-mid", label: "R04", start_offset: 0, byte_budget: 24_576, adjacent_turns: 2 }
+      }
+    ]);
+
+    const acquired = await acquirePublicQaPassages({
+      question: "Who spoke first in this turn?",
+      initialRecall: recall,
+      preferZeroStartUnderBytes: 18_432,
+      runOpenPointer: async () => ({
+        object_kind: "source_evidence",
+        target: {
+          kind: "source_evidence",
+          root_kind: "source_record",
+          root_id: "sha256:opened-root",
+          source_version: "v1",
+          content_digest: `sha256:${"c".repeat(64)}`
+        },
+        content: {
+          content: "User: Speaker: full turn recovered from byte 0.",
+          span: { content_start: 0, content_end: 48, content_complete: true }
+        }
+      })
+    });
+    expect([...acquired.openedSlotKeys]).toEqual(["del-mid:R04"]);
+    expect(acquired.openedSlotRootIds.get("del-mid:R04")).toBe("sha256:opened-root");
+  });
 });

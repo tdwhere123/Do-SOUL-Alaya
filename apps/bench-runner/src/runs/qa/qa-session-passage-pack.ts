@@ -10,14 +10,9 @@ const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
 const SPEAKER_TURN_SPLIT_RE = /(?=\n(?:User|Assistant):\s)/u;
 const MAX_PASSAGE_PACK_CHARS = 46_000;
 const MAX_PACKED_PASSAGES = 144;
-const COMPACT_TRIGGER_CHARS = 1_200;
-const COMPACT_HEAD_CHARS = 820;
-const COMPACT_TAIL_CHARS = 280;
-const USER_TURN_VERBATIM_LIMIT = 1_100;
-const USER_TURN_HEAD_CHARS = 760;
-const USER_TURN_TAIL_CHARS = 240;
-const ASSISTANT_TURN_VERBATIM_LIMIT = 520;
-const ASSISTANT_TURN_HEAD_CHARS = 360;
+const COMPACT_TRIGGER_CHARS = 2_800, COMPACT_HEAD_CHARS = 1_800, COMPACT_TAIL_CHARS = 650;
+const USER_TURN_VERBATIM_LIMIT = 2_400, USER_TURN_HEAD_CHARS = 1_600, USER_TURN_TAIL_CHARS = 550;
+const ASSISTANT_TURN_VERBATIM_LIMIT = 2_600, ASSISTANT_TURN_HEAD_CHARS = 1_750, ASSISTANT_TURN_TAIL_CHARS = 550;
 
 export interface QaPublicPassage extends QaDeliveredCandidate {
   readonly source_time?: { readonly kind: "known"; readonly at: string } | { readonly kind: "unknown"; readonly reason: string };
@@ -32,6 +27,7 @@ export interface PackDeliveredPassagesInput {
   readonly bridgeResponses?: readonly unknown[];
   readonly fallbackAccumulated?: readonly unknown[];
   readonly admittedRootIds?: ReadonlySet<string>;
+  readonly openedSlotKeys?: ReadonlySet<string>;
   readonly workspaceId?: string;
   readonly maxPackedPassages?: number;
   readonly passageCharBudget?: number;
@@ -43,7 +39,6 @@ export interface PackedDeliveredPassages {
   readonly tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>;
 }
 
-/** Formats valid ISO-8601 instants with UTC calendar date and weekday, leaving non-ISO strings verbatim. */
 export function formatIsoWithUtcWeekday(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
@@ -57,7 +52,6 @@ export function formatIsoWithUtcWeekday(raw: string | undefined): string | undef
   return weekday === undefined ? raw : `${raw} (${datePart} ${weekday})`;
 }
 
-/** Resolve disclosed timestamps onto `eventDate` without inventing unknown times. */
 export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[]): QaDeliveredCandidate[] {
   const decodedDisclosures = decodePageDisclosures(delivered);
   return delivered.map((candidate, index) => {
@@ -92,11 +86,6 @@ interface StagedPassageEntry {
   readonly turnIndex: number | undefined;
 }
 
-/**
- * Deduplicates passages per response across grounding rounds, assigns priority tiers
- * (Tier 0 admitted witnesses, Tier 1 final/pointer/bridge top hits, Tier 2 remaining),
- * and groups same-session `host-session:<id>:r<turnIdx>` turns chronologically.
- */
 export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput): PackedDeliveredPassages {
   const hasRoundBreakdown = input.initialRecall !== undefined ||
     (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
@@ -123,8 +112,9 @@ function sameTurnOrDate(a: StagedPassageEntry, b: StagedPassageEntry): boolean {
   if (a.sessionPrefix !== undefined && b.sessionPrefix !== undefined && a.turnIndex !== undefined && b.turnIndex !== undefined) {
     return a.sessionPrefix === b.sessionPrefix && a.turnIndex === b.turnIndex;
   }
-  const dateA = a.candidate.eventDate?.trim() ?? "";
-  return dateA.length > 0 && dateA === (b.candidate.eventDate?.trim() ?? "");
+  const dayA = /\d{4}-\d{2}-\d{2}/u.exec(a.candidate.eventDate ?? "")?.[0];
+  const dayB = /\d{4}-\d{2}-\d{2}/u.exec(b.candidate.eventDate ?? "")?.[0];
+  return dayA !== undefined && dayA === dayB;
 }
 
 function isPassageTextSubsumed(shorter: string, longer: string): boolean {
@@ -193,6 +183,7 @@ function stagePassagesForPacking(
     input.admittedRootIds !== undefined &&
     ((item.rootId !== undefined && input.admittedRootIds.has(item.rootId)) || input.admittedRootIds.has(item.candidate.objectId));
   const acceptEntry = (item: NormalizedResponseRow, baseTier: 1 | 2): boolean => {
+    if (item.rootId === undefined && input.openedSlotKeys?.has(item.candidate.objectId) === true) return false;
     const { candidate, target, rootId, intervals } = item;
     if (rootId !== undefined && intervals.length > 0) {
       const covered = coveredByRoot.get(rootId) ?? [];
@@ -214,28 +205,37 @@ function stagePassagesForPacking(
     return true;
   };
   if (hasRoundBreakdown) {
-    const finalTopCount = Math.min(12, finalRows.length);
-    for (let i = 0; i < finalTopCount; i += 1) acceptEntry(finalRows[i]!, 1);
+    const deferredUnpinned: NormalizedResponseRow[] = [];
+    const take = (item: NormalizedResponseRow, tier: 1 | 2): boolean => {
+      if (item.rootId === undefined) { deferredUnpinned.push(item); return false; }
+      return acceptEntry(item, tier);
+    };
+    let pinnedFinal = 0;
+    const extraFinal: NormalizedResponseRow[] = [];
+    for (const item of finalRows) {
+      if (item.rootId !== undefined && pinnedFinal < 12) { take(item, 1); pinnedFinal += 1; }
+      else extraFinal.push(item);
+    }
+    for (const rows of pointerGroups) {
+      if (rows[0] !== undefined) take(rows[0], 1);
+      for (const item of rows.slice(1)) take(item, isAdmittedRow(item) || staged.length < 40 ? 1 : 2);
+    }
     const remainingBridgeRows: NormalizedResponseRow[] = [];
     for (const rows of bridgeGroups) {
       let novelTier1 = 0, keptTail = 0;
       for (const item of rows) {
-        if (isAdmittedRow(item)) acceptEntry(item, 1);
-        else if (novelTier1 < 3) { if (acceptEntry(item, 1)) novelTier1 += 1; }
+        if (isAdmittedRow(item)) take(item, 1);
+        else if (item.rootId !== undefined && novelTier1 < 3) { if (take(item, 1)) novelTier1 += 1; }
         else if (keptTail < 10) { remainingBridgeRows.push(item); keptTail += 1; }
       }
     }
-    for (const rows of pointerGroups) {
-      if (rows[0] !== undefined) acceptEntry(rows[0], 1);
-      for (const item of rows.slice(1)) acceptEntry(item, isAdmittedRow(item) || staged.length < 40 ? 1 : 2);
-    }
-    for (let i = finalTopCount; i < finalRows.length; i += 1) acceptEntry(finalRows[i]!, 2);
-    for (const item of remainingBridgeRows) acceptEntry(item, 2);
+    for (const item of [...extraFinal, ...remainingBridgeRows]) take(item, 2);
     let initialTier2 = 0;
     for (const item of initialRows) {
-      if (isAdmittedRow(item)) acceptEntry(item, 2);
-      else if (initialTier2 < 12 && acceptEntry(item, 2)) initialTier2 += 1;
+      if (isAdmittedRow(item)) take(item, 2);
+      else if (initialTier2 < 12) { take(item, 2); initialTier2 += 1; }
     }
+    for (const item of deferredUnpinned) acceptEntry(item, 2);
   } else {
     for (const item of finalRows) acceptEntry(item, 1);
     for (const rows of fallbackGroups) for (const item of rows) acceptEntry(item, 2);
@@ -251,7 +251,7 @@ function compactMultiTurnSegments(content: string, compactLongUser: boolean): st
       if (!compactLongUser || segment.length <= USER_TURN_VERBATIM_LIMIT) return segment;
       return `${segment.slice(0, USER_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-USER_TURN_TAIL_CHARS)}`;
     }
-    return segment.length > ASSISTANT_TURN_VERBATIM_LIMIT ? `${segment.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]` : segment;
+    return segment.length > ASSISTANT_TURN_VERBATIM_LIMIT ? `${segment.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-ASSISTANT_TURN_TAIL_CHARS)}` : segment;
   }).join("");
 }
 
@@ -261,7 +261,6 @@ function compactPassageContent(content: string): string {
   return `${content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${content.slice(-COMPACT_TAIL_CHARS)}`;
 }
 
-/** Compacts lower-tier boilerplate when stitched passage text exceeds the safe budget, keeping User turns intact. */
 export function compactLowerTierDistractors(
   passages: readonly QaDeliveredCandidate[], tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>, passageCharBudget: number
 ): QaDeliveredCandidate[] {

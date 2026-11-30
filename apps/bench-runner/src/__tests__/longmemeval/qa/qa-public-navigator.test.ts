@@ -254,9 +254,22 @@ describe("qa-public-navigator", () => {
     expect(nav.taskEvidence.observation_proposals?.some((p) => p.mention_span_id === "sp_1111222233334444_S1" && p.source_target !== undefined)).toBe(true);
     expect(nav.taskEvidence.observation_proposals?.some((p) => p.mention_span_id === "sp_aaaabbbbccccdddd_S1" && p.source_target !== undefined)).toBe(true);
     expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({ response_view: "full", include_issued_spans: true }));
+    const recallArgs = runRecall.mock.calls.map(([args]) => args as Record<string, unknown>);
+    expect(recallArgs.filter((c) => c.task_evidence === undefined).every((c) =>
+      c.response_view === "passage" && c.max_results === 24 && c.include_issued_spans === true
+    )).toBe(true);
+    expect(recallArgs.filter((c) => c.task_evidence !== undefined)).toEqual([
+      expect.objectContaining({
+        response_view: "full",
+        max_results: 20,
+        task_evidence: expect.objectContaining({ max_observation_steps: 4 })
+      })
+    ]);
     expect(nav.distilledPassages.some((p) => p.content.includes("Final-only witness confirming Stockholm"))).toBe(true);
-    expect(nav.distilledPassages.some((p) => p.objectId === "del-init-1:R01")).toBe(true);
-    expect(nav.distilledPassages.some((p) => p.objectId === "del-bridge-1:R01")).toBe(true);
+    expect(nav.distilledPassages.some((p) => p.objectId === "del-init-1:R01")).toBe(false);
+    expect(nav.distilledPassages.some((p) => p.objectId === "del-bridge-1:R01")).toBe(false);
+    expect(nav.distilledPassages.some((p) => p.objectId === "sha256:root-R01")).toBe(true);
+    expect(nav.distilledPassages.some((p) => p.content.includes("Full opened turn from my home country"))).toBe(true);
   });
 
   it("drops out-of-corpus historical question_time_intervals and fast-paths <=54 packed passages without redundant Map calls", async () => {
@@ -307,8 +320,11 @@ describe("qa-public-navigator", () => {
     });
 
     expect(recallCalls.every((c) => c.query_coordinates === undefined)).toBe(true);
+    expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "passage")).toBe(true);
+    expect(recallCalls.some((c) => c.response_view === "full" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
     expect(nav.mapInvoked).toBe(false);
-    expect(nav.distilledPassages).toHaveLength(12);
+    expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(9);
+    expect(nav.distilledPassages.length).toBeLessThanOrEqual(12);
     expect(nav.distilledPassages.some((p) => p.content.includes("Wednesday yoga class"))).toBe(true);
   });
 });

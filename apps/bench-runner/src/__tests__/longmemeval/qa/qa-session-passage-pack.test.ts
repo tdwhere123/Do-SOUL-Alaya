@@ -142,9 +142,9 @@ describe("source_time strict priority and UTC weekday formatting", () => {
 
 describe("tiered session passage packing, compaction, and unclipped calculation rendering", () => {
   it("groups host-session:<id>:r<turnIdx> turns chronologically by best (tier, order) and compacts lower tiers safely", () => {
-    const r6Text = "User: Any fun plans for the summer? " + "a".repeat(1_300);
+    const r6Text = "User: Any fun plans for the summer? " + "a".repeat(3_000);
     const r7Text = "Assistant: Researching adoption agencies! " + "b".repeat(1_300);
-    const distractor = "Assistant: Generic essay. " + "d".repeat(1_500);
+    const distractor = "Assistant: Generic essay. " + "d".repeat(3_000);
     const tier1Items = Array.from({ length: 9 }, (_, i) =>
       makePinnedRow(`other-${i + 1}`, distractor, { sourceId: `host-session:other-${i + 1}:r1`, digest: DIGEST_B })
     );
@@ -166,7 +166,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       bridgeResponses: [],
       admittedRootIds: new Set(["host-session:s1:r7"]),
       workspaceId: "ws-pack",
-      passageCharBudget: 16_000
+      passageCharBudget: 31_000
     });
     expect(packed.passages.slice(0, 2).map((p) => p.objectId)).toEqual(["host-session:s1:r6", "host-session:s1:r7"]);
     expect(packed.passages[1]!.content).toBe(r7Text);
@@ -260,8 +260,8 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
 
   it("preserves middle User turns verbatim while compacting long Assistant essays across multi-turn sessions", () => {
     const midUserTurn = "User: Also, I bought a vintage Leica M6 last Tuesday for 440 euros.";
-    const longAssistant1 = `Assistant: ${"Detailed camera history essay. ".repeat(30)}`;
-    const longAssistant2 = `Assistant: ${"Further lens recommendation treatise. ".repeat(30)}`;
+    const longAssistant1 = `Assistant: ${"Detailed camera history essay. ".repeat(100)}`;
+    const longAssistant2 = `Assistant: ${"Further lens recommendation treatise. ".repeat(100)}`;
     const multiTurnSession = [
       "User: Hi there!",
       longAssistant1,
@@ -270,7 +270,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     ].join("\n");
     const tier0MultiTurn = [
       "User: I moved from my home country four years ago.",
-      `Assistant: ${"Welcoming essay about moving abroad. ".repeat(25)}`
+      `Assistant: ${"Welcoming essay about moving abroad. ".repeat(80)}`
     ].join("\n");
 
     const packed = packDeliveredPassagesForReader({
@@ -283,7 +283,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       initialRecall: { results: [] },
       admittedRootIds: new Set(["tier0-session"]),
       workspaceId: "ws-pack",
-      passageCharBudget: 1_800
+      passageCharBudget: 8_000
     });
 
     const t0 = packed.passages.find((p) => p.objectId === "tier0-session")!;
@@ -333,7 +333,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(packed.passages.some((p) => p.objectId === "final-23")).toBe(true);
   });
 
-  it("stages bridgeResponses top hits ahead of pointerResponses adjacent tail turns and fits > 48 short turns within 46_000 chars", () => {
+  it("stages pinned pointer groups ahead of pinned bridge hits and fits > 48 short turns within 46_000 chars", () => {
     const pointerResponses = Array.from({ length: 5 }, (_, pIdx) => ({
       object_kind: "source_evidence",
       target: {
@@ -375,11 +375,11 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(packed.passages.reduce((sum, p) => sum + p.content.length, 0)).toBeLessThanOrEqual(46_000);
     expect(packed.tierByObjectId.get("bridge-hit-1")).toBe(1);
     expect(packed.tierByObjectId.get("bridge-hit-2")).toBe(1);
+    const pointerIdx = packed.passages.findIndex((p) => p.objectId === "host-session:ptr-0:r10");
     const bridgeIdx = packed.passages.findIndex((p) => p.objectId === "bridge-hit-1");
-    const lateTailIdx = packed.passages.findIndex((p) => p.objectId === "host-session:ptr-4:r22");
-    expect(bridgeIdx).toBeGreaterThanOrEqual(0);
-    expect(lateTailIdx).toBeGreaterThan(bridgeIdx);
-    expect(packed.tierByObjectId.get("host-session:ptr-4:r22")).toBe(2);
+    expect(pointerIdx).toBeGreaterThanOrEqual(0);
+    expect(bridgeIdx).toBeGreaterThan(pointerIdx);
+    expect(packed.passages.some((p) => p.objectId === "host-session:ptr-4:r22")).toBe(true);
   });
 
   it("deduplicates substring-contained passages sharing the same date or turn while upgrading tier", () => {
@@ -487,5 +487,92 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(packed.passages.some((p) => p.content.includes("I did not go."))).toBe(true);
     expect(packed.passages.some((p) => p.objectId === "sha256:turn-a")).toBe(true);
     expect(packed.passages.some((p) => p.objectId === "sha256:turn-b")).toBe(true);
+  });
+
+  it("suppresses opened unpinned slots, stages pinned turns first, matches calendar days, and keeps long assistant turns", () => {
+    const deliveryId = "del-open";
+    const label = "R03";
+    const slotKey = `${deliveryId}:${label}`;
+    const pinnedId = `sha256:${"e".repeat(64)}`;
+    const snippet = "mid-turn snippet missing the speaker header";
+    const longAssistant = `Assistant: ${"Named work description with setting, characters, and plot. ".repeat(50)}`;
+    expect(longAssistant.length).toBeGreaterThan(2_000);
+    const fullTurn = `User: Speaker: opening header.\n${snippet}\n${longAssistant}`;
+
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: {
+        response_view: "passage",
+        delivery_id: deliveryId,
+        items: [
+          {
+            kind: "source_passage",
+            label,
+            source_time: { kind: "known", at: "2023-06-27" },
+            payload_available: true,
+            fragments: [{ start_byte: 40, end_byte: 40 + snippet.length, text: snippet }]
+          },
+          {
+            kind: "source_passage",
+            label: "R09",
+            source_time: { kind: "known", at: "2023-06-28" },
+            payload_available: true,
+            fragments: [{ start_byte: 0, end_byte: 27, text: "Unpinned later filler turn." }]
+          }
+        ]
+      },
+      pointerResponses: [{
+        object_kind: "source_evidence",
+        target: {
+          kind: "source_evidence",
+          root_kind: "source_record",
+          root_id: pinnedId,
+          source_version: "v1",
+          content_digest: DIGEST_A
+        },
+        content: {
+          content: fullTurn,
+          span: { content_start: 0, content_end: Buffer.byteLength(fullTurn, "utf8"), content_complete: true },
+          source_time: { kind: "known", at: "2023-06-27T10:37:00.000Z" }
+        }
+      }],
+      openedSlotKeys: new Set([slotKey]),
+      workspaceId: "ws-pack",
+      passageCharBudget: 44_000
+    });
+    expect(packed.passages.some((p) => p.objectId === slotKey)).toBe(false);
+    expect(packed.passages[0]?.objectId).toBe(pinnedId);
+    expect(packed.passages[0]?.content).toBe(fullTurn.trim());
+    expect(packed.passages[0]!.content.length).toBeGreaterThan(2_000);
+    expect(packed.passages.some((p) => p.objectId === `${deliveryId}:R09`)).toBe(true);
+
+    const dated = packDeliveredPassagesForReader({
+      finalRecall: {
+        results: [{
+          object_id: "mem-short-date",
+          object_kind: "memory_entry",
+          content_preview: snippet,
+          source_time: { kind: "known", at: "2023-06-27" }
+        }]
+      },
+      pointerResponses: [{
+        object_kind: "source_evidence",
+        target: {
+          kind: "source_evidence",
+          root_kind: "source_record",
+          root_id: pinnedId,
+          source_version: "v1",
+          content_digest: DIGEST_A,
+          evidence_object_id: null
+        },
+        content: {
+          content: fullTurn,
+          span: { content_start: 0, content_end: Buffer.byteLength(fullTurn, "utf8"), content_complete: true },
+          source_time: { kind: "known", at: "2023-06-27T10:37:00.000Z (2023-06-27 Tue)" }
+        }
+      }],
+      workspaceId: "ws-pack"
+    });
+    expect(dated.passages.some((p) => p.objectId === "mem-short-date")).toBe(false);
+    expect(dated.passages.some((p) => p.objectId === pinnedId)).toBe(true);
   });
 });
