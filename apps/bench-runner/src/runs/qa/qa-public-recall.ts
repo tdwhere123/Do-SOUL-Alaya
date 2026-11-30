@@ -82,11 +82,15 @@ export function publicRecallContentText(row: Record<string, unknown>): string {
 export function collectPublicRecallRows(recall: unknown): readonly Record<string, unknown>[] {
   const record = asPublicRecord(recall);
   if (record === undefined) return [];
-  const items = collectPassageRows(record.items);
+  const sharedDisclosure = asPublicRecord(asPublicRecord(record.shared_qualifiers)?.source_disclosure);
+  const deliveryId = typeof record.delivery_id === "string" && record.delivery_id.length > 0 ? record.delivery_id : undefined;
+  const items = collectPassageRows(record.items, sharedDisclosure, deliveryId);
   if (items.length > 0) return items;
-  const passage = collectPassageRows(record.passage);
+  const passage = collectPassageRows(record.passage, sharedDisclosure, deliveryId);
   if (passage.length > 0) return passage;
-  const results = collectRecordArray(record.results);
+  const results = collectRecordArray(record.results).map((row) =>
+    deliveryId !== undefined && row.delivery_id === undefined ? { ...row, delivery_id: deliveryId } : row
+  );
   if (results.length > 0) return results;
   const index = asPublicRecord(record.index);
   return index === undefined ? [] : collectRecordArray(index.entries);
@@ -126,6 +130,7 @@ export function collectOpenPointerRows(openResp: unknown): readonly Record<strin
     ...(contentDisclosure === undefined ? {} : { source_disclosure: contentDisclosure }),
     ...(contentSourceTime === undefined ? {} : { source_time: contentSourceTime }),
     ...(contentRecordedAt === undefined ? {} : { recorded_at: contentRecordedAt }),
+    ...(Array.isArray(content.issued_spans) ? { issued_spans: content.issued_spans } : {}),
     ...copyAttributionFields(content, record)
   });
   for (const adj of collectRecordArray(record.adjacent_context)) {
@@ -149,6 +154,7 @@ export function collectOpenPointerRows(openResp: unknown): readonly Record<strin
       ...(adj.source_disclosure === undefined ? {} : { source_disclosure: adj.source_disclosure }),
       ...(adj.source_time === undefined ? {} : { source_time: adj.source_time }),
       ...(adjRecordedAt === undefined ? {} : { recorded_at: adjRecordedAt }),
+      ...(Array.isArray(adj.issued_spans) ? { issued_spans: adj.issued_spans } : {}),
       ...(adj.relation === undefined ? {} : { relation: adj.relation }),
       ...(adj.step === undefined ? {} : { step: adj.step }),
       ...copyAttributionFields(adj, record)
@@ -202,6 +208,7 @@ export function sourceTargetOf(row: Record<string, unknown>): Record<string, unk
 
 function collectPassageOpenPointerRows(record: Record<string, unknown>): Record<string, unknown>[] {
   const rows: Record<string, unknown>[] = [];
+  const sharedDisclosure = asPublicRecord(asPublicRecord(record.shared_qualifiers)?.source_disclosure);
   const deliveryId = typeof record.delivery_id === "string" ? record.delivery_id : undefined;
   const topLabel = typeof record.label === "string" ? record.label : undefined;
   const item = asPublicRecord(record.item);
@@ -210,7 +217,7 @@ function collectPassageOpenPointerRows(record: Record<string, unknown>): Record<
       ...item,
       ...(deliveryId === undefined ? {} : { delivery_id: deliveryId }),
       ...(item.label === undefined && topLabel !== undefined ? { label: topLabel } : {})
-    }));
+    }, sharedDisclosure, deliveryId));
   }
   for (const adj of collectRecordArray(record.adjacent)) {
     const passage = asPublicRecord(adj.passage);
@@ -223,7 +230,7 @@ function collectPassageOpenPointerRows(record: Record<string, unknown>): Record<
       ...(passage.label === undefined && adjLabel !== undefined ? { label: adjLabel } : {}),
       ...(adj.relation === undefined ? {} : { relation: adj.relation }),
       ...(adj.step === undefined ? {} : { step: adj.step })
-    }));
+    }, sharedDisclosure, adjDelivery));
   }
   return rows;
 }
@@ -337,22 +344,42 @@ function collectRecordArray(value: unknown): Record<string, unknown>[] {
   });
 }
 
-function collectPassageRows(value: unknown): Record<string, unknown>[] {
-  return collectRecordArray(value).map(normalizePassageRow);
+function collectPassageRows(
+  value: unknown,
+  sharedDisclosure?: Record<string, unknown>,
+  deliveryId?: string
+): Record<string, unknown>[] {
+  return collectRecordArray(value).map((item) => normalizePassageRow(item, sharedDisclosure, deliveryId));
 }
 
-function normalizePassageRow(item: Record<string, unknown>): Record<string, unknown> {
+function normalizePassageRow(
+  item: Record<string, unknown>,
+  sharedDisclosure?: Record<string, unknown>,
+  deliveryId?: string
+): Record<string, unknown> {
   const target = sourceTargetOf(item);
   const content = publicRecallContentText(item);
   const objectId = publicObjectId(item, target);
   const kind = item.kind === "source_passage" || target !== undefined
     ? "source_evidence"
     : typeof item.object_kind === "string" ? item.object_kind : item.kind;
+  const itemDisclosure = asPublicRecord(item.source_disclosure);
+  const mergedDisclosure = sharedDisclosure !== undefined || itemDisclosure !== undefined
+    ? { ...(sharedDisclosure ?? {}), ...(itemDisclosure ?? {}) }
+    : item.source_disclosure;
+  const effDeliveryId = firstNonEmptyString([item.delivery_id, deliveryId]);
+  const sessionAlias = firstNonEmptyString([asPublicRecord(item.continuity)?.session_alias]);
+  const fallbackSessionId = firstNonEmptyString([item.source_id, target?.source_id, item.session_id]) === undefined && sessionAlias !== undefined
+    ? `${effDeliveryId ?? "passage"}:${sessionAlias}`
+    : undefined;
   return {
     ...item,
     object_id: objectId,
     object_kind: kind,
     content_preview: content,
+    ...(effDeliveryId === undefined ? {} : { delivery_id: effDeliveryId }),
+    ...(mergedDisclosure === undefined ? {} : { source_disclosure: mergedDisclosure }),
+    ...(fallbackSessionId === undefined ? {} : { session_id: fallbackSessionId }),
     ...(target === undefined ? {} : { target: { kind: "source_evidence", ...target } })
   };
 }

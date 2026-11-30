@@ -211,25 +211,32 @@ async function runMapChunks(
   const perChunkHits: { readonly globalIdx: number; readonly quote: string }[][] = new Array(chunks.length);
   const hintSection = entityHint.length > 0 ? `Related entity names in top memories: ${entityHint}\n\n` : "";
   let nextIndex = 0;
-  await Promise.all(
+  let firstError: unknown;
+  await Promise.allSettled(
     Array.from({ length: Math.min(MAP_CONCURRENCY, chunks.length) }, async () => {
-      while (nextIndex < chunks.length) {
+      while (nextIndex < chunks.length && firstError === undefined) {
         const idx = nextIndex++;
         const chunkIndices = chunks[idx]!;
         const chunkText = formatChunkText(nonEmpty, chunkIndices, questionDayMs);
         const chunkContents = chunkIndices.map((gi) => nonEmpty[gi]!.content);
         const prompt = `Current date: ${questionDate}\n\nQuestion: ${question}\n\n${hintSection}Memory batch:\n${chunkText}`;
-        const parsed = parseMapBatchHits(await chat(MAP_SYSTEM_UNIVERSAL, prompt), chunkIndices.length, chunkContents);
-        if (parsed.status === "valid_hits") {
-          perChunk[idx] = parsed.localIndices.map((localIdx) => chunkIndices[localIdx]!);
-          perChunkHits[idx] = (parsed.acceptedHits ?? []).map((h) => ({ globalIdx: chunkIndices[h.localIdx]!, quote: h.quote }));
-        } else {
-          perChunkHits[idx] = [];
-          perChunk[idx] = parsed.status === "valid_empty" ? [] : chunkIndices.slice(0, 2); // Malformed Map output falls back to first 2 verbatim entries.
+        try {
+          const parsed = parseMapBatchHits(await chat(MAP_SYSTEM_UNIVERSAL, prompt), chunkIndices.length, chunkContents);
+          if (parsed.status === "valid_hits") {
+            perChunk[idx] = parsed.localIndices.map((localIdx) => chunkIndices[localIdx]!);
+            perChunkHits[idx] = (parsed.acceptedHits ?? []).map((h) => ({ globalIdx: chunkIndices[h.localIdx]!, quote: h.quote }));
+          } else {
+            perChunkHits[idx] = [];
+            perChunk[idx] = parsed.status === "valid_empty" ? [] : chunkIndices.slice(0, 2); // Malformed Map output falls back to first 2 verbatim entries.
+          }
+        } catch (err) {
+          firstError ??= err;
+          return;
         }
       }
     })
   );
+  if (firstError !== undefined) throw firstError;
   return { directIndices: perChunk.flat(), mapHits: perChunkHits.flat() };
 }
 

@@ -1082,31 +1082,36 @@ describe("manifest-qa CLI", () => {
             const sysText = key.messages.find((m) => m.role === "system")?.content ?? "";
             const userText = key.messages.find((m) => m.role === "user")?.content ?? "";
             seenPrompts.push(userText);
-            const synthetic = sysText.includes("C<n>:S<m>") || userText.includes("\nspans:\n") || sysText.includes("task_evidence") || userText.includes("HostSpanCatalog") || userText.includes("catalog")
+            const synthetic = userText.includes("Directory lines:")
               ? JSON.stringify({
-                  contract: {
-                    objective: { kind: "open_qa" },
-                    scope_kind: "open_corpus",
-                    domain_id: "qa-test",
-                    subject_filter: null,
-                    category_filter: null,
-                    temporal_requirement: { kind: "any" },
-                    realization_policy: "asserted_only",
-                    query_tokens: ["project", "mentioned"]
-                  },
-                  observations: [],
-                  equality_edges: [],
-                  difference_edges: []
+                  question_time_intervals: [],
+                  evidence_conditions: [],
+                  bridge_queries: [],
+                  directory_labels: [],
+                  objective_kind: "open_qa",
+                  identity_sort: "entity"
                 })
-              : userText.includes("GOLD") || sysText.includes("grader") || sysText.includes("Judge")
-                ? "yes"
-                : JSON.stringify({
-                    relevant_memories: [],
-                    reasoning_and_calculations: "",
-                    premise_checks: [],
-                    must_abstain: false,
-                    final_answer: userText.includes("Beta") ? "Beta project" : "Alpha project"
-                  });
+              : userText.includes("Candidate spans:")
+                ? JSON.stringify({
+                    observations: [
+                      {
+                        ref: "C01",
+                        subject_match: "true",
+                        category_match: "true",
+                        realization_state: "realized_current",
+                        entity_slug: "project"
+                      }
+                    ]
+                  })
+                : userText.includes("GOLD") || sysText.includes("grader") || sysText.includes("Judge")
+                  ? "yes"
+                  : JSON.stringify({
+                      qualifying_operands: [],
+                      reasoning_and_math: "",
+                      premise_checks: [],
+                      must_abstain: false,
+                      final_answer: userText.includes("Beta") ? "Beta project" : "Alpha project"
+                    });
             inner.put(key, synthetic, { prompt_tokens: 10, completion_tokens: 2 });
             return inner.get(key);
           }
@@ -1134,12 +1139,16 @@ describe("manifest-qa CLI", () => {
       ])).toBe(0);
       const summary = JSON.parse(readFileSync(join(replayOut, "summary.json"), "utf8")) as {
         overall: { total: number; correct: number };
+        audit: { task_evidence_exercised: boolean; false_scope_closure: number | null; false_certified_complete: number | null };
         usd: { api_calls: number; cache_hits: number };
       };
       expect(summary.overall.total).toBe(3);
       expect(summary.overall.correct).toBe(3);
+      expect(summary.audit.task_evidence_exercised).toBe(true);
+      expect(summary.audit.false_scope_closure).toBe(0);
+      expect(summary.audit.false_certified_complete).toBe(0);
       expect(summary.usd.api_calls).toBe(0);
-      expect(summary.usd.cache_hits).toBe(6);
+      expect(summary.usd.cache_hits).toBeGreaterThanOrEqual(9);
 
       // Changing ALAYA_QA_PROVIDER_URL misses the completion cache rather than reusing completions across endpoints
       process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:10/v1";

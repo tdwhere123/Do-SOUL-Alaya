@@ -84,6 +84,7 @@ interface NormalizedResponseRow {
 
 interface StagedPassageEntry {
   readonly candidate: QaDeliveredCandidate;
+  readonly rootId: string | undefined;
   readonly tier: 0 | 1 | 2;
   readonly discoveryOrder: number;
   readonly byteStart: number;
@@ -117,10 +118,19 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
 }
 
 function sameTurnOrDate(a: StagedPassageEntry, b: StagedPassageEntry): boolean {
+  if (a.rootId !== undefined && b.rootId === undefined) return false;
+  if (a.rootId !== undefined && b.rootId !== undefined) return a.rootId === b.rootId;
+  if (a.sessionPrefix !== undefined && b.sessionPrefix !== undefined && a.turnIndex !== undefined && b.turnIndex !== undefined) {
+    return a.sessionPrefix === b.sessionPrefix && a.turnIndex === b.turnIndex;
+  }
   const dateA = a.candidate.eventDate?.trim() ?? "";
-  if (dateA.length > 0 && dateA === (b.candidate.eventDate?.trim() ?? "")) return true;
-  return a.sessionPrefix !== undefined && a.sessionPrefix.length > 0 &&
-    a.sessionPrefix === b.sessionPrefix && a.turnIndex !== undefined && a.turnIndex === b.turnIndex;
+  return dateA.length > 0 && dateA === (b.candidate.eventDate?.trim() ?? "");
+}
+
+function isPassageTextSubsumed(shorter: string, longer: string): boolean {
+  if (longer.includes(shorter)) return true;
+  const parts = shorter.split("\n").map((s) => s.trim()).filter((s) => s.length > 0);
+  return parts.length >= 2 && parts.every((part) => longer.includes(part));
 }
 
 function deduplicateContainedPassages(entries: readonly StagedPassageEntry[]): StagedPassageEntry[] {
@@ -139,7 +149,7 @@ function deduplicateContainedPassages(entries: readonly StagedPassageEntry[]): S
       if (textB.length < textA.length) continue;
       if (textB.length === textA.length && (entries[j]!.discoveryOrder > entries[i]!.discoveryOrder ||
         (entries[j]!.discoveryOrder === entries[i]!.discoveryOrder && j > i))) continue;
-      if (sameTurnOrDate(entries[i]!, entries[j]!) && textB.includes(textA)) {
+      if (sameTurnOrDate(entries[i]!, entries[j]!) && isPassageTextSubsumed(textA, textB)) {
         dropped[i] = true;
         tiers[j] = Math.min(tiers[j]!, tiers[i]!) as 0 | 1 | 2;
         break;
@@ -198,7 +208,7 @@ function stagePassagesForPacking(
     const parsedTurn = parseSessionTurn(enriched.sessionId ?? enriched.objectId);
     staged.push({
       candidate: staged.length === 0 || (baseTier === 1 && !hasRoundBreakdown) ? enriched : { ...enriched, sourceRank: enriched.sourceRank ?? staged.length + 1 },
-      tier: isAdmittedRow(item) ? 0 : baseTier, discoveryOrder: staged.length, byteStart: intervals[0]?.start ?? 0,
+      rootId, tier: isAdmittedRow(item) ? 0 : baseTier, discoveryOrder: staged.length, byteStart: intervals[0]?.start ?? 0,
       sessionPrefix: parsedTurn?.prefix, turnIndex: parsedTurn?.turnIndex
     });
     return true;
@@ -455,10 +465,8 @@ function resolveCandidateEventDate(candidate: QaPublicPassage, decodedDisclosure
   const fromEvent = knownTime(candidate.eventDate);
   if (fromEvent !== undefined) return fromEvent;
   const sourceTime = asPublicRecord(candidate.source_time);
-  if (sourceTime !== undefined) {
-    if (sourceTime.kind === "known" && typeof sourceTime.at === "string") return knownTime(sourceTime.at);
-    if (sourceTime.kind === "unknown") return undefined;
-  }
+  if (sourceTime?.kind === "known" && typeof sourceTime.at === "string") return knownTime(sourceTime.at);
+  if (sourceTime?.kind === "unknown") return undefined;
   if (decodedDisclosure !== undefined) {
     const disclosedTime = sourceDisclosure(decodedDisclosure).source_time;
     return disclosedTime?.kind === "known" ? knownTime(disclosedTime.at) : undefined;
@@ -482,8 +490,8 @@ function coalesceIntervals(intervals: { start: number; end: number }[]): { start
   if (intervals.length <= 1) return intervals;
   const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
   const out: { start: number; end: number }[] = [sorted[0]!];
-  for (let i = 1; i < sorted.length; i += 1) {
-    const curr = sorted[i]!, last = out[out.length - 1]!;
+  for (const curr of sorted.slice(1)) {
+    const last = out[out.length - 1]!;
     if (curr.start <= last.end) last.end = Math.max(last.end, curr.end);
     else out.push({ start: curr.start, end: curr.end });
   }

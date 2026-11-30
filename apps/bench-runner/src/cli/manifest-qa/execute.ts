@@ -6,9 +6,8 @@ import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
 import { publicRecallReaderExtras, selectReaderCalculationDisclosure, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
-import { acquirePublicQaPassages } from "../../runs/qa/qa-public-acquisition.js";
+import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
-import { packDeliveredPassagesForReader } from "../../runs/qa/qa-session-passage-pack.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
@@ -255,51 +254,54 @@ async function evaluateItem(
 ) {
   const isoCandidate = item.interpretation_clock ?? configClock ?? item.question_date;
   const isoClock = IsoDatetimeStringSchema.safeParse(isoCandidate).success ? isoCandidate : undefined;
-  const initialRequest = recallArgs(item.question, isoClock, "passage", 24);
-  const initial = await callMcpTool(daemon.mcpClient, "soul.recall", initialRequest);
-  const acquired = await acquirePublicQaPassages({
-    question: item.question,
-    initialRecall: initial,
-    runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", {
-      ...args,
-      response_view: "passage"
-    })
-  });
+  const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
   const workspaceId = item.workspace_id ?? daemon.workspaceId;
-  const readerCalculation = selectReaderCalculationDisclosure(acquired.finalRecall);
-  const packed = packDeliveredPassagesForReader({
-    finalRecall: acquired.finalRecall,
-    pointerResponses: acquired.pointerResponses,
+  const nav = await runPublicQaNavigation({
+    question: item.question,
+    questionDate,
+    ...(isoClock === undefined ? {} : { isoClock }),
     workspaceId,
-    maxPackedPassages: 36,
-    passageCharBudget: 36_000
+    chat: answerChat,
+    runRecall: async (args) => callMcpTool(daemon.mcpClient, "soul.recall", args),
+    runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", args)
   });
-  const receipt = asPublicRecord(acquired.finalRecall);
+  const readerCalculation = selectReaderCalculationDisclosure(nav.finalRecall);
+  const receipt = asPublicRecord(nav.finalRecall);
   const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
   const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
+  const scopeKind = nav.taskEvidence.contract.declared_scope?.scope_kind ?? "open_corpus";
+  const objective = nav.taskEvidence.contract.objective;
   const receiptRow: Record<string, unknown> = {
-    question_id: item.question_id, cohort: item.cohort, task_delivery_receipt: taskReceipt !== undefined,
-    semantic_status: taskReceipt?.semantic_status, scope_status: taskReceipt?.scope_status,
-    execution_stop_reason: taskReceipt?.execution_stop_reason, within_wire_budget: taskReceipt?.within_wire_budget,
+    question_id: item.question_id,
+    cohort: item.cohort,
+    task_delivery_receipt: taskReceipt !== undefined,
+    scope_kind: scopeKind,
+    objective_kind: objective.kind,
+    ...(objective.kind === "at_least_k" ? { threshold_k: objective.threshold_k } : {}),
+    semantic_status: taskReceipt?.semantic_status,
+    scope_status: taskReceipt?.scope_status,
+    execution_stop_reason: taskReceipt?.execution_stop_reason,
+    within_wire_budget: taskReceipt?.within_wire_budget,
     ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
-    acquisitionStats: acquired.stats,
-    delivered_count: packed.passages.length,
+    acquisitionStats: nav.stats,
+    delivered_count: nav.distilledPassages.length,
     scored: false
   };
   onReceipt(receiptRow);
-  const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
   const mergedMemberIndex = mergeMemberIndex(
-    [acquired.finalRecall],
+    [nav.finalRecall, nav.initialRecall, ...nav.bridgeResponses],
     item.question,
-    packed.passages.map((c) => c.content)
+    nav.distilledPassages.map((c) => c.content)
   );
   const extras = {
     ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
-    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation })
+    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
+    ...(nav.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: nav.pinnedExcerpts }),
+    alreadyConverged: true
   };
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
-    question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: packed.passages, ...extras
+    question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: nav.distilledPassages, ...extras
   }, answerChat, judgeChat);
   const verdictRow = { ...verdict, cohort: item.cohort, category: item.category };
   receiptRow.scored = isValidEvaluatedVerdict(verdictRow);
@@ -325,25 +327,6 @@ function mergeMemberIndex(
     for (const t of lToks) if (qToks.has(t)) score += 3; else if (cToks.has(t)) score += 1;
     return { entry, idx, score };
   }).sort((a, b) => b.score - a.score || a.idx - b.idx).slice(0, 24).map((x) => x.entry);
-}
-
-function recallArgs(
-  query: string,
-  clock: string | undefined,
-  responseView: "full" | "passage",
-  maxResults: number
-): Record<string, unknown> {
-  return {
-    query,
-    ...(clock === undefined || clock.length === 0 ? {} : { source_observed_at: clock }),
-    max_results: maxResults,
-    scope_class: "project",
-    enumeration_policy: "native_query",
-    result_kind_view: "source_only",
-    response_view: responseView,
-    protocol_version: 1,
-    supports_source_evidence: true
-  };
 }
 
 function writeOutputs(

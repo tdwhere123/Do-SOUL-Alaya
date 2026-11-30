@@ -66,11 +66,11 @@ describe("qa-public-acquisition", () => {
     expect(planned).toEqual([
       {
         kind: "continue_incomplete",
-        args: { delivery_id: "del-passage-1", label: "R01", start_offset: 4800, byte_budget: 12_288, adjacent_turns: 2 }
+        args: { delivery_id: "del-passage-1", label: "R01", start_offset: 4800, byte_budget: 24_576, adjacent_turns: 2 }
       },
       {
         kind: "open_directory",
-        args: { delivery_id: "del-passage-1", label: "R09", adjacent_turns: 2 }
+        args: { delivery_id: "del-passage-1", label: "R09", byte_budget: 24_576, adjacent_turns: 2 }
       },
       {
         kind: "expand_short_turn",

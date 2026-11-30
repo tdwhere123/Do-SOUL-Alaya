@@ -429,4 +429,63 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(packed.passages.some((p) => p.objectId === "mem-short")).toBe(true);
     expect(packed.passages.some((p) => p.objectId === "src-short-full")).toBe(true);
   });
+
+  it("keeps distinct turns sharing a session timestamp and preserves previews with short uncontained lines", () => {
+    const sharedIso = "2023-05-25T13:14:00.000Z";
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: {
+        response_view: "passage",
+        passage_version: 1,
+        passage_kind: "page",
+        delivery_id: "del-p",
+        total_count: 1,
+        items: [
+          {
+            kind: "source_passage",
+            label: "R01",
+            source_time: { kind: "known", at: sharedIso },
+            payload_available: true,
+            fragments: [
+              { start_byte: 0, end_byte: 34, text: "First shared line in the dialogue." },
+              { start_byte: 50, end_byte: 63, text: "I did not go." },
+              { start_byte: 80, end_byte: 115, text: "Second shared line in the dialogue." }
+            ],
+            coverage: {
+              covered_intervals: [{ start_byte: 0, end_byte: 115 }],
+              retained_extent: "body",
+              more_before: false,
+              more_after: false,
+              next_offset: null,
+              original_fidelity: "original_body"
+            }
+          }
+        ]
+      },
+      pointerResponses: [
+        {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:turn-a", source_version: "v1", content_digest: DIGEST_A, evidence_object_id: null },
+          content: {
+            content: "First shared line in the dialogue.\nMiddle filler without negation.\nSecond shared line in the dialogue.",
+            span: { content_start: 0, content_end: 102, content_complete: true },
+            source_time: { kind: "known", at: sharedIso }
+          },
+          adjacent_context: [
+            {
+              relation: "next_round_in_session",
+              step: 1,
+              target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:turn-b", source_version: "v1", content_digest: DIGEST_B, evidence_object_id: null },
+              content: "First shared line in the dialogue.",
+              span: { content_start: 0, content_end: 34, content_complete: true },
+              source_time: { kind: "known", at: sharedIso }
+            }
+          ]
+        }
+      ],
+      workspaceId: "ws-pack"
+    });
+    expect(packed.passages.some((p) => p.content.includes("I did not go."))).toBe(true);
+    expect(packed.passages.some((p) => p.objectId === "sha256:turn-a")).toBe(true);
+    expect(packed.passages.some((p) => p.objectId === "sha256:turn-b")).toBe(true);
+  });
 });
