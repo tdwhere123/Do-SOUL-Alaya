@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import {
-  closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync,
+  chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync,
   readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAuditedSourceAdmission, fieldContractSha256 } from "@do-soul/alaya-core";
 import { SqliteEventLogRepo, initDatabase, prepareIndexedRecallProjection } from "@do-soul/alaya-storage";
@@ -14,6 +14,7 @@ import { createSqliteFieldFormationStores } from "../../../../core-daemon/src/ru
 import { runCli } from "../../cli/index.js";
 import { openAndHashAdmittedRegularFile } from "../../cli/manifest-qa/items.js";
 import { runPreproduceManifestCommand } from "../../cli/preproduce-manifest/command.js";
+import { copyAdmittedFdToExclusiveTemp } from "../../cli/preproduce-manifest/io.js";
 import { materializeDerivedSnapshot } from "../../cli/preproduce-manifest/materialize.js";
 import { chainIdentity } from "../../runs/recall-measurement/contract.js";
 import { hashRegularFileNoFollow } from "../../runs/snapshot/bound-file.js";
@@ -126,11 +127,18 @@ describe("preproduce-manifest CLI", () => {
     expect(await runPreproduceManifestCommand(["--manifest", inManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
     expect(sha256File(inputSnap)).toBe(inputShaBeforeRun);
 
-    const expectedDerivedPath = join(outDir, "snapshots", inputSha.slice(0, 12), "source-index.sqlite");
+    const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      panel24: { items: Array<{ snapshot_path: string; snapshot_sha256: string }> };
+      lme60: Array<{ snapshot_path: string; snapshot_sha256: string }>;
+      locomo60: Array<{ snapshot_path: string; snapshot_sha256: string; config: { snapshot_path: string; snapshot_sha256: string } }>;
+      preflight12: Array<{ snapshot_path: string; snapshot_sha256: string }>;
+    };
+    const derivedSha = rewritten.panel24.items[0]!.snapshot_sha256;
+    const expectedDerivedPath = join(outDir, "snapshots", derivedSha, "source-index.sqlite");
     expect(existsSync(expectedDerivedPath)).toBe(true);
     if (existsSync(`${expectedDerivedPath}-wal`)) expect(statSync(`${expectedDerivedPath}-wal`).size).toBe(0);
 
-    const derivedSha = hashRegularFileNoFollow(expectedDerivedPath);
+    expect(hashRegularFileNoFollow(expectedDerivedPath)).toBe(derivedSha);
     expect(derivedSha).toBe(sha256File(expectedDerivedPath));
     expect(derivedSha).not.toBe(inputShaBeforeRun);
 
@@ -142,12 +150,6 @@ describe("preproduce-manifest CLI", () => {
       derivedDb.close();
     }
 
-    const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
-      panel24: { items: Array<{ snapshot_path: string; snapshot_sha256: string }> };
-      lme60: Array<{ snapshot_path: string; snapshot_sha256: string }>;
-      locomo60: Array<{ snapshot_path: string; snapshot_sha256: string; config: { snapshot_path: string; snapshot_sha256: string } }>;
-      preflight12: Array<{ snapshot_path: string; snapshot_sha256: string }>;
-    };
     expect(rewritten.panel24.items[0]).toMatchObject({ snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha });
     expect(rewritten.lme60[0]).toMatchObject({ snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha });
     expect(rewritten.locomo60[0]).toMatchObject({
@@ -300,11 +302,12 @@ describe("preproduce-manifest CLI", () => {
     }));
 
     expect(await runPreproduceManifestCommand(["--manifest", manifestPath, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
-    const derivedPath = join(outDir, "snapshots", sharedSha.slice(0, 12), "source-index.sqlite");
-    const derivedSha = hashRegularFileNoFollow(derivedPath);
     const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
       panel24: Array<{ snapshot_path: string; snapshot_sha256: string; workspace_id: string }>;
     };
+    const derivedSha = rewritten.panel24[0]!.snapshot_sha256;
+    const derivedPath = join(outDir, "snapshots", derivedSha, "source-index.sqlite");
+    expect(hashRegularFileNoFollow(derivedPath)).toBe(derivedSha);
     expect(rewritten.panel24[0]).toMatchObject({ snapshot_path: derivedPath, snapshot_sha256: derivedSha, workspace_id: "ws1" });
     expect(rewritten.panel24[1]).toMatchObject({ snapshot_path: derivedPath, snapshot_sha256: derivedSha, workspace_id: "ws2" });
 
@@ -461,26 +464,138 @@ describe("preproduce-manifest CLI", () => {
     writeFileSync(failManifest, JSON.stringify({ panel24: [{ question_id: "q1", snapshot_path: snap1, snapshot_sha256: sha1, workspace_id: "ws-one" }, { question_id: "q2", snapshot_path: snap2, snapshot_sha256: sha2 }] }));
     expect(await runPreproduceManifestCommand(["--manifest", okManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
 
-    const derived1 = join(outDir, "snapshots", sha1.slice(0, 12), "source-index.sqlite");
-    const derived2 = join(outDir, "snapshots", sha2.slice(0, 12), "source-index.sqlite");
+    const okRewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      panel24: Array<{ snapshot_path: string; snapshot_sha256: string }>;
+    };
+    const derived1 = okRewritten.panel24[0]!.snapshot_path;
+    const derived2 = okRewritten.panel24[1]!.snapshot_path;
+    expect(derived1).toBe(join(outDir, "snapshots", okRewritten.panel24[0]!.snapshot_sha256, "source-index.sqlite"));
+    expect(derived2).toBe(join(outDir, "snapshots", okRewritten.panel24[1]!.snapshot_sha256, "source-index.sqlite"));
     const receiptPath = join(outDir, "preproduction_receipt.json");
     const prior = { d1: sha256File(derived1), d2: sha256File(derived2), m: sha256File(outManifest), r: sha256File(receiptPath) };
     const retryRes = await runWithCapturedStderr(["--manifest", failManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
     expect(retryRes.code).toBe(2);
     expect(retryRes.stderr).toContain("unique workspace_id");
     expect({ d1: sha256File(derived1), d2: sha256File(derived2), m: sha256File(outManifest), r: sha256File(receiptPath) }).toEqual(prior);
-    expect(readdirSync(join(outDir, "snapshots", sha1.slice(0, 12))).some((name) => name.includes(".tmp-"))).toBe(false);
-    expect(readdirSync(join(outDir, "snapshots", sha2.slice(0, 12))).some((name) => name.includes(".tmp-"))).toBe(false);
+    expect(readdirSync(join(outDir, "snapshots")).some((name) => name.includes(".tmp-"))).toBe(false);
+    expect(readdirSync(dirname(derived1)).some((name) => name.includes(".tmp-"))).toBe(false);
+    expect(readdirSync(dirname(derived2)).some((name) => name.includes(".tmp-"))).toBe(false);
 
     const opened = openAndHashAdmittedRegularFile(snap1, "snapshot_path");
     try {
       writeFileSync(`${snap1}-wal`, "late-wal-write");
       await expect(materializeDerivedSnapshot({ boundOutDir: outDir, source: opened, requestedWorkspaceIds: ["ws-one"] })).rejects.toThrow("leftover WAL");
       expect(sha256File(derived1)).toBe(prior.d1);
-      expect(readdirSync(join(outDir, "snapshots", sha1.slice(0, 12))).some((name) => name.includes(".tmp-"))).toBe(false);
+      expect(readdirSync(join(outDir, "snapshots")).some((name) => name.includes(".tmp-"))).toBe(false);
     } finally {
       closeSync(opened.fd);
       rmSync(`${snap1}-wal`, { force: true });
+    }
+  });
+
+  it("refuses to unlink or overwrite an existing target in copyAdmittedFdToExclusiveTemp", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-excl-copy-"));
+    roots.push(root);
+    const snap = join(root, "snap.sqlite");
+    await createZeroRelationsSnapshotFixture(snap);
+    const existingVictim = join(root, "existing-victim.sqlite");
+    writeFileSync(existingVictim, "DO_NOT_UNLINK_STAGED");
+    const victimStatBefore = statSync(existingVictim);
+
+    const opened = openAndHashAdmittedRegularFile(snap, "snapshot_path");
+    try {
+      expect(() => copyAdmittedFdToExclusiveTemp(opened, existingVictim)).toThrow(/EEXIST/);
+      expect(readFileSync(existingVictim, "utf8")).toBe("DO_NOT_UNLINK_STAGED");
+      expect(statSync(existingVictim).ino).toBe(victimStatBefore.ino);
+    } finally {
+      closeSync(opened.fd);
+    }
+  });
+
+  it("isolates configCache by workspace_id when two items share one external chain_config_path", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-shared-cfg-"));
+    roots.push(root);
+    const multiSnap = join(root, "multi-ws.sqlite");
+    const multiSha = await createZeroRelationsSnapshotFixture(multiSnap, ["ws-alpha", "ws-beta"]);
+
+    const sharedChainCfg = join(root, "shared-chain-config.json");
+    writeFileSync(sharedChainCfg, JSON.stringify({ snapshot_path: multiSnap, snapshot_sha256: multiSha }));
+
+    const manifestPath = join(root, "manifest.json");
+    const outDir = join(root, "out-dir");
+    const outManifest = join(root, "manifest_out.json");
+    writeFileSync(manifestPath, JSON.stringify({
+      panel24: [
+        { question_id: "q-alpha", snapshot_path: multiSnap, snapshot_sha256: multiSha, workspace_id: "ws-alpha", chain_config_path: sharedChainCfg },
+        { question_id: "q-beta", snapshot_path: multiSnap, snapshot_sha256: multiSha, workspace_id: "ws-beta", chain_config_path: sharedChainCfg }
+      ]
+    }));
+
+    expect(await runPreproduceManifestCommand(["--manifest", manifestPath, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+    const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      panel24: Array<{ snapshot_path: string; snapshot_sha256: string; workspace_id: string; chain_config_path: string }>;
+    };
+    const [alphaItem, betaItem] = rewritten.panel24;
+    expect(alphaItem!.snapshot_path).toBe(betaItem!.snapshot_path);
+    expect(alphaItem!.chain_config_path).not.toBe(betaItem!.chain_config_path);
+
+    const alphaCfg = JSON.parse(readFileSync(alphaItem!.chain_config_path, "utf8")) as { workspace_id: string; snapshot_path: string; snapshot_sha256: string };
+    const betaCfg = JSON.parse(readFileSync(betaItem!.chain_config_path, "utf8")) as { workspace_id: string; snapshot_path: string; snapshot_sha256: string };
+    expect(alphaCfg).toMatchObject({ workspace_id: "ws-alpha", snapshot_path: alphaItem!.snapshot_path, snapshot_sha256: alphaItem!.snapshot_sha256 });
+    expect(betaCfg).toMatchObject({ workspace_id: "ws-beta", snapshot_path: betaItem!.snapshot_path, snapshot_sha256: betaItem!.snapshot_sha256 });
+  });
+
+  it("preserves manifest_v1, preproduction_receipt, and v1 derived DB when retry fails at manifest-out publication", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-v1-preserve-"));
+    roots.push(root);
+    const multiSnap = join(root, "multi-ws.sqlite");
+    const multiSha = await createZeroRelationsSnapshotFixture(multiSnap, ["ws1", "ws2"]);
+    const outDir = join(root, "out-dir");
+    const roDir = join(root, "manifest-pub-dir");
+    mkdirSync(roDir, { recursive: true });
+    const manifestV1Out = join(roDir, "manifest_v1.json");
+    const receiptPath = join(outDir, "preproduction_receipt.json");
+
+    const manifestInV1 = join(root, "manifest_in_v1.json");
+    writeFileSync(manifestInV1, JSON.stringify({
+      panel24: [{ question_id: "q1", snapshot_path: multiSnap, snapshot_sha256: multiSha, workspace_id: "ws1" }]
+    }));
+    expect(await runPreproduceManifestCommand(["--manifest", manifestInV1, "--out-dir", outDir, "--manifest-out", manifestV1Out])).toBe(0);
+
+    const publishedV1 = JSON.parse(readFileSync(manifestV1Out, "utf8")) as {
+      panel24: Array<{ snapshot_path: string; snapshot_sha256: string }>;
+    };
+    const dbV1Path = publishedV1.panel24[0]!.snapshot_path;
+    expect(dbV1Path).toBe(join(outDir, "snapshots", publishedV1.panel24[0]!.snapshot_sha256, "source-index.sqlite"));
+    const priorHashes = {
+      manifestV1: sha256File(manifestV1Out),
+      receipt: sha256File(receiptPath),
+      dbV1: sha256File(dbV1Path)
+    };
+
+    const manifestInV2 = join(root, "manifest_in_v2.json");
+    writeFileSync(manifestInV2, JSON.stringify({
+      panel24: [
+        { question_id: "q1", snapshot_path: multiSnap, snapshot_sha256: multiSha, workspace_id: "ws1" },
+        { question_id: "q2", snapshot_path: multiSnap, snapshot_sha256: multiSha, workspace_id: "ws2" }
+      ]
+    }));
+
+    chmodSync(roDir, 0o500);
+    try {
+      const retryRes = await runWithCapturedStderr(["--manifest", manifestInV2, "--out-dir", outDir, "--manifest-out", manifestV1Out]);
+      expect(retryRes.code).toBe(2);
+      expect(existsSync(manifestV1Out)).toBe(true);
+      expect(existsSync(receiptPath)).toBe(true);
+      expect(existsSync(dbV1Path)).toBe(true);
+      expect({
+        manifestV1: sha256File(manifestV1Out),
+        receipt: sha256File(receiptPath),
+        dbV1: sha256File(dbV1Path)
+      }).toEqual(priorHashes);
+      expect(readdirSync(join(outDir, "snapshots")).some((name) => name.includes(".tmp-"))).toBe(false);
+    } finally {
+      chmodSync(roDir, 0o755);
     }
   });
 });

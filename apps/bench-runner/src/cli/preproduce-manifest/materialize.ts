@@ -1,5 +1,6 @@
-import { chmodSync, closeSync, lstatSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { chmodSync, closeSync, lstatSync } from "node:fs";
+import { join } from "node:path";
 import { AlayaError, compareUtcInstants } from "@do-soul/alaya-protocol";
 import { EventPublisher, RelationAssertionService } from "@do-soul/alaya-core";
 import {
@@ -13,15 +14,18 @@ import { admitStatementSessionStructuralRelations } from "../../../../core-daemo
 import { assertQuiescentMainDb } from "../../runs/snapshot/recall-eval/workspace-slice/slice-snapshot.js";
 import { assertNotHeldOut, isKernelContainedPath, isKernelPhysicalNamedPath } from "../manifest-qa/held-out.js";
 import {
-  copyFromOpenAdmittedFile,
   openAndHashAdmittedRegularFile,
   type OpenAdmittedRegularFile
 } from "../manifest-qa/items.js";
+import { ensureContainedPhysicalDirectory } from "../manifest-qa/preflight.js";
 import {
-  assertNoSymlinkOrHardLinkTarget,
-  ensureContainedPhysicalDirectory
-} from "../manifest-qa/preflight.js";
-import { assertDerivedTargetSafe } from "./manifest.js";
+  assertDerivedSqliteTargetClean,
+  assertDerivedTargetSafe,
+  assertDirectoryTargetNotSymlink,
+  cleanupSqliteSidecars,
+  cleanupStagedSqliteFiles,
+  copyAdmittedFdToExclusiveTemp
+} from "./io.js";
 
 export function assertQuiescentSourceSqlite(dbPath: string, label = "snapshot"): void {
   assertQuiescentMainDb(dbPath);
@@ -66,7 +70,6 @@ export interface MaterializeSnapshotResult {
   readonly derivedPath: string;
   readonly stagedPath: string;
   readonly derivedSha256: string;
-  readonly prefix12: string;
   readonly resolvedWorkspaces: readonly string[];
   readonly singleWorkspaceId?: string;
   readonly receipt: DerivedSnapshotReceipt;
@@ -77,23 +80,21 @@ export async function materializeDerivedSnapshot(input: Readonly<{
   readonly source: OpenAdmittedRegularFile;
   readonly requestedWorkspaceIds: readonly (string | undefined)[];
 }>): Promise<MaterializeSnapshotResult> {
-  const prefix12 = input.source.sha256.slice(0, 12);
-  const derivedDir = join(input.boundOutDir, "snapshots", prefix12);
-  ensureContainedPhysicalDirectory(input.boundOutDir, derivedDir, "derived snapshot directory", false);
-  const derivedPath = join(derivedDir, "source-index.sqlite");
-  const stagedPath = join(derivedDir, `source-index.sqlite.tmp-${process.pid}`);
-  assertDerivedTargetSafe(derivedPath, "derived snapshot");
-  assertDerivedSqliteTargetClean(derivedPath);
-  assertDerivedSqliteTargetClean(stagedPath);
+  const snapshotsRoot = join(input.boundOutDir, "snapshots");
+  ensureContainedPhysicalDirectory(input.boundOutDir, snapshotsRoot, "snapshots", false);
+  const stagedPath = join(snapshotsRoot, `.tmp-${randomUUID()}.sqlite`);
   assertDerivedTargetSafe(stagedPath, "staged derived snapshot");
+  assertDerivedSqliteTargetClean(stagedPath);
 
   let workspaceReceipts: WorkspaceMaterializationReceipt[] = [];
   let resolvedWorkspaces: string[] = [];
   let singleWorkspaceId: string | undefined;
   let derivedSha256: string;
+  let stagedCreated = false;
   try {
     assertQuiescentSourceSqlite(input.source.realPath, "snapshot");
-    copyFromOpenAdmittedFile(input.source, stagedPath, "snapshot_path");
+    copyAdmittedFdToExclusiveTemp(input.source, stagedPath);
+    stagedCreated = true;
     assertQuiescentSourceSqlite(input.source.realPath, "snapshot");
     if (!isKernelPhysicalNamedPath(stagedPath) || !isKernelContainedPath(input.boundOutDir, stagedPath)) {
       throw new AlayaError("CONFLICT", `refusing uncontained derived snapshot copy: ${stagedPath}`);
@@ -112,13 +113,23 @@ export async function materializeDerivedSnapshot(input: Readonly<{
     }
 
     assertQuiescentSourceSqlite(stagedPath, "derived snapshot");
+    assertDerivedSqliteTargetClean(stagedPath);
     cleanupSqliteSidecars(stagedPath);
     chmodSync(stagedPath, 0o600);
     derivedSha256 = hashFinalizedSqlite(stagedPath);
   } catch (error) {
-    cleanupStagedSqliteFiles(stagedPath);
+    if (stagedCreated) {
+      cleanupStagedSqliteFiles(stagedPath);
+    }
     throw error;
   }
+
+  const derivedDir = join(snapshotsRoot, derivedSha256);
+  assertNotHeldOut(derivedDir);
+  assertDirectoryTargetNotSymlink(derivedDir, "derived snapshot directory");
+  const derivedPath = join(derivedDir, "source-index.sqlite");
+  assertDerivedTargetSafe(derivedPath, "derived snapshot");
+  assertDerivedSqliteTargetClean(derivedPath);
 
   const before = sumCounts(workspaceReceipts.map((entry) => entry.before));
   const after = sumCounts(workspaceReceipts.map((entry) => entry.after));
@@ -126,7 +137,6 @@ export async function materializeDerivedSnapshot(input: Readonly<{
     derivedPath,
     stagedPath,
     derivedSha256,
-    prefix12,
     resolvedWorkspaces,
     ...(singleWorkspaceId === undefined ? {} : { singleWorkspaceId }),
     receipt: {
@@ -140,26 +150,6 @@ export async function materializeDerivedSnapshot(input: Readonly<{
       workspaces: workspaceReceipts
     }
   };
-}
-
-function cleanupSqliteSidecars(dbPath: string): void {
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    rmSync(`${dbPath}${suffix}`, { force: true });
-  }
-}
-
-export function cleanupStagedSqliteFiles(stagedPath: string): void {
-  rmSync(stagedPath, { force: true });
-  cleanupSqliteSidecars(stagedPath);
-}
-
-function assertDerivedSqliteTargetClean(derivedPath: string): void {
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
-    const candidate = `${derivedPath}${suffix}`;
-    assertNotHeldOut(candidate);
-    assertNoSymlinkOrHardLinkTarget(candidate, `derived snapshot${suffix}`);
-  }
-  assertNotHeldOut(dirname(derivedPath));
 }
 
 function resolveSnapshotWorkspaces(
