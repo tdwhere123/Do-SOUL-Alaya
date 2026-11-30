@@ -423,7 +423,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages, converged.matchedQuotes)
     : [...packed.passages];
   const pinnedExcerpts = converged.mapInvoked
-    ? buildPostMergePinnedExcerpts(distilledPassages, converged.matchedQuotes)
+    ? buildPostMergePinnedExcerpts(distilledPassages, converged.matchedQuotes, input.questionDate)
     : [];
 
   return {

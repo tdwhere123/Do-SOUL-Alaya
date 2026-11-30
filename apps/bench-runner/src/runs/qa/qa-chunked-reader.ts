@@ -294,7 +294,7 @@ function selectDistilledIndices(
 const compareInstantAsc = (a: string | undefined, b: string | undefined): number =>
   a !== undefined && b !== undefined ? (a < b ? -1 : a > b ? 1 : 0) : a !== undefined ? -1 : b !== undefined ? 1 : 0;
 
-function extractVerbatimTurnSlice(content: string, rawQuote: string): { readonly seg: string; readonly slice: string } | undefined {
+export function extractVerbatimTurnSlice(content: string, rawQuote: string): { readonly seg: string; readonly slice: string } | undefined {
   const segments = content.split(/(?=\n(?:User|Assistant):\s)/u).map((s) => s.trim()).filter((s) => s.length > 0);
   if (segments.length === 0) return undefined;
   const normQ = normalizeQuoteText(rawQuote);
@@ -329,7 +329,7 @@ function extractPrimaryTurnSlice(content: string): { readonly seg: string; reado
   return { seg, slice };
 }
 
-function formatPinnedExcerptLine(pos: number, c: QaDeliveredCandidate, seg: string, slice: string, questionDayMs: number | undefined): string {
+export function formatPinnedExcerptLine(pos: number, c: QaDeliveredCandidate, seg: string, slice: string, questionDayMs: number | undefined): string {
   const isAsst = seg.startsWith("Assistant:");
   const m = isAsst ? null : /^User:\s*([^:\r\n]{1,32}):\s/u.exec(seg);
   const segSpeaker = isAsst ? "Assistant" : m !== null && m[1]!.trim().length > 0 ? m[1]!.trim() : c.speaker?.trim() || "User";
@@ -376,6 +376,7 @@ function buildPinnedExcerpts(
 export interface ConvergeQaMatchedQuote {
   readonly objectId: string;
   readonly quote: string;
+  readonly candidate?: QaDeliveredCandidate;
 }
 
 export interface ConvergeQaCandidatesResult {
@@ -395,10 +396,10 @@ function collectDedupedMatchedQuotes(
     const candidate = nonEmpty[hit.globalIdx];
     const quote = hit.quote.trim();
     if (candidate === undefined || quote.length === 0) continue;
-    const key = `${candidate.objectId}\0${normalizeQuoteText(quote)}`;
+    const key = `${hit.globalIdx}\0${normalizeQuoteText(quote)}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ objectId: candidate.objectId, quote });
+    out.push({ objectId: candidate.objectId, quote, candidate });
   }
   return out;
 }

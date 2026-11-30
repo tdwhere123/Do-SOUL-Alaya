@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { buildPostMergePinnedExcerpts } from "../../../runs/qa/qa-navigator-pack.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 
 describe("qa-public-navigator", () => {
@@ -423,10 +424,42 @@ describe("qa-public-navigator", () => {
     const frontierIdx = nav.distilledPassages.findIndex((p) => p.content.includes("club boatyard")) + 1;
     const rowingIdx = nav.distilledPassages.findIndex((p) => p.content.includes("coastal rowing club")) + 1;
     const unhitAnchorIdx = nav.distilledPassages.findIndex((p) => p.content.includes("Routine daily log entry number 2")) + 1;
+    const unhitNonAnchorIdx = nav.distilledPassages.findIndex((p) => p.content.includes("Routine daily log entry number 8"));
     expect(frontierIdx).toBeGreaterThan(0);
     expect(rowingIdx).toBeGreaterThan(0);
-    expect(unhitAnchorIdx).toBeGreaterThan(rowingIdx);
+    expect(unhitAnchorIdx).toBeGreaterThan(0);
+    expect(unhitAnchorIdx).toBeLessThanOrEqual(4);
+    expect(unhitNonAnchorIdx).toBe(-1);
     expect(nav.pinnedExcerpts.some((line) => line.startsWith(`[Memory ${frontierIdx} | recorded=`) && line.includes("speaker=Elena]"))).toBe(true);
     expect(nav.pinnedExcerpts.some((line) => line.startsWith(`[Memory ${rowingIdx} | recorded=`) && line.includes("speaker=Elena]"))).toBe(true);
+  });
+
+  it("binds post-merge excerpts to the exact disjoint passage and turn speaker when objectId repeats", () => {
+    const firstSpan = {
+      objectId: "src_shared_doc",
+      content: "User: Marco: Morning coffee at the station.\nAssistant: Sounds relaxing!",
+      eventDate: "2023-05-20T09:00:00.000Z",
+      sourceRank: 1
+    };
+    const secondSpan = {
+      objectId: "src_shared_doc",
+      content: "User: Marco: Signed up for the ceramics workshop.\nAssistant: The kiln orientation starts on Friday.",
+      eventDate: "2023-05-20T18:00:00.000Z",
+      sourceRank: 2
+    };
+    const excerpts = buildPostMergePinnedExcerpts(
+      [firstSpan, secondSpan],
+      [
+        { objectId: "src_shared_doc", quote: "kiln orientation starts on Friday", candidate: secondSpan },
+        { objectId: "src_shared_doc", quote: "ceramics workshop" }
+      ],
+      "2023-05-25T00:00:00.000Z"
+    );
+    expect(excerpts).toHaveLength(2);
+    expect(excerpts[0]).toContain("[Memory 2 |");
+    expect(excerpts[0]).toContain("delta_days=5");
+    expect(excerpts[0]).toContain("speaker=Assistant]");
+    expect(excerpts[1]).toContain("[Memory 2 |");
+    expect(excerpts[1]).toContain("speaker=Marco]");
   });
 });

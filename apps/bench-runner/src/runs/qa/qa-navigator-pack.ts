@@ -1,10 +1,9 @@
 import { ftsSurfaceTokens, type SourceOpenTarget } from "@do-soul/alaya-protocol";
-import { resolveDialogueSpeaker } from "./qa-answer-context.js";
-import type { ConvergeQaMatchedQuote } from "./qa-chunked-reader.js";
+import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
+import { extractVerbatimTurnSlice, formatPinnedExcerptLine, type ConvergeQaMatchedQuote } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
 import { asPublicRecord } from "./qa-public-recall.js";
-import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_SPAN_MENU = 24;
@@ -93,45 +92,42 @@ export function collectCandidateSpanMenu(
 }
 
 /**
- * Merges Map-converged candidates FIRST (preserving chronological order and guaranteeing
- * every candidate referenced by `matchedQuotes`), followed by top-4 packed anchors within budget.
+ * Keeps top-4 recall anchors first (`[Memory 1..4]`), then guarantees every Map-quoted
+ * candidate, followed by remaining Map-converged candidates within the union budget.
  */
 export function mergeTopAnchorsWithMapHits(
   convergedCandidates: readonly QaDeliveredCandidate[],
   allPacked: readonly QaDeliveredCandidate[],
   matchedQuotes: readonly ConvergeQaMatchedQuote[] = []
 ): QaDeliveredCandidate[] {
-  const matchedObjectIds = new Set(matchedQuotes.map((q) => q.objectId));
-  const remainingQuoted = new Array<number>(convergedCandidates.length).fill(0);
-  let runningQuoted = 0;
-  for (let i = convergedCandidates.length - 1; i >= 0; i -= 1) {
-    remainingQuoted[i] = runningQuoted;
-    if (matchedObjectIds.has(convergedCandidates[i]!.objectId)) runningQuoted += 1;
-  }
+  const matchedCandidates = new Set(
+    matchedQuotes.flatMap((q) => (q.candidate !== undefined ? [q.candidate] : []))
+  );
+  const fallbackObjectIds = new Set(
+    matchedQuotes.flatMap((q) => (q.candidate === undefined ? [q.objectId] : []))
+  );
+  const isMatched = (c: QaDeliveredCandidate): boolean =>
+    matchedCandidates.has(c) || fallbackObjectIds.has(c.objectId);
   const kept = new Set<QaDeliveredCandidate>();
   const out: QaDeliveredCandidate[] = [];
   let chars = 0;
-  for (let i = 0; i < convergedCandidates.length; i += 1) {
-    const cand = convergedCandidates[i]!;
+  for (const cand of allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES)) {
     if (kept.has(cand)) continue;
-    if (out.length >= MAX_DISTILLED_UNION_PASSAGES) break;
-    const isQuoted = matchedObjectIds.has(cand.objectId);
-    if (!isQuoted) {
-      const reserved = remainingQuoted[i] ?? 0;
-      if (out.length + reserved >= MAX_DISTILLED_UNION_PASSAGES || chars + cand.content.length > MAX_DISTILLED_UNION_CHARS) {
-        continue;
-      }
-    }
     kept.add(cand);
     out.push(cand);
     chars += cand.content.length;
   }
-  for (const cand of allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES)) {
+  const quotedConverged = convergedCandidates.filter((c) => !kept.has(c) && isMatched(c));
+  const otherConverged = convergedCandidates.filter((c) => !kept.has(c) && !isMatched(c));
+  for (const cand of quotedConverged) {
+    if (kept.has(cand) || out.length >= MAX_DISTILLED_UNION_PASSAGES) continue;
+    kept.add(cand);
+    out.push(cand);
+    chars += cand.content.length;
+  }
+  for (const cand of otherConverged) {
     if (kept.has(cand)) continue;
-    if (
-      out.length >= MAX_DISTILLED_UNION_PASSAGES ||
-      (out.length >= TOP_TIER_ANCHOR_PASSAGES && chars + cand.content.length > MAX_DISTILLED_UNION_CHARS)
-    ) {
+    if (out.length >= MAX_DISTILLED_UNION_PASSAGES || chars + cand.content.length > MAX_DISTILLED_UNION_CHARS) {
       continue;
     }
     kept.add(cand);
@@ -142,38 +138,55 @@ export function mergeTopAnchorsWithMapHits(
 }
 
 /**
- * Resolves Map-accepted `{ objectId, quote }` items against the finalized `[Memory 1..K]`
- * array order so every excerpt carries its exact post-merge `Memory k` number, `recorded=`, and `speaker=`.
+ * Resolves Map-accepted `{ objectId, quote, candidate? }` items against the finalized `[Memory 1..K]`
+ * array order using verbatim segment extraction so every excerpt carries its exact post-merge
+ * `Memory k` number, `recorded=`, `delta_days=`, and segment-level `speaker=`.
  */
 export function buildPostMergePinnedExcerpts(
   distilledPassages: readonly QaDeliveredCandidate[],
-  matchedQuotes: readonly ConvergeQaMatchedQuote[]
+  matchedQuotes: readonly ConvergeQaMatchedQuote[],
+  questionDate?: string
 ): readonly string[] {
   if (matchedQuotes.length === 0) return [];
+  const questionDayMs = parseUtcCalendarDayMs(questionDate);
   const nonEmpty = distilledPassages.filter((item) => item.content.length > 0);
-  const byObjectId = new Map<string, { readonly memoryNum: number; readonly candidate: QaDeliveredCandidate }>();
+  const posByRef = new Map<QaDeliveredCandidate, number>();
+  const byObjectId = new Map<string, Array<{ readonly pos: number; readonly candidate: QaDeliveredCandidate }>>();
   nonEmpty.forEach((candidate, idx) => {
-    if (!byObjectId.has(candidate.objectId)) byObjectId.set(candidate.objectId, { memoryNum: idx + 1, candidate });
+    if (!posByRef.has(candidate)) posByRef.set(candidate, idx);
+    const bucket = byObjectId.get(candidate.objectId) ?? [];
+    bucket.push({ pos: idx, candidate });
+    byObjectId.set(candidate.objectId, bucket);
   });
+  const resolveHit = (item: ConvergeQaMatchedQuote): { readonly pos: number; readonly candidate: QaDeliveredCandidate } | undefined => {
+    if (item.candidate !== undefined) {
+      const refPos = posByRef.get(item.candidate);
+      if (refPos !== undefined) return { pos: refPos, candidate: nonEmpty[refPos]! };
+    }
+    const bucket = byObjectId.get(item.objectId);
+    if (bucket === undefined || bucket.length === 0) return undefined;
+    if (item.candidate !== undefined) {
+      const exactContent = bucket.find((entry) => entry.candidate.content === item.candidate!.content);
+      if (exactContent !== undefined) return exactContent;
+    }
+    const normQuote = item.quote.replace(/\s+/gu, " ").trim().toLowerCase();
+    return bucket.find((entry) => entry.candidate.content.replace(/\s+/gu, " ").toLowerCase().includes(normQuote)) ?? bucket[0];
+  };
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of matchedQuotes) {
     if (out.length >= MAX_POST_MERGE_PINNED_QUOTES) break;
-    const hit = byObjectId.get(item.objectId);
+    const hit = resolveHit(item);
     if (hit === undefined) continue;
-    const cleanQuote = item.quote.replace(/\s+/gu, " ").trim();
-    if (cleanQuote.length === 0) continue;
-    const clippedQuote = cleanQuote.length <= MAX_POST_MERGE_QUOTE_CHARS
-      ? cleanQuote
-      : `${cleanQuote.slice(0, MAX_POST_MERGE_QUOTE_CHARS - 3).trimEnd()}...`;
-    const dedupeKey = `${hit.memoryNum}\0${clippedQuote.toLowerCase()}`;
+    const extracted = extractVerbatimTurnSlice(hit.candidate.content, item.quote);
+    if (extracted === undefined || extracted.slice.length === 0) continue;
+    const clippedSlice = extracted.slice.length <= MAX_POST_MERGE_QUOTE_CHARS
+      ? extracted.slice
+      : `${extracted.slice.slice(0, MAX_POST_MERGE_QUOTE_CHARS - 3).trimEnd()}...`;
+    const dedupeKey = `${hit.pos}\0${clippedSlice.toLowerCase()}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-    const formattedDate = formatIsoWithUtcWeekday(hit.candidate.eventDate);
-    const datePart = formattedDate !== undefined && formattedDate.length > 0 ? ` | recorded=${formattedDate}` : "";
-    const speaker = resolveDialogueSpeaker(hit.candidate);
-    const speakerPart = speaker !== undefined && speaker.length > 0 ? ` | speaker=${speaker}` : "";
-    out.push(`[Memory ${hit.memoryNum}${datePart}${speakerPart}] "${clippedQuote}"`);
+    out.push(formatPinnedExcerptLine(hit.pos, hit.candidate, extracted.seg, clippedSlice, questionDayMs).replace(/^- /u, ""));
   }
   return out;
 }
