@@ -296,7 +296,7 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
     const qTitles = [...normQ.matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
     const pTitles = [...premise.normalize("NFKC").matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
     if ((qTitles.length > 0 || pTitles.length > 0) && (qTitles.length !== pTitles.length || !qTitles.every((t, i) => t === pTitles[i]))) return false;
-    const cjkNumBinds = (s: string) => (stripQuotedSpans(s).match(/(?:[第初])?(?:\p{N}+|[零〇一二两三四五六七八九十百千万億亿]+)(?:(?![吗嗎吧か的了是在])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}])?/gu) ?? []).sort().join("\0");
+    const cjkNumBinds = (s: string) => (s.replace(QUOTED_SPAN_RE, "\0").replace(/\s+/gu, "").match(/(?:[第初])?(?:\p{N}+|[零〇一二两三四五六七八九十百千万億亿]+)(?:(?![吗嗎吧か的了是在])[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}])?/gu) ?? []).join("\0");
     return cjkNumBinds(qWithoutSubject) === cjkNumBinds(premise.normalize("NFKC")) && new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
   }
   const allowHeadVerbInflect = !/^\s*["'\u2018\u201c«「『《]/u.test(coreQuestion), allow3sg = /^\s*does\b/iu.test(normQ);
