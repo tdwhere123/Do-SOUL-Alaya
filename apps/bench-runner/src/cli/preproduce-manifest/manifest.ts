@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
+import {
+  closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync,
+  mkdirSync, openSync, renameSync, rmSync, writeSync
+} from "node:fs";
+import { dirname } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { chainIdentity } from "../../runs/recall-measurement/contract.js";
 import { assertNotHeldOut, resolveKernelPath } from "../manifest-qa/held-out.js";
@@ -307,10 +311,13 @@ export function rewriteManifestItem(
     ) => Record<string, unknown>;
   }>
 ): Record<string, unknown> {
+  const workspaceId = asNonEmptyString(rawItem.workspace_id) ??
+    (target.workspaceId.length > 0 ? target.workspaceId : undefined);
   const next: Record<string, unknown> = {
     ...rawItem,
     snapshot_path: target.derivedPath,
-    snapshot_sha256: target.derivedSha256
+    snapshot_sha256: target.derivedSha256,
+    ...(workspaceId === undefined ? {} : { workspace_id: workspaceId })
   };
   if (options.derivedChainConfigPath !== undefined) {
     next.chain_config_path = options.derivedChainConfigPath;
@@ -334,10 +341,13 @@ export function rewriteConfigObject(
     sourceIndex: Record<string, unknown>
   ) => Record<string, unknown>
 ): Record<string, unknown> {
+  const workspaceId = asNonEmptyString(config.workspace_id) ??
+    (target.workspaceId.length > 0 ? target.workspaceId : undefined);
   const updated: Record<string, unknown> = {
     ...config,
     snapshot_path: target.derivedPath,
-    snapshot_sha256: target.derivedSha256
+    snapshot_sha256: target.derivedSha256,
+    ...(workspaceId === undefined ? {} : { workspace_id: workspaceId })
   };
   if (typeof updated.consumer_snapshot_path === "string") {
     updated.consumer_snapshot_path = target.derivedPath;
@@ -379,4 +389,51 @@ export function assertDerivedTargetSafe(targetPath: string, label: string): void
 
 export function shortKeyHash(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 12);
+}
+
+export function writeTempAndRenameNoFollow(
+  target: string,
+  content: string,
+  label: string,
+  admittedInputDevInos: ReadonlySet<string>
+): void {
+  assertDerivedTargetSafe(target, label);
+  const existing = lstatSync(target, { throwIfNoEntry: false });
+  if (existing !== undefined) {
+    if (!existing.isFile() || existing.nlink !== 1) {
+      throw new AlayaError("CONFLICT", `output target is not a unique regular file (${label}): ${target}`);
+    }
+    if (admittedInputDevInos.has(`${existing.dev}:${existing.ino}`)) {
+      throw new AlayaError("CONFLICT", `output target shares inode with admitted input (${label}): ${target}`);
+    }
+  }
+  const tempPath = `${target}.tmp-${process.pid}`;
+  assertDerivedTargetSafe(tempPath, `${label} temp`);
+  mkdirSync(dirname(target), { recursive: true });
+  rmSync(tempPath, { force: true });
+  const bytes = Buffer.from(content, "utf8");
+  const fd = openSync(tempPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) {
+      throw new AlayaError("CONFLICT", `staged output target is not a unique regular file (${label}): ${tempPath}`);
+    }
+    let written = 0;
+    while (written < bytes.length) {
+      written += writeSync(fd, bytes, written, bytes.length - written);
+    }
+    fsyncSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
+  closeSync(fd);
+  try {
+    assertDerivedTargetSafe(target, label);
+    renameSync(tempPath, target);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
 }

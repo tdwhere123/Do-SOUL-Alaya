@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, lstatSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AlayaError, compareUtcInstants } from "@do-soul/alaya-protocol";
 import { EventPublisher, RelationAssertionService } from "@do-soul/alaya-core";
@@ -21,6 +21,7 @@ import {
   assertNoSymlinkOrHardLinkTarget,
   ensureContainedPhysicalDirectory
 } from "../manifest-qa/preflight.js";
+import { assertDerivedTargetSafe } from "./manifest.js";
 
 export function assertQuiescentSourceSqlite(dbPath: string, label = "snapshot"): void {
   assertQuiescentMainDb(dbPath);
@@ -63,9 +64,11 @@ export interface DerivedSnapshotReceipt {
 
 export interface MaterializeSnapshotResult {
   readonly derivedPath: string;
+  readonly stagedPath: string;
   readonly derivedSha256: string;
   readonly prefix12: string;
   readonly resolvedWorkspaces: readonly string[];
+  readonly singleWorkspaceId?: string;
   readonly receipt: DerivedSnapshotReceipt;
 }
 
@@ -78,34 +81,54 @@ export async function materializeDerivedSnapshot(input: Readonly<{
   const derivedDir = join(input.boundOutDir, "snapshots", prefix12);
   ensureContainedPhysicalDirectory(input.boundOutDir, derivedDir, "derived snapshot directory", false);
   const derivedPath = join(derivedDir, "source-index.sqlite");
+  const stagedPath = join(derivedDir, `source-index.sqlite.tmp-${process.pid}`);
+  assertDerivedTargetSafe(derivedPath, "derived snapshot");
   assertDerivedSqliteTargetClean(derivedPath);
-  copyFromOpenAdmittedFile(input.source, derivedPath, "snapshot_path");
-  if (!isKernelPhysicalNamedPath(derivedPath) || !isKernelContainedPath(input.boundOutDir, derivedPath)) {
-    throw new AlayaError("CONFLICT", `refusing uncontained derived snapshot copy: ${derivedPath}`);
-  }
+  assertDerivedSqliteTargetClean(stagedPath);
+  assertDerivedTargetSafe(stagedPath, "staged derived snapshot");
 
-  const database = initDatabase({ filename: derivedPath });
   let workspaceReceipts: WorkspaceMaterializationReceipt[] = [];
   let resolvedWorkspaces: string[] = [];
+  let singleWorkspaceId: string | undefined;
+  let derivedSha256: string;
   try {
-    resolvedWorkspaces = resolveSnapshotWorkspaces(database, input.requestedWorkspaceIds);
-    workspaceReceipts = await materializeWorkspacesOnDb(database, resolvedWorkspaces);
-    checkpointAndSealSqlite(database);
-  } finally {
-    database.close({ optimize: false });
-    closeCachedDatabase(derivedPath);
+    assertQuiescentSourceSqlite(input.source.realPath, "snapshot");
+    copyFromOpenAdmittedFile(input.source, stagedPath, "snapshot_path");
+    assertQuiescentSourceSqlite(input.source.realPath, "snapshot");
+    if (!isKernelPhysicalNamedPath(stagedPath) || !isKernelContainedPath(input.boundOutDir, stagedPath)) {
+      throw new AlayaError("CONFLICT", `refusing uncontained derived snapshot copy: ${stagedPath}`);
+    }
+
+    const database = initDatabase({ filename: stagedPath });
+    try {
+      const resolved = resolveSnapshotWorkspaces(database, input.requestedWorkspaceIds);
+      resolvedWorkspaces = resolved.workspaces;
+      singleWorkspaceId = resolved.singleWorkspaceId;
+      workspaceReceipts = await materializeWorkspacesOnDb(database, resolvedWorkspaces);
+      checkpointAndSealSqlite(database);
+    } finally {
+      database.close({ optimize: false });
+      closeCachedDatabase(stagedPath);
+    }
+
+    assertQuiescentSourceSqlite(stagedPath, "derived snapshot");
+    cleanupSqliteSidecars(stagedPath);
+    chmodSync(stagedPath, 0o600);
+    derivedSha256 = hashFinalizedSqlite(stagedPath);
+  } catch (error) {
+    cleanupStagedSqliteFiles(stagedPath);
+    throw error;
   }
 
-  assertQuiescentSourceSqlite(derivedPath, "derived snapshot");
-  chmodSync(derivedPath, 0o600);
-  const derivedSha256 = hashFinalizedSqlite(derivedPath);
   const before = sumCounts(workspaceReceipts.map((entry) => entry.before));
   const after = sumCounts(workspaceReceipts.map((entry) => entry.after));
   return {
     derivedPath,
+    stagedPath,
     derivedSha256,
     prefix12,
     resolvedWorkspaces,
+    ...(singleWorkspaceId === undefined ? {} : { singleWorkspaceId }),
     receipt: {
       source_snapshot_path: input.source.realPath,
       source_sha256: input.source.sha256,
@@ -117,6 +140,17 @@ export async function materializeDerivedSnapshot(input: Readonly<{
       workspaces: workspaceReceipts
     }
   };
+}
+
+function cleanupSqliteSidecars(dbPath: string): void {
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    rmSync(`${dbPath}${suffix}`, { force: true });
+  }
+}
+
+export function cleanupStagedSqliteFiles(stagedPath: string): void {
+  rmSync(stagedPath, { force: true });
+  cleanupSqliteSidecars(stagedPath);
 }
 
 function assertDerivedSqliteTargetClean(derivedPath: string): void {
@@ -131,7 +165,7 @@ function assertDerivedSqliteTargetClean(derivedPath: string): void {
 function resolveSnapshotWorkspaces(
   database: StorageDatabase,
   requested: readonly (string | undefined)[]
-): string[] {
+): Readonly<{ readonly workspaces: string[]; readonly singleWorkspaceId?: string }> {
   const unique = new Set<string>();
   let fallbackWorkspace: string | undefined;
   for (const ws of requested) {
@@ -142,14 +176,17 @@ function resolveSnapshotWorkspaces(
     fallbackWorkspace ??= readSingleWorkspaceId(database);
     unique.add(fallbackWorkspace);
   }
-  return [...unique].sort((left, right) => left.localeCompare(right));
+  return {
+    workspaces: [...unique].sort((left, right) => left.localeCompare(right)),
+    ...(fallbackWorkspace === undefined ? {} : { singleWorkspaceId: fallbackWorkspace })
+  };
 }
 
 function readSingleWorkspaceId(database: StorageDatabase): string {
   const rows = database.connection.prepare(
     "SELECT workspace_id FROM workspaces ORDER BY workspace_id ASC"
   ).all() as Array<{ readonly workspace_id: string }>;
-  if (rows.length !== 1 || rows[0] === undefined) {
+  if (rows.length !== 1 || rows[0] === undefined || rows[0].workspace_id.length === 0) {
     throw new AlayaError(
       "VALIDATION",
       `snapshot must have a unique workspace_id when manifest omits workspace_id (found ${rows.length})`

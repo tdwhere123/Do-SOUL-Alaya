@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
-  copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync,
-  readFileSync, rmSync, statSync, symlinkSync, writeFileSync
+  closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync,
+  readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,9 @@ import BetterSqlite3 from "better-sqlite3";
 import { createDaemonFieldRepos } from "../../../../core-daemon/src/runtime/field/field-repos.js";
 import { createSqliteFieldFormationStores } from "../../../../core-daemon/src/runtime/field/sqlite-field-formation-stores.js";
 import { runCli } from "../../cli/index.js";
+import { openAndHashAdmittedRegularFile } from "../../cli/manifest-qa/items.js";
 import { runPreproduceManifestCommand } from "../../cli/preproduce-manifest/command.js";
+import { materializeDerivedSnapshot } from "../../cli/preproduce-manifest/materialize.js";
 import { chainIdentity } from "../../runs/recall-measurement/contract.js";
 import { hashRegularFileNoFollow } from "../../runs/snapshot/bound-file.js";
 
@@ -47,29 +49,17 @@ async function seedWorkspaceStatements(
     valid_from: null, valid_to: null, speaker: "user", scope_class: "project", spans: []
   }, { workspaceId });
 
-  const r1 = await admit(0, "2026-09-11T10:00:00.000Z", "My monthly studio apartment rent budget is 1200 dollars.");
-  const r2 = await admit(1, "2026-09-15T10:00:00.000Z", "Update: my monthly studio apartment rent budget is 1450 dollars.");
-  const ev1 = await eventLogRepo.append({
-    event_type: "engine.response.received", entity_type: "engine_response", entity_id: `ev-${workspaceId}-1`,
-    workspace_id: workspaceId, run_id: `run-${workspaceId}`, caused_by: "test", payload_json: { entityId: `ev-${workspaceId}-1` }
-  });
-  const ev2 = await eventLogRepo.append({
-    event_type: "engine.response.received", entity_type: "engine_response", entity_id: `ev-${workspaceId}-2`,
-    workspace_id: workspaceId, run_id: `run-${workspaceId}`, caused_by: "test", payload_json: { entityId: `ev-${workspaceId}-2` }
-  });
-
-  const insertCapsule = database.connection.prepare(
-    `INSERT INTO evidence_capsules (object_id, lifecycle_state, created_at, updated_at, created_by, evidence_kind, semantic_anchor, event_anchor, gist, run_id, workspace_id)
-     VALUES (?, 'active', ?, ?, 'test', 'explicit', 'statement', ?, ?, ?, ?)`
-  );
-  insertCapsule.run(`cap-${workspaceId}-1`, CLOCK, CLOCK, JSON.stringify({ event_type: ev1.event_type, event_id: ev1.event_id, occurred_at: "2026-09-11T10:00:00.000Z" }), "rent 1200", `run-${workspaceId}`, workspaceId);
-  insertCapsule.run(`cap-${workspaceId}-2`, CLOCK, CLOCK, JSON.stringify({ event_type: ev2.event_type, event_id: ev2.event_id, occurred_at: "2026-09-15T10:00:00.000Z" }), "rent 1450", `run-${workspaceId}`, workspaceId);
-
-  const insertArtifact = database.connection.prepare(
-    "INSERT INTO source_statement_artifacts (workspace_id, artifact_id, record_id, source_id, target_json, key_text) VALUES (?, ?, ?, ?, '{}', ?)"
-  );
-  insertArtifact.run(workspaceId, `cap-${workspaceId}-1`, r1.record.identity, `host-session:${workspaceId}:0`, "My monthly studio apartment rent budget is 1200 dollars.");
-  insertArtifact.run(workspaceId, `cap-${workspaceId}-2`, r2.record.identity, `host-session:${workspaceId}:1`, "Update: my monthly studio apartment rent budget is 1450 dollars.");
+  for (const [id, t, txt] of [[1, "2026-09-11T10:00:00.000Z", "My monthly studio apartment rent budget is 1200 dollars."], [2, "2026-09-15T10:00:00.000Z", "Update: my monthly studio apartment rent budget is 1450 dollars."]] as const) {
+    const rec = await admit(id - 1, t, txt);
+    const ev = await eventLogRepo.append({ event_type: "engine.response.received", entity_type: "engine_response", entity_id: `ev-${workspaceId}-${id}`, workspace_id: workspaceId, run_id: `run-${workspaceId}`, caused_by: "test", payload_json: { entityId: `ev-${workspaceId}-${id}` } });
+    database.connection.prepare(
+      `INSERT INTO evidence_capsules (object_id, lifecycle_state, created_at, updated_at, created_by, evidence_kind, semantic_anchor, event_anchor, gist, run_id, workspace_id)
+       VALUES (?, 'active', ?, ?, 'test', 'explicit', 'statement', ?, ?, ?, ?)`
+    ).run(`cap-${workspaceId}-${id}`, CLOCK, CLOCK, JSON.stringify({ event_type: ev.event_type, event_id: ev.event_id, occurred_at: t }), `rent-${id}`, `run-${workspaceId}`, workspaceId);
+    database.connection.prepare(
+      "INSERT INTO source_statement_artifacts (workspace_id, artifact_id, record_id, source_id, target_json, key_text) VALUES (?, ?, ?, ?, '{}', ?)"
+    ).run(workspaceId, `cap-${workspaceId}-${id}`, rec.record.identity, `host-session:${workspaceId}:${id - 1}`, txt);
+  }
 }
 
 async function createZeroRelationsSnapshotFixture(dbPath: string, workspaces: readonly string[] = [WS]): Promise<string> {
@@ -432,13 +422,14 @@ describe("preproduce-manifest CLI", () => {
     expect(resWrongWs.stderr).toContain("does not bind the sealed active generation");
     expect(existsSync(outDir)).toBe(false);
 
+    const chainCfgPath = join(root, "chain-cfg.json");
+    writeFileSync(chainCfgPath, JSON.stringify({ snapshot_path: snap, snapshot_sha256: snapSha, source_index: { preparation_path: prepPath, preparation_identity: prepIdentity } }));
     const validManifest = join(root, "valid-manifest.json");
-    writeFileSync(validManifest, JSON.stringify({
-      panel24: [{
-        question_id: "q-valid", snapshot_path: snap, snapshot_sha256: snapSha,
-        config: { snapshot_path: snap, snapshot_sha256: snapSha, source_index: { preparation_path: prepPath, preparation_identity: prepIdentity } }
-      }]
-    }));
+    writeFileSync(validManifest, JSON.stringify({ panel24: [{
+      question_id: "q-valid", snapshot_path: snap, snapshot_sha256: snapSha, chain_config_path: chainCfgPath,
+      config: { snapshot_path: snap, snapshot_sha256: snapSha, source_index: { preparation_path: prepPath, preparation_identity: prepIdentity } },
+      chain_config: { snapshot_path: snap, snapshot_sha256: snapSha }
+    }] }));
     writeFileSync(`${snap}-journal`, "");
     const resJournal = await runWithCapturedStderr(["--manifest", validManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
     expect(resJournal.code).toBe(2);
@@ -451,5 +442,45 @@ describe("preproduce-manifest CLI", () => {
     expect(await runPreproduceManifestCommand(["--manifest", validManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
     expect(existsSync(join(outDir, "preproduction_receipt.json"))).toBe(true);
     expect(existsSync(outManifest)).toBe(true);
+    const rewrittenValid = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      panel24: Array<{ workspace_id: string; chain_config_path: string; config: { workspace_id: string }; chain_config: { workspace_id: string } }>;
+    };
+    expect(rewrittenValid.panel24[0]).toMatchObject({ workspace_id: WS, config: { workspace_id: WS }, chain_config: { workspace_id: WS } });
+    expect(JSON.parse(readFileSync(rewrittenValid.panel24[0]!.chain_config_path, "utf8"))).toMatchObject({ workspace_id: WS });
+  });
+
+  it("preserves previously published outputs when retry fails mid-materialization and checks source quiescence around copy", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-atomic-retry-"));
+    roots.push(root);
+    const snap1 = join(root, "snap1.sqlite"), snap2 = join(root, "snap2.sqlite");
+    const sha1 = await createZeroRelationsSnapshotFixture(snap1, ["ws-one"]);
+    const sha2 = await createZeroRelationsSnapshotFixture(snap2, ["ws-a", "ws-b"]);
+    const outDir = join(root, "out-dir"), outManifest = join(root, "out-manifest.json");
+    const okManifest = join(root, "ok-manifest.json"), failManifest = join(root, "fail-manifest.json");
+    writeFileSync(okManifest, JSON.stringify({ panel24: [{ question_id: "q1", snapshot_path: snap1, snapshot_sha256: sha1, workspace_id: "ws-one" }, { question_id: "q2", snapshot_path: snap2, snapshot_sha256: sha2, workspace_id: "ws-a" }] }));
+    writeFileSync(failManifest, JSON.stringify({ panel24: [{ question_id: "q1", snapshot_path: snap1, snapshot_sha256: sha1, workspace_id: "ws-one" }, { question_id: "q2", snapshot_path: snap2, snapshot_sha256: sha2 }] }));
+    expect(await runPreproduceManifestCommand(["--manifest", okManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+
+    const derived1 = join(outDir, "snapshots", sha1.slice(0, 12), "source-index.sqlite");
+    const derived2 = join(outDir, "snapshots", sha2.slice(0, 12), "source-index.sqlite");
+    const receiptPath = join(outDir, "preproduction_receipt.json");
+    const prior = { d1: sha256File(derived1), d2: sha256File(derived2), m: sha256File(outManifest), r: sha256File(receiptPath) };
+    const retryRes = await runWithCapturedStderr(["--manifest", failManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(retryRes.code).toBe(2);
+    expect(retryRes.stderr).toContain("unique workspace_id");
+    expect({ d1: sha256File(derived1), d2: sha256File(derived2), m: sha256File(outManifest), r: sha256File(receiptPath) }).toEqual(prior);
+    expect(readdirSync(join(outDir, "snapshots", sha1.slice(0, 12))).some((name) => name.includes(".tmp-"))).toBe(false);
+    expect(readdirSync(join(outDir, "snapshots", sha2.slice(0, 12))).some((name) => name.includes(".tmp-"))).toBe(false);
+
+    const opened = openAndHashAdmittedRegularFile(snap1, "snapshot_path");
+    try {
+      writeFileSync(`${snap1}-wal`, "late-wal-write");
+      await expect(materializeDerivedSnapshot({ boundOutDir: outDir, source: opened, requestedWorkspaceIds: ["ws-one"] })).rejects.toThrow("leftover WAL");
+      expect(sha256File(derived1)).toBe(prior.d1);
+      expect(readdirSync(join(outDir, "snapshots", sha1.slice(0, 12))).some((name) => name.includes(".tmp-"))).toBe(false);
+    } finally {
+      closeSync(opened.fd);
+      rmSync(`${snap1}-wal`, { force: true });
+    }
   });
 });
