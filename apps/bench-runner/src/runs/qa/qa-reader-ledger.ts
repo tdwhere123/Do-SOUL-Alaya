@@ -56,7 +56,8 @@ function matchesHolderIdentity(a: string, b: string): boolean {
   const short = toksA.length < toksB.length ? toksA : toksB;
   const long = toksA.length < toksB.length ? toksB : toksA;
   if (short.length === 1) return ([...short[0]!].length >= 2 || HAN_CHAR_RE.test(short[0]!)) && short[0] === long[0];
-  if (short[0] !== long[0]) return false;
+  if (short.every((st, i) => st === long[i])) return true;
+  if (short[0] !== long[0] || short[short.length - 1] !== long[long.length - 1]) return false;
   let li = 0;
   for (const st of short) {
     while (li < long.length && long[li] !== st) li += 1;
@@ -122,13 +123,12 @@ function appearsInQuestionSurface(name: string, question: string): boolean {
 
 function recognizedHolderAppearsInQuestion(holder: string, question: string): boolean {
   if (appearsInQuestionSurface(holder, question)) return true;
-  const maxLen = normTokenList(holder).length;
-  if (maxLen === 0) return false;
+  if (normTokenList(holder).length === 0) return false;
   const rawQ = question.normalize("NFKC");
   const rawQTokens = ftsSurfaceTokens(rawQ);
   const questionIsAllLower = rawQ === rawQ.toLowerCase();
   for (let k = 0; k < rawQTokens.length; k += 1) {
-    for (let len = 1; len <= Math.min(maxLen, rawQTokens.length - k); len += 1) {
+    for (let len = 1; len <= Math.min(8, rawQTokens.length - k); len += 1) {
       const t = rawQTokens[k + len - 1]!;
       const tFold = t.text.toLowerCase().replace(/\u03c2/gu, "\u03c3");
       if (
