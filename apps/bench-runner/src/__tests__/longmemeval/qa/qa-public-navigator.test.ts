@@ -259,7 +259,7 @@ describe("qa-public-navigator", () => {
     expect(nav.distilledPassages.some((p) => p.objectId === "del-bridge-1:R01")).toBe(true);
   });
 
-  it("drops out-of-corpus historical question_time_intervals and invokes Map convergence when >10 passages are packed", async () => {
+  it("drops out-of-corpus historical question_time_intervals and fast-paths <=54 packed passages without redundant Map calls", async () => {
     const makeItem = (idx: number, text: string) => ({
       kind: "source_passage",
       rank: idx,
@@ -295,7 +295,7 @@ describe("qa-public-navigator", () => {
           identity_sort: "weekday_slot"
         });
       }
-      return JSON.stringify({ hits: [{ handle: "B12", quote: "Started a Wednesday yoga class after work.", reason: "weekly fitness class" }] });
+      return JSON.stringify({ observations: [] });
     });
 
     const nav = await runPublicQaNavigation({
@@ -307,7 +307,8 @@ describe("qa-public-navigator", () => {
     });
 
     expect(recallCalls.every((c) => c.query_coordinates === undefined)).toBe(true);
-    expect(nav.mapInvoked).toBe(true);
-    expect(nav.pinnedExcerpts.some((line) => line.includes("Wednesday yoga class"))).toBe(true);
+    expect(nav.mapInvoked).toBe(false);
+    expect(nav.distilledPassages).toHaveLength(12);
+    expect(nav.distilledPassages.some((p) => p.content.includes("Wednesday yoga class"))).toBe(true);
   });
 });

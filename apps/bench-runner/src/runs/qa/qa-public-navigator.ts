@@ -445,11 +445,11 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds: collectAdmittedObjectKeys(effectiveTaskEvidence),
     ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-    maxPackedPassages: 60, passageCharBudget: 24_000
+    maxPackedPassages: 54, passageCharBudget: 36_000
   });
-  const converged = packed.passages.length > 10
-    ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
-    : { candidates: packed.passages, pinnedExcerpts: [], mapInvoked: false };
+  const converged = await convergeQaCandidates({
+    delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat
+  });
   const distilledPassages = converged.mapInvoked ? retainNonDestructivePassages(converged.candidates, packed.passages) : [...packed.passages];
 
   return {
