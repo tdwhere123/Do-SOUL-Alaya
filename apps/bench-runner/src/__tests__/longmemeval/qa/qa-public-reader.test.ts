@@ -1518,5 +1518,84 @@ describe("chunked map-reduce reader", () => {
     );
     expect(sharedPolarHolders).toBe("Cannot confirm sole attribution.");
     expect(sharedPolarHolders).not.toMatch(/^No\b/u);
+
+    // 10. Unfiltered "User" in attested_holders prevents polar override when queried_person is "User"
+    const userPolarHolders = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "painted the sunset canvas",
+          is_polar_yes_no: true,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: false,
+          queried_person: "User",
+          attested_holders: ["User", "Elena"],
+          utterance_kind: "asserted_state_or_action",
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Cannot confirm sole attribution."
+      }),
+      "Did I paint the sunset canvas?"
+    );
+    expect(userPolarHolders).toBe("Cannot confirm sole attribution.");
+    expect(userPolarHolders).not.toMatch(/^No\b/u);
+
+    // 11. Full-name / leading-given-name holder identity ("Ana García" != "Luis García", "Ana García" == "Ana")
+    const sharedSurnameMismatch = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "traveled to Lisbon",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Ana García",
+          attested_holders: ["Luis García"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Luis García traveled to Lisbon."
+      }),
+      "Where did Ana García travel?"
+    );
+    expect(sharedSurnameMismatch).toContain("do not contain information to answer this question");
+
+    const overwrittenSharedSurname = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "traveled to Lisbon",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Luis García",
+          attested_holders: ["Luis García"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Lisbon."
+      }),
+      "Where did Ana García travel?"
+    );
+    expect(overwrittenSharedSurname).toContain("do not contain information to answer this question");
+
+    const givenNameMatch = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "traveled to Lisbon",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Ana García",
+          attested_holders: ["Ana"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Lisbon."
+      }),
+      "Where did Ana García travel?"
+    );
+    expect(givenNameMatch).toBe("Lisbon.");
   });
 });

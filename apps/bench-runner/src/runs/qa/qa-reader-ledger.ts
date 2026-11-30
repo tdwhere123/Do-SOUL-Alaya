@@ -12,7 +12,7 @@ export const ANSWER_SYSTEM_UNIVERSAL = [
   "1. memory_scan (complete scan first): Inspect EVERY [Memory 1]..[Memory K], [Pinned Verbatim Excerpts], [Member Index], and [Public calculation] from first to last without skipping later blocks. Emit one short <=22-word line per relevant memory (\"M<k> (<recorded>, <delta_days>, holder=<speaker>): <fact/measure/quote>\"), strictly separating User/named-speaker facts from Assistant: suggestions.",
   "2. joins_and_calendar_math: (a) Cross-memory joins: link indirect facts across memories and [Member Index] (work/paper -> venue/organization V + V's submission/event date D -> D; moved from unnamed \"home country\" + named home country -> <Place>). (b) delta_days & capture timestamps: use delta_days for relative offsets from Current date (e.g. \"a week ago\" matches ~7 days before current rather than 12+ days; \"earliest to latest\" sorts strictly by ascending ISO recorded date YYYY-MM-DD, oldest first, newest last, dating each completed trip/episode by the session reporting its completion). Because recorded= is log capture time, when Question names earlier calendar months while recorded= is later, include undated finished works/books unless their text explicitly places them in a non-matching month—never abstain merely because of recorded=. (c) Exact event-to-event intervals & weekend math: for \"how long X had been happening when earlier event E occurred\", compute E_date - X_start_date directly from the two dated events rather than copying a conflicting later self-summary. For relative weekend offsets anchored to date D (using D's weekday from recorded=), Weekend #1 is the first Saturday–Sunday on or immediately after D and Weekend #N is 7*(N-1) days after Weekend #1 (for \"two weekends later\", Weekend #2 = \"the weekend after <D>\"); state BOTH \"the weekend after <D>\" (\"two weekends after <D>\") AND the resolved Saturday–Sunday calendar dates in final_answer.",
   "3. distinct_items: Emit ONE object per distinct atomic item, work/book with measure, recurring weekday activity across all sessions (a later partial reminder never cancels another weekday's class unless explicitly quit), completed trip/hike/road trip, bought or finished project/kit, attended ceremony, pet, recipe, hobby, emotion, or verbatim quote. Set is_assistant_suggestion=true ONLY on Assistant: menu/routine suggestions, and is_unexecuted_plan_or_missed=true ONLY on unexecuted future plans or explicitly missed/skipped events (an updated approximate current milestone like \"close to N now\" / \"up from M\" is is_unexecuted_plan_or_missed=false and supersedes M). Exclude is_assistant_suggestion=true and is_unexecuted_plan_or_missed=true items from counts, sums, and timelines, writing explicit addition (v1 + v2 = Total, 1 + 1 + ... = N). For personalized advice/meal-prep/recommendation questions, NEVER abstain when User preferences/ingredients exist—synthesize MULTIPLE is_assistant_suggestion=false User ingredients, pairings, and habits across memories while avoiding dislikes. For \"What did X say/tell Y...\" speech questions, include ALL distinct encouraging/memorable verbatim quotes from X in final_answer (never drop a selected quote into vague summary).",
-  "4. premise_checks & must_abstain: Set is_third_person_named_subject=true when Question asks about a named third-person individual and copy that exact name from Question into queried_person (NEVER overwrite queried_person with another speaker); record who actually owns/underwent/asserted X in attested_holders. If queried_person only asked another speaker a question or reacted/agreed to another speaker's X (utterance_kind=\"question_or_reaction_to_other\"), or only another person/friend holds X on a non-polar question, set status=\"only_other_person_or_friend\" and must_abstain=true. For conjoined predicates (\"both A and B\"), require one single referent attested for BOTH A and B (a creative escape exploring serious themes that brings joy/fulfillment does NOT cause sadness -> status=\"split_across_referents\" or \"unattested\", must_abstain=true). Polar Yes/No questions (is_polar_yes_no=true): when a singular specific object/item (singular_exclusive_object=true, e.g. \"this <item>\") is exclusively made/owned by another person Y != queried_person, set status=\"exclusive_other_person_counter_evidence\", must_abstain=false, and answer \"No\" naming Y. Set status=\"grounded_inference_for_queried_person\" and must_abstain=false ONLY when queried_person's own attested facts together with timeline continuity entail the answer (such as an item/platform entailed by exclusive compatibility with queried_person's attested usage, or a state resulting from an attested transition with no subsequent reversal in later dated memories); otherwise set status=\"unattested\" and must_abstain=true.",
+  "4. premise_checks & must_abstain: Set is_third_person_named_subject=true when Question asks about a named third-person individual and copy that exact name from Question into queried_person (NEVER overwrite queried_person with another speaker); record who actually owns/underwent/asserted X in attested_holders. If queried_person only asked another speaker a question or reacted/agreed to another speaker's X (utterance_kind=\"question_or_reaction_to_other\"), or only another person/friend holds X on a non-polar question, set status=\"only_other_person_or_friend\" and must_abstain=true. For conjoined predicates (\"both A and B\"), require one single referent attested for BOTH A and B (require explicit support that one single referent satisfies both A and B, never conflating discussing a topic with causing an outcome and never combining A from one referent with B from another -> status=\"split_across_referents\" or \"unattested\", must_abstain=true). Polar Yes/No questions (is_polar_yes_no=true): when a singular specific object/item (singular_exclusive_object=true, e.g. \"this <item>\") is exclusively made/owned by another person Y != queried_person, set status=\"exclusive_other_person_counter_evidence\", must_abstain=false, and answer \"No\" naming Y. Set status=\"grounded_inference_for_queried_person\" and must_abstain=false ONLY when queried_person's own attested facts together with timeline continuity entail the answer (such as an item/platform entailed by exclusive compatibility with queried_person's attested usage, or a state resulting from an attested transition with no subsequent reversal in later dated memories); otherwise set status=\"unattested\" and must_abstain=true.",
   "5. final_answer: Same language as Question, never echoing Question. Include every qualifying item/quote/value+sum/resolved date from distinct_items and joins_and_calendar_math; when must_abstain=true, explicitly state in Question's language that the memories do not contain this information for the queried person or combined condition."
 ].join("\n");
 
@@ -38,52 +38,65 @@ const ANSWER_TEXT_KEYS = [
 const ALPHA_TOKEN_RE = /^\p{L}+$/u;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
 
-function normTokenSet(text: string): ReadonlySet<string> {
-  const out = new Set<string>();
+function normTokenList(text: string): readonly string[] {
+  const out: string[] = [];
   const normalized = text.normalize("NFKC").toLowerCase().replace(/\u03c2/gu, "\u03c3");
   for (const tok of ftsSurfaceTokens(normalized)) {
-    if (tok.text.length >= 2 || HAN_CHAR_RE.test(tok.text)) out.add(tok.text);
+    if (tok.text.length >= 2 || HAN_CHAR_RE.test(tok.text)) out.push(tok.text);
   }
   return out;
 }
 
-function sharesExactToken(a: string, b: string): boolean {
-  const setA = normTokenSet(a);
-  if (setA.size === 0) return false;
-  const setB = normTokenSet(b);
-  for (const tokA of setA) {
-    if (setB.has(tokA)) return true;
+function matchesHolderIdentity(a: string, b: string): boolean {
+  const toksA = normTokenList(a);
+  const toksB = normTokenList(b);
+  if (toksA.length === 0 || toksB.length === 0) return false;
+  if (toksA.length === toksB.length) {
+    const setA = new Set(toksA);
+    const setB = new Set(toksB);
+    return setA.size === setB.size && toksA.every((t) => setB.has(t));
+  }
+  const short = toksA.length < toksB.length ? toksA : toksB;
+  const long = toksA.length < toksB.length ? toksB : toksA;
+  if (short.length === 1) return short[0] === long[0];
+  if (short[0] !== long[0]) return false;
+  let li = 0;
+  for (const st of short) {
+    while (li < long.length && long[li] !== st) li += 1;
+    if (li >= long.length) return false;
+    li += 1;
+  }
+  return true;
+}
+
+function tokenMatchesInQuestion(na: string, qTokens: readonly string[], qSet: ReadonlySet<string>): boolean {
+  if (qSet.has(na)) return true;
+  if (HAN_CHAR_RE.test(na)) {
+    return qTokens.some((qt) => HAN_CHAR_RE.test(qt) && qt.includes(na));
+  }
+  if (!ALPHA_TOKEN_RE.test(na)) return false;
+  const cpA = [...na];
+  if (cpA.length < 5) return false;
+  for (const qt of qTokens) {
+    if (!ALPHA_TOKEN_RE.test(qt)) continue;
+    const cpB = [...qt];
+    if (cpB.length < 5 || Math.abs(cpA.length - cpB.length) > 1) continue;
+    const need = Math.max(cpA.length, cpB.length) - 1;
+    let match = true;
+    for (let i = 0; i < need; i += 1) {
+      if (cpA[i] !== cpB[i]) { match = false; break; }
+    }
+    if (match) return true;
   }
   return false;
 }
 
 function appearsInQuestionSurface(name: string, question: string): boolean {
-  if (sharesExactToken(name, question)) return true;
-  const nameTokens = normTokenSet(name);
-  const qTokens = normTokenSet(question);
-  for (const na of nameTokens) {
-    if (HAN_CHAR_RE.test(na)) {
-      for (const qt of qTokens) {
-        if (HAN_CHAR_RE.test(qt) && qt.includes(na)) return true;
-      }
-      continue;
-    }
-    if (!ALPHA_TOKEN_RE.test(na)) continue;
-    const cpA = [...na];
-    if (cpA.length < 5) continue;
-    for (const qt of qTokens) {
-      if (!ALPHA_TOKEN_RE.test(qt)) continue;
-      const cpB = [...qt];
-      if (cpB.length < 5 || Math.abs(cpA.length - cpB.length) > 1) continue;
-      const need = Math.max(cpA.length, cpB.length) - 1;
-      let match = true;
-      for (let i = 0; i < need; i += 1) {
-        if (cpA[i] !== cpB[i]) { match = false; break; }
-      }
-      if (match) return true;
-    }
-  }
-  return false;
+  const nameTokens = normTokenList(name);
+  if (nameTokens.length === 0) return false;
+  const qTokens = normTokenList(question);
+  const qSet = new Set(qTokens);
+  return nameTokens.every((na) => tokenMatchesInQuestion(na, qTokens, qSet));
 }
 
 function normalizeEchoText(text: string): string {
@@ -125,21 +138,27 @@ function findPolarCounterOverride(checks: readonly Record<string, unknown>[]): s
       check.status === "exclusive_other_person_counter_evidence"
     ) {
       const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
-      const holders = extractHolders(check, true);
-      if (normTokenSet(qp).size === 0 || holders.length === 0 || !holders.every((h) => !sharesExactToken(h, qp))) {
+      const allHolders = extractHolders(check, false);
+      const namedHolders = extractHolders(check, true);
+      if (
+        normTokenList(qp).length === 0 ||
+        allHolders.length === 0 ||
+        namedHolders.length === 0 ||
+        !allHolders.every((h) => !matchesHolderIdentity(h, qp))
+      ) {
         continue;
       }
       const premise = typeof check.queried_premise === "string" ? check.queried_premise.trim() : "";
       return premise.length > 0
-        ? `No — ${holders.join(", ")} (${premise}).`
-        : `No — ${holders.join(", ")}.`;
+        ? `No — ${namedHolders.join(", ")} (${premise}).`
+        : `No — ${namedHolders.join(", ")}.`;
     }
   }
   return undefined;
 }
 
 function shouldForceAbstain(checks: readonly Record<string, unknown>[], question: string | undefined): boolean {
-  const questionTokens = question !== undefined && question.trim().length > 0 ? normTokenSet(question) : undefined;
+  const questionTokens = question !== undefined && question.trim().length > 0 ? normTokenList(question) : undefined;
   const hasAssertedAttested = checks.some(
     (c) =>
       (c.status === "attested_for_queried_person" || c.status === "grounded_inference_for_queried_person") &&
@@ -160,11 +179,11 @@ function shouldForceAbstain(checks: readonly Record<string, unknown>[], question
       const holders = extractHolders(check, true);
       if (holders.length > 0) {
         const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
-        if (normTokenSet(qp).size > 0 && holders.every((h) => !sharesExactToken(h, qp))) return true;
+        if (normTokenList(qp).length > 0 && holders.every((h) => !matchesHolderIdentity(h, qp))) return true;
         if (
           question !== undefined &&
           questionTokens !== undefined &&
-          questionTokens.size > 0 &&
+          questionTokens.length > 0 &&
           !appearsInQuestionSurface(qp, question) &&
           holders.every((h) => !appearsInQuestionSurface(h, question))
         ) {
