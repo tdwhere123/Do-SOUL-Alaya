@@ -61,8 +61,14 @@ export function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-function isCohortItemList(value: unknown): boolean {
-  return Array.isArray(value) || Array.isArray(asObjectRecord(value)?.items);
+function isPreflightIdMetadata(value: unknown): boolean {
+  const rec = asObjectRecord(value);
+  return (
+    rec !== undefined &&
+    !("items" in rec) &&
+    Object.keys(rec).length > 0 &&
+    Object.values(rec).every((v) => Array.isArray(v) && v.every((id) => typeof id === "string" && id.length > 0))
+  );
 }
 
 function resolveCohortKeys(doc: Record<string, unknown>): string[] {
@@ -71,7 +77,7 @@ function resolveCohortKeys(doc: Record<string, unknown>): string[] {
     const value = doc[cohort];
     if (value === undefined) continue;
     // In combined manifests, preflight12 may hold ID metadata ({ lme, locomo, all }) rather than items.
-    if (cohort === "preflight12" && !isCohortItemList(value) && asObjectRecord(value) !== undefined) continue;
+    if (cohort === "preflight12" && isPreflightIdMetadata(value)) continue;
     keys.push(cohort);
   }
   if (doc.items !== undefined) keys.push("items");

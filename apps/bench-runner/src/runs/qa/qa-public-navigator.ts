@@ -20,6 +20,7 @@ import {
 } from "./qa-navigator-pack.js";
 import {
   acquirePublicQaPassages,
+  collectZeroPrefixCoveredRootIds,
   planAdjacentFrontierContinuations,
   type OpenedSlotCoverage,
   type PublicQaAcquisitionResult,
@@ -323,11 +324,7 @@ async function acquireHybridPointers(input: Readonly<{
     directoryOpens += brAcq.stats.directoryOpens;
     shortTurnExpansions += brAcq.stats.shortTurnExpansions;
   }
-  const openedRootIds = new Set<string>(openedSlotRootIds.values());
-  for (const resp of pointerResponses) {
-    const rootId = asPublicRecord(asPublicRecord(resp)?.target)?.root_id;
-    if (typeof rootId === "string" && rootId.length > 0) openedRootIds.add(rootId);
-  }
+  const openedRootIds = collectZeroPrefixCoveredRootIds(pointerResponses, openedSlotRootIds, openedSlotCoverage);
   const remFrontier = MAX_OPEN_POINTER_TOTAL - openPointerAttempts;
   if (remFrontier > 0) {
     for (const frontierArgs of planAdjacentFrontierContinuations(pointerResponses, openedRootIds, Math.min(4, remFrontier))) {

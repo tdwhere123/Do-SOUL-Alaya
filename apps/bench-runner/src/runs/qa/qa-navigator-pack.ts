@@ -8,8 +8,8 @@ import { asPublicRecord } from "./qa-public-recall.js";
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_SPAN_MENU = 24;
 export const TOP_TIER_ANCHOR_PASSAGES = 4;
-export const MAX_DISTILLED_UNION_PASSAGES = 20;
-export const MAX_DISTILLED_UNION_CHARS = 26_000;
+export const MAX_DISTILLED_UNION_PASSAGES = 32;
+export const MAX_DISTILLED_UNION_CHARS = 34_000;
 const MAX_POST_MERGE_PINNED_QUOTES = 14;
 const MAX_POST_MERGE_QUOTE_CHARS = 280;
 
@@ -108,31 +108,52 @@ export function mergeTopAnchorsWithMapHits(
   );
   const isMatched = (c: QaDeliveredCandidate): boolean =>
     matchedCandidates.has(c) || fallbackObjectIds.has(c.objectId);
+  const anchors = allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES);
+  const quotedUnique = new Set<QaDeliveredCandidate>();
+  for (const cand of anchors) if (isMatched(cand)) quotedUnique.add(cand);
+  for (const cand of convergedCandidates) if (isMatched(cand)) quotedUnique.add(cand);
+  let remainingQuotedCount = quotedUnique.size;
+  let remainingQuotedChars = 0;
+  for (const cand of quotedUnique) remainingQuotedChars += cand.content.length;
+
   const kept = new Set<QaDeliveredCandidate>();
   const out: QaDeliveredCandidate[] = [];
   let chars = 0;
-  for (const cand of allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES)) {
-    if (kept.has(cand)) continue;
+  const addCandidate = (cand: QaDeliveredCandidate): void => {
     kept.add(cand);
     out.push(cand);
     chars += cand.content.length;
+    if (quotedUnique.has(cand)) {
+      remainingQuotedCount -= 1;
+      remainingQuotedChars -= cand.content.length;
+    }
+  };
+  for (const cand of anchors) {
+    if (kept.has(cand)) continue;
+    if (isMatched(cand)) {
+      if (out.length < MAX_DISTILLED_UNION_PASSAGES && (out.length === 0 || chars + cand.content.length <= MAX_DISTILLED_UNION_CHARS)) {
+        addCandidate(cand);
+      }
+    } else if (
+      out.length + 1 + remainingQuotedCount <= MAX_DISTILLED_UNION_PASSAGES &&
+      chars + cand.content.length + remainingQuotedChars <= MAX_DISTILLED_UNION_CHARS
+    ) {
+      addCandidate(cand);
+    }
   }
   const quotedConverged = convergedCandidates.filter((c) => !kept.has(c) && isMatched(c));
   const otherConverged = convergedCandidates.filter((c) => !kept.has(c) && !isMatched(c));
   for (const cand of quotedConverged) {
     if (kept.has(cand) || out.length >= MAX_DISTILLED_UNION_PASSAGES) continue;
-    kept.add(cand);
-    out.push(cand);
-    chars += cand.content.length;
+    if (out.length > 0 && chars + cand.content.length > MAX_DISTILLED_UNION_CHARS) continue;
+    addCandidate(cand);
   }
   for (const cand of otherConverged) {
     if (kept.has(cand)) continue;
     if (out.length >= MAX_DISTILLED_UNION_PASSAGES || chars + cand.content.length > MAX_DISTILLED_UNION_CHARS) {
       continue;
     }
-    kept.add(cand);
-    out.push(cand);
-    chars += cand.content.length;
+    addCandidate(cand);
   }
   return out;
 }
@@ -169,8 +190,7 @@ export function buildPostMergePinnedExcerpts(
       const exactContent = bucket.find((entry) => entry.candidate.content === item.candidate!.content);
       if (exactContent !== undefined) return exactContent;
     }
-    const normQuote = item.quote.replace(/\s+/gu, " ").trim().toLowerCase();
-    return bucket.find((entry) => entry.candidate.content.replace(/\s+/gu, " ").toLowerCase().includes(normQuote)) ?? bucket[0];
+    return bucket.find((entry) => extractVerbatimTurnSlice(entry.candidate.content, item.quote) !== undefined);
   };
   const seen = new Set<string>();
   const out: string[] = [];

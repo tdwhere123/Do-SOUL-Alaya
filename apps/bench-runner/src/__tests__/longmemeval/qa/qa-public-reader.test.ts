@@ -15,7 +15,7 @@ import {
   readPublicCalculationDisclosure,
   selectReaderCalculationDisclosure
 } from "../../../runs/qa/qa-answer-context.js";
-import { buildDistilledQaAnswerContext, buildBridgeEntityHint, convergeQaCandidates, parseMapBatchHits } from "../../../runs/qa/qa-chunked-reader.js";
+import { buildDistilledQaAnswerContext, buildBridgeEntityHint, convergeQaCandidates, extractVerbatimTurnSlice, parseMapBatchHits } from "../../../runs/qa/qa-chunked-reader.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 
 function fakeChat(replies: readonly string[]): {
@@ -1164,5 +1164,67 @@ describe("chunked map-reduce reader", () => {
       must_abstain: false,
       final_answer: "4 days a week"
     }))).toBe("4 days a week");
+  });
+
+  it("filters [Pinned Verbatim Excerpts] for zero-included or partially-clipped [Memory k] citations", () => {
+    const receipt = buildQaAnswerContextReceipt(
+      [
+        {
+          objectId: "m1",
+          content: "User: First memory opening clause. ".padEnd(320, "a") + " Tail phrase clipped away.",
+          eventDate: "2023-05-01T10:00:00.000Z"
+        },
+        {
+          objectId: "m2",
+          content: "User: Second memory completely omitted under maxChars budget.",
+          eventDate: "2023-05-02T10:00:00.000Z"
+        }
+      ],
+      {
+        questionDate: "2023-06-01",
+        maxChars: 520,
+        pinnedExcerpts: [
+          "[Memory 1 | speaker=User]: \"First memory opening clause.\"",
+          "[Memory 1 | speaker=User]: \"...Tail phrase clipped away.\"",
+          "[Memory 2 | speaker=User]: \"Second memory completely omitted under maxChars budget.\""
+        ]
+      }
+    );
+    expect(receipt.context.length).toBeLessThanOrEqual(520);
+    expect(receipt.exposures[0]!.includedContentChars).toBeGreaterThan(0);
+    expect(receipt.exposures[0]!.includedContentChars).toBeLessThan(receipt.exposures[0]!.contentChars);
+    expect(receipt.exposures[1]!.includedContentChars).toBe(0);
+    expect(receipt.context).toContain("[Pinned Verbatim Excerpts]");
+    expect(receipt.context).toContain("First memory opening clause.");
+    expect(receipt.context).not.toContain("Tail phrase clipped away.");
+    expect(receipt.context).not.toContain("[Memory 2 |");
+  });
+
+  it("never falls back to segments[0] on non-occurring Map quotes and excludes them from matchedQuotes and pinnedExcerpts", async () => {
+    const twoTurnContent = "User: Turn zero unrelated greeting.\nAssistant: Turn one unrelated reply.";
+    expect(extractVerbatimTurnSlice(twoTurnContent, "nonexistent phrase")).toBeUndefined();
+
+    const chunkParsed = parseMapBatchHits(
+      JSON.stringify({ hits: [{ handle: "B1", quote: "absent phrase", reason: "x" }] }),
+      1,
+      [twoTurnContent]
+    );
+    expect(chunkParsed).toEqual({ status: "valid_hits", localIndices: [0] });
+
+    const passages = Array.from({ length: 10 }, (_, idx) => ({
+      objectId: `p-${idx + 1}`,
+      content: idx === 5 ? twoTurnContent : `User: Neutral log ${idx + 1}`,
+      eventDate: `2023-05-${String(idx + 1).padStart(2, "0")}T10:00:00.000Z`,
+      sourceRank: idx + 1
+    }));
+    const converged = await convergeQaCandidates({
+      delivered: passages,
+      question: "What happened?",
+      questionDate: "2023-06-01",
+      forceMap: true,
+      chat: async () => JSON.stringify({ hits: [{ handle: "B6", quote: "absent phrase", reason: "x" }] })
+    });
+    expect(converged.candidates.some((c) => c.objectId === "p-6")).toBe(true);
+    expect(converged.matchedQuotes).toEqual([]);
   });
 });

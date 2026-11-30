@@ -57,12 +57,7 @@ export interface AcquirePublicQaPassagesInput {
 function surfaceTokens(text: string): ReadonlySet<string> {
   const out = new Set<string>();
   for (const tok of ftsSurfaceTokens(text.normalize("NFKC").toLowerCase())) {
-    if (tok.text.length < 2) continue;
-    out.add(tok.text);
-    if (/^[a-z]{5,}$/u.test(tok.text)) {
-      const stem = tok.text.replace(/(?:ing|ed|es|s)$/u, "");
-      if (stem.length >= 3) out.add(stem);
-    }
+    if (tok.text.length >= 2) out.add(tok.text);
   }
   return out;
 }
@@ -228,6 +223,32 @@ export function parseCleanSourceTarget(rawTarget: unknown): SourceOpenTarget | u
     ...(rec.evidence_object_id == null ? {} : { evidence_object_id: rec.evidence_object_id })
   });
   return parsed.success ? parsed.data : undefined;
+}
+
+/** Identifies root IDs whose byte-0 prefix is already covered by prior pointer opens. */
+export function collectZeroPrefixCoveredRootIds(
+  pointerResponses: readonly unknown[],
+  openedSlotRootIds: ReadonlyMap<string, string>,
+  openedSlotCoverage: ReadonlyMap<string, OpenedSlotCoverage>
+): Set<string> {
+  const covered = new Set<string>();
+  for (const [slotKey, cov] of openedSlotCoverage) {
+    if (!cov.completeFromZero && !cov.intervals.some((iv) => iv.start === 0 && iv.end > 0)) continue;
+    const rootId = openedSlotRootIds.get(slotKey);
+    if (typeof rootId === "string" && rootId.length > 0) covered.add(rootId);
+  }
+  for (const resp of pointerResponses) {
+    const primaryRow = collectOpenPointerRows(resp)[0];
+    const rootId = asPublicRecord(asPublicRecord(resp)?.target)?.root_id ?? asPublicRecord(primaryRow?.target)?.root_id;
+    if (typeof rootId !== "string" || rootId.length === 0 || primaryRow?.payload_available === false) continue;
+    const firstFrag = Array.isArray(primaryRow?.fragments) ? asPublicRecord(primaryRow.fragments[0]) : undefined;
+    if (typeof firstFrag?.start_byte === "number" && firstFrag.start_byte > 0) continue;
+    const span = asPublicRecord(asPublicRecord(primaryRow?.target)?.span) ?? asPublicRecord(asPublicRecord(asPublicRecord(resp)?.content)?.span);
+    const zeroCovered = span === undefined ||
+      (span.content_start === 0 && (span.content_complete === true || (typeof span.content_end === "number" && span.content_end > 0)));
+    if (zeroCovered) covered.add(rootId);
+  }
+  return covered;
 }
 
 /** Plans bounded 2-hop radius-2 frontier continuations over short opened pointer turns (`step === 2`). */

@@ -12,7 +12,8 @@ const ASSISTANT_BOILERPLATE_CAP_CHARS = 18_000;
 const TOP_TIER1_VERBATIM_COUNT = 4;
 const COMPACT_TRIGGER_CHARS = 1_300, COMPACT_HEAD_CHARS = 860, COMPACT_TAIL_CHARS = 300;
 const USER_TURN_VERBATIM_LIMIT = 1_600, USER_TURN_HEAD_CHARS = 1_050, USER_TURN_TAIL_CHARS = 380;
-const ASSISTANT_TURN_VERBATIM_LIMIT = 560, ASSISTANT_TURN_HEAD_CHARS = 380, ASSISTANT_TURN_TAIL_CHARS = 150;
+const LOWER_ASST_LIMIT = 700, LOWER_ASST_HEAD = 460, LOWER_ASST_TAIL = 190;
+const PROTECTED_ASST_LIMIT = 2_600, PROTECTED_ASST_HEAD = 1_850, PROTECTED_ASST_TAIL = 550;
 export interface QaPublicPassage extends QaDeliveredCandidate {
   readonly source_time?: { readonly kind: "known"; readonly at: string } | { readonly kind: "unknown"; readonly reason: string };
   readonly source_disclosure?: unknown;
@@ -234,7 +235,7 @@ function stagePassagesForPacking(
   }
   return { staged, deliveredIntervals };
 }
-function compactMultiTurnSegments(content: string, compactLongUser: boolean): string | undefined {
+function compactMultiTurnSegments(content: string, compactLongUser: boolean, asstLimit: number, asstHead: number, asstTail: number): string | undefined {
   const segments = content.split(SPEAKER_TURN_SPLIT_RE);
   if (segments.length < 2) return undefined;
   return segments.map((segment) => {
@@ -242,14 +243,14 @@ function compactMultiTurnSegments(content: string, compactLongUser: boolean): st
       if (!compactLongUser || segment.length <= USER_TURN_VERBATIM_LIMIT) return segment;
       return `${segment.slice(0, USER_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-USER_TURN_TAIL_CHARS)}`;
     }
-    return segment.length > ASSISTANT_TURN_VERBATIM_LIMIT ? `${segment.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-ASSISTANT_TURN_TAIL_CHARS)}` : segment;
+    return segment.length > asstLimit ? `${segment.slice(0, asstHead)}\n[...]\n${segment.slice(-asstTail)}` : segment;
   }).join("");
 }
-function compactPassageContent(content: string, compactLongUser: boolean): string {
-  const multiTurn = compactMultiTurnSegments(content, compactLongUser);
+function compactPassageContent(content: string, compactLongUser: boolean, asstLimit: number, asstHead: number, asstTail: number): string {
+  const multiTurn = compactMultiTurnSegments(content, compactLongUser, asstLimit, asstHead, asstTail);
   if (multiTurn !== undefined) return multiTurn;
-  if (content.startsWith("Assistant:") && content.length > ASSISTANT_TURN_VERBATIM_LIMIT) {
-    return `${content.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]\n${content.slice(-ASSISTANT_TURN_TAIL_CHARS)}`;
+  if (content.startsWith("Assistant:") && content.length > asstLimit) {
+    return `${content.slice(0, asstHead)}\n[...]\n${content.slice(-asstTail)}`;
   }
   return compactLongUser && content.length > COMPACT_TRIGGER_CHARS
     ? `${content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${content.slice(-COMPACT_TAIL_CHARS)}`
@@ -269,15 +270,15 @@ export function compactLowerTierDistractors(
     const tier = tierByObjectId.get(item.objectId) ?? 2;
     if (tier === 0) { tier0Indices.push(idx); return item; }
     if (tier === 1 && tier1KeptVerbatim < TOP_TIER1_VERBATIM_COUNT) { tier1KeptVerbatim += 1; topTier1Indices.push(idx); return item; }
-    const compacted = compactPassageContent(item.content, overEffectiveCap);
+    const compacted = compactPassageContent(item.content, overEffectiveCap, LOWER_ASST_LIMIT, LOWER_ASST_HEAD, LOWER_ASST_TAIL);
     if (compacted.length >= item.content.length) return item;
     totalChars -= item.content.length - compacted.length;
     return { ...item, content: compacted };
   });
   for (const idx of [...topTier1Indices, ...tier0Indices]) {
     if (totalChars <= effectiveCap) break;
-    const item = result[idx]!, compacted = compactMultiTurnSegments(item.content, false);
-    if (compacted !== undefined && compacted.length < item.content.length) {
+    const item = result[idx]!, compacted = compactPassageContent(item.content, false, PROTECTED_ASST_LIMIT, PROTECTED_ASST_HEAD, PROTECTED_ASST_TAIL);
+    if (compacted.length < item.content.length) {
       totalChars -= item.content.length - compacted.length;
       result[idx] = { ...item, content: compacted };
     }

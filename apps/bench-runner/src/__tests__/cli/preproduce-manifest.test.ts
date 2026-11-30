@@ -15,6 +15,7 @@ import { runCli } from "../../cli/index.js";
 import { openAndHashAdmittedRegularFile } from "../../cli/manifest-qa/items.js";
 import { runPreproduceManifestCommand } from "../../cli/preproduce-manifest/command.js";
 import { copyAdmittedFdToExclusiveTemp } from "../../cli/preproduce-manifest/io.js";
+import { loadManifestForPreproduction } from "../../cli/preproduce-manifest/manifest.js";
 import { materializeDerivedSnapshot } from "../../cli/preproduce-manifest/materialize.js";
 import { chainIdentity } from "../../runs/recall-measurement/contract.js";
 import { hashRegularFileNoFollow } from "../../runs/snapshot/bound-file.js";
@@ -667,5 +668,60 @@ describe("preproduce-manifest CLI", () => {
     const derivedSha = rewritten.lme60[0]!.snapshot_sha256;
     expect(rewritten.lme60[0]!.snapshot_path).toBe(join(outDir, "snapshots", derivedSha, "source-index.sqlite"));
     expect(rewritten.preflight12).toEqual(preflightMeta);
+  });
+
+  it("rejects malformed preflight12.items with VALIDATION and validates/inventories valid preflight12.items", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-preflight12-items-"));
+    roots.push(root);
+    const snap = join(root, "snap.sqlite");
+    const snapSha = await createZeroRelationsSnapshotFixture(snap);
+    const outDir = join(root, "derived-dir");
+    const outManifest = join(root, "manifest_out.json");
+
+    const malformedManifest = join(root, "malformed-preflight.json");
+    writeFileSync(malformedManifest, JSON.stringify({
+      preflight12: { items: "not-an-array" },
+      panel24: [{ question_id: "p1", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS }]
+    }));
+    expect(() => loadManifestForPreproduction(malformedManifest)).toThrowError(
+      expect.objectContaining({ code: "VALIDATION" })
+    );
+    const malformedRes = await runWithCapturedStderr(["--manifest", malformedManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(malformedRes.code).toBe(2);
+    expect(malformedRes.stderr).toContain("not an item list");
+    expect(existsSync(outDir)).toBe(false);
+
+    const nonStringArrayMeta = join(root, "bad-meta-preflight.json");
+    writeFileSync(nonStringArrayMeta, JSON.stringify({
+      preflight12: { lme: [123] },
+      panel24: [{ question_id: "p1", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS }]
+    }));
+    expect(() => loadManifestForPreproduction(nonStringArrayMeta)).toThrowError(
+      expect.objectContaining({ code: "VALIDATION" })
+    );
+
+    const validPreflightItemsManifest = join(root, "valid-preflight-items.json");
+    writeFileSync(validPreflightItemsManifest, JSON.stringify({
+      preflight12: {
+        items: [{ question_id: "pf-1", question: "Rent?", gold_answer: "1450", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS }]
+      }
+    }));
+    const loaded = loadManifestForPreproduction(validPreflightItemsManifest);
+    expect(loaded.cohortKeys).toEqual(["preflight12"]);
+    expect(loaded.items).toHaveLength(1);
+    expect(loaded.items[0]!.questionId).toBe("pf-1");
+
+    const overlapRes = await runWithCapturedStderr(["--manifest", validPreflightItemsManifest, "--out-dir", outDir, "--manifest-out", snap]);
+    expect(overlapRes.code).toBe(2);
+    expect(overlapRes.stderr).toContain("overlaps input path");
+    expect(sha256File(snap)).toBe(snapSha);
+    expect(existsSync(outDir)).toBe(false);
+
+    expect(await runPreproduceManifestCommand(["--manifest", validPreflightItemsManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+    const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      preflight12: { items: Array<{ snapshot_path: string; snapshot_sha256: string }> };
+    };
+    const derivedSha = rewritten.preflight12.items[0]!.snapshot_sha256;
+    expect(rewritten.preflight12.items[0]!.snapshot_path).toBe(join(outDir, "snapshots", derivedSha, "source-index.sqlite"));
   });
 });

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildPostMergePinnedExcerpts } from "../../../runs/qa/qa-navigator-pack.js";
+import {
+  buildPostMergePinnedExcerpts,
+  MAX_DISTILLED_UNION_CHARS,
+  MAX_DISTILLED_UNION_PASSAGES,
+  mergeTopAnchorsWithMapHits
+} from "../../../runs/qa/qa-navigator-pack.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 
 describe("qa-public-navigator", () => {
@@ -461,5 +466,166 @@ describe("qa-public-navigator", () => {
     expect(excerpts[0]).toContain("speaker=Assistant]");
     expect(excerpts[1]).toContain("[Memory 2 |");
     expect(excerpts[1]).toContain("speaker=Marco]");
+
+    // Non-occurring quote across repeated objectId returns [] instead of falling back to bucket[0]
+    expect(buildPostMergePinnedExcerpts(
+      [firstSpan, secondSpan],
+      [{ objectId: "src_shared_doc", quote: "totally absent phrase" }],
+      "2023-05-25T00:00:00.000Z"
+    )).toEqual([]);
+  });
+
+  it("keeps all 18 Map-quoted candidates alongside 4 unquoted anchors within MAX_DISTILLED_UNION_PASSAGES/CHARS", () => {
+    expect(MAX_DISTILLED_UNION_PASSAGES).toBe(32);
+    expect(MAX_DISTILLED_UNION_CHARS).toBe(34_000);
+    const anchors = Array.from({ length: 4 }, (_, i) => ({
+      objectId: `anchor-${i + 1}`,
+      content: `User: Unquoted anchor ${i + 1} `.padEnd(1_500, "a"),
+      sourceRank: i + 1
+    }));
+    const quoted = Array.from({ length: 18 }, (_, i) => ({
+      objectId: `quoted-${i + 1}`,
+      content: `User: Map-quoted candidate ${i + 1} `.padEnd(1_500, "b"),
+      sourceRank: 10 + i
+    }));
+    const allPacked = [...anchors, ...quoted];
+    const matchedQuotes = quoted.map((candidate, i) => ({
+      objectId: candidate.objectId,
+      quote: `Map-quoted candidate ${i + 1}`,
+      candidate
+    }));
+    const merged = mergeTopAnchorsWithMapHits(quoted, allPacked, matchedQuotes);
+    expect(merged).toHaveLength(22);
+    for (const q of quoted) expect(merged).toContain(q);
+    for (const a of anchors) expect(merged).toContain(a);
+
+    // Near char ceiling: unquoted anchors must NOT evict Map-quoted candidates
+    const tightQuoted = Array.from({ length: 18 }, (_, i) => ({
+      objectId: `tight-q-${i + 1}`,
+      content: `User: Tight quote ${i + 1} `.padEnd(1_850, "c"),
+      sourceRank: 10 + i
+    }));
+    const tightAnchors = Array.from({ length: 4 }, (_, i) => ({
+      objectId: `tight-a-${i + 1}`,
+      content: `User: Heavy unquoted anchor ${i + 1} `.padEnd(1_500, "d"),
+      sourceRank: i + 1
+    }));
+    const tightMerged = mergeTopAnchorsWithMapHits(
+      tightQuoted,
+      [...tightAnchors, ...tightQuoted],
+      tightQuoted.map((c, i) => ({ objectId: c.objectId, quote: `Tight quote ${i + 1}`, candidate: c }))
+    );
+    expect(tightMerged.reduce((sum, c) => sum + c.content.length, 0)).toBeLessThanOrEqual(MAX_DISTILLED_UNION_CHARS);
+    for (const q of tightQuoted) expect(tightMerged).toContain(q);
+    expect(tightMerged.filter((c) => c.objectId.startsWith("tight-a-")).length).toBe(0);
+  });
+
+  it("does not suppress step-2 byte-0 frontier opens for roots previously opened only at start_offset 24576", async () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const digestB = `sha256:${"b".repeat(64)}`;
+    const digestC = `sha256:${"c".repeat(64)}`;
+    const initialRecall = {
+      response_view: "passage",
+      delivery_id: "del-cov",
+      items: [
+        {
+          kind: "source_passage",
+          rank: 1,
+          label: "R01",
+          source_time: { kind: "known", at: "2023-05-01T10:00:00.000Z" },
+          payload_available: true,
+          open_at: 24_576,
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:partial-frontier", source_version: "v1", content_digest: digestA },
+          fragments: [{ start_byte: 0, end_byte: 25, text: "User: R01 short intro." }],
+          coverage: { more_after: true, next_offset: 24_576 }
+        },
+        {
+          kind: "source_passage",
+          rank: 2,
+          label: "R02",
+          source_time: { kind: "known", at: "2023-05-01T10:01:00.000Z" },
+          payload_available: true,
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:anchor-short", source_version: "v1", content_digest: digestB },
+          fragments: [{ start_byte: 0, end_byte: 24, text: "User: R02 short turn." }],
+          coverage: { more_after: false, next_offset: null }
+        },
+        {
+          kind: "source_passage",
+          rank: 3,
+          label: "R03",
+          source_time: { kind: "known", at: "2023-05-01T10:02:00.000Z" },
+          payload_available: true,
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:zero-already", source_version: "v1", content_digest: digestC },
+          fragments: [{ start_byte: 0, end_byte: 24, text: "User: R03 short turn." }],
+          coverage: { more_after: false, next_offset: null }
+        }
+      ]
+    };
+
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      if (args.label === "R01") {
+        return {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:partial-frontier", source_version: "v1", content_digest: digestA },
+          content: { content: "Tail opened at 24576", span: { content_start: 24_576, content_end: 24_620, content_complete: false } }
+        };
+      }
+      if (args.label === "R02") {
+        return {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:anchor-short", source_version: "v1", content_digest: digestB },
+          content: { content: "User: R02 short turn.", span: { content_start: 0, content_end: 21, content_complete: true } },
+          adjacent_context: [
+            {
+              relation: "next_round_in_session",
+              step: 2,
+              target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:partial-frontier", source_version: "v1", content_digest: digestA },
+              content: "User: Frontier byte-0 prefix turn.",
+              span: { content_start: 0, content_end: 34, content_complete: false }
+            },
+            {
+              relation: "next_round_in_session",
+              step: 2,
+              target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:zero-already", source_version: "v1", content_digest: digestC },
+              content: "User: Zero already turn.",
+              span: { content_start: 0, content_end: 24, content_complete: true }
+            }
+          ]
+        };
+      }
+      if (args.label === "R03") {
+        return {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:zero-already", source_version: "v1", content_digest: digestC },
+          content: { content: "User: R03 short turn.", span: { content_start: 0, content_end: 21, content_complete: true } }
+        };
+      }
+      const sourceTarget = args.source_target as { root_id?: string };
+      return {
+        object_kind: "source_evidence",
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: sourceTarget?.root_id ?? "unknown", source_version: "v1", content_digest: digestA },
+        content: { content: "User: Frontier byte-0 prefix turn.", span: { content_start: 0, content_end: 34, content_complete: false } }
+      };
+    });
+
+    const chat = vi.fn(async (system: string) => {
+      if (system.includes("bridge_queries")) {
+        return JSON.stringify({ question_time_intervals: [], evidence_conditions: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+      }
+      return JSON.stringify({ observations: [] });
+    });
+
+    await runPublicQaNavigation({
+      question: "What happened at byte 0?",
+      questionDate: "2023-06-01T00:00:00.000Z",
+      chat,
+      runRecall: vi.fn(async () => initialRecall),
+      runOpenPointer
+    });
+
+    const frontierCalls = runOpenPointer.mock.calls
+      .map(([args]) => args as { source_target?: { root_id?: string } })
+      .filter((args) => args.source_target !== undefined);
+    expect(frontierCalls.map((c) => c.source_target?.root_id)).toEqual(["sha256:partial-frontier"]);
   });
 });

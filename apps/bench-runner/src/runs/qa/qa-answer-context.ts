@@ -327,6 +327,34 @@ function appendSection(base: string, section: string): string {
   return section.length === 0 ? base : base.length > 0 ? `${base}\n\n${section}` : section;
 }
 
+function filterPinnedExcerptsForExposures(
+  pinnedExcerpts: readonly string[],
+  nonEmpty: readonly QaDeliveredCandidate[],
+  exposures: readonly QaContextExposure[]
+): string[] {
+  return pinnedExcerpts.filter((line) => {
+    const m = /^(?:-\s*)?\[Memory\s+(\d+)\b/u.exec(line);
+    if (m === null) return true;
+    const idx = Number(m[1]) - 1;
+    if (idx < 0 || idx >= exposures.length) return false;
+    const exp = exposures[idx]!;
+    if (exp.includedContentChars <= 0) return false;
+    if (exp.includedContentChars < exp.contentChars) {
+      const closeBracket = line.indexOf("]");
+      const openQ = line.indexOf('"', Math.max(0, closeBracket));
+      const closeQ = line.lastIndexOf('"');
+      if (openQ >= 0 && closeQ > openQ) {
+        const snippet = line.slice(openQ + 1, closeQ).replace(/^\.{3}|(?:\.{3})$/gu, "").replace(/\s+/gu, " ").trim();
+        if (snippet.length > 0) {
+          const renderedPrefix = nonEmpty[idx]!.content.slice(0, exp.includedContentChars).replace(/\s+/gu, " ");
+          if (!renderedPrefix.includes(snippet)) return false;
+        }
+      }
+    }
+    return true;
+  });
+}
+
 /** Record the exact selected content exposed after applying the prompt cap. */
 export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], extras: QaAnswerContextExtras = {}) {
   const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
@@ -337,8 +365,11 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
   const suffixLen = suffixSection.length > 0 ? suffixSection.length + 2 : 0;
   const reservedOverhead = prefixLen + suffixLen;
   const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
-  const { text, exposures, clipped: passagesClipped } = stitchPassages(delivered, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
-  const combined = appendSection(appendSection(prefixSection, text), suffixSection);
+  const nonEmpty = delivered.filter((item) => item.content.length > 0);
+  const { text, exposures, clipped: passagesClipped } = stitchPassages(nonEmpty, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
+  const validPinnedExcerpts = filterPinnedExcerptsForExposures(extras.pinnedExcerpts ?? [], nonEmpty, exposures);
+  const filteredSuffixSection = appendSection(renderPinnedExcerpts(validPinnedExcerpts), renderMemberIndex(extras.memberIndex ?? []));
+  const combined = appendSection(appendSection(prefixSection, text), filteredSuffixSection);
   const context = combined.slice(0, cap);
   return { context, exposures, clipped: passagesClipped || combined.length > cap };
 }

@@ -193,7 +193,13 @@ export function parseMapBatchHits(rawReply: string, chunkLength: number, chunkCo
       const hitObj = rawHit as Record<string, unknown>, res = resolveHitIndex(hitObj, chunkLength, normChunkContents);
       if (res.kind === "accepted") {
         pushUnique(res.idx);
-        if (typeof hitObj.quote === "string" && hitObj.quote.trim().length > 0) acceptedHits.push({ localIdx: res.idx, quote: hitObj.quote.trim() });
+        const trimmedQuote = typeof hitObj.quote === "string" ? hitObj.quote.trim() : "";
+        if (
+          trimmedQuote.length > 0 &&
+          (chunkContents === undefined || extractVerbatimTurnSlice(chunkContents[res.idx]!, trimmedQuote) !== undefined)
+        ) {
+          acceptedHits.push({ localIdx: res.idx, quote: trimmedQuote });
+        }
       } else if (res.kind === "out_of_batch") outOfBatchCount += 1;
       else invalidHandleCount += 1;
     }
@@ -300,20 +306,18 @@ export function extractVerbatimTurnSlice(content: string, rawQuote: string): { r
   const normQ = normalizeQuoteText(rawQuote);
   const lowers = segments.map((s) => s.replace(/\s+/gu, " ").trim().toLowerCase());
   let segIdx = -1, offset = 0;
-  for (const needle of [normQ, extractQuoteProbe(normQ)]) {
-    if (needle.length === 0) continue;
-    segIdx = lowers.findIndex((s) => s.includes(needle));
-    if (segIdx >= 0) { offset = lowers[segIdx]!.indexOf(needle); break; }
+  if (normQ.length >= 2) {
+    segIdx = lowers.findIndex((s) => s.includes(normQ));
+    if (segIdx >= 0) offset = lowers[segIdx]!.indexOf(normQ);
   }
-  if (segIdx < 0) {
-    segIdx = 0;
-    const toks = [...new Set(normQ.match(/[\p{L}\p{N}]{3,}/gu) ?? [])].filter((t) => t !== "user" && t !== "assistant");
-    let best = 0;
-    lowers.forEach((s, i) => {
-      const pos = toks.map((t) => s.indexOf(t)).filter((p) => p >= 0);
-      if (pos.length > best) { best = pos.length; segIdx = i; offset = Math.min(...pos); }
-    });
+  if (segIdx < 0 && normQ.length >= 14) {
+    const probe = extractQuoteProbe(normQ);
+    if (probe.length >= 12) {
+      segIdx = lowers.findIndex((s) => s.includes(probe));
+      if (segIdx >= 0) offset = lowers[segIdx]!.indexOf(probe);
+    }
   }
+  if (segIdx < 0) return undefined;
   const seg = segments[segIdx]!, segText = seg.replace(/\s+/gu, " ").trim();
   if (segText.length <= 320) return { seg, slice: segText };
   const clamped = Math.min(offset, segText.length), start = Math.max(0, clamped - 120), end = Math.min(segText.length, clamped + 200);

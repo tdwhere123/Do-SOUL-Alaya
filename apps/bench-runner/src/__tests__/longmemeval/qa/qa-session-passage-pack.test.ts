@@ -767,4 +767,46 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(rank5.content).toContain("\n[...]\n");
     expect(rank5.content.length).toBeLessThan(`${longUserWithin1600}\n${longAsst}`.length);
   });
+
+  it("keeps <=700-char lower-rank Assistant turns unclipped and keeps 1800-char protected Assistant turns verbatim above effectiveCap", () => {
+    const asst650 = `Assistant: ${"Concise 650-char background turn. ".repeat(20)}`.slice(0, 650);
+    expect(asst650.length).toBe(650);
+    const asst1800 = `Assistant: ${"Important protected assistant evidence turn. ".repeat(40)}`.slice(0, 1_800);
+    expect(asst1800.length).toBe(1_800);
+    const distractorAsst = `Assistant: ${"Verbose lower-rank assistant essay. ".repeat(45)}`;
+    const results = [
+      makePinnedRow("tier0-asst-1800", asst1800, { sourceId: "host-session:p0:r1", digest: DIGEST_A }),
+      ...Array.from({ length: 4 }, (_, i) =>
+        makePinnedRow(`top4-asst-${i + 1}`, i === 0 ? `User: Ask\n${asst1800}` : `User: Top ${i + 1}`, {
+          sourceId: `host-session:ptop${i + 1}:r1`,
+          digest: DIGEST_B
+        })
+      ),
+      makePinnedRow("rank5-asst-650", `User: Quick question.\n${asst650}`, { sourceId: "host-session:r5:r1", digest: DIGEST_C }),
+      ...Array.from({ length: 12 }, (_, i) =>
+        makePinnedRow(`lower-distractor-${i + 1}`, `User: Filler ${i + 1}.\n${distractorAsst}`, {
+          sourceId: `host-session:ld${i + 1}:r1`,
+          digest: DIGEST_B
+        })
+      )
+    ];
+
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: { results },
+      admittedRootIds: new Set(["tier0-asst-1800"]),
+      workspaceId: "ws-pack",
+      passageCharBudget: 12_000
+    });
+
+    const tier0 = packed.passages.find((p) => p.objectId === "tier0-asst-1800")!;
+    const top1 = packed.passages.find((p) => p.objectId === "top4-asst-1")!;
+    const rank5 = packed.passages.find((p) => p.objectId === "rank5-asst-650")!;
+    const lowerDistractor = packed.passages.find((p) => p.objectId === "lower-distractor-1");
+    expect(tier0.content).toBe(asst1800);
+    expect(top1.content).toBe(`User: Ask\n${asst1800}`);
+    expect(rank5.content).toBe(`User: Quick question.\n${asst650}`);
+    if (lowerDistractor !== undefined) {
+      expect(lowerDistractor.content).toContain("\n[...]\n");
+    }
+  });
 });

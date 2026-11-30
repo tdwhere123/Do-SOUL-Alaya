@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   acquirePublicQaPassages,
+  collectZeroPrefixCoveredRootIds,
   planAdjacentFrontierContinuations,
   planDeterministicOpenPointers
 } from "../../../runs/qa/qa-public-acquisition.js";
@@ -138,7 +139,7 @@ describe("qa-public-acquisition", () => {
     });
   });
 
-  it("rewinds sub-threshold open_at to byte 0 when requested, matches singular/plural stems, and allows preferred in-pool neighbor opens", () => {
+  it("rewinds sub-threshold open_at to byte 0 when requested, matches language-neutral tokens without English stemming, and allows preferred in-pool neighbor opens", () => {
     const recall = {
       response_view: "passage",
       delivery_id: "del-hybrid-2",
@@ -165,13 +166,29 @@ describe("qa-public-acquisition", () => {
           label: "R17",
           line: "I returned from a solo camping trip to Yosemite today.",
           in_pool: false
+        },
+        {
+          kind: "directory_statement",
+          label: "R18",
+          line: "Booked flights for next month.",
+          in_pool: false
         }
       ]
     };
 
+    // "flight" does not stem-match "flights" when scoring is strictly language-neutral
+    const noStemPlanned = planDeterministicOpenPointers(
+      recall,
+      "What is the order of the three trips and flight I took?",
+      8,
+      ["R06"],
+      18_432
+    );
+    expect(noStemPlanned.map((p) => p.args.label)).toEqual(["R01", "R06"]);
+
     const planned = planDeterministicOpenPointers(
       recall,
-      "What is the order of the three trips I took?",
+      "What is the order of the three trip entries to Yosemite I took?",
       8,
       ["R06"],
       18_432
@@ -468,5 +485,46 @@ describe("qa-public-acquisition", () => {
     expect(openedRootIds.has("root-frontier-1")).toBe(true);
     expect(openedRootIds.has("root-frontier-2")).toBe(true);
     expect(openedRootIds.has("root-ignored-from-long")).toBe(false);
+  });
+
+  it("collectZeroPrefixCoveredRootIds marks byte-0 covered roots and keeps offset > 0 or omitted roots uncovered", () => {
+    const covered = collectZeroPrefixCoveredRootIds(
+      [
+        {
+          target: { root_id: "root-offset-only" },
+          content: { content: "tail", span: { content_start: 24_576, content_end: 30_000, content_complete: false } }
+        },
+        {
+          target: { root_id: "root-zero-prefix" },
+          content: { content: "head", span: { content_start: 0, content_end: 200, content_complete: false } }
+        },
+        {
+          response_view: "passage",
+          item: {
+            target: { root_id: "root-frag-offset" },
+            payload_available: true,
+            fragments: [{ start_byte: 24_576, end_byte: 24_620, text: "mid" }]
+          }
+        },
+        {
+          target: { root_id: "root-omitted" },
+          content: { content: "[source payload omitted]", span: { content_start: 0, content_end: 0, content_complete: false } }
+        }
+      ],
+      new Map([
+        ["del:R1", "root-slot-offset"],
+        ["del:R2", "root-slot-zero"]
+      ]),
+      new Map([
+        ["del:R1", { completeFromZero: false, intervals: [{ start: 24_576, end: 25_000 }] }],
+        ["del:R2", { completeFromZero: false, intervals: [{ start: 0, end: 500 }] }]
+      ])
+    );
+    expect(covered.has("root-offset-only")).toBe(false);
+    expect(covered.has("root-frag-offset")).toBe(false);
+    expect(covered.has("root-omitted")).toBe(false);
+    expect(covered.has("root-slot-offset")).toBe(false);
+    expect(covered.has("root-zero-prefix")).toBe(true);
+    expect(covered.has("root-slot-zero")).toBe(true);
   });
 });
