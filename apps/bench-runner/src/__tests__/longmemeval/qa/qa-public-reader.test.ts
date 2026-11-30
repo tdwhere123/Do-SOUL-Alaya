@@ -2076,6 +2076,36 @@ describe("chunked map-reduce reader", () => {
         "Did Marco buy ‘What Dreams May Come’?"
       )
     ).toBe("No — Elena (bought ‘What Dreams May Come’).");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ ...fakePolarCheck[0], queried_premise: "painted this ceramic canvas" }],
+          must_abstain: true,
+          final_answer: "Elena painted it."
+        }),
+        "Did Marco buy this ceramic canvas?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ ...fakePolarCheck[0], queried_premise: "this ceramic canvas" }],
+          must_abstain: true,
+          final_answer: "Elena had it."
+        }),
+        "Did Marco buy this ceramic canvas?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ ...fakePolarCheck[0], queried_premise: "bought this ceramic canvas" }],
+          must_abstain: true,
+          final_answer: "Elena bought it."
+        }),
+        "Did Marco buy this ceramic canvas?"
+      )
+    ).toBe("No — Elena (bought this ceramic canvas).");
 
     // Script-proportion & language-marker selection prevents Han proper nouns from flipping English abstentions and handles Spanish/JA/ZH/record.question_language
     expect(
@@ -2196,6 +2226,27 @@ describe("chunked map-reduce reader", () => {
         "Dove vive Ana?"
       )
     ).toBe("I ricordi forniti non contengono informazioni sufficienti per rispondere a questa domanda su Ana.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ queried_premise: "saw a dove", queried_person: "Ana", status: "unattested" }],
+          must_abstain: true,
+          final_answer: "Unknown",
+          question_language: "en"
+        }),
+        "Where did Ana see a dove?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Ana.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ queried_premise: "saw a dove", queried_person: "Ana", status: "unattested" }],
+          must_abstain: true,
+          final_answer: "Unknown"
+        }),
+        "Where did Ana see a dove?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Ana.");
 
     // Mixed abstention + affirmative second sentence, em-dash, or contrastive clause renders ledger abstention cleanly
     for (const leakedFinalAnswer of [

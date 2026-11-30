@@ -234,9 +234,9 @@ function isEffectivePolarCounter(check: Record<string, unknown>, question: strin
     check.singular_exclusive_object === true && check.status === "exclusive_other_person_counter_evidence";
 }
 const PREMISE_STOPWORDS = new Set([
-  "did", "do", "does", "is", "are", "was", "were", "has", "have", "had", "the", "a", "an", "this", "that", "these", "those",
+  "did", "do", "does", "is", "are", "was", "were", "has", "have", "had", "the", "a", "an", "and", "or", "this", "that", "these", "those",
   "in", "on", "at", "to", "for", "of", "with", "by", "from", "he", "she", "it", "they", "his", "her", "my", "your",
-  "este", "esta", "ese", "esa", "el", "la", "los", "las", "un", "una", "en", "de", "con", "por", "para",
+  "este", "esta", "ese", "esa", "el", "la", "los", "las", "un", "una", "en", "de", "con", "por", "para", "y", "et",
   "吗", "嗎", "吧", "か", "的", "了", "是", "在", "这", "這", "那"
 ]);
 const IRREGULAR_VERB_STEMS: Record<string, string> = {
@@ -276,7 +276,10 @@ const bindingTokensMatch = (a: string, b: string): boolean =>
 function polarPremiseBindsToQuestion(premise: string, qp: string, question: string): boolean {
   const exclude = new Set(normTokenList(qp).map(foldStem));
   const premiseTokens = extractBindingTokens(premise, exclude), questionTokens = extractBindingTokens(question, exclude);
-  if (premiseTokens.length < 2 || premiseTokens.filter((pt) => questionTokens.some((qt) => bindingTokensMatch(pt, qt))).length < 2) return false;
+  if (premiseTokens.length < 2 || !premiseTokens.every((pt) => questionTokens.some((qt) => bindingTokensMatch(pt, qt)))) return false;
+  const coreQuestion = question.normalize("NFKC").replace(/\s+\b(?:when|where|while|before|after|during|for|in|on|at|with|from|cuando|donde|mientras|para|en|con)\b.*$/iu, "");
+  const coreQTokens = extractBindingTokens(coreQuestion, exclude);
+  if (coreQTokens.length < 2 || !coreQTokens.every((qt) => premiseTokens.some((pt) => bindingTokensMatch(pt, qt)))) return false;
   const unquotedQ = stripQuotedSpans(question), normQ = question.normalize("NFKC").replace(/\s+/gu, " ").trim();
   if (unquotedQ.length > 0 && unquotedQ !== normQ) {
     const uqP = extractBindingTokens(stripQuotedSpans(premise), exclude), uqQ = extractBindingTokens(unquotedQ, exclude);
@@ -325,13 +328,21 @@ type AbstentionLang = "en" | "zh" | "ja" | "ko" | "es" | "fr" | "de" | "pt" | "i
 const SUPPORTED_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "zh", "ja", "ko", "es", "fr", "de", "pt", "it"]);
 const CJK_ABSTENTION_LANGS = new Set<AbstentionLang>(["zh", "ja", "ko"]);
 const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", "pt", "it"]);
-const ES_STRICT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|dónde|adónde|cuándo|cómo|cuál(?:es)?|cuánt[oa]s?|está[ns]?|estuvo|tiene[ns]?|hizo|pintó|compró|dijo)(?![\p{L}\p{N}_])/iu;
-const ES_SHARED_VERB_RE = /(?<![\p{L}\p{N}_])viv[eió](?![\p{L}\p{N}_])/iu;
-const FR_MARKER_RE = /(?<![\p{L}\p{N}_])(?:est-ce|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/iu;
-const DE_MARKER_RE = /[äöüß]|(?<![\p{L}\p{N}_])(?:was\s+(?:hat|ist|sind|haben|wurde)|welche[rsnm]?|warum|wann|wie\s+viel|wurde|haben\s+sie|für|über)(?![\p{L}\p{N}_])/iu;
-const PT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:onde|quem|qual|quais|não|são)(?![\p{L}\p{N}_])/iu;
-const IT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:dove|chi|quale|quali|perché)(?![\p{L}\p{N}_])/iu;
-const EN_STRICT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/iu;
+const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
+  ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo|está[ns]?|pintó|compró)(?![\p{L}\p{N}_])/giu, 3],
+  ["es", /(?<![\p{L}\p{N}_])(?:estuvo|tiene[ns]?|hizo|dijo|viv[eió])(?![\p{L}\p{N}_])/giu, 1],
+  ["fr", /(?<![\p{L}\p{N}_])(?:est-ce|où)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 3],
+  ["fr", /(?<![\p{L}\p{N}_])(?:quel(?:le)?s?|quoi|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])/giu, 1],
+  ["de", /[äöüß]/giu, 3],
+  ["de", /(?<![\p{L}\p{N}_])(?:was\s+(?:hat|ist|sind|haben|wurde)|welche[rsnm]?|warum|wann|wie\s+viel|wurde|haben\s+sie)(?![\p{L}\p{N}_])/giu, 1],
+  ["pt", /(?<![\p{L}\p{N}_])(?:não|são)(?![\p{L}\p{N}_])/giu, 3],
+  ["pt", /^\s*onde(?![\p{L}\p{N}_])/giu, 2],
+  ["pt", /(?<![\p{L}\p{N}_])(?:quem|qual|quais)(?![\p{L}\p{N}_])/giu, 1],
+  ["it", /(?<![\p{L}\p{N}_])(?:perché|è)(?![\p{L}\p{N}_])/giu, 3],
+  ["it", /^\s*dove(?![\p{L}\p{N}_])/giu, 2],
+  ["it", /(?<![\p{L}\p{N}_])(?:chi|quale|quali)(?![\p{L}\p{N}_])/giu, 1],
+  ["en", /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
+];
 
 function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {
   const rawRecLang = typeof record?.question_language === "string" ? record.question_language.trim().toLowerCase() : "";
@@ -349,17 +360,17 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   if (kana > 0 && han + kana >= latin) return "ja";
   if (kana === 0 && han > 0 && han >= latin) return "zh";
   if (hangul > 0 && hangul >= latin) return "ko";
-  if (/[¿¡]/u.test(effectiveQ) || ES_STRICT_MARKER_RE.test(effectiveQ)) return "es";
-  if (FR_MARKER_RE.test(effectiveQ)) return "fr";
-  if (DE_MARKER_RE.test(effectiveQ)) return "de";
-  if (PT_MARKER_RE.test(effectiveQ)) return "pt";
-  if (IT_MARKER_RE.test(effectiveQ)) return "it";
-  if (EN_STRICT_MARKER_RE.test(effectiveQ)) return "en";
+  const scores: Record<string, number> = {};
+  for (const [lang, re, weight] of LATIN_MARKER_RULES) {
+    const hits = (effectiveQ.match(re) ?? []).length;
+    if (hits > 0) scores[lang] = (scores[lang] ?? 0) + hits * weight;
+  }
+  const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  if (ranked.length > 0 && ranked[0]![1] > (ranked[1]?.[1] ?? 0)) return ranked[0]![0] as AbstentionLang;
   if (recordLang !== undefined) {
     if (CJK_ABSTENTION_LANGS.has(recordLang) && cjk > 0) return recordLang;
     if (LATIN_ABSTENTION_LANGS.has(recordLang) && latin >= cjk) return recordLang;
   }
-  if (ES_SHARED_VERB_RE.test(effectiveQ)) return "es";
   return "en";
 }
 
