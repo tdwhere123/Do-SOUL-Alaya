@@ -240,7 +240,7 @@ const IRREGULAR_VERB_STEMS: Record<string, string> = {
   lost: "lose", found: "find", held: "hold", taught: "teach", brought: "bring", caught: "catch", sang: "sing", sung: "sing", ran: "run",
   flew: "fly", flown: "fly", went: "go", gone: "go", saw: "see", seen: "see", read: "read", spoke: "speak", spoken: "speak", rode: "ride", ridden: "ride"
 };
-const CJK_OR_WORD_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[\p{L}\p{N}]+/gu;
+const CJK_OR_WORD_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[^\P{L}\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|\p{N}+/gu;
 const foldWord = (tok: string): string => tok.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
 function extractOrderedBindingTokens(text: string): string[] {
   const seq: string[] = [];
@@ -293,10 +293,11 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
   const isCjkSeq = (s: readonly string[]): boolean => s.some((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t)) &&
     s.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t) || /^\d+$/u.test(t));
   if (isCjkSeq(pSeq) && isCjkSeq(coreQSeq)) {
-    const qTitles = [...qWithoutSubject.matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
+    const qTitles = [...normQ.matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
     const pTitles = [...premise.normalize("NFKC").matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
     if ((qTitles.length > 0 || pTitles.length > 0) && (qTitles.length !== pTitles.length || !qTitles.every((t, i) => t === pTitles[i]))) return false;
-    return new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
+    const qNums = coreQSeq.filter((t) => /^\d+$/u.test(t)), pNums = pSeq.filter((t) => /^\d+$/u.test(t));
+    return isOrderedBindingSubseq(qNums, pNums, false, false) && new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
   }
   const allowHeadVerbInflect = !/^\s*["'\u2018\u201c«「『《]/u.test(coreQuestion), allow3sg = /^\s*does\b/iu.test(normQ);
   return isOrderedBindingSubseq(coreQSeq, pSeq, allowHeadVerbInflect, allow3sg) && isOrderedBindingSubseq(pSeq, fullQSeq, allowHeadVerbInflect, allow3sg);
@@ -344,16 +345,16 @@ const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", 
 const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
   ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:por\s+qué|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/giu, 2],
   ["es", /(?<![\p{L}\p{N}_])(?:está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
-  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment\s+(?:(?:est|sont|ont|était|va|vont|vas|allez|fait|faire|font|faut|peut|peuvent|peux|puis|avez|avons|doit|doivent|sait|savent|dire|voir|avoir|être|aller|savoir|marche|fonctionne|me|te|se|lui|leur|y|en|ne|ça|cela|le|la|les|un|une|des|du|au|aux|ce|cet|cette|ces|il|elle|ils|elles|vous|tu|je|nous)(?![\p{L}\p{N}_])|[sjlntdmc]['\u2019](?=\p{L}))|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019](?=\p{L})/giu, 2],
-  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])|(?<=\p{L})(?:-t-(?:il|elle|on)|-(?:je|tu|il|elle|nous|vous|ils|elles))(?![\p{L}\p{N}_])/giu, 1],
+  ["fr", /(?:^|[,;:?!.\u2012-\u2015]|\s[-\u2010\u2011\u2212]\s)\s*comment\s+(?:(?:est|sont|ont|était|va|vont|vas|allez|fait|faire|font|faut|peut|peuvent|peux|puis|avez|avons|doit|doivent|sait|savent|dire|voir|avoir|être|aller|savoir|marche|fonctionne|me|te|se|lui|leur|y|en|ne|ça|cela|le|la|les|un|une|des|du|au|aux|ce|cet|cette|ces|il|elle|ils|elles|vous|tu|je|nous)(?![\p{L}\p{N}_])|[sjlntdmc]['\u2019](?=\p{L}))|(?<![\p{L}\p{N}_])(?:est[-\u2010\u2011]ce|où|pourquoi|quand|quel(?:le)?s?|avez[-\u2010\u2011]vous|a[-\u2010\u2011]t[-\u2010\u2011]il|a[-\u2010\u2011]t[-\u2010\u2011]elle)(?![\p{L}\p{N}_])|\bqu['\u2019](?=\p{L})/giu, 2],
+  ["fr", /(?:^|[,;:?!.\u2012-\u2015]|\s[-\u2010\u2011\u2212]\s)\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])|(?<=\p{L})(?:[-\u2010\u2011]t[-\u2010\u2011](?:il|elle|on)|[-\u2010\u2011](?:je|tu|il|elle|nous|vous|ils|elles))(?![\p{L}\p{N}_])/giu, 1],
   ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|woher|wohin|wieso|weshalb|wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
   ["de", /(?<![\p{L}\p{N}_])(?:wen|wem|wessen|wurde[ns]?|für|über|nicht|keine[nsmr]?|dieses|dieser|diese|ist|sind|hat|haben)(?![\p{L}\p{N}_])/giu, 1],
-  ["pt", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são|qual|quais)(?![\p{L}\p{N}_])/giu, 2],
-  ["pt", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:isso|isto|aquilo|você|foi|tem)(?![\p{L}\p{N}_])/giu, 1],
-  ["it", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:perché|quale|quali)(?![\p{L}\p{N}_])/giu, 2],
-  ["it", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:è|ha|hanno|sono)(?![\p{L}\p{N}_])/giu, 1],
-  ["en", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should)(?![\p{L}\p{N}_])/giu, 2],
-  ["en", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
+  ["pt", /(?:^|[,;:?!.\u2012-\u2015]|\s[-\u2010\u2011\u2212]\s)\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são|qual|quais)(?![\p{L}\p{N}_])/giu, 2],
+  ["pt", /(?:^|[,;:?!.\u2012-\u2015]|\s[-\u2010\u2011\u2212]\s)\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:isso|isto|aquilo|você|foi|tem)(?![\p{L}\p{N}_])/giu, 1],
+  ["it", /(?:^|[,;:?!.\u2012-\u2015]|\s[-\u2010\u2011\u2212]\s)\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:perché|quale|quali)(?![\p{L}\p{N}_])/giu, 2],
+  ["it", /(?:^|[,;:?!.\u2012-\u2015]|\s[-\u2010\u2011\u2212]\s)\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:è|ha|hanno|sono)(?![\p{L}\p{N}_])/giu, 1],
+  ["en", /(?:^|[,;:?!.\u2012-\u2015]|\s[-\u2010\u2011\u2212]\s)\s*(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should)(?![\p{L}\p{N}_])/giu, 2],
+  ["en", /(?:^|[,;:?!.\u2012-\u2015]|\s[-\u2010\u2011\u2212]\s)\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
 ];
 
 function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {

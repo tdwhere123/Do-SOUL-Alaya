@@ -2323,6 +2323,42 @@ describe("chunked map-reduce reader", () => {
         "《春雨》是王写的吗？"
       )
     ).toBe("提供的记忆中没有关于王回答此问题的足够信息。");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "2021年写了《春雨》",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "王",
+            attested_holders: ["李"],
+            status: "exclusive_other_person_counter_evidence"
+          }],
+          must_abstain: true,
+          final_answer: "是李写的。"
+        }),
+        "《春雨》是王在2020年写的吗？"
+      )
+    ).toBe("提供的记忆中没有关于王回答此问题的足够信息。");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "2020年写了《春雨》",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "王",
+            attested_holders: ["李"],
+            status: "exclusive_other_person_counter_evidence"
+          }],
+          must_abstain: true,
+          final_answer: "是李写的。"
+        }),
+        "《春雨》是王在2020年写的吗？"
+      )
+    ).toBe("No — 李 (2020年写了《春雨》).");
 
     // Script-proportion & language-marker selection prevents Han proper nouns from flipping English abstentions and handles Spanish/JA/ZH/record.question_language
     expect(
@@ -2659,6 +2695,24 @@ describe("chunked map-reduce reader", () => {
       extractReaderFinalAnswer(
         JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown" }),
         "Comment as a guest?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Inconnu" }),
+        "Comment as\u2011tu dormi ?"
+      )
+    ).toBe("Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown", question_language: "en" }),
+        "A no\u2011comment policy?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Unknown" }),
+        "A no\u2011comment policy?"
       )
     ).toBe("The provided memories do not contain sufficient information to answer this question.");
 
