@@ -1,4 +1,4 @@
-import { chmodSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AlayaError, compareUtcInstants } from "@do-soul/alaya-protocol";
 import { EventPublisher, RelationAssertionService } from "@do-soul/alaya-core";
@@ -21,7 +21,22 @@ import {
   assertNoSymlinkOrHardLinkTarget,
   ensureContainedPhysicalDirectory
 } from "../manifest-qa/preflight.js";
-import { closeSync } from "node:fs";
+
+export function assertQuiescentSourceSqlite(dbPath: string, label = "snapshot"): void {
+  assertQuiescentMainDb(dbPath);
+  const walEntry = lstatSync(`${dbPath}-wal`, { throwIfNoEntry: false });
+  if (walEntry !== undefined && (walEntry.isSymbolicLink() || !walEntry.isFile())) {
+    throw new AlayaError("CONFLICT", `cannot use non-quiescent ${label}: invalid WAL sidecar (${dbPath}-wal)`);
+  }
+  const journalEntry = lstatSync(`${dbPath}-journal`, { throwIfNoEntry: false });
+  if (journalEntry !== undefined) {
+    throw new AlayaError("CONFLICT", `cannot use non-quiescent ${label}: leftover rollback journal (${dbPath}-journal)`);
+  }
+  const shmEntry = lstatSync(`${dbPath}-shm`, { throwIfNoEntry: false });
+  if (shmEntry !== undefined && (shmEntry.isSymbolicLink() || !shmEntry.isFile())) {
+    throw new AlayaError("CONFLICT", `cannot use non-quiescent ${label}: invalid SHM sidecar (${dbPath}-shm)`);
+  }
+}
 
 export interface SnapshotRelationCounts {
   readonly relation_assertions: number;
@@ -81,7 +96,7 @@ export async function materializeDerivedSnapshot(input: Readonly<{
     closeCachedDatabase(derivedPath);
   }
 
-  assertQuiescentMainDb(derivedPath);
+  assertQuiescentSourceSqlite(derivedPath, "derived snapshot");
   chmodSync(derivedPath, 0o600);
   const derivedSha256 = hashFinalizedSqlite(derivedPath);
   const before = sumCounts(workspaceReceipts.map((entry) => entry.before));

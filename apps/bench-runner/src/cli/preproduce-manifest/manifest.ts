@@ -38,8 +38,7 @@ export interface DerivedPreparationRewrite {
 }
 
 export interface ExpectedPreparationBinding {
-  readonly hasExpectedIdentity?: boolean;
-  readonly expectedIdentity?: unknown;
+  readonly expectedIdentity?: string;
   readonly originalSnapshotPath?: string;
   readonly originalSnapshotSha256?: string;
   readonly workspaceId?: string;
@@ -241,15 +240,19 @@ export function buildExpectedPreparationBinding(
   config: Record<string, unknown>,
   item: ParsedPreproduceItem,
   sourceIndex: Record<string, unknown>,
-  openedSnapshotSha256: string
+  openedSnapshotSha256: string,
+  resolvedWorkspaceId?: string
 ): ExpectedPreparationBinding {
-  const hasExpectedIdentity =
-    Object.hasOwn(sourceIndex, "preparation_identity") && sourceIndex.preparation_identity !== undefined;
+  if (
+    typeof sourceIndex.preparation_identity !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(sourceIndex.preparation_identity)
+  ) {
+    throw new AlayaError("VALIDATION", "source_index with preparation_path requires a valid 64-hex preparation_identity");
+  }
   const originalSnapshotPath = asNonEmptyString(config.snapshot_path) ?? item.snapshotPath;
-  const workspaceId = asNonEmptyString(config.workspace_id) ?? item.workspaceId;
+  const workspaceId = asNonEmptyString(config.workspace_id) ?? item.workspaceId ?? resolvedWorkspaceId;
   return {
-    hasExpectedIdentity,
-    ...(hasExpectedIdentity ? { expectedIdentity: sourceIndex.preparation_identity } : {}),
+    expectedIdentity: sourceIndex.preparation_identity,
     originalSnapshotPath,
     originalSnapshotSha256: openedSnapshotSha256,
     ...(workspaceId === undefined ? {} : { workspaceId })
@@ -258,8 +261,11 @@ export function buildExpectedPreparationBinding(
 
 export function parseAndVerifyPreparationEnvelope(
   rawText: string,
-  binding: ExpectedPreparationBinding = {}
+  binding: ExpectedPreparationBinding
 ): Record<string, unknown> {
+  if (typeof binding.expectedIdentity !== "string" || !/^[0-9a-f]{64}$/u.test(binding.expectedIdentity)) {
+    throw new AlayaError("VALIDATION", "source_index with preparation_path requires a valid 64-hex preparation_identity");
+  }
   const envelope = asObjectRecord(JSON.parse(rawText));
   if (
     envelope === undefined ||
@@ -277,7 +283,7 @@ export function parseAndVerifyPreparationEnvelope(
   if (actualIdentity !== envelope.identity) {
     throw new AlayaError("CONFLICT", "semantic chain artifact identity mismatch");
   }
-  if (binding.hasExpectedIdentity && actualIdentity !== binding.expectedIdentity) {
+  if (actualIdentity !== binding.expectedIdentity) {
     throw new AlayaError("CONFLICT", "Source preparation receipt changed");
   }
   if (
@@ -347,7 +353,7 @@ export function buildDerivedPreparationEnvelope(
   rawText: string,
   derivedPath: string,
   derivedSha256: string,
-  binding: ExpectedPreparationBinding = {}
+  binding: ExpectedPreparationBinding
 ): Readonly<{ readonly text: string; readonly identity: string }> {
   const payload = parseAndVerifyPreparationEnvelope(rawText, binding);
   const nextPayload = {

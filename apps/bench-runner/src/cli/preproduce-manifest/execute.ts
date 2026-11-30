@@ -10,8 +10,8 @@ import {
   writeSync
 } from "node:fs";
 import { dirname, join } from "node:path";
+import BetterSqlite3 from "better-sqlite3";
 import { AlayaError } from "@do-soul/alaya-protocol";
-import { assertQuiescentMainDb } from "../../runs/snapshot/recall-eval/workspace-slice/slice-snapshot.js";
 import {
   assertNotHeldOut,
   isKernelContainedPath,
@@ -20,6 +20,7 @@ import {
   resolveKernelPath
 } from "../manifest-qa/held-out.js";
 import {
+  assertLiveAdmittedDescriptorPath,
   openAndHashAdmittedRegularFile,
   readAdmittedRegularUtf8File,
   sameStatIdentity,
@@ -49,6 +50,7 @@ import {
   type RewrittenSnapshotTarget
 } from "./manifest.js";
 import {
+  assertQuiescentSourceSqlite,
   materializeDerivedSnapshot,
   type DerivedSnapshotReceipt,
   type MaterializeSnapshotResult
@@ -131,7 +133,7 @@ function admitAndCheckSnapshots(
       openSnapshots.set(key, opened);
       admittedInputDevInos.add(`${opened.dev}:${opened.ino}`);
       validateOutputNonOverlap(boundOutDir, boundManifestOut, [opened.realPath]);
-      assertQuiescentMainDb(opened.realPath);
+      assertQuiescentSourceSqlite(opened.realPath, "snapshot");
       const prefix12 = opened.sha256.slice(0, 12);
       const priorSha = prefixCheck.get(prefix12);
       if (priorSha !== undefined && priorSha !== opened.sha256) {
@@ -144,6 +146,31 @@ function admitAndCheckSnapshots(
   return snapshotShaByKey;
 }
 
+function readSingleWorkspaceIdFromAdmittedSource(
+  opened: OpenAdmittedRegularFile,
+  cache: Map<string, string>
+): string {
+  const cached = cache.get(opened.realPath);
+  if (cached !== undefined) return cached;
+  assertLiveAdmittedDescriptorPath(opened, "snapshot_path", "before workspace read");
+  const db = new BetterSqlite3(opened.realPath, { readonly: true, fileMustExist: true });
+  try {
+    const rows = db.prepare(
+      "SELECT workspace_id FROM workspaces ORDER BY workspace_id ASC"
+    ).all() as Array<{ readonly workspace_id: string }>;
+    if (rows.length !== 1 || typeof rows[0]?.workspace_id !== "string" || rows[0].workspace_id.length === 0) {
+      throw new AlayaError(
+        "VALIDATION",
+        `snapshot must have a unique workspace_id when manifest omits workspace_id (found ${rows.length})`
+      );
+    }
+    cache.set(opened.realPath, rows[0].workspace_id);
+    return rows[0].workspace_id;
+  } finally {
+    db.close();
+  }
+}
+
 function verifyItemPreparations(
   items: readonly ParsedPreproduceItem[],
   openSnapshots: ReadonlyMap<string, OpenAdmittedRegularFile>,
@@ -152,6 +179,7 @@ function verifyItemPreparations(
   admittedInputDevInos: Set<string>
 ): void {
   const prepFileCache = new Map<string, AdmittedPrepFile>();
+  const singleWorkspaceCache = new Map<string, string>();
   for (const item of items) {
     const opened = openSnapshots.get(resolveKernelPath(item.snapshotPath))!;
     for (const cfg of [item.inlineConfig, item.inlineChainConfig, item.chainConfigObject]) {
@@ -161,7 +189,9 @@ function verifyItemPreparations(
       if (sourceIndex === undefined || prepPath === undefined) continue;
       const admitted = readPreparationOnce(prepPath, prepFileCache, admittedInputDevInos);
       validateOutputNonOverlap(boundOutDir, boundManifestOut, [admitted.realPath]);
-      const binding = buildExpectedPreparationBinding(cfg, item, sourceIndex, opened.sha256);
+      const resolvedWorkspaceId = asNonEmptyString(cfg.workspace_id) ?? item.workspaceId ??
+        readSingleWorkspaceIdFromAdmittedSource(opened, singleWorkspaceCache);
+      const binding = buildExpectedPreparationBinding(cfg, item, sourceIndex, opened.sha256, resolvedWorkspaceId);
       const payload = parseAndVerifyPreparationEnvelope(admitted.text, binding);
       for (const nested of [payload.snapshot_path, asObjectRecord(payload.execution)?.cache_root]) {
         if (typeof nested === "string" && nested.length > 0) assertNotHeldOut(nested);
@@ -203,11 +233,19 @@ function assertDirectoryTargetNotSymlink(dirPath: string, label: string): void {
 
 function validateOutputNonOverlap(boundOutDir: string, boundManifestOut: string, inputPaths: readonly string[]): void {
   const snapshotsDir = join(boundOutDir, "snapshots");
+  const configsDir = join(boundOutDir, "configs");
   const receiptPath = join(boundOutDir, "preproduction_receipt.json");
-  assertDerivedTargetSafe(snapshotsDir, "snapshots");
+  assertNotHeldOut(snapshotsDir);
+  assertDirectoryTargetNotSymlink(snapshotsDir, "snapshots");
+  assertNotHeldOut(configsDir);
+  assertDirectoryTargetNotSymlink(configsDir, "configs");
   assertDerivedTargetSafe(receiptPath, "preproduction_receipt.json");
-  if (kernelPathsOverlap(boundManifestOut, snapshotsDir) || kernelPathsOverlap(boundManifestOut, receiptPath)) {
-    throw new AlayaError("CONFLICT", "manifest-out overlaps snapshots directory or preproduction_receipt.json");
+  if (
+    kernelPathsOverlap(boundManifestOut, snapshotsDir) ||
+    kernelPathsOverlap(boundManifestOut, configsDir) ||
+    kernelPathsOverlap(boundManifestOut, receiptPath)
+  ) {
+    throw new AlayaError("CONFLICT", "manifest-out overlaps snapshots directory, configs directory, or preproduction_receipt.json");
   }
   for (const inputPath of inputPaths) {
     assertNotHeldOut(inputPath);
@@ -316,7 +354,7 @@ function rewriteSourceIndexPreparation(
   let rewritten = prepCache.get(cacheKey);
   if (rewritten === undefined) {
     const admitted = readAdmittedRegularUtf8File(sourceIndex.preparation_path, "source_index.preparation_path");
-    const binding = buildExpectedPreparationBinding(ownerConfig, parsed, sourceIndex, sourceSha);
+    const binding = buildExpectedPreparationBinding(ownerConfig, parsed, sourceIndex, sourceSha, target.workspaceId);
     const envelope = buildDerivedPreparationEnvelope(admitted.text, target.derivedPath, target.derivedSha256, binding);
     const derivedPath = join(boundOutDir, "snapshots", target.prefix12, `source-index-preparation-${shortKeyHash(cacheKey)}.json`);
     assertDerivedTargetSafe(derivedPath, "derived preparation");

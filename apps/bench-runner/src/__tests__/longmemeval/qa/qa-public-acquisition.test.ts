@@ -322,4 +322,68 @@ describe("qa-public-acquisition", () => {
       intervals: [{ start: 0, end: 24_576 }]
     });
   });
+
+  it("plans byte-0 prefix recovery alongside open_at >= 24576 continuation and merges both intervals in openedSlotCoverage", async () => {
+    const recall = {
+      response_view: "passage",
+      delivery_id: "del-both",
+      items: [
+        {
+          kind: "source_passage",
+          label: "R04",
+          payload_available: true,
+          fragments: [{ start_byte: 25_000, end_byte: 25_120, text: "x".repeat(120) }],
+          open_at: 30_000,
+          coverage: { more_after: false, next_offset: 0 }
+        }
+      ]
+    };
+    const planned = planDeterministicOpenPointers(recall, "What happened across the whole turn?", 8, [], 18_432);
+    expect(planned).toEqual([
+      {
+        kind: "continue_incomplete",
+        args: { delivery_id: "del-both", label: "R04", start_offset: 0, byte_budget: 24_576, adjacent_turns: 2 }
+      },
+      {
+        kind: "continue_incomplete",
+        args: { delivery_id: "del-both", label: "R04", start_offset: 30_000, byte_budget: 24_576, adjacent_turns: 2 }
+      }
+    ]);
+
+    const acquired = await acquirePublicQaPassages({
+      question: "What happened across the whole turn?",
+      initialRecall: recall,
+      preferZeroStartUnderBytes: 18_432,
+      runOpenPointer: async (args) => {
+        const start = Number(args.start_offset);
+        return {
+          object_kind: "source_evidence",
+          target: {
+            kind: "source_evidence",
+            root_kind: "source_record",
+            root_id: "sha256:opened-both",
+            source_version: "v1",
+            content_digest: `sha256:${"d".repeat(64)}`
+          },
+          content: {
+            content: start === 0 ? "prefix body" : "tail body",
+            span: {
+              content_start: start,
+              content_end: start === 0 ? 24_576 : 36_000,
+              content_complete: false
+            }
+          }
+        };
+      }
+    });
+    expect(acquired.stats.incompleteContinuations).toBe(2);
+    expect(acquired.stats.shortTurnExpansions).toBe(0);
+    expect(acquired.openedSlotCoverage.get("del-both:R04")).toEqual({
+      completeFromZero: false,
+      intervals: [
+        { start: 0, end: 24_576 },
+        { start: 30_000, end: 36_000 }
+      ]
+    });
+  });
 });

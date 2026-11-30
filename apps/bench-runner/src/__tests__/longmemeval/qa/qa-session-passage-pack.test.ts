@@ -685,4 +685,52 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       }]
     })).not.toThrow();
   });
+
+  it("keeps same-day passages with generic speaker 'user' and named dialogue speakers or continuity session aliases", () => {
+    const shared = "We visited the museum together after lunch.";
+    const longer = `${shared}\nThen we walked along the river.`;
+    const namedWithUserSpeaker = packDeliveredPassagesForReader({
+      finalRecall: {
+        results: [
+          {
+            object_id: "mem-caroline",
+            object_kind: "memory_entry",
+            speaker: "user",
+            content_preview: `User: Caroline: ${shared}`,
+            source_time: { kind: "known", at: "2023-07-12T10:00:00.000Z" }
+          },
+          {
+            object_id: "mem-melanie",
+            object_kind: "memory_entry",
+            speaker: "user",
+            content_preview: `User: Melanie: ${longer}`,
+            source_time: { kind: "known", at: "2023-07-12T11:00:00.000Z" }
+          }
+        ]
+      }
+    });
+    expect(namedWithUserSpeaker.passages.map((p) => p.objectId).sort()).toEqual(["mem-caroline", "mem-melanie"]);
+
+    const continuityAliases = packDeliveredPassagesForReader({
+      finalRecall: {
+        results: [
+          {
+            object_id: "mem-s1",
+            object_kind: "memory_entry",
+            source_id: "del:S1",
+            content_preview: shared,
+            source_time: { kind: "known", at: "2023-07-12T10:00:00.000Z" }
+          },
+          {
+            object_id: "mem-s2",
+            object_kind: "memory_entry",
+            source_id: "del:S2",
+            content_preview: longer,
+            source_time: { kind: "known", at: "2023-07-12T11:00:00.000Z" }
+          }
+        ]
+      }
+    });
+    expect(continuityAliases.passages.map((p) => p.objectId).sort()).toEqual(["mem-s1", "mem-s2"]);
+  });
 });

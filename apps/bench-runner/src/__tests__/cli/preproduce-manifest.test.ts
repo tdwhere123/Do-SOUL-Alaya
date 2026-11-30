@@ -388,4 +388,68 @@ describe("preproduce-manifest CLI", () => {
     expect(derivedPrep.identity).toBe(chainIdentity(derivedPrep.payload));
     expect(derivedPrep.payload).toMatchObject({ snapshot_path: itemOut.snapshot_path, snapshot_sha256: itemOut.snapshot_sha256, workspace_id: WS });
   });
+
+  it("requires preparation_identity, verifies DB-resolved workspace_id when omitted, rejects -journal, and allows safe out-dir retry", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-p2-guards-"));
+    roots.push(root);
+    const snap = join(root, "snap.sqlite");
+    const snapSha = await createZeroRelationsSnapshotFixture(snap);
+    const outDir = join(root, "retryable-out");
+    const outManifest = join(root, "retryable-manifest.json");
+
+    const prepPayload = { contract: "semantic-chain-source-preparation-v1", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS };
+    const prepIdentity = chainIdentity(prepPayload);
+    const prepPath = join(root, "prep.json");
+    writeFileSync(prepPath, JSON.stringify({ identity: prepIdentity, payload: prepPayload }));
+
+    const missingIdentityManifest = join(root, "missing-id-manifest.json");
+    writeFileSync(missingIdentityManifest, JSON.stringify({
+      panel24: [{
+        question_id: "q-missing-id", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS,
+        config: { snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS, source_index: { preparation_path: prepPath } }
+      }]
+    }));
+    const resMissingId = await runWithCapturedStderr(["--manifest", missingIdentityManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(resMissingId.code).toBe(2);
+    expect(resMissingId.stderr).toContain("preparation_identity");
+    expect(existsSync(outDir)).toBe(false);
+
+    const mismatchedWsPrep = { contract: "semantic-chain-source-preparation-v1", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: "other-ws" };
+    const mismatchedWsPrepPath = join(root, "wrong-ws-prep.json");
+    writeFileSync(mismatchedWsPrepPath, JSON.stringify({ identity: chainIdentity(mismatchedWsPrep), payload: mismatchedWsPrep }));
+    const omittedWsManifest = join(root, "omitted-ws-manifest.json");
+    writeFileSync(omittedWsManifest, JSON.stringify({
+      panel24: [{
+        question_id: "q-omitted-ws", snapshot_path: snap, snapshot_sha256: snapSha,
+        config: {
+          snapshot_path: snap, snapshot_sha256: snapSha,
+          source_index: { preparation_path: mismatchedWsPrepPath, preparation_identity: chainIdentity(mismatchedWsPrep) }
+        }
+      }]
+    }));
+    const resWrongWs = await runWithCapturedStderr(["--manifest", omittedWsManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(resWrongWs.code).toBe(2);
+    expect(resWrongWs.stderr).toContain("does not bind the sealed active generation");
+    expect(existsSync(outDir)).toBe(false);
+
+    const validManifest = join(root, "valid-manifest.json");
+    writeFileSync(validManifest, JSON.stringify({
+      panel24: [{
+        question_id: "q-valid", snapshot_path: snap, snapshot_sha256: snapSha,
+        config: { snapshot_path: snap, snapshot_sha256: snapSha, source_index: { preparation_path: prepPath, preparation_identity: prepIdentity } }
+      }]
+    }));
+    writeFileSync(`${snap}-journal`, "");
+    const resJournal = await runWithCapturedStderr(["--manifest", validManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
+    expect(resJournal.code).toBe(2);
+    expect(resJournal.stderr).toContain("leftover rollback journal");
+    expect(existsSync(outDir)).toBe(false);
+    rmSync(`${snap}-journal`);
+
+    mkdirSync(join(outDir, "snapshots"), { recursive: true });
+    expect(await runPreproduceManifestCommand(["--manifest", validManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+    expect(await runPreproduceManifestCommand(["--manifest", validManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+    expect(existsSync(join(outDir, "preproduction_receipt.json"))).toBe(true);
+    expect(existsSync(outManifest)).toBe(true);
+  });
 });

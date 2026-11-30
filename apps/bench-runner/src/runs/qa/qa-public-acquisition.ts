@@ -6,6 +6,7 @@ import {
   collectPublicRecallRows,
   publicRecallContentText
 } from "./qa-public-recall.js";
+import { coalesceIntervals } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const SHORT_TURN_MAX_UTF8_BYTES = 600;
@@ -77,7 +78,7 @@ function validLabel(value: unknown): string | undefined {
   return typeof value === "string" && RECALL_LABEL_RE.test(value) ? value : undefined;
 }
 
-function continuationStartOffset(row: Record<string, unknown>, preferZeroStartUnderBytes: number): number | undefined {
+function continuationStartOffsets(row: Record<string, unknown>, preferZeroStartUnderBytes: number): readonly number[] {
   const openAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0
     ? row.open_at
     : undefined;
@@ -97,12 +98,16 @@ function continuationStartOffset(row: Record<string, unknown>, preferZeroStartUn
   const firstFragStart = typeof firstFrag?.start_byte === "number" && Number.isSafeInteger(firstFrag.start_byte) && firstFrag.start_byte > 0
     ? firstFrag.start_byte
     : undefined;
-  if (openAt === undefined && fallbackOffset === undefined) {
-    return firstFragStart !== undefined && firstFragStart > 0 ? 0 : undefined;
+  const missingPrefix =
+    row.payload_available === false ||
+    nextOffset === 0 ||
+    (firstFragStart !== undefined && firstFragStart > 0);
+  if (missingPrefix) {
+    return openAt !== undefined && openAt >= CONTINUATION_BYTE_BUDGET ? [0, openAt] : [0];
   }
   const rawOffset = openAt ?? fallbackOffset;
-  if (rawOffset === undefined || !Number.isSafeInteger(rawOffset) || rawOffset < 0) return undefined;
-  return preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset;
+  if (rawOffset === undefined || !Number.isSafeInteger(rawOffset) || rawOffset < 0) return [];
+  return [preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset];
 }
 
 function collectIncompleteContinuations(
@@ -115,12 +120,14 @@ function collectIncompleteContinuations(
   for (const [index, row] of rows.entries()) {
     const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
     if (usedLabels.has(label)) continue;
-    const startOffset = continuationStartOffset(row, preferZeroStartUnderBytes);
-    if (startOffset === undefined) continue;
+    const offsets = continuationStartOffsets(row, preferZeroStartUnderBytes);
+    if (offsets.length === 0) continue;
     const hasOpenAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0;
-    candidates.push({ label, startOffset, hasOpenAt, rank: index });
+    for (const startOffset of offsets) {
+      candidates.push({ label, startOffset, hasOpenAt, rank: index });
+    }
   }
-  candidates.sort((a, b) => Number(b.hasOpenAt) - Number(a.hasOpenAt) || a.rank - b.rank);
+  candidates.sort((a, b) => Number(b.hasOpenAt) - Number(a.hasOpenAt) || a.rank - b.rank || a.startOffset - b.startOffset);
   const out: PlannedOpenPointerCall[] = [];
   for (const cand of candidates.slice(0, MAX_INCOMPLETE_CONTINUATIONS)) {
     usedLabels.add(cand.label);
@@ -303,15 +310,16 @@ function recordOpenedPointerSlot(
   const primaryRow = collectOpenPointerRows(response)[0];
   const rootId = asPublicRecord(asPublicRecord(response)?.target)?.root_id ?? asPublicRecord(primaryRow?.target)?.root_id;
   if (typeof rootId === "string" && rootId.length > 0) openedSlotRootIds.set(slotKey, rootId);
-  const startOffset = typeof args.start_offset === "number" ? args.start_offset : 0;
-  if (startOffset !== 0 || typeof rootId !== "string" || rootId.length === 0 || primaryRow?.payload_available !== true) return;
+  if (typeof rootId !== "string" || rootId.length === 0 || primaryRow?.payload_available !== true) return;
   const span = asPublicRecord(asPublicRecord(primaryRow.target)?.span) ?? asPublicRecord(asPublicRecord(asPublicRecord(response)?.content)?.span);
   const start = typeof span?.content_start === "number" && Number.isSafeInteger(span.content_start) && span.content_start >= 0 ? span.content_start : undefined;
   const end = typeof span?.content_end === "number" && Number.isSafeInteger(span.content_end) && start !== undefined && span.content_end >= start ? span.content_end : undefined;
-  const completeFromZero = span?.content_complete === true && start === 0;
+  const existing = openedSlotCoverage.get(slotKey);
+  const completeFromZero = (existing?.completeFromZero ?? false) || (span?.content_complete === true && start === 0);
+  const nextInterval = start !== undefined && end !== undefined && end > start ? [{ start, end }] : [];
   openedSlotCoverage.set(slotKey, {
     completeFromZero,
-    intervals: start !== undefined && end !== undefined && end > start ? [{ start, end }] : []
+    intervals: coalesceIntervals([...(existing?.intervals ?? []), ...nextInterval])
   });
   if (completeFromZero) openedSlotKeys.add(slotKey);
 }

@@ -1,8 +1,6 @@
-import {
-  SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema, decodePageSourceDisclosure,
-  normalizeObservationInstantToUtc, sourceDisclosure, type PhysicalByteInterval, type SourceDisclosure
-} from "@do-soul/alaya-protocol";
+import { SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema, decodePageSourceDisclosure, normalizeObservationInstantToUtc, sourceDisclosure, type PhysicalByteInterval, type SourceDisclosure } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
+import { resolveDialogueSpeaker } from "./qa-answer-context.js";
 import { asPublicRecord, collectResponseRows, extractVerifiableRowFragments, sourceTargetOf, toQaPublicPassage, verifiableRowIntervals } from "./qa-public-recall.js";
 
 const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
@@ -102,11 +100,15 @@ function sameTurnOrDate(a: StagedPassageEntry, b: StagedPassageEntry): boolean {
   if (a.sessionPrefix !== undefined && b.sessionPrefix !== undefined && a.turnIndex !== undefined && b.turnIndex !== undefined) {
     return a.sessionPrefix === b.sessionPrefix && a.turnIndex === b.turnIndex;
   }
-  if (a.sessionPrefix !== undefined && b.sessionPrefix !== undefined && a.sessionPrefix !== b.sessionPrefix) return false;
-  const speakerOf = (e: StagedPassageEntry): string | undefined =>
-    e.candidate.speaker?.trim().toLowerCase() ||
-    /^(?:User:\s*)?([A-Za-z][A-Za-z0-9 _-]{0,30}):\s/u.exec(e.candidate.content)?.[1]?.trim().toLowerCase() ||
-    undefined;
+  const sessA = a.sessionPrefix ?? (typeof a.candidate.sessionId === "string" && a.candidate.sessionId.trim().length > 0 ? a.candidate.sessionId.trim() : undefined);
+  const sessB = b.sessionPrefix ?? (typeof b.candidate.sessionId === "string" && b.candidate.sessionId.trim().length > 0 ? b.candidate.sessionId.trim() : undefined);
+  if (sessA !== undefined && sessB !== undefined && sessA !== sessB) return false;
+  const speakerOf = (e: StagedPassageEntry): string | undefined => {
+    const resolved = resolveDialogueSpeaker(e.candidate)?.trim().toLowerCase();
+    return resolved !== undefined && resolved !== "user"
+      ? resolved
+      : /^(?:User:\s*)?([A-Za-z][A-Za-z0-9 _-]{0,30}):\s/u.exec(e.candidate.content)?.[1]?.trim().toLowerCase() ?? resolved;
+  };
   const speakerA = speakerOf(a), speakerB = speakerOf(b);
   if (speakerA !== undefined && speakerB !== undefined && speakerA !== speakerB) return false;
   const dayA = /\d{4}-\d{2}-\d{2}/u.exec(a.candidate.eventDate ?? "")?.[0];
@@ -484,15 +486,14 @@ function trimUnpinnedOpenedCoverage(
 }
 const isIntervalCovered = (covered: readonly { start: number; end: number }[], iv: { start: number; end: number }): boolean =>
   covered.some((c) => c.start <= iv.start && iv.end <= c.end);
-
-function coalesceIntervals(intervals: { start: number; end: number }[]): { start: number; end: number }[] {
-  if (intervals.length <= 1) return intervals;
+export function coalesceIntervals(intervals: readonly { start: number; end: number }[]): { start: number; end: number }[] {
+  if (intervals.length <= 1) return intervals.map((iv) => ({ ...iv }));
   const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
-  const out: { start: number; end: number }[] = [sorted[0]!];
+  const out: { start: number; end: number }[] = [{ ...sorted[0]! }];
   for (const curr of sorted.slice(1)) {
     const last = out[out.length - 1]!;
     if (curr.start <= last.end) last.end = Math.max(last.end, curr.end);
-    else out.push({ start: curr.start, end: curr.end });
+    else out.push({ ...curr });
   }
   return out;
 }

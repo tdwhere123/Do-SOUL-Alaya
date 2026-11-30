@@ -47,7 +47,7 @@ export function parseUtcCalendarDayMs(raw: string | undefined): number | undefin
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? ms : undefined;
 }
 
-function resolveDialogueSpeaker(candidate: QaDeliveredCandidate): string | undefined {
+export function resolveDialogueSpeaker(candidate: QaDeliveredCandidate): string | undefined {
   const rawSpeaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0 ? candidate.speaker.trim() : undefined;
   if (rawSpeaker === undefined || rawSpeaker.toLowerCase() === "user") {
     const match = DIALOGUE_SPEAKER_RE.exec(candidate.content);
