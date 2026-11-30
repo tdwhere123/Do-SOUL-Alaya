@@ -9,8 +9,8 @@ import {
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const SHORT_TURN_MAX_UTF8_BYTES = 600;
 const CONTINUATION_BYTE_BUDGET = 24_576;
-const DEFAULT_MAX_OPEN_POINTER_CALLS = 8;
-const MAX_INCOMPLETE_CONTINUATIONS = 4;
+const DEFAULT_MAX_OPEN_POINTER_CALLS = 10;
+const MAX_INCOMPLETE_CONTINUATIONS = 6;
 const MAX_DIRECTORY_OPENS = 4;
 const MAX_SHORT_TURN_ADJACENT = 3;
 
@@ -31,6 +31,8 @@ export interface PublicQaAcquisitionStats {
 export interface PublicQaAcquisitionResult {
   readonly finalRecall: unknown;
   readonly pointerResponses: readonly unknown[];
+  readonly openedSlotKeys: ReadonlySet<string>;
+  readonly openedSlotRootIds: ReadonlyMap<string, string>;
   readonly stats: PublicQaAcquisitionStats;
 }
 
@@ -90,7 +92,11 @@ function collectIncompleteContinuations(
         : targetSpan?.content_complete === false && typeof targetSpan.content_end === "number"
           ? targetSpan.content_end
           : undefined;
-    const rawOffset = openAt ?? fallbackOffset;
+    const firstFrag = Array.isArray(row.fragments) ? asPublicRecord(row.fragments[0]) : undefined;
+    const firstFragStart = typeof firstFrag?.start_byte === "number" && Number.isSafeInteger(firstFrag.start_byte) && firstFrag.start_byte > 0
+      ? firstFrag.start_byte
+      : undefined;
+    const rawOffset = openAt ?? fallbackOffset ?? firstFragStart;
     if (rawOffset === undefined || !Number.isSafeInteger(rawOffset) || rawOffset < 0) continue;
     const startOffset = preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset;
     candidates.push({ label, startOffset, hasOpenAt: openAt !== undefined, rank: index });
@@ -228,6 +234,8 @@ export async function acquirePublicQaPassages(
         input.preferZeroStartUnderBytes ?? 0
       );
   const pointerResponses: unknown[] = [];
+  const openedSlotKeys = new Set<string>();
+  const openedSlotRootIds = new Map<string, string>();
   let openPointerFailures = 0;
   let incompleteContinuations = 0;
   let directoryOpens = 0;
@@ -236,6 +244,7 @@ export async function acquirePublicQaPassages(
     try {
       const response = await input.runOpenPointer!(step.args);
       pointerResponses.push(response);
+      recordOpenedPointerSlot(step.args, response, openedSlotKeys, openedSlotRootIds);
       if (step.kind === "continue_incomplete") incompleteContinuations += 1;
       else if (step.kind === "open_directory") directoryOpens += 1;
       else shortTurnExpansions += 1;
@@ -246,6 +255,8 @@ export async function acquirePublicQaPassages(
   return {
     finalRecall: input.initialRecall,
     pointerResponses,
+    openedSlotKeys,
+    openedSlotRootIds,
     stats: {
       openPointerAttempts: planned.length,
       openPointerCalls: pointerResponses.length,
@@ -255,4 +266,19 @@ export async function acquirePublicQaPassages(
       shortTurnExpansions
     }
   };
+}
+
+function recordOpenedPointerSlot(
+  args: Record<string, unknown>,
+  response: unknown,
+  openedSlotKeys: Set<string>,
+  openedSlotRootIds: Map<string, string>
+): void {
+  const deliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
+  const label = typeof args.label === "string" ? args.label : undefined;
+  if (deliveryId === undefined || label === undefined || label.length === 0) return;
+  const slotKey = `${deliveryId}:${label}`;
+  openedSlotKeys.add(slotKey);
+  const rootId = asPublicRecord(asPublicRecord(response)?.target)?.root_id;
+  if (typeof rootId === "string" && rootId.length > 0) openedSlotRootIds.set(slotKey, rootId);
 }

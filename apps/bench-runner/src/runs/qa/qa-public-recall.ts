@@ -84,16 +84,18 @@ export function collectPublicRecallRows(recall: unknown): readonly Record<string
   if (record === undefined) return [];
   const sharedDisclosure = asPublicRecord(asPublicRecord(record.shared_qualifiers)?.source_disclosure);
   const deliveryId = typeof record.delivery_id === "string" && record.delivery_id.length > 0 ? record.delivery_id : undefined;
-  const items = collectPassageRows(record.items, sharedDisclosure, deliveryId);
-  if (items.length > 0) return items;
-  const passage = collectPassageRows(record.passage, sharedDisclosure, deliveryId);
-  if (passage.length > 0) return passage;
-  const results = collectRecordArray(record.results).map((row) =>
-    deliveryId !== undefined && row.delivery_id === undefined ? { ...row, delivery_id: deliveryId } : row
-  );
-  if (results.length > 0) return results;
-  const index = asPublicRecord(record.index);
-  return index === undefined ? [] : collectRecordArray(index.entries);
+  let rows = collectPassageRows(record.items, sharedDisclosure, deliveryId);
+  if (rows.length === 0) rows = collectPassageRows(record.passage, sharedDisclosure, deliveryId);
+  if (rows.length === 0) {
+    rows = collectRecordArray(record.results).map((row) =>
+      deliveryId !== undefined && row.delivery_id === undefined ? { ...row, delivery_id: deliveryId } : row
+    );
+  }
+  if (rows.length === 0) {
+    const index = asPublicRecord(record.index);
+    rows = index === undefined ? [] : collectRecordArray(index.entries);
+  }
+  return applyDirectorySpeakers(rows, record);
 }
 
 /** Normalize both full/ordinary (`content` + `adjacent_context`) and `passage` (`item` + `adjacent`) open_pointer responses. */
@@ -441,4 +443,39 @@ function firstNonEmptyString(values: readonly unknown[]): string | undefined {
     if (typeof v === "string" && v.trim().length > 0) return v.trim();
   }
   return undefined;
+}
+
+function speakerFromUnknown(value: unknown): string | undefined {
+  if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  const rec = asPublicRecord(value);
+  if (rec === undefined) return undefined;
+  const direct = firstNonEmptyString([rec.speaker, rec.recorded_role]);
+  return direct ?? (rec.attribution === undefined || rec.attribution === value ? undefined : speakerFromUnknown(rec.attribution));
+}
+
+function applyDirectorySpeakers(
+  rows: readonly Record<string, unknown>[],
+  record: Record<string, unknown>
+): Record<string, unknown>[] {
+  const speakers = new Map<string, string>();
+  const attr = asPublicRecord(record.directory_attribution_by_label);
+  if (attr !== undefined) {
+    for (const [label, raw] of Object.entries(attr)) {
+      const speaker = speakerFromUnknown(raw);
+      if (speaker !== undefined) speakers.set(label, speaker);
+    }
+  }
+  for (const entry of collectDirectoryRows(record)) {
+    const label = typeof entry.label === "string" ? entry.label : "";
+    if (label.length === 0 || speakers.has(label)) continue;
+    const speaker = speakerFromUnknown(entry) ?? speakerFromUnknown(entry.attribution);
+    if (speaker !== undefined) speakers.set(label, speaker);
+  }
+  if (speakers.size === 0) return [...rows];
+  return rows.map((row) => {
+    if (firstNonEmptyString([row.speaker, row.recorded_role]) !== undefined) return row;
+    const label = typeof row.label === "string" ? row.label : "";
+    const speaker = speakers.get(label);
+    return speaker === undefined ? row : { ...row, speaker };
+  });
 }
