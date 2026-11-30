@@ -180,17 +180,26 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
   if (existing !== undefined) return existing.ordered_values;
 
   const startedAt = performance.now();
-  const allValues = materializeOrderedValues(baseOrderedValues, snapshot);
+  const estimatedValuesCount = baseOrderedValues?.size ?? snapshot.values.length;
+  const minOutcomeBytes = estimatedValuesCount * 8 + 128;
   const childMeter = new SourceSemanticResourceLedger({
     work_units: Math.max(0, meter.work - params.reserveWorkForFraming),
     memory_bytes: Math.max(0, meter.bytes - (params.reserveMemoryBytes ?? 32_768))
   });
+  if (childMeter.bytes < minOutcomeBytes || meter.bytes < minOutcomeBytes) {
+    return baseOrderedValues;
+  }
+  const allValues = materializeOrderedValues(baseOrderedValues, snapshot);
   let cachedOutcomeBytes = 0;
   let selectorMeter: SourceSemanticResourceLedger | undefined;
   try {
     const { infos, remainingCandidateBytes } = buildCandidateInfos(allValues, state, input, childMeter, cost);
     if (infos.length === 0) {
-      cachedOutcomeBytes = allValues.length * 8 + 128;
+      const emptyOutcomeBytes = allValues.length * 8 + 128;
+      if (childMeter.bytes < emptyOutcomeBytes || meter.bytes < emptyOutcomeBytes) {
+        return baseOrderedValues;
+      }
+      cachedOutcomeBytes = emptyOutcomeBytes;
       const diagnostics: TaskSelectionDiagnostics = { candidate_count: 0, selected_roots: [], select_ms: Math.max(0, performance.now() - startedAt) };
       const emptyOutcome: CachedTaskSelection = {
         ordered_values: arrayAccessor(allValues), diagnostics,
@@ -248,7 +257,11 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
         .map((i) => pinKeyOf(i.candidate))
     )];
     const evaluatedPinsUtf8Bytes = evaluatedPins.reduce((sum, pin) => sum + Buffer.byteLength(pin, "utf8"), 0);
-    cachedOutcomeBytes = reordered.length * 8 + committedSpans.size * 96 + evaluatedPinsUtf8Bytes + 128;
+    const outcomeBytes = reordered.length * 8 + committedSpans.size * 96 + evaluatedPinsUtf8Bytes + 128;
+    if (childMeter.bytes < outcomeBytes || meter.bytes < outcomeBytes) {
+      return baseOrderedValues;
+    }
+    cachedOutcomeBytes = outcomeBytes;
     const diagnostics: TaskSelectionDiagnostics = {
       ...(selection.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }),
       candidate_count: infos.length,
@@ -268,8 +281,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       if (selectorWork > 0) childMeter.charge(selectorWork, 0, "task-evidence interval selection");
     }
     const spentWork = Math.min(meter.work, childMeter.spentWork);
-    const retainedBytes = Math.min(meter.bytes, cachedOutcomeBytes);
-    if (spentWork > 0 || retainedBytes > 0) meter.charge(spentWork, retainedBytes, "task-evidence selection");
+    if (spentWork > 0 || cachedOutcomeBytes > 0) meter.charge(spentWork, cachedOutcomeBytes, "task-evidence selection");
   }
 }
 
@@ -414,7 +426,7 @@ function buildCandidateInfos(
   const referencedRootIds = collectReferencedRootIds(input.task_evidence);
   const maxRankedCandidates = Math.min(64, Math.max(48, input.budget.page_budget * 2));
   const infos: CandidatePayloadInfo[] = [];
-  let remainingCandidateBytes = meter.bytes;
+  let remainingCandidateBytes = Math.max(0, meter.bytes - allValues.length * 8);
   let acceptingSourceRank = 0;
   let accessPos = 0;
   for (const value of allValues) {
@@ -437,17 +449,17 @@ function buildCandidateInfos(
     let sourceRootUsablePage = false;
 
     if (input.readers.sourceRoot !== undefined && !reuseFacts) {
-      if (remainingCandidateBytes < 1) break;
+      if (remainingCandidateBytes <= 128) break;
       calledSourceRoot = true;
       try {
         const rawByteLimit = range !== undefined
           ? Math.max(1, range.end_byte - range.start_byte)
           : Math.min(16_384, budget.max_total_tokens, budget.max_encoded_bytes);
-        const byteLimit = Math.min(rawByteLimit, remainingCandidateBytes);
+        const byteLimit = Math.min(rawByteLimit, remainingCandidateBytes - 128);
         const page = input.readers.sourceRoot({
           purpose: "payload", workspaceId: input.workspace_id, rootKind: t.root_kind, rootId: t.root_id,
           revision: t.source_version, digest: t.content_digest, evidenceObjectId: t.evidence_object_id,
-          offset: startByte, byteLimit, nativeByteLimit: remainingCandidateBytes, workLimit: meter.work
+          offset: startByte, byteLimit, nativeByteLimit: remainingCandidateBytes - 128, workLimit: meter.work
         });
         const work = Math.max(1, page.nativeWork ?? page.rowsRead);
         cost.add("payload", { native_visits: work, native_rows: page.rowsRead, native_bytes: page.bytesRead });
@@ -466,6 +478,14 @@ function buildCandidateInfos(
         break;
       }
     }
+    const infoBytes = Buffer.byteLength(preview, "utf8")
+      + (candMeta === undefined ? 0 : Buffer.byteLength(JSON.stringify(candMeta), "utf8"))
+      + 128;
+    if (infoBytes > remainingCandidateBytes) {
+      if (remainingCandidateBytes <= 128) break;
+      continue;
+    }
+    remainingCandidateBytes -= infoBytes;
     const endByte = startByte + Buffer.byteLength(preview, "utf8");
     const usableCoverage = reuseFacts
       ? endByte > startByte
@@ -483,10 +503,6 @@ function buildCandidateInfos(
       content_complete: contentComplete, original_complete: originalComplete, usable_coverage: usableCoverage,
       ...(candMeta === undefined ? {} : { metadata: candMeta })
     });
-    const infoBytes = Buffer.byteLength(preview, "utf8")
-      + (candMeta === undefined ? 0 : Buffer.byteLength(JSON.stringify(candMeta), "utf8"))
-      + 128;
-    remainingCandidateBytes = Math.max(0, remainingCandidateBytes - infoBytes);
     accessPos += 1;
   }
   return { infos, remainingCandidateBytes };

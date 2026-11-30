@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CONDITIONAL_FIELD_SCHEMA_VERSION, sourceIndexEntry, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
+import { CONDITIONAL_FIELD_SCHEMA_VERSION, SourceSemanticResourceLedger, sourceIndexEntry, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../../shared/errors.js";
 import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from "../../../index.js";
 import { BoundedIndexPayload } from "../../../recall/runtime/index-payload.js";
@@ -8,7 +8,8 @@ import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/reca
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
 import { framingReserve } from "../../../recall/runtime/recall-page-fit.js";
 import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "../../../recall/runtime/recall-index-commit.js";
-import { readSelectionDiagnostics } from "../../../recall/runtime/task-evidence-page-selection.js";
+import { readSelectionDiagnostics, recordIndexTaskSelection, selectTaskEvidencePageOrder } from "../../../recall/runtime/task-evidence-page-selection.js";
+import { buildInitialPool, repackWithAcquiredCandidates } from "../../../recall/runtime/task-evidence-loop-repack.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { executeGapAction, type PoolSlot } from "../../../recall/runtime/task-observation-actions.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID }
@@ -1393,5 +1394,240 @@ describe("observation action safety invariants", () => {
     expect(depMemoryBudgets).toHaveLength(3);
     expect(depMemoryBudgets.every((b) => b >= 400)).toBe(true);
     expect(payload.remainingMemoryBytes).toBeGreaterThan(400);
+  });
+
+  it("refuses uncharged selection outcome caching and candidate retention overflow under tight memory_bytes (Sol 6b53 P1 #1)", () => {
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-mem-tight", query_digest: "qd-mem-tight",
+      query_tokens: ["anchor"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-mem-tight", scope_kind: "open_corpus" }
+    };
+    const originState = {} as Parameters<typeof selectTaskEvidencePageOrder>[0]["originState"];
+    const baseVal = {
+      accepting: true,
+      milligrades: 900,
+      state: {
+        target: sourceRecallTarget({
+          workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-mem-1",
+          source_version: "v1", content_digest: DIG_U, evidence_object_id: null
+        }),
+        hypothesis_id: "h-1", program_state: "p-1", time_state: "t-1", binding_context: "b-1"
+      }
+    } as unknown as Parameters<typeof selectTaskEvidencePageOrder>[0]["snapshot"]["values"][number];
+    const baseAccessor = { size: 1, at: (idx: number) => (idx === 0 ? baseVal : undefined) };
+    let rootReads = 0;
+    const tightMeter = new SourceSemanticResourceLedger({ work_units: 1_000, memory_bytes: 32 });
+    const returned = selectTaskEvidencePageOrder({
+      originState,
+      state: { source_facts: new Map() } as unknown as Parameters<typeof selectTaskEvidencePageOrder>[0]["state"],
+      input: {
+        workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 1_000, memory_bytes: 32, page_budget: 2, finalization_reserve: 2, min_envelope: 1 },
+        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 16_384 },
+        snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "full",
+        readers: {
+          sourceRoot: () => {
+            rootReads += 1;
+            return {
+              row: {
+                kind: "source_record", workspace_id: "ws-safety", root_id: "root-mem-1",
+                revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+                content: "witness", content_start: 0, content_end: 7, content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+              },
+              unavailable: false, rowsRead: 1, bytesRead: 7
+            };
+          }
+        },
+        task_evidence: { mode: "select", contract, observations: [], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      interpretation: { query_id: "q-mem", snapshot_id: SNAPSHOT_ID } as unknown as Parameters<typeof selectTaskEvidencePageOrder>[0]["interpretation"],
+      snapshot: { values: [baseVal] } as unknown as Parameters<typeof selectTaskEvidencePageOrder>[0]["snapshot"],
+      baseOrderedValues: baseAccessor,
+      meter: tightMeter,
+      cost: new RequestCostLedger(),
+      requestDigest: "req-mem-tight",
+      reserveWorkForFraming: 0,
+      reserveMemoryBytes: 0
+    });
+    expect(returned).toBe(baseAccessor);
+    expect(rootReads).toBe(0);
+    expect(tightMeter.spentBytes).toBe(0);
+    const dummyIndex = { entries: [] } as unknown as Parameters<typeof recordIndexTaskSelection>[0];
+    recordIndexTaskSelection(dummyIndex, originState);
+    expect(readSelectionDiagnostics(dummyIndex)).toBeUndefined();
+  });
+
+  it("delivers both witnesses when two 4 KiB sources share a two-slot 4 KiB page in observation loop repack (Sol 6b53 P1 #2)", () => {
+    const textA = `wit-a1 ${"x".repeat(4089)}`;
+    const textB = `wit-b2 ${"y".repeat(4089)}`;
+    const expA = { workspace_id: "ws-safety", root_id: "root-4k-a", source_version: "v1", content_digest: DIG_U, start_byte: 0, end_byte: 4096, text: textA };
+    const expB = { workspace_id: "ws-safety", root_id: "root-4k-b", source_version: "v1", content_digest: DIG_P, start_byte: 0, end_byte: 4096, text: textB };
+    const catA = issueHostSpanCatalog(expA, { requested_subspans: [{ rel_start: 0, rel_end: 6 }] });
+    const catB = issueHostSpanCatalog(expB, { requested_subspans: [{ rel_start: 0, rel_end: 6 }] });
+    const obsA = admitGroundedObservation(catA, {
+      observation_id: "obs-4k-a", task_revision: "rev-4k", root_id: "root-4k-a",
+      source_version: "v1", content_digest: DIG_U, mention_span_id: requireHostSpan(catA, "wit-a1").span_id,
+      canonical_key: "item-a", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    const obsB = admitGroundedObservation(catB, {
+      observation_id: "obs-4k-b", task_revision: "rev-4k", root_id: "root-4k-b",
+      source_version: "v1", content_digest: DIG_P, mention_span_id: requireHostSpan(catB, "wit-b2").span_id,
+      canonical_key: "item-b", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsA.status !== "admitted" || obsB.status !== "admitted") throw new Error("admit failed");
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-4k", query_digest: "qd-4k",
+      query_tokens: ["anchor"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-4k", scope_kind: "open_corpus" }
+    };
+    const rowA = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-4k-a",
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: textA, content_start: 0, content_end: 4096, content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+    };
+    const rowB = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-4k-b",
+      revision: "v1", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+      content: textB, content_start: 0, content_end: 4096, content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+    };
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 512_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [rowA], nativeVisits: 1, nativeBytes: 4096, rowsRead: 1, bytesRead: 4096, truncated: false, unavailable: false }),
+        sourceRoot: (req: { rootId: string; byteLimit?: number }) => {
+          const src = req.rootId === "root-4k-b" ? rowB : rowA;
+          const lim = req.byteLimit ?? 4096;
+          const slice = src.content.slice(0, lim);
+          return {
+            row: { ...src, content: slice, content_end: slice.length, content_complete: slice.length >= 4096 },
+            unavailable: false, rowsRead: 1, bytesRead: slice.length
+          };
+        }
+      },
+      task_evidence: { mode: "select", contract, observations: [obsA.observation], max_observation_steps: 0 }
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const loopRes = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 512_000, page_budget: 2, finalization_reserve: 10, min_envelope: 2 },
+        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "full",
+        readers: {
+          sourceRoot: (req: { rootId: string; byteLimit?: number }) => {
+            const src = req.rootId === "root-4k-b" ? rowB : rowA;
+            const lim = req.byteLimit ?? 4096;
+            const slice = src.content.slice(0, lim);
+            return {
+              row: { ...src, content: slice, content_end: slice.length, content_complete: slice.length >= 4096 },
+              unavailable: false, rowsRead: 1, bytesRead: slice.length
+            };
+          }
+        },
+        task_evidence: { mode: "select", contract, observations: [obsA.observation, obsB.observation], max_observation_steps: 2 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-4k", requestDigest: "req-4k"
+    });
+    expect(loopRes.execution_receipt.task_delivery_receipt?.selected_roots).toEqual(["root-4k-a", "root-4k-b"]);
+    expect(loopRes.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 2 });
+    expect(loopRes.execution_receipt.task_delivery_receipt?.evidence_synthesis?.confirmed_component_count).toBe(2);
+  });
+
+  it("charges each incremental fallback fitCandidate call individually without exceeding 1 remaining work unit (Sol 6b53 P2 #3)", () => {
+    const textA = `wit-a1 ${"x".repeat(500)}`;
+    const textB = `wit-b2 ${"y".repeat(500)}`;
+    const expA = { workspace_id: "ws-safety", root_id: "root-inc-a", source_version: "v1", content_digest: DIG_U, start_byte: 0, end_byte: textA.length, text: textA };
+    const expB = { workspace_id: "ws-safety", root_id: "root-inc-b", source_version: "v1", content_digest: DIG_P, start_byte: 0, end_byte: textB.length, text: textB };
+    const catA = issueHostSpanCatalog(expA, { requested_subspans: [{ rel_start: 0, rel_end: 6 }] });
+    const catB = issueHostSpanCatalog(expB, { requested_subspans: [{ rel_start: 0, rel_end: 6 }] });
+    const obsA = admitGroundedObservation(catA, {
+      observation_id: "obs-inc-a", task_revision: "rev-inc", root_id: "root-inc-a",
+      source_version: "v1", content_digest: DIG_U, mention_span_id: requireHostSpan(catA, "wit-a1").span_id,
+      canonical_key: "inc-a", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    const obsB = admitGroundedObservation(catB, {
+      observation_id: "obs-inc-b", task_revision: "rev-inc", root_id: "root-inc-b",
+      source_version: "v1", content_digest: DIG_P, mention_span_id: requireHostSpan(catB, "wit-b2").span_id,
+      canonical_key: "inc-b", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsA.status !== "admitted" || obsB.status !== "admitted") throw new Error("admit failed");
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-inc", query_digest: "qd-inc",
+      query_tokens: ["anchor"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-inc", scope_kind: "open_corpus" }
+    };
+    const rowA = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-inc-a",
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: textA, content_start: 0, content_end: textA.length, content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+    };
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 512_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [rowA], nativeVisits: 1, nativeBytes: textA.length, rowsRead: 1, bytesRead: textA.length, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: rowA, unavailable: false, rowsRead: 1, bytesRead: textA.length })
+      },
+      task_evidence: { mode: "select", contract, observations: [obsA.observation], max_observation_steps: 0 }
+    } as unknown as ConditionalFieldRecallRequest);
+    const reqInput = {
+      workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 11, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 10, min_envelope: 2 },
+      delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+      snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: { sourceRoot: () => ({ row: rowA, unavailable: false, rowsRead: 1, bytesRead: textA.length }) },
+      task_evidence: { mode: "select", contract, observations: [obsA.observation, obsB.observation], max_observation_steps: 1 }
+    } as unknown as ConditionalFieldRecallRequest;
+    const pool = buildInitialPool(seedRun.index, reqInput);
+    const entryB = sourceIndexEntry({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-inc-b",
+      source_version: "v1", content_digest: DIG_P, evidence_object_id: null,
+      association_milligrades: 500, hypothesis_id: "h-1", program_state: "p-1", time_state: "t-1", output_binding: "b-1"
+    });
+    pool.byRoot.set("root-inc-b", {
+      entry: { ...entryB, target: sourceRecallTarget({ workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-inc-b", source_version: "v1", content_digest: DIG_P, evidence_object_id: null, span: { content_start: 0, content_end: textB.length, retained_extent: "body", content_complete: true, original_complete: true } }) },
+      preview: textB, start_byte: 0, end_byte: textB.length, retained_extent: "body", content_complete: true, original_complete: true
+    });
+    const cost = new RequestCostLedger();
+    let fitCalls = 0;
+    const repacked = repackWithAcquiredCandidates({
+      input: reqInput,
+      baseTask: reqInput.task_evidence!,
+      originIndex: seedRun.index,
+      baseIndex: seedRun.index,
+      pool,
+      incumbentRoots: ["root-inc-a"],
+      budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+      nonSourceEntries: pool.nonSourceEntries,
+      cost,
+      finalizationReserve: 10,
+      addedRootIds: ["root-inc-b"],
+      newlyCoveredBytes: textB.length,
+      trialAcquiredRootIds: new Set(["root-inc-b"]),
+      fitCandidate: () => {
+        fitCalls += 1;
+        return false;
+      }
+    });
+    expect(fitCalls).toBe(1);
+    expect(repacked.spentWork).toBe(1);
   });
 });
