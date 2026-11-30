@@ -1467,7 +1467,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Did Marco paint the sunset canvas and sell it in Rome?"
     );
-    expect(conjoinedPolarUnattested).toContain("do not contain enough information");
+    expect(conjoinedPolarUnattested).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
 
     // 8. Exact holder identity rejects near-prefix English names ("Maria" vs "Marina") and 1-char Han ("王" vs "李")
     const nearPrefixMismatch = extractReaderFinalAnswer(
@@ -1506,7 +1506,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "王去了哪里？"
     );
-    expect(singleHanMismatch).toContain("do not contain sufficient information to answer this question");
+    expect(singleHanMismatch).toBe("提供的记忆中没有关于王回答此问题的足够信息。");
 
     // 9. Polar counter-attribution does NOT override must_abstain when queried_person is also in attested_holders
     const sharedPolarHolders = extractReaderFinalAnswer(
@@ -1526,7 +1526,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Did Marco paint the sunset canvas?"
     );
-    expect(sharedPolarHolders).toBe("Cannot confirm sole attribution.");
+    expect(sharedPolarHolders).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
     expect(sharedPolarHolders).not.toMatch(/^No\b/u);
 
     // 10. Unfiltered "User" in attested_holders prevents polar override when queried_person is "User"
@@ -1547,7 +1547,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Did I paint the sunset canvas?"
     );
-    expect(userPolarHolders).toBe("Cannot confirm sole attribution.");
+    expect(userPolarHolders).toBe("The provided memories do not contain sufficient information to answer this question.");
     expect(userPolarHolders).not.toMatch(/^No\b/u);
 
     // 11. Full-name / leading-given-name holder identity ("Ana García" != "Luis García", "Ana García" == "Ana")
@@ -1626,7 +1626,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Did Marco paint the canvas?"
     );
-    expect(polarSubstitutedSubject).toBe("Cannot confirm whether Marco painted the canvas.");
+    expect(polarSubstitutedSubject).toBe("The provided memories do not contain sufficient information to answer this question.");
     expect(polarSubstitutedSubject).not.toMatch(/^No\b/u);
 
     const polarBoundSubject = extractReaderFinalAnswer(
@@ -1744,7 +1744,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Did Marco paint this canvas for Elena?"
     );
-    expect(bothInQuestionPolar).toBe("Cannot confirm whether Elena painted this canvas.");
+    expect(bothInQuestionPolar).toBe("The provided memories do not contain sufficient information to answer this question for Elena.");
     expect(bothInQuestionPolar).not.toMatch(/^No\b/u);
 
     // 16. Symmetry guard: "Marco Rossi" matches shorter form "Marco" in question and preserves abstention
@@ -1765,7 +1765,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Did Marco paint this canvas for Elena?"
     );
-    expect(fullHolderInQuestionPolar).toBe("Cannot confirm whether Elena painted this canvas.");
+    expect(fullHolderInQuestionPolar).toBe("The provided memories do not contain sufficient information to answer this question for Elena.");
     expect(fullHolderInQuestionPolar).not.toMatch(/^No\b/u);
 
     // 17. Bijection guard: ordered-subsequence "A. Ming Chen" matches "A. Chen" in question and preserves abstention
@@ -1786,7 +1786,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Did A. Chen paint this canvas for Elena?"
     );
-    expect(subseqHolderInQuestionPolar).toBe("Cannot confirm whether Elena painted this canvas.");
+    expect(subseqHolderInQuestionPolar).toBe("The provided memories do not contain sufficient information to answer this question for Elena.");
     expect(subseqHolderInQuestionPolar).not.toMatch(/^No\b/u);
 
     // 18. Bidirectional guard: 3-token "A. Ming Chen" in question matches 2-token "A. Chen" holder and preserves abstention
@@ -1807,7 +1807,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Did A. Ming Chen paint this canvas for Elena?"
     );
-    expect(reverseSubseqHolderInQuestionPolar).toBe("Cannot confirm whether Elena painted this canvas.");
+    expect(reverseSubseqHolderInQuestionPolar).toBe("The provided memories do not contain sufficient information to answer this question for Elena.");
     expect(reverseSubseqHolderInQuestionPolar).not.toMatch(/^No\b/u);
   });
 
@@ -1981,24 +1981,38 @@ describe("chunked map-reduce reader", () => {
     expect(enPrepWh).not.toMatch(/^No\b/u);
 
     const zhWh = extractReaderFinalAnswer(rawReply, "Marco 在哪里买了这幅画？");
-    expect(zhWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(zhWh).toBe("提供的记忆中没有关于Marco回答此问题的足够信息。");
     expect(zhWh).not.toMatch(/^No\b/u);
+
+    const indirectEmbeddedWh = extractReaderFinalAnswer(
+      rawReply,
+      "Could you tell me what Marco painted on this canvas?"
+    );
+    expect(indirectEmbeddedWh).toBe(
+      "The provided memories do not contain sufficient information to answer this question for Marco."
+    );
+    expect(indirectEmbeddedWh).not.toMatch(/^No\b/u);
 
     // Valid polar Spanish ¿Pintó... and CJK ...吗？ allow polar counter-attribution
     expect(extractReaderFinalAnswer(rawReply, "¿Pintó Marco este lienzo?")).toBe("No — Elena (painted this canvas).");
     expect(extractReaderFinalAnswer(rawReply, "这幅画是Marco画的吗？")).toBe("No — Elena (painted this canvas).");
 
-    // Mixed abstention + affirmative second sentence or contrastive clause scrubs leaked claim (with checks or empty checks)
-    const leaked = extractReaderFinalAnswer(
-      JSON.stringify({
-        premise_checks: [],
-        must_abstain: true,
-        final_answer: "There is no evidence Marco painted it. Elena painted it."
-      }),
-      "Did Marco paint the canvas?"
-    );
-    expect(leaked).toBe("The provided memories do not contain sufficient information to answer this question.");
-    expect(leaked).not.toContain("Elena painted it");
+    // Mixed abstention + affirmative second sentence, em-dash, or contrastive clause renders ledger abstention cleanly
+    for (const leakedFinalAnswer of [
+      "There is no evidence Marco painted it. Elena painted it.",
+      "There is no evidence Marco painted it—Elena painted it."
+    ]) {
+      const leaked = extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [],
+          must_abstain: true,
+          final_answer: leakedFinalAnswer
+        }),
+        "Did Marco paint the canvas?"
+      );
+      expect(leaked).toBe("The provided memories do not contain sufficient information to answer this question.");
+      expect(leaked).not.toContain("Elena painted it");
+    }
 
     for (const checks of [
       [{

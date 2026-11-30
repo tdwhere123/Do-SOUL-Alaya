@@ -15,17 +15,16 @@ export const ANSWER_SYSTEM_UNIVERSAL = [
   "4. final_answer: Same language as Question, never echoing Question. Include all qualifying items, verbatim speaker quotes for \"What did X say...\" questions, both baseline and \"close to N\" update when present, individual values + sum, and \"the weekend after <D>\" / resolved dates; when must_abstain=true, state cleanly that the provided memories do not contain sufficient information for queried_person without asserting another person's facts."
 ].join("\n");
 
-const ABSTENTION_PHRASE_RE = /\b(?:cannot|can't|not\s+(?:enough|sufficient|provided|mentioned|available|able|specified)|no\s+(?:information|mention|record|evidence)|unanswerable|unknown|do\s+not\s+(?:contain|provide|have|mention|know)|doesn't\s+(?:provide|mention|state|say)|does\s+not\s+(?:provide|mention|state|say))\b|无法|不能|未提|没有.*信息|不足|不明|情報.*ない|わかりません|no\s+(?:hay|se\s+menciona|dispone)/iu;
 const WH_PREP_PREFIX = "(?:(?:with|for|to|from|in|on|at|by|about|of|into|over|under|con|para|por|de|desde|en|a|sin|sobre|hasta|hacia|avec|pour|dans|sur|chez|sans|par)\\s+)?";
 const WH_OPENER_RE = new RegExp(
   `^¿?\\s*${WH_PREP_PREFIX}(?:what|which|where|when|who|whom|whose|why|how|qu[eé]|qui[eé]n(?:es)?|d[oó]nde|cu[aá]ndo|c[oó]mo|cu[aá]l(?:es)?|cu[aá]nto[as]?|por\\s+qu[eé]|quel(?:le)?s?|quoi|o[uù]|quand|comment|pourquoi|qui)(?![\\p{L}\\p{N}_])`,
   "iu"
 );
-const ES_ACCENTED_WH_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/iu;
+const POLITE_REQUEST_RE = /^(?:can|could|would|will)\s+you\b/iu;
+const WH_ANYWHERE_RE = /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|whether|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo|quel(?:le)?s?|quoi|où|quand|comment|pourquoi)(?![\p{L}\p{N}_])/iu;
 const CJK_WH_IN_SITU_RE = /什么|什麼|哪(?:里|裡|儿|兒|个|個|些|种|種|位|家)?|谁|誰|何时|何時|为什么|為什麼|怎么|怎麼|如何|多少|几(?=个|個|本|次|天|年|月|周|週|人|位|家|点|點|岁|歲)|幾|なに|何(?:を|が|に|で|と|から|まで|人|回|個|日|月|年|時)|どこ|いつ|だれ|誰|なぜ|どうして|どの|どれ|どんな|いくら/u;
 const POLAR_AUX_OPENER_RE = /^(?:did|do|does|is|are|was|were|am|has|have|had|can|could|will|would|should|may|might|must|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|hadn't|can't|couldn't|won't|wouldn't|shouldn't|est-ce\s+que)\b/iu;
 const CJK_POLAR_RE = /(?:[吗嗎吧]\s*[?？]?$|か\s*[?？]?$|是不是|有没有|有沒有|是否|([\p{scx=Han}])(?:不|没|沒)\1)/u;
-const CLAUSE_SPLIT_RE = /(?:[.!?。！？;；]+|\s+[—–-]\s+|,?\s*\b(?:but|however|though|although|yet|whereas|pero|aunque|sin\s+embargo|mais|pourtant|cependant)\b|,\s*\b(?:while|and)\b|[，、]?\s*(?:但|但是|不过|然而|只是|可是)|[、，]?\s*(?:しかし|ただ|ただし|でも|けれど))\s*/iu;
 const UNSUPPORTED_PREMISE_STATUSES = new Set([
   "only_other_person_or_friend",
   "only_other_person",
@@ -208,7 +207,9 @@ function hasPositivePolarQuestionEvidence(question: string | undefined): boolean
   const q = question.normalize("NFKC").trim();
   if (q.length === 0) return false;
   const lead = q.replace(/^["'\u2018\u201c(\s]+/u, "");
-  if (WH_OPENER_RE.test(lead) || ES_ACCENTED_WH_RE.test(q) || CJK_WH_IN_SITU_RE.test(q)) return false;
+  if (POLITE_REQUEST_RE.test(lead) || WH_OPENER_RE.test(lead) || WH_ANYWHERE_RE.test(q) || CJK_WH_IN_SITU_RE.test(q)) {
+    return false;
+  }
   return POLAR_AUX_OPENER_RE.test(lead) || lead.startsWith("¿") || CJK_POLAR_RE.test(q);
 }
 function isEffectivePolarCounter(check: Record<string, unknown>, question: string | undefined): boolean {
@@ -251,37 +252,7 @@ function shouldForceAbstain(checks: readonly Record<string, unknown>[], question
   return false;
 }
 
-function hasLeakedHolderOrAffirmation(ans: string, checks: readonly Record<string, unknown>[], question: string | undefined): boolean {
-  for (const check of checks) {
-    const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
-    for (const h of extractHolders(check, true)) {
-      const isRealOtherHolder =
-        question === undefined || appearsInQuestionSurface(qp, question) || !recognizedHolderAppearsInQuestion(h, question);
-      if (isRealOtherHolder && (normTokenList(qp).length === 0 || !matchesHolderIdentity(h, qp)) && recognizedHolderAppearsInQuestion(h, ans)) {
-        return true;
-      }
-    }
-  }
-  const clauses = ans.split(CLAUSE_SPLIT_RE).map((s) => s.trim()).filter((s) => s.length > 0);
-  return clauses.length === 0 || clauses.some((clause) => !ABSTENTION_PHRASE_RE.test(clause));
-}
-
-function formatAbstentionReply(
-  record: Record<string, unknown>,
-  checks: readonly Record<string, unknown>[],
-  question: string | undefined,
-  forcedByLedger: boolean
-): string {
-  const ans = typeof record.final_answer === "string" ? record.final_answer.trim() : "";
-  if (
-    !forcedByLedger &&
-    ans.length > 0 &&
-    !isQuestionEcho(ans, question) &&
-    ABSTENTION_PHRASE_RE.test(ans) &&
-    !hasLeakedHolderOrAffirmation(ans, checks, question)
-  ) {
-    return ans;
-  }
+function formatAbstentionReply(checks: readonly Record<string, unknown>[], question: string | undefined): string {
   let namedQp: string | undefined;
   for (const check of checks) {
     const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
@@ -289,6 +260,16 @@ function formatAbstentionReply(
       namedQp = qp;
       break;
     }
+  }
+  if (question !== undefined && /[\p{scx=Hiragana}\p{scx=Katakana}]/u.test(question)) {
+    return namedQp !== undefined
+      ? `提供された記憶には${namedQp}に関するこの質問に答えるための十分な情報がありません。`
+      : "提供された記憶にはこの質問に答えるための十分な情報がありません。";
+  }
+  if (question !== undefined && /\p{scx=Han}/u.test(question)) {
+    return namedQp !== undefined
+      ? `提供的记忆中没有关于${namedQp}回答此问题的足够信息。`
+      : "提供的记忆中没有回答此问题的足够信息。";
   }
   return namedQp !== undefined
     ? `The provided memories do not contain sufficient information to answer this question for ${namedQp}.`
@@ -339,10 +320,10 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
         : [];
       if (record.must_abstain === true) {
         const polarOverride = findPolarCounterOverride(checks, question);
-        return polarOverride ?? formatAbstentionReply(record, checks, question, false);
+        return polarOverride ?? formatAbstentionReply(checks, question);
       }
       if (shouldForceAbstain(checks, question)) {
-        return formatAbstentionReply(record, checks, question, true);
+        return formatAbstentionReply(checks, question);
       }
       for (const key of ANSWER_TEXT_KEYS) {
         const text = typeof record[key] === "string" ? record[key].trim() : "";
