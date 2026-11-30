@@ -22,7 +22,7 @@ const WH_OPENER_RE = new RegExp(
 );
 const POLITE_REQUEST_RE = /^(?:can|could|would|will)\s+you\b/iu;
 const ES_ACCENTED_WH_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/iu;
-const EMBEDDED_WH_REQUEST_RE = /(?<![\p{L}\p{N}_])(?:tell|told|say|said|share|shared|explain|explained|describe|described|show|showed|remind|reminded|clarify|confirm|indicate|mention|mentioned|state|stated|specify|know|knew|known|remember|remembered|recall|recalled|recollect|find\s+out|let\s+(?:me|us)\s+know|ask|asked|asks|asking|wonder|wondered|inquire|inquired|savoir|savez|sais|dire|dites|expliquer|raconter|demander|demandé|decir(?:me|nos)?|explicar|contar|saber|sabes|preguntar|preguntó|recordar|recuerdas)[^.;:!?]{0,48}\s+(?:what|which|where|when|who|whom|whose|why|how|whether|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
+const EMBEDDED_WH_REQUEST_RE = /(?<![\p{L}\p{N}_])(?:tell|told|say|said|share|shared|explain|explained|describe|described|show|showed|remind|reminded|clarify|confirm|indicate|mention|mentioned|state|stated|specify|know|knew|known|remember|remembered|recall|recalled|recollect|find\s+out|let\s+(?:me|us)\s+know|ask|asked|asks|asking|wonder|wondered|inquire|inquired|savoir|savez|sais|dire|dites|expliquer|raconter|demander|demandé|decir(?:me|nos)?|explicar|contar|saber|sabes|preguntar|preguntó|recordar|recuerdas)(?![\p{L}\p{N}_])(?:[^.;:!?]{0,48}\s+|\s+)(?:what|which|where|when|who|whom|whose|why|how|whether|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
 const NON_MODIFIER_WH_RE = /(?<![\p{L}\p{N}_])(?:what|whom|whose|why|how)(?![\p{L}\p{N}_])/iu;
 const CJK_WH_IN_SITU_RE = /什么|什麼|哪(?:里|裡|儿|兒|个|個|些|种|種|位|家)?|谁|誰|何时|何時|为什么|為什麼|怎么|怎麼|如何|多少|几(?=个|個|本|次|天|年|月|周|週|人|位|家|点|點|岁|歲)|幾|なに|何(?:を|が|に|で|と|から|まで|人|回|個|日|月|年|時)|どこ|いつ|だれ|誰|なぜ|どうして|どの|どれ|どんな|いくら/u;
 const POLAR_AUX_OPENER_RE = /^(?:did|do|does|is|are|was|were|am|has|have|had|can|could|will|would|should|may|might|must|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|hadn't|can't|couldn't|won't|wouldn't|shouldn't|est-ce\s+que)\b/iu;
@@ -233,6 +233,57 @@ function isEffectivePolarCounter(check: Record<string, unknown>, question: strin
   return check.is_polar_yes_no === true && hasPositivePolarQuestionEvidence(question) &&
     check.singular_exclusive_object === true && check.status === "exclusive_other_person_counter_evidence";
 }
+const PREMISE_STOPWORDS = new Set([
+  "did", "do", "does", "is", "are", "was", "were", "has", "have", "had", "the", "a", "an", "this", "that", "these", "those",
+  "in", "on", "at", "to", "for", "of", "with", "by", "from", "he", "she", "it", "they", "his", "her", "my", "your",
+  "este", "esta", "ese", "esa", "el", "la", "los", "las", "un", "una", "en", "de", "con", "por", "para",
+  "吗", "嗎", "吧", "か", "的", "了", "是", "在", "这", "這", "那"
+]);
+const IRREGULAR_VERB_STEMS: Record<string, string> = {
+  bought: "buy", made: "make", wrote: "write", written: "write", built: "build", drew: "draw", drawn: "draw",
+  took: "take", taken: "take", gave: "give", given: "give", sold: "sell", won: "win", wore: "wear", worn: "wear",
+  chose: "choose", chosen: "choose", broke: "break", broken: "break", drove: "drive", driven: "drive",
+  ate: "eat", eaten: "eat", paid: "pay", sent: "send", kept: "keep", left: "leave", lost: "lose", found: "find",
+  held: "hold", taught: "teach", brought: "bring", caught: "catch", sang: "sing", sung: "sing", ran: "run"
+};
+const CJK_OR_WORD_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[\p{L}\p{N}]+/gu;
+const foldStem = (tok: string): string => {
+  const f = tok.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
+  return IRREGULAR_VERB_STEMS[f] ?? f;
+};
+function extractBindingTokens(text: string, exclude: ReadonlySet<string>): string[] {
+  const seen = new Set<string>();
+  const add = (tok: string) => {
+    if (!PREMISE_STOPWORDS.has(tok) && !exclude.has(tok)) seen.add(tok);
+  };
+  for (const m of text.normalize("NFKC").matchAll(CJK_OR_WORD_RE)) {
+    const seg = m[0];
+    if (/[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(seg)) {
+      for (const ch of seg.match(/\p{scx=Han}/gu) ?? []) add(ch);
+      for (const kr of seg.match(/[\p{scx=Hiragana}\p{scx=Katakana}]{2,}/gu) ?? []) {
+        const chars = [...kr];
+        for (let i = 0; i < chars.length - 1; i += 1) add(chars[i]! + chars[i + 1]!);
+      }
+    } else {
+      const stem = foldStem(seg);
+      if (stem.length >= 2) add(stem);
+    }
+  }
+  return [...seen];
+}
+const bindingTokensMatch = (a: string, b: string): boolean =>
+  a === b || (!HAN_CHAR_RE.test(a) && !HAN_CHAR_RE.test(b) && a.length >= 4 && b.length >= 4 && a.slice(0, Math.max(4, Math.min(a.length, b.length) - 2)) === b.slice(0, Math.max(4, Math.min(a.length, b.length) - 2)));
+function polarPremiseBindsToQuestion(premise: string, qp: string, question: string): boolean {
+  const exclude = new Set(normTokenList(qp).map(foldStem));
+  const premiseTokens = extractBindingTokens(premise, exclude), questionTokens = extractBindingTokens(question, exclude);
+  if (premiseTokens.length < 2 || premiseTokens.filter((pt) => questionTokens.some((qt) => bindingTokensMatch(pt, qt))).length < 2) return false;
+  const unquotedQ = stripQuotedSpans(question), normQ = question.normalize("NFKC").replace(/\s+/gu, " ").trim();
+  if (unquotedQ.length > 0 && unquotedQ !== normQ) {
+    const uqP = extractBindingTokens(stripQuotedSpans(premise), exclude), uqQ = extractBindingTokens(unquotedQ, exclude);
+    if (!uqP.some((pt) => uqQ.some((qt) => bindingTokensMatch(pt, qt)))) return false;
+  }
+  return true;
+}
 function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined): string | undefined {
   if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) return undefined;
   const hasQuestion = question !== undefined && question.trim().length > 0 && normTokenList(question).length > 0;
@@ -241,11 +292,12 @@ function findPolarCounterOverride(checks: readonly Record<string, unknown>[], qu
     const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
     const allHolders = extractHolders(check, false), namedHolders = extractHolders(check, true);
     if (normTokenList(qp).length === 0 || allHolders.length === 0 || namedHolders.length === 0 || !allHolders.every((h) => !matchesHolderIdentity(h, qp))) continue;
+    const premise = typeof check.queried_premise === "string" ? check.queried_premise.trim() : "";
     if (hasQuestion) {
       if ((check.is_third_person_named_subject === true || !GENERIC_HOLDERS.has(qp.toLowerCase())) && !appearsInQuestionSurface(qp, question!)) continue;
       if (namedHolders.some((h) => recognizedHolderAppearsInQuestion(h, question!))) continue;
+      if (premise.length === 0 || !polarPremiseBindsToQuestion(premise, qp, question!)) continue;
     }
-    const premise = typeof check.queried_premise === "string" ? check.queried_premise.trim() : "";
     return premise.length > 0 ? `No — ${namedHolders.join(", ")} (${premise}).` : `No — ${namedHolders.join(", ")}.`;
   }
   return undefined;
@@ -279,6 +331,7 @@ const FR_MARKER_RE = /(?<![\p{L}\p{N}_])(?:est-ce|quel(?:le)?s?|quoi|où|quand|c
 const DE_MARKER_RE = /[äöüß]|(?<![\p{L}\p{N}_])(?:was\s+(?:hat|ist|sind|haben|wurde)|welche[rsnm]?|warum|wann|wie\s+viel|wurde|haben\s+sie|für|über)(?![\p{L}\p{N}_])/iu;
 const PT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:onde|quem|qual|quais|não|são)(?![\p{L}\p{N}_])/iu;
 const IT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:dove|chi|quale|quali|perché)(?![\p{L}\p{N}_])/iu;
+const EN_STRICT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/iu;
 
 function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {
   const rawRecLang = typeof record?.question_language === "string" ? record.question_language.trim().toLowerCase() : "";
@@ -293,10 +346,6 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   const kana = (effectiveQ.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
   const hangul = (effectiveQ.match(/\p{Script=Hangul}/gu) ?? []).length;
   const cjk = han + kana + hangul;
-  if (recordLang !== undefined) {
-    if (CJK_ABSTENTION_LANGS.has(recordLang) && cjk > 0 && cjk * 2 >= latin) return recordLang;
-    if (LATIN_ABSTENTION_LANGS.has(recordLang) && latin >= cjk) return recordLang;
-  }
   if (kana > 0 && han + kana >= latin) return "ja";
   if (kana === 0 && han > 0 && han >= latin) return "zh";
   if (hangul > 0 && hangul >= latin) return "ko";
@@ -305,9 +354,26 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   if (DE_MARKER_RE.test(effectiveQ)) return "de";
   if (PT_MARKER_RE.test(effectiveQ)) return "pt";
   if (IT_MARKER_RE.test(effectiveQ)) return "it";
+  if (EN_STRICT_MARKER_RE.test(effectiveQ)) return "en";
+  if (recordLang !== undefined) {
+    if (CJK_ABSTENTION_LANGS.has(recordLang) && cjk > 0) return recordLang;
+    if (LATIN_ABSTENTION_LANGS.has(recordLang) && latin >= cjk) return recordLang;
+  }
   if (ES_SHARED_VERB_RE.test(effectiveQ)) return "es";
   return "en";
 }
+
+const ABSTENTION_TEMPLATES: Record<AbstentionLang, readonly [string, (qp: string) => string, string]> = {
+  ja: ["提供された記憶には", (qp) => `${qp}に関する`, "この質問に答えるための十分な情報がありません。"],
+  zh: ["提供的记忆中没有", (qp) => `关于${qp}`, "回答此问题的足够信息。"],
+  ko: ["제공된 기억에는 ", (qp) => `${qp}에 관한 `, "이 질문에 답하기에 충분한 정보가 없습니다."],
+  es: ["Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta", (qp) => ` sobre ${qp}`, "."],
+  fr: ["Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question", (qp) => ` concernant ${qp}`, "."],
+  de: ["Die vorliegenden Erinnerungen enthalten nicht genügend Informationen, um diese Frage ", (qp) => `zu ${qp} `, "zu beantworten."],
+  pt: ["As memórias fornecidas não contêm informações suficientes para responder a esta pergunta", (qp) => ` sobre ${qp}`, "."],
+  it: ["I ricordi forniti non contengono informazioni sufficienti per rispondere a questa domanda", (qp) => ` su ${qp}`, "."],
+  en: ["The provided memories do not contain sufficient information to answer this question", (qp) => ` for ${qp}`, "."]
+};
 
 function formatAbstentionReply(
   checks: readonly Record<string, unknown>[],
@@ -322,44 +388,8 @@ function formatAbstentionReply(
       break;
     }
   }
-  switch (detectAbstentionLanguage(question, record)) {
-    case "ja":
-      return namedQp !== undefined
-        ? `提供された記憶には${namedQp}に関するこの質問に答えるための十分な情報がありません。`
-        : "提供された記憶にはこの質問に答えるための十分な情報がありません。";
-    case "zh":
-      return namedQp !== undefined
-        ? `提供的记忆中没有关于${namedQp}回答此问题的足够信息。`
-        : "提供的记忆中没有回答此问题的足够信息。";
-    case "ko":
-      return namedQp !== undefined
-        ? `제공된 기억에는 ${namedQp}에 관한 이 질문에 답하기에 충분한 정보가 없습니다.`
-        : "제공된 기억에는 이 질문에 답하기에 충분한 정보가 없습니다.";
-    case "es":
-      return namedQp !== undefined
-        ? `Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta sobre ${namedQp}.`
-        : "Los recuerdos proporcionados no contienen información suficiente para responder esta pregunta.";
-    case "fr":
-      return namedQp !== undefined
-        ? `Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question concernant ${namedQp}.`
-        : "Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question.";
-    case "de":
-      return namedQp !== undefined
-        ? `Die vorliegenden Erinnerungen enthalten nicht genügend Informationen, um diese Frage zu ${namedQp} zu beantworten.`
-        : "Die vorliegenden Erinnerungen enthalten nicht genügend Informationen, um diese Frage zu beantworten.";
-    case "pt":
-      return namedQp !== undefined
-        ? `As memórias fornecidas não contêm informações suficientes para responder a esta pergunta sobre ${namedQp}.`
-        : "As memórias fornecidas não contêm informações suficientes para responder a esta pergunta.";
-    case "it":
-      return namedQp !== undefined
-        ? `I ricordi forniti non contengono informazioni sufficienti per rispondere a questa domanda su ${namedQp}.`
-        : "I ricordi forniti non contengono informazioni sufficienti per rispondere a questa domanda.";
-    case "en":
-      return namedQp !== undefined
-        ? `The provided memories do not contain sufficient information to answer this question for ${namedQp}.`
-        : "The provided memories do not contain sufficient information to answer this question.";
-  }
+  const [head, mid, tail] = ABSTENTION_TEMPLATES[detectAbstentionLanguage(question, record)];
+  return head + (namedQp !== undefined ? mid(namedQp) : "") + tail;
 }
 
 function collectOperandTexts(entries: readonly unknown[]): string {
