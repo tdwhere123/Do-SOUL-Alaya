@@ -296,7 +296,6 @@ async function evaluateItem(
   const extras = {
     ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
     ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
-    ...(nav.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: nav.pinnedExcerpts }),
     alreadyConverged: true
   };
   const verdict = await scoreQaQuestion({

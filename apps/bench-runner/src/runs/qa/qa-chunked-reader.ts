@@ -46,7 +46,11 @@ function formatMapBatchBlock(candidate: QaDeliveredCandidate, localNum: number, 
 }
 
 /** Extract deduplicated proper-noun and acronym tokens (or selective CJK/Hangul surface tokens when absent) from top-ranked candidates. */
-export function buildBridgeEntityHint(nonEmpty: readonly QaDeliveredCandidate[], question: string): string {
+export function buildBridgeEntityHint(
+  nonEmpty: readonly QaDeliveredCandidate[],
+  question: string,
+  scanCount = BRIDGE_ENTITY_SCAN_COUNT
+): string {
   const lowerQuestion = question.toLowerCase();
   const seen = new Set<string>();
   const tokens: string[] = [];
@@ -61,13 +65,13 @@ export function buildBridgeEntityHint(nonEmpty: readonly QaDeliveredCandidate[],
     totalChars += addedLen;
     return tokens.length < MAX_BRIDGE_ENTITY_TOKENS;
   };
-  for (const candidate of nonEmpty.slice(0, BRIDGE_ENTITY_SCAN_COUNT)) {
+  const topCandidates = nonEmpty.slice(0, scanCount);
+  for (const candidate of topCandidates) {
     for (const match of candidate.content.matchAll(ENTITY_TOKEN_RE)) {
       const token = match[0].trim();
       if (!tryPush(token, token.toLowerCase())) return tokens.join(", ");
     }
   }
-  const topCandidates = nonEmpty.slice(0, BRIDGE_ENTITY_SCAN_COUNT);
   if (tokens.length === 0 && topCandidates.some((c) => CJK_HANGUL_RE.test(c.content))) {
     for (const candidate of topCandidates) {
       for (const tok of ftsSurfaceTokens(candidate.content.normalize("NFKC").toLowerCase())) {
@@ -246,9 +250,15 @@ function sessionPrefixOf(sessionId: string | null | undefined): string | undefin
   return /^(.+):r\d+$/u.exec(trimmed)?.[1] ?? trimmed;
 }
 
-function selectDistilledIndices(directIndices: readonly number[], nonEmpty: readonly QaDeliveredCandidate[]): number[] {
+function selectDistilledIndices(
+  directIndices: readonly number[],
+  nonEmpty: readonly QaDeliveredCandidate[],
+  includeTopAnchors = true
+): number[] {
   const selected = new Set<number>(directIndices);
-  for (let i = 0; i < Math.min(ANCHOR_COUNT, nonEmpty.length); i += 1) selected.add(i);
+  if (includeTopAnchors) {
+    for (let i = 0; i < Math.min(ANCHOR_COUNT, nonEmpty.length); i += 1) selected.add(i);
+  }
   for (const idx of directIndices) {
     const curr = nonEmpty[idx];
     const currPrefix = curr !== undefined && curr.content.length <= SHORT_TURN_MAX_CHARS ? sessionPrefixOf(curr.sessionId) : undefined;
@@ -368,14 +378,14 @@ export async function convergeQaCandidates(input: {
   const questionDayMs = parseUtcCalendarDayMs(input.questionDate);
   const chunks = partitionChunkIndices(nonEmpty, questionDayMs);
   if (chunks.length === 0) return { candidates: nonEmpty, pinnedExcerpts: [], mapInvoked: false };
-  const entityHint = buildBridgeEntityHint(nonEmpty, input.question);
+  const entityHint = buildBridgeEntityHint(nonEmpty, input.question, input.forceMap ? 8 : BRIDGE_ENTITY_SCAN_COUNT);
   const { directIndices, mapHits } = await runMapChunks(nonEmpty, chunks, entityHint, input.questionDate, input.question, questionDayMs, input.chat);
   if (directIndices.length === 0) return { candidates: nonEmpty, pinnedExcerpts: [], mapInvoked: false };
   const eventUtc = (idx: number): string | undefined => {
     const d = nonEmpty[idx]?.eventDate;
     return d !== undefined ? normalizeObservationInstantToUtc(d) : undefined;
   };
-  const selectedSorted = selectDistilledIndices(directIndices, nonEmpty).sort(
+  const selectedSorted = selectDistilledIndices(directIndices, nonEmpty, !input.forceMap).sort(
     (a, b) => compareInstantAsc(eventUtc(a), eventUtc(b)) || a - b
   );
   const selectedCandidates = selectedSorted.map((idx) => nonEmpty[idx]!);
