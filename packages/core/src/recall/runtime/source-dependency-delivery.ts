@@ -232,3 +232,42 @@ export function fitSourceDependencyExposure(exposure: HostDependencyExposure, sp
   const summary: HostDependencyExposure = { status: "partial", roots: [], prerequisites: [] };
   return Buffer.byteLength(JSON.stringify(summary)) <= byteLimit ? summary : undefined;
 }
+
+/** Verifies extended host dependency exposure fits within the delivered span without cyclic or out-of-range refs. */
+export function classifyNextExtensionDependencies(
+  depRead: SourceDependencyDeliveryRead,
+  target: SourceEvidenceTarget,
+  contentStart: number,
+  intervalStart: number,
+  nextEnd: number
+): "safe" | "unsafe" | "budget_deferred" {
+  if (depRead.incomplete_occurrences === true) return "unsafe";
+  const { exposure } = depRead;
+  const sameRoot = (ref: { root_id: string; source_version: string; content_digest: string }) =>
+    ref.root_id === target.root_id && ref.source_version === target.source_version && ref.content_digest === target.content_digest;
+  const badRoot = exposure.roots.some(r => r.dependencies === undefined || r.utf8_span[1] <= r.utf8_span[0]
+    || r.utf8_span[0] < intervalStart || r.utf8_span[1] > nextEnd || r.dependencies.some(ref => !sameRoot(ref)));
+  const badPrereq = exposure.prerequisites.some(p => p.status !== "resource_limited" && (
+    (p.status !== "delivered" && p.status !== "partial") || p.dependencies === undefined || p.reference === undefined
+    || !sameRoot(p.reference) || p.utf8_span === undefined || p.utf8_span[0] < contentStart || p.utf8_span[1] > nextEnd
+    || p.dependencies.some(ref => !sameRoot(ref))
+  ));
+  if (badRoot || badPrereq) return "unsafe";
+  if (depRead.resource_limited === true || exposure.prerequisites.some(p => p.status === "resource_limited")) {
+    return "budget_deferred";
+  }
+  if (exposure.status === "unknown" || exposure.roots.length === 0
+    || exposure.prerequisites.length >= HOST_DEPENDENCY_EXPOSURE_LIMIT
+    || !exposure.roots.some(r => r.utf8_span[1] === nextEnd)) {
+    return "unsafe";
+  }
+  const verifyRefs = (refs: readonly NonNullable<typeof exposure.roots[number]["dependencies"]>[number][]): boolean =>
+    refs.every(ref => {
+      const refKey = canonicalJson(ref);
+      const prereq = exposure.prerequisites.find(p => p.reference !== undefined && canonicalJson(p.reference) === refKey);
+      const depSpan = prereq?.utf8_span ?? exposure.roots.find(r => r.occurrence_id === ref.occurrence_id)?.utf8_span;
+      return depSpan !== undefined && depSpan[0] >= contentStart && depSpan[1] <= nextEnd;
+    });
+  return exposure.roots.every(r => verifyRefs(r.dependencies!))
+    && exposure.prerequisites.every(p => verifyRefs(p.dependencies!)) ? "safe" : "unsafe";
+}

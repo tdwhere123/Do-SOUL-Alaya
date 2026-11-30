@@ -50,3 +50,16 @@ export function completeSourceDeliveryEnd(text: string, recordedEnds?: readonly 
   }
   return alignedEnd === 0 ? undefined : alignedEnd;
 }
+
+/** Lower bound on UTF-8 content bytes a hydrated source entry occupies in an encoded page. */
+export function minHydratedSourceEntryBytes(
+  preview: string | undefined,
+  boundaries: SourceDeliveryBoundaries | undefined,
+  contentStart = 0
+): number {
+  if (preview === undefined) return 0;
+  const rawBytes = Buffer.byteLength(preview, "utf8");
+  const ends = sourceDeliveryEnds(boundaries, contentStart);
+  const firstEnd = ends?.find(end => end > 0);
+  return firstEnd === undefined ? rawBytes : Math.min(rawBytes, firstEnd);
+}

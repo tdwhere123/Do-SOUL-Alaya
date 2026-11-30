@@ -6,6 +6,8 @@ import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/re
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
 import { framingReserve } from "../../../recall/runtime/recall-page-fit.js";
+import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "../../../recall/runtime/recall-index-commit.js";
+import { readSelectionDiagnostics } from "../../../recall/runtime/task-evidence-page-selection.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { executeGapAction, type PoolSlot } from "../../../recall/runtime/task-observation-actions.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID }
@@ -381,7 +383,7 @@ describe("observation action safety invariants", () => {
       task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
     } as unknown as ConditionalFieldRecallRequest);
 
-    // (c) input.as_of (2023-10-01) overrides initialIndex.as_of (2023-11-01) and rejects valid_from=2023-10-15
+    // (c1) Prehydration as_of cutoff: input.as_of (2023-10-01) overrides initialIndex.as_of (2023-11-01) and rejects valid_from=2023-10-15; positive control with 2023-11-01 admits both
     const futureText = "bridge post-cutoff note";
     const expFuture = {
       workspace_id: "ws-safety", root_id: "root-future-bridge", source_version: "v1",
@@ -403,33 +405,95 @@ describe("observation action safety invariants", () => {
       workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-future-bridge",
       source_version: "v1", content_digest: DIG_P, evidence_object_id: null
     });
+    const bridgeSourceRootCalls: string[] = [];
     const asOfBase = makeLoopReq({
       nominateSources: () => ({ result: null, witness: [], admitted_roots: [futureBridgeTarget] }),
-      sourceRoot: (req) => ({
-        row: {
-          kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
-          revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
-          content: req.rootId === "root-seed" ? seedText : futureText,
-          content_start: 0, content_end: req.rootId === "root-seed" ? 18 : 23,
-          content_complete: true, original_complete: true, event_time: "2023-10-15T00:00:00.000Z",
-          valid_from: req.rootId === "root-seed" ? "2023-09-01T00:00:00.000Z" : "2023-10-15T00:00:00.000Z",
-          valid_to: null
-        },
-        unavailable: false, rowsRead: 1, bytesRead: 23
-      })
+      sourceRoot: (req) => {
+        bridgeSourceRootCalls.push(req.rootId);
+        return {
+          row: {
+            kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
+            revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
+            content: req.rootId === "root-seed" ? seedText : futureText,
+            content_start: 0, content_end: req.rootId === "root-seed" ? 18 : 23,
+            content_complete: true, original_complete: true, event_time: "2023-10-15T00:00:00.000Z",
+            valid_from: req.rootId === "root-seed" ? "2023-09-01T00:00:00.000Z" : "2023-10-15T00:00:00.000Z",
+            valid_to: null
+          },
+          unavailable: false, rowsRead: 1, bytesRead: 23
+        };
+      }
     });
-    const asOfLoop = runTaskEvidenceObservationLoop({
+    const cloneIndexWithAsOf = (asOfIso: string) => {
+      const cloned = { ...seedRun.index, as_of: asOfIso };
+      attachIndexSurfaces(
+        cloned,
+        captureIndexPreviews(seedRun.index, asOfBase.readers, "ws-safety"),
+        captureIndexSourceMetadata(seedRun.index),
+        captureIndexPassageEnrichment(seedRun.index)
+      );
+      return cloned;
+    };
+    const prehydrateAsOfCutoff = runTaskEvidenceObservationLoop({
       input: {
         ...asOfBase,
-        task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsFutureBridge.observation], max_observation_steps: 2 }
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsFutureBridge.observation], max_observation_steps: 0 }
       } as unknown as ConditionalFieldRecallRequest,
-      initialIndex: { ...seedRun.index, as_of: "2023-11-01T00:00:00.000Z" },
+      initialIndex: cloneIndexWithAsOf("2023-11-01T00:00:00.000Z"),
       cost: new RequestCostLedger(),
       executionReceipt: seedRun.execution_receipt,
-      deliveryId: "del-asof-prec",
-      requestDigest: "req-asof-prec"
+      deliveryId: "del-asof-c1-cutoff",
+      requestDigest: "req-asof-c1-cutoff"
     });
-    expect(asOfLoop.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
+    expect(prehydrateAsOfCutoff.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
+    const prehydrateAsOfPos = runTaskEvidenceObservationLoop({
+      input: {
+        ...asOfBase,
+        as_of: "2023-11-01T00:00:00.000Z",
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsFutureBridge.observation], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: cloneIndexWithAsOf("2023-11-01T00:00:00.000Z"),
+      cost: new RequestCostLedger(),
+      executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-asof-c1-pos",
+      requestDigest: "req-asof-c1-pos"
+    });
+    expect(prehydrateAsOfPos.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed", "root-future-bridge"]);
+
+    // (c2) Gap-action (executeBridgeRecall) as_of cutoff: only obsSeed in observations so while loop genuinely runs executeBridgeRecall
+    const reserve2C2 = framingReserve(2);
+    bridgeSourceRootCalls.length = 0;
+    const gapAsOfCutoff = runTaskEvidenceObservationLoop({
+      input: {
+        ...asOfBase,
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 7, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: cloneIndexWithAsOf("2023-11-01T00:00:00.000Z"),
+      cost: new RequestCostLedger(),
+      executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-asof-c2-cutoff",
+      requestDigest: "req-asof-c2-cutoff"
+    });
+    expect(bridgeSourceRootCalls).toEqual(["root-future-bridge"]);
+    expect(gapAsOfCutoff.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
+
+    bridgeSourceRootCalls.length = 0;
+    const gapAsOfPos = runTaskEvidenceObservationLoop({
+      input: {
+        ...asOfBase,
+        as_of: "2023-11-01T00:00:00.000Z",
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 7, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: cloneIndexWithAsOf("2023-11-01T00:00:00.000Z"),
+      cost: new RequestCostLedger(),
+      executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-asof-c2-pos",
+      requestDigest: "req-asof-c2-pos"
+    });
+    expect(bridgeSourceRootCalls).toEqual(["root-future-bridge"]);
+    expect(gapAsOfPos.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed", "root-future-bridge"]);
 
     // (d) Tight-work boundary (page_budget=2, work_units=framingReserve(2)+7): nominate debits 1, Target #1 debits 5 (leaving 1 loop unit),
     // hydrateAvail holds back 1 before Target #2 and breaks with hitResourceLimit=true; incremental fallback packs Target #1 with 1 unit, keeping framingReserve(2) intact.
@@ -592,5 +656,395 @@ describe("observation action safety invariants", () => {
     expect(okRes.outcome).toBe("observed");
     expect(okRes.addedRootIds).toEqual([target.root_id]);
     expect(okPool.byRoot.get(target.root_id)?.preview).toBe("hydrated missing slot");
+  });
+
+  it("enforces result_kind_view=memory_only and since filter across prehydration and gap hydration (Sol #1)", () => {
+    const seedText = "bridge anchor note";
+    const otherText = "bridge late target";
+    const expSeed = {
+      workspace_id: "ws-safety", root_id: "root-seed", source_version: "v1",
+      content_digest: DIG_U, start_byte: 0, end_byte: Buffer.byteLength(seedText, "utf8"), text: seedText
+    };
+    const catSeed = issueHostSpanCatalog(expSeed, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(seedText, "utf8") }] });
+    const obsSeed = admitGroundedObservation(catSeed, {
+      observation_id: "obs-sol1-seed", task_revision: "rev-sol1", root_id: "root-seed",
+      source_version: "v1", content_digest: DIG_U, mention_span_id: requireHostSpan(catSeed, seedText).span_id,
+      canonical_key: "anchor", compatibility_keys: ["bridge"],
+      subject_match: "true", category_match: "unknown", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    const expOther = {
+      workspace_id: "ws-safety", root_id: "root-sol1-other", source_version: "v1",
+      content_digest: DIG_P, start_byte: 0, end_byte: Buffer.byteLength(otherText, "utf8"), text: otherText
+    };
+    const catOther = issueHostSpanCatalog(expOther, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(otherText, "utf8") }] });
+    const obsOther = admitGroundedObservation(catOther, {
+      observation_id: "obs-sol1-other", task_revision: "rev-sol1", root_id: "root-sol1-other",
+      source_version: "v1", content_digest: DIG_P, mention_span_id: requireHostSpan(catOther, otherText).span_id,
+      canonical_key: "other", compatibility_keys: ["bridge"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsSeed.status !== "admitted" || obsOther.status !== "admitted") throw new Error("admit failed");
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-sol1", query_digest: "qd-sol1",
+      query_tokens: ["bridge"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-sol1", scope_kind: "open_corpus" }
+    };
+    const seedRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-seed",
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: seedText, content_start: 0, content_end: Buffer.byteLength(seedText, "utf8"),
+      content_complete: true, original_complete: true, event_time: "2023-09-25T00:00:00.000Z"
+    };
+    const otherTarget = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-sol1-other",
+      source_version: "v1", content_digest: DIG_P, evidence_object_id: null
+    });
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "bridge", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 8192, max_encoded_bytes: 32_768 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [seedRow], nativeVisits: 1, nativeBytes: 18, rowsRead: 1, bytesRead: 18, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: seedRow, unavailable: false, rowsRead: 1, bytesRead: 18 })
+      },
+      task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 0 }
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const readers = {
+      nominateSources: () => ({ result: null, witness: [], admitted_roots: [otherTarget] }),
+      sourceRoot: (req: { rootId: string }) => ({
+        row: {
+          kind: "source_record" as const, workspace_id: "ws-safety", root_id: req.rootId,
+          revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
+          content: req.rootId === "root-seed" ? seedText : otherText,
+          content_start: 0, content_end: req.rootId === "root-seed" ? 18 : 18,
+          content_complete: true, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+        },
+        unavailable: false, rowsRead: 1, bytesRead: 18
+      })
+    };
+
+    for (const extra of [{ result_kind_view: "memory_only" as const }, { since: "2023-09-22T00:00:00.000Z" }]) {
+      const preRes = runTaskEvidenceObservationLoop({
+        input: {
+          workspace_id: "ws-safety", query_text: "bridge", authorized_scopes: ["project"],
+          budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 10, min_envelope: 2 },
+          delivery_budget: { max_total_tokens: 8192, max_encoded_bytes: 32_768 },
+          snapshot_id: seedRun.index.snapshot_id, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+          enumeration_policy: "native_query", response_view: "full", readers, ...extra,
+          task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsOther.observation], max_observation_steps: 2 }
+        } as unknown as ConditionalFieldRecallRequest,
+        initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+        deliveryId: "del-sol1-pre", requestDigest: "req-sol1-pre"
+      });
+      expect(preRes.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
+
+      const gapPool = { byRoot: new Map<string, PoolSlot>() };
+      const gapRes = executeGapAction({
+        input: { ...makeBaseInput(readers), ...extra } as unknown as ConditionalFieldRecallRequest,
+        gap: { kind: "bridge_recall", query_hint: "bridge", bridge_tokens: ["bridge"] },
+        pool: gapPool, budgetMaxTokens: 4096, cost: new RequestCostLedger()
+      });
+      expect(gapRes.addedRootIds).toEqual([]);
+      expect(gapPool.byRoot.has("root-sol1-other")).toBe(false);
+    }
+  });
+
+  it("rejects incremental fallback when max_total_tokens causes encodeIndexResults to omit Target #1 (Sol #2)", () => {
+    const seedText = "bridge seed";
+    const longTargetText = `bridge second ${"detail ".repeat(26)}`;
+    const expSeed = {
+      workspace_id: "ws-safety", root_id: "root-seed", source_version: "v1",
+      content_digest: DIG_U, start_byte: 0, end_byte: Buffer.byteLength(seedText, "utf8"), text: seedText
+    };
+    const catSeed = issueHostSpanCatalog(expSeed, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(seedText, "utf8") }] });
+    const obsSeed = admitGroundedObservation(catSeed, {
+      observation_id: "obs-sol2-seed", task_revision: "rev-sol2", root_id: "root-seed",
+      source_version: "v1", content_digest: DIG_U, mention_span_id: requireHostSpan(catSeed, seedText).span_id,
+      canonical_key: "seed", compatibility_keys: ["bridge"],
+      subject_match: "true", category_match: "unknown", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsSeed.status !== "admitted") throw new Error(obsSeed.reason);
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-sol2", query_digest: "qd-sol2",
+      query_tokens: ["bridge"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-sol2", scope_kind: "open_corpus" }
+    };
+    const seedRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-seed",
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: seedText, content_start: 0, content_end: Buffer.byteLength(seedText, "utf8"),
+      content_complete: true, original_complete: true, event_time: "2023-09-01T00:00:00.000Z"
+    };
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "bridge", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 10, min_envelope: 2 },
+      delivery_budget: { max_total_tokens: 320, max_encoded_bytes: 32_768 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [seedRow], nativeVisits: 1, nativeBytes: 11, rowsRead: 1, bytesRead: 11, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: seedRow, unavailable: false, rowsRead: 1, bytesRead: 11 })
+      },
+      task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 0 }
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const target2 = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-sol2-omit",
+      source_version: "v1", content_digest: DIG_P, evidence_object_id: null
+    });
+    const reserve2 = framingReserve(2);
+    const loopRes = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "bridge", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2 + 7, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2, min_envelope: 2 },
+        delivery_budget: { max_total_tokens: 320, max_encoded_bytes: 32_768 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "full",
+        readers: {
+          nominateSources: () => ({
+            result: null, witness: [], admitted_roots: [target2],
+            acquisition_resources: { work: 1, memory_bytes: 64, native_bytes: 64, sql_internal_work: "unknown" }
+          }),
+          sourceRoot: (req: { rootId: string }) => ({
+            row: {
+              kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
+              revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
+              content: req.rootId === "root-seed" ? seedText : longTargetText,
+              content_start: 0, content_end: req.rootId === "root-seed" ? Buffer.byteLength(seedText, "utf8") : Buffer.byteLength(longTargetText, "utf8"),
+              content_complete: true, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+            },
+            unavailable: false, rowsRead: 1, nativeWork: 5, bytesRead: 64
+          })
+        },
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-sol2", requestDigest: "req-sol2"
+    });
+    expect(loopRes.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
+    expect(loopRes.execution_receipt.task_delivery_receipt?.selected_roots).toEqual(["root-seed"]);
+    expect(loopRes.execution_receipt.task_delivery_receipt?.within_wire_budget).toBe(true);
+  });
+
+  it("admits resourceLimited 4KiB prefix containing Pin #1 mention and continues to Pin #2; keeps steps_taken=0 on zero-step refusal (Sol #3)", () => {
+    const prefix4k = `pin1 anchor ${"p".repeat(4084)}`;
+    const pin2Text = "pin2 full body";
+    const seedText = "seed anchor";
+    const expSeed = {
+      workspace_id: "ws-safety", root_id: "root-seed", source_version: "v1",
+      content_digest: DIG_U, start_byte: 0, end_byte: Buffer.byteLength(seedText, "utf8"), text: seedText
+    };
+    const catSeed = issueHostSpanCatalog(expSeed, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(seedText, "utf8") }] });
+    const obsSeed = admitGroundedObservation(catSeed, {
+      observation_id: "obs-sol3-seed", task_revision: "rev-sol3", root_id: "root-seed",
+      source_version: "v1", content_digest: DIG_U, mention_span_id: requireHostSpan(catSeed, seedText).span_id,
+      canonical_key: "seed", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    const expPin1 = {
+      workspace_id: "ws-safety", root_id: "root-pin1", source_version: "v1",
+      content_digest: DIG_P, start_byte: 0, end_byte: 4096, text: prefix4k
+    };
+    const catPin1 = issueHostSpanCatalog(expPin1, { requested_subspans: [{ rel_start: 0, rel_end: 11 }] });
+    const obsPin1 = admitGroundedObservation(catPin1, {
+      observation_id: "obs-sol3-pin1", task_revision: "rev-sol3", root_id: "root-pin1",
+      source_version: "v1", content_digest: DIG_P, mention_span_id: requireHostSpan(catPin1, "pin1 anchor").span_id,
+      canonical_key: "pin1", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    const expPin2 = {
+      workspace_id: "ws-safety", root_id: "root-pin2", source_version: "v1",
+      content_digest: DIG_C, start_byte: 0, end_byte: Buffer.byteLength(pin2Text, "utf8"), text: pin2Text
+    };
+    const catPin2 = issueHostSpanCatalog(expPin2, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(pin2Text, "utf8") }] });
+    const obsPin2 = admitGroundedObservation(catPin2, {
+      observation_id: "obs-sol3-pin2", task_revision: "rev-sol3", root_id: "root-pin2",
+      source_version: "v1", content_digest: DIG_C, mention_span_id: requireHostSpan(catPin2, pin2Text).span_id,
+      canonical_key: "pin2", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsSeed.status !== "admitted" || obsPin1.status !== "admitted" || obsPin2.status !== "admitted") throw new Error("admit failed");
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-sol3", query_digest: "qd-sol3",
+      query_tokens: ["anchor"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-sol3", scope_kind: "open_corpus" }
+    };
+    const seedRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-seed",
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: seedText, content_start: 0, content_end: Buffer.byteLength(seedText, "utf8"),
+      content_complete: true, original_complete: true, event_time: "2023-09-01T00:00:00.000Z"
+    };
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 16_384, max_encoded_bytes: 65_536 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [seedRow], nativeVisits: 1, nativeBytes: 11, rowsRead: 1, bytesRead: 11, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: seedRow, unavailable: false, rowsRead: 1, bytesRead: 11 })
+      },
+      task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 0 }
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const partialLoop = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 10, min_envelope: 2 },
+        delivery_budget: { max_total_tokens: 16_384, max_encoded_bytes: 65_536 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "full",
+        readers: {
+          sourceRoot: (req: { rootId: string }) => {
+            if (req.rootId === "root-pin1") {
+              return {
+                row: {
+                  kind: "source_record", workspace_id: "ws-safety", root_id: "root-pin1",
+                  revision: "v1", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+                  content: prefix4k, content_start: 0, content_end: 4096,
+                  content_complete: false, original_complete: true, event_time: "2023-09-10T00:00:00.000Z"
+                },
+                unavailable: false, resourceLimited: true, rowsRead: 1, bytesRead: 4096
+              };
+            }
+            const txt = req.rootId === "root-seed" ? seedText : pin2Text;
+            return {
+              row: {
+                kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
+                revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_C, evidence_object_id: null, scope_class: "project",
+                content: txt, content_start: 0, content_end: Buffer.byteLength(txt, "utf8"),
+                content_complete: true, original_complete: true, event_time: "2023-09-11T00:00:00.000Z"
+              },
+              unavailable: false, rowsRead: 1, bytesRead: Buffer.byteLength(txt, "utf8")
+            };
+          }
+        },
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsPin1.observation, obsPin2.observation], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-sol3-partial", requestDigest: "req-sol3-partial"
+    });
+    const pin1Entry = partialLoop.index.entries.find((e) => e.target.kind === "source_evidence" && e.target.root_id === "root-pin1");
+    expect(pin1Entry?.target.kind === "source_evidence" ? pin1Entry.target.span?.content_complete : undefined).toBe(false);
+    expect(partialLoop.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed", "root-pin1", "root-pin2"]);
+
+    // Zero-step prehydration refusal keeps steps_taken=0 and open_actions_taken=0 while reporting budget_exhausted
+    const zeroStepRefusal = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 10, min_envelope: 2 },
+        delivery_budget: { max_total_tokens: 16_384, max_encoded_bytes: 65_536 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "full",
+        readers: {
+          sourceRoot: (req: { rootId: string }) => {
+            if (req.rootId === "root-pin1") {
+              return { row: null, unavailable: false, resourceLimited: true, rowsRead: 1, bytesRead: 0 };
+            }
+            return { row: seedRow, unavailable: false, rowsRead: 1, bytesRead: 11 };
+          }
+        },
+        task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsPin1.observation], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-sol3-zero", requestDigest: "req-sol3-zero"
+    });
+    expect(zeroStepRefusal.execution_receipt.verified_session?.steps_taken).toBe(0);
+    expect(zeroStepRefusal.execution_receipt.task_delivery_receipt?.resource_vector.open_actions_taken).toBe(0);
+    expect(zeroStepRefusal.execution_receipt.task_delivery_receipt?.execution_status).toBe("budget_exhausted");
+    expect(zeroStepRefusal.execution_receipt.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
+  });
+
+  it("omits unavailable or resourceLimited candidate reads from evaluated_pins so funded prehydration retries them (Sol #5)", () => {
+    const seedText = "seed anchor";
+    const retryText = "retry target body";
+    const expSeed = {
+      workspace_id: "ws-safety", root_id: "root-seed", source_version: "v1",
+      content_digest: DIG_U, start_byte: 0, end_byte: Buffer.byteLength(seedText, "utf8"), text: seedText
+    };
+    const catSeed = issueHostSpanCatalog(expSeed, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(seedText, "utf8") }] });
+    const obsSeed = admitGroundedObservation(catSeed, {
+      observation_id: "obs-sol5-seed", task_revision: "rev-sol5", root_id: "root-seed",
+      source_version: "v1", content_digest: DIG_U, mention_span_id: requireHostSpan(catSeed, seedText).span_id,
+      canonical_key: "seed", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    const expRetry = {
+      workspace_id: "ws-safety", root_id: "root-retry", source_version: "v1",
+      content_digest: DIG_P, start_byte: 0, end_byte: Buffer.byteLength(retryText, "utf8"), text: retryText
+    };
+    const catRetry = issueHostSpanCatalog(expRetry, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(retryText, "utf8") }] });
+    const obsRetry = admitGroundedObservation(catRetry, {
+      observation_id: "obs-sol5-retry", task_revision: "rev-sol5", root_id: "root-retry",
+      source_version: "v1", content_digest: DIG_P, mention_span_id: requireHostSpan(catRetry, retryText).span_id,
+      canonical_key: "retry", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsSeed.status !== "admitted" || obsRetry.status !== "admitted") throw new Error("admit failed");
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-sol5", query_digest: "qd-sol5",
+      query_tokens: ["anchor"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-sol5", scope_kind: "open_corpus" }
+    };
+    const seedRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-seed",
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: seedText, content_start: 0, content_end: Buffer.byteLength(seedText, "utf8"),
+      content_complete: true, original_complete: true, event_time: "2023-09-01T00:00:00.000Z"
+    };
+    const retryRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-retry",
+      revision: "v1", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+      content: retryText, content_start: 0, content_end: Buffer.byteLength(retryText, "utf8"),
+      content_complete: true, original_complete: true, event_time: "2023-09-02T00:00:00.000Z"
+    };
+    let retryReadCount = 0;
+    let seedReadCount = 0;
+    const res = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 8192, max_encoded_bytes: 32_768 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({
+          rows: [
+            seedRow,
+            {
+              kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-retry",
+              revision: "v1", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+              content: undefined, event_time: "2023-09-02T00:00:00.000Z"
+            }
+          ],
+          nativeVisits: 2, nativeBytes: 28, rowsRead: 2, bytesRead: 28, truncated: false, unavailable: false
+        }),
+        sourceRoot: (req: { rootId: string }) => {
+          if (req.rootId === "root-retry") {
+            retryReadCount += 1;
+            if (retryReadCount === 1) {
+              return { row: null, unavailable: false, resourceLimited: true, rowsRead: 1, bytesRead: 0 };
+            }
+            return { row: retryRow, unavailable: false, rowsRead: 1, bytesRead: Buffer.byteLength(retryText, "utf8") };
+          }
+          seedReadCount += 1;
+          return { row: seedRow, unavailable: false, rowsRead: 1, bytesRead: Buffer.byteLength(seedText, "utf8") };
+        }
+      },
+      task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsRetry.observation], max_observation_steps: 0 }
+    } as unknown as ConditionalFieldRecallRequest);
+    const diag = readSelectionDiagnostics(res.index);
+    expect(diag?.evaluated_pins).toContain(`root-seed\0v1\0${DIG_U}`);
+    expect(diag?.evaluated_pins).not.toContain(`root-retry\0v1\0${DIG_P}`);
+    expect(res.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed", "root-retry"]);
+    expect(retryReadCount).toBe(2);
+    expect(seedReadCount).toBeLessThanOrEqual(2);
   });
 });

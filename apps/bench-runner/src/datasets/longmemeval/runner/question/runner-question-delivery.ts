@@ -426,6 +426,7 @@ async function maybeGroundLongMemEvalQa(input: {
     chat: input.qaChat,
     workspaceId: input.workspace.workspaceId,
     chunkedGrounding: true,
+    runBridgeRecall: async ({ query }) => input.workspace!.recall(query, { maxResults: 16 }),
     runFollowupRecall: async (taskEvidence) => input.workspace!.recall(input.question.question, {
       ...input.recallOptions,
       maxResults: Math.max(input.recallOptions?.maxResults ?? resolveQaDeliveryBudget().deliverK, 48),

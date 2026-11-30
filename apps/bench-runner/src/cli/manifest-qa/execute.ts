@@ -6,7 +6,7 @@ import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
 import { publicRecallReaderExtras, selectReaderCalculationDisclosure, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
-import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
+import { asPublicRecord, collectPublicRecallRows, collectResponseRows } from "../../runs/qa/qa-public-recall.js";
 import { packDeliveredPassagesForReader } from "../../runs/qa/qa-session-passage-pack.js";
 import { runGroundedTaskEvidenceRecall } from "../../runs/qa/qa-task-evidence-grounding.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
@@ -289,6 +289,15 @@ async function evaluateItem(
   const workspaceId = item.workspace_id ?? daemon.workspaceId;
   const admittedRootIds = new Set(grounded.admittedObservations.map((obs) => obs.root_id));
   const readerCalculation = selectReaderCalculationDisclosure(grounded.finalRecall, grounded.admission);
+  const filteredSupp = readerCalculation === undefined
+    ? filterOpenQaSupplementaryResponses({
+        finalRecall: grounded.finalRecall,
+        initialRecall: grounded.roundBreakdown.initialRecall,
+        pointerResponses: grounded.roundBreakdown.pointerResponses,
+        bridgeResponses: grounded.roundBreakdown.bridgeResponses,
+        admittedRootIds
+      })
+    : undefined;
   const packed = readerCalculation !== undefined
     ? packDeliveredPassagesForReader({
         finalRecall: grounded.finalRecall,
@@ -298,12 +307,13 @@ async function evaluateItem(
       })
     : packDeliveredPassagesForReader({
         finalRecall: grounded.finalRecall,
-        initialRecall: grounded.roundBreakdown.initialRecall,
-        pointerResponses: grounded.roundBreakdown.pointerResponses,
-        bridgeResponses: grounded.roundBreakdown.bridgeResponses,
+        initialRecall: filteredSupp!.initialRecall,
+        pointerResponses: filteredSupp!.pointerResponses,
+        bridgeResponses: filteredSupp!.bridgeResponses,
         admittedRootIds,
         workspaceId,
-        passageCharBudget: 40_000
+        maxPackedPassages: 28,
+        passageCharBudget: 32_000
       });
   const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
   const mergedMemberIndex = mergeMemberIndex(
@@ -338,6 +348,55 @@ async function evaluateItem(
       delivered_count: packed.passages.length
     }
   };
+}
+
+const SESSION_TURN_ROOT_RE = /^(.+):r(\d+)$/u;
+
+function responseRowRootAndObjectId(row: Record<string, unknown>): { readonly rootId?: string; readonly objectId?: string } {
+  const target = asPublicRecord(row.target);
+  const rootId = typeof target?.root_id === "string" && target.root_id.length > 0 ? target.root_id : undefined;
+  const objectId = typeof row.object_id === "string" && row.object_id.length > 0 ? row.object_id : undefined;
+  return { ...(rootId === undefined ? {} : { rootId }), ...(objectId === undefined ? {} : { objectId }) };
+}
+
+function filterOpenQaSupplementaryResponses(params: Readonly<{
+  finalRecall: unknown;
+  initialRecall: unknown;
+  pointerResponses: readonly unknown[];
+  bridgeResponses: readonly unknown[];
+  admittedRootIds: ReadonlySet<string>;
+}>) {
+  const keepIds = new Set<string>(params.admittedRootIds);
+  const anchorIds = new Set<string>(params.admittedRootIds);
+  for (const row of collectPublicRecallRows(params.finalRecall).slice(0, 6)) {
+    const { rootId, objectId } = responseRowRootAndObjectId(row);
+    if (rootId !== undefined) anchorIds.add(rootId);
+    if (objectId !== undefined) anchorIds.add(objectId);
+  }
+  for (const anchor of anchorIds) {
+    keepIds.add(anchor);
+    const match = SESSION_TURN_ROOT_RE.exec(anchor);
+    if (match === null) continue;
+    const turnIdx = Number(match[2]);
+    if (!Number.isSafeInteger(turnIdx)) continue;
+    if (turnIdx > 0) keepIds.add(`${match[1]}:r${turnIdx - 1}`);
+    keepIds.add(`${match[1]}:r${turnIdx + 1}`);
+  }
+  const rowInKeepSet = (row: Record<string, unknown>): boolean => {
+    const { rootId, objectId } = responseRowRootAndObjectId(row);
+    return (rootId !== undefined && keepIds.has(rootId)) || (objectId !== undefined && keepIds.has(objectId));
+  };
+  const initialRows = collectPublicRecallRows(params.initialRecall);
+  const filteredInitial = { results: initialRows.filter((row, idx) => idx < 8 || rowInKeepSet(row)) };
+  const filteredPointer = params.pointerResponses.flatMap((resp) => {
+    const kept = collectResponseRows(resp).filter(rowInKeepSet);
+    return kept.length > 0 ? [{ results: kept }] : [];
+  });
+  const filteredBridge = params.bridgeResponses.flatMap((resp) => {
+    const kept = collectPublicRecallRows(resp).filter(rowInKeepSet);
+    return kept.length > 0 ? [{ results: kept }] : [];
+  });
+  return { initialRecall: filteredInitial, pointerResponses: filteredPointer, bridgeResponses: filteredBridge };
 }
 
 function mergeMemberIndex(

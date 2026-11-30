@@ -1,15 +1,7 @@
-import { performance } from "node:perf_hooks";
 import {
-  SourceSemanticResourceLedger,
-  indexEntryCacheKey,
   projectCompactRecallResponse,
   projectPassageRecallResponse,
-  renderPassageRecallText,
-  type BoundedActiveConstraintsResult,
-  type DeliveryStageTimingsMs,
-  type IndexEntry,
   type InformationIndex,
-  type PackCandidatePassage,
   type ProjectPassageRecallOptions,
   type RecallTaskEvidenceContext,
   type ScopeCertificate,
@@ -20,28 +12,37 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { ContainerInventoryManifest, ObserverMemberIndexSurface } from "../conditional-field/observers/observe-ports.js";
 import { verifyDecodedDeliveryWithPlan, type VerifiedDecodedDelivery } from "../observation/delivery-receipt-verifier.js";
-import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { advanceTaskObservationSession, checkObservationReservation } from "../observation/task-gap-operator.js";
 import { estimateActionWorkReserve } from "../observation/task-observation-session.js";
 import {
   buildVerifiedContainerScopeCertificate,
-  collectCandidateObligationIds,
   initializeTaskObservationSession,
   pickNextObservationAction,
   reconcileAttachedReceiptWireBudget
 } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
-import { passageEnrichmentRowCharge } from "./passage-match-budget.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, committedRevisionRetentionBytes, discardPreparedIndexState, previewPreparedIndexContinuation, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
-import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
+import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, committedRevisionRetentionBytes, discardPreparedIndexState, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
 import { deliveryBudgetOf, framingReserve, pageResourceRefusal } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
-import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
+import type { RequestCostLedger } from "./request-cost-ledger.js";
+import {
+  buildInitialPool,
+  buildProjectionOpts,
+  buildResourceVector,
+  buildStageTimings,
+  buildWireForAssembly,
+  clonePoolByRoot,
+  fitsPassageHandlerEnvelope,
+  refreshMemberSurface,
+  repackWithAcquiredCandidates,
+  restorePoolByRoot,
+  wirePreservesPlannedEntries
+} from "./task-evidence-loop-repack.js";
 import { readSelectionDiagnostics, recordSelectionDiagnostics } from "./task-evidence-page-selection.js";
-import { availableLoopWork, executeGapAction, hydrateCallerPinnedObservations, remainingRequestWorkUnits, type PoolSlot } from "./task-observation-actions.js";
+import { availableLoopWork, executeGapAction, hydrateCallerPinnedObservations, remainingRequestWorkUnits } from "./task-observation-actions.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
@@ -71,12 +72,20 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   }
   const baseTask: RecallTaskEvidenceContext = maybeTask;
   const { input, initialIndex, cost, deliveryId, requestDigest, pendingRequestDigest } = params;
+  const entrySnap = cost.snapshot();
+  const releasedPreLoopNativeBytes =
+    (entrySnap.phases.acquire?.native_bytes ?? 0) +
+    entrySnap.phases.observe.native_bytes +
+    entrySnap.phases.seed.native_bytes +
+    entrySnap.phases.adjacency.native_bytes +
+    entrySnap.phases.measurement.native_bytes +
+    entrySnap.phases.payload.native_bytes;
   const budget = deliveryBudgetOf(input);
   const finalReserve = framingReserve(input.budget.page_budget);
-  const manifest = queryContainerManifest(input, baseTask, cost, finalReserve);
+  const manifest = queryContainerManifest(input, baseTask, cost, finalReserve, releasedPreLoopNativeBytes);
   const pool = buildInitialPool(initialIndex, input);
   let selectionDiagnostics = readSelectionDiagnostics(initialIndex);
-  const evaluatedRoots = new Set(selectionDiagnostics?.evaluated_roots ?? []);
+  const evaluatedPins = new Set(selectionDiagnostics?.evaluated_pins ?? []);
   const acquiredRootIds = new Set<string>();
   const preHydrated = baseTask.mode === "select" && input.readers.sourceRoot !== undefined && input.cancelled !== true
     ? hydrateCallerPinnedObservations({
@@ -87,11 +96,13 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         cost,
         finalReserve,
         effectiveAsOf: input.as_of ?? initialIndex.as_of,
-        excludedRootIds: evaluatedRoots
+        excludedPins: evaluatedPins,
+        releasedPreLoopNativeBytes
       })
     : { addedRootIds: [] as string[], newlyCoveredBytes: 0, hitResourceLimit: false };
   for (const id of preHydrated.addedRootIds) acquiredRootIds.add(id);
-  let selectedRootIds = [...new Set(initialIndex.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : [])))];
+  const effectiveDeliveryIdFor = (idx: InformationIndex): string =>
+    (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, idx) : issuedDeliveryIdOf(idx)) ?? deliveryId;
   let currentSurface = refreshMemberSurface(input, initialIndex);
   let session = initializeTaskObservationSession({
     maxObservationSteps: baseTask.max_observation_steps,
@@ -104,9 +115,17 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   let currentPreviews = captureIndexPreviews(initialIndex, input.readers, input.workspace_id);
   let currentMetadata: Record<string, RecallSourceMetadata> = { ...captureIndexSourceMetadata(initialIndex) };
   let currentEnrichment = captureIndexPassageEnrichment(initialIndex);
-
-  const effectiveDeliveryIdFor = (idx: InformationIndex): string =>
-    (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, idx) : issuedDeliveryIdOf(idx)) ?? deliveryId;
+  const initialWire = buildWireForAssembly(
+    initialIndex, currentPreviews, currentMetadata, currentSurface,
+    budget.max_total_tokens, effectiveDeliveryIdFor(initialIndex), input.governance
+  );
+  let selectedRootIds = [
+    ...new Set(
+      initialWire.results.flatMap((r) =>
+        r.payload_available === true && r.target.kind === "source_evidence" ? [r.target.root_id] : []
+      )
+    )
+  ];
 
   const evaluateCandidateDelivery = (
     idx: InformationIndex,
@@ -166,6 +185,9 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(nextCert, manifest.status === "verified_complete"));
     }
     let receipt = reconcileAttachedReceiptWireBudget(deliveredPayload, rawEval.receipt, budget.max_encoded_bytes);
+    if (idx !== initialIndex && !wirePreservesPlannedEntries(idx, wire)) {
+      receipt = { ...receipt, within_wire_budget: false };
+    }
     if (passage !== undefined && receipt.within_wire_budget && !fitsPassageHandlerEnvelope(wire, passage, surface, enrichment, receipt, budget)) {
       receipt = { ...receipt, within_wire_budget: false };
     }
@@ -232,13 +254,12 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     });
   }
   if (preHydrated.hitResourceLimit) {
-    session = advanceTaskObservationSession(session, {
-      action_key: "hydrate_caller_pinned",
-      cost: 0,
-      outcome: "resource_limited",
-      newly_covered_bytes: preHydrated.newlyCoveredBytes,
-      newly_admitted_count: preHydrated.addedRootIds.length
-    });
+    const exhaust = Math.max(0, session.total_budget - session.spent_budget - session.finalization_reserve);
+    session = {
+      ...session,
+      spent_budget: session.spent_budget + exhaust,
+      remaining_budget: Math.max(0, session.total_budget - (session.spent_budget + exhaust))
+    };
   }
   let latestEval = runEval();
   while (!preHydrated.hitResourceLimit && session.remaining_steps > 0 && !session.cancelled && latestEval.plan.execution_status === "action_available") {
@@ -249,7 +270,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     const stepOutcome = executeGapAction({
       input, gap: gap.legal_action, pool, budgetMaxTokens: budget.max_total_tokens,
       memberIndex: currentSurface?.member_index, cost, finalizationReserve: session.finalization_reserve,
-      effectiveAsOf: input.as_of ?? initialIndex.as_of
+      effectiveAsOf: input.as_of ?? initialIndex.as_of,
+      releasedPreLoopNativeBytes
     });
     if (stepOutcome.outcome === "resource_limited") {
       session = advanceTaskObservationSession(session, {
@@ -345,7 +367,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       const transferred = transferPreparedIndexStateWithRollback(initialIndex, currentIndex);
       const retentionDelta = Math.max(0, committedRevisionRetentionBytes(transferred.index) - prevRevisionBytes);
       const snap = cost.snapshot();
-      const fitsMemory = snap.native_bytes + snap.charged_retained_bytes + retentionDelta <= input.budget.memory_bytes;
+      const fitsMemory = Math.max(0, snap.native_bytes - releasedPreLoopNativeBytes) + snap.charged_retained_bytes + retentionDelta <= input.budget.memory_bytes;
       const trialEval = evaluateCandidateDelivery(
         transferred.index,
         currentPreviews,
@@ -463,7 +485,8 @@ function queryContainerManifest(
   input: ConditionalFieldRecallRequest,
   task: RecallTaskEvidenceContext,
   cost: RequestCostLedger,
-  finalizationReserve: number
+  finalizationReserve: number,
+  releasedPreLoopNativeBytes = 0
 ): ContainerInventoryManifest | undefined {
   if (
     task.contract.declared_scope.scope_kind !== "frozen_authorized_subset"
@@ -474,7 +497,10 @@ function queryContainerManifest(
   }
   const available = availableLoopWork(input, cost, finalizationReserve);
   const snap = cost.snapshot();
-  const availableBytes = Math.max(0, input.budget.memory_bytes - snap.native_bytes - snap.charged_retained_bytes);
+  const availableBytes = Math.max(
+    0,
+    input.budget.memory_bytes - Math.max(0, snap.native_bytes - releasedPreLoopNativeBytes) - snap.charged_retained_bytes
+  );
   if (available < 1 || availableBytes < 24) {
     return {
       status: "open",
@@ -500,279 +526,4 @@ function queryContainerManifest(
   });
   if (manifestWork > 0) cost.addFieldBudgetWork(manifestWork);
   return manifest;
-}
-
-function clonePoolByRoot(source: ReadonlyMap<string, PoolSlot>): Map<string, PoolSlot> {
-  const copy = new Map<string, PoolSlot>();
-  for (const [k, v] of source) {
-    copy.set(k, {
-      ...v,
-      ...(v.metadata === undefined ? {} : { metadata: { ...v.metadata } }),
-      ...(v.extra_fragments === undefined ? {} : { extra_fragments: v.extra_fragments.map((f) => ({ ...f })) })
-    });
-  }
-  return copy;
-}
-
-function restorePoolByRoot(target: Map<string, PoolSlot>, backup: ReadonlyMap<string, PoolSlot>): void {
-  target.clear();
-  for (const [k, v] of backup) target.set(k, v);
-}
-
-function buildInitialPool(index: InformationIndex, input: ConditionalFieldRecallRequest) {
-  const previews = captureIndexPreviews(index, input.readers, input.workspace_id);
-  const metadata = captureIndexSourceMetadata(index);
-  const enrichment = captureIndexPassageEnrichment(index);
-  const byRoot = new Map<string, PoolSlot>();
-  const nonSourceEntries: IndexEntry[] = [];
-  let templateEntry: IndexEntry | undefined;
-  for (const entry of index.entries) {
-    if (entry.target.kind !== "source_evidence") { nonSourceEntries.push(entry); continue; }
-    templateEntry ??= entry;
-    const key = indexEntryCacheKey(entry);
-    const preview = previews.get(key) ?? "";
-    const span = entry.target.span;
-    const startByte = span?.content_start ?? 0;
-    const extra = enrichment?.[key]?.extra_fragments;
-    byRoot.set(entry.target.root_id, {
-      entry, preview, start_byte: startByte, end_byte: span?.content_end ?? (startByte + Buffer.byteLength(preview, "utf8")),
-      retained_extent: span?.retained_extent ?? "body", content_complete: span?.content_complete ?? true, original_complete: span?.original_complete ?? true,
-      ...(metadata[key] === undefined ? {} : { metadata: metadata[key] }), ...(extra === undefined ? {} : { extra_fragments: [...extra] })
-    });
-  }
-  return { byRoot, nonSourceEntries, templateEntry };
-}
-
-function refreshMemberSurface(input: ConditionalFieldRecallRequest, index: InformationIndex): ObserverMemberIndexSurface | undefined {
-  if (input.readers.renderMemberIndex === undefined) return undefined;
-  const deliveredSourceEntries = index.entries.flatMap((entry, idx) =>
-    entry.target.kind === "source_evidence"
-      ? [{ label: `R${String(idx + 1).padStart(2, "0")}`, rootId: entry.target.root_id }]
-      : []
-  );
-  return input.readers.renderMemberIndex({
-    deliveredRootIds: deliveredSourceEntries.map((entry) => entry.rootId),
-    deliveredSourceEntries,
-    shownCount: index.entries.length,
-    isPassage: input.response_view === "passage"
-  });
-}
-
-function repackWithAcquiredCandidates(params: Readonly<{
-  input: ConditionalFieldRecallRequest; baseTask: RecallTaskEvidenceContext; originIndex: InformationIndex; baseIndex: InformationIndex;
-  pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>;
-  incumbentRoots: readonly string[];
-  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>;
-  nonSourceEntries: readonly IndexEntry[];
-  cost: RequestCostLedger;
-  finalizationReserve: number;
-  manifestPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
-  addedRootIds: readonly string[];
-  newlyCoveredBytes: number;
-  trialAcquiredRootIds: ReadonlySet<string>;
-  fitCandidate: (trial: ReturnType<typeof assembleCandidateIndex>, selectedRootIds: readonly string[], extraWorkOverride?: number) => boolean;
-}>) {
-  const {
-    input, baseTask, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, cost, finalizationReserve,
-    manifestPins, addedRootIds, newlyCoveredBytes, trialAcquiredRootIds, fitCandidate
-  } = params;
-  const maxSourceSlots = Math.max(0, input.budget.page_budget - nonSourceEntries.length);
-  const remainingWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, finalizationReserve)));
-  const selectorWork = addedRootIds.length > 0
-    ? (remainingWork >= 3 ? Math.min(4_000, remainingWork - 1) : 0)
-    : (remainingWork >= 2 ? Math.min(4_000, remainingWork) : 0);
-  if (maxSourceSlots === 0 || (selectorWork < 2 && !(addedRootIds.length > 0 || newlyCoveredBytes > 0))) {
-    const fallbackRoots = maxSourceSlots === 0 ? ([] as string[]) : [...incumbentRoots];
-    return {
-      selectedRootIds: fallbackRoots,
-      assembled: assembleCandidateIndex(originIndex, baseIndex, pool, fallbackRoots, nonSourceEntries),
-      diagnostics: { candidate_count: pool.byRoot.size, selected_roots: fallbackRoots, select_ms: 0 },
-      spentWork: 0,
-      retainIncumbentBackup: maxSourceSlots > 0
-    };
-  }
-  const byCandId = new Map<string, PoolSlot>(), candByRoot = new Map<string, PackCandidatePassage>();
-  const candidates: PackCandidatePassage[] = [...pool.byRoot.values()].map((slot, pos) => {
-    const t = slot.entry.target as Extract<IndexEntry["target"], { kind: "source_evidence" }>;
-    const intervals = [{ workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest, start_byte: slot.start_byte, end_byte: slot.end_byte }];
-    const baseObligations = collectCandidateObligationIds({ intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) });
-    const cand: PackCandidatePassage = {
-      candidate_id: `cand-loop-${pos}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-      intervals, unlocked_component_ids: [], access_position: pos,
-      obligation_ids: baseObligations.length === 0 && trialAcquiredRootIds.has(t.root_id) ? [`acquired:${t.root_id}`] : baseObligations
-    };
-    byCandId.set(cand.candidate_id, slot); candByRoot.set(t.root_id, cand);
-    return cand;
-  });
-  const startedAt = performance.now();
-  let spentWork = 0;
-  let selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
-  let selectedRootIds: string[] = [];
-  if (selectorWork >= 2) {
-    const incumbentIds = incumbentRoots.flatMap((r) => { const c = candByRoot.get(r); return c === undefined ? [] : [c.candidate_id]; });
-    const repackMeter = new SourceSemanticResourceLedger({
-      work_units: selectorWork,
-      memory_bytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes))
-    });
-    selection = selectJointIntervalUnionPack({
-      candidates, max_slots: maxSourceSlots, max_source_bytes: budget.max_total_tokens,
-      ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
-      task_context: {
-        contract: baseTask.contract, observations: baseTask.observations,
-        ...(baseTask.equality_edges === undefined ? {} : { equality_edges: baseTask.equality_edges }),
-        ...(baseTask.difference_edges === undefined ? {} : { difference_edges: baseTask.difference_edges }),
-        ...(baseTask.guard_constraints === undefined ? {} : { guard_constraints: baseTask.guard_constraints }),
-        ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate })
-      },
-      fit_pack: (selected) => {
-        const assemblyWork = Math.max(1, selected.length);
-        if (repackMeter.work < assemblyWork) return false;
-        repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
-        const selectedRoots = selected.map((c) => c.root_id);
-        const trial = assembleCandidateIndex(originIndex, baseIndex, pool, selectedRoots, nonSourceEntries);
-        const verifyWork = Math.max(1, selectedRoots.length + 1);
-        if (repackMeter.work < verifyWork) {
-          if (repackMeter.work > 0) repackMeter.charge(repackMeter.work, 0, "repack fit_pack exhausted");
-          return false;
-        }
-        repackMeter.charge(verifyWork, 0, "repack fit_pack receipt verification");
-        try { return fitCandidate(trial, selectedRoots); }
-        catch { return false; }
-      },
-      meter: repackMeter
-    });
-    if (repackMeter.spentWork > 0) {
-      cost.add("index", { budget_work: repackMeter.spentWork });
-      cost.addFieldBudgetWork(repackMeter.spentWork);
-      spentWork += repackMeter.spentWork;
-    }
-    selectedRootIds = selection.selected_candidate_ids.flatMap((id) => {
-      const t = byCandId.get(id)?.entry.target;
-      return t?.kind === "source_evidence" ? [t.root_id] : [];
-    });
-  }
-  const needsIncrementalFallback = (addedRootIds.length > 0 || newlyCoveredBytes > 0)
-    && (selectorWork < 2 || (selection?.anytime_bounds?.stop_reason === "budget_interrupted"
-      && addedRootIds.some((id) => !selectedRootIds.includes(id))));
-  if (needsIncrementalFallback) {
-    const baseKeep = (selectedRootIds.length > 0 ? selectedRootIds : incumbentRoots)
-      .filter((r) => pool.byRoot.has(r)).slice(0, maxSourceSlots);
-    const incrementalRoots = [...baseKeep];
-    for (const id of addedRootIds) {
-      if (incrementalRoots.length >= maxSourceSlots) break;
-      if (!incrementalRoots.includes(id) && pool.byRoot.has(id)) incrementalRoots.push(id);
-    }
-    const incrementalCands = incrementalRoots.flatMap((r) => { const c = candByRoot.get(r); return c === undefined ? [] : [c]; });
-    if (incrementalRoots.length > 0 && availableLoopWork(input, cost, finalizationReserve) >= 1
-      && computeVersionedIntervalUnionBytes(incrementalCands, input.workspace_id) <= budget.max_total_tokens) {
-      cost.add("index", { budget_work: 1 });
-      cost.addFieldBudgetWork(1);
-      spentWork += 1;
-      const trial = assembleCandidateIndex(originIndex, baseIndex, pool, incrementalRoots, nonSourceEntries);
-      let fits = false;
-      try { fits = fitCandidate(trial, incrementalRoots, 0); } catch { fits = false; }
-      if (fits) {
-        return {
-          selectedRootIds: incrementalRoots, assembled: trial,
-          diagnostics: { candidate_count: pool.byRoot.size, selected_roots: incrementalRoots, select_ms: Math.max(0, performance.now() - startedAt) },
-          spentWork, retainIncumbentBackup: false
-        };
-      }
-    }
-  }
-  const retainIncumbentBackup = selection === undefined || (selection.used_incumbent_fallback && selectedRootIds.length === 0 && incumbentRoots.length > 0);
-  const finalRoots = selection === undefined ? [...incumbentRoots] : selectedRootIds;
-  return {
-    selectedRootIds: finalRoots, assembled: assembleCandidateIndex(originIndex, baseIndex, pool, finalRoots, nonSourceEntries),
-    diagnostics: { ...(selection?.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }), candidate_count: candidates.length, selected_roots: finalRoots, select_ms: Math.max(0, performance.now() - startedAt) },
-    spentWork, retainIncumbentBackup
-  };
-}
-
-function fitsPassageHandlerEnvelope(
-  wire: SoulMemorySearchResponseWire,
-  passage: SoulRecallPassageResponse,
-  surface: ObserverMemberIndexSurface | undefined,
-  enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined,
-  receipt: TaskDeliveryReceipt,
-  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>
-): boolean {
-  const envelope = { ...passage, task_delivery_receipt: receipt };
-  if (Buffer.byteLength(renderPassageRecallText(envelope), "utf8") > budget.max_encoded_bytes) return false;
-  if (enrichment !== undefined) {
-    const baseUsedRowBytes = wire.results.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
-    const remainingRowBytes = Math.max(0, budget.max_total_tokens - baseUsedRowBytes);
-    const enrichCharge = passageEnrichmentRowCharge({
-      enrichment,
-      jsonBytes: Buffer.byteLength(JSON.stringify(passage), "utf8"),
-      projectBaselineJsonBytes: (addressOnly) =>
-        Buffer.byteLength(JSON.stringify(projectPassageRecallResponse(wire, buildProjectionOpts(addressOnly, surface))), "utf8")
-    });
-    if (enrichCharge > remainingRowBytes) return false;
-  }
-  return true;
-}
-
-function assembleCandidateIndex(
-  originIndex: InformationIndex,
-  baseIndex: InformationIndex,
-  pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>,
-  selectedRootIds: readonly string[],
-  nonSourceOverride?: readonly IndexEntry[]
-) {
-  const entries: IndexEntry[] = [];
-  const previews = new Map<string, string>();
-  const metadata: Record<string, RecallSourceMetadata> = {};
-  const enrichment: Record<string, PassageItemEnrichment> = {};
-  for (const rootId of selectedRootIds) {
-    const slot = pool.byRoot.get(rootId);
-    if (slot === undefined) continue;
-    entries.push(slot.entry);
-    const key = indexEntryCacheKey(slot.entry);
-    previews.set(key, slot.preview);
-    if (slot.metadata !== undefined) metadata[key] = slot.metadata;
-    if (slot.extra_fragments !== undefined && slot.extra_fragments.length > 0) enrichment[key] = { extra_fragments: slot.extra_fragments };
-  }
-  entries.push(...(nonSourceOverride ?? pool.nonSourceEntries));
-  const rawIndex: InformationIndex = {
-    ...baseIndex, entries,
-    representation: { ...baseIndex.representation, ...(entries.length > 1 ? { disclosure_codec: "page_delta" as const } : {}) }
-  };
-  const index = previewPreparedIndexContinuation(originIndex, rawIndex);
-  return { index, previews, metadata, ...(Object.keys(enrichment).length === 0 ? {} : { enrichment }) };
-}
-
-function buildWireForAssembly(index: InformationIndex, previews: ReadonlyMap<string, string>, metadata: Readonly<Record<string, RecallSourceMetadata>>, surface: ObserverMemberIndexSurface | undefined, maxTotalTokens: number, deliveryId: string, governance?: BoundedActiveConstraintsResult): SoulMemorySearchResponseWire {
-  const results = encodeIndexResults(index, previews, maxTotalTokens, metadata);
-  return encodeRecallPageResponse({
-    delivery_id: deliveryId.startsWith("delivery_") ? deliveryId : `delivery_${deliveryId}`,
-    index: frameEncodedIndex(index, results), results,
-    active_constraints: governance?.constraints ?? [], active_constraints_count: governance?.total_count ?? null,
-    active_constraints_completeness: governance?.completeness ?? "incomplete", degradation_reason: null,
-    ...(surface?.member_index === undefined || surface.member_index.length === 0 ? {} : { member_index: surface.member_index })
-  });
-}
-
-function buildProjectionOpts(enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined, surface: ObserverMemberIndexSurface | undefined): ProjectPassageRecallOptions {
-  return {
-    ...(surface?.continuity_by_label === undefined ? {} : { continuityByLabel: surface.continuity_by_label }),
-    ...(surface?.directory_attribution_by_label === undefined ? {} : { directoryAttributionByLabel: surface.directory_attribution_by_label }),
-    ...(enrichment === undefined ? {} : { enrichmentByEntryKey: enrichment })
-  };
-}
-
-function buildStageTimings(actual: RequestActualCost, selectMs: number): DeliveryStageTimingsMs {
-  return { compile_ms: actual.phases.compile.inclusive_ms, acquire_ms: actual.phases.acquire?.inclusive_ms ?? 0, observe_ms: actual.phases.observe.inclusive_ms, select_ms: selectMs, encode_ms: actual.phases.payload.inclusive_ms, verify_ms: 0, total_ms: 0 };
-}
-
-function buildResourceVector(input: ConditionalFieldRecallRequest, budget: Readonly<{ max_encoded_bytes: number; max_total_tokens: number }>, cost: RequestCostLedger, openActionsTaken: number) {
-  const actual = cost.snapshot();
-  const workUnitsSpent = cost.totalBudgetWork() ?? Object.values(actual.phases).reduce((s, ph) => s + (ph?.budget_work ?? 0), 0);
-  return {
-    max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes" as const,
-    page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)),
-    memory_bytes_spent: Math.max(0, Math.trunc(actual.charged_retained_bytes)), native_bytes_read: Math.max(0, Math.trunc(actual.native_bytes)),
-    provider_calls: input.prepared_query?.receipt.external_api_attempts === null ? null : Math.max(0, input.prepared_query?.receipt.external_api_attempts ?? 0),
-    garden_enqueue: 0 as const, open_actions_taken: openActionsTaken
-  };
 }

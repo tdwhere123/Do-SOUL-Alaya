@@ -113,11 +113,13 @@ export function projectFromField(
   const prior = payloadRequest?.dependency === undefined ? undefined : deliveredPayloadEntry(queryKey, payloadRequest.target);
   const payloadContinuation = prior?.entry.target.kind === "source_evidence" && payloadRequest !== undefined
     ? { ...payloadRequest, target: prior.entry.target } : payloadRequest;
+  const deliveryBudget = deliveryBudgetOf(input);
   const payload = new BoundedIndexPayload({ sourceFacts: state.source_facts,
     previewCache: state.preview_cache, readers: input.readers, workspaceId: input.workspace_id,
     authorizedScopes: input.authorized_scopes,
     asOf: interpretation.interpretation_clock,
-    contentByteBudget: deliveryBudgetOf(input).max_encoded_bytes,
+    contentByteBudget: deliveryBudget.max_encoded_bytes,
+    ...(payloadContinuation === undefined ? { membershipTokenBudget: deliveryBudget.max_total_tokens } : {}),
     ordinaryDeliveryUnit: (sourceDeliveryConditions(interpretation)?.length ?? 0) > 0,
     remainingMemoryBytes: state.remaining_memory_bytes, manifestationFor,
     onSourceReadFailure: work => cost.add("payload", work),
@@ -476,7 +478,7 @@ function prepareMembershipNavigation(context: ProjectionContext) {
       cost,
       requestDigest: context.requestDigest,
       reserveWorkForFraming: framingReserve(targetSlots) + targetSlots * (2 + MEMORY_PAYLOAD_READ_RESERVE) + Math.min(snapshot.values.length, 8) + 16,
-      reserveMemoryBytes: Math.min(Math.max(32_768, (input.budget.page_budget + 2) * 1024), Math.floor(navigationMeter.bytes / 2))
+      reserveMemoryBytes: Math.min(Math.max(32_768, (input.budget.page_budget + 2) * 8_192), Math.floor(navigationMeter.bytes / 2))
     });
   } finally {
     payload.remainingMemoryBytes = navigationMeter.bytes;

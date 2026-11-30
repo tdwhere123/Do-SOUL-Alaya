@@ -707,11 +707,7 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
           task_evidence: {
             mode: "select",
             contract,
-            observations: [obs0, obs1],
-            equality_edges: [{
-              edge_id: "eq-split-voucher", left_observation_id: obs0.observation_id, right_observation_id: obs1.observation_id,
-              supporting_spans: [obs0.mention_span, obs1.mention_span], epistemic_status: "structural_exact"
-            }],
+            observations: [obs0],
             max_observation_steps: 0
           }
         };
@@ -745,11 +741,7 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         expect(receipt.resource_vector.work_units_spent).toBeGreaterThan(
           zeroSteps.task_delivery_receipt!.resource_vector.work_units_spent
         );
-        expect(receipt.dropped_or_stale_observation_ids).toEqual([]);
-        expect(receipt.recoverable_observation_ids).toEqual(["obs-split-0", "obs-split-1"]);
-        expect(receipt.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
         expect(receipt.scope_status).toBe("exhausted_under_contract");
-        expect(receipt.semantic_status).toBe("certified_complete");
 
         // Post-repack delivery_id + newly acquired label open cleanly via soul.open_pointer
         const secondItem = multiStep.items[1]!;
@@ -763,6 +755,30 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         expect(openResult.isError).toBeUndefined();
         const opened = SoulOpenPointerResponseSchema.parse((openResult.structuredContent as { output: unknown }).output);
         expect(opened.content.content).toContain("Voucher batch date");
+
+        // Submitting joined observations [obs0, obs1] across r0+r1 pre-hydrates r1 and certifies the joined split referent
+        const certifiedRaw = await callSoulRecall(client, {
+          ...zeroStepArgs,
+          max_results: 2,
+          task_evidence: {
+            mode: "select",
+            contract,
+            observations: [obs0, obs1],
+            equality_edges: [{
+              edge_id: "eq-split-voucher", left_observation_id: obs0.observation_id, right_observation_id: obs1.observation_id,
+              supporting_spans: [obs0.mention_span, obs1.mention_span], epistemic_status: "structural_exact"
+            }],
+            max_observation_steps: 0
+          }
+        }, getLastErr);
+        const certified = SoulRecallPassageResponseSchema.parse(certifiedRaw);
+        const certifiedReceipt = certified.task_delivery_receipt!;
+        expect(certified.items).toHaveLength(2);
+        expect(certifiedReceipt.dropped_or_stale_observation_ids).toEqual([]);
+        expect(certifiedReceipt.recoverable_observation_ids).toEqual(["obs-split-0", "obs-split-1"]);
+        expect(certifiedReceipt.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
+        expect(certifiedReceipt.scope_status).toBe("exhausted_under_contract");
+        expect(certifiedReceipt.semantic_status).toBe("certified_complete");
 
         // Evicting Page-1 in-field r0 in favor of out-of-field r1 under max_results=1 keeps Page-2 continuation valid and delivers evicted r0
         const evictPage1Raw = await callSoulRecall(client, {

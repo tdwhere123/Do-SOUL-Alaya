@@ -48,7 +48,7 @@ type TaskSelectionDiagnostics = Readonly<{
   anytime_bounds?: PackAnytimeBounds;
   candidate_count: number;
   selected_roots: readonly string[];
-  evaluated_roots?: readonly string[];
+  evaluated_pins?: readonly string[];
   select_ms: number;
 }>;
 
@@ -61,16 +61,29 @@ type CandidatePayloadInfo = Readonly<{
   retained_extent: "body" | "excerpt" | "gist";
   content_complete: boolean;
   original_complete: boolean;
+  usable_coverage: boolean;
   metadata?: RecallSourceMetadata;
+}>;
+
+type CommittedSpan = Readonly<{
+  root_id: string;
+  source_version: string;
+  content_digest: string;
+  start_byte: number;
+  end_byte: number;
 }>;
 
 type CachedTaskSelection = Readonly<{
   ordered_values: Readonly<{ size: number; at(index: number): FieldValue | undefined }>;
   diagnostics: TaskSelectionDiagnostics;
   selected_candidate_ids: readonly string[];
-  infos: readonly CandidatePayloadInfo[];
+  committed_spans: ReadonlyMap<string, CommittedSpan>;
   task_evidence: RecallTaskEvidenceContext;
 }>;
+
+function pinKeyOf(pin: Readonly<{ root_id: string; source_version: string; content_digest: string }>): string {
+  return `${pin.root_id}\0${pin.source_version}\0${pin.content_digest}`;
+}
 
 const SELECTION_BY_ORIGIN = new WeakMap<FieldEngineState, CachedTaskSelection>();
 const SELECTION_BY_INDEX = new WeakMap<InformationIndex, TaskSelectionDiagnostics>();
@@ -92,19 +105,17 @@ export function readSelectionDiagnostics(index: InformationIndex): TaskSelection
 }
 
 function reconcileCommittedSelection(index: InformationIndex, cached: CachedTaskSelection): TaskSelectionDiagnostics {
-  const { diagnostics, infos, selected_candidate_ids, task_evidence } = cached;
-  const infoById = new Map(infos.map((i) => [i.candidate.candidate_id, i]));
+  const { diagnostics, committed_spans, selected_candidate_ids, task_evidence } = cached;
   const committedRoots = [...new Set(index.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : [])))];
   const committedSourceEntries = index.entries.filter((e) => e.target.kind === "source_evidence");
   const allIntact = committedSourceEntries.length === selected_candidate_ids.length && selected_candidate_ids.every((id) => {
-    const info = infoById.get(id);
-    if (info === undefined) return false;
+    const span = committed_spans.get(id);
+    if (span === undefined) return false;
     return committedSourceEntries.some((e) => {
       if (e.target.kind !== "source_evidence" || e.target.span === undefined) return false;
       const t = e.target;
-      const cand = info.candidate;
-      return t.root_id === cand.root_id && t.source_version === cand.source_version && t.content_digest === cand.content_digest &&
-        t.span!.content_start <= info.start_byte && t.span!.content_end >= info.end_byte;
+      return t.root_id === span.root_id && t.source_version === span.source_version && t.content_digest === span.content_digest &&
+        t.span!.content_start <= span.start_byte && t.span!.content_end >= span.end_byte;
     });
   });
   if (allIntact && committedRoots.length === diagnostics.selected_roots.length) {
@@ -174,13 +185,14 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     work_units: Math.max(0, meter.work - params.reserveWorkForFraming),
     memory_bytes: Math.max(0, meter.bytes - (params.reserveMemoryBytes ?? 32_768))
   });
+  let committedSpansSize = 0;
   try {
     const infos = buildCandidateInfos(allValues, state, input, childMeter, cost);
     if (infos.length === 0) {
       const diagnostics: TaskSelectionDiagnostics = { candidate_count: 0, selected_roots: [], select_ms: Math.max(0, performance.now() - startedAt) };
       const emptyOutcome: CachedTaskSelection = {
         ordered_values: arrayAccessor(allValues), diagnostics,
-        selected_candidate_ids: [], infos: [], task_evidence: input.task_evidence
+        selected_candidate_ids: [], committed_spans: new Map(), task_evidence: input.task_evidence
       };
       SELECTION_BY_ORIGIN.set(originState, emptyOutcome);
       return emptyOutcome.ordered_values;
@@ -211,23 +223,36 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     const selectedSet = new Set(selection.selected_candidate_ids.map((id) => infoById.get(id)!.value));
     const selectedFirst = selection.selected_candidate_ids.map((id) => infoById.get(id)!.value);
     const reordered = [...selectedFirst, ...allValues.filter((v) => !selectedSet.has(v))];
+    const committedSpans = new Map<string, CommittedSpan>();
+    for (const id of selection.selected_candidate_ids) {
+      const info = infoById.get(id);
+      if (info === undefined) continue;
+      committedSpans.set(id, {
+        root_id: info.candidate.root_id,
+        source_version: info.candidate.source_version,
+        content_digest: info.candidate.content_digest,
+        start_byte: info.start_byte,
+        end_byte: info.end_byte
+      });
+    }
+    committedSpansSize = committedSpans.size;
     const diagnostics: TaskSelectionDiagnostics = {
       ...(selection.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }),
       candidate_count: infos.length,
       selected_roots: selection.selected_roots,
-      evaluated_roots: [...new Set(infos.map((i) => i.candidate.root_id))],
+      evaluated_pins: [...new Set(infos.filter((i) => i.usable_coverage).map((i) => pinKeyOf(i.candidate)))],
       select_ms: Math.max(0, performance.now() - startedAt)
     };
     const outcome: CachedTaskSelection = {
       ordered_values: arrayAccessor(reordered), diagnostics,
-      selected_candidate_ids: selection.selected_candidate_ids, infos, task_evidence: input.task_evidence
+      selected_candidate_ids: selection.selected_candidate_ids, committed_spans: committedSpans, task_evidence: input.task_evidence
     };
     SELECTION_BY_ORIGIN.set(originState, outcome);
     return outcome.ordered_values;
   } finally {
     const spentWork = Math.min(meter.work, childMeter.spentWork);
-    const spentBytes = Math.min(meter.bytes, childMeter.spentBytes);
-    if (spentWork > 0 || spentBytes > 0) meter.charge(spentWork, spentBytes, "task-evidence selection");
+    const retainedBytes = Math.min(meter.bytes, Math.min(childMeter.spentBytes, Math.max(64, committedSpansSize * 96)));
+    if (spentWork > 0 || retainedBytes > 0) meter.charge(spentWork, retainedBytes, "task-evidence selection");
   }
 }
 
@@ -357,7 +382,7 @@ function buildCandidateInfos(
 ): CandidatePayloadInfo[] {
   const budget = deliveryBudgetOf(input);
   const referencedRootIds = collectReferencedRootIds(input.task_evidence);
-  const maxRankedCandidates = Math.max(48, input.budget.page_budget * 3);
+  const maxRankedCandidates = Math.min(64, Math.max(48, input.budget.page_budget * 2));
   const infos: CandidatePayloadInfo[] = [];
   let acceptingSourceRank = 0;
   let accessPos = 0;
@@ -377,10 +402,15 @@ function buildCandidateInfos(
     let originalComplete = reuseFacts ? (facts.original_complete ?? true) : true;
     let retainedExtent: "body" | "excerpt" | "gist" = reuseFacts ? (facts.retained_extent ?? "body") : "body";
     let candMeta = facts === undefined ? undefined : sourceMetadataFrom(facts, input.as_of, t.root_kind);
+    let calledSourceRoot = false;
+    let sourceRootUsablePage = false;
 
     if (input.readers.sourceRoot !== undefined && !reuseFacts) {
+      calledSourceRoot = true;
       try {
-        const byteLimit = range !== undefined ? Math.max(1, range.end_byte - range.start_byte) : Math.min(65_536, budget.max_encoded_bytes);
+        const byteLimit = range !== undefined
+          ? Math.max(1, range.end_byte - range.start_byte)
+          : Math.min(16_384, budget.max_total_tokens, budget.max_encoded_bytes);
         const page = input.readers.sourceRoot({
           purpose: "payload", workspaceId: input.workspace_id, rootKind: t.root_kind, rootId: t.root_id,
           revision: t.source_version, digest: t.content_digest, evidenceObjectId: t.evidence_object_id,
@@ -396,6 +426,7 @@ function buildCandidateInfos(
           originalComplete = page.row.original_complete ?? true;
           retainedExtent = page.row.retained_extent === "excerpt" || page.row.retained_extent === "gist" ? page.row.retained_extent : "body";
           candMeta = { ...candMeta, ...sourceMetadataFrom(page.row, input.as_of, t.root_kind) };
+          sourceRootUsablePage = page.resourceLimited !== true && page.row !== null;
         }
       } catch (err) {
         if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
@@ -403,6 +434,9 @@ function buildCandidateInfos(
       }
     }
     const endByte = startByte + Buffer.byteLength(preview, "utf8");
+    const usableCoverage = reuseFacts
+      ? endByte > startByte
+      : (calledSourceRoot ? (sourceRootUsablePage && endByte > startByte) : false);
     const intervals = [{ workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest, start_byte: startByte, end_byte: endByte }];
     const obligationIds = input.task_evidence === undefined ? [] : collectCandidateObligationIds({
       intervals, workspaceId: input.workspace_id, taskEvidence: input.task_evidence
@@ -413,7 +447,7 @@ function buildCandidateInfos(
         intervals, unlocked_component_ids: [], obligation_ids: obligationIds, access_position: rank
       },
       value, preview, start_byte: startByte, end_byte: endByte, retained_extent: retainedExtent,
-      content_complete: contentComplete, original_complete: originalComplete,
+      content_complete: contentComplete, original_complete: originalComplete, usable_coverage: usableCoverage,
       ...(candMeta === undefined ? {} : { metadata: candMeta })
     });
     accessPos += 1;

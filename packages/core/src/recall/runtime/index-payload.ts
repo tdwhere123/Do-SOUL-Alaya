@@ -1,8 +1,6 @@
 import {
-  HOST_DEPENDENCY_EXPOSURE_LIMIT,
   MemoryDimension,
   ScopeClass,
-  canonicalJson,
   indexEntryCacheKey,
   indexMemoryObjectId,
   sameSourceEvidenceRoot,
@@ -23,7 +21,8 @@ import { SOURCE_IDENTITY_HYDRATE_RESERVE, sourceNativeReadCounts, validateSource
 import { createContentPreview } from "./recall-service-helpers.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import { projectSourceDisclosure } from "./source-disclosure.js";
-import { sourceDeliveryEnds } from "./source-delivery-prefix.js";
+import { minHydratedSourceEntryBytes, sourceDeliveryEnds } from "./source-delivery-prefix.js";
+import { classifyNextExtensionDependencies } from "./source-dependency-delivery.js";
 
 export const MEMORY_PAYLOAD_READ_RESERVE = 2 + SOURCE_IDENTITY_HYDRATE_RESERVE;
 
@@ -52,6 +51,8 @@ export class BoundedIndexPayload {
     readonly remainingMemoryBytes: number;
     /** Surface delivery envelope in bytes; hydrated text is a bounded prefix of it. */
     readonly contentByteBudget?: number;
+    /** Page token budget for membership pages; stops tail source hydration once filled. */
+    readonly membershipTokenBudget?: number;
     /** Admitted-condition delivery opens ordinary roots at one physical unit even without association. */
     readonly ordinaryDeliveryUnit?: boolean;
     readonly manifestationFor: (objectId: string) => ManifestationState;
@@ -70,6 +71,18 @@ export class BoundedIndexPayload {
     let remaining = allowance;
     let complete = true;
     let retryable = false;
+    let hydratedMinBytes = 0;
+    let hydratedSourceCount = 0;
+    const tokenBudget = this.input.membershipTokenBudget;
+    const trackMinBytes = (entry: IndexEntry, cacheKey: string): void => {
+      if (tokenBudget === undefined || entry.target.kind !== "source_evidence") return;
+      hydratedSourceCount += 1;
+      hydratedMinBytes += minHydratedSourceEntryBytes(
+        this.previews.get(cacheKey),
+        this.sourceMetadata[cacheKey]?.delivery_boundaries,
+        this.deliveredSpans.get(sourceEvidenceRootKey(entry.target))?.content_start ?? 0
+      );
+    };
     for (const entry of entries) {
       const cacheKey = indexEntryCacheKey(entry);
       const objectId = indexMemoryObjectId(entry);
@@ -115,6 +128,7 @@ export class BoundedIndexPayload {
           && this.previews.has(objectId));
       if (continued === undefined && cachedPreview && (entry.target.kind !== "source_evidence"
         || this.sourceMetadata[cacheKey]?.source_disclosure !== undefined)) {
+        trackMinBytes(entry, cacheKey);
         continue;
       }
       if (entry.target.kind === "source_evidence" && this.sourceMetadata[cacheKey]?.source_disclosure === undefined) {
@@ -133,6 +147,10 @@ export class BoundedIndexPayload {
         continue;
       }
       if (entry.target.kind === "source_evidence") {
+        if (continued === undefined && hydratedSourceCount > 0 && tokenBudget !== undefined && hydratedMinBytes > tokenBudget) {
+          complete = false;
+          continue;
+        }
         // Navigation locates a root, not its evidence. Only an explicit proof support range or a
         // witness variant's host message narrows delivery; ordinary roots start in document order.
         const location = this.input.readers.sourceRootPayloadRange?.(entry.target)
@@ -141,7 +159,7 @@ export class BoundedIndexPayload {
         const hydrated = this.hydrateSourceTarget(entry.target, cacheKey, remaining, location);
         remaining = hydrated.remaining;
         if (hydrated.retryable) retryable = true;
-        if (hydrated.ok) continue;
+        if (hydrated.ok) { trackMinBytes(entry, cacheKey); continue; }
         complete = false;
         if (continued !== undefined || hydrated.retryable || this.previews.has(cacheKey) || retainedContent === undefined) continue;
         const preview = createContentPreview(retainedContent, "excerpt");
@@ -206,7 +224,8 @@ export class BoundedIndexPayload {
         budget: { work_units: Math.max(0, remaining - framing), memory_bytes: Math.max(0, this.remainingMemoryBytes - retentionBytes) } });
       remaining -= read.resources.work;
       this.nativeVisits += read.resources.work; this.nativeBytes += read.resources.native_bytes;
-      this.consumeSourceMemory(read.resources.memory_bytes, key);
+      // Enforce peak traversal budget on remainingMemoryBytes without billing released QueryReadMeter scratch as retained bytes.
+      this.consumeTransientSourceMemory(read.resources.memory_bytes, key);
       // No host inventory means no captured dependency declaration to encode.
       // Omitted response metadata remains unknown; explicit occurrence-level
       // unknown, known-empty and partial/failure exposures still cross the boundary.
@@ -240,6 +259,13 @@ export class BoundedIndexPayload {
   private consumeSourceMemory(bytes: number, cacheKey: string): void {
     const debited = Math.min(bytes, this.remainingMemoryBytes);
     this.consumeMemory(bytes);
+    this.sourceBytes += debited;
+    this.sourcePreviewKeys.add(cacheKey);
+  }
+
+  private consumeTransientSourceMemory(bytes: number, cacheKey: string): void {
+    const debited = Math.min(bytes, this.remainingMemoryBytes);
+    this.remainingMemoryBytes = Math.max(0, this.remainingMemoryBytes - bytes);
     this.sourceBytes += debited;
     this.sourcePreviewKeys.add(cacheKey);
   }
@@ -468,7 +494,8 @@ export class BoundedIndexPayload {
     });
     this.nativeVisits += depRead.resources.work;
     this.nativeBytes += depRead.resources.native_bytes;
-    this.consumeSourceMemory(depRead.resources.memory_bytes, cacheKey);
+    // Enforce peak traversal budget on remainingMemoryBytes without billing discarded verification scratch as retained bytes.
+    this.consumeTransientSourceMemory(depRead.resources.memory_bytes, cacheKey);
     const outcome = classifyNextExtensionDependencies(depRead, target, span.content_start, span.content_end, nextEnd);
     return { safe: outcome === "safe", work: depRead.resources.work,
       ...(outcome === "budget_deferred" ? { budgetDeferred: true } : {}) };
@@ -571,8 +598,10 @@ export class BoundedIndexPayload {
     const content = end === undefined ? page.row.content : Buffer.from(page.row.content).subarray(0, end).toString("utf8");
     const truncated = page.resourceLimited === true || page.row.content_complete === false || content !== page.row.content;
     const metadata = sourceMetadataFrom(page.row, this.input.asOf, target.root_kind);
+    // page.metadataBytes already charged delivery_boundaries above; bill only retained disclosure/scalar metadata here.
+    const { delivery_boundaries: _deliveryBoundaries, ...retainedMeta } = metadata;
     const requiredBytes = metadata.source_disclosure === undefined || this.sourceMetadata[cacheKey]?.source_disclosure !== undefined
-      ? 0 : Buffer.byteLength(JSON.stringify([cacheKey, metadata]), "utf8");
+      ? 0 : Buffer.byteLength(JSON.stringify([cacheKey, retainedMeta]), "utf8");
     if (requiredBytes > this.remainingMemoryBytes) {
       forgetPreview(this.previews, cacheKey, undefined);
       return { ok: false, remaining: nextRemaining, retryable: true };
@@ -755,42 +784,4 @@ function retainedExtentFromHydrate(
   // Observer hydrate currently drops retained_extent; incomplete originals are
   // retained reductions, never the body.
   return originalComplete ? "body" : "excerpt";
-}
-
-function classifyNextExtensionDependencies(
-  depRead: import("./source-dependency-delivery.js").SourceDependencyDeliveryRead,
-  target: SourceEvidenceTarget,
-  contentStart: number,
-  intervalStart: number,
-  nextEnd: number
-): "safe" | "unsafe" | "budget_deferred" {
-  if (depRead.incomplete_occurrences === true) return "unsafe";
-  const { exposure } = depRead;
-  const sameRoot = (ref: { root_id: string; source_version: string; content_digest: string }) =>
-    ref.root_id === target.root_id && ref.source_version === target.source_version && ref.content_digest === target.content_digest;
-  const badRoot = exposure.roots.some(r => r.dependencies === undefined || r.utf8_span[1] <= r.utf8_span[0]
-    || r.utf8_span[0] < intervalStart || r.utf8_span[1] > nextEnd || r.dependencies.some(ref => !sameRoot(ref)));
-  const badPrereq = exposure.prerequisites.some(p => p.status !== "resource_limited" && (
-    (p.status !== "delivered" && p.status !== "partial") || p.dependencies === undefined || p.reference === undefined
-    || !sameRoot(p.reference) || p.utf8_span === undefined || p.utf8_span[0] < contentStart || p.utf8_span[1] > nextEnd
-    || p.dependencies.some(ref => !sameRoot(ref))
-  ));
-  if (badRoot || badPrereq) return "unsafe";
-  if (depRead.resource_limited === true || exposure.prerequisites.some(p => p.status === "resource_limited")) {
-    return "budget_deferred";
-  }
-  if (exposure.status === "unknown" || exposure.roots.length === 0
-    || exposure.prerequisites.length >= HOST_DEPENDENCY_EXPOSURE_LIMIT
-    || !exposure.roots.some(r => r.utf8_span[1] === nextEnd)) {
-    return "unsafe";
-  }
-  const verifyRefs = (refs: readonly NonNullable<typeof exposure.roots[number]["dependencies"]>[number][]): boolean =>
-    refs.every(ref => {
-      const refKey = canonicalJson(ref);
-      const prereq = exposure.prerequisites.find(p => p.reference !== undefined && canonicalJson(p.reference) === refKey);
-      const depSpan = prereq?.utf8_span ?? exposure.roots.find(r => r.occurrence_id === ref.occurrence_id)?.utf8_span;
-      return depSpan !== undefined && depSpan[0] >= contentStart && depSpan[1] <= nextEnd;
-    });
-  return exposure.roots.every(r => verifyRefs(r.dependencies!))
-    && exposure.prerequisites.every(p => verifyRefs(p.dependencies!)) ? "safe" : "unsafe";
 }

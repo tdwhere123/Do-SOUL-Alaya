@@ -387,6 +387,7 @@ async function maybeGroundLocomoQa(
     chat,
     workspaceId: input.workspace.workspaceId,
     chunkedGrounding: true,
+    runBridgeRecall: async ({ query }) => input.workspace.recall(query, { maxResults: 16 }),
     runFollowupRecall: async (taskEvidence) => input.workspace.recall(context.qa.question, {
       maxResults: Math.max(resolveQaDeliveryBudget().deliverK, 48),
       task_evidence: bindCallerTaskEvidence(taskEvidence)

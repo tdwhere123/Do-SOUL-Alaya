@@ -33,6 +33,7 @@ export interface PackDeliveredPassagesInput {
   readonly fallbackAccumulated?: readonly unknown[];
   readonly admittedRootIds?: ReadonlySet<string>;
   readonly workspaceId?: string;
+  readonly maxPackedPassages?: number;
   readonly passageCharBudget?: number;
 }
 
@@ -100,7 +101,7 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
     (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
   const { staged, deliveredIntervals } = stagePassagesForPacking(input, hasRoundBreakdown);
   const grouped = deduplicateContainedPassages(orderBySessionGroups(staged));
-  const ordered = hasRoundBreakdown ? boundOrderedPassages(grouped, MAX_PACKED_PASSAGES) : grouped;
+  const ordered = hasRoundBreakdown ? boundOrderedPassages(grouped, input.maxPackedPassages ?? MAX_PACKED_PASSAGES) : grouped;
   const tierByObjectId = new Map<string, 0 | 1 | 2>();
   for (const entry of ordered) {
     const prev = tierByObjectId.get(entry.candidate.objectId);
