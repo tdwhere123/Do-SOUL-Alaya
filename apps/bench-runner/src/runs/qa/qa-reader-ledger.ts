@@ -233,29 +233,22 @@ function isEffectivePolarCounter(check: Record<string, unknown>, question: strin
   return check.is_polar_yes_no === true && hasPositivePolarQuestionEvidence(question) &&
     check.singular_exclusive_object === true && check.status === "exclusive_other_person_counter_evidence";
 }
-const PREMISE_STOPWORDS = new Set([
-  "did", "do", "does", "is", "are", "was", "were", "has", "have", "had", "the", "a", "an", "and", "or", "this", "that", "these", "those",
-  "in", "on", "at", "to", "for", "of", "with", "by", "from", "he", "she", "it", "they", "his", "her", "my", "your",
-  "este", "esta", "ese", "esa", "el", "la", "los", "las", "un", "una", "en", "de", "con", "por", "para", "y", "et",
-  "吗", "嗎", "吧", "か", "的", "了", "是", "在", "这", "這", "那"
-]);
+const CJK_POLAR_PARTICLES = new Set(["吗", "嗎", "吧", "か", "的", "了", "是", "在"]);
 const IRREGULAR_VERB_STEMS: Record<string, string> = {
-  bought: "buy", made: "make", wrote: "write", written: "write", built: "build", drew: "draw", drawn: "draw",
-  took: "take", taken: "take", gave: "give", given: "give", sold: "sell", won: "win", wore: "wear", worn: "wear",
-  chose: "choose", chosen: "choose", broke: "break", broken: "break", drove: "drive", driven: "drive",
-  ate: "eat", eaten: "eat", paid: "pay", sent: "send", kept: "keep", left: "leave", lost: "lose", found: "find",
-  held: "hold", taught: "teach", brought: "bring", caught: "catch", sang: "sing", sung: "sing", ran: "run"
+  bought: "buy", made: "make", wrote: "write", written: "write", built: "build", drew: "draw", drawn: "draw", took: "take", taken: "take",
+  gave: "give", given: "give", sold: "sell", won: "win", wore: "wear", worn: "wear", chose: "choose", chosen: "choose", broke: "break",
+  broken: "break", drove: "drive", driven: "drive", ate: "eat", eaten: "eat", paid: "pay", sent: "send", kept: "keep", left: "leave",
+  lost: "lose", found: "find", held: "hold", taught: "teach", brought: "bring", caught: "catch", sang: "sing", sung: "sing", ran: "run",
+  flew: "fly", flown: "fly", went: "go", gone: "go", saw: "see", seen: "see", read: "read", spoke: "speak", spoken: "speak", rode: "ride", ridden: "ride"
 };
 const CJK_OR_WORD_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[\p{L}\p{N}]+/gu;
 const foldStem = (tok: string): string => {
   const f = tok.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
   return IRREGULAR_VERB_STEMS[f] ?? f;
 };
-function extractOrderedBindingTokens(text: string, exclude: ReadonlySet<string>): string[] {
+function extractOrderedBindingTokens(text: string): string[] {
   const seq: string[] = [];
-  const add = (tok: string) => {
-    if (!PREMISE_STOPWORDS.has(tok) && !exclude.has(tok)) seq.push(tok);
-  };
+  const add = (tok: string) => { if (!CJK_POLAR_PARTICLES.has(tok)) seq.push(tok); };
   for (const m of text.normalize("NFKC").matchAll(CJK_OR_WORD_RE)) {
     const seg = m[0];
     if (/[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(seg)) {
@@ -266,36 +259,40 @@ function extractOrderedBindingTokens(text: string, exclude: ReadonlySet<string>)
       }
     } else {
       const stem = foldStem(seg);
-      if (stem.length >= 2) add(stem);
+      if (stem.length >= 1) add(stem);
     }
   }
   return seq;
 }
-const bindingTokensMatch = (a: string, b: string): boolean =>
-  a === b || (!HAN_CHAR_RE.test(a) && !HAN_CHAR_RE.test(b) && a.length >= 4 && b.length >= 4 && a.slice(0, Math.max(4, Math.min(a.length, b.length) - 2)) === b.slice(0, Math.max(4, Math.min(a.length, b.length) - 2)));
-function isOrderedBindingSubseq(sub: readonly string[], sup: readonly string[]): boolean {
+function isVerbInflection(base: string, inflected: string, allow3sg: boolean): boolean {
+  if (base.endsWith("e")) return inflected === `${base}d` || (base.length >= 4 && inflected === `${base.slice(0, -1)}ing`) || (allow3sg && inflected === `${base}s`);
+  return inflected === `${base}ed` || inflected === `${base}ing` || inflected === `${base}${base.at(-1)}ed` ||
+    (base.endsWith("y") && inflected === `${base.slice(0, -1)}ied`) ||
+    (allow3sg && (inflected === `${base}s` || inflected === `${base}es` || (base.endsWith("y") && inflected === `${base.slice(0, -1)}ies`)));
+}
+const bindingTokensMatch = (a: string, b: string, allow3sg: boolean): boolean =>
+  a === b || (!/[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(a + b) && a.length >= 3 && b.length >= 3 && (isVerbInflection(a, b, allow3sg) || isVerbInflection(b, a, allow3sg)));
+function isOrderedBindingSubseq(sub: readonly string[], sup: readonly string[], allow3sgAtZero: boolean): boolean {
   let i = 0;
-  for (const t of sup) {
-    if (i < sub.length && bindingTokensMatch(sub[i]!, t)) i += 1;
-  }
+  for (const t of sup) { if (i < sub.length && bindingTokensMatch(sub[i]!, t, allow3sgAtZero && i === 0)) i += 1; }
   return i === sub.length;
 }
 function polarPremiseBindsToQuestion(premise: string, qp: string, question: string): boolean {
-  const exclude = new Set(normTokenList(qp).map(foldStem));
-  const normQ = question.normalize("NFKC");
-  const lastQuoteIdx = [...normQ.matchAll(/(?!(?<=\p{L})['\u2019](?=\p{L}))["'\u2018\u2019\u201c\u201d«»「」『』《》]/gu)].pop()?.index ?? -1;
-  const coreQuestion =
-    lastQuoteIdx < 0
-      ? normQ.replace(/\s+\b(?:when|where|while|before|after|during|for|in|on|at|with|from|cuando|donde|mientras|para|en|con)\b.*$/iu, "")
-      : normQ.slice(0, lastQuoteIdx + 1) + normQ.slice(lastQuoteIdx + 1).replace(/\s+\b(?:when|where|while|before|after|during|cuando|donde|mientras)\b.*$/iu, "");
-  const pSeq = extractOrderedBindingTokens(premise, exclude);
-  const fullQSeq = extractOrderedBindingTokens(normQ, exclude);
-  const coreQSeq = extractOrderedBindingTokens(coreQuestion, exclude);
+  const normQ = question.normalize("NFKC"), qpToks = normTokenList(qp);
+  const qWithoutSubject = qpToks.length === 0 ? normQ : normQ.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${qpToks.map((t) => t.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("[\\s.'\\u2019-]+")}(?![\\p{L}\\p{N}_])`, "iu"), " ");
+  const hasOpenQuote = /["\u2018\u201c«「『《]|(?<!\p{L})'(?=\S)/u.test(qWithoutSubject);
+  const lastQuoteIdx = hasOpenQuote ? ([...qWithoutSubject.matchAll(/(?!(?<=\p{L})['\u2019](?=\p{L}))["'\u2018\u2019\u201c\u201d«»「」『』《》]/gu)].pop()?.index ?? -1) : -1;
+  const coreRaw = lastQuoteIdx < 0
+    ? qWithoutSubject.replace(/\s+\b(?:when|where|while|before|after|during|for|in|on|at|with|from|cuando|donde|mientras|para|en|con)\b.*$/iu, "")
+    : qWithoutSubject.slice(0, lastQuoteIdx + 1) + qWithoutSubject.slice(lastQuoteIdx + 1).replace(/\s+\b(?:when|where|while|before|after|during|cuando|donde|mientras)\b.*$/iu, "");
+  const coreQuestion = coreRaw.replace(/^["'\u2018\u201c¿(\s]*(?:est-ce\s+qu(?:e\b|['\u2019])|(?:did|do|does|is|are|was|were|has|have|had)\b)\s*/iu, "");
+  const pSeq = extractOrderedBindingTokens(premise), fullQSeq = extractOrderedBindingTokens(qWithoutSubject), coreQSeq = extractOrderedBindingTokens(coreQuestion);
   if (pSeq.length < 2 || coreQSeq.length < 2) return false;
   if (pSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t)) && coreQSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t))) {
     return new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
   }
-  return isOrderedBindingSubseq(coreQSeq, pSeq) && isOrderedBindingSubseq(pSeq, fullQSeq);
+  const allow3sg = /^\s*does\b/iu.test(normQ);
+  return isOrderedBindingSubseq(coreQSeq, pSeq, allow3sg) && isOrderedBindingSubseq(pSeq, fullQSeq, allow3sg);
 }
 function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined): string | undefined {
   if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) return undefined;
@@ -340,16 +337,16 @@ const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", 
 const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
   ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:por\s+qué|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/giu, 2],
   ["es", /(?<![\p{L}\p{N}_])(?:está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
-  ["fr", /(?:^|[,;:—–-])\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
-  ["fr", /(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])/giu, 1],
+  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment\s+(?:est|sont|ont|était|va|vont|vas|allez|fait|faire|peut|peuvent|puis|avez|as|se|ça|cela|le|la|les|un|une|ce|cette|ces|il|elle|ils|elles|vous|tu|je|nous|[sjlntd]['\u2019])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
+  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])/giu, 1],
   ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|woher|wohin|wieso|weshalb|wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
   ["de", /(?<![\p{L}\p{N}_])(?:wen|wem|wessen|wurde[ns]?|für|über|nicht|keine[nsmr]?|dieses|dieser|diese|ist|sind|hat|haben)(?![\p{L}\p{N}_])/giu, 1],
-  ["pt", /(?:^|[,;:—–-])\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são|qual|quais)(?![\p{L}\p{N}_])/giu, 2],
-  ["pt", /(?:^|[,;:—–-])\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:isso|isto|aquilo|você|foi|tem)(?![\p{L}\p{N}_])/giu, 1],
-  ["it", /(?:^|[,;:—–-])\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:perché|quale|quali)(?![\p{L}\p{N}_])/giu, 2],
-  ["it", /(?:^|[,;:—–-])\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:è|ha|hanno|sono)(?![\p{L}\p{N}_])/giu, 1],
-  ["en", /(?:^|[,;:—–-])\s*(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should)(?![\p{L}\p{N}_])/giu, 2],
-  ["en", /(?:^|[,;:—–-])\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
+  ["pt", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são|qual|quais)(?![\p{L}\p{N}_])/giu, 2],
+  ["pt", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:isso|isto|aquilo|você|foi|tem)(?![\p{L}\p{N}_])/giu, 1],
+  ["it", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:perché|quale|quali)(?![\p{L}\p{N}_])/giu, 2],
+  ["it", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:è|ha|hanno|sono)(?![\p{L}\p{N}_])/giu, 1],
+  ["en", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should)(?![\p{L}\p{N}_])/giu, 2],
+  ["en", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
 ];
 
 function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {
