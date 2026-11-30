@@ -2359,6 +2359,31 @@ describe("chunked map-reduce reader", () => {
         "《春雨》是王在2020年写的吗？"
       )
     ).toBe("No — 李 (2020年写了《春雨》).");
+    for (const [premise, question, expected] of [
+      ["2020年写了《春雨2》", "《春雨2》是王在2020年写的吗？", "No — 李 (2020年写了《春雨2》)."],
+      ["2021年写了《春雨2》", "《春雨2》是王在2020年写的吗？", "提供的记忆中没有关于王回答此问题的足够信息。"],
+      ["2月第3次演出了《春雨》", "王第2次在3月演出《春雨》了吗？", "提供的记忆中没有关于王回答此问题的足够信息。"],
+      ["3月第2次演出了《春雨》", "王第2次在3月演出《春雨》了吗？", "No — 李 (3月第2次演出了《春雨》)."]
+    ] as const) {
+      expect(
+        extractReaderFinalAnswer(
+          JSON.stringify({
+            premise_checks: [{
+              queried_premise: premise,
+              is_polar_yes_no: true,
+              singular_exclusive_object: true,
+              is_third_person_named_subject: true,
+              queried_person: "王",
+              attested_holders: ["李"],
+              status: "exclusive_other_person_counter_evidence"
+            }],
+            must_abstain: true,
+            final_answer: "是李的。"
+          }),
+          question
+        )
+      ).toBe(expected);
+    }
 
     // Script-proportion & language-marker selection prevents Han proper nouns from flipping English abstentions and handles Spanish/JA/ZH/record.question_language
     expect(
