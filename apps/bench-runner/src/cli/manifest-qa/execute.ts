@@ -316,6 +316,7 @@ async function evaluateItem(
   return verdictRow;
 }
 
+const SUB_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
 const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
 
@@ -333,23 +334,27 @@ export function mergeMemberIndex(
   const toks = (s: string): ReadonlySet<string> => {
     const out = new Set<string>();
     for (const tok of ftsSurfaceTokens(s.normalize("NFKC").toLowerCase())) {
-      const t = tok.text;
-      if (CJK_SCRIPT_RE.test(t)) {
-        const chars = [...t];
-        if (chars.length === 1) out.add(chars[0]!);
-        else {
-          for (let i = 0; i < chars.length - 1; i += 1) out.add(`${chars[i]!}${chars[i + 1]!}`);
-          for (const ch of chars) if (HAN_CHAR_RE.test(ch)) out.add(ch);
-        }
-      } else if (t.length >= 2) out.add(t);
+      for (const sub of tok.text.match(SUB_RUN_RE) ?? []) {
+        if (CJK_SCRIPT_RE.test(sub)) {
+          const chars = [...sub];
+          if (chars.length === 1) out.add(chars[0]!);
+          else {
+            for (let i = 0; i < chars.length - 1; i += 1) out.add(`${chars[i]!}${chars[i + 1]!}`);
+            for (const ch of chars) if (HAN_CHAR_RE.test(ch)) out.add(ch);
+          }
+        } else if (sub.length >= 2) out.add(sub);
+      }
     }
     return out;
   };
   const qToks = toks(question);
   if (mapInvoked) {
+    const entryToks = entries.map((e) => toks(e.line));
+    const df = new Map<string, number>();
+    for (const lToks of entryToks) for (const t of lToks) df.set(t, (df.get(t) ?? 0) + 1);
     const matched = entries.map((entry, idx) => {
       let qMatches = 0;
-      for (const t of toks(entry.line)) if (qToks.has(t)) qMatches += 1;
+      for (const t of entryToks[idx]!) if (qToks.has(t)) qMatches += 1 / (df.get(t) ?? 1);
       return { entry, idx, qMatches };
     }).filter((x) => x.qMatches > 0).sort((a, b) => b.qMatches - a.qMatches || a.idx - b.idx).slice(0, 8).map((x) => x.entry);
     return matched.length > 0 ? matched : entries.slice(0, Math.min(4, entries.length));

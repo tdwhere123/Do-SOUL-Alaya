@@ -1188,5 +1188,15 @@ describe("manifest-qa CLI", () => {
       "2023-05-03: 晚饭买了西红柿和鸡蛋。",
       "2023-05-04: 周末打算去图书馆看书。"
     ]);
+
+    const mixedScriptRecall = {
+      member_index: [
+        ...Array.from({ length: 9 }, (_, i) => ({ line: `2023-06-0${i + 1}: Routine errand was completed on schedule.` })),
+        { line: "2023-06-15: PyCon大会在东京举行。" }
+      ]
+    };
+    const mixedMatched = mergeMemberIndex([mixedScriptRecall], "Where was PyCon?", [], true);
+    expect(mixedMatched).toHaveLength(8);
+    expect(mixedMatched[0]?.line).toBe("2023-06-15: PyCon大会在东京举行。");
   });
 });

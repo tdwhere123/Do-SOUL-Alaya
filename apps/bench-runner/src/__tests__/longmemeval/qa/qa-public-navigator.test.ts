@@ -1389,4 +1389,69 @@ describe("qa-public-navigator", () => {
     expect(compacted[1]).toBe(sharedP2);
     expect(compacted[1]!.content).toBe(sharedP2.content);
   });
+
+  it("advances past pre-opened R01/R02 slots on fq[0] so fq[0]'s R03 reaches round-robin dispatch alongside fq[1]", async () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const makeItem = (idx: number, rootId: string) => ({
+      kind: "source_passage", rank: idx + 1, label: `R${String(idx + 1).padStart(2, "0")}`,
+      source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" }, payload_available: false,
+      target: { kind: "source_evidence", root_kind: "source_record", root_id: rootId, source_version: "v1", content_digest: digestA },
+      fragments: [{ start_byte: 0, end_byte: 24, text: `User: Snippet ${rootId}`, issued_spans: [] }],
+      coverage: { covered_intervals: [], more_after: true, next_offset: 0 }
+    });
+    const chat = vi.fn(async (_sys: string, user: string) => {
+      if (user.includes("Directory lines:")) {
+        return JSON.stringify({ question_time_intervals: [], bridge_queries: ["preopen bridge"], directory_labels: [], objective_kind: "open_qa" });
+      }
+      if (user.includes("Candidate spans:")) {
+        return JSON.stringify({
+          observations: [{ ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current" }],
+          directory_refs: [], followup_queries: ["followup alpha", "followup beta"]
+        });
+      }
+      return JSON.stringify({ hits: [] });
+    });
+    const runRecall = vi.fn(async (args: Record<string, unknown>) => {
+      if (args.query === "preopen bridge") {
+        return { response_view: "passage", delivery_id: "del-fq0", items: [makeItem(0, "sha256:fq0-a"), makeItem(1, "sha256:fq0-b")], directory: [] };
+      }
+      if (args.query === "followup alpha") {
+        return { response_view: "passage", delivery_id: "del-fq0", items: [makeItem(0, "sha256:fq0-a"), makeItem(1, "sha256:fq0-b"), makeItem(2, "sha256:fq0-c")], directory: [] };
+      }
+      if (args.query === "followup beta") {
+        return { response_view: "passage", delivery_id: "del-fq1", items: [makeItem(0, "sha256:fq1-a")], directory: [] };
+      }
+      return {
+        response_view: args.response_view ?? "passage", delivery_id: args.task_evidence ? "del-final" : "del-init",
+        items: [{
+          kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" }, payload_available: true,
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-root", source_version: "v1", content_digest: digestA },
+          fragments: [{
+            start_byte: 0, end_byte: 38, text: "User: Initial followup details anchor.",
+            issued_spans: [{ span_id: "sp_2222333344445555_S1", start_byte: 0, end_byte: 38, text: "User: Initial followup details anchor.", root_id: "sha256:init-root" }]
+          }],
+          coverage: { covered_intervals: [{ start_byte: 0, end_byte: 38 }], more_after: false, next_offset: null }
+        }], directory: []
+      };
+    });
+    const opened: Array<{ deliveryId: string; label: string }> = [];
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      const deliveryId = String(args.delivery_id), label = String(args.label);
+      opened.push({ deliveryId, label });
+      return {
+        object_kind: "source_evidence",
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: `sha256:${deliveryId}-${label}`, source_version: "v1", content_digest: digestA },
+        content: { content: `User: Opened ${deliveryId} ${label}.`, span: { content_start: 0, content_end: 30, content_complete: true } }
+      };
+    });
+    await runPublicQaNavigation({
+      question: "Find both followup details", questionDate: "2023-06-12T00:00:00.000Z", chat, runRecall, runOpenPointer
+    });
+    expect(opened.filter((o) => o.deliveryId === "del-fq0" || o.deliveryId === "del-fq1")).toEqual([
+      { deliveryId: "del-fq0", label: "R01" },
+      { deliveryId: "del-fq0", label: "R02" },
+      { deliveryId: "del-fq0", label: "R03" },
+      { deliveryId: "del-fq1", label: "R01" }
+    ]);
+  });
 });

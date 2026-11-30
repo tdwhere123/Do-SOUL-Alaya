@@ -377,32 +377,32 @@ async function openPostBridgeDirectoriesAndFrontier(
   if (prependedDirResponses.length > 0) pointerAcq.pointerResponses.unshift(...prependedDirResponses);
   const seenFollowupKeys = new Set<string>();
   const followupQueues = followupRecalls.map((fq) =>
-    planDeterministicOpenPointers(fq.response, fq.query, MAX_FOLLOWUP_QUERIES, [], PREFER_ZERO_START_UNDER_BYTES).filter((step) => {
-      const d = typeof step.args.delivery_id === "string" ? step.args.delivery_id : "";
-      const l = typeof step.args.label === "string" ? step.args.label : "";
-      const slotKey = d.length > 0 && l.length > 0 ? `${d}:${l}` : "";
-      if (slotKey.length > 0 && (typeof step.args.start_offset === "number" ? step.args.start_offset : 0) === 0 &&
-        (pointerAcq.openedSlotKeys.has(slotKey) || pointerAcq.openedSlotCoverage.get(slotKey)?.completeFromZero === true)) return false;
-      const callKey = `${d}\0${l}\0${String(step.args.start_offset ?? "")}`;
-      if (seenFollowupKeys.has(callKey)) return false;
-      seenFollowupKeys.add(callKey);
-      return true;
-    })
+    planDeterministicOpenPointers(fq.response, fq.query, MAX_OPEN_POINTER_TOTAL, [], PREFER_ZERO_START_UNDER_BYTES)
   );
-  for (let round = 0, used = 0; round < MAX_FOLLOWUP_QUERIES && used < MAX_FOLLOWUP_QUERIES; round += 1) {
-    for (const queue of followupQueues) {
-      const step = queue[round];
-      if (step === undefined || used >= MAX_FOLLOWUP_QUERIES || pointerAcq.stats.openPointerAttempts >= MAX_OPEN_POINTER_TOTAL) continue;
-      used += 1; await tryOpen(step.args, step.kind);
+  const cursors = followupQueues.map(() => 0);
+  for (let used = 0, progressed = true; used < MAX_FOLLOWUP_QUERIES && progressed;) {
+    progressed = false;
+    for (let qi = 0; qi < followupQueues.length && used < MAX_FOLLOWUP_QUERIES && pointerAcq.stats.openPointerAttempts < MAX_OPEN_POINTER_TOTAL; qi += 1) {
+      const queue = followupQueues[qi]!;
+      while (cursors[qi]! < queue.length) {
+        const step = queue[cursors[qi]!]!; cursors[qi] = cursors[qi]! + 1;
+        const d = typeof step.args.delivery_id === "string" ? step.args.delivery_id : "";
+        const l = typeof step.args.label === "string" ? step.args.label : "";
+        const slotKey = d.length > 0 && l.length > 0 ? `${d}:${l}` : "";
+        if (slotKey.length > 0 && (typeof step.args.start_offset === "number" ? step.args.start_offset : 0) === 0 &&
+          (pointerAcq.openedSlotKeys.has(slotKey) || pointerAcq.openedSlotCoverage.get(slotKey)?.completeFromZero === true)) continue;
+        const callKey = `${d}\0${l}\0${String(step.args.start_offset ?? "")}`;
+        if (seenFollowupKeys.has(callKey)) continue;
+        seenFollowupKeys.add(callKey);
+        used += 1; progressed = true; await tryOpen(step.args, step.kind); break;
+      }
     }
   }
   const shiftedPriorityIndices = pointerAcq.initialShortTurnIndices.map((idx) => idx + prependedDirResponses.length);
   const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
   const remFrontier = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts;
-  if (remFrontier > 0) {
-    for (const frontierArgs of planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(4, remFrontier), shiftedPriorityIndices)) {
-      await tryOpen(frontierArgs, "expand_short_turn");
-    }
+  for (const frontierArgs of remFrontier > 0 ? planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(4, remFrontier), shiftedPriorityIndices) : []) {
+    await tryOpen(frontierArgs, "expand_short_turn");
   }
   return postBridgeDirRootIds;
 }
