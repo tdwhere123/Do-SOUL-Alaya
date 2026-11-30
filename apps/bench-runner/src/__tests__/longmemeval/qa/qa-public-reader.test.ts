@@ -1227,4 +1227,24 @@ describe("chunked map-reduce reader", () => {
     expect(converged.candidates.some((c) => c.objectId === "p-6")).toBe(true);
     expect(converged.matchedQuotes).toEqual([]);
   });
+
+  it("verifies Map quotes strictly against the 10,000-char prefix sent to Map", async () => {
+    const beyondSliceQuote = "hidden detail beyond ten thousand chars";
+    const oversizedContent = `User: Opening summary ${"a".repeat(10_050)} ${beyondSliceQuote}`;
+    const passages = Array.from({ length: 10 }, (_, idx) => ({
+      objectId: `slice-${idx + 1}`,
+      content: idx === 5 ? oversizedContent : `User: Neutral log ${idx + 1}`,
+      eventDate: `2023-05-${String(idx + 1).padStart(2, "0")}T10:00:00.000Z`,
+      sourceRank: idx + 1
+    }));
+    const converged = await convergeQaCandidates({
+      delivered: passages,
+      question: "What detail was mentioned?",
+      questionDate: "2023-06-01",
+      forceMap: true,
+      chat: async () => JSON.stringify({ hits: [{ handle: "B6", quote: beyondSliceQuote, reason: "past 10k" }] })
+    });
+    expect(converged.matchedQuotes).toEqual([]);
+    expect(converged.pinnedExcerpts.some((line) => line.includes(beyondSliceQuote))).toBe(false);
+  });
 });

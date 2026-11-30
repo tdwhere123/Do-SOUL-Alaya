@@ -231,7 +231,7 @@ async function runMapChunks(
         const idx = nextIndex++;
         const chunkIndices = chunks[idx]!;
         const chunkText = formatChunkText(nonEmpty, chunkIndices, questionDayMs);
-        const chunkContents = chunkIndices.map((gi) => nonEmpty[gi]!.content);
+        const chunkContents = chunkIndices.map((gi) => nonEmpty[gi]!.content.slice(0, MAX_PASSAGE_SLICE_CHARS));
         const prompt = `Current date: ${questionDate}\n\nQuestion: ${question}\n\n${hintSection}Memory batch:\n${chunkText}`;
         try {
           const parsed = parseMapBatchHits(await chat(MAP_SYSTEM_UNIVERSAL, prompt), chunkIndices.length, chunkContents);

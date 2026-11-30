@@ -238,23 +238,21 @@ function stagePassagesForPacking(
 function compactMultiTurnSegments(content: string, compactLongUser: boolean, asstLimit: number, asstHead: number, asstTail: number): string | undefined {
   const segments = content.split(SPEAKER_TURN_SPLIT_RE);
   if (segments.length < 2) return undefined;
-  return segments.map((segment) => {
-    if (segment.startsWith("User:") || segment.startsWith("\nUser:")) {
-      if (!compactLongUser || segment.length <= USER_TURN_VERBATIM_LIMIT) return segment;
-      return `${segment.slice(0, USER_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-USER_TURN_TAIL_CHARS)}`;
+  return segments.map((rawSeg) => {
+    const prefix = rawSeg.startsWith("\n") ? "\n" : "";
+    const turn = prefix.length > 0 ? rawSeg.slice(1) : rawSeg;
+    if (turn.startsWith("User:")) {
+      if (!compactLongUser || turn.length <= USER_TURN_VERBATIM_LIMIT) return rawSeg;
+      return `${prefix}${turn.slice(0, USER_TURN_HEAD_CHARS)}\n[...]\n${turn.slice(-USER_TURN_TAIL_CHARS)}`;
     }
-    return segment.length > asstLimit ? `${segment.slice(0, asstHead)}\n[...]\n${segment.slice(-asstTail)}` : segment;
+    return turn.length > asstLimit ? `${prefix}${turn.slice(0, asstHead)}\n[...]\n${turn.slice(-asstTail)}` : rawSeg;
   }).join("");
 }
 function compactPassageContent(content: string, compactLongUser: boolean, asstLimit: number, asstHead: number, asstTail: number): string {
   const multiTurn = compactMultiTurnSegments(content, compactLongUser, asstLimit, asstHead, asstTail);
   if (multiTurn !== undefined) return multiTurn;
-  if (content.startsWith("Assistant:") && content.length > asstLimit) {
-    return `${content.slice(0, asstHead)}\n[...]\n${content.slice(-asstTail)}`;
-  }
-  return compactLongUser && content.length > COMPACT_TRIGGER_CHARS
-    ? `${content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${content.slice(-COMPACT_TAIL_CHARS)}`
-    : content;
+  if (content.startsWith("Assistant:") && content.length > asstLimit) return `${content.slice(0, asstHead)}\n[...]\n${content.slice(-asstTail)}`;
+  return compactLongUser && content.length > COMPACT_TRIGGER_CHARS ? `${content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${content.slice(-COMPACT_TAIL_CHARS)}` : content;
 }
 export function compactLowerTierDistractors(
   passages: readonly QaDeliveredCandidate[], tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>, passageCharBudget: number

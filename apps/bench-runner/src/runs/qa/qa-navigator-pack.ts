@@ -10,8 +10,17 @@ const MAX_SPAN_MENU = 24;
 export const TOP_TIER_ANCHOR_PASSAGES = 4;
 export const MAX_DISTILLED_UNION_PASSAGES = 32;
 export const MAX_DISTILLED_UNION_CHARS = 34_000;
+const MAX_SINGLE_UNION_PASSAGE_CHARS = 10_000;
 const MAX_POST_MERGE_PINNED_QUOTES = 14;
 const MAX_POST_MERGE_QUOTE_CHARS = 280;
+const BOUNDED_ORIGIN = new WeakMap<QaDeliveredCandidate, QaDeliveredCandidate>();
+
+function boundUnionCandidate(cand: QaDeliveredCandidate): QaDeliveredCandidate {
+  if (cand.content.length <= MAX_SINGLE_UNION_PASSAGE_CHARS) return cand;
+  const bounded = { ...cand, content: cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS) };
+  BOUNDED_ORIGIN.set(bounded, cand);
+  return bounded;
+}
 
 export interface CandidateSpanMenuEntry {
   readonly ref: string;
@@ -114,46 +123,49 @@ export function mergeTopAnchorsWithMapHits(
   for (const cand of convergedCandidates) if (isMatched(cand)) quotedUnique.add(cand);
   let remainingQuotedCount = quotedUnique.size;
   let remainingQuotedChars = 0;
-  for (const cand of quotedUnique) remainingQuotedChars += cand.content.length;
+  for (const cand of quotedUnique) remainingQuotedChars += Math.min(cand.content.length, MAX_SINGLE_UNION_PASSAGE_CHARS);
 
   const kept = new Set<QaDeliveredCandidate>();
   const out: QaDeliveredCandidate[] = [];
   let chars = 0;
-  const addCandidate = (cand: QaDeliveredCandidate): void => {
+  const addCandidate = (cand: QaDeliveredCandidate, bounded: QaDeliveredCandidate): void => {
     kept.add(cand);
-    out.push(cand);
-    chars += cand.content.length;
+    out.push(bounded);
+    chars += bounded.content.length;
     if (quotedUnique.has(cand)) {
       remainingQuotedCount -= 1;
-      remainingQuotedChars -= cand.content.length;
+      remainingQuotedChars -= bounded.content.length;
     }
   };
   for (const cand of anchors) {
     if (kept.has(cand)) continue;
+    const bounded = boundUnionCandidate(cand);
     if (isMatched(cand)) {
-      if (out.length < MAX_DISTILLED_UNION_PASSAGES && (out.length === 0 || chars + cand.content.length <= MAX_DISTILLED_UNION_CHARS)) {
-        addCandidate(cand);
+      if (out.length < MAX_DISTILLED_UNION_PASSAGES && chars + bounded.content.length <= MAX_DISTILLED_UNION_CHARS) {
+        addCandidate(cand, bounded);
       }
     } else if (
       out.length + 1 + remainingQuotedCount <= MAX_DISTILLED_UNION_PASSAGES &&
-      chars + cand.content.length + remainingQuotedChars <= MAX_DISTILLED_UNION_CHARS
+      chars + bounded.content.length + remainingQuotedChars <= MAX_DISTILLED_UNION_CHARS
     ) {
-      addCandidate(cand);
+      addCandidate(cand, bounded);
     }
   }
   const quotedConverged = convergedCandidates.filter((c) => !kept.has(c) && isMatched(c));
   const otherConverged = convergedCandidates.filter((c) => !kept.has(c) && !isMatched(c));
   for (const cand of quotedConverged) {
     if (kept.has(cand) || out.length >= MAX_DISTILLED_UNION_PASSAGES) continue;
-    if (out.length > 0 && chars + cand.content.length > MAX_DISTILLED_UNION_CHARS) continue;
-    addCandidate(cand);
+    const bounded = boundUnionCandidate(cand);
+    if (chars + bounded.content.length > MAX_DISTILLED_UNION_CHARS) continue;
+    addCandidate(cand, bounded);
   }
   for (const cand of otherConverged) {
     if (kept.has(cand)) continue;
-    if (out.length >= MAX_DISTILLED_UNION_PASSAGES || chars + cand.content.length > MAX_DISTILLED_UNION_CHARS) {
+    const bounded = boundUnionCandidate(cand);
+    if (out.length >= MAX_DISTILLED_UNION_PASSAGES || chars + bounded.content.length > MAX_DISTILLED_UNION_CHARS) {
       continue;
     }
-    addCandidate(cand);
+    addCandidate(cand, bounded);
   }
   return out;
 }
@@ -175,6 +187,8 @@ export function buildPostMergePinnedExcerpts(
   const byObjectId = new Map<string, Array<{ readonly pos: number; readonly candidate: QaDeliveredCandidate }>>();
   nonEmpty.forEach((candidate, idx) => {
     if (!posByRef.has(candidate)) posByRef.set(candidate, idx);
+    const origin = BOUNDED_ORIGIN.get(candidate);
+    if (origin !== undefined && !posByRef.has(origin)) posByRef.set(origin, idx);
     const bucket = byObjectId.get(candidate.objectId) ?? [];
     bucket.push({ pos: idx, candidate });
     byObjectId.set(candidate.objectId, bucket);
@@ -182,14 +196,10 @@ export function buildPostMergePinnedExcerpts(
   const resolveHit = (item: ConvergeQaMatchedQuote): { readonly pos: number; readonly candidate: QaDeliveredCandidate } | undefined => {
     if (item.candidate !== undefined) {
       const refPos = posByRef.get(item.candidate);
-      if (refPos !== undefined) return { pos: refPos, candidate: nonEmpty[refPos]! };
+      return refPos !== undefined ? { pos: refPos, candidate: nonEmpty[refPos]! } : undefined;
     }
     const bucket = byObjectId.get(item.objectId);
     if (bucket === undefined || bucket.length === 0) return undefined;
-    if (item.candidate !== undefined) {
-      const exactContent = bucket.find((entry) => entry.candidate.content === item.candidate!.content);
-      if (exactContent !== undefined) return exactContent;
-    }
     return bucket.find((entry) => extractVerbatimTurnSlice(entry.candidate.content, item.quote) !== undefined);
   };
   const seen = new Set<string>();

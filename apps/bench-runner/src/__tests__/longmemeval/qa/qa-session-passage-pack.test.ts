@@ -809,4 +809,37 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       expect(lowerDistractor.content).toContain("\n[...]\n");
     }
   });
+
+  it("measures multi-turn Assistant segments without leading newline at exact 700 and 2600 boundaries", () => {
+    const asstExact700 = `Assistant: ${"Exact 700 lower-rank segment. ".repeat(30)}`.slice(0, 700);
+    expect(asstExact700.length).toBe(700);
+    const asstExact2600 = `Assistant: ${"Exact 2600 protected segment. ".repeat(90)}`.slice(0, 2_600);
+    expect(asstExact2600.length).toBe(2_600);
+    const distractorAsst = `Assistant: ${"Verbose lower-rank assistant essay. ".repeat(45)}`;
+    const results = [
+      makePinnedRow("tier0-exact-2600", `User: Prompt\n${asstExact2600}`, { sourceId: "host-session:ex0:r1", digest: DIGEST_A }),
+      ...Array.from({ length: 4 }, (_, i) =>
+        makePinnedRow(`top4-ex-${i + 1}`, `User: Top ${i + 1}`, { sourceId: `host-session:extop${i + 1}:r1`, digest: DIGEST_B })
+      ),
+      makePinnedRow("rank5-exact-700", `User: Quick question.\n${asstExact700}`, { sourceId: "host-session:exr5:r1", digest: DIGEST_C }),
+      ...Array.from({ length: 12 }, (_, i) =>
+        makePinnedRow(`ex-distractor-${i + 1}`, `User: Filler ${i + 1}.\n${distractorAsst}`, {
+          sourceId: `host-session:exld${i + 1}:r1`,
+          digest: DIGEST_B
+        })
+      )
+    ];
+
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: { results },
+      admittedRootIds: new Set(["tier0-exact-2600"]),
+      workspaceId: "ws-pack",
+      passageCharBudget: 12_000
+    });
+
+    const tier0 = packed.passages.find((p) => p.objectId === "tier0-exact-2600")!;
+    const rank5 = packed.passages.find((p) => p.objectId === "rank5-exact-700")!;
+    expect(tier0.content).toBe(`User: Prompt\n${asstExact2600}`);
+    expect(rank5.content).toBe(`User: Quick question.\n${asstExact700}`);
+  });
 });

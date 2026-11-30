@@ -628,4 +628,58 @@ describe("qa-public-navigator", () => {
       .filter((args) => args.source_target !== undefined);
     expect(frontierCalls.map((c) => c.source_target?.root_id)).toEqual(["sha256:partial-frontier"]);
   });
+
+  it("bounds oversized first quoted candidates to 10,000 chars within 34,000 and omits excluded candidate refs without rebinding", () => {
+    const oversizedFirst = {
+      objectId: "oversized-1",
+      content: `User: First oversized quote marker ${"x".repeat(40_000)}`,
+      eventDate: "2023-05-10T10:00:00.000Z",
+      sourceRank: 1
+    };
+    const followUp = {
+      objectId: "followup-2",
+      content: "User: Second Map-quoted evidence turn.",
+      eventDate: "2023-05-11T10:00:00.000Z",
+      sourceRank: 2
+    };
+    const merged = mergeTopAnchorsWithMapHits(
+      [oversizedFirst, followUp],
+      [oversizedFirst, followUp],
+      [
+        { objectId: oversizedFirst.objectId, quote: "First oversized quote marker", candidate: oversizedFirst },
+        { objectId: followUp.objectId, quote: "Second Map-quoted evidence turn.", candidate: followUp }
+      ]
+    );
+    expect(merged).toHaveLength(2);
+    expect(merged[0]!.content.length).toBe(10_000);
+    expect(merged.reduce((sum, c) => sum + c.content.length, 0)).toBeLessThanOrEqual(MAX_DISTILLED_UNION_CHARS);
+    const excerpts = buildPostMergePinnedExcerpts(
+      merged,
+      [
+        { objectId: oversizedFirst.objectId, quote: "First oversized quote marker", candidate: oversizedFirst },
+        { objectId: followUp.objectId, quote: "Second Map-quoted evidence turn.", candidate: followUp }
+      ],
+      "2023-06-01T00:00:00.000Z"
+    );
+    expect(excerpts).toHaveLength(2);
+    expect(excerpts[0]).toContain("[Memory 1 |");
+    expect(excerpts[1]).toContain("[Memory 2 |");
+
+    // Excluded candidate ref sharing objectId with a retained disjoint passage must NOT rebind
+    const retainedDisjoint = {
+      objectId: "shared-obj",
+      content: "User: Retained span with shared phrase inside.",
+      eventDate: "2023-05-12T10:00:00.000Z"
+    };
+    const excludedCandidate = {
+      objectId: "shared-obj",
+      content: "User: Excluded span with shared phrase inside.",
+      eventDate: "2023-05-13T10:00:00.000Z"
+    };
+    expect(buildPostMergePinnedExcerpts(
+      [retainedDisjoint],
+      [{ objectId: "shared-obj", quote: "shared phrase inside", candidate: excludedCandidate }],
+      "2023-06-01T00:00:00.000Z"
+    )).toEqual([]);
+  });
 });
