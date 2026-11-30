@@ -266,7 +266,7 @@ describe("qa-public-navigator", () => {
     expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({ response_view: "full", include_issued_spans: true }));
     const recallArgs = runRecall.mock.calls.map(([args]) => args as Record<string, unknown>);
     expect(recallArgs.filter((c) => c.task_evidence === undefined).every((c) =>
-      c.response_view === "passage" && c.max_results === 24 && c.include_issued_spans === true
+      c.response_view === "full" && c.max_results === 24 && c.include_issued_spans === true
     )).toBe(true);
     const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
     expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeUndefined();
@@ -336,7 +336,7 @@ describe("qa-public-navigator", () => {
     });
 
     expect(recallCalls.every((c) => c.query_coordinates === undefined)).toBe(true);
-    expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "passage")).toBe(true);
+    expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "full")).toBe(true);
     expect(recallCalls.some((c) => c.response_view === "full" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
     expect(nav.mapInvoked).toBe(false);
     expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(9);
@@ -350,27 +350,28 @@ describe("qa-public-navigator", () => {
     const initialRecall = {
       response_view: "passage",
       delivery_id: "del-front",
-      items: Array.from({ length: 18 }, (_, i) => ({
-        kind: "source_passage",
-        rank: i + 1,
-        label: `R${String(i + 1).padStart(2, "0")}`,
-        source_time: { kind: "known", at: `2023-05-${String(i + 1).padStart(2, "0")}T10:00:00.000Z` },
-        payload_available: true,
-        target: {
-          kind: "source_evidence",
-          root_kind: "source_record",
-          root_id: `sha256:root-r${String(i + 1).padStart(2, "0")}`,
-          source_version: "v1",
-          content_digest: digestA
-        },
-        fragments: [{
-          start_byte: 0,
-          end_byte: 64,
-          text: i === 16
+      items: Array.from({ length: 18 }, (_, i) => {
+        const text = i === 0
+          ? "User: Sam: Short opening question?"
+          : i === 16
             ? "User: Elena: I joined a coastal rowing club in harbor town."
-            : `User: Sam: Routine daily log entry number ${i + 1} with filler words.`
-        }]
-      }))
+            : `User: Sam: Routine daily log entry number ${i + 1} with filler words.`.padEnd(1_600, " x");
+        return {
+          kind: "source_passage",
+          rank: i + 1,
+          label: `R${String(i + 1).padStart(2, "0")}`,
+          source_time: { kind: "known", at: `2023-05-${String(i + 1).padStart(2, "0")}T10:00:00.000Z` },
+          payload_available: true,
+          target: {
+            kind: "source_evidence",
+            root_kind: "source_record",
+            root_id: `sha256:root-r${String(i + 1).padStart(2, "0")}`,
+            source_version: "v1",
+            content_digest: digestA
+          },
+          fragments: [{ start_byte: 0, end_byte: text.length, text }]
+        };
+      })
     };
 
     const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
@@ -1453,5 +1454,66 @@ describe("qa-public-navigator", () => {
       { deliveryId: "del-fq0", label: "R03" },
       { deliveryId: "del-fq1", label: "R01" }
     ]);
+  });
+
+  it("uses directory-first Call-2 schema, deterministically fills >=2-overlap D<m> refs, and skips Map when totalPackedChars <= 22_000", async () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    let call2System = "";
+    const openedDirs: string[] = [];
+    const makeSmallItem = (idx: number, text: string, available = true) => ({
+      kind: "source_passage", rank: idx, label: `R${String(idx).padStart(2, "0")}`,
+      source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" }, payload_available: available,
+      target: { kind: "source_evidence", root_kind: "source_record", root_id: `sha256:pack-${idx}-${available}`, source_version: "v1", content_digest: digestA },
+      fragments: [{ start_byte: 0, end_byte: text.length, text, issued_spans: idx === 1 ? [{ span_id: "sp_3333444455556666_S1", start_byte: 0, end_byte: text.length, text, root_id: `sha256:pack-${idx}-${available}` }] : [] }],
+      coverage: { covered_intervals: available ? [{ start_byte: 0, end_byte: text.length }] : [], more_after: !available, next_offset: available ? null : 0 }
+    });
+    const chat = vi.fn(async (system: string, user: string) => {
+      if (user.includes("Directory lines:")) {
+        return JSON.stringify({ question_time_intervals: [], bridge_queries: ["pottery kiln studio"], directory_labels: [], objective_kind: "open_qa" });
+      }
+      if (user.includes("Candidate spans:")) {
+        call2System = system;
+        return JSON.stringify({ directory_refs: ["D01"], followup_queries: [], observations: [] });
+      }
+      throw new Error("Map should NOT be called when totalPackedChars <= 22_000 even with 18+ passages");
+    });
+    const runRecall = vi.fn(async (args: Record<string, unknown>) => {
+      if (args.query === "pottery kiln studio") {
+        return {
+          response_view: "full", delivery_id: "del-bridge-e",
+          items: [makeSmallItem(1, "User: Bridge kiln stub 1.", false), makeSmallItem(2, "User: Bridge kiln stub 2.", false)],
+          directory: [
+            { label: "R21", date: "2023-06-01", line: "Ceramic studio pottery kiln temperature log", in_pool: false },
+            { label: "R22", date: "2023-06-02", line: "Ceramic kiln shelving inventory", in_pool: false },
+            { label: "R23", date: "2023-06-03", line: "Ceramic museum brochure", in_pool: false },
+            { label: "R24", date: "2023-06-04", line: "Ceramic glaze recipe studio binder", in_pool: false }
+          ]
+        };
+      }
+      return {
+        response_view: "full", delivery_id: args.task_evidence ? "del-final-e" : "del-wave-e",
+        items: Array.from({ length: 18 }, (_, i) => makeSmallItem(i + 1, `User: Ceramic pottery kiln glaze note #${i + 1}.`)),
+        directory: []
+      };
+    });
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      const lbl = String(args.label ?? "");
+      if (String(args.delivery_id) === "del-bridge-e" && lbl.startsWith("R2")) openedDirs.push(lbl);
+      return {
+        object_kind: "source_evidence",
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: `sha256:${String(args.delivery_id)}-${lbl}`, source_version: "v1", content_digest: digestA },
+        content: { content: `User: Opened directory ${lbl}.`, span: { content_start: 0, content_end: 25, content_complete: true } }
+      };
+    });
+    const nav = await runPublicQaNavigation({
+      question: "What ceramic pottery kiln glaze notes do I have in my studio?",
+      questionDate: "2023-06-12T00:00:00.000Z", chat, runRecall, runOpenPointer
+    });
+    expect(call2System.indexOf('"directory_refs"')).toBeLessThan(call2System.indexOf('"observations"'));
+    expect(call2System.indexOf('"followup_queries"')).toBeLessThan(call2System.indexOf('"observations"'));
+    expect(openedDirs).toEqual(["R21", "R24", "R22"]);
+    expect(openedDirs).not.toContain("R23");
+    expect(nav.mapInvoked).toBe(false);
+    expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(18);
   });
 });

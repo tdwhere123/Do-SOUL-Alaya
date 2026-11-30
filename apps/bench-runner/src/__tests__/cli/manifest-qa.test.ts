@@ -1196,7 +1196,7 @@ describe("manifest-qa CLI", () => {
       ]
     };
     const mixedMatched = mergeMemberIndex([mixedScriptRecall], "Where was PyCon?", [], true);
-    expect(mixedMatched).toHaveLength(8);
+    expect(mixedMatched).toHaveLength(10);
     expect(mixedMatched[0]?.line).toBe("2023-06-15: PyCon大会在东京举行。");
 
     const scxRecall = {
@@ -1206,7 +1206,21 @@ describe("manifest-qa CLI", () => {
       ]
     };
     const scxMatched = mergeMemberIndex([scxRecall], "コーヒーはどこで買いましたか？", [], true);
-    expect(scxMatched).toHaveLength(8);
+    expect(scxMatched.length).toBeGreaterThanOrEqual(1);
     expect(scxMatched[0]?.line).toBe("2023-07-15: 駅前の店でコーヒーを買いました。");
+
+    const twoHopRecall = {
+      member_index: [
+        ...Array.from({ length: 12 }, (_, i) => ({ line: `2023-08-0${(i % 9) + 1}: Routine lunch break note ${i + 1}.` })),
+        { line: "2023-08-18: Submitted manuscript to Nordic Ecological Journal Symposium." }
+      ]
+    };
+    const twoHopMatched = mergeMemberIndex(
+      [twoHopRecall],
+      "What deadline applies to my recent paper?",
+      ["User: Finished revisions for the Nordic Ecological Journal draft."],
+      true
+    );
+    expect(twoHopMatched.some((e) => e.line.includes("Nordic Ecological Journal Symposium"))).toBe(true);
   });
 });

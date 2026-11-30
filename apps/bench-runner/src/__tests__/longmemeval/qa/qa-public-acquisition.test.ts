@@ -596,5 +596,24 @@ describe("qa-public-acquisition", () => {
       "root-r01-next2",
       "root-r02-next2"
     ]);
+
+    // When maxCalls = 6 (> 4), reserves up to 2 slots for prev_round_in_session so session openers are reachable alongside next hops
+    const extraResponses = Array.from({ length: 5 }, (_, i) => ({
+      target: { root_kind: "source_record", root_id: `root-e${i}`, source_version: "v1", content_digest: digest },
+      content: { content: `Short E${i} turn.`, span: { content_start: 0, content_end: 15, content_complete: true } },
+      adjacent_context: [
+        { relation: "next_round_in_session", step: 2, target: { root_kind: "source_record", root_id: `root-e${i}-next2`, source_version: "v1", content_digest: digest }, content: `E${i} next2.` },
+        ...(i === 0 ? [{ relation: "prev_round_in_session", step: 2, target: { root_kind: "source_record", root_id: "root-e0-prev2", source_version: "v1", content_digest: digest }, content: "E0 prev2." }] : [])
+      ]
+    }));
+    const biFrontier = planAdjacentFrontierContinuations(extraResponses, new Set(), 6);
+    expect(biFrontier.map((c) => (c.source_target as { root_id: string }).root_id)).toEqual([
+      "root-e0-next2",
+      "root-e1-next2",
+      "root-e2-next2",
+      "root-e3-next2",
+      "root-e0-prev2",
+      "root-e4-next2"
+    ]);
   });
 });

@@ -39,49 +39,32 @@ const COORDINATE_PLANNER_SYSTEM = [
   "4. evidence_conditions (0..2 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 short anchor words."
 ].join("\n");
 const PROPOSAL_GROUNDING_SYSTEM = [
-  "Select candidate span handles [C01..Ck] that mention candidate instances, facts, schedule slots, quantities, updates, or holder attributions relevant to Question, plus unopened directory refs [D01..Dm] and optional followup_queries when needed.",
+  "Select unopened directory refs [D01..Dm] and optional followup_queries when needed, plus candidate span handles [C01..Ck] relevant to Question.",
   "Return ONE JSON object only:",
-  '{"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","entity_slug":string}],"directory_refs":[string],"followup_queries":[string]}',
-  "Include only refs present in Candidate spans (up to 12). Set subject_match='false' when the statement belongs only to another person/speaker, and realization_state='planned_or_hypothetical' for unexecuted plans. Keep entity_slug lowercase alphanumeric (e.g. item_a) when distinct identity is clear, else empty string. Emit directory_refs (0..4 D<m> refs from Unopened directory lines, or []) bearing on Question. Also optionally emit followup_queries (0..2 concise <=8-word queries, distinct from prior queries, or []) ONLY when Candidate spans reveal an unresolved intermediate referent, work, organization, event, or alias needed to find the answer in another session."
+  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","entity_slug":string}]}',
+  "Select 1..4 D<m> refs in directory_refs from Unopened directory lines whenever they show additional concrete instances, items/dishes/works, events, places, or status clues not already covered in Candidate spans ([] only when none apply). Emit followup_queries (0..2 concise <=8-word queries, distinct from prior queries, or []) ONLY when Candidate spans reveal an unresolved intermediate referent, work, organization, event, or alias needed elsewhere. Include up to 12 refs present in Candidate spans in observations (subject_match='false' when only another speaker; realization_state='planned_or_hypothetical' for unexecuted plans; lowercase alphanumeric entity_slug when clear, else empty string)."
 ].join("\n");
 
 export interface NavigationPlan {
-  readonly status: "ok" | "fallback";
-  readonly queryCoordinates?: CallerQueryCoordinates;
-  readonly bridgeQueries: readonly string[];
-  readonly directoryLabels: readonly string[];
-  readonly objective: TaskObjective;
-  readonly identitySort?: ObservationIdentitySort;
+  readonly status: "ok" | "fallback"; readonly queryCoordinates?: CallerQueryCoordinates;
+  readonly bridgeQueries: readonly string[]; readonly directoryLabels: readonly string[];
+  readonly objective: TaskObjective; readonly identitySort?: ObservationIdentitySort;
 }
-
 export interface PublicQaNavigationStats extends PublicQaAcquisitionStats {
-  readonly plannerStatus: "ok" | "fallback";
-  readonly bridgeRecallCalls: number;
-  readonly issuedSpansOffered: number;
-  readonly admittedProposalsSent: number;
+  readonly plannerStatus: "ok" | "fallback"; readonly bridgeRecallCalls: number;
+  readonly issuedSpansOffered: number; readonly admittedProposalsSent: number;
   readonly proposalStatus: "ok" | "empty" | "fallback";
 }
-
 export interface PublicQaNavigationResult {
-  readonly initialRecall: unknown;
-  readonly bridgeResponses: readonly unknown[];
-  readonly pointerResponses: readonly unknown[];
-  readonly finalRecall: unknown;
-  readonly taskEvidence: CallerTaskEvidenceRequest;
-  readonly distilledPassages: readonly QaDeliveredCandidate[];
-  readonly pinnedExcerpts: readonly string[];
-  readonly pinnedObjectIds: ReadonlySet<string>;
-  readonly mapInvoked: boolean;
-  readonly stats: PublicQaNavigationStats;
+  readonly initialRecall: unknown; readonly bridgeResponses: readonly unknown[];
+  readonly pointerResponses: readonly unknown[]; readonly finalRecall: unknown;
+  readonly taskEvidence: CallerTaskEvidenceRequest; readonly distilledPassages: readonly QaDeliveredCandidate[];
+  readonly pinnedExcerpts: readonly string[]; readonly pinnedObjectIds: ReadonlySet<string>;
+  readonly mapInvoked: boolean; readonly stats: PublicQaNavigationStats;
 }
-
 export interface RunPublicQaNavigationInput {
-  readonly question: string;
-  readonly questionDate: string;
-  readonly isoClock?: string;
-  readonly workspaceId?: string;
-  readonly chat: QaChatFn;
-  readonly runRecall: (args: Record<string, unknown>) => Promise<unknown>;
+  readonly question: string; readonly questionDate: string; readonly isoClock?: string; readonly workspaceId?: string;
+  readonly chat: QaChatFn; readonly runRecall: (args: Record<string, unknown>) => Promise<unknown>;
   readonly runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -108,7 +91,7 @@ function buildPublicRecallArgs(
     query,
     ...(isoClock === undefined || isoClock.length === 0 ? {} : { source_observed_at: isoClock }),
     max_results: maxResults, scope_class: "project", enumeration_policy: "native_query",
-    result_kind_view: "source_only", response_view: options?.responseView ?? "passage",
+    result_kind_view: "source_only", response_view: options?.responseView ?? "full",
     ...(options?.includeIssuedSpans === true ? { include_issued_spans: true } : {}),
     ...(options?.queryCoordinates === undefined ? {} : { query_coordinates: options.queryCoordinates }),
     ...(options?.taskEvidence === undefined ? {} : { task_evidence: options.taskEvidence }),
@@ -401,10 +384,24 @@ async function openPostBridgeDirectoriesAndFrontier(
   const shiftedPriorityIndices = pointerAcq.initialShortTurnIndices.map((idx) => idx + prependedDirResponses.length);
   const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
   const remFrontier = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts;
-  for (const frontierArgs of remFrontier > 0 ? planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(4, remFrontier), shiftedPriorityIndices) : []) {
+  for (const frontierArgs of remFrontier > 0 ? planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(6, remFrontier), shiftedPriorityIndices) : []) {
     await tryOpen(frontierArgs, "expand_short_turn");
   }
   return postBridgeDirRootIds;
+}
+
+function fillDirectoryRefs(
+  chosen: readonly string[], menuEntries: readonly UnopenedDirectoryMenuEntry[], focus: ReadonlySet<string>
+): readonly string[] {
+  if (chosen.length >= 3 || menuEntries.length === 0) return chosen;
+  const seen = new Set(chosen);
+  const ranked = menuEntries.map((d, idx) => {
+    if (seen.has(d.ref)) return { ref: d.ref, overlap: 0, idx };
+    let overlap = 0;
+    for (const tok of surfaceTokenSet(d.line)) if (focus.has(tok)) overlap += 1;
+    return { ref: d.ref, overlap, idx };
+  }).filter((x) => x.overlap >= 2).sort((a, b) => b.overlap - a.overlap || a.idx - b.idx);
+  return [...chosen, ...ranked.slice(0, 3 - chosen.length).map((x) => x.ref)];
 }
 
 function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, openedSlotRootIds: ReadonlyMap<string, string>): ReadonlySet<string> {
@@ -458,8 +455,9 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     bridgeResponses.push(resp);
     followupRecalls.push({ query: fq, response: resp });
   }
+  const selectedDirRefs = fillDirectoryRefs(proposed.directoryRefs, dirMenu, focusTokens);
   const postBridgeDirRootIds = await openPostBridgeDirectoriesAndFrontier(
-    pointerAcq, proposed.directoryRefs, dirMenu, followupRecalls, openFullPointer
+    pointerAcq, selectedDirRefs, dirMenu, followupRecalls, openFullPointer
   );
   const finalRecallOpts = { responseView: "full" as const, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords }) };
   let effectiveTaskEvidence = proposed.request;
@@ -476,10 +474,10 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds, openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,
-    ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }), maxPackedPassages: 60
+    ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }), maxPackedPassages: 76
   });
   const totalPackedChars = packed.passages.reduce((sum, item) => sum + item.content.length, 0);
-  const converged = packed.passages.length > 16 || totalPackedChars > 18_000
+  const converged = totalPackedChars > 22_000
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
     : { candidates: packed.passages, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
   const rawDistilledPassages = converged.mapInvoked ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages, converged.matchedQuotes) : [...packed.passages];

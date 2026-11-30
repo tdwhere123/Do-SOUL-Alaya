@@ -349,14 +349,18 @@ export function mergeMemberIndex(
   };
   const qToks = toks(question);
   if (mapInvoked) {
+    const cToks = toks(candidateTexts.join(" "));
     const entryToks = entries.map((e) => toks(e.line));
     const df = new Map<string, number>();
     for (const lToks of entryToks) for (const t of lToks) df.set(t, (df.get(t) ?? 0) + 1);
     const matched = entries.map((entry, idx) => {
-      let qMatches = 0;
-      for (const t of entryToks[idx]!) if (qToks.has(t)) qMatches += 1 / (df.get(t) ?? 1);
-      return { entry, idx, qMatches };
-    }).filter((x) => x.qMatches > 0).sort((a, b) => b.qMatches - a.qMatches || a.idx - b.idx).slice(0, 8).map((x) => x.entry);
+      let score = 0;
+      for (const t of entryToks[idx]!) {
+        const w = qToks.has(t) ? 1 : cToks.has(t) ? 0.35 : 0;
+        if (w > 0) score += w / (df.get(t) ?? 1);
+      }
+      return { entry, idx, score };
+    }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score || a.idx - b.idx).slice(0, 12).map((x) => x.entry);
     return matched.length > 0 ? matched : entries.slice(0, Math.min(4, entries.length));
   }
   const cToks = toks(candidateTexts.join(" "));

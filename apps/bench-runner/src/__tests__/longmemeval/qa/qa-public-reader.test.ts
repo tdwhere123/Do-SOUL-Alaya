@@ -394,7 +394,7 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
       must_abstain: true,
       final_answer: "Melanie is excited about Caroline's adoption journey."
     }), "What did Melanie adopt?")).toBe(
-      "The provided memories do not contain information to answer this question (Melanie is excited about Caroline's adoption journey.)"
+      "The provided memories do not contain sufficient information to answer this question."
     );
   });
 
@@ -1160,8 +1160,8 @@ describe("chunked map-reduce reader", () => {
     expect(selectReaderCalculationDisclosure(openRecall)).toBeUndefined();
     expect(selectReaderCalculationDisclosure(closedRecall)).toBeDefined();
 
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"memory_scan":');
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('"distinct_items"');
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"qualifying_operands":');
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('"reasoning_and_math"');
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain('"premise_checks"');
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("is_polar_yes_no");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("singular_exclusive_object");
@@ -1332,7 +1332,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "When did Melanie adopt a child?"
     );
-    expect(mismatch).toContain("do not contain information to answer this question");
+    expect(mismatch).toContain("do not contain sufficient information to answer this question");
 
     // 2. Forces abstention when LLM overwrites queried_person="Anna" + attested_holders=["Anna"] for question about Clara
     const overwrittenSubject = extractReaderFinalAnswer(
@@ -1352,7 +1352,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "What agency did Clara research?"
     );
-    expect(overwrittenSubject).toContain("do not contain information to answer this question");
+    expect(overwrittenSubject).toContain("do not contain sufficient information to answer this question");
 
     // 3. Forces abstention on status="split_across_referents" or "only_other_person_or_friend" even alongside attested check
     const splitPremise = extractReaderFinalAnswer(
@@ -1382,7 +1382,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Where did Clara take ceramics?"
     );
-    expect(splitPremise).toContain("do not contain information to answer this question");
+    expect(splitPremise).toContain("do not contain sufficient information to answer this question");
 
     // 4. Overrides false must_abstain=true to "No — ..." on polar singular exclusive counter-evidence
     const polarOverride = extractReaderFinalAnswer(
@@ -1487,7 +1487,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "When did Maria visit Berlin?"
     );
-    expect(nearPrefixMismatch).toContain("do not contain information to answer this question");
+    expect(nearPrefixMismatch).toContain("do not contain sufficient information to answer this question");
 
     const singleHanMismatch = extractReaderFinalAnswer(
       JSON.stringify({
@@ -1506,7 +1506,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "王去了哪里？"
     );
-    expect(singleHanMismatch).toContain("do not contain information to answer this question");
+    expect(singleHanMismatch).toContain("do not contain sufficient information to answer this question");
 
     // 9. Polar counter-attribution does NOT override must_abstain when queried_person is also in attested_holders
     const sharedPolarHolders = extractReaderFinalAnswer(
@@ -1568,7 +1568,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Where did Ana García travel?"
     );
-    expect(sharedSurnameMismatch).toContain("do not contain information to answer this question");
+    expect(sharedSurnameMismatch).toContain("do not contain sufficient information to answer this question");
 
     const overwrittenSharedSurname = extractReaderFinalAnswer(
       JSON.stringify({
@@ -1587,7 +1587,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "Where did Ana García travel?"
     );
-    expect(overwrittenSharedSurname).toContain("do not contain information to answer this question");
+    expect(overwrittenSharedSurname).toContain("do not contain sufficient information to answer this question");
 
     const givenNameMatch = extractReaderFinalAnswer(
       JSON.stringify({
@@ -1666,7 +1666,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "What car did A. Chen buy?"
     );
-    expect(initialMismatch).toContain("do not contain information to answer this question");
+    expect(initialMismatch).toContain("do not contain sufficient information to answer this question");
 
     const overwrittenInitialArticleTrap = extractReaderFinalAnswer(
       JSON.stringify({
@@ -1685,7 +1685,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "What car did B. Chen buy a ticket for?"
     );
-    expect(overwrittenInitialArticleTrap).toContain("do not contain information to answer this question");
+    expect(overwrittenInitialArticleTrap).toContain("do not contain sufficient information to answer this question");
 
     const validInitialPass = extractReaderFinalAnswer(
       JSON.stringify({
@@ -1724,7 +1724,7 @@ describe("chunked map-reduce reader", () => {
       }),
       "What route did B. Chen take to gate A?"
     );
-    expect(splitInitialTrap).toContain("do not contain information to answer this question");
+    expect(splitInitialTrap).toContain("do not contain sufficient information to answer this question");
 
     // 15. Polar override preserves abstention when holder also appears in question (uncertain grammatical role)
     const bothInQuestionPolar = extractReaderFinalAnswer(
@@ -1811,40 +1811,42 @@ describe("chunked map-reduce reader", () => {
     expect(reverseSubseqHolderInQuestionPolar).not.toMatch(/^No\b/u);
   });
 
-  it("enforces Wave D ledger rules: schema ordering, conjunction soundness, recommendation answer, directed actor, and abstention", () => {
+  it("enforces Wave E ledger rules: qualifying_operands schema ordering, conjunction soundness, witnessed_referent=none, non-polar guard, and clean abstention", () => {
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toContain("utterance_kind");
-    const itemsIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"distinct_items"');
-    const reasonIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"reasoning_and_calculations"');
+    const operandsIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"qualifying_operands"');
+    const reasonIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"reasoning_and_math"');
     const checksIdx = ANSWER_SYSTEM_UNIVERSAL.indexOf('"premise_checks"');
-    expect(itemsIdx).toBeGreaterThan(-1);
-    expect(reasonIdx).toBeGreaterThan(itemsIdx);
+    expect(operandsIdx).toBeGreaterThan(-1);
+    expect(reasonIdx).toBeGreaterThan(operandsIdx);
     expect(checksIdx).toBeGreaterThan(reasonIdx);
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("D0 + (E_date - t1)");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('"witnessed_referent"');
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("unsupported_conjunction_or_missing");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("grounded_inference_for_queried_person");
+    expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Nintendo|Switch|PlayStation|Xbox|Plesiosaur|Caroline|Melanie|Marley|Joanna|Nate|\bJon\b|Gina|\bACL\b/u);
 
-    // 2-check conjunction [attested_for_queried_person, unattested] DOES force abstention even when must_abstain=false
+    // 2-check conjunction [supported_for_queried_person, unsupported_conjunction_or_missing] forces clean abstention without leaking final_answer
     const splitConjunction = extractReaderFinalAnswer(
       JSON.stringify({
-        memory_scan: ["M1 (2023-06-01, -5 days, holder=user): owns an espresso grinder"],
-        distinct_items: [{ item: "Burr espresso grinder", memory_ref: "M1", holder: "user", is_assistant_suggestion: false, is_unexecuted_plan_or_missed: false, date_or_delta: "2023-06-01" }],
-        reasoning_and_calculations: "User owns a burr grinder, but second required ongoing process check was never attested.",
+        qualifying_operands: [{ operand: "Burr espresso grinder", memory_ref: "M1", speaker: "user", status: "qualifying" }],
+        reasoning_and_math: "User owns a burr grinder, but second required ongoing process check was never attested.",
         premise_checks: [
-          { queried_premise: "owns coffee equipment", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: ["user"], status: "attested_for_queried_person" },
-          { queried_premise: "since starting barista course", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: [], status: "unattested" }
+          { queried_premise: "owns coffee equipment", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", witnessed_referent: "user", attested_holders: ["user"], status: "supported_for_queried_person" },
+          { queried_premise: "since starting barista course", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", witnessed_referent: "none", attested_holders: [], status: "unsupported_conjunction_or_missing" }
         ],
         must_abstain: false,
         final_answer: "Using medium-roast beans since starting the barista course."
       }),
       "What beans have I been using since starting my barista course?"
     );
-    expect(splitConjunction).toContain("do not contain information to answer this question");
+    expect(splitConjunction).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(splitConjunction).not.toContain("medium-roast");
 
     // Recommendation/advice grounded in user items does not abstain
     const recommendation = extractReaderFinalAnswer(
       JSON.stringify({
-        distinct_items: [{ item: "Fresh basil and chickpeas", memory_ref: "M2", holder: "user", is_assistant_suggestion: false, is_unexecuted_plan_or_missed: false, date_or_delta: "2023-06-02" }],
-        reasoning_and_calculations: "Combining chickpeas with basil matches user's stocked pantry without mushrooms.",
-        premise_checks: [{ queried_premise: "has user pantry ingredients", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", attested_holders: ["user"], status: "grounded_inference_for_queried_person" }],
+        qualifying_operands: [{ operand: "Fresh basil and chickpeas", memory_ref: "M2", speaker: "user", status: "qualifying" }],
+        reasoning_and_math: "1. Fresh basil and chickpeas match user's pantry without mushrooms.",
+        premise_checks: [{ queried_premise: "has user pantry ingredients", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: false, queried_person: "user", witnessed_referent: "user", attested_holders: ["user"], status: "grounded_inference_for_queried_person" }],
         must_abstain: false,
         final_answer: "Make a warm chickpea and basil skillet, leaving out mushrooms."
       }),
@@ -1855,8 +1857,8 @@ describe("chunked map-reduce reader", () => {
     // Directed actor X -> Y succeeds when X is queried_person and attested holder
     const directedActor = extractReaderFinalAnswer(
       JSON.stringify({
-        reasoning_and_calculations: "Iris specifically recommended this handbook to Julian.",
-        premise_checks: [{ queried_premise: "Iris recommended a book to Julian", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: true, queried_person: "Iris", attested_holders: ["Iris"], status: "attested_for_queried_person" }],
+        reasoning_and_math: "Iris specifically recommended this handbook to Julian.",
+        premise_checks: [{ queried_premise: "Iris recommended a book to Julian", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: true, queried_person: "Iris", witnessed_referent: "Iris", attested_holders: ["Iris"], status: "supported_for_queried_person" }],
         must_abstain: false,
         final_answer: "The Coastal Field Guide."
       }),
@@ -1864,17 +1866,59 @@ describe("chunked map-reduce reader", () => {
     );
     expect(directedActor).toBe("The Coastal Field Guide.");
 
-    // Unqueried bystander holding premise (queried_person="Lena", attested_holders=["Noah"]) forces abstention
+    // Unqueried bystander holding premise (queried_person="Lena", attested_holders=["Noah"]) forces holder-specific abstention without leaking Green hull
     const bystander = extractReaderFinalAnswer(
       JSON.stringify({
-        reasoning_and_calculations: "Noah recommended the guide, not Lena.",
-        premise_checks: [{ queried_premise: "owns a touring kayak", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: true, queried_person: "Lena", attested_holders: ["Noah"], status: "only_other_person_or_friend" }],
+        reasoning_and_math: "Noah owns the kayak, not Lena.",
+        premise_checks: [{ queried_premise: "owns a touring kayak", is_polar_yes_no: false, singular_exclusive_object: false, is_third_person_named_subject: true, queried_person: "Lena", witnessed_referent: "none", attested_holders: ["Noah"], status: "only_other_person_or_friend" }],
         must_abstain: false,
         final_answer: "Green hull."
       }),
       "What color is Lena's touring kayak?"
     );
-    expect(bystander).toContain("do not contain information to answer this question");
+    expect(bystander).toBe("The provided memories do not contain sufficient information to answer this question for Lena.");
+    expect(bystander).not.toContain("Green hull");
+
+    // Non-polar wh-question blocks is_polar_yes_no=true "No — ..." override and emits clean holder-specific abstention
+    const nonPolarGuarded = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "type of paint Elena used",
+          is_polar_yes_no: true,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Elena",
+          witnessed_referent: "Marco",
+          attested_holders: ["Marco"],
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Marco used watercolor."
+      }),
+      "What type of paint did Elena use on the mural?"
+    );
+    expect(nonPolarGuarded).toBe("The provided memories do not contain sufficient information to answer this question for Elena.");
+    expect(nonPolarGuarded).not.toMatch(/^No\b/u);
+
+    // witnessed_referent="none" forces abstention even when status="supported_for_queried_person" and must_abstain=false
+    const noneReferent = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "started piano lessons",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Nora",
+          witnessed_referent: "none",
+          attested_holders: ["Nora"],
+          status: "supported_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "On Thursdays."
+      }),
+      "When did Nora start piano lessons?"
+    );
+    expect(noneReferent).toBe("The provided memories do not contain sufficient information to answer this question for Nora.");
   });
 
   it("removes hitPrefixes sibling expansion in selectDistilledIndices while keeping <=600-char immediate neighbors", async () => {

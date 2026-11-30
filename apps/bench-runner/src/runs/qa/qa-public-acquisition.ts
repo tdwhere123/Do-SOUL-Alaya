@@ -298,6 +298,16 @@ export function planAdjacentFrontierContinuations(
     }
     eligibleAdjacent.push(Array.isArray(rec?.adjacent_context) ? rec.adjacent_context : []);
   }
+  const nextCands: Record<string, unknown>[] = [];
+  const prevCands: Record<string, unknown>[] = [];
+  for (const adjacent of eligibleAdjacent) {
+    for (const rawAdj of adjacent) {
+      const adj = asPublicRecord(rawAdj);
+      if (adj === undefined || adj.step !== 2) continue;
+      if (adj.relation === "next_round_in_session") nextCands.push(adj);
+      else prevCands.push(adj);
+    }
+  }
   const out: Record<string, unknown>[] = [];
   const tryPushAdj = (adj: Record<string, unknown>): void => {
     const cleanTarget = parseCleanSourceTarget(adj.target);
@@ -307,16 +317,18 @@ export function planAdjacentFrontierContinuations(
     openedRootIds.add(cleanTarget.root_id);
     out.push({ source_target: cleanTarget, byte_budget: CONTINUATION_BYTE_BUDGET, adjacent_turns: 2 });
   };
-  for (const nextOnly of [true, false] as const) {
-    for (const adjacent of eligibleAdjacent) {
-      for (const rawAdj of adjacent) {
-        if (out.length >= maxCalls) return out;
-        const adj = asPublicRecord(rawAdj);
-        if (adj === undefined || adj.step !== 2) continue;
-        if (nextOnly ? adj.relation !== "next_round_in_session" : adj.relation === "next_round_in_session") continue;
-        tryPushAdj(adj);
-      }
-    }
+  const nextFirstCap = maxCalls <= 4 ? maxCalls : Math.max(4, maxCalls - 2);
+  for (const adj of nextCands) {
+    if (out.length >= nextFirstCap) break;
+    tryPushAdj(adj);
+  }
+  for (const adj of prevCands) {
+    if (out.length >= maxCalls) break;
+    tryPushAdj(adj);
+  }
+  for (const adj of nextCands) {
+    if (out.length >= maxCalls) break;
+    tryPushAdj(adj);
   }
   return out;
 }
