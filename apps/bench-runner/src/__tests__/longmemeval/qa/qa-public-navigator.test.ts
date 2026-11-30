@@ -1093,11 +1093,17 @@ describe("qa-public-navigator", () => {
     };
     const bridge0 = {
       delivery_id: "del-b0",
-      directory: [{ label: "R01", date: "2023-05-02", line: "Bridge zero unique note", in_pool: false }]
+      directory: [
+        { label: "R01", date: "2023-05-02", line: "Same date and text summary", statement_ids: ["st-2", "st-1"], in_pool: false },
+        { label: "R02", date: "2023-05-02", line: "Same date and text summary", in_pool: false } // distinct slot without statement_ids
+      ]
     };
     const bridge1 = {
       delivery_id: "del-b1",
-      directory: [{ label: "R01", date: "2023-05-02", line: "Bridge zero unique note", in_pool: false }] // duplicate line
+      directory: [
+        { label: "R01", date: "2023-05-02", line: "Same date and text summary", statement_ids: ["st-1", "st-2"], in_pool: false }, // same sorted statement_ids -> deduped
+        { label: "R03", date: "2023-05-02", line: "Same date and text summary", statement_ids: ["st-3"], in_pool: false } // distinct statement_ids -> kept
+      ]
     };
     const bridge2 = {
       delivery_id: "del-b2",
@@ -1106,7 +1112,9 @@ describe("qa-public-navigator", () => {
     const menu = collectUnopenedDirectoryMenu([bridge0, bridge1, bridge2, initialRecall], new Set());
     expect(menu).toHaveLength(24);
     expect(menu.some((e) => e.deliveryId === "del-b2" && e.label === "R32")).toBe(true);
-    expect(menu.filter((e) => e.line === "Bridge zero unique note")).toHaveLength(1);
+    expect(menu.filter((e) => e.line === "Same date and text summary")).toHaveLength(3);
+    expect(menu.some((e) => e.deliveryId === "del-b1" && e.label === "R01")).toBe(false);
+    expect(menu.some((e) => e.deliveryId === "del-b1" && e.label === "R03")).toBe(true);
 
     const lateQuote = "verified quote at char 2200";
     const paddedAsst = `Assistant: ${"a".repeat(2_189)}${lateQuote}${"b".repeat(1_800)}`;

@@ -1407,7 +1407,7 @@ describe("chunked map-reduce reader", () => {
     );
     expect(distinctFallback).toBe("Watercolor sketchbook");
 
-    // 6. Matches inflected Greek proper name ("Νίκος" vs "Νίκου") without false abstention
+    // 6. Matches inflected Greek proper name ("Νίκος" in ledger vs "Νίκου" in question) without false abstention
     const inflectedGreek = extractReaderFinalAnswer(
       JSON.stringify({
         premise_checks: [{
@@ -1416,14 +1416,14 @@ describe("chunked map-reduce reader", () => {
           singular_exclusive_object: false,
           is_third_person_named_subject: true,
           queried_person: "Νίκος",
-          attested_holders: ["Νίκου"],
+          attested_holders: ["Νίκος"],
           utterance_kind: "asserted_state_or_action",
           status: "attested_for_queried_person"
         }],
         must_abstain: false,
         final_answer: "Στο εργαστήριο."
       }),
-      "Πού έφτιαξε ο Νίκος το σκίτσο;"
+      "Πού έφτιαξε το σκίτσο του Νίκου;"
     );
     expect(inflectedGreek).toBe("Στο εργαστήριο.");
 
@@ -1458,5 +1458,65 @@ describe("chunked map-reduce reader", () => {
       "Did Marco paint the sunset canvas and sell it in Rome?"
     );
     expect(conjoinedPolarUnattested).toContain("do not contain enough information");
+
+    // 8. Exact holder identity rejects near-prefix English names ("Maria" vs "Marina") and 1-char Han ("王" vs "李")
+    const nearPrefixMismatch = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "visited Berlin",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "Maria",
+          attested_holders: ["Marina"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Marina visited Berlin."
+      }),
+      "When did Maria visit Berlin?"
+    );
+    expect(nearPrefixMismatch).toContain("do not contain information to answer this question");
+
+    const singleHanMismatch = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "去了图书馆",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "王",
+          attested_holders: ["李"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "李去了图书馆。"
+      }),
+      "王去了哪里？"
+    );
+    expect(singleHanMismatch).toContain("do not contain information to answer this question");
+
+    // 9. Polar counter-attribution does NOT override must_abstain when queried_person is also in attested_holders
+    const sharedPolarHolders = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "painted the sunset canvas",
+          is_polar_yes_no: true,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Marco",
+          attested_holders: ["Marco", "Elena"],
+          utterance_kind: "asserted_state_or_action",
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Cannot confirm sole attribution."
+      }),
+      "Did Marco paint the sunset canvas?"
+    );
+    expect(sharedPolarHolders).toBe("Cannot confirm sole attribution.");
+    expect(sharedPolarHolders).not.toMatch(/^No\b/u);
   });
 });

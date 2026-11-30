@@ -355,32 +355,37 @@ export interface UnopenedDirectoryMenuEntry {
 export function collectUnopenedDirectoryMenu(
   recalls: readonly unknown[], openedSlotKeys: ReadonlySet<string>
 ): readonly UnopenedDirectoryMenuEntry[] {
-  const queues: Array<Array<Omit<UnopenedDirectoryMenuEntry, "ref">>> = [];
+  type RawMenuEntry = Omit<UnopenedDirectoryMenuEntry, "ref"> & { readonly stmtKey?: string };
+  const queues: RawMenuEntry[][] = [];
   for (const recall of recalls) {
     const rec = asPublicRecord(recall);
     const deliveryId = typeof rec?.delivery_id === "string" && rec.delivery_id.length > 0 ? rec.delivery_id : undefined;
     if (deliveryId === undefined) continue;
-    const items: Array<Omit<UnopenedDirectoryMenuEntry, "ref">> = [];
+    const items: RawMenuEntry[] = [];
     for (const entry of collectDirectoryRows(recall)) {
       const label = typeof entry.label === "string" && RECALL_LABEL_RE.test(entry.label) ? entry.label : undefined;
       const line = typeof entry.line === "string" ? entry.line.trim() : "";
       if (label === undefined || line.length === 0 || entry.in_pool === true) continue;
       const date = typeof entry.date === "string" && entry.date.trim().length > 0 ? entry.date.trim().slice(0, 10) : undefined;
-      items.push({ deliveryId, label, ...(date === undefined ? {} : { date }), line });
+      const rawIds = entry.statement_ids;
+      const stmtKey = Array.isArray(rawIds) && rawIds.length > 0 && rawIds.every((s): s is string => typeof s === "string" && s.length > 0)
+        ? [...rawIds].sort().join("\0") : undefined;
+      items.push({ deliveryId, label, ...(date === undefined ? {} : { date }), line, ...(stmtKey === undefined ? {} : { stmtKey }) });
     }
     if (items.length > 0) queues.push(items);
   }
-  const seenSlots = new Set<string>(), seenLines = new Set<string>(), out: UnopenedDirectoryMenuEntry[] = [], cursors = queues.map(() => 0);
+  const seenSlots = new Set<string>(), seenStmts = new Set<string>(), out: UnopenedDirectoryMenuEntry[] = [], cursors = queues.map(() => 0);
   while (out.length < MAX_DIRECTORY_MENU) {
     let progressed = false;
     for (let i = 0; i < queues.length && out.length < MAX_DIRECTORY_MENU; i += 1) {
       const q = queues[i]!;
       while (cursors[i]! < q.length) {
-        const item = q[cursors[i]!]!;
+        const { stmtKey, ...item } = q[cursors[i]!]!;
         cursors[i] = cursors[i]! + 1;
-        const slotKey = `${item.deliveryId}:${item.label}`, lineKey = `${item.date ?? ""}\0${item.line}`;
-        if (openedSlotKeys.has(slotKey) || seenSlots.has(slotKey) || seenLines.has(lineKey)) continue;
-        seenSlots.add(slotKey); seenLines.add(lineKey);
+        const slotKey = `${item.deliveryId}:${item.label}`;
+        if (openedSlotKeys.has(slotKey) || seenSlots.has(slotKey) || (stmtKey !== undefined && seenStmts.has(stmtKey))) continue;
+        seenSlots.add(slotKey);
+        if (stmtKey !== undefined) seenStmts.add(stmtKey);
         out.push({ ref: `D${String(out.length + 1).padStart(2, "0")}`, ...item });
         progressed = true;
         break;
@@ -420,19 +425,12 @@ export function compactPostMapDistilledPassages(
   for (let i = 0; i < rawDistilledPassages.length; i += 1) {
     const cand = rawDistilledPassages[i]!;
     if (quotedFlags[i]) out.push(cand);
-    else if (uIdx < compactedUnquoted.length && sameSlot(cand, compactedUnquoted[uIdx]!)) {
-      out.push(compactedUnquoted[uIdx]!);
-      uIdx += 1;
-    }
+    else if (uIdx < compactedUnquoted.length && sameSlot(cand, compactedUnquoted[uIdx]!)) out.push(compactedUnquoted[uIdx++]!);
   }
   return out;
 }
 
-/**
- * Resolves Map-accepted `{ objectId, quote, candidate? }` items against the finalized `[Memory 1..K]`
- * array order using verbatim segment extraction so every excerpt carries its exact post-merge
- * `Memory k` number, `recorded=`, `delta_days=`, and segment-level `speaker=`.
- */
+/** Resolves Map hits against finalized `[Memory 1..K]` using verbatim segment extraction. */
 export function buildPostMergePinnedExcerpts(
   distilledPassages: readonly QaDeliveredCandidate[],
   matchedQuotes: readonly ConvergeQaMatchedQuote[],
