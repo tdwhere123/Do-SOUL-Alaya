@@ -550,24 +550,30 @@ describe("chunked map-reduce reader", () => {
     expect(parseMapBatchHits("{bad json", 3, chunkContents)).toEqual({ status: "invalid_output", localIndices: [] });
   });
 
-  it("extracts token-only bridge entity hints from top 3 candidates without sentences", () => {
+  it("extracts token-only bridge entity hints from top 8 candidates without sentences", () => {
     const hint = buildBridgeEntityHint(
       [
         { objectId: "1", content: "User: We met at Oakwood Clinic about IEEE review." },
         { objectId: "2", content: "Assistant: Check UNESCO dates with Dr. Patel." },
         { objectId: "3", content: "User: Also visited Harbor Park and Oakwood Clinic." },
-        { objectId: "4", content: "User: Ignored fourth candidate FourthEntity." }
+        { objectId: "4", content: "User: Spoken with Acme Labs on Tuesday." },
+        { objectId: "5", content: "User: Fifth candidate placeholder." },
+        { objectId: "6", content: "User: Sixth candidate placeholder." },
+        { objectId: "7", content: "User: Seventh candidate placeholder." },
+        { objectId: "8", content: "User: Eighth candidate had NASA briefing." },
+        { objectId: "9", content: "User: Ignored ninth candidate NinthEntity." }
       ],
       "When is the UNESCO deadline?"
     );
     expect(hint).toContain("Oakwood Clinic");
     expect(hint).toContain("IEEE");
     expect(hint).toContain("Harbor Park");
+    expect(hint).toContain("NASA");
     expect(hint).not.toContain("User");
     expect(hint).not.toContain("Assistant");
     expect(hint).not.toContain("UNESCO");
-    expect(hint).not.toContain("FourthEntity");
-    expect(hint.length).toBeLessThanOrEqual(200);
+    expect(hint).not.toContain("NinthEntity");
+    expect(hint.length).toBeLessThanOrEqual(320);
     expect(buildBridgeEntityHint([{ objectId: "1", content: "user: only lowercase words here." }], "anything?")).toBe("");
   });
 
@@ -808,10 +814,10 @@ describe("chunked map-reduce reader", () => {
     const calcIdx = distilled.context.indexOf("[Public calculation]");
     const mem1Idx = distilled.context.indexOf("\n[Memory 1 |");
     expect(calcIdx).toBeGreaterThanOrEqual(0);
-    expect(pinnedIdx).toBeGreaterThan(calcIdx);
-    expect(mem1Idx).toBeGreaterThan(pinnedIdx);
+    expect(mem1Idx).toBeGreaterThan(calcIdx);
+    expect(pinnedIdx).toBeGreaterThan(mem1Idx);
 
-    const pinnedBlock = distilled.context.slice(pinnedIdx, mem1Idx);
+    const pinnedBlock = distilled.context.slice(pinnedIdx);
     expect(pinnedBlock).toContain("speaker=Maya]: \"...");
     expect(pinnedBlock).toContain("Earlier context");
     expect(pinnedBlock).toContain("I just finished a 416-page novel, but before that, I read another paperback.");
@@ -890,12 +896,12 @@ describe("chunked map-reduce reader", () => {
     });
 
     const pinnedIdx = distilled.context.indexOf("[Pinned Verbatim Excerpts]");
-    const mem1Idx = distilled.context.indexOf("\n[Memory 1 |");
-    expect(pinnedIdx).toBeGreaterThanOrEqual(0);
-    expect(mem1Idx).toBeGreaterThan(pinnedIdx);
+    const mem1Idx = distilled.context.indexOf("[Memory 1 |");
+    expect(mem1Idx).toBeGreaterThanOrEqual(0);
+    expect(pinnedIdx).toBeGreaterThan(mem1Idx);
 
     const pinnedLines = distilled.context
-      .slice(pinnedIdx, mem1Idx)
+      .slice(pinnedIdx)
       .split("\n")
       .filter((line) => line.startsWith("- [Memory "));
     // 4 anchors (indices 0..3) + sess-prompt (idx 10) + +-1 neighbor sess-neighbor-reply (idx 11) = 6 memories
@@ -964,13 +970,25 @@ describe("chunked map-reduce reader", () => {
     const mapCallsBefore = mapChat.mock.calls.length;
     const reused = await buildDistilledQaAnswerContext({
       delivered: converged.candidates,
-      extras: { alreadyConverged: true, pinnedExcerpts: converged.pinnedExcerpts },
+      extras: {
+        alreadyConverged: true,
+        pinnedExcerpts: converged.pinnedExcerpts,
+        memberIndex: [{ label: "R01", date: "2023-05-01", line: "Index entry" }],
+        calculation: { scope_status: "open" }
+      },
       question: "Which passage?",
       questionDate: "2023-06-01",
       chat: mapChat
     });
     expect(mapChat.mock.calls.length).toBe(mapCallsBefore);
-    expect(reused.context).toContain("[Pinned Verbatim Excerpts]");
+    const calcPos = reused.context.indexOf("[Public calculation]");
+    const memPos = reused.context.indexOf("[Memory 1 |");
+    const pinPos = reused.context.indexOf("[Pinned Verbatim Excerpts]");
+    const idxPos = reused.context.indexOf("[Member Index]");
+    expect(calcPos).toBe(0);
+    expect(memPos).toBeGreaterThan(calcPos);
+    expect(pinPos).toBeGreaterThan(memPos);
+    expect(idxPos).toBeGreaterThan(pinPos);
   });
 
   it("distinguishes event_date= vs chat_recorded= in confirmed_components and gates chronological_timeline on explicit intervals or >=2 dated components", () => {

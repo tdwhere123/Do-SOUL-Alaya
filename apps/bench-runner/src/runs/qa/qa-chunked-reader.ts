@@ -17,9 +17,9 @@ const MAP_CONCURRENCY = 3;
 const MAX_PASSAGE_SLICE_CHARS = 10_000;
 const MAX_DISTILLED_CONTEXT_CHARS = 42_000;
 const ANCHOR_COUNT = 4;
-const BRIDGE_ENTITY_SCAN_COUNT = 3;
-const MAX_BRIDGE_ENTITY_TOKENS = 12;
-const MAX_BRIDGE_ENTITY_HINT_CHARS = 200;
+const BRIDGE_ENTITY_SCAN_COUNT = 8;
+const MAX_BRIDGE_ENTITY_TOKENS = 18;
+const MAX_BRIDGE_ENTITY_HINT_CHARS = 320;
 const SHORT_TURN_MAX_CHARS = 600;
 const BATCH_HANDLE_RE = /^B(\d+)$/iu;
 const PRIORITY_ENTITY_RE = /\b(?:[\p{Lu}]{2,12}|[\p{Lu}][\p{Ll}]+(?:\s+[\p{Lu}][\p{Ll}]+)+)\b|(?<![.!?\n]\s*)(?<!^)(?<!:\s*)\b[\p{Lu}][\p{Ll}]{2,}\b/gu;
@@ -373,6 +373,36 @@ function buildPinnedExcerpts(
   return lines;
 }
 
+export interface ConvergeQaMatchedQuote {
+  readonly objectId: string;
+  readonly quote: string;
+}
+
+export interface ConvergeQaCandidatesResult {
+  readonly candidates: readonly QaDeliveredCandidate[];
+  readonly pinnedExcerpts: readonly string[];
+  readonly matchedQuotes: readonly ConvergeQaMatchedQuote[];
+  readonly mapInvoked: boolean;
+}
+
+function collectDedupedMatchedQuotes(
+  nonEmpty: readonly QaDeliveredCandidate[],
+  mapHits: readonly { readonly globalIdx: number; readonly quote: string }[]
+): readonly ConvergeQaMatchedQuote[] {
+  const seen = new Set<string>();
+  const out: ConvergeQaMatchedQuote[] = [];
+  for (const hit of mapHits) {
+    const candidate = nonEmpty[hit.globalIdx];
+    const quote = hit.quote.trim();
+    if (candidate === undefined || quote.length === 0) continue;
+    const key = `${candidate.objectId}\0${normalizeQuoteText(quote)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ objectId: candidate.objectId, quote });
+  }
+  return out;
+}
+
 /**
  * Converge large candidate sets via label-blind chunked Map scanning (`B1..Bm`),
  * returning chronologically ordered candidates plus verbatim pinned excerpts.
@@ -383,22 +413,18 @@ export async function convergeQaCandidates(input: {
   readonly questionDate: string;
   readonly chat: QaChatFn;
   readonly forceMap?: boolean;
-}): Promise<{
-  readonly candidates: readonly QaDeliveredCandidate[];
-  readonly pinnedExcerpts: readonly string[];
-  readonly mapInvoked: boolean;
-}> {
+}): Promise<ConvergeQaCandidatesResult> {
   const nonEmpty = input.delivered.filter((item) => item.content.length > 0);
   const baseReceipt = buildQaAnswerContextReceipt(nonEmpty, { questionDate: input.questionDate });
   if (!input.forceMap && nonEmpty.length <= FAST_PATH_MAX_PASSAGES && baseReceipt.context.length <= FAST_PATH_MAX_CONTEXT_CHARS) {
-    return { candidates: nonEmpty, pinnedExcerpts: [], mapInvoked: false };
+    return { candidates: nonEmpty, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
   }
   const questionDayMs = parseUtcCalendarDayMs(input.questionDate);
   const chunks = partitionChunkIndices(nonEmpty, questionDayMs);
-  if (chunks.length === 0) return { candidates: nonEmpty, pinnedExcerpts: [], mapInvoked: false };
-  const entityHint = buildBridgeEntityHint(nonEmpty, input.question, input.forceMap ? 8 : BRIDGE_ENTITY_SCAN_COUNT);
+  if (chunks.length === 0) return { candidates: nonEmpty, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
+  const entityHint = buildBridgeEntityHint(nonEmpty, input.question, BRIDGE_ENTITY_SCAN_COUNT);
   const { directIndices, mapHits } = await runMapChunks(nonEmpty, chunks, entityHint, input.questionDate, input.question, questionDayMs, input.chat);
-  if (directIndices.length === 0) return { candidates: nonEmpty, pinnedExcerpts: [], mapInvoked: false };
+  if (directIndices.length === 0) return { candidates: nonEmpty, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
   const eventUtc = (idx: number): string | undefined => {
     const d = nonEmpty[idx]?.eventDate;
     return d !== undefined ? normalizeObservationInstantToUtc(d) : undefined;
@@ -408,7 +434,8 @@ export async function convergeQaCandidates(input: {
   );
   const selectedCandidates = selectedSorted.map((idx) => nonEmpty[idx]!);
   const pinnedExcerpts = buildPinnedExcerpts(selectedSorted, nonEmpty, mapHits, questionDayMs);
-  return { candidates: selectedCandidates, pinnedExcerpts, mapInvoked: true };
+  const matchedQuotes = collectDedupedMatchedQuotes(nonEmpty, mapHits);
+  return { candidates: selectedCandidates, pinnedExcerpts, matchedQuotes, mapInvoked: true };
 }
 
 /**

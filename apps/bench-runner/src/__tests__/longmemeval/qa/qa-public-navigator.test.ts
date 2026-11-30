@@ -258,10 +258,13 @@ describe("qa-public-navigator", () => {
     expect(recallArgs.filter((c) => c.task_evidence === undefined).every((c) =>
       c.response_view === "passage" && c.max_results === 24 && c.include_issued_spans === true
     )).toBe(true);
+    const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
+    expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeDefined();
     expect(recallArgs.filter((c) => c.task_evidence !== undefined)).toEqual([
       expect.objectContaining({
         response_view: "full",
         max_results: 20,
+        query_coordinates: { question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] } },
         task_evidence: expect.objectContaining({ max_observation_steps: 4 })
       })
     ]);
@@ -326,5 +329,104 @@ describe("qa-public-navigator", () => {
     expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(9);
     expect(nav.distilledPassages.length).toBeLessThanOrEqual(12);
     expect(nav.distilledPassages.some((p) => p.content.includes("Wednesday yoga class"))).toBe(true);
+  });
+
+  it("walks step-2 short-turn frontiers, prioritizes Map hits first, and indexes post-merge pinnedExcerpts by final Memory k", async () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const digestB = `sha256:${"b".repeat(64)}`;
+    const initialRecall = {
+      response_view: "passage",
+      delivery_id: "del-front",
+      items: Array.from({ length: 18 }, (_, i) => ({
+        kind: "source_passage",
+        rank: i + 1,
+        label: `R${String(i + 1).padStart(2, "0")}`,
+        source_time: { kind: "known", at: `2023-05-${String(i + 1).padStart(2, "0")}T10:00:00.000Z` },
+        payload_available: true,
+        target: {
+          kind: "source_evidence",
+          root_kind: "source_record",
+          root_id: `sha256:root-r${String(i + 1).padStart(2, "0")}`,
+          source_version: "v1",
+          content_digest: digestA
+        },
+        fragments: [{
+          start_byte: 0,
+          end_byte: 64,
+          text: i === 16
+            ? "User: Elena: I joined a coastal rowing club in harbor town."
+            : `User: Sam: Routine daily log entry number ${i + 1} with filler words.`
+        }]
+      }))
+    };
+
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      if (args.label === "R01") {
+        return {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:root-r01", source_version: "v1", content_digest: digestA },
+          content: { content: "User: Sam: Short opening question?", span: { content_start: 0, content_end: 34, content_complete: true }, source_time: { kind: "known", at: "2023-05-01T10:00:00.000Z" } },
+          adjacent_context: [{
+            relation: "next_round_in_session",
+            step: 2,
+            target: { kind: "source_evidence", workspace_id: "ws-front", root_kind: "source_record", root_id: "sha256:frontier-r3", source_version: "v1", content_digest: digestB },
+            content: "User: Elena: Frontier turn revealed the exact club boatyard.",
+            span: { content_start: 0, content_end: 58, content_complete: true },
+            source_time: { kind: "known", at: "2023-05-01T10:02:00.000Z" }
+          }]
+        };
+      }
+      const sourceTarget = args.source_target as { root_id?: string } | undefined;
+      return {
+        object_kind: "source_evidence",
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: sourceTarget?.root_id ?? `sha256:open-${String(args.label ?? "x")}`, source_version: "v1", content_digest: digestB },
+        content: {
+          content: sourceTarget?.root_id === "sha256:frontier-r3"
+            ? "User: Elena: Frontier turn revealed the exact club boatyard."
+            : `User: Sam: Opened turn ${String(args.label ?? "")}.`,
+          span: { content_start: 0, content_end: 58, content_complete: true },
+          source_time: { kind: "known", at: "2023-05-01T10:02:00.000Z" }
+        }
+      };
+    });
+
+    const chat = vi.fn(async (system: string, user: string) => {
+      if (system.includes("bridge_queries")) {
+        return JSON.stringify({ question_time_intervals: [], evidence_conditions: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa", identity_sort: "entity" });
+      }
+      if (user.includes("Memory batch:")) {
+        const hits: { handle: string; quote: string; reason: string }[] = [];
+        for (const m of user.matchAll(/\[(B\d+)\s*\|[^\]]*\]\n([^\n]+)/gu)) {
+          if (m[2]!.includes("coastal rowing club") || m[2]!.includes("club boatyard")) {
+            hits.push({ handle: m[1]!, quote: m[2]!, reason: "rowing club clue" });
+          }
+        }
+        return JSON.stringify({ hits });
+      }
+      return JSON.stringify({ observations: [] });
+    });
+
+    const nav = await runPublicQaNavigation({
+      question: "Where did Elena join a rowing club?",
+      questionDate: "2023-06-01T00:00:00.000Z",
+      chat,
+      runRecall: vi.fn(async () => initialRecall),
+      runOpenPointer
+    });
+
+    expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({
+      source_target: expect.objectContaining({ root_id: "sha256:frontier-r3" }),
+      byte_budget: 24_576,
+      adjacent_turns: 2
+    }));
+    expect(nav.mapInvoked).toBe(true);
+    const frontierIdx = nav.distilledPassages.findIndex((p) => p.content.includes("club boatyard")) + 1;
+    const rowingIdx = nav.distilledPassages.findIndex((p) => p.content.includes("coastal rowing club")) + 1;
+    const unhitAnchorIdx = nav.distilledPassages.findIndex((p) => p.content.includes("Routine daily log entry number 2")) + 1;
+    expect(frontierIdx).toBeGreaterThan(0);
+    expect(rowingIdx).toBeGreaterThan(0);
+    expect(unhitAnchorIdx).toBeGreaterThan(rowingIdx);
+    expect(nav.pinnedExcerpts.some((line) => line.startsWith(`[Memory ${frontierIdx} | recorded=`) && line.includes("speaker=Elena]"))).toBe(true);
+    expect(nav.pinnedExcerpts.some((line) => line.startsWith(`[Memory ${rowingIdx} | recorded=`) && line.includes("speaker=Elena]"))).toBe(true);
   });
 });

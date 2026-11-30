@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { acquirePublicQaPassages, planDeterministicOpenPointers } from "../../../runs/qa/qa-public-acquisition.js";
+import {
+  acquirePublicQaPassages,
+  planAdjacentFrontierContinuations,
+  planDeterministicOpenPointers
+} from "../../../runs/qa/qa-public-acquisition.js";
 
 describe("qa-public-acquisition", () => {
   it("plans bounded deterministic open_pointer calls for incomplete passages, matching directory rows, and short turns", async () => {
@@ -74,7 +78,7 @@ describe("qa-public-acquisition", () => {
       },
       {
         kind: "expand_short_turn",
-        args: { delivery_id: "del-passage-1", label: "R02", adjacent_turns: 2 }
+        args: { delivery_id: "del-passage-1", label: "R02", byte_budget: 24_576, adjacent_turns: 2 }
       }
     ]);
 
@@ -385,5 +389,84 @@ describe("qa-public-acquisition", () => {
         { start: 30_000, end: 36_000 }
       ]
     });
+  });
+
+  it("plans bounded 2-hop radius-2 frontier continuations for short turns while skipping long or already-opened roots", () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const digestB = `sha256:${"b".repeat(64)}`;
+    const digestC = `sha256:${"c".repeat(64)}`;
+    const openedRootIds = new Set<string>(["root-already-open"]);
+    const responses = [
+      {
+        target: { root_kind: "source_record", root_id: "root-short", source_version: "v1", content_digest: digestA },
+        content: { content: "Short opening turn." },
+        adjacent_context: [
+          {
+            step: 1,
+            target: { workspace_id: "ws-1", root_kind: "source_record", root_id: "root-step1", source_version: "v1", content_digest: digestA },
+            content: "Step 1 neighbor ignored."
+          },
+          {
+            step: 2,
+            target: { workspace_id: "ws-1", root_kind: "source_record", root_id: "root-already-open", source_version: "v1", content_digest: digestA },
+            content: "Already opened step 2."
+          },
+          {
+            step: 2,
+            target: { workspace_id: "ws-1", root_kind: "source_record", root_id: "root-frontier-long", source_version: "v1", content_digest: digestB },
+            content: "l".repeat(900)
+          },
+          {
+            step: 2,
+            target: { workspace_id: "ws-1", root_kind: "source_record", root_id: "root-frontier-1", source_version: "v1", content_digest: digestB, evidence_object_id: null },
+            content: "Short step-2 frontier reply."
+          },
+          {
+            step: 2,
+            target: { workspace_id: "ws-1", root_kind: "source_record", root_id: "root-frontier-2", source_version: "v1", content_digest: digestC, evidence_object_id: "ev-2" },
+            content: "Another short step-2 reply."
+          }
+        ]
+      },
+      {
+        target: { root_kind: "source_record", root_id: "root-primary-long", source_version: "v1", content_digest: digestA },
+        content: { content: "p".repeat(900) },
+        adjacent_context: [
+          {
+            step: 2,
+            target: { workspace_id: "ws-1", root_kind: "source_record", root_id: "root-ignored-from-long", source_version: "v1", content_digest: digestC },
+            content: "Ignored because primary turn >= 900 bytes."
+          }
+        ]
+      }
+    ];
+
+    const planned = planAdjacentFrontierContinuations(responses, openedRootIds, 4);
+    expect(planned).toEqual([
+      {
+        source_target: {
+          root_kind: "source_record",
+          root_id: "root-frontier-1",
+          source_version: "v1",
+          content_digest: digestB
+        },
+        byte_budget: 24_576,
+        adjacent_turns: 2
+      },
+      {
+        source_target: {
+          root_kind: "source_record",
+          root_id: "root-frontier-2",
+          source_version: "v1",
+          content_digest: digestC,
+          evidence_object_id: "ev-2"
+        },
+        byte_budget: 24_576,
+        adjacent_turns: 2
+      }
+    ]);
+    expect(openedRootIds.has("root-frontier-1")).toBe(true);
+    expect(openedRootIds.has("root-frontier-2")).toBe(true);
+    expect(openedRootIds.has("root-ignored-from-long")).toBe(false);
   });
 });

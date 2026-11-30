@@ -2,33 +2,39 @@ import {
   CallerObservationProposalSchema,
   CallerQueryCoordinatesSchema,
   CallerTaskEvidenceRequestSchema,
-  SourceOpenTargetSchema,
-  ftsSurfaceTokens,
   type CallerObservationProposal,
   type CallerQueryCoordinates,
   type CallerTaskEvidenceRequest,
   type ObservationIdentitySort,
-  type SourceOpenTarget,
   type TaskObjective
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import { convergeQaCandidates } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
-import { acquirePublicQaPassages, type OpenedSlotCoverage, type PublicQaAcquisitionResult, type PublicQaAcquisitionStats } from "./qa-public-acquisition.js";
+import {
+  buildPostMergePinnedExcerpts,
+  collectCandidateSpanMenu,
+  mergeTopAnchorsWithMapHits,
+  surfaceTokenSet,
+  type CandidateSpanMenuEntry
+} from "./qa-navigator-pack.js";
+import {
+  acquirePublicQaPassages,
+  planAdjacentFrontierContinuations,
+  type OpenedSlotCoverage,
+  type PublicQaAcquisitionResult,
+  type PublicQaAcquisitionStats
+} from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
-const TOP_TIER_ANCHOR_PASSAGES = 8;
-const MAX_DISTILLED_UNION_PASSAGES = 24;
-const MAX_DISTILLED_UNION_CHARS = 34_000;
 const MAX_TASK_EVIDENCE_OBSERVATION_STEPS = 4;
 const MAX_BRIDGE_QUERIES = 3;
 const MAX_DIRECTORY_LABELS = 4;
-const MAX_SPAN_MENU = 24;
-const MAX_OPEN_POINTER_TOTAL = 14;
+const MAX_OPEN_POINTER_TOTAL = 18;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
 const CORPUS_DATE_SLACK_MS = 14 * 86_400_000;
 const COORDINATE_PLANNER_SYSTEM = [
@@ -72,6 +78,7 @@ export interface PublicQaNavigationResult {
   readonly taskEvidence: CallerTaskEvidenceRequest;
   readonly distilledPassages: readonly QaDeliveredCandidate[];
   readonly pinnedExcerpts: readonly string[];
+  readonly pinnedObjectIds: ReadonlySet<string>;
   readonly mapInvoked: boolean;
   readonly stats: PublicQaNavigationStats;
 }
@@ -97,9 +104,6 @@ function parseJsonLenient(raw: string): Record<string, unknown> | undefined {
   }
   return undefined;
 }
-
-const surfaceTokenSet = (text: string): Set<string> =>
-  new Set(ftsSurfaceTokens(text.normalize("NFKC").toLowerCase()).map((tok) => tok.text).filter((tok) => tok.length >= 2));
 
 function buildPublicRecallArgs(
   query: string, isoClock: string | undefined, maxResults: number,
@@ -221,81 +225,6 @@ export async function planPublicRecallNavigation(input: Readonly<{
   }
 }
 
-interface CandidateSpanMenuEntry {
-  readonly ref: string; readonly text: string; readonly deliveryId?: string; readonly label?: string;
-  readonly sourceTarget?: SourceOpenTarget; readonly startByte: number; readonly endByte: number; readonly spanId: string;
-}
-
-function parseCleanSourceTarget(rawTarget: unknown): SourceOpenTarget | undefined {
-  const rec = asPublicRecord(rawTarget);
-  if (rec === undefined) return undefined;
-  const parsed = SourceOpenTargetSchema.safeParse({
-    root_kind: rec.root_kind, root_id: rec.root_id, source_version: rec.source_version, content_digest: rec.content_digest,
-    ...(rec.evidence_object_id == null ? {} : { evidence_object_id: rec.evidence_object_id })
-  });
-  return parsed.success ? parsed.data : undefined;
-}
-
-function collectCandidateSpanMenu(
-  passageRecalls: readonly unknown[], pointerResponses: readonly unknown[], focusTokens: ReadonlySet<string>
-): CandidateSpanMenuEntry[] {
-  const scored: Array<CandidateSpanMenuEntry & { readonly score: number }> = [];
-  const seenSpanIds = new Set<string>();
-  const pushSpan = (entry: Omit<CandidateSpanMenuEntry, "ref">, kind: unknown): void => {
-    if (seenSpanIds.has(entry.spanId)) return;
-    const trimmed = entry.text.trim();
-    if (trimmed.length < 10 || trimmed.length > 420) return;
-    let overlap = 0;
-    for (const tok of surfaceTokenSet(trimmed)) if (focusTokens.has(tok)) overlap += 1;
-    if (overlap === 0) return;
-    const kindBonus = kind === "sentence" || kind === "clause" ? 2 : kind === "line" ? 1 : 0;
-    seenSpanIds.add(entry.spanId);
-    scored.push({ ...entry, ref: "", score: overlap * 3 + kindBonus });
-  };
-  for (const recall of passageRecalls) {
-    const rec = asPublicRecord(recall);
-    const deliveryId = typeof rec?.delivery_id === "string" ? rec.delivery_id : undefined;
-    if (deliveryId === undefined || !Array.isArray(rec?.items)) continue;
-    for (const rawItem of rec.items) {
-      const item = asPublicRecord(rawItem);
-      const label = typeof item?.label === "string" && RECALL_LABEL_RE.test(item.label) ? item.label : undefined;
-      if (label === undefined || !Array.isArray(item?.fragments)) continue;
-      for (const rawFrag of item.fragments) {
-        const frag = asPublicRecord(rawFrag);
-        if (typeof frag?.start_byte !== "number" || typeof frag?.end_byte !== "number" || !Array.isArray(frag.issued_spans)) continue;
-        for (const rawSpan of frag.issued_spans) {
-          const sp = asPublicRecord(rawSpan);
-          if (typeof sp?.span_id === "string" && typeof sp.text === "string") {
-            pushSpan({ deliveryId, label, startByte: frag.start_byte, endByte: frag.end_byte, spanId: sp.span_id, text: sp.text }, sp.kind);
-          }
-        }
-      }
-    }
-  }
-  for (const ptr of pointerResponses) {
-    const rec = asPublicRecord(ptr);
-    const collectPointerSlice = (rawTarget: unknown, rawSpan: unknown, rawIssued: unknown): void => {
-      const target = parseCleanSourceTarget(rawTarget), span = asPublicRecord(rawSpan);
-      if (target === undefined || typeof span?.content_start !== "number" || typeof span?.content_end !== "number" || !Array.isArray(rawIssued)) return;
-      for (const item of rawIssued) {
-        const sp = asPublicRecord(item);
-        if (typeof sp?.span_id === "string" && typeof sp.text === "string") {
-          pushSpan({ sourceTarget: target, startByte: span.content_start, endByte: span.content_end, spanId: sp.span_id, text: sp.text }, sp.kind);
-        }
-      }
-    };
-    const content = asPublicRecord(rec?.content);
-    collectPointerSlice(rec?.target, content?.span, content?.issued_spans);
-    for (const rawAdj of Array.isArray(rec?.adjacent_context) ? rec.adjacent_context : []) {
-      const adj = asPublicRecord(rawAdj);
-      collectPointerSlice(adj?.target, adj?.span, adj?.issued_spans);
-    }
-  }
-  return scored.sort((a, b) => b.score - a.score).slice(0, MAX_SPAN_MENU).map(( { score: _s, ...entry }, idx) => ({
-    ...entry, ref: `C${String(idx + 1).padStart(2, "0")}`
-  }));
-}
-
 async function buildTaskEvidenceProposals(input: Readonly<{
   question: string; questionDate: string; plan: NavigationPlan; menu: readonly CandidateSpanMenuEntry[]; chat: QaChatFn;
 }>): Promise<{ readonly request: CallerTaskEvidenceRequest; readonly status: "ok" | "empty" | "fallback"; readonly count: number }> {
@@ -394,26 +323,28 @@ async function acquireHybridPointers(input: Readonly<{
     directoryOpens += brAcq.stats.directoryOpens;
     shortTurnExpansions += brAcq.stats.shortTurnExpansions;
   }
+  const openedRootIds = new Set<string>(openedSlotRootIds.values());
+  for (const resp of pointerResponses) {
+    const rootId = asPublicRecord(asPublicRecord(resp)?.target)?.root_id;
+    if (typeof rootId === "string" && rootId.length > 0) openedRootIds.add(rootId);
+  }
+  const remFrontier = MAX_OPEN_POINTER_TOTAL - openPointerAttempts;
+  if (remFrontier > 0) {
+    for (const frontierArgs of planAdjacentFrontierContinuations(pointerResponses, openedRootIds, Math.min(4, remFrontier))) {
+      openPointerAttempts += 1;
+      try {
+        pointerResponses.push(await openFullPointer(frontierArgs));
+        openPointerCalls += 1;
+        shortTurnExpansions += 1;
+      } catch {
+        openPointerFailures += 1;
+      }
+    }
+  }
   return {
     pointerResponses, openedSlotKeys, openedSlotRootIds, openedSlotCoverage,
     stats: { openPointerAttempts, openPointerCalls, openPointerFailures, incompleteContinuations, directoryOpens, shortTurnExpansions }
   };
-}
-
-function mergeTopAnchorsWithMapHits(
-  convergedCandidates: readonly QaDeliveredCandidate[], allPacked: readonly QaDeliveredCandidate[]
-): QaDeliveredCandidate[] {
-  const kept = new Set<QaDeliveredCandidate>();
-  const out: QaDeliveredCandidate[] = [];
-  let chars = 0;
-  for (const cand of [...allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES), ...convergedCandidates]) {
-    if (kept.has(cand)) continue;
-    if (out.length >= MAX_DISTILLED_UNION_PASSAGES || (out.length >= TOP_TIER_ANCHOR_PASSAGES && chars + cand.content.length > MAX_DISTILLED_UNION_CHARS)) {
-      continue;
-    }
-    kept.add(cand); out.push(cand); chars += cand.content.length;
-  }
-  return out;
 }
 
 function collectAdmittedObjectKeys(
@@ -455,9 +386,12 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const proposed = await buildTaskEvidenceProposals({
     question: input.question, questionDate: input.questionDate, plan, menu, chat: input.chat
   });
+  const finalQueryCoordinates = plan.queryCoordinates?.question_time !== undefined
+    ? { question_time: plan.queryCoordinates.question_time }
+    : undefined;
   const finalRecallOpts = {
     responseView: "full" as const,
-    ...(plan.queryCoordinates === undefined ? {} : { queryCoordinates: plan.queryCoordinates })
+    ...(finalQueryCoordinates === undefined ? {} : { queryCoordinates: finalQueryCoordinates })
   };
   let effectiveTaskEvidence = proposed.request;
   let finalRecall: unknown;
@@ -484,12 +418,18 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const totalPackedChars = packed.passages.reduce((sum, item) => sum + item.content.length, 0);
   const converged = packed.passages.length > 16 || totalPackedChars > 18_000
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
-    : { candidates: packed.passages, pinnedExcerpts: [], mapInvoked: false };
-  const distilledPassages = converged.mapInvoked ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages) : [...packed.passages];
+    : { candidates: packed.passages, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
+  const distilledPassages = converged.mapInvoked
+    ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages, converged.matchedQuotes)
+    : [...packed.passages];
+  const pinnedExcerpts = converged.mapInvoked
+    ? buildPostMergePinnedExcerpts(distilledPassages, converged.matchedQuotes)
+    : [];
 
   return {
     initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses, finalRecall,
-    taskEvidence: effectiveTaskEvidence, distilledPassages, pinnedExcerpts: converged.pinnedExcerpts, mapInvoked: converged.mapInvoked,
+    taskEvidence: effectiveTaskEvidence, distilledPassages, pinnedExcerpts,
+    pinnedObjectIds: packed.pinnedObjectIds, mapInvoked: converged.mapInvoked,
     stats: {
       ...pointerAcq.stats, plannerStatus: plan.status, bridgeRecallCalls: bridgeResponses.length,
       issuedSpansOffered: menu.length, admittedProposalsSent: effectiveTaskEvidence.observation_proposals?.length ?? 0,

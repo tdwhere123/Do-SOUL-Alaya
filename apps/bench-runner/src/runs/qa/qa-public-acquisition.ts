@@ -1,4 +1,4 @@
-import { ftsSurfaceTokens } from "@do-soul/alaya-protocol";
+import { SourceOpenTargetSchema, ftsSurfaceTokens, type SourceOpenTarget } from "@do-soul/alaya-protocol";
 import {
   asPublicRecord,
   collectDirectoryRows,
@@ -9,12 +9,13 @@ import {
 import { coalesceIntervals } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
-const SHORT_TURN_MAX_UTF8_BYTES = 600;
+const SHORT_TURN_MAX_UTF8_BYTES = 900;
 const CONTINUATION_BYTE_BUDGET = 24_576;
 const DEFAULT_MAX_OPEN_POINTER_CALLS = 10;
 const MAX_INCOMPLETE_CONTINUATIONS = 6;
-const MAX_DIRECTORY_OPENS = 4;
-const MAX_SHORT_TURN_ADJACENT = 3;
+const MAX_DIRECTORY_OPENS = 5;
+const MAX_SHORT_TURN_ADJACENT = 4;
+const OMITTED_PAYLOAD_MARKER = "[source payload omitted]";
 
 export interface PlannedOpenPointerCall {
   readonly kind: "continue_incomplete" | "open_directory" | "expand_short_turn";
@@ -209,8 +210,68 @@ function collectShortTurnExpansions(
     usedLabels.add(label);
     out.push({
       kind: "expand_short_turn",
-      args: { delivery_id: deliveryId, label, adjacent_turns: 2 }
+      args: { delivery_id: deliveryId, label, byte_budget: CONTINUATION_BYTE_BUDGET, adjacent_turns: 2 }
     });
+  }
+  return out;
+}
+
+/** Parses a strict `SourceOpenTarget` omitting `workspace_id` for `soul.open_pointer` / proposal calls. */
+export function parseCleanSourceTarget(rawTarget: unknown): SourceOpenTarget | undefined {
+  const rec = asPublicRecord(rawTarget);
+  if (rec === undefined) return undefined;
+  const parsed = SourceOpenTargetSchema.safeParse({
+    root_kind: rec.root_kind,
+    root_id: rec.root_id,
+    source_version: rec.source_version,
+    content_digest: rec.content_digest,
+    ...(rec.evidence_object_id == null ? {} : { evidence_object_id: rec.evidence_object_id })
+  });
+  return parsed.success ? parsed.data : undefined;
+}
+
+/** Plans bounded 2-hop radius-2 frontier continuations over short opened pointer turns (`step === 2`). */
+export function planAdjacentFrontierContinuations(
+  pointerResponses: readonly unknown[],
+  openedRootIds: Set<string>,
+  maxCalls = 4
+): readonly Record<string, unknown>[] {
+  if (maxCalls <= 0) return [];
+  const out: Record<string, unknown>[] = [];
+  for (const resp of pointerResponses) {
+    if (out.length >= maxCalls) break;
+    const rec = asPublicRecord(resp);
+    const contentRec = asPublicRecord(rec?.content);
+    const primaryText = typeof contentRec?.content === "string"
+      ? contentRec.content
+      : typeof contentRec?.excerpt === "string"
+        ? contentRec.excerpt
+        : typeof contentRec?.gist === "string"
+          ? contentRec.gist
+          : "";
+    if (
+      primaryText.length === 0 ||
+      primaryText === OMITTED_PAYLOAD_MARKER ||
+      Buffer.byteLength(primaryText, "utf8") >= SHORT_TURN_MAX_UTF8_BYTES
+    ) {
+      continue;
+    }
+    const adjacent = Array.isArray(rec?.adjacent_context) ? rec.adjacent_context : [];
+    for (const rawAdj of adjacent) {
+      if (out.length >= maxCalls) break;
+      const adj = asPublicRecord(rawAdj);
+      if (adj === undefined || adj.step !== 2) continue;
+      const cleanTarget = parseCleanSourceTarget(adj.target);
+      if (cleanTarget === undefined || openedRootIds.has(cleanTarget.root_id)) continue;
+      const adjText = typeof adj.content === "string" ? adj.content : "";
+      if (adjText === OMITTED_PAYLOAD_MARKER || Buffer.byteLength(adjText, "utf8") >= SHORT_TURN_MAX_UTF8_BYTES) continue;
+      openedRootIds.add(cleanTarget.root_id);
+      out.push({
+        source_target: cleanTarget,
+        byte_budget: CONTINUATION_BYTE_BUDGET,
+        adjacent_turns: 2
+      });
+    }
   }
   return out;
 }

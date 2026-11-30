@@ -643,4 +643,29 @@ describe("preproduce-manifest CLI", () => {
       closeSync(opened.fd);
     }
   });
+
+  it("treats preflight12 ID-metadata objects without .items as non-item metadata and preserves them on output", async () => {
+    const root = mkdtempSync(join(tmpdir(), "preproduce-preflight12-meta-"));
+    roots.push(root);
+    const snap = join(root, "snap.sqlite");
+    const snapSha = await createZeroRelationsSnapshotFixture(snap);
+    const inManifest = join(root, "manifest_in.json");
+    const outDir = join(root, "derived-dir");
+    const outManifest = join(root, "manifest_out.json");
+    const preflightMeta = { lme: ["q1"], locomo: [], all: ["q1"] };
+    writeFileSync(inManifest, JSON.stringify({
+      schema_version: 1,
+      lme60: [{ question_id: "q1", question: "Budget?", gold_answer: "1450", snapshot_path: snap, snapshot_sha256: snapSha, workspace_id: WS }],
+      preflight12: preflightMeta
+    }));
+
+    expect(await runPreproduceManifestCommand(["--manifest", inManifest, "--out-dir", outDir, "--manifest-out", outManifest])).toBe(0);
+    const rewritten = JSON.parse(readFileSync(outManifest, "utf8")) as {
+      lme60: Array<{ snapshot_path: string; snapshot_sha256: string }>;
+      preflight12: { lme: string[]; locomo: string[]; all: string[] };
+    };
+    const derivedSha = rewritten.lme60[0]!.snapshot_sha256;
+    expect(rewritten.lme60[0]!.snapshot_path).toBe(join(outDir, "snapshots", derivedSha, "source-index.sqlite"));
+    expect(rewritten.preflight12).toEqual(preflightMeta);
+  });
 });

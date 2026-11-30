@@ -331,14 +331,14 @@ function appendSection(base: string, section: string): string {
 export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], extras: QaAnswerContextExtras = {}) {
   const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
   const questionDayMs = parseUtcCalendarDayMs(extras.questionDate);
-  const prefixSection = appendSection(renderCalculation(extras.calculation), renderPinnedExcerpts(extras.pinnedExcerpts ?? []));
-  const memberSection = renderMemberIndex(extras.memberIndex ?? []);
+  const prefixSection = renderCalculation(extras.calculation);
+  const suffixSection = appendSection(renderPinnedExcerpts(extras.pinnedExcerpts ?? []), renderMemberIndex(extras.memberIndex ?? []));
   const prefixLen = prefixSection.length > 0 ? prefixSection.length + 2 : 0;
-  const suffixLen = memberSection.length > 0 ? memberSection.length + 2 : 0;
+  const suffixLen = suffixSection.length > 0 ? suffixSection.length + 2 : 0;
   const reservedOverhead = prefixLen + suffixLen;
   const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
   const { text, exposures, clipped: passagesClipped } = stitchPassages(delivered, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
-  const combined = appendSection(appendSection(prefixSection, text), memberSection);
+  const combined = appendSection(appendSection(prefixSection, text), suffixSection);
   const context = combined.slice(0, cap);
   return { context, exposures, clipped: passagesClipped || combined.length > cap };
 }

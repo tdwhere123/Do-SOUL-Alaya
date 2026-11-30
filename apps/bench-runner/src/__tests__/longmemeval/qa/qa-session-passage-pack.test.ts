@@ -733,4 +733,38 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     });
     expect(continuityAliases.passages.map((p) => p.objectId).sort()).toEqual(["mem-s1", "mem-s2"]);
   });
+
+  it("compacts rank > 4 Assistant boilerplate above 18000 chars while keeping Tier-0, top-4 Tier-1, and <=1600-char User turns verbatim", () => {
+    const longAsst = `Assistant: ${"Detailed explanation of unrelated background steps. ".repeat(45)}`;
+    const userQuestion = "User: I bought two ceramic mugs at the harbor market yesterday.";
+    const longUserWithin1600 = `User: ${"Specific user activity log entry. ".repeat(35)}`;
+    expect(longUserWithin1600.length).toBeLessThanOrEqual(1_600);
+
+    const results = [
+      makePinnedRow("tier0-long", `${userQuestion}\n${longAsst}`, { sourceId: "host-session:t0:r1", digest: DIGEST_A }),
+      ...Array.from({ length: 4 }, (_, i) =>
+        makePinnedRow(`top4-${i + 1}`, `User: Top anchor ${i + 1}.\n${longAsst}`, { sourceId: `host-session:top${i + 1}:r1`, digest: DIGEST_B })
+      ),
+      makePinnedRow("rank5-long-asst", `${longUserWithin1600}\n${longAsst}`, { sourceId: "host-session:rank5:r1", digest: DIGEST_C }),
+      ...Array.from({ length: 4 }, (_, i) =>
+        makePinnedRow(`tail-${i + 1}`, `User: Tail turn ${i + 1}.\n${longAsst}`, { sourceId: `host-session:tail${i + 1}:r1`, digest: DIGEST_B })
+      )
+    ];
+
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: { results },
+      admittedRootIds: new Set(["tier0-long"]),
+      workspaceId: "ws-pack",
+      passageCharBudget: 44_000
+    });
+
+    const tier0 = packed.passages.find((p) => p.objectId === "tier0-long")!;
+    const top4 = packed.passages.find((p) => p.objectId === "top4-4")!;
+    const rank5 = packed.passages.find((p) => p.objectId === "rank5-long-asst")!;
+    expect(tier0.content).toBe(`${userQuestion}\n${longAsst}`);
+    expect(top4.content).toBe(`User: Top anchor 4.\n${longAsst}`);
+    expect(rank5.content).toContain(longUserWithin1600);
+    expect(rank5.content).toContain("\n[...]\n");
+    expect(rank5.content.length).toBeLessThan(`${longUserWithin1600}\n${longAsst}`.length);
+  });
 });

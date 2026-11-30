@@ -8,31 +8,26 @@ const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
 const SPEAKER_TURN_SPLIT_RE = /(?=\n(?:User|Assistant):\s)/u;
 const MAX_PASSAGE_PACK_CHARS = 46_000;
 const MAX_PACKED_PASSAGES = 144;
-const COMPACT_TRIGGER_CHARS = 2_800, COMPACT_HEAD_CHARS = 1_800, COMPACT_TAIL_CHARS = 650;
-const USER_TURN_VERBATIM_LIMIT = 2_400, USER_TURN_HEAD_CHARS = 1_600, USER_TURN_TAIL_CHARS = 550;
-const ASSISTANT_TURN_VERBATIM_LIMIT = 2_600, ASSISTANT_TURN_HEAD_CHARS = 1_750, ASSISTANT_TURN_TAIL_CHARS = 550;
+const ASSISTANT_BOILERPLATE_CAP_CHARS = 18_000;
+const TOP_TIER1_VERBATIM_COUNT = 4;
+const COMPACT_TRIGGER_CHARS = 1_300, COMPACT_HEAD_CHARS = 860, COMPACT_TAIL_CHARS = 300;
+const USER_TURN_VERBATIM_LIMIT = 1_600, USER_TURN_HEAD_CHARS = 1_050, USER_TURN_TAIL_CHARS = 380;
+const ASSISTANT_TURN_VERBATIM_LIMIT = 560, ASSISTANT_TURN_HEAD_CHARS = 380, ASSISTANT_TURN_TAIL_CHARS = 150;
 export interface QaPublicPassage extends QaDeliveredCandidate {
   readonly source_time?: { readonly kind: "known"; readonly at: string } | { readonly kind: "unknown"; readonly reason: string };
   readonly source_disclosure?: unknown;
   readonly recorded_at?: string | null;
 }
 export interface PackDeliveredPassagesInput {
-  readonly finalRecall: unknown;
-  readonly initialRecall?: unknown;
-  readonly pointerResponses?: readonly unknown[];
-  readonly bridgeResponses?: readonly unknown[];
-  readonly fallbackAccumulated?: readonly unknown[];
-  readonly admittedRootIds?: ReadonlySet<string>;
-  readonly openedSlotKeys?: ReadonlySet<string>;
+  readonly finalRecall: unknown; readonly initialRecall?: unknown; readonly pointerResponses?: readonly unknown[];
+  readonly bridgeResponses?: readonly unknown[]; readonly fallbackAccumulated?: readonly unknown[];
+  readonly admittedRootIds?: ReadonlySet<string>; readonly openedSlotKeys?: ReadonlySet<string>;
   readonly openedSlotCoverage?: ReadonlyMap<string, Readonly<{ completeFromZero: boolean; intervals: readonly { start: number; end: number }[] }>>;
-  readonly workspaceId?: string;
-  readonly maxPackedPassages?: number;
-  readonly passageCharBudget?: number;
+  readonly workspaceId?: string; readonly maxPackedPassages?: number; readonly passageCharBudget?: number;
 }
 export interface PackedDeliveredPassages {
-  readonly passages: QaDeliveredCandidate[];
-  readonly deliveredIntervals: PhysicalByteInterval[];
-  readonly tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>;
+  readonly passages: QaDeliveredCandidate[]; readonly deliveredIntervals: PhysicalByteInterval[];
+  readonly tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>; readonly pinnedObjectIds: ReadonlySet<string>;
 }
 export function formatIsoWithUtcWeekday(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
@@ -82,9 +77,11 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
   const grouped = deduplicateContainedPassages(orderBySessionGroups(staged));
   const ordered = hasRoundBreakdown ? boundOrderedPassages(grouped, input.maxPackedPassages ?? MAX_PACKED_PASSAGES) : grouped;
   const tierByObjectId = new Map<string, 0 | 1 | 2>();
+  const pinnedObjectIds = new Set<string>();
   for (const entry of ordered) {
     const prev = tierByObjectId.get(entry.candidate.objectId);
     if (prev === undefined || entry.tier < prev) tierByObjectId.set(entry.candidate.objectId, entry.tier);
+    if (entry.rootId !== undefined) pinnedObjectIds.add(entry.candidate.objectId);
   }
   const basePassages = ordered.map((entry, idx) =>
     hasRoundBreakdown ? { ...entry.candidate, sourceRank: entry.candidate.sourceRank ?? idx + 1 } : entry.candidate
@@ -92,7 +89,7 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
   const passages = input.passageCharBudget === undefined
     ? basePassages
     : compactLowerTierDistractors(basePassages, tierByObjectId, input.passageCharBudget);
-  return { passages, deliveredIntervals, tierByObjectId };
+  return { passages, deliveredIntervals, tierByObjectId, pinnedObjectIds };
 }
 function sameTurnOrDate(a: StagedPassageEntry, b: StagedPassageEntry): boolean {
   if (a.rootId !== undefined && b.rootId === undefined) return false;
@@ -248,29 +245,36 @@ function compactMultiTurnSegments(content: string, compactLongUser: boolean): st
     return segment.length > ASSISTANT_TURN_VERBATIM_LIMIT ? `${segment.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-ASSISTANT_TURN_TAIL_CHARS)}` : segment;
   }).join("");
 }
-function compactPassageContent(content: string): string {
-  const multiTurn = compactMultiTurnSegments(content, true);
+function compactPassageContent(content: string, compactLongUser: boolean): string {
+  const multiTurn = compactMultiTurnSegments(content, compactLongUser);
   if (multiTurn !== undefined) return multiTurn;
-  return `${content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${content.slice(-COMPACT_TAIL_CHARS)}`;
+  if (content.startsWith("Assistant:") && content.length > ASSISTANT_TURN_VERBATIM_LIMIT) {
+    return `${content.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]\n${content.slice(-ASSISTANT_TURN_TAIL_CHARS)}`;
+  }
+  return compactLongUser && content.length > COMPACT_TRIGGER_CHARS
+    ? `${content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${content.slice(-COMPACT_TAIL_CHARS)}`
+    : content;
 }
 export function compactLowerTierDistractors(
   passages: readonly QaDeliveredCandidate[], tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>, passageCharBudget: number
 ): QaDeliveredCandidate[] {
   const effectiveCap = Math.min(passageCharBudget, MAX_PASSAGE_PACK_CHARS);
+  const assistantBoilerplateCap = Math.min(effectiveCap, ASSISTANT_BOILERPLATE_CAP_CHARS);
   let totalChars = passages.reduce((sum, item) => sum + item.content.length, 0);
-  if (totalChars <= effectiveCap) return [...passages];
+  if (totalChars <= assistantBoilerplateCap) return [...passages];
   let tier1KeptVerbatim = 0;
-  const top8Tier1Indices: number[] = [], tier0Indices: number[] = [];
+  const topTier1Indices: number[] = [], tier0Indices: number[] = [];
+  const overEffectiveCap = totalChars > effectiveCap;
   const result = passages.map((item, idx) => {
     const tier = tierByObjectId.get(item.objectId) ?? 2;
     if (tier === 0) { tier0Indices.push(idx); return item; }
-    if (tier === 1 && tier1KeptVerbatim < 8) { tier1KeptVerbatim += 1; top8Tier1Indices.push(idx); return item; }
-    if (item.content.length <= COMPACT_TRIGGER_CHARS) return item;
-    const compacted = compactPassageContent(item.content);
+    if (tier === 1 && tier1KeptVerbatim < TOP_TIER1_VERBATIM_COUNT) { tier1KeptVerbatim += 1; topTier1Indices.push(idx); return item; }
+    const compacted = compactPassageContent(item.content, overEffectiveCap);
+    if (compacted.length >= item.content.length) return item;
     totalChars -= item.content.length - compacted.length;
     return { ...item, content: compacted };
   });
-  for (const idx of [...top8Tier1Indices, ...tier0Indices]) {
+  for (const idx of [...topTier1Indices, ...tier0Indices]) {
     if (totalChars <= effectiveCap) break;
     const item = result[idx]!, compacted = compactMultiTurnSegments(item.content, false);
     if (compacted !== undefined && compacted.length < item.content.length) {
@@ -462,10 +466,7 @@ function resolveCandidateSessionId(candidate: QaPublicPassage, decodedDisclosure
   }
   return candidate.sessionId;
 }
-function trimUnpinnedOpenedCoverage(
-  item: NormalizedResponseRow,
-  input: PackDeliveredPassagesInput
-): NormalizedResponseRow | undefined {
+function trimUnpinnedOpenedCoverage(item: NormalizedResponseRow, input: PackDeliveredPassagesInput): NormalizedResponseRow | undefined {
   if (item.rootId !== undefined) return item;
   const cov = input.openedSlotCoverage?.get(item.candidate.objectId);
   if (cov === undefined) return input.openedSlotKeys?.has(item.candidate.objectId) === true ? undefined : item;
@@ -474,13 +475,10 @@ function trimUnpinnedOpenedCoverage(
   const uncoveredIv = item.intervals.filter((iv) => !isIntervalCovered(cov.intervals, iv));
   if (uncoveredIv.length === 0) return undefined;
   if (uncoveredIv.length === item.intervals.length) return item;
-  const frags = extractVerifiableRowFragments(item.row).filter((frag) =>
-    !isIntervalCovered(cov.intervals, { start: frag.startByte, end: frag.endByte })
-  );
+  const frags = extractVerifiableRowFragments(item.row).filter((frag) => !isIntervalCovered(cov.intervals, { start: frag.startByte, end: frag.endByte }));
   if (frags.length === 0) return { ...item, intervals: uncoveredIv };
   return {
-    ...item,
-    intervals: frags.map((frag) => ({ start: frag.startByte, end: frag.endByte })),
+    ...item, intervals: frags.map((frag) => ({ start: frag.startByte, end: frag.endByte })),
     candidate: { ...item.candidate, content: frags.map((frag) => frag.text).join("\n") }
   };
 }

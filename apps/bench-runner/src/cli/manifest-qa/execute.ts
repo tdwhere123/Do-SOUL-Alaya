@@ -285,6 +285,9 @@ async function evaluateItem(
     ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
     acquisitionStats: nav.stats,
     delivered_count: nav.distilledPassages.length,
+    pinned_excerpt_count: nav.pinnedExcerpts.length,
+    exposed_pinned_count: 0,
+    exposed_unpinned_count: 0,
     scored: false
   };
   onReceipt(receiptRow);
@@ -296,6 +299,7 @@ async function evaluateItem(
   const extras = {
     ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
     ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
+    ...(nav.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: nav.pinnedExcerpts }),
     alreadyConverged: true
   };
   const verdict = await scoreQaQuestion({
@@ -303,6 +307,10 @@ async function evaluateItem(
     question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: nav.distilledPassages, ...extras
   }, answerChat, judgeChat);
   const verdictRow = { ...verdict, cohort: item.cohort, category: item.category };
+  const exposed = verdict.contextExposure.filter((entry) => entry.includedContentChars > 0);
+  const exposedPinnedCount = exposed.filter((entry) => nav.pinnedObjectIds.has(entry.objectId)).length;
+  receiptRow.exposed_pinned_count = exposedPinnedCount;
+  receiptRow.exposed_unpinned_count = exposed.length - exposedPinnedCount;
   receiptRow.scored = isValidEvaluatedVerdict(verdictRow);
   return verdictRow;
 }

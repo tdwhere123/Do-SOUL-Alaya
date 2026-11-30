@@ -61,8 +61,19 @@ export function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function isCohortItemList(value: unknown): boolean {
+  return Array.isArray(value) || Array.isArray(asObjectRecord(value)?.items);
+}
+
 function resolveCohortKeys(doc: Record<string, unknown>): string[] {
-  const keys: string[] = PREPRODUCE_COHORTS.filter((cohort) => doc[cohort] !== undefined);
+  const keys: string[] = [];
+  for (const cohort of PREPRODUCE_COHORTS) {
+    const value = doc[cohort];
+    if (value === undefined) continue;
+    // In combined manifests, preflight12 may hold ID metadata ({ lme, locomo, all }) rather than items.
+    if (cohort === "preflight12" && !isCohortItemList(value) && asObjectRecord(value) !== undefined) continue;
+    keys.push(cohort);
+  }
   if (doc.items !== undefined) keys.push("items");
   if (keys.length === 0) {
     throw new AlayaError("VALIDATION", "manifest has no panel24, lme60, locomo60, preflight12, or items");
