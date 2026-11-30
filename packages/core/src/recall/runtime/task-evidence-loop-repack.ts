@@ -4,6 +4,7 @@ import {
   indexEntryCacheKey,
   projectPassageRecallResponse,
   renderPassageRecallText,
+  sourceRecallTarget,
   type BoundedActiveConstraintsResult,
   type DeliveryStageTimingsMs,
   type IndexEntry,
@@ -91,11 +92,14 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
       retainIncumbentBackup: maxSourceSlots > 0
     };
   }
-  const { candidates, byCandId, candByRoot } = buildRepackCandidates(input, baseTask, pool, trialAcquiredRootIds, manifestPins);
+  const { candidates, byCandId, candByRoot, trimmedSlotByRoot, trimmedCandByRoot } = buildRepackCandidates(
+    input, baseTask, baseIndex, pool, budget.max_total_tokens, trialAcquiredRootIds, manifestPins
+  );
   const startedAt = performance.now();
   let spentWork = 0;
   let selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
   let selectedRootIds: string[] = [];
+  const selectedSlotByRoot = new Map<string, PoolSlot>();
   if (selectorWork >= 2) {
     const incumbentIds = incumbentRoots.flatMap((r) => { const c = candByRoot.get(r); return c === undefined ? [] : [c.candidate_id]; });
     const repackMeter = new SourceSemanticResourceLedger({
@@ -103,7 +107,7 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
       memory_bytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes))
     });
     selection = runRepackSelection({
-      candidates, maxSourceSlots, budget, incumbentIds, baseTask, repackMeter,
+      candidates, byCandId, maxSourceSlots, budget, incumbentIds, baseTask, repackMeter,
       originIndex, baseIndex, pool, nonSourceEntries, fitCandidate
     });
     if (repackMeter.spentWork > 0) {
@@ -112,13 +116,17 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
       spentWork += repackMeter.spentWork;
     }
     selectedRootIds = selection.selected_candidate_ids.flatMap((id) => {
-      const t = byCandId.get(id)?.entry.target;
-      return t?.kind === "source_evidence" ? [t.root_id] : [];
+      const slot = byCandId.get(id);
+      const t = slot?.entry.target;
+      if (t?.kind !== "source_evidence") return [];
+      selectedSlotByRoot.set(t.root_id, slot!);
+      return [t.root_id];
     });
   }
   const incremental = tryIncrementalRepackFallback({
     input, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, cost, finalizationReserve,
-    addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection, selectedRootIds, candByRoot, fitCandidate, startedAt
+    addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection, selectedRootIds,
+    selectedSlotByRoot, candByRoot, trimmedSlotByRoot, trimmedCandByRoot, fitCandidate, startedAt
   });
   if (incremental !== undefined) {
     return { ...incremental, spentWork: spentWork + incremental.extraWork };
@@ -126,22 +134,73 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   const retainIncumbentBackup = selection === undefined || (selection.used_incumbent_fallback && selectedRootIds.length === 0 && incumbentRoots.length > 0);
   const finalRoots = selection === undefined ? [...incumbentRoots] : selectedRootIds;
   return {
-    selectedRootIds: finalRoots, assembled: assembleCandidateIndex(originIndex, baseIndex, pool, finalRoots, nonSourceEntries),
+    selectedRootIds: finalRoots,
+    assembled: assembleCandidateIndex(originIndex, baseIndex, pool, finalRoots, nonSourceEntries, selectedSlotByRoot),
     diagnostics: { ...(selection?.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }), candidate_count: candidates.length, selected_roots: finalRoots, select_ms: Math.max(0, performance.now() - startedAt) },
     spentWork, retainIncumbentBackup
   };
 }
 
+function buildTrimmedRepackView(
+  slot: PoolSlot,
+  pos: number,
+  input: ConditionalFieldRecallRequest,
+  baseTask: RecallTaskEvidenceContext,
+  baseIndex: InformationIndex,
+  maxTotalTokens: number,
+  trialAcquiredRootIds: ReadonlySet<string>,
+  manifestPins: readonly ScopeInventoryPin[] | undefined
+): Readonly<{ cand: PackCandidatePassage; slot: PoolSlot }> | undefined {
+  if (slot.end_byte - slot.start_byte <= 0) return undefined;
+  const singleIndex: InformationIndex = { ...baseIndex, entries: [slot.entry], representation: { ...baseIndex.representation, page_budget: 1 } };
+  const slotKey = indexEntryCacheKey(slot.entry);
+  const singleMetadata = slot.metadata === undefined ? {} : { [slotKey]: slot.metadata };
+  const encoded = encodeIndexResults(singleIndex, new Map([[slotKey, slot.preview]]), maxTotalTokens, singleMetadata);
+  const first = encoded[0];
+  if (first?.payload_available !== true || first.target.kind !== "source_evidence" || first.target.span === undefined) return undefined;
+  const encodedEnd = first.target.span.content_end;
+  if (encodedEnd >= slot.end_byte || encodedEnd <= slot.start_byte) return undefined;
+  const t = slot.entry.target as Extract<IndexEntry["target"], { kind: "source_evidence" }>;
+  const trimmedExtra = slot.extra_fragments?.filter((f) => f.end_byte <= encodedEnd);
+  const trimmedSlot: PoolSlot = {
+    entry: {
+      ...slot.entry,
+      target: sourceRecallTarget({
+        ...t,
+        span: { content_start: slot.start_byte, content_end: encodedEnd, retained_extent: slot.retained_extent, content_complete: false, original_complete: slot.original_complete }
+      })
+    },
+    preview: first.content_preview, start_byte: slot.start_byte, end_byte: encodedEnd,
+    retained_extent: slot.retained_extent, content_complete: false, original_complete: slot.original_complete,
+    ...(slot.metadata === undefined ? {} : { metadata: slot.metadata }),
+    ...(trimmedExtra !== undefined && trimmedExtra.length > 0 ? { extra_fragments: trimmedExtra } : {})
+  };
+  const intervals = [{ workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest, start_byte: slot.start_byte, end_byte: encodedEnd }];
+  const obligations = collectCandidateObligationIds({ intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) });
+  const cand: PackCandidatePassage = {
+    candidate_id: `cand-loop-${pos}-fit`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
+    intervals, unlocked_component_ids: [], access_position: pos,
+    obligation_ids: obligations.length === 0 && trialAcquiredRootIds.has(t.root_id) ? [`acquired:${t.root_id}`] : obligations
+  };
+  return { cand, slot: trimmedSlot };
+}
+
 function buildRepackCandidates(
   input: ConditionalFieldRecallRequest,
   baseTask: RecallTaskEvidenceContext,
+  baseIndex: InformationIndex,
   pool: Readonly<{ byRoot: Map<string, PoolSlot> }>,
+  maxTotalTokens: number,
   trialAcquiredRootIds: ReadonlySet<string>,
   manifestPins: readonly ScopeInventoryPin[] | undefined
 ) {
   const byCandId = new Map<string, PoolSlot>();
   const candByRoot = new Map<string, PackCandidatePassage>();
-  const candidates: PackCandidatePassage[] = [...pool.byRoot.values()].map((slot, pos) => {
+  const trimmedSlotByRoot = new Map<string, PoolSlot>();
+  const trimmedCandByRoot = new Map<string, PackCandidatePassage>();
+  const candidates: PackCandidatePassage[] = [];
+  let pos = 0;
+  for (const slot of pool.byRoot.values()) {
     const t = slot.entry.target as Extract<IndexEntry["target"], { kind: "source_evidence" }>;
     const intervals = [{ workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest, start_byte: slot.start_byte, end_byte: slot.end_byte }];
     const baseObligations = collectCandidateObligationIds({ intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) });
@@ -150,15 +209,24 @@ function buildRepackCandidates(
       intervals, unlocked_component_ids: [], access_position: pos,
       obligation_ids: baseObligations.length === 0 && trialAcquiredRootIds.has(t.root_id) ? [`acquired:${t.root_id}`] : baseObligations
     };
+    candidates.push(cand);
     byCandId.set(cand.candidate_id, slot);
     candByRoot.set(t.root_id, cand);
-    return cand;
-  });
-  return { candidates, byCandId, candByRoot };
+    const trimmed = buildTrimmedRepackView(slot, pos, input, baseTask, baseIndex, maxTotalTokens, trialAcquiredRootIds, manifestPins);
+    if (trimmed !== undefined) {
+      candidates.push(trimmed.cand);
+      byCandId.set(trimmed.cand.candidate_id, trimmed.slot);
+      trimmedSlotByRoot.set(t.root_id, trimmed.slot);
+      trimmedCandByRoot.set(t.root_id, trimmed.cand);
+    }
+    pos += 1;
+  }
+  return { candidates, byCandId, candByRoot, trimmedSlotByRoot, trimmedCandByRoot };
 }
 
 function runRepackSelection(params: Readonly<{
   candidates: readonly PackCandidatePassage[];
+  byCandId: ReadonlyMap<string, PoolSlot>;
   maxSourceSlots: number;
   budget: Readonly<{ max_total_tokens: number }>;
   incumbentIds: readonly string[];
@@ -170,7 +238,7 @@ function runRepackSelection(params: Readonly<{
   nonSourceEntries: readonly IndexEntry[];
   fitCandidate: RepackWithAcquiredParams["fitCandidate"];
 }>) {
-  const { candidates, maxSourceSlots, budget, incumbentIds, baseTask, repackMeter, originIndex, baseIndex, pool, nonSourceEntries, fitCandidate } = params;
+  const { candidates, byCandId, maxSourceSlots, budget, incumbentIds, baseTask, repackMeter, originIndex, baseIndex, pool, nonSourceEntries, fitCandidate } = params;
   return selectJointIntervalUnionPack({
     candidates, max_slots: maxSourceSlots, max_source_bytes: budget.max_total_tokens,
     ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
@@ -186,7 +254,12 @@ function runRepackSelection(params: Readonly<{
       if (repackMeter.work < assemblyWork) return false;
       repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
       const selectedRoots = selected.map((c) => c.root_id);
-      const trial = assembleCandidateIndex(originIndex, baseIndex, pool, selectedRoots, nonSourceEntries);
+      const selectedSlots = new Map<string, PoolSlot>();
+      for (const c of selected) {
+        const slot = byCandId.get(c.candidate_id);
+        if (slot !== undefined) selectedSlots.set(c.root_id, slot);
+      }
+      const trial = assembleCandidateIndex(originIndex, baseIndex, pool, selectedRoots, nonSourceEntries, selectedSlots);
       const verifyWork = Math.max(1, selectedRoots.length + 1);
       if (repackMeter.work < verifyWork) {
         if (repackMeter.work > 0) repackMeter.charge(repackMeter.work, 0, "repack fit_pack exhausted");
@@ -216,13 +289,17 @@ function tryIncrementalRepackFallback(params: Readonly<{
   selectorWork: number;
   selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
   selectedRootIds: readonly string[];
+  selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
   candByRoot: ReadonlyMap<string, PackCandidatePassage>;
+  trimmedSlotByRoot: ReadonlyMap<string, PoolSlot>;
+  trimmedCandByRoot: ReadonlyMap<string, PackCandidatePassage>;
   fitCandidate: RepackWithAcquiredParams["fitCandidate"];
   startedAt: number;
 }>) {
   const {
     input, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, cost, finalizationReserve,
-    addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection, selectedRootIds, candByRoot, fitCandidate, startedAt
+    addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection, selectedRootIds,
+    selectedSlotByRoot, candByRoot, trimmedSlotByRoot, trimmedCandByRoot, fitCandidate, startedAt
   } = params;
   const needsIncrementalFallback = (addedRootIds.length > 0 || newlyCoveredBytes > 0)
     && (selectorWork < 2 || (selection?.anytime_bounds?.stop_reason === "budget_interrupted"
@@ -236,18 +313,39 @@ function tryIncrementalRepackFallback(params: Readonly<{
     if (!incrementalRoots.includes(id) && pool.byRoot.has(id)) incrementalRoots.push(id);
   }
   const incrementalCands = incrementalRoots.flatMap((r) => { const c = candByRoot.get(r); return c === undefined ? [] : [c]; });
-  if (incrementalRoots.length === 0 || availableLoopWork(input, cost, finalizationReserve) < 1
-    || computeVersionedIntervalUnionBytes(incrementalCands, input.workspace_id) > budget.max_total_tokens) {
+  const trimmedCands = incrementalRoots.flatMap((r) => { const c = trimmedCandByRoot.get(r) ?? candByRoot.get(r); return c === undefined ? [] : [c]; });
+  const rawFitsBytes = computeVersionedIntervalUnionBytes(incrementalCands, input.workspace_id) <= budget.max_total_tokens;
+  const trimmedFitsBytes = incrementalRoots.some((r) => trimmedSlotByRoot.has(r))
+    && computeVersionedIntervalUnionBytes(trimmedCands, input.workspace_id) <= budget.max_total_tokens;
+  if (incrementalRoots.length === 0 || availableLoopWork(input, cost, finalizationReserve) < 1 || (!rawFitsBytes && !trimmedFitsBytes)) {
     return undefined;
   }
   cost.add("index", { budget_work: 1 });
   cost.addFieldBudgetWork(1);
-  const trial = assembleCandidateIndex(originIndex, baseIndex, pool, incrementalRoots, nonSourceEntries);
-  let fits = false;
-  try { fits = fitCandidate(trial, incrementalRoots, 0); } catch { fits = false; }
-  if (!fits) return undefined;
+  if (rawFitsBytes) {
+    const trial = assembleCandidateIndex(originIndex, baseIndex, pool, incrementalRoots, nonSourceEntries, selectedSlotByRoot);
+    let fits = false;
+    try { fits = fitCandidate(trial, incrementalRoots, 0); } catch { fits = false; }
+    if (fits) {
+      return {
+        selectedRootIds: incrementalRoots, assembled: trial,
+        diagnostics: { candidate_count: pool.byRoot.size, selected_roots: incrementalRoots, select_ms: Math.max(0, performance.now() - startedAt) },
+        extraWork: 1, retainIncumbentBackup: false
+      };
+    }
+  }
+  if (!trimmedFitsBytes) return undefined;
+  const trimmedSlots = new Map<string, PoolSlot>();
+  for (const r of incrementalRoots) {
+    const slot = trimmedSlotByRoot.get(r) ?? selectedSlotByRoot.get(r);
+    if (slot !== undefined) trimmedSlots.set(r, slot);
+  }
+  const trimmedTrial = assembleCandidateIndex(originIndex, baseIndex, pool, incrementalRoots, nonSourceEntries, trimmedSlots);
+  let trimmedFits = false;
+  try { trimmedFits = fitCandidate(trimmedTrial, incrementalRoots, 0); } catch { trimmedFits = false; }
+  if (!trimmedFits) return undefined;
   return {
-    selectedRootIds: incrementalRoots, assembled: trial,
+    selectedRootIds: incrementalRoots, assembled: trimmedTrial,
     diagnostics: { candidate_count: pool.byRoot.size, selected_roots: incrementalRoots, select_ms: Math.max(0, performance.now() - startedAt) },
     extraWork: 1, retainIncumbentBackup: false
   };
@@ -284,14 +382,15 @@ function assembleCandidateIndex(
   baseIndex: InformationIndex,
   pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>,
   selectedRootIds: readonly string[],
-  nonSourceOverride?: readonly IndexEntry[]
+  nonSourceOverride?: readonly IndexEntry[],
+  slotOverrides?: ReadonlyMap<string, PoolSlot>
 ) {
   const entries: IndexEntry[] = [];
   const previews = new Map<string, string>();
   const metadata: Record<string, RecallSourceMetadata> = {};
   const enrichment: Record<string, PassageItemEnrichment> = {};
   for (const rootId of selectedRootIds) {
-    const slot = pool.byRoot.get(rootId);
+    const slot = slotOverrides?.get(rootId) ?? pool.byRoot.get(rootId);
     if (slot === undefined) continue;
     entries.push(slot.entry);
     const key = indexEntryCacheKey(slot.entry);

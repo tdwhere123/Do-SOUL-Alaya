@@ -216,16 +216,16 @@ export class BoundedIndexPayload {
       const origin = this.input.payloadContinuation?.target;
       const sourceSpan = origin?.kind === "source_evidence" ? origin.span : undefined;
       if (dependency !== undefined && sourceSpan === undefined) continue;
+      const memoryBudget = Math.max(0, this.remainingMemoryBytes - retentionBytes);
       const read = reader({ target: entry.target, span: [span.content_start, span.content_end],
         authorizedScopes: this.input.authorizedScopes,
         byteLimit: Math.min(optionalBytes, dependency === undefined ? optionalBytes : this.input.payloadContinuation?.byte_budget ?? optionalBytes),
         ...(dependency === undefined || sourceSpan === undefined ? {} : { continuation: { ...dependency,
           source_span: [sourceSpan.content_start, sourceSpan.content_end] as const } }),
-        budget: { work_units: Math.max(0, remaining - framing), memory_bytes: Math.max(0, this.remainingMemoryBytes - retentionBytes) } });
+        budget: { work_units: Math.max(0, remaining - framing), memory_bytes: memoryBudget } });
       remaining -= read.resources.work;
       this.nativeVisits += read.resources.work; this.nativeBytes += read.resources.native_bytes;
-      // Enforce peak traversal budget on remainingMemoryBytes without billing released QueryReadMeter scratch as retained bytes.
-      this.consumeTransientSourceMemory(read.resources.memory_bytes, key);
+      if (read.resources.memory_bytes > memoryBudget) continue;
       // No host inventory means no captured dependency declaration to encode.
       // Omitted response metadata remains unknown; explicit occurrence-level
       // unknown, known-empty and partial/failure exposures still cross the boundary.
@@ -259,13 +259,6 @@ export class BoundedIndexPayload {
   private consumeSourceMemory(bytes: number, cacheKey: string): void {
     const debited = Math.min(bytes, this.remainingMemoryBytes);
     this.consumeMemory(bytes);
-    this.sourceBytes += debited;
-    this.sourcePreviewKeys.add(cacheKey);
-  }
-
-  private consumeTransientSourceMemory(bytes: number, cacheKey: string): void {
-    const debited = Math.min(bytes, this.remainingMemoryBytes);
-    this.remainingMemoryBytes = Math.max(0, this.remainingMemoryBytes - bytes);
     this.sourceBytes += debited;
     this.sourcePreviewKeys.add(cacheKey);
   }
@@ -471,7 +464,7 @@ export class BoundedIndexPayload {
     if (nextEnd === undefined || extraBytes < 1 || extraBytes > input.residualBytes || extraBytes > extContentBytes) {
       return { extendedBytes: 0, spentWork: readWork };
     }
-    const depCheck = this.verifyNextExtensionDependencies(entry.target, cacheKey, span, nextEnd,
+    const depCheck = this.verifyNextExtensionDependencies(entry.target, span, nextEnd,
       input.availableWork - readWork - input.framingReserve - 2, input.retentionBytes);
     if (!depCheck.safe) {
       return { extendedBytes: 0, spentWork: readWork + depCheck.work, ...(depCheck.budgetDeferred ? { reason: "budget_deferred" as const } : {}) };
@@ -482,20 +475,22 @@ export class BoundedIndexPayload {
   }
 
   private verifyNextExtensionDependencies(
-    target: SourceEvidenceTarget, cacheKey: string, span: SourceDeliveredSpan,
+    target: SourceEvidenceTarget, span: SourceDeliveredSpan,
     nextEnd: number, workLimit: number, retentionBytes: number
   ): Readonly<{ safe: boolean; work: number; budgetDeferred?: boolean }> {
     if (this.input.readers.sourceDependencies === undefined || this.input.authorizedScopes === undefined) {
       return { safe: false, work: 0 };
     }
+    const memoryBudget = Math.max(0, this.remainingMemoryBytes - retentionBytes);
     const depRead = this.input.readers.sourceDependencies({
       target, span: [span.content_end, nextEnd], authorizedScopes: this.input.authorizedScopes, byteLimit: 0,
-      budget: { work_units: Math.max(0, workLimit), memory_bytes: Math.max(0, this.remainingMemoryBytes - retentionBytes) }
+      budget: { work_units: Math.max(0, workLimit), memory_bytes: memoryBudget }
     });
     this.nativeVisits += depRead.resources.work;
     this.nativeBytes += depRead.resources.native_bytes;
-    // Enforce peak traversal budget on remainingMemoryBytes without billing discarded verification scratch as retained bytes.
-    this.consumeTransientSourceMemory(depRead.resources.memory_bytes, cacheKey);
+    if (depRead.resources.memory_bytes > memoryBudget) {
+      return { safe: false, work: depRead.resources.work, budgetDeferred: true };
+    }
     const outcome = classifyNextExtensionDependencies(depRead, target, span.content_start, span.content_end, nextEnd);
     return { safe: outcome === "safe", work: depRead.resources.work,
       ...(outcome === "budget_deferred" ? { budgetDeferred: true } : {}) };

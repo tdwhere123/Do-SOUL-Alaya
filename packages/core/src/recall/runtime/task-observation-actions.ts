@@ -658,7 +658,7 @@ export function hydrateCallerPinnedObservations(params: Readonly<{
       hitResourceLimit = true;
       break;
     }
-    if (page.row === null && !page.unavailable) {
+    if (page.row === null && !resourceLimited) {
       const remAfter = availableLoopWork(input, cost, finalReserve);
       const remBytesAfter = remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes);
       if (remAfter < 2 || remBytesAfter < 1) {
