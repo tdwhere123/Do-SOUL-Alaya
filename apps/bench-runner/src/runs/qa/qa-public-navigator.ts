@@ -8,7 +8,7 @@ import { convergeQaCandidates } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import {
   buildPostMergePinnedExcerpts, collectCandidateSpanMenu, collectUnopenedDirectoryMenu,
-  compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, surfaceTokenSet,
+  compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin, surfaceTokenSet,
   type CandidateSpanMenuEntry, type UnopenedDirectoryMenuEntry
 } from "./qa-navigator-pack.js";
 import {
@@ -26,7 +26,7 @@ const MAX_TASK_EVIDENCE_OBSERVATION_STEPS = 4;
 const MAX_BRIDGE_QUERIES = 6;
 const MAX_DIRECTORY_LABELS = 4;
 const MAX_FOLLOWUP_QUERIES = 2;
-const MAX_OPEN_POINTER_TOTAL = 24;
+const MAX_OPEN_POINTER_TOTAL = 32;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
 const CORPUS_DATE_SLACK_MS = 14 * 86_400_000;
 const COORDINATE_PLANNER_SYSTEM = [
@@ -236,12 +236,9 @@ async function buildTaskEvidenceProposals(input: Readonly<{
         ? obs.realization_state : "realized_current";
       const slug = typeof obs?.entity_slug === "string" && ENTITY_SLUG_RE.test(obs.entity_slug.trim()) ? obs.entity_slug.trim() : undefined;
       const cand = CallerObservationProposalSchema.safeParse({
-        observation_id: `prop-${proposals.length + 1}`, mention_span_id: target.spanId,
-        exposure_start_byte: target.startByte, exposure_end_byte: target.endByte,
-        ...(target.deliveryId !== undefined && target.label !== undefined
-          ? { delivery_id: target.deliveryId, label: target.label } : { source_target: target.sourceTarget }),
-        subject_match: subj, category_match: cat, realization_state: real,
-        ...(slug === undefined ? {} : { canonical_key: slug, bindings: { entity: slug } })
+        observation_id: `prop-${proposals.length + 1}`, mention_span_id: target.spanId, exposure_start_byte: target.startByte, exposure_end_byte: target.endByte,
+        ...(target.deliveryId !== undefined && target.label !== undefined ? { delivery_id: target.deliveryId, label: target.label } : { source_target: target.sourceTarget }),
+        subject_match: subj, category_match: cat, realization_state: real, ...(slug === undefined ? {} : { canonical_key: slug, bindings: { entity: slug } })
       });
       if (cand.success) proposals.push(cand.data);
     }
@@ -276,7 +273,7 @@ async function buildTaskEvidenceProposals(input: Readonly<{
 
 interface HybridPointerAcquisitionState {
   readonly pointerResponses: unknown[];
-  readonly initialShortTurnIndices: readonly number[];
+  readonly initialShortTurnIndices: number[];
   readonly stats: {
     openPointerAttempts: number; openPointerCalls: number; openPointerFailures: number;
     incompleteContinuations: number; directoryOpens: number; shortTurnExpansions: number;
@@ -290,6 +287,8 @@ function mergeAcquisitionState(target: HybridPointerAcquisitionState, acq: Await
   for (const key of acq.openedSlotKeys) target.openedSlotKeys.add(key);
   for (const [key, rootId] of acq.openedSlotRootIds) target.openedSlotRootIds.set(key, rootId);
   for (const [key, cov] of acq.openedSlotCoverage) target.openedSlotCoverage.set(key, cov);
+  const baseOffset = target.pointerResponses.length;
+  for (const idx of acq.shortTurnResponseIndices ?? []) target.initialShortTurnIndices.push(baseOffset + idx);
   target.pointerResponses.push(...acq.pointerResponses);
   target.stats.openPointerAttempts += acq.stats.openPointerAttempts;
   target.stats.openPointerCalls += acq.stats.openPointerCalls;
@@ -310,17 +309,17 @@ async function acquireHybridPointers(input: Readonly<{
     maxOpenPointerCalls: 9, runOpenPointer: input.openFullPointer
   });
   const state: HybridPointerAcquisitionState = {
-    pointerResponses: [], initialShortTurnIndices: initialAcq.shortTurnResponseIndices ?? [],
+    pointerResponses: [], initialShortTurnIndices: [],
     stats: { openPointerAttempts: 0, openPointerCalls: 0, openPointerFailures: 0, incompleteContinuations: 0, directoryOpens: 0, shortTurnExpansions: 0 },
     openedSlotKeys: new Set<string>(), openedSlotRootIds: new Map<string, string>(), openedSlotCoverage: new Map<string, OpenedSlotCoverage>()
   };
   mergeAcquisitionState(state, initialAcq);
   for (const [idx, br] of input.bridgeResponses.entries()) {
-    const rem = MAX_OPEN_POINTER_TOTAL - 6 - state.stats.openPointerAttempts;
+    const rem = MAX_OPEN_POINTER_TOTAL - 10 - state.stats.openPointerAttempts;
     if (rem <= 0) break;
     mergeAcquisitionState(state, await acquirePublicQaPassages({
-      question: `${input.question} ${input.bridgeQueries[idx] ?? ""}`, initialRecall: br,
-      preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES, maxOpenPointerCalls: Math.min(2, rem), runOpenPointer: input.openFullPointer
+      question: `${input.question} ${input.bridgeQueries[idx] ?? ""}`, initialRecall: br, preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
+      maxOpenPointerCalls: Math.min(2, rem), maxDirectoryOpens: 1, shortTurnFirst: true, runOpenPointer: input.openFullPointer
     }));
   }
   return state;
@@ -383,9 +382,15 @@ async function openPostBridgeDirectoriesAndFrontier(
   }
   const shiftedPriorityIndices = pointerAcq.initialShortTurnIndices.map((idx) => idx + prependedDirResponses.length);
   const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
-  const remFrontier = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts;
+  const remFrontier = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts, hop2Responses: unknown[] = [];
   for (const frontierArgs of remFrontier > 0 ? planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(6, remFrontier), shiftedPriorityIndices) : []) {
-    await tryOpen(frontierArgs, "expand_short_turn");
+    await tryOpen(frontierArgs, "expand_short_turn", hop2Responses);
+  }
+  if (hop2Responses.length > 0) pointerAcq.pointerResponses.push(...hop2Responses);
+  const remFrontier2 = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts;
+  const openedAfterHop2 = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
+  for (const hop3Args of hop2Responses.length > 0 && remFrontier2 > 0 ? planAdjacentFrontierContinuations(hop2Responses, openedAfterHop2, Math.min(4, remFrontier2)) : []) {
+    await tryOpen(hop3Args, "expand_short_turn");
   }
   return postBridgeDirRootIds;
 }
@@ -421,69 +426,58 @@ function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, openedSlo
 /** Executes the bounded 2-call public navigation, hybrid pointer expansion, and server-bound proposal loop. */
 export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): Promise<PublicQaNavigationResult> {
   const initialRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, { includeIssuedSpans: true }));
-  const plan = await planPublicRecallNavigation({
-    question: input.question, questionDate: input.questionDate, initialRecall, chat: input.chat
-  });
+  const plan = await planPublicRecallNavigation({ question: input.question, questionDate: input.questionDate, initialRecall, chat: input.chat });
   const timeOnlyCoords = plan.queryCoordinates?.question_time !== undefined ? { question_time: plan.queryCoordinates.question_time } : undefined;
   const bridgeQueries = plan.bridgeQueries.length > 0 ? plan.bridgeQueries : timeOnlyCoords !== undefined ? [input.question] : [];
   const bridgeResponses: unknown[] = [];
-  for (const bq of bridgeQueries) {
-    bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 24, {
-      includeIssuedSpans: true, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords })
-    })));
-  }
-  const openFullPointer = async (args: Record<string, unknown>) =>
-    input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
-  const pointerAcq = await acquireHybridPointers({
-    question: input.question, initialRecall, directoryLabels: plan.directoryLabels,
-    bridgeQueries, bridgeResponses, openFullPointer
-  });
+  for (const bq of bridgeQueries) bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 24, { includeIssuedSpans: true, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords }) })));
+  const openFullPointer = async (args: Record<string, unknown>) => input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
+  const pointerAcq = await acquireHybridPointers({ question: input.question, initialRecall, directoryLabels: plan.directoryLabels, bridgeQueries, bridgeResponses, openFullPointer });
   const focusTokens = surfaceTokenSet([input.question, ...bridgeQueries].join(" "));
   const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens);
-  const dirMenu = collectUnopenedDirectoryMenu(
-    [...bridgeResponses, initialRecall],
-    new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()])
-  );
-  const proposed = await buildTaskEvidenceProposals({
-    question: input.question, questionDate: input.questionDate, plan, priorQueries: [input.question, ...bridgeQueries], menu, dirMenu, chat: input.chat
-  });
+  const dirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
+  const proposed = await buildTaskEvidenceProposals({ question: input.question, questionDate: input.questionDate, plan, priorQueries: [input.question, ...bridgeQueries], menu, dirMenu, chat: input.chat });
   const followupRecalls: Array<{ readonly query: string; readonly response: unknown }> = [];
   for (const fq of proposed.followupQueries) {
-    const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, {
-      includeIssuedSpans: true, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords })
-    }));
-    bridgeResponses.push(resp);
-    followupRecalls.push({ query: fq, response: resp });
+    const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, { includeIssuedSpans: true, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords }) }));
+    bridgeResponses.push(resp); followupRecalls.push({ query: fq, response: resp });
   }
   const selectedDirRefs = fillDirectoryRefs(proposed.directoryRefs, dirMenu, focusTokens);
-  const postBridgeDirRootIds = await openPostBridgeDirectoriesAndFrontier(
-    pointerAcq, selectedDirRefs, dirMenu, followupRecalls, openFullPointer
-  );
+  const postBridgeDirRootIds = await openPostBridgeDirectoriesAndFrontier(pointerAcq, selectedDirRefs, dirMenu, followupRecalls, openFullPointer);
   const finalRecallOpts = { responseView: "full" as const, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords }) };
-  let effectiveTaskEvidence = proposed.request;
-  let finalRecall: unknown;
+  let effectiveTaskEvidence = proposed.request, finalRecall: unknown;
   try {
     finalRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...finalRecallOpts, taskEvidence: effectiveTaskEvidence }));
   } catch {
-    effectiveTaskEvidence = CallerTaskEvidenceRequestSchema.parse({
-      mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: proposed.request.contract
-    });
+    effectiveTaskEvidence = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: proposed.request.contract });
     finalRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...finalRecallOpts, taskEvidence: effectiveTaskEvidence }));
   }
   const admittedRootIds = new Set([...collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds), ...postBridgeDirRootIds]);
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds, openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,
-    ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }), maxPackedPassages: 76
+    ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }), maxPackedPassages: 84
   });
   const totalPackedChars = packed.passages.reduce((sum, item) => sum + item.content.length, 0);
-  const converged = totalPackedChars > 22_000
+  const shouldRunMap = packed.passages.length > 54 || totalPackedChars > 22_000;
+  const converged = shouldRunMap
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
     : { candidates: packed.passages, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
   const rawDistilledPassages = converged.mapInvoked ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages, converged.matchedQuotes) : [...packed.passages];
   const distilledPassages = converged.mapInvoked
     ? compactPostMapDistilledPassages(rawDistilledPassages, packed.tierByObjectId, converged.matchedQuotes)
     : rawDistilledPassages;
+  if (converged.mapInvoked && totalPackedChars <= 22_000) {
+    const seenOrigins = new Set<QaDeliveredCandidate>(distilledPassages.map(resolveCandidateOrigin));
+    let chars = distilledPassages.reduce((s, p) => s + p.content.length, 0);
+    const unseen = packed.passages.map((p, idx) => ({ p, idx, tier: packed.tierByObjectId.get(p.objectId) ?? 2 }))
+      .filter(({ p }) => !seenOrigins.has(p)).sort((a, b) => a.tier - b.tier || a.idx - b.idx);
+    for (const { p } of unseen) {
+      if (distilledPassages.length < 56 && chars + p.content.length <= 15_500) {
+        distilledPassages.push(p); seenOrigins.add(p); chars += p.content.length;
+      }
+    }
+  }
   const pinnedExcerpts = converged.mapInvoked ? buildPostMergePinnedExcerpts(distilledPassages, converged.matchedQuotes, input.questionDate) : [];
   return {
     initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses, finalRecall,

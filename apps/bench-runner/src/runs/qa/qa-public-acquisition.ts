@@ -53,6 +53,8 @@ export interface AcquirePublicQaPassagesInput {
   readonly preferZeroStartUnderBytes?: number;
   readonly runOpenPointer?: (args: Record<string, unknown>) => Promise<unknown>;
   readonly maxOpenPointerCalls?: number;
+  readonly maxDirectoryOpens?: number;
+  readonly shortTurnFirst?: boolean;
 }
 
 function surfaceTokens(text: string): ReadonlySet<string> {
@@ -148,8 +150,10 @@ function collectDirectoryOpens(
   questionTokens: ReadonlySet<string>,
   preferredLabels: readonly string[],
   deliveryId: string,
-  usedLabels: Set<string>
+  usedLabels: Set<string>,
+  maxDirectoryOpens = MAX_DIRECTORY_OPENS
 ): PlannedOpenPointerCall[] {
+  const dirCap = Math.max(0, maxDirectoryOpens);
   const dirOutOfPool = new Set<string>();
   for (const entry of directoryRows) {
     const label = validLabel(entry.label);
@@ -157,7 +161,7 @@ function collectDirectoryOpens(
   }
   const out: PlannedOpenPointerCall[] = [];
   for (const raw of preferredLabels) {
-    if (out.length >= MAX_DIRECTORY_OPENS) break;
+    if (out.length >= dirCap) break;
     const label = validLabel(raw);
     if (label === undefined || usedLabels.has(label) || (!dirOutOfPool.has(label) && !inPoolLabels.has(label))) continue;
     usedLabels.add(label);
@@ -166,7 +170,7 @@ function collectDirectoryOpens(
       args: { delivery_id: deliveryId, label, byte_budget: CONTINUATION_BYTE_BUDGET, adjacent_turns: 2 }
     });
   }
-  if (questionTokens.size === 0 || out.length >= MAX_DIRECTORY_OPENS) return out;
+  if (questionTokens.size === 0 || out.length >= dirCap) return out;
   const scored = directoryRows
     .map((entry, idx) => {
       const label = validLabel(entry.label);
@@ -181,7 +185,7 @@ function collectDirectoryOpens(
       entry.label !== undefined && entry.score > 0 && !usedLabels.has(entry.label))
     .sort((a, b) => b.score - a.score || a.idx - b.idx);
 
-  for (const candidate of scored.slice(0, MAX_DIRECTORY_OPENS - out.length)) {
+  for (const candidate of scored.slice(0, dirCap - out.length)) {
     usedLabels.add(candidate.label);
     out.push({
       kind: "open_directory",
@@ -339,7 +343,8 @@ export function planDeterministicOpenPointers(
   question: string,
   maxCalls = DEFAULT_MAX_OPEN_POINTER_CALLS,
   preferredDirectoryLabels: readonly string[] = [],
-  preferZeroStartUnderBytes = 0
+  preferZeroStartUnderBytes = 0,
+  options?: Readonly<{ maxDirectoryOpens?: number; shortTurnFirst?: boolean }>
 ): readonly PlannedOpenPointerCall[] {
   const record = asPublicRecord(initialRecall);
   const deliveryId = typeof record?.delivery_id === "string" && record.delivery_id.length > 0
@@ -358,10 +363,14 @@ export function planDeterministicOpenPointers(
     surfaceTokens(question),
     preferredDirectoryLabels,
     deliveryId,
-    usedLabels
+    usedLabels,
+    options?.maxDirectoryOpens ?? MAX_DIRECTORY_OPENS
   );
   const shortTurns = collectShortTurnExpansions(rows, deliveryId, usedLabels);
-  return [...continuations, ...directoryOpens, ...shortTurns].slice(0, maxCalls);
+  return (options?.shortTurnFirst === true
+    ? [...continuations, ...shortTurns.slice(0, 1), ...directoryOpens, ...shortTurns.slice(1)]
+    : [...continuations, ...directoryOpens, ...shortTurns]
+  ).slice(0, maxCalls);
 }
 
 /** Executes bounded deterministic `soul.open_pointer` follow-ups over a public `soul.recall` page. */
@@ -375,7 +384,11 @@ export async function acquirePublicQaPassages(
         input.question,
         input.maxOpenPointerCalls,
         input.preferredDirectoryLabels,
-        input.preferZeroStartUnderBytes ?? 0
+        input.preferZeroStartUnderBytes ?? 0,
+        {
+          ...(input.maxDirectoryOpens === undefined ? {} : { maxDirectoryOpens: input.maxDirectoryOpens }),
+          ...(input.shortTurnFirst === undefined ? {} : { shortTurnFirst: input.shortTurnFirst })
+        }
       );
   const pointerResponses: unknown[] = [];
   const shortTurnResponseIndices: number[] = [];

@@ -616,4 +616,74 @@ describe("qa-public-acquisition", () => {
       "root-e4-next2"
     ]);
   });
+
+  it("plans shortTurnFirst with bounded maxDirectoryOpens expanding R01 first alongside 1 directory open", async () => {
+    const recall = {
+      delivery_id: "del-stf-1",
+      results: [
+        {
+          label: "R01",
+          rank: 1,
+          source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
+          content_preview: "User: Quick note about the Tuesday pottery kiln schedule.",
+          target: {
+            kind: "source_evidence",
+            root_kind: "dialogue_turn",
+            root_id: "root-stf-r01",
+            source_version: "v1",
+            content_digest: `sha256:${"c".repeat(64)}`,
+            span: { content_start: 0, content_end: 56, content_complete: true }
+          },
+          payload_available: true
+        },
+        {
+          label: "R02",
+          rank: 2,
+          source_time: { kind: "known", at: "2023-05-11T10:00:00.000Z" },
+          content_preview: "User: Another short pottery glaze remark.",
+          target: {
+            kind: "source_evidence",
+            root_kind: "dialogue_turn",
+            root_id: "root-stf-r02",
+            source_version: "v1",
+            content_digest: `sha256:${"d".repeat(64)}`,
+            span: { content_start: 0, content_end: 41, content_complete: true }
+          },
+          payload_available: true
+        }
+      ],
+      directory: [
+        { label: "R10", in_pool: false, line: "Tuesday pottery kiln schedule and glaze log." },
+        { label: "R11", in_pool: false, line: "Tuesday pottery glaze temperature notes." },
+        { label: "R12", in_pool: false, line: "Kiln schedule follow-up note." }
+      ]
+    };
+
+    const planned = planDeterministicOpenPointers(recall, "What is the Tuesday pottery kiln schedule?", 2, [], 0, {
+      maxDirectoryOpens: 1,
+      shortTurnFirst: true
+    });
+    expect(planned).toHaveLength(2);
+    expect(planned[0]!.kind).toBe("expand_short_turn");
+    expect(planned[0]!.args).toMatchObject({ delivery_id: "del-stf-1", label: "R01", adjacent_turns: 2 });
+    expect(planned[1]!.kind).toBe("open_directory");
+    expect(planned[1]!.args).toMatchObject({ delivery_id: "del-stf-1", label: "R10", adjacent_turns: 2 });
+
+    const openedCalls: Record<string, unknown>[] = [];
+    const acq = await acquirePublicQaPassages({
+      question: "What is the Tuesday pottery kiln schedule?",
+      initialRecall: recall,
+      maxOpenPointerCalls: 2,
+      maxDirectoryOpens: 1,
+      shortTurnFirst: true,
+      runOpenPointer: async (args) => {
+        openedCalls.push(args);
+        return { content: { content: `Opened ${String(args.label)}` }, adjacent_context: [] };
+      }
+    });
+    expect(openedCalls).toHaveLength(2);
+    expect(acq.stats.shortTurnExpansions).toBe(1);
+    expect(acq.stats.directoryOpens).toBe(1);
+    expect(acq.shortTurnResponseIndices).toEqual([0]);
+  });
 });

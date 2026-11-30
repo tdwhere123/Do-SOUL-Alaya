@@ -13,12 +13,12 @@ export const TOP_TIER_ANCHOR_PASSAGES = 2;
 export const MAX_DISTILLED_UNION_PASSAGES = 32;
 export const MAX_DISTILLED_UNION_CHARS = 26_000;
 const MAX_SINGLE_UNION_PASSAGE_CHARS = 10_000;
-const MAX_POST_MERGE_PINNED_QUOTES = 14;
+const MAX_POST_MERGE_PINNED_QUOTES = 24;
 const MAX_POST_MERGE_QUOTE_CHARS = 280;
 const BOUNDED_ORIGIN = new WeakMap<QaDeliveredCandidate, QaDeliveredCandidate>();
+export const resolveCandidateOrigin = (c: QaDeliveredCandidate): QaDeliveredCandidate => { let cur = c; while (BOUNDED_ORIGIN.has(cur)) cur = BOUNDED_ORIGIN.get(cur)!; return cur; };
 
-const normalizeExcerptSnippet = (text: string): string =>
-  text.replace(/^\.{3}|(?:\.{3})$/gu, "").replace(/\s+/gu, " ").trim();
+const normalizeExcerptSnippet = (text: string): string => text.replace(/^\.{3}|(?:\.{3})$/gu, "").replace(/\s+/gu, " ").trim();
 
 function registerBounded(cand: QaDeliveredCandidate, content: string): QaDeliveredCandidate {
   if (content === cand.content) return cand;
@@ -38,9 +38,7 @@ function formatCompactVerifiedTurn(seg: string, slice: string): string {
   if (segNorm.length <= 320) return seg;
   const speakerPrefix = /^(?:Assistant:\s*|User:\s*(?:[^:\r\n]{1,32}:\s*)?)/u.exec(seg)?.[0] ?? "";
   const snippet = normalizeExcerptSnippet(slice);
-  if (speakerPrefix.length > 0 && !snippet.startsWith(speakerPrefix.trimEnd())) {
-    return `${speakerPrefix}${snippet}`;
-  }
+  if (speakerPrefix.length > 0 && !snippet.startsWith(speakerPrefix.trimEnd())) return `${speakerPrefix}${snippet}`;
   return snippet;
 }
 
@@ -427,7 +425,11 @@ export function compactPostMapDistilledPassages(
   for (let i = 0; i < prepared.length; i += 1) {
     const cand = prepared[i]!;
     if (quotedFlags[i]) out.push(cand);
-    else if (uIdx < compactedUnquoted.length && sameSlot(cand, compactedUnquoted[uIdx]!)) out.push(compactedUnquoted[uIdx++]!);
+    else if (uIdx < compactedUnquoted.length && sameSlot(cand, compactedUnquoted[uIdx]!)) {
+      const comp = compactedUnquoted[uIdx++]!;
+      if (comp !== cand) BOUNDED_ORIGIN.set(comp, resolveCandidateOrigin(cand));
+      out.push(comp);
+    }
   }
   return out;
 }

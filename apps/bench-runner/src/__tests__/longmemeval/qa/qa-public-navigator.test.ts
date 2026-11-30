@@ -1607,4 +1607,128 @@ describe("qa-public-navigator", () => {
     expect(rank7!.content).toContain(asst1100);
     expect(rank7!.content).not.toContain("[...]");
   });
+
+  it("invokes Map on >54 compact passages (<=22000 chars), orders Map hits first, tops up unseen passages <=56/<=15500 chars, and emits pinnedExcerpts", async () => {
+    const digestB = `sha256:${"b".repeat(64)}`;
+    const makeRow = (idx: number) => {
+      const body = idx === 40
+        ? `User: On May 14 I renewed the studio kiln permit #KP-409 at City Hall.`
+        : `User: Compact studio daily log entry #${idx} covering routine shelf cleanup and inventory.`;
+      return {
+        target: {
+          kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:compact58-${idx}`,
+          source_version: "v1", content_digest: digestB,
+          span: { content_start: 0, content_end: body.length, content_complete: true }
+        },
+        label: `R${String(idx).padStart(2, "0")}`,
+        rank: idx,
+        source_time: { kind: "known", at: `2023-05-${String((idx % 28) + 1).padStart(2, "0")}T10:00:00.000Z` },
+        content_preview: body,
+        payload_available: true,
+        issued_spans: []
+      };
+    };
+    const rows = Array.from({ length: 58 }, (_, i) => makeRow(i + 1));
+    let mapCalls = 0;
+    const nav = await runPublicQaNavigation({
+      question: "What permit number did I renew at City Hall?",
+      questionDate: "2023-06-01T00:00:00.000Z",
+      chat: vi.fn(async (_sys: string, user: string) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({ question_time_intervals: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+        }
+        if (user.includes("Candidate spans:")) {
+          return JSON.stringify({ directory_refs: [], followup_queries: [], observations: [] });
+        }
+        mapCalls += 1;
+        if (user.includes("On May 14 I renewed the studio kiln permit #KP-409 at City Hall.")) {
+          const handleMatch = /\[(B\d+)\s*\|[^\]]*\]\n[^\n]*#KP-409/u.exec(user);
+          return JSON.stringify({
+            hits: [{ handle: handleMatch?.[1] ?? "B1", quote: "On May 14 I renewed the studio kiln permit #KP-409 at City Hall." }]
+          });
+        }
+        return JSON.stringify({ hits: [] });
+      }),
+      runRecall: vi.fn(async () => ({ response_view: "full", delivery_id: "del-compact58", results: rows, directory: [] })),
+      runOpenPointer: vi.fn(async () => ({}))
+    });
+
+    expect(mapCalls).toBeGreaterThan(0);
+    expect(nav.mapInvoked).toBe(true);
+    expect(nav.pinnedExcerpts.length).toBeGreaterThan(0);
+    expect(nav.pinnedExcerpts.join("\n")).toContain("#KP-409");
+    // Top 2 recall anchors stay [0..1], and the Map-quoted rank-40 hit promotes immediately after them at index 2
+    expect(nav.distilledPassages[2]!.objectId).toBe("sha256:compact58-40");
+    expect(nav.distilledPassages.length).toBe(56);
+    expect(nav.distilledPassages.reduce((s, p) => s + p.content.length, 0)).toBeLessThanOrEqual(15_500);
+  });
+
+  it("retains unseen second disjoint span sharing root_id, rank, date, and session during compact top-up", async () => {
+    const digestD = `sha256:${"d".repeat(64)}`;
+    const sharedTarget = (start: number, end: number) => ({
+      kind: "source_evidence", root_kind: "dialogue_turn", root_id: "sha256:dual-span-root",
+      source_version: "v1", content_digest: digestD,
+      span: { content_start: start, content_end: end, content_complete: false }
+    });
+    const span1Text = "User: Part one mentions booking the north studio Annex #A1 for Friday.";
+    const span2Text = "User: Part two reveals the north studio keycode #K92 is inside the locker.";
+    const recall1 = {
+      response_view: "full", delivery_id: "del-span1",
+      results: [{
+        target: sharedTarget(0, span1Text.length), label: "R01", rank: 1,
+        source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
+        content_preview: span1Text, payload_available: true, issued_spans: []
+      }],
+      directory: []
+    };
+    const fillerRows = Array.from({ length: 54 }, (_, i) => {
+      const idx = i + 2;
+      const body = `User: Studio log entry #${idx} routine inventory check.`;
+      return {
+        target: {
+          kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:dual-filler-${idx}`,
+          source_version: "v1", content_digest: digestD,
+          span: { content_start: 0, content_end: body.length, content_complete: true }
+        },
+        label: `R${String(idx).padStart(2, "0")}`, rank: idx,
+        source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
+        content_preview: body, payload_available: true, issued_spans: []
+      };
+    });
+    // Put span2 at same root_id, rank=1, same date/session on finalRecall after 54 filler rows (56 total passages -> fits in 56-item compact top-up after initial 32-item merge skips span2)
+    const recallFinal = {
+      response_view: "full", delivery_id: "del-span-final",
+      results: [
+        ...fillerRows,
+        {
+          target: sharedTarget(500, 500 + span2Text.length), label: "R56", rank: 1,
+          source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
+          content_preview: span2Text, payload_available: true, issued_spans: []
+        }
+      ],
+      directory: []
+    };
+    let recallCount = 0;
+    const nav = await runPublicQaNavigation({
+      question: "Where is the north studio keycode?",
+      questionDate: "2023-06-01T00:00:00.000Z",
+      chat: vi.fn(async (_sys: string, user: string) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({ question_time_intervals: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+        }
+        if (user.includes("Candidate spans:")) {
+          return JSON.stringify({ directory_refs: [], followup_queries: [], observations: [] });
+        }
+        const m = /\[(B\d+)\s*\|[^\]]*\]\n[^\n]*Annex #A1/u.exec(user);
+        return JSON.stringify(m ? { hits: [{ handle: m[1]!, quote: span1Text }] } : { hits: [] });
+      }),
+      runRecall: vi.fn(async () => (++recallCount === 1 ? recall1 : recallFinal)),
+      runOpenPointer: vi.fn(async () => ({}))
+    });
+
+    expect(nav.mapInvoked).toBe(true);
+    const allTexts = nav.distilledPassages.map((p) => p.content);
+    expect(allTexts.some((t) => t.includes("Annex #A1"))).toBe(true);
+    expect(allTexts.some((t) => t.includes("keycode #K92"))).toBe(true);
+  });
 });

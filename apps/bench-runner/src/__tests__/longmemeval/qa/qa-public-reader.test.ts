@@ -1919,6 +1919,220 @@ describe("chunked map-reduce reader", () => {
       "When did Nora start piano lessons?"
     );
     expect(noneReferent).toBe("The provided memories do not contain sufficient information to answer this question for Nora.");
+
+    // (a) Single-check witnessed_referent="none" with qualifying_operands preserves final_answer, whereas 2-check conjunction with clause-2 "none" forces abstention
+    const noneReferentWithOperands = extractReaderFinalAnswer(
+      JSON.stringify({
+        qualifying_operands: [{ operand: "3 notebooks", memory_ref: "M1", speaker: "user", status: "qualifying" }],
+        premise_checks: [{
+          queried_premise: "count of notebooks bought",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: false,
+          queried_person: "user",
+          witnessed_referent: "none",
+          attested_holders: ["user"],
+          status: "supported_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "3 notebooks in total."
+      }),
+      "How many notebooks did I buy?"
+    );
+    expect(noneReferentWithOperands).toBe("3 notebooks in total.");
+
+    const multiCheckNoneMaskedByOperands = extractReaderFinalAnswer(
+      JSON.stringify({
+        qualifying_operands: [{ operand: "Burr grinder", memory_ref: "M1", speaker: "user", status: "qualifying" }],
+        premise_checks: [
+          {
+            queried_premise: "owns coffee equipment",
+            is_polar_yes_no: false,
+            singular_exclusive_object: false,
+            is_third_person_named_subject: false,
+            queried_person: "user",
+            witnessed_referent: "Burr grinder",
+            attested_holders: ["user"],
+            status: "supported_for_queried_person"
+          },
+          {
+            queried_premise: "missing second premise",
+            is_polar_yes_no: false,
+            singular_exclusive_object: false,
+            is_third_person_named_subject: false,
+            queried_person: "user",
+            witnessed_referent: "none",
+            attested_holders: [],
+            status: "supported_for_queried_person"
+          }
+        ],
+        must_abstain: false,
+        final_answer: "Medium-roast beans."
+      }),
+      "What beans have I been using?"
+    );
+    expect(multiCheckNoneMaskedByOperands).toBe("The provided memories do not contain sufficient information to answer this question.");
+
+    // (b) Two legitimate singular_exclusive_object clauses with distinct referents preserve final_answer
+    const dualExclusiveConjunction = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [
+          {
+            queried_premise: "where Marco bought his guitar",
+            is_polar_yes_no: false,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Marco",
+            witnessed_referent: "guitar",
+            attested_holders: ["Marco"],
+            status: "supported_for_queried_person"
+          },
+          {
+            queried_premise: "where Marco bought his amplifier",
+            is_polar_yes_no: false,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Marco",
+            witnessed_referent: "amplifier",
+            attested_holders: ["Marco"],
+            status: "supported_for_queried_person"
+          }
+        ],
+        must_abstain: false,
+        final_answer: "He bought the guitar downtown and the amplifier online."
+      }),
+      "Where did Marco buy his guitar and where did he buy his amplifier?"
+    );
+    expect(dualExclusiveConjunction).toBe("He bought the guitar downtown and the amplifier online.");
+
+    // (c) Polar counter-evidence on must_abstain=false returns canonical counter-holder override unconditionally and keeps must_abstain=true strict
+    const polarUnflaggedBound = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "made the black and white bowl",
+          is_polar_yes_no: false,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Marco",
+          witnessed_referent: "Elena",
+          attested_holders: ["Elena"],
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: false,
+        final_answer: "No, Elena made the black and white bowl."
+      }),
+      "Did Marco make the black and white bowl?"
+    );
+    expect(polarUnflaggedBound).toBe("No — Elena (made the black and white bowl).");
+
+    const polarUnflaggedMisleading = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "made the black and white bowl",
+          is_polar_yes_no: false,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Marco",
+          witnessed_referent: "Elena",
+          attested_holders: ["Elena"],
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: false,
+        final_answer: "Marco made the black and white bowl. Elena was there."
+      }),
+      "Did Marco make the black and white bowl?"
+    );
+    expect(polarUnflaggedMisleading).toBe("No — Elena (made the black and white bowl).");
+
+    // 2-check ledger [validPolarCounterCheck, nonPolarCheck(witnessed_referent="none")] still forces abstention even with qualifying_operands
+    const polarPlusMissingSecondCheck = extractReaderFinalAnswer(
+      JSON.stringify({
+        qualifying_operands: [{ operand: "Elena's bowl", memory_ref: "M1", speaker: "user", status: "qualifying" }],
+        premise_checks: [
+          {
+            queried_premise: "made the black and white bowl",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Marco",
+            witnessed_referent: "Elena",
+            attested_holders: ["Elena"],
+            status: "exclusive_other_person_counter_evidence"
+          },
+          {
+            queried_premise: "exhibited in gallery",
+            is_polar_yes_no: false,
+            singular_exclusive_object: false,
+            is_third_person_named_subject: true,
+            queried_person: "Marco",
+            witnessed_referent: "none",
+            attested_holders: [],
+            status: "supported_for_queried_person"
+          }
+        ],
+        must_abstain: false,
+        final_answer: "No, Elena made it and displayed it in a gallery."
+      }),
+      "Did Marco make the black and white bowl?"
+    );
+    expect(polarPlusMissingSecondCheck).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+
+    const polarUnflaggedContradictionRepaired = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "made the black and white bowl",
+          is_polar_yes_no: false,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Marco",
+          witnessed_referent: "Elena",
+          attested_holders: ["Elena"],
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: false,
+        final_answer: "Yes, Marco made the black and white bowl."
+      }),
+      "Did Marco make the black and white bowl?"
+    );
+    expect(polarUnflaggedContradictionRepaired).toBe("No — Elena (made the black and white bowl).");
+
+    const polarAbstainStillRequiresFlag = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "made the black and white bowl",
+          is_polar_yes_no: false,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Marco",
+          witnessed_referent: "Elena",
+          attested_holders: ["Elena"],
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Cannot determine."
+      }),
+      "Did Marco make the black and white bowl?"
+    );
+    expect(polarAbstainStillRequiresFlag).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+
+    const polarUnflaggedUnbound = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "bought the ceramic pitcher",
+          is_polar_yes_no: false,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Marco",
+          witnessed_referent: "Elena",
+          attested_holders: ["Elena"],
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: false,
+        final_answer: "No, Elena bought the ceramic pitcher."
+      }),
+      "Did Marco make the black and white bowl?"
+    );
+    expect(polarUnflaggedUnbound).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
   });
 
   it("removes hitPrefixes sibling expansion in selectDistilledIndices while keeping <=600-char immediate neighbors", async () => {
