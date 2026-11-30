@@ -118,32 +118,31 @@ function splitQuestionSurfaceTokens(rawQ: string): readonly FtsSurfaceToken[] {
   return out;
 }
 
-function appearsInQuestionSurface(name: string, question: string): boolean {
+function findSurfaceNameSpan(name: string, question: string): readonly [number, number] | undefined {
   const nameTokens = normTokenList(name);
-  if (nameTokens.length === 0) return false;
-  const rawQ = question.normalize("NFKC");
-  const rawQTokens = splitQuestionSurfaceTokens(rawQ);
-  const questionIsAllLower = rawQ === rawQ.toLowerCase();
+  if (nameTokens.length === 0) return undefined;
+  const rawQ = question.normalize("NFKC"), rawQTokens = splitQuestionSurfaceTokens(rawQ), questionIsAllLower = rawQ === rawQ.toLowerCase();
   if (nameTokens.length === 1) {
-    return rawQTokens.some((tok) => rawTokenMatchesNameToken(nameTokens[0]!, tok, rawQ, questionIsAllLower));
+    const na = nameTokens[0]!, hit = rawQTokens.find((tok) => rawTokenMatchesNameToken(na, tok, rawQ, questionIsAllLower));
+    if (hit === undefined) return undefined;
+    if (HAN_CHAR_RE.test(na)) {
+      const idx = hit.text.toLowerCase().indexOf(na);
+      if (idx >= 0) return [hit.start + idx, hit.start + idx + na.length];
+    }
+    return [hit.start, hit.end];
   }
   const m = nameTokens.length;
   for (let k = 0; k <= rawQTokens.length - m; k += 1) {
-    let allMatch = true;
-    for (let j = 0; j < m; j += 1) {
-      if (!rawTokenMatchesNameToken(nameTokens[j]!, rawQTokens[k + j]!, rawQ, questionIsAllLower)) {
-        allMatch = false;
-        break;
-      }
-      if (j < m - 1 && !NAME_CONNECTOR_RE.test(rawQ.slice(rawQTokens[k + j]!.end, rawQTokens[k + j + 1]!.start))) {
-        allMatch = false;
-        break;
-      }
+    let ok = true;
+    for (let j = 0; j < m && ok; j += 1) {
+      if (!rawTokenMatchesNameToken(nameTokens[j]!, rawQTokens[k + j]!, rawQ, questionIsAllLower) ||
+        (j < m - 1 && !NAME_CONNECTOR_RE.test(rawQ.slice(rawQTokens[k + j]!.end, rawQTokens[k + j + 1]!.start)))) ok = false;
     }
-    if (allMatch) return true;
+    if (ok) return [rawQTokens[k]!.start, rawQTokens[k + m - 1]!.end];
   }
-  return false;
+  return undefined;
 }
+const appearsInQuestionSurface = (name: string, question: string): boolean => findSurfaceNameSpan(name, question) !== undefined;
 
 function recognizedHolderAppearsInQuestion(holder: string, question: string): boolean {
   if (appearsInQuestionSurface(holder, question)) return true;
@@ -242,10 +241,7 @@ const IRREGULAR_VERB_STEMS: Record<string, string> = {
   flew: "fly", flown: "fly", went: "go", gone: "go", saw: "see", seen: "see", read: "read", spoke: "speak", spoken: "speak", rode: "ride", ridden: "ride"
 };
 const CJK_OR_WORD_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[\p{L}\p{N}]+/gu;
-const foldStem = (tok: string): string => {
-  const f = tok.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
-  return IRREGULAR_VERB_STEMS[f] ?? f;
-};
+const foldWord = (tok: string): string => tok.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
 function extractOrderedBindingTokens(text: string): string[] {
   const seq: string[] = [];
   const add = (tok: string) => { if (!CJK_POLAR_PARTICLES.has(tok)) seq.push(tok); };
@@ -258,8 +254,8 @@ function extractOrderedBindingTokens(text: string): string[] {
         for (let i = 0; i < chars.length - 1; i += 1) add(chars[i]! + chars[i + 1]!);
       }
     } else {
-      const stem = foldStem(seg);
-      if (stem.length >= 1) add(stem);
+      const w = foldWord(seg);
+      if (w.length >= 1) add(w);
     }
   }
   return seq;
@@ -270,16 +266,22 @@ function isVerbInflection(base: string, inflected: string, allow3sg: boolean): b
     (base.endsWith("y") && inflected === `${base.slice(0, -1)}ied`) ||
     (allow3sg && (inflected === `${base}s` || inflected === `${base}es` || (base.endsWith("y") && inflected === `${base.slice(0, -1)}ies`)));
 }
-const bindingTokensMatch = (a: string, b: string, allow3sg: boolean): boolean =>
-  a === b || (!/[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(a + b) && a.length >= 3 && b.length >= 3 && (isVerbInflection(a, b, allow3sg) || isVerbInflection(b, a, allow3sg)));
-function isOrderedBindingSubseq(sub: readonly string[], sup: readonly string[], allow3sgAtZero: boolean): boolean {
+function headVerbMatches(a: string, b: string, allow3sg: boolean): boolean {
+  if (a === b) return true;
+  if (/[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(a + b)) return false;
+  if ((IRREGULAR_VERB_STEMS[a] ?? a) === (IRREGULAR_VERB_STEMS[b] ?? b)) return true;
+  return a.length >= 3 && b.length >= 3 && (isVerbInflection(a, b, allow3sg) || isVerbInflection(b, a, allow3sg));
+}
+function isOrderedBindingSubseq(sub: readonly string[], sup: readonly string[], allowHeadVerbInflect: boolean, allow3sg: boolean): boolean {
   let i = 0;
-  for (const t of sup) { if (i < sub.length && bindingTokensMatch(sub[i]!, t, allow3sgAtZero && i === 0)) i += 1; }
+  for (const t of sup) {
+    if (i < sub.length && (i === 0 && allowHeadVerbInflect ? headVerbMatches(sub[0]!, t, allow3sg) : sub[i] === t)) i += 1;
+  }
   return i === sub.length;
 }
 function polarPremiseBindsToQuestion(premise: string, qp: string, question: string): boolean {
-  const normQ = question.normalize("NFKC"), qpToks = normTokenList(qp);
-  const qWithoutSubject = qpToks.length === 0 ? normQ : normQ.replace(new RegExp(`(?<![\\p{L}\\p{N}_])${qpToks.map((t) => t.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("[\\s.'\\u2019-]+")}(?![\\p{L}\\p{N}_])`, "iu"), " ");
+  const normQ = question.normalize("NFKC"), qpSpan = findSurfaceNameSpan(qp, normQ);
+  const qWithoutSubject = qpSpan === undefined ? normQ : `${normQ.slice(0, qpSpan[0])} ${normQ.slice(qpSpan[1])}`;
   const hasOpenQuote = /["\u2018\u201c«「『《]|(?<!\p{L})'(?=\S)/u.test(qWithoutSubject);
   const lastQuoteIdx = hasOpenQuote ? ([...qWithoutSubject.matchAll(/(?!(?<=\p{L})['\u2019](?=\p{L}))["'\u2018\u2019\u201c\u201d«»「」『』《》]/gu)].pop()?.index ?? -1) : -1;
   const coreRaw = lastQuoteIdx < 0
@@ -288,11 +290,11 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
   const coreQuestion = coreRaw.replace(/^["'\u2018\u201c¿(\s]*(?:est-ce\s+qu(?:e\b|['\u2019])|(?:did|do|does|is|are|was|were|has|have|had)\b)\s*/iu, "");
   const pSeq = extractOrderedBindingTokens(premise), fullQSeq = extractOrderedBindingTokens(qWithoutSubject), coreQSeq = extractOrderedBindingTokens(coreQuestion);
   if (pSeq.length < 2 || coreQSeq.length < 2) return false;
-  if (pSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t)) && coreQSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t))) {
+  if (!hasOpenQuote && pSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t)) && coreQSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t))) {
     return new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
   }
-  const allow3sg = /^\s*does\b/iu.test(normQ);
-  return isOrderedBindingSubseq(coreQSeq, pSeq, allow3sg) && isOrderedBindingSubseq(pSeq, fullQSeq, allow3sg);
+  const allowHeadVerbInflect = !/^\s*["'\u2018\u201c«「『《]/u.test(coreQuestion), allow3sg = /^\s*does\b/iu.test(normQ);
+  return isOrderedBindingSubseq(coreQSeq, pSeq, allowHeadVerbInflect, allow3sg) && isOrderedBindingSubseq(pSeq, fullQSeq, allowHeadVerbInflect, allow3sg);
 }
 function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined): string | undefined {
   if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) return undefined;
@@ -337,8 +339,8 @@ const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", 
 const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
   ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:por\s+qué|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/giu, 2],
   ["es", /(?<![\p{L}\p{N}_])(?:está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
-  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment\s+(?:est|sont|ont|était|va|vont|vas|allez|fait|faire|peut|peuvent|puis|avez|as|se|ça|cela|le|la|les|un|une|ce|cette|ces|il|elle|ils|elles|vous|tu|je|nous|[sjlntd]['\u2019])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
-  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])/giu, 1],
+  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment\s+(?:(?:est|sont|ont|était|va|vont|vas|allez|fait|faire|peut|peuvent|puis|avez|as|se|ça|cela|le|la|les|un|une|ce|cette|ces|il|elle|ils|elles|vous|tu|je|nous)(?![\p{L}\p{N}_])|[sjlntdmc]['\u2019](?=\p{L}))|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019](?=\p{L})/giu, 2],
+  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])|(?:-t-(?:il|elle|on)|-(?:elle|elles|vous))(?![\p{L}\p{N}_])/giu, 1],
   ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|woher|wohin|wieso|weshalb|wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
   ["de", /(?<![\p{L}\p{N}_])(?:wen|wem|wessen|wurde[ns]?|für|über|nicht|keine[nsmr]?|dieses|dieser|diese|ist|sind|hat|haben)(?![\p{L}\p{N}_])/giu, 1],
   ["pt", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são|qual|quais)(?![\p{L}\p{N}_])/giu, 2],

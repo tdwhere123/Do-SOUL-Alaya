@@ -2254,7 +2254,9 @@ describe("chunked map-reduce reader", () => {
       ["watched ‘The Room’", "Did Marco watch ‘The Room’?", "No — Elena (watched ‘The Room’)."],
       ["watched ‘Dune 1’", "Did Marco watch ‘Dune 2’?", "The provided memories do not contain sufficient information to answer this question for Marco."],
       ["watched ‘Dune 2’", "Did Marco watch ‘Dune 2’?", "No — Elena (watched ‘Dune 2’)."],
-      ["went without tea", "Did Marco go with tea?", "The provided memories do not contain sufficient information to answer this question for Marco."]
+      ["went without tea", "Did Marco go with tea?", "The provided memories do not contain sufficient information to answer this question for Marco."],
+      ["watched ‘Flying’", "Did Marco watch ‘Fly’?", "The provided memories do not contain sufficient information to answer this question for Marco."],
+      ["watched ‘Fly’", "Did Marco watch ‘Fly’?", "No — Elena (watched ‘Fly’)."]
     ] as const) {
       expect(
         extractReaderFinalAnswer(
@@ -2267,6 +2269,24 @@ describe("chunked map-reduce reader", () => {
         )
       ).toBe(expected);
     }
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "买了那幅画",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "王",
+            attested_holders: ["李"],
+            status: "exclusive_other_person_counter_evidence"
+          }],
+          must_abstain: true,
+          final_answer: "是李买的。"
+        }),
+        "王买了那幅画吗？"
+      )
+    ).toBe("No — 李 (买了那幅画).");
 
     // Script-proportion & language-marker selection prevents Han proper nouns from flipping English abstentions and handles Spanish/JA/ZH/record.question_language
     expect(
@@ -2573,6 +2593,18 @@ describe("chunked map-reduce reader", () => {
       extractReaderFinalAnswer(
         JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Inconnu" }),
         "Comment allez-vous ?"
+      )
+    ).toBe("Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Inconnu" }),
+        "Comment s’appelle Ana ?"
+      )
+    ).toBe("Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({ premise_checks: [], must_abstain: true, final_answer: "Inconnu" }),
+        "Comment Ana parle-t-elle ?"
       )
     ).toBe("Les souvenirs fournis ne contiennent pas suffisamment d'informations pour répondre à cette question.");
 
