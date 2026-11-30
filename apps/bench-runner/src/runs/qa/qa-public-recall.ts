@@ -359,7 +359,8 @@ function normalizePassageRow(
 ): Record<string, unknown> {
   const target = sourceTargetOf(item);
   const content = publicRecallContentText(item);
-  const objectId = publicObjectId(item, target);
+  const effDeliveryId = firstNonEmptyString([item.delivery_id, deliveryId]);
+  const objectId = publicObjectId(item, target, effDeliveryId);
   const kind = item.kind === "source_passage" || target !== undefined
     ? "source_evidence"
     : typeof item.object_kind === "string" ? item.object_kind : item.kind;
@@ -367,7 +368,6 @@ function normalizePassageRow(
   const mergedDisclosure = sharedDisclosure !== undefined || itemDisclosure !== undefined
     ? { ...(sharedDisclosure ?? {}), ...(itemDisclosure ?? {}) }
     : item.source_disclosure;
-  const effDeliveryId = firstNonEmptyString([item.delivery_id, deliveryId]);
   const sessionAlias = firstNonEmptyString([asPublicRecord(item.continuity)?.session_alias]);
   const fallbackSessionId = firstNonEmptyString([item.source_id, target?.source_id, item.session_id]) === undefined && sessionAlias !== undefined
     ? `${effDeliveryId ?? "passage"}:${sessionAlias}`
@@ -386,11 +386,14 @@ function normalizePassageRow(
 
 function publicObjectId(
   row: Record<string, unknown>,
-  target: Record<string, unknown> | undefined
+  target: Record<string, unknown> | undefined,
+  deliveryId?: string
 ): string {
   if (typeof row.object_id === "string" && row.object_id.length > 0) return row.object_id;
   if (typeof target?.root_id === "string" && target.root_id.length > 0) return target.root_id;
-  if (typeof row.label === "string" && row.label.length > 0) return row.label;
+  if (typeof row.label === "string" && row.label.length > 0) {
+    return deliveryId !== undefined && deliveryId.length > 0 ? `${deliveryId}:${row.label}` : row.label;
+  }
   return "";
 }
 

@@ -133,4 +133,58 @@ describe("qa-public-acquisition", () => {
       shortTurnExpansions: 1
     });
   });
+
+  it("rewinds sub-threshold open_at to byte 0 when requested, matches singular/plural stems, and allows preferred in-pool neighbor opens", () => {
+    const recall = {
+      response_view: "passage",
+      delivery_id: "del-hybrid-2",
+      items: [
+        {
+          kind: "source_passage",
+          label: "R01",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 620, text: "x".repeat(620) }],
+          open_at: 2_200,
+          coverage: { more_after: true, next_offset: 620 }
+        },
+        {
+          kind: "source_passage",
+          label: "R06",
+          payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 900, text: "y".repeat(900) }],
+          coverage: { more_after: false, next_offset: null }
+        }
+      ],
+      directory: [
+        {
+          kind: "directory_statement",
+          label: "R17",
+          line: "I returned from a solo camping trip to Yosemite today.",
+          in_pool: false
+        }
+      ]
+    };
+
+    const planned = planDeterministicOpenPointers(
+      recall,
+      "What is the order of the three trips I took?",
+      8,
+      ["R06"],
+      18_432
+    );
+    expect(planned).toEqual([
+      {
+        kind: "continue_incomplete",
+        args: { delivery_id: "del-hybrid-2", label: "R01", start_offset: 0, byte_budget: 24_576, adjacent_turns: 2 }
+      },
+      {
+        kind: "open_directory",
+        args: { delivery_id: "del-hybrid-2", label: "R06", byte_budget: 24_576, adjacent_turns: 2 }
+      },
+      {
+        kind: "open_directory",
+        args: { delivery_id: "del-hybrid-2", label: "R17", byte_budget: 24_576, adjacent_turns: 2 }
+      }
+    ]);
+  });
 });

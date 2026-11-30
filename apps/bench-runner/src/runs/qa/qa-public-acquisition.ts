@@ -38,16 +38,22 @@ export interface AcquirePublicQaPassagesInput {
   readonly question: string;
   readonly initialRecall: unknown;
   readonly preferredDirectoryLabels?: readonly string[];
+  readonly preferZeroStartUnderBytes?: number;
   readonly runOpenPointer?: (args: Record<string, unknown>) => Promise<unknown>;
   readonly maxOpenPointerCalls?: number;
 }
 
 function surfaceTokens(text: string): ReadonlySet<string> {
-  return new Set(
-    ftsSurfaceTokens(text.normalize("NFKC").toLowerCase())
-      .map((tok) => tok.text)
-      .filter((tok) => tok.length >= 2)
-  );
+  const out = new Set<string>();
+  for (const tok of ftsSurfaceTokens(text.normalize("NFKC").toLowerCase())) {
+    if (tok.text.length < 2) continue;
+    out.add(tok.text);
+    if (/^[a-z]{5,}$/u.test(tok.text)) {
+      const stem = tok.text.replace(/(?:ing|ed|es|s)$/u, "");
+      if (stem.length >= 3) out.add(stem);
+    }
+  }
+  return out;
 }
 
 function countOverlap(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
@@ -65,11 +71,13 @@ function validLabel(value: unknown): string | undefined {
 function collectIncompleteContinuations(
   rows: readonly Record<string, unknown>[],
   deliveryId: string,
-  usedLabels: Set<string>
+  usedLabels: Set<string>,
+  preferZeroStartUnderBytes = 0
 ): PlannedOpenPointerCall[] {
   const candidates: Array<{ readonly label: string; readonly startOffset: number; readonly hasOpenAt: boolean; readonly rank: number }> = [];
   for (const [index, row] of rows.entries()) {
     const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
+    if (usedLabels.has(label)) continue;
     const openAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0
       ? row.open_at
       : undefined;
@@ -82,8 +90,9 @@ function collectIncompleteContinuations(
         : targetSpan?.content_complete === false && typeof targetSpan.content_end === "number"
           ? targetSpan.content_end
           : undefined;
-    const startOffset = openAt ?? fallbackOffset;
-    if (startOffset === undefined || !Number.isSafeInteger(startOffset) || startOffset < 0) continue;
+    const rawOffset = openAt ?? fallbackOffset;
+    if (rawOffset === undefined || !Number.isSafeInteger(rawOffset) || rawOffset < 0) continue;
+    const startOffset = preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset;
     candidates.push({ label, startOffset, hasOpenAt: openAt !== undefined, rank: index });
   }
   candidates.sort((a, b) => Number(b.hasOpenAt) - Number(a.hasOpenAt) || a.rank - b.rank);
@@ -106,17 +115,22 @@ function collectIncompleteContinuations(
 
 function collectDirectoryOpens(
   directoryRows: readonly Record<string, unknown>[],
+  inPoolLabels: ReadonlySet<string>,
   questionTokens: ReadonlySet<string>,
   preferredLabels: readonly string[],
   deliveryId: string,
   usedLabels: Set<string>
 ): PlannedOpenPointerCall[] {
-  const preferredSet = new Set(preferredLabels.map((l) => validLabel(l)).filter((l): l is string => l !== undefined));
-  const out: PlannedOpenPointerCall[] = [];
+  const dirOutOfPool = new Set<string>();
   for (const entry of directoryRows) {
-    if (out.length >= MAX_DIRECTORY_OPENS) break;
     const label = validLabel(entry.label);
-    if (label === undefined || entry.in_pool === true || usedLabels.has(label) || !preferredSet.has(label)) continue;
+    if (label !== undefined && entry.in_pool !== true) dirOutOfPool.add(label);
+  }
+  const out: PlannedOpenPointerCall[] = [];
+  for (const raw of preferredLabels) {
+    if (out.length >= MAX_DIRECTORY_OPENS) break;
+    const label = validLabel(raw);
+    if (label === undefined || usedLabels.has(label) || (!dirOutOfPool.has(label) && !inPoolLabels.has(label))) continue;
     usedLabels.add(label);
     out.push({
       kind: "open_directory",
@@ -174,7 +188,8 @@ export function planDeterministicOpenPointers(
   initialRecall: unknown,
   question: string,
   maxCalls = DEFAULT_MAX_OPEN_POINTER_CALLS,
-  preferredDirectoryLabels: readonly string[] = []
+  preferredDirectoryLabels: readonly string[] = [],
+  preferZeroStartUnderBytes = 0
 ): readonly PlannedOpenPointerCall[] {
   const record = asPublicRecord(initialRecall);
   const deliveryId = typeof record?.delivery_id === "string" && record.delivery_id.length > 0
@@ -183,14 +198,18 @@ export function planDeterministicOpenPointers(
   if (deliveryId === undefined || maxCalls <= 0) return [];
   const usedLabels = new Set<string>();
   const rows = collectPublicRecallRows(initialRecall);
+  const inPoolLabels = new Set(
+    rows.map((row, index) => validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`)
+  );
+  const continuations = collectIncompleteContinuations(rows, deliveryId, usedLabels, preferZeroStartUnderBytes);
   const directoryOpens = collectDirectoryOpens(
     collectDirectoryRows(initialRecall),
+    inPoolLabels,
     surfaceTokens(question),
     preferredDirectoryLabels,
     deliveryId,
     usedLabels
   );
-  const continuations = collectIncompleteContinuations(rows, deliveryId, usedLabels);
   const shortTurns = collectShortTurnExpansions(rows, deliveryId, usedLabels);
   return [...continuations, ...directoryOpens, ...shortTurns].slice(0, maxCalls);
 }
@@ -205,7 +224,8 @@ export async function acquirePublicQaPassages(
         input.initialRecall,
         input.question,
         input.maxOpenPointerCalls,
-        input.preferredDirectoryLabels
+        input.preferredDirectoryLabels,
+        input.preferZeroStartUnderBytes ?? 0
       );
   const pointerResponses: unknown[] = [];
   let openPointerFailures = 0;

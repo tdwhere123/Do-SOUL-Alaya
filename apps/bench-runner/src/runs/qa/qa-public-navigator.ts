@@ -21,19 +21,22 @@ import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-se
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
-const NON_DESTRUCTIVE_RETENTION_CHARS = 32_000;
+const NON_DESTRUCTIVE_RETENTION_CHARS = 22_000;
+const NON_DESTRUCTIVE_MAX_PASSAGES = 28;
 const MAX_BRIDGE_QUERIES = 3;
 const MAX_DIRECTORY_LABELS = 4;
 const MAX_SPAN_MENU = 24;
-const MAX_OPEN_POINTER_TOTAL = 12;
+const MAX_OPEN_POINTER_TOTAL = 14;
+const PREFER_ZERO_START_UNDER_BYTES = 18_432;
+const CORPUS_DATE_SLACK_MS = 14 * 86_400_000;
 
 const COORDINATE_PLANNER_SYSTEM = [
   "Plan bounded public memory navigation for Question given Current date, Initial snippets, and Directory lines.",
   "Return ONE JSON object only with this exact schema:",
-  '{"question_time_intervals":[{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot"}',
-  "1. question_time_intervals: Emit closed calendar-day ranges ONLY when Question restricts when events/conversations occurred relative to Current date (widen boundaries by +-3 days); emit [] for timeless facts or multi-year history.",
-  "2. bridge_queries (0..3 concise search queries, <=10 words each): (a) If an initial snippet links Question to an unnamed or indirect referent (e.g. an unnamed place, origin, organization, title, or person), query that intermediate referent + subject name to retrieve the second hop. (b) If Question counts, sums, orders, or lists instances of a category across sessions, emit 1-2 complementary queries using concrete subtype terms, activity verbs, or schedule/completion phrasing.",
-  "3. directory_labels (0..4 labels like R25): Select Directory labels not yet opened whose summary lines could directly or indirectly bear on Question.",
+  '{"question_time_intervals":[],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot"}',
+  "1. question_time_intervals: DEFAULT TO []. Emit [{\"start\":\"YYYY-MM-DD\",\"end\":\"YYYY-MM-DD\"}] ONLY when Question restricts a recent relative conversation window anchored to Current date (e.g. past N days/weeks/months, last week/month; widen by +-3 days). NEVER emit intervals for open-ended 'When/Where/How many...' questions or historical years/months recounted in later conversations.",
+  "2. bridge_queries (0..3 concise search queries, <=10 words each): Use singular base nouns and natural conversational verbs—NEVER meta-words ('list', 'count', 'order', 'how many') or calendar month names that live in timestamps. (a) If an initial snippet links Question to an unnamed or indirect referent (e.g. unnamed origin, place, organization, title, or person), query `<subject> <intermediate referent>` to retrieve the second hop. (b) If Question counts, sums, orders, or lists instances of a category across sessions, emit 1-3 complementary queries using singular category nouns, concrete subtypes, and completion/schedule phrasing.",
+  "3. directory_labels (0..4 labels like R25 or R06): Select Directory labels not yet in pool, or Initial snippet labels whose adjacent turns in the same session likely contain the missing detail.",
   "4. evidence_conditions (0..2 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 short anchor words."
 ].join("\n");
 
@@ -116,11 +119,11 @@ function buildPublicRecallArgs(
 
 function formatPlannerInput(question: string, questionDate: string, initialRecall: unknown): string {
   const formattedDate = formatIsoWithUtcWeekday(questionDate) ?? questionDate;
-  const snippetLines = collectPublicRecallRows(initialRecall).slice(0, 10).map((row, idx) => {
+  const snippetLines = collectPublicRecallRows(initialRecall).slice(0, 14).map((row, idx) => {
     const label = typeof row.label === "string" ? row.label : `R${String(idx + 1).padStart(2, "0")}`;
     const st = asPublicRecord(row.source_time);
     const date = st?.kind === "known" && typeof st.at === "string" ? st.at.slice(0, 10) : "";
-    return `[${label}${date ? ` | date=${date}` : ""}] ${publicRecallContentText(row).replace(/\s+/gu, " ").trim().slice(0, 240)}`;
+    return `[${label}${date ? ` | date=${date}` : ""}] ${publicRecallContentText(row).replace(/\s+/gu, " ").trim().slice(0, 280)}`;
   });
   const dirLines = collectDirectoryRows(initialRecall)
     .filter((entry) => entry.in_pool !== true && typeof entry.label === "string" && typeof entry.line === "string")
@@ -133,14 +136,36 @@ function formatPlannerInput(question: string, questionDate: string, initialRecal
   ].join("\n\n");
 }
 
-function parseNavigationPlan(raw: string, question: string, validDirLabels: ReadonlySet<string>): NavigationPlan {
+function collectObservedCorpusDayBounds(initialRecall: unknown): { readonly minMs: number; readonly maxMs: number } | undefined {
+  const dayMs: number[] = [];
+  const pushDay = (iso: unknown): void => {
+    const day = typeof iso === "string" ? iso.slice(0, 10) : "";
+    if (!ISO_DATE_RE.test(day)) return;
+    const ms = Date.parse(`${day}T00:00:00.000Z`);
+    if (Number.isFinite(ms)) dayMs.push(ms);
+  };
+  for (const row of collectPublicRecallRows(initialRecall)) pushDay(asPublicRecord(row.source_time)?.at);
+  for (const entry of collectDirectoryRows(initialRecall)) pushDay(entry.date);
+  return dayMs.length === 0 ? undefined : { minMs: Math.min(...dayMs) - CORPUS_DATE_SLACK_MS, maxMs: Math.max(...dayMs) + CORPUS_DATE_SLACK_MS };
+}
+
+function parseNavigationPlan(
+  raw: string,
+  question: string,
+  validLabels: ReadonlySet<string>,
+  corpusBounds: { readonly minMs: number; readonly maxMs: number } | undefined
+): NavigationPlan {
   const rec = parseJsonLenient(raw);
   if (rec === undefined) return { status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" } };
   const intervals = (Array.isArray(rec.question_time_intervals) ? rec.question_time_intervals : [])
     .map(asPublicRecord)
-    .filter((iv): iv is Record<string, unknown> =>
-      iv !== undefined && typeof iv.start === "string" && typeof iv.end === "string" &&
-      ISO_DATE_RE.test(iv.start) && ISO_DATE_RE.test(iv.end) && iv.start <= iv.end)
+    .filter((iv): iv is Record<string, unknown> => {
+      if (iv === undefined || typeof iv.start !== "string" || typeof iv.end !== "string") return false;
+      if (!ISO_DATE_RE.test(iv.start) || !ISO_DATE_RE.test(iv.end) || iv.start > iv.end) return false;
+      if (corpusBounds === undefined) return true;
+      const sMs = Date.parse(`${iv.start}T00:00:00.000Z`), eMs = Date.parse(`${iv.end}T00:00:00.000Z`);
+      return eMs >= corpusBounds.minMs && sMs <= corpusBounds.maxMs;
+    })
     .slice(0, 4).map((iv) => ({ start: String(iv.start), end: String(iv.end) }));
   const rawConditions = Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions.slice(0, 2) : [];
   const coordCandidate = CallerQueryCoordinatesSchema.safeParse({
@@ -157,7 +182,7 @@ function parseNavigationPlan(raw: string, question: string, validDirLabels: Read
     if (bridgeQueries.length >= MAX_BRIDGE_QUERIES) break;
   }
   const directoryLabels = (Array.isArray(rec.directory_labels) ? rec.directory_labels : [])
-    .filter((l): l is string => typeof l === "string" && RECALL_LABEL_RE.test(l) && validDirLabels.has(l))
+    .filter((l): l is string => typeof l === "string" && RECALL_LABEL_RE.test(l) && validLabels.has(l))
     .slice(0, MAX_DIRECTORY_LABELS);
   const objRaw = rec.objective_kind;
   const objective: TaskObjective = objRaw === "exact_count" || objRaw === "enumerate" || objRaw === "latest" ? { kind: objRaw } : { kind: "open_qa" };
@@ -178,13 +203,15 @@ function parseNavigationPlan(raw: string, question: string, validDirLabels: Read
 export async function planPublicRecallNavigation(input: Readonly<{
   question: string; questionDate: string; initialRecall: unknown; chat: QaChatFn;
 }>): Promise<NavigationPlan> {
-  const validDirLabels = new Set(
-    collectDirectoryRows(input.initialRecall).filter((r) => r.in_pool !== true && typeof r.label === "string").map((r) => String(r.label))
-  );
+  const validLabels = new Set<string>([
+    ...collectDirectoryRows(input.initialRecall).filter((r) => r.in_pool !== true && typeof r.label === "string").map((r) => String(r.label)),
+    ...collectPublicRecallRows(input.initialRecall).map((r, i) => typeof r.label === "string" ? r.label : `R${String(i + 1).padStart(2, "0")}`)
+  ]);
+  const corpusBounds = collectObservedCorpusDayBounds(input.initialRecall);
   try {
     return parseNavigationPlan(
       await input.chat(COORDINATE_PLANNER_SYSTEM, formatPlannerInput(input.question, input.questionDate, input.initialRecall)),
-      input.question, validDirLabels
+      input.question, validLabels, corpusBounds
     );
   } catch {
     return { status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" } };
@@ -326,7 +353,8 @@ async function acquireHybridPointers(input: Readonly<{
     input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
   const initialAcq = await acquirePublicQaPassages({
     question: input.question, initialRecall: input.initialRecall,
-    preferredDirectoryLabels: input.directoryLabels, maxOpenPointerCalls: 8, runOpenPointer: openFullPointer
+    preferredDirectoryLabels: input.directoryLabels, preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
+    maxOpenPointerCalls: 8, runOpenPointer: openFullPointer
   });
   const pointerResponses = [...initialAcq.pointerResponses];
   let { openPointerAttempts, openPointerCalls, openPointerFailures, incompleteContinuations, directoryOpens, shortTurnExpansions } = initialAcq.stats;
@@ -334,7 +362,8 @@ async function acquireHybridPointers(input: Readonly<{
     const rem = MAX_OPEN_POINTER_TOTAL - openPointerAttempts;
     if (rem <= 0) break;
     const brAcq = await acquirePublicQaPassages({
-      question: input.bridgeQueries[idx] ?? input.question, initialRecall: br,
+      question: `${input.question} ${input.bridgeQueries[idx] ?? ""}`, initialRecall: br,
+      preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
       maxOpenPointerCalls: Math.min(2, rem), runOpenPointer: openFullPointer
     });
     pointerResponses.push(...brAcq.pointerResponses);
@@ -358,10 +387,20 @@ function retainNonDestructivePassages(
   const out = [...convergedCandidates];
   let chars = out.reduce((sum, item) => sum + item.content.length, 0);
   for (const cand of allPacked) {
+    if (out.length >= NON_DESTRUCTIVE_MAX_PASSAGES) break;
     if (kept.has(cand) || chars + cand.content.length > NON_DESTRUCTIVE_RETENTION_CHARS) continue;
     kept.add(cand); out.push(cand); chars += cand.content.length;
   }
   return out;
+}
+
+function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const prop of request.observation_proposals ?? []) {
+    if (prop.source_target !== undefined) keys.add(prop.source_target.root_id);
+    if (prop.delivery_id !== undefined && prop.label !== undefined) keys.add(`${prop.delivery_id}:${prop.label}`);
+  }
+  return keys;
 }
 
 /** Executes the bounded 2-call public navigation, hybrid pointer expansion, and server-bound proposal loop. */
@@ -373,7 +412,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const bridgeQueries = plan.bridgeQueries.length > 0 ? plan.bridgeQueries : plan.queryCoordinates !== undefined ? [input.question] : [];
   const bridgeResponses: unknown[] = [];
   for (const bq of bridgeQueries) {
-    bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 16, {
+    bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 24, {
       includeIssuedSpans: true, ...(plan.queryCoordinates === undefined ? {} : { queryCoordinates: plan.queryCoordinates })
     })));
   }
@@ -403,11 +442,12 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
 
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
+    admittedRootIds: collectAdmittedObjectKeys(effectiveTaskEvidence),
     ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-    maxPackedPassages: 48, passageCharBudget: 46_000
+    maxPackedPassages: 60, passageCharBudget: 46_000
   });
-  const converged = packed.passages.length > 12
-    ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat })
+  const converged = packed.passages.length > 10
+    ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
     : { candidates: packed.passages, pinnedExcerpts: [], mapInvoked: false };
   const distilledPassages = converged.mapInvoked ? retainNonDestructivePassages(converged.candidates, packed.passages) : [...packed.passages];
 

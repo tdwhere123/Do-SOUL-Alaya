@@ -255,5 +255,59 @@ describe("qa-public-navigator", () => {
     expect(nav.taskEvidence.observation_proposals?.some((p) => p.mention_span_id === "sp_aaaabbbbccccdddd_S1" && p.source_target !== undefined)).toBe(true);
     expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({ response_view: "full", include_issued_spans: true }));
     expect(nav.distilledPassages.some((p) => p.content.includes("Final-only witness confirming Stockholm"))).toBe(true);
+    expect(nav.distilledPassages.some((p) => p.objectId === "del-init-1:R01")).toBe(true);
+    expect(nav.distilledPassages.some((p) => p.objectId === "del-bridge-1:R01")).toBe(true);
+  });
+
+  it("drops out-of-corpus historical question_time_intervals and invokes Map convergence when >10 passages are packed", async () => {
+    const makeItem = (idx: number, text: string) => ({
+      kind: "source_passage",
+      rank: idx,
+      label: `R${String(idx).padStart(2, "0")}`,
+      source_time: { kind: "known", at: "2023-05-22T10:00:00.000Z" },
+      payload_available: true,
+      fragments: [{ start_byte: 0, end_byte: text.length, text, issued_spans: [] }],
+      coverage: { covered_intervals: [{ start_byte: 0, end_byte: text.length }], retained_extent: "body", more_before: false, more_after: false, next_offset: null, original_fidelity: "original_body" }
+    });
+    const recallPage = {
+      response_view: "passage",
+      passage_version: 1,
+      passage_kind: "page",
+      delivery_id: "del-many",
+      total_count: 12,
+      items: Array.from({ length: 12 }, (_, i) =>
+        makeItem(i + 1, i === 11 ? "User: Started a Wednesday yoga class after work." : `User: Unrelated filler note number ${i + 1} with enough length to stand alone.`)
+      )
+    };
+    const recallCalls: Record<string, unknown>[] = [];
+    const runRecall = vi.fn(async (args: Record<string, unknown>) => {
+      recallCalls.push(args);
+      return recallPage;
+    });
+    const chat = vi.fn(async (system: string) => {
+      if (system.includes("bridge_queries")) {
+        return JSON.stringify({
+          question_time_intervals: [{ start: "2020-01-01", end: "2020-03-31" }],
+          evidence_conditions: [],
+          bridge_queries: [],
+          directory_labels: [],
+          objective_kind: "exact_count",
+          identity_sort: "weekday_slot"
+        });
+      }
+      return JSON.stringify({ hits: [{ handle: "B12", quote: "Started a Wednesday yoga class after work.", reason: "weekly fitness class" }] });
+    });
+
+    const nav = await runPublicQaNavigation({
+      question: "How many days a week do I attend fitness classes?",
+      questionDate: "2023-05-30T00:00:00.000Z",
+      chat,
+      runRecall,
+      runOpenPointer: vi.fn(async () => ({}))
+    });
+
+    expect(recallCalls.every((c) => c.query_coordinates === undefined)).toBe(true);
+    expect(nav.mapInvoked).toBe(true);
+    expect(nav.pinnedExcerpts.some((line) => line.includes("Wednesday yoga class"))).toBe(true);
   });
 });
