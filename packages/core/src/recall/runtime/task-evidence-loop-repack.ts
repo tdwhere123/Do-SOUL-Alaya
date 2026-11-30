@@ -514,14 +514,20 @@ function tryIncrementalRepackFallback(params: Readonly<{
     if (s !== undefined) witnessSlots.set(r, s);
   }
   const seenKeys = new Set<string>();
-  const slotTrials: ReadonlyMap<string, PoolSlot>[] = [];
+  const distinctTrials: ReadonlyMap<string, PoolSlot>[] = [];
   for (const candidateMap of [selectedSlotByRoot, shareSlots, witnessSlots]) {
     if (!slotsFitTokenBudget(incrementalRoots, candidateMap, pool, baseIndex, nonSourceEntries.length, input.workspace_id, budget.max_total_tokens)) continue;
     const key = incrementalRoots.map((r) => { const s = candidateMap.get(r) ?? pool.byRoot.get(r)!; return `${r}:${s.start_byte}-${s.end_byte}`; }).join("|");
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
-    slotTrials.push(candidateMap);
+    distinctTrials.push(candidateMap);
   }
+  const remWork = availableLoopWork(input, cost, finalizationReserve);
+  const slotTrials = remWork <= 1
+    ? [...distinctTrials].reverse()
+    : (remWork === 2 && distinctTrials.length === 3
+        ? [distinctTrials[0]!, distinctTrials[2]!, distinctTrials[1]!]
+        : distinctTrials);
   let extraWork = 0;
   for (const slotMap of slotTrials) {
     if (availableLoopWork(input, cost, finalizationReserve) < 1) break;

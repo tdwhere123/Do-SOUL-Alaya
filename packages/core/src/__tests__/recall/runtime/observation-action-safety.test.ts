@@ -1629,5 +1629,31 @@ describe("observation action safety invariants", () => {
     });
     expect(fitCalls).toBe(1);
     expect(repacked.spentWork).toBe(1);
+
+    const costTightWire = new RequestCostLedger();
+    const fitLengths: number[] = [];
+    const repackedTightWire = repackWithAcquiredCandidates({
+      input: { ...reqInput, delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 12_000 } } as unknown as ConditionalFieldRecallRequest,
+      baseTask: reqInput.task_evidence!,
+      originIndex: seedRun.index,
+      baseIndex: seedRun.index,
+      pool,
+      incumbentRoots: ["root-inc-a"],
+      budget: { max_total_tokens: 4096, max_encoded_bytes: 12_000 },
+      nonSourceEntries: pool.nonSourceEntries,
+      cost: costTightWire,
+      finalizationReserve: 10,
+      addedRootIds: ["root-inc-b"],
+      newlyCoveredBytes: textB.length,
+      trialAcquiredRootIds: new Set(["root-inc-b"]),
+      fitCandidate: (trial) => {
+        const totalPreviewBytes = [...trial.previews.values()].reduce((s, p) => s + Buffer.byteLength(p, "utf8"), 0);
+        fitLengths.push(totalPreviewBytes);
+        return totalPreviewBytes <= 32;
+      }
+    });
+    expect(fitLengths).toEqual([12]);
+    expect(repackedTightWire.selectedRootIds).toEqual(["root-inc-a", "root-inc-b"]);
+    expect(repackedTightWire.spentWork).toBe(1);
   });
 });
