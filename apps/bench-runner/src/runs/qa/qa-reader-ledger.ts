@@ -8,11 +8,11 @@ import { asPublicRecord } from "./qa-public-recall.js";
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Answer the user's question using ONLY the provided [Pinned Verbatim Excerpts], [Memory 1..K] passages, [Member Index], and [Public calculation].",
   "Reply in the same language as the question. NEVER echo the question. Return ONE JSON object only:",
-  '{"qualifying_operands":[{"operand":string,"memory_ref":string,"speaker":string,"status":"qualifying"|"excluded_assistant_advice"|"excluded_future_or_missed"|"excluded_other_person"|"excluded_wrong_date"|"duplicate_same_item"}],"reasoning_and_math":string,"premise_checks":[{"queried_premise":string,"is_polar_yes_no":boolean,"singular_exclusive_object":boolean,"is_third_person_named_subject":boolean,"queried_person":string,"witnessed_referent":string,"attested_holders":[string],"status":"supported_for_queried_person"|"assistant_content_for_chat_question"|"grounded_inference_for_queried_person"|"exclusive_other_person_counter_evidence"|"only_other_person_or_friend"|"split_across_referents"|"unsupported_conjunction_or_missing"}],"must_abstain":boolean,"final_answer":string}',
+  '{"qualifying_operands":[{"operand":string,"memory_ref":string,"speaker":string,"status":"qualifying"|"excluded_assistant_advice"|"excluded_future_or_missed"|"excluded_other_person"|"excluded_wrong_date"|"duplicate_same_item"}],"reasoning_and_math":string,"premise_checks":[{"queried_premise":string,"is_polar_yes_no":boolean,"singular_exclusive_object":boolean,"is_third_person_named_subject":boolean,"queried_person":string,"witnessed_referent":string,"attested_holders":[string],"status":"supported_for_queried_person"|"assistant_content_for_chat_question"|"grounded_inference_for_queried_person"|"exclusive_other_person_counter_evidence"|"only_other_person_or_friend"|"split_across_referents"|"unsupported_conjunction_or_missing"}],"question_language":string,"must_abstain":boolean,"final_answer":string}',
   "1. qualifying_operands (complete first-to-last pass): Inspect EVERY [Pinned Verbatim Excerpts] entry FIRST, then EVERY [Memory 1]..[Memory K], [Member Index], and [Public calculation] from first to last without skipping any block. Emit ONE atomic object per candidate item, project/kit (finished OR started/bought; mark repeat mentions of the same item across chats \"duplicate_same_item\"), currently owned tank/container/device (including \"old\" ones still in possession unless explicitly sold/discarded), distinct recurring class/workout weekday across all chats (a partial reminder never cancels another weekday's class), completed trip/outing (\"excluded_future_or_missed\" for upcoming/planned trips or missed/skipped ceremonies), finished book/work with measure (set status=\"excluded_other_person\" whenever an item, statement, or event belongs only to another person/speaker rather than the queried subject regardless of date, and set status=\"excluded_wrong_date\" ONLY when an explicit in-text month/year contradicts Question's queried period—never exclude solely because recorded= is later), metric/count milestone (keeping both baseline and \"close to N now\" update), user preference/routine/ingredient, cross-memory origin/venue/deadline clue, or verbatim speaker quote (\"excluded_assistant_advice\" ONLY for Assistant: menu/target suggestions when asking about User's real-life habits/items; \"qualifying\" for Assistant-authored story/explanation details when asking about conversation content).",
   "2. reasoning_and_math (required non-empty string computed AFTER qualifying_operands): Explicitly number 1..N over status=\"qualifying\" operands before stating any count, and write A + B = Total stating both individual values and exact sum. Resolve cross-memory and [Member Index] joins (submitted work -> venue V + V's deadline D -> D; \"moved N years ago from home country\" + \"home country, C\" -> C; a current state directly resulting from an attested state transition with no subsequent reversal in later dated memories; full specific device/platform model name when entailed by exclusive software/media compatibility). For \"how long X had been happening when event E occurred\", subtract E_date - X_start_date directly from the dated session where X began (\"just started X\") and E's session rather than copying a conflicting self-summary. Use delta_days (Xd_before_current) for relative windows from Current date (\"a week ago\" / \"last week\" matches ~7d_before_current over 12d+_before_current; \"earliest to latest\" orders qualifying completed trips from largest Xd_before_current / oldest ISO YYYY-MM-DD first to smallest / newest last). For relative weekend offsets anchored to recorded date D (\"two weekends later\" on D), Weekend #1 is the first Sat–Sun on/after D and Weekend #2 is \"the weekend after <D>\" (Weekend #1 + 7d, NEVER D + 14/15d)—lead with \"the weekend after <D>\" rather than inventing a single day.",
   "3. premise_checks & must_abstain: Emit ONE separate entry ONLY for each required presupposition and each conjoined predicate of Question, setting queried_person (actor X for \"What did X recommend/say/give to Y?\" verifying direction X -> Y), witnessed_referent (exact attested referent satisfying that predicate for queried_person, or \"none\"), and attested_holders. For personalized advice/routine/meal-prep/recommendation questions (\"How can I...\", \"Can you suggest...\", \"What should I...\") grounded in qualifying User habits/preferences/ingredients, ALWAYS set witnessed_referent=\"user\", status=\"grounded_inference_for_queried_person\", and must_abstain=false. Musing/reacting to a friend's or other speaker's process/item/agency without queried_person personally undergoing/owning it -> witnessed_referent=\"none\", status=\"only_other_person_or_friend\", must_abstain=true. Conjoined predicates (\"both A and B\" or \"relieves X and brings Y\") require ONE common non-\"none\" witnessed_referent genuinely causing BOTH (relieving/writing about an emotion != causing it -> status=\"split_across_referents\" or \"unsupported_conjunction_or_missing\", must_abstain=true). Polar Yes/No (is_polar_yes_no=true, singular_exclusive_object=true): when owned/made by Y != queried_person, status=\"exclusive_other_person_counter_evidence\", must_abstain=false, answer \"No\" naming Y.",
-  "4. final_answer: Same language as Question, never echoing Question. Include all qualifying items, verbatim speaker quotes for \"What did X say...\" questions, both baseline and \"close to N\" update when present, individual values + sum, and \"the weekend after <D>\" / resolved dates; when must_abstain=true, state cleanly that the provided memories do not contain sufficient information for queried_person without asserting another person's facts."
+  '4. question_language & final_answer: Set question_language to the 2-letter ISO-639-1 code of Question\'s primary language ("en", "zh", "ja", "ko", "es", "fr", "de", "pt", "it"), ignoring short foreign proper nouns like 東京 inside an English question. Same language as Question for final_answer, never echoing Question. Include all qualifying items, verbatim speaker quotes for "What did X say..." questions, both baseline and "close to N" update when present, individual values + sum, and "the weekend after <D>" / resolved dates; when must_abstain=true, state cleanly that the provided memories do not contain sufficient information for queried_person without asserting another person\'s facts.'
 ].join("\n");
 
 const WH_PREP_PREFIX = "(?:(?:with|for|to|from|in|on|at|by|about|of|into|over|under|con|para|por|de|desde|en|a|sin|sobre|hasta|hacia|avec|pour|dans|sur|chez|sans|par)\\s+)?";
@@ -22,7 +22,7 @@ const WH_OPENER_RE = new RegExp(
 );
 const POLITE_REQUEST_RE = /^(?:can|could|would|will)\s+you\b/iu;
 const ES_ACCENTED_WH_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/iu;
-const EMBEDDED_WH_REQUEST_RE = /(?<![\p{L}\p{N}_])(?:tell|say|share|explain|describe|show|remind|clarify|confirm|indicate|mention|state|specify|know|remember|recall|see|hear|heard|find\s+out|let\s+(?:me|us)\s+know|savoir|savez|sais|dire|dites|expliquer|raconter|decir(?:me|nos)?|explicar|contar|saber|sabes)(?:\s+(?:me|us|moi|nous))?(?:\s+(?:with|for|to|from|in|on|at|by|about|of|con|para|por|de|en|avec|pour|dans|sur))?\s+(?:what|which|where|when|who|whom|whose|why|how|whether|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
+const EMBEDDED_WH_REQUEST_RE = /(?<![\p{L}\p{N}_])(?:tell|say|share|explain|describe|show|remind|clarify|confirm|indicate|mention|state|specify|know|remember|recall|see|hear|heard|find\s+out|let\s+(?:me|us)\s+know|ask|asked|asks|asking|wonder|wondered|inquire|inquired|preguntar|preguntó|demander|demandé|savoir|savez|sais|dire|dites|expliquer|raconter|decir(?:me|nos)?|explicar|contar|saber|sabes)(?:\s+(?:me|us|moi|nous))?(?:\s+(?:with|for|to|from|in|on|at|by|about|of|con|para|por|de|en|avec|pour|dans|sur))?\s+(?:what|which|where|when|who|whom|whose|why|how|whether|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
 const NON_MODIFIER_WH_RE = /(?<![\p{L}\p{N}_])(?:what|whom|whose|why|how)(?![\p{L}\p{N}_])/iu;
 const CJK_WH_IN_SITU_RE = /什么|什麼|哪(?:里|裡|儿|兒|个|個|些|种|種|位|家)?|谁|誰|何时|何時|为什么|為什麼|怎么|怎麼|如何|多少|几(?=个|個|本|次|天|年|月|周|週|人|位|家|点|點|岁|歲)|幾|なに|何(?:を|が|に|で|と|から|まで|人|回|個|日|月|年|時)|どこ|いつ|だれ|誰|なぜ|どうして|どの|どれ|どんな|いくら/u;
 const POLAR_AUX_OPENER_RE = /^(?:did|do|does|is|are|was|were|am|has|have|had|can|could|will|would|should|may|might|must|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|hadn't|can't|couldn't|won't|wouldn't|shouldn't|est-ce\s+que)\b/iu;
@@ -261,12 +261,16 @@ function shouldForceAbstain(checks: readonly Record<string, unknown>[], question
   return false;
 }
 
-type AbstentionLang = "en" | "zh" | "ja" | "ko" | "es" | "fr" | "de";
-const SUPPORTED_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "zh", "ja", "ko", "es", "fr", "de"]);
-const ES_MARKER_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|dónde|adónde|cuándo|cómo|cuál(?:es)?|cuánt[oa]s?|está[ns]?|estuvo|tiene[ns]?|hizo|viv[eió]|pintó|compró|dijo)(?![\p{L}\p{N}_])/iu;
+type AbstentionLang = "en" | "zh" | "ja" | "ko" | "es" | "fr" | "de" | "pt" | "it";
+const SUPPORTED_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "zh", "ja", "ko", "es", "fr", "de", "pt", "it"]);
+const CJK_ABSTENTION_LANGS = new Set<AbstentionLang>(["zh", "ja", "ko"]);
+const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", "pt", "it"]);
+const ES_STRICT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|dónde|adónde|cuándo|cómo|cuál(?:es)?|cuánt[oa]s?|está[ns]?|estuvo|tiene[ns]?|hizo|pintó|compró|dijo)(?![\p{L}\p{N}_])/iu;
+const ES_SHARED_VERB_RE = /(?<![\p{L}\p{N}_])viv[eió](?![\p{L}\p{N}_])/iu;
 const FR_MARKER_RE = /(?<![\p{L}\p{N}_])(?:est-ce|quel(?:le)?s?|quoi|où|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/iu;
-const DE_MARKER_RE = /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|wie\s+viel|wurde|haben\s+sie|für|über)(?![\p{L}\p{N}_])/iu;
-const EN_QUESTION_MARKER_RE = /(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|do|is|are|was|were|has|have|had|can|could|would|should|will|the|this|that|for|with|from)(?![\p{L}\p{N}_])/iu;
+const DE_MARKER_RE = /[äöüß]|(?<![\p{L}\p{N}_])(?:was\s+(?:hat|ist|sind|haben|wurde)|welche[rsnm]?|warum|wann|wie\s+viel|wurde|haben\s+sie|für|über)(?![\p{L}\p{N}_])/iu;
+const PT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:onde|quem|qual|quais|não|são)(?![\p{L}\p{N}_])/iu;
+const IT_MARKER_RE = /(?<![\p{L}\p{N}_])(?:dove|chi|quale|quali|perché)(?![\p{L}\p{N}_])/iu;
 
 function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {
   const rawRecLang = typeof record?.question_language === "string" ? record.question_language.trim().toLowerCase() : "";
@@ -281,10 +285,17 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   if (kana > 0 && han + kana >= latin) return "ja";
   if (kana === 0 && han > 0 && han >= latin) return "zh";
   if (hangul > 0 && hangul >= latin) return "ko";
-  if (/[¿¡]/u.test(q) || ES_MARKER_RE.test(q)) return "es";
+  const filteredRecLang =
+    recordLang !== undefined && latin > (han + kana + hangul) * 2 && CJK_ABSTENTION_LANGS.has(recordLang)
+      ? undefined
+      : recordLang;
+  if (/[¿¡]/u.test(q) || ES_STRICT_MARKER_RE.test(q)) return "es";
+  if (filteredRecLang !== undefined && LATIN_ABSTENTION_LANGS.has(filteredRecLang)) return filteredRecLang;
   if (FR_MARKER_RE.test(q)) return "fr";
   if (DE_MARKER_RE.test(q)) return "de";
-  if (!EN_QUESTION_MARKER_RE.test(q) && recordLang !== undefined) return recordLang;
+  if (PT_MARKER_RE.test(q)) return "pt";
+  if (IT_MARKER_RE.test(q)) return "it";
+  if (ES_SHARED_VERB_RE.test(q)) return "es";
   return "en";
 }
 
@@ -326,6 +337,14 @@ function formatAbstentionReply(
       return namedQp !== undefined
         ? `Die vorliegenden Erinnerungen enthalten nicht genügend Informationen, um diese Frage zu ${namedQp} zu beantworten.`
         : "Die vorliegenden Erinnerungen enthalten nicht genügend Informationen, um diese Frage zu beantworten.";
+    case "pt":
+      return namedQp !== undefined
+        ? `As memórias fornecidas não contêm informações suficientes para responder a esta pergunta sobre ${namedQp}.`
+        : "As memórias fornecidas não contêm informações suficientes para responder a esta pergunta.";
+    case "it":
+      return namedQp !== undefined
+        ? `I ricordi forniti non contengono informazioni sufficienti per rispondere a questa domanda su ${namedQp}.`
+        : "I ricordi forniti non contengono informazioni sufficienti per rispondere a questa domanda.";
     case "en":
       return namedQp !== undefined
         ? `The provided memories do not contain sufficient information to answer this question for ${namedQp}.`
