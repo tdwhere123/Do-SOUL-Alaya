@@ -21,8 +21,9 @@ import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-se
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
-const MIN_CONVERGED_PASSAGES = 12;
-const BACKUP_RETENTION_CHARS = 15_000;
+const TOP_TIER_ANCHOR_PASSAGES = 8;
+const MAX_DISTILLED_UNION_PASSAGES = 22;
+const MAX_DISTILLED_UNION_CHARS = 26_000;
 const MAX_BRIDGE_QUERIES = 3;
 const MAX_DIRECTORY_LABELS = 4;
 const MAX_SPAN_MENU = 24;
@@ -380,16 +381,17 @@ async function acquireHybridPointers(input: Readonly<{
   };
 }
 
-function retainNonDestructivePassages(
+function mergeTopAnchorsWithMapHits(
   convergedCandidates: readonly QaDeliveredCandidate[], allPacked: readonly QaDeliveredCandidate[]
 ): QaDeliveredCandidate[] {
-  if (convergedCandidates.length >= MIN_CONVERGED_PASSAGES) return [...convergedCandidates];
-  const kept = new Set<QaDeliveredCandidate>(convergedCandidates);
-  const out = [...convergedCandidates];
-  let chars = out.reduce((sum, item) => sum + item.content.length, 0);
-  for (const cand of allPacked) {
-    if (out.length >= MIN_CONVERGED_PASSAGES) break;
-    if (kept.has(cand) || chars + cand.content.length > BACKUP_RETENTION_CHARS) continue;
+  const kept = new Set<QaDeliveredCandidate>();
+  const out: QaDeliveredCandidate[] = [];
+  let chars = 0;
+  for (const cand of [...allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES), ...convergedCandidates]) {
+    if (kept.has(cand)) continue;
+    if (out.length >= MAX_DISTILLED_UNION_PASSAGES || (out.length >= TOP_TIER_ANCHOR_PASSAGES && chars + cand.content.length > MAX_DISTILLED_UNION_CHARS)) {
+      continue;
+    }
     kept.add(cand); out.push(cand); chars += cand.content.length;
   }
   return out;
@@ -445,12 +447,13 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds: collectAdmittedObjectKeys(effectiveTaskEvidence),
     ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-    maxPackedPassages: 54, passageCharBudget: 36_000
+    maxPackedPassages: 56, passageCharBudget: 28_000
   });
-  const converged = await convergeQaCandidates({
-    delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat
-  });
-  const distilledPassages = converged.mapInvoked ? retainNonDestructivePassages(converged.candidates, packed.passages) : [...packed.passages];
+  const totalPackedChars = packed.passages.reduce((sum, item) => sum + item.content.length, 0);
+  const converged = packed.passages.length > 16 || totalPackedChars > 18_000
+    ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
+    : { candidates: packed.passages, pinnedExcerpts: [], mapInvoked: false };
+  const distilledPassages = converged.mapInvoked ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages) : [...packed.passages];
 
   return {
     initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses, finalRecall,
