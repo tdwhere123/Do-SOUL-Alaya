@@ -1,26 +1,12 @@
 import { ftsSurfaceTokens, normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
-import {
-  buildQaAnswerContextReceipt,
-  formatPassageHeaderParts,
-  parseUtcCalendarDayMs,
-  type QaAnswerContextExtras,
-  type QaContextExposure
-} from "./qa-answer-context.js";
+import { buildQaAnswerContextReceipt, formatPassageHeaderParts, parseUtcCalendarDayMs, type QaAnswerContextExtras, type QaContextExposure } from "./qa-answer-context.js";
 
-const FAST_PATH_MAX_PASSAGES = 64;
-const FAST_PATH_MAX_CONTEXT_CHARS = 42_000;
-const MAP_CHUNK_MAX_PASSAGES = 12;
-const MAP_CHUNK_MAX_CHARS = 9_500;
-const MAP_CONCURRENCY = 3;
-const MAX_PASSAGE_SLICE_CHARS = 10_000;
-const MAX_DISTILLED_CONTEXT_CHARS = 42_000;
-const ANCHOR_COUNT = 4;
-const BRIDGE_ENTITY_SCAN_COUNT = 8;
-const MAX_BRIDGE_ENTITY_TOKENS = 18;
-const MAX_BRIDGE_ENTITY_HINT_CHARS = 320;
-const SHORT_TURN_MAX_CHARS = 600;
+const FAST_PATH_MAX_PASSAGES = 64, FAST_PATH_MAX_CONTEXT_CHARS = 42_000;
+const MAP_CHUNK_MAX_PASSAGES = 12, MAP_CHUNK_MAX_CHARS = 9_500, MAP_CONCURRENCY = 3;
+const MAX_PASSAGE_SLICE_CHARS = 10_000, MAX_DISTILLED_CONTEXT_CHARS = 42_000;
+const ANCHOR_COUNT = 4, BRIDGE_ENTITY_SCAN_COUNT = 8, MAX_BRIDGE_ENTITY_TOKENS = 18, MAX_BRIDGE_ENTITY_HINT_CHARS = 320, SHORT_TURN_MAX_CHARS = 600;
 const BATCH_HANDLE_RE = /^B(\d+)$/iu;
 const PRIORITY_ENTITY_RE = /\b(?:[\p{Lu}]{2,12}|[\p{Lu}][\p{Ll}]+(?:\s+[\p{Lu}][\p{Ll}]+)+)\b|(?<![.!?\n]\s*)(?<!^)(?<!:\s*)\b[\p{Lu}][\p{Ll}]{2,}\b/gu;
 const ENTITY_TOKEN_RE = /\b(?:[\p{Lu}]{2,12}|[\p{Lu}][\p{Ll}]+(?:\s+[\p{Lu}][\p{Ll}]+){0,2})\b/gu;
@@ -108,9 +94,7 @@ function partitionChunkIndices(nonEmpty: readonly QaDeliveredCandidate[], questi
 }
 
 function formatChunkText(nonEmpty: readonly QaDeliveredCandidate[], chunkIndices: readonly number[], questionDayMs?: number): string {
-  return chunkIndices
-    .map((globalIdx, localIdx) => formatMapBatchBlock(nonEmpty[globalIdx]!, localIdx + 1, globalIdx + 1, questionDayMs))
-    .join("\n\n");
+  return chunkIndices.map((gi, li) => formatMapBatchBlock(nonEmpty[gi]!, li + 1, gi + 1, questionDayMs)).join("\n\n");
 }
 
 function parseJsonObjectLenient(rawReply: string): Record<string, unknown> | undefined {
@@ -136,9 +120,7 @@ function parseBatchHandle(raw: unknown, chunkLength: number, allowBareInt: boole
   return allowBareInt && typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= chunkLength ? raw - 1 : undefined;
 }
 
-function normalizeQuoteText(text: string): string {
-  return text.replace(/\s+/gu, " ").trim().toLowerCase();
-}
+const normalizeQuoteText = (text: string): string => text.replace(/\s+/gu, " ").trim().toLowerCase();
 
 function extractQuoteProbe(normQuote: string): string {
   const stripped = normQuote.replace(/^(?:user|assistant)\s*:\s*(?:[^:\r\n]{1,24}:\s*)?/iu, "").trim();
@@ -305,29 +287,53 @@ function selectDistilledIndices(
 const compareInstantAsc = (a: string | undefined, b: string | undefined): number =>
   a !== undefined && b !== undefined ? (a < b ? -1 : a > b ? 1 : 0) : a !== undefined ? -1 : b !== undefined ? 1 : 0;
 
+function indexOfLoweredSpan(haystack: string, needleLower: string): { readonly start: number; readonly end: number } | undefined {
+  if (needleLower.length === 0) return undefined;
+  let lower = "";
+  const startMap: number[] = [], endMap: number[] = [];
+  for (let i = 0; i < haystack.length; ) {
+    const cp = haystack.codePointAt(i)!, w = cp > 0xffff ? 2 : 1, folded = haystack.slice(i, i + w).toLowerCase();
+    for (let k = 0; k < folded.length; k += 1) { startMap.push(i); endMap.push(i + w); }
+    lower += folded;
+    i += w;
+  }
+  const idx = lower.indexOf(needleLower);
+  return idx >= 0 ? { start: startMap[idx]!, end: endMap[idx + needleLower.length - 1]! } : undefined;
+}
+
+/** Locate a quote or ellipsis probe inside normalized segment text in original UTF-16 coordinates. */
+export function locateVerbatimQuoteSpan(
+  segText: string, rawQuote: string, mode: "both" | "exact" | "probe" = "both"
+): { readonly start: number; readonly end: number } | undefined {
+  const normQ = normalizeQuoteText(rawQuote);
+  if (mode !== "probe" && normQ.length >= 2) {
+    const span = indexOfLoweredSpan(segText, normQ);
+    if (span !== undefined) return span;
+  }
+  if (mode !== "exact" && normQ.length >= 14) {
+    const probe = extractQuoteProbe(normQ);
+    if (probe.length >= 12) return indexOfLoweredSpan(segText, probe);
+  }
+  return undefined;
+}
+
 export function extractVerbatimTurnSlice(content: string, rawQuote: string): { readonly seg: string; readonly slice: string } | undefined {
   const segments = content.split(/(?=\n(?:User|Assistant):\s)/u).map((s) => s.trim()).filter((s) => s.length > 0);
   if (segments.length === 0) return undefined;
-  const normQ = normalizeQuoteText(rawQuote);
-  const lowers = segments.map((s) => s.replace(/\s+/gu, " ").trim().toLowerCase());
-  let segIdx = -1, offset = 0, matchLen = 0;
-  if (normQ.length >= 2) {
-    segIdx = lowers.findIndex((s) => s.includes(normQ));
-    if (segIdx >= 0) { offset = lowers[segIdx]!.indexOf(normQ); matchLen = normQ.length; }
-  }
-  if (segIdx < 0 && normQ.length >= 14) {
-    const probe = extractQuoteProbe(normQ);
-    if (probe.length >= 12) {
-      segIdx = lowers.findIndex((s) => s.includes(probe));
-      if (segIdx >= 0) { offset = lowers[segIdx]!.indexOf(probe); matchLen = probe.length; }
+  const segTexts = segments.map((s) => s.replace(/\s+/gu, " ").trim());
+  let hit: { readonly idx: number; readonly span: { readonly start: number; readonly end: number } } | undefined;
+  for (const mode of ["exact", "probe"] as const) {
+    for (let i = 0; i < segTexts.length; i += 1) {
+      const span = locateVerbatimQuoteSpan(segTexts[i]!, rawQuote, mode);
+      if (span !== undefined) { hit = { idx: i, span }; break; }
     }
+    if (hit !== undefined) break;
   }
-  if (segIdx < 0) return undefined;
-  const seg = segments[segIdx]!, segText = seg.replace(/\s+/gu, " ").trim();
+  if (hit === undefined) return undefined;
+  const seg = segments[hit.idx]!, segText = segTexts[hit.idx]!;
   if (segText.length <= 320) return { seg, slice: segText };
-  const matchStart = Math.min(offset, segText.length), matchEnd = Math.min(segText.length, matchStart + matchLen);
-  const targetWin = Math.max(320, matchEnd - matchStart), extra = Math.max(0, targetWin - (matchEnd - matchStart));
-  let start = Math.max(0, matchStart - Math.floor(extra * 0.4));
+  const targetWin = Math.max(320, hit.span.end - hit.span.start), extra = Math.max(0, targetWin - (hit.span.end - hit.span.start));
+  let start = Math.max(0, hit.span.start - Math.floor(extra * 0.4));
   const end = Math.min(segText.length, start + targetWin);
   start = Math.max(0, end - targetWin);
   return { seg, slice: `${start > 0 ? "..." : ""}${segText.slice(start, end).trim()}${end < segText.length ? "..." : ""}` };
@@ -468,23 +474,14 @@ export async function buildDistilledQaAnswerContext(input: {
 }): Promise<{ readonly context: string; readonly exposures: QaContextExposure[]; readonly clipped: boolean }> {
   const extras = input.extras ?? {};
   if (extras.alreadyConverged === true) {
-    return buildQaAnswerContextReceipt(input.delivered, {
-      ...extras,
-      questionDate: input.questionDate,
-      maxChars: MAX_DISTILLED_CONTEXT_CHARS
-    });
+    return buildQaAnswerContextReceipt(input.delivered, { ...extras, questionDate: input.questionDate, maxChars: MAX_DISTILLED_CONTEXT_CHARS });
   }
   const fullReceipt = buildQaAnswerContextReceipt(input.delivered, extras);
   const nonEmpty = input.delivered.filter((item) => item.content.length > 0);
   if (nonEmpty.length <= FAST_PATH_MAX_PASSAGES && fullReceipt.context.length <= FAST_PATH_MAX_CONTEXT_CHARS) {
     return fullReceipt;
   }
-  const converged = await convergeQaCandidates({
-    delivered: nonEmpty,
-    question: input.question,
-    questionDate: input.questionDate,
-    chat: input.chat
-  });
+  const converged = await convergeQaCandidates({ delivered: nonEmpty, question: input.question, questionDate: input.questionDate, chat: input.chat });
   if (!converged.mapInvoked) return fullReceipt;
   return buildQaAnswerContextReceipt(converged.candidates, {
     ...(extras.memberIndex === undefined ? {} : { memberIndex: extras.memberIndex }),

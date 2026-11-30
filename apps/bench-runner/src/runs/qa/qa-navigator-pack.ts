@@ -1,6 +1,6 @@
 import { ftsSurfaceTokens, type SourceOpenTarget } from "@do-soul/alaya-protocol";
 import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
-import { extractVerbatimTurnSlice, formatPinnedExcerptLine, type ConvergeQaMatchedQuote } from "./qa-chunked-reader.js";
+import { extractVerbatimTurnSlice, formatPinnedExcerptLine, locateVerbatimQuoteSpan, type ConvergeQaMatchedQuote } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
 import { asPublicRecord } from "./qa-public-recall.js";
@@ -42,33 +42,9 @@ function formatCompactVerifiedTurn(seg: string, slice: string): string {
   return snippet;
 }
 
-function extractProbeClause(normQuote: string): string {
-  const stripped = normQuote.replace(/^(?:user|assistant)\s*:\s*(?:[^:\r\n]{1,24}:\s*)?/iu, "").trim();
-  const segments = stripped.split(/(?:\.\.\.|…)/u).map((seg) => seg.trim()).filter((seg) => seg.length > 0);
-  const best = segments.reduce((longest, curr) => (curr.length > longest.length ? curr : longest), stripped);
-  return best.slice(0, 22);
-}
-
-function locateQuoteSpanInSeg(segText: string, rawQuote: string): { readonly start: number; readonly end: number } | undefined {
-  const lowerSeg = segText.toLowerCase();
-  const normQ = rawQuote.replace(/\s+/gu, " ").trim().toLowerCase();
-  if (normQ.length >= 2) {
-    const idx = lowerSeg.indexOf(normQ);
-    if (idx >= 0) return { start: idx, end: idx + normQ.length };
-  }
-  if (normQ.length >= 14) {
-    const probe = extractProbeClause(normQ);
-    if (probe.length >= 12) {
-      const idx = lowerSeg.indexOf(probe);
-      if (idx >= 0) return { start: idx, end: idx + probe.length };
-    }
-  }
-  return undefined;
-}
-
 function extractMinimalVerifiedCore(seg: string, rawQuote: string, maxBudget?: number): string | undefined {
   const segText = seg.replace(/\s+/gu, " ").trim();
-  const span = locateQuoteSpanInSeg(segText, rawQuote);
+  const span = locateVerbatimQuoteSpan(segText, rawQuote);
   if (span === undefined) return undefined;
   const speakerPrefix = /^(?:Assistant:\s*|User:\s*(?:[^:\r\n]{1,32}:\s*)?)/u.exec(segText)?.[0] ?? "";
   const coreStart = Math.max(speakerPrefix.length, span.start);
@@ -96,7 +72,7 @@ function extractVerbatimQuoteWindowInRetained(
   maxChars = MAX_POST_MERGE_QUOTE_CHARS
 ): string | undefined {
   const segText = seg.replace(/\s+/gu, " ").trim();
-  const span = locateQuoteSpanInSeg(segText, rawQuote);
+  const span = locateVerbatimQuoteSpan(segText, rawQuote);
   if (span === undefined) return undefined;
   const core = segText.slice(span.start, span.end);
   if (core.length === 0 || !normContent.includes(core)) return undefined;
@@ -148,7 +124,7 @@ function collectVerifiedQuotedTurns(
     if (snippet.length === 0 || seenSnippets.has(snippet)) continue;
     seenSnippets.add(snippet);
     const segText = ext.seg.replace(/\s+/gu, " ").trim();
-    const span = locateQuoteSpanInSeg(segText, q.quote);
+    const span = locateVerbatimQuoteSpan(segText, q.quote);
     const coreBody = span !== undefined ? segText.slice(span.start, span.end) : snippet;
     const minCore = extractMinimalVerifiedCore(ext.seg, q.quote) ?? formatCompactVerifiedTurn(ext.seg, ext.slice);
     verified.push({ seg: ext.seg, slice: ext.slice, quote: q.quote, coreBody, minCore });
@@ -423,7 +399,7 @@ export function buildPostMergePinnedExcerpts(
       : extractVerbatimTurnSlice(hit.candidate.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS), item.quote);
     if (resolved === undefined || resolved.slice.length === 0) continue;
     const segText = resolved.seg.replace(/\s+/gu, " ").trim();
-    const span = locateQuoteSpanInSeg(segText, item.quote);
+    const span = locateVerbatimQuoteSpan(segText, item.quote);
     const core = span !== undefined ? segText.slice(span.start, span.end) : undefined;
     if (core !== undefined && (core.length === 0 || !normContent.includes(core))) continue;
     const strippedRaw = normalizeExcerptSnippet(resolved.slice);

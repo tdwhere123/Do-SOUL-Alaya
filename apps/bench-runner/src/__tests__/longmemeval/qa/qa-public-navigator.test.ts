@@ -845,4 +845,53 @@ describe("qa-public-navigator", () => {
     expect(pinnedBlock).toContain(longQuote240);
     expect(pinnedBlock).toContain("secondary witness clue");
   });
+
+  it("maps lowercase UTF-16 offset drift from Turkish 'İ' accurately across extractVerbatimTurnSlice, union, and pinned excerpts", () => {
+    const turkishPrefix = "İ".repeat(80);
+    const quoteLead = "Exact 240-char Turkish-I drift guard ";
+    const quoteTail = " final-ascii-end.";
+    const longQuote240 = `${quoteLead}${"x".repeat(240 - quoteLead.length - quoteTail.length)}${quoteTail}`;
+    expect(longQuote240.length).toBe(240);
+    const turkishTurn = `User: TurkishSpeaker: ${turkishPrefix} ${"a".repeat(120)} ${longQuote240} ${"b".repeat(80)}`;
+    const cand1 = {
+      objectId: "cand-turkish-i",
+      content: `${turkishTurn}\n${"z".repeat(9_500)}`.slice(0, 10_000),
+      eventDate: "2023-05-01T10:00:00.000Z",
+      sourceRank: 1
+    };
+    const other31 = Array.from({ length: 31 }, (_, i) => ({
+      objectId: `tr-other-${i + 2}`,
+      content: `User: Other${i + 2}: isolated fact ${i + 2} `.padEnd(10_000, "k"),
+      eventDate: `2023-05-${String((i % 20) + 2).padStart(2, "0")}T10:00:00.000Z`,
+      sourceRank: i + 2
+    }));
+    const all32 = [cand1, ...other31];
+    const ext = extractVerbatimTurnSlice(cand1.content, longQuote240)!;
+    expect(ext.slice).toContain(longQuote240);
+
+    const matchedQuotes = [
+      { objectId: cand1.objectId, quote: longQuote240, candidate: cand1, seg: ext.seg, slice: ext.slice },
+      ...other31.map((c, i) => {
+        const quote = `isolated fact ${i + 2}`;
+        const otherExt = extractVerbatimTurnSlice(c.content, quote)!;
+        return { objectId: c.objectId, quote, candidate: c, seg: otherExt.seg, slice: otherExt.slice };
+      })
+    ];
+    const merged = mergeTopAnchorsWithMapHits(all32, all32, matchedQuotes);
+    expect(merged).toHaveLength(32);
+    expect(merged[0]!.content).toContain(longQuote240);
+
+    const excerpts = buildPostMergePinnedExcerpts(merged, matchedQuotes, "2023-06-01T00:00:00.000Z");
+    expect(excerpts[0]).toContain("[Memory 1 |");
+    expect(excerpts[0]).toContain("speaker=TurkishSpeaker]");
+    expect(excerpts[0]).toContain(longQuote240);
+
+    const receipt = buildQaAnswerContextReceipt(merged, {
+      questionDate: "2023-06-01T00:00:00.000Z",
+      pinnedExcerpts: excerpts,
+      maxChars: 42_000
+    });
+    const pinnedBlock = receipt.context.slice(receipt.context.indexOf("[Pinned Verbatim Excerpts]"));
+    expect(pinnedBlock).toContain(longQuote240);
+  });
 });
