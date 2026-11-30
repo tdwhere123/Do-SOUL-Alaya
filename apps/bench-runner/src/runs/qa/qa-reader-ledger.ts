@@ -290,7 +290,12 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
   const coreQuestion = coreRaw.replace(/^["'\u2018\u201c¿(\s]*(?:est-ce\s+qu(?:e\b|['\u2019])|(?:did|do|does|is|are|was|were|has|have|had)\b)\s*/iu, "");
   const pSeq = extractOrderedBindingTokens(premise), fullQSeq = extractOrderedBindingTokens(qWithoutSubject), coreQSeq = extractOrderedBindingTokens(coreQuestion);
   if (pSeq.length < 2 || coreQSeq.length < 2) return false;
-  if (!hasOpenQuote && pSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t)) && coreQSeq.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t))) {
+  const isCjkSeq = (s: readonly string[]): boolean => s.some((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t)) &&
+    s.every((t) => /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(t) || /^\d+$/u.test(t));
+  if (isCjkSeq(pSeq) && isCjkSeq(coreQSeq)) {
+    const qTitles = [...qWithoutSubject.matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
+    const pTitles = [...premise.normalize("NFKC").matchAll(QUOTED_SPAN_RE)].map((m) => m[0].slice(1, -1).replace(/\s+/gu, ""));
+    if ((qTitles.length > 0 || pTitles.length > 0) && (qTitles.length !== pTitles.length || !qTitles.every((t, i) => t === pTitles[i]))) return false;
     return new Set(pSeq).size >= 2 && coreQSeq.every((t) => pSeq.includes(t)) && pSeq.every((t) => fullQSeq.includes(t));
   }
   const allowHeadVerbInflect = !/^\s*["'\u2018\u201c«「『《]/u.test(coreQuestion), allow3sg = /^\s*does\b/iu.test(normQ);
@@ -339,8 +344,8 @@ const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", 
 const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
   ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:por\s+qué|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/giu, 2],
   ["es", /(?<![\p{L}\p{N}_])(?:está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
-  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment\s+(?:(?:est|sont|ont|était|va|vont|vas|allez|fait|faire|peut|peuvent|puis|avez|as|se|ça|cela|le|la|les|un|une|ce|cette|ces|il|elle|ils|elles|vous|tu|je|nous)(?![\p{L}\p{N}_])|[sjlntdmc]['\u2019](?=\p{L}))|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019](?=\p{L})/giu, 2],
-  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])|(?:-t-(?:il|elle|on)|-(?:elle|elles|vous))(?![\p{L}\p{N}_])/giu, 1],
+  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment\s+(?:(?:est|sont|ont|était|va|vont|vas|allez|fait|faire|font|faut|peut|peuvent|peux|puis|avez|avons|doit|doivent|sait|savent|dire|voir|avoir|être|aller|savoir|marche|fonctionne|me|te|se|lui|leur|y|en|ne|ça|cela|le|la|les|un|une|des|du|au|aux|ce|cet|cette|ces|il|elle|ils|elles|vous|tu|je|nous)(?![\p{L}\p{N}_])|[sjlntdmc]['\u2019](?=\p{L}))|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019](?=\p{L})/giu, 2],
+  ["fr", /(?:^|[,;:?!.—–]|\s-\s)\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était|va|vont|fait|peut)(?![\p{L}\p{N}_])|(?<=\p{L})(?:-t-(?:il|elle|on)|-(?:je|tu|il|elle|nous|vous|ils|elles))(?![\p{L}\p{N}_])/giu, 1],
   ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|woher|wohin|wieso|weshalb|wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
   ["de", /(?<![\p{L}\p{N}_])(?:wen|wem|wessen|wurde[ns]?|für|über|nicht|keine[nsmr]?|dieses|dieser|diese|ist|sind|hat|haben)(?![\p{L}\p{N}_])/giu, 1],
   ["pt", /(?:^|[,;:?!.—–]|\s-\s)\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são|qual|quais)(?![\p{L}\p{N}_])/giu, 2],
