@@ -1,0 +1,258 @@
+import { chmodSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { AlayaError, compareUtcInstants } from "@do-soul/alaya-protocol";
+import { EventPublisher, RelationAssertionService } from "@do-soul/alaya-core";
+import {
+  SqliteEventLogRepo,
+  SqliteRelationAssertionRepo,
+  closeCachedDatabase,
+  initDatabase,
+  type StorageDatabase
+} from "@do-soul/alaya-storage";
+import { admitStatementSessionStructuralRelations } from "../../../../core-daemon/dist/runtime/garden-wiring/session-structural-relations.js";
+import { assertQuiescentMainDb } from "../../runs/snapshot/recall-eval/workspace-slice/slice-snapshot.js";
+import { assertNotHeldOut, isKernelContainedPath, isKernelPhysicalNamedPath } from "../manifest-qa/held-out.js";
+import {
+  copyFromOpenAdmittedFile,
+  openAndHashAdmittedRegularFile,
+  type OpenAdmittedRegularFile
+} from "../manifest-qa/items.js";
+import {
+  assertNoSymlinkOrHardLinkTarget,
+  ensureContainedPhysicalDirectory
+} from "../manifest-qa/preflight.js";
+import { closeSync } from "node:fs";
+
+export interface SnapshotRelationCounts {
+  readonly relation_assertions: number;
+  readonly relation_assertion_evidence: number;
+  readonly source_statement_artifacts: number;
+}
+
+export interface WorkspaceMaterializationReceipt {
+  readonly workspace_id: string;
+  readonly before: SnapshotRelationCounts;
+  readonly after: SnapshotRelationCounts;
+}
+
+export interface DerivedSnapshotReceipt {
+  readonly source_snapshot_path: string;
+  readonly source_sha256: string;
+  readonly derived_snapshot_path: string;
+  readonly derived_sha256: string;
+  readonly workspace_ids: readonly string[];
+  readonly before: SnapshotRelationCounts;
+  readonly after: SnapshotRelationCounts;
+  readonly workspaces: readonly WorkspaceMaterializationReceipt[];
+}
+
+export interface MaterializeSnapshotResult {
+  readonly derivedPath: string;
+  readonly derivedSha256: string;
+  readonly prefix12: string;
+  readonly resolvedWorkspaces: readonly string[];
+  readonly receipt: DerivedSnapshotReceipt;
+}
+
+export async function materializeDerivedSnapshot(input: Readonly<{
+  readonly boundOutDir: string;
+  readonly source: OpenAdmittedRegularFile;
+  readonly requestedWorkspaceIds: readonly (string | undefined)[];
+}>): Promise<MaterializeSnapshotResult> {
+  const prefix12 = input.source.sha256.slice(0, 12);
+  const derivedDir = join(input.boundOutDir, "snapshots", prefix12);
+  ensureContainedPhysicalDirectory(input.boundOutDir, derivedDir, "derived snapshot directory", false);
+  const derivedPath = join(derivedDir, "source-index.sqlite");
+  assertDerivedSqliteTargetClean(derivedPath);
+  copyFromOpenAdmittedFile(input.source, derivedPath, "snapshot_path");
+  if (!isKernelPhysicalNamedPath(derivedPath) || !isKernelContainedPath(input.boundOutDir, derivedPath)) {
+    throw new AlayaError("CONFLICT", `refusing uncontained derived snapshot copy: ${derivedPath}`);
+  }
+
+  const database = initDatabase({ filename: derivedPath });
+  let workspaceReceipts: WorkspaceMaterializationReceipt[] = [];
+  let resolvedWorkspaces: string[] = [];
+  try {
+    resolvedWorkspaces = resolveSnapshotWorkspaces(database, input.requestedWorkspaceIds);
+    workspaceReceipts = await materializeWorkspacesOnDb(database, resolvedWorkspaces);
+    checkpointAndSealSqlite(database);
+  } finally {
+    database.close({ optimize: false });
+    closeCachedDatabase(derivedPath);
+  }
+
+  assertQuiescentMainDb(derivedPath);
+  chmodSync(derivedPath, 0o600);
+  const derivedSha256 = hashFinalizedSqlite(derivedPath);
+  const before = sumCounts(workspaceReceipts.map((entry) => entry.before));
+  const after = sumCounts(workspaceReceipts.map((entry) => entry.after));
+  return {
+    derivedPath,
+    derivedSha256,
+    prefix12,
+    resolvedWorkspaces,
+    receipt: {
+      source_snapshot_path: input.source.realPath,
+      source_sha256: input.source.sha256,
+      derived_snapshot_path: derivedPath,
+      derived_sha256: derivedSha256,
+      workspace_ids: resolvedWorkspaces,
+      before,
+      after,
+      workspaces: workspaceReceipts
+    }
+  };
+}
+
+function assertDerivedSqliteTargetClean(derivedPath: string): void {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const candidate = `${derivedPath}${suffix}`;
+    assertNotHeldOut(candidate);
+    assertNoSymlinkOrHardLinkTarget(candidate, `derived snapshot${suffix}`);
+  }
+  assertNotHeldOut(dirname(derivedPath));
+}
+
+function resolveSnapshotWorkspaces(
+  database: StorageDatabase,
+  requested: readonly (string | undefined)[]
+): string[] {
+  const unique = new Set<string>();
+  let fallbackWorkspace: string | undefined;
+  for (const ws of requested) {
+    if (ws !== undefined) {
+      unique.add(ws);
+      continue;
+    }
+    fallbackWorkspace ??= readSingleWorkspaceId(database);
+    unique.add(fallbackWorkspace);
+  }
+  return [...unique].sort((left, right) => left.localeCompare(right));
+}
+
+function readSingleWorkspaceId(database: StorageDatabase): string {
+  const rows = database.connection.prepare(
+    "SELECT workspace_id FROM workspaces ORDER BY workspace_id ASC"
+  ).all() as Array<{ readonly workspace_id: string }>;
+  if (rows.length !== 1 || rows[0] === undefined) {
+    throw new AlayaError(
+      "VALIDATION",
+      `snapshot must have a unique workspace_id when manifest omits workspace_id (found ${rows.length})`
+    );
+  }
+  return rows[0].workspace_id;
+}
+
+async function materializeWorkspacesOnDb(
+  database: StorageDatabase,
+  workspaceIds: readonly string[]
+): Promise<WorkspaceMaterializationReceipt[]> {
+  const asOf = resolveDeterministicSnapshotAsOf(database);
+  const eventLogRepo = new SqliteEventLogRepo(database);
+  const eventPublisher = new EventPublisher({
+    eventLogRepo,
+    runtimeNotifier: { notify: async () => undefined, notifyEntry: async () => undefined },
+    runHotStateService: { apply: () => undefined }
+  });
+  const assertionService = new RelationAssertionService({
+    repo: new SqliteRelationAssertionRepo(database),
+    eventHistory: eventLogRepo,
+    eventPublisher,
+    now: () => asOf
+  });
+
+  const receipts: WorkspaceMaterializationReceipt[] = [];
+  for (const workspaceId of workspaceIds) {
+    const before = readWorkspaceCounts(database, workspaceId);
+    await admitStatementSessionStructuralRelations({
+      database,
+      assertionService,
+      workspaceId,
+      causedBy: "preproduce_manifest_backfill",
+      useSourceRecordedTime: true
+    });
+    const after = readWorkspaceCounts(database, workspaceId);
+    receipts.push({ workspace_id: workspaceId, before, after });
+  }
+  return receipts;
+}
+
+function readWorkspaceCounts(database: StorageDatabase, workspaceId: string): SnapshotRelationCounts {
+  const assertions = database.connection.prepare(
+    "SELECT COUNT(*) AS n FROM relation_assertions WHERE workspace_id = ?"
+  ).get(workspaceId) as { readonly n: number };
+  const evidence = database.connection.prepare(
+    `SELECT COUNT(*) AS n
+     FROM relation_assertion_evidence e
+     JOIN relation_assertions a ON a.assertion_id = e.assertion_id
+     WHERE a.workspace_id = ?`
+  ).get(workspaceId) as { readonly n: number };
+  const statements = database.connection.prepare(
+    "SELECT COUNT(*) AS n FROM source_statement_artifacts WHERE workspace_id = ?"
+  ).get(workspaceId) as { readonly n: number };
+  return {
+    relation_assertions: assertions.n,
+    relation_assertion_evidence: evidence.n,
+    source_statement_artifacts: statements.n
+  };
+}
+
+function resolveDeterministicSnapshotAsOf(database: StorageDatabase): string {
+  const candidates: string[] = [];
+  const stateRow = database.connection.prepare(
+    "SELECT active_as_of FROM temporal_schema_state WHERE state_id = 1"
+  ).get() as { readonly active_as_of: string | null } | undefined;
+  if (typeof stateRow?.active_as_of === "string" && stateRow.active_as_of.length > 0) {
+    candidates.push(stateRow.active_as_of);
+  }
+  const sourceRow = database.connection.prepare(
+    "SELECT MAX(event_time) AS max_event_time, MAX(recorded_at) AS max_recorded_at FROM source_records"
+  ).get() as { readonly max_event_time: string | null; readonly max_recorded_at: string | null } | undefined;
+  if (typeof sourceRow?.max_event_time === "string" && sourceRow.max_event_time.length > 0) {
+    candidates.push(sourceRow.max_event_time);
+  }
+  if (typeof sourceRow?.max_recorded_at === "string" && sourceRow.max_recorded_at.length > 0) {
+    candidates.push(sourceRow.max_recorded_at);
+  }
+  if (candidates.length === 0) return new Date().toISOString();
+  return candidates.reduce((best, current) =>
+    compareUtcInstants(current, best) === 1 ? current : best
+  );
+}
+
+function checkpointAndSealSqlite(database: StorageDatabase): void {
+  const [checkpoint] = database.connection.pragma("wal_checkpoint(TRUNCATE)") as Array<{
+    readonly busy: number;
+    readonly log: number;
+    readonly checkpointed: number;
+  }>;
+  if (checkpoint === undefined || checkpoint.busy !== 0 || checkpoint.log !== checkpoint.checkpointed) {
+    const detail = checkpoint === undefined
+      ? "missing checkpoint status"
+      : `busy=${checkpoint.busy} log=${checkpoint.log} checkpointed=${checkpoint.checkpointed}`;
+    throw new AlayaError("CONFLICT", `incomplete WAL checkpoint for derived snapshot: ${detail}`);
+  }
+  database.connection.pragma("journal_mode = DELETE");
+}
+
+function hashFinalizedSqlite(derivedPath: string): string {
+  const opened = openAndHashAdmittedRegularFile(derivedPath, "derived snapshot");
+  closeSync(opened.fd);
+  return opened.sha256;
+}
+
+function sumCounts(list: readonly SnapshotRelationCounts[]): SnapshotRelationCounts {
+  let relationAssertions = 0;
+  let relationEvidence = 0;
+  let statements = 0;
+  for (const item of list) {
+    relationAssertions += item.relation_assertions;
+    relationEvidence += item.relation_assertion_evidence;
+    statements += item.source_statement_artifacts;
+  }
+  return {
+    relation_assertions: relationAssertions,
+    relation_assertion_evidence: relationEvidence,
+    source_statement_artifacts: statements
+  };
+}
