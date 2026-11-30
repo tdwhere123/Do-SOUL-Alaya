@@ -122,12 +122,31 @@ function appearsInQuestionSurface(name: string, question: string): boolean {
 
 function recognizedHolderAppearsInQuestion(holder: string, question: string): boolean {
   if (appearsInQuestionSurface(holder, question)) return true;
-  const normHolder = holder.normalize("NFKC");
-  const hRaw = ftsSurfaceTokens(normHolder);
-  for (let p = 1; p < hRaw.length; p += 1) {
-    const prefixText = normHolder.slice(hRaw[0]!.start, hRaw[p - 1]!.end);
-    if (matchesHolderIdentity(prefixText, holder) && appearsInQuestionSurface(prefixText, question)) {
-      return true;
+  const maxLen = normTokenList(holder).length;
+  if (maxLen === 0) return false;
+  const rawQ = question.normalize("NFKC");
+  const rawQTokens = ftsSurfaceTokens(rawQ);
+  const questionIsAllLower = rawQ === rawQ.toLowerCase();
+  for (let k = 0; k < rawQTokens.length; k += 1) {
+    for (let len = 1; len <= Math.min(maxLen, rawQTokens.length - k); len += 1) {
+      const t = rawQTokens[k + len - 1]!;
+      const tFold = t.text.toLowerCase().replace(/\u03c2/gu, "\u03c3");
+      if (
+        [...tFold].length === 1 &&
+        ALPHA_TOKEN_RE.test(tFold) &&
+        !HAN_CHAR_RE.test(tFold) &&
+        tFold.toUpperCase() !== tFold.toLowerCase() &&
+        !questionIsAllLower &&
+        t.text === t.text.toLowerCase() &&
+        rawQ[t.end] !== "."
+      ) {
+        break;
+      }
+      if (len >= 2 && !NAME_CONNECTOR_RE.test(rawQ.slice(rawQTokens[k + len - 2]!.end, t.start))) {
+        break;
+      }
+      const spanText = rawQ.slice(rawQTokens[k]!.start, t.end);
+      if (matchesHolderIdentity(spanText, holder)) return true;
     }
   }
   return false;
