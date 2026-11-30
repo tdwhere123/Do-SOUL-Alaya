@@ -21,9 +21,9 @@ import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-se
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
-const TOP_TIER_ANCHOR_PASSAGES = 12;
-const MAX_DISTILLED_UNION_PASSAGES = 20;
-const MAX_DISTILLED_UNION_CHARS = 24_000;
+const TOP_TIER_ANCHOR_PASSAGES = 8;
+const MAX_DISTILLED_UNION_PASSAGES = 22;
+const MAX_DISTILLED_UNION_CHARS = 26_000;
 const MAX_BRIDGE_QUERIES = 3;
 const MAX_DIRECTORY_LABELS = 4;
 const MAX_SPAN_MENU = 24;
@@ -387,9 +387,9 @@ function mergeTopAnchorsWithMapHits(
   const kept = new Set<QaDeliveredCandidate>();
   const out: QaDeliveredCandidate[] = [];
   let chars = 0;
-  for (const cand of [...convergedCandidates, ...allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES)]) {
+  for (const cand of [...allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES), ...convergedCandidates]) {
     if (kept.has(cand)) continue;
-    if (out.length >= MAX_DISTILLED_UNION_PASSAGES || (out.length >= convergedCandidates.length && chars + cand.content.length > MAX_DISTILLED_UNION_CHARS)) {
+    if (out.length >= MAX_DISTILLED_UNION_PASSAGES || (out.length >= TOP_TIER_ANCHOR_PASSAGES && chars + cand.content.length > MAX_DISTILLED_UNION_CHARS)) {
       continue;
     }
     kept.add(cand); out.push(cand); chars += cand.content.length;
