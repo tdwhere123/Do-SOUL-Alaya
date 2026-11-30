@@ -29,11 +29,17 @@ export interface PublicQaAcquisitionStats {
   readonly shortTurnExpansions: number;
 }
 
+export type OpenedSlotCoverage = Readonly<{
+  completeFromZero: boolean;
+  intervals: readonly { start: number; end: number }[];
+}>;
+
 export interface PublicQaAcquisitionResult {
   readonly finalRecall: unknown;
   readonly pointerResponses: readonly unknown[];
   readonly openedSlotKeys: ReadonlySet<string>;
   readonly openedSlotRootIds: ReadonlyMap<string, string>;
+  readonly openedSlotCoverage: ReadonlyMap<string, OpenedSlotCoverage>;
   readonly stats: PublicQaAcquisitionStats;
 }
 
@@ -71,6 +77,34 @@ function validLabel(value: unknown): string | undefined {
   return typeof value === "string" && RECALL_LABEL_RE.test(value) ? value : undefined;
 }
 
+function continuationStartOffset(row: Record<string, unknown>, preferZeroStartUnderBytes: number): number | undefined {
+  const openAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0
+    ? row.open_at
+    : undefined;
+  const coverage = asPublicRecord(row.coverage);
+  const nextOffset = typeof coverage?.next_offset === "number" && Number.isSafeInteger(coverage.next_offset) && coverage.next_offset >= 0
+    ? coverage.next_offset
+    : undefined;
+  const targetSpan = asPublicRecord(asPublicRecord(row.target)?.span);
+  const fallbackOffset = row.payload_available === false
+    ? 0
+    : nextOffset !== undefined && (coverage?.more_after === true || nextOffset === 0)
+      ? nextOffset
+      : targetSpan?.content_complete === false && typeof targetSpan.content_end === "number" && Number.isSafeInteger(targetSpan.content_end) && targetSpan.content_end >= 0
+        ? targetSpan.content_end
+        : undefined;
+  const firstFrag = Array.isArray(row.fragments) ? asPublicRecord(row.fragments[0]) : undefined;
+  const firstFragStart = typeof firstFrag?.start_byte === "number" && Number.isSafeInteger(firstFrag.start_byte) && firstFrag.start_byte > 0
+    ? firstFrag.start_byte
+    : undefined;
+  if (openAt === undefined && fallbackOffset === undefined) {
+    return firstFragStart !== undefined && firstFragStart > 0 ? 0 : undefined;
+  }
+  const rawOffset = openAt ?? fallbackOffset;
+  if (rawOffset === undefined || !Number.isSafeInteger(rawOffset) || rawOffset < 0) return undefined;
+  return preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset;
+}
+
 function collectIncompleteContinuations(
   rows: readonly Record<string, unknown>[],
   deliveryId: string,
@@ -81,26 +115,10 @@ function collectIncompleteContinuations(
   for (const [index, row] of rows.entries()) {
     const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
     if (usedLabels.has(label)) continue;
-    const openAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0
-      ? row.open_at
-      : undefined;
-    const coverage = asPublicRecord(row.coverage);
-    const targetSpan = asPublicRecord(asPublicRecord(row.target)?.span);
-    const fallbackOffset = row.payload_available === false
-      ? 0
-      : coverage?.more_after === true && typeof coverage.next_offset === "number"
-        ? coverage.next_offset
-        : targetSpan?.content_complete === false && typeof targetSpan.content_end === "number"
-          ? targetSpan.content_end
-          : undefined;
-    const firstFrag = Array.isArray(row.fragments) ? asPublicRecord(row.fragments[0]) : undefined;
-    const firstFragStart = typeof firstFrag?.start_byte === "number" && Number.isSafeInteger(firstFrag.start_byte) && firstFrag.start_byte > 0
-      ? firstFrag.start_byte
-      : undefined;
-    const rawOffset = openAt ?? fallbackOffset ?? firstFragStart;
-    if (rawOffset === undefined || !Number.isSafeInteger(rawOffset) || rawOffset < 0) continue;
-    const startOffset = preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset;
-    candidates.push({ label, startOffset, hasOpenAt: openAt !== undefined, rank: index });
+    const startOffset = continuationStartOffset(row, preferZeroStartUnderBytes);
+    if (startOffset === undefined) continue;
+    const hasOpenAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0;
+    candidates.push({ label, startOffset, hasOpenAt, rank: index });
   }
   candidates.sort((a, b) => Number(b.hasOpenAt) - Number(a.hasOpenAt) || a.rank - b.rank);
   const out: PlannedOpenPointerCall[] = [];
@@ -237,6 +255,7 @@ export async function acquirePublicQaPassages(
   const pointerResponses: unknown[] = [];
   const openedSlotKeys = new Set<string>();
   const openedSlotRootIds = new Map<string, string>();
+  const openedSlotCoverage = new Map<string, OpenedSlotCoverage>();
   let openPointerFailures = 0;
   let incompleteContinuations = 0;
   let directoryOpens = 0;
@@ -245,7 +264,7 @@ export async function acquirePublicQaPassages(
     try {
       const response = await input.runOpenPointer!(step.args);
       pointerResponses.push(response);
-      recordOpenedPointerSlot(step.args, response, openedSlotKeys, openedSlotRootIds);
+      recordOpenedPointerSlot(step.args, response, openedSlotKeys, openedSlotRootIds, openedSlotCoverage);
       if (step.kind === "continue_incomplete") incompleteContinuations += 1;
       else if (step.kind === "open_directory") directoryOpens += 1;
       else shortTurnExpansions += 1;
@@ -258,6 +277,7 @@ export async function acquirePublicQaPassages(
     pointerResponses,
     openedSlotKeys,
     openedSlotRootIds,
+    openedSlotCoverage,
     stats: {
       openPointerAttempts: planned.length,
       openPointerCalls: pointerResponses.length,
@@ -273,7 +293,8 @@ function recordOpenedPointerSlot(
   args: Record<string, unknown>,
   response: unknown,
   openedSlotKeys: Set<string>,
-  openedSlotRootIds: Map<string, string>
+  openedSlotRootIds: Map<string, string>,
+  openedSlotCoverage: Map<string, OpenedSlotCoverage>
 ): void {
   const deliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
   const label = typeof args.label === "string" ? args.label : undefined;
@@ -283,7 +304,14 @@ function recordOpenedPointerSlot(
   const rootId = asPublicRecord(asPublicRecord(response)?.target)?.root_id ?? asPublicRecord(primaryRow?.target)?.root_id;
   if (typeof rootId === "string" && rootId.length > 0) openedSlotRootIds.set(slotKey, rootId);
   const startOffset = typeof args.start_offset === "number" ? args.start_offset : 0;
-  if (startOffset === 0 && typeof rootId === "string" && rootId.length > 0 && primaryRow?.payload_available === true) {
-    openedSlotKeys.add(slotKey);
-  }
+  if (startOffset !== 0 || typeof rootId !== "string" || rootId.length === 0 || primaryRow?.payload_available !== true) return;
+  const span = asPublicRecord(asPublicRecord(primaryRow.target)?.span) ?? asPublicRecord(asPublicRecord(asPublicRecord(response)?.content)?.span);
+  const start = typeof span?.content_start === "number" && Number.isSafeInteger(span.content_start) && span.content_start >= 0 ? span.content_start : undefined;
+  const end = typeof span?.content_end === "number" && Number.isSafeInteger(span.content_end) && start !== undefined && span.content_end >= start ? span.content_end : undefined;
+  const completeFromZero = span?.content_complete === true && start === 0;
+  openedSlotCoverage.set(slotKey, {
+    completeFromZero,
+    intervals: start !== undefined && end !== undefined && end > start ? [{ start, end }] : []
+  });
+  if (completeFromZero) openedSlotKeys.add(slotKey);
 }

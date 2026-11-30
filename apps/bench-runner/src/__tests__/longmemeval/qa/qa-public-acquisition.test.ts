@@ -230,6 +230,10 @@ describe("qa-public-acquisition", () => {
       })
     });
     expect([...acquired.openedSlotKeys]).toEqual(["del-mid:R04"]);
+    expect(acquired.openedSlotCoverage.get("del-mid:R04")).toEqual({
+      completeFromZero: true,
+      intervals: [{ start: 0, end: 48 }]
+    });
     expect(acquired.openedSlotRootIds.get("del-mid:R04")).toBe("sha256:opened-root");
 
     const emptyOpened = await acquirePublicQaPassages({
@@ -249,6 +253,73 @@ describe("qa-public-acquisition", () => {
       })
     });
     expect([...emptyOpened.openedSlotKeys]).toEqual([]);
+    expect(emptyOpened.openedSlotCoverage.get("del-mid:R04")).toBeUndefined();
     expect(emptyOpened.openedSlotRootIds.get("del-mid:R04")).toBe("sha256:opened-root");
+  });
+
+  it("seeks byte 0 when coverage next_offset is 0 even if the first fragment starts above 18432", () => {
+    const recall = {
+      response_view: "passage",
+      delivery_id: "del-prefix",
+      items: [
+        {
+          kind: "source_passage",
+          label: "R04",
+          payload_available: true,
+          fragments: [{ start_byte: 25_000, end_byte: 25_120, text: "x".repeat(120) }],
+          coverage: { more_after: false, next_offset: 0 }
+        }
+      ]
+    };
+    const planned = planDeterministicOpenPointers(recall, "Who spoke first in this turn?", 8, [], 18_432);
+    expect(planned).toEqual([
+      {
+        kind: "continue_incomplete",
+        args: { delivery_id: "del-prefix", label: "R04", start_offset: 0, byte_budget: 24_576, adjacent_turns: 2 }
+      }
+    ]);
+    const missingPrefixOnly = {
+      ...recall,
+      items: [{ ...recall.items[0], coverage: { more_after: false, next_offset: null } }]
+    };
+    expect(planDeterministicOpenPointers(missingPrefixOnly, "Who spoke first in this turn?", 8, [], 18_432)[0]?.args.start_offset).toBe(0);
+    expect(planDeterministicOpenPointers(missingPrefixOnly, "Who spoke first in this turn?")[0]?.args.start_offset).toBe(0);
+  });
+
+  it("records partial byte-zero open coverage without marking the slot completeFromZero", async () => {
+    const acquired = await acquirePublicQaPassages({
+      question: "Who spoke first in this turn?",
+      initialRecall: {
+        response_view: "passage",
+        delivery_id: "del",
+        items: [{
+          kind: "source_passage",
+          label: "R04",
+          payload_available: true,
+          fragments: [{ start_byte: 180, end_byte: 420, text: "c".repeat(240) }],
+          coverage: { more_after: false, next_offset: 0 }
+        }]
+      },
+      preferZeroStartUnderBytes: 18_432,
+      runOpenPointer: async () => ({
+        object_kind: "source_evidence",
+        target: {
+          kind: "source_evidence",
+          root_kind: "source_record",
+          root_id: "sha256:opened-root",
+          source_version: "v1",
+          content_digest: `sha256:${"c".repeat(64)}`
+        },
+        content: {
+          content: "opened prefix body",
+          span: { content_start: 0, content_end: 24_576, content_complete: false }
+        }
+      })
+    });
+    expect([...acquired.openedSlotKeys]).toEqual([]);
+    expect(acquired.openedSlotCoverage.get("del:R04")).toEqual({
+      completeFromZero: false,
+      intervals: [{ start: 0, end: 24_576 }]
+    });
   });
 });

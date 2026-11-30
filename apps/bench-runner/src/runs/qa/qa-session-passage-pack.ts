@@ -3,7 +3,7 @@ import {
   normalizeObservationInstantToUtc, sourceDisclosure, type PhysicalByteInterval, type SourceDisclosure
 } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
-import { asPublicRecord, collectResponseRows, sourceTargetOf, toQaPublicPassage, verifiableRowIntervals } from "./qa-public-recall.js";
+import { asPublicRecord, collectResponseRows, extractVerifiableRowFragments, sourceTargetOf, toQaPublicPassage, verifiableRowIntervals } from "./qa-public-recall.js";
 
 const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
@@ -13,13 +13,11 @@ const MAX_PACKED_PASSAGES = 144;
 const COMPACT_TRIGGER_CHARS = 2_800, COMPACT_HEAD_CHARS = 1_800, COMPACT_TAIL_CHARS = 650;
 const USER_TURN_VERBATIM_LIMIT = 2_400, USER_TURN_HEAD_CHARS = 1_600, USER_TURN_TAIL_CHARS = 550;
 const ASSISTANT_TURN_VERBATIM_LIMIT = 2_600, ASSISTANT_TURN_HEAD_CHARS = 1_750, ASSISTANT_TURN_TAIL_CHARS = 550;
-
 export interface QaPublicPassage extends QaDeliveredCandidate {
   readonly source_time?: { readonly kind: "known"; readonly at: string } | { readonly kind: "unknown"; readonly reason: string };
   readonly source_disclosure?: unknown;
   readonly recorded_at?: string | null;
 }
-
 export interface PackDeliveredPassagesInput {
   readonly finalRecall: unknown;
   readonly initialRecall?: unknown;
@@ -28,17 +26,16 @@ export interface PackDeliveredPassagesInput {
   readonly fallbackAccumulated?: readonly unknown[];
   readonly admittedRootIds?: ReadonlySet<string>;
   readonly openedSlotKeys?: ReadonlySet<string>;
+  readonly openedSlotCoverage?: ReadonlyMap<string, Readonly<{ completeFromZero: boolean; intervals: readonly { start: number; end: number }[] }>>;
   readonly workspaceId?: string;
   readonly maxPackedPassages?: number;
   readonly passageCharBudget?: number;
 }
-
 export interface PackedDeliveredPassages {
   readonly passages: QaDeliveredCandidate[];
   readonly deliveredIntervals: PhysicalByteInterval[];
   readonly tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>;
 }
-
 export function formatIsoWithUtcWeekday(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
@@ -46,12 +43,9 @@ export function formatIsoWithUtcWeekday(raw: string | undefined): string | undef
   const utc = normalizeObservationInstantToUtc(trimmed);
   if (utc === undefined) return raw;
   const datePart = utc.slice(0, 10);
-  const weekday = UTC_WEEKDAYS[
-    new Date(Date.UTC(Number(datePart.slice(0, 4)), Number(datePart.slice(5, 7)) - 1, Number(datePart.slice(8, 10)))).getUTCDay()
-  ];
+  const weekday = UTC_WEEKDAYS[new Date(Date.UTC(+datePart.slice(0, 4), +datePart.slice(5, 7) - 1, +datePart.slice(8, 10))).getUTCDay()];
   return weekday === undefined ? raw : `${raw} (${datePart} ${weekday})`;
 }
-
 export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[]): QaDeliveredCandidate[] {
   const decodedDisclosures = decodePageDisclosures(delivered);
   return delivered.map((candidate, index) => {
@@ -67,7 +61,6 @@ export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[])
     };
   });
 }
-
 interface NormalizedResponseRow {
   readonly candidate: QaDeliveredCandidate;
   readonly row: Record<string, unknown>;
@@ -75,7 +68,6 @@ interface NormalizedResponseRow {
   readonly rootId: string | undefined;
   readonly intervals: readonly { start: number; end: number }[];
 }
-
 interface StagedPassageEntry {
   readonly candidate: QaDeliveredCandidate;
   readonly rootId: string | undefined;
@@ -85,7 +77,6 @@ interface StagedPassageEntry {
   readonly sessionPrefix: string | undefined;
   readonly turnIndex: number | undefined;
 }
-
 export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput): PackedDeliveredPassages {
   const hasRoundBreakdown = input.initialRecall !== undefined ||
     (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
@@ -105,24 +96,28 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
     : compactLowerTierDistractors(basePassages, tierByObjectId, input.passageCharBudget);
   return { passages, deliveredIntervals, tierByObjectId };
 }
-
 function sameTurnOrDate(a: StagedPassageEntry, b: StagedPassageEntry): boolean {
   if (a.rootId !== undefined && b.rootId === undefined) return false;
   if (a.rootId !== undefined && b.rootId !== undefined) return a.rootId === b.rootId;
   if (a.sessionPrefix !== undefined && b.sessionPrefix !== undefined && a.turnIndex !== undefined && b.turnIndex !== undefined) {
     return a.sessionPrefix === b.sessionPrefix && a.turnIndex === b.turnIndex;
   }
+  if (a.sessionPrefix !== undefined && b.sessionPrefix !== undefined && a.sessionPrefix !== b.sessionPrefix) return false;
+  const speakerOf = (e: StagedPassageEntry): string | undefined =>
+    e.candidate.speaker?.trim().toLowerCase() ||
+    /^(?:User:\s*)?([A-Za-z][A-Za-z0-9 _-]{0,30}):\s/u.exec(e.candidate.content)?.[1]?.trim().toLowerCase() ||
+    undefined;
+  const speakerA = speakerOf(a), speakerB = speakerOf(b);
+  if (speakerA !== undefined && speakerB !== undefined && speakerA !== speakerB) return false;
   const dayA = /\d{4}-\d{2}-\d{2}/u.exec(a.candidate.eventDate ?? "")?.[0];
   const dayB = /\d{4}-\d{2}-\d{2}/u.exec(b.candidate.eventDate ?? "")?.[0];
   return dayA !== undefined && dayA === dayB;
 }
-
 function isPassageTextSubsumed(shorter: string, longer: string): boolean {
   if (longer.includes(shorter)) return true;
   const parts = shorter.split("\n").map((s) => s.trim()).filter((s) => s.length > 0);
   return parts.length >= 2 && parts.every((part) => longer.includes(part));
 }
-
 function deduplicateContainedPassages(entries: readonly StagedPassageEntry[]): StagedPassageEntry[] {
   const trimmed = entries.map((entry) => entry.candidate.content.trim());
   const tiers: Array<0 | 1 | 2> = entries.map((entry) => entry.tier);
@@ -148,7 +143,6 @@ function deduplicateContainedPassages(entries: readonly StagedPassageEntry[]): S
   }
   return entries.flatMap((entry, idx) => (dropped[idx] ? [] : [{ ...entry, tier: tiers[idx]! }]));
 }
-
 function boundOrderedPassages(ordered: readonly StagedPassageEntry[], maxCount: number): StagedPassageEntry[] {
   if (ordered.length <= maxCount) return [...ordered];
   const protectedPrefixes = new Set(ordered.flatMap((e) => (e.tier === 0 && e.sessionPrefix !== undefined ? [e.sessionPrefix] : [])));
@@ -162,7 +156,6 @@ function boundOrderedPassages(ordered: readonly StagedPassageEntry[], maxCount: 
   }
   return ordered.filter((_, idx) => !dropped.has(idx));
 }
-
 function stagePassagesForPacking(
   input: PackDeliveredPassagesInput,
   hasRoundBreakdown: boolean
@@ -182,8 +175,8 @@ function stagePassagesForPacking(
   const isAdmittedRow = (item: NormalizedResponseRow): boolean =>
     input.admittedRootIds !== undefined &&
     ((item.rootId !== undefined && input.admittedRootIds.has(item.rootId)) || input.admittedRootIds.has(item.candidate.objectId));
-  const acceptEntry = (item: NormalizedResponseRow, baseTier: 1 | 2): boolean => {
-    if (item.rootId === undefined && input.openedSlotKeys?.has(item.candidate.objectId) === true) return false;
+  const acceptEntry = (raw: NormalizedResponseRow, baseTier: 1 | 2): boolean => {
+    const item = trimUnpinnedOpenedCoverage(raw, input); if (item === undefined) return false;
     const { candidate, target, rootId, intervals } = item;
     if (rootId !== undefined && intervals.length > 0) {
       const covered = coveredByRoot.get(rootId) ?? [];
@@ -242,7 +235,6 @@ function stagePassagesForPacking(
   }
   return { staged, deliveredIntervals };
 }
-
 function compactMultiTurnSegments(content: string, compactLongUser: boolean): string | undefined {
   const segments = content.split(SPEAKER_TURN_SPLIT_RE);
   if (segments.length < 2) return undefined;
@@ -254,13 +246,11 @@ function compactMultiTurnSegments(content: string, compactLongUser: boolean): st
     return segment.length > ASSISTANT_TURN_VERBATIM_LIMIT ? `${segment.slice(0, ASSISTANT_TURN_HEAD_CHARS)}\n[...]\n${segment.slice(-ASSISTANT_TURN_TAIL_CHARS)}` : segment;
   }).join("");
 }
-
 function compactPassageContent(content: string): string {
   const multiTurn = compactMultiTurnSegments(content, true);
   if (multiTurn !== undefined) return multiTurn;
   return `${content.slice(0, COMPACT_HEAD_CHARS)}\n[...]\n${content.slice(-COMPACT_TAIL_CHARS)}`;
 }
-
 export function compactLowerTierDistractors(
   passages: readonly QaDeliveredCandidate[], tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>, passageCharBudget: number
 ): QaDeliveredCandidate[] {
@@ -293,7 +283,6 @@ export function compactLowerTierDistractors(
   }
   return result;
 }
-
 function normalizeOneResponse(response: unknown, sessionByRootId: Map<string, string>): NormalizedResponseRow[] {
   const rows = collectResponseRows(response);
   if (rows.length === 0) return [];
@@ -313,7 +302,6 @@ function normalizeOneResponse(response: unknown, sessionByRootId: Map<string, st
   inferAdjacentRowSessions(rows, out, sessionByRootId);
   return out;
 }
-
 function assignPointerComponentSessions(
   pointerGroups: readonly (readonly NormalizedResponseRow[])[],
   sessionByRootId: Map<string, string>
@@ -360,7 +348,6 @@ function assignPointerComponentSessions(
     }
   }
 }
-
 function inferAdjacentRowSessions(
   rows: readonly Record<string, unknown>[],
   normalizedRows: readonly NormalizedResponseRow[],
@@ -380,7 +367,6 @@ function inferAdjacentRowSessions(
     }
   }
 }
-
 function enrichCandidateSession(
   candidate: QaDeliveredCandidate,
   rootId: string | undefined,
@@ -392,7 +378,6 @@ function enrichCandidateSession(
   if (rootId !== undefined && SESSION_TURN_RE.test(rootId)) return { ...candidate, sessionId: rootId };
   return candidate;
 }
-
 function parseSessionTurn(value: string | null | undefined): { readonly prefix: string; readonly turnIndex: number } | undefined {
   if (typeof value !== "string") return undefined;
   const match = SESSION_TURN_RE.exec(value);
@@ -400,7 +385,6 @@ function parseSessionTurn(value: string | null | undefined): { readonly prefix: 
   const turnIndex = Number(match[2]);
   return Number.isSafeInteger(turnIndex) ? { prefix: match[1]!, turnIndex } : undefined;
 }
-
 function orderBySessionGroups(entries: readonly StagedPassageEntry[]): StagedPassageEntry[] {
   const groups = new Map<string, { bestTier: 0 | 1 | 2; bestOrder: number; items: StagedPassageEntry[]; isSession: boolean }>();
   for (const entry of entries) {
@@ -427,7 +411,6 @@ function orderBySessionGroups(entries: readonly StagedPassageEntry[]): StagedPas
   }
   return out;
 }
-
 function recordDeliveredIntervals(
   out: PhysicalByteInterval[], target: Record<string, unknown> | undefined, rootId: string,
   intervals: readonly { start: number; end: number }[], fallbackWorkspaceId: string | undefined
@@ -441,7 +424,6 @@ function recordDeliveredIntervals(
     out.push({ ...(workspaceId === undefined ? {} : { workspace_id: workspaceId }), root_id: rootId, source_version: sourceVersion, content_digest: contentDigest, start_byte: iv.start, end_byte: iv.end });
   }
 }
-
 function decodePageDisclosures(delivered: readonly QaPublicPassage[]): (SourceDisclosure | undefined)[] {
   let anchor: SourceDisclosure | undefined;
   return delivered.map((candidate) => {
@@ -457,9 +439,7 @@ function decodePageDisclosures(delivered: readonly QaPublicPassage[]): (SourceDi
     try { return decodePageSourceDisclosure(rawSlot as Parameters<typeof decodePageSourceDisclosure>[0], anchor); } catch { return undefined; }
   });
 }
-
 const knownTime = (value: string | undefined): string | undefined => value !== undefined && value.trim().length > 0 ? value : undefined;
-
 function resolveCandidateEventDate(candidate: QaPublicPassage, decodedDisclosure: SourceDisclosure | undefined): string | undefined {
   const fromEvent = knownTime(candidate.eventDate);
   if (fromEvent !== undefined) return fromEvent;
@@ -472,7 +452,6 @@ function resolveCandidateEventDate(candidate: QaPublicPassage, decodedDisclosure
   }
   return typeof candidate.recorded_at === "string" ? knownTime(candidate.recorded_at) : undefined;
 }
-
 function resolveCandidateSessionId(candidate: QaPublicPassage, decodedDisclosure: SourceDisclosure | undefined): string | null | undefined {
   if (typeof candidate.sessionId === "string" && candidate.sessionId.trim().length > 0) return candidate.sessionId.trim();
   if (decodedDisclosure !== undefined) {
@@ -481,7 +460,28 @@ function resolveCandidateSessionId(candidate: QaPublicPassage, decodedDisclosure
   }
   return candidate.sessionId;
 }
-
+function trimUnpinnedOpenedCoverage(
+  item: NormalizedResponseRow,
+  input: PackDeliveredPassagesInput
+): NormalizedResponseRow | undefined {
+  if (item.rootId !== undefined) return item;
+  const cov = input.openedSlotCoverage?.get(item.candidate.objectId);
+  if (cov === undefined) return input.openedSlotKeys?.has(item.candidate.objectId) === true ? undefined : item;
+  if (cov.completeFromZero) return undefined;
+  if (item.intervals.length === 0) return item;
+  const uncoveredIv = item.intervals.filter((iv) => !isIntervalCovered(cov.intervals, iv));
+  if (uncoveredIv.length === 0) return undefined;
+  if (uncoveredIv.length === item.intervals.length) return item;
+  const frags = extractVerifiableRowFragments(item.row).filter((frag) =>
+    !isIntervalCovered(cov.intervals, { start: frag.startByte, end: frag.endByte })
+  );
+  if (frags.length === 0) return { ...item, intervals: uncoveredIv };
+  return {
+    ...item,
+    intervals: frags.map((frag) => ({ start: frag.startByte, end: frag.endByte })),
+    candidate: { ...item.candidate, content: frags.map((frag) => frag.text).join("\n") }
+  };
+}
 const isIntervalCovered = (covered: readonly { start: number; end: number }[], iv: { start: number; end: number }): boolean =>
   covered.some((c) => c.start <= iv.start && iv.end <= c.end);
 

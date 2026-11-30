@@ -14,7 +14,7 @@ import {
 import type { QaChatFn } from "./qa-chat.js";
 import { convergeQaCandidates } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
-import { acquirePublicQaPassages, type PublicQaAcquisitionResult, type PublicQaAcquisitionStats } from "./qa-public-acquisition.js";
+import { acquirePublicQaPassages, type OpenedSlotCoverage, type PublicQaAcquisitionResult, type PublicQaAcquisitionStats } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
 
@@ -31,7 +31,6 @@ const MAX_SPAN_MENU = 24;
 const MAX_OPEN_POINTER_TOTAL = 14;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
 const CORPUS_DATE_SLACK_MS = 14 * 86_400_000;
-
 const COORDINATE_PLANNER_SYSTEM = [
   "Plan bounded public memory navigation for Question given Current date, Initial snippets, and Directory lines.",
   "Return ONE JSON object only with this exact schema:",
@@ -41,7 +40,6 @@ const COORDINATE_PLANNER_SYSTEM = [
   "3. directory_labels (0..4 labels like R25 or R06): Select Directory labels not yet in pool, or Initial snippet labels whose adjacent turns in the same session likely contain the missing detail.",
   "4. evidence_conditions (0..2 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 short anchor words."
 ].join("\n");
-
 const PROPOSAL_GROUNDING_SYSTEM = [
   "Select candidate span handles [C01..Ck] that mention candidate instances, facts, schedule slots, quantities, updates, or holder attributions relevant to Question.",
   "Return ONE JSON object only:",
@@ -359,14 +357,17 @@ async function acquireHybridPointers(input: Readonly<{
 }>): Promise<{
   readonly pointerResponses: unknown[]; readonly stats: PublicQaAcquisitionStats;
   readonly openedSlotKeys: ReadonlySet<string>; readonly openedSlotRootIds: ReadonlyMap<string, string>;
+  readonly openedSlotCoverage: ReadonlyMap<string, OpenedSlotCoverage>;
 }> {
   const openFullPointer = async (args: Record<string, unknown>) =>
     input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
   const openedSlotKeys = new Set<string>();
   const openedSlotRootIds = new Map<string, string>();
+  const openedSlotCoverage = new Map<string, OpenedSlotCoverage>();
   const mergeOpenedSlots = (acq: PublicQaAcquisitionResult): void => {
     for (const key of acq.openedSlotKeys) openedSlotKeys.add(key);
     for (const [key, rootId] of acq.openedSlotRootIds) openedSlotRootIds.set(key, rootId);
+    for (const [key, cov] of acq.openedSlotCoverage) openedSlotCoverage.set(key, cov);
   };
   const initialAcq = await acquirePublicQaPassages({
     question: input.question, initialRecall: input.initialRecall,
@@ -394,7 +395,7 @@ async function acquireHybridPointers(input: Readonly<{
     shortTurnExpansions += brAcq.stats.shortTurnExpansions;
   }
   return {
-    pointerResponses, openedSlotKeys, openedSlotRootIds,
+    pointerResponses, openedSlotKeys, openedSlotRootIds, openedSlotCoverage,
     stats: { openPointerAttempts, openPointerCalls, openPointerFailures, incompleteContinuations, directoryOpens, shortTurnExpansions }
   };
 }
@@ -476,7 +477,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds: collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds),
-    openedSlotKeys: pointerAcq.openedSlotKeys,
+    openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,
     ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
     maxPackedPassages: 56, passageCharBudget: 44_000
   });
