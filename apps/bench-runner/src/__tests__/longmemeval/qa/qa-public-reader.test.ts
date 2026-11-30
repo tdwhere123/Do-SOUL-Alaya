@@ -2166,6 +2166,26 @@ describe("chunked map-reduce reader", () => {
         "Did Marco play the lead in ‘Love and War’?"
       )
     ).toBe("No — Elena (played the lead in ‘Love and War’).");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ ...fakePolarCheck[0], queried_premise: "bought ‘A Writer’s Room’" }],
+          must_abstain: true,
+          final_answer: "Elena bought it."
+        }),
+        "Did Marco buy ‘A Writer’s Room in Paris’?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ ...fakePolarCheck[0], queried_premise: "bought ‘A Writer’s Room in Paris’" }],
+          must_abstain: true,
+          final_answer: "Elena bought it."
+        }),
+        "Did Marco buy ‘A Writer’s Room in Paris’?"
+      )
+    ).toBe("No — Elena (bought ‘A Writer’s Room in Paris’).");
 
     // Script-proportion & language-marker selection prevents Han proper nouns from flipping English abstentions and handles Spanish/JA/ZH/record.question_language
     expect(
@@ -2388,6 +2408,26 @@ describe("chunked map-reduce reader", () => {
           final_answer: "Unknown"
         }),
         "Chi is coming?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Chi.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [],
+          must_abstain: true,
+          final_answer: "Unknown"
+        }),
+        "Chi left?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ queried_premise: "left", queried_person: "Chi", status: "unattested" }],
+          must_abstain: true,
+          final_answer: "Unknown"
+        }),
+        "Chi left?"
       )
     ).toBe("The provided memories do not contain sufficient information to answer this question for Chi.");
 

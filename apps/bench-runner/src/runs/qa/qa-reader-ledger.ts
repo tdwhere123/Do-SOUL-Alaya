@@ -204,7 +204,7 @@ function extractHolders(check: Record<string, unknown>, excludeUserAssistant: bo
   return out;
 }
 
-const QUOTED_SPAN_RE = /"[^"\r\n]{1,120}"|(?<!\p{L})'[^'\r\n]{1,120}'(?!\p{L})|\u201c[^\u201d\r\n]{1,120}\u201d|\u2018[^\u2019\r\n]{1,120}\u2019|«[^»\r\n]{1,120}»|「[^」\r\n]{1,120}」|『[^』\r\n]{1,120}』|《[^》\r\n]{1,120}》/gu;
+const QUOTED_SPAN_RE = /"[^"\r\n]{1,120}"|(?<!\p{L})'(?:[^'\r\n]|'(?=\p{L})){1,120}'(?!\p{L})|\u201c[^\u201d\r\n]{1,120}\u201d|\u2018(?:[^\u2018\u2019\r\n]|\u2019(?=\p{L})){1,120}\u2019(?!\p{L})|«[^»\r\n]{1,120}»|「[^」\r\n]{1,120}」|『[^』\r\n]{1,120}』|《[^》\r\n]{1,120}》/gu;
 
 function stripQuotedSpans(text: string): string {
   return text.replace(QUOTED_SPAN_RE, " ").replace(/\s+/gu, " ").trim();
@@ -337,16 +337,16 @@ const SUPPORTED_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "zh", "ja", "k
 const CJK_ABSTENTION_LANGS = new Set<AbstentionLang>(["zh", "ja", "ko"]);
 const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", "pt", "it"]);
 const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
-  ["es", /[¿¡]|(?<![\p{L}\p{N}_])por\s+qué(?![\p{L}\p{N}_])/giu, 2],
-  ["es", /(?<![\p{L}\p{N}_])(?:qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo|está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
-  ["fr", /(?<![\p{L}\p{N}_])est-ce(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
-  ["fr", /(?<![\p{L}\p{N}_])(?:quel(?:le)?s?|quoi|où|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle|dans|avec|chez)(?![\p{L}\p{N}_])/giu, 1],
+  ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:por\s+qué|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/giu, 2],
+  ["es", /(?<![\p{L}\p{N}_])(?:está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
+  ["fr", /(?<![\p{L}\p{N}_])(?:est-ce|où)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
+  ["fr", /(?<![\p{L}\p{N}_])(?:quel(?:le)?s?|quoi|quand|comment|pourquoi|avez-vous|a-t-il|a-t-elle|dans|avec|chez)(?![\p{L}\p{N}_])/giu, 1],
   ["de", /(?<![\p{L}\p{N}_])(?:wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
   ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|wen|wem|wessen|warum|wann|woher|wohin|wieso|weshalb|wurde[ns]?|für|über|nicht|keine[nsmr]?|dieses|dieser|diese)(?![\p{L}\p{N}_])/giu, 1],
-  ["pt", /^\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])/giu, 2],
-  ["pt", /^\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:qual|quais|não|são)(?![\p{L}\p{N}_])/giu, 1],
-  ["it", /^\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])/giu, 2],
-  ["it", /^\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:perché|quale|quali|è)(?![\p{L}\p{N}_])/giu, 1],
+  ["pt", /^\s*(?:onde|quem)\s+(?:mora|vive|está|estão|é|era|são|foi|tem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:não|são)(?![\p{L}\p{N}_])/giu, 2],
+  ["pt", /^\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:qual|quais|isso|isto|aquilo|você)(?![\p{L}\p{N}_])/giu, 1],
+  ["it", /^\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])perché(?![\p{L}\p{N}_])/giu, 2],
+  ["it", /^\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:quale|quali|è)(?![\p{L}\p{N}_])/giu, 1],
   ["en", /^\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
 ];
 
@@ -382,7 +382,7 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
     if (bestLang !== undefined && (scores[recordLang] ?? 0) === 0 && bestScore >= 2 && bestScore > secondScore) return bestLang;
     return recordLang;
   }
-  return bestLang !== undefined && bestScore > secondScore ? bestLang : "en";
+  return bestLang !== undefined && bestScore >= 2 && bestScore > secondScore ? bestLang : "en";
 }
 
 const ABSTENTION_TEMPLATES: Record<AbstentionLang, readonly [string, (qp: string) => string, string]> = {
