@@ -1597,5 +1597,103 @@ describe("chunked map-reduce reader", () => {
       "Where did Ana García travel?"
     );
     expect(givenNameMatch).toBe("Lisbon.");
+
+    // 12. Polar override binds queried_person to question's subject
+    const polarSubstitutedSubject = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "painted the canvas",
+          is_polar_yes_no: true,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Elena",
+          attested_holders: ["Marco"],
+          utterance_kind: "asserted_state_or_action",
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Cannot confirm whether Marco painted the canvas."
+      }),
+      "Did Marco paint the canvas?"
+    );
+    expect(polarSubstitutedSubject).toBe("Cannot confirm whether Marco painted the canvas.");
+    expect(polarSubstitutedSubject).not.toMatch(/^No\b/u);
+
+    const polarBoundSubject = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "painted this canvas",
+          is_polar_yes_no: true,
+          singular_exclusive_object: true,
+          is_third_person_named_subject: true,
+          queried_person: "Marco",
+          attested_holders: ["Elena"],
+          utterance_kind: "asserted_state_or_action",
+          status: "exclusive_other_person_counter_evidence"
+        }],
+        must_abstain: true,
+        final_answer: "Cannot confirm."
+      }),
+      "Did Marco paint this canvas?"
+    );
+    expect(polarBoundSubject).toBe("No — Elena (painted this canvas).");
+
+    // 13. Preserves 1-character initials ("A. Chen" != "B. Chen") and avoids matching lowercase article "a"
+    const initialMismatch = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "bought a car",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "A. Chen",
+          attested_holders: ["B. Chen"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "B. Chen bought a car."
+      }),
+      "What car did A. Chen buy?"
+    );
+    expect(initialMismatch).toContain("do not contain information to answer this question");
+
+    const overwrittenInitialArticleTrap = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "bought a ticket",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "A. Chen",
+          attested_holders: ["A. Chen"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "A. Chen bought a sedan."
+      }),
+      "What car did B. Chen buy a ticket for?"
+    );
+    expect(overwrittenInitialArticleTrap).toContain("do not contain information to answer this question");
+
+    const validInitialPass = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [{
+          queried_premise: "traveled",
+          is_polar_yes_no: false,
+          singular_exclusive_object: false,
+          is_third_person_named_subject: true,
+          queried_person: "A. Chen",
+          attested_holders: ["A. Chen"],
+          utterance_kind: "asserted_state_or_action",
+          status: "attested_for_queried_person"
+        }],
+        must_abstain: false,
+        final_answer: "Kyoto."
+      }),
+      "Where did A. Chen travel?"
+    );
+    expect(validInitialPass).toBe("Kyoto.");
   });
 });

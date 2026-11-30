@@ -1,4 +1,4 @@
-import { ftsSurfaceTokens } from "@do-soul/alaya-protocol";
+import { ftsSurfaceTokens, type FtsSurfaceToken } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "./qa-public-recall.js";
 
 /**
@@ -39,12 +39,8 @@ const ALPHA_TOKEN_RE = /^\p{L}+$/u;
 const HAN_CHAR_RE = /\p{Script=Han}/u;
 
 function normTokenList(text: string): readonly string[] {
-  const out: string[] = [];
   const normalized = text.normalize("NFKC").toLowerCase().replace(/\u03c2/gu, "\u03c3");
-  for (const tok of ftsSurfaceTokens(normalized)) {
-    if (tok.text.length >= 2 || HAN_CHAR_RE.test(tok.text)) out.push(tok.text);
-  }
-  return out;
+  return ftsSurfaceTokens(normalized).map((tok) => tok.text).filter((t) => t.length >= 1);
 }
 
 function matchesHolderIdentity(a: string, b: string): boolean {
@@ -69,14 +65,28 @@ function matchesHolderIdentity(a: string, b: string): boolean {
   return true;
 }
 
-function tokenMatchesInQuestion(na: string, qTokens: readonly string[], qSet: ReadonlySet<string>): boolean {
-  if (qSet.has(na)) return true;
+function tokenMatchesInQuestion(
+  na: string,
+  qTokens: readonly string[],
+  qSet: ReadonlySet<string>,
+  rawQ: string,
+  rawQTokens: readonly FtsSurfaceToken[],
+  questionIsAllLower: boolean
+): boolean {
   if (HAN_CHAR_RE.test(na)) {
-    return qTokens.some((qt) => HAN_CHAR_RE.test(qt) && qt.includes(na));
+    return qSet.has(na) || qTokens.some((qt) => HAN_CHAR_RE.test(qt) && qt.includes(na));
   }
-  if (!ALPHA_TOKEN_RE.test(na)) return false;
   const cpA = [...na];
-  if (cpA.length < 5) return false;
+  if (cpA.length === 1 && ALPHA_TOKEN_RE.test(na)) {
+    const isCased = na.toUpperCase() !== na.toLowerCase();
+    if (!isCased || questionIsAllLower) return qSet.has(na);
+    return rawQTokens.some((rawTok) => {
+      const folded = rawTok.text.toLowerCase().replace(/\u03c2/gu, "\u03c3");
+      return [...folded].length === 1 && folded === na && (rawTok.text !== rawTok.text.toLowerCase() || rawQ[rawTok.end] === ".");
+    });
+  }
+  if (qSet.has(na)) return true;
+  if (!ALPHA_TOKEN_RE.test(na) || cpA.length < 5) return false;
   for (const qt of qTokens) {
     if (!ALPHA_TOKEN_RE.test(qt)) continue;
     const cpB = [...qt];
@@ -94,9 +104,12 @@ function tokenMatchesInQuestion(na: string, qTokens: readonly string[], qSet: Re
 function appearsInQuestionSurface(name: string, question: string): boolean {
   const nameTokens = normTokenList(name);
   if (nameTokens.length === 0) return false;
-  const qTokens = normTokenList(question);
+  const rawQ = question.normalize("NFKC");
+  const rawQTokens = ftsSurfaceTokens(rawQ);
+  const qTokens = normTokenList(rawQ);
   const qSet = new Set(qTokens);
-  return nameTokens.every((na) => tokenMatchesInQuestion(na, qTokens, qSet));
+  const questionIsAllLower = rawQ === rawQ.toLowerCase();
+  return nameTokens.every((na) => tokenMatchesInQuestion(na, qTokens, qSet, rawQ, rawQTokens, questionIsAllLower));
 }
 
 function normalizeEchoText(text: string): string {
@@ -127,10 +140,11 @@ function extractHolders(check: Record<string, unknown>, excludeUserAssistant: bo
   return out;
 }
 
-function findPolarCounterOverride(checks: readonly Record<string, unknown>[]): string | undefined {
+function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined): string | undefined {
   if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) {
     return undefined;
   }
+  const hasQuestion = question !== undefined && question.trim().length > 0 && normTokenList(question).length > 0;
   for (const check of checks) {
     if (
       check.is_polar_yes_no === true &&
@@ -145,6 +159,13 @@ function findPolarCounterOverride(checks: readonly Record<string, unknown>[]): s
         allHolders.length === 0 ||
         namedHolders.length === 0 ||
         !allHolders.every((h) => !matchesHolderIdentity(h, qp))
+      ) {
+        continue;
+      }
+      if (
+        hasQuestion &&
+        (check.is_third_person_named_subject === true || !GENERIC_HOLDERS.has(qp.toLowerCase())) &&
+        !appearsInQuestionSurface(qp, question!)
       ) {
         continue;
       }
@@ -249,7 +270,7 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
         ? record.premise_checks.map(asPublicRecord).filter((c): c is Record<string, unknown> => c !== undefined)
         : [];
       if (record.must_abstain === true) {
-        const polarOverride = findPolarCounterOverride(checks);
+        const polarOverride = findPolarCounterOverride(checks, question);
         return polarOverride ?? formatAbstentionReply(record, question);
       }
       if (shouldForceAbstain(checks, question)) {
