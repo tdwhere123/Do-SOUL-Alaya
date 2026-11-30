@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
-import { extractVerbatimTurnSlice } from "../../../runs/qa/qa-chunked-reader.js";
+import { convergeQaCandidates, extractVerbatimTurnSlice, locateVerbatimQuoteSpan } from "../../../runs/qa/qa-chunked-reader.js";
 import {
   buildPostMergePinnedExcerpts,
   MAX_DISTILLED_UNION_CHARS,
@@ -893,5 +893,57 @@ describe("qa-public-navigator", () => {
     });
     const pinnedBlock = receipt.context.slice(receipt.context.indexOf("[Pinned Verbatim Excerpts]"));
     expect(pinnedBlock).toContain(longQuote240);
+  });
+
+  it("handles Greek final sigma across exact words ('ΟΣ', 'ΛΟΓΟΣ') and prefix probes ending at 'Σ' inside 'ΟΣΑ'", async () => {
+    const lineExact = "User: Νίκος: Το κλειδί είναι ΟΣ και ΛΟΓΟΣ.";
+    const linePrefix = "User: Νίκος: Το κλειδί είναι ΟΣΑ και άλλα.";
+    const spanStandaloneOs = locateVerbatimQuoteSpan("User: Άννα: Το κλειδί είναι ΟΣ και ΛΟΓΟΣ.", "ΟΣ");
+    const spanEinaiOs = locateVerbatimQuoteSpan(lineExact, "είναι ΟΣ");
+    const spanLogos = locateVerbatimQuoteSpan(lineExact, "ΛΟΓΟΣ");
+    const spanOsaPrefix = locateVerbatimQuoteSpan(linePrefix, "Το κλειδί είναι ΟΣ... και άλλα");
+    expect(spanStandaloneOs).toBeDefined();
+    expect("User: Άννα: Το κλειδί είναι ΟΣ και ΛΟΓΟΣ.".slice(spanStandaloneOs!.start, spanStandaloneOs!.end)).toBe("ΟΣ");
+    expect(spanEinaiOs).toBeDefined();
+    expect(lineExact.slice(spanEinaiOs!.start, spanEinaiOs!.end)).toBe("είναι ΟΣ");
+    expect(spanLogos).toBeDefined();
+    expect(lineExact.slice(spanLogos!.start, spanLogos!.end)).toBe("ΛΟΓΟΣ");
+    expect(spanOsaPrefix).toBeDefined();
+    expect(linePrefix.slice(spanOsaPrefix!.start, spanOsaPrefix!.end)).toBe("Το κλειδί είναι ΟΣ");
+
+    expect(extractVerbatimTurnSlice(lineExact, "ΟΣ")?.slice).toBe(lineExact);
+    expect(extractVerbatimTurnSlice(linePrefix, "Το κλειδί είναι ΟΣ... και άλλα")?.slice).toBe(linePrefix);
+
+    const passages = [
+      { objectId: "gr-exact", content: lineExact, eventDate: "2023-05-01T10:00:00.000Z", speaker: "user", sourceRank: 1 },
+      { objectId: "gr-prefix", content: linePrefix, eventDate: "2023-05-02T10:00:00.000Z", speaker: "user", sourceRank: 2 },
+      ...Array.from({ length: 8 }, (_, i) => ({
+        objectId: `gr-pad-${i + 3}`,
+        content: `User: Γιώργος: Σημείωση ${i + 3}.`,
+        eventDate: `2023-05-0${i + 3}T10:00:00.000Z`,
+        sourceRank: i + 3
+      }))
+    ];
+    const converged = await convergeQaCandidates({
+      delivered: passages,
+      question: "Ποιο είναι το κλειδί;",
+      questionDate: "2023-06-01",
+      forceMap: true,
+      chat: async (_sys, user) => {
+        const hits: { handle: string; quote: string; reason: string }[] = [];
+        for (const m of user.matchAll(/\[(B\d+)\s*\|[^\]]*\]\n([^\n]+)/gu)) {
+          if (m[2]!.includes("ΛΟΓΟΣ")) hits.push({ handle: m[1]!, quote: "ΟΣ", reason: "exact" });
+          if (m[2]!.includes("ΟΣΑ")) hits.push({ handle: m[1]!, quote: "Το κλειδί είναι ΟΣ... και άλλα", reason: "prefix" });
+        }
+        return JSON.stringify({ hits });
+      }
+    });
+    expect(converged.matchedQuotes).toHaveLength(2);
+    const excerpts = buildPostMergePinnedExcerpts(converged.candidates, converged.matchedQuotes, "2023-06-01");
+    expect(excerpts).toHaveLength(2);
+    expect(excerpts[0]).toContain("speaker=Νίκος]");
+    expect(excerpts[0]).toContain("ΟΣ και ΛΟΓΟΣ");
+    expect(excerpts[1]).toContain("speaker=Νίκος]");
+    expect(excerpts[1]).toContain("ΟΣΑ και άλλα");
   });
 });

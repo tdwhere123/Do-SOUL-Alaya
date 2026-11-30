@@ -120,12 +120,13 @@ function parseBatchHandle(raw: unknown, chunkLength: number, allowBareInt: boole
   return allowBareInt && typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= chunkLength ? raw - 1 : undefined;
 }
 
-const normalizeQuoteText = (text: string): string => text.replace(/\s+/gu, " ").trim().toLowerCase();
+const foldSearchCase = (text: string): string => text.toLowerCase().replace(/\u03c2/gu, "\u03c3");
+const normalizeQuoteText = (text: string): string => foldSearchCase(text.replace(/\s+/gu, " ").trim());
 
 function extractQuoteProbe(normQuote: string): string {
   const stripped = normQuote.replace(/^(?:user|assistant)\s*:\s*(?:[^:\r\n]{1,24}:\s*)?/iu, "").trim();
   const segments = stripped.split(/(?:\.\.\.|…)/u).map((seg) => seg.trim()).filter((seg) => seg.length > 0);
-  const best = segments.reduce((longest, curr) => (curr.length > longest.length ? curr : longest), stripped);
+  const best = segments.reduce((longest, curr) => (curr.length > longest.length ? curr : longest), "");
   return best.slice(0, 22);
 }
 
@@ -289,12 +290,11 @@ const compareInstantAsc = (a: string | undefined, b: string | undefined): number
 
 function indexOfLoweredSpan(haystack: string, needleLower: string): { readonly start: number; readonly end: number } | undefined {
   if (needleLower.length === 0) return undefined;
-  let lower = "";
+  const lower = foldSearchCase(haystack);
   const startMap: number[] = [], endMap: number[] = [];
   for (let i = 0; i < haystack.length; ) {
-    const cp = haystack.codePointAt(i)!, w = cp > 0xffff ? 2 : 1, folded = haystack.slice(i, i + w).toLowerCase();
-    for (let k = 0; k < folded.length; k += 1) { startMap.push(i); endMap.push(i + w); }
-    lower += folded;
+    const cp = haystack.codePointAt(i)!, w = cp > 0xffff ? 2 : 1, len = haystack.slice(i, i + w).toLowerCase().length;
+    for (let k = 0; k < len; k += 1) { startMap.push(i); endMap.push(i + w); }
     i += w;
   }
   const idx = lower.indexOf(needleLower);
