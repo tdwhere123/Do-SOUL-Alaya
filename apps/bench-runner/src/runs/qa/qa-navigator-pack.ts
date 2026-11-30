@@ -89,34 +89,47 @@ function extractMinimalVerifiedCore(seg: string, rawQuote: string, maxBudget?: n
   return `${speakerPrefix}${winStart > speakerPrefix.length ? "..." : ""}${body}${winEnd < segText.length ? "..." : ""}`;
 }
 
-function extractVerbatimQuoteWindowInRetained(seg: string, rawQuote: string, normContent: string): string | undefined {
+function extractVerbatimQuoteWindowInRetained(
+  seg: string,
+  rawQuote: string,
+  normContent: string,
+  maxChars = MAX_POST_MERGE_QUOTE_CHARS
+): string | undefined {
   const segText = seg.replace(/\s+/gu, " ").trim();
   const span = locateQuoteSpanInSeg(segText, rawQuote);
   if (span === undefined) return undefined;
   const core = segText.slice(span.start, span.end);
   if (core.length === 0 || !normContent.includes(core)) return undefined;
+  if (core.length > maxChars) {
+    return maxChars > 3 ? `${core.slice(0, maxChars - 3).trimEnd()}...` : core.slice(0, maxChars);
+  }
+  const dotsAllowance = 6;
+  const growLimit = Math.max(core.length, maxChars - dotsAllowance);
   let winStart = span.start;
   let winEnd = span.end;
-  while (winEnd - winStart < 280) {
+  while (winEnd - winStart < growLimit) {
     let grew = false;
     if (winStart > 0 && normContent.includes(segText.slice(winStart - 1, winEnd))) {
       winStart -= 1;
       grew = true;
     }
-    if (winEnd - winStart < 280 && winEnd < segText.length && normContent.includes(segText.slice(winStart, winEnd + 1))) {
+    if (winEnd - winStart < growLimit && winEnd < segText.length && normContent.includes(segText.slice(winStart, winEnd + 1))) {
       winEnd += 1;
       grew = true;
     }
     if (!grew) break;
   }
   const body = segText.slice(winStart, winEnd).trim();
-  return `${winStart > 0 ? "..." : ""}${body}${winEnd < segText.length ? "..." : ""}`;
+  const result = `${winStart > 0 ? "..." : ""}${body}${winEnd < segText.length ? "..." : ""}`;
+  if (result.length <= maxChars) return result;
+  return body.length <= maxChars ? body : core;
 }
 
 interface VerifiedQuotedTurn {
   readonly seg: string;
   readonly slice: string;
   readonly quote: string;
+  readonly coreBody: string;
   readonly minCore: string;
 }
 
@@ -134,8 +147,11 @@ function collectVerifiedQuotedTurns(
     const snippet = normalizeExcerptSnippet(ext.slice);
     if (snippet.length === 0 || seenSnippets.has(snippet)) continue;
     seenSnippets.add(snippet);
+    const segText = ext.seg.replace(/\s+/gu, " ").trim();
+    const span = locateQuoteSpanInSeg(segText, q.quote);
+    const coreBody = span !== undefined ? segText.slice(span.start, span.end) : snippet;
     const minCore = extractMinimalVerifiedCore(ext.seg, q.quote) ?? formatCompactVerifiedTurn(ext.seg, ext.slice);
-    verified.push({ seg: ext.seg, slice: ext.slice, quote: q.quote, minCore });
+    verified.push({ seg: ext.seg, slice: ext.slice, quote: q.quote, coreBody, minCore });
   }
   return verified;
 }
@@ -155,7 +171,7 @@ function boundQuotedCandidate(
   if (visible.length <= capForCand) return registerBounded(cand, visible);
   const head = visible.slice(0, capForCand);
   const normHead = head.replace(/\s+/gu, " ");
-  if (verified.every((item) => normHead.includes(normalizeExcerptSnippet(item.slice)))) {
+  if (verified.every((item) => normHead.includes(item.coreBody) && normHead.includes(normalizeExcerptSnippet(item.slice)))) {
     return registerBounded(cand, head);
   }
   const sep = "\n[...]\n";
@@ -164,7 +180,8 @@ function boundQuotedCandidate(
     return prefixBudget >= 40 ? `${visible.slice(0, prefixBudget).trimEnd()}${sep}${block}` : block;
   };
   const turnBlock = verified.map((v) => formatCompactVerifiedTurn(v.seg, v.slice)).join("\n");
-  if (turnBlock.length <= capForCand) {
+  const normTurnBlock = turnBlock.replace(/\s+/gu, " ");
+  if (turnBlock.length <= capForCand && verified.every((item) => normTurnBlock.includes(item.coreBody))) {
     return registerBounded(cand, prependPrefix(turnBlock).slice(0, capForCand));
   }
   const minTotal = verified.reduce((sum, v) => sum + v.minCore.length, 0) + (verified.length - 1);
@@ -400,23 +417,32 @@ export function buildPostMergePinnedExcerpts(
     if (out.length >= MAX_POST_MERGE_PINNED_QUOTES) break;
     const hit = resolveHit(item);
     if (hit === undefined) continue;
-    const extracted = item.seg !== undefined && item.slice !== undefined
-      ? (() => {
-          const normContent = hit.candidate.content.replace(/\s+/gu, " ");
-          const stripped = normalizeExcerptSnippet(item.slice);
-          if (stripped.length > 0 && normContent.includes(stripped)) return { seg: item.seg, slice: item.slice };
-          const core = extractVerbatimQuoteWindowInRetained(item.seg, item.quote, normContent);
-          return core !== undefined ? { seg: item.seg, slice: core } : undefined;
-        })()
+    const normContent = hit.candidate.content.replace(/\s+/gu, " ");
+    const resolved = item.seg !== undefined && item.slice !== undefined
+      ? { seg: item.seg, slice: item.slice }
       : extractVerbatimTurnSlice(hit.candidate.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS), item.quote);
-    if (extracted === undefined || extracted.slice.length === 0) continue;
-    const clippedSlice = extracted.slice.length <= MAX_POST_MERGE_QUOTE_CHARS
-      ? extracted.slice
-      : `${extracted.slice.slice(0, MAX_POST_MERGE_QUOTE_CHARS - 3).trimEnd()}...`;
+    if (resolved === undefined || resolved.slice.length === 0) continue;
+    const segText = resolved.seg.replace(/\s+/gu, " ").trim();
+    const span = locateQuoteSpanInSeg(segText, item.quote);
+    const core = span !== undefined ? segText.slice(span.start, span.end) : undefined;
+    if (core !== undefined && (core.length === 0 || !normContent.includes(core))) continue;
+    const strippedRaw = normalizeExcerptSnippet(resolved.slice);
+    const rawFits = resolved.slice.length <= MAX_POST_MERGE_QUOTE_CHARS &&
+      strippedRaw.length > 0 &&
+      normContent.includes(strippedRaw) &&
+      (core === undefined || strippedRaw.includes(core));
+    const clippedSlice = rawFits
+      ? resolved.slice
+      : core !== undefined
+        ? extractVerbatimQuoteWindowInRetained(resolved.seg, item.quote, normContent, MAX_POST_MERGE_QUOTE_CHARS)
+        : resolved.slice.length <= MAX_POST_MERGE_QUOTE_CHARS
+          ? resolved.slice
+          : `${resolved.slice.slice(0, MAX_POST_MERGE_QUOTE_CHARS - 3).trimEnd()}...`;
+    if (clippedSlice === undefined || clippedSlice.length === 0) continue;
     const dedupeKey = `${hit.pos}\0${clippedSlice.toLowerCase()}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-    out.push(formatPinnedExcerptLine(hit.pos, hit.candidate, extracted.seg, clippedSlice, questionDayMs).replace(/^- /u, ""));
+    out.push(formatPinnedExcerptLine(hit.pos, hit.candidate, resolved.seg, clippedSlice, questionDayMs).replace(/^- /u, ""));
   }
   return out;
 }

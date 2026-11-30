@@ -310,22 +310,26 @@ export function extractVerbatimTurnSlice(content: string, rawQuote: string): { r
   if (segments.length === 0) return undefined;
   const normQ = normalizeQuoteText(rawQuote);
   const lowers = segments.map((s) => s.replace(/\s+/gu, " ").trim().toLowerCase());
-  let segIdx = -1, offset = 0;
+  let segIdx = -1, offset = 0, matchLen = 0;
   if (normQ.length >= 2) {
     segIdx = lowers.findIndex((s) => s.includes(normQ));
-    if (segIdx >= 0) offset = lowers[segIdx]!.indexOf(normQ);
+    if (segIdx >= 0) { offset = lowers[segIdx]!.indexOf(normQ); matchLen = normQ.length; }
   }
   if (segIdx < 0 && normQ.length >= 14) {
     const probe = extractQuoteProbe(normQ);
     if (probe.length >= 12) {
       segIdx = lowers.findIndex((s) => s.includes(probe));
-      if (segIdx >= 0) offset = lowers[segIdx]!.indexOf(probe);
+      if (segIdx >= 0) { offset = lowers[segIdx]!.indexOf(probe); matchLen = probe.length; }
     }
   }
   if (segIdx < 0) return undefined;
   const seg = segments[segIdx]!, segText = seg.replace(/\s+/gu, " ").trim();
   if (segText.length <= 320) return { seg, slice: segText };
-  const clamped = Math.min(offset, segText.length), start = Math.max(0, clamped - 120), end = Math.min(segText.length, clamped + 200);
+  const matchStart = Math.min(offset, segText.length), matchEnd = Math.min(segText.length, matchStart + matchLen);
+  const targetWin = Math.max(320, matchEnd - matchStart), extra = Math.max(0, targetWin - (matchEnd - matchStart));
+  let start = Math.max(0, matchStart - Math.floor(extra * 0.4));
+  const end = Math.min(segText.length, start + targetWin);
+  start = Math.max(0, end - targetWin);
   return { seg, slice: `${start > 0 ? "..." : ""}${segText.slice(start, end).trim()}${end < segText.length ? "..." : ""}` };
 }
 

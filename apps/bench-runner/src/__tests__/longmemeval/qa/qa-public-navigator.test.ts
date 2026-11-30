@@ -788,4 +788,61 @@ describe("qa-public-navigator", () => {
       expect(pinnedBlock).toContain(phrase);
     }
   });
+
+  it("retains a full 240-char late quote verbatim across extractVerbatimTurnSlice, fair-share union, and pinned excerpts", () => {
+    const quoteLead = "Exact 240-char late witness clause ";
+    const quoteTail = " end-tail-marker.";
+    const longQuote240 = `${quoteLead}${"q".repeat(240 - quoteLead.length - quoteTail.length)}${quoteTail}`;
+    expect(longQuote240.length).toBe(240);
+    const lateTurn = `User: LateSpeaker: ${"a".repeat(250)} ${longQuote240} ${"b".repeat(130)}`;
+    expect(lateTurn.length).toBeGreaterThan(600);
+    const secondTurn = `User: SecondSpeaker: ${"c".repeat(200)} secondary witness clue ${"d".repeat(200)}`;
+    const cand1 = {
+      objectId: "cand-late-240",
+      content: `${lateTurn}\n${secondTurn}\n${"z".repeat(9_000)}`.slice(0, 10_000),
+      eventDate: "2023-05-01T10:00:00.000Z",
+      sourceRank: 1
+    };
+    const other31 = Array.from({ length: 31 }, (_, i) => ({
+      objectId: `late-other-${i + 2}`,
+      content: `User: Other${i + 2}: isolated fact ${i + 2} `.padEnd(10_000, "k"),
+      eventDate: `2023-05-${String((i % 20) + 2).padStart(2, "0")}T10:00:00.000Z`,
+      sourceRank: i + 2
+    }));
+    const all32 = [cand1, ...other31];
+    const ext240 = extractVerbatimTurnSlice(cand1.content, longQuote240)!;
+    expect(ext240.slice).toContain(longQuote240);
+    const extSecond = extractVerbatimTurnSlice(cand1.content, "secondary witness clue")!;
+    const matchedQuotes = [
+      { objectId: cand1.objectId, quote: longQuote240, candidate: cand1, seg: ext240.seg, slice: ext240.slice },
+      { objectId: cand1.objectId, quote: "secondary witness clue", candidate: cand1, seg: extSecond.seg, slice: extSecond.slice },
+      ...other31.map((c, i) => {
+        const quote = `isolated fact ${i + 2}`;
+        const ext = extractVerbatimTurnSlice(c.content, quote)!;
+        return { objectId: c.objectId, quote, candidate: c, seg: ext.seg, slice: ext.slice };
+      })
+    ];
+
+    const merged = mergeTopAnchorsWithMapHits(all32, all32, matchedQuotes);
+    expect(merged).toHaveLength(32);
+    expect(merged.reduce((sum, c) => sum + c.content.length, 0)).toBeLessThanOrEqual(MAX_DISTILLED_UNION_CHARS);
+    expect(merged[0]!.content).toContain(longQuote240);
+    expect(merged[0]!.content).toContain("secondary witness clue");
+
+    const excerpts = buildPostMergePinnedExcerpts(merged, matchedQuotes, "2023-06-01T00:00:00.000Z");
+    const mem1Excerpts = excerpts.filter((line) => line.startsWith("[Memory 1 |"));
+    expect(mem1Excerpts).toHaveLength(2);
+    expect(mem1Excerpts[0]).toContain("speaker=LateSpeaker]");
+    expect(mem1Excerpts[0]).toContain(longQuote240);
+    expect(mem1Excerpts[1]).toContain("secondary witness clue");
+
+    const receipt = buildQaAnswerContextReceipt(merged, {
+      questionDate: "2023-06-01T00:00:00.000Z",
+      pinnedExcerpts: excerpts,
+      maxChars: 42_000
+    });
+    const pinnedBlock = receipt.context.slice(receipt.context.indexOf("[Pinned Verbatim Excerpts]"));
+    expect(pinnedBlock).toContain(longQuote240);
+    expect(pinnedBlock).toContain("secondary witness clue");
+  });
 });
