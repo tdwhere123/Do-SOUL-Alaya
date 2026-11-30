@@ -2216,6 +2216,16 @@ describe("chunked map-reduce reader", () => {
         "Did Marco compare ‘The Writers’ Room’ and ‘A Writer’s Life’?"
       )
     ).toBe("No — Elena (compared ‘The Writers’ Room’ and ‘A Writer’s Life’).");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ ...fakePolarCheck[0], queried_premise: 'bought "Love and War" at the publishers\' sale' }],
+          must_abstain: true,
+          final_answer: "Elena bought it."
+        }),
+        "Did Marco buy ‘Love and War’ at the publishers’ sale?"
+      )
+    ).toBe('No — Elena (bought "Love and War" at the publishers\' sale).');
 
     // Script-proportion & language-marker selection prevents Han proper nouns from flipping English abstentions and handles Spanish/JA/ZH/record.question_language
     expect(
@@ -2484,6 +2494,16 @@ describe("chunked map-reduce reader", () => {
         "Quale quadro ha dipinto Marco?"
       )
     ).toBe("I ricordi forniti non contengono informazioni sufficienti per rispondere a questa domanda.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{ queried_premise: "commented", queried_person: "Ana", status: "unattested" }],
+          must_abstain: true,
+          final_answer: "Unknown"
+        }),
+        "Did Ana comment?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Ana.");
 
     // Mixed abstention + affirmative second sentence, em-dash, or contrastive clause renders ledger abstention cleanly
     for (const leakedFinalAnswer of [

@@ -204,7 +204,7 @@ function extractHolders(check: Record<string, unknown>, excludeUserAssistant: bo
   return out;
 }
 
-const QUOTED_SPAN_RE = /"[^"\r\n]{1,120}"|(?<!\p{L})'(?:[^'\r\n]|'(?=\p{L})|(?<=s)'(?=\s+\p{Lu})){1,120}'(?!\p{L})|\u201c[^\u201d\r\n]{1,120}\u201d|\u2018[^\u2018\r\n]{1,120}\u2019(?!\p{L})|«[^»\r\n]{1,120}»|「[^」\r\n]{1,120}」|『[^』\r\n]{1,120}』|《[^》\r\n]{1,120}》/gu;
+const QUOTED_SPAN_RE = /"[^"\r\n]{1,120}"|(?<!\p{L})'(?:[^'\r\n]|'(?=\p{L})|(?<=s)'(?=\s+\p{Lu})){1,120}'(?!\p{L})|\u201c[^\u201d\r\n]{1,120}\u201d|\u2018(?:[^\u2018\u2019\r\n]|\u2019(?=\p{L})|(?<=s)\u2019(?=\s+\p{Lu})){1,120}\u2019(?!\p{L})|«[^»\r\n]{1,120}»|「[^」\r\n]{1,120}」|『[^』\r\n]{1,120}』|《[^》\r\n]{1,120}》/gu;
 
 function stripQuotedSpans(text: string): string {
   return text.replace(QUOTED_SPAN_RE, " ").replace(/\s+/gu, " ").trim();
@@ -333,13 +333,12 @@ function shouldForceAbstain(checks: readonly Record<string, unknown>[], question
 }
 
 type AbstentionLang = "en" | "zh" | "ja" | "ko" | "es" | "fr" | "de" | "pt" | "it";
-const SUPPORTED_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "zh", "ja", "ko", "es", "fr", "de", "pt", "it"]);
 const CJK_ABSTENTION_LANGS = new Set<AbstentionLang>(["zh", "ja", "ko"]);
 const LATIN_ABSTENTION_LANGS = new Set<AbstentionLang>(["en", "es", "fr", "de", "pt", "it"]);
 const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number]> = [
   ["es", /[¿¡]|(?<![\p{L}\p{N}_])(?:por\s+qué|qué|quién(?:es)?|cuál(?:es)?|cuándo|cuánt[oa]s?|a?dónde|cómo)(?![\p{L}\p{N}_])/giu, 2],
   ["es", /(?<![\p{L}\p{N}_])(?:está[ns]?|estuvo|tiene[ns]?|hizo)(?![\p{L}\p{N}_])/giu, 1],
-  ["fr", /(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|comment|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
+  ["fr", /^\s*comment(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:est-ce|où|pourquoi|quand|quel(?:le)?s?|avez-vous|a-t-il|a-t-elle)(?![\p{L}\p{N}_])|\bqu['\u2019]/giu, 2],
   ["fr", /(?<![\p{L}\p{N}_])(?:quoi|qui|dans|avec|chez|est|sont|ont|était)(?![\p{L}\p{N}_])/giu, 1],
   ["de", /(?<![\p{L}\p{N}_])(?:welche[rsnm]?|warum|wann|woher|wohin|wieso|weshalb|wie\s+viel(?:e)?|haben\s+sie|was\s+(?:hat|ist|sind|haben|wurde))(?![\p{L}\p{N}_])/giu, 2],
   ["de", /(?<![\p{L}\p{N}_])(?:wen|wem|wessen|wurde[ns]?|für|über|nicht|keine[nsmr]?|dieses|dieser|diese|ist|sind|hat|haben)(?![\p{L}\p{N}_])/giu, 1],
@@ -347,12 +346,13 @@ const LATIN_MARKER_RULES: ReadonlyArray<readonly [AbstentionLang, RegExp, number
   ["pt", /^\s*(?:onde|quem)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:isso|isto|aquilo|você|foi|tem)(?![\p{L}\p{N}_])/giu, 1],
   ["it", /^\s*(?:dove|chi)\s+(?:vive|abita|si|è|era|sono|ha|hanno|stai|sta)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:perché|quale|quali)(?![\p{L}\p{N}_])/giu, 2],
   ["it", /^\s*(?:dove|chi)(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?:è|ha|hanno|sono)(?![\p{L}\p{N}_])/giu, 1],
+  ["en", /^\s*(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should)(?![\p{L}\p{N}_])/giu, 2],
   ["en", /^\s*(?:was|do|am|can|will|may)(?![\p{L}\p{N}_])(?!\s+(?:hat|ist|sind|haben|wurde)\b)|(?<![\p{L}\p{N}_])(?:what|which|where|when|who|whom|whose|why|how|did|does|is|are|were|has|have|had|could|would|should|the|this|that|with|from)(?![\p{L}\p{N}_])/giu, 1]
 ];
 
 function detectAbstentionLanguage(question: string | undefined, record?: Record<string, unknown>): AbstentionLang {
   const rawRecLang = typeof record?.question_language === "string" ? record.question_language.trim().toLowerCase() : "";
-  const recordLang = SUPPORTED_ABSTENTION_LANGS.has(rawRecLang as AbstentionLang) ? (rawRecLang as AbstentionLang) : undefined;
+  const recordLang = CJK_ABSTENTION_LANGS.has(rawRecLang as AbstentionLang) || LATIN_ABSTENTION_LANGS.has(rawRecLang as AbstentionLang) ? (rawRecLang as AbstentionLang) : undefined;
   if (question === undefined) return recordLang ?? "en";
   const q = question.normalize("NFKC").trim();
   if (q.length === 0) return recordLang ?? "en";
