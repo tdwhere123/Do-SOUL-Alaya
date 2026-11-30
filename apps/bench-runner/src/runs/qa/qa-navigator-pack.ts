@@ -15,11 +15,65 @@ const MAX_POST_MERGE_PINNED_QUOTES = 14;
 const MAX_POST_MERGE_QUOTE_CHARS = 280;
 const BOUNDED_ORIGIN = new WeakMap<QaDeliveredCandidate, QaDeliveredCandidate>();
 
-function boundUnionCandidate(cand: QaDeliveredCandidate): QaDeliveredCandidate {
-  if (cand.content.length <= MAX_SINGLE_UNION_PASSAGE_CHARS) return cand;
-  const bounded = { ...cand, content: cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS) };
+const normalizeExcerptSnippet = (text: string): string =>
+  text.replace(/^\.{3}|(?:\.{3})$/gu, "").replace(/\s+/gu, " ").trim();
+
+function registerBounded(cand: QaDeliveredCandidate, content: string): QaDeliveredCandidate {
+  if (content === cand.content) return cand;
+  const bounded = { ...cand, content };
   BOUNDED_ORIGIN.set(bounded, cand);
   return bounded;
+}
+
+function boundUnionCandidate(cand: QaDeliveredCandidate): QaDeliveredCandidate {
+  return cand.content.length <= MAX_SINGLE_UNION_PASSAGE_CHARS
+    ? cand
+    : registerBounded(cand, cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS));
+}
+
+function formatCompactVerifiedTurn(seg: string, slice: string): string {
+  const segNorm = seg.replace(/\s+/gu, " ").trim();
+  if (segNorm.length <= 320) return seg;
+  const speakerPrefix = /^(?:Assistant:\s*|User:\s*(?:[^:\r\n]{1,32}:\s*)?)/u.exec(seg)?.[0] ?? "";
+  const snippet = normalizeExcerptSnippet(slice);
+  if (speakerPrefix.length > 0 && !snippet.startsWith(speakerPrefix.trimEnd())) {
+    return `${speakerPrefix}${snippet}`;
+  }
+  return snippet;
+}
+
+function boundQuotedCandidate(
+  cand: QaDeliveredCandidate,
+  perQuotedCap: number,
+  quotesForCand: readonly ConvergeQaMatchedQuote[]
+): QaDeliveredCandidate {
+  const visible = cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS);
+  if (visible.length <= perQuotedCap) return registerBounded(cand, visible);
+  const verified: Array<{ readonly seg: string; readonly slice: string }> = [];
+  const seenSnippets = new Set<string>();
+  for (const q of quotesForCand) {
+    const ext = q.seg !== undefined && q.slice !== undefined
+      ? { seg: q.seg, slice: q.slice }
+      : extractVerbatimTurnSlice(visible, q.quote);
+    if (ext === undefined || ext.slice.length === 0) continue;
+    const snippet = normalizeExcerptSnippet(ext.slice);
+    if (snippet.length === 0 || seenSnippets.has(snippet)) continue;
+    seenSnippets.add(snippet);
+    verified.push(ext);
+  }
+  const head = visible.slice(0, perQuotedCap);
+  const normHead = head.replace(/\s+/gu, " ");
+  if ([...seenSnippets].every((snippet) => normHead.includes(snippet))) {
+    return registerBounded(cand, head);
+  }
+  const turnParts = verified.map((v) => formatCompactVerifiedTurn(v.seg, v.slice));
+  const tailBlock = turnParts.join("\n").slice(0, perQuotedCap);
+  const sep = "\n[...]\n";
+  const prefixBudget = perQuotedCap - tailBlock.length - sep.length;
+  const compactContent = prefixBudget >= 40
+    ? `${visible.slice(0, prefixBudget).trimEnd()}${sep}${tailBlock}`
+    : tailBlock;
+  return registerBounded(cand, compactContent.slice(0, perQuotedCap));
 }
 
 export interface CandidateSpanMenuEntry {
@@ -118,12 +172,34 @@ export function mergeTopAnchorsWithMapHits(
   const isMatched = (c: QaDeliveredCandidate): boolean =>
     matchedCandidates.has(c) || fallbackObjectIds.has(c.objectId);
   const anchors = allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES);
-  const quotedUnique = new Set<QaDeliveredCandidate>();
-  for (const cand of anchors) if (isMatched(cand)) quotedUnique.add(cand);
-  for (const cand of convergedCandidates) if (isMatched(cand)) quotedUnique.add(cand);
-  let remainingQuotedCount = quotedUnique.size;
+  const quotedList: QaDeliveredCandidate[] = [];
+  const quotedSet = new Set<QaDeliveredCandidate>();
+  const pushQuoted = (cand: QaDeliveredCandidate): void => {
+    if (quotedSet.has(cand) || quotedList.length >= MAX_DISTILLED_UNION_PASSAGES) return;
+    quotedSet.add(cand);
+    quotedList.push(cand);
+  };
+  for (const cand of anchors) if (isMatched(cand)) pushQuoted(cand);
+  for (const cand of convergedCandidates) if (isMatched(cand)) pushQuoted(cand);
+
+  const rawQuotedSum = quotedList.reduce(
+    (sum, cand) => sum + Math.min(cand.content.length, MAX_SINGLE_UNION_PASSAGE_CHARS),
+    0
+  );
+  const perQuotedCap = quotedList.length === 0 || rawQuotedSum <= MAX_DISTILLED_UNION_CHARS
+    ? MAX_SINGLE_UNION_PASSAGE_CHARS
+    : Math.floor(MAX_DISTILLED_UNION_CHARS / quotedList.length);
+  const boundedQuotedByCand = new Map<QaDeliveredCandidate, QaDeliveredCandidate>();
   let remainingQuotedChars = 0;
-  for (const cand of quotedUnique) remainingQuotedChars += Math.min(cand.content.length, MAX_SINGLE_UNION_PASSAGE_CHARS);
+  for (const cand of quotedList) {
+    const quotesForCand = matchedQuotes.filter(
+      (q) => q.candidate === cand || (q.candidate === undefined && q.objectId === cand.objectId)
+    );
+    const bounded = boundQuotedCandidate(cand, perQuotedCap, quotesForCand);
+    boundedQuotedByCand.set(cand, bounded);
+    remainingQuotedChars += bounded.content.length;
+  }
+  let remainingQuotedCount = quotedList.length;
 
   const kept = new Set<QaDeliveredCandidate>();
   const out: QaDeliveredCandidate[] = [];
@@ -132,30 +208,34 @@ export function mergeTopAnchorsWithMapHits(
     kept.add(cand);
     out.push(bounded);
     chars += bounded.content.length;
-    if (quotedUnique.has(cand)) {
+    if (quotedSet.has(cand)) {
       remainingQuotedCount -= 1;
       remainingQuotedChars -= bounded.content.length;
     }
   };
   for (const cand of anchors) {
     if (kept.has(cand)) continue;
-    const bounded = boundUnionCandidate(cand);
-    if (isMatched(cand)) {
+    if (quotedSet.has(cand)) {
+      const bounded = boundedQuotedByCand.get(cand)!;
       if (out.length < MAX_DISTILLED_UNION_PASSAGES && chars + bounded.content.length <= MAX_DISTILLED_UNION_CHARS) {
         addCandidate(cand, bounded);
       }
-    } else if (
-      out.length + 1 + remainingQuotedCount <= MAX_DISTILLED_UNION_PASSAGES &&
-      chars + bounded.content.length + remainingQuotedChars <= MAX_DISTILLED_UNION_CHARS
-    ) {
-      addCandidate(cand, bounded);
+    } else {
+      const bounded = boundUnionCandidate(cand);
+      if (
+        !isMatched(cand) &&
+        out.length + 1 + remainingQuotedCount <= MAX_DISTILLED_UNION_PASSAGES &&
+        chars + bounded.content.length + remainingQuotedChars <= MAX_DISTILLED_UNION_CHARS
+      ) {
+        addCandidate(cand, bounded);
+      }
     }
   }
-  const quotedConverged = convergedCandidates.filter((c) => !kept.has(c) && isMatched(c));
+  const quotedConverged = convergedCandidates.filter((c) => !kept.has(c) && quotedSet.has(c));
   const otherConverged = convergedCandidates.filter((c) => !kept.has(c) && !isMatched(c));
   for (const cand of quotedConverged) {
     if (kept.has(cand) || out.length >= MAX_DISTILLED_UNION_PASSAGES) continue;
-    const bounded = boundUnionCandidate(cand);
+    const bounded = boundedQuotedByCand.get(cand)!;
     if (chars + bounded.content.length > MAX_DISTILLED_UNION_CHARS) continue;
     addCandidate(cand, bounded);
   }
@@ -208,7 +288,13 @@ export function buildPostMergePinnedExcerpts(
     if (out.length >= MAX_POST_MERGE_PINNED_QUOTES) break;
     const hit = resolveHit(item);
     if (hit === undefined) continue;
-    const extracted = extractVerbatimTurnSlice(hit.candidate.content, item.quote);
+    const extracted = item.seg !== undefined && item.slice !== undefined
+      ? (() => {
+          const stripped = normalizeExcerptSnippet(item.slice);
+          const normContent = hit.candidate.content.replace(/\s+/gu, " ");
+          return stripped.length > 0 && normContent.includes(stripped) ? { seg: item.seg, slice: item.slice } : undefined;
+        })()
+      : extractVerbatimTurnSlice(hit.candidate.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS), item.quote);
     if (extracted === undefined || extracted.slice.length === 0) continue;
     const clippedSlice = extracted.slice.length <= MAX_POST_MERGE_QUOTE_CHARS
       ? extracted.slice

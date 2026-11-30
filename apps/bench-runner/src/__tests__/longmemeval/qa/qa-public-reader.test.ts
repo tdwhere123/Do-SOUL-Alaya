@@ -517,7 +517,12 @@ describe("chunked map-reduce reader", () => {
     ).toEqual({
       status: "valid_hits",
       localIndices: [0],
-      acceptedHits: [{ localIdx: 0, quote: "attended a local workshop in March" }]
+      acceptedHits: [{
+        localIdx: 0,
+        quote: "attended a local workshop in March",
+        seg: "User: I attended a local workshop in March.",
+        slice: "User: I attended a local workshop in March."
+      }]
     });
     // Off-by-one handle B2 whose quote actually lives in B3 snaps to idx 2
     expect(
@@ -529,7 +534,12 @@ describe("chunked map-reduce reader", () => {
     ).toEqual({
       status: "valid_hits",
       localIndices: [2],
-      acceptedHits: [{ localIdx: 2, quote: "visited the botanical conservatory yesterday" }]
+      acceptedHits: [{
+        localIdx: 2,
+        quote: "visited the botanical conservatory yesterday",
+        seg: "User: I visited the botanical conservatory yesterday.",
+        slice: "User: I visited the botanical conservatory yesterday."
+      }]
     });
     // Out-of-batch hallucinated quote with valid B<k> handle becomes valid_empty (no B1..B2 fallback pollution)
     expect(
@@ -1237,14 +1247,68 @@ describe("chunked map-reduce reader", () => {
       eventDate: `2023-05-${String(idx + 1).padStart(2, "0")}T10:00:00.000Z`,
       sourceRank: idx + 1
     }));
+    let sawOpeningSummary = false;
     const converged = await convergeQaCandidates({
       delivered: passages,
       question: "What detail was mentioned?",
       questionDate: "2023-06-01",
       forceMap: true,
-      chat: async () => JSON.stringify({ hits: [{ handle: "B6", quote: beyondSliceQuote, reason: "past 10k" }] })
+      chat: async (_system, user) => {
+        const m = /\[(B\d+)\s*\|[^\]]*\]\n[^\n]*Opening summary/u.exec(user);
+        if (m !== null) {
+          sawOpeningSummary = true;
+          return JSON.stringify({ hits: [{ handle: m[1]!, quote: beyondSliceQuote, reason: "past 10k" }] });
+        }
+        return JSON.stringify({ hits: [] });
+      }
     });
+    expect(sawOpeningSummary).toBe(true);
+    expect(converged.candidates.some((c) => c.objectId === "slice-6")).toBe(true);
     expect(converged.matchedQuotes).toEqual([]);
     expect(converged.pinnedExcerpts.some((line) => line.includes(beyondSliceQuote))).toBe(false);
+  });
+
+  it("carries verified seg/slice from the <10,000 Map slice without speaker hijacking from turns past 10,000", async () => {
+    const visibleAliceTurn = `User: Alice: The ceramics studio orientation ... starts Friday. ${"z".repeat(9_960)}`;
+    expect(visibleAliceTurn.length).toBeGreaterThan(10_000);
+    const hiddenBobTurn = "\nUser: Bob: The ceramics studio orientation actually moved to noon.";
+    const passage = {
+      objectId: "turn-hijack-test",
+      content: `${visibleAliceTurn}${hiddenBobTurn}`,
+      eventDate: "2023-05-15T10:00:00.000Z",
+      speaker: "user",
+      sourceRank: 1
+    };
+    const passages = [
+      passage,
+      ...Array.from({ length: 9 }, (_, i) => ({
+        objectId: `pad-${i + 2}`,
+        content: `User: Filler log ${i + 2}`,
+        eventDate: `2023-05-${String(i + 16).padStart(2, "0")}T10:00:00.000Z`,
+        sourceRank: i + 2
+      }))
+    ];
+    const probeQuote = "ceramics studio orientation actually moved to noon";
+    const converged = await convergeQaCandidates({
+      delivered: passages,
+      question: "When is the ceramics studio orientation?",
+      questionDate: "2023-06-01",
+      forceMap: true,
+      chat: async (_system, user) => {
+        const m = /\[(B\d+)\s*\|[^\]]*\]\n[^\n]*ceramics studio orientation/u.exec(user);
+        return m !== null
+          ? JSON.stringify({ hits: [{ handle: m[1]!, quote: probeQuote, reason: "orientation clue" }] })
+          : JSON.stringify({ hits: [] });
+      }
+    });
+    expect(converged.matchedQuotes).toHaveLength(1);
+    expect(converged.pinnedExcerpts.some((line) => line.includes("speaker=Alice]"))).toBe(true);
+    expect(converged.pinnedExcerpts.some((line) => line.includes("speaker=Bob]"))).toBe(false);
+
+    const { buildPostMergePinnedExcerpts } = await import("../../../runs/qa/qa-navigator-pack.js");
+    const postMerged = buildPostMergePinnedExcerpts([passage], converged.matchedQuotes, "2023-06-01");
+    expect(postMerged).toHaveLength(1);
+    expect(postMerged[0]).toContain("speaker=Alice]");
+    expect(postMerged[0]).not.toContain("speaker=Bob]");
   });
 });

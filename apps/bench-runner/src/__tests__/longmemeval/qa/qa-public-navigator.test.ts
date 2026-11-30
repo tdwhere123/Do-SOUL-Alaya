@@ -682,4 +682,40 @@ describe("qa-public-navigator", () => {
       "2023-06-01T00:00:00.000Z"
     )).toEqual([]);
   });
+
+  it("fair-share bounds four 10,000-char Map-quoted candidates including a quote at char 9,200 within 34,000 chars", () => {
+    const pad9180 = "p".repeat(9_180);
+    const makeTenK = (idx: number, tailQuote: boolean) => ({
+      objectId: `tenk-${idx}`,
+      content: tailQuote
+        ? `User: Speaker${idx}: Opening turn summary.\nUser: Speaker${idx}: ${pad9180} crucial late fact ${idx} at 9200.`.padEnd(10_000, "q")
+        : `User: Speaker${idx}: crucial early fact ${idx} `.padEnd(10_000, "r"),
+      eventDate: `2023-05-1${idx}T10:00:00.000Z`,
+      sourceRank: idx
+    });
+    const candidates = [
+      makeTenK(1, false),
+      makeTenK(2, false),
+      makeTenK(3, false),
+      makeTenK(4, true)
+    ];
+    const matchedQuotes = candidates.map((candidate, idx) => ({
+      objectId: candidate.objectId,
+      quote: idx === 3 ? "crucial late fact 4 at 9200" : `crucial early fact ${idx + 1}`,
+      candidate
+    }));
+    const merged = mergeTopAnchorsWithMapHits(candidates, candidates, matchedQuotes);
+    expect(merged).toHaveLength(4);
+    expect(merged.reduce((sum, c) => sum + c.content.length, 0)).toBeLessThanOrEqual(MAX_DISTILLED_UNION_CHARS);
+    expect(merged[3]!.content).toContain("crucial late fact 4 at 9200");
+
+    const excerpts = buildPostMergePinnedExcerpts(merged, matchedQuotes, "2023-06-01T00:00:00.000Z");
+    expect(excerpts).toHaveLength(4);
+    expect(excerpts[0]).toContain("[Memory 1 |");
+    expect(excerpts[1]).toContain("[Memory 2 |");
+    expect(excerpts[2]).toContain("[Memory 3 |");
+    expect(excerpts[3]).toContain("[Memory 4 |");
+    expect(excerpts[3]).toContain("speaker=Speaker4]");
+    expect(excerpts[3]).toContain("crucial late fact 4 at 9200");
+  });
 });
