@@ -279,7 +279,7 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     }) + "\n```";
     expect(extractReaderFinalAnswer(answeredJson)).toBe("Blue suitcase");
     expect(extractReaderFinalAnswer(abstainedJson)).toBe(
-      "The provided memories do not contain this information for Melanie (only Caroline is attested)."
+      "The provided memories do not contain sufficient information to answer this question for Melanie."
     );
     expect(extractReaderFinalAnswer("Plain text Paris")).toBe("Plain text Paris");
     expect(extractReaderFinalAnswer(JSON.stringify({ final_answer: "   " }))).toBe(JSON.stringify({ final_answer: "   " }));
@@ -380,7 +380,7 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
       chat
     );
     expect(verdict.modelAnswer).toBe(
-      "The provided memories do not contain this information for Melanie (only Caroline is attested)."
+      "The provided memories do not contain sufficient information to answer this question for Melanie."
     );
     expect(verdict.correct).toBe(true);
 
@@ -1944,5 +1944,52 @@ describe("chunked map-reduce reader", () => {
     expect(keptIds).not.toContain("sess-1");
     expect(keptIds).not.toContain("sess-4");
     expect(keptIds).not.toContain("sess-5");
+  });
+
+  it("enforces positive polar evidence (ES/CJK wh vs yes/no), sentence-level abstention leak scrub, and split excluded_other_person/excluded_wrong_date", () => {
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("excluded_other_person");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("excluded_wrong_date");
+    expect(ANSWER_SYSTEM_UNIVERSAL).not.toContain("post-breakup");
+
+    const fakePolarCheck = [{
+      queried_premise: "painted this canvas",
+      is_polar_yes_no: true,
+      singular_exclusive_object: true,
+      is_third_person_named_subject: true,
+      queried_person: "Marco",
+      witnessed_referent: "Elena",
+      attested_holders: ["Elena"],
+      status: "exclusive_other_person_counter_evidence"
+    }];
+    const rawReply = JSON.stringify({
+      premise_checks: fakePolarCheck,
+      must_abstain: true,
+      final_answer: "Elena painted it."
+    });
+
+    // Non-polar Spanish ¿Qué... and CJK wh-in-situ preserve abstention (never "No — Elena")
+    const esWh = extractReaderFinalAnswer(rawReply, "¿Qué pintó Marco?");
+    expect(esWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(esWh).not.toMatch(/^No\b/u);
+
+    const zhWh = extractReaderFinalAnswer(rawReply, "Marco 在哪里买了这幅画？");
+    expect(zhWh).toBe("The provided memories do not contain sufficient information to answer this question for Marco.");
+    expect(zhWh).not.toMatch(/^No\b/u);
+
+    // Valid polar Spanish ¿Pintó... and CJK ...吗？ allow polar counter-attribution
+    expect(extractReaderFinalAnswer(rawReply, "¿Pintó Marco este lienzo?")).toBe("No — Elena (painted this canvas).");
+    expect(extractReaderFinalAnswer(rawReply, "这幅画是Marco画的吗？")).toBe("No — Elena (painted this canvas).");
+
+    // Mixed abstention + affirmative second sentence scrubs leaked claim even when premise_checks is empty
+    const leaked = extractReaderFinalAnswer(
+      JSON.stringify({
+        premise_checks: [],
+        must_abstain: true,
+        final_answer: "There is no evidence Marco painted it. Elena painted it."
+      }),
+      "Did Marco paint the canvas?"
+    );
+    expect(leaked).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(leaked).not.toContain("Elena painted it");
   });
 });

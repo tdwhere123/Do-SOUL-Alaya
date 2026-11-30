@@ -8,15 +8,18 @@ import { asPublicRecord } from "./qa-public-recall.js";
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Answer the user's question using ONLY the provided [Pinned Verbatim Excerpts], [Memory 1..K] passages, [Member Index], and [Public calculation].",
   "Reply in the same language as the question. NEVER echo the question. Return ONE JSON object only:",
-  '{"qualifying_operands":[{"operand":string,"memory_ref":string,"speaker":string,"status":"qualifying"|"excluded_assistant_advice"|"excluded_future_or_missed"|"excluded_wrong_date_or_person"|"duplicate_same_item"}],"reasoning_and_math":string,"premise_checks":[{"queried_premise":string,"is_polar_yes_no":boolean,"singular_exclusive_object":boolean,"is_third_person_named_subject":boolean,"queried_person":string,"witnessed_referent":string,"attested_holders":[string],"status":"supported_for_queried_person"|"assistant_content_for_chat_question"|"grounded_inference_for_queried_person"|"exclusive_other_person_counter_evidence"|"only_other_person_or_friend"|"split_across_referents"|"unsupported_conjunction_or_missing"}],"must_abstain":boolean,"final_answer":string}',
-  "1. qualifying_operands (complete first-to-last pass): Inspect EVERY [Pinned Verbatim Excerpts] entry FIRST, then EVERY [Memory 1]..[Memory K], [Member Index], and [Public calculation] from first to last without skipping any block. Emit ONE atomic object per candidate item, project/kit (finished OR started/bought; mark repeat mentions of the same item across chats \"duplicate_same_item\"), currently owned tank/container/device (including \"old\" ones still in possession unless explicitly sold/discarded), distinct recurring class/workout weekday across all chats (a partial reminder never cancels another weekday's class), completed trip/outing (\"excluded_future_or_missed\" for upcoming/planned trips or missed/skipped ceremonies), finished book/work with measure (\"excluded_wrong_date_or_person\" ONLY when an explicit in-text month contradicts Question, NEVER because recorded= is later), metric/count milestone (keeping both baseline and \"close to N now\" update), user preference/routine/ingredient, cross-memory origin/venue/deadline clue, or verbatim speaker quote (\"excluded_assistant_advice\" ONLY for Assistant: menu/target suggestions when asking about User's real-life habits/items; \"qualifying\" for Assistant-authored story/explanation details when asking about conversation content).",
-  "2. reasoning_and_math (required non-empty string computed AFTER qualifying_operands): Explicitly number 1..N over status=\"qualifying\" operands before stating any count, and write A + B = Total stating both individual values and exact sum. Resolve cross-memory and [Member Index] joins (submitted work -> venue V + V's deadline D -> D; \"moved N years ago from home country\" + \"home country, C\" -> C; post-breakup single status; full specific device/platform model name when entailed by exclusive software/media compatibility). For \"how long X had been happening when event E occurred\", subtract E_date - X_start_date directly from the dated session where X began (\"just started X\") and E's session rather than copying a conflicting self-summary. Use delta_days (Xd_before_current) for relative windows from Current date (\"a week ago\" / \"last week\" matches ~7d_before_current over 12d+_before_current; \"earliest to latest\" orders qualifying completed trips from largest Xd_before_current / oldest ISO YYYY-MM-DD first to smallest / newest last). For relative weekend offsets anchored to recorded date D (\"two weekends later\" on D), Weekend #1 is the first Sat–Sun on/after D and Weekend #2 is \"the weekend after <D>\" (Weekend #1 + 7d, NEVER D + 14/15d)—lead with \"the weekend after <D>\" rather than inventing a single day.",
+  '{"qualifying_operands":[{"operand":string,"memory_ref":string,"speaker":string,"status":"qualifying"|"excluded_assistant_advice"|"excluded_future_or_missed"|"excluded_other_person"|"excluded_wrong_date"|"duplicate_same_item"}],"reasoning_and_math":string,"premise_checks":[{"queried_premise":string,"is_polar_yes_no":boolean,"singular_exclusive_object":boolean,"is_third_person_named_subject":boolean,"queried_person":string,"witnessed_referent":string,"attested_holders":[string],"status":"supported_for_queried_person"|"assistant_content_for_chat_question"|"grounded_inference_for_queried_person"|"exclusive_other_person_counter_evidence"|"only_other_person_or_friend"|"split_across_referents"|"unsupported_conjunction_or_missing"}],"must_abstain":boolean,"final_answer":string}',
+  "1. qualifying_operands (complete first-to-last pass): Inspect EVERY [Pinned Verbatim Excerpts] entry FIRST, then EVERY [Memory 1]..[Memory K], [Member Index], and [Public calculation] from first to last without skipping any block. Emit ONE atomic object per candidate item, project/kit (finished OR started/bought; mark repeat mentions of the same item across chats \"duplicate_same_item\"), currently owned tank/container/device (including \"old\" ones still in possession unless explicitly sold/discarded), distinct recurring class/workout weekday across all chats (a partial reminder never cancels another weekday's class), completed trip/outing (\"excluded_future_or_missed\" for upcoming/planned trips or missed/skipped ceremonies), finished book/work with measure (set status=\"excluded_other_person\" whenever an item, statement, or event belongs only to another person/speaker rather than the queried subject regardless of date, and set status=\"excluded_wrong_date\" ONLY when an explicit in-text month/year contradicts Question's queried period—never exclude solely because recorded= is later), metric/count milestone (keeping both baseline and \"close to N now\" update), user preference/routine/ingredient, cross-memory origin/venue/deadline clue, or verbatim speaker quote (\"excluded_assistant_advice\" ONLY for Assistant: menu/target suggestions when asking about User's real-life habits/items; \"qualifying\" for Assistant-authored story/explanation details when asking about conversation content).",
+  "2. reasoning_and_math (required non-empty string computed AFTER qualifying_operands): Explicitly number 1..N over status=\"qualifying\" operands before stating any count, and write A + B = Total stating both individual values and exact sum. Resolve cross-memory and [Member Index] joins (submitted work -> venue V + V's deadline D -> D; \"moved N years ago from home country\" + \"home country, C\" -> C; a current state directly resulting from an attested state transition with no subsequent reversal in later dated memories; full specific device/platform model name when entailed by exclusive software/media compatibility). For \"how long X had been happening when event E occurred\", subtract E_date - X_start_date directly from the dated session where X began (\"just started X\") and E's session rather than copying a conflicting self-summary. Use delta_days (Xd_before_current) for relative windows from Current date (\"a week ago\" / \"last week\" matches ~7d_before_current over 12d+_before_current; \"earliest to latest\" orders qualifying completed trips from largest Xd_before_current / oldest ISO YYYY-MM-DD first to smallest / newest last). For relative weekend offsets anchored to recorded date D (\"two weekends later\" on D), Weekend #1 is the first Sat–Sun on/after D and Weekend #2 is \"the weekend after <D>\" (Weekend #1 + 7d, NEVER D + 14/15d)—lead with \"the weekend after <D>\" rather than inventing a single day.",
   "3. premise_checks & must_abstain: Emit ONE separate entry ONLY for each required presupposition and each conjoined predicate of Question, setting queried_person (actor X for \"What did X recommend/say/give to Y?\" verifying direction X -> Y), witnessed_referent (exact attested referent satisfying that predicate for queried_person, or \"none\"), and attested_holders. For personalized advice/routine/meal-prep/recommendation questions (\"How can I...\", \"Can you suggest...\", \"What should I...\") grounded in qualifying User habits/preferences/ingredients, ALWAYS set witnessed_referent=\"user\", status=\"grounded_inference_for_queried_person\", and must_abstain=false. Musing/reacting to a friend's or other speaker's process/item/agency without queried_person personally undergoing/owning it -> witnessed_referent=\"none\", status=\"only_other_person_or_friend\", must_abstain=true. Conjoined predicates (\"both A and B\" or \"relieves X and brings Y\") require ONE common non-\"none\" witnessed_referent genuinely causing BOTH (relieving/writing about an emotion != causing it -> status=\"split_across_referents\" or \"unsupported_conjunction_or_missing\", must_abstain=true). Polar Yes/No (is_polar_yes_no=true, singular_exclusive_object=true): when owned/made by Y != queried_person, status=\"exclusive_other_person_counter_evidence\", must_abstain=false, answer \"No\" naming Y.",
   "4. final_answer: Same language as Question, never echoing Question. Include all qualifying items, verbatim speaker quotes for \"What did X say...\" questions, both baseline and \"close to N\" update when present, individual values + sum, and \"the weekend after <D>\" / resolved dates; when must_abstain=true, state cleanly that the provided memories do not contain sufficient information for queried_person without asserting another person's facts."
 ].join("\n");
 
 const ABSTENTION_PHRASE_RE = /\b(?:cannot|can't|not\s+(?:enough|sufficient|provided|mentioned|available|able|specified)|no\s+(?:information|mention|record|evidence)|unanswerable|unknown|do\s+not\s+(?:contain|provide|have|mention|know)|doesn't\s+(?:provide|mention|state|say)|does\s+not\s+(?:provide|mention|state|say))\b|无法|不能|未提|没有.*信息|不足|不明|情報.*ない|わかりません|no\s+(?:hay|se\s+menciona|dispone)/iu;
-const NON_POLAR_OPEN_RE = /^\s*(?:[¿¡"'\u2018\u201c(]*(?:what|which|where|when|who|whom|whose|why|how)\b|(?:什么|哪|谁|何时|为什么|怎么|如何))/iu;
+const WH_OPENER_RE = /^¿?\s*(?:what|which|where|when|who|whom|whose|why|how|qu[eé]|qui[eé]n(?:es)?|d[oó]nde|cu[aá]ndo|c[oó]mo|cu[aá]l(?:es)?|cu[aá]nto[as]?|por\s+qu[eé]|quel(?:le)?s?|quoi|o[uù]|quand|comment|pourquoi|qui)(?![\p{L}\p{N}_])/iu;
+const CJK_WH_IN_SITU_RE = /什么|什麼|哪(?:里|裡|儿|兒|个|個|些|种|種|位|家)?|谁|誰|何时|何時|为什么|為什麼|怎么|怎麼|如何|多少|几(?=个|個|本|次|天|年|月|周|週|人|位|家|点|點|岁|歲)|幾|なに|何(?:を|が|に|で|と|から|まで|人|回|個|日|月|年|時)|どこ|いつ|だれ|誰|なぜ|どうして|どの|どれ|どんな|いくら/u;
+const POLAR_AUX_OPENER_RE = /^(?:did|do|does|is|are|was|were|am|has|have|had|can|could|will|would|should|may|might|must|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|hadn't|can't|couldn't|won't|wouldn't|shouldn't|est-ce\s+que)\b/iu;
+const CJK_POLAR_RE = /(?:[吗嗎吧]\s*[?？]?$|か\s*[?？]?$|是不是|有没有|有沒有|是否|([\p{scx=Han}])(?:不|没|沒)\1)/u;
 const UNSUPPORTED_PREMISE_STATUSES = new Set([
   "only_other_person_or_friend",
   "only_other_person",
@@ -95,11 +98,24 @@ function rawTokenMatchesNameToken(
   return true;
 }
 
+const SUB_RUN_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[^\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+/gu;
+
+function splitQuestionSurfaceTokens(rawQ: string): readonly FtsSurfaceToken[] {
+  const out: FtsSurfaceToken[] = [];
+  for (const tok of ftsSurfaceTokens(rawQ)) {
+    for (const m of tok.text.matchAll(SUB_RUN_RE)) {
+      const start = tok.start + m.index;
+      out.push({ text: m[0], start, end: start + m[0].length });
+    }
+  }
+  return out;
+}
+
 function appearsInQuestionSurface(name: string, question: string): boolean {
   const nameTokens = normTokenList(name);
   if (nameTokens.length === 0) return false;
   const rawQ = question.normalize("NFKC");
-  const rawQTokens = ftsSurfaceTokens(rawQ);
+  const rawQTokens = splitQuestionSurfaceTokens(rawQ);
   const questionIsAllLower = rawQ === rawQ.toLowerCase();
   if (nameTokens.length === 1) {
     return rawQTokens.some((tok) => rawTokenMatchesNameToken(nameTokens[0]!, tok, rawQ, questionIsAllLower));
@@ -126,7 +142,7 @@ function recognizedHolderAppearsInQuestion(holder: string, question: string): bo
   if (appearsInQuestionSurface(holder, question)) return true;
   if (normTokenList(holder).length === 0) return false;
   const rawQ = question.normalize("NFKC");
-  const rawQTokens = ftsSurfaceTokens(rawQ);
+  const rawQTokens = splitQuestionSurfaceTokens(rawQ);
   const questionIsAllLower = rawQ === rawQ.toLowerCase();
   for (let k = 0; k < rawQTokens.length; k += 1) {
     for (let len = 1; len <= Math.min(8, rawQTokens.length - k); len += 1) {
@@ -181,11 +197,16 @@ function extractHolders(check: Record<string, unknown>, excludeUserAssistant: bo
   return out;
 }
 
-function isExplicitNonPolarQuestion(question: string | undefined): boolean {
-  return question !== undefined && NON_POLAR_OPEN_RE.test(question);
+function hasPositivePolarQuestionEvidence(question: string | undefined): boolean {
+  if (question === undefined) return true;
+  const q = question.normalize("NFKC").trim();
+  if (q.length === 0) return false;
+  const lead = q.replace(/^["'\u2018\u201c(\s]+/u, "");
+  if (WH_OPENER_RE.test(lead) || CJK_WH_IN_SITU_RE.test(q)) return false;
+  return POLAR_AUX_OPENER_RE.test(lead) || lead.startsWith("¿") || CJK_POLAR_RE.test(q);
 }
 function isEffectivePolarCounter(check: Record<string, unknown>, question: string | undefined): boolean {
-  return check.is_polar_yes_no === true && !isExplicitNonPolarQuestion(question) &&
+  return check.is_polar_yes_no === true && hasPositivePolarQuestionEvidence(question) &&
     check.singular_exclusive_object === true && check.status === "exclusive_other_person_counter_evidence";
 }
 function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined): string | undefined {
@@ -224,6 +245,20 @@ function shouldForceAbstain(checks: readonly Record<string, unknown>[], question
   return false;
 }
 
+function hasLeakedHolderOrAffirmation(ans: string, checks: readonly Record<string, unknown>[], question: string | undefined): boolean {
+  for (const check of checks) {
+    const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
+    for (const h of extractHolders(check, true)) {
+      const hiddenThirdParty = question === undefined || !recognizedHolderAppearsInQuestion(h, question);
+      if (hiddenThirdParty && (normTokenList(qp).length === 0 || !matchesHolderIdentity(h, qp)) && recognizedHolderAppearsInQuestion(h, ans)) {
+        return true;
+      }
+    }
+  }
+  const clauses = ans.split(/(?:[.!?。！？]+)\s*/u).map((s) => s.trim()).filter((s) => s.length > 0);
+  return clauses.length === 0 || clauses.some((clause) => !ABSTENTION_PHRASE_RE.test(clause));
+}
+
 function formatAbstentionReply(
   record: Record<string, unknown>,
   checks: readonly Record<string, unknown>[],
@@ -231,7 +266,13 @@ function formatAbstentionReply(
   forcedByLedger: boolean
 ): string {
   const ans = typeof record.final_answer === "string" ? record.final_answer.trim() : "";
-  if (!forcedByLedger && ans.length > 0 && !isQuestionEcho(ans, question) && ABSTENTION_PHRASE_RE.test(ans)) {
+  if (
+    !forcedByLedger &&
+    ans.length > 0 &&
+    !isQuestionEcho(ans, question) &&
+    ABSTENTION_PHRASE_RE.test(ans) &&
+    !hasLeakedHolderOrAffirmation(ans, checks, question)
+  ) {
     return ans;
   }
   let namedQp: string | undefined;

@@ -481,7 +481,9 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
     : { candidates: packed.passages, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
   const rawDistilledPassages = converged.mapInvoked ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages, converged.matchedQuotes) : [...packed.passages];
-  const distilledPassages = compactPostMapDistilledPassages(rawDistilledPassages, packed.tierByObjectId, converged.matchedQuotes);
+  const distilledPassages = converged.mapInvoked
+    ? compactPostMapDistilledPassages(rawDistilledPassages, packed.tierByObjectId, converged.matchedQuotes)
+    : rawDistilledPassages;
   const pinnedExcerpts = converged.mapInvoked ? buildPostMergePinnedExcerpts(distilledPassages, converged.matchedQuotes, input.questionDate) : [];
   return {
     initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses, finalRecall,

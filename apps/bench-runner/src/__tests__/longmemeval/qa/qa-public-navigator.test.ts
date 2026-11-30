@@ -1516,4 +1516,95 @@ describe("qa-public-navigator", () => {
     expect(nav.mapInvoked).toBe(false);
     expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(18);
   });
+
+  it("collects issued_spans from response_view=full results[] wire envelopes without items and emits observation_proposals", async () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const turnText = "User: Submitted draft article on estuary acoustics yesterday.";
+    const longPreview = `${turnText} ${"Background telemetry log. ".repeat(40)}`;
+    let call2Prompt = "";
+    const chat = vi.fn(async (_sys: string, user: string) => {
+      if (user.includes("Directory lines:")) {
+        return JSON.stringify({ question_time_intervals: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+      }
+      call2Prompt = user;
+      const ref = /^\[(C\d+)\]/mu.exec(user)?.[1] ?? "C01";
+      return JSON.stringify({
+        directory_refs: [], followup_queries: [],
+        observations: [{ ref, subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "estuary" }]
+      });
+    });
+    const runRecall = vi.fn(async () => ({
+      response_view: "full",
+      delivery_id: "del-full-results",
+      index: { entries: [{ label: "R01" }] },
+      results: [{
+        target: {
+          kind: "source_evidence", root_kind: "dialogue_turn", root_id: "sha256:full-turn-1",
+          source_version: "v1", content_digest: digestA,
+          span: { content_start: 0, content_end: longPreview.length, content_complete: true }
+        },
+        content_preview: longPreview,
+        payload_available: true,
+        issued_spans: [{ span_id: "sp_4444555566667777_S1", kind: "sentence", text: turnText }]
+      }]
+    }));
+    const runOpenPointer = vi.fn(async () => {
+      throw new Error("pointer open not needed when full wire row is already available");
+    });
+    const nav = await runPublicQaNavigation({
+      question: "What draft article did I submit about estuary acoustics?",
+      questionDate: "2023-06-12T00:00:00.000Z", chat, runRecall, runOpenPointer
+    });
+    expect(call2Prompt).toContain("[C01]");
+    expect(call2Prompt).toContain("estuary acoustics");
+    expect(nav.taskEvidence.observation_proposals).toHaveLength(1);
+    expect(nav.taskEvidence.observation_proposals?.[0]?.mention_span_id).toBe("sp_4444555566667777_S1");
+    expect(runOpenPointer).not.toHaveBeenCalled();
+  });
+
+  it("keeps lower-tier 1100-char Assistant turns 100% verbatim in ~20000-char non-lossy packs without Map", async () => {
+    const digestA = `sha256:${"a".repeat(64)}`;
+    const asst1100 = `Assistant: ${"Exact ceramic kiln firing schedule notes and cone temperatures. ".repeat(18)}`.slice(0, 1_100);
+    expect(asst1100.length).toBe(1_100);
+    const fillerRow = (idx: number, body: string) => ({
+      target: {
+        kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:pack20k-${idx}`,
+        source_version: "v1", content_digest: digestA,
+        span: { content_start: 0, content_end: body.length, content_complete: true }
+      },
+      label: `R${String(idx).padStart(2, "0")}`,
+      rank: idx,
+      source_time: { kind: "known", at: `2023-06-${String(idx).padStart(2, "0")}T10:00:00.000Z` },
+      content_preview: body,
+      payload_available: true,
+      issued_spans: []
+    });
+    // 17 rows * ~1150 chars = ~19,600 chars total (<= 22_000, > 18_000)
+    const rows = Array.from({ length: 17 }, (_, i) =>
+      fillerRow(i + 1, i === 6 ? `User: Kiln turn ${i + 1}.\n${asst1100}` : `User: Daily journal entry #${i + 1}.\n${"U".repeat(1_110)}`)
+    );
+    const nav = await runPublicQaNavigation({
+      question: "What kiln cone notes did I review?",
+      questionDate: "2023-06-20T00:00:00.000Z",
+      chat: vi.fn(async (_sys: string, user: string) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({ question_time_intervals: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+        }
+        if (user.includes("Candidate spans:")) {
+          return JSON.stringify({ directory_refs: [], followup_queries: [], observations: [] });
+        }
+        throw new Error("Map should NOT run when totalPackedChars <= 22_000");
+      }),
+      runRecall: vi.fn(async () => ({ response_view: "full", delivery_id: "del-20k", results: rows, directory: [] })),
+      runOpenPointer: vi.fn(async () => ({}))
+    });
+    expect(nav.mapInvoked).toBe(false);
+    const totalChars = nav.distilledPassages.reduce((s, p) => s + p.content.length, 0);
+    expect(totalChars).toBeGreaterThan(18_000);
+    expect(totalChars).toBeLessThanOrEqual(22_000);
+    const rank7 = nav.distilledPassages.find((p) => p.objectId === "sha256:pack20k-7");
+    expect(rank7).toBeDefined();
+    expect(rank7!.content).toContain(asst1100);
+    expect(rank7!.content).not.toContain("[...]");
+  });
 });

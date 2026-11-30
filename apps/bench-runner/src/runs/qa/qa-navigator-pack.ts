@@ -197,19 +197,38 @@ export function collectCandidateSpanMenu(
   for (const recall of passageRecalls) {
     const rec = asPublicRecord(recall);
     const deliveryId = typeof rec?.delivery_id === "string" ? rec.delivery_id : undefined;
-    if (deliveryId === undefined || !Array.isArray(rec?.items)) continue;
-    for (const rawItem of rec.items) {
-      const item = asPublicRecord(rawItem);
-      const label = typeof item?.label === "string" && RECALL_LABEL_RE.test(item.label) ? item.label : undefined;
-      if (label === undefined || !Array.isArray(item?.fragments)) continue;
-      for (const rawFrag of item.fragments) {
-        const frag = asPublicRecord(rawFrag);
-        if (typeof frag?.start_byte !== "number" || typeof frag?.end_byte !== "number" || !Array.isArray(frag.issued_spans)) continue;
-        for (const rawSpan of frag.issued_spans) {
-          const sp = asPublicRecord(rawSpan);
-          if (typeof sp?.span_id === "string" && typeof sp.text === "string") {
-            pushSpan({ deliveryId, label, startByte: frag.start_byte, endByte: frag.end_byte, spanId: sp.span_id, text: sp.text }, sp.kind);
+    if (deliveryId !== undefined && Array.isArray(rec?.items)) {
+      for (const rawItem of rec.items) {
+        const item = asPublicRecord(rawItem);
+        const label = typeof item?.label === "string" && RECALL_LABEL_RE.test(item.label) ? item.label : undefined;
+        if (label === undefined || !Array.isArray(item?.fragments)) continue;
+        for (const rawFrag of item.fragments) {
+          const frag = asPublicRecord(rawFrag);
+          if (typeof frag?.start_byte !== "number" || typeof frag?.end_byte !== "number" || !Array.isArray(frag.issued_spans)) continue;
+          for (const rawSpan of frag.issued_spans) {
+            const sp = asPublicRecord(rawSpan);
+            if (typeof sp?.span_id === "string" && typeof sp.text === "string") {
+              pushSpan({ deliveryId, label, startByte: frag.start_byte, endByte: frag.end_byte, spanId: sp.span_id, text: sp.text }, sp.kind);
+            }
           }
+        }
+      }
+    }
+    if (Array.isArray(rec?.results)) {
+      const idxEntries = Array.isArray(asPublicRecord(rec.index)?.entries) ? (asPublicRecord(rec.index)!.entries as unknown[]) : [];
+      for (const [rowIdx, rawRow] of rec.results.entries()) {
+        const row = asPublicRecord(rawRow), target = asPublicRecord(row?.target), span = asPublicRecord(target?.span);
+        if (row?.payload_available === false || typeof span?.content_start !== "number" || typeof span?.content_end !== "number" || !Array.isArray(row?.issued_spans)) continue;
+        const idxEntry = asPublicRecord(idxEntries[rowIdx]);
+        const label = typeof row.label === "string" && RECALL_LABEL_RE.test(row.label) ? row.label
+          : typeof idxEntry?.label === "string" && RECALL_LABEL_RE.test(idxEntry.label) ? idxEntry.label : `R${String(rowIdx + 1).padStart(2, "0")}`;
+        const cleanTarget = deliveryId === undefined ? parseCleanSourceTarget(target) : undefined;
+        if (deliveryId === undefined && cleanTarget === undefined) continue;
+        for (const rawSpan of row.issued_spans) {
+          const sp = asPublicRecord(rawSpan);
+          if (typeof sp?.span_id !== "string" || typeof sp.text !== "string") continue;
+          if (deliveryId !== undefined) pushSpan({ deliveryId, label, startByte: span.content_start, endByte: span.content_end, spanId: sp.span_id, text: sp.text }, sp.kind);
+          else pushSpan({ sourceTarget: cleanTarget!, startByte: span.content_start, endByte: span.content_end, spanId: sp.span_id, text: sp.text }, sp.kind);
         }
       }
     }

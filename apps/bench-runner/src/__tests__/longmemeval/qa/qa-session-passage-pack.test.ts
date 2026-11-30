@@ -734,7 +734,7 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(continuityAliases.passages.map((p) => p.objectId).sort()).toEqual(["mem-s1", "mem-s2"]);
   });
 
-  it("compacts rank > 4 Assistant boilerplate above 18000 chars while keeping Tier-0, top-4 Tier-1, and <=1600-char User turns verbatim", () => {
+  it("compacts rank > 4 Assistant boilerplate above 22000 chars while keeping Tier-0, top-4 Tier-1, and <=1600-char User turns verbatim", () => {
     const longAsst = `Assistant: ${"Detailed explanation of unrelated background steps. ".repeat(45)}`;
     const userQuestion = "User: I bought two ceramic mugs at the harbor market yesterday.";
     const longUserWithin1600 = `User: ${"Specific user activity log entry. ".repeat(35)}`;
