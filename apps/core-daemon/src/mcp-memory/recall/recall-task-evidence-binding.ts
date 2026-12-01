@@ -32,7 +32,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { DeliveredByteSpan, RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
 
-const DEFAULT_MAX_PROPOSAL_SOURCE_BYTES = 65_536;
+const DEFAULT_MAX_PROPOSAL_SOURCE_BYTES = 262_144;
 const PROPOSAL_WORK_UNITS_BUDGET = 50_000;
 const SQLITE_CHUNK_READ_FLOOR_BYTES = 16_384;
 
@@ -187,42 +187,51 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       }
       group.items.push({ index, proposal });
     }
-    const resolvedObservationsByIndex = new Array<GroundedObservation>(obsProposals.length);
+    const resolvedObservationsByIndex: Array<GroundedObservation | undefined> = new Array(obsProposals.length);
+    const rejectedObservationIds = new Set<string>();
     for (const group of groupedProposals.values()) {
       const candidates = group.items.map(({ proposal }) => toObservationInput(group.catalog, proposal, caller.contract.task_revision));
       const batch = admitGroundedObservations(group.catalog, candidates, { meter });
       for (let i = 0; i < batch.results.length; i += 1) {
         const res = batch.results[i]!;
         if (res.status === "rejected") {
-          throw new AlayaError("VALIDATION", `Observation proposal ${res.observation_id} rejected (${res.reason}): ${res.detail}`);
+          rejectedObservationIds.add(group.items[i]!.proposal.observation_id);
+          continue;
         }
         resolvedObservationsByIndex[group.items[i]!.index] = res.observation;
       }
     }
-    const allObservations = [...(caller.observations ?? []), ...resolvedObservationsByIndex];
+    const resolvedObservations = resolvedObservationsByIndex.filter((obs): obs is GroundedObservation => obs !== undefined);
+    const activeEqProposals = eqProposals.filter(
+      (edge) => !rejectedObservationIds.has(edge.left_observation_id) && !rejectedObservationIds.has(edge.right_observation_id)
+    );
+    const activeDiffProposals = diffProposals.filter(
+      (edge) => !rejectedObservationIds.has(edge.left_observation_id) && !rejectedObservationIds.has(edge.right_observation_id)
+    );
+    const allObservations = [...(caller.observations ?? []), ...resolvedObservations];
     await ensureCallerObservationCatalogs({
       reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
       deliveryLabelStore: input.deliveryLabelStore,
-      observations: caller.observations ?? [], referencedIds: collectReferencedObservationIds(eqProposals, diffProposals),
+      observations: caller.observations ?? [], referencedIds: collectReferencedObservationIds(activeEqProposals, activeDiffProposals),
       cache: catalogsBySliceKey, sessionVerifiedPins, meter, account: accountSliceAndStorage
     });
     await ensureExplicitEdgeSupportCatalogs({
       reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-      deliveryLabelStore: input.deliveryLabelStore, eqProposals, diffProposals,
+      deliveryLabelStore: input.deliveryLabelStore, eqProposals: activeEqProposals, diffProposals: activeDiffProposals,
       allObservations, cache: catalogsBySliceKey, sessionVerifiedPins, meter, account: accountSliceAndStorage
     });
     const catalogs = [...catalogsBySliceKey.values()];
-    const catalogIndex = eqProposals.length + diffProposals.length > 0
+    const catalogIndex = activeEqProposals.length + activeDiffProposals.length > 0
       ? prepareVerifiedEdgeCatalogIndex(allObservations, catalogs, meter)
       : undefined;
-    const resolvedEqualityEdges: GroundedEqualityEdge[] = eqProposals.map((edge) =>
+    const resolvedEqualityEdges: GroundedEqualityEdge[] = activeEqProposals.map((edge) =>
       admitGroundedEqualityEdge(edge, allObservations, catalogs, { meter, catalogIndex })
     );
-    const resolvedDifferenceEdges: GroundedDifferenceEdge[] = diffProposals.map((edge) =>
+    const resolvedDifferenceEdges: GroundedDifferenceEdge[] = activeDiffProposals.map((edge) =>
       admitGroundedDifferenceEdge(edge, allObservations, catalogs, { meter, catalogIndex })
     );
     const bound = bindCallerTaskEvidence(caller, {
-      queryText: input.request.query, resolvedObservations: resolvedObservationsByIndex, resolvedEqualityEdges, resolvedDifferenceEdges
+      queryText: input.request.query, resolvedObservations, resolvedEqualityEdges, resolvedDifferenceEdges
     });
     if (caller.max_source_bytes === undefined) {
       return {

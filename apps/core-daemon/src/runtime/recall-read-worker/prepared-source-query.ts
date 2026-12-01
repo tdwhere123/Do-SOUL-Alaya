@@ -12,4 +12,5 @@ const PreparedRouteSchema = z.object({
   ])
 }).strict();
 export const PreparedQuerySchema = PreparedRouteSchema.extend({ supplemental: PreparedRouteSchema.optional(),
-  evidence: z.array(PreparedRouteSchema).max(EVIDENCE_CONDITION_LIMITS.max_conditions).readonly().optional() }).strict();
+  evidence: z.array(PreparedRouteSchema).max(EVIDENCE_CONDITION_LIMITS.max_conditions).readonly().optional(),
+  bridge_vectors: z.record(z.string(), PreparedRouteSchema.shape.vector).optional() }).strict();

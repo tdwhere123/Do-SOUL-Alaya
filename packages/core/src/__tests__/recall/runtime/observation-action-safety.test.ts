@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CONDITIONAL_FIELD_SCHEMA_VERSION, SourceSemanticResourceLedger, sourceIndexEntry, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
+import { CONDITIONAL_FIELD_SCHEMA_VERSION, GuardConstraintSchema, SourceSemanticResourceLedger, TaskContractSchema, sourceIndexEntry, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../../shared/errors.js";
 import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from "../../../index.js";
 import { BoundedIndexPayload } from "../../../recall/runtime/index-payload.js";
@@ -1655,5 +1655,140 @@ describe("observation action safety invariants", () => {
     expect(fitLengths).toEqual([12]);
     expect(repackedTightWire.selectedRootIds).toEqual(["root-inc-a", "root-inc-b"]);
     expect(repackedTightWire.spentWork).toBe(1);
+  });
+
+  it("hydrates far (>6000B) witness intervals with UTF-8 boundary safety across passage extra_fragments and full re-windowing", () => {
+    const filler = "a".repeat(2999) + "é" + "x".repeat(3398); // multi-byte UTF-8 straddling ~3000B
+    const witnessA = "alpha witness token at offset 6400";
+    const gapFiller = "y".repeat(420);
+    const witnessB = "beta guard token near end";
+    const fullText = `${filler}${witnessA}${gapFiller}${witnessB}`;
+    const fullBytes = Buffer.from(fullText, "utf8");
+    const witAStart = Buffer.byteLength(filler, "utf8");
+    expect(witAStart).toBeGreaterThan(6000);
+    const witAEnd = witAStart + Buffer.byteLength(witnessA, "utf8");
+    const witBStart = witAEnd + Buffer.byteLength(gapFiller, "utf8");
+    const witBEnd = witBStart + Buffer.byteLength(witnessB, "utf8");
+
+    const cat = issueHostSpanCatalog(
+      {
+        workspace_id: "ws-safety", root_id: "root-long-witness", source_version: "v1",
+        content_digest: DIG_P, start_byte: 0, end_byte: fullBytes.length, text: fullText
+      },
+      { requested_subspans: [{ rel_start: witAStart, rel_end: witAEnd }, { rel_start: witBStart, rel_end: witBEnd }] }
+    );
+    const spanA = requireHostSpan(cat, witnessA);
+    const spanB = requireHostSpan(cat, witnessB);
+    const obsFar = admitGroundedObservation(cat, {
+      observation_id: "obs-far", task_revision: "rev-far-1", root_id: "root-long-witness",
+      source_version: "v1", content_digest: DIG_P, mention_span_id: spanA.span_id,
+      canonical_key: "alpha-far", compatibility_keys: ["alpha"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }
+    });
+    if (obsFar.status !== "admitted") throw new Error(obsFar.reason);
+    const guardFar = GuardConstraintSchema.parse({
+      expr: { op: "const", value: true },
+      provenance: { kind: "source_witness", supporting_spans: [spanB] }
+    });
+    const contract: TaskContract = TaskContractSchema.parse({
+      contract_version: 1, task_revision: "rev-far-1", query_digest: DIG_U,
+      query_tokens: ["alpha"], objective: { kind: "enumerate" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-far", scope_kind: "open_corpus" }
+    });
+
+    const prefixEnd = 4096;
+    const prefixBuf = fullBytes.subarray(0, prefixEnd);
+    let safePrefixEnd = prefixEnd;
+    while (safePrefixEnd > 0 && (prefixBuf[safePrefixEnd - 1]! & 0xc0) === 0x80) safePrefixEnd -= 1;
+    const prefixText = fullBytes.subarray(0, safePrefixEnd).toString("utf8");
+    const prefixRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-long-witness",
+      revision: "v1", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+      content: prefixText, content_start: 0, content_end: safePrefixEnd,
+      content_complete: false, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+    };
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "alpha", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 65_536 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [prefixRow], nativeVisits: 1, nativeBytes: safePrefixEnd, rowsRead: 1, bytesRead: safePrefixEnd, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: prefixRow, unavailable: false, rowsRead: 1, bytesRead: safePrefixEnd })
+      }
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const slicedReader: ConditionalFieldRecallRequest["readers"] = {
+      sourceRoot: (req) => {
+        const start = Math.min(fullBytes.length, req.offset ?? 0);
+        const cap = Math.min(fullBytes.length, start + (req.byteLimit ?? 4096));
+        let end = cap;
+        while (end > start && end < fullBytes.length && (fullBytes[end]! & 0xc0) === 0x80) end -= 1;
+        const text = fullBytes.subarray(start, end).toString("utf8");
+        expect(text.includes("\uFFFD")).toBe(false);
+        return {
+          row: {
+            kind: "source_record", workspace_id: "ws-safety", root_id: "root-long-witness",
+            revision: "v1", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+            content: text, content_start: start, content_end: end,
+            content_complete: end >= fullBytes.length, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+          },
+          unavailable: false, rowsRead: 1, bytesRead: end - start
+        };
+      }
+    };
+
+    const passageLoop = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "alpha", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 65_536 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "passage",
+        readers: slicedReader,
+        task_evidence: { mode: "select", contract, observations: [obsFar.observation], guard_constraints: [guardFar], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index,
+      cost: new RequestCostLedger(),
+      executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-far-passage",
+      requestDigest: "req-far-passage"
+    });
+    const pEnrich = captureIndexPassageEnrichment(passageLoop.index);
+    const firstKey = Object.keys(pEnrich ?? {})[0]!;
+    const frags = pEnrich?.[firstKey]?.extra_fragments ?? [];
+    expect(frags.length).toBeGreaterThanOrEqual(1);
+    expect(frags.some((f) => f.start_byte <= witAStart && f.end_byte >= witAEnd && !f.text.includes("\uFFFD"))).toBe(true);
+    expect(frags.some((f) => f.start_byte <= witBStart && f.end_byte >= witBEnd && !f.text.includes("\uFFFD"))).toBe(true);
+    expect(passageLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
+
+    // Full view with [0, safePrefixEnd) covering 0 witnesses re-windows cleanly onto the >=6400B witness slice.
+    const fullLoop = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "alpha", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 65_536 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "full",
+        readers: slicedReader,
+        task_evidence: { mode: "select", contract, observations: [obsFar.observation], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index,
+      cost: new RequestCostLedger(),
+      executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-far-full",
+      requestDigest: "req-far-full"
+    });
+    const fullEntry = fullLoop.index.entries[0]!;
+    expect(fullEntry.target.kind).toBe("source_evidence");
+    if (fullEntry.target.kind === "source_evidence") {
+      expect(fullEntry.target.span?.content_start).toBe(witAStart);
+      expect(fullEntry.target.span?.content_end).toBeGreaterThanOrEqual(witAEnd);
+    }
+    expect(fullLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
   });
 });

@@ -562,6 +562,71 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
           }
         });
         expect(omittedSupportSmuggledBypass.isError).toBe(true);
+
+        // 6. Isolate per-candidate admitGroundedObservations rejections while skipping dependent edges and failing closed on unknown IDs.
+        setSessionId("public-spans-test");
+        const isolatedBatchPage = SoulRecallPassageResponseSchema.parse(
+          await callToolJson(client, "soul.recall", {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                obsProposals[0]!,
+                {
+                  observation_id: "obs-bad-span",
+                  delivery_id: spansPage.delivery_id,
+                  label: "R01",
+                  mention_span_id: span1.span_id,
+                  caller_quote: "mismatch quote never present in source"
+                },
+                obsProposals[1]!
+              ],
+              difference_proposals: [
+                {
+                  edge_id: "diff-bad-endpoint",
+                  left_observation_id: "obs-1",
+                  right_observation_id: "obs-bad-span",
+                  supporting_span_ids: [span1.span_id],
+                  reason: "references rejected observation"
+                },
+                {
+                  edge_id: "diff-valid-batch",
+                  left_observation_id: "obs-1",
+                  right_observation_id: "obs-2",
+                  supporting_span_ids: [span1.span_id, span2.span_id, bridgeSpan!.span_id],
+                  reason: "valid pair must survive"
+                }
+              ]
+            }
+          })
+        );
+        expect(isolatedBatchPage.task_delivery_receipt?.recoverable_observation_ids).toEqual(
+          expect.arrayContaining(["obs-1", "obs-2"])
+        );
+        expect(isolatedBatchPage.task_delivery_receipt?.recoverable_observation_ids).not.toContain("obs-bad-span");
+        expect(isolatedBatchPage.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 2, max: 2 });
+
+        const unknownEdgeEndpointCall = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [obsProposals[0]!],
+              difference_proposals: [
+                {
+                  edge_id: "diff-unknown-id",
+                  left_observation_id: "obs-1",
+                  right_observation_id: "obs-never-submitted",
+                  reason: "unknown endpoint IDs must still fail closed"
+                }
+              ]
+            }
+          }
+        });
+        expect(unknownEdgeEndpointCall.isError).toBe(true);
       });
     });
   });

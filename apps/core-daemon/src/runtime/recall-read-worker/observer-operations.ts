@@ -297,7 +297,9 @@ function workerReaders(runtime: RecallReadWorkerRuntime, payload: ConditionalFie
         runtime.database,
         input,
         input.funding === "request"
-          ? { status: "unavailable", reason: "embedding_preparation_unwired" }
+          ? (payload.prepared_query?.bridge_vectors?.[input.query]
+            ?? (input.query === payload.query_text ? payload.prepared_query?.vector : undefined)
+            ?? { status: "unavailable", reason: "embedding_preparation_unwired" })
           : (payload.prepared_query?.vector ?? { status: "unavailable", reason: "embedding_preparation_unwired" }),
         observer,
         input.funding === "request" ? "request" : "allowance",
@@ -340,8 +342,15 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
     try { authorizeSourceIndexScope(scope, source, input.authorizedScopes); return "admitted" as const; }
     catch { return "denied" as const; }
   };
-  const fields = { workspace_id: input.workspaceId, vector: queryVector,
-    allowance: isPassage ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE,
+  const canFundVector = funding === "request" && input.budget.work_units >= 65_536 && input.budget.memory_bytes >= 393_216;
+  const allowance: SourceIndexNominationAllowance = funding === "request"
+    ? { max_attempts: 48, max_roots: 8, max_vector_windows: canFundVector ? 512 : 0 }
+    : (isPassage ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE);
+  const effectiveVector: SourceIndexQueryVector = funding === "request" && !canFundVector && queryVector.status === "available"
+    ? { status: "unavailable", reason: "request_budget_insufficient" }
+    : queryVector;
+  const fields = { workspace_id: input.workspaceId, vector: effectiveVector,
+    allowance,
     ...(input.questionTime === undefined ? {} : { question_time: input.questionTime }),
     ...(input.sourceTemplate === undefined ? {} : { source_template: input.sourceTemplate }),
     ...(input.sourceTaskObservation === undefined ? {} : { source_task_observation: input.sourceTaskObservation }) };

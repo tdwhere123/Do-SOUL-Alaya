@@ -539,6 +539,149 @@ describe("RecallReadWorkerClient", () => {
       removeTempDirectorySync(directory);
     }
   }, 30_000);
+
+  it("pre-prepares bridge_vectors and executes vector-funded internal bridge_recall across worker+SQLite boundary", async () => {
+    const {
+      withIndexedSources,
+      WS: IDX_WS,
+      CLOCK: IDX_CLOCK,
+      digest: idxDigest
+    } = await import("./source-semantic-index-acquisition.test-support.js");
+    const { SourceIndexAcquisition, withRecallReadSnapshot } = await import("@do-soul/alaya-core");
+    const { TaskContractSchema } = await import("@do-soul/alaya-protocol");
+    const { SqliteSourceIndexRepository } = await import("@do-soul/alaya-storage");
+    const { nominateNativeSources } = await import("../../../runtime/recall-read-worker/observer-operations.js");
+    const { assertBuiltWorker: checkWorker, builtWorkerUrl: workerUrl } = await import("./recall-read-worker-client-fixture.js");
+    checkWorker();
+
+    const distractors = Array.from({ length: 16 }, (_, i) => ({
+      id: `rec-distractor-${i}`,
+      text: `unrelated filler context ${i}`,
+      vector: [0.8, 0.2, 0] as const
+    }));
+
+    await withIndexedSources(
+      [
+        { id: "rec-seed", text: "initial seed record", vector: [1, 0, 0] },
+        ...distractors,
+        { id: "rec-semantic-bridge", text: "completely unrelated surface tokens", vector: [0, 1, 0] }
+      ],
+      async (fixture) => {
+        const semanticTarget = fixture.targets.find((t) => t.source_id === "rec-semantic-bridge")!;
+        const preparedQueries: string[] = [];
+        const customPrepare = vi.fn(async (prepInput: { workspace_id: string; navigation: string; signal: AbortSignal; remainingMs: () => number }) => {
+          preparedQueries.push(prepInput.navigation);
+          const state = fixture.repository.state(prepInput.workspace_id);
+          const vecAxis = prepInput.navigation.includes("alpha") ? [0, 1, 0] : [1, 0, 0];
+          const binding = "selection" in state ? {
+            status: "ready" as const,
+            profile: state.selection.configuration.profile,
+            profile_id: state.selection.profile_id,
+            embedInputs: async (inputs: readonly { input_id: string; text: string }[]) => inputs.map((inp) => ({
+              status: "embedded" as const,
+              input_id: inp.input_id,
+              input_digest: idxDigest(inp.text),
+              vector: new Float32Array(vecAxis),
+              token_count: 2,
+              truncated: false as const
+            }))
+          } : undefined;
+          return await SourceIndexAcquisition.prepareQuery({
+            ...prepInput,
+            selection: "selection" in state ? state.selection : null,
+            bind: async () => binding ?? { status: "unsupported" as const, reason: "no_selection" }
+          });
+        });
+
+        // Verify sub-threshold request budget sets max_vector_windows=0.
+        const smallNom = nominateNativeSources(
+          fixture.database,
+          {
+            workspaceId: IDX_WS,
+            query: "alpha beta",
+            authorizedScopes: ["project"],
+            funding: "request",
+            budget: { work_units: 8_000, memory_bytes: 128_000 }
+          },
+          {
+            status: "available",
+            profile: fixture.selection.configuration.profile,
+            profile_id: fixture.selection.profile_id,
+            input_digest: idxDigest("alpha beta"),
+            embedding: new Float32Array([0, 1, 0])
+          },
+          undefined,
+          "request"
+        );
+        expect(smallNom.result?.vector).toMatchObject({
+          completion: "unavailable",
+          reason: "request_budget_insufficient",
+          inspected_windows: 0
+        });
+
+        const client = createRecallReadWorkerClient({
+          databaseFilename: fixture.filename,
+          workerUrl,
+          workerCount: 1,
+          prepareSourceQuery: customPrepare
+        })!;
+        try {
+          await client.ready();
+          const baseReq = {
+            workspace_id: IDX_WS,
+            query_text: "initial seed",
+            authorized_scopes: ["project"],
+            budget: {
+              schema_version: 1 as const,
+              work_units: 200_000,
+              memory_bytes: 2_000_000,
+              page_budget: 4,
+              finalization_reserve: 500,
+              min_envelope: 2
+            },
+            snapshot_id: "snap-vec-bridge",
+            interpretation_clock: IDX_CLOCK,
+            as_of: IDX_CLOCK,
+            expires_at: "2027-01-01T00:00:00.000Z",
+            task_evidence: {
+              mode: "select" as const,
+              max_observation_steps: 2,
+              observation_producer: "caller_proposed" as const,
+              contract: TaskContractSchema.parse({
+                contract_version: 1,
+                task_revision: "rev-bridge-vec",
+                query_digest: idxDigest("initial seed"),
+                query_tokens: ["initial", "seed"],
+                objective: { kind: "open_qa" },
+                subject_requirement: "any",
+                temporal_requirement: { kind: "any" },
+                allowed_realization_states: ["realized_current"],
+                declared_scope: { domain_id: "dom-vec", scope_kind: "open_corpus" },
+                premise_goals: [
+                  { goal_id: "g-vec", predicate: "alpha", focus_tokens: ["alpha", "beta"], support_role: "prerequisite" }
+                ]
+              }),
+              observations: []
+            }
+          };
+          const out = await client.conditionalFieldPort.withPreparedExecution!(
+            baseReq as unknown as Parameters<NonNullable<typeof client.conditionalFieldPort.withPreparedExecution>>[0],
+            async (captured) => await withRecallReadSnapshot(client.readSnapshot, async () =>
+              await client.conditionalFieldPort.recall(captured)
+            )
+          );
+          expect(preparedQueries).toContain("initial seed");
+          expect(preparedQueries.some((q) => q.includes("alpha") && q.includes("beta"))).toBe(true);
+          const deliveredRootIds = out.index.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : []));
+          expect(deliveredRootIds).toContain(semanticTarget.target.root_id);
+          expect(out.execution_receipt?.task_delivery_receipt?.resource_vector.open_actions_taken).toBeGreaterThanOrEqual(1);
+          expect(fixture.repository instanceof SqliteSourceIndexRepository).toBe(true);
+        } finally {
+          await client.close();
+        }
+      }
+    );
+  }, 30_000);
 });
 
 async function collectWorkerResponses(
