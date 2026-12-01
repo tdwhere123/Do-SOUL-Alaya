@@ -67,13 +67,31 @@ function parseValidIsoDate(raw: unknown): string | undefined {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? trimmed : undefined;
 }
 
-function extractSpanNumericTokens(text: string): ReadonlyArray<{ readonly start: number; readonly end: number; readonly value: number }> {
-  const out: Array<{ readonly start: number; readonly end: number; readonly value: number }> = [];
+type SpanNumTok = Readonly<{ start: number; end: number; value: number }>;
+
+function exactNumericMatch(tokVal: number, targetVal: number): boolean {
+  if (targetVal === 0 || tokVal === 0) return tokVal === 0 && targetVal === 0;
+  if (Math.sign(tokVal) !== Math.sign(targetVal)) return false;
+  return Math.abs(tokVal - targetVal) <= 1e-12 * Math.max(Math.abs(tokVal), Math.abs(targetVal));
+}
+
+function extractSpanNumericTokens(text: string): readonly SpanNumTok[] {
+  const out: SpanNumTok[] = [];
   for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
-    const parsed = Number(match[0].replace(/,/gu, ""));
-    if (Number.isFinite(parsed) && match.index !== undefined) {
-      out.push({ start: match.index, end: match.index + match[0].length, value: parsed });
+    if (match.index === undefined) continue;
+    let start = match.index;
+    const end = start + match[0].length;
+    if ((match[0][0] === "-" || match[0][0] === "+") && start > 0 && /[\p{Nd}\p{L})]/u.test(text[start - 1]!)) {
+      start += 1;
     }
+    if (start > 0 && (/[\p{Nd}\p{L}_]/u.test(text[start - 1]!) || (text[start - 1] === "." && start >= 2 && /\d/u.test(text[start - 2]!)))) {
+      continue;
+    }
+    if (end < text.length && (/[\p{Nd}_]/u.test(text[end]!) || (text[end] === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)) || /^\p{L}+[\p{Nd}_]/u.test(text.slice(end)))) {
+      continue;
+    }
+    const parsed = Number(text.slice(start, end).replace(/,/gu, ""));
+    if (Number.isFinite(parsed)) out.push({ start, end, value: parsed });
   }
   return out;
 }
@@ -82,16 +100,26 @@ function extractFiniteNumericLiterals(text: string): number[] {
   return extractSpanNumericTokens(text).map((tok) => tok.value);
 }
 
-function findUnSplitSubstring(text: string, quote: string): string | undefined {
-  if (quote.length === 0) return undefined;
-  const numericSpans = extractSpanNumericTokens(text);
+function findUnSplitPosition(text: string, quote: string, numericSpans: readonly SpanNumTok[]): number {
+  if (quote.length === 0) return -1;
   for (let pos = text.indexOf(quote); pos >= 0; pos = text.indexOf(quote, pos + 1)) {
     const end = pos + quote.length;
-    if (!numericSpans.some((tok) => (tok.start < pos && pos < tok.end) || (tok.start < end && end < tok.end))) {
-      return quote;
-    }
+    if (!numericSpans.some((tok) => (tok.start < pos && pos < tok.end) || (tok.start < end && end < tok.end))) return pos;
   }
-  return undefined;
+  return -1;
+}
+
+function findUnSplitSubstring(text: string, quote: string): string | undefined {
+  return findUnSplitPosition(text, quote, extractSpanNumericTokens(text)) >= 0 ? quote : undefined;
+}
+
+function tokensOutsideQuote(spanTokens: readonly SpanNumTok[], text: string, excludedQuote: string | undefined): readonly SpanNumTok[] {
+  if (excludedQuote === undefined || excludedQuote.length === 0) return spanTokens;
+  const excluded: Array<readonly [number, number]> = [];
+  for (let pos = text.indexOf(excludedQuote); pos >= 0; pos = text.indexOf(excludedQuote, pos + 1)) {
+    excluded.push([pos, pos + excludedQuote.length]);
+  }
+  return excluded.length === 0 ? spanTokens : spanTokens.filter((t) => !excluded.some(([s, e]) => s <= t.start && t.end <= e));
 }
 
 const MONTH_MAP: Readonly<Record<string, number>> = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
@@ -241,15 +269,29 @@ function parseObservationProposals(
 
     let measure = parseObservationMeasure(obs?.measure);
     const rawValueQuote = typeof obs?.value_quote === "string" ? obs.value_quote.trim() : "";
-    let valueQuote = rawValueQuote.length > 0 ? findUnSplitSubstring(target.text, rawValueQuote) : undefined;
+    const spanTokens = extractSpanNumericTokens(target.text);
+    const valueQuotePos = rawValueQuote.length > 0 ? findUnSplitPosition(target.text, rawValueQuote, spanTokens) : -1;
+    let valueQuote = valueQuotePos >= 0 ? rawValueQuote : undefined;
     if (measure === undefined) {
       valueQuote = undefined;
-    } else if (!(measure.basis === "singular_instance" && measure.value === 1)) {
-      const hasSpanMatch = extractFiniteNumericLiterals(target.text).some((n) => Math.abs(n - measure!.value) <= 1e-9);
+    } else if (measure.basis === "singular_instance" && measure.value === 1) {
+      if (valueQuote !== undefined) {
+        const vqBad = extractFiniteNumericLiterals(valueQuote).some((n) => !exactNumericMatch(n, 1));
+        const preBad = spanTokens.some(
+          (t) => t.end <= valueQuotePos && !exactNumericMatch(t.value, 1) && /^\s*(?:x\s*|of\s+(?:the\s+|my\s+)?)?$/iu.test(target.text.slice(t.end, valueQuotePos))
+        );
+        if (vqBad || preBad) valueQuote = undefined;
+      }
+      const outside = tokensOutsideQuote(spanTokens, target.text, validTimeQuote);
+      if (valueQuote === undefined && outside.length > 0 && !outside.some((t) => exactNumericMatch(t.value, 1))) {
+        measure = undefined;
+      }
+    } else {
+      const hasSpanMatch = spanTokens.some((t) => exactNumericMatch(t.value, measure!.value));
       if (!hasSpanMatch) {
         measure = undefined;
         valueQuote = undefined;
-      } else if (valueQuote !== undefined && !extractFiniteNumericLiterals(valueQuote).some((n) => Math.abs(n - measure!.value) <= 1e-9)) {
+      } else if (valueQuote !== undefined && !extractFiniteNumericLiterals(valueQuote).some((n) => exactNumericMatch(n, measure!.value))) {
         valueQuote = undefined;
       }
     }

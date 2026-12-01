@@ -2165,5 +2165,28 @@ describe("qa-public-navigator", () => {
     });
     expect(openedDirs).toContain("del-init:R21");
     expect(openedDirs).not.toContain("del-bridge:R21");
+
+    // Numeric alignment: attached unit 5km allowed, 5e-10 vs 0 rejected, date "-5" stripped, "Purchased 2 laptops" strips singular_instance
+    const numMenu = [
+      { ref: "C01", spanId: "sp_5555666677778888_S1", startByte: 0, endByte: 55, deliveryId: "del-n", label: "R01", recordedAt: "2023-05-10T09:00:00.000Z", speaker: "User", text: "User: On 2023-05-10 ran 5km in 5e-10s and Purchased 2 laptops." }
+    ];
+    const numBuilt = await buildTaskEvidenceProposals({
+      question: "Check measures", questionDate: "2023-06-01", objective: { kind: "open_qa" },
+      priorQueries: [], menu: numMenu, dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", entity_slug: "run", measure: { value: 5, unit: "km", kind: "extensive" }, value_quote: "5km" },
+          { ref: "C01", entity_slug: "zero_fail", measure: { value: 0, unit: "s", kind: "extensive" }, value_quote: "5e-10s" },
+          { ref: "C01", entity_slug: "neg_date_fail", measure: { value: -5, unit: "d", kind: "intensive" }, value_quote: "-5" },
+          { ref: "C01", entity_slug: "laptops", measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" }, value_quote: "laptops", effective_date: "2023-05-10", time_quote: "2023-05-10" }
+        ]
+      })
+    });
+    const numProps = numBuilt.request.observation_proposals ?? [];
+    expect(numProps.find((p) => p.canonical_key === "run")).toMatchObject({ measure: { value: 5, unit: "km" }, value_quote: "5km" });
+    expect(numProps.find((p) => p.canonical_key === "zero_fail")?.measure).toBeUndefined();
+    expect(numProps.find((p) => p.canonical_key === "neg_date_fail")?.measure).toBeUndefined();
+    expect(numProps.find((p) => p.canonical_key === "laptops")?.measure).toBeUndefined();
+    expect(numProps.find((p) => p.canonical_key === "laptops")?.value_quote).toBeUndefined();
   });
 });
