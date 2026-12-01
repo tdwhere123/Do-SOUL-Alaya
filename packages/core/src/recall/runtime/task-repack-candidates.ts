@@ -17,7 +17,7 @@ import { completeSourceDeliveryEnd, sourceDeliveryEnds, sourceDeliveryPrefix } f
 import { projectSourceDisclosure } from "./source-disclosure.js";
 import type { ExtraFragment, PoolSlot } from "./task-pinned-hydration.js";
 
-function slotIntervals(
+export function slotIntervals(
   slot: PoolSlot,
   startByte: number,
   endByte: number,
@@ -331,6 +331,145 @@ export function buildIncrementalShareSlots(
       const wit = witnessSlotByRoot.get(r) ?? shareView;
       if (wit !== undefined) out.set(r, wit);
     }
+  }
+  return out;
+}
+
+export type RepackSlotTrial = Readonly<{ roots: string[]; slotMap: ReadonlyMap<string, PoolSlot> }>;
+
+/** Classifies a pool root's task obligation tier: 2 = real task obligation, 1 = acquired-only, 0 = none. */
+export function rootObligationTier(
+  rootId: string,
+  candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>
+): 0 | 1 | 2 {
+  const obsIds = candsByRoot.get(rootId)?.[0]?.obligation_ids ?? [];
+  if (obsIds.some((id) => !id.startsWith("acquired:"))) return 2;
+  if (obsIds.some((id) => id.startsWith("acquired:"))) return 1;
+  return 0;
+}
+
+/** Builds incremental fallback roots (up to maxSourceSlots), displacing trailing lower-tier incumbents for added obligation roots. */
+export function buildFallbackIncrementalRoots(
+  rawIncumbent: readonly string[],
+  pendingAdditions: readonly string[],
+  maxSourceSlots: number,
+  candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>
+): string[] {
+  const roots = [...rawIncumbent];
+  const prioritized = [...pendingAdditions].sort((a, b) => rootObligationTier(b, candsByRoot) - rootObligationTier(a, candsByRoot));
+  const displacedAdded = new Set<string>();
+  for (const id of prioritized) {
+    if (roots.length < maxSourceSlots) {
+      roots.push(id);
+      displacedAdded.add(id);
+      continue;
+    }
+    const addTier = rootObligationTier(id, candsByRoot);
+    if (addTier === 0) continue;
+    let victimIdx = -1;
+    let lowestTier: 0 | 1 | 2 = addTier;
+    for (let idx = roots.length - 1; idx >= 0; idx -= 1) {
+      const candId = roots[idx]!;
+      if (displacedAdded.has(candId)) continue;
+      const tier = rootObligationTier(candId, candsByRoot);
+      if (tier < lowestTier) {
+        lowestTier = tier;
+        victimIdx = idx;
+        if (tier === 0) break;
+      }
+    }
+    if (victimIdx !== -1) {
+      roots.splice(victimIdx, 1);
+      roots.push(id);
+      displacedAdded.add(id);
+    }
+  }
+  return roots;
+}
+
+/** Collects distinct byte-fitting fallback trials, trimming trailing zero-obligation roots when full set exceeds token budget. */
+export function collectFittedIncrementalTrials(params: Readonly<{
+  incrementalRoots: readonly string[];
+  pool: Readonly<{ byRoot: Map<string, PoolSlot> }>;
+  baseIndex: InformationIndex;
+  baseTask: RecallTaskEvidenceContext;
+  input: ConditionalFieldRecallRequest;
+  maxTotalTokens: number;
+  nonSourceCount: number;
+  isPassage: boolean;
+  selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
+  singletonSlotByRoot: ReadonlyMap<string, PoolSlot>;
+  witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
+  candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>;
+}>): RepackSlotTrial[] {
+  const {
+    incrementalRoots, pool, baseIndex, baseTask, input, maxTotalTokens, nonSourceCount,
+    isPassage, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot
+  } = params;
+  const trimmed = [...incrementalRoots];
+  while (trimmed.length > 0) {
+    const shareSlots = buildIncrementalShareSlots(
+      trimmed, pool, baseIndex, baseTask, input, maxTotalTokens, singletonSlotByRoot, witnessSlotByRoot
+    );
+    const witnessSlots = new Map<string, PoolSlot>();
+    for (const r of trimmed) {
+      const s = witnessSlotByRoot.get(r) ?? shareSlots.get(r) ?? selectedSlotByRoot.get(r);
+      if (s !== undefined) witnessSlots.set(r, s);
+    }
+    const seenKeys = new Set<string>();
+    const fitted: RepackSlotTrial[] = [];
+    for (const candMap of [selectedSlotByRoot, shareSlots, witnessSlots]) {
+      if (!slotsFitTokenBudget(trimmed, candMap, pool, baseIndex, nonSourceCount, input.workspace_id, maxTotalTokens, isPassage)) continue;
+      const key = trimmed.map((r) => {
+        const s = candMap.get(r) ?? pool.byRoot.get(r)!;
+        return `${r}:${s.start_byte}-${s.end_byte}:${s.extra_fragments?.length ?? 0}`;
+      }).join("|");
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      fitted.push({ roots: [...trimmed], slotMap: candMap });
+    }
+    if (fitted.length > 0) return fitted;
+    let dropIdx = -1;
+    let lowestTier: 0 | 1 | 2 = 2;
+    for (let idx = trimmed.length - 1; idx >= 0; idx -= 1) {
+      const tier = rootObligationTier(trimmed[idx]!, candsByRoot);
+      if (tier < lowestTier || (tier === lowestTier && dropIdx === -1)) {
+        lowestTier = tier;
+        dropIdx = idx;
+        if (tier === 0) break;
+      }
+    }
+    if (dropIdx === -1) break;
+    trimmed.splice(dropIdx, 1);
+  }
+  return [];
+}
+
+/** Builds PackCandidatePassage entries from selected roots and slot overrides for PackScore evaluation. */
+export function buildPackCandidatesForEvaluation(
+  roots: readonly string[],
+  slotOverrides: ReadonlyMap<string, PoolSlot> | undefined,
+  pool: Readonly<{ byRoot: Map<string, PoolSlot> }>,
+  workspaceId: string,
+  baseTask: RecallTaskEvidenceContext,
+  isPassage: boolean,
+  trialAcquiredRootIds: ReadonlySet<string>,
+  manifestPins?: readonly ScopeInventoryPin[]
+): PackCandidatePassage[] {
+  const out: PackCandidatePassage[] = [];
+  for (let i = 0; i < roots.length; i += 1) {
+    const slot = slotOverrides?.get(roots[i]!) ?? pool.byRoot.get(roots[i]!);
+    if (slot === undefined || slot.entry.target.kind !== "source_evidence") continue;
+    const t = slot.entry.target;
+    const intervals = slotIntervals(slot, slot.start_byte, slot.end_byte, isPassage, slot.extra_fragments);
+    const obligations = collectCandidateObligationIds({
+      intervals, workspaceId, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins })
+    });
+    out.push({
+      candidate_id: `eval-${i}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
+      intervals, unlocked_component_ids: [], access_position: i * 4,
+      obligation_ids: obligations.length === 0 && trialAcquiredRootIds.has(t.root_id) ? [`acquired:${t.root_id}`] : obligations
+    });
   }
   return out;
 }

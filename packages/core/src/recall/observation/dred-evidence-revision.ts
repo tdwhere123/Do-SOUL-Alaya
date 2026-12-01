@@ -23,9 +23,11 @@ import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import {
   admitGroundedObservations,
-  resolveVerifiedEdgeSpans,
-  type EdgeAdmissionOptions,
   type ObservationAdmissionOptions
+} from "./grounded-observation-admission.js";
+import {
+  resolveVerifiedEdgeSpans,
+  type EdgeAdmissionOptions
 } from "./span-catalog.js";
 
 export type GroundedEdgeInputBase = Readonly<{

@@ -889,6 +889,37 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
           };
           expect(forgedTemporalErr.error.code).toBe("VALIDATION");
         }
+
+        // G1: Daemon binds proposal.value_quote with verify_proposal_operands=true, rejecting hallucinated measure while admitting grounded sibling.
+        const expectedAmount = foreignSpan.text.includes("120") ? 120 : 80;
+        const operandMcpPage = SoulRecallPassageResponseSchema.parse(
+          await callToolJson(client, "soul.recall", {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                {
+                  observation_id: "obs-bad-measure",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id,
+                  value_quote: String(expectedAmount),
+                  measure: { value: 9999, unit: "EUR", kind: "extensive" }
+                },
+                {
+                  observation_id: "obs-good-measure",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id,
+                  value_quote: String(expectedAmount),
+                  measure: { value: expectedAmount, unit: "EUR", kind: "extensive" }
+                }
+              ]
+            }
+          })
+        );
+        expect(operandMcpPage.task_delivery_receipt?.recoverable_observation_ids).toEqual(["obs-good-measure"]);
       });
     });
   });

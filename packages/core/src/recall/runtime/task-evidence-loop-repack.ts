@@ -17,7 +17,15 @@ import {
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import type { ObserverMemberIndexSurface } from "../conditional-field/observers/observe-ports.js";
-import { selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
+import {
+  computeFallbackInterruptedUb,
+  emptyPackScore,
+  evaluatePack,
+  isStrictlyBetter,
+  selectJointIntervalUnionPack,
+  type PackTaskContext
+} from "../observation/interval-union-pack-selector.js";
+import { scalarUtility } from "../observation/pack-frontier-dominance.js";
 import { passageEnrichmentRowCharge } from "./passage-match-budget.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation } from "./recall-index-commit.js";
@@ -27,10 +35,11 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
 import { availableLoopWork, type PoolSlot } from "./task-pinned-hydration.js";
 import {
-  buildIncrementalShareSlots,
+  buildFallbackIncrementalRoots,
+  buildPackCandidatesForEvaluation,
   buildRepackCandidates,
   buildValidRepackIncumbentIds,
-  slotsFitTokenBudget
+  collectFittedIncrementalTrials
 } from "./task-repack-candidates.js";
 
 type RepackCandidateAssembly = ReturnType<typeof assembleCandidateIndex>;
@@ -131,8 +140,8 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   }
   const incremental = tryIncrementalRepackFallback({
     input, baseTask, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, cost, finalizationReserve,
-    addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection, selectedRootIds,
-    selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, fitCandidate, startedAt
+    manifestPins, trialAcquiredRootIds, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
+    selectedRootIds, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot, fitCandidate, startedAt
   });
   spentWork += incremental.extraWork;
   if (incremental.accepted !== undefined) {
@@ -198,91 +207,98 @@ function runRepackSelection(params: Readonly<{
 }
 
 function tryIncrementalRepackFallback(params: Readonly<{
-  input: ConditionalFieldRecallRequest;
-  baseTask: RecallTaskEvidenceContext;
-  originIndex: InformationIndex;
-  baseIndex: InformationIndex;
-  pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>;
-  incumbentRoots: readonly string[];
-  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>;
-  nonSourceEntries: readonly IndexEntry[];
-  cost: RequestCostLedger;
-  finalizationReserve: number;
-  addedRootIds: readonly string[];
-  newlyCoveredBytes: number;
-  maxSourceSlots: number;
-  selectorWork: number;
-  selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
-  selectedRootIds: readonly string[];
-  selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
-  singletonSlotByRoot: ReadonlyMap<string, PoolSlot>;
-  witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
-  fitCandidate: RepackWithAcquiredParams["fitCandidate"];
-  startedAt: number;
+  input: ConditionalFieldRecallRequest; baseTask: RecallTaskEvidenceContext; originIndex: InformationIndex; baseIndex: InformationIndex;
+  pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>; incumbentRoots: readonly string[];
+  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>; nonSourceEntries: readonly IndexEntry[];
+  cost: RequestCostLedger; finalizationReserve: number; manifestPins?: readonly ScopeInventoryPin[];
+  trialAcquiredRootIds: ReadonlySet<string>; addedRootIds: readonly string[]; newlyCoveredBytes: number;
+  maxSourceSlots: number; selectorWork: number; selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
+  selectedRootIds: readonly string[]; selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
+  singletonSlotByRoot: ReadonlyMap<string, PoolSlot>; witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
+  candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>; fitCandidate: RepackWithAcquiredParams["fitCandidate"]; startedAt: number;
 }>) {
   const {
     input, baseTask, originIndex, baseIndex, pool, incumbentRoots, budget, nonSourceEntries, cost, finalizationReserve,
-    addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection, selectedRootIds,
-    selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, fitCandidate, startedAt
+    manifestPins, trialAcquiredRootIds, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
+    selectedRootIds, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot, fitCandidate, startedAt
   } = params;
-  const needsIncrementalFallback = (addedRootIds.length > 0 || newlyCoveredBytes > 0)
-    && (selectorWork < 2 || (selection?.anytime_bounds?.stop_reason === "budget_interrupted"
-      && addedRootIds.some((id) => !selectedRootIds.includes(id))));
-  if (!needsIncrementalFallback) return { extraWork: 0 };
-  const baseKeep = (selectedRootIds.length > 0 ? selectedRootIds : incumbentRoots)
-    .filter((r) => pool.byRoot.has(r)).slice(0, maxSourceSlots);
-  const incrementalRoots = [...baseKeep];
-  for (const id of addedRootIds) {
-    if (incrementalRoots.length >= maxSourceSlots) break;
-    if (!incrementalRoots.includes(id) && pool.byRoot.has(id)) incrementalRoots.push(id);
-  }
+  const needsFallback = (addedRootIds.length > 0 || newlyCoveredBytes > 0)
+    && (selectorWork < 2 || (selection?.anytime_bounds?.stop_reason === "budget_interrupted" && addedRootIds.some((id) => !selectedRootIds.includes(id))));
+  if (!needsFallback) return { extraWork: 0 };
+  const baseIncumbentRoots = (selectedRootIds.length > 0 ? selectedRootIds : incumbentRoots).filter((r) => pool.byRoot.has(r)).slice(0, maxSourceSlots);
+  const pendingAdditions = addedRootIds.filter((id) => pool.byRoot.has(id) && !baseIncumbentRoots.includes(id));
+  const incrementalRoots = buildFallbackIncrementalRoots(baseIncumbentRoots, pendingAdditions, maxSourceSlots, candsByRoot);
   if (incrementalRoots.length === 0 || availableLoopWork(input, cost, finalizationReserve) < 1) return { extraWork: 0 };
-
-  const shareSlots = buildIncrementalShareSlots(
-    incrementalRoots, pool, baseIndex, baseTask, input, budget.max_total_tokens, singletonSlotByRoot, witnessSlotByRoot
-  );
-  const witnessSlots = new Map<string, PoolSlot>();
-  for (const r of incrementalRoots) {
-    const s = witnessSlotByRoot.get(r) ?? shareSlots.get(r) ?? selectedSlotByRoot.get(r);
-    if (s !== undefined) witnessSlots.set(r, s);
-  }
-  const seenKeys = new Set<string>();
-  const distinctTrials: ReadonlyMap<string, PoolSlot>[] = [];
   const isPassage = input.response_view === "passage";
-  for (const candidateMap of [selectedSlotByRoot, shareSlots, witnessSlots]) {
-    if (!slotsFitTokenBudget(incrementalRoots, candidateMap, pool, baseIndex, nonSourceEntries.length, input.workspace_id, budget.max_total_tokens, isPassage)) continue;
-    const key = incrementalRoots.map((r) => { const s = candidateMap.get(r) ?? pool.byRoot.get(r)!; return `${r}:${s.start_byte}-${s.end_byte}:${s.extra_fragments?.length ?? 0}`; }).join("|");
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    distinctTrials.push(candidateMap);
-  }
+  const distinctTrials = collectFittedIncrementalTrials({
+    incrementalRoots, pool, baseIndex, baseTask, input, maxTotalTokens: budget.max_total_tokens,
+    nonSourceCount: nonSourceEntries.length, isPassage, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot
+  });
+  const taskContext: PackTaskContext = {
+    contract: baseTask.contract, observations: baseTask.observations,
+    ...(baseTask.equality_edges === undefined ? {} : { equality_edges: baseTask.equality_edges }),
+    ...(baseTask.difference_edges === undefined ? {} : { difference_edges: baseTask.difference_edges }),
+    ...(baseTask.guard_constraints === undefined ? {} : { guard_constraints: baseTask.guard_constraints }),
+    ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate })
+  };
+  const incumbentSlots = selectedRootIds.length > 0 ? selectedSlotByRoot : captureBaseIndexSlots(baseIndex, pool);
+  const incumbentCands = buildPackCandidatesForEvaluation(baseIncumbentRoots, incumbentSlots, pool, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins);
+  const incumbentScore = incumbentCands.length === 0 ? emptyPackScore(true) : evaluatePack(incumbentCands, taskContext);
   const remWork = availableLoopWork(input, cost, finalizationReserve);
-  const slotTrials = remWork <= 1
-    ? [...distinctTrials].reverse()
-    : (remWork === 2 && distinctTrials.length === 3
-        ? [distinctTrials[0]!, distinctTrials[2]!, distinctTrials[1]!]
-        : distinctTrials);
+  const slotTrials = remWork <= 1 ? [...distinctTrials].reverse() : (remWork === 2 && distinctTrials.length === 3 ? [distinctTrials[0]!, distinctTrials[2]!, distinctTrials[1]!] : distinctTrials);
   let extraWork = 0;
-  for (const slotMap of slotTrials) {
+  for (const { roots: trialRoots, slotMap } of slotTrials) {
     if (availableLoopWork(input, cost, finalizationReserve) < 1) break;
     cost.add("index", { budget_work: 1 });
     cost.addFieldBudgetWork(1);
     extraWork += 1;
-    const trial = assembleCandidateIndex(originIndex, baseIndex, pool, incrementalRoots, nonSourceEntries, slotMap);
+    const trialCands = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins);
+    const trialScore = evaluatePack(trialCands, taskContext);
+    if (trialScore === null || (incumbentScore !== null && isStrictlyBetter(incumbentScore, trialScore, true, baseTask.contract.objective))) continue;
+    const trial = assembleCandidateIndex(originIndex, baseIndex, pool, trialRoots, nonSourceEntries, slotMap);
     let fits = false;
-    try { fits = fitCandidate(trial, incrementalRoots, 0); } catch { fits = false; }
+    try { fits = fitCandidate(trial, trialRoots, 0); } catch { fits = false; }
     if (fits) {
+      const lowerBoundL = Math.max(0, Math.trunc(scalarUtility(trialScore, taskContext)));
+      const upperBoundU = Math.max(lowerBoundL, Math.trunc(selection?.anytime_bounds?.upper_bound_U ?? computeFallbackInterruptedUb(trialCands, maxSourceSlots, taskContext)));
+      const prevF = selection?.anytime_bounds?.frontier_summary;
       return {
         accepted: {
-          selectedRootIds: incrementalRoots, assembled: trial,
-          diagnostics: { candidate_count: pool.byRoot.size, selected_roots: incrementalRoots, select_ms: Math.max(0, performance.now() - startedAt) },
-          retainIncumbentBackup: false
+          selectedRootIds: trialRoots, assembled: trial, retainIncumbentBackup: false,
+          diagnostics: {
+            anytime_bounds: {
+              lower_bound_L: lowerBoundL, upper_bound_U: upperBoundU, stop_reason: "budget_interrupted" as const, encoder_fit_verified: true,
+              frontier_summary: {
+                unsplit_nodes: prevF?.unsplit_nodes ?? Math.max(1, pool.byRoot.size), pruned_by_upper_bound: prevF?.pruned_by_upper_bound ?? 0,
+                pruned_by_shared_dominance: prevF?.pruned_by_shared_dominance ?? 0, max_frontier_ub: upperBoundU
+              }
+            },
+            candidate_count: pool.byRoot.size, selected_roots: trialRoots, select_ms: Math.max(0, performance.now() - startedAt)
+          }
         },
         extraWork
       };
     }
   }
   return { extraWork };
+}
+
+function captureBaseIndexSlots(baseIndex: InformationIndex, pool: Readonly<{ byRoot: Map<string, PoolSlot> }>): Map<string, PoolSlot> {
+  const baseEnrichment = captureIndexPassageEnrichment(baseIndex);
+  const out = new Map<string, PoolSlot>();
+  for (const entry of baseIndex.entries) {
+    if (entry.target.kind !== "source_evidence") continue;
+    const poolSlot = pool.byRoot.get(entry.target.root_id);
+    if (poolSlot === undefined) continue;
+    const { extra_fragments: _mutExtra, ...poolBase } = poolSlot;
+    const extra = baseEnrichment?.[indexEntryCacheKey(entry)]?.extra_fragments;
+    out.set(entry.target.root_id, {
+      ...poolBase, entry, start_byte: entry.target.span?.content_start ?? poolSlot.start_byte,
+      end_byte: entry.target.span?.content_end ?? poolSlot.end_byte,
+      ...(extra === undefined ? {} : { extra_fragments: [...extra] })
+    });
+  }
+  return out;
 }
 
 /** Verifies rendered passage text and passage enrichment charges fit within the encoded envelope budget. */

@@ -71,6 +71,7 @@ export const CallerObservationProposalSchema = z.object({
   mention_span_id: BoundedIdSchema,
   supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
   caller_quote: z.string().max(65536).optional(),
+  value_quote: z.string().max(65536).optional(),
   observation_kind: ObservationKindSchema.optional(),
   canonical_key: BoundedIdSchema.optional(),
   compatibility_keys: z.array(BoundedIdSchema).max(32).readonly().optional(),

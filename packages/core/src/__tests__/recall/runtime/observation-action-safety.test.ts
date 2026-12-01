@@ -2016,4 +2016,110 @@ describe("observation action safety invariants", () => {
     expect(loopRes.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toContain("obs-600-800");
     expect(loopRes.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
   });
+
+  it("exchanges full-slot zero-obligation incumbents for added obligation roots under 6000B budget and enforces PackScore non-degradation", () => {
+    const mkDigest = (idx: number) => `sha256:${idx.toString(16).padStart(64, "0")}`;
+    const obsRecords = Array.from({ length: 4 }, (_, i) => {
+      const text = `wit-ob-${i} ${"m".repeat(320)}`;
+      const exp = { workspace_id: "ws-safety", root_id: `root-ob-${i}`, source_version: "v1", content_digest: mkDigest(100 + i), start_byte: 0, end_byte: text.length, text };
+      const cat = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: 0, rel_end: 8 }] });
+      const res = admitGroundedObservation(cat, {
+        observation_id: `obs-ex-${i}`, task_revision: "rev-ex", root_id: exp.root_id,
+        source_version: "v1", content_digest: exp.content_digest, mention_span_id: requireHostSpan(cat, `wit-ob-${i}`).span_id,
+        canonical_key: `key-ex-${i}`, compatibility_keys: ["exchange"],
+        subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+      });
+      if (res.status !== "admitted") throw new Error(res.reason);
+      return { text, exp, obs: res.observation };
+    });
+    const incRows = Array.from({ length: 20 }, (_, i) => {
+      const content = `incumbent-${i} ${"n".repeat(320)}`;
+      return {
+        kind: "source_record" as const, workspace_id: "ws-safety", root_id: `root-inc0-${i}`,
+        revision: "v1", digest: mkDigest(i + 1), evidence_object_id: null, scope_class: "project",
+        content, content_start: 0, content_end: content.length, content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+      };
+    });
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-ex", query_digest: DIG_C,
+      query_tokens: ["exchange"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-ex", scope_kind: "open_corpus" }
+    };
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "exchange", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 512_000, page_budget: 20, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 16_000, max_encoded_bytes: 65_536 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: incRows, nativeVisits: 20, nativeBytes: 6_800, rowsRead: 20, bytesRead: 6_800, truncated: false, unavailable: false }),
+        sourceRoot: (req) => {
+          const row = incRows.find((r) => r.root_id === req.rootId);
+          return row === undefined ? { row: null, unavailable: true, rowsRead: 0, bytesRead: 0 } : { row, unavailable: false, rowsRead: 1, bytesRead: row.content.length };
+        }
+      }
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const reqInput = {
+      workspace_id: "ws-safety", query_text: "exchange", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 12, memory_bytes: 512_000, page_budget: 20, finalization_reserve: 10, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 6_000, max_encoded_bytes: 65_536 },
+      snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {},
+      task_evidence: { mode: "select" as const, contract, observations: obsRecords.map((r) => r.obs), max_observation_steps: 1 }
+    } as unknown as ConditionalFieldRecallRequest;
+    const pool = buildInitialPool(seedRun.index, reqInput);
+    for (const { text, exp } of obsRecords) {
+      const e = sourceIndexEntry({
+        workspace_id: "ws-safety", root_kind: "source_record", root_id: exp.root_id,
+        source_version: "v1", content_digest: exp.content_digest, evidence_object_id: null,
+        association_milligrades: 500, hypothesis_id: "h-ex", program_state: "p-ex", time_state: INTERPRETATION_CLOCK, output_binding: "b-ex"
+      });
+      pool.byRoot.set(exp.root_id, {
+        entry: { ...e, target: sourceRecallTarget({ workspace_id: "ws-safety", root_kind: "source_record", root_id: exp.root_id, source_version: "v1", content_digest: exp.content_digest, evidence_object_id: null, span: { content_start: 0, content_end: text.length, retained_extent: "body", content_complete: true, original_complete: true } }) },
+        preview: text, start_byte: 0, end_byte: text.length, retained_extent: "body", content_complete: true, original_complete: true
+      });
+    }
+    const incumbentRoots = incRows.map((r) => r.root_id);
+    const addedRootIds = obsRecords.map((r) => r.exp.root_id);
+    const repacked = repackWithAcquiredCandidates({
+      input: reqInput, baseTask: reqInput.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool, incumbentRoots, budget: { max_total_tokens: 6_000, max_encoded_bytes: 65_536 }, nonSourceEntries: pool.nonSourceEntries,
+      cost: new RequestCostLedger(), finalizationReserve: 10, addedRootIds, newlyCoveredBytes: 1_300,
+      trialAcquiredRootIds: new Set(addedRootIds), fitCandidate: () => true
+    });
+    expect(repacked.retainIncumbentBackup).toBe(false);
+    expect(repacked.selectedRootIds.length).toBeLessThanOrEqual(20);
+    for (const id of addedRootIds) expect(repacked.selectedRootIds).toContain(id);
+    expect(repacked.diagnostics.anytime_bounds).toMatchObject({ stop_reason: "budget_interrupted", encoder_fit_verified: true });
+    expect(repacked.diagnostics.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(repacked.diagnostics.anytime_bounds!.upper_bound_U);
+
+    // Non-degradation gate: extending an existing witness root with extra zero-utility bytes cannot replace the tighter incumbent.
+    const bloatText = `${obsRecords[0]!.text}${"z".repeat(400)}`;
+    const bloatSeed = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "exchange", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 512_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 4_096, max_encoded_bytes: 32_768 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [{ ...incRows[0]!, root_id: "root-ob-0", digest: obsRecords[0]!.exp.content_digest, content: obsRecords[0]!.text, content_end: obsRecords[0]!.text.length }], nativeVisits: 1, nativeBytes: 330, rowsRead: 1, bytesRead: 330, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: { ...incRows[0]!, root_id: "root-ob-0", digest: obsRecords[0]!.exp.content_digest, content: obsRecords[0]!.text, content_end: obsRecords[0]!.text.length }, unavailable: false, rowsRead: 1, bytesRead: 330 })
+      }
+    } as unknown as ConditionalFieldRecallRequest);
+    const bloatPool = buildInitialPool(bloatSeed.index, reqInput);
+    const slot0 = bloatPool.byRoot.get("root-ob-0")!;
+    bloatPool.byRoot.set("root-ob-0", { ...slot0, preview: bloatText, end_byte: bloatText.length });
+    const rejectedDegrade = repackWithAcquiredCandidates({
+      input: { ...reqInput, budget: { ...reqInput.budget, page_budget: 2 }, task_evidence: { mode: "select", contract, observations: [obsRecords[0]!.obs], max_observation_steps: 1 } } as unknown as ConditionalFieldRecallRequest,
+      baseTask: { mode: "select", contract, observations: [obsRecords[0]!.obs], max_observation_steps: 1 },
+      originIndex: bloatSeed.index, baseIndex: bloatSeed.index, pool: bloatPool, incumbentRoots: ["root-ob-0"],
+      budget: { max_total_tokens: 4_096, max_encoded_bytes: 32_768 }, nonSourceEntries: bloatPool.nonSourceEntries,
+      cost: new RequestCostLedger(), finalizationReserve: 10, addedRootIds: [], newlyCoveredBytes: 400,
+      trialAcquiredRootIds: new Set(), fitCandidate: () => true
+    });
+    expect(rejectedDegrade.retainIncumbentBackup).toBe(true);
+  });
 });

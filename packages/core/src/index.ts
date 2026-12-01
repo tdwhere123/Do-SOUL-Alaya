@@ -260,8 +260,11 @@ export {
 export {
   admitGroundedObservation,
   admitGroundedObservations,
-  computeExposureSlicePin,
   isBareCountNumeral,
+  type ObservationAdmissionOptions
+} from "./recall/observation/grounded-observation-admission.js";
+export {
+  computeExposureSlicePin,
   issueHostSpanCatalog,
   issuePublicSpansForSlice,
   parsePinnedPublicSpanPin,
@@ -269,7 +272,6 @@ export {
   requireHostSpan,
   verifyCatalogBoundToExposure,
   type EdgeAdmissionOptions,
-  type ObservationAdmissionOptions,
   type SpanCatalogOptions,
   type VerifiedEdgeCatalogIndex
 } from "./recall/observation/span-catalog.js";

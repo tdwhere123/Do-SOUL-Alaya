@@ -1,18 +1,12 @@
 import {
-  GroundedObservationInputSchema,
-  GroundedObservationSchema,
   HostSpanCatalogSchema,
   SourceExposureDescriptorSchema,
   canonicalJson,
   deepFreeze,
   type GroundedObservation,
-  type GroundedObservationInput,
   type HostSpanCatalog,
   type IssuedSpanEntry,
   type IssuedSpanKind,
-  type ObservationAdmissionRefusalReason,
-  type ObservationAdmissionResult,
-  type ObservationReadTarget,
   type PublicIssuedSpan,
   type SourceExposureDescriptor,
   type SourceSemanticResourceLedger
@@ -44,12 +38,6 @@ export function computeExposureSlicePin(
 export function parsePinnedPublicSpanPin(spanId: string): string | undefined {
   return PINNED_PUBLIC_SPAN_ID_RE.exec(spanId)?.[1];
 }
-
-export type ObservationAdmissionOptions = Readonly<{
-  reject_bare_count_summary?: boolean;
-  allow_ungrounded_temporal_span?: boolean;
-  meter?: SourceSemanticResourceLedger;
-}>;
 
 /** Deterministically issues host-grounded UTF-8 span IDs inside an authorized versioned exposure. */
 export function issueHostSpanCatalog(
@@ -165,85 +153,6 @@ export function verifyCatalogBoundToExposure(catalogInput: HostSpanCatalog): Hos
   return frozen;
 }
 
-/** Admits a single GroundedObservation verified against a host span catalog and pinned exposure. */
-export function admitGroundedObservation(
-  catalogInput: HostSpanCatalog,
-  candidateInput: GroundedObservationInput,
-  options?: ObservationAdmissionOptions
-): ObservationAdmissionResult {
-  const catalog = verifyCatalogBoundToExposure(catalogInput);
-  const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
-  return admitObservationWithVerifiedCatalog(catalog, spanMap, candidateInput, options);
-}
-
-/** Admits a batch of candidate observations, verifying the HostSpanCatalog once per batch. */
-export function admitGroundedObservations(
-  catalogInput: HostSpanCatalog,
-  candidates: readonly GroundedObservationInput[],
-  options?: ObservationAdmissionOptions
-): Readonly<{ catalog: HostSpanCatalog; admitted: readonly GroundedObservation[]; results: readonly ObservationAdmissionResult[] }> {
-  const catalog = verifyCatalogBoundToExposure(catalogInput);
-  const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
-  const results = candidates.map((candidate) => admitObservationWithVerifiedCatalog(catalog, spanMap, candidate, options));
-  applyDisjointSiblingTemporalLocality(results, candidates, options);
-  const admitted = results
-    .filter((r): r is Extract<ObservationAdmissionResult, { status: "admitted" }> => r.status === "admitted")
-    .map((r) => r.observation);
-  return { catalog, admitted, results };
-}
-
-function admitObservationWithVerifiedCatalog(
-  catalog: HostSpanCatalog,
-  spanMap: ReadonlyMap<string, IssuedSpanEntry>,
-  candidateInput: GroundedObservationInput,
-  options?: ObservationAdmissionOptions
-): ObservationAdmissionResult {
-  const candidate = GroundedObservationInputSchema.parse(candidateInput);
-  options?.meter?.charge(1, 256, "grounded observation admission");
-  const { exposure } = catalog;
-  const mentionFailure = validateMentionSpanAndMetadata(exposure, candidate, spanMap, options);
-  if (mentionFailure !== null) return mentionFailure;
-
-  const mentionSpan = spanMap.get(candidate.mention_span_id)!;
-  const supporting = resolveSupportingSpans(candidate, spanMap);
-  if ("reason" in supporting) return supporting;
-  const temporal = resolveTemporalReading(candidate, spanMap, mentionSpan, options);
-  if ("reason" in temporal) return temporal;
-
-  const observation = GroundedObservationSchema.parse({
-    observation_id: candidate.observation_id,
-    ...(candidate.task_revision === undefined ? {} : { task_revision: candidate.task_revision }),
-    workspace_id: exposure.workspace_id,
-    root_id: exposure.root_id,
-    source_version: exposure.source_version,
-    content_digest: exposure.content_digest,
-    mention_span: mentionSpan,
-    supporting_spans: supporting.spans,
-    verbatim_text: mentionSpan.text,
-    observation_kind: candidate.observation_kind ?? "instance_mention",
-    ...(candidate.canonical_key === undefined ? {} : { canonical_key: candidate.canonical_key }),
-    compatibility_keys: candidate.compatibility_keys ?? [],
-    subject_match: candidate.subject_match,
-    category_match: candidate.category_match,
-    realization_state: candidate.realization_state,
-    ...(candidate.realization_guard === undefined ? {} : { realization_guard: candidate.realization_guard }),
-    temporal_reading: temporal.reading,
-    ...(candidate.state_value === undefined ? {} : { state_value: candidate.state_value }),
-    ...(candidate.bindings === undefined ? {} : { bindings: candidate.bindings }),
-    ...(candidate.goal_ids === undefined ? {} : { goal_ids: candidate.goal_ids }),
-    ...(candidate.measure === undefined ? {} : { measure: candidate.measure }),
-    ...(candidate.support_role === undefined ? {} : { support_role: candidate.support_role }),
-    ...(candidate.referent_resolution === undefined ? {} : { referent_resolution: candidate.referent_resolution }),
-    ...(candidate.effective_at_iso === undefined ? {} : { effective_at_iso: candidate.effective_at_iso }),
-    ...(exposure.recorded_at === undefined ? {} : { recorded_at: exposure.recorded_at }),
-    ...(candidate.supersedes_observation_id === undefined ? {} : { supersedes_observation_id: candidate.supersedes_observation_id }),
-    read_target: expectedReadTarget(exposure)
-  });
-
-  options?.meter?.retain(observation, "admitted grounded observation");
-  return { status: "admitted", observation };
-}
-
 export type GroundedEdgeSpanInput = Readonly<{
   edge_id: string; left_observation_id: string; right_observation_id: string;
   supporting_span_ids?: readonly string[]; supporting_spans?: readonly IssuedSpanEntry[];
@@ -346,174 +255,4 @@ function verifySpanInIndex(span: IssuedSpanEntry, idx: VerifiedEdgeCatalogIndex,
   const found = idx.exactSpansByJson.get(canonicalJson(normalized)) ?? idx.exactSpansByJson.get(canonicalJson(span));
   if (found !== undefined) return found;
   throw new CoreError("VALIDATION", `supporting span ${span.span_id} (${span.root_id}@${span.source_version}) is not verified in supplied HostSpanCatalogs`);
-}
-
-/** Language-agnostic check for bare numeric strings lacking any alphabetic referent. */
-export function isBareCountNumeral(text: string): boolean {
-  const normalized = text.trim().replace(/^[([{"'`]+|[.,!?;:\])}"'`]+$/gu, "").trim();
-  if (normalized.length === 0) return true;
-  return /^[\p{N}]+(?:[.,\s-][\p{N}]+)*$/u.test(normalized);
-}
-
-function validateMentionSpanAndMetadata(
-  exposure: SourceExposureDescriptor,
-  candidate: GroundedObservationInput,
-  spanMap: ReadonlyMap<string, IssuedSpanEntry>,
-  options?: ObservationAdmissionOptions
-): (ObservationAdmissionResult & { status: "rejected" }) | null {
-  if (candidate.root_id !== exposure.root_id || candidate.source_version !== exposure.source_version || candidate.content_digest !== exposure.content_digest) {
-    return reject(candidate.observation_id, "version_or_digest_mismatch", `candidate (${candidate.root_id}@${candidate.source_version}) does not match exposure`);
-  }
-  if (candidate.recorded_at !== undefined && candidate.recorded_at !== exposure.recorded_at) {
-    return reject(candidate.observation_id, "exposure_metadata_mismatch", "caller recorded_at contradicts exposure recorded_at");
-  }
-  if (candidate.read_target !== undefined && canonicalJson(candidate.read_target) !== canonicalJson(expectedReadTarget(exposure))) {
-    return reject(candidate.observation_id, "exposure_metadata_mismatch", "caller read_target contradicts exposure metadata");
-  }
-  const mentionSpan = spanMap.get(candidate.mention_span_id);
-  if (mentionSpan === undefined) {
-    return reject(candidate.observation_id, "unknown_mention_span", `span_id ${candidate.mention_span_id} not in exposure catalog`);
-  }
-  const boundaryFailure = checkSpanBoundaries(exposure, mentionSpan, candidate.observation_id);
-  if (boundaryFailure !== null) return boundaryFailure;
-  if (candidate.caller_quote !== undefined && candidate.caller_quote !== mentionSpan.text) {
-    return reject(candidate.observation_id, "quote_mismatch", `caller_quote does not match host span bytes for ${mentionSpan.span_id}`);
-  }
-  const observationKind = candidate.observation_kind ?? "instance_mention";
-  if (observationKind === "count_summary" && options?.reject_bare_count_summary === true) {
-    return reject(candidate.observation_id, "count_summary_rejected", "count_summary observations rejected under policy");
-  }
-  if ((observationKind !== "count_summary" || options?.reject_bare_count_summary === true) && isBareCountNumeral(mentionSpan.text)) {
-    return reject(candidate.observation_id, "count_numeral_without_referent", `bare count numeral ${JSON.stringify(mentionSpan.text)} lacks a referent`);
-  }
-  return null;
-}
-
-function resolveSupportingSpans(
-  candidate: GroundedObservationInput,
-  spanMap: ReadonlyMap<string, IssuedSpanEntry>
-): Readonly<{ spans: readonly IssuedSpanEntry[] }> | (ObservationAdmissionResult & { status: "rejected" }) {
-  const spans: IssuedSpanEntry[] = [];
-  for (const sSpanId of candidate.supporting_span_ids ?? []) {
-    const sSpan = spanMap.get(sSpanId);
-    if (sSpan === undefined) return reject(candidate.observation_id, "unknown_supporting_span", `supporting span_id ${sSpanId} not in exposure catalog`);
-    spans.push(sSpan);
-  }
-  return { spans };
-}
-
-function findUtf8QuoteByteOccurrences(
-  timeSpan: IssuedSpanEntry,
-  quote: string
-): readonly Readonly<{ relStart: number; relEnd: number }>[] {
-  const quoteBytes = Buffer.from(quote, "utf8");
-  if (quoteBytes.length === 0 || quoteBytes.toString("utf8") !== quote || quote.trim().length === 0) return [];
-  const timeBytes = Buffer.from(timeSpan.text, "utf8");
-  const out: Array<{ relStart: number; relEnd: number }> = [];
-  let bytePos = 0;
-  while (bytePos <= timeBytes.length - quoteBytes.length) {
-    const hit = timeBytes.indexOf(quoteBytes, bytePos);
-    if (hit === -1) break;
-    const end = hit + quoteBytes.length;
-    if (isUtf8Boundary(timeBytes, hit) && isUtf8Boundary(timeBytes, end)) {
-      out.push({ relStart: timeSpan.rel_start + hit, relEnd: timeSpan.rel_start + end });
-    }
-    bytePos = hit + 1;
-  }
-  return out;
-}
-
-function resolveTemporalReading(
-  candidate: GroundedObservationInput,
-  spanMap: ReadonlyMap<string, IssuedSpanEntry>,
-  mentionSpan: IssuedSpanEntry,
-  options?: ObservationAdmissionOptions
-): Readonly<{ reading: GroundedObservation["temporal_reading"] }> | (ObservationAdmissionResult & { status: "rejected" }) {
-  if (candidate.temporal_reading.kind === "undated") return { reading: { kind: "undated" } };
-  const timeSpan = spanMap.get(candidate.temporal_reading.time_span_id);
-  if (timeSpan === undefined) return reject(candidate.observation_id, "unknown_supporting_span", `time_span_id ${candidate.temporal_reading.time_span_id} not in catalog`);
-  if (options?.allow_ungrounded_temporal_span !== true) {
-    const quote = candidate.temporal_reading.caller_time_quote;
-    if (quote !== undefined) {
-      const occs = findUtf8QuoteByteOccurrences(timeSpan, quote);
-      if (occs.length === 0 || (timeSpan.span_id === mentionSpan.span_id && quote.trim() === mentionSpan.text.trim())) {
-        return { reading: { kind: "undated" } };
-      }
-    }
-  }
-  return { reading: { kind: "interval", start_iso: candidate.temporal_reading.start_iso, end_iso: candidate.temporal_reading.end_iso, time_span: timeSpan } };
-}
-
-function applyDisjointSiblingTemporalLocality(
-  results: ObservationAdmissionResult[],
-  candidates: readonly GroundedObservationInput[],
-  options?: ObservationAdmissionOptions
-): void {
-  if (options?.allow_ungrounded_temporal_span === true) return;
-  const admittedIdx: number[] = [];
-  for (let i = 0; i < results.length; i += 1) if (results[i]!.status === "admitted") admittedIdx.push(i);
-  if (admittedIdx.length < 2) return;
-  const overlaps = (a: IssuedSpanEntry, b: IssuedSpanEntry): boolean =>
-    Math.max(a.rel_start, b.rel_start) < Math.min(a.rel_end, b.rel_end);
-  const disjoint = (a: IssuedSpanEntry, b: IssuedSpanEntry): boolean =>
-    Math.max(a.rel_start, b.rel_start) >= Math.min(a.rel_end, b.rel_end);
-  const quoteOf = (id: string): string | undefined => {
-    const c = candidates.find((x) => x.observation_id === id);
-    return c !== undefined && c.temporal_reading.kind === "interval" ? c.temporal_reading.caller_time_quote : undefined;
-  };
-  for (const idx of admittedIdx) {
-    const result = results[idx]!;
-    if (result.status !== "admitted") continue;
-    const obs = result.observation;
-    if (obs.temporal_reading.kind !== "interval") continue;
-    const timeSpan = obs.temporal_reading.time_span;
-    const mention = obs.mention_span;
-    const siblings: GroundedObservation[] = [];
-    for (const otherIdx of admittedIdx) {
-      if (otherIdx === idx) continue;
-      const other = results[otherIdx]!;
-      if (other.status === "admitted" && disjoint(mention, other.observation.mention_span)) siblings.push(other.observation);
-    }
-    if (siblings.length === 0) continue;
-    const overlappingSiblings = siblings.filter((s) => overlaps(timeSpan, s.mention_span));
-    if (overlappingSiblings.length === 0) continue;
-    const quote = quoteOf(obs.observation_id);
-    const downgrade = quote === undefined
-      ? overlappingSiblings.some(
-          (sib) => timeSpan.span_id === sib.mention_span.span_id ||
-            (timeSpan.rel_start === sib.mention_span.rel_start && timeSpan.rel_end === sib.mention_span.rel_end)
-        )
-      : !findUtf8QuoteByteOccurrences(timeSpan, quote).some((occ) =>
-          overlappingSiblings.every((sib) => Math.max(occ.relStart, sib.mention_span.rel_start) >= Math.min(occ.relEnd, sib.mention_span.rel_end))
-        );
-    if (!downgrade) continue;
-    const undated = GroundedObservationSchema.parse({ ...obs, temporal_reading: { kind: "undated" } });
-    results[idx] = { status: "admitted", observation: undated };
-  }
-}
-
-function expectedReadTarget(exposure: SourceExposureDescriptor): ObservationReadTarget {
-  return {
-    kind: "pinned_source",
-    workspace_id: exposure.workspace_id,
-    root_id: exposure.root_id,
-    source_version: exposure.source_version,
-    content_digest: exposure.content_digest,
-    ...(exposure.delivery_slot === undefined ? {} : { delivery_id: exposure.delivery_slot.delivery_id, label: exposure.delivery_slot.label })
-  };
-}
-
-function checkSpanBoundaries(exposure: SourceExposureDescriptor, span: IssuedSpanEntry, observationId: string): (ObservationAdmissionResult & { status: "rejected" }) | null {
-  if (span.abs_start < exposure.start_byte || span.abs_end > exposure.end_byte || span.rel_end <= span.rel_start) {
-    return reject(observationId, "span_outside_exposure", `span ${span.span_id} lies outside exposure byte range`);
-  }
-  const bytes = Buffer.from(exposure.text, "utf8");
-  if (!isUtf8Boundary(bytes, span.rel_start) || !isUtf8Boundary(bytes, span.rel_end)) {
-    return reject(observationId, "invalid_utf8_boundary", `span ${span.span_id} has non-UTF-8 boundary offsets`);
-  }
-  return null;
-}
-
-function reject(observationId: string, reason: ObservationAdmissionRefusalReason, detail: string): ObservationAdmissionResult & { status: "rejected" } {
-  return { status: "rejected", observation_id: observationId, reason, detail };
 }

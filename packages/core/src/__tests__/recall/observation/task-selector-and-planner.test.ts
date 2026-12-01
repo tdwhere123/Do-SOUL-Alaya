@@ -912,4 +912,95 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(rlPlan.execution_status).toBe("budget_exhausted");
     expect(rlPlan.execution_stop_reason).toBe("budget_exhausted");
   });
+
+  it("enforces verify_proposal_operands value_quote/measure grounding, multilingual word quantities, same-day recorded_at preservation, and cross-day date stripping", () => {
+    const expSameDay = makeExp("r-op-1", "Purchased two laptops for 416 and 341 EUR", "del-op1", "R01");
+    const expDated = { ...expSameDay, recorded_at: "2023-05-20T05:26:00Z" };
+    const cat1 = catWith(expDated, ["two laptops", "416 and 341 EUR"]);
+    const spanId = requireHostSpan(cat1, "two laptops").span_id;
+    const numsSpanId = requireHostSpan(cat1, "416 and 341 EUR").span_id;
+
+    // 1. Hallucinated value_quote or hallucinated measure on value_quote / span digits is rejected.
+    expect(admitGroundedObservation(cat1, {
+      observation_id: "op-bad-quote", task_revision: "rev-op", root_id: expDated.root_id,
+      source_version: expDated.source_version, content_digest: expDated.content_digest,
+      mention_span_id: spanId, value_quote: "440 EUR",
+      measure: { value: 440, unit: "EUR", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    expect(admitGroundedObservation(cat1, {
+      observation_id: "op-bad-num", task_revision: "rev-op", root_id: expDated.root_id,
+      source_version: expDated.source_version, content_digest: expDated.content_digest,
+      mention_span_id: numsSpanId, value_quote: "416 and 341 EUR",
+      measure: { value: 440, unit: "EUR", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    expect(admitGroundedObservation(cat1, {
+      observation_id: "op-bad-noquote", task_revision: "rev-op", root_id: expDated.root_id,
+      source_version: expDated.source_version, content_digest: expDated.content_digest,
+      mention_span_id: numsSpanId, measure: { value: 440, unit: "EUR", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    // 2. Multilingual word-only quantity passes cleanly when accompanied by verbatim value_quote (zero word lists).
+    const expZh = { ...makeExp("r-op-zh", "买了两台电脑用于测试", "del-opzh", "R02"), recorded_at: "2023-05-20T09:28:00Z" };
+    const catZh = catWith(expZh, ["买了两台电脑"]);
+    const enWord = admitGroundedObservation(cat1, {
+      observation_id: "op-en-word", task_revision: "rev-op", root_id: expDated.root_id,
+      source_version: expDated.source_version, content_digest: expDated.content_digest,
+      mention_span_id: spanId, value_quote: "two laptops",
+      measure: { value: 2, unit: "laptops", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }, effective_at_iso: "2023-05-20T00:00:00Z"
+    }, { verify_proposal_operands: true });
+    const zhWord = admitGroundedObservation(catZh, {
+      observation_id: "op-zh-word", task_revision: "rev-op", root_id: expZh.root_id,
+      source_version: expZh.source_version, content_digest: expZh.content_digest,
+      mention_span_id: requireHostSpan(catZh, "买了两台电脑").span_id, value_quote: "两台",
+      measure: { value: 2, unit: "laptops", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }, effective_at_iso: "2023-05-20T00:00:00Z"
+    }, { verify_proposal_operands: true });
+    expect(enWord.status).toBe("admitted");
+    expect(zhWord.status).toBe("admitted");
+    if (enWord.status === "admitted" && zhWord.status === "admitted") {
+      // Same-day midnight effective_at_iso refines to sub-day recorded_at, preserving 05:26 < 09:28 ordering.
+      expect(enWord.observation.effective_at_iso).toBe("2023-05-20T05:26:00Z");
+      expect(zhWord.observation.effective_at_iso).toBe("2023-05-20T09:28:00Z");
+    }
+
+    // 3. Singular instance measure: value=1 passes without value_quote, and unanchored cross-day undated effective_at_iso is stripped.
+    const crossDayUndated = admitGroundedObservation(cat1, {
+      observation_id: "op-cross-undated", task_revision: "rev-op", root_id: expDated.root_id,
+      source_version: expDated.source_version, content_digest: expDated.content_digest,
+      mention_span_id: spanId, measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }, effective_at_iso: "2023-05-25T00:00:00Z"
+    }, { verify_proposal_operands: true });
+    expect(crossDayUndated.status).toBe("admitted");
+    if (crossDayUndated.status === "admitted") {
+      expect(crossDayUndated.observation.effective_at_iso).toBeUndefined();
+    }
+
+    // 4. Verified interval temporal_reading preserves cross-day effective_at_iso.
+    const expInterval = { ...makeExp("r-op-int", "event on 2023-05-19 about laptops", "del-opint", "R03"), recorded_at: "2023-05-20T05:26:00Z" };
+    const catInt = catWith(expInterval, ["about laptops", "2023-05-19"]);
+    const anchored = admitGroundedObservation(catInt, {
+      observation_id: "op-anchored-int", task_revision: "rev-op", root_id: expInterval.root_id,
+      source_version: expInterval.source_version, content_digest: expInterval.content_digest,
+      mention_span_id: requireHostSpan(catInt, "about laptops").span_id,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2023-05-19T12:00:00Z", end_iso: "2023-05-19T12:00:00Z",
+        time_span_id: requireHostSpan(catInt, "2023-05-19").span_id, caller_time_quote: "2023-05-19"
+      },
+      effective_at_iso: "2023-05-19T12:00:00Z"
+    }, { verify_proposal_operands: true });
+    expect(anchored.status).toBe("admitted");
+    if (anchored.status === "admitted") {
+      expect(anchored.observation.effective_at_iso).toBe("2023-05-19T12:00:00Z");
+    }
+  });
 });

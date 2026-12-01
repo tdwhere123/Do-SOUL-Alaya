@@ -192,7 +192,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     const rejectedObservationIds = new Set<string>();
     for (const group of groupedProposals.values()) {
       const candidates = group.items.map(({ proposal }) => toObservationInput(group.catalog, proposal, caller.contract.task_revision));
-      const batch = admitGroundedObservations(group.catalog, candidates, { meter });
+      const batch = admitGroundedObservations(group.catalog, candidates, { meter, verify_proposal_operands: true });
       for (let i = 0; i < batch.results.length; i += 1) {
         const res = batch.results[i]!;
         if (res.status === "rejected") {
@@ -429,7 +429,7 @@ function toObservationInput(catalog: HostSpanCatalog, proposal: CallerObservatio
     root_id: catalog.exposure.root_id, source_version: catalog.exposure.source_version, content_digest: catalog.exposure.content_digest,
     mention_span_id: proposal.mention_span_id,
     ...(proposal.supporting_span_ids === undefined ? {} : { supporting_span_ids: proposal.supporting_span_ids }),
-    ...(proposal.caller_quote === undefined ? {} : { caller_quote: proposal.caller_quote }),
+    ...(proposal.caller_quote === undefined ? {} : { caller_quote: proposal.caller_quote }), ...(proposal.value_quote === undefined ? {} : { value_quote: proposal.value_quote }),
     ...(proposal.observation_kind === undefined ? {} : { observation_kind: proposal.observation_kind }),
     ...(proposal.canonical_key === undefined ? {} : { canonical_key: proposal.canonical_key }),
     ...(proposal.compatibility_keys === undefined ? {} : { compatibility_keys: proposal.compatibility_keys }),

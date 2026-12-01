@@ -263,7 +263,9 @@ export const GroundedObservationInputSchema = z.object({
   observation_id: BoundedIdSchema, task_revision: BoundedIdSchema.optional(),
   root_id: BoundedIdSchema, source_version: BoundedIdSchema, content_digest: BoundedIdSchema,
   mention_span_id: BoundedIdSchema, supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
-  caller_quote: z.string().max(65536).optional(), observation_kind: ObservationKindSchema.optional(),
+  caller_quote: z.string().max(65536).optional(),
+  value_quote: z.string().max(65536).optional(),
+  observation_kind: ObservationKindSchema.optional(),
   canonical_key: BoundedIdSchema.optional(), compatibility_keys: z.array(BoundedIdSchema).max(32).readonly().optional(),
   subject_match: QualificationTruthSchema, category_match: QualificationTruthSchema,
   realization_state: ObservationRealizationStateSchema, realization_guard: PremiseGuardExprSchema.optional(),
@@ -312,7 +314,8 @@ export type ObservationAdmissionRefusalReason =
   | "quote_mismatch"
   | "count_numeral_without_referent"
   | "count_summary_rejected"
-  | "exposure_metadata_mismatch";
+  | "exposure_metadata_mismatch"
+  | "ungrounded_measure_operand";
 
 export type ObservationAdmissionResult =
   | Readonly<{ status: "admitted"; observation: GroundedObservation }>

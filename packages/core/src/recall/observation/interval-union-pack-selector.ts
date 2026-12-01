@@ -343,7 +343,7 @@ function verifyIncumbentPrefixes(params: Readonly<{
   }
   return { selected, score, exhausted };
 }
-function emptyPackScore(hasTaskContext: boolean): PackScore {
+export function emptyPackScore(hasTaskContext: boolean): PackScore {
   return {
     certified_complete: false, unlocked_component_count: 0, min_distinct: 0, max_distinct: 0,
     ambiguity_width: 0, scope_closed: false, temporal_grounded_count: 0,
@@ -353,7 +353,7 @@ function emptyPackScore(hasTaskContext: boolean): PackScore {
   };
 }
 
-function evaluatePack(
+export function evaluatePack(
   selected: readonly PackCandidatePassage[],
   taskContext: PackTaskContext | undefined,
   precomputedBytes?: number,
@@ -522,7 +522,7 @@ function compareGeneralObjective(candidate: PackScore, incumbent: PackScore, isL
 }
 
 /** Computes a cheap conservative upper bound used when selection is interrupted before search frontier initialization. */
-function computeFallbackInterruptedUb(
+export function computeFallbackInterruptedUb(
   candidates: readonly PackCandidatePassage[], maxSlots: number, taskContext: (PackExposureWindowContext & { contract: TaskContract }) | undefined
 ): number {
   if (taskContext === undefined) {
