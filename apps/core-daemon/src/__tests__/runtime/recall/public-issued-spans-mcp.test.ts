@@ -736,6 +736,159 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
           error: { code: string };
         };
         expect(rejectedSmuggledErr.error.code).toBe("VALIDATION");
+
+        // P1: A pruned edge with a valid delivered pin prefix but nonexistent _S9999 span suffix must STILL fail closed (VALIDATION).
+        const fabricatedValidPinSpanId = foreignSpan.span_id.replace(/_S\d+$/, "_S9999");
+        const prunedFabricatedSpanEdge = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                {
+                  observation_id: "obs-bad-span",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id,
+                  caller_quote: "mismatch quote never present in source"
+                },
+                {
+                  observation_id: "f-obs-2",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id
+                }
+              ],
+              difference_proposals: [
+                {
+                  edge_id: "diff-pruned-fabricated-span-id",
+                  left_observation_id: "obs-bad-span",
+                  right_observation_id: "f-obs-2",
+                  supporting_span_ids: [fabricatedValidPinSpanId],
+                  reason: "fabricated _S9999 span_id under a delivered pin must be rejected before pruning"
+                }
+              ]
+            }
+          }
+        });
+        expect(prunedFabricatedSpanEdge.isError).toBe(true);
+        const prunedFabricatedErr = JSON.parse((prunedFabricatedSpanEdge.content as Array<{ text: string }>)[0]!.text) as {
+          error: { code: string };
+        };
+        expect(prunedFabricatedErr.error.code).toBe("VALIDATION");
+
+        // P1: caller.observations with valid temporal_reading.time_span succeeds, while forged span_id or forged time_span text fails closed (VALIDATION).
+        const foreignTarget = (
+          foreignSpan.text.includes("Alpha") ? t0 : foreignSpan.text.includes("Beta") ? t1 : t2
+        ).target;
+        const validMentionSpan = {
+          span_id: foreignSpan.span_id,
+          workspace_id: WS,
+          root_id: foreignTarget.root_id,
+          source_version: foreignTarget.source_version,
+          content_digest: foreignTarget.content_digest,
+          rel_start: foreignSpan.rel_start,
+          rel_end: foreignSpan.rel_end,
+          abs_start: foreignSpan.abs_start,
+          abs_end: foreignSpan.abs_end,
+          kind: foreignSpan.kind,
+          text: foreignSpan.text
+        };
+        const baseCallerObs = {
+          observation_id: "obs-caller-temporal-test",
+          task_revision: "caller-task-1",
+          workspace_id: WS,
+          root_id: foreignTarget.root_id,
+          source_version: foreignTarget.source_version,
+          content_digest: foreignTarget.content_digest,
+          mention_span: validMentionSpan,
+          supporting_spans: [],
+          verbatim_text: foreignSpan.text,
+          observation_kind: "instance_mention" as const,
+          compatibility_keys: [],
+          subject_match: "true" as const,
+          category_match: "true" as const,
+          realization_state: "realized_current" as const,
+          read_target: {
+            kind: "pinned_source" as const,
+            workspace_id: WS,
+            root_id: foreignTarget.root_id,
+            source_version: foreignTarget.source_version,
+            content_digest: foreignTarget.content_digest
+          }
+        };
+        const validTemporalTimeSpanPage = SoulRecallPassageResponseSchema.parse(
+          await callToolJson(client, "soul.recall", {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                {
+                  observation_id: "f-obs-temporal-prop",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id
+                }
+              ],
+              observations: [
+                {
+                  ...baseCallerObs,
+                  temporal_reading: {
+                    kind: "interval",
+                    start_iso: "2023-09-15T00:00:00.000Z",
+                    end_iso: "2023-09-15T00:00:00.000Z",
+                    time_span: validMentionSpan
+                  }
+                }
+              ]
+            }
+          })
+        );
+        expect(validTemporalTimeSpanPage.task_delivery_receipt?.recoverable_observation_ids).toContain("obs-caller-temporal-test");
+
+        for (const forgedTimeSpan of [
+          { ...validMentionSpan, span_id: fabricatedValidPinSpanId },
+          { ...validMentionSpan, text: "FORGED TEMPORAL QUOTE" }
+        ]) {
+          const forgedTemporalTimeSpanCall = await client.callTool({
+            name: "soul.recall",
+            arguments: {
+              ...baseRecallArgs,
+              task_evidence: {
+                mode: "select",
+                contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+                observation_proposals: [
+                  {
+                    observation_id: "f-obs-temporal-prop",
+                    delivery_id: foreignRecall.delivery_id,
+                    label: "R01",
+                    mention_span_id: foreignSpan.span_id
+                  }
+                ],
+                observations: [
+                  {
+                    ...baseCallerObs,
+                    observation_id: "obs-forged-temporal-span",
+                    temporal_reading: {
+                      kind: "interval",
+                      start_iso: "2023-09-15T00:00:00.000Z",
+                      end_iso: "2023-09-15T00:00:00.000Z",
+                      time_span: forgedTimeSpan
+                    }
+                  }
+                ]
+              }
+            }
+          });
+          expect(forgedTemporalTimeSpanCall.isError).toBe(true);
+          const forgedTemporalErr = JSON.parse((forgedTemporalTimeSpanCall.content as Array<{ text: string }>)[0]!.text) as {
+            error: { code: string };
+          };
+          expect(forgedTemporalErr.error.code).toBe("VALIDATION");
+        }
       });
     });
   });

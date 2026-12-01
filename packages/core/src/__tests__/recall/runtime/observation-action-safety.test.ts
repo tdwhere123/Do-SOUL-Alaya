@@ -1861,4 +1861,78 @@ describe("observation action safety invariants", () => {
     });
     expect(wideLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
   });
+
+  it("caps contiguous continuation byteLimit in full view so 40KB source merges [0, 24000) without spilling to extra_fragments", () => {
+    const srcText = "k".repeat(40_000);
+    const srcCat = issueHostSpanCatalog(
+      { workspace_id: "ws-safety", root_id: "root-full-40k", source_version: "v1", content_digest: DIG_C, start_byte: 0, end_byte: 40_000, text: srcText },
+      { requested_subspans: [{ rel_start: 0, rel_end: 20_000 }] }
+    );
+    const span20k = requireHostSpan(srcCat, srcText.slice(0, 20_000));
+    const obsFull = admitGroundedObservation(srcCat, {
+      observation_id: "obs-full-20k", task_revision: "rev-full-40k", root_id: "root-full-40k",
+      source_version: "v1", content_digest: DIG_C, mention_span_id: span20k.span_id,
+      canonical_key: "full-wide-witness", compatibility_keys: ["fullwide"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }
+    });
+    if (obsFull.status !== "admitted") throw new Error(obsFull.reason);
+    const fullContract = TaskContractSchema.parse({
+      contract_version: 1, task_revision: "rev-full-40k", query_digest: DIG_C,
+      query_tokens: ["fullwide"], objective: { kind: "enumerate" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-full-40k", scope_kind: "open_corpus" }
+    });
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "fullwide", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 24_000, max_encoded_bytes: 65_536 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {}
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const callsSeen: Array<Readonly<{ offset: number; byteLimit: number | undefined }>> = [];
+    const fullLoop = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "fullwide", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+        delivery_budget: { max_total_tokens: 24_000, max_encoded_bytes: 65_536 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "full",
+        readers: {
+          sourceRoot: (req) => {
+            const start = Math.min(40_000, req.offset ?? 0);
+            callsSeen.push({ offset: start, byteLimit: req.byteLimit });
+            const end = Math.min(40_000, start + (req.byteLimit ?? 16_384));
+            return {
+              row: {
+                kind: "source_record", workspace_id: "ws-safety", root_id: "root-full-40k",
+                revision: "v1", digest: DIG_C, evidence_object_id: null, scope_class: "project",
+                content: srcText.slice(start, end), content_start: start, content_end: end,
+                content_complete: end >= 40_000, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+              },
+              unavailable: false, rowsRead: 1, bytesRead: end - start
+            };
+          }
+        },
+        task_evidence: { mode: "select", contract: fullContract, observations: [obsFull.observation], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-full-40k", requestDigest: "req-full-40k"
+    });
+    expect(callsSeen).toEqual([
+      { offset: 0, byteLimit: 16_384 },
+      { offset: 16_384, byteLimit: 7_616 }
+    ]);
+    const fullEntry = fullLoop.index.entries.find((e) => e.target.kind === "source_evidence" && e.target.root_id === "root-full-40k");
+    const fullSpan = fullEntry?.target.kind === "source_evidence" ? fullEntry.target.span : undefined;
+    expect(fullSpan).toMatchObject({ content_start: 0, content_complete: false });
+    expect(fullSpan?.content_end).toBeGreaterThanOrEqual(20_000);
+    expect(fullSpan?.content_end).toBeLessThanOrEqual(24_000);
+    expect(fullEntry?.target.kind === "source_evidence" ? fullEntry.target.extra_fragments : undefined).toBeUndefined();
+    expect(fullLoop.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toContain("obs-full-20k");
+    expect(fullLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
+  });
 });

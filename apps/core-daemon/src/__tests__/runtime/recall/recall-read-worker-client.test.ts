@@ -677,7 +677,7 @@ describe("RecallReadWorkerClient", () => {
           expect(out.execution_receipt?.task_delivery_receipt?.resource_vector.open_actions_taken).toBeGreaterThanOrEqual(1);
           expect(fixture.repository instanceof SqliteSourceIndexRepository).toBe(true);
 
-          // P2: Sub-threshold request budget (work_units < 65_536) skips bridge prepareSourceQuery calls before snapshot start.
+          // P2: Sub-threshold or borderline request budget (work_units - finalization_reserve < 65_536 + 4_096) skips bridge prepareSourceQuery calls before snapshot start.
           const subThresholdQueries: string[] = [];
           const subClient = createRecallReadWorkerClient({
             databaseFilename: fixture.filename,
@@ -699,12 +699,21 @@ describe("RecallReadWorkerClient", () => {
                 await subClient.conditionalFieldPort.recall(captured)
               )
             );
-            expect(subThresholdQueries).toEqual(["initial seed"]);
+            await subClient.conditionalFieldPort.withPreparedExecution!(
+              {
+                ...baseReq,
+                budget: { ...baseReq.budget, work_units: 65_536 }
+              } as unknown as Parameters<NonNullable<typeof subClient.conditionalFieldPort.withPreparedExecution>>[0],
+              async (captured) => await withRecallReadSnapshot(subClient.readSnapshot, async () =>
+                await subClient.conditionalFieldPort.recall(captured)
+              )
+            );
+            expect(subThresholdQueries).toEqual(["initial seed", "initial seed"]);
           } finally {
             await subClient.close();
           }
 
-          // P2: Attempted bridge preparation receipts propagate known sums and preserve unknown (null) provider_calls.
+          // P2: Attempted bridge preparation receipts propagate known sums, preserve unknown (null) provider_calls, and expose bridge_query_preparations.
           const apiClient = createRecallReadWorkerClient({
             databaseFilename: fixture.filename,
             workerUrl,
@@ -727,6 +736,12 @@ describe("RecallReadWorkerClient", () => {
               )
             );
             expect(sumOut.execution_receipt?.task_delivery_receipt?.resource_vector.provider_calls).toBe(3);
+            const bridgePreps = (
+              sumOut.execution_receipt as { bridge_query_preparations?: Record<string, { external_api_attempts?: number | null }> } | undefined
+            )?.bridge_query_preparations;
+            expect(bridgePreps).toBeDefined();
+            expect(Object.keys(bridgePreps ?? {}).some((q) => q.includes("alpha") && q.includes("beta"))).toBe(true);
+            expect(Object.values(bridgePreps ?? {}).every((r) => r.external_api_attempts === 2)).toBe(true);
           } finally {
             await apiClient.close();
           }

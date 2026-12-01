@@ -229,10 +229,9 @@ export function upsertHydratedRowIntoPool(
   input: ConditionalFieldRecallRequest,
   pool: Readonly<{ byRoot: Map<string, PoolSlot>; templateEntry?: IndexEntry }>,
   row: SourceRootObserverRow,
-  budgetMaxTokens: number,
-  requestedOffset = 0
+  budgetMaxTokens: number, requestedOffset = 0, maxChunkBytes = budgetMaxTokens
 ): number {
-  const { chunkStart, chunkEnd, chunkText, isComplete } = extractBoundedRowChunk(row, requestedOffset, budgetMaxTokens);
+  const { chunkStart, chunkEnd, chunkText, isComplete } = extractBoundedRowChunk(row, requestedOffset, maxChunkBytes);
   const existing = pool.byRoot.get(row.root_id);
   if (existing !== undefined) {
     if (existing.entry.target.kind === "source_evidence" &&
@@ -380,11 +379,11 @@ function rewindowSlotForWitness(
 
 function readPinnedRootWithFallback(
   params: Readonly<{
-    input: ConditionalFieldRecallRequest; target: PinTarget; readOffset: number;
-    budgetMaxTokens: number; cost: RequestCostLedger; finalReserve: number; releasedPreLoopNativeBytes: number;
+    input: ConditionalFieldRecallRequest; target: PinTarget; readOffset: number; budgetMaxTokens: number;
+    maxChunkBytes: number; cost: RequestCostLedger; finalReserve: number; releasedPreLoopNativeBytes: number;
   }>
 ) {
-  const { input, target, readOffset, budgetMaxTokens, cost, finalReserve, releasedPreLoopNativeBytes } = params;
+  const { input, target, readOffset, budgetMaxTokens, maxChunkBytes, cost, finalReserve, releasedPreLoopNativeBytes } = params;
   const attempt = (rootKind: SourceEvidenceRootKind) => {
     const rem = availableLoopWork(input, cost, finalReserve);
     const remBytes = remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes);
@@ -392,7 +391,7 @@ function readPinnedRootWithFallback(
     const page = input.readers.sourceRoot!({
       purpose: "payload", workspaceId: input.workspace_id, rootKind, rootId: target.root_id,
       revision: target.source_version, digest: target.content_digest, offset: readOffset,
-      byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+      byteLimit: Math.min(16_384, maxChunkBytes, remBytes),
       nativeByteLimit: Math.min(remBytes, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
       workLimit: rem - 1
     });
@@ -450,15 +449,18 @@ export function hydrateCallerPinnedObservations(params: Readonly<{
       const coveredCount = reqIntervals.length - uncovered.length;
       let readOffset = nextInterval.start_byte;
       if (!isPassage && matchingSlot !== undefined && coveredCount > 0) {
-        if (matchingSlot.content_complete || nextInterval.start_byte < matchingSlot.end_byte || nextInterval.end_byte - matchingSlot.start_byte > windowCap) break;
+        if (matchingSlot.content_complete || nextInterval.start_byte < matchingSlot.end_byte || nextInterval.end_byte - matchingSlot.start_byte > budgetMaxTokens) break;
         readOffset = matchingSlot.end_byte;
       } else if (matchingSlot !== undefined && matchingSlot.start_byte === 0 && matchingSlot.end_byte > 0 && !matchingSlot.content_complete && nextInterval.start_byte >= matchingSlot.end_byte && nextInterval.end_byte <= windowCap) {
         readOffset = matchingSlot.end_byte;
       } else if (matchingSlot === undefined && nextInterval.end_byte <= windowCap) {
         readOffset = 0;
       }
-
-      const readRes = readPinnedRootWithFallback({ input, target: t, readOffset, budgetMaxTokens, cost, finalReserve, releasedPreLoopNativeBytes });
+      const chunkCap = matchingSlot !== undefined && readOffset === matchingSlot.end_byte &&
+        (!isPassage || nextInterval.end_byte - matchingSlot.start_byte <= budgetMaxTokens)
+        ? Math.min(windowCap, Math.max(0, budgetMaxTokens - (matchingSlot.end_byte - matchingSlot.start_byte))) : windowCap;
+      if (chunkCap < 1) break;
+      const readRes = readPinnedRootWithFallback({ input, target: t, readOffset, budgetMaxTokens, maxChunkBytes: chunkCap, cost, finalReserve, releasedPreLoopNativeBytes });
       if (readRes.hitResourceLimit) { hitResourceLimit = true; break; }
       const page = readRes.page;
       if (page === undefined || page.unavailable || page.row === null || (page.row.content?.length ?? 0) === 0) break;
@@ -466,16 +468,16 @@ export function hydrateCallerPinnedObservations(params: Readonly<{
       if (!hydratedSourceRowEligible(input, effectiveAsOf, page.row)) break;
 
       const effectiveRow: SourceRootObserverRow = { ...page.row, content_complete: page.resourceLimited !== true && page.row.content_complete !== false };
-      const chunk = extractBoundedRowChunk(effectiveRow, readOffset, budgetMaxTokens);
+      const chunk = extractBoundedRowChunk(effectiveRow, readOffset, chunkCap);
       let added = 0;
       if (!isPassage && matchingSlot !== undefined && coveredCount === 0) {
         const contiguous = chunk.chunkStart <= matchingSlot.end_byte && chunk.chunkEnd >= matchingSlot.start_byte &&
           Math.max(matchingSlot.end_byte, chunk.chunkEnd) - Math.min(matchingSlot.start_byte, chunk.chunkStart) <= budgetMaxTokens;
         added = !contiguous && reqIntervals.some((req) => chunk.chunkStart <= req.start_byte && req.end_byte <= chunk.chunkEnd)
           ? rewindowSlotForWitness(matchingSlot, effectiveRow, input.as_of, chunk)
-          : upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens, readOffset);
+          : upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens, readOffset, chunkCap);
       } else {
-        added = upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens, readOffset);
+        added = upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens, readOffset, chunkCap);
       }
 
       if (added > 0 && !addedRootSet.has(effectiveRow.root_id)) {

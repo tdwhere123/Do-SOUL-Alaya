@@ -360,7 +360,8 @@ function extractInitialBridgeQueries(
 ): string[] {
   const te = captured.task_evidence;
   if (te === undefined || te.mode === "produce_only" || (te.max_observation_steps ?? 0) <= 0) return [];
-  if (captured.budget.work_units < 65_536 || captured.budget.memory_bytes < 393_216) return [];
+  if (captured.budget.work_units - captured.budget.finalization_reserve < 65_536 + 4_096) return [];
+  if (captured.budget.memory_bytes < 393_216 + 65_536) return [];
   try {
     const reduction = reduceTaskEvidence({
       contract: te.contract,

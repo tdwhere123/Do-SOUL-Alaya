@@ -398,12 +398,16 @@ export function runConditionalFieldRecallWithReceipt(
       : { interpretation_proposal: input.interpretation_proposal })
   };
   const interpretation = cost.time("compile", () => compileConditionalFieldQuery(compileInput));
+  const bridgeRoutes = input.prepared_query?.bridge_routes;
   const receiptBase = {
     schema_version: 1 as const, workspace_id: input.workspace_id, requested_budget: requestedBudget,
     compile_input: compileInput, query_id: interpretation.query_id,
     interpretation_id: interpretationIdentity({ interpretation_clock: input.interpretation_clock }),
     snapshot_id: input.snapshot_id, interpretation_clock: input.interpretation_clock,
-    ...(input.prepared_query === undefined ? {} : { query_preparation: input.prepared_query.receipt })
+    ...(input.prepared_query === undefined ? {} : { query_preparation: input.prepared_query.receipt }),
+    ...(bridgeRoutes === undefined || Object.keys(bridgeRoutes).length === 0 ? {} : {
+      bridge_query_preparations: Object.fromEntries(Object.entries(bridgeRoutes).map(([q, r]) => [q, r.receipt]))
+    })
   };
   let index: InformationIndex;
   try {
