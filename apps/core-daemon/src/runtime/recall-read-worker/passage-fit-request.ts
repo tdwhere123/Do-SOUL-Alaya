@@ -28,7 +28,10 @@ export function capturePassageFitRequest(payload: ConditionalFieldRecallWorkerPa
   return { ...request, ...(prepared_query === undefined ? {} : { prepared_query: {
     ...captureRoute(prepared_query),
     ...(prepared_query.supplemental === undefined ? {} : { supplemental: captureRoute(prepared_query.supplemental) }),
-    ...(prepared_query.evidence === undefined ? {} : { evidence: prepared_query.evidence.map(captureRoute) })
+    ...(prepared_query.evidence === undefined ? {} : { evidence: prepared_query.evidence.map(captureRoute) }),
+    ...(prepared_query.bridge_routes === undefined ? {} : {
+      bridge_routes: Object.fromEntries(Object.entries(prepared_query.bridge_routes).map(([k, r]) => [k, captureRoute(r)]))
+    })
   } }) };
 }
 
@@ -37,6 +40,9 @@ export function restorePassageFitRequest(capture: ReturnType<typeof capturePassa
   return ConditionalFieldRecallWorkerPayloadSchema.parse({ ...request, ...(prepared_query === undefined ? {} : { prepared_query: {
     ...restoreRoute(prepared_query),
     ...(prepared_query.supplemental === undefined ? {} : { supplemental: restoreRoute(prepared_query.supplemental) }),
-    ...(prepared_query.evidence === undefined ? {} : { evidence: prepared_query.evidence.map(restoreRoute) })
+    ...(prepared_query.evidence === undefined ? {} : { evidence: prepared_query.evidence.map(restoreRoute) }),
+    ...(prepared_query.bridge_routes === undefined ? {} : {
+      bridge_routes: Object.fromEntries(Object.entries(prepared_query.bridge_routes).map(([k, r]) => [k, restoreRoute(r)]))
+    })
   } }) });
 }

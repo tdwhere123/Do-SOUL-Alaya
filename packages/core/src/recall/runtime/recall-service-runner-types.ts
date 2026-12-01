@@ -25,7 +25,10 @@ export type RecallDiagnosticCapture = "answer_features" | "packet_trace";
 
 export type ConditionalFieldRecallRequest = Readonly<{
   readonly prepared_query?: Awaited<ReturnType<typeof import("../../source-index/source-index-acquisition.js").SourceIndexAcquisition.prepareQuery>> & {
-    readonly bridge_vectors?: Readonly<Record<string, import("@do-soul/alaya-protocol").SourceIndexQueryVector>>;
+    readonly bridge_routes?: Readonly<Record<string, Readonly<{
+      readonly vector: import("@do-soul/alaya-protocol").SourceIndexQueryVector;
+      readonly receipt: import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation;
+    }>>>;
   };
   readonly requested_budget?: RequestBudget;
   readonly delivery_context?: string;

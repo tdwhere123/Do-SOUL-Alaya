@@ -1791,4 +1791,74 @@ describe("observation action safety invariants", () => {
     }
     expect(fullLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
   });
+
+  it("subtracts covered [0, 16384) prefix from wide [0, 20000) witness interval to seek offset=16384 on attempt 2", () => {
+    const wideText = "w".repeat(20_000);
+    const wideCat = issueHostSpanCatalog(
+      { workspace_id: "ws-safety", root_id: "root-wide-20k", source_version: "v1", content_digest: DIG_C, start_byte: 0, end_byte: 20_000, text: wideText },
+      { requested_subspans: [{ rel_start: 0, rel_end: 20_000 }] }
+    );
+    const wideSpan = requireHostSpan(wideCat, wideText);
+    const obsWide = admitGroundedObservation(wideCat, {
+      observation_id: "obs-wide-20k", task_revision: "rev-wide-20k", root_id: "root-wide-20k",
+      source_version: "v1", content_digest: DIG_C, mention_span_id: wideSpan.span_id,
+      canonical_key: "wide-witness", compatibility_keys: ["wide"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }
+    });
+    if (obsWide.status !== "admitted") throw new Error(obsWide.reason);
+    const wideContract = TaskContractSchema.parse({
+      contract_version: 1, task_revision: "rev-wide-20k", query_digest: DIG_C,
+      query_tokens: ["wide"], objective: { kind: "enumerate" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-wide", scope_kind: "open_corpus" }
+    });
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "wide", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 32_768, max_encoded_bytes: 65_536 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "passage",
+      readers: {}
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const offsetsSeen: number[] = [];
+    const wideLoop = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "wide", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+        delivery_budget: { max_total_tokens: 32_768, max_encoded_bytes: 65_536 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "passage",
+        readers: {
+          sourceRoot: (req) => {
+            const start = Math.min(20_000, req.offset ?? 0);
+            offsetsSeen.push(start);
+            const end = Math.min(20_000, start + (req.byteLimit ?? 16_384));
+            return {
+              row: {
+                kind: "source_record", workspace_id: "ws-safety", root_id: "root-wide-20k",
+                revision: "v1", digest: DIG_C, evidence_object_id: null, scope_class: "project",
+                content: wideText.slice(start, end), content_start: start, content_end: end,
+                content_complete: end >= 20_000, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+              },
+              unavailable: false, rowsRead: 1, bytesRead: end - start
+            };
+          }
+        },
+        task_evidence: { mode: "select", contract: wideContract, observations: [obsWide.observation], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-wide-20k", requestDigest: "req-wide-20k"
+    });
+    expect(offsetsSeen).toEqual([0, 16_384]);
+    const wideEntry = wideLoop.index.entries.find((e) => e.target.kind === "source_evidence" && e.target.root_id === "root-wide-20k");
+    expect(wideEntry?.target.kind === "source_evidence" ? wideEntry.target.span : undefined).toMatchObject({
+      content_start: 0,
+      content_end: 20_000,
+      content_complete: true
+    });
+    expect(wideLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
+  });
 });

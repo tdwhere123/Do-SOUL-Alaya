@@ -132,19 +132,16 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
             signal: deadline.signal, remainingMs: () => deadline.remainingMs() });
           const bridgeQueries = extractInitialBridgeQueries(captured);
           if (bridgeQueries.length === 0) return base;
-          const bridgeVectors: Record<string, PreparedQuery["vector"]> = {};
+          const bridgeRoutes: Record<string, { vector: PreparedQuery["vector"]; receipt: PreparedQuery["receipt"] }> = {};
           for (const bridgeQuery of bridgeQueries) {
             if (deadline.signal.aborted || deadline.remainingMs() <= 0) break;
-            if (bridgeQuery === captured.query_text) {
-              bridgeVectors[bridgeQuery] = base.vector;
-              continue;
-            }
+            if (bridgeQuery === captured.query_text) continue;
             const preparedBridge = await this.prepareSourceQuery!({
               workspace_id: captured.workspace_id, navigation: bridgeQuery,
               signal: deadline.signal, remainingMs: () => deadline.remainingMs() });
-            bridgeVectors[bridgeQuery] = preparedBridge.vector;
+            bridgeRoutes[bridgeQuery] = { vector: preparedBridge.vector, receipt: preparedBridge.receipt };
           }
-          return Object.keys(bridgeVectors).length === 0 ? base : { ...base, bridge_vectors: bridgeVectors };
+          return Object.keys(bridgeRoutes).length === 0 ? base : { ...base, bridge_routes: bridgeRoutes };
         });
         deadline.check();
       }
@@ -359,10 +356,11 @@ const MAX_PREPREPARED_BRIDGE_QUERIES = 4;
 
 /** Extracts up to 4 initial bridge_recall queries deterministically from caller task_evidence before snapshot start. */
 function extractInitialBridgeQueries(
-  captured: Pick<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0], "task_evidence">
+  captured: Pick<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0], "task_evidence" | "budget">
 ): string[] {
   const te = captured.task_evidence;
   if (te === undefined || te.mode === "produce_only" || (te.max_observation_steps ?? 0) <= 0) return [];
+  if (captured.budget.work_units < 65_536 || captured.budget.memory_bytes < 393_216) return [];
   try {
     const reduction = reduceTaskEvidence({
       contract: te.contract,

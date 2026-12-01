@@ -297,7 +297,7 @@ function workerReaders(runtime: RecallReadWorkerRuntime, payload: ConditionalFie
         runtime.database,
         input,
         input.funding === "request"
-          ? (payload.prepared_query?.bridge_vectors?.[input.query]
+          ? (payload.prepared_query?.bridge_routes?.[input.query]?.vector
             ?? (input.query === payload.query_text ? payload.prepared_query?.vector : undefined)
             ?? { status: "unavailable", reason: "embedding_preparation_unwired" })
           : (payload.prepared_query?.vector ?? { status: "unavailable", reason: "embedding_preparation_unwired" }),

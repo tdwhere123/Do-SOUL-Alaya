@@ -438,6 +438,18 @@ export function buildStageTimings(actual: RequestActualCost, selectMs: number): 
   return { compile_ms: actual.phases.compile.inclusive_ms, acquire_ms: actual.phases.acquire?.inclusive_ms ?? 0, observe_ms: actual.phases.observe.inclusive_ms, select_ms: selectMs, encode_ms: actual.phases.payload.inclusive_ms, verify_ms: 0, total_ms: 0 };
 }
 
+/** Sums known external_api_attempts across primary and bridge preparation routes, returning null if any route is unknown. */
+export function sumPreparedProviderCalls(prepared: ConditionalFieldRecallRequest["prepared_query"]): number | null {
+  if (prepared === undefined) return 0;
+  const receipts = [prepared.receipt, ...Object.values(prepared.bridge_routes ?? {}).map((r) => r.receipt)];
+  let total = 0;
+  for (const receipt of receipts) {
+    if (receipt.external_api_attempts === null) return null;
+    total += Math.max(0, receipt.external_api_attempts);
+  }
+  return total;
+}
+
 /** Projects the delivery resource vector from RequestCostLedger without double-counting released pre-loop I/O. */
 export function buildResourceVector(
   input: ConditionalFieldRecallRequest,
@@ -451,7 +463,7 @@ export function buildResourceVector(
     max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes" as const,
     page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)),
     memory_bytes_spent: Math.max(0, Math.trunc(actual.charged_retained_bytes)), native_bytes_read: Math.max(0, Math.trunc(actual.native_bytes)),
-    provider_calls: input.prepared_query?.receipt.external_api_attempts === null ? null : Math.max(0, input.prepared_query?.receipt.external_api_attempts ?? 0),
+    provider_calls: sumPreparedProviderCalls(input.prepared_query),
     garden_enqueue: 0 as const, open_actions_taken: openActionsTaken
   };
 }

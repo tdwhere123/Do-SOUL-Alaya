@@ -627,6 +627,115 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
           }
         });
         expect(unknownEdgeEndpointCall.isError).toBe(true);
+
+        // P1: An edge pairing a rejected proposal with an unknown ID must STILL fail with NOT_FOUND (not be silently dropped).
+        const rejectedPlusUnknownEdge = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                obsProposals[0]!,
+                {
+                  observation_id: "obs-bad-span",
+                  delivery_id: spansPage.delivery_id,
+                  label: "R01",
+                  mention_span_id: span1.span_id,
+                  caller_quote: "mismatch quote never present in source"
+                }
+              ],
+              difference_proposals: [
+                {
+                  edge_id: "diff-rejected-plus-unknown",
+                  left_observation_id: "obs-bad-span",
+                  right_observation_id: "obs-never-submitted",
+                  reason: "rejected endpoint must not mask unknown endpoint"
+                }
+              ]
+            }
+          }
+        });
+        expect(rejectedPlusUnknownEdge.isError).toBe(true);
+        const rejectedUnknownErr = JSON.parse((rejectedPlusUnknownEdge.content as Array<{ text: string }>)[0]!.text) as {
+          error: { code: string };
+        };
+        expect(rejectedUnknownErr.error.code).toBe("NOT_FOUND");
+
+        // P1: An edge pairing a rejected proposal with a foreign-session caller.observations entry must STILL fail closed (VALIDATION).
+        setSessionId("foreign-attach-session");
+        const rejectedPlusSmuggledEdge = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                {
+                  observation_id: "obs-bad-span",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id,
+                  caller_quote: "mismatch quote never present in source"
+                }
+              ],
+              observations: [
+                {
+                  observation_id: "smuggled-t2",
+                  task_revision: "caller-task-1",
+                  workspace_id: WS,
+                  root_id: t2.target.root_id,
+                  source_version: t2.target.source_version,
+                  content_digest: t2.target.content_digest,
+                  mention_span: {
+                    span_id: bridgeSpan!.span_id,
+                    workspace_id: WS,
+                    root_id: t2.target.root_id,
+                    source_version: t2.target.source_version,
+                    content_digest: t2.target.content_digest,
+                    rel_start: bridgeSpan!.rel_start,
+                    rel_end: bridgeSpan!.rel_end,
+                    abs_start: bridgeSpan!.abs_start,
+                    abs_end: bridgeSpan!.abs_end,
+                    kind: bridgeSpan!.kind,
+                    text: bridgeSpan!.text
+                  },
+                  supporting_spans: [],
+                  verbatim_text: bridgeSpan!.text,
+                  observation_kind: "instance_mention",
+                  compatibility_keys: [],
+                  subject_match: "true",
+                  category_match: "true",
+                  realization_state: "realized_current",
+                  temporal_reading: { kind: "undated" },
+                  read_target: {
+                    kind: "pinned_source",
+                    workspace_id: WS,
+                    root_id: t2.target.root_id,
+                    source_version: t2.target.source_version,
+                    content_digest: t2.target.content_digest
+                  }
+                }
+              ],
+              difference_proposals: [
+                {
+                  edge_id: "diff-rejected-plus-smuggled",
+                  left_observation_id: "obs-bad-span",
+                  right_observation_id: "smuggled-t2",
+                  supporting_span_ids: [bridgeSpan!.span_id],
+                  reason: "rejected endpoint must not mask foreign caller observation smuggling"
+                }
+              ]
+            }
+          }
+        });
+        expect(rejectedPlusSmuggledEdge.isError).toBe(true);
+        const rejectedSmuggledErr = JSON.parse((rejectedPlusSmuggledEdge.content as Array<{ text: string }>)[0]!.text) as {
+          error: { code: string };
+        };
+        expect(rejectedSmuggledErr.error.code).toBe("VALIDATION");
       });
     });
   });

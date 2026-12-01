@@ -299,8 +299,7 @@ function collectPinnedTargetsAndIntervals(
 ): Readonly<{ targets: PinTarget[]; intervalsByPin: Map<string, ByteInterval[]> }> {
   const rawByPin = new Map<string, { target: PinTarget; intervals: ByteInterval[] }>();
   const addSpan = (sp: Pick<IssuedSpanEntry, "workspace_id" | "root_id" | "source_version" | "content_digest" | "abs_start" | "abs_end">): void => {
-    if ((sp.workspace_id ?? input.workspace_id) !== input.workspace_id) return;
-    if (input.source_id !== undefined && sp.root_id !== input.source_id) return;
+    if ((sp.workspace_id ?? input.workspace_id) !== input.workspace_id || (input.source_id !== undefined && sp.root_id !== input.source_id)) return;
     if (!Number.isSafeInteger(sp.abs_start) || !Number.isSafeInteger(sp.abs_end) || sp.abs_start < 0 || sp.abs_end <= sp.abs_start) return;
     const pinKey = `${sp.root_id}\0${sp.source_version}\0${sp.content_digest}`;
     let entry = rawByPin.get(pinKey);
@@ -318,15 +317,13 @@ function collectPinnedTargetsAndIntervals(
   for (const eq of equalityEdges) for (const sp of eq.supporting_spans) addSpan(sp);
   for (const df of differenceEdges) for (const sp of df.supporting_spans) addSpan(sp);
   for (const gc of guardConstraints) if (gc.provenance.kind === "source_witness") for (const sp of gc.provenance.supporting_spans) addSpan(sp);
-
   const maxTargets = Math.min(64, Math.max(16, input.budget.page_budget * 2));
   const targets: PinTarget[] = [];
   const intervalsByPin = new Map<string, ByteInterval[]>();
   for (const [pinKey, entry] of rawByPin) {
     const merged = mergeByteIntervals(entry.intervals);
     intervalsByPin.set(pinKey, merged);
-    if (excludedPins?.has(pinKey) === true) continue;
-    if (uncoveredIntervalsForSlot(pool.byRoot.get(entry.target.root_id), merged, entry.target, isPassage).length === 0) continue;
+    if (excludedPins?.has(pinKey) === true || uncoveredIntervalsForSlot(pool.byRoot.get(entry.target.root_id), merged, entry.target, isPassage).length === 0) continue;
     targets.push(entry.target);
     if (targets.length >= maxTargets) break;
   }
@@ -334,29 +331,38 @@ function collectPinnedTargetsAndIntervals(
 }
 
 function coveredRangesForSlot(
-  slot: PoolSlot | undefined,
-  target: Pick<PinTarget, "source_version" | "content_digest">,
-  isPassage: boolean
+  slot: PoolSlot | undefined, target: Pick<PinTarget, "source_version" | "content_digest">, isPassage: boolean
 ): ByteInterval[] {
   if (slot === undefined || slot.entry.target.kind !== "source_evidence") return [];
   if (slot.entry.target.source_version !== target.source_version || slot.entry.target.content_digest !== target.content_digest) return [];
   const ranges: ByteInterval[] = [{ start_byte: slot.start_byte, end_byte: slot.content_complete ? Number.MAX_SAFE_INTEGER : slot.end_byte }];
   if (isPassage && slot.extra_fragments !== undefined) {
-    for (const f of slot.extra_fragments) {
-      ranges.push({ start_byte: f.start_byte, end_byte: f.content_complete === true ? Number.MAX_SAFE_INTEGER : f.end_byte });
-    }
+    for (const f of slot.extra_fragments) ranges.push({ start_byte: f.start_byte, end_byte: f.content_complete === true ? Number.MAX_SAFE_INTEGER : f.end_byte });
   }
   return mergeByteIntervals(ranges);
 }
 
+function subtractByteIntervals(required: readonly ByteInterval[], covered: readonly ByteInterval[]): ByteInterval[] {
+  if (covered.length === 0) return [...required];
+  const out: ByteInterval[] = [];
+  for (const req of required) {
+    let cur = req.start_byte;
+    for (const c of covered) {
+      if (c.end_byte <= cur) continue;
+      if (c.start_byte >= req.end_byte) break;
+      if (c.start_byte > cur) out.push({ start_byte: cur, end_byte: c.start_byte });
+      cur = Math.max(cur, c.end_byte);
+      if (cur >= req.end_byte) break;
+    }
+    if (cur < req.end_byte) out.push({ start_byte: cur, end_byte: req.end_byte });
+  }
+  return out;
+}
+
 function uncoveredIntervalsForSlot(
-  slot: PoolSlot | undefined,
-  required: readonly ByteInterval[],
-  target: Pick<PinTarget, "source_version" | "content_digest">,
-  isPassage: boolean
+  slot: PoolSlot | undefined, required: readonly ByteInterval[], target: Pick<PinTarget, "source_version" | "content_digest">, isPassage: boolean
 ): ByteInterval[] {
-  const covered = coveredRangesForSlot(slot, target, isPassage);
-  return covered.length === 0 ? [...required] : required.filter((req) => !covered.some((c) => c.start_byte <= req.start_byte && req.end_byte <= c.end_byte));
+  return subtractByteIntervals(required, coveredRangesForSlot(slot, target, isPassage));
 }
 
 function rewindowSlotForWitness(
@@ -404,18 +410,12 @@ function readPinnedRootWithFallback(
 
 /** Hydrates caller-submitted pinned observation, edge, and guard witness intervals across multi-window chunks. */
 export function hydrateCallerPinnedObservations(params: Readonly<{
-  input: ConditionalFieldRecallRequest;
-  observations: readonly GroundedObservation[];
-  equalityEdges?: readonly GroundedEqualityEdge[];
-  differenceEdges?: readonly GroundedDifferenceEdge[];
+  input: ConditionalFieldRecallRequest; observations: readonly GroundedObservation[];
+  equalityEdges?: readonly GroundedEqualityEdge[]; differenceEdges?: readonly GroundedDifferenceEdge[];
   guardConstraints?: readonly GuardConstraint[];
   pool: Readonly<{ byRoot: Map<string, PoolSlot>; templateEntry?: IndexEntry }>;
-  budgetMaxTokens: number;
-  cost: RequestCostLedger;
-  finalReserve: number;
-  effectiveAsOf: string | undefined;
-  excludedPins?: ReadonlySet<string>;
-  releasedPreLoopNativeBytes?: number;
+  budgetMaxTokens: number; cost: RequestCostLedger; finalReserve: number;
+  effectiveAsOf: string | undefined; excludedPins?: ReadonlySet<string>; releasedPreLoopNativeBytes?: number;
 }>): Readonly<{ addedRootIds: string[]; newlyCoveredBytes: number; hitResourceLimit: boolean }> {
   const {
     input, observations, equalityEdges = [], differenceEdges = [], guardConstraints = [],

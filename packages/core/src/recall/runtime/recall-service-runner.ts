@@ -58,6 +58,7 @@ import {
 } from "./recall-index-commit.js";
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { attachIncurredExecutionReceipt } from "./conditional-field-execution-receipt.js";
+import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
 import { captureRecallData, captureRecallRequest, withRecallEnvironment } from "./captured-recall-request.js";
 import { CoreError } from "../../shared/errors.js";
 import { PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS } from "../../shared/recall-policy.js";
@@ -290,8 +291,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
     }
     return {
       ...encoded,
-      provider_calls: sent.prepared_query?.receipt.external_api_attempts ??
-        (sent.prepared_query?.receipt.external_api_attempts === null ? null : 0),
+      provider_calls: sumPreparedProviderCalls(sent.prepared_query),
       execution_receipt: executionReceipt,
       ...(params.defer_delivery ? { acknowledge_delivery: acknowledge, discard_delivery: discard ?? (async () => {}) } : {}),
       ...(issuedDeliveryId === undefined ? {} : { issued_delivery_id: issuedDeliveryId }),

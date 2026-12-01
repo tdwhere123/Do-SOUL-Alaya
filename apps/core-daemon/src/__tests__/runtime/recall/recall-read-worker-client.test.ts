@@ -676,6 +676,83 @@ describe("RecallReadWorkerClient", () => {
           expect(deliveredRootIds).toContain(semanticTarget.target.root_id);
           expect(out.execution_receipt?.task_delivery_receipt?.resource_vector.open_actions_taken).toBeGreaterThanOrEqual(1);
           expect(fixture.repository instanceof SqliteSourceIndexRepository).toBe(true);
+
+          // P2: Sub-threshold request budget (work_units < 65_536) skips bridge prepareSourceQuery calls before snapshot start.
+          const subThresholdQueries: string[] = [];
+          const subClient = createRecallReadWorkerClient({
+            databaseFilename: fixture.filename,
+            workerUrl,
+            workerCount: 1,
+            prepareSourceQuery: async (inp) => {
+              subThresholdQueries.push(inp.navigation);
+              return await customPrepare(inp);
+            }
+          })!;
+          try {
+            await subClient.ready();
+            await subClient.conditionalFieldPort.withPreparedExecution!(
+              {
+                ...baseReq,
+                budget: { ...baseReq.budget, work_units: 60_000 }
+              } as unknown as Parameters<NonNullable<typeof subClient.conditionalFieldPort.withPreparedExecution>>[0],
+              async (captured) => await withRecallReadSnapshot(subClient.readSnapshot, async () =>
+                await subClient.conditionalFieldPort.recall(captured)
+              )
+            );
+            expect(subThresholdQueries).toEqual(["initial seed"]);
+          } finally {
+            await subClient.close();
+          }
+
+          // P2: Attempted bridge preparation receipts propagate known sums and preserve unknown (null) provider_calls.
+          const apiClient = createRecallReadWorkerClient({
+            databaseFilename: fixture.filename,
+            workerUrl,
+            workerCount: 1,
+            prepareSourceQuery: async (inp) => {
+              const p = await customPrepare(inp);
+              const attempts = inp.navigation === "initial seed" ? 1 : 2;
+              const vector = inp.navigation === "initial seed"
+                ? p.vector
+                : { status: "unavailable" as const, reason: "simulated_bridge_provider_failure" };
+              return { ...p, vector, receipt: { ...p.receipt, external_api_attempts: attempts } };
+            }
+          })!;
+          try {
+            await apiClient.ready();
+            const sumOut = await apiClient.conditionalFieldPort.withPreparedExecution!(
+              baseReq as unknown as Parameters<NonNullable<typeof apiClient.conditionalFieldPort.withPreparedExecution>>[0],
+              async (captured) => await withRecallReadSnapshot(apiClient.readSnapshot, async () =>
+                await apiClient.conditionalFieldPort.recall(captured)
+              )
+            );
+            expect(sumOut.execution_receipt?.task_delivery_receipt?.resource_vector.provider_calls).toBe(3);
+          } finally {
+            await apiClient.close();
+          }
+
+          const nullClient = createRecallReadWorkerClient({
+            databaseFilename: fixture.filename,
+            workerUrl,
+            workerCount: 1,
+            prepareSourceQuery: async (inp) => {
+              const p = await customPrepare(inp);
+              const attempts = inp.navigation === "initial seed" ? 0 : null;
+              return { ...p, receipt: { ...p.receipt, external_api_attempts: attempts } };
+            }
+          })!;
+          try {
+            await nullClient.ready();
+            const nullOut = await nullClient.conditionalFieldPort.withPreparedExecution!(
+              baseReq as unknown as Parameters<NonNullable<typeof nullClient.conditionalFieldPort.withPreparedExecution>>[0],
+              async (captured) => await withRecallReadSnapshot(nullClient.readSnapshot, async () =>
+                await nullClient.conditionalFieldPort.recall(captured)
+              )
+            );
+            expect(nullOut.execution_receipt?.task_delivery_receipt?.resource_vector.provider_calls).toBeNull();
+          } finally {
+            await nullClient.close();
+          }
         } finally {
           await client.close();
         }
