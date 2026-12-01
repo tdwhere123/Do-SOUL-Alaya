@@ -1,7 +1,7 @@
 import {
+  bridgeRecallQuery,
   sourceGoldRootIdentity,
   sourceIndexNativeRootKey,
-  sourceRecallTarget,
   type GapLegalAction,
   type IndexEntry,
   type RecallMemberIndexLine,
@@ -317,7 +317,7 @@ function collectBridgeCandidateTargets(
   if (sourceEvidenceDisallowed(input)) {
     return { targets: [], workCost: 0, resourceLimited: false };
   }
-  const query = gap.bridge_tokens.length > 0 ? gap.bridge_tokens.join(" ") : gap.query_hint;
+  const query = bridgeRecallQuery(gap);
   const proposal = input.interpretation_proposal;
   const evidenceConditions = proposal?.evidence_conditions;
   const targets: Array<{

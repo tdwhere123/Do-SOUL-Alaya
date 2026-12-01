@@ -10,7 +10,7 @@ import { framingReserve } from "../../../recall/runtime/recall-page-fit.js";
 import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "../../../recall/runtime/recall-index-commit.js";
 import { readSelectionDiagnostics, recordIndexTaskSelection, selectTaskEvidencePageOrder } from "../../../recall/runtime/task-evidence-page-selection.js";
 import { buildInitialPool, repackWithAcquiredCandidates } from "../../../recall/runtime/task-evidence-loop-repack.js";
-import { nextFittingWidthTrials } from "../../../recall/runtime/task-repack-candidates.js";
+import { nextFittingWidthTrials } from "../../../recall/runtime/task-repack-width-trials.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { executeGapAction, type PoolSlot } from "../../../recall/runtime/task-observation-actions.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID }
@@ -34,6 +34,7 @@ function makeBaseInput(readers: ConditionalFieldRecallRequest["readers"]): Condi
 const DIG_U = `sha256:${"a".repeat(64)}`;
 const DIG_P = `sha256:${"b".repeat(64)}`;
 const DIG_C = `sha256:${"c".repeat(64)}`;
+type SourceRootRequest = Parameters<NonNullable<ConditionalFieldRecallRequest["readers"]["sourceRoot"]>>[0];
 
 describe("observation action safety invariants", () => {
   it("rejects unclassified (undefined scope_class) bridge_recall targets under named scopes", () => {
@@ -1047,8 +1048,9 @@ describe("observation action safety invariants", () => {
       task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsRetry.observation], max_observation_steps: 0 }
     } as unknown as ConditionalFieldRecallRequest);
     const diag = readSelectionDiagnostics(res.index);
-    expect(diag?.evaluated_pins).toContain(`root-seed\0v1\0${DIG_U}`);
-    expect(diag?.evaluated_pins).not.toContain(`root-retry\0v1\0${DIG_P}`);
+    const evaluatedPins = diag?.evaluated_pins?.map((key) => JSON.parse(key) as unknown);
+    expect(evaluatedPins).toContainEqual(["ws-safety", "root-seed", "v1", DIG_U]);
+    expect(evaluatedPins).not.toContainEqual(["ws-safety", "root-retry", "v1", DIG_P]);
     expect(res.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed", "root-retry"]);
     expect(retryReadCount).toBe(2);
     expect(seedReadCount).toBeLessThanOrEqual(2);
@@ -1869,7 +1871,7 @@ describe("observation action safety invariants", () => {
         snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
         enumeration_policy: "native_query", response_view: "passage",
         readers: {
-          sourceRoot: (req) => {
+          sourceRoot: (req: SourceRootRequest) => {
             const start = Math.min(20_000, req.offset ?? 0);
             offsetsSeen.push(start);
             const end = Math.min(20_000, start + (req.byteLimit ?? 16_384));
@@ -1939,7 +1941,7 @@ describe("observation action safety invariants", () => {
         snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
         enumeration_policy: "native_query", response_view: "full",
         readers: {
-          sourceRoot: (req) => {
+          sourceRoot: (req: SourceRootRequest) => {
             const start = Math.min(40_000, req.offset ?? 0);
             callsSeen.push({ offset: start, byteLimit: req.byteLimit });
             const end = Math.min(40_000, start + (req.byteLimit ?? 16_384));
@@ -1968,7 +1970,7 @@ describe("observation action safety invariants", () => {
     expect(fullSpan).toMatchObject({ content_start: 0, content_complete: false });
     expect(fullSpan?.content_end).toBeGreaterThanOrEqual(20_000);
     expect(fullSpan?.content_end).toBeLessThanOrEqual(24_000);
-    expect(fullEntry?.target.kind === "source_evidence" ? fullEntry.target.extra_fragments : undefined).toBeUndefined();
+    expect(Object.values(captureIndexPassageEnrichment(fullLoop.index) ?? {}).flatMap((item) => item.extra_fragments ?? [])).toEqual([]);
     expect(fullLoop.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toContain("obs-full-20k");
     expect(fullLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
   });
@@ -2024,7 +2026,7 @@ describe("observation action safety invariants", () => {
         snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
         enumeration_policy: "native_query", response_view: "full",
         readers: {
-          sourceRoot: (req) => {
+          sourceRoot: (req: SourceRootRequest) => {
             const start = Math.min(srcText.length, req.offset ?? 0);
             callsSeen.push({ offset: start, byteLimit: req.byteLimit });
             const end = Math.min(srcText.length, start + (req.byteLimit ?? 700));
@@ -2091,7 +2093,7 @@ describe("observation action safety invariants", () => {
       enumeration_policy: "native_query", response_view: "full",
       readers: {
         sourceRoots: () => ({ rows: incRows, nativeVisits: 20, nativeBytes: 6_800, rowsRead: 20, bytesRead: 6_800, truncated: false, unavailable: false }),
-        sourceRoot: (req) => {
+        sourceRoot: (req: SourceRootRequest) => {
           const row = incRows.find((r) => r.root_id === req.rootId);
           return row === undefined ? { row: null, unavailable: true, rowsRead: 0, bytesRead: 0 } : { row, unavailable: false, rowsRead: 1, bytesRead: row.content.length };
         }

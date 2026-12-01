@@ -1,13 +1,13 @@
 import {
   CallerObservationProposalSchema, CallerTaskEvidenceRequestSchema, canonicalJson,
-  type CallerEqualityEdgeProposal, type CallerObservationProposal, type CallerTaskEvidenceRequest,
+  type CallerDifferenceEdgeProposal, type CallerEqualityEdgeProposal, type CallerObservationProposal, type CallerTaskEvidenceRequest,
   type ObservationIdentitySort, type PremiseGoal, type RealizationState,
   type TaskObjective, type TaskTemporalRequirement
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import {
   buildSortAlignedBindings, exactNumericMatch, extractSpanNumericTokens, findMatchingNumericQuote,
-  normalizeCanonicalEntitySlug, normalizeIsoWeekday, observationStateKey, parseCustomObservationBindings,
+  normalizeBindingValueForKey, normalizeCanonicalEntitySlug, normalizeIsoWeekday, observationStateKey,
   parseJsonLenient, parseObservationMeasure, parseValidIsoDate, resolveAcyclicSupersessions,
   resolveTemporalInSlice, resolveWitnessedEqualityProposals, type StagedProposal
 } from "./qa-proposal-grounding.js";
@@ -31,7 +31,7 @@ const PROPOSAL_GROUNDING_SYSTEM = [
   "1. directory_refs: Pick 1..4 D<m> refs from Unopened directory lines with concrete instances, items, events, or status clues not yet in Candidate spans ([] only when none apply).",
   "2. followup_queries: Emit 0..2 concise <=8-word queries (distinct from prior queries, or []) ONLY when Candidate spans expose an unresolved intermediate referent, work, organization, event, or alias.",
   "3. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' whenever a fact belongs to another speaker/person; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person/holder, entity_slug for the referenced object/place/event, state_key for intensive attributes, and bindings for named Premise goal variables.",
-  "4. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. When [Premise goals] specifies join_vars, output_vars, or required_bindings, set goal_ids AND populate matching keys in bindings (or actor / entity_slug / state_key). Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event."
+  "4. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. Cite applicable goal_ids. For each named role in join_vars, output_vars or required_bindings (including referent), give its value in bindings only when the source supports that role. Leave unknown roles absent. Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event."
 ].join("\n");
 
 export interface BuiltTaskEvidenceProposals {
@@ -47,8 +47,7 @@ function parseObservationProposals(
   identitySort?: ObservationIdentitySort, premiseGoals?: readonly PremiseGoal[], priorProposals?: readonly CallerObservationProposal[]
 ): { readonly proposals: CallerObservationProposal[]; readonly equalityProposals: CallerEqualityEdgeProposal[] } {
   const isWeekdaySort = identitySort?.kind === "recurrence_slot" && identitySort.projection === "weekday";
-  const goalById = new Map((premiseGoals ?? []).map((g) => [g.goal_id, g]));
-  const hasReferentJoin = (premiseGoals ?? []).some((g) => g.join_vars?.includes("referent") === true);
+  const knownGoalIds = new Set((premiseGoals ?? []).map((g) => g.goal_id));
   const indexBySpanId = new Map(menu.map((m, idx) => [m.spanId, idx]));
   const staged: StagedProposal[] = [], refIndices = new Map<string, number[]>(), seenOperands = new Set<string>();
   for (const rawObs of Array.isArray(rawList) ? rawList.slice(0, MAX_PARSE_OBSERVATIONS) : []) {
@@ -63,15 +62,14 @@ function parseObservationProposals(
       obs?.realization_state === "planned_or_hypothetical" || obs?.realization_state === "unknown"
       ? obs.realization_state : "unknown";
     const slug = normalizeCanonicalEntitySlug(obs?.entity_slug);
-    const actor = normalizeCanonicalEntitySlug(obs?.actor);
-    const topStateKey = normalizeCanonicalEntitySlug(obs?.state_key);
-    const recurrenceSlot = normalizeCanonicalEntitySlug(obs?.recurrence_slot);
-    const customBindings = parseCustomObservationBindings(obs?.bindings);
+    const entity = slug === undefined ? undefined : normalizeBindingValueForKey("entity", obs?.entity_slug);
+    const actor = normalizeBindingValueForKey("actor", obs?.actor);
+    const topStateKey = normalizeBindingValueForKey("state_key", obs?.state_key);
+    const recurrenceSlot = normalizeBindingValueForKey("recurrence_slot", obs?.recurrence_slot);
     const rawState = typeof obs?.state_value === "string" ? obs.state_value.trim() : "";
     const stateValue = rawState.length > 0 && rawState.length <= 256 ? rawState : undefined;
-    const goalIds = goalById.size === 0 || !Array.isArray(obs?.goal_ids) ? []
-      : [...new Set(obs.goal_ids.filter((g): g is string => typeof g === "string" && goalById.has(g.trim())).map((g) => g.trim()))].slice(0, 16);
-    const citedGoals = goalIds.map((id) => goalById.get(id)).filter((g): g is PremiseGoal => g !== undefined);
+    const goalIds = !Array.isArray(obs?.goal_ids) ? []
+      : [...new Set(obs.goal_ids.filter((g): g is string => typeof g === "string" && knownGoalIds.has(g.trim())).map((g) => g.trim()))].slice(0, 16);
 
     const spanTokens = extractSpanNumericTokens(target.text);
     const hasEventBounds = obs?.event_start_date !== undefined || obs?.event_end_date !== undefined;
@@ -114,16 +112,16 @@ function parseObservationProposals(
 
     for (const weekday of weekdaySlots) {
       if (staged.length >= MAX_OBSERVATION_PROPOSALS) break;
-      const bindings = buildSortAlignedBindings(
-        identitySort, slug, actor, weekday, recurrenceSlot, effectiveStateKey, hasReferentJoin, customBindings, citedGoals
+      const bindingFields = buildSortAlignedBindings(
+        identitySort, entity, actor, weekday, recurrenceSlot, effectiveStateKey, obs?.bindings
       );
-      const canonicalKey = slug ?? (isWeekdaySort ? bindings.weekday : undefined);
+      const canonicalKey = isWeekdaySort ? bindingFields.bindings?.weekday : slug;
       const operandKey = canonicalJson([
         ref, subj, cat, real, actor ?? "", canonicalKey ?? "", weekday ?? "", recurrenceSlot ?? "", effectiveStateKey ?? "", stateValue ?? "",
         temporalReading.kind === "interval" ? `${temporalReading.start_iso}..${temporalReading.end_iso}` : "",
         measure === undefined ? null : [measure.value, measure.unit, measure.kind, measure.basis ?? "", measure.state_key ?? ""],
         goalIds,
-        bindings
+        bindingFields
       ]);
       if (seenOperands.has(operandKey)) continue;
       const cand = CallerObservationProposalSchema.safeParse({
@@ -133,7 +131,7 @@ function parseObservationProposals(
         ...(valueQuote === undefined ? {} : { value_quote: valueQuote }),
         subject_match: subj, category_match: cat, realization_state: real, temporal_reading: temporalReading,
         ...(canonicalKey === undefined ? {} : { canonical_key: canonicalKey }),
-        ...(Object.keys(bindings).length === 0 ? {} : { bindings }),
+        ...bindingFields,
         ...(goalIds.length === 0 ? {} : { goal_ids: goalIds }),
         ...(measure === undefined ? {} : { measure }),
         ...(stateValue === undefined ? {} : { state_value: stateValue })
@@ -152,21 +150,17 @@ function parseObservationProposals(
 }
 
 function mergeWithIdMaps(first: readonly CallerObservationProposal[], second: readonly CallerObservationProposal[]) {
-  const isQualifying = (p: CallerObservationProposal): boolean => p.subject_match !== "false" && p.category_match !== "false";
-  const tagged = [...first.map((p) => ({ batch: 0 as const, p })), ...second.map((p) => ({ batch: 1 as const, p }))];
-  const selected = tagged.length <= MAX_OBSERVATION_PROPOSALS ? tagged
-    : [...tagged.filter((x) => isQualifying(x.p)), ...tagged.filter((x) => !isQualifying(x.p))].slice(0, MAX_OBSERVATION_PROPOSALS);
+  const selected = [...first.map((p) => ({ batch: 0 as const, p })), ...second.map((p) => ({ batch: 1 as const, p }))];
   const firstIdMap = new Map<string, string>(), secondIdMap = new Map<string, string>();
   selected.forEach((item, idx) => {
     const nextId = `prop-${idx + 1}`;
     (item.batch === 0 ? firstIdMap : secondIdMap).set(item.p.observation_id, nextId);
   });
-  const secondAllIds = new Set(second.map((p) => p.observation_id));
   const remapId = (batch: 0 | 1, rawId: string | undefined): string | undefined => {
     if (rawId === undefined) return undefined;
     if (batch === 0) return firstIdMap.get(rawId);
     if (rawId.startsWith("prior:")) return firstIdMap.get(rawId.slice(6));
-    return secondAllIds.has(rawId) ? secondIdMap.get(rawId) : firstIdMap.get(rawId);
+    return secondIdMap.get(rawId) ?? firstIdMap.get(rawId);
   };
   const proposals: CallerObservationProposal[] = selected.map(({ batch, p }) => {
     const { supersedes_observation_id: rawSup, ...rest } = p;
@@ -180,36 +174,38 @@ function mergeWithIdMaps(first: readonly CallerObservationProposal[], second: re
   return { proposals, remapId };
 }
 
-/** Merges primary and incremental Call-2 observation proposals up to 24, prioritizing qualifying witnesses on overflow. */
-export function mergeObservationProposals(
-  first: readonly CallerObservationProposal[], second: readonly CallerObservationProposal[]
-): CallerObservationProposal[] {
-  return mergeWithIdMaps(first, second).proposals;
+function mergeEdges<T extends CallerEqualityEdgeProposal | CallerDifferenceEdgeProposal>(
+  first: readonly T[] = [], second: readonly T[] = [], prefix: string,
+  remapId: (batch: 0 | 1, rawId: string) => string | undefined
+): T[] {
+  const merged: T[] = [], seen = new Set<string>();
+  for (const batch of [0, 1] as const) {
+    for (const edge of batch === 0 ? first : second) {
+      const left = remapId(batch, edge.left_observation_id), right = remapId(batch, edge.right_observation_id);
+      if (left === undefined || right === undefined || left === right) continue;
+      const { edge_id: _id, left_observation_id: _l, right_observation_id: _r, ...evidence } = edge;
+      const key = canonicalJson([[left, right].sort(), evidence]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ ...edge, left_observation_id: left, right_observation_id: right, edge_id: `${prefix}-${merged.length + 1}` });
+    }
+  }
+  return merged;
 }
 
-/** Merges Call-2a and Call-2b observation and equality proposals into a single validated CallerTaskEvidenceRequest. */
+/** Each grounding call is bounded independently. Core selects from both rounds together. */
 export function mergeTaskEvidenceRequests(
   firstReq: CallerTaskEvidenceRequest, secondReq: CallerTaskEvidenceRequest
 ): CallerTaskEvidenceRequest {
   const { proposals, remapId } = mergeWithIdMaps(firstReq.observation_proposals ?? [], secondReq.observation_proposals ?? []);
-  const equalityEdges: CallerEqualityEdgeProposal[] = [], seenPairs = new Set<string>();
-  const taggedEdges = [
-    ...(firstReq.equality_proposals ?? []).map((e) => ({ batch: 0 as const, e })),
-    ...(secondReq.equality_proposals ?? []).map((e) => ({ batch: 1 as const, e }))
-  ];
-  for (const { batch, e } of taggedEdges) {
-    const left = remapId(batch, e.left_observation_id), right = remapId(batch, e.right_observation_id);
-    if (left === undefined || right === undefined || left === right) continue;
-    const pairKey = left < right ? `${left}\0${right}` : `${right}\0${left}`;
-    if (seenPairs.has(pairKey)) continue;
-    seenPairs.add(pairKey);
-    equalityEdges.push({ ...e, edge_id: `eq-${equalityEdges.length + 1}`, left_observation_id: left, right_observation_id: right });
-  }
-  const { observation_proposals: _o, equality_proposals: _e, ...baseReq } = firstReq;
+  const equalityEdges = mergeEdges(firstReq.equality_proposals, secondReq.equality_proposals, "eq", remapId);
+  const differenceEdges = mergeEdges(firstReq.difference_proposals, secondReq.difference_proposals, "diff", remapId);
+  const { observation_proposals: _o, equality_proposals: _e, difference_proposals: _d, ...baseReq } = firstReq;
   return CallerTaskEvidenceRequestSchema.parse({
     ...baseReq,
     ...(proposals.length === 0 ? {} : { observation_proposals: proposals }),
-    ...(equalityEdges.length === 0 ? {} : { equality_proposals: equalityEdges })
+    ...(equalityEdges.length === 0 ? {} : { equality_proposals: equalityEdges }),
+    ...(differenceEdges.length === 0 ? {} : { difference_proposals: differenceEdges })
   });
 }
 
@@ -254,7 +250,7 @@ export async function buildTaskEvidenceProposals(input: Readonly<{
   const goalsSection = input.premiseGoals !== undefined && input.premiseGoals.length > 0
     ? `\n\n[Premise goals]\n${input.premiseGoals.map((g, i) => formatPremiseGoalPromptLine(g, input.premiseDescriptions?.[i])).join("\n")}` : "";
   const priorSection = input.priorProposals !== undefined && input.priorProposals.length > 0
-    ? `\n\n[Prior observations]\n${input.priorProposals.slice(0, 16).map((p, i) => {
+    ? `\n\n[Prior observations]\n${input.priorProposals.map((p, i) => {
       const sk = observationStateKey(p);
       const val = p.state_value ?? (p.measure !== undefined ? `${p.measure.value} ${p.measure.unit}` : "");
       return `P${String(i + 1).padStart(2, "0")} | key=${p.canonical_key ?? ""}${sk ? ` | state_key=${sk}` : ""}${p.bindings?.actor ? ` | actor=${p.bindings.actor}` : ""}${val ? ` | val=${val}` : ""}`;

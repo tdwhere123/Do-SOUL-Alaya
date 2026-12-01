@@ -11,15 +11,14 @@ import {
   isObservationPhysicallyCovered,
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals,
+  observationOperandSpans,
   versionedPinKey,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow } from "./premise-bindings.js";
 import { selectEndpointGoals } from "./verifiable-relational-algebra.js";
-import { defaultWorkspaceForContext, obsSpansOverlapMerged, scalarUtility, type PackScore } from "./pack-score-evaluation.js";
+import { defaultWorkspaceForContext, scalarUtility, type PackScore } from "./pack-score-evaluation.js";
 import type { PackTaskContext } from "./interval-union-pack-selector.js";
-
-export { defaultWorkspaceForContext, obsSpansOverlapMerged, scalarUtility, type PackScore };
 
 export type SuffixInteractionIndex = Readonly<{
   futureRoots: readonly ReadonlySet<string>[];
@@ -94,8 +93,7 @@ function propagateTaskInteractions(
       changed = false;
       for (const obs of taskContext.observations) {
         const obsWs = obs.workspace_id || defaultWs;
-        const obsPins = [obs.mention_span, ...obs.supporting_spans,
-          ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])].map((s) => versionedPinKey(s, obsWs));
+        const obsPins = observationOperandSpans(obs).map((span) => versionedPinKey(span, obsWs));
         const obsVars = new Set<string>();
         if (typeof obs.subject_match !== "string") collectGuardVars(obs.subject_match.guard, obsVars);
         if (typeof obs.category_match !== "string") collectGuardVars(obs.category_match.guard, obsVars);

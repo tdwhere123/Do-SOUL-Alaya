@@ -11,6 +11,7 @@ export interface QaTaskAnswerBounds { readonly min: number; readonly max: number
 export interface QaUnresolvedResiduals {
   readonly dropped_or_stale_observation_ids?: readonly string[]; readonly unopened_directory_labels?: readonly string[];
   readonly recoverable_observation_ids?: readonly string[]; readonly operand_gaps?: readonly unknown[];
+  readonly rejected_observation_proposals?: readonly unknown[];
 }
 export interface QaPublicCalculationDisclosure {
   readonly scope_status?: string; readonly semantic_status?: string; readonly execution_status?: string;
@@ -127,6 +128,7 @@ function renderUnresolved(unresolved: QaUnresolvedResiduals | undefined): string
     ...assignedLine("unresolved.dropped_or_stale_observation_ids", unresolved.dropped_or_stale_observation_ids),
     ...assignedLine("unresolved.unopened_directory_labels", unresolved.unopened_directory_labels),
     ...assignedLine("unresolved.recoverable_observation_ids", unresolved.recoverable_observation_ids),
+    ...assignedLine("unresolved.rejected_observation_proposals", unresolved.rejected_observation_proposals),
     ...assignedLine("unresolved.operand_gaps", unresolved.operand_gaps)
   ];
 }
@@ -419,12 +421,15 @@ function readAnswerBounds(value: unknown): QaTaskAnswerBounds | undefined {
 function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals | undefined {
   const dropped = optionalStringList(record.dropped_or_stale_observation_ids), unopened = optionalStringList(record.unopened_directory_labels);
   const recoverable = optionalStringList(record.recoverable_observation_ids);
+  const rejected = Array.isArray(record.rejected_observation_proposals) && record.rejected_observation_proposals.length > 0
+    ? record.rejected_observation_proposals : undefined;
   const gaps = Array.isArray(record.unresolved_residuals) && record.unresolved_residuals.length > 0 ? record.unresolved_residuals : undefined;
-  if (dropped === undefined && unopened === undefined && recoverable === undefined && gaps === undefined) return undefined;
+  if (dropped === undefined && unopened === undefined && recoverable === undefined && gaps === undefined && rejected === undefined) return undefined;
   return {
     ...(dropped === undefined ? {} : { dropped_or_stale_observation_ids: dropped }),
     ...(unopened === undefined ? {} : { unopened_directory_labels: unopened }),
     ...(recoverable === undefined ? {} : { recoverable_observation_ids: recoverable }),
+    ...(rejected === undefined ? {} : { rejected_observation_proposals: rejected }),
     ...(gaps === undefined ? {} : { operand_gaps: gaps })
   };
 }

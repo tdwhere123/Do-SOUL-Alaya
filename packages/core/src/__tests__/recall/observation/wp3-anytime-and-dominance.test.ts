@@ -32,7 +32,7 @@ import {
 } from "../../../index.js";
 import { bruteForcePackOracle } from "./pack-selection-oracle.js";
 import { isStrictlyBetter } from "../../../recall/observation/interval-union-pack-selector.js";
-import type { PackScore } from "../../../recall/observation/pack-frontier-dominance.js";
+import type { PackScore } from "../../../recall/observation/pack-score-evaluation.js";
 
 function makeExp(root_id: string, text: string, workspace_id = "ws-wp3"): SourceExposureDescriptor {
   return {

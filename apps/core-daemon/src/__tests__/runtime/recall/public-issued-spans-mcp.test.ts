@@ -291,6 +291,7 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
           }
         });
         expect(wrongLabelCall.isError).toBe(true);
+        expect(wrongLabelCall.structuredContent).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
 
         const overBudgetCall = await client.callTool({
           name: "soul.recall",
@@ -305,6 +306,7 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
           }
         });
         expect(overBudgetCall.isError).toBe(true);
+        expect(overBudgetCall.structuredContent).toMatchObject({ ok: false, error: { code: "RESOURCE_EXHAUSTED" } });
 
         // 3. Pure JSON proposals without bindings.entity or difference_proposals keep conservative [1, 2] count bounds.
         const conservativePage = SoulRecallPassageResponseSchema.parse(

@@ -209,7 +209,7 @@ describe("question-time native ordinary boundary", () => {
       compatibility_keys: [], subject_match: "true" as const, category_match: "true" as const,
       realization_state: "realized_historical" as const, temporal_reading: { kind: "undated" as const },
       bindings: { actor: "caller", referent: "art_cube", entity: "art_cube" },
-      goal_ids: [goalId], support_role: "direct" as const, referent_resolution: "named_grounded" as const,
+      goal_ids: [goalId], support_role: "direct" as const, referent_resolution: "concrete" as const,
       read_target: { kind: "pinned_source" as const, workspace_id: WORKSPACE, root_id: span.root_id, source_version: "v1", content_digest: digest }
     });
     const obs1 = makeObs("obs-1", span1, "g1");
@@ -234,5 +234,83 @@ describe("question-time native ordinary boundary", () => {
     expect(coreBridgeQueries).toContain("art cube donated");
     expect(queries).toContain("art cube donated");
     expect(queries.some(q => q.includes("art_cube"))).toBe(false);
+  });
+
+  it("recovers separate same-pin operand spans in preflight and reduceTaskEvidence, and rejects mismatched-version time_span", async () => {
+    const { CallerTaskEvidenceRequestSchema } = await import("@do-soul/alaya-protocol");
+    const { bindCallerTaskEvidence, planTaskObservations, reduceTaskEvidence } = await import("@do-soul/alaya-core");
+    const { extractInitialBridgeQueries } = await import("../../../runtime/recall/recall-read-worker-client.js");
+    const digest1 = `sha256:${"a".repeat(64)}`;
+    const digest2 = `sha256:${"b".repeat(64)}`;
+    const text1 = "I picked up an art cube at the market.";
+    const timeText = "On May 1st I visited the market.";
+    const text2 = "Then I donated the art cube to the studio.";
+    const spanBytes = (text: string) => Buffer.byteLength(text, "utf8");
+    const makeSpan = (spanId: string, rootId: string, sourceVersion: string, contentDigest: string, absStart: number, text: string) => {
+      const bytes = spanBytes(text);
+      return {
+        span_id: spanId, workspace_id: WORKSPACE, root_id: rootId, source_version: sourceVersion, content_digest: contentDigest,
+        exposure_start_byte: absStart, exposure_end_byte: absStart + bytes, rel_start: 0, rel_end: bytes,
+        abs_start: absStart, abs_end: absStart + bytes, kind: "sentence" as const, text
+      };
+    };
+    const span1 = makeSpan("sp_1111111111111111_S1", "r-art-1", "v1", digest1, 0, text1);
+    const timeSpanSame = makeSpan("sp_1111111111111111_S2", "r-art-1", "v1", digest1, 120, timeText);
+    const timeSpanMismatch = makeSpan("sp_9999999999999999_S2", "r-art-1", "v2", digest2, 120, timeText);
+    const span2 = makeSpan("sp_2222222222222222_S1", "r-art-2", "v1", digest2, 0, text2);
+    const bound = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      mode: "select",
+      max_observation_steps: 4,
+      contract: {
+        objective: { kind: "open_qa" },
+        identity_sort: { kind: "entity" },
+        subject_requirement: "attributed_match",
+        allowed_realization_states: ["realized_current", "realized_historical"],
+        premise_goals: [
+          { goal_id: "g1", join_vars: ["referent"], predicate: "picked up" },
+          { goal_id: "g2", join_vars: ["referent"], predicate: "donated" }
+        ]
+      }
+    }), { queryText: "What happened to the art cube?" });
+    const makeObs = (id: string, span: typeof span1, goalId: string, timeSpan?: typeof timeSpanSame) => ({
+      observation_id: id, task_revision: bound.contract.task_revision, workspace_id: WORKSPACE,
+      root_id: span.root_id, source_version: span.source_version, content_digest: span.content_digest,
+      mention_span: span, supporting_spans: [], verbatim_text: span.text,
+      observation_kind: "instance_mention" as const, canonical_key: "art_cube", compatibility_keys: [],
+      subject_match: "true" as const, category_match: "true" as const, realization_state: "realized_historical" as const,
+      temporal_reading: timeSpan === undefined
+        ? { kind: "undated" as const }
+        : { kind: "interval" as const, start_iso: "2023-05-01T00:00:00.000Z", end_iso: "2023-05-01T23:59:59.999Z", time_span: timeSpan },
+      bindings: { actor: "caller", referent: "art_cube", entity: "art_cube" },
+      goal_ids: [goalId], support_role: "direct" as const, referent_resolution: "concrete" as const,
+      read_target: { kind: "pinned_source" as const, workspace_id: WORKSPACE, root_id: span.root_id, source_version: span.source_version, content_digest: span.content_digest }
+    });
+    const budget = { schema_version: 1 as const, work_units: 200_000, memory_bytes: 2_000_000, page_budget: 4, finalization_reserve: 500, min_envelope: 2 };
+    const obs2 = makeObs("obs-2", span2, "g2");
+    const obs1Same = makeObs("obs-1", span1, "g1", timeSpanSame);
+    const sameQueries = extractInitialBridgeQueries({ task_evidence: { ...bound, observations: [obs1Same, obs2] }, budget });
+    const exp1 = { workspace_id: WORKSPACE, root_id: span1.root_id, source_version: span1.source_version, content_digest: span1.content_digest, start_byte: span1.abs_start, end_byte: span1.abs_end, text: span1.text };
+    const expTimeSame = { workspace_id: WORKSPACE, root_id: timeSpanSame.root_id, source_version: timeSpanSame.source_version, content_digest: timeSpanSame.content_digest, start_byte: timeSpanSame.abs_start, end_byte: timeSpanSame.abs_end, text: timeSpanSame.text };
+    const sameRed = reduceTaskEvidence({
+      contract: bound.contract, observations: [obs1Same], exposures: [exp1, expTimeSame],
+      delivered_intervals: [exp1, expTimeSame]
+    });
+    const samePlan = planTaskObservations({ contract: bound.contract, reduction: sameRed, observations: [obs1Same], exposures: [exp1, expTimeSame], allow_open_scope_bridge: true });
+    const bridgeTexts = (plan: ReturnType<typeof planTaskObservations>) =>
+      plan.gaps.flatMap(g => (g.legal_action.kind === "bridge_recall" ? [g.legal_action.bridge_tokens.join(" ")] : []));
+    expect(sameQueries).toContain("art cube donated");
+    expect(bridgeTexts(samePlan)).toContain("art cube donated");
+
+    const obs1Mismatch = makeObs("obs-1", span1, "g1", timeSpanMismatch);
+    const mismatchQueries = extractInitialBridgeQueries({ task_evidence: { ...bound, observations: [obs1Mismatch, obs2] }, budget });
+    const expTimeMismatch = { workspace_id: WORKSPACE, root_id: timeSpanMismatch.root_id, source_version: timeSpanMismatch.source_version, content_digest: timeSpanMismatch.content_digest, start_byte: timeSpanMismatch.abs_start, end_byte: timeSpanMismatch.abs_end, text: timeSpanMismatch.text };
+    const mismatchRed = reduceTaskEvidence({
+      contract: bound.contract, observations: [obs1Mismatch], exposures: [exp1, expTimeMismatch],
+      delivered_intervals: [exp1, expTimeMismatch]
+    });
+    const mismatchPlan = planTaskObservations({ contract: bound.contract, reduction: mismatchRed, observations: [obs1Mismatch], exposures: [exp1, expTimeMismatch], allow_open_scope_bridge: true });
+    expect(mismatchRed.evidence_synthesis.confirmed_components).toEqual([]);
+    expect(mismatchQueries).not.toContain("art cube donated");
+    expect(bridgeTexts(mismatchPlan)).not.toContain("art cube donated");
   });
 });

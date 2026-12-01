@@ -1,7 +1,8 @@
+import { normalizeBindingValue, sameStateRevisionDomain } from "@do-soul/alaya-core";
 import {
   CallerEqualityEdgeProposalSchema, CallerObservationProposalSchema, ObservationMeasureSchema,
   type CallerEqualityEdgeProposal, type CallerObservationProposal,
-  type ObservationIdentitySort, type ObservationMeasure, type PremiseGoal
+  type ObservationIdentitySort, type ObservationMeasure
 } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "./qa-public-recall.js";
 import type { CandidateSpanMenuEntry } from "./qa-span-menu.js";
@@ -9,11 +10,6 @@ import type { CandidateSpanMenuEntry } from "./qa-span-menu.js";
 const OBS_REF_RE = /^C\d{1,4}$/u;
 const PRIOR_REF_RE = /^P(\d{1,4})$/u;
 const PREMISE_VAR_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/u;
-const NON_SLUG_FALLBACK_VAR_KEYS = new Set(["actor", "weekday", "recurrence_slot"]);
-
-export const CANONICAL_PREMISE_VAR_KEYS = [
-  "entity", "event_instance", "activity", "recurrence_slot", "referent", "actor", "weekday", "state_key"
-] as const;
 const PINNED_SPAN_PIN_RE = /^sp_([0-9a-f]{16})_/iu;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
@@ -183,9 +179,8 @@ export function resolveTemporalInSlice(
 export function parseObservationMeasure(raw: unknown): ObservationMeasure | undefined {
   const rec = asPublicRecord(raw);
   if (rec === undefined || rec.basis === "singular_instance") return undefined;
-  const normKey = normalizeCanonicalEntitySlug(rec.state_key);
   const rawKey = typeof rec.state_key === "string" ? rec.state_key.trim() : "";
-  const stateKey = normKey ?? (rawKey.length > 0 ? rawKey : undefined);
+  const stateKey = rawKey.length > 0 ? rawKey : undefined;
   const parsed = ObservationMeasureSchema.safeParse({
     value: rec.value,
     unit: typeof rec.unit === "string" ? rec.unit.trim() : rec.unit,
@@ -208,27 +203,17 @@ export function normalizePremiseVarKey(raw: unknown): string | undefined {
 
 /** Normalizes a premise variable value using the typed producer for reserved keys (`weekday` -> ISO `"1".."7"`). */
 export function normalizeBindingValueForKey(key: string, rawVal: unknown): string | undefined {
-  return key === "weekday" ? normalizeIsoWeekday(rawVal) : normalizeCanonicalEntitySlug(rawVal);
-}
-
-export function parseCustomObservationBindings(raw: unknown): Record<string, string> {
-  const rec = asPublicRecord(raw);
-  if (rec === undefined) return {};
-  const out: Record<string, string> = {};
-  for (const [rawKey, rawVal] of Object.entries(rec)) {
-    const key = normalizePremiseVarKey(rawKey);
-    const val = key === undefined ? undefined : normalizeBindingValueForKey(key, rawVal);
-    if (key !== undefined && val !== undefined) out[key] = val;
-    if (Object.keys(out).length >= 16) break;
-  }
-  return out;
+  if (key === "weekday") return normalizeIsoWeekday(rawVal);
+  if (typeof rawVal !== "string") return undefined;
+  const value = normalizeBindingValue(rawVal);
+  return value.length > 0 && value.length <= 256 ? value : undefined;
 }
 
 export function buildSortAlignedBindings(
   identitySort: ObservationIdentitySort | undefined, slug: string | undefined, actor: string | undefined,
-  weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined, hasReferentJoin: boolean,
-  customBindings?: Readonly<Record<string, string>>, citedGoals?: readonly PremiseGoal[]
-): Record<string, string> {
+  weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined,
+  customBindings: unknown
+): Pick<CallerObservationProposal, "bindings" | "binding_assertions"> {
   const bindings: Record<string, string> = {};
   if (identitySort?.kind === "event_instance") {
     if (slug !== undefined) bindings.event_instance = slug;
@@ -238,41 +223,33 @@ export function buildSortAlignedBindings(
   } else if (slug !== undefined) {
     bindings.entity = slug;
   }
-  if (hasReferentJoin && slug !== undefined) bindings.referent = slug;
   if (actor !== undefined) bindings.actor = actor;
   if (weekday !== undefined) bindings.weekday = weekday;
   if (stateKey !== undefined) bindings.state_key = stateKey;
-  const typedKeys = new Set(Object.keys(bindings));
-  const conflictedKeys = new Set<string>();
-  if (customBindings !== undefined) {
-    for (const [rawKey, rawVal] of Object.entries(customBindings)) {
-      const key = normalizePremiseVarKey(rawKey);
-      const val = key === undefined ? undefined : normalizeBindingValueForKey(key, rawVal);
-      if (key === undefined || val === undefined) continue;
-      if (typedKeys.has(key)) {
-        if (bindings[key] !== val) {
-          delete bindings[key];
-          conflictedKeys.add(key);
-        }
-        continue;
-      }
-      if (!Object.hasOwn(bindings, key) && Object.keys(bindings).length >= 16) continue;
-      bindings[key] = val;
+  const values = new Map(Object.entries(bindings));
+  const assertions = new Map<string, string>();
+  for (const [rawKey, rawValue] of Object.entries(asPublicRecord(customBindings) ?? {})) {
+    const key = normalizePremiseVarKey(rawKey);
+    if (key === undefined) continue;
+    const value = normalizeBindingValueForKey(key, rawValue);
+    if (value === undefined) continue;
+    const first = values.get(key);
+    if (first === undefined) {
+      values.set(key, value);
+      // Seventeen distinct names already prove that this row exceeds the wire's combined role limit.
+      if (values.size > 16) break;
+    } else {
+      const previous = assertions.get(key);
+      if (previous === undefined || normalizeBindingValue(previous) === normalizeBindingValue(first)) assertions.set(key, value);
     }
   }
-  if (slug !== undefined && citedGoals !== undefined) {
-    for (const goal of citedGoals) {
-      const unbound = [...new Set(
-        [...(goal.join_vars ?? []), ...(goal.output_vars ?? [])]
-          .map((k) => normalizePremiseVarKey(k))
-          .filter((k): k is string => k !== undefined)
-      )].filter((key) => !NON_SLUG_FALLBACK_VAR_KEYS.has(key) && !conflictedKeys.has(key) && !Object.hasOwn(bindings, key));
-      if (unbound.length === 1 && Object.keys(bindings).length < 16) {
-        bindings[unbound[0]!] = slug;
-      }
-    }
-  }
-  return bindings;
+  const entries = [...values];
+  // Keep an excess name or a differing assertion visible to Core, even if a later spelling repeats the first value.
+  const independent = [...entries.slice(16), ...assertions].slice(0, 16);
+  return {
+    ...(entries.length ? { bindings: Object.fromEntries(entries.slice(0, 16)) } : {}),
+    ...(independent.length ? { binding_assertions: Object.fromEntries(independent) } : {})
+  };
 }
 
 export const observationStateKey = (p: CallerObservationProposal): string | undefined => p.bindings?.state_key ?? p.measure?.state_key;
@@ -291,23 +268,18 @@ export function resolveAcyclicSupersessions(
   };
   for (let i = 0; i < staged.length; i += 1) {
     const supRef = staged[i]!.rawSupersedesRef;
-    const ck = proposals[i]!.canonical_key, sk = observationStateKey(proposals[i]!);
+    const current = proposals[i]!;
     const priorMatch = PRIOR_REF_RE.exec(supRef);
     const priorTarget = priorMatch !== null ? priorProposals?.[Number(priorMatch[1]) - 1]
       : priorProposals?.find((p) => p.observation_id === supRef);
     if (priorTarget !== undefined) {
-      const targetSk = observationStateKey(priorTarget);
-      const compatible = sk !== undefined ? targetSk === sk : ck === undefined || priorTarget.canonical_key === ck;
-      if (!compatible) continue;
+      if (!sameStateRevisionDomain(current, priorTarget)) continue;
       const updated = CallerObservationProposalSchema.safeParse({ ...proposals[i]!, supersedes_observation_id: `prior:${priorTarget.observation_id}` });
       if (updated.success) proposals[i] = updated.data;
       continue;
     }
     if (!OBS_REF_RE.test(supRef)) continue;
-    let candidates = (refIndices.get(supRef) ?? []).filter((idx) => idx !== i);
-    // When state_key matches, allow cross-slug supersession when canonical_key encoded the prior state value.
-    if (sk !== undefined) candidates = candidates.filter((idx) => observationStateKey(proposals[idx]!) === sk);
-    else if (ck !== undefined) candidates = candidates.filter((idx) => proposals[idx]!.canonical_key === ck);
+    const candidates = (refIndices.get(supRef) ?? []).filter((idx) => idx !== i && sameStateRevisionDomain(current, proposals[idx]!));
     if (candidates.length !== 1) continue;
     const targetIdx = candidates[0]!;
     if (wouldCycle(i, targetIdx)) continue;

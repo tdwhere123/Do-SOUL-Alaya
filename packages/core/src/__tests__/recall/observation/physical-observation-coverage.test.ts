@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { issueHostSpanCatalog } from "../../../index.js";
 import { mergePinnedByteRuns } from "../../../recall/observation/physical-interval-coverage.js";
+import { collectCandidateObligationIds } from "../../../recall/observation/task-observation-loop.js";
 import { makeExp } from "./task-selector-fixtures.js";
 
 describe("structural clause coverage", () => {
@@ -27,5 +28,17 @@ describe("passage fragment coverage", () => {
 
   it("rejects conflicting input bytes", () => {
     expect(mergePinnedByteRuns([fragment(0, "猫"), fragment(0, "犬z")])).toBeUndefined();
+  });
+
+  it("credits the complete byte range at the corresponding version of an inventory root", () => {
+    const pin = { workspace_id: "w", root_id: "same", source_version: "v2", content_digest: "new", byte_length: 10 };
+    const interval = { ...pin, start_byte: 0, end_byte: 10 };
+    const collect = (part: typeof interval) => collectCandidateObligationIds({
+      intervals: [part], workspaceId: "w", taskEvidence: { observations: [] }, manifestPins: [pin]
+    });
+    expect(collect(interval)).toHaveLength(1);
+    expect(collect({ ...interval, end_byte: 5 })).toEqual([]);
+    expect(collect({ ...interval, source_version: "v1" })).toEqual([]);
+    expect(collect({ ...interval, content_digest: "old" })).toEqual([]);
   });
 });

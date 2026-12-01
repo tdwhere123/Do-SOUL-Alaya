@@ -26,7 +26,7 @@ import {
   selectJointIntervalUnionPack,
   type PackTaskContext
 } from "../observation/interval-union-pack-selector.js";
-import { scalarUtility } from "../observation/pack-frontier-dominance.js";
+import { scalarUtility } from "../observation/pack-score-evaluation.js";
 import { passageEnrichmentRowCharge } from "./passage-match-budget.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation } from "./recall-index-commit.js";
@@ -36,14 +36,12 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
 import { availableLoopWork, type PoolSlot } from "./task-pinned-hydration.js";
 import {
-  buildFallbackIncrementalRoots,
   buildPackCandidatesForEvaluation,
   buildRepackCandidates,
   buildValidRepackIncumbentIds,
-  captureBaseIndexSlots,
-  dropTrailingLowestTierRoot,
-  nextFittingWidthTrials
+  captureBaseIndexSlots
 } from "./task-repack-candidates.js";
+import { buildFallbackIncrementalRoots, dropTrailingLowestTierRoot, nextFittingWidthTrials } from "./task-repack-width-trials.js";
 
 type RepackCandidateAssembly = ReturnType<typeof assembleCandidateIndex>;
 

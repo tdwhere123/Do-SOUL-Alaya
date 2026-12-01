@@ -20,7 +20,7 @@ import {
 } from "../../../runs/qa/qa-receipt-feedback.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
 import {
-  buildTaskEvidenceProposals, mergeObservationProposals, normalizeCanonicalEntitySlug
+  buildTaskEvidenceProposals, mergeTaskEvidenceRequests, normalizeCanonicalEntitySlug
 } from "../../../runs/qa/qa-task-evidence-proposals.js";
 
 describe("qa-public-navigator", () => {
@@ -1957,7 +1957,7 @@ describe("qa-public-navigator", () => {
       question: "What pets did Caroline adopt and what days is yoga?",
       questionDate: "2023-12-01",
       objective: { kind: "enumerate" },
-      identitySort: { kind: "recurrence_slot", projection: "weekday" },
+      identitySort: { kind: "entity" },
       premiseGoals: [{ goal_id: "g1", join_vars: ["referent"] }, { goal_id: "g2", join_vars: ["referent"] }],
       premiseDescriptions: ["adopted dog", "paid fee"],
       priorQueries: [],
@@ -1967,11 +1967,10 @@ describe("qa-public-navigator", () => {
         call2User = user;
         return JSON.stringify({
           observations: [
-            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "bailey", effective_date: "2023-02-01", time_quote: "February 1st", measure: { value: 300, unit: "USD", kind: "extensive" }, value_quote: "$300", goal_ids: ["g1", "g2"] },
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "bailey", bindings: { referent: "bailey" }, effective_date: "2023-02-01", time_quote: "February 1st", measure: { value: 300, unit: "USD", kind: "extensive" }, value_quote: "$300", goal_ids: ["g1", "g2"] },
             { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "oliver", effective_date: "2023-12-01", time_quote: "not in span", measure: { value: 999, unit: "USD", kind: "extensive" }, value_quote: "300" },
             { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "partial_split", measure: { value: 30, unit: "USD", kind: "extensive" }, value_quote: "30" },
-            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "no_measure", value_quote: "adopted" },
-            { ref: "C02", subject_match: "true", category_match: "true", weekdays: ["Tuesday", "Thursday", "Tuesday"] }
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "no_measure", value_quote: "adopted" }
           ]
         });
       }
@@ -1979,7 +1978,7 @@ describe("qa-public-navigator", () => {
     expect(call2User).toContain("recorded=2023-02-01T09:15:00.000Z (2023-02-01 Wed) | speaker=Caroline");
     expect(call2User).toContain("[Premise goals]\ng1: adopted dog | join_vars=[referent]\ng2: paid fee | join_vars=[referent]");
     const props = built.request.observation_proposals ?? [];
-    expect(props).toHaveLength(6);
+    expect(props).toHaveLength(4);
     expect(props[0]).toMatchObject({
       observation_id: "prop-1", canonical_key: "bailey", value_quote: "$300",
       measure: { value: 300, unit: "USD", kind: "extensive" },
@@ -2000,7 +1999,19 @@ describe("qa-public-navigator", () => {
     expect(props[3]?.canonical_key).toBe("no_measure");
     expect(props[3]?.value_quote).toBeUndefined();
     // Multi-weekday expansion deduplicates duplicate Tuesday
-    expect(props.slice(4).map((p) => p.canonical_key)).toEqual(["2", "4"]);
+    const weekdayExpanded = await buildTaskEvidenceProposals({
+      question: "What days is yoga?",
+      questionDate: "2023-12-01",
+      objective: { kind: "enumerate" },
+      identitySort: { kind: "recurrence_slot", projection: "weekday" },
+      priorQueries: [],
+      menu,
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [{ ref: "C02", subject_match: "true", category_match: "true", weekdays: ["Tuesday", "Thursday", "Tuesday"] }]
+      })
+    });
+    expect((weekdayExpanded.request.observation_proposals ?? []).map((p) => p.canonical_key)).toEqual(["2", "4"]);
   });
 
   it("compiles full TaskContract (attributed_match, hypothetical, endpoint_delta, same_referent_join), adapts derived and non-derived coordinates, and runs open-before-ground ordering", async () => {
@@ -2159,7 +2170,7 @@ describe("qa-public-navigator", () => {
     expect(costC02?.supersedes_observation_id).toBe(costC01?.observation_id);
     expect(props.find((p) => p.canonical_key === "ambig")?.supersedes_observation_id).toBeUndefined();
 
-    // mergeObservationProposals caps at 24 and strips stale supersedes_observation_id when target in second batch is truncated
+    // The incremental batch has its own budget and its own observation IDs.
     const first = Array.from({ length: 23 }, (_, i) => ({
       observation_id: `prop-${i + 1}`, delivery_id: "del-1", label: "R01", mention_span_id: "sp_1111222233334444_S1",
       subject_match: "true" as const, category_match: "true" as const, realization_state: "realized_current" as const,
@@ -2169,9 +2180,13 @@ describe("qa-public-navigator", () => {
       { ...first[0]!, observation_id: "prop-1", supersedes_observation_id: "prop-2" },
       { ...first[0]!, observation_id: "prop-2" }
     ];
-    const merged = mergeObservationProposals(first, second);
-    expect(merged).toHaveLength(24);
-    expect(merged[23]!.supersedes_observation_id).toBeUndefined();
+    const merged = mergeTaskEvidenceRequests({ ...built.request, observation_proposals: first }, {
+      ...built.request, observation_proposals: second,
+      difference_proposals: [{ edge_id: "d", left_observation_id: "prior:prop-1", right_observation_id: "prop-2", epistemic_status: "structural_exact" }]
+    });
+    expect(merged.observation_proposals).toHaveLength(25);
+    expect(merged.observation_proposals?.[23]?.supersedes_observation_id).toBe("prop-25");
+    expect(merged.difference_proposals?.[0]).toMatchObject({ left_observation_id: "prop-1", right_observation_id: "prop-25" });
 
     // initialDeliveryId binds plan.directoryLabels ("R21") to initialRecall's delivery_id even when bridge R21 appears earlier in preDirMenu
     const openedDirs: string[] = [];
@@ -2263,7 +2278,7 @@ describe("qa-public-navigator", () => {
       question: "Where did Caroline visit and what is her latest home city?",
       questionDate: "2023-06-20",
       objective: { kind: "latest", as_of_iso: "2023-06-20T00:00:00.000Z" },
-      identitySort: { kind: "recurrence_slot", projection: "weekday" },
+      identitySort: { kind: "entity" },
       premiseGoals: [{ goal_id: "g1", join_vars: ["referent"] }, { goal_id: "g2", join_vars: ["referent"] }],
       priorQueries: [],
       menu: [
@@ -2291,10 +2306,11 @@ describe("qa-public-navigator", () => {
       subject_match: "unknown",
       category_match: "unknown",
       realization_state: "unknown",
-      bindings: { entity: "the-art-cube", referent: "the-art-cube", actor: "user", weekday: "3" }
+      bindings: { entity: "the-art-cube", actor: "user", weekday: "3" }
     });
     expect(props[0]?.measure).toBeUndefined();
     expect(props[0]?.value_quote).toBeUndefined();
+    expect(props[0]?.bindings?.referent).toBeUndefined();
 
     // C02 cites sibling C01's time_span_id (same 16-hex pin 1111222233334444) when time_quote="May 3rd" is in C01
     expect(props[1]?.canonical_key).toBe("natural-history-museum");
@@ -2307,7 +2323,7 @@ describe("qa-public-navigator", () => {
     });
 
     // Cross-slug supersession succeeds when state_key matches ("home-city")
-    expect(props[2]?.bindings).toMatchObject({ entity: "boston", referent: "boston", actor: "caroline", state_key: "home-city" });
+    expect(props[2]?.bindings).toEqual({ entity: "boston", actor: "caroline", state_key: "home-city" });
     expect(props[3]?.supersedes_observation_id).toBe("prop-3");
 
     // Witnessed equality_proposals: same-slice cites both mention_span_ids, cross-slice omits supporting_span_ids
@@ -2327,7 +2343,7 @@ describe("qa-public-navigator", () => {
       }
     ]);
 
-    // Priority merge keeps qualifying Round 2 witnesses over negative distractors at 24-proposal cap
+    // Negative observations and newly discovered witnesses both reach Core.
     const distractors = Array.from({ length: 20 }, (_, i) => ({
       observation_id: `prop-${i + 1}`, delivery_id: "del-1", label: "R01", mention_span_id: "sp_1111222233334444_S1",
       subject_match: "false" as const, category_match: "true" as const, realization_state: "realized_current" as const,
@@ -2338,15 +2354,15 @@ describe("qa-public-navigator", () => {
       subject_match: "true" as const, category_match: "true" as const, realization_state: "realized_current" as const,
       temporal_reading: { kind: "undated" as const }, canonical_key: `qualifying-${i + 1}`
     }));
-    const prioritized = mergeObservationProposals(distractors, qualifying);
-    expect(prioritized).toHaveLength(24);
-    expect(prioritized.slice(0, 8).map((p) => p.canonical_key)).toEqual(qualifying.map((q) => q.canonical_key));
+    const combined = mergeTaskEvidenceRequests({ ...built.request, observation_proposals: distractors }, { ...built.request, observation_proposals: qualifying });
+    expect(combined.observation_proposals).toHaveLength(28);
+    expect(combined.observation_proposals?.slice(20).map((p) => p.canonical_key)).toEqual(qualifying.map((q) => q.canonical_key));
   });
 
   it("compiles premise_goals (multi-condition derived, single-desc fallback, actor_endpoint_delta, structured combined fields), latest.as_of_iso, and case-insensitive anchors", async () => {
     const baseInput = { questionDate: "2023-06-20", isoClock: "2023-06-20T15:00:00.000Z", initialRecall: { items: [], directory: [] } };
 
-    // 1. premise_mode="none" with >=2 evidence_conditions deterministically derives join_vars: ["referent"] PremiseGoals
+    // Multiple discovery conditions alone carry no claim of a shared referent.
     const multiCondPlan = await planPublicRecallNavigation({
       ...baseInput,
       question: "Which studio near the River offers both wheel-throwing and kiln firing?",
@@ -2366,13 +2382,9 @@ describe("qa-public-navigator", () => {
     expect(multiCondPlan.objective).toEqual({ kind: "latest", as_of_iso: "2023-06-20T15:00:00.000Z" });
     expect(multiCondPlan.queryCoordinates?.evidence_conditions).toHaveLength(3);
     expect(multiCondPlan.queryCoordinates?.evidence_conditions?.map((c) => c.anchors)).toEqual([["wheel-throwing"], ["kiln firing"], ["River"]]);
-    expect(multiCondPlan.premiseGoals).toEqual([
-      { goal_id: "g1", join_vars: ["referent"], predicate: "Studio offers wheel-throwing" },
-      { goal_id: "g2", join_vars: ["referent"], predicate: "Studio offers kiln firing" },
-      { goal_id: "g3", join_vars: ["referent"], predicate: "Studio is near the river" }
-    ]);
+    expect(multiCondPlan.premiseGoals).toBeUndefined();
 
-    // 2. premise_mode="endpoint_delta" with only 1 description derives from evidence_conditions with endpoint_order + join_vars
+    // A declared delta supplies endpoint order for the two conditions.
     const singleDescEndpointPlan = await planPublicRecallNavigation({
       ...baseInput,
       question: "How many days between buying and glazing the vase?",
@@ -2386,8 +2398,8 @@ describe("qa-public-navigator", () => {
       })
     });
     expect(singleDescEndpointPlan.premiseGoals).toEqual([
-      { goal_id: "g1", endpoint_order: 0, join_vars: ["referent"], predicate: "User bought the vase" },
-      { goal_id: "g2", endpoint_order: 1, join_vars: ["referent"], predicate: "User glazed the vase" }
+      { goal_id: "g1", endpoint_order: 0, predicate: "User bought the vase" },
+      { goal_id: "g2", endpoint_order: 1, predicate: "User glazed the vase" }
     ]);
 
     // 3. actor_endpoint_delta & structured combined PremiseGoal (endpoint_order + join_vars + output_vars + focus_tokens)
@@ -2444,7 +2456,7 @@ describe("qa-public-navigator", () => {
     expect(round2Menu.map((m) => m.text)).toEqual(["Italy!", "Natural History Museum"]);
   });
 
-  it("executes true 2-round receipt-driven closed loop (round1TaskRecall -> receipt gaps -> Call-2b -> finalRecall) and preserves contract on validation fallback", async () => {
+  it.each([undefined, "VALIDATION", "RESOURCE_EXHAUSTED"])("preserves the settled first delivery when the incremental submission returns %s", async (failure) => {
     const digest = `sha256:${"d".repeat(64)}`;
     const call2Prompts: string[] = [];
     const recallCalls: Array<{ query: unknown; hasTaskEvidence: boolean; obsCount: number }> = [];
@@ -2508,6 +2520,7 @@ describe("qa-public-navigator", () => {
               }
             };
           }
+          if (failure !== undefined) throw Object.assign(new Error("incremental submission failed"), { code: failure });
           return {
             response_view: "passage",
             delivery_id: "del-r2-final",
@@ -2544,6 +2557,12 @@ describe("qa-public-navigator", () => {
     expect(call2Prompts[1]).toContain("missing_premise_goals=g2(unwitnessed)");
     expect(call2Prompts[1]).not.toContain("Elena liked Art Cube studio.");
     expect(recallCalls.filter((c) => c.hasTaskEvidence).map((c) => c.obsCount)).toEqual([1, 2]);
+    if (failure !== undefined) {
+      expect(nav.stats).toMatchObject({ proposalRecovery: "retained_first_round", proposalRecoveryCode: failure });
+      expect(nav.taskEvidence.observation_proposals).toHaveLength(1);
+      expect(nav.finalRecall).toMatchObject({ delivery_id: "del-r1-task", task_delivery_receipt: { semantic_status: "partial_with_bounds" } });
+      return;
+    }
     expect(nav.taskEvidence.equality_proposals).toEqual([
       { edge_id: "eq-1", left_observation_id: "prop-2", right_observation_id: "prop-1", epistemic_status: "structural_exact" }
     ]);
@@ -2675,7 +2694,7 @@ describe("qa-public-navigator", () => {
       status: "ok" as const, count: 1, directoryRefs: [], followupQueries: []
     };
     expect(collectReceiptFollowupQueries(parsedReceipt, emptyProposals, undefined, ["When is kiln firing?"])).toEqual([
-      "pottery studio kiln schedule"
+      "pottery kiln"
     ]);
     const directPlans = collectReceiptOpenPointerPlans({
       receipt: parsedReceipt, proposals1: emptyProposals, dirMenu: [], recalls: [], openedSlotKeys: new Set(), openedRootIds: new Set()
@@ -2742,7 +2761,7 @@ describe("qa-public-navigator", () => {
             task_delivery_receipt: { ...schemaValidReceipt, semantic_status: "certified_complete", scope_status: "exhausted_under_contract", next_actions: [] }
           };
         }
-        if (args.query === "pottery studio kiln schedule") {
+        if (args.query === "pottery kiln") {
           const text = "User: Bridge hit: Art Cube Kiln schedule opens Fridays.";
           return {
             response_view: "passage",
@@ -2801,7 +2820,7 @@ describe("qa-public-navigator", () => {
       })
     });
 
-    expect(recallCalls.some((c) => c.query === "pottery studio kiln schedule" && !c.hasTaskEvidence)).toBe(true);
+    expect(recallCalls.some((c) => c.query === "pottery kiln" && !c.hasTaskEvidence)).toBe(true);
     expect(round2OpenCalls).toEqual(expect.arrayContaining([
       expect.objectContaining({ delivery_id: "del-r1-task", label: "R19" }),
       expect.objectContaining({ source_target: expect.objectContaining({ root_id: "sha256:root-cont" }), start_offset: 1024 }),
@@ -2814,7 +2833,7 @@ describe("qa-public-navigator", () => {
     expect((nav.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r2-final");
   });
 
-  it("unifies structured premise_goals schema, variable key validation, prompt formatting, custom bindings, and deterministic slug fallback", async () => {
+  it("preserves source-attributed custom roles and leaves an unasserted role missing", async () => {
     expect(COORDINATE_PLANNER_SYSTEM).toContain('"premise_goals":[');
     expect(isProduciblePremiseVarKey("venue")).toBe(true);
     expect(isProduciblePremiseVarKey(" Venue ")).toBe(true);
@@ -2892,10 +2911,10 @@ describe("qa-public-navigator", () => {
     expect(props).toHaveLength(3);
     expect(props[0]?.bindings).toEqual({ actor: "elena", venue: "the-art-cube" });
     expect(props[1]?.bindings).toEqual({ actor: "elena", venue: "other-studio" });
-    expect(props[2]?.bindings).toEqual({ entity: "the-art-cube", actor: "elena", venue: "the-art-cube" });
+    expect(props[2]?.bindings).toEqual({ entity: "the-art-cube", actor: "elena" });
   });
 
-  it("normalizes reserved binding keys via typed producers, preserves matching weekday operands through reduceTaskEvidence, and drops contradictory bindings", async () => {
+  it("carries independent weekday assertions to Core for row-local admission before identity reduction", async () => {
     const digest = `sha256:${"a".repeat(64)}`;
     const sliceText = [
       "User: Attends Monday yoga class.",
@@ -2935,20 +2954,21 @@ describe("qa-public-navigator", () => {
     expect(weekdayProps[0]?.canonical_key).toBe("1");
     expect(weekdayProps[1]?.bindings).toEqual({ weekday: "3" });
     expect(weekdayProps[1]?.canonical_key).toBe("3");
-    expect(weekdayProps[2]?.bindings).toBeUndefined();
-    expect(weekdayProps[2]?.canonical_key).toBeUndefined();
+    expect(weekdayProps[2]).toMatchObject({ bindings: { weekday: "1" }, binding_assertions: { weekday: "5" } });
 
-    const admittedBatch = admitGroundedObservations(catalog, [weekdayProps[0]!].map((p) => ({
+    const admittedBatch = admitGroundedObservations(catalog, [weekdayProps[0]!, weekdayProps[2]!].map((p) => ({
       observation_id: p.observation_id, task_revision: p.task_revision ?? "caller-task-1",
       root_id: catalog.exposure.root_id, source_version: catalog.exposure.source_version,
       content_digest: catalog.exposure.content_digest, mention_span_id: p.mention_span_id,
       subject_match: p.subject_match, category_match: p.category_match, realization_state: p.realization_state,
       temporal_reading: p.temporal_reading,
       ...(p.canonical_key === undefined ? {} : { canonical_key: p.canonical_key }),
-      ...(p.bindings === undefined ? {} : { bindings: p.bindings })
+      ...(p.bindings === undefined ? {} : { bindings: p.bindings }),
+      ...(p.binding_assertions === undefined ? {} : { binding_assertions: p.binding_assertions })
     })));
     const admittedObs = admittedBatch.results.flatMap((r) => (r.status === "admitted" ? [r.observation] : []));
     expect(admittedObs).toHaveLength(1);
+    expect(admittedBatch.results[1]).toMatchObject({ status: "rejected", reason: "conflicting_bindings" });
     const bound = bindCallerTaskEvidence(
       { mode: "select", contract: weekdayBuilt.request.contract },
       { queryText: "class days", resolvedObservations: admittedObs }
@@ -2985,8 +3005,46 @@ describe("qa-public-navigator", () => {
     });
     const conflictProps = conflictBuilt.request.observation_proposals ?? [];
     expect(conflictProps).toHaveLength(2);
-    expect(conflictProps[0]?.bindings).toEqual({ weekday: "1" });
+    expect(conflictProps[0]?.binding_assertions).toEqual({ actor: "bob", entity: "pilates", state_key: "town" });
     expect(conflictProps[1]?.bindings).toEqual({ venue: "art-cube" });
+
+    const equivBuilt = await buildTaskEvidenceProposals({
+      question: "Which studio classes?",
+      questionDate: "2023-06-15",
+      objective: { kind: "enumerate" },
+      identitySort: { kind: "entity" },
+      priorQueries: [],
+      menu,
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "Art Cube", bindings: { entity: "art_cube" } },
+          { ref: "C02", subject_match: "true", category_match: "true", entity_slug: "Art Cube", bindings: { entity: "Clay Hub" } }
+        ]
+      })
+    });
+    expect(equivBuilt.request.observation_proposals?.[0]?.bindings).toEqual({ entity: "art-cube" });
+    expect(equivBuilt.request.observation_proposals?.[0]?.canonical_key).toBe("art-cube");
+    expect(equivBuilt.request.observation_proposals?.[1]).toMatchObject({ bindings: { entity: "art-cube" }, binding_assertions: { entity: "clay-hub" } });
+
+    const weekdaySoleBuilt = await buildTaskEvidenceProposals({
+      question: "Which days is yoga?",
+      questionDate: "2023-06-15",
+      objective: { kind: "exact_count" },
+      identitySort: { kind: "recurrence_slot", projection: "weekday" },
+      priorQueries: [],
+      menu,
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "yoga", weekday: "Monday" },
+          { ref: "C03", subject_match: "true", category_match: "true", entity_slug: "yoga", weekday: "Monday", bindings: { weekday: "Friday" } }
+        ]
+      })
+    });
+    expect(weekdaySoleBuilt.request.observation_proposals?.[0]?.canonical_key).toBe("1");
+    expect(weekdaySoleBuilt.request.observation_proposals?.[0]?.bindings).toEqual({ entity: "yoga", weekday: "1" });
+    expect(weekdaySoleBuilt.request.observation_proposals?.[1]).toMatchObject({ bindings: { entity: "yoga", weekday: "1" }, binding_assertions: { weekday: "5" } });
   });
 
   it("dispatches nonzero delivery_slot open_at continuation in collectReceiptOpenPointerPlans and runPublicQaNavigation", async () => {

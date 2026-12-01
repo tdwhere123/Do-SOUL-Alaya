@@ -14,7 +14,7 @@ import { decodeValidEmbeddingBlob, encodeEmbeddingBlob, isFiniteNonzeroEmbedding
 import { readBufferField, readIntegerField, readJsonColumn, readRecord, readStringField } from "../shared/parse-row.js";
 import type { SqliteFieldSourceRecordRepo } from "../field/source-repo.js";
 import { SOURCE_INDEX_STANDALONE_BUDGET, assertIndexBudget, assertIndexPageLimit, guardSourceIndexTarget } from "./native-source.js";
-import { QueryReadMeter, targetDecodeReservation } from "./query-read-meter.js";
+import { QueryReadMeter } from "./query-read-meter.js";
 import { questionTimeSql } from "./question-time-domain.js";
 import { readSourceIndexGeneration, readSourceIndexQueryState, sourceIndexBuildGuard } from "./generation-state.js";
 import {

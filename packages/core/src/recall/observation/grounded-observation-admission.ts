@@ -14,6 +14,7 @@ import {
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
+import { reconcileObservationBindings } from "./premise-bindings.js";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
 
 const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
@@ -79,6 +80,8 @@ function admitObservationWithVerifiedCatalog(
   if ("reason" in temporal) return temporal;
   const operandFailure = verifyExplicitNumericMeasure(candidate, [mentionSpan, ...supporting.spans], options);
   if (operandFailure !== null) return operandFailure;
+  const bindingResult = reconcileObservationBindings(candidate);
+  if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);
 
   const observation = GroundedObservationSchema.parse({
@@ -93,7 +96,7 @@ function admitObservationWithVerifiedCatalog(
     ...(candidate.canonical_key === undefined ? {} : { canonical_key: candidate.canonical_key }),
     ...(candidate.realization_guard === undefined ? {} : { realization_guard: candidate.realization_guard }),
     ...(candidate.state_value === undefined ? {} : { state_value: candidate.state_value }),
-    ...(candidate.bindings === undefined ? {} : { bindings: candidate.bindings }),
+    ...(bindingResult.bindings === undefined ? {} : { bindings: bindingResult.bindings }),
     ...(candidate.goal_ids === undefined ? {} : { goal_ids: candidate.goal_ids }),
     ...(candidate.measure === undefined ? {} : { measure: candidate.measure }),
     ...(candidate.support_role === undefined ? {} : { support_role: candidate.support_role }),
@@ -322,15 +325,6 @@ function resolveEffectiveAtIso(
   const spanWidth = compareObservationInstants(temporalReading.start_iso, temporalReading.end_iso);
   const matchesPoint = compareObservationInstants(effectiveAtIso, temporalReading.start_iso);
   return spanWidth === 0 && matchesPoint === 0 ? effectiveAtIso : undefined;
-}
-
-/** Finds exact UTF-8 byte-boundary occurrences of a trimmed non-empty substring inside an issued span. */
-export function findUtf8QuoteByteOccurrences(
-  span: IssuedSpanEntry,
-  quote: string,
-  meter?: SourceSemanticResourceLedger
-): readonly Readonly<{ relStart: number; relEnd: number }>[] {
-  return findUtf8QuoteMatchesLinear(span, quote, meter).map(({ relStart, relEnd }) => ({ relStart, relEnd }));
 }
 
 function resolveTemporalReading(

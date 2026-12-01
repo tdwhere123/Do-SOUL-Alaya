@@ -1,5 +1,6 @@
 import {
   issueHostSpanCatalog,
+  observationOperandSpans,
   openWorkspaceSourceTarget,
   parsePinnedPublicSpanPin,
   type SourceTargetOpenPort
@@ -128,6 +129,7 @@ export function toObservationInput(catalog: HostSpanCatalog, proposal: CallerObs
     ...(proposal.effective_at_iso === undefined ? {} : { effective_at_iso: proposal.effective_at_iso }),
     ...(catalog.exposure.recorded_at === undefined ? {} : { recorded_at: catalog.exposure.recorded_at }),
     ...(proposal.bindings === undefined ? {} : { bindings: proposal.bindings }),
+    ...(proposal.binding_assertions === undefined ? {} : { binding_assertions: proposal.binding_assertions }),
     ...(proposal.goal_ids === undefined ? {} : { goal_ids: proposal.goal_ids }),
     ...(proposal.measure === undefined ? {} : { measure: proposal.measure }),
     ...(proposal.support_role === undefined ? {} : { support_role: proposal.support_role }),
@@ -169,8 +171,7 @@ export async function ensureCallerObservationCatalogs(input: Readonly<{
 }>): Promise<void> {
   for (const obs of input.observations) {
     if (obs.workspace_id !== input.workspaceId) throw new AlayaError("VALIDATION", `Referenced observation ${obs.observation_id} workspace_id mismatch`);
-    const spans = [obs.mention_span, ...obs.supporting_spans, ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])];
-    for (const span of spans) {
+    for (const span of observationOperandSpans(obs)) {
       const entry = await verifyAndLoadSessionPinnedSlice({
         spanId: span.span_id, ownerLabel: `Referenced observation ${obs.observation_id}`,
         reader: input.reader, workspaceId: input.workspaceId, sessionKey: input.sessionKey,

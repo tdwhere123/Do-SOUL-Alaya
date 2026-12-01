@@ -27,8 +27,6 @@ function makeSpan(spanId: string, rootId: string, digest: string, text: string, 
     root_id: rootId,
     source_version: "v1",
     content_digest: digest,
-    exposure_start_byte: 0,
-    exposure_end_byte: start + bytes,
     rel_start: start,
     rel_end: start + bytes,
     abs_start: start,
@@ -39,7 +37,7 @@ function makeSpan(spanId: string, rootId: string, digest: string, text: string, 
 }
 
 function makeEndpointObs(params: Readonly<{
-  id: string; span: IssuedSpanEntry; startIso: string; endIso: string; _quote?: string;
+  id: string; span: IssuedSpanEntry; startIso: string; endIso: string;
   goalId: string; actor: string; canonicalKey: string;
 }>): GroundedObservation {
   return {
@@ -67,7 +65,7 @@ function makeEndpointObs(params: Readonly<{
     bindings: { actor: params.actor, entity: params.canonicalKey, event_instance: params.canonicalKey },
     goal_ids: [params.goalId],
     support_role: "direct",
-    referent_resolution: "named_grounded",
+    referent_resolution: "concrete",
     read_target: {
       kind: "pinned_source",
       workspace_id: "ws-1",
@@ -124,7 +122,7 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
       ...makeEndpointObs({
         id: "obs-start", span: sharedSpan,
         startIso: "2023-06-01T00:00:00.000Z", endIso: "2023-06-01T23:59:59.999Z",
-        quote: "June 1, 2023", goalId: "g1", actor: "nate", canonicalKey: "nate-start"
+        goalId: "g1", actor: "nate", canonicalKey: "nate-start"
       }),
       task_revision: contract.task_revision
     };
@@ -132,7 +130,7 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
       ...makeEndpointObs({
         id: "obs-end", span: sharedSpan,
         startIso: "2023-06-15T00:00:00.000Z", endIso: "2023-06-15T23:59:59.999Z",
-        quote: "June 15, 2023", goalId: "g2", actor: "nate", canonicalKey: "nate-end"
+        goalId: "g2", actor: "nate", canonicalKey: "nate-end"
       }),
       task_revision: contract.task_revision
     };
@@ -182,6 +180,7 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
       evidence_object_id: null,
       association_milligrades: 500
     });
+    if (baseEntry.target.kind !== "source_evidence") throw new Error("Expected a source index entry");
     const slot: PoolSlot = {
       entry: {
         ...baseEntry,
@@ -231,8 +230,6 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
         label: "R01",
         payload_available: true,
         source_target: {
-          kind: "source_evidence",
-          workspace_id: "ws-1",
           root_kind: "source_record",
           root_id: "root-1",
           source_version: "v1",
@@ -254,7 +251,7 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
       ...makeEndpointObs({
         id: "obs-deictic", span,
         startIso: "2023-06-01T00:00:00.000Z", endIso: "2023-06-01T23:59:59.999Z",
-        quote: "visiting", goalId: "g1", actor: "she", canonicalKey: "that-museum"
+        goalId: "g1", actor: "she", canonicalKey: "that-museum"
       }),
       task_revision: boundTask.contract.task_revision,
       temporal_reading: { kind: "undated" },
@@ -491,5 +488,70 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
     });
     expect(reduction.evidence_synthesis.relational_join?.joined_bindings).toEqual([]);
     expect(reduction.operand_gaps.some((gap) => gap.kind === "missing_join_counterpart")).toBe(true);
+  });
+
+  it("enforces operand restriction during alias lookup under event_instance identity_sort", () => {
+    const digest = `sha256:${"9".repeat(64)}`;
+    const span1 = makeSpan("sp_6666666666666666_S1", "root-ev-1", digest, "Opening night toast at the gallery.");
+    const span2 = makeSpan("sp_7777777777777777_S1", "root-ev-2", digest, "Gallery opening toast.");
+    const span3 = makeSpan("sp_8888888888888888_S1", "root-ev-3", digest, "Closing night speech referencing opening night.");
+    const contract: TaskContract = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      mode: "select",
+      contract: {
+        objective: { kind: "open_qa" },
+        identity_sort: { kind: "event_instance" },
+        subject_requirement: "attributed_match",
+        allowed_realization_states: ["realized_current", "realized_historical"],
+        premise_goals: [
+          { goal_id: "g1", join_vars: ["referent"], predicate: "toast" },
+          { goal_id: "g2", join_vars: ["referent"], predicate: "speech" }
+        ]
+      }
+    }), { queryText: "Did toast and speech share a referent?" }).contract;
+    const obs1: GroundedObservation = {
+      ...makeEndpointObs({
+        id: "obs-ev-1", span: span1, startIso: "2023-06-01T00:00:00.000Z", endIso: "2023-06-01T23:59:59.999Z",
+        goalId: "g1", actor: "caller", canonicalKey: "opening-night"
+      }),
+      task_revision: contract.task_revision,
+      bindings: { actor: "caller", event_instance: "opening-night", referent: "opening-night" }
+    };
+    const obs2: GroundedObservation = {
+      ...makeEndpointObs({
+        id: "obs-ev-2", span: span2, startIso: "2023-06-01T00:00:00.000Z", endIso: "2023-06-01T23:59:59.999Z",
+        goalId: "g1", actor: "caller", canonicalKey: "gallery-opening"
+      }),
+      task_revision: contract.task_revision,
+      bindings: { actor: "caller", event_instance: "gallery-opening", referent: "gallery-opening" }
+    };
+    const obs3: GroundedObservation = {
+      ...makeEndpointObs({
+        id: "obs-ev-3", span: span3, startIso: "2023-06-05T00:00:00.000Z", endIso: "2023-06-05T23:59:59.999Z",
+        goalId: "g2", actor: "caller", canonicalKey: "closing-night"
+      }),
+      task_revision: contract.task_revision,
+      bindings: { actor: "caller", event_instance: "closing-night", referent: "opening-night" }
+    };
+    const reduction = reduceTaskEvidence({
+      contract,
+      observations: [obs1, obs2, obs3],
+      equality_edges: [{
+        edge_id: "eq-opening",
+        left_observation_id: "obs-ev-1",
+        right_observation_id: "obs-ev-2",
+        epistemic_status: "structural_exact",
+        supporting_spans: [span1, span2]
+      }],
+      difference_edges: [],
+      guard_constraints: [],
+      delivered_intervals: [
+        { workspace_id: "ws-1", root_id: "root-ev-1", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span1.abs_end },
+        { workspace_id: "ws-1", root_id: "root-ev-2", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span2.abs_end },
+        { workspace_id: "ws-1", root_id: "root-ev-3", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span3.abs_end }
+      ]
+    });
+    expect(reduction.evidence_synthesis.relational_join?.joined_bindings).toEqual([]);
+    const closingComp = reduction.evidence_synthesis.confirmed_components.find((c) => c.observation_ids.includes("obs-ev-3"));
+    expect(closingComp?.bindings.referent).toBe("opening-night");
   });
 });

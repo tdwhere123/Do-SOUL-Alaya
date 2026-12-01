@@ -32,7 +32,12 @@ const MAX_OPEN_POINTER_TOTAL = 32;
 const PRE_GROUNDING_RESERVED_OPENS = 4;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
 
-export interface PublicQaNavigationStats extends PublicQaAcquisitionStats {
+type ProposalRecovery = Readonly<{
+  proposalRecovery: "contract_only" | "retained_first_round";
+  proposalRecoveryCode: "VALIDATION" | "RESOURCE_EXHAUSTED";
+}>;
+
+export interface PublicQaNavigationStats extends PublicQaAcquisitionStats, Partial<ProposalRecovery> {
   readonly plannerStatus: "ok" | "fallback"; readonly bridgeRecallCalls: number;
   readonly issuedSpansOffered: number; readonly admittedProposalsSent: number;
   readonly proposalStatus: "ok" | "empty" | "fallback";
@@ -66,23 +71,25 @@ function buildPublicRecallArgs(
   };
 }
 
-function isTaskEvidenceValidationError(error: unknown): boolean {
-  const rec = asPublicRecord(error);
-  if (rec?.code === "VALIDATION") return true;
-  const msg = error instanceof Error ? error.message : String(error);
-  return /\b(?:validation|observation_proposals|equality_proposals|difference_proposals|task_evidence|span_id|time_span_id|max_source_bytes)\b/iu.test(msg);
-}
+type TaskRecallRun = Readonly<{ response: unknown; effective: CallerTaskEvidenceRequest; recovery?: ProposalRecovery }>;
 
 async function runTaskEvidenceRecallWithContractFallback(
-  input: RunPublicQaNavigationInput, taskEvidence: CallerTaskEvidenceRequest, coords: CallerQueryCoordinates | undefined
-): Promise<{ readonly response: unknown; readonly effective: CallerTaskEvidenceRequest }> {
+  input: RunPublicQaNavigationInput, taskEvidence: CallerTaskEvidenceRequest, coords: CallerQueryCoordinates | undefined, previous?: TaskRecallRun
+): Promise<TaskRecallRun> {
   const opts = { includeIssuedSpans: true, responseView: "passage" as const, ...(coords === undefined ? {} : { queryCoordinates: coords }) };
   try {
     return { response: await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...opts, taskEvidence })), effective: taskEvidence };
   } catch (error) {
-    if (!isTaskEvidenceValidationError(error)) throw error;
+    const code = asPublicRecord(error)?.code;
+    if (previous !== undefined && (code === "VALIDATION" || code === "RESOURCE_EXHAUSTED")) {
+      return { ...previous, recovery: { proposalRecovery: "retained_first_round", proposalRecoveryCode: code } };
+    }
+    if (code !== "VALIDATION" || !taskEvidence.observation_proposals?.length) throw error;
     const contractOnly = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: taskEvidence.contract });
-    return { response: await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...opts, taskEvidence: contractOnly })), effective: contractOnly };
+    return {
+      response: await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...opts, taskEvidence: contractOnly })),
+      effective: contractOnly, recovery: { proposalRecovery: "contract_only", proposalRecoveryCode: code }
+    };
   }
 }
 
@@ -242,9 +249,11 @@ function fillDirectoryRefs(
   return [...resolvedChosen, ...ranked.slice(0, maxFill - resolvedChosen.length).map((x) => x.ref)];
 }
 
-function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, openedSlotRootIds: ReadonlyMap<string, string>): ReadonlySet<string> {
+function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, recoverableIds: readonly string[], openedSlotRootIds: ReadonlyMap<string, string>): ReadonlySet<string> {
   const keys = new Set<string>();
+  const recoverable = new Set(recoverableIds);
   for (const prop of request.observation_proposals ?? []) {
+    if (!recoverable.has(prop.observation_id)) continue;
     if (prop.source_target !== undefined) keys.add(prop.source_target.root_id);
     if (prop.delivery_id !== undefined && prop.label !== undefined) {
       const slotKey = `${prop.delivery_id}:${prop.label}`;
@@ -298,6 +307,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
   const round1Run = await runTaskEvidenceRecallWithContractFallback(input, proposed.request, finalCoords);
   let effectiveTaskEvidence = round1Run.effective, finalRecall = round1Run.response, offeredSpanCount = menu.length;
+  let recovery = round1Run.recovery;
   const round2RootIds = new Set<string>();
   const receipt1 = inspectTaskDeliveryReceipt(round1Run.response);
 
@@ -340,20 +350,26 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
         ...(receiptGaps.length === 0 ? {} : { receiptGaps }),
         menu: newMenu, dirMenu: [], chat: input.chat
       });
-      if (incremental.count > 0 || (incremental.request.equality_proposals?.length ?? 0) > 0) {
+      if (incremental.count > 0 || incremental.request.equality_proposals?.length || incremental.request.difference_proposals?.length) {
         const merged = mergeTaskEvidenceRequests(effectiveTaskEvidence, incremental.request);
-        const round2Run = await runTaskEvidenceRecallWithContractFallback(input, merged, finalCoords);
+        const round2Run = await runTaskEvidenceRecallWithContractFallback(input, merged, finalCoords, round1Run);
         effectiveTaskEvidence = round2Run.effective;
         finalRecall = round2Run.response;
+        recovery = round2Run.recovery ?? recovery;
       }
     }
   }
 
-  const admittedRootIds = new Set([...collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds), ...preOpenedDirs.rootIds, ...round2RootIds]);
+  const finalReceipt = finalRecall === round1Run.response ? receipt1 : inspectTaskDeliveryReceipt(finalRecall);
+  const legacyKeys = finalReceipt.recoverableOperandPins === undefined
+    ? collectAdmittedObjectKeys(effectiveTaskEvidence, finalReceipt.recoverableObservationIds, pointerAcq.openedSlotRootIds) : [];
+  const admittedRootIds = new Set([...legacyKeys, ...preOpenedDirs.rootIds, ...round2RootIds]);
+  const workspaceId = input.workspaceId ?? finalReceipt.workspaceId;
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds, openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,
-    ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }), maxPackedPassages: 84
+    ...(finalReceipt.recoverableOperandPins === undefined ? {} : { recoverableOperandPins: finalReceipt.recoverableOperandPins }),
+    ...(workspaceId === undefined ? {} : { workspaceId }), maxPackedPassages: 84
   });
   const totalPackedChars = packed.passages.reduce((sum, item) => sum + item.content.length, 0);
   const shouldRunMap = packed.passages.length > 24 || totalPackedChars > 12_000;
@@ -381,7 +397,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     stats: {
       ...pointerAcq.stats, plannerStatus: plan.status, bridgeRecallCalls: bridgeResponses.length,
       issuedSpansOffered: offeredSpanCount, admittedProposalsSent: effectiveTaskEvidence.observation_proposals?.length ?? 0,
-      proposalStatus: proposed.status
+      proposalStatus: proposed.status, ...recovery
     }
   };
 }

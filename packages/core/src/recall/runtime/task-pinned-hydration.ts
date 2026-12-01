@@ -13,7 +13,7 @@ import { CoreError } from "../../shared/errors.js";
 import { sourceObservationRowEligible } from "../conditional-field/observers/observation-admission.js";
 import type { SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
 import { sourceFactsSatisfyFilters } from "../conditional-field/query/ordinary-language.js";
-import { mergePinnedByteRuns } from "../observation/physical-interval-coverage.js";
+import { mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { consumerSupportsSourceEvidence } from "./recall-consumer-compatibility.js";
@@ -104,7 +104,7 @@ export function chargePayloadWork(
 }
 
 /** Returns the largest byte offset <= maxBytes on a UTF-8 codepoint boundary. */
-export function sliceUtf8BufferEnd(buf: Buffer, maxBytes: number): number {
+function sliceUtf8BufferEnd(buf: Buffer, maxBytes: number): number {
   if (maxBytes <= 0) return 0;
   if (buf.length <= maxBytes) return buf.length;
   let end = maxBytes;
@@ -300,7 +300,7 @@ function collectPinnedTargetsAndIntervals(
   const addSpan = (sp: Pick<IssuedSpanEntry, "workspace_id" | "root_id" | "source_version" | "content_digest" | "abs_start" | "abs_end">): void => {
     if ((sp.workspace_id ?? input.workspace_id) !== input.workspace_id || (input.source_id !== undefined && sp.root_id !== input.source_id)) return;
     if (!Number.isSafeInteger(sp.abs_start) || !Number.isSafeInteger(sp.abs_end) || sp.abs_start < 0 || sp.abs_end <= sp.abs_start) return;
-    const pinKey = `${sp.root_id}\0${sp.source_version}\0${sp.content_digest}`;
+    const pinKey = versionedPinKey(sp, input.workspace_id);
     let entry = rawByPin.get(pinKey);
     if (entry === undefined) {
       entry = { target: { root_id: sp.root_id, source_version: sp.source_version, content_digest: sp.content_digest, pinKey }, intervals: [] };
@@ -309,9 +309,10 @@ function collectPinnedTargetsAndIntervals(
     entry.intervals.push({ start_byte: sp.abs_start, end_byte: sp.abs_end });
   };
   for (const obs of observations) {
-    addSpan(obs.mention_span);
-    for (const sp of obs.supporting_spans) addSpan(sp);
-    if (obs.temporal_reading.kind === "interval") addSpan(obs.temporal_reading.time_span);
+    if (obs.workspace_id !== input.workspace_id) continue;
+    for (const span of observationOperandSpans(obs)) {
+      if (observationSpanMatchesPin(span, obs)) addSpan(span);
+    }
   }
   for (const eq of equalityEdges) for (const sp of eq.supporting_spans) addSpan(sp);
   for (const df of differenceEdges) for (const sp of df.supporting_spans) addSpan(sp);

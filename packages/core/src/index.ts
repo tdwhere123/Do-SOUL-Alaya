@@ -334,4 +334,8 @@ export {
   type VerifyDecodedDeliveryEvidenceInput
 } from "./recall/observation/delivery-receipt-verifier.js";
 export { bindCallerTaskEvidence } from "./recall/observation/task-observation-loop.js";
+export { sameStateRevisionDomain } from "./recall/observation/task-state-reduction.js";
+export { normalizeBindingValue } from "./recall/observation/premise-bindings.js";
+export { observationOperandSpans, versionedPinKey } from "./recall/observation/physical-interval-coverage.js";
+export { planBridgePreflightQueries } from "./recall/observation/bridge-preflight-queries.js";
 export { verifyFinalRecallDeliveryReceipt } from "./recall/runtime/task-evidence-observation-loop.js";

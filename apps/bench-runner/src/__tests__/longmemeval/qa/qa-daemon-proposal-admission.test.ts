@@ -7,7 +7,7 @@ const isolation = await vi.hoisted(async () => {
 
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
+import { renderPassageRecallText, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
@@ -237,6 +237,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
                 realization_state: "realized_current",
                 actor: "User",
                 entity_slug: "The Art Cube",
+                bindings: { entity: "the_art_cube" },
                 event_start_date: "2023-06-05",
                 event_end_date: "2023-06-05",
                 time_quote: "June 5"
@@ -271,6 +272,25 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
           "art-cube-studio"
         ]);
         expect(built.request.equality_proposals).toHaveLength(1);
+
+        const endpoints = await planPublicRecallNavigation({
+          question: "How many days between my visit to The Art Cube and my visit to the Natural History Museum?",
+          questionDate: "2023-06-15", initialRecall,
+          chat: async () => JSON.stringify({ premise_mode: "endpoint_delta", premise_descriptions: [],
+            evidence_conditions: [
+              { statement: "Visited The Art Cube", speaker: "user", anchors: ["The Art Cube"] },
+              { statement: "Visited the Natural History Museum", speaker: "user", anchors: ["Natural History Museum"] }
+            ] })
+        });
+        expect(endpoints.premiseGoals?.map((g) => g.join_vars)).toEqual([undefined, undefined]);
+        const delta = SoulRecallPassageResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.recall", {
+          ...baseArgs, include_issued_spans: false, task_evidence: {
+            mode: "select", contract: { ...built.request.contract, objective: { kind: "open_qa" }, premise_goals: endpoints.premiseGoals },
+            observation_proposals: built.request.observation_proposals!.slice(0, 2).map((p, i) => ({ ...p, goal_ids: [`g${i + 1}`] }))
+          }
+        })).task_delivery_receipt!;
+        expect(delta.recoverable_observation_ids).toEqual(["prop-1", "prop-2"]);
+        expect(delta.evidence_synthesis?.relational_join).toMatchObject({ joined_bindings: [], goal_pair_day_delta: 4 });
 
         const finalRecall = SoulRecallPassageResponseSchema.parse(
           await callMcpTool(daemon.mcpClient, "soul.recall", {
@@ -374,7 +394,9 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
                   actor: "Elena",
                   bindings: { venue: "Art Cube" },
                   goal_ids: ["g2"]
-                }
+                },
+                { ref: fireMenu!.ref, actor: "Elena", bindings: { venue: "Art Cube", Venue: "Art+Cube", VENUE: "Art Cube" }, goal_ids: ["g2"] },
+                { ref: fireMenu!.ref, bindings: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`role_${i}`, "x"])), goal_ids: ["g2"] }
               ]
             });
           }
@@ -382,16 +404,42 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
 
         expect(call2User).toContain("g1: Elena sketched pottery | join_vars=[venue] | output_vars=[venue] | required_bindings={\"actor\":\"elena\"}");
         expect(call2User).toContain("g2: Elena fired ceramics | join_vars=[venue] | output_vars=[venue] | required_bindings={\"actor\":\"elena\"}");
-        expect(built.request.observation_proposals?.map((p) => p.bindings)).toEqual([
+        expect(built.request.observation_proposals?.slice(0, 2).map((p) => p.bindings)).toEqual([
           { actor: "elena", venue: "art-cube" },
           { actor: "elena", venue: "art-cube" }
         ]);
+
+        const [sketch, fire, spellingConflict, tooMany] = built.request.observation_proposals!;
+        const partialPage = SoulRecallPassageResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.recall", {
+          ...baseArgs, include_issued_spans: false, task_evidence: {
+            ...built.request, observation_proposals: [
+              sketch, { ...fire, canonical_key: "art-cube", bindings: { actor: "elena", entity: "art-cube" } },
+              { ...fire, observation_id: "contradiction", binding_assertions: { actor: "nora" } },
+              spellingConflict, tooMany
+            ],
+            equality_proposals: [{ edge_id: "contradicted-edge", left_observation_id: sketch!.observation_id, right_observation_id: "contradiction" }]
+          }
+        }));
+        const partial = partialPage.task_delivery_receipt!;
+        expect(renderPassageRecallText(partialPage)).toContain("rejected_proposals=3");
+        expect(partial.rejected_observation_proposals).toEqual([
+          { observation_id: "contradiction", reason: "conflicting_bindings" },
+          { observation_id: "prop-3", reason: "conflicting_bindings" },
+          { observation_id: "prop-4", reason: "too_many_bindings" }
+        ]);
+        expect(partial.recoverable_observation_ids).toEqual(["prop-1", "prop-2"]);
+        expect(partial.recoverable_edge_ids).not.toContain("contradicted-edge");
+        expect(partial.evidence_synthesis?.relational_join?.joined_bindings).toEqual([]);
+        expect(partial.evidence_synthesis?.relational_join?.partial_bindings).toContainEqual(expect.objectContaining({
+          goal_id: "g2", status: "candidate", missing_vars: ["venue"]
+        }));
+        expect(partial.unresolved_residuals).toContainEqual(expect.objectContaining({ kind: "unwitnessed_premise_goal", goal_id: "g2" }));
 
         const finalRecall = SoulRecallPassageResponseSchema.parse(
           await callMcpTool(daemon.mcpClient, "soul.recall", {
             ...baseArgs,
             include_issued_spans: false,
-            task_evidence: built.request
+            task_evidence: { ...built.request, observation_proposals: [{ ...sketch, binding_assertions: { venue: "ART_CUBE" } }, fire] }
           })
         );
         expect(finalRecall.task_delivery_receipt?.recoverable_observation_ids).toEqual(["prop-1", "prop-2"]);

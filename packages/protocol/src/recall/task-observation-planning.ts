@@ -102,6 +102,11 @@ export const GapLegalActionSchema = z.discriminatedUnion("kind", [
 ]);
 export type GapLegalAction = z.infer<typeof GapLegalActionSchema>;
 
+/** Stable query used to prepare and execute a bridge read in the same evidence field. */
+export function bridgeRecallQuery(action: Extract<GapLegalAction, { kind: "bridge_recall" }>): string {
+  return action.bridge_tokens.join(" ");
+}
+
 export const TaskObservationGapSchema = z.object({
   gap_id: NonEmptyStringSchema, action_key: NonEmptyStringSchema, task_revision: BoundedIdSchema,
   cited_observation_ids: z.array(BoundedIdSchema).readonly(),

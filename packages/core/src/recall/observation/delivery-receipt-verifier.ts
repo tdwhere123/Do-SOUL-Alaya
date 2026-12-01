@@ -24,11 +24,13 @@ import {
   extractOrdinaryWire,
   extractPassageWire,
   isPassageWire,
-  readTargetMatchesObsPin,
   type DeliveredByteFragment,
   type ExtractedWireDelivery
 } from "./delivery-wire-extraction.js";
-import { mergePinnedByteRuns, mergeVersionedPhysicalIntervals, observationOperandPins, versionedPinKey } from "./physical-interval-coverage.js";
+import {
+  mergePinnedByteRuns, mergeVersionedPhysicalIntervals, observationOperandPins, observationOperandSpans,
+  observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
+} from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
 import { revokeCertifiedReduction } from "./task-answer-resolution.js";
 import {
@@ -104,8 +106,8 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   const effectiveCert = forcedOpen !== undefined ? forcedOpen : input.task_evidence.scope_certificate;
   const certExposures = input.container_manifest_verified === true && effectiveCert?.status === "exhausted_under_contract"
     ? (() => {
-        const pinRoots = new Set(effectiveCert.inventory_pins.map((p) => `${p.workspace_id}\0${p.root_id}`));
-        return extracted.exposures.filter((e) => pinRoots.has(`${e.workspace_id}\0${e.root_id}`));
+        const inventory = new Set(effectiveCert.inventory_pins.map((pin) => versionedPinKey(pin)));
+        return extracted.exposures.filter((exposure) => inventory.has(versionedPinKey(exposure)));
       })()
     : extracted.exposures;
 
@@ -177,6 +179,9 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     selected_roots: [...input.selected_roots],
     ...(input.anytime_bounds === undefined ? {} : { anytime_bounds: input.anytime_bounds }),
     recoverable_observation_ids: recoverableObs.map((o) => o.observation_id).sort(),
+    ...(input.task_evidence.rejected_observation_proposals === undefined ? {} : {
+      rejected_observation_proposals: input.task_evidence.rejected_observation_proposals
+    }),
     recoverable_edge_ids: [...recoverableEq.map((e) => e.edge_id), ...recoverableDiff.map((d) => d.edge_id)].sort(),
     dropped_or_stale_observation_ids: [...droppedObsIds].sort(),
     unopened_directory_labels: [...unopenedLabels],
@@ -255,19 +260,11 @@ function partitionObservations(
   const recoverableObs: GroundedObservation[] = [];
   const droppedObsIds: string[] = [];
   for (const obs of observations) {
-    const spanPinMatches = (s: IssuedSpanEntry): boolean =>
-      s.root_id === obs.root_id && s.source_version === obs.source_version && s.content_digest === obs.content_digest &&
-      (s.workspace_id === undefined || s.workspace_id === obs.workspace_id);
-    const checkSpan = (s: IssuedSpanEntry): boolean =>
-      spanPinMatches(s) && spanMatchesDeliveredBytes(s, byPin, obs.workspace_id ?? defaultWorkspaceId);
-    const mentionBytes = spanPinMatches(obs.mention_span)
-      ? recoverDeliveredSpanBytes(obs.mention_span, byPin, obs.workspace_id ?? defaultWorkspaceId)
-      : undefined;
-    const verbatimMatches = mentionBytes !== undefined &&
-      (obs.verbatim_text === undefined || Buffer.from(obs.verbatim_text, "utf8").equals(mentionBytes));
-    const ok = readTargetMatchesObsPin(obs.read_target, obs) && verbatimMatches &&
-      obs.supporting_spans.every(checkSpan) &&
-      (obs.temporal_reading.kind !== "interval" || checkSpan(obs.temporal_reading.time_span));
+    const ok = readTargetMatchesObsPin(obs.read_target, obs) && observationOperandSpans(obs).every((span) => {
+      if (!observationSpanMatchesPin(span, obs)) return false;
+      const bytes = recoverDeliveredSpanBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId);
+      return bytes !== undefined && (span !== obs.mention_span || obs.verbatim_text === undefined || Buffer.from(obs.verbatim_text, "utf8").equals(bytes));
+    });
     if (ok) recoverableObs.push(obs);
     else droppedObsIds.push(obs.observation_id);
   }

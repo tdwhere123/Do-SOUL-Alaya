@@ -1,6 +1,7 @@
 import {
   AlayaError,
   CandidateMemorySignalMemoryRefKeys,
+  isPublicErrorCode,
   isZodValidationError,
   toPublicToolError
 } from "@do-soul/alaya-protocol";
@@ -95,30 +96,12 @@ export class RecallHitTierPromotionCasMiss extends McpToolError {
   }
 }
 
-export function classifyError(error: unknown): "VALIDATION" | "UNAVAILABLE" | "NOT_FOUND" | "NEEDS_CONTEXT" | "CONFLICT" | "INTERNAL" {
-  if (error instanceof McpToolError) {
-    return classifyMcpToolErrorCode(error.code);
-  }
-  if (error instanceof AlayaError) {
-    return classifyMcpToolErrorCode(error.code);
+export function classifyError(error: unknown): Exclude<McpMemoryToolErrorCode, "UNKNOWN_TOOL"> {
+  if (error instanceof McpToolError || error instanceof AlayaError) {
+    return isPublicErrorCode(error.code) && error.code !== "UNKNOWN_TOOL" ? error.code : "INTERNAL";
   }
   if (error instanceof Error && error.name === "ZodError") {
     return "VALIDATION";
-  }
-  return "INTERNAL";
-}
-
-function classifyMcpToolErrorCode(
-  code: string
-): "VALIDATION" | "UNAVAILABLE" | "NOT_FOUND" | "NEEDS_CONTEXT" | "CONFLICT" | "INTERNAL" {
-  if (
-    code === "VALIDATION" ||
-    code === "UNAVAILABLE" ||
-    code === "NOT_FOUND" ||
-    code === "NEEDS_CONTEXT" ||
-    code === "CONFLICT"
-  ) {
-    return code;
   }
   return "INTERNAL";
 }

@@ -144,7 +144,8 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
     throw new CoreError("CONFLICT", `Pointer source target is unavailable: ${outcome.reason}`);
   }
   if (outcome.status === "unavailable") {
-    throw new AlayaError("UNAVAILABLE", `Pointer source target read could not complete: ${outcome.reason}`);
+    const code = outcome.reason === "resource_limited" ? "RESOURCE_EXHAUSTED" : "UNAVAILABLE";
+    throw new AlayaError(code, `Pointer source target read could not complete: ${outcome.reason}`);
   }
   if (!outcome.row.content_complete && outcome.row.content_end === startOffset) {
     throw new AlayaError("VALIDATION", "byte_budget cannot fit the UTF-8 character at start_offset.");

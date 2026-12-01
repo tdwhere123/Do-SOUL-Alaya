@@ -484,6 +484,18 @@ describe("typed observation measures", () => {
     expect(summary.numeric_component_sum).toBeNull();
   });
 
+  it("only retires a named state through a revision with the same normalized dimension", () => {
+    const contract = contractFor({ kind: "latest" });
+    const old = observation("old-city", { bindings: { state_key: "home_city" }, state_value: "Boston" }, "2023-03-01T00:00:00Z");
+    const revision = { state_value: "Cambridge", supersedes_observation_id: old.observation_id };
+    const unbound = observation("unbound", revision, "2023-04-01T00:00:00Z");
+    const bound = observation("new-city", { ...revision, bindings: { state_key: "Home City" } }, "2023-04-01T00:00:00Z");
+    expect(synthesize({ contract, observations: [old, unbound] }).summary.ordered_state_revisions)
+      .toContainEqual(expect.objectContaining({ observation_id: old.observation_id, superseded: false }));
+    expect(synthesize({ contract, observations: [old, bound] }).summary.intensive_state_resolutions)
+      .toMatchObject([{ value: "Cambridge", superseded_observation_ids: [old.observation_id] }]);
+  });
+
   it("enforces contract as_of_iso in both resolveIntensiveStates and evaluateScopedLatest", () => {
     const asOf = "2032-01-05T00:00:00Z";
     const contract = contractFor({ kind: "latest", as_of_iso: asOf });

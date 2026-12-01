@@ -1,6 +1,6 @@
 import {
-  GapLegalActionSchema, TaskObservationGapSchema,
-  type GapLegalAction, type PremiseGoal
+  GapLegalActionSchema, PhysicalByteIntervalSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
+  type GapLegalAction, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
@@ -11,7 +11,11 @@ const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_ROUND2_QUERIES = 4;
 
 export interface ParsedTaskDeliveryReceipt {
+  readonly deliveryId?: string;
+  readonly workspaceId?: string;
+  readonly recoverableOperandPins?: readonly PhysicalByteInterval[];
   readonly semanticStatus?: string;
+  readonly rejectedProposals: readonly Record<string, unknown>[];
   readonly recoverableObservationIds: readonly string[];
   readonly droppedOrStaleObservationIds: readonly string[];
   readonly unopenedDirectoryLabels: readonly string[];
@@ -55,9 +59,22 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
   const receipt = asPublicRecord(top?.task_delivery_receipt) ?? asPublicRecord(asPublicRecord(top?.execution_receipt)?.task_delivery_receipt);
   const synthesis = asPublicRecord(receipt?.evidence_synthesis);
   const relJoin = asPublicRecord(synthesis?.relational_join);
+  const status = SemanticStatusSchema.safeParse(receipt?.semantic_status);
+  const deliveryId = receipt?.delivery_id ?? top?.delivery_id;
+  const recoverable = new Set(toStringArray(receipt?.recoverable_observation_ids));
+  const pins = Array.isArray(receipt?.operand_pins) ? toRecordArray(receipt.operand_pins)
+    .filter((entry) => typeof entry.observation_id === "string" && recoverable.has(entry.observation_id))
+    .flatMap((entry) => toRecordArray(entry.spans).flatMap((span) => {
+      const pin = PhysicalByteIntervalSchema.safeParse(span);
+      return pin.success ? [pin.data] : [];
+    })) : undefined;
   return {
-    ...(typeof receipt?.semantic_status === "string" ? { semanticStatus: receipt.semantic_status } : {}),
-    recoverableObservationIds: toStringArray(receipt?.recoverable_observation_ids),
+    ...(typeof deliveryId === "string" ? { deliveryId } : {}),
+    ...(typeof receipt?.workspace_id === "string" ? { workspaceId: receipt.workspace_id } : {}),
+    ...(pins === undefined ? {} : { recoverableOperandPins: pins }),
+    ...(status.success ? { semanticStatus: status.data } : {}),
+    rejectedProposals: toRecordArray(receipt?.rejected_observation_proposals),
+    recoverableObservationIds: [...recoverable],
     droppedOrStaleObservationIds: toStringArray(receipt?.dropped_or_stale_observation_ids),
     unopenedDirectoryLabels: toStringArray(receipt?.unopened_directory_labels),
     unresolvedResiduals: toRecordArray(receipt?.unresolved_residuals),
@@ -69,6 +86,7 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
 
 /** True when Round 1 is already certified_complete or both receipt and Call-2a report zero pending gaps. */
 export function isRound1ReceiptSettled(receipt: ParsedTaskDeliveryReceipt, proposals1: BuiltTaskEvidenceProposals): boolean {
+  if (receipt.semanticStatus === undefined || receipt.semanticStatus === "model_conflict" || receipt.rejectedProposals.length > 0) return false;
   if (receipt.semanticStatus === "certified_complete") return true;
   return proposals1.followupQueries.length === 0 &&
     proposals1.directoryRefs.length === 0 &&
@@ -86,18 +104,15 @@ export function collectReceiptFollowupQueries(
 ): readonly string[] {
   const seen = new Set(priorQueries.map((q) => q.trim().toLowerCase()));
   const out: string[] = [];
-  const pushQuery = (raw: unknown): void => {
-    if (out.length >= MAX_ROUND2_QUERIES || typeof raw !== "string") return;
-    const cleaned = raw.trim().slice(0, 160);
-    if (cleaned.length < 2 || seen.has(cleaned.toLowerCase())) return;
+  const pushQuery = (raw: string): void => {
+    const cleaned = raw.trim();
+    if (out.length >= MAX_ROUND2_QUERIES || cleaned.length === 0 || seen.has(cleaned.toLowerCase())) return;
     seen.add(cleaned.toLowerCase());
     out.push(cleaned);
   };
-  for (const fq of proposals1.followupQueries) pushQuery(fq);
   for (const action of receipt.nextActions) {
     if (action.kind !== "bridge_recall") continue;
-    const hint = action.query_hint.trim();
-    pushQuery(hint.length > 0 ? hint : action.bridge_tokens.join(" "));
+    pushQuery(bridgeRecallQuery(action));
   }
   if (out.length === 0) {
     const goalById = new Map((premiseGoals ?? []).map((g) => [g.goal_id, g]));
@@ -109,6 +124,7 @@ export function collectReceiptFollowupQueries(
       pushQuery(`${bound} ${goalText}`.trim());
     }
   }
+  for (const fq of proposals1.followupQueries) pushQuery(fq);
   return out;
 }
 
@@ -120,7 +136,7 @@ function buildPointerArgsFromTarget(
   const deliveryId = typeof target.delivery_id === "string" && target.delivery_id.length > 0 ? target.delivery_id : undefined;
   const label = typeof target.label === "string" && RECALL_LABEL_RE.test(target.label) ? target.label : undefined;
   const isDeliverySlot = target.kind === "delivery_slot";
-  if (deliveryId !== undefined && label !== undefined && (isDeliverySlot || extra.start_offset === undefined)) {
+  if (deliveryId !== undefined && label !== undefined && isDeliverySlot) {
     return { delivery_id: deliveryId, label, ...extra };
   }
   const cleanTarget = parseCleanSourceTarget({
@@ -140,7 +156,13 @@ export function collectReceiptOpenPointerPlans(input: Readonly<{
   const dirByRef = new Map(input.dirMenu.map((d) => [d.ref, d]));
   const rootKindById = new Map<string, string>();
   const rowByRootId = new Map<string, { deliveryId?: string; row: Record<string, unknown> }>();
-  const dirSlotsByLabel = new Map<string, { deliveryId: string; label: string }>();
+  const deliveriesByLabel = new Map<string, Set<string>>();
+  const rememberSlot = (label: string, delivery: string): void => {
+    const deliveries = deliveriesByLabel.get(label) ?? new Set<string>();
+    deliveries.add(delivery);
+    deliveriesByLabel.set(label, deliveries);
+  };
+  for (const entry of input.dirMenu) rememberSlot(entry.label, entry.deliveryId);
   for (const recall of input.recalls) {
     const rec = asPublicRecord(recall);
     const deliveryId = typeof rec?.delivery_id === "string" && rec.delivery_id.length > 0 ? rec.delivery_id : undefined;
@@ -152,7 +174,7 @@ export function collectReceiptOpenPointerPlans(input: Readonly<{
     if (deliveryId !== undefined) {
       for (const entry of collectDirectoryRows(recall)) {
         const lbl = typeof entry.label === "string" && RECALL_LABEL_RE.test(entry.label) ? entry.label : undefined;
-        if (lbl !== undefined && entry.in_pool !== true && !dirSlotsByLabel.has(lbl)) dirSlotsByLabel.set(lbl, { deliveryId, label: lbl });
+        if (lbl !== undefined && entry.in_pool !== true) rememberSlot(lbl, deliveryId);
       }
     }
   }
@@ -173,27 +195,15 @@ export function collectReceiptOpenPointerPlans(input: Readonly<{
     });
   };
 
-  for (const ref of input.proposals1.directoryRefs) {
-    const entry = dirByRef.get(ref);
-    if (entry !== undefined) pushDirectorySlot(entry.deliveryId, entry.label);
-  }
-  for (const label of input.receipt.unopenedDirectoryLabels) {
-    const entry = input.dirMenu.find((d) => d.label === label) ?? dirSlotsByLabel.get(label);
-    if (entry !== undefined) pushDirectorySlot(entry.deliveryId, entry.label);
-  }
   for (const action of input.receipt.nextActions) {
     if (action.kind === "open_directory_entry") {
       const deliveryId = action.target.delivery_id;
       const label = action.target.label ?? action.label;
-      if (deliveryId !== undefined && RECALL_LABEL_RE.test(label)) {
+      if (action.target.kind === "pinned_source") {
+        const args = buildPointerArgsFromTarget(action.target, rootKindById, { adjacent_turns: 2, byte_budget: 24_576 });
+        if (args !== undefined) pushPlan({ kind: "open_directory", isDirectory: true, args });
+      } else if (deliveryId !== undefined && RECALL_LABEL_RE.test(label)) {
         pushDirectorySlot(deliveryId, label);
-      } else {
-        const matched = input.dirMenu.find((d) => d.label === label) ?? dirSlotsByLabel.get(label);
-        if (matched !== undefined) pushDirectorySlot(matched.deliveryId, matched.label);
-        else if (action.target.kind === "pinned_source") {
-          const args = buildPointerArgsFromTarget(action.target, rootKindById, { adjacent_turns: 2, byte_budget: 24_576 });
-          if (args !== undefined) pushPlan({ kind: "open_directory", isDirectory: true, args });
-        }
       }
     } else if (action.kind === "adjacent_turns") {
       const args = buildPointerArgsFromTarget(action.target, rootKindById, { adjacent_turns: action.adjacent_turns, byte_budget: 24_576 });
@@ -219,12 +229,22 @@ export function collectReceiptOpenPointerPlans(input: Readonly<{
       if (args !== undefined) pushPlan({ kind: "expand_short_turn", isDirectory: false, args });
     }
   }
+  for (const label of input.receipt.unopenedDirectoryLabels) {
+    const possible = deliveriesByLabel.get(label);
+    const delivery = input.receipt.deliveryId ?? (possible?.size === 1 ? [...possible][0] : undefined);
+    if (delivery !== undefined) pushDirectorySlot(delivery, label);
+  }
+  for (const ref of input.proposals1.directoryRefs) {
+    const entry = dirByRef.get(ref);
+    if (entry !== undefined) pushDirectorySlot(entry.deliveryId, entry.label);
+  }
   return plans;
 }
 
 /** Formats a concise `[Receipt gaps]` section for Call-2b over newly collected Round-2 spans. */
 export function formatReceiptGapsBlock(receipt: ParsedTaskDeliveryReceipt, premiseGoals: readonly PremiseGoal[] | undefined): string {
   const lines: string[] = [];
+  if (receipt.rejectedProposals.length > 0) lines.push(`rejected_observation_proposals=${JSON.stringify(receipt.rejectedProposals.slice(0, 8))}`);
   if (receipt.droppedOrStaleObservationIds.length > 0) {
     lines.push(`dropped_or_stale=${receipt.droppedOrStaleObservationIds.join(",")}`);
   }

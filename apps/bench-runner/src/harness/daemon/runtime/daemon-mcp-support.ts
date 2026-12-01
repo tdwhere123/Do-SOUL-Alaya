@@ -1,5 +1,5 @@
 import { PassThrough } from "node:stream";
-import { parseDefaultOnFlag } from "@do-soul/alaya-protocol";
+import { isPublicErrorCode, parseDefaultOnFlag } from "@do-soul/alaya-protocol";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { type AlayaDaemonRuntime } from "@do-soul/alaya";
 import { createAlayaCliBridge } from "@do-soul/alaya/cli/bridge";
@@ -61,7 +61,9 @@ export function readBenchMcpToolOutput<TOutput>(name: string, value: unknown): T
           : ""
       )
       .join("\n");
-    throw new Error(`MCP tool ${name} failed: ${errorText}`);
+    const structured = result.structuredContent as { ok?: boolean; error?: { code?: unknown } } | undefined;
+    const code = structured?.ok === false ? structured.error?.code : undefined;
+    throw Object.assign(new Error(`MCP tool ${name} failed: ${errorText}`), typeof code === "string" && isPublicErrorCode(code) ? { code } : {});
   }
   const structured = result?.structuredContent as
     | Readonly<{ ok: true; output: TOutput }>

@@ -12,13 +12,14 @@ import {
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { computeVersionedIntervalUnionBytes } from "../observation/interval-union-pack-selector.js";
+import { observationOperandSpans, observationSpanMatchesPin } from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import { completeSourceDeliveryEnd, sourceDeliveryEnds, sourceDeliveryPrefix } from "./source-delivery-prefix.js";
 import { projectSourceDisclosure } from "./source-disclosure.js";
 import type { ExtraFragment, PoolSlot } from "./task-pinned-hydration.js";
 
-export type RepackSlotTrial = Readonly<{ roots: string[]; slotMap: ReadonlyMap<string, PoolSlot> }>;
+type RepackSlotTrial = Readonly<{ roots: string[]; slotMap: ReadonlyMap<string, PoolSlot> }>;
 
 export function slotIntervals(
   slot: PoolSlot,
@@ -53,7 +54,7 @@ function slotExtraFragmentBytes(slot: PoolSlot, isPassage: boolean, perFragFrami
   return Math.max(rawBytes, jsonBytes);
 }
 
-export function slotDisclosureAndExtras(
+function slotDisclosureAndExtras(
   slot: PoolSlot,
   baseIndex: InformationIndex,
   isPassage: boolean
@@ -110,9 +111,10 @@ export function slotRequiredWitnessEnd(slot: PoolSlot, workspaceId: string, base
     if (sp.abs_start >= slot.start_byte && sp.abs_end <= slot.end_byte && sp.abs_end > maxEnd) maxEnd = sp.abs_end;
   };
   for (const obs of baseTask.observations) {
-    considerSpan(obs.mention_span);
-    for (const sp of obs.supporting_spans) considerSpan(sp);
-    if (obs.temporal_reading.kind === "interval") considerSpan(obs.temporal_reading.time_span);
+    if (obs.workspace_id !== workspaceId) continue;
+    for (const span of observationOperandSpans(obs)) {
+      if (observationSpanMatchesPin(span, obs)) considerSpan(span);
+    }
   }
   for (const eq of baseTask.equality_edges ?? []) for (const sp of eq.supporting_spans) considerSpan(sp);
   for (const df of baseTask.difference_edges ?? []) for (const sp of df.supporting_spans) considerSpan(sp);
@@ -236,7 +238,7 @@ export function slotsFitTokenBudget(
 }
 
 /** Builds per-root shared-allowance slot trims while keeping witnesses and extra fragments intact. */
-export function buildIncrementalShareSlots(
+function buildIncrementalShareSlots(
   roots: readonly string[],
   pool: Readonly<{ byRoot: Map<string, PoolSlot> }>,
   baseIndex: InformationIndex,
@@ -274,7 +276,7 @@ export function buildIncrementalShareSlots(
 }
 
 /** Classifies a pool root's task obligation tier across all variants: 2 = real task obligation, 1 = acquired-only, 0 = none. */
-export function rootObligationTier(
+function rootObligationTier(
   rootId: string,
   candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>
 ): 0 | 1 | 2 {
@@ -403,7 +405,7 @@ export function dropTrailingLowestTierRoot(
 }
 
 /** Builds distinct byte-fitting candidate slot trials for one fixed trimmed root list. */
-export function collectWidthTrials(params: Readonly<{
+function collectWidthTrials(params: Readonly<{
   trimmed: readonly string[]; pool: Readonly<{ byRoot: Map<string, PoolSlot> }>; baseIndex: InformationIndex;
   baseTask: RecallTaskEvidenceContext; input: ConditionalFieldRecallRequest; maxTotalTokens: number; maxEncodedBytes?: number;
   meter?: SourceSemanticResourceLedger; nonSourceCount: number; isPassage: boolean;

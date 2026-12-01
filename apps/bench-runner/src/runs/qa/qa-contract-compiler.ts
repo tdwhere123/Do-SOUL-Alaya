@@ -28,7 +28,7 @@ export const COORDINATE_PLANNER_SYSTEM = [
   "5. subject_requirement: 'attributed_match' whenever Question asks about a specific person/speaker/user/possessor; 'any' only when ranging over all people.",
   "6. include_hypothetical: true ONLY when Question asks about preferences, ideals, plans, goals, wishes, recommendations, or future intentions.",
   "7. premise_mode & premise_descriptions: 'endpoint_delta' for time elapsed between two events [earlier, later]; 'same_referent_join' for one entity satisfying joint predicates [pred1, pred2, ...]; 'actor_endpoint_delta' for elapsed time across actor-joined events [earlier, later]; else 'none' with [].",
-  "8. premise_goals (optional, omit or [] for simple single-premise questions): For multi-premise joins/deltas needing explicit join_vars, output_vars, or required_bindings, prefer canonical keys (referent, actor, entity, event_instance, state_key) or clean snake_case keys matching [a-z][a-z0-9_]{0,31}."
+  "8. premise_goals: When the answer needs two distinct facts, name each fact and its role. For a date difference give the two events separately with endpoint_order 0 and 1. For a join name the variable both facts must share. Alternative search phrasings belong in evidence_conditions. Omit goals for a single fact. Use referent, actor, entity, event_instance, state_key, or a specific snake_case role matching [a-z][a-z0-9_]{0,31}."
 ].join("\n");
 
 export interface NavigationPlan {
@@ -198,29 +198,15 @@ function compilePremiseGoals(
   const distinctDescs = dedupeStatements(Array.isArray(rec.premise_descriptions) ? rec.premise_descriptions : []);
   const distinctConds = dedupeStatements(validConditions.map((c) => c.statement));
 
-  if (isKnownMode && distinctDescs.length >= 2) {
-    const goals: PremiseGoal[] = distinctDescs.map((predicate, idx) => ({
-      goal_id: `g${idx + 1}`,
-      ...((mode === "endpoint_delta" || mode === "actor_endpoint_delta") && idx < 2 ? { endpoint_order: idx as 0 | 1 } : {}),
-      ...(mode === "same_referent_join" ? { join_vars: ["referent"] } : mode === "actor_endpoint_delta" ? { join_vars: ["actor"] } : {}),
-      predicate
-    }));
-    return { premiseGoals: goals, premiseDescriptions: distinctDescs };
-  }
-  const derivedSource = isKnownMode && distinctDescs.length === 1 && distinctConds.length === 1
-    ? dedupeStatements([...distinctDescs, ...distinctConds])
-    : distinctConds;
-  if ((isKnownMode || validConditions.length >= 2) && derivedSource.length >= 2) {
-    const joinVar = mode === "actor_endpoint_delta" ? "actor" : "referent";
-    const goals: PremiseGoal[] = derivedSource.map((predicate, idx) => ({
-      goal_id: `g${idx + 1}`,
-      ...((mode === "endpoint_delta" || mode === "actor_endpoint_delta") && idx < 2 ? { endpoint_order: idx as 0 | 1 } : {}),
-      join_vars: [joinVar],
-      predicate
-    }));
-    return { premiseGoals: goals, premiseDescriptions: derivedSource };
-  }
-  return {};
+  const predicates = distinctDescs.length >= 2 ? distinctDescs : distinctConds;
+  if (!isKnownMode || predicates.length < 2) return {};
+  const goals: PremiseGoal[] = predicates.map((predicate, idx) => ({
+    goal_id: `g${idx + 1}`,
+    ...((mode === "endpoint_delta" || mode === "actor_endpoint_delta") && idx < 2 ? { endpoint_order: idx as 0 | 1 } : {}),
+    ...(mode === "same_referent_join" ? { join_vars: ["referent"] } : mode === "actor_endpoint_delta" ? { join_vars: ["actor"] } : {}),
+    predicate
+  }));
+  return { premiseGoals: goals, premiseDescriptions: predicates };
 }
 
 function formatPlannerInput(question: string, questionDate: string, initialRecall: unknown): string {

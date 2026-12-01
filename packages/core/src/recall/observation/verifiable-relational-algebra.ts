@@ -29,10 +29,10 @@ export function mergeConsistentBindings(
   canonicalize?: BindingCanonicalizer
 ): Bindings {
   const consistent = new Map<string, string>(), conflicted = new Set<string>();
-  for (const { bindings } of observations) {
-    for (const key of Object.keys(bindings ?? {})) {
-      const rawValue = readJoinDomainValue(bindings, key);
-      const value = canonicalize === undefined ? rawValue : canonicalize(key, rawValue);
+  for (const obs of observations) {
+    const bindings = canonicalize === undefined ? obs.bindings ?? {} : canonicalizeObsBindings(obs, canonicalize);
+    for (const key of Object.keys(bindings)) {
+      const value = readJoinDomainValue(bindings, key);
       const previous = consistent.get(key);
       if (value === undefined) continue;
       if (previous !== undefined && previous !== value) conflicted.add(key);
@@ -43,11 +43,11 @@ export function mergeConsistentBindings(
   return Object.fromEntries(consistent);
 }
 
-function canonicalizeBindings(bindings: Bindings | undefined, canonicalize: BindingCanonicalizer): Bindings {
-  if (bindings === undefined) return {};
+function canonicalizeObsBindings(obs: GroundedObservation, canonicalize: BindingCanonicalizer): Bindings {
+  if (obs.bindings === undefined) return {};
   const out: Record<string, string> = {};
-  for (const key of Object.keys(bindings)) {
-    const value = canonicalize(key, readJoinDomainValue(bindings, key));
+  for (const key of Object.keys(obs.bindings)) {
+    const value = canonicalize(key, readJoinDomainValue(obs.bindings, key), obs);
     if (value !== undefined) out[key] = value;
   }
   return out;
@@ -224,7 +224,7 @@ function endpointRows(
     const interval = observationDayWindow(obs);
     const witnessed = summary.qualification === "true" && confirmed.includes(obs);
     const rawEffectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...obs.bindings };
-    const effectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...canonicalizeBindings(obs.bindings, canonicalize) };
+    const effectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...canonicalizeObsBindings(obs, canonicalize) };
     const row = evaluatePremiseGoalRow({ ...obs, bindings: rawEffectiveBindings }, goal, contract.premise_goals ?? []);
     if (interval === null || row.status !== "witnessed" ||
       joinVars.some((key) => readJoinDomainValue(effectiveBindings, key) === undefined)) return [];
@@ -291,12 +291,14 @@ function buildGoalRelation(
     const witnessBindings = witnessed
       ? { ...confirmed_bindings, ...mergeConsistentBindings(witnesses, canonicalize) }
       : { ...summary.bindings, ...mergeConsistentBindings(candidates.map((c) => c.obs), canonicalize) };
-    const missing = witnessed ? [] : [...new Set(candidates.flatMap(({ match }) => match.missing_output_vars))];
+    const operands = [...new Set([...joinVars, ...(goal.output_vars ?? [])])];
+    const bindings = projectBindings(witnessBindings, operands);
+    const missing = operands.filter((key) => readJoinDomainValue(bindings, key) === undefined);
     rows.push({
-      component_id: summary.component_id, status: witnessed ? "witnessed" : "candidate",
+      component_id: summary.component_id, status: witnessed && missing.length === 0 ? "witnessed" : "candidate",
       observation_ids: witnessed ? witnesses.map((obs) => obs.observation_id) : candidates.map(({ obs }) => obs.observation_id),
       windows: witnesses.flatMap((obs) => { const days = observationDayWindow(obs); return days === null ? [] : [days]; }),
-      bindings: projectBindings(witnessBindings, [...new Set([...joinVars, ...(goal.output_vars ?? [])])]),
+      bindings,
       ...(missing.length === 0 ? {} : { missing_vars: missing })
     });
   }

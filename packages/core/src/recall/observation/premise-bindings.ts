@@ -1,4 +1,4 @@
-import type { DisqualificationReason, GroundedObservation, PremiseGoal, VariableBindings } from "@do-soul/alaya-protocol";
+import { VariableBindingsSchema, type DisqualificationReason, type GroundedObservation, type GroundedObservationInput, type PremiseGoal, type VariableBindings } from "@do-soul/alaya-protocol";
 
 type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referent_resolution" | "support_role"> & Readonly<{
   temporal_reading?: GroundedObservation["temporal_reading"];
@@ -8,6 +8,27 @@ type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referen
 
 export function normalizeBindingValue(value: string): string {
   return value.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/gu, "-");
+}
+
+/** Admission compares independent assertions before a single binding can enter a join or an identity quotient. */
+export function reconcileObservationBindings(candidate: Pick<GroundedObservationInput, "bindings" | "binding_assertions" | "measure">):
+  { bindings: VariableBindings | undefined } | { reason: "conflicting_bindings" | "too_many_bindings"; detail: string } {
+  const entries = new Map(Object.entries(candidate.bindings ?? {}));
+  for (const [key, value] of Object.entries(candidate.binding_assertions ?? {})) {
+    const first = entries.get(key);
+    if (first !== undefined && normalizeBindingValue(first) !== normalizeBindingValue(value)) {
+      return { reason: "conflicting_bindings", detail: `incompatible assertions for ${key}` };
+    }
+    if (first === undefined) entries.set(key, value);
+  }
+  const measureKey = candidate.measure?.state_key;
+  const boundKey = entries.get("state_key");
+  if (measureKey !== undefined && boundKey !== undefined && normalizeBindingValue(measureKey) !== normalizeBindingValue(boundKey)) {
+    return { reason: "conflicting_bindings", detail: "measure and binding disagree on state_key" };
+  }
+  if (candidate.binding_assertions === undefined) return { bindings: candidate.bindings };
+  const combined = VariableBindingsSchema.safeParse(Object.fromEntries(entries));
+  return combined.success ? { bindings: combined.data } : { reason: "too_many_bindings", detail: "combined bindings exceed the observation limit" };
 }
 
 function readBinding(bindings: Readonly<VariableBindings> | undefined, key: string): string | undefined {

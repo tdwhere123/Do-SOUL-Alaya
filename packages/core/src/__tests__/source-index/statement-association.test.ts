@@ -344,6 +344,40 @@ describe("statement key retention and evidence coverage", () => {
       status: "ready", reason: null, roots: 1, keys: STATEMENT_ASSOCIATION_KEYS_PER_ROOT, statements: 2
     });
   });
+
+  it("preserves combined possible uncertainty and meters overflow selection within finalizationProtection", () => {
+    const window = evidenceWindow({
+      interpretation_clock: "2023-04-01T00:00:00.000Z",
+      intervals: [{ start: "2023-03-01", end: "2023-03-31" }]
+    })!;
+    const demands: EvidenceDemands = {
+      status: "ready",
+      vectors: [Float32Array.of(1, 0), Float32Array.of(0, 1)],
+      conditions: [condition("cond A", "user", ["anchor-a"]), condition("cond B", "user", ["anchor-b"])]
+    };
+    const budget = meter();
+    const retained = new StatementKeyRetention(budget, noRefusal, demands);
+    const facts: Record<string, [string | null, string[]?, string?]> = {
+      "native-b-unknown": ["user", ["anchor-b"], "Attended class."],
+      "overflow-a": ["user", ["anchor-a"], "2023-03-10: anchor a"]
+    };
+    for (let i = 0; i < STATEMENT_ASSOCIATION_KEYS_PER_ROOT - 1; i++) {
+      const id = `decoy-${i}`;
+      facts[id] = ["user", [], "2023-03-10: decoy"];
+      retained.consider("a", 0.95 - i * 0.01, Float32Array.of(0, 1), key(id));
+    }
+    retained.consider("a", 0.50, Float32Array.of(0, 1), key("native-b-unknown"));
+    retained.consider("a", 0.10, Float32Array.of(1, 0), auxKey("overflow-a", 300), [0.9, 0]);
+    const protection = retained.finalizationProtection(1, 1);
+    const workBefore = budget.spentWork;
+    const bytesBefore = budget.spentBytes;
+    const value = retained.associate(["a"], witnesses(facts, "2023-03-15T10:00:00.000Z"), window)!;
+    budget.retain(value);
+    expect(value.coverage[0]).toEqual([expect.closeTo(1, 6), null]);
+    expect(value.possible).toEqual([[false, true]]);
+    expect(budget.spentWork - workBefore).toBeLessThanOrEqual(protection.work_units);
+    expect(budget.spentBytes - bytesBefore).toBeLessThanOrEqual(protection.memory_bytes);
+  });
 });
 
 describe("evidence coverage permutation of the source first five", () => {

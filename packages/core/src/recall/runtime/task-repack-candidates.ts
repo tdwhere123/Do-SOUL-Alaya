@@ -13,32 +13,12 @@ import { captureIndexPassageEnrichment } from "./recall-index-commit.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
 import {
-  buildFallbackIncrementalRoots,
-  buildIncrementalShareSlots,
-  collectWidthTrials,
-  dropTrailingLowestTierRoot,
   fitSlotPrefixToAllowance,
   makeTrimmedSlotView,
   minimalWitnessPrefix,
-  nextFittingWidthTrials,
-  rootObligationTier,
   slotIntervals,
-  slotRequiredWitnessEnd,
-  slotsFitTokenBudget,
-  type RepackSlotTrial
+  slotRequiredWitnessEnd
 } from "./task-repack-width-trials.js";
-
-export {
-  buildFallbackIncrementalRoots,
-  buildIncrementalShareSlots,
-  collectWidthTrials,
-  dropTrailingLowestTierRoot,
-  nextFittingWidthTrials,
-  rootObligationTier,
-  slotIntervals,
-  slotsFitTokenBudget,
-  type RepackSlotTrial
-};
 
 /** Builds base and budget/witness-trimmed candidate variants while preserving passage extra fragments. */
 export function buildRepackCandidates(

@@ -88,27 +88,28 @@ export function spanOverlapsMergedIntervals(
   return ranges !== undefined && ranges.some((range) => Math.max(span.abs_start, range.start_byte) < Math.min(span.abs_end, range.end_byte));
 }
 
+export function observationOperandSpans(obs: GroundedObservation): readonly IssuedSpanEntry[] {
+  return [obs.mention_span, ...obs.supporting_spans, ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])];
+}
+
+export function observationSpanMatchesPin(span: IssuedSpanEntry, obs: GroundedObservation): boolean {
+  return span.root_id === obs.root_id && span.source_version === obs.source_version && span.content_digest === obs.content_digest &&
+    (span.workspace_id === undefined || span.workspace_id === obs.workspace_id);
+}
+
+export function readTargetMatchesObsPin(rt: GroundedObservation["read_target"], obs: GroundedObservation): boolean {
+  return rt?.kind !== "pinned_source" || (rt.workspace_id === obs.workspace_id && rt.root_id === obs.root_id &&
+    rt.source_version === obs.source_version && rt.content_digest === obs.content_digest);
+}
+
 /** Checks that every span required by an observation (mention, supporting, time) is covered at its pinned version/digest. */
 export function isObservationPhysicallyCovered(
   observation: GroundedObservation,
   mergedIntervals: MergedVersionedIntervalMap,
   defaultWorkspaceId = ""
 ): boolean {
-  const matchesPinAndCovered = (span: IssuedSpanEntry): boolean =>
-    span.root_id === observation.root_id &&
-    span.source_version === observation.source_version &&
-    span.content_digest === observation.content_digest &&
-    (span.workspace_id === undefined || span.workspace_id === observation.workspace_id) &&
-    isSpanPhysicallyCovered({ ...span, workspace_id: span.workspace_id ?? observation.workspace_id }, mergedIntervals, defaultWorkspaceId);
-
-  if (!matchesPinAndCovered(observation.mention_span)) return false;
-  for (const span of observation.supporting_spans) {
-    if (!matchesPinAndCovered(span)) return false;
-  }
-  if (observation.temporal_reading.kind === "interval") {
-    if (!matchesPinAndCovered(observation.temporal_reading.time_span)) return false;
-  }
-  return true;
+  return readTargetMatchesObsPin(observation.read_target, observation) && observationOperandSpans(observation).every((span) =>
+    observationSpanMatchesPin(span, observation) && isSpanPhysicallyCovered(span, mergedIntervals, observation.workspace_id ?? defaultWorkspaceId));
 }
 
 /** Checks that both endpoints of an E/Delta edge are visible and all its supporting spans are physically covered. */
@@ -248,10 +249,8 @@ export function mergePinnedByteRuns(fragments: readonly ByteFragment[]): ByteFra
 
 
 export function observationOperandPins(obs: GroundedObservation, workspaceId: string): PhysicalByteInterval[] {
-  const spans = [obs.mention_span, ...obs.supporting_spans,
-    ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])];
-  return spans.map((span) => ({
-    workspace_id: obs.workspace_id ?? workspaceId, root_id: span.root_id,
+  return observationOperandSpans(obs).map((span) => ({
+    workspace_id: span.workspace_id ?? obs.workspace_id ?? workspaceId, root_id: span.root_id,
     source_version: span.source_version, content_digest: span.content_digest,
     start_byte: span.abs_start, end_byte: span.abs_end
   }));

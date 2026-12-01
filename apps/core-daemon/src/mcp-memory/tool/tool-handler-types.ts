@@ -13,6 +13,7 @@ import {
   type MemoryEntryMutableFields,
   type MemoryGraphEdgeTypeValue,
   type Proposal,
+  type PublicErrorCode,
   type SoulBatchReviewEdgeProposalsRequest,
   type SoulListPendingEdgeProposalsRequest,
   type SoulListPendingProposalsRequest,
@@ -358,7 +359,7 @@ export type McpMemoryToolCallResult =
       readonly ok: false;
       readonly tool_name: string;
       readonly error: Readonly<{
-        readonly code: "UNKNOWN_TOOL" | "VALIDATION" | "UNAVAILABLE" | "NOT_FOUND" | "NEEDS_CONTEXT" | "CONFLICT" | "INTERNAL";
+        readonly code: PublicErrorCode;
         readonly message: string;
         readonly details?: readonly { readonly path: readonly (string | number)[]; readonly code: string }[];
       }>;

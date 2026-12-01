@@ -31,6 +31,7 @@ import { sourceFactKey } from "../conditional-field/engine/binding-environment.j
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import { verifyDecodedDeliveryEvidence } from "../observation/delivery-receipt-verifier.js";
+import { observationOperandSpans, observationSpanMatchesPin, versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds, initializeTaskObservationSession, reconcileAttachedReceiptWireBudget } from "../observation/task-observation-loop.js";
 import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
@@ -81,10 +82,6 @@ type CachedTaskSelection = Readonly<{
   committed_spans: ReadonlyMap<string, CommittedSpan>;
   task_evidence: RecallTaskEvidenceContext;
 }>;
-
-function pinKeyOf(pin: Readonly<{ root_id: string; source_version: string; content_digest: string }>): string {
-  return `${pin.root_id}\0${pin.source_version}\0${pin.content_digest}`;
-}
 
 const SELECTION_BY_ORIGIN = new WeakMap<FieldEngineState, CachedTaskSelection>();
 const SELECTION_BY_INDEX = new WeakMap<InformationIndex, TaskSelectionDiagnostics>();
@@ -254,8 +251,8 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     const maxRequiredEndByPin = buildMaxRequiredEndByPin(input.task_evidence);
     const evaluatedPins = [...new Set(
       infos
-        .filter((i) => i.usable_coverage && (i.content_complete || (i.start_byte <= 0 && i.end_byte >= (maxRequiredEndByPin.get(pinKeyOf(i.candidate)) ?? 0))))
-        .map((i) => pinKeyOf(i.candidate))
+        .filter((i) => i.usable_coverage && (i.content_complete || (i.start_byte <= 0 && i.end_byte >= (maxRequiredEndByPin.get(versionedPinKey(i.candidate, input.workspace_id)) ?? 0))))
+        .map((i) => versionedPinKey(i.candidate, input.workspace_id))
     )];
     const evaluatedPinsUtf8Bytes = evaluatedPins.reduce((sum, pin) => sum + Buffer.byteLength(pin, "utf8"), 0);
     const outcomeBytes = reordered.length * 8 + committedSpans.size * 96 + evaluatedPinsUtf8Bytes + 128;
@@ -407,10 +404,11 @@ function buildMaxRequiredEndByPin(taskEvidence: RecallTaskEvidenceContext | unde
   const maxRequiredEndByPin = new Map<string, number>();
   if (taskEvidence === undefined) return maxRequiredEndByPin;
   for (const obs of taskEvidence.observations) {
-    const pKey = pinKeyOf(obs);
-    let maxEnd = Math.max(maxRequiredEndByPin.get(pKey) ?? 0, obs.mention_span.abs_end);
-    for (const sp of obs.supporting_spans) maxEnd = Math.max(maxEnd, sp.abs_end);
-    if (obs.temporal_reading.kind === "interval") maxEnd = Math.max(maxEnd, obs.temporal_reading.time_span.abs_end);
+    const pKey = versionedPinKey(obs);
+    let maxEnd = maxRequiredEndByPin.get(pKey) ?? 0;
+    for (const span of observationOperandSpans(obs)) {
+      if (observationSpanMatchesPin(span, obs)) maxEnd = Math.max(maxEnd, span.abs_end);
+    }
     maxRequiredEndByPin.set(pKey, maxEnd);
   }
   return maxRequiredEndByPin;

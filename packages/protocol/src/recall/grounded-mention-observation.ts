@@ -272,6 +272,7 @@ export const GroundedObservationInputSchema = z.object({
   temporal_reading: TemporalReadingInputSchema, state_value: NonEmptyStringSchema.max(1024).optional(),
   effective_at_iso: ObservationInstantStringSchema.optional(), recorded_at: z.string().min(1).max(128).optional(),
   bindings: VariableBindingsSchema.optional(), goal_ids: z.array(BoundedIdSchema).max(16).readonly().optional(),
+  binding_assertions: VariableBindingsSchema.optional(),
   measure: ObservationMeasureSchema.optional(),
   support_role: ObservationSupportRoleSchema.optional(),
   referent_resolution: ObservationReferentResolutionSchema.optional(),
@@ -305,17 +306,13 @@ export const GroundedObservationSchema = z.object({
 });
 export type GroundedObservation = z.infer<typeof GroundedObservationSchema>;
 
-export type ObservationAdmissionRefusalReason =
-  | "version_or_digest_mismatch"
-  | "unknown_mention_span"
-  | "unknown_supporting_span"
-  | "span_outside_exposure"
-  | "invalid_utf8_boundary"
-  | "quote_mismatch"
-  | "count_numeral_without_referent"
-  | "count_summary_rejected"
-  | "exposure_metadata_mismatch"
-  | "ungrounded_measure_operand";
+export const ObservationAdmissionRefusalReasonSchema = z.enum([
+  "version_or_digest_mismatch", "unknown_mention_span", "unknown_supporting_span",
+  "span_outside_exposure", "invalid_utf8_boundary", "quote_mismatch",
+  "count_numeral_without_referent", "count_summary_rejected", "exposure_metadata_mismatch",
+  "ungrounded_measure_operand", "conflicting_bindings", "too_many_bindings"
+]);
+export type ObservationAdmissionRefusalReason = z.infer<typeof ObservationAdmissionRefusalReasonSchema>;
 
 export type ObservationAdmissionResult =
   | Readonly<{ status: "admitted"; observation: GroundedObservation }>

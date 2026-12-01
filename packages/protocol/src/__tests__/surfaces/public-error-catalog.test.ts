@@ -16,6 +16,9 @@ describe("public error catalog", () => {
     expect(resolvePublicErrorMessage("INTERNAL", `boom ${receivedSecret}`)).toBe(
       PUBLIC_ERROR_CODE_MESSAGES.INTERNAL
     );
+    expect(toPublicToolError("RESOURCE_EXHAUSTED", `proposal ${receivedSecret} exceeded its budget`)).toEqual({
+      code: "RESOURCE_EXHAUSTED", message: "Request resource budget exhausted."
+    });
     expect(toPublicToolError("VALIDATION", `[\n  { "received": "${receivedSecret}" }\n]`).message).not.toContain(
       receivedSecret
     );

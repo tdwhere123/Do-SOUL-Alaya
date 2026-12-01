@@ -1,6 +1,5 @@
 import {
   observationInstantOrderKey,
-  type IssuedSpanEntry,
   type PackCandidatePassage,
   type SourceSemanticResourceLedger,
   type TaskEvidenceReduction,
@@ -11,6 +10,8 @@ import {
   computeVersionedIntervalUnionBytes,
   inferDefaultWorkspaceId,
   mergeVersionedPhysicalIntervals,
+  observationOperandSpans,
+  observationSpanMatchesPin,
   spanOverlapsMergedIntervals,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
@@ -45,18 +46,13 @@ export function defaultWorkspaceForContext(taskContext: PackTaskContext | undefi
     : inferDefaultWorkspaceId(taskContext.observations, taskContext.contract.declared_scope.authorized_inventory_pins);
 }
 
-export function obsSpansOverlapMerged(
+function obsSpansOverlapMerged(
   obs: PackTaskContext["observations"][number],
   merged: MergedVersionedIntervalMap,
   defaultWorkspaceId = ""
 ): boolean {
   const ws = obs.workspace_id || defaultWorkspaceId;
-  const spans: IssuedSpanEntry[] = [
-    obs.mention_span,
-    ...obs.supporting_spans,
-    ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])
-  ];
-  return spans.some((span) => spanOverlapsMergedIntervals(span, merged, ws));
+  return observationOperandSpans(obs).some((span) => observationSpanMatchesPin(span, obs) && spanOverlapsMergedIntervals(span, merged, ws));
 }
 
 /** Primary scalar objective f(S) used for anytime bounds L_t <= OPT <= U_t. */

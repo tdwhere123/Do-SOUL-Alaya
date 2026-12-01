@@ -4,7 +4,7 @@ import {
   type SemanticStatus, type StateRevisionSummary, type SynthesizedComponentSummary, type TaskContract
 } from "@do-soul/alaya-protocol";
 import { resolveEffectiveObservationInstant } from "./mention-component-contraction.js";
-import { evaluatePremiseGoalRow, matchesPremiseGoal } from "./premise-bindings.js";
+import { evaluatePremiseGoalRow, matchesPremiseGoal, normalizeBindingValue } from "./premise-bindings.js";
 import type { RelationalComponent } from "./verifiable-relational-algebra.js";
 
 type StateEntry = Readonly<{ obs: GroundedObservation; qualification: "true" | "unknown" }>;
@@ -12,8 +12,19 @@ type StateGroup = Readonly<{ key: string; entries: readonly StateEntry[] }>;
 type StateOrder = Readonly<{ ordered: readonly StateEntry[]; superseded: ReadonlySet<string>; cyclic: boolean }>;
 type OccurrenceInterval = Readonly<{ start_iso: string; end_iso: string }>;
 
-function explicitStateKey(obs: GroundedObservation): string | undefined {
+type RevisionOperand = Pick<GroundedObservation, "measure" | "bindings" | "canonical_key">;
+
+function explicitStateKey(obs: RevisionOperand): string | undefined {
   return obs.measure?.state_key ?? obs.bindings?.state_key;
+}
+
+export function sameStateRevisionDomain(next: RevisionOperand, prior: RevisionOperand): boolean {
+  const nextKey = explicitStateKey(next), priorKey = explicitStateKey(prior);
+  if (nextKey !== undefined || priorKey !== undefined) {
+    return nextKey !== undefined && priorKey !== undefined && normalizeBindingValue(nextKey) === normalizeBindingValue(priorKey);
+  }
+  const left = next.canonical_key, right = prior.canonical_key;
+  return left === undefined || right === undefined ? left === right : normalizeBindingValue(left) === normalizeBindingValue(right);
 }
 
 function stateAtCutoff(entry: StateEntry, cutoff: string | undefined): StateEntry | undefined {
@@ -37,10 +48,11 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
     const explicit = explicitStateKey(obs);
     // A legacy scalar task has one state dimension even when its values have distinct display keys.
     const key = explicit ?? (obs.measure?.kind === "intensive" ? obs.canonical_key : undefined) ?? "default_state";
-    const group = byKey.get(key) ?? { key, explicit: false, entries: [] };
+    const normalizedKey = normalizeBindingValue(key);
+    const group = byKey.get(normalizedKey) ?? { key, explicit: false, entries: [] };
     group.explicit ||= explicit !== undefined;
     group.entries.push(entry);
-    byKey.set(key, group);
+    byKey.set(normalizedKey, group);
     byId.set(obs.observation_id, group);
   }
   const connect = (leftId: string, rightId: string): void => {
@@ -50,8 +62,10 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
     for (const entry of move.entries) byId.set(entry.obs.observation_id, keep);
     keep.entries.push(...move.entries);
   };
+  const operands = new Map(entries.map(({ obs }) => [obs.observation_id, obs]));
   for (const { obs } of entries) {
-    if (obs.supersedes_observation_id !== undefined) connect(obs.observation_id, obs.supersedes_observation_id);
+    const prior = obs.supersedes_observation_id === undefined ? undefined : operands.get(obs.supersedes_observation_id);
+    if (prior !== undefined && sameStateRevisionDomain(obs, prior)) connect(obs.observation_id, prior.observation_id);
   }
   for (const edge of equalities) connect(edge.left_observation_id, edge.right_observation_id);
   return [...new Set(byId.values())].map((group) => {
@@ -92,8 +106,12 @@ function compareStateOrder(left: StateEntry, right: StateEntry): number {
 }
 
 /** An unanchored revision cannot establish an overwrite of an explicitly dated occurrence. */
-export function hasUnanchoredSupersession(obs: GroundedObservation, prior: GroundedObservation | undefined): boolean {
-  return prior !== undefined && explicitOccurrenceInterval(obs) === undefined && explicitOccurrenceInterval(prior) !== undefined;
+function hasUnanchoredSupersession(obs: GroundedObservation, prior: GroundedObservation): boolean {
+  return explicitOccurrenceInterval(obs) === undefined && explicitOccurrenceInterval(prior) !== undefined;
+}
+
+export function isEffectiveSupersession(obs: GroundedObservation, prior: GroundedObservation | undefined): boolean {
+  return prior !== undefined && sameStateRevisionDomain(obs, prior) && !hasUnanchoredSupersession(obs, prior);
 }
 
 function orderRevisions(group: StateGroup): StateOrder {
@@ -101,7 +119,7 @@ function orderRevisions(group: StateGroup): StateOrder {
   const children = new Map<string, StateEntry[]>(), ready: StateEntry[] = [];
   for (const entry of group.entries) {
     const prior = entry.obs.supersedes_observation_id;
-    if (prior === undefined || !byId.has(prior) || hasUnanchoredSupersession(entry.obs, byId.get(prior)?.obs)) ready.push(entry);
+    if (prior === undefined || !isEffectiveSupersession(entry.obs, byId.get(prior)?.obs)) ready.push(entry);
     else {
       const bucket = children.get(prior) ?? [];
       bucket.push(entry);
@@ -115,8 +133,7 @@ function orderRevisions(group: StateGroup): StateOrder {
     ordered.push(entry);
     ready.push(...(children.get(entry.obs.observation_id) ?? []));
     const prior = entry.obs.supersedes_observation_id;
-    if (entry.qualification === "true" && prior !== undefined && byId.has(prior) &&
-      !hasUnanchoredSupersession(entry.obs, byId.get(prior)?.obs)) {
+    if (entry.qualification === "true" && prior !== undefined && isEffectiveSupersession(entry.obs, byId.get(prior)?.obs)) {
       superseded.add(prior);
     }
   }
@@ -177,7 +194,7 @@ function selectActiveRevision(order: StateOrder) {
   const ties = maximal.filter((other) => other !== winner && stateValue(other.obs) !== stateValue(winner.obs));
   const blocked = winner.qualification === "unknown" || ties.some((entry) => entry.qualification === "unknown") ||
     order.ordered.some(({ obs }) =>
-      obs.supersedes_observation_id === winner.obs.observation_id && hasUnanchoredSupersession(obs, winner.obs));
+      obs.supersedes_observation_id === winner.obs.observation_id && sameStateRevisionDomain(obs, winner.obs) && hasUnanchoredSupersession(obs, winner.obs));
   return { winner, ties, blocked, maximal };
 }
 

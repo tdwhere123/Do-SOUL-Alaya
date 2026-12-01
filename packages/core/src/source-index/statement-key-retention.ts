@@ -71,8 +71,12 @@ function selectVerifiedKeys(
   facts: readonly StatementWitnessFact[],
   times: readonly ("satisfied" | "violated" | "unknown")[] | undefined,
   demands: Extract<EvidenceDemands, { status: "ready" }>,
-  anchorIndex: ReadonlyMap<string, number>
-): { kept: readonly RetainedKey[]; facts: readonly StatementWitnessFact[]; times?: readonly ("satisfied" | "violated" | "unknown")[] } {
+  anchorIndex: ReadonlyMap<string, number>,
+  windowActive: boolean
+): { kept: readonly RetainedKey[]; facts: readonly StatementWitnessFact[]; times?: readonly ("satisfied" | "violated" | "unknown")[]; possible: readonly boolean[] } {
+  const possible = demands.conditions.map((condition) =>
+    windowActive && (combined.length === 0 || combined.some((_, i) => matchesCondition(facts[i]!, condition, anchorIndex) && times?.[i] === "unknown"))
+  );
   const protectedIndices = new Set<number>();
   for (let c = 0; c < demands.vectors.length; c++) {
     const condition = demands.conditions[c]!;
@@ -102,7 +106,8 @@ function selectVerifiedKeys(
   return {
     kept: selected.map(index => combined[index]!),
     facts: selected.map(index => facts[index]!),
-    ...(times === undefined ? {} : { times: selected.map(index => times[index]!) })
+    ...(times === undefined ? {} : { times: selected.map(index => times[index]!) }),
+    possible
   };
 }
 
@@ -186,7 +191,8 @@ export class StatementKeyRetention {
     const dimensions = this.dimensions ?? 0;
     const cost = quoteStatementAssociation(roots, keys, dimensions);
     const vectors = this.demands.status === "ready" ? this.demands.vectors : [];
-    const scoring = coverageCost(keys * dimensions, vectors.reduce((sum, vector) => sum + vector.length, 0), roots, vectors.length,
+    const scoringKeyDimensions = this.pendingConditionByRoot.size > 0 ? 2 * keys * dimensions : keys * dimensions;
+    const scoring = coverageCost(scoringKeyDimensions, vectors.reduce((sum, vector) => sum + vector.length, 0), roots, vectors.length,
       this.demands.status === "ready" && this.demands.derived === true, true);
     return { work_units: cost.work_units + scoring.work_units, memory_bytes: cost.memory_bytes + scoring.memory_bytes + rootCharacters * 4 };
   }
@@ -195,12 +201,16 @@ export class StatementKeyRetention {
   public associate(roots: readonly string[], witnesses: StatementWitnessReader | undefined,
     window?: EvidenceWindow, relationReader?: StatementRelationReader): StatementAssociation | undefined {
     if (this.abandoned) return undefined;
-    let totalDimensions = 0, baseKeyCount = 0;
+    let totalDimensions = 0, overflowSelectionDimensions = 0, baseKeyCount = 0;
     for (const root of roots) {
       const baseKept = this.byRoot.get(root) ?? [];
+      const overflow = this.pendingOverflowForRoot(root, baseKept);
       baseKeyCount += baseKept.length;
-      for (const row of baseKept) totalDimensions += row.embedding.length;
-      for (const row of this.pendingOverflowForRoot(root, baseKept)) totalDimensions += row.embedding.length;
+      let rootDimensions = 0;
+      for (const row of baseKept) rootDimensions += row.embedding.length;
+      for (const row of overflow) rootDimensions += row.embedding.length;
+      totalDimensions += rootDimensions;
+      if (overflow.length > 0) overflowSelectionDimensions += rootDimensions;
     }
     const demands = this.demands;
     if (demands.status !== "ready" || demands.vectors.length === 0) {
@@ -212,7 +222,7 @@ export class StatementKeyRetention {
     }
     const statements = demands.vectors.length;
     const demandDimensions = demands.vectors.reduce((sum, vector) => sum + vector.length, 0);
-    const cost = coverageCost(totalDimensions, demandDimensions, roots.length, statements, demands.derived === true,
+    const cost = coverageCost(totalDimensions + overflowSelectionDimensions, demandDimensions, roots.length, statements, demands.derived === true,
       relationReader !== undefined);
     if (!this.fund(cost.work_units, cost.memory_bytes, "statement key evidence coverage")) return undefined;
     if (demands.vectors.some(vector => vector.length !== (this.dimensions ?? vector.length) || vector.some(v => !Number.isFinite(v)))) {
@@ -230,8 +240,8 @@ export class StatementKeyRetention {
       const loaded = this.loadRootWitness(root, combined, anchors, statements, witnesses, window);
       if (loaded === undefined) return undefined;
       const resolved = overflow.length === 0
-        ? { kept: baseKept, facts: loaded.facts, times: loaded.times }
-        : selectVerifiedKeys(combined, loaded.facts, loaded.times, demands, anchorIndex);
+        ? { kept: baseKept, facts: loaded.facts, times: loaded.times, possible: Array<boolean>(statements).fill(false) }
+        : selectVerifiedKeys(combined, loaded.facts, loaded.times, demands, anchorIndex, window !== undefined);
       finalKeyCount += resolved.kept.length;
       const eligible = relationReader === undefined ? [] : resolved.kept.flatMap((row, index) =>
         (resolved.times?.[index] ?? "satisfied") === "satisfied"
@@ -241,7 +251,9 @@ export class StatementKeyRetention {
       if (overlays === "unavailable") return undefined;
       const scored = scoreRootStatements(resolved.kept, resolved.facts, resolved.times, demands, anchorIndex,
         loaded.messages, window !== undefined, overlays);
-      coverage.push(scored.coverage); possible.push(scored.possible); spans.push(scored.cells);
+      coverage.push(scored.coverage);
+      possible.push(scored.possible.map((flag, c) => flag || resolved.possible[c]!));
+      spans.push(scored.cells);
       firstMessageEnds.push(loaded.messages[0]?.utf8_span[1]); relations.push(scored.relations);
     }
     const openings = openingStatementsProxy(coverage, spans, statements, firstMessageEnds);

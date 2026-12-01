@@ -12,6 +12,7 @@ import {
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
+import { readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import type { DirectoryClueEntry, UnreadSpanHint } from "./task-gap-operator.js";
 
 export type DeliveredByteFragment = Readonly<{
@@ -43,10 +44,6 @@ type PassagePin = Readonly<{ workspace_id: string; root_id: string; source_versi
 export function isPassageWire(wire: SoulMemorySearchResponseWire | SoulRecallPassageResponse): wire is SoulRecallPassageResponse {
   return "response_view" in wire && wire.response_view === "passage";
 }
-
-export const readTargetMatchesObsPin = (rt: GroundedObservation["read_target"], obs: GroundedObservation): boolean =>
-  rt?.kind !== "pinned_source" || (rt.workspace_id === obs.workspace_id && rt.root_id === obs.root_id &&
-    rt.source_version === obs.source_version && rt.content_digest === obs.content_digest);
 
 export function extractOrdinaryWire(wire: SoulMemorySearchResponseWire, workspaceId: string): ExtractedWireDelivery {
   const deltaAllowed = wire.index === undefined || wire.index.representation.disclosure_codec === "page_delta";

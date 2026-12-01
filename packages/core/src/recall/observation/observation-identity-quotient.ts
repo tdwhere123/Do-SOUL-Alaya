@@ -63,7 +63,38 @@ export function sortStructuralEdges(
   return { eqEdges, diffEdges };
 }
 
-export type BindingCanonicalizer = (key: string, value: string | undefined) => string | undefined;
+export type BindingCanonicalizer = (
+  key: string,
+  value: string | undefined,
+  obs?: Pick<GroundedObservation, "bindings" | "referent_resolution" | "canonical_key">
+) => string | undefined;
+
+function canCanonicalizeObservationKey(
+  obs: Pick<GroundedObservation, "bindings" | "referent_resolution" | "canonical_key">,
+  key: string,
+  identitySort?: ObservationIdentitySort
+): boolean {
+  if (obs.referent_resolution === "collective_or_deictic") return false;
+  if (key === "referent") {
+    const referent = readJoinDomainValue(obs.bindings, "referent");
+    if (identitySort?.kind === "event_instance") {
+      return referent === readJoinDomainValue(obs.bindings, "event_instance");
+    }
+    const entity = readJoinDomainValue(obs.bindings, "entity");
+    if (identitySort?.kind === "entity") {
+      return entity === undefined || referent === entity;
+    }
+    if (identitySort === undefined) {
+      return (entity === undefined || referent === entity)
+        && (obs.canonical_key === undefined || referent === normalizeBindingValue(obs.canonical_key));
+    }
+    return false;
+  }
+  if (key === "entity") return identitySort === undefined || identitySort.kind === "entity";
+  if (key === "event_instance") return identitySort?.kind === "event_instance";
+  if (key === "activity") return identitySort?.kind === "recurrence_slot" && identitySort.projection === "activity_slot";
+  return false;
+}
 
 function allowedAliasKeys(identitySort?: ObservationIdentitySort): ReadonlySet<string> {
   if (identitySort === undefined) return new Set(["referent", "entity"]);
@@ -104,11 +135,7 @@ export function buildComponentAliasCanonicalizer(
     for (const group of groups) {
       let anchor: string | undefined;
       for (const obs of group) {
-        if (obs.referent_resolution === "collective_or_deictic") continue;
-        if (identitySort?.kind === "event_instance" && key === "referent"
-          && readJoinDomainValue(obs.bindings, "referent") !== readJoinDomainValue(obs.bindings, "event_instance")) {
-          continue;
-        }
+        if (!canCanonicalizeObservationKey(obs, key, identitySort)) continue;
         const value = readJoinDomainValue(obs.bindings, key);
         if (value === undefined) continue;
         if (anchor === undefined) {
@@ -125,8 +152,10 @@ export function buildComponentAliasCanonicalizer(
       byKey.set(key, mapping);
     }
   }
-  return (key, value) => {
+  return (key, value, obs) => {
     if (value === undefined || !allowedKeys.has(key)) return value;
+    if (obs !== undefined && !canCanonicalizeObservationKey(obs, key, identitySort)) return value;
+    if (obs === undefined && key === "referent" && identitySort?.kind === "event_instance") return value;
     return byKey.get(key)?.get(value) ?? value;
   };
 }

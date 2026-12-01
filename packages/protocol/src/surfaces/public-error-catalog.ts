@@ -1,6 +1,7 @@
 export const PUBLIC_ERROR_CODES = [
   "UNKNOWN_TOOL",
   "VALIDATION",
+  "RESOURCE_EXHAUSTED",
   "UNAVAILABLE",
   "NOT_FOUND",
   "NEEDS_CONTEXT",
@@ -13,6 +14,7 @@ export type PublicErrorCode = (typeof PUBLIC_ERROR_CODES)[number];
 export const PUBLIC_ERROR_CODE_MESSAGES = Object.freeze({
   UNKNOWN_TOOL: "Unsupported Alaya memory tool.",
   VALIDATION: "Invalid request.",
+  RESOURCE_EXHAUSTED: "Request resource budget exhausted.",
   UNAVAILABLE: "Tool is unavailable.",
   NOT_FOUND: "Resource not found.",
   NEEDS_CONTEXT: "Additional context is required.",

@@ -32,7 +32,7 @@ import { canIndependentlyQualify } from "./mention-component-contraction.js";
 import {
   isObservationPhysicallyCovered,
   isSpanPhysicallyCovered,
-  mergeVersionedPhysicalIntervals
+  mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
 import {
   buildExhaustedScopeCertificate,
@@ -42,7 +42,7 @@ import {
   type TaskObservationPlan
 } from "./task-gap-operator.js";
 import { estimateActionWorkReserve } from "./task-observation-session.js";
-import { mergeExposureRanges, tokenizeNeutral } from "./task-gap-routing.js";
+import { tokenizeNeutral } from "./task-gap-routing.js";
 import { navigationSettlement } from "./task-navigation-settlement.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
@@ -175,11 +175,12 @@ export function buildVerifiedContainerScopeCertificate(params: Readonly<{
       return { status: "open", reason: "caller_pin_mismatch" };
     }
   }
-  const deliveredExposures = filterExposuresToManifest(params.exposures, pins);
+  const inventory = new Set(pins.map((pin) => versionedPinKey(pin)));
+  const deliveredExposures = params.exposures.filter((exposure) => inventory.has(versionedPinKey(exposure)));
   if (!allManifestPinsFullyCovered(pins, deliveredExposures)) {
     return { status: "open", reason: "incomplete_container_byte_coverage" };
   }
-  const allowedObs = filterObservationsToManifest(params.observations, pins);
+  const allowedObs = params.observations.filter((obs) => inventory.has(versionedPinKey(obs)));
   const built = buildExhaustedScopeCertificate({
     contract: params.contract,
     exposures: deliveredExposures,
@@ -225,8 +226,9 @@ export function collectCandidateObligationIds(params: Readonly<{
     }
   }
   for (const pin of params.manifestPins ?? []) {
-    if (params.intervals.some((iv) => (iv.workspace_id ?? params.workspaceId) === pin.workspace_id && iv.root_id === pin.root_id)) {
-      obligations.add(`pin:${pin.root_id}`);
+    const key = versionedPinKey(pin);
+    if (isSpanPhysicallyCovered({ ...pin, abs_start: 0, abs_end: pin.byte_length }, merged, params.workspaceId)) {
+      obligations.add(`pin:${key}`);
     }
   }
   return [...obligations].sort();
@@ -241,7 +243,7 @@ export function pickNextObservationAction(
 ): TaskObservationGap | undefined {
   const exposuresByPin = new Map<string, SourceExposureDescriptor[]>();
   for (const exp of exposures) {
-    const key = canonicalJson([exp.workspace_id, exp.root_id, exp.source_version, exp.content_digest]);
+    const key = versionedPinKey(exp);
     const list = exposuresByPin.get(key) ?? [];
     list.push(exp);
     exposuresByPin.set(key, list);
@@ -260,38 +262,15 @@ function pinKey(pin: Pick<ScopeInventoryPin, "workspace_id" | "root_id" | "sourc
   return `${pin.workspace_id}\0${pin.root_id}\0${pin.source_version}\0${pin.content_digest}\0${pin.byte_length}`;
 }
 
-function filterExposuresToManifest(
-  exposures: readonly SourceExposureDescriptor[],
-  pins: readonly ScopeInventoryPin[]
-): SourceExposureDescriptor[] {
-  const pinSet = new Set(pins.map((p) => `${p.workspace_id}\0${p.root_id}\0${p.source_version}\0${p.content_digest}`));
-  return exposures.filter((e) => pinSet.has(`${e.workspace_id}\0${e.root_id}\0${e.source_version}\0${e.content_digest}`));
-}
-
-function filterObservationsToManifest(
-  observations: readonly GroundedObservation[],
-  pins: readonly ScopeInventoryPin[]
-): GroundedObservation[] {
-  const pinSet = new Set(pins.map((p) => `${p.workspace_id}\0${p.root_id}\0${p.source_version}\0${p.content_digest}`));
-  return observations.filter((o) => pinSet.has(`${o.workspace_id}\0${o.root_id}\0${o.source_version}\0${o.content_digest}`));
-}
-
 function allManifestPinsFullyCovered(
   pins: readonly ScopeInventoryPin[],
   exposures: readonly SourceExposureDescriptor[]
 ): boolean {
-  const byPin = new Map<string, SourceExposureDescriptor[]>();
-  for (const exp of exposures) {
-    const key = `${exp.workspace_id}\0${exp.root_id}\0${exp.source_version}\0${exp.content_digest}`;
-    const list = byPin.get(key) ?? [];
-    list.push(exp);
-    byPin.set(key, list);
-  }
+  const byPin = mergeVersionedPhysicalIntervals(exposures);
   for (const pin of pins) {
     if (pin.byte_length === 0) continue;
-    const matched = byPin.get(`${pin.workspace_id}\0${pin.root_id}\0${pin.source_version}\0${pin.content_digest}`) ?? [];
-    const merged = mergeExposureRanges(matched);
-    if (merged.length !== 1 || merged[0]!.start_byte !== 0 || merged[0]!.end_byte < pin.byte_length) {
+    const merged = byPin.get(versionedPinKey(pin));
+    if (merged?.length !== 1 || merged[0]!.start_byte !== 0 || merged[0]!.end_byte < pin.byte_length) {
       return false;
     }
   }

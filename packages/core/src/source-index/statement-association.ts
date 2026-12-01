@@ -16,7 +16,6 @@ export function collapseStatementCandidates(candidates: readonly SourceIndexLexi
 }
 
 export const STATEMENT_ASSOCIATION_KEYS_PER_ROOT = 16;
-export const STATEMENT_CONDITION_WITNESS_RESERVE = Math.min(4, EVIDENCE_CONDITION_LIMITS.max_conditions);
 // The key target is the scanned page's object, kept by reference.
 export type RetainedKey = Readonly<{
   cosine: number; embedding: Float32Array; key: SourceIndexTarget; scores?: readonly number[];
@@ -165,15 +164,6 @@ export function conditionKeyCosines(embedding: Float32Array, vectors: readonly F
     const cosine = statementKeyCosine(embedding, vector);
     return Number.isFinite(cosine) ? cosine : -Infinity;
   });
-}
-
-export function maxConditionKeyCosine(embedding: Float32Array, vectors: readonly Float32Array[],
-  meter: SourceSemanticResourceLedger): number {
-  let max = -Infinity;
-  for (const cosine of conditionKeyCosines(embedding, vectors, meter)) {
-    if (cosine > max) max = cosine;
-  }
-  return max;
 }
 
 export type StatementWitnessFact = Extract<SourceIndexStatementWitnessRead, { status: "ready" }>["witnesses"][number];

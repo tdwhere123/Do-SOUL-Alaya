@@ -13,6 +13,7 @@ import {
   GroundedObservationSchema,
   GuardConstraintSchema,
   IssuedSpanKindSchema,
+  ObservationAdmissionRefusalReasonSchema,
   ObservationIdentitySortSchema,
   ObservationInstantStringSchema,
   ObservationKindSchema,
@@ -84,6 +85,7 @@ export const CallerObservationProposalSchema = z.object({
   state_value: NonEmptyStringSchema.max(1024).optional(),
   effective_at_iso: ObservationInstantStringSchema.optional(),
   bindings: VariableBindingsSchema.optional(),
+  binding_assertions: VariableBindingsSchema.optional(),
   goal_ids: z.array(BoundedIdSchema).max(16).readonly().optional(),
   measure: ObservationMeasureSchema.optional(),
   support_role: ObservationSupportRoleSchema.optional(),
@@ -166,11 +168,16 @@ export const CallerTaskEvidenceRequestSchema = z
   .readonly();
 export type CallerTaskEvidenceRequest = z.infer<typeof CallerTaskEvidenceRequestSchema>;
 
+const RejectedObservationProposalsSchema = z.array(z.object({
+  observation_id: BoundedIdSchema, reason: ObservationAdmissionRefusalReasonSchema
+}).strict()).max(512).readonly();
+
 export const RecallTaskEvidenceContextSchema = z
   .object({
     mode: z.enum(["produce_only", "select"]),
     contract: TaskContractSchema,
     observations: z.array(GroundedObservationSchema).max(512).readonly(),
+    rejected_observation_proposals: RejectedObservationProposalsSchema.optional(),
     equality_edges: z.array(GroundedEqualityEdgeSchema).max(512).readonly().optional(),
     difference_edges: z.array(GroundedDifferenceEdgeSchema).max(512).readonly().optional(),
     guard_constraints: z.array(GuardConstraintSchema).max(256).readonly().optional(),
@@ -290,6 +297,7 @@ export const TaskDeliveryReceiptSchema = z
     selected_roots: z.array(BoundedIdSchema).readonly(),
     anytime_bounds: PackAnytimeBoundsSchema.optional(),
     recoverable_observation_ids: z.array(BoundedIdSchema).readonly(),
+    rejected_observation_proposals: RejectedObservationProposalsSchema.optional(),
     recoverable_edge_ids: z.array(BoundedIdSchema).readonly(),
     dropped_or_stale_observation_ids: z.array(BoundedIdSchema).readonly(),
     unopened_directory_labels: z.array(BoundedIdSchema).readonly(),

@@ -168,7 +168,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   const accountSliceAndStorage = {
     reserveSliceBytes(bytes: number, contextLabel: string): void {
       if (sliceBytesRead + bytes > maxSourceBytes) {
-        throw new AlayaError("VALIDATION", `task_evidence proposal slice reads (${sliceBytesRead + bytes}B) exceed max_source_bytes (${maxSourceBytes}B) at ${contextLabel}`);
+        throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal slice reads (${sliceBytesRead + bytes}B) exceed max_source_bytes (${maxSourceBytes}B) at ${contextLabel}`);
       }
       sliceBytesRead += bytes;
     },
@@ -209,13 +209,15 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     }
     const resolvedObservationsByIndex: Array<GroundedObservation | undefined> = new Array(obsProposals.length);
     const rejectedObservationIds = new Set<string>();
+    const rejections: Array<NonNullable<RecallTaskEvidenceContext["rejected_observation_proposals"]>[number]> = [];
     for (const group of groupedProposals.values()) {
       const candidates = group.items.map(({ proposal }) => toObservationInput(group.catalog, proposal, caller.contract.task_revision));
       const batch = admitGroundedObservations(group.catalog, candidates, { meter, verify_proposal_operands: true });
       for (let i = 0; i < batch.results.length; i += 1) {
         const res = batch.results[i]!;
         if (res.status === "rejected") {
-          rejectedObservationIds.add(group.items[i]!.proposal.observation_id);
+          rejectedObservationIds.add(res.observation_id);
+          rejections.push({ observation_id: res.observation_id, reason: res.reason });
           continue;
         }
         resolvedObservationsByIndex[group.items[i]!.index] = res.observation;
@@ -260,14 +262,17 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     const resolvedDifferenceEdges: GroundedDifferenceEdge[] = activeDiffProposals.map((edge) =>
       admitGroundedDifferenceEdge(edge, allObservations, catalogs, { meter, catalogIndex })
     );
-    const bound = bindCallerTaskEvidence(caller, { ...bindOptions, resolvedObservations, resolvedEqualityEdges, resolvedDifferenceEdges });
+    const bound = {
+      ...bindCallerTaskEvidence(caller, { ...bindOptions, resolvedObservations, resolvedEqualityEdges, resolvedDifferenceEdges }),
+      ...(rejections.length > 0 ? { rejected_observation_proposals: rejections } : {})
+    };
     if (caller.max_source_bytes === undefined) {
       return { taskEvidence: bound, nativeBytesRead, workUnitsSpent: meter.spentWork, memoryBytesSpent: meter.spentBytes };
     }
     const debitedBytes = Math.max(sliceBytesRead, nativeBytesRead);
     const remainingSourceBytes = caller.max_source_bytes - debitedBytes;
     if (remainingSourceBytes <= 0) {
-      throw new AlayaError("VALIDATION", `task_evidence proposal SQLite reads (${debitedBytes}B) exhausted max_source_bytes (${caller.max_source_bytes}B) before recall delivery`);
+      throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal SQLite reads (${debitedBytes}B) exhausted max_source_bytes (${caller.max_source_bytes}B) before recall delivery`);
     }
     return {
       taskEvidence: { ...bound, max_source_bytes: remainingSourceBytes }, policyMaxSourceBytes: remainingSourceBytes,

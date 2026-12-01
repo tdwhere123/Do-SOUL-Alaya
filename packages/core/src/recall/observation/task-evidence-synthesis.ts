@@ -16,7 +16,7 @@ import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-covera
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
-import { hasUnanchoredSupersession, resolveIntensiveStates } from "./task-state-reduction.js";
+import { isEffectiveSupersession, resolveIntensiveStates } from "./task-state-reduction.js";
 import {
   computeUtcCalendarDayDiff, mergeConsistentBindings, summarizePremiseJoin, type RelationalComponent
 } from "./verifiable-relational-algebra.js";
@@ -181,7 +181,7 @@ function summarizeComponents(
   const superseded = new Set(observations.flatMap((obs) => obs.supersedes_observation_id !== undefined &&
     qualifications.get(obs) === "true" &&
     completedByLatestCutoff(obs) &&
-    !hasUnanchoredSupersession(obs, byId.get(obs.supersedes_observation_id)) ? [obs.supersedes_observation_id] : []));
+    isEffectiveSupersession(obs, byId.get(obs.supersedes_observation_id)) ? [obs.supersedes_observation_id] : []));
   const components: RelationalComponent[] = [];
   const disqualified: DisqualifiedMentionSummary[] = postCutoffObservations.map((obs) => {
     const verifiedQuote = quoteFor(obs);

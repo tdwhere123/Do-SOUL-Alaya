@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { hashContentDigest, prepareSourceIndexDocument, sourceIndexProfileId } from "@do-soul/alaya-protocol";
 import { SqliteSourceIndexRepository } from "@do-soul/alaya-storage";
 import { SourceIndexAcquisition } from "../../source-index/source-index-acquisition.js";
+import { applyConditionDiscoveryOutcome } from "../../source-index/condition-vector-discovery.js";
 import { bindEvidenceDemands } from "../../source-index/statement-association.js";
 import { sourceEmbeddingInputDigest } from "../../embedding-recall/source-embedding-runtime.js";
 import { BUDGET, WORKSPACE, configuration, fieldSha256, fixture, type Fixture } from
@@ -254,5 +255,39 @@ describe("condition-vector candidate reachability and 16-root native head parity
     expect(invalidPage2Out.result.vector.completion).toBe("partial");
     expect(invalidPage2Out.result.vector.reason).toBe("invalid_vectors");
     page2InvalidSpy.mockRestore();
+
+    let budgetPages = 0;
+    const page1InvalidPage2BudgetSpy = vi.spyOn(repository, "readStatementRelationVectorCandidates").mockImplementation((ws, cur, limit, budgetArg, qt) => {
+      const page = relOrig(ws, cur, limit, budgetArg, qt);
+      budgetPages++;
+      if (budgetPages === 1) {
+        return { ...page, completion: "partial", reason: "statement_vector_page_limit", invalid: page.invalid + 1 };
+      }
+      return { ...page, completion: "partial", reason: "read_budget" };
+    });
+    const invalidPage1BudgetPage2Out = env.database.connection.transaction(() =>
+      acquisition.nominateWithWitness({ ...base, budget }, admitScope, "original", undefined, demands)
+    )();
+    expect(budgetPages).toBe(2);
+    expect(invalidPage1BudgetPage2Out.result.vector.completion).toBe("partial");
+    expect(invalidPage1BudgetPage2Out.result.vector.reason).toBe("invalid_vectors");
+    expect(invalidPage1BudgetPage2Out.result.vector.invalid_windows).toBeGreaterThanOrEqual(1);
+    page1InvalidPage2BudgetSpy.mockRestore();
+
+    const mergedOutcome = applyConditionDiscoveryOutcome(
+      { candidates: [], inspected_windows: 4, invalid_windows: 1, completion: "partial", reason: "invalid_vectors" },
+      {
+        completion: "partial",
+        state: null,
+        reason: "read_budget",
+        inspected_windows: 8,
+        invalid_windows: 0,
+        validation: "validated",
+        ranking: "exact_over_inspected_subset",
+        input: { status: "unavailable", reason: "not_requested" }
+      }
+    );
+    expect(mergedOutcome.vector.completion).toBe("partial");
+    expect(mergedOutcome.vector.reason).toBe("invalid_vectors");
   });
 });

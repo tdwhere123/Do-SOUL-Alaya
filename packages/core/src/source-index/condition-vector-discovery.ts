@@ -49,31 +49,33 @@ type DiscoveryScanState = {
   windowLimited: boolean;
 };
 
-const UNAVAILABLE_PRECEDENCE = new Map<string, number>([
-  ["active_generation_changed", 3],
-  ["selected_profile_mismatch", 2],
-  ["statement_vector_query_failed", 1]
+const REASON_SEVERITY = new Map<string, number>([
+  ["active_generation_changed", 70],
+  ["selected_profile_mismatch", 60],
+  ["statement_vector_query_failed", 50],
+  ["native_query_failed", 50],
+  ["invalid_vectors", 40],
+  ["read_budget", 30],
+  ["scoring_budget", 20],
+  ["window_limit", 10],
+  ["window_page_limit", 10],
+  ["statement_vector_page_limit", 10]
 ]);
-const PARTIAL_FAULT_PRECEDENCE = new Map<string, number>([
-  ["invalid_vectors", 3],
-  ["read_budget", 2],
-  ["scoring_budget", 1]
-]);
+
+const reasonSeverity = (reason: string | null): number => (reason === null ? 0 : REASON_SEVERITY.get(reason) ?? 0);
 
 function recordFault(
   state: DiscoveryScanState,
   kind: "unavailable" | "partial",
   reason: NonNullable<SourceIndexVectorRead["reason"]>
 ): void {
-  const table = kind === "unavailable" ? UNAVAILABLE_PRECEDENCE : PARTIAL_FAULT_PRECEDENCE;
-  const rank = (value: SourceIndexVectorRead["reason"]) => (value === null ? -1 : table.get(value) ?? 0);
   if (kind === "unavailable") {
-    if (state.unavailableReason === null || rank(reason) > rank(state.unavailableReason)) {
+    if (state.unavailableReason === null || reasonSeverity(reason) > reasonSeverity(state.unavailableReason)) {
       state.unavailableReason = reason;
     }
     return;
   }
-  if (state.partialFault === null || rank(reason) > rank(state.partialFault)) {
+  if (state.partialFault === null || reasonSeverity(reason) > reasonSeverity(state.partialFault)) {
     state.partialFault = reason;
   }
 }
@@ -174,14 +176,14 @@ export function applyConditionDiscoveryOutcome(
   const discoveryReason = discovery.reason ?? (discovery.invalid_windows > 0 ? "invalid_vectors" : null);
   let completion = vectorState.completion;
   let reason = vectorState.reason;
-  const isBenignLimit = (r: SourceIndexVectorRead["reason"]) => r === null || r === "window_limit" || r === "statement_vector_page_limit";
   if (discoveryDegraded) {
     if (completion === "complete" || completion === "not_run") {
       completion = "partial";
       reason = discoveryReason ?? reason;
-    } else if (completion === "partial" && discoveryReason !== null && (reason === null || (isBenignLimit(reason) && !isBenignLimit(discoveryReason)))) {
+    } else if (completion === "partial" && discoveryReason !== null && (reason === null || reasonSeverity(discoveryReason) > reasonSeverity(reason))) {
       reason = discoveryReason;
-    } else if (completion === "unavailable" && discoveryReason !== null && (reason === null || discovery.completion === "unavailable")) {
+    } else if (completion === "unavailable" && discoveryReason !== null
+      && (reason === null || (discovery.completion === "unavailable" && reasonSeverity(discoveryReason) > reasonSeverity(reason)))) {
       reason = discoveryReason;
     }
   }
@@ -211,6 +213,7 @@ function scanStatementVectors(input: DiscoveryInput, reader: ReadStatementVector
     state.remaining = Math.max(0, state.remaining - page.inspected);
     state.inspected += page.inspected;
     state.invalid += page.invalid;
+    if (page.invalid > 0) recordFault(state, "partial", "invalid_vectors");
     if (page.completion === "unavailable") {
       recordFault(state, "unavailable", page.reason ?? "statement_vector_query_failed");
     } else if (page.completion === "partial") {

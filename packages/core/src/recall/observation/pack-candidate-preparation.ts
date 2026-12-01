@@ -6,7 +6,7 @@ import { canonicalJson, SourceSemanticResourceExhausted, type
 import { CoreError } from "../../shared/errors.js";
 import {
   computeVersionedIntervalUnionBytes, inferDefaultWorkspaceId, isObservationPhysicallyCovered, isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals, solveProperIntervalWindowCover, versionedPinKey, type Interval1D,
-  type ProperIntervalCoverInput, type ProperIntervalCoverResult
+  observationOperandSpans, type ProperIntervalCoverInput, type ProperIntervalCoverResult
 } from "./physical-interval-coverage.js";
 
 type ExposureWindowProjectionOptions = Readonly<{
@@ -215,7 +215,7 @@ function observationRequiredSpansFitExposure(obs: GroundedObservation, exposure:
   if (obs.workspace_id !== exposure.workspace_id || obs.root_id !== exposure.root_id ||
     obs.source_version !== exposure.source_version || obs.content_digest !== exposure.content_digest) return false;
   const inside = (span: IssuedSpanEntry): boolean => exposure.start_byte <= span.abs_start && span.abs_end <= exposure.end_byte;
-  return inside(obs.mention_span) && obs.supporting_spans.every(inside) && (obs.temporal_reading.kind !== "interval" || inside(obs.temporal_reading.time_span));
+  return observationOperandSpans(obs).every(inside);
 }
 
 function collectRelativeRequiredTargets(
@@ -228,8 +228,7 @@ function collectRelativeRequiredTargets(
     seen.add(key); targets.push({ start, end });
   };
   for (const obs of observations) {
-    push(obs.mention_span); obs.supporting_spans.forEach(push);
-    if (obs.temporal_reading.kind === "interval") push(obs.temporal_reading.time_span);
+    observationOperandSpans(obs).forEach(push);
   }
   supportSpans.forEach(push);
   return targets;
