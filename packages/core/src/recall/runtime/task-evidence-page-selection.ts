@@ -43,6 +43,7 @@ import { deliveryBudgetOf } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
+import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
 
 type TaskSelectionDiagnostics = Readonly<{
   anytime_bounds?: PackAnytimeBounds;
@@ -369,7 +370,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
       page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)),
       memory_bytes_spent: Math.max(0, Math.trunc(actual?.charged_retained_bytes ?? 0)), native_bytes_read: Math.max(0, Math.trunc(actual?.native_bytes ?? 0)),
-      provider_calls: input.prepared_query?.receipt.external_api_attempts === null ? null : Math.max(0, input.prepared_query?.receipt.external_api_attempts ?? 0),
+      provider_calls: sumPreparedProviderCalls(input.prepared_query),
       garden_enqueue: 0, open_actions_taken: effectiveTaskEvidence.session?.steps_taken ?? 0
     }
   });

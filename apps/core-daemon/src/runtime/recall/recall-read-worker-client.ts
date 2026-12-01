@@ -39,7 +39,11 @@ import {
   normalizeWorkerCount,
   resolveDefaultWorkerUrl
 } from "../recall-read-worker/client-config.js";
-import { encodeAuthorizedScopesAdmission } from "@do-soul/alaya-core";
+import {
+  encodeAuthorizedScopesAdmission,
+  planTaskObservations,
+  reduceTaskEvidence
+} from "@do-soul/alaya-core";
 import { createDeliverySettlement } from "../recall-read-worker/delivery-settlement.js";
 import { RecallReadWorkerLifecycle, type SuccessConsumption } from "./recall-read-worker-lifecycle.js";
 import { RecallDeliveryRoutes } from "./recall-delivery-routes.js";
@@ -121,10 +125,24 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
         const deadline = this.lifecycle.preparationDeadline();
         // Proposal admission happens later; the worker uses these vectors only for the admitted exact texts.
         const statements = captured.interpretation_proposal?.evidence_conditions?.map(condition => condition.statement);
-        prepared = await this.lifecycle.beforeSnapshotPreparation(() => this.prepareSourceQuery!({
-          workspace_id: captured.workspace_id, navigation: captured.query_text,
-          ...(statements === undefined ? {} : { evidence_statements: statements }),
-          signal: deadline.signal, remainingMs: () => deadline.remainingMs() }));
+        prepared = await this.lifecycle.beforeSnapshotPreparation(async () => {
+          const base = await this.prepareSourceQuery!({
+            workspace_id: captured.workspace_id, navigation: captured.query_text,
+            ...(statements === undefined ? {} : { evidence_statements: statements }),
+            signal: deadline.signal, remainingMs: () => deadline.remainingMs() });
+          const bridgeQueries = extractInitialBridgeQueries(captured);
+          if (bridgeQueries.length === 0) return base;
+          const bridgeRoutes: Record<string, { vector: PreparedQuery["vector"]; receipt: PreparedQuery["receipt"] }> = {};
+          for (const bridgeQuery of bridgeQueries) {
+            if (deadline.signal.aborted || deadline.remainingMs() <= 0) break;
+            if (bridgeQuery === captured.query_text) continue;
+            const preparedBridge = await this.prepareSourceQuery!({
+              workspace_id: captured.workspace_id, navigation: bridgeQuery,
+              signal: deadline.signal, remainingMs: () => deadline.remainingMs() });
+            bridgeRoutes[bridgeQuery] = { vector: preparedBridge.vector, receipt: preparedBridge.receipt };
+          }
+          return Object.keys(bridgeRoutes).length === 0 ? base : { ...base, bridge_routes: bridgeRoutes };
+        });
         deadline.check();
       }
       return execute({ ...captured, prepared_query: prepared });
@@ -331,6 +349,53 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
     const owner = this.deliveryOwners.get(preparationId);
     if (owner === undefined || !this.lifecycle.isAvailable(owner)) throw new Error("Recall delivery worker unavailable");
     return owner;
+  }
+}
+
+const MAX_PREPREPARED_BRIDGE_QUERIES = 4;
+
+/** Extracts up to 4 initial bridge_recall queries deterministically from caller task_evidence before snapshot start. */
+function extractInitialBridgeQueries(
+  captured: Pick<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0], "task_evidence" | "budget">
+): string[] {
+  const te = captured.task_evidence;
+  if (te === undefined || te.mode === "produce_only" || (te.max_observation_steps ?? 0) <= 0) return [];
+  if (captured.budget.work_units - captured.budget.finalization_reserve < 65_536 + 4_096) return [];
+  if (captured.budget.memory_bytes < 393_216 + 65_536) return [];
+  try {
+    const reduction = reduceTaskEvidence({
+      contract: te.contract,
+      observations: te.observations,
+      ...(te.equality_edges === undefined ? {} : { equality_edges: te.equality_edges }),
+      ...(te.difference_edges === undefined ? {} : { difference_edges: te.difference_edges }),
+      ...(te.guard_constraints === undefined ? {} : { guard_constraints: te.guard_constraints }),
+      ...(te.scope_certificate === undefined ? {} : { scope_certificate: te.scope_certificate }),
+      delivered_intervals: [],
+      exposures: []
+    });
+    const plan = planTaskObservations({
+      contract: te.contract,
+      reduction,
+      observations: te.observations,
+      exposures: [],
+      ...(te.equality_edges === undefined ? {} : { equality_edges: te.equality_edges }),
+      allow_open_scope_bridge: true
+    });
+    const queries: string[] = [];
+    const seen = new Set<string>();
+    for (const gap of plan.gaps) {
+      if (gap.legal_action.kind !== "bridge_recall") continue;
+      const query = gap.legal_action.bridge_tokens.length > 0
+        ? gap.legal_action.bridge_tokens.join(" ")
+        : gap.legal_action.query_hint;
+      if (query.trim().length === 0 || seen.has(query)) continue;
+      seen.add(query);
+      queries.push(query);
+      if (queries.length >= MAX_PREPREPARED_BRIDGE_QUERIES) break;
+    }
+    return queries;
+  } catch {
+    return [];
   }
 }
 

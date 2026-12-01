@@ -1,4 +1,4 @@
-import type { Continuation } from "@do-soul/alaya-protocol";
+import type { Continuation, SourceIndexQueryVector, SourceSemanticQueryPreparation } from "@do-soul/alaya-protocol";
 import { SourceIndexAcquisition } from "../../source-index/source-index-acquisition.js";
 import type { ObserverReaders } from "../conditional-field/observers/observe.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
@@ -39,7 +39,7 @@ export function captureRecallRequest(sent: ConditionalFieldRecallRequest): Captu
     if (value === undefined || isEnvironmentField(key)) continue;
     retained[key] = copyOwnedData(value);
   }
-  if (prepared !== undefined) retained.prepared_query = SourceIndexAcquisition.capturePreparedQuery(prepared);
+  if (prepared !== undefined) retained.prepared_query = capturePreparedQueryWithBridgeRoutes(prepared);
   const continuation = ownedContinuation(sent.continuation);
   if (continuation !== undefined) retained.continuation = continuation;
   return Object.freeze({
@@ -69,9 +69,22 @@ export function withRecallEnvironment(
     if (value === undefined) delete merged[key];
     else merged[key] = isEnvironmentField(key) ? value : copyOwnedData(value);
   }
-  if (prepared !== undefined) merged.prepared_query = SourceIndexAcquisition.capturePreparedQuery(prepared);
+  if (prepared !== undefined) merged.prepared_query = capturePreparedQueryWithBridgeRoutes(prepared);
   else if (Object.hasOwn(patch, "prepared_query")) delete merged.prepared_query;
   return Object.freeze(merged) as ConditionalFieldRecallRequest;
+}
+
+function capturePreparedQueryWithBridgeRoutes(
+  prepared: NonNullable<ConditionalFieldRecallRequest["prepared_query"]>
+): NonNullable<ConditionalFieldRecallRequest["prepared_query"]> {
+  const base = SourceIndexAcquisition.capturePreparedQuery(prepared);
+  if (prepared.bridge_routes === undefined) return base;
+  const routes: Record<string, Readonly<{ vector: SourceIndexQueryVector; receipt: SourceSemanticQueryPreparation }>> = {};
+  for (const [query, route] of Object.entries(prepared.bridge_routes)) {
+    const captured = SourceIndexAcquisition.capturePreparedQuery({ vector: route.vector, receipt: route.receipt });
+    routes[query] = Object.freeze({ vector: captured.vector, receipt: captured.receipt });
+  }
+  return Object.freeze({ ...base, bridge_routes: Object.freeze(routes) });
 }
 
 /** A nomination frame is handed to acquisition code that owns its own filtering.

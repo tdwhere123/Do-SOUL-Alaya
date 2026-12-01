@@ -42,7 +42,8 @@ import {
   wirePreservesPlannedEntries
 } from "./task-evidence-loop-repack.js";
 import { readSelectionDiagnostics, recordSelectionDiagnostics } from "./task-evidence-page-selection.js";
-import { availableLoopWork, executeGapAction, hydrateCallerPinnedObservations, remainingRequestWorkUnits } from "./task-observation-actions.js";
+import { availableLoopWork, hydrateCallerPinnedObservations, remainingRequestWorkUnits } from "./task-pinned-hydration.js";
+import { executeGapAction } from "./task-observation-actions.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
@@ -91,6 +92,9 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     ? hydrateCallerPinnedObservations({
         input,
         observations: baseTask.observations,
+        equalityEdges: baseTask.equality_edges,
+        differenceEdges: baseTask.difference_edges,
+        guardConstraints: baseTask.guard_constraints,
         pool,
         budgetMaxTokens: budget.max_total_tokens,
         cost,

@@ -562,6 +562,333 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
           }
         });
         expect(omittedSupportSmuggledBypass.isError).toBe(true);
+
+        // 6. Isolate per-candidate admitGroundedObservations rejections while skipping dependent edges and failing closed on unknown IDs.
+        setSessionId("public-spans-test");
+        const isolatedBatchPage = SoulRecallPassageResponseSchema.parse(
+          await callToolJson(client, "soul.recall", {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                obsProposals[0]!,
+                {
+                  observation_id: "obs-bad-span",
+                  delivery_id: spansPage.delivery_id,
+                  label: "R01",
+                  mention_span_id: span1.span_id,
+                  caller_quote: "mismatch quote never present in source"
+                },
+                obsProposals[1]!
+              ],
+              difference_proposals: [
+                {
+                  edge_id: "diff-bad-endpoint",
+                  left_observation_id: "obs-1",
+                  right_observation_id: "obs-bad-span",
+                  supporting_span_ids: [span1.span_id],
+                  reason: "references rejected observation"
+                },
+                {
+                  edge_id: "diff-valid-batch",
+                  left_observation_id: "obs-1",
+                  right_observation_id: "obs-2",
+                  supporting_span_ids: [span1.span_id, span2.span_id, bridgeSpan!.span_id],
+                  reason: "valid pair must survive"
+                }
+              ]
+            }
+          })
+        );
+        expect(isolatedBatchPage.task_delivery_receipt?.recoverable_observation_ids).toEqual(
+          expect.arrayContaining(["obs-1", "obs-2"])
+        );
+        expect(isolatedBatchPage.task_delivery_receipt?.recoverable_observation_ids).not.toContain("obs-bad-span");
+        expect(isolatedBatchPage.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 2, max: 2 });
+
+        const unknownEdgeEndpointCall = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [obsProposals[0]!],
+              difference_proposals: [
+                {
+                  edge_id: "diff-unknown-id",
+                  left_observation_id: "obs-1",
+                  right_observation_id: "obs-never-submitted",
+                  reason: "unknown endpoint IDs must still fail closed"
+                }
+              ]
+            }
+          }
+        });
+        expect(unknownEdgeEndpointCall.isError).toBe(true);
+
+        // P1: An edge pairing a rejected proposal with an unknown ID must STILL fail with NOT_FOUND (not be silently dropped).
+        const rejectedPlusUnknownEdge = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                obsProposals[0]!,
+                {
+                  observation_id: "obs-bad-span",
+                  delivery_id: spansPage.delivery_id,
+                  label: "R01",
+                  mention_span_id: span1.span_id,
+                  caller_quote: "mismatch quote never present in source"
+                }
+              ],
+              difference_proposals: [
+                {
+                  edge_id: "diff-rejected-plus-unknown",
+                  left_observation_id: "obs-bad-span",
+                  right_observation_id: "obs-never-submitted",
+                  reason: "rejected endpoint must not mask unknown endpoint"
+                }
+              ]
+            }
+          }
+        });
+        expect(rejectedPlusUnknownEdge.isError).toBe(true);
+        const rejectedUnknownErr = JSON.parse((rejectedPlusUnknownEdge.content as Array<{ text: string }>)[0]!.text) as {
+          error: { code: string };
+        };
+        expect(rejectedUnknownErr.error.code).toBe("NOT_FOUND");
+
+        // P1: An edge pairing a rejected proposal with a foreign-session caller.observations entry must STILL fail closed (VALIDATION).
+        setSessionId("foreign-attach-session");
+        const rejectedPlusSmuggledEdge = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                {
+                  observation_id: "obs-bad-span",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id,
+                  caller_quote: "mismatch quote never present in source"
+                }
+              ],
+              observations: [
+                {
+                  observation_id: "smuggled-t2",
+                  task_revision: "caller-task-1",
+                  workspace_id: WS,
+                  root_id: t2.target.root_id,
+                  source_version: t2.target.source_version,
+                  content_digest: t2.target.content_digest,
+                  mention_span: {
+                    span_id: bridgeSpan!.span_id,
+                    workspace_id: WS,
+                    root_id: t2.target.root_id,
+                    source_version: t2.target.source_version,
+                    content_digest: t2.target.content_digest,
+                    rel_start: bridgeSpan!.rel_start,
+                    rel_end: bridgeSpan!.rel_end,
+                    abs_start: bridgeSpan!.abs_start,
+                    abs_end: bridgeSpan!.abs_end,
+                    kind: bridgeSpan!.kind,
+                    text: bridgeSpan!.text
+                  },
+                  supporting_spans: [],
+                  verbatim_text: bridgeSpan!.text,
+                  observation_kind: "instance_mention",
+                  compatibility_keys: [],
+                  subject_match: "true",
+                  category_match: "true",
+                  realization_state: "realized_current",
+                  temporal_reading: { kind: "undated" },
+                  read_target: {
+                    kind: "pinned_source",
+                    workspace_id: WS,
+                    root_id: t2.target.root_id,
+                    source_version: t2.target.source_version,
+                    content_digest: t2.target.content_digest
+                  }
+                }
+              ],
+              difference_proposals: [
+                {
+                  edge_id: "diff-rejected-plus-smuggled",
+                  left_observation_id: "obs-bad-span",
+                  right_observation_id: "smuggled-t2",
+                  supporting_span_ids: [bridgeSpan!.span_id],
+                  reason: "rejected endpoint must not mask foreign caller observation smuggling"
+                }
+              ]
+            }
+          }
+        });
+        expect(rejectedPlusSmuggledEdge.isError).toBe(true);
+        const rejectedSmuggledErr = JSON.parse((rejectedPlusSmuggledEdge.content as Array<{ text: string }>)[0]!.text) as {
+          error: { code: string };
+        };
+        expect(rejectedSmuggledErr.error.code).toBe("VALIDATION");
+
+        // P1: A pruned edge with a valid delivered pin prefix but nonexistent _S9999 span suffix must STILL fail closed (VALIDATION).
+        const fabricatedValidPinSpanId = foreignSpan.span_id.replace(/_S\d+$/, "_S9999");
+        const prunedFabricatedSpanEdge = await client.callTool({
+          name: "soul.recall",
+          arguments: {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                {
+                  observation_id: "obs-bad-span",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id,
+                  caller_quote: "mismatch quote never present in source"
+                },
+                {
+                  observation_id: "f-obs-2",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id
+                }
+              ],
+              difference_proposals: [
+                {
+                  edge_id: "diff-pruned-fabricated-span-id",
+                  left_observation_id: "obs-bad-span",
+                  right_observation_id: "f-obs-2",
+                  supporting_span_ids: [fabricatedValidPinSpanId],
+                  reason: "fabricated _S9999 span_id under a delivered pin must be rejected before pruning"
+                }
+              ]
+            }
+          }
+        });
+        expect(prunedFabricatedSpanEdge.isError).toBe(true);
+        const prunedFabricatedErr = JSON.parse((prunedFabricatedSpanEdge.content as Array<{ text: string }>)[0]!.text) as {
+          error: { code: string };
+        };
+        expect(prunedFabricatedErr.error.code).toBe("VALIDATION");
+
+        // P1: caller.observations with valid temporal_reading.time_span succeeds, while forged span_id or forged time_span text fails closed (VALIDATION).
+        const foreignTarget = (
+          foreignSpan.text.includes("Alpha") ? t0 : foreignSpan.text.includes("Beta") ? t1 : t2
+        ).target;
+        const validMentionSpan = {
+          span_id: foreignSpan.span_id,
+          workspace_id: WS,
+          root_id: foreignTarget.root_id,
+          source_version: foreignTarget.source_version,
+          content_digest: foreignTarget.content_digest,
+          rel_start: foreignSpan.rel_start,
+          rel_end: foreignSpan.rel_end,
+          abs_start: foreignSpan.abs_start,
+          abs_end: foreignSpan.abs_end,
+          kind: foreignSpan.kind,
+          text: foreignSpan.text
+        };
+        const baseCallerObs = {
+          observation_id: "obs-caller-temporal-test",
+          task_revision: "caller-task-1",
+          workspace_id: WS,
+          root_id: foreignTarget.root_id,
+          source_version: foreignTarget.source_version,
+          content_digest: foreignTarget.content_digest,
+          mention_span: validMentionSpan,
+          supporting_spans: [],
+          verbatim_text: foreignSpan.text,
+          observation_kind: "instance_mention" as const,
+          compatibility_keys: [],
+          subject_match: "true" as const,
+          category_match: "true" as const,
+          realization_state: "realized_current" as const,
+          read_target: {
+            kind: "pinned_source" as const,
+            workspace_id: WS,
+            root_id: foreignTarget.root_id,
+            source_version: foreignTarget.source_version,
+            content_digest: foreignTarget.content_digest
+          }
+        };
+        const validTemporalTimeSpanPage = SoulRecallPassageResponseSchema.parse(
+          await callToolJson(client, "soul.recall", {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: [
+                {
+                  observation_id: "f-obs-temporal-prop",
+                  delivery_id: foreignRecall.delivery_id,
+                  label: "R01",
+                  mention_span_id: foreignSpan.span_id
+                }
+              ],
+              observations: [
+                {
+                  ...baseCallerObs,
+                  temporal_reading: {
+                    kind: "interval",
+                    start_iso: "2023-09-15T00:00:00.000Z",
+                    end_iso: "2023-09-15T00:00:00.000Z",
+                    time_span: validMentionSpan
+                  }
+                }
+              ]
+            }
+          })
+        );
+        expect(validTemporalTimeSpanPage.task_delivery_receipt?.recoverable_observation_ids).toContain("obs-caller-temporal-test");
+
+        for (const forgedTimeSpan of [
+          { ...validMentionSpan, span_id: fabricatedValidPinSpanId },
+          { ...validMentionSpan, text: "FORGED TEMPORAL QUOTE" }
+        ]) {
+          const forgedTemporalTimeSpanCall = await client.callTool({
+            name: "soul.recall",
+            arguments: {
+              ...baseRecallArgs,
+              task_evidence: {
+                mode: "select",
+                contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+                observation_proposals: [
+                  {
+                    observation_id: "f-obs-temporal-prop",
+                    delivery_id: foreignRecall.delivery_id,
+                    label: "R01",
+                    mention_span_id: foreignSpan.span_id
+                  }
+                ],
+                observations: [
+                  {
+                    ...baseCallerObs,
+                    observation_id: "obs-forged-temporal-span",
+                    temporal_reading: {
+                      kind: "interval",
+                      start_iso: "2023-09-15T00:00:00.000Z",
+                      end_iso: "2023-09-15T00:00:00.000Z",
+                      time_span: forgedTimeSpan
+                    }
+                  }
+                ]
+              }
+            }
+          });
+          expect(forgedTemporalTimeSpanCall.isError).toBe(true);
+          const forgedTemporalErr = JSON.parse((forgedTemporalTimeSpanCall.content as Array<{ text: string }>)[0]!.text) as {
+            error: { code: string };
+          };
+          expect(forgedTemporalErr.error.code).toBe("VALIDATION");
+        }
       });
     });
   });

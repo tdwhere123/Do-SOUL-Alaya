@@ -18,6 +18,7 @@ export interface ConditionalFieldExecutionReceipt {
   readonly interpretation_clock: string;
   readonly actual?: RequestActualCost;
   readonly query_preparation?: import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation;
+  readonly bridge_query_preparations?: Readonly<Record<string, import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation>>;
   readonly task_delivery_receipt?: import("@do-soul/alaya-protocol").TaskDeliveryReceipt;
   readonly verified_scope_certificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
   readonly verified_session?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext["session"];

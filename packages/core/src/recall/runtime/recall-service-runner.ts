@@ -58,6 +58,7 @@ import {
 } from "./recall-index-commit.js";
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { attachIncurredExecutionReceipt } from "./conditional-field-execution-receipt.js";
+import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
 import { captureRecallData, captureRecallRequest, withRecallEnvironment } from "./captured-recall-request.js";
 import { CoreError } from "../../shared/errors.js";
 import { PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS } from "../../shared/recall-policy.js";
@@ -290,8 +291,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
     }
     return {
       ...encoded,
-      provider_calls: sent.prepared_query?.receipt.external_api_attempts ??
-        (sent.prepared_query?.receipt.external_api_attempts === null ? null : 0),
+      provider_calls: sumPreparedProviderCalls(sent.prepared_query),
       execution_receipt: executionReceipt,
       ...(params.defer_delivery ? { acknowledge_delivery: acknowledge, discard_delivery: discard ?? (async () => {}) } : {}),
       ...(issuedDeliveryId === undefined ? {} : { issued_delivery_id: issuedDeliveryId }),
@@ -398,12 +398,16 @@ export function runConditionalFieldRecallWithReceipt(
       : { interpretation_proposal: input.interpretation_proposal })
   };
   const interpretation = cost.time("compile", () => compileConditionalFieldQuery(compileInput));
+  const bridgeRoutes = input.prepared_query?.bridge_routes;
   const receiptBase = {
     schema_version: 1 as const, workspace_id: input.workspace_id, requested_budget: requestedBudget,
     compile_input: compileInput, query_id: interpretation.query_id,
     interpretation_id: interpretationIdentity({ interpretation_clock: input.interpretation_clock }),
     snapshot_id: input.snapshot_id, interpretation_clock: input.interpretation_clock,
-    ...(input.prepared_query === undefined ? {} : { query_preparation: input.prepared_query.receipt })
+    ...(input.prepared_query === undefined ? {} : { query_preparation: input.prepared_query.receipt }),
+    ...(bridgeRoutes === undefined || Object.keys(bridgeRoutes).length === 0 ? {} : {
+      bridge_query_preparations: Object.fromEntries(Object.entries(bridgeRoutes).map(([q, r]) => [q, r.receipt]))
+    })
   };
   let index: InformationIndex;
   try {
