@@ -2627,6 +2627,95 @@ describe("chunked map-reduce reader", () => {
         "Christopher Johnson visited 北京市海淀区中关村?"
       )
     ).toBe("The provided memories do not contain sufficient information to answer this question for Christopher Johnson.");
+    for (const questionLanguage of ["en", "ko"] as const) {
+      expect(
+        extractReaderFinalAnswer(
+          JSON.stringify({
+            premise_checks: [{
+              queried_premise: "visited 서울특별시 종로구 세종로",
+              is_polar_yes_no: true,
+              singular_exclusive_object: true,
+              is_third_person_named_subject: true,
+              queried_person: "Christopher Johnson",
+              attested_holders: ["李"],
+              status: "exclusive_other_person_counter_evidence"
+            }],
+            must_abstain: true,
+            question_language: questionLanguage,
+            final_answer: "Li visited instead."
+          }),
+          "Did Christopher Johnson visit 서울특별시 종로구 세종로?"
+        )
+      ).toBe("No — 李 (visited 서울특별시 종로구 세종로).");
+    }
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "visited another place",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Christopher Johnson",
+            attested_holders: ["李"],
+            status: "exclusive_other_person_counter_evidence"
+          }],
+          must_abstain: true,
+          question_language: "en",
+          final_answer: "Unknown."
+        }),
+        "Did Christopher Johnson visit 서울특별시 종로구 세종로?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question for Christopher Johnson.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [],
+          must_abstain: true,
+          question_language: "en",
+          final_answer: "Unknown."
+        }),
+        "Did I visit さいたま市中央区?"
+      )
+    ).toBe("The provided memories do not contain sufficient information to answer this question.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "missing premise",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Christopher Johnson",
+            attested_holders: ["이"],
+            status: "only_other_person_or_friend"
+          }],
+          must_abstain: true,
+          question_language: "ko",
+          final_answer: "모릅니다."
+        }),
+        "Christopher Johnson은 그 그림을 샀습니까?"
+      )
+    ).toBe("제공된 기억에는 Christopher Johnson에 관한 이 질문에 답하기에 충분한 정보가 없습니다.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "bought that painting",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Christopher Johnson",
+            attested_holders: ["이"],
+            status: "exclusive_other_person_counter_evidence"
+          }],
+          must_abstain: true,
+          question_language: "ko",
+          final_answer: "모릅니다."
+        }),
+        "Did Christopher Johnson buy that painting?"
+      )
+    ).toBe("No — 이 (bought that painting).");
     expect(
       extractReaderFinalAnswer(
         JSON.stringify({

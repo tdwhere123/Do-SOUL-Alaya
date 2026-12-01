@@ -27,6 +27,8 @@ const NON_MODIFIER_WH_RE = /(?<![\p{L}\p{N}_])(?:what|whom|whose|why|how)(?![\p{
 const CJK_WH_IN_SITU_RE = /什么|什麼|哪(?:里|裡|儿|兒|个|個|些|种|種|位|家)?|谁|誰|何时|何時|为什么|為什麼|怎么|怎麼|如何|多少|几(?=个|個|本|次|天|年|月|周|週|人|位|家|点|點|岁|歲)|幾|なに|何(?:を|が|に|で|と|から|まで|人|回|個|日|月|年|時)|どこ|いつ|だれ|誰|なぜ|どうして|どの|どれ|どんな|いくら/u;
 const POLAR_AUX_OPENER_RE = /^(?:did|do|does|is|are|was|were|am|has|have|had|can|could|will|would|should|may|might|must|isn't|aren't|wasn't|weren't|didn't|doesn't|don't|hasn't|haven't|hadn't|can't|couldn't|won't|wouldn't|shouldn't|est-ce\s+que)\b/iu;
 const CJK_POLAR_RE = /(?:[吗嗎吧]\s*[?？]?$|か\s*[?？]?$|是不是|有没有|有沒有|是否|([\p{scx=Han}])(?:不|没|沒)\1)/u;
+const KO_INTERROGATIVE_RE = /(?<![\p{Script=Hangul}])(?:무엇|뭐|어디|언제|누구|누가|왜|어떻게|어느|어떤|얼마|얼마나|몇)|(?:습니까|ㅂ니까|니까|나요|가요|지요|죠|어요|아요|해요|여요|까요|는가|은가|냐|니)\s*[?？]?$/u;
+const hasExplicitCjkInterrogative = (s: string): boolean => CJK_POLAR_RE.test(s) || CJK_WH_IN_SITU_RE.test(s) || KO_INTERROGATIVE_RE.test(s);
 const UNSUPPORTED_PREMISE_STATUSES = new Set([
   "only_other_person_or_friend", "only_other_person", "other_person_only",
   "split_across_referents", "unsupported_conjunction_or_missing", "unattested", "unsupported"
@@ -294,7 +296,8 @@ function stripSubjectForLang(question: string | undefined, qp: string | undefine
   const normQ = question.normalize("NFKC"), span = findSurfaceNameSpan(trimmedQp, normQ);
   if (span === undefined) return question;
   const stripped = `${normQ.slice(0, span[0])} ${normQ.slice(span[1])}`.trim();
-  return stripped.length > 0 ? stripped : question;
+  if (stripped.length === 0) return question;
+  return !/\p{Script=Latin}/u.test(stripped) || hasExplicitCjkInterrogative(stripped) ? stripped : question;
 }
 function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined, allowUnflaggedPolar = false, record?: Record<string, unknown>): string | undefined {
   if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) return undefined;
@@ -363,7 +366,7 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   const outer = stripQuotedSpans(q);
   const effectiveQ = outer.length > 0 ? outer : q;
   const latin = (effectiveQ.match(/\p{Script=Latin}/gu) ?? []).length, han = (effectiveQ.match(/\p{Script=Han}/gu) ?? []).length;
-  const hiragana = (effectiveQ.match(/\p{Script=Hiragana}/gu) ?? []).length, kana = (effectiveQ.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
+  const kana = (effectiveQ.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
   const hangul = (effectiveQ.match(/\p{Script=Hangul}/gu) ?? []).length, cjk = han + kana + hangul;
   const markerText = effectiveQ !== effectiveQ.toUpperCase() ? effectiveQ.replace(/(?<=\S\s+)\p{Lu}[\p{Ll}\p{M}]*/gu, " ") : effectiveQ;
   const scores: Record<string, number> = {};
@@ -374,7 +377,7 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
   const bestLang = ranked[0]?.[0] as AbstentionLang | undefined;
   const bestScore = ranked[0]?.[1] ?? 0, secondScore = ranked[1]?.[1] ?? 0;
-  const hasCjkInterrogative = CJK_POLAR_RE.test(effectiveQ) || CJK_WH_IN_SITU_RE.test(effectiveQ) || hiragana > 0 || hangul > 0;
+  const hasCjkInterrogative = hasExplicitCjkInterrogative(effectiveQ);
   if (!hasCjkInterrogative && bestLang !== undefined && bestScore >= 2 && bestScore > secondScore) {
     return recordLang !== undefined && LATIN_ABSTENTION_LANGS.has(recordLang) && (scores[recordLang] ?? 0) > 0 ? recordLang : bestLang;
   }
