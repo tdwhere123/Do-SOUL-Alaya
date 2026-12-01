@@ -16,7 +16,7 @@ const DIRECTORY_REF_RE = /^D\d{2,4}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
 const OBS_REF_RE = /^C\d{1,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
-const NUMERIC_LITERAL_RE = /[-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?/gu;
+const NUMERIC_LITERAL_RE = /[-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?/gu;
 const WEEKDAY_TO_ISO: Readonly<Record<string, string>> = {
   monday: "1", mon: "1", "1": "1", tuesday: "2", tue: "2", tues: "2", "2": "2",
   wednesday: "3", wed: "3", "3": "3", thursday: "4", thu: "4", thur: "4", thurs: "4", "4": "4",
@@ -67,13 +67,31 @@ function parseValidIsoDate(raw: unknown): string | undefined {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? trimmed : undefined;
 }
 
-function extractFiniteNumericLiterals(text: string): number[] {
-  const out: number[] = [];
+function extractSpanNumericTokens(text: string): ReadonlyArray<{ readonly start: number; readonly end: number; readonly value: number }> {
+  const out: Array<{ readonly start: number; readonly end: number; readonly value: number }> = [];
   for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
     const parsed = Number(match[0].replace(/,/gu, ""));
-    if (Number.isFinite(parsed)) out.push(parsed);
+    if (Number.isFinite(parsed) && match.index !== undefined) {
+      out.push({ start: match.index, end: match.index + match[0].length, value: parsed });
+    }
   }
   return out;
+}
+
+function extractFiniteNumericLiterals(text: string): number[] {
+  return extractSpanNumericTokens(text).map((tok) => tok.value);
+}
+
+function findUnSplitSubstring(text: string, quote: string): string | undefined {
+  if (quote.length === 0) return undefined;
+  const numericSpans = extractSpanNumericTokens(text);
+  for (let pos = text.indexOf(quote); pos >= 0; pos = text.indexOf(quote, pos + 1)) {
+    const end = pos + quote.length;
+    if (!numericSpans.some((tok) => (tok.start < pos && pos < tok.end) || (tok.start < end && end < tok.end))) {
+      return quote;
+    }
+  }
+  return undefined;
 }
 
 function parseObservationMeasure(raw: unknown): ObservationMeasure | undefined {
@@ -81,9 +99,14 @@ function parseObservationMeasure(raw: unknown): ObservationMeasure | undefined {
   if (rec === undefined || typeof rec.value !== "number" || !Number.isFinite(rec.value) || rec.value < 0) return undefined;
   const unit = typeof rec.unit === "string" ? rec.unit.trim() : "";
   if (unit.length === 0 || unit.length > 64 || (rec.kind !== "extensive" && rec.kind !== "intensive")) return undefined;
+  const basis = rec.basis === "singular_instance" || rec.basis === "explicit_quantity" ? rec.basis : undefined;
   const rawKey = typeof rec.state_key === "string" ? rec.state_key.trim() : "";
   const stateKey = rawKey.length > 0 && rawKey.length <= 256 ? rawKey : undefined;
-  return { value: rec.value, unit, kind: rec.kind, ...(stateKey === undefined ? {} : { state_key: stateKey }) };
+  return {
+    value: rec.value, unit, kind: rec.kind,
+    ...(basis === undefined ? {} : { basis }),
+    ...(stateKey === undefined ? {} : { state_key: stateKey })
+  };
 }
 
 function buildSortAlignedBindings(
@@ -144,18 +167,16 @@ function parseObservationProposals(
 
     let measure = parseObservationMeasure(obs?.measure);
     const rawValueQuote = typeof obs?.value_quote === "string" ? obs.value_quote.trim() : "";
-    let valueQuote = rawValueQuote.length > 0 && target.text.includes(rawValueQuote) ? rawValueQuote : undefined;
-    if (measure !== undefined) {
-      const spanNums = extractFiniteNumericLiterals(target.text);
-      const hasSpanMatch = spanNums.some((n) => Math.abs(n - measure!.value) <= 1e-9);
-      if (valueQuote !== undefined && /\d/u.test(valueQuote)) {
-        const vqNums = extractFiniteNumericLiterals(valueQuote);
-        if (!vqNums.some((n) => Math.abs(n - measure!.value) <= 1e-9)) {
-          if (hasSpanMatch) valueQuote = undefined;
-          else measure = undefined;
-        }
-      } else if (valueQuote === undefined && !(measure.basis === "singular_instance" && measure.value === 1) && !hasSpanMatch) {
+    let valueQuote = rawValueQuote.length > 0 ? findUnSplitSubstring(target.text, rawValueQuote) : undefined;
+    if (measure === undefined) {
+      valueQuote = undefined;
+    } else if (!(measure.basis === "singular_instance" && measure.value === 1)) {
+      const hasSpanMatch = extractFiniteNumericLiterals(target.text).some((n) => Math.abs(n - measure!.value) <= 1e-9);
+      if (!hasSpanMatch) {
         measure = undefined;
+        valueQuote = undefined;
+      } else if (valueQuote !== undefined && !extractFiniteNumericLiterals(valueQuote).some((n) => Math.abs(n - measure!.value) <= 1e-9)) {
+        valueQuote = undefined;
       }
     }
 

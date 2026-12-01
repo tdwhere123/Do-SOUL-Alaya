@@ -67,18 +67,20 @@ export interface RunPublicQaNavigationInput {
   readonly runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
-/** Keeps `derived` evidence_conditions on follow-up/bridge queries by filtering anchors to exact substrings of `queryText`. */
+/** Keeps valid `evidence_conditions` on follow-up/bridge queries: preserves `derived` (even with `anchors: []`), drops non-derived empty-anchor conditions. */
 export function adaptCoordinatesForQuery(
   coords: CallerQueryCoordinates | undefined, queryText: string
 ): CallerQueryCoordinates | undefined {
   if (coords === undefined || coords.evidence_conditions === undefined || coords.evidence_conditions.length === 0) return coords;
-  return {
-    ...coords,
-    evidence_conditions: coords.evidence_conditions.map((cond) => ({
-      ...cond,
-      anchors: cond.anchors.filter((anchor) => queryText.includes(anchor))
-    }))
-  };
+  const filtered = coords.evidence_conditions.map((cond) => ({
+    ...cond,
+    anchors: cond.anchors.filter((anchor) => queryText.includes(anchor))
+  }));
+  const kept = coords.evidence_relation === "derived" ? filtered : filtered.filter((cond) => cond.anchors.length > 0);
+  if (kept.length === 0) {
+    return coords.question_time === undefined ? undefined : { question_time: coords.question_time };
+  }
+  return { ...coords, evidence_conditions: kept };
 }
 
 function buildPublicRecallArgs(

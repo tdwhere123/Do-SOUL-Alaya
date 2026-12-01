@@ -275,6 +275,16 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
       must_abstain: true,
       final_answer: "The provided memories do not contain this information for Melanie (only Caroline is attested)."
     }) + "\n```";
+    const hedgedAbstainedJson = JSON.stringify({
+      reasoning: "Not enough details",
+      must_abstain: true,
+      final_answer: "Memories lack specific details to answer who attended."
+    });
+    const spanishAbstainedJson = JSON.stringify({
+      reasoning: "Solo hay datos de Caroline",
+      must_abstain: true,
+      final_answer: "Las memorias proporcionadas no contienen informacion suficiente."
+    });
     const nonAsciiAbstainedJson = JSON.stringify({
       reasoning: "Only Caroline is attested",
       must_abstain: true,
@@ -282,14 +292,20 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     });
     expect(extractReaderFinalAnswer(answeredJson)).toBe("Blue suitcase");
     expect(extractReaderFinalAnswer(abstainedJson)).toBe(
+      "The provided memories do not contain this information for Melanie (only Caroline is attested)."
+    );
+    expect(extractReaderFinalAnswer(hedgedAbstainedJson)).toBe(
       "The provided memories do not contain enough information to answer this question."
+    );
+    expect(extractReaderFinalAnswer(spanishAbstainedJson)).toBe(
+      "Las memorias proporcionadas no contienen informacion suficiente."
     );
     expect(extractReaderFinalAnswer(nonAsciiAbstainedJson)).toBe("提供的记忆中没有关于Melanie的信息。");
     expect(extractReaderFinalAnswer("Plain text Paris")).toBe("Plain text Paris");
     expect(extractReaderFinalAnswer(JSON.stringify({ final_answer: "   " }))).toBe(JSON.stringify({ final_answer: "   " }));
     expect(extractReaderFinalAnswer(JSON.stringify({ answer: "Fallback answer" }))).toBe("Fallback answer");
 
-    const { chat } = fakeChat([abstainedJson, "yes"]);
+    const { chat } = fakeChat([hedgedAbstainedJson, "yes"]);
     const verdict = await scoreQaQuestion(
       {
         questionId: "q-abs",

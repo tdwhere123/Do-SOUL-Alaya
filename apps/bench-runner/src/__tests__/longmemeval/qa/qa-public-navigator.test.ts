@@ -1945,7 +1945,9 @@ describe("qa-public-navigator", () => {
         return JSON.stringify({
           observations: [
             { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "bailey", effective_date: "2023-02-01", time_quote: "February 1st", measure: { value: 300, unit: "USD", kind: "extensive" }, value_quote: "$300", goal_ids: ["g1", "g2"] },
-            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "oliver", effective_date: "2023-12-01", time_quote: "not in span", measure: { value: 999, unit: "USD", kind: "extensive" } },
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "oliver", effective_date: "2023-12-01", time_quote: "not in span", measure: { value: 999, unit: "USD", kind: "extensive" }, value_quote: "300" },
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "partial_split", measure: { value: 30, unit: "USD", kind: "extensive" }, value_quote: "30" },
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "no_measure", value_quote: "adopted" },
             { ref: "C02", subject_match: "true", category_match: "true", weekdays: ["Tuesday", "Thursday", "Tuesday"] }
           ]
         });
@@ -1954,7 +1956,7 @@ describe("qa-public-navigator", () => {
     expect(call2User).toContain("recorded=2023-02-01T09:15:00.000Z (2023-02-01 Wed) | speaker=Caroline");
     expect(call2User).toContain("[Premise goals]\ng1: adopted dog\ng2: paid fee");
     const props = built.request.observation_proposals ?? [];
-    expect(props).toHaveLength(4);
+    expect(props).toHaveLength(6);
     expect(props[0]).toMatchObject({
       observation_id: "prop-1", canonical_key: "bailey", value_quote: "$300",
       measure: { value: 300, unit: "USD", kind: "extensive" },
@@ -1963,16 +1965,22 @@ describe("qa-public-navigator", () => {
       goal_ids: ["g1", "g2"],
       bindings: { referent: "bailey" }
     });
-    // Hallucinated questionDate (2023-12-01 != recordedAt 2023-02-01) and hallucinated measure (999 not in span) are stripped
+    // Hallucinated questionDate (2023-12-01 != recordedAt 2023-02-01), ungrounded measure (999 not in span), split-token 30 in 300, and value_quote on unmeasured observation are stripped
     expect(props[1]?.canonical_key).toBe("oliver");
     expect(props[1]?.effective_at_iso).toBeUndefined();
     expect(props[1]?.temporal_reading).toEqual({ kind: "undated" });
     expect(props[1]?.measure).toBeUndefined();
+    expect(props[1]?.value_quote).toBeUndefined();
+    expect(props[2]?.canonical_key).toBe("partial_split");
+    expect(props[2]?.measure).toBeUndefined();
+    expect(props[2]?.value_quote).toBeUndefined();
+    expect(props[3]?.canonical_key).toBe("no_measure");
+    expect(props[3]?.value_quote).toBeUndefined();
     // Multi-weekday expansion deduplicates duplicate Tuesday
-    expect(props.slice(2).map((p) => p.canonical_key)).toEqual(["2", "4"]);
+    expect(props.slice(4).map((p) => p.canonical_key)).toEqual(["2", "4"]);
   });
 
-  it("compiles full TaskContract (attributed_match, hypothetical, endpoint_delta, same_referent_join), adapts derived coordinates, and runs open-before-ground ordering", async () => {
+  it("compiles full TaskContract (attributed_match, hypothetical, endpoint_delta, same_referent_join), adapts derived and non-derived coordinates, and runs open-before-ground ordering", async () => {
     const digest = `sha256:${"c".repeat(64)}`;
     const events: string[] = [];
     const coords = {
@@ -1984,6 +1992,14 @@ describe("qa-public-navigator", () => {
       evidence_relation: "derived"
     });
     expect(adaptCoordinatesForQuery(coords, "unrelated bridge topic")?.evidence_conditions?.[0]?.anchors).toEqual([]);
+    const nonDerived = {
+      question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] },
+      evidence_conditions: [{ statement: "User discussed deadlines", speaker: "user" as const, anchors: ["conference", "deadline"] }]
+    };
+    expect(adaptCoordinatesForQuery(nonDerived, "unrelated bridge topic")).toEqual({
+      question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] }
+    });
+    expect(adaptCoordinatesForQuery({ evidence_conditions: nonDerived.evidence_conditions }, "unrelated bridge topic")).toBeUndefined();
 
     const nav = await runPublicQaNavigation({
       question: "How many days elapsed between submitting my paper and conference notification?",
