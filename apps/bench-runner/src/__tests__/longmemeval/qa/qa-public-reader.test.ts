@@ -2524,11 +2524,50 @@ describe("chunked map-reduce reader", () => {
             status: "exclusive_other_person_counter_evidence"
           }],
           must_abstain: false,
+          question_language: "zh",
           final_answer: "不是，是李买的。"
         }),
         "王买了那幅画吗？"
       )
     ).toBe("不是 — 李 (买了那幅画)。");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "买了那幅画",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Christopher Johnson",
+            attested_holders: ["李"],
+            status: "exclusive_other_person_counter_evidence"
+          }],
+          must_abstain: false,
+          question_language: "zh",
+          final_answer: "不是，是李买的。"
+        }),
+        "Christopher Johnson 买了那幅画吗？"
+      )
+    ).toBe("不是 — 李 (买了那幅画)。");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "买了另一幅画",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Christopher Johnson",
+            attested_holders: ["李"],
+            status: "exclusive_other_person_counter_evidence"
+          }],
+          must_abstain: true,
+          question_language: "zh",
+          final_answer: "不知道。"
+        }),
+        "Christopher Johnson 买了那幅画吗？"
+      )
+    ).toBe("提供的记忆中没有关于Christopher Johnson回答此问题的足够信息。");
     expect(
       extractReaderFinalAnswer(
         JSON.stringify({

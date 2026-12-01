@@ -287,6 +287,15 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
   const allowHeadVerbInflect = !/^\s*["'\u2018\u201c«「『《]/u.test(coreQuestion), allow3sg = /^\s*does\b/iu.test(normQ);
   return isOrderedBindingSubseq(coreQSeq, pSeq, allowHeadVerbInflect, allow3sg) && isOrderedBindingSubseq(pSeq, fullQSeq, allowHeadVerbInflect, allow3sg);
 }
+function stripSubjectForLang(question: string | undefined, qp: string | undefined): string | undefined {
+  if (question === undefined || qp === undefined) return question;
+  const trimmedQp = qp.trim();
+  if (normTokenList(trimmedQp).length === 0 || GENERIC_HOLDERS.has(trimmedQp.toLowerCase())) return question;
+  const normQ = question.normalize("NFKC"), span = findSurfaceNameSpan(trimmedQp, normQ);
+  if (span === undefined) return question;
+  const stripped = `${normQ.slice(0, span[0])} ${normQ.slice(span[1])}`.trim();
+  return stripped.length > 0 ? stripped : question;
+}
 function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined, allowUnflaggedPolar = false, record?: Record<string, unknown>): string | undefined {
   if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) return undefined;
   const hasQuestion = question !== undefined && question.trim().length > 0 && normTokenList(question).length > 0;
@@ -304,7 +313,7 @@ function findPolarCounterOverride(checks: readonly Record<string, unknown>[], qu
       const qpAt0 = findSurfaceNameSpan(qp, premise), clean = qpAt0?.[0] === 0 ? premise.slice(qpAt0[1]).trim() : premise;
       if (clean.length > 0) displayPremise = clean;
     }
-    const [head, tail] = POLAR_COUNTER_TEMPLATES[detectAbstentionLanguage(question, record)];
+    const [head, tail] = POLAR_COUNTER_TEMPLATES[detectAbstentionLanguage(stripSubjectForLang(question, qp), record)];
     return displayPremise.length > 0 ? `${head}${namedHolders.join(", ")} (${displayPremise})${tail}` : `${head}${namedHolders.join(", ")}${tail}`;
   }
   return undefined;
@@ -402,7 +411,7 @@ function formatAbstentionReply(checks: readonly Record<string, unknown>[], quest
     const qp = typeof check.queried_person === "string" ? check.queried_person.trim() : "";
     if (normTokenList(qp).length > 0 && !GENERIC_HOLDERS.has(qp.toLowerCase()) && (question === undefined || appearsInQuestionSurface(qp, question))) { namedQp = qp; break; }
   }
-  const [head, mid, tail] = ABSTENTION_TEMPLATES[detectAbstentionLanguage(question, record)];
+  const [head, mid, tail] = ABSTENTION_TEMPLATES[detectAbstentionLanguage(stripSubjectForLang(question, namedQp), record)];
   return head + (namedQp !== undefined ? mid(namedQp) : "") + tail;
 }
 
