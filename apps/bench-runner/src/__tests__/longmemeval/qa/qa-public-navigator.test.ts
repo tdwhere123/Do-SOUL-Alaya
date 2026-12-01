@@ -13,7 +13,7 @@ import {
 } from "../../../runs/qa/qa-navigator-pack.js";
 import { adaptCoordinatesForQuery, runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
-import { buildTaskEvidenceProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
+import { buildTaskEvidenceProposals, mergeObservationProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 
 describe("qa-public-navigator", () => {
   it("executes 2-call public coordinate + span-proposal navigation using hybrid passage recall and full open_pointer", async () => {
@@ -2076,9 +2076,94 @@ describe("qa-public-navigator", () => {
     expect(nav.taskEvidence.contract.subject_requirement).toBe("attributed_match");
     expect(nav.taskEvidence.contract.allowed_realization_states).toEqual(["realized_current", "realized_historical", "planned_or_hypothetical"]);
     expect(nav.taskEvidence.contract.premise_goals).toEqual([
-      { goal_id: "g1", endpoint_order: 0 },
-      { goal_id: "g2", endpoint_order: 1 }
+      { goal_id: "g1", endpoint_order: 0, predicate: "paper submitted" },
+      { goal_id: "g2", endpoint_order: 1, predicate: "conference notification" }
     ]);
     expect(nav.taskEvidence.observation_proposals?.map((p) => p.goal_ids)).toEqual([["g1"], ["g2"]]);
+  });
+
+  it("enforces timeQuoteMatchesIsoDate, negative/distinct measure keys, multi-operand supersession, truncated merge cleanup, and initialDeliveryId directory resolution", async () => {
+    const digest = `sha256:${"f".repeat(64)}`;
+    const menu = [
+      { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 90, deliveryId: "del-1", label: "R01", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: May 30 shipment cost 30 dollars, May 30 also had 30 minutes walk and -5 C temp, bonus 1e3 pts yesterday." },
+      { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 55, deliveryId: "del-1", label: "R02", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: Updated 6/10 May 3 shipment status and CJK 6月10日 note." }
+    ];
+    const built = await buildTaskEvidenceProposals({
+      question: "Check dates and values",
+      questionDate: "2023-06-20",
+      objective: { kind: "open_qa" },
+      priorQueries: [],
+      menu,
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", entity_slug: "bad_cal", effective_date: "2023-06-09", time_quote: "May 30" },
+          { ref: "C01", entity_slug: "split_date", effective_date: "2023-05-03", time_quote: "May 3" },
+          { ref: "C01", entity_slug: "sameday_noquote", effective_date: "2023-06-10" },
+          { ref: "C01", entity_slug: "dur", measure: { value: 30, unit: "min", kind: "extensive", state_key: "dur" }, value_quote: "30 minutes" },
+          { ref: "C01", entity_slug: "cost", measure: { value: 30, unit: "USD", kind: "extensive", state_key: "cost" }, value_quote: "30 dollars" },
+          { ref: "C01", entity_slug: "temp", measure: { value: -5, unit: "C", kind: "intensive", state_key: "temp" }, value_quote: "-5 C" },
+          { ref: "C01", entity_slug: "sci", effective_date: "2023-06-09", time_quote: "yesterday", measure: { value: 1000, unit: "pts", kind: "extensive", state_key: "pts" }, value_quote: "1e3 pts" },
+          { ref: "C02", entity_slug: "cost", measure: { value: 3, unit: "USD", kind: "extensive", state_key: "cost" }, effective_date: "2023-06-10", time_quote: "6月10日", supersedes_ref: "C01" },
+          { ref: "C02", entity_slug: "ambig", effective_date: "2023-06-10", time_quote: "6/10", supersedes_ref: "C01" }
+        ]
+      })
+    });
+    const props = built.request.observation_proposals ?? [];
+    expect(props.find((p) => p.canonical_key === "bad_cal")?.effective_at_iso).toBeUndefined();
+    expect(props.find((p) => p.canonical_key === "split_date")?.effective_at_iso).toBeUndefined();
+    expect(props.find((p) => p.canonical_key === "sameday_noquote")?.effective_at_iso).toBeUndefined();
+    expect(props.find((p) => p.canonical_key === "dur")?.measure).toMatchObject({ value: 30, unit: "min" });
+    expect(props.find((p) => p.canonical_key === "temp")?.measure).toMatchObject({ value: -5, unit: "C" });
+    expect(props.find((p) => p.canonical_key === "sci")).toMatchObject({
+      effective_at_iso: "2023-06-09T00:00:00.000Z",
+      measure: { value: 1000, unit: "pts" },
+      value_quote: "1e3 pts"
+    });
+    const costC01 = props.find((p) => p.canonical_key === "cost" && p.measure?.value === 30);
+    const costC02 = props.find((p) => p.canonical_key === "cost" && p.measure?.value === 3);
+    expect(costC01).toBeDefined();
+    expect(costC02?.supersedes_observation_id).toBe(costC01?.observation_id);
+    expect(props.find((p) => p.canonical_key === "ambig")?.supersedes_observation_id).toBeUndefined();
+
+    // mergeObservationProposals strips stale supersedes_observation_id when target in second batch is truncated
+    const first = Array.from({ length: 15 }, (_, i) => ({
+      observation_id: `prop-${i + 1}`, delivery_id: "del-1", label: "R01", mention_span_id: "sp_1111222233334444_S1",
+      subject_match: "true" as const, category_match: "true" as const, realization_state: "realized_current" as const,
+      temporal_reading: { kind: "undated" as const }
+    }));
+    const second = [
+      { ...first[0]!, observation_id: "prop-1", supersedes_observation_id: "prop-2" },
+      { ...first[0]!, observation_id: "prop-2" }
+    ];
+    const merged = mergeObservationProposals(first, second);
+    expect(merged).toHaveLength(16);
+    expect(merged[15]!.supersedes_observation_id).toBeUndefined();
+
+    // initialDeliveryId binds plan.directoryLabels ("R21") to initialRecall's delivery_id even when bridge R21 appears earlier in preDirMenu
+    const openedDirs: string[] = [];
+    await runPublicQaNavigation({
+      question: "Find my studio update?",
+      questionDate: "2023-06-20T00:00:00.000Z",
+      chat: vi.fn(async (_sys, user) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({ question_time_intervals: [], bridge_queries: ["unrelated topic"], directory_labels: ["R21"], objective_kind: "open_qa", premise_mode: "same_referent_join", premise_descriptions: ["dup", "dup"] });
+        }
+        return JSON.stringify({ observations: [] });
+      }),
+      runRecall: vi.fn(async (args) => {
+        if (args.task_evidence !== undefined) return { response_view: "passage", delivery_id: "del-final", items: [] };
+        if (args.query === "unrelated topic") {
+          return { response_view: "passage", delivery_id: "del-bridge", items: [], directory: [{ label: "R21", date: "2023-05-01", line: "Bridge R21 decoy", in_pool: false }] };
+        }
+        return { response_view: "passage", delivery_id: "del-init", items: [], directory: [{ label: "R21", date: "2023-05-02", line: "Initial R21 clue", in_pool: false }] };
+      }),
+      runOpenPointer: vi.fn(async (args) => {
+        openedDirs.push(`${String(args.delivery_id)}:${String(args.label)}`);
+        return { object_kind: "source_evidence", target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:r21", source_version: "v1", content_digest: digest }, content: { content: "User: Opened R21.", span: { content_start: 0, content_end: 17, content_complete: true } } };
+      })
+    });
+    expect(openedDirs).toContain("del-init:R21");
+    expect(openedDirs).not.toContain("del-bridge:R21");
   });
 });

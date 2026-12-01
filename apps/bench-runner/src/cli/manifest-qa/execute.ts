@@ -287,7 +287,7 @@ async function evaluateItem(
     dropped_or_stale_observation_ids: taskReceipt?.dropped_or_stale_observation_ids,
     selected_roots: taskReceipt?.selected_roots,
     anytime_bounds: taskReceipt?.anytime_bounds,
-    reader_calculation_disclosed: readerCalculation !== undefined,
+    reader_calculation_disclosed: false,
     acquisitionStats: nav.stats,
     delivered_count: nav.distilledPassages.length,
     pinned_excerpt_count: nav.pinnedExcerpts.length,
@@ -310,8 +310,12 @@ async function evaluateItem(
   };
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
-    question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: nav.distilledPassages, ...extras
+    question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: nav.distilledPassages, ...extras,
+    onReaderAnswered: ({ calculationDisclosed }) => {
+      receiptRow.reader_calculation_disclosed = calculationDisclosed;
+    }
   }, answerChat, judgeChat);
+  receiptRow.reader_calculation_disclosed = verdict.calculationDisclosed ?? receiptRow.reader_calculation_disclosed;
   const verdictRow = { ...verdict, cohort: item.cohort, category: item.category };
   const exposed = verdict.contextExposure.filter((entry) => entry.includedContentChars > 0);
   const exposedPinnedCount = exposed.filter((entry) => nav.pinnedObjectIds.has(entry.objectId)).length;

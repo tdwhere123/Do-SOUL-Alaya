@@ -280,6 +280,11 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
       must_abstain: true,
       final_answer: "Memories lack specific details to answer who attended."
     });
+    const emptyAbstainedJson = JSON.stringify({
+      reasoning: "Only Caroline is attested",
+      must_abstain: true,
+      final_answer: ""
+    });
     const spanishAbstainedJson = JSON.stringify({
       reasoning: "Solo hay datos de Caroline",
       must_abstain: true,
@@ -295,7 +300,7 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
       "The provided memories do not contain this information for Melanie (only Caroline is attested)."
     );
     expect(extractReaderFinalAnswer(hedgedAbstainedJson)).toBe(
-      "The provided memories do not contain enough information to answer this question."
+      "Memories lack specific details to answer who attended."
     );
     expect(extractReaderFinalAnswer(spanishAbstainedJson)).toBe(
       "Las memorias proporcionadas no contienen informacion suficiente."
@@ -305,7 +310,8 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     expect(extractReaderFinalAnswer(JSON.stringify({ final_answer: "   " }))).toBe(JSON.stringify({ final_answer: "   " }));
     expect(extractReaderFinalAnswer(JSON.stringify({ answer: "Fallback answer" }))).toBe("Fallback answer");
 
-    const { chat } = fakeChat([hedgedAbstainedJson, "yes"]);
+    const { chat } = fakeChat([emptyAbstainedJson, "yes"]);
+    const disclosedEvents: boolean[] = [];
     const verdict = await scoreQaQuestion(
       {
         questionId: "q-abs",
@@ -314,13 +320,17 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
         question: "Where did Melanie go?",
         questionDate: "2023/08/10",
         goldAnswer: "Only Caroline went.",
-        delivered: PASSAGES
+        delivered: PASSAGES,
+        calculation: { scope_status: "open", semantic_status: "partial_with_bounds", evidence_synthesis: { confirmed_component_count: 1 } },
+        onReaderAnswered: ({ calculationDisclosed }) => disclosedEvents.push(calculationDisclosed)
       },
       chat
     );
     expect(verdict.modelAnswer).toBe(
       "The provided memories do not contain enough information to answer this question."
     );
+    expect(verdict.calculationDisclosed).toBe(true);
+    expect(disclosedEvents).toEqual([true]);
     expect(verdict.correct).toBe(true);
 
     // must_abstain=true falls back cleanly when final_answer is empty or leaks internal JSON
@@ -407,9 +417,16 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     );
     expect(capped.context.length).toBeLessThanOrEqual(500);
     expect(capped.clipped).toBe(true);
+    expect(capped.calculationDisclosed).toBe(false);
     expect(capped.context).toContain("delta_days=7d_before_current");
     expect(capped.exposures).toHaveLength(2);
     expect(capped.exposures[1]!.includedContentChars).toBe(0);
+
+    const clippedCalc = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: { scope_status: "open", semantic_status: "partial_with_bounds", evidence_synthesis: { confirmed_component_count: 1 } },
+      maxChars: 12
+    });
+    expect(clippedCalc.calculationDisclosed).toBe(false);
   });
 });
 

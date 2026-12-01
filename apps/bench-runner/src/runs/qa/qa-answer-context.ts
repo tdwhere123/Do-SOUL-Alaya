@@ -376,7 +376,8 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
   const filteredSuffixSection = appendSection(renderPinnedExcerpts(validPinnedExcerpts), renderMemberIndex(extras.memberIndex ?? []));
   const combined = appendSection(appendSection(prefixSection, text), filteredSuffixSection);
   const context = combined.slice(0, cap);
-  return { context, exposures, clipped: passagesClipped || combined.length > cap };
+  const calculationDisclosed = prefixSection.length > 0 && context.length >= prefixSection.length && context.startsWith("[Public calculation]");
+  return { context, exposures, clipped: passagesClipped || combined.length > cap, calculationDisclosed };
 }
 
 export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[]): string {

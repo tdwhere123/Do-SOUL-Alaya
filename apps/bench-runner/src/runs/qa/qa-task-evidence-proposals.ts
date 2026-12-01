@@ -1,5 +1,5 @@
 import {
-  CallerObservationProposalSchema, CallerTaskEvidenceRequestSchema, canonicalJson, normalizeObservationInstantToUtc,
+  CallerObservationProposalSchema, CallerTaskEvidenceRequestSchema, ObservationMeasureSchema, canonicalJson, normalizeObservationInstantToUtc,
   type CallerObservationProposal, type CallerTaskEvidenceRequest, type ObservationIdentitySort,
   type ObservationMeasure, type PremiseGoal, type RealizationState, type TaskObjective
 } from "@do-soul/alaya-protocol";
@@ -94,19 +94,91 @@ function findUnSplitSubstring(text: string, quote: string): string | undefined {
   return undefined;
 }
 
+const MONTH_MAP: Readonly<Record<string, number>> = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+const SMALL_NUM_WORDS: Readonly<Record<string, number>> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+const CJK_WEEKDAY_TO_ISO: Readonly<Record<string, string>> = { 一: "1", 二: "2", 三: "3", 四: "4", 五: "5", 六: "6", 日: "7", 天: "7" };
+const NUM_WORD_PAT = "(\\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten)";
+const EN_MONTH_PAT = "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const EN_CAL_DATE_RE = new RegExp(`\\b(?:${EN_MONTH_PAT}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${EN_MONTH_PAT}\\.?)(?:\\s*,?\\s*(\\d{4}))?\\b`, "giu");
+
+function parseSmallCount(token: string | undefined): number | undefined {
+  if (token === undefined) return undefined;
+  const low = token.toLowerCase();
+  if (Object.hasOwn(SMALL_NUM_WORDS, low)) return SMALL_NUM_WORDS[low];
+  const n = Number(low);
+  return Number.isInteger(n) && n >= 0 ? n : undefined;
+}
+
+function yearMatches(parsedYear: string | undefined, y: number, recordedDay: string | undefined): boolean {
+  if (parsedYear !== undefined) {
+    return parsedYear.length === 2 ? Number(parsedYear) === y % 100 : Number(parsedYear) === y;
+  }
+  return recordedDay === undefined || Math.abs(y - Number(recordedDay.slice(0, 4))) <= 1;
+}
+
+function timeQuoteMatchesIsoDate(quote: string, isoDate: string, recordedDay: string | undefined): boolean {
+  const y = Number(isoDate.slice(0, 4)), m = Number(isoDate.slice(5, 7)), d = Number(isoDate.slice(8, 10));
+  let sawExplicit = false;
+  for (const hit of quote.matchAll(/(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/gu)) {
+    sawExplicit = true;
+    if (Number(hit[1]) !== y || Number(hit[2]) !== m || Number(hit[3]) !== d) return false;
+  }
+  for (const hit of quote.matchAll(EN_CAL_DATE_RE)) {
+    sawExplicit = true;
+    const mo = MONTH_MAP[(hit[1] ?? hit[4]!).slice(0, 3).toLowerCase()];
+    const day = Number(hit[2] ?? hit[3]);
+    if (mo !== m || day !== d || !yearMatches(hit[5], y, recordedDay)) return false;
+  }
+  for (const hit of quote.matchAll(/(?:(\d{4})年\s*)?(\d{1,2})月(\d{1,2})[日号]/gu)) {
+    sawExplicit = true;
+    if (Number(hit[2]) !== m || Number(hit[3]) !== d || !yearMatches(hit[1], y, recordedDay)) return false;
+  }
+  for (const hit of quote.matchAll(/(?<![\d/])(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?![\d/])/gu)) {
+    sawExplicit = true;
+    if (Number(hit[1]) !== m || Number(hit[2]) !== d || !yearMatches(hit[3], y, recordedDay)) return false;
+  }
+  if (sawExplicit) return true;
+  if (recordedDay === undefined || !ISO_DATE_RE.test(recordedDay)) return false;
+  const deltaDays = Math.round((Date.parse(`${isoDate}T00:00:00Z`) - Date.parse(`${recordedDay}T00:00:00Z`)) / 86_400_000);
+  if (!Number.isFinite(deltaDays)) return false;
+  const q = quote.trim().toLowerCase();
+  if (/(?:\bday before yesterday\b|前天)/u.test(q)) return deltaDays === -2;
+  if (/(?:\bday after tomorrow\b|后天)/u.test(q)) return deltaDays === 2;
+  if (/(?:\btoday\b|\btonight\b|今天|今日|本日)/u.test(q)) return deltaDays === 0;
+  if (/(?:\byesterday\b|昨天|昨日)/u.test(q)) return deltaDays === -1;
+  if (/(?:\btomorrow\b|明天|明日)/u.test(q)) return deltaDays === 1;
+  const daysAgo = new RegExp(`\\b${NUM_WORD_PAT}\\s+days?\\s+ago\\b`, "iu").exec(q);
+  if (daysAgo !== null) return deltaDays === -(parseSmallCount(daysAgo[1]) ?? -9999);
+  const daysLater = new RegExp(`(?:\\bin\\s+${NUM_WORD_PAT}\\s+days?\\b|\\b${NUM_WORD_PAT}\\s+days?\\s+later\\b)`, "iu").exec(q);
+  if (daysLater !== null) return deltaDays === parseSmallCount(daysLater[1] ?? daysLater[2]);
+  const weeksAgo = new RegExp(`\\b${NUM_WORD_PAT}\\s+weeks?\\s+ago\\b`, "iu").exec(q);
+  if (weeksAgo !== null) {
+    const n = parseSmallCount(weeksAgo[1]);
+    return n !== undefined && Math.abs(deltaDays + 7 * n) <= 2;
+  }
+  if (/(?:\blast\s+week\b|上周|上星期)/u.test(q)) return -13 <= deltaDays && deltaDays <= -1;
+  if (/(?:\bnext\s+week\b|下周|下星期)/u.test(q)) return 1 <= deltaDays && deltaDays <= 13;
+  const wdHit = /\b(monday|mon|tuesday|tues?|wednesday|wed|thursday|thurs?|thu|friday|fri|saturday|sat|sunday|sun)\b|(?:周|星期|礼拜)([一二三四五六日天])/iu.exec(quote);
+  if (wdHit !== null) {
+    const targetWd = wdHit[1] !== undefined ? WEEKDAY_TO_ISO[wdHit[1].toLowerCase()] : CJK_WEEKDAY_TO_ISO[wdHit[2]!];
+    const utcDay = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    return targetWd === String(utcDay === 0 ? 7 : utcDay) && Math.abs(deltaDays) <= 21;
+  }
+  return false;
+}
+
 function parseObservationMeasure(raw: unknown): ObservationMeasure | undefined {
   const rec = asPublicRecord(raw);
-  if (rec === undefined || typeof rec.value !== "number" || !Number.isFinite(rec.value) || rec.value < 0) return undefined;
-  const unit = typeof rec.unit === "string" ? rec.unit.trim() : "";
-  if (unit.length === 0 || unit.length > 64 || (rec.kind !== "extensive" && rec.kind !== "intensive")) return undefined;
-  const basis = rec.basis === "singular_instance" || rec.basis === "explicit_quantity" ? rec.basis : undefined;
+  if (rec === undefined) return undefined;
   const rawKey = typeof rec.state_key === "string" ? rec.state_key.trim() : "";
-  const stateKey = rawKey.length > 0 && rawKey.length <= 256 ? rawKey : undefined;
-  return {
-    value: rec.value, unit, kind: rec.kind,
-    ...(basis === undefined ? {} : { basis }),
-    ...(stateKey === undefined ? {} : { state_key: stateKey })
-  };
+  const parsed = ObservationMeasureSchema.safeParse({
+    value: rec.value,
+    unit: typeof rec.unit === "string" ? rec.unit.trim() : rec.unit,
+    kind: rec.kind,
+    ...(rec.basis === undefined ? {} : { basis: rec.basis }),
+    ...(rawKey.length === 0 ? {} : { state_key: rawKey })
+  });
+  return parsed.success ? parsed.data : undefined;
 }
 
 function buildSortAlignedBindings(
@@ -137,7 +209,7 @@ function parseObservationProposals(
   const isWeekdaySort = identitySort?.kind === "recurrence_slot" && identitySort.projection === "weekday";
   const validGoalIds = new Set((premiseGoals ?? []).map((g) => g.goal_id));
   const hasReferentJoin = (premiseGoals ?? []).some((g) => g.join_vars?.includes("referent") === true);
-  const staged: StagedProposal[] = [], refToIndex = new Map<string, number>(), seenOperands = new Set<string>();
+  const staged: StagedProposal[] = [], refIndices = new Map<string, number[]>(), seenOperands = new Set<string>();
   for (const rawObs of Array.isArray(rawList) ? rawList.slice(0, 24) : []) {
     if (staged.length >= MAX_OBSERVATION_PROPOSALS) break;
     const obs = asPublicRecord(rawObs);
@@ -158,12 +230,14 @@ function parseObservationProposals(
 
     const date = parseValidIsoDate(obs?.effective_date);
     const rawTimeQuote = typeof obs?.time_quote === "string" ? obs.time_quote.trim() : "";
-    const validTimeQuote = rawTimeQuote.length > 0 && target.text.includes(rawTimeQuote) && rawTimeQuote !== target.text.trim() ? rawTimeQuote : undefined;
     const recordedDay = target.recordedAt === undefined ? undefined : (normalizeObservationInstantToUtc(target.recordedAt) ?? target.recordedAt).slice(0, 10);
+    const unsplitTimeQuote = rawTimeQuote.length > 0 && rawTimeQuote !== target.text.trim() ? findUnSplitSubstring(target.text, rawTimeQuote) : undefined;
+    const validTimeQuote = date !== undefined && unsplitTimeQuote !== undefined && timeQuoteMatchesIsoDate(unsplitTimeQuote, date, recordedDay)
+      ? unsplitTimeQuote : undefined;
     const temporalReading = date !== undefined && validTimeQuote !== undefined
       ? { kind: "interval" as const, start_iso: `${date}T00:00:00.000Z`, end_iso: `${date}T23:59:59.999Z`, time_span_id: target.spanId, caller_time_quote: validTimeQuote }
       : { kind: "undated" as const };
-    const effectiveAtIso = date !== undefined && (validTimeQuote !== undefined || recordedDay === date) ? `${date}T00:00:00.000Z` : undefined;
+    const effectiveAtIso = validTimeQuote !== undefined && date !== undefined ? `${date}T00:00:00.000Z` : undefined;
 
     let measure = parseObservationMeasure(obs?.measure);
     const rawValueQuote = typeof obs?.value_quote === "string" ? obs.value_quote.trim() : "";
@@ -188,7 +262,12 @@ function parseObservationProposals(
     for (const weekday of weekdaySlots) {
       if (staged.length >= MAX_OBSERVATION_PROPOSALS) break;
       const canonicalKey = slug ?? (isWeekdaySort ? weekday : undefined);
-      const operandKey = canonicalJson([ref, canonicalKey ?? "", weekday ?? "", recurrenceSlot ?? "", stateValue ?? "", measure?.value ?? null, goalIds]);
+      const operandKey = canonicalJson([
+        ref, subj, cat, real, canonicalKey ?? "", weekday ?? "", recurrenceSlot ?? "", stateValue ?? "",
+        temporalReading.kind === "interval" ? temporalReading.start_iso : "",
+        measure === undefined ? null : [measure.value, measure.unit, measure.kind, measure.basis ?? "", measure.state_key ?? ""],
+        goalIds
+      ]);
       if (seenOperands.has(operandKey)) continue;
       const bindings = buildSortAlignedBindings(identitySort, slug, weekday, recurrenceSlot, measure?.state_key, hasReferentJoin);
       const cand = CallerObservationProposalSchema.safeParse({
@@ -206,15 +285,17 @@ function parseObservationProposals(
       });
       if (!cand.success) continue;
       seenOperands.add(operandKey);
-      if (!refToIndex.has(ref)) refToIndex.set(ref, staged.length);
+      const list = refIndices.get(ref) ?? [];
+      list.push(staged.length);
+      refIndices.set(ref, list);
       staged.push({ proposal: cand.data, rawSupersedesRef: supRef });
     }
   }
-  return resolveAcyclicSupersessions(staged, refToIndex);
+  return resolveAcyclicSupersessions(staged, refIndices);
 }
 
 function resolveAcyclicSupersessions(
-  staged: readonly StagedProposal[], refToIndex: ReadonlyMap<string, number>
+  staged: readonly StagedProposal[], refIndices: ReadonlyMap<string, readonly number[]>
 ): CallerObservationProposal[] {
   const proposals = staged.map((s) => s.proposal), supersedesIdx = new Map<number, number>();
   const wouldCycle = (childIdx: number, targetIdx: number): boolean => {
@@ -228,8 +309,15 @@ function resolveAcyclicSupersessions(
   for (let i = 0; i < staged.length; i += 1) {
     const supRef = staged[i]!.rawSupersedesRef;
     if (!OBS_REF_RE.test(supRef)) continue;
-    const targetIdx = refToIndex.get(supRef);
-    if (targetIdx === undefined || targetIdx === i || wouldCycle(i, targetIdx)) continue;
+    let candidates = (refIndices.get(supRef) ?? []).filter((idx) => idx !== i);
+    if (candidates.length > 1) {
+      const ck = proposals[i]!.canonical_key, sk = proposals[i]!.measure?.state_key;
+      if (ck !== undefined) candidates = candidates.filter((idx) => proposals[idx]!.canonical_key === ck);
+      if (candidates.length > 1 && sk !== undefined) candidates = candidates.filter((idx) => proposals[idx]!.measure?.state_key === sk);
+    }
+    if (candidates.length !== 1) continue;
+    const targetIdx = candidates[0]!;
+    if (wouldCycle(i, targetIdx)) continue;
     const updated = CallerObservationProposalSchema.safeParse({ ...proposals[i]!, supersedes_observation_id: proposals[targetIdx]!.observation_id });
     if (!updated.success) continue;
     proposals[i] = updated.data;
@@ -238,7 +326,7 @@ function resolveAcyclicSupersessions(
   return proposals;
 }
 
-/** Merges primary and incremental Call-2 observation proposals, re-indexing `prop-1..prop-N` and supersession IDs. */
+/** Merges primary and incremental Call-2 observation proposals, re-indexing `prop-1..prop-N` and stripping truncated supersessions. */
 export function mergeObservationProposals(
   first: readonly CallerObservationProposal[], second: readonly CallerObservationProposal[]
 ): CallerObservationProposal[] {
@@ -248,9 +336,10 @@ export function mergeObservationProposals(
     const pending = batch.slice(0, MAX_OBSERVATION_PROPOSALS - out.length);
     for (let i = 0; i < pending.length; i += 1) idMap.set(pending[i]!.observation_id, `prop-${out.length + i + 1}`);
     for (const p of pending) {
-      const remappedSup = p.supersedes_observation_id === undefined ? undefined : idMap.get(p.supersedes_observation_id);
+      const { supersedes_observation_id: rawSup, ...rest } = p;
+      const remappedSup = rawSup === undefined ? undefined : idMap.get(rawSup);
       out.push({
-        ...p,
+        ...rest,
         observation_id: idMap.get(p.observation_id)!,
         ...(remappedSup === undefined ? {} : { supersedes_observation_id: remappedSup })
       });

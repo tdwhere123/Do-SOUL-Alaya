@@ -189,20 +189,24 @@ function parseNavigationPlan(
   const subjectRequirement = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
   const allowedRealizationStates = rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES;
   const premiseMode = rec.premise_mode;
-  const premiseGoals: PremiseGoal[] | undefined = premiseMode === "endpoint_delta"
-    ? [{ goal_id: "g1", endpoint_order: 0 }, { goal_id: "g2", endpoint_order: 1 }]
-    : premiseMode === "same_referent_join"
-      ? [{ goal_id: "g1", join_vars: ["referent"] }, { goal_id: "g2", join_vars: ["referent"] }]
-      : undefined;
-  const premiseDescriptions = premiseGoals === undefined || !Array.isArray(rec.premise_descriptions) ? undefined
-    : rec.premise_descriptions.filter((d): d is string => typeof d === "string" && d.trim().length > 0).map((d) => d.trim().slice(0, 200)).slice(0, 2);
+  const rawDescs = Array.isArray(rec.premise_descriptions)
+    ? rec.premise_descriptions.filter((d): d is string => typeof d === "string" && d.trim().length > 0).map((d) => d.trim().slice(0, 200)).slice(0, 2)
+    : [];
+  const hasDistinctPreds = rawDescs.length === 2 && rawDescs[0]!.toLowerCase() !== rawDescs[1]!.toLowerCase();
+  const premiseGoals: PremiseGoal[] | undefined = !hasDistinctPreds ? undefined
+    : premiseMode === "endpoint_delta"
+      ? [{ goal_id: "g1", endpoint_order: 0, predicate: rawDescs[0]! }, { goal_id: "g2", endpoint_order: 1, predicate: rawDescs[1]! }]
+      : premiseMode === "same_referent_join"
+        ? [{ goal_id: "g1", join_vars: ["referent"], predicate: rawDescs[0]! }, { goal_id: "g2", join_vars: ["referent"], predicate: rawDescs[1]! }]
+        : undefined;
+  const premiseDescriptions = premiseGoals === undefined ? undefined : rawDescs;
   return {
     status: "ok",
     ...(coordCandidate.success && Object.keys(coordCandidate.data).length > 0 ? { queryCoordinates: coordCandidate.data } : {}),
     bridgeQueries, directoryLabels, objective, subjectRequirement, allowedRealizationStates,
     ...(identitySort === undefined ? {} : { identitySort }),
     ...(premiseGoals === undefined ? {} : { premiseGoals }),
-    ...(premiseDescriptions === undefined || premiseDescriptions.length === 0 ? {} : { premiseDescriptions })
+    ...(premiseDescriptions === undefined ? {} : { premiseDescriptions })
   };
 }
 
@@ -350,13 +354,14 @@ async function openFollowupPointers(
 }
 
 function fillDirectoryRefs(
-  chosen: readonly string[], menuEntries: readonly UnopenedDirectoryMenuEntry[], focus: ReadonlySet<string>, maxFill = 3
+  chosen: readonly string[], menuEntries: readonly UnopenedDirectoryMenuEntry[], focus: ReadonlySet<string>, maxFill = 3, initialDeliveryId?: string
 ): readonly string[] {
   const byRef = new Set(menuEntries.map((d) => d.ref));
   const resolvedChosen: string[] = [];
   const seen = new Set<string>();
   for (const item of chosen) {
-    const match = byRef.has(item) ? item : menuEntries.find((d) => d.label === item)?.ref;
+    const match = byRef.has(item) ? item
+      : menuEntries.find((d) => d.label === item && (initialDeliveryId === undefined || d.deliveryId === initialDeliveryId))?.ref;
     if (match !== undefined && !seen.has(match)) { seen.add(match); resolvedChosen.push(match); }
   }
   if (resolvedChosen.length >= maxFill || menuEntries.length === 0) return resolvedChosen;
@@ -400,8 +405,9 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
 
   // Open-Before-Ground: resolve high-overlap directory clues & 2-hop/3-hop frontier BEFORE Call-2 grounding (reserving 4 calls for post-Call-2).
   const preBudget = MAX_OPEN_POINTER_TOTAL - PRE_GROUNDING_RESERVED_OPENS;
+  const initialDeliveryId = typeof asPublicRecord(initialRecall)?.delivery_id === "string" ? String(asPublicRecord(initialRecall)!.delivery_id) : undefined;
   const preDirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
-  const preDirRefs = fillDirectoryRefs(plan.directoryLabels, preDirMenu, focusTokens, 4);
+  const preDirRefs = fillDirectoryRefs(plan.directoryLabels, preDirMenu, focusTokens, 4, initialDeliveryId);
   const preOpenedDirs = await openDirectoryRefsList(pointerAcq, preDirRefs, preDirMenu, 4, preBudget, openFullPointer);
   await expandTwoAndThreeHopFrontier(pointerAcq, preBudget, preOpenedDirs.responses.length, openFullPointer);
 

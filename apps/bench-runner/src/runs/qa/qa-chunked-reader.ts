@@ -457,7 +457,7 @@ export async function buildDistilledQaAnswerContext(input: {
   readonly question: string;
   readonly questionDate: string;
   readonly chat: QaChatFn;
-}): Promise<{ readonly context: string; readonly exposures: QaContextExposure[]; readonly clipped: boolean }> {
+}): Promise<{ readonly context: string; readonly exposures: QaContextExposure[]; readonly clipped: boolean; readonly calculationDisclosed: boolean }> {
   const extras = input.extras ?? {};
   if (extras.alreadyConverged === true) {
     return buildQaAnswerContextReceipt(input.delivered, { ...extras, questionDate: input.questionDate, maxChars: MAX_DISTILLED_CONTEXT_CHARS });
