@@ -1,23 +1,20 @@
 import {
   CallerQueryCoordinatesSchema, CallerTaskEvidenceRequestSchema,
   type CallerQueryCoordinates, type CallerTaskEvidenceRequest,
-  type ObservationIdentitySort, type TaskObjective
+  type ObservationIdentitySort, type PremiseGoal, type RealizationState, type TaskObjective
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import { convergeQaCandidates } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
-import {
-  buildPostMergePinnedExcerpts, collectCandidateSpanMenu, collectUnopenedDirectoryMenu,
-  compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin, surfaceTokenSet,
-  type UnopenedDirectoryMenuEntry
-} from "./qa-navigator-pack.js";
+import { buildPostMergePinnedExcerpts, compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin } from "./qa-navigator-pack.js";
 import {
   acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, planAdjacentFrontierContinuations,
   planDeterministicOpenPointers, recordOpenedPointerSlot, type OpenedSlotCoverage, type PublicQaAcquisitionStats
 } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
-import { buildTaskEvidenceProposals, MAX_TASK_EVIDENCE_OBSERVATION_STEPS, parseJsonLenient } from "./qa-task-evidence-proposals.js";
+import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet, type UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
+import { buildTaskEvidenceProposals, MAX_TASK_EVIDENCE_OBSERVATION_STEPS, mergeObservationProposals, parseJsonLenient } from "./qa-task-evidence-proposals.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
@@ -25,22 +22,32 @@ const MAX_BRIDGE_QUERIES = 6;
 const MAX_DIRECTORY_LABELS = 4;
 const MAX_FOLLOWUP_QUERIES = 2;
 const MAX_OPEN_POINTER_TOTAL = 32;
+const PRE_GROUNDING_RESERVED_OPENS = 4;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
 const CORPUS_DATE_SLACK_MS = 14 * 86_400_000;
+const DEFAULT_REALIZATION_STATES: readonly RealizationState[] = ["realized_current", "realized_historical"];
+const HYPOTHETICAL_REALIZATION_STATES: readonly RealizationState[] = ["realized_current", "realized_historical", "planned_or_hypothetical"];
 const COORDINATE_PLANNER_SYSTEM = [
   "Plan bounded public memory navigation for Question given Current date, Initial snippets, and Directory lines.",
   "Return ONE JSON object only with this exact schema:",
-  '{"question_time_intervals":[],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot"}',
-  "1. question_time_intervals: DEFAULT TO []. Emit [{\"start\":\"YYYY-MM-DD\",\"end\":\"YYYY-MM-DD\"}] ONLY when Question restricts a recent relative conversation window anchored to Current date (e.g. past N days/weeks/months, last week/month; widen by +-3 days). NEVER emit intervals for open-ended 'When/Where/How many...' questions or historical years/months recounted in later conversations.",
-  "2. bridge_queries (2..6 genuinely diverse queries, <=8 words each): Formulate distinct queries spanning separate factual facets, works/media used, concrete daily actions speakers actually utter, social/work roles, and indirect referents rather than near-duplicate rephrasings (omit metadata-only calendar month names).",
-  "3. directory_labels (0..4 labels like R25 or R06): Select Directory labels not yet in pool, or Initial snippet labels whose adjacent turns in the same session likely contain the missing detail.",
-  "4. evidence_conditions (0..2 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 short anchor words."
+  '{"question_time_intervals":[],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot","subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join","premise_descriptions":[string]}',
+  "1. question_time_intervals: DEFAULT TO []. Emit [{\"start\":\"YYYY-MM-DD\",\"end\":\"YYYY-MM-DD\"}] ONLY when Question restricts a recent relative window anchored to Current date (widen +-3 days); NEVER for open-ended When/Where/How-many or historical years.",
+  "2. bridge_queries (2..6 diverse <=8-word queries): Do NOT echo distractors or channels already covered in Initial snippets; probe complementary hypotheses, the queried person's own status/family/life when snippets show another speaker, and concrete venues/items/substitutes.",
+  "3. directory_labels (0..4 labels like R25): Select Directory labels not yet in pool, or Initial snippet labels needing adjacent turns.",
+  "4. evidence_conditions (0..2 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 exact anchor words.",
+  "5. subject_requirement: 'attributed_match' whenever Question asks about a specific person/speaker/user/possessor; 'any' only when ranging over all people.",
+  "6. include_hypothetical: true ONLY when Question asks about preferences, ideals, plans, goals, wishes, recommendations, or future intentions.",
+  "7. premise_mode & premise_descriptions: 'endpoint_delta' for time elapsed between two events [earlier, later]; 'same_referent_join' for one entity satisfying two joint predicates [pred1, pred2]; else 'none' with []."
 ].join("\n");
 
 export interface NavigationPlan {
   readonly status: "ok" | "fallback"; readonly queryCoordinates?: CallerQueryCoordinates;
   readonly bridgeQueries: readonly string[]; readonly directoryLabels: readonly string[];
   readonly objective: TaskObjective; readonly identitySort?: ObservationIdentitySort;
+  readonly subjectRequirement: "any" | "attributed_match";
+  readonly allowedRealizationStates: readonly RealizationState[];
+  readonly premiseGoals?: readonly PremiseGoal[];
+  readonly premiseDescriptions?: readonly string[];
 }
 export interface PublicQaNavigationStats extends PublicQaAcquisitionStats {
   readonly plannerStatus: "ok" | "fallback"; readonly bridgeRecallCalls: number;
@@ -60,6 +67,20 @@ export interface RunPublicQaNavigationInput {
   readonly runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
+/** Keeps `derived` evidence_conditions on follow-up/bridge queries by filtering anchors to exact substrings of `queryText`. */
+export function adaptCoordinatesForQuery(
+  coords: CallerQueryCoordinates | undefined, queryText: string
+): CallerQueryCoordinates | undefined {
+  if (coords === undefined || coords.evidence_conditions === undefined || coords.evidence_conditions.length === 0) return coords;
+  return {
+    ...coords,
+    evidence_conditions: coords.evidence_conditions.map((cond) => ({
+      ...cond,
+      anchors: cond.anchors.filter((anchor) => queryText.includes(anchor))
+    }))
+  };
+}
+
 function buildPublicRecallArgs(
   query: string, isoClock: string | undefined, maxResults: number,
   options?: Readonly<{ includeIssuedSpans?: boolean; queryCoordinates?: CallerQueryCoordinates; taskEvidence?: CallerTaskEvidenceRequest; responseView?: "passage" | "full" }>
@@ -68,7 +89,7 @@ function buildPublicRecallArgs(
     query,
     ...(isoClock === undefined || isoClock.length === 0 ? {} : { source_observed_at: isoClock }),
     max_results: maxResults, scope_class: "project", enumeration_policy: "native_query",
-    result_kind_view: "source_only", response_view: options?.responseView ?? "full",
+    result_kind_view: "source_only", response_view: options?.responseView ?? "passage",
     ...(options?.includeIssuedSpans === true ? { include_issued_spans: true } : {}),
     ...(options?.queryCoordinates === undefined ? {} : { query_coordinates: options.queryCoordinates }),
     ...(options?.taskEvidence === undefined ? {} : { task_evidence: options.taskEvidence }),
@@ -108,12 +129,19 @@ function collectObservedCorpusDayBounds(initialRecall: unknown): { readonly minM
   return dayMs.length === 0 ? undefined : { minMs: Math.min(...dayMs) - CORPUS_DATE_SLACK_MS, maxMs: Math.max(...dayMs) + CORPUS_DATE_SLACK_MS };
 }
 
+function fallbackNavigationPlan(): NavigationPlan {
+  return {
+    status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" },
+    subjectRequirement: "any", allowedRealizationStates: DEFAULT_REALIZATION_STATES
+  };
+}
+
 function parseNavigationPlan(
   raw: string, question: string, validLabels: ReadonlySet<string>,
   corpusBounds: { readonly minMs: number; readonly maxMs: number } | undefined
 ): NavigationPlan {
   const rec = parseJsonLenient(raw);
-  if (rec === undefined) return { status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" } };
+  if (rec === undefined) return fallbackNavigationPlan();
   const intervals = (Array.isArray(rec.question_time_intervals) ? rec.question_time_intervals : [])
     .map(asPublicRecord)
     .filter((iv): iv is Record<string, unknown> => {
@@ -125,8 +153,14 @@ function parseNavigationPlan(
     })
     .slice(0, 4).map((iv) => ({ start: String(iv.start), end: String(iv.end) }));
   const validConditions = (Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions : [])
-    .filter((cond) => CallerQueryCoordinatesSchema.safeParse({ evidence_conditions: [cond], evidence_relation: "derived" }).success)
-    .slice(0, 2);
+    .flatMap((rawCond) => {
+      const cond = asPublicRecord(rawCond);
+      if (cond === undefined) return [];
+      const anchors = (Array.isArray(cond.anchors) ? cond.anchors : [])
+        .filter((a): a is string => typeof a === "string" && a.length > 0 && question.includes(a)).slice(0, 8);
+      const parsedCond = CallerQueryCoordinatesSchema.safeParse({ evidence_conditions: [{ ...cond, anchors }], evidence_relation: "derived" });
+      return parsedCond.success ? [parsedCond.data.evidence_conditions![0]!] : [];
+    }).slice(0, 2);
   const coordCandidate = CallerQueryCoordinatesSchema.safeParse({
     ...(intervals.length > 0 ? { question_time: { intervals } } : {}),
     ...(validConditions.length > 0 ? { evidence_conditions: validConditions, evidence_relation: "derived" as const } : {})
@@ -150,15 +184,27 @@ function parseNavigationPlan(
     : sortRaw === "weekday_slot" ? { kind: "recurrence_slot", projection: "weekday" }
       : sortRaw === "activity_slot" ? { kind: "recurrence_slot", projection: "activity_slot" }
         : sortRaw === "entity" ? { kind: "entity" } : undefined;
+  const subjectRequirement = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
+  const allowedRealizationStates = rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES;
+  const premiseMode = rec.premise_mode;
+  const premiseGoals: PremiseGoal[] | undefined = premiseMode === "endpoint_delta"
+    ? [{ goal_id: "g1", endpoint_order: 0 }, { goal_id: "g2", endpoint_order: 1 }]
+    : premiseMode === "same_referent_join"
+      ? [{ goal_id: "g1", join_vars: ["referent"] }, { goal_id: "g2", join_vars: ["referent"] }]
+      : undefined;
+  const premiseDescriptions = premiseGoals === undefined || !Array.isArray(rec.premise_descriptions) ? undefined
+    : rec.premise_descriptions.filter((d): d is string => typeof d === "string" && d.trim().length > 0).map((d) => d.trim().slice(0, 200)).slice(0, 2);
   return {
     status: "ok",
     ...(coordCandidate.success && Object.keys(coordCandidate.data).length > 0 ? { queryCoordinates: coordCandidate.data } : {}),
-    bridgeQueries, directoryLabels, objective,
-    ...(identitySort === undefined ? {} : { identitySort })
+    bridgeQueries, directoryLabels, objective, subjectRequirement, allowedRealizationStates,
+    ...(identitySort === undefined ? {} : { identitySort }),
+    ...(premiseGoals === undefined ? {} : { premiseGoals }),
+    ...(premiseDescriptions === undefined || premiseDescriptions.length === 0 ? {} : { premiseDescriptions })
   };
 }
 
-/** Plans public coordinates, multi-hop bridge queries, and directory opens in 1 bounded LLM call. */
+/** Plans public coordinates, multi-hop bridge queries, and TaskContract in 1 bounded LLM call. */
 export async function planPublicRecallNavigation(
   input: Readonly<{ question: string; questionDate: string; initialRecall: unknown; chat: QaChatFn }>
 ): Promise<NavigationPlan> {
@@ -169,7 +215,7 @@ export async function planPublicRecallNavigation(
   const corpusBounds = collectObservedCorpusDayBounds(input.initialRecall);
   try {
     return parseNavigationPlan(await input.chat(COORDINATE_PLANNER_SYSTEM, formatPlannerInput(input.question, input.questionDate, input.initialRecall)), input.question, validLabels, corpusBounds);
-  } catch { return { status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" } }; }
+  } catch { return fallbackNavigationPlan(); }
 }
 
 interface HybridPointerAcquisitionState {
@@ -192,8 +238,7 @@ function mergeAcquisitionState(target: HybridPointerAcquisitionState, acq: Await
 
 async function acquireHybridPointers(input: Readonly<{
   question: string; initialRecall: unknown; directoryLabels: readonly string[];
-  bridgeQueries: readonly string[]; bridgeResponses: readonly unknown[];
-  openFullPointer: (args: Record<string, unknown>) => Promise<unknown>;
+  bridgeQueries: readonly string[]; bridgeResponses: readonly unknown[]; openFullPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }>): Promise<HybridPointerAcquisitionState> {
   const initialAcq = await acquirePublicQaPassages({
     question: input.question, initialRecall: input.initialRecall,
@@ -217,42 +262,67 @@ async function acquireHybridPointers(input: Readonly<{
   return state;
 }
 
-async function openPostBridgeDirectoriesAndFrontier(
+async function tryOpenTrackedPointer(
+  pointerAcq: HybridPointerAcquisitionState, args: Record<string, unknown>,
+  kind: "continue_incomplete" | "open_directory" | "expand_short_turn",
+  openFullPointer: (args: Record<string, unknown>) => Promise<unknown>, dest: unknown[] = pointerAcq.pointerResponses
+): Promise<unknown> {
+  pointerAcq.stats.openPointerAttempts += 1;
+  try {
+    const resp = await openFullPointer(args);
+    dest.push(resp); pointerAcq.stats.openPointerCalls += 1;
+    if (kind === "continue_incomplete") pointerAcq.stats.incompleteContinuations += 1;
+    else if (kind === "open_directory") pointerAcq.stats.directoryOpens += 1;
+    else pointerAcq.stats.shortTurnExpansions += 1;
+    recordOpenedPointerSlot(args, resp, pointerAcq.openedSlotKeys, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
+    return resp;
+  } catch { pointerAcq.stats.openPointerFailures += 1; return undefined; }
+}
+
+async function openDirectoryRefsList(
   pointerAcq: HybridPointerAcquisitionState, selectedDirRefs: readonly string[], dirMenu: readonly UnopenedDirectoryMenuEntry[],
-  followupRecalls: readonly Readonly<{ query: string; response: unknown }>[], openFullPointer: (args: Record<string, unknown>) => Promise<unknown>
-): Promise<ReadonlySet<string>> {
+  maxOpens: number, maxBudget: number, openFullPointer: (args: Record<string, unknown>) => Promise<unknown>
+): Promise<{ readonly rootIds: Set<string>; readonly responses: unknown[] }> {
   const dirByRef = new Map(dirMenu.map((d) => [d.ref, d]));
-  const postBridgeDirRootIds = new Set<string>(), prependedDirResponses: unknown[] = [];
-  const tryOpen = async (
-    args: Record<string, unknown>, kind: "continue_incomplete" | "open_directory" | "expand_short_turn", dest: unknown[] = pointerAcq.pointerResponses
-  ): Promise<unknown> => {
-    pointerAcq.stats.openPointerAttempts += 1;
-    try {
-      const resp = await openFullPointer(args);
-      dest.push(resp); pointerAcq.stats.openPointerCalls += 1;
-      if (kind === "continue_incomplete") pointerAcq.stats.incompleteContinuations += 1;
-      else if (kind === "open_directory") pointerAcq.stats.directoryOpens += 1;
-      else pointerAcq.stats.shortTurnExpansions += 1;
-      recordOpenedPointerSlot(args, resp, pointerAcq.openedSlotKeys, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
-      return resp;
-    } catch { pointerAcq.stats.openPointerFailures += 1; return undefined; }
-  };
-  const maxDirOpens = Math.min(3, MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts);
+  const rootIds = new Set<string>(), prepended: unknown[] = [];
   for (const ref of selectedDirRefs) {
-    if (prependedDirResponses.length >= maxDirOpens || pointerAcq.stats.openPointerAttempts >= MAX_OPEN_POINTER_TOTAL) break;
+    if (prepended.length >= maxOpens || pointerAcq.stats.openPointerAttempts >= maxBudget) break;
     const entry = dirByRef.get(ref);
     if (entry === undefined) continue;
-    const resp = await tryOpen({ delivery_id: entry.deliveryId, label: entry.label, byte_budget: 24_576, adjacent_turns: 2 }, "open_directory", prependedDirResponses);
+    const resp = await tryOpenTrackedPointer(pointerAcq, { delivery_id: entry.deliveryId, label: entry.label, byte_budget: 24_576, adjacent_turns: 2 }, "open_directory", openFullPointer, prepended);
     if (resp === undefined) continue;
     const rootId = pointerAcq.openedSlotRootIds.get(`${entry.deliveryId}:${entry.label}`) ??
       asPublicRecord(asPublicRecord(resp)?.target)?.root_id ?? asPublicRecord(collectOpenPointerRows(resp)[0]?.target)?.root_id;
-    if (typeof rootId === "string" && rootId.length > 0) postBridgeDirRootIds.add(rootId);
+    if (typeof rootId === "string" && rootId.length > 0) rootIds.add(rootId);
   }
-  if (prependedDirResponses.length > 0) pointerAcq.pointerResponses.unshift(...prependedDirResponses);
-  const seenFollowupKeys = new Set<string>();
-  const followupQueues = followupRecalls.map((fq) =>
-    planDeterministicOpenPointers(fq.response, fq.query, MAX_OPEN_POINTER_TOTAL, [], PREFER_ZERO_START_UNDER_BYTES)
-  );
+  if (prepended.length > 0) pointerAcq.pointerResponses.unshift(...prepended);
+  return { rootIds, responses: prepended };
+}
+
+async function expandTwoAndThreeHopFrontier(
+  pointerAcq: HybridPointerAcquisitionState, maxBudget: number, prependedCount: number,
+  openFullPointer: (args: Record<string, unknown>) => Promise<unknown>
+): Promise<void> {
+  const shiftedPriorityIndices = pointerAcq.initialShortTurnIndices.map((idx) => idx + prependedCount);
+  const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
+  const rem1 = maxBudget - pointerAcq.stats.openPointerAttempts, hop2Responses: unknown[] = [];
+  for (const frontierArgs of rem1 > 0 ? planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(6, rem1), shiftedPriorityIndices) : []) {
+    await tryOpenTrackedPointer(pointerAcq, frontierArgs, "expand_short_turn", openFullPointer, hop2Responses);
+  }
+  if (hop2Responses.length > 0) pointerAcq.pointerResponses.push(...hop2Responses);
+  const rem2 = maxBudget - pointerAcq.stats.openPointerAttempts;
+  const openedAfterHop2 = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
+  for (const hop3Args of hop2Responses.length > 0 && rem2 > 0 ? planAdjacentFrontierContinuations(hop2Responses, openedAfterHop2, Math.min(4, rem2)) : []) {
+    await tryOpenTrackedPointer(pointerAcq, hop3Args, "expand_short_turn", openFullPointer);
+  }
+}
+
+async function openFollowupPointers(
+  pointerAcq: HybridPointerAcquisitionState, followupRecalls: readonly Readonly<{ query: string; response: unknown }>[],
+  openFullPointer: (args: Record<string, unknown>) => Promise<unknown>
+): Promise<unknown[]> {
+  const seenFollowupKeys = new Set<string>(), openedResponses: unknown[] = [];
+  const followupQueues = followupRecalls.map((fq) => planDeterministicOpenPointers(fq.response, fq.query, MAX_OPEN_POINTER_TOTAL, [], PREFER_ZERO_START_UNDER_BYTES));
   const cursors = followupQueues.map(() => 0);
   for (let used = 0, progressed = true; used < MAX_FOLLOWUP_QUERIES && progressed;) {
     progressed = false;
@@ -268,37 +338,33 @@ async function openPostBridgeDirectoriesAndFrontier(
         const callKey = `${d}\0${l}\0${String(step.args.start_offset ?? "")}`;
         if (seenFollowupKeys.has(callKey)) continue;
         seenFollowupKeys.add(callKey);
-        used += 1; progressed = true; await tryOpen(step.args, step.kind); break;
+        const resp = await tryOpenTrackedPointer(pointerAcq, step.args, step.kind, openFullPointer);
+        if (resp !== undefined) openedResponses.push(resp);
+        used += 1; progressed = true; break;
       }
     }
   }
-  const shiftedPriorityIndices = pointerAcq.initialShortTurnIndices.map((idx) => idx + prependedDirResponses.length);
-  const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
-  const remFrontier = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts, hop2Responses: unknown[] = [];
-  for (const frontierArgs of remFrontier > 0 ? planAdjacentFrontierContinuations(pointerAcq.pointerResponses, openedRootIds, Math.min(6, remFrontier), shiftedPriorityIndices) : []) {
-    await tryOpen(frontierArgs, "expand_short_turn", hop2Responses);
-  }
-  if (hop2Responses.length > 0) pointerAcq.pointerResponses.push(...hop2Responses);
-  const remFrontier2 = MAX_OPEN_POINTER_TOTAL - pointerAcq.stats.openPointerAttempts;
-  const openedAfterHop2 = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
-  for (const hop3Args of hop2Responses.length > 0 && remFrontier2 > 0 ? planAdjacentFrontierContinuations(hop2Responses, openedAfterHop2, Math.min(4, remFrontier2)) : []) {
-    await tryOpen(hop3Args, "expand_short_turn");
-  }
-  return postBridgeDirRootIds;
+  return openedResponses;
 }
 
 function fillDirectoryRefs(
-  chosen: readonly string[], menuEntries: readonly UnopenedDirectoryMenuEntry[], focus: ReadonlySet<string>
+  chosen: readonly string[], menuEntries: readonly UnopenedDirectoryMenuEntry[], focus: ReadonlySet<string>, maxFill = 3
 ): readonly string[] {
-  if (chosen.length >= 3 || menuEntries.length === 0) return chosen;
-  const seen = new Set(chosen);
+  const byRef = new Set(menuEntries.map((d) => d.ref));
+  const resolvedChosen: string[] = [];
+  const seen = new Set<string>();
+  for (const item of chosen) {
+    const match = byRef.has(item) ? item : menuEntries.find((d) => d.label === item)?.ref;
+    if (match !== undefined && !seen.has(match)) { seen.add(match); resolvedChosen.push(match); }
+  }
+  if (resolvedChosen.length >= maxFill || menuEntries.length === 0) return resolvedChosen;
   const ranked = menuEntries.map((d, idx) => {
     if (seen.has(d.ref)) return { ref: d.ref, overlap: 0, idx };
     let overlap = 0;
     for (const tok of surfaceTokenSet(d.line)) if (focus.has(tok)) overlap += 1;
     return { ref: d.ref, overlap, idx };
   }).filter((x) => x.overlap >= 2).sort((a, b) => b.overlap - a.overlap || a.idx - b.idx);
-  return [...chosen, ...ranked.slice(0, 3 - chosen.length).map((x) => x.ref)];
+  return [...resolvedChosen, ...ranked.slice(0, maxFill - resolvedChosen.length).map((x) => x.ref)];
 }
 
 function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, openedSlotRootIds: ReadonlyMap<string, string>): ReadonlySet<string> {
@@ -315,40 +381,79 @@ function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, openedSlo
   return keys;
 }
 
-/** Executes the bounded 2-call public navigation, hybrid pointer expansion, and server-bound proposal loop. */
+/** Executes bounded public navigation with open-before-ground ordering, full TaskContract, and server-bound proposals. */
 export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): Promise<PublicQaNavigationResult> {
   const initialRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, { includeIssuedSpans: true }));
   const plan = await planPublicRecallNavigation({ question: input.question, questionDate: input.questionDate, initialRecall, chat: input.chat });
   const queryCoordinates = plan.queryCoordinates;
   const bridgeQueries = plan.bridgeQueries.length > 0 ? plan.bridgeQueries : queryCoordinates !== undefined ? [input.question] : [];
   const bridgeResponses: unknown[] = [];
-  for (const bq of bridgeQueries) bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 24, { includeIssuedSpans: true, ...(queryCoordinates === undefined ? {} : { queryCoordinates }) })));
+  for (const bq of bridgeQueries) {
+    const coords = adaptCoordinatesForQuery(queryCoordinates, bq);
+    bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) })));
+  }
   const openFullPointer = async (args: Record<string, unknown>) => input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
   const pointerAcq = await acquireHybridPointers({ question: input.question, initialRecall, directoryLabels: plan.directoryLabels, bridgeQueries, bridgeResponses, openFullPointer });
   const focusTokens = surfaceTokenSet([input.question, ...bridgeQueries].join(" "));
+
+  // Open-Before-Ground: resolve high-overlap directory clues & 2-hop/3-hop frontier BEFORE Call-2 grounding (reserving 4 calls for post-Call-2).
+  const preBudget = MAX_OPEN_POINTER_TOTAL - PRE_GROUNDING_RESERVED_OPENS;
+  const preDirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
+  const preDirRefs = fillDirectoryRefs(plan.directoryLabels, preDirMenu, focusTokens, 4);
+  const preOpenedDirs = await openDirectoryRefsList(pointerAcq, preDirRefs, preDirMenu, 4, preBudget, openFullPointer);
+  await expandTwoAndThreeHopFrontier(pointerAcq, preBudget, preOpenedDirs.responses.length, openFullPointer);
+
   const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens);
   const dirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
-  const proposed = await buildTaskEvidenceProposals({
-    question: input.question, questionDate: input.questionDate, objective: plan.objective,
+  const proposalContractOpts = {
+    objective: plan.objective, subjectRequirement: plan.subjectRequirement, allowedRealizationStates: plan.allowedRealizationStates,
     ...(plan.identitySort === undefined ? {} : { identitySort: plan.identitySort }),
+    ...(plan.premiseGoals === undefined ? {} : { premiseGoals: plan.premiseGoals }),
+    ...(plan.premiseDescriptions === undefined ? {} : { premiseDescriptions: plan.premiseDescriptions })
+  };
+  const proposed = await buildTaskEvidenceProposals({
+    question: input.question, questionDate: input.questionDate, ...proposalContractOpts,
     priorQueries: [input.question, ...bridgeQueries], menu, dirMenu, chat: input.chat
   });
+
   const followupRecalls: Array<{ readonly query: string; readonly response: unknown }> = [];
   for (const fq of proposed.followupQueries) {
-    const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, { includeIssuedSpans: true, ...(queryCoordinates === undefined ? {} : { queryCoordinates }) }));
+    const coords = adaptCoordinatesForQuery(queryCoordinates, fq);
+    const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) }));
     bridgeResponses.push(resp); followupRecalls.push({ query: fq, response: resp });
   }
-  const selectedDirRefs = fillDirectoryRefs(proposed.directoryRefs, dirMenu, focusTokens);
-  const postBridgeDirRootIds = await openPostBridgeDirectoriesAndFrontier(pointerAcq, selectedDirRefs, dirMenu, followupRecalls, openFullPointer);
-  const finalRecallOpts = { responseView: "passage" as const, ...(queryCoordinates === undefined ? {} : { queryCoordinates }) };
-  let effectiveTaskEvidence = proposed.request, finalRecall: unknown;
+  const postOpenedDirs = await openDirectoryRefsList(pointerAcq, proposed.directoryRefs, dirMenu, 3, MAX_OPEN_POINTER_TOTAL, openFullPointer);
+  const followupPtrResponses = await openFollowupPointers(pointerAcq, followupRecalls, openFullPointer);
+  let effectiveTaskEvidence = proposed.request;
+  let offeredSpanCount = menu.length;
+  if (followupRecalls.length > 0 || postOpenedDirs.responses.length > 0 || followupPtrResponses.length > 0) {
+    const priorSpanIds = new Set(menu.map((m) => m.spanId));
+    const newMenu = collectCandidateSpanMenu(followupRecalls.map((f) => f.response), [...postOpenedDirs.responses, ...followupPtrResponses], focusTokens)
+      .filter((m) => !priorSpanIds.has(m.spanId))
+      .map((m, idx) => ({ ...m, ref: `C${String(idx + 1).padStart(2, "0")}` }));
+    if (newMenu.length > 0) {
+      offeredSpanCount += newMenu.length;
+      const incremental = await buildTaskEvidenceProposals({
+        question: input.question, questionDate: input.questionDate, ...proposalContractOpts,
+        priorQueries: [input.question, ...bridgeQueries, ...proposed.followupQueries], menu: newMenu, dirMenu: [], chat: input.chat
+      });
+      const merged = mergeObservationProposals(proposed.request.observation_proposals ?? [], incremental.request.observation_proposals ?? []);
+      if (merged.length > 0) {
+        effectiveTaskEvidence = CallerTaskEvidenceRequestSchema.parse({ ...proposed.request, observation_proposals: merged });
+      }
+    }
+  }
+
+  const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
+  const finalRecallOpts = { responseView: "passage" as const, ...(finalCoords === undefined ? {} : { queryCoordinates: finalCoords }) };
+  let finalRecall: unknown;
   try {
     finalRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...finalRecallOpts, taskEvidence: effectiveTaskEvidence }));
   } catch {
     effectiveTaskEvidence = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: proposed.request.contract });
     finalRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...finalRecallOpts, taskEvidence: effectiveTaskEvidence }));
   }
-  const admittedRootIds = new Set([...collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds), ...postBridgeDirRootIds]);
+  const admittedRootIds = new Set([...collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds), ...preOpenedDirs.rootIds, ...postOpenedDirs.rootIds]);
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds, openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,
@@ -360,9 +465,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
     : { candidates: packed.passages, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
   const rawDistilledPassages = converged.mapInvoked ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages, converged.matchedQuotes) : [...packed.passages];
-  const distilledPassages = converged.mapInvoked
-    ? compactPostMapDistilledPassages(rawDistilledPassages, packed.tierByObjectId, converged.matchedQuotes)
-    : rawDistilledPassages;
+  const distilledPassages = converged.mapInvoked ? compactPostMapDistilledPassages(rawDistilledPassages, packed.tierByObjectId, converged.matchedQuotes) : rawDistilledPassages;
   if (converged.mapInvoked && totalPackedChars <= 22_000) {
     const seenOrigins = new Set<QaDeliveredCandidate>(distilledPassages.map(resolveCandidateOrigin));
     let chars = distilledPassages.reduce((s, p) => s + p.content.length, 0);
@@ -381,7 +484,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     pinnedObjectIds: packed.pinnedObjectIds, mapInvoked: converged.mapInvoked,
     stats: {
       ...pointerAcq.stats, plannerStatus: plan.status, bridgeRecallCalls: bridgeResponses.length,
-      issuedSpansOffered: menu.length, admittedProposalsSent: effectiveTaskEvidence.observation_proposals?.length ?? 0,
+      issuedSpansOffered: offeredSpanCount, admittedProposalsSent: effectiveTaskEvidence.observation_proposals?.length ?? 0,
       proposalStatus: proposed.status
     }
   };
