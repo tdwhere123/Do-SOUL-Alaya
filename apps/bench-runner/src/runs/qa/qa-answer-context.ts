@@ -460,10 +460,22 @@ export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContext
   return { ...(memberIndex === undefined ? {} : { memberIndex }), ...(calculation === undefined ? {} : { calculation }) };
 }
 
-/** Exposes Core's public calculation disclosure strictly under verified closed scope (`exhausted_under_contract`). */
+/** Exposes Core's verified calculation under closed scope, or payload-relative grounded synthesis under open scope. */
 export function selectReaderCalculationDisclosure(
   recallResult: unknown
 ): QaPublicCalculationDisclosure | undefined {
   const base = publicRecallReaderExtras(recallResult).calculation;
-  return base?.scope_status === "exhausted_under_contract" ? base : undefined;
+  if (base === undefined) return undefined;
+  if (base.scope_status === "exhausted_under_contract") return base;
+  if (base.scope_status !== "open") return undefined;
+  const syn = asRecord(base.evidence_synthesis);
+  const hasGrounded =
+    syn?.has_any_non_disqualified_evidence === true ||
+    (Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0);
+  if (!hasGrounded) return undefined;
+  return {
+    ...base,
+    scope_status: "open",
+    ...(base.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {})
+  };
 }

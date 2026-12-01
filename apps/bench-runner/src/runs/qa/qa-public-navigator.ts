@@ -1,6 +1,6 @@
 import {
-  CallerObservationProposalSchema, CallerQueryCoordinatesSchema, CallerTaskEvidenceRequestSchema,
-  type CallerObservationProposal, type CallerQueryCoordinates, type CallerTaskEvidenceRequest,
+  CallerQueryCoordinatesSchema, CallerTaskEvidenceRequestSchema,
+  type CallerQueryCoordinates, type CallerTaskEvidenceRequest,
   type ObservationIdentitySort, type TaskObjective
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
@@ -9,7 +9,7 @@ import type { QaDeliveredCandidate } from "./qa-harness.js";
 import {
   buildPostMergePinnedExcerpts, collectCandidateSpanMenu, collectUnopenedDirectoryMenu,
   compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin, surfaceTokenSet,
-  type CandidateSpanMenuEntry, type UnopenedDirectoryMenuEntry
+  type UnopenedDirectoryMenuEntry
 } from "./qa-navigator-pack.js";
 import {
   acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, planAdjacentFrontierContinuations,
@@ -17,12 +17,10 @@ import {
 } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
+import { buildTaskEvidenceProposals, MAX_TASK_EVIDENCE_OBSERVATION_STEPS, parseJsonLenient } from "./qa-task-evidence-proposals.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
-const DIRECTORY_REF_RE = /^D\d{2,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
-const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
-const MAX_TASK_EVIDENCE_OBSERVATION_STEPS = 4;
 const MAX_BRIDGE_QUERIES = 6;
 const MAX_DIRECTORY_LABELS = 4;
 const MAX_FOLLOWUP_QUERIES = 2;
@@ -37,12 +35,6 @@ const COORDINATE_PLANNER_SYSTEM = [
   "2. bridge_queries (2..6 genuinely diverse queries, <=8 words each): Formulate distinct queries spanning separate factual facets, works/media used, concrete daily actions speakers actually utter, social/work roles, and indirect referents rather than near-duplicate rephrasings (omit metadata-only calendar month names).",
   "3. directory_labels (0..4 labels like R25 or R06): Select Directory labels not yet in pool, or Initial snippet labels whose adjacent turns in the same session likely contain the missing detail.",
   "4. evidence_conditions (0..2 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 short anchor words."
-].join("\n");
-const PROPOSAL_GROUNDING_SYSTEM = [
-  "Select unopened directory refs [D01..Dm] and optional followup_queries when needed, plus candidate span handles [C01..Ck] relevant to Question.",
-  "Return ONE JSON object only:",
-  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","entity_slug":string}]}',
-  "Select 1..4 D<m> refs in directory_refs from Unopened directory lines whenever they show additional concrete instances, items/dishes/works, events, places, or status clues not already covered in Candidate spans ([] only when none apply). Emit followup_queries (0..2 concise <=8-word queries, distinct from prior queries, or []) ONLY when Candidate spans reveal an unresolved intermediate referent, work, organization, event, or alias needed elsewhere. Include up to 12 refs present in Candidate spans in observations (subject_match='false' when only another speaker; realization_state='planned_or_hypothetical' for unexecuted plans; lowercase alphanumeric entity_slug when clear, else empty string)."
 ].join("\n");
 
 export interface NavigationPlan {
@@ -68,24 +60,9 @@ export interface RunPublicQaNavigationInput {
   readonly runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
-function parseJsonLenient(raw: string): Record<string, unknown> | undefined {
-  const trimmed = raw.trim();
-  const start = trimmed.indexOf("{"), end = trimmed.lastIndexOf("}");
-  for (const cand of start >= 0 && end > start ? [trimmed, trimmed.slice(start, end + 1)] : [trimmed]) {
-    try {
-      const rec = asPublicRecord(JSON.parse(cand));
-      if (rec !== undefined) return rec;
-    } catch { continue; }
-  }
-  return undefined;
-}
-
 function buildPublicRecallArgs(
   query: string, isoClock: string | undefined, maxResults: number,
-  options?: Readonly<{
-    includeIssuedSpans?: boolean; queryCoordinates?: CallerQueryCoordinates;
-    taskEvidence?: CallerTaskEvidenceRequest; responseView?: "passage" | "full";
-  }>
+  options?: Readonly<{ includeIssuedSpans?: boolean; queryCoordinates?: CallerQueryCoordinates; taskEvidence?: CallerTaskEvidenceRequest; responseView?: "passage" | "full" }>
 ): Record<string, unknown> {
   return {
     query,
@@ -132,9 +109,7 @@ function collectObservedCorpusDayBounds(initialRecall: unknown): { readonly minM
 }
 
 function parseNavigationPlan(
-  raw: string,
-  question: string,
-  validLabels: ReadonlySet<string>,
+  raw: string, question: string, validLabels: ReadonlySet<string>,
   corpusBounds: { readonly minMs: number; readonly maxMs: number } | undefined
 ): NavigationPlan {
   const rec = parseJsonLenient(raw);
@@ -149,10 +124,12 @@ function parseNavigationPlan(
       return eMs >= corpusBounds.minMs && sMs <= corpusBounds.maxMs;
     })
     .slice(0, 4).map((iv) => ({ start: String(iv.start), end: String(iv.end) }));
-  const rawConditions = Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions.slice(0, 2) : [];
+  const validConditions = (Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions : [])
+    .filter((cond) => CallerQueryCoordinatesSchema.safeParse({ evidence_conditions: [cond], evidence_relation: "derived" }).success)
+    .slice(0, 2);
   const coordCandidate = CallerQueryCoordinatesSchema.safeParse({
     ...(intervals.length > 0 ? { question_time: { intervals } } : {}),
-    ...(rawConditions.length > 0 ? { evidence_conditions: rawConditions, evidence_relation: "derived" as const } : {})
+    ...(validConditions.length > 0 ? { evidence_conditions: validConditions, evidence_relation: "derived" as const } : {})
   });
   const seenQ = new Set<string>([question.trim().toLowerCase()]);
   const bridgeQueries: string[] = [];
@@ -182,105 +159,23 @@ function parseNavigationPlan(
 }
 
 /** Plans public coordinates, multi-hop bridge queries, and directory opens in 1 bounded LLM call. */
-export async function planPublicRecallNavigation(input: Readonly<{
-  question: string; questionDate: string; initialRecall: unknown; chat: QaChatFn;
-}>): Promise<NavigationPlan> {
+export async function planPublicRecallNavigation(
+  input: Readonly<{ question: string; questionDate: string; initialRecall: unknown; chat: QaChatFn }>
+): Promise<NavigationPlan> {
   const validLabels = new Set<string>([
     ...collectDirectoryRows(input.initialRecall).filter((r) => r.in_pool !== true && typeof r.label === "string").map((r) => String(r.label)),
     ...collectPublicRecallRows(input.initialRecall).map((r, i) => typeof r.label === "string" ? r.label : `R${String(i + 1).padStart(2, "0")}`)
   ]);
   const corpusBounds = collectObservedCorpusDayBounds(input.initialRecall);
   try {
-    return parseNavigationPlan(
-      await input.chat(COORDINATE_PLANNER_SYSTEM, formatPlannerInput(input.question, input.questionDate, input.initialRecall)),
-      input.question, validLabels, corpusBounds
-    );
-  } catch {
-    return { status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" } };
-  }
-}
-
-async function buildTaskEvidenceProposals(input: Readonly<{
-  question: string; questionDate: string; plan: NavigationPlan; priorQueries: readonly string[];
-  menu: readonly CandidateSpanMenuEntry[]; dirMenu: readonly UnopenedDirectoryMenuEntry[]; chat: QaChatFn;
-}>): Promise<{
-  readonly request: CallerTaskEvidenceRequest; readonly status: "ok" | "empty" | "fallback";
-  readonly count: number; readonly directoryRefs: readonly string[]; readonly followupQueries: readonly string[];
-}> {
-  const baseContract = { objective: input.plan.objective, ...(input.plan.identitySort === undefined ? {} : { identity_sort: input.plan.identitySort }) };
-  const fallback = (status: "empty" | "fallback") => ({
-    request: CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: baseContract }),
-    status, count: 0, directoryRefs: [] as readonly string[], followupQueries: [] as readonly string[]
-  });
-  if (input.menu.length === 0 && input.dirMenu.length === 0) return fallback("empty");
-  const byRef = new Map(input.menu.map((m) => [m.ref, m])), dirByRef = new Map(input.dirMenu.map((d) => [d.ref, d]));
-  const menuText = input.menu.length > 0 ? input.menu.map((m) => `[${m.ref}] "${m.text.replace(/\s+/gu, " ").trim()}"`).join("\n") : "(none)";
-  const dirSection = input.dirMenu.length > 0
-    ? `\n\nUnopened directory lines:\n${input.dirMenu.map((d) => `[${d.ref}${d.date ? ` | date=${d.date}` : ""}] ${d.line.replace(/\s+/gu, " ").trim().slice(0, 200)}`).join("\n")}` : "";
-  try {
-    const raw = await input.chat(PROPOSAL_GROUNDING_SYSTEM, `Current date: ${input.questionDate}\nQuestion: ${input.question}\n\nCandidate spans:\n${menuText}${dirSection}`);
-    const parsed = parseJsonLenient(raw);
-    if (parsed === undefined || (!Array.isArray(parsed.observations) && !Array.isArray(parsed.directory_refs) && !Array.isArray(parsed.followup_queries))) {
-      return fallback("fallback");
-    }
-    const proposals: CallerObservationProposal[] = [], seenRefs = new Set<string>();
-    for (const rawObs of Array.isArray(parsed.observations) ? parsed.observations.slice(0, 12) : []) {
-      const obs = asPublicRecord(rawObs);
-      const ref = typeof obs?.ref === "string" ? obs.ref.trim().toUpperCase() : "";
-      const target = byRef.get(ref);
-      if (target === undefined || seenRefs.has(ref)) continue;
-      seenRefs.add(ref);
-      const subj = obs?.subject_match === "false" || obs?.subject_match === "unknown" ? obs.subject_match : "true";
-      const cat = obs?.category_match === "false" || obs?.category_match === "unknown" ? obs.category_match : "true";
-      const real = obs?.realization_state === "realized_historical" || obs?.realization_state === "planned_or_hypothetical" || obs?.realization_state === "unknown"
-        ? obs.realization_state : "realized_current";
-      const slug = typeof obs?.entity_slug === "string" && ENTITY_SLUG_RE.test(obs.entity_slug.trim()) ? obs.entity_slug.trim() : undefined;
-      const cand = CallerObservationProposalSchema.safeParse({
-        observation_id: `prop-${proposals.length + 1}`, mention_span_id: target.spanId, exposure_start_byte: target.startByte, exposure_end_byte: target.endByte,
-        ...(target.deliveryId !== undefined && target.label !== undefined ? { delivery_id: target.deliveryId, label: target.label } : { source_target: target.sourceTarget }),
-        subject_match: subj, category_match: cat, realization_state: real, ...(slug === undefined ? {} : { canonical_key: slug, bindings: { entity: slug } })
-      });
-      if (cand.success) proposals.push(cand.data);
-    }
-    const directoryRefs: string[] = [], seenDirRefs = new Set<string>();
-    for (const rawRef of Array.isArray(parsed.directory_refs) ? parsed.directory_refs : []) {
-      if (typeof rawRef !== "string") continue;
-      const ref = rawRef.trim().toUpperCase();
-      if (!DIRECTORY_REF_RE.test(ref) || !dirByRef.has(ref) || seenDirRefs.has(ref)) continue;
-      seenDirRefs.add(ref);
-      directoryRefs.push(ref);
-      if (directoryRefs.length >= MAX_DIRECTORY_LABELS) break;
-    }
-    const seenQueries = new Set(input.priorQueries.map((q) => q.trim().toLowerCase()));
-    const followupQueries: string[] = [];
-    for (const item of Array.isArray(parsed.followup_queries) ? parsed.followup_queries : []) {
-      if (typeof item !== "string") continue;
-      const cleaned = item.trim().slice(0, 160);
-      if (cleaned.length < 2 || seenQueries.has(cleaned.toLowerCase())) continue;
-      seenQueries.add(cleaned.toLowerCase());
-      followupQueries.push(cleaned);
-      if (followupQueries.length >= MAX_FOLLOWUP_QUERIES) break;
-    }
-    return {
-      request: CallerTaskEvidenceRequestSchema.parse({
-        mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: baseContract,
-        ...(proposals.length === 0 ? {} : { observation_proposals: proposals })
-      }),
-      status: proposals.length > 0 ? "ok" : "empty", count: proposals.length, directoryRefs, followupQueries
-    };
-  } catch { return fallback("fallback"); }
+    return parseNavigationPlan(await input.chat(COORDINATE_PLANNER_SYSTEM, formatPlannerInput(input.question, input.questionDate, input.initialRecall)), input.question, validLabels, corpusBounds);
+  } catch { return { status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" } }; }
 }
 
 interface HybridPointerAcquisitionState {
-  readonly pointerResponses: unknown[];
-  readonly initialShortTurnIndices: number[];
-  readonly stats: {
-    openPointerAttempts: number; openPointerCalls: number; openPointerFailures: number;
-    incompleteContinuations: number; directoryOpens: number; shortTurnExpansions: number;
-  };
-  readonly openedSlotKeys: Set<string>;
-  readonly openedSlotRootIds: Map<string, string>;
-  readonly openedSlotCoverage: Map<string, OpenedSlotCoverage>;
+  readonly pointerResponses: unknown[]; readonly initialShortTurnIndices: number[];
+  readonly stats: { openPointerAttempts: number; openPointerCalls: number; openPointerFailures: number; incompleteContinuations: number; directoryOpens: number; shortTurnExpansions: number };
+  readonly openedSlotKeys: Set<string>; readonly openedSlotRootIds: Map<string, string>; readonly openedSlotCoverage: Map<string, OpenedSlotCoverage>;
 }
 
 function mergeAcquisitionState(target: HybridPointerAcquisitionState, acq: Awaited<ReturnType<typeof acquirePublicQaPassages>>): void {
@@ -290,12 +185,9 @@ function mergeAcquisitionState(target: HybridPointerAcquisitionState, acq: Await
   const baseOffset = target.pointerResponses.length;
   for (const idx of acq.shortTurnResponseIndices ?? []) target.initialShortTurnIndices.push(baseOffset + idx);
   target.pointerResponses.push(...acq.pointerResponses);
-  target.stats.openPointerAttempts += acq.stats.openPointerAttempts;
-  target.stats.openPointerCalls += acq.stats.openPointerCalls;
-  target.stats.openPointerFailures += acq.stats.openPointerFailures;
-  target.stats.incompleteContinuations += acq.stats.incompleteContinuations;
-  target.stats.directoryOpens += acq.stats.directoryOpens;
-  target.stats.shortTurnExpansions += acq.stats.shortTurnExpansions;
+  for (const key of ["openPointerAttempts", "openPointerCalls", "openPointerFailures", "incompleteContinuations", "directoryOpens", "shortTurnExpansions"] as const) {
+    target.stats[key] += acq.stats[key];
+  }
 }
 
 async function acquireHybridPointers(input: Readonly<{
@@ -427,24 +319,28 @@ function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, openedSlo
 export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): Promise<PublicQaNavigationResult> {
   const initialRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, { includeIssuedSpans: true }));
   const plan = await planPublicRecallNavigation({ question: input.question, questionDate: input.questionDate, initialRecall, chat: input.chat });
-  const timeOnlyCoords = plan.queryCoordinates?.question_time !== undefined ? { question_time: plan.queryCoordinates.question_time } : undefined;
-  const bridgeQueries = plan.bridgeQueries.length > 0 ? plan.bridgeQueries : timeOnlyCoords !== undefined ? [input.question] : [];
+  const queryCoordinates = plan.queryCoordinates;
+  const bridgeQueries = plan.bridgeQueries.length > 0 ? plan.bridgeQueries : queryCoordinates !== undefined ? [input.question] : [];
   const bridgeResponses: unknown[] = [];
-  for (const bq of bridgeQueries) bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 24, { includeIssuedSpans: true, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords }) })));
+  for (const bq of bridgeQueries) bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 24, { includeIssuedSpans: true, ...(queryCoordinates === undefined ? {} : { queryCoordinates }) })));
   const openFullPointer = async (args: Record<string, unknown>) => input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
   const pointerAcq = await acquireHybridPointers({ question: input.question, initialRecall, directoryLabels: plan.directoryLabels, bridgeQueries, bridgeResponses, openFullPointer });
   const focusTokens = surfaceTokenSet([input.question, ...bridgeQueries].join(" "));
   const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens);
   const dirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
-  const proposed = await buildTaskEvidenceProposals({ question: input.question, questionDate: input.questionDate, plan, priorQueries: [input.question, ...bridgeQueries], menu, dirMenu, chat: input.chat });
+  const proposed = await buildTaskEvidenceProposals({
+    question: input.question, questionDate: input.questionDate, objective: plan.objective,
+    ...(plan.identitySort === undefined ? {} : { identitySort: plan.identitySort }),
+    priorQueries: [input.question, ...bridgeQueries], menu, dirMenu, chat: input.chat
+  });
   const followupRecalls: Array<{ readonly query: string; readonly response: unknown }> = [];
   for (const fq of proposed.followupQueries) {
-    const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, { includeIssuedSpans: true, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords }) }));
+    const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, { includeIssuedSpans: true, ...(queryCoordinates === undefined ? {} : { queryCoordinates }) }));
     bridgeResponses.push(resp); followupRecalls.push({ query: fq, response: resp });
   }
   const selectedDirRefs = fillDirectoryRefs(proposed.directoryRefs, dirMenu, focusTokens);
   const postBridgeDirRootIds = await openPostBridgeDirectoriesAndFrontier(pointerAcq, selectedDirRefs, dirMenu, followupRecalls, openFullPointer);
-  const finalRecallOpts = { responseView: "full" as const, ...(timeOnlyCoords === undefined ? {} : { queryCoordinates: timeOnlyCoords }) };
+  const finalRecallOpts = { responseView: "passage" as const, ...(queryCoordinates === undefined ? {} : { queryCoordinates }) };
   let effectiveTaskEvidence = proposed.request, finalRecall: unknown;
   try {
     finalRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...finalRecallOpts, taskEvidence: effectiveTaskEvidence }));
@@ -459,7 +355,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }), maxPackedPassages: 84
   });
   const totalPackedChars = packed.passages.reduce((sum, item) => sum + item.content.length, 0);
-  const shouldRunMap = packed.passages.length > 54 || totalPackedChars > 22_000;
+  const shouldRunMap = packed.passages.length > 24 || totalPackedChars > 12_000;
   const converged = shouldRunMap
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
     : { candidates: packed.passages, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };

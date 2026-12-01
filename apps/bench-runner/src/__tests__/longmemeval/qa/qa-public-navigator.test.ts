@@ -268,16 +268,18 @@ describe("qa-public-navigator", () => {
     expect(recallArgs.filter((c) => c.task_evidence === undefined).every((c) =>
       c.response_view === "full" && c.max_results === 24 && c.include_issued_spans === true
     )).toBe(true);
+    const expectedCoords = {
+      question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] },
+      evidence_conditions: [{ statement: "Caroline named her home country", speaker: "user", anchors: ["home country"] }],
+      evidence_relation: "derived"
+    };
     const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
-    expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeUndefined();
-    expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.question_time).toEqual({
-      intervals: [{ start: "2023-06-01", end: "2023-06-30" }]
-    });
+    expect(bridgeArgs?.query_coordinates).toEqual(expectedCoords);
     expect(recallArgs.filter((c) => c.task_evidence !== undefined)).toEqual([
       expect.objectContaining({
-        response_view: "full",
+        response_view: "passage",
         max_results: 20,
-        query_coordinates: { question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] } },
+        query_coordinates: expectedCoords,
         task_evidence: expect.objectContaining({ max_observation_steps: 4 })
       })
     ]);
@@ -337,7 +339,7 @@ describe("qa-public-navigator", () => {
 
     expect(recallCalls.every((c) => c.query_coordinates === undefined)).toBe(true);
     expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "full")).toBe(true);
-    expect(recallCalls.some((c) => c.response_view === "full" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
+    expect(recallCalls.some((c) => c.response_view === "passage" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
     expect(nav.mapInvoked).toBe(false);
     expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(9);
     expect(nav.distilledPassages.length).toBeLessThanOrEqual(12);
@@ -1221,7 +1223,11 @@ describe("qa-public-navigator", () => {
       "Atlas venue city"
     ]);
     for (const c of recallCalls.filter((x) => x.query !== "When is my Atlas deadline?")) {
-      expect((c.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeUndefined();
+      expect(c.query_coordinates).toEqual({
+        question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-15" }] },
+        evidence_conditions: [{ statement: "User named work title", speaker: "user", anchors: ["title"] }],
+        evidence_relation: "derived"
+      });
     }
     expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({
       delivery_id: "del-f1",
@@ -1456,7 +1462,7 @@ describe("qa-public-navigator", () => {
     ]);
   });
 
-  it("uses directory-first Call-2 schema, deterministically fills >=2-overlap D<m> refs, and skips Map when totalPackedChars <= 22_000", async () => {
+  it("uses directory-first Call-2 schema, deterministically fills >=2-overlap D<m> refs, and skips Map when <=24 passages and <=12_000 chars", async () => {
     const digestA = `sha256:${"a".repeat(64)}`;
     let call2System = "";
     const openedDirs: string[] = [];
@@ -1492,7 +1498,7 @@ describe("qa-public-navigator", () => {
       }
       return {
         response_view: "full", delivery_id: args.task_evidence ? "del-final-e" : "del-wave-e",
-        items: Array.from({ length: 18 }, (_, i) => makeSmallItem(i + 1, `User: Ceramic pottery kiln glaze note #${i + 1}.`)),
+        items: Array.from({ length: 12 }, (_, i) => makeSmallItem(i + 1, `User: Ceramic pottery kiln glaze note #${i + 1}.`)),
         directory: []
       };
     });
@@ -1514,7 +1520,8 @@ describe("qa-public-navigator", () => {
     expect(openedDirs).toEqual(["R21", "R24", "R22"]);
     expect(openedDirs).not.toContain("R23");
     expect(nav.mapInvoked).toBe(false);
-    expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(18);
+    expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(12);
+    expect(nav.distilledPassages.length).toBeLessThanOrEqual(24);
   });
 
   it("collects issued_spans from response_view=full results[] wire envelopes without items and emits observation_proposals", async () => {
@@ -1562,13 +1569,13 @@ describe("qa-public-navigator", () => {
     expect(runOpenPointer).not.toHaveBeenCalled();
   });
 
-  it("keeps lower-tier 1100-char Assistant turns 100% verbatim in ~20000-char non-lossy packs without Map", async () => {
+  it("keeps lower-tier 1100-char Assistant turns 100% verbatim in <=12_000-char non-lossy packs without Map", async () => {
     const digestA = `sha256:${"a".repeat(64)}`;
     const asst1100 = `Assistant: ${"Exact ceramic kiln firing schedule notes and cone temperatures. ".repeat(18)}`.slice(0, 1_100);
     expect(asst1100.length).toBe(1_100);
     const fillerRow = (idx: number, body: string) => ({
       target: {
-        kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:pack20k-${idx}`,
+        kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:pack12k-${idx}`,
         source_version: "v1", content_digest: digestA,
         span: { content_start: 0, content_end: body.length, content_complete: true }
       },
@@ -1579,8 +1586,8 @@ describe("qa-public-navigator", () => {
       payload_available: true,
       issued_spans: []
     });
-    // 17 rows * ~1150 chars = ~19,600 chars total (<= 22_000, > 18_000)
-    const rows = Array.from({ length: 17 }, (_, i) =>
+    // 10 rows * ~1150 chars = ~11,500 chars total (<= 12_000)
+    const rows = Array.from({ length: 10 }, (_, i) =>
       fillerRow(i + 1, i === 6 ? `User: Kiln turn ${i + 1}.\n${asst1100}` : `User: Daily journal entry #${i + 1}.\n${"U".repeat(1_110)}`)
     );
     const nav = await runPublicQaNavigation({
@@ -1593,19 +1600,104 @@ describe("qa-public-navigator", () => {
         if (user.includes("Candidate spans:")) {
           return JSON.stringify({ directory_refs: [], followup_queries: [], observations: [] });
         }
-        throw new Error("Map should NOT run when totalPackedChars <= 22_000");
+        throw new Error("Map should NOT run when <= 24 passages and totalPackedChars <= 12_000");
       }),
-      runRecall: vi.fn(async () => ({ response_view: "full", delivery_id: "del-20k", results: rows, directory: [] })),
+      runRecall: vi.fn(async () => ({ response_view: "full", delivery_id: "del-12k", results: rows, directory: [] })),
       runOpenPointer: vi.fn(async () => ({}))
     });
     expect(nav.mapInvoked).toBe(false);
     const totalChars = nav.distilledPassages.reduce((s, p) => s + p.content.length, 0);
-    expect(totalChars).toBeGreaterThan(18_000);
-    expect(totalChars).toBeLessThanOrEqual(22_000);
-    const rank7 = nav.distilledPassages.find((p) => p.objectId === "sha256:pack20k-7");
+    expect(totalChars).toBeGreaterThan(10_000);
+    expect(totalChars).toBeLessThanOrEqual(12_000);
+    const rank7 = nav.distilledPassages.find((p) => p.objectId === "sha256:pack12k-7");
     expect(rank7).toBeDefined();
     expect(rank7!.content).toContain(asst1100);
     expect(rank7!.content).not.toContain("[...]");
+  });
+
+  it("populates typed measure, effective_at_iso, weekday canonical_key, acyclic supersedes_observation_id, and equality/difference proposals", async () => {
+    const digest = `sha256:${"e".repeat(64)}`;
+    const spans = [
+      { span_id: "sp_1111222233334444_S1", text: "User: Workout run 5 km Monday, city Boston.", start_byte: 0, end_byte: 43 },
+      { span_id: "sp_1111222233334444_S2", text: "User: Workout run 5 km Monday morning.", start_byte: 44, end_byte: 82 },
+      { span_id: "sp_1111222233334444_S3", text: "User: Workout swim 2 km Wednesday evening.", start_byte: 83, end_byte: 125 },
+      { span_id: "sp_1111222233334444_S4", text: "User: Workout update moved city to Seattle.", start_byte: 126, end_byte: 169 },
+      { span_id: "sp_1111222233334444_S5", text: "User: Planned workout marathon run next month.", start_byte: 170, end_byte: 216 }
+    ];
+    const items = spans.map((sp, idx) => ({
+      kind: "source_passage",
+      rank: idx + 1,
+      label: `R${String(idx + 1).padStart(2, "0")}`,
+      source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" },
+      payload_available: true,
+      target: { kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:typed-${idx + 1}`, source_version: "v1", content_digest: digest },
+      fragments: [{ start_byte: sp.start_byte, end_byte: sp.end_byte, text: sp.text, issued_spans: [{ span_id: sp.span_id, kind: "sentence", text: sp.text }] }]
+    }));
+    const recallCalls: Record<string, unknown>[] = [];
+    const nav = await runPublicQaNavigation({
+      question: "How many workout days and distance did I run?",
+      questionDate: "2023-06-15T00:00:00.000Z",
+      chat: vi.fn(async (_sys: string, user: string) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({
+            question_time_intervals: [],
+            evidence_conditions: [{ statement: "User logged workouts", speaker: "user", anchors: ["Monday", "km"] }],
+            bridge_queries: [],
+            directory_labels: [],
+            objective_kind: "exact_count",
+            identity_sort: "weekday_slot"
+          });
+        }
+        if (user.includes("Candidate spans:")) {
+          return JSON.stringify({
+            directory_refs: [],
+            followup_queries: [],
+            observations: [
+              { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "Monday", effective_date: "2023-06-05", measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" }, state_value: "Boston", supersedes_ref: "C04" },
+              { ref: "C02", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "monday", effective_date: "2023-02-29", measure: { value: 5, unit: "km", kind: "extensive" }, state_value: "" },
+              { ref: "C03", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "Wednesday", effective_date: "2023-06-07", measure: { value: 2, unit: "km", kind: "extensive" } },
+              { ref: "C04", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "seattle", weekday: "", effective_date: "2023-06-10", state_value: "Seattle", supersedes_ref: "C01" },
+              { ref: "C05", subject_match: "true", category_match: "true", realization_state: "planned_or_hypothetical", entity_slug: "marathon" }
+            ]
+          });
+        }
+        return JSON.stringify({ hits: [] });
+      }),
+      runRecall: vi.fn(async (args: Record<string, unknown>) => {
+        recallCalls.push(args);
+        return { response_view: args.response_view ?? "passage", delivery_id: args.task_evidence ? "del-final" : "del-init", items, directory: [] };
+      }),
+      runOpenPointer: vi.fn(async () => ({}))
+    });
+
+    const props = nav.taskEvidence.observation_proposals ?? [];
+    expect(props).toHaveLength(5);
+    expect(props[0]).toMatchObject({
+      observation_id: "prop-1",
+      canonical_key: "monday",
+      effective_at_iso: "2023-06-05T00:00:00.000Z",
+      measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" },
+      state_value: "Boston",
+      bindings: { weekday: "monday", state_key: "run_dist" },
+      supersedes_observation_id: "prop-4"
+    });
+    // Invalid leap date 2023-02-29 is rejected while weekday normalization still applies
+    expect(props[1]?.effective_at_iso).toBeUndefined();
+    expect(props[1]?.canonical_key).toBe("monday");
+    // Cyclic C04 -> C01 supersession is dropped because C01 -> C04 was already accepted
+    expect(props[3]?.supersedes_observation_id).toBeUndefined();
+
+    // prop-1 & prop-2 share canonical_key="monday" (and neither supersedes the other) -> equality_proposal
+    expect(nav.taskEvidence.equality_proposals).toEqual([
+      expect.objectContaining({ left_observation_id: "prop-1", right_observation_id: "prop-2", epistemic_status: "structural_exact" })
+    ]);
+    // prop-1 supersedes prop-4 (excluded), prop-5 is planned_or_hypothetical (excluded), so diff edges cover (prop-1,prop-3), (prop-2,prop-3), (prop-2,prop-4), (prop-3,prop-4)
+    expect(nav.taskEvidence.difference_proposals).toHaveLength(4);
+    expect(nav.taskEvidence.difference_proposals?.some((d) =>
+      (d.left_observation_id === "prop-1" && d.right_observation_id === "prop-4") ||
+      d.left_observation_id === "prop-5" || d.right_observation_id === "prop-5"
+    )).toBe(false);
+    expect(recallCalls.some((c) => c.response_view === "passage" && c.task_evidence !== undefined)).toBe(true);
   });
 
   it("invokes Map on >54 compact passages (<=22000 chars), orders Map hits first, tops up unseen passages <=56/<=15500 chars, and emits pinnedExcerpts", async () => {
