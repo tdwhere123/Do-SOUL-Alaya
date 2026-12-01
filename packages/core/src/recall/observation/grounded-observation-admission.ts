@@ -17,6 +17,8 @@ import {
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
 import {
+  collectTemporalAtomCodeRanges,
+  hasExplicitClockWitness,
   isFuzzyMultiDayRelativeWitness,
   parseIsoDayBounds,
   temporalWitnessSupportsInterval
@@ -238,19 +240,21 @@ function verifyMeasureAndValueQuote(
   const targetVal = candidate.measure.value;
   if (candidate.measure.basis === "singular_instance" && targetVal === 1) {
     let excludedTimeSpanId: string | undefined;
-    let excludedRanges: readonly QuoteCodeRange[] = [];
+    let excludedAtomRanges: ReadonlyArray<readonly [number, number]> = [];
     if (admittedTemporalReading.kind === "interval") {
       const timeSpan = admittedTemporalReading.time_span;
       excludedTimeSpanId = timeSpan.span_id;
       if (candidate.temporal_reading.kind === "interval" && candidate.temporal_reading.caller_time_quote !== undefined) {
-        excludedRanges = findUnsplitQuoteCodeRanges(timeSpan, candidate.temporal_reading.caller_time_quote);
-      } else if (timeSpan.span_id !== candidate.mention_span_id) {
-        excludedRanges = [{ start: 0, end: timeSpan.text.length, spanTokens: [] }];
+        excludedAtomRanges = findUnsplitQuoteCodeRanges(timeSpan, candidate.temporal_reading.caller_time_quote).flatMap((qr) =>
+          collectTemporalAtomCodeRanges(timeSpan.text.slice(qr.start, qr.end)).map(([s, e]) => [qr.start + s, qr.start + e] as const)
+        );
+      } else {
+        excludedAtomRanges = collectTemporalAtomCodeRanges(timeSpan.text);
       }
     }
     const nonTimeTokens = groundedSpans.flatMap((s) =>
       extractCompleteNumericTokens(s.text).filter(
-        (t) => s.span_id !== excludedTimeSpanId || !excludedRanges.some((r) => t.start >= r.start && t.end <= r.end)
+        (t) => s.span_id !== excludedTimeSpanId || !excludedAtomRanges.some(([sStart, sEnd]) => t.start >= sStart && t.end <= sEnd)
       )
     );
     if (nonTimeTokens.length > 0 && !nonTimeTokens.some((t) => exactNumericMatch(t.value, 1))) {
@@ -296,10 +300,15 @@ function resolveEffectiveAtIso(
   const geStart = compareObservationInstants(normEff, temporalReading.start_iso);
   const leEnd = compareObservationInstants(normEff, temporalReading.end_iso);
   if (geStart === undefined || leEnd === undefined || geStart < 0 || leEnd > 0) return undefined;
-  if (normRec !== undefined && normEff.slice(0, 10) === normRec.slice(0, 10) && MIDNIGHT_UTC_RE.test(normEff) && !MIDNIGHT_UTC_RE.test(normRec)) {
-    const recGeStart = compareObservationInstants(normRec, temporalReading.start_iso);
-    const recLeEnd = compareObservationInstants(normRec, temporalReading.end_iso);
+  const validatedWitness = callerTimeQuote ?? temporalReading.time_span.text;
+  const sameDayAsRecorded = normRec !== undefined && normEff.slice(0, 10) === normRec.slice(0, 10);
+  if (sameDayAsRecorded && MIDNIGHT_UTC_RE.test(normEff) && !MIDNIGHT_UTC_RE.test(normRec!)) {
+    const recGeStart = compareObservationInstants(normRec!, temporalReading.start_iso);
+    const recLeEnd = compareObservationInstants(normRec!, temporalReading.end_iso);
     if (recGeStart !== undefined && recLeEnd !== undefined && recGeStart >= 0 && recLeEnd <= 0) return recordedAt;
+  }
+  if (!MIDNIGHT_UTC_RE.test(normEff) && !hasExplicitClockWitness(validatedWitness)) {
+    return sameDayAsRecorded && normEff === normRec ? recordedAt : `${normEff.slice(0, 10)}T00:00:00.000Z`;
   }
   return effectiveAtIso;
 }

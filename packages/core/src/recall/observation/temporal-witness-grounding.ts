@@ -14,17 +14,28 @@ const NUM_WORDS: Readonly<Record<string, number>> = {
   a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
   一: 1, 两: 2, 兩: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10
 };
+const EN_COUNT_PAT = "((?<![\\d.,])(?:\\d{1,3}(?:,\\d{3})+|\\d+)|\\b[a-z]+\\b)";
+const CJK_COUNT_PAT = "((?<![\\d.,])(?:\\d{1,3}(?:,\\d{3})+|\\d+)|[一两兩二三四五六七八九十]+)";
 export const RELATIVE_TEMPORAL_HINT_RE =
-  /(?:\b(?:today|tonight|yesterday|tomorrow|ago|later|in\s+(?:\d+|[a-z]+)\s+days?|last\s+(?:week|month|year|night|weekend)|next\s+(?:week|month|year|weekend)|this\s+(?:week|month|year|morning|afternoon|evening|weekend)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b|今天|今日|本日|昨天|昨日|明天|明日|前天|后天|上周|上星期|下周|下星期|本周|这周|上个月|下个月|去年|明年|天前|天后|天後|周前|(?:星期|礼拜|周)[一二三四五六日天])/iu;
-const FUZZY_MULTIDAY_RE =
-  /(?:\b(?:last|next|this)\s+(?:week|month|year|weekend)\b|\b(?:\d+|[a-z]+)\s+(?:week|weeks|month|months|year|years)\s+(?:ago|later)\b|上周|上星期|下周|下星期|本周|这周|上个月|下个月|去年|明年|(?:\d+|[一两兩二三四五六七八九十]+)\s*(?:个|個)?\s*(?:周|星期|月|年)(?:前|后|後))/iu;
-const EXACT_DAY_OR_WEEKDAY_RE =
-  /(?:\b(?:today|tonight|yesterday|tomorrow|day\s+(?:before\s+yesterday|after\s+tomorrow)|last\s+night|this\s+(?:morning|afternoon|evening)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b|\b(?:\d+|[a-z]+)\s+(?:day|days)\s+(?:ago|later)\b|\bin\s+(?:\d+|[a-z]+)\s+(?:day|days)\b|今天|今日|本日|昨天|昨日|明天|明日|前天|后天|天(?:前|后|後)|(?:星期|礼拜|周)[一二三四五六日天])/iu;
+  /(?:\b(?:today|tonight|yesterday|tomorrow|ago|later|in\s+(?:\d{1,3}(?:,\d{3})+|\d+|[a-z]+)\s+days?|last\s+(?:week|month|year|night|weekend)|next\s+(?:week|month|year|weekend)|this\s+(?:week|month|year|morning|afternoon|evening|weekend)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b|今天|今日|本日|昨天|昨日|明天|明日|前天|后天|上周|上星期|下周|下星期|本周|这周|上个月|下个月|去年|明年|天前|天后|天後|周前|(?:星期|礼拜|周)[一二三四五六日天])/iu;
+const FUZZY_MULTIDAY_RE = new RegExp(
+  `(?:\\b(?:last|next|this)\\s+(?:week|month|year|weekend)\\b|${EN_COUNT_PAT}\\s+(?:week|weeks|month|months|year|years)\\s+(?:ago|later)\\b|上周|上星期|下周|下星期|本周|这周|上个月|下个月|去年|明年|${CJK_COUNT_PAT}\\s*(?:个|個)?\\s*(?:周|星期|月|年)(?:前|后|後))`,
+  "iu"
+);
+const EXACT_DAY_OR_WEEKDAY_RE = new RegExp(
+  `(?:\\b(?:today|tonight|yesterday|tomorrow|day\\s+(?:before\\s+yesterday|after\\s+tomorrow)|last\\s+night|this\\s+(?:morning|afternoon|evening)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\\b|${EN_COUNT_PAT}\\s+(?:day|days)\\s+(?:ago|later)\\b|\\bin\\s+${EN_COUNT_PAT}\\s+(?:day|days)\\b|今天|今日|本日|昨天|昨日|明天|明日|前天|后天|天(?:前|后|後)|(?:星期|礼拜|周)[一二三四五六日天])`,
+  "iu"
+);
+const EXPLICIT_CLOCK_RE =
+  /(?:\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:a\.?m\.?|p\.?m\.?)?\b|\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?|o'clock)\b|\d{1,2}\s*[点時时](?:\s*\d{1,2}\s*分|\s*半)?)/iu;
+const FULL_UTC_DAY_START_RE = /^\d{4}-\d{2}-\d{2}T00:00:00(?:\.0+)?Z$/u;
+const FULL_UTC_DAY_END_RE = /^\d{4}-\d{2}-\d{2}T23:59:59(?:\.\d+)?Z$/u;
 const MONTH_YEAR_RE = new RegExp(`\\b${MONTH_PAT}\\s+((?:19|20)\\d{2})\\b`, "iu");
 const CJK_MONTH_YEAR_RE = /((?:19|20)\d{2})\s*年\s*(\d{1,2})\s*月(?![\s\d]*[日号])/u;
 const YEAR_ONLY_RE = /\b((?:19|20)\d{2})\b/u;
 
 type CalendarDateMatch = Readonly<{ year?: number; month: number; day: number }>;
+type CalendarDateOccurrence = Readonly<{ start: number; end: number; alternatives: readonly CalendarDateMatch[] }>;
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (!Number.isInteger(year) || year < 0 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return false;
@@ -35,9 +46,7 @@ function isValidCalendarDate(year: number, month: number, day: number): boolean 
 const formatDay = (y: number, mo: number, d: number): string =>
   `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 
-function daysInUtcMonth(year: number, month: number): number {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
-}
+const daysInUtcMonth = (year: number, month: number): number => new Date(Date.UTC(year, month, 0)).getUTCDate();
 
 /** Bounds-safe UTC day shift returning `undefined` on out-of-range offsets instead of throwing. */
 export function addDaysToIsoDay(dayStr: string, deltaDays: number): string | undefined {
@@ -50,6 +59,16 @@ export function addDaysToIsoDay(dayStr: string, deltaDays: number): string | und
   return formatDay(y, d.getUTCMonth() + 1, d.getUTCDate());
 }
 
+export function hasExplicitClockWitness(witnessText: string): boolean {
+  return EXPLICIT_CLOCK_RE.test(witnessText);
+}
+
+export function isFullUtcCalendarDayInterval(startIso: string, endIso: string): boolean {
+  const normStart = normalizeObservationInstantToUtc(startIso);
+  const normEnd = normalizeObservationInstantToUtc(endIso);
+  return normStart !== undefined && normEnd !== undefined && FULL_UTC_DAY_START_RE.test(normStart) && FULL_UTC_DAY_END_RE.test(normEnd);
+}
+
 export function parseIsoDayBounds(startIso: string, endIso: string): Readonly<{ minDay: string; maxDay: string; spanDays: number }> | undefined {
   const normStart = normalizeObservationInstantToUtc(startIso);
   const normEnd = normalizeObservationInstantToUtc(endIso);
@@ -60,52 +79,89 @@ export function parseIsoDayBounds(startIso: string, endIso: string): Readonly<{ 
   return Number.isFinite(spanDays) && spanDays >= 0 ? { minDay, maxDay, spanDays } : undefined;
 }
 
-type CalendarDateOccurrence = Readonly<{ alternatives: readonly CalendarDateMatch[] }>;
-
 function extractExplicitDates(text: string): CalendarDateOccurrence[] {
   const out: CalendarDateOccurrence[] = [];
   const covered: Array<readonly [number, number]> = [];
   const mark = (start: number, end: number): boolean =>
     covered.some(([a, b]) => start < b && end > a) ? false : (covered.push([start, end]), true);
   for (const m of text.matchAll(/(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/gu)) {
-    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
-    if (isValidCalendarDate(y, mo, d) && mark(m.index, m.index + m[0].length)) out.push({ alternatives: [{ year: y, month: mo, day: d }] });
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), end = m.index + m[0].length;
+    if (isValidCalendarDate(y, mo, d) && mark(m.index, end)) out.push({ start: m.index, end, alternatives: [{ year: y, month: mo, day: d }] });
   }
   for (const m of text.matchAll(new RegExp(`\\b${MONTH_PAT}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:(?:\\s*,\\s*|\\s+)(\\d{4}))?\\b`, "giu"))) {
-    const mo = MONTHS[m[1]!.toLowerCase()]!, d = Number(m[2]), y = m[3] ? Number(m[3]) : undefined;
-    if (isValidCalendarDate(y ?? 2024, mo, d) && mark(m.index, m.index + m[0].length)) out.push({ alternatives: [{ ...(y !== undefined ? { year: y } : {}), month: mo, day: d }] });
+    const mo = MONTHS[m[1]!.toLowerCase()]!, d = Number(m[2]), y = m[3] ? Number(m[3]) : undefined, end = m.index + m[0].length;
+    if (isValidCalendarDate(y ?? 2024, mo, d) && mark(m.index, end)) out.push({ start: m.index, end, alternatives: [{ ...(y !== undefined ? { year: y } : {}), month: mo, day: d }] });
   }
   for (const m of text.matchAll(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH_PAT}\\.?(?:(?:\\s*,\\s*|\\s+)(\\d{4}))?\\b`, "giu"))) {
-    const d = Number(m[1]), mo = MONTHS[m[2]!.toLowerCase()]!, y = m[3] ? Number(m[3]) : undefined;
-    if (isValidCalendarDate(y ?? 2024, mo, d) && mark(m.index, m.index + m[0].length)) out.push({ alternatives: [{ ...(y !== undefined ? { year: y } : {}), month: mo, day: d }] });
+    const d = Number(m[1]), mo = MONTHS[m[2]!.toLowerCase()]!, y = m[3] ? Number(m[3]) : undefined, end = m.index + m[0].length;
+    if (isValidCalendarDate(y ?? 2024, mo, d) && mark(m.index, end)) out.push({ start: m.index, end, alternatives: [{ ...(y !== undefined ? { year: y } : {}), month: mo, day: d }] });
   }
   for (const m of text.matchAll(/(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/gu)) {
-    const y = m[1] ? Number(m[1]) : undefined, mo = Number(m[2]), d = Number(m[3]);
-    if (isValidCalendarDate(y ?? 2024, mo, d) && mark(m.index, m.index + m[0].length)) out.push({ alternatives: [{ ...(y !== undefined ? { year: y } : {}), month: mo, day: d }] });
+    const y = m[1] ? Number(m[1]) : undefined, mo = Number(m[2]), d = Number(m[3]), end = m.index + m[0].length;
+    if (isValidCalendarDate(y ?? 2024, mo, d) && mark(m.index, end)) out.push({ start: m.index, end, alternatives: [{ ...(y !== undefined ? { year: y } : {}), month: mo, day: d }] });
   }
   for (const m of text.matchAll(/(?<![\d/])(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?![\d/])/gu)) {
-    if (!mark(m.index, m.index + m[0].length)) continue;
+    const end = m.index + m[0].length;
+    if (!mark(m.index, end)) continue;
     const rawY = m[3] ? Number(m[3]) : undefined;
     const y = rawY !== undefined ? (rawY < 100 ? 2000 + rawY : rawY) : undefined;
     const a = Number(m[1]), b = Number(m[2]);
     const alts: CalendarDateMatch[] = [];
     if (isValidCalendarDate(y ?? 2024, a, b)) alts.push({ ...(y !== undefined ? { year: y } : {}), month: a, day: b });
     if (a !== b && isValidCalendarDate(y ?? 2024, b, a)) alts.push({ ...(y !== undefined ? { year: y } : {}), month: b, day: a });
-    if (alts.length > 0) out.push({ alternatives: alts });
+    if (alts.length > 0) out.push({ start: m.index, end, alternatives: alts });
   }
   return out;
 }
 
-function dateMatchesExactDay(m: CalendarDateMatch, targetDay: string, recYear: number | undefined): boolean {
-  const ty = Number(targetDay.slice(0, 4));
-  if (m.year !== undefined && m.year !== ty) return false;
-  if (m.year === undefined && recYear !== undefined && Math.abs(ty - recYear) > 1) return false;
-  return isValidCalendarDate(ty, m.month, m.day) && formatDay(ty, m.month, m.day) === targetDay;
+/** Collects UTF-16 code-unit spans ONLY of numeric date/time atoms inside `text` (never non-temporal quantities like `"2 laptops"`). */
+export function collectTemporalAtomCodeRanges(text: string): ReadonlyArray<readonly [number, number]> {
+  const ranges: Array<readonly [number, number]> = extractExplicitDates(text).map((o) => [o.start, o.end] as const);
+  const atomPatterns = [
+    new RegExp(`\\b${MONTH_PAT}\\s+(?:19|20)\\d{2}\\b`, "giu"),
+    /(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月/gu,
+    /\b(?:19|20)\d{2}\b/gu,
+    new RegExp(`${EN_COUNT_PAT}\\s+(?:day|days|week|weeks|month|months|year|years|hour|hours|minute|minutes|min|mins)\\s+(?:ago|later)\\b`, "giu"),
+    new RegExp(`\\bin\\s+${EN_COUNT_PAT}\\s+(?:day|days|week|weeks|month|months|year|years)\\b`, "giu"),
+    new RegExp(`${CJK_COUNT_PAT}\\s*(?:个|個)?\\s*(?:天|周|星期|月|年|小时|小時|分钟|分鐘)(?:前|后|後)`, "gu"),
+    new RegExp(EXPLICIT_CLOCK_RE.source, "giu")
+  ];
+  for (const pat of atomPatterns) {
+    for (const m of text.matchAll(pat)) ranges.push([m.index, m.index + m[0].length]);
+  }
+  return ranges;
+}
+
+function candidateIsoDaysForMatch(m: CalendarDateMatch, minDay: string, maxDay: string, recYear: number | undefined): string[] {
+  if (m.year !== undefined) {
+    const iso = isValidCalendarDate(m.year, m.month, m.day) ? formatDay(m.year, m.month, m.day) : undefined;
+    return iso !== undefined && iso >= minDay && iso <= maxDay ? [iso] : [];
+  }
+  const out: string[] = [];
+  for (let y = Number(minDay.slice(0, 4)); y <= Number(maxDay.slice(0, 4)); y += 1) {
+    if (recYear !== undefined && Math.abs(y - recYear) > 1) continue;
+    if (isValidCalendarDate(y, m.month, m.day)) {
+      const iso = formatDay(y, m.month, m.day);
+      if (iso >= minDay && iso <= maxDay) out.push(iso);
+    }
+  }
+  return out;
+}
+
+function explicitOccurrencesMatchBounds(
+  occurrences: readonly CalendarDateOccurrence[], minDay: string, maxDay: string, recYear: number | undefined
+): boolean {
+  const perOcc = occurrences.map((o) => [...new Set(o.alternatives.flatMap((m) => candidateIsoDaysForMatch(m, minDay, maxDay, recYear)))]);
+  if (perOcc.some((days) => days.length === 0)) return false;
+  if (perOcc.length === 1) return minDay === maxDay && perOcc[0]!.includes(minDay);
+  if (minDay === maxDay) return perOcc.every((days) => days.includes(minDay));
+  return perOcc.some((days, i) => days.includes(minDay) && perOcc.some((other, j) => j !== i && other.includes(maxDay)));
 }
 
 function parseBoundedCount(raw: string): number | undefined {
-  if (/^\d+$/u.test(raw)) {
-    const n = Number(raw);
+  const ungrouped = raw.replace(/,/gu, "");
+  if (/^\d+$/u.test(ungrouped)) {
+    const n = Number(ungrouped);
     return Number.isSafeInteger(n) && n >= 0 && n <= 36_500 ? n : undefined;
   }
   const low = raw.toLowerCase();
@@ -141,17 +197,17 @@ function relativeWitnessMatchesRecordedAt(
   if (/(?:\btoday\b|\btonight\b|\bthis\s+(?:morning|afternoon|evening)\b|今天|今日|本日)/u.test(lower)) return exact(0);
   if (/(?:\byesterday\b|\blast\s+night\b|昨天|昨日)/u.test(lower)) return exact(-1);
   if (/(?:\btomorrow\b|明天|明日)/u.test(lower)) return exact(1);
-  const inDays = /\bin\s+(\d+|[a-z]+)\s+(day|days)\b/iu.exec(lower);
+  const inDays = new RegExp(`\\bin\\s+${EN_COUNT_PAT}\\s+(day|days)\\b`, "iu").exec(lower);
   if (inDays) {
     const qty = parseBoundedCount(inDays[1]!);
     return qty !== undefined && relativeUnitMatches(qty, "day", bounds, recDay, strictMode);
   }
-  const enAgo = /\b(\d+|[a-z]+)\s+(day|days|week|weeks|month|months|year|years)\s+(ago|later)\b/iu.exec(lower);
+  const enAgo = new RegExp(`${EN_COUNT_PAT}\\s+(day|days|week|weeks|month|months|year|years)\\s+(ago|later)\\b`, "iu").exec(lower);
   if (enAgo) {
     const qty = parseBoundedCount(enAgo[1]!);
     return qty !== undefined && relativeUnitMatches((enAgo[3]!.toLowerCase() === "ago" ? -1 : 1) * qty, enAgo[2]!.toLowerCase(), bounds, recDay, strictMode);
   }
-  const cjkAgo = /(\d+|[一两兩二三四五六七八九十]+)\s*(?:个|個)?\s*(天|周|星期|月|年)(前|后|後)/u.exec(witnessText);
+  const cjkAgo = new RegExp(`${CJK_COUNT_PAT}\\s*(?:个|個)?\\s*(天|周|星期|月|年)(前|后|後)`, "u").exec(witnessText);
   if (cjkAgo) {
     const qty = parseBoundedCount(cjkAgo[1]!);
     return qty !== undefined && relativeUnitMatches((cjkAgo[3] === "前" ? -1 : 1) * qty, cjkAgo[2]!, bounds, recDay, strictMode);
@@ -181,23 +237,22 @@ export function isFuzzyMultiDayRelativeWitness(witnessText: string): boolean {
   return FUZZY_MULTIDAY_RE.test(witnessText) || MONTH_YEAR_RE.test(witnessText) || CJK_MONTH_YEAR_RE.test(witnessText) || YEAR_ONLY_RE.test(witnessText);
 }
 
-/** Validates that a temporal witness text coheres strictly with the proposed interval bounds and anchor timestamp. */
+/** Validates that a temporal witness text coheres strictly with the proposed interval bounds, precision, and anchor timestamp. */
 export function temporalWitnessSupportsInterval(
   witnessText: string, startIso: string, endIso: string,
   recordedAt: string | undefined, strictProposalMode: boolean, enforceRelativeAndAnchor: boolean
 ): boolean {
   const bounds = parseIsoDayBounds(startIso, endIso);
   if (!bounds) return false;
+  if (enforceRelativeAndAnchor && !hasExplicitClockWitness(witnessText) && !isFullUtcCalendarDayInterval(startIso, endIso)) {
+    return false;
+  }
   const normRec = recordedAt !== undefined ? normalizeObservationInstantToUtc(recordedAt) : undefined;
   const recDay = normRec !== undefined ? normRec.slice(0, 10) : undefined;
   const recYear = recDay !== undefined ? Number(recDay.slice(0, 4)) : undefined;
   const explicitDates = extractExplicitDates(witnessText);
-  if (explicitDates.length === 1) {
-    return bounds.minDay === bounds.maxDay && explicitDates[0]!.alternatives.some((m) => dateMatchesExactDay(m, bounds.minDay, recYear));
-  }
-  if (explicitDates.length >= 2) {
-    return explicitDates.some((o) => o.alternatives.some((m) => dateMatchesExactDay(m, bounds.minDay, recYear))) &&
-      explicitDates.some((o) => o.alternatives.some((m) => dateMatchesExactDay(m, bounds.maxDay, recYear)));
+  if (explicitDates.length >= 1) {
+    return explicitOccurrencesMatchBounds(explicitDates, bounds.minDay, bounds.maxDay, recYear);
   }
   if (!enforceRelativeAndAnchor) return true;
   const myMatch = MONTH_YEAR_RE.exec(witnessText) ?? CJK_MONTH_YEAR_RE.exec(witnessText);

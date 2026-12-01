@@ -993,8 +993,8 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     }
 
     // 4. Verified interval preserves in-interval effective_at_iso and strips out-of-interval effective_at_iso.
-    const expInterval = { ...makeExp("r-op-int", "event on 2023-05-19 about laptops", "del-opint", "R03"), recorded_at: "2023-05-20T05:26:00Z" };
-    const catInt = catWith(expInterval, ["about laptops", "2023-05-19"]);
+    const expInterval = { ...makeExp("r-op-int", "event on 2023-05-19 at 12:00 about laptops", "del-opint", "R03"), recorded_at: "2023-05-20T05:26:00Z" };
+    const catInt = catWith(expInterval, ["about laptops", "2023-05-19 at 12:00", "2023-05-19"]);
     const anchored = admitGroundedObservation(catInt, {
       observation_id: "op-anchored-int", task_revision: "rev-op", root_id: expInterval.root_id,
       source_version: expInterval.source_version, content_digest: expInterval.content_digest,
@@ -1002,7 +1002,7 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       subject_match: "true", category_match: "true", realization_state: "realized_current",
       temporal_reading: {
         kind: "interval", start_iso: "2023-05-19T00:00:00Z", end_iso: "2023-05-19T23:59:59Z",
-        time_span_id: requireHostSpan(catInt, "2023-05-19").span_id, caller_time_quote: "2023-05-19"
+        time_span_id: requireHostSpan(catInt, "2023-05-19 at 12:00").span_id, caller_time_quote: "2023-05-19 at 12:00"
       },
       effective_at_iso: "2023-05-19T12:00:00Z"
     }, { verify_proposal_operands: true });
@@ -1243,5 +1243,67 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       }
     }, { verify_proposal_operands: true });
     if (hugeDaysAgo.status === "admitted") expect(hugeDaysAgo.observation.temporal_reading.kind).toBe("undated");
+
+    // 7. Temporal-atom-only numeric exclusion ("2 laptops yesterday" still blocks singular_instance=1),
+    // day-level 1-minute interval rejection, two-date range endpoint preservation, and grouped "1,000 days ago".
+    const atomText = "I purchased 2 laptops yesterday for the team; between June 5 and June 12; filed 1,000 days ago";
+    const expAtom = { ...makeExp("r-op-atom", atomText, "del-opatom", "R08"), recorded_at: "2024-06-12T10:00:00Z" };
+    const catAtom = catWith(expAtom, [atomText]);
+    const atomSpanId = requireHostSpan(catAtom, atomText).span_id;
+
+    expect(admitGroundedObservation(catAtom, {
+      observation_id: "op-2-laptops-yesterday", task_revision: "rev-op", root_id: expAtom.root_id,
+      source_version: expAtom.source_version, content_digest: expAtom.content_digest,
+      mention_span_id: atomSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-11T00:00:00Z", end_iso: "2024-06-11T23:59:59Z",
+        time_span_id: atomSpanId, caller_time_quote: "2 laptops yesterday"
+      },
+      measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    const oneMinuteYesterday = admitGroundedObservation(catAtom, {
+      observation_id: "op-1min-yesterday", task_revision: "rev-op", root_id: expAtom.root_id,
+      source_version: expAtom.source_version, content_digest: expAtom.content_digest,
+      mention_span_id: atomSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-11T10:05:00Z", end_iso: "2024-06-11T10:06:00Z",
+        time_span_id: atomSpanId, caller_time_quote: "yesterday"
+      }
+    }, { verify_proposal_operands: true });
+    if (oneMinuteYesterday.status === "admitted") expect(oneMinuteYesterday.observation.temporal_reading.kind).toBe("undated");
+
+    const collapsedRange = admitGroundedObservation(catAtom, {
+      observation_id: "op-collapsed-june5-12", task_revision: "rev-op", root_id: expAtom.root_id,
+      source_version: expAtom.source_version, content_digest: expAtom.content_digest,
+      mention_span_id: atomSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-05T00:00:00Z", end_iso: "2024-06-05T23:59:59Z",
+        time_span_id: atomSpanId, caller_time_quote: "between June 5 and June 12"
+      }
+    }, { verify_proposal_operands: true });
+    if (collapsedRange.status === "admitted") expect(collapsedRange.observation.temporal_reading.kind).toBe("undated");
+
+    const fullRange = admitGroundedObservation(catAtom, {
+      observation_id: "op-full-june5-12", task_revision: "rev-op", root_id: expAtom.root_id,
+      source_version: expAtom.source_version, content_digest: expAtom.content_digest,
+      mention_span_id: atomSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-05T00:00:00Z", end_iso: "2024-06-12T23:59:59Z",
+        time_span_id: atomSpanId, caller_time_quote: "between June 5 and June 12"
+      }
+    }, { verify_proposal_operands: true });
+    if (fullRange.status === "admitted") expect(fullRange.observation.temporal_reading.kind).toBe("interval");
+
+    const groupedThousandAgo = admitGroundedObservation(catAtom, {
+      observation_id: "op-grouped-1000-days-ago", task_revision: "rev-op", root_id: expAtom.root_id,
+      source_version: expAtom.source_version, content_digest: expAtom.content_digest,
+      mention_span_id: atomSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-12T00:00:00Z", end_iso: "2024-06-12T23:59:59Z",
+        time_span_id: atomSpanId, caller_time_quote: "1,000 days ago"
+      }
+    }, { verify_proposal_operands: true });
+    if (groupedThousandAgo.status === "admitted") expect(groupedThousandAgo.observation.temporal_reading.kind).toBe("undated");
   });
 });

@@ -109,24 +109,37 @@ function findUnSplitSubstring(text: string, quote: string): string | undefined {
 
 function tokensOutsideQuote(spanTokens: readonly NumericSpanToken[], text: string, excludedQuote: string | undefined): readonly NumericSpanToken[] {
   if (excludedQuote === undefined || excludedQuote.length === 0) return spanTokens;
-  const excluded: Array<readonly [number, number]> = [];
+  const atomRanges: Array<readonly [number, number]> = [];
+  const atomPats = [
+    /(?<!\d)\d{4}[-/]\d{1,2}[-/]\d{1,2}(?!\d)/gu,
+    new RegExp(EN_CAL_DATE_RE.source, "giu"),
+    /(?:\d{4}年\s*)?\d{1,2}月\d{1,2}[日号]/gu,
+    /(?<![\d/])\d{1,2}\/\d{1,2}(?:\/\d{2,4})?(?![\d/])/gu,
+    /(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d+)\s+(?:days?|weeks?|months?|years?|hours?|minutes?|mins?)\s+(?:ago|later)\b/giu,
+    /\bin\s+(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d+)\s+(?:days?|weeks?|months?|years?)\b/giu,
+    /\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b|\b\d{1,2}\s*(?:am|pm|o'clock)\b/giu
+  ];
   for (let pos = text.indexOf(excludedQuote); pos >= 0; pos = text.indexOf(excludedQuote, pos + 1)) {
-    excluded.push([pos, pos + excludedQuote.length]);
+    const sub = text.slice(pos, pos + excludedQuote.length);
+    for (const pat of atomPats) {
+      for (const m of sub.matchAll(pat)) atomRanges.push([pos + m.index, pos + m.index + m[0].length]);
+    }
   }
-  return excluded.length === 0 ? spanTokens : spanTokens.filter((t) => !excluded.some(([s, e]) => s <= t.start && t.end <= e));
+  return atomRanges.length === 0 ? spanTokens : spanTokens.filter((t) => !atomRanges.some(([s, e]) => s <= t.start && t.end <= e));
 }
 
 const MONTH_MAP: Readonly<Record<string, number>> = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
 const SMALL_NUM_WORDS: Readonly<Record<string, number>> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
 const CJK_WEEKDAY_TO_ISO: Readonly<Record<string, string>> = { 一: "1", 二: "2", 三: "3", 四: "4", 五: "5", 六: "6", 日: "7", 天: "7" };
-const NUM_WORD_PAT = "(\\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten)";
+const NUM_WORD_PAT = "((?<![\\d.,])(?:\\d{1,3}(?:,\\d{3})+|\\d+)|\\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten)\\b)";
 const EN_MONTH_PAT = "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
 const EN_CAL_DATE_RE = new RegExp(`\\b(?:${EN_MONTH_PAT}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${EN_MONTH_PAT}\\.?)(?:\\s*,?\\s*(\\d{4}))?\\b`, "giu");
 
 function parseSmallCount(token: string | undefined): number | undefined {
   if (token === undefined) return undefined;
-  const low = token.toLowerCase();
+  const low = token.toLowerCase().replace(/,/gu, "");
   if (Object.hasOwn(SMALL_NUM_WORDS, low)) return SMALL_NUM_WORDS[low];
+  if (!/^\d+$/u.test(low)) return undefined;
   const n = Number(low);
   return Number.isSafeInteger(n) && n >= 0 && n <= 36_500 ? n : undefined;
 }
