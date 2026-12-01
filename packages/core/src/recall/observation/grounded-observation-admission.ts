@@ -17,6 +17,7 @@ import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.j
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
 
 const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
+const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
@@ -74,7 +75,7 @@ function admitObservationWithVerifiedCatalog(
   const mentionSpan = spanMap.get(candidate.mention_span_id)!;
   const supporting = resolveSupportingSpans(candidate, spanMap);
   if ("reason" in supporting) return supporting;
-  const temporal = resolveTemporalReading(candidate, spanMap, mentionSpan, options);
+  const temporal = resolveTemporalReading(candidate, spanMap, options);
   if ("reason" in temporal) return temporal;
   const operandFailure = verifyExplicitNumericMeasure(candidate, [mentionSpan, ...supporting.spans], options);
   if (operandFailure !== null) return operandFailure;
@@ -162,40 +163,121 @@ function exactNumericMatch(tokValue: number, targetVal: number): boolean {
   return Math.abs(tokValue - targetVal) <= 1e-12 * Math.max(Math.abs(tokValue), Math.abs(targetVal));
 }
 
-function extractCompleteNumericTokens(text: string): NumericSpanToken[] {
+function isIdentifierLetter(ch: string): boolean {
+  return (ch === "_" || /\p{L}/u.test(ch)) && !UNSPACED_SCRIPT_RE.test(ch);
+}
+
+function hasTrailingIdentifierDigits(text: string, from: number): boolean {
+  let sawIdLetter = false;
+  for (let pos = from; pos < text.length; ) {
+    const cp = text.codePointAt(pos)!;
+    const ch = String.fromCodePoint(cp);
+    pos += cp > 0xffff ? 2 : 1;
+    if (isIdentifierLetter(ch)) {
+      sawIdLetter = true;
+      continue;
+    }
+    return sawIdLetter && /\p{Nd}/u.test(ch);
+  }
+  return false;
+}
+
+function extractCompleteNumericTokens(text: string, meter?: SourceSemanticResourceLedger): NumericSpanToken[] {
+  meter?.charge(Math.max(1, Math.ceil(Math.max(1, text.length) / 64)), text.length * 2, "numeric token scan");
   const out: NumericSpanToken[] = [];
   for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
     let start = match.index;
     let raw = match[0];
     const end = start + raw.length;
-    if ((raw.startsWith("-") || raw.startsWith("+")) && start > 0 && /[\p{Nd}\p{L})]/u.test(text[start - 1]!)) {
+    const prevSign = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
+    if ((raw.startsWith("-") || raw.startsWith("+")) && prevSign !== undefined && /[\p{Nd}\p{L})]/u.test(prevSign)) {
       start += 1;
       raw = raw.slice(1);
     }
-    if (start > 0 && (/[\p{Nd}\p{L}_]/u.test(text[start - 1]!) || text[start - 1] === ".")) continue;
-    const tail = text.slice(end);
-    if (end < text.length && (/[\p{Nd}_]/u.test(text[end]!) || (text[end] === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)) || /^\p{L}+[\p{Nd}_]/u.test(tail))) continue;
+    const prev = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
+    if (prev !== undefined && (/\p{Nd}/u.test(prev) || isIdentifierLetter(prev) || prev === ".")) continue;
+    const next = end < text.length ? text.slice(end, Math.min(text.length, end + 2)).match(/^[\s\S]/u)?.[0] : undefined;
+    if (next !== undefined && (/\p{Nd}/u.test(next) || next === "_" || (next === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)))) continue;
+    if (hasTrailingIdentifierDigits(text, end)) continue;
     const value = Number(raw.replace(/,/gu, ""));
     if (Number.isFinite(value)) out.push({ start, end, value });
   }
   return out;
 }
 
-function findUnsplitQuoteCodeRanges(span: IssuedSpanEntry, quote: string): QuoteCodeRange[] {
-  const occs = findUtf8QuoteByteOccurrences(span, quote);
+function findUtf8QuoteMatchesLinear(
+  span: IssuedSpanEntry,
+  quote: string,
+  meter?: SourceSemanticResourceLedger
+): readonly Readonly<{ relStart: number; relEnd: number; start: number; end: number }>[] {
+  meter?.charge(Math.max(1, Math.ceil(Math.max(1, quote.length) / 64)), quote.length * 2, "quote validation");
+  const quoteBytes = Buffer.from(quote, "utf8");
+  if (quoteBytes.length === 0 || quoteBytes.toString("utf8") !== quote || quote.trim().length === 0) return [];
+  const text = span.text, n = text.length, m = quote.length;
+  if (m > n) return [];
+  const spanBytes = Buffer.from(text, "utf8");
+  meter?.charge(Math.max(1, Math.ceil((spanBytes.length + quoteBytes.length) / 64)), spanBytes.length + (n + 1) * 4 + m * 4, "quote span scan");
+  const cuToRelByte = new Int32Array(n + 1).fill(-1);
+  let cu = 0;
+  for (let b = 0; b < spanBytes.length && cu <= n; ) {
+    cuToRelByte[cu] = span.rel_start + b;
+    const lead = spanBytes[b]!;
+    if (lead < 0x80) { b += 1; cu += 1; }
+    else if (lead < 0xe0) { b += 2; cu += 1; }
+    else if (lead < 0xf0) { b += 3; cu += 1; }
+    else { b += 4; cu += 2; }
+  }
+  if (cu === n) cuToRelByte[n] = span.rel_start + spanBytes.length;
+  const pi = new Int32Array(m);
+  for (let i = 1, q = 0; i < m; i += 1) {
+    while (q > 0 && quote.charCodeAt(q) !== quote.charCodeAt(i)) q = pi[q - 1]!;
+    if (quote.charCodeAt(q) === quote.charCodeAt(i)) q += 1;
+    pi[i] = q;
+  }
+  const out: Array<{ relStart: number; relEnd: number; start: number; end: number }> = [];
+  for (let i = 0, q = 0; i < n; i += 1) {
+    const ch = text.charCodeAt(i);
+    while (q > 0 && quote.charCodeAt(q) !== ch) q = pi[q - 1]!;
+    if (quote.charCodeAt(q) === ch) q += 1;
+    if (q === m) {
+      const start = i - m + 1, end = i + 1;
+      const relStart = cuToRelByte[start]!, relEnd = cuToRelByte[end]!;
+      if (relStart >= 0 && relEnd >= 0) {
+        meter?.charge(1, 32, "quote match hit");
+        out.push({ relStart, relEnd, start, end });
+      }
+      q = pi[q - 1]!;
+    }
+  }
+  return out;
+}
+
+function findUnsplitQuoteCodeRanges(span: IssuedSpanEntry, quote: string, meter?: SourceSemanticResourceLedger): QuoteCodeRange[] {
+  const occs = findUtf8QuoteMatchesLinear(span, quote, meter);
   if (occs.length === 0) return [];
-  const spanBytes = Buffer.from(span.text, "utf8");
-  const spanTokens = extractCompleteNumericTokens(span.text);
+  const spanTokens = extractCompleteNumericTokens(span.text, meter);
   const ranges: QuoteCodeRange[] = [];
+  let leftIdx = 0, rightIdx = 0;
   for (const occ of occs) {
-    const relByteStart = occ.relStart - span.rel_start;
-    const relByteEnd = occ.relEnd - span.rel_start;
-    const start = spanBytes.subarray(0, relByteStart).toString("utf8").length;
-    const end = start + spanBytes.subarray(relByteStart, relByteEnd).toString("utf8").length;
-    const splitsToken = spanTokens.some((tok) => tok.start < end && tok.end > start && !(tok.start >= start && tok.end <= end));
-    if (!splitsToken) ranges.push({ relStart: occ.relStart, relEnd: occ.relEnd, start, end, spanTokens });
+    while (leftIdx < spanTokens.length && spanTokens[leftIdx]!.end <= occ.start) leftIdx += 1;
+    while (rightIdx < spanTokens.length && spanTokens[rightIdx]!.end <= occ.end) rightIdx += 1;
+    const splitsLeft = leftIdx < spanTokens.length && spanTokens[leftIdx]!.start < occ.start;
+    const splitsRight = rightIdx < spanTokens.length && spanTokens[rightIdx]!.start < occ.end;
+    if (!splitsLeft && !splitsRight) ranges.push({ ...occ, spanTokens });
   }
   return ranges;
+}
+
+function rangesContainNumericTarget(ranges: readonly QuoteCodeRange[], targetVal: number): boolean {
+  if (ranges.length === 0) return false;
+  const matching = ranges[0]!.spanTokens.filter((t) => exactNumericMatch(t.value, targetVal));
+  if (matching.length === 0) return false;
+  let mIdx = 0;
+  for (const r of ranges) {
+    while (mIdx < matching.length && matching[mIdx]!.start < r.start) mIdx += 1;
+    if (mIdx < matching.length && matching[mIdx]!.end <= r.end) return true;
+  }
+  return false;
 }
 
 /**
@@ -207,20 +289,20 @@ function verifyExplicitNumericMeasure(
   groundedSpans: readonly IssuedSpanEntry[],
   options?: ObservationAdmissionOptions
 ): (ObservationAdmissionResult & { status: "rejected" }) | null {
-  const quoteRanges = candidate.value_quote === undefined
+  const perSpanRanges = candidate.value_quote === undefined
     ? undefined
-    : groundedSpans.flatMap((span) => findUnsplitQuoteCodeRanges(span, candidate.value_quote!));
-  if (quoteRanges !== undefined && quoteRanges.length === 0) {
+    : groundedSpans.map((span) => findUnsplitQuoteCodeRanges(span, candidate.value_quote!, options?.meter));
+  if (perSpanRanges !== undefined && perSpanRanges.every((r) => r.length === 0)) {
     return reject(candidate.observation_id, "ungrounded_measure_operand", "value_quote must match unsplit grounded span UTF-8 bytes verbatim");
   }
-  if (candidate.measure === undefined || (options?.verify_proposal_operands !== true && quoteRanges === undefined)) return null;
+  if (candidate.measure === undefined || (options?.verify_proposal_operands !== true && perSpanRanges === undefined)) return null;
   if (options?.verify_proposal_operands === true && candidate.measure.basis === "singular_instance") {
     return reject(candidate.observation_id, "ungrounded_measure_operand", "caller proposals must count singular instances via identity_quotient rather than unnumbered singular_instance measures");
   }
   const targetVal = candidate.measure.value;
-  const tokensOk = quoteRanges !== undefined
-    ? quoteRanges.some((r) => r.spanTokens.some((t) => t.start >= r.start && t.end <= r.end && exactNumericMatch(t.value, targetVal)))
-    : groundedSpans.some((s) => extractCompleteNumericTokens(s.text).some((t) => exactNumericMatch(t.value, targetVal)));
+  const tokensOk = perSpanRanges !== undefined
+    ? perSpanRanges.some((ranges) => rangesContainNumericTarget(ranges, targetVal))
+    : groundedSpans.some((s) => extractCompleteNumericTokens(s.text, options?.meter).some((t) => exactNumericMatch(t.value, targetVal)));
   return tokensOk
     ? null
     : reject(candidate.observation_id, "ungrounded_measure_operand", `measure value ${targetVal} is not grounded in complete numeric literal tokens`);
@@ -245,29 +327,15 @@ function resolveEffectiveAtIso(
 /** Finds exact UTF-8 byte-boundary occurrences of a trimmed non-empty substring inside an issued span. */
 export function findUtf8QuoteByteOccurrences(
   span: IssuedSpanEntry,
-  quote: string
+  quote: string,
+  meter?: SourceSemanticResourceLedger
 ): readonly Readonly<{ relStart: number; relEnd: number }>[] {
-  const quoteBytes = Buffer.from(quote, "utf8");
-  if (quoteBytes.length === 0 || quoteBytes.toString("utf8") !== quote || quote.trim().length === 0) return [];
-  const spanBytes = Buffer.from(span.text, "utf8");
-  const out: Array<{ relStart: number; relEnd: number }> = [];
-  let bytePos = 0;
-  while (bytePos <= spanBytes.length - quoteBytes.length) {
-    const hit = spanBytes.indexOf(quoteBytes, bytePos);
-    if (hit === -1) break;
-    const end = hit + quoteBytes.length;
-    if (isUtf8Boundary(spanBytes, hit) && isUtf8Boundary(spanBytes, end)) {
-      out.push({ relStart: span.rel_start + hit, relEnd: span.rel_start + end });
-    }
-    bytePos = hit + 1;
-  }
-  return out;
+  return findUtf8QuoteMatchesLinear(span, quote, meter).map(({ relStart, relEnd }) => ({ relStart, relEnd }));
 }
 
 function resolveTemporalReading(
   candidate: GroundedObservationInput,
   spanMap: ReadonlyMap<string, IssuedSpanEntry>,
-  mentionSpan: IssuedSpanEntry,
   options?: ObservationAdmissionOptions
 ): Readonly<{ reading: GroundedObservation["temporal_reading"] }> | (ObservationAdmissionResult & { status: "rejected" }) {
   if (candidate.temporal_reading.kind === "undated") return { reading: { kind: "undated" } };
@@ -279,8 +347,8 @@ function resolveTemporalReading(
       return { reading: { kind: "undated" } };
     }
     if (quote !== undefined) {
-      const ranges = findUnsplitQuoteCodeRanges(timeSpan, quote);
-      if (ranges.length === 0 || (timeSpan.span_id === mentionSpan.span_id && quote.trim() === mentionSpan.text.trim())) {
+      const ranges = findUnsplitQuoteCodeRanges(timeSpan, quote, options?.meter);
+      if (ranges.length === 0 || quote.trim() === timeSpan.text.trim()) {
         return { reading: { kind: "undated" } };
       }
     }
@@ -327,9 +395,10 @@ function applyDisjointSiblingTemporalLocality(
           (sib) => timeSpan.span_id === sib.mention_span.span_id ||
             (timeSpan.rel_start === sib.mention_span.rel_start && timeSpan.rel_end === sib.mention_span.rel_end)
         )
-      : !findUnsplitQuoteCodeRanges(timeSpan, quote).some((occ) =>
-          overlappingSiblings.every((sib) => Math.max(occ.relStart, sib.mention_span.rel_start) >= Math.min(occ.relEnd, sib.mention_span.rel_end))
-        );
+      : !findUnsplitQuoteCodeRanges(timeSpan, quote, options?.meter).some((occ) => {
+          options?.meter?.charge(overlappingSiblings.length, 0, "sibling locality check");
+          return overlappingSiblings.every((sib) => Math.max(occ.relStart, sib.mention_span.rel_start) >= Math.min(occ.relEnd, sib.mention_span.rel_end));
+        });
     if (!downgrade) continue;
     const resolvedEffective = resolveEffectiveAtIso(obs.effective_at_iso, { kind: "undated" }, options);
     const { effective_at_iso: _dropped, ...obsRest } = obs;

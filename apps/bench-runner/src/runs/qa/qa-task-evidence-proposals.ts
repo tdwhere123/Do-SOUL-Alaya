@@ -17,6 +17,7 @@ const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
 const OBS_REF_RE = /^C\d{1,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
+const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 const WEEKDAY_TO_ISO: Readonly<Record<string, string>> = {
   monday: "1", mon: "1", "1": "1", tuesday: "2", tue: "2", tues: "2", "2": "2",
   wednesday: "3", wed: "3", "3": "3", thursday: "4", thu: "4", thur: "4", thurs: "4", "4": "4",
@@ -76,15 +77,38 @@ function exactNumericMatch(tokVal: number, targetVal: number): boolean {
   return Math.abs(tokVal - targetVal) <= 1e-12 * Math.max(Math.abs(tokVal), Math.abs(targetVal));
 }
 
+function isIdentifierLetter(ch: string): boolean {
+  return (ch === "_" || /\p{L}/u.test(ch)) && !UNSPACED_SCRIPT_RE.test(ch);
+}
+
+function hasTrailingIdentifierDigits(text: string, from: number): boolean {
+  let sawIdLetter = false;
+  for (let pos = from; pos < text.length; ) {
+    const cp = text.codePointAt(pos)!;
+    const ch = String.fromCodePoint(cp);
+    pos += cp > 0xffff ? 2 : 1;
+    if (isIdentifierLetter(ch)) {
+      sawIdLetter = true;
+      continue;
+    }
+    return sawIdLetter && /\p{Nd}/u.test(ch);
+  }
+  return false;
+}
+
 function extractSpanNumericTokens(text: string): readonly NumericSpanToken[] {
   const out: NumericSpanToken[] = [];
   for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
     if (match.index === undefined) continue;
     let start = match.index;
     const end = start + match[0].length;
-    if ((match[0][0] === "-" || match[0][0] === "+") && start > 0 && /[\p{Nd}\p{L})]/u.test(text[start - 1]!)) start += 1;
-    if (start > 0 && (/[\p{Nd}\p{L}_]/u.test(text[start - 1]!) || text[start - 1] === ".")) continue;
-    if (end < text.length && (/[\p{Nd}_]/u.test(text[end]!) || (text[end] === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)) || /^\p{L}+[\p{Nd}_]/u.test(text.slice(end)))) continue;
+    const prevSign = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
+    if ((match[0][0] === "-" || match[0][0] === "+") && prevSign !== undefined && /[\p{Nd}\p{L})]/u.test(prevSign)) start += 1;
+    const prev = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
+    if (prev !== undefined && (/\p{Nd}/u.test(prev) || isIdentifierLetter(prev) || prev === ".")) continue;
+    const next = end < text.length ? text.slice(end, Math.min(text.length, end + 2)).match(/^[\s\S]/u)?.[0] : undefined;
+    if (next !== undefined && (/\p{Nd}/u.test(next) || next === "_" || (next === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)))) continue;
+    if (hasTrailingIdentifierDigits(text, end)) continue;
     const parsed = Number(text.slice(start, end).replace(/,/gu, ""));
     if (Number.isFinite(parsed)) out.push({ start, end, value: parsed });
   }
@@ -93,9 +117,14 @@ function extractSpanNumericTokens(text: string): readonly NumericSpanToken[] {
 
 function findUnSplitSubstring(text: string, quote: string, numericSpans: readonly NumericSpanToken[]): string | undefined {
   if (quote.length === 0) return undefined;
+  let leftIdx = 0, rightIdx = 0;
   for (let pos = text.indexOf(quote); pos >= 0; pos = text.indexOf(quote, pos + 1)) {
     const end = pos + quote.length;
-    if (!numericSpans.some((tok) => (tok.start < pos && pos < tok.end) || (tok.start < end && end < tok.end))) return quote;
+    while (leftIdx < numericSpans.length && numericSpans[leftIdx]!.end <= pos) leftIdx += 1;
+    while (rightIdx < numericSpans.length && numericSpans[rightIdx]!.end <= end) rightIdx += 1;
+    const splitsLeft = leftIdx < numericSpans.length && numericSpans[leftIdx]!.start < pos;
+    const splitsRight = rightIdx < numericSpans.length && numericSpans[rightIdx]!.start < end;
+    if (!splitsLeft && !splitsRight) return quote;
   }
   return undefined;
 }
@@ -162,8 +191,10 @@ function parseObservationProposals(
       : [...new Set(obs.goal_ids.filter((g): g is string => typeof g === "string" && validGoalIds.has(g.trim())).map((g) => g.trim()))].slice(0, 16);
 
     const spanTokens = extractSpanNumericTokens(target.text);
-    const startDate = parseValidIsoDate(obs?.event_start_date) ?? parseValidIsoDate(obs?.effective_date);
-    const endDate = parseValidIsoDate(obs?.event_end_date) ?? startDate;
+    const hasEventBounds = obs?.event_start_date !== undefined || obs?.event_end_date !== undefined;
+    const legacyDate = hasEventBounds ? undefined : parseValidIsoDate(obs?.effective_date);
+    const startDate = hasEventBounds ? parseValidIsoDate(obs?.event_start_date) : legacyDate;
+    const endDate = hasEventBounds ? parseValidIsoDate(obs?.event_end_date) : legacyDate;
     const rawTimeQuote = typeof obs?.time_quote === "string" ? obs.time_quote.trim() : "";
     const validTimeQuote = startDate !== undefined && endDate !== undefined && startDate <= endDate && rawTimeQuote.length > 0 && rawTimeQuote !== target.text.trim()
       ? findUnSplitSubstring(target.text, rawTimeQuote, spanTokens)

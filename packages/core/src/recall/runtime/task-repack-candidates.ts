@@ -9,7 +9,8 @@ import {
   type PhysicalByteInterval,
   type RecallTaskEvidenceContext,
   type ScopeInventoryPin,
-  type SourceDisclosure
+  type SourceDisclosure,
+  type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { computeVersionedIntervalUnionBytes } from "../observation/interval-union-pack-selector.js";
 import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
@@ -405,11 +406,12 @@ export function dropTrailingLowestTierRoot(trimmed: string[], candsByRoot: Reado
 /** Builds distinct byte-fitting candidate slot trials for one fixed trimmed root list. */
 export function collectWidthTrials(params: Readonly<{
   trimmed: readonly string[]; pool: Readonly<{ byRoot: Map<string, PoolSlot> }>; baseIndex: InformationIndex;
-  baseTask: RecallTaskEvidenceContext; input: ConditionalFieldRecallRequest; maxTotalTokens: number;
+  baseTask: RecallTaskEvidenceContext; input: ConditionalFieldRecallRequest; maxTotalTokens: number; meter?: SourceSemanticResourceLedger;
   nonSourceCount: number; isPassage: boolean; selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
   singletonSlotByRoot: ReadonlyMap<string, PoolSlot>; witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
 }>): RepackSlotTrial[] {
   const { trimmed, pool, baseIndex, baseTask, input, maxTotalTokens, nonSourceCount, isPassage, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot } = params;
+  params.meter?.charge(1, 0, "repack width candidate probe");
   const shareSlots = buildIncrementalShareSlots(trimmed, pool, baseIndex, baseTask, input, maxTotalTokens, singletonSlotByRoot, witnessSlotByRoot);
   const witnessSlots = new Map<string, PoolSlot>();
   for (const r of trimmed) {
@@ -434,7 +436,7 @@ export function collectWidthTrials(params: Readonly<{
 /** Finds byte-fitting trials at current width or next narrower width by dropping trailing lowest-tier roots. */
 export function nextFittingWidthTrials(params: Readonly<{
   trimmed: string[]; pool: Readonly<{ byRoot: Map<string, PoolSlot> }>; baseIndex: InformationIndex;
-  baseTask: RecallTaskEvidenceContext; input: ConditionalFieldRecallRequest; maxTotalTokens: number;
+  baseTask: RecallTaskEvidenceContext; input: ConditionalFieldRecallRequest; maxTotalTokens: number; meter?: SourceSemanticResourceLedger;
   nonSourceCount: number; isPassage: boolean; selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
   singletonSlotByRoot: ReadonlyMap<string, PoolSlot>; witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
   candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>;

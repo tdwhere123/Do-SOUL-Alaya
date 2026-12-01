@@ -369,7 +369,7 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     const cat = catWith(r02, ["Alex's place yesterday", "yesterday", "and also at Mike's place", "I want to go to a BBQ and football"]);
     const temporal = {
       kind: "interval" as const, start_iso: "2023-05-20T00:00:00Z", end_iso: "2023-05-20T23:59:59Z",
-      time_span_id: requireHostSpan(cat, "yesterday").span_id, caller_time_quote: "yesterday"
+      time_span_id: requireHostSpan(cat, "Alex's place yesterday").span_id, caller_time_quote: "yesterday"
     };
     const baseObs = {
       task_revision: "rev-plan", root_id: r02.root_id, source_version: r02.source_version, content_digest: r02.content_digest,
@@ -442,7 +442,7 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       subject_match: "true", category_match: "true", realization_state: "realized_current",
       temporal_reading: {
         kind: "interval", start_iso: "2023-05-07T00:00:00Z", end_iso: "2023-05-07T23:59:59Z",
-        time_span_id: requireHostSpan(r23Cat, "two weeks ago").span_id, caller_time_quote: "two weeks ago"
+        time_span_id: requireHostSpan(r23Cat, "BBQ two weeks ago at Mike's place").span_id, caller_time_quote: "two weeks ago"
       }
     });
     if (mikeDatedRes.status !== "admitted") throw new Error(mikeDatedRes.reason);
@@ -471,7 +471,7 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       canonical_key: "dinner-sarah", subject_match: "true", category_match: "true", realization_state: "realized_current",
       temporal_reading: {
         kind: "interval", start_iso: "2023-05-24T00:00:00Z", end_iso: "2023-05-24T23:59:59Z",
-        time_span_id: requireHostSpan(r18Cat, "last week").span_id, caller_time_quote: "last week"
+        time_span_id: requireHostSpan(r18Cat, "Italian feast at Sarah's place last week").span_id, caller_time_quote: "last week"
       }
     });
     if (sarahRes.status !== "admitted") throw new Error(sarahRes.reason);
@@ -1038,11 +1038,11 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       recorded_at: "2023-05-20T05:26:00Z"
     };
     const fullText = expInterval.text;
-    const catInt = catWith(expInterval, [fullText, "On May 30 Bob left", "on May 3 Alice arrived", "2023-05-19 at 12:00"]);
+    const catInt = catWith(expInterval, [fullText, "On May 30 Bob left", "on May 3 Alice arrived", "meeting 2023-05-19 at 12:00"]);
     const fullSpanId = requireHostSpan(catInt, fullText).span_id;
     const bobSpanId = requireHostSpan(catInt, "On May 30 Bob left").span_id;
     const aliceSpanId = requireHostSpan(catInt, "on May 3 Alice arrived").span_id;
-    const mtgSpanId = requireHostSpan(catInt, "2023-05-19 at 12:00").span_id;
+    const mtgSpanId = requireHostSpan(catInt, "meeting 2023-05-19 at 12:00").span_id;
 
     const pointInt = admitGroundedObservation(catInt, {
       observation_id: "op-point-int", task_revision: "rev-op", root_id: expInterval.root_id,
@@ -1116,5 +1116,64 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     ], { verify_proposal_operands: true });
     expect(siblingBatch.admitted.find((o) => o.observation_id === "sib-bob")?.temporal_reading.kind).toBe("undated");
     expect(siblingBatch.admitted.find((o) => o.observation_id === "sib-alice")?.temporal_reading.kind).toBe("interval");
+
+    // 6. Unspaced CJK numeric boundaries ("在6月12日开会买了3台电脑"), whole-span time_span_id != mention_span_id check, and linear scan metering.
+    const expCjk = makeExp("r-op-cjk", "在6月12日开会买了3台电脑；备注单句", "del-opcjk", "R09");
+    const catCjk = catWith(expCjk, ["在6月12日开会买了3台电脑", "备注单句"]);
+    const cjkSpanId = requireHostSpan(catCjk, "在6月12日开会买了3台电脑").span_id;
+    const noteSpanId = requireHostSpan(catCjk, "备注单句").span_id;
+
+    const splitCjk = admitGroundedObservation(catCjk, {
+      observation_id: "op-cjk-split-12", task_revision: "rev-op", root_id: expCjk.root_id,
+      source_version: expCjk.source_version, content_digest: expCjk.content_digest,
+      mention_span_id: cjkSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2023-06-01T00:00:00Z", end_iso: "2023-06-01T23:59:59Z",
+        time_span_id: cjkSpanId, caller_time_quote: "6月1"
+      }
+    }, { verify_proposal_operands: true });
+    if (splitCjk.status === "admitted") expect(splitCjk.observation.temporal_reading.kind).toBe("undated");
+
+    const validCjk = admitGroundedObservation(catCjk, {
+      observation_id: "op-cjk-valid-12", task_revision: "rev-op", root_id: expCjk.root_id,
+      source_version: expCjk.source_version, content_digest: expCjk.content_digest,
+      mention_span_id: cjkSpanId, value_quote: "3台",
+      measure: { value: 3, unit: "台", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2023-06-12T00:00:00Z", end_iso: "2023-06-12T23:59:59Z",
+        time_span_id: cjkSpanId, caller_time_quote: "6月12日"
+      }
+    }, { verify_proposal_operands: true });
+    expect(validCjk.status).toBe("admitted");
+    if (validCjk.status === "admitted") expect(validCjk.observation.temporal_reading.kind).toBe("interval");
+
+    const wholeSeparateTimeSpan = admitGroundedObservation(catCjk, {
+      observation_id: "op-whole-other-timespan", task_revision: "rev-op", root_id: expCjk.root_id,
+      source_version: expCjk.source_version, content_digest: expCjk.content_digest,
+      mention_span_id: cjkSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2023-06-12T00:00:00Z", end_iso: "2023-06-12T23:59:59Z",
+        time_span_id: noteSpanId, caller_time_quote: "备注单句"
+      }
+    }, { verify_proposal_operands: true });
+    if (wholeSeparateTimeSpan.status === "admitted") expect(wholeSeparateTimeSpan.observation.temporal_reading.kind).toBe("undated");
+
+    const repeated = "a".repeat(256);
+    const expRep = makeExp("r-op-rep", repeated, "del-oprep", "R10");
+    const catRep = catWith(expRep, [repeated]);
+    const repSpanId = requireHostSpan(catRep, repeated).span_id;
+    const tinyMeter = new SourceSemanticResourceLedger({ work_units: 20, memory_bytes: 65_536 });
+    expect(() =>
+      admitGroundedObservation(catRep, {
+        observation_id: "op-rep-meter", task_revision: "rev-op", root_id: expRep.root_id,
+        source_version: expRep.source_version, content_digest: expRep.content_digest,
+        mention_span_id: repSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+        temporal_reading: {
+          kind: "interval", start_iso: "2023-06-12T00:00:00Z", end_iso: "2023-06-12T23:59:59Z",
+          time_span_id: repSpanId, caller_time_quote: "aa"
+        }
+      }, { verify_proposal_operands: true, meter: tinyMeter })
+    ).toThrow(/quote (?:span scan|match hit)/);
   });
 });

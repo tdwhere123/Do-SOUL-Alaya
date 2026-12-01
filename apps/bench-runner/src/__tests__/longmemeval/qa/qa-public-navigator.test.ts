@@ -2089,7 +2089,7 @@ describe("qa-public-navigator", () => {
     const digest = `sha256:${"f".repeat(64)}`;
     const menu = [
       { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 90, deliveryId: "del-1", label: "R01", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: May 30 shipment cost 30 dollars, May 30 also had 30 minutes walk and -5 C temp, bonus 1e3 pts yesterday." },
-      { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 55, deliveryId: "del-1", label: "R02", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: Updated 6/10 May 3 shipment status and CJK 6月10日 note for 3 dollars." }
+      { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 75, deliveryId: "del-1", label: "R02", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: Updated 6/10 May 3 shipment status and 在6月12日开会 note for 3 dollars." }
     ];
     const built = await buildTaskEvidenceProposals({
       question: "Check dates and values",
@@ -2101,19 +2101,23 @@ describe("qa-public-navigator", () => {
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", entity_slug: "split_date", event_start_date: "2023-05-03", event_end_date: "2023-05-03", time_quote: "May 3" },
+          { ref: "C02", entity_slug: "cjk_split_date", event_start_date: "2023-06-01", event_end_date: "2023-06-01", time_quote: "6月1" },
+          { ref: "C01", entity_slug: "invalid_end_date", event_start_date: "2023-06-05", event_end_date: "2023-06-31", time_quote: "yesterday" },
           { ref: "C01", entity_slug: "inverted_range", event_start_date: "2023-06-10", event_end_date: "2023-06-09", time_quote: "yesterday" },
           { ref: "C01", entity_slug: "sameday_noquote", event_start_date: "2023-06-10", event_end_date: "2023-06-10" },
           { ref: "C01", entity_slug: "dur", measure: { value: 30, unit: "min", kind: "extensive", state_key: "dur" }, value_quote: "30 minutes" },
           { ref: "C01", entity_slug: "cost", measure: { value: 30, unit: "USD", kind: "extensive", state_key: "cost" }, value_quote: "30 dollars" },
           { ref: "C01", entity_slug: "temp", measure: { value: -5, unit: "C", kind: "intensive", state_key: "temp" }, value_quote: "-5 C" },
           { ref: "C01", entity_slug: "sci", event_start_date: "2023-06-09", event_end_date: "2023-06-09", time_quote: "yesterday", measure: { value: 1000, unit: "pts", kind: "extensive", state_key: "pts" }, value_quote: "1e3 pts" },
-          { ref: "C02", entity_slug: "cost", measure: { value: 3, unit: "USD", kind: "extensive", state_key: "cost" }, event_start_date: "2023-06-10", event_end_date: "2023-06-10", time_quote: "6月10日", supersedes_ref: "C01" },
+          { ref: "C02", entity_slug: "cost", measure: { value: 3, unit: "USD", kind: "extensive", state_key: "cost" }, event_start_date: "2023-06-12", event_end_date: "2023-06-12", time_quote: "6月12日", supersedes_ref: "C01" },
           { ref: "C02", entity_slug: "ambig", event_start_date: "2023-06-10", event_end_date: "2023-06-10", time_quote: "6/10", supersedes_ref: "C01" }
         ]
       })
     });
     const props = built.request.observation_proposals ?? [];
     expect(props.find((p) => p.canonical_key === "split_date")?.temporal_reading).toEqual({ kind: "undated" });
+    expect(props.find((p) => p.canonical_key === "cjk_split_date")?.temporal_reading).toEqual({ kind: "undated" });
+    expect(props.find((p) => p.canonical_key === "invalid_end_date")?.temporal_reading).toEqual({ kind: "undated" });
     expect(props.find((p) => p.canonical_key === "inverted_range")?.temporal_reading).toEqual({ kind: "undated" });
     expect(props.find((p) => p.canonical_key === "sameday_noquote")?.temporal_reading).toEqual({ kind: "undated" });
     expect(props.find((p) => p.canonical_key === "dur")?.measure).toMatchObject({ value: 30, unit: "min" });
@@ -2127,7 +2131,7 @@ describe("qa-public-navigator", () => {
     const costC01 = props.find((p) => p.canonical_key === "cost" && p.measure?.value === 30);
     const costC02 = props.find((p) => p.canonical_key === "cost" && p.measure?.value === 3);
     expect(costC01).toBeDefined();
-    expect(costC02?.temporal_reading).toMatchObject({ kind: "interval", start_iso: "2023-06-10T00:00:00.000Z", end_iso: "2023-06-10T23:59:59.999Z", caller_time_quote: "6月10日" });
+    expect(costC02?.temporal_reading).toMatchObject({ kind: "interval", start_iso: "2023-06-12T00:00:00.000Z", end_iso: "2023-06-12T23:59:59.999Z", caller_time_quote: "6月12日" });
     expect(costC02?.supersedes_observation_id).toBe(costC01?.observation_id);
     expect(props.find((p) => p.canonical_key === "ambig")?.supersedes_observation_id).toBeUndefined();
 

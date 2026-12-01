@@ -258,7 +258,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
     const trimmed = [...incrementalRoots];
     for (let trimSteps = 0; trimmed.length > 0 && trimSteps < 6 && fallbackMeter.work >= 1; trimSteps += 1) {
       const fitted = nextFittingWidthTrials({
-        trimmed, pool, baseIndex, baseTask, input, maxTotalTokens: budget.max_total_tokens,
+        trimmed, pool, baseIndex, baseTask, input, maxTotalTokens: budget.max_total_tokens, meter: fallbackMeter,
         nonSourceCount: nonSourceEntries.length, isPassage, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot
       });
       if (fitted.length === 0) break;

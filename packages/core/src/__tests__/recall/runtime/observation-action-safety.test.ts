@@ -10,6 +10,7 @@ import { framingReserve } from "../../../recall/runtime/recall-page-fit.js";
 import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "../../../recall/runtime/recall-index-commit.js";
 import { readSelectionDiagnostics, recordIndexTaskSelection, selectTaskEvidencePageOrder } from "../../../recall/runtime/task-evidence-page-selection.js";
 import { buildInitialPool, repackWithAcquiredCandidates } from "../../../recall/runtime/task-evidence-loop-repack.js";
+import { nextFittingWidthTrials } from "../../../recall/runtime/task-repack-candidates.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { executeGapAction, type PoolSlot } from "../../../recall/runtime/task-observation-actions.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID }
@@ -2150,7 +2151,7 @@ describe("observation action safety invariants", () => {
     const trimAdded = trimObs.map((r) => r.exp.root_id);
     const trimReq = {
       ...reqInput,
-      budget: { ...reqInput.budget, work_units: 150 },
+      budget: { ...reqInput.budget, work_units: 160 },
       task_evidence: { mode: "select" as const, contract, observations: trimObs.map((r) => r.obs), max_observation_steps: 1 }
     } as unknown as ConditionalFieldRecallRequest;
     const probeTrim = repackWithAcquiredCandidates({
@@ -2227,5 +2228,25 @@ describe("observation action safety invariants", () => {
       trialAcquiredRootIds: new Set(), fitCandidate: () => true
     });
     expect(fragRejected.retainIncumbentBackup).toBe(true);
+
+    // Width-probing ledger gate: nextFittingWidthTrials charges each width BEFORE building candidates and fails closed when work < width.
+    const widthMeter = new SourceSemanticResourceLedger({ work_units: 1, memory_bytes: 65_536 });
+    expect(() =>
+      nextFittingWidthTrials({
+        trimmed: ["root-ob-0", "root-ob-1"],
+        pool,
+        baseIndex: seedRun.index,
+        baseTask: reqInput.task_evidence!,
+        input: reqInput,
+        maxTotalTokens: 1,
+        meter: widthMeter,
+        nonSourceCount: 0,
+        isPassage: false,
+        selectedSlotByRoot: new Map(),
+        singletonSlotByRoot: new Map(),
+        witnessSlotByRoot: new Map(),
+        candsByRoot: new Map()
+      })
+    ).toThrow(/repack width candidate probe/);
   });
 });
