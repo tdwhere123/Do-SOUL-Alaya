@@ -12,7 +12,7 @@ import {
   rmSync,
   writeSync
 } from "node:fs";
-import { tmpdir } from "node:os";
+import os from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import {
@@ -28,6 +28,8 @@ import {
 
 const MAX_ARTIFACT_TREE_DEPTH = 16;
 const MAX_ARTIFACT_TREE_ENTRIES = 512;
+export const MAX_STAGED_ARTIFACT_FILES = 128;
+export const MAX_STAGED_ARTIFACT_BYTES = 1024 * 1024 * 1024;
 
 export function validateAdmittedModelCacheDir(rawCacheRoot: string, label: string): string {
   assertNotHeldOut(rawCacheRoot);
@@ -100,6 +102,19 @@ export function validatePosixModelIdSegments(modelId: string): readonly string[]
   return segments;
 }
 
+export interface StageArtifactLimits {
+  readonly maxFiles?: number;
+  readonly maxBytes?: number;
+}
+
+interface StagingCounters {
+  entries: number;
+  files: number;
+  bytes: number;
+  readonly maxFiles: number;
+  readonly maxBytes: number;
+}
+
 /**
  * Validates model artifact paths inside `rawCacheRoot` (strictly POSIX `/`,
  * no symlinks, no hardlinks, no held-out paths, no cache escapes) and copies
@@ -109,7 +124,8 @@ export function validatePosixModelIdSegments(modelId: string): readonly string[]
 export function stageVerifiedModelArtifactCache(
   rawCacheRoot: string,
   modelId: string,
-  admittedDevInos?: Set<string>
+  admittedDevInos?: Set<string>,
+  limits: StageArtifactLimits = {}
 ): StagedModelArtifactCache {
   const segments = validatePosixModelIdSegments(modelId);
   const boundCacheRoot = validateAdmittedModelCacheDir(rawCacheRoot, "model-cache");
@@ -138,17 +154,27 @@ export function stageVerifiedModelArtifactCache(
     }
   }
 
-  const stagedCacheRoot = mkdtempSync(join(tmpdir(), "alaya-preproduce-onnx-"));
+  const tmpParent = validateAdmittedModelCacheDir(os.tmpdir(), "tmpdir");
+  const stagedCacheRoot = mkdtempSync(join(tmpParent, "alaya-preproduce-onnx-"));
   try {
-    chmodSync(stagedCacheRoot, 0o700);
     assertNotHeldOut(stagedCacheRoot);
+    if (!isKernelContainedPath(tmpParent, stagedCacheRoot)) {
+      throw new AlayaError("CONFLICT", `staged ONNX cache root escapes tmpdir: ${stagedCacheRoot}`);
+    }
+    chmodSync(stagedCacheRoot, 0o700);
     let stagedModelRoot = stagedCacheRoot;
     for (const segment of segments) {
       stagedModelRoot = join(stagedModelRoot, segment);
       mkdirSync(stagedModelRoot, { mode: 0o700 });
       chmodSync(stagedModelRoot, 0o700);
     }
-    const state = { entries: 0 };
+    const state: StagingCounters = {
+      entries: 0,
+      files: 0,
+      bytes: 0,
+      maxFiles: limits.maxFiles ?? MAX_STAGED_ARTIFACT_FILES,
+      maxBytes: limits.maxBytes ?? MAX_STAGED_ARTIFACT_BYTES
+    };
     traverseAndStageModelDir(boundCacheRoot, current, stagedModelRoot, 0, state, admittedDevInos);
     return { sourceCacheRoot: boundCacheRoot, stagedCacheRoot };
   } catch (error) {
@@ -162,7 +188,7 @@ function traverseAndStageModelDir(
   sourceDirPath: string,
   destDirPath: string,
   depth: number,
-  state: { entries: number },
+  state: StagingCounters,
   admittedDevInos?: Set<string>
 ): void {
   if (depth > MAX_ARTIFACT_TREE_DEPTH) {
@@ -199,7 +225,11 @@ function traverseAndStageModelDir(
     if (st.nlink !== 1) {
       throw new AlayaError("CONFLICT", `refusing hard-linked local ONNX model artifact (${st.nlink} links): ${sourceEntryPath}`);
     }
-    stageVerifiedModelArtifactFile(sourceEntryPath, destEntryPath, st.dev, st.ino, admittedDevInos);
+    state.files += 1;
+    if (state.files > state.maxFiles) {
+      throw new AlayaError("VALIDATION", `local ONNX artifact file capacity exceeded (>${state.maxFiles} files)`);
+    }
+    stageVerifiedModelArtifactFile(sourceEntryPath, destEntryPath, st.dev, st.ino, state, admittedDevInos);
   }
 }
 
@@ -208,6 +238,7 @@ function stageVerifiedModelArtifactFile(
   destPath: string,
   expectedDev: number,
   expectedIno: number,
+  state: StagingCounters,
   admittedDevInos?: Set<string>
 ): void {
   if (!isKernelPhysicalNamedPath(sourcePath)) {
@@ -219,13 +250,16 @@ function stageVerifiedModelArtifactFile(
     if (!beforeStat.isFile() || beforeStat.nlink !== 1 || beforeStat.dev !== expectedDev || beforeStat.ino !== expectedIno) {
       throw new AlayaError("CONFLICT", `local ONNX model artifact failed link/inode verification: ${sourcePath}`);
     }
+    if (state.bytes + beforeStat.size > state.maxBytes) {
+      throw new AlayaError("VALIDATION", `local ONNX staged artifact byte limit exceeded (>${state.maxBytes} bytes)`);
+    }
     const writeFd = openSync(
       destPath,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
       0o600
     );
     try {
-      copyFdBytes(readFd, writeFd);
+      copyFdBytes(readFd, writeFd, state);
     } finally {
       closeSync(writeFd);
     }
@@ -247,11 +281,15 @@ function stageVerifiedModelArtifactFile(
   }
 }
 
-function copyFdBytes(readFd: number, writeFd: number): void {
+function copyFdBytes(readFd: number, writeFd: number, state: StagingCounters): void {
   const buffer = Buffer.allocUnsafe(65_536);
   for (;;) {
     const bytesRead = readSync(readFd, buffer, 0, buffer.length, null);
     if (bytesRead === 0) break;
+    state.bytes += bytesRead;
+    if (state.bytes > state.maxBytes) {
+      throw new AlayaError("VALIDATION", `local ONNX staged artifact byte limit exceeded (>${state.maxBytes} bytes)`);
+    }
     let offset = 0;
     while (offset < bytesRead) {
       offset += writeSync(writeFd, buffer, offset, bytesRead - offset);

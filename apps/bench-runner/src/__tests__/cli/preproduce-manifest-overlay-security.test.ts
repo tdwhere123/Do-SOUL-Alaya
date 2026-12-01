@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import {
   existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync
 } from "node:fs";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -18,6 +18,9 @@ import {
 } from "@do-soul/alaya-storage";
 import { publishMessages, publishStatement } from "../../../../../packages/storage/src/__tests__/repos/source-index/source-template-fixture.js";
 import { runPreproduceManifestCommand } from "../../cli/preproduce-manifest/command.js";
+import {
+  MAX_STAGED_ARTIFACT_BYTES, MAX_STAGED_ARTIFACT_FILES, stageVerifiedModelArtifactCache
+} from "../../cli/preproduce-manifest/model-cache.js";
 import { readCurrentExtractionAuthorityRevision } from "../../runs/extraction/authority/inspection.js";
 import { SemanticChainConfigSchema, chainIdentity, writeChainArtifact } from "../../runs/recall-measurement/contract.js";
 
@@ -333,29 +336,19 @@ describe("preproduce-manifest overlay security and publication boundaries", () =
     const manifestIn = join(root, "manifest_in.json");
     writeFileSync(manifestIn, JSON.stringify({
       schema_version: 1,
-      lme60: [{
-        question_id: "q-overlap",
-        snapshot_path: snapPath,
-        snapshot_sha256: seeded.sha256,
-        workspace_id: "ws-overlap",
-        chain_config_path: chainPath
-      }]
-    }, null, 2));
+      lme60: [{ question_id: "q-overlap", snapshot_path: snapPath, snapshot_sha256: seeded.sha256, workspace_id: "ws-overlap", chain_config_path: chainPath }]
+    }));
 
     const outOverlap = await runWithCapturedStderr([
-      "--manifest", manifestIn,
-      "--out-dir", join(execCacheRoot, "nested-out"),
-      "--manifest-out", join(root, "manifest_out_a.json"),
-      "--complete-statement-relations"
+      "--manifest", manifestIn, "--out-dir", join(execCacheRoot, "nested-out"),
+      "--manifest-out", join(root, "manifest_out_a.json"), "--complete-statement-relations"
     ]);
     expect(outOverlap.code).toBe(2);
     expect(outOverlap.stderr).toContain("overlaps");
 
     const manifestOverlap = await runWithCapturedStderr([
-      "--manifest", manifestIn,
-      "--out-dir", join(root, "clean-out"),
-      "--manifest-out", join(execCacheRoot, "manifest_out.json"),
-      "--complete-statement-relations"
+      "--manifest", manifestIn, "--out-dir", join(root, "clean-out"),
+      "--manifest-out", join(execCacheRoot, "manifest_out.json"), "--complete-statement-relations"
     ]);
     expect(manifestOverlap.code).toBe(2);
     expect(manifestOverlap.stderr).toContain("overlaps");
@@ -364,63 +357,80 @@ describe("preproduce-manifest overlay security and publication boundaries", () =
   it("allows differing non-held-out execution.cache_root values by default but rejects the conflict with --complete-statement-relations", async () => {
     const root = mkdtempSync(join(tmpdir(), "preproduce-cache-conflict-"));
     roots.push(root);
-    const cacheA = join(root, "cache-a");
-    const cacheB = join(root, "cache-b");
+    const cacheA = join(root, "cache-a"), cacheB = join(root, "cache-b");
     mkdirSync(cacheA, { recursive: true });
     mkdirSync(cacheB, { recursive: true });
 
     const snapPath = join(root, "snap.sqlite");
     const seeded = createReadySnapshotWithPendingRelations({
-      dbPath: snapPath,
-      workspaceId: "ws-shared",
-      relations: ["security deposit amount"]
+      dbPath: snapPath, workspaceId: "ws-shared", relations: ["security deposit amount"]
     });
-    const chainA = writeChainFixture({
-      root, suffix: "a", snapPath, seeded, workspaceId: "ws-shared", cacheRoot: cacheA
-    });
-    const chainB = writeChainFixture({
-      root, suffix: "b", snapPath, seeded, workspaceId: "ws-shared", cacheRoot: cacheB
-    });
+    const chainA = writeChainFixture({ root, suffix: "a", snapPath, seeded, workspaceId: "ws-shared", cacheRoot: cacheA });
+    const chainB = writeChainFixture({ root, suffix: "b", snapPath, seeded, workspaceId: "ws-shared", cacheRoot: cacheB });
     const manifestIn = join(root, "manifest_in.json");
     writeFileSync(manifestIn, JSON.stringify({
       schema_version: 1,
       lme60: [
-        {
-          question_id: "q-1",
-          snapshot_path: snapPath,
-          snapshot_sha256: seeded.sha256,
-          workspace_id: "ws-shared",
-          chain_config_path: chainA
-        },
-        {
-          question_id: "q-2",
-          snapshot_path: snapPath,
-          snapshot_sha256: seeded.sha256,
-          workspace_id: "ws-shared",
-          chain_config_path: chainB
-        }
+        { question_id: "q-1", snapshot_path: snapPath, snapshot_sha256: seeded.sha256, workspace_id: "ws-shared", chain_config_path: chainA },
+        { question_id: "q-2", snapshot_path: snapPath, snapshot_sha256: seeded.sha256, workspace_id: "ws-shared", chain_config_path: chainB }
       ]
-    }, null, 2));
+    }));
 
-    const defaultOutDir = join(root, "default-out");
-    const defaultManifestOut = join(root, "default_manifest_out.json");
+    const defaultOutDir = join(root, "default-out"), defaultManifestOut = join(root, "default_manifest_out.json");
     const defaultRes = await runWithCapturedStderr([
-      "--manifest", manifestIn,
-      "--out-dir", defaultOutDir,
-      "--manifest-out", defaultManifestOut
+      "--manifest", manifestIn, "--out-dir", defaultOutDir, "--manifest-out", defaultManifestOut
     ]);
     expect(defaultRes.code).toBe(0);
     expect(existsSync(defaultManifestOut)).toBe(true);
     expect(existsSync(join(defaultOutDir, "preproduction_receipt.json"))).toBe(true);
 
     const completeRes = await runWithCapturedStderr([
-      "--manifest", manifestIn,
-      "--out-dir", join(root, "complete-out"),
-      "--manifest-out", join(root, "complete_manifest_out.json"),
-      "--complete-statement-relations"
+      "--manifest", manifestIn, "--out-dir", join(root, "complete-out"),
+      "--manifest-out", join(root, "complete_manifest_out.json"), "--complete-statement-relations"
     ]);
     expect(completeRes.code).toBe(2);
     expect(completeRes.stderr).toContain("conflicting source_index execution.cache_root");
+  });
+
+  it("rejects held-out tmpdir before creating staging dirs and enforces staging byte/file caps with cleanup", async () => {
+    expect(MAX_STAGED_ARTIFACT_BYTES).toBe(1024 * 1024 * 1024);
+    expect(MAX_STAGED_ARTIFACT_FILES).toBe(128);
+    const root = mkdtempSync(join(tmpdir(), "preproduce-tmpdir-cap-"));
+    roots.push(root);
+    const modelCacheDir = join(root, "onnx-cache");
+    const modelDir = seedModelCacheFixture(modelCacheDir);
+    const heldOutTmp = join(root, "held_out_tmp");
+    mkdirSync(heldOutTmp, { recursive: true });
+    const snapPath = join(root, "snap.sqlite");
+    const seeded = createReadySnapshotWithPendingRelations({
+      dbPath: snapPath, workspaceId: "ws-tmp", relations: ["apartment rent budget"]
+    });
+    const manifestIn = join(root, "manifest_in.json");
+    writeFileSync(manifestIn, JSON.stringify({
+      schema_version: 1,
+      lme60: [{ question_id: "q-tmp", snapshot_path: snapPath, snapshot_sha256: seeded.sha256, workspace_id: "ws-tmp" }]
+    }));
+
+    const tmpSpy = vi.spyOn(os, "tmpdir").mockReturnValue(heldOutTmp);
+    const heldOutRes = await runWithCapturedStderr([
+      "--manifest", manifestIn, "--out-dir", join(root, "out-tmp"),
+      "--manifest-out", join(root, "manifest_tmp.json"), "--complete-statement-relations", "--model-cache", modelCacheDir
+    ]);
+    expect(heldOutRes.code).toBe(2);
+    expect(heldOutRes.stderr).toContain("held-out path refused");
+    expect(readdirSync(heldOutTmp)).toEqual([]);
+    tmpSpy.mockRestore();
+
+    const stageParent = join(root, "stage-parent");
+    mkdirSync(stageParent, { recursive: true });
+    writeFileSync(join(modelDir, "part-a.bin"), Buffer.alloc(1024, 0x61));
+    writeFileSync(join(modelDir, "part-b.bin"), Buffer.alloc(1024, 0x62));
+    const stageTmpSpy = vi.spyOn(os, "tmpdir").mockReturnValue(stageParent);
+    expect(() => stageVerifiedModelArtifactCache(modelCacheDir, MODEL_ID, undefined, { maxBytes: 1500 })).toThrow("byte limit exceeded");
+    expect(readdirSync(stageParent)).toEqual([]);
+    expect(() => stageVerifiedModelArtifactCache(modelCacheDir, MODEL_ID, undefined, { maxFiles: 1 })).toThrow("file capacity exceeded");
+    expect(readdirSync(stageParent)).toEqual([]);
+    stageTmpSpy.mockRestore();
   });
 
   it("stages private 0o700 cacheDir from descriptor bytes, removes it on close, and aborts without publishing if close fails", async () => {
