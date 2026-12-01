@@ -102,7 +102,8 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
               category_match: "true",
               realization_state: "realized_current",
               entity_slug: "team-laptops",
-              effective_date: "2023-06-06",
+              event_start_date: "2023-05-30",
+              event_end_date: "2023-06-11",
               time_quote: "last week",
               measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" },
               value_quote: "Purchased"

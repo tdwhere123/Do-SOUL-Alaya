@@ -1676,10 +1676,12 @@ describe("qa-public-navigator", () => {
     const props = nav.taskEvidence.observation_proposals ?? [];
     expect(props).toHaveLength(5);
     expect(props[0]).toMatchObject({
-      observation_id: "prop-1", canonical_key: "2", effective_at_iso: "2023-06-06T00:00:00.000Z",
+      observation_id: "prop-1", canonical_key: "2",
+      temporal_reading: { kind: "interval", start_iso: "2023-06-06T00:00:00.000Z", end_iso: "2023-06-06T23:59:59.999Z", caller_time_quote: "Tuesday" },
       measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" },
       state_value: "Boston", bindings: { weekday: "2", state_key: "run_dist" }
     });
+    expect(props[0]?.effective_at_iso).toBeUndefined();
     expect(props[0]?.supersedes_observation_id).toBeUndefined();
     expect(props[1]?.effective_at_iso).toBeUndefined();
     expect(props[1]?.canonical_key).toBe("2");
@@ -1962,10 +1964,10 @@ describe("qa-public-navigator", () => {
       observation_id: "prop-1", canonical_key: "bailey", value_quote: "$300",
       measure: { value: 300, unit: "USD", kind: "extensive" },
       temporal_reading: { kind: "interval", start_iso: "2023-02-01T00:00:00.000Z", end_iso: "2023-02-01T23:59:59.999Z", time_span_id: "sp_1111222233334444_S1", caller_time_quote: "February 1st" },
-      effective_at_iso: "2023-02-01T00:00:00.000Z",
       goal_ids: ["g1", "g2"],
       bindings: { referent: "bailey" }
     });
+    expect(props[0]?.effective_at_iso).toBeUndefined();
     // Hallucinated questionDate (2023-12-01 != recordedAt 2023-02-01), ungrounded measure (999 not in span), split-token 30 in 300, and value_quote on unmeasured observation are stripped
     expect(props[1]?.canonical_key).toBe("oliver");
     expect(props[1]?.effective_at_iso).toBeUndefined();
@@ -2083,11 +2085,11 @@ describe("qa-public-navigator", () => {
     expect(nav.taskEvidence.observation_proposals?.map((p) => p.goal_ids)).toEqual([["g1"], ["g2"]]);
   });
 
-  it("enforces timeQuoteMatchesIsoDate, negative/distinct measure keys, multi-operand supersession, truncated merge cleanup, and initialDeliveryId directory resolution", async () => {
+  it("enforces unsplit time_quote/value_quote bounds, multi-day event intervals, explicit numeric measures, acyclic state_key supersession, and initialDeliveryId binding", async () => {
     const digest = `sha256:${"f".repeat(64)}`;
     const menu = [
       { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 90, deliveryId: "del-1", label: "R01", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: May 30 shipment cost 30 dollars, May 30 also had 30 minutes walk and -5 C temp, bonus 1e3 pts yesterday." },
-      { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 55, deliveryId: "del-1", label: "R02", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: Updated 6/10 May 3 shipment status and CJK 6月10日 note." }
+      { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 55, deliveryId: "del-1", label: "R02", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: Updated 6/10 May 3 shipment status and CJK 6月10日 note for 3 dollars." }
     ];
     const built = await buildTaskEvidenceProposals({
       question: "Check dates and values",
@@ -2098,32 +2100,34 @@ describe("qa-public-navigator", () => {
       dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
-          { ref: "C01", entity_slug: "bad_cal", effective_date: "2023-06-09", time_quote: "May 30" },
-          { ref: "C01", entity_slug: "split_date", effective_date: "2023-05-03", time_quote: "May 3" },
-          { ref: "C01", entity_slug: "sameday_noquote", effective_date: "2023-06-10" },
+          { ref: "C01", entity_slug: "split_date", event_start_date: "2023-05-03", event_end_date: "2023-05-03", time_quote: "May 3" },
+          { ref: "C01", entity_slug: "inverted_range", event_start_date: "2023-06-10", event_end_date: "2023-06-09", time_quote: "yesterday" },
+          { ref: "C01", entity_slug: "sameday_noquote", event_start_date: "2023-06-10", event_end_date: "2023-06-10" },
           { ref: "C01", entity_slug: "dur", measure: { value: 30, unit: "min", kind: "extensive", state_key: "dur" }, value_quote: "30 minutes" },
           { ref: "C01", entity_slug: "cost", measure: { value: 30, unit: "USD", kind: "extensive", state_key: "cost" }, value_quote: "30 dollars" },
           { ref: "C01", entity_slug: "temp", measure: { value: -5, unit: "C", kind: "intensive", state_key: "temp" }, value_quote: "-5 C" },
-          { ref: "C01", entity_slug: "sci", effective_date: "2023-06-09", time_quote: "yesterday", measure: { value: 1000, unit: "pts", kind: "extensive", state_key: "pts" }, value_quote: "1e3 pts" },
-          { ref: "C02", entity_slug: "cost", measure: { value: 3, unit: "USD", kind: "extensive", state_key: "cost" }, effective_date: "2023-06-10", time_quote: "6月10日", supersedes_ref: "C01" },
-          { ref: "C02", entity_slug: "ambig", effective_date: "2023-06-10", time_quote: "6/10", supersedes_ref: "C01" }
+          { ref: "C01", entity_slug: "sci", event_start_date: "2023-06-09", event_end_date: "2023-06-09", time_quote: "yesterday", measure: { value: 1000, unit: "pts", kind: "extensive", state_key: "pts" }, value_quote: "1e3 pts" },
+          { ref: "C02", entity_slug: "cost", measure: { value: 3, unit: "USD", kind: "extensive", state_key: "cost" }, event_start_date: "2023-06-10", event_end_date: "2023-06-10", time_quote: "6月10日", supersedes_ref: "C01" },
+          { ref: "C02", entity_slug: "ambig", event_start_date: "2023-06-10", event_end_date: "2023-06-10", time_quote: "6/10", supersedes_ref: "C01" }
         ]
       })
     });
     const props = built.request.observation_proposals ?? [];
-    expect(props.find((p) => p.canonical_key === "bad_cal")?.effective_at_iso).toBeUndefined();
-    expect(props.find((p) => p.canonical_key === "split_date")?.effective_at_iso).toBeUndefined();
-    expect(props.find((p) => p.canonical_key === "sameday_noquote")?.effective_at_iso).toBeUndefined();
+    expect(props.find((p) => p.canonical_key === "split_date")?.temporal_reading).toEqual({ kind: "undated" });
+    expect(props.find((p) => p.canonical_key === "inverted_range")?.temporal_reading).toEqual({ kind: "undated" });
+    expect(props.find((p) => p.canonical_key === "sameday_noquote")?.temporal_reading).toEqual({ kind: "undated" });
     expect(props.find((p) => p.canonical_key === "dur")?.measure).toMatchObject({ value: 30, unit: "min" });
     expect(props.find((p) => p.canonical_key === "temp")?.measure).toMatchObject({ value: -5, unit: "C" });
     expect(props.find((p) => p.canonical_key === "sci")).toMatchObject({
-      effective_at_iso: "2023-06-09T00:00:00.000Z",
+      temporal_reading: { kind: "interval", start_iso: "2023-06-09T00:00:00.000Z", end_iso: "2023-06-09T23:59:59.999Z", caller_time_quote: "yesterday" },
       measure: { value: 1000, unit: "pts" },
       value_quote: "1e3 pts"
     });
+    expect(props.find((p) => p.canonical_key === "sci")?.effective_at_iso).toBeUndefined();
     const costC01 = props.find((p) => p.canonical_key === "cost" && p.measure?.value === 30);
     const costC02 = props.find((p) => p.canonical_key === "cost" && p.measure?.value === 3);
     expect(costC01).toBeDefined();
+    expect(costC02?.temporal_reading).toMatchObject({ kind: "interval", start_iso: "2023-06-10T00:00:00.000Z", end_iso: "2023-06-10T23:59:59.999Z", caller_time_quote: "6月10日" });
     expect(costC02?.supersedes_observation_id).toBe(costC01?.observation_id);
     expect(props.find((p) => p.canonical_key === "ambig")?.supersedes_observation_id).toBeUndefined();
 
@@ -2167,7 +2171,7 @@ describe("qa-public-navigator", () => {
     expect(openedDirs).toContain("del-init:R21");
     expect(openedDirs).not.toContain("del-bridge:R21");
 
-    // Numeric + imprecise-week + unconditional state_key supersession alignment
+    // Explicit numeric token grounding + caller-declared multi-day interval + unconditional state_key supersession alignment
     const numMenu = [
       { ref: "C01", spanId: "sp_5555666677778888_S1", startByte: 0, endByte: 95, deliveryId: "del-n", label: "R01", recordedAt: "2023-06-12T09:00:00.000Z", speaker: "User", text: "User: Last week on 2023-06-09 ran 5km in 5e-10s and Purchased 2 laptops; weight 70kg." },
       { ref: "C02", spanId: "sp_9999000011112222_S1", startByte: 0, endByte: 40, deliveryId: "del-n", label: "R02", recordedAt: "2023-06-12T09:00:00.000Z", speaker: "User", text: "User: Last week temp 37 C." }
@@ -2182,7 +2186,7 @@ describe("qa-public-navigator", () => {
           { ref: "C01", entity_slug: "zero_fail", measure: { value: 0, unit: "s", kind: "extensive" }, value_quote: "5e-10s" },
           { ref: "C01", entity_slug: "neg_date_fail", measure: { value: -6, unit: "d", kind: "intensive" }, value_quote: "-06" },
           { ref: "C01", entity_slug: "laptops_no_digit_vq", measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" }, value_quote: "Purchased" },
-          { ref: "C02", entity_slug: "entity-a", measure: { value: 37, unit: "C", kind: "intensive", state_key: "temperature" }, value_quote: "37 C", effective_date: "2023-06-08", time_quote: "Last week", supersedes_ref: "C01" }
+          { ref: "C02", entity_slug: "entity-a", measure: { value: 37, unit: "C", kind: "intensive", state_key: "temperature" }, value_quote: "37 C", event_start_date: "2023-05-30", event_end_date: "2023-06-11", time_quote: "Last week", supersedes_ref: "C01" }
         ]
       })
     });
@@ -2217,29 +2221,5 @@ describe("qa-public-navigator", () => {
     });
     expect(cycleBuilt.request.observation_proposals?.[0]?.supersedes_observation_id).toBe("prop-2");
     expect(cycleBuilt.request.observation_proposals?.[1]?.supersedes_observation_id).toBeUndefined();
-
-    // Out-of-range relative count ("100,000 days ago") never matches +9,999 days via fallback negation;
-    // "June 5, I bought 2024 screws" strips singular_instance=1 because 2024 is outside the winning date atom.
-    const advBuilt = await buildTaskEvidenceProposals({
-      question: "When and how many?", questionDate: "2024-06-15", objective: { kind: "open_qa" },
-      priorQueries: [], menu: [
-        { ref: "C01", spanId: "sp_1111000011110000_S1", startByte: 0, endByte: 40, deliveryId: "del-adv", label: "R01", recordedAt: "2024-06-12T10:00:00Z", text: "User: Archived 100,000 days ago in vault." },
-        { ref: "C02", spanId: "sp_2222000022220000_S1", startByte: 0, endByte: 55, deliveryId: "del-adv", label: "R02", recordedAt: "2024-06-12T10:00:00Z", text: "User: On June 5, I bought 2024 screws for the team." },
-        { ref: "C03", spanId: "sp_3333000033330000_S1", startByte: 0, endByte: 48, deliveryId: "del-adv", label: "R03", recordedAt: "2024-06-12T10:00:00Z", text: "User: Scheduled June 5–12, 2024 for launch." }
-      ], dirMenu: [],
-      chat: async () => JSON.stringify({
-        observations: [
-          { ref: "C01", entity_slug: "vault-archive", effective_date: "2051-10-28", time_quote: "100,000 days ago" },
-          { ref: "C02", entity_slug: "team-screws", effective_date: "2024-06-05", time_quote: "June 5, I bought 2024 screws", measure: { value: 1, unit: "screw", kind: "extensive", basis: "singular_instance" } },
-          { ref: "C03", entity_slug: "launch-window", effective_date: "2024-06-05", time_quote: "June 5" }
-        ]
-      })
-    });
-    expect(advBuilt.request.observation_proposals?.[0]?.temporal_reading.kind).toBe("undated");
-    expect(advBuilt.request.observation_proposals?.[0]?.effective_at_iso).toBeUndefined();
-    expect(advBuilt.request.observation_proposals?.[1]?.temporal_reading.kind).toBe("interval");
-    expect(advBuilt.request.observation_proposals?.[1]?.measure).toBeUndefined();
-    expect(advBuilt.request.observation_proposals?.[2]?.temporal_reading.kind).toBe("undated");
-    expect(advBuilt.request.observation_proposals?.[2]?.effective_at_iso).toBeUndefined();
   });
 });
