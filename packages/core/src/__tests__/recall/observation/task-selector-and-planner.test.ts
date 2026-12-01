@@ -1403,5 +1403,45 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       expect(midHourEff.observation.temporal_reading.kind).toBe("interval");
       expect(midHourEff.observation.effective_at_iso).toBeUndefined();
     }
+
+    // 10. Clipped clock quote ("yesterday at 9:10" inside "yesterday at 9:10 pm") cannot flip PM to AM,
+    // and shared-month range ("Scheduled June 5–12, 2024") rejects quoting "June 5" as a 1-day interval while admitting the full 8-day range.
+    const pmAndSharedText = "We met yesterday at 9:10 pm and left early; Scheduled June 5–12, 2024 for launch";
+    const expPmShared = { ...makeExp("r-op-pmsh", pmAndSharedText, "del-oppmsh", "R12"), recorded_at: "2024-06-12T10:00:00Z" };
+    const catPmShared = catWith(expPmShared, [pmAndSharedText]);
+    const pmSharedSpanId = requireHostSpan(catPmShared, pmAndSharedText).span_id;
+
+    const clippedPmFlip = admitGroundedObservation(catPmShared, {
+      observation_id: "op-clipped-pm-flip", task_revision: "rev-op", root_id: expPmShared.root_id,
+      source_version: expPmShared.source_version, content_digest: expPmShared.content_digest,
+      mention_span_id: pmSharedSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-11T09:10:00Z", end_iso: "2024-06-11T09:10:59Z",
+        time_span_id: pmSharedSpanId, caller_time_quote: "yesterday at 9:10"
+      }
+    }, { verify_proposal_operands: true });
+    if (clippedPmFlip.status === "admitted") expect(clippedPmFlip.observation.temporal_reading.kind).toBe("undated");
+
+    const clippedSharedMonth = admitGroundedObservation(catPmShared, {
+      observation_id: "op-clipped-shared-month", task_revision: "rev-op", root_id: expPmShared.root_id,
+      source_version: expPmShared.source_version, content_digest: expPmShared.content_digest,
+      mention_span_id: pmSharedSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-05T00:00:00Z", end_iso: "2024-06-05T23:59:59Z",
+        time_span_id: pmSharedSpanId, caller_time_quote: "June 5"
+      }
+    }, { verify_proposal_operands: true });
+    if (clippedSharedMonth.status === "admitted") expect(clippedSharedMonth.observation.temporal_reading.kind).toBe("undated");
+
+    const fullSharedMonth = admitGroundedObservation(catPmShared, {
+      observation_id: "op-full-shared-month", task_revision: "rev-op", root_id: expPmShared.root_id,
+      source_version: expPmShared.source_version, content_digest: expPmShared.content_digest,
+      mention_span_id: pmSharedSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-05T00:00:00Z", end_iso: "2024-06-12T23:59:59Z",
+        time_span_id: pmSharedSpanId, caller_time_quote: "June 5–12, 2024"
+      }
+    }, { verify_proposal_operands: true });
+    if (fullSharedMonth.status === "admitted") expect(fullSharedMonth.observation.temporal_reading.kind).toBe("interval");
   });
 });

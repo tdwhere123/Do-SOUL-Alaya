@@ -113,6 +113,7 @@ const CJK_WEEKDAY_TO_ISO: Readonly<Record<string, string>> = { 一: "1", 二: "2
 const NUM_WORD_PAT = "((?<![\\d.,])(?:\\d{1,3}(?:,\\d{3})+|\\d+)|\\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten)\\b)";
 const EN_MONTH_PAT = "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
 const EN_CAL_DATE_RE = new RegExp(`\\b(?:${EN_MONTH_PAT}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${EN_MONTH_PAT}\\.?)(?:\\s*,?\\s*(\\d{4}))?\\b`, "giu");
+const SHARED_MONTH_RANGE_RE = new RegExp(`\\b(?:${EN_MONTH_PAT}\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?\\s*(?:to|through|thru|until|till|and|[-–—~])\\s*\\d{1,2}(?:st|nd|rd|th)?|\\d{1,2}(?:st|nd|rd|th)?\\s*(?:to|through|thru|until|till|and|[-–—~])\\s*\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${EN_MONTH_PAT}\\.?)(?:\\s*,?\\s*\\d{4})?\\b|(?:\\d{4}年\\s*)?\\d{1,2}月\\d{1,2}[日号]?\\s*(?:至|到|[-–—~])\\s*\\d{1,2}[日号]`, "giu");
 const DIRECT_RANGE_CONN_RE = /^\s*(?:to|through|thru|until|till|[-–—~]|至|到)\s*$/iu;
 
 function parseSmallCount(token: string | undefined): number | undefined {
@@ -158,7 +159,12 @@ function collectExplicitDateSpans(text: string): ReadonlyArray<readonly [number,
 }
 
 function clipsConnectedDateRange(fullText: string, qStart: number, qEnd: number): boolean {
+  for (const m of fullText.matchAll(SHARED_MONTH_RANGE_RE)) {
+    const s = m.index, e = s + m[0].length;
+    if (qStart < e && qEnd > s) return true;
+  }
   const dates = collectExplicitDateSpans(fullText);
+  if (dates.some(([s, e]) => qStart < e && qEnd > s && !(qStart <= s && e <= qEnd))) return true;
   for (let i = 0; i + 1 < dates.length; i += 1) {
     const [ls, le] = dates[i]!, [rs, re] = dates[i + 1]!;
     const between = fullText.slice(le, rs);

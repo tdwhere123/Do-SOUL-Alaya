@@ -91,7 +91,7 @@ function admitObservationWithVerifiedCatalog(
     exposure.recorded_at,
     temporal.reading,
     candidate.temporal_reading.kind === "interval" ? candidate.temporal_reading.caller_time_quote : undefined,
-    temporal.quoteOffset,
+    temporal.quoteRange,
     options
   );
   const usedTimeRanges = effResolved.matchedClockRange !== undefined
@@ -274,7 +274,7 @@ function verifyMeasureAndValueQuote(
 function resolveEffectiveAtIso(
   effectiveAtIso: string | undefined, recordedAt: string | undefined,
   temporalReading: GroundedObservation["temporal_reading"], callerTimeQuote: string | undefined,
-  quoteOffset: number | undefined, options?: ObservationAdmissionOptions
+  quoteRange: readonly [number, number] | undefined, options?: ObservationAdmissionOptions
 ): Readonly<{ effectiveAtIso: string | undefined; matchedClockRange?: readonly [number, number] }> {
   if (effectiveAtIso === undefined || options?.verify_proposal_operands !== true) return { effectiveAtIso };
   if (temporalReading.kind === "interval") {
@@ -293,7 +293,6 @@ function resolveEffectiveAtIso(
   const geStart = compareObservationInstants(normEff, temporalReading.start_iso);
   const leEnd = compareObservationInstants(normEff, temporalReading.end_iso);
   if (geStart === undefined || leEnd === undefined || geStart < 0 || leEnd > 0) return { effectiveAtIso: undefined };
-  const validatedWitness = callerTimeQuote ?? temporalReading.time_span.text;
   const sameDayAsRecorded = normRec !== undefined && normEff.slice(0, 10) === normRec.slice(0, 10);
   if (sameDayAsRecorded && MIDNIGHT_UTC_RE.test(normEff) && !MIDNIGHT_UTC_RE.test(normRec!)) {
     const recGeStart = compareObservationInstants(normRec!, temporalReading.start_iso);
@@ -302,15 +301,18 @@ function resolveEffectiveAtIso(
   }
   if (!MIDNIGHT_UTC_RE.test(normEff)) {
     if (sameDayAsRecorded && normEff === normRec) return { effectiveAtIso: recordedAt };
-    const matchedClock = findMatchingClockWitness(normEff, extractClockWitnessSpecs(validatedWitness));
+    const fullClocks = extractClockWitnessSpecs(temporalReading.time_span.text);
+    const eligibleClocks = quoteRange === undefined
+      ? fullClocks
+      : fullClocks.filter((c) => quoteRange[0] <= c.start && c.end <= quoteRange[1]);
+    const matchedClock = findMatchingClockWitness(normEff, eligibleClocks);
     if (matchedClock === undefined) {
       const midnightIso = `${normEff.slice(0, 10)}T00:00:00.000Z`;
       const midGe = compareObservationInstants(midnightIso, temporalReading.start_iso);
       const midLe = compareObservationInstants(midnightIso, temporalReading.end_iso);
       return { effectiveAtIso: midGe !== undefined && midLe !== undefined && midGe >= 0 && midLe <= 0 ? midnightIso : undefined };
     }
-    const base = quoteOffset ?? 0;
-    return { effectiveAtIso, matchedClockRange: [base + matchedClock.start, base + matchedClock.end] };
+    return { effectiveAtIso, matchedClockRange: [matchedClock.start, matchedClock.end] };
   }
   return { effectiveAtIso };
 }
@@ -341,7 +343,7 @@ type ResolvedTemporal = Readonly<{
   reading: GroundedObservation["temporal_reading"];
   usedSpanId?: string;
   usedSpanRanges: ReadonlyArray<readonly [number, number]>;
-  quoteOffset?: number;
+  quoteRange?: readonly [number, number];
 }>;
 
 function resolveTemporalReading(
@@ -370,7 +372,7 @@ function resolveTemporalReading(
         recordedAt, strictProposalMode, enforceRelativeAndAnchor: true
       });
       if (check.supported) {
-        return { reading: intervalReading, usedSpanId: timeSpan.span_id, usedSpanRanges: check.usedSpanRanges, quoteOffset: qr.start };
+        return { reading: intervalReading, usedSpanId: timeSpan.span_id, usedSpanRanges: check.usedSpanRanges, quoteRange: [qr.start, qr.end] };
       }
     }
     return undated;

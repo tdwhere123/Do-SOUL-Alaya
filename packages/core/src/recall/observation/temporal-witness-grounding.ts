@@ -116,11 +116,37 @@ export function parseIsoDayBounds(startIso: string, endIso: string): Readonly<{ 
   return Number.isFinite(spanDays) && spanDays >= 0 ? { minDay, maxDay, spanDays } : undefined;
 }
 
+const RANGE_SEP_PAT = "(?:to|through|thru|until|till|and|[-–—~])";
+const SHARED_EN_MD_RANGE_RE = new RegExp(`\\b${MONTH_PAT}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s*${RANGE_SEP_PAT}\\s*(\\d{1,2})(?:st|nd|rd|th)?(?:(?:\\s*,\\s*|\\s+)(\\d{4}))?\\b`, "giu");
+const SHARED_EN_DM_RANGE_RE = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s*${RANGE_SEP_PAT}\\s*(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH_PAT}\\.?(?:(?:\\s*,\\s*|\\s+)(\\d{4}))?\\b`, "giu");
+const SHARED_CJK_RANGE_RE = /(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?\s*(?:至|到|[-–—~])\s*(\d{1,2})\s*[日号]/gu;
+
 function extractExplicitDates(text: string): CalendarDateOccurrence[] {
   const out: CalendarDateOccurrence[] = [];
   const covered: Array<readonly [number, number]> = [];
   const mark = (start: number, end: number): boolean =>
     covered.some(([a, b]) => start < b && end > a) ? false : (covered.push([start, end]), true);
+  for (const m of text.matchAll(SHARED_EN_MD_RANGE_RE)) {
+    const mo = MONTHS[m[1]!.toLowerCase()]!, d1 = Number(m[2]), d2 = Number(m[3]), y = m[4] ? Number(m[4]) : undefined, end = m.index + m[0].length;
+    if (isValidCalendarDate(y ?? 2024, mo, d1) && isValidCalendarDate(y ?? 2024, mo, d2) && mark(m.index, end)) {
+      const yPart = y !== undefined ? { year: y } : {};
+      out.push({ start: m.index, end, alternatives: [{ ...yPart, month: mo, day: d1 }] }, { start: m.index, end, alternatives: [{ ...yPart, month: mo, day: d2 }] });
+    }
+  }
+  for (const m of text.matchAll(SHARED_EN_DM_RANGE_RE)) {
+    const d1 = Number(m[1]), d2 = Number(m[2]), mo = MONTHS[m[3]!.toLowerCase()]!, y = m[4] ? Number(m[4]) : undefined, end = m.index + m[0].length;
+    if (isValidCalendarDate(y ?? 2024, mo, d1) && isValidCalendarDate(y ?? 2024, mo, d2) && mark(m.index, end)) {
+      const yPart = y !== undefined ? { year: y } : {};
+      out.push({ start: m.index, end, alternatives: [{ ...yPart, month: mo, day: d1 }] }, { start: m.index, end, alternatives: [{ ...yPart, month: mo, day: d2 }] });
+    }
+  }
+  for (const m of text.matchAll(SHARED_CJK_RANGE_RE)) {
+    const y = m[1] ? Number(m[1]) : undefined, mo = Number(m[2]), d1 = Number(m[3]), d2 = Number(m[4]), end = m.index + m[0].length;
+    if (isValidCalendarDate(y ?? 2024, mo, d1) && isValidCalendarDate(y ?? 2024, mo, d2) && mark(m.index, end)) {
+      const yPart = y !== undefined ? { year: y } : {};
+      out.push({ start: m.index, end, alternatives: [{ ...yPart, month: mo, day: d1 }] }, { start: m.index, end, alternatives: [{ ...yPart, month: mo, day: d2 }] });
+    }
+  }
   for (const m of text.matchAll(/(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/gu)) {
     const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), end = m.index + m[0].length;
     if (isValidCalendarDate(y, mo, d) && mark(m.index, end)) out.push({ start: m.index, end, alternatives: [{ year: y, month: mo, day: d }] });
@@ -151,15 +177,26 @@ function extractExplicitDates(text: string): CalendarDateOccurrence[] {
   return out.sort((x, y) => x.start - y.start);
 }
 
-function hasClippedExplicitRangeEndpoint(fullSpanText: string, quoteStart: number, quoteEnd: number): boolean {
+function hasClippedSpanTemporalToken(fullSpanText: string, quoteStart: number, quoteEnd: number): boolean {
+  const splits = (s: number, e: number): boolean => quoteStart < e && quoteEnd > s && !(quoteStart <= s && e <= quoteEnd);
   const spanDates = extractExplicitDates(fullSpanText);
+  if (spanDates.some((d) => splits(d.start, d.end))) return true;
   for (let i = 0; i + 1 < spanDates.length; i += 1) {
     const left = spanDates[i]!, right = spanDates[i + 1]!;
+    if (left.start === right.start && left.end === right.end) continue;
     const between = fullSpanText.slice(left.end, right.start);
     const isConnectedRange = DIRECT_RANGE_CONNECTOR_RE.test(between) ||
       (AND_CONNECTOR_RE.test(between) && RANGE_PREFIX_RE.test(fullSpanText.slice(Math.max(0, left.start - 24), left.start)));
-    if (!isConnectedRange) continue;
-    if (quoteStart < right.end && quoteEnd > left.start && !(quoteStart <= left.start && right.end <= quoteEnd)) return true;
+    if (isConnectedRange && splits(left.start, right.end)) return true;
+  }
+  const spanClocks = extractClockWitnessSpecs(fullSpanText);
+  if (spanClocks.some((c) => splits(c.start, c.end))) return true;
+  for (let i = 0; i + 1 < spanClocks.length; i += 1) {
+    const left = spanClocks[i]!, right = spanClocks[i + 1]!;
+    const between = fullSpanText.slice(left.end, right.start);
+    const isConnectedClock = DIRECT_RANGE_CONNECTOR_RE.test(between) ||
+      (AND_CONNECTOR_RE.test(between) && RANGE_PREFIX_RE.test(fullSpanText.slice(Math.max(0, left.start - 24), left.start)));
+    if (isConnectedClock && splits(left.start, right.end)) return true;
   }
   return false;
 }
@@ -285,17 +322,20 @@ export function resolveGroundedTemporalWitness(params: Readonly<{
   const fail = { supported: false, usedSpanRanges: [] as const };
   const bounds = parseIsoDayBounds(startIso, endIso);
   if (!bounds) return fail;
-  if (quoteOffsetRange !== undefined && hasClippedExplicitRangeEndpoint(fullSpanText, quoteOffsetRange[0], quoteOffsetRange[1])) {
+  if (quoteOffsetRange !== undefined && hasClippedSpanTemporalToken(fullSpanText, quoteOffsetRange[0], quoteOffsetRange[1])) {
     return fail;
   }
   const baseOffset = quoteOffsetRange?.[0] ?? 0;
-  const clocks = extractClockWitnessSpecs(witnessText);
+  const fullClocks = extractClockWitnessSpecs(fullSpanText);
+  const clocks = quoteOffsetRange === undefined
+    ? fullClocks
+    : fullClocks.filter((c) => quoteOffsetRange[0] <= c.start && c.end <= quoteOffsetRange[1]);
   const clockRanges: Array<readonly [number, number]> = [];
   if (enforceRelativeAndAnchor && !isFullUtcCalendarDayInterval(startIso, endIso)) {
     const startClock = findMatchingClockWitness(startIso, clocks);
     const endClock = findMatchingClockWitness(endIso, clocks);
     if (startClock === undefined || endClock === undefined) return fail;
-    clockRanges.push([baseOffset + startClock.start, baseOffset + startClock.end], [baseOffset + endClock.start, baseOffset + endClock.end]);
+    clockRanges.push([startClock.start, startClock.end], [endClock.start, endClock.end]);
   }
   const normRec = recordedAt !== undefined ? normalizeObservationInstantToUtc(recordedAt) : undefined;
   const recDay = normRec !== undefined ? normRec.slice(0, 10) : undefined;
