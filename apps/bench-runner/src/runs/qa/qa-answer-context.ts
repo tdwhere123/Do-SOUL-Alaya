@@ -473,9 +473,16 @@ export function selectReaderCalculationDisclosure(
     syn?.has_any_non_disqualified_evidence === true ||
     (Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0);
   if (!hasGrounded) return undefined;
+  const { abstention_guard: _omittedGuard, ...synRest } = syn!;
+  const sanitizedSynthesis = {
+    ...synRest,
+    ...(synRest.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {})
+  };
   return {
     ...base,
     scope_status: "open",
-    ...(base.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {})
+    ...(base.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {}),
+    ...(base.task_answer_bounds === undefined ? {} : { task_answer_bounds: { min: base.task_answer_bounds.min, max: "unbounded" as const } }),
+    evidence_synthesis: sanitizedSynthesis
   };
 }

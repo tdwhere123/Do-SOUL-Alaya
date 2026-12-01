@@ -1,8 +1,7 @@
 import {
-  CallerDifferenceEdgeProposalSchema, CallerEqualityEdgeProposalSchema, CallerObservationProposalSchema,
-  CallerTaskEvidenceRequestSchema,
-  type CallerDifferenceEdgeProposal, type CallerEqualityEdgeProposal, type CallerObservationProposal,
-  type CallerTaskEvidenceRequest, type ObservationIdentitySort, type ObservationMeasure, type TaskObjective
+  CallerObservationProposalSchema, CallerTaskEvidenceRequestSchema,
+  type CallerObservationProposal, type CallerTaskEvidenceRequest,
+  type ObservationIdentitySort, type ObservationMeasure, type TaskObjective
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import type { CandidateSpanMenuEntry, UnopenedDirectoryMenuEntry } from "./qa-navigator-pack.js";
@@ -11,20 +10,27 @@ import { asPublicRecord } from "./qa-public-recall.js";
 export const MAX_TASK_EVIDENCE_OBSERVATION_STEPS = 4;
 const MAX_DIRECTORY_LABELS = 4;
 const MAX_FOLLOWUP_QUERIES = 2;
-const MAX_EDGE_PROPOSALS = 64;
 const DIRECTORY_REF_RE = /^D\d{2,4}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
 const OBS_REF_RE = /^C\d{1,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
-const WEEKDAYS = new Set(["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]);
+const WEEKDAY_TO_ISO: Readonly<Record<string, string>> = {
+  monday: "1", mon: "1", "1": "1",
+  tuesday: "2", tue: "2", tues: "2", "2": "2",
+  wednesday: "3", wed: "3", "3": "3",
+  thursday: "4", thu: "4", thur: "4", thurs: "4", "4": "4",
+  friday: "5", fri: "5", "5": "5",
+  saturday: "6", sat: "6", "6": "6",
+  sunday: "7", sun: "7", "7": "7"
+};
 
 const PROPOSAL_GROUNDING_SYSTEM = [
   "Select unopened directory refs [D01..Dm], optional followup_queries, and candidate span handles [C01..Ck] relevant to Question.",
   "Return ONE JSON object only:",
-  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","entity_slug":string,"effective_date":string,"weekday":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"state_value":string,"supersedes_ref":string}]}',
+  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","entity_slug":string,"effective_date":string,"weekday":string,"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"state_value":string,"supersedes_ref":string}]}',
   "1. directory_refs: Pick 1..4 D<m> refs from Unopened directory lines with concrete instances, items, events, or status clues not yet in Candidate spans ([] only when none apply).",
   "2. followup_queries: Emit 0..2 concise <=8-word queries (distinct from prior queries, or []) ONLY when Candidate spans expose an unresolved intermediate referent, work, organization, event, or alias.",
-  "3. observations: Include up to 12 refs from Candidate spans (subject_match='false' when only another speaker; realization_state='planned_or_hypothetical' for unexecuted plans; lowercase entity_slug when clear; optional effective_date YYYY-MM-DD, weekday monday..sunday, numeric measure, state_value, or supersedes_ref 'C<j>' when updating an earlier ref)."
+  "3. observations: Include up to 12 refs from Candidate spans (subject_match='false' when only another speaker; realization_state='planned_or_hypothetical' for unexecuted plans; lowercase entity_slug when clear; optional effective_date YYYY-MM-DD, weekday 1..7 or name, recurrence_slot, numeric measure, state_value, or supersedes_ref 'C<j>' when updating an earlier ref)."
 ].join("\n");
 
 export interface BuiltTaskEvidenceProposals {
@@ -47,6 +53,12 @@ export function parseJsonLenient(raw: string): Record<string, unknown> | undefin
   return undefined;
 }
 
+function normalizeIsoWeekday(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const key = raw.trim().toLowerCase();
+  return Object.hasOwn(WEEKDAY_TO_ISO, key) ? WEEKDAY_TO_ISO[key] : undefined;
+}
+
 function toUtcMidnightIso(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
@@ -64,6 +76,28 @@ function parseObservationMeasure(raw: unknown): ObservationMeasure | undefined {
   const rawKey = typeof rec.state_key === "string" ? rec.state_key.trim() : "";
   const stateKey = rawKey.length > 0 && rawKey.length <= 256 ? rawKey : undefined;
   return { value: rec.value, unit, kind: rec.kind, ...(stateKey === undefined ? {} : { state_key: stateKey }) };
+}
+
+function buildSortAlignedBindings(
+  identitySort: ObservationIdentitySort | undefined,
+  slug: string | undefined,
+  weekday: string | undefined,
+  recurrenceSlot: string | undefined,
+  stateKey: string | undefined
+): Record<string, string> {
+  const bindings: Record<string, string> = {};
+  if (identitySort?.kind === "event_instance") {
+    if (slug !== undefined) bindings.event_instance = slug;
+  } else if (identitySort?.kind === "recurrence_slot" && identitySort.projection === "activity_slot") {
+    if (slug !== undefined) bindings.activity = slug;
+    const slot = recurrenceSlot ?? weekday;
+    if (slot !== undefined) bindings.recurrence_slot = slot;
+  } else if (identitySort === undefined || identitySort.kind === "entity") {
+    if (slug !== undefined) bindings.entity = slug;
+  }
+  if (weekday !== undefined) bindings.weekday = weekday;
+  if (stateKey !== undefined) bindings.state_key = stateKey;
+  return bindings;
 }
 
 interface StagedProposal {
@@ -87,16 +121,14 @@ function parseObservationProposals(
     const real = obs?.realization_state === "realized_historical" || obs?.realization_state === "planned_or_hypothetical" || obs?.realization_state === "unknown"
       ? obs.realization_state : "realized_current";
     const slug = typeof obs?.entity_slug === "string" && ENTITY_SLUG_RE.test(obs.entity_slug.trim()) ? obs.entity_slug.trim() : undefined;
-    const rawWeekday = typeof obs?.weekday === "string" ? obs.weekday.trim().toLowerCase() : "";
-    const weekday = WEEKDAYS.has(rawWeekday) ? rawWeekday : undefined;
+    const weekday = normalizeIsoWeekday(obs?.weekday);
+    const recurrenceSlot = typeof obs?.recurrence_slot === "string" && ENTITY_SLUG_RE.test(obs.recurrence_slot.trim().toLowerCase())
+      ? obs.recurrence_slot.trim().toLowerCase() : undefined;
     const effectiveAtIso = toUtcMidnightIso(obs?.effective_date);
     const measure = parseObservationMeasure(obs?.measure);
     const rawState = typeof obs?.state_value === "string" ? obs.state_value.trim() : "";
     const stateValue = rawState.length > 0 && rawState.length <= 256 ? rawState : undefined;
-    const bindings: Record<string, string> = {};
-    if (slug !== undefined) bindings.entity = slug;
-    if (weekday !== undefined) bindings.weekday = weekday;
-    if (measure?.state_key !== undefined) bindings.state_key = measure.state_key;
+    const bindings = buildSortAlignedBindings(identitySort, slug, weekday, recurrenceSlot, measure?.state_key);
     const canonicalKey = slug ?? (isWeekdaySort ? weekday : undefined);
     const cand = CallerObservationProposalSchema.safeParse({
       observation_id: `prop-${staged.length + 1}`, mention_span_id: target.spanId,
@@ -141,52 +173,7 @@ function resolveAcyclicSupersessions(
   return proposals;
 }
 
-function synthesizeEdgeProposals(proposals: readonly CallerObservationProposal[]): {
-  readonly equalityProposals: CallerEqualityEdgeProposal[];
-  readonly differenceProposals: CallerDifferenceEdgeProposal[];
-} {
-  const superseding = new Map<string, string>();
-  for (const p of proposals) if (p.supersedes_observation_id !== undefined) superseding.set(p.observation_id, p.supersedes_observation_id);
-  const inSupersessionChain = (a: string, b: string): boolean => {
-    for (const [start, goal] of [[a, b], [b, a]] as const) {
-      const seen = new Set<string>([start]);
-      for (let cur = superseding.get(start); cur !== undefined && !seen.has(cur); cur = superseding.get(cur)) {
-        if (cur === goal) return true;
-        seen.add(cur);
-      }
-    }
-    return false;
-  };
-  const isConfirmedRealized = (p: CallerObservationProposal): boolean => p.realization_state === "realized_current" || p.realization_state === "realized_historical";
-  const eligible = proposals.filter((p) =>
-    p.subject_match === "true" && p.category_match === "true" &&
-    p.realization_state !== "planned_or_hypothetical" && typeof p.canonical_key === "string" && p.canonical_key.length > 0
-  );
-  const equalityProposals: CallerEqualityEdgeProposal[] = [], differenceProposals: CallerDifferenceEdgeProposal[] = [];
-  for (let i = 0; i < eligible.length; i += 1) {
-    const left = eligible[i]!;
-    for (let j = i + 1; j < eligible.length; j += 1) {
-      const right = eligible[j]!;
-      if (inSupersessionChain(left.observation_id, right.observation_id)) continue;
-      if (left.canonical_key === right.canonical_key) {
-        if (equalityProposals.length < MAX_EDGE_PROPOSALS) {
-          equalityProposals.push(CallerEqualityEdgeProposalSchema.parse({
-            edge_id: `eq-${equalityProposals.length + 1}`, left_observation_id: left.observation_id,
-            right_observation_id: right.observation_id, epistemic_status: "structural_exact"
-          }));
-        }
-      } else if (differenceProposals.length < MAX_EDGE_PROPOSALS && isConfirmedRealized(left) && isConfirmedRealized(right)) {
-        differenceProposals.push(CallerDifferenceEdgeProposalSchema.parse({
-          edge_id: `diff-${differenceProposals.length + 1}`, left_observation_id: left.observation_id,
-          right_observation_id: right.observation_id, epistemic_status: "structural_exact", reason: "distinct canonical_key"
-        }));
-      }
-    }
-  }
-  return { equalityProposals, differenceProposals };
-}
-
-/** Builds grounded observation, equality, and difference proposals plus directory/followup selections via 1 bounded call. */
+/** Builds grounded observation proposals plus directory/followup selections via 1 bounded call. */
 export async function buildTaskEvidenceProposals(input: Readonly<{
   question: string; questionDate: string; objective: TaskObjective; identitySort?: ObservationIdentitySort;
   priorQueries: readonly string[]; menu: readonly CandidateSpanMenuEntry[]; dirMenu: readonly UnopenedDirectoryMenuEntry[]; chat: QaChatFn;
@@ -208,7 +195,6 @@ export async function buildTaskEvidenceProposals(input: Readonly<{
       return fallback("fallback");
     }
     const proposals = parseObservationProposals(parsed.observations, byRef, input.identitySort);
-    const { equalityProposals, differenceProposals } = synthesizeEdgeProposals(proposals);
     const directoryRefs: string[] = [], seenDirRefs = new Set<string>();
     for (const rawRef of Array.isArray(parsed.directory_refs) ? parsed.directory_refs : []) {
       const ref = typeof rawRef === "string" ? rawRef.trim().toUpperCase() : "";
@@ -227,9 +213,7 @@ export async function buildTaskEvidenceProposals(input: Readonly<{
     return {
       request: CallerTaskEvidenceRequestSchema.parse({
         mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: baseContract,
-        ...(proposals.length === 0 ? {} : { observation_proposals: proposals }),
-        ...(equalityProposals.length === 0 ? {} : { equality_proposals: equalityProposals }),
-        ...(differenceProposals.length === 0 ? {} : { difference_proposals: differenceProposals })
+        ...(proposals.length === 0 ? {} : { observation_proposals: proposals })
       }),
       status: proposals.length > 0 ? "ok" : "empty", count: proposals.length, directoryRefs, followupQueries
     };

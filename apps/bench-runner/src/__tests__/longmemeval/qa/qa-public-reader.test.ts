@@ -1075,7 +1075,10 @@ describe("chunked map-reduce reader", () => {
       task_delivery_receipt: {
         scope_status: "open",
         semantic_status: "certified_complete",
+        task_answer_bounds: { min: 2, max: 3, singleton_answer: 3 },
         evidence_synthesis: {
+          semantic_status: "certified_complete",
+          abstention_guard: "grounded_evidence_present",
           confirmed_component_count: 1,
           has_any_non_disqualified_evidence: true,
           disqualified_mentions: []
@@ -1097,15 +1100,24 @@ describe("chunked map-reduce reader", () => {
       task_delivery_receipt: {
         scope_status: "exhausted_under_contract",
         semantic_status: "certified_complete",
+        task_answer_bounds: { min: 1, max: 1, singleton_answer: 1 },
         evidence_synthesis: { confirmed_component_count: 1 }
       }
     };
     expect(selectReaderCalculationDisclosure(vacuousOpenRecall)).toBeUndefined();
-    expect(selectReaderCalculationDisclosure(groundedOpenRecall)).toMatchObject({
+    const openDisclosed = selectReaderCalculationDisclosure(groundedOpenRecall);
+    expect(openDisclosed).toMatchObject({
       scope_status: "open",
       semantic_status: "partial_with_bounds",
-      evidence_synthesis: { confirmed_component_count: 1, has_any_non_disqualified_evidence: true }
+      task_answer_bounds: { min: 2, max: "unbounded" },
+      evidence_synthesis: {
+        semantic_status: "partial_with_bounds",
+        confirmed_component_count: 1,
+        has_any_non_disqualified_evidence: true
+      }
     });
+    expect(openDisclosed?.task_answer_bounds?.singleton_answer).toBeUndefined();
+    expect((openDisclosed?.evidence_synthesis as Record<string, unknown> | undefined)?.abstention_guard).toBeUndefined();
     expect(selectReaderCalculationDisclosure(disqualifiedOpenRecall)).toMatchObject({
       scope_status: "open",
       semantic_status: "partial_with_bounds"
