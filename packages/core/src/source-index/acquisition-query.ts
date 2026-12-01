@@ -7,7 +7,12 @@ import {
   type SourceSemanticNominationOccurrence, type QuestionTimePreference
 } from "@do-soul/alaya-protocol";
 import { AcquisitionNominations, type RetainedNomination } from "./acquisition-nominations.js";
-import { discoverConditionVectors, type AcquisitionRepository, type ConditionVectorRoot } from "./condition-vector-discovery.js";
+import {
+  applyConditionDiscoveryOutcome,
+  discoverConditionVectors,
+  type AcquisitionRepository,
+  type ConditionVectorRoot
+} from "./condition-vector-discovery.js";
 import { agreedQuestionTimeHeadPrefix, collectQuestionTimeIndexMembers, interleaveThreeWayIndexMembers,
   preferQuestionTime, recordedQuestionTime,
   type QuestionTimeIndexMemberPrefix, type ScoredVectorRoot, type SourcePreferenceRetention } from "./question-time-preference.js";
@@ -403,12 +408,17 @@ export class AcquisitionQuery {
   private discoverConditions(preference?: QuestionTimePreference): readonly ConditionVectorRoot[] {
     const demands = this.capture?.associate;
     if (!this.conditionsEnabled || demands?.status !== "ready") return [];
-    return discoverConditionVectors({ repository: this.repository, query: this.input, demands, preference, meter: this.meter,
+    const discovery = discoverConditionVectors({
+      repository: this.repository, query: this.input, demands, preference, meter: this.meter,
       retainKey: (candidate, cosine) => this.statements?.consider(sourceIndexNativeRootKey(candidate.source),
         this.native.queryCosine(candidate.embedding) ?? -1, candidate.embedding, candidate.source, cosine),
       absorbNativeBytes: bytes => { this.nativeBytes += bytes; },
       refused: refusal => { this.limited = true; this.resourceRefusals.push(refusal); }
     });
+    const outcome = applyConditionDiscoveryOutcome(discovery, this.native.vector);
+    this.native.vector = outcome.vector;
+    this.limited ||= outcome.limited;
+    return discovery.candidates;
   }
 
   private nominateConditionTail(conditions: readonly ConditionVectorRoot[]): void {
@@ -463,4 +473,3 @@ export class AcquisitionQuery {
     this.meter.charge(0, resources.memory_bytes, "source index bounded native phase");
   }
 }
-

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { hashContentDigest, prepareSourceIndexDocument, sourceIndexProfileId } from "@do-soul/alaya-protocol";
 import { SqliteSourceIndexRepository } from "@do-soul/alaya-storage";
 import { SourceIndexAcquisition } from "../../source-index/source-index-acquisition.js";
@@ -159,5 +159,63 @@ describe("condition-vector candidate reachability and 16-root native head parity
       acquisition.nominateWithWitness(reqInput, admitScope, "original", undefined, demands, undefined, undefined, 0, "request")
     )();
     expect(bridged.result.nominations.map(r => r.source.source_id)).toContain("unseen-relvec-target");
+  });
+
+  it("shares max_vector_windows across relation and key lanes and propagates statement-vector failures and invalid vectors", () => {
+    const { env, repository, conditions, preparedEvidence, queryVector } = setupOutsidePoolFixture(4, 18);
+    const demands = bindEvidenceDemands(conditions, preparedEvidence, queryVector, "derived");
+    expect(demands.status).toBe("ready");
+    const relOrig = repository.readStatementRelationVectorCandidates.bind(repository);
+    const keyOrig = repository.readStatementKeyVectorCandidates.bind(repository);
+    let totalInspected = 0;
+    const relSpy = vi.spyOn(repository, "readStatementRelationVectorCandidates").mockImplementation((ws, cur, limit, budget, qt) => {
+      const page = relOrig(ws, cur, limit, budget, qt);
+      totalInspected += page.inspected;
+      return page;
+    });
+    const keySpy = vi.spyOn(repository, "readStatementKeyVectorCandidates").mockImplementation((ws, cur, limit, budget, qt) => {
+      const page = keyOrig(ws, cur, limit, budget, qt);
+      totalInspected += page.inspected;
+      return page;
+    });
+    const maxWindows = 20;
+    const allowance = { max_attempts: 64, max_roots: 16, max_vector_windows: maxWindows };
+    const cap = repository.quoteQueryCapacity(WORKSPACE, allowance);
+    const base = { workspace_id: WORKSPACE, navigation_text: "queryneedle", vector: queryVector, allowance };
+    const budget = SourceIndexAcquisition.quoteAllowanceBudget(base, cap);
+    const acquisition = new SourceIndexAcquisition(repository, fieldSha256);
+    env.database.connection.transaction(() =>
+      acquisition.nominateWithWitness({ ...base, budget }, admitScope, "original", undefined, demands)
+    )();
+    expect(totalInspected).toBeLessThanOrEqual(maxWindows);
+    relSpy.mockRestore();
+    keySpy.mockRestore();
+
+    const failSpy = vi.spyOn(repository, "readStatementKeyVectorCandidates").mockImplementation(() => ({
+      candidates: [], completion: "unavailable", reason: "statement_vector_query_failed",
+      resources: { work: 1, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" },
+      state: { status: "unavailable", reason: "statement_vector_query_failed" },
+      resource_refusal: null, cursor: null, inspected: 0, invalid: 0
+    }));
+    const failedOut = env.database.connection.transaction(() =>
+      acquisition.nominateWithWitness({ ...base, budget }, admitScope, "original", undefined, demands)
+    )();
+    expect(failedOut.result.completion).toBe("partial");
+    expect(failedOut.result.vector.completion).toBe("partial");
+    expect(failedOut.result.vector.reason).toBe("statement_vector_query_failed");
+    failSpy.mockRestore();
+
+    const invalidSpy = vi.spyOn(repository, "readStatementKeyVectorCandidates").mockImplementation((ws, cur, limit, budgetArg, qt) => {
+      const page = keyOrig(ws, cur, limit, budgetArg, qt);
+      return { ...page, completion: "partial", reason: "invalid_vectors", invalid: page.invalid + 2 };
+    });
+    const invalidOut = env.database.connection.transaction(() =>
+      acquisition.nominateWithWitness({ ...base, budget }, admitScope, "original", undefined, demands)
+    )();
+    expect(invalidOut.result.completion).toBe("partial");
+    expect(invalidOut.result.vector.completion).toBe("partial");
+    expect(invalidOut.result.vector.reason).toBe("invalid_vectors");
+    expect(invalidOut.result.vector.invalid_windows).toBeGreaterThanOrEqual(2);
+    invalidSpy.mockRestore();
   });
 });

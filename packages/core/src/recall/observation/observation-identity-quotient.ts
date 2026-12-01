@@ -63,6 +63,58 @@ export function sortStructuralEdges(
   return { eqEdges, diffEdges };
 }
 
+export type BindingCanonicalizer = (key: string, value: string | undefined) => string | undefined;
+
+const IDENTITY_BINDING_KEYS = new Set(["referent", "entity", "event_instance", "activity"]);
+
+/** Builds a component-scoped alias canonicalizer for identity-valued binding keys. */
+export function buildComponentAliasCanonicalizer(
+  groups: readonly (readonly GroundedObservation[])[]
+): BindingCanonicalizer {
+  const byKey = new Map<string, Map<string, string>>();
+  for (const key of IDENTITY_BINDING_KEYS) {
+    const parent = new Map<string, string>();
+    const find = (value: string): string => {
+      if (!parent.has(value)) parent.set(value, value);
+      let cur = value;
+      while (parent.get(cur) !== cur) cur = parent.get(cur)!;
+      let node = value;
+      while (node !== cur) {
+        const next = parent.get(node)!;
+        parent.set(node, cur);
+        node = next;
+      }
+      return cur;
+    };
+    const union = (a: string, b: string): void => {
+      const ra = find(a), rb = find(b);
+      if (ra !== rb) parent.set(ra < rb ? rb : ra, ra < rb ? ra : rb);
+    };
+    for (const group of groups) {
+      let anchor: string | undefined;
+      for (const obs of group) {
+        const value = readJoinDomainValue(obs.bindings, key);
+        if (value === undefined) continue;
+        if (anchor === undefined) {
+          anchor = value;
+          find(anchor);
+        } else {
+          union(anchor, value);
+        }
+      }
+    }
+    if (parent.size > 0) {
+      const mapping = new Map<string, string>();
+      for (const value of parent.keys()) mapping.set(value, find(value));
+      byKey.set(key, mapping);
+    }
+  }
+  return (key, value) => {
+    if (value === undefined || !IDENTITY_BINDING_KEYS.has(key)) return value;
+    return byKey.get(key)?.get(value) ?? value;
+  };
+}
+
 /** Contract-selected identity uses structured operands, never lexical equivalence or a display label. */
 export function projectIdentityQuotient(
   sort: ObservationIdentitySort,
@@ -71,10 +123,20 @@ export function projectIdentityQuotient(
 ): IdentityQuotient {
   const viable = entries.filter(({ qualification }) => qualification !== "false");
   const uf = buildEqualityUnionFind(viable.map(({ observation }) => observation.observation_id), activeEqEdges);
+  const byKey = new Map<string, string>();
+  const rawKeys = new Map<string, string>();
+  for (const { observation } of viable) {
+    const rawKey = sortedIdentityKey(sort, observation);
+    if (rawKey === undefined) continue;
+    rawKeys.set(observation.observation_id, rawKey);
+    const anchorId = byKey.get(rawKey);
+    if (anchorId === undefined) byKey.set(rawKey, observation.observation_id);
+    else uf.union(anchorId, observation.observation_id);
+  }
   const compMinKey = new Map<string, string>();
   const resolved = viable.map(({ observation, qualification }) => {
     const root = uf.find(observation.observation_id);
-    const rawKey = sortedIdentityKey(sort, observation);
+    const rawKey = rawKeys.get(observation.observation_id);
     if (rawKey !== undefined) {
       const prev = compMinKey.get(root);
       if (prev === undefined || rawKey < prev) compMinKey.set(root, rawKey);

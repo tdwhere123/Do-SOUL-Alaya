@@ -1,4 +1,6 @@
 import {
+  sourceGoldRootIdentity,
+  sourceIndexNativeRootKey,
   sourceRecallTarget,
   type GapLegalAction,
   type IndexEntry,
@@ -207,6 +209,11 @@ function executeOpenDirectoryEntry(
   return { outcome: "observed", workCost: work, newlyCoveredBytes: added, addedRootIds: added > 0 ? [effectiveRow.root_id] : [] };
 }
 
+function slotCoversSpan(slot: PoolSlot, start: number, end: number): boolean {
+  if (slot.start_byte <= start && slot.end_byte >= end) return true;
+  return (slot.extra_fragments ?? []).some((f) => f.start_byte <= start && f.end_byte >= end);
+}
+
 function executeBridgeRecall(
   input: ConditionalFieldRecallRequest,
   gap: Extract<GapLegalAction, { kind: "bridge_recall" }>,
@@ -233,7 +240,10 @@ function executeBridgeRecall(
   let hitResourceLimit = false;
   const addedRootIds: string[] = [];
   for (const t of collected.targets) {
-    if (pool.byRoot.has(t.root_id)) continue;
+    const existing = pool.byRoot.get(t.root_id);
+    if (existing !== undefined && (t.opening_span === undefined || slotCoversSpan(existing, t.opening_span[0], t.opening_span[1]))) {
+      continue;
+    }
     const rem = availableLoopWork(input, cost, finalizationReserve);
     const remBytes = remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes);
     const hydrateAvail = addedRootIds.length > 0 ? rem - 1 : rem;
@@ -241,10 +251,13 @@ function executeBridgeRecall(
       hitResourceLimit = true;
       break;
     }
+    const offset = existing !== undefined
+      ? t.opening_span![0]
+      : (t.opening_span !== undefined ? t.opening_span[0] : 0);
     const page = input.readers.sourceRoot({
       purpose: "payload", workspaceId: input.workspace_id, rootKind: t.root_kind, rootId: t.root_id,
       revision: t.source_version, digest: t.content_digest, evidenceObjectId: t.evidence_object_id,
-      offset: 0, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+      offset, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
       nativeByteLimit: Math.min(remBytes, Math.min(32_768, Math.max(12_288, budgetMaxTokens * 2))),
       workLimit: hydrateAvail
     });
@@ -260,12 +273,25 @@ function executeBridgeRecall(
     if (page.unavailable || page.row === null) continue;
     if (!hydratedSourceRowEligible(input, effectiveAsOf, page.row)) continue;
     const effectiveRow: SourceRootObserverRow = { ...page.row, content_complete: !resourceLimited && page.row.content_complete !== false };
-    const added = upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens);
+    let added = 0;
+    if (existing !== undefined) {
+      if (effectiveRow.content === undefined || effectiveRow.content.length === 0) continue;
+      if (existing.entry.target.kind === "source_evidence" &&
+        (existing.entry.target.source_version !== effectiveRow.revision || existing.entry.target.content_digest !== effectiveRow.digest)) {
+        throw new CoreError("CONFLICT", `Pin mismatch on bridge_recall for root ${t.root_id}`);
+      }
+      const chunkText = effectiveRow.content;
+      const chunkStart = effectiveRow.content_start ?? offset;
+      const chunkEnd = effectiveRow.content_end ?? (chunkStart + Buffer.byteLength(chunkText, "utf8"));
+      added = mergeChunkIntoSlot(existing, chunkStart, chunkEnd, chunkText, effectiveRow.content_complete !== false, effectiveRow.role, budgetMaxTokens);
+    } else {
+      added = upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens, offset);
+    }
     if (resourceLimited && added === 0) {
       hitResourceLimit = true;
       break;
     }
-    if (added > 0) addedRootIds.push(effectiveRow.root_id);
+    if (added > 0) addedRootIds.push(existing !== undefined ? t.root_id : effectiveRow.root_id);
     newlyCoveredBytes += added;
   }
   if (hitResourceLimit && addedRootIds.length === 0) {
@@ -294,7 +320,10 @@ function collectBridgeCandidateTargets(
   const query = gap.bridge_tokens.length > 0 ? gap.bridge_tokens.join(" ") : gap.query_hint;
   const proposal = input.interpretation_proposal;
   const evidenceConditions = proposal?.evidence_conditions;
-  const targets: Array<{ root_kind: SourceEvidenceRootKind; root_id: string; source_version: string; content_digest: string; evidence_object_id: string | null }> = [];
+  const targets: Array<{
+    root_kind: SourceEvidenceRootKind; root_id: string; source_version: string;
+    content_digest: string; evidence_object_id: string | null; opening_span?: readonly [number, number];
+  }> = [];
   const seen = new Set<string>();
   const pushTarget = (t: (typeof targets)[number]) => {
     if (input.source_id !== undefined && t.root_id !== input.source_id) return;
@@ -328,9 +357,27 @@ function collectBridgeCandidateTargets(
       if (nomWork > 0) cost.addFieldBudgetWork(nomWork);
       workCost += nomWork;
     }
-    for (const r of nom.admitted_roots ?? []) pushTarget(r);
+    const openingByRoot = new Map<string, readonly [number, number]>();
+    const assoc = nom.association;
+    if (assoc !== undefined) {
+      assoc.roots.forEach((rootKey, idx) => {
+        const opening = assoc.openings?.[idx];
+        const fallbackSpan = assoc.spans?.[idx]?.find((s): s is readonly [number, number] => s !== null);
+        const span = opening != null
+          ? (opening.statement !== null ? opening.span : (fallbackSpan ?? (opening.span[0] > 0 ? opening.span : undefined)))
+          : fallbackSpan;
+        if (span !== undefined && span[1] > span[0]) openingByRoot.set(rootKey, span);
+      });
+    }
+    for (const r of nom.admitted_roots ?? []) {
+      const opening_span = openingByRoot.get(sourceGoldRootIdentity(r)) ?? openingByRoot.get(r.root_id);
+      pushTarget(opening_span === undefined ? r : { ...r, opening_span });
+    }
     for (const r of nom.result?.nominations ?? []) {
-      if (r.source.target.kind === "source_evidence") pushTarget(r.source.target);
+      if (r.source.target.kind === "source_evidence") {
+        const opening_span = openingByRoot.get(sourceIndexNativeRootKey(r.source)) ?? openingByRoot.get(r.source.target.root_id);
+        pushTarget(opening_span === undefined ? r.source.target : { ...r.source.target, opening_span });
+      }
     }
     if (
       targets.length === 0 &&

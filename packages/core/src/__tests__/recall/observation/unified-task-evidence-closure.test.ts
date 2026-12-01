@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   CallerTaskEvidenceRequestSchema,
+  sourceGoldRootIdentity,
   sourceIndexEntry,
+  sourceRecallTarget,
   type GroundedObservation,
   type IssuedSpanEntry,
   type SoulRecallPassageResponse,
@@ -11,6 +13,9 @@ import { bindCallerTaskEvidence } from "../../../recall/observation/task-observa
 import { reduceTaskEvidence } from "../../../recall/observation/task-evidence-reducer.js";
 import { isStrictlyBetter, type PackScore } from "../../../recall/observation/pack-score-evaluation.js";
 import { verifyDecodedDeliveryEvidence } from "../../../recall/observation/delivery-receipt-verifier.js";
+import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
+import { executeGapAction } from "../../../recall/runtime/task-observation-actions.js";
 import { slotsFitTokenBudget } from "../../../recall/runtime/task-repack-width-trials.js";
 import type { PoolSlot } from "../../../recall/runtime/task-pinned-hydration.js";
 
@@ -285,5 +290,150 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
     });
     expect(receipt.next_actions).toBeDefined();
     expect(receipt.next_actions!.length).toBeGreaterThan(0);
+  });
+
+  it("contracts transitive sort + equality aliases to [1, 1] and joins same_as_ref identity bindings", () => {
+    const digest = `sha256:${"d".repeat(64)}`;
+    const text1 = "I picked up an art cube at the market.";
+    const text2 = "Then I donated the art cube to the studio.";
+    const text3 = "The art cube is displayed in the hall.";
+    const span1 = makeSpan("sp_1111111111111111_S1", "root-1", digest, text1);
+    const span2 = makeSpan("sp_2222222222222222_S1", "root-2", digest, text2);
+    const span3 = makeSpan("sp_3333333333333333_S1", "root-3", digest, text3);
+    const contract: TaskContract = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      mode: "select",
+      contract: {
+        objective: { kind: "open_qa" },
+        identity_sort: { kind: "entity" },
+        subject_requirement: "attributed_match",
+        allowed_realization_states: ["realized_current", "realized_historical"],
+        premise_goals: [
+          { goal_id: "g1", join_vars: ["referent"], predicate: "picked up item" },
+          { goal_id: "g2", join_vars: ["referent"], predicate: "donated item" }
+        ]
+      }
+    }), { queryText: "What happened to the art cube?" }).contract;
+    const obs1: GroundedObservation = {
+      ...makeEndpointObs({
+        id: "obs-1", span: span1, startIso: "2023-06-01T00:00:00.000Z", endIso: "2023-06-01T23:59:59.999Z",
+        goalId: "g1", actor: "caller", canonicalKey: "art-cube"
+      }),
+      task_revision: contract.task_revision,
+      bindings: { actor: "caller", referent: "art-cube", entity: "art-cube" }
+    };
+    const obs2: GroundedObservation = {
+      ...makeEndpointObs({
+        id: "obs-2", span: span2, startIso: "2023-06-02T00:00:00.000Z", endIso: "2023-06-02T23:59:59.999Z",
+        goalId: "g2", actor: "caller", canonicalKey: "the-art-cube"
+      }),
+      task_revision: contract.task_revision,
+      bindings: { actor: "caller", referent: "the-art-cube", entity: "the-art-cube" }
+    };
+    const obs3: GroundedObservation = {
+      ...makeEndpointObs({
+        id: "obs-3", span: span3, startIso: "2023-06-03T00:00:00.000Z", endIso: "2023-06-03T23:59:59.999Z",
+        goalId: "g2", actor: "caller", canonicalKey: "the-art-cube"
+      }),
+      task_revision: contract.task_revision,
+      bindings: { actor: "caller", entity: "the-art-cube" }
+    };
+    const reduction = reduceTaskEvidence({
+      contract,
+      observations: [obs1, obs2, obs3],
+      equality_edges: [{
+        edge_id: "eq-same-as-ref",
+        left_observation_id: "obs-1",
+        right_observation_id: "obs-2",
+        epistemic_status: "structural_exact",
+        supporting_spans: [span1, span2]
+      }],
+      difference_edges: [],
+      guard_constraints: [],
+      delivered_intervals: [
+        { workspace_id: "ws-1", root_id: "root-1", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span1.abs_end },
+        { workspace_id: "ws-1", root_id: "root-2", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span2.abs_end },
+        { workspace_id: "ws-1", root_id: "root-3", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span3.abs_end }
+      ]
+    });
+    expect(reduction.evidence_synthesis.identity_quotient?.observed_count_range).toEqual([1, 1]);
+    expect(reduction.evidence_synthesis.relational_join?.joined_bindings).toEqual([{ referent: "art-cube" }]);
+  });
+
+  it("hydrates nom.association.openings spans on an already-pooled root via bridge_recall into extra_fragments", () => {
+    const digest = `sha256:${"e".repeat(64)}`;
+    const target = sourceRecallTarget({
+      workspace_id: "ws-1", root_kind: "source_record", root_id: "root-long",
+      source_version: "v1", content_digest: digest, evidence_object_id: null
+    });
+    const slot: PoolSlot = {
+      entry: {
+        ...sourceIndexEntry({
+          workspace_id: "ws-1", root_kind: "source_record", root_id: "root-long",
+          source_version: "v1", content_digest: digest, evidence_object_id: null, association_milligrades: 500
+        }),
+        target: {
+          ...target,
+          span: { content_start: 0, content_end: 4000, retained_extent: "body", content_complete: false, original_complete: false }
+        }
+      },
+      preview: "a".repeat(4000),
+      start_byte: 0,
+      end_byte: 4000,
+      retained_extent: "body",
+      content_complete: false,
+      original_complete: false
+    };
+    const pool = { byRoot: new Map([["root-long", slot]]) };
+    const requestedOffsets: number[] = [];
+    const input = {
+      workspace_id: "ws-1",
+      query_text: "late witness",
+      authorized_scopes: ["project"],
+      budget: { work_units: 64, memory_bytes: 65_536, page_budget: 2, max_tokens: 4096 },
+      snapshot_id: "snap-1",
+      interpretation_clock: "2023-06-10T00:00:00.000Z",
+      as_of: "2023-06-10T00:00:00.000Z",
+      expires_at: "2099-01-01T00:00:00.000Z",
+      readers: {
+        nominateSources: () => ({
+          result: null,
+          witness: [],
+          admitted_roots: [target],
+          association: {
+            roots: [sourceGoldRootIdentity(target)],
+            statements: 1,
+            coverage: [[0.85]],
+            openings: [{ statement: 0, span: [24_000, 24_200] as const }],
+            decision: { refused: null, applied: false }
+          }
+        }),
+        sourceRoot: (req: { offset?: number }) => {
+          requestedOffsets.push(req.offset ?? 0);
+          return {
+            row: {
+              kind: "source_record" as const, workspace_id: "ws-1", root_id: "root-long",
+              revision: "v1", digest, evidence_object_id: null, scope_class: "project",
+              content: "w".repeat(200), content_start: 24_000, content_end: 24_200,
+              content_complete: false, original_complete: false, event_time: "2023-06-05T00:00:00.000Z"
+            },
+            unavailable: false, rowsRead: 1, bytesRead: 200
+          };
+        }
+      }
+    } as unknown as ConditionalFieldRecallRequest;
+    const outcome = executeGapAction({
+      input,
+      gap: { kind: "bridge_recall", query_hint: "late witness", bridge_tokens: ["late", "witness"] },
+      pool,
+      budgetMaxTokens: 4096,
+      cost: new RequestCostLedger()
+    });
+    expect(outcome.outcome).toBe("observed");
+    expect(outcome.newlyCoveredBytes).toBe(200);
+    expect(outcome.addedRootIds).toEqual(["root-long"]);
+    expect(requestedOffsets).toEqual([24_000]);
+    expect(slot.extra_fragments).toEqual([{
+      start_byte: 24_000, end_byte: 24_200, text: "w".repeat(200), content_complete: false
+    }]);
   });
 });

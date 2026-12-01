@@ -352,9 +352,35 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
   }
 }
 
-const MAX_PREPREPARED_BRIDGE_QUERIES = 4;
+const MAX_PREPREPARED_BRIDGE_QUERIES = 8;
+const BRIDGE_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}]+/gu;
+const BRIDGE_HAN_RE = /\p{Script=Han}/u;
+const BRIDGE_DIGIT_RE = /\p{N}/u;
 
-/** Extracts up to 4 initial bridge_recall queries deterministically from caller task_evidence before snapshot start. */
+function tokenizeBridgeText(text: string): readonly string[] {
+  return (text.normalize("NFC").match(BRIDGE_TOKEN_RE) ?? [])
+    .map((token) => token.toLowerCase())
+    .filter((token) => token.length >= 2 || BRIDGE_HAN_RE.test(token) || BRIDGE_DIGIT_RE.test(token));
+}
+
+function goalBridgeTokens(
+  goal: NonNullable<NonNullable<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0]["task_evidence"]>["contract"]["premise_goals"]>[number],
+  boundValue?: string
+): readonly string[] {
+  const tokensForValue = (value: string): readonly string[] => {
+    const normalized = value.normalize("NFKC").toLowerCase().trim();
+    if (/^[\p{L}\p{N}]+(?:_[\p{L}\p{N}]+)+$/u.test(normalized)) return [normalized];
+    const tokens = tokenizeBridgeText(value);
+    return tokens.length === 0 && /^[\p{L}\p{N}]$/u.test(normalized) ? [normalized] : tokens;
+  };
+  const required = Object.values(goal.required_bindings ?? {}).flatMap(tokensForValue).filter((token) => token !== "caller");
+  const bound = boundValue === undefined ? [] : tokensForValue(boundValue);
+  if (boundValue !== undefined && required.length > 0) return [...new Set([...bound, ...required])].slice(0, 12);
+  const focus = (goal.focus_tokens ?? []).flatMap(tokensForValue);
+  return [...new Set([...bound, ...focus, ...required, ...tokenizeBridgeText(goal.predicate ?? "")])].slice(0, 12);
+}
+
+/** Extracts up to 8 initial bridge_recall queries deterministically from caller task_evidence before snapshot start. */
 function extractInitialBridgeQueries(
   captured: Pick<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0], "task_evidence" | "budget">
 ): string[] {
@@ -363,40 +389,83 @@ function extractInitialBridgeQueries(
   if (captured.budget.work_units - captured.budget.finalization_reserve < 65_536 + 4_096) return [];
   if (captured.budget.memory_bytes < 393_216 + 65_536) return [];
   try {
-    const reduction = reduceTaskEvidence({
-      contract: te.contract,
-      observations: te.observations,
-      ...(te.equality_edges === undefined ? {} : { equality_edges: te.equality_edges }),
-      ...(te.difference_edges === undefined ? {} : { difference_edges: te.difference_edges }),
-      ...(te.guard_constraints === undefined ? {} : { guard_constraints: te.guard_constraints }),
-      ...(te.scope_certificate === undefined ? {} : { scope_certificate: te.scope_certificate }),
-      delivered_intervals: [],
-      exposures: []
-    });
-    const plan = planTaskObservations({
-      contract: te.contract,
-      reduction,
-      observations: te.observations,
-      exposures: [],
-      ...(te.equality_edges === undefined ? {} : { equality_edges: te.equality_edges }),
-      allow_open_scope_bridge: true
-    });
     const queries: string[] = [];
     const seen = new Set<string>();
-    for (const gap of plan.gaps) {
-      if (gap.legal_action.kind !== "bridge_recall") continue;
-      const query = gap.legal_action.bridge_tokens.length > 0
-        ? gap.legal_action.bridge_tokens.join(" ")
-        : gap.legal_action.query_hint;
-      if (query.trim().length === 0 || seen.has(query)) continue;
+    const addQuery = (query: string) => {
+      if (queries.length >= MAX_PREPREPARED_BRIDGE_QUERIES || query.trim().length === 0 || seen.has(query)) return;
       seen.add(query);
       queries.push(query);
-      if (queries.length >= MAX_PREPREPARED_BRIDGE_QUERIES) break;
+    };
+    const collectPlanQueries = (
+      delivered_intervals: Parameters<typeof reduceTaskEvidence>[0]["delivered_intervals"],
+      exposures: NonNullable<Parameters<typeof reduceTaskEvidence>[0]["exposures"]>
+    ) => {
+      const reduction = reduceTaskEvidence({
+        contract: te.contract,
+        observations: te.observations,
+        ...(te.equality_edges === undefined ? {} : { equality_edges: te.equality_edges }),
+        ...(te.difference_edges === undefined ? {} : { difference_edges: te.difference_edges }),
+        ...(te.guard_constraints === undefined ? {} : { guard_constraints: te.guard_constraints }),
+        ...(te.scope_certificate === undefined ? {} : { scope_certificate: te.scope_certificate }),
+        delivered_intervals,
+        exposures
+      });
+      const plan = planTaskObservations({
+        contract: te.contract,
+        reduction,
+        observations: te.observations,
+        exposures,
+        ...(te.equality_edges === undefined ? {} : { equality_edges: te.equality_edges }),
+        allow_open_scope_bridge: true
+      });
+      for (const gap of plan.gaps) {
+        if (gap.legal_action.kind !== "bridge_recall") continue;
+        addQuery(gap.legal_action.bridge_tokens.length > 0 ? gap.legal_action.bridge_tokens.join(" ") : gap.legal_action.query_hint);
+        if (queries.length >= MAX_PREPREPARED_BRIDGE_QUERIES) break;
+      }
+    };
+    collectPlanQueries([], []);
+    if (queries.length < MAX_PREPREPARED_BRIDGE_QUERIES && te.observations.length > 0) {
+      const syntheticIntervals = te.observations.map((obs) => ({
+        workspace_id: obs.workspace_id,
+        root_id: obs.mention_span.root_id,
+        source_version: obs.mention_span.source_version,
+        content_digest: obs.mention_span.content_digest,
+        start_byte: obs.mention_span.abs_start,
+        end_byte: obs.mention_span.abs_end
+      }));
+      const syntheticExposures = te.observations.flatMap((obs) => {
+        const byteLen = Buffer.byteLength(obs.mention_span.text, "utf8");
+        if (obs.mention_span.abs_end <= obs.mention_span.abs_start || byteLen !== obs.mention_span.abs_end - obs.mention_span.abs_start) {
+          return [];
+        }
+        return [{
+          workspace_id: obs.workspace_id,
+          root_id: obs.mention_span.root_id,
+          source_version: obs.mention_span.source_version,
+          content_digest: obs.mention_span.content_digest,
+          start_byte: obs.mention_span.abs_start,
+          end_byte: obs.mention_span.abs_end,
+          text: obs.mention_span.text
+        }];
+      });
+      collectPlanQueries(syntheticIntervals, syntheticExposures);
+    }
+    const goals = te.contract.premise_goals ?? [];
+    for (const goal of goals) {
+      addQuery(goalBridgeTokens(goal).join(" "));
+      for (const joinVar of goal.join_vars ?? []) {
+        for (const obs of te.observations) {
+          const boundVal = obs.bindings?.[joinVar];
+          if (boundVal !== undefined && boundVal.trim().length > 0) {
+            addQuery(goalBridgeTokens(goal, boundVal).join(" "));
+          }
+        }
+      }
     }
     return queries;
   } catch {
     return [];
   }
 }
-
 

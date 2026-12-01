@@ -7,9 +7,9 @@ import {
 import type { QaChatFn } from "./qa-chat.js";
 import {
   buildSortAlignedBindings, exactNumericMatch, extractSpanNumericTokens, findMatchingNumericQuote,
-  normalizeCanonicalEntitySlug, normalizeIsoWeekday, observationStateKey, parseJsonLenient,
-  parseObservationMeasure, parseValidIsoDate, resolveAcyclicSupersessions, resolveTemporalInSlice,
-  resolveWitnessedEqualityProposals, type StagedProposal
+  normalizeCanonicalEntitySlug, normalizeIsoWeekday, observationStateKey, parseCustomObservationBindings,
+  parseJsonLenient, parseObservationMeasure, parseValidIsoDate, resolveAcyclicSupersessions,
+  resolveTemporalInSlice, resolveWitnessedEqualityProposals, type StagedProposal
 } from "./qa-proposal-grounding.js";
 import { asPublicRecord } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
@@ -27,11 +27,11 @@ const DIRECTORY_REF_RE = /^D\d{2,4}$/u;
 const PROPOSAL_GROUNDING_SYSTEM = [
   "Select unopened directory refs [D01..Dm], optional followup_queries, and candidate span observations over [C01..Ck] for Question.",
   "Return ONE JSON object only:",
-  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","actor":string,"entity_slug":string,"state_key":string,"event_start_date":"YYYY-MM-DD","event_end_date":"YYYY-MM-DD","time_quote":string,"weekday":string,"weekdays":[string],"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"value_quote":string,"state_value":string,"goal_ids":[string],"supersedes_ref":string,"same_as_ref":string}]}',
+  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","actor":string,"entity_slug":string,"state_key":string,"bindings":{string:string},"event_start_date":"YYYY-MM-DD","event_end_date":"YYYY-MM-DD","time_quote":string,"weekday":string,"weekdays":[string],"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"value_quote":string,"state_value":string,"goal_ids":[string],"supersedes_ref":string,"same_as_ref":string}]}',
   "1. directory_refs: Pick 1..4 D<m> refs from Unopened directory lines with concrete instances, items, events, or status clues not yet in Candidate spans ([] only when none apply).",
   "2. followup_queries: Emit 0..2 concise <=8-word queries (distinct from prior queries, or []) ONLY when Candidate spans expose an unresolved intermediate referent, work, organization, event, or alias.",
-  "3. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' whenever a fact belongs to another speaker/person; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person/holder, entity_slug for the referenced object/place/event, and state_key for intensive attributes.",
-  "4. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. Set goal_ids when [Premise goals] are given, supersedes_ref 'C<j>'/'P<k>' when updating an earlier value, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event."
+  "3. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' whenever a fact belongs to another speaker/person; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person/holder, entity_slug for the referenced object/place/event, state_key for intensive attributes, and bindings for named Premise goal variables.",
+  "4. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. When [Premise goals] specifies join_vars, output_vars, or required_bindings, set goal_ids AND populate matching keys in bindings (or actor / entity_slug / state_key). Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event."
 ].join("\n");
 
 export interface BuiltTaskEvidenceProposals {
@@ -47,7 +47,7 @@ function parseObservationProposals(
   identitySort?: ObservationIdentitySort, premiseGoals?: readonly PremiseGoal[], priorProposals?: readonly CallerObservationProposal[]
 ): { readonly proposals: CallerObservationProposal[]; readonly equalityProposals: CallerEqualityEdgeProposal[] } {
   const isWeekdaySort = identitySort?.kind === "recurrence_slot" && identitySort.projection === "weekday";
-  const validGoalIds = new Set((premiseGoals ?? []).map((g) => g.goal_id));
+  const goalById = new Map((premiseGoals ?? []).map((g) => [g.goal_id, g]));
   const hasReferentJoin = (premiseGoals ?? []).some((g) => g.join_vars?.includes("referent") === true);
   const indexBySpanId = new Map(menu.map((m, idx) => [m.spanId, idx]));
   const staged: StagedProposal[] = [], refIndices = new Map<string, number[]>(), seenOperands = new Set<string>();
@@ -66,10 +66,12 @@ function parseObservationProposals(
     const actor = normalizeCanonicalEntitySlug(obs?.actor);
     const topStateKey = normalizeCanonicalEntitySlug(obs?.state_key);
     const recurrenceSlot = normalizeCanonicalEntitySlug(obs?.recurrence_slot);
+    const customBindings = parseCustomObservationBindings(obs?.bindings);
     const rawState = typeof obs?.state_value === "string" ? obs.state_value.trim() : "";
     const stateValue = rawState.length > 0 && rawState.length <= 256 ? rawState : undefined;
-    const goalIds = validGoalIds.size === 0 || !Array.isArray(obs?.goal_ids) ? []
-      : [...new Set(obs.goal_ids.filter((g): g is string => typeof g === "string" && validGoalIds.has(g.trim())).map((g) => g.trim()))].slice(0, 16);
+    const goalIds = goalById.size === 0 || !Array.isArray(obs?.goal_ids) ? []
+      : [...new Set(obs.goal_ids.filter((g): g is string => typeof g === "string" && goalById.has(g.trim())).map((g) => g.trim()))].slice(0, 16);
+    const citedGoals = goalIds.map((id) => goalById.get(id)).filter((g): g is PremiseGoal => g !== undefined);
 
     const spanTokens = extractSpanNumericTokens(target.text);
     const hasEventBounds = obs?.event_start_date !== undefined || obs?.event_end_date !== undefined;
@@ -113,14 +115,17 @@ function parseObservationProposals(
     for (const weekday of weekdaySlots) {
       if (staged.length >= MAX_OBSERVATION_PROPOSALS) break;
       const canonicalKey = slug ?? (isWeekdaySort ? weekday : undefined);
+      const bindings = buildSortAlignedBindings(
+        identitySort, slug, actor, weekday, recurrenceSlot, effectiveStateKey, hasReferentJoin, customBindings, citedGoals
+      );
       const operandKey = canonicalJson([
         ref, subj, cat, real, actor ?? "", canonicalKey ?? "", weekday ?? "", recurrenceSlot ?? "", effectiveStateKey ?? "", stateValue ?? "",
         temporalReading.kind === "interval" ? `${temporalReading.start_iso}..${temporalReading.end_iso}` : "",
         measure === undefined ? null : [measure.value, measure.unit, measure.kind, measure.basis ?? "", measure.state_key ?? ""],
-        goalIds
+        goalIds,
+        bindings
       ]);
       if (seenOperands.has(operandKey)) continue;
-      const bindings = buildSortAlignedBindings(identitySort, slug, actor, weekday, recurrenceSlot, effectiveStateKey, hasReferentJoin);
       const cand = CallerObservationProposalSchema.safeParse({
         observation_id: `prop-${staged.length + 1}`, mention_span_id: target.spanId,
         exposure_start_byte: target.startByte, exposure_end_byte: target.endByte,
@@ -208,6 +213,17 @@ export function mergeTaskEvidenceRequests(
   });
 }
 
+function formatPremiseGoalPromptLine(goal: PremiseGoal, description: string | undefined): string {
+  const parts = [`${goal.goal_id}: ${description ?? goal.predicate ?? goal.goal_id}`];
+  if (goal.endpoint_order !== undefined) parts.push(`endpoint_order=${goal.endpoint_order}`);
+  if (goal.join_vars !== undefined && goal.join_vars.length > 0) parts.push(`join_vars=[${goal.join_vars.join(",")}]`);
+  if (goal.output_vars !== undefined && goal.output_vars.length > 0) parts.push(`output_vars=[${goal.output_vars.join(",")}]`);
+  if (goal.required_bindings !== undefined && Object.keys(goal.required_bindings).length > 0) {
+    parts.push(`required_bindings=${JSON.stringify(goal.required_bindings)}`);
+  }
+  return parts.join(" | ");
+}
+
 /** Builds grounded observation + equality proposals plus directory/followup selections via 1 bounded call. */
 export async function buildTaskEvidenceProposals(input: Readonly<{
   question: string; questionDate: string; objective: TaskObjective; identitySort?: ObservationIdentitySort;
@@ -236,7 +252,7 @@ export async function buildTaskEvidenceProposals(input: Readonly<{
     return `[${m.ref}${rec}${sp}] "${m.text.replace(/\s+/gu, " ").trim()}"`;
   }).join("\n") : "(none)";
   const goalsSection = input.premiseGoals !== undefined && input.premiseGoals.length > 0
-    ? `\n\n[Premise goals]\n${input.premiseGoals.map((g, i) => `${g.goal_id}: ${input.premiseDescriptions?.[i] ?? g.predicate ?? g.goal_id}`).join("\n")}` : "";
+    ? `\n\n[Premise goals]\n${input.premiseGoals.map((g, i) => formatPremiseGoalPromptLine(g, input.premiseDescriptions?.[i])).join("\n")}` : "";
   const priorSection = input.priorProposals !== undefined && input.priorProposals.length > 0
     ? `\n\n[Prior observations]\n${input.priorProposals.slice(0, 16).map((p, i) => {
       const sk = observationStateKey(p);

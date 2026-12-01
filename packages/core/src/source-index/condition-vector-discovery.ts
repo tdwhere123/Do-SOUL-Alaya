@@ -21,6 +21,13 @@ export type AcquisitionRepository = SourceIndexQueryRepository & Readonly<{
 }>;
 
 export type ConditionVectorRoot = ScoredVectorRoot & Readonly<{ binding: SourceIndexVectorBinding }>;
+export type ConditionVectorDiscovery = Readonly<{
+  candidates: readonly ConditionVectorRoot[];
+  inspected_windows: number;
+  invalid_windows: number;
+  completion: SourceIndexAcquisitionResult["vector"]["completion"];
+  reason: string | null;
+}>;
 
 type DiscoveryInput = Readonly<{
   repository: AcquisitionRepository;
@@ -33,15 +40,36 @@ type DiscoveryInput = Readonly<{
   refused: (refusal: SourceIndexAcquisitionResult["resource_refusals"][number]) => void;
 }>;
 
-/** Supplemental navigation within the same snapshot and budget. Each scan is bounded by the
- * existing attempt and window bounds. Its order and cosines are local to the condition lane. */
-export function discoverConditionVectors(input: DiscoveryInput): readonly ConditionVectorRoot[] {
+type DiscoveryScanState = {
+  remaining: number;
+  inspected: number;
+  invalid: number;
+  partialReason: SourceIndexVectorRead["reason"];
+  unavailableReason: SourceIndexVectorRead["reason"];
+};
+
+/** Supplemental navigation within the same snapshot and budget. Each scan shares one window
+ * allowance across relation and key lanes and preserves completion/invalid outcome accounting. */
+export function discoverConditionVectors(input: DiscoveryInput): ConditionVectorDiscovery {
   const { repository, meter } = input;
   const best = new Map<string, ScoredVectorRoot>();
+  const state: DiscoveryScanState = {
+    remaining: input.query.allowance.max_vector_windows,
+    inspected: 0,
+    invalid: 0,
+    partialReason: null,
+    unavailableReason: null
+  };
   let binding: SourceIndexVectorBinding | undefined;
+  let ranAnyLane = false;
   for (const [reader, keyLane] of [[repository.readStatementRelationVectorCandidates, false],
     [repository.readStatementKeyVectorCandidates, true]] as const) {
     if (reader === undefined) continue;
+    if (state.remaining <= 0) {
+      state.partialReason ??= "window_limit";
+      break;
+    }
+    ranAnyLane = true;
     const shareNum = keyLane ? 1 : 3;
     const shareDen = keyLane ? 2 : 5;
     const scanMeter = new SourceSemanticResourceLedger({
@@ -49,44 +77,128 @@ export function discoverConditionVectors(input: DiscoveryInput): readonly Condit
       memory_bytes: Math.floor((meter.bytes * shareNum) / shareDen)
     });
     try {
-      const next = scanStatementVectors({ ...input, meter: scanMeter }, reader.bind(repository), best, binding, keyLane);
-      if (next === "changed") return [];
+      const next = scanStatementVectors({ ...input, meter: scanMeter }, reader.bind(repository), best, binding, keyLane, state);
+      if (next === "changed") {
+        return {
+          candidates: [],
+          inspected_windows: state.inspected,
+          invalid_windows: state.invalid,
+          completion: "unavailable",
+          reason: state.unavailableReason ?? "active_generation_changed"
+        };
+      }
       binding = next;
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       input.refused({ stage: "vector", phase: error.phase });
+      state.partialReason ??= "scoring_budget";
     } finally {
       meter.charge(scanMeter.spentWork, scanMeter.spentBytes, "statement vector discovery");
     }
   }
-  if (binding === undefined || best.size === 0) return [];
+  const outcome = (): Pick<ConditionVectorDiscovery, "completion" | "reason"> => {
+    if (state.unavailableReason !== null) return { completion: "unavailable", reason: state.unavailableReason };
+    if (state.partialReason !== null || state.invalid > 0) {
+      return { completion: "partial", reason: state.partialReason ?? "invalid_vectors" };
+    }
+    return ranAnyLane ? { completion: "complete", reason: null } : { completion: "not_run", reason: null };
+  };
+  if (binding === undefined || best.size === 0) {
+    return { candidates: [], inspected_windows: state.inspected, invalid_windows: state.invalid, ...outcome() };
+  }
   try {
-    return rankOverflowVectorCandidates(best, meter).map(row => ({ ...row, binding: binding! }));
+    return {
+      candidates: rankOverflowVectorCandidates(best, meter).map(row => ({ ...row, binding: binding! })),
+      inspected_windows: state.inspected,
+      invalid_windows: state.invalid,
+      ...outcome()
+    };
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     input.refused({ stage: "vector", phase: error.phase });
-    return [];
+    return {
+      candidates: [],
+      inspected_windows: state.inspected,
+      invalid_windows: state.invalid,
+      completion: "partial",
+      reason: state.partialReason ?? state.unavailableReason ?? "scoring_budget"
+    };
   }
+}
+
+export function applyConditionDiscoveryOutcome(
+  discovery: ConditionVectorDiscovery,
+  vectorState: SourceIndexAcquisitionResult["vector"]
+): Readonly<{ vector: SourceIndexAcquisitionResult["vector"]; limited: boolean }> {
+  if (discovery.completion === "not_run") {
+    return { vector: vectorState, limited: false };
+  }
+  const nativeDidNotRun = vectorState.completion === "not_run" || vectorState.validation !== "validated";
+  const invalidWindows = vectorState.invalid_windows + discovery.invalid_windows;
+  const inspectedWindows = nativeDidNotRun
+    ? vectorState.inspected_windows + discovery.inspected_windows
+    : vectorState.inspected_windows;
+  const discoveryDegraded = discovery.completion === "partial" || discovery.completion === "unavailable" || discovery.invalid_windows > 0;
+  const discoveryReason = discovery.reason ?? (discovery.invalid_windows > 0 ? "invalid_vectors" : null);
+  let completion = vectorState.completion;
+  let reason = vectorState.reason;
+  const isBenignLimit = (r: SourceIndexVectorRead["reason"]) => r === null || r === "window_limit" || r === "statement_vector_page_limit";
+  if (discoveryDegraded) {
+    if (completion === "complete" || completion === "not_run") {
+      completion = "partial";
+      reason = discoveryReason ?? reason;
+    } else if (completion === "partial" && discoveryReason !== null && (reason === null || (isBenignLimit(reason) && !isBenignLimit(discoveryReason)))) {
+      reason = discoveryReason;
+    } else if (completion === "unavailable" && discoveryReason !== null && (reason === null || discovery.completion === "unavailable")) {
+      reason = discoveryReason;
+    }
+  }
+  return {
+    vector: {
+      ...vectorState,
+      completion,
+      reason,
+      inspected_windows: inspectedWindows,
+      invalid_windows: invalidWindows
+    },
+    limited: discoveryDegraded
+  };
 }
 
 function scanStatementVectors(input: DiscoveryInput, reader: ReadStatementVectors,
   best: Map<string, ScoredVectorRoot>, binding: SourceIndexVectorBinding | undefined,
-  keyLane: boolean): SourceIndexVectorBinding | "changed" | undefined {
+  keyLane: boolean, state: DiscoveryScanState): SourceIndexVectorBinding | "changed" | undefined {
   const { query, meter, demands } = input;
   const profileId = demands.profile_id ?? (query.vector.status === "available" ? query.vector.profile_id : undefined);
-  let remaining = query.allowance.max_vector_windows;
   let cursor: StatementVectorCursor | null = null;
-  while (remaining > 0) {
-    const page = reader(query.workspace_id, cursor, Math.min(remaining, 128), meter.remaining(), input.preference);
+  while (state.remaining > 0) {
+    const page = reader(query.workspace_id, cursor, Math.min(state.remaining, 128), meter.remaining(), input.preference);
     input.absorbNativeBytes(page.resources.native_bytes);
     meter.charge(page.resources.work, page.resources.memory_bytes, "statement vector page");
     if (page.resource_refusal !== null) input.refused(page.resource_refusal);
-    if (page.reason === "active_generation_changed") return "changed";
+    state.remaining = Math.max(0, state.remaining - page.inspected);
+    state.inspected += page.inspected;
+    state.invalid += page.invalid;
+    if (page.completion === "unavailable") {
+      state.unavailableReason ??= page.reason ?? "statement_vector_query_failed";
+    } else if (page.completion === "partial") {
+      state.partialReason ??= page.reason ?? (page.invalid > 0 ? "invalid_vectors" : "statement_vector_page_limit");
+    }
+    if (page.reason === "active_generation_changed") {
+      state.unavailableReason ??= "active_generation_changed";
+      return "changed";
+    }
     if (!("binding" in page.state)) return binding;
     const current = page.state.binding;
-    if (binding !== undefined && canonicalJson(binding) !== canonicalJson(current)) return "changed";
+    if (binding !== undefined && canonicalJson(binding) !== canonicalJson(current)) {
+      state.unavailableReason ??= "active_generation_changed";
+      return "changed";
+    }
     if (profileId !== undefined && current.profile_id !== profileId
-      || demands.vectors.some(vector => vector.length !== current.dimensions)) return binding;
+      || demands.vectors.some(vector => vector.length !== current.dimensions)) {
+      state.unavailableReason ??= "selected_profile_mismatch";
+      return binding;
+    }
     binding = current;
     for (const candidate of page.candidates) {
       const cosine = maxConditionKeyCosine(candidate.embedding, demands.vectors, meter);
@@ -101,7 +213,6 @@ function scanStatementVectors(input: DiscoveryInput, reader: ReadStatementVector
         input.retainKey(candidate, cosine);
       }
     }
-    remaining -= page.inspected;
     if (page.reason !== "statement_vector_page_limit" || page.inspected === 0
       || page.cursor === null || page.cursor.after_root_key === cursor?.after_root_key) break;
     cursor = page.cursor;

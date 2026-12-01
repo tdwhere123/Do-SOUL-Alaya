@@ -1,4 +1,7 @@
-import type { PremiseGoal } from "@do-soul/alaya-protocol";
+import {
+  GapLegalActionSchema, TaskObservationGapSchema,
+  type GapLegalAction, type PremiseGoal
+} from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
 import type { UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
@@ -15,7 +18,7 @@ export interface ParsedTaskDeliveryReceipt {
   readonly unresolvedResiduals: readonly Record<string, unknown>[];
   readonly partialBindings: readonly Record<string, unknown>[];
   readonly goalSatisfaction: readonly Record<string, unknown>[];
-  readonly nextActions: readonly Record<string, unknown>[];
+  readonly nextActions: readonly GapLegalAction[];
 }
 
 export interface ReceiptOpenPointerPlan {
@@ -31,7 +34,22 @@ const toStringArray = (raw: unknown): string[] =>
 const toRecordArray = (raw: unknown): Record<string, unknown>[] =>
   Array.isArray(raw) ? raw.map(asPublicRecord).filter((r): r is Record<string, unknown> => r !== undefined) : [];
 
-/** Reads public Round-1 task_delivery_receipt fields defensively via asPublicRecord. */
+function decodeReceiptNextActions(raw: unknown): GapLegalAction[] {
+  if (!Array.isArray(raw)) return [];
+  const actions: GapLegalAction[] = [];
+  for (const entry of raw) {
+    const gapParsed = TaskObservationGapSchema.safeParse(entry);
+    if (gapParsed.success) {
+      actions.push(gapParsed.data.legal_action);
+      continue;
+    }
+    const actionParsed = GapLegalActionSchema.safeParse(asPublicRecord(entry)?.legal_action ?? entry);
+    if (actionParsed.success) actions.push(actionParsed.data);
+  }
+  return actions;
+}
+
+/** Reads public Round-1 task_delivery_receipt fields defensively via asPublicRecord and protocol GapLegalAction schemas. */
 export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskDeliveryReceipt {
   const top = asPublicRecord(recallResponse);
   const receipt = asPublicRecord(top?.task_delivery_receipt) ?? asPublicRecord(asPublicRecord(top?.execution_receipt)?.task_delivery_receipt);
@@ -45,7 +63,7 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
     unresolvedResiduals: toRecordArray(receipt?.unresolved_residuals),
     partialBindings: toRecordArray(relJoin?.partial_bindings),
     goalSatisfaction: toRecordArray(relJoin?.goal_satisfaction),
-    nextActions: toRecordArray(receipt?.next_actions)
+    nextActions: decodeReceiptNextActions(receipt?.next_actions)
   };
 }
 
@@ -78,9 +96,8 @@ export function collectReceiptFollowupQueries(
   for (const fq of proposals1.followupQueries) pushQuery(fq);
   for (const action of receipt.nextActions) {
     if (action.kind !== "bridge_recall") continue;
-    const hint = typeof action.query_hint === "string" && action.query_hint.trim().length > 0 ? action.query_hint
-      : Array.isArray(action.bridge_tokens) ? action.bridge_tokens.filter((t): t is string => typeof t === "string").join(" ") : "";
-    pushQuery(hint);
+    const hint = action.query_hint.trim();
+    pushQuery(hint.length > 0 ? hint : action.bridge_tokens.join(" "));
   }
   if (out.length === 0) {
     const goalById = new Map((premiseGoals ?? []).map((g) => [g.goal_id, g]));
@@ -102,14 +119,16 @@ function buildPointerArgsFromTarget(
   if (target === undefined) return undefined;
   const deliveryId = typeof target.delivery_id === "string" && target.delivery_id.length > 0 ? target.delivery_id : undefined;
   const label = typeof target.label === "string" && RECALL_LABEL_RE.test(target.label) ? target.label : undefined;
-  if (deliveryId !== undefined && label !== undefined && extra.start_offset === undefined) {
+  const isDeliverySlot = target.kind === "delivery_slot";
+  if (deliveryId !== undefined && label !== undefined && (isDeliverySlot || extra.start_offset === undefined)) {
     return { delivery_id: deliveryId, label, ...extra };
   }
   const cleanTarget = parseCleanSourceTarget({
     ...target,
     ...(typeof target.root_kind === "string" ? {} : { root_kind: rootKindById.get(String(target.root_id ?? "")) ?? "source_record" })
   });
-  return cleanTarget !== undefined ? { source_target: cleanTarget, ...extra } : undefined;
+  if (cleanTarget !== undefined) return { source_target: cleanTarget, ...extra };
+  return deliveryId !== undefined && label !== undefined ? { delivery_id: deliveryId, label, ...extra } : undefined;
 }
 
 /** Plans Round-2 pointer opens from Call-2a directoryRefs, receipt unopened_directory_labels, next_actions, and residual gaps. */
@@ -164,19 +183,22 @@ export function collectReceiptOpenPointerPlans(input: Readonly<{
   }
   for (const action of input.receipt.nextActions) {
     if (action.kind === "open_directory_entry") {
-      const target = asPublicRecord(action.target);
-      const deliveryId = typeof target?.delivery_id === "string" ? target.delivery_id : undefined;
-      const label = typeof target?.label === "string" ? target.label : typeof action.label === "string" ? action.label : undefined;
-      if (deliveryId !== undefined && label !== undefined) pushDirectorySlot(deliveryId, label);
-      else if (label !== undefined) {
+      const deliveryId = action.target.delivery_id;
+      const label = action.target.label ?? action.label;
+      if (deliveryId !== undefined && RECALL_LABEL_RE.test(label)) {
+        pushDirectorySlot(deliveryId, label);
+      } else {
         const matched = input.dirMenu.find((d) => d.label === label) ?? dirSlotsByLabel.get(label);
         if (matched !== undefined) pushDirectorySlot(matched.deliveryId, matched.label);
+        else if (action.target.kind === "pinned_source") {
+          const args = buildPointerArgsFromTarget(action.target, rootKindById, { adjacent_turns: 2, byte_budget: 24_576 });
+          if (args !== undefined) pushPlan({ kind: "open_directory", isDirectory: true, args });
+        }
       }
     } else if (action.kind === "adjacent_turns") {
-      const adj = action.adjacent_turns === 1 ? 1 : 2;
-      const args = buildPointerArgsFromTarget(action.target, rootKindById, { adjacent_turns: adj, byte_budget: 24_576 });
+      const args = buildPointerArgsFromTarget(action.target, rootKindById, { adjacent_turns: action.adjacent_turns, byte_budget: 24_576 });
       if (args !== undefined) pushPlan({ kind: "expand_short_turn", isDirectory: false, args });
-    } else if (action.kind === "open_at" && typeof action.byte_offset === "number" && action.byte_offset >= 0) {
+    } else if (action.kind === "open_at") {
       const args = buildPointerArgsFromTarget(action.target, rootKindById, { start_offset: action.byte_offset, byte_budget: 24_576 });
       if (args !== undefined) pushPlan({ kind: "continue_incomplete", isDirectory: false, args });
     }
@@ -211,6 +233,15 @@ export function formatReceiptGapsBlock(receipt: ParsedTaskDeliveryReceipt, premi
   }
   if (receipt.unresolvedResiduals.length > 0) {
     lines.push(`unresolved_residuals=${JSON.stringify(receipt.unresolvedResiduals.slice(0, 6))}`);
+  }
+  if (receipt.nextActions.length > 0) {
+    const actionSummaries = receipt.nextActions.slice(0, 4).map((action) => {
+      if (action.kind === "bridge_recall") return { kind: action.kind, query_hint: action.query_hint };
+      if (action.kind === "open_directory_entry") return { kind: action.kind, label: action.label };
+      if (action.kind === "adjacent_turns") return { kind: action.kind, root_id: action.root_id, adjacent_turns: action.adjacent_turns };
+      return { kind: action.kind, root_id: action.root_id, byte_offset: action.byte_offset };
+    });
+    lines.push(`next_actions=${JSON.stringify(actionSummaries)}`);
   }
   if (premiseGoals !== undefined && premiseGoals.length > 0) {
     const satById = new Map(receipt.goalSatisfaction.map((g) => [String(g.goal_id ?? ""), String(g.status ?? "")]));

@@ -5,6 +5,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { areGuardsJointlySatisfiable, type GuardWorldModel } from "./guard-model.js";
 import { evaluateTemporalReading } from "./mention-component-contraction.js";
+import { buildComponentAliasCanonicalizer, type BindingCanonicalizer } from "./observation-identity-quotient.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 
@@ -23,11 +24,16 @@ type GoalRow = Readonly<{
 }>;
 export type GoalRelation = Readonly<{ goal_id: string; join_vars: readonly string[]; rows: readonly GoalRow[] }>;
 
-export function mergeConsistentBindings(observations: readonly GroundedObservation[]): Bindings {
+export function mergeConsistentBindings(
+  observations: readonly GroundedObservation[],
+  canonicalize?: BindingCanonicalizer
+): Bindings {
   const consistent = new Map<string, string>(), conflicted = new Set<string>();
   for (const { bindings } of observations) {
     for (const key of Object.keys(bindings ?? {})) {
-      const value = readJoinDomainValue(bindings, key), previous = consistent.get(key);
+      const rawValue = readJoinDomainValue(bindings, key);
+      const value = canonicalize === undefined ? rawValue : canonicalize(key, rawValue);
+      const previous = consistent.get(key);
       if (value === undefined) continue;
       if (previous !== undefined && previous !== value) conflicted.add(key);
       else consistent.set(key, value);
@@ -37,19 +43,31 @@ export function mergeConsistentBindings(observations: readonly GroundedObservati
   return Object.fromEntries(consistent);
 }
 
+function canonicalizeBindings(bindings: Bindings | undefined, canonicalize: BindingCanonicalizer): Bindings {
+  if (bindings === undefined) return {};
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(bindings)) {
+    const value = canonicalize(key, readJoinDomainValue(bindings, key));
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
 export function summarizePremiseJoin(
   contract: TaskContract,
   components: readonly RelationalComponent[],
-  guardModel?: GuardWorldModel
+  guardModel?: GuardWorldModel,
+  canonicalizeArg?: BindingCanonicalizer
 ) {
   const goals = contract.premise_goals ?? [];
   if (goals.length === 0) return null;
+  const canonicalize = canonicalizeArg ?? buildComponentAliasCanonicalizer(components.map((component) => component.viable));
   const counts = new Map<string, number>();
   for (const goal of goals) {
     for (const key of new Set(goal.join_vars)) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const relations = goals.map((goal) => buildGoalRelation(
-    goal, goals, [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort(), components
+    goal, goals, [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort(), components, canonicalize
   ));
   const hasSharedVariables = relations.some((relation) => relation.join_vars.length > 0);
   const matched = hasSharedVariables ? joinWitnessedRelations(relations) : [];
@@ -72,7 +90,7 @@ export function summarizePremiseJoin(
     .map(({ component_id, status, bindings, missing_vars }) => ({
       goal_id: relation.goal_id, component_id, status, bindings, ...(missing_vars === undefined ? {} : { missing_vars })
     })));
-  const endpointProjection = resolveGoalDayRange(contract, relations, matched, components, guardModel);
+  const endpointProjection = resolveGoalDayRange(contract, relations, matched, components, guardModel, canonicalize);
   const dayRange = endpointProjection.range;
   const summary: RelationalJoinSummary = {
     goal_satisfaction: goalSatisfaction, joined_bindings: matched, partial_bindings: partialBindings,
@@ -102,15 +120,16 @@ type EndpointRow = Readonly<{
 
 function resolveGoalDayRange(
   contract: TaskContract, relations: readonly GoalRelation[], matched: readonly Bindings[],
-  components: readonly RelationalComponent[], guardModel?: GuardWorldModel
+  components: readonly RelationalComponent[], guardModel: GuardWorldModel | undefined,
+  canonicalize: BindingCanonicalizer
 ): Readonly<{ range: readonly [number, number] | null; alternatives: readonly EndpointAlternative[] }> {
   const goals = contract.premise_goals ?? [], endpoints = selectEndpointGoals(goals);
   if (endpoints === null) return { range: null, alternatives: [] };
   const [startGoal, endGoal] = endpoints;
   const startVars = relations.find((relation) => relation.goal_id === startGoal.goal_id)!.join_vars;
   const endVars = relations.find((relation) => relation.goal_id === endGoal.goal_id)!.join_vars;
-  const starts = endpointRows(startGoal, startVars, contract, components);
-  const ends = endpointRows(endGoal, endVars, contract, components);
+  const starts = endpointRows(startGoal, startVars, contract, components, canonicalize);
+  const ends = endpointRows(endGoal, endVars, contract, components, canonicalize);
   const shared = startVars.filter((key) => endVars.includes(key));
   const remainderRelations = relations.filter(({ goal_id }) =>
     goal_id !== startGoal.goal_id && goal_id !== endGoal.goal_id);
@@ -198,13 +217,15 @@ function endpointsJointlySatisfiableInWorld(
 }
 
 function endpointRows(
-  goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[]
+  goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[],
+  canonicalize: BindingCanonicalizer
 ): EndpointRow[] {
   return components.flatMap(({ summary, viable, confirmed, confirmed_bindings }) => viable.flatMap((obs) => {
     const interval = observationDayWindow(obs);
     const witnessed = summary.qualification === "true" && confirmed.includes(obs);
-    const effectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...obs.bindings };
-    const row = evaluatePremiseGoalRow({ ...obs, bindings: effectiveBindings }, goal, contract.premise_goals ?? []);
+    const rawEffectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...obs.bindings };
+    const effectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...canonicalizeBindings(obs.bindings, canonicalize) };
+    const row = evaluatePremiseGoalRow({ ...obs, bindings: rawEffectiveBindings }, goal, contract.premise_goals ?? []);
     if (interval === null || row.status !== "witnessed" ||
       joinVars.some((key) => readJoinDomainValue(effectiveBindings, key) === undefined)) return [];
     const anchoredCandidate = obs.category_match !== "false" &&
@@ -254,7 +275,8 @@ export function observationDayWindow(obs: GroundedObservation): DayWindow | null
 }
 
 function buildGoalRelation(
-  goal: PremiseGoal, allGoals: readonly PremiseGoal[], joinVars: readonly string[], components: readonly RelationalComponent[]
+  goal: PremiseGoal, allGoals: readonly PremiseGoal[], joinVars: readonly string[], components: readonly RelationalComponent[],
+  canonicalize: BindingCanonicalizer
 ): GoalRelation {
   const rows: GoalRow[] = [];
   for (const { summary, viable, confirmed, confirmed_bindings } of components) {
@@ -267,8 +289,8 @@ function buildGoalRelation(
     if (witnesses.length === 0 && candidates.length === 0) continue;
     const witnessed = witnesses.length > 0;
     const witnessBindings = witnessed
-      ? { ...confirmed_bindings, ...mergeConsistentBindings(witnesses) }
-      : { ...summary.bindings, ...mergeConsistentBindings(candidates.map((c) => c.obs)) };
+      ? { ...confirmed_bindings, ...mergeConsistentBindings(witnesses, canonicalize) }
+      : { ...summary.bindings, ...mergeConsistentBindings(candidates.map((c) => c.obs), canonicalize) };
     const missing = witnessed ? [] : [...new Set(candidates.flatMap(({ match }) => match.missing_output_vars))];
     rows.push({
       component_id: summary.component_id, status: witnessed ? "witnessed" : "candidate",

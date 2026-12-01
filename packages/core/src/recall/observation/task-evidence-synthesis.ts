@@ -9,7 +9,9 @@ import {
   evaluateComponentQualifications, evaluateSingleObservationDimensions, evaluateSingleObservationQualification,
   partitionEvidenceByLatestAsOf, partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
-import { projectIdentityQuotient } from "./observation-identity-quotient.js";
+import {
+  buildComponentAliasCanonicalizer, projectIdentityQuotient, sortStructuralEdges, type BindingCanonicalizer
+} from "./observation-identity-quotient.js";
 import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
@@ -79,7 +81,9 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     return attribution?.host_role ?? null;
   };
   const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin);
-  const { components, disqualified } = summarizeComponents(contract, observations, postCutoffObservations, eqEdges, diffEdges, ctx, speakerFor, quoteFor);
+  const { components, disqualified, canonicalize } = summarizeComponents(
+    contract, observations, postCutoffObservations, eqEdges, diffEdges, ctx, speakerFor, quoteFor
+  );
   const summaries = components.map(({ summary }) => summary);
   const confirmed = summaries.filter((c) => c.qualification === "true");
   const candidates = summaries.filter((c) => c.qualification === "unknown");
@@ -107,7 +111,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
-  const relation = summarizePremiseJoin(contract, components, guardModel);
+  const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize);
   const rawIdentity = contract.identity_sort === undefined ? undefined : projectIdentityQuotient(
     contract.identity_sort,
     observations.map((observation) => ({ observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx) })),
@@ -186,6 +190,18 @@ function summarizeComponents(
       speaker: speakerFor(obs), reason: "outside_temporal_window", verbatim_quote: verifiedQuote.slice(0, 180)
     };
   });
+  const aliasSortEdges = (contract.identity_sort?.kind === "entity" || contract.identity_sort?.kind === "event_instance")
+    ? sortStructuralEdges(
+        contract.identity_sort,
+        observations.map((observation) => ({ observation, qualification: qualifications.get(observation)! })),
+        eqEdges
+      ).eqEdges
+    : [];
+  const aliasEqEdges = aliasSortEdges.length === 0 ? eqEdges : [...eqEdges, ...aliasSortEdges];
+  const surviving: Array<{
+    index: number; evaluation: ReturnType<typeof evaluateComponentQualifications>;
+    viable: GroundedObservation[]; confirmed: GroundedObservation[]; representative: GroundedObservation;
+  }> = [];
   partitionObservationsByEquality(observations, eqEdges).forEach((group, index) => {
     const evaluation = evaluateComponentQualifications(group, eqEdges, diffEdges, contract, ctx, []);
     for (const obs of group) {
@@ -204,24 +220,30 @@ function summarizeComponents(
     const confirmed = viable.filter((obs) => qualifications.get(obs) === "true" && completedByLatestCutoff(obs));
     const pool = confirmed.length > 0 ? confirmed : viable;
     const representative = selectRepresentative(pool, superseded, latestCutoffIso);
-    const mergedBindings = mergeConsistentBindings(viable);
-    const goals = contract.premise_goals ?? [];
+    surviving.push({ index, evaluation, viable, confirmed, representative });
+  });
+  const canonicalize: BindingCanonicalizer = buildComponentAliasCanonicalizer(
+    partitionObservationsByEquality(observations.filter((obs) => qualifications.get(obs) !== "false"), aliasEqEdges)
+  );
+  const goals = contract.premise_goals ?? [];
+  for (const { index, evaluation, viable, confirmed, representative } of surviving) {
+    const mergedBindings = mergeConsistentBindings(viable, canonicalize);
     const missingRequiredScopeOrOutput = goals.length > 0 && goals.every((goal) =>
       (goal.required_bindings?.domain_scope !== undefined && readJoinDomainValue(mergedBindings, "domain_scope") === undefined) ||
       (goal.output_vars ?? []).some((key) => readJoinDomainValue(mergedBindings, key) === undefined)
     );
     const straddlingOnly = evaluation.qualification === "true" && confirmed.length === 0;
-    const qualification = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingRequiredScopeOrOutput || straddlingOnly
-      ? "unknown" : evaluation.qualification;
+    const qualification: "true" | "unknown" = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingRequiredScopeOrOutput || straddlingOnly || evaluation.qualification !== "true"
+      ? "unknown" : "true";
     const summary: SynthesizedComponentSummary = {
       component_id: `C${index + 1}`, canonical_key: evaluation.canonical_key, qualification,
       observation_ids: viable.map((obs) => obs.observation_id), bindings: mergedBindings,
       superseded: superseded.has(representative.observation_id), ...representativeFields(representative, speakerFor(representative), quoteFor(representative))
     };
-    const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed);
+    const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed, canonicalize);
     components.push({ summary, representative, viable, confirmed, confirmed_bindings: confirmedBindings });
-  });
-  return { components, disqualified };
+  }
+  return { components, disqualified, canonicalize };
 }
 
 function selectSynthesisEqualityEdges(

@@ -16,8 +16,12 @@ export function collapseStatementCandidates(candidates: readonly SourceIndexLexi
 }
 
 export const STATEMENT_ASSOCIATION_KEYS_PER_ROOT = 16;
+export const STATEMENT_CONDITION_WITNESS_RESERVE = Math.min(4, EVIDENCE_CONDITION_LIMITS.max_conditions);
 // The key target is the scanned page's object, kept by reference.
-type Retained = Readonly<{ score: number; cosine: number; embedding: Float32Array; key: SourceIndexTarget }>;
+type Retained = Readonly<{
+  score: number; cosine: number; embedding: Float32Array; key: SourceIndexTarget;
+  conditioned?: boolean; conditionScore?: number;
+}>;
 
 /** Evidence condition vectors bound to the admitted proposal. Not supplied and unavailable stay distinct. */
 export type EvidenceDemands = Readonly<{ status: "ready"; vectors: readonly Float32Array[]; conditions: readonly EvidenceCondition[];
@@ -251,24 +255,51 @@ export class StatementKeyRetention {
     if (!Number.isFinite(cosine) || this.dimensions !== undefined && embedding.length !== this.dimensions) {
       this.abandon("statement key association incompatible dimensions"); return;
     }
-    const condition = conditionScore !== undefined && Number.isFinite(conditionScore) ? conditionScore : -Infinity;
+    const isConditioned = conditionScore !== undefined && Number.isFinite(conditionScore) && conditionScore > 0;
+    const condition = isConditioned ? conditionScore : -Infinity;
     const kept = this.byRoot.get(root) ?? [];
     const score = Math.max(cosine, condition);
     const duplicate = kept.findIndex(row => row.key.root_key === key.root_key);
-    if (duplicate !== -1 && (kept[duplicate]!.score > score
-        || kept[duplicate]!.score === score && kept[duplicate]!.cosine >= cosine)) return;
-    const precedes = (other: Retained) => other.score < score || other.score === score && other.cosine < cosine;
-    if (duplicate === -1 && kept.length === STATEMENT_ASSOCIATION_KEYS_PER_ROOT && !precedes(kept.at(-1)!)) return;
+    if (duplicate !== -1) {
+      const existing = kept[duplicate]!;
+      if (isConditioned) {
+        const nextConditionScore = Math.max(existing.conditionScore ?? -Infinity, conditionScore);
+        const nextCosine = Math.max(existing.cosine, cosine);
+        const nextScore = Math.max(nextCosine, nextConditionScore);
+        if (existing.conditioned === true && existing.conditionScore === nextConditionScore
+          && existing.score === nextScore && existing.cosine >= cosine) return;
+        kept[duplicate] = { ...existing, score: nextScore, cosine: nextCosine, conditioned: true, conditionScore: nextConditionScore };
+        kept.sort((a, b) => b.score - a.score || b.cosine - a.cosine);
+        this.byRoot.set(root, kept);
+        return;
+      }
+      if (existing.score > score || existing.score === score && existing.cosine >= cosine) return;
+    }
+    let evictIdx = -1;
+    if (duplicate === -1 && kept.length === STATEMENT_ASSOCIATION_KEYS_PER_ROOT) {
+      evictIdx = selectConditionEvictionIndex(kept, score, cosine, isConditioned, condition);
+      if (evictIdx === -1) return;
+    }
     if (!this.fund(embedding.length, retentionBytes(embedding.length), "statement key association retention")) return;
     let norm = 0;
     for (const value of embedding) norm += value * value;
     if (!Number.isFinite(norm)) { this.abandon("statement key association invalid vector"); return; }
     this.dimensions ??= embedding.length;
-    if (duplicate !== -1) kept.splice(duplicate, 1);
-    else if (kept.length < STATEMENT_ASSOCIATION_KEYS_PER_ROOT) this.retainedKeyCount++;
-    const at = kept.findIndex(precedes);
-    kept.splice(at === -1 ? kept.length : at, 0, { score, cosine, embedding: embedding.slice(), key });
-    if (kept.length > STATEMENT_ASSOCIATION_KEYS_PER_ROOT) kept.pop();
+    let preservedCondition: { conditioned: true; conditionScore: number } | undefined;
+    if (duplicate !== -1) {
+      const removed = kept.splice(duplicate, 1)[0]!;
+      if (removed.conditioned === true && removed.conditionScore !== undefined) {
+        preservedCondition = { conditioned: true, conditionScore: removed.conditionScore };
+      }
+    } else if (evictIdx !== -1) {
+      kept.splice(evictIdx, 1);
+    } else if (kept.length < STATEMENT_ASSOCIATION_KEYS_PER_ROOT) {
+      this.retainedKeyCount++;
+    }
+    const entryCondition = isConditioned ? { conditioned: true as const, conditionScore } : preservedCondition;
+    const finalScore = entryCondition !== undefined ? Math.max(cosine, entryCondition.conditionScore) : score;
+    kept.push({ score: finalScore, cosine, embedding: embedding.slice(), key, ...(entryCondition ?? {}) });
+    kept.sort((a, b) => b.score - a.score || b.cosine - a.cosine);
     this.byRoot.set(root, kept);
   }
 
@@ -414,6 +445,46 @@ export function restrictStatementAssociation(association: StatementAssociation,
     ...(association.spans === undefined ? {} : { spans: indices.map(i => association.spans![i]!) }),
     ...(association.openings === undefined ? {} : { openings: indices.map(i => association.openings![i]!) }),
     decision: association.decision };
+}
+
+function selectConditionEvictionIndex(
+  kept: readonly Retained[], score: number, cosine: number, isConditioned: boolean, conditionScore: number
+): number {
+  const conditioned = kept.flatMap((row, index) => row.conditioned === true ? [index] : []);
+  const nonConditioned = kept.flatMap((row, index) => row.conditioned !== true ? [index] : []);
+  if (!isConditioned) {
+    const protectedSet = new Set(
+      [...conditioned].sort((a, b) => (kept[b]!.conditionScore ?? -Infinity) - (kept[a]!.conditionScore ?? -Infinity)
+        || kept[b]!.score - kept[a]!.score || kept[b]!.cosine - kept[a]!.cosine).slice(0, STATEMENT_CONDITION_WITNESS_RESERVE)
+    );
+    let evictIdx = -1;
+    for (let i = kept.length - 1; i >= 0; i--) {
+      if (!protectedSet.has(i)) { evictIdx = i; break; }
+    }
+    if (evictIdx === -1) return -1;
+    return kept[evictIdx]!.score < cosine ? evictIdx : -1;
+  }
+  if (conditioned.length < STATEMENT_CONDITION_WITNESS_RESERVE && nonConditioned.length > 0) {
+    return nonConditioned.at(-1)!;
+  }
+  const weakestCondIdx = [...conditioned].sort((a, b) =>
+    (kept[a]!.conditionScore ?? -Infinity) - (kept[b]!.conditionScore ?? -Infinity)
+    || kept[a]!.score - kept[b]!.score || kept[a]!.cosine - kept[b]!.cosine)[0];
+  const weakestNonCondIdx = nonConditioned.at(-1);
+  if (weakestCondIdx === undefined) {
+    if (weakestNonCondIdx === undefined) return -1;
+    const victim = kept[weakestNonCondIdx]!;
+    return score > victim.score || score === victim.score && cosine > victim.cosine ? weakestNonCondIdx : -1;
+  }
+  const weakestCond = kept[weakestCondIdx]!;
+  const weakestCondRank = weakestCond.conditionScore ?? weakestCond.score;
+  if (weakestNonCondIdx === undefined || weakestCondRank < kept[weakestNonCondIdx]!.score) {
+    const condPrev = weakestCond.conditionScore ?? -Infinity;
+    return conditionScore > condPrev || conditionScore === condPrev && (score > weakestCond.score || score === weakestCond.score && cosine > weakestCond.cosine)
+      ? weakestCondIdx : -1;
+  }
+  const victim = kept[weakestNonCondIdx]!;
+  return score > victim.score || score === victim.score && cosine > victim.cosine ? weakestNonCondIdx : -1;
 }
 
 export { selectEvidenceWitnesses, type EvidenceCoverageInjection } from "./statement-witness-selection.js";

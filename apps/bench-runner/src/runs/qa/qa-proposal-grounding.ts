@@ -1,13 +1,19 @@
 import {
   CallerEqualityEdgeProposalSchema, CallerObservationProposalSchema, ObservationMeasureSchema,
   type CallerEqualityEdgeProposal, type CallerObservationProposal,
-  type ObservationIdentitySort, type ObservationMeasure
+  type ObservationIdentitySort, type ObservationMeasure, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "./qa-public-recall.js";
 import type { CandidateSpanMenuEntry } from "./qa-span-menu.js";
 
 const OBS_REF_RE = /^C\d{1,4}$/u;
 const PRIOR_REF_RE = /^P(\d{1,4})$/u;
+const PREMISE_VAR_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/u;
+const NON_SLUG_FALLBACK_VAR_KEYS = new Set(["actor", "weekday", "recurrence_slot"]);
+
+export const CANONICAL_PREMISE_VAR_KEYS = [
+  "entity", "event_instance", "activity", "recurrence_slot", "referent", "actor", "weekday", "state_key"
+] as const;
 const PINNED_SPAN_PIN_RE = /^sp_([0-9a-f]{16})_/iu;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
@@ -190,9 +196,33 @@ export function parseObservationMeasure(raw: unknown): ObservationMeasure | unde
   return parsed.success ? parsed.data : undefined;
 }
 
+export function isProduciblePremiseVarKey(key: string): boolean {
+  return PREMISE_VAR_KEY_RE.test(key.trim().toLowerCase());
+}
+
+export function normalizePremiseVarKey(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const key = raw.trim().toLowerCase();
+  return PREMISE_VAR_KEY_RE.test(key) ? key : undefined;
+}
+
+export function parseCustomObservationBindings(raw: unknown): Record<string, string> {
+  const rec = asPublicRecord(raw);
+  if (rec === undefined) return {};
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(rec)) {
+    const key = normalizePremiseVarKey(rawKey);
+    const val = normalizeCanonicalEntitySlug(rawVal);
+    if (key !== undefined && val !== undefined) out[key] = val;
+    if (Object.keys(out).length >= 16) break;
+  }
+  return out;
+}
+
 export function buildSortAlignedBindings(
   identitySort: ObservationIdentitySort | undefined, slug: string | undefined, actor: string | undefined,
-  weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined, hasReferentJoin: boolean
+  weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined, hasReferentJoin: boolean,
+  customBindings?: Readonly<Record<string, string>>, citedGoals?: readonly PremiseGoal[]
 ): Record<string, string> {
   const bindings: Record<string, string> = {};
   if (identitySort?.kind === "event_instance") {
@@ -207,6 +237,27 @@ export function buildSortAlignedBindings(
   if (actor !== undefined) bindings.actor = actor;
   if (weekday !== undefined) bindings.weekday = weekday;
   if (stateKey !== undefined) bindings.state_key = stateKey;
+  if (customBindings !== undefined) {
+    for (const [rawKey, rawVal] of Object.entries(customBindings)) {
+      const key = normalizePremiseVarKey(rawKey);
+      const val = normalizeCanonicalEntitySlug(rawVal);
+      if (key === undefined || val === undefined) continue;
+      if (!Object.hasOwn(bindings, key) && Object.keys(bindings).length >= 16) continue;
+      bindings[key] = val;
+    }
+  }
+  if (slug !== undefined && citedGoals !== undefined) {
+    for (const goal of citedGoals) {
+      const unbound = [...new Set(
+        [...(goal.join_vars ?? []), ...(goal.output_vars ?? [])]
+          .map((k) => normalizePremiseVarKey(k))
+          .filter((k): k is string => k !== undefined)
+      )].filter((key) => !NON_SLUG_FALLBACK_VAR_KEYS.has(key) && !Object.hasOwn(bindings, key));
+      if (unbound.length === 1 && Object.keys(bindings).length < 16) {
+        bindings[unbound[0]!] = slug;
+      }
+    }
+  }
   return bindings;
 }
 

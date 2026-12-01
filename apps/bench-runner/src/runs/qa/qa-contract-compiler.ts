@@ -5,6 +5,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
 import type { QaChatFn } from "./qa-chat.js";
+import { normalizeCanonicalEntitySlug, normalizePremiseVarKey } from "./qa-proposal-grounding.js";
 import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 import { parseJsonLenient, parseValidIsoDate } from "./qa-task-evidence-proposals.js";
@@ -19,14 +20,15 @@ const HYPOTHETICAL_REALIZATION_STATES: readonly RealizationState[] = ["realized_
 export const COORDINATE_PLANNER_SYSTEM = [
   "Plan bounded public memory navigation for Question given Current date, Initial snippets, and Directory lines.",
   "Return ONE JSON object only with this exact schema:",
-  '{"question_time_intervals":[],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot","subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join"|"actor_endpoint_delta","premise_descriptions":[string]}',
+  '{"question_time_intervals":[],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot","subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join"|"actor_endpoint_delta","premise_descriptions":[string],"premise_goals":[{"goal_id":string,"predicate":string,"endpoint_order":0|1,"join_vars":[string],"output_vars":[string],"focus_tokens":[string],"required_bindings":{string:string}}]}',
   "1. question_time_intervals: DEFAULT TO []. Emit [{\"start\":\"YYYY-MM-DD\",\"end\":\"YYYY-MM-DD\"}] ONLY when Question restricts a recent relative window anchored to Current date (widen +-3 days); NEVER for open-ended When/Where/How-many or historical years.",
   "2. bridge_queries (2..6 diverse <=8-word queries): Do NOT echo distractors or channels already covered in Initial snippets; probe complementary hypotheses, the queried person's own status/family/life when snippets show another speaker, and concrete venues/items/substitutes.",
   "3. directory_labels (0..4 labels like R25): Select Directory labels not yet in pool, or Initial snippet labels needing adjacent turns.",
   "4. evidence_conditions (0..4 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 exact anchor words.",
   "5. subject_requirement: 'attributed_match' whenever Question asks about a specific person/speaker/user/possessor; 'any' only when ranging over all people.",
   "6. include_hypothetical: true ONLY when Question asks about preferences, ideals, plans, goals, wishes, recommendations, or future intentions.",
-  "7. premise_mode & premise_descriptions: 'endpoint_delta' for time elapsed between two events [earlier, later]; 'same_referent_join' for one entity satisfying joint predicates [pred1, pred2, ...]; 'actor_endpoint_delta' for elapsed time across actor-joined events [earlier, later]; else 'none' with []."
+  "7. premise_mode & premise_descriptions: 'endpoint_delta' for time elapsed between two events [earlier, later]; 'same_referent_join' for one entity satisfying joint predicates [pred1, pred2, ...]; 'actor_endpoint_delta' for elapsed time across actor-joined events [earlier, later]; else 'none' with [].",
+  "8. premise_goals (optional, omit or [] for simple single-premise questions): For multi-premise joins/deltas needing explicit join_vars, output_vars, or required_bindings, prefer canonical keys (referent, actor, entity, event_instance, state_key) or clean snake_case keys matching [a-z][a-z0-9_]{0,31}."
 ].join("\n");
 
 export interface NavigationPlan {
@@ -124,6 +126,36 @@ function dedupeStatements(items: readonly unknown[]): string[] {
   return out;
 }
 
+function normalizePremiseVarList(raw: unknown): readonly string[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const key = normalizePremiseVarKey(item);
+    if (key === undefined) return null;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  return out.slice(0, 8);
+}
+
+function normalizeRequiredBindings(raw: unknown): Readonly<Record<string, string>> | null | undefined {
+  if (raw === undefined) return undefined;
+  const rec = asPublicRecord(raw);
+  if (rec === undefined) return null;
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(rec)) {
+    const key = normalizePremiseVarKey(rawKey);
+    const val = normalizeCanonicalEntitySlug(rawVal);
+    if (key === undefined || val === undefined) return null;
+    out[key] = val;
+  }
+  return Object.keys(out).length > 16 ? null : out;
+}
+
 function compileStructuredPremiseGoals(rawGoals: unknown): { readonly goals: PremiseGoal[]; readonly descs: string[] } | undefined {
   if (!Array.isArray(rawGoals) || rawGoals.length < 2) return undefined;
   const goals: PremiseGoal[] = [], descs: string[] = [], seenIds = new Set<string>();
@@ -132,9 +164,11 @@ function compileStructuredPremiseGoals(rawGoals: unknown): { readonly goals: Pre
     if (rec === undefined) continue;
     const goalId = typeof rec.goal_id === "string" && rec.goal_id.trim().length > 0 ? rec.goal_id.trim().slice(0, 64) : `g${idx + 1}`;
     if (seenIds.has(goalId)) continue;
+    const joinVars = normalizePremiseVarList(rec.join_vars);
+    const outputVars = normalizePremiseVarList(rec.output_vars);
+    const requiredBindings = normalizeRequiredBindings(rec.required_bindings);
+    if (joinVars === null || outputVars === null || requiredBindings === null) continue;
     const predicate = typeof rec.predicate === "string" && rec.predicate.trim().length > 0 ? rec.predicate.trim().slice(0, 200) : undefined;
-    const joinVars = Array.isArray(rec.join_vars) ? [...new Set(rec.join_vars.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim()))].slice(0, 8) : undefined;
-    const outputVars = Array.isArray(rec.output_vars) ? [...new Set(rec.output_vars.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim()))].slice(0, 8) : undefined;
     const focusTokens = Array.isArray(rec.focus_tokens) ? [...new Set(rec.focus_tokens.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().slice(0, 128)))].slice(0, 16) : undefined;
     const endpointOrder = rec.endpoint_order === 0 || rec.endpoint_order === 1 ? rec.endpoint_order : undefined;
     const parsed = PremiseGoalSchema.safeParse({
@@ -144,7 +178,7 @@ function compileStructuredPremiseGoals(rawGoals: unknown): { readonly goals: Pre
       ...(outputVars === undefined || outputVars.length === 0 ? {} : { output_vars: outputVars }),
       ...(focusTokens === undefined || focusTokens.length === 0 ? {} : { focus_tokens: focusTokens }),
       ...(predicate === undefined ? {} : { predicate }),
-      ...(asPublicRecord(rec.required_bindings) === undefined ? {} : { required_bindings: rec.required_bindings }),
+      ...(requiredBindings === undefined || Object.keys(requiredBindings).length === 0 ? {} : { required_bindings: requiredBindings }),
       ...(typeof rec.support_role === "string" ? { support_role: rec.support_role } : {})
     });
     if (!parsed.success) continue;

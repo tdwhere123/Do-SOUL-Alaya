@@ -9,6 +9,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
+import { planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
 import { collectCandidateSpanMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
 import { buildTaskEvidenceProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 import { withSemanticChainDaemon } from "../../../runs/recall-measurement/contract.js";
@@ -282,6 +283,126 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
       });
     } finally {
       rmSync(museumSnap.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("formats custom premise_goals variables for Call 2, emits custom bindings, and witnesses the joined venue on Daemon admission", async () => {
+    const venueSnap = await ordinaryIndexedSnapshot(
+      [
+        "On June 5, Elena sketched pottery at The Art Cube.",
+        "On June 9, Elena fired ceramics at The Art Cube."
+      ],
+      { dates: ["2023/06/05 (Mon) 10:00", "2023/06/09 (Fri) 14:00"] }
+    );
+    try {
+      await withSemanticChainDaemon(venueSnap.config, join(venueSnap.root, "daemon-premise-venue"), async (daemon) => {
+        const baseArgs = {
+          query: "Elena sketched pottery fired ceramics Art Cube",
+          max_results: 24,
+          scope_class: "project",
+          enumeration_policy: "native_query",
+          result_kind_view: "source_only",
+          response_view: "passage",
+          include_issued_spans: true,
+          protocol_version: 1,
+          supports_source_evidence: true
+        };
+        const initialRecall = await callMcpTool(daemon.mcpClient, "soul.recall", baseArgs);
+        const plan = await planPublicRecallNavigation({
+          question: "Where did Elena sketch pottery and fire ceramics?",
+          questionDate: "2023-06-15T12:00:00Z",
+          initialRecall,
+          chat: async () => JSON.stringify({
+            bridge_queries: [],
+            directory_labels: [],
+            objective_kind: "open_qa",
+            premise_goals: [
+              {
+                goal_id: "g1",
+                join_vars: ["venue"],
+                output_vars: ["venue"],
+                required_bindings: { actor: "elena" },
+                predicate: "Elena sketched pottery"
+              },
+              {
+                goal_id: "g2",
+                join_vars: ["venue"],
+                output_vars: ["venue"],
+                required_bindings: { actor: "elena" },
+                predicate: "Elena fired ceramics"
+              }
+            ]
+          })
+        });
+
+        const menu = collectCandidateSpanMenu([initialRecall], [], surfaceTokenSet("Elena sketched pottery fired ceramics Art Cube"));
+        const sketchMenu = menu.find((m) => m.text.includes("sketched pottery"));
+        const fireMenu = menu.find((m) => m.text.includes("fired ceramics"));
+        expect(sketchMenu).toBeDefined();
+        expect(fireMenu).toBeDefined();
+
+        let call2User = "";
+        const built = await buildTaskEvidenceProposals({
+          question: "Where did Elena sketch pottery and fire ceramics?",
+          questionDate: "2023-06-15T12:00:00Z",
+          objective: plan.objective,
+          premiseGoals: plan.premiseGoals,
+          premiseDescriptions: plan.premiseDescriptions,
+          priorQueries: ["Elena sketched pottery fired ceramics Art Cube"],
+          menu,
+          dirMenu: [],
+          chat: async (_sys, user) => {
+            call2User = user;
+            return JSON.stringify({
+              observations: [
+                {
+                  ref: sketchMenu!.ref,
+                  subject_match: "true",
+                  category_match: "true",
+                  realization_state: "realized_current",
+                  actor: "Elena",
+                  bindings: { venue: "Art Cube" },
+                  goal_ids: ["g1"]
+                },
+                {
+                  ref: fireMenu!.ref,
+                  subject_match: "true",
+                  category_match: "true",
+                  realization_state: "realized_current",
+                  actor: "Elena",
+                  bindings: { venue: "Art Cube" },
+                  goal_ids: ["g2"]
+                }
+              ]
+            });
+          }
+        });
+
+        expect(call2User).toContain("g1: Elena sketched pottery | join_vars=[venue] | output_vars=[venue] | required_bindings={\"actor\":\"elena\"}");
+        expect(call2User).toContain("g2: Elena fired ceramics | join_vars=[venue] | output_vars=[venue] | required_bindings={\"actor\":\"elena\"}");
+        expect(built.request.observation_proposals?.map((p) => p.bindings)).toEqual([
+          { actor: "elena", venue: "art-cube" },
+          { actor: "elena", venue: "art-cube" }
+        ]);
+
+        const finalRecall = SoulRecallPassageResponseSchema.parse(
+          await callMcpTool(daemon.mcpClient, "soul.recall", {
+            ...baseArgs,
+            include_issued_spans: false,
+            task_evidence: built.request
+          })
+        );
+        expect(finalRecall.task_delivery_receipt?.recoverable_observation_ids).toEqual(["prop-1", "prop-2"]);
+        expect(finalRecall.task_delivery_receipt?.evidence_synthesis?.relational_join?.goal_satisfaction).toEqual([
+          expect.objectContaining({ goal_id: "g1", status: "witnessed" }),
+          expect.objectContaining({ goal_id: "g2", status: "witnessed" })
+        ]);
+        expect(finalRecall.task_delivery_receipt?.evidence_synthesis?.relational_join?.joined_bindings).toEqual([
+          expect.objectContaining({ venue: "art-cube" })
+        ]);
+      });
+    } finally {
+      rmSync(venueSnap.root, { recursive: true, force: true });
     }
   }, 60_000);
 });

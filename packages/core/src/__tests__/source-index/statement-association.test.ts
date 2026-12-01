@@ -293,6 +293,27 @@ describe("statement key retention and evidence coverage", () => {
     expect(bindEvidenceDemands([x, y], [vector("x"), vector("y")], query)).toMatchObject({ status: "ready",
       vectors: [expect.any(Float32Array), expect.any(Float32Array)], conditions: [x, y] });
   });
+
+  it("reserves bounded condition-witness capacity within the 16-key root cap so a 0.85 condition witness beats 0.90 native keys", () => {
+    const demands: EvidenceDemands = {
+      status: "ready",
+      vectors: [Float32Array.of(0, 1)],
+      conditions: [condition("assistant witness", "assistant", ["anchor-x"])]
+    };
+    const retained = new StatementKeyRetention(meter(), noRefusal, demands);
+    for (let i = 0; i < STATEMENT_ASSOCIATION_KEYS_PER_ROOT; i++) {
+      retained.consider("a", 0.90, Float32Array.of(1, 0), key(`native-${i}`));
+    }
+    retained.consider("a", -1, Float32Array.of(0, 1), auxKey("cond-witness", 400), 0.85);
+    // Subsequent higher-cosine native keys must not evict a protected condition witness.
+    retained.consider("a", 0.95, Float32Array.of(1, 0), key("native-late"));
+    const value = retained.associate(["a"], witnesses({ "cond-witness": ["assistant", ["anchor-x"]] }))!;
+    expect(value.coverage[0]![0]).toBeCloseTo(1, 6);
+    expect(value.openings).toEqual([{ statement: 0, span: [400, 410] }]);
+    expect(retained.availability()).toEqual({
+      status: "ready", reason: null, roots: 1, keys: STATEMENT_ASSOCIATION_KEYS_PER_ROOT, statements: 1
+    });
+  });
 });
 
 describe("evidence coverage permutation of the source first five", () => {
