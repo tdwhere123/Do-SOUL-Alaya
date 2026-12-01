@@ -457,7 +457,7 @@ export function hydrateCallerPinnedObservations(params: Readonly<{
         readOffset = 0;
       }
       const chunkCap = matchingSlot !== undefined && readOffset === matchingSlot.end_byte &&
-        (!isPassage || nextInterval.end_byte - matchingSlot.start_byte <= budgetMaxTokens)
+        nextInterval.end_byte - matchingSlot.start_byte <= budgetMaxTokens
         ? Math.min(windowCap, Math.max(0, budgetMaxTokens - (matchingSlot.end_byte - matchingSlot.start_byte))) : windowCap;
       if (chunkCap < 1) break;
       const readRes = readPinnedRootWithFallback({ input, target: t, readOffset, budgetMaxTokens, maxChunkBytes: chunkCap, cost, finalReserve, releasedPreLoopNativeBytes });

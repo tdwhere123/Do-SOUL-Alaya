@@ -1935,4 +1935,85 @@ describe("observation action safety invariants", () => {
     expect(fullLoop.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toContain("obs-full-20k");
     expect(fullLoop.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
   });
+
+  it("does not apply continuation cap when next witness exceeds budgetMaxTokens with coveredCount=0 so full view rewindows [0, 600) to [600, 800)", () => {
+    const srcText = "p".repeat(600) + "w".repeat(200) + "z".repeat(700);
+    const cat = issueHostSpanCatalog(
+      { workspace_id: "ws-safety", root_id: "root-rewindow-600-800", source_version: "v1", content_digest: DIG_C, start_byte: 0, end_byte: srcText.length, text: srcText },
+      { requested_subspans: [{ rel_start: 600, rel_end: 800 }] }
+    );
+    const witSpan = requireHostSpan(cat, "w".repeat(200));
+    const obsRes = admitGroundedObservation(cat, {
+      observation_id: "obs-600-800", task_revision: "rev-600-800", root_id: "root-rewindow-600-800",
+      source_version: "v1", content_digest: DIG_C, mention_span_id: witSpan.span_id,
+      canonical_key: "rewindow-witness", compatibility_keys: ["rewindow600"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }
+    });
+    if (obsRes.status !== "admitted") throw new Error(obsRes.reason);
+    const contract = TaskContractSchema.parse({
+      contract_version: 1, task_revision: "rev-600-800", query_digest: DIG_C,
+      query_tokens: ["rewindow600"], objective: { kind: "enumerate" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-rewindow-600", scope_kind: "open_corpus" }
+    });
+    const prefixRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-rewindow-600-800",
+      revision: "v1", digest: DIG_C, evidence_object_id: null, scope_class: "project",
+      content: srcText.slice(0, 600), content_start: 0, content_end: 600,
+      content_complete: false, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+    };
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "rewindow600", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 1000, max_encoded_bytes: 16_384 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [prefixRow], nativeVisits: 1, nativeBytes: 600, rowsRead: 1, bytesRead: 600, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: prefixRow, unavailable: false, rowsRead: 1, bytesRead: 600 })
+      }
+    } as unknown as ConditionalFieldRecallRequest);
+    const seedEntry = seedRun.index.entries.find((e) => e.target.kind === "source_evidence" && e.target.root_id === "root-rewindow-600-800");
+    expect(seedEntry?.target.kind === "source_evidence" ? seedEntry.target.span : undefined).toMatchObject({ content_start: 0, content_end: 600 });
+
+    const callsSeen: Array<Readonly<{ offset: number; byteLimit: number | undefined }>> = [];
+    const loopRes = runTaskEvidenceObservationLoop({
+      input: {
+        workspace_id: "ws-safety", query_text: "rewindow600", authorized_scopes: ["project"],
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 },
+        delivery_budget: { max_total_tokens: 700, max_encoded_bytes: 16_384 },
+        snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+        enumeration_policy: "native_query", response_view: "full",
+        readers: {
+          sourceRoot: (req) => {
+            const start = Math.min(srcText.length, req.offset ?? 0);
+            callsSeen.push({ offset: start, byteLimit: req.byteLimit });
+            const end = Math.min(srcText.length, start + (req.byteLimit ?? 700));
+            return {
+              row: {
+                kind: "source_record", workspace_id: "ws-safety", root_id: "root-rewindow-600-800",
+                revision: "v1", digest: DIG_C, evidence_object_id: null, scope_class: "project",
+                content: srcText.slice(start, end), content_start: start, content_end: end,
+                content_complete: end >= srcText.length, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+              },
+              unavailable: false, rowsRead: 1, bytesRead: end - start
+            };
+          }
+        },
+        task_evidence: { mode: "select", contract, observations: [obsRes.observation], max_observation_steps: 0 }
+      } as unknown as ConditionalFieldRecallRequest,
+      initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+      deliveryId: "del-rewindow-600-800", requestDigest: "req-rewindow-600-800"
+    });
+    expect(callsSeen).toEqual([{ offset: 600, byteLimit: 700 }]);
+    const outEntry = loopRes.index.entries.find((e) => e.target.kind === "source_evidence" && e.target.root_id === "root-rewindow-600-800");
+    const outSpan = outEntry?.target.kind === "source_evidence" ? outEntry.target.span : undefined;
+    expect(outSpan?.content_start).toBe(600);
+    expect(outSpan?.content_end).toBeGreaterThanOrEqual(800);
+    expect(outSpan?.content_end).toBeLessThanOrEqual(1300);
+    expect(loopRes.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toContain("obs-600-800");
+    expect(loopRes.execution_receipt.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 1 });
+  });
 });
