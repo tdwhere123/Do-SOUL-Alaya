@@ -26,16 +26,18 @@ const EXACT_DAY_OR_WEEKDAY_RE = new RegExp(
   `(?:\\b(?:today|tonight|yesterday|tomorrow|day\\s+(?:before\\s+yesterday|after\\s+tomorrow)|last\\s+night|this\\s+(?:morning|afternoon|evening)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\\b|${EN_COUNT_PAT}\\s+(?:day|days)\\s+(?:ago|later)\\b|\\bin\\s+${EN_COUNT_PAT}\\s+(?:day|days)\\b|今天|今日|本日|昨天|昨日|明天|明日|前天|后天|天(?:前|后|後)|(?:星期|礼拜|周)[一二三四五六日天])`,
   "iu"
 );
-const EXPLICIT_CLOCK_RE =
-  /(?:\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:a\.?m\.?|p\.?m\.?)?\b|\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?|o'clock)\b|\d{1,2}\s*[点時时](?:\s*\d{1,2}\s*分|\s*半)?)/iu;
 const FULL_UTC_DAY_START_RE = /^\d{4}-\d{2}-\d{2}T00:00:00(?:\.0+)?Z$/u;
 const FULL_UTC_DAY_END_RE = /^\d{4}-\d{2}-\d{2}T23:59:59(?:\.\d+)?Z$/u;
 const MONTH_YEAR_RE = new RegExp(`\\b${MONTH_PAT}\\s+((?:19|20)\\d{2})\\b`, "iu");
 const CJK_MONTH_YEAR_RE = /((?:19|20)\d{2})\s*年\s*(\d{1,2})\s*月(?![\s\d]*[日号])/u;
 const YEAR_ONLY_RE = /\b((?:19|20)\d{2})\b/u;
+const DIRECT_RANGE_CONNECTOR_RE = /^\s*(?:to|through|thru|until|till|[-–—~]|至|到)\s*$/iu;
+const AND_CONNECTOR_RE = /^\s*and\s*$/iu;
+const RANGE_PREFIX_RE = /\b(?:between|from)\s*$/iu;
 
 type CalendarDateMatch = Readonly<{ year?: number; month: number; day: number }>;
 type CalendarDateOccurrence = Readonly<{ start: number; end: number; alternatives: readonly CalendarDateMatch[] }>;
+export type ClockWitnessSpec = Readonly<{ start: number; end: number; allowedHours: readonly number[]; minute: number; second?: number }>;
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
   if (!Number.isInteger(year) || year < 0 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return false;
@@ -59,8 +61,42 @@ export function addDaysToIsoDay(dayStr: string, deltaDays: number): string | und
   return formatDay(y, d.getUTCMonth() + 1, d.getUTCDate());
 }
 
-export function hasExplicitClockWitness(witnessText: string): boolean {
-  return EXPLICIT_CLOCK_RE.test(witnessText);
+function buildAllowedHours(hour: number, meridiem: string | undefined): readonly number[] | undefined {
+  if (meridiem !== undefined && meridiem.length > 0) {
+    if (hour < 1 || hour > 12) return undefined;
+    const isPm = meridiem.toLowerCase().startsWith("p");
+    return [isPm ? (hour % 12) + 12 : hour % 12];
+  }
+  if (hour < 0 || hour > 23) return undefined;
+  if (hour >= 1 && hour <= 11) return [hour, hour + 12];
+  return hour === 12 ? [12, 0] : [hour];
+}
+
+export function extractClockWitnessSpecs(text: string): ClockWitnessSpec[] {
+  const specs: ClockWitnessSpec[] = [];
+  for (const m of text.matchAll(/(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(a\.?m\.?|p\.?m\.?)?(?![\d:])/giu)) {
+    const hh = Number(m[1]), mm = Number(m[2]), ss = m[3] !== undefined ? Number(m[3]) : undefined;
+    const allowedHours = mm <= 59 && (ss === undefined || ss <= 59) ? buildAllowedHours(hh, m[4]) : undefined;
+    if (allowedHours !== undefined) specs.push({ start: m.index, end: m.index + m[0].length, allowedHours, minute: mm, ...(ss !== undefined ? { second: ss } : {}) });
+  }
+  for (const m of text.matchAll(/\b(\d{1,2})\s*(a\.?m\.?|p\.?m\.?|o'clock)\b/giu)) {
+    const hh = Number(m[1]);
+    const allowedHours = buildAllowedHours(hh, m[2]!.toLowerCase().startsWith("o") ? undefined : m[2]);
+    if (allowedHours !== undefined) specs.push({ start: m.index, end: m.index + m[0].length, allowedHours, minute: 0 });
+  }
+  for (const m of text.matchAll(/(\d{1,2})\s*[点時时](?:\s*(\d{1,2})\s*分|(\s*半))?/gu)) {
+    const hh = Number(m[1]), mm = m[2] !== undefined ? Number(m[2]) : (m[3] !== undefined ? 30 : 0);
+    const allowedHours = mm <= 59 ? buildAllowedHours(hh, undefined) : undefined;
+    if (allowedHours !== undefined) specs.push({ start: m.index, end: m.index + m[0].length, allowedHours, minute: mm });
+  }
+  return specs;
+}
+
+export function findMatchingClockWitness(utcIso: string, clocks: readonly ClockWitnessSpec[]): ClockWitnessSpec | undefined {
+  const norm = normalizeObservationInstantToUtc(utcIso);
+  if (norm === undefined) return undefined;
+  const hh = Number(norm.slice(11, 13)), mm = Number(norm.slice(14, 16)), ss = Number(norm.slice(17, 19));
+  return clocks.find((c) => c.allowedHours.includes(hh) && c.minute === mm && (c.second === undefined || c.second === ss || (c.second === undefined && ss === 59)));
 }
 
 export function isFullUtcCalendarDayInterval(startIso: string, endIso: string): boolean {
@@ -111,25 +147,22 @@ function extractExplicitDates(text: string): CalendarDateOccurrence[] {
     if (a !== b && isValidCalendarDate(y ?? 2024, b, a)) alts.push({ ...(y !== undefined ? { year: y } : {}), month: b, day: a });
     if (alts.length > 0) out.push({ start: m.index, end, alternatives: alts });
   }
-  return out;
+  return out.sort((x, y) => x.start - y.start);
 }
 
-/** Collects UTF-16 code-unit spans ONLY of numeric date/time atoms inside `text` (never non-temporal quantities like `"2 laptops"`). */
-export function collectTemporalAtomCodeRanges(text: string): ReadonlyArray<readonly [number, number]> {
-  const ranges: Array<readonly [number, number]> = extractExplicitDates(text).map((o) => [o.start, o.end] as const);
-  const atomPatterns = [
-    new RegExp(`\\b${MONTH_PAT}\\s+(?:19|20)\\d{2}\\b`, "giu"),
-    /(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月/gu,
-    /\b(?:19|20)\d{2}\b/gu,
-    new RegExp(`${EN_COUNT_PAT}\\s+(?:day|days|week|weeks|month|months|year|years|hour|hours|minute|minutes|min|mins)\\s+(?:ago|later)\\b`, "giu"),
-    new RegExp(`\\bin\\s+${EN_COUNT_PAT}\\s+(?:day|days|week|weeks|month|months|year|years)\\b`, "giu"),
-    new RegExp(`${CJK_COUNT_PAT}\\s*(?:个|個)?\\s*(?:天|周|星期|月|年|小时|小時|分钟|分鐘)(?:前|后|後)`, "gu"),
-    new RegExp(EXPLICIT_CLOCK_RE.source, "giu")
-  ];
-  for (const pat of atomPatterns) {
-    for (const m of text.matchAll(pat)) ranges.push([m.index, m.index + m[0].length]);
+function hasClippedExplicitRangeEndpoint(fullSpanText: string, quoteStart: number, quoteEnd: number): boolean {
+  const spanDates = extractExplicitDates(fullSpanText);
+  for (let i = 0; i + 1 < spanDates.length; i += 1) {
+    const left = spanDates[i]!, right = spanDates[i + 1]!;
+    const between = fullSpanText.slice(left.end, right.start);
+    const isConnectedRange = DIRECT_RANGE_CONNECTOR_RE.test(between) ||
+      (AND_CONNECTOR_RE.test(between) && RANGE_PREFIX_RE.test(fullSpanText.slice(Math.max(0, left.start - 24), left.start)));
+    if (!isConnectedRange) continue;
+    const coversLeft = quoteStart <= left.start && left.end <= quoteEnd;
+    const coversRight = quoteStart <= right.start && right.end <= quoteEnd;
+    if (coversLeft !== coversRight) return true;
   }
-  return ranges;
+  return false;
 }
 
 function candidateIsoDaysForMatch(m: CalendarDateMatch, minDay: string, maxDay: string, recYear: number | undefined): string[] {
@@ -187,48 +220,55 @@ function relativeUnitMatches(signQty: number, unit: string, bounds: Readonly<{ m
   return strictMode ? bounds.minDay === yMin && bounds.maxDay === yMax : bounds.minDay >= yMin && bounds.maxDay <= yMax;
 }
 
-function relativeWitnessMatchesRecordedAt(
-  witnessText: string, bounds: Readonly<{ minDay: string; maxDay: string; spanDays: number }>, recDay: string, strictMode: boolean
-): boolean {
+function matchRelativeWitness(
+  witnessText: string, bounds: Readonly<{ minDay: string; maxDay: string; spanDays: number }>, recDay: string | undefined, strictMode: boolean
+): Readonly<{ matched: boolean; usedRanges: ReadonlyArray<readonly [number, number]> }> {
   const lower = witnessText.toLowerCase();
-  const exact = (delta: number): boolean => containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, delta, delta, 0);
+  const inDays = new RegExp(`\\bin\\s+${EN_COUNT_PAT}\\s+(day|days)\\b`, "iu").exec(witnessText);
+  if (inDays) {
+    const qty = parseBoundedCount(inDays[1]!);
+    const ok = qty !== undefined && (recDay === undefined ? !strictMode : relativeUnitMatches(qty, "day", bounds, recDay, strictMode));
+    return { matched: ok, usedRanges: ok ? [[inDays.index, inDays.index + inDays[0].length]] : [] };
+  }
+  const enAgo = new RegExp(`${EN_COUNT_PAT}\\s+(day|days|week|weeks|month|months|year|years)\\s+(ago|later)\\b`, "iu").exec(witnessText);
+  if (enAgo) {
+    const qty = parseBoundedCount(enAgo[1]!);
+    const ok = qty !== undefined && (recDay === undefined ? !strictMode : relativeUnitMatches((enAgo[3]!.toLowerCase() === "ago" ? -1 : 1) * qty, enAgo[2]!.toLowerCase(), bounds, recDay, strictMode));
+    return { matched: ok, usedRanges: ok ? [[enAgo.index, enAgo.index + enAgo[0].length]] : [] };
+  }
+  const cjkAgo = new RegExp(`${CJK_COUNT_PAT}\\s*(?:个|個)?\\s*(天|周|星期|月|年)(前|后|後)`, "u").exec(witnessText);
+  if (cjkAgo) {
+    const qty = parseBoundedCount(cjkAgo[1]!);
+    const ok = qty !== undefined && (recDay === undefined ? !strictMode : relativeUnitMatches((cjkAgo[3] === "前" ? -1 : 1) * qty, cjkAgo[2]!, bounds, recDay, strictMode));
+    return { matched: ok, usedRanges: ok ? [[cjkAgo.index, cjkAgo.index + cjkAgo[0].length]] : [] };
+  }
+  if (recDay === undefined) return { matched: !strictMode, usedRanges: [] };
+  const exact = (delta: number): Readonly<{ matched: boolean; usedRanges: readonly [] }> => ({
+    matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, delta, delta, 0), usedRanges: []
+  });
   if (/(?:\bday\s+before\s+yesterday\b|前天)/u.test(lower)) return exact(-2);
   if (/(?:\bday\s+after\s+tomorrow\b|后天)/u.test(lower)) return exact(2);
   if (/(?:\btoday\b|\btonight\b|\bthis\s+(?:morning|afternoon|evening)\b|今天|今日|本日)/u.test(lower)) return exact(0);
   if (/(?:\byesterday\b|\blast\s+night\b|昨天|昨日)/u.test(lower)) return exact(-1);
   if (/(?:\btomorrow\b|明天|明日)/u.test(lower)) return exact(1);
-  const inDays = new RegExp(`\\bin\\s+${EN_COUNT_PAT}\\s+(day|days)\\b`, "iu").exec(lower);
-  if (inDays) {
-    const qty = parseBoundedCount(inDays[1]!);
-    return qty !== undefined && relativeUnitMatches(qty, "day", bounds, recDay, strictMode);
-  }
-  const enAgo = new RegExp(`${EN_COUNT_PAT}\\s+(day|days|week|weeks|month|months|year|years)\\s+(ago|later)\\b`, "iu").exec(lower);
-  if (enAgo) {
-    const qty = parseBoundedCount(enAgo[1]!);
-    return qty !== undefined && relativeUnitMatches((enAgo[3]!.toLowerCase() === "ago" ? -1 : 1) * qty, enAgo[2]!.toLowerCase(), bounds, recDay, strictMode);
-  }
-  const cjkAgo = new RegExp(`${CJK_COUNT_PAT}\\s*(?:个|個)?\\s*(天|周|星期|月|年)(前|后|後)`, "u").exec(witnessText);
-  if (cjkAgo) {
-    const qty = parseBoundedCount(cjkAgo[1]!);
-    return qty !== undefined && relativeUnitMatches((cjkAgo[3] === "前" ? -1 : 1) * qty, cjkAgo[2]!, bounds, recDay, strictMode);
-  }
-  if (/(?:\blast\s+week\b|上周|上星期)/u.test(lower)) return containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -14, -1, strictMode ? 6 : 0);
-  if (/(?:\bnext\s+week\b|下周|下星期)/u.test(lower)) return containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, 1, 14, strictMode ? 6 : 0);
-  if (/(?:\bthis\s+week\b|本周|这周)/u.test(lower)) return containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -6, 6, strictMode ? 6 : 0);
-  if (/\blast\s+weekend\b/u.test(lower)) return containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -10, -1, strictMode ? 1 : 0);
-  if (/\b(?:next|this)\s+weekend\b/u.test(lower)) return containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, 0, 10, strictMode ? 1 : 0);
-  if (/(?:\blast\s+month\b|上个月)/u.test(lower)) return containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -62, -1, strictMode ? 27 : 0);
-  if (/(?:\bnext\s+month\b|下个月)/u.test(lower)) return containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, 1, 62, strictMode ? 27 : 0);
-  if (/\bthis\s+month\b/u.test(lower)) return containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -31, 31, strictMode ? 27 : 0);
-  if (/(?:\blast\s+year\b|去年)/u.test(lower)) return relativeUnitMatches(-1, "year", bounds, recDay, strictMode);
-  if (/(?:\bnext\s+year\b|明年)/u.test(lower)) return relativeUnitMatches(1, "year", bounds, recDay, strictMode);
-  if (/\bthis\s+year\b/u.test(lower)) return relativeUnitMatches(0, "year", bounds, recDay, strictMode);
+  if (/(?:\blast\s+week\b|上周|上星期)/u.test(lower)) return { matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -14, -1, strictMode ? 6 : 0), usedRanges: [] };
+  if (/(?:\bnext\s+week\b|下周|下星期)/u.test(lower)) return { matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, 1, 14, strictMode ? 6 : 0), usedRanges: [] };
+  if (/(?:\bthis\s+week\b|本周|这周)/u.test(lower)) return { matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -6, 6, strictMode ? 6 : 0), usedRanges: [] };
+  if (/\blast\s+weekend\b/u.test(lower)) return { matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -10, -1, strictMode ? 1 : 0), usedRanges: [] };
+  if (/\b(?:next|this)\s+weekend\b/u.test(lower)) return { matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, 0, 10, strictMode ? 1 : 0), usedRanges: [] };
+  if (/(?:\blast\s+month\b|上个月)/u.test(lower)) return { matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -62, -1, strictMode ? 27 : 0), usedRanges: [] };
+  if (/(?:\bnext\s+month\b|下个月)/u.test(lower)) return { matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, 1, 62, strictMode ? 27 : 0), usedRanges: [] };
+  if (/\bthis\s+month\b/u.test(lower)) return { matched: containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -31, 31, strictMode ? 27 : 0), usedRanges: [] };
+  if (/(?:\blast\s+year\b|去年)/u.test(lower)) return { matched: relativeUnitMatches(-1, "year", bounds, recDay, strictMode), usedRanges: [] };
+  if (/(?:\bnext\s+year\b|明年)/u.test(lower)) return { matched: relativeUnitMatches(1, "year", bounds, recDay, strictMode), usedRanges: [] };
+  if (/\bthis\s+year\b/u.test(lower)) return { matched: relativeUnitMatches(0, "year", bounds, recDay, strictMode), usedRanges: [] };
   const enWd = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b/iu.exec(lower);
   const cjkWd = /(?:星期|礼拜|周)([一二三四五六日天])/u.exec(witnessText);
   const targetWd = enWd ? WEEKDAYS[enWd[1]!.toLowerCase()] : (cjkWd ? CJK_WEEKDAYS[cjkWd[1]!] : undefined);
-  if (targetWd === undefined || bounds.minDay !== bounds.maxDay) return false;
-  if (!containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -28, 28, 0)) return false;
-  return new Date(Date.parse(`${bounds.minDay}T00:00:00.000Z`)).getUTCDay() === targetWd;
+  const wdOk = targetWd !== undefined && bounds.minDay === bounds.maxDay &&
+    containedInWindow(bounds.minDay, bounds.maxDay, bounds.spanDays, recDay, -28, 28, 0) &&
+    new Date(Date.parse(`${bounds.minDay}T00:00:00.000Z`)).getUTCDay() === targetWd;
+  return { matched: wdOk, usedRanges: [] };
 }
 
 /** Returns true for imprecise multi-day witnesses (fuzzy weeks/months/years or calendar month/year without a day). */
@@ -237,39 +277,55 @@ export function isFuzzyMultiDayRelativeWitness(witnessText: string): boolean {
   return FUZZY_MULTIDAY_RE.test(witnessText) || MONTH_YEAR_RE.test(witnessText) || CJK_MONTH_YEAR_RE.test(witnessText) || YEAR_ONLY_RE.test(witnessText);
 }
 
-/** Validates that a temporal witness text coheres strictly with the proposed interval bounds, precision, and anchor timestamp. */
-export function temporalWitnessSupportsInterval(
-  witnessText: string, startIso: string, endIso: string,
-  recordedAt: string | undefined, strictProposalMode: boolean, enforceRelativeAndAnchor: boolean
-): boolean {
+/** Validates temporal witness against interval bounds, clock precision, and range context, returning ONLY the ranges that established the interval. */
+export function resolveGroundedTemporalWitness(params: Readonly<{
+  witnessText: string; fullSpanText: string; quoteOffsetRange?: readonly [number, number];
+  startIso: string; endIso: string; recordedAt: string | undefined; strictProposalMode: boolean; enforceRelativeAndAnchor: boolean;
+}>): Readonly<{ supported: boolean; usedSpanRanges: ReadonlyArray<readonly [number, number]> }> {
+  const { witnessText, fullSpanText, quoteOffsetRange, startIso, endIso, recordedAt, strictProposalMode, enforceRelativeAndAnchor } = params;
+  const fail = { supported: false, usedSpanRanges: [] as const };
   const bounds = parseIsoDayBounds(startIso, endIso);
-  if (!bounds) return false;
-  if (enforceRelativeAndAnchor && !hasExplicitClockWitness(witnessText) && !isFullUtcCalendarDayInterval(startIso, endIso)) {
-    return false;
+  if (!bounds) return fail;
+  if (quoteOffsetRange !== undefined && hasClippedExplicitRangeEndpoint(fullSpanText, quoteOffsetRange[0], quoteOffsetRange[1])) {
+    return fail;
+  }
+  const baseOffset = quoteOffsetRange?.[0] ?? 0;
+  const clocks = extractClockWitnessSpecs(witnessText);
+  const clockRanges: Array<readonly [number, number]> = [];
+  if (enforceRelativeAndAnchor && !isFullUtcCalendarDayInterval(startIso, endIso)) {
+    const startClock = findMatchingClockWitness(startIso, clocks);
+    const endClock = findMatchingClockWitness(endIso, clocks);
+    if (startClock === undefined || endClock === undefined) return fail;
+    clockRanges.push([baseOffset + startClock.start, baseOffset + startClock.end], [baseOffset + endClock.start, baseOffset + endClock.end]);
   }
   const normRec = recordedAt !== undefined ? normalizeObservationInstantToUtc(recordedAt) : undefined;
   const recDay = normRec !== undefined ? normRec.slice(0, 10) : undefined;
   const recYear = recDay !== undefined ? Number(recDay.slice(0, 4)) : undefined;
   const explicitDates = extractExplicitDates(witnessText);
   if (explicitDates.length >= 1) {
-    return explicitOccurrencesMatchBounds(explicitDates, bounds.minDay, bounds.maxDay, recYear);
+    if (!explicitOccurrencesMatchBounds(explicitDates, bounds.minDay, bounds.maxDay, recYear)) return fail;
+    return { supported: true, usedSpanRanges: [...explicitDates.map((o) => [baseOffset + o.start, baseOffset + o.end] as const), ...clockRanges] };
   }
-  if (!enforceRelativeAndAnchor) return true;
+  if (!enforceRelativeAndAnchor) return { supported: true, usedSpanRanges: clockRanges };
   const myMatch = MONTH_YEAR_RE.exec(witnessText) ?? CJK_MONTH_YEAR_RE.exec(witnessText);
   if (myMatch) {
     const isCjk = /^\d{4}/u.test(myMatch[0]);
     const y = Number(isCjk ? myMatch[1] : myMatch[2]), mo = isCjk ? Number(myMatch[2]) : MONTHS[myMatch[1]!.toLowerCase()]!;
     if (mo >= 1 && mo <= 12) {
       const mMin = formatDay(y, mo, 1), mMax = formatDay(y, mo, daysInUtcMonth(y, mo));
-      return strictProposalMode ? bounds.minDay === mMin && bounds.maxDay === mMax : bounds.minDay >= mMin && bounds.maxDay <= mMax;
+      const ok = strictProposalMode ? bounds.minDay === mMin && bounds.maxDay === mMax : bounds.minDay >= mMin && bounds.maxDay <= mMax;
+      return ok ? { supported: true, usedSpanRanges: [[baseOffset + myMatch.index, baseOffset + myMatch.index + myMatch[0].length], ...clockRanges] } : fail;
     }
   }
   const yearOnly = YEAR_ONLY_RE.exec(witnessText);
   if (yearOnly) {
     const yMin = `${yearOnly[1]!}-01-01`, yMax = `${yearOnly[1]!}-12-31`;
-    return strictProposalMode ? bounds.minDay === yMin && bounds.maxDay === yMax : bounds.minDay >= yMin && bounds.maxDay <= yMax;
+    const ok = strictProposalMode ? bounds.minDay === yMin && bounds.maxDay === yMax : bounds.minDay >= yMin && bounds.maxDay <= yMax;
+    return ok ? { supported: true, usedSpanRanges: [[baseOffset + yearOnly.index, baseOffset + yearOnly.index + yearOnly[0].length], ...clockRanges] } : fail;
   }
-  if (!RELATIVE_TEMPORAL_HINT_RE.test(witnessText)) return false;
-  if (strictProposalMode && isFuzzyMultiDayRelativeWitness(witnessText) && bounds.spanDays < 1) return false;
-  return recDay === undefined ? !strictProposalMode : relativeWitnessMatchesRecordedAt(witnessText, bounds, recDay, strictProposalMode);
+  if (!RELATIVE_TEMPORAL_HINT_RE.test(witnessText)) return fail;
+  if (strictProposalMode && isFuzzyMultiDayRelativeWitness(witnessText) && bounds.spanDays < 1) return fail;
+  const rel = matchRelativeWitness(witnessText, bounds, recDay, strictProposalMode);
+  if (!rel.matched) return fail;
+  return { supported: true, usedSpanRanges: [...rel.usedRanges.map(([s, e]) => [baseOffset + s, baseOffset + e] as const), ...clockRanges] };
 }

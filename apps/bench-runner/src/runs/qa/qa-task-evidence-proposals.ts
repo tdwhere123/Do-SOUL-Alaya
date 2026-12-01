@@ -107,33 +107,13 @@ function findUnSplitSubstring(text: string, quote: string): string | undefined {
   return findUnSplitPosition(text, quote, extractSpanNumericTokens(text)) >= 0 ? quote : undefined;
 }
 
-function tokensOutsideQuote(spanTokens: readonly NumericSpanToken[], text: string, excludedQuote: string | undefined): readonly NumericSpanToken[] {
-  if (excludedQuote === undefined || excludedQuote.length === 0) return spanTokens;
-  const atomRanges: Array<readonly [number, number]> = [];
-  const atomPats = [
-    /(?<!\d)\d{4}[-/]\d{1,2}[-/]\d{1,2}(?!\d)/gu,
-    new RegExp(EN_CAL_DATE_RE.source, "giu"),
-    /(?:\d{4}年\s*)?\d{1,2}月\d{1,2}[日号]/gu,
-    /(?<![\d/])\d{1,2}\/\d{1,2}(?:\/\d{2,4})?(?![\d/])/gu,
-    /(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d+)\s+(?:days?|weeks?|months?|years?|hours?|minutes?|mins?)\s+(?:ago|later)\b/giu,
-    /\bin\s+(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d+)\s+(?:days?|weeks?|months?|years?)\b/giu,
-    /\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b|\b\d{1,2}\s*(?:am|pm|o'clock)\b/giu
-  ];
-  for (let pos = text.indexOf(excludedQuote); pos >= 0; pos = text.indexOf(excludedQuote, pos + 1)) {
-    const sub = text.slice(pos, pos + excludedQuote.length);
-    for (const pat of atomPats) {
-      for (const m of sub.matchAll(pat)) atomRanges.push([pos + m.index, pos + m.index + m[0].length]);
-    }
-  }
-  return atomRanges.length === 0 ? spanTokens : spanTokens.filter((t) => !atomRanges.some(([s, e]) => s <= t.start && t.end <= e));
-}
-
 const MONTH_MAP: Readonly<Record<string, number>> = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
 const SMALL_NUM_WORDS: Readonly<Record<string, number>> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
 const CJK_WEEKDAY_TO_ISO: Readonly<Record<string, string>> = { 一: "1", 二: "2", 三: "3", 四: "4", 五: "5", 六: "6", 日: "7", 天: "7" };
 const NUM_WORD_PAT = "((?<![\\d.,])(?:\\d{1,3}(?:,\\d{3})+|\\d+)|\\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten)\\b)";
 const EN_MONTH_PAT = "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
 const EN_CAL_DATE_RE = new RegExp(`\\b(?:${EN_MONTH_PAT}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${EN_MONTH_PAT}\\.?)(?:\\s*,?\\s*(\\d{4}))?\\b`, "giu");
+const DIRECT_RANGE_CONN_RE = /^\s*(?:to|through|thru|until|till|[-–—~]|至|到)\s*$/iu;
 
 function parseSmallCount(token: string | undefined): number | undefined {
   if (token === undefined) return undefined;
@@ -151,7 +131,7 @@ function yearMatches(parsedYear: string | undefined, y: number, recordedDay: str
   return recordedDay === undefined || Math.abs(y - Number(recordedDay.slice(0, 4))) <= 1;
 }
 
-type TimeQuoteBounds = Readonly<{ startDay: string; endDay: string; exactDay: boolean }>;
+type TimeQuoteBounds = Readonly<{ startDay: string; endDay: string; exactDay: boolean; usedSpanRanges: ReadonlyArray<readonly [number, number]> }>;
 
 function shiftIsoDay(dayStr: string, deltaDays: number): string | undefined {
   if (!Number.isSafeInteger(deltaDays) || Math.abs(deltaDays) > 365_000) return undefined;
@@ -161,55 +141,84 @@ function shiftIsoDay(dayStr: string, deltaDays: number): string | undefined {
   return `${String(y).padStart(4, "0")}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
 }
 
-function windowBounds(recordedDay: string, lo: number, hi: number): TimeQuoteBounds | undefined {
+function windowBounds(recordedDay: string, lo: number, hi: number, usedSpanRanges: ReadonlyArray<readonly [number, number]> = []): TimeQuoteBounds | undefined {
   const startDay = shiftIsoDay(recordedDay, lo), endDay = shiftIsoDay(recordedDay, hi);
-  return startDay !== undefined && endDay !== undefined ? { startDay, endDay, exactDay: false } : undefined;
+  return startDay !== undefined && endDay !== undefined ? { startDay, endDay, exactDay: false, usedSpanRanges } : undefined;
 }
 
-function resolveTimeQuoteBounds(quote: string, isoDate: string, recordedDay: string | undefined): TimeQuoteBounds | undefined {
+function collectExplicitDateSpans(text: string): ReadonlyArray<readonly [number, number]> {
+  const spans: Array<readonly [number, number]> = [];
+  for (const pat of [/(?<!\d)\d{4}[-/]\d{1,2}[-/]\d{1,2}(?!\d)/gu, new RegExp(EN_CAL_DATE_RE.source, "giu"), /(?:\d{4}年\s*)?\d{1,2}月\d{1,2}[日号]/gu, /(?<![\d/])\d{1,2}\/\d{1,2}(?:\/\d{2,4})?(?![\d/])/gu]) {
+    for (const m of text.matchAll(pat)) {
+      const s = m.index, e = s + m[0].length;
+      if (!spans.some(([a, b]) => s < b && e > a)) spans.push([s, e]);
+    }
+  }
+  return spans.sort((x, y) => x[0] - y[0]);
+}
+
+function clipsConnectedDateRange(fullText: string, qStart: number, qEnd: number): boolean {
+  const dates = collectExplicitDateSpans(fullText);
+  for (let i = 0; i + 1 < dates.length; i += 1) {
+    const [ls, le] = dates[i]!, [rs, re] = dates[i + 1]!;
+    const between = fullText.slice(le, rs);
+    const connected = DIRECT_RANGE_CONN_RE.test(between) || (/^\s*and\s*$/iu.test(between) && /\b(?:between|from)\s*$/iu.test(fullText.slice(Math.max(0, ls - 24), ls)));
+    if (connected && (qStart <= ls && le <= qEnd) !== (qStart <= rs && re <= qEnd)) return true;
+  }
+  return false;
+}
+
+function resolveTimeQuoteBounds(quote: string, fullText: string, quotePos: number, isoDate: string, recordedDay: string | undefined): TimeQuoteBounds | undefined {
+  if (clipsConnectedDateRange(fullText, quotePos, quotePos + quote.length)) return undefined;
   const y = Number(isoDate.slice(0, 4)), m = Number(isoDate.slice(5, 7)), d = Number(isoDate.slice(8, 10));
-  let sawExplicit = false;
+  const explicitRanges: Array<readonly [number, number]> = [];
   for (const hit of quote.matchAll(/(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/gu)) {
-    sawExplicit = true;
     if (Number(hit[1]) !== y || Number(hit[2]) !== m || Number(hit[3]) !== d) return undefined;
+    explicitRanges.push([quotePos + hit.index, quotePos + hit.index + hit[0].length]);
   }
   for (const hit of quote.matchAll(EN_CAL_DATE_RE)) {
-    sawExplicit = true;
     const mo = MONTH_MAP[(hit[1] ?? hit[4]!).slice(0, 3).toLowerCase()], day = Number(hit[2] ?? hit[3]);
     if (mo !== m || day !== d || !yearMatches(hit[5], y, recordedDay)) return undefined;
+    explicitRanges.push([quotePos + hit.index, quotePos + hit.index + hit[0].length]);
   }
   for (const hit of quote.matchAll(/(?:(\d{4})年\s*)?(\d{1,2})月(\d{1,2})[日号]/gu)) {
-    sawExplicit = true;
     if (Number(hit[2]) !== m || Number(hit[3]) !== d || !yearMatches(hit[1], y, recordedDay)) return undefined;
+    explicitRanges.push([quotePos + hit.index, quotePos + hit.index + hit[0].length]);
   }
   for (const hit of quote.matchAll(/(?<![\d/])(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?![\d/])/gu)) {
-    sawExplicit = true;
     if (Number(hit[1]) !== m || Number(hit[2]) !== d || !yearMatches(hit[3], y, recordedDay)) return undefined;
+    explicitRanges.push([quotePos + hit.index, quotePos + hit.index + hit[0].length]);
   }
-  if (sawExplicit) return { startDay: isoDate, endDay: isoDate, exactDay: true };
+  if (explicitRanges.length > 0) return { startDay: isoDate, endDay: isoDate, exactDay: true, usedSpanRanges: explicitRanges };
   if (recordedDay === undefined || !ISO_DATE_RE.test(recordedDay)) return undefined;
   const deltaDays = Math.round((Date.parse(`${isoDate}T00:00:00Z`) - Date.parse(`${recordedDay}T00:00:00Z`)) / 86_400_000);
   if (!Number.isFinite(deltaDays)) return undefined;
-  const q = quote.trim().toLowerCase();
-  const exact = (): TimeQuoteBounds => ({ startDay: isoDate, endDay: isoDate, exactDay: true });
-  if (/(?:\bday before yesterday\b|前天)/u.test(q)) return deltaDays === -2 ? exact() : undefined;
-  if (/(?:\bday after tomorrow\b|后天)/u.test(q)) return deltaDays === 2 ? exact() : undefined;
-  if (/(?:\btoday\b|\btonight\b|今天|今日|本日)/u.test(q)) return deltaDays === 0 ? exact() : undefined;
-  if (/(?:\byesterday\b|昨天|昨日)/u.test(q)) return deltaDays === -1 ? exact() : undefined;
-  if (/(?:\btomorrow\b|明天|明日)/u.test(q)) return deltaDays === 1 ? exact() : undefined;
-  const daysAgo = new RegExp(`\\b${NUM_WORD_PAT}\\s+days?\\s+ago\\b`, "iu").exec(q);
-  if (daysAgo !== null) return deltaDays === -(parseSmallCount(daysAgo[1]) ?? -9999) ? exact() : undefined;
-  const daysLater = new RegExp(`(?:\\bin\\s+${NUM_WORD_PAT}\\s+days?\\b|\\b${NUM_WORD_PAT}\\s+days?\\s+later\\b)`, "iu").exec(q);
-  if (daysLater !== null) return deltaDays === parseSmallCount(daysLater[1] ?? daysLater[2]) ? exact() : undefined;
-  const weeksAgo = new RegExp(`\\b${NUM_WORD_PAT}\\s+weeks?\\s+ago\\b`, "iu").exec(q);
+  const exact = (usedSpanRanges: ReadonlyArray<readonly [number, number]> = []): TimeQuoteBounds => ({ startDay: isoDate, endDay: isoDate, exactDay: true, usedSpanRanges });
+  if (/(?:\bday before yesterday\b|前天)/iu.test(quote)) return deltaDays === -2 ? exact() : undefined;
+  if (/(?:\bday after tomorrow\b|后天)/iu.test(quote)) return deltaDays === 2 ? exact() : undefined;
+  if (/(?:\btoday\b|\btonight\b|今天|今日|本日)/iu.test(quote)) return deltaDays === 0 ? exact() : undefined;
+  if (/(?:\byesterday\b|昨天|昨日)/iu.test(quote)) return deltaDays === -1 ? exact() : undefined;
+  if (/(?:\btomorrow\b|明天|明日)/iu.test(quote)) return deltaDays === 1 ? exact() : undefined;
+  const daysAgo = new RegExp(`${NUM_WORD_PAT}\\s+days?\\s+ago\\b`, "iu").exec(quote);
+  if (daysAgo !== null) {
+    const n = parseSmallCount(daysAgo[1]);
+    return n !== undefined && deltaDays === -n ? exact([[quotePos + daysAgo.index, quotePos + daysAgo.index + daysAgo[0].length]]) : undefined;
+  }
+  const daysLater = new RegExp(`(?:\\bin\\s+${NUM_WORD_PAT}\\s+days?\\b|${NUM_WORD_PAT}\\s+days?\\s+later\\b)`, "iu").exec(quote);
+  if (daysLater !== null) {
+    const n = parseSmallCount(daysLater[1] ?? daysLater[2]);
+    return n !== undefined && deltaDays === n ? exact([[quotePos + daysLater.index, quotePos + daysLater.index + daysLater[0].length]]) : undefined;
+  }
+  const weeksAgo = new RegExp(`${NUM_WORD_PAT}\\s+weeks?\\s+ago\\b`, "iu").exec(quote);
   if (weeksAgo !== null) {
     const n = parseSmallCount(weeksAgo[1]);
-    return n !== undefined && Math.abs(deltaDays + 7 * n) <= 3 ? windowBounds(recordedDay, -7 * n - 3, -7 * n + 3) : undefined;
+    return n !== undefined && Math.abs(deltaDays + 7 * n) <= 3
+      ? windowBounds(recordedDay, -7 * n - 3, -7 * n + 3, [[quotePos + weeksAgo.index, quotePos + weeksAgo.index + weeksAgo[0].length]]) : undefined;
   }
-  if (/(?:\blast\s+week\b|上周|上星期)/u.test(q)) {
+  if (/(?:\blast\s+week\b|上周|上星期)/iu.test(quote)) {
     return -13 <= deltaDays && deltaDays <= -1 ? windowBounds(recordedDay, -13, -1) : undefined;
   }
-  if (/(?:\bnext\s+week\b|下周|下星期)/u.test(q)) {
+  if (/(?:\bnext\s+week\b|下周|下星期)/iu.test(quote)) {
     return 1 <= deltaDays && deltaDays <= 13 ? windowBounds(recordedDay, 1, 13) : undefined;
   }
   const wdHit = /\b(monday|mon|tuesday|tues?|wednesday|wed|thursday|thurs?|thu|friday|fri|saturday|sat|sunday|sun)\b|(?:周|星期|礼拜)([一二三四五六日天])/iu.exec(quote);
@@ -282,12 +291,13 @@ function parseObservationProposals(
     const goalIds = validGoalIds.size === 0 || !Array.isArray(obs?.goal_ids) ? []
       : [...new Set(obs.goal_ids.filter((g): g is string => typeof g === "string" && validGoalIds.has(g.trim())).map((g) => g.trim()))].slice(0, 16);
 
+    const spanTokens = extractSpanNumericTokens(target.text);
     const date = parseValidIsoDate(obs?.effective_date);
     const rawTimeQuote = typeof obs?.time_quote === "string" ? obs.time_quote.trim() : "";
     const recordedDay = target.recordedAt === undefined ? undefined : (normalizeObservationInstantToUtc(target.recordedAt) ?? target.recordedAt).slice(0, 10);
-    const unsplitTimeQuote = rawTimeQuote.length > 0 && rawTimeQuote !== target.text.trim() ? findUnSplitSubstring(target.text, rawTimeQuote) : undefined;
-    const timeBounds = date !== undefined && unsplitTimeQuote !== undefined ? resolveTimeQuoteBounds(unsplitTimeQuote, date, recordedDay) : undefined;
-    const validTimeQuote = timeBounds === undefined ? undefined : unsplitTimeQuote;
+    const timeQuotePos = rawTimeQuote.length > 0 && rawTimeQuote !== target.text.trim() ? findUnSplitPosition(target.text, rawTimeQuote, spanTokens) : -1;
+    const timeBounds = date !== undefined && timeQuotePos >= 0 ? resolveTimeQuoteBounds(rawTimeQuote, target.text, timeQuotePos, date, recordedDay) : undefined;
+    const validTimeQuote = timeBounds === undefined ? undefined : rawTimeQuote;
     const temporalReading = timeBounds !== undefined && validTimeQuote !== undefined
       ? { kind: "interval" as const, start_iso: `${timeBounds.startDay}T00:00:00.000Z`, end_iso: `${timeBounds.endDay}T23:59:59.999Z`, time_span_id: target.spanId, caller_time_quote: validTimeQuote }
       : { kind: "undated" as const };
@@ -295,13 +305,15 @@ function parseObservationProposals(
 
     let measure = parseObservationMeasure(obs?.measure);
     const rawValueQuote = typeof obs?.value_quote === "string" ? obs.value_quote.trim() : "";
-    const spanTokens = extractSpanNumericTokens(target.text);
     const valueQuotePos = rawValueQuote.length > 0 ? findUnSplitPosition(target.text, rawValueQuote, spanTokens) : -1;
     let valueQuote = valueQuotePos >= 0 ? rawValueQuote : undefined;
     if (measure === undefined) {
       valueQuote = undefined;
     } else if (measure.basis === "singular_instance" && exactNumericMatch(measure.value, 1)) {
-      const nonTimeTokens = tokensOutsideQuote(spanTokens, target.text, validTimeQuote);
+      const usedRanges = timeBounds?.usedSpanRanges ?? [];
+      const nonTimeTokens = usedRanges.length === 0
+        ? spanTokens
+        : spanTokens.filter((t) => !usedRanges.some(([s, e]) => s <= t.start && t.end <= e));
       if (nonTimeTokens.length > 0 && !nonTimeTokens.some((t) => exactNumericMatch(t.value, 1))) {
         measure = undefined;
         valueQuote = undefined;

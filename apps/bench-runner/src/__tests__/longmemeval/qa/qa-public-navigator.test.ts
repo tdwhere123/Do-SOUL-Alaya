@@ -2217,5 +2217,25 @@ describe("qa-public-navigator", () => {
     });
     expect(cycleBuilt.request.observation_proposals?.[0]?.supersedes_observation_id).toBe("prop-2");
     expect(cycleBuilt.request.observation_proposals?.[1]?.supersedes_observation_id).toBeUndefined();
+
+    // Out-of-range relative count ("100,000 days ago") never matches +9,999 days via fallback negation;
+    // "June 5, I bought 2024 screws" strips singular_instance=1 because 2024 is outside the winning date atom.
+    const advBuilt = await buildTaskEvidenceProposals({
+      question: "When and how many?", questionDate: "2024-06-15", objective: { kind: "open_qa" },
+      priorQueries: [], menu: [
+        { ref: "C01", spanId: "sp_1111000011110000_S1", startByte: 0, endByte: 40, deliveryId: "del-adv", label: "R01", recordedAt: "2024-06-12T10:00:00Z", text: "User: Archived 100,000 days ago in vault." },
+        { ref: "C02", spanId: "sp_2222000022220000_S1", startByte: 0, endByte: 55, deliveryId: "del-adv", label: "R02", recordedAt: "2024-06-12T10:00:00Z", text: "User: On June 5, I bought 2024 screws for the team." }
+      ], dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", entity_slug: "vault-archive", effective_date: "2051-10-28", time_quote: "100,000 days ago" },
+          { ref: "C02", entity_slug: "team-screws", effective_date: "2024-06-05", time_quote: "June 5, I bought 2024 screws", measure: { value: 1, unit: "screw", kind: "extensive", basis: "singular_instance" } }
+        ]
+      })
+    });
+    expect(advBuilt.request.observation_proposals?.[0]?.temporal_reading.kind).toBe("undated");
+    expect(advBuilt.request.observation_proposals?.[0]?.effective_at_iso).toBeUndefined();
+    expect(advBuilt.request.observation_proposals?.[1]?.temporal_reading.kind).toBe("interval");
+    expect(advBuilt.request.observation_proposals?.[1]?.measure).toBeUndefined();
   });
 });

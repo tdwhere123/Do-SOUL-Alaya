@@ -1305,5 +1305,59 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       }
     }, { verify_proposal_operands: true });
     if (groupedThousandAgo.status === "admitted") expect(groupedThousandAgo.observation.temporal_reading.kind).toBe("undated");
+
+    // 8. Only winning temporal ranges are excluded ("June 5, I bought 2024 screws" keeps 2024 as quantity contradiction),
+    // clock values are compared ("Yesterday at 12:00" rejects 03:00), and clipped range quotes ("June 5" from "between June 5 and June 12") downgrade.
+    const screwText = "On June 5, I bought 2024 screws for the team; Yesterday at 12:00 we met; between June 5 and June 12";
+    const expScrew = { ...makeExp("r-op-screw", screwText, "del-opscrew", "R09"), recorded_at: "2024-06-12T10:00:00Z" };
+    const catScrew = catWith(expScrew, [screwText]);
+    const screwSpanId = requireHostSpan(catScrew, screwText).span_id;
+
+    expect(admitGroundedObservation(catScrew, {
+      observation_id: "op-2024-screws", task_revision: "rev-op", root_id: expScrew.root_id,
+      source_version: expScrew.source_version, content_digest: expScrew.content_digest,
+      mention_span_id: screwSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-05T00:00:00Z", end_iso: "2024-06-05T23:59:59Z",
+        time_span_id: screwSpanId, caller_time_quote: "June 5, I bought 2024 screws"
+      },
+      measure: { value: 1, unit: "screw", kind: "extensive", basis: "singular_instance" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    const wrongClock = admitGroundedObservation(catScrew, {
+      observation_id: "op-wrong-clock-03", task_revision: "rev-op", root_id: expScrew.root_id,
+      source_version: expScrew.source_version, content_digest: expScrew.content_digest,
+      mention_span_id: screwSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-11T03:00:00Z", end_iso: "2024-06-11T03:01:00Z",
+        time_span_id: screwSpanId, caller_time_quote: "Yesterday at 12:00"
+      }
+    }, { verify_proposal_operands: true });
+    if (wrongClock.status === "admitted") expect(wrongClock.observation.temporal_reading.kind).toBe("undated");
+
+    const clippedQuoteRange = admitGroundedObservation(catScrew, {
+      observation_id: "op-clipped-june5", task_revision: "rev-op", root_id: expScrew.root_id,
+      source_version: expScrew.source_version, content_digest: expScrew.content_digest,
+      mention_span_id: screwSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-05T00:00:00Z", end_iso: "2024-06-05T23:59:59Z",
+        time_span_id: screwSpanId, caller_time_quote: "June 5"
+      }
+    });
+    const clippedSubText = "Scheduled between June 5 and June 12 for review";
+    const expClipped = { ...makeExp("r-op-clip", clippedSubText, "del-opclip", "R10"), recorded_at: "2024-06-12T10:00:00Z" };
+    const catClipped = catWith(expClipped, [clippedSubText]);
+    const clipSpanId = requireHostSpan(catClipped, clippedSubText).span_id;
+    const clippedOnly = admitGroundedObservation(catClipped, {
+      observation_id: "op-clipped-only", task_revision: "rev-op", root_id: expClipped.root_id,
+      source_version: expClipped.source_version, content_digest: expClipped.content_digest,
+      mention_span_id: clipSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-05T00:00:00Z", end_iso: "2024-06-05T23:59:59Z",
+        time_span_id: clipSpanId, caller_time_quote: "June 5"
+      }
+    }, { verify_proposal_operands: true });
+    expect(clippedQuoteRange.status).toBe("admitted");
+    if (clippedOnly.status === "admitted") expect(clippedOnly.observation.temporal_reading.kind).toBe("undated");
   });
 });
