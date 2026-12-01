@@ -2701,6 +2701,43 @@ describe("chunked map-reduce reader", () => {
       extractReaderFinalAnswer(
         JSON.stringify({
           premise_checks: [{
+            queried_premise: "missing premise",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Christopher Johnson",
+            attested_holders: ["이"],
+            status: "only_other_person_or_friend"
+          }],
+          must_abstain: true,
+          question_language: "ko",
+          final_answer: "모릅니다."
+        }),
+        "Christopher Johnson에게 그 그림을 줬습니까?"
+      )
+    ).toBe("제공된 기억에는 Christopher Johnson에 관한 이 질문에 답하기에 충분한 정보가 없습니다.");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
+            queried_premise: "그 그림을 샀다",
+            is_polar_yes_no: true,
+            singular_exclusive_object: true,
+            is_third_person_named_subject: true,
+            queried_person: "Christopher Johnson",
+            attested_holders: ["이"],
+            status: "exclusive_other_person_counter_evidence"
+          }],
+          must_abstain: true,
+          question_language: "ko",
+          final_answer: "아닙니다."
+        })
+      )
+    ).toBe("아니요 — 이 (그 그림을 샀다).");
+    expect(
+      extractReaderFinalAnswer(
+        JSON.stringify({
+          premise_checks: [{
             queried_premise: "bought that painting",
             is_polar_yes_no: true,
             singular_exclusive_object: true,

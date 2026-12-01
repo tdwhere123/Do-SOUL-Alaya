@@ -97,7 +97,7 @@ function rawTokenMatchesNameToken(
   return true;
 }
 
-const SUB_RUN_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[^\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+/gu;
+const SUB_RUN_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|\p{Script=Hangul}+|[^\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{Script=Hangul}]+/gu;
 
 function splitQuestionSurfaceTokens(rawQ: string): readonly FtsSurfaceToken[] {
   const out: FtsSurfaceToken[] = [];
