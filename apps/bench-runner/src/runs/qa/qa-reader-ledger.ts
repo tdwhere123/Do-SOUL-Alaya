@@ -362,14 +362,9 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   if (q.length === 0) return recordLang ?? "en";
   const outer = stripQuotedSpans(q);
   const effectiveQ = outer.length > 0 ? outer : q;
-  const latin = (effectiveQ.match(/\p{Script=Latin}/gu) ?? []).length;
-  const han = (effectiveQ.match(/\p{Script=Han}/gu) ?? []).length;
-  const kana = (effectiveQ.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
-  const hangul = (effectiveQ.match(/\p{Script=Hangul}/gu) ?? []).length;
-  const cjk = han + kana + hangul;
-  if (kana > 0 && han + kana >= latin) return "ja";
-  if (kana === 0 && han > 0 && han >= latin) return "zh";
-  if (hangul > 0 && hangul >= latin) return "ko";
+  const latin = (effectiveQ.match(/\p{Script=Latin}/gu) ?? []).length, han = (effectiveQ.match(/\p{Script=Han}/gu) ?? []).length;
+  const hiragana = (effectiveQ.match(/\p{Script=Hiragana}/gu) ?? []).length, kana = (effectiveQ.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
+  const hangul = (effectiveQ.match(/\p{Script=Hangul}/gu) ?? []).length, cjk = han + kana + hangul;
   const markerText = effectiveQ !== effectiveQ.toUpperCase() ? effectiveQ.replace(/(?<=\S\s+)\p{Lu}[\p{Ll}\p{M}]*/gu, " ") : effectiveQ;
   const scores: Record<string, number> = {};
   for (const [lang, re, weight] of LATIN_MARKER_RULES) {
@@ -378,8 +373,17 @@ function detectAbstentionLanguage(question: string | undefined, record?: Record<
   }
   const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
   const bestLang = ranked[0]?.[0] as AbstentionLang | undefined;
-  const bestScore = ranked[0]?.[1] ?? 0;
-  const secondScore = ranked[1]?.[1] ?? 0;
+  const bestScore = ranked[0]?.[1] ?? 0, secondScore = ranked[1]?.[1] ?? 0;
+  const hasCjkInterrogative = CJK_POLAR_RE.test(effectiveQ) || CJK_WH_IN_SITU_RE.test(effectiveQ) || hiragana > 0 || hangul > 0;
+  if (!hasCjkInterrogative && bestLang !== undefined && bestScore >= 2 && bestScore > secondScore) {
+    return recordLang !== undefined && LATIN_ABSTENTION_LANGS.has(recordLang) && (scores[recordLang] ?? 0) > 0 ? recordLang : bestLang;
+  }
+  if (!hasCjkInterrogative && latin > 0 && recordLang !== undefined && LATIN_ABSTENTION_LANGS.has(recordLang)) {
+    return bestLang !== undefined && (scores[recordLang] ?? 0) === 0 && bestScore >= 2 && bestScore > secondScore ? bestLang : recordLang;
+  }
+  if (kana > 0 && han + kana >= latin) return "ja";
+  if (kana === 0 && han > 0 && han >= latin) return "zh";
+  if (hangul > 0 && hangul >= latin) return "ko";
   const scriptOk = recordLang !== undefined &&
     ((CJK_ABSTENTION_LANGS.has(recordLang) && cjk > 0 && cjk * 2 >= latin) || (LATIN_ABSTENTION_LANGS.has(recordLang) && latin >= cjk));
   if (scriptOk) {
