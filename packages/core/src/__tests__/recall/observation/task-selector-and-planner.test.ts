@@ -1117,11 +1117,28 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     expect(siblingBatch.admitted.find((o) => o.observation_id === "sib-bob")?.temporal_reading.kind).toBe("undated");
     expect(siblingBatch.admitted.find((o) => o.observation_id === "sib-alice")?.temporal_reading.kind).toBe("interval");
 
-    // 6. Unspaced CJK numeric boundaries ("在6月12日开会买了3台电脑"), whole-span time_span_id != mention_span_id check, and linear scan metering.
-    const expCjk = makeExp("r-op-cjk", "在6月12日开会买了3台电脑；备注单句", "del-opcjk", "R09");
-    const catCjk = catWith(expCjk, ["在6月12日开会买了3台电脑", "备注单句"]);
+    // 6. Unspaced CJK numeric boundaries ("在6月12日开会买了3台电脑；温度-5度"), whole-span time_span_id != mention_span_id check, and linear/sibling metering.
+    const expCjk = makeExp("r-op-cjk", "在6月12日开会买了3台电脑；温度-5度；备注单句", "del-opcjk", "R09");
+    const catCjk = catWith(expCjk, ["在6月12日开会买了3台电脑", "温度-5度", "备注单句"]);
     const cjkSpanId = requireHostSpan(catCjk, "在6月12日开会买了3台电脑").span_id;
+    const negCjkSpanId = requireHostSpan(catCjk, "温度-5度").span_id;
     const noteSpanId = requireHostSpan(catCjk, "备注单句").span_id;
+
+    expect(admitGroundedObservation(catCjk, {
+      observation_id: "op-cjk-flip-sign", task_revision: "rev-op", root_id: expCjk.root_id,
+      source_version: expCjk.source_version, content_digest: expCjk.content_digest,
+      mention_span_id: negCjkSpanId, value_quote: "5度",
+      measure: { value: 5, unit: "度", kind: "intensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    expect(admitGroundedObservation(catCjk, {
+      observation_id: "op-cjk-keep-neg", task_revision: "rev-op", root_id: expCjk.root_id,
+      source_version: expCjk.source_version, content_digest: expCjk.content_digest,
+      mention_span_id: negCjkSpanId, value_quote: "-5度",
+      measure: { value: -5, unit: "度", kind: "intensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true }).status).toBe("admitted");
 
     const splitCjk = admitGroundedObservation(catCjk, {
       observation_id: "op-cjk-split-12", task_revision: "rev-op", root_id: expCjk.root_id,
@@ -1175,5 +1192,30 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
         }
       }, { verify_proposal_operands: true, meter: tinyMeter })
     ).toThrow(/quote (?:span scan|match hit)/);
+
+    const noOverlapBatchMeter = new SourceSemanticResourceLedger({ work_units: 100, memory_bytes: 65_536 });
+    admitGroundedObservations(catCjk, [
+      {
+        observation_id: "sib-m1", task_revision: "rev-op", root_id: expCjk.root_id,
+        source_version: expCjk.source_version, content_digest: expCjk.content_digest,
+        mention_span_id: cjkSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+        temporal_reading: { kind: "interval", start_iso: "2023-06-12T00:00:00Z", end_iso: "2023-06-12T23:59:59Z", time_span_id: cjkSpanId, caller_time_quote: "6月12日" }
+      },
+      {
+        observation_id: "sib-m2", task_revision: "rev-op", root_id: expCjk.root_id,
+        source_version: expCjk.source_version, content_digest: expCjk.content_digest,
+        mention_span_id: noteSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+        temporal_reading: { kind: "undated" }
+      }
+    ], { verify_proposal_operands: true, meter: noOverlapBatchMeter });
+    const singleMeter = new SourceSemanticResourceLedger({ work_units: 100, memory_bytes: 65_536 });
+    admitGroundedObservation(catCjk, {
+      observation_id: "sib-m1", task_revision: "rev-op", root_id: expCjk.root_id,
+      source_version: expCjk.source_version, content_digest: expCjk.content_digest,
+      mention_span_id: cjkSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "interval", start_iso: "2023-06-12T00:00:00Z", end_iso: "2023-06-12T23:59:59Z", time_span_id: cjkSpanId, caller_time_quote: "6月12日" }
+    }, { verify_proposal_operands: true, meter: singleMeter });
+    // Even without overlapping siblings, batch interval locality debits sibling scan work (> single + 1 undated admission).
+    expect(noOverlapBatchMeter.spentWork).toBeGreaterThan(singleMeter.spentWork + 1);
   });
 });

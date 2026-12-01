@@ -190,7 +190,7 @@ function extractCompleteNumericTokens(text: string, meter?: SourceSemanticResour
     let raw = match[0];
     const end = start + raw.length;
     const prevSign = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
-    if ((raw.startsWith("-") || raw.startsWith("+")) && prevSign !== undefined && /[\p{Nd}\p{L})]/u.test(prevSign)) {
+    if ((raw.startsWith("-") || raw.startsWith("+")) && prevSign !== undefined && (/\p{Nd}/u.test(prevSign) || isIdentifierLetter(prevSign) || prevSign === ")")) {
       start += 1;
       raw = raw.slice(1);
     }
@@ -369,27 +369,25 @@ function applyDisjointSiblingTemporalLocality(
     Math.max(a.rel_start, b.rel_start) < Math.min(a.rel_end, b.rel_end);
   const disjoint = (a: IssuedSpanEntry, b: IssuedSpanEntry): boolean =>
     Math.max(a.rel_start, b.rel_start) >= Math.min(a.rel_end, b.rel_end);
-  const quoteOf = (id: string): string | undefined => {
-    const c = candidates.find((x) => x.observation_id === id);
-    return c !== undefined && c.temporal_reading.kind === "interval" ? c.temporal_reading.caller_time_quote : undefined;
-  };
   for (const idx of admittedIdx) {
     const result = results[idx]!;
     if (result.status !== "admitted") continue;
     const obs = result.observation;
     if (obs.temporal_reading.kind !== "interval") continue;
+    options?.meter?.charge(admittedIdx.length - 1, 0, "sibling locality scan");
     const timeSpan = obs.temporal_reading.time_span;
     const mention = obs.mention_span;
-    const siblings: GroundedObservation[] = [];
+    const overlappingSiblings: GroundedObservation[] = [];
     for (const otherIdx of admittedIdx) {
       if (otherIdx === idx) continue;
       const other = results[otherIdx]!;
-      if (other.status === "admitted" && disjoint(mention, other.observation.mention_span)) siblings.push(other.observation);
+      if (other.status === "admitted" && disjoint(mention, other.observation.mention_span) && overlaps(timeSpan, other.observation.mention_span)) {
+        overlappingSiblings.push(other.observation);
+      }
     }
-    if (siblings.length === 0) continue;
-    const overlappingSiblings = siblings.filter((s) => overlaps(timeSpan, s.mention_span));
     if (overlappingSiblings.length === 0) continue;
-    const quote = quoteOf(obs.observation_id);
+    const cand = candidates[idx];
+    const quote = cand !== undefined && cand.temporal_reading.kind === "interval" ? cand.temporal_reading.caller_time_quote : undefined;
     const downgrade = quote === undefined
       ? overlappingSiblings.some(
           (sib) => timeSpan.span_id === sib.mention_span.span_id ||

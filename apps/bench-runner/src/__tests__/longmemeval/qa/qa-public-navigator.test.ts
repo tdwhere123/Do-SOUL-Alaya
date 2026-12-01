@@ -2089,7 +2089,7 @@ describe("qa-public-navigator", () => {
     const digest = `sha256:${"f".repeat(64)}`;
     const menu = [
       { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 90, deliveryId: "del-1", label: "R01", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: May 30 shipment cost 30 dollars, May 30 also had 30 minutes walk and -5 C temp, bonus 1e3 pts yesterday." },
-      { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 75, deliveryId: "del-1", label: "R02", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: Updated 6/10 May 3 shipment status and 在6月12日开会 note for 3 dollars." }
+      { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 85, deliveryId: "del-1", label: "R02", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: Updated 6/10 May 3 shipment status, 温度-5度, and 在6月12日开会 note for 3 dollars." }
     ];
     const built = await buildTaskEvidenceProposals({
       question: "Check dates and values",
@@ -2102,6 +2102,8 @@ describe("qa-public-navigator", () => {
         observations: [
           { ref: "C01", entity_slug: "split_date", event_start_date: "2023-05-03", event_end_date: "2023-05-03", time_quote: "May 3" },
           { ref: "C02", entity_slug: "cjk_split_date", event_start_date: "2023-06-01", event_end_date: "2023-06-01", time_quote: "6月1" },
+          { ref: "C02", entity_slug: "cjk_flip_sign", measure: { value: 5, unit: "C", kind: "intensive" }, value_quote: "5度" },
+          { ref: "C02", entity_slug: "cjk_neg_ok", measure: { value: -5, unit: "C", kind: "intensive" }, value_quote: "-5度" },
           { ref: "C01", entity_slug: "invalid_end_date", event_start_date: "2023-06-05", event_end_date: "2023-06-31", time_quote: "yesterday" },
           { ref: "C01", entity_slug: "inverted_range", event_start_date: "2023-06-10", event_end_date: "2023-06-09", time_quote: "yesterday" },
           { ref: "C01", entity_slug: "sameday_noquote", event_start_date: "2023-06-10", event_end_date: "2023-06-10" },
@@ -2117,6 +2119,8 @@ describe("qa-public-navigator", () => {
     const props = built.request.observation_proposals ?? [];
     expect(props.find((p) => p.canonical_key === "split_date")?.temporal_reading).toEqual({ kind: "undated" });
     expect(props.find((p) => p.canonical_key === "cjk_split_date")?.temporal_reading).toEqual({ kind: "undated" });
+    expect(props.find((p) => p.canonical_key === "cjk_flip_sign")?.measure).toBeUndefined();
+    expect(props.find((p) => p.canonical_key === "cjk_neg_ok")).toMatchObject({ measure: { value: -5, unit: "C" }, value_quote: "-5度" });
     expect(props.find((p) => p.canonical_key === "invalid_end_date")?.temporal_reading).toEqual({ kind: "undated" });
     expect(props.find((p) => p.canonical_key === "inverted_range")?.temporal_reading).toEqual({ kind: "undated" });
     expect(props.find((p) => p.canonical_key === "sameday_noquote")?.temporal_reading).toEqual({ kind: "undated" });

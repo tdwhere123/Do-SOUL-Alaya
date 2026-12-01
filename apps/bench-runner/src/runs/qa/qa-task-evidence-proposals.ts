@@ -103,7 +103,7 @@ function extractSpanNumericTokens(text: string): readonly NumericSpanToken[] {
     let start = match.index;
     const end = start + match[0].length;
     const prevSign = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
-    if ((match[0][0] === "-" || match[0][0] === "+") && prevSign !== undefined && /[\p{Nd}\p{L})]/u.test(prevSign)) start += 1;
+    if ((match[0][0] === "-" || match[0][0] === "+") && prevSign !== undefined && (/\p{Nd}/u.test(prevSign) || isIdentifierLetter(prevSign) || prevSign === ")")) start += 1;
     const prev = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
     if (prev !== undefined && (/\p{Nd}/u.test(prev) || isIdentifierLetter(prev) || prev === ".")) continue;
     const next = end < text.length ? text.slice(end, Math.min(text.length, end + 2)).match(/^[\s\S]/u)?.[0] : undefined;
