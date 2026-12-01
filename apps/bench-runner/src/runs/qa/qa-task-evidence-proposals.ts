@@ -90,8 +90,7 @@ function buildSortAlignedBindings(
     if (slug !== undefined) bindings.event_instance = slug;
   } else if (identitySort?.kind === "recurrence_slot" && identitySort.projection === "activity_slot") {
     if (slug !== undefined) bindings.activity = slug;
-    const slot = recurrenceSlot ?? weekday;
-    if (slot !== undefined) bindings.recurrence_slot = slot;
+    if (recurrenceSlot !== undefined) bindings.recurrence_slot = recurrenceSlot;
   } else if (identitySort === undefined || identitySort.kind === "entity") {
     if (slug !== undefined) bindings.entity = slug;
   }

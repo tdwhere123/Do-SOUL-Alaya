@@ -1081,7 +1081,13 @@ describe("chunked map-reduce reader", () => {
           abstention_guard: "grounded_evidence_present",
           confirmed_component_count: 1,
           has_any_non_disqualified_evidence: true,
-          disqualified_mentions: []
+          disqualified_mentions: [],
+          intensive_state_resolutions: [
+            { state_key: "city", active_component_id: "C1", value: "Seattle", numeric_value: null, unit: null, effective_iso: "2023-06-10", recorded_at: null, representative_quote: "Moved to Seattle", status: "certified", superseded_observation_ids: [] }
+          ],
+          extensive_sums: [
+            { unit: "km", total: 12, lower_bound: 12, upper_bound: 12, terms: [{ component_id: "C1", canonical_key: "run", value: 12 }], distinctness: "delta_certified", certified_complete: true }
+          ]
         }
       }
     };
@@ -1113,7 +1119,9 @@ describe("chunked map-reduce reader", () => {
       evidence_synthesis: {
         semantic_status: "partial_with_bounds",
         confirmed_component_count: 1,
-        has_any_non_disqualified_evidence: true
+        has_any_non_disqualified_evidence: true,
+        intensive_state_resolutions: [{ state_key: "city", value: "Seattle", status: "unique_observed" }],
+        extensive_sums: [{ unit: "km", total: null, lower_bound: 12, upper_bound: 12, certified_complete: false }]
       }
     });
     expect(openDisclosed?.task_answer_bounds?.singleton_answer).toBeUndefined();

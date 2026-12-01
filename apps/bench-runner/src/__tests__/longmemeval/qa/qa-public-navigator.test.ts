@@ -1728,12 +1728,21 @@ describe("qa-public-navigator", () => {
     expect(eventBuilt.request.equality_proposals).toBeUndefined();
     expect(eventBuilt.request.difference_proposals).toBeUndefined();
 
-    const actBuilt = await buildTaskEvidenceProposals({
+    const actWeekdayOnly = await buildTaskEvidenceProposals({
       question: "Which weekly classes?", questionDate: "2023-06-15", objective: { kind: "enumerate" },
       identitySort: { kind: "recurrence_slot", projection: "activity_slot" }, priorQueries: [], menu: [menuEntry], dirMenu: [],
       chat: async () => JSON.stringify({ observations: [{ ref: "C01", entity_slug: "yoga", weekday: "Thursday" }] })
     });
-    expect(actBuilt.request.observation_proposals?.[0]?.bindings).toEqual({ activity: "yoga", recurrence_slot: "4", weekday: "4" });
+    expect(actWeekdayOnly.request.observation_proposals?.[0]?.bindings).toEqual({ activity: "yoga", weekday: "4" });
+
+    const actExplicitSlot = await buildTaskEvidenceProposals({
+      question: "Which weekly classes?", questionDate: "2023-06-15", objective: { kind: "enumerate" },
+      identitySort: { kind: "recurrence_slot", projection: "activity_slot" }, priorQueries: [], menu: [menuEntry], dirMenu: [],
+      chat: async () => JSON.stringify({ observations: [{ ref: "C01", entity_slug: "yoga", weekday: "Thursday", recurrence_slot: "thu-evening" }] })
+    });
+    expect(actExplicitSlot.request.observation_proposals?.[0]?.bindings).toEqual({
+      activity: "yoga", recurrence_slot: "thu-evening", weekday: "4"
+    });
   });
 
   it("invokes Map on >54 compact passages (<=22000 chars), orders Map hits first, tops up unseen passages <=56/<=15500 chars, and emits pinnedExcerpts", async () => {
