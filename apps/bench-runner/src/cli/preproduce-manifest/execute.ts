@@ -53,6 +53,11 @@ import {
   type MaterializeSnapshotResult
 } from "./materialize.js";
 import {
+  extractWorkspaceCacheRootsForSnapshot,
+  inspectPreparationCacheRoot,
+  validateAdmittedModelCacheDir
+} from "./model-cache.js";
+import {
   createStatementRelationOverlaySession,
   type StatementRelationOverlaySession
 } from "./statement-relation-overlay.js";
@@ -66,15 +71,18 @@ interface PreflightResult {
   readonly loaded: LoadedManifestDocument;
   readonly snapshotShaByKey: ReadonlyMap<string, string>;
   readonly cacheRootBySnapshotWorkspace: ReadonlyMap<string, string>;
-  readonly admittedInputDevInos: ReadonlySet<string>;
+  readonly admittedInputDevInos: Set<string>;
 }
 
 export async function runPreproduceManifest(args: PreproduceManifestArgs): Promise<number> {
   const openSnapshots = new Map<string, OpenAdmittedRegularFile>();
   const pendingStagedSnapshots: MaterializeSnapshotResult[] = [];
-  const overlaySession = args.completeStatementRelations ? createStatementRelationOverlaySession() : undefined;
+  let overlaySession: StatementRelationOverlaySession | undefined;
   try {
     const preflight = preflightPreproduceInputs(args, openSnapshots);
+    overlaySession = args.completeStatementRelations
+      ? createStatementRelationOverlaySession(preflight.admittedInputDevInos)
+      : undefined;
     ensureContainedPhysicalDirectory(preflight.boundOutDir, preflight.boundOutDir, "out-dir", false);
     ensureContainedPhysicalDirectory(preflight.boundOutDir, join(preflight.boundOutDir, "snapshots"), "snapshots", false);
     const materialized = await materializeUniqueSnapshots(
@@ -89,6 +97,7 @@ export async function runPreproduceManifest(args: PreproduceManifestArgs): Promi
         ...(overlaySession === undefined ? {} : { overlaySession })
       }
     );
+    await overlaySession?.close();
     closeAllOpenSnapshots(openSnapshots);
 
     const stagedWrites: StagedOutputFile[] = [];
@@ -120,7 +129,7 @@ export async function runPreproduceManifest(args: PreproduceManifestArgs): Promi
     return 0;
   } finally {
     try {
-      await overlaySession?.close();
+      await overlaySession?.close().catch(() => undefined);
     } finally {
       for (const mat of pendingStagedSnapshots) {
         rmSync(mat.stageDir, { recursive: true, force: true });
@@ -147,14 +156,9 @@ function preflightPreproduceInputs(
   assertDerivedTargetSafe(boundManifestOut, "manifest-out");
   assertDirectoryTargetNotSymlink(dirname(boundManifestOut), "manifest-out parent");
 
-  let boundModelCache: string | undefined;
-  if (args.modelCache !== undefined) {
-    assertNotHeldOut(args.modelCache);
-    assertDirectoryTargetNotSymlink(args.modelCache, "model-cache");
-    boundModelCache = resolveKernelPath(args.modelCache);
-    assertNotHeldOut(boundModelCache);
-    assertDirectoryTargetNotSymlink(boundModelCache, "model-cache");
-  }
+  const boundModelCache = args.modelCache === undefined
+    ? undefined
+    : validateAdmittedModelCacheDir(args.modelCache, "model-cache");
 
   const loaded = loadManifestForPreproduction(args.manifest);
   const admittedInputDevInos = new Set<string>(loaded.inputDevInos);
@@ -171,7 +175,8 @@ function preflightPreproduceInputs(
     openSnapshots,
     boundOutDir,
     boundManifestOut,
-    admittedInputDevInos
+    admittedInputDevInos,
+    args.completeStatementRelations
   );
   return {
     boundOutDir,
@@ -237,7 +242,8 @@ function verifyItemPreparations(
   openSnapshots: ReadonlyMap<string, OpenAdmittedRegularFile>,
   boundOutDir: string,
   boundManifestOut: string,
-  admittedInputDevInos: Set<string>
+  admittedInputDevInos: Set<string>,
+  completeStatementRelations: boolean
 ): ReadonlyMap<string, string> {
   const prepFileCache = new Map<string, AdmittedPrepFile>();
   const singleWorkspaceCache = new Map<string, string>();
@@ -255,23 +261,19 @@ function verifyItemPreparations(
         readSingleWorkspaceIdFromAdmittedSource(opened, singleWorkspaceCache);
       const binding = buildExpectedPreparationBinding(cfg, item, sourceIndex, opened.sha256, resolvedWorkspaceId);
       const payload = parseAndVerifyPreparationEnvelope(admitted.text, binding);
+      if (typeof payload.snapshot_path === "string" && payload.snapshot_path.length > 0) {
+        assertNotHeldOut(payload.snapshot_path);
+      }
       const rawCacheRoot = asNonEmptyString(asObjectRecord(payload.execution)?.cache_root);
-      for (const nested of [payload.snapshot_path, rawCacheRoot]) {
-        if (typeof nested === "string" && nested.length > 0) assertNotHeldOut(nested);
-      }
-      if (rawCacheRoot !== undefined) {
-        const resolvedCacheRoot = resolveKernelPath(rawCacheRoot);
-        assertNotHeldOut(resolvedCacheRoot);
-        const key = `${opened.sha256}\u0000${resolvedWorkspaceId}`;
-        const existing = cacheRootBySnapshotWorkspace.get(key);
-        if (existing !== undefined && existing !== resolvedCacheRoot) {
-          throw new AlayaError(
-            "CONFLICT",
-            `conflicting source_index execution.cache_root for workspace '${resolvedWorkspaceId}'`
-          );
-        }
-        cacheRootBySnapshotWorkspace.set(key, resolvedCacheRoot);
-      }
+      inspectPreparationCacheRoot({
+        rawCacheRoot,
+        completeStatementRelations,
+        boundOutDir,
+        boundManifestOut,
+        snapshotSha256: opened.sha256,
+        workspaceId: resolvedWorkspaceId,
+        cacheRootBySnapshotWorkspace
+      });
     }
   }
   return cacheRootBySnapshotWorkspace;
@@ -350,20 +352,6 @@ async function materializeUniqueSnapshots(
     pendingStagedSnapshots.push(mat);
   }
   return results;
-}
-
-function extractWorkspaceCacheRootsForSnapshot(
-  snapshotSha256: string,
-  cacheRootBySnapshotWorkspace: ReadonlyMap<string, string>
-): ReadonlyMap<string, string> {
-  const prefix = `${snapshotSha256}\u0000`;
-  const byWorkspace = new Map<string, string>();
-  for (const [key, cacheRoot] of cacheRootBySnapshotWorkspace) {
-    if (key.startsWith(prefix)) {
-      byWorkspace.set(key.slice(prefix.length), cacheRoot);
-    }
-  }
-  return byWorkspace;
 }
 
 function buildRewrittenManifest(

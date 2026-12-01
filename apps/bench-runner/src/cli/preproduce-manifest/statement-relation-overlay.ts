@@ -1,4 +1,3 @@
-import { lstatSync } from "node:fs";
 import process from "node:process";
 import {
   LocalOnnxEmbeddingClient, SourceIndexLifecycle, fieldContractSha256,
@@ -13,7 +12,7 @@ import {
   sourceEmbeddingSha256, validateSourceEmbeddingResults
 } from "../../../../../packages/core/dist/embedding-recall/source-embedding-runtime.js";
 import { SOURCE_INDEX_STANDALONE_BUDGET } from "../../../../../packages/storage/dist/repos/source-index/native-source.js";
-import { assertNotHeldOut, resolveKernelPath } from "../manifest-qa/held-out.js";
+import { validateModelArtifactTree } from "./model-cache.js";
 
 const OVERLAY_DRAIN_BATCH_SIZE = SOURCE_EMBEDDING_MAX_BATCH_INPUTS;
 const MAX_EMBED_BATCH_UTF8_BYTES = 4 * 1024 * 1024;
@@ -56,12 +55,22 @@ interface BoundOverlayRuntime {
 export class StatementRelationOverlaySession {
   private readonly memo = new Map<string, MemoizedRelationEmbedding>();
   private readonly runtimes = new Map<string, BoundOverlayRuntime>();
+  private readonly admittedDevInos: Set<string>;
+  private closed = false;
+  private closePromise: Promise<void> | undefined;
+
+  public constructor(admittedDevInos: Set<string> = new Set()) {
+    this.admittedDevInos = admittedDevInos;
+  }
 
   public async completeWorkspace(input: Readonly<{
     readonly database: StorageDatabase;
     readonly workspaceId: string;
     readonly cacheRoot?: string;
   }>): Promise<StatementRelationOverlayStats> {
+    if (this.closed) {
+      throw new AlayaError("CONFLICT", "statement-relation overlay session is already closed");
+    }
     const repository = new SqliteSourceIndexRepository(input.database, fieldContractSha256);
     const lifecycle = new SourceIndexLifecycle(repository, fieldContractSha256);
     const state = repository.state(input.workspaceId);
@@ -82,7 +91,12 @@ export class StatementRelationOverlaySession {
     return drainWorkspaceOverlay(input.database, lifecycle, input.workspaceId, generationId, binding, this.memo);
   }
 
-  public async close(): Promise<void> {
+  public close(): Promise<void> {
+    this.closed = true;
+    return this.closePromise ??= this.closeRuntimes();
+  }
+
+  private async closeRuntimes(): Promise<void> {
     const entries = [...this.runtimes.values()];
     this.runtimes.clear();
     const results = await Promise.allSettled(entries.map((entry) => entry.client.close()));
@@ -102,7 +116,7 @@ export class StatementRelationOverlaySession {
     if (rawCacheRoot === undefined || rawCacheRoot.trim().length === 0) {
       throw new AlayaError("VALIDATION", `pending statement-relation overlay targets exist for '${workspaceId}', but no local model cache_root or --model-cache is available`);
     }
-    const boundCacheRoot = validateModelCacheRoot(rawCacheRoot);
+    const boundCacheRoot = validateModelArtifactTree(rawCacheRoot, profile.model_id, this.admittedDevInos);
     const runtimeKey = `${boundCacheRoot}\u0000${selection.profile_id}`;
     const existing = this.runtimes.get(runtimeKey);
     if (existing !== undefined) return existing.binding;
@@ -112,19 +126,8 @@ export class StatementRelationOverlaySession {
   }
 }
 
-export function createStatementRelationOverlaySession(): StatementRelationOverlaySession {
-  return new StatementRelationOverlaySession();
-}
-
-function validateModelCacheRoot(rawCacheRoot: string): string {
-  assertNotHeldOut(rawCacheRoot);
-  const resolved = resolveKernelPath(rawCacheRoot);
-  assertNotHeldOut(resolved);
-  const entry = lstatSync(resolved, { throwIfNoEntry: false });
-  if (entry !== undefined && (entry.isSymbolicLink() || !entry.isDirectory())) {
-    throw new AlayaError("VALIDATION", `local model cache path must be a real directory: ${resolved}`);
-  }
-  return resolved;
+export function createStatementRelationOverlaySession(admittedDevInos?: Set<string>): StatementRelationOverlaySession {
+  return new StatementRelationOverlaySession(admittedDevInos);
 }
 
 async function openAndVerifyLocalOnnxBinding(
