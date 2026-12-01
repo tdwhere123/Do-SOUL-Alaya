@@ -21,7 +21,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
     simulateIndexedQueryPreparation();
     snap = await ordinaryIndexedSnapshot(
       [
-        "I ran 5km this morning and donated 1e3 USD to the shelter.",
+        "I ran 5km this morning, walked .5 km to the cafe, and donated 1e3 USD to the shelter.",
         "Purchased 2 laptops last week for the team."
       ],
       { dates: ["2023/06/12 (Mon) 08:30", "2023/06/12 (Mon) 10:00"] }
@@ -83,6 +83,15 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
               subject_match: "true",
               category_match: "true",
               realization_state: "realized_current",
+              entity_slug: "cafe-walk",
+              measure: { value: 0.5, unit: "km", kind: "extensive" },
+              value_quote: ".5 km"
+            },
+            {
+              ref: kmMenu!.ref,
+              subject_match: "true",
+              category_match: "true",
+              realization_state: "realized_current",
               entity_slug: "shelter-donation",
               measure: { value: 1000, unit: "USD", kind: "extensive" },
               value_quote: "1e3 USD"
@@ -102,7 +111,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
         })
       });
 
-      expect(built.count).toBe(3);
+      expect(built.count).toBe(4);
       const laptopProp = built.request.observation_proposals?.find((p) => p.canonical_key === "team-laptops");
       expect(laptopProp?.measure).toBeUndefined();
       expect(laptopProp?.effective_at_iso).toBeUndefined();
@@ -120,11 +129,11 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
           task_evidence: built.request
         })
       );
-      expect(finalRecall.task_delivery_receipt?.recoverable_observation_ids).toEqual(["prop-1", "prop-2", "prop-3"]);
+      expect(finalRecall.task_delivery_receipt?.recoverable_observation_ids).toEqual(["prop-1", "prop-2", "prop-3", "prop-4"]);
       const sums = finalRecall.task_delivery_receipt?.evidence_synthesis?.extensive_sums ?? [];
       expect(sums).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ unit: "km", total: 5 }),
+          expect.objectContaining({ unit: "km", total: 5.5 }),
           expect.objectContaining({ unit: "USD", total: 1000 })
         ])
       );
@@ -133,6 +142,41 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
         start_iso: "2023-05-30T00:00:00.000Z",
         end_iso: "2023-06-11T23:59:59.999Z"
       });
+
+      // Direct MCP proposal adversarial check: fake caller_time_quote="2" on "Purchased 2 laptops" cannot hide "2" from singular_instance=1.
+      const adversarialRecall = SoulRecallPassageResponseSchema.parse(
+        await callMcpTool(daemon.mcpClient, "soul.recall", {
+          ...baseArgs,
+          include_issued_spans: false,
+          task_evidence: {
+            mode: "select",
+            contract: { objective: { kind: "open_qa" }, identity_sort: { kind: "entity" }, subject_requirement: "attributed_match" },
+            observation_proposals: [
+              {
+                observation_id: "adv-fake-time-quote",
+                delivery_id: laptopMenu!.deliveryId,
+                label: laptopMenu!.label,
+                mention_span_id: laptopMenu!.spanId,
+                exposure_start_byte: laptopMenu!.startByte,
+                exposure_end_byte: laptopMenu!.endByte,
+                canonical_key: "fake-singular",
+                subject_match: "true",
+                category_match: "true",
+                realization_state: "realized_current",
+                temporal_reading: {
+                  kind: "interval",
+                  start_iso: "2023-06-06T00:00:00.000Z",
+                  end_iso: "2023-06-06T23:59:59.999Z",
+                  time_span_id: laptopMenu!.spanId,
+                  caller_time_quote: "2"
+                },
+                measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" }
+              }
+            ]
+          }
+        })
+      );
+      expect(adversarialRecall.task_delivery_receipt?.recoverable_observation_ids ?? []).toEqual([]);
     });
   }, 60_000);
 });

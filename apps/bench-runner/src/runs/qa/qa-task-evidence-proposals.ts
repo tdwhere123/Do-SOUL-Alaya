@@ -16,7 +16,7 @@ const DIRECTORY_REF_RE = /^D\d{2,4}$/u;
 const ENTITY_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
 const OBS_REF_RE = /^C\d{1,4}$/u;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
-const NUMERIC_LITERAL_RE = /[-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?/gu;
+const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
 const WEEKDAY_TO_ISO: Readonly<Record<string, string>> = {
   monday: "1", mon: "1", "1": "1", tuesday: "2", tue: "2", tues: "2", "2": "2",
   wednesday: "3", wed: "3", "3": "3", thursday: "4", thu: "4", thur: "4", thurs: "4", "4": "4",
@@ -67,7 +67,7 @@ function parseValidIsoDate(raw: unknown): string | undefined {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? trimmed : undefined;
 }
 
-type SpanNumTok = Readonly<{ start: number; end: number; value: number }>;
+type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
 
 function exactNumericMatch(tokVal: number, targetVal: number): boolean {
   if (targetVal === 0 || tokVal === 0) return tokVal === 0 && targetVal === 0;
@@ -75,21 +75,15 @@ function exactNumericMatch(tokVal: number, targetVal: number): boolean {
   return Math.abs(tokVal - targetVal) <= 1e-12 * Math.max(Math.abs(tokVal), Math.abs(targetVal));
 }
 
-function extractSpanNumericTokens(text: string): readonly SpanNumTok[] {
-  const out: SpanNumTok[] = [];
+function extractSpanNumericTokens(text: string): readonly NumericSpanToken[] {
+  const out: NumericSpanToken[] = [];
   for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
     if (match.index === undefined) continue;
     let start = match.index;
     const end = start + match[0].length;
-    if ((match[0][0] === "-" || match[0][0] === "+") && start > 0 && /[\p{Nd}\p{L})]/u.test(text[start - 1]!)) {
-      start += 1;
-    }
-    if (start > 0 && (/[\p{Nd}\p{L}_]/u.test(text[start - 1]!) || (text[start - 1] === "." && start >= 2 && /\d/u.test(text[start - 2]!)))) {
-      continue;
-    }
-    if (end < text.length && (/[\p{Nd}_]/u.test(text[end]!) || (text[end] === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)) || /^\p{L}+[\p{Nd}_]/u.test(text.slice(end)))) {
-      continue;
-    }
+    if ((match[0][0] === "-" || match[0][0] === "+") && start > 0 && /[\p{Nd}\p{L})]/u.test(text[start - 1]!)) start += 1;
+    if (start > 0 && (/[\p{Nd}\p{L}_]/u.test(text[start - 1]!) || text[start - 1] === ".")) continue;
+    if (end < text.length && (/[\p{Nd}_]/u.test(text[end]!) || (text[end] === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)) || /^\p{L}+[\p{Nd}_]/u.test(text.slice(end)))) continue;
     const parsed = Number(text.slice(start, end).replace(/,/gu, ""));
     if (Number.isFinite(parsed)) out.push({ start, end, value: parsed });
   }
@@ -100,7 +94,7 @@ function extractFiniteNumericLiterals(text: string): number[] {
   return extractSpanNumericTokens(text).map((tok) => tok.value);
 }
 
-function findUnSplitPosition(text: string, quote: string, numericSpans: readonly SpanNumTok[]): number {
+function findUnSplitPosition(text: string, quote: string, numericSpans: readonly NumericSpanToken[]): number {
   if (quote.length === 0) return -1;
   for (let pos = text.indexOf(quote); pos >= 0; pos = text.indexOf(quote, pos + 1)) {
     const end = pos + quote.length;
@@ -113,7 +107,7 @@ function findUnSplitSubstring(text: string, quote: string): string | undefined {
   return findUnSplitPosition(text, quote, extractSpanNumericTokens(text)) >= 0 ? quote : undefined;
 }
 
-function tokensOutsideQuote(spanTokens: readonly SpanNumTok[], text: string, excludedQuote: string | undefined): readonly SpanNumTok[] {
+function tokensOutsideQuote(spanTokens: readonly NumericSpanToken[], text: string, excludedQuote: string | undefined): readonly NumericSpanToken[] {
   if (excludedQuote === undefined || excludedQuote.length === 0) return spanTokens;
   const excluded: Array<readonly [number, number]> = [];
   for (let pos = text.indexOf(excludedQuote); pos >= 0; pos = text.indexOf(excludedQuote, pos + 1)) {
@@ -134,7 +128,7 @@ function parseSmallCount(token: string | undefined): number | undefined {
   const low = token.toLowerCase();
   if (Object.hasOwn(SMALL_NUM_WORDS, low)) return SMALL_NUM_WORDS[low];
   const n = Number(low);
-  return Number.isInteger(n) && n >= 0 ? n : undefined;
+  return Number.isSafeInteger(n) && n >= 0 && n <= 36_500 ? n : undefined;
 }
 
 function yearMatches(parsedYear: string | undefined, y: number, recordedDay: string | undefined): boolean {
@@ -146,8 +140,17 @@ function yearMatches(parsedYear: string | undefined, y: number, recordedDay: str
 
 type TimeQuoteBounds = Readonly<{ startDay: string; endDay: string; exactDay: boolean }>;
 
-function shiftIsoDay(isoDay: string, deltaDays: number): string {
-  return new Date(Date.UTC(Number(isoDay.slice(0, 4)), Number(isoDay.slice(5, 7)) - 1, Number(isoDay.slice(8, 10)) + deltaDays)).toISOString().slice(0, 10);
+function shiftIsoDay(dayStr: string, deltaDays: number): string | undefined {
+  if (!Number.isSafeInteger(deltaDays) || Math.abs(deltaDays) > 365_000) return undefined;
+  const d = new Date(Date.parse(`${dayStr}T00:00:00.000Z`) + deltaDays * 86_400_000);
+  const y = d.getUTCFullYear();
+  if (!Number.isFinite(y) || y < 0 || y > 9999) return undefined;
+  return `${String(y).padStart(4, "0")}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
+function windowBounds(recordedDay: string, lo: number, hi: number): TimeQuoteBounds | undefined {
+  const startDay = shiftIsoDay(recordedDay, lo), endDay = shiftIsoDay(recordedDay, hi);
+  return startDay !== undefined && endDay !== undefined ? { startDay, endDay, exactDay: false } : undefined;
 }
 
 function resolveTimeQuoteBounds(quote: string, isoDate: string, recordedDay: string | undefined): TimeQuoteBounds | undefined {
@@ -188,14 +191,13 @@ function resolveTimeQuoteBounds(quote: string, isoDate: string, recordedDay: str
   const weeksAgo = new RegExp(`\\b${NUM_WORD_PAT}\\s+weeks?\\s+ago\\b`, "iu").exec(q);
   if (weeksAgo !== null) {
     const n = parseSmallCount(weeksAgo[1]);
-    return n !== undefined && Math.abs(deltaDays + 7 * n) <= 3
-      ? { startDay: shiftIsoDay(recordedDay, -7 * n - 3), endDay: shiftIsoDay(recordedDay, -7 * n + 3), exactDay: false } : undefined;
+    return n !== undefined && Math.abs(deltaDays + 7 * n) <= 3 ? windowBounds(recordedDay, -7 * n - 3, -7 * n + 3) : undefined;
   }
   if (/(?:\blast\s+week\b|上周|上星期)/u.test(q)) {
-    return -13 <= deltaDays && deltaDays <= -1 ? { startDay: shiftIsoDay(recordedDay, -13), endDay: shiftIsoDay(recordedDay, -1), exactDay: false } : undefined;
+    return -13 <= deltaDays && deltaDays <= -1 ? windowBounds(recordedDay, -13, -1) : undefined;
   }
   if (/(?:\bnext\s+week\b|下周|下星期)/u.test(q)) {
-    return 1 <= deltaDays && deltaDays <= 13 ? { startDay: shiftIsoDay(recordedDay, 1), endDay: shiftIsoDay(recordedDay, 13), exactDay: false } : undefined;
+    return 1 <= deltaDays && deltaDays <= 13 ? windowBounds(recordedDay, 1, 13) : undefined;
   }
   const wdHit = /\b(monday|mon|tuesday|tues?|wednesday|wed|thursday|thurs?|thu|friday|fri|saturday|sat|sunday|sun)\b|(?:周|星期|礼拜)([一二三四五六日天])/iu.exec(quote);
   if (wdHit !== null) {

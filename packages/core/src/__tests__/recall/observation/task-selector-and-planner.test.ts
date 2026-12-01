@@ -1190,5 +1190,58 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
       expect(multiDayFuzzy.observation.temporal_reading.kind).toBe("interval");
       expect(multiDayFuzzy.observation.effective_at_iso).toBeUndefined();
     }
+
+    // 2-day sub-slice of "last week" downgrades to undated; omitting caller_time_quote on fuzzy time_span still strips effective_at_iso.
+    const twoDaySliceFuzzy = admitGroundedObservation(catLastWeek, {
+      observation_id: "op-lw-2day-slice", task_revision: "rev-op", root_id: expLastWeek.root_id,
+      source_version: expLastWeek.source_version, content_digest: expLastWeek.content_digest,
+      mention_span_id: lwSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-06T00:00:00Z", end_iso: "2024-06-07T23:59:59Z",
+        time_span_id: lwSpanId, caller_time_quote: "last week"
+      }
+    }, { verify_proposal_operands: true });
+    if (twoDaySliceFuzzy.status === "admitted") expect(twoDaySliceFuzzy.observation.temporal_reading.kind).toBe("undated");
+
+    const omittedQuoteFuzzy = admitGroundedObservation(catLastWeek, {
+      observation_id: "op-lw-no-quote", task_revision: "rev-op", root_id: expLastWeek.root_id,
+      source_version: expLastWeek.source_version, content_digest: expLastWeek.content_digest,
+      mention_span_id: lwSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-03T00:00:00Z", end_iso: "2024-06-09T23:59:59Z",
+        time_span_id: lwSpanId
+      },
+      effective_at_iso: "2024-06-06T00:00:00Z"
+    }, { verify_proposal_operands: true });
+    if (omittedQuoteFuzzy.status === "admitted") {
+      expect(omittedQuoteFuzzy.observation.temporal_reading.kind).toBe("interval");
+      expect(omittedQuoteFuzzy.observation.effective_at_iso).toBeUndefined();
+    }
+
+    // "yesterday" on June 12 rejects June 12 itself; "1000000000 days ago" safely downgrades without throwing RangeError.
+    const expYesterday = { ...makeExp("r-op-yd", "Called Bob yesterday; archive 1000000000 days ago", "del-opyd", "R07"), recorded_at: "2024-06-12T10:00:00Z" };
+    const catYesterday = catWith(expYesterday, ["Called Bob yesterday; archive 1000000000 days ago"]);
+    const ydSpanId = requireHostSpan(catYesterday, "Called Bob yesterday; archive 1000000000 days ago").span_id;
+    const wrongYesterday = admitGroundedObservation(catYesterday, {
+      observation_id: "op-yd-same-day", task_revision: "rev-op", root_id: expYesterday.root_id,
+      source_version: expYesterday.source_version, content_digest: expYesterday.content_digest,
+      mention_span_id: ydSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-12T00:00:00Z", end_iso: "2024-06-12T23:59:59Z",
+        time_span_id: ydSpanId, caller_time_quote: "yesterday"
+      }
+    }, { verify_proposal_operands: true });
+    if (wrongYesterday.status === "admitted") expect(wrongYesterday.observation.temporal_reading.kind).toBe("undated");
+
+    const hugeDaysAgo = admitGroundedObservation(catYesterday, {
+      observation_id: "op-huge-ago", task_revision: "rev-op", root_id: expYesterday.root_id,
+      source_version: expYesterday.source_version, content_digest: expYesterday.content_digest,
+      mention_span_id: ydSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-11T00:00:00Z", end_iso: "2024-06-11T23:59:59Z",
+        time_span_id: ydSpanId, caller_time_quote: "1000000000 days ago"
+      }
+    }, { verify_proposal_operands: true });
+    if (hugeDaysAgo.status === "admitted") expect(hugeDaysAgo.observation.temporal_reading.kind).toBe("undated");
   });
 });

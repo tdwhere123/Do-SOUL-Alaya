@@ -16,9 +16,13 @@ import {
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
-import { isFuzzyMultiDayRelativeWitness, temporalWitnessSupportsInterval } from "./temporal-witness-grounding.js";
+import {
+  isFuzzyMultiDayRelativeWitness,
+  parseIsoDayBounds,
+  temporalWitnessSupportsInterval
+} from "./temporal-witness-grounding.js";
 
-const NUMERIC_LITERAL_RE = /[-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?/gu;
+const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
 const MIDNIGHT_UTC_RE = /T00:00:00(?:\.0+)?Z$/u;
 const PRECEDING_QUANTIFIER_RE = /^\s*(?:x\s*|of\s+(?:the\s+|my\s+)?)?$/iu;
 
@@ -78,10 +82,10 @@ function admitObservationWithVerifiedCatalog(
   const mentionSpan = spanMap.get(candidate.mention_span_id)!;
   const supporting = resolveSupportingSpans(candidate, spanMap);
   if ("reason" in supporting) return supporting;
-  const operandFailure = verifyMeasureAndValueQuote(candidate, [mentionSpan, ...supporting.spans], spanMap, options);
-  if (operandFailure !== null) return operandFailure;
   const temporal = resolveTemporalReading(candidate, spanMap, mentionSpan, exposure.recorded_at, options);
   if ("reason" in temporal) return temporal;
+  const operandFailure = verifyMeasureAndValueQuote(candidate, [mentionSpan, ...supporting.spans], temporal.reading, options);
+  if (operandFailure !== null) return operandFailure;
 
   const effectiveAtIso = resolveEffectiveAtIso(
     candidate.effective_at_iso,
@@ -163,17 +167,17 @@ function resolveSupportingSpans(
   return { spans };
 }
 
-type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
+export type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
 type QuoteCodeRange = Readonly<{ start: number; end: number; spanTokens: readonly NumericSpanToken[] }>;
 type QuoteSpanMatch = Readonly<{ spanText: string; spanTokens: readonly NumericSpanToken[]; quoteCodeStart: number; quoteCodeEnd: number }>;
 
-function exactNumericMatch(tokValue: number, targetVal: number): boolean {
+export function exactNumericMatch(tokValue: number, targetVal: number): boolean {
   if (targetVal === 0 || tokValue === 0) return tokValue === 0 && targetVal === 0;
   if (Math.sign(tokValue) !== Math.sign(targetVal)) return false;
   return Math.abs(tokValue - targetVal) <= 1e-12 * Math.max(Math.abs(tokValue), Math.abs(targetVal));
 }
 
-function extractCompleteNumericTokens(text: string): NumericSpanToken[] {
+export function extractCompleteNumericTokens(text: string): NumericSpanToken[] {
   const out: NumericSpanToken[] = [];
   for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
     let start = match.index;
@@ -223,7 +227,7 @@ function collectValidValueQuoteMatches(groundedSpans: readonly IssuedSpanEntry[]
 function verifyMeasureAndValueQuote(
   candidate: GroundedObservationInput,
   groundedSpans: readonly IssuedSpanEntry[],
-  spanMap: ReadonlyMap<string, IssuedSpanEntry>,
+  admittedTemporalReading: GroundedObservation["temporal_reading"],
   options?: ObservationAdmissionOptions
 ): (ObservationAdmissionResult & { status: "rejected" }) | null {
   const quoteMatches = candidate.value_quote === undefined ? undefined : collectValidValueQuoteMatches(groundedSpans, candidate.value_quote);
@@ -235,11 +239,13 @@ function verifyMeasureAndValueQuote(
   if (candidate.measure.basis === "singular_instance" && targetVal === 1) {
     let excludedTimeSpanId: string | undefined;
     let excludedRanges: readonly QuoteCodeRange[] = [];
-    if (candidate.temporal_reading.kind === "interval" && candidate.temporal_reading.caller_time_quote !== undefined) {
-      const timeSpan = spanMap.get(candidate.temporal_reading.time_span_id);
-      if (timeSpan !== undefined) {
-        excludedTimeSpanId = timeSpan.span_id;
+    if (admittedTemporalReading.kind === "interval") {
+      const timeSpan = admittedTemporalReading.time_span;
+      excludedTimeSpanId = timeSpan.span_id;
+      if (candidate.temporal_reading.kind === "interval" && candidate.temporal_reading.caller_time_quote !== undefined) {
         excludedRanges = findUnsplitQuoteCodeRanges(timeSpan, candidate.temporal_reading.caller_time_quote);
+      } else if (timeSpan.span_id !== candidate.mention_span_id) {
+        excludedRanges = [{ start: 0, end: timeSpan.text.length, spanTokens: [] }];
       }
     }
     const nonTimeTokens = groundedSpans.flatMap((s) =>
@@ -274,8 +280,12 @@ function resolveEffectiveAtIso(
   temporalReading: GroundedObservation["temporal_reading"], callerTimeQuote: string | undefined, options?: ObservationAdmissionOptions
 ): string | undefined {
   if (effectiveAtIso === undefined || options?.verify_proposal_operands !== true) return effectiveAtIso;
-  if (temporalReading.kind === "interval" && callerTimeQuote !== undefined && isFuzzyMultiDayRelativeWitness(callerTimeQuote)) {
-    return undefined;
+  if (temporalReading.kind === "interval") {
+    const validatedWitness = callerTimeQuote ?? temporalReading.time_span.text;
+    const dayBounds = parseIsoDayBounds(temporalReading.start_iso, temporalReading.end_iso);
+    if (isFuzzyMultiDayRelativeWitness(validatedWitness) || (dayBounds !== undefined && dayBounds.spanDays >= 1)) {
+      return undefined;
+    }
   }
   const normEff = normalizeObservationInstantToUtc(effectiveAtIso);
   if (normEff === undefined) return undefined;
@@ -393,6 +403,15 @@ function applyDisjointSiblingTemporalLocality(
           overlappingSiblings.every((sib) => Math.max(occ.relStart, sib.mention_span.rel_start) >= Math.min(occ.relEnd, sib.mention_span.rel_end))
         );
     if (!downgrade) continue;
+    const rawCandidate = candidates.find((x) => x.observation_id === obs.observation_id);
+    if (rawCandidate !== undefined) {
+      const parsedCandidate = GroundedObservationInputSchema.parse(rawCandidate);
+      const recheckFailure = verifyMeasureAndValueQuote(parsedCandidate, [obs.mention_span, ...obs.supporting_spans], { kind: "undated" }, options);
+      if (recheckFailure !== null) {
+        results[idx] = recheckFailure;
+        continue;
+      }
+    }
     const resolvedEffective = resolveEffectiveAtIso(obs.effective_at_iso, obs.recorded_at, { kind: "undated" }, undefined, options);
     const { effective_at_iso: _dropped, ...obsRest } = obs;
     const undated = GroundedObservationSchema.parse({
