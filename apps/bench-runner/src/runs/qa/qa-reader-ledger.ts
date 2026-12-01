@@ -287,7 +287,7 @@ function polarPremiseBindsToQuestion(premise: string, qp: string, question: stri
   const allowHeadVerbInflect = !/^\s*["'\u2018\u201c«「『《]/u.test(coreQuestion), allow3sg = /^\s*does\b/iu.test(normQ);
   return isOrderedBindingSubseq(coreQSeq, pSeq, allowHeadVerbInflect, allow3sg) && isOrderedBindingSubseq(pSeq, fullQSeq, allowHeadVerbInflect, allow3sg);
 }
-function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined, allowUnflaggedPolar = false): string | undefined {
+function findPolarCounterOverride(checks: readonly Record<string, unknown>[], question: string | undefined, allowUnflaggedPolar = false, record?: Record<string, unknown>): string | undefined {
   if (checks.some((c) => typeof c.status === "string" && UNSUPPORTED_PREMISE_STATUSES.has(c.status))) return undefined;
   const hasQuestion = question !== undefined && question.trim().length > 0 && normTokenList(question).length > 0;
   for (const check of checks) {
@@ -304,7 +304,8 @@ function findPolarCounterOverride(checks: readonly Record<string, unknown>[], qu
       const qpAt0 = findSurfaceNameSpan(qp, premise), clean = qpAt0?.[0] === 0 ? premise.slice(qpAt0[1]).trim() : premise;
       if (clean.length > 0) displayPremise = clean;
     }
-    return displayPremise.length > 0 ? `No — ${namedHolders.join(", ")} (${displayPremise}).` : `No — ${namedHolders.join(", ")}.`;
+    const [head, tail] = POLAR_COUNTER_TEMPLATES[detectAbstentionLanguage(question, record)];
+    return displayPremise.length > 0 ? `${head}${namedHolders.join(", ")} (${displayPremise})${tail}` : `${head}${namedHolders.join(", ")}${tail}`;
   }
   return undefined;
 }
@@ -390,6 +391,10 @@ const ABSTENTION_TEMPLATES: Record<AbstentionLang, readonly [string, (qp: string
   it: ["I ricordi forniti non contengono informazioni sufficienti per rispondere a questa domanda", (qp) => ` su ${qp}`, "."],
   en: ["The provided memories do not contain sufficient information to answer this question", (qp) => ` for ${qp}`, "."]
 };
+const POLAR_COUNTER_TEMPLATES: Record<AbstentionLang, readonly [string, string]> = {
+  en: ["No — ", "."], es: ["No — ", "."], it: ["No — ", "."], fr: ["Non — ", "."], de: ["Nein — ", "."],
+  pt: ["Não — ", "."], zh: ["不是 — ", "。"], ja: ["いいえ — ", "。"], ko: ["아니요 — ", "."]
+};
 
 function formatAbstentionReply(checks: readonly Record<string, unknown>[], question: string | undefined, record?: Record<string, unknown>): string {
   let namedQp: string | undefined;
@@ -442,7 +447,7 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
       if (record === undefined) continue;
       const checks = Array.isArray(record.premise_checks) ? record.premise_checks.map(asPublicRecord).filter((c): c is Record<string, unknown> => c !== undefined) : [];
       if (record.must_abstain === true) {
-        return findPolarCounterOverride(checks, question) ?? formatAbstentionReply(checks, question, record);
+        return findPolarCounterOverride(checks, question, false, record) ?? formatAbstentionReply(checks, question, record);
       }
       const hasQualifyingOperand = Array.isArray(record.qualifying_operands) && record.qualifying_operands.some((entry) => {
         const rec = asPublicRecord(entry);
@@ -450,7 +455,7 @@ export function extractReaderFinalAnswer(rawReply: string, question?: string): s
       });
       if (shouldForceAbstain(checks, question, hasQualifyingOperand)) return formatAbstentionReply(checks, question, record);
       const hasQ = question !== undefined && question.trim().length > 0 && normTokenList(question).length > 0;
-      const polarCounter = hasQ ? findPolarCounterOverride(checks, question, true) : undefined;
+      const polarCounter = hasQ ? findPolarCounterOverride(checks, question, true, record) : undefined;
       if (polarCounter !== undefined) return polarCounter;
       for (const key of ANSWER_TEXT_KEYS) {
         const text = typeof record[key] === "string" ? record[key].trim() : "";

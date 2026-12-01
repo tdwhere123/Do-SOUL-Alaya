@@ -1663,30 +1663,21 @@ describe("qa-public-navigator", () => {
     expect(nav.distilledPassages.reduce((s, p) => s + p.content.length, 0)).toBeLessThanOrEqual(15_500);
   });
 
-  it("retains unseen second disjoint span sharing root_id, rank, date, and session during compact top-up", async () => {
+  it("retains unseen second disjoint span sharing root_id, sourceRank=5, date, and session during compact top-up", async () => {
     const digestD = `sha256:${"d".repeat(64)}`;
     const sharedTarget = (start: number, end: number) => ({
       kind: "source_evidence", root_kind: "dialogue_turn", root_id: "sha256:dual-span-root",
       source_version: "v1", content_digest: digestD,
       span: { content_start: start, content_end: end, content_complete: false }
     });
-    const span1Text = "User: Part one mentions booking the north studio Annex #A1 for Friday.";
-    const span2Text = "User: Part two reveals the north studio keycode #K92 is inside the locker.";
-    const recall1 = {
-      response_view: "full", delivery_id: "del-span1",
-      results: [{
-        target: sharedTarget(0, span1Text.length), label: "R01", rank: 1,
-        source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
-        content_preview: span1Text, payload_available: true, issued_spans: []
-      }],
-      directory: []
-    };
-    const fillerRows = Array.from({ length: 54 }, (_, i) => {
-      const idx = i + 2;
-      const body = `User: Studio log entry #${idx} routine inventory check.`;
+    const span1Text = `User: Part one mentions booking the north studio Annex #A1 for Friday. ${"Details on Annex #A1 equipment check and access hours. ".repeat(11)}`.slice(0, 650);
+    const span2Text = `User: Part two reveals the north studio keycode #K92 is inside the locker. ${"Locker combination notes for studio keycode #K92 usage. ".repeat(11)}`.slice(0, 650);
+    const makeFiller = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => {
+      const idx = i + 1;
+      const body = `User: Studio ${prefix} entry #${idx} routine inventory check.`;
       return {
         target: {
-          kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:dual-filler-${idx}`,
+          kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:dual-${prefix}-${idx}`,
           source_version: "v1", content_digest: digestD,
           span: { content_start: 0, content_end: body.length, content_complete: true }
         },
@@ -1695,17 +1686,34 @@ describe("qa-public-navigator", () => {
         content_preview: body, payload_available: true, issued_spans: []
       };
     });
-    // Put span2 at same root_id, rank=1, same date/session on finalRecall after 54 filler rows (56 total passages -> fits in 56-item compact top-up after initial 32-item merge skips span2)
-    const recallFinal = {
-      response_view: "full", delivery_id: "del-span-final",
+    // Place span1 at row index 4 (sourceRank=5) of initialRecall and span2 at row index 4 (sourceRank=5) of bridgeRecall with identical root_id/date/session
+    const recall1 = {
+      response_view: "full", delivery_id: "del-span1",
       results: [
-        ...fillerRows,
+        ...makeFiller("a", 4),
         {
-          target: sharedTarget(500, 500 + span2Text.length), label: "R56", rank: 1,
-          source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
+          target: sharedTarget(0, span1Text.length), source_id: "sess-dual", session_id: "sess-dual",
+          label: "R05", rank: 5, source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
+          content_preview: span1Text, payload_available: true, issued_spans: []
+        }
+      ],
+      directory: []
+    };
+    const recallBridge = {
+      response_view: "full", delivery_id: "del-span2",
+      results: [
+        ...makeFiller("b", 4),
+        {
+          target: sharedTarget(700, 700 + span2Text.length), source_id: "sess-dual", session_id: "sess-dual",
+          label: "R05", rank: 5, source_time: { kind: "known", at: "2023-05-10T10:00:00.000Z" },
           content_preview: span2Text, payload_available: true, issued_spans: []
         }
       ],
+      directory: []
+    };
+    const recallFinal = {
+      response_view: "full", delivery_id: "del-span-final",
+      results: makeFiller("c", 46),
       directory: []
     };
     let recallCount = 0;
@@ -1714,7 +1722,7 @@ describe("qa-public-navigator", () => {
       questionDate: "2023-06-01T00:00:00.000Z",
       chat: vi.fn(async (_sys: string, user: string) => {
         if (user.includes("Directory lines:")) {
-          return JSON.stringify({ question_time_intervals: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+          return JSON.stringify({ question_time_intervals: [], bridge_queries: ["studio keycode note"], directory_labels: [], objective_kind: "open_qa" });
         }
         if (user.includes("Candidate spans:")) {
           return JSON.stringify({ directory_refs: [], followup_queries: [], observations: [] });
@@ -1722,11 +1730,17 @@ describe("qa-public-navigator", () => {
         const m = /\[(B\d+)\s*\|[^\]]*\]\n[^\n]*Annex #A1/u.exec(user);
         return JSON.stringify(m ? { hits: [{ handle: m[1]!, quote: span1Text }] } : { hits: [] });
       }),
-      runRecall: vi.fn(async () => (++recallCount === 1 ? recall1 : recallFinal)),
+      runRecall: vi.fn(async () => {
+        recallCount += 1;
+        return recallCount === 1 ? recall1 : recallCount === 2 ? recallBridge : recallFinal;
+      }),
       runOpenPointer: vi.fn(async () => ({}))
     });
 
     expect(nav.mapInvoked).toBe(true);
+    const matchesSpan = nav.distilledPassages.filter((p) => p.objectId === "sha256:dual-span-root");
+    expect(matchesSpan).toHaveLength(2);
+    expect(matchesSpan.map((p) => p.sourceRank)).toEqual([5, 5]);
     const allTexts = nav.distilledPassages.map((p) => p.content);
     expect(allTexts.some((t) => t.includes("Annex #A1"))).toBe(true);
     expect(allTexts.some((t) => t.includes("keycode #K92"))).toBe(true);
