@@ -85,6 +85,7 @@ export interface QaQuestionInput {
   readonly calculation?: QaAnswerContextExtras["calculation"];
   readonly pinnedExcerpts?: readonly string[];
   readonly alreadyConverged?: boolean;
+  readonly onReaderAnswered?: (info: { readonly calculationDisclosed: boolean }) => void;
 }
 
 export interface QaQuestionVerdict {
@@ -100,6 +101,7 @@ export interface QaQuestionVerdict {
   readonly contextChars: number;
   readonly contextExposure: readonly QaContextExposure[];
   readonly contextClipped: boolean;
+  readonly calculationDisclosed?: boolean;
 }
 
 export interface QaTypeTally {
@@ -303,7 +305,7 @@ export async function scoreQaQuestion(
     ...(input.alreadyConverged === undefined ? {} : { alreadyConverged: input.alreadyConverged }),
     questionDate: input.questionDate
   };
-  const { context, exposures, clipped } = await buildDistilledQaAnswerContext({
+  const { context, exposures, clipped, calculationDisclosed } = await buildDistilledQaAnswerContext({
     delivered: normalizedPassages,
     extras,
     question: input.question,
@@ -317,6 +319,7 @@ export async function scoreQaQuestion(
   });
   const rawModelReply = await chat(answerPrompt.system, answerPrompt.user);
   const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.question);
+  input.onReaderAnswered?.({ calculationDisclosed });
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,
     isAbstention: input.isAbstention,
@@ -336,7 +339,8 @@ export async function scoreQaQuestion(
     judgeVerdict,
     contextChars: context.length,
     contextExposure: exposures,
-    contextClipped: clipped
+    contextClipped: clipped,
+    calculationDisclosed
   };
 }
 

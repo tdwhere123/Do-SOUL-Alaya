@@ -6,14 +6,14 @@ import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.
 import { convergeQaCandidates, extractVerbatimTurnSlice, locateVerbatimQuoteSpan } from "../../../runs/qa/qa-chunked-reader.js";
 import {
   buildPostMergePinnedExcerpts,
-  collectUnopenedDirectoryMenu,
   compactPostMapDistilledPassages,
   MAX_DISTILLED_UNION_CHARS,
   MAX_DISTILLED_UNION_PASSAGES,
   mergeTopAnchorsWithMapHits
 } from "../../../runs/qa/qa-navigator-pack.js";
-import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
-import { buildTaskEvidenceProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
+import { adaptCoordinatesForQuery, runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
+import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
+import { buildTaskEvidenceProposals, mergeObservationProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 
 describe("qa-public-navigator", () => {
   it("executes 2-call public coordinate + span-proposal navigation using hybrid passage recall and full open_pointer", async () => {
@@ -239,9 +239,9 @@ describe("qa-public-navigator", () => {
         });
       }
       const ptrLine = user.split("\n").find((l) => l.includes("Full opened turn")) ?? "[C01]";
-      const ptrRef = /^\[(C\d+)\]/u.exec(ptrLine)?.[1] ?? "C01";
+      const ptrRef = /^\[(C\d+)(?:\s*\|[^\]]*)?\]/u.exec(ptrLine)?.[1] ?? "C01";
       const adjLine = user.split("\n").find((l) => l.includes("Melanie: Caroline moving")) ?? "[C02]";
-      const adjRef = /^\[(C\d+)\]/u.exec(adjLine)?.[1] ?? "C02";
+      const adjRef = /^\[(C\d+)(?:\s*\|[^\]]*)?\]/u.exec(adjLine)?.[1] ?? "C02";
       return JSON.stringify({
         observations: [
           { ref: ptrRef, subject_match: "true", category_match: "true", realization_state: "realized_historical", entity_slug: "sweden" },
@@ -270,11 +270,11 @@ describe("qa-public-navigator", () => {
     expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({ response_view: "full", include_issued_spans: true }));
     const recallArgs = runRecall.mock.calls.map(([args]) => args as Record<string, unknown>);
     expect(recallArgs.filter((c) => c.task_evidence === undefined).every((c) =>
-      c.response_view === "full" && c.max_results === 24 && c.include_issued_spans === true
+      c.response_view === "passage" && c.max_results === 24 && c.include_issued_spans === true
     )).toBe(true);
     const expectedCoords = {
       question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] },
-      evidence_conditions: [{ statement: "Caroline named her home country", speaker: "user", anchors: ["home country"] }],
+      evidence_conditions: [{ statement: "Caroline named her home country", speaker: "user", anchors: [] }],
       evidence_relation: "derived"
     };
     const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
@@ -342,7 +342,7 @@ describe("qa-public-navigator", () => {
     });
 
     expect(recallCalls.every((c) => c.query_coordinates === undefined)).toBe(true);
-    expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "full")).toBe(true);
+    expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "passage")).toBe(true);
     expect(recallCalls.some((c) => c.response_view === "passage" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
     expect(nav.mapInvoked).toBe(false);
     expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(9);
@@ -1229,7 +1229,7 @@ describe("qa-public-navigator", () => {
     for (const c of recallCalls.filter((x) => x.query !== "When is my Atlas deadline?")) {
       expect(c.query_coordinates).toEqual({
         question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-15" }] },
-        evidence_conditions: [{ statement: "User named work title", speaker: "user", anchors: ["title"] }],
+        evidence_conditions: [{ statement: "User named work title", speaker: "user", anchors: [] }],
         evidence_relation: "derived"
       });
     }
@@ -1483,7 +1483,7 @@ describe("qa-public-navigator", () => {
       }
       if (user.includes("Candidate spans:")) {
         call2System = system;
-        return JSON.stringify({ directory_refs: ["D01"], followup_queries: [], observations: [] });
+        return JSON.stringify({ directory_refs: user.includes("Ceramic studio pottery kiln") ? ["D01"] : [], followup_queries: [], observations: [] });
       }
       throw new Error("Map should NOT be called when totalPackedChars <= 22_000 even with 18+ passages");
     });
@@ -1538,7 +1538,7 @@ describe("qa-public-navigator", () => {
         return JSON.stringify({ question_time_intervals: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
       }
       call2Prompt = user;
-      const ref = /^\[(C\d+)\]/mu.exec(user)?.[1] ?? "C01";
+      const ref = /^\[(C\d+)(?:\s*\|[^\]]*)?\]/mu.exec(user)?.[1] ?? "C01";
       return JSON.stringify({
         directory_refs: [], followup_queries: [],
         observations: [{ ref, subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "estuary" }]
@@ -1550,7 +1550,7 @@ describe("qa-public-navigator", () => {
       index: { entries: [{ label: "R01" }] },
       results: [{
         target: {
-          kind: "source_evidence", root_kind: "dialogue_turn", root_id: "sha256:full-turn-1",
+          kind: "source_evidence", root_kind: "source_record", root_id: "sha256:full-turn-1",
           source_version: "v1", content_digest: digestA,
           span: { content_start: 0, content_end: longPreview.length, content_complete: true }
         },
@@ -1566,7 +1566,7 @@ describe("qa-public-navigator", () => {
       question: "What draft article did I submit about estuary acoustics?",
       questionDate: "2023-06-12T00:00:00.000Z", chat, runRecall, runOpenPointer
     });
-    expect(call2Prompt).toContain("[C01]");
+    expect(call2Prompt).toMatch(/\[C01(?:\s*\|[^\]]*)?\]/u);
     expect(call2Prompt).toContain("estuary acoustics");
     expect(nav.taskEvidence.observation_proposals).toHaveLength(1);
     expect(nav.taskEvidence.observation_proposals?.[0]?.mention_span_id).toBe("sp_4444555566667777_S1");
@@ -1656,7 +1656,7 @@ describe("qa-public-navigator", () => {
           return JSON.stringify({
             directory_refs: [], followup_queries: [],
             observations: [
-              { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "tuesday", effective_date: "2023-06-06", measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" }, state_value: "Boston", supersedes_ref: "C04" },
+              { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "tuesday", effective_date: "2023-06-06", time_quote: "Tuesday", measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" }, state_value: "Boston", supersedes_ref: "C04" },
               { ref: "C02", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "Tuesday", effective_date: "2023-02-29", measure: { value: 5, unit: "km", kind: "extensive" }, state_value: "" },
               { ref: "C03", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "Sat", effective_date: "2023-06-10", measure: { value: 2, unit: "km", kind: "extensive" } },
               { ref: "C04", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "seattle", weekday: "", effective_date: "2023-06-11", state_value: "Seattle", supersedes_ref: "C01" },
@@ -1678,8 +1678,9 @@ describe("qa-public-navigator", () => {
     expect(props[0]).toMatchObject({
       observation_id: "prop-1", canonical_key: "2", effective_at_iso: "2023-06-06T00:00:00.000Z",
       measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" },
-      state_value: "Boston", bindings: { weekday: "2", state_key: "run_dist" }, supersedes_observation_id: "prop-4"
+      state_value: "Boston", bindings: { weekday: "2", state_key: "run_dist" }
     });
+    expect(props[0]?.supersedes_observation_id).toBeUndefined();
     expect(props[1]?.effective_at_iso).toBeUndefined();
     expect(props[1]?.canonical_key).toBe("2");
     expect(props[1]?.bindings).toEqual({ weekday: "2" });
@@ -1881,5 +1882,340 @@ describe("qa-public-navigator", () => {
     const allTexts = nav.distilledPassages.map((p) => p.content);
     expect(allTexts.some((t) => t.includes("Annex #A1"))).toBe(true);
     expect(allTexts.some((t) => t.includes("keycode #K92"))).toBe(true);
+  });
+
+  it("retains <=2 numeric/date sibling spans per hit slice with recordedAt/speaker and scales menu to 32 entries", () => {
+    const digest = `sha256:${"f".repeat(64)}`;
+    const sliceSpans = [
+      { span_id: "sp_1111222233334444_S1", kind: "sentence", text: "User: Caroline: My adoption paperwork moved forward." },
+      { span_id: "sp_1111222233334444_S2", kind: "sentence", text: "The agency interview is scheduled for February 1st." },
+      { span_id: "sp_1111222233334444_S3", kind: "sentence", text: "Total processing fee was $450." },
+      { span_id: "sp_1111222233334444_S4", kind: "sentence", text: "Third numeric note 999 should cap at 2 siblings." },
+      { span_id: "sp_1111222233334444_S5", kind: "sentence", text: "Unrelated text without digits or focus tokens." }
+    ];
+    const extraItems = Array.from({ length: 32 }, (_, idx) => ({
+      kind: "source_passage", rank: idx + 2, label: `R${String(idx + 2).padStart(2, "0")}`,
+      source_time: { kind: "known", at: "2023-05-12T08:00:00.000Z" }, payload_available: true,
+      fragments: [{
+        start_byte: 0, end_byte: 40, text: `User: Adoption update item ${idx + 2}`,
+        issued_spans: [{ span_id: `sp_${String(idx + 2).padStart(16, "0")}_S1`, kind: "sentence", text: `User: Adoption update item ${idx + 2}` }]
+      }]
+    }));
+    const recall = {
+      delivery_id: "del-sib",
+      items: [
+        {
+          kind: "source_passage", rank: 1, label: "R01",
+          source_time: { kind: "known", at: "2023-01-20T14:30:00.000Z" }, payload_available: true,
+          target: { kind: "source_evidence", root_kind: "dialogue_turn", root_id: "sha256:sib-1", source_version: "v1", content_digest: digest },
+          fragments: [{ start_byte: 0, end_byte: 180, text: sliceSpans.map((s) => s.text).join(" "), issued_spans: sliceSpans }]
+        },
+        ...extraItems
+      ]
+    };
+    const menu = collectCandidateSpanMenu([recall], [], surfaceTokenSet("adoption paperwork"));
+    expect(menu).toHaveLength(32);
+    expect(menu.some((m) => m.text.includes("February 1st") && m.recordedAt === "2023-01-20T14:30:00.000Z" && m.speaker === "Caroline")).toBe(true);
+    expect(menu.some((m) => m.text.includes("$450"))).toBe(true);
+    expect(menu.some((m) => m.text.includes("Third numeric note 999"))).toBe(false);
+    expect(menu.some((m) => m.text.includes("Unrelated text without digits"))).toBe(false);
+  });
+
+  it("supports multi-operand same-span proposals, time_quote/value_quote gating, and questionDate stripping", async () => {
+    const spanText = "User: Caroline: Adopted two dogs named Bailey and Oliver on February 1st for $300.";
+    const menu = [{
+      ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: spanText.length,
+      deliveryId: "del-1", label: "R01", text: spanText, recordedAt: "2023-02-01T09:15:00.000Z", speaker: "Caroline"
+    }, {
+      ref: "C02", spanId: "sp_2222333344445555_S1", startByte: 0, endByte: 42,
+      deliveryId: "del-1", label: "R02", text: "User: Attends yoga on Tuesday and Thursday.", recordedAt: "2023-03-01T10:00:00.000Z", speaker: "User"
+    }];
+    let call2User = "";
+    const built = await buildTaskEvidenceProposals({
+      question: "What pets did Caroline adopt and what days is yoga?",
+      questionDate: "2023-12-01",
+      objective: { kind: "enumerate" },
+      identitySort: { kind: "recurrence_slot", projection: "weekday" },
+      premiseGoals: [{ goal_id: "g1", join_vars: ["referent"] }, { goal_id: "g2", join_vars: ["referent"] }],
+      premiseDescriptions: ["adopted dog", "paid fee"],
+      priorQueries: [],
+      menu,
+      dirMenu: [],
+      chat: async (_sys, user) => {
+        call2User = user;
+        return JSON.stringify({
+          observations: [
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "bailey", effective_date: "2023-02-01", time_quote: "February 1st", measure: { value: 300, unit: "USD", kind: "extensive" }, value_quote: "$300", goal_ids: ["g1", "g2"] },
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "oliver", effective_date: "2023-12-01", time_quote: "not in span", measure: { value: 999, unit: "USD", kind: "extensive" }, value_quote: "300" },
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "partial_split", measure: { value: 30, unit: "USD", kind: "extensive" }, value_quote: "30" },
+            { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "no_measure", value_quote: "adopted" },
+            { ref: "C02", subject_match: "true", category_match: "true", weekdays: ["Tuesday", "Thursday", "Tuesday"] }
+          ]
+        });
+      }
+    });
+    expect(call2User).toContain("recorded=2023-02-01T09:15:00.000Z (2023-02-01 Wed) | speaker=Caroline");
+    expect(call2User).toContain("[Premise goals]\ng1: adopted dog\ng2: paid fee");
+    const props = built.request.observation_proposals ?? [];
+    expect(props).toHaveLength(6);
+    expect(props[0]).toMatchObject({
+      observation_id: "prop-1", canonical_key: "bailey", value_quote: "$300",
+      measure: { value: 300, unit: "USD", kind: "extensive" },
+      temporal_reading: { kind: "interval", start_iso: "2023-02-01T00:00:00.000Z", end_iso: "2023-02-01T23:59:59.999Z", time_span_id: "sp_1111222233334444_S1", caller_time_quote: "February 1st" },
+      effective_at_iso: "2023-02-01T00:00:00.000Z",
+      goal_ids: ["g1", "g2"],
+      bindings: { referent: "bailey" }
+    });
+    // Hallucinated questionDate (2023-12-01 != recordedAt 2023-02-01), ungrounded measure (999 not in span), split-token 30 in 300, and value_quote on unmeasured observation are stripped
+    expect(props[1]?.canonical_key).toBe("oliver");
+    expect(props[1]?.effective_at_iso).toBeUndefined();
+    expect(props[1]?.temporal_reading).toEqual({ kind: "undated" });
+    expect(props[1]?.measure).toBeUndefined();
+    expect(props[1]?.value_quote).toBeUndefined();
+    expect(props[2]?.canonical_key).toBe("partial_split");
+    expect(props[2]?.measure).toBeUndefined();
+    expect(props[2]?.value_quote).toBeUndefined();
+    expect(props[3]?.canonical_key).toBe("no_measure");
+    expect(props[3]?.value_quote).toBeUndefined();
+    // Multi-weekday expansion deduplicates duplicate Tuesday
+    expect(props.slice(4).map((p) => p.canonical_key)).toEqual(["2", "4"]);
+  });
+
+  it("compiles full TaskContract (attributed_match, hypothetical, endpoint_delta, same_referent_join), adapts derived and non-derived coordinates, and runs open-before-ground ordering", async () => {
+    const digest = `sha256:${"c".repeat(64)}`;
+    const events: string[] = [];
+    const coords = {
+      evidence_conditions: [{ statement: "User discussed deadlines", speaker: "user" as const, anchors: ["conference", "deadline"] }],
+      evidence_relation: "derived" as const
+    };
+    expect(adaptCoordinatesForQuery(coords, "conference paper venue")).toEqual({
+      evidence_conditions: [{ statement: "User discussed deadlines", speaker: "user", anchors: ["conference"] }],
+      evidence_relation: "derived"
+    });
+    expect(adaptCoordinatesForQuery(coords, "unrelated bridge topic")?.evidence_conditions?.[0]?.anchors).toEqual([]);
+    const nonDerived = {
+      question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] },
+      evidence_conditions: [{ statement: "User discussed deadlines", speaker: "user" as const, anchors: ["conference", "deadline"] }]
+    };
+    expect(adaptCoordinatesForQuery(nonDerived, "unrelated bridge topic")).toEqual({
+      question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] }
+    });
+    expect(adaptCoordinatesForQuery({ evidence_conditions: nonDerived.evidence_conditions }, "unrelated bridge topic")).toBeUndefined();
+
+    const nav = await runPublicQaNavigation({
+      question: "How many days elapsed between submitting my paper and conference notification?",
+      questionDate: "2023-06-20T00:00:00.000Z",
+      chat: vi.fn(async (_sys, user) => {
+        if (user.includes("Directory lines:")) {
+          events.push("planner");
+          return JSON.stringify({
+            question_time_intervals: [],
+            evidence_conditions: [{ statement: "User submitted paper", speaker: "user", anchors: ["submitting", "conference", "invented"] }],
+            bridge_queries: ["paper submission venue"],
+            directory_labels: [],
+            objective_kind: "open_qa",
+            identity_sort: "event_instance",
+            subject_requirement: "attributed_match",
+            include_hypothetical: true,
+            premise_mode: "endpoint_delta",
+            premise_descriptions: ["paper submitted", "conference notification"]
+          });
+        }
+        if (user.includes("Candidate spans:")) {
+          events.push(`call2:${user.includes("Opened directory R21") ? "saw_dir" : "missed_dir"}`);
+          const refs = [...user.matchAll(/^\[(C\d+)[^\]]*\]/gmu)].map((m) => m[1]!);
+          return JSON.stringify({
+            observations: refs.map((ref, i) => ({
+              ref, subject_match: "true", category_match: "true", entity_slug: i === 0 ? "submit" : "notify",
+              goal_ids: [i === 0 ? "g1" : "g2"]
+            }))
+          });
+        }
+        return JSON.stringify({ hits: [] });
+      }),
+      runRecall: vi.fn(async (args) => {
+        if (args.task_evidence !== undefined) {
+          events.push("finalRecall");
+          return { response_view: "passage", delivery_id: "del-final", items: [] };
+        }
+        if (args.query === "paper submission venue") {
+          events.push("bridgeRecall");
+          return {
+            response_view: "passage", delivery_id: "del-br",
+            items: [],
+            directory: [{ label: "R21", date: "2023-05-01", line: "Conference paper notification submission log", in_pool: false }]
+          };
+        }
+        events.push("initialRecall");
+        return {
+          response_view: "passage", delivery_id: "del-init",
+          items: [{
+            kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-04-01T10:00:00.000Z" },
+            payload_available: true,
+            target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-1", source_version: "v1", content_digest: digest },
+            fragments: [{ start_byte: 0, end_byte: 30, text: "User: Submitted my paper today.", issued_spans: [{ span_id: "sp_1111222233334444_S1", kind: "sentence", text: "User: Submitted my paper today." }] }]
+          }]
+        };
+      }),
+      runOpenPointer: vi.fn(async (args) => {
+        events.push(`openPointer:${String(args.label)}`);
+        const text = "User: Opened directory R21 conference notification received.";
+        return {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:dir-r21", source_version: "v1", content_digest: digest },
+          content: {
+            content: text, span: { content_start: 0, content_end: text.length, content_complete: true },
+            issued_spans: [{ span_id: "sp_aaaabbbbccccdddd_S1", kind: "sentence", text }]
+          }
+        };
+      })
+    });
+
+    // Open-Before-Ground: R21 is opened BEFORE Call-2 runs
+    expect(events.indexOf("openPointer:R21")).toBeGreaterThan(-1);
+    expect(events.indexOf("openPointer:R21")).toBeLessThan(events.indexOf("call2:saw_dir"));
+    expect(nav.taskEvidence.contract.subject_requirement).toBe("attributed_match");
+    expect(nav.taskEvidence.contract.allowed_realization_states).toEqual(["realized_current", "realized_historical", "planned_or_hypothetical"]);
+    expect(nav.taskEvidence.contract.premise_goals).toEqual([
+      { goal_id: "g1", endpoint_order: 0, predicate: "paper submitted" },
+      { goal_id: "g2", endpoint_order: 1, predicate: "conference notification" }
+    ]);
+    expect(nav.taskEvidence.observation_proposals?.map((p) => p.goal_ids)).toEqual([["g1"], ["g2"]]);
+  });
+
+  it("enforces timeQuoteMatchesIsoDate, negative/distinct measure keys, multi-operand supersession, truncated merge cleanup, and initialDeliveryId directory resolution", async () => {
+    const digest = `sha256:${"f".repeat(64)}`;
+    const menu = [
+      { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 90, deliveryId: "del-1", label: "R01", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: May 30 shipment cost 30 dollars, May 30 also had 30 minutes walk and -5 C temp, bonus 1e3 pts yesterday." },
+      { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 55, deliveryId: "del-1", label: "R02", recordedAt: "2023-06-10T09:00:00.000Z", speaker: "User", text: "User: Updated 6/10 May 3 shipment status and CJK 6月10日 note." }
+    ];
+    const built = await buildTaskEvidenceProposals({
+      question: "Check dates and values",
+      questionDate: "2023-06-20",
+      objective: { kind: "open_qa" },
+      priorQueries: [],
+      menu,
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", entity_slug: "bad_cal", effective_date: "2023-06-09", time_quote: "May 30" },
+          { ref: "C01", entity_slug: "split_date", effective_date: "2023-05-03", time_quote: "May 3" },
+          { ref: "C01", entity_slug: "sameday_noquote", effective_date: "2023-06-10" },
+          { ref: "C01", entity_slug: "dur", measure: { value: 30, unit: "min", kind: "extensive", state_key: "dur" }, value_quote: "30 minutes" },
+          { ref: "C01", entity_slug: "cost", measure: { value: 30, unit: "USD", kind: "extensive", state_key: "cost" }, value_quote: "30 dollars" },
+          { ref: "C01", entity_slug: "temp", measure: { value: -5, unit: "C", kind: "intensive", state_key: "temp" }, value_quote: "-5 C" },
+          { ref: "C01", entity_slug: "sci", effective_date: "2023-06-09", time_quote: "yesterday", measure: { value: 1000, unit: "pts", kind: "extensive", state_key: "pts" }, value_quote: "1e3 pts" },
+          { ref: "C02", entity_slug: "cost", measure: { value: 3, unit: "USD", kind: "extensive", state_key: "cost" }, effective_date: "2023-06-10", time_quote: "6月10日", supersedes_ref: "C01" },
+          { ref: "C02", entity_slug: "ambig", effective_date: "2023-06-10", time_quote: "6/10", supersedes_ref: "C01" }
+        ]
+      })
+    });
+    const props = built.request.observation_proposals ?? [];
+    expect(props.find((p) => p.canonical_key === "bad_cal")?.effective_at_iso).toBeUndefined();
+    expect(props.find((p) => p.canonical_key === "split_date")?.effective_at_iso).toBeUndefined();
+    expect(props.find((p) => p.canonical_key === "sameday_noquote")?.effective_at_iso).toBeUndefined();
+    expect(props.find((p) => p.canonical_key === "dur")?.measure).toMatchObject({ value: 30, unit: "min" });
+    expect(props.find((p) => p.canonical_key === "temp")?.measure).toMatchObject({ value: -5, unit: "C" });
+    expect(props.find((p) => p.canonical_key === "sci")).toMatchObject({
+      effective_at_iso: "2023-06-09T00:00:00.000Z",
+      measure: { value: 1000, unit: "pts" },
+      value_quote: "1e3 pts"
+    });
+    const costC01 = props.find((p) => p.canonical_key === "cost" && p.measure?.value === 30);
+    const costC02 = props.find((p) => p.canonical_key === "cost" && p.measure?.value === 3);
+    expect(costC01).toBeDefined();
+    expect(costC02?.supersedes_observation_id).toBe(costC01?.observation_id);
+    expect(props.find((p) => p.canonical_key === "ambig")?.supersedes_observation_id).toBeUndefined();
+
+    // mergeObservationProposals strips stale supersedes_observation_id when target in second batch is truncated
+    const first = Array.from({ length: 15 }, (_, i) => ({
+      observation_id: `prop-${i + 1}`, delivery_id: "del-1", label: "R01", mention_span_id: "sp_1111222233334444_S1",
+      subject_match: "true" as const, category_match: "true" as const, realization_state: "realized_current" as const,
+      temporal_reading: { kind: "undated" as const }
+    }));
+    const second = [
+      { ...first[0]!, observation_id: "prop-1", supersedes_observation_id: "prop-2" },
+      { ...first[0]!, observation_id: "prop-2" }
+    ];
+    const merged = mergeObservationProposals(first, second);
+    expect(merged).toHaveLength(16);
+    expect(merged[15]!.supersedes_observation_id).toBeUndefined();
+
+    // initialDeliveryId binds plan.directoryLabels ("R21") to initialRecall's delivery_id even when bridge R21 appears earlier in preDirMenu
+    const openedDirs: string[] = [];
+    await runPublicQaNavigation({
+      question: "Find my studio update?",
+      questionDate: "2023-06-20T00:00:00.000Z",
+      chat: vi.fn(async (_sys, user) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({ question_time_intervals: [], bridge_queries: ["unrelated topic"], directory_labels: ["R21"], objective_kind: "open_qa", premise_mode: "same_referent_join", premise_descriptions: ["dup", "dup"] });
+        }
+        return JSON.stringify({ observations: [] });
+      }),
+      runRecall: vi.fn(async (args) => {
+        if (args.task_evidence !== undefined) return { response_view: "passage", delivery_id: "del-final", items: [] };
+        if (args.query === "unrelated topic") {
+          return { response_view: "passage", delivery_id: "del-bridge", items: [], directory: [{ label: "R21", date: "2023-05-01", line: "Bridge R21 decoy", in_pool: false }] };
+        }
+        return { response_view: "passage", delivery_id: "del-init", items: [], directory: [{ label: "R21", date: "2023-05-02", line: "Initial R21 clue", in_pool: false }] };
+      }),
+      runOpenPointer: vi.fn(async (args) => {
+        openedDirs.push(`${String(args.delivery_id)}:${String(args.label)}`);
+        return { object_kind: "source_evidence", target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:r21", source_version: "v1", content_digest: digest }, content: { content: "User: Opened R21.", span: { content_start: 0, content_end: 17, content_complete: true } } };
+      })
+    });
+    expect(openedDirs).toContain("del-init:R21");
+    expect(openedDirs).not.toContain("del-bridge:R21");
+
+    // Numeric + imprecise-week + unconditional state_key supersession alignment
+    const numMenu = [
+      { ref: "C01", spanId: "sp_5555666677778888_S1", startByte: 0, endByte: 95, deliveryId: "del-n", label: "R01", recordedAt: "2023-06-12T09:00:00.000Z", speaker: "User", text: "User: Last week on 2023-06-09 ran 5km in 5e-10s and Purchased 2 laptops; weight 70kg." },
+      { ref: "C02", spanId: "sp_9999000011112222_S1", startByte: 0, endByte: 40, deliveryId: "del-n", label: "R02", recordedAt: "2023-06-12T09:00:00.000Z", speaker: "User", text: "User: Last week temp 37 C." }
+    ];
+    const numBuilt = await buildTaskEvidenceProposals({
+      question: "Check measures", questionDate: "2023-06-20", objective: { kind: "open_qa" },
+      priorQueries: [], menu: numMenu, dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", entity_slug: "entity-a", measure: { value: 70, unit: "kg", kind: "intensive", state_key: "weight" }, value_quote: "70kg" },
+          { ref: "C01", entity_slug: "run", measure: { value: 5, unit: "km", kind: "extensive" }, value_quote: "5km" },
+          { ref: "C01", entity_slug: "zero_fail", measure: { value: 0, unit: "s", kind: "extensive" }, value_quote: "5e-10s" },
+          { ref: "C01", entity_slug: "neg_date_fail", measure: { value: -6, unit: "d", kind: "intensive" }, value_quote: "-06" },
+          { ref: "C01", entity_slug: "laptops_no_digit_vq", measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" }, value_quote: "Purchased" },
+          { ref: "C02", entity_slug: "entity-a", measure: { value: 37, unit: "C", kind: "intensive", state_key: "temperature" }, value_quote: "37 C", effective_date: "2023-06-08", time_quote: "Last week", supersedes_ref: "C01" }
+        ]
+      })
+    });
+    const numProps = numBuilt.request.observation_proposals ?? [];
+    expect(numProps.find((p) => p.canonical_key === "run")).toMatchObject({ measure: { value: 5, unit: "km" }, value_quote: "5km" });
+    expect(numProps.find((p) => p.canonical_key === "zero_fail")?.measure).toBeUndefined();
+    expect(numProps.find((p) => p.canonical_key === "neg_date_fail")?.measure).toBeUndefined();
+    expect(numProps.find((p) => p.canonical_key === "laptops_no_digit_vq")?.measure).toBeUndefined();
+    expect(numProps.find((p) => p.canonical_key === "laptops_no_digit_vq")?.value_quote).toBeUndefined();
+    const tempC02 = numProps.find((p) => p.measure?.state_key === "temperature");
+    expect(tempC02?.effective_at_iso).toBeUndefined();
+    expect(tempC02?.temporal_reading).toEqual({
+      kind: "interval", start_iso: "2023-05-30T00:00:00.000Z", end_iso: "2023-06-11T23:59:59.999Z",
+      time_span_id: "sp_9999000011112222_S1", caller_time_quote: "Last week"
+    });
+    // entity-a/temperature must NOT supersede entity-a/weight despite matching canonical_key
+    expect(tempC02?.supersedes_observation_id).toBeUndefined();
+
+    // Matching canonical_key + state_key supersession succeeds and stays acyclic on mutual supersedes_ref
+    const cycleBuilt = await buildTaskEvidenceProposals({
+      question: "Latest weight?", questionDate: "2023-06-20", objective: { kind: "latest" },
+      priorQueries: [], menu: [
+        { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 20, deliveryId: "del-n", label: "R01", text: "User: Weight 70kg." },
+        { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 20, deliveryId: "del-n", label: "R02", text: "User: Weight 68kg." }
+      ], dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", entity_slug: "entity-a", measure: { value: 70, unit: "kg", kind: "intensive", state_key: "weight" }, supersedes_ref: "C02" },
+          { ref: "C02", entity_slug: "entity-a", measure: { value: 68, unit: "kg", kind: "intensive", state_key: "weight" }, supersedes_ref: "C01" }
+        ]
+      })
+    });
+    expect(cycleBuilt.request.observation_proposals?.[0]?.supersedes_observation_id).toBe("prop-2");
+    expect(cycleBuilt.request.observation_proposals?.[1]?.supersedes_observation_id).toBeUndefined();
   });
 });

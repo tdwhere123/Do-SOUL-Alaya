@@ -1,14 +1,8 @@
-import { ftsSurfaceTokens, type SourceOpenTarget } from "@do-soul/alaya-protocol";
 import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
 import { extractVerbatimTurnSlice, formatPinnedExcerptLine, locateVerbatimQuoteSpan, type ConvergeQaMatchedQuote } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
-import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
-import { asPublicRecord, collectDirectoryRows } from "./qa-public-recall.js";
 import { compactLowerTierDistractors } from "./qa-session-passage-pack.js";
 
-const RECALL_LABEL_RE = /^R\d{2,4}$/u;
-const MAX_SPAN_MENU = 24;
-const MAX_DIRECTORY_MENU = 24;
 export const TOP_TIER_ANCHOR_PASSAGES = 2;
 export const MAX_DISTILLED_UNION_PASSAGES = 32;
 export const MAX_DISTILLED_UNION_CHARS = 26_000;
@@ -168,93 +162,6 @@ function boundQuotedCandidate(
   return registerBounded(cand, prependPrefix(narrowedBlock).slice(0, capForCand));
 }
 
-export interface CandidateSpanMenuEntry {
-  readonly ref: string; readonly text: string; readonly deliveryId?: string; readonly label?: string;
-  readonly sourceTarget?: SourceOpenTarget; readonly startByte: number; readonly endByte: number; readonly spanId: string;
-}
-
-export const surfaceTokenSet = (text: string): Set<string> =>
-  new Set(ftsSurfaceTokens(text.normalize("NFKC").toLowerCase()).map((tok) => tok.text).filter((tok) => tok.length >= 2));
-
-export function collectCandidateSpanMenu(
-  passageRecalls: readonly unknown[], pointerResponses: readonly unknown[], focusTokens: ReadonlySet<string>
-): CandidateSpanMenuEntry[] {
-  const scored: Array<CandidateSpanMenuEntry & { readonly score: number }> = [];
-  const seenSpanIds = new Set<string>();
-  const pushSpan = (entry: Omit<CandidateSpanMenuEntry, "ref">, kind: unknown): void => {
-    if (seenSpanIds.has(entry.spanId)) return;
-    const trimmed = entry.text.trim();
-    if (trimmed.length < 10 || trimmed.length > 420) return;
-    let overlap = 0;
-    for (const tok of surfaceTokenSet(trimmed)) if (focusTokens.has(tok)) overlap += 1;
-    if (overlap === 0) return;
-    const kindBonus = kind === "sentence" || kind === "clause" ? 2 : kind === "line" ? 1 : 0;
-    seenSpanIds.add(entry.spanId);
-    scored.push({ ...entry, ref: "", score: overlap * 3 + kindBonus });
-  };
-  for (const recall of passageRecalls) {
-    const rec = asPublicRecord(recall);
-    const deliveryId = typeof rec?.delivery_id === "string" ? rec.delivery_id : undefined;
-    if (deliveryId !== undefined && Array.isArray(rec?.items)) {
-      for (const rawItem of rec.items) {
-        const item = asPublicRecord(rawItem);
-        const label = typeof item?.label === "string" && RECALL_LABEL_RE.test(item.label) ? item.label : undefined;
-        if (label === undefined || !Array.isArray(item?.fragments)) continue;
-        for (const rawFrag of item.fragments) {
-          const frag = asPublicRecord(rawFrag);
-          if (typeof frag?.start_byte !== "number" || typeof frag?.end_byte !== "number" || !Array.isArray(frag.issued_spans)) continue;
-          for (const rawSpan of frag.issued_spans) {
-            const sp = asPublicRecord(rawSpan);
-            if (typeof sp?.span_id === "string" && typeof sp.text === "string") {
-              pushSpan({ deliveryId, label, startByte: frag.start_byte, endByte: frag.end_byte, spanId: sp.span_id, text: sp.text }, sp.kind);
-            }
-          }
-        }
-      }
-    }
-    if (Array.isArray(rec?.results)) {
-      const idxEntries = Array.isArray(asPublicRecord(rec.index)?.entries) ? (asPublicRecord(rec.index)!.entries as unknown[]) : [];
-      for (const [rowIdx, rawRow] of rec.results.entries()) {
-        const row = asPublicRecord(rawRow), target = asPublicRecord(row?.target), span = asPublicRecord(target?.span);
-        if (row?.payload_available === false || typeof span?.content_start !== "number" || typeof span?.content_end !== "number" || !Array.isArray(row?.issued_spans)) continue;
-        const idxEntry = asPublicRecord(idxEntries[rowIdx]);
-        const label = typeof row.label === "string" && RECALL_LABEL_RE.test(row.label) ? row.label
-          : typeof idxEntry?.label === "string" && RECALL_LABEL_RE.test(idxEntry.label) ? idxEntry.label : `R${String(rowIdx + 1).padStart(2, "0")}`;
-        const cleanTarget = deliveryId === undefined ? parseCleanSourceTarget(target) : undefined;
-        if (deliveryId === undefined && cleanTarget === undefined) continue;
-        for (const rawSpan of row.issued_spans) {
-          const sp = asPublicRecord(rawSpan);
-          if (typeof sp?.span_id !== "string" || typeof sp.text !== "string") continue;
-          if (deliveryId !== undefined) pushSpan({ deliveryId, label, startByte: span.content_start, endByte: span.content_end, spanId: sp.span_id, text: sp.text }, sp.kind);
-          else pushSpan({ sourceTarget: cleanTarget!, startByte: span.content_start, endByte: span.content_end, spanId: sp.span_id, text: sp.text }, sp.kind);
-        }
-      }
-    }
-  }
-  for (const ptr of pointerResponses) {
-    const rec = asPublicRecord(ptr);
-    const collectSlice = (rawTarget: unknown, rawSpan: unknown, rawIssued: unknown): void => {
-      const target = parseCleanSourceTarget(rawTarget), span = asPublicRecord(rawSpan);
-      if (target === undefined || typeof span?.content_start !== "number" || typeof span?.content_end !== "number" || !Array.isArray(rawIssued)) return;
-      for (const item of rawIssued) {
-        const sp = asPublicRecord(item);
-        if (typeof sp?.span_id === "string" && typeof sp.text === "string") {
-          pushSpan({ sourceTarget: target, startByte: span.content_start, endByte: span.content_end, spanId: sp.span_id, text: sp.text }, sp.kind);
-        }
-      }
-    };
-    const content = asPublicRecord(rec?.content);
-    collectSlice(rec?.target, content?.span, content?.issued_spans);
-    for (const rawAdj of Array.isArray(rec?.adjacent_context) ? rec.adjacent_context : []) {
-      const adj = asPublicRecord(rawAdj);
-      collectSlice(adj?.target, adj?.span, adj?.issued_spans);
-    }
-  }
-  return scored.sort((a, b) => b.score - a.score).slice(0, MAX_SPAN_MENU).map(({ score: _s, ...entry }, idx) => ({
-    ...entry, ref: `C${String(idx + 1).padStart(2, "0")}`
-  }));
-}
-
 /**
  * Keeps top-4 recall anchors first (`[Memory 1..4]`), then guarantees every Map-quoted
  * candidate, followed by remaining Map-converged candidates within the union budget.
@@ -325,52 +232,6 @@ export function mergeTopAnchorsWithMapHits(
     if (kept.has(cand) || isMatched(cand)) continue;
     const bounded = boundUnionCandidate(cand);
     if (out.length < MAX_DISTILLED_UNION_PASSAGES && chars + bounded.content.length <= MAX_DISTILLED_UNION_CHARS) addCandidate(cand, bounded);
-  }
-  return out;
-}
-
-export interface UnopenedDirectoryMenuEntry {
-  readonly ref: string; readonly deliveryId: string; readonly label: string; readonly date?: string; readonly line: string;
-}
-
-/** Collects up to 24 unique unopened out-of-pool directory lines round-robin across recall pages (`D01..D24`). */
-export function collectUnopenedDirectoryMenu(
-  recalls: readonly unknown[], openedSlotKeys: ReadonlySet<string>
-): readonly UnopenedDirectoryMenuEntry[] {
-  type RawMenuEntry = Omit<UnopenedDirectoryMenuEntry, "ref"> & { readonly stmtKey?: string };
-  const queues: RawMenuEntry[][] = [];
-  for (const recall of recalls) {
-    const rec = asPublicRecord(recall);
-    const deliveryId = typeof rec?.delivery_id === "string" && rec.delivery_id.length > 0 ? rec.delivery_id : undefined;
-    if (deliveryId === undefined) continue;
-    const items: RawMenuEntry[] = [];
-    for (const entry of collectDirectoryRows(recall)) {
-      const label = typeof entry.label === "string" && RECALL_LABEL_RE.test(entry.label) ? entry.label : undefined;
-      const line = typeof entry.line === "string" ? entry.line.trim() : "";
-      if (label === undefined || line.length === 0 || entry.in_pool === true) continue;
-      const date = typeof entry.date === "string" && entry.date.trim().length > 0 ? entry.date.trim().slice(0, 10) : undefined;
-      const rawIds = entry.statement_ids;
-      const stmtKey = Array.isArray(rawIds) && rawIds.length > 0 && rawIds.every((s): s is string => typeof s === "string" && s.length > 0)
-        ? [...rawIds].sort().join("\0") : undefined;
-      items.push({ deliveryId, label, ...(date === undefined ? {} : { date }), line, ...(stmtKey === undefined ? {} : { stmtKey }) });
-    }
-    if (items.length > 0) queues.push(items);
-  }
-  const seenSlots = new Set<string>(), seenStmts = new Set<string>(), out: UnopenedDirectoryMenuEntry[] = [], cursors = queues.map(() => 0);
-  while (out.length < MAX_DIRECTORY_MENU) {
-    let progressed = false;
-    for (let i = 0; i < queues.length && out.length < MAX_DIRECTORY_MENU; i += 1) {
-      const q = queues[i]!;
-      while (cursors[i]! < q.length) {
-        const { stmtKey, ...item } = q[cursors[i]!]!; cursors[i] = cursors[i]! + 1;
-        const slotKey = `${item.deliveryId}:${item.label}`;
-        if (openedSlotKeys.has(slotKey) || seenSlots.has(slotKey) || (stmtKey !== undefined && seenStmts.has(stmtKey))) continue;
-        seenSlots.add(slotKey); if (stmtKey !== undefined) seenStmts.add(stmtKey);
-        out.push({ ref: `D${String(out.length + 1).padStart(2, "0")}`, ...item });
-        progressed = true; break;
-      }
-    }
-    if (!progressed) break;
   }
   return out;
 }

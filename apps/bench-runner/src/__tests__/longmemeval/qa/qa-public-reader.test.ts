@@ -275,15 +275,43 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
       must_abstain: true,
       final_answer: "The provided memories do not contain this information for Melanie (only Caroline is attested)."
     }) + "\n```";
+    const hedgedAbstainedJson = JSON.stringify({
+      reasoning: "Not enough details",
+      must_abstain: true,
+      final_answer: "Memories lack specific details to answer who attended."
+    });
+    const emptyAbstainedJson = JSON.stringify({
+      reasoning: "Only Caroline is attested",
+      must_abstain: true,
+      final_answer: ""
+    });
+    const spanishAbstainedJson = JSON.stringify({
+      reasoning: "Solo hay datos de Caroline",
+      must_abstain: true,
+      final_answer: "Las memorias proporcionadas no contienen informacion suficiente."
+    });
+    const nonAsciiAbstainedJson = JSON.stringify({
+      reasoning: "Only Caroline is attested",
+      must_abstain: true,
+      final_answer: "提供的记忆中没有关于Melanie的信息。"
+    });
     expect(extractReaderFinalAnswer(answeredJson)).toBe("Blue suitcase");
     expect(extractReaderFinalAnswer(abstainedJson)).toBe(
       "The provided memories do not contain this information for Melanie (only Caroline is attested)."
     );
+    expect(extractReaderFinalAnswer(hedgedAbstainedJson)).toBe(
+      "Memories lack specific details to answer who attended."
+    );
+    expect(extractReaderFinalAnswer(spanishAbstainedJson)).toBe(
+      "Las memorias proporcionadas no contienen informacion suficiente."
+    );
+    expect(extractReaderFinalAnswer(nonAsciiAbstainedJson)).toBe("提供的记忆中没有关于Melanie的信息。");
     expect(extractReaderFinalAnswer("Plain text Paris")).toBe("Plain text Paris");
     expect(extractReaderFinalAnswer(JSON.stringify({ final_answer: "   " }))).toBe(JSON.stringify({ final_answer: "   " }));
     expect(extractReaderFinalAnswer(JSON.stringify({ answer: "Fallback answer" }))).toBe("Fallback answer");
 
-    const { chat } = fakeChat([abstainedJson, "yes"]);
+    const { chat } = fakeChat([emptyAbstainedJson, "yes"]);
+    const disclosedEvents: boolean[] = [];
     const verdict = await scoreQaQuestion(
       {
         questionId: "q-abs",
@@ -292,13 +320,17 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
         question: "Where did Melanie go?",
         questionDate: "2023/08/10",
         goldAnswer: "Only Caroline went.",
-        delivered: PASSAGES
+        delivered: PASSAGES,
+        calculation: { scope_status: "open", semantic_status: "partial_with_bounds", evidence_synthesis: { confirmed_component_count: 1 } },
+        onReaderAnswered: ({ calculationDisclosed }) => disclosedEvents.push(calculationDisclosed)
       },
       chat
     );
     expect(verdict.modelAnswer).toBe(
-      "The provided memories do not contain this information for Melanie (only Caroline is attested)."
+      "The provided memories do not contain enough information to answer this question."
     );
+    expect(verdict.calculationDisclosed).toBe(true);
+    expect(disclosedEvents).toEqual([true]);
     expect(verdict.correct).toBe(true);
 
     // must_abstain=true falls back cleanly when final_answer is empty or leaks internal JSON
@@ -385,9 +417,16 @@ describe("structured reader JSON extraction and abstention_guard suppression", (
     );
     expect(capped.context.length).toBeLessThanOrEqual(500);
     expect(capped.clipped).toBe(true);
+    expect(capped.calculationDisclosed).toBe(false);
     expect(capped.context).toContain("delta_days=7d_before_current");
     expect(capped.exposures).toHaveLength(2);
     expect(capped.exposures[1]!.includedContentChars).toBe(0);
+
+    const clippedCalc = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: { scope_status: "open", semantic_status: "partial_with_bounds", evidence_synthesis: { confirmed_component_count: 1 } },
+      maxChars: 12
+    });
+    expect(clippedCalc.calculationDisclosed).toBe(false);
   });
 });
 
@@ -1131,6 +1170,32 @@ describe("chunked map-reduce reader", () => {
       semantic_status: "partial_with_bounds"
     });
     expect(selectReaderCalculationDisclosure(closedRecall)).toEqual(closedRecall.task_delivery_receipt);
+
+    const splitJoinCtx = formatPublicRecallContext(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          confirmed_component_count: 2,
+          has_any_non_disqualified_evidence: true,
+          relational_join: {
+            goal_satisfaction: [
+              { goal_id: "g1", status: "witnessed", component_ids: ["C1"] },
+              { goal_id: "g2", status: "witnessed", component_ids: ["C2"] }
+            ],
+            joined_bindings: [],
+            partial_bindings: [
+              { goal_id: "g1", component_id: "C1", status: "witnessed", bindings: { referent: "book-a" } },
+              { goal_id: "g2", component_id: "C2", status: "witnessed", bindings: { referent: "book-b" } }
+            ],
+            goal_pair_day_delta: null
+          }
+        }
+      }
+    });
+    expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.joined_bindings=[]");
+    expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.partial_bindings=");
+    expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.goal_satisfaction=");
 
     expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(1_500);
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"reasoning":string,"must_abstain":boolean,"final_answer":string}');

@@ -203,11 +203,16 @@ function appendRelationalJoinLines(lines: string[], rawJoin: unknown): void {
   const rj = asRecord(rawJoin);
   if (rj === undefined) return;
   const joined = Array.isArray(rj.joined_bindings) ? rj.joined_bindings : [];
+  const partial = Array.isArray(rj.partial_bindings) ? rj.partial_bindings : [];
+  const sat = Array.isArray(rj.goal_satisfaction) ? rj.goal_satisfaction : [];
   const delta = typeof rj.goal_pair_day_delta === "number" && Number.isFinite(rj.goal_pair_day_delta) ? rj.goal_pair_day_delta : null;
   const range = Array.isArray(rj.goal_pair_day_range) ? rj.goal_pair_day_range : null;
-  if (joined.length === 0 && delta === null && range === null) return;
-  if (joined.length > 0) {
-    lines.push(`evidence_synthesis.relational_join.joined_bindings=${JSON.stringify(joined)}`);
+  if (joined.length === 0 && partial.length === 0 && delta === null && range === null) return;
+  if (joined.length > 0) lines.push(`evidence_synthesis.relational_join.joined_bindings=${JSON.stringify(joined)}`);
+  else if (partial.length > 0) {
+    lines.push("evidence_synthesis.relational_join.joined_bindings=[]");
+    lines.push(`evidence_synthesis.relational_join.partial_bindings=${JSON.stringify(partial.slice(0, 8))}`);
+    if (sat.length > 0) lines.push(`evidence_synthesis.relational_join.goal_satisfaction=${JSON.stringify(sat)}`);
   }
   if (delta !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_delta=${delta}`);
   if (range !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_range=${JSON.stringify(range)}`);
@@ -371,7 +376,8 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
   const filteredSuffixSection = appendSection(renderPinnedExcerpts(validPinnedExcerpts), renderMemberIndex(extras.memberIndex ?? []));
   const combined = appendSection(appendSection(prefixSection, text), filteredSuffixSection);
   const context = combined.slice(0, cap);
-  return { context, exposures, clipped: passagesClipped || combined.length > cap };
+  const calculationDisclosed = prefixSection.length > 0 && context.length >= prefixSection.length && context.startsWith("[Public calculation]");
+  return { context, exposures, clipped: passagesClipped || combined.length > cap, calculationDisclosed };
 }
 
 export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[]): string {

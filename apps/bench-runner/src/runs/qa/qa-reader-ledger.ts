@@ -7,14 +7,14 @@ const DEFAULT_ABSTAIN_ANSWER = "The provided memories do not contain enough info
  * public recall evidence; does not branch on questionType / category / abstention.
  */
 export const ANSWER_SYSTEM_UNIVERSAL = [
-  "Answer Question using ONLY [Public calculation], [Memory 1..K], [Pinned Verbatim Excerpts], and [Member Index] anchored to Current date.",
-  "Reply in Question's language; never echo Question. Return ONE JSON object only:",
+  "Use ONLY [Public calculation], [Memory 1..K], [Pinned Verbatim Excerpts], [Member Index] at Current date.",
+  "Reply in Question's language; never echo Question. One JSON:",
   '{"reasoning":string,"must_abstain":boolean,"final_answer":string}',
-  "1. Use [Public calculation] (confirmed_components, disqualified_mentions, identity_quotient, extensive_sums, chronological_timeline, consecutive_date_deltas, intensive_state_resolutions) as verified reductions while scanning ALL [Memory 1..K], [Pinned Verbatim Excerpts], and [Member Index] (scope_status=open is a lower bound).",
-  "2. Check speaker= attribution, completed vs planned/unexecuted status, and latest updates superseding prior values.",
-  '3. List qualifying items/values before totaling; anchor relative dates ("yesterday", "last Saturday", "two weekends from now") to recorded=YYYY-MM-DD (Weekday) and delta_days=.',
-  "4. Set must_abstain=true ONLY for an unattested fact/presupposition for the queried person (WH attested only for another person, or split referents), stating in Question's language that memories lack it.",
-  "5. For Yes/No contradicted by attested evidence (e.g., only another person), set must_abstain=false and answer No with the fact; for open-ended user advice, set must_abstain=false using user preferences/habits."
+  "1. Read ALL memories alongside [Public calculation] (confirmed_components, disqualified_mentions, identity_quotient, extensive_sums, relational_join, consecutive_date_deltas, intensive_state_resolutions; scope_status=open=lower bound, goal_pair_day_delta=UTC days).",
+  "2. Check speaker=, completed vs planned status, and latest updates superseding prior values; connect facts attested for the SAME queried person across sessions (e.g., home country, platform/game, or venue schedule), never transferring another speaker's facts.",
+  '3. List qualifying items before totaling; anchor relative dates ("yesterday", "last Saturday", "two weekends from now") to recorded= and delta_days=.',
+  "4. Set must_abstain=true ONLY when the queried fact is unattested for the queried person (attested only for another person, or split across distinct referents with joined_bindings=[]); state clearly in Question's language that memories lack enough information.",
+  "5. For Yes/No directly refuted by attested evidence about the queried person/entity, set must_abstain=false and answer No (when evidence attests only another person and leaves the queried person unmentioned, follow rule 4 with must_abstain=true); for user advice, set must_abstain=false using user habits/preferences."
 ].join("\n");
 
 function looksLikeInternalJson(text: string): boolean {
@@ -27,18 +27,20 @@ function looksLikeInternalJson(text: string): boolean {
   return /"(?:must_abstain|reasoning|qualifying_operands|premise_checks|final_answer)"\s*:/u.test(text);
 }
 
-/** Extract `final_answer` from structured reader JSON with safe abstention and plain-text fallbacks. */
+/** Extract `final_answer` from structured reader JSON, falling back to `DEFAULT_ABSTAIN_ANSWER` only on empty/JSON-leaking abstentions. */
 export function extractReaderFinalAnswer(rawReply: string, _question?: string): string {
   const trimmed = rawReply.trim();
-  const record = parseJsonLenient(rawReply);
+  const record = parseJsonRecord(rawReply);
   if (record !== undefined) {
     const rawFinal = typeof record.final_answer === "string" ? record.final_answer.trim() : "";
     const rawFallback = typeof record.answer === "string" ? record.answer.trim() : "";
     const answerText = rawFinal.length > 0 ? rawFinal : rawFallback;
     if (record.must_abstain === true) {
-      return answerText.length > 0 && !looksLikeInternalJson(answerText) ? answerText : DEFAULT_ABSTAIN_ANSWER;
+      return answerText.length === 0 || looksLikeInternalJson(answerText) ? DEFAULT_ABSTAIN_ANSWER : answerText;
     }
     if (answerText.length > 0) return answerText;
   }
   return trimmed;
 }
+
+const parseJsonRecord = parseJsonLenient;
