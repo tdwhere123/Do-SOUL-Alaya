@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import {
+  admitGroundedObservations, bindCallerTaskEvidence, issueHostSpanCatalog, reduceTaskEvidence
+} from "@do-soul/alaya-core";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import { convergeQaCandidates, extractVerbatimTurnSlice, locateVerbatimQuoteSpan } from "../../../runs/qa/qa-chunked-reader.js";
 import {
@@ -10,6 +13,7 @@ import {
   mergeTopAnchorsWithMapHits
 } from "../../../runs/qa/qa-navigator-pack.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
+import { buildTaskEvidenceProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 
 describe("qa-public-navigator", () => {
   it("executes 2-call public coordinate + span-proposal navigation using hybrid passage recall and full open_pointer", async () => {
@@ -268,16 +272,18 @@ describe("qa-public-navigator", () => {
     expect(recallArgs.filter((c) => c.task_evidence === undefined).every((c) =>
       c.response_view === "full" && c.max_results === 24 && c.include_issued_spans === true
     )).toBe(true);
+    const expectedCoords = {
+      question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] },
+      evidence_conditions: [{ statement: "Caroline named her home country", speaker: "user", anchors: ["home country"] }],
+      evidence_relation: "derived"
+    };
     const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
-    expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeUndefined();
-    expect((bridgeArgs?.query_coordinates as Record<string, unknown> | undefined)?.question_time).toEqual({
-      intervals: [{ start: "2023-06-01", end: "2023-06-30" }]
-    });
+    expect(bridgeArgs?.query_coordinates).toEqual(expectedCoords);
     expect(recallArgs.filter((c) => c.task_evidence !== undefined)).toEqual([
       expect.objectContaining({
-        response_view: "full",
+        response_view: "passage",
         max_results: 20,
-        query_coordinates: { question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-30" }] } },
+        query_coordinates: expectedCoords,
         task_evidence: expect.objectContaining({ max_observation_steps: 4 })
       })
     ]);
@@ -337,7 +343,7 @@ describe("qa-public-navigator", () => {
 
     expect(recallCalls.every((c) => c.query_coordinates === undefined)).toBe(true);
     expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "full")).toBe(true);
-    expect(recallCalls.some((c) => c.response_view === "full" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
+    expect(recallCalls.some((c) => c.response_view === "passage" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
     expect(nav.mapInvoked).toBe(false);
     expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(9);
     expect(nav.distilledPassages.length).toBeLessThanOrEqual(12);
@@ -1221,7 +1227,11 @@ describe("qa-public-navigator", () => {
       "Atlas venue city"
     ]);
     for (const c of recallCalls.filter((x) => x.query !== "When is my Atlas deadline?")) {
-      expect((c.query_coordinates as Record<string, unknown> | undefined)?.evidence_conditions).toBeUndefined();
+      expect(c.query_coordinates).toEqual({
+        question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-15" }] },
+        evidence_conditions: [{ statement: "User named work title", speaker: "user", anchors: ["title"] }],
+        evidence_relation: "derived"
+      });
     }
     expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({
       delivery_id: "del-f1",
@@ -1456,7 +1466,7 @@ describe("qa-public-navigator", () => {
     ]);
   });
 
-  it("uses directory-first Call-2 schema, deterministically fills >=2-overlap D<m> refs, and skips Map when totalPackedChars <= 22_000", async () => {
+  it("uses directory-first Call-2 schema, deterministically fills >=2-overlap D<m> refs, and skips Map when <=24 passages and <=12_000 chars", async () => {
     const digestA = `sha256:${"a".repeat(64)}`;
     let call2System = "";
     const openedDirs: string[] = [];
@@ -1492,7 +1502,7 @@ describe("qa-public-navigator", () => {
       }
       return {
         response_view: "full", delivery_id: args.task_evidence ? "del-final-e" : "del-wave-e",
-        items: Array.from({ length: 18 }, (_, i) => makeSmallItem(i + 1, `User: Ceramic pottery kiln glaze note #${i + 1}.`)),
+        items: Array.from({ length: 12 }, (_, i) => makeSmallItem(i + 1, `User: Ceramic pottery kiln glaze note #${i + 1}.`)),
         directory: []
       };
     });
@@ -1514,7 +1524,8 @@ describe("qa-public-navigator", () => {
     expect(openedDirs).toEqual(["R21", "R24", "R22"]);
     expect(openedDirs).not.toContain("R23");
     expect(nav.mapInvoked).toBe(false);
-    expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(18);
+    expect(nav.distilledPassages.length).toBeGreaterThanOrEqual(12);
+    expect(nav.distilledPassages.length).toBeLessThanOrEqual(24);
   });
 
   it("collects issued_spans from response_view=full results[] wire envelopes without items and emits observation_proposals", async () => {
@@ -1562,13 +1573,13 @@ describe("qa-public-navigator", () => {
     expect(runOpenPointer).not.toHaveBeenCalled();
   });
 
-  it("keeps lower-tier 1100-char Assistant turns 100% verbatim in ~20000-char non-lossy packs without Map", async () => {
+  it("keeps lower-tier 1100-char Assistant turns 100% verbatim in <=12_000-char non-lossy packs without Map", async () => {
     const digestA = `sha256:${"a".repeat(64)}`;
     const asst1100 = `Assistant: ${"Exact ceramic kiln firing schedule notes and cone temperatures. ".repeat(18)}`.slice(0, 1_100);
     expect(asst1100.length).toBe(1_100);
     const fillerRow = (idx: number, body: string) => ({
       target: {
-        kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:pack20k-${idx}`,
+        kind: "source_evidence", root_kind: "dialogue_turn", root_id: `sha256:pack12k-${idx}`,
         source_version: "v1", content_digest: digestA,
         span: { content_start: 0, content_end: body.length, content_complete: true }
       },
@@ -1579,8 +1590,8 @@ describe("qa-public-navigator", () => {
       payload_available: true,
       issued_spans: []
     });
-    // 17 rows * ~1150 chars = ~19,600 chars total (<= 22_000, > 18_000)
-    const rows = Array.from({ length: 17 }, (_, i) =>
+    // 10 rows * ~1150 chars = ~11,500 chars total (<= 12_000)
+    const rows = Array.from({ length: 10 }, (_, i) =>
       fillerRow(i + 1, i === 6 ? `User: Kiln turn ${i + 1}.\n${asst1100}` : `User: Daily journal entry #${i + 1}.\n${"U".repeat(1_110)}`)
     );
     const nav = await runPublicQaNavigation({
@@ -1593,19 +1604,145 @@ describe("qa-public-navigator", () => {
         if (user.includes("Candidate spans:")) {
           return JSON.stringify({ directory_refs: [], followup_queries: [], observations: [] });
         }
-        throw new Error("Map should NOT run when totalPackedChars <= 22_000");
+        throw new Error("Map should NOT run when <= 24 passages and totalPackedChars <= 12_000");
       }),
-      runRecall: vi.fn(async () => ({ response_view: "full", delivery_id: "del-20k", results: rows, directory: [] })),
+      runRecall: vi.fn(async () => ({ response_view: "full", delivery_id: "del-12k", results: rows, directory: [] })),
       runOpenPointer: vi.fn(async () => ({}))
     });
     expect(nav.mapInvoked).toBe(false);
     const totalChars = nav.distilledPassages.reduce((s, p) => s + p.content.length, 0);
-    expect(totalChars).toBeGreaterThan(18_000);
-    expect(totalChars).toBeLessThanOrEqual(22_000);
-    const rank7 = nav.distilledPassages.find((p) => p.objectId === "sha256:pack20k-7");
+    expect(totalChars).toBeGreaterThan(10_000);
+    expect(totalChars).toBeLessThanOrEqual(12_000);
+    const rank7 = nav.distilledPassages.find((p) => p.objectId === "sha256:pack12k-7");
     expect(rank7).toBeDefined();
     expect(rank7!.content).toContain(asst1100);
     expect(rank7!.content).not.toContain("[...]");
+  });
+
+  it("maps ISO weekdays 1..7 and identitySort bindings cleanly without client-forged edges, and round-trips through Core reduceTaskEvidence", async () => {
+    const digest = `sha256:${"e".repeat(64)}`;
+    const sliceText = [
+      "User: Workout run 5 km Tuesday, city Boston.",
+      "User: Workout run 5 km tuesday morning.",
+      "User: Workout swim 2 km Sat evening.",
+      "User: Workout update moved city to Seattle.",
+      "User: Planned workout marathon run next month."
+    ].join("\n");
+    const catalog = issueHostSpanCatalog({
+      workspace_id: "ws-test", root_id: "sha256:typed-root", source_version: "v1", content_digest: digest,
+      start_byte: 0, end_byte: Buffer.byteLength(sliceText, "utf8"), text: sliceText, recorded_at: "2023-06-05T10:00:00.000Z"
+    });
+    const issued = catalog.spans.filter((s) => s.kind === "line");
+    expect(issued).toHaveLength(5);
+    const items = issued.map((sp, idx) => ({
+      kind: "source_passage", rank: idx + 1, label: `R${String(idx + 1).padStart(2, "0")}`,
+      source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" }, payload_available: true,
+      target: { kind: "source_evidence", root_kind: "dialogue_turn", root_id: "sha256:typed-root", source_version: "v1", content_digest: digest },
+      fragments: [{ start_byte: 0, end_byte: Buffer.byteLength(sliceText, "utf8"), text: sp.text, issued_spans: [{ span_id: sp.span_id, kind: sp.kind, text: sp.text }] }]
+    }));
+    const recallCalls: Record<string, unknown>[] = [];
+    const nav = await runPublicQaNavigation({
+      question: "How many workout days and distance did I run?",
+      questionDate: "2023-06-15T00:00:00.000Z",
+      chat: vi.fn(async (_sys: string, user: string) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({
+            question_time_intervals: [],
+            evidence_conditions: [{ statement: "User logged workouts", speaker: "user", anchors: ["Tuesday", "km"] }],
+            bridge_queries: [], directory_labels: [], objective_kind: "exact_count", identity_sort: "weekday_slot"
+          });
+        }
+        if (user.includes("Candidate spans:")) {
+          return JSON.stringify({
+            directory_refs: [], followup_queries: [],
+            observations: [
+              { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "tuesday", effective_date: "2023-06-06", measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" }, state_value: "Boston", supersedes_ref: "C04" },
+              { ref: "C02", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "Tuesday", effective_date: "2023-02-29", measure: { value: 5, unit: "km", kind: "extensive" }, state_value: "" },
+              { ref: "C03", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "", weekday: "Sat", effective_date: "2023-06-10", measure: { value: 2, unit: "km", kind: "extensive" } },
+              { ref: "C04", subject_match: "true", category_match: "true", realization_state: "realized_current", entity_slug: "seattle", weekday: "", effective_date: "2023-06-11", state_value: "Seattle", supersedes_ref: "C01" },
+              { ref: "C05", subject_match: "true", category_match: "true", realization_state: "planned_or_hypothetical", entity_slug: "marathon" }
+            ]
+          });
+        }
+        return JSON.stringify({ hits: [] });
+      }),
+      runRecall: vi.fn(async (args: Record<string, unknown>) => {
+        recallCalls.push(args);
+        return { response_view: args.response_view ?? "passage", delivery_id: args.task_evidence ? "del-final" : "del-init", items, directory: [] };
+      }),
+      runOpenPointer: vi.fn(async () => ({}))
+    });
+
+    const props = nav.taskEvidence.observation_proposals ?? [];
+    expect(props).toHaveLength(5);
+    expect(props[0]).toMatchObject({
+      observation_id: "prop-1", canonical_key: "2", effective_at_iso: "2023-06-06T00:00:00.000Z",
+      measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" },
+      state_value: "Boston", bindings: { weekday: "2", state_key: "run_dist" }, supersedes_observation_id: "prop-4"
+    });
+    expect(props[1]?.effective_at_iso).toBeUndefined();
+    expect(props[1]?.canonical_key).toBe("2");
+    expect(props[1]?.bindings).toEqual({ weekday: "2" });
+    expect(props[2]?.canonical_key).toBe("6");
+    expect(props[2]?.bindings).toEqual({ weekday: "6" });
+    expect(props[3]?.supersedes_observation_id).toBeUndefined();
+
+    // Never mints client-side structural_exact equality/difference edges from model slugs
+    expect(nav.taskEvidence.equality_proposals).toBeUndefined();
+    expect(nav.taskEvidence.difference_proposals).toBeUndefined();
+    expect(recallCalls.some((c) => c.response_view === "passage" && c.task_evidence !== undefined)).toBe(true);
+
+    // Round-trip weekday proposals (C01..C03) through Core admitGroundedObservations + reduceTaskEvidence
+    const taskRevision = nav.taskEvidence.contract.task_revision ?? "caller-task-1";
+    const weekdayBatch = admitGroundedObservations(catalog, props.slice(0, 3).map((p) => ({
+      observation_id: p.observation_id, task_revision: p.task_revision ?? taskRevision,
+      root_id: catalog.exposure.root_id, source_version: catalog.exposure.source_version,
+      content_digest: catalog.exposure.content_digest, mention_span_id: p.mention_span_id,
+      subject_match: p.subject_match, category_match: p.category_match, realization_state: p.realization_state,
+      temporal_reading: p.temporal_reading,
+      ...(p.canonical_key === undefined ? {} : { canonical_key: p.canonical_key }),
+      ...(p.bindings === undefined ? {} : { bindings: p.bindings }),
+      ...(p.effective_at_iso === undefined ? {} : { effective_at_iso: p.effective_at_iso }),
+      ...(p.measure === undefined ? {} : { measure: p.measure })
+    })));
+    const admittedObs = weekdayBatch.results.flatMap((r) => (r.status === "admitted" ? [r.observation] : []));
+    expect(admittedObs).toHaveLength(3);
+    const bound = bindCallerTaskEvidence({ mode: "select", contract: nav.taskEvidence.contract }, { queryText: "workout days", resolvedObservations: admittedObs });
+    const reduction = reduceTaskEvidence({ contract: bound.contract, observations: bound.observations, exposures: [catalog.exposure] });
+    expect(reduction.observed_count_bounds).toMatchObject({ min: 2, max: 2, bound_status: "exact_chromatic" });
+    expect(reduction.evidence_synthesis?.confirmed_component_count).toBe(3);
+    expect(reduction.evidence_synthesis?.identity_quotient).toEqual({
+      sort: "recurrence_slot",
+      observed_count_range: [2, 2],
+      witnessed: [{ key: "2", observation_ids: ["prop-1", "prop-2"] }, { key: "6", observation_ids: ["prop-3"] }]
+    });
+
+    // Verify event_instance & activity_slot identitySort bindings directly
+    const menuEntry = { ref: "C01", spanId: issued[0]!.span_id, startByte: 0, endByte: 10, deliveryId: "del-1", label: "R01", text: issued[0]!.text };
+    const eventBuilt = await buildTaskEvidenceProposals({
+      question: "Which trip?", questionDate: "2023-06-15", objective: { kind: "enumerate" },
+      identitySort: { kind: "event_instance" }, priorQueries: [], menu: [menuEntry], dirMenu: [],
+      chat: async () => JSON.stringify({ observations: [{ ref: "C01", entity_slug: "tokyo-trip" }] })
+    });
+    expect(eventBuilt.request.observation_proposals?.[0]?.bindings).toEqual({ event_instance: "tokyo-trip" });
+    expect(eventBuilt.request.equality_proposals).toBeUndefined();
+    expect(eventBuilt.request.difference_proposals).toBeUndefined();
+
+    const actWeekdayOnly = await buildTaskEvidenceProposals({
+      question: "Which weekly classes?", questionDate: "2023-06-15", objective: { kind: "enumerate" },
+      identitySort: { kind: "recurrence_slot", projection: "activity_slot" }, priorQueries: [], menu: [menuEntry], dirMenu: [],
+      chat: async () => JSON.stringify({ observations: [{ ref: "C01", entity_slug: "yoga", weekday: "Thursday" }] })
+    });
+    expect(actWeekdayOnly.request.observation_proposals?.[0]?.bindings).toEqual({ activity: "yoga", weekday: "4" });
+
+    const actExplicitSlot = await buildTaskEvidenceProposals({
+      question: "Which weekly classes?", questionDate: "2023-06-15", objective: { kind: "enumerate" },
+      identitySort: { kind: "recurrence_slot", projection: "activity_slot" }, priorQueries: [], menu: [menuEntry], dirMenu: [],
+      chat: async () => JSON.stringify({ observations: [{ ref: "C01", entity_slug: "yoga", weekday: "Thursday", recurrence_slot: "thu-evening" }] })
+    });
+    expect(actExplicitSlot.request.observation_proposals?.[0]?.bindings).toEqual({
+      activity: "yoga", recurrence_slot: "thu-evening", weekday: "4"
+    });
   });
 
   it("invokes Map on >54 compact passages (<=22000 chars), orders Map hits first, tops up unseen passages <=56/<=15500 chars, and emits pinnedExcerpts", async () => {

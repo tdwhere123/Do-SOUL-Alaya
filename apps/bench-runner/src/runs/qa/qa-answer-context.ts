@@ -460,10 +460,30 @@ export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContext
   return { ...(memberIndex === undefined ? {} : { memberIndex }), ...(calculation === undefined ? {} : { calculation }) };
 }
 
-/** Exposes Core's public calculation disclosure strictly under verified closed scope (`exhausted_under_contract`). */
-export function selectReaderCalculationDisclosure(
-  recallResult: unknown
-): QaPublicCalculationDisclosure | undefined {
+/** Exposes Core's verified calculation under closed scope, or payload-relative grounded synthesis under open scope. */
+export function selectReaderCalculationDisclosure(recallResult: unknown): QaPublicCalculationDisclosure | undefined {
   const base = publicRecallReaderExtras(recallResult).calculation;
-  return base?.scope_status === "exhausted_under_contract" ? base : undefined;
+  if (base === undefined) return undefined;
+  if (base.scope_status === "exhausted_under_contract") return base;
+  if (base.scope_status !== "open") return undefined;
+  const syn = asRecord(base.evidence_synthesis);
+  const hasGrounded = syn?.has_any_non_disqualified_evidence === true || (Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0);
+  if (!hasGrounded) return undefined;
+  const { abstention_guard: _omittedGuard, ...synRest } = syn!;
+  const sanitizeStates = (arr: unknown[]) => arr.map((item) => { const r = asRecord(item); return r?.status === "certified" ? { ...r, status: "unique_observed" } : item; });
+  const sanitizeSums = (arr: unknown[]) => arr.map((item) => {
+    const s = asRecord(item);
+    return s !== undefined && (s.certified_complete === true || (s.total !== undefined && s.total !== null)) ? { ...s, total: null, certified_complete: false } : item;
+  });
+  return {
+    ...base, scope_status: "open",
+    ...(base.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {}),
+    ...(base.task_answer_bounds === undefined ? {} : { task_answer_bounds: { min: base.task_answer_bounds.min, max: "unbounded" as const } }),
+    evidence_synthesis: {
+      ...synRest,
+      ...(synRest.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {}),
+      ...(Array.isArray(synRest.intensive_state_resolutions) ? { intensive_state_resolutions: sanitizeStates(synRest.intensive_state_resolutions) } : {}),
+      ...(Array.isArray(synRest.extensive_sums) ? { extensive_sums: sanitizeSums(synRest.extensive_sums) } : {})
+    }
+  };
 }
