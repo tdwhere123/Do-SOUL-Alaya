@@ -225,7 +225,8 @@ function tryIncrementalRepackFallback(params: Readonly<{
     selectedRootIds, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot, fitCandidate, startedAt
   } = params;
   const needsFallback = (addedRootIds.length > 0 || newlyCoveredBytes > 0)
-    && (selectorWork < 2 || (selection?.anytime_bounds?.stop_reason === "budget_interrupted" && addedRootIds.some((id) => !selectedRootIds.includes(id))));
+    && (selectorWork < 2 || (selection?.anytime_bounds?.stop_reason === "budget_interrupted" &&
+      (addedRootIds.some((id) => !selectedRootIds.includes(id)) || (newlyCoveredBytes > 0 && selectedRootIds.length === 0))));
   const initialWork = availableLoopWork(input, cost, finalizationReserve);
   if (!needsFallback || initialWork < 1) return { extraWork: 0 };
   const baseIncumbentRoots = (selectedRootIds.length > 0 ? selectedRootIds : incumbentRoots).filter((r) => pool.byRoot.has(r)).slice(0, maxSourceSlots);
@@ -256,10 +257,13 @@ function tryIncrementalRepackFallback(params: Readonly<{
     const incumbentCands = buildPackCandidatesForEvaluation(baseIncumbentRoots, incumbentSlots, pool, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins);
     const incumbentScore = incumbentCands.length === 0 ? emptyPackScore(true) : evaluatePack(incumbentCands, taskContext, undefined, fallbackMeter);
     const trimmed = [...incrementalRoots];
-    for (let trimSteps = 0; trimmed.length > 0 && trimSteps < 6 && fallbackMeter.work >= 1; trimSteps += 1) {
+    const preferredRoots = new Set(addedRootIds);
+    const hasPremiseGoals = (baseTask.contract.premise_goals?.length ?? 0) > 0;
+    for (let trimSteps = 0; trimmed.length > 0 && trimSteps < incrementalRoots.length && fallbackMeter.work >= 1; trimSteps += 1) {
       const fitted = nextFittingWidthTrials({
-        trimmed, pool, baseIndex, baseTask, input, maxTotalTokens: budget.max_total_tokens, meter: fallbackMeter,
-        nonSourceCount: nonSourceEntries.length, isPassage, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot
+        trimmed, pool, baseIndex, baseTask, input, maxTotalTokens: budget.max_total_tokens, maxEncodedBytes: budget.max_encoded_bytes,
+        meter: fallbackMeter, nonSourceCount: nonSourceEntries.length, isPassage, selectedSlotByRoot, singletonSlotByRoot,
+        witnessSlotByRoot, candsByRoot, preferredRoots
       });
       if (fitted.length === 0) break;
       const slotTrials = fallbackMeter.work < singleTrialWork * 2
@@ -268,7 +272,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
       for (const { roots: trialRoots, slotMap } of slotTrials) {
         const trialCands = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins);
         const trialScore = evaluatePack(trialCands, taskContext, undefined, fallbackMeter);
-        if (trialScore === null || (incumbentScore !== null && isStrictlyBetter(incumbentScore, trialScore, true, baseTask.contract.objective))) continue;
+        if (trialScore === null || (incumbentScore !== null && isStrictlyBetter(incumbentScore, trialScore, true, baseTask.contract.objective, hasPremiseGoals))) continue;
         const assemblyWork = Math.max(1, trialCands.length);
         const verifyWork = Math.max(1, trialRoots.length + 1);
         if (fallbackMeter.work < assemblyWork + verifyWork) {
@@ -298,7 +302,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
           };
         }
       }
-      if (!dropTrailingLowestTierRoot(trimmed, candsByRoot)) break;
+      if (!dropTrailingLowestTierRoot(trimmed, candsByRoot, preferredRoots)) break;
     }
   } catch (err) {
     if (!(err instanceof SourceSemanticResourceExhausted)) throw err;

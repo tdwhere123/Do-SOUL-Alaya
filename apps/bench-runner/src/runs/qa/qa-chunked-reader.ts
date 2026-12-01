@@ -16,7 +16,7 @@ const MAP_SYSTEM_UNIVERSAL = [
   "Scan ONLY Memory batch ([B1] .. [Bm]) for ANY passage with direct or indirect evidence bearing on Question (using Current date and any Related entity names for cross-turn or cross-session bridging).",
   'Return ONE JSON object only with this exact schema: {"hits":[{"handle":"B<k>","quote":string,"reason":string}]} where B<k> (e.g. B2, B7, B11) is the exact bracketed handle from Memory batch and quote is copied verbatim from inside that [B<k>] passage. Return {"hits":[]} when no passage in Memory batch relates.',
   "Select every passage in Memory batch containing direct OR indirect clues for Question:",
-  "(a) Any candidate instance, event/outing, recurring weekly session/slot, quantity, state update, preference, or verbatim statement relevant to Question across sessions (including unnamed instances and subordinate or past-tense clauses).",
+  "(a) Any candidate instance, event/outing, recurring weekly session/slot, date, speaker, quantity, completed work, state update, positive OR negative preference/restriction/exclusion (dislikes, avoidances, allergies, constraints), or verbatim statement relevant to Question across sessions (including unnamed instances and subordinate or past-tense clauses).",
   "(b) Any passage mentioning an entity/acronym in Related entity names—or defining an unnamed origin, place, or group from another turn—that supplies a date, deadline, location, attribute, or speaker/holder attribution clue.",
   "Keep `quote` (short verbatim excerpt copied from the matching [B<k>] passage) and `reason` (brief justification) concise; emit ONLY batch-local handles `B1`..`Bm` present in Memory batch."
 ].join("\n");

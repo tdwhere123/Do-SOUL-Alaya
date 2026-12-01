@@ -1,7 +1,6 @@
 import {
   canonicalJson,
   observationInstantOrderKey,
-  type IssuedSpanEntry,
   type PackCandidatePassage,
   type PremiseGuardExpr
 } from "@do-soul/alaya-protocol";
@@ -9,33 +8,18 @@ import { collectEvidenceGuards } from "./guard-model.js";
 import { canIndependentlyQualify, resolveEffectiveObservationInstant } from "./mention-component-contraction.js";
 import { upperBoundDistinctWithIdentitySort } from "./observation-identity-quotient.js";
 import {
-  inferDefaultWorkspaceId,
   isObservationPhysicallyCovered,
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals,
-  spanOverlapsMergedIntervals,
   versionedPinKey,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
+import { evaluatePremiseGoalRow } from "./premise-bindings.js";
+import { selectEndpointGoals } from "./verifiable-relational-algebra.js";
+import { defaultWorkspaceForContext, obsSpansOverlapMerged, scalarUtility, type PackScore } from "./pack-score-evaluation.js";
 import type { PackTaskContext } from "./interval-union-pack-selector.js";
 
-export type PackScore = Readonly<{
-  certified_complete: boolean;
-  unlocked_component_count: number;
-  min_distinct: number;
-  max_distinct: number;
-  ambiguity_width: number;
-  scope_closed: boolean;
-  temporal_grounded_count: number;
-  latest_support: number;
-  residual_count: number;
-  obligation_count: number;
-  slot_count: number;
-  interval_union_bytes: number;
-  access_position_sum: number;
-  covered_obligations: readonly string[];
-  has_tentative_conflict: boolean;
-}>;
+export { defaultWorkspaceForContext, obsSpansOverlapMerged, scalarUtility, type PackScore };
 
 export type SuffixInteractionIndex = Readonly<{
   futureRoots: readonly ReadonlySet<string>[];
@@ -50,31 +34,11 @@ export type DominanceEntry = Readonly<{
   privCost: number;
 }>;
 
-export function defaultWorkspaceForContext(taskContext: PackTaskContext | undefined): string {
-  return taskContext === undefined
-    ? ""
-    : inferDefaultWorkspaceId(taskContext.observations, taskContext.contract.declared_scope.authorized_inventory_pins);
-}
-
 function collectGuardVars(expr: PremiseGuardExpr | undefined, out: Set<string>): void {
   if (expr === undefined) return;
   if (expr.op === "var") { out.add(expr.var_id); return; }
   if (expr.op === "not") { collectGuardVars(expr.arg, out); return; }
   if (expr.op === "and" || expr.op === "or") expr.args.forEach((a) => collectGuardVars(a, out));
-}
-
-export function obsSpansOverlapMerged(
-  obs: PackTaskContext["observations"][number],
-  merged: MergedVersionedIntervalMap,
-  defaultWorkspaceId = ""
-): boolean {
-  const ws = obs.workspace_id || defaultWorkspaceId;
-  const spans: IssuedSpanEntry[] = [
-    obs.mention_span,
-    ...obs.supporting_spans,
-    ...(obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.time_span] : [])
-  ];
-  return spans.some((span) => spanOverlapsMergedIntervals(span, merged, ws));
 }
 
 /** Precomputes suffix interaction sets J_+(index) for sound shared-source dominance. */
@@ -284,13 +248,15 @@ function computeMaxCoveredOrderKey(
 /** Checks that private task evidence remains independent of identical suffixes. */
 export function allowsSharedDominance(taskContext: PackTaskContext | undefined): boolean {
   if (taskContext === undefined) return true;
-  // Contraction, world elimination, scope closure, identity_sort edges and latest ties can change private evidence value.
+  // Contraction, world elimination, scope closure, identity_sort edges, premise goals, supersession and latest ties can change private evidence value.
   return taskContext.contract.objective.kind !== "latest" &&
+    (taskContext.contract.premise_goals?.length ?? 0) === 0 &&
     taskContext.contract.identity_sort === undefined &&
     taskContext.scope_certificate?.status !== "exhausted_under_contract" &&
     (taskContext.equality_edges?.length ?? 0) === 0 &&
     (taskContext.difference_edges?.length ?? 0) === 0 &&
     (taskContext.guard_constraints?.length ?? 0) === 0 &&
+    !taskContext.observations.some((o) => o.supersedes_observation_id !== undefined) &&
     collectEvidenceGuards(taskContext.observations, []).length === 0 &&
     (taskContext.candidate_observation_ids === undefined || defaultWorkspaceForContext(taskContext) !== "");
 }
@@ -316,6 +282,8 @@ export function isDominatedByBucket(
       if (a1.unlocked_component_count === 0 && a1.obligation_count === 0 && a1.slot_count !== a2.slot_count) continue;
       return true;
     }
+    if (a1.joined_binding_count < a2.joined_binding_count || a1.endpoint_delta_resolved < a2.endpoint_delta_resolved ||
+      a1.witnessed_goal_count < a2.witnessed_goal_count || a1.latest_order_key < a2.latest_order_key) continue;
     if (a1.scope_closed !== a2.scope_closed || (a2.certified_complete && !a1.certified_complete) || a1.latest_support < a2.latest_support) continue;
     if (a1.residual_count > a2.residual_count || a1.temporal_grounded_count < a2.temporal_grounded_count) continue;
     if (a1.scope_closed ? a1.ambiguity_width > a2.ambiguity_width : a1.max_distinct < a2.max_distinct) continue;
@@ -324,15 +292,6 @@ export function isDominatedByBucket(
     return true;
   }
   return false;
-}
-
-/** Primary scalar objective f(S) used for anytime bounds L_t <= OPT <= U_t. */
-export function scalarUtility(score: PackScore, taskContext: PackTaskContext | undefined): number {
-  if (taskContext === undefined) return score.unlocked_component_count;
-  if (taskContext.contract.objective.kind === "at_least_k") {
-    return Math.min(score.min_distinct, taskContext.contract.objective.threshold_k);
-  }
-  return score.min_distinct;
 }
 
 /** Computes admissible scalar upper bound and whether the subtree can beat `best`. */
@@ -385,10 +344,45 @@ export function evaluateSubtreeBound(params: Readonly<{
   remaining.forEach((c) => c.obligation_ids.forEach((ob) => unionObs.add(ob)));
   const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) => candidateUnionBytes(c, defaultWs)));
   const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
+  const maxOrderKey = maxCoverableOrderKey(coverableQualifyingObs, taskContext);
   return {
     scalarUb,
-    canBeat: canReachBetterScore(taskContext, best, scalarUb, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess)
+    canBeat: canReachBetterScore(taskContext, best, scalarUb, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess, maxOrderKey, coverableQualifyingObs)
   };
+}
+
+function maxCoverableOrderKey(observations: PackTaskContext["observations"], taskContext: PackTaskContext): string {
+  const asOf = taskContext.contract.objective.kind === "latest" ? taskContext.contract.objective.as_of_iso : undefined;
+  const asOfKey = asOf === undefined ? undefined : observationInstantOrderKey(asOf);
+  let maxKey = "";
+  for (const obs of observations) {
+    const ts = resolveEffectiveObservationInstant(obs);
+    if (ts === undefined) continue;
+    const key = observationInstantOrderKey(ts);
+    if (key !== undefined && (asOfKey === undefined || key <= asOfKey) && key > maxKey) maxKey = key;
+  }
+  return maxKey;
+}
+
+function checkPremiseGoalUpperBound(
+  taskContext: PackTaskContext, best: PackScore, coverableObs: PackTaskContext["observations"]
+): "beat" | "prune" | "tie" {
+  const goals = taskContext.contract.premise_goals ?? [];
+  if (goals.length === 0) return "tie";
+  if ((taskContext.equality_edges?.length ?? 0) > 0) return "beat";
+  const reachableGoalIds = new Set<string>();
+  for (const goal of goals) {
+    if (coverableObs.some((obs) => evaluatePremiseGoalRow(obs, goal, goals).status !== "unwitnessed")) reachableGoalIds.add(goal.goal_id);
+  }
+  const canJoin = goals.some((g, i) => reachableGoalIds.has(g.goal_id) && (g.join_vars?.length ?? 0) > 0 &&
+    goals.some((g2, j) => j !== i && reachableGoalIds.has(g2.goal_id) && (g2.join_vars ?? []).some((v) => (g.join_vars ?? []).includes(v))));
+  if (canJoin) return "beat";
+  if (best.joined_binding_count > 0) return "prune";
+  const endpoints = selectEndpointGoals(goals);
+  const canResolveDelta: 0 | 1 = endpoints !== null && reachableGoalIds.has(endpoints[0].goal_id) && reachableGoalIds.has(endpoints[1].goal_id) ? 1 : 0;
+  if (canResolveDelta !== best.endpoint_delta_resolved) return canResolveDelta > best.endpoint_delta_resolved ? "beat" : "prune";
+  if (reachableGoalIds.size !== best.witnessed_goal_count) return reachableGoalIds.size > best.witnessed_goal_count ? "beat" : "prune";
+  return "tie";
 }
 
 function candidateUnionBytes(candidate: PackCandidatePassage, defaultWs: string): number {
@@ -427,8 +421,10 @@ function collectCoverableMentionObservations(
 
 function canReachBetterScore(
   taskContext: PackTaskContext, best: PackScore, scalarUb: number, maxPossibleMax: number,
-  maxObligations: number, minExtBytes: number, minExtAccess: number
+  maxObligations: number, minExtBytes: number, minExtAccess: number, maxOrderKey: string, coverableObs: PackTaskContext["observations"]
 ): boolean {
+  const premiseCheck = checkPremiseGoalUpperBound(taskContext, best, coverableObs);
+  if (premiseCheck !== "tie") return premiseCheck === "beat";
   const bestUtility = scalarUtility(best, taskContext);
   if (scalarUb !== bestUtility) return scalarUb > bestUtility;
   const objective = taskContext.contract.objective;
@@ -454,5 +450,6 @@ function canReachBetterScore(
   }
   if (maxObligations !== best.obligation_count) return maxObligations > best.obligation_count;
   if (bestUtility === 0 && best.obligation_count === 0) return true;
+  if (maxOrderKey !== best.latest_order_key) return maxOrderKey > best.latest_order_key;
   return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);
 }

@@ -98,7 +98,17 @@ export async function runProductionBoundRecall(input: Readonly<{
     ...(input.resolvedTaskEvidence !== undefined
       ? { task_evidence: input.resolvedTaskEvidence }
       : input.request.task_evidence !== undefined
-        ? { task_evidence: bindCallerTaskEvidence(input.request.task_evidence, { queryText: input.request.query }) }
+        ? {
+            task_evidence: bindCallerTaskEvidence(input.request.task_evidence, {
+              queryText: input.request.query,
+              ...(input.request.query_coordinates?.question_time !== undefined
+                ? { questionTime: input.request.query_coordinates.question_time }
+                : proposal?.question_time !== undefined
+                  ? { questionTime: proposal.question_time }
+                  : {}),
+              interpretationClock: resolvedClock
+            })
+          }
         : {})
   });
 }

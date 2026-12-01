@@ -1,6 +1,10 @@
-import { canonicalJson, type QualificationResidual, type SemanticStatus, type TaskAnswerBounds, type TaskContract, type TaskEvidenceReduction, type TaskObjective } from "@do-soul/alaya-protocol";
+import {
+  canonicalJson, type EvidenceConflictRecord, type QualificationResidual, type SemanticStatus,
+  type TaskAnswerBounds, type TaskContract, type TaskEvidenceReduction, type TaskObjective
+} from "@do-soul/alaya-protocol";
 import type { ScopeValidation } from "./dred-evidence-revision.js";
-
+import type { ComponentEvaluation } from "./mention-component-contraction.js";
+import { emptyConflictSynthesis } from "./task-evidence-synthesis.js";
 import { identifyOperandGap, openScopeDiscoveryObligation } from "./task-operand-gaps.js";
 
 type WorldAnswerEvidence = Readonly<{ canonical_set: readonly string[] | null; latest_state: string | null }>;
@@ -125,4 +129,93 @@ function extractCommonLatestState(outcomes: readonly WorldAnswerEvidence[]): str
   const first = outcomes[0]!.latest_state;
   for (let i = 1; i < outcomes.length; i += 1) if (outcomes[i]!.latest_state !== first) return null;
   return first;
+}
+
+export function buildWorldResidual(
+  compEval: readonly ComponentEvaluation[], posIndices: readonly number[], deltaPairs: ReadonlySet<string>,
+  latestTieIds: readonly string[]
+): QualificationResidual {
+  const unresolvedPairs: Array<readonly [string, string]> = [];
+  for (let i = 0; i < posIndices.length && unresolvedPairs.length < 256; i += 1) {
+    for (let j = i + 1; j < posIndices.length && unresolvedPairs.length < 256; j += 1) {
+      const a = posIndices[i]!, b = posIndices[j]!;
+      if (!deltaPairs.has(a < b ? `${a}:${b}` : `${b}:${a}`)) {
+        const l = compEval[a]!.observation_ids[0]!, r = compEval[b]!.observation_ids[0]!;
+        unresolvedPairs.push(l < r ? [l, r] : [r, l]);
+      }
+    }
+  }
+  return {
+    unknown_subject_ids: compEval.flatMap((c) => c.unknown_subject_ids),
+    unknown_category_ids: compEval.flatMap((c) => c.unknown_category_ids),
+    ambiguous_or_undated_temporal_ids: compEval.flatMap((c) => c.undated_or_ambiguous_ids),
+    unknown_realization_ids: compEval.flatMap((c) => c.unknown_realization_ids),
+    latest_tie_observation_ids: latestTieIds,
+    unresolved_identity_pairs: unresolvedPairs, unread_overwrite_risk: false
+  };
+}
+
+export function mergeResiduals(residuals: readonly QualificationResidual[], unreadOverwriteRisk: boolean): QualificationResidual {
+  const subj = new Set<string>(), cat = new Set<string>(), temp = new Set<string>(), real = new Set<string>(), ties = new Set<string>();
+  const pairs = new Map<string, readonly [string, string]>();
+  for (const r of residuals) {
+    r.unknown_subject_ids.forEach((id) => subj.add(id));
+    r.unknown_category_ids.forEach((id) => cat.add(id));
+    r.ambiguous_or_undated_temporal_ids.forEach((id) => temp.add(id));
+    r.unknown_realization_ids.forEach((id) => real.add(id));
+    r.latest_tie_observation_ids.forEach((id) => ties.add(id));
+    for (const pair of r.unresolved_identity_pairs) pairs.set(`${pair[0]}\0${pair[1]}`, pair);
+  }
+  return {
+    unknown_subject_ids: [...subj].sort(), unknown_category_ids: [...cat].sort(),
+    ambiguous_or_undated_temporal_ids: [...temp].sort(), unknown_realization_ids: [...real].sort(),
+    latest_tie_observation_ids: [...ties].sort(), unresolved_identity_pairs: [...pairs.values()].slice(0, 256),
+    unread_overwrite_risk: unreadOverwriteRisk
+  };
+}
+
+export function dedupeConflicts(conflicts: readonly EvidenceConflictRecord[]): readonly EvidenceConflictRecord[] {
+  const seen = new Set<string>();
+  const out: EvidenceConflictRecord[] = [];
+  for (const c of conflicts) {
+    const key = canonicalJson([c.kind, [...c.observation_ids].sort(), [...c.edge_ids].sort(), c.detail]);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(c);
+    }
+  }
+  return out;
+}
+
+export function incompatibleConstraintsReduction(
+  taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"],
+  scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[]
+): Readonly<{ reduction: TaskEvidenceReduction; temporal_grounded_count: number }> {
+  return conflictReduction(taskRevision, guardMode, scopeStatus, assumptions, [{
+    kind: "incompatible_guard_constraints", observation_ids: [], edge_ids: [], detail: "No guard assignment satisfies guard_constraints"
+  }]);
+}
+
+export function conflictReduction(
+  taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"],
+  scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[], conflicts: readonly EvidenceConflictRecord[]
+): Readonly<{ reduction: TaskEvidenceReduction; temporal_grounded_count: number }> {
+  const reduction: TaskEvidenceReduction = {
+    task_revision: taskRevision,
+    semantic_status: "model_conflict",
+    has_informative_bound: false,
+    guard_evaluation_mode: guardMode,
+    observed_count_bounds: { min: 0, max: 0, bound_status: "exact_chromatic", bound_precision: "exact_chromatic", feasible_counts: [] },
+    task_answer_bounds: { min: 0, max: 0 },
+    scope_status: scopeStatus,
+    certificate_assumptions: assumptions,
+    qualification_residual: {
+      unknown_subject_ids: [], unknown_category_ids: [], ambiguous_or_undated_temporal_ids: [],
+      unknown_realization_ids: [], latest_tie_observation_ids: [], unresolved_identity_pairs: [], unread_overwrite_risk: false
+    },
+    conflicts,
+    evidence_synthesis: emptyConflictSynthesis(taskRevision),
+    operand_gaps: []
+  };
+  return { reduction, temporal_grounded_count: 0 };
 }

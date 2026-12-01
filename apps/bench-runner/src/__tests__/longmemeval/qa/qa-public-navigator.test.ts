@@ -12,8 +12,11 @@ import {
   mergeTopAnchorsWithMapHits
 } from "../../../runs/qa/qa-navigator-pack.js";
 import { adaptCoordinatesForQuery, runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
+import { planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
-import { buildTaskEvidenceProposals, mergeObservationProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
+import {
+  buildTaskEvidenceProposals, mergeObservationProposals, normalizeCanonicalEntitySlug
+} from "../../../runs/qa/qa-task-evidence-proposals.js";
 
 describe("qa-public-navigator", () => {
   it("executes 2-call public coordinate + span-proposal navigation using hybrid passage recall and full open_pointer", async () => {
@@ -262,7 +265,7 @@ describe("qa-public-navigator", () => {
 
     expect(chatCalls).toHaveLength(2);
     expect(nav.stats.plannerStatus).toBe("ok");
-    expect(nav.stats.bridgeRecallCalls).toBe(1);
+    expect(nav.stats.bridgeRecallCalls).toBe(2);
     expect(nav.stats.issuedSpansOffered).toBe(4);
     expect(nav.stats.admittedProposalsSent).toBe(2);
     expect(nav.taskEvidence.observation_proposals?.some((p) => p.mention_span_id === "sp_1111222233334444_S1" && p.source_target !== undefined)).toBe(true);
@@ -277,6 +280,8 @@ describe("qa-public-navigator", () => {
       evidence_conditions: [{ statement: "Caroline named her home country", speaker: "user", anchors: [] }],
       evidence_relation: "derived"
     };
+    const primaryCoordCall = recallArgs.find((c) => c.query === "Where did Caroline move from 4 years ago?" && c.query_coordinates !== undefined);
+    expect(primaryCoordCall?.query_coordinates).toEqual(expectedCoords);
     const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
     expect(bridgeArgs?.query_coordinates).toEqual(expectedCoords);
     expect(recallArgs.filter((c) => c.task_evidence !== undefined)).toEqual([
@@ -294,7 +299,7 @@ describe("qa-public-navigator", () => {
     expect(nav.distilledPassages.some((p) => p.content.includes("Full opened turn from my home country"))).toBe(true);
   });
 
-  it("drops out-of-corpus historical question_time_intervals and fast-paths <=54 packed passages without redundant Map calls", async () => {
+  it("preserves valid ISO question_time_intervals outside initialRecall dates (while rejecting invalid calendar dates) and fast-paths <=54 packed passages without redundant Map calls", async () => {
     const makeItem = (idx: number, text: string) => ({
       kind: "source_passage",
       rank: idx,
@@ -322,7 +327,7 @@ describe("qa-public-navigator", () => {
     const chat = vi.fn(async (system: string) => {
       if (system.includes("bridge_queries")) {
         return JSON.stringify({
-          question_time_intervals: [{ start: "2020-01-01", end: "2020-03-31" }],
+          question_time_intervals: [{ start: "2020-01-01", end: "2020-03-31" }, { start: "2023-02-30", end: "2023-03-01" }],
           evidence_conditions: [],
           bridge_queries: [],
           directory_labels: [],
@@ -341,7 +346,16 @@ describe("qa-public-navigator", () => {
       runOpenPointer: vi.fn(async () => ({}))
     });
 
-    expect(recallCalls.every((c) => c.query_coordinates === undefined)).toBe(true);
+    const coordRecalls = recallCalls.filter((c) => c.query_coordinates !== undefined);
+    expect(coordRecalls).toHaveLength(2);
+    expect(coordRecalls[0]?.query_coordinates).toEqual({ question_time: { intervals: [{ start: "2020-01-01", end: "2020-03-31" }] } });
+    expect(nav.taskEvidence.contract.temporal_requirement).toEqual({
+      kind: "within_window",
+      start_iso: "2020-01-01T00:00:00.000Z",
+      end_iso: "2020-03-31T23:59:59.999Z",
+      intervals: [{ start_iso: "2020-01-01T00:00:00.000Z", end_iso: "2020-03-31T23:59:59.999Z" }],
+      interpretation_clock: "2023-05-30T00:00:00.000Z"
+    });
     expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "passage")).toBe(true);
     expect(recallCalls.some((c) => c.response_view === "passage" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
     expect(nav.mapInvoked).toBe(false);
@@ -1222,6 +1236,7 @@ describe("qa-public-navigator", () => {
     const queries = recallCalls.filter((c) => c.task_evidence === undefined).map((c) => c.query);
     expect(queries).toEqual([
       "When is my Atlas deadline?",
+      "When is my Atlas deadline?",
       "project milestone notebook",
       "Atlas conference deadline",
       "Atlas venue city"
@@ -1237,7 +1252,7 @@ describe("qa-public-navigator", () => {
       delivery_id: "del-f1",
       label: "R01"
     }));
-    expect(nav.stats.bridgeRecallCalls).toBe(3);
+    expect(nav.stats.bridgeRecallCalls).toBe(4);
     expect(nav.distilledPassages.some((p) => p.content.includes("closes June 20"))).toBe(true);
   });
 
@@ -2139,8 +2154,8 @@ describe("qa-public-navigator", () => {
     expect(costC02?.supersedes_observation_id).toBe(costC01?.observation_id);
     expect(props.find((p) => p.canonical_key === "ambig")?.supersedes_observation_id).toBeUndefined();
 
-    // mergeObservationProposals strips stale supersedes_observation_id when target in second batch is truncated
-    const first = Array.from({ length: 15 }, (_, i) => ({
+    // mergeObservationProposals caps at 24 and strips stale supersedes_observation_id when target in second batch is truncated
+    const first = Array.from({ length: 23 }, (_, i) => ({
       observation_id: `prop-${i + 1}`, delivery_id: "del-1", label: "R01", mention_span_id: "sp_1111222233334444_S1",
       subject_match: "true" as const, category_match: "true" as const, realization_state: "realized_current" as const,
       temporal_reading: { kind: "undated" as const }
@@ -2150,8 +2165,8 @@ describe("qa-public-navigator", () => {
       { ...first[0]!, observation_id: "prop-2" }
     ];
     const merged = mergeObservationProposals(first, second);
-    expect(merged).toHaveLength(16);
-    expect(merged[15]!.supersedes_observation_id).toBeUndefined();
+    expect(merged).toHaveLength(24);
+    expect(merged[23]!.supersedes_observation_id).toBeUndefined();
 
     // initialDeliveryId binds plan.directoryLabels ("R21") to initialRecall's delivery_id even when bridge R21 appears earlier in preDirMenu
     const openedDirs: string[] = [];
@@ -2229,5 +2244,304 @@ describe("qa-public-navigator", () => {
     });
     expect(cycleBuilt.request.observation_proposals?.[0]?.supersedes_observation_id).toBe("prop-2");
     expect(cycleBuilt.request.observation_proposals?.[1]?.supersedes_observation_id).toBeUndefined();
+  });
+
+  it("normalizes Unicode entity slugs, separates actor/referent/state_key, enforces unknown defaults & strict value_quote, and builds same_as_ref equality_proposals", async () => {
+    expect(normalizeCanonicalEntitySlug("The Art Cube")).toBe("the-art-cube");
+    expect(normalizeCanonicalEntitySlug("Natural History Museum")).toBe("natural-history-museum");
+    expect(normalizeCanonicalEntitySlug("Dr. Smith's Clinic")).toBe("dr-smith-s-clinic");
+    expect(normalizeCanonicalEntitySlug("东京大学")).toBe("东京大学");
+    expect(normalizeCanonicalEntitySlug("partial_split")).toBe("partial_split");
+    expect(normalizeCanonicalEntitySlug("  ---  ")).toBeUndefined();
+
+    const built = await buildTaskEvidenceProposals({
+      question: "Where did Caroline visit and what is her latest home city?",
+      questionDate: "2023-06-20",
+      objective: { kind: "latest", as_of_iso: "2023-06-20T00:00:00.000Z" },
+      identitySort: { kind: "recurrence_slot", projection: "weekday" },
+      premiseGoals: [{ goal_id: "g1", join_vars: ["referent"] }, { goal_id: "g2", join_vars: ["referent"] }],
+      priorQueries: [],
+      menu: [
+        { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 40, deliveryId: "del-1", label: "R01", text: "On May 3rd, visited The Art Cube." },
+        { ref: "C02", spanId: "sp_1111222233334444_S2", startByte: 0, endByte: 40, deliveryId: "del-1", label: "R01", text: "Bought 2 tickets at Natural History Museum." },
+        { ref: "C03", spanId: "sp_2222333344445555_S1", startByte: 0, endByte: 40, deliveryId: "del-1", label: "R02", text: "Caroline lived in Boston first." },
+        { ref: "C04", spanId: "sp_3333444455556666_S1", startByte: 0, endByte: 45, deliveryId: "del-1", label: "R03", text: "Caroline moved to Seattle and saw Art Cube." }
+      ],
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", actor: "User", entity_slug: "The Art Cube", weekday: "Wed", measure: { value: 2, unit: "tickets", kind: "extensive" }, value_quote: "The Art Cube" },
+          { ref: "C02", entity_slug: "Natural History Museum", event_start_date: "2023-05-03", event_end_date: "2023-05-03", time_quote: "May 3rd", same_as_ref: "C01" },
+          { ref: "C03", actor: "Caroline", entity_slug: "Boston", state_key: "Home City", state_value: "Boston" },
+          { ref: "C04", actor: "Caroline", entity_slug: "Seattle", state_key: "Home City", state_value: "Seattle", supersedes_ref: "C03", same_as_ref: "C01" }
+        ]
+      })
+    });
+
+    const props = built.request.observation_proposals ?? [];
+    expect(props).toHaveLength(4);
+    // Epistemic defaults are "unknown", NOT "true"/"realized_current"; value_quote without matching numeric token drops measure+value_quote
+    expect(props[0]).toMatchObject({
+      canonical_key: "the-art-cube",
+      subject_match: "unknown",
+      category_match: "unknown",
+      realization_state: "unknown",
+      bindings: { entity: "the-art-cube", referent: "the-art-cube", actor: "user", weekday: "3" }
+    });
+    expect(props[0]?.measure).toBeUndefined();
+    expect(props[0]?.value_quote).toBeUndefined();
+
+    // C02 cites sibling C01's time_span_id (same 16-hex pin 1111222233334444) when time_quote="May 3rd" is in C01
+    expect(props[1]?.canonical_key).toBe("natural-history-museum");
+    expect(props[1]?.temporal_reading).toEqual({
+      kind: "interval",
+      start_iso: "2023-05-03T00:00:00.000Z",
+      end_iso: "2023-05-03T23:59:59.999Z",
+      time_span_id: "sp_1111222233334444_S1",
+      caller_time_quote: "May 3rd"
+    });
+
+    // Cross-slug supersession succeeds when state_key matches ("home-city")
+    expect(props[2]?.bindings).toMatchObject({ entity: "boston", referent: "boston", actor: "caroline", state_key: "home-city" });
+    expect(props[3]?.supersedes_observation_id).toBe("prop-3");
+
+    // Witnessed equality_proposals: same-slice cites both mention_span_ids, cross-slice omits supporting_span_ids
+    expect(built.request.equality_proposals).toEqual([
+      {
+        edge_id: "eq-1",
+        left_observation_id: "prop-2",
+        right_observation_id: "prop-1",
+        supporting_span_ids: ["sp_1111222233334444_S2", "sp_1111222233334444_S1"],
+        epistemic_status: "structural_exact"
+      },
+      {
+        edge_id: "eq-2",
+        left_observation_id: "prop-4",
+        right_observation_id: "prop-1",
+        epistemic_status: "structural_exact"
+      }
+    ]);
+
+    // Priority merge keeps qualifying Round 2 witnesses over negative distractors at 24-proposal cap
+    const distractors = Array.from({ length: 20 }, (_, i) => ({
+      observation_id: `prop-${i + 1}`, delivery_id: "del-1", label: "R01", mention_span_id: "sp_1111222233334444_S1",
+      subject_match: "false" as const, category_match: "true" as const, realization_state: "realized_current" as const,
+      temporal_reading: { kind: "undated" as const }, canonical_key: `distractor-${i + 1}`
+    }));
+    const qualifying = Array.from({ length: 8 }, (_, i) => ({
+      observation_id: `prop-${i + 1}`, delivery_id: "del-2", label: "R02", mention_span_id: "sp_2222333344445555_S1",
+      subject_match: "true" as const, category_match: "true" as const, realization_state: "realized_current" as const,
+      temporal_reading: { kind: "undated" as const }, canonical_key: `qualifying-${i + 1}`
+    }));
+    const prioritized = mergeObservationProposals(distractors, qualifying);
+    expect(prioritized).toHaveLength(24);
+    expect(prioritized.slice(0, 8).map((p) => p.canonical_key)).toEqual(qualifying.map((q) => q.canonical_key));
+  });
+
+  it("compiles premise_goals (multi-condition derived, single-desc fallback, actor_endpoint_delta, structured combined fields), latest.as_of_iso, and case-insensitive anchors", async () => {
+    const baseInput = { questionDate: "2023-06-20", isoClock: "2023-06-20T15:00:00.000Z", initialRecall: { items: [], directory: [] } };
+
+    // 1. premise_mode="none" with >=2 evidence_conditions deterministically derives join_vars: ["referent"] PremiseGoals
+    const multiCondPlan = await planPublicRecallNavigation({
+      ...baseInput,
+      question: "Which studio near the River offers both wheel-throwing and kiln firing?",
+      chat: async () => JSON.stringify({
+        evidence_conditions: [
+          { statement: "Studio offers wheel-throwing", speaker: "user", anchors: ["WHEEL-THROWING"] },
+          { statement: "Studio offers kiln firing", speaker: "user", anchors: ["Kiln Firing"] },
+          { statement: "Studio is near the river", speaker: "user", anchors: ["river"] }
+        ],
+        bridge_queries: [],
+        directory_labels: [],
+        objective_kind: "latest",
+        premise_mode: "none",
+        premise_descriptions: []
+      })
+    });
+    expect(multiCondPlan.objective).toEqual({ kind: "latest", as_of_iso: "2023-06-20T15:00:00.000Z" });
+    expect(multiCondPlan.queryCoordinates?.evidence_conditions).toHaveLength(3);
+    expect(multiCondPlan.queryCoordinates?.evidence_conditions?.map((c) => c.anchors)).toEqual([["wheel-throwing"], ["kiln firing"], ["River"]]);
+    expect(multiCondPlan.premiseGoals).toEqual([
+      { goal_id: "g1", join_vars: ["referent"], predicate: "Studio offers wheel-throwing" },
+      { goal_id: "g2", join_vars: ["referent"], predicate: "Studio offers kiln firing" },
+      { goal_id: "g3", join_vars: ["referent"], predicate: "Studio is near the river" }
+    ]);
+
+    // 2. premise_mode="endpoint_delta" with only 1 description derives from evidence_conditions with endpoint_order + join_vars
+    const singleDescEndpointPlan = await planPublicRecallNavigation({
+      ...baseInput,
+      question: "How many days between buying and glazing the vase?",
+      chat: async () => JSON.stringify({
+        evidence_conditions: [
+          { statement: "User bought the vase", speaker: "user", anchors: ["buying", "vase"] },
+          { statement: "User glazed the vase", speaker: "user", anchors: ["glazing", "vase"] }
+        ],
+        premise_mode: "endpoint_delta",
+        premise_descriptions: ["Only one description"]
+      })
+    });
+    expect(singleDescEndpointPlan.premiseGoals).toEqual([
+      { goal_id: "g1", endpoint_order: 0, join_vars: ["referent"], predicate: "User bought the vase" },
+      { goal_id: "g2", endpoint_order: 1, join_vars: ["referent"], predicate: "User glazed the vase" }
+    ]);
+
+    // 3. actor_endpoint_delta & structured combined PremiseGoal (endpoint_order + join_vars + output_vars + focus_tokens)
+    const actorPlan = await planPublicRecallNavigation({
+      ...baseInput,
+      question: "How many days between Caroline's move and graduation?",
+      chat: async () => JSON.stringify({
+        evidence_conditions: [],
+        premise_mode: "actor_endpoint_delta",
+        premise_descriptions: ["Caroline moved", "Caroline graduated"]
+      })
+    });
+    expect(actorPlan.premiseGoals).toEqual([
+      { goal_id: "g1", endpoint_order: 0, join_vars: ["actor"], predicate: "Caroline moved" },
+      { goal_id: "g2", endpoint_order: 1, join_vars: ["actor"], predicate: "Caroline graduated" }
+    ]);
+
+    const structuredPlan = await planPublicRecallNavigation({
+      ...baseInput,
+      question: "Combined goal fields",
+      chat: async () => JSON.stringify({
+        evidence_conditions: [],
+        premise_goals: [
+          { goal_id: "start", endpoint_order: 0, join_vars: ["actor"], output_vars: ["venue"], focus_tokens: ["arrival"], predicate: "Actor arrived" },
+          { goal_id: "end", endpoint_order: 1, join_vars: ["actor"], output_vars: ["venue"], focus_tokens: ["departure"], predicate: "Actor departed" }
+        ]
+      })
+    });
+    expect(structuredPlan.premiseGoals).toEqual([
+      { goal_id: "start", endpoint_order: 0, join_vars: ["actor"], output_vars: ["venue"], focus_tokens: ["arrival"], predicate: "Actor arrived" },
+      { goal_id: "end", endpoint_order: 1, join_vars: ["actor"], output_vars: ["venue"], focus_tokens: ["departure"], predicate: "Actor departed" }
+    ]);
+  });
+
+  it("filters excludeSpanKeys before MAX_SPAN_MENU=32 cap and includes min-6-char + adjacent non-numeric sibling spans", () => {
+    const spans = Array.from({ length: 34 }, (_, idx) => ({
+      span_id: `sp_1111222233334444_S${idx + 1}`,
+      kind: "sentence",
+      text: idx === 32 ? "Italy!" : idx === 33 ? "Natural History Museum" : `Visited gallery number ${idx + 1} with guide.`
+    }));
+    const recall = {
+      delivery_id: "del-menu",
+      items: [{
+        kind: "source_passage", rank: 1, label: "R01", payload_available: true,
+        fragments: [{ start_byte: 0, end_byte: 500, text: spans.map((s) => s.text).join(" "), issued_spans: spans }]
+      }]
+    };
+    const round1Menu = collectCandidateSpanMenu([recall], [], surfaceTokenSet("visited gallery italy"));
+    expect(round1Menu).toHaveLength(32);
+    expect(round1Menu.some((m) => m.spanId === "sp_1111222233334444_S33")).toBe(false);
+
+    // Passing excludeSpanKeys of round1Menu skips seen spans BEFORE .slice(0, 32), surfacing S33 ("Italy!") and adjacent non-numeric S34 ("Natural History Museum")
+    const round2Menu = collectCandidateSpanMenu([recall], [], surfaceTokenSet("visited gallery italy"), new Set(round1Menu.map((m) => m.spanId)));
+    expect(round2Menu.map((m) => m.text)).toEqual(["Italy!", "Natural History Museum"]);
+  });
+
+  it("executes true 2-round receipt-driven closed loop (round1TaskRecall -> receipt gaps -> Call-2b -> finalRecall) and preserves contract on validation fallback", async () => {
+    const digest = `sha256:${"d".repeat(64)}`;
+    const call2Prompts: string[] = [];
+    const recallCalls: Array<{ query: unknown; hasTaskEvidence: boolean; obsCount: number }> = [];
+    const nav = await runPublicQaNavigation({
+      question: "Which studio did Elena join and when?",
+      questionDate: "2023-06-20T00:00:00.000Z",
+      isoClock: "2023-06-20T00:00:00.000Z",
+      chat: vi.fn(async (_sys, user) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({
+            question_time_intervals: [],
+            evidence_conditions: [{ statement: "Elena joined studio", speaker: "user", anchors: ["Elena", "studio"] }],
+            bridge_queries: [],
+            directory_labels: [],
+            objective_kind: "open_qa",
+            premise_mode: "same_referent_join",
+            premise_descriptions: ["Elena picked studio", "Studio membership active"]
+          });
+        }
+        if (user.includes("Candidate spans:")) {
+          call2Prompts.push(user);
+          if (user.includes("[Receipt gaps]")) {
+            return JSON.stringify({
+              observations: [
+                { ref: "C01", actor: "Elena", entity_slug: "The Art Cube", state_key: "studio", state_value: "The Art Cube", goal_ids: ["g2"], same_as_ref: "P01" }
+              ]
+            });
+          }
+          return JSON.stringify({
+            observations: [
+              { ref: "C01", actor: "Elena", entity_slug: "Art Cube", state_key: "studio", goal_ids: ["g1"], subject_match: "true", category_match: "true", realization_state: "realized_current" }
+            ]
+          });
+        }
+        return JSON.stringify({ hits: [] });
+      }),
+      runRecall: vi.fn(async (args) => {
+        const te = args.task_evidence as { observation_proposals?: unknown[]; equality_proposals?: unknown[] } | undefined;
+        recallCalls.push({ query: args.query, hasTaskEvidence: te !== undefined, obsCount: te?.observation_proposals?.length ?? 0 });
+        if (te !== undefined) {
+          if ((te.observation_proposals?.length ?? 0) === 1) {
+            return {
+              response_view: "passage",
+              delivery_id: "del-r1-task",
+              items: [],
+              directory: [{ label: "R15", date: "2023-06-10", line: "Art Cube membership confirmation", in_pool: false }],
+              task_delivery_receipt: {
+                semantic_status: "partial_with_bounds",
+                scope_status: "open",
+                unopened_directory_labels: ["R15"],
+                dropped_or_stale_observation_ids: [],
+                unresolved_residuals: [{ kind: "unwitnessed_premise_goal", goal_id: "g2", missing_bindings: ["referent"], missing_output_vars: [], candidate_observation_ids: [] }],
+                evidence_synthesis: {
+                  relational_join: {
+                    goal_satisfaction: [{ goal_id: "g1", status: "witnessed", component_ids: ["C1"] }, { goal_id: "g2", status: "unwitnessed", component_ids: [] }],
+                    joined_bindings: [],
+                    partial_bindings: [{ goal_id: "g1", component_id: "C1", status: "witnessed", bindings: { referent: "art-cube" } }],
+                    goal_pair_day_delta: null
+                  }
+                }
+              }
+            };
+          }
+          return {
+            response_view: "passage",
+            delivery_id: "del-r2-final",
+            items: [],
+            task_delivery_receipt: { semantic_status: "certified_complete", scope_status: "exhausted_under_contract" }
+          };
+        }
+        return {
+          response_view: "passage",
+          delivery_id: "del-init",
+          items: [{
+            kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" }, payload_available: true,
+            target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-e", source_version: "v1", content_digest: digest },
+            fragments: [{ start_byte: 0, end_byte: 30, text: "User: Elena liked Art Cube studio.", issued_spans: [{ span_id: "sp_1111222233334444_S1", kind: "sentence", text: "User: Elena liked Art Cube studio." }] }]
+          }]
+        };
+      }),
+      runOpenPointer: vi.fn(async (args) => {
+        if (args.label === "R15") {
+          const text = "User: Elena joined The Art Cube studio on June 10.";
+          return {
+            object_kind: "source_evidence",
+            target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:dir-r15", source_version: "v1", content_digest: digest },
+            content: { content: text, span: { content_start: 0, content_end: text.length, content_complete: true }, issued_spans: [{ span_id: "sp_aaaabbbbccccdddd_S1", kind: "sentence", text }] }
+          };
+        }
+        return { object_kind: "source_evidence", target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-e", source_version: "v1", content_digest: digest }, content: { content: "User: Elena liked Art Cube studio.", span: { content_start: 0, content_end: 34, content_complete: true } } };
+      })
+    });
+
+    expect(call2Prompts).toHaveLength(2);
+    expect(call2Prompts[1]).toContain("[Prior observations]");
+    expect(call2Prompts[1]).toContain("[Receipt gaps]");
+    expect(call2Prompts[1]).toContain("missing_premise_goals=g2(unwitnessed)");
+    expect(call2Prompts[1]).not.toContain("Elena liked Art Cube studio.");
+    expect(recallCalls.filter((c) => c.hasTaskEvidence).map((c) => c.obsCount)).toEqual([1, 2]);
+    expect(nav.taskEvidence.equality_proposals).toEqual([
+      { edge_id: "eq-1", left_observation_id: "prop-2", right_observation_id: "prop-1", epistemic_status: "structural_exact" }
+    ]);
+    expect((nav.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r2-final");
   });
 });

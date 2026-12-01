@@ -36,6 +36,7 @@ import {
   VariableBindingsSchema
 } from "./grounded-mention-observation.js";
 import { ObservationReferentResolutionSchema, ObservationSupportRoleSchema } from "./observation-operand.js";
+import { TaskObservationGapSchema } from "./task-observation-planning.js";
 import { AuthoritativeEvidenceSynthesisSchema, ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema, TaskOperandGapSchema } from "./task-reduction-authority.js";
 
 export const PublicIssuedSpanSchema = z.object({
@@ -296,6 +297,7 @@ export const TaskDeliveryReceiptSchema = z
     has_informative_bound: z.boolean(),
     execution_status: TaskExecutionStatusSchema,
     execution_stop_reason: TaskExecutionStopReasonSchema.nullable().optional(),
+    next_actions: z.array(TaskObservationGapSchema).max(8).readonly().optional(),
     evidence_synthesis: AuthoritativeEvidenceSynthesisSchema.optional(),
     operand_pins: z.array(z.object({
       observation_id: BoundedIdSchema, spans: z.array(PhysicalByteIntervalSchema).readonly()

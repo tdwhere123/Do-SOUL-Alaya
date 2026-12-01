@@ -1368,4 +1368,40 @@ describe("chunked map-reduce reader", () => {
     expect(keptIds).not.toContain("sess-4");
     expect(keptIds).not.toContain("sess-5");
   });
+
+  it("emits scope=open_partial header on non-exhausted calculations, preserves negative preferences in Map prompt, and enforces specific abstention vs open-preference rules", async () => {
+    const openCtx = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: { scope_status: "open", semantic_status: "partial_with_bounds" }
+    });
+    expect(openCtx.context).toContain(
+      "scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"
+    );
+
+    const closedCtx = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: { scope_status: "exhausted_under_contract", semantic_status: "certified_complete" }
+    });
+    expect(closedCtx.context).not.toContain("scope=open_partial:");
+
+    let mapSystemPrompt = "";
+    await convergeQaCandidates({
+      delivered: PASSAGES,
+      question: "What snacks should I avoid?",
+      questionDate: "2023-06-10T00:00:00.000Z",
+      chat: async (sys) => {
+        mapSystemPrompt = sys;
+        return JSON.stringify({ hits: [] });
+      },
+      forceMap: true
+    });
+    expect(mapSystemPrompt).toContain("negative preference/restriction/exclusion");
+    expect(mapSystemPrompt).toContain("date, speaker, quantity, completed work");
+
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("state specifically WHICH person, topic, or detail is missing");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("open recommendation/idea/preference questions");
+    expect(extractReaderFinalAnswer(JSON.stringify({
+      reasoning: "Memories only cover Caroline's pet, not Melanie's hobby.",
+      must_abstain: true,
+      final_answer: "Memories lack enough information about Melanie's weekend hobby."
+    }))).toBe("Memories lack enough information about Melanie's weekend hobby.");
+  });
 });

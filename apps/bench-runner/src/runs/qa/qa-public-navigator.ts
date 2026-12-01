@@ -1,54 +1,37 @@
 import {
-  CallerQueryCoordinatesSchema, CallerTaskEvidenceRequestSchema,
-  type CallerQueryCoordinates, type CallerTaskEvidenceRequest,
-  type ObservationIdentitySort, type PremiseGoal, type RealizationState, type TaskObjective
+  CallerTaskEvidenceRequestSchema,
+  type CallerQueryCoordinates, type CallerTaskEvidenceRequest
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import { convergeQaCandidates } from "./qa-chunked-reader.js";
+import {
+  adaptCoordinatesForQuery, planPublicRecallNavigation,
+  type NavigationPlan
+} from "./qa-contract-compiler.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { buildPostMergePinnedExcerpts, compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin } from "./qa-navigator-pack.js";
 import {
   acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, planAdjacentFrontierContinuations,
   planDeterministicOpenPointers, recordOpenedPointerSlot, type OpenedSlotCoverage, type PublicQaAcquisitionStats
 } from "./qa-public-acquisition.js";
-import { asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
-import { formatIsoWithUtcWeekday, packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
+import { asPublicRecord, collectOpenPointerRows } from "./qa-public-recall.js";
+import {
+  collectReceiptFollowupQueries, collectReceiptOpenPointerPlans, formatReceiptGapsBlock,
+  inspectTaskDeliveryReceipt, isRound1ReceiptSettled
+} from "./qa-receipt-feedback.js";
+import { packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet, type UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
-import { buildTaskEvidenceProposals, MAX_TASK_EVIDENCE_OBSERVATION_STEPS, mergeObservationProposals, parseJsonLenient } from "./qa-task-evidence-proposals.js";
+import {
+  buildTaskEvidenceProposals, MAX_TASK_EVIDENCE_OBSERVATION_STEPS, mergeTaskEvidenceRequests
+} from "./qa-task-evidence-proposals.js";
 
-const RECALL_LABEL_RE = /^R\d{2,4}$/u;
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
-const MAX_BRIDGE_QUERIES = 6;
-const MAX_DIRECTORY_LABELS = 4;
+export { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPlan };
+
 const MAX_FOLLOWUP_QUERIES = 2;
 const MAX_OPEN_POINTER_TOTAL = 32;
 const PRE_GROUNDING_RESERVED_OPENS = 4;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
-const CORPUS_DATE_SLACK_MS = 14 * 86_400_000;
-const DEFAULT_REALIZATION_STATES: readonly RealizationState[] = ["realized_current", "realized_historical"];
-const HYPOTHETICAL_REALIZATION_STATES: readonly RealizationState[] = ["realized_current", "realized_historical", "planned_or_hypothetical"];
-const COORDINATE_PLANNER_SYSTEM = [
-  "Plan bounded public memory navigation for Question given Current date, Initial snippets, and Directory lines.",
-  "Return ONE JSON object only with this exact schema:",
-  '{"question_time_intervals":[],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot","subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join","premise_descriptions":[string]}',
-  "1. question_time_intervals: DEFAULT TO []. Emit [{\"start\":\"YYYY-MM-DD\",\"end\":\"YYYY-MM-DD\"}] ONLY when Question restricts a recent relative window anchored to Current date (widen +-3 days); NEVER for open-ended When/Where/How-many or historical years.",
-  "2. bridge_queries (2..6 diverse <=8-word queries): Do NOT echo distractors or channels already covered in Initial snippets; probe complementary hypotheses, the queried person's own status/family/life when snippets show another speaker, and concrete venues/items/substitutes.",
-  "3. directory_labels (0..4 labels like R25): Select Directory labels not yet in pool, or Initial snippet labels needing adjacent turns.",
-  "4. evidence_conditions (0..2 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 exact anchor words.",
-  "5. subject_requirement: 'attributed_match' whenever Question asks about a specific person/speaker/user/possessor; 'any' only when ranging over all people.",
-  "6. include_hypothetical: true ONLY when Question asks about preferences, ideals, plans, goals, wishes, recommendations, or future intentions.",
-  "7. premise_mode & premise_descriptions: 'endpoint_delta' for time elapsed between two events [earlier, later]; 'same_referent_join' for one entity satisfying two joint predicates [pred1, pred2]; else 'none' with []."
-].join("\n");
 
-export interface NavigationPlan {
-  readonly status: "ok" | "fallback"; readonly queryCoordinates?: CallerQueryCoordinates;
-  readonly bridgeQueries: readonly string[]; readonly directoryLabels: readonly string[];
-  readonly objective: TaskObjective; readonly identitySort?: ObservationIdentitySort;
-  readonly subjectRequirement: "any" | "attributed_match";
-  readonly allowedRealizationStates: readonly RealizationState[];
-  readonly premiseGoals?: readonly PremiseGoal[];
-  readonly premiseDescriptions?: readonly string[];
-}
 export interface PublicQaNavigationStats extends PublicQaAcquisitionStats {
   readonly plannerStatus: "ok" | "fallback"; readonly bridgeRecallCalls: number;
   readonly issuedSpansOffered: number; readonly admittedProposalsSent: number;
@@ -67,22 +50,6 @@ export interface RunPublicQaNavigationInput {
   readonly runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
-/** Keeps valid `evidence_conditions` on follow-up/bridge queries: preserves `derived` (even with `anchors: []`), drops non-derived empty-anchor conditions. */
-export function adaptCoordinatesForQuery(
-  coords: CallerQueryCoordinates | undefined, queryText: string
-): CallerQueryCoordinates | undefined {
-  if (coords === undefined || coords.evidence_conditions === undefined || coords.evidence_conditions.length === 0) return coords;
-  const filtered = coords.evidence_conditions.map((cond) => ({
-    ...cond,
-    anchors: cond.anchors.filter((anchor) => queryText.includes(anchor))
-  }));
-  const kept = coords.evidence_relation === "derived" ? filtered : filtered.filter((cond) => cond.anchors.length > 0);
-  if (kept.length === 0) {
-    return coords.question_time === undefined ? undefined : { question_time: coords.question_time };
-  }
-  return { ...coords, evidence_conditions: kept };
-}
-
 function buildPublicRecallArgs(
   query: string, isoClock: string | undefined, maxResults: number,
   options?: Readonly<{ includeIssuedSpans?: boolean; queryCoordinates?: CallerQueryCoordinates; taskEvidence?: CallerTaskEvidenceRequest; responseView?: "passage" | "full" }>
@@ -99,129 +66,24 @@ function buildPublicRecallArgs(
   };
 }
 
-function formatPlannerInput(question: string, questionDate: string, initialRecall: unknown): string {
-  const formattedDate = formatIsoWithUtcWeekday(questionDate) ?? questionDate;
-  const snippetLines = collectPublicRecallRows(initialRecall).slice(0, 14).map((row, idx) => {
-    const label = typeof row.label === "string" ? row.label : `R${String(idx + 1).padStart(2, "0")}`;
-    const st = asPublicRecord(row.source_time);
-    const date = st?.kind === "known" && typeof st.at === "string" ? st.at.slice(0, 10) : "";
-    return `[${label}${date ? ` | date=${date}` : ""}] ${publicRecallContentText(row).replace(/\s+/gu, " ").trim().slice(0, 280)}`;
-  });
-  const dirLines = collectDirectoryRows(initialRecall)
-    .filter((entry) => entry.in_pool !== true && typeof entry.label === "string" && typeof entry.line === "string")
-    .slice(0, 28)
-    .map((entry) => `[${String(entry.label)}${typeof entry.date === "string" ? ` | date=${entry.date.slice(0, 10)}` : ""}] ${String(entry.line).slice(0, 200)}`);
-  return [
-    `Current date: ${formattedDate}`, `Question: ${question}`,
-    `Initial snippets:\n${snippetLines.length > 0 ? snippetLines.join("\n") : "(none)"}`,
-    `Directory lines:\n${dirLines.length > 0 ? dirLines.join("\n") : "(none)"}`
-  ].join("\n\n");
+function isTaskEvidenceValidationError(error: unknown): boolean {
+  const rec = asPublicRecord(error);
+  if (rec?.code === "VALIDATION") return true;
+  const msg = error instanceof Error ? error.message : String(error);
+  return /\b(?:validation|observation_proposals|equality_proposals|difference_proposals|task_evidence|span_id|time_span_id|max_source_bytes)\b/iu.test(msg);
 }
 
-function collectObservedCorpusDayBounds(initialRecall: unknown): { readonly minMs: number; readonly maxMs: number } | undefined {
-  const dayMs: number[] = [];
-  const pushDay = (iso: unknown): void => {
-    const day = typeof iso === "string" ? iso.slice(0, 10) : "";
-    if (!ISO_DATE_RE.test(day)) return;
-    const ms = Date.parse(`${day}T00:00:00.000Z`);
-    if (Number.isFinite(ms)) dayMs.push(ms);
-  };
-  for (const row of collectPublicRecallRows(initialRecall)) pushDay(asPublicRecord(row.source_time)?.at);
-  for (const entry of collectDirectoryRows(initialRecall)) pushDay(entry.date);
-  return dayMs.length === 0 ? undefined : { minMs: Math.min(...dayMs) - CORPUS_DATE_SLACK_MS, maxMs: Math.max(...dayMs) + CORPUS_DATE_SLACK_MS };
-}
-
-function fallbackNavigationPlan(): NavigationPlan {
-  return {
-    status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" },
-    subjectRequirement: "any", allowedRealizationStates: DEFAULT_REALIZATION_STATES
-  };
-}
-
-function parseNavigationPlan(
-  raw: string, question: string, validLabels: ReadonlySet<string>,
-  corpusBounds: { readonly minMs: number; readonly maxMs: number } | undefined
-): NavigationPlan {
-  const rec = parseJsonLenient(raw);
-  if (rec === undefined) return fallbackNavigationPlan();
-  const intervals = (Array.isArray(rec.question_time_intervals) ? rec.question_time_intervals : [])
-    .map(asPublicRecord)
-    .filter((iv): iv is Record<string, unknown> => {
-      if (iv === undefined || typeof iv.start !== "string" || typeof iv.end !== "string") return false;
-      if (!ISO_DATE_RE.test(iv.start) || !ISO_DATE_RE.test(iv.end) || iv.start > iv.end) return false;
-      if (corpusBounds === undefined) return true;
-      const sMs = Date.parse(`${iv.start}T00:00:00.000Z`), eMs = Date.parse(`${iv.end}T00:00:00.000Z`);
-      return eMs >= corpusBounds.minMs && sMs <= corpusBounds.maxMs;
-    })
-    .slice(0, 4).map((iv) => ({ start: String(iv.start), end: String(iv.end) }));
-  const validConditions = (Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions : [])
-    .flatMap((rawCond) => {
-      const cond = asPublicRecord(rawCond);
-      if (cond === undefined) return [];
-      const anchors = (Array.isArray(cond.anchors) ? cond.anchors : [])
-        .filter((a): a is string => typeof a === "string" && a.length > 0 && question.includes(a)).slice(0, 8);
-      const parsedCond = CallerQueryCoordinatesSchema.safeParse({ evidence_conditions: [{ ...cond, anchors }], evidence_relation: "derived" });
-      return parsedCond.success ? [parsedCond.data.evidence_conditions![0]!] : [];
-    }).slice(0, 2);
-  const coordCandidate = CallerQueryCoordinatesSchema.safeParse({
-    ...(intervals.length > 0 ? { question_time: { intervals } } : {}),
-    ...(validConditions.length > 0 ? { evidence_conditions: validConditions, evidence_relation: "derived" as const } : {})
-  });
-  const seenQ = new Set<string>([question.trim().toLowerCase()]);
-  const bridgeQueries: string[] = [];
-  for (const item of Array.isArray(rec.bridge_queries) ? rec.bridge_queries : []) {
-    if (typeof item !== "string") continue;
-    const cleaned = item.trim().slice(0, 160);
-    if (cleaned.length < 2 || seenQ.has(cleaned.toLowerCase())) continue;
-    seenQ.add(cleaned.toLowerCase()); bridgeQueries.push(cleaned);
-    if (bridgeQueries.length >= MAX_BRIDGE_QUERIES) break;
-  }
-  const directoryLabels = (Array.isArray(rec.directory_labels) ? rec.directory_labels : [])
-    .filter((l): l is string => typeof l === "string" && RECALL_LABEL_RE.test(l) && validLabels.has(l))
-    .slice(0, MAX_DIRECTORY_LABELS);
-  const objRaw = rec.objective_kind;
-  const objective: TaskObjective = objRaw === "exact_count" || objRaw === "enumerate" || objRaw === "latest" ? { kind: objRaw } : { kind: "open_qa" };
-  const sortRaw = rec.identity_sort;
-  const identitySort: ObservationIdentitySort | undefined = sortRaw === "event_instance" ? { kind: "event_instance" }
-    : sortRaw === "weekday_slot" ? { kind: "recurrence_slot", projection: "weekday" }
-      : sortRaw === "activity_slot" ? { kind: "recurrence_slot", projection: "activity_slot" }
-        : sortRaw === "entity" ? { kind: "entity" } : undefined;
-  const subjectRequirement = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
-  const allowedRealizationStates = rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES;
-  const premiseMode = rec.premise_mode;
-  const rawDescs = Array.isArray(rec.premise_descriptions)
-    ? rec.premise_descriptions.filter((d): d is string => typeof d === "string" && d.trim().length > 0).map((d) => d.trim().slice(0, 200)).slice(0, 2)
-    : [];
-  const hasDistinctPreds = rawDescs.length === 2 && rawDescs[0]!.toLowerCase() !== rawDescs[1]!.toLowerCase();
-  const premiseGoals: PremiseGoal[] | undefined = !hasDistinctPreds ? undefined
-    : premiseMode === "endpoint_delta"
-      ? [{ goal_id: "g1", endpoint_order: 0, predicate: rawDescs[0]! }, { goal_id: "g2", endpoint_order: 1, predicate: rawDescs[1]! }]
-      : premiseMode === "same_referent_join"
-        ? [{ goal_id: "g1", join_vars: ["referent"], predicate: rawDescs[0]! }, { goal_id: "g2", join_vars: ["referent"], predicate: rawDescs[1]! }]
-        : undefined;
-  const premiseDescriptions = premiseGoals === undefined ? undefined : rawDescs;
-  return {
-    status: "ok",
-    ...(coordCandidate.success && Object.keys(coordCandidate.data).length > 0 ? { queryCoordinates: coordCandidate.data } : {}),
-    bridgeQueries, directoryLabels, objective, subjectRequirement, allowedRealizationStates,
-    ...(identitySort === undefined ? {} : { identitySort }),
-    ...(premiseGoals === undefined ? {} : { premiseGoals }),
-    ...(premiseDescriptions === undefined ? {} : { premiseDescriptions })
-  };
-}
-
-/** Plans public coordinates, multi-hop bridge queries, and TaskContract in 1 bounded LLM call. */
-export async function planPublicRecallNavigation(
-  input: Readonly<{ question: string; questionDate: string; initialRecall: unknown; chat: QaChatFn }>
-): Promise<NavigationPlan> {
-  const validLabels = new Set<string>([
-    ...collectDirectoryRows(input.initialRecall).filter((r) => r.in_pool !== true && typeof r.label === "string").map((r) => String(r.label)),
-    ...collectPublicRecallRows(input.initialRecall).map((r, i) => typeof r.label === "string" ? r.label : `R${String(i + 1).padStart(2, "0")}`)
-  ]);
-  const corpusBounds = collectObservedCorpusDayBounds(input.initialRecall);
+async function runTaskEvidenceRecallWithContractFallback(
+  input: RunPublicQaNavigationInput, taskEvidence: CallerTaskEvidenceRequest, coords: CallerQueryCoordinates | undefined
+): Promise<{ readonly response: unknown; readonly effective: CallerTaskEvidenceRequest }> {
+  const opts = { includeIssuedSpans: true, responseView: "passage" as const, ...(coords === undefined ? {} : { queryCoordinates: coords }) };
   try {
-    return parseNavigationPlan(await input.chat(COORDINATE_PLANNER_SYSTEM, formatPlannerInput(input.question, input.questionDate, input.initialRecall)), input.question, validLabels, corpusBounds);
-  } catch { return fallbackNavigationPlan(); }
+    return { response: await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...opts, taskEvidence })), effective: taskEvidence };
+  } catch (error) {
+    if (!isTaskEvidenceValidationError(error)) throw error;
+    const contractOnly = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: taskEvidence.contract });
+    return { response: await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...opts, taskEvidence: contractOnly })), effective: contractOnly };
+  }
 }
 
 interface HybridPointerAcquisitionState {
@@ -285,6 +147,14 @@ async function tryOpenTrackedPointer(
   } catch { pointerAcq.stats.openPointerFailures += 1; return undefined; }
 }
 
+function extractResponseRootId(pointerAcq: HybridPointerAcquisitionState, args: Record<string, unknown>, resp: unknown): string | undefined {
+  const deliveryId = typeof args.delivery_id === "string" ? args.delivery_id : undefined;
+  const label = typeof args.label === "string" ? args.label : undefined;
+  const fromSlot = deliveryId && label ? pointerAcq.openedSlotRootIds.get(`${deliveryId}:${label}`) : undefined;
+  const rootId = fromSlot ?? asPublicRecord(asPublicRecord(resp)?.target)?.root_id ?? asPublicRecord(collectOpenPointerRows(resp)[0]?.target)?.root_id;
+  return typeof rootId === "string" && rootId.length > 0 ? rootId : undefined;
+}
+
 async function openDirectoryRefsList(
   pointerAcq: HybridPointerAcquisitionState, selectedDirRefs: readonly string[], dirMenu: readonly UnopenedDirectoryMenuEntry[],
   maxOpens: number, maxBudget: number, openFullPointer: (args: Record<string, unknown>) => Promise<unknown>
@@ -295,11 +165,11 @@ async function openDirectoryRefsList(
     if (prepended.length >= maxOpens || pointerAcq.stats.openPointerAttempts >= maxBudget) break;
     const entry = dirByRef.get(ref);
     if (entry === undefined) continue;
-    const resp = await tryOpenTrackedPointer(pointerAcq, { delivery_id: entry.deliveryId, label: entry.label, byte_budget: 24_576, adjacent_turns: 2 }, "open_directory", openFullPointer, prepended);
+    const args = { delivery_id: entry.deliveryId, label: entry.label, byte_budget: 24_576, adjacent_turns: 2 };
+    const resp = await tryOpenTrackedPointer(pointerAcq, args, "open_directory", openFullPointer, prepended);
     if (resp === undefined) continue;
-    const rootId = pointerAcq.openedSlotRootIds.get(`${entry.deliveryId}:${entry.label}`) ??
-      asPublicRecord(asPublicRecord(resp)?.target)?.root_id ?? asPublicRecord(collectOpenPointerRows(resp)[0]?.target)?.root_id;
-    if (typeof rootId === "string" && rootId.length > 0) rootIds.add(rootId);
+    const rootId = extractResponseRootId(pointerAcq, args, resp);
+    if (rootId !== undefined) rootIds.add(rootId);
   }
   if (prepended.length > 0) pointerAcq.pointerResponses.unshift(...prepended);
   return { rootIds, responses: prepended };
@@ -356,9 +226,7 @@ async function openFollowupPointers(
 function fillDirectoryRefs(
   chosen: readonly string[], menuEntries: readonly UnopenedDirectoryMenuEntry[], focus: ReadonlySet<string>, maxFill = 3, initialDeliveryId?: string
 ): readonly string[] {
-  const byRef = new Set(menuEntries.map((d) => d.ref));
-  const resolvedChosen: string[] = [];
-  const seen = new Set<string>();
+  const byRef = new Set(menuEntries.map((d) => d.ref)), resolvedChosen: string[] = [], seen = new Set<string>();
   for (const item of chosen) {
     const match = byRef.has(item) ? item
       : menuEntries.find((d) => d.label === item && (initialDeliveryId === undefined || d.deliveryId === initialDeliveryId))?.ref;
@@ -388,22 +256,24 @@ function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, openedSlo
   return keys;
 }
 
-/** Executes bounded public navigation with open-before-ground ordering, full TaskContract, and server-bound proposals. */
+/** Executes 2-round receipt-driven closed-loop public navigation, TaskContract compilation, and packing. */
 export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): Promise<PublicQaNavigationResult> {
   const initialRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, { includeIssuedSpans: true }));
-  const plan = await planPublicRecallNavigation({ question: input.question, questionDate: input.questionDate, initialRecall, chat: input.chat });
+  const plan = await planPublicRecallNavigation({
+    question: input.question, questionDate: input.questionDate,
+    ...(input.isoClock === undefined ? {} : { isoClock: input.isoClock }), initialRecall, chat: input.chat
+  });
   const queryCoordinates = plan.queryCoordinates;
-  const bridgeQueries = plan.bridgeQueries.length > 0 ? plan.bridgeQueries : queryCoordinates !== undefined ? [input.question] : [];
+  const round1Queries = queryCoordinates !== undefined ? [input.question, ...plan.bridgeQueries] : [...plan.bridgeQueries];
   const bridgeResponses: unknown[] = [];
-  for (const bq of bridgeQueries) {
-    const coords = adaptCoordinatesForQuery(queryCoordinates, bq);
-    bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(bq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) })));
+  for (const rq of round1Queries) {
+    const coords = adaptCoordinatesForQuery(queryCoordinates, rq);
+    bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(rq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) })));
   }
   const openFullPointer = async (args: Record<string, unknown>) => input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
-  const pointerAcq = await acquireHybridPointers({ question: input.question, initialRecall, directoryLabels: plan.directoryLabels, bridgeQueries, bridgeResponses, openFullPointer });
-  const focusTokens = surfaceTokenSet([input.question, ...bridgeQueries].join(" "));
+  const pointerAcq = await acquireHybridPointers({ question: input.question, initialRecall, directoryLabels: plan.directoryLabels, bridgeQueries: round1Queries, bridgeResponses, openFullPointer });
+  const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
 
-  // Open-Before-Ground: resolve high-overlap directory clues & 2-hop/3-hop frontier BEFORE Call-2 grounding (reserving 4 calls for post-Call-2).
   const preBudget = MAX_OPEN_POINTER_TOTAL - PRE_GROUNDING_RESERVED_OPENS;
   const initialDeliveryId = typeof asPublicRecord(initialRecall)?.delivery_id === "string" ? String(asPublicRecord(initialRecall)!.delivery_id) : undefined;
   const preDirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
@@ -416,52 +286,70 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const proposalContractOpts = {
     objective: plan.objective, subjectRequirement: plan.subjectRequirement, allowedRealizationStates: plan.allowedRealizationStates,
     ...(plan.identitySort === undefined ? {} : { identitySort: plan.identitySort }),
+    ...(plan.temporalRequirement === undefined ? {} : { temporalRequirement: plan.temporalRequirement }),
     ...(plan.premiseGoals === undefined ? {} : { premiseGoals: plan.premiseGoals }),
     ...(plan.premiseDescriptions === undefined ? {} : { premiseDescriptions: plan.premiseDescriptions })
   };
   const proposed = await buildTaskEvidenceProposals({
     question: input.question, questionDate: input.questionDate, ...proposalContractOpts,
-    priorQueries: [input.question, ...bridgeQueries], menu, dirMenu, chat: input.chat
+    priorQueries: [input.question, ...round1Queries], menu, dirMenu, chat: input.chat
   });
 
-  const followupRecalls: Array<{ readonly query: string; readonly response: unknown }> = [];
-  for (const fq of proposed.followupQueries) {
-    const coords = adaptCoordinatesForQuery(queryCoordinates, fq);
-    const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) }));
-    bridgeResponses.push(resp); followupRecalls.push({ query: fq, response: resp });
-  }
-  const postOpenedDirs = await openDirectoryRefsList(pointerAcq, proposed.directoryRefs, dirMenu, 3, MAX_OPEN_POINTER_TOTAL, openFullPointer);
-  const followupPtrResponses = await openFollowupPointers(pointerAcq, followupRecalls, openFullPointer);
-  let effectiveTaskEvidence = proposed.request;
-  let offeredSpanCount = menu.length;
-  if (followupRecalls.length > 0 || postOpenedDirs.responses.length > 0 || followupPtrResponses.length > 0) {
-    const priorSpanIds = new Set(menu.map((m) => m.spanId));
-    const newMenu = collectCandidateSpanMenu(followupRecalls.map((f) => f.response), [...postOpenedDirs.responses, ...followupPtrResponses], focusTokens)
-      .filter((m) => !priorSpanIds.has(m.spanId))
-      .map((m, idx) => ({ ...m, ref: `C${String(idx + 1).padStart(2, "0")}` }));
+  const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
+  const round1Run = await runTaskEvidenceRecallWithContractFallback(input, proposed.request, finalCoords);
+  let effectiveTaskEvidence = round1Run.effective, finalRecall = round1Run.response, offeredSpanCount = menu.length;
+  const round2RootIds = new Set<string>();
+  const receipt1 = inspectTaskDeliveryReceipt(round1Run.response);
+
+  if (!isRound1ReceiptSettled(receipt1, proposed)) {
+    const round2Queries = collectReceiptFollowupQueries(receipt1, proposed, plan.premiseGoals, [input.question, ...round1Queries]);
+    const round2Recalls: Array<{ readonly query: string; readonly response: unknown }> = [];
+    for (const fq of round2Queries) {
+      const coords = adaptCoordinatesForQuery(queryCoordinates, fq);
+      const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) }));
+      bridgeResponses.push(resp); round2Recalls.push({ query: fq, response: resp });
+    }
+    const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
+    const receiptPlans = collectReceiptOpenPointerPlans({
+      receipt: receipt1, proposals1: proposed, dirMenu, recalls: [round1Run.response, ...bridgeResponses, initialRecall],
+      openedSlotKeys: pointerAcq.openedSlotKeys, openedRootIds
+    });
+    const round2DirPrepended: unknown[] = [], round2OtherPtrs: unknown[] = [];
+    for (const rp of receiptPlans) {
+      if (pointerAcq.stats.openPointerAttempts >= MAX_OPEN_POINTER_TOTAL) break;
+      const dest = rp.isDirectory ? round2DirPrepended : round2OtherPtrs;
+      const resp = await tryOpenTrackedPointer(pointerAcq, rp.args, rp.kind, openFullPointer, dest);
+      if (resp !== undefined && rp.isDirectory) {
+        const rid = extractResponseRootId(pointerAcq, rp.args, resp);
+        if (rid !== undefined) round2RootIds.add(rid);
+      }
+    }
+    if (round2DirPrepended.length > 0) pointerAcq.pointerResponses.unshift(...round2DirPrepended);
+    if (round2OtherPtrs.length > 0) pointerAcq.pointerResponses.push(...round2OtherPtrs);
+    const followupPtrs = await openFollowupPointers(pointerAcq, round2Recalls, openFullPointer);
+    const excludeSpanKeys = new Set(menu.map((m) => m.spanId));
+    const round2PtrResponses = [...round2DirPrepended, ...round2OtherPtrs, ...followupPtrs];
+    const newMenu = collectCandidateSpanMenu([round1Run.response, ...round2Recalls.map((f) => f.response)], round2PtrResponses, focusTokens, excludeSpanKeys);
     if (newMenu.length > 0) {
       offeredSpanCount += newMenu.length;
+      const receiptGaps = formatReceiptGapsBlock(receipt1, plan.premiseGoals);
       const incremental = await buildTaskEvidenceProposals({
         question: input.question, questionDate: input.questionDate, ...proposalContractOpts,
-        priorQueries: [input.question, ...bridgeQueries, ...proposed.followupQueries], menu: newMenu, dirMenu: [], chat: input.chat
+        priorQueries: [input.question, ...round1Queries, ...round2Queries],
+        ...(effectiveTaskEvidence.observation_proposals === undefined ? {} : { priorProposals: effectiveTaskEvidence.observation_proposals }),
+        ...(receiptGaps.length === 0 ? {} : { receiptGaps }),
+        menu: newMenu, dirMenu: [], chat: input.chat
       });
-      const merged = mergeObservationProposals(proposed.request.observation_proposals ?? [], incremental.request.observation_proposals ?? []);
-      if (merged.length > 0) {
-        effectiveTaskEvidence = CallerTaskEvidenceRequestSchema.parse({ ...proposed.request, observation_proposals: merged });
+      if (incremental.count > 0 || (incremental.request.equality_proposals?.length ?? 0) > 0) {
+        const merged = mergeTaskEvidenceRequests(effectiveTaskEvidence, incremental.request);
+        const round2Run = await runTaskEvidenceRecallWithContractFallback(input, merged, finalCoords);
+        effectiveTaskEvidence = round2Run.effective;
+        finalRecall = round2Run.response;
       }
     }
   }
 
-  const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
-  const finalRecallOpts = { responseView: "passage" as const, ...(finalCoords === undefined ? {} : { queryCoordinates: finalCoords }) };
-  let finalRecall: unknown;
-  try {
-    finalRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...finalRecallOpts, taskEvidence: effectiveTaskEvidence }));
-  } catch {
-    effectiveTaskEvidence = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: proposed.request.contract });
-    finalRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...finalRecallOpts, taskEvidence: effectiveTaskEvidence }));
-  }
-  const admittedRootIds = new Set([...collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds), ...preOpenedDirs.rootIds, ...postOpenedDirs.rootIds]);
+  const admittedRootIds = new Set([...collectAdmittedObjectKeys(effectiveTaskEvidence, pointerAcq.openedSlotRootIds), ...preOpenedDirs.rootIds, ...round2RootIds]);
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     admittedRootIds, openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,

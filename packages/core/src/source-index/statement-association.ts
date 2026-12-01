@@ -17,11 +17,11 @@ export function collapseStatementCandidates(candidates: readonly SourceIndexLexi
 
 export const STATEMENT_ASSOCIATION_KEYS_PER_ROOT = 16;
 // The key target is the scanned page's object, kept by reference.
-type Retained = Readonly<{ cosine: number; embedding: Float32Array; key: SourceIndexTarget }>;
+type Retained = Readonly<{ score: number; cosine: number; embedding: Float32Array; key: SourceIndexTarget }>;
 
 /** Evidence condition vectors bound to the admitted proposal. Not supplied and unavailable stay distinct. */
 export type EvidenceDemands = Readonly<{ status: "ready"; vectors: readonly Float32Array[]; conditions: readonly EvidenceCondition[];
-  derived?: boolean }>
+  derived?: boolean; profile_id?: string }>
   | Readonly<{ status: "not_supplied" | "unavailable"; reason: string }>;
 
 /** Reads the host role and anchor tokens of one root's retained keys, charging the acquisition ledger. */
@@ -66,7 +66,7 @@ export type StatementAssociation = Readonly<{
   statements: number;
   coverage: readonly (readonly (number | null)[])[];
   possible?: readonly (readonly boolean[])[];
-  /** Same [root][condition] shape as coverage: cosine of the winning key's relation vector, or null. */
+  /** Same [root][condition] shape as coverage: relation cosine paired with the selected key, or null. */
   relations?: readonly (readonly (number | null)[])[];
   /** Derived relation only: per cell, the host-message span of the key behind the necessary value
    * (with the prompt an assistant witness answers). */
@@ -91,7 +91,7 @@ export type StatementAssociationRetentionObservation = Readonly<{
   reason: string | null; required_bytes: number | null; available_bytes: number; retained_bytes: number | null;
 }>;
 
-const retentionBytes = (dimensions: number) => dimensions * 4 + 48;
+const retentionBytes = (dimensions: number) => dimensions * 4 + 56;
 
 /** Includes key capture and a conservative retained-graph bound. Statement scoring is
  * charged on the same acquisition ledger when evidence statements are supplied. */
@@ -99,7 +99,7 @@ export function quoteStatementAssociation(roots: number, windows: number, dimens
   const retainedKeys = Math.min(windows, roots * STATEMENT_ASSOCIATION_KEYS_PER_ROOT);
   const statements = EVIDENCE_CONDITION_LIMITS.max_conditions;
   const relationWork = retainedKeys * dimensions * (statements + 1);
-  return { work_units: windows * dimensions + retainedKeys * (dimensions * 3 + 16) + roots * roots + relationWork
+  return { work_units: windows * dimensions * (1 + statements) + retainedKeys * (dimensions * 3 + 16) + roots * roots + relationWork
       + openingRankWork(roots, statements),
     memory_bytes: windows * retentionBytes(dimensions) + retainedKeys * (dimensions * 84 + 1088)
       + roots * roots * 128 + 4096 + retainedKeys * dimensions * 4 + roots * (16 + statements * 16) };
@@ -129,16 +129,19 @@ export function bindEvidenceDemands(conditions: readonly EvidenceCondition[] | u
     return { status: "unavailable", reason: "evidence_statement_preparation_absent" };
   }
   const vectors: Float32Array[] = [];
+  let profileId = query.status === "available" ? query.profile_id : undefined;
   for (const [index, route] of prepared.entries()) {
     const vector = route.vector;
     if (vector.status !== "available") return { status: "unavailable", reason: vector.reason };
     if (vector.input_digest !== sourceEmbeddingInputDigest(statements[index]!)
-      || query.status === "available" && vector.profile_id !== query.profile_id) {
+      || profileId !== undefined && vector.profile_id !== profileId) {
       return { status: "unavailable", reason: "evidence_statement_preparation_mismatch" };
     }
+    profileId = vector.profile_id;
     vectors.push(vector.embedding);
   }
-  return { status: "ready", vectors, conditions, ...(relation === "derived" ? { derived: true } : {}) };
+  return { status: "ready", vectors, conditions, ...(profileId === undefined ? {} : { profile_id: profileId }),
+    ...(relation === "derived" ? { derived: true } : {}) };
 }
 
 /** Same arithmetic as the declared offline rule: one left-to-right Float64 pass over Float32 values. */
@@ -151,6 +154,18 @@ export function statementKeyCosine(key: Float32Array, demand: Float32Array): num
   return dot / Math.sqrt(keyNorm * demandNorm);
 }
 
+export function maxConditionKeyCosine(embedding: Float32Array, vectors: readonly Float32Array[],
+  meter: SourceSemanticResourceLedger): number {
+  meter.charge(embedding.length * vectors.length, 0, "statement vector condition scoring");
+  let max = -Infinity;
+  for (const vector of vectors) {
+    if (vector.length !== embedding.length) continue;
+    const cosine = statementKeyCosine(embedding, vector);
+    if (Number.isFinite(cosine)) max = Math.max(max, cosine);
+  }
+  return max;
+}
+
 type StatementWitnessFact = Extract<SourceIndexStatementWitnessRead, { status: "ready" }>["witnesses"][number];
 
 /** A reply depends on the prompt it answers: an assistant witness takes the user message before it. */
@@ -161,39 +176,51 @@ function assistantPromptSpan(messages: readonly Pick<HostOccurrence, "role" | "u
   }, null);
 }
 
+function matchesCondition(fact: StatementWitnessFact, condition: EvidenceCondition, anchorIndex: ReadonlyMap<string, number>): boolean {
+  return fact.role === condition.speaker && (condition.anchors.length === 0
+    || condition.anchors.some(anchor => fact.anchors[anchorIndex.get(anchor)!] === true));
+}
+
 function scoreRootStatements(
   kept: readonly Retained[], facts: readonly StatementWitnessFact[],
   times: readonly ("satisfied" | "violated" | "unknown")[] | undefined,
   demands: Extract<EvidenceDemands, { status: "ready" }>,
   anchorIndex: ReadonlyMap<string, number>, messages: readonly Pick<HostOccurrence, "role" | "utf8_span">[],
-  windowActive: boolean
+  windowActive: boolean, overlays?: ReadonlyMap<string, Float32Array>
 ): { coverage: (number | null)[]; possible: boolean[]; cells: ((readonly [number, number]) | null)[];
-  winners: (SourceIndexTarget | null)[] } {
+  relations: (number | null)[] } {
   const open = Array<boolean>(demands.vectors.length).fill(windowActive && kept.length === 0);
   const cells: ((readonly [number, number]) | null)[] = [];
-  const winners: (SourceIndexTarget | null)[] = [];
+  const relations: (number | null)[] = [];
   const coverage = demands.vectors.map((vector, index) => {
     const condition = demands.conditions[index]!;
     let best: number | null = null;
-    let span: readonly [number, number] | null = null;
-    let winner: SourceIndexTarget | null = null;
+    let bestRelation: number | null = null;
+    let winner: Retained | undefined;
     for (let position = 0; position < kept.length; position++) {
       const key = kept[position]!;
       const fact = facts[position]!;
       const time = times?.[position] ?? "satisfied";
-      if (fact.role !== condition.speaker || condition.anchors.length > 0
-        && !condition.anchors.some(anchor => fact.anchors[anchorIndex.get(anchor)!] === true) || time === "violated") {
+      if (!matchesCondition(fact, condition, anchorIndex) || time === "violated") {
         continue;
       }
       if (time === "unknown") { open[index] = true; continue; }
       const value = statementKeyCosine(key.embedding, vector);
-      if (value > (best ?? -Infinity)) {
+      if (!Number.isFinite(value)) continue;
+      const overlay = overlays?.get(key.key.root_key);
+      const relation = overlay === undefined ? null : statementKeyCosine(overlay, vector);
+      const relationScore = relation !== null && Number.isFinite(relation) ? relation : null;
+      // Both cosines and the delivered span must come from one eligible key.
+      if (value > (best ?? -Infinity)
+        || value === best && ((relationScore ?? -Infinity) > (bestRelation ?? -Infinity)
+          || relationScore === bestRelation && key.cosine > winner!.cosine)) {
         best = value;
-        winner = key.key;
-        span = key.key.auxiliary === undefined ? null : [...key.key.auxiliary.source_span];
+        bestRelation = relationScore;
+        winner = key;
       }
     }
-    winners.push(best === null ? null : winner);
+    relations.push(bestRelation);
+    const span = winner?.key.auxiliary?.source_span ?? null;
     if (span !== null && condition.speaker === "assistant") {
       const asked = assistantPromptSpan(messages, span[0]);
       cells.push(asked === null ? span : [asked[0], span[1]]);
@@ -202,7 +229,7 @@ function scoreRootStatements(
     }
     return best;
   });
-  return { coverage, possible: open, cells, winners };
+  return { coverage, possible: open, cells, relations };
 }
 
 /** Optional retention cannot cancel the underlying scan or nomination. */
@@ -218,22 +245,29 @@ export class StatementKeyRetention {
   public constructor(private readonly meter: SourceSemanticResourceLedger,
     private readonly refused: (phase: string) => void, private readonly demands: EvidenceDemands) {}
 
-  public consider(root: string, cosine: number, embedding: Float32Array, key: SourceIndexTarget): void {
+  public consider(root: string, cosine: number, embedding: Float32Array, key: SourceIndexTarget,
+    conditionScore?: number): void {
     if (this.abandoned) return;
     if (!Number.isFinite(cosine) || this.dimensions !== undefined && embedding.length !== this.dimensions) {
       this.abandon("statement key association incompatible dimensions"); return;
     }
+    const condition = conditionScore !== undefined && Number.isFinite(conditionScore) ? conditionScore : -Infinity;
     const kept = this.byRoot.get(root) ?? [];
-    if (kept.length === STATEMENT_ASSOCIATION_KEYS_PER_ROOT && kept.at(-1)!.cosine >= cosine) return;
+    const score = Math.max(cosine, condition);
+    const duplicate = kept.findIndex(row => row.key.root_key === key.root_key);
+    if (duplicate !== -1 && (kept[duplicate]!.score > score
+        || kept[duplicate]!.score === score && kept[duplicate]!.cosine >= cosine)) return;
+    const precedes = (other: Retained) => other.score < score || other.score === score && other.cosine < cosine;
+    if (duplicate === -1 && kept.length === STATEMENT_ASSOCIATION_KEYS_PER_ROOT && !precedes(kept.at(-1)!)) return;
     if (!this.fund(embedding.length, retentionBytes(embedding.length), "statement key association retention")) return;
     let norm = 0;
     for (const value of embedding) norm += value * value;
     if (!Number.isFinite(norm)) { this.abandon("statement key association invalid vector"); return; }
     this.dimensions ??= embedding.length;
-    const row = { cosine, embedding: embedding.slice(), key };
-    const at = kept.findIndex(other => other.cosine < cosine);
-    if (kept.length < STATEMENT_ASSOCIATION_KEYS_PER_ROOT) this.retainedKeyCount++;
-    kept.splice(at === -1 ? kept.length : at, 0, row);
+    if (duplicate !== -1) kept.splice(duplicate, 1);
+    else if (kept.length < STATEMENT_ASSOCIATION_KEYS_PER_ROOT) this.retainedKeyCount++;
+    const at = kept.findIndex(precedes);
+    kept.splice(at === -1 ? kept.length : at, 0, { score, cosine, embedding: embedding.slice(), key });
     if (kept.length > STATEMENT_ASSOCIATION_KEYS_PER_ROOT) kept.pop();
     this.byRoot.set(root, kept);
   }
@@ -293,60 +327,53 @@ export class StatementKeyRetention {
     const anchorIndex = new Map(anchors.map((anchor, index) => [anchor, index]));
     const coverage: (number | null)[][] = [], possible: boolean[][] = [], spans: ((readonly [number, number]) | null)[][] = [];
     const firstMessageEnds: (number | undefined)[] = [];
-    const winners: (SourceIndexTarget | null)[][] = [];
+    const relations: (number | null)[][] = [];
     for (const root of roots) {
       const kept = this.byRoot.get(root) ?? [];
       const loaded = this.loadRootWitness(root, kept, anchors, statements, witnesses, window);
       if (loaded === undefined) return undefined;
-      const scored = scoreRootStatements(kept, loaded.facts, loaded.times, demands, anchorIndex, loaded.messages, window !== undefined);
+      const eligible = relationReader === undefined ? [] : kept.flatMap((row, index) =>
+        (loaded.times?.[index] ?? "satisfied") === "satisfied"
+          && demands.conditions.some(condition => matchesCondition(loaded.facts[index]!, condition, anchorIndex))
+          ? [row.key.root_key] : []);
+      const overlays = this.readRootRelations(eligible, relationReader);
+      if (overlays === "unavailable") return undefined;
+      const scored = scoreRootStatements(kept, loaded.facts, loaded.times, demands, anchorIndex,
+        loaded.messages, window !== undefined, overlays);
       coverage.push(scored.coverage);
       possible.push(scored.possible);
       spans.push(scored.cells);
       firstMessageEnds.push(loaded.messages[0]?.utf8_span[1]);
-      winners.push(scored.winners);
+      relations.push(scored.relations);
     }
-    const relations = this.scoreWinningRelations(demands.vectors, coverage, winners, relationReader);
-    if (relations === "unavailable") return undefined;
     const openings = openingStatements(coverage, spans, statements)
       .map((statement, row) => evidenceOpening(statement, spans[row]!, firstMessageEnds[row]));
     this.observed = { status: "ready", reason: null, ...counts, statements };
     this.byRoot.clear();
-    const hasFiniteRelation = Array.isArray(relations) && relations.some(row => row.some(value => value !== null));
+    const hasFiniteRelation = relations.some(row => row.some(value => value !== null));
     return { roots: [...roots], statements, coverage, ...(window === undefined ? {} : { possible }),
       ...(hasFiniteRelation ? { relations } : {}),
       ...(demands.derived === true ? { spans } : {}), openings,
       decision: { refused: null, applied: false, pareto: "not_run" } };
   }
 
-  private scoreWinningRelations(vectors: readonly Float32Array[], coverage: readonly (readonly (number | null)[])[],
-    winners: readonly (readonly (SourceIndexTarget | null)[])[], relationReader: StatementRelationReader | undefined):
-    (number | null)[][] | undefined | "unavailable" {
-    if (relationReader === undefined) return undefined;
-    const keys = [...new Set(winners.flatMap(row => row.flatMap(key => key === null ? [] : [key.root_key])))];
-    const read = keys.length === 0 ? { status: "ready" as const, vectors: [] as const } : relationReader(keys);
+  private readRootRelations(keys: readonly string[], relationReader: StatementRelationReader | undefined):
+    ReadonlyMap<string, Float32Array> | undefined | "unavailable" {
+    if (keys.length === 0 || relationReader === undefined) return undefined;
+    const read = relationReader(keys);
     if (read === undefined) return undefined;
     if (read.status !== "ready" || read.vectors.length !== keys.length) {
       this.abandon(read.status === "unknown" ? read.reason : "statement_relation_read_misaligned"); return "unavailable";
     }
-    const byKey = new Map(keys.map((key, index) => [key, read.vectors[index]!]));
-    const expected = this.dimensions ?? vectors[0]?.length;
-    for (const embedding of byKey.values()) {
+    const byKey = new Map<string, Float32Array>();
+    for (const [index, embedding] of read.vectors.entries()) {
       if (embedding == null) continue;
-      if (expected === undefined || embedding.length !== expected || embedding.some(value => !Number.isFinite(value))) {
+      if (embedding.length !== this.dimensions || embedding.some(value => !Number.isFinite(value))) {
         this.abandon("statement relation association incompatible dimensions"); return "unavailable";
       }
+      byKey.set(keys[index]!, embedding);
     }
-    const relations: (number | null)[][] = [];
-    for (let row = 0; row < coverage.length; row++) {
-      const cells: (number | null)[] = [];
-      for (let column = 0; column < vectors.length; column++) {
-        if (coverage[row]![column] === null) { cells.push(null); continue; }
-        const winner = winners[row]?.[column] ?? null, embedding = winner === null ? null : byKey.get(winner.root_key) ?? null;
-        cells.push(embedding == null ? null : statementKeyCosine(embedding, vectors[column]!));
-      }
-      relations.push(cells);
-    }
-    return relations;
+    return byKey;
   }
 
   private loadRootWitness(
@@ -389,88 +416,4 @@ export function restrictStatementAssociation(association: StatementAssociation,
     decision: association.decision };
 }
 
-/** Another instance of a placed condition, delivered as its witness message after the first five. */
-type EvidenceWitnessVariant = Readonly<{ root: string; statement: number; root_position: number;
-  support_span: Readonly<{ start_byte: number; end_byte: number }> }>;
-
-export type EvidenceCoverageInjection = Readonly<{ statement: number; root_position: number }
-  & ({ status: "injected"; slot: number } | { status: "no_free_slot" })>;
-
-/** One selection over the witness matrix, lexicographic over conditions: first the conditions whose top
- * (best-scoring necessary witness; ties to the earlier position) is in the first five, then the conditions
- * with any necessary or possible witness there, then source order. Each condition in order whose top lies
- * outside the first five replaces the slot 5..2 that maximizes that pair (ties: the lowest slot), only if it
- * strictly improves. Slot 1 and membership are fixed; each promoted tail root exchanges with the displaced head root in
- * source order, so unaffected intermediate tail slots stay unshifted.
- * Under a derived relation, each placed top's condition then brings its rank 2-5 witnesses from roots outside the first
- * five, in condition and rank order, delivered as their witness messages immediately after the first five; nothing in the
- * first five moves. Remaining tail slots still use that exchange.
- * A selection over observed witnesses, not proof that the injected root answers the condition. */
-export function selectEvidenceWitnesses(order: readonly string[], association: StatementAssociation,
-  meter: SourceSemanticResourceLedger) {
-  const statements = association.statements, head = Math.min(5, order.length);
-  meter.charge(order.length * (statements + 2) + 4 * statements * statements * head,
-    order.length * 16 + statements * 128, "evidence witness selection");
-  const index = new Map(association.roots.map((root, i) => [root, i]));
-  const necessary = (root: string, statement: number) => {
-    const row = index.get(root); return row === undefined ? null : association.coverage[row]![statement]!;
-  };
-  const witnessed = (root: string, statement: number) => necessary(root, statement) !== null
-    || association.possible?.[index.get(root) ?? -1]?.[statement] === true;
-  const tops = Array.from({ length: statements }, (_, statement) => {
-    let top: number | null = null, best = -Infinity;
-    order.forEach((root, position) => {
-      const value = necessary(root, statement);
-      if (value !== null && value > best) { top = position; best = value; }
-    });
-    return top;
-  });
-  const topRoots = tops.flatMap(top => top === null ? [] : [order[top]!]);
-  const objective = (first: readonly string[]) => [topRoots.filter(root => first.includes(root)).length,
-    Array.from({ length: statements }, (_, statement) => first.some(root => witnessed(root, statement))).filter(Boolean).length] as const;
-  const better = (a: readonly number[], b: readonly number[]) => a[0]! > b[0]! || a[0] === b[0] && a[1]! > b[1]!;
-  const out = order.slice(0, head), injections: EvidenceCoverageInjection[] = [];
-  tops.forEach((top, statement) => {
-    if (top === null) return;
-    const root = order[top]!;
-    if (out.includes(root)) return;
-    let best: { slot: number; value: readonly number[] } | undefined;
-    for (let slot = head - 1; slot >= 1; slot--) {
-      const trial = out.slice(); trial[slot] = root;
-      const value = objective(trial);
-      if (best === undefined || better(value, best.value)) best = { slot, value };
-    }
-    if (best === undefined || !better(best.value, objective(out))) {
-      injections.push({ statement, root_position: top + 1, status: "no_free_slot" }); return;
-    }
-    out[best.slot] = root;
-    injections.push({ statement, root_position: top + 1, status: "injected", slot: best.slot + 1 });
-  });
-  const chosen = new Set(out), variants: EvidenceWitnessVariant[] = [];
-  // Derived relation: each placed top's condition brings its rank 2-5 witnesses from outside the first five.
-  if (association.spans !== undefined) {
-    meter.charge(statements * order.length * 4, statements * 5 * 64, "evidence witness variants");
-    tops.forEach((top, statement) => {
-      if (top === null || !chosen.has(order[top]!)) return;
-      const ranked = order.map((root, position) => ({ root, position, value: necessary(root, statement) }))
-        .filter((row): row is { root: string; position: number; value: number } => row.value !== null)
-        .sort((a, b) => b.value - a.value || a.position - b.position).slice(1, 5);
-      for (const { root, position } of ranked) {
-        const span = association.spans![index.get(root)!]![statement];
-        if (chosen.has(root) || span == null) continue;
-        chosen.add(root);
-        variants.push({ root, statement, root_position: position + 1, support_span: { start_byte: span[0], end_byte: span[1] } });
-      }
-    });
-  }
-  const origHead = order.slice(0, head);
-  const bySource = (a: string, b: string) => order.indexOf(a) - order.indexOf(b);
-  const promoted = out.filter(root => !origHead.includes(root)).sort(bySource);
-  const evicted = origHead.filter(root => !out.includes(root)).sort(bySource);
-  const tail = order.slice(head);
-  for (let k = 0; k < promoted.length; k++) tail[tail.indexOf(promoted[k]!)] = evicted[k]!;
-  const moved = variants.map(row => row.root);
-  const base_order = [...out, ...tail];
-  return { order: [...out, ...moved, ...tail.filter(root => !chosen.has(root))], base_order,
-    top_positions: tops.map(top => top === null ? null : top + 1), injections, variants };
-}
+export { selectEvidenceWitnesses, type EvidenceCoverageInjection } from "./statement-witness-selection.js";

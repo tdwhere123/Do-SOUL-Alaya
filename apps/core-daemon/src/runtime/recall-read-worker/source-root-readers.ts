@@ -1,13 +1,128 @@
 import { sourceRecallTarget } from "@do-soul/alaya-protocol";
-import { fieldContractSha256, readSourceDependencyDelivery, toSourceRootObserverRow, type ObserverReaders } from "@do-soul/alaya-core";
+import {
+  fieldContractSha256,
+  readSourceDependencyDelivery,
+  toSourceObserverRow,
+  toSourceRootObserverRow,
+  type ObserverReaders
+} from "@do-soul/alaya-core";
 import {
   SqliteEvidenceCapsuleRepo,
   SqliteFieldSourceRecordRepo,
+  SqliteIndexedRecallProjection,
+  SqliteMemoryRecallReader,
   SqliteRelationRecallReader,
   SqliteSourceIndexRepository,
   SqliteSourceRootRecallReader,
   type StorageDatabase
 } from "@do-soul/alaya-storage";
+import { storedMeasurementReaders } from "./stored-measurement-readers.js";
+
+const RELATION_KINDS_SQL = `SELECT relation_kind AS kind FROM relation_assertions
+     WHERE workspace_id = ? AND relation_kind > ?
+       AND NOT EXISTS (
+         SELECT 1 FROM relation_assertion_resolution_current r
+         WHERE r.assertion_id = relation_assertions.assertion_id
+           AND r.workspace_id = relation_assertions.workspace_id
+       )
+     ORDER BY relation_kind LIMIT 1`;
+const RELATION_KINDS_AS_OF_SQL = `SELECT relation_kind AS kind FROM relation_assertions
+     WHERE workspace_id = ? AND relation_kind > ?
+       AND alaya_utc_compare(admitted_at, @asOf) <= 0
+       AND NOT EXISTS (
+         SELECT 1 FROM relation_assertion_resolution_current r
+         WHERE r.assertion_id = relation_assertions.assertion_id
+           AND r.workspace_id = relation_assertions.workspace_id
+           AND alaya_utc_compare(r.resolved_at, @asOf) <= 0
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM event_log e
+         WHERE e.workspace_id = relation_assertions.workspace_id
+           AND e.entity_id = relation_assertions.assertion_id
+           AND e.event_type = 'relation.assertion_resolved'
+           AND alaya_utc_compare(json_extract(e.payload_json, '$.resolved_at'), @asOf) <= 0
+       )
+     ORDER BY relation_kind LIMIT 1`;
+
+function listRelationKinds(
+  currentSql: ReturnType<StorageDatabase["connection"]["prepare"]>,
+  asOfSql: ReturnType<StorageDatabase["connection"]["prepare"]>,
+  input: Readonly<{ workspaceId: string; limit?: number; asOf?: string }>
+): string[] {
+  const kinds: string[] = [];
+  const stmt = input.asOf === undefined ? currentSql : asOfSql;
+  for (let i = 0; i < Math.min(512, input.limit ?? 32); i += 1) {
+    const last = kinds.at(-1) ?? "";
+    const row = (input.asOf === undefined ? stmt.get(input.workspaceId, last)
+      : stmt.get({ asOf: input.asOf }, input.workspaceId, last)) as { readonly kind: string } | undefined;
+    if (row === undefined) break;
+    kinds.push(row.kind);
+  }
+  return kinds;
+}
+
+export function coreFieldSqliteReaders(
+  database: StorageDatabase,
+  permittedTimelessPolicyIds: readonly string[] = []
+): Omit<ObserverReaders, "nominateSources"> {
+  const memory = new SqliteMemoryRecallReader(database);
+  const relation = new SqliteRelationRecallReader(database);
+  const projection = new SqliteIndexedRecallProjection(database.connection);
+  const kindsSql = database.connection.prepare(RELATION_KINDS_SQL);
+  const kindsAsOfSql = database.connection.prepare(RELATION_KINDS_AS_OF_SQL);
+  const sourceRecordSql = database.connection.prepare(`
+    SELECT record_id, source_id, source_version, content_digest, evidence_object_id,
+           recorded_at, event_time, valid_from, valid_to
+    FROM source_records
+    WHERE workspace_id = ? AND record_id = ?
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_erase_barriers barrier
+        WHERE barrier.workspace_id = source_records.workspace_id
+          AND barrier.subject_kind = 'source_record'
+          AND barrier.subject_id = source_records.record_id
+      )
+    LIMIT 1
+  `);
+  return {
+    permittedTimelessPolicyIds: () => permittedTimelessPolicyIds,
+    lexical: (input) => memory.lexical(input.workspaceId, input.query, input.limit, input.nativeLimit, input.afterObjectId),
+    source: (input) => {
+      const page = memory.source(input.workspaceId, input.objectId, input.byteLimit ?? 65536);
+      if (page.row !== null || page.unavailable || page.resourceLimited) {
+        return {
+          row: page.row === null ? null : toSourceObserverRow(page.row),
+          rowsRead: page.rowsRead, bytesRead: page.bytesRead, unavailable: page.unavailable, resourceLimited: page.resourceLimited
+        };
+      }
+      const sr = sourceRecordSql.get(input.workspaceId, input.objectId) as
+        | {
+            readonly record_id: string; readonly source_id: string; readonly source_version: string;
+            readonly content_digest: string; readonly evidence_object_id: string | null; readonly recorded_at: string;
+            readonly event_time: string | null; readonly valid_from: string | null; readonly valid_to: string | null;
+          }
+        | undefined;
+      if (sr === undefined) return { row: null, rowsRead: page.rowsRead, bytesRead: page.bytesRead, unavailable: false, resourceLimited: false };
+      const row = {
+        target: sourceRecallTarget({
+          workspace_id: input.workspaceId, root_kind: "source_record", root_id: sr.record_id,
+          source_version: sr.source_version, content_digest: sr.content_digest, evidence_object_id: sr.evidence_object_id
+        }),
+        object_id: sr.record_id, sourceRevision: sr.source_version, observed_at: sr.event_time ?? sr.recorded_at, scope_class: "project",
+        ...(sr.valid_from === null ? {} : { valid_from: sr.valid_from }),
+        ...(sr.valid_to === null ? {} : { valid_to: sr.valid_to })
+      };
+      return {
+        row, rowsRead: Math.max(1, page.rowsRead), bytesRead: Math.max(page.bytesRead, Buffer.byteLength(JSON.stringify(row), "utf8")),
+        unavailable: false, resourceLimited: false
+      };
+    },
+    ...sourceRootReaders(database),
+    relation: (input) => relation.read(input.workspaceId, input.subject, input.predicate, input.limit, input.nativeLimit, input.afterAssertionId, input.asOf),
+    relationKinds: (input) => listRelationKinds(kindsSql, kindsAsOfSql, input),
+    snapshotPin: (workspaceId) => projection.observablePin(workspaceId),
+    ...storedMeasurementReaders(database)
+  };
+}
 
 export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReaders, "sourceRootMetadataByteLimit"
   | "sourceRootChunkByteLimit" | "sourceRoots" | "sourceRoot" | "sourceHostInventory" | "sourceDependencies"

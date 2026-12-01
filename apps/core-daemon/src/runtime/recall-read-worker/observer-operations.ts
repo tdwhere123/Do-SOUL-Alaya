@@ -1,4 +1,4 @@
-import { indexEntryCacheKey, sourceGoldRootIdentity, sourceIndexNativeRootKey, sourceRecallTarget, SourceSemanticResourceLedger,
+import { indexEntryCacheKey, sourceIndexNativeRootKey, SourceSemanticResourceLedger,
   SourceSemanticResourceExhausted, type SourceIndexQueryVector,
   type SourceSemanticAcquisitionPhase, type SourceIndexNominationAllowance } from "@do-soul/alaya-protocol";
 import {
@@ -17,27 +17,24 @@ import {
   runConditionalFieldRecallWithReceipt,
   reserveSnapshotPinWork,
   snapshotIdFromPin,
-  toSourceObserverRow,
   type ConditionalFieldRecallPortResult,
   type ConditionalFieldRecallRequest,
   type ObserverReaders
 } from "@do-soul/alaya-core";
-import {
-  SqliteSourceIndexRepository,
-  SqliteIndexedRecallProjection,
-  SqliteMemoryRecallReader,
-  SqliteRelationRecallReader,
-  type StorageDatabase
-} from "@do-soul/alaya-storage";
+import { SqliteSourceIndexRepository, type StorageDatabase } from "@do-soul/alaya-storage";
 import { withWorkerActualCost } from "../recall/worker-actual-cost.js";
-import { storedMeasurementReaders } from "./stored-measurement-readers.js";
-import { sourceRootReaders } from "./source-root-readers.js";
+import { coreFieldSqliteReaders } from "./source-root-readers.js";
 import type { ConditionalFieldRecallWorkerPayload } from "./protocol.js";
 import type { RecallReadWorkerRuntime } from "./runtime.js";
 import { prepareWorkerDelivery } from "./prepared-delivery.js";
 import { MEMBER_INDEX_OVERFLOW, MEMBER_INDEX_ROOTS, renderPageMemberIndexWithAttribution, type MemberIndexInputs } from "./member-index.js";
 import { resolveVisibleMemberContinuity } from "./member-index-continuity.js";
-import { sourceSemanticAcquisitionOutcome } from "./source-semantic-index-acquisition.js";
+import {
+  nominationFromCaptures,
+  retainBaseNomination,
+  sourceSemanticAcquisitionOutcome,
+  type NominationCapture
+} from "./source-semantic-index-acquisition.js";
 import { taskInterpretationReader } from "./source-semantic-discovery.js";
 import type { SourceSemanticObserver } from "./source-semantic-observation.js";
 import { capturePassageFitRequest } from "./passage-fit-request.js";
@@ -55,32 +52,6 @@ const PASSAGE_MEMBER_INDEX_OVERFLOW = MEMBER_INDEX_ROOTS - PASSAGE_SOURCE_NOMINA
 
 /** Structural discovery policy shared between live worker dispatch and passage-fit replay. */
 export const WORKER_STRUCTURAL_DISCOVERY = "member_index" as const;
-
-const RELATION_KINDS_SQL = `SELECT relation_kind AS kind FROM relation_assertions
-     WHERE workspace_id = ? AND relation_kind > ?
-       AND NOT EXISTS (
-         SELECT 1 FROM relation_assertion_resolution_current r
-         WHERE r.assertion_id = relation_assertions.assertion_id
-           AND r.workspace_id = relation_assertions.workspace_id
-       )
-     ORDER BY relation_kind LIMIT 1`;
-const RELATION_KINDS_AS_OF_SQL = `SELECT relation_kind AS kind FROM relation_assertions
-     WHERE workspace_id = ? AND relation_kind > ?
-       AND alaya_utc_compare(admitted_at, @asOf) <= 0
-       AND NOT EXISTS (
-         SELECT 1 FROM relation_assertion_resolution_current r
-         WHERE r.assertion_id = relation_assertions.assertion_id
-           AND r.workspace_id = relation_assertions.workspace_id
-           AND alaya_utc_compare(r.resolved_at, @asOf) <= 0
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM event_log e
-         WHERE e.workspace_id = relation_assertions.workspace_id
-           AND e.entity_id = relation_assertions.assertion_id
-           AND e.event_type = 'relation.assertion_resolved'
-           AND alaya_utc_compare(json_extract(e.payload_json, '$.resolved_at'), @asOf) <= 0
-       )
-     ORDER BY relation_kind LIMIT 1`;
 
 export function runConditionalFieldWorkerRecall(
   runtime: RecallReadWorkerRuntime,
@@ -303,7 +274,7 @@ function workerReaders(runtime: RecallReadWorkerRuntime, payload: ConditionalFie
           : (payload.prepared_query?.vector ?? { status: "unavailable", reason: "embedding_preparation_unwired" }),
         observer,
         input.funding === "request" ? "request" : "allowance",
-        input.funding === "request" ? undefined : payload.prepared_query?.evidence,
+        payload.prepared_query?.evidence,
         input.funding === "request" ? undefined : (firstPage ? inputs => { memberInputs ??= inputs; } : undefined),
         input.funding === "request" ? false : isPassage
       )
@@ -318,10 +289,6 @@ function workerReaders(runtime: RecallReadWorkerRuntime, payload: ConditionalFie
   return { readers, memberInputs: () => memberInputs };
 }
 
-type NominationCapture = Omit<ReturnType<SourceIndexAcquisition["nominateWithWitness"]>, "witness"> & {
-  witness: NativeSourceNomination["witness"];
-  task_observations?: NativeSourceNomination["task_observations"];
-};
 type NominationInput = Parameters<NonNullable<ObserverReaders["nominateSources"]>>[0];
 type AcquisitionFunding = "allowance" | "request";
 type PreparedEvidence = Parameters<typeof bindEvidenceDemands>[1];
@@ -329,7 +296,7 @@ type PreparedEvidence = Parameters<typeof bindEvidenceDemands>[1];
 /** Native acquisition is the only source filter and cost owner. A prepared hint is a
  * second route under the same allowance, never a replacement for original work; a
  * query-lease source restriction narrows the acquired membership, not only identity.
- * Only the allowance quote prices statement-key association, so request-funded pages never associate;
+ * Request-funded bridge pages associate only when `canFundVector` holds within `input.budget`;
  * keys yield evidence coverage only for the admitted statements' bound prepared vectors.
  */
 export function nominateNativeSources(database: StorageDatabase, input: NominationInput,
@@ -344,7 +311,7 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
   };
   const canFundVector = funding === "request" && input.budget.work_units >= 65_536 && input.budget.memory_bytes >= 393_216;
   const allowance: SourceIndexNominationAllowance = funding === "request"
-    ? { max_attempts: 48, max_roots: 8, max_vector_windows: canFundVector ? 512 : 0 }
+    ? { max_attempts: 48, max_roots: 8, max_vector_windows: canFundVector ? 1024 : 0 }
     : (isPassage ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE);
   const effectiveVector: SourceIndexQueryVector = funding === "request" && !canFundVector && queryVector.status === "available"
     ? { status: "unavailable", reason: "request_budget_insufficient" }
@@ -360,6 +327,7 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
   const meter = new SourceSemanticResourceLedger(budget);
   let prepaidCapture: NativeSourceNomination | undefined;
   if (capacity !== undefined) meter.charge(capacity.resources.work, capacity.resources.memory_bytes, "source acquisition capacity reads");
+  const demands = bindEvidenceDemands(input.evidenceConditions, evidence, effectiveVector, input.evidenceRelation);
   const run = (navigation_text: string, allowance: SourceIndexNominationAllowance, invocation: "original" | "hint") => {
     const capture = acquisition.nominateWithWitness({ ...fields, allowance, navigation_text, budget: meter.remaining(),
       ...(invocation === "hint" ? { question_time: undefined, source_template: undefined, source_task_observation: undefined } : {}) }, admit, invocation,
@@ -370,7 +338,7 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
             block: input.taskObservationBlock ?? (input.sourceTemplate !== undefined ? "source_template"
               : funding !== "allowance" ? "request_funded" : null),
             source_id: input.sourceId ?? null } };
-        }, kind), invocation === "original" && capacity !== undefined ? demands : undefined,
+        }, kind), invocation === "original" && (capacity !== undefined || canFundVector) ? demands : undefined,
       invocation !== "original" || capacity === undefined || input.sourceTemplate === undefined && input.sourceTaskObservation === undefined ? undefined : {
         ...(input.sourceId === undefined ? {} : { source_id: input.sourceId }),
         readInterpretation: taskInterpretationReader(database, input.workspaceId, input.authorizedScopes),
@@ -382,11 +350,11 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
         }
       }, observer === undefined ? undefined : input.sourceId,
       invocation === "original" && capacity !== undefined
-        ? (isPassage ? PASSAGE_MEMBER_INDEX_OVERFLOW : MEMBER_INDEX_OVERFLOW) : 0);
+        ? (isPassage ? PASSAGE_MEMBER_INDEX_OVERFLOW : MEMBER_INDEX_OVERFLOW) : 0,
+      funding);
     meter.charge(capture.result.resources.work, capture.result.resources.memory_bytes, "source native acquisition");
     return capture;
   };
-  const demands = bindEvidenceDemands(input.evidenceConditions, evidence, queryVector, input.evidenceRelation);
   const originalBudget = meter.remaining(), original = run(input.query, fields.allowance, "original");
   const hintBudget = meter.remaining(), hintAllowance = {
     max_attempts: fields.allowance.max_attempts - original.result.accounting.attempted,
@@ -460,96 +428,12 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
   return nomination;
 }
 
-/** The same actual capture is paid either at the late preference choice or after ordinary acquisition. */
-function retainBaseNomination(captured: NativeSourceNomination, meter: SourceSemanticResourceLedger): number {
-  const { association: _association, ...baseCapture } = captured, before = meter.spentBytes;
-  meter.retain({ ...baseCapture, association: null, retained_bytes: 0, association_retained_bytes: 0,
-    acquisition_resources: captured.result!.resources }, "source retained nomination");
-  return meter.spentBytes - before;
-}
-
-/** Frozen captures are already paid; reuse reports their real membership and totals. */
-export function nominationFromCaptures(captures: readonly NominationCapture[], sourceId: string | undefined,
-  options?: Readonly<{ catalog_positions?: Readonly<Record<string, number>>; charged_by_caller?: true }>): NativeSourceNomination {
-  const results = captures.flatMap(row => row.result === null ? [] : [row.result]);
-  const witness = captures.flatMap(row => row.witness);
-  if (results.length === 0) return { result: null, witness };
-  const base = results[0]!;
-  const seen = new Set<string>(), nominations = [];
-  for (const result of results) for (const row of result.nominations) {
-    const key = sourceGoldRootIdentity(row.source.target);
-    if (seen.has(key)) continue;
-    seen.add(key); nominations.push(row);
-  }
-  const membership = sourceId === undefined ? { nominations, witness } : {
-    nominations: nominations.filter(row => row.source.source_id === sourceId),
-    witness: witness.filter(row => row.source.source_id === sourceId)
-  };
-  const resources = results.reduce((sum, row) => ({
-    work: sum.work + row.resources.work, memory_bytes: sum.memory_bytes + row.resources.memory_bytes,
-    native_bytes: sum.native_bytes + row.resources.native_bytes, sql_internal_work: "unknown" as const
-  }), { work: 0, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" as const });
-  const accounting = results.reduce((sum, row) => ({
-    attempted: sum.attempted + row.accounting.attempted, admitted: sum.admitted + row.accounting.admitted,
-    duplicate: sum.duplicate + row.accounting.duplicate, rejected: sum.rejected + row.accounting.rejected,
-    scope_denied: sum.scope_denied + row.accounting.scope_denied,
-    native_unknown: sum.native_unknown + row.accounting.native_unknown,
-    resource_refused: sum.resource_refused + row.accounting.resource_refused,
-    stale: sum.stale + row.accounting.stale, nomination_limit: sum.nomination_limit + row.accounting.nomination_limit
-  }), { attempted: 0, admitted: 0, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0,
-    resource_refused: 0, stale: 0, nomination_limit: 0 });
-  const completion = results.every(row => row.completion === "complete") ? "complete" as const
-    : results.some(row => row.completion === "unavailable") ? "unavailable" as const : "partial" as const;
-  const digests = {
-    original: results[0]!.navigation_digest ?? results.at(-1)!.navigation_digest,
-    ...(results.length < 2 || results[1]!.navigation_digest === null ? {}
-      : { hint: results[1]!.navigation_digest })
-  };
-  return {
-    result: { ...base, completion, nominations: membership.nominations, accounting, resources,
-      resource_refusals: results.flatMap(row => row.resource_refusals),
-      limitations: [...new Set(results.flatMap(row => row.limitations))] },
-    witness: membership.witness,
-    ...(captures[0]?.question_time_order === undefined ? {} : { question_time_order:
-      captures[0].question_time_order.filter(key => membership.nominations.some(row => sourceIndexNativeRootKey(row.source) === key)) }),
-    ...(captures[0]?.question_time_agreed_prefix === undefined ? {} : { question_time_agreed_prefix:
-      captures[0].question_time_agreed_prefix.filter(key => membership.nominations.some(row => sourceIndexNativeRootKey(row.source) === key)) }),
-    ...(captures[0]?.task_observations === undefined ? {} : { task_observations: captures[0].task_observations.filter(
-      observation => membership.nominations.some(row => sourceGoldRootIdentity(row.source.target)
-        === sourceGoldRootIdentity(observation.observation.source))) }),
-    ...(captures[0]?.association === undefined ? {} : { association: restrictStatementAssociation(captures[0].association,
-      key => membership.nominations.some(row => sourceIndexNativeRootKey(row.source) === key)) }),
-    ...(digests.original === null ? {} : { navigation_digests: { original: digests.original,
-      ...(digests.hint === undefined ? {} : { hint: digests.hint }) } }),
-    ...(options?.catalog_positions === undefined ? {} : { catalog_positions: options.catalog_positions }),
-    ...(options?.charged_by_caller === true ? { charged_by_caller: true as const } : {})
-  };
-}
-
 export function createConditionalFieldObserverReaders(database: StorageDatabase, permittedTimelessPolicyIds: readonly string[] = [],
   queryVector: SourceIndexQueryVector = { status: "unavailable", reason: "embedding_preparation_unwired" },
   observer?: SourceSemanticObserver, acquisitionFunding: AcquisitionFunding = "allowance", evidence?: PreparedEvidence,
   onMemberIndex?: (inputs: MemberIndexInputs) => void): ObserverReaders {
-  const memory = new SqliteMemoryRecallReader(database);
-  const relation = new SqliteRelationRecallReader(database);
-  const projection = new SqliteIndexedRecallProjection(database.connection);
-  const kindsSql = database.connection.prepare(RELATION_KINDS_SQL);
-  const kindsAsOfSql = database.connection.prepare(RELATION_KINDS_AS_OF_SQL);
-  const sourceRecordSql = database.connection.prepare(`
-    SELECT record_id, source_id, source_version, content_digest, evidence_object_id,
-           recorded_at, event_time, valid_from, valid_to
-    FROM source_records
-    WHERE workspace_id = ? AND record_id = ?
-      AND NOT EXISTS (
-        SELECT 1 FROM projection_erase_barriers barrier
-        WHERE barrier.workspace_id = source_records.workspace_id
-          AND barrier.subject_kind = 'source_record'
-          AND barrier.subject_id = source_records.record_id
-      )
-    LIMIT 1
-  `);
   return {
-    permittedTimelessPolicyIds: () => permittedTimelessPolicyIds,
+    ...coreFieldSqliteReaders(database, permittedTimelessPolicyIds),
     nominateSources: input => nominateNativeSources(
       database,
       input,
@@ -558,90 +442,9 @@ export function createConditionalFieldObserverReaders(database: StorageDatabase,
         : queryVector,
       observer,
       input.funding ?? acquisitionFunding,
-      input.funding === "request" ? undefined : evidence,
+      evidence,
       input.funding === "request" ? undefined : onMemberIndex
-    ),
-    lexical: (input) => memory.lexical(
-      input.workspaceId,
-      input.query,
-      input.limit,
-      input.nativeLimit,
-      input.afterObjectId
-    ),
-    source: (input) => {
-      const page = memory.source(
-        input.workspaceId,
-        input.objectId,
-        input.byteLimit ?? 65536
-      );
-      if (page.row !== null || page.unavailable || page.resourceLimited) {
-        return {
-          row: page.row === null ? null : toSourceObserverRow(page.row),
-          rowsRead: page.rowsRead,
-          bytesRead: page.bytesRead,
-          unavailable: page.unavailable,
-          resourceLimited: page.resourceLimited
-        };
-      }
-      const sr = sourceRecordSql.get(input.workspaceId, input.objectId) as
-        | {
-            readonly record_id: string;
-            readonly source_id: string;
-            readonly source_version: string;
-            readonly content_digest: string;
-            readonly evidence_object_id: string | null;
-            readonly recorded_at: string;
-            readonly event_time: string | null;
-            readonly valid_from: string | null;
-            readonly valid_to: string | null;
-          }
-        | undefined;
-      if (sr === undefined) {
-        return {
-          row: null,
-          rowsRead: page.rowsRead,
-          bytesRead: page.bytesRead,
-          unavailable: false,
-          resourceLimited: false
-        };
-      }
-      const row = {
-        target: sourceRecallTarget({
-          workspace_id: input.workspaceId,
-          root_kind: "source_record",
-          root_id: sr.record_id,
-          source_version: sr.source_version,
-          content_digest: sr.content_digest,
-          evidence_object_id: sr.evidence_object_id
-        }),
-        object_id: sr.record_id,
-        sourceRevision: sr.source_version,
-        observed_at: sr.event_time ?? sr.recorded_at,
-        scope_class: "project",
-        ...(sr.valid_from === null ? {} : { valid_from: sr.valid_from }),
-        ...(sr.valid_to === null ? {} : { valid_to: sr.valid_to })
-      };
-      return {
-        row,
-        rowsRead: Math.max(1, page.rowsRead),
-        bytesRead: Math.max(page.bytesRead, Buffer.byteLength(JSON.stringify(row), "utf8")),
-        unavailable: false,
-        resourceLimited: false
-      };
-    },
-    ...sourceRootReaders(database),
-    relation: (input) => relation.read(
-      input.workspaceId,
-      input.subject,
-      input.predicate,
-      input.limit,
-      input.nativeLimit,
-      input.afterAssertionId,
-      input.asOf
-    ),
-    relationKinds: (input) => listRelationKinds(kindsSql, kindsAsOfSql, input),
-    snapshotPin: (workspaceId) => projection.observablePin(workspaceId),
-    ...storedMeasurementReaders(database)
+    )
   };
 }
 
@@ -652,21 +455,4 @@ function readersFor(runtime: RecallReadWorkerRuntime): ObserverReaders {
   const created = createConditionalFieldObserverReaders(runtime.database);
   readersByRuntime.set(runtime, { version, readers: created });
   return created;
-}
-
-function listRelationKinds(
-  currentSql: ReturnType<StorageDatabase["connection"]["prepare"]>,
-  asOfSql: ReturnType<StorageDatabase["connection"]["prepare"]>,
-  input: Readonly<{ workspaceId: string; limit?: number; asOf?: string }>
-): string[] {
-  const kinds: string[] = [];
-  const stmt = input.asOf === undefined ? currentSql : asOfSql;
-  for (let i = 0; i < Math.min(512, input.limit ?? 32); i += 1) {
-    const last = kinds.at(-1) ?? "";
-    const row = (input.asOf === undefined ? stmt.get(input.workspaceId, last)
-      : stmt.get({ asOf: input.asOf }, input.workspaceId, last)) as { readonly kind: string } | undefined;
-    if (row === undefined) break;
-    kinds.push(row.kind);
-  }
-  return kinds;
 }

@@ -7,7 +7,8 @@ const DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
 const TURN_ROLE_RE = /^(User|Assistant):\s/u;
 const MAX_SPAN_MENU = 32;
 const MAX_DIRECTORY_MENU = 24;
-const MAX_SIBLING_NUMERIC_PER_SLICE = 2;
+const MAX_SIBLINGS_PER_SLICE = 2;
+const MIN_SPAN_MENU_CHARS = 6;
 
 export interface CandidateSpanMenuEntry {
   readonly ref: string;
@@ -92,7 +93,8 @@ function resolveSliceSpeaker(primary: Record<string, unknown>, fallback?: Record
 }
 
 export function collectCandidateSpanMenu(
-  passageRecalls: readonly unknown[], pointerResponses: readonly unknown[], focusTokens: ReadonlySet<string>
+  passageRecalls: readonly unknown[], pointerResponses: readonly unknown[], focusTokens: ReadonlySet<string>,
+  excludeSpanKeys?: ReadonlySet<string>
 ): CandidateSpanMenuEntry[] {
   const scored: Array<CandidateSpanMenuEntry & { readonly score: number }> = [];
   const seenSpanIds = new Set<string>();
@@ -102,20 +104,21 @@ export function collectCandidateSpanMenu(
     sliceSpeaker: string | undefined
   ): void => {
     if (!Array.isArray(rawSpans)) return;
-    type ParsedSpan = { readonly spanId: string; readonly text: string; readonly trimmed: string; readonly kind: unknown; readonly overlap: number; readonly score: number };
-    const hits: ParsedSpan[] = [], zeroNumericSiblings: ParsedSpan[] = [];
-    for (const rawSpan of rawSpans) {
+    type ParsedSpan = { readonly idx: number; readonly spanId: string; readonly text: string; readonly trimmed: string; readonly kind: unknown; readonly overlap: number; readonly score: number };
+    const hits: ParsedSpan[] = [], zeroNumericSiblings: ParsedSpan[] = [], zeroNonNumericSiblings: ParsedSpan[] = [];
+    for (const [idx, rawSpan] of rawSpans.entries()) {
       const sp = asPublicRecord(rawSpan);
-      if (typeof sp?.span_id !== "string" || typeof sp.text !== "string" || seenSpanIds.has(sp.span_id)) continue;
+      if (typeof sp?.span_id !== "string" || typeof sp.text !== "string" || seenSpanIds.has(sp.span_id) || excludeSpanKeys?.has(sp.span_id)) continue;
       const trimmed = sp.text.trim();
-      if (trimmed.length < 10 || trimmed.length > 420) continue;
+      if (trimmed.length < MIN_SPAN_MENU_CHARS || trimmed.length > 420) continue;
       let overlap = 0;
       for (const tok of surfaceTokenSet(trimmed)) if (focusTokens.has(tok)) overlap += 1;
       const kindBonus = sp.kind === "sentence" || sp.kind === "clause" ? 2 : sp.kind === "line" ? 1 : 0;
-      const parsed: ParsedSpan = { spanId: sp.span_id, text: sp.text, trimmed, kind: sp.kind, overlap, score: overlap * 3 + kindBonus };
+      const parsed: ParsedSpan = { idx, spanId: sp.span_id, text: sp.text, trimmed, kind: sp.kind, overlap, score: overlap * 3 + kindBonus };
       if (overlap > 0) hits.push(parsed);
-      else if ((sp.kind === "sentence" || sp.kind === "clause" || sp.kind === "line") && trimmed.length <= 240 && /\d/u.test(trimmed)) {
-        zeroNumericSiblings.push(parsed);
+      else if ((sp.kind === "sentence" || sp.kind === "clause" || sp.kind === "line") && trimmed.length <= 240) {
+        if (/\d/u.test(trimmed)) zeroNumericSiblings.push(parsed);
+        else zeroNonNumericSiblings.push(parsed);
       }
     }
     if (hits.length === 0) return;
@@ -130,8 +133,12 @@ export function collectCandidateSpanMenu(
       if (hit.score > maxSliceScore) maxSliceScore = hit.score;
       emit(hit, hit.score);
     }
+    const minHitDistance = (idx: number): number => hits.reduce((best, h) => Math.min(best, Math.abs(idx - h.idx)), Infinity);
+    const adjacentNonNumeric = zeroNonNumericSiblings
+      .filter((sib) => minHitDistance(sib.idx) <= 2)
+      .sort((a, b) => minHitDistance(a.idx) - minHitDistance(b.idx) || a.idx - b.idx);
     const siblingScore = Math.max(1, maxSliceScore - 2);
-    for (const sib of zeroNumericSiblings.slice(0, MAX_SIBLING_NUMERIC_PER_SLICE)) emit(sib, siblingScore);
+    for (const sib of [...zeroNumericSiblings, ...adjacentNonNumeric].slice(0, MAX_SIBLINGS_PER_SLICE)) emit(sib, siblingScore);
   };
 
   for (const recall of passageRecalls) {

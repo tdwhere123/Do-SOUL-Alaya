@@ -1,6 +1,7 @@
 import type { DisqualificationReason, GroundedObservation, PremiseGoal, VariableBindings } from "@do-soul/alaya-protocol";
 
 type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referent_resolution" | "support_role"> & Readonly<{
+  temporal_reading?: GroundedObservation["temporal_reading"];
   verbatim_text?: string;
   supporting_spans?: readonly { readonly text: string }[];
 }>;
@@ -51,6 +52,14 @@ function goalLexicalTokens(goal: PremiseGoal): Set<string> {
 }
 
 function lacksDistinguishingSourceToken(premise: BoundPremise, goal: PremiseGoal, allGoals: readonly PremiseGoal[]): boolean {
+  if ((goal.endpoint_order === 0 || goal.endpoint_order === 1) &&
+    premise.goal_ids?.length === 1 && premise.goal_ids[0] === goal.goal_id &&
+    premise.temporal_reading?.kind === "interval" &&
+    allGoals.some((other) => other.goal_id !== goal.goal_id &&
+      (other.endpoint_order === 0 || other.endpoint_order === 1) &&
+      other.endpoint_order !== goal.endpoint_order)) {
+    return false;
+  }
   const text = premise.verbatim_text;
   if (allGoals.length < 2 || text === undefined || text.trim().length === 0) return false;
   const siblingTokens = new Set(allGoals.filter((other) =>

@@ -1,5 +1,5 @@
 import {
-  ScopeCertificateSchema, TaskContractSchema, canonicalJson,
+  ScopeCertificateSchema, TaskContractSchema,
   type EvidenceConflictRecord, type GroundedDifferenceEdge, type GroundedEqualityEdge,
   type GroundedObservation, type GuardConstraint, type PhysicalByteInterval,
   type QualificationResidual, type ScopeCertificate, type SemanticStatus,
@@ -19,9 +19,12 @@ import {
   inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals
 } from "./physical-interval-coverage.js";
-import { assembleEvidenceSynthesis, emptyConflictSynthesis } from "./task-evidence-synthesis.js";
+import { assembleEvidenceSynthesis } from "./task-evidence-synthesis.js";
 import { evaluateScopedLatest } from "./task-state-reduction.js";
-import { hasInformativeTaskAnswerBound, resolveObjectiveAnswer, syncScopeStatusAssumption } from "./task-answer-resolution.js";
+import {
+  buildWorldResidual, conflictReduction, dedupeConflicts, hasInformativeTaskAnswerBound,
+  incompatibleConstraintsReduction, mergeResiduals, resolveObjectiveAnswer, syncScopeStatusAssumption
+} from "./task-answer-resolution.js";
 import { findUnopenedMatchingDirectoryClues, type DirectoryClueEntry } from "./task-gap-operator.js";
 
 export type ReduceTaskEvidenceInput = Readonly<{
@@ -169,7 +172,7 @@ function reduceConservativeGuardModel(
   }
 
   const ctx: WorldEvalContext = { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
-  const sortEdges = sortEdgesForWorld(visible.observations, contract, ctx);
+  const sortEdges = sortEdgesForWorld(visible.observations, contract, ctx, mustEq);
   const effectiveMustEq = sortEdges.eqEdges.length === 0 ? mustEq : [...mustEq, ...sortEdges.eqEdges];
   const effectiveMustDiff = sortEdges.diffEdges.length === 0 ? mustDiff : [...mustDiff, ...sortEdges.diffEdges];
   if (hasStructuralSubgraphConflict(visible.observations, effectiveMustEq, effectiveMustDiff, contract, ctx, conflicts)) {
@@ -198,7 +201,7 @@ function evaluateExactWorld(
   conflicts: EvidenceConflictRecord[],
   meter?: SourceSemanticResourceLedger
 ): WorldOutcome | null {
-  const sortEdges = sortEdgesForWorld(observations, contract, ctx);
+  const sortEdges = sortEdgesForWorld(observations, contract, ctx, activeEq);
   const mergedEq = sortEdges.eqEdges.length === 0 ? activeEq : [...activeEq, ...sortEdges.eqEdges];
   const mergedDiff = sortEdges.diffEdges.length === 0 ? activeDiff : [...activeDiff, ...sortEdges.diffEdges];
   meter?.charge(mergedEq.length + mergedDiff.length, 64, "world edge scan");
@@ -211,7 +214,7 @@ function evaluateExactWorld(
   const detIndices = compEval.map((c, idx) => (c.qualification === "true" ? idx : -1)).filter((idx) => idx >= 0);
   const posIndices = compEval.map((c, idx) => (c.qualification !== "false" ? idx : -1)).filter((idx) => idx >= 0);
   const holderIdentity = contract.identity_sort?.kind === "holder_item_class"
-    ? worldIdentityProjection(observations, contract, ctx)
+    ? worldIdentityProjection(observations, contract, ctx, activeEq)
     : undefined;
   const bound = holderIdentity === undefined ? computeChromaticLowerBound(buildReducedAdjacency(detIndices, deltaPairs), meter) : undefined;
   const minDistinct = holderIdentity?.observed_count_range[0] ?? bound!.minDistinct;
@@ -263,7 +266,7 @@ function evaluateConservativeWorld(
   conflicts: EvidenceConflictRecord[],
   meter?: SourceSemanticResourceLedger
 ): WorldOutcome | null {
-  const sortEdges = sortEdgesForWorld(observations, contract, ctx);
+  const sortEdges = sortEdgesForWorld(observations, contract, ctx, mustEq);
   const mergedMustEq = sortEdges.eqEdges.length === 0 ? mustEq : [...mustEq, ...sortEdges.eqEdges];
   const mergedMustDiff = sortEdges.diffEdges.length === 0 ? mustDiff : [...mustDiff, ...sortEdges.diffEdges];
   const mergedMayEq = sortEdges.eqEdges.length === 0 ? mayEq : [...mayEq, ...sortEdges.eqEdges];
@@ -276,7 +279,7 @@ function evaluateConservativeWorld(
   const mayGroups = partitionObservationsByEquality(observations, mergedMayEq);
   const deltaPairs = buildComponentDeltaPairs(mustEval, mergedMustDiff);
   const holderIdentity = contract.identity_sort?.kind === "holder_item_class"
-    ? worldIdentityProjection(observations, contract, ctx)
+    ? worldIdentityProjection(observations, contract, ctx, mustEq)
     : undefined;
   const bound = holderIdentity === undefined ? computeConservativeGraphBounds({
     mayGroups, mustGroups, mustEval, mayDiff: mergedMayDiff, deltaPairs, contract, ctx, meter
@@ -310,23 +313,27 @@ function evaluateConservativeWorld(
 }
 
 function sortEdgesForWorld(
-  observations: readonly GroundedObservation[], contract: TaskContract, ctx: WorldEvalContext
+  observations: readonly GroundedObservation[], contract: TaskContract, ctx: WorldEvalContext,
+  activeEqEdges: readonly GroundedEqualityEdge[] = []
 ): ReturnType<typeof sortStructuralEdges> {
   if (contract.identity_sort === undefined) return { eqEdges: [], diffEdges: [] };
   return sortStructuralEdges(contract.identity_sort, observations.map((observation) => ({
     observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx)
-  })));
+  })), activeEqEdges);
 }
 
 function applyWeekdayCap(sort: TaskContract["identity_sort"], maxDistinct: number): number {
   return sort?.kind === "recurrence_slot" && sort.projection === "weekday" ? Math.min(7, maxDistinct) : maxDistinct;
 }
 
-function worldIdentityProjection(observations: readonly GroundedObservation[], contract: TaskContract, ctx: WorldEvalContext) {
+function worldIdentityProjection(
+  observations: readonly GroundedObservation[], contract: TaskContract, ctx: WorldEvalContext,
+  activeEqEdges: readonly GroundedEqualityEdge[] = []
+) {
   if (contract.identity_sort === undefined) return undefined;
   return projectIdentityQuotient(contract.identity_sort, observations.map((observation) => ({
     observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx)
-  })));
+  })), activeEqEdges);
 }
 
 function reduceWorldLatest(
@@ -444,91 +451,8 @@ function buildComponentDeltaPairs(
   return deltaPairs;
 }
 
-function buildWorldResidual(
-  compEval: readonly ComponentEvaluation[], posIndices: readonly number[], deltaPairs: ReadonlySet<string>,
-  latestTieIds: readonly string[]
-): QualificationResidual {
-  const unresolvedPairs: Array<readonly [string, string]> = [];
-  for (let i = 0; i < posIndices.length && unresolvedPairs.length < 256; i += 1) {
-    for (let j = i + 1; j < posIndices.length && unresolvedPairs.length < 256; j += 1) {
-      const a = posIndices[i]!, b = posIndices[j]!;
-      if (!deltaPairs.has(a < b ? `${a}:${b}` : `${b}:${a}`)) {
-        const l = compEval[a]!.observation_ids[0]!, r = compEval[b]!.observation_ids[0]!;
-        unresolvedPairs.push(l < r ? [l, r] : [r, l]);
-      }
-    }
-  }
-  return {
-    unknown_subject_ids: compEval.flatMap((c) => c.unknown_subject_ids),
-    unknown_category_ids: compEval.flatMap((c) => c.unknown_category_ids),
-    ambiguous_or_undated_temporal_ids: compEval.flatMap((c) => c.undated_or_ambiguous_ids),
-    unknown_realization_ids: compEval.flatMap((c) => c.unknown_realization_ids),
-    latest_tie_observation_ids: latestTieIds,
-    unresolved_identity_pairs: unresolvedPairs, unread_overwrite_risk: false
-  };
-}
-
-function mergeResiduals(residuals: readonly QualificationResidual[], unreadOverwriteRisk: boolean): QualificationResidual {
-  const subj = new Set<string>(), cat = new Set<string>(), temp = new Set<string>(), real = new Set<string>(), ties = new Set<string>();
-  const pairs = new Map<string, readonly [string, string]>();
-  for (const r of residuals) {
-    r.unknown_subject_ids.forEach((id) => subj.add(id));
-    r.unknown_category_ids.forEach((id) => cat.add(id));
-    r.ambiguous_or_undated_temporal_ids.forEach((id) => temp.add(id));
-    r.unknown_realization_ids.forEach((id) => real.add(id));
-    r.latest_tie_observation_ids.forEach((id) => ties.add(id));
-    for (const pair of r.unresolved_identity_pairs) pairs.set(`${pair[0]}\0${pair[1]}`, pair);
-  }
-  return {
-    unknown_subject_ids: [...subj].sort(), unknown_category_ids: [...cat].sort(),
-    ambiguous_or_undated_temporal_ids: [...temp].sort(), unknown_realization_ids: [...real].sort(),
-    latest_tie_observation_ids: [...ties].sort(), unresolved_identity_pairs: [...pairs.values()].slice(0, 256),
-    unread_overwrite_risk: unreadOverwriteRisk
-  };
-}
-
 function computeFeasibleCountsUnion(outcomes: readonly WorldOutcome[]): readonly number[] {
   const counts = new Set<number>();
   for (const outcome of outcomes) for (let c = outcome.min; c <= outcome.max; c += 1) counts.add(c);
   return [...counts].sort((a, b) => a - b);
-}
-
-function dedupeConflicts(conflicts: readonly EvidenceConflictRecord[]): readonly EvidenceConflictRecord[] {
-  const seen = new Set<string>();
-  const out: EvidenceConflictRecord[] = [];
-  for (const c of conflicts) {
-    const key = canonicalJson([c.kind, [...c.observation_ids].sort(), [...c.edge_ids].sort(), c.detail]);
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(c);
-    }
-  }
-  return out;
-}
-
-function incompatibleConstraintsReduction(taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[]): ReductionWithGrounding {
-  return conflictReduction(taskRevision, guardMode, scopeStatus, assumptions, [{
-    kind: "incompatible_guard_constraints", observation_ids: [], edge_ids: [], detail: "No guard assignment satisfies guard_constraints"
-  }]);
-}
-
-function conflictReduction(taskRevision: string, guardMode: TaskEvidenceReduction["guard_evaluation_mode"], scopeStatus: "open" | "exhausted_under_contract", assumptions: readonly string[], conflicts: readonly EvidenceConflictRecord[]): ReductionWithGrounding {
-  const reduction: TaskEvidenceReduction = {
-    task_revision: taskRevision,
-    semantic_status: "model_conflict",
-    has_informative_bound: false,
-    guard_evaluation_mode: guardMode,
-    observed_count_bounds: { min: 0, max: 0, bound_status: "exact_chromatic", bound_precision: "exact_chromatic", feasible_counts: [] },
-    task_answer_bounds: { min: 0, max: 0 },
-    scope_status: scopeStatus,
-    certificate_assumptions: assumptions,
-    qualification_residual: {
-      unknown_subject_ids: [], unknown_category_ids: [], ambiguous_or_undated_temporal_ids: [],
-      unknown_realization_ids: [], latest_tie_observation_ids: [], unresolved_identity_pairs: [], unread_overwrite_risk: false
-    },
-    conflicts,
-    evidence_synthesis: emptyConflictSynthesis(taskRevision),
-    operand_gaps: []
-  };
-  return { reduction, temporal_grounded_count: 0 };
 }

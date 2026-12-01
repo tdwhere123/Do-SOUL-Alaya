@@ -313,6 +313,9 @@ function boundSynthesisLines(lines: readonly string[], maxChars: number): string
 function renderCalculation(calculation: QaPublicCalculationDisclosure | undefined): string {
   if (calculation === undefined) return "";
   const lines = [
+    ...(calculation.scope_status !== "exhausted_under_contract"
+      ? ["scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"]
+      : []),
     ...assignedLine("scope_status", calculation.scope_status), ...assignedLine("semantic_status", calculation.semantic_status),
     ...assignedLine("execution_status", calculation.execution_status), ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
     ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction), ...assignedLine("has_informative_bound", calculation.has_informative_bound),

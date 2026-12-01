@@ -110,7 +110,8 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const relation = summarizePremiseJoin(contract, components, guardModel);
   const rawIdentity = contract.identity_sort === undefined ? undefined : projectIdentityQuotient(
     contract.identity_sort,
-    observations.map((observation) => ({ observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx) }))
+    observations.map((observation) => ({ observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx) })),
+    eqEdges
   );
   const identityQuotient = rawIdentity !== undefined && input.observedCountBounds !== undefined &&
     contract.identity_sort?.kind !== "holder_item_class"

@@ -1,14 +1,20 @@
 import {
+  ObservationInstantStringSchema,
+  QuestionTimeIntervalSchema,
   TASK_EVIDENCE_MAX_OBSERVATION_STEPS,
   TaskDeliveryReceiptSchema,
+  TaskTemporalRequirementSchema,
   canonicalJson,
+  normalizeObservationInstantToUtc,
   renderPassageRecallText,
+  type CallerQueryCoordinates,
   type CallerTaskEvidenceRequest,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
   type GroundedObservation,
   type IssuedSpanEntry,
   type PhysicalByteInterval,
+  type QuestionTimePreference,
   type RecallTaskEvidenceContext,
   type ScopeCertificate,
   type ScopeInventoryPin,
@@ -18,10 +24,16 @@ import {
   type SourceExposureDescriptor,
   type TaskContract,
   type TaskDeliveryReceipt,
-  type TaskObservationGap
+  type TaskObservationGap,
+  type TaskTemporalRequirement
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
-import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals } from "./physical-interval-coverage.js";
+import { canIndependentlyQualify } from "./mention-component-contraction.js";
+import {
+  isObservationPhysicallyCovered,
+  isSpanPhysicallyCovered,
+  mergeVersionedPhysicalIntervals
+} from "./physical-interval-coverage.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -30,16 +42,47 @@ import {
   type TaskObservationPlan
 } from "./task-gap-operator.js";
 import { estimateActionWorkReserve } from "./task-observation-session.js";
-import { mergeExposureRanges } from "./task-gap-routing.js";
+import { mergeExposureRanges, tokenizeNeutral } from "./task-gap-routing.js";
 import { navigationSettlement } from "./task-navigation-settlement.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
+
+function compileQuestionTimeRequirement(
+  questionTime: QuestionTimePreference | CallerQueryCoordinates["question_time"] | undefined,
+  interpretationClock: string | undefined
+): TaskTemporalRequirement | undefined {
+  if (questionTime === undefined || interpretationClock === undefined) return undefined;
+  if (normalizeObservationInstantToUtc(interpretationClock) === undefined || interpretationClock.length > 128) {
+    return undefined;
+  }
+  const validIntervals = questionTime.intervals
+    .filter((iv) => QuestionTimeIntervalSchema.safeParse(iv).success)
+    .map((iv) => ({ start_iso: `${iv.start}T00:00:00.000Z`, end_iso: `${iv.end}T23:59:59.999Z` }));
+  if (validIntervals.length === 0) return undefined;
+  const boundedIntervals = validIntervals.slice(0, 16);
+  let startIso = boundedIntervals[0]!.start_iso;
+  let endIso = boundedIntervals[0]!.end_iso;
+  for (const iv of boundedIntervals) {
+    if (iv.start_iso < startIso) startIso = iv.start_iso;
+    if (iv.end_iso > endIso) endIso = iv.end_iso;
+  }
+  const parsed = TaskTemporalRequirementSchema.safeParse({
+    kind: "within_window",
+    start_iso: startIso,
+    end_iso: endIso,
+    intervals: boundedIntervals,
+    interpretation_clock: interpretationClock
+  });
+  return parsed.success ? parsed.data : undefined;
+}
 
 /** Binds untrusted MCP caller task_evidence proposals without trusting caller scope certificates or sessions. */
 export function bindCallerTaskEvidence(
   caller: CallerTaskEvidenceRequest,
   options?: Readonly<{
     queryText?: string;
+    questionTime?: QuestionTimePreference | CallerQueryCoordinates["question_time"];
+    interpretationClock?: string;
     resolvedObservations?: readonly GroundedObservation[];
     resolvedEqualityEdges?: readonly GroundedEqualityEdge[];
     resolvedDifferenceEdges?: readonly GroundedDifferenceEdge[];
@@ -48,9 +91,26 @@ export function bindCallerTaskEvidence(
   const steps = caller.max_observation_steps === undefined
     ? undefined
     : Math.min(TASK_EVIDENCE_MAX_OBSERVATION_STEPS, Math.max(0, caller.max_observation_steps));
+  const rawClock = options?.interpretationClock
+    ?? (options?.questionTime && "interpretation_clock" in options.questionTime ? options.questionTime.interpretation_clock : undefined);
+  const derivedTokens = caller.contract.query_tokens === undefined && options?.queryText !== undefined && options.queryText.length > 0
+    ? [...new Set(tokenizeNeutral(options.queryText))].map((t) => t.slice(0, 256)).filter((t) => t.length > 0).slice(0, 64)
+    : undefined;
+  const compiledTemporal = caller.contract.temporal_requirement.kind === "any"
+    ? compileQuestionTimeRequirement(options?.questionTime, rawClock)
+    : undefined;
+  const boundObjective = caller.contract.objective.kind === "latest"
+    && caller.contract.objective.as_of_iso === undefined
+    && rawClock !== undefined
+    && ObservationInstantStringSchema.safeParse(rawClock).success
+    ? { kind: "latest" as const, as_of_iso: rawClock }
+    : caller.contract.objective;
   const contract: TaskContract = {
     ...caller.contract,
-    query_digest: caller.contract.query_digest ?? fieldContractSha256(canonicalJson(options?.queryText ?? ""))
+    objective: boundObjective,
+    query_digest: caller.contract.query_digest ?? fieldContractSha256(canonicalJson(options?.queryText ?? "")),
+    ...(derivedTokens !== undefined && derivedTokens.length > 0 ? { query_tokens: derivedTokens } : {}),
+    ...(compiledTemporal === undefined ? {} : { temporal_requirement: compiledTemporal })
   };
   const observations = [...(caller.observations ?? []), ...(options?.resolvedObservations ?? [])];
   const hasEquality = caller.equality_edges !== undefined || (options?.resolvedEqualityEdges?.length ?? 0) > 0;
@@ -138,16 +198,18 @@ export function buildVerifiedContainerScopeCertificate(params: Readonly<{
 export function collectCandidateObligationIds(params: Readonly<{
   intervals: readonly PhysicalByteInterval[];
   workspaceId: string;
-  taskEvidence: Pick<RecallTaskEvidenceContext, "observations" | "equality_edges" | "difference_edges" | "guard_constraints">;
+  taskEvidence: Pick<RecallTaskEvidenceContext, "observations" | "equality_edges" | "difference_edges" | "guard_constraints"> &
+    Partial<Pick<RecallTaskEvidenceContext, "contract">>;
   manifestPins?: readonly ScopeInventoryPin[];
 }>): string[] {
   const merged = mergeVersionedPhysicalIntervals(params.intervals, params.workspaceId);
   const obligations = new Set<string>();
   const coversSpan = (span: Pick<IssuedSpanEntry, "workspace_id" | "root_id" | "source_version" | "content_digest" | "abs_start" | "abs_end">): boolean =>
     isSpanPhysicallyCovered(span, merged, params.workspaceId);
+  const contract = params.taskEvidence.contract;
   for (const obs of params.taskEvidence.observations) {
-    if (coversSpan(obs.mention_span) || obs.supporting_spans.some(coversSpan) ||
-      (obs.temporal_reading.kind === "interval" && coversSpan(obs.temporal_reading.time_span))) {
+    if (contract !== undefined && !canIndependentlyQualify(obs, contract)) continue;
+    if (isObservationPhysicallyCovered(obs, merged, params.workspaceId)) {
       obligations.add(`obs:${obs.observation_id}`);
     }
   }
@@ -236,6 +298,24 @@ function allManifestPinsFullyCovered(
   return true;
 }
 
+function trimNextActionsToBudget(
+  payload: Record<string, unknown>,
+  receipt: TaskDeliveryReceipt,
+  maxEncodedBytes: number
+): TaskDeliveryReceipt {
+  const actions = receipt.next_actions;
+  if (actions === undefined || actions.length === 0) return receipt;
+  for (let len = actions.length - 1; len >= 0; len -= 1) {
+    const { next_actions: _prev, receipt_digest: _old, ...rest } = receipt;
+    const body = len > 0 ? { ...rest, next_actions: actions.slice(0, len) } : rest;
+    const trial = TaskDeliveryReceiptSchema.parse({ ...body, receipt_digest: fieldContractSha256(canonicalJson(body)) });
+    if (len === 0 || Buffer.byteLength(JSON.stringify({ ...payload, task_delivery_receipt: trial }), "utf8") <= maxEncodedBytes) {
+      return trial;
+    }
+  }
+  return receipt;
+}
+
 /** Converges wire_bytes, within_wire_budget, and receipt_digest over the final envelope with task_delivery_receipt attached. */
 export function reconcileAttachedReceiptWireBudget(
   payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse | Record<string, unknown>,
@@ -246,8 +326,13 @@ export function reconcileAttachedReceiptWireBudget(
   const rowsWithinBudget = baseReceipt.within_wire_budget;
   let receipt = baseReceipt;
   for (let pass = 0; pass < 8; pass += 1) {
-    const finalEnvelope = { ...payload, task_delivery_receipt: receipt };
-    const actualJsonBytes = Buffer.byteLength(JSON.stringify(finalEnvelope), "utf8");
+    let finalEnvelope = { ...payload, task_delivery_receipt: receipt };
+    let actualJsonBytes = Buffer.byteLength(JSON.stringify(finalEnvelope), "utf8");
+    if (actualJsonBytes > maxEncodedBytes && receipt.next_actions !== undefined && receipt.next_actions.length > 0) {
+      receipt = trimNextActionsToBudget(payload, receipt, maxEncodedBytes);
+      finalEnvelope = { ...payload, task_delivery_receipt: receipt };
+      actualJsonBytes = Buffer.byteLength(JSON.stringify(finalEnvelope), "utf8");
+    }
     const textFits = !isPassage
       || Buffer.byteLength(renderPassageRecallText(finalEnvelope as SoulRecallPassageResponse), "utf8") <= maxEncodedBytes;
     const nextWithinBudget = rowsWithinBudget && actualJsonBytes <= maxEncodedBytes && textFits;

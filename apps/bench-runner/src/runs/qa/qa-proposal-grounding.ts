@@ -1,0 +1,306 @@
+import {
+  CallerEqualityEdgeProposalSchema, CallerObservationProposalSchema, ObservationMeasureSchema,
+  type CallerEqualityEdgeProposal, type CallerObservationProposal,
+  type ObservationIdentitySort, type ObservationMeasure
+} from "@do-soul/alaya-protocol";
+import { asPublicRecord } from "./qa-public-recall.js";
+import type { CandidateSpanMenuEntry } from "./qa-span-menu.js";
+
+const OBS_REF_RE = /^C\d{1,4}$/u;
+const PRIOR_REF_RE = /^P(\d{1,4})$/u;
+const PINNED_SPAN_PIN_RE = /^sp_([0-9a-f]{16})_/iu;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
+const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
+const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const WEEKDAY_TO_ISO: Readonly<Record<string, string>> = {
+  monday: "1", mon: "1", "1": "1", tuesday: "2", tue: "2", tues: "2", "2": "2",
+  wednesday: "3", wed: "3", "3": "3", thursday: "4", thu: "4", thur: "4", thurs: "4", "4": "4",
+  friday: "5", fri: "5", "5": "5", saturday: "6", sat: "6", "6": "6", sunday: "7", sun: "7", "7": "7"
+};
+
+export type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
+
+export interface StagedProposal {
+  readonly proposal: CallerObservationProposal;
+  readonly rawSupersedesRef: string;
+  readonly rawSameAsRef: string;
+}
+
+export function parseJsonLenient(raw: string): Record<string, unknown> | undefined {
+  const trimmed = raw.trim();
+  const start = trimmed.indexOf("{"), end = trimmed.lastIndexOf("}");
+  for (const cand of start >= 0 && end > start ? [trimmed, trimmed.slice(start, end + 1)] : [trimmed]) {
+    try {
+      const rec = asPublicRecord(JSON.parse(cand));
+      if (rec !== undefined) return rec;
+    } catch { continue; }
+  }
+  return undefined;
+}
+
+/** Language-agnostic normalization for canonical entity slugs, actors, and state keys (NFKC trim, lowercase, collapse separators to '-'). */
+export function normalizeCanonicalEntitySlug(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.normalize("NFKC").trim().toLowerCase();
+  if (normalized.length === 0) return undefined;
+  const collapsed = normalized
+    .replace(/\p{C}+/gu, "")
+    .replace(/(?:[\s\p{S}]|(?![_-])\p{P})+/gu, "-")
+    .replace(/-+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+  if (collapsed.length === 0 || !/[\p{L}\p{N}]/u.test(collapsed)) return undefined;
+  const capped = collapsed.length <= 128 ? collapsed : collapsed.slice(0, 128).replace(/-+$/gu, "");
+  return capped.length > 0 && /[\p{L}\p{N}]/u.test(capped) ? capped : undefined;
+}
+
+export function normalizeIsoWeekday(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const key = raw.trim().toLowerCase();
+  return Object.hasOwn(WEEKDAY_TO_ISO, key) ? WEEKDAY_TO_ISO[key] : undefined;
+}
+
+/** Validates an exact `YYYY-MM-DD` UTC calendar date. */
+export function parseValidIsoDate(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!ISO_DATE_RE.test(trimmed)) return undefined;
+  const y = Number(trimmed.slice(0, 4)), m = Number(trimmed.slice(5, 7)), d = Number(trimmed.slice(8, 10));
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? trimmed : undefined;
+}
+
+export function exactNumericMatch(tokVal: number, targetVal: number): boolean {
+  if (targetVal === 0 || tokVal === 0) return tokVal === 0 && targetVal === 0;
+  if (Math.sign(tokVal) !== Math.sign(targetVal)) return false;
+  return Math.abs(tokVal - targetVal) <= 1e-12 * Math.max(Math.abs(tokVal), Math.abs(targetVal));
+}
+
+function isIdentifierLetter(ch: string): boolean {
+  return (ch === "_" || /\p{L}/u.test(ch)) && !UNSPACED_SCRIPT_RE.test(ch);
+}
+
+function hasTrailingIdentifierDigits(text: string, from: number): boolean {
+  let sawIdLetter = false;
+  for (let pos = from; pos < text.length; ) {
+    const cp = text.codePointAt(pos)!;
+    const ch = String.fromCodePoint(cp);
+    pos += cp > 0xffff ? 2 : 1;
+    if (isIdentifierLetter(ch)) {
+      sawIdLetter = true;
+      continue;
+    }
+    return sawIdLetter && /\p{Nd}/u.test(ch);
+  }
+  return false;
+}
+
+export function extractSpanNumericTokens(text: string): readonly NumericSpanToken[] {
+  const out: NumericSpanToken[] = [];
+  for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
+    if (match.index === undefined) continue;
+    let start = match.index;
+    const end = start + match[0].length;
+    const prevSign = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
+    if ((match[0][0] === "-" || match[0][0] === "+") && prevSign !== undefined && (/\p{Nd}/u.test(prevSign) || isIdentifierLetter(prevSign) || prevSign === ")")) start += 1;
+    const prev = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
+    if (prev !== undefined && (/\p{Nd}/u.test(prev) || isIdentifierLetter(prev) || prev === ".")) continue;
+    const next = end < text.length ? text.slice(end, Math.min(text.length, end + 2)).match(/^[\s\S]/u)?.[0] : undefined;
+    if (next !== undefined && (/\p{Nd}/u.test(next) || next === "_" || (next === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)))) continue;
+    if (hasTrailingIdentifierDigits(text, end)) continue;
+    const parsed = Number(text.slice(start, end).replace(/,/gu, ""));
+    if (Number.isFinite(parsed)) out.push({ start, end, value: parsed });
+  }
+  return out;
+}
+
+function findUnSplitOccurrence(
+  text: string,
+  quote: string,
+  numericSpans: readonly NumericSpanToken[],
+  accept?: (pos: number, end: number) => boolean
+): string | undefined {
+  if (quote.length === 0) return undefined;
+  let leftIdx = 0, rightIdx = 0;
+  for (let pos = text.indexOf(quote); pos >= 0; pos = text.indexOf(quote, pos + 1)) {
+    const end = pos + quote.length;
+    while (leftIdx < numericSpans.length && numericSpans[leftIdx]!.end <= pos) leftIdx += 1;
+    while (rightIdx < numericSpans.length && numericSpans[rightIdx]!.end <= end) rightIdx += 1;
+    const splitsLeft = leftIdx < numericSpans.length && numericSpans[leftIdx]!.start < pos;
+    const splitsRight = rightIdx < numericSpans.length && numericSpans[rightIdx]!.start < end;
+    if (!splitsLeft && !splitsRight && (accept === undefined || accept(pos, end))) return quote;
+  }
+  return undefined;
+}
+
+export function findUnSplitSubstring(text: string, quote: string, numericSpans: readonly NumericSpanToken[]): string | undefined {
+  return findUnSplitOccurrence(text, quote, numericSpans);
+}
+
+export function findMatchingNumericQuote(
+  text: string,
+  quote: string,
+  numericSpans: readonly NumericSpanToken[],
+  targetValue: number
+): string | undefined {
+  return findUnSplitOccurrence(text, quote, numericSpans, (pos, end) =>
+    numericSpans.some((tok) => tok.start >= pos && tok.end <= end && exactNumericMatch(tok.value, targetValue))
+  );
+}
+
+export function spanPin(spanId: string): string | undefined {
+  return PINNED_SPAN_PIN_RE.exec(spanId)?.[1]?.toLowerCase();
+}
+
+export function resolveTemporalInSlice(
+  target: CandidateSpanMenuEntry, targetIdx: number, targetTokens: readonly NumericSpanToken[],
+  rawTimeQuote: string, menu: readonly CandidateSpanMenuEntry[]
+): Readonly<{ timeSpanId: string; callerTimeQuote: string }> | undefined {
+  if (rawTimeQuote.length === 0) return undefined;
+  if (rawTimeQuote !== target.text.trim()) {
+    const direct = findUnSplitSubstring(target.text, rawTimeQuote, targetTokens);
+    if (direct !== undefined) return { timeSpanId: target.spanId, callerTimeQuote: direct };
+  }
+  const pin = spanPin(target.spanId);
+  if (pin === undefined) return undefined;
+  const sameSliceOthers = menu
+    .map((entry, idx) => ({ entry, dist: Math.abs(idx - targetIdx) }))
+    .filter(({ entry, dist }) => dist > 0 && spanPin(entry.spanId) === pin)
+    .sort((a, b) => a.dist - b.dist);
+  for (const { entry } of sameSliceOthers) {
+    if (rawTimeQuote === entry.text.trim()) continue;
+    const matched = findUnSplitSubstring(entry.text, rawTimeQuote, extractSpanNumericTokens(entry.text));
+    if (matched !== undefined) return { timeSpanId: entry.spanId, callerTimeQuote: matched };
+  }
+  return undefined;
+}
+
+export function parseObservationMeasure(raw: unknown): ObservationMeasure | undefined {
+  const rec = asPublicRecord(raw);
+  if (rec === undefined || rec.basis === "singular_instance") return undefined;
+  const normKey = normalizeCanonicalEntitySlug(rec.state_key);
+  const rawKey = typeof rec.state_key === "string" ? rec.state_key.trim() : "";
+  const stateKey = normKey ?? (rawKey.length > 0 ? rawKey : undefined);
+  const parsed = ObservationMeasureSchema.safeParse({
+    value: rec.value,
+    unit: typeof rec.unit === "string" ? rec.unit.trim() : rec.unit,
+    kind: rec.kind,
+    ...(rec.basis === undefined ? {} : { basis: rec.basis }),
+    ...(stateKey === undefined ? {} : { state_key: stateKey })
+  });
+  return parsed.success ? parsed.data : undefined;
+}
+
+export function buildSortAlignedBindings(
+  identitySort: ObservationIdentitySort | undefined, slug: string | undefined, actor: string | undefined,
+  weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined, hasReferentJoin: boolean
+): Record<string, string> {
+  const bindings: Record<string, string> = {};
+  if (identitySort?.kind === "event_instance") {
+    if (slug !== undefined) bindings.event_instance = slug;
+  } else if (identitySort?.kind === "recurrence_slot" && identitySort.projection === "activity_slot") {
+    if (slug !== undefined) bindings.activity = slug;
+    if (recurrenceSlot !== undefined) bindings.recurrence_slot = recurrenceSlot;
+  } else if (slug !== undefined) {
+    bindings.entity = slug;
+  }
+  if (hasReferentJoin && slug !== undefined) bindings.referent = slug;
+  if (actor !== undefined) bindings.actor = actor;
+  if (weekday !== undefined) bindings.weekday = weekday;
+  if (stateKey !== undefined) bindings.state_key = stateKey;
+  return bindings;
+}
+
+export const observationStateKey = (p: CallerObservationProposal): string | undefined => p.bindings?.state_key ?? p.measure?.state_key;
+
+export function resolveAcyclicSupersessions(
+  staged: readonly StagedProposal[], refIndices: ReadonlyMap<string, readonly number[]>, priorProposals?: readonly CallerObservationProposal[]
+): CallerObservationProposal[] {
+  const proposals = staged.map((s) => s.proposal), supersedesIdx = new Map<number, number>();
+  const wouldCycle = (childIdx: number, targetIdx: number): boolean => {
+    const visited = new Set<number>([childIdx]);
+    for (let cur: number | undefined = targetIdx; cur !== undefined; cur = supersedesIdx.get(cur)) {
+      if (visited.has(cur)) return true;
+      visited.add(cur);
+    }
+    return false;
+  };
+  for (let i = 0; i < staged.length; i += 1) {
+    const supRef = staged[i]!.rawSupersedesRef;
+    const ck = proposals[i]!.canonical_key, sk = observationStateKey(proposals[i]!);
+    const priorMatch = PRIOR_REF_RE.exec(supRef);
+    const priorTarget = priorMatch !== null ? priorProposals?.[Number(priorMatch[1]) - 1]
+      : priorProposals?.find((p) => p.observation_id === supRef);
+    if (priorTarget !== undefined) {
+      const targetSk = observationStateKey(priorTarget);
+      const compatible = sk !== undefined ? targetSk === sk : ck === undefined || priorTarget.canonical_key === ck;
+      if (!compatible) continue;
+      const updated = CallerObservationProposalSchema.safeParse({ ...proposals[i]!, supersedes_observation_id: `prior:${priorTarget.observation_id}` });
+      if (updated.success) proposals[i] = updated.data;
+      continue;
+    }
+    if (!OBS_REF_RE.test(supRef)) continue;
+    let candidates = (refIndices.get(supRef) ?? []).filter((idx) => idx !== i);
+    // When state_key matches, allow cross-slug supersession when canonical_key encoded the prior state value.
+    if (sk !== undefined) candidates = candidates.filter((idx) => observationStateKey(proposals[idx]!) === sk);
+    else if (ck !== undefined) candidates = candidates.filter((idx) => proposals[idx]!.canonical_key === ck);
+    if (candidates.length !== 1) continue;
+    const targetIdx = candidates[0]!;
+    if (wouldCycle(i, targetIdx)) continue;
+    const updated = CallerObservationProposalSchema.safeParse({ ...proposals[i]!, supersedes_observation_id: proposals[targetIdx]!.observation_id });
+    if (!updated.success) continue;
+    proposals[i] = updated.data;
+    supersedesIdx.set(i, targetIdx);
+  }
+  return proposals;
+}
+
+export function resolveWitnessedEqualityProposals(
+  staged: readonly StagedProposal[], proposals: readonly CallerObservationProposal[],
+  refIndices: ReadonlyMap<string, readonly number[]>, priorProposals?: readonly CallerObservationProposal[]
+): CallerEqualityEdgeProposal[] {
+  const edges: CallerEqualityEdgeProposal[] = [], seenPairs = new Set<string>();
+  const pushEdge = (left: CallerObservationProposal, rightId: string, rightMentionSpanId: string): void => {
+    if (left.observation_id === rightId) return;
+    const pairKey = left.observation_id < rightId ? `${left.observation_id}\0${rightId}` : `${rightId}\0${left.observation_id}`;
+    if (seenPairs.has(pairKey)) return;
+    const sameSlice = spanPin(left.mention_span_id) !== undefined && spanPin(left.mention_span_id) === spanPin(rightMentionSpanId);
+    const support = sameSlice
+      ? left.mention_span_id === rightMentionSpanId ? [left.mention_span_id] : [left.mention_span_id, rightMentionSpanId]
+      : undefined;
+    const parsed = CallerEqualityEdgeProposalSchema.safeParse({
+      edge_id: `eq-${edges.length + 1}`, left_observation_id: left.observation_id, right_observation_id: rightId,
+      ...(support === undefined ? {} : { supporting_span_ids: support }), epistemic_status: "structural_exact"
+    });
+    if (parsed.success) { seenPairs.add(pairKey); edges.push(parsed.data); }
+  };
+  for (let i = 0; i < staged.length; i += 1) {
+    const rawRef = staged[i]!.rawSameAsRef;
+    if (rawRef.length === 0) continue;
+    const priorMatch = PRIOR_REF_RE.exec(rawRef);
+    const priorTarget = priorMatch !== null ? priorProposals?.[Number(priorMatch[1]) - 1] : undefined;
+    if (priorTarget !== undefined) {
+      pushEdge(proposals[i]!, `prior:${priorTarget.observation_id}`, priorTarget.mention_span_id);
+      continue;
+    }
+    if (!OBS_REF_RE.test(rawRef)) continue;
+    let candidates = (refIndices.get(rawRef) ?? []).filter((idx) => idx !== i);
+    const sk = observationStateKey(proposals[i]!), ck = proposals[i]!.canonical_key;
+    if (candidates.length > 1 && sk !== undefined) {
+      const skMatched = candidates.filter((idx) => observationStateKey(proposals[idx]!) === sk);
+      if (skMatched.length > 0) candidates = skMatched;
+    }
+    if (candidates.length > 1 && ck !== undefined) {
+      const ckMatched = candidates.filter((idx) => proposals[idx]!.canonical_key === ck);
+      if (ckMatched.length > 0) candidates = ckMatched;
+    }
+    if (candidates.length > 1) {
+      const qualMatched = candidates.filter((idx) => proposals[idx]!.subject_match !== "false" && proposals[idx]!.category_match !== "false");
+      if (qualMatched.length > 0) candidates = qualMatched;
+    }
+    if (candidates.length === 1) {
+      const target = proposals[candidates[0]!]!;
+      pushEdge(proposals[i]!, target.observation_id, target.mention_span_id);
+    }
+  }
+  return edges;
+}

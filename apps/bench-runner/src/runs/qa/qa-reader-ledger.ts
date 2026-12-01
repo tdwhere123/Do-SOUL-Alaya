@@ -13,8 +13,8 @@ export const ANSWER_SYSTEM_UNIVERSAL = [
   "1. Read ALL memories alongside [Public calculation] (confirmed_components, disqualified_mentions, identity_quotient, extensive_sums, relational_join, consecutive_date_deltas, intensive_state_resolutions; scope_status=open=lower bound, goal_pair_day_delta=UTC days).",
   "2. Check speaker=, completed vs planned status, and latest updates superseding prior values; connect facts attested for the SAME queried person across sessions (e.g., home country, platform/game, or venue schedule), never transferring another speaker's facts.",
   '3. List qualifying items before totaling; anchor relative dates ("yesterday", "last Saturday", "two weekends from now") to recorded= and delta_days=.',
-  "4. Set must_abstain=true ONLY when the queried fact is unattested for the queried person (attested only for another person, or split across distinct referents with joined_bindings=[]); state clearly in Question's language that memories lack enough information.",
-  "5. For Yes/No directly refuted by attested evidence about the queried person/entity, set must_abstain=false and answer No (when evidence attests only another person and leaves the queried person unmentioned, follow rule 4 with must_abstain=true); for user advice, set must_abstain=false using user habits/preferences."
+  "4. Set must_abstain=true ONLY when a required factual premise is absent from Memories or belongs solely to another speaker/person (or distinct referents with joined_bindings=[]); when abstaining, state specifically WHICH person, topic, or detail is missing in Question's language.",
+  "5. For Yes/No refuted by evidence about the queried person/entity, set must_abstain=false and answer No (if only another person is mentioned, follow rule 4); for open recommendation/idea/preference questions, set must_abstain=false and answer using the user's preferences/ingredients attested in Memories."
 ].join("\n");
 
 function looksLikeInternalJson(text: string): boolean {

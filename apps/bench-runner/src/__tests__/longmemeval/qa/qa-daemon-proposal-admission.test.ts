@@ -180,4 +180,108 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
       expect(adversarialRecall.task_delivery_receipt?.recoverable_observation_ids ?? []).toEqual([]);
     });
   }, 60_000);
+
+  it("admits normalized multi-word slugs, same-slice sibling time_span_id, and cross-slice same_as_ref equality_proposals through Daemon", async () => {
+    const museumSnap = await ordinaryIndexedSnapshot(
+      [
+        "On June 5, I sketched at The Art Cube gallery.",
+        "On June 9, I also visited the Natural History Museum and loved the Art Cube studio."
+      ],
+      { dates: ["2023/06/05 (Mon) 10:00", "2023/06/09 (Fri) 14:00"] }
+    );
+    try {
+      await withSemanticChainDaemon(museumSnap.config, join(museumSnap.root, "daemon-eq"), async (daemon) => {
+        const baseArgs = {
+          query: "Art Cube gallery Natural History Museum sketched",
+          max_results: 24,
+          scope_class: "project",
+          enumeration_policy: "native_query",
+          result_kind_view: "source_only",
+          response_view: "passage",
+          include_issued_spans: true,
+          protocol_version: 1,
+          supports_source_evidence: true
+        };
+        const initialRecall = await callMcpTool(daemon.mcpClient, "soul.recall", baseArgs);
+        const menu = collectCandidateSpanMenu([initialRecall], [], surfaceTokenSet("Art Cube Natural History Museum sketched"));
+        const cubeMenu = menu.find((m) => m.text.includes("The Art Cube"));
+        const museumMenu = menu.find((m) => m.text.includes("Natural History Museum"));
+        expect(cubeMenu).toBeDefined();
+        expect(museumMenu).toBeDefined();
+
+        const built = await buildTaskEvidenceProposals({
+          question: "How many distinct venues did I visit in June?",
+          questionDate: "2023-06-15T12:00:00Z",
+          objective: { kind: "exact_count" },
+          identitySort: { kind: "entity" },
+          subjectRequirement: "attributed_match",
+          temporalRequirement: {
+            kind: "within_window",
+            start_iso: "2023-06-01T00:00:00.000Z",
+            end_iso: "2023-06-15T23:59:59.999Z",
+            intervals: [{ start_iso: "2023-06-01T00:00:00.000Z", end_iso: "2023-06-15T23:59:59.999Z" }],
+            interpretation_clock: "2023-06-15T12:00:00Z"
+          },
+          priorQueries: ["Art Cube Natural History Museum"],
+          menu,
+          dirMenu: [],
+          chat: async () => JSON.stringify({
+            observations: [
+              {
+                ref: cubeMenu!.ref,
+                subject_match: "true",
+                category_match: "true",
+                realization_state: "realized_current",
+                actor: "User",
+                entity_slug: "The Art Cube",
+                event_start_date: "2023-06-05",
+                event_end_date: "2023-06-05",
+                time_quote: "June 5"
+              },
+              {
+                ref: museumMenu!.ref,
+                subject_match: "true",
+                category_match: "true",
+                realization_state: "realized_current",
+                actor: "User",
+                entity_slug: "Natural History Museum",
+                event_start_date: "2023-06-09",
+                event_end_date: "2023-06-09",
+                time_quote: "June 9"
+              },
+              {
+                ref: museumMenu!.ref,
+                subject_match: "true",
+                category_match: "true",
+                realization_state: "realized_current",
+                actor: "User",
+                entity_slug: "Art Cube Studio",
+                same_as_ref: cubeMenu!.ref
+              }
+            ]
+          })
+        });
+
+        expect(built.request.observation_proposals?.map((p) => p.canonical_key)).toEqual([
+          "the-art-cube",
+          "natural-history-museum",
+          "art-cube-studio"
+        ]);
+        expect(built.request.equality_proposals).toHaveLength(1);
+
+        const finalRecall = SoulRecallPassageResponseSchema.parse(
+          await callMcpTool(daemon.mcpClient, "soul.recall", {
+            ...baseArgs,
+            include_issued_spans: false,
+            task_evidence: built.request
+          })
+        );
+        expect(finalRecall.task_delivery_receipt?.recoverable_observation_ids).toEqual(["prop-1", "prop-2", "prop-3"]);
+        // Cross-slice equality_proposals contracts prop-1 (the-art-cube) and prop-3 (art-cube-studio) into 2 distinct venues instead of 3!
+        expect(finalRecall.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 2, max: 2, bound_status: "exact_chromatic" });
+      });
+    } finally {
+      rmSync(museumSnap.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

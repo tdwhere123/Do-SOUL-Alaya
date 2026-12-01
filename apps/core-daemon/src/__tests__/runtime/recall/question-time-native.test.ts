@@ -105,4 +105,69 @@ describe("question-time native ordinary boundary", () => {
       original: expect.arrayContaining([expect.objectContaining({ target: expect.objectContaining({ kind: "source_evidence" }) })]) });
     expect(inventory?.data).not.toHaveProperty("eligible");
   });
+
+  it("forwards prepared evidence vectors through request-funded nominateSources when budget permits vector scan", async () => {
+    const { hashContentDigest, prepareSourceIndexDocument, sourceIndexProfileId } = await import("@do-soul/alaya-protocol");
+    const { sourceEmbeddingInputDigest } = await import("../../../../../../packages/core/src/embedding-recall/source-embedding-runtime.js");
+    const { publishMessages, publishStatement } = await import("../../../../../../packages/storage/src/__tests__/repos/source-index/source-template-fixture.js");
+    const { BUDGET, fieldSha256 } = await import("../../../../../../packages/storage/src/__tests__/repos/source-index/source-index-fixture.js");
+    const env = fixture(":memory:"); opened.push(env);
+    prepareIndexedRecallProjection(env.database);
+    const config = configuration({ window_bytes: 4096, max_input_tokens: 4096 });
+    const profileId = sourceIndexProfileId(config.profile, fieldSha256);
+    const pub = publishMessages(env, [{ role: "user", text: "Adopted rescue dog Luna." }], "unseen-dog-root", WORKSPACE, null, "project");
+    const st = publishStatement(env, pub, "stmt-dog", 0, {
+      statement: { text: "Adopted rescue dog Luna.", relation: "adopted rescue dog" }
+    });
+    const gen = env.index.begin(env.index.select(WORKSPACE, config));
+    env.index.capturePage(WORKSPACE, gen.generation_id, 8, BUDGET);
+    const targets = env.index.listTargets(WORKSPACE, gen.generation_id, null, 8);
+    for (const target of targets) {
+      const read = env.index.readDocument(WORKSPACE, gen.generation_id, target.root_key, 65_536, BUDGET);
+      if (read.status !== "ready") throw new Error(read.reason);
+      const doc = prepareSourceIndexDocument({ source: target, body: read.body, profile: config.profile }, fieldSha256);
+      expect(env.index.writeDocument(WORKSPACE, gen.generation_id, doc, BUDGET).status).toBe("accepted");
+      for (const win of doc.windows) {
+        expect(env.index.writeVector(WORKSPACE, gen.generation_id, {
+          window_id: win.window_id, input_digest: win.content_digest, embedding: new Float32Array([0, 0, 1]), token_count: 2, truncated: false
+        })).toMatchObject({ status: "accepted" });
+      }
+      if (target.root_key === st.source.root_key) {
+        expect(env.index.writeStatementRelationVector(WORKSPACE, gen.generation_id, {
+          root_key: target.root_key,
+          input_digest: hashContentDigest("adopted rescue dog", fieldSha256),
+          embedding: new Float32Array([0, 1, 0]),
+          token_count: 2
+        })).toMatchObject({ status: "accepted" });
+      }
+    }
+    expect(env.index.activate(WORKSPACE, gen.generation_id)).toEqual({ status: "accepted" });
+
+    const condStatement = "User adopted rescue dog Luna";
+    const evidence = [{
+      statement: condStatement,
+      vector: {
+        status: "available" as const,
+        profile_id: profileId,
+        profile: config.profile,
+        input_digest: sourceEmbeddingInputDigest(condStatement),
+        embedding: new Float32Array([0, 1, 0]),
+        token_count: 4,
+        truncated: false as const
+      }
+    }];
+    const readers = createConditionalFieldObserverReaders(
+      env.database, [], { status: "unavailable", reason: "embedding_preparation_unwired" }, undefined, "allowance", evidence
+    );
+    const nom = env.database.connection.transaction(() => readers.nominateSources!({
+      workspaceId: WORKSPACE,
+      query: "unrelated bridge tokens",
+      authorizedScopes: ["project"],
+      funding: "request",
+      evidenceConditions: [{ statement: condStatement, speaker: "user", anchors: [] }],
+      evidenceRelation: "derived",
+      budget: { work_units: 131_072, memory_bytes: 2_097_152 }
+    }))();
+    expect(nom.result?.nominations.map(r => r.source.source_id)).toContain("unseen-dog-root");
+  });
 });

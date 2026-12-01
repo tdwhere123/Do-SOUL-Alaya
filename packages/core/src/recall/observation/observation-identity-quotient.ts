@@ -8,20 +8,24 @@ import { normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.j
 type IdentityEntry = Readonly<{ observation: GroundedObservation; qualification: ThreeValuedTruth }>;
 type IdentityQuotient = NonNullable<AuthoritativeEvidenceSynthesis["identity_quotient"]>;
 
-/** Emits structural_exact edges from the selected identity_sort without fabricating edges for unbound mentions. */
+/** Emits structural_exact edges from the selected identity_sort without fabricating edges for unbound mentions or equated aliases. */
 export function sortStructuralEdges(
   sort: ObservationIdentitySort,
-  entries: readonly IdentityEntry[]
+  entries: readonly IdentityEntry[],
+  activeEqEdges: readonly GroundedEqualityEdge[] = []
 ): Readonly<{ eqEdges: GroundedEqualityEdge[]; diffEdges: GroundedDifferenceEdge[] }> {
+  const qualifyingIds: string[] = [];
   const groups = new Map<string, GroundedObservation[]>();
   for (const { observation, qualification } of entries) {
     if (qualification === "false") continue;
+    qualifyingIds.push(observation.observation_id);
     const key = sortedIdentityKey(sort, observation);
     if (key === undefined) continue;
     const list = groups.get(key) ?? [];
     list.push(observation);
     groups.set(key, list);
   }
+  const uf = buildEqualityUnionFind(qualifyingIds, activeEqEdges);
   const eqEdges: GroundedEqualityEdge[] = [];
   const reps: { key: string; obs: GroundedObservation }[] = [];
   for (const [key, list] of groups) {
@@ -29,6 +33,7 @@ export function sortStructuralEdges(
     reps.push({ key, obs: anchor });
     for (let i = 1; i < list.length; i += 1) {
       const member = list[i]!;
+      uf.union(anchor.observation_id, member.observation_id);
       eqEdges.push({
         edge_id: `sort:eq:${sort.kind}:${eqEdges.length}`,
         left_observation_id: anchor.observation_id,
@@ -43,6 +48,7 @@ export function sortStructuralEdges(
     for (let i = 0; i < reps.length; i += 1) {
       for (let j = i + 1; j < reps.length; j += 1) {
         const left = reps[i]!.obs, right = reps[j]!.obs;
+        if (uf.find(left.observation_id) === uf.find(right.observation_id)) continue;
         diffEdges.push({
           edge_id: `sort:diff:${sort.kind}:${diffEdges.length}`,
           left_observation_id: left.observation_id,
@@ -58,13 +64,28 @@ export function sortStructuralEdges(
 }
 
 /** Contract-selected identity uses structured operands, never lexical equivalence or a display label. */
-export function projectIdentityQuotient(sort: ObservationIdentitySort, entries: readonly IdentityEntry[]): IdentityQuotient {
+export function projectIdentityQuotient(
+  sort: ObservationIdentitySort,
+  entries: readonly IdentityEntry[],
+  activeEqEdges: readonly GroundedEqualityEdge[] = []
+): IdentityQuotient {
+  const viable = entries.filter(({ qualification }) => qualification !== "false");
+  const uf = buildEqualityUnionFind(viable.map(({ observation }) => observation.observation_id), activeEqEdges);
+  const compMinKey = new Map<string, string>();
+  const resolved = viable.map(({ observation, qualification }) => {
+    const root = uf.find(observation.observation_id);
+    const rawKey = sortedIdentityKey(sort, observation);
+    if (rawKey !== undefined) {
+      const prev = compMinKey.get(root);
+      if (prev === undefined || rawKey < prev) compMinKey.set(root, rawKey);
+    }
+    return { observation, qualification, root };
+  });
   const witnessed = new Map<string, string[]>(), possible = new Map<string, string[]>();
   const holders = sort.kind === "holder_item_class" ? [...new Set(sort.holders.map(normalizeBindingValue))] : [];
   let unbound = 0;
-  for (const { observation, qualification } of entries) {
-    if (qualification === "false") continue;
-    const key = sortedIdentityKey(sort, observation);
+  for (const { observation, qualification, root } of resolved) {
+    const key = compMinKey.get(root);
     if (key === undefined) { unbound += 1; continue; }
     recordIdentity(possible, key, observation.observation_id);
     if (qualification === "true") recordIdentity(witnessed, key, observation.observation_id);
@@ -77,6 +98,28 @@ export function projectIdentityQuotient(sort: ObservationIdentitySort, entries: 
     witnessed: [...lower].sort(([a], [b]) => a.localeCompare(b)).map(([key, observation_ids]) => ({ key, observation_ids })),
     observed_count_range: [lower.size, sort.kind === "recurrence_slot" && sort.projection === "weekday" ? Math.min(7, upperCount) : upperCount]
   };
+}
+
+function buildEqualityUnionFind(observationIds: readonly string[], edges: readonly GroundedEqualityEdge[]) {
+  const parent = new Map<string, string>(observationIds.map((id) => [id, id]));
+  const find = (id: string): string => {
+    if (!parent.has(id)) parent.set(id, id);
+    let cur = id;
+    while (parent.get(cur) !== cur) cur = parent.get(cur)!;
+    let node = id;
+    while (node !== cur) {
+      const next = parent.get(node)!;
+      parent.set(node, cur);
+      node = next;
+    }
+    return cur;
+  };
+  const union = (leftId: string, rightId: string): void => {
+    const a = find(leftId), b = find(rightId);
+    if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
+  };
+  for (const edge of edges) union(edge.left_observation_id, edge.right_observation_id);
+  return { find, union };
 }
 
 /** Sound upper bound on distinct count accounting for both explicit difference_edges and contract.identity_sort. */

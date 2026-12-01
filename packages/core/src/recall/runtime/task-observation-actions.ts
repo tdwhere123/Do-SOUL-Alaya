@@ -292,6 +292,8 @@ function collectBridgeCandidateTargets(
     return { targets: [], workCost: 0, resourceLimited: false };
   }
   const query = gap.bridge_tokens.length > 0 ? gap.bridge_tokens.join(" ") : gap.query_hint;
+  const proposal = input.interpretation_proposal;
+  const evidenceConditions = proposal?.evidence_conditions;
   const targets: Array<{ root_kind: SourceEvidenceRootKind; root_id: string; source_version: string; content_digest: string; evidence_object_id: string | null }> = [];
   const seen = new Set<string>();
   const pushTarget = (t: (typeof targets)[number]) => {
@@ -312,8 +314,11 @@ function collectBridgeCandidateTargets(
   if (input.readers.nominateSources !== undefined && input.authorized_scopes !== undefined && availableForNom > 0 && remBytesForNom >= 1) {
     const nom = input.readers.nominateSources({
       workspaceId: input.workspace_id, query, authorizedScopes: input.authorized_scopes, funding: "request",
+      ...(proposal?.question_time === undefined ? {} : { questionTime: proposal.question_time }),
+      ...(evidenceConditions === undefined ? {} : { evidenceConditions }),
+      ...(proposal?.evidence_relation === undefined ? {} : { evidenceRelation: proposal.evidence_relation }),
       ...(input.source_id === undefined ? {} : { sourceId: input.source_id }),
-      budget: { work_units: Math.min(131_072, availableForNom), memory_bytes: Math.min(1_048_576, remBytesForNom) }
+      budget: { work_units: Math.min(131_072, availableForNom), memory_bytes: Math.min(4_194_304, remBytesForNom) }
     });
     const nomRes = nom.acquisition_resources ?? nom.result?.resources;
     const nomWork = Math.max(0, nomRes?.work ?? 0);
@@ -350,13 +355,10 @@ function collectBridgeCandidateTargets(
       const srWork = Math.max(0, page.nativeWork ?? page.nativeVisits ?? page.rowsRead);
       chargePayloadWork(cost, srWork, page.rowsRead, chargedPageBytes(page), page.nativeVisits);
       workCost += srWork;
-      const bridgeSet = new Set(gap.bridge_tokens.flatMap(tokenizeNeutral));
+      const bridgeSet = new Set(tokenizeNeutral(query));
       for (const row of page.rows) {
         if (!hydratedSourceRowEligible(input, effectiveAsOf, row)) continue;
-        if (bridgeSet.size > 0 && row.content !== undefined) {
-          const docTokens = new Set(tokenizeNeutral(row.content));
-          if (![...bridgeSet].some((tok) => docTokens.has(tok))) continue;
-        }
+        if (row.content === undefined || !tokenizeNeutral(row.content).some(token => bridgeSet.has(token))) continue;
         pushTarget({
           root_kind: row.kind, root_id: row.root_id, source_version: row.revision,
           content_digest: row.digest, evidence_object_id: row.evidence_object_id

@@ -200,29 +200,42 @@ function endpointsJointlySatisfiableInWorld(
 function endpointRows(
   goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[]
 ): EndpointRow[] {
-  return components.flatMap(({ summary, viable, confirmed }) => viable.flatMap((obs) => {
+  return components.flatMap(({ summary, viable, confirmed, confirmed_bindings }) => viable.flatMap((obs) => {
     const interval = observationDayWindow(obs);
-    const row = evaluatePremiseGoalRow(obs, goal, contract.premise_goals ?? []);
-    if (interval === null || row.status !== "witnessed" ||
-      joinVars.some((key) => readJoinDomainValue(obs.bindings, key) === undefined)) return [];
     const witnessed = summary.qualification === "true" && confirmed.includes(obs);
+    const effectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...obs.bindings };
+    const row = evaluatePremiseGoalRow({ ...obs, bindings: effectiveBindings }, goal, contract.premise_goals ?? []);
+    if (interval === null || row.status !== "witnessed" ||
+      joinVars.some((key) => readJoinDomainValue(effectiveBindings, key) === undefined)) return [];
     const anchoredCandidate = obs.category_match !== "false" &&
       obs.subject_match !== "false" && obs.subject_match !== "unknown" &&
       obs.task_revision === contract.task_revision && obs.temporal_reading.kind === "interval" &&
       obs.realization_state !== "unknown" &&
       contract.allowed_realization_states.includes(obs.realization_state) &&
       (obs.referent_resolution !== "collective_or_deictic") &&
-      (joinVars.length > 0 || readJoinDomainValue(obs.bindings, "actor") !== undefined ||
-        readJoinDomainValue(obs.bindings, "referent") !== undefined) &&
+      (joinVars.length > 0 || readJoinDomainValue(effectiveBindings, "actor") !== undefined ||
+        readJoinDomainValue(effectiveBindings, "referent") !== undefined) &&
       (contract.temporal_requirement.kind === "any" ||
         evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement) === "within_window");
-    return witnessed || anchoredCandidate ? [{ obs, bindings: projectBindings(obs.bindings ?? {}, joinVars), interval, witnessed }] : [];
+    return witnessed || anchoredCandidate ? [{ obs, bindings: projectBindings(effectiveBindings, joinVars), interval, witnessed }] : [];
   }));
 }
 
+function endpointOperandSignature(obs: GroundedObservation): string {
+  return canonicalJson([
+    obs.temporal_reading.kind === "interval" ? [obs.temporal_reading.start_iso, obs.temporal_reading.end_iso] : null,
+    obs.canonical_key ?? null,
+    obs.state_value ?? null,
+    obs.measure ?? null
+  ]);
+}
+
 function sameWitnessSpan(a: GroundedObservation, b: GroundedObservation): boolean {
-  return a.observation_id === b.observation_id || (versionedPinKey(a) === versionedPinKey(b) &&
-    a.mention_span.abs_start === b.mention_span.abs_start && a.mention_span.abs_end === b.mention_span.abs_end);
+  if (a.observation_id === b.observation_id) return true;
+  return versionedPinKey(a) === versionedPinKey(b) &&
+    a.mention_span.abs_start === b.mention_span.abs_start &&
+    a.mention_span.abs_end === b.mention_span.abs_end &&
+    endpointOperandSignature(a) === endpointOperandSignature(b);
 }
 
 function orderedDayRange(start: DayWindow, end: DayWindow): readonly [number, number] | null {
@@ -253,13 +266,15 @@ function buildGoalRelation(
       .filter(({ match }) => match.status !== "unwitnessed");
     if (witnesses.length === 0 && candidates.length === 0) continue;
     const witnessed = witnesses.length > 0;
-    const bindings = witnessed ? confirmed_bindings : summary.bindings;
+    const witnessBindings = witnessed
+      ? { ...confirmed_bindings, ...mergeConsistentBindings(witnesses) }
+      : { ...summary.bindings, ...mergeConsistentBindings(candidates.map((c) => c.obs)) };
     const missing = witnessed ? [] : [...new Set(candidates.flatMap(({ match }) => match.missing_output_vars))];
     rows.push({
       component_id: summary.component_id, status: witnessed ? "witnessed" : "candidate",
       observation_ids: witnessed ? witnesses.map((obs) => obs.observation_id) : candidates.map(({ obs }) => obs.observation_id),
       windows: witnesses.flatMap((obs) => { const days = observationDayWindow(obs); return days === null ? [] : [days]; }),
-      bindings: projectBindings(bindings, [...new Set([...joinVars, ...(goal.output_vars ?? [])])]),
+      bindings: projectBindings(witnessBindings, [...new Set([...joinVars, ...(goal.output_vars ?? [])])]),
       ...(missing.length === 0 ? {} : { missing_vars: missing })
     });
   }
