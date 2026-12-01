@@ -163,7 +163,7 @@ function clipsConnectedDateRange(fullText: string, qStart: number, qEnd: number)
     const [ls, le] = dates[i]!, [rs, re] = dates[i + 1]!;
     const between = fullText.slice(le, rs);
     const connected = DIRECT_RANGE_CONN_RE.test(between) || (/^\s*and\s*$/iu.test(between) && /\b(?:between|from)\s*$/iu.test(fullText.slice(Math.max(0, ls - 24), ls)));
-    if (connected && (qStart <= ls && le <= qEnd) !== (qStart <= rs && re <= qEnd)) return true;
+    if (connected && qStart < re && qEnd > ls && !(qStart <= ls && re <= qEnd)) return true;
   }
   return false;
 }

@@ -74,20 +74,21 @@ function buildAllowedHours(hour: number, meridiem: string | undefined): readonly
 
 export function extractClockWitnessSpecs(text: string): ClockWitnessSpec[] {
   const specs: ClockWitnessSpec[] = [];
+  const mark = (s: number, e: number): boolean => !specs.some((c) => s < c.end && e > c.start);
   for (const m of text.matchAll(/(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(a\.?m\.?|p\.?m\.?)?(?![\d:])/giu)) {
-    const hh = Number(m[1]), mm = Number(m[2]), ss = m[3] !== undefined ? Number(m[3]) : undefined;
+    const hh = Number(m[1]), mm = Number(m[2]), ss = m[3] !== undefined ? Number(m[3]) : undefined, end = m.index + m[0].length;
     const allowedHours = mm <= 59 && (ss === undefined || ss <= 59) ? buildAllowedHours(hh, m[4]) : undefined;
-    if (allowedHours !== undefined) specs.push({ start: m.index, end: m.index + m[0].length, allowedHours, minute: mm, ...(ss !== undefined ? { second: ss } : {}) });
+    if (allowedHours !== undefined && mark(m.index, end)) specs.push({ start: m.index, end, allowedHours, minute: mm, ...(ss !== undefined ? { second: ss } : {}) });
   }
-  for (const m of text.matchAll(/\b(\d{1,2})\s*(a\.?m\.?|p\.?m\.?|o'clock)\b/giu)) {
-    const hh = Number(m[1]);
+  for (const m of text.matchAll(/(?<![\d:])\b(\d{1,2})\s*(a\.?m\.?|p\.?m\.?|o'clock)\b/giu)) {
+    const hh = Number(m[1]), end = m.index + m[0].length;
     const allowedHours = buildAllowedHours(hh, m[2]!.toLowerCase().startsWith("o") ? undefined : m[2]);
-    if (allowedHours !== undefined) specs.push({ start: m.index, end: m.index + m[0].length, allowedHours, minute: 0 });
+    if (allowedHours !== undefined && mark(m.index, end)) specs.push({ start: m.index, end, allowedHours, minute: 0 });
   }
-  for (const m of text.matchAll(/(\d{1,2})\s*[点時时](?:\s*(\d{1,2})\s*分|(\s*半))?/gu)) {
-    const hh = Number(m[1]), mm = m[2] !== undefined ? Number(m[2]) : (m[3] !== undefined ? 30 : 0);
+  for (const m of text.matchAll(/(?<![\d:])(\d{1,2})\s*[点時时](?:\s*(\d{1,2})\s*分|(\s*半))?/gu)) {
+    const hh = Number(m[1]), mm = m[2] !== undefined ? Number(m[2]) : (m[3] !== undefined ? 30 : 0), end = m.index + m[0].length;
     const allowedHours = mm <= 59 ? buildAllowedHours(hh, undefined) : undefined;
-    if (allowedHours !== undefined) specs.push({ start: m.index, end: m.index + m[0].length, allowedHours, minute: mm });
+    if (allowedHours !== undefined && mark(m.index, end)) specs.push({ start: m.index, end, allowedHours, minute: mm });
   }
   return specs;
 }
@@ -158,9 +159,7 @@ function hasClippedExplicitRangeEndpoint(fullSpanText: string, quoteStart: numbe
     const isConnectedRange = DIRECT_RANGE_CONNECTOR_RE.test(between) ||
       (AND_CONNECTOR_RE.test(between) && RANGE_PREFIX_RE.test(fullSpanText.slice(Math.max(0, left.start - 24), left.start)));
     if (!isConnectedRange) continue;
-    const coversLeft = quoteStart <= left.start && left.end <= quoteEnd;
-    const coversRight = quoteStart <= right.start && right.end <= quoteEnd;
-    if (coversLeft !== coversRight) return true;
+    if (quoteStart < right.end && quoteEnd > left.start && !(quoteStart <= left.start && right.end <= quoteEnd)) return true;
   }
   return false;
 }

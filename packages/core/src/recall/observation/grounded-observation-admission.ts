@@ -303,7 +303,12 @@ function resolveEffectiveAtIso(
   if (!MIDNIGHT_UTC_RE.test(normEff)) {
     if (sameDayAsRecorded && normEff === normRec) return { effectiveAtIso: recordedAt };
     const matchedClock = findMatchingClockWitness(normEff, extractClockWitnessSpecs(validatedWitness));
-    if (matchedClock === undefined) return { effectiveAtIso: `${normEff.slice(0, 10)}T00:00:00.000Z` };
+    if (matchedClock === undefined) {
+      const midnightIso = `${normEff.slice(0, 10)}T00:00:00.000Z`;
+      const midGe = compareObservationInstants(midnightIso, temporalReading.start_iso);
+      const midLe = compareObservationInstants(midnightIso, temporalReading.end_iso);
+      return { effectiveAtIso: midGe !== undefined && midLe !== undefined && midGe >= 0 && midLe <= 0 ? midnightIso : undefined };
+    }
     const base = quoteOffset ?? 0;
     return { effectiveAtIso, matchedClockRange: [base + matchedClock.start, base + matchedClock.end] };
   }

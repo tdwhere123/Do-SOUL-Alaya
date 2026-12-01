@@ -1359,5 +1359,49 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     }, { verify_proposal_operands: true });
     expect(clippedQuoteRange.status).toBe("admitted");
     if (clippedOnly.status === "admitted") expect(clippedOnly.observation.temporal_reading.kind).toBe("undated");
+
+    // 9. Colon clock "12:10 pm" never invents "10 pm" (22:00), partial endpoint quote "June 12" inside
+    // "between June 5 and June 12, 2024" downgrades, and unsupported sub-day effective_at_iso inside 12:00-13:00 drops cleanly.
+    const subClockText = "Yesterday at 12:10 pm; window from 12:00 to 13:00 on 2024-06-05; between June 5 and June 12, 2024";
+    const expSubClock = { ...makeExp("r-op-subclk", subClockText, "del-opsubclk", "R11"), recorded_at: "2024-06-12T10:00:00Z" };
+    const catSubClock = catWith(expSubClock, [subClockText]);
+    const subClockSpanId = requireHostSpan(catSubClock, subClockText).span_id;
+
+    const fakeTenPm = admitGroundedObservation(catSubClock, {
+      observation_id: "op-fake-10pm", task_revision: "rev-op", root_id: expSubClock.root_id,
+      source_version: expSubClock.source_version, content_digest: expSubClock.content_digest,
+      mention_span_id: subClockSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-11T22:00:00Z", end_iso: "2024-06-11T22:00:59Z",
+        time_span_id: subClockSpanId, caller_time_quote: "Yesterday at 12:10 pm"
+      }
+    }, { verify_proposal_operands: true });
+    if (fakeTenPm.status === "admitted") expect(fakeTenPm.observation.temporal_reading.kind).toBe("undated");
+
+    const partialEndpoint = admitGroundedObservation(catSubClock, {
+      observation_id: "op-partial-june12", task_revision: "rev-op", root_id: expSubClock.root_id,
+      source_version: expSubClock.source_version, content_digest: expSubClock.content_digest,
+      mention_span_id: subClockSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-12T00:00:00Z", end_iso: "2024-06-12T23:59:59Z",
+        time_span_id: subClockSpanId, caller_time_quote: "June 12"
+      }
+    }, { verify_proposal_operands: true });
+    if (partialEndpoint.status === "admitted") expect(partialEndpoint.observation.temporal_reading.kind).toBe("undated");
+
+    const midHourEff = admitGroundedObservation(catSubClock, {
+      observation_id: "op-12-30-drop", task_revision: "rev-op", root_id: expSubClock.root_id,
+      source_version: expSubClock.source_version, content_digest: expSubClock.content_digest,
+      mention_span_id: subClockSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-05T12:00:00Z", end_iso: "2024-06-05T13:00:00Z",
+        time_span_id: subClockSpanId, caller_time_quote: "from 12:00 to 13:00 on 2024-06-05"
+      },
+      effective_at_iso: "2024-06-05T12:30:00Z"
+    }, { verify_proposal_operands: true });
+    if (midHourEff.status === "admitted") {
+      expect(midHourEff.observation.temporal_reading.kind).toBe("interval");
+      expect(midHourEff.observation.effective_at_iso).toBeUndefined();
+    }
   });
 });
