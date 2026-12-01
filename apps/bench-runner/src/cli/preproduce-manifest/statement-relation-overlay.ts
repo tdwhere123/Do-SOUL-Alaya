@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import process from "node:process";
 import {
   LocalOnnxEmbeddingClient, SourceIndexLifecycle, fieldContractSha256,
@@ -12,7 +13,11 @@ import {
   sourceEmbeddingSha256, validateSourceEmbeddingResults
 } from "../../../../../packages/core/dist/embedding-recall/source-embedding-runtime.js";
 import { SOURCE_INDEX_STANDALONE_BUDGET } from "../../../../../packages/storage/dist/repos/source-index/native-source.js";
-import { validateModelArtifactTree } from "./model-cache.js";
+import {
+  stageVerifiedModelArtifactCache,
+  validateAdmittedModelCacheDir,
+  validatePosixModelIdSegments
+} from "./model-cache.js";
 
 const OVERLAY_DRAIN_BATCH_SIZE = SOURCE_EMBEDDING_MAX_BATCH_INPUTS;
 const MAX_EMBED_BATCH_UTF8_BYTES = 4 * 1024 * 1024;
@@ -55,6 +60,7 @@ interface BoundOverlayRuntime {
 export class StatementRelationOverlaySession {
   private readonly memo = new Map<string, MemoizedRelationEmbedding>();
   private readonly runtimes = new Map<string, BoundOverlayRuntime>();
+  private readonly stagedCacheRoots = new Set<string>();
   private readonly admittedDevInos: Set<string>;
   private closed = false;
   private closePromise: Promise<void> | undefined;
@@ -99,9 +105,16 @@ export class StatementRelationOverlaySession {
   private async closeRuntimes(): Promise<void> {
     const entries = [...this.runtimes.values()];
     this.runtimes.clear();
-    const results = await Promise.allSettled(entries.map((entry) => entry.client.close()));
-    const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    if (rejected !== undefined) throw rejected.reason;
+    try {
+      const results = await Promise.allSettled(entries.map((entry) => entry.client.close()));
+      const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+      if (rejected !== undefined) throw rejected.reason;
+    } finally {
+      for (const stagedRoot of this.stagedCacheRoots) {
+        rmSync(stagedRoot, { recursive: true, force: true });
+      }
+      this.stagedCacheRoots.clear();
+    }
   }
 
   private async resolveBinding(
@@ -116,13 +129,22 @@ export class StatementRelationOverlaySession {
     if (rawCacheRoot === undefined || rawCacheRoot.trim().length === 0) {
       throw new AlayaError("VALIDATION", `pending statement-relation overlay targets exist for '${workspaceId}', but no local model cache_root or --model-cache is available`);
     }
-    const boundCacheRoot = validateModelArtifactTree(rawCacheRoot, profile.model_id, this.admittedDevInos);
+    validatePosixModelIdSegments(profile.model_id);
+    const boundCacheRoot = validateAdmittedModelCacheDir(rawCacheRoot, "model-cache");
     const runtimeKey = `${boundCacheRoot}\u0000${selection.profile_id}`;
     const existing = this.runtimes.get(runtimeKey);
     if (existing !== undefined) return existing.binding;
-    const runtime = await openAndVerifyLocalOnnxBinding(boundCacheRoot, selection);
-    this.runtimes.set(runtimeKey, runtime);
-    return runtime.binding;
+    const staged = stageVerifiedModelArtifactCache(boundCacheRoot, profile.model_id, this.admittedDevInos);
+    this.stagedCacheRoots.add(staged.stagedCacheRoot);
+    try {
+      const runtime = await openAndVerifyLocalOnnxBinding(staged.stagedCacheRoot, selection);
+      this.runtimes.set(runtimeKey, runtime);
+      return runtime.binding;
+    } catch (error) {
+      this.stagedCacheRoots.delete(staged.stagedCacheRoot);
+      rmSync(staged.stagedCacheRoot, { recursive: true, force: true });
+      throw error;
+    }
   }
 }
 

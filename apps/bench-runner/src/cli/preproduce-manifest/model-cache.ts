@@ -1,11 +1,18 @@
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
   fstatSync,
   lstatSync,
+  mkdirSync,
+  mkdtempSync,
   openSync,
-  readdirSync
+  readdirSync,
+  readSync,
+  rmSync,
+  writeSync
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import {
@@ -75,23 +82,36 @@ export function extractWorkspaceCacheRootsForSnapshot(
   return byWorkspace;
 }
 
-/**
- * Mirrors `local-onnx-artifacts.ts` path resolution and rejects held-out names,
- * symlinks, hardlinks (`nlink !== 1`), non-regular entries, and cache escapes
- * before constructing `LocalOnnxEmbeddingClient`.
- */
-export function validateModelArtifactTree(
-  rawCacheRoot: string,
-  modelId: string,
-  admittedDevInos?: Set<string>
-): string {
+export interface StagedModelArtifactCache {
+  readonly sourceCacheRoot: string;
+  readonly stagedCacheRoot: string;
+}
+
+export function validatePosixModelIdSegments(modelId: string): readonly string[] {
   assertNotHeldOut(modelId);
   const suffix = modelId.trim();
-  const segments = suffix.split(/[\\/]/u);
+  if (suffix.includes("\\")) {
+    throw new AlayaError("VALIDATION", `local ONNX model id must use POSIX '/' separators without '\\': ${modelId}`);
+  }
+  const segments = suffix.split("/");
   if (!suffix || isAbsolute(suffix) || segments.some((part) => !part || part === "." || part === "..")) {
     throw new AlayaError("VALIDATION", `local ONNX model id must stay within the cache root: ${modelId}`);
   }
+  return segments;
+}
 
+/**
+ * Validates model artifact paths inside `rawCacheRoot` (strictly POSIX `/`,
+ * no symlinks, no hardlinks, no held-out paths, no cache escapes) and copies
+ * bytes directly from `O_RDONLY | O_NOFOLLOW` file descriptors into an
+ * exclusive `0o700` staging root so ONNX never reopens external paths.
+ */
+export function stageVerifiedModelArtifactCache(
+  rawCacheRoot: string,
+  modelId: string,
+  admittedDevInos?: Set<string>
+): StagedModelArtifactCache {
+  const segments = validatePosixModelIdSegments(modelId);
   const boundCacheRoot = validateAdmittedModelCacheDir(rawCacheRoot, "model-cache");
   const modelRoot = resolve(boundCacheRoot, ...segments);
   assertNotHeldOut(modelRoot);
@@ -107,7 +127,9 @@ export function validateModelArtifactTree(
       throw new AlayaError("CONFLICT", `local ONNX model path escapes cache root: ${current}`);
     }
     const entry = lstatSync(current, { throwIfNoEntry: false });
-    if (entry === undefined) return boundCacheRoot;
+    if (entry === undefined) {
+      throw new AlayaError("UNAVAILABLE", `local ONNX model directory does not exist in cache root: ${current}`);
+    }
     if (entry.isSymbolicLink() || !entry.isDirectory()) {
       throw new AlayaError("CONFLICT", `refusing symlink or non-directory in model artifact path: ${current}`);
     }
@@ -116,70 +138,123 @@ export function validateModelArtifactTree(
     }
   }
 
-  const state = { entries: 0 };
-  traverseModelArtifactDir(boundCacheRoot, current, 0, state, admittedDevInos);
-  return boundCacheRoot;
+  const stagedCacheRoot = mkdtempSync(join(tmpdir(), "alaya-preproduce-onnx-"));
+  try {
+    chmodSync(stagedCacheRoot, 0o700);
+    assertNotHeldOut(stagedCacheRoot);
+    let stagedModelRoot = stagedCacheRoot;
+    for (const segment of segments) {
+      stagedModelRoot = join(stagedModelRoot, segment);
+      mkdirSync(stagedModelRoot, { mode: 0o700 });
+      chmodSync(stagedModelRoot, 0o700);
+    }
+    const state = { entries: 0 };
+    traverseAndStageModelDir(boundCacheRoot, current, stagedModelRoot, 0, state, admittedDevInos);
+    return { sourceCacheRoot: boundCacheRoot, stagedCacheRoot };
+  } catch (error) {
+    rmSync(stagedCacheRoot, { recursive: true, force: true });
+    throw error;
+  }
 }
 
-function traverseModelArtifactDir(
+function traverseAndStageModelDir(
   boundCacheRoot: string,
-  dirPath: string,
+  sourceDirPath: string,
+  destDirPath: string,
   depth: number,
   state: { entries: number },
   admittedDevInos?: Set<string>
 ): void {
   if (depth > MAX_ARTIFACT_TREE_DEPTH) {
-    throw new AlayaError("VALIDATION", `local ONNX artifact directory depth exceeded: ${dirPath}`);
+    throw new AlayaError("VALIDATION", `local ONNX artifact directory depth exceeded: ${sourceDirPath}`);
   }
-  const entries = readdirSync(dirPath, { withFileTypes: true });
+  const entries = readdirSync(sourceDirPath, { withFileTypes: true });
   for (const entry of entries) {
     state.entries += 1;
     if (state.entries > MAX_ARTIFACT_TREE_ENTRIES) {
       throw new AlayaError("VALIDATION", `local ONNX artifact entry capacity exceeded in ${boundCacheRoot}`);
     }
-    const entryPath = join(dirPath, entry.name);
-    assertNotHeldOut(entryPath);
-    if (!isKernelContainedPath(boundCacheRoot, entryPath)) {
-      throw new AlayaError("CONFLICT", `local ONNX artifact escapes cache root: ${entryPath}`);
+    const sourceEntryPath = join(sourceDirPath, entry.name);
+    const destEntryPath = join(destDirPath, entry.name);
+    assertNotHeldOut(sourceEntryPath);
+    if (!isKernelContainedPath(boundCacheRoot, sourceEntryPath)) {
+      throw new AlayaError("CONFLICT", `local ONNX artifact escapes cache root: ${sourceEntryPath}`);
     }
-    const st = lstatSync(entryPath);
+    const st = lstatSync(sourceEntryPath);
     if (st.isSymbolicLink()) {
-      throw new AlayaError("CONFLICT", `refusing symlink in local ONNX model cache: ${entryPath}`);
+      throw new AlayaError("CONFLICT", `refusing symlink in local ONNX model cache: ${sourceEntryPath}`);
     }
     if (st.isDirectory()) {
-      if (!isKernelPhysicalNamedPath(entryPath)) {
-        throw new AlayaError("CONFLICT", `refusing non-physical directory in local ONNX model cache: ${entryPath}`);
+      if (!isKernelPhysicalNamedPath(sourceEntryPath)) {
+        throw new AlayaError("CONFLICT", `refusing non-physical directory in local ONNX model cache: ${sourceEntryPath}`);
       }
-      traverseModelArtifactDir(boundCacheRoot, entryPath, depth + 1, state, admittedDevInos);
+      mkdirSync(destEntryPath, { mode: 0o700 });
+      chmodSync(destEntryPath, 0o700);
+      traverseAndStageModelDir(boundCacheRoot, sourceEntryPath, destEntryPath, depth + 1, state, admittedDevInos);
       continue;
     }
     if (!st.isFile()) {
-      throw new AlayaError("CONFLICT", `refusing non-regular entry in local ONNX model cache: ${entryPath}`);
+      throw new AlayaError("CONFLICT", `refusing non-regular entry in local ONNX model cache: ${sourceEntryPath}`);
     }
     if (st.nlink !== 1) {
-      throw new AlayaError("CONFLICT", `refusing hard-linked local ONNX model artifact (${st.nlink} links): ${entryPath}`);
+      throw new AlayaError("CONFLICT", `refusing hard-linked local ONNX model artifact (${st.nlink} links): ${sourceEntryPath}`);
     }
-    admitModelArtifactRegularFile(entryPath, st.dev, st.ino, admittedDevInos);
+    stageVerifiedModelArtifactFile(sourceEntryPath, destEntryPath, st.dev, st.ino, admittedDevInos);
   }
 }
 
-function admitModelArtifactRegularFile(
-  filePath: string,
+function stageVerifiedModelArtifactFile(
+  sourcePath: string,
+  destPath: string,
   expectedDev: number,
   expectedIno: number,
   admittedDevInos?: Set<string>
 ): void {
-  if (!isKernelPhysicalNamedPath(filePath)) {
-    throw new AlayaError("CONFLICT", `refusing non-physical local ONNX model artifact: ${filePath}`);
+  if (!isKernelPhysicalNamedPath(sourcePath)) {
+    throw new AlayaError("CONFLICT", `refusing non-physical local ONNX model artifact: ${sourcePath}`);
   }
-  const fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  const readFd = openSync(sourcePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   try {
-    const fdStat = fstatSync(fd);
-    if (!fdStat.isFile() || fdStat.nlink !== 1 || fdStat.dev !== expectedDev || fdStat.ino !== expectedIno) {
-      throw new AlayaError("CONFLICT", `local ONNX model artifact failed link/inode verification: ${filePath}`);
+    const beforeStat = fstatSync(readFd);
+    if (!beforeStat.isFile() || beforeStat.nlink !== 1 || beforeStat.dev !== expectedDev || beforeStat.ino !== expectedIno) {
+      throw new AlayaError("CONFLICT", `local ONNX model artifact failed link/inode verification: ${sourcePath}`);
     }
-    admittedDevInos?.add(`${fdStat.dev}:${fdStat.ino}`);
+    const writeFd = openSync(
+      destPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+      0o600
+    );
+    try {
+      copyFdBytes(readFd, writeFd);
+    } finally {
+      closeSync(writeFd);
+    }
+    const afterStat = fstatSync(readFd);
+    if (
+      !afterStat.isFile() ||
+      afterStat.nlink !== 1 ||
+      afterStat.dev !== beforeStat.dev ||
+      afterStat.ino !== beforeStat.ino ||
+      afterStat.size !== beforeStat.size ||
+      afterStat.mtimeMs !== beforeStat.mtimeMs ||
+      afterStat.ctimeMs !== beforeStat.ctimeMs
+    ) {
+      throw new AlayaError("CONFLICT", `local ONNX model artifact changed during verified read: ${sourcePath}`);
+    }
+    admittedDevInos?.add(`${beforeStat.dev}:${beforeStat.ino}`);
   } finally {
-    closeSync(fd);
+    closeSync(readFd);
+  }
+}
+
+function copyFdBytes(readFd: number, writeFd: number): void {
+  const buffer = Buffer.allocUnsafe(65_536);
+  for (;;) {
+    const bytesRead = readSync(readFd, buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    let offset = 0;
+    while (offset < bytesRead) {
+      offset += writeSync(writeFd, buffer, offset, bytesRead - offset);
+    }
   }
 }

@@ -43,6 +43,12 @@ function sha256File(filePath: string): string {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
+function seedModelCacheFixture(cacheRoot: string): void {
+  const modelDir = join(cacheRoot, ...MODEL_ID.split("/"));
+  mkdirSync(modelDir, { recursive: true });
+  writeFileSync(join(modelDir, "config.json"), "{\"model_type\":\"bert\"}");
+}
+
 function makeProfile(options: Readonly<{ dimensions?: number; withRepresentation?: boolean }> = {}): SourceIndexProfile {
   return {
     provider_kind: "local_onnx",
@@ -228,7 +234,7 @@ describe("preproduce-manifest WP-2a statement-relation overlay drain", () => {
     const root = mkdtempSync(join(tmpdir(), "preproduce-overlay-e2e-"));
     roots.push(root);
     const modelCacheDir = join(root, "onnx-cache");
-    mkdirSync(modelCacheDir, { recursive: true });
+    seedModelCacheFixture(modelCacheDir);
     const profile = makeProfile();
     const snapA = join(root, "snap-a.sqlite"), snapB = join(root, "snap-b.sqlite");
     const seededA = createReadySnapshotWithPendingRelations({
@@ -390,7 +396,7 @@ describe("preproduce-manifest WP-2a statement-relation overlay drain", () => {
     const root = mkdtempSync(join(tmpdir(), "preproduce-overlay-batches-"));
     roots.push(root);
     const modelCacheDir = join(root, "model-cache");
-    mkdirSync(modelCacheDir, { recursive: true });
+    seedModelCacheFixture(modelCacheDir);
     const profile = makeProfile({ withRepresentation: false });
     const relations = ["overlong-token-limit-relation", ...Array.from({ length: 68 }, (_, i) => `relation-${String(i).padStart(3, "0")}`)];
     const snap = join(root, "snap-many.sqlite");
@@ -438,7 +444,7 @@ describe("preproduce-manifest WP-2a statement-relation overlay drain", () => {
     expect(res1.stderr).toContain("no local model cache_root or --model-cache");
 
     const cacheDir = join(root, "cache");
-    mkdirSync(cacheDir, { recursive: true });
+    seedModelCacheFixture(cacheDir);
     const mismatchedProfile = makeProfile({ dimensions: 384 });
     let closedCount = 0;
     vi.spyOn(LocalOnnxEmbeddingClient.prototype, "bindSourceEmbedding").mockResolvedValue({
