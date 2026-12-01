@@ -1678,8 +1678,9 @@ describe("qa-public-navigator", () => {
     expect(props[0]).toMatchObject({
       observation_id: "prop-1", canonical_key: "2", effective_at_iso: "2023-06-06T00:00:00.000Z",
       measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" },
-      state_value: "Boston", bindings: { weekday: "2", state_key: "run_dist" }, supersedes_observation_id: "prop-4"
+      state_value: "Boston", bindings: { weekday: "2", state_key: "run_dist" }
     });
+    expect(props[0]?.supersedes_observation_id).toBeUndefined();
     expect(props[1]?.effective_at_iso).toBeUndefined();
     expect(props[1]?.canonical_key).toBe("2");
     expect(props[1]?.bindings).toEqual({ weekday: "2" });
@@ -2166,19 +2167,22 @@ describe("qa-public-navigator", () => {
     expect(openedDirs).toContain("del-init:R21");
     expect(openedDirs).not.toContain("del-bridge:R21");
 
-    // Numeric alignment: attached unit 5km allowed, 5e-10 vs 0 rejected, date "-5" stripped, "Purchased 2 laptops" strips singular_instance
+    // Numeric + imprecise-week + unconditional state_key supersession alignment
     const numMenu = [
-      { ref: "C01", spanId: "sp_5555666677778888_S1", startByte: 0, endByte: 55, deliveryId: "del-n", label: "R01", recordedAt: "2023-05-10T09:00:00.000Z", speaker: "User", text: "User: On 2023-05-10 ran 5km in 5e-10s and Purchased 2 laptops." }
+      { ref: "C01", spanId: "sp_5555666677778888_S1", startByte: 0, endByte: 95, deliveryId: "del-n", label: "R01", recordedAt: "2023-06-12T09:00:00.000Z", speaker: "User", text: "User: Last week on 2023-06-09 ran 5km in 5e-10s and Purchased 2 laptops; weight 70kg." },
+      { ref: "C02", spanId: "sp_9999000011112222_S1", startByte: 0, endByte: 40, deliveryId: "del-n", label: "R02", recordedAt: "2023-06-12T09:00:00.000Z", speaker: "User", text: "User: Last week temp 37 C." }
     ];
     const numBuilt = await buildTaskEvidenceProposals({
-      question: "Check measures", questionDate: "2023-06-01", objective: { kind: "open_qa" },
+      question: "Check measures", questionDate: "2023-06-20", objective: { kind: "open_qa" },
       priorQueries: [], menu: numMenu, dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
+          { ref: "C01", entity_slug: "entity-a", measure: { value: 70, unit: "kg", kind: "intensive", state_key: "weight" }, value_quote: "70kg" },
           { ref: "C01", entity_slug: "run", measure: { value: 5, unit: "km", kind: "extensive" }, value_quote: "5km" },
           { ref: "C01", entity_slug: "zero_fail", measure: { value: 0, unit: "s", kind: "extensive" }, value_quote: "5e-10s" },
-          { ref: "C01", entity_slug: "neg_date_fail", measure: { value: -5, unit: "d", kind: "intensive" }, value_quote: "-5" },
-          { ref: "C01", entity_slug: "laptops", measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" }, value_quote: "laptops", effective_date: "2023-05-10", time_quote: "2023-05-10" }
+          { ref: "C01", entity_slug: "neg_date_fail", measure: { value: -6, unit: "d", kind: "intensive" }, value_quote: "-06" },
+          { ref: "C01", entity_slug: "laptops_no_digit_vq", measure: { value: 1, unit: "laptop", kind: "extensive", basis: "singular_instance" }, value_quote: "Purchased" },
+          { ref: "C02", entity_slug: "entity-a", measure: { value: 37, unit: "C", kind: "intensive", state_key: "temperature" }, value_quote: "37 C", effective_date: "2023-06-08", time_quote: "Last week", supersedes_ref: "C01" }
         ]
       })
     });
@@ -2186,7 +2190,32 @@ describe("qa-public-navigator", () => {
     expect(numProps.find((p) => p.canonical_key === "run")).toMatchObject({ measure: { value: 5, unit: "km" }, value_quote: "5km" });
     expect(numProps.find((p) => p.canonical_key === "zero_fail")?.measure).toBeUndefined();
     expect(numProps.find((p) => p.canonical_key === "neg_date_fail")?.measure).toBeUndefined();
-    expect(numProps.find((p) => p.canonical_key === "laptops")?.measure).toBeUndefined();
-    expect(numProps.find((p) => p.canonical_key === "laptops")?.value_quote).toBeUndefined();
+    expect(numProps.find((p) => p.canonical_key === "laptops_no_digit_vq")?.measure).toBeUndefined();
+    expect(numProps.find((p) => p.canonical_key === "laptops_no_digit_vq")?.value_quote).toBeUndefined();
+    const tempC02 = numProps.find((p) => p.measure?.state_key === "temperature");
+    expect(tempC02?.effective_at_iso).toBeUndefined();
+    expect(tempC02?.temporal_reading).toEqual({
+      kind: "interval", start_iso: "2023-05-30T00:00:00.000Z", end_iso: "2023-06-11T23:59:59.999Z",
+      time_span_id: "sp_9999000011112222_S1", caller_time_quote: "Last week"
+    });
+    // entity-a/temperature must NOT supersede entity-a/weight despite matching canonical_key
+    expect(tempC02?.supersedes_observation_id).toBeUndefined();
+
+    // Matching canonical_key + state_key supersession succeeds and stays acyclic on mutual supersedes_ref
+    const cycleBuilt = await buildTaskEvidenceProposals({
+      question: "Latest weight?", questionDate: "2023-06-20", objective: { kind: "latest" },
+      priorQueries: [], menu: [
+        { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 20, deliveryId: "del-n", label: "R01", text: "User: Weight 70kg." },
+        { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 20, deliveryId: "del-n", label: "R02", text: "User: Weight 68kg." }
+      ], dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", entity_slug: "entity-a", measure: { value: 70, unit: "kg", kind: "intensive", state_key: "weight" }, supersedes_ref: "C02" },
+          { ref: "C02", entity_slug: "entity-a", measure: { value: 68, unit: "kg", kind: "intensive", state_key: "weight" }, supersedes_ref: "C01" }
+        ]
+      })
+    });
+    expect(cycleBuilt.request.observation_proposals?.[0]?.supersedes_observation_id).toBe("prop-2");
+    expect(cycleBuilt.request.observation_proposals?.[1]?.supersedes_observation_id).toBeUndefined();
   });
 });

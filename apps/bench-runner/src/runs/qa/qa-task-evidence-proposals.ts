@@ -144,55 +144,66 @@ function yearMatches(parsedYear: string | undefined, y: number, recordedDay: str
   return recordedDay === undefined || Math.abs(y - Number(recordedDay.slice(0, 4))) <= 1;
 }
 
-function timeQuoteMatchesIsoDate(quote: string, isoDate: string, recordedDay: string | undefined): boolean {
+type TimeQuoteBounds = Readonly<{ startDay: string; endDay: string; exactDay: boolean }>;
+
+function shiftIsoDay(isoDay: string, deltaDays: number): string {
+  return new Date(Date.UTC(Number(isoDay.slice(0, 4)), Number(isoDay.slice(5, 7)) - 1, Number(isoDay.slice(8, 10)) + deltaDays)).toISOString().slice(0, 10);
+}
+
+function resolveTimeQuoteBounds(quote: string, isoDate: string, recordedDay: string | undefined): TimeQuoteBounds | undefined {
   const y = Number(isoDate.slice(0, 4)), m = Number(isoDate.slice(5, 7)), d = Number(isoDate.slice(8, 10));
   let sawExplicit = false;
   for (const hit of quote.matchAll(/(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)/gu)) {
     sawExplicit = true;
-    if (Number(hit[1]) !== y || Number(hit[2]) !== m || Number(hit[3]) !== d) return false;
+    if (Number(hit[1]) !== y || Number(hit[2]) !== m || Number(hit[3]) !== d) return undefined;
   }
   for (const hit of quote.matchAll(EN_CAL_DATE_RE)) {
     sawExplicit = true;
-    const mo = MONTH_MAP[(hit[1] ?? hit[4]!).slice(0, 3).toLowerCase()];
-    const day = Number(hit[2] ?? hit[3]);
-    if (mo !== m || day !== d || !yearMatches(hit[5], y, recordedDay)) return false;
+    const mo = MONTH_MAP[(hit[1] ?? hit[4]!).slice(0, 3).toLowerCase()], day = Number(hit[2] ?? hit[3]);
+    if (mo !== m || day !== d || !yearMatches(hit[5], y, recordedDay)) return undefined;
   }
   for (const hit of quote.matchAll(/(?:(\d{4})年\s*)?(\d{1,2})月(\d{1,2})[日号]/gu)) {
     sawExplicit = true;
-    if (Number(hit[2]) !== m || Number(hit[3]) !== d || !yearMatches(hit[1], y, recordedDay)) return false;
+    if (Number(hit[2]) !== m || Number(hit[3]) !== d || !yearMatches(hit[1], y, recordedDay)) return undefined;
   }
   for (const hit of quote.matchAll(/(?<![\d/])(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?![\d/])/gu)) {
     sawExplicit = true;
-    if (Number(hit[1]) !== m || Number(hit[2]) !== d || !yearMatches(hit[3], y, recordedDay)) return false;
+    if (Number(hit[1]) !== m || Number(hit[2]) !== d || !yearMatches(hit[3], y, recordedDay)) return undefined;
   }
-  if (sawExplicit) return true;
-  if (recordedDay === undefined || !ISO_DATE_RE.test(recordedDay)) return false;
+  if (sawExplicit) return { startDay: isoDate, endDay: isoDate, exactDay: true };
+  if (recordedDay === undefined || !ISO_DATE_RE.test(recordedDay)) return undefined;
   const deltaDays = Math.round((Date.parse(`${isoDate}T00:00:00Z`) - Date.parse(`${recordedDay}T00:00:00Z`)) / 86_400_000);
-  if (!Number.isFinite(deltaDays)) return false;
+  if (!Number.isFinite(deltaDays)) return undefined;
   const q = quote.trim().toLowerCase();
-  if (/(?:\bday before yesterday\b|前天)/u.test(q)) return deltaDays === -2;
-  if (/(?:\bday after tomorrow\b|后天)/u.test(q)) return deltaDays === 2;
-  if (/(?:\btoday\b|\btonight\b|今天|今日|本日)/u.test(q)) return deltaDays === 0;
-  if (/(?:\byesterday\b|昨天|昨日)/u.test(q)) return deltaDays === -1;
-  if (/(?:\btomorrow\b|明天|明日)/u.test(q)) return deltaDays === 1;
+  const exact = (): TimeQuoteBounds => ({ startDay: isoDate, endDay: isoDate, exactDay: true });
+  if (/(?:\bday before yesterday\b|前天)/u.test(q)) return deltaDays === -2 ? exact() : undefined;
+  if (/(?:\bday after tomorrow\b|后天)/u.test(q)) return deltaDays === 2 ? exact() : undefined;
+  if (/(?:\btoday\b|\btonight\b|今天|今日|本日)/u.test(q)) return deltaDays === 0 ? exact() : undefined;
+  if (/(?:\byesterday\b|昨天|昨日)/u.test(q)) return deltaDays === -1 ? exact() : undefined;
+  if (/(?:\btomorrow\b|明天|明日)/u.test(q)) return deltaDays === 1 ? exact() : undefined;
   const daysAgo = new RegExp(`\\b${NUM_WORD_PAT}\\s+days?\\s+ago\\b`, "iu").exec(q);
-  if (daysAgo !== null) return deltaDays === -(parseSmallCount(daysAgo[1]) ?? -9999);
+  if (daysAgo !== null) return deltaDays === -(parseSmallCount(daysAgo[1]) ?? -9999) ? exact() : undefined;
   const daysLater = new RegExp(`(?:\\bin\\s+${NUM_WORD_PAT}\\s+days?\\b|\\b${NUM_WORD_PAT}\\s+days?\\s+later\\b)`, "iu").exec(q);
-  if (daysLater !== null) return deltaDays === parseSmallCount(daysLater[1] ?? daysLater[2]);
+  if (daysLater !== null) return deltaDays === parseSmallCount(daysLater[1] ?? daysLater[2]) ? exact() : undefined;
   const weeksAgo = new RegExp(`\\b${NUM_WORD_PAT}\\s+weeks?\\s+ago\\b`, "iu").exec(q);
   if (weeksAgo !== null) {
     const n = parseSmallCount(weeksAgo[1]);
-    return n !== undefined && Math.abs(deltaDays + 7 * n) <= 2;
+    return n !== undefined && Math.abs(deltaDays + 7 * n) <= 3
+      ? { startDay: shiftIsoDay(recordedDay, -7 * n - 3), endDay: shiftIsoDay(recordedDay, -7 * n + 3), exactDay: false } : undefined;
   }
-  if (/(?:\blast\s+week\b|上周|上星期)/u.test(q)) return -13 <= deltaDays && deltaDays <= -1;
-  if (/(?:\bnext\s+week\b|下周|下星期)/u.test(q)) return 1 <= deltaDays && deltaDays <= 13;
+  if (/(?:\blast\s+week\b|上周|上星期)/u.test(q)) {
+    return -13 <= deltaDays && deltaDays <= -1 ? { startDay: shiftIsoDay(recordedDay, -13), endDay: shiftIsoDay(recordedDay, -1), exactDay: false } : undefined;
+  }
+  if (/(?:\bnext\s+week\b|下周|下星期)/u.test(q)) {
+    return 1 <= deltaDays && deltaDays <= 13 ? { startDay: shiftIsoDay(recordedDay, 1), endDay: shiftIsoDay(recordedDay, 13), exactDay: false } : undefined;
+  }
   const wdHit = /\b(monday|mon|tuesday|tues?|wednesday|wed|thursday|thurs?|thu|friday|fri|saturday|sat|sunday|sun)\b|(?:周|星期|礼拜)([一二三四五六日天])/iu.exec(quote);
   if (wdHit !== null) {
     const targetWd = wdHit[1] !== undefined ? WEEKDAY_TO_ISO[wdHit[1].toLowerCase()] : CJK_WEEKDAY_TO_ISO[wdHit[2]!];
     const utcDay = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-    return targetWd === String(utcDay === 0 ? 7 : utcDay) && Math.abs(deltaDays) <= 21;
+    return targetWd === String(utcDay === 0 ? 7 : utcDay) && Math.abs(deltaDays) <= 21 ? exact() : undefined;
   }
-  return false;
+  return undefined;
 }
 
 function parseObservationMeasure(raw: unknown): ObservationMeasure | undefined {
@@ -260,12 +271,12 @@ function parseObservationProposals(
     const rawTimeQuote = typeof obs?.time_quote === "string" ? obs.time_quote.trim() : "";
     const recordedDay = target.recordedAt === undefined ? undefined : (normalizeObservationInstantToUtc(target.recordedAt) ?? target.recordedAt).slice(0, 10);
     const unsplitTimeQuote = rawTimeQuote.length > 0 && rawTimeQuote !== target.text.trim() ? findUnSplitSubstring(target.text, rawTimeQuote) : undefined;
-    const validTimeQuote = date !== undefined && unsplitTimeQuote !== undefined && timeQuoteMatchesIsoDate(unsplitTimeQuote, date, recordedDay)
-      ? unsplitTimeQuote : undefined;
-    const temporalReading = date !== undefined && validTimeQuote !== undefined
-      ? { kind: "interval" as const, start_iso: `${date}T00:00:00.000Z`, end_iso: `${date}T23:59:59.999Z`, time_span_id: target.spanId, caller_time_quote: validTimeQuote }
+    const timeBounds = date !== undefined && unsplitTimeQuote !== undefined ? resolveTimeQuoteBounds(unsplitTimeQuote, date, recordedDay) : undefined;
+    const validTimeQuote = timeBounds === undefined ? undefined : unsplitTimeQuote;
+    const temporalReading = timeBounds !== undefined && validTimeQuote !== undefined
+      ? { kind: "interval" as const, start_iso: `${timeBounds.startDay}T00:00:00.000Z`, end_iso: `${timeBounds.endDay}T23:59:59.999Z`, time_span_id: target.spanId, caller_time_quote: validTimeQuote }
       : { kind: "undated" as const };
-    const effectiveAtIso = validTimeQuote !== undefined && date !== undefined ? `${date}T00:00:00.000Z` : undefined;
+    const effectiveAtIso = timeBounds !== undefined && timeBounds.exactDay ? `${timeBounds.startDay}T00:00:00.000Z` : undefined;
 
     let measure = parseObservationMeasure(obs?.measure);
     const rawValueQuote = typeof obs?.value_quote === "string" ? obs.value_quote.trim() : "";
@@ -274,17 +285,17 @@ function parseObservationProposals(
     let valueQuote = valueQuotePos >= 0 ? rawValueQuote : undefined;
     if (measure === undefined) {
       valueQuote = undefined;
-    } else if (measure.basis === "singular_instance" && measure.value === 1) {
-      if (valueQuote !== undefined) {
+    } else if (measure.basis === "singular_instance" && exactNumericMatch(measure.value, 1)) {
+      const nonTimeTokens = tokensOutsideQuote(spanTokens, target.text, validTimeQuote);
+      if (nonTimeTokens.length > 0 && !nonTimeTokens.some((t) => exactNumericMatch(t.value, 1))) {
+        measure = undefined;
+        valueQuote = undefined;
+      } else if (valueQuote !== undefined) {
         const vqBad = extractFiniteNumericLiterals(valueQuote).some((n) => !exactNumericMatch(n, 1));
         const preBad = spanTokens.some(
           (t) => t.end <= valueQuotePos && !exactNumericMatch(t.value, 1) && /^\s*(?:x\s*|of\s+(?:the\s+|my\s+)?)?$/iu.test(target.text.slice(t.end, valueQuotePos))
         );
         if (vqBad || preBad) valueQuote = undefined;
-      }
-      const outside = tokensOutsideQuote(spanTokens, target.text, validTimeQuote);
-      if (valueQuote === undefined && outside.length > 0 && !outside.some((t) => exactNumericMatch(t.value, 1))) {
-        measure = undefined;
       }
     } else {
       const hasSpanMatch = spanTokens.some((t) => exactNumericMatch(t.value, measure!.value));
@@ -352,11 +363,9 @@ function resolveAcyclicSupersessions(
     const supRef = staged[i]!.rawSupersedesRef;
     if (!OBS_REF_RE.test(supRef)) continue;
     let candidates = (refIndices.get(supRef) ?? []).filter((idx) => idx !== i);
-    if (candidates.length > 1) {
-      const ck = proposals[i]!.canonical_key, sk = proposals[i]!.measure?.state_key;
-      if (ck !== undefined) candidates = candidates.filter((idx) => proposals[idx]!.canonical_key === ck);
-      if (candidates.length > 1 && sk !== undefined) candidates = candidates.filter((idx) => proposals[idx]!.measure?.state_key === sk);
-    }
+    const ck = proposals[i]!.canonical_key, sk = proposals[i]!.measure?.state_key;
+    if (ck !== undefined) candidates = candidates.filter((idx) => proposals[idx]!.canonical_key === ck);
+    if (sk !== undefined) candidates = candidates.filter((idx) => proposals[idx]!.measure?.state_key === sk);
     if (candidates.length !== 1) continue;
     const targetIdx = candidates[0]!;
     if (wouldCycle(i, targetIdx)) continue;
