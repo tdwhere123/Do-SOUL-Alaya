@@ -52,20 +52,27 @@ import {
   type DerivedSnapshotReceipt,
   type MaterializeSnapshotResult
 } from "./materialize.js";
+import {
+  createStatementRelationOverlaySession,
+  type StatementRelationOverlaySession
+} from "./statement-relation-overlay.js";
 
 type AdmittedPrepFile = ReturnType<typeof readAdmittedRegularUtf8File>;
 
 interface PreflightResult {
   readonly boundOutDir: string;
   readonly boundManifestOut: string;
+  readonly boundModelCache?: string;
   readonly loaded: LoadedManifestDocument;
   readonly snapshotShaByKey: ReadonlyMap<string, string>;
+  readonly cacheRootBySnapshotWorkspace: ReadonlyMap<string, string>;
   readonly admittedInputDevInos: ReadonlySet<string>;
 }
 
 export async function runPreproduceManifest(args: PreproduceManifestArgs): Promise<number> {
   const openSnapshots = new Map<string, OpenAdmittedRegularFile>();
   const pendingStagedSnapshots: MaterializeSnapshotResult[] = [];
+  const overlaySession = args.completeStatementRelations ? createStatementRelationOverlaySession() : undefined;
   try {
     const preflight = preflightPreproduceInputs(args, openSnapshots);
     ensureContainedPhysicalDirectory(preflight.boundOutDir, preflight.boundOutDir, "out-dir", false);
@@ -74,7 +81,13 @@ export async function runPreproduceManifest(args: PreproduceManifestArgs): Promi
       preflight.boundOutDir,
       preflight.loaded.items,
       openSnapshots,
-      pendingStagedSnapshots
+      pendingStagedSnapshots,
+      {
+        completeStatementRelations: args.completeStatementRelations,
+        cacheRootBySnapshotWorkspace: preflight.cacheRootBySnapshotWorkspace,
+        ...(preflight.boundModelCache === undefined ? {} : { fallbackModelCache: preflight.boundModelCache }),
+        ...(overlaySession === undefined ? {} : { overlaySession })
+      }
     );
     closeAllOpenSnapshots(openSnapshots);
 
@@ -106,10 +119,14 @@ export async function runPreproduceManifest(args: PreproduceManifestArgs): Promi
     );
     return 0;
   } finally {
-    for (const mat of pendingStagedSnapshots) {
-      rmSync(mat.stageDir, { recursive: true, force: true });
+    try {
+      await overlaySession?.close();
+    } finally {
+      for (const mat of pendingStagedSnapshots) {
+        rmSync(mat.stageDir, { recursive: true, force: true });
+      }
+      closeAllOpenSnapshots(openSnapshots);
     }
-    closeAllOpenSnapshots(openSnapshots);
   }
 }
 
@@ -130,14 +147,41 @@ function preflightPreproduceInputs(
   assertDerivedTargetSafe(boundManifestOut, "manifest-out");
   assertDirectoryTargetNotSymlink(dirname(boundManifestOut), "manifest-out parent");
 
+  let boundModelCache: string | undefined;
+  if (args.modelCache !== undefined) {
+    assertNotHeldOut(args.modelCache);
+    assertDirectoryTargetNotSymlink(args.modelCache, "model-cache");
+    boundModelCache = resolveKernelPath(args.modelCache);
+    assertNotHeldOut(boundModelCache);
+    assertDirectoryTargetNotSymlink(boundModelCache, "model-cache");
+  }
+
   const loaded = loadManifestForPreproduction(args.manifest);
   const admittedInputDevInos = new Set<string>(loaded.inputDevInos);
-  validateOutputNonOverlap(boundOutDir, boundManifestOut, loaded.inputPaths);
+  validateOutputNonOverlap(
+    boundOutDir,
+    boundManifestOut,
+    boundModelCache === undefined ? loaded.inputPaths : [...loaded.inputPaths, boundModelCache]
+  );
 
   const snapshotShaByKey = admitAndCheckSnapshots(loaded.items, boundOutDir, boundManifestOut, openSnapshots, admittedInputDevInos);
   assertAdmittedSnapshotDigests(loaded.items, openSnapshots);
-  verifyItemPreparations(loaded.items, openSnapshots, boundOutDir, boundManifestOut, admittedInputDevInos);
-  return { boundOutDir, boundManifestOut, loaded, snapshotShaByKey, admittedInputDevInos };
+  const cacheRootBySnapshotWorkspace = verifyItemPreparations(
+    loaded.items,
+    openSnapshots,
+    boundOutDir,
+    boundManifestOut,
+    admittedInputDevInos
+  );
+  return {
+    boundOutDir,
+    boundManifestOut,
+    ...(boundModelCache === undefined ? {} : { boundModelCache }),
+    loaded,
+    snapshotShaByKey,
+    cacheRootBySnapshotWorkspace,
+    admittedInputDevInos
+  };
 }
 
 function admitAndCheckSnapshots(
@@ -194,9 +238,10 @@ function verifyItemPreparations(
   boundOutDir: string,
   boundManifestOut: string,
   admittedInputDevInos: Set<string>
-): void {
+): ReadonlyMap<string, string> {
   const prepFileCache = new Map<string, AdmittedPrepFile>();
   const singleWorkspaceCache = new Map<string, string>();
+  const cacheRootBySnapshotWorkspace = new Map<string, string>();
   for (const item of items) {
     const opened = openSnapshots.get(resolveKernelPath(item.snapshotPath))!;
     for (const cfg of [item.inlineConfig, item.inlineChainConfig, item.chainConfigObject]) {
@@ -210,11 +255,26 @@ function verifyItemPreparations(
         readSingleWorkspaceIdFromAdmittedSource(opened, singleWorkspaceCache);
       const binding = buildExpectedPreparationBinding(cfg, item, sourceIndex, opened.sha256, resolvedWorkspaceId);
       const payload = parseAndVerifyPreparationEnvelope(admitted.text, binding);
-      for (const nested of [payload.snapshot_path, asObjectRecord(payload.execution)?.cache_root]) {
+      const rawCacheRoot = asNonEmptyString(asObjectRecord(payload.execution)?.cache_root);
+      for (const nested of [payload.snapshot_path, rawCacheRoot]) {
         if (typeof nested === "string" && nested.length > 0) assertNotHeldOut(nested);
+      }
+      if (rawCacheRoot !== undefined) {
+        const resolvedCacheRoot = resolveKernelPath(rawCacheRoot);
+        assertNotHeldOut(resolvedCacheRoot);
+        const key = `${opened.sha256}\u0000${resolvedWorkspaceId}`;
+        const existing = cacheRootBySnapshotWorkspace.get(key);
+        if (existing !== undefined && existing !== resolvedCacheRoot) {
+          throw new AlayaError(
+            "CONFLICT",
+            `conflicting source_index execution.cache_root for workspace '${resolvedWorkspaceId}'`
+          );
+        }
+        cacheRootBySnapshotWorkspace.set(key, resolvedCacheRoot);
       }
     }
   }
+  return cacheRootBySnapshotWorkspace;
 }
 
 function readPreparationOnce(
@@ -244,7 +304,13 @@ async function materializeUniqueSnapshots(
   boundOutDir: string,
   items: readonly ParsedPreproduceItem[],
   openSnapshots: ReadonlyMap<string, OpenAdmittedRegularFile>,
-  pendingStagedSnapshots: MaterializeSnapshotResult[]
+  pendingStagedSnapshots: MaterializeSnapshotResult[],
+  overlayOptions: Readonly<{
+    readonly completeStatementRelations: boolean;
+    readonly cacheRootBySnapshotWorkspace: ReadonlyMap<string, string>;
+    readonly fallbackModelCache?: string;
+    readonly overlaySession?: StatementRelationOverlaySession;
+  }>
 ): Promise<ReadonlyMap<string, MaterializeSnapshotResult>> {
   const bySha256 = new Map<string, {
     source: OpenAdmittedRegularFile;
@@ -267,15 +333,37 @@ async function materializeUniqueSnapshots(
   }
   const results = new Map<string, MaterializeSnapshotResult>();
   for (const [shaKey, entry] of bySha256) {
+    const cacheRootByWorkspace = extractWorkspaceCacheRootsForSnapshot(
+      shaKey,
+      overlayOptions.cacheRootBySnapshotWorkspace
+    );
     const mat = await materializeDerivedSnapshot({
       boundOutDir,
       source: entry.source,
-      requestedWorkspaceIds: entry.workspaces
+      requestedWorkspaceIds: entry.workspaces,
+      completeStatementRelations: overlayOptions.completeStatementRelations,
+      cacheRootByWorkspace,
+      ...(overlayOptions.fallbackModelCache === undefined ? {} : { fallbackModelCache: overlayOptions.fallbackModelCache }),
+      ...(overlayOptions.overlaySession === undefined ? {} : { overlaySession: overlayOptions.overlaySession })
     });
     results.set(shaKey, mat);
     pendingStagedSnapshots.push(mat);
   }
   return results;
+}
+
+function extractWorkspaceCacheRootsForSnapshot(
+  snapshotSha256: string,
+  cacheRootBySnapshotWorkspace: ReadonlyMap<string, string>
+): ReadonlyMap<string, string> {
+  const prefix = `${snapshotSha256}\u0000`;
+  const byWorkspace = new Map<string, string>();
+  for (const [key, cacheRoot] of cacheRootBySnapshotWorkspace) {
+    if (key.startsWith(prefix)) {
+      byWorkspace.set(key.slice(prefix.length), cacheRoot);
+    }
+  }
+  return byWorkspace;
 }
 
 function buildRewrittenManifest(

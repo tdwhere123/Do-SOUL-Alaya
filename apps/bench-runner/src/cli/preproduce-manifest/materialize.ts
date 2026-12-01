@@ -25,6 +25,10 @@ import {
   cleanupSqliteSidecars,
   copyAdmittedFdToExclusiveTemp
 } from "./io.js";
+import {
+  createStatementRelationOverlaySession,
+  type StatementRelationOverlaySession
+} from "./statement-relation-overlay.js";
 
 export function assertQuiescentSourceSqlite(dbPath: string, label = "snapshot"): void {
   assertQuiescentMainDb(dbPath);
@@ -46,6 +50,8 @@ export interface SnapshotRelationCounts {
   readonly relation_assertions: number;
   readonly relation_assertion_evidence: number;
   readonly source_statement_artifacts: number;
+  readonly source_statement_relation_vectors: number;
+  readonly source_statement_relation_pending: number;
 }
 
 export interface WorkspaceMaterializationReceipt {
@@ -79,6 +85,10 @@ export async function materializeDerivedSnapshot(input: Readonly<{
   readonly boundOutDir: string;
   readonly source: OpenAdmittedRegularFile;
   readonly requestedWorkspaceIds: readonly (string | undefined)[];
+  readonly completeStatementRelations?: boolean;
+  readonly cacheRootByWorkspace?: ReadonlyMap<string, string>;
+  readonly fallbackModelCache?: string;
+  readonly overlaySession?: StatementRelationOverlaySession;
 }>): Promise<MaterializeSnapshotResult> {
   const snapshotsRoot = join(input.boundOutDir, "snapshots");
   ensureContainedPhysicalDirectory(input.boundOutDir, snapshotsRoot, "snapshots", false);
@@ -86,6 +96,12 @@ export async function materializeDerivedSnapshot(input: Readonly<{
   assertNotHeldOut(stageDir);
   assertNoSymlinkOrHardLinkTarget(stageDir, "staged snapshot directory");
   const stagedPath = join(stageDir, "source-index.sqlite");
+
+  const completeRelations = input.completeStatementRelations === true;
+  const ownedOverlaySession = completeRelations && input.overlaySession === undefined
+    ? createStatementRelationOverlaySession()
+    : undefined;
+  const activeOverlaySession = input.overlaySession ?? ownedOverlaySession;
 
   let stageDirCreated = false;
   try {
@@ -112,11 +128,20 @@ export async function materializeDerivedSnapshot(input: Readonly<{
       const resolved = resolveSnapshotWorkspaces(database, input.requestedWorkspaceIds);
       resolvedWorkspaces = resolved.workspaces;
       singleWorkspaceId = resolved.singleWorkspaceId;
-      workspaceReceipts = await materializeWorkspacesOnDb(database, resolvedWorkspaces);
+      workspaceReceipts = await materializeWorkspacesOnDb(database, resolvedWorkspaces, {
+        completeStatementRelations: completeRelations,
+        ...(activeOverlaySession === undefined ? {} : { overlaySession: activeOverlaySession }),
+        ...(input.cacheRootByWorkspace === undefined ? {} : { cacheRootByWorkspace: input.cacheRootByWorkspace }),
+        ...(input.fallbackModelCache === undefined ? {} : { fallbackModelCache: input.fallbackModelCache })
+      });
       checkpointAndSealSqlite(database);
     } finally {
-      database.close({ optimize: false });
-      closeCachedDatabase(stagedPath);
+      try {
+        await ownedOverlaySession?.close();
+      } finally {
+        database.close({ optimize: false });
+        closeCachedDatabase(stagedPath);
+      }
     }
 
     assertQuiescentSourceSqlite(stagedPath, "derived snapshot");
@@ -195,7 +220,13 @@ function readSingleWorkspaceId(database: StorageDatabase): string {
 
 async function materializeWorkspacesOnDb(
   database: StorageDatabase,
-  workspaceIds: readonly string[]
+  workspaceIds: readonly string[],
+  overlayOptions: Readonly<{
+    readonly completeStatementRelations: boolean;
+    readonly overlaySession?: StatementRelationOverlaySession;
+    readonly cacheRootByWorkspace?: ReadonlyMap<string, string>;
+    readonly fallbackModelCache?: string;
+  }>
 ): Promise<WorkspaceMaterializationReceipt[]> {
   const asOf = resolveDeterministicSnapshotAsOf(database);
   const eventLogRepo = new SqliteEventLogRepo(database);
@@ -221,6 +252,14 @@ async function materializeWorkspacesOnDb(
       causedBy: "preproduce_manifest_backfill",
       useSourceRecordedTime: true
     });
+    if (overlayOptions.completeStatementRelations && overlayOptions.overlaySession !== undefined) {
+      const cacheRoot = overlayOptions.cacheRootByWorkspace?.get(workspaceId) ?? overlayOptions.fallbackModelCache;
+      await overlayOptions.overlaySession.completeWorkspace({
+        database,
+        workspaceId,
+        ...(cacheRoot === undefined ? {} : { cacheRoot })
+      });
+    }
     const after = readWorkspaceCounts(database, workspaceId);
     receipts.push({ workspace_id: workspaceId, before, after });
   }
@@ -243,8 +282,25 @@ function readWorkspaceCounts(database: StorageDatabase, workspaceId: string): Sn
   return {
     relation_assertions: assertions.n,
     relation_assertion_evidence: evidence.n,
-    source_statement_artifacts: statements.n
+    source_statement_artifacts: statements.n,
+    source_statement_relation_vectors: countOverlayTableRows(database, "source_statement_relation_vectors", workspaceId),
+    source_statement_relation_pending: countOverlayTableRows(database, "source_statement_relation_pending", workspaceId)
   };
+}
+
+function countOverlayTableRows(
+  database: StorageDatabase,
+  table: "source_statement_relation_vectors" | "source_statement_relation_pending",
+  workspaceId: string
+): number {
+  const exists = database.connection.prepare(
+    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?"
+  ).get(table);
+  if (exists === undefined) return 0;
+  const row = database.connection.prepare(
+    `SELECT COUNT(*) AS n FROM ${table} WHERE workspace_id = ?`
+  ).get(workspaceId) as { readonly n: number };
+  return row.n;
 }
 
 function resolveDeterministicSnapshotAsOf(database: StorageDatabase): string {
@@ -295,14 +351,20 @@ function sumCounts(list: readonly SnapshotRelationCounts[]): SnapshotRelationCou
   let relationAssertions = 0;
   let relationEvidence = 0;
   let statements = 0;
+  let relationVectors = 0;
+  let relationPending = 0;
   for (const item of list) {
     relationAssertions += item.relation_assertions;
     relationEvidence += item.relation_assertion_evidence;
     statements += item.source_statement_artifacts;
+    relationVectors += item.source_statement_relation_vectors;
+    relationPending += item.source_statement_relation_pending;
   }
   return {
     relation_assertions: relationAssertions,
     relation_assertion_evidence: relationEvidence,
-    source_statement_artifacts: statements
+    source_statement_artifacts: statements,
+    source_statement_relation_vectors: relationVectors,
+    source_statement_relation_pending: relationPending
   };
 }
