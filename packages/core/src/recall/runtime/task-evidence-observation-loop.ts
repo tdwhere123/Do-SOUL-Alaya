@@ -227,7 +227,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       encoder_fit_verified: false
     };
     const preRepacked = repackWithAcquiredCandidates({
-      input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds,
+      input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, baseEnrichment: currentEnrichment, pool, incumbentRoots: selectedRootIds,
       budget, nonSourceEntries: pool.nonSourceEntries,
       cost, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
       addedRootIds: preHydrated.addedRootIds, newlyCoveredBytes: preHydrated.newlyCoveredBytes, trialAcquiredRootIds: acquiredRootIds,
@@ -302,7 +302,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       };
       const trialAcquiredRootIds = new Set([...acquiredRootIds, ...stepOutcome.addedRootIds]);
       const repacked = repackWithAcquiredCandidates({
-        input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, pool, incumbentRoots: selectedRootIds,
+        input, baseTask, originIndex: initialIndex, baseIndex: currentIndex, baseEnrichment: currentEnrichment, pool, incumbentRoots: selectedRootIds,
         budget, nonSourceEntries: pool.nonSourceEntries,
         cost, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
         addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds,

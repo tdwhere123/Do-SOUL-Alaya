@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CONDITIONAL_FIELD_SCHEMA_VERSION, GuardConstraintSchema, SourceSemanticResourceLedger, TaskContractSchema, sourceIndexEntry, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
+import { CONDITIONAL_FIELD_SCHEMA_VERSION, GuardConstraintSchema, SourceSemanticResourceLedger, TaskContractSchema, indexEntryCacheKey, sourceIndexEntry, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../../shared/errors.js";
 import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from "../../../index.js";
 import { BoundedIndexPayload } from "../../../recall/runtime/index-payload.js";
@@ -468,7 +468,7 @@ describe("observation action safety invariants", () => {
     const gapAsOfCutoff = runTaskEvidenceObservationLoop({
       input: {
         ...asOfBase,
-        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 7, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 20, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
         task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
       } as unknown as ConditionalFieldRecallRequest,
       initialIndex: cloneIndexWithAsOf("2023-11-01T00:00:00.000Z"),
@@ -485,7 +485,7 @@ describe("observation action safety invariants", () => {
       input: {
         ...asOfBase,
         as_of: "2023-11-01T00:00:00.000Z",
-        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 7, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 20, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
         task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
       } as unknown as ConditionalFieldRecallRequest,
       initialIndex: cloneIndexWithAsOf("2023-11-01T00:00:00.000Z"),
@@ -525,7 +525,7 @@ describe("observation action safety invariants", () => {
       source_version: "v1", content_digest: DIG_C, evidence_object_id: null
     });
     const reserve2 = framingReserve(2);
-    const totalTightWork = reserve2 + 7;
+    const totalTightWork = reserve2 + 18;
     const sourceRootCalls: string[] = [];
     const partialCost = new RequestCostLedger();
     const partialLoopReq = makeLoopReq({
@@ -534,6 +534,9 @@ describe("observation action safety invariants", () => {
         acquisition_resources: { work: 1, memory_bytes: 64, native_bytes: 64, sql_internal_work: "unknown" }
       }),
       sourceRoot: (req) => {
+        if ((req.workLimit ?? 0) < 10) {
+          return { row: null, unavailable: false, resourceLimited: true, rowsRead: 0, nativeWork: 0, bytesRead: 0 };
+        }
         sourceRootCalls.push(req.rootId);
         const isSeed = req.rootId === "root-seed";
         const txt = isSeed ? seedText : b1Text;
@@ -544,7 +547,7 @@ describe("observation action safety invariants", () => {
             content: txt, content_start: 0, content_end: Buffer.byteLength(txt, "utf8"),
             content_complete: true, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
           },
-          unavailable: false, rowsRead: 1, nativeWork: 5, bytesRead: Buffer.byteLength(txt, "utf8")
+          unavailable: false, rowsRead: 1, nativeWork: 7, bytesRead: Buffer.byteLength(txt, "utf8")
         };
       }
     });
@@ -1606,11 +1609,26 @@ describe("observation action safety invariants", () => {
       entry: { ...entryB, target: sourceRecallTarget({ workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-inc-b", source_version: "v1", content_digest: DIG_P, evidence_object_id: null, span: { content_start: 0, content_end: textB.length, retained_extent: "body", content_complete: true, original_complete: true } }) },
       preview: textB, start_byte: 0, end_byte: textB.length, retained_extent: "body", content_complete: true, original_complete: true
     });
+    const exhaustCost = new RequestCostLedger();
+    let exhaustFitCalls = 0;
+    const exhaustedOneUnit = repackWithAcquiredCandidates({
+      input: reqInput, baseTask: reqInput.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool, incumbentRoots: ["root-inc-a"], budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+      nonSourceEntries: pool.nonSourceEntries, cost: exhaustCost, finalizationReserve: 10,
+      addedRootIds: ["root-inc-b"], newlyCoveredBytes: textB.length, trialAcquiredRootIds: new Set(["root-inc-b"]),
+      fitCandidate: () => { exhaustFitCalls += 1; return true; }
+    });
+    expect(exhaustFitCalls).toBe(0);
+    expect(exhaustedOneUnit.spentWork).toBeLessThanOrEqual(1);
+    expect(exhaustedOneUnit.retainIncumbentBackup).toBe(true);
+    expect(exhaustedOneUnit.selectedRootIds).toEqual(["root-inc-a"]);
+
+    const meteredReq = { ...reqInput, budget: { ...reqInput.budget, work_units: 32 } } as unknown as ConditionalFieldRecallRequest;
     const cost = new RequestCostLedger();
     let fitCalls = 0;
     const repacked = repackWithAcquiredCandidates({
-      input: reqInput,
-      baseTask: reqInput.task_evidence!,
+      input: meteredReq,
+      baseTask: meteredReq.task_evidence!,
       originIndex: seedRun.index,
       baseIndex: seedRun.index,
       pool,
@@ -1628,13 +1646,15 @@ describe("observation action safety invariants", () => {
       }
     });
     expect(fitCalls).toBe(1);
-    expect(repacked.spentWork).toBe(1);
+    expect(repacked.spentWork).toBeGreaterThan(1);
+    expect(repacked.spentWork).toBeLessThanOrEqual(22);
 
     const costTightWire = new RequestCostLedger();
     const fitLengths: number[] = [];
+    const tightReq = { ...meteredReq, delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 12_000 } } as unknown as ConditionalFieldRecallRequest;
     const repackedTightWire = repackWithAcquiredCandidates({
-      input: { ...reqInput, delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 12_000 } } as unknown as ConditionalFieldRecallRequest,
-      baseTask: reqInput.task_evidence!,
+      input: tightReq,
+      baseTask: tightReq.task_evidence!,
       originIndex: seedRun.index,
       baseIndex: seedRun.index,
       pool,
@@ -1654,7 +1674,7 @@ describe("observation action safety invariants", () => {
     });
     expect(fitLengths).toEqual([12]);
     expect(repackedTightWire.selectedRootIds).toEqual(["root-inc-a", "root-inc-b"]);
-    expect(repackedTightWire.spentWork).toBe(1);
+    expect(repackedTightWire.spentWork).toBeLessThanOrEqual(22);
   });
 
   it("hydrates far (>6000B) witness intervals with UTF-8 boundary safety across passage extra_fragments and full re-windowing", () => {
@@ -2063,7 +2083,7 @@ describe("observation action safety invariants", () => {
 
     const reqInput = {
       workspace_id: "ws-safety", query_text: "exchange", authorized_scopes: ["project"],
-      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 12, memory_bytes: 512_000, page_budget: 20, finalization_reserve: 10, min_envelope: 5 },
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 86, memory_bytes: 512_000, page_budget: 20, finalization_reserve: 10, min_envelope: 5 },
       delivery_budget: { max_total_tokens: 6_000, max_encoded_bytes: 65_536 },
       snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
       enumeration_policy: "native_query", response_view: "full",
@@ -2084,6 +2104,18 @@ describe("observation action safety invariants", () => {
     }
     const incumbentRoots = incRows.map((r) => r.root_id);
     const addedRootIds = obsRecords.map((r) => r.exp.root_id);
+
+    // Exhausted fallbackMeter cleanly preserves incumbent without invoking fitCandidate.
+    const exhaustG4Req = { ...reqInput, budget: { ...reqInput.budget, work_units: 12 } } as unknown as ConditionalFieldRecallRequest;
+    const exhaustG4 = repackWithAcquiredCandidates({
+      input: exhaustG4Req, baseTask: exhaustG4Req.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool, incumbentRoots, budget: { max_total_tokens: 6_000, max_encoded_bytes: 65_536 }, nonSourceEntries: pool.nonSourceEntries,
+      cost: new RequestCostLedger(), finalizationReserve: 10, addedRootIds, newlyCoveredBytes: 1_300,
+      trialAcquiredRootIds: new Set(addedRootIds), fitCandidate: () => true
+    });
+    expect(exhaustG4.retainIncumbentBackup).toBe(true);
+    expect(exhaustG4.spentWork).toBeLessThanOrEqual(2);
+
     const repacked = repackWithAcquiredCandidates({
       input: reqInput, baseTask: reqInput.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
       pool, incumbentRoots, budget: { max_total_tokens: 6_000, max_encoded_bytes: 65_536 }, nonSourceEntries: pool.nonSourceEntries,
@@ -2096,7 +2128,40 @@ describe("observation action safety invariants", () => {
     expect(repacked.diagnostics.anytime_bounds).toMatchObject({ stop_reason: "budget_interrupted", encoder_fit_verified: true });
     expect(repacked.diagnostics.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(repacked.diagnostics.anytime_bounds!.upper_bound_U);
 
-    // Non-degradation gate: extending an existing witness root with extra zero-utility bytes cannot replace the tighter incumbent.
+    // Continued root trimming: when all token-fitted variants at wider widths fail fitCandidate (wire_bytes overflow),
+    // fallback keeps stepping down width by dropping trailing zero-obligation roots while keeping all added obligation roots.
+    const trimObs = obsRecords.slice(0, 1);
+    const trimAdded = trimObs.map((r) => r.exp.root_id);
+    const trimReq = {
+      ...reqInput,
+      budget: { ...reqInput.budget, work_units: 34 },
+      task_evidence: { mode: "select" as const, contract, observations: trimObs.map((r) => r.obs), max_observation_steps: 1 }
+    } as unknown as ConditionalFieldRecallRequest;
+    const probeTrim = repackWithAcquiredCandidates({
+      input: trimReq, baseTask: trimReq.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool, incumbentRoots, budget: { max_total_tokens: 6_000, max_encoded_bytes: 65_536 }, nonSourceEntries: pool.nonSourceEntries,
+      cost: new RequestCostLedger(), finalizationReserve: 10, addedRootIds: trimAdded, newlyCoveredBytes: 330,
+      trialAcquiredRootIds: new Set(trimAdded), fitCandidate: () => true
+    });
+    const widthLimit = probeTrim.selectedRootIds.length - 1;
+    let maxRootCountSeen = 0;
+    const wireTrimmed = repackWithAcquiredCandidates({
+      input: trimReq, baseTask: trimReq.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool, incumbentRoots, budget: { max_total_tokens: 6_000, max_encoded_bytes: 65_536 }, nonSourceEntries: pool.nonSourceEntries,
+      cost: new RequestCostLedger(), finalizationReserve: 10, addedRootIds: trimAdded, newlyCoveredBytes: 330,
+      trialAcquiredRootIds: new Set(trimAdded),
+      fitCandidate: (_trial, roots) => {
+        maxRootCountSeen = Math.max(maxRootCountSeen, roots.length);
+        return roots.length <= widthLimit;
+      }
+    });
+    expect(wireTrimmed.retainIncumbentBackup).toBe(false);
+    expect(maxRootCountSeen).toBeGreaterThan(widthLimit);
+    expect(wireTrimmed.selectedRootIds.length).toBeLessThanOrEqual(widthLimit);
+    for (const id of trimAdded) expect(wireTrimmed.selectedRootIds).toContain(id);
+
+    // Non-degradation gate: extending an existing witness root with extra zero-utility bytes cannot replace the tighter incumbent,
+    // and baseEnrichment extra_fragments on incumbent prevents losing an attached passage-view witness.
     const bloatText = `${obsRecords[0]!.text}${"z".repeat(400)}`;
     const bloatSeed = runConditionalFieldRecallWithReceipt({
       workspace_id: "ws-safety", query_text: "exchange", authorized_scopes: ["project"],
@@ -2112,14 +2177,39 @@ describe("observation action safety invariants", () => {
     const bloatPool = buildInitialPool(bloatSeed.index, reqInput);
     const slot0 = bloatPool.byRoot.get("root-ob-0")!;
     bloatPool.byRoot.set("root-ob-0", { ...slot0, preview: bloatText, end_byte: bloatText.length });
+    const bloatReq = { ...reqInput, budget: { ...reqInput.budget, work_units: 24, page_budget: 2 }, task_evidence: { mode: "select" as const, contract, observations: [obsRecords[0]!.obs], max_observation_steps: 1 } } as unknown as ConditionalFieldRecallRequest;
     const rejectedDegrade = repackWithAcquiredCandidates({
-      input: { ...reqInput, budget: { ...reqInput.budget, page_budget: 2 }, task_evidence: { mode: "select", contract, observations: [obsRecords[0]!.obs], max_observation_steps: 1 } } as unknown as ConditionalFieldRecallRequest,
-      baseTask: { mode: "select", contract, observations: [obsRecords[0]!.obs], max_observation_steps: 1 },
-      originIndex: bloatSeed.index, baseIndex: bloatSeed.index, pool: bloatPool, incumbentRoots: ["root-ob-0"],
+      input: bloatReq, baseTask: bloatReq.task_evidence!, originIndex: bloatSeed.index, baseIndex: bloatSeed.index,
+      pool: bloatPool, incumbentRoots: ["root-ob-0"],
       budget: { max_total_tokens: 4_096, max_encoded_bytes: 32_768 }, nonSourceEntries: bloatPool.nonSourceEntries,
       cost: new RequestCostLedger(), finalizationReserve: 10, addedRootIds: [], newlyCoveredBytes: 400,
       trialAcquiredRootIds: new Set(), fitCandidate: () => true
     });
     expect(rejectedDegrade.retainIncumbentBackup).toBe(true);
+
+    // baseEnrichment extra_fragments keeps incumbent passage-view witness scored above a replacement dropping the fragment.
+    const fragText = `${obsRecords[0]!.text}${"w".repeat(871)}`;
+    const fragExp = { workspace_id: "ws-safety", root_id: "root-ob-0", source_version: "v1", content_digest: obsRecords[0]!.exp.content_digest, start_byte: 0, end_byte: fragText.length, text: fragText };
+    const fragCat = issueHostSpanCatalog(fragExp, { requested_subspans: [{ rel_start: 1180, rel_end: 1196 }] });
+    const fragObs = admitGroundedObservation(fragCat, {
+      observation_id: "obs-frag-extra", task_revision: "rev-ex", root_id: "root-ob-0",
+      source_version: "v1", content_digest: fragExp.content_digest, mention_span_id: requireHostSpan(fragCat, "w".repeat(16)).span_id,
+      canonical_key: "key-frag", compatibility_keys: ["exchange"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (fragObs.status !== "admitted") throw new Error(fragObs.reason);
+    const fragPool = buildInitialPool(bloatSeed.index, reqInput);
+    const fragEntry = bloatSeed.index.entries[0]!;
+    const fragKey = indexEntryCacheKey(fragEntry);
+    const fragReq = { ...reqInput, response_view: "passage", budget: { ...reqInput.budget, work_units: 24, page_budget: 2 }, task_evidence: { mode: "select" as const, contract, observations: [fragObs.observation], max_observation_steps: 1 } } as unknown as ConditionalFieldRecallRequest;
+    const fragRejected = repackWithAcquiredCandidates({
+      input: fragReq, baseTask: fragReq.task_evidence!, originIndex: bloatSeed.index, baseIndex: bloatSeed.index,
+      baseEnrichment: { [fragKey]: { extra_fragments: [{ start_byte: 1180, end_byte: 1196, text: "w".repeat(16) }] } },
+      pool: fragPool, incumbentRoots: ["root-ob-0"],
+      budget: { max_total_tokens: 4_096, max_encoded_bytes: 32_768 }, nonSourceEntries: fragPool.nonSourceEntries,
+      cost: new RequestCostLedger(), finalizationReserve: 10, addedRootIds: [], newlyCoveredBytes: 100,
+      trialAcquiredRootIds: new Set(), fitCandidate: () => true
+    });
+    expect(fragRejected.retainIncumbentBackup).toBe(true);
   });
 });

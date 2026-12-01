@@ -1,4 +1,5 @@
 import {
+  indexEntryCacheKey,
   indexMemoryObjectId,
   sourceDisclosureFieldByteSavings,
   sourceRecallTarget,
@@ -12,6 +13,8 @@ import {
 } from "@do-soul/alaya-protocol";
 import { computeVersionedIntervalUnionBytes } from "../observation/interval-union-pack-selector.js";
 import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
+import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
+import { captureIndexPassageEnrichment } from "./recall-index-commit.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import { completeSourceDeliveryEnd, sourceDeliveryEnds, sourceDeliveryPrefix } from "./source-delivery-prefix.js";
 import { projectSourceDisclosure } from "./source-disclosure.js";
@@ -172,14 +175,9 @@ function makeTrimmedSlotView(
 
 /** Builds base and budget/witness-trimmed candidate variants while preserving passage extra fragments. */
 export function buildRepackCandidates(
-  input: ConditionalFieldRecallRequest,
-  baseTask: RecallTaskEvidenceContext,
-  baseIndex: InformationIndex,
-  pool: Readonly<{ byRoot: Map<string, PoolSlot> }>,
-  maxTotalTokens: number,
-  maxSourceSlots: number,
-  trialAcquiredRootIds: ReadonlySet<string>,
-  manifestPins: readonly ScopeInventoryPin[] | undefined
+  input: ConditionalFieldRecallRequest, baseTask: RecallTaskEvidenceContext, baseIndex: InformationIndex,
+  pool: Readonly<{ byRoot: Map<string, PoolSlot> }>, maxTotalTokens: number, maxSourceSlots: number,
+  trialAcquiredRootIds: ReadonlySet<string>, manifestPins: readonly ScopeInventoryPin[] | undefined
 ) {
   const isPassage = input.response_view === "passage";
   const byCandId = new Map<string, PoolSlot>();
@@ -387,74 +385,93 @@ export function buildFallbackIncrementalRoots(
   return roots;
 }
 
-/** Collects distinct byte-fitting fallback trials, trimming trailing zero-obligation roots when full set exceeds token budget. */
-export function collectFittedIncrementalTrials(params: Readonly<{
-  incrementalRoots: readonly string[];
-  pool: Readonly<{ byRoot: Map<string, PoolSlot> }>;
-  baseIndex: InformationIndex;
-  baseTask: RecallTaskEvidenceContext;
-  input: ConditionalFieldRecallRequest;
-  maxTotalTokens: number;
-  nonSourceCount: number;
-  isPassage: boolean;
-  selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
-  singletonSlotByRoot: ReadonlyMap<string, PoolSlot>;
-  witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
+/** Drops the trailing-most lowest-tier root from trimmed in place, returning false when empty. */
+export function dropTrailingLowestTierRoot(trimmed: string[], candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>): boolean {
+  let dropIdx = -1;
+  let lowestTier: 0 | 1 | 2 = 2;
+  for (let idx = trimmed.length - 1; idx >= 0; idx -= 1) {
+    const tier = rootObligationTier(trimmed[idx]!, candsByRoot);
+    if (tier < lowestTier || (tier === lowestTier && dropIdx === -1)) {
+      lowestTier = tier;
+      dropIdx = idx;
+      if (tier === 0) break;
+    }
+  }
+  if (dropIdx === -1) return false;
+  trimmed.splice(dropIdx, 1);
+  return true;
+}
+
+/** Builds distinct byte-fitting candidate slot trials for one fixed trimmed root list. */
+export function collectWidthTrials(params: Readonly<{
+  trimmed: readonly string[]; pool: Readonly<{ byRoot: Map<string, PoolSlot> }>; baseIndex: InformationIndex;
+  baseTask: RecallTaskEvidenceContext; input: ConditionalFieldRecallRequest; maxTotalTokens: number;
+  nonSourceCount: number; isPassage: boolean; selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
+  singletonSlotByRoot: ReadonlyMap<string, PoolSlot>; witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
+}>): RepackSlotTrial[] {
+  const { trimmed, pool, baseIndex, baseTask, input, maxTotalTokens, nonSourceCount, isPassage, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot } = params;
+  const shareSlots = buildIncrementalShareSlots(trimmed, pool, baseIndex, baseTask, input, maxTotalTokens, singletonSlotByRoot, witnessSlotByRoot);
+  const witnessSlots = new Map<string, PoolSlot>();
+  for (const r of trimmed) {
+    const s = witnessSlotByRoot.get(r) ?? shareSlots.get(r) ?? selectedSlotByRoot.get(r);
+    if (s !== undefined) witnessSlots.set(r, s);
+  }
+  const seenKeys = new Set<string>();
+  const fitted: RepackSlotTrial[] = [];
+  for (const candMap of [selectedSlotByRoot, shareSlots, witnessSlots]) {
+    if (!slotsFitTokenBudget(trimmed, candMap, pool, baseIndex, nonSourceCount, input.workspace_id, maxTotalTokens, isPassage)) continue;
+    const key = trimmed.map((r) => {
+      const s = candMap.get(r) ?? pool.byRoot.get(r)!;
+      return `${r}:${s.start_byte}-${s.end_byte}:${s.extra_fragments?.length ?? 0}`;
+    }).join("|");
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    fitted.push({ roots: [...trimmed], slotMap: candMap });
+  }
+  return fitted;
+}
+
+/** Finds byte-fitting trials at current width or next narrower width by dropping trailing lowest-tier roots. */
+export function nextFittingWidthTrials(params: Readonly<{
+  trimmed: string[]; pool: Readonly<{ byRoot: Map<string, PoolSlot> }>; baseIndex: InformationIndex;
+  baseTask: RecallTaskEvidenceContext; input: ConditionalFieldRecallRequest; maxTotalTokens: number;
+  nonSourceCount: number; isPassage: boolean; selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
+  singletonSlotByRoot: ReadonlyMap<string, PoolSlot>; witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
   candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>;
 }>): RepackSlotTrial[] {
-  const {
-    incrementalRoots, pool, baseIndex, baseTask, input, maxTotalTokens, nonSourceCount,
-    isPassage, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot
-  } = params;
-  const trimmed = [...incrementalRoots];
-  while (trimmed.length > 0) {
-    const shareSlots = buildIncrementalShareSlots(
-      trimmed, pool, baseIndex, baseTask, input, maxTotalTokens, singletonSlotByRoot, witnessSlotByRoot
-    );
-    const witnessSlots = new Map<string, PoolSlot>();
-    for (const r of trimmed) {
-      const s = witnessSlotByRoot.get(r) ?? shareSlots.get(r) ?? selectedSlotByRoot.get(r);
-      if (s !== undefined) witnessSlots.set(r, s);
-    }
-    const seenKeys = new Set<string>();
-    const fitted: RepackSlotTrial[] = [];
-    for (const candMap of [selectedSlotByRoot, shareSlots, witnessSlots]) {
-      if (!slotsFitTokenBudget(trimmed, candMap, pool, baseIndex, nonSourceCount, input.workspace_id, maxTotalTokens, isPassage)) continue;
-      const key = trimmed.map((r) => {
-        const s = candMap.get(r) ?? pool.byRoot.get(r)!;
-        return `${r}:${s.start_byte}-${s.end_byte}:${s.extra_fragments?.length ?? 0}`;
-      }).join("|");
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      fitted.push({ roots: [...trimmed], slotMap: candMap });
-    }
-    if (fitted.length > 0) return fitted;
-    let dropIdx = -1;
-    let lowestTier: 0 | 1 | 2 = 2;
-    for (let idx = trimmed.length - 1; idx >= 0; idx -= 1) {
-      const tier = rootObligationTier(trimmed[idx]!, candsByRoot);
-      if (tier < lowestTier || (tier === lowestTier && dropIdx === -1)) {
-        lowestTier = tier;
-        dropIdx = idx;
-        if (tier === 0) break;
-      }
-    }
-    if (dropIdx === -1) break;
-    trimmed.splice(dropIdx, 1);
+  let fitted = collectWidthTrials(params);
+  while (fitted.length === 0 && dropTrailingLowestTierRoot(params.trimmed, params.candsByRoot)) {
+    fitted = collectWidthTrials(params);
   }
-  return [];
+  return fitted;
+}
+
+/** Captures pre-repack incumbent slot intervals from baseIndex + baseEnrichment before pool mutation. */
+export function captureBaseIndexSlots(
+  baseIndex: InformationIndex, pool: Readonly<{ byRoot: Map<string, PoolSlot> }>, baseEnrichment?: Readonly<Record<string, PassageItemEnrichment>>
+): Map<string, PoolSlot> {
+  const enrichment = baseEnrichment ?? captureIndexPassageEnrichment(baseIndex);
+  const out = new Map<string, PoolSlot>();
+  for (const entry of baseIndex.entries) {
+    if (entry.target.kind !== "source_evidence") continue;
+    const poolSlot = pool.byRoot.get(entry.target.root_id);
+    if (poolSlot === undefined) continue;
+    const { extra_fragments: _mutExtra, ...poolBase } = poolSlot;
+    const extra = enrichment?.[indexEntryCacheKey(entry)]?.extra_fragments;
+    out.set(entry.target.root_id, {
+      ...poolBase, entry, start_byte: entry.target.span?.content_start ?? poolSlot.start_byte,
+      end_byte: entry.target.span?.content_end ?? poolSlot.end_byte,
+      ...(extra === undefined ? {} : { extra_fragments: [...extra] })
+    });
+  }
+  return out;
 }
 
 /** Builds PackCandidatePassage entries from selected roots and slot overrides for PackScore evaluation. */
 export function buildPackCandidatesForEvaluation(
-  roots: readonly string[],
-  slotOverrides: ReadonlyMap<string, PoolSlot> | undefined,
-  pool: Readonly<{ byRoot: Map<string, PoolSlot> }>,
-  workspaceId: string,
-  baseTask: RecallTaskEvidenceContext,
-  isPassage: boolean,
-  trialAcquiredRootIds: ReadonlySet<string>,
-  manifestPins?: readonly ScopeInventoryPin[]
+  roots: readonly string[], slotOverrides: ReadonlyMap<string, PoolSlot> | undefined, pool: Readonly<{ byRoot: Map<string, PoolSlot> }>,
+  workspaceId: string, baseTask: RecallTaskEvidenceContext, isPassage: boolean,
+  trialAcquiredRootIds: ReadonlySet<string>, manifestPins?: readonly ScopeInventoryPin[]
 ): PackCandidatePassage[] {
   const out: PackCandidatePassage[] = [];
   for (let i = 0; i < roots.length; i += 1) {

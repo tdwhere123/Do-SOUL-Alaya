@@ -1,6 +1,8 @@
 import {
   GroundedObservationInputSchema,
   GroundedObservationSchema,
+  canonicalJson,
+  compareObservationInstants,
   normalizeObservationInstantToUtc,
   type GroundedObservation,
   type GroundedObservationInput,
@@ -13,10 +15,9 @@ import {
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
-import { canonicalJson } from "@do-soul/alaya-protocol";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
 
-const NUMERIC_LITERAL_RE = /[-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?/gu;
+const NUMERIC_LITERAL_RE = /[-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?/gu;
 const MIDNIGHT_UTC_RE = /T00:00:00(?:\.0+)?Z$/u;
 
 export type ObservationAdmissionOptions = Readonly<{
@@ -80,7 +81,7 @@ function admitObservationWithVerifiedCatalog(
   const temporal = resolveTemporalReading(candidate, spanMap, mentionSpan, options);
   if ("reason" in temporal) return temporal;
 
-  const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, exposure.recorded_at, temporal.reading.kind, options);
+  const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, exposure.recorded_at, temporal.reading, options);
   const observation = GroundedObservationSchema.parse({
     observation_id: candidate.observation_id, workspace_id: exposure.workspace_id,
     root_id: exposure.root_id, source_version: exposure.source_version, content_digest: exposure.content_digest,
@@ -154,13 +155,40 @@ function resolveSupportingSpans(
   return { spans };
 }
 
-function extractFiniteNumericLiterals(text: string): number[] {
-  const out: number[] = [];
+type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
+type QuoteSpanMatch = Readonly<{ spanTokens: readonly NumericSpanToken[]; quoteCodeStart: number; quoteCodeEnd: number }>;
+
+function extractCompleteNumericTokens(text: string): NumericSpanToken[] {
+  const out: NumericSpanToken[] = [];
   for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
-    const parsed = Number(match[0].replace(/,/gu, ""));
-    if (Number.isFinite(parsed)) out.push(parsed);
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start > 0 && (/[\p{Nd}A-Za-z_]/u.test(text[start - 1]!) || text[start - 1] === ".")) continue;
+    if (end < text.length && (/[\p{Nd}A-Za-z_]/u.test(text[end]!) || (text[end] === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)))) continue;
+    const value = Number(match[0].replace(/,/gu, ""));
+    if (Number.isFinite(value)) out.push({ start, end, value });
   }
   return out;
+}
+
+function collectValidValueQuoteMatches(groundedSpans: readonly IssuedSpanEntry[], valueQuote: string): QuoteSpanMatch[] {
+  if (valueQuote.trim().length === 0) return [];
+  const matches: QuoteSpanMatch[] = [];
+  for (const span of groundedSpans) {
+    const occs = findUtf8QuoteByteOccurrences(span, valueQuote);
+    if (occs.length === 0) continue;
+    const spanBytes = Buffer.from(span.text, "utf8");
+    const spanTokens = extractCompleteNumericTokens(span.text);
+    for (const occ of occs) {
+      const relByteStart = occ.relStart - span.rel_start;
+      const relByteEnd = occ.relEnd - span.rel_start;
+      const quoteCodeStart = spanBytes.subarray(0, relByteStart).toString("utf8").length;
+      const quoteCodeEnd = quoteCodeStart + spanBytes.subarray(relByteStart, relByteEnd).toString("utf8").length;
+      const splitsToken = spanTokens.some((tok) => tok.start < quoteCodeEnd && tok.end > quoteCodeStart && !(tok.start >= quoteCodeStart && tok.end <= quoteCodeEnd));
+      if (!splitsToken) matches.push({ spanTokens, quoteCodeStart, quoteCodeEnd });
+    }
+  }
+  return matches;
 }
 
 function verifyMeasureAndValueQuote(
@@ -168,38 +196,47 @@ function verifyMeasureAndValueQuote(
   groundedSpans: readonly IssuedSpanEntry[],
   options?: ObservationAdmissionOptions
 ): (ObservationAdmissionResult & { status: "rejected" }) | null {
-  if (candidate.value_quote !== undefined) {
-    if (candidate.value_quote.trim().length === 0 || !groundedSpans.some((s) => findUtf8QuoteByteOccurrences(s, candidate.value_quote!).length > 0)) {
-      return reject(candidate.observation_id, "ungrounded_measure_operand", "value_quote must match grounded span UTF-8 bytes verbatim");
-    }
-    if (candidate.measure !== undefined && /\d/u.test(candidate.value_quote)) {
-      const nums = extractFiniteNumericLiterals(candidate.value_quote);
-      if (!nums.some((n) => Math.abs(n - candidate.measure!.value) <= 1e-9)) {
-        return reject(candidate.observation_id, "ungrounded_measure_operand", `measure value ${candidate.measure.value} is not grounded in value_quote`);
-      }
-    }
-    return null;
+  const quoteMatches = candidate.value_quote === undefined ? undefined : collectValidValueQuoteMatches(groundedSpans, candidate.value_quote);
+  if (quoteMatches !== undefined && quoteMatches.length === 0) {
+    return reject(candidate.observation_id, "ungrounded_measure_operand", "value_quote must match unsplit grounded span UTF-8 bytes verbatim");
   }
-  if (options?.verify_proposal_operands === true && candidate.measure !== undefined && !(candidate.measure.basis === "singular_instance" && candidate.measure.value === 1)) {
-    const nums = extractFiniteNumericLiterals(groundedSpans.map((span) => span.text).join("\n"));
-    if (!nums.some((n) => Math.abs(n - candidate.measure!.value) <= 1e-9)) {
-      return reject(candidate.observation_id, "ungrounded_measure_operand", `measure value ${candidate.measure.value} is not grounded in mention or supporting spans`);
-    }
+  if (candidate.measure === undefined || (options?.verify_proposal_operands !== true && candidate.value_quote === undefined)) return null;
+  const targetVal = candidate.measure.value;
+  if (candidate.measure.basis === "singular_instance" && targetVal === 1) {
+    if (quoteMatches === undefined) return null;
+    const singularOk = quoteMatches.some((m) => {
+      const contained = m.spanTokens.filter((t) => t.start >= m.quoteCodeStart && t.end <= m.quoteCodeEnd);
+      return contained.length === 0 || contained.some((t) => Math.abs(t.value - 1) <= 1e-9);
+    });
+    return singularOk ? null : reject(candidate.observation_id, "ungrounded_measure_operand", "singular_instance measure contradicted by value_quote numerals");
   }
-  return null;
+  const tokensOk = quoteMatches !== undefined
+    ? quoteMatches.some((m) => m.spanTokens.some((t) => t.start >= m.quoteCodeStart && t.end <= m.quoteCodeEnd && Math.abs(t.value - targetVal) <= 1e-9))
+    : groundedSpans.some((s) => extractCompleteNumericTokens(s.text).some((t) => Math.abs(t.value - targetVal) <= 1e-9));
+  return tokensOk
+    ? null
+    : reject(candidate.observation_id, "ungrounded_measure_operand", `measure value ${targetVal} is not grounded in complete numeric tokens`);
 }
 
 function resolveEffectiveAtIso(
   effectiveAtIso: string | undefined, recordedAt: string | undefined,
-  temporalKind: GroundedObservation["temporal_reading"]["kind"], options?: ObservationAdmissionOptions
+  temporalReading: GroundedObservation["temporal_reading"], options?: ObservationAdmissionOptions
 ): string | undefined {
   if (effectiveAtIso === undefined || options?.verify_proposal_operands !== true) return effectiveAtIso;
   const normEff = normalizeObservationInstantToUtc(effectiveAtIso);
+  if (normEff === undefined) return undefined;
   const normRec = recordedAt !== undefined ? normalizeObservationInstantToUtc(recordedAt) : undefined;
-  if (normEff !== undefined && normRec !== undefined && normEff.slice(0, 10) === normRec.slice(0, 10) && MIDNIGHT_UTC_RE.test(normEff) && !MIDNIGHT_UTC_RE.test(normRec)) {
-    return recordedAt;
+  if (temporalReading.kind === "undated") {
+    return normRec !== undefined && normEff.slice(0, 10) === normRec.slice(0, 10) ? recordedAt : undefined;
   }
-  if (temporalKind === "undated" && (normRec === undefined || normEff?.slice(0, 10) !== normRec.slice(0, 10))) return undefined;
+  const geStart = compareObservationInstants(normEff, temporalReading.start_iso);
+  const leEnd = compareObservationInstants(normEff, temporalReading.end_iso);
+  if (geStart === undefined || leEnd === undefined || geStart < 0 || leEnd > 0) return undefined;
+  if (normRec !== undefined && normEff.slice(0, 10) === normRec.slice(0, 10) && MIDNIGHT_UTC_RE.test(normEff) && !MIDNIGHT_UTC_RE.test(normRec)) {
+    const recGeStart = compareObservationInstants(normRec, temporalReading.start_iso);
+    const recLeEnd = compareObservationInstants(normRec, temporalReading.end_iso);
+    if (recGeStart !== undefined && recLeEnd !== undefined && recGeStart >= 0 && recLeEnd <= 0) return recordedAt;
+  }
   return effectiveAtIso;
 }
 
@@ -289,7 +326,7 @@ function applyDisjointSiblingTemporalLocality(
           overlappingSiblings.every((sib) => Math.max(occ.relStart, sib.mention_span.rel_start) >= Math.min(occ.relEnd, sib.mention_span.rel_end))
         );
     if (!downgrade) continue;
-    const resolvedEffective = resolveEffectiveAtIso(obs.effective_at_iso, obs.recorded_at, "undated", options);
+    const resolvedEffective = resolveEffectiveAtIso(obs.effective_at_iso, obs.recorded_at, { kind: "undated" }, options);
     const { effective_at_iso: _dropped, ...obsRest } = obs;
     const undated = GroundedObservationSchema.parse({
       ...obsRest,
