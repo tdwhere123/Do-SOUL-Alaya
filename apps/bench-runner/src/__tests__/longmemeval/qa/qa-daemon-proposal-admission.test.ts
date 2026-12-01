@@ -9,7 +9,9 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
+import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
+import { inspectTaskDeliveryReceipt } from "../../../runs/qa/qa-receipt-feedback.js";
 import { collectCandidateSpanMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
 import { buildTaskEvidenceProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 import { withSemanticChainDaemon } from "../../../runs/recall-measurement/contract.js";
@@ -403,6 +405,153 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
       });
     } finally {
       rmSync(venueSnap.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("executes live-Daemon Round-1 receipt next_actions through runPublicQaNavigation into Round-2 recall, open_pointer, Call-2b grounding, and joined Round-2 receipt", async () => {
+    const fillerDocs = Array.from({ length: 24 }, (_, idx) => `Routine studio note #${idx + 1}: weekday open log.`);
+    const doc0 = "On June 5, Elena sketched pottery at The Art Cube venue.";
+    const doc1 = "The Art Cube pottery facility bulletin. " + "Routine pottery room schedule detail. ".repeat(60) + "The Art Cube is open every Friday for electric kiln work.";
+    const allDocs = [doc0, ...fillerDocs, doc1];
+    const liveSnap = await ordinaryIndexedSnapshot(allDocs, {
+      dates: allDocs.map((_, idx) => (idx === allDocs.length - 1 ? "2023/06/09 (Fri) 14:00" : "2023/06/05 (Mon) 10:00")),
+      vectors: allDocs.map((_, idx) => (idx === allDocs.length - 1 ? [0, -1, 0] : [0, 1, 0]))
+    });
+    try {
+      await withSemanticChainDaemon(liveSnap.config, join(liveSnap.root, "daemon-live-receipt-loop"), async (daemon) => {
+        const call2Prompts: string[] = [];
+        const round1TaskReceipts: Array<ReturnType<typeof SoulRecallPassageResponseSchema.parse>["task_delivery_receipt"]> = [];
+        const round2RecallQueries: unknown[] = [];
+        const round2RecallResponses: unknown[] = [];
+        const round2OpenCalls: Array<{ args: Record<string, unknown>; response: unknown }> = [];
+        let sawRound1Receipt = false;
+
+        const nav = await runPublicQaNavigation({
+          question: "What weekday is Elena's pottery venue open?",
+          questionDate: "2023-06-15T12:00:00Z",
+          isoClock: "2023-06-15T12:00:00Z",
+          chat: async (_sys, user) => {
+            if (user.includes("Directory lines:")) {
+              return JSON.stringify({
+                question_time_intervals: [],
+                evidence_conditions: [],
+                bridge_queries: [],
+                directory_labels: [],
+                objective_kind: "open_qa",
+                identity_sort: "entity",
+                premise_goals: [
+                  {
+                    goal_id: "g1",
+                    join_vars: ["venue"],
+                    required_bindings: { actor: "elena" },
+                    predicate: "Elena sketched pottery"
+                  },
+                  {
+                    goal_id: "g2",
+                    join_vars: ["venue"],
+                    output_vars: ["weekday"],
+                    focus_tokens: ["kiln"],
+                    predicate: "venue is open for kiln work"
+                  }
+                ]
+              });
+            }
+            if (user.includes("Candidate spans:")) {
+              call2Prompts.push(user);
+              if (user.includes("[Receipt gaps]")) {
+                const kilnLine = user.split("\n").find((l) => l.includes("electric kiln work")) ?? "[C01]";
+                const kilnRef = /^\[(C\d+)/u.exec(kilnLine)?.[1] ?? "C01";
+                return JSON.stringify({
+                  directory_refs: [],
+                  followup_queries: [],
+                  observations: [
+                    {
+                      ref: kilnRef,
+                      subject_match: "true",
+                      category_match: "true",
+                      realization_state: "realized_current",
+                      weekday: "Friday",
+                      bindings: { venue: "Art Cube", weekday: "Friday" },
+                      goal_ids: ["g2"]
+                    }
+                  ]
+                });
+              }
+              const sketchLine = user.split("\n").find((l) => l.includes("Elena sketched pottery")) ?? "[C01]";
+              const sketchRef = /^\[(C\d+)/u.exec(sketchLine)?.[1] ?? "C01";
+              return JSON.stringify({
+                directory_refs: [],
+                followup_queries: [],
+                observations: [
+                  {
+                    ref: sketchRef,
+                    subject_match: "true",
+                    category_match: "true",
+                    realization_state: "realized_current",
+                    actor: "Elena",
+                    bindings: { venue: "Art Cube" },
+                    goal_ids: ["g1"]
+                  }
+                ]
+              });
+            }
+            return JSON.stringify({ hits: [] });
+          },
+          runRecall: async (args) => {
+            const resp = await callMcpTool(daemon.mcpClient, "soul.recall", args);
+            if (args.task_evidence !== undefined) {
+              const parsed = SoulRecallPassageResponseSchema.parse(resp);
+              if (!sawRound1Receipt) {
+                sawRound1Receipt = true;
+                round1TaskReceipts.push(parsed.task_delivery_receipt);
+              }
+            } else if (sawRound1Receipt) {
+              round2RecallQueries.push(args.query);
+              round2RecallResponses.push(resp);
+            }
+            return resp;
+          },
+          runOpenPointer: async (args) => {
+            const resp = await callMcpTool(daemon.mcpClient, "soul.open_pointer", args);
+            if (sawRound1Receipt) round2OpenCalls.push({ args, response: resp });
+            return resp;
+          }
+        });
+
+        expect(round1TaskReceipts).toHaveLength(1);
+        const r1Receipt = round1TaskReceipts[0]!;
+        expect(r1Receipt).toBeDefined();
+        expect(r1Receipt.semantic_status).toBe("partial_with_bounds");
+        expect(r1Receipt.recoverable_observation_ids).toEqual(["prop-1"]);
+        expect(r1Receipt.next_actions?.some((a) => a.legal_action.kind === "bridge_recall")).toBe(true);
+        expect(inspectTaskDeliveryReceipt({ task_delivery_receipt: r1Receipt }).nextActions.some((a) => a.kind === "bridge_recall")).toBe(true);
+
+        expect(round2RecallQueries.length).toBeGreaterThanOrEqual(1);
+        expect(round2OpenCalls.length).toBeGreaterThanOrEqual(1);
+        expect([...round2RecallResponses, ...round2OpenCalls.map((c) => c.response)].some((r) => JSON.stringify(r).includes("electric kiln work"))).toBe(true);
+
+        expect(call2Prompts).toHaveLength(2);
+        expect(call2Prompts[1]).toContain("[Receipt gaps]");
+        expect(call2Prompts[1]).toContain("next_actions=");
+        expect(call2Prompts[1]).toContain("missing_premise_goals=g2(unwitnessed)");
+
+        const finalParsed = SoulRecallPassageResponseSchema.parse(nav.finalRecall);
+        expect(finalParsed.task_delivery_receipt?.recoverable_observation_ids).toEqual(["prop-1", "prop-2"]);
+        expect(finalParsed.task_delivery_receipt?.evidence_synthesis?.relational_join?.goal_satisfaction).toEqual([
+          expect.objectContaining({ goal_id: "g1", status: "witnessed" }),
+          expect.objectContaining({ goal_id: "g2", status: "witnessed" })
+        ]);
+        expect(finalParsed.task_delivery_receipt?.evidence_synthesis?.relational_join?.joined_bindings).toEqual([
+          { venue: "art-cube" }
+        ]);
+        expect(
+          finalParsed.task_delivery_receipt?.evidence_synthesis?.confirmed_components.some(
+            (c) => c.bindings.venue === "art-cube" && c.bindings.weekday === "5"
+          )
+        ).toBe(true);
+      });
+    } finally {
+      rmSync(liveSnap.root, { recursive: true, force: true });
     }
   }, 60_000);
 });

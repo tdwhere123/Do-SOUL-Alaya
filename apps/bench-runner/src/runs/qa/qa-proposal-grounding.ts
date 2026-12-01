@@ -206,13 +206,18 @@ export function normalizePremiseVarKey(raw: unknown): string | undefined {
   return PREMISE_VAR_KEY_RE.test(key) ? key : undefined;
 }
 
+/** Normalizes a premise variable value using the typed producer for reserved keys (`weekday` -> ISO `"1".."7"`). */
+export function normalizeBindingValueForKey(key: string, rawVal: unknown): string | undefined {
+  return key === "weekday" ? normalizeIsoWeekday(rawVal) : normalizeCanonicalEntitySlug(rawVal);
+}
+
 export function parseCustomObservationBindings(raw: unknown): Record<string, string> {
   const rec = asPublicRecord(raw);
   if (rec === undefined) return {};
   const out: Record<string, string> = {};
   for (const [rawKey, rawVal] of Object.entries(rec)) {
     const key = normalizePremiseVarKey(rawKey);
-    const val = normalizeCanonicalEntitySlug(rawVal);
+    const val = key === undefined ? undefined : normalizeBindingValueForKey(key, rawVal);
     if (key !== undefined && val !== undefined) out[key] = val;
     if (Object.keys(out).length >= 16) break;
   }
@@ -237,11 +242,20 @@ export function buildSortAlignedBindings(
   if (actor !== undefined) bindings.actor = actor;
   if (weekday !== undefined) bindings.weekday = weekday;
   if (stateKey !== undefined) bindings.state_key = stateKey;
+  const typedKeys = new Set(Object.keys(bindings));
+  const conflictedKeys = new Set<string>();
   if (customBindings !== undefined) {
     for (const [rawKey, rawVal] of Object.entries(customBindings)) {
       const key = normalizePremiseVarKey(rawKey);
-      const val = normalizeCanonicalEntitySlug(rawVal);
+      const val = key === undefined ? undefined : normalizeBindingValueForKey(key, rawVal);
       if (key === undefined || val === undefined) continue;
+      if (typedKeys.has(key)) {
+        if (bindings[key] !== val) {
+          delete bindings[key];
+          conflictedKeys.add(key);
+        }
+        continue;
+      }
       if (!Object.hasOwn(bindings, key) && Object.keys(bindings).length >= 16) continue;
       bindings[key] = val;
     }
@@ -252,7 +266,7 @@ export function buildSortAlignedBindings(
         [...(goal.join_vars ?? []), ...(goal.output_vars ?? [])]
           .map((k) => normalizePremiseVarKey(k))
           .filter((k): k is string => k !== undefined)
-      )].filter((key) => !NON_SLUG_FALLBACK_VAR_KEYS.has(key) && !Object.hasOwn(bindings, key));
+      )].filter((key) => !NON_SLUG_FALLBACK_VAR_KEYS.has(key) && !conflictedKeys.has(key) && !Object.hasOwn(bindings, key));
       if (unbound.length === 1 && Object.keys(bindings).length < 16) {
         bindings[unbound[0]!] = slug;
       }

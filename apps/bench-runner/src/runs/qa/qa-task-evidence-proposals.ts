@@ -114,10 +114,10 @@ function parseObservationProposals(
 
     for (const weekday of weekdaySlots) {
       if (staged.length >= MAX_OBSERVATION_PROPOSALS) break;
-      const canonicalKey = slug ?? (isWeekdaySort ? weekday : undefined);
       const bindings = buildSortAlignedBindings(
         identitySort, slug, actor, weekday, recurrenceSlot, effectiveStateKey, hasReferentJoin, customBindings, citedGoals
       );
+      const canonicalKey = slug ?? (isWeekdaySort ? bindings.weekday : undefined);
       const operandKey = canonicalJson([
         ref, subj, cat, real, actor ?? "", canonicalKey ?? "", weekday ?? "", recurrenceSlot ?? "", effectiveStateKey ?? "", stateValue ?? "",
         temporalReading.kind === "interval" ? `${temporalReading.start_iso}..${temporalReading.end_iso}` : "",

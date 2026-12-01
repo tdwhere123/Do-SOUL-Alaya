@@ -5,7 +5,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
 import type { QaChatFn } from "./qa-chat.js";
-import { normalizeCanonicalEntitySlug, normalizePremiseVarKey } from "./qa-proposal-grounding.js";
+import { normalizeBindingValueForKey, normalizePremiseVarKey } from "./qa-proposal-grounding.js";
 import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 import { parseJsonLenient, parseValidIsoDate } from "./qa-task-evidence-proposals.js";
@@ -149,7 +149,7 @@ function normalizeRequiredBindings(raw: unknown): Readonly<Record<string, string
   const out: Record<string, string> = {};
   for (const [rawKey, rawVal] of Object.entries(rec)) {
     const key = normalizePremiseVarKey(rawKey);
-    const val = normalizeCanonicalEntitySlug(rawVal);
+    const val = key === undefined ? undefined : normalizeBindingValueForKey(key, rawVal);
     if (key === undefined || val === undefined) return null;
     out[key] = val;
   }

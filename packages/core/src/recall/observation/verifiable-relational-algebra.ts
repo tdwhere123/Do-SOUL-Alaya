@@ -61,7 +61,7 @@ export function summarizePremiseJoin(
 ) {
   const goals = contract.premise_goals ?? [];
   if (goals.length === 0) return null;
-  const canonicalize = canonicalizeArg ?? buildComponentAliasCanonicalizer(components.map((component) => component.viable));
+  const canonicalize = canonicalizeArg ?? buildComponentAliasCanonicalizer(components.map((component) => component.viable), contract.identity_sort);
   const counts = new Map<string, number>();
   for (const goal of goals) {
     for (const key of new Set(goal.join_vars)) counts.set(key, (counts.get(key) ?? 0) + 1);

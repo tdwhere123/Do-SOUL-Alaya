@@ -2894,4 +2894,251 @@ describe("qa-public-navigator", () => {
     expect(props[1]?.bindings).toEqual({ actor: "elena", venue: "other-studio" });
     expect(props[2]?.bindings).toEqual({ entity: "the-art-cube", actor: "elena", venue: "the-art-cube" });
   });
+
+  it("normalizes reserved binding keys via typed producers, preserves matching weekday operands through reduceTaskEvidence, and drops contradictory bindings", async () => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    const sliceText = [
+      "User: Attends Monday yoga class.",
+      "User: Attends Wednesday swim class.",
+      "User: Contradictory weekday entry."
+    ].join("\n");
+    const catalog = issueHostSpanCatalog({
+      workspace_id: "ws-weekday-bindings", root_id: "sha256:weekday-bindings-root", source_version: "v1", content_digest: digest,
+      start_byte: 0, end_byte: Buffer.byteLength(sliceText, "utf8"), text: sliceText, recorded_at: "2023-06-05T10:00:00.000Z"
+    });
+    const issued = catalog.spans.filter((s) => s.kind === "line");
+    expect(issued).toHaveLength(3);
+    const menu = issued.map((sp, idx) => ({
+      ref: `C0${idx + 1}`, spanId: sp.span_id, startByte: 0, endByte: Buffer.byteLength(sliceText, "utf8"),
+      deliveryId: "del-wk-1", label: `R0${idx + 1}`, text: sp.text
+    }));
+
+    const weekdayBuilt = await buildTaskEvidenceProposals({
+      question: "Which days do I attend classes?",
+      questionDate: "2023-06-15",
+      objective: { kind: "exact_count" },
+      identitySort: { kind: "recurrence_slot", projection: "weekday" },
+      priorQueries: [],
+      menu,
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current", weekday: "Monday", bindings: { weekday: "Monday" } },
+          { ref: "C02", subject_match: "true", category_match: "true", bindings: { weekday: "Wednesday" } },
+          { ref: "C03", subject_match: "true", category_match: "true", weekday: "Monday", bindings: { weekday: "Friday" } }
+        ]
+      })
+    });
+    const weekdayProps = weekdayBuilt.request.observation_proposals ?? [];
+    expect(weekdayProps).toHaveLength(3);
+    expect(weekdayProps[0]?.bindings).toEqual({ weekday: "1" });
+    expect(weekdayProps[0]?.canonical_key).toBe("1");
+    expect(weekdayProps[1]?.bindings).toEqual({ weekday: "3" });
+    expect(weekdayProps[1]?.canonical_key).toBe("3");
+    expect(weekdayProps[2]?.bindings).toBeUndefined();
+    expect(weekdayProps[2]?.canonical_key).toBeUndefined();
+
+    const admittedBatch = admitGroundedObservations(catalog, [weekdayProps[0]!].map((p) => ({
+      observation_id: p.observation_id, task_revision: p.task_revision ?? "caller-task-1",
+      root_id: catalog.exposure.root_id, source_version: catalog.exposure.source_version,
+      content_digest: catalog.exposure.content_digest, mention_span_id: p.mention_span_id,
+      subject_match: p.subject_match, category_match: p.category_match, realization_state: p.realization_state,
+      temporal_reading: p.temporal_reading,
+      ...(p.canonical_key === undefined ? {} : { canonical_key: p.canonical_key }),
+      ...(p.bindings === undefined ? {} : { bindings: p.bindings })
+    })));
+    const admittedObs = admittedBatch.results.flatMap((r) => (r.status === "admitted" ? [r.observation] : []));
+    expect(admittedObs).toHaveLength(1);
+    const bound = bindCallerTaskEvidence(
+      { mode: "select", contract: weekdayBuilt.request.contract },
+      { queryText: "class days", resolvedObservations: admittedObs }
+    );
+    const reduction = reduceTaskEvidence({ contract: bound.contract, observations: bound.observations, exposures: [catalog.exposure] });
+    expect(reduction.evidence_synthesis?.identity_quotient).toEqual({
+      sort: "recurrence_slot",
+      observed_count_range: [1, 1],
+      witnessed: [{ key: "1", observation_ids: ["prop-1"] }]
+    });
+
+    const conflictBuilt = await buildTaskEvidenceProposals({
+      question: "Which studio classes?",
+      questionDate: "2023-06-15",
+      objective: { kind: "enumerate" },
+      identitySort: { kind: "entity" },
+      premiseGoals: [{ goal_id: "g1", join_vars: ["entity"] }],
+      priorQueries: [],
+      menu,
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          {
+            ref: "C01", subject_match: "true", category_match: "true",
+            actor: "Alice", entity_slug: "Yoga", state_key: "city", weekday: "Monday", goal_ids: ["g1"],
+            bindings: { actor: "Bob", entity: "Pilates", state_key: "town", weekday: "someday" }
+          },
+          {
+            ref: "C02", subject_match: "true", category_match: "true",
+            bindings: { weekday: "someday", venue: "Art Cube" }
+          }
+        ]
+      })
+    });
+    const conflictProps = conflictBuilt.request.observation_proposals ?? [];
+    expect(conflictProps).toHaveLength(2);
+    expect(conflictProps[0]?.bindings).toEqual({ weekday: "1" });
+    expect(conflictProps[1]?.bindings).toEqual({ venue: "art-cube" });
+  });
+
+  it("dispatches nonzero delivery_slot open_at continuation in collectReceiptOpenPointerPlans and runPublicQaNavigation", async () => {
+    const digest = `sha256:${"f".repeat(64)}`;
+    const schemaValidReceipt = TaskDeliveryReceiptSchema.parse({
+      schema_version: 1,
+      receipt_digest: "sha256:receipt-slot-r1",
+      workspace_id: "ws-qa",
+      request_digest: "sha256:req-slot-r1",
+      delivery_id: "del-r1-task",
+      snapshot_id: "snap-1",
+      program_kind: "passage_select",
+      task_contract_version: 1,
+      task_revision: "caller-task-1",
+      observation_producer: "caller_or_host",
+      selector_mode: "select",
+      encoder_id: "passage_v1",
+      within_wire_budget: true,
+      exposure_digests: [],
+      candidate_count: 1,
+      selected_roots: [],
+      recoverable_observation_ids: ["prop-1"],
+      recoverable_edge_ids: [],
+      dropped_or_stale_observation_ids: [],
+      unopened_directory_labels: [],
+      semantic_status: "partial_with_bounds",
+      has_informative_bound: false,
+      execution_status: "action_available",
+      execution_stop_reason: null,
+      unresolved_residuals: [],
+      next_actions: [
+        {
+          gap_id: "gap-slot-open-at",
+          action_key: "act-slot-open-at",
+          task_revision: "caller-task-1",
+          cited_observation_ids: ["prop-1"],
+          disagreement: ["unread_contains_qualifying_evidence", "unread_has_no_qualifying_evidence"],
+          missing_distinction: "unread_span",
+          legal_action: {
+            kind: "open_at",
+            root_id: "r-slot",
+            byte_offset: 1024,
+            target: {
+              kind: "delivery_slot",
+              workspace_id: "ws-qa",
+              delivery_id: "del-r1-task",
+              label: "R01"
+            }
+          },
+          evidence_weight: 0
+        }
+      ],
+      observed_count_bounds: { min: 1, max: 2, bound_status: "exact_chromatic" },
+      task_answer_bounds: { min: 1, max: "unbounded" },
+      scope_status: "open",
+      certificate_assumptions: [],
+      stage_timings_ms: { compile_ms: 1, acquire_ms: 1, observe_ms: 1, select_ms: 1, encode_ms: 1, verify_ms: 1, total_ms: 6 },
+      resource_vector: {
+        wire_bytes: 512, max_encoded_bytes: 65536, max_total_tokens: 16384, max_total_tokens_unit: "utf8_bytes",
+        delivered_slot_count: 1, page_budget: 20, interval_union_bytes: 128, work_units_spent: 1,
+        memory_bytes_spent: 1024, native_bytes_read: 128, provider_calls: null, garden_enqueue: 0, open_actions_taken: 0
+      }
+    });
+
+    const parsedReceipt = inspectTaskDeliveryReceipt({ task_delivery_receipt: schemaValidReceipt });
+    const emptyProposals = {
+      request: { mode: "select" as const, contract: { objective: { kind: "open_qa" as const }, subject_requirement: "any" as const, temporal_requirement: { kind: "any" as const }, allowed_realization_states: ["realized_current" as const], declared_scope: { domain_id: "recall-open", scope_kind: "open_corpus" as const }, contract_version: 1 as const, task_revision: "caller-task-1" } },
+      status: "ok" as const, count: 1, directoryRefs: [], followupQueries: []
+    };
+    const slotPlans = collectReceiptOpenPointerPlans({
+      receipt: parsedReceipt, proposals1: emptyProposals, dirMenu: [], recalls: [], openedSlotKeys: new Set(), openedRootIds: new Set()
+    });
+    expect(slotPlans).toEqual([
+      {
+        kind: "continue_incomplete",
+        isDirectory: false,
+        args: { delivery_id: "del-r1-task", label: "R01", start_offset: 1024, byte_budget: 24_576 }
+      }
+    ]);
+
+    const call2Prompts: string[] = [];
+    const round2OpenCalls: Record<string, unknown>[] = [];
+    let sawRound1Receipt = false;
+    const nav = await runPublicQaNavigation({
+      question: "Which studio fires kilns on Fridays?",
+      questionDate: "2023-06-20T00:00:00.000Z",
+      isoClock: "2023-06-20T00:00:00.000Z",
+      chat: vi.fn(async (_sys, user) => {
+        if (user.includes("Directory lines:")) {
+          return JSON.stringify({ question_time_intervals: [], evidence_conditions: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+        }
+        if (user.includes("Candidate spans:")) {
+          call2Prompts.push(user);
+          if (user.includes("[Receipt gaps]")) {
+            return JSON.stringify({
+              observations: [{ ref: "C01", actor: "Elena", entity_slug: "Art Cube Kiln", subject_match: "true", category_match: "true", realization_state: "realized_current" }]
+            });
+          }
+          return JSON.stringify({
+            observations: [{ ref: "C01", actor: "Elena", entity_slug: "Art Cube", subject_match: "true", category_match: "true", realization_state: "realized_current" }]
+          });
+        }
+        return JSON.stringify({ hits: [] });
+      }),
+      runRecall: vi.fn(async (args) => {
+        const te = args.task_evidence as { observation_proposals?: unknown[] } | undefined;
+        if (te !== undefined) {
+          if ((te.observation_proposals?.length ?? 0) === 1) {
+            sawRound1Receipt = true;
+            return { response_view: "passage", delivery_id: "del-r1-task", items: [], task_delivery_receipt: schemaValidReceipt };
+          }
+          return {
+            response_view: "passage", delivery_id: "del-r2-final", items: [],
+            task_delivery_receipt: { ...schemaValidReceipt, semantic_status: "certified_complete", scope_status: "exhausted_under_contract", next_actions: [] }
+          };
+        }
+        const initText = "User: Elena visited Art Cube pottery studio.";
+        return {
+          response_view: "passage",
+          delivery_id: "del-init",
+          items: [{
+            kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" }, payload_available: true,
+            target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-slot", source_version: "v1", content_digest: digest },
+            fragments: [{ start_byte: 0, end_byte: initText.length, text: initText, issued_spans: [{ span_id: "sp_1111222233334444_S1", kind: "sentence", text: initText }] }]
+          }]
+        };
+      }),
+      runOpenPointer: vi.fn(async (args) => {
+        if (sawRound1Receipt) round2OpenCalls.push(args);
+        if (args.delivery_id === "del-r1-task" && args.label === "R01" && args.start_offset === 1024) {
+          const text = "User: Continuation at 1024 confirms Art Cube fires kilns Friday nights.";
+          return {
+            object_kind: "source_evidence",
+            target: { kind: "source_evidence", root_kind: "source_record", root_id: "r-slot", source_version: "v1", content_digest: digest },
+            content: { content: text, span: { content_start: 1024, content_end: 1024 + text.length, content_complete: true }, issued_spans: [{ span_id: "sp_3333444455556666_S1", kind: "sentence", text }] }
+          };
+        }
+        const initText = "User: Elena visited Art Cube pottery studio.";
+        return {
+          object_kind: "source_evidence",
+          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-slot", source_version: "v1", content_digest: digest },
+          content: { content: initText, span: { content_start: 0, content_end: initText.length, content_complete: true } }
+        };
+      })
+    });
+
+    expect(round2OpenCalls).toEqual([
+      expect.objectContaining({ delivery_id: "del-r1-task", label: "R01", start_offset: 1024, byte_budget: 24_576 })
+    ]);
+    expect(call2Prompts).toHaveLength(2);
+    expect(call2Prompts[1]).toContain("[Receipt gaps]");
+    expect(nav.taskEvidence.observation_proposals).toHaveLength(2);
+    expect((nav.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r2-final");
+  });
 });

@@ -410,8 +410,8 @@ export class AcquisitionQuery {
     if (!this.conditionsEnabled || demands?.status !== "ready") return [];
     const discovery = discoverConditionVectors({
       repository: this.repository, query: this.input, demands, preference, meter: this.meter,
-      retainKey: (candidate, cosine) => this.statements?.consider(sourceIndexNativeRootKey(candidate.source),
-        this.native.queryCosine(candidate.embedding) ?? -1, candidate.embedding, candidate.source, cosine),
+      retainKey: (candidate, cosine, conditionScores) => this.statements?.consider(sourceIndexNativeRootKey(candidate.source),
+        this.native.queryCosine(candidate.embedding) ?? -1, candidate.embedding, candidate.source, conditionScores ?? cosine),
       absorbNativeBytes: bytes => { this.nativeBytes += bytes; },
       refused: refusal => { this.limited = true; this.resourceRefusals.push(refusal); }
     });

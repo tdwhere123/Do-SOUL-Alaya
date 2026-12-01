@@ -314,6 +314,36 @@ describe("statement key retention and evidence coverage", () => {
       status: "ready", reason: null, roots: 1, keys: STATEMENT_ASSOCIATION_KEYS_PER_ROOT, statements: 1
     });
   });
+
+  it("preserves verified condition witnesses against 16 same-root decoys scoring higher on both native and condition cosine", () => {
+    const demands: EvidenceDemands = {
+      status: "ready",
+      vectors: [Float32Array.of(0, 1), Float32Array.of(1, 0)],
+      conditions: [
+        condition("assistant witness", "assistant", ["anchor-x"]),
+        condition("user witness", "user", ["anchor-y"])
+      ]
+    };
+    const retained = new StatementKeyRetention(meter(), noRefusal, demands);
+    const facts: Record<string, [string | null, string[]?, string?]> = {
+      "real-witness-0": ["assistant", ["anchor-x"]],
+      "real-witness-1": ["user", ["anchor-y"]]
+    };
+    for (let i = 0; i < STATEMENT_ASSOCIATION_KEYS_PER_ROOT; i++) {
+      const id = `decoy-${i}`;
+      facts[id] = ["user", []];
+      retained.consider("a", 0.90, Float32Array.of(1, 0), key(id), [0.95, 0.95]);
+    }
+    retained.consider("a", 0.10, Float32Array.of(0, 1), auxKey("real-witness-0", 400), [0.85, 0.01]);
+    retained.consider("a", 0.05, Float32Array.of(1, 0), auxKey("real-witness-1", 500), [0.01, 0.85]);
+    const value = retained.associate(["a"], witnesses(facts))!;
+    expect(value.coverage[0]![0]).toBeCloseTo(1, 6);
+    expect(value.coverage[0]![1]).toBeCloseTo(1, 6);
+    expect(value.openings).toEqual([{ statement: 0, span: [400, 510] }]);
+    expect(retained.availability()).toEqual({
+      status: "ready", reason: null, roots: 1, keys: STATEMENT_ASSOCIATION_KEYS_PER_ROOT, statements: 2
+    });
+  });
 });
 
 describe("evidence coverage permutation of the source first five", () => {

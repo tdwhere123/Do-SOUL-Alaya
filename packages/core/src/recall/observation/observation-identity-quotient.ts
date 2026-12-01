@@ -65,14 +65,25 @@ export function sortStructuralEdges(
 
 export type BindingCanonicalizer = (key: string, value: string | undefined) => string | undefined;
 
-const IDENTITY_BINDING_KEYS = new Set(["referent", "entity", "event_instance", "activity"]);
+function allowedAliasKeys(identitySort?: ObservationIdentitySort): ReadonlySet<string> {
+  if (identitySort === undefined) return new Set(["referent", "entity"]);
+  if (identitySort.kind === "entity") return new Set(["entity", "referent"]);
+  if (identitySort.kind === "event_instance") return new Set(["event_instance", "referent"]);
+  if (identitySort.kind === "recurrence_slot" && identitySort.projection === "activity_slot") {
+    return new Set(["activity"]);
+  }
+  return new Set();
+}
 
-/** Builds a component-scoped alias canonicalizer for identity-valued binding keys. */
+/** Builds a component-scoped alias canonicalizer strictly scoped to the equality-established operand. */
 export function buildComponentAliasCanonicalizer(
-  groups: readonly (readonly GroundedObservation[])[]
+  groups: readonly (readonly GroundedObservation[])[],
+  identitySort?: ObservationIdentitySort
 ): BindingCanonicalizer {
+  const allowedKeys = allowedAliasKeys(identitySort);
+  if (allowedKeys.size === 0) return (_key, value) => value;
   const byKey = new Map<string, Map<string, string>>();
-  for (const key of IDENTITY_BINDING_KEYS) {
+  for (const key of allowedKeys) {
     const parent = new Map<string, string>();
     const find = (value: string): string => {
       if (!parent.has(value)) parent.set(value, value);
@@ -93,6 +104,11 @@ export function buildComponentAliasCanonicalizer(
     for (const group of groups) {
       let anchor: string | undefined;
       for (const obs of group) {
+        if (obs.referent_resolution === "collective_or_deictic") continue;
+        if (identitySort?.kind === "event_instance" && key === "referent"
+          && readJoinDomainValue(obs.bindings, "referent") !== readJoinDomainValue(obs.bindings, "event_instance")) {
+          continue;
+        }
         const value = readJoinDomainValue(obs.bindings, key);
         if (value === undefined) continue;
         if (anchor === undefined) {
@@ -110,7 +126,7 @@ export function buildComponentAliasCanonicalizer(
     }
   }
   return (key, value) => {
-    if (value === undefined || !IDENTITY_BINDING_KEYS.has(key)) return value;
+    if (value === undefined || !allowedKeys.has(key)) return value;
     return byKey.get(key)?.get(value) ?? value;
   };
 }

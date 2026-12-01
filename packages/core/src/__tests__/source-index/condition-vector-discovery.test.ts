@@ -218,4 +218,41 @@ describe("condition-vector candidate reachability and 16-root native head parity
     expect(invalidOut.result.vector.invalid_windows).toBeGreaterThanOrEqual(2);
     invalidSpy.mockRestore();
   });
+
+  it("completes cleanly across multi-page (>128) statement scans and preserves Page 2 invalid_vectors over Page 1 page_limit", () => {
+    const { env, repository, conditions, preparedEvidence, queryVector } = setupOutsidePoolFixture(4, 140);
+    const demands = bindEvidenceDemands(conditions, preparedEvidence, queryVector, "derived");
+    expect(demands.status).toBe("ready");
+    const allowance = { max_attempts: 128, max_roots: 16, max_vector_windows: 512 };
+    const cap = repository.quoteQueryCapacity(WORKSPACE, allowance);
+    const base = { workspace_id: WORKSPACE, navigation_text: "queryneedle", vector: queryVector, allowance };
+    const budget = SourceIndexAcquisition.quoteAllowanceBudget(base, cap);
+    const acquisition = new SourceIndexAcquisition(repository, fieldSha256);
+
+    const cleanOut = env.database.connection.transaction(() =>
+      acquisition.nominateWithWitness({ ...base, budget }, admitScope, "original", undefined, demands)
+    )();
+    expect(cleanOut.result.completion).toBe("complete");
+    expect(cleanOut.result.vector.completion).toBe("complete");
+    expect(cleanOut.result.vector.reason).toBeNull();
+
+    const relOrig = repository.readStatementRelationVectorCandidates.bind(repository);
+    let pageCalls = 0;
+    const page2InvalidSpy = vi.spyOn(repository, "readStatementRelationVectorCandidates").mockImplementation((ws, cur, limit, budgetArg, qt) => {
+      const page = relOrig(ws, cur, limit, budgetArg, qt);
+      pageCalls++;
+      if (pageCalls === 2) {
+        return { ...page, completion: "partial", reason: "invalid_vectors", invalid: page.invalid + 1 };
+      }
+      return page;
+    });
+    const invalidPage2Out = env.database.connection.transaction(() =>
+      acquisition.nominateWithWitness({ ...base, budget }, admitScope, "original", undefined, demands)
+    )();
+    expect(pageCalls).toBe(2);
+    expect(invalidPage2Out.result.completion).toBe("partial");
+    expect(invalidPage2Out.result.vector.completion).toBe("partial");
+    expect(invalidPage2Out.result.vector.reason).toBe("invalid_vectors");
+    page2InvalidSpy.mockRestore();
+  });
 });

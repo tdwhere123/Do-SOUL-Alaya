@@ -436,4 +436,60 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
       start_byte: 24_000, end_byte: 24_200, text: "w".repeat(200), content_complete: false
     }]);
   });
+
+  it("scopes alias canonicalization under entity identity_sort so distinct event_instance visits do not falsely join", () => {
+    const digest = `sha256:${"f".repeat(64)}`;
+    const text1 = "First visit to the art cube happened on June 1.";
+    const text2 = "Second visit to the art cube happened on June 10.";
+    const span1 = makeSpan("sp_4444444444444444_S1", "root-v1", digest, text1);
+    const span2 = makeSpan("sp_5555555555555555_S1", "root-v2", digest, text2);
+    const contract: TaskContract = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      mode: "select",
+      contract: {
+        objective: { kind: "open_qa" },
+        identity_sort: { kind: "entity" },
+        subject_requirement: "attributed_match",
+        allowed_realization_states: ["realized_current", "realized_historical"],
+        premise_goals: [
+          { goal_id: "g1", join_vars: ["event_instance"], predicate: "first visit" },
+          { goal_id: "g2", join_vars: ["event_instance"], predicate: "second visit" }
+        ]
+      }
+    }), { queryText: "Did both events happen on the same visit to the art cube?" }).contract;
+    const obs1: GroundedObservation = {
+      ...makeEndpointObs({
+        id: "obs-v1", span: span1, startIso: "2023-06-01T00:00:00.000Z", endIso: "2023-06-01T23:59:59.999Z",
+        goalId: "g1", actor: "caller", canonicalKey: "art-cube"
+      }),
+      task_revision: contract.task_revision,
+      bindings: { actor: "caller", referent: "art-cube", entity: "art-cube", event_instance: "visit-1" }
+    };
+    const obs2: GroundedObservation = {
+      ...makeEndpointObs({
+        id: "obs-v2", span: span2, startIso: "2023-06-10T00:00:00.000Z", endIso: "2023-06-10T23:59:59.999Z",
+        goalId: "g2", actor: "caller", canonicalKey: "the-art-cube"
+      }),
+      task_revision: contract.task_revision,
+      bindings: { actor: "caller", referent: "the-art-cube", entity: "the-art-cube", event_instance: "visit-2" }
+    };
+    const reduction = reduceTaskEvidence({
+      contract,
+      observations: [obs1, obs2],
+      equality_edges: [{
+        edge_id: "eq-venue",
+        left_observation_id: "obs-v1",
+        right_observation_id: "obs-v2",
+        epistemic_status: "structural_exact",
+        supporting_spans: [span1, span2]
+      }],
+      difference_edges: [],
+      guard_constraints: [],
+      delivered_intervals: [
+        { workspace_id: "ws-1", root_id: "root-v1", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span1.abs_end },
+        { workspace_id: "ws-1", root_id: "root-v2", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span2.abs_end }
+      ]
+    });
+    expect(reduction.evidence_synthesis.relational_join?.joined_bindings).toEqual([]);
+    expect(reduction.operand_gaps.some((gap) => gap.kind === "missing_join_counterpart")).toBe(true);
+  });
 });

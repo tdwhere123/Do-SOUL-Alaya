@@ -170,4 +170,69 @@ describe("question-time native ordinary boundary", () => {
     }))();
     expect(nom.result?.nominations.map(r => r.source.source_id)).toContain("unseen-dog-root");
   });
+
+  it("pre-prepares underscored join bindings matching Core counterpart bridge_recall normalization", async () => {
+    const { CallerTaskEvidenceRequestSchema } = await import("@do-soul/alaya-protocol");
+    const { bindCallerTaskEvidence, planTaskObservations, reduceTaskEvidence } = await import("@do-soul/alaya-core");
+    const { extractInitialBridgeQueries } = await import("../../../runtime/recall/recall-read-worker-client.js");
+    const digest = `sha256:${"a".repeat(64)}`;
+    const text1 = "I picked up an art cube at the market.";
+    const text2 = "Then I donated the art cube to the studio.";
+    const makeSpan = (spanId: string, rootId: string, text: string) => {
+      const bytes = Buffer.byteLength(text, "utf8");
+      return {
+        span_id: spanId, workspace_id: WORKSPACE, root_id: rootId, source_version: "v1", content_digest: digest,
+        exposure_start_byte: 0, exposure_end_byte: bytes, rel_start: 0, rel_end: bytes, abs_start: 0, abs_end: bytes,
+        kind: "sentence" as const, text
+      };
+    };
+    const span1 = makeSpan("sp_1111111111111111_S1", "r-art-1", text1);
+    const span2 = makeSpan("sp_2222222222222222_S1", "r-art-2", text2);
+    const bound = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      mode: "select",
+      max_observation_steps: 4,
+      contract: {
+        objective: { kind: "open_qa" },
+        identity_sort: { kind: "entity" },
+        subject_requirement: "attributed_match",
+        allowed_realization_states: ["realized_current", "realized_historical"],
+        premise_goals: [
+          { goal_id: "g1", join_vars: ["referent"], predicate: "picked up" },
+          { goal_id: "g2", join_vars: ["referent"], predicate: "donated" }
+        ]
+      }
+    }), { queryText: "What happened to the art cube?" });
+    const makeObs = (id: string, span: ReturnType<typeof makeSpan>, goalId: string) => ({
+      observation_id: id, task_revision: bound.contract.task_revision, workspace_id: WORKSPACE,
+      root_id: span.root_id, source_version: "v1", content_digest: digest, mention_span: span, supporting_spans: [],
+      verbatim_text: span.text, observation_kind: "instance_mention" as const, canonical_key: "art_cube",
+      compatibility_keys: [], subject_match: "true" as const, category_match: "true" as const,
+      realization_state: "realized_historical" as const, temporal_reading: { kind: "undated" as const },
+      bindings: { actor: "caller", referent: "art_cube", entity: "art_cube" },
+      goal_ids: [goalId], support_role: "direct" as const, referent_resolution: "named_grounded" as const,
+      read_target: { kind: "pinned_source" as const, workspace_id: WORKSPACE, root_id: span.root_id, source_version: "v1", content_digest: digest }
+    });
+    const obs1 = makeObs("obs-1", span1, "g1");
+    const obs2 = makeObs("obs-2", span2, "g2");
+    const queries = extractInitialBridgeQueries({
+      task_evidence: { ...bound, observations: [obs1, obs2] },
+      budget: { schema_version: 1, work_units: 200_000, memory_bytes: 2_000_000, page_budget: 4, finalization_reserve: 500, min_envelope: 2 }
+    });
+    const exp1 = {
+      workspace_id: WORKSPACE, root_id: span1.root_id, source_version: "v1", content_digest: digest,
+      start_byte: span1.abs_start, end_byte: span1.abs_end, text: span1.text
+    };
+    const coreReduction = reduceTaskEvidence({
+      contract: bound.contract, observations: [obs1], exposures: [exp1],
+      delivered_intervals: [{ workspace_id: WORKSPACE, root_id: span1.root_id, source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span1.abs_end }]
+    });
+    const corePlan = planTaskObservations({
+      contract: bound.contract, reduction: coreReduction, observations: [obs1], exposures: [exp1], allow_open_scope_bridge: true
+    });
+    const coreBridgeQueries = corePlan.gaps
+      .flatMap(g => (g.legal_action.kind === "bridge_recall" ? [g.legal_action.bridge_tokens.join(" ")] : []));
+    expect(coreBridgeQueries).toContain("art cube donated");
+    expect(queries).toContain("art cube donated");
+    expect(queries.some(q => q.includes("art_cube"))).toBe(false);
+  });
 });

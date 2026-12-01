@@ -5,7 +5,7 @@ import {
   type SourceIndexVectorRead, type SourceSemanticResourceBudget
 } from "@do-soul/alaya-protocol";
 import { rankOverflowVectorCandidates, recordOverflowVectorCandidate, type ScoredVectorRoot } from "./question-time-preference.js";
-import { maxConditionKeyCosine, type EvidenceDemands } from "./statement-association.js";
+import { conditionKeyCosines, type EvidenceDemands } from "./statement-association.js";
 
 type StatementVectorCursor = Readonly<{ binding: SourceIndexVectorBinding; after_root_key: string }>;
 type StatementVectorCandidate = SourceIndexVectorCandidate & Readonly<{ keyEmbedding?: Float32Array }>;
@@ -35,7 +35,7 @@ type DiscoveryInput = Readonly<{
   demands: Extract<EvidenceDemands, { status: "ready" }>;
   preference?: QuestionTimePreference;
   meter: SourceSemanticResourceLedger;
-  retainKey: (candidate: SourceIndexVectorCandidate, cosine: number) => void;
+  retainKey: (candidate: SourceIndexVectorCandidate, cosine: number, conditionScores?: readonly number[]) => void;
   absorbNativeBytes: (bytes: number) => void;
   refused: (refusal: SourceIndexAcquisitionResult["resource_refusals"][number]) => void;
 }>;
@@ -44,9 +44,39 @@ type DiscoveryScanState = {
   remaining: number;
   inspected: number;
   invalid: number;
-  partialReason: SourceIndexVectorRead["reason"];
+  partialFault: SourceIndexVectorRead["reason"];
   unavailableReason: SourceIndexVectorRead["reason"];
+  windowLimited: boolean;
 };
+
+const UNAVAILABLE_PRECEDENCE = new Map<string, number>([
+  ["active_generation_changed", 3],
+  ["selected_profile_mismatch", 2],
+  ["statement_vector_query_failed", 1]
+]);
+const PARTIAL_FAULT_PRECEDENCE = new Map<string, number>([
+  ["invalid_vectors", 3],
+  ["read_budget", 2],
+  ["scoring_budget", 1]
+]);
+
+function recordFault(
+  state: DiscoveryScanState,
+  kind: "unavailable" | "partial",
+  reason: NonNullable<SourceIndexVectorRead["reason"]>
+): void {
+  const table = kind === "unavailable" ? UNAVAILABLE_PRECEDENCE : PARTIAL_FAULT_PRECEDENCE;
+  const rank = (value: SourceIndexVectorRead["reason"]) => (value === null ? -1 : table.get(value) ?? 0);
+  if (kind === "unavailable") {
+    if (state.unavailableReason === null || rank(reason) > rank(state.unavailableReason)) {
+      state.unavailableReason = reason;
+    }
+    return;
+  }
+  if (state.partialFault === null || rank(reason) > rank(state.partialFault)) {
+    state.partialFault = reason;
+  }
+}
 
 /** Supplemental navigation within the same snapshot and budget. Each scan shares one window
  * allowance across relation and key lanes and preserves completion/invalid outcome accounting. */
@@ -57,8 +87,9 @@ export function discoverConditionVectors(input: DiscoveryInput): ConditionVector
     remaining: input.query.allowance.max_vector_windows,
     inspected: 0,
     invalid: 0,
-    partialReason: null,
-    unavailableReason: null
+    partialFault: null,
+    unavailableReason: null,
+    windowLimited: false
   };
   let binding: SourceIndexVectorBinding | undefined;
   let ranAnyLane = false;
@@ -66,7 +97,7 @@ export function discoverConditionVectors(input: DiscoveryInput): ConditionVector
     [repository.readStatementKeyVectorCandidates, true]] as const) {
     if (reader === undefined) continue;
     if (state.remaining <= 0) {
-      state.partialReason ??= "window_limit";
+      state.windowLimited = true;
       break;
     }
     ranAnyLane = true;
@@ -91,16 +122,17 @@ export function discoverConditionVectors(input: DiscoveryInput): ConditionVector
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       input.refused({ stage: "vector", phase: error.phase });
-      state.partialReason ??= "scoring_budget";
+      recordFault(state, "partial", "scoring_budget");
     } finally {
       meter.charge(scanMeter.spentWork, scanMeter.spentBytes, "statement vector discovery");
     }
   }
   const outcome = (): Pick<ConditionVectorDiscovery, "completion" | "reason"> => {
     if (state.unavailableReason !== null) return { completion: "unavailable", reason: state.unavailableReason };
-    if (state.partialReason !== null || state.invalid > 0) {
-      return { completion: "partial", reason: state.partialReason ?? "invalid_vectors" };
+    if (state.partialFault !== null || state.invalid > 0) {
+      return { completion: "partial", reason: state.partialFault ?? "invalid_vectors" };
     }
+    if (state.windowLimited) return { completion: "partial", reason: "window_limit" };
     return ranAnyLane ? { completion: "complete", reason: null } : { completion: "not_run", reason: null };
   };
   if (binding === undefined || best.size === 0) {
@@ -116,12 +148,12 @@ export function discoverConditionVectors(input: DiscoveryInput): ConditionVector
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     input.refused({ stage: "vector", phase: error.phase });
+    recordFault(state, "partial", "scoring_budget");
     return {
       candidates: [],
       inspected_windows: state.inspected,
       invalid_windows: state.invalid,
-      completion: "partial",
-      reason: state.partialReason ?? state.unavailableReason ?? "scoring_budget"
+      ...outcome()
     };
   }
 }
@@ -180,41 +212,54 @@ function scanStatementVectors(input: DiscoveryInput, reader: ReadStatementVector
     state.inspected += page.inspected;
     state.invalid += page.invalid;
     if (page.completion === "unavailable") {
-      state.unavailableReason ??= page.reason ?? "statement_vector_query_failed";
+      recordFault(state, "unavailable", page.reason ?? "statement_vector_query_failed");
     } else if (page.completion === "partial") {
-      state.partialReason ??= page.reason ?? (page.invalid > 0 ? "invalid_vectors" : "statement_vector_page_limit");
+      if (page.reason === "window_limit") {
+        state.windowLimited = true;
+      } else if (page.reason !== "statement_vector_page_limit") {
+        recordFault(state, "partial", page.reason ?? (page.invalid > 0 ? "invalid_vectors" : "read_budget"));
+      }
     }
     if (page.reason === "active_generation_changed") {
-      state.unavailableReason ??= "active_generation_changed";
+      recordFault(state, "unavailable", "active_generation_changed");
       return "changed";
     }
     if (!("binding" in page.state)) return binding;
     const current = page.state.binding;
     if (binding !== undefined && canonicalJson(binding) !== canonicalJson(current)) {
-      state.unavailableReason ??= "active_generation_changed";
+      recordFault(state, "unavailable", "active_generation_changed");
       return "changed";
     }
     if (profileId !== undefined && current.profile_id !== profileId
       || demands.vectors.some(vector => vector.length !== current.dimensions)) {
-      state.unavailableReason ??= "selected_profile_mismatch";
+      recordFault(state, "unavailable", "selected_profile_mismatch");
       return binding;
     }
     binding = current;
     for (const candidate of page.candidates) {
-      const cosine = maxConditionKeyCosine(candidate.embedding, demands.vectors, meter);
+      const relScores = conditionKeyCosines(candidate.embedding, demands.vectors, meter);
       const keyEmbedding = candidate.keyEmbedding;
-      const keyCosine = keyEmbedding !== undefined ? maxConditionKeyCosine(keyEmbedding, demands.vectors, meter) : -Infinity;
-      const bestCosine = Math.max(cosine, keyCosine);
+      const keyScores = keyEmbedding !== undefined ? conditionKeyCosines(keyEmbedding, demands.vectors, meter) : undefined;
+      const conditionScores = keyScores === undefined
+        ? relScores
+        : relScores.map((rel, index) => Math.max(rel, keyScores[index]!));
+      let bestCosine = -Infinity;
+      for (const score of conditionScores) if (score > bestCosine) bestCosine = score;
       const key = sourceIndexNativeRootKey(candidate.source);
       if (bestCosine > 0) recordOverflowVectorCandidate(best, key, candidate, bestCosine, meter);
       if (keyEmbedding !== undefined) {
-        input.retainKey({ ...candidate, embedding: keyEmbedding }, bestCosine);
+        input.retainKey({ ...candidate, embedding: keyEmbedding }, bestCosine, conditionScores);
       } else if (keyLane) {
-        input.retainKey(candidate, cosine);
+        input.retainKey(candidate, bestCosine, relScores);
       }
     }
-    if (page.reason !== "statement_vector_page_limit" || page.inspected === 0
-      || page.cursor === null || page.cursor.after_root_key === cursor?.after_root_key) break;
+    const hasMorePages = page.reason === "statement_vector_page_limit" && page.inspected > 0
+      && page.cursor !== null && page.cursor.after_root_key !== cursor?.after_root_key;
+    if (!hasMorePages) break;
+    if (state.remaining <= 0) {
+      state.windowLimited = true;
+      break;
+    }
     cursor = page.cursor;
   }
   return binding;

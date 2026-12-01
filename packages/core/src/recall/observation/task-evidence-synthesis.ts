@@ -223,7 +223,8 @@ function summarizeComponents(
     surviving.push({ index, evaluation, viable, confirmed, representative });
   });
   const canonicalize: BindingCanonicalizer = buildComponentAliasCanonicalizer(
-    partitionObservationsByEquality(observations.filter((obs) => qualifications.get(obs) !== "false"), aliasEqEdges)
+    partitionObservationsByEquality(observations.filter((obs) => qualifications.get(obs) !== "false"), aliasEqEdges),
+    contract.identity_sort
   );
   const goals = contract.premise_goals ?? [];
   for (const { index, evaluation, viable, confirmed, representative } of surviving) {
