@@ -525,7 +525,7 @@ describe("observation action safety invariants", () => {
       source_version: "v1", content_digest: DIG_C, evidence_object_id: null
     });
     const reserve2 = framingReserve(2);
-    const totalTightWork = reserve2 + 18;
+    const totalTightWork = reserve2 + 23;
     const sourceRootCalls: string[] = [];
     const partialCost = new RequestCostLedger();
     const partialLoopReq = makeLoopReq({
@@ -534,7 +534,7 @@ describe("observation action safety invariants", () => {
         acquisition_resources: { work: 1, memory_bytes: 64, native_bytes: 64, sql_internal_work: "unknown" }
       }),
       sourceRoot: (req) => {
-        if ((req.workLimit ?? 0) < 10) {
+        if ((req.workLimit ?? 0) < 15) {
           return { row: null, unavailable: false, resourceLimited: true, rowsRead: 0, nativeWork: 0, bytesRead: 0 };
         }
         sourceRootCalls.push(req.rootId);
@@ -1649,6 +1649,22 @@ describe("observation action safety invariants", () => {
     expect(repacked.spentWork).toBeGreaterThan(1);
     expect(repacked.spentWork).toBeLessThanOrEqual(22);
 
+    // Remaining work covers evaluatePack + 1 unit (past the legacy charge(1) gate) but falls short of assemblyWork + verifyWork:
+    // fallback refuses to run fitCandidate and preserves the incumbent cleanly.
+    const partialFitBudget = 10 + (repacked.spentWork - 4);
+    const partialFitReq = { ...reqInput, budget: { ...reqInput.budget, work_units: partialFitBudget } } as unknown as ConditionalFieldRecallRequest;
+    let partialFitCalls = 0;
+    const refusedInsufficientFit = repackWithAcquiredCandidates({
+      input: partialFitReq, baseTask: partialFitReq.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool, incumbentRoots: ["root-inc-a"], budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+      nonSourceEntries: pool.nonSourceEntries, cost: new RequestCostLedger(), finalizationReserve: 10,
+      addedRootIds: ["root-inc-b"], newlyCoveredBytes: textB.length, trialAcquiredRootIds: new Set(["root-inc-b"]),
+      fitCandidate: () => { partialFitCalls += 1; return true; }
+    });
+    expect(partialFitCalls).toBe(0);
+    expect(refusedInsufficientFit.retainIncumbentBackup).toBe(true);
+    expect(refusedInsufficientFit.selectedRootIds).toEqual(["root-inc-a"]);
+
     const costTightWire = new RequestCostLedger();
     const fitLengths: number[] = [];
     const tightReq = { ...meteredReq, delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 12_000 } } as unknown as ConditionalFieldRecallRequest;
@@ -2134,7 +2150,7 @@ describe("observation action safety invariants", () => {
     const trimAdded = trimObs.map((r) => r.exp.root_id);
     const trimReq = {
       ...reqInput,
-      budget: { ...reqInput.budget, work_units: 34 },
+      budget: { ...reqInput.budget, work_units: 150 },
       task_evidence: { mode: "select" as const, contract, observations: trimObs.map((r) => r.obs), max_observation_steps: 1 }
     } as unknown as ConditionalFieldRecallRequest;
     const probeTrim = repackWithAcquiredCandidates({

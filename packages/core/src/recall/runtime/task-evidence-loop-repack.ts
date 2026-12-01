@@ -48,21 +48,14 @@ import {
 type RepackCandidateAssembly = ReturnType<typeof assembleCandidateIndex>;
 
 type RepackWithAcquiredParams = Readonly<{
-  input: ConditionalFieldRecallRequest;
-  baseTask: RecallTaskEvidenceContext;
-  originIndex: InformationIndex;
-  baseIndex: InformationIndex;
+  input: ConditionalFieldRecallRequest; baseTask: RecallTaskEvidenceContext;
+  originIndex: InformationIndex; baseIndex: InformationIndex;
   baseEnrichment?: Readonly<Record<string, PassageItemEnrichment>>;
   pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>;
-  incumbentRoots: readonly string[];
-  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>;
-  nonSourceEntries: readonly IndexEntry[];
-  cost: RequestCostLedger;
-  finalizationReserve: number;
-  manifestPins?: readonly ScopeInventoryPin[];
-  addedRootIds: readonly string[];
-  newlyCoveredBytes: number;
-  trialAcquiredRootIds: ReadonlySet<string>;
+  incumbentRoots: readonly string[]; budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>;
+  nonSourceEntries: readonly IndexEntry[]; cost: RequestCostLedger;
+  finalizationReserve: number; manifestPins?: readonly ScopeInventoryPin[];
+  addedRootIds: readonly string[]; newlyCoveredBytes: number; trialAcquiredRootIds: ReadonlySet<string>;
   fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], extraWorkOverride?: number) => boolean;
 }>;
 
@@ -98,7 +91,8 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   const remainingWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, finalizationReserve)));
   const obsCount = baseTask.observations.length;
   const singleEvalWork = obsCount + (baseTask.equality_edges?.length ?? 0) + (baseTask.difference_edges?.length ?? 0) + (baseTask.guard_constraints?.length ?? 0) + 1 + 2 * Math.min(32, obsCount * obsCount);
-  const fallbackReserve = addedRootIds.length > 0 ? Math.min(128, Math.max(8, 3 * singleEvalWork + 12)) : 0;
+  const wireFitAllowance = Math.max(2, 2 * maxSourceSlots + 1);
+  const fallbackReserve = addedRootIds.length > 0 ? Math.min(256, Math.max(8, 3 * (singleEvalWork + wireFitAllowance) + 12)) : 0;
   const selectorWork = addedRootIds.length > 0
     ? (remainingWork >= fallbackReserve + 2 ? Math.min(4_000, remainingWork - fallbackReserve) : 0)
     : (remainingWork >= 2 ? Math.min(4_000, remainingWork) : 0);
@@ -246,9 +240,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
     ...(baseTask.guard_constraints === undefined ? {} : { guard_constraints: baseTask.guard_constraints }),
     ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate })
   };
-  const fallbackMeter = new SourceSemanticResourceLedger({
-    work_units: initialWork, memory_bytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes))
-  });
+  const fallbackMeter = new SourceSemanticResourceLedger({ work_units: initialWork, memory_bytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes)) });
   let syncedWork = 0;
   const syncFallbackWork = (): void => {
     const delta = Math.max(0, fallbackMeter.spentWork - syncedWork);
@@ -258,7 +250,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
     syncedWork += delta;
   };
   const obsCount = baseTask.observations.length;
-  const singleTrialWork = obsCount + (baseTask.equality_edges?.length ?? 0) + (baseTask.difference_edges?.length ?? 0) + (baseTask.guard_constraints?.length ?? 0) + 2 + 2 * Math.min(32, obsCount * obsCount);
+  const singleTrialWork = obsCount + (baseTask.equality_edges?.length ?? 0) + (baseTask.difference_edges?.length ?? 0) + (baseTask.guard_constraints?.length ?? 0) + 1 + 2 * Math.min(32, obsCount * obsCount) + Math.max(2, 2 * Math.max(1, maxSourceSlots) + 1);
   try {
     const incumbentSlots = selectedRootIds.length > 0 ? selectedSlotByRoot : captureBaseIndexSlots(baseIndex, pool, baseEnrichment);
     const incumbentCands = buildPackCandidatesForEvaluation(baseIncumbentRoots, incumbentSlots, pool, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins);
@@ -277,9 +269,17 @@ function tryIncrementalRepackFallback(params: Readonly<{
         const trialCands = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins);
         const trialScore = evaluatePack(trialCands, taskContext, undefined, fallbackMeter);
         if (trialScore === null || (incumbentScore !== null && isStrictlyBetter(incumbentScore, trialScore, true, baseTask.contract.objective))) continue;
-        fallbackMeter.charge(1, 0, "repack fallback fitCandidate");
-        syncFallbackWork();
+        const assemblyWork = Math.max(1, trialCands.length);
+        const verifyWork = Math.max(1, trialRoots.length + 1);
+        if (fallbackMeter.work < assemblyWork + verifyWork) {
+          if (fallbackMeter.work > 0) fallbackMeter.charge(fallbackMeter.work, 0, "repack fallback fit exhausted");
+          syncFallbackWork();
+          continue;
+        }
+        fallbackMeter.charge(assemblyWork, 0, "repack fallback candidate assembly");
         const trial = assembleCandidateIndex(originIndex, baseIndex, pool, trialRoots, nonSourceEntries, slotMap);
+        fallbackMeter.charge(verifyWork, 0, "repack fallback receipt verification");
+        syncFallbackWork();
         let fits = false;
         try { fits = fitCandidate(trial, trialRoots, 0); } catch { fits = false; }
         if (fits) {
@@ -287,20 +287,14 @@ function tryIncrementalRepackFallback(params: Readonly<{
           const upperBoundU = Math.max(lowerBoundL, Math.trunc(selection?.anytime_bounds?.upper_bound_U ?? computeFallbackInterruptedUb(trialCands, maxSourceSlots, taskContext)));
           const prevF = selection?.anytime_bounds?.frontier_summary;
           return {
+            extraWork: syncedWork,
             accepted: {
               selectedRootIds: trialRoots, assembled: trial, retainIncumbentBackup: false,
               diagnostics: {
-                anytime_bounds: {
-                  lower_bound_L: lowerBoundL, upper_bound_U: upperBoundU, stop_reason: "budget_interrupted" as const, encoder_fit_verified: true,
-                  frontier_summary: {
-                    unsplit_nodes: prevF?.unsplit_nodes ?? Math.max(1, pool.byRoot.size), pruned_by_upper_bound: prevF?.pruned_by_upper_bound ?? 0,
-                    pruned_by_shared_dominance: prevF?.pruned_by_shared_dominance ?? 0, max_frontier_ub: upperBoundU
-                  }
-                },
-                candidate_count: pool.byRoot.size, selected_roots: trialRoots, select_ms: Math.max(0, performance.now() - startedAt)
+                candidate_count: pool.byRoot.size, selected_roots: trialRoots, select_ms: Math.max(0, performance.now() - startedAt),
+                anytime_bounds: { lower_bound_L: lowerBoundL, upper_bound_U: upperBoundU, stop_reason: "budget_interrupted" as const, encoder_fit_verified: true, frontier_summary: { unsplit_nodes: prevF?.unsplit_nodes ?? Math.max(1, pool.byRoot.size), pruned_by_upper_bound: prevF?.pruned_by_upper_bound ?? 0, pruned_by_shared_dominance: prevF?.pruned_by_shared_dominance ?? 0, max_frontier_ub: upperBoundU } }
               }
-            },
-            extraWork: syncedWork
+            }
           };
         }
       }

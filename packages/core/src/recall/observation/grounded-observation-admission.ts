@@ -16,9 +16,11 @@ import {
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
+import { isFuzzyMultiDayRelativeWitness, temporalWitnessSupportsInterval } from "./temporal-witness-grounding.js";
 
 const NUMERIC_LITERAL_RE = /[-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?/gu;
 const MIDNIGHT_UTC_RE = /T00:00:00(?:\.0+)?Z$/u;
+const PRECEDING_QUANTIFIER_RE = /^\s*(?:x\s*|of\s+(?:the\s+|my\s+)?)?$/iu;
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
@@ -76,12 +78,18 @@ function admitObservationWithVerifiedCatalog(
   const mentionSpan = spanMap.get(candidate.mention_span_id)!;
   const supporting = resolveSupportingSpans(candidate, spanMap);
   if ("reason" in supporting) return supporting;
-  const operandFailure = verifyMeasureAndValueQuote(candidate, [mentionSpan, ...supporting.spans], options);
+  const operandFailure = verifyMeasureAndValueQuote(candidate, [mentionSpan, ...supporting.spans], spanMap, options);
   if (operandFailure !== null) return operandFailure;
-  const temporal = resolveTemporalReading(candidate, spanMap, mentionSpan, options);
+  const temporal = resolveTemporalReading(candidate, spanMap, mentionSpan, exposure.recorded_at, options);
   if ("reason" in temporal) return temporal;
 
-  const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, exposure.recorded_at, temporal.reading, options);
+  const effectiveAtIso = resolveEffectiveAtIso(
+    candidate.effective_at_iso,
+    exposure.recorded_at,
+    temporal.reading,
+    candidate.temporal_reading.kind === "interval" ? candidate.temporal_reading.caller_time_quote : undefined,
+    options
+  );
   const observation = GroundedObservationSchema.parse({
     observation_id: candidate.observation_id, workspace_id: exposure.workspace_id,
     root_id: exposure.root_id, source_version: exposure.source_version, content_digest: exposure.content_digest,
@@ -156,36 +164,57 @@ function resolveSupportingSpans(
 }
 
 type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
-type QuoteSpanMatch = Readonly<{ spanTokens: readonly NumericSpanToken[]; quoteCodeStart: number; quoteCodeEnd: number }>;
+type QuoteCodeRange = Readonly<{ start: number; end: number; spanTokens: readonly NumericSpanToken[] }>;
+type QuoteSpanMatch = Readonly<{ spanText: string; spanTokens: readonly NumericSpanToken[]; quoteCodeStart: number; quoteCodeEnd: number }>;
+
+function exactNumericMatch(tokValue: number, targetVal: number): boolean {
+  if (targetVal === 0 || tokValue === 0) return tokValue === 0 && targetVal === 0;
+  if (Math.sign(tokValue) !== Math.sign(targetVal)) return false;
+  return Math.abs(tokValue - targetVal) <= 1e-12 * Math.max(Math.abs(tokValue), Math.abs(targetVal));
+}
 
 function extractCompleteNumericTokens(text: string): NumericSpanToken[] {
   const out: NumericSpanToken[] = [];
   for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
-    const start = match.index;
-    const end = start + match[0].length;
-    if (start > 0 && (/[\p{Nd}A-Za-z_]/u.test(text[start - 1]!) || text[start - 1] === ".")) continue;
-    if (end < text.length && (/[\p{Nd}A-Za-z_]/u.test(text[end]!) || (text[end] === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)))) continue;
-    const value = Number(match[0].replace(/,/gu, ""));
+    let start = match.index;
+    let raw = match[0];
+    const end = start + raw.length;
+    if ((raw.startsWith("-") || raw.startsWith("+")) && start > 0 && /[\p{Nd}\p{L})]/u.test(text[start - 1]!)) {
+      start += 1;
+      raw = raw.slice(1);
+    }
+    if (start > 0 && (/[\p{Nd}\p{L}_]/u.test(text[start - 1]!) || text[start - 1] === ".")) continue;
+    const tail = text.slice(end);
+    if (end < text.length && (/[\p{Nd}_]/u.test(text[end]!) || (text[end] === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)) || /^\p{L}+[\p{Nd}_]/u.test(tail))) continue;
+    const value = Number(raw.replace(/,/gu, ""));
     if (Number.isFinite(value)) out.push({ start, end, value });
   }
   return out;
+}
+
+function findUnsplitQuoteCodeRanges(span: IssuedSpanEntry, quote: string): QuoteCodeRange[] {
+  const occs = findUtf8QuoteByteOccurrences(span, quote);
+  if (occs.length === 0) return [];
+  const spanBytes = Buffer.from(span.text, "utf8");
+  const spanTokens = extractCompleteNumericTokens(span.text);
+  const ranges: QuoteCodeRange[] = [];
+  for (const occ of occs) {
+    const relByteStart = occ.relStart - span.rel_start;
+    const relByteEnd = occ.relEnd - span.rel_start;
+    const start = spanBytes.subarray(0, relByteStart).toString("utf8").length;
+    const end = start + spanBytes.subarray(relByteStart, relByteEnd).toString("utf8").length;
+    const splitsToken = spanTokens.some((tok) => tok.start < end && tok.end > start && !(tok.start >= start && tok.end <= end));
+    if (!splitsToken) ranges.push({ start, end, spanTokens });
+  }
+  return ranges;
 }
 
 function collectValidValueQuoteMatches(groundedSpans: readonly IssuedSpanEntry[], valueQuote: string): QuoteSpanMatch[] {
   if (valueQuote.trim().length === 0) return [];
   const matches: QuoteSpanMatch[] = [];
   for (const span of groundedSpans) {
-    const occs = findUtf8QuoteByteOccurrences(span, valueQuote);
-    if (occs.length === 0) continue;
-    const spanBytes = Buffer.from(span.text, "utf8");
-    const spanTokens = extractCompleteNumericTokens(span.text);
-    for (const occ of occs) {
-      const relByteStart = occ.relStart - span.rel_start;
-      const relByteEnd = occ.relEnd - span.rel_start;
-      const quoteCodeStart = spanBytes.subarray(0, relByteStart).toString("utf8").length;
-      const quoteCodeEnd = quoteCodeStart + spanBytes.subarray(relByteStart, relByteEnd).toString("utf8").length;
-      const splitsToken = spanTokens.some((tok) => tok.start < quoteCodeEnd && tok.end > quoteCodeStart && !(tok.start >= quoteCodeStart && tok.end <= quoteCodeEnd));
-      if (!splitsToken) matches.push({ spanTokens, quoteCodeStart, quoteCodeEnd });
+    for (const r of findUnsplitQuoteCodeRanges(span, valueQuote)) {
+      matches.push({ spanText: span.text, spanTokens: r.spanTokens, quoteCodeStart: r.start, quoteCodeEnd: r.end });
     }
   }
   return matches;
@@ -194,6 +223,7 @@ function collectValidValueQuoteMatches(groundedSpans: readonly IssuedSpanEntry[]
 function verifyMeasureAndValueQuote(
   candidate: GroundedObservationInput,
   groundedSpans: readonly IssuedSpanEntry[],
+  spanMap: ReadonlyMap<string, IssuedSpanEntry>,
   options?: ObservationAdmissionOptions
 ): (ObservationAdmissionResult & { status: "rejected" }) | null {
   const quoteMatches = candidate.value_quote === undefined ? undefined : collectValidValueQuoteMatches(groundedSpans, candidate.value_quote);
@@ -203,16 +233,37 @@ function verifyMeasureAndValueQuote(
   if (candidate.measure === undefined || (options?.verify_proposal_operands !== true && candidate.value_quote === undefined)) return null;
   const targetVal = candidate.measure.value;
   if (candidate.measure.basis === "singular_instance" && targetVal === 1) {
+    let excludedTimeSpanId: string | undefined;
+    let excludedRanges: readonly QuoteCodeRange[] = [];
+    if (candidate.temporal_reading.kind === "interval" && candidate.temporal_reading.caller_time_quote !== undefined) {
+      const timeSpan = spanMap.get(candidate.temporal_reading.time_span_id);
+      if (timeSpan !== undefined) {
+        excludedTimeSpanId = timeSpan.span_id;
+        excludedRanges = findUnsplitQuoteCodeRanges(timeSpan, candidate.temporal_reading.caller_time_quote);
+      }
+    }
+    const nonTimeTokens = groundedSpans.flatMap((s) =>
+      extractCompleteNumericTokens(s.text).filter(
+        (t) => s.span_id !== excludedTimeSpanId || !excludedRanges.some((r) => t.start >= r.start && t.end <= r.end)
+      )
+    );
+    if (nonTimeTokens.length > 0 && !nonTimeTokens.some((t) => exactNumericMatch(t.value, 1))) {
+      return reject(candidate.observation_id, "ungrounded_measure_operand", "singular_instance measure contradicted by non-temporal span numerals");
+    }
     if (quoteMatches === undefined) return null;
     const singularOk = quoteMatches.some((m) => {
       const contained = m.spanTokens.filter((t) => t.start >= m.quoteCodeStart && t.end <= m.quoteCodeEnd);
-      return contained.length === 0 || contained.some((t) => Math.abs(t.value - 1) <= 1e-9);
+      if (contained.length > 0 && !contained.some((t) => exactNumericMatch(t.value, 1))) return false;
+      const precededByContradiction = m.spanTokens.some(
+        (t) => t.end <= m.quoteCodeStart && !exactNumericMatch(t.value, 1) && PRECEDING_QUANTIFIER_RE.test(m.spanText.slice(t.end, m.quoteCodeStart))
+      );
+      return !precededByContradiction;
     });
     return singularOk ? null : reject(candidate.observation_id, "ungrounded_measure_operand", "singular_instance measure contradicted by value_quote numerals");
   }
   const tokensOk = quoteMatches !== undefined
-    ? quoteMatches.some((m) => m.spanTokens.some((t) => t.start >= m.quoteCodeStart && t.end <= m.quoteCodeEnd && Math.abs(t.value - targetVal) <= 1e-9))
-    : groundedSpans.some((s) => extractCompleteNumericTokens(s.text).some((t) => Math.abs(t.value - targetVal) <= 1e-9));
+    ? quoteMatches.some((m) => m.spanTokens.some((t) => t.start >= m.quoteCodeStart && t.end <= m.quoteCodeEnd && exactNumericMatch(t.value, targetVal)))
+    : groundedSpans.some((s) => extractCompleteNumericTokens(s.text).some((t) => exactNumericMatch(t.value, targetVal)));
   return tokensOk
     ? null
     : reject(candidate.observation_id, "ungrounded_measure_operand", `measure value ${targetVal} is not grounded in complete numeric tokens`);
@@ -220,9 +271,12 @@ function verifyMeasureAndValueQuote(
 
 function resolveEffectiveAtIso(
   effectiveAtIso: string | undefined, recordedAt: string | undefined,
-  temporalReading: GroundedObservation["temporal_reading"], options?: ObservationAdmissionOptions
+  temporalReading: GroundedObservation["temporal_reading"], callerTimeQuote: string | undefined, options?: ObservationAdmissionOptions
 ): string | undefined {
   if (effectiveAtIso === undefined || options?.verify_proposal_operands !== true) return effectiveAtIso;
+  if (temporalReading.kind === "interval" && callerTimeQuote !== undefined && isFuzzyMultiDayRelativeWitness(callerTimeQuote)) {
+    return undefined;
+  }
   const normEff = normalizeObservationInstantToUtc(effectiveAtIso);
   if (normEff === undefined) return undefined;
   const normRec = recordedAt !== undefined ? normalizeObservationInstantToUtc(recordedAt) : undefined;
@@ -266,6 +320,7 @@ function resolveTemporalReading(
   candidate: GroundedObservationInput,
   spanMap: ReadonlyMap<string, IssuedSpanEntry>,
   mentionSpan: IssuedSpanEntry,
+  recordedAt: string | undefined,
   options?: ObservationAdmissionOptions
 ): Readonly<{ reading: GroundedObservation["temporal_reading"] }> | (ObservationAdmissionResult & { status: "rejected" }) {
   if (candidate.temporal_reading.kind === "undated") return { reading: { kind: "undated" } };
@@ -274,10 +329,22 @@ function resolveTemporalReading(
   if (options?.allow_ungrounded_temporal_span !== true) {
     const quote = candidate.temporal_reading.caller_time_quote;
     if (quote !== undefined) {
-      const occs = findUtf8QuoteByteOccurrences(timeSpan, quote);
-      if (occs.length === 0 || (timeSpan.span_id === mentionSpan.span_id && quote.trim() === mentionSpan.text.trim())) {
+      const ranges = findUnsplitQuoteCodeRanges(timeSpan, quote);
+      if (ranges.length === 0 || (timeSpan.span_id === mentionSpan.span_id && quote.trim() === mentionSpan.text.trim())) {
         return { reading: { kind: "undated" } };
       }
+    }
+    const witnessText = quote ?? timeSpan.text;
+    const strictProposalMode = options?.verify_proposal_operands === true;
+    if ((quote !== undefined || strictProposalMode) && !temporalWitnessSupportsInterval(
+      witnessText,
+      candidate.temporal_reading.start_iso,
+      candidate.temporal_reading.end_iso,
+      recordedAt,
+      strictProposalMode,
+      true
+    )) {
+      return { reading: { kind: "undated" } };
     }
   }
   return { reading: { kind: "interval", start_iso: candidate.temporal_reading.start_iso, end_iso: candidate.temporal_reading.end_iso, time_span: timeSpan } };
@@ -326,7 +393,7 @@ function applyDisjointSiblingTemporalLocality(
           overlappingSiblings.every((sib) => Math.max(occ.relStart, sib.mention_span.rel_start) >= Math.min(occ.relEnd, sib.mention_span.rel_end))
         );
     if (!downgrade) continue;
-    const resolvedEffective = resolveEffectiveAtIso(obs.effective_at_iso, obs.recorded_at, { kind: "undated" }, options);
+    const resolvedEffective = resolveEffectiveAtIso(obs.effective_at_iso, obs.recorded_at, { kind: "undated" }, undefined, options);
     const { effective_at_iso: _dropped, ...obsRest } = obs;
     const undated = GroundedObservationSchema.parse({
       ...obsRest,

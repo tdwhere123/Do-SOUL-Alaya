@@ -1026,5 +1026,169 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     if (outOfInterval.status === "admitted") {
       expect(outOfInterval.observation.effective_at_iso).toBeUndefined();
     }
+
+    // 5. P1 #1/#2 & P2 #3 hardening: singular_instance contradictions without value_quote / via preceding quantifier,
+    // date-to-witness calendar/split checks, exact zero, attached unit suffixes, and alphanumeric IDs.
+    expect(admitGroundedObservation(cat1, {
+      observation_id: "op-singular-noquote-2", task_revision: "rev-op", root_id: expDated.root_id,
+      source_version: expDated.source_version, content_digest: expDated.content_digest,
+      mention_span_id: wordSpanId,
+      measure: { value: 1, unit: "item", kind: "extensive", basis: "singular_instance" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    expect(admitGroundedObservation(cat1, {
+      observation_id: "op-singular-preceded-2", task_revision: "rev-op", root_id: expDated.root_id,
+      source_version: expDated.source_version, content_digest: expDated.content_digest,
+      mention_span_id: wordSpanId, value_quote: "laptops",
+      measure: { value: 1, unit: "item", kind: "extensive", basis: "singular_instance" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    expect(admitGroundedObservation(cat1, {
+      observation_id: "op-singular-digitfree-quote", task_revision: "rev-op", root_id: expDated.root_id,
+      source_version: expDated.source_version, content_digest: expDated.content_digest,
+      mention_span_id: wordSpanId, value_quote: "Purchased",
+      measure: { value: 1, unit: "item", kind: "extensive", basis: "singular_instance" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    const expMay = { ...makeExp("r-op-may", "On May 3, I bought a laptop; On May 30, I bought a mouse", "del-opmay", "R04"), recorded_at: "2024-05-03T12:00:00Z" };
+    const catMay = catWith(expMay, ["On May 3, I bought a laptop", "On May 30, I bought a mouse"]);
+    const may3Span = requireHostSpan(catMay, "On May 3, I bought a laptop");
+    const may30Span = requireHostSpan(catMay, "On May 30, I bought a mouse");
+
+    const admittedMay3 = admitGroundedObservation(catMay, {
+      observation_id: "op-may3-singular-ok", task_revision: "rev-op", root_id: expMay.root_id,
+      source_version: expMay.source_version, content_digest: expMay.content_digest,
+      mention_span_id: may3Span.span_id,
+      measure: { value: 1, unit: "item", kind: "extensive", basis: "singular_instance" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-05-03T00:00:00Z", end_iso: "2024-05-03T23:59:59Z",
+        time_span_id: may3Span.span_id, caller_time_quote: "May 3"
+      }
+    }, { verify_proposal_operands: true });
+    expect(admittedMay3.status).toBe("admitted");
+    if (admittedMay3.status === "admitted") expect(admittedMay3.observation.temporal_reading.kind).toBe("interval");
+
+    const mismatchDate = admitGroundedObservation(catMay, {
+      observation_id: "op-may3-june9-downgrade", task_revision: "rev-op", root_id: expMay.root_id,
+      source_version: expMay.source_version, content_digest: expMay.content_digest,
+      mention_span_id: may3Span.span_id,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-09T00:00:00Z", end_iso: "2024-06-09T23:59:59Z",
+        time_span_id: may3Span.span_id, caller_time_quote: "May 3"
+      },
+      effective_at_iso: "2024-06-09T00:00:00Z"
+    }, { verify_proposal_operands: true });
+    expect(mismatchDate.status).toBe("admitted");
+    if (mismatchDate.status === "admitted") {
+      expect(mismatchDate.observation.temporal_reading.kind).toBe("undated");
+      expect(mismatchDate.observation.effective_at_iso).toBeUndefined();
+    }
+
+    const splitMay30 = admitGroundedObservation(catMay, {
+      observation_id: "op-may3-split-30", task_revision: "rev-op", root_id: expMay.root_id,
+      source_version: expMay.source_version, content_digest: expMay.content_digest,
+      mention_span_id: may30Span.span_id,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-05-03T00:00:00Z", end_iso: "2024-05-03T23:59:59Z",
+        time_span_id: may30Span.span_id, caller_time_quote: "May 3"
+      }
+    });
+    expect(splitMay30.status).toBe("admitted");
+    if (splitMay30.status === "admitted") expect(splitMay30.observation.temporal_reading.kind).toBe("undated");
+
+    const nonTimeQuote = admitGroundedObservation(catMay, {
+      observation_id: "op-bought-nondate", task_revision: "rev-op", root_id: expMay.root_id,
+      source_version: expMay.source_version, content_digest: expMay.content_digest,
+      mention_span_id: may3Span.span_id,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-05-03T00:00:00Z", end_iso: "2024-05-03T23:59:59Z",
+        time_span_id: may3Span.span_id, caller_time_quote: "bought"
+      }
+    });
+    expect(nonTimeQuote.status).toBe("admitted");
+    if (nonTimeQuote.status === "admitted") expect(nonTimeQuote.observation.temporal_reading.kind).toBe("undated");
+
+    const expTok = makeExp("r-op-tok", "tiny 5e-10 delta; ran 5km in item-5 ref 3dd35ab", "del-optok", "R05");
+    const catTok = catWith(expTok, ["tiny 5e-10 delta; ran 5km in item-5 ref 3dd35ab"]);
+    const tokSpan = requireHostSpan(catTok, "tiny 5e-10 delta; ran 5km in item-5 ref 3dd35ab").span_id;
+
+    expect(admitGroundedObservation(catTok, {
+      observation_id: "op-zero-not-5e-10", task_revision: "rev-op", root_id: expTok.root_id,
+      source_version: expTok.source_version, content_digest: expTok.content_digest,
+      mention_span_id: tokSpan, value_quote: "5e-10",
+      measure: { value: 0, unit: "delta", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    expect(admitGroundedObservation(catTok, {
+      observation_id: "op-unit-5km", task_revision: "rev-op", root_id: expTok.root_id,
+      source_version: expTok.source_version, content_digest: expTok.content_digest,
+      mention_span_id: tokSpan, value_quote: "5km",
+      measure: { value: 5, unit: "km", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true }).status).toBe("admitted");
+
+    expect(admitGroundedObservation(catTok, {
+      observation_id: "op-dashed-item-5", task_revision: "rev-op", root_id: expTok.root_id,
+      source_version: expTok.source_version, content_digest: expTok.content_digest,
+      mention_span_id: tokSpan, value_quote: "item-5",
+      measure: { value: 5, unit: "item", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true }).status).toBe("admitted");
+
+    expect(admitGroundedObservation(catTok, {
+      observation_id: "op-id-3dd35ab", task_revision: "rev-op", root_id: expTok.root_id,
+      source_version: expTok.source_version, content_digest: expTok.content_digest,
+      mention_span_id: tokSpan, value_quote: "3dd35ab",
+      measure: { value: 3, unit: "ref", kind: "extensive" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    }, { verify_proposal_operands: true })).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+
+    // 6. Fuzzy multi-day relative quotes ("last week") under verify_proposal_operands:
+    // 1-day interval downgrades to undated; multi-day week interval keeps interval but strips fabricated single-day effective_at_iso.
+    const expLastWeek = { ...makeExp("r-op-lw", "Met client last week about contract", "del-oplw", "R06"), recorded_at: "2024-06-12T10:00:00Z" };
+    const catLastWeek = catWith(expLastWeek, ["Met client last week about contract"]);
+    const lwSpanId = requireHostSpan(catLastWeek, "Met client last week about contract").span_id;
+
+    const singleDayFuzzy = admitGroundedObservation(catLastWeek, {
+      observation_id: "op-lw-1day", task_revision: "rev-op", root_id: expLastWeek.root_id,
+      source_version: expLastWeek.source_version, content_digest: expLastWeek.content_digest,
+      mention_span_id: lwSpanId,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-06T00:00:00Z", end_iso: "2024-06-06T23:59:59Z",
+        time_span_id: lwSpanId, caller_time_quote: "last week"
+      },
+      effective_at_iso: "2024-06-06T00:00:00Z"
+    }, { verify_proposal_operands: true });
+    expect(singleDayFuzzy.status).toBe("admitted");
+    if (singleDayFuzzy.status === "admitted") {
+      expect(singleDayFuzzy.observation.temporal_reading.kind).toBe("undated");
+      expect(singleDayFuzzy.observation.effective_at_iso).toBeUndefined();
+    }
+
+    const multiDayFuzzy = admitGroundedObservation(catLastWeek, {
+      observation_id: "op-lw-multiday", task_revision: "rev-op", root_id: expLastWeek.root_id,
+      source_version: expLastWeek.source_version, content_digest: expLastWeek.content_digest,
+      mention_span_id: lwSpanId,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: {
+        kind: "interval", start_iso: "2024-06-03T00:00:00Z", end_iso: "2024-06-09T23:59:59Z",
+        time_span_id: lwSpanId, caller_time_quote: "last week"
+      },
+      effective_at_iso: "2024-06-06T00:00:00Z"
+    }, { verify_proposal_operands: true });
+    expect(multiDayFuzzy.status).toBe("admitted");
+    if (multiDayFuzzy.status === "admitted") {
+      expect(multiDayFuzzy.observation.temporal_reading.kind).toBe("interval");
+      expect(multiDayFuzzy.observation.effective_at_iso).toBeUndefined();
+    }
   });
 });
