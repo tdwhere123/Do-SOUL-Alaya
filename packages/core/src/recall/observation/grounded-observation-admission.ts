@@ -15,6 +15,8 @@ import {
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
+import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
+import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import { reconcileObservationBindings } from "./premise-bindings.js";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
 
@@ -55,12 +57,38 @@ export function admitGroundedObservations(
 ): Readonly<{ catalog: HostSpanCatalog; admitted: readonly GroundedObservation[]; results: readonly ObservationAdmissionResult[] }> {
   const catalog = verifyCatalogBoundToExposure(catalogInput);
   const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
-  const results = candidates.map((candidate) => admitObservationWithVerifiedCatalog(catalog, spanMap, candidate, options));
+  const individual = candidates.map((candidate) => admitObservationWithVerifiedCatalog(catalog, spanMap, candidate, options));
+  const { rejections } = reconcileObservationAdmission(individual, options);
+  const results = individual.map((result) => rejections.get(admissionObservationId(result)) ?? result);
   applyDisjointSiblingTemporalLocality(results, candidates, options);
-  const admitted = results
-    .filter((r): r is Extract<ObservationAdmissionResult, { status: "admitted" }> => r.status === "admitted")
-    .map((r) => r.observation);
+  const { observations: admitted, rejections: finalRejections } = reconcileObservationAdmission(results, options);
+  for (const [index, result] of results.entries()) {
+    results[index] = finalRejections.get(admissionObservationId(result)) ?? result;
+  }
   return { catalog, admitted, results };
+}
+
+/** Checks the full caller row before it can participate in binding or ID resolution. */
+export function admitFullCallerObservation(
+  obs: GroundedObservation,
+  taskRevision: string,
+  identitySort?: ObservationIdentitySort,
+  meter?: SourceSemanticResourceLedger
+): ObservationAdmissionResult {
+  meter?.charge(1, 256, "full caller observation admission");
+  const id = obs.observation_id;
+  if (!readTargetMatchesObsPin(obs.read_target, obs) || !observationOperandSpans(obs).every((span) => observationSpanMatchesPin(span, obs))) {
+    return reject(id, "version_or_digest_mismatch", "observation operands and read target must match the observation pin");
+  }
+  if (obs.verbatim_text !== obs.mention_span.text) {
+    return reject(id, "quote_mismatch", "verbatim_text must match the mention span");
+  }
+  const groundingFailure = validateMentionKind(id, obs.observation_kind, obs.mention_span.text)
+    ?? verifyExplicitNumericMeasure(obs, [obs.mention_span, ...obs.supporting_spans], { verify_proposal_operands: true, meter });
+  if (groundingFailure !== null) return groundingFailure;
+  const binding = reconcileObservationBindings(obs, identitySort);
+  if ("reason" in binding) return reject(id, binding.reason, binding.detail);
+  return { status: "admitted", observation: { ...obs, task_revision: obs.task_revision ?? taskRevision } };
 }
 
 function admitObservationWithVerifiedCatalog(
@@ -136,12 +164,17 @@ function validateMentionSpanAndMetadata(
   if (candidate.caller_quote !== undefined && candidate.caller_quote !== mentionSpan.text) {
     return reject(candidate.observation_id, "quote_mismatch", `caller_quote does not match host span bytes for ${mentionSpan.span_id}`);
   }
-  const observationKind = candidate.observation_kind ?? "instance_mention";
-  if (observationKind === "count_summary" && options?.reject_bare_count_summary === true) {
-    return reject(candidate.observation_id, "count_summary_rejected", "count_summary observations rejected under policy");
+  return validateMentionKind(candidate.observation_id, candidate.observation_kind ?? "instance_mention", mentionSpan.text, options);
+}
+
+function validateMentionKind(
+  id: string, kind: GroundedObservation["observation_kind"], mentionText: string, options?: ObservationAdmissionOptions
+): Extract<ObservationAdmissionResult, { status: "rejected" }> | null {
+  if (kind === "count_summary" && options?.reject_bare_count_summary === true) {
+    return reject(id, "count_summary_rejected", "count_summary observations rejected under policy");
   }
-  if ((observationKind !== "count_summary" || options?.reject_bare_count_summary === true) && isBareCountNumeral(mentionSpan.text)) {
-    return reject(candidate.observation_id, "count_numeral_without_referent", `bare count numeral ${JSON.stringify(mentionSpan.text)} lacks a referent`);
+  if (kind !== "count_summary" && isBareCountNumeral(mentionText)) {
+    return reject(id, "count_numeral_without_referent", `bare count numeral ${JSON.stringify(mentionText)} lacks a referent`);
   }
   return null;
 }
@@ -290,7 +323,7 @@ function rangesContainNumericTarget(ranges: readonly QuoteCodeRange[], targetVal
  * or whenever `value_quote` is supplied. Entity/event counting uses `identity_quotient`, not unnumbered `singular_instance` measures.
  */
 function verifyExplicitNumericMeasure(
-  candidate: GroundedObservationInput,
+  candidate: Pick<GroundedObservationInput, "observation_id" | "measure" | "value_quote">,
   groundedSpans: readonly IssuedSpanEntry[],
   options?: ObservationAdmissionOptions
 ): (ObservationAdmissionResult & { status: "rejected" }) | null {

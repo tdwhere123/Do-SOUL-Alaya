@@ -84,8 +84,11 @@ describe("premise-goal observation planning", () => {
       expect(advanceTaskObservationSession(advanced, step)).toBe(advanced);
       session = TaskObservationSessionSchema.parse(advanced);
       expect(session.consecutive_local_steps).toBe(localSteps);
-      expect(session.settled_action_keys.at(-1)).toBe(gap.action_key);
-      if (index === 1) expect(session.zero_gain_action_keys).toEqual([gap.action_key]);
+      expect(session.attempted_action_keys).toContain(gap.action_key);
+      if (index === 1) {
+        expect(session.settled_action_keys).not.toContain(gap.action_key);
+        expect(session.zero_gain_action_keys).toEqual([gap.action_key]);
+      } else expect(session.settled_action_keys.at(-1)).toBe(gap.action_key);
     }
     expect(session.remaining_steps).toBe(0);
   });
@@ -294,7 +297,7 @@ describe("premise-goal observation planning", () => {
     const reduction = reduceTaskEvidence(input);
     const request = {
       ...input, reduction, unread_spans: [{ root_id: exposure.root_id, next_offset: exposure.end_byte }],
-      bridge_hints: [{ query_hint: "target_probe", bridge_tokens: ["target_probe"] }], allow_open_scope_bridge: true
+      bridge_hints: [{ query_hint: "target_probe", bridge_tokens: ["target_probe"] }]
     };
     const first = planTaskObservations(request).gaps[0]!;
     expect(first.legal_action).toMatchObject({ kind: "bridge_recall", query_hint: "target_probe" });
@@ -302,12 +305,11 @@ describe("premise-goal observation planning", () => {
       total_budget: 5, max_steps: 5, settled_action_keys: [first.action_key]
     });
     expect(planTaskObservations({ ...request, session }).gaps.map(({ legal_action }) => legal_action)).toMatchObject([
-      { kind: "open_at", root_id: "carrier_a", byte_offset: exposure.end_byte },
-      { kind: "bridge_recall", query_hint: "service" }
+      { kind: "open_at", root_id: "carrier_a", byte_offset: exposure.end_byte }
     ]);
   });
 
-  it("settles equivalent navigation across deliveries with the same text and byte coordinates", () => {
+  it("keeps distinct source pins actionable when their text and byte coordinates match", () => {
     const exposures = [
       makeExp("copy_a", "Observed item alpha", "d1", "R01"),
       makeExp("copy_b", "Observed item alpha", "d2", "R01"),
@@ -325,10 +327,11 @@ describe("premise-goal observation planning", () => {
       total_budget: 5, max_steps: 5, settled_action_keys: firstCarrierActions.map(({ action_key }) => action_key)
     });
     const next = planTaskObservations({ ...input, reduction, unread_spans: unread_spans.slice(1), session });
-    expect(next.gaps.map(({ legal_action }) => legal_action)).toMatchObject([{ root_id: "item_c" }, { root_id: "item_c" }]);
+    expect(next.gaps.flatMap(({ legal_action }) => "root_id" in legal_action ? [legal_action.root_id] : []).sort())
+      .toEqual(["copy_b", "copy_b", "item_c", "item_c"]);
   });
 
-  it("settles a reranked directory line across deliveries when its quote was omitted", () => {
+  it("keeps unbound directory lines scoped to their exact delivery slot", () => {
     const exposure = makeExp("carrier_a", "Observed alpha.");
     const obs = admitObs(catWith(exposure, ["alpha"]), "obs_a", "alpha", "unknown");
     const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["service"] };
@@ -348,10 +351,10 @@ describe("premise-goal observation planning", () => {
       ]
     });
     expect(next.gaps.flatMap(({ legal_action }) => legal_action.kind === "open_directory_entry" ? [legal_action.label] : []).sort())
-      .toEqual(["R03", "R04"]);
+      .toEqual(["R02", "R03", "R04"]);
   });
 
-  it("settles statement IDs across deliveries when the rendered line differs", () => {
+  it("keeps directory lines with equal statement IDs actionable at separate unbound slots", () => {
     const exposure = makeExp("carrier_a", "Observed alpha.");
     const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["service"] };
     const input = { contract, observations: [], exposures: [exposure] };
@@ -370,10 +373,11 @@ describe("premise-goal observation planning", () => {
         { ...entry, label: "R03", delivery_id: "delivery_b", statement_ids: ["stmt_3"] }
       ]
     });
-    expect(plan.gaps.map(({ legal_action }) => legal_action)).toMatchObject([{ kind: "open_directory_entry", label: "R03" }]);
+    expect(plan.gaps.flatMap(({ legal_action }) => legal_action.kind === "open_directory_entry" ? [legal_action.label] : []).sort())
+      .toEqual(["R02", "R03"]);
   });
 
-  it("skips a previously exposed directory quote at step zero within its workspace", () => {
+  it("keeps unbound directory clues actionable when quotes match text from an exposed source", () => {
     const exposure = makeExp("carrier_a", "Header. A service record references the same prior statement. Footer.");
     const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["service"] };
     const input = { contract, observations: [], exposures: [exposure] };
@@ -391,7 +395,7 @@ describe("premise-goal observation planning", () => {
     });
     expect(plan.residual_horizon.settled_action_keys).toEqual([]);
     expect(plan.gaps.flatMap(({ legal_action }) => legal_action.kind === "open_directory_entry" ? [legal_action.label] : []).sort())
-      .toEqual(["R02", "R03"]);
+      .toEqual(["R01", "R02", "R03"]);
   });
 
   it("prioritizes a grounded carrier boundary at the exact unread offset", () => {

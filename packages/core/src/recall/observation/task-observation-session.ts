@@ -11,10 +11,13 @@ export type TaskObservationSessionInput = Readonly<{
   max_steps: number; steps_taken?: number; settled_action_keys?: readonly string[];
   failed_action_keys?: readonly string[]; applied_receipt_ids?: readonly string[];
   consecutive_local_steps?: number; zero_gain_action_keys?: readonly string[];
-  last_read_failed?: boolean; cancelled?: boolean;
+  attempted_action_keys?: readonly string[];
+  delivered_action_gains?: TaskObservationSession["delivered_action_gains"];
+  last_read_failed?: boolean; resource_limited?: boolean; cancelled?: boolean;
 }>;
 export type TaskObservationSessionStep = Readonly<{
-  receipt_id?: string; action_key: string; cost: number; outcome: "observed" | "read_failed" | "resource_limited" | "cancelled";
+  receipt_id?: string; action_key: string; attempt_identity?: string; cost: number;
+  outcome: "observed" | "empty" | "read_failed" | "resource_limited" | "cancelled";
   action_kind?: GapLegalAction["kind"]; newly_covered_bytes?: number; newly_admitted_count?: number;
 }>;
 /** Theorem 2 Eq. (4.1): exact coarsest Brzozowski state count N_{n,k,h} under bounded insertion horizon h. */
@@ -46,6 +49,9 @@ export function createTaskObservationSession(input: TaskObservationSessionInput)
     applied_receipt_ids: [...new Set(input.applied_receipt_ids ?? [])].sort(),
     ...(input.consecutive_local_steps === undefined ? {} : { consecutive_local_steps: input.consecutive_local_steps }),
     ...(input.zero_gain_action_keys === undefined ? {} : { zero_gain_action_keys: [...new Set(input.zero_gain_action_keys)] }),
+    ...(input.attempted_action_keys === undefined ? {} : { attempted_action_keys: [...new Set(input.attempted_action_keys)] }),
+    ...(input.delivered_action_gains === undefined ? {} : { delivered_action_gains: [...input.delivered_action_gains] }),
+    ...(input.resource_limited === undefined ? {} : { resource_limited: input.resource_limited }),
     last_read_failed: input.last_read_failed ?? false, cancelled: input.cancelled ?? false
   };
 }
@@ -58,6 +64,7 @@ export function estimateActionWorkReserve(action: GapLegalAction): number {
 export function checkObservationReservation(session: TaskObservationSession, worstCaseActionCost: number): Readonly<{ allowed: boolean; reason?: string }> {
   assertFiniteNonNegative(worstCaseActionCost, "worstCaseActionCost");
   if (session.cancelled) return { allowed: false, reason: "session_cancelled" };
+  if (session.resource_limited) return { allowed: false, reason: "observation_resource_limited" };
   if (session.remaining_steps <= 0) return { allowed: false, reason: "horizon_steps_exhausted" };
   const reservedSpend = session.spent_budget + worstCaseActionCost + session.finalization_reserve;
   const nextSpentEstimate = session.spent_budget + worstCaseActionCost;
@@ -69,41 +76,56 @@ export function checkObservationReservation(session: TaskObservationSession, wor
   return { allowed: true };
 }
 
-/** Advances a TaskObservationSession idempotently per receipt_id, distinguishing observed, read_failed, and resource_limited. */
+/** Charges the attempt before any acquired evidence is credited to final delivery. */
 export function advanceTaskObservationSession(session: TaskObservationSession, step: TaskObservationSessionStep): TaskObservationSession {
   assertFiniteNonNegative(step.cost, "step.cost");
   if (step.receipt_id !== undefined && session.applied_receipt_ids.includes(step.receipt_id)) return session;
-  const effectiveCost = step.outcome === "resource_limited"
-    ? Math.max(step.cost, Math.max(0, session.total_budget - session.spent_budget - session.finalization_reserve))
-    : step.cost;
-  const nextSpent = session.spent_budget + effectiveCost, nextSteps = session.steps_taken + 1;
+  const nextSpent = session.spent_budget + step.cost, nextSteps = session.steps_taken + 1;
   if (!Number.isFinite(nextSpent)) throw new CoreError("VALIDATION", "session budget arithmetic overflow");
   if (!Number.isSafeInteger(nextSteps)) throw new CoreError("VALIDATION", "session step arithmetic overflow");
   const nextReceipts = step.receipt_id === undefined ? session.applied_receipt_ids : [...session.applied_receipt_ids, step.receipt_id].sort();
-  let settled = session.settled_action_keys, failed = session.failed_action_keys;
-  let consecutiveLocalSteps = session.consecutive_local_steps, zeroGainKeys = session.zero_gain_action_keys;
-  if (step.outcome === "observed") {
-    // Keep settlement order for session telemetry.
-    settled = [...settled.filter((key) => key !== step.action_key), step.action_key];
+  let failed = session.failed_action_keys, attempted = session.attempted_action_keys;
+  let consecutiveLocalSteps = session.consecutive_local_steps;
+  if (step.outcome === "observed" || step.outcome === "empty") {
     failed = failed.filter((k) => k !== step.action_key);
+  } else if (step.outcome === "read_failed") {
+    failed = [...new Set([...failed, step.action_key])].sort();
+  }
+  if (step.outcome === "observed" || step.outcome === "empty" || step.outcome === "read_failed") {
+    attempted = [...new Set([...(attempted ?? []), step.action_key, step.attempt_identity ?? step.action_key])];
     if (step.action_kind === "bridge_recall") consecutiveLocalSteps = 0;
     else if (step.action_kind !== undefined) {
       consecutiveLocalSteps = (consecutiveLocalSteps ?? 0) + 1;
       if (!Number.isSafeInteger(consecutiveLocalSteps)) throw new CoreError("VALIDATION", "local step arithmetic overflow");
     }
-    if (step.newly_covered_bytes === 0 && step.newly_admitted_count === 0) {
-      zeroGainKeys = [...new Set([...(zeroGainKeys ?? []), step.action_key])];
-    }
-  } else if (step.outcome === "read_failed") {
-    failed = [...new Set([...failed, step.action_key])].sort();
   }
-  return {
+  const advanced: TaskObservationSession = {
     ...session, spent_budget: nextSpent, steps_taken: nextSteps,
     remaining_budget: Math.max(0, session.total_budget - nextSpent), remaining_steps: Math.max(0, session.max_steps - nextSteps),
-    settled_action_keys: settled, failed_action_keys: failed, applied_receipt_ids: nextReceipts,
+    failed_action_keys: failed, applied_receipt_ids: nextReceipts,
     ...(consecutiveLocalSteps === undefined ? {} : { consecutive_local_steps: consecutiveLocalSteps }),
-    ...(zeroGainKeys === undefined ? {} : { zero_gain_action_keys: zeroGainKeys }),
+    ...(attempted === undefined ? {} : { attempted_action_keys: attempted }),
+    ...(step.outcome === "resource_limited" ? { resource_limited: true } : {}),
     last_read_failed: step.outcome === "read_failed", cancelled: session.cancelled || step.outcome === "cancelled"
+  };
+  if (step.outcome === "empty") return settleTaskObservationDelivery(advanced, step.action_key, 0, 0, "empty");
+  if (step.outcome !== "observed" || step.newly_covered_bytes === undefined || step.newly_admitted_count === undefined) return advanced;
+  return settleTaskObservationDelivery(advanced, step.action_key, step.newly_covered_bytes, step.newly_admitted_count);
+}
+
+export function settleTaskObservationDelivery(
+  session: TaskObservationSession, actionKey: string, coveredBytes: number, admittedCount: number,
+  outcome: "observed" | "empty" | "resource_limited" = "observed"
+): TaskObservationSession {
+  const gain = coveredBytes > 0 || admittedCount > 0;
+  return {
+    ...session,
+    ...(outcome === "empty" || (outcome === "observed" && gain)
+      ? { settled_action_keys: [...new Set([...session.settled_action_keys, actionKey])] } : {}),
+    ...(!gain && outcome !== "resource_limited"
+      ? { zero_gain_action_keys: [...new Set([...(session.zero_gain_action_keys ?? []), actionKey])] } : {}),
+    ...(gain ? { delivered_action_gains: [...(session.delivered_action_gains ?? []),
+      { action_key: actionKey, covered_bytes: coveredBytes, admitted_observations: admittedCount }] } : {})
   };
 }
 

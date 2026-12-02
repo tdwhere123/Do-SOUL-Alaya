@@ -6,20 +6,20 @@ import {
   type GroundedObservation,
   type GuardConstraint,
   type IndexEntry,
-  type IssuedSpanEntry,
   type SourceEvidenceRootKind
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { sourceObservationRowEligible } from "../conditional-field/observers/observation-admission.js";
 import type { SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
 import { sourceFactsSatisfyFilters } from "../conditional-field/query/ordinary-language.js";
-import { mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, versionedPinKey } from "../observation/physical-interval-coverage.js";
+import { mergePinnedByteRuns, mergeVersionedPhysicalIntervals } from "../observation/physical-interval-coverage.js";
 import { sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { consumerSupportsSourceEvidence } from "./recall-consumer-compatibility.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
+import { slotIntervals, taskWitnessRanges, type WitnessRange } from "./task-witness-windows.js";
 
 export type ExtraFragment = NonNullable<PassageItemEnrichment["extra_fragments"]>[number];
 
@@ -35,7 +35,6 @@ export type PoolSlot = {
   extra_fragments?: ExtraFragment[];
 };
 
-type ByteInterval = Readonly<{ start_byte: number; end_byte: number }>;
 type PinTarget = Readonly<{ root_id: string; source_version: string; content_digest: string; pinKey: string }>;
 
 const MAX_WINDOWS_PER_PIN = 8;
@@ -58,9 +57,10 @@ export function remainingLoopMemoryBytes(
   releasedPreLoopNativeBytes = 0
 ): number {
   const snap = cost.snapshot();
+  // Allocation totals record request history. Released allocations do not occupy the live field.
   return Math.max(
     0,
-    input.budget.memory_bytes - Math.max(0, snap.native_bytes - releasedPreLoopNativeBytes) - snap.charged_retained_bytes
+    input.budget.memory_bytes - Math.max(0, snap.native_bytes - releasedPreLoopNativeBytes) - snap.retained_bytes_current
   );
 }
 
@@ -232,6 +232,7 @@ export function upsertHydratedRowIntoPool(
   budgetMaxTokens: number, requestedOffset = 0, maxChunkBytes = budgetMaxTokens
 ): number {
   const { chunkStart, chunkEnd, chunkText, isComplete } = extractBoundedRowChunk(row, requestedOffset, maxChunkBytes);
+  if (chunkEnd <= chunkStart) return 0;
   const existing = pool.byRoot.get(row.root_id);
   if (existing !== undefined) {
     if (existing.entry.target.kind === "source_evidence" &&
@@ -272,79 +273,13 @@ export function upsertHydratedRowIntoPool(
   return Math.max(0, chunkEnd - chunkStart);
 }
 
-function mergeByteIntervals(raw: readonly ByteInterval[]): ByteInterval[] {
-  if (raw.length === 0) return [];
-  const sorted = [...raw].sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
-  const out: ByteInterval[] = [sorted[0]!];
-  for (let i = 1; i < sorted.length; i += 1) {
-    const next = sorted[i]!;
-    const last = out[out.length - 1]!;
-    if (next.start_byte <= last.end_byte) {
-      if (next.end_byte > last.end_byte) out[out.length - 1] = { start_byte: last.start_byte, end_byte: next.end_byte };
-    } else out.push(next);
-  }
-  return out;
+function coveredRangesForSlot(slot: PoolSlot | undefined, pinKey: string): readonly WitnessRange[] {
+  return slot === undefined ? [] : mergeVersionedPhysicalIntervals(slotIntervals(slot, true)).get(pinKey) ?? [];
 }
 
-function collectPinnedTargetsAndIntervals(
-  input: ConditionalFieldRecallRequest,
-  observations: readonly GroundedObservation[],
-  equalityEdges: readonly GroundedEqualityEdge[],
-  differenceEdges: readonly GroundedDifferenceEdge[],
-  guardConstraints: readonly GuardConstraint[],
-  pool: Readonly<{ byRoot: Map<string, PoolSlot> }>,
-  excludedPins: ReadonlySet<string> | undefined,
-  isPassage: boolean
-): Readonly<{ targets: PinTarget[]; intervalsByPin: Map<string, ByteInterval[]> }> {
-  const rawByPin = new Map<string, { target: PinTarget; intervals: ByteInterval[] }>();
-  const addSpan = (sp: Pick<IssuedSpanEntry, "workspace_id" | "root_id" | "source_version" | "content_digest" | "abs_start" | "abs_end">): void => {
-    if ((sp.workspace_id ?? input.workspace_id) !== input.workspace_id || (input.source_id !== undefined && sp.root_id !== input.source_id)) return;
-    if (!Number.isSafeInteger(sp.abs_start) || !Number.isSafeInteger(sp.abs_end) || sp.abs_start < 0 || sp.abs_end <= sp.abs_start) return;
-    const pinKey = versionedPinKey(sp, input.workspace_id);
-    let entry = rawByPin.get(pinKey);
-    if (entry === undefined) {
-      entry = { target: { root_id: sp.root_id, source_version: sp.source_version, content_digest: sp.content_digest, pinKey }, intervals: [] };
-      rawByPin.set(pinKey, entry);
-    }
-    entry.intervals.push({ start_byte: sp.abs_start, end_byte: sp.abs_end });
-  };
-  for (const obs of observations) {
-    if (obs.workspace_id !== input.workspace_id) continue;
-    for (const span of observationOperandSpans(obs)) {
-      if (observationSpanMatchesPin(span, obs)) addSpan(span);
-    }
-  }
-  for (const eq of equalityEdges) for (const sp of eq.supporting_spans) addSpan(sp);
-  for (const df of differenceEdges) for (const sp of df.supporting_spans) addSpan(sp);
-  for (const gc of guardConstraints) if (gc.provenance.kind === "source_witness") for (const sp of gc.provenance.supporting_spans) addSpan(sp);
-  const maxTargets = Math.min(64, Math.max(16, input.budget.page_budget * 2));
-  const targets: PinTarget[] = [];
-  const intervalsByPin = new Map<string, ByteInterval[]>();
-  for (const [pinKey, entry] of rawByPin) {
-    const merged = mergeByteIntervals(entry.intervals);
-    intervalsByPin.set(pinKey, merged);
-    if (excludedPins?.has(pinKey) === true || uncoveredIntervalsForSlot(pool.byRoot.get(entry.target.root_id), merged, entry.target, isPassage).length === 0) continue;
-    targets.push(entry.target);
-    if (targets.length >= maxTargets) break;
-  }
-  return { targets, intervalsByPin };
-}
-
-function coveredRangesForSlot(
-  slot: PoolSlot | undefined, target: Pick<PinTarget, "source_version" | "content_digest">, isPassage: boolean
-): ByteInterval[] {
-  if (slot === undefined || slot.entry.target.kind !== "source_evidence") return [];
-  if (slot.entry.target.source_version !== target.source_version || slot.entry.target.content_digest !== target.content_digest) return [];
-  const ranges: ByteInterval[] = [{ start_byte: slot.start_byte, end_byte: slot.content_complete ? Number.MAX_SAFE_INTEGER : slot.end_byte }];
-  if (isPassage && slot.extra_fragments !== undefined) {
-    for (const f of slot.extra_fragments) ranges.push({ start_byte: f.start_byte, end_byte: f.content_complete === true ? Number.MAX_SAFE_INTEGER : f.end_byte });
-  }
-  return mergeByteIntervals(ranges);
-}
-
-function subtractByteIntervals(required: readonly ByteInterval[], covered: readonly ByteInterval[]): ByteInterval[] {
+function subtractByteIntervals(required: readonly WitnessRange[], covered: readonly WitnessRange[]): WitnessRange[] {
   if (covered.length === 0) return [...required];
-  const out: ByteInterval[] = [];
+  const out: WitnessRange[] = [];
   for (const req of required) {
     let cur = req.start_byte;
     for (const c of covered) {
@@ -359,23 +294,20 @@ function subtractByteIntervals(required: readonly ByteInterval[], covered: reado
   return out;
 }
 
-function uncoveredIntervalsForSlot(
-  slot: PoolSlot | undefined, required: readonly ByteInterval[], target: Pick<PinTarget, "source_version" | "content_digest">, isPassage: boolean
-): ByteInterval[] {
-  return subtractByteIntervals(required, coveredRangesForSlot(slot, target, isPassage));
-}
-
-function rewindowSlotForWitness(
-  slot: PoolSlot,
-  row: SourceRootObserverRow,
-  asOf: string,
-  chunk: Readonly<{ chunkStart: number; chunkEnd: number; chunkText: string; isComplete: boolean }>
-): number {
-  slot.preview = chunk.chunkText;
-  updateSlotSpanTarget(slot, chunk.chunkStart, chunk.chunkEnd, chunk.isComplete);
-  delete slot.extra_fragments;
-  slot.metadata ??= sourceMetadataFrom(row, asOf, row.kind);
-  return Math.max(1, chunk.chunkEnd - chunk.chunkStart);
+function pinnedReadWindow(
+  required: readonly WitnessRange[], next: WitnessRange, covered: readonly WitnessRange[],
+  windowCap: number, bodyCap: number, isPassage: boolean
+): Readonly<{ readOffset: number; chunkCap: number }> {
+  const prior = [...covered].reverse().find((range) => range.end_byte <= next.start_byte &&
+    (range.end_byte === next.start_byte || !isPassage || range.start_byte === 0));
+  if (prior !== undefined) {
+    const priorWitness = required.find((r) => r.start_byte < prior.end_byte && r.end_byte > prior.start_byte);
+    const start = !isPassage ? priorWitness?.start_byte ?? prior.start_byte : prior.start_byte;
+    if (next.end_byte - start <= bodyCap) {
+      return { readOffset: prior.end_byte, chunkCap: Math.min(windowCap, bodyCap - (prior.end_byte - start)) };
+    }
+  }
+  return { readOffset: covered.length === 0 && next.end_byte <= windowCap ? 0 : next.start_byte, chunkCap: windowCap };
 }
 
 function readPinnedRootWithFallback(
@@ -425,61 +357,42 @@ export function hydrateCallerPinnedObservations(params: Readonly<{
     return { addedRootIds: [], newlyCoveredBytes: 0, hitResourceLimit: false };
   }
   const isPassage = input.response_view === "passage";
-  const { targets, intervalsByPin } = collectPinnedTargetsAndIntervals(
-    input, observations, equalityEdges, differenceEdges, guardConstraints, pool, excludedPins, isPassage
-  );
+  const { pins, ranges } = taskWitnessRanges({
+    observations, equality_edges: equalityEdges, difference_edges: differenceEdges, guard_constraints: guardConstraints
+  }, input.workspace_id);
+  const maxTargets = Math.min(64, Math.max(16, input.budget.page_budget * 2));
   const addedRootIds: string[] = [];
   const addedRootSet = new Set<string>();
   let newlyCoveredBytes = 0;
   let hitResourceLimit = false;
 
-  for (const t of targets) {
-    const reqIntervals = intervalsByPin.get(t.pinKey) ?? [];
+  let targetsVisited = 0;
+  for (const [pinKey, pin] of pins) {
+    if (excludedPins?.has(pinKey) === true || (input.source_id !== undefined && input.source_id !== pin.root_id)) continue;
+    const t = { ...pin, pinKey };
+    const reqIntervals = ranges.get(pinKey) ?? [];
+    if (subtractByteIntervals(reqIntervals, coveredRangesForSlot(pool.byRoot.get(t.root_id), pinKey)).length === 0) continue;
+    if (targetsVisited >= maxTargets) break;
+    targetsVisited += 1;
     for (let windowAttempt = 0; windowAttempt < MAX_WINDOWS_PER_PIN; windowAttempt += 1) {
-      const existingSlot = pool.byRoot.get(t.root_id);
-      const matchingSlot = existingSlot?.entry.target.kind === "source_evidence" &&
-        existingSlot.entry.target.source_version === t.source_version &&
-        existingSlot.entry.target.content_digest === t.content_digest ? existingSlot : undefined;
-      const uncovered = uncoveredIntervalsForSlot(matchingSlot, reqIntervals, t, isPassage);
+      const covered = coveredRangesForSlot(pool.byRoot.get(t.root_id), pinKey);
+      const uncovered = subtractByteIntervals(reqIntervals, covered);
       if (uncovered.length === 0) break;
 
       const remBytes = remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes);
       const windowCap = Math.min(16_384, budgetMaxTokens, remBytes);
       if (availableLoopWork(input, cost, finalReserve) < 2 || windowCap < 1) { hitResourceLimit = true; break; }
-      const nextInterval = uncovered[0]!;
-      const coveredCount = reqIntervals.length - uncovered.length;
-      let readOffset = nextInterval.start_byte;
-      if (!isPassage && matchingSlot !== undefined && coveredCount > 0) {
-        if (matchingSlot.content_complete || nextInterval.start_byte < matchingSlot.end_byte || nextInterval.end_byte - matchingSlot.start_byte > budgetMaxTokens) break;
-        readOffset = matchingSlot.end_byte;
-      } else if (matchingSlot !== undefined && matchingSlot.start_byte === 0 && matchingSlot.end_byte > 0 && !matchingSlot.content_complete && nextInterval.start_byte >= matchingSlot.end_byte && nextInterval.end_byte <= windowCap) {
-        readOffset = matchingSlot.end_byte;
-      } else if (matchingSlot === undefined && nextInterval.end_byte <= windowCap) {
-        readOffset = 0;
-      }
-      const chunkCap = matchingSlot !== undefined && readOffset === matchingSlot.end_byte &&
-        nextInterval.end_byte - matchingSlot.start_byte <= budgetMaxTokens
-        ? Math.min(windowCap, Math.max(0, budgetMaxTokens - (matchingSlot.end_byte - matchingSlot.start_byte))) : windowCap;
-      if (chunkCap < 1) break;
+      const { readOffset, chunkCap } = pinnedReadWindow(reqIntervals, uncovered[0]!, covered, windowCap, budgetMaxTokens, isPassage);
       const readRes = readPinnedRootWithFallback({ input, target: t, readOffset, budgetMaxTokens, maxChunkBytes: chunkCap, cost, finalReserve, releasedPreLoopNativeBytes });
       if (readRes.hitResourceLimit) { hitResourceLimit = true; break; }
       const page = readRes.page;
       if (page === undefined || page.unavailable || page.row === null || (page.row.content?.length ?? 0) === 0) break;
-      if (page.row.revision !== t.source_version || page.row.digest !== t.content_digest) break;
+      if (page.row.workspace_id !== input.workspace_id || page.row.root_id !== t.root_id
+        || page.row.revision !== t.source_version || page.row.digest !== t.content_digest) break;
       if (!hydratedSourceRowEligible(input, effectiveAsOf, page.row)) break;
 
       const effectiveRow: SourceRootObserverRow = { ...page.row, content_complete: page.resourceLimited !== true && page.row.content_complete !== false };
-      const chunk = extractBoundedRowChunk(effectiveRow, readOffset, chunkCap);
-      let added = 0;
-      if (!isPassage && matchingSlot !== undefined && coveredCount === 0) {
-        const contiguous = chunk.chunkStart <= matchingSlot.end_byte && chunk.chunkEnd >= matchingSlot.start_byte &&
-          Math.max(matchingSlot.end_byte, chunk.chunkEnd) - Math.min(matchingSlot.start_byte, chunk.chunkStart) <= budgetMaxTokens;
-        added = !contiguous && reqIntervals.some((req) => chunk.chunkStart <= req.start_byte && req.end_byte <= chunk.chunkEnd)
-          ? rewindowSlotForWitness(matchingSlot, effectiveRow, input.as_of, chunk)
-          : upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens, readOffset, chunkCap);
-      } else {
-        added = upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens, readOffset, chunkCap);
-      }
+      const added = upsertHydratedRowIntoPool(input, pool, effectiveRow, budgetMaxTokens, readOffset, chunkCap);
 
       if (added > 0 && !addedRootSet.has(effectiveRow.root_id)) {
         addedRootSet.add(effectiveRow.root_id);
@@ -487,7 +400,7 @@ export function hydrateCallerPinnedObservations(params: Readonly<{
       }
       newlyCoveredBytes += added;
       if (page.resourceLimited === true) {
-        const stillUncovered = uncoveredIntervalsForSlot(pool.byRoot.get(t.root_id), reqIntervals, t, isPassage);
+        const stillUncovered = subtractByteIntervals(reqIntervals, coveredRangesForSlot(pool.byRoot.get(t.root_id), pinKey));
         if (stillUncovered.length > 0 && (input.task_evidence?.max_observation_steps ?? 0) === 0) hitResourceLimit = true;
       }
       if (hitResourceLimit || added === 0) break;

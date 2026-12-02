@@ -270,6 +270,7 @@ export {
   parsePinnedPublicSpanPin,
   prepareVerifiedEdgeCatalogIndex,
   requireHostSpan,
+  resolveIssuedPublicSliceSource,
   verifyCatalogBoundToExposure,
   type EdgeAdmissionOptions,
   type SpanCatalogOptions,
@@ -330,10 +331,11 @@ export {
   type SelectIntervalUnionPackInput
 } from "./recall/observation/interval-union-pack-selector.js";
 export {
+  deliveryExposureDigest,
   verifyDecodedDeliveryEvidence,
   type VerifyDecodedDeliveryEvidenceInput
 } from "./recall/observation/delivery-receipt-verifier.js";
-export { bindCallerTaskEvidence } from "./recall/observation/task-observation-loop.js";
+export { bindCallerTaskEvidence, bindCallerTaskEvidenceEdges } from "./recall/observation/task-observation-loop.js";
 export { sameStateRevisionDomain, resolveStateHolderKey } from "./recall/observation/task-state-reduction.js";
 export { normalizeBindingValue } from "./recall/observation/premise-bindings.js";
 export {

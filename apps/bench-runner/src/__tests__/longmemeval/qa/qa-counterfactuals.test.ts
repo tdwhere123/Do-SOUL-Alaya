@@ -35,9 +35,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       questionDate: "2023-07-20",
       objective: histPlan.objective,
       temporalRequirement: histPlan.temporalRequirement,
-      priorQueries: [],
       menu: [],
-      dirMenu: [],
       chat: vi.fn(async () => "{}")
     });
     expect(paddedOnlyBuilt.request.contract.temporal_requirement).toEqual({ kind: "any" });
@@ -227,9 +225,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       question: "How many paintings did I see?",
       questionDate: "2023-07-20",
       objective: { kind: "exact_count" },
-      priorQueries: [],
       menu: [{ ref: "C01", deliveryId: "del-1", label: "R01", startByte: 0, endByte: 22, spanId: "sp_1", text: "I saw those paintings." }],
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_historical", entity_slug: "those_paintings" },
@@ -279,6 +275,15 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
                 { goal_id: "g2", observation_id: "obs-uncovered", day_interval: ["2023-07-10", "2023-07-11"] }
               ],
               guards: [{ kind: "category_match", observation_id: "obs-1", required_value: true }]
+            },
+            {
+              bindings: { actor: "ada" },
+              day_range: [3, 5],
+              endpoints: [
+                { goal_id: "g1", observation_id: "obs-1", day_interval: ["2023-07-01", "2023-07-01"] },
+                { goal_id: "g2", observation_id: "obs-2", day_interval: ["2023-07-04", "2023-07-06"] }
+              ],
+              premises: [{ goal_id: "host_check", observation_id: "obs-uncovered" }]
             }
           ]
         }
@@ -287,11 +292,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     const calc = readPublicCalculationDisclosure(rawReceipt)!;
     const bundle = getCalculationProofBundle(calc)!;
     const visible = [{ root_id: "root-a", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: 20 }];
-    const filtered = verifyAndFilterCalculationForVisibleBytes(calc, bundle, visible, [{
-      objectId: "root-a",
-      content: "01234567890123456789",
-      sourceSegments: [{ root_id: "root-a", source_version: "v1", content_digest: digest, char_start: 0, char_end: 20, start_byte: 0, end_byte: 20 }]
-    }], [{ includedContentChars: 20 }]);
+    const filtered = verifyAndFilterCalculationForVisibleBytes(calc, bundle, visible);
     const filteredAlts = (filtered?.evidence_synthesis as { relational_join?: { conditional_endpoint_alternatives?: unknown[] } })?.relational_join?.conditional_endpoint_alternatives;
     expect(filteredAlts).toHaveLength(1);
 

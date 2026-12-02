@@ -1,9 +1,10 @@
 import {
   GapLegalActionSchema, canonicalJson,
   type GapLegalAction, type GroundedObservation, type MissingDistinction,
-  type ObservationReadTarget, type RoutableObservationReadTarget,
+  type ObservationReadTarget, type PassageDirectoryAttribution, type PhysicalByteInterval, type RoutableObservationReadTarget,
   type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
+import { versionedPinKey } from "./physical-interval-coverage.js";
 
 const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}]+/gu;
 const HAN_RE = /\p{Script=Han}/u;
@@ -13,21 +14,26 @@ const INTERROGATIVE_PUNCT_RE = /[?？¿؟]/u;
 export type CorpusTokenStats = Readonly<{ n: number; df: ReadonlyMap<string, number>; idf: (t: string) => number }>;
 export type UnaddressableClue = Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>;
 export type BridgeRecallHint = Readonly<{ query_hint: string; bridge_tokens: readonly string[] }>;
+type NavigationPin = Required<Pick<PhysicalByteInterval, "workspace_id" | "root_id" | "source_version" | "content_digest">>;
 
 export type DirectoryClueLike = Readonly<{
   label: string; line: string; opening_quote?: string;
   delivery_id?: string; workspace_id?: string; tokens?: readonly string[];
   statement_ids?: readonly string[];
+  // Bound by the host from the member index paired with the decoded delivery.
+  opening?: Readonly<{ pin: NavigationPin; start_byte: number; end_byte?: number }>;
 }>;
 export type UnreadSpanLike = Readonly<{
-  root_id: string; next_offset: number; workspace_id?: string; source_version?: string; content_digest?: string;
+  root_id: string; next_offset: number | null; workspace_id?: string; source_version?: string; content_digest?: string;
   label?: string; delivery_id?: string; has_prev_turn?: boolean; has_next_turn?: boolean;
+  unpinned_public_slot?: true;
 }>;
 export type RouteCtx = Readonly<{
   queryTokens: readonly string[]; unreadByRoot: ReadonlyMap<string, readonly UnreadSpanLike[]>;
   exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>; exposedSlots: ReadonlySet<string>;
   exposureWorkspaces: readonly string[]; directoryEntries: readonly DirectoryClueLike[];
-  isSettled: (action: GapLegalAction) => boolean; unaddressableClues: UnaddressableClue[]; stats: CorpusTokenStats;
+  isSettled: (action: GapLegalAction) => boolean; actionIdentity: (action: GapLegalAction) => string;
+  unaddressableClues: UnaddressableClue[]; stats: CorpusTokenStats;
 }>;
 
 export function tokenizeNeutral(text: string): readonly string[] {
@@ -110,29 +116,27 @@ export function directoryActionKey(target: RoutableObservationReadTarget): strin
   return canonicalJson(["open_directory_entry", target]);
 }
 
-export function directoryEntrySignature(entry: DirectoryClueLike, workspaceId: string): string | undefined {
-  if (entry.statement_ids !== undefined && entry.statement_ids.length > 0) {
-    return canonicalJson([workspaceId, "stmt", [...new Set(entry.statement_ids.map((id) => id.trim()).filter(Boolean))].sort()]);
-  }
-  const raw = entry.line.normalize("NFKC").toLowerCase().trim()
-    .replace(/^\[?r\d+\]?\s*[:|\-]?\s*/iu, "")
-    .replace(/(?:\u2026|\.{3})\s*$/u, "")
-    .trim();
-  if (raw.length === 0) return undefined;
-  const parts = raw.includes(";") ? raw.split(/\s*;\s*/u).filter((p) => p.length >= 12).sort() : [];
-  return parts.length >= 2 ? canonicalJson([workspaceId, "clauses", parts]) : canonicalJson([workspaceId, "line", raw]);
+export function directoryOpeningOffset(attribution: PassageDirectoryAttribution | undefined): number {
+  return attribution?.status === "quoted" ? attribution.start_byte ?? 0 : 0;
 }
 
-export function isDirectoryQuoteAlreadyExposed(
-  entry: DirectoryClueLike, workspaceId: string, exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
+export function directoryOpeningActionKey(entry: DirectoryClueLike): string | undefined {
+  const opening = entry.opening;
+  if (opening === undefined) return undefined;
+  return computeActionKey({
+    kind: "open_at", root_id: opening.pin.root_id, byte_offset: opening.start_byte,
+    target: { kind: "pinned_source", ...opening.pin }
+  });
+}
+
+export function isDirectoryOpeningExposed(
+  entry: DirectoryClueLike, exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
 ): boolean {
-  const normalize = (value: string): string => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
-  const quote = normalize(entry.opening_quote ?? "").replace(/(?:\u2026|\.{3})\s*$/u, "").trim();
-  if (quote.length < 18) return false;
-  for (const exposures of exposuresByPin.values()) {
-    if (exposures.some((exposure) => exposure.workspace_id === workspaceId && normalize(exposure.text).includes(quote))) return true;
-  }
-  return false;
+  const opening = entry.opening;
+  if (opening?.end_byte === undefined || opening.end_byte <= opening.start_byte) return false;
+  const { start_byte, end_byte } = opening;
+  return mergeExposureRanges(exposuresByPin.get(versionedPinKey(opening.pin)) ?? [])
+    .some((range) => range.start_byte <= start_byte && end_byte <= range.end_byte);
 }
 
 /**
@@ -154,7 +158,8 @@ export function selectRoutableActions(params: Readonly<{
     if (matched.length === 0 || (effectiveKeySet.size > 0 && !matched.some((t) => effectiveKeySet.has(t)))) return;
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces.length > 0 ? exposureWorkspaces : [obs.workspace_id]);
     if ("reason" in resolved) { unaddressableClues.push(resolved); return; }
-    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) return;
+    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label])) ||
+      isDirectoryOpeningExposed(entry, exposuresByPin)) return;
     dirHits.push({
       action: GapLegalActionSchema.parse({ kind: "open_directory_entry", label: entry.label, matched_tokens: matched.slice(0, 64), target: { kind: "delivery_slot", workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, label: entry.label } }),
       score: idfScore(matched, stats, effectiveKeySet), index
@@ -168,9 +173,12 @@ export function selectRoutableActions(params: Readonly<{
   for (const unread of obsUnread) {
     const exposure = obsPinExposures[0];
     if (exposure === undefined) continue;
-    const target = buildPinnedTarget(exposure, unread);
-    const hasOpenAt = unread.next_offset >= 0 && !mergeExposureRanges(obsPinExposures).some((e) => unread.next_offset >= e.start_byte && unread.next_offset < e.end_byte);
-    if (hasOpenAt) openList.push(GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: unread.next_offset, target }));
+    const target = buildUnreadTarget(unread, exposure);
+    if (target === undefined) continue;
+    const offset = unread.next_offset;
+    if (offset !== null && offset >= 0 && !mergeExposureRanges(obsPinExposures).some((e) => offset >= e.start_byte && offset < e.end_byte)) {
+      openList.push(GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: offset, target }));
+    }
     if (unread.has_prev_turn === true || unread.has_next_turn === true) {
       adjList.push(GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id: unread.root_id, adjacent_turns: 2, target }));
     }
@@ -190,14 +198,25 @@ export function selectRoutableActions(params: Readonly<{
   return { local, bridge };
 }
 
-export function buildPinnedTarget(exposure: SourceExposureDescriptor, unread: UnreadSpanLike): RoutableObservationReadTarget {
+export function buildPinnedTarget(pin: NavigationPin & Pick<SourceExposureDescriptor, "delivery_slot">, unread: UnreadSpanLike): RoutableObservationReadTarget {
   const atomicSlot = unread.delivery_id !== undefined && unread.label !== undefined
-    ? { delivery_id: unread.delivery_id, label: unread.label } : exposure.delivery_slot;
+    ? { delivery_id: unread.delivery_id, label: unread.label } : pin.delivery_slot;
   return {
-    kind: "pinned_source", workspace_id: exposure.workspace_id, root_id: exposure.root_id,
-    source_version: exposure.source_version, content_digest: exposure.content_digest,
+    kind: "pinned_source", workspace_id: pin.workspace_id, root_id: pin.root_id,
+    source_version: pin.source_version, content_digest: pin.content_digest,
     ...(atomicSlot === undefined ? {} : { delivery_id: atomicSlot.delivery_id, label: atomicSlot.label })
   };
+}
+
+export function buildUnreadTarget(unread: UnreadSpanLike, exposure?: SourceExposureDescriptor): RoutableObservationReadTarget | undefined {
+  if (unread.unpinned_public_slot === true) {
+    return unread.workspace_id === undefined || unread.delivery_id === undefined || unread.label === undefined ? undefined
+      : { kind: "delivery_slot", workspace_id: unread.workspace_id, delivery_id: unread.delivery_id, label: unread.label };
+  }
+  if (exposure !== undefined) return buildPinnedTarget(exposure, unread);
+  if (unread.workspace_id === undefined || unread.source_version === undefined || unread.content_digest === undefined) return undefined;
+  return buildPinnedTarget({ ...unread, workspace_id: unread.workspace_id,
+    source_version: unread.source_version, content_digest: unread.content_digest }, unread);
 }
 
 export function resolveDirectorySlotIdentity(
@@ -217,7 +236,9 @@ export function buildExposedSlotKeySet(exposures: readonly SourceExposureDescrip
   return set;
 }
 
-export function mergeExposureRanges(exposures: readonly SourceExposureDescriptor[]): readonly Readonly<{ start_byte: number; end_byte: number }>[] {
+export function mergeExposureRanges(
+  exposures: readonly Pick<SourceExposureDescriptor, "start_byte" | "end_byte">[]
+): readonly Readonly<{ start_byte: number; end_byte: number }>[] {
   if (exposures.length === 0) return [];
   const sorted = [...exposures].sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
   const ranges: Array<{ start_byte: number; end_byte: number }> = [];

@@ -227,7 +227,7 @@ describe("question-time native ordinary boundary", () => {
       delivered_intervals: [{ workspace_id: WORKSPACE, root_id: span1.root_id, source_version: "v1", content_digest: digest, start_byte: 0, end_byte: span1.abs_end }]
     });
     const corePlan = planTaskObservations({
-      contract: bound.contract, reduction: coreReduction, observations: [obs1], exposures: [exp1], allow_open_scope_bridge: true
+      contract: bound.contract, reduction: coreReduction, observations: [obs1], exposures: [exp1]
     });
     const coreBridgeQueries = corePlan.gaps
       .flatMap(g => (g.legal_action.kind === "bridge_recall" ? [g.legal_action.bridge_tokens.join(" ")] : []));
@@ -295,7 +295,7 @@ describe("question-time native ordinary boundary", () => {
       contract: bound.contract, observations: [obs1Same], exposures: [exp1, expTimeSame],
       delivered_intervals: [exp1, expTimeSame]
     });
-    const samePlan = planTaskObservations({ contract: bound.contract, reduction: sameRed, observations: [obs1Same], exposures: [exp1, expTimeSame], allow_open_scope_bridge: true });
+    const samePlan = planTaskObservations({ contract: bound.contract, reduction: sameRed, observations: [obs1Same], exposures: [exp1, expTimeSame] });
     const bridgeTexts = (plan: ReturnType<typeof planTaskObservations>) =>
       plan.gaps.flatMap(g => (g.legal_action.kind === "bridge_recall" ? [g.legal_action.bridge_tokens.join(" ")] : []));
     expect(sameQueries).toContain("art cube donated");
@@ -308,7 +308,7 @@ describe("question-time native ordinary boundary", () => {
       contract: bound.contract, observations: [obs1Mismatch], exposures: [exp1, expTimeMismatch],
       delivered_intervals: [exp1, expTimeMismatch]
     });
-    const mismatchPlan = planTaskObservations({ contract: bound.contract, reduction: mismatchRed, observations: [obs1Mismatch], exposures: [exp1, expTimeMismatch], allow_open_scope_bridge: true });
+    const mismatchPlan = planTaskObservations({ contract: bound.contract, reduction: mismatchRed, observations: [obs1Mismatch], exposures: [exp1, expTimeMismatch] });
     expect(mismatchRed.evidence_synthesis.confirmed_components).toEqual([]);
     expect(mismatchQueries).not.toContain("art cube donated");
     expect(bridgeTexts(mismatchPlan)).not.toContain("art cube donated");

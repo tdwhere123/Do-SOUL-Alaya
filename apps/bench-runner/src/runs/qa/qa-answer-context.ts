@@ -3,7 +3,7 @@ import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { formatIsoWithUtcWeekday, normalizePublicQaPassages, type QaPublicPassage } from "./qa-session-passage-pack.js";
 import {
   attachReceiptProofBundle, clampHighSurrogateBoundary, collectVisibleIntervalsFromExposures,
-  getCalculationProofBundle, readPublicCalculationDisclosure, selectReaderCalculationDisclosure,
+  getCalculationProofBundle, readPublicCalculationDisclosure, readReaderTaskReceipt, selectReaderCalculationDisclosure,
   verifyAndFilterCalculationForVisibleBytes, type QaObservedCountBounds, type QaPublicCalculationDisclosure,
   type QaTaskAnswerBounds, type QaUnresolvedResiduals
 } from "./qa-visible-calculation.js";
@@ -14,7 +14,7 @@ export {
 };
 
 export interface QaContextExposure { readonly objectId: string; readonly objectKind: string; readonly contentChars: number; readonly includedContentChars: number }
-export interface QaMemberIndexLine { readonly label?: string; readonly date?: string | null; readonly line: string }
+export interface QaMemberIndexLine { readonly label?: string; readonly deliveryId?: string; readonly date?: string | null; readonly line: string }
 export interface QaAnswerContextExtras {
   readonly memberIndex?: readonly QaMemberIndexLine[]; readonly calculation?: QaPublicCalculationDisclosure;
   readonly pinnedExcerpts?: readonly string[]; readonly alreadyConverged?: boolean;
@@ -213,7 +213,8 @@ function renderCalculation(calculation: QaPublicCalculationDisclosure | undefine
   if (calculation === undefined) return "";
   const u = calculation.unresolved, ob = calculation.observed_count_bounds, ab = calculation.task_answer_bounds;
   const lines = [
-    ...(calculation.scope_status !== "exhausted_under_contract" ? ["scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
+    ...(calculation.scope_status === "open" && calculation.semantic_status !== "certified_complete"
+      ? ["scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
     ...assignedLine("scope_status", calculation.scope_status), ...assignedLine("semantic_status", calculation.semantic_status),
     ...assignedLine("execution_status", calculation.execution_status), ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
     ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction), ...assignedLine("has_informative_bound", calculation.has_informative_bound),
@@ -227,9 +228,18 @@ function renderCalculation(calculation: QaPublicCalculationDisclosure | undefine
 
 function renderMemberIndex(memberIndex: readonly QaMemberIndexLine[]): string {
   if (memberIndex.length === 0) return "";
+  const deliveriesByLabel = new Map<string, Set<string | undefined>>();
+  for (const { label, deliveryId } of memberIndex) {
+    if (label === undefined) continue;
+    const deliveries = deliveriesByLabel.get(label) ?? new Set();
+    deliveries.add(deliveryId);
+    deliveriesByLabel.set(label, deliveries);
+  }
   return `[Member Index]\n${memberIndex.map((item, idx) => {
     const formatted = typeof item.date === "string" && item.date.length > 0 ? formatIsoWithUtcWeekday(item.date) : undefined;
-    return `[${item.label ?? `M${idx + 1}`}${formatted ? ` | recorded=${formatted}` : ""}] ${item.line}`;
+    const ambiguous = item.label !== undefined && (deliveriesByLabel.get(item.label)?.size ?? 0) > 1;
+    const source = ambiguous && item.deliveryId !== undefined ? ` | delivery=${item.deliveryId}` : "";
+    return `[${item.label ?? `M${idx + 1}`}${source}${formatted ? ` | recorded=${formatted}` : ""}] ${item.line}`;
   }).join("\n")}`;
 }
 
@@ -271,11 +281,11 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
   const bundle = getCalculationProofBundle(extras.calculation);
   let activeCalc = extras.calculation;
 
-  for (let pass = 0; pass < 4; pass += 1) {
+  for (let pass = 0; ; pass += 1) {
     let prefixSection = renderCalculation(activeCalc);
     if (prefixSection.length > cap) { activeCalc = undefined; prefixSection = ""; }
     const prefixLen = prefixSection.length > 0 ? prefixSection.length + 2 : 0;
-    const reservedOverhead = prefixLen + baseSuffixLen;
+    const reservedOverhead = prefixLen + (bundle !== undefined && activeCalc !== undefined ? 0 : baseSuffixLen);
     const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
     const { text, exposures, contentStarts, clipped: passagesClipped } = stitchPassages(nonEmpty, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
     const clampExposures = (bound: number) => exposures.map((exp, idx) => {
@@ -290,12 +300,11 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
     const actualExposures = clampExposures(safeCap);
     const clipped = passagesClipped || combined.length > safeCap || actualExposures.some((e) => e.includedContentChars < e.contentChars);
     const calculationDisclosed = prefixSection.length > 0 && context.length >= prefixSection.length && context.startsWith("[Public calculation]");
-    if (bundle === undefined || activeCalc === undefined || pass === 3) return { context, exposures: actualExposures, clipped, calculationDisclosed };
-    const nextCalc = verifyAndFilterCalculationForVisibleBytes(activeCalc, bundle, collectVisibleIntervalsFromExposures(nonEmpty, actualExposures), nonEmpty, actualExposures);
+    if (bundle === undefined || activeCalc === undefined) return { context, exposures: actualExposures, clipped, calculationDisclosed };
+    const nextCalc = verifyAndFilterCalculationForVisibleBytes(activeCalc, bundle, collectVisibleIntervalsFromExposures(nonEmpty, actualExposures));
     if (renderCalculation(nextCalc) === prefixSection) return { context, exposures: actualExposures, clipped, calculationDisclosed };
-    activeCalc = nextCalc;
+    activeCalc = pass >= 3 ? undefined : nextCalc;
   }
-  return { context: "", exposures: [] as QaContextExposure[], clipped: false, calculationDisclosed: false };
 }
 
 export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[]): string {
@@ -307,11 +316,14 @@ export function formatPublicRecallContext(delivered: readonly QaPublicPassage[],
   return { context: receipt.context, contextChars: receipt.context.length, clipped: receipt.clipped };
 }
 
-function readMemberIndex(value: unknown): QaMemberIndexLine[] | undefined {
+function readMemberIndex(value: unknown, fallbackDeliveryId: unknown): QaMemberIndexLine[] | undefined {
   const lines = Array.isArray(value) ? value.flatMap((item) => {
     const r = asRecord(item);
+    const deliveryId = typeof r?.delivery_id === "string" && r.delivery_id.length > 0 ? r.delivery_id : fallbackDeliveryId;
     return r !== undefined && typeof r.line === "string"
-      ? [{ line: r.line, ...(typeof r.label === "string" ? { label: r.label } : {}), ...(r.date === null || typeof r.date === "string" ? { date: r.date } : {}) }] : [];
+      ? [{ line: r.line, ...(typeof r.label === "string" && r.label.length > 0 ? { label: r.label } : {}),
+        ...(typeof deliveryId === "string" && deliveryId.length > 0 ? { deliveryId } : {}),
+        ...(r.date === null || typeof r.date === "string" ? { date: r.date } : {}) }] : [];
   }) : [];
   return lines.length === 0 ? undefined : lines;
 }
@@ -320,8 +332,8 @@ function readMemberIndex(value: unknown): QaMemberIndexLine[] | undefined {
 export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContextExtras {
   const record = asRecord(recallResult);
   if (record === undefined) return {};
-  const rawReceipt = record.task_delivery_receipt ?? asRecord(record.execution_receipt)?.task_delivery_receipt;
+  const rawReceipt = readReaderTaskReceipt(record);
   const calculation = attachReceiptProofBundle(readPublicCalculationDisclosure(rawReceipt), rawReceipt);
-  const memberIndex = readMemberIndex(record.member_index ?? record.directory);
+  const memberIndex = readMemberIndex(record.member_index ?? record.directory, record.delivery_id);
   return { ...(memberIndex === undefined ? {} : { memberIndex }), ...(calculation === undefined ? {} : { calculation }) };
 }

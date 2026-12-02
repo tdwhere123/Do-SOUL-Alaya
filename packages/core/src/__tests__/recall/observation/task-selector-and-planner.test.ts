@@ -111,7 +111,8 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     // Retry via same receipt_id is idempotent (no extra spend); new receipt_id with observed clears failure & settles
     const idem = advanceTaskObservationSession(sess, { receipt_id: "rc-1", action_key: topGap.action_key, cost: 2, outcome: "observed" });
     expect(idem.spent_budget).toBe(2);
-    const settled = advanceTaskObservationSession(sess, { receipt_id: "rc-2", action_key: topGap.action_key, cost: 1, outcome: "observed" });
+    const settled = advanceTaskObservationSession(sess, { receipt_id: "rc-2", action_key: topGap.action_key, cost: 1, outcome: "observed",
+      newly_covered_bytes: 1, newly_admitted_count: 0 });
     expect(settled.settled_action_keys).toEqual([topGap.action_key]);
     expect(settled.failed_action_keys).toEqual([]);
     const afterSettle = planTaskObservations({
@@ -897,6 +898,8 @@ describe("TaskContract-aware Pack Selector & Brzozowski Observation Planner", ()
     const sess = createTaskObservationSession({ total_budget: 10, finalization_reserve: 2, max_steps: 4 });
     const rlSess = advanceTaskObservationSession(sess, { action_key: outPlan.gaps[0]!.action_key, cost: 0, outcome: "resource_limited" });
     expect(rlSess.last_read_failed).toBe(false);
+    expect(rlSess.spent_budget).toBe(0);
+    expect(rlSess.remaining_budget).toBe(10);
     expect(rlSess.settled_action_keys).toEqual([]);
     expect(rlSess.failed_action_keys).toEqual([]);
     expect(checkObservationReservation(rlSess, 1).allowed).toBe(false);

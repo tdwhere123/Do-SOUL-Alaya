@@ -17,12 +17,14 @@ import {
 } from "@do-soul/alaya-protocol";
 import { sourceFactKey, type BoundSourceFacts } from "../conditional-field/engine/binding-environment.js";
 import type { ObserverReaders } from "../conditional-field/observers/observe.js";
+import { versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { SOURCE_IDENTITY_HYDRATE_RESERVE, sourceNativeReadCounts, validateSourceObserverPage } from "../conditional-field/observers/observe-ports.js";
 import { createContentPreview } from "./recall-service-helpers.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import { projectSourceDisclosure } from "./source-disclosure.js";
 import { minHydratedSourceEntryBytes, sourceDeliveryEnds } from "./source-delivery-prefix.js";
 import { classifyNextExtensionDependencies } from "./source-dependency-delivery.js";
+import type { SelectedTaskWitnessWindow } from "./task-witness-windows.js";
 
 export const MEMORY_PAYLOAD_READ_RESERVE = 2 + SOURCE_IDENTITY_HYDRATE_RESERVE;
 
@@ -63,7 +65,7 @@ export class BoundedIndexPayload {
     this.remainingMemoryBytes = input.remainingMemoryBytes;
   }
 
-  public finalize(entries: readonly IndexEntry[], allowance: number): Readonly<{
+  public finalize(entries: readonly IndexEntry[], allowance: number, witnessWindows?: ReadonlyMap<string, SelectedTaskWitnessWindow>): Readonly<{
     readonly remaining: number;
     readonly complete: boolean;
     readonly retryable: boolean;
@@ -86,6 +88,18 @@ export class BoundedIndexPayload {
     for (const entry of entries) {
       const cacheKey = indexEntryCacheKey(entry);
       const objectId = indexMemoryObjectId(entry);
+      const window = witnessWindows === undefined || entry.target.kind !== "source_evidence"
+        ? undefined : witnessWindows.get(versionedPinKey(entry.target));
+      if (window !== undefined) {
+        const bytes = Buffer.byteLength(window.preview, "utf8") + Buffer.byteLength(JSON.stringify(window.metadata ?? {}), "utf8");
+        if (remaining < 1 || bytes > this.remainingMemoryBytes) { complete = false; retryable = true; continue; }
+        remaining -= 1;
+        this.consumeSourceMemory(bytes, cacheKey);
+        this.lockDeliveredFragment(entry, window.preview, window.span);
+        this.sourceMetadata[cacheKey] = window.metadata ?? {};
+        trackMinBytes(entry, cacheKey);
+        continue;
+      }
       if (entry.target.kind === "memory_entry" && objectId !== undefined && !this.previews.has(cacheKey)) {
         this.previews.delete(objectId);
       }

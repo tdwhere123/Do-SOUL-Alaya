@@ -1,11 +1,12 @@
 import { SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema, decodePageSourceDisclosure, sourceDisclosure, type PhysicalByteInterval, type SourceDisclosure } from "@do-soul/alaya-protocol";
-import { versionedPinKey } from "@do-soul/alaya-core";
+import { mergeVersionedPhysicalIntervals, versionedPinKey } from "@do-soul/alaya-core";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { resolveDialogueSpeaker } from "./qa-answer-context.js";
 import { asPublicRecord, collectResponseRows, extractVerifiableRowFragments, sourceTargetOf, toQaPublicPassage, verifiableRowIntervals } from "./qa-public-recall.js";
+import { projectReaderSourceRow, receiptExposureDigests } from "./qa-reader-source-proof.js";
 import {
-  areSourceSegmentsPhysicallySubsumed, buildCandidateSourceSegments, clampHighSurrogateBoundary, compactTextWithSegments,
-  extractProtectedProofCharRanges, formatIsoWithUtcWeekday, projectSegmentsThroughContentEdit, type QaContentKeptRange
+  areSourceSegmentsPhysicallySubsumed, calculationProofPins, candidateCoversProofPin, clampHighSurrogateBoundary, compactTextWithSegments,
+  extractProtectedProofCharRanges, formatIsoWithUtcWeekday, projectSegmentsThroughContentEdit, readCalculationProofBundle, readReaderTaskReceipt, type QaContentKeptRange
 } from "./qa-visible-calculation.js";
 
 export { formatIsoWithUtcWeekday };
@@ -37,7 +38,7 @@ export interface PackedDeliveredPassages {
 }
 interface NormalizedResponseRow {
   readonly candidate: QaDeliveredCandidate; readonly row: Record<string, unknown>;
-  readonly target: Record<string, unknown> | undefined; readonly rootId: string | undefined;
+  readonly rootId: string | undefined; readonly pinKey: string | undefined; readonly allFragmentsPinned: boolean;
   readonly intervals: readonly { start: number; end: number }[];
 }
 interface StagedPassageEntry {
@@ -65,8 +66,11 @@ export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[])
 
 export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput): PackedDeliveredPassages {
   const hasRoundBreakdown = input.initialRecall !== undefined || (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
-  const { staged, deliveredIntervals } = stagePassagesForPacking(input, hasRoundBreakdown);
-  const grouped = deduplicateContainedPassages(orderBySessionGroups(staged), input.workspaceId);
+  const bundle = readCalculationProofBundle(readReaderTaskReceipt(input.finalRecall));
+  const proofPins = input.recoverableOperandPins ?? (bundle === undefined ? [] : calculationProofPins(bundle));
+  const workspaceId = input.workspaceId ?? bundle?.workspaceId;
+  const { staged, deliveredIntervals } = stagePassagesForPacking(input, hasRoundBreakdown, proofPins, workspaceId);
+  const grouped = deduplicateContainedPassages(orderBySessionGroups(staged), workspaceId);
   const ordered = hasRoundBreakdown ? boundOrderedPassages(grouped, input.maxPackedPassages ?? MAX_PACKED_PASSAGES) : grouped;
   const tierByObjectId = new Map<string, 0 | 1 | 2>(), pinnedObjectIds = new Set<string>();
   for (const entry of ordered) {
@@ -79,7 +83,7 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
   );
   const passages = input.passageCharBudget === undefined
     ? basePassages
-    : compactLowerTierDistractors(basePassages, tierByObjectId, input.passageCharBudget, input.recoverableOperandPins, input.workspaceId);
+    : compactLowerTierDistractors(basePassages, tierByObjectId, input.passageCharBudget, proofPins, workspaceId);
   return { passages, deliveredIntervals, tierByObjectId, pinnedObjectIds };
 }
 
@@ -140,42 +144,38 @@ function boundOrderedPassages(ordered: readonly StagedPassageEntry[], maxCount: 
 }
 
 function stagePassagesForPacking(
-  input: PackDeliveredPassagesInput, hasRoundBreakdown: boolean
+  input: PackDeliveredPassagesInput, hasRoundBreakdown: boolean, proofPins: readonly PhysicalByteInterval[], workspaceId?: string
 ): { readonly staged: StagedPassageEntry[]; readonly deliveredIntervals: PhysicalByteInterval[] } {
-  const coveredByPin = new Map<string, Array<{ start: number; end: number }>>(), operandRanges = new Map<string, PhysicalByteInterval[]>();
-  for (const pin of input.recoverableOperandPins ?? []) {
-    const key = versionedPinKey(pin, input.workspaceId), ranges = operandRanges.get(key) ?? [];
-    ranges.push(pin); operandRanges.set(key, ranges);
-  }
+  const coveredByPin = new Map<string, Array<{ start: number; end: number }>>();
+  const operandRanges = mergeVersionedPhysicalIntervals(proofPins, workspaceId);
   const seenFallback = new Set<string>(), deliveredIntervals: PhysicalByteInterval[] = [], staged: StagedPassageEntry[] = [];
   const sessionByRootId = new Map<string, string>();
-  const finalRows = normalizeOneResponse(input.finalRecall, sessionByRootId, input.workspaceId);
-  const pointerGroups = (input.pointerResponses ?? []).map((resp) => normalizeOneResponse(resp, sessionByRootId, input.workspaceId));
-  const bridgeGroups = (input.bridgeResponses ?? []).map((resp) => normalizeOneResponse(resp, sessionByRootId, input.workspaceId));
-  const initialRows = input.initialRecall !== undefined ? normalizeOneResponse(input.initialRecall, sessionByRootId, input.workspaceId) : [];
-  const fallbackGroups = !hasRoundBreakdown ? (input.fallbackAccumulated ?? []).map((r) => normalizeOneResponse(r, sessionByRootId, input.workspaceId)) : [];
+  const normalize = (response: unknown) => normalizeOneResponse(response, sessionByRootId, proofPins, workspaceId);
+  const finalRows = normalize(input.finalRecall);
+  const pointerGroups = (input.pointerResponses ?? []).map(normalize);
+  const bridgeGroups = (input.bridgeResponses ?? []).map(normalize);
+  const initialRows = input.initialRecall !== undefined ? normalize(input.initialRecall) : [];
+  const fallbackGroups = !hasRoundBreakdown ? (input.fallbackAccumulated ?? []).map(normalize) : [];
   assignPointerComponentSessions([...pointerGroups, ...fallbackGroups], sessionByRootId);
 
   const isAdmittedRow = (item: NormalizedResponseRow): boolean => {
     if (input.admittedRootIds?.has(item.candidate.objectId) || (item.rootId !== undefined && input.admittedRootIds?.has(item.rootId))) return true;
-    const pin = physicalRowPin(item, input.workspaceId);
-    return pin !== undefined && (operandRanges.get(versionedPinKey(pin)) ?? []).some((span) =>
-      item.intervals.some((iv) => iv.start < span.end_byte && iv.end > span.start_byte));
+    return candidateCoversProofPin(item.candidate, operandRanges, workspaceId);
   };
   const acceptEntry = (raw: NormalizedResponseRow, baseTier: 1 | 2): boolean => {
     const item = trimUnpinnedOpenedCoverage(raw, input); if (item === undefined) return false;
-    const { candidate, rootId, intervals } = item, pin = physicalRowPin(item, input.workspaceId);
-    const pinKey = pin === undefined ? undefined : versionedPinKey(pin);
-    if (rootId !== undefined && intervals.length > 0) {
-      const key = pinKey ?? JSON.stringify([rootId, candidate.objectId]), covered = coveredByPin.get(key) ?? [];
-      if (intervals.every((iv) => isIntervalCovered(covered, iv))) return false;
-      coveredByPin.set(key, coalesceIntervals([...covered, ...intervals]));
-      if (pin !== undefined) for (const iv of intervals) deliveredIntervals.push({ ...pin, start_byte: iv.start, end_byte: iv.end });
+    const { candidate, rootId, intervals, pinKey } = item, segments = candidate.sourceSegments ?? [];
+    if (pinKey !== undefined && item.allFragmentsPinned) {
+      const pinnedRanges = segments.map((segment) => ({ start: segment.start_byte, end: segment.end_byte }));
+      const covered = coveredByPin.get(pinKey) ?? [];
+      if (pinnedRanges.every((iv) => isIntervalCovered(covered, iv))) return false;
+      coveredByPin.set(pinKey, coalesceIntervals([...covered, ...pinnedRanges]));
     } else {
       const fallbackKey = `${candidate.objectId}\0${candidate.eventDate ?? ""}\0${candidate.content.trim()}`;
       if (seenFallback.has(fallbackKey)) return false;
       seenFallback.add(fallbackKey);
     }
+    for (const { char_start: _start, char_end: _end, ...span } of segments) deliveredIntervals.push(span);
     const enriched = enrichCandidateSession(candidate, rootId, sessionByRootId);
     const parsedTurn = parseSessionTurn(enriched.sessionId ?? enriched.objectId);
     staged.push({
@@ -299,22 +299,23 @@ export function compactLowerTierDistractors(
   return result;
 }
 
-function normalizeOneResponse(response: unknown, sessionByRootId: Map<string, string>, fallbackWorkspaceId?: string): NormalizedResponseRow[] {
+function normalizeOneResponse(
+  response: unknown, sessionByRootId: Map<string, string>, proofPins: readonly PhysicalByteInterval[], workspaceId?: string
+): NormalizedResponseRow[] {
   const rows = collectResponseRows(response);
   if (rows.length === 0) return [];
   const normalized = normalizePublicQaPassages(rows.map((row, index) => toQaPublicPassage(row, index)));
   const out: NormalizedResponseRow[] = [];
+  const exposureDigests = receiptExposureDigests(response);
   for (let i = 0; i < rows.length; i += 1) {
     const baseCand = normalized[i]!;
     if (baseCand.content.trim().length === 0) continue;
     const row = rows[i]!, target = sourceTargetOf(row);
-    const rootId = typeof target?.root_id === "string" && target.root_id.length > 0 ? target.root_id : undefined;
+    const { pin, segments, allFragmentsPinned } = projectReaderSourceRow(row, target, proofPins, workspaceId, exposureDigests);
+    const rootId = pin?.root_id;
     if (rootId !== undefined && typeof baseCand.sessionId === "string" && baseCand.sessionId.length > 0) sessionByRootId.set(rootId, baseCand.sessionId);
-    const frags = extractVerifiableRowFragments(row);
-    const pin = physicalRowPin({ target, rootId }, fallbackWorkspaceId);
-    const sourceSegments = pin !== undefined ? buildCandidateSourceSegments(baseCand.content, frags, pin) : undefined;
-    const candidate = sourceSegments === undefined ? baseCand : { ...baseCand, sourceSegments };
-    out.push({ candidate, row, target, rootId, intervals: verifiableRowIntervals(row, target) });
+    const candidate = segments.length === 0 ? baseCand : { ...baseCand, sourceSegments: segments };
+    out.push({ candidate, row, rootId, allFragmentsPinned, pinKey: pin === undefined ? undefined : versionedPinKey(pin, workspaceId), intervals: verifiableRowIntervals(row, target) });
   }
   inferAdjacentRowSessions(rows, out, sessionByRootId);
   return out;
@@ -405,12 +406,6 @@ function orderBySessionGroups(entries: readonly StagedPassageEntry[]): StagedPas
   return out;
 }
 
-function physicalRowPin({ target, rootId }: Pick<NormalizedResponseRow, "target" | "rootId">, fallbackWorkspaceId?: string): Omit<PhysicalByteInterval, "start_byte" | "end_byte"> | undefined {
-  const sv = typeof target?.source_version === "string" ? target.source_version : undefined, cd = typeof target?.content_digest === "string" ? target.content_digest : undefined;
-  if (rootId === undefined || sv === undefined || cd === undefined) return undefined;
-  const ws = typeof target?.workspace_id === "string" && target.workspace_id.length > 0 ? target.workspace_id : fallbackWorkspaceId;
-  return { ...(ws === undefined ? {} : { workspace_id: ws }), root_id: rootId, source_version: sv, content_digest: cd };
-}
 function decodePageDisclosures(delivered: readonly QaPublicPassage[]): (SourceDisclosure | undefined)[] {
   let anchor: SourceDisclosure | undefined;
   return delivered.map((candidate) => {

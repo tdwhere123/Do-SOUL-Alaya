@@ -114,6 +114,8 @@ export type SourceRootHydrateObserverPage = Readonly<{
   readonly nativeWork?: number;
   readonly unavailable: boolean;
   readonly resourceLimited?: boolean;
+  /** True when the requested source window was clipped by bounded storage, independently of native resource exhaustion. */
+  readonly contentWindowClipped?: boolean;
 }>;
 
 export type RelationObserverRow = Readonly<{

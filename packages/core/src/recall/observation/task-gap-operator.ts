@@ -9,15 +9,15 @@ import {
 import { CoreError } from "../../shared/errors.js";
 import { evaluateTemporalReading } from "./mention-component-contraction.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { navigationSettlement } from "./task-navigation-settlement.js";
+import { navigationActionIdentity, navigationSettlement } from "./task-navigation-settlement.js";
 import { scoreOperandActions, UNREAD_DISAGREEMENT, type ObservationOpportunity } from "./task-operand-actions.js";
 import { assertFiniteNonNegative, checkObservationReservation, createTaskObservationSession } from "./task-observation-session.js";
 
 import {
-  buildCorpusTokenStats, buildExposedSlotKeySet, buildPinnedTarget, computeActionKey, directoryEntrySignature,
-  exposureHasInterrogativePrompt, isDistinctiveInCorpus, mergeExposureRanges, resolveDirectorySlotIdentity,
+  buildCorpusTokenStats, buildExposedSlotKeySet, buildUnreadTarget, computeActionKey,
+  exposureHasInterrogativePrompt, isDirectoryOpeningExposed, isDistinctiveInCorpus, mergeExposureRanges, resolveDirectorySlotIdentity,
   scoreQueryMatch, selectRoutableActions, tokenizeNeutral, tokensMorphologicallyClose,
-  type BridgeRecallHint, type CorpusTokenStats, type DirectoryClueLike, type RouteCtx, type UnaddressableClue
+  type BridgeRecallHint, type CorpusTokenStats, type DirectoryClueLike, type RouteCtx, type UnaddressableClue, type UnreadSpanLike
 } from "./task-gap-routing.js";
 
 export {
@@ -31,10 +31,7 @@ const isPrimaryDistinction = (d: MissingDistinction): boolean =>
   d === "temporal_qualification" || d === "holder_attribution" || d === "category_qualification" || d === "realization_state";
 
 export type DirectoryClueEntry = DirectoryClueLike;
-export type UnreadSpanHint = Readonly<{
-  root_id: string; next_offset: number; workspace_id?: string; source_version?: string; content_digest?: string;
-  label?: string; delivery_id?: string; has_prev_turn?: boolean; has_next_turn?: boolean;
-}>;
+export type UnreadSpanHint = UnreadSpanLike;
 export type PlanTaskObservationsInput = Readonly<{
   contract: TaskContract; reduction: TaskEvidenceReduction; observations: readonly GroundedObservation[];
   exposures: readonly SourceExposureDescriptor[]; unread_spans?: readonly UnreadSpanHint[];
@@ -42,7 +39,6 @@ export type PlanTaskObservationsInput = Readonly<{
   action_cost_estimate?: number; meter?: SourceSemanticResourceLedger;
   equality_edges?: readonly GroundedEqualityEdge[];
   bridge_hints?: readonly BridgeRecallHint[];
-  allow_open_scope_bridge?: boolean;
 }>;
 export type TaskObservationPlan = Readonly<{
   semantic_status: SemanticStatus; execution_status: TaskExecutionStatus;
@@ -69,6 +65,7 @@ export function findUnopenedMatchingDirectoryClues(
   const rawQuery = directoryQueryTokens(contract);
   if (directoryEntries.length === 0 || rawQuery.length === 0) return { routable: [], unaddressable: [] };
   const stats = buildCorpusTokenStats(exposures, directoryEntries), exposedSlots = buildExposedSlotKeySet(exposures), exposureWorkspaces = [...new Set(exposures.map((e) => e.workspace_id))];
+  const exposuresByPin = groupBy(exposures, versionedPinKey);
   const scored: Array<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[]; score: number; has_distinctive: boolean; index: number }> = [];
   const unaddressable: UnaddressableClue[] = [];
   directoryEntries.forEach((entry, index) => {
@@ -76,7 +73,8 @@ export function findUnopenedMatchingDirectoryClues(
     if (m.matched.length === 0) return;
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces);
     if ("reason" in resolved) { unaddressable.push(resolved); return; }
-    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label]))) return;
+    if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label])) ||
+      isDirectoryOpeningExposed(entry, exposuresByPin)) return;
     scored.push({ entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, matched_tokens: m.matched, score: m.score, has_distinctive: m.hasDistinctive, index });
   });
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
@@ -94,18 +92,16 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
   input.meter?.charge(input.observations.length + (input.directory_entries?.length ?? 0) + 1, 256, "task observation planning");
   const unaddressableClues: UnaddressableClue[] = [];
   const gaps = reduction.semantic_status === "partial_with_bounds" ? planUnsettledActions(input, contract, session, actionCost, unaddressableClues) : [];
-  const settled = new Set(session.settled_action_keys);
-  const failed = new Set(session.failed_action_keys);
-  const isSettled = navigationSettlement(settled, groupBy(input.exposures, versionedPinKey), input.directory_entries ?? []);
-  const executableGaps = gaps.filter((g) => !failed.has(g.action_key) && !isSettled(g.legal_action));
-  const minRequiredReserve = executableGaps.length > 0
-    ? Math.min(...executableGaps.map((g) => (g.legal_action.kind === "bridge_recall" ? Math.max(actionCost, 2) : actionCost)))
+  const minRequiredReserve = gaps.length > 0
+    ? Math.min(...gaps.map((g) => (g.legal_action.kind === "bridge_recall" ? Math.max(actionCost, 2) : actionCost)))
     : actionCost;
   const unresolved = reduction.semantic_status !== "certified_complete" && (
-    reduction.conflicts.length > 0 || reduction.scope_status === "open" || reduction.operand_gaps.length > 0 || executableGaps.length > 0);
-  const status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, executableGaps, minRequiredReserve, unresolved));
+    reduction.conflicts.length > 0 || reduction.scope_status === "open" || reduction.operand_gaps.length > 0 || gaps.length > 0);
+  const status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, minRequiredReserve, unresolved));
   const stopReason = status === "action_available" ? null : status !== "action_exhausted" ? status
-    : !unresolved ? "no_unresolved_gaps" : session.settled_action_keys.length === 0 ? "no_distinguishing_actions" : "action_exhausted";
+    : !unresolved ? "no_unresolved_gaps"
+      : session.settled_action_keys.length === 0 && (session.attempted_action_keys?.length ?? 0) === 0
+        ? "no_distinguishing_actions" : "action_exhausted";
   return {
     semantic_status: reduction.semantic_status, execution_status: status, execution_stop_reason: stopReason, gaps,
     unaddressable_clues: dedupeUnaddressable(unaddressableClues),
@@ -122,17 +118,19 @@ function planUnsettledActions(
   const directoryEntries = input.directory_entries ?? [];
   const stats = buildCorpusTokenStats(input.exposures, directoryEntries);
   const exposuresByPin = groupBy(input.exposures, versionedPinKey);
+  const exposureWorkspaces = [...new Set(input.exposures.map((e) => e.workspace_id))];
+  const actionIdentity = navigationActionIdentity(directoryEntries, exposureWorkspaces);
   const route: RouteCtx = {
     queryTokens, unreadByRoot: groupBy(input.unread_spans ?? [], (u) => u.root_id),
     exposuresByPin, exposedSlots: buildExposedSlotKeySet(input.exposures),
-    exposureWorkspaces: [...new Set(input.exposures.map((e) => e.workspace_id))],
-    directoryEntries, isSettled: navigationSettlement(new Set(session.settled_action_keys), exposuresByPin, directoryEntries),
+    exposureWorkspaces,
+    directoryEntries, isSettled: navigationSettlement(session, actionIdentity), actionIdentity,
     unaddressableClues, stats
   };
   const residual = collectResidualObservationGaps(input, stats, queryTokens);
   const operands = scoreOperandActions({ contract, reduction: input.reduction, route, observations: input.observations,
     consecutiveLocalSteps: session.consecutive_local_steps ?? 0,
-    hints: input.bridge_hints, allowOpenScopeBridge: input.allow_open_scope_bridge });
+    hints: input.bridge_hints });
   const residualOps = scoreResidualActions(route, residual, operands.hasTargetedProbe);
   const specific = [...residualOps, ...operands.opportunities];
   const navigation = collectScoredUnreadAndDirectoryGaps(input, contract, route, operands.hasTargetedProbe)
@@ -182,7 +180,7 @@ function rankObservationActions(
   const byAction = new Map<string, RankedAction>();
   for (const item of opportunities) {
     if (route.isSettled(item.action)) continue;
-    const key = computeActionKey(item.action);
+    const key = route.actionIdentity(item.action);
     const score = item.incidence * (item.weight ?? 1);
     const group: RankedAction = byAction.get(key) ?? { best: item, terms: new Map(), cited: new Set(), tieScore: 0 };
     group.terms.set(item.obligation, Math.max(group.terms.get(item.obligation) ?? 0, score));
@@ -200,11 +198,14 @@ function rankObservationActions(
     return Math.max(navFloor, specificSum) / cost;
   };
   return [...byAction].sort(([, a], [, b]) => score(b) - score(a) || b.tieScore - a.tieScore)
-    .map(([actionKey, { best, cited }]) => TaskObservationGapSchema.parse({
-      gap_id: canonicalJson([taskRevision, best.distinction, actionKey]), action_key: actionKey, task_revision: taskRevision,
-      cited_observation_ids: [...cited], disagreement: [...best.disagreement],
-      missing_distinction: best.distinction, legal_action: best.action, evidence_weight: 0
-    }));
+    .map(([, { best, cited }]) => {
+      const actionKey = computeActionKey(best.action);
+      return TaskObservationGapSchema.parse({
+        gap_id: canonicalJson([taskRevision, best.distinction, actionKey]), action_key: actionKey, task_revision: taskRevision,
+        cited_observation_ids: [...cited], disagreement: [...best.disagreement],
+        missing_distinction: best.distinction, legal_action: best.action, evidence_weight: 0
+      });
+    });
 }
 
 function collectResidualObservationGaps(
@@ -265,24 +266,26 @@ function collectScoredUnreadAndDirectoryGaps(
   const obsByPin = groupBy(input.observations, versionedPinKey);
   const candidates: NavigationMatch[] = [];
   const query = directoryQueryTokens(contract);
-  for (const [pinKey, exposures] of route.exposuresByPin) {
-    const rep = exposures[0]!;
-    const hints = route.unreadByRoot.get(rep.root_id) ?? [];
-    if (hints.length === 0) continue;
-    const obsOnPin = obsByPin.get(pinKey) ?? [];
-    const match = scoreQueryMatch(new Set(exposures.flatMap((e) => tokenizeNeutral(e.text))), query, route.stats);
-    const incidence = !hasTargetedProbe && obsOnPin.length === 0 && match.hasDistinctive ? 0.95 : 0.35;
-    const ranges = mergeExposureRanges(exposures);
-    for (const unread of hints) {
-      if ((unread.workspace_id !== undefined && rep.workspace_id !== unread.workspace_id) ||
-        (unread.source_version !== undefined && rep.source_version !== unread.source_version) ||
-        (unread.content_digest !== undefined && rep.content_digest !== unread.content_digest)) continue;
-      const target = buildPinnedTarget(rep, unread);
-      if (unread.next_offset >= 0 && !ranges.some((range) => unread.next_offset >= range.start_byte && unread.next_offset < range.end_byte)) {
-        const action = GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: unread.next_offset, target });
+  const representativesByRoot = groupBy([...route.exposuresByPin.values()].map((exposures) => exposures[0]!), (e) => e.root_id);
+  for (const unread of input.unread_spans ?? []) {
+    const targetWithPin = buildUnreadTarget(unread);
+    const targets = targetWithPin !== undefined ? [targetWithPin] : (representativesByRoot.get(unread.root_id) ?? [])
+      .filter((e) => (unread.workspace_id === undefined || e.workspace_id === unread.workspace_id) &&
+        (unread.source_version === undefined || e.source_version === unread.source_version) &&
+        (unread.content_digest === undefined || e.content_digest === unread.content_digest))
+      .flatMap((e) => buildUnreadTarget(unread, e) ?? []);
+    for (const target of targets) {
+      const pinKey = target.kind === "pinned_source" ? versionedPinKey(target) : undefined;
+      const exposures = pinKey === undefined ? [] : route.exposuresByPin.get(pinKey) ?? [];
+      const obsOnPin = pinKey === undefined ? [] : obsByPin.get(pinKey) ?? [];
+      const match = scoreQueryMatch(new Set(exposures.flatMap((e) => tokenizeNeutral(e.text))), query, route.stats);
+      const incidence = !hasTargetedProbe && obsOnPin.length === 0 && match.hasDistinctive ? 0.95 : 0.35;
+      const offset = unread.next_offset;
+      if (offset !== null && offset >= 0 && !mergeExposureRanges(exposures).some((range) => offset >= range.start_byte && offset < range.end_byte)) {
+        const action = GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: offset, target });
         candidates.push({ action, incidence, tieScore: match.score + 1e-6 });
       }
-      if ((unread.has_prev_turn === true || unread.has_next_turn === true) && match.matched.length > 0 &&
+      if ((unread.has_prev_turn === true || unread.has_next_turn === true) &&
         (obsOnPin.length === 0 || obsOnPin.some((obs) => obs.subject_match !== "false" && obs.category_match !== "false"))) {
         const promptBonus = match.hasDistinctive && exposureHasInterrogativePrompt(exposures) ? 0.25 : 0;
         const action = GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id: unread.root_id, adjacent_turns: 2, target });
@@ -292,16 +295,11 @@ function collectScoredUnreadAndDirectoryGaps(
   }
   const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? []);
   route.unaddressableClues.push(...unopened.unaddressable);
-  const seenDirSignatures = new Set<string>();
   for (const item of unopened.routable) {
-    const signature = directoryEntrySignature(item.entry, item.workspace_id);
-    if (signature !== undefined && seenDirSignatures.has(signature)) continue;
     const action = GapLegalActionSchema.parse({
       kind: "open_directory_entry", label: item.entry.label, matched_tokens: item.matched_tokens,
       target: { kind: "delivery_slot", workspace_id: item.workspace_id, delivery_id: item.delivery_id, label: item.entry.label }
     });
-    if (route.isSettled(action)) continue;
-    if (signature !== undefined) seenDirSignatures.add(signature);
     candidates.push({ action, incidence: !hasTargetedProbe && item.has_distinctive ? 0.95 : 0.35, tieScore: item.score });
   }
   return candidates;
@@ -363,10 +361,11 @@ function resolveExecutionStatus(
   unresolved: boolean
 ): TaskExecutionStatus {
   if (session.cancelled) return "cancelled";
-  if (session.last_read_failed) return "read_failed";
+  if (session.resource_limited === true) return "budget_exhausted";
   if (executableGaps.length > 0 && !checkObservationReservation(session, minRequiredReserve).allowed) {
     return "budget_exhausted";
   }
+  if (executableGaps.length === 0 && unresolved && (session.last_read_failed || session.failed_action_keys.length > 0)) return "read_failed";
   if (unresolved && (session.remaining_steps === 0 || !checkObservationReservation(session, minRequiredReserve).allowed)) {
     return "budget_exhausted";
   }

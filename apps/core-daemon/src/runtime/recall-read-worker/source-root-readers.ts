@@ -156,6 +156,7 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
       let rowsRead = 0;
       let nativeBytes = 0;
       let resourceLimited = false;
+      let unavailable = false;
       const adjacent = sourceRoots.readAdjacentSourceTargets({
         workspaceId,
         rootId,
@@ -170,6 +171,9 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
         },
         onResourceLimited: () => {
           resourceLimited = true;
+        },
+        onUnavailable: () => {
+          unavailable = true;
         },
         allowance: {
           ...(workLimit === undefined ? {} : { workLimit }),
@@ -187,6 +191,7 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
         rowsRead,
         bytesRead: Math.max(contentBytes, nativeBytes),
         nativeWork,
+        ...(unavailable ? { unavailable: true } : {}),
         ...(resourceLimited ? { resourceLimited: true } : {})
       };
     },
@@ -247,7 +252,8 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
         ...(pageNativeBytes === undefined ? {} : { nativeBytes: pageNativeBytes }),
         nativeWork: page.nativeWork,
         unavailable: page.unavailable,
-        resourceLimited: page.resourceLimited
+        resourceLimited: page.resourceLimited,
+        contentWindowClipped: page.contentWindowClipped
       };
     }
   };

@@ -1,50 +1,22 @@
 import {
   indexMemoryObjectId,
   sourceDisclosureFieldByteSavings,
-  sourceRecallTarget,
-  type IndexEntry,
   type InformationIndex,
   type PackCandidatePassage,
-  type PhysicalByteInterval,
   type RecallTaskEvidenceContext,
   type ScopeInventoryPin,
   type SourceDisclosure,
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { computeVersionedIntervalUnionBytes } from "../observation/interval-union-pack-selector.js";
-import { observationOperandSpans, observationSpanMatchesPin } from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
-import { completeSourceDeliveryEnd, sourceDeliveryEnds, sourceDeliveryPrefix } from "./source-delivery-prefix.js";
+import { sourceDeliveryEnds, sourceDeliveryPrefix } from "./source-delivery-prefix.js";
 import { projectSourceDisclosure } from "./source-disclosure.js";
-import type { ExtraFragment, PoolSlot } from "./task-pinned-hydration.js";
+import type { PoolSlot } from "./task-pinned-hydration.js";
+import { slotIntervals, slotWindowKey, slotWithWindow } from "./task-witness-windows.js";
 
 type RepackSlotTrial = Readonly<{ roots: string[]; slotMap: ReadonlyMap<string, PoolSlot> }>;
-
-export function slotIntervals(
-  slot: PoolSlot,
-  startByte: number,
-  endByte: number,
-  isPassage: boolean,
-  extraFragments: readonly ExtraFragment[] | undefined = slot.extra_fragments
-): PhysicalByteInterval[] {
-  const t = slot.entry.target as Extract<IndexEntry["target"], { kind: "source_evidence" }>;
-  const intervals: PhysicalByteInterval[] = [{
-    workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-    start_byte: startByte, end_byte: endByte
-  }];
-  if (isPassage && extraFragments !== undefined) {
-    for (const frag of extraFragments) {
-      if (frag.end_byte > frag.start_byte) {
-        intervals.push({
-          workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-          start_byte: frag.start_byte, end_byte: frag.end_byte
-        });
-      }
-    }
-  }
-  return intervals;
-}
 
 function slotExtraFragmentBytes(slot: PoolSlot, isPassage: boolean, perFragFraming = 96): number {
   if (!isPassage || slot.extra_fragments === undefined || slot.extra_fragments.length === 0) return 0;
@@ -102,42 +74,6 @@ export function fitSlotPrefixToAllowance(
   return relBytes >= 1 && slot.start_byte + relBytes < slot.end_byte ? truncated : undefined;
 }
 
-export function slotRequiredWitnessEnd(slot: PoolSlot, workspaceId: string, baseTask: RecallTaskEvidenceContext): number | undefined {
-  const t = slot.entry.target;
-  if (t.kind !== "source_evidence") return undefined;
-  let maxEnd = 0;
-  const considerSpan = (sp: Readonly<{ workspace_id?: string; root_id: string; source_version: string; content_digest: string; abs_start: number; abs_end: number }>) => {
-    if ((sp.workspace_id ?? workspaceId) !== t.workspace_id || sp.root_id !== t.root_id || sp.source_version !== t.source_version || sp.content_digest !== t.content_digest) return;
-    if (sp.abs_start >= slot.start_byte && sp.abs_end <= slot.end_byte && sp.abs_end > maxEnd) maxEnd = sp.abs_end;
-  };
-  for (const obs of baseTask.observations) {
-    if (obs.workspace_id !== workspaceId) continue;
-    for (const span of observationOperandSpans(obs)) {
-      if (observationSpanMatchesPin(span, obs)) considerSpan(span);
-    }
-  }
-  for (const eq of baseTask.equality_edges ?? []) for (const sp of eq.supporting_spans) considerSpan(sp);
-  for (const df of baseTask.difference_edges ?? []) for (const sp of df.supporting_spans) considerSpan(sp);
-  for (const gc of baseTask.guard_constraints ?? []) {
-    if (gc.provenance.kind === "source_witness") for (const sp of gc.provenance.supporting_spans) considerSpan(sp);
-  }
-  return maxEnd > slot.start_byte ? maxEnd : undefined;
-}
-
-export function minimalWitnessPrefix(slot: PoolSlot, requiredEnd: number): string | undefined {
-  const buf = Buffer.from(slot.preview, "utf8");
-  let rel = requiredEnd - slot.start_byte;
-  if (rel <= 0 || rel >= buf.length) return undefined;
-  while (rel < buf.length && (buf[rel]! & 0xc0) === 0x80) rel += 1;
-  if (rel >= buf.length) return undefined;
-  const boundaryEnds = sourceDeliveryEnds(slot.metadata?.delivery_boundaries, slot.start_byte);
-  const candidate = buf.subarray(0, rel).toString("utf8");
-  const aligned = completeSourceDeliveryEnd(candidate, boundaryEnds);
-  if (aligned === undefined || aligned === rel) return candidate;
-  const nextBoundary = boundaryEnds?.find((end) => Number.isSafeInteger(end) && end >= rel && end < buf.length && (buf[end]! & 0xc0) !== 0x80);
-  return nextBoundary === undefined ? undefined : buf.subarray(0, nextBoundary).toString("utf8");
-}
-
 export function makeTrimmedSlotView(
   slot: PoolSlot,
   pos: number,
@@ -153,23 +89,12 @@ export function makeTrimmedSlotView(
   const encodedEnd = slot.start_byte + relBytes;
   if (relBytes <= 0 || encodedEnd >= slot.end_byte) return undefined;
   const isPassage = input.response_view === "passage";
-  const t = slot.entry.target as Extract<IndexEntry["target"], { kind: "source_evidence" }>;
+  const t = slot.entry.target;
+  if (t.kind !== "source_evidence") return undefined;
   // Extra fragments live outside the primary [start_byte, encodedEnd) window in passage view.
   const preservedExtra = slot.extra_fragments?.filter((f) => !(f.start_byte >= slot.start_byte && f.end_byte <= encodedEnd));
-  const trimmedSlot: PoolSlot = {
-    entry: {
-      ...slot.entry,
-      target: sourceRecallTarget({
-        ...t,
-        span: { content_start: slot.start_byte, content_end: encodedEnd, retained_extent: slot.retained_extent, content_complete: false, original_complete: slot.original_complete }
-      })
-    },
-    preview: trimmedPreview, start_byte: slot.start_byte, end_byte: encodedEnd,
-    retained_extent: slot.retained_extent, content_complete: false, original_complete: slot.original_complete,
-    ...(slot.metadata === undefined ? {} : { metadata: slot.metadata }),
-    ...(preservedExtra !== undefined && preservedExtra.length > 0 ? { extra_fragments: preservedExtra } : {})
-  };
-  const intervals = slotIntervals(trimmedSlot, slot.start_byte, encodedEnd, isPassage, preservedExtra);
+  const trimmedSlot = slotWithWindow(slot, { start_byte: slot.start_byte, end_byte: encodedEnd, text: trimmedPreview }, preservedExtra);
+  const intervals = slotIntervals(trimmedSlot, isPassage);
   const obligations = collectCandidateObligationIds({ intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) });
   const cand: PackCandidatePassage = {
     candidate_id: `cand-loop-${pos}-${suffix}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
@@ -205,7 +130,7 @@ export function slotsFitTokenBudget(
     const t = slot.entry.target;
     cands.push({
       candidate_id: `inc-${i}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-      intervals: slotIntervals(slot, slot.start_byte, slot.end_byte, isPassage, slot.extra_fragments),
+      intervals: slotIntervals(slot, isPassage),
       unlocked_component_ids: [], obligation_ids: [], access_position: i
     });
     const { disclosure, extraBytes, fragmentBytes, optionalReasonBytes } = slotDisclosureAndExtras(slot, baseIndex, isPassage);
@@ -263,14 +188,9 @@ function buildIncrementalShareSlots(
     const { disclosure } = slotDisclosureAndExtras(rawSlot, baseIndex, isPassage);
     const sharePreview = fitSlotPrefixToAllowance(rawSlot, baseIndex, perRootAllowance, idx > 0 ? anchor : undefined, isPassage);
     anchor ??= disclosure;
-    const reqEnd = slotRequiredWitnessEnd(rawSlot, input.workspace_id, baseTask);
     const shareView = sharePreview === undefined ? undefined : makeTrimmedSlotView(rawSlot, idx, "inc-share", 2, sharePreview, input, baseTask, new Set(), undefined)?.slot;
-    if (shareView !== undefined && (reqEnd === undefined || shareView.end_byte >= reqEnd)) {
-      out.set(r, shareView);
-    } else {
-      const wit = witnessSlotByRoot.get(r) ?? shareView;
-      if (wit !== undefined) out.set(r, wit);
-    }
+    const view = shareView ?? witnessSlotByRoot.get(r);
+    if (view !== undefined) out.set(r, view);
   }
   return out;
 }
@@ -426,7 +346,7 @@ function collectWidthTrials(params: Readonly<{
     if (!slotsFitTokenBudget(trimmed, candMap, pool, baseIndex, nonSourceCount, input.workspace_id, maxTotalTokens, isPassage, maxEncodedBytes)) continue;
     const key = trimmed.map((r) => {
       const s = candMap.get(r) ?? pool.byRoot.get(r)!;
-      return `${r}:${s.start_byte}-${s.end_byte}:${s.extra_fragments?.length ?? 0}`;
+      return `${r}:${slotWindowKey(s, isPassage)}`;
     }).join("|");
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);

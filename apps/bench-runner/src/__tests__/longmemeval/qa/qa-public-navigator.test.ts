@@ -978,7 +978,7 @@ describe("qa-public-navigator", () => {
     expect(excerpts[1]).toContain("ΟΣΑ και άλλα");
   });
 
-  it("offers Unopened directory lines (D01..) from bridgeResponses to Call 2, opens selected directory_refs as Tier 0, and compacts post-Map", async () => {
+  it("skips grounding with zero candidate spans and still opens receipt-directed directory evidence", async () => {
     const digestA = `sha256:${"a".repeat(64)}`;
     const digestB = `sha256:${"b".repeat(64)}`;
     const longRelevantAsst = `Assistant: ${"Historical context before key clue. ".repeat(40)}Key target organization is Pacific Marine Reserve. ${"Additional filler prose. ".repeat(30)}`;
@@ -1048,7 +1048,7 @@ describe("qa-public-navigator", () => {
       };
     });
 
-    let call2UserPrompt = "";
+    let groundingCalls = 0;
     let mapSawUncompactedDistractor = false;
     const chat = vi.fn(async (system: string, user: string) => {
       if (system.includes("bridge_queries")) {
@@ -1062,8 +1062,8 @@ describe("qa-public-navigator", () => {
         });
       }
       if (user.includes("Candidate spans:")) {
-        call2UserPrompt = user;
-        return JSON.stringify({ observations: [], directory_refs: ["D01"] });
+        groundingCalls += 1;
+        return JSON.stringify({ observations: [] });
       }
       if (user.includes("Memory batch:")) {
         if (user.includes("Unrelated long assistant essay about gardening techniques and soil chemistry.")) {
@@ -1111,8 +1111,8 @@ describe("qa-public-navigator", () => {
       runOpenPointer
     });
 
-    expect(call2UserPrompt).toContain("Unopened directory lines:");
-    expect(call2UserPrompt).toContain("[D01 | date=2023-05-21] Talked about Pacific Marine Sanctuary.");
+    expect(groundingCalls).toBe(0);
+    expect(nav.stats.proposalStatus).toBe("empty");
     expect(openedLabels).toContain("del-bridge-dir:R32");
     expect(mapSawUncompactedDistractor).toBe(true);
     expect(nav.mapInvoked).toBe(true);
@@ -1375,7 +1375,7 @@ describe("qa-public-navigator", () => {
     expect(compacted[1]!.content).toBe(sharedP2.content);
   });
 
-  it("uses directory-first Call-2 schema, deterministically fills >=2-overlap D<m> refs, and skips Map when <=24 passages and <=12_000 chars", async () => {
+  it("keeps first-round directory discovery and uses a grounding-only Call 2", async () => {
     const digestA = `sha256:${"a".repeat(64)}`;
     let call2System = "";
     const openedDirs: string[] = [];
@@ -1392,7 +1392,8 @@ describe("qa-public-navigator", () => {
       }
       if (user.includes("Candidate spans:")) {
         call2System = system;
-        return JSON.stringify({ directory_refs: user.includes("Ceramic studio pottery kiln") ? ["D01"] : [], followup_queries: [], observations: [] });
+        expect(user).not.toContain("Unopened directory lines:");
+        return JSON.stringify({ observations: [] });
       }
       throw new Error("Map should NOT be called when totalPackedChars <= 22_000 even with 18+ passages");
     });
@@ -1428,8 +1429,8 @@ describe("qa-public-navigator", () => {
       question: "What ceramic pottery kiln glaze notes do I have in my studio?",
       questionDate: "2023-06-12T00:00:00.000Z", chat, runRecall, runOpenPointer
     });
-    expect(call2System.indexOf('"directory_refs"')).toBeLessThan(call2System.indexOf('"observations"'));
-    expect(call2System.indexOf('"followup_queries"')).toBeLessThan(call2System.indexOf('"observations"'));
+    expect(call2System).toContain('"observations"');
+    expect(call2System).not.toMatch(/directory_refs|followup_queries/u);
     expect(openedDirs).toEqual(["R21", "R24", "R22"]);
     expect(openedDirs).not.toContain("R23");
     expect(nav.mapInvoked).toBe(false);
@@ -1633,7 +1634,7 @@ describe("qa-public-navigator", () => {
     const menuEntry = { ref: "C01", spanId: issued[0]!.span_id, startByte: 0, endByte: 10, deliveryId: "del-1", label: "R01", text: issued[0]!.text };
     const eventBuilt = await buildTaskEvidenceProposals({
       question: "Which trip?", questionDate: "2023-06-15", objective: { kind: "enumerate" },
-      identitySort: { kind: "event_instance" }, priorQueries: [], menu: [menuEntry], dirMenu: [],
+      identitySort: { kind: "event_instance" }, menu: [menuEntry],
       chat: async () => JSON.stringify({ observations: [{ ref: "C01", entity_slug: "tokyo-trip" }] })
     });
     expect(eventBuilt.request.observation_proposals?.[0]?.bindings).toEqual({ event_instance: "tokyo-trip" });
@@ -1642,14 +1643,14 @@ describe("qa-public-navigator", () => {
 
     const actWeekdayOnly = await buildTaskEvidenceProposals({
       question: "Which weekly classes?", questionDate: "2023-06-15", objective: { kind: "enumerate" },
-      identitySort: { kind: "recurrence_slot", projection: "activity_slot" }, priorQueries: [], menu: [menuEntry], dirMenu: [],
+      identitySort: { kind: "recurrence_slot", projection: "activity_slot" }, menu: [menuEntry],
       chat: async () => JSON.stringify({ observations: [{ ref: "C01", entity_slug: "yoga", weekday: "Thursday" }] })
     });
     expect(actWeekdayOnly.request.observation_proposals?.[0]?.bindings).toEqual({ activity: "yoga", weekday: "4" });
 
     const actExplicitSlot = await buildTaskEvidenceProposals({
       question: "Which weekly classes?", questionDate: "2023-06-15", objective: { kind: "enumerate" },
-      identitySort: { kind: "recurrence_slot", projection: "activity_slot" }, priorQueries: [], menu: [menuEntry], dirMenu: [],
+      identitySort: { kind: "recurrence_slot", projection: "activity_slot" }, menu: [menuEntry],
       chat: async () => JSON.stringify({ observations: [{ ref: "C01", entity_slug: "yoga", weekday: "Thursday", recurrence_slot: "thu-evening" }] })
     });
     expect(actExplicitSlot.request.observation_proposals?.[0]?.bindings).toEqual({
@@ -1849,9 +1850,7 @@ describe("qa-public-navigator", () => {
       identitySort: { kind: "entity" },
       premiseGoals: [{ goal_id: "g1", join_vars: ["referent"] }, { goal_id: "g2", join_vars: ["referent"] }],
       premiseDescriptions: ["adopted dog", "paid fee"],
-      priorQueries: [],
       menu,
-      dirMenu: [],
       chat: async (_sys, user) => {
         call2User = user;
         return JSON.stringify({
@@ -1893,9 +1892,7 @@ describe("qa-public-navigator", () => {
       questionDate: "2023-12-01",
       objective: { kind: "enumerate" },
       identitySort: { kind: "recurrence_slot", projection: "weekday" },
-      priorQueries: [],
       menu,
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [{ ref: "C02", subject_match: "true", category_match: "true", weekdays: ["Tuesday", "Thursday", "Tuesday"] }]
       })
@@ -2015,9 +2012,7 @@ describe("qa-public-navigator", () => {
       question: "Check dates and values",
       questionDate: "2023-06-20",
       objective: { kind: "open_qa" },
-      priorQueries: [],
       menu,
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", entity_slug: "split_date", event_start_date: "2023-05-03", event_end_date: "2023-05-03", time_quote: "May 3" },
@@ -2110,7 +2105,7 @@ describe("qa-public-navigator", () => {
     ];
     const numBuilt = await buildTaskEvidenceProposals({
       question: "Check measures", questionDate: "2023-06-20", objective: { kind: "open_qa" },
-      priorQueries: [], menu: numMenu, dirMenu: [],
+      menu: numMenu,
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", entity_slug: "entity-a", measure: { value: 70, unit: "kg", kind: "intensive", state_key: "weight" }, value_quote: "70kg" },
@@ -2140,10 +2135,10 @@ describe("qa-public-navigator", () => {
     // Matching canonical_key + state_key supersession succeeds and stays acyclic on mutual supersedes_ref
     const cycleBuilt = await buildTaskEvidenceProposals({
       question: "Latest weight?", questionDate: "2023-06-20", objective: { kind: "latest" },
-      priorQueries: [], menu: [
+      menu: [
         { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 20, deliveryId: "del-n", label: "R01", text: "User: Weight 70kg." },
         { ref: "C02", spanId: "sp_aaaabbbbccccdddd_S1", startByte: 0, endByte: 20, deliveryId: "del-n", label: "R02", text: "User: Weight 68kg." }
-      ], dirMenu: [],
+      ],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", entity_slug: "entity-a", measure: { value: 70, unit: "kg", kind: "intensive", state_key: "weight" }, supersedes_ref: "C02" },
@@ -2169,14 +2164,12 @@ describe("qa-public-navigator", () => {
       objective: { kind: "latest", as_of_iso: "2023-06-20T00:00:00.000Z" },
       identitySort: { kind: "entity" },
       premiseGoals: [{ goal_id: "g1", join_vars: ["referent"] }, { goal_id: "g2", join_vars: ["referent"] }],
-      priorQueries: [],
       menu: [
         { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 40, deliveryId: "del-1", label: "R01", text: "On May 3rd, visited The Art Cube." },
         { ref: "C02", spanId: "sp_1111222233334444_S2", startByte: 0, endByte: 40, deliveryId: "del-1", label: "R01", text: "Bought 2 tickets at Natural History Museum." },
         { ref: "C03", spanId: "sp_2222333344445555_S1", startByte: 0, endByte: 40, deliveryId: "del-1", label: "R02", text: "Caroline lived in Boston first." },
         { ref: "C04", spanId: "sp_3333444455556666_S1", startByte: 0, endByte: 45, deliveryId: "del-1", label: "R03", text: "Caroline moved to Seattle and saw Art Cube." }
       ],
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", actor: "User", entity_slug: "The Art Cube", weekday: "Wed", measure: { value: 2, unit: "tickets", kind: "extensive" }, value_quote: "The Art Cube" },
@@ -2772,12 +2765,10 @@ describe("qa-public-navigator", () => {
       questionDate: "2023-06-20",
       objective: { kind: "open_qa" },
       premiseGoals: customGoalPlan.premiseGoals,
-      priorQueries: [],
       menu: [
         { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 44, deliveryId: "del-1", label: "R01", text: "Elena sketched pottery at The Art Cube." },
         { ref: "C02", spanId: "sp_2222333344445555_S1", startByte: 0, endByte: 44, deliveryId: "del-1", label: "R02", text: "Elena fired ceramics at The Art Cube." }
       ],
-      dirMenu: [],
       chat: async (sys, user) => {
         call2System = sys;
         call2User = user;
@@ -2823,9 +2814,7 @@ describe("qa-public-navigator", () => {
       questionDate: "2023-06-15",
       objective: { kind: "exact_count" },
       identitySort: { kind: "recurrence_slot", projection: "weekday" },
-      priorQueries: [],
       menu,
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current", weekday: "Monday", bindings: { weekday: "Monday" } },
@@ -2872,9 +2861,7 @@ describe("qa-public-navigator", () => {
       objective: { kind: "enumerate" },
       identitySort: { kind: "entity" },
       premiseGoals: [{ goal_id: "g1", join_vars: ["entity"] }],
-      priorQueries: [],
       menu,
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           {
@@ -2899,9 +2886,7 @@ describe("qa-public-navigator", () => {
       questionDate: "2023-06-15",
       objective: { kind: "enumerate" },
       identitySort: { kind: "entity" },
-      priorQueries: [],
       menu,
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "Art Cube", bindings: { entity: "art_cube" } },
@@ -2918,9 +2903,7 @@ describe("qa-public-navigator", () => {
       questionDate: "2023-06-15",
       objective: { kind: "exact_count" },
       identitySort: { kind: "recurrence_slot", projection: "weekday" },
-      priorQueries: [],
       menu,
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "yoga", weekday: "Monday" },
@@ -3087,13 +3070,11 @@ describe("qa-public-navigator", () => {
       question: "What is the current battery charge of the blue sedan?",
       questionDate: "2023-06-20",
       objective: { kind: "latest", as_of_iso: "2023-06-20T00:00:00.000Z" },
-      priorQueries: [],
       menu: [
         { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 55, deliveryId: "del-1", label: "R01", text: "The blue sedan had battery charge 40% on June 5." },
         { ref: "C02", spanId: "sp_2222333344445555_S1", startByte: 0, endByte: 58, deliveryId: "del-1", label: "R02", text: "The red coupe had battery charge 90% on June 8." },
         { ref: "C03", spanId: "sp_3333444455556666_S1", startByte: 0, endByte: 56, deliveryId: "del-1", label: "R03", text: "The blue sedan charged to 85% on June 10." }
       ],
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", holder: "Blue Sedan", state_key: "battery_charge", state_value: "40%", subject_match: "true", category_match: "true", realization_state: "realized_historical" },

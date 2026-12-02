@@ -1,11 +1,11 @@
 import { versionedPinKey } from "@do-soul/alaya-core";
 import {
-  GapLegalActionSchema, PhysicalByteIntervalSchema, RecallLabelSchema, ScopeInventoryPinSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
+  GapLegalActionSchema, RecallLabelSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
   type GapLegalAction, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectOpenPointerRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
-import { parseGuardWitnessSpans } from "./qa-visible-calculation.js";
+import { calculationProofPins, operandProofPins, readCalculationProofBundle, readReaderTaskReceipt } from "./qa-visible-calculation.js";
 
 const MAX_ROUND2_QUERIES = 4;
 
@@ -56,43 +56,19 @@ function decodeReceiptNextActions(raw: unknown): GapLegalAction[] {
 
 /** Reads public Round-1 task_delivery_receipt fields defensively via asPublicRecord and protocol GapLegalAction schemas. */
 export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskDeliveryReceipt {
-  const top = asPublicRecord(recallResponse);
-  const receipt = asPublicRecord(top?.task_delivery_receipt) ?? asPublicRecord(asPublicRecord(top?.execution_receipt)?.task_delivery_receipt);
+  const receipt = readReaderTaskReceipt(recallResponse);
   const synthesis = asPublicRecord(receipt?.evidence_synthesis);
   const relJoin = asPublicRecord(synthesis?.relational_join);
   const status = SemanticStatusSchema.safeParse(receipt?.semantic_status);
   const recoverable = new Set(toStringArray(receipt?.recoverable_observation_ids));
-  const recoverableEdges = new Set(toStringArray(receipt?.recoverable_edge_ids));
-  const collectPinnedSpans = (rawEntries: unknown, idField: string, allowedIds: ReadonlySet<string>): PhysicalByteInterval[] | undefined =>
-    Array.isArray(rawEntries) ? toRecordArray(rawEntries)
-      .filter((entry) => typeof entry[idField] === "string" && allowedIds.has(entry[idField] as string))
-      .flatMap((entry) => toRecordArray(entry.spans).flatMap((span) => {
-        const pin = PhysicalByteIntervalSchema.safeParse(span);
-        return pin.success ? [pin.data] : [];
-      })) : undefined;
-  const pins = collectPinnedSpans(receipt?.operand_pins, "observation_id", recoverable);
-  const edgePins = collectPinnedSpans(receipt?.edge_pins, "edge_id", recoverableEdges);
-  const guardPins = parseGuardWitnessSpans(receipt?.guard_conditions);
-  const inventoryPins: PhysicalByteInterval[] =
-    receipt?.scope_status === "exhausted_under_contract" && Array.isArray(receipt?.scope_inventory_pins)
-      ? receipt.scope_inventory_pins.flatMap((rawPin) => {
-          const parsed = ScopeInventoryPinSchema.safeParse(rawPin);
-          return parsed.success && parsed.data.byte_length > 0
-            ? [{
-                workspace_id: parsed.data.workspace_id, root_id: parsed.data.root_id,
-                source_version: parsed.data.source_version, content_digest: parsed.data.content_digest,
-                start_byte: 0, end_byte: parsed.data.byte_length
-              }]
-            : [];
-        })
-      : [];
-  const proofPins = pins === undefined && edgePins === undefined && guardPins.length === 0 && inventoryPins.length === 0
-    ? undefined
-    : [...(pins ?? []), ...(edgePins ?? []), ...guardPins, ...inventoryPins];
+  const bundle = readCalculationProofBundle(receipt);
+  const pins = bundle?.hasOperandPins === true ? operandProofPins(bundle) : undefined;
+  const proofPins = bundle === undefined ? [] : calculationProofPins(bundle);
+  const hasProofPins = proofPins.length > 0 || bundle?.hasOperandPins === true || bundle?.hasEdgePins === true;
   return {
     ...(typeof receipt?.workspace_id === "string" ? { workspaceId: receipt.workspace_id } : {}),
     ...(pins === undefined ? {} : { recoverableOperandPins: pins }),
-    ...(proofPins === undefined ? {} : { recoverableProofPins: proofPins }),
+    ...(hasProofPins ? { recoverableProofPins: proofPins } : {}),
     ...(status.success ? { semanticStatus: status.data } : {}),
     rejectedProposals: toRecordArray(receipt?.rejected_observation_proposals),
     recoverableObservationIds: [...recoverable],

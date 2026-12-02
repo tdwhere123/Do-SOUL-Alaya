@@ -3,7 +3,7 @@ import {
   type PremiseGoal, type TaskContract, type TaskEvidenceReduction, type TaskOperandGap
 } from "@do-soul/alaya-protocol";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { buildPinnedTarget, computeActionKey, filterDistinctive, tokenizeNeutral, type BridgeRecallHint, type RouteCtx } from "./task-gap-routing.js";
+import { buildPinnedTarget, computeActionKey, tokenizeNeutral, type BridgeRecallHint, type RouteCtx } from "./task-gap-routing.js";
 
 export type ObservationOpportunity = Readonly<{
   obligation: string;
@@ -22,7 +22,6 @@ type OperandRoute = Readonly<{
   contract: TaskContract; reduction: TaskEvidenceReduction; route: RouteCtx;
   observations: readonly GroundedObservation[]; hints?: readonly BridgeRecallHint[] | undefined;
   consecutiveLocalSteps: number;
-  allowOpenScopeBridge?: boolean | undefined;
 }>;
 
 export function scoreOperandActions(input: OperandRoute): Readonly<{
@@ -68,13 +67,6 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
         tieScore: Math.max(0, 10 - index)
       });
     }
-  }
-  if (input.allowOpenScopeBridge === true && reduction.scope_status === "open") {
-    const action = bridgeAction(filterDistinctive(route.queryTokens, route.stats));
-    if (action !== null) opportunities.push({
-      obligation: discovery?.gap_id ?? "open_scope_discovery", action,
-      cited: [], distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: 0.55
-    });
   }
   return { opportunities, hasTargetedProbe };
 }

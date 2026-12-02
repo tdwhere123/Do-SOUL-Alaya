@@ -9,20 +9,17 @@ import {
   buildSortAlignedBindings, exactNumericMatch, extractSpanNumericTokens, findMatchingNumericQuote,
   normalizeBindingValueForKey, normalizeCanonicalEntitySlug, normalizeIsoWeekday, observationStateKey,
   parseJsonLenient, parseObservationMeasure, parseValidIsoDate, resolveAcyclicSupersessions,
-  resolveTemporalInSlice, resolveWitnessedEqualityProposals, type StagedProposal
+  resolveTemporalInSlice, resolveWitnessedDifferenceProposals, resolveWitnessedEqualityProposals, type StagedProposal
 } from "./qa-proposal-grounding.js";
 import { asPublicRecord } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
-import type { CandidateSpanMenuEntry, UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
+import type { CandidateSpanMenuEntry } from "./qa-span-menu.js";
 
 export { normalizeCanonicalEntitySlug, parseJsonLenient, parseValidIsoDate };
 
 export const MAX_TASK_EVIDENCE_OBSERVATION_STEPS = 4;
 const MAX_OBSERVATION_PROPOSALS = 24;
 const MAX_PARSE_OBSERVATIONS = 32;
-const MAX_DIRECTORY_LABELS = 4;
-const MAX_FOLLOWUP_QUERIES = 2;
-const DIRECTORY_REF_RE = /^D\d{2,4}$/u;
 
 const BARE_DEMONSTRATIVE_PLURAL_RE = /^(?:those|these|both|several|some|various|multiple)[-_\s]+[a-z0-9]+s$/iu;
 const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
@@ -37,27 +34,24 @@ function resolveReferentResolution(raw: unknown, rawSlug: unknown, slug: string 
 }
 
 const PROPOSAL_GROUNDING_SYSTEM = [
-  "Select unopened directory refs [D01..Dm], optional followup_queries, and candidate span observations over [C01..Ck] for Question.",
+  "Ground candidate span observations over [C01..Ck] for Question.",
   "Return ONE JSON object only:",
-  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","actor":string,"holder":string,"entity_slug":string,"state_key":string,"bindings":{string:string},"event_start_date":"YYYY-MM-DD","event_end_date":"YYYY-MM-DD","time_quote":string,"weekday":string,"weekdays":[string],"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"value_quote":string,"state_value":string,"referent_resolution":"concrete"|"collective_or_deictic","goal_ids":[string],"supersedes_ref":string,"same_as_ref":string}]}',
-  "1. directory_refs: Pick 1..4 D<m> refs from Unopened directory lines with concrete instances, items, events, or status clues not yet in Candidate spans ([] only when none apply).",
-  "2. followup_queries: Emit 0..2 concise <=8-word queries (distinct from prior queries, or []) ONLY when Candidate spans expose an unresolved intermediate referent, work, organization, event, or alias.",
-  "3. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' whenever a fact belongs to another speaker/person; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person, holder for the specific entity/asset/account/vehicle/person holding a mutable state_key/state_value when explicitly stated in the span (omit when unknown), entity_slug for the referenced object/place/event, state_key for intensive attributes, bindings for named Premise goal variables, and referent_resolution='collective_or_deictic' for plural demonstrative/unenumerated collective mentions (e.g. 'those paintings', 'these workshops', 'both books') when individual referents are not named.",
-  "4. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. Cite applicable goal_ids. For each named role in join_vars, output_vars or required_bindings (including referent/holder), give its value only when the source supports that role; leave unknown roles absent. Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value for the same holder & state_key, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event."
+  '{"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","actor":string,"holder":string,"item_class":string,"entity_slug":string,"state_key":string,"bindings":{string:string},"event_start_date":"YYYY-MM-DD","event_end_date":"YYYY-MM-DD","time_quote":string,"weekday":string,"weekdays":[string],"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"value_quote":string,"state_value":string,"referent_resolution":"concrete"|"collective_or_deictic","goal_ids":[string],"supersedes_ref":string,"same_as_ref":string}],"differences":[{"left_ref":"C01","right_ref":"C02","support":[{"ref":"C03","quote":string}]}]}',
+  "1. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' when the fact belongs to someone outside the person or holder set asked about; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person, holder for who explicitly holds the item or mutable state, item_class for the explicitly supported class of a held item, entity_slug for the referenced object/place/event, state_key for intensive attributes, bindings for named Premise goal variables, and referent_resolution='collective_or_deictic' for plural demonstrative/unenumerated collective mentions (e.g. 'those paintings', 'these workshops', 'both books') when individual referents are not named.",
+  "2. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. Cite applicable goal_ids. For each named role in join_vars, output_vars or required_bindings (including referent/holder), give its value only when the source supports that role; leave unknown roles absent. An adjacent turn label is navigation context and cannot serve as a quote or supply a missing premise. Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value for the same holder & state_key, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event.",
+  "3. differences: For two observations with distinct referents explicitly attested by the sources, give their unambiguous C or prior P refs and 1..4 supporting C refs with verbatim quotes that attest the distinction. Different handles or names and missing same_as_ref alone do not attest distinctness. Otherwise return []."
 ].join("\n");
 
 export interface BuiltTaskEvidenceProposals {
   readonly request: CallerTaskEvidenceRequest;
   readonly status: "ok" | "empty" | "fallback";
   readonly count: number;
-  readonly directoryRefs: readonly string[];
-  readonly followupQueries: readonly string[];
 }
 
 function parseObservationProposals(
   rawList: unknown, menu: readonly CandidateSpanMenuEntry[], byRef: ReadonlyMap<string, CandidateSpanMenuEntry>,
   identitySort?: ObservationIdentitySort, premiseGoals?: readonly PremiseGoal[], priorProposals?: readonly CallerObservationProposal[]
-): { readonly proposals: CallerObservationProposal[]; readonly equalityProposals: CallerEqualityEdgeProposal[] } {
+): { readonly proposals: CallerObservationProposal[]; readonly equalityProposals: CallerEqualityEdgeProposal[]; readonly refIndices: ReadonlyMap<string, readonly number[]> } {
   const isWeekdaySort = identitySort?.kind === "recurrence_slot" && identitySort.projection === "weekday";
   const knownGoalIds = new Set((premiseGoals ?? []).map((g) => g.goal_id));
   const indexBySpanId = new Map(menu.map((m, idx) => [m.spanId, idx]));
@@ -77,6 +71,7 @@ function parseObservationProposals(
     const entity = slug === undefined ? undefined : normalizeBindingValueForKey("entity", obs?.entity_slug);
     const actor = normalizeBindingValueForKey("actor", obs?.actor);
     const holder = normalizeBindingValueForKey("holder", obs?.holder);
+    const itemClass = normalizeBindingValueForKey("item_class", obs?.item_class);
     const topStateKey = normalizeBindingValueForKey("state_key", obs?.state_key);
     const recurrenceSlot = normalizeBindingValueForKey("recurrence_slot", obs?.recurrence_slot);
     const rawState = typeof obs?.state_value === "string" ? obs.state_value.trim() : "";
@@ -127,9 +122,10 @@ function parseObservationProposals(
     for (const weekday of weekdaySlots) {
       if (staged.length >= MAX_OBSERVATION_PROPOSALS) break;
       const bindingFields = buildSortAlignedBindings(
-        identitySort, entity, actor, weekday, recurrenceSlot, effectiveStateKey, obs?.bindings, holder
+        identitySort, entity, actor, weekday, recurrenceSlot, effectiveStateKey, obs?.bindings, { holder, itemClass }
       );
-      const canonicalKey = isWeekdaySort ? bindingFields.bindings?.weekday : slug;
+      const canonicalKey = identitySort?.kind === "holder_item_class" ? bindingFields.bindings?.item_class
+        : isWeekdaySort ? bindingFields.bindings?.weekday : slug;
       const operandKey = canonicalJson([
         ref, subj, cat, real, actor ?? "", holder ?? "", canonicalKey ?? "", weekday ?? "", recurrenceSlot ?? "", effectiveStateKey ?? "", stateValue ?? "",
         referentResolution ?? "", supRef, sameAsRef,
@@ -162,7 +158,7 @@ function parseObservationProposals(
   }
   const proposals = resolveAcyclicSupersessions(staged, refIndices, priorProposals);
   const equalityProposals = resolveWitnessedEqualityProposals(staged, proposals, refIndices, priorProposals);
-  return { proposals, equalityProposals };
+  return { proposals, equalityProposals, refIndices };
 }
 
 function mergeWithIdMaps(first: readonly CallerObservationProposal[], second: readonly CallerObservationProposal[]) {
@@ -256,24 +252,26 @@ export function buildTaskEvidenceContractRequest(input: TaskEvidenceContractOpti
   });
 }
 
-/** Builds grounded observation + equality proposals plus directory/followup selections via 1 bounded call. */
+/** Builds source-bound observation and relation proposals in one bounded grounding call. */
 export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOptions & Readonly<{
   question: string; questionDate: string; premiseDescriptions?: readonly string[];
-  priorQueries: readonly string[]; priorProposals?: readonly CallerObservationProposal[]; receiptGaps?: string;
-  menu: readonly CandidateSpanMenuEntry[]; dirMenu: readonly UnopenedDirectoryMenuEntry[]; chat: QaChatFn;
+  priorProposals?: readonly CallerObservationProposal[]; receiptGaps?: string;
+  menu: readonly CandidateSpanMenuEntry[]; chat: QaChatFn;
 }>): Promise<BuiltTaskEvidenceProposals> {
   const baseRequest = buildTaskEvidenceContractRequest(input);
   const fallback = (status: "empty" | "fallback"): BuiltTaskEvidenceProposals => ({
-    request: baseRequest,
-    status, count: 0, directoryRefs: [], followupQueries: []
+    request: baseRequest, status, count: 0
   });
-  if (input.menu.length === 0 && input.dirMenu.length === 0) return fallback("empty");
-  const byRef = new Map(input.menu.map((m) => [m.ref, m])), dirByRef = new Map(input.dirMenu.map((d) => [d.ref, d]));
-  const menuText = input.menu.length > 0 ? input.menu.map((m) => {
+  if (input.menu.length === 0) return fallback("empty");
+  const byRef = new Map(input.menu.map((m) => [m.ref, m]));
+  const menuText = input.menu.map((m) => {
     const rec = m.recordedAt ? ` | recorded=${formatIsoWithUtcWeekday(m.recordedAt) ?? m.recordedAt}` : "";
     const sp = m.speaker ? ` | speaker=${m.speaker}` : "";
-    return `[${m.ref}${rec}${sp}] "${m.text.replace(/\s+/gu, " ").trim()}"`;
-  }).join("\n") : "(none)";
+    const adjacent = m.adjacentContext === undefined ? "" : ` | ${m.adjacentContext.relation} relative to ${JSON.stringify(m.adjacentContext.anchorText.replace(/\s+/gu, " "))}`;
+    return `[${m.ref}${rec}${sp}] "${m.text.replace(/\s+/gu, " ").trim()}"${adjacent}`;
+  }).join("\n");
+  const holdersSection = input.identitySort?.kind === "holder_item_class"
+    ? `\n\nRequired holders: ${JSON.stringify(input.identitySort.holders)}` : "";
   const goalsSection = input.premiseGoals !== undefined && input.premiseGoals.length > 0
     ? `\n\n[Premise goals]\n${input.premiseGoals.map((g, i) => formatPremiseGoalPromptLine(g, input.premiseDescriptions?.[i])).join("\n")}` : "";
   const priorSection = input.priorProposals !== undefined && input.priorProposals.length > 0
@@ -283,37 +281,22 @@ export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOpti
       return `P${String(i + 1).padStart(2, "0")} | key=${p.canonical_key ?? ""}${sk ? ` | state_key=${sk}` : ""}${p.bindings?.holder ? ` | holder=${p.bindings.holder}` : ""}${p.bindings?.actor ? ` | actor=${p.bindings.actor}` : ""}${val ? ` | val=${val}` : ""}`;
     }).join("\n")}` : "";
   const gapsSection = input.receiptGaps !== undefined && input.receiptGaps.length > 0 ? `\n\n${input.receiptGaps}` : "";
-  const dirSection = input.dirMenu.length > 0
-    ? `\n\nUnopened directory lines:\n${input.dirMenu.map((d) => `[${d.ref}${d.date ? ` | date=${d.date}` : ""}] ${d.line.replace(/\s+/gu, " ").trim().slice(0, 200)}`).join("\n")}` : "";
   try {
-    const raw = await input.chat(PROPOSAL_GROUNDING_SYSTEM, `Current date: ${input.questionDate}\nQuestion: ${input.question}\n\nCandidate spans:\n${menuText}${goalsSection}${priorSection}${gapsSection}${dirSection}`);
+    const raw = await input.chat(PROPOSAL_GROUNDING_SYSTEM, `Current date: ${input.questionDate}\nQuestion: ${input.question}${holdersSection}\n\nCandidate spans:\n${menuText}${goalsSection}${priorSection}${gapsSection}`);
     const parsed = parseJsonLenient(raw);
-    if (parsed === undefined || (!Array.isArray(parsed.observations) && !Array.isArray(parsed.directory_refs) && !Array.isArray(parsed.followup_queries))) {
+    if (parsed === undefined || (!Array.isArray(parsed.observations) && !Array.isArray(parsed.differences))) {
       return fallback("fallback");
     }
-    const { proposals, equalityProposals } = parseObservationProposals(parsed.observations, input.menu, byRef, input.identitySort, input.premiseGoals, input.priorProposals);
-    const directoryRefs: string[] = [], seenDirRefs = new Set<string>();
-    for (const rawRef of Array.isArray(parsed.directory_refs) ? parsed.directory_refs : []) {
-      const ref = typeof rawRef === "string" ? rawRef.trim().toUpperCase() : "";
-      if (!DIRECTORY_REF_RE.test(ref) || !dirByRef.has(ref) || seenDirRefs.has(ref)) continue;
-      seenDirRefs.add(ref); directoryRefs.push(ref);
-      if (directoryRefs.length >= MAX_DIRECTORY_LABELS) break;
-    }
-    const seenQueries = new Set(input.priorQueries.map((q) => q.trim().toLowerCase()));
-    const followupQueries: string[] = [];
-    for (const item of Array.isArray(parsed.followup_queries) ? parsed.followup_queries : []) {
-      const cleaned = typeof item === "string" ? item.trim().slice(0, 160) : "";
-      if (cleaned.length < 2 || seenQueries.has(cleaned.toLowerCase())) continue;
-      seenQueries.add(cleaned.toLowerCase()); followupQueries.push(cleaned);
-      if (followupQueries.length >= MAX_FOLLOWUP_QUERIES) break;
-    }
+    const { proposals, equalityProposals, refIndices } = parseObservationProposals(parsed.observations, input.menu, byRef, input.identitySort, input.premiseGoals, input.priorProposals);
+    const differenceProposals = resolveWitnessedDifferenceProposals(parsed.differences, proposals, refIndices, byRef, input.priorProposals);
     return {
       request: CallerTaskEvidenceRequestSchema.parse({
         ...baseRequest,
         ...(proposals.length === 0 ? {} : { observation_proposals: proposals }),
-        ...(equalityProposals.length === 0 ? {} : { equality_proposals: equalityProposals })
+        ...(equalityProposals.length === 0 ? {} : { equality_proposals: equalityProposals }),
+        ...(differenceProposals.length === 0 ? {} : { difference_proposals: differenceProposals })
       }),
-      status: proposals.length > 0 ? "ok" : "empty", count: proposals.length, directoryRefs, followupQueries
+      status: proposals.length > 0 || differenceProposals.length > 0 ? "ok" : "empty", count: proposals.length
     };
   } catch { return fallback("fallback"); }
 }

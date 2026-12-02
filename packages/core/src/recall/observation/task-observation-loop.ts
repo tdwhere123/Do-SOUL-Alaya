@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   ObservationInstantStringSchema,
   QuestionTimeIntervalSchema,
@@ -13,7 +14,7 @@ import {
   type GroundedEqualityEdge,
   type GroundedObservation,
   type IssuedSpanEntry,
-  type ObservationAdmissionRefusalReason,
+  type ObservationAdmissionResult,
   type ObservationIdentitySort,
   type PhysicalByteInterval,
   type QuestionTimePreference,
@@ -24,20 +25,23 @@ import {
   type SoulMemorySearchResponseWire,
   type SoulRecallPassageResponse,
   type SourceExposureDescriptor,
+  type SourceSemanticResourceLedger,
   type TaskContract,
   type TaskDeliveryReceipt,
   type TaskObservationGap,
   type TaskTemporalRequirement
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
+import { admitFullCallerObservation } from "./grounded-observation-admission.js";
 import { canIndependentlyQualify } from "./mention-component-contraction.js";
+import { reconcileObservationAdmission } from "./observation-admission-identity.js";
 import { sortedIdentityKey } from "./observation-identity-quotient.js";
 import {
   isObservationPhysicallyCovered,
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
-import { readJoinDomainValue, reconcileObservationBindings } from "./premise-bindings.js";
+import { readJoinDomainValue } from "./premise-bindings.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -47,7 +51,7 @@ import {
 } from "./task-gap-operator.js";
 import { estimateActionWorkReserve } from "./task-observation-session.js";
 import { tokenizeNeutral } from "./task-gap-routing.js";
-import { navigationSettlement } from "./task-navigation-settlement.js";
+import { navigationActionIdentity, navigationSettlement } from "./task-navigation-settlement.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
@@ -143,6 +147,38 @@ function verifyCallerDifferenceEdgeCredibility(
   return { ...edge, epistemic_status: "conditional_hypothesis" };
 }
 
+/** Binds caller edges only after the request-wide observation admission is complete. */
+export function bindCallerTaskEvidenceEdges(
+  taskEvidence: RecallTaskEvidenceContext,
+  equality?: readonly GroundedEqualityEdge[],
+  difference?: readonly GroundedDifferenceEdge[],
+  meter?: SourceSemanticResourceLedger
+): RecallTaskEvidenceContext {
+  const obsById = new Map(taskEvidence.observations.map((obs) => [obs.observation_id, obs]));
+  type Edge = { kind: "equality"; row: GroundedEqualityEdge } | { kind: "difference"; row: GroundedDifferenceEdge };
+  const byId = new Map<string, Edge | null>();
+  const record = (edge: Edge): void => {
+    meter?.charge(1 + edge.row.supporting_spans.length, 32, "caller edge admission identity");
+    const previous = byId.get(edge.row.edge_id);
+    if (previous === undefined) byId.set(edge.row.edge_id, edge);
+    else if (previous !== null && !isDeepStrictEqual(previous, edge)) byId.set(edge.row.edge_id, null);
+  };
+  for (const row of equality ?? []) record({ kind: "equality", row });
+  for (const row of difference ?? []) record({ kind: "difference", row });
+  const equalityEdges: GroundedEqualityEdge[] = [];
+  const differenceEdges: GroundedDifferenceEdge[] = [];
+  for (const edge of byId.values()) {
+    if (edge === null || !obsById.has(edge.row.left_observation_id) || !obsById.has(edge.row.right_observation_id)) continue;
+    if (edge.kind === "equality") equalityEdges.push(verifyCallerEqualityEdgeCredibility(edge.row, taskEvidence.contract, obsById));
+    else differenceEdges.push(verifyCallerDifferenceEdgeCredibility(edge.row, taskEvidence.contract, obsById));
+  }
+  return {
+    ...taskEvidence,
+    ...(equality === undefined ? {} : { equality_edges: equalityEdges }),
+    ...(difference === undefined ? {} : { difference_edges: differenceEdges })
+  };
+}
+
 /** Binds untrusted MCP caller task_evidence proposals without trusting caller scope certificates or sessions. */
 export function bindCallerTaskEvidence(
   caller: CallerTaskEvidenceRequest,
@@ -150,9 +186,8 @@ export function bindCallerTaskEvidence(
     queryText?: string;
     questionTime?: QuestionTimePreference | CallerQueryCoordinates["question_time"];
     interpretationClock?: string;
-    resolvedObservations?: readonly GroundedObservation[];
-    resolvedEqualityEdges?: readonly GroundedEqualityEdge[];
-    resolvedDifferenceEdges?: readonly GroundedDifferenceEdge[];
+    resolvedObservationAdmissions?: readonly ObservationAdmissionResult[];
+    meter?: SourceSemanticResourceLedger;
   }>
 ): RecallTaskEvidenceContext {
   const steps = caller.max_observation_steps === undefined
@@ -179,40 +214,22 @@ export function bindCallerTaskEvidence(
     query_digest: caller.contract.query_digest ?? fieldContractSha256(canonicalJson(options?.queryText ?? "")),
     ...(derivedTokens !== undefined && derivedTokens.length > 0 ? { query_tokens: derivedTokens } : {})
   };
-  const validDirectObs: GroundedObservation[] = [];
-  const rejectedDirectIds = new Set<string>();
-  const rejectedDirect: Array<{ observation_id: string; reason: ObservationAdmissionRefusalReason }> = [];
-  for (const obs of caller.observations ?? []) {
-    const checked = reconcileObservationBindings(obs, contract.identity_sort);
-    if ("reason" in checked) {
-      rejectedDirectIds.add(obs.observation_id);
-      rejectedDirect.push({ observation_id: obs.observation_id, reason: checked.reason });
-    } else {
-      validDirectObs.push(obs);
-    }
-  }
-  const observations = [...validDirectObs, ...(options?.resolvedObservations ?? [])];
-  const obsById = new Map(observations.map((obs) => [obs.observation_id, obs]));
-  const rawEqualityEdges = [...(caller.equality_edges ?? []), ...(options?.resolvedEqualityEdges ?? [])]
-    .filter((edge) => !rejectedDirectIds.has(edge.left_observation_id) && !rejectedDirectIds.has(edge.right_observation_id));
-  const rawDifferenceEdges = [...(caller.difference_edges ?? []), ...(options?.resolvedDifferenceEdges ?? [])]
-    .filter((edge) => !rejectedDirectIds.has(edge.left_observation_id) && !rejectedDirectIds.has(edge.right_observation_id));
-  const hasEquality = caller.equality_edges !== undefined || (options?.resolvedEqualityEdges?.length ?? 0) > 0;
-  const hasDifference = caller.difference_edges !== undefined || (options?.resolvedDifferenceEdges?.length ?? 0) > 0;
-  const equalityEdges = rawEqualityEdges.map((edge) => verifyCallerEqualityEdgeCredibility(edge, contract, obsById));
-  const differenceEdges = rawDifferenceEdges.map((edge) => verifyCallerDifferenceEdgeCredibility(edge, contract, obsById));
-  return {
+  const direct = (caller.observations ?? []).map((obs) => admitFullCallerObservation(obs, contract.task_revision, contract.identity_sort, options?.meter));
+  const { observations, rejections } = reconcileObservationAdmission([...direct, ...(options?.resolvedObservationAdmissions ?? [])], {
+    meter: options?.meter, rejectDependencies: true
+  });
+  const rejected = [...rejections.values()].map(({ observation_id, reason }) => ({ observation_id, reason }));
+  const base: RecallTaskEvidenceContext = {
     mode: caller.mode,
     contract,
     observations,
-    ...(rejectedDirect.length > 0 ? { rejected_observation_proposals: rejectedDirect } : {}),
-    ...(hasEquality ? { equality_edges: equalityEdges } : {}),
-    ...(hasDifference ? { difference_edges: differenceEdges } : {}),
+    ...(rejected.length > 0 ? { rejected_observation_proposals: rejected } : {}),
     ...(caller.guard_constraints === undefined ? {} : { guard_constraints: caller.guard_constraints }),
     ...(steps === undefined ? {} : { max_observation_steps: steps }),
     ...(caller.max_source_bytes === undefined ? {} : { max_source_bytes: caller.max_source_bytes }),
     observation_producer: "caller_proposed"
   };
+  return bindCallerTaskEvidenceEdges(base, caller.equality_edges, caller.difference_edges, options?.meter);
 }
 
 /** Creates the server-owned TaskObservationSession bounded by max_observation_steps (0..9) and remaining request work. */
@@ -326,18 +343,9 @@ export function pickNextObservationAction(
   exposures: readonly SourceExposureDescriptor[],
   directoryEntries: readonly DirectoryClueEntry[]
 ): TaskObservationGap | undefined {
-  const exposuresByPin = new Map<string, SourceExposureDescriptor[]>();
-  for (const exp of exposures) {
-    const key = versionedPinKey(exp);
-    const list = exposuresByPin.get(key) ?? [];
-    list.push(exp);
-    exposuresByPin.set(key, list);
-  }
-  const settled = new Set(session.settled_action_keys);
-  const failed = new Set(session.failed_action_keys);
-  const isSettled = navigationSettlement(settled, exposuresByPin, directoryEntries);
+  const identity = navigationActionIdentity(directoryEntries, [...new Set(exposures.map((exposure) => exposure.workspace_id))]);
+  const isSettled = navigationSettlement(session, identity);
   return plan.gaps.find((gap) =>
-    !failed.has(gap.action_key) &&
     !isSettled(gap.legal_action) &&
     checkObservationReservation(session, estimateActionWorkReserve(gap.legal_action)).allowed
   );

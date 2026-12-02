@@ -54,6 +54,8 @@ export type SelectIntervalUnionPackInput = Readonly<{
   max_slots: number;
   max_source_bytes: number;
   incumbent_candidate_ids?: readonly string[];
+  /** The incumbent packet has already passed the caller's encoder and envelope checks. */
+  incumbent_fit_verified?: boolean;
   task_context?: PackTaskContext;
   meter: SourceSemanticResourceLedger;
   fit_pack?: (selected: readonly PackCandidatePassage[], meter: SourceSemanticResourceLedger) => boolean;
@@ -162,7 +164,15 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
         scoreVerified = false;
       }
     }
-    if (incumbent.length > 0) {
+    if (incumbent.length > 0 && input.incumbent_fit_verified === true) {
+      const incumbentScore = evaluatePack(incumbent, evalCtx, undefined, input.meter);
+      if (incumbentScore !== null) {
+        bestSelected = incumbent;
+        bestScore = incumbentScore;
+        scoreVerified = true;
+        fitVerifiedForSelection = true;
+      }
+    } else if (incumbent.length > 0) {
       const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter });
       if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints))) {
         bestSelected = init.selected;
@@ -248,8 +258,8 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     exhausted = true;
     if (bestSelected.length === 0 && fallbackIncumbent.length > 0) {
-      let rawFits = !hasEncoderFit;
-      if (hasEncoderFit) {
+      let rawFits = !hasEncoderFit || input.incumbent_fit_verified === true;
+      if (!rawFits) {
         try { rawFits = paidFit(fallbackIncumbent); } catch (fitErr) {
           if (!(fitErr instanceof SourceSemanticResourceExhausted)) throw fitErr;
           rawFits = false;

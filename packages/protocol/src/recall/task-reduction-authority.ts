@@ -120,6 +120,9 @@ export const RelationalJoinSummarySchema = z.object({
       goal_id: BoundedIdSchema, observation_id: BoundedIdSchema,
       day_interval: z.tuple([z.string(), z.string()]).readonly()
     }).strict().readonly()).length(2).readonly(),
+    premises: z.array(z.object({
+      goal_id: BoundedIdSchema, observation_id: BoundedIdSchema
+    }).strict().readonly()).min(1).readonly().optional(),
     guards: z.array(z.object({
       kind: z.enum(["category_match", "subject_match", "realization_guard"]),
       observation_id: BoundedIdSchema,

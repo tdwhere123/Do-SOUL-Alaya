@@ -1,5 +1,6 @@
 import {
   HostSpanCatalogSchema,
+  PublicIssuedSpanSchema,
   SourceExposureDescriptorSchema,
   canonicalJson,
   deepFreeze,
@@ -7,6 +8,7 @@ import {
   type HostSpanCatalog,
   type IssuedSpanEntry,
   type IssuedSpanKind,
+  type PhysicalByteInterval,
   type PublicIssuedSpan,
   type SourceExposureDescriptor,
   type SourceSemanticResourceLedger
@@ -14,6 +16,7 @@ import {
 import { assertSpanInContent, isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
+import { versionedPinKey } from "./physical-interval-coverage.js";
 import { emitStructuralSpans, trimCodeUnitRange } from "./structural-span-segmentation.js";
 
 const KIND_PRIORITY: Record<IssuedSpanKind, number> = { exposure: 0, line: 1, sentence: 2, clause: 3 };
@@ -37,6 +40,36 @@ export function computeExposureSlicePin(
 /** Extracts the 16-hex slice pin from a server-issued public `span_id`, or `undefined` if unpinned/malformed. */
 export function parsePinnedPublicSpanPin(spanId: string): string | undefined {
   return PINNED_PUBLIC_SPAN_ID_RE.exec(spanId)?.[1];
+}
+
+/** Resolves a label-addressed fragment against versioned intervals already known to the caller. */
+export function resolveIssuedPublicSliceSource(
+  fragment: Readonly<{ start_byte: number; end_byte: number; text: string; issued_spans?: unknown }>,
+  knownIntervals: readonly PhysicalByteInterval[],
+  defaultWorkspaceId?: string
+): Pick<SourceExposureDescriptor, "workspace_id" | "root_id" | "source_version" | "content_digest"> | undefined {
+  const { start_byte, end_byte, text, issued_spans } = fragment;
+  if (!Array.isArray(issued_spans) || !Number.isSafeInteger(start_byte) || start_byte < 0 ||
+    !Number.isSafeInteger(end_byte) || end_byte <= start_byte || Buffer.byteLength(text) !== end_byte - start_byte) return undefined;
+  const exposures = issued_spans.filter((entry) => entry?.kind === "exposure");
+  if (exposures.length !== 1) return undefined;
+  const parsed = PublicIssuedSpanSchema.safeParse(exposures[0]);
+  if (!parsed.success) return undefined;
+  const span = parsed.data;
+  if (span.rel_start !== 0 || span.rel_end !== end_byte - start_byte || span.abs_start !== start_byte ||
+    span.abs_end !== end_byte || span.text !== text) return undefined;
+  const slicePin = parsePinnedPublicSpanPin(span.span_id);
+  if (slicePin === undefined) return undefined;
+
+  let match: ReturnType<typeof resolveIssuedPublicSliceSource>;
+  for (const { workspace_id = defaultWorkspaceId, root_id, source_version, content_digest, start_byte: from, end_byte: to } of knownIntervals) {
+    if (workspace_id === undefined || from >= to || from >= end_byte || to <= start_byte) continue;
+    const candidate = { workspace_id, root_id, source_version, content_digest };
+    if (computeExposureSlicePin({ ...candidate, start_byte, end_byte }) !== slicePin) continue;
+    if (match !== undefined && versionedPinKey(match) !== versionedPinKey(candidate)) return undefined;
+    match = candidate;
+  }
+  return match;
 }
 
 /** Deterministically issues host-grounded UTF-8 span IDs inside an authorized versioned exposure. */

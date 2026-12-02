@@ -450,9 +450,12 @@ describe("typed observation measures", () => {
     expect(result([first, restatement, second, single(day3)])).toMatchObject({
       total: 23, lower_bound: 23, upper_bound: 23, state_key: "count_x"
     });
-    expect(result([first, second, single(day1)])).toMatchObject({ total: 22, lower_bound: 22, upper_bound: 23 });
-    expect(result([first, second, single()])).toMatchObject({ total: 22, lower_bound: 22, upper_bound: 23 });
+    expect(result([first, second])).toMatchObject({ total: 22, lower_bound: 22, upper_bound: 22 });
     const singleOnDay1 = single(day1);
+    const overlapping = synthesize({ contract, observations: [first, second, singleOnDay1] }).summary;
+    expect(overlapping.extensive_sums[0]).toMatchObject({ total: null, lower_bound: 22, upper_bound: 23 });
+    expect(overlapping.numeric_component_sum).toBeNull();
+    expect(result([first, second, single()])).toMatchObject({ total: null, lower_bound: 22, upper_bound: 23 });
     const diff: GroundedDifferenceEdge = {
       edge_id: "batch-exclusion", left_observation_id: first.observation_id, right_observation_id: singleOnDay1.observation_id,
       supporting_spans: [first.mention_span, singleOnDay1.mention_span], epistemic_status: "structural_exact"

@@ -1,6 +1,6 @@
 import {
-  canonicalJson, normalizeObservationInstantToUtc,
-  type PremiseGuardExpr, type SourceSemanticResourceLedger, type TaskContract,
+  canonicalJson, normalizeObservationInstantToUtc, SourceSemanticResourceLedger,
+  type PremiseGuardExpr, type TaskContract,
   type GroundedObservation, type PremiseGoal, type RelationalJoinSummary, type SynthesizedComponentSummary, type VariableBindings
 } from "@do-soul/alaya-protocol";
 import { areGuardsJointlySatisfiable, type GuardWorldModel } from "./guard-model.js";
@@ -23,8 +23,12 @@ export type RelationalComponent = Readonly<{
 type GoalRow = Readonly<{
   component_id: string; status: "witnessed" | "candidate"; bindings: Bindings;
   observation_ids: readonly string[]; windows: readonly DayWindow[]; missing_vars?: readonly string[];
+  support: readonly GoalSupport[];
 }>;
 export type GoalRelation = Readonly<{ goal_id: string; join_vars: readonly string[]; rows: readonly GoalRow[] }>;
+type EndpointAlternative = NonNullable<RelationalJoinSummary["conditional_endpoint_alternatives"]>[number];
+type EndpointCondition = EndpointAlternative["guards"][number];
+type GoalSupport = Readonly<{ obs: GroundedObservation; conditions: readonly EndpointCondition[] }>;
 
 export function mergeConsistentBindings(
   observations: readonly GroundedObservation[],
@@ -60,18 +64,22 @@ export function summarizePremiseJoin(
   components: readonly RelationalComponent[],
   guardModel?: GuardWorldModel,
   canonicalizeArg?: BindingCanonicalizer,
-  meter?: SourceSemanticResourceLedger
+  meter?: SourceSemanticResourceLedger,
+  feasibleGuardModel = guardModel
 ) {
   const goals = contract.premise_goals ?? [];
   if (goals.length === 0) return null;
+  const endpoints = selectEndpointGoals(goals);
+  const ctx = endpoints === null ? undefined : worldEvalContextFromGuardModel(guardModel);
   const canonicalize = canonicalizeArg ?? buildComponentAliasCanonicalizer(components.map((component) => component.viable), contract.identity_sort);
   const counts = new Map<string, number>();
   for (const goal of goals) {
     for (const key of new Set(goal.join_vars)) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  const relations = goals.map((goal) => buildGoalRelation(
-    goal, goals, [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort(), components, canonicalize, meter
-  ));
+  const relations = goals.map((goal) => {
+    const vars = [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort();
+    return buildGoalRelation(goal, vars, contract, components, canonicalize, ctx, endpoints?.includes(goal) ?? false, meter);
+  });
   const hasSharedVariables = relations.some((relation) => relation.join_vars.length > 0);
   const matched = hasSharedVariables ? joinWitnessedRelations(relations, meter) : [];
   const joinedRows = new Set<GoalRow>();
@@ -93,7 +101,7 @@ export function summarizePremiseJoin(
     .map(({ component_id, status, bindings, missing_vars }) => ({
       goal_id: relation.goal_id, component_id, status, bindings, ...(missing_vars === undefined ? {} : { missing_vars })
     })));
-  const endpointProjection = resolveGoalDayRange(contract, relations, matched, components, guardModel, canonicalize, meter);
+  const endpointProjection = resolveGoalDayRange(endpoints, relations, feasibleGuardModel, meter);
   const dayRange = endpointProjection.range;
   const summary: RelationalJoinSummary = {
     goal_satisfaction: goalSatisfaction, joined_bindings: matched, partial_bindings: partialBindings,
@@ -116,13 +124,6 @@ export function selectEndpointGoals(goals: readonly PremiseGoal[]): readonly [Pr
     goals.every((goal) => (goal.join_vars?.length ?? 0) === 0) ? [goals[0]!, goals[1]!] : null;
 }
 
-type EndpointAlternative = NonNullable<RelationalJoinSummary["conditional_endpoint_alternatives"]>[number];
-type EndpointCondition = EndpointAlternative["guards"][number];
-type EndpointRow = Readonly<{
-  obs: GroundedObservation; bindings: Bindings; interval: DayWindow; witnessed: boolean;
-  conditions: readonly EndpointCondition[];
-}>;
-
 function worldEvalContextFromGuardModel(guardModel?: GuardWorldModel): WorldEvalContext {
   if (guardModel === undefined) return { kind: "conservative", forcedLiterals: new Map() };
   if (guardModel.mode === "sound_interval_only") {
@@ -138,125 +139,120 @@ function worldEvalContextFromGuardModel(guardModel?: GuardWorldModel): WorldEval
 }
 
 function resolveGoalDayRange(
-  contract: TaskContract, relations: readonly GoalRelation[], matched: readonly Bindings[],
-  components: readonly RelationalComponent[], guardModel: GuardWorldModel | undefined,
-  canonicalize: BindingCanonicalizer, meter?: SourceSemanticResourceLedger
+  endpoints: readonly [PremiseGoal, PremiseGoal] | null, relations: readonly GoalRelation[],
+  guardModel: GuardWorldModel | undefined, suppliedMeter?: SourceSemanticResourceLedger
 ): Readonly<{ range: readonly [number, number] | null; alternatives: readonly EndpointAlternative[] }> {
-  const goals = contract.premise_goals ?? [], endpoints = selectEndpointGoals(goals);
   if (endpoints === null) return { range: null, alternatives: [] };
+  const meter = suppliedMeter ?? new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 });
   const [startGoal, endGoal] = endpoints;
-  const startVars = relations.find((relation) => relation.goal_id === startGoal.goal_id)!.join_vars;
-  const endVars = relations.find((relation) => relation.goal_id === endGoal.goal_id)!.join_vars;
-  const ctx = worldEvalContextFromGuardModel(guardModel);
-  const starts = endpointRows(startGoal, startVars, contract, components, canonicalize, ctx, meter);
-  const ends = endpointRows(endGoal, endVars, contract, components, canonicalize, ctx, meter);
-  const shared = startVars.filter((key) => endVars.includes(key));
-  const remainderRelations = relations.filter(({ goal_id }) =>
+  const starts = endpointRows(relations.find(({ goal_id }) => goal_id === startGoal.goal_id)!, meter);
+  const ends = endpointRows(relations.find(({ goal_id }) => goal_id === endGoal.goal_id)!, meter);
+  const remainder = relations.filter(({ goal_id }) =>
     goal_id !== startGoal.goal_id && goal_id !== endGoal.goal_id);
-  const witnessedRemainder = joinWitnessedRelations(remainderRelations, meter);
-  const obsById = new Map(components.flatMap(({ viable }) => viable.map((obs) => [obs.observation_id, obs] as const)));
+  const conditionalRemainder = remainder.some(({ rows }) => rows.some(({ support }) =>
+    support.some(({ conditions }) => conditions.length > 0)));
   let confirmedRange: readonly [number, number] | null = null;
-  const alternatives: EndpointAlternative[] = [];
+  const alternatives = new Map<string, EndpointAlternative>();
   for (const start of starts) {
     for (const end of ends) {
-      meter?.charge(1, 0, "relational endpoint pair");
+      meter.charge(1, 0, "relational endpoint pair");
       if (sameWitnessSpan(start.obs, end.obs)) continue;
-      if (shared.some((key) => start.bindings[key] !== end.bindings[key])) continue;
-      const bindings = { ...start.bindings, ...end.bindings };
+      if (!bindingsCompatible(start.bindings, end.bindings, meter)) continue;
       const range = orderedDayRange(start.interval, end.interval);
       if (range === null) continue;
-      const bindingsCompatible = (assignment: Bindings): boolean =>
-        Object.entries(bindings).every(([key, value]) => assignment[key] === undefined || assignment[key] === value);
-      if (start.witnessed && end.witnessed) {
-        const remainderOk = remainderRelations.length === 0 || witnessedRemainder.some(bindingsCompatible);
-        const endpointOk = startVars.length + endVars.length === 0 ||
-          matched.some((assignment) => Object.keys(bindings).every((key) => assignment[key] === bindings[key]));
-        if (remainderOk && endpointOk) {
-          confirmedRange = confirmedRange === null ? range
-            : [Math.min(confirmedRange[0], range[0]), Math.max(confirmedRange[1], range[1])];
-        }
-      } else if (endpointsJointlySatisfiableInWorld(start, end, contract, remainderRelations, bindings, obsById, guardModel, meter)) {
-        alternatives.push({
-          bindings, day_range: range,
-          endpoints: [
-            { goal_id: startGoal.goal_id, observation_id: start.obs.observation_id, day_interval: start.interval },
-            { goal_id: endGoal.goal_id, observation_id: end.obs.observation_id, day_interval: end.interval }
-          ],
-          guards: [...start.conditions, ...end.conditions]
+      meter.charge(1, 128, "relational endpoint tuple");
+      const bindings = { ...start.bindings, ...end.bindings };
+      const endpointConditions = [...start.conditions, ...end.conditions];
+      searchPremiseTuples(remainder, bindings, endpointConditions, guardModel, meter,
+        conditionalRemainder || endpointConditions.length > 0,
+        (joinedBindings, guards, premises) => {
+          if (guards.length === 0) {
+            confirmedRange = confirmedRange === null ? range
+              : [Math.min(confirmedRange[0], range[0]), Math.max(confirmedRange[1], range[1])];
+            return;
+          }
+          meter.charge(1 + guards.length + premises.length, 128 + 24 * (guards.length + premises.length), "relational conditional tuple");
+          const alternative: EndpointAlternative = {
+            bindings: joinedBindings, day_range: range,
+            endpoints: [
+              { goal_id: startGoal.goal_id, observation_id: start.obs.observation_id, day_interval: start.interval },
+              { goal_id: endGoal.goal_id, observation_id: end.obs.observation_id, day_interval: end.interval }
+            ],
+            ...(premises.length === 0 ? {} : { premises: [...premises] }),
+            guards: [...new Map(guards.map((condition) => [
+              canonicalJson([condition.observation_id, condition.kind, condition.required_value]), condition
+            ])).values()]
+          };
+          meter.retain(alternative, "relational conditional tuple");
+          alternatives.set(canonicalJson(alternative), alternative);
         });
-      }
     }
   }
-  return { range: confirmedRange, alternatives };
+  return { range: confirmedRange, alternatives: [...alternatives.values()] };
 }
 
-function collectObsGuards(obs: GroundedObservation, contract: TaskContract): PremiseGuardExpr[] {
-  const guards: PremiseGuardExpr[] = [];
-  if (typeof obs.subject_match !== "string") guards.push(obs.subject_match.guard);
-  if (typeof obs.category_match !== "string") guards.push(obs.category_match.guard);
-  if (obs.realization_guard !== undefined) {
-    const effTrue = obs.realization_state === "realized_historical" ? "realized_historical" : "realized_current";
-    const allowsTrue = contract.allowed_realization_states.includes(effTrue);
-    const allowsFalse = contract.allowed_realization_states.includes("planned_or_hypothetical");
-    guards.push(!allowsTrue && allowsFalse ? { op: "not", arg: obs.realization_guard } : obs.realization_guard);
-  }
-  return guards;
+function bindingsCompatible(left: Bindings, right: Bindings, meter: SourceSemanticResourceLedger): boolean {
+  return Object.entries(right).every(([key, value]) => {
+    meter.charge(1, 0, "relational binding comparison");
+    return !Object.hasOwn(left, key) || left[key] === value;
+  });
 }
 
-function endpointsJointlySatisfiableInWorld(
-  start: EndpointRow, end: EndpointRow, contract: TaskContract, remainderRelations: readonly GoalRelation[],
-  initialBindings: Bindings, obsById: ReadonlyMap<string, GroundedObservation>,
-  guardModel?: GuardWorldModel, meter?: SourceSemanticResourceLedger
-): boolean {
-  const baseGuards: PremiseGuardExpr[] = [...start.conditions, ...end.conditions].flatMap((cond) =>
-    cond.guard === undefined ? [] : [cond.required_value ? cond.guard : { op: "not" as const, arg: cond.guard }]
-  );
-  if (!areGuardsJointlySatisfiable(baseGuards, guardModel)) return false;
-  const searchRemainder = (
-    relIndex: number,
-    currentBindings: Bindings,
-    accumulatedGuards: readonly PremiseGuardExpr[]
-  ): boolean => {
-    if (relIndex >= remainderRelations.length) {
-      return areGuardsJointlySatisfiable(accumulatedGuards, guardModel);
+type PremiseRef = NonNullable<EndpointAlternative["premises"]>[number];
+
+function searchPremiseTuples(
+  relations: readonly GoalRelation[], initialBindings: Bindings, endpointConditions: readonly EndpointCondition[],
+  guardModel: GuardWorldModel | undefined, meter: SourceSemanticResourceLedger, retainAlternatives: boolean,
+  emit: (bindings: Bindings, conditions: readonly EndpointCondition[], premises: readonly PremiseRef[]) => void
+): void {
+  const premises: PremiseRef[] = [], conditions = [...endpointConditions];
+  const expressions = guardExpressions(conditions);
+  if (!areGuardsJointlySatisfiable(expressions, guardModel, meter)) return;
+  const search = (index: number, bindings: Bindings): boolean => {
+    const relation = relations[index];
+    if (relation === undefined) {
+      emit(bindings, conditions, premises);
+      return !retainAlternatives;
     }
-    const rel = remainderRelations[relIndex]!;
-    for (const row of rel.rows) {
-      meter?.charge(1, 0, "relational remainder search");
-      if (row.missing_vars !== undefined) continue;
-      if (rel.join_vars.some((key) => readJoinDomainValue(row.bindings, key) === undefined)) continue;
-      if (!Object.entries(row.bindings).every(([k, v]) => currentBindings[k] === undefined || currentBindings[k] === v)) {
-        continue;
-      }
-      const nextBindings: Bindings = { ...currentBindings, ...row.bindings };
-      for (const obsId of row.observation_ids) {
-        meter?.charge(1, 0, "relational remainder search");
-        const obs = obsById.get(obsId);
-        if (obs === undefined) continue;
-        const obsGuards = collectObsGuards(obs, contract);
-        if (row.status !== "witnessed" && obsGuards.length === 0) continue;
-        const nextGuards = obsGuards.length === 0 ? accumulatedGuards : [...accumulatedGuards, ...obsGuards];
-        if (!areGuardsJointlySatisfiable(nextGuards, guardModel)) continue;
-        if (searchRemainder(relIndex + 1, nextBindings, nextGuards)) return true;
+    for (const row of relation.rows) {
+      meter.charge(1, 0, "relational premise row probe");
+      if (row.support.length === 0 || !bindingsCompatible(bindings, row.bindings, meter)) continue;
+      meter.charge(1, 64 + 16 * (Object.keys(bindings).length + Object.keys(row.bindings).length), "relational binding tuple");
+      const nextBindings = { ...bindings, ...row.bindings };
+      const priorLength = conditions.length;
+      const priorExpressions = expressions.length;
+      for (const support of row.support) {
+        meter.charge(1 + support.conditions.length, 32 + 32 * support.conditions.length, "relational premise tuple");
+        expressions.push(...guardExpressions(support.conditions));
+        if (expressions.length === priorExpressions || areGuardsJointlySatisfiable(expressions, guardModel, meter)) {
+          premises.push({ goal_id: relation.goal_id, observation_id: support.obs.observation_id });
+          conditions.push(...support.conditions);
+          if (search(index + 1, nextBindings)) return true;
+          conditions.length = priorLength;
+          premises.pop();
+        }
+        expressions.length = priorExpressions;
       }
     }
     return false;
   };
-  return searchRemainder(0, initialBindings, baseGuards);
+  search(0, initialBindings);
 }
 
-function collectUnresolvedEndpointConditions(
+function guardExpressions(conditions: readonly EndpointCondition[]): PremiseGuardExpr[] {
+  return conditions.flatMap(({ guard, required_value }): PremiseGuardExpr[] =>
+    guard === undefined ? [] : [required_value ? guard : { op: "not", arg: guard }]);
+}
+
+function collectUnresolvedConditions(
   obs: GroundedObservation,
   contract: TaskContract,
   dims: ReturnType<typeof evaluateSingleObservationDimensions>,
-  effectiveBindings: Bindings,
-  joinVars: readonly string[]
+  anchored: boolean
 ): readonly EndpointCondition[] | null {
   if (dims.temporal !== "true" || dims.subject === "false" || dims.category === "false" || dims.realization === "false" ||
-    obs.task_revision !== contract.task_revision || obs.temporal_reading.kind !== "interval" ||
-    obs.referent_resolution === "collective_or_deictic" ||
-    !(joinVars.length > 0 || readJoinDomainValue(effectiveBindings, "actor") !== undefined ||
-      readJoinDomainValue(effectiveBindings, "referent") !== undefined)) {
+    obs.task_revision !== contract.task_revision || !anchored ||
+    obs.referent_resolution === "collective_or_deictic") {
     return null;
   }
   const conditions: EndpointCondition[] = [];
@@ -285,22 +281,14 @@ function collectUnresolvedEndpointConditions(
   return conditions.length > 0 ? conditions : null;
 }
 
-function endpointRows(
-  goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[],
-  canonicalize: BindingCanonicalizer, ctx: WorldEvalContext, meter?: SourceSemanticResourceLedger
-): EndpointRow[] {
-  return components.flatMap(({ summary, viable, confirmed }) => viable.flatMap((obs) => {
-    meter?.charge(1, 0, "relational endpoint row");
+function endpointRows(relation: GoalRelation, meter: SourceSemanticResourceLedger) {
+  return relation.rows.flatMap(({ bindings, support }) => support.flatMap(({ obs, conditions }) => {
+    meter.charge(1, 0, "relational endpoint row");
+    if (conditions.length > 0 && obs.temporal_reading.kind !== "interval") return [];
     const interval = observationDayWindow(obs);
-    const dims = evaluateSingleObservationDimensions(obs, contract, ctx);
-    const witnessed = summary.qualification === "true" && confirmed.includes(obs) && dims.temporal === "true";
-    const effectiveBindings = canonicalizeObsBindings(obs, canonicalize);
-    const row = evaluatePremiseGoalRow(obs, goal, contract.premise_goals ?? []);
-    if (interval === null || row.status !== "witnessed" ||
-      joinVars.some((key) => readJoinDomainValue(effectiveBindings, key) === undefined)) return [];
-    const conditions = witnessed ? [] : collectUnresolvedEndpointConditions(obs, contract, dims, effectiveBindings, joinVars);
-    if (conditions === null) return [];
-    return [{ obs, bindings: projectBindings(effectiveBindings, joinVars), interval, witnessed, conditions }];
+    if (interval === null) return [];
+    meter.charge(1, 64, "relational endpoint row");
+    return [{ obs, bindings, conditions, interval }];
   }));
 }
 
@@ -335,18 +323,18 @@ export function observationDayWindow(obs: GroundedObservation): DayWindow | null
 }
 
 function buildGoalRelation(
-  goal: PremiseGoal, allGoals: readonly PremiseGoal[], joinVars: readonly string[], components: readonly RelationalComponent[],
-  canonicalize: BindingCanonicalizer, meter?: SourceSemanticResourceLedger
+  goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[],
+  canonicalize: BindingCanonicalizer, ctx: WorldEvalContext | undefined, endpoint: boolean, meter?: SourceSemanticResourceLedger
 ): GoalRelation {
   const operands = [...new Set([...joinVars, ...(goal.output_vars ?? [])])];
   const deduped = new Map<string, {
     component_id: string; status: "witnessed" | "candidate"; bindings: Bindings;
-    observation_ids: string[]; windows: DayWindow[]; missing_vars?: readonly string[];
+    observation_ids: string[]; windows: DayWindow[]; missing_vars?: readonly string[]; support: GoalSupport[];
   }>();
   for (const { summary, viable, confirmed } of components) {
     for (const obs of viable) {
       meter?.charge(1, 0, "goal relation row");
-      const match = evaluatePremiseGoalRow(obs, goal, allGoals);
+      const match = evaluatePremiseGoalRow(obs, goal, contract.premise_goals ?? []);
       if (match.status === "unwitnessed") continue;
       const isConfirmed = summary.qualification === "true" && confirmed.includes(obs);
       const obsBindings = canonicalizeObsBindings(obs, canonicalize);
@@ -354,15 +342,22 @@ function buildGoalRelation(
       const missing = operands.filter((key) => readJoinDomainValue(bindings, key) === undefined);
       const status: "witnessed" | "candidate" = isConfirmed && match.status === "witnessed" && missing.length === 0 ? "witnessed" : "candidate";
       const days = isConfirmed ? observationDayWindow(obs) : null;
+      const anchored = !endpoint || joinVars.length > 0 ||
+        readJoinDomainValue(obsBindings, "actor") !== undefined || readJoinDomainValue(obsBindings, "referent") !== undefined;
+      const conditions = ctx === undefined || match.status !== "witnessed" || missing.length > 0 ? null
+        : isConfirmed ? [] : collectUnresolvedConditions(obs, contract, evaluateSingleObservationDimensions(obs, contract, ctx), anchored);
+      if (conditions !== null) meter?.charge(1, 48 + 40 * conditions.length, "relational goal support");
       const key = canonicalJson([summary.component_id, status, bindings, missing]);
       const existing = deduped.get(key);
       if (existing !== undefined) {
         existing.observation_ids.push(obs.observation_id);
         if (days !== null) existing.windows.push(days);
+        if (conditions !== null) existing.support.push({ obs, conditions });
       } else {
         deduped.set(key, {
           component_id: summary.component_id, status, observation_ids: [obs.observation_id],
-          windows: days === null ? [] : [days], bindings, ...(missing.length === 0 ? {} : { missing_vars: missing })
+          windows: days === null ? [] : [days], bindings, ...(missing.length === 0 ? {} : { missing_vars: missing }),
+          support: conditions === null ? [] : [{ obs, conditions }]
         });
       }
     }

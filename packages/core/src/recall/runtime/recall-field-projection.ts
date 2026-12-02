@@ -28,7 +28,7 @@ import { continuationConsumerIdentity } from "./recall-consumer-compatibility.js
 import { CoreError } from "../../shared/errors.js";
 import { sourceDeliveryConditions } from "./source-delivery-prefix.js";
 import { prepareInitialPageDeltaPacking } from "./page-delta-packing.js";
-import { measureTaskDeliveryReceiptOverhead, recordIndexTaskSelection, selectTaskEvidencePageOrder } from "./task-evidence-page-selection.js";
+import { measureTaskDeliveryReceiptOverhead, recordIndexTaskSelection, selectTaskEvidencePageOrder, selectedTaskWitnessWindows } from "./task-evidence-page-selection.js";
 
 const RESULT_VERSION = ORDINARY_NATIVE_FIELD_RESULT_VERSION;
 
@@ -582,7 +582,7 @@ function projectMembershipCandidate(context: ProjectionContext) {
       const hold = Math.min(payload.remainingMemoryBytes, deliveryRetention(entries).required_bytes);
       payload.remainingMemoryBytes -= hold;
       try {
-        const result = payload.finalize(entries, allowance);
+        const result = payload.finalize(entries, allowance, selectedTaskWitnessWindows(context.preparation_origin));
         return { ...result, remaining_memory_bytes: payload.remainingMemoryBytes + hold };
       } finally {
         payload.remainingMemoryBytes += hold;

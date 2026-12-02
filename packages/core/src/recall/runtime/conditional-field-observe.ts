@@ -2,7 +2,7 @@ import { meterReaders } from "./observer-reader-budget.js";
 import { nativeSourceReaders } from "./native-source-observer.js";
 import { nominationScopes } from "./captured-recall-request.js";
 import { observationSettled } from "./index-continuation.js";
-import { sourceDeliveryConditions } from "./source-delivery-prefix.js";
+import { sourceNominationCoordinates } from "./source-delivery-prefix.js";
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   SNAPSHOT_PIN_NATIVE_WORK,
@@ -169,13 +169,7 @@ function acquireNativeSources(initial: FieldEngineState, input: ObserveFieldInpu
     query: input.query_text, authorizedScopes: nominationScopes(input.authorized_scopes),
     ...(input.source_id === undefined ? {} : { sourceId: input.source_id }),
     ...(input.access_hint === undefined ? {} : { hint: input.access_hint }),
-    ...(interpretation.interpretation_proposal?.question_time === undefined ? {}
-      : { questionTime: interpretation.interpretation_proposal.question_time }),
-    // A question window becomes the conditions' time dimension; a query window alone has no witness rule.
-    ...(sourceDeliveryConditions(interpretation) === undefined ? {}
-      : { evidenceConditions: sourceDeliveryConditions(interpretation),
-        ...(interpretation.interpretation_proposal?.evidence_relation === undefined ? {}
-          : { evidenceRelation: interpretation.interpretation_proposal.evidence_relation }) }),
+    ...sourceNominationCoordinates(interpretation),
     // Hard source guards require Field-owned facts unavailable at the acquisition seam.
     // Abstain instead of allowing a later-ineligible restoration to evict an incumbent.
     ...(interpretation.source_guard !== undefined || interpretation.interpretation_proposal?.source_template === undefined ? {}

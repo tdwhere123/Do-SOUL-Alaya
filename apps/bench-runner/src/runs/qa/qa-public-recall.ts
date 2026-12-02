@@ -13,6 +13,7 @@ export interface PublicRowFragment {
   readonly endByte: number;
   readonly text: string;
   readonly recordedRole?: string;
+  readonly exactSlice?: Readonly<{ issuedSpans?: unknown }>;
 }
 
 export function asPublicRecord(value: unknown): Record<string, unknown> | undefined {
@@ -23,15 +24,18 @@ export function asPublicRecord(value: unknown): Record<string, unknown> | undefi
 /** Reader-facing fragments (including unpositioned extras/text fallback). */
 export function extractRowFragments(row: Record<string, unknown>): readonly PublicRowFragment[] {
   if (row.payload_available === false) return [];
-  const typedFragments = collectTypedFragments(row.fragments, false);
+  const typedFragments = collectTypedFragments(row.fragments);
   if (typedFragments.length > 0) return typedFragments;
   const out: PublicRowFragment[] = [];
   const preview = readablePreviewText(row.content_preview);
   if (preview.length > 0) {
     const startByte = targetSpanStartByte(row);
-    out.push({ startByte, endByte: startByte + byteLen(preview), text: preview });
+    const endByte = startByte + byteLen(preview);
+    const span = asPublicRecord(sourceTargetOf(row)?.span);
+    const exactSlice = row.preview_verbatim !== false && span?.content_start === startByte && span.content_end === endByte ? {} : undefined;
+    out.push({ startByte, endByte, text: preview, ...(exactSlice === undefined ? {} : { exactSlice }) });
   }
-  for (const extra of collectExtraFragments(row.extra_fragments, false)) {
+  for (const extra of collectExtraFragments(row.extra_fragments)) {
     out.push(extra);
   }
   if (out.length === 0 && typeof row.text === "string" && row.text.length > 0) {
@@ -42,25 +46,7 @@ export function extractRowFragments(row: Record<string, unknown>): readonly Publ
 
 /** Verifiable-coordinate-only fragments for physical interval tracking (never synthetic offsets). */
 export function extractVerifiableRowFragments(row: Record<string, unknown>): readonly PublicRowFragment[] {
-  if (row.payload_available === false) return [];
-  const typedFragments = collectTypedFragments(row.fragments, true);
-  if (typedFragments.length > 0) return typedFragments;
-  const out: PublicRowFragment[] = [];
-  const preview = readablePreviewText(row.content_preview);
-  const explicitStart = explicitTargetSpanStartByte(row);
-  if (preview.length > 0 && explicitStart !== undefined) {
-    const role = rowSpeakerAttribution(row);
-    out.push({
-      startByte: explicitStart,
-      endByte: explicitStart + byteLen(preview),
-      text: preview,
-      ...(role === undefined ? {} : { recordedRole: role })
-    });
-  }
-  for (const extra of collectExtraFragments(row.extra_fragments, true)) {
-    out.push(extra);
-  }
-  return out;
+  return extractRowFragments(row).filter((fragment) => fragment.exactSlice !== undefined);
 }
 
 export function publicRecallContentText(row: Record<string, unknown>): string {
@@ -127,6 +113,7 @@ export function collectOpenPointerRows(openResp: unknown): readonly Record<strin
     ...(objectId.length > 0 ? { object_id: objectId } : {}),
     object_kind: objectKind,
     content_preview: available ? text : "",
+    ...(content.content === text ? {} : { preview_verbatim: false }),
     payload_available: available,
     ...(mergedTarget === undefined ? {} : { target: mergedTarget }),
     ...(contentDisclosure === undefined ? {} : { source_disclosure: contentDisclosure }),
@@ -298,30 +285,27 @@ function targetSpanStartByte(row: Record<string, unknown>): number {
   return explicitTargetSpanStartByte(row) ?? 0;
 }
 
-function collectTypedFragments(value: unknown, requireExplicitStart: boolean): PublicRowFragment[] {
+function collectTypedFragments(value: unknown): PublicRowFragment[] {
   const out: PublicRowFragment[] = [];
   for (const record of collectRecordArray(value)) {
     const text = typeof record.text === "string" && record.text.length > 0 ? record.text : undefined;
     if (text === undefined) continue;
     const hasStart = typeof record.start_byte === "number" && Number.isSafeInteger(record.start_byte) && record.start_byte >= 0;
-    if (requireExplicitStart && !hasStart) continue;
     const start = hasStart ? (record.start_byte as number) : 0;
     const len = byteLen(text);
-    const end = typeof record.end_byte === "number" && record.end_byte - start === len
-      ? record.end_byte
-      : start + len;
+    const end = start + len;
+    const exactSlice = hasStart && record.end_byte === end ? { issuedSpans: record.issued_spans } : undefined;
     const role = typeof record.recorded_role === "string" && record.recorded_role.length > 0 ? record.recorded_role : undefined;
-    out.push({ startByte: start, endByte: end, text, ...(role === undefined ? {} : { recordedRole: role }) });
+    out.push({ startByte: start, endByte: end, text, ...(role === undefined ? {} : { recordedRole: role }), ...(exactSlice === undefined ? {} : { exactSlice }) });
   }
   return out;
 }
 
-function collectExtraFragments(value: unknown, requireExplicitStart: boolean): PublicRowFragment[] {
+function collectExtraFragments(value: unknown): PublicRowFragment[] {
   const out: PublicRowFragment[] = [];
   let syntheticOffset = 1_000_000;
   for (const item of Array.isArray(value) ? value : []) {
     if (typeof item === "string" && item.length > 0) {
-      if (requireExplicitStart) continue;
       const len = byteLen(item);
       out.push({ startByte: syntheticOffset, endByte: syntheticOffset + len, text: item });
       syntheticOffset += len + 1;
@@ -331,12 +315,11 @@ function collectExtraFragments(value: unknown, requireExplicitStart: boolean): P
     if (record === undefined || typeof record.text !== "string" || record.text.length === 0) continue;
     const len = byteLen(record.text);
     const hasStart = typeof record.start_byte === "number" && Number.isSafeInteger(record.start_byte) && record.start_byte >= 0;
-    if (requireExplicitStart && !hasStart) continue;
     const start = hasStart ? (record.start_byte as number) : syntheticOffset;
     const end = start + len;
     if (!hasStart) syntheticOffset = end + 1;
     const role = typeof record.recorded_role === "string" && record.recorded_role.length > 0 ? record.recorded_role : undefined;
-    out.push({ startByte: start, endByte: end, text: record.text, ...(role === undefined ? {} : { recordedRole: role }) });
+    out.push({ startByte: start, endByte: end, text: record.text, ...(role === undefined ? {} : { recordedRole: role }), ...(hasStart && record.end_byte === end ? { exactSlice: {} } : {}) });
   }
   return out;
 }

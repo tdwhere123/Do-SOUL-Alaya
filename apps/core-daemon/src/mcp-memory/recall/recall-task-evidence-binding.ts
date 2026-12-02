@@ -3,8 +3,10 @@ import {
   admitGroundedEqualityEdge,
   admitGroundedObservations,
   bindCallerTaskEvidence,
+  bindCallerTaskEvidenceEdges,
   computeExposureSlicePin,
   issuePublicSpansForSlice,
+  observationOperandSpans,
   parsePinnedPublicSpanPin,
   prepareVerifiedEdgeCatalogIndex,
   type SourceTargetOpenPort
@@ -17,8 +19,8 @@ import {
   type FragmentSpanIssuer,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
-  type GroundedObservation,
   type HostSpanCatalog,
+  type ObservationAdmissionResult,
   type RecallTaskEvidenceContext,
   type SourceOpenTarget,
   type SoulMemorySearchRequest,
@@ -27,11 +29,11 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { DeliveredByteSpan, RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
 import {
-  ensureCallerObservationCatalogs,
   ensureExplicitEdgeSupportCatalogs,
   loadExposureCatalog,
   prevalidateAllSubmittedEdges,
-  toObservationInput
+  toObservationInput,
+  verifyCallerObservationCatalogs
 } from "./recall-task-evidence-catalogs.js";
 
 const DEFAULT_MAX_PROPOSAL_SOURCE_BYTES = 262_144;
@@ -148,16 +150,9 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   const obsProposals = caller.observation_proposals ?? [];
   const eqProposals = caller.equality_proposals ?? [];
   const diffProposals = caller.difference_proposals ?? [];
-  if (obsProposals.length === 0 && eqProposals.length === 0 && diffProposals.length === 0) {
-    return {
-      taskEvidence: bindCallerTaskEvidence(caller, bindOptions),
-      ...(caller.max_source_bytes === undefined ? {} : { policyMaxSourceBytes: caller.max_source_bytes }),
-      nativeBytesRead: 0, workUnitsSpent: 0, memoryBytesSpent: 0
-    };
-  }
-  if (input.fieldSource === undefined) {
-    throw new AlayaError("UNAVAILABLE", "Source target reader is not available to resolve task_evidence proposals.");
-  }
+  const hasAbbreviatedProposals = obsProposals.length + eqProposals.length + diffProposals.length > 0;
+  const needsCatalogs = hasAbbreviatedProposals || caller.observations?.some((obs) =>
+    observationOperandSpans(obs).some((span) => parsePinnedPublicSpanPin(span.span_id) !== undefined));
   const maxSourceBytes = caller.max_source_bytes ?? DEFAULT_MAX_PROPOSAL_SOURCE_BYTES;
   const meter = new SourceSemanticResourceLedger({
     work_units: PROPOSAL_WORK_UNITS_BUDGET,
@@ -188,6 +183,17 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   };
 
   try {
+    if (!needsCatalogs) {
+      const taskEvidence = bindCallerTaskEvidence(caller, { ...bindOptions, meter });
+      return {
+        taskEvidence,
+        ...(caller.max_source_bytes === undefined ? {} : { policyMaxSourceBytes: caller.max_source_bytes }),
+        nativeBytesRead: 0, workUnitsSpent: meter.spentWork, memoryBytesSpent: meter.spentBytes
+      };
+    }
+    if (input.fieldSource === undefined) {
+      throw new AlayaError("UNAVAILABLE", "Source target reader is not available to resolve task_evidence proposals.");
+    }
     const catalogsBySliceKey = new Map<string, HostSpanCatalog>();
     const catalogByPin = new Map<string, HostSpanCatalog>();
     const groupedProposals = new Map<string, { catalog: HostSpanCatalog; items: Array<{ index: number; proposal: CallerObservationProposal }> }>();
@@ -207,9 +213,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       }
       group.items.push({ index, proposal });
     }
-    const resolvedObservationsByIndex: Array<GroundedObservation | undefined> = new Array(obsProposals.length);
-    const rejectedObservationIds = new Set<string>();
-    const rejections: Array<NonNullable<RecallTaskEvidenceContext["rejected_observation_proposals"]>[number]> = [];
+    const resolvedObservationAdmissions: ObservationAdmissionResult[] = new Array(obsProposals.length);
     for (const group of groupedProposals.values()) {
       const candidates = group.items.map(({ proposal }) => toObservationInput(group.catalog, proposal, caller.contract.task_revision));
       const batch = admitGroundedObservations(group.catalog, candidates, {
@@ -218,30 +222,28 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
         ...(caller.contract.identity_sort === undefined ? {} : { identity_sort: caller.contract.identity_sort })
       });
       for (let i = 0; i < batch.results.length; i += 1) {
-        const res = batch.results[i]!;
-        if (res.status === "rejected") {
-          rejectedObservationIds.add(res.observation_id);
-          rejections.push({ observation_id: res.observation_id, reason: res.reason });
-          continue;
-        }
-        resolvedObservationsByIndex[group.items[i]!.index] = res.observation;
+        resolvedObservationAdmissions[group.items[i]!.index] = batch.results[i]!;
       }
     }
-    const resolvedObservations = resolvedObservationsByIndex.filter((obs): obs is GroundedObservation => obs !== undefined);
+    const observations = await verifyCallerObservationCatalogs({
+      reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
+      deliveryLabelStore: input.deliveryLabelStore,
+      observations: caller.observations ?? [], requirePinnedHandles: hasAbbreviatedProposals,
+      cache: catalogsBySliceKey, catalogByPin, meter, account: accountSliceAndStorage
+    });
+    const { equality_edges, difference_edges, ...observationRequest } = caller;
+    const admission = bindCallerTaskEvidence({ ...observationRequest, observations }, {
+      ...bindOptions, resolvedObservationAdmissions, meter
+    });
+    const allObservations = admission.observations;
+    const rejectedObservationIds = new Set(admission.rejected_observation_proposals?.map((row) => row.observation_id));
     const submittedObsIdSet = new Set([
-      ...(caller.observations ?? []).map((o) => o.observation_id),
-      ...resolvedObservations.map((o) => o.observation_id),
-      ...rejectedObservationIds
+      ...observations.map((o) => o.observation_id),
+      ...obsProposals.map((o) => o.observation_id)
     ]);
     await prevalidateAllSubmittedEdges({
       reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
       deliveryLabelStore: input.deliveryLabelStore, eqProposals, diffProposals, submittedObsIdSet,
-      cache: catalogsBySliceKey, catalogByPin, meter, account: accountSliceAndStorage
-    });
-    await ensureCallerObservationCatalogs({
-      reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-      deliveryLabelStore: input.deliveryLabelStore,
-      observations: caller.observations ?? [],
       cache: catalogsBySliceKey, catalogByPin, meter, account: accountSliceAndStorage
     });
     const activeEqProposals = eqProposals.filter(
@@ -250,7 +252,6 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     const activeDiffProposals = diffProposals.filter(
       (edge) => !rejectedObservationIds.has(edge.left_observation_id) && !rejectedObservationIds.has(edge.right_observation_id)
     );
-    const allObservations = [...(caller.observations ?? []), ...resolvedObservations];
     await ensureExplicitEdgeSupportCatalogs({
       reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
       deliveryLabelStore: input.deliveryLabelStore, eqProposals: activeEqProposals, diffProposals: activeDiffProposals,
@@ -266,12 +267,12 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     const resolvedDifferenceEdges: GroundedDifferenceEdge[] = activeDiffProposals.map((edge) =>
       admitGroundedDifferenceEdge(edge, allObservations, catalogs, { meter, catalogIndex })
     );
-    const boundRaw = bindCallerTaskEvidence(caller, { ...bindOptions, resolvedObservations, resolvedEqualityEdges, resolvedDifferenceEdges });
-    const allRejections = [...(boundRaw.rejected_observation_proposals ?? []), ...rejections];
-    const bound = {
-      ...boundRaw,
-      ...(allRejections.length > 0 ? { rejected_observation_proposals: allRejections } : {})
-    };
+    const bound = bindCallerTaskEvidenceEdges(
+      admission,
+      equality_edges === undefined && eqProposals.length === 0 ? undefined : [...(equality_edges ?? []), ...resolvedEqualityEdges],
+      difference_edges === undefined && diffProposals.length === 0 ? undefined : [...(difference_edges ?? []), ...resolvedDifferenceEdges],
+      meter
+    );
     if (caller.max_source_bytes === undefined) {
       return { taskEvidence: bound, nativeBytesRead, workUnitsSpent: meter.spentWork, memoryBytesSpent: meter.spentBytes };
     }

@@ -294,7 +294,8 @@ export const ObservationAdmissionRefusalReasonSchema = z.enum([
   "version_or_digest_mismatch", "unknown_mention_span", "unknown_supporting_span",
   "span_outside_exposure", "invalid_utf8_boundary", "quote_mismatch",
   "count_numeral_without_referent", "count_summary_rejected", "exposure_metadata_mismatch",
-  "ungrounded_measure_operand", "conflicting_bindings", "too_many_bindings"
+  "ungrounded_measure_operand", "conflicting_bindings", "too_many_bindings",
+  "conflicting_observation_id", "rejected_observation_dependency"
 ]);
 export type ObservationAdmissionRefusalReason = z.infer<typeof ObservationAdmissionRefusalReasonSchema>;
 
