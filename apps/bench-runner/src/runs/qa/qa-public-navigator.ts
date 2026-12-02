@@ -24,7 +24,6 @@ import {
 } from "./qa-task-evidence-proposals.js";
 
 export { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPlan };
-
 const MAX_OPEN_POINTER_TOTAL = 32;
 const PRE_GROUNDING_POINTER_BUDGET = MAX_OPEN_POINTER_TOTAL - 4;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
@@ -189,7 +188,7 @@ async function expandTwoAndThreeHopFrontier(
   if (hop2Responses.length > 0) pointerAcq.pointerResponses.push(...hop2Responses);
   const rem2 = maxBudget - pointerAcq.stats.openPointerAttempts;
   const openedAfterHop2 = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
-  for (const hop3Args of hop2Responses.length > 0 && rem2 > 0 ? planAdjacentFrontierContinuations(hop2Responses, openedAfterHop2, Math.min(4, rem2)) : []) {
+  for (const hop3Args of hop2Responses.length > 0 && rem2 > 0 ? planAdjacentFrontierContinuations(hop2Responses, openedAfterHop2, Math.min(6, rem2)) : []) {
     await openFallbackPointer(pointerAcq, hop3Args, "expand_short_turn", openFullPointer);
   }
 }
@@ -255,13 +254,10 @@ async function readFirstTaskPage(input: RunPublicQaNavigationInput, plan: Naviga
   if (plan.status === "fallback") return undefined;
   const options = coords === undefined ? {} : { queryCoordinates: coords };
   try {
-    return await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, {
-      ...options, taskEvidence: buildTaskEvidenceContractRequest(plan)
-    });
+    return await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, { ...options, taskEvidence: buildTaskEvidenceContractRequest(plan) });
   } catch (error) {
     if (recoverableTaskCode(error) === undefined) throw error;
-    if (coords === undefined) return undefined;
-    return runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, options);
+    return coords === undefined ? undefined : runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, options);
   }
 }
 
@@ -301,12 +297,25 @@ async function acquireFirstRound(
       if (recoverableTaskCode(err) === undefined) throw err;
     }
   }
+  if (coords?.question_time !== undefined) {
+    try {
+      const timed = await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, { queryCoordinates: { question_time: coords.question_time } });
+      round1Queries.push(`${input.question} [time_window]`); plannerBridgeResponses.push(timed); bridgeResponses.push(timed);
+    } catch (err) { if (recoverableTaskCode(err) === undefined) throw err; }
+  }
   const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
   if (nativeAcquisitionCovered) {
     for (const { kind, args } of planPreferredDirectoryOpens(initialRecall, plan.directoryLabels)) {
       if (pointerAcq.stats.openPointerAttempts >= PRE_GROUNDING_POINTER_BUDGET) break;
       if (pointerAcq.openedSlotKeys.has(`${String(args.delivery_id)}:${String(args.label)}`)) continue;
       await openFallbackPointer(pointerAcq, args, kind, openFullPointer);
+    }
+    let unreadDirPrepended = 0;
+    if (pointerAcq.stats.directoryOpens === 0 && pointerAcq.stats.openPointerAttempts < PRE_GROUNDING_POINTER_BUDGET) {
+      const menu = collectUnopenedDirectoryMenu([initialRecall, ...plannerBridgeResponses], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
+      const opened = await openDirectoryRefsList(pointerAcq, fillDirectoryRefs([], menu, focusTokens, 2, typeof asPublicRecord(initialRecall)?.delivery_id === "string" ? String(asPublicRecord(initialRecall)!.delivery_id) : undefined), menu, 2, PRE_GROUNDING_POINTER_BUDGET, openFullPointer);
+      for (const id of opened.rootIds) firstDirectoryRootIds.add(id);
+      unreadDirPrepended = opened.responses.length;
     }
     if (!receipt.scopeExhaustedWithinBudget) {
       const initialSkip = buildBridgeRowSkipper({
@@ -335,10 +344,9 @@ async function acquireFirstRound(
         }));
         seenBridgePages.push(br);
       }
-      await expandTwoAndThreeHopFrontier(pointerAcq, PRE_GROUNDING_POINTER_BUDGET, 0, openFullPointer);
+      await expandTwoAndThreeHopFrontier(pointerAcq, PRE_GROUNDING_POINTER_BUDGET, unreadDirPrepended, openFullPointer);
     }
   } else {
-    // Keep the original fallback inputs when returned slices do not establish physical progress.
     const fallbackQueries = coords === undefined ? plan.bridgeQueries : [input.question, ...plan.bridgeQueries];
     const recalledByQuery = new Map(round1Queries.map((query, index) => [query.toLowerCase(), bridgeResponses[index]]));
     const fallbackResponses = fallbackQueries.map((query) => recalledByQuery.get(query.toLowerCase()));
@@ -362,8 +370,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     question: input.question, questionDate: input.questionDate,
     ...(input.isoClock === undefined ? {} : { isoClock: input.isoClock }), initialRecall, chat: input.chat
   });
-  const queryCoordinates = plan.queryCoordinates;
-  const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
+  const finalCoords = adaptCoordinatesForQuery(plan.queryCoordinates, input.question);
   const recallBridge = (query: string) => runRecallWithSpanFallback(input.runRecall, query, input.isoClock, 24);
   const adjacentPointerActions = new Map<unknown, Record<string, unknown>>();
   const openFullPointer = async (args: Record<string, unknown>) => {
@@ -451,7 +458,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     ...(workspaceId === undefined ? {} : { workspaceId }), maxPackedPassages: 84
   });
   const totalPackedChars = packed.passages.reduce((sum, item) => sum + item.content.length, 0);
-  const shouldRunMap = packed.passages.length > 24 || totalPackedChars > 12_000;
+  const shouldRunMap = packed.passages.length > 56 || totalPackedChars > 22_000;
   const converged = shouldRunMap
     ? await convergeQaCandidates({ delivered: packed.passages, question: input.question, questionDate: input.questionDate, chat: input.chat, forceMap: true })
     : { candidates: packed.passages, pinnedExcerpts: [], matchedQuotes: [], mapInvoked: false };
@@ -469,7 +476,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       .filter(({ p, tier }) => (tier === 0 || tier === 1) && !seenOrigins.has(p))
       .sort((a, b) => a.tier - b.tier || a.idx - b.idx);
     for (const { p } of backfill) {
-      if (distilledPassages.length < 22 && chars + p.content.length <= 14_000) {
+      if (distilledPassages.length < 36 && chars + p.content.length <= 20_000) {
         distilledPassages.push(p); seenOrigins.add(p); chars += p.content.length;
       }
     }

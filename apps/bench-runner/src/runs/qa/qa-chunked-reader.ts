@@ -262,10 +262,10 @@ function selectDistilledIndices(
     const curr = nonEmpty[idx];
     if (curr === undefined || curr.content.length > SHORT_TURN_MAX_CHARS) continue;
     const currPrefix = sessionPrefixOf(curr.sessionId);
-    if (currPrefix === undefined) continue;
-    for (const neighborIdx of [idx - 1, idx + 1]) {
+    if (currPrefix === undefined && curr.eventDate === undefined) continue;
+    for (const neighborIdx of [-2, -1, 1, 2].map((d) => idx + d)) {
       const neighbor = nonEmpty[neighborIdx];
-      if (neighbor !== undefined && neighbor.content.length <= SHORT_TURN_MAX_CHARS && sessionPrefixOf(neighbor.sessionId) === currPrefix) {
+      if (neighbor !== undefined && neighbor.content.length <= SHORT_TURN_MAX_CHARS && ((currPrefix !== undefined && sessionPrefixOf(neighbor.sessionId) === currPrefix) || (curr.eventDate !== undefined && curr.eventDate === neighbor.eventDate))) {
         selected.add(neighborIdx);
       }
     }

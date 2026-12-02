@@ -615,6 +615,14 @@ describe("qa-public-acquisition", () => {
       "root-e0-prev2",
       "root-e4-next2"
     ]);
+    // maxCalls = 4 reserves 1 backward prev_round_in_session slot (nextFirstCap = 3)
+    const cap4 = planAdjacentFrontierContinuations(extraResponses, new Set(), 4);
+    expect(cap4.map((c) => (c.source_target as { root_id: string }).root_id)).toEqual([
+      "root-e0-next2",
+      "root-e1-next2",
+      "root-e2-next2",
+      "root-e0-prev2"
+    ]);
   });
 
   it("plans shortTurnFirst with bounded maxDirectoryOpens expanding R01 first alongside 1 directory open", async () => {

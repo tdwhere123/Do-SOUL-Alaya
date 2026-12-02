@@ -837,7 +837,7 @@ describe("chunked map-reduce reader", () => {
       return {
         objectId: `filler-${idx + 1}`,
         content: `Neutral log entry ${idx + 1}`,
-        eventDate: `2023-05-${String((idx % 20) + 1).padStart(2, "0")}T10:00:00.000Z`,
+        eventDate: `2023-05-${String((idx % 20) + 1).padStart(2, "0")}T12:00:00.000Z`,
         sourceRank: idx + 1
       };
     });
@@ -1250,7 +1250,7 @@ describe("chunked map-reduce reader", () => {
     expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.goal_satisfaction=");
 
     expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(2_500);
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"reasoning":string,"must_abstain":boolean,"final_answer":string}');
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"reasoning":string,"premise_status":"supported"|"only_other_person"|"contradicted_or_false_conjunction"|"missing_premise","must_abstain":boolean,"final_answer":string}');
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("scope=open_partial");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("how long had X been happening when Y occurred");
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Plesiosaur|\bACL\b/u);
@@ -1397,7 +1397,7 @@ describe("chunked map-reduce reader", () => {
     expect(postMerged[0]).not.toContain("speaker=Bob]");
   });
 
-  it("removes hitPrefixes sibling expansion in selectDistilledIndices while keeping <=600-char immediate neighbors", async () => {
+  it("keeps radius-2 <=600-char same-dialogue neighbors in selectDistilledIndices", async () => {
     const delivered = [
       { objectId: "sess-1", sessionId: "sess_alpha:r0", content: `User: Unrelated opener in same session. ${"x".repeat(650)}`, eventDate: "2023-06-01T10:00:00.000Z" },
       { objectId: "sess-2", sessionId: "sess_alpha:r1", content: "User: Short neighbor before hit.", eventDate: "2023-06-01T10:01:00.000Z" },
@@ -1416,10 +1416,9 @@ describe("chunked map-reduce reader", () => {
       forceMap: true
     });
     const keptIds = res.candidates.map((c) => c.objectId);
-    expect(keptIds).toEqual(["sess-2", "sess-3"]);
+    expect(keptIds).toEqual(["sess-2", "sess-3", "sess-5"]);
     expect(keptIds).not.toContain("sess-1");
     expect(keptIds).not.toContain("sess-4");
-    expect(keptIds).not.toContain("sess-5");
   });
 
   it("emits scope=open_partial header on non-exhausted calculations, preserves negative preferences in Map prompt, and enforces specific abstention vs open-preference rules", async () => {
@@ -1451,10 +1450,51 @@ describe("chunked map-reduce reader", () => {
 
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("state specifically what is missing or contradicted");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("open recommendation/idea/preference questions");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("premise_status");
     expect(extractReaderFinalAnswer(JSON.stringify({
       reasoning: "Memories only cover Caroline's pet, not Melanie's hobby.",
       must_abstain: true,
       final_answer: "Memories lack enough information about Melanie's weekend hobby."
     }))).toBe("Memories lack enough information about Melanie's weekend hobby.");
+  });
+
+  it("warns when open_partial has only disqualified mentions and renders distinct_weekdays", () => {
+    const onlyDisqualified = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          confirmed_component_count: 0,
+          candidate_unknown_component_count: 0,
+          disqualified_mentions: [{ reason: "subject_mismatch", speaker: "Melanie", verbatim_quote: "Melanie adopted a cat." }]
+        }
+      }
+    });
+    expect(onlyDisqualified.context).toContain("scope=open_partial: ZERO confirmed components for queried subject in extracted subset");
+    expect(onlyDisqualified.context).toContain("disqualified_mentions below belong to a DIFFERENT speaker/subject");
+    expect(onlyDisqualified.context).not.toContain("abstention_guard");
+
+    const weekdayReceipt = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          confirmed_component_count: 3,
+          candidate_unknown_component_count: 0,
+          identity_quotient: {
+            sort: "recurrence_slot",
+            observed_count_range: [3, 3],
+            witnessed: [{ key: "2" }, { key: "4" }, { key: "6" }]
+          },
+          confirmed_components: [
+            { component_id: "c1", bindings: { weekday: "2" }, representative_quote: "yoga Tuesday" },
+            { component_id: "c2", bindings: { weekday: "4" }, representative_quote: "yoga Thursday" },
+            { component_id: "c3", bindings: { weekday: "6" }, representative_quote: "yoga Saturday" },
+            { component_id: "c4", bindings: { weekday: "2" }, representative_quote: "yoga Tuesday again" }
+          ]
+        }
+      }
+    });
+    expect(weekdayReceipt.context).toContain("evidence_synthesis.identity_quotient: sort=recurrence_slot verified_min=3 (open_subset) distinct_count=3 distinct_weekdays=[2,4,6] (weekday_count=3) witnessed=[2, 4, 6]");
   });
 });

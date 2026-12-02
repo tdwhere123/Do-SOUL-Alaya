@@ -341,7 +341,7 @@ export function planAdjacentFrontierContinuations(
     openedRootIds.add(cleanTarget.root_id);
     out.push({ source_target: cleanTarget, byte_budget: CONTINUATION_BYTE_BUDGET, adjacent_turns: 2 });
   };
-  const nextFirstCap = maxCalls <= 4 ? maxCalls : Math.max(4, maxCalls - 2);
+  const nextFirstCap = maxCalls <= 2 ? maxCalls : maxCalls >= 6 ? maxCalls - 2 : maxCalls - 1;
   for (const adj of nextCands) {
     if (out.length >= nextFirstCap) break;
     tryPushAdj(adj);
