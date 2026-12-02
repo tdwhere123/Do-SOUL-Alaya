@@ -1,7 +1,7 @@
-import { normalizeBindingValue, sameStateRevisionDomain } from "@do-soul/alaya-core";
+import { normalizeBindingValue, parsePinnedPublicSpanPin, sameStateRevisionDomain } from "@do-soul/alaya-core";
 import {
-  CallerEqualityEdgeProposalSchema, CallerObservationProposalSchema, ObservationMeasureSchema,
-  type CallerEqualityEdgeProposal, type CallerObservationProposal,
+  CallerDifferenceEdgeProposalSchema, CallerEqualityEdgeProposalSchema, CallerObservationProposalSchema, ObservationMeasureSchema,
+  type CallerDifferenceEdgeProposal, type CallerEqualityEdgeProposal, type CallerObservationProposal,
   type ObservationIdentitySort, type ObservationMeasure
 } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "./qa-public-recall.js";
@@ -10,7 +10,8 @@ import type { CandidateSpanMenuEntry } from "./qa-span-menu.js";
 const OBS_REF_RE = /^C\d{1,4}$/u;
 const PRIOR_REF_RE = /^P(\d{1,4})$/u;
 const PREMISE_VAR_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/u;
-const PINNED_SPAN_PIN_RE = /^sp_([0-9a-f]{16})_/iu;
+const MAX_DIFFERENCE_PROPOSALS = 24;
+const MAX_DIFFERENCE_CITATIONS = 4;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
 const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
@@ -149,10 +150,6 @@ export function findMatchingNumericQuote(
   );
 }
 
-export function spanPin(spanId: string): string | undefined {
-  return PINNED_SPAN_PIN_RE.exec(spanId)?.[1]?.toLowerCase();
-}
-
 export function resolveTemporalInSlice(
   target: CandidateSpanMenuEntry, targetIdx: number, targetTokens: readonly NumericSpanToken[],
   rawTimeQuote: string, menu: readonly CandidateSpanMenuEntry[]
@@ -162,11 +159,11 @@ export function resolveTemporalInSlice(
     const direct = findUnSplitSubstring(target.text, rawTimeQuote, targetTokens);
     if (direct !== undefined) return { timeSpanId: target.spanId, callerTimeQuote: direct };
   }
-  const pin = spanPin(target.spanId);
+  const pin = parsePinnedPublicSpanPin(target.spanId);
   if (pin === undefined) return undefined;
   const sameSliceOthers = menu
     .map((entry, idx) => ({ entry, dist: Math.abs(idx - targetIdx) }))
-    .filter(({ entry, dist }) => dist > 0 && spanPin(entry.spanId) === pin)
+    .filter(({ entry, dist }) => dist > 0 && parsePinnedPublicSpanPin(entry.spanId) === pin)
     .sort((a, b) => a.dist - b.dist);
   for (const { entry } of sameSliceOthers) {
     if (rawTimeQuote === entry.text.trim()) continue;
@@ -212,7 +209,7 @@ export function normalizeBindingValueForKey(key: string, rawVal: unknown): strin
 export function buildSortAlignedBindings(
   identitySort: ObservationIdentitySort | undefined, slug: string | undefined, actor: string | undefined,
   weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined,
-  customBindings: unknown, holder?: string
+  customBindings: unknown, ownership: Readonly<{ holder: string | undefined; itemClass: string | undefined }>
 ): Pick<CallerObservationProposal, "bindings" | "binding_assertions"> {
   const bindings: Record<string, string> = {};
   if (identitySort?.kind === "event_instance") {
@@ -224,7 +221,8 @@ export function buildSortAlignedBindings(
     bindings.entity = slug;
   }
   if (actor !== undefined) bindings.actor = actor;
-  if (holder !== undefined) bindings.holder = holder;
+  if (ownership.holder !== undefined) bindings.holder = ownership.holder;
+  if (ownership.itemClass !== undefined) bindings.item_class = ownership.itemClass;
   if (weekday !== undefined) bindings.weekday = weekday;
   if (stateKey !== undefined) bindings.state_key = stateKey;
   const values = new Map(Object.entries(bindings));
@@ -299,7 +297,8 @@ export function resolveWitnessedEqualityProposals(
     if (left.observation_id === rightId) return;
     const pairKey = left.observation_id < rightId ? `${left.observation_id}\0${rightId}` : `${rightId}\0${left.observation_id}`;
     if (seenPairs.has(pairKey)) return;
-    const sameSlice = spanPin(left.mention_span_id) !== undefined && spanPin(left.mention_span_id) === spanPin(rightMentionSpanId);
+    const leftPin = parsePinnedPublicSpanPin(left.mention_span_id);
+    const sameSlice = leftPin !== undefined && leftPin === parsePinnedPublicSpanPin(rightMentionSpanId);
     const support = sameSlice
       ? left.mention_span_id === rightMentionSpanId ? [left.mention_span_id] : [left.mention_span_id, rightMentionSpanId]
       : undefined;
@@ -337,6 +336,49 @@ export function resolveWitnessedEqualityProposals(
       const target = proposals[candidates[0]!]!;
       pushEdge(proposals[i]!, target.observation_id, target.mention_span_id);
     }
+  }
+  return edges;
+}
+
+/** Resolves explicit source citations and leaves the distinction conditional for Core admission. */
+export function resolveWitnessedDifferenceProposals(
+  rawList: unknown, proposals: readonly CallerObservationProposal[], refIndices: ReadonlyMap<string, readonly number[]>,
+  menuByRef: ReadonlyMap<string, CandidateSpanMenuEntry>, priorProposals?: readonly CallerObservationProposal[]
+): CallerDifferenceEdgeProposal[] {
+  const resolveEndpoint = (ref: string): string | undefined => {
+    const priorMatch = PRIOR_REF_RE.exec(ref);
+    const indices = refIndices.get(ref);
+    if (priorMatch === null && indices?.length !== 1) return undefined;
+    const operand = priorMatch === null ? proposals[indices![0]!] : priorProposals?.[Number(priorMatch[1]) - 1];
+    if (operand === undefined || parsePinnedPublicSpanPin(operand.mention_span_id) === undefined) return undefined;
+    return priorMatch === null ? operand.observation_id : `prior:${operand.observation_id}`;
+  };
+  const edges: CallerDifferenceEdgeProposal[] = [];
+  const seenPairs = new Set<string>();
+  for (const raw of Array.isArray(rawList) ? rawList.slice(0, MAX_DIFFERENCE_PROPOSALS) : []) {
+    const row = asPublicRecord(raw);
+    if (typeof row?.left_ref !== "string" || typeof row.right_ref !== "string" || !Array.isArray(row.support) ||
+        row.support.length === 0 || row.support.length > MAX_DIFFERENCE_CITATIONS) continue;
+    const left = resolveEndpoint(row.left_ref.trim().toUpperCase());
+    const right = resolveEndpoint(row.right_ref.trim().toUpperCase());
+    if (left === undefined || right === undefined || left === right) continue;
+    const pair = [left, right].sort().join("\0");
+    if (seenPairs.has(pair)) continue;
+    const spans = row.support.map((rawCitation) => {
+      const citation = asPublicRecord(rawCitation);
+      const source = typeof citation?.ref === "string" ? menuByRef.get(citation.ref.trim().toUpperCase()) : undefined;
+      if (source === undefined || parsePinnedPublicSpanPin(source.spanId) === undefined || typeof citation?.quote !== "string") return undefined;
+      const quote = findUnSplitSubstring(source.text, citation.quote.trim(), extractSpanNumericTokens(source.text));
+      return quote === undefined ? undefined : source.spanId;
+    });
+    if (spans.some((span) => span === undefined)) continue;
+    const parsed = CallerDifferenceEdgeProposalSchema.safeParse({
+      edge_id: `diff-${edges.length + 1}`, left_observation_id: left, right_observation_id: right,
+      supporting_span_ids: [...new Set(spans)], epistemic_status: "conditional_hypothesis"
+    });
+    if (!parsed.success) continue;
+    seenPairs.add(pair);
+    edges.push(parsed.data);
   }
   return edges;
 }
