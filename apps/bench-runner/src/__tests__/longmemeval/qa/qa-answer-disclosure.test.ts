@@ -112,9 +112,12 @@ describe("QA answer disclosure", () => {
             witnessed: [{ key: "2" }, { key: "3" }, { key: "4" }, { key: "6" }]
           },
           confirmed_components: [
-            { component_id: "c1", canonical_key: "2", speaker: "user", representative_quote: "Zumba on Tuesdays and Thursdays" },
-            { component_id: "c2", canonical_key: "2", speaker: "user", representative_quote: "Zumba on Tuesdays and Thursdays" },
-            { component_id: "c3", canonical_key: "3", speaker: "user", representative_quote: "yoga on Wednesdays" }
+            { component_id: "c1", canonical_key: "2", speaker: "user", representative_quote: "Long noisy preamble before Zumba" },
+            { component_id: "c2", canonical_key: "2", speaker: "user", resolved_interval: { start: "2023-05-30", end: "2023-05-30" }, representative_quote: "Zumba on Tuesdays and Thursdays" },
+            { component_id: "c3", canonical_key: "3", speaker: "user", resolved_interval: { start: "2023-05-31", end: "2023-05-31" }, representative_quote: "yoga on Wednesdays" }
+          ],
+          chronological_timeline: [
+            { component_id: "c2", canonical_key: "2", speaker: "user", effective_iso: "2023-05-30T00:00:00.000Z", resolved_interval: { start: "2023-05-30", end: "2023-05-30" }, representative_quote: "Zumba on Tuesdays and Thursdays" }
           ]
         }
       },
@@ -123,7 +126,9 @@ describe("QA answer disclosure", () => {
     });
     expect(fullReceipt.calculationDisclosed).toBe(true);
     expect(fullReceipt.context).toContain("evidence_synthesis.distinct_weekdays=[Tuesday, Wednesday, Thursday, Saturday] (verified_weekday_count=4)");
-    expect(fullReceipt.context.match(/Zumba on Tuesdays and Thursdays/gu)?.length).toBe(1);
+    expect(fullReceipt.context).toContain("Zumba on Tuesdays and Thursdays");
+    expect(fullReceipt.context).not.toContain("Long noisy preamble before Zumba");
+    expect(fullReceipt.context).not.toContain("evidence_synthesis.chronological_timeline:");
     const calcIdx = fullReceipt.context.indexOf("[Public calculation]");
     const pinnedIdx = fullReceipt.context.indexOf("[Pinned Verbatim Excerpts]");
     const memIdx = fullReceipt.context.indexOf("[Memory 1 ");
@@ -145,6 +150,21 @@ describe("QA answer disclosure", () => {
         },
         must_abstain: false,
         final_answer: "The adoption agency Melanie is considering supports LGBTQ+ individuals."
+      }),
+      "What type of individuals does the adoption agency Melanie is considering support?"
+    )).toBe("The provided memories do not contain enough information to answer this question.");
+
+    expect(extractReaderFinalAnswer(
+      JSON.stringify({
+        reasoning: "Caroline mentioned researching LGBTQ+-friendly adoption agencies.",
+        premise_check: {
+          queried_premise: "The adoption agency Melanie is considering supports LGBTQ+ individuals.",
+          queried_person: "Caroline",
+          attested_holders: ["Caroline"],
+          status: "supported"
+        },
+        must_abstain: false,
+        final_answer: "The adoption agency supports LGBTQ+ individuals."
       }),
       "What type of individuals does the adoption agency Melanie is considering support?"
     )).toBe("The provided memories do not contain enough information to answer this question.");

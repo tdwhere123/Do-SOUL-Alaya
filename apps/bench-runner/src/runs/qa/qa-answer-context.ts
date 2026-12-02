@@ -155,13 +155,19 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
     if (weekdayNums.length > 0) lines.push(`evidence_synthesis.distinct_weekdays=[${weekdayNames}] (verified_weekday_count=${String(weekdayNums.length)})`);
     lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} ${rangePart}${distinctPart} witnessed=[${keys.join(", ")}]${weekdaysPart}`);
   }
+  const isRecurrenceSlot = iq?.sort === "recurrence_slot";
   for (const [label, arr, forceChat] of [["confirmed_components", rec.confirmed_components, false], ["candidate_components", rec.candidate_components, true]] as const) {
     if (!Array.isArray(arr) || arr.length === 0) continue;
+    const records = arr.flatMap((item) => { const r = asRecord(item); return r ? [r] : []; });
+    const ordered = isRecurrenceSlot && !forceChat
+      ? [...records].sort((a, b) => Number(asRecord(b.resolved_interval) !== undefined) - Number(asRecord(a.resolved_interval) !== undefined))
+      : records;
     const seen = new Set<string>(), uniqueLines: string[] = [];
-    for (const item of arr) {
-      const r = asRecord(item);
-      if (!r) continue;
-      const dedupKey = `${String(r.canonical_key ?? r.component_id ?? "")}\u0000${String(r.representative_quote ?? "").trim()}`;
+    for (const r of ordered) {
+      const keyStr = String(r.canonical_key ?? r.component_id ?? "");
+      const dedupKey = isRecurrenceSlot && !forceChat && keyStr.length > 0
+        ? keyStr
+        : `${keyStr}\u0000${String(r.representative_quote ?? "").trim()}`;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
       uniqueLines.push(formatComponentLine(r, forceChat));
@@ -184,7 +190,7 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
     const terms = rec.numeric_component_terms.flatMap((t) => { const tr = asRecord(t); return tr ? [`${String(tr.canonical_key ?? "")}=${String(tr.value ?? "")}`] : []; }).join(", ");
     if (terms.length > 0) lines.push(`evidence_synthesis.numeric_component_terms=[${terms}]`);
   }
-  if (Array.isArray(rec.chronological_timeline) && rec.chronological_timeline.length > 0) {
+  if (!isRecurrenceSlot && Array.isArray(rec.chronological_timeline) && rec.chronological_timeline.length > 0) {
     const hasExp = rec.chronological_timeline.some((raw) => asRecord(asRecord(raw)?.resolved_interval) !== undefined);
     const datedCnt = Array.isArray(rec.confirmed_components) ? rec.confirmed_components.filter((raw) => typeof asRecord(raw)?.effective_iso === "string" && (asRecord(raw)!.effective_iso as string).length > 0).length : 0;
     if (hasExp || datedCnt >= 2) {
