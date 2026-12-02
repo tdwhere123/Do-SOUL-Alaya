@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
+import { SourceSemanticResourceLedger, canonicalJson } from "@do-soul/alaya-protocol";
 import type { GroundedDifferenceEdge, GroundedObservation, TaskContract } from "@do-soul/alaya-protocol";
-import { admitGroundedObservation, reduceTaskEvidence, requireHostSpan, selectJointIntervalUnionPack } from "../../../index.js";
+import { admitGroundedObservation, fieldContractSha256, reduceTaskEvidence, requireHostSpan, selectJointIntervalUnionPack } from "../../../index.js";
 import { computeChromaticLowerBound } from "../../../recall/observation/chromatic-bound.js";
 import { compileSourceLexicalQuery, scoreSourceLexicalContent } from "../../../source-index/source-lexical-navigation.js";
 import { catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
@@ -383,6 +383,20 @@ describe("typed evidence algebra", () => {
     const finalBytes = Buffer.byteLength(JSON.stringify({ ...paddedPayload, task_delivery_receipt: converged }), "utf8");
     expect(converged.resource_vector.wire_bytes).toBe(finalBytes);
     expect(converged.within_wire_budget).toBe(finalBytes <= 10_000);
+
+    const { repriceFramedReceipt } = await import("../../../recall/observation/delivery-receipt-framing.js");
+    const wideProof = reconcileAttachedReceiptWireBudget(wireStub, {
+      ...baseReceipt, recoverable_observation_ids: Array.from({ length: 480 }, (_, i) => `obs-${i}`)
+    }, 10_000);
+    const checkpointMeter = new SourceSemanticResourceLedger({ work_units: 100, memory_bytes: 512 });
+    const stopped = repriceFramedReceipt(wideProof, 1234, checkpointMeter, 2);
+    const { receipt_digest, ...body } = stopped;
+    expect(stopped.recoverable_observation_ids).toBe(wideProof.recoverable_observation_ids);
+    expect(stopped.execution_stop_reason).toBe("budget_exhausted");
+    expect(stopped.resource_vector.open_actions_taken).toBe(2);
+    expect(stopped.resource_vector.work_units_spent).toBe(1234 + checkpointMeter.spentWork);
+    expect(stopped.resource_vector.wire_bytes).toBe(Buffer.byteLength(JSON.stringify({ ...wireStub, task_delivery_receipt: stopped })));
+    expect(receipt_digest).toBe(fieldContractSha256(canonicalJson(body)));
   });
 
   it("accounts for reducer-derived identity_sort distinctions in cancelled bounds and branch-and-bound pruning", () => {

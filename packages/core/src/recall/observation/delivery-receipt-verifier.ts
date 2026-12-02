@@ -22,7 +22,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
-import { frameVerifiedReceipt, sealDeliveryReceipt, type DeliveryReceiptBody } from "./delivery-receipt-framing.js";
+import { frameVerifiedReceipt, verificationRefusal, type DeliveryReceiptBody } from "./delivery-receipt-framing.js";
 import {
   copyVerifiedUtf8,
   extractOrdinaryWire,
@@ -145,11 +145,17 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
           return extracted.exposures.filter((exposure) => inventory.has(versionedPinKey(exposure)));
         })()
       : extracted.exposures;
-    ({ reduction, plan } = reduceAndPlanWithMeter({
-      input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
-      droppedObsIds, droppedEq: eqPart.droppedCount, droppedDiff: diffPart.droppedCount, droppedGuards: guardPart.droppedCount,
-      deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
-    }));
+    const beforeReductionBytes = meter.bytes;
+    try {
+      ({ reduction, plan } = reduceAndPlanWithMeter({
+        input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
+        droppedObsIds, droppedEq: eqPart.droppedCount, droppedDiff: diffPart.droppedCount, droppedGuards: guardPart.droppedCount,
+        deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
+      }));
+    } finally {
+      // Reduction and planning scratch ends here. Framing prices the structured output copy separately.
+      meter.bytes = beforeReductionBytes;
+    }
     meter.charge(1 + extracted.directory_entries.length, 32, "receipt directory scan");
     const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
     unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
@@ -203,21 +209,6 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries,
     ...(interruption === undefined ? {} : { verification_interruption: interruption }),
     ...(verifiedIntervals === undefined ? {} : { verified_intervals: verifiedIntervals }) };
-}
-
-function verificationRefusal(body: DeliveryReceiptBody, maxPossible: number, spentWork: number, spentBytes: number): TaskDeliveryReceipt {
-  const {
-    anytime_bounds: _anytime, evidence_synthesis: _synthesis, next_actions: _actions,
-    rejected_observation_proposals: _rejected, operand_pins: _operands, edge_pins: _edges,
-    guard_conditions: _guards, unresolved_residuals: _gaps, scope_inventory_pins: _pins, ...summary
-  } = body;
-  // Only fixed metadata and identifiers already paid for during evidence partition survive refusal.
-  return sealDeliveryReceipt({ ...summary, within_wire_budget: false, selected_roots: [], unopened_directory_labels: [],
-    execution_status: "budget_exhausted", execution_stop_reason: "budget_exhausted", semantic_status: "partial_with_bounds",
-    has_informative_bound: false, scope_status: "open", observed_count_bounds: { min: 0, max: maxPossible, bound_status: "clique_lower_bound" },
-    task_answer_bounds: { min: 0, max: "unbounded" }, certificate_assumptions: ["scope_status:open", "verification_budget_exhausted"],
-    resource_vector: { ...summary.resource_vector, work_units_spent: spentWork, memory_bytes_spent: spentBytes }
-  });
 }
 
 function emptyExtractedFallback(
@@ -396,39 +387,33 @@ function indexFragmentsByPin(
   return map;
 }
 
-function recoverDeliveredSpanBytes(
-  span: IssuedSpanEntry,
-  byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
-  defaultWorkspaceId: string,
-  meter: SourceSemanticResourceLedger
-): Buffer | undefined {
-  const frags = byPin.get(versionedPinKey(span, defaultWorkspaceId));
-  if (frags === undefined || span.abs_end <= span.abs_start) return undefined;
-  meter.charge(1 + frags.length, Math.max(0, span.abs_end - span.abs_start), "receipt span byte recovery");
-  const size = span.abs_end - span.abs_start;
-  if (!matchesUtf8Length(span.text, size, meter)) return undefined;
-  const expected = copyVerifiedUtf8(span.text, size, meter);
-  const overlaps = frags.flatMap((frag) => {
-    const start_byte = Math.max(span.abs_start, frag.start_byte);
-    const end_byte = Math.min(span.abs_end, frag.end_byte);
-    return end_byte <= start_byte ? [] : [{
-      start_byte, end_byte, bytes: frag.bytes.subarray(start_byte - frag.start_byte, end_byte - frag.start_byte)
-    }];
-  });
-  const runs = mergePinnedByteRuns(overlaps);
-  const run = runs?.[0];
-  return runs?.length === 1 && run?.start_byte === span.abs_start && run.end_byte === span.abs_end && run.bytes.equals(expected)
-    ? run.bytes
-    : undefined;
-}
-
 function spanMatchesDeliveredBytes(
   span: IssuedSpanEntry,
   byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
   defaultWorkspaceId: string,
-  meter: SourceSemanticResourceLedger
+  meter: SourceSemanticResourceLedger,
+  quote?: string
 ): boolean {
-  return recoverDeliveredSpanBytes(span, byPin, defaultWorkspaceId, meter) !== undefined;
+  const frags = byPin.get(versionedPinKey(span, defaultWorkspaceId));
+  if (frags === undefined || span.abs_end <= span.abs_start) return false;
+  const size = span.abs_end - span.abs_start;
+  const available = meter.bytes;
+  try {
+    meter.charge(1 + frags.length, size, "receipt span byte recovery");
+    if (!matchesUtf8Length(span.text, size, meter)) return false;
+    const expected = copyVerifiedUtf8(span.text, size, meter);
+    const overlaps = frags.flatMap((frag) => {
+      const start_byte = Math.max(span.abs_start, frag.start_byte);
+      const end_byte = Math.min(span.abs_end, frag.end_byte);
+      if (end_byte <= start_byte) return [];
+      const bytes = copyVerifiedUtf8(frag.text, frag.end_byte - frag.start_byte, meter);
+      return [{ start_byte, end_byte, bytes: bytes.subarray(start_byte - frag.start_byte, end_byte - frag.start_byte) }];
+    });
+    const runs = mergePinnedByteRuns(overlaps);
+    const run = runs?.[0];
+    return runs?.length === 1 && run?.start_byte === span.abs_start && run.end_byte === span.abs_end && run.bytes.equals(expected)
+      && (quote === undefined || quote === span.text || (matchesUtf8Length(quote, size, meter) && copyVerifiedUtf8(quote, size, meter).equals(expected)));
+  } finally { meter.bytes = available; }
 }
 
 function partitionObservations(
@@ -443,10 +428,8 @@ function partitionObservations(
     meter.charge(1, 32, "receipt observation partition");
     const ok = readTargetMatchesObsPin(obs.read_target, obs) && observationOperandSpans(obs).every((span) => {
       if (!observationSpanMatchesPin(span, obs)) return false;
-      const bytes = recoverDeliveredSpanBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId, meter);
       const quote = span === obs.mention_span ? obs.verbatim_text : undefined;
-      return bytes !== undefined && (quote === undefined || quote === span.text
-        || (matchesUtf8Length(quote, bytes.length, meter) && copyVerifiedUtf8(quote, bytes.length, meter).equals(bytes)));
+      return spanMatchesDeliveredBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId, meter, quote);
     });
     if (ok) recoverableObs.push(obs);
     else droppedObsIds.push(obs.observation_id);

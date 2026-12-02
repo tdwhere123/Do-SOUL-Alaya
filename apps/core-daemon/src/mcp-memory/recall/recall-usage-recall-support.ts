@@ -184,7 +184,7 @@ function filterPassageEnrichment(
 function issuedSpansFit(view: "page" | "passage", fits: boolean, receipt?: TaskDeliveryReceipt): void {
   if (fits) return;
   if (receipt?.certificate_assumptions.includes("verification_budget_exhausted")) {
-    throw new AlayaError("CONFLICT", "Recall exhausted its resource allowance while verifying requested issued_spans");
+    throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its resource allowance while verifying requested issued_spans");
   }
   throw new AlayaError("VALIDATION", `Requested issued_spans exceed max_encoded_bytes for the selected recall ${view}; omit include_issued_spans or reduce max_results`);
 }
@@ -222,6 +222,7 @@ export function prepareFinalPassageResponse(input: Readonly<{
 
   const wireWithoutDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex, member_index: undefined }, explainabilityPartial);
   const wireWithDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex }, explainabilityPartial);
+  let verificationInterrupted = false;
 
   const measureBase = (opts: Readonly<{
     readonly includeDirectory: boolean;
@@ -248,7 +249,10 @@ export function prepareFinalPassageResponse(input: Readonly<{
       };
       const passage = projectPassageRecallResponse(wire, baseProjectionOptions);
       const receipt = buildReceipt?.(passage, wire, baseProjectionOptions);
-      if (receipt !== undefined && !receipt.within_wire_budget) return undefined;
+      if (receipt !== undefined && !receipt.within_wire_budget) {
+        verificationInterrupted ||= receipt.certificate_assumptions.includes("verification_budget_exhausted");
+        return undefined;
+      }
       if (receipt === undefined && (Buffer.byteLength(JSON.stringify(passage), "utf8") > maxEncodedBytes
         || Buffer.byteLength(renderPassageRecallText(passage), "utf8") > maxEncodedBytes)) return undefined;
       if (receipt === undefined && enrichment !== undefined) {
@@ -315,6 +319,7 @@ export function prepareFinalPassageResponse(input: Readonly<{
       };
     }
   }
+  if (verificationInterrupted) throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its resource allowance while verifying the passage");
   // Never acknowledge, record, or return an oversized or unprojectable base passage.
   throw new AlayaError("CONFLICT", "Recall passage output budget cannot carry its required public envelope");
 }
@@ -326,6 +331,7 @@ export function prepareFinalStandardResponse(input: Readonly<{
   buildReceipt?: (payload: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse, companionWire: SoulMemorySearchResponseWire) => TaskDeliveryReceipt;
 }>): Readonly<{ wire: SoulMemorySearchResponseWire; envelope: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse }> {
   const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, isCompact, workspaceId, includeIssuedSpans, maxEncodedBytes, buildReceipt } = input;
+  let verificationInterrupted = false;
   for (const includeDirectory of recallResult.member_index !== undefined ? [true, false] : [true]) {
     const candidate = includeDirectory ? recallResult : { ...recallResult, member_index: undefined };
     const baseWire = buildRecallResponse(deliveryId, encodedResults, { ...candidate, index: encodedIndex }, explainabilityPartial);
@@ -333,7 +339,10 @@ export function prepareFinalStandardResponse(input: Readonly<{
     if (buildReceipt !== undefined) {
       const baseReceipt = buildReceipt(basePayload, baseWire);
       const baseEnvelope = { ...basePayload, task_delivery_receipt: baseReceipt };
-      if (!baseReceipt.within_wire_budget) continue;
+      if (!baseReceipt.within_wire_budget) {
+        verificationInterrupted ||= baseReceipt.certificate_assumptions.includes("verification_budget_exhausted");
+        continue;
+      }
       if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: baseEnvelope };
       const wireWithSpans = attachWireIssuedSpans(baseWire, workspaceId);
       const receiptWithSpans = buildReceipt(wireWithSpans, wireWithSpans);
@@ -347,5 +356,6 @@ export function prepareFinalStandardResponse(input: Readonly<{
     issuedSpansFit("page", Buffer.byteLength(JSON.stringify(wireWithSpans), "utf8") <= maxEncodedBytes);
     return { wire: wireWithSpans, envelope: wireWithSpans };
   }
+  if (verificationInterrupted) throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its resource allowance while verifying the page");
   throw new AlayaError("CONFLICT", "Recall output budget cannot carry its required public envelope");
 }

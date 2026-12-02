@@ -42,7 +42,8 @@ class PipeClientTransport {
 
 export async function withMcpClient<T>(
   fixture: IndexFixture,
-  run: (client: Client, setSessionId: (next: string) => void) => Promise<T>
+  run: (client: Client, setSessionId: (next: string) => void) => Promise<T>,
+  adaptRecall?: (result: Awaited<ReturnType<RecallService["recall"]>>) => Awaited<ReturnType<RecallService["recall"]>>
 ): Promise<T> {
   let activeSessionId = "public-spans-test";
   const workerClient = await fixture.openClient();
@@ -67,7 +68,10 @@ export async function withMcpClient<T>(
       new SqliteEvidenceCapsuleRepo(fixture.database),
       new SqliteRelationRecallReader(fixture.database)
     ),
-    recallService: { recall: async (p) => await baseRecallService.recall(p) }
+    recallService: { recall: async (p) => {
+      const result = await baseRecallService.recall(p);
+      return adaptRecall?.(result) ?? result;
+    } }
   });
   const clientToServer = new PassThrough();
   const serverToClient = new PassThrough();

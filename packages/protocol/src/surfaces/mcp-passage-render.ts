@@ -15,7 +15,8 @@ const SAFE_HEADER_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/u;
 
 /** Wire format for `renderPassageRecallText`: `compact_v2` is current (48.1.0+); `compact_v1` validates 48.0.0 archives; `legacy_v1` validates 47.1.0/47.2.0 archives. */
 type PassageTextFormat = "compact_v2" | "compact_v1" | "legacy_v1";
-export type RenderPassageTextOptions = Readonly<{ readonly format?: PassageTextFormat }>;
+export type RenderPassageTextOptions = Readonly<{ readonly format?: PassageTextFormat; readonly writeLine?: (line: string) => void }>;
+type PassageLines = { push(line: string): void };
 
 function escapeUnsafeLineAndBidi(text: string): string {
   return text.replace(UNSAFE_LINE_AND_BIDI_RE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -39,7 +40,9 @@ export function renderPassageRecallText(
   const format: PassageTextFormat = options?.format ?? "compact_v2";
   const compact = format !== "legacy_v1";
   const handleMode = format === "compact_v2";
-  const lines: string[] = [formatRecallHeader(validated, handleMode)];
+  const collected: string[] = [];
+  const lines: PassageLines = options?.writeLine === undefined ? collected : { push: options.writeLine };
+  lines.push(formatRecallHeader(validated, handleMode));
   appendRecallMetaLines(lines, validated, compact, handleMode);
   const dir = validated.directory;
   const hasDirectory = dir !== undefined && dir.length > 0;
@@ -59,7 +62,7 @@ export function renderPassageRecallText(
     lines.push(`[${dirBanner.join(" | ")}]`);
     for (const entry of dir) appendDirectoryLines(lines, entry, hoisting, compact);
   }
-  return lines.join("\n");
+  return collected.join("\n");
 }
 
 /** Deterministic protocol-owned text renderer for `soul.open_pointer(response_view: "passage")`. */
@@ -109,7 +112,7 @@ function formatRecallHeader(response: SoulRecallPassageResponse, compact: boolea
 }
 
 function appendRecallMetaLines(
-  lines: string[],
+  lines: PassageLines,
   response: SoulRecallPassageResponse,
   compact: boolean,
   handleMode: boolean
@@ -158,7 +161,7 @@ function appendRecallMetaLines(
   }
 }
 
-function appendProductUpdateLines(lines: string[], updates: readonly PassageProductUpdate[]): void {
+function appendProductUpdateLines(lines: PassageLines, updates: readonly PassageProductUpdate[]): void {
   for (const update of updates) {
     const target = update.product.target;
     const targetParts = target.kind === "memory_entry"
@@ -233,12 +236,12 @@ function disclosureParts(d: PassageSourceDisclosure): string[] {
   return parts;
 }
 
-function appendPassageItemLines(lines: string[], item: PassageItem, isRecallPage: boolean): void {
+function appendPassageItemLines(lines: PassageLines, item: PassageItem, isRecallPage: boolean): void {
   if (item.kind === "source_passage") appendSourceItemLines(lines, item, isRecallPage);
   else appendGovernedItemLines(lines, item);
 }
 
-function appendSourceItemLines(lines: string[], item: PassageSourceItem, isRecallPage: boolean): void {
+function appendSourceItemLines(lines: PassageLines, item: PassageSourceItem, isRecallPage: boolean): void {
   lines.push(formatSourceItemHeader(item, isRecallPage));
   if (item.source_disclosure !== undefined) {
     const parts = disclosureParts(item.source_disclosure);
@@ -279,7 +282,7 @@ function formatDependencyEdges(
 }
 
 function appendDependencyLines(
-  lines: string[],
+  lines: PassageLines,
   exposure: PassageDependencyExposure,
   prefix = ""
 ): void {
@@ -327,7 +330,7 @@ function formatSourceItemHeader(item: PassageSourceItem, isRecallPage: boolean):
   return `[${parts.join(" | ")}]`;
 }
 
-function appendFragmentLines(lines: string[], item: PassageSourceItem): void {
+function appendFragmentLines(lines: PassageLines, item: PassageSourceItem): void {
   const firstStart = item.fragments[0]!.start_byte;
   if (firstStart > 0) {
     lines.push(`[GAP | bytes 0..${firstStart} | unread prefix]`);
@@ -343,7 +346,7 @@ function appendFragmentLines(lines: string[], item: PassageSourceItem): void {
       if (frag.opening_quote !== undefined) fragParts.push(`opening=${quotePassageText(frag.opening_quote)}`);
       lines.push(`[${fragParts.join(" | ")}]`);
     }
-    for (const line of frag.text.split("\n")) {
+    for (const line of textLines(frag.text)) {
       lines.push(`  | ${quotePassageText(line)}`);
     }
     if (frag.issued_spans !== undefined) {
@@ -361,7 +364,16 @@ function appendFragmentLines(lines: string[], item: PassageSourceItem): void {
   }
 }
 
-function appendGovernedItemLines(lines: string[], item: PassageGovernedItem): void {
+function* textLines(text: string): Generator<string> {
+  let start = 0;
+  for (let newline = text.indexOf("\n", start); newline !== -1; newline = text.indexOf("\n", start)) {
+    yield text.slice(start, newline);
+    start = newline + 1;
+  }
+  yield text.slice(start);
+}
+
+function appendGovernedItemLines(lines: PassageLines, item: PassageGovernedItem): void {
   const parts = [`OBJ ${headerToken(item.object_id)}`, `kind=${headerToken(item.object_kind)}`];
   if (item.rank !== undefined) parts.push(`rank=${item.rank}`);
   lines.push(`[${parts.join(" | ")}]`);
@@ -393,7 +405,7 @@ function appendGovernedItemLines(lines: string[], item: PassageGovernedItem): vo
   if (item.payload_available === false) {
     lines.push(`  ! ${quotePassageText("payload_available: false [payload unavailable]")}`);
   } else if (item.text !== undefined && item.text !== null) {
-    for (const line of item.text.split("\n")) {
+    for (const line of textLines(item.text)) {
       lines.push(`  | ${quotePassageText(line)}`);
     }
   }
@@ -413,7 +425,7 @@ function appendGovernedItemLines(lines: string[], item: PassageGovernedItem): vo
 }
 
 function appendCommonAnnotations(
-  lines: string[],
+  lines: PassageLines,
   item: Pick<PassageItem, "pending_incomplete" | "staged_warnings" | "source_lookup_reasons" | "evidence_pointers">
 ): void {
   if (item.pending_incomplete === true) {
@@ -454,7 +466,7 @@ function formatAttributionStatus(status: "quoted" | "unavailable", recordedRole?
   return recordedRole === undefined ? status : `${status}(${headerToken(recordedRole)})`;
 }
 
-function appendDirectoryLines(lines: string[], entry: PassageDirectoryEntry, hoisting: DirectoryHoisting, compact: boolean): void {
+function appendDirectoryLines(lines: PassageLines, entry: PassageDirectoryEntry, hoisting: DirectoryHoisting, compact: boolean): void {
   const parts = [
     `DIR ${entry.label}`,
     `date=${entry.date === null ? "unknown" : headerToken(entry.date)}`,
@@ -474,7 +486,7 @@ function appendDirectoryLines(lines: string[], entry: PassageDirectoryEntry, hoi
   lines.push(`[${parts.join(" | ")}]`);
   if (quotedOpening !== undefined) lines.push(`  | ${quotedOpening}`);
   if (!elideDuplicateLine) {
-    for (const line of entry.line.split("\n")) lines.push(`  > ${quotePassageText(line)}`);
+    for (const line of textLines(entry.line)) lines.push(`  > ${quotePassageText(line)}`);
   }
 }
 

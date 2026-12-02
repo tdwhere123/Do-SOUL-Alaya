@@ -11,6 +11,7 @@ export class RecallEnvelopeFraming {
   private admittedWork = 0;
   private work = 0;
   private largestString = 0;
+  private copyBytes = 0;
   private readonly ancestors = new Set<object>();
   private refused = false;
 
@@ -18,6 +19,7 @@ export class RecallEnvelopeFraming {
   get measuredBytes(): number { return this.bytes; }
   get traversalWeight(): number { return this.work; }
   get maxStringBytes(): number { return this.largestString; }
+  get structuralCopyBytes(): number { return this.copyBytes; }
 
   constructor(private readonly meter: SourceSemanticResourceLedger) {}
 
@@ -40,6 +42,7 @@ export class RecallEnvelopeFraming {
   measure(value: unknown): number {
     if (omitted(value)) throw new TypeError("Recall page codec returned no JSON envelope");
     this.largestString = 0;
+    this.copyBytes = 0;
     this.value(value);
     return this.bytes;
   }
@@ -100,11 +103,13 @@ export class RecallEnvelopeFraming {
       throw new TypeError("Recall page codec must return plain JSON data");
     }
     if (this.ancestors.has(value)) throw new TypeError("Recall page codec returned circular data");
+    this.copyBytes += 24;
     this.emit(1);
     this.ancestors.add(value);
     try {
       if (array) {
         for (let index = 0; index < value.length; index++) {
+          this.copyBytes += 8;
           if (index > 0) this.emit(1);
           this.value(dataProperty(value, String(index)));
         }
@@ -115,6 +120,7 @@ export class RecallEnvelopeFraming {
           if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
           const child = dataProperty(value, key);
           if (omitted(child)) continue;
+          this.copyBytes += 8;
           if (count++ > 0) this.emit(1);
           this.string(key); this.emit(1); this.value(child);
         }
