@@ -29,6 +29,7 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import type { RequestCostLedger } from "./request-cost-ledger.js";
 
 export type ProjectionContext = Readonly<{
+  navigationScratch?: { bytes: number };
   state: FieldEngineState;
   input: ConditionalFieldRecallRequest;
   interpretation: QueryInterpretation;

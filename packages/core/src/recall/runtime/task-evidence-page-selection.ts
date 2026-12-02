@@ -46,8 +46,9 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import { spentRecallRequestWork, type RequestActualCost, type RequestCostLedger } from "./request-cost-ledger.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
 import { createRecallVerificationMeter, finalRecallDeliveryVerification, withRecallVerificationMeter,
-  type FinalRecallDeliveryVerification } from "./task-evidence-loop-verify.js";
+  type FinalRecallDeliveryVerification, type RecallTaskDeliveryPrior } from "./task-evidence-loop-verify.js";
 import { slotWindowKey, taskWitnessRanges, witnessSlotVariants, type SelectedTaskWitnessWindow } from "./task-witness-windows.js";
+import { admitTaskDeliveryRetention } from "./task-delivery-retention.js";
 
 type TaskSelectionDiagnostics = Readonly<{
   anytime_bounds?: PackAnytimeBounds;
@@ -324,7 +325,7 @@ export function verifyTaskDeliveryForExecution(params: Readonly<{
   input: ConditionalFieldRecallRequest;
   index: InformationIndex;
   selectionIndex?: InformationIndex;
-  priorReceipt?: TaskDeliveryReceipt;
+  priorReceipt?: RecallTaskDeliveryPrior;
   previews: ReadonlyMap<string, string>;
   metadata: Readonly<Record<string, RecallSourceMetadata>>;
   governance?: BoundedActiveConstraintsResult;
@@ -341,8 +342,8 @@ export function verifyTaskDeliveryForExecution(params: Readonly<{
   verifiedScopeCertificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
   verifiedSession?: RecallTaskEvidenceContext["session"];
   verifiedNavigationGains?: NavigationGainProof;
-  captureVerifiedSession?: (session: RecallTaskEvidenceContext["session"]) => void;
-}>): FinalRecallDeliveryVerification | Readonly<{ status: "interrupted"; resource: "work" | "memory"; receipt?: never; cause: SourceSemanticResourceExhausted }> | undefined {
+  priorDeliveryRetainedBytes?: number;
+}>): ReturnType<typeof verifyTaskPage> | Readonly<{ status: "interrupted"; resource: "work" | "memory"; receipt?: never; cause: SourceSemanticResourceExhausted }> | undefined {
   const { input, actual } = params;
   if (input.task_evidence === undefined) return undefined;
   const effectiveTaskEvidence: RecallTaskEvidenceContext = {
@@ -356,7 +357,9 @@ export function verifyTaskDeliveryForExecution(params: Readonly<{
     ?? spentRecallRequestWork(actual, params.priorReceipt?.resource_vector.work_units_spent);
   const pool = params.verificationMeter ?? createRecallVerificationMeter(input.budget, workUnitsSpent, actual?.retained_bytes_current);
   try {
-    return withRecallScratch(pool, () => verifyTaskPage(params, effectiveTaskEvidence, pool, workUnitsSpent, encodeStartedAt));
+    const verified = withRecallScratch(pool, () => verifyTaskPage(params, effectiveTaskEvidence, pool, workUnitsSpent, encodeStartedAt));
+    if (verified.status === "fit") pool.bytes -= verified.retainedBytes - (params.priorDeliveryRetainedBytes ?? 0);
+    return verified;
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     return { status: "interrupted", resource: error.constraints?.memory === undefined ? "work" : "memory", cause: error };
@@ -365,7 +368,9 @@ export function verifyTaskDeliveryForExecution(params: Readonly<{
 
 function verifyTaskPage(params: Parameters<typeof verifyTaskDeliveryForExecution>[0],
   effectiveTaskEvidence: RecallTaskEvidenceContext, pool: SourceSemanticResourceLedger, workUnitsSpent: number,
-  encodeStartedAt: number): FinalRecallDeliveryVerification {
+  encodeStartedAt: number): Exclude<FinalRecallDeliveryVerification, { status: "fit" }> | Readonly<{
+    status: "fit"; receipt: TaskDeliveryReceipt; session: RecallTaskEvidenceContext["session"]; retainedBytes: number;
+  }> {
   const { input, index, previews, metadata, governance, memberIndex, actual } = params;
   const budget = deliveryBudgetOf(input);
   const deliveryId = params.deliveryId !== undefined
@@ -418,8 +423,13 @@ function verifyTaskPage(params: Parameters<typeof verifyTaskDeliveryForExecution
     }
   }));
   const result = finalRecallDeliveryVerification(verified);
-  if (result.status === "fit") params.captureVerifiedSession?.(verified.verified_session);
-  return result;
+  if (result.status !== "fit") return result;
+  const retention = admitTaskDeliveryRetention(pool,
+    { task_delivery_receipt: result.receipt, verified_session: verified.verified_session },
+    params.priorDeliveryRetainedBytes === undefined ? undefined : {
+      task_delivery_receipt: params.priorReceipt, verified_session: params.verifiedSession
+    });
+  return { ...result, session: verified.verified_session, retainedBytes: retention.retained };
 }
 
 export function buildTaskDeliveryReceiptForExecution(params: Parameters<typeof verifyTaskDeliveryForExecution>[0]): TaskDeliveryReceipt | undefined {

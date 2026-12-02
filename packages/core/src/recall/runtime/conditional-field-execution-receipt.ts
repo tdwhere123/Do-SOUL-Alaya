@@ -28,6 +28,8 @@ export interface ConditionalFieldExecutionReceipt {
   readonly task_delivery_receipt?: import("@do-soul/alaya-protocol").TaskDeliveryReceipt;
   readonly verified_scope_certificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
   readonly verified_session?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext["session"];
+  /** Portion of actual.retained_bytes_current owned by the receipt and session. */
+  readonly task_delivery_retained_bytes?: number;
   readonly verified_navigation_gains?: import("../observation/task-navigation-settlement.js").NavigationGainProof;
 }
 
@@ -48,9 +50,9 @@ export function applyAcknowledgedDelivery(
   const receipt = delivery?.task_delivery_receipt ?? execution.task_delivery_receipt;
   const session = delivery === undefined ? execution.verified_session : delivery.verified_session;
   const hostActual = execution.actual;
-  const { effective_budget, admission_cost } = execution;
+  const { effective_budget, admission_cost, task_delivery_retained_bytes } = execution;
   Object.assign(execution, settled,
-    { effective_budget, admission_cost, reserved_delivery_work: undefined },
+    { effective_budget, admission_cost, task_delivery_retained_bytes, reserved_delivery_work: undefined },
     receipt === undefined ? {} : { task_delivery_receipt: receipt },
     delivery === undefined && session === undefined ? {} : { verified_session: session });
   if (hostActual === undefined) return;
@@ -58,7 +60,7 @@ export function applyAcknowledgedDelivery(
   const hostWork = Math.max(0, spentRecallRequestWork(hostActual) - spentRecallRequestWork(preparedActual ?? hostActual));
   const hostBytes = Math.max(0, hostActual.charged_retained_bytes - (preparedActual ?? hostActual).charged_retained_bytes);
   if (settled?.actual !== undefined) {
-    const hostRetained = Math.max(0, hostActual.retained_bytes_current - (preparedActual ?? hostActual).retained_bytes_current);
+    const hostRetained = hostActual.retained_bytes_current - (preparedActual ?? hostActual).retained_bytes_current;
     recordRecallFinalizationCost(execution, spentRecallRequestWork(acknowledgedActual), hostWork, hostBytes, hostRetained);
   } else {
     Object.assign(execution, { actual: hostActual });

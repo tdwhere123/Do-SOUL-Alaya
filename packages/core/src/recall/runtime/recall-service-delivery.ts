@@ -28,7 +28,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import { readRequestGovernance } from "./request-governance.js";
 import { captureRequestSnapshot } from "./snapshot-pin-budget.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
-import { resumeRecallFinalization } from "./task-evidence-loop-verify.js";
+import { resumeRecallFinalization, type RecallTaskDeliveryPrior } from "./task-evidence-loop-verify.js";
 import { verifyTaskDeliveryForExecution } from "./task-evidence-page-selection.js";
 import { CoreError } from "../../shared/errors.js";
 
@@ -51,11 +51,23 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
   let continuityByLabel: ConditionalFieldRecallResult["continuity_by_label"];
   let directoryAttributionByLabel: ConditionalFieldRecallResult["directory_attribution_by_label"];
   let governedRequest: ConditionalFieldRecallRequest = sent;
-  let finalization: ReturnType<typeof resumeRecallFinalization> | undefined;
+  let finalization: Omit<ReturnType<typeof resumeRecallFinalization>, "taskPrior"> | undefined;
+  let taskPrior: RecallTaskDeliveryPrior | undefined;
   let preparedActual: RequestActualCost | undefined;
   let admissionCost: ConditionalFieldExecutionReceipt["admission_cost"];
   const banked = (receipt: ConditionalFieldExecutionReceipt | undefined): ConditionalFieldExecutionReceipt | undefined =>
     receipt === undefined ? undefined : { ...receipt, effective_budget: governedRequest.budget, admission_cost: admissionCost };
+  const takeFinalization = (budget: ConditionalFieldRecallRequest["budget"]) => {
+    const { taskPrior: prior, ...bank } = resumeRecallFinalization(executionReceipt, budget, { takeTaskPrior: sent.task_evidence !== undefined });
+    finalization = bank;
+    taskPrior = prior;
+    // The local issue closure still owns its cost receipt after verification
+    // takes the earlier page's authority and releases the remaining data.
+    if (prior !== undefined && executionReceipt?.task_delivery_receipt === undefined && executedReceiptAfterIssue !== undefined) {
+      Object.assign(executedReceiptAfterIssue, { task_delivery_receipt: undefined });
+    }
+    return bank;
+  };
   try {
     const index = await withRecallReadSnapshot(context.readSnapshot, async () => {
       const proposal = params.proposal_admission_cost;
@@ -87,8 +99,7 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
         }
         preparedActual = response.execution_receipt?.actual;
         executionReceipt = banked(response.execution_receipt);
-        finalization = resumeRecallFinalization(executionReceipt, governed.budget);
-        const recalled = portIndexAndPreviews(response, finalization.meter, params.defer_delivery === true);
+        const recalled = portIndexAndPreviews(response, takeFinalization(governed.budget).meter, params.defer_delivery === true);
         previews = recalled.previews;
         preparedPreviewKeys = recalled.previewKeys;
         retainedKeySlots = recalled.keySlotBytes;
@@ -105,7 +116,7 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
       discard = async () => { discardPreparedIndexState(recalled); };
       preparedActual = executed.execution_receipt.actual;
       executionReceipt = banked(executed.execution_receipt);
-      finalization = resumeRecallFinalization(executionReceipt, governed.budget);
+      takeFinalization(governed.budget);
       issueDeferred = executed.issue;
       preparedId = executed.delivery_id;
       memberIndex = executed.surface?.member_index;
@@ -127,21 +138,22 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
     };
     const settledDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
     const actual = executionReceipt?.actual;
-    let finalVerifiedSession = executionReceipt?.verified_session;
+    const priorDeliveryBytes = executionReceipt?.task_delivery_retained_bytes;
     const buildFinalTaskReceipt = (deliveryId: string | undefined, dir: typeof memberIndex) =>
       verifyTaskDeliveryForExecution({
-        input: governedRequest, index, priorReceipt: executionReceipt?.task_delivery_receipt,
+        input: governedRequest, index, priorReceipt: taskPrior,
         previews, metadata: sourceMetadata, governance,
         deliveryId, memberIndex: dir, passageEnrichment, continuityByLabel,
         directoryAttributionByLabel, actual, authoritativeBudgetWork: priorVerificationWork, verificationMeter,
-        requestDigest: executionReceipt?.task_delivery_receipt?.request_digest ?? recallDeliveryIdentity(governedRequest).request_digest,
+        requestDigest: taskPrior?.request_digest ?? recallDeliveryIdentity(governedRequest).request_digest,
         programKind: governedRequest.enumeration_policy ?? "native_query",
         ...(executionReceipt?.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: executionReceipt.verified_scope_certificate }),
         ...(executionReceipt?.verified_session === undefined ? {} : { verifiedSession: executionReceipt.verified_session }),
         verifiedNavigationGains: executionReceipt?.verified_navigation_gains,
-        captureVerifiedSession: (session) => { finalVerifiedSession = session; }
+        priorDeliveryRetainedBytes: priorDeliveryBytes
       });
     let serviceDelivery: VerifiedRecallDelivery | undefined;
+    let serviceDeliveryBytes = 0;
     if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
       let final = buildFinalTaskReceipt(settledDeliveryId, memberIndex);
       const first = final;
@@ -159,8 +171,19 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
         });
       }
       if (final !== undefined) {
-        serviceDelivery = { task_delivery_receipt: final.receipt, verified_session: finalVerifiedSession };
-        Object.assign(executionReceipt, serviceDelivery);
+        serviceDelivery = { task_delivery_receipt: final.receipt, verified_session: final.session };
+        serviceDeliveryBytes = final.retainedBytes;
+        // The local issue closure still owns its cost receipt. The verified
+        // service delivery replaces its page data before candidate encoding.
+        if (executedReceiptAfterIssue !== undefined) {
+          Object.assign(executedReceiptAfterIssue, { task_delivery_receipt: undefined, verified_session: undefined });
+        }
+        Object.assign(executionReceipt, { task_delivery_receipt: undefined, verified_session: undefined });
+        taskPrior = undefined;
+        if (priorDeliveryBytes !== undefined) {
+          recordRecallFinalizationCost(executionReceipt, priorVerificationWork, 0, 0, -priorDeliveryBytes);
+          Object.assign(executionReceipt, { task_delivery_retained_bytes: undefined });
+        }
       }
     }
     // The public encoder already verifies payload completeness from these
@@ -168,8 +191,11 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
     const beforeResult = verificationMeter.bytes;
     const encoded = encodeRecallResult(index, previews, governance, sourceMetadata, verificationMeter);
     const resultBytes = beforeResult - verificationMeter.bytes;
+    if (serviceDelivery !== undefined) {
+      Object.assign(executionReceipt!, serviceDelivery, { task_delivery_retained_bytes: serviceDeliveryBytes });
+    }
     recordRecallFinalizationCost(executionReceipt, priorVerificationWork, verificationMeter.spentWork,
-      verificationMeter.spentBytes, resultBytes + retainedKeySlots);
+      verificationMeter.spentBytes, resultBytes + serviceDeliveryBytes + retainedKeySlots);
     finalization = undefined;
     if (!params.defer_delivery) await acknowledge(encoded.index, previews, undefined, undefined, serviceDelivery);
     const issuedDeliveryId = settledDeliveryId ?? issuedDeliveryIdOf(index);

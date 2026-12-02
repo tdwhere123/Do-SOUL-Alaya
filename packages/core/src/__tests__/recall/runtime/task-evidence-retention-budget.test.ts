@@ -22,6 +22,8 @@ import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.j
 import { MEMORY_PAYLOAD_READ_RESERVE } from "../../../recall/runtime/index-payload.js";
 import { committedRevisionRetentionBytes, stageIndexField, transferPreparedIndexStateWithRollback } from "../../../recall/runtime/recall-index-commit.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
+import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
+import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
 import { executeGapAction } from "../../../recall/runtime/task-observation-actions.js";
 import { fieldSha256, hashedOriginalRecord } from "../../../../../../packages/storage/src/__tests__/repos/field/field-contract-fixture.js";
 import { readersFor } from "../conditional-field-oracle/bound-producer.js";
@@ -277,34 +279,59 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
       task_evidence: { mode: "select", contract, observations: [], max_observation_steps: 2 },
       ...capableRecallConsumerDeclaration()
     });
-    const initialIndex = res.index!;
-    const tightBudget = {
-      schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
-      work_units: 64_000,
-      memory_bytes: 64_000,
-      page_budget: 1,
-      finalization_reserve: 50,
-      min_envelope: 5
+    const baseInput: ConditionalFieldRecallRequest = {
+      workspace_id: WS, query_text: "cat", authorized_scopes: null,
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000,
+        memory_bytes: 512_000, page_budget: 1, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+      snapshot_id: res.index!.snapshot_id, interpretation_clock: NOW, as_of: NOW, expires_at: "2030-01-01T00:00:00.000Z",
+      readers: baseReaders, enumeration_policy: "native_query", result_kind_view: "source_only", response_view: "full",
+      ...capableRecallConsumerDeclaration()
     };
-    const cost = new RequestCostLedger();
-    cost.add("index", { native_bytes: tightBudget.memory_bytes });
-    const beforeCharge = cost.snapshot().charged_retained_bytes;
-    const loopRes = runTaskEvidenceObservationLoop({
-      input: {
-        workspace_id: WS, query_text: "cat", authorized_scopes: ["project"], budget: tightBudget,
-        delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
-        snapshot_id: initialIndex.snapshot_id, interpretation_clock: NOW, as_of: NOW, expires_at: "2030-01-01T00:00:00.000Z",
-        readers: baseReaders, enumeration_policy: "native_query", response_view: "full",
-        task_evidence: { mode: "select", contract, observations: [], max_observation_steps: 1 }
-      } as unknown as Parameters<typeof runTaskEvidenceObservationLoop>[0]["input"],
-      initialIndex,
-      cost,
-      executionReceipt: res.execution_receipt!,
-      deliveryId: res.execution_receipt?.task_delivery_receipt?.delivery_id ?? "del-tight",
-      requestDigest: "req-tight"
-    });
-    expect(loopRes.index.entries.length).toBe(initialIndex.entries.length);
-    expect(cost.snapshot().charged_retained_bytes).toBe(beforeCharge);
+    const runLoop = (liveBytes: number) => {
+      const seed = runConditionalFieldRecallWithReceipt(baseInput, { issue: "defer" });
+      const [incumbent] = seed.index.entries;
+      if (incumbent?.target.kind !== "source_evidence") throw new Error("Expected one incumbent source");
+      const observations = records.map(record => {
+        const exposure = makeExp(record.record_id, record.source_version, record.content_digest, record.source_body!);
+        const quote = exposure.text.slice(0, 8);
+        const catalog = catWith(exposure, [quote]);
+        const result = admitGroundedObservation(catalog, {
+          observation_id: record.record_id, task_revision: contract.task_revision,
+          root_id: record.record_id, source_version: record.source_version, content_digest: record.content_digest,
+          mention_span_id: requireHostSpan(catalog, quote).span_id, canonical_key: record.record_id,
+          subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+        });
+        if (result.status !== "admitted") throw new Error(result.reason);
+        return result.observation;
+      });
+      const priorRevisionBytes = committedRevisionRetentionBytes(seed.index);
+      const cost = new RequestCostLedger();
+      cost.recordRetainedLevels({ retained_states_current: seed.execution_receipt.actual!.retained_states_current,
+        retained_bytes_current: baseInput.budget.memory_bytes - liveBytes });
+      const delivered = runTaskEvidenceObservationLoop({
+        input: { ...baseInput, budget: { ...baseInput.budget, page_budget: 2 },
+          task_evidence: { mode: "select", contract, observations, max_observation_steps: 0 } },
+        initialIndex: seed.index, cost, executionReceipt: seed.execution_receipt,
+        deliveryId: seed.delivery_id!, requestDigest: "req-delta"
+      });
+      return { seed, delivered, cost: cost.snapshot(), priorRevisionBytes };
+    };
+    const funded = runLoop(100_000);
+    expect(funded.delivered.index.entries).toHaveLength(2);
+    const delta = committedRevisionRetentionBytes(funded.delivered.index) - funded.priorRevisionBytes;
+    expect(delta).toBeGreaterThan(0);
+    expect(funded.cost.phases.index.charged_retained_bytes).toBe(delta + 608);
+    expect(funded.delivered.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toHaveLength(2);
+
+    const tight = runLoop(11_000);
+    expect(tight.delivered.index).toBe(tight.seed.index);
+    expect(tight.delivered.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toHaveLength(1);
+    expect(committedRevisionRetentionBytes(tight.seed.index)).toBe(tight.priorRevisionBytes);
+    expect(tight.cost.phases.index.charged_retained_bytes).toBe(0);
+    expect(tight.cost.phases.payload.charged_retained_bytes).toBeGreaterThan(0);
+    expect(tight.cost.retained_bytes_current).toBe(baseInput.budget.memory_bytes - 11_000
+      + tight.delivered.execution_receipt.task_delivery_retained_bytes!);
   });
 
   it("caps action read memory allowances, treats resourceLimited as budget_exhausted leaving targets unsettled, and tracks exact rebound revision bytes", async () => {

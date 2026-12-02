@@ -24,7 +24,7 @@ import {
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, committedRevisionRetentionBytes, discardPreparedIndexState, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
+import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, discardPreparedIndexState, preparedIndexRevisionDelta, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
 import { deliveryBudgetOf, framingInterruption, framingReserve, pageResourceRefusal } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
@@ -47,6 +47,8 @@ import { availableLoopWork, hydrateCallerPinnedObservations, remainingLoopMemory
 import { executeGapAction } from "./task-observation-actions.js";
 import { projectCompactRecallWithinAllowance, projectRecallPassageWithinAllowance } from "./recall-final-projection.js";
 import { encodeRecallAssembly } from "./recall-page-encoding.js";
+import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
+import { admitTaskDeliveryRetention } from "./task-delivery-retention.js";
 
 export { verifyFinalRecallDeliveryReceipt };
 
@@ -90,7 +92,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const baseTask: RecallTaskEvidenceContext = maybeTask;
   const { input, initialIndex, cost, deliveryId, requestDigest, pendingRequestDigest } = params;
   const entrySnap = cost.snapshot();
-  const releasedPreLoopNativeBytes =
+  let releasedPreLoopNativeBytes =
     (entrySnap.phases.acquire?.native_bytes ?? 0) +
     entrySnap.phases.observe.native_bytes +
     entrySnap.phases.seed.native_bytes +
@@ -104,23 +106,6 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   let selectionDiagnostics = readSelectionDiagnostics(initialIndex);
   const evaluatedPins = new Set(selectionDiagnostics?.evaluated_pins ?? []);
   const acquiredRootIds = new Set<string>();
-  const preHydrated = baseTask.mode === "select" && input.readers.sourceRoot !== undefined && input.cancelled !== true
-    ? hydrateCallerPinnedObservations({
-        input,
-        observations: baseTask.observations,
-        equalityEdges: baseTask.equality_edges,
-        differenceEdges: baseTask.difference_edges,
-        guardConstraints: baseTask.guard_constraints,
-        pool,
-        budgetMaxTokens: budget.max_total_tokens,
-        cost,
-        finalReserve,
-        effectiveAsOf: input.as_of ?? initialIndex.as_of,
-        excludedPins: evaluatedPins,
-        releasedPreLoopNativeBytes
-      })
-    : { addedRootIds: [] as string[], newlyCoveredBytes: 0, hitResourceLimit: false };
-  for (const id of preHydrated.addedRootIds) acquiredRootIds.add(id);
   const effectiveDeliveryIdFor = (idx: InformationIndex): string =>
     (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, idx) : issuedDeliveryIdOf(idx)) ?? deliveryId;
   let currentSurface = refreshMemberSurface(input, initialIndex);
@@ -136,6 +121,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   let currentMetadata = captureIndexSourceMetadata(initialIndex);
   let currentEnrichment = captureIndexPassageEnrichment(initialIndex);
   let selectedRootIds: readonly string[] = [];
+  let currentAssemblyBytes = 0;
 
   const evaluateCandidateDelivery = (
     idx: InformationIndex,
@@ -170,11 +156,13 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       work_units_spent: baseVector.work_units_spent + worstCaseOverhead.extraWorkUnits,
       memory_bytes_spent: baseVector.memory_bytes_spent + worstCaseOverhead.extraMemoryBytes
     };
-    const liveBytes = Math.max(0, input.budget.memory_bytes - actual.retained_bytes_current);
-    const verifyPool = createRecallVerificationMeter({
-      work_units: trialMeter?.work ?? Math.max(0, remainingRequestWorkUnits(input, cost) - reservedWork),
-      memory_bytes: Math.min(liveBytes, trialMeter?.bytes ?? liveBytes)
-    });
+    const verifyPool = trialMeter === undefined
+      ? createRecallVerificationMeter({
+        work_units: Math.max(0, remainingRequestWorkUnits(input, cost) - reservedWork),
+        memory_bytes: idx === initialIndex ? Math.max(0, input.budget.memory_bytes - actual.retained_bytes_current)
+          : remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes)
+      })
+      : new SourceSemanticResourceLedger(trialMeter.remaining());
     let wire: SoulMemorySearchResponseWire | undefined;
     let passage: ReturnType<typeof projectRecallPassageWithinAllowance> | undefined;
     let deliveredPayload: SoulMemorySearchResponseWire | NonNullable<typeof passage> | ReturnType<typeof projectCompactRecallWithinAllowance> | undefined;
@@ -264,6 +252,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const captureCheckpoint = () => ({
     index: currentIndex, previews: currentPreviews, metadata: currentMetadata, enrichment: currentEnrichment,
     surface: currentSurface, selectedRootIds, diagnostics: selectionDiagnostics, certificate: verifiedCert,
+    assemblyBytes: currentAssemblyBytes,
     poolByRoot: clonePoolByRoot(pool.byRoot)
   });
   const restoreCheckpoint = (cp: ReturnType<typeof captureCheckpoint>, restorePool: boolean) => {
@@ -272,6 +261,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     currentEnrichment = cp.enrichment; currentSurface = cp.surface;
     selectedRootIds = cp.selectedRootIds; selectionDiagnostics = cp.diagnostics;
     verifiedCert = cp.certificate;
+    cost.adjustRetainedBytes(cp.assemblyBytes - currentAssemblyBytes);
+    currentAssemblyBytes = cp.assemblyBytes;
   };
 
   let initialTrial = runEval();
@@ -283,9 +274,21 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const initialCheckpoint = captureCheckpoint();
   let latestEval = initialEval;
   let stoppedOnCheckpoint = false;
+  const finalizationWork = (receipt: VerifiedDecodedDelivery["receipt"]) =>
+    framedReceiptRepriceWork(receipt) + 1 + RecallEnvelopeFraming.workForBytes(receipt.resource_vector.wire_bytes);
   if (initialEval.receipt.within_wire_budget) {
-    session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, framedReceiptRepriceWork(initialEval.receipt)) };
+    session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, finalizationWork(initialEval.receipt)) };
   }
+  const beforeHydration = cost.snapshot().native_bytes;
+  const preHydrated = baseTask.mode === "select" && input.readers.sourceRoot !== undefined && input.cancelled !== true
+    ? hydrateCallerPinnedObservations({
+        input, observations: baseTask.observations, equalityEdges: baseTask.equality_edges,
+        differenceEdges: baseTask.difference_edges, guardConstraints: baseTask.guard_constraints,
+        pool, budgetMaxTokens: budget.max_total_tokens, cost, finalReserve: session.finalization_reserve,
+        effectiveAsOf: input.as_of ?? initialIndex.as_of, excludedPins: evaluatedPins, releasedPreLoopNativeBytes
+      })
+    : { addedRootIds: [] as string[], newlyCoveredBytes: 0, hitResourceLimit: false };
+  for (const id of preHydrated.addedRootIds) acquiredRootIds.add(id);
   if (preHydrated.addedRootIds.length > 0 || preHydrated.newlyCoveredBytes > 0) {
     const preRepackBudget = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, session.finalization_reserve)));
     const preCapN = Math.max(99, pool.byRoot.size);
@@ -296,9 +299,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     };
     const preRepacked = repackWithAcquiredCandidates({
       input, baseTask, originIndex: initialIndex, baseIndex: currentIndex,
-      basePreviews: currentPreviews, baseMetadata: currentMetadata, baseEnrichment: currentEnrichment, pool, incumbentRoots: selectedRootIds,
+      basePreviews: currentPreviews, baseMetadata: currentMetadata, baseEnrichment: currentEnrichment,
+      baseFits: initialEval.receipt.within_wire_budget, pool, incumbentRoots: selectedRootIds,
       budget, nonSourceEntries: pool.nonSourceEntries,
-      cost, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
+      cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
       addedRootIds: preHydrated.addedRootIds, newlyCoveredBytes: preHydrated.newlyCoveredBytes, trialAcquiredRootIds: acquiredRootIds,
       fitCandidate: (trial, selected, trialMeter) => {
         const trialSurface = refreshMemberSurface(input, trial.index);
@@ -316,21 +320,27 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         return fit.receipt?.within_wire_budget === true;
       }
     });
-    if (!preRepacked.retainIncumbentBackup) {
+    if (preRepacked.assembled !== undefined) {
+      currentAssemblyBytes = preRepacked.assembled.bytes;
+      cost.adjustRetainedBytes(currentAssemblyBytes);
       selectedRootIds = preRepacked.selectedRootIds; selectionDiagnostics = preRepacked.diagnostics;
       currentSurface = refreshMemberSurface(input, preRepacked.assembled.index); currentIndex = preRepacked.assembled.index;
       currentPreviews = preRepacked.assembled.previews; currentMetadata = preRepacked.assembled.metadata; currentEnrichment = preRepacked.assembled.enrichment;
       const repackedEval = runEval(session.finalization_reserve);
       if (repackedEval.receipt?.within_wire_budget === true) latestEval = constructedDelivery(repackedEval);
       else {
-        restoreCheckpoint(initialCheckpoint, false);
+        restoreCheckpoint(initialCheckpoint, true);
+        releasedPreLoopNativeBytes += cost.snapshot().native_bytes - beforeHydration;
         stoppedOnCheckpoint = true;
       }
+    } else {
+      restoreCheckpoint(initialCheckpoint, true);
+      releasedPreLoopNativeBytes += cost.snapshot().native_bytes - beforeHydration;
     }
     session = initializeTaskObservationSession({
       maxObservationSteps: baseTask.max_observation_steps,
       remainingWorkUnits: remainingRequestWorkUnits(input, cost),
-      finalizationReserve: finalReserve,
+      finalizationReserve: Math.max(session.finalization_reserve, finalizationWork(latestEval.receipt)),
       cancelled: input.cancelled === true
     });
   }
@@ -346,6 +356,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     const prevFitsBudget = latestEval.receipt.within_wire_budget;
     const stepBackupEval = latestEval;
     const stepBackup = captureCheckpoint();
+    const beforeAction = cost.snapshot().native_bytes;
     const stepOutcome = executeGapAction({
       input, gap: gap.legal_action, pool, budgetMaxTokens: budget.max_total_tokens,
       memberIndex: currentSurface?.member_index, directoryAttribution: currentSurface?.directory_attribution_by_label,
@@ -374,7 +385,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         basePreviews: currentPreviews, baseMetadata: currentMetadata, baseEnrichment: currentEnrichment, baseFits: prevFitsBudget,
         pool, incumbentRoots: selectedRootIds,
         budget, nonSourceEntries: pool.nonSourceEntries,
-        cost, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
+        cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
         addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds,
         fitCandidate: (trial, selected, trialMeter) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
@@ -393,9 +404,12 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         }
       });
       repackWork = repacked.spentWork;
-      if (repacked.retainIncumbentBackup) restorePoolByRoot(pool.byRoot, stepBackup.poolByRoot);
-      else {
+      if (repacked.assembled === undefined) {
+        restorePoolByRoot(pool.byRoot, stepBackup.poolByRoot);
+      } else {
         repackedAccepted = true;
+        currentAssemblyBytes = repacked.assembled.bytes;
+        cost.adjustRetainedBytes(currentAssemblyBytes);
         selectedRootIds = repacked.selectedRootIds; selectionDiagnostics = repacked.diagnostics;
         currentSurface = refreshMemberSurface(input, repacked.assembled.index); currentIndex = repacked.assembled.index;
         currentPreviews = repacked.assembled.previews; currentMetadata = repacked.assembled.metadata; currentEnrichment = repacked.assembled.enrichment;
@@ -403,6 +417,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     }
     const outcome = stepOutcome.interruptedByResourceLimit === true ? "resource_limited" : stepOutcome.outcome;
     if (outcome === "resource_limited" && !repackedAccepted) restoreCheckpoint(stepBackup, true);
+    if (!repackedAccepted) releasedPreLoopNativeBytes += cost.snapshot().native_bytes - beforeAction;
     session = advanceTaskObservationSession(session, {
       action_key: gap.action_key, attempt_identity: actionIdentity, cost: stepOutcome.workCost + repackWork,
       outcome, action_kind: gap.legal_action.kind
@@ -410,12 +425,18 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     const evaluated = runEval(session.finalization_reserve);
     if (prevFitsBudget && evaluated.receipt?.within_wire_budget !== true) {
       restoreCheckpoint(stepBackup, true);
+      if (repackedAccepted) {
+        cost.adjustRetainedBytes(-stepBackup.assemblyBytes);
+        releasedPreLoopNativeBytes += cost.snapshot().native_bytes - beforeAction;
+      }
       latestEval = stepBackupEval;
       stoppedOnCheckpoint = true;
       break;
     }
     latestEval = constructedDelivery(evaluated);
+    session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, finalizationWork(latestEval.receipt)) };
     if (repackedAccepted) {
+      cost.adjustRetainedBytes(-stepBackup.assemblyBytes);
       for (const id of stepOutcome.addedRootIds) acquiredRootIds.add(id);
     }
     if (outcome === "observed" || (outcome === "resource_limited" && repackedAccepted)) {
@@ -429,14 +450,19 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       latestEval = initialEval;
       stoppedOnCheckpoint = true;
     } else {
-      const prevRevisionBytes = committedRevisionRetentionBytes(initialIndex);
-      const transferred = transferPreparedIndexStateWithRollback(initialIndex, currentIndex);
-      const retentionDelta = Math.max(0, committedRevisionRetentionBytes(transferred.index) - prevRevisionBytes);
-      const snap = cost.snapshot();
-      const fitsMemory = retentionDelta <= remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes);
+      const retentionDelta = preparedIndexRevisionDelta(currentIndex);
+      const rebindWork = Math.max(1, currentIndex.entries.length);
+      const canTransfer = retentionDelta <= remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes) &&
+        rebindWork <= availableLoopWork(input, cost, session.finalization_reserve);
+      if (canTransfer) {
+        cost.add("index", { budget_work: rebindWork });
+        cost.addFieldBudgetWork(rebindWork);
+        cost.adjustRetainedBytes(retentionDelta);
+      }
+      const transferred = canTransfer ? transferPreparedIndexStateWithRollback(initialIndex, currentIndex) : undefined;
       // Transfer may return the selected index unchanged. Its wire, spans and
       // session are already verified; only the final counters need repricing.
-      const trialEval = !fitsMemory ? undefined : transferred.index === currentIndex ? latestEval : evaluateCandidateDelivery(
+      const trialEval = transferred === undefined ? undefined : transferred.index === currentIndex ? latestEval : evaluateCandidateDelivery(
         transferred.index,
         currentPreviews,
         currentMetadata,
@@ -450,19 +476,16 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         retentionDelta > 0 ? { extraWorkUnits: 0, extraMemoryBytes: retentionDelta, minStageMs: 0 } : undefined,
         undefined, session.finalization_reserve
       );
-      if (trialEval?.receipt?.within_wire_budget !== true) {
-        transferred.rollback();
+      if (transferred === undefined || trialEval?.receipt?.within_wire_budget !== true) {
+        if (transferred !== undefined) {
+          cost.adjustRetainedBytes(-retentionDelta);
+          transferred.rollback();
+        }
         restoreCheckpoint(initialCheckpoint, false);
         latestEval = initialEval;
         stoppedOnCheckpoint = true;
       } else {
-        if (retentionDelta > 0) {
-          cost.add("index", { charged_retained_bytes: retentionDelta });
-          cost.recordRetainedLevels({
-            retained_states_current: snap.retained_states_current,
-            retained_bytes_current: snap.retained_bytes_current + retentionDelta
-          });
-        }
+        cost.add("index", { charged_retained_bytes: retentionDelta });
         currentIndex = transferred.index;
         latestEval = constructedDelivery(trialEval);
       }
@@ -470,7 +493,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   }
   const settlementMeter = createRecallVerificationMeter(
     input.budget,
-    cost.fieldWorkSpent() + framedReceiptRepriceWork(latestEval.receipt),
+    cost.fieldWorkSpent() + finalizationWork(latestEval.receipt),
     cost.snapshot().retained_bytes_current
   );
   const settlement = settleFinalObservationDelivery(
@@ -509,6 +532,24 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const remaining = remainingRequestWorkUnits(input, cost);
   session = { ...settlement.session, remaining_budget: remaining, total_budget: settlement.session.spent_budget + remaining,
     ...(stoppedOnCheckpoint ? { resource_limited: true } : {}) };
+  const deliveryMeter = createRecallVerificationMeter(input.budget, cost.fieldWorkSpent(), cost.snapshot().retained_bytes_current);
+  let deliveryBytes: number;
+  try {
+    deliveryBytes = admitTaskDeliveryRetention(deliveryMeter, {
+      task_delivery_receipt: latestEval.receipt, verified_session: session
+    }).retained;
+  } catch (error) {
+    discardPreparedIndexState(currentIndex);
+    if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    throw framingInterruption(error.constraints?.memory === undefined ? "work" : "memory", undefined, error);
+  } finally {
+    cost.add("payload", { budget_work: deliveryMeter.spentWork, charged_retained_bytes: deliveryMeter.spentBytes });
+    cost.addFieldBudgetWork(deliveryMeter.spentWork);
+  }
+  cost.adjustRetainedBytes(deliveryBytes);
+  const finalWork = remainingRequestWorkUnits(input, cost);
+  session = { ...session, remaining_budget: finalWork, total_budget: session.spent_budget + finalWork };
+  if (currentAssemblyBytes > 0) cost.add("index", { charged_retained_bytes: currentAssemblyBytes });
   attachIndexSurfaces(currentIndex, currentPreviews, currentMetadata, currentEnrichment);
   if (selectionDiagnostics !== undefined) recordSelectionDiagnostics(currentIndex, selectionDiagnostics);
 
@@ -519,6 +560,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       actual: cost.snapshot(),
       ...(verifiedCert === undefined ? {} : { verified_scope_certificate: verifiedCert }),
       verified_session: session,
+      task_delivery_retained_bytes: deliveryBytes,
       ...(settlement.proof.length === 0 ? {} : { verified_navigation_gains: settlement.proof }),
       task_delivery_receipt: latestEval.receipt
     },
