@@ -8,6 +8,19 @@ export function sourceDeliveryConditions(interpretation: QueryInterpretation) {
     ? undefined : proposal.evidence_conditions;
 }
 
+export function sourceNominationCoordinates(interpretation: QueryInterpretation) {
+  const proposal = interpretation.interpretation_proposal;
+  const evidenceConditions = sourceDeliveryConditions(interpretation);
+  return {
+    ...(proposal?.question_time === undefined ? {} : { questionTime: proposal.question_time }),
+    // A question window becomes the conditions' time dimension. A query window alone has no witness rule.
+    ...(evidenceConditions === undefined ? {} : {
+      evidenceConditions,
+      ...(proposal?.evidence_relation === undefined ? {} : { evidenceRelation: proposal.evidence_relation })
+    })
+  };
+}
+
 /** Core owns the delivery unit order. Storage supplies recorded span facts only.
  * The message purpose is produced by host-occurrence admission, never inferred.
  * Choosing the unit precedes fitting: an oversized message cannot become a line.

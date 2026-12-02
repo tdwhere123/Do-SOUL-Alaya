@@ -227,7 +227,7 @@ describe("caller edge credibility, quotient may-eq closure, holder isolation, sc
     );
     expect(res.exhausted).toBe(true);
     expect(res.remaining_subset_count).toBeGreaterThanOrEqual(1);
-    expect(res.queries).toEqual(["how many items"]);
+    expect(res.queries).toEqual([]);
     expect(res.work_units_spent).toBeLessThanOrEqual(20);
 
     const guardMeter = new SourceSemanticResourceLedger({ work_units: 20, memory_bytes: 1_000_000 });

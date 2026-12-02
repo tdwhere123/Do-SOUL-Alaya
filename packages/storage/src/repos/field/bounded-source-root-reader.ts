@@ -10,6 +10,7 @@ import {
   SqliteEvidenceCapsuleRepo
 } from "../capsules/evidence-capsule-repo.js";
 import {
+  BOUNDED_CURRENT_SOURCE_PAGE_RECORD_WORK,
   BOUNDED_SOURCE_RECORD_READ_WORK,
   encodeRecordCursor,
   parseRecordCursor,
@@ -392,7 +393,7 @@ export class SqliteSourceRootRecallReader {
     let result = emptyPage(true, encodeFamilyCursor(family));
     while (result.nativeVisits < limit && (!next.recordsDone || !next.capsulesDone)) {
       const takeCapsule = next.recordsDone || !next.capsulesDone && next.nextFamily === "capsule";
-      const minimum = BOUNDED_SOURCE_RECORD_READ_WORK;
+      const minimum = takeCapsule ? BOUNDED_SOURCE_RECORD_READ_WORK : BOUNDED_CURRENT_SOURCE_PAGE_RECORD_WORK;
       if (workLimit - (result.nativeWork ?? 0) < minimum) {
         result = { ...result, resourceLimited: true };
         break;
@@ -424,7 +425,8 @@ export class SqliteSourceRootRecallReader {
     const page = this.records.listPageBounded(workspaceId, {
       limit,
       afterRecordedAt: cursor.afterRecordedAt,
-      afterRecordId: cursor.afterRecordId
+      afterRecordId: cursor.afterRecordId,
+      currentOnly: true
     }, byteLimit, allowance);
     const rows = page.rows.flatMap((read) => {
       const mapped = mapBoundedRecord(read, 0);
@@ -438,7 +440,7 @@ export class SqliteSourceRootRecallReader {
       rowsRead: page.rows.length,
       bytesRead,
       metadataBytes: page.rows.reduce((sum, row) => sum + row.metadataBytes, 0),
-      nativeWork: Math.max(1, page.rows.reduce((sum, row) => sum + BOUNDED_SOURCE_RECORD_READ_WORK + row.dependencyWork, 0)),
+      nativeWork: Math.max(1, page.rows.reduce((sum, row) => sum + BOUNDED_CURRENT_SOURCE_PAGE_RECORD_WORK + row.dependencyWork, 0)),
       truncated: page.truncated,
       committedThrough: page.committedThrough,
       unavailable: page.unavailable === true && !page.rows.some(row => row.resourceLimited),
