@@ -141,9 +141,14 @@ export const TaskObservationSessionSchema = z
     settled_action_keys: z.array(NonEmptyStringSchema).readonly(),
     consecutive_local_steps: NonNegativeIntSchema.optional(),
     zero_gain_action_keys: z.array(NonEmptyStringSchema).readonly().optional(),
+    attempted_action_keys: z.array(NonEmptyStringSchema).readonly().optional(),
+    delivered_action_gains: z.array(z.object({
+      action_key: NonEmptyStringSchema, covered_bytes: NonNegativeIntSchema, admitted_observations: NonNegativeIntSchema
+    }).strict().readonly()).readonly().optional(),
     failed_action_keys: z.array(NonEmptyStringSchema).readonly(),
     applied_receipt_ids: z.array(BoundedIdSchema).readonly(),
     last_read_failed: z.boolean(),
+    resource_limited: z.boolean().optional(),
     cancelled: z.boolean()
   })
   .strict()

@@ -13,7 +13,7 @@ import { verifyDecodedDeliveryWithPlan } from "../observation/delivery-receipt-v
 import { reconcileAttachedReceiptWireBudget } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
-import { availableLoopWork } from "./task-pinned-hydration.js";
+import { availableLoopWork, remainingLoopMemoryBytes } from "./task-pinned-hydration.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
@@ -52,7 +52,8 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
   // Evaluate base row/span budget first with wire_bytes=0 so initial.within_wire_budget captures extracted.within_budget_rows.
   const baseReceipt = verifyDecodedDeliveryWithPlan({
     wire: isPassage ? payload : companionWire,
-    ...(isPassage ? { companion_wire: companionWire, companion_projection_options: params.companionProjectionOptions } : {}),
+    ...(isPassage ? { companion_wire: companionWire } : {}),
+    companion_projection_options: params.companionProjectionOptions,
     workspace_id: params.workspaceId,
     request_digest: priorReceipt?.request_digest ?? "final_delivery",
     snapshot_id: params.snapshotId,
@@ -105,11 +106,7 @@ export function queryContainerManifest(
     return undefined;
   }
   const available = availableLoopWork(input, cost, finalizationReserve);
-  const snap = cost.snapshot();
-  const availableBytes = Math.max(
-    0,
-    input.budget.memory_bytes - Math.max(0, snap.native_bytes - releasedPreLoopNativeBytes) - snap.charged_retained_bytes
-  );
+  const availableBytes = remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes);
   if (available < 1 || availableBytes < 24) {
     return {
       status: "open",

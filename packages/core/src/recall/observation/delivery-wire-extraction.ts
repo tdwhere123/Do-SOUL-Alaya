@@ -4,7 +4,9 @@ import {
   indexEntryCacheKey,
   projectPassageRecallResponse,
   type GroundedObservation,
+  type PassageDirectoryAttribution,
   type ProjectPassageRecallOptions,
+  type RecallMemberIndexLine,
   type SoulMemorySearchResponseWire,
   type SoulRecallPassageResponse,
   type SourceDisclosure,
@@ -14,6 +16,7 @@ import {
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import type { DirectoryClueEntry, UnreadSpanHint } from "./task-gap-operator.js";
+import { directoryOpeningOffset } from "./task-gap-routing.js";
 
 export type DeliveredByteFragment = Readonly<{
   workspace_id: string;
@@ -45,7 +48,10 @@ export function isPassageWire(wire: SoulMemorySearchResponseWire | SoulRecallPas
   return "response_view" in wire && wire.response_view === "passage";
 }
 
-export function extractOrdinaryWire(wire: SoulMemorySearchResponseWire, workspaceId: string): ExtractedWireDelivery {
+export function extractOrdinaryWire(
+  wire: SoulMemorySearchResponseWire, workspaceId: string,
+  projectionOptions?: ProjectPassageRecallOptions
+): ExtractedWireDelivery {
   const deltaAllowed = wire.index === undefined || wire.index.representation.disclosure_codec === "page_delta";
   const fragments: DeliveredByteFragment[] = [];
   const exposures: SourceExposureDescriptor[] = [];
@@ -82,23 +88,30 @@ export function extractOrdinaryWire(wire: SoulMemorySearchResponseWire, workspac
     if (row.target.kind !== "source_evidence") continue;
     const label = `R${String(i + 1).padStart(2, "0")}`;
     const span = row.target.span;
+    const { workspace_id, root_id, source_version, content_digest } = row.target;
+    const pin = { workspace_id, root_id, source_version, content_digest };
+    const slot = { label, delivery_id: wire.delivery_id };
     if (row.payload_available !== true || span === undefined) {
-      unreadSpans.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, next_offset: 0, label, delivery_id: wire.delivery_id });
+      unreadSpans.push({ ...pin, ...slot, next_offset: 0 });
+      continue;
+    }
+    if (span.content_end === span.content_start) {
+      if (!span.content_complete || span.content_start > 0) unreadSpans.push({ ...pin, ...slot, next_offset: 0 });
       continue;
     }
     const bytes = Buffer.from(row.content_preview, "utf8");
-    if (span.content_end <= span.content_start || bytes.length !== span.content_end - span.content_start) {
-      if (span.content_end > span.content_start) { disclosureInvalid = true; disclosureError = "span_byte_length_mismatch"; }
+    if (bytes.length !== span.content_end - span.content_start) {
+      disclosureInvalid = true; disclosureError = "span_byte_length_mismatch";
       continue;
     }
-    fragments.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, start_byte: span.content_start, end_byte: span.content_end, bytes });
-    exposures.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: { delivery_id: wire.delivery_id, label } });
+    fragments.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, bytes });
+    exposures.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot });
     if (!span.content_complete || span.content_start > 0) {
-      unreadSpans.push({ workspace_id: row.target.workspace_id, root_id: row.target.root_id, source_version: row.target.source_version, content_digest: row.target.content_digest, next_offset: !span.content_complete ? span.content_end : 0, label, delivery_id: wire.delivery_id });
+      unreadSpans.push({ ...pin, ...slot, next_offset: !span.content_complete ? span.content_end : 0 });
     }
   }
   const directoryEntries = (wire.member_index ?? []).map((entry): DirectoryClueEntry =>
-    ({ label: entry.label, line: entry.line, delivery_id: wire.delivery_id, workspace_id: workspaceId, statement_ids: entry.statement_ids }));
+    extractDirectoryClue(entry, wire.delivery_id, workspaceId, projectionOptions?.directoryAttributionByLabel?.[entry.label], entry.source_target));
   const withinBudgetRows = wire.results.every((r) => r.budget_state.within_budget) && (wire.results.length === 0 || totalRowTokens <= maxRowTokens);
   return {
     encoder_id: deltaAllowed && wire.index?.representation.disclosure_codec === "page_delta" ? "ordinary_page_delta_v2" : "ordinary_wire_v1",
@@ -150,20 +163,18 @@ export function extractPassageWire(
   companionProjectionOptions: ProjectPassageRecallOptions | undefined,
   taskObservations: readonly GroundedObservation[]
 ): ExtractedWireDelivery {
-  const directoryEntries: DirectoryClueEntry[] = (passage.directory ?? []).map((dir) => ({
-    label: dir.label, line: dir.line, delivery_id: passage.delivery_id, workspace_id: workspaceId, statement_ids: dir.statement_ids,
-    ...(dir.attribution?.opening_quote === undefined ? {} : { opening_quote: dir.attribution.opening_quote })
-  }));
   const compCheck = companionWire === undefined
     ? undefined
     : verifyCompanionWireForPassage(passage, companionWire, workspaceId, companionProjectionOptions);
   if (compCheck !== undefined && !compCheck.ok) {
     return {
       encoder_id: "passage_v1", delivery_id: passage.delivery_id, delivered_slot_count: passage.items.length,
-      within_budget_rows: false, fragments: [], exposures: [], unread_spans: [], directory_entries: directoryEntries,
+      within_budget_rows: false, fragments: [], exposures: [], unread_spans: [], directory_entries: [],
       disclosure_invalid: true, disclosure_error: "companion_wire_mismatch"
     };
   }
+  const directoryEntries = (passage.directory ?? []).map((dir, i) =>
+    extractDirectoryClue(dir, passage.delivery_id, workspaceId, dir.attribution, companionWire?.member_index?.[i]?.source_target));
   const fragments: DeliveredByteFragment[] = [];
   const exposures: SourceExposureDescriptor[] = [];
   const unreadSpans: UnreadSpanHint[] = [];
@@ -187,10 +198,13 @@ export function extractPassageWire(
           ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } }) });
       }
     }
-    if (!item.payload_available || item.open_at !== undefined || cov.more_before === true ||
-      cov.more_after === true || cov.more_before === "unknown" || cov.more_after === "unknown") {
-      unreadSpans.push({ ...pin, next_offset: item.open_at ?? cov.next_offset ?? 0,
-        ...(item.label === undefined ? {} : { label: item.label }), delivery_id: passage.delivery_id });
+    const nextOffset = item.open_at ?? cov.next_offset ?? (!item.payload_available ? 0 : null);
+    const hasPrev = item.continuity?.has_prev_turn === true;
+    const hasNext = item.continuity?.has_next_turn === true;
+    if (nextOffset !== null || hasPrev || hasNext) {
+      unreadSpans.push({ ...pin, next_offset: nextOffset, has_prev_turn: hasPrev, has_next_turn: hasNext,
+        ...(item.label === undefined ? {} : { label: item.label }), delivery_id: passage.delivery_id,
+        ...(resolved.unpinned ? { unpinned_public_slot: true } : {}) });
     }
   }
   return {
@@ -199,6 +213,27 @@ export function extractPassageWire(
     directory_entries: directoryEntries, disclosure_invalid: disclosureInvalid,
     ...(disclosureError === undefined ? {} : { disclosure_error: disclosureError }),
     ...(unpinnedPublicPassage ? { unpinned_public_passage: true } : {})
+  };
+}
+
+function extractDirectoryClue(
+  entry: Pick<RecallMemberIndexLine, "label" | "line" | "statement_ids">,
+  deliveryId: string,
+  workspaceId: string,
+  attribution: PassageDirectoryAttribution | undefined,
+  target: RecallMemberIndexLine["source_target"]
+): DirectoryClueEntry {
+  const startByte = directoryOpeningOffset(attribution);
+  return {
+    label: entry.label, line: entry.line, delivery_id: deliveryId, workspace_id: workspaceId,
+    ...(entry.statement_ids === undefined ? {} : { statement_ids: entry.statement_ids }),
+    ...(attribution?.opening_quote === undefined ? {} : { opening_quote: attribution.opening_quote }),
+    ...(target === undefined ? {} : { opening: {
+      pin: { workspace_id: workspaceId, root_id: target.root_id, source_version: target.source_version, content_digest: target.content_digest },
+      start_byte: startByte,
+      ...(attribution?.status === "quoted" && attribution.start_byte !== undefined && attribution.end_byte !== undefined
+        ? { end_byte: attribution.end_byte } : {})
+    } })
   };
 }
 

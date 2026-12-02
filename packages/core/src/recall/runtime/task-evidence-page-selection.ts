@@ -356,7 +356,8 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   });
   const baseReceipt = verifyDecodedDeliveryEvidence({
     wire: passage ?? wire,
-    ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
+    ...(passage === undefined ? {} : { companion_wire: wire }),
+    companion_projection_options: projectionOpts,
     workspace_id: input.workspace_id, request_digest: params.requestDigest, snapshot_id: index.snapshot_id,
     program_kind: params.programKind, selector_mode: input.task_evidence.mode,
     ...(sel?.anytime_bounds === undefined ? {} : { anytime_bounds: sel.anytime_bounds }),

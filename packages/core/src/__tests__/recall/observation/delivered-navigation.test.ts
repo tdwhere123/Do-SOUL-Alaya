@@ -1,0 +1,217 @@
+import {
+  projectPassageRecallResponse,
+  type MemorySearchPageResultWire, type ProjectPassageRecallOptions, type RecallMemberIndexLine,
+  type SoulMemorySearchResponseWire, type SourceOpenTarget, type TaskObservationSession
+} from "@do-soul/alaya-protocol";
+import { describe, expect, it } from "vitest";
+import { verifyDecodedDeliveryWithPlan } from "../../../recall/observation/delivery-receipt-verifier.js";
+import { navigationActionIdentity } from "../../../recall/observation/task-navigation-settlement.js";
+import { advanceTaskObservationSession, createTaskObservationSession } from "../../../index.js";
+import type { SourceRootObserverRow } from "../../../recall/conditional-field/observers/observe-ports.js";
+import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
+import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
+import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
+import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import { defaultBudget, FAR_FUTURE_EXPIRY, SNAPSHOT_ID } from "../conditional-field/reference/deployment.fixture.js";
+import { admitObs, catWith, contractFor } from "./task-selector-fixtures.js";
+
+const WORKSPACE = "ws-plan";
+const AT = "2026-06-01T12:00:00.000Z";
+const TIME = { kind: "known", at: AT } as const;
+const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["inventory"] };
+
+function source(rootId: string, version = "v1", digestChar = "a"): SourceOpenTarget {
+  return { root_id: rootId, root_kind: "source_record", source_version: version,
+    content_digest: `sha256:${digestChar.repeat(64)}`, evidence_object_id: null };
+}
+
+function sourceRow(target: SourceOpenTarget, text: string | null, complete = true): MemorySearchPageResultWire {
+  return {
+    object_kind: "source_evidence",
+    target: { ...target, kind: "source_evidence", workspace_id: WORKSPACE, evidence_object_id: null,
+      span: { content_start: 0, content_end: Buffer.byteLength(text ?? ""), retained_extent: "body",
+        content_complete: complete, original_complete: true } },
+    relevance_score: 1, content_preview: text ?? "[payload omitted]", payload_available: text !== null,
+    evidence_pointers: [], selection_reason: "Source match", source_channels: ["conditional_field"],
+    score_factors: { activation: 1, relevance: 1 },
+    budget_state: { token_estimate: 32, max_entries: 8, max_total_tokens: 2_000,
+      remaining_entries: 7, remaining_tokens: 1_968, within_budget: true },
+    source_disclosure: [
+      1, "original_body", "checked_record", null, AT, TIME, { kind: "open", from: AT },
+      "within_interval", { kind: "source_only", qualification: "not_current_proof" }
+    ]
+  };
+}
+
+function directoryRow(label: string, target: SourceOpenTarget): RecallMemberIndexLine {
+  return { label, root_id: target.root_id, date: null, line: "Shared inventory template", producer: "source-statements-v1",
+    in_pool: true, source_target: target, statement_ids: ["stmt-shared"] };
+}
+
+function verifyPage(
+  wire: SoulMemorySearchResponseWire, options?: ProjectPassageRecallOptions, session?: TaskObservationSession
+) {
+  const passage = projectPassageRecallResponse(wire, options);
+  const verification = verifyDecodedDeliveryWithPlan({
+    wire: passage, companion_wire: wire, companion_projection_options: options, workspace_id: WORKSPACE,
+    request_digest: "delivery-navigation", snapshot_id: "navigation-snapshot", program_kind: "native_query",
+    selector_mode: "none", candidate_count: wire.total_count, selected_roots: [],
+    task_evidence: { mode: "produce_only", contract, observations: [], session },
+    stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+    resource_vector: { max_encoded_bytes: 100_000, max_total_tokens: 2_000, max_total_tokens_unit: "utf8_bytes",
+      page_budget: 8, work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: 0, provider_calls: 0,
+      garden_enqueue: 0, open_actions_taken: session?.steps_taken ?? 0 }
+  });
+  return { passage, ...verification };
+}
+
+describe("navigation from decoded passage delivery", () => {
+  it("routes structural adjacency, an interior gap at EOF, and a payload-free address independently", () => {
+    const wire: SoulMemorySearchResponseWire = {
+      delivery_id: "nav-page", total_count: 3,
+      results: [sourceRow(source("complete"), "inventory complete"),
+        sourceRow(source("interior"), "0123456789", false), sourceRow(source("address"), null, false)]
+    };
+    const { passage, receipt } = verifyPage(wire, {
+      continuityByLabel: { R01: { has_next_turn: true } },
+      enrichmentByLabel: { R02: { extra_fragments: [{ start_byte: 20, end_byte: 30, text: "abcdefghij", content_complete: true }] } }
+    });
+    expect(passage.items[1]).toMatchObject({ coverage: { more_before: false, more_after: false, next_offset: 10 } });
+    expect(passage.items[2]).toMatchObject({ payload_available: false, fragments: [] });
+    expect(receipt.next_actions?.map(({ legal_action }) => legal_action)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "adjacent_turns", root_id: "complete", adjacent_turns: 2 }),
+      expect.objectContaining({ kind: "open_at", root_id: "interior", byte_offset: 10 }),
+      expect.objectContaining({ kind: "open_at", root_id: "address", byte_offset: 0 })
+    ]));
+    expect(receipt.next_actions?.some(({ legal_action }) => legal_action.kind === "open_at" && legal_action.root_id === "complete")).toBe(false);
+  });
+
+  it("remembers the host-bound opening across relabeling while shared statements, versions and windows stay independent", () => {
+    const record = source("inventory-record");
+    const exposed = source("exposed-record");
+    const quote = "Shared inventory template";
+    const sourceVersion = source("inventory-record", "v2", "b");
+    const initial = verifyPage({
+      delivery_id: "directory-first", total_count: 2,
+      results: [sourceRow(exposed, quote)],
+      member_index: [directoryRow("R02", record)]
+    }, { directoryAttributionByLabel: { R02: { status: "quoted", start_byte: 20, end_byte: 45, opening_quote: quote } } });
+    const firstAction = initial.receipt.next_actions?.find(({ legal_action }) => legal_action.kind === "open_directory_entry");
+    if (firstAction === undefined) throw new Error("expected an unopened directory slot");
+    expect(firstAction.legal_action.target).toEqual({ kind: "delivery_slot", workspace_id: WORKSPACE, delivery_id: "directory-first", label: "R02" });
+    const attemptIdentity = navigationActionIdentity(initial.directory_entries, [WORKSPACE])(firstAction.legal_action);
+    const session = advanceTaskObservationSession(createTaskObservationSession({ total_budget: 100, max_steps: 8 }), {
+      action_key: firstAction.action_key, attempt_identity: attemptIdentity, outcome: "observed", cost: 3,
+      newly_covered_bytes: 0, newly_admitted_count: 0
+    });
+    const reranked = verifyPage({
+      delivery_id: "directory-second", total_count: 5,
+      results: [sourceRow(exposed, quote)],
+      member_index: [directoryRow("R02", sourceVersion), directoryRow("R03", record),
+        directoryRow("R04", source("separate-record")), directoryRow("R05", record)]
+    }, { directoryAttributionByLabel: {
+      R02: { status: "quoted", start_byte: 20, end_byte: 45, opening_quote: quote },
+      R03: { status: "quoted", start_byte: 20, end_byte: 45, opening_quote: quote },
+      R04: { status: "quoted", start_byte: 20, end_byte: 45, opening_quote: quote },
+      R05: { status: "quoted", start_byte: 90, end_byte: 115, opening_quote: quote }
+    } }, session);
+    expect(reranked.passage.directory?.every((dir) => !("source_target" in dir))).toBe(true);
+    expect(reranked.receipt.next_actions?.flatMap(({ legal_action }) =>
+      legal_action.kind === "open_directory_entry" ? [legal_action.label] : []).sort()).toEqual(["R02", "R04", "R05"]);
+  });
+
+  it("publishes another executable action after a valid empty read or a failed read", () => {
+    const wire: SoulMemorySearchResponseWire = { delivery_id: "attempts", total_count: 2,
+      results: [sourceRow(source("adjacent-inventory"), "inventory"), sourceRow(source("unread-inventory"), null, false)] };
+    const options = { continuityByLabel: { R01: { has_next_turn: true as const } } };
+    const first = verifyPage(wire, options);
+    const action = first.receipt.next_actions?.find(({ legal_action }) => legal_action.kind === "adjacent_turns");
+    if (action === undefined) throw new Error("expected a neighbor action");
+    for (const outcome of ["empty", "read_failed"] as const) {
+      const session = advanceTaskObservationSession(createTaskObservationSession({ total_budget: 10, max_steps: 4 }), {
+        action_key: action.action_key, action_kind: action.legal_action.kind, outcome, cost: 2
+      });
+      const next = verifyPage(wire, options, session).receipt;
+      expect(next.execution_status).toBe("action_available");
+      expect(next.next_actions?.[0]?.legal_action).toMatchObject({ kind: "open_at", root_id: "unread-inventory" });
+      expect(next.next_actions?.map(({ action_key }) => action_key)).not.toContain(action.action_key);
+      expect(session.spent_budget).toBe(2);
+      expect(session.failed_action_keys).toEqual(outcome === "read_failed" ? [action.action_key] : []);
+    }
+  });
+
+  it.each([false, true])("moves from an empty or unavailable neighbor to a delivered directory window (unavailable=%s)", (unavailable) => {
+    const seed = source("inventory-seed");
+    const directory = source("inventory-opening", "v1", "b");
+    const seedText = "inventory?";
+    const openingText = "inventory numbers recorded";
+    const openingOffset = 50;
+    const row = (pin: SourceOpenTarget, content: string, start: number): SourceRootObserverRow => ({
+      kind: pin.root_kind, workspace_id: WORKSPACE, root_id: pin.root_id, revision: pin.source_version,
+      digest: pin.content_digest, evidence_object_id: null, scope_class: "project", event_time: AT,
+      content, content_start: start, content_end: start + Buffer.byteLength(content),
+      content_complete: true, original_complete: true
+    });
+    const seedRow = row(seed, seedText, 0);
+    const directorySource = row(directory, openingText, openingOffset);
+    const exposure = {
+      workspace_id: WORKSPACE, root_id: directory.root_id, source_version: directory.source_version,
+      content_digest: directory.content_digest, text: openingText, start_byte: openingOffset,
+      end_byte: openingOffset + Buffer.byteLength(openingText)
+    };
+    const observation = admitObs(catWith(exposure, [openingText]), "observed-inventory", openingText);
+    const request: ConditionalFieldRecallRequest = {
+      workspace_id: WORKSPACE, query_text: "inventory", authorized_scopes: ["project"], snapshot_id: SNAPSHOT_ID,
+      interpretation_clock: AT, as_of: AT, expires_at: FAR_FUTURE_EXPIRY, result_kind_view: "source_only",
+      budget: defaultBudget({ work_units: 64_000, memory_bytes: 256_000, page_budget: 2 }),
+      delivery_budget: { max_total_tokens: 4_096, max_encoded_bytes: 32_768 },
+      enumeration_policy: "native_query", response_view: "passage",
+      interpretation_proposal: { schema_version: 1, evidence_conditions: [] },
+      readers: {
+        sourceRoots: () => ({ rows: [seedRow], nativeVisits: 1, nativeBytes: seedText.length, rowsRead: 1,
+          bytesRead: seedText.length, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: seedRow, rowsRead: 1, bytesRead: seedText.length, unavailable: false })
+      }
+    };
+    const initial = runConditionalFieldRecallWithReceipt(request);
+    const nativeCalls: (readonly [string, number])[] = [];
+    const cost = new RequestCostLedger();
+    const result = runTaskEvidenceObservationLoop({
+      input: {
+        ...request,
+        readers: {
+          ...request.readers,
+          renderMemberIndex: ({ deliveredRootIds }) => ({
+            continuity_by_label: { R01: { has_next_turn: true } },
+            member_index: deliveredRootIds.includes(directory.root_id) ? [] : [directoryRow("R02", directory)],
+            directory_attribution_by_label: { R02: { status: "quoted", start_byte: openingOffset,
+              end_byte: exposure.end_byte, opening_quote: openingText } }
+          }),
+          adjacentSourceRoots: ({ rootId, steps }) => {
+            nativeCalls.push([rootId, steps]);
+            return { rows: [], unavailable, rowsRead: 0, nativeWork: 2, bytesRead: 0 };
+          },
+          sourceRoot: ({ rootId, offset }) => {
+            nativeCalls.push([rootId, offset ?? 0]);
+            return offset === openingOffset && rootId === directory.root_id
+              ? { row: directorySource, rowsRead: 1, nativeWork: 3, bytesRead: openingText.length, unavailable: false }
+              : { row: null, rowsRead: 0, nativeWork: 3, bytesRead: 0, unavailable: true };
+          }
+        },
+        task_evidence: { mode: "produce_only", contract, observations: [observation], max_observation_steps: 2 }
+      },
+      initialIndex: initial.index, executionReceipt: initial.execution_receipt, cost,
+      deliveryId: "runtime-delivery", requestDigest: "runtime-navigation"
+    });
+    expect(nativeCalls).toEqual([[seed.root_id, 2], [directory.root_id, openingOffset]]);
+    const session = result.execution_receipt.verified_session;
+    expect(session?.steps_taken).toBe(2);
+    expect(session?.spent_budget).toBe(cost.totalBudgetWork());
+    expect(session?.failed_action_keys).toHaveLength(unavailable ? 1 : 0);
+    expect(session?.zero_gain_action_keys ?? []).toHaveLength(unavailable ? 0 : 1);
+    expect(session?.delivered_action_gains).toEqual([
+      expect.objectContaining({ covered_bytes: Buffer.byteLength(openingText), admitted_observations: 1 })
+    ]);
+    expect(result.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toEqual([observation.observation_id]);
+  });
+});

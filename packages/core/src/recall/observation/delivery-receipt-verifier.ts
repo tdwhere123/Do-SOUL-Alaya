@@ -31,7 +31,7 @@ import {
 } from "./delivery-wire-extraction.js";
 import {
   mergePinnedByteRuns, mergeVersionedPhysicalIntervals, observationOperandPins, observationOperandSpans,
-  observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
+  observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey, type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
 import { budgetExhaustedReduction, revokeCertifiedReduction } from "./task-answer-resolution.js";
@@ -40,6 +40,14 @@ import {
   planTaskObservations,
   type DirectoryClueEntry
 } from "./task-gap-operator.js";
+
+/** Commits a delivered exposure's versioned coordinates and exact UTF-8 text to its receipt. */
+export function deliveryExposureDigest(
+  exposure: Pick<SourceExposureDescriptor, "workspace_id" | "root_id" | "source_version" | "content_digest" | "start_byte" | "end_byte" | "text">
+): string {
+  const { workspace_id, root_id, source_version, content_digest, start_byte, end_byte, text } = exposure;
+  return fieldContractSha256(canonicalJson([workspace_id, root_id, source_version, content_digest, start_byte, end_byte, text]));
+}
 
 export type VerifyDecodedDeliveryEvidenceInput = Readonly<{
   wire: SoulMemorySearchResponseWire | SoulRecallPassageResponse;
@@ -67,6 +75,7 @@ export type VerifiedDecodedDelivery = Readonly<{
   plan: ReturnType<typeof planTaskObservations>;
   exposures: readonly SourceExposureDescriptor[];
   directory_entries: readonly DirectoryClueEntry[];
+  verified_intervals?: MergedVersionedIntervalMap;
 }>;
 
 /** Reconstructs delivered bytes strictly from decoded wire surfaces, verifies UTF-8 spans, and mints TaskDeliveryReceipt. */
@@ -90,6 +99,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   let effectiveCert = input.task_evidence.scope_certificate;
   let unopenedLabels: string[] = [];
   let intervalUnionBytes = input.resource_vector.interval_union_bytes ?? 0;
+  let verifiedIntervals: MergedVersionedIntervalMap | undefined;
   let reduction!: TaskEvidenceReduction;
   let plan!: ReturnType<typeof planTaskObservations>;
 
@@ -97,7 +107,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     meter.charge(1 + rawSlotCount, 64 + rawSlotCount * 32, "receipt wire decode");
     extracted = isPassageWire(input.wire)
       ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, input.companion_projection_options, input.task_evidence.observations)
-      : extractOrdinaryWire(input.wire, input.workspace_id);
+      : extractOrdinaryWire(input.wire, input.workspace_id, input.companion_projection_options);
     const byPin = indexFragmentsByPin(extracted.fragments, input.workspace_id, meter);
     partitionObservations(input.task_evidence.observations, byPin, input.workspace_id, meter, recoverableObs, droppedObsIds);
     const obsIdSet = new Set(recoverableObs.map((o) => o.observation_id));
@@ -133,8 +143,11 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     meter.charge(1 + extracted.directory_entries.length, 32, "receipt directory scan");
     const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
     unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
-    if (input.resource_vector.interval_union_bytes === undefined) {
-      intervalUnionBytes = computeMergedByteLength(deliveredIntervals, input.workspace_id, meter);
+    if (input.resource_vector.interval_union_bytes === undefined || !extracted.disclosure_invalid) {
+      meter.charge(1 + deliveredIntervals.length, 32, "receipt interval union");
+      const intervals = mergeVersionedPhysicalIntervals(deliveredIntervals, input.workspace_id);
+      if (!extracted.disclosure_invalid && !unpinnedPublic) verifiedIntervals = intervals;
+      if (input.resource_vector.interval_union_bytes === undefined) intervalUnionBytes = computeMergedByteLength(intervals);
     }
   } catch (err) {
     if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
@@ -157,7 +170,8 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     verificationWorkUnits: Math.max(0, meter.spentWork - initialSpentWork),
     verificationMemoryBytes: Math.max(0, meter.spentBytes - initialSpentBytes)
   });
-  return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries };
+  return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries,
+    ...(verifiedIntervals === undefined ? {} : { verified_intervals: verifiedIntervals }) };
 }
 
 function emptyExtractedFallback(
@@ -216,7 +230,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
     delivered_intervals: deliveredIntervals,
     exposures: certExposures,
     directory_entries: extracted.directory_entries,
-    unread_span_count: extracted.unread_spans.length,
+    unread_span_count: extracted.unread_spans.filter((span) => span.next_offset !== null).length,
     meter
   });
   reduction = applyPostDecodeRevocation(
@@ -264,9 +278,7 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     selector_mode: input.selector_mode,
     encoder_id: input.encoder_id ?? extracted.encoder_id,
     within_wire_budget: wireBytes <= input.resource_vector.max_encoded_bytes && extracted.within_budget_rows,
-    exposure_digests: extracted.exposures.map((e) =>
-      fieldContractSha256(canonicalJson([e.workspace_id, e.root_id, e.source_version, e.content_digest, e.start_byte, e.end_byte, e.text]))
-    ),
+    exposure_digests: extracted.exposures.map(deliveryExposureDigest),
     candidate_count: input.candidate_count,
     selected_roots: [...input.selected_roots],
     ...(input.anytime_bounds === undefined ? {} : { anytime_bounds: input.anytime_bounds }),
@@ -442,14 +454,9 @@ function applyPostDecodeRevocation(
   return extra.length === 0 ? reduction : revokeCertifiedReduction(reduction, taskEvidence.contract.objective, extra);
 }
 
-function computeMergedByteLength(
-  intervals: readonly PhysicalByteInterval[],
-  defaultWorkspaceId: string,
-  meter: SourceSemanticResourceLedger
-): number {
-  meter.charge(1 + intervals.length, 32, "receipt interval union");
+function computeMergedByteLength(intervals: MergedVersionedIntervalMap): number {
   let total = 0;
-  for (const ranges of mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId).values()) {
+  for (const ranges of intervals.values()) {
     for (const r of ranges) total += r.end_byte - r.start_byte;
   }
   return total;
