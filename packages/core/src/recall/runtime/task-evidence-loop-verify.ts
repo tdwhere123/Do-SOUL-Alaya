@@ -9,7 +9,7 @@ import {
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import type { ContainerInventoryManifest } from "../conditional-field/observers/observe-ports.js";
-import { verifyDecodedDeliveryWithPlan } from "../observation/delivery-receipt-verifier.js";
+import { verifyDecodedDeliveryWithPlan, type VerifiedDecodedDelivery } from "../observation/delivery-receipt-verifier.js";
 import { revalidateObservationDelivery, type NavigationGainProof } from "../observation/task-navigation-settlement.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
@@ -33,8 +33,19 @@ export function withRecallVerificationMeter<T>(pool: SourceSemanticResourceLedge
   finally { pool.charge(attempt.spentWork, 0, "recall receipt verification"); }
 }
 
-/** Re-runs verifyDecodedDeliveryEvidence against the final delivered payload (wire, passage, or compact) with verified Core session & certificate. */
-export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
+export type FinalRecallDeliveryVerification =
+  | Readonly<{ status: "fit" | "overflow"; receipt: TaskDeliveryReceipt }>
+  | Readonly<{ status: "interrupted"; resource: "work" | "memory"; receipt: TaskDeliveryReceipt }>;
+
+export function finalRecallDeliveryVerification(verified: VerifiedDecodedDelivery): FinalRecallDeliveryVerification {
+  const { receipt, verification_interruption } = verified;
+  return verification_interruption === undefined
+    ? { status: receipt.within_wire_budget ? "fit" : "overflow", receipt }
+    : { status: "interrupted", resource: verification_interruption, receipt };
+}
+
+/** Verify the final wire, passage or compact payload with the verified Core session and certificate. */
+export function verifyFinalRecallDelivery(params: Readonly<{
   payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse;
   companionWire: SoulMemorySearchResponseWire;
   companionProjectionOptions?: ProjectPassageRecallOptions;
@@ -54,7 +65,7 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
   requestedBudget?: VerificationBudget;
   retainedMemoryBytes?: number;
   meter?: SourceSemanticResourceLedger;
-}>): TaskDeliveryReceipt {
+}>): FinalRecallDeliveryVerification {
   const { payload, companionWire, priorReceipt } = params;
   const isPassage = "response_view" in payload && payload.response_view === "passage";
   const priorWork = priorReceipt?.resource_vector?.work_units_spent ?? 0;
@@ -99,9 +110,15 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
       open_actions_taken: params.verifiedSession?.steps_taken ?? priorReceipt?.resource_vector?.open_actions_taken ?? 0
     }
   }));
-  params.captureVerifiedSession?.(verified.receipt.within_wire_budget
+  const result = finalRecallDeliveryVerification(verified);
+  params.captureVerifiedSession?.(result.status === "fit"
     ? verified.verified_session : revalidateObservationDelivery(verified.verified_session, undefined));
-  return verified.receipt;
+  return result;
+}
+
+/** Receipt-only facade for callers that do not make a delivery decision. */
+export function verifyFinalRecallDeliveryReceipt(params: Parameters<typeof verifyFinalRecallDelivery>[0]): TaskDeliveryReceipt {
+  return verifyFinalRecallDelivery(params).receipt;
 }
 
 export function queryContainerManifest(

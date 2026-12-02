@@ -1,9 +1,9 @@
 import {
   assertRecallProductUpdateCompatibility,
-  CoreError,
   encodeIndexResults, frameEncodedIndex,
   createRecallVerificationMeter,
-  verifyFinalRecallDeliveryReceipt,
+  isRecallFramingResourceInterruption,
+  verifyFinalRecallDelivery,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
   type EventPublisher,
@@ -217,9 +217,7 @@ export function createRecallHandler(params: Readonly<{
     try {
       return await executeRecall(params, request, context);
     } catch (error) {
-      if (error instanceof CoreError && error.code === "CONFLICT" &&
-        error.details?.reason === "framing_interrupted" && error.details.outcome === "resource_exhausted" &&
-        (error.details.resource === "framing_work" || error.details.resource === "framing_memory")) {
+      if (isRecallFramingResourceInterruption(error)) {
         throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its allowance before issuing the page", { cause: error });
       }
       throw error;
@@ -306,13 +304,16 @@ async function executeRecall(
         };
     const requestedBudget = recallResult.execution_receipt?.requested_budget;
     const retainedMemoryBytes = recallResult.execution_receipt?.actual?.retained_bytes_current;
+    const phaseWork = Object.values(recallResult.execution_receipt?.actual?.phases ?? {})
+      .reduce((sum, phase) => sum + (phase?.budget_work ?? 0), 0);
     const verificationMeter = createRecallVerificationMeter(requestedBudget,
-      mergedPriorReceipt?.resource_vector?.work_units_spent, retainedMemoryBytes);
+      Math.max(mergedPriorReceipt?.resource_vector?.work_units_spent ?? 0, phaseWork + (resolvedEvidenceBundle?.workUnitsSpent ?? 0)),
+      retainedMemoryBytes);
     const buildReceipt = (
       payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse,
       companionWire: SoulMemorySearchResponseWire,
       companionProjectionOptions?: ProjectPassageRecallOptions
-    ) => verifyFinalRecallDeliveryReceipt({
+    ) => verifyFinalRecallDelivery({
       payload,
       companionWire,
       ...(companionProjectionOptions === undefined ? {} : { companionProjectionOptions }),
@@ -334,7 +335,7 @@ async function executeRecall(
       ? prepareFinalPassageResponse({
           deliveryId: delivery.deliveryId, encodedResults: encoded.results, encodedIndex: encoded.index,
           recallResult, explainabilityPartial: encoded.explainabilityPartial, policyOverride,
-          workspaceId: context.workspaceId, includeIssuedSpans,
+          workspaceId: context.workspaceId, includeIssuedSpans, verificationMeter,
           ...(resolvedTaskEvidence === undefined ? {} : { buildReceipt })
         })
       : undefined;
@@ -343,7 +344,7 @@ async function executeRecall(
           deliveryId: delivery.deliveryId, encodedResults: encoded.results, encodedIndex: encoded.index,
           recallResult, explainabilityPartial: encoded.explainabilityPartial,
           isCompact: request.response_view === "compact",
-          workspaceId: context.workspaceId, includeIssuedSpans,
+          workspaceId: context.workspaceId, includeIssuedSpans, verificationMeter,
           maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
           ...(resolvedTaskEvidence === undefined ? {} : { buildReceipt })
         })

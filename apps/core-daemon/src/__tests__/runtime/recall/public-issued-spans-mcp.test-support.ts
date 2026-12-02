@@ -1,6 +1,6 @@
 import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { RecallService, fieldContractSha256 } from "@do-soul/alaya-core";
+import { RecallService, fieldContractSha256, type ConditionalFieldRecallPort } from "@do-soul/alaya-core";
 import {
   SqliteEvidenceCapsuleRepo, SqliteFieldSourceRecordRepo, SqliteRelationRecallReader, SqliteSourceRootRecallReader
 } from "@do-soul/alaya-storage";
@@ -43,7 +43,8 @@ class PipeClientTransport {
 export async function withMcpClient<T>(
   fixture: IndexFixture,
   run: (client: Client, setSessionId: (next: string) => void) => Promise<T>,
-  adaptRecall?: (result: Awaited<ReturnType<RecallService["recall"]>>) => Awaited<ReturnType<RecallService["recall"]>>
+  adaptRecall?: (result: Awaited<ReturnType<RecallService["recall"]>>) => Awaited<ReturnType<RecallService["recall"]>>,
+  adaptWorker?: (port: ConditionalFieldRecallPort) => ConditionalFieldRecallPort
 ): Promise<T> {
   let activeSessionId = "public-spans-test";
   const workerClient = await fixture.openClient();
@@ -52,7 +53,7 @@ export async function withMcpClient<T>(
     ...createDependencies().dependencies,
     now: () => CLOCK,
     readSnapshot: workerClient.readSnapshot,
-    conditionalFieldPort: workerClient.conditionalFieldPort,
+    conditionalFieldPort: adaptWorker?.(workerClient.conditionalFieldPort) ?? workerClient.conditionalFieldPort,
     activeConstraintsPort: workerClient.activeConstraintsPort
   });
   const handler = createMcpMemoryToolHandler({
