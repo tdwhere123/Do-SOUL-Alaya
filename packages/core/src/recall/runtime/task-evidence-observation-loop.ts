@@ -458,12 +458,13 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     try {
       latestEval = { ...latestEval, receipt: repriceFramedReceipt(latestEval.receipt, spentWork, meter,
         stoppedOnCheckpoint ? session.steps_taken : undefined) };
-      cost.add("payload", { budget_work: meter.spentWork });
-      cost.addFieldBudgetWork(meter.spentWork);
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       discardPreparedIndexState(currentIndex);
       throw framingInterruption(error.constraints?.memory === undefined ? "work" : "memory");
+    } finally {
+      cost.add("payload", { budget_work: meter.spentWork });
+      cost.addFieldBudgetWork(meter.spentWork);
     }
   }
   if (!latestEval.receipt.within_wire_budget) {
