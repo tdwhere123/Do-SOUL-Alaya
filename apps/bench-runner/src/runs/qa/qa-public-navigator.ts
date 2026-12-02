@@ -428,10 +428,9 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
         effectiveTaskEvidence = round2Run.effective;
         finalRecall = round2Run.response;
         if (round2Run.recovery !== undefined) recovery = round2Run.recovery;
-        else if (round2TaskFailures.length > 0) round2PartialRecoveryCode = round2TaskFailures[0];
       }
     }
-    if (finalRecall === round1Run.response && round2TaskFailures.length > 0 && recovery?.proposalRecovery !== "retained_first_round") {
+    if (round2TaskFailures.length > 0) {
       round2PartialRecoveryCode = round2TaskFailures[0];
     }
   }

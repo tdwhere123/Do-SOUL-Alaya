@@ -337,8 +337,10 @@ export function resolveIntensiveStates(
     const stateKey = (groupsByDim.get(group.normDim) ?? 0) <= 1
       ? group.key
       : group.holder !== undefined
-        ? `${group.holder}:${group.key}`
-        : `unbound:${group.entries[0]!.obs.observation_id}:${group.key}`;
+        ? (group.holder.includes(":") || group.holder.includes("#")
+            ? `holder#${encodeURIComponent(group.holder)}:${group.key}`
+            : `${group.holder}:${group.key}`)
+        : `unbound#${encodeURIComponent(group.entries[0]!.obs.observation_id)}:${group.key}`;
     resolutions.push({
       state_key: stateKey, active_component_id: summary.component_id, value: stateValue(winner.obs),
       numeric_value: summary.numeric_value, unit: summary.measure?.unit ?? null,

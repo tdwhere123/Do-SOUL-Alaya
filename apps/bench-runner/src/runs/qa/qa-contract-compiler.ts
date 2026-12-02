@@ -306,16 +306,14 @@ export function parseNavigationPlan(
     .filter((l): l is string => typeof l === "string" && RECALL_LABEL_RE.test(l) && validLabels.has(l))
     .slice(0, MAX_DIRECTORY_LABELS);
   const explicitAsOf = extractExplicitAsOfDate(question, clockIso);
-  const asOfDate = parseValidIsoDate(rec.as_of_date) ?? explicitAsOf;
+  const asOfDate = explicitAsOf ?? parseValidIsoDate(rec.as_of_date);
   const asOfIso = asOfDate !== undefined ? `${asOfDate}T23:59:59.999Z` : undefined;
   const objRaw = rec.objective_kind;
-  const objective: TaskObjective = asOfIso !== undefined && (objRaw === "latest" || (objRaw === "open_qa" && explicitAsOf !== undefined))
-    ? { kind: "latest", as_of_iso: asOfIso }
-    : objRaw === "latest"
-      ? { kind: "latest", ...(clockIso === undefined ? {} : { as_of_iso: clockIso }) }
-      : objRaw === "exact_count" || objRaw === "enumerate"
-        ? { kind: objRaw, ...(asOfIso === undefined ? {} : { as_of_iso: asOfIso }) }
-        : { kind: "open_qa", ...(asOfIso === undefined ? {} : { as_of_iso: asOfIso }) };
+  const objective: TaskObjective = objRaw === "latest"
+    ? { kind: "latest", ...(asOfIso !== undefined ? { as_of_iso: asOfIso } : clockIso !== undefined ? { as_of_iso: clockIso } : {}) }
+    : objRaw === "exact_count" || objRaw === "enumerate"
+      ? { kind: objRaw, ...(asOfIso === undefined ? {} : { as_of_iso: asOfIso }) }
+      : { kind: "open_qa", ...(asOfIso === undefined ? {} : { as_of_iso: asOfIso }) };
   const sortRaw = rec.identity_sort;
   const identitySort: ObservationIdentitySort | undefined = sortRaw === "event_instance" ? { kind: "event_instance" }
     : sortRaw === "weekday_slot" ? { kind: "recurrence_slot", projection: "weekday" }

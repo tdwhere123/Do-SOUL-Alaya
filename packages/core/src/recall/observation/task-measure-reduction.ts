@@ -1,7 +1,7 @@
 import {
   canonicalJson,
   type AuthoritativeEvidenceSynthesis, type ExtensiveSum, type GroundedDifferenceEdge,
-  type GroundedEqualityEdge, type SynthesizedComponentSummary
+  type GroundedEqualityEdge, type SourceSemanticResourceLedger, type SynthesizedComponentSummary
 } from "@do-soul/alaya-protocol";
 import { buildMayCoalesceChecker } from "./observation-identity-quotient.js";
 import { observationDayWindow, type RelationalComponent } from "./verifiable-relational-algebra.js";
@@ -28,7 +28,8 @@ export function groupExtensiveSums(
   differences: readonly GroundedDifferenceEdge[], scopeComplete: boolean,
   mayEqEdges: readonly GroundedEqualityEdge[] = [],
   allObservationIds: readonly string[] = [],
-  eqEdges: readonly GroundedEqualityEdge[] = []
+  eqEdges: readonly GroundedEqualityEdge[] = [],
+  meter?: SourceSemanticResourceLedger
 ): readonly ExtensiveSum[] {
   const different = new Map<string, Set<string>>();
   for (const edge of differences) {
@@ -58,16 +59,18 @@ export function groupExtensiveSums(
     observationIds: [...allObservationIds, ...components.flatMap((c) => c.summary.observation_ids)],
     mustPairs: eqEdges.map((e) => [e.left_observation_id, e.right_observation_id] as const),
     mayEqEdges,
-    diffEdges: differences
+    diffEdges: differences,
+    ...(meter === undefined ? {} : { meter })
   });
-  return [...buckets.values()].map((terms) => reduceExtensiveGroup(terms, hasDifference, scopeComplete, checker));
+  return [...buckets.values()].map((terms) => reduceExtensiveGroup(terms, hasDifference, scopeComplete, checker, meter));
 }
 
 function reduceExtensiveGroup(
   terms: readonly MeasuredTerm[],
   hasDifference: (left: MeasuredTerm, right: MeasuredTerm) => boolean,
   scopeComplete: boolean,
-  checker: ReturnType<typeof buildMayCoalesceChecker>
+  checker: ReturnType<typeof buildMayCoalesceChecker>,
+  meter?: SourceSemanticResourceLedger
 ): ExtensiveSum {
   const groups: TermGroup[] = [];
   for (const term of terms) {
@@ -99,6 +102,7 @@ function reduceExtensiveGroup(
   ]);
   for (let i = 0; i < groups.length; i += 1) {
     for (let j = i + 1; j < groups.length; j += 1) {
+      meter?.charge(1, 0, "extensive sum pair check");
       if (distinct(groups[i]!, groups[j]!)) continue;
       if (groupRoots[i]!.some((rA) => groupRoots[j]!.some((rB) => checker.mayCoalesceRoots(rA, rB)))) {
         const ra = find(i), rb = find(j);

@@ -105,7 +105,7 @@ describe("qa round-2 recovery and visible-proof verification", () => {
         { gap_id: "g-2", action_key: "a-2", task_revision: "t1", cited_observation_ids: ["prop-1"], disagreement: ["a", "b"], missing_distinction: "missing_bridge", legal_action: { kind: "bridge_recall", bridge_tokens: ["kiln"], query_hint: "kiln schedule" }, evidence_weight: 0 }
       ]
     });
-    const runNavWithRound2Fault = (faultMode: "partial_bridge" | "all_bridges" | "abort" | "transport_ptr") => runPublicQaNavigation({
+    const runNavWithRound2Fault = (faultMode: "partial_bridge" | "all_bridges" | "mixed_bridge_and_merged_fallback" | "abort" | "transport_ptr") => runPublicQaNavigation({
       question: "Which pottery kiln fires on Fridays?",
       questionDate: "2023-06-20T00:00:00.000Z",
       chat: vi.fn(async (_sys, user) => {
@@ -127,11 +127,12 @@ describe("qa round-2 recovery and visible-proof verification", () => {
             }
             return { response_view: "passage", delivery_id: "del-r1-task", items: [], task_delivery_receipt: receipt };
           }
+          if (faultMode === "mixed_bridge_and_merged_fallback") throw new AlayaError("RESOURCE_EXHAUSTED", "merged recall budget");
           return { response_view: "passage", delivery_id: "del-r2-final", items: [], task_delivery_receipt: { semantic_status: "certified_complete", scope_status: "exhausted_under_contract" } };
         }
         if (args.query === "pottery") {
           if (faultMode === "abort") throw Object.assign(new Error("aborted"), { name: "AbortError" });
-          if (faultMode === "partial_bridge" || faultMode === "all_bridges") throw new AlayaError("VALIDATION", "oversized issued spans");
+          if (faultMode === "partial_bridge" || faultMode === "all_bridges" || faultMode === "mixed_bridge_and_merged_fallback") throw new AlayaError("VALIDATION", "oversized issued spans");
         }
         if (args.query === "kiln") {
           if (faultMode === "all_bridges") throw new AlayaError("RESOURCE_EXHAUSTED", "rate limit");
@@ -165,6 +166,13 @@ describe("qa round-2 recovery and visible-proof verification", () => {
     expect(allFailed.stats.retained_first_round).toBeUndefined();
     expect(allFailed.stats.proposalRecovery).not.toBe("retained_first_round");
     expect(allFailed.stats.round2PartialRecoveryCode).toBe("VALIDATION");
+
+    const mixedFallback = await runNavWithRound2Fault("mixed_bridge_and_merged_fallback");
+    expect((mixedFallback.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r1-task");
+    expect(mixedFallback.stats.round2PartialRecoveryCode).toBe("VALIDATION");
+    expect(mixedFallback.stats.proposalRecovery).toBe("retained_first_round");
+    expect(mixedFallback.stats.proposalRecoveryCode).toBe("RESOURCE_EXHAUSTED");
+    expect(mixedFallback.stats.retained_first_round).toBe(true);
 
     await expect(runNavWithRound2Fault("abort")).rejects.toThrow("aborted");
     await expect(runNavWithRound2Fault("transport_ptr")).rejects.toThrow("ECONNRESET");

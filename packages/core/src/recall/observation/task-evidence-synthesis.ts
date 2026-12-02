@@ -2,7 +2,8 @@ import {
   compareObservationInstants,
   type AuthoritativeEvidenceSynthesis, type ConsecutiveDateDelta, type DisqualifiedMentionSummary,
   type GroundedDifferenceEdge, type GroundedEqualityEdge, type GroundedObservation,
-  type SemanticStatus, type SourceExposureDescriptor, type SynthesizedComponentSummary, type TaskContract, type TaskEvidenceReduction
+  type SemanticStatus, type SourceExposureDescriptor, type SourceSemanticResourceLedger,
+  type SynthesizedComponentSummary, type TaskContract, type TaskEvidenceReduction
 } from "@do-soul/alaya-protocol";
 import { evalGuard, evalGuard3, type GuardWorldModel } from "./guard-model.js";
 import {
@@ -32,6 +33,7 @@ type SynthesisEvidence = Readonly<{
   semanticStatus: SemanticStatus;
   scopeStatus: TaskEvidenceReduction["scope_status"];
   observedCountBounds?: Readonly<{ min: number; max: number }>;
+  meter?: SourceSemanticResourceLedger;
 }>;
 
 export function emptyConflictSynthesis(taskRevision: string): AuthoritativeEvidenceSynthesis {
@@ -48,6 +50,11 @@ export function emptyConflictSynthesis(taskRevision: string): AuthoritativeEvide
 }
 
 export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEvidenceReduction, "evidence_synthesis" | "operand_gaps"> {
+  input.meter?.charge(
+    1 + input.observations.length + input.eqEdges.length + input.diffEdges.length,
+    128 + input.observations.length * 32,
+    "evidence synthesis"
+  );
   const { contract, semanticStatus, scopeStatus, guardModel } = input;
   const horizon = partitionEvidenceByLatestAsOf(input.observations, input.eqEdges, input.diffEdges, contract);
   const observations = horizon.inHorizonObservations;
@@ -125,7 +132,8 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     scopeStatus === "exhausted_under_contract" && candidates.length === 0,
     mayEqEdges,
     observations.map((o) => o.observation_id),
-    eqEdges
+    eqEdges,
+    input.meter
   );
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
@@ -149,7 +157,8 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     mayEqEdges,
     diffEdges,
     input.observedCountBounds,
-    contract.identity_sort
+    contract.identity_sort,
+    input.meter
   );
   const confirmedCanonicalKeys = confirmedCanonicalKeysForSynthesis(contract, components, confirmed);
   const evidence_synthesis: AuthoritativeEvidenceSynthesis = {
@@ -300,7 +309,8 @@ function refineIdentityQuotientWithMayEq(
   mayEqEdges: readonly GroundedEqualityEdge[],
   diffEdges: readonly GroundedDifferenceEdge[],
   observedCountBounds: Readonly<{ min: number; max: number }> | undefined,
-  identitySort: TaskContract["identity_sort"]
+  identitySort: TaskContract["identity_sort"],
+  meter?: SourceSemanticResourceLedger
 ): AuthoritativeEvidenceSynthesis["identity_quotient"] | undefined {
   if (rawIdentity === undefined || observedCountBounds === undefined) return rawIdentity;
   const nextRange = [observedCountBounds.min, observedCountBounds.max] as const;
@@ -323,25 +333,51 @@ function refineIdentityQuotientWithMayEq(
     observationIds: observations.map((o) => o.observation_id),
     mustPairs,
     mayEqEdges,
-    diffEdges
+    diffEdges,
+    ...(meter === undefined ? {} : { meter })
   });
   const rowRoots = rawIdentity.witnessed.map((row) => [
     ...new Set(row.observation_ids.map((id) => checker.mustRootOf(id)))
   ]);
-  const otherViableKeys = identitySort?.kind === "holder_item_class"
-    ? []
-    : viableKeyed.map(({ id, rawKey }) => ({ root: checker.mustRootOf(id), rawKey }));
+  const competitors = buildIdentityCompetitors(identitySort, viableKeyed, checker);
   const filtered = rawIdentity.witnessed.filter((row, i) => {
     const rootsI = rowRoots[i]!;
     const collidesWithRow = rowRoots.some((rootsJ, j) =>
       j !== i && rootsI.some((rA) => rootsJ.some((rB) => checker.mayCoalesceRoots(rA, rB)))
     );
     if (collidesWithRow) return false;
-    return !otherViableKeys.some(({ root: rOther, rawKey: otherKey }) =>
-      otherKey !== row.key && rootsI.some((rA) => rA !== rOther && checker.mayCoalesceRoots(rA, rOther))
+    return !competitors.some(({ rawKey: otherKey, roots: competitorRoots }) =>
+      otherKey !== row.key && rootsI.some((rA) => competitorRoots.some((rOther) => rA !== rOther && checker.mayCoalesceRoots(rA, rOther)))
     );
   });
   return { ...rawIdentity, witnessed: filtered, observed_count_range: nextRange };
+}
+
+function buildIdentityCompetitors(
+  identitySort: TaskContract["identity_sort"],
+  viableKeyed: readonly Readonly<{ id: string; rawKey: string }>[],
+  checker: ReturnType<typeof buildMayCoalesceChecker>
+): ReadonlyArray<{ rawKey: string; roots: readonly string[] }> {
+  if (identitySort?.kind !== "holder_item_class") {
+    return viableKeyed.map(({ id, rawKey }) => ({ rawKey, roots: [checker.mustRootOf(id)] }));
+  }
+  const holders = [...new Set(identitySort.holders.map(normalizeBindingValue))];
+  const byItem = new Map<string, Map<string, string[]>>();
+  for (const { id, rawKey } of viableKeyed) {
+    const [holder, item] = JSON.parse(rawKey) as [string, string];
+    if (!holders.includes(holder)) continue;
+    const holderMap = byItem.get(item) ?? new Map<string, string[]>();
+    const ids = holderMap.get(holder) ?? [];
+    ids.push(id);
+    holderMap.set(holder, ids);
+    byItem.set(item, holderMap);
+  }
+  return [...byItem.entries()]
+    .filter(([, holderMap]) => holders.length >= 2 && holderMap.size === holders.length)
+    .map(([item, holderMap]) => ({
+      rawKey: item,
+      roots: [...new Set([...holderMap.values()].flat().map((id) => checker.mustRootOf(id)))]
+    }));
 }
 
 function selectSynthesisEqualityEdges(

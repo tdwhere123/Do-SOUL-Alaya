@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CallerTaskEvidenceRequestSchema,
+  SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   type GroundedEqualityEdge,
   type GroundedObservation,
@@ -240,5 +241,111 @@ describe("caller edge credibility, quotient may-eq closure, holder isolation, sc
     expect(guardRes.exhausted).toBe(true);
     expect(guardRes.queries).toEqual([]);
     expect(guardRes.work_units_spent).toBeLessThanOrEqual(20);
+  });
+
+  it("refuses to certify cutoff-straddling intervals or undated mentions under as_of_iso with any temporal requirement", () => {
+    const exp = makeExp("cutoff-straddle-root", "Interval May-Jun and Undated event", undefined, undefined, "ws-cutoff");
+    const cat = catWith(exp, ["Interval May-Jun", "Undated event"]);
+    const spanIv = requireHostSpan(cat, "Interval May-Jun");
+    const obsIv = mustAdmitObs(cat, "obs-straddle", spanIv.span_id, {
+      temporal_reading: { kind: "interval", start_iso: "2023-05-25T00:00:00Z", end_iso: "2023-06-05T23:59:59Z", time_span_id: spanIv.span_id }
+    });
+    const obsUnd = mustAdmitObs(cat, "obs-undated", requireHostSpan(cat, "Undated event").span_id);
+    const contract = contractFor({ kind: "exact_count", as_of_iso: "2023-06-01T23:59:59.999Z" }, "frozen_authorized_subset");
+
+    for (const obs of [obsIv, obsUnd]) {
+      const reduction = reduceTaskEvidence({
+        contract,
+        observations: [obs],
+        scope_certificate: closedCert("dom-plan", "rev-plan", [exp], [obs])
+      });
+      expect(reduction.observed_count_bounds).toMatchObject({ min: 0, max: 1 });
+      expect(reduction.semantic_status).toBe("partial_with_bounds");
+    }
+  });
+
+  it("enforces path-wide must-distinct independence and complete viable holder_item_class competitors", () => {
+    const exp = makeExp("chain-root", "A 2; B; C; D; E 2", undefined, undefined, "ws-chain");
+    const cat = catWith(exp, ["A 2", "B", "C", "D", "E 2"]);
+    const obsA = mustAdmitObs(cat, "chain-a", requireHostSpan(cat, "A 2").span_id, { bindings: { entity: "a" }, measure: { kind: "extensive", value: 2, unit: "apples" } });
+    const obsB = mustAdmitObs(cat, "chain-b", requireHostSpan(cat, "B").span_id);
+    const obsC = mustAdmitObs(cat, "chain-c", requireHostSpan(cat, "C").span_id);
+    const obsD = mustAdmitObs(cat, "chain-d", requireHostSpan(cat, "D").span_id);
+    const obsE = mustAdmitObs(cat, "chain-e", requireHostSpan(cat, "E 2").span_id, { bindings: { entity: "e" }, measure: { kind: "extensive", value: 2, unit: "apples" } });
+    const mkEq = (id: string, l: GroundedObservation, r: GroundedObservation): GroundedEqualityEdge => ({
+      edge_id: id, left_observation_id: l.observation_id, right_observation_id: r.observation_id,
+      supporting_spans: [l.mention_span, r.mention_span], epistemic_status: "conditional_hypothesis"
+    });
+    const chainRes = reduceTaskEvidence({
+      contract: { ...contractFor({ kind: "exact_count" }), identity_sort: { kind: "entity" } },
+      observations: [obsA, obsB, obsC, obsD, obsE],
+      equality_edges: [mkEq("eq-ab", obsA, obsB), mkEq("eq-bc", obsB, obsC), mkEq("eq-cd", obsC, obsD), mkEq("eq-de", obsD, obsE)],
+      difference_edges: [{
+        edge_id: "diff-bd", left_observation_id: obsB.observation_id, right_observation_id: obsD.observation_id,
+        supporting_spans: [obsB.mention_span, obsD.mention_span], epistemic_status: "structural_exact"
+      }]
+    });
+    expect(chainRes.evidence_synthesis.extensive_sums[0]).toMatchObject({ lower_bound: 4, upper_bound: 4, total: 4 });
+    expect(chainRes.evidence_synthesis.identity_quotient?.witnessed.map((r) => r.key)).toEqual(["a", "e"]);
+
+    const hiExp = makeExp("hi-root", "Alice pottery; Bob pottery; Alice ceramics; Bob ceramics", undefined, undefined, "ws-hi");
+    const hiCat = catWith(hiExp, ["Alice pottery", "Bob pottery", "Alice ceramics", "Bob ceramics"]);
+    const obsAp = mustAdmitObs(hiCat, "obs-ap", requireHostSpan(hiCat, "Alice pottery").span_id, { bindings: { holder: "alice", item_class: "pottery" } });
+    const obsBp = mustAdmitObs(hiCat, "obs-bp", requireHostSpan(hiCat, "Bob pottery").span_id, { bindings: { holder: "bob", item_class: "pottery" } });
+    const obsAc = mustAdmitObs(hiCat, "obs-ac", requireHostSpan(hiCat, "Alice ceramics").span_id, { bindings: { holder: "alice", item_class: "ceramics" } });
+    const obsBc = mustAdmitObs(hiCat, "obs-bc", requireHostSpan(hiCat, "Bob ceramics").span_id, { bindings: { holder: "bob", item_class: "ceramics" }, subject_match: "unknown" });
+    const hiRes = reduceTaskEvidence({
+      contract: { ...contractFor({ kind: "exact_count" }), identity_sort: { kind: "holder_item_class", holders: ["alice", "bob"] } },
+      observations: [obsAp, obsBp, obsAc, obsBc],
+      equality_edges: [mkEq("eq-ap-ac", obsAp, obsAc)]
+    });
+    expect(hiRes.evidence_synthesis.identity_quotient?.witnessed).toEqual([]);
+  });
+
+  it("disambiguates grounded holders containing unbound prefix from holderless observations in state_key", () => {
+    const exp = makeExp("state-key-root", "Holder unbound:obs-u matcha; Unbound obs-u sencha", undefined, undefined, "ws-sk");
+    const cat = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: 0, rel_end: exp.end_byte }] });
+    const spanId = cat.spans[0]!.span_id;
+    const obsGrounded = mustAdmitObs(cat, "obs-grounded", spanId, {
+      state_value: "matcha", bindings: { holder: "unbound:obs-u", state_key: "tea" },
+      temporal_reading: { kind: "interval", start_iso: "2024-01-01T00:00:00Z", end_iso: "2024-01-01T00:00:00Z", time_span_id: spanId }
+    });
+    const obsUnbound = mustAdmitObs(cat, "obs-u", spanId, {
+      state_value: "sencha", bindings: { state_key: "tea" },
+      temporal_reading: { kind: "interval", start_iso: "2024-01-02T00:00:00Z", end_iso: "2024-01-02T00:00:00Z", time_span_id: spanId }
+    });
+    const reduction = reduceTaskEvidence({
+      contract: { ...contractFor({ kind: "latest" }), subject_requirement: "any" },
+      observations: [obsGrounded, obsUnbound]
+    });
+    const keys = reduction.evidence_synthesis.intensive_state_resolutions.map((r) => r.state_key).sort();
+    expect(keys).toEqual(["holder#unbound%3Aobs-u:tea", "unbound#obs-u:tea"]);
+  });
+
+  it("meters assembleEvidenceSynthesis and extensive-sum pair checks under a tight budget", () => {
+    const exp = makeExp("ext-meter-root", "Measured items batch", undefined, undefined, "ws-ext-meter");
+    const cat = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: 0, rel_end: exp.end_byte }] });
+    const spanId = cat.spans[0]!.span_id;
+    const bound = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      mode: "select", max_observation_steps: 4, contract: { objective: { kind: "exact_count" } }
+    }), { queryText: "How many units?" });
+    const observations = Array.from({ length: 30 }, (_, i) => mustAdmitObs(cat, `obs-m-${i}`, spanId, {
+      task_revision: bound.contract.task_revision,
+      canonical_key: `key-${i}`,
+      bindings: { holder: i % 2 === 0 ? "alice" : "bob", item_class: `item-${i}` },
+      measure: { kind: "extensive", value: i + 1, unit: "units", state_key: "total" }
+    }));
+    const meter = new SourceSemanticResourceLedger({ work_units: 120, memory_bytes: 1_000_000 });
+    const res = planBridgePreflightWithBudget({ ...bound, observations }, { maxQueries: 8, meter });
+    expect(res.exhausted).toBe(true);
+    expect(res.work_units_spent).toBeLessThanOrEqual(120);
+
+    const synthMeter = new SourceSemanticResourceLedger({ work_units: 150, memory_bytes: 1_000_000 });
+    expect(() => reduceTaskEvidence({
+      contract: { ...bound.contract, identity_sort: { kind: "holder_item_class", holders: ["alice", "bob"] } },
+      observations,
+      meter: synthMeter
+    })).toThrow(SourceSemanticResourceExhausted);
+    expect(synthMeter.spentWork).toBeLessThanOrEqual(150);
   });
 });

@@ -145,7 +145,7 @@ function reduceExactGuardModel(
     if (outcome !== null) outcomes.push(outcome);
   }
   if (outcomes.length === 0) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(allConflicts));
-  return assembleFinalReduction(contract, outcomes, guardModel, true, scope, assumptions, dedupeConflicts(allConflicts), unreadSpanCount, unopenedClueCount, true, visible, exposures);
+  return assembleFinalReduction(contract, outcomes, guardModel, true, scope, assumptions, dedupeConflicts(allConflicts), unreadSpanCount, unopenedClueCount, true, visible, exposures, meter);
 }
 
 function reduceConservativeGuardModel(
@@ -168,7 +168,7 @@ function reduceConservativeGuardModel(
   if (guardModel.constraintSatisfiability === "proven_satisfiable" && guardModel.forcedLiterals.size === guardModel.variables.length) {
     const exact = evaluateExactWorld(visible.observations, mustEq, mustDiff, contract, { kind: "exact", assignment: guardModel.forcedLiterals }, conflicts, meter);
     if (exact === null) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
-    return assembleFinalReduction(contract, [exact], guardModel, true, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, true, visible, exposures);
+    return assembleFinalReduction(contract, [exact], guardModel, true, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, true, visible, exposures, meter);
   }
 
   const ctx: WorldEvalContext = { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
@@ -189,7 +189,7 @@ function reduceConservativeGuardModel(
     !outcome.residual.ambiguous_or_undated_temporal_ids.length && !outcome.residual.unknown_realization_ids.length &&
     visible.observations.every((o) => evaluateSingleObservationQualification(o, contract, ctx) !== "unknown");
   const canCertifyMode = guardModel.constraintSatisfiability === "proven_satisfiable" && zeroUnknownEdges && zeroUnknownObs;
-  return assembleFinalReduction(contract, [outcome], guardModel, canCertifyMode, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, false, visible, exposures);
+  return assembleFinalReduction(contract, [outcome], guardModel, canCertifyMode, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, false, visible, exposures, meter);
 }
 
 function evaluateExactWorld(
@@ -381,7 +381,8 @@ function assembleFinalReduction(
   unopenedClueCount: number,
   exactFeasible: boolean,
   visible: VisibleSubset,
-  exposures: readonly SourceExposureDescriptor[]
+  exposures: readonly SourceExposureDescriptor[],
+  meter?: SourceSemanticResourceLedger
 ): ReductionWithGrounding {
   const minCount = Math.min(...outcomes.map((o) => o.min));
   const maxCount = Math.max(...outcomes.map((o) => o.max));
@@ -420,7 +421,8 @@ function assembleFinalReduction(
     qualification_residual: residual,
     ...assembleEvidenceSynthesis({
       contract, ...visible, exposures, guardModel, semanticStatus, scopeStatus: finalScopeStatus,
-      observedCountBounds: { min: minCount, max: maxCount }
+      observedCountBounds: { min: minCount, max: maxCount },
+      ...(meter === undefined ? {} : { meter })
     }),
     conflicts
   };

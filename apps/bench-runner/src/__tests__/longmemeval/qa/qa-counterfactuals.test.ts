@@ -27,7 +27,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       new Set(),
       "2023-07-20T15:00:00.000Z"
     );
-    expect(histPlan.objective).toEqual({ kind: "latest", as_of_iso: "2023-07-05T23:59:59.999Z" });
+    expect(histPlan.objective).toEqual({ kind: "open_qa", as_of_iso: "2023-07-05T23:59:59.999Z" });
     expect(histPlan.queryCoordinates?.question_time?.intervals).toEqual([{ start: "2023-07-02", end: "2023-07-08" }]);
     expect(histPlan.temporalRequirement).toEqual({ kind: "any" });
 
@@ -343,5 +343,35 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     );
     expect(plan.objective).toEqual({ kind: "exact_count", as_of_iso: "2023-06-01T23:59:59.999Z" });
     expect(plan.temporalRequirement).toEqual({ kind: "any" });
+
+    const openQaOverride = parseNavigationPlan(
+      JSON.stringify({
+        objective_kind: "open_qa",
+        as_of_date: "2023-07-12",
+        qualifying_time_intervals: [],
+        question_time_intervals: [],
+        bridge_queries: [],
+        directory_labels: []
+      }),
+      "What did Ada say about the budget as of July 5, 2023?",
+      new Set(),
+      "2023-07-20T00:00:00.000Z"
+    );
+    expect(openQaOverride.objective).toEqual({ kind: "open_qa", as_of_iso: "2023-07-05T23:59:59.999Z" });
+
+    const latestOverride = parseNavigationPlan(
+      JSON.stringify({
+        objective_kind: "latest",
+        as_of_date: "2023-07-12",
+        qualifying_time_intervals: [],
+        question_time_intervals: [],
+        bridge_queries: [],
+        directory_labels: []
+      }),
+      "Where did Ada live as of July 5, 2023?",
+      new Set(),
+      "2023-07-20T00:00:00.000Z"
+    );
+    expect(latestOverride.objective).toEqual({ kind: "latest", as_of_iso: "2023-07-05T23:59:59.999Z" });
   });
 });

@@ -355,14 +355,9 @@ function evaluateComponentDimensions(
   const subjectAgg = aggregateComponentDimension(perObs.map((d) => d.subject));
   const categoryAgg = aggregateComponentDimension(perObs.map((d) => d.category));
   const realizationAgg = combineComponentRealization(group, perObs.map((d) => d.realization));
-  const combinedTemporal = combineComponentTemporalStatuses(
-    group,
-    group.map((o) => evaluateTemporalReading(o.temporal_reading, contract.temporal_requirement))
-  );
+  const combinedTemporal = combineComponentTemporalStatuses(group, group.map((o) => evaluateObservationTemporalStatus(o, contract)));
   const temporalTruth: ThreeValuedTruth =
-    contract.temporal_requirement.kind === "any" ? "true"
-      : combinedTemporal === "within_window" ? "true"
-        : combinedTemporal === "outside_window" ? "false" : "unknown";
+    combinedTemporal === "within_window" ? "true" : combinedTemporal === "outside_window" ? "false" : "unknown";
 
   const hasQualifierConflict =
     subjectAgg === "conflict" || categoryAgg === "conflict" || realizationAgg === "conflict" || combinedTemporal === "conflict";
@@ -425,19 +420,24 @@ export function evaluateSingleObservationDimensions(
   }
   const category: ThreeValuedTruth = revisionMatches ? evalTruth(obs.category_match) : "unknown";
   const realization = resolveRealizationTruth(obs, new Set(contract.allowed_realization_states), evalGuardExpr);
-  const tempStatus = evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement);
-  let temporal: ThreeValuedTruth =
-    contract.temporal_requirement.kind === "any" ? "true"
-      : tempStatus === "within_window" ? "true"
-        : tempStatus === "outside_window" ? "false" : "unknown";
-  if (contract.objective.as_of_iso !== undefined) {
-    const cutoff = contract.objective.as_of_iso;
-    if (startsAfterLatestAsOf(obs, cutoff)) temporal = "false";
-    else if (obs.temporal_reading.kind === "interval" && (compareObservationInstants(obs.temporal_reading.end_iso, cutoff) ?? 0) > 0 && temporal === "true") {
-      temporal = "unknown";
-    }
-  }
+  const tempStatus = evaluateObservationTemporalStatus(obs, contract);
+  const temporal: ThreeValuedTruth =
+    tempStatus === "within_window" ? "true" : tempStatus === "outside_window" ? "false" : "unknown";
   return { subject, category, realization, temporal };
+}
+
+function evaluateObservationTemporalStatus(obs: GroundedObservation, contract: TaskContract): TemporalWindowStatus {
+  const status: TemporalWindowStatus = contract.temporal_requirement.kind === "any"
+    ? "within_window"
+    : evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement);
+  const cutoff = contract.objective.as_of_iso;
+  if (cutoff === undefined) return status;
+  if (startsAfterLatestAsOf(obs, cutoff)) return "outside_window";
+  if (resolveEffectiveObservationInstant(obs) === undefined) return status === "outside_window" ? "outside_window" : "undated";
+  if (obs.temporal_reading.kind === "interval" && (compareObservationInstants(obs.temporal_reading.end_iso, cutoff) ?? 0) > 0) {
+    return status === "outside_window" ? "outside_window" : "ambiguous_overlap";
+  }
+  return status;
 }
 
 function startsAfterLatestAsOf(obs: GroundedObservation, asOfIso: string): boolean {

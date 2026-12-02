@@ -1,6 +1,7 @@
 import {
   canonicalJson, type AuthoritativeEvidenceSynthesis, type GroundedDifferenceEdge,
-  type GroundedEqualityEdge, type GroundedObservation, type ObservationIdentitySort
+  type GroundedEqualityEdge, type GroundedObservation, type ObservationIdentitySort,
+  type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import type { ThreeValuedTruth } from "./guard-model.js";
 import { normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
@@ -249,7 +250,13 @@ export function buildMayCoalesceChecker(params: Readonly<{
   mustPairs: readonly (readonly [string, string])[];
   mayEqEdges: readonly GroundedEqualityEdge[];
   diffEdges: readonly GroundedDifferenceEdge[];
+  meter?: SourceSemanticResourceLedger;
 }>): Readonly<{ mustRootOf: (id: string) => string; mayCoalesceRoots: (rA: string, rB: string) => boolean }> {
+  params.meter?.charge(
+    1 + params.observationIds.length + params.mustPairs.length + params.mayEqEdges.length + params.diffEdges.length,
+    64 + params.observationIds.length * 24,
+    "may-coalesce graph"
+  );
   const mustUf = buildPairUnionFind(params.observationIds, params.mustPairs);
   const mustDistinct = new Map<string, Set<string>>();
   for (const d of params.diffEdges) {
@@ -262,24 +269,77 @@ export function buildMayCoalesceChecker(params: Readonly<{
     const rb = mustUf.find(e.right_observation_id);
     if (ra !== rb && !isMustDistinct(ra, rb)) addSymmetricPair(mayAdj, ra, rb);
   }
+  const compIdByRoot = new Map<string, number>();
+  let nextCompId = 0;
+  for (const root of mayAdj.keys()) {
+    if (compIdByRoot.has(root)) continue;
+    const compId = nextCompId++;
+    const queue = [root];
+    compIdByRoot.set(root, compId);
+    for (let head = 0; head < queue.length; head += 1) {
+      for (const neighbor of mayAdj.get(queue[head]!) ?? []) {
+        if (!compIdByRoot.has(neighbor)) {
+          compIdByRoot.set(neighbor, compId);
+          queue.push(neighbor);
+        }
+      }
+    }
+  }
+  const compHasInternalDiff = new Set<number>();
+  for (const [u, neighbors] of mustDistinct) {
+    const cu = compIdByRoot.get(u);
+    if (cu === undefined) continue;
+    for (const v of neighbors) {
+      if (compIdByRoot.get(v) === cu) {
+        compHasInternalDiff.add(cu);
+        break;
+      }
+    }
+  }
   const mayCoalesceRoots = (rStart: string, rTarget: string): boolean => {
     if (rStart === rTarget) return true;
     if (isMustDistinct(rStart, rTarget)) return false;
-    const visited = new Set<string>([rStart]);
-    const queue: string[] = [rStart];
-    for (let head = 0; head < queue.length; head += 1) {
-      const cur = queue[head]!;
-      const neighbors = mayAdj.get(cur);
-      if (neighbors === undefined) continue;
-      for (const next of neighbors) {
-        if (visited.has(next)) continue;
-        if (isMustDistinct(next, rStart) || isMustDistinct(next, rTarget)) continue;
-        if (next === rTarget) return true;
-        visited.add(next);
-        queue.push(next);
-      }
+    const cStart = compIdByRoot.get(rStart);
+    const cTarget = compIdByRoot.get(rTarget);
+    if (cStart === undefined || cStart !== cTarget) return false;
+    if (!compHasInternalDiff.has(cStart)) {
+      params.meter?.charge(1, 0, "may-coalesce check");
+      return true;
     }
-    return false;
+    const canReachTargetAvoiding = (from: string, pathSet: ReadonlySet<string>, pathArr: readonly string[]): boolean => {
+      params.meter?.charge(1, 0, "may-coalesce check");
+      const visited = new Set<string>([from]);
+      const queue = [from];
+      for (let head = 0; head < queue.length; head += 1) {
+        for (const next of mayAdj.get(queue[head]!) ?? []) {
+          if (visited.has(next) || pathSet.has(next)) continue;
+          if (!pathArr.every((p) => !isMustDistinct(next, p))) continue;
+          if (next === rTarget) return true;
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+      return false;
+    };
+    let states = 0;
+    const MAX_STATES = 2048;
+    const search = (cur: string, pathSet: Set<string>, pathArr: string[]): boolean => {
+      params.meter?.charge(1, 0, "may-coalesce path step");
+      states += 1;
+      if (states > MAX_STATES) return true;
+      for (const next of mayAdj.get(cur) ?? []) {
+        if (pathSet.has(next)) continue;
+        if (!pathArr.every((prev) => !isMustDistinct(next, prev))) continue;
+        if (next === rTarget) return true;
+        pathSet.add(next);
+        pathArr.push(next);
+        if (canReachTargetAvoiding(next, pathSet, pathArr) && search(next, pathSet, pathArr)) return true;
+        pathArr.pop();
+        pathSet.delete(next);
+      }
+      return false;
+    };
+    return search(rStart, new Set([rStart]), [rStart]);
   };
   return { mustRootOf: mustUf.find, mayCoalesceRoots };
 }
