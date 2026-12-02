@@ -351,3 +351,4 @@ export {
   type BridgePreflightPlanResult
 } from "./recall/observation/bridge-preflight-queries.js";
 export { verifyFinalRecallDeliveryReceipt } from "./recall/runtime/task-evidence-observation-loop.js";
+export { createRecallVerificationMeter } from "./recall/runtime/task-evidence-loop-verify.js";

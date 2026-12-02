@@ -40,6 +40,11 @@ export class RecallEnvelopeFraming {
     return this.bytes;
   }
 
+  /** Bound a materializing codec by its already measured JSON input. */
+  admitMaterialization(bytes: number, phase: string): void {
+    this.meter.charge(RecallEnvelopeFraming.workForBytes(bytes), bytes * 2, phase);
+  }
+
   private account(work: number): void {
     const required = this.work + work;
     const units = RecallEnvelopeFraming.workForBytes(Math.max(0, required - this.admittedWork));

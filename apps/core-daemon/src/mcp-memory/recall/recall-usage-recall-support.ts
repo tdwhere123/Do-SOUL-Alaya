@@ -241,10 +241,8 @@ export function prepareFinalPassageResponse(input: Readonly<{
       const passage = projectPassageRecallResponse(wire, baseProjectionOptions);
       const receipt = buildReceipt?.(passage, wire, baseProjectionOptions);
       if (receipt !== undefined && !receipt.within_wire_budget) return undefined;
-      const measuredEnvelope = receipt === undefined ? passage : { ...passage, task_delivery_receipt: receipt };
-      const jsonBytes = Buffer.byteLength(JSON.stringify(measuredEnvelope), "utf8");
-      const textBytes = Buffer.byteLength(renderPassageRecallText(measuredEnvelope), "utf8");
-      if (jsonBytes > maxEncodedBytes || textBytes > maxEncodedBytes) return undefined;
+      if (receipt === undefined && (Buffer.byteLength(JSON.stringify(passage), "utf8") > maxEncodedBytes
+        || Buffer.byteLength(renderPassageRecallText(passage), "utf8") > maxEncodedBytes)) return undefined;
       if (enrichment !== undefined) {
         const enrichRowCharge = passageEnrichmentRowCharge({
           enrichment,
@@ -293,10 +291,10 @@ export function prepareFinalPassageResponse(input: Readonly<{
       };
       const passageWithSpans = projectPassageRecallResponse(measured.wire, projectionOptions);
       const receiptWithSpans = buildReceipt?.(passageWithSpans, measured.wire, projectionOptions);
-      const envelopeWithSpans = receiptWithSpans === undefined ? passageWithSpans : { ...passageWithSpans, task_delivery_receipt: receiptWithSpans };
-      const jsonBytes = Buffer.byteLength(JSON.stringify(envelopeWithSpans), "utf8");
-      const textBytes = Buffer.byteLength(renderPassageRecallText(envelopeWithSpans), "utf8");
-      if ((receiptWithSpans !== undefined && !receiptWithSpans.within_wire_budget) || jsonBytes > maxEncodedBytes || textBytes > maxEncodedBytes) {
+      const spansFit = receiptWithSpans?.within_wire_budget ?? (
+        Buffer.byteLength(JSON.stringify(passageWithSpans), "utf8") <= maxEncodedBytes
+        && Buffer.byteLength(renderPassageRecallText(passageWithSpans), "utf8") <= maxEncodedBytes);
+      if (!spansFit) {
         throw new AlayaError("VALIDATION", "Requested issued_spans exceed max_encoded_bytes for the selected recall passage; omit include_issued_spans or reduce max_results");
       }
       return {
@@ -329,12 +327,12 @@ export function prepareFinalStandardResponse(input: Readonly<{
     if (buildReceipt !== undefined) {
       const baseReceipt = buildReceipt(basePayload, baseWire);
       const baseEnvelope = { ...basePayload, task_delivery_receipt: baseReceipt };
-      if (!baseReceipt.within_wire_budget || Buffer.byteLength(JSON.stringify(baseEnvelope), "utf8") > maxEncodedBytes) continue;
+      if (!baseReceipt.within_wire_budget) continue;
       if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: baseEnvelope };
       const wireWithSpans = attachWireIssuedSpans(baseWire, workspaceId);
       const receiptWithSpans = buildReceipt(wireWithSpans, wireWithSpans);
       const envelopeWithSpans = { ...wireWithSpans, task_delivery_receipt: receiptWithSpans };
-      if (!receiptWithSpans.within_wire_budget || Buffer.byteLength(JSON.stringify(envelopeWithSpans), "utf8") > maxEncodedBytes) {
+      if (!receiptWithSpans.within_wire_budget) {
         throw new AlayaError("VALIDATION", "Requested issued_spans exceed max_encoded_bytes for the selected recall page; omit include_issued_spans or reduce max_results");
       }
       return { wire: wireWithSpans, envelope: envelopeWithSpans };

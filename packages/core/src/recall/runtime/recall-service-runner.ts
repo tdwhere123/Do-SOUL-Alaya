@@ -86,6 +86,7 @@ import {
 } from "./recall-consumer-compatibility.js";
 import { buildTaskDeliveryReceiptForExecution } from "./task-evidence-page-selection.js";
 import { runTaskEvidenceObservationLoop } from "./task-evidence-observation-loop.js";
+import { createRecallVerificationMeter } from "./task-evidence-loop-verify.js";
 import { sourceNominationCoordinates } from "./source-delivery-prefix.js";
 
 export type {
@@ -257,12 +258,16 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         ...(effectiveEnrichment === undefined ? {} : { passageEnrichment: effectiveEnrichment }) });
     };
     const settledDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
+    const actual = executionReceipt?.actual;
+    const priorVerificationWork = Math.max(executionReceipt?.task_delivery_receipt?.resource_vector.work_units_spent ?? 0,
+      Object.values(actual?.phases ?? {}).reduce((sum, phase) => sum + (phase?.budget_work ?? 0), 0));
+    const verificationMeter = createRecallVerificationMeter(governedRequest.budget, priorVerificationWork, actual?.retained_bytes_current);
     const buildFinalTaskReceipt = (deliveryId: string | undefined, dir: typeof memberIndex) =>
       buildTaskDeliveryReceiptForExecution({
         input: governedRequest, index: encoded.index, selectionIndex: index, priorReceipt: executionReceipt?.task_delivery_receipt,
         previews, metadata: sourceMetadata, governance,
         deliveryId, memberIndex: dir, passageEnrichment, continuityByLabel,
-        directoryAttributionByLabel, actual: executionReceipt?.actual,
+        directoryAttributionByLabel, actual, authoritativeBudgetWork: priorVerificationWork, verificationMeter,
         requestDigest: executionReceipt?.task_delivery_receipt?.request_digest ?? recallDeliveryIdentity(governedRequest).request_digest,
         programKind: governedRequest.enumeration_policy ?? "native_query",
         ...(executionReceipt?.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: executionReceipt.verified_scope_certificate }),
@@ -274,6 +279,12 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       if (finalTaskReceipt !== undefined && !finalTaskReceipt.within_wire_budget && memberIndex !== undefined) {
         memberIndex = undefined;
         finalTaskReceipt = buildFinalTaskReceipt(settledDeliveryId, undefined);
+      }
+      if (actual !== undefined && verificationMeter.spentWork > 0) {
+        Object.assign(executionReceipt, { actual: {
+          ...actual, phases: { ...actual.phases, payload: { ...actual.phases.payload,
+            budget_work: (actual.phases.payload.budget_work ?? 0) + verificationMeter.spentWork } }
+        } });
       }
       if (finalTaskReceipt !== undefined && !finalTaskReceipt.within_wire_budget) {
         if (discard === undefined) discardPreparedIndexState(index);

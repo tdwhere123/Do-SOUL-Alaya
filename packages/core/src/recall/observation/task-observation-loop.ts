@@ -3,11 +3,9 @@ import {
   ObservationInstantStringSchema,
   QuestionTimeIntervalSchema,
   TASK_EVIDENCE_MAX_OBSERVATION_STEPS,
-  TaskDeliveryReceiptSchema,
   TaskTemporalRequirementSchema,
   canonicalJson,
   normalizeObservationInstantToUtc,
-  renderPassageRecallText,
   type CallerQueryCoordinates,
   type CallerTaskEvidenceRequest,
   type GroundedDifferenceEdge,
@@ -21,13 +19,9 @@ import {
   type RecallTaskEvidenceContext,
   type ScopeCertificate,
   type ScopeInventoryPin,
-  type SoulMemorySearchCompactResponse,
-  type SoulMemorySearchResponseWire,
-  type SoulRecallPassageResponse,
   type SourceExposureDescriptor,
   type SourceSemanticResourceLedger,
   type TaskContract,
-  type TaskDeliveryReceipt,
   type TaskObservationGap,
   type TaskTemporalRequirement
 } from "@do-soul/alaya-protocol";
@@ -52,6 +46,8 @@ import {
 import { estimateActionWorkReserve } from "./task-observation-session.js";
 import { tokenizeNeutral } from "./task-gap-routing.js";
 import { navigationActionIdentity, navigationSettlement } from "./task-navigation-settlement.js";
+
+export { reconcileAttachedReceiptWireBudget } from "./delivery-receipt-framing.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
@@ -368,59 +364,4 @@ function allManifestPinsFullyCovered(
     }
   }
   return true;
-}
-
-function trimNextActionsToBudget(
-  payload: Record<string, unknown>,
-  receipt: TaskDeliveryReceipt,
-  maxEncodedBytes: number
-): TaskDeliveryReceipt {
-  const actions = receipt.next_actions;
-  if (actions === undefined || actions.length === 0) return receipt;
-  for (let len = actions.length - 1; len >= 0; len -= 1) {
-    const { next_actions: _prev, receipt_digest: _old, ...rest } = receipt;
-    const body = len > 0 ? { ...rest, next_actions: actions.slice(0, len) } : rest;
-    const trial = TaskDeliveryReceiptSchema.parse({ ...body, receipt_digest: fieldContractSha256(canonicalJson(body)) });
-    if (len === 0 || Buffer.byteLength(JSON.stringify({ ...payload, task_delivery_receipt: trial }), "utf8") <= maxEncodedBytes) {
-      return trial;
-    }
-  }
-  return receipt;
-}
-
-/** Converges wire_bytes, within_wire_budget, and receipt_digest over the final envelope with task_delivery_receipt attached. */
-export function reconcileAttachedReceiptWireBudget(
-  payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse | Record<string, unknown>,
-  baseReceipt: TaskDeliveryReceipt,
-  maxEncodedBytes: number
-): TaskDeliveryReceipt {
-  const isPassage = "response_view" in payload && payload.response_view === "passage";
-  const rowsWithinBudget = baseReceipt.within_wire_budget;
-  let receipt = baseReceipt;
-  for (let pass = 0; pass < 8; pass += 1) {
-    let finalEnvelope = { ...payload, task_delivery_receipt: receipt };
-    let actualJsonBytes = Buffer.byteLength(JSON.stringify(finalEnvelope), "utf8");
-    if (actualJsonBytes > maxEncodedBytes && receipt.next_actions !== undefined && receipt.next_actions.length > 0) {
-      receipt = trimNextActionsToBudget(payload, receipt, maxEncodedBytes);
-      finalEnvelope = { ...payload, task_delivery_receipt: receipt };
-      actualJsonBytes = Buffer.byteLength(JSON.stringify(finalEnvelope), "utf8");
-    }
-    const textFits = !isPassage
-      || Buffer.byteLength(renderPassageRecallText(finalEnvelope as SoulRecallPassageResponse), "utf8") <= maxEncodedBytes;
-    const nextWithinBudget = rowsWithinBudget && actualJsonBytes <= maxEncodedBytes && textFits;
-    if (pass > 0 && receipt.resource_vector.wire_bytes === actualJsonBytes && receipt.within_wire_budget === nextWithinBudget) {
-      return receipt;
-    }
-    const { receipt_digest: _oldDigest, ...body } = receipt;
-    const updated = {
-      ...body,
-      within_wire_budget: nextWithinBudget,
-      resource_vector: { ...body.resource_vector, wire_bytes: actualJsonBytes }
-    };
-    receipt = TaskDeliveryReceiptSchema.parse({
-      ...updated,
-      receipt_digest: fieldContractSha256(canonicalJson(updated))
-    });
-  }
-  return receipt;
 }

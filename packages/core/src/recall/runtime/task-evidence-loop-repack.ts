@@ -59,7 +59,7 @@ type RepackWithAcquiredParams = Readonly<{
   nonSourceEntries: readonly IndexEntry[]; cost: RequestCostLedger;
   finalizationReserve: number; manifestPins?: readonly ScopeInventoryPin[];
   addedRootIds: readonly string[]; newlyCoveredBytes: number; trialAcquiredRootIds: ReadonlySet<string>;
-  fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], extraWorkOverride?: number) => boolean;
+  fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], meter: SourceSemanticResourceLedger) => boolean;
 }>;
 
 /** Verifies encoded wire rows preserve every planned source entry without omission or span truncation. */
@@ -214,13 +214,7 @@ function runRepackSelection(params: Readonly<{
         if (slot !== undefined) selectedSlots.set(c.root_id, slot);
       }
       const trial = assemble(selectedRoots, selectedSlots);
-      const verifyWork = Math.max(1, selectedRoots.length + 1);
-      if (repackMeter.work < verifyWork) {
-        if (repackMeter.work > 0) repackMeter.charge(repackMeter.work, 0, "repack fit_pack exhausted");
-        return false;
-      }
-      repackMeter.charge(verifyWork, 0, "repack fit_pack receipt verification");
-      try { return fitCandidate(trial, selectedRoots); }
+      try { return fitCandidate(trial, selectedRoots, repackMeter); }
       catch { return false; }
     },
     meter: repackMeter
@@ -310,7 +304,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
         fallbackMeter.charge(verifyWork, 0, "repack fallback receipt verification");
         syncFallbackWork();
         let fits = false;
-        try { fits = fitCandidate(trial, trialRoots, 0); } catch { fits = false; }
+        try { fits = fitCandidate(trial, trialRoots, fallbackMeter); } catch { fits = false; }
         if (fits) {
           const lowerBoundL = Math.max(0, Math.trunc(scalarUtility(trialScore, taskContext)));
           const upperBoundU = Math.max(lowerBoundL, Math.trunc(selection?.anytime_bounds?.upper_bound_U ?? computeFallbackInterruptedUb(trialCands, maxSourceSlots, taskContext)));
