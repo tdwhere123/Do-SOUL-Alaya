@@ -111,7 +111,7 @@ export function isRound1ReceiptSettled(receipt: ParsedTaskDeliveryReceipt): bool
     receipt.nextActions.length === 0;
 }
 
-/** A pinned action omits root_kind. Use a public handle for the same physical pin, including one delivered by an earlier read. */
+/** A pin omits root_kind. A matching handle or an issued slot preserves a capsule's address. */
 export function receiptPointerArgs(read: ReceiptPointerRead, responses: readonly unknown[], workspaceId?: string): Record<string, unknown> | undefined {
   const { target } = read, window = { ...read.window, byte_budget: 24_576 };
   if (target.kind === "delivery_slot") return { delivery_id: target.delivery_id, label: target.label, ...window };
@@ -126,10 +126,11 @@ export function receiptPointerArgs(read: ReceiptPointerRead, responses: readonly
       if (handle !== undefined && versionedPinKey(handle, ws) === key) return { source_target: handle, ...window };
     }
   }
+  if (target.delivery_id !== undefined && RecallLabelSchema.safeParse(target.label).success) {
+    return { delivery_id: target.delivery_id, label: target.label, ...window };
+  }
   const handle = parseCleanSourceTarget({ ...target, root_kind: "source_record" });
-  if (handle !== undefined) return { source_target: handle, ...window };
-  return target.delivery_id !== undefined && RecallLabelSchema.safeParse(target.label).success
-    ? { delivery_id: target.delivery_id, label: target.label, ...window } : undefined;
+  return handle === undefined ? undefined : { source_target: handle, ...window };
 }
 
 /** Dispatches Core's ordered actions only. A residual describes missing evidence and may have no routable target. */

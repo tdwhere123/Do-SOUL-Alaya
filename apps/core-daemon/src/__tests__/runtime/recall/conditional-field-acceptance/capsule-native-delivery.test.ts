@@ -98,6 +98,12 @@ describe("standalone capsule delivery through built worker and MCP usage", () =>
       span: { content_start: 0, content_end: Buffer.byteLength(text), retained_extent: extent, original_complete: false } });
     expect(delivered.results[0]?.content_preview).toBe(text);
     expect(delivered.results[0]?.object_id).toBeUndefined();
+    const start = Buffer.byteLength("needle 😀 ");
+    const opened = await live.handler.call({ toolName: "soul.open_pointer", arguments: {
+      delivery_id: delivered.delivery_id, label: "R01", start_offset: start, byte_budget: 64, response_view: "passage"
+    }, context });
+    expect(opened).toMatchObject({ ok: true, output: { item: { kind: "source_passage",
+      fragments: [{ start_byte: start, text: "original" }] } } });
     const persisted = await new SqliteTrustStateRepo(slice.database).findDeliveryById(delivered.delivery_id!);
     expect(persisted?.delivered_objects).toContainEqual({ object_kind: "source_evidence", target });
     expect((await recall(live.handler, "project")).results).toEqual([]);
