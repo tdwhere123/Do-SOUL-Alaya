@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { type StagedWarningArray } from "../governance/staged-warning.js";
+import type { SourceSemanticResourceLedger } from "../garden/source-semantic-resources.js";
 import { indexEntryCacheKey, type IndexEntry } from "../recall/conditional-field/index-view.js";
 import {
   stableCanonicalStringify,
@@ -24,7 +25,7 @@ import {
 } from "./mcp-memory-search-types.js";
 import { type SoulOpenPointerResponse } from "./mcp-open-pointer-types.js";
 import {
-  SoulOpenPointerPassageResponseSchema, SoulRecallPassageResponseSchema,
+  PassageFragmentSchema, SoulOpenPointerPassageResponseSchema, SoulRecallPassageResponseSchema,
   type PassageByteInterval, type PassageContinuity, type PassageCoverage, type PassageDependencyExposure,
   type PassageDirectoryAttribution, type PassageFragment, type PassageGovernedItem,
   type PassageItem, type PassageProductUpdate, type PassageSharedQualifiers, type PassageSourceDisclosure,
@@ -52,7 +53,8 @@ type PassageItemEnrichment = Readonly<{
 
 export type FragmentSpanIssuer = (
   fragment: Readonly<{ start_byte: number; end_byte: number; text: string }>,
-  sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>
+  sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>,
+  meter?: SourceSemanticResourceLedger
 ) => readonly PublicIssuedSpan[];
 
 export type ProjectPassageRecallOptions = Readonly<{
@@ -77,8 +79,14 @@ export type ProjectPassageOpenPointerOptions =
 /** Lossless reading projection of a full `soul.recall` wire response into `passage` view. */
 export function projectPassageRecallResponse(
   wire: SoulMemorySearchResponseWire,
-  options?: ProjectPassageRecallOptions
+  options?: ProjectPassageRecallOptions,
+  issuedSpanBase?: SoulRecallPassageResponse
 ): SoulRecallPassageResponse {
+  if (issuedSpanBase !== undefined) return projectRecallPassageIssuedSpans(wire, issuedSpanBase, options?.issueFragmentSpans);
+  return SoulRecallPassageResponseSchema.parse(buildRecallPassageProjection(wire, options));
+}
+
+function buildRecallPassageProjection(wire: SoulMemorySearchResponseWire, options?: ProjectPassageRecallOptions) {
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
   const indexLookup = buildIndexEntryLookup(wire.index?.entries);
   const decodedDisclosures = decodeRowDisclosures(wire.results);
@@ -87,7 +95,7 @@ export function projectPassageRecallResponse(
     projectRecallPassageItem(row, decodedDisclosures[offset], consumeMatchingIndexEntry(row, indexLookup), offset + 1, options)
   );
   const { shared_qualifiers, items } = hoistSharedQualifiers(rawItems);
-  return SoulRecallPassageResponseSchema.parse({
+  return {
     response_view: "passage",
     passage_version: 1,
     passage_kind: "page",
@@ -129,7 +137,31 @@ export function projectPassageRecallResponse(
       })
     }),
     ...(wire.task_delivery_receipt === undefined ? {} : { task_delivery_receipt: wire.task_delivery_receipt })
+  };
+}
+
+/** Add spans to the base already projected from this wire and the same options. */
+function projectRecallPassageIssuedSpans(
+  wire: SoulMemorySearchResponseWire,
+  base: SoulRecallPassageResponse,
+  issue: FragmentSpanIssuer | undefined
+): SoulRecallPassageResponse {
+  if (issue === undefined) return base;
+  if (base.delivery_id !== wire.delivery_id || base.items.length !== wire.results.length) {
+    throw new TypeError("Issued spans must be projected onto the base recall page");
+  }
+  const items = base.items.map((item, offset) => {
+    const target = wire.results[offset]?.target;
+    if (item.kind !== "source_passage" || target?.kind !== "source_evidence" || item.fragments.length === 0) return item;
+    const { root_id, source_version, content_digest } = target;
+    const pin = { root_id, source_version, content_digest };
+    const fragments = item.fragments.map((fragment) => {
+      const issued = withIssuedFragmentSpans(fragment, pin, issue);
+      return issued === fragment ? fragment : PassageFragmentSchema.parse(issued);
+    });
+    return Object.freeze({ ...item, fragments: Object.freeze(fragments) });
   });
+  return Object.freeze({ ...base, items: Object.freeze(items) });
 }
 
 /** Lossless reading projection of a `soul.open_pointer` response into `passage` view. */
@@ -439,10 +471,7 @@ function deriveCoverageAndFragments(input: Readonly<{
   );
   const fragments = input.issueFragmentSpans === undefined || input.sourcePin === undefined
     ? rawFragments
-    : rawFragments.map((frag) => {
-        const issued = input.issueFragmentSpans!({ start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text }, input.sourcePin);
-        return issued.length === 0 ? frag : { ...frag, issued_spans: issued };
-      });
+    : rawFragments.map((fragment) => withIssuedFragmentSpans(fragment, input.sourcePin!, input.issueFragmentSpans!));
   const completeFragmentEnds = new Set<number>();
   if (input.extraFragments !== undefined) {
     for (const extra of input.extraFragments) {
@@ -488,6 +517,13 @@ function deriveCoverageAndFragments(input: Readonly<{
       original_fidelity: fidelity
     }
   };
+}
+
+function withIssuedFragmentSpans(
+  fragment: PassageFragment, pin: NonNullable<Parameters<FragmentSpanIssuer>[1]>, issue: FragmentSpanIssuer
+): PassageFragment {
+  const issued = issue({ start_byte: fragment.start_byte, end_byte: fragment.end_byte, text: fragment.text }, pin);
+  return issued.length === 0 ? fragment : { ...fragment, issued_spans: issued };
 }
 
 function hoistSharedQualifiers(items: readonly PassageItem[]): {

@@ -16,6 +16,7 @@ import {
 import { assertSpanInContent, isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { CoreError } from "../../shared/errors.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
+import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { emitStructuralSpans, trimCodeUnitRange } from "./structural-span-segmentation.js";
 
@@ -32,9 +33,13 @@ export type SpanCatalogOptions = Readonly<{
 export function computeExposureSlicePin(
   exposure: Pick<SourceExposureDescriptor, "workspace_id" | "root_id" | "source_version" | "content_digest" | "start_byte" | "end_byte">
 ): string {
-  return fieldContractSha256(
-    canonicalJson(["public-slice-v1", exposure.workspace_id, exposure.root_id, exposure.source_version, exposure.content_digest, exposure.start_byte, exposure.end_byte])
-  ).slice(0, 16);
+  return fieldContractSha256(canonicalJson(exposureSlicePinInput(exposure))).slice(0, 16);
+}
+
+function exposureSlicePinInput(
+  exposure: Parameters<typeof computeExposureSlicePin>[0]
+): readonly (string | number)[] {
+  return ["public-slice-v1", exposure.workspace_id, exposure.root_id, exposure.source_version, exposure.content_digest, exposure.start_byte, exposure.end_byte];
 }
 
 /** Extracts the 16-hex slice pin from a server-issued public `span_id`, or `undefined` if unpinned/malformed. */
@@ -78,73 +83,108 @@ export function issueHostSpanCatalog(
   options?: SpanCatalogOptions,
   meter?: SourceSemanticResourceLedger
 ): HostSpanCatalog {
+  return buildHostSpanCatalog(exposureInput, options, meter);
+}
+
+function buildHostSpanCatalog(
+  exposureInput: SourceExposureDescriptor, options?: SpanCatalogOptions, meter?: SourceSemanticResourceLedger,
+  publicBudget?: Readonly<{ meter: SourceSemanticResourceLedger; byteLength: number }>
+): HostSpanCatalog {
+  // Quote all ranges before materializing the exposure buffer or any catalog row.
+  const planned = publicBudget === undefined ? undefined
+    : spanRanges(exposureInput.text, publicBudget.byteLength, options, publicBudget.meter);
   const parsed = SourceExposureDescriptorSchema.parse(exposureInput);
   const exposure: SourceExposureDescriptor = parsed;
   meter?.retain(exposure, "host span catalog exposure");
   const bytes = Buffer.from(exposure.text, "utf8");
-  const byRange = new Map<string, IssuedSpanEntry>();
-
-  const addByteRange = (relStart: number, relEnd: number, kind: IssuedSpanKind): void => {
-    if (relEnd <= relStart || relStart < 0 || relEnd > bytes.length) return;
+  const ranges = planned ?? spanRanges(exposure.text, bytes.length, options);
+  const prefix = options?.pin_span_ids === true ? `sp_${computeExposureSlicePin(exposure)}_S` : "S";
+  const spans = ranges.map(({ relStart, relEnd, kind }, index): IssuedSpanEntry => {
     if (!isUtf8Boundary(bytes, relStart) || !isUtf8Boundary(bytes, relEnd)) {
       throw new CoreError("VALIDATION", `sub-span [${relStart}, ${relEnd}) does not align to UTF-8 boundaries`);
     }
-    const key = `${relStart}:${relEnd}`;
-    const existing = byRange.get(key);
-    if (existing !== undefined && KIND_PRIORITY[existing.kind] <= KIND_PRIORITY[kind]) return;
-    byRange.set(key, {
-      span_id: "S0",
-      workspace_id: exposure.workspace_id,
-      root_id: exposure.root_id,
-      source_version: exposure.source_version,
-      content_digest: exposure.content_digest,
-      rel_start: relStart,
-      rel_end: relEnd,
-      abs_start: exposure.start_byte + relStart,
-      abs_end: exposure.start_byte + relEnd,
-      kind,
-      text: bytes.subarray(relStart, relEnd).toString("utf8")
-    });
-  };
-
-  const addCodeUnitRange = (startUnit: number, endUnit: number, kind: IssuedSpanKind): void => {
-    const trimmed = trimCodeUnitRange(exposure.text, startUnit, endUnit);
-    if (trimmed === null) return;
-    addByteRange(
-      Buffer.byteLength(exposure.text.slice(0, trimmed.start), "utf8"),
-      Buffer.byteLength(exposure.text.slice(0, trimmed.end), "utf8"),
-      kind
-    );
-  };
-
-  addByteRange(0, bytes.length, "exposure");
-  emitStructuralSpans(exposure.text, addCodeUnitRange);
-  for (const custom of options?.requested_subspans ?? []) {
-    const checked = assertSpanInContent(exposure.text, { start_offset: custom.rel_start, end_offset: custom.rel_end, purpose: "proposed_subspan" });
-    addByteRange(checked.start_offset, checked.end_offset, custom.kind ?? "clause");
-  }
-
-  const prefix = options?.pin_span_ids === true ? `sp_${computeExposureSlicePin(exposure)}_S` : "S";
-  const spans = [...byRange.values()]
-    .sort((left, right) => left.rel_start - left.rel_start || left.rel_end - right.rel_end)
-    .map((span, index) => ({ ...span, span_id: `${prefix}${index + 1}` }));
+    return {
+      span_id: `${prefix}${index + 1}`,
+      workspace_id: exposure.workspace_id, root_id: exposure.root_id, source_version: exposure.source_version,
+      content_digest: exposure.content_digest, rel_start: relStart, rel_end: relEnd,
+      abs_start: exposure.start_byte + relStart, abs_end: exposure.start_byte + relEnd,
+      kind, text: bytes.subarray(relStart, relEnd).toString("utf8")
+    };
+  });
   meter?.retain(spans, "host span catalog entries");
   const validated = deepFreeze(HostSpanCatalogSchema.parse({ exposure, spans }));
   verifiedCatalogs.add(validated);
   return validated;
 }
 
+function spanRanges(text: string, byteLength: number, options?: SpanCatalogOptions, meter?: SourceSemanticResourceLedger) {
+  const byRange = new Map<string, Readonly<{ relStart: number; relEnd: number; kind: IssuedSpanKind }>>();
+
+  const addByteRange = (relStart: number, relEnd: number, kind: IssuedSpanKind): void => {
+    if (relEnd <= relStart || relStart < 0 || relEnd > byteLength) return;
+
+    const key = `${relStart}:${relEnd}`;
+    const existing = byRange.get(key);
+    if (existing !== undefined && KIND_PRIORITY[existing.kind] <= KIND_PRIORITY[kind]) return;
+    const size = relEnd - relStart;
+    // The decoded string and temporary catalog, sorting and schema-copy entries coexist.
+    meter?.charge(1 + RecallEnvelopeFraming.workForBytes(size), 384 + size * 2, "issued span entry");
+    byRange.set(key, { relStart, relEnd, kind });
+  };
+
+  const addCodeUnitRange = (startUnit: number, endUnit: number, kind: IssuedSpanKind): void => {
+    meter?.charge(RecallEnvelopeFraming.workForBytes(endUnit - startUnit), 0, "issued span trimming");
+    const trimmed = trimCodeUnitRange(text, startUnit, endUnit);
+    if (trimmed === null) return;
+    meter?.charge(RecallEnvelopeFraming.workForBytes(trimmed.start + trimmed.end), 0, "issued span UTF-8 offsets");
+    addByteRange(
+      Buffer.byteLength(text.slice(0, trimmed.start), "utf8"),
+      Buffer.byteLength(text.slice(0, trimmed.end), "utf8"),
+      kind
+    );
+  };
+
+  addByteRange(0, byteLength, "exposure");
+  emitStructuralSpans(text, addCodeUnitRange);
+  for (const custom of options?.requested_subspans ?? []) {
+    const checked = assertSpanInContent(text, { start_offset: custom.rel_start, end_offset: custom.rel_end, purpose: "proposed_subspan" });
+    addByteRange(checked.start_offset, checked.end_offset, custom.kind ?? "clause");
+  }
+  meter?.charge(byRange.size * Math.ceil(Math.log2(Math.max(2, byRange.size))), 0, "issued span ordering");
+  return [...byRange.values()].sort((left, right) => left.relStart - right.relStart || left.relEnd - right.relEnd);
+}
+
 /** Issues host-grounded public span handles for a delivered UTF-8 slice via issueHostSpanCatalog. */
 export function issuePublicSpansForSlice(
-  input: Readonly<{ workspaceId: string; rootId: string; sourceVersion: string; contentDigest: string; startByte: number; endByte: number; text: string }>
+  input: Readonly<{ workspaceId: string; rootId: string; sourceVersion: string; contentDigest: string; startByte: number; endByte: number; text: string }>,
+  meter?: SourceSemanticResourceLedger
 ): readonly PublicIssuedSpan[] {
-  const catalog = issueHostSpanCatalog({
+  const exposure = {
     workspace_id: input.workspaceId, root_id: input.rootId, source_version: input.sourceVersion,
     content_digest: input.contentDigest, start_byte: input.startByte, end_byte: input.endByte, text: input.text
-  }, { pin_span_ids: true });
-  return catalog.spans.map((s) => ({
-    span_id: s.span_id, rel_start: s.rel_start, rel_end: s.rel_end, abs_start: s.abs_start, abs_end: s.abs_end, kind: s.kind, text: s.text
-  }));
+  };
+  const build = (publicBudget?: Readonly<{ meter: SourceSemanticResourceLedger; byteLength: number }>) => {
+    const catalog = buildHostSpanCatalog(exposure, { pin_span_ids: true }, undefined, publicBudget);
+    return catalog.spans.map((s) => ({
+      span_id: s.span_id, rel_start: s.rel_start, rel_end: s.rel_end, abs_start: s.abs_start, abs_end: s.abs_end, kind: s.kind, text: s.text
+    }));
+  };
+  if (meter === undefined) return build();
+  meter.charge(1 + RecallEnvelopeFraming.workForBytes(input.text.length), 0, "issued span UTF-8 length");
+  const byteLength = Buffer.byteLength(input.text, "utf8");
+  const pinBytes = new RecallEnvelopeFraming(meter).measure(exposureSlicePinInput(exposure));
+  // The scanner and the canonical hash run sequentially and can reuse the same scratch.
+  const scratch = 256 + byteLength + Math.max(input.text.length * 4, pinBytes * 2);
+  // The source buffer and the mandatory whole-exposure entry must both fit before encoding.
+  meter.reserve(0, scratch + 384 + byteLength * 2, "issued span catalog");
+  const availableBytes = meter.bytes;
+  meter.charge(RecallEnvelopeFraming.workForBytes(byteLength * 4 + pinBytes), scratch, "issued span catalog");
+  let spans: readonly PublicIssuedSpan[];
+  try { spans = build({ meter, byteLength }); }
+  finally { meter.bytes = availableBytes; }
+  // Retain just the emitted public rows while subsequent fragments are issued.
+  meter.charge(0, spans.reduce((sum, span) => sum + 128 + span.text.length * 2, 0), "issued span public rows");
+  return spans;
 }
 
 /** Finds an issued span in a host catalog matching exact text (or throws if absent). */

@@ -5,7 +5,10 @@ import {
   encodeIndexResults,
   encodeRecallPageResponse,
   frameEncodedIndex,
-  verifyFinalRecallDeliveryReceipt,
+  materializeRecallWire,
+  recallFramingInterruption,
+  recallPageResourceRefusal,
+  verifyFinalRecallDelivery,
   type ConditionalFieldExecutionReceipt
 } from "@do-soul/alaya-core";
 import {
@@ -14,6 +17,7 @@ import {
   indexEntryCacheKey,
   RequestBudgetSchema,
   SoulMemorySearchResponseSchema,
+  SourceSemanticResourceExhausted,
   sameRecallTarget,
   type CallerTaskEvidenceRequest,
   type InformationIndex,
@@ -109,41 +113,47 @@ export function buildBenchRecallResponse(
   readonly execution_receipt: ConditionalFieldExecutionReceipt;
 } {
   const budget = RequestBudgetSchema.parse(requestBudget);
-  const index = frameEncodedIndex(validateBenchRecallIndex(recallResult, budget), results);
   const receipt = recallResult.execution_receipt;
-  const taskReceipt = receipt !== undefined && typeof receipt === "object" &&
-    "task_delivery_receipt" in receipt
-    ? receipt.task_delivery_receipt
-    : undefined;
-  const response = SoulMemorySearchResponseSchema.parse({
+  const taskReceipt = receipt?.task_delivery_receipt;
+  if (taskReceipt !== undefined && taskReceipt.delivery_id !== deliveryId) {
+    throw new AlayaError("CONFLICT", `bench recall delivery_id (${deliveryId}) contradicts task_delivery_receipt (${taskReceipt.delivery_id})`);
+  }
+  if (taskReceipt !== undefined && taskEvidence === undefined) {
+    throw new AlayaError("VALIDATION", "bench recall task_delivery_receipt requires caller task_evidence for final envelope verification");
+  }
+  const verificationMeter = taskReceipt === undefined ? undefined :
+    createRecallVerificationMeter(receipt?.requested_budget, taskReceipt.resource_vector.work_units_spent, receipt?.actual?.retained_bytes_current);
+  const responseInput = {
     delivery_id: deliveryId,
     protocol_version: 1,
     results,
-    index,
     active_constraints: recallResult.active_constraints,
     active_constraints_count: recallResult.active_constraints_count,
     active_constraints_completeness: recallResult.active_constraints_completeness,
     total_count: results.length,
-    degradation_reason: recallResult.degradation_reason
-  });
-  const baseWithMembers = {
-    ...response,
+    degradation_reason: recallResult.degradation_reason,
     ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
   };
+  const materialize = <T>(run: () => T): T => {
+    if (verificationMeter === undefined) return run();
+    try {
+      return materializeRecallWire({ ...responseInput, index: recallResult.index }, verificationMeter, run);
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+      const cause = recallFramingInterruption(error.constraints?.memory === undefined ? "work" : "memory");
+      throw new AlayaError("RESOURCE_EXHAUSTED", "Bench recall exhausted its allowance before issuing the page", { cause });
+    }
+  };
+  const { index, response } = materialize(() => {
+    const index = frameEncodedIndex(validateBenchRecallIndex(recallResult, budget), results);
+    return { index, response: SoulMemorySearchResponseSchema.parse({ ...responseInput, index }) };
+  });
   let verifiedTaskReceipt = taskReceipt;
   let verifiedSession = receipt?.verified_session;
   if (taskReceipt !== undefined && receipt !== undefined) {
-    if (taskReceipt.delivery_id !== deliveryId) {
-      throw new AlayaError("CONFLICT", `bench recall delivery_id (${deliveryId}) contradicts task_delivery_receipt (${taskReceipt.delivery_id})`);
-    }
-    if (taskEvidence === undefined) {
-      throw new AlayaError("VALIDATION", "bench recall task_delivery_receipt requires caller task_evidence for final envelope verification");
-    }
     const maxEncodedBytes = taskReceipt.resource_vector.max_encoded_bytes;
     const maxTotalTokens = taskReceipt.resource_vector.max_total_tokens;
-    const verificationMeter = createRecallVerificationMeter(receipt.requested_budget,
-      taskReceipt.resource_vector.work_units_spent, receipt.actual?.retained_bytes_current);
-    const wireEnvelope = encodeRecallPageResponse({
+    const wireEnvelope = materialize(() => encodeRecallPageResponse({
       delivery_id: deliveryId,
       index,
       results,
@@ -152,13 +162,13 @@ export function buildBenchRecallResponse(
       active_constraints_completeness: recallResult.active_constraints_completeness ?? "incomplete",
       degradation_reason: recallResult.degradation_reason ?? null,
       ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
-    });
-    verifiedTaskReceipt = verifyFinalRecallDeliveryReceipt({
-      payload: baseWithMembers,
+    }));
+    const verification = verifyFinalRecallDelivery({
+      payload: response,
       companionWire: wireEnvelope,
       workspaceId: receipt.workspace_id,
       snapshotId: index.snapshot_id,
-      taskEvidence: bindCallerTaskEvidence(taskEvidence),
+      taskEvidence: bindCallerTaskEvidence(taskEvidence!),
       priorReceipt: taskReceipt,
       ...(receipt.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: receipt.verified_scope_certificate }),
       ...(receipt.verified_session === undefined ? {} : { verifiedSession: receipt.verified_session }),
@@ -170,18 +180,17 @@ export function buildBenchRecallResponse(
       pageBudget: budget.page_budget,
       providerCalls: recallResult.provider_calls
     });
-    if (!verifiedTaskReceipt.within_wire_budget) {
-      throw new AlayaError("RESOURCE_EXHAUSTED", "Bench recall exhausted its resource allowance while verifying the page");
+    if (verification.status === "interrupted") {
+      throw new AlayaError("RESOURCE_EXHAUSTED", "Bench recall exhausted its allowance before issuing the page", {
+        cause: recallFramingInterruption(verification.resource)
+      });
     }
+    if (verification.status === "overflow") throw recallPageResourceRefusal({
+      message: "Bench recall output budget cannot carry its required public envelope",
+      available_bytes: maxEncodedBytes, required_bytes: verification.receipt.resource_vector.wire_bytes
+    });
+    verifiedTaskReceipt = verification.receipt;
   }
-  const withTaskSurface = SoulMemorySearchResponseSchema.safeParse({
-    ...baseWithMembers,
-    ...(verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt })
-  });
-  if (!withTaskSurface.success && verifiedTaskReceipt !== undefined) {
-    throw new AlayaError("VALIDATION", "Bench recall final envelope differs from its verified task receipt");
-  }
-  const parsed = withTaskSurface.success ? withTaskSurface.data : response;
   const parsedExecutionReceipt = ConditionalFieldExecutionReceiptSchema.parse(
     receiptWithHandleRss(verifiedTaskReceipt === undefined || recallResult.execution_receipt === undefined
       ? recallResult.execution_receipt
@@ -189,7 +198,8 @@ export function buildBenchRecallResponse(
         ...(verifiedSession === undefined ? {} : { verified_session: verifiedSession }) })
   );
   return {
-    ...parsed,
+    ...response,
+    ...(verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt }),
     // The receipt schema retains the declared preparation state and refuses an
     // unparseable one, so this literal is the measured zero admitted above, not
     // a substitute for missing preparation evidence.

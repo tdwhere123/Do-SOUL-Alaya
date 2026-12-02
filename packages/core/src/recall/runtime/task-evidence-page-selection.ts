@@ -40,13 +40,15 @@ import { captureIndexPassageEnrichment } from "./recall-index-commit.js";
 import { sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
+import { projectCompactRecallWithinAllowance, projectRecallPassageWithinAllowance } from "./recall-final-projection.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
 import { deliveryBudgetOf } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
-import { createRecallVerificationMeter, withRecallVerificationMeter } from "./task-evidence-loop-verify.js";
+import { createRecallVerificationMeter, finalRecallDeliveryVerification, withRecallVerificationMeter,
+  type FinalRecallDeliveryVerification } from "./task-evidence-loop-verify.js";
 import { slotWindowKey, taskWitnessRanges, witnessSlotVariants, type SelectedTaskWitnessWindow } from "./task-witness-windows.js";
 
 type TaskSelectionDiagnostics = Readonly<{
@@ -320,7 +322,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
 }
 
 /** Verifies the final encoded wire/passage response and builds TaskDeliveryReceipt. */
-export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
+export function verifyTaskDeliveryForExecution(params: Readonly<{
   input: ConditionalFieldRecallRequest;
   index: InformationIndex;
   selectionIndex?: InformationIndex;
@@ -342,7 +344,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   verifiedSession?: RecallTaskEvidenceContext["session"];
   verifiedNavigationGains?: NavigationGainProof;
   captureVerifiedSession?: (session: RecallTaskEvidenceContext["session"]) => void;
-}>): TaskDeliveryReceipt | undefined {
+}>): FinalRecallDeliveryVerification | Readonly<{ status: "interrupted"; resource: "work" | "memory"; receipt?: never }> | undefined {
   const { input, index, previews, metadata, governance, memberIndex, actual } = params;
   if (input.task_evidence === undefined) return undefined;
   const effectiveTaskEvidence: RecallTaskEvidenceContext = {
@@ -370,12 +372,21 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
     ...(params.directoryAttributionByLabel === undefined ? {} : { directoryAttributionByLabel: params.directoryAttributionByLabel }),
     ...(params.passageEnrichment === undefined ? {} : { enrichmentByEntryKey: params.passageEnrichment })
   };
-  const passage = input.response_view === "passage"
-    ? projectPassageRecallResponse(wire, projectionOpts)
-    : undefined;
-  const compact = input.response_view === "compact"
-    ? projectCompactRecallResponse(wire)
-    : undefined;
+  const fallbackPhaseWork = actual === undefined ? 0 : Object.values(actual.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
+  const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
+  const pool = params.verificationMeter ?? createRecallVerificationMeter(input.budget, workUnitsSpent, actual?.retained_bytes_current);
+  let passage: ReturnType<typeof projectRecallPassageWithinAllowance> | undefined;
+  let compact: ReturnType<typeof projectCompactRecallWithinAllowance> | undefined;
+  try {
+    if (input.response_view === "passage") {
+      passage = withRecallVerificationMeter(pool, (meter) => projectRecallPassageWithinAllowance(wire, projectionOpts, meter));
+    } else if (input.response_view === "compact") {
+      compact = withRecallVerificationMeter(pool, (meter) => projectCompactRecallWithinAllowance(wire, meter));
+    }
+  } catch (error) {
+    if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    return { status: "interrupted", resource: error.constraints?.memory === undefined ? "work" : "memory" };
+  }
   const deliveredPayload = compact ?? passage ?? wire;
   const encodeMs = Math.max(0, performance.now() - encodeStartedAt) + (actual?.phases.payload.inclusive_ms ?? 0);
   const sel = SELECTION_BY_INDEX.get(params.selectionIndex ?? index) ?? (params.priorReceipt === undefined ? undefined : {
@@ -387,9 +398,6 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
     compile_ms: actual?.phases.compile.inclusive_ms ?? 0, acquire_ms: actual?.phases.acquire?.inclusive_ms ?? 0,
     observe_ms: actual?.phases.observe.inclusive_ms ?? 0, select_ms: sel?.select_ms ?? 0, encode_ms: encodeMs, verify_ms: 0, total_ms: 0
   };
-  const fallbackPhaseWork = actual === undefined ? 0 : Object.values(actual.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
-  const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
-  const pool = params.verificationMeter ?? createRecallVerificationMeter(input.budget, workUnitsSpent, actual?.retained_bytes_current);
   const verified = withRecallVerificationMeter(pool, (meter) => verifyDecodedDeliveryWithPlan({
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire }),
@@ -415,8 +423,13 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       garden_enqueue: 0, open_actions_taken: effectiveTaskEvidence.session?.steps_taken ?? 0
     }
   }));
-  if (verified.receipt.within_wire_budget) params.captureVerifiedSession?.(verified.verified_session);
-  return verified.receipt;
+  const result = finalRecallDeliveryVerification(verified);
+  if (result.status === "fit") params.captureVerifiedSession?.(verified.verified_session);
+  return result;
+}
+
+export function buildTaskDeliveryReceiptForExecution(params: Parameters<typeof verifyTaskDeliveryForExecution>[0]): TaskDeliveryReceipt | undefined {
+  return verifyTaskDeliveryForExecution(params)?.receipt;
 }
 
 function candidatePayloadBytes(info: Pick<CandidatePayloadInfo, "preview" | "metadata">): number {

@@ -60,33 +60,40 @@ export function recallSessionScopeKey(context: Readonly<{
 
 /** Builds a fragment-level PublicIssuedSpan issuer bound to each item's real source pin. */
 export function buildPassageSpanIssuer(workspaceId: string): FragmentSpanIssuer {
-  return (fragment, sourcePin) => {
+  return (fragment, sourcePin, meter) => {
     if (sourcePin === undefined) return [];
     return issuePublicSpansForSlice({
       workspaceId, rootId: sourcePin.root_id, sourceVersion: sourcePin.source_version,
       contentDigest: sourcePin.content_digest, startByte: fragment.start_byte, endByte: fragment.end_byte, text: fragment.text
-    });
+    }, meter);
   };
 }
 
 /** Attaches PublicIssuedSpan handles onto full-view source_evidence wire results when requested. */
-export function attachWireIssuedSpans(wire: SoulMemorySearchResponseWire, workspaceId: string): SoulMemorySearchResponseWire {
-  return {
+export function attachWireIssuedSpans(
+  wire: SoulMemorySearchResponseWire, workspaceId: string, meter: SourceSemanticResourceLedger
+): SoulMemorySearchResponseWire {
+  const availableBytes = meter.bytes;
+  meter.charge(1 + wire.results.length, 128 + wire.results.length * 160, "recall full issued-span rows");
+  try { return {
     ...wire,
     results: wire.results.map((row) => {
       if (row.target.kind !== "source_evidence" || row.payload_available !== true) return row;
       const span = row.target.span;
       if (span === undefined || span.content_end <= span.content_start) return row;
-      if (Buffer.byteLength(row.content_preview, "utf8") !== span.content_end - span.content_start) return row;
+      const bytes = span.content_end - span.content_start;
+      if (bytes < row.content_preview.length || bytes > row.content_preview.length * 3) return row;
+      meter.charge(Math.ceil(row.content_preview.length / 1024), 0, "recall issued-span row UTF-8 length");
+      if (Buffer.byteLength(row.content_preview, "utf8") !== bytes) return row;
       return {
         ...row,
         issued_spans: issuePublicSpansForSlice({
           workspaceId, rootId: row.target.root_id, sourceVersion: row.target.source_version,
           contentDigest: row.target.content_digest, startByte: span.content_start, endByte: span.content_end, text: row.content_preview
-        })
+        }, meter)
       };
     })
-  };
+  }; } finally { meter.bytes = availableBytes; }
 }
 
 /** Attaches PublicIssuedSpan handles onto full-view open_pointer source_evidence content and adjacent turns. */

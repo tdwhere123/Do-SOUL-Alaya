@@ -117,6 +117,26 @@ describe("bench conditional field index response", () => {
     expect(response.execution_receipt.verified_session).toMatchObject({
       settled_action_keys: [], delivered_action_gains: [], attempted_action_keys: ["tail"], spent_budget: 3
     });
+
+    const execution = result.execution_receipt!;
+    const resourceRefusal = { ...result, execution_receipt: { ...execution, requested_budget: {
+      ...execution.requested_budget, work_units: receipt.resource_vector.work_units_spent
+    } } };
+    const overflow = { ...result, execution_receipt: { ...execution, task_delivery_receipt: {
+      ...receipt, resource_vector: { ...receipt.resource_vector, max_encoded_bytes: 1 }
+    } } };
+    expect(() => buildBenchRecallResponse("delivery", rows, overflow, budget, callerTask)).toThrow(
+      expect.objectContaining({ code: "CONFLICT", details: expect.objectContaining({
+        resource: "encoded_page", reason: "encoded_byte_overflow"
+      }) })
+    );
+    expect(() => buildBenchRecallResponse("delivery", rows, resourceRefusal, budget, callerTask)).toThrow(
+      expect.objectContaining({ code: "RESOURCE_EXHAUSTED", cause: expect.objectContaining({
+        details: expect.objectContaining({ resource: "framing_work", reason: "framing_interrupted" })
+      }) })
+    );
+    expect(() => buildBenchRecallResponse("stale-delivery", rows, resourceRefusal, budget, callerTask))
+      .toThrow(/contradicts task_delivery_receipt/);
   });
 
   it("keeps the raw logical index when the payload budget truncates encoding", () => {

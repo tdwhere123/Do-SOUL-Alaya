@@ -31,6 +31,12 @@ export function framingInterruption(resource: RecallPageInterruption, fit?: Reca
   });
 }
 
+export function isRecallFramingResourceInterruption(error: unknown): error is CoreError {
+  return error instanceof CoreError && error.code === "CONFLICT" &&
+    error.details?.reason === "framing_interrupted" && error.details.outcome === "resource_exhausted" &&
+    (error.details.resource === "framing_work" || error.details.resource === "framing_memory");
+}
+
 /** Bounded private facts about one attempt. No source identities, text, index or
  * previews cross this diagnostic boundary. Null means not measured, not zero. */
 export type RecallPageFitObservation = Readonly<{

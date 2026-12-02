@@ -206,10 +206,14 @@ export function projectCompactRecallResponse(
   options?: Readonly<{ readonly address_mode?: CompactRecallAddressMode }>
 ): SoulMemorySearchCompactResponse {
   const addressMode = options?.address_mode ?? "label";
+  return SoulMemorySearchCompactResponseSchema.parse(buildCompactRecallProjection(wire, addressMode));
+}
+
+function buildCompactRecallProjection(wire: SoulMemorySearchResponseWire, addressMode: CompactRecallAddressMode) {
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
   const disclosureCodec = wire.index?.representation.disclosure_codec;
   const indexLookup = buildIndexEntryLookup(wire.index?.entries);
-  return SoulMemorySearchCompactResponseSchema.parse({
+  return {
     response_view: "compact",
     delivery_id: wire.delivery_id,
     ...(wire.protocol_version === undefined ? {} : { protocol_version: wire.protocol_version }),
@@ -236,7 +240,7 @@ export function projectCompactRecallResponse(
       member_index: wire.member_index.map((line) => projectCompactMemberLine(line, addressMode))
     }),
     ...(wire.task_delivery_receipt === undefined ? {} : { task_delivery_receipt: wire.task_delivery_receipt })
-  });
+  };
 }
 
 function compactIndexLookupKey(target: RecallTargetRef): string {

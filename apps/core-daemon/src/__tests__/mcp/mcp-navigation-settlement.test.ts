@@ -5,7 +5,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import {
   RecallService, advanceTaskObservationSession, capableRecallConsumerDeclaration, createTaskObservationSession, encodeIndexResults,
-  encodeRecallPageResponse, verifyFinalRecallDeliveryReceipt
+  encodeRecallPageResponse, verifyFinalRecallDelivery
 } from "@do-soul/alaya-core";
 import { createDependencies, createTaskSurface } from "../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
 import { admitObs, catWith, contractFor } from "../../../../../packages/core/src/__tests__/recall/observation/task-selector-fixtures.js";
@@ -108,7 +108,7 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
       policyOverride: { ...policy, fine_assessment: { ...policy.fine_assessment,
         budgets: { ...policy.fine_assessment.budgets, max_total_tokens: maxTotalTokens } } },
       buildReceipt: (payload, companion, options) =>
-        verifyFinalRecallDeliveryReceipt({ payload, companionWire: companion, companionProjectionOptions: options,
+        verifyFinalRecallDelivery({ payload, companionWire: companion, companionProjectionOptions: options,
           workspaceId: WORKSPACE, snapshotId: DIGEST, taskEvidence, verifiedSession, verifiedNavigationGains,
           captureVerifiedSession: (session) => { finalSession = session; },
           maxEncodedBytes: ENCODED_BUDGET, maxTotalTokens, pageBudget: 2, providerCalls: null })
