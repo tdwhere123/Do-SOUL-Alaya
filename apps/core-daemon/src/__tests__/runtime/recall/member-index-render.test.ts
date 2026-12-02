@@ -37,6 +37,24 @@ it("keeps 32 renderable members after one empty listing", () => {
   expect(lines[31]?.root_id).toBe("root-31");
 });
 
+it("retains earlier filtered directory labels when a later pin cannot be checked", () => {
+  const checked: string[] = [], opened: string[] = [];
+  const result = renderMemberIndexWithAttribution({ readMemberListing: source => {
+    opened.push(source.target.root_id);
+    return ready(source.target.root_id);
+  } }, { pool: ["inside", "outside", "unread", "later"].map(member), overflow: [], conditions: [], vectors: null },
+  new Set(), 1, source => {
+    const id = source.target.root_id;
+    checked.push(id);
+    if (id === "outside") return "ineligible";
+    if (id === "unread") return "resource_limited";
+    return "eligible";
+  });
+  expect(result.lines.map(row => [row.label, row.line])).toEqual([["R02", "inside"]]);
+  expect(checked).toEqual(["inside", "outside", "unread"]);
+  expect(opened).toEqual(["inside"]);
+});
+
 it("places Soft neighbors after pool members and before overflow", () => {
   const lines = renderMemberIndex({ readMemberListing: source => ready(source.target.root_id) }, {
     pool: ["pool-a"].map(member), neighbors: ["graph-b"].map(member), overflow: ["overflow-c"].map(member),

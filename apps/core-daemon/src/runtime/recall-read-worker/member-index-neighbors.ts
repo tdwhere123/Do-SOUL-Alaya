@@ -88,14 +88,17 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     }
-    const exclude = new Set(input.exclude);
+    let exclude = input.exclude;
     // A turn can connect the bounded traversal even if it cannot appear in the directory.
     if (input.sourceFilters !== undefined) {
+      ledger.charge(input.exclude.size + targets.size, (input.exclude.size + targets.size) * 32, "member source filter candidates");
+      const filtered = new Set(exclude);
       for (const [rootId, target] of targets) {
         if (sourceFactsSatisfyFilters(input.sourceFilters, {
           root_kind: "source_record", event_time: target.eventTime
-        }) !== "true") exclude.add(rootId);
+        }) !== "true") filtered.add(rootId);
       }
+      exclude = filtered;
     }
     const ranked = rankFieldSessionNeighbors({
       anchors, turns, edges, exclude, limit: targetCap * 2, max_hops: MEMBER_MAX_HOPS, meter: ledger
