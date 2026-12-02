@@ -67,9 +67,9 @@ function withRecallProjection<T>(
       keys.measure(row.target);
       if (options !== undefined && row.semantic_dependencies !== undefined) keys.measure(row.semantic_dependencies);
     }
-    // The lookup and qualifier comparisons create canonical keys. Other payload strings remain borrowed.
+    // Lookup and qualifier keys are released by the builders before schema validation copies the shape.
     meter.charge(RecallEnvelopeFraming.workForBytes(framing.measuredBytes + keys.measuredBytes),
-      framing.structuralCopyBytes + keys.measuredBytes * 2, phase);
+      Math.max(framing.structuralCopyBytes, keys.measuredBytes * 2), phase);
     return project();
   } finally {
     // Encoding and lookup scratch ends at the projection handoff.

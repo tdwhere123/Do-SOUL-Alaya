@@ -83,6 +83,10 @@ export function projectPassageRecallResponse(
   issuedSpanBase?: SoulRecallPassageResponse
 ): SoulRecallPassageResponse {
   if (issuedSpanBase !== undefined) return projectRecallPassageIssuedSpans(wire, issuedSpanBase, options?.issueFragmentSpans);
+  return SoulRecallPassageResponseSchema.parse(buildRecallPassageProjection(wire, options));
+}
+
+function buildRecallPassageProjection(wire: SoulMemorySearchResponseWire, options?: ProjectPassageRecallOptions) {
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
   const indexLookup = buildIndexEntryLookup(wire.index?.entries);
   const decodedDisclosures = decodeRowDisclosures(wire.results);
@@ -91,7 +95,7 @@ export function projectPassageRecallResponse(
     projectRecallPassageItem(row, decodedDisclosures[offset], consumeMatchingIndexEntry(row, indexLookup), offset + 1, options)
   );
   const { shared_qualifiers, items } = hoistSharedQualifiers(rawItems);
-  return SoulRecallPassageResponseSchema.parse({
+  return {
     response_view: "passage",
     passage_version: 1,
     passage_kind: "page",
@@ -133,7 +137,7 @@ export function projectPassageRecallResponse(
       })
     }),
     ...(wire.task_delivery_receipt === undefined ? {} : { task_delivery_receipt: wire.task_delivery_receipt })
-  });
+  };
 }
 
 /** Add spans to the base already projected from this wire and the same options. */
