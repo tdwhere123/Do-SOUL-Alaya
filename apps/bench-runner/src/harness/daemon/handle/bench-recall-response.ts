@@ -154,7 +154,7 @@ export function buildBenchRecallResponse(
       ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
     });
     verifiedTaskReceipt = verifyFinalRecallDeliveryReceipt({
-      payload: wireEnvelope,
+      payload: baseWithMembers,
       companionWire: wireEnvelope,
       workspaceId: receipt.workspace_id,
       snapshotId: index.snapshot_id,
@@ -170,11 +170,17 @@ export function buildBenchRecallResponse(
       pageBudget: budget.page_budget,
       providerCalls: recallResult.provider_calls
     });
+    if (!verifiedTaskReceipt.within_wire_budget) {
+      throw new AlayaError("RESOURCE_EXHAUSTED", "Bench recall exhausted its resource allowance while verifying the page");
+    }
   }
   const withTaskSurface = SoulMemorySearchResponseSchema.safeParse({
     ...baseWithMembers,
     ...(verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt })
   });
+  if (!withTaskSurface.success && verifiedTaskReceipt !== undefined) {
+    throw new AlayaError("VALIDATION", "Bench recall final envelope differs from its verified task receipt");
+  }
   const parsed = withTaskSurface.success ? withTaskSurface.data : response;
   const parsedExecutionReceipt = ConditionalFieldExecutionReceiptSchema.parse(
     receiptWithHandleRss(verifiedTaskReceipt === undefined || recallResult.execution_receipt === undefined

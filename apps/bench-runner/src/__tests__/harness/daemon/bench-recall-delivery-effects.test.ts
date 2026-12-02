@@ -22,7 +22,7 @@ vi.mock("../../../harness/daemon/daemon-support.js", async (importOriginal) => {
   return { ...actual, emitBenchContextLensAssembledEvent: stubs.emit };
 });
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { SoulMemorySearchResponseSchema, type Continuation } from "@do-soul/alaya-protocol";
+import { AlayaError, CallerTaskEvidenceRequestSchema, SoulMemorySearchResponseSchema, type Continuation } from "@do-soul/alaya-protocol";
 import {
   createBenchRecallOperation,
   type BenchRecallOperationInput
@@ -202,6 +202,17 @@ describe("bench recall delivery effects", () => {
     expect(input.recordDelivery).not.toHaveBeenCalled();
     expect(stubs.emit).not.toHaveBeenCalled();
     expect(stubs.build).not.toHaveBeenCalled();
+  });
+
+  it("defers task delivery and records no exposure when final framing exhausts the allowance", async () => {
+    const input = operationInput();
+    stubEffects();
+    stubs.build.mockImplementationOnce(() => { throw new AlayaError("RESOURCE_EXHAUSTED", "receipt stopped"); });
+    const task_evidence = CallerTaskEvidenceRequestSchema.parse({ contract: { objective: { kind: "exact_count" } } });
+    await expect(createBenchRecallOperation(input)("needle", { task_evidence })).rejects.toMatchObject({ code: "RESOURCE_EXHAUSTED" });
+    expect(input.recall).toHaveBeenCalledWith(expect.objectContaining({ defer_delivery: true }));
+    expect(input.recordDelivery).not.toHaveBeenCalled();
+    expect(stubs.emit).not.toHaveBeenCalled();
   });
 
   it("stops before the lens event when delivery persistence fails", async () => {

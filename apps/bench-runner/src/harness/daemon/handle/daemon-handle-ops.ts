@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { AlayaDaemonRuntime } from "@do-soul/alaya";
 import {
   AlayaError,
+  indexEntryCacheKey,
   type MemorySearchResult,
   type SoulReportContextUsageResponse
 } from "@do-soul/alaya-protocol";
@@ -163,11 +164,18 @@ export function createBenchRecallOperation(
     opts: BenchRecallOptions = {}
   ): ReturnType<BenchDaemonHandle["recall"]> => {
     const invoke = prepareBenchRecallRequest(input, query, opts);
+    const recallService = input.activeRuntime.services.recallService;
     const recallResult = await invokeBoundRecall({
       ...invoke,
-      recallService: input.activeRuntime.services.recallService
+      recallService: opts.task_evidence === undefined ? recallService : {
+        recall: (params) => recallService.recall({ ...params, defer_delivery: true })
+      }
     });
-    return await deliverBenchRecallResponse(input, invoke, recallResult, exposureSession, opts);
+    try { return await deliverBenchRecallResponse(input, invoke, recallResult, exposureSession, opts); }
+    catch (error) {
+      try { await recallResult.discard_delivery?.(); } catch { /* Preserve the delivery failure. */ }
+      throw error;
+    }
   };
 }
 
@@ -191,7 +199,16 @@ async function deliverBenchRecallResponse(
       expectedIndexSnapshotId: opts.continuation?.snapshot_id
     }
   );
-  const deliveryId = await recordBenchRecallDelivery(input, results, recallResult);
+  const deliveryId = benchRecallDeliveryId(recallResult);
+  const buildResponse = () => buildBenchRecallResponse(deliveryId, results, recallResult, invoke.budget, opts.task_evidence);
+  const verifiedResponse = opts.task_evidence === undefined ? undefined : buildResponse();
+  if (verifiedResponse?.index !== undefined) {
+    await recallResult.acknowledge_delivery?.(verifiedResponse.index, new Map(verifiedResponse.index.entries.flatMap((entry, offset) => {
+      const row = results[offset];
+      return row?.payload_available !== true ? [] : [[indexEntryCacheKey(entry), row.content_preview] as const];
+    })));
+  }
+  await recordBenchRecallDelivery(input, results, recallResult, deliveryId);
   await emitBenchContextLensAssembledEvent(input.dataDir, {
     taskSurfaceRef: invoke.taskSurface.runtime_id,
     lensEntryCount: results.length,
@@ -202,13 +219,7 @@ async function deliverBenchRecallResponse(
     runId: input.activeContext.runId,
     workspaceId: input.activeContext.workspaceId
   });
-  const response = buildBenchRecallResponse(
-    deliveryId,
-    results,
-    recallResult,
-    invoke.budget,
-    opts.task_evidence
-  );
+  const response = verifiedResponse ?? buildResponse();
   return {
     ...response,
     first_exposure_page: exposureSession.record(
@@ -389,16 +400,20 @@ function createBenchSeedOperations(
   };
 }
 
+function benchRecallDeliveryId(recallResult: BenchRecallServiceResult): string {
+  const receiptId = recallResult.execution_receipt?.task_delivery_receipt?.delivery_id;
+  const rawIssuedId = receiptId ?? recallResult.issued_delivery_id;
+  return rawIssuedId !== undefined
+    ? (rawIssuedId.startsWith("delivery_") ? rawIssuedId : `delivery_${rawIssuedId}`)
+    : `delivery_${randomUUID()}`;
+}
+
 async function recordBenchRecallDelivery(
   input: BenchRecallOperationInput,
   results: readonly MemorySearchResult[],
-  recallResult: BenchRecallServiceResult
-): Promise<string> {
-  const receiptId = recallResult.execution_receipt?.task_delivery_receipt?.delivery_id;
-  const rawIssuedId = receiptId ?? recallResult.issued_delivery_id;
-  const deliveryId = rawIssuedId !== undefined
-    ? (rawIssuedId.startsWith("delivery_") ? rawIssuedId : `delivery_${rawIssuedId}`)
-    : `delivery_${randomUUID()}`;
+  recallResult: BenchRecallServiceResult,
+  deliveryId: string
+): Promise<void> {
   const deliveredObjects = dedupeDeliveredObjects([
     ...results.flatMap((result) => result.object_id === undefined
       ? []
@@ -422,5 +437,4 @@ async function recordBenchRecallDelivery(
     delivered_objects: deliveredObjects,
     delivered_at: new Date().toISOString()
   });
-  return deliveryId;
 }

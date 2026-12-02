@@ -1,4 +1,5 @@
 import {
+  SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   TaskDeliveryReceiptSchema,
   canonicalJsonChunks,
@@ -25,6 +26,8 @@ export function reconcileAttachedReceiptWireBudget(
   const framing = new RecallEnvelopeFraming(meter);
   const bare = payload.task_delivery_receipt === undefined ? payload : withoutAttachedReceipt(payload);
   const payloadBytes = framing.measure(bare);
+  const payloadCopy = framing.structuralCopyBytes;
+  const payloadString = framing.maxStringBytes;
   const attachmentBytes = payloadBytes + ATTACHED_RECEIPT_KEY.length + Number(payloadBytes > 2);
   let receipt = baseReceipt;
   let priorWeight = framing.traversalWeight;
@@ -41,14 +44,19 @@ export function reconcileAttachedReceiptWireBudget(
   let textBytes: number | undefined;
   if (baseReceipt.within_wire_budget && attachmentBytes + receiptBytes <= maxEncodedBytes && bare.response_view === "passage") {
     const envelope = { ...bare, task_delivery_receipt: receipt } as SoulRecallPassageResponse;
-    textBytes = framing.withMaterialization(attachmentBytes + receiptBytes, "receipt passage text rendering",
-      () => Buffer.byteLength(renderPassageRecallText(envelope), "utf8"));
+    const renderScratch = payloadCopy + framing.structuralCopyBytes + Math.max(payloadString, framing.maxStringBytes) * 4 + 512;
+    textBytes = framing.withMaterialization(attachmentBytes + receiptBytes, "receipt passage text rendering", () => {
+      let bytes = -1;
+      renderPassageRecallText(envelope, { writeLine: line => { bytes += Buffer.byteLength(line, "utf8") + 1; } });
+      return bytes;
+    }, renderScratch);
   }
   const maxString = framing.maxStringBytes;
   const framed = framing.withMaterialization(receiptBytes + 48, "receipt digest and validation", () =>
     updateMeasuredReceipt(receipt, attachmentBytes + receiptBytes, baseReceipt.within_wire_budget && (textBytes ?? 0) <= maxEncodedBytes, maxEncodedBytes,
       baseReceipt.resource_vector.work_units_spent + meter.spentWork - startedWork,
-      baseReceipt.resource_vector.memory_bytes_spent + meter.spentBytes - startedBytes), maxString * 2 + 128);
+      baseReceipt.resource_vector.memory_bytes_spent + meter.spentBytes - startedBytes, true),
+    Math.max(maxString * 2 + 128, framing.structuralCopyBytes));
   RECEIPT_FRAMES.set(framed, { size: framed.resource_vector.wire_bytes - attachmentBytes, maxString, traversalWeight, attachmentBytes, textBytes });
   return framed;
 }
@@ -61,6 +69,22 @@ function withoutAttachedReceipt(payload: Record<string, unknown>): Record<string
 export function frameVerifiedReceipt(
   body: DeliveryReceiptBody, payload: Record<string, unknown> | undefined, meter: SourceSemanticResourceLedger
 ): TaskDeliveryReceipt {
+  const startedWork = meter.spentWork;
+  const startedBytes = meter.spentBytes;
+  try { return frameReceiptBody(body, payload, meter); }
+  catch (error) {
+    if (!(error instanceof SourceSemanticResourceExhausted) || error.constraints?.memory === undefined ||
+      body.scope_status !== "open" || body.recoverable_observation_ids.length !== 0 || body.recoverable_edge_ids.length !== 0 ||
+      (body.guard_conditions?.length ?? 0) !== 0 || body.evidence_synthesis === undefined) throw error;
+    const { evidence_synthesis: _emptySynthesis, operand_pins: _emptyOperands, edge_pins: _emptyEdges, guard_conditions: _emptyGuards, ...core } = body;
+    return frameReceiptBody({ ...core, resource_vector: { ...core.resource_vector,
+      work_units_spent: core.resource_vector.work_units_spent + meter.spentWork - startedWork,
+      memory_bytes_spent: core.resource_vector.memory_bytes_spent + meter.spentBytes - startedBytes }
+    }, payload, meter);
+  }
+}
+
+function frameReceiptBody(body: DeliveryReceiptBody, payload: Record<string, unknown> | undefined, meter: SourceSemanticResourceLedger): TaskDeliveryReceipt {
   if (payload !== undefined) {
     return reconcileAttachedReceiptWireBudget(payload, { ...body, receipt_digest: DIGEST_PLACEHOLDER },
       body.resource_vector.max_encoded_bytes, meter);
@@ -73,7 +97,22 @@ export function frameVerifiedReceipt(
     ...body, resource_vector: { ...body.resource_vector,
       work_units_spent: body.resource_vector.work_units_spent + meter.spentWork - workBefore,
       memory_bytes_spent: body.resource_vector.memory_bytes_spent + meter.spentBytes - memoryBefore }
-  }), framing.maxStringBytes * 2 + 128);
+  }), Math.max(framing.maxStringBytes * 2 + 128, framing.structuralCopyBytes));
+}
+
+export function verificationRefusal(body: DeliveryReceiptBody, maxPossible: number, spentWork: number, spentBytes: number): TaskDeliveryReceipt {
+  const {
+    anytime_bounds: _anytime, evidence_synthesis: _synthesis, next_actions: _actions,
+    rejected_observation_proposals: _rejected, operand_pins: _operands, edge_pins: _edges,
+    guard_conditions: _guards, unresolved_residuals: _gaps, scope_inventory_pins: _pins, ...summary
+  } = body;
+  // Only fixed metadata and identifiers already paid for during evidence partition survive refusal.
+  return sealDeliveryReceipt({ ...summary, within_wire_budget: false, selected_roots: [], unopened_directory_labels: [],
+    execution_status: "budget_exhausted", execution_stop_reason: "budget_exhausted", semantic_status: "partial_with_bounds",
+    has_informative_bound: false, scope_status: "open", observed_count_bounds: { min: 0, max: maxPossible, bound_status: "clique_lower_bound" },
+    task_answer_bounds: { min: 0, max: "unbounded" }, certificate_assumptions: ["scope_status:open", "verification_budget_exhausted"],
+    resource_vector: { ...summary.resource_vector, work_units_spent: spentWork, memory_bytes_spent: spentBytes }
+  });
 }
 
 export function framedReceiptRepriceWork(receipt: TaskDeliveryReceipt): number {
@@ -98,7 +137,7 @@ export function repriceFramedReceipt(
   const maxBytes = receipt.resource_vector.max_encoded_bytes;
   const framed = framing.withMaterialization(receiptBytes + 48, "receipt checkpoint digest and validation", () =>
     updateMeasuredReceipt(draft, prior.attachmentBytes + receiptBytes, receipt.within_wire_budget && (textBytes ?? 0) <= maxBytes,
-      maxBytes, spentWork + meter.spentWork - startedWork, receipt.resource_vector.memory_bytes_spent), maxString * 2 + 128);
+      maxBytes, spentWork + meter.spentWork - startedWork, receipt.resource_vector.memory_bytes_spent, false), maxString * 2 + 256);
   RECEIPT_FRAMES.set(framed, { ...prior, size: framed.resource_vector.wire_bytes - prior.attachmentBytes, maxString, textBytes,
     traversalWeight: draft === receipt ? prior.traversalWeight : framing.traversalWeight });
   return framed;
@@ -119,7 +158,7 @@ function statusFooterBytes(receipt: TaskDeliveryReceipt): number {
 
 function updateMeasuredReceipt(
   receipt: TaskDeliveryReceipt, measuredBytes: number, contentFits: boolean, maxEncodedBytes: number,
-  spentWork: number, spentBytes: number
+  spentWork: number, spentBytes: number, validate: boolean
 ): TaskDeliveryReceipt {
   const { receipt_digest: _digest, within_wire_budget: oldFit, resource_vector: old, ...body } = receipt;
   const fixedBytes = measuredBytes - String(old.wire_bytes).length - String(oldFit).length
@@ -130,8 +169,9 @@ function updateMeasuredReceipt(
   const fits = contentFits && fittingBytes <= maxEncodedBytes;
   return sealDeliveryReceipt({
     ...body, within_wire_budget: fits,
-    resource_vector: { ...old, wire_bytes: fits ? fittingBytes : settleWireBytes(fixedBytes + 5), work_units_spent: spentWork, memory_bytes_spent: spentBytes }
-  });
+    resource_vector: Object.freeze({ ...old, wire_bytes: fits ? fittingBytes : settleWireBytes(fixedBytes + 5),
+      work_units_spent: spentWork, memory_bytes_spent: spentBytes })
+  }, validate);
 }
 
 function settleWireBytes(fixedBytes: number): number {
@@ -140,6 +180,7 @@ function settleWireBytes(fixedBytes: number): number {
   return bytes;
 }
 
-export function sealDeliveryReceipt(body: DeliveryReceiptBody): TaskDeliveryReceipt {
-  return TaskDeliveryReceiptSchema.parse({ ...body, receipt_digest: fieldContractSha256Chunks(canonicalJsonChunks(body)) });
+function sealDeliveryReceipt(body: DeliveryReceiptBody, validate = true): TaskDeliveryReceipt {
+  const sealed = { ...body, receipt_digest: fieldContractSha256Chunks(canonicalJsonChunks(body)) };
+  return validate ? TaskDeliveryReceiptSchema.parse(sealed) : Object.freeze(sealed);
 }

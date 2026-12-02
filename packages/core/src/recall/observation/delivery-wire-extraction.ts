@@ -30,7 +30,7 @@ export type DeliveredByteFragment = Readonly<{
   content_digest: string;
   start_byte: number;
   end_byte: number;
-  bytes: Buffer;
+  text: string;
 }>;
 
 export type ExtractedWireDelivery = Readonly<{
@@ -110,8 +110,7 @@ export function extractOrdinaryWire(
       continue;
     }
     if (companionOnly) continue;
-    const bytes = copyVerifiedUtf8(row.content_preview, expected, meter);
-    fragments.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, bytes });
+    fragments.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview });
     exposures.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot });
     if (!span.content_complete || span.content_start > 0) {
       unreadSpans.push({ ...pin, ...slot, next_offset: !span.content_complete ? span.content_end : 0 });
@@ -158,8 +157,13 @@ function verifyCompanionWireForPassage(
   const { issueFragmentSpans: _issue, ...projectionData } = companionProjectionOptions ?? {};
   const framing = new RecallEnvelopeFraming(meter);
   framing.measure(companionWire);
+  const companionCopy = framing.structuralCopyBytes;
   const projectionBytes = framing.measure(projectionData);
   const passageBytes = framing.measure(passage) - projectionBytes;
+  // The projection borrows text and metadata. It creates lookup slots, new item/directory shells and the validated public shape.
+  const projectionScratch = Math.max(companionCopy, framing.structuralCopyBytes)
+    + (companionWire.index?.entries.length ?? 0) * 64 + companionWire.results.length * 512
+    + (companionWire.member_index?.length ?? 0) * 96;
   const suppliedMaxString = framing.maxStringBytes;
   if (companionProjectionOptions?.enrichmentByEntryKey !== undefined) {
     const validEntryKeys = new Set((companionWire.index?.entries ?? []).map((entry) => indexEntryCacheKey(entry)));
@@ -180,7 +184,7 @@ function verifyCompanionWireForPassage(
       const expectedBytes = framing.measure(expected) - projectionBytes - passageBytes;
       return framing.withMaterialization(expectedBytes + passageBytes, "receipt companion canonical comparison",
         () => equalCanonicalPassages(expected, passage), 2 * (suppliedMaxString + framing.maxStringBytes) + 256);
-    }, projectionBytes * 2);
+    }, projectionScratch);
     if (!matches) {
       return { ok: false, withinBudget: false };
     }
@@ -189,14 +193,14 @@ function verifyCompanionWireForPassage(
     return { ok: false, withinBudget: false };
   }
   const withinBudget = companion.within_budget_rows === true && fitsPassageEnrichmentRows(
-    passage, companionWire, projectionData, projectionBytes, passageBytes, maxRowBytes, framing
+    passage, companionWire, projectionData, projectionBytes, projectionScratch, passageBytes, maxRowBytes, framing
   );
   return { ok: true, withinBudget };
 }
 
 function fitsPassageEnrichmentRows(
   passage: SoulRecallPassageResponse, wire: SoulMemorySearchResponseWire, options: ProjectPassageRecallOptions,
-  projectionBytes: number, passageBytes: number, maxRowBytes: number, framing: RecallEnvelopeFraming
+  projectionBytes: number, projectionScratch: number, passageBytes: number, maxRowBytes: number, framing: RecallEnvelopeFraming
 ): boolean {
   const enrichment = options.enrichmentByEntryKey;
   if (enrichment === undefined) return true;
@@ -216,7 +220,7 @@ function fitsPassageEnrichmentRows(
     "receipt passage enrichment projection", () => {
       const before = framing.measuredBytes;
       return framing.measure(projectPassageRecallResponse(wire, opts)) - before;
-    });
+    }, projectionScratch);
   const carriesSpans = passage.items.some((item) => item.kind === "source_passage"
     && item.fragments.some((fragment) => fragment.issued_spans !== undefined));
   return passageEnrichmentRowCharge({
@@ -275,8 +279,7 @@ export function extractPassageWire(
         if (expected <= 0 || !matchesUtf8Length(frag.text, expected, meter)) {
           disclosureInvalid = true; disclosureError = "passage_fragment_byte_mismatch"; continue;
         }
-        const bytes = copyVerifiedUtf8(frag.text, expected, meter);
-        fragments.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, bytes });
+        fragments.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text });
         exposures.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
           more_before: cov.more_before === true && frag === item.fragments[0], more_after: cov.more_after === true && frag === item.fragments.at(-1),
           ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } }) });
