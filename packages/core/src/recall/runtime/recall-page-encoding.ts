@@ -10,25 +10,26 @@ import { displayRecallPreview, PAYLOAD_OMITTED_PREVIEW, projectPayloadCompletene
 import { fitSourceDependencyExposure } from "./source-dependency-delivery.js";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import { materializeRecallWire } from "./recall-final-projection.js";
-import { sealRecallWire } from "./recall-projection-proof.js";
+import { sameRecallProjectionData, sealRecallWire } from "./recall-projection-proof.js";
 
-/** The same complete envelope is sized by the field and returned by MCP. */
+/** Encode the public envelope and borrow matching immutable geometry from an
+ * index already retained by the same request, when supplied. */
 export function encodeRecallPageResponse(input: Readonly<{
   delivery_id: string; index: InformationIndex; results: readonly MemorySearchResult[];
   active_constraints: readonly import("@do-soul/alaya-protocol").SoulActiveConstraint[];
   active_constraints_count: number | null; active_constraints_completeness?: "complete" | "incomplete";
   degradation_reason: import("@do-soul/alaya-protocol").SoulMemorySearchDegradationReason | null;
   member_index?: readonly import("@do-soul/alaya-protocol").RecallMemberIndexLine[];
-}>, meter?: SourceSemanticResourceLedger): SoulMemorySearchResponseWire {
+}>, meter?: SourceSemanticResourceLedger, ownedIndex?: InformationIndex): SoulMemorySearchResponseWire {
   if (meter === undefined) return buildRecallPageResponse(input);
   meter.reserve(1, 256, "recall page response");
   const available = meter.bytes;
-  try { return sealRecallWire(buildRecallPageResponse(input, meter), meter); }
+  try { return sealRecallWire(buildRecallPageResponse(input, meter, ownedIndex), meter); }
   catch (error) { meter.bytes = available; throw error; }
 }
 
 function buildRecallPageResponse(input: Parameters<typeof encodeRecallPageResponse>[0],
-  meter?: SourceSemanticResourceLedger): SoulMemorySearchResponseWire {
+  meter?: SourceSemanticResourceLedger, ownedIndex?: InformationIndex): SoulMemorySearchResponseWire {
   const usePageDelta = input.index.representation.disclosure_codec === "page_delta";
   const framing = meter === undefined ? undefined : new RecallEnvelopeFraming(meter);
   let anchorDisclosure: SourceDisclosure | undefined;
@@ -58,8 +59,77 @@ function buildRecallPageResponse(input: Parameters<typeof encodeRecallPageRespon
     ...(input.index.product_updates === undefined ? {} : { product_updates: input.index.product_updates }) };
   const parse = () => SoulMemorySearchResponseWireSchema.parse(raw);
   if (meter === undefined) return parse();
-  try { return materializeRecallWire(raw, meter, parse); }
-  finally { meter.bytes += intermediateBytes; }
+  try {
+    let wire = materializeRecallWire(raw, meter, parse);
+    if (ownedIndex !== undefined) {
+      wire = reuseOwnedWireIndex(ownedIndex, wire, meter);
+      if (wire.index === ownedIndex) wire = reuseOwnedWireTargets(ownedIndex, wire, meter);
+    }
+    return wire;
+  } finally { meter.bytes += intermediateBytes; }
+}
+
+/** Keep the prepared index's ownership when the freshly validated wire carries
+ * the same immutable index. Its schema copy is temporary. */
+function reuseOwnedWireIndex(ownedIndex: InformationIndex, wire: SoulMemorySearchResponseWire,
+  meter: SourceSemanticResourceLedger): SoulMemorySearchResponseWire {
+  const quote = new RecallEnvelopeFraming(meter);
+  // Framing rejects accessors, proxies and non-JSON objects before comparing or
+  // borrowing the prepared data.
+  try { quote.measure(ownedIndex); }
+  catch (error) {
+    if (error instanceof TypeError) return wire;
+    throw error;
+  }
+  if (!sameRecallProjectionData(ownedIndex, wire.index, quote) || !isFrozenWireData(ownedIndex, quote)) return wire;
+  const replacement = quote.shallowRecordCopyBytes(wire);
+  if (replacement > meter.bytes) return wire;
+  meter.charge(1, replacement, "recall shared prepared index");
+  const shared = { ...wire, index: ownedIndex };
+  meter.bytes += replacement + quote.structuralCopyBytes;
+  return shared;
+}
+
+/** Only borrow row targets whose validated value matches the retained index. */
+function reuseOwnedWireTargets(ownedIndex: InformationIndex, wire: SoulMemorySearchResponseWire,
+  meter: SourceSemanticResourceLedger): SoulMemorySearchResponseWire {
+  const phase = "recall shared prepared targets";
+  const quote = new RecallEnvelopeFraming(meter);
+  const slots = wire.results.length;
+  const planBytes = 24 + slots * 8;
+  if (planBytes > meter.bytes) return wire;
+  meter.charge(1 + slots, planBytes, phase);
+  try {
+    let retired = 0;
+    let replacement = quote.shallowRecordCopyBytes(wire) + 24 + slots * 8;
+    const targets = wire.results.map((row, offset) => {
+      const prepared = ownedIndex.entries[offset]?.target;
+      if (prepared === undefined || !sameRecallProjectionData(prepared, row.target, quote)) return undefined;
+      quote.measure(row.target);
+      retired += quote.structuralCopyBytes;
+      replacement += quote.shallowRecordCopyBytes(row);
+      return prepared;
+    });
+    if (retired === 0 || replacement > meter.bytes) return wire;
+    meter.charge(1 + slots, replacement, phase);
+    const results = wire.results.map((row, offset) => {
+      const target = targets[offset];
+      return target === undefined ? row : { ...row, target };
+    });
+    const shared = { ...wire, results };
+    meter.bytes += replacement + retired;
+    return shared;
+  } finally { meter.bytes += planBytes; }
+}
+
+function isFrozenWireData(data: unknown, quote: RecallEnvelopeFraming): boolean {
+  if (data === null || typeof data !== "object") return true;
+  if (!Object.isFrozen(data)) return false;
+  for (const key in data) {
+    quote.scan(8);
+    if (Object.hasOwn(data, key) && !isFrozenWireData((data as Record<string, unknown>)[key], quote)) return false;
+  }
+  return true;
 }
 
 /** Core's fit discards the wire after measuring it. It still validates the same
