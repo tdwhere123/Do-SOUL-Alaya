@@ -1095,7 +1095,7 @@ describe("chunked map-reduce reader", () => {
       }
     );
     expect(receipt.context.indexOf("[Public calculation]")).toBe(0);
-    expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=recurrence_slot verified_min=4 (open_subset) distinct_count=4 witnessed=[2, 3, 4, 6]");
+    expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=recurrence_slot verified_min=4 (open_subset) distinct_count=4 witnessed=[2, 3, 4, 6] distinct_weekdays=[Tuesday, Wednesday, Thursday, Saturday] (verified_weekday_min=4)");
     expect(receipt.context).not.toContain("[Verified Synthesis Recap]");
     const memberIdx = receipt.context.indexOf("[Member Index]");
     expect(memberIdx).toBeGreaterThan(0);
@@ -1222,6 +1222,19 @@ describe("chunked map-reduce reader", () => {
         }
       }
     }, { conservativeOpenScope: true })).toBeDefined();
+    expect(selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          has_any_non_disqualified_evidence: true,
+          identity_quotient: {
+            sort: "recurrence_slot",
+            witnessed: [{ key: "2" }, { key: "3" }, { key: "6" }]
+          }
+        }
+      }
+    }, { conservativeOpenScope: true })).toBeDefined();
 
     const splitJoinCtx = formatPublicRecallContext(PASSAGES, {
       calculation: {
@@ -1249,10 +1262,10 @@ describe("chunked map-reduce reader", () => {
     expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.partial_bindings=");
     expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.goal_satisfaction=");
 
-    expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(2_500);
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"reasoning":string,"must_abstain":boolean,"final_answer":string}');
+    expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(4_000);
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"qualifying_operands":[{"item":string,"ref":string,"speaker":string}],"reasoning":string,"premise_check":{"queried_person":string|null,"attested_holders":[string],"status":"supported"|"grounded_inference"|"only_other_person"|"contradicted_polarity_or_missing"},"must_abstain":boolean,"final_answer":string}');
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("scope=open_partial");
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("how long had X been happening when Y occurred");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("qualifying_operands");
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Plesiosaur|\bACL\b/u);
     expect(extractReaderFinalAnswer(JSON.stringify({
       reasoning: "4 distinct weekdays",
@@ -1456,5 +1469,17 @@ describe("chunked map-reduce reader", () => {
       must_abstain: true,
       final_answer: "Memories lack enough information about Melanie's weekend hobby."
     }))).toBe("Memories lack enough information about Melanie's weekend hobby.");
+    expect(extractReaderFinalAnswer(JSON.stringify({
+      qualifying_operands: [],
+      reasoning: "Only Caroline holds the adoption.",
+      premise_check: { queried_person: "Melanie", attested_holders: ["Caroline"], status: "only_other_person" },
+      must_abstain: false,
+      final_answer: ""
+    }))).toBe("The provided memories do not contain enough information to answer this question.");
+    expect(extractReaderFinalAnswer(JSON.stringify({
+      premise_check: { queried_person: "Melanie", attested_holders: ["Caroline"], status: "only_other_person" },
+      must_abstain: false,
+      final_answer: "Caroline adopted a dog."
+    }))).toBe("Caroline adopted a dog.");
   });
 });

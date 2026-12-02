@@ -361,7 +361,7 @@ export function selectReaderCalculationDisclosure(
     const rj = asRecord(syn?.relational_join), iq = asRecord(syn?.identity_quotient);
     const openPositive = base.semantic_status === "certified_complete" && base.task_answer_bounds?.singleton_answer === "true";
     const hasVerifiedJoinOrDelta = rj !== undefined && ((Array.isArray(rj.joined_bindings) && rj.joined_bindings.length > 0) || typeof rj.goal_pair_day_delta === "number");
-    const hasMultiWeekdayRecurrence = iq?.sort === "recurrence_slot" && Array.isArray(iq.witnessed) && iq.witnessed.length >= 4;
+    const hasMultiWeekdayRecurrence = iq?.sort === "recurrence_slot" && Array.isArray(iq.witnessed) && (iq.witnessed.length >= 4 || (iq.witnessed.length >= 3 && iq.witnessed.every((w) => /^[1-7]$/u.test(String(asRecord(w)?.key ?? "")))));
     const onlyDisqualified = syn?.confirmed_component_count === 0 && syn?.candidate_unknown_component_count === 0 &&
       Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0;
     if (!(openPositive || hasVerifiedJoinOrDelta || hasMultiWeekdayRecurrence || onlyDisqualified)) return undefined;

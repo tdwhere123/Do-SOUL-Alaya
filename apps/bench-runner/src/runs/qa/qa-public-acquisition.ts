@@ -214,25 +214,25 @@ function collectDirectoryOpens(
   return out;
 }
 
-function collectShortTurnExpansions(
+const DEICTIC_SHORT_TURN_RE = /\b(?:this|that)\s+(?:one|series|book|game|show|place|recipe|class|event|thing)\b|\bthese\s+(?:little\s+)?(?:guys|ones)\b|\blike\s+this\b/iu;
+
+export function collectShortTurnExpansions(
   rows: readonly Record<string, unknown>[], deliveryId: string, usedLabels: Set<string>,
   requireWireContinuity = false, skipCandidate?: SkipPublicQaCandidate
 ): PlannedOpenPointerCall[] {
-  const out: PlannedOpenPointerCall[] = [];
+  const deictic: PlannedOpenPointerCall[] = [], ordinary: PlannedOpenPointerCall[] = [];
   for (const [index, row] of rows.entries()) {
-    if (out.length >= MAX_SHORT_TURN_ADJACENT) break;
     const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
-    if (usedLabels.has(label)) continue;
-    if (requireWireContinuity && !hasPositiveWireContinuity(row)) continue;
-    const textBytes = Buffer.byteLength(publicRecallContentText(row), "utf8");
-    if (textBytes <= 0 || textBytes >= SHORT_TURN_MAX_UTF8_BYTES) continue;
-    if (skipCandidate?.({ kind: "expand_short_turn", row }) === true) continue;
-    usedLabels.add(label);
-    out.push({
+    if (usedLabels.has(label) || (requireWireContinuity && !hasPositiveWireContinuity(row))) continue;
+    const text = publicRecallContentText(row), n = Buffer.byteLength(text, "utf8");
+    if (n <= 0 || n >= SHORT_TURN_MAX_UTF8_BYTES || skipCandidate?.({ kind: "expand_short_turn", row }) === true) continue;
+    (DEICTIC_SHORT_TURN_RE.test(text) ? deictic : ordinary).push({
       kind: "expand_short_turn",
       args: { delivery_id: deliveryId, label, byte_budget: CONTINUATION_BYTE_BUDGET, adjacent_turns: 2 }
     });
   }
+  const out = [...deictic, ...ordinary].slice(0, MAX_SHORT_TURN_ADJACENT);
+  for (const step of out) usedLabels.add(String(step.args.label));
   return out;
 }
 
@@ -341,7 +341,7 @@ export function planAdjacentFrontierContinuations(
     openedRootIds.add(cleanTarget.root_id);
     out.push({ source_target: cleanTarget, byte_budget: CONTINUATION_BYTE_BUDGET, adjacent_turns: 2 });
   };
-  const nextFirstCap = maxCalls <= 4 ? maxCalls : Math.max(4, maxCalls - 2);
+  const nextFirstCap = maxCalls <= 2 ? maxCalls : maxCalls <= 5 ? maxCalls - 1 : maxCalls - 2;
   for (const adj of nextCands) {
     if (out.length >= nextFirstCap) break;
     tryPushAdj(adj);

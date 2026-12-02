@@ -50,4 +50,51 @@ describe("QA answer disclosure", () => {
     expect(receipt.context).toContain("observed_count_bounds.bound_status=exact_chromatic");
     expect(receipt.context).toContain("alternatives=[1250(approximate), 1300(prior)]");
   });
+
+  it("renders recurrence_slot distinct_weekdays and omits combine-with-memories when the verified subset is empty", () => {
+    const weekdays = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          identity_quotient: {
+            sort: "recurrence_slot",
+            observed_count_range: [4, 4],
+            witnessed: [{ key: "2" }, { key: "weekday:3" }, { key: "4" }, { key: "6" }]
+          }
+        }
+      }
+    });
+    expect(weekdays.context).toContain("distinct_weekdays=[Tuesday, Wednesday, Thursday, Saturday] (verified_weekday_min=4)");
+
+    const threeWeekdays = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          identity_quotient: {
+            sort: "recurrence_slot",
+            observed_count_range: [3, 3],
+            witnessed: [{ key: "2" }, { key: "4" }, { key: "6" }]
+          }
+        }
+      }
+    });
+    expect(threeWeekdays.context).toContain("distinct_weekdays=[Tuesday, Thursday, Saturday] (verified_weekday_min=3)");
+
+    const emptyVerified = buildQaAnswerContextReceipt(PASSAGES, {
+      calculation: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          confirmed_component_count: 0,
+          disqualified_mentions: [{ reason: "subject_mismatch", speaker: "Melanie", verbatim_quote: "Melanie went." }]
+        }
+      }
+    });
+    expect(emptyVerified.context).toContain(
+      "scope=open_partial: zero qualifying components in verified subset (disqualified mentions below failed subject/scope checks — verify speaker/holder strictly)"
+    );
+    expect(emptyVerified.context).not.toContain("combine with any additional qualifying facts");
+  });
 });

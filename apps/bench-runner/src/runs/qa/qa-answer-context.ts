@@ -144,7 +144,16 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
     const rangePart = isOpenPartial
       ? `verified_min=${String(range[0] ?? "")} (open_subset)`
       : `range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}]`;
-    lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} ${rangePart}${distinctPart} witnessed=[${keys.join(", ")}]`);
+    const weekdayNums = iq.sort === "recurrence_slot"
+      ? [...new Set(keys.flatMap((k) => {
+        const m = /^([1-7])$/u.exec(k) ?? /weekday:([1-7])/u.exec(k);
+        return m !== null ? [m[1]!] : [];
+      }))].sort()
+      : [];
+    const weekdaysPart = weekdayNums.length > 0
+      ? ` distinct_weekdays=[${weekdayNums.map((n) => ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][Number(n) - 1]!).join(", ")}] (verified_weekday_min=${String(weekdayNums.length)})`
+      : "";
+    lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} ${rangePart}${distinctPart} witnessed=[${keys.join(", ")}]${weekdaysPart}`);
   }
   for (const [label, arr, forceChat] of [["confirmed_components", rec.confirmed_components, false], ["candidate_components", rec.candidate_components, true]] as const) {
     if (!Array.isArray(arr) || arr.length === 0) continue;
@@ -223,9 +232,13 @@ function renderCalculation(calculation: QaPublicCalculationDisclosure | undefine
   if (calculation === undefined) return "";
   const u = calculation.unresolved, ob = calculation.observed_count_bounds, ab = calculation.task_answer_bounds;
   const isOpenPartial = calculation.scope_status === "open" && calculation.semantic_status !== "certified_complete";
+  const syn = asRecord(calculation.evidence_synthesis);
+  const zeroQualifying = syn?.confirmed_component_count === 0 && Array.isArray(syn.disqualified_mentions) && syn.disqualified_mentions.length > 0;
   const lines = [
     ...(isOpenPartial
-      ? ["scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
+      ? [zeroQualifying
+        ? "scope=open_partial: zero qualifying components in verified subset (disqualified mentions below failed subject/scope checks — verify speaker/holder strictly)"
+        : "scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
     ...assignedLine("scope_status", calculation.scope_status), ...assignedLine("semantic_status", calculation.semantic_status),
     ...assignedLine("execution_status", calculation.execution_status), ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
     ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction), ...assignedLine("has_informative_bound", calculation.has_informative_bound),

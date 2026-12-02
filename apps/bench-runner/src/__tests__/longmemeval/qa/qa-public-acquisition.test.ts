@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   acquirePublicQaPassages,
+  collectShortTurnExpansions,
   collectZeroPrefixCoveredRootIds,
   planAdjacentFrontierContinuations,
   planDeterministicOpenPointers
@@ -685,5 +686,35 @@ describe("qa-public-acquisition", () => {
     expect(acq.stats.shortTurnExpansions).toBe(1);
     expect(acq.stats.directoryOpens).toBe(1);
     expect(acq.shortTurnResponseIndices).toEqual([0]);
+  });
+
+  it("prioritizes deictic short turns within MAX_SHORT_TURN_ADJACENT and reserves one prev_round_in_session slot for maxCalls 3..5", () => {
+    const shortRow = (label: string, text: string) => ({
+      label, payload_available: true, fragments: [{ start_byte: 0, end_byte: text.length, text }]
+    });
+    const used = new Set<string>();
+    const planned = collectShortTurnExpansions([
+      ...["R01", "R02", "R03", "R04", "R05"].map((label, i) => shortRow(label, `User: ordinary short note ${i}.`)),
+      shortRow("R06", "User: wanting to play this one tonight.")
+    ], "del-deictic", used);
+    expect(planned.map((step) => step.args.label)).toEqual(["R06", "R01", "R02", "R03", "R04"]);
+    expect(planned).toHaveLength(5);
+    expect(used.has("R06")).toBe(true);
+    expect(used.has("R05")).toBe(false);
+
+    const digest = `sha256:${"e".repeat(64)}`;
+    const extraResponses = Array.from({ length: 5 }, (_, i) => ({
+      target: { root_kind: "source_record", root_id: `root-e${i}`, source_version: "v1", content_digest: digest },
+      content: { content: `Short E${i} turn.`, span: { content_start: 0, content_end: 15, content_complete: true } },
+      adjacent_context: [
+        { relation: "next_round_in_session", step: 2, target: { root_kind: "source_record", root_id: `root-e${i}-next2`, source_version: "v1", content_digest: digest }, content: `E${i} next2.` },
+        ...(i === 0 ? [{ relation: "prev_round_in_session", step: 2, target: { root_kind: "source_record", root_id: "root-e0-prev2", source_version: "v1", content_digest: digest }, content: "E0 prev2." }] : [])
+      ]
+    }));
+    const ids = (maxCalls: number) => planAdjacentFrontierContinuations(extraResponses, new Set(), maxCalls)
+      .map((c) => (c.source_target as { root_id: string }).root_id);
+    expect(ids(3)).toEqual(["root-e0-next2", "root-e1-next2", "root-e0-prev2"]);
+    expect(ids(4)).toEqual(["root-e0-next2", "root-e1-next2", "root-e2-next2", "root-e0-prev2"]);
+    expect(ids(5)).toEqual(["root-e0-next2", "root-e1-next2", "root-e2-next2", "root-e3-next2", "root-e0-prev2"]);
   });
 });

@@ -3,7 +3,7 @@ import { hashContentDigest } from "@do-soul/alaya-protocol";
 import { describe, expect, it, vi } from "vitest";
 import { parseNavigationPlan } from "../../../runs/qa/qa-contract-compiler.js";
 import { collectCandidateSpanMenu, surfaceTokenSet, type CandidateSpanMenuEntry } from "../../../runs/qa/qa-span-menu.js";
-import { buildTaskEvidenceContractRequest, buildTaskEvidenceProposals, mergeTaskEvidenceRequests } from "../../../runs/qa/qa-task-evidence-proposals.js";
+import { buildTaskEvidenceContractRequest, buildTaskEvidenceProposals, mergeTaskEvidenceRequests, resolveReferentResolution } from "../../../runs/qa/qa-task-evidence-proposals.js";
 
 const CLOCK = "2023-06-15T12:00:00Z";
 const QUESTION = "Do Maya and Lee share at least two classes of pottery equipment?";
@@ -81,6 +81,35 @@ describe("thin caller task evidence", () => {
       expect(plan.objective.kind).toBe("open_qa");
     }
   );
+
+  it("defaults omitted identity_sort to entity on enumerate and exact_count, and leaves open_qa/latest unset",
+    () => {
+      const enumerate = parseNavigationPlan(JSON.stringify({
+        objective_kind: "enumerate", bridge_queries: [], directory_labels: []
+      }), "Which events has Melanie participated in?", new Set(), CLOCK);
+      expect(enumerate.objective).toEqual({ kind: "enumerate" });
+      expect(enumerate.identitySort).toEqual({ kind: "entity" });
+
+      const exactCount = parseNavigationPlan(JSON.stringify({
+        objective_kind: "exact_count", bridge_queries: [], directory_labels: []
+      }), "How many books did I buy?", new Set(), CLOCK);
+      expect(exactCount.objective).toEqual({ kind: "exact_count" });
+      expect(exactCount.identitySort).toEqual({ kind: "entity" });
+
+      const openQa = parseNavigationPlan(JSON.stringify({
+        objective_kind: "open_qa", identity_sort: "entity", bridge_queries: [], directory_labels: []
+      }), "When did Melanie move?", new Set(), CLOCK);
+      expect(openQa.objective).toEqual({ kind: "open_qa" });
+      expect(openQa.identitySort).toBeUndefined();
+    });
+
+  it("classifies singular deictic mentions as collective_or_deictic unless the slug is a concrete name",
+    () => {
+      expect(resolveReferentResolution(undefined, undefined, undefined, "wanting to play this one")).toBe("collective_or_deictic");
+      expect(resolveReferentResolution(undefined, "this one", "this-one", "wanting to play this one")).toBe("collective_or_deictic");
+      expect(resolveReferentResolution("concrete", undefined, undefined, "wanting to play this one")).toBe("concrete");
+      expect(resolveReferentResolution(undefined, "Xeonoblade", "xeonoblade", "wanting to play this one")).toBeUndefined();
+    });
 
   it("returns the contract with zero candidate spans and zero grounding calls", async () => {
     const chat = vi.fn(async () => "{}");

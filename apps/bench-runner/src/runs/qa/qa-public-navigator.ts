@@ -301,6 +301,12 @@ async function acquireFirstRound(
       if (recoverableTaskCode(err) === undefined) throw err;
     }
   }
+  if (coords?.question_time !== undefined && (coords.evidence_conditions?.length ?? 0) > 0) {
+    try {
+      const timed = await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, { queryCoordinates: { question_time: coords.question_time } });
+      plannerBridgeResponses.push(timed); bridgeResponses.push(timed);
+    } catch (err) { if (recoverableTaskCode(err) === undefined) throw err; }
+  }
   const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
   if (nativeAcquisitionCovered) {
     for (const { kind, args } of planPreferredDirectoryOpens(initialRecall, plan.directoryLabels)) {

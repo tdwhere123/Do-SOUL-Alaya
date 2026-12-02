@@ -22,22 +22,27 @@ const MAX_OBSERVATION_PROPOSALS = 24;
 const MAX_PARSE_OBSERVATIONS = 32;
 
 const BARE_DEMONSTRATIVE_PLURAL_RE = /^(?:those|these|both|several|some|various|multiple)[-_\s]+[a-z0-9]+s$/iu;
+const DEICTIC_MENTION_RE = /\b(?:this|that)\s+(?:one|series|book|game|show|place|recipe|class|event|thing)\b|\bthese\s+(?:little\s+)?(?:guys|ones|critters)\b|\blike\s+this\b/iu;
+const GENERIC_DEICTIC_SLUG_TOKENS = new Set(["one", "series", "book", "game", "show", "place", "recipe", "class", "event", "thing", "guys", "ones", "critters", "this", "that", "these", "those"]);
 const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-function resolveReferentResolution(raw: unknown, rawSlug: unknown, slug: string | undefined, targetText: string): "concrete" | "collective_or_deictic" | undefined {
+export function resolveReferentResolution(raw: unknown, rawSlug: unknown, slug: string | undefined, targetText: string): "concrete" | "collective_or_deictic" | undefined {
   if (raw === "collective_or_deictic" || raw === "concrete") return raw;
   if (typeof rawSlug === "string" && BARE_DEMONSTRATIVE_PLURAL_RE.test(rawSlug.trim())) return "collective_or_deictic";
   if (slug !== undefined && /[a-z0-9]s$/iu.test(slug) && new RegExp(`\\b(?:those|these|both|several|some|various|multiple)\\s+${escapeRegExp(slug.replace(/[-_]/gu, " "))}\\b`, "iu").test(targetText)) {
     return "collective_or_deictic";
   }
-  return BARE_DEMONSTRATIVE_PLURAL_RE.test(targetText.trim().replace(/[.!?]+$/u, "")) ? "collective_or_deictic" : undefined;
+  if (BARE_DEMONSTRATIVE_PLURAL_RE.test(targetText.trim().replace(/[.!?]+$/u, ""))) return "collective_or_deictic";
+  if (!DEICTIC_MENTION_RE.test(targetText)) return undefined;
+  const tokens = (slug ?? "").split(/[-_\s]+/u).filter((t) => t.length > 0);
+  return slug === undefined || tokens.every((t) => GENERIC_DEICTIC_SLUG_TOKENS.has(t)) ? "collective_or_deictic" : undefined;
 }
 
 const PROPOSAL_GROUNDING_SYSTEM = [
   "Ground candidate span observations over [C01..Ck] for Question.",
   "Return ONE JSON object only:",
   '{"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","actor":string,"holder":string,"item_class":string,"entity_slug":string,"state_key":string,"bindings":{string:string},"event_start_date":"YYYY-MM-DD","event_end_date":"YYYY-MM-DD","time_quote":string,"weekday":string,"weekdays":[string],"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"value_quote":string,"state_value":string,"referent_resolution":"concrete"|"collective_or_deictic","goal_ids":[string],"supersedes_ref":string,"same_as_ref":string}],"differences":[{"left_ref":"C01","right_ref":"C02","support":[{"ref":"C03","quote":string}]}]}',
-  "1. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' when the fact belongs to someone outside the person or holder set asked about; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person, holder for who explicitly holds the item or mutable state, item_class for the explicitly supported class of a held item, entity_slug for the referenced object/place/event, state_key for intensive attributes, bindings for named Premise goal variables, and referent_resolution='collective_or_deictic' for plural demonstrative/unenumerated collective mentions (e.g. 'those paintings', 'these workshops', 'both books') when individual referents are not named.",
+  "1. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' when the fact belongs to someone outside the person or holder set asked about; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person, holder for who explicitly holds the item or mutable state, ALWAYS populate item_class with a concise domain noun phrase grounded in the span/question (e.g. 'ice-cream', 'dance-studio', 'nintendo-game', 'fitness-class'), entity_slug for the referenced object/place/event, state_key for intensive attributes, bindings for named Premise goal variables, and referent_resolution='collective_or_deictic' for both plural ('those paintings', 'these little guys') AND singular unnamed deictics ('this one', 'this series', 'food like this') when individual referents are not named.",
   "2. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. Cite applicable goal_ids. For each named role in join_vars, output_vars or required_bindings (including referent/holder), give its value only when the source supports that role; leave unknown roles absent. An adjacent turn label is navigation context and cannot serve as a quote or supply a missing premise. Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value for the same holder & state_key, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event.",
   "3. differences: For two observations with distinct referents explicitly attested by the sources, give their unambiguous C or prior P refs and 1..4 supporting C refs with verbatim quotes that attest the distinction. Different handles or names and missing same_as_ref alone do not attest distinctness. Otherwise return []."
 ].join("\n");

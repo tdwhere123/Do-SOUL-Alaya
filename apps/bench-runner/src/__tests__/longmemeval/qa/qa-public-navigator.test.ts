@@ -172,6 +172,18 @@ describe("qa-public-navigator", () => {
     const runRecall = vi.fn(async (args: Record<string, unknown>) => {
       if (args.task_evidence !== undefined && args.max_results === 20) return finalRecall;
       if (args.query === "Caroline home country") return bridgeRecall;
+      const coords = args.query_coordinates as { question_time?: unknown; evidence_conditions?: unknown } | undefined;
+      if (coords?.question_time !== undefined && coords.evidence_conditions === undefined) {
+        return {
+          response_view: "passage", delivery_id: "del-time-1", total_count: 1,
+          items: [{
+            kind: "source_passage", rank: 1, label: "R01",
+            source_time: { kind: "known", at: "2023-06-15T10:00:00.000Z" }, payload_available: true,
+            fragments: [{ start_byte: 0, end_byte: 40, text: "User: Caroline: cousin's wedding in June.", issued_spans: [] }],
+            coverage: { covered_intervals: [{ start_byte: 0, end_byte: 40 }], more_after: false, next_offset: null }
+          }]
+        };
+      }
       return initialRecall;
     });
 
@@ -270,7 +282,7 @@ describe("qa-public-navigator", () => {
 
     expect(chatCalls).toHaveLength(2);
     expect(nav.stats.plannerStatus).toBe("ok");
-    expect(nav.stats.bridgeRecallCalls).toBe(2);
+    expect(nav.stats.bridgeRecallCalls).toBe(3);
     expect(nav.stats.issuedSpansOffered).toBe(4);
     expect(nav.stats.admittedProposalsSent).toBe(2);
     expect(nav.taskEvidence.observation_proposals?.some((p) => p.mention_span_id === "sp_1111222233334444_S1" && p.source_target !== undefined)).toBe(true);
@@ -1281,9 +1293,13 @@ describe("qa-public-navigator", () => {
     expect(queries).toEqual([
       "When is my Atlas deadline?",
       "project milestone notebook",
+      "When is my Atlas deadline?",
       "Atlas conference deadline",
       "Atlas venue city"
     ]);
+    expect(recallCalls.some((c) => c.task_evidence === undefined && c.query === "When is my Atlas deadline?" && JSON.stringify(c.query_coordinates) === JSON.stringify({
+      question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-12" }] }
+    }))).toBe(true);
     for (const c of recallCalls.filter((x) => x.task_evidence !== undefined)) {
       expect(c.query_coordinates).toEqual({
         question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-12" }] },
@@ -1295,7 +1311,7 @@ describe("qa-public-navigator", () => {
       expect(c.query_coordinates).toBeUndefined();
     }
     expect(round2OpenCalls).toEqual([]);
-    expect(nav.stats.bridgeRecallCalls).toBe(4);
+    expect(nav.stats.bridgeRecallCalls).toBe(5);
     expect(nav.distilledPassages.some((p) => p.content.includes("Atlas submission deadline snippet"))).toBe(true);
   });
 
