@@ -505,7 +505,7 @@ describe("observation action safety invariants", () => {
     expect(bridgeSourceRootCalls).toEqual(["root-future-bridge"]);
     expect(gapAsOfPos.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed", "root-future-bridge"]);
 
-    // (d) The second read reaches its admission floor after the first returned body. Packing and receipt verification still need their own work.
+    // Keep the physical read outcome fixed while varying the total work available for verification and delivery.
     const b1Text = "bridge first target hydrated";
     const expB1 = {
       workspace_id: "ws-safety", root_id: "root-bridge-1", source_version: "v1",
@@ -533,8 +533,9 @@ describe("observation action safety invariants", () => {
     });
     const reserve2 = framingReserve(2);
     for (const { allowance, expectedRoots } of [
-      { allowance: 23, expectedRoots: ["root-seed"] },
-      { allowance: 64, expectedRoots: ["root-seed", "root-bridge-1"] }
+      { allowance: 23, expectedRoots: [] },
+      { allowance: 64, expectedRoots: ["root-seed"] },
+      { allowance: 512, expectedRoots: ["root-seed", "root-bridge-1"] }
     ]) {
       const sourceRootCalls: string[] = [];
       const partialCost = new RequestCostLedger();
@@ -544,7 +545,7 @@ describe("observation action safety invariants", () => {
           acquisition_resources: { work: 1, memory_bytes: 64, native_bytes: 64, sql_internal_work: "unknown" }
         }),
         sourceRoot: (req) => {
-          if ((req.workLimit ?? 0) < allowance - 8) {
+          if (req.rootId === "root-bridge-2") {
             return { row: null, unavailable: false, resourceLimited: true, rowsRead: 0, nativeWork: 0, bytesRead: 0 };
           }
           sourceRootCalls.push(req.rootId);
@@ -561,7 +562,7 @@ describe("observation action safety invariants", () => {
           };
         }
       });
-      const partialLoop = runTaskEvidenceObservationLoop({
+      const runPartial = () => runTaskEvidenceObservationLoop({
         input: {
           ...partialLoopReq,
           budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2 + allowance, memory_bytes: 256_000,
@@ -574,6 +575,13 @@ describe("observation action safety invariants", () => {
         deliveryId: `del-partial-retain-${allowance}`,
         requestDigest: `req-partial-retain-${allowance}`
       });
+      if (expectedRoots.length === 0) {
+        expect(runPartial).toThrow(CoreError);
+        expect(sourceRootCalls).toEqual([]);
+        expect(partialCost.totalBudgetWork()).toBeLessThanOrEqual(reserve2 + allowance);
+        continue;
+      }
+      const partialLoop = runPartial();
       const wire = buildWireForAssembly(partialLoop.index, captureIndexPreviews(partialLoop.index, {}, "ws-safety"),
         captureIndexSourceMetadata(partialLoop.index), partialLoop.surface, 8_192, `del-partial-retain-${allowance}`, undefined);
       expect(sourceRootCalls).toEqual(["root-bridge-1"]);
@@ -586,7 +594,8 @@ describe("observation action safety invariants", () => {
         ? [expect.objectContaining({ covered_bytes: Buffer.byteLength(b1Text), admitted_observations: 0 })]
         : []);
       expect(partialLoop.execution_receipt.task_delivery_receipt?.execution_stop_reason).toBe("budget_exhausted");
-      expect((partialCost.totalBudgetWork() ?? 0)).toBeLessThanOrEqual(allowance);
+      expect(partialLoop.execution_receipt.task_delivery_receipt?.resource_vector.open_actions_taken).toBe(1);
+      expect(partialCost.totalBudgetWork()).toBeLessThanOrEqual(reserve2 + allowance);
     }
 
     // (e) hydrateCallerPinnedObservations hydrates caller-submitted pinned GroundedObservation roots absent from initialIndex into delivery & receipt
@@ -1664,13 +1673,15 @@ describe("observation action safety invariants", () => {
       addedRootIds: ["root-inc-b"],
       newlyCoveredBytes: textB.length,
       trialAcquiredRootIds: new Set(["root-inc-b"]),
-      fitCandidate: () => {
+      fitCandidate: (_trial, roots, meter) => {
         fitWorkDebits.push(cost.snapshot().phases.index?.budget_work ?? 0);
+        meter.charge(roots.length, 0, "inspect candidate roots");
         return false;
       }
     });
     expect(fitWorkDebits).toHaveLength(1);
     expect(fitWorkDebits[0]).toBeGreaterThan(1);
+    expect(repacked.spentWork).toBeGreaterThan(fitWorkDebits[0]!);
     expect(cost.totalBudgetWork()).toBe(repacked.spentWork);
     expect(repacked.spentWork).toBeLessThanOrEqual(fundedFallbackWork);
     expect(repacked.retainIncumbentBackup).toBe(true);
@@ -1711,7 +1722,8 @@ describe("observation action safety invariants", () => {
       addedRootIds: ["root-inc-b"],
       newlyCoveredBytes: textB.length,
       trialAcquiredRootIds: new Set(["root-inc-b"]),
-      fitCandidate: (trial) => {
+      fitCandidate: (trial, roots, meter) => {
+        meter.charge(roots.length, 0, "inspect candidate roots");
         const totalPreviewBytes = [...trial.previews.values()].reduce((s, p) => s + Buffer.byteLength(p, "utf8"), 0);
         fitLengths.push(totalPreviewBytes);
         return totalPreviewBytes <= 32;
