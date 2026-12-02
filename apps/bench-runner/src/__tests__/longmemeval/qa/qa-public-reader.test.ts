@@ -1172,6 +1172,57 @@ describe("chunked map-reduce reader", () => {
     });
     expect(selectReaderCalculationDisclosure(closedRecall)).toEqual(closedRecall.task_delivery_receipt);
 
+    // Lemma 2.1a conservative open-scope disclosure gate
+    expect(selectReaderCalculationDisclosure(groundedOpenRecall, { conservativeOpenScope: true })).toBeUndefined();
+    expect(selectReaderCalculationDisclosure(disqualifiedOpenRecall, { conservativeOpenScope: true })).toBeUndefined();
+    expect(selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          confirmed_component_count: 0,
+          candidate_unknown_component_count: 0,
+          has_any_non_disqualified_evidence: false,
+          disqualified_mentions: [{ observation_id: "o1", reason: "subject_mismatch", speaker: "Melanie", verbatim_quote: "Melanie went." }]
+        }
+      }
+    }, { conservativeOpenScope: true })).toMatchObject({
+      scope_status: "open",
+      semantic_status: "partial_with_bounds"
+    });
+    expect(selectReaderCalculationDisclosure(closedRecall, { conservativeOpenScope: true })).toEqual(closedRecall.task_delivery_receipt);
+    expect(selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "certified_complete",
+        task_answer_bounds: { min: 1, max: "unbounded", singleton_answer: "true" },
+        evidence_synthesis: { has_any_non_disqualified_evidence: true, confirmed_component_count: 2 }
+      }
+    }, { conservativeOpenScope: true })).toBeDefined();
+    expect(selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          has_any_non_disqualified_evidence: true,
+          relational_join: { goal_pair_day_delta: 14, joined_bindings: [] }
+        }
+      }
+    }, { conservativeOpenScope: true })).toBeDefined();
+    expect(selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          has_any_non_disqualified_evidence: true,
+          identity_quotient: {
+            sort: "recurrence_slot",
+            witnessed: [{ key: "1" }, { key: "2" }, { key: "3" }, { key: "4" }]
+          }
+        }
+      }
+    }, { conservativeOpenScope: true })).toBeDefined();
+
     const splitJoinCtx = formatPublicRecallContext(PASSAGES, {
       calculation: {
         scope_status: "open",
@@ -1201,6 +1252,7 @@ describe("chunked map-reduce reader", () => {
     expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(2_500);
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"reasoning":string,"must_abstain":boolean,"final_answer":string}');
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("scope=open_partial");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("how long had X been happening when Y occurred");
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Plesiosaur|\bACL\b/u);
     expect(extractReaderFinalAnswer(JSON.stringify({
       reasoning: "4 distinct weekdays",

@@ -17,7 +17,7 @@ import {
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
-import { normalizeBindingValue, reconcileObservationBindings } from "./premise-bindings.js";
+import { isProposalIdentifierGroundedInExposure, normalizeBindingValue, reconcileObservationBindings } from "./premise-bindings.js";
 import { resolveSpanTurnAttribution, verifyCatalogBoundToExposure } from "./span-catalog.js";
 
 const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
@@ -112,6 +112,9 @@ function admitObservationWithVerifiedCatalog(
   if (operandFailure !== null) return operandFailure;
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
+  if (options?.verify_proposal_operands === true && !isProposalIdentifierGroundedInExposure(exposure.text, candidate.canonical_key, bindingResult.bindings)) {
+    return reject(candidate.observation_id, "quote_mismatch", "proposed entity or canonical_key identifier has no lexical grounding in exposure text");
+  }
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);
   const subjectMatch = resolveAdmittedSubjectMatch(
     candidate.subject_match, exposure, mentionSpan, supporting.spans, bindingResult.bindings, options

@@ -309,6 +309,18 @@ async function acquireFirstRound(
       await openFallbackPointer(pointerAcq, args, kind, openFullPointer);
     }
     if (!receipt.scopeExhaustedWithinBudget) {
+      const initialSkip = buildBridgeRowSkipper({
+        priorPages: [taskPage, ...pointerAcq.pointerResponses], currentPage: initialRecall, pointerResponses: pointerAcq.pointerResponses,
+        adjacentPointerActions, workspaceId, ...(receipt.recoverableProofPins === undefined ? {} : { receiptPins: receipt.recoverableProofPins })
+      });
+      const initialRem = Math.min(5, Math.max(0, PRE_GROUNDING_POINTER_BUDGET - pointerAcq.stats.openPointerAttempts));
+      if (initialRem > 0) {
+        mergeAcquisitionState(pointerAcq, await acquirePublicQaPassages({
+          question: input.question, initialRecall, preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
+          maxOpenPointerCalls: initialRem, maxDirectoryOpens: 1, shortTurnFirst: true, onlyWireSignaledContinuity: true,
+          skipCandidate: initialSkip, runOpenPointer: openFullPointer
+        }));
+      }
       const seenBridgePages: unknown[] = [];
       for (const br of [...receiptBridgeResponses, ...plannerBridgeResponses]) {
         const rem = MAX_OPEN_POINTER_TOTAL - 10 - pointerAcq.stats.openPointerAttempts;
@@ -352,10 +364,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   });
   const queryCoordinates = plan.queryCoordinates;
   const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
-  const recallBridge = (query: string) => {
-    const coords = adaptCoordinatesForQuery(queryCoordinates, query);
-    return runRecallWithSpanFallback(input.runRecall, query, input.isoClock, 24, coords === undefined ? undefined : { queryCoordinates: coords });
-  };
+  const recallBridge = (query: string) => runRecallWithSpanFallback(input.runRecall, query, input.isoClock, 24);
   const adjacentPointerActions = new Map<unknown, Record<string, unknown>>();
   const openFullPointer = async (args: Record<string, unknown>) => {
     let response: unknown;
@@ -455,9 +464,12 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   if (converged.mapInvoked) {
     const seenOrigins = new Set<QaDeliveredCandidate>(distilledPassages.map(resolveCandidateOrigin));
     let chars = distilledPassages.reduce((s, p) => s + p.content.length, 0);
-    for (const p of packed.passages) {
-      if ((packed.tierByObjectId.get(p.objectId) ?? 2) !== 0 || seenOrigins.has(p)) continue;
-      if (distilledPassages.length < 24 && chars + p.content.length <= 12_000) {
+    const backfill = packed.passages
+      .map((p, idx) => ({ p, idx, tier: packed.tierByObjectId.get(p.objectId) ?? 2 }))
+      .filter(({ p, tier }) => (tier === 0 || tier === 1) && !seenOrigins.has(p))
+      .sort((a, b) => a.tier - b.tier || a.idx - b.idx);
+    for (const { p } of backfill) {
+      if (distilledPassages.length < 22 && chars + p.content.length <= 14_000) {
         distilledPassages.push(p); seenOrigins.add(p); chars += p.content.length;
       }
     }

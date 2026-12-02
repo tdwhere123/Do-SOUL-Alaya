@@ -21,16 +21,16 @@ const HYPOTHETICAL_REALIZATION_STATES: readonly RealizationState[] = ["realized_
 export const COORDINATE_PLANNER_SYSTEM = [
   "Plan bounded public memory navigation for Question given Current date, Initial snippets, and Directory lines.",
   "Return ONE JSON object only with this exact schema:",
-  '{"question_time_intervals":[],"qualifying_time_intervals":[],"as_of_date":"YYYY-MM-DD"|null,"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest"|"at_least_k","threshold_k":integer|null,"identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot"|"holder_item_class","holders":[string],"subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join"|"actor_endpoint_delta","premise_descriptions":[string],"premise_goals":[{"goal_id":string,"predicate":string,"endpoint_order":0|1,"join_vars":[string],"output_vars":[string],"focus_tokens":[string],"required_bindings":{string:string}}]}',
-  '1. question_time_intervals, qualifying_time_intervals, & as_of_date: question_time_intervals is a relaxable retrieval preference ([{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}], widened +-3 days when helpful for retrieval; [] otherwise). qualifying_time_intervals is the exact unpadded hard qualifying window ([{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]) emitted ONLY when Question explicitly requires qualifying events/counts to fall inside a stated date range/month/period (NEVER widen +-3 days; [] when Question has no hard window). When Question specifies a calendar month/period OR a relative window anchored to Current date (e.g. a week ago, last month, in the past three months, in January and March), emit BOTH question_time_intervals (padded +-3d) AND qualifying_time_intervals (exact calendar range, or [Current-11d, Current-3d] for a week ago) so out-of-window events are disqualified. as_of_date is "YYYY-MM-DD" or null, emitted ONLY when Question asks for state/residence/role/count as of or prior to a specific historical cutoff date earlier than Current date (omit/null for current state as of Current date).',
-  "2. bridge_queries (2..6 diverse <=8-word queries): Do NOT echo distractors or channels already covered in Initial snippets; probe complementary hypotheses, the queried person's own status/family/life when snippets show another speaker, and concrete venues/items/substitutes.",
+  '{"question_time_intervals":[],"qualifying_time_intervals":[],"as_of_date":"YYYY-MM-DD"|null,"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest"|"at_least_k","threshold_k":integer|null,"identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot"|"holder_item_class"|null,"holders":[string],"subject_requirement":"attributed_match"|"any","target_subject":string|null,"include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join"|"actor_endpoint_delta","premise_descriptions":[string],"premise_goals":[{"goal_id":string,"predicate":string,"endpoint_order":0|1,"join_vars":[string],"output_vars":[string],"focus_tokens":[string],"required_bindings":{string:string}}]}',
+  '1. question_time_intervals, qualifying_time_intervals, & as_of_date: question_time_intervals filters conversation RECORDING dates (date= on snippets), NEVER distant biographical years ("4 years ago", "in childhood"), NEVER future horizons ("this weekend", "next week"), and NEVER dates copied from Initial snippets or Directory lines! Emit [] for BOTH question_time_intervals and qualifying_time_intervals whenever Question asks "When did...", asks about habitual/general/all-time facts ("how many days a week", "which events has X participated in", "where did X move from"), or states no explicit past recording period in Question itself. Only when Question explicitly restricts events to a stated past calendar month/range or recent relative window ("in February", "a week ago", "in the past three months"), emit question_time_intervals (padded +-3d) and qualifying_time_intervals (exact calendar range, or [Current-11d, Current-3d] for "a week ago"). as_of_date is "YYYY-MM-DD" or null, emitted ONLY for state/count as of an explicit historical cutoff date earlier than Current date.',
+  '2. bridge_queries (2..6 concise 2..6-word keyword/phrase queries, NOT full question sentences): When Initial snippets mention an unnamed referent ("my home country", "that conference", "this game"), include a bridge query pairing the person/topic with that exact phrase ("Caroline home country", "ACL submission deadline"); also probe lexical synonyms and concrete life domains ("Caroline single breakup partner", "Nate recommend book movie game", "John job company degree house").',
   "3. directory_labels (0..4 labels like R17): Select unread Directory labels (e.g. R17), or Initial snippet labels needing adjacent turns.",
-  "4. evidence_conditions (0..4 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 exact anchor words.",
-  "5. subject_requirement: 'attributed_match' whenever Question asks about a specific person/speaker/user/possessor; 'any' only when ranging over all people.",
+  "4. evidence_conditions (0..4 items): Expected atomic statement(s) with speaker ('user' for all user utterances and all named-person multi-party chats like 'User: Melanie:'; 'assistant' ONLY when the AI Assistant itself stated the fact) and 1..4 exact anchor words.",
+  "5. subject_requirement & target_subject: 'attributed_match' whenever Question asks about a specific person/speaker/user/possessor ('any' only when ranging over all people); set target_subject to that person's name (e.g. 'Melanie', 'Caroline', 'Nate', or 'user' for first-person I/my; null when 'any').",
   "6. include_hypothetical: true when Question asks about preferences, ideals, plans, goals, wishes, recommendations, future intentions, OR when a scheduled/upcoming/hosted event is taking place.",
   "7. premise_mode & premise_descriptions: NEVER use exact_count for elapsed duration (how many days/weeks/months had X been happening when Y, or time between X and Y); use objective_kind open_qa with premise_mode endpoint_delta and premise_goals (endpoint_order 0 and 1). 'endpoint_delta' for time elapsed between two events [earlier, later]; 'same_referent_join' for one entity satisfying joint predicates [pred1, pred2, ...]; 'actor_endpoint_delta' for elapsed time across actor-joined events [earlier, later]; else 'none' with [].",
   "8. premise_goals: When the answer needs two distinct facts, name each fact and its role. For a date difference give the two events separately with endpoint_order 0 and 1. For a join name the variable both facts must share. Alternative search phrasings belong in evidence_conditions. Omit goals for a single fact. Use referent, actor, entity, event_instance, state_key, or a specific snake_case role matching [a-z][a-z0-9_]{0,31}.",
-  "9. Use at_least_k only for an explicit minimum count of qualifying members. Set threshold_k to the positive integer count (null for other objectives). Use identity_sort weekday_slot when counting distinct days of the week (how many days a week), activity_slot when counting recurring classes/activities, and holder_item_class for classes shared by named holders; list every required holder in holders (otherwise [])."
+  "9. Set identity_sort to null whenever objective_kind is open_qa or latest! On count/enumerate objectives, use weekday_slot when counting distinct days of the week (how many days a week), activity_slot for recurring classes/activities, holder_item_class for classes shared by named holders (list holders, else []), event_instance for events, or entity for objects/places. Use at_least_k only for an explicit minimum threshold_k."
 ].join("\n");
 
 export interface NavigationPlan {
@@ -41,6 +41,7 @@ export interface NavigationPlan {
   readonly objective: TaskObjective;
   readonly identitySort?: ObservationIdentitySort;
   readonly subjectRequirement: "any" | "attributed_match";
+  readonly targetSubject?: string;
   readonly allowedRealizationStates: readonly RealizationState[];
   readonly temporalRequirement?: TaskTemporalRequirement;
   readonly premiseGoals?: readonly PremiseGoal[];
@@ -310,19 +311,32 @@ function compileObjective(rec: Record<string, unknown>, asOfIso?: string, clockI
   return { kind: "open_qa", ...asOf };
 }
 
+export type PlannerObservedContext = Readonly<{ minIsoDate?: string; hasAssistantTurns?: boolean }>;
+
 export function parseNavigationPlan(
-  raw: string, question: string, validLabels: ReadonlySet<string>, clockIso?: string
+  raw: string, question: string, validLabels: ReadonlySet<string>, clockIso?: string, observedContext?: PlannerObservedContext
 ): NavigationPlan {
   const rec = parseJsonLenient(raw);
   if (rec === undefined) return fallbackNavigationPlan(question, clockIso);
-  const intervals = parseDateIntervals(rec.question_time_intervals);
+  const rawIntervals = parseDateIntervals(rec.question_time_intervals);
+  const maxIsoDate = clockIso !== undefined && /^\d{4}-\d{2}-\d{2}/u.test(clockIso) ? clockIso.slice(0, 10) : undefined;
+  const minObservedDayMs = observedContext?.minIsoDate !== undefined ? parseUtcCalendarDayMs(observedContext.minIsoDate) : undefined;
+  const minAllowedDayMs = minObservedDayMs !== undefined ? minObservedDayMs - 120 * 86_400_000 : undefined;
+  const intervals = rawIntervals.flatMap((iv) => {
+    if (maxIsoDate !== undefined && iv.start > maxIsoDate) return [];
+    const end = maxIsoDate !== undefined && iv.end > maxIsoDate ? maxIsoDate : iv.end;
+    if (minAllowedDayMs !== undefined && (parseUtcCalendarDayMs(end) ?? Infinity) < minAllowedDayMs) return [];
+    return iv.start <= end ? [{ start: iv.start, end }] : [];
+  });
   const qualifyingIntervals = parseDateIntervals(rec.qualifying_time_intervals);
   const validConditions = (Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions : [])
     .flatMap((rawCond) => {
       const cond = asPublicRecord(rawCond);
       if (cond === undefined) return [];
+      const rawSpk = typeof cond.speaker === "string" ? cond.speaker.trim().toLowerCase() : "user";
+      const normSpeaker = rawSpk === "assistant" && observedContext?.hasAssistantTurns !== false ? "assistant" : "user";
       const anchors = matchQueryAnchors(question, Array.isArray(cond.anchors) ? cond.anchors : []);
-      const parsedCond = CallerQueryCoordinatesSchema.safeParse({ evidence_conditions: [{ ...cond, anchors }], evidence_relation: "derived" });
+      const parsedCond = CallerQueryCoordinatesSchema.safeParse({ evidence_conditions: [{ ...cond, speaker: normSpeaker, anchors }], evidence_relation: "derived" });
       return parsedCond.success ? [parsedCond.data.evidence_conditions![0]!] : [];
     }).slice(0, MAX_EVIDENCE_CONDITIONS);
   const coordCandidate = CallerQueryCoordinatesSchema.safeParse({
@@ -345,11 +359,13 @@ export function parseNavigationPlan(
   const explicitAsOf = extractExplicitAsOfDate(question, clockIso);
   const asOfDate = explicitAsOf ?? parseValidIsoDate(rec.as_of_date);
   const asOfIso = asOfDate !== undefined ? `${asOfDate}T23:59:59.999Z` : undefined;
-  const identitySort = compileIdentitySort(rec);
-  const objective = rec.identity_sort === "holder_item_class" && identitySort === undefined
+  const rawIdentitySort = compileIdentitySort(rec);
+  const objective = rec.identity_sort === "holder_item_class" && rawIdentitySort === undefined
     ? compileObjective({ objective_kind: "open_qa" }, asOfIso)
     : compileObjective(rec, asOfIso, clockIso);
+  const effectiveIdentitySort = objective.kind === "open_qa" || objective.kind === "latest" ? undefined : rawIdentitySort;
   const subjectRequirement = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
+  const targetSubject = subjectRequirement === "attributed_match" ? normalizeBindingValueForKey("actor", rec.target_subject) : undefined;
   const allowedRealizationStates = rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES;
   const temporalRequirement: TaskTemporalRequirement = (qualifyingIntervals.length > 0 ? compileTemporalRequirementFromIntervals(qualifyingIntervals, clockIso) : undefined) ?? { kind: "any" };
   const { premiseGoals, premiseDescriptions } = compilePremiseGoals(rec, validConditions);
@@ -357,7 +373,8 @@ export function parseNavigationPlan(
     status: "ok",
     ...(queryCoordinates === undefined ? {} : { queryCoordinates }),
     bridgeQueries, directoryLabels, objective, subjectRequirement, allowedRealizationStates,
-    ...(identitySort === undefined ? {} : { identitySort }),
+    ...(targetSubject === undefined ? {} : { targetSubject }),
+    ...(effectiveIdentitySort === undefined ? {} : { identitySort: effectiveIdentitySort }),
     temporalRequirement,
     ...(premiseGoals === undefined ? {} : { premiseGoals }),
     ...(premiseDescriptions === undefined ? {} : { premiseDescriptions })
@@ -368,15 +385,37 @@ export function parseNavigationPlan(
 export async function planPublicRecallNavigation(
   input: Readonly<{ question: string; questionDate: string; isoClock?: string; initialRecall: unknown; chat: QaChatFn }>
 ): Promise<NavigationPlan> {
+  const recallRows = collectPublicRecallRows(input.initialRecall);
+  const dirRows = collectDirectoryRows(input.initialRecall);
   const validLabels = new Set<string>([
-    ...collectDirectoryRows(input.initialRecall).filter((r) => typeof r.label === "string").map((r) => String(r.label)),
-    ...collectPublicRecallRows(input.initialRecall).map((r, i) => typeof r.label === "string" ? r.label : `R${String(i + 1).padStart(2, "0")}`)
+    ...dirRows.filter((r) => typeof r.label === "string").map((r) => String(r.label)),
+    ...recallRows.map((r, i) => typeof r.label === "string" ? r.label : `R${String(i + 1).padStart(2, "0")}`)
   ]);
+  const observedDates: string[] = [];
+  for (const row of recallRows) {
+    const st = asPublicRecord(row.source_time);
+    const d = st?.kind === "known" && typeof st.at === "string" ? parseValidIsoDate(st.at.slice(0, 10)) : undefined;
+    if (d !== undefined) observedDates.push(d);
+  }
+  for (const entry of dirRows) {
+    if (typeof entry.date === "string") {
+      const d = parseValidIsoDate(entry.date.slice(0, 10));
+      if (d !== undefined) observedDates.push(d);
+    }
+  }
+  const minIsoDate = observedDates.length > 0 ? observedDates.reduce((min, d) => (d < min ? d : min)) : undefined;
+  const hasAssistantTurns = recallRows.length > 0
+    ? recallRows.some((row) => /(?:^|\n)Assistant:\s/u.test(publicRecallContentText(row)))
+    : undefined;
+  const observedContext: PlannerObservedContext = {
+    ...(minIsoDate === undefined ? {} : { minIsoDate }),
+    ...(hasAssistantTurns === undefined ? {} : { hasAssistantTurns })
+  };
   const clockIso = resolveContractClockIso(input.isoClock, input.questionDate);
   try {
     return parseNavigationPlan(
       await input.chat(COORDINATE_PLANNER_SYSTEM, formatPlannerInput(input.question, input.questionDate, input.initialRecall)),
-      input.question, validLabels, clockIso
+      input.question, validLabels, clockIso, observedContext
     );
   } catch { return fallbackNavigationPlan(input.question, clockIso); }
 }

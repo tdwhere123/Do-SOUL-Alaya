@@ -1,5 +1,6 @@
 import {
   VariableBindingsSchema,
+  ftsSurfaceTokens,
   type DisqualificationReason,
   type GroundedObservation,
   type GroundedObservationInput,
@@ -168,6 +169,31 @@ function sameRequiredBindings(left: VariableBindings | undefined, right: Variabl
 }
 
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+/** Rejects hallucinated entity/canonical_key handles whose substantive tokens have no lexical match in the exposure. */
+export function isProposalIdentifierGroundedInExposure(
+  exposureText: string,
+  canonicalKey: string | undefined,
+  bindings: Readonly<Record<string, string>> | undefined
+): boolean {
+  const expTokens = ftsSurfaceTokens(exposureText.normalize("NFKC").toLowerCase()).map((t) => t.text);
+  for (const val of [canonicalKey, bindings?.entity, bindings?.event_instance]) {
+    if (val === undefined) continue;
+    const candTokens = ftsSurfaceTokens(val.normalize("NFKC").toLowerCase())
+      .map((t) => t.text)
+      .filter((t) => /\p{L}/u.test(t) && (t.length >= 3 || CJK_RE.test(t)));
+    if (candTokens.length === 0) continue;
+    const grounded = candTokens.some((ct) =>
+      expTokens.some((et) =>
+        et === ct ||
+        (et.length >= 4 && ct.length >= 4 && et.slice(0, 4) === ct.slice(0, 4)) ||
+        (et.length >= 3 && ct.length >= 3 && (et.includes(ct) || ct.includes(et)))
+      )
+    );
+    if (!grounded) return false;
+  }
+  return true;
+}
 
 function lexicalTokens(text: string): readonly string[] {
   return (text.normalize("NFKC").toLowerCase().match(/\p{Script=Han}+|[\p{L}\p{N}]+/gu) ?? [])

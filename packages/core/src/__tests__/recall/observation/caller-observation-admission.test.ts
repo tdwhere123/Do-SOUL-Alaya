@@ -154,4 +154,32 @@ describe("caller observation admission", () => {
     });
     expect(reduced.evidence_synthesis.confirmed_components[0]?.speaker).toBe("Caroline");
   });
+
+  it("rejects ungrounded canonical_key/entity proposals under verify_proposal_operands while admitting lexically grounded identifiers", () => {
+    const drExp = makeExp("dr-patel", "User: I see Dr. Patel, it's every two weeks.");
+    const drCat = catWith(drExp, ["User: I see Dr. Patel, it's every two weeks."]);
+    const drSpan = requireHostSpan(drCat, "User: I see Dr. Patel, it's every two weeks.");
+    const gradExp = makeExp("emma-grad", "User: I attended Emma's preschool graduation.");
+    const gradCat = catWith(gradExp, ["User: I attended Emma's preschool graduation."]);
+    const gradSpan = requireHostSpan(gradCat, "User: I attended Emma's preschool graduation.");
+
+    const drRes = admitGroundedObservations(drCat, [{
+      observation_id: "hallucinated-doctor", task_revision: "rev-plan", root_id: drExp.root_id,
+      source_version: drExp.source_version, content_digest: drExp.content_digest,
+      mention_span_id: drSpan.span_id, canonical_key: "dr-johnson", bindings: { entity: "dr.-johnson" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }
+    }], { verify_proposal_operands: true });
+    expect(drRes.results[0]).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+
+    const gradRes = admitGroundedObservations(gradCat, [{
+      observation_id: "grounded-grad", task_revision: "rev-plan", root_id: gradExp.root_id,
+      source_version: gradExp.source_version, content_digest: gradExp.content_digest,
+      mention_span_id: gradSpan.span_id, canonical_key: "emma-graduation-ceremony",
+      bindings: { entity: "emma-graduation-ceremony" },
+      subject_match: "true", category_match: "true", realization_state: "realized_historical",
+      temporal_reading: { kind: "undated" }
+    }], { verify_proposal_operands: true });
+    expect(gradRes.results[0]?.status).toBe("admitted");
+  });
 });

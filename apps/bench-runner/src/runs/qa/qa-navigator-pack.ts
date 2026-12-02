@@ -14,7 +14,7 @@ export interface DistilledProofOptions {
   readonly workspaceId?: string;
 }
 
-export const TOP_TIER_ANCHOR_PASSAGES = 2;
+export const TOP_TIER_ANCHOR_PASSAGES = 4;
 export const MAX_DISTILLED_UNION_PASSAGES = 32;
 export const MAX_DISTILLED_UNION_CHARS = 22_000;
 const MAX_SINGLE_UNION_PASSAGE_CHARS = 10_000;

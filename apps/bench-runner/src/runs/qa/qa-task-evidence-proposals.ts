@@ -50,7 +50,8 @@ export interface BuiltTaskEvidenceProposals {
 
 function parseObservationProposals(
   rawList: unknown, menu: readonly CandidateSpanMenuEntry[], byRef: ReadonlyMap<string, CandidateSpanMenuEntry>,
-  identitySort?: ObservationIdentitySort, premiseGoals?: readonly PremiseGoal[], priorProposals?: readonly CallerObservationProposal[]
+  identitySort?: ObservationIdentitySort, premiseGoals?: readonly PremiseGoal[], priorProposals?: readonly CallerObservationProposal[],
+  targetSubject?: string
 ): { readonly proposals: CallerObservationProposal[]; readonly equalityProposals: CallerEqualityEdgeProposal[]; readonly refIndices: ReadonlyMap<string, readonly number[]> } {
   const isWeekdaySort = identitySort?.kind === "recurrence_slot" && identitySort.projection === "weekday";
   const knownGoalIds = new Set((premiseGoals ?? []).map((g) => g.goal_id));
@@ -62,7 +63,7 @@ function parseObservationProposals(
     const ref = typeof obs?.ref === "string" ? obs.ref.trim().toUpperCase() : "";
     const target = byRef.get(ref);
     if (target === undefined) continue;
-    const subj = obs?.subject_match === "true" || obs?.subject_match === "false" || obs?.subject_match === "unknown" ? obs.subject_match : "unknown";
+    let subj: "true" | "false" | "unknown" = obs?.subject_match === "true" || obs?.subject_match === "false" || obs?.subject_match === "unknown" ? obs.subject_match : "unknown";
     const cat = obs?.category_match === "true" || obs?.category_match === "false" || obs?.category_match === "unknown" ? obs.category_match : "unknown";
     const real = obs?.realization_state === "realized_current" || obs?.realization_state === "realized_historical" ||
       obs?.realization_state === "planned_or_hypothetical" || obs?.realization_state === "unknown"
@@ -71,6 +72,13 @@ function parseObservationProposals(
     const entity = slug === undefined ? undefined : normalizeBindingValueForKey("entity", obs?.entity_slug);
     const actor = normalizeBindingValueForKey("actor", obs?.actor);
     const holder = normalizeBindingValueForKey("holder", obs?.holder);
+    if (targetSubject !== undefined && targetSubject !== "user" && targetSubject !== "assistant" && subj === "true") {
+      const obsSubject = actor ?? (target.speaker !== undefined ? normalizeBindingValueForKey("actor", target.speaker) : undefined);
+      if (obsSubject !== undefined && obsSubject !== "user" && obsSubject !== "assistant" && obsSubject !== targetSubject) {
+        const mentionsTarget = target.text.normalize("NFKC").toLowerCase().includes(targetSubject.replace(/-/gu, " ")) && holder === targetSubject;
+        if (!mentionsTarget) subj = "false";
+      }
+    }
     const itemClass = normalizeBindingValueForKey("item_class", obs?.item_class);
     const topStateKey = normalizeBindingValueForKey("state_key", obs?.state_key);
     const recurrenceSlot = normalizeBindingValueForKey("recurrence_slot", obs?.recurrence_slot);
@@ -234,7 +242,7 @@ function formatPremiseGoalPromptLine(goal: PremiseGoal, description: string | un
 
 type TaskEvidenceContractOptions = Readonly<{
   objective: TaskObjective; identitySort?: ObservationIdentitySort;
-  subjectRequirement?: "any" | "attributed_match"; allowedRealizationStates?: readonly RealizationState[];
+  subjectRequirement?: "any" | "attributed_match"; targetSubject?: string; allowedRealizationStates?: readonly RealizationState[];
   temporalRequirement?: TaskTemporalRequirement; premiseGoals?: readonly PremiseGoal[];
 }>;
 
@@ -287,7 +295,7 @@ export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOpti
     if (parsed === undefined || (!Array.isArray(parsed.observations) && !Array.isArray(parsed.differences))) {
       return fallback("fallback");
     }
-    const { proposals, equalityProposals, refIndices } = parseObservationProposals(parsed.observations, input.menu, byRef, input.identitySort, input.premiseGoals, input.priorProposals);
+    const { proposals, equalityProposals, refIndices } = parseObservationProposals(parsed.observations, input.menu, byRef, input.identitySort, input.premiseGoals, input.priorProposals, input.targetSubject);
     const differenceProposals = resolveWitnessedDifferenceProposals(parsed.differences, proposals, refIndices, byRef, input.priorProposals);
     return {
       request: CallerTaskEvidenceRequestSchema.parse({

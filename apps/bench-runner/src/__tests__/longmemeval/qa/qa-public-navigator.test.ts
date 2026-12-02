@@ -288,7 +288,7 @@ describe("qa-public-navigator", () => {
     const primaryCoordCall = recallArgs.find((c) => c.query === "Where did Caroline move from 4 years ago?" && c.query_coordinates !== undefined);
     expect(primaryCoordCall?.query_coordinates).toEqual(expectedCoords);
     const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
-    expect(bridgeArgs?.query_coordinates).toEqual(expectedCoords);
+    expect(bridgeArgs?.query_coordinates).toBeUndefined();
     expect(recallArgs.filter((c) => c.task_evidence !== undefined)).toEqual([
       expect.objectContaining({
         response_view: "passage",
@@ -338,7 +338,11 @@ describe("qa-public-navigator", () => {
     const chat = vi.fn(async (system: string) => {
       if (system.includes("bridge_queries")) {
         return JSON.stringify({
-          question_time_intervals: [{ start: "2020-01-01", end: "2020-03-31" }, { start: "2023-02-30", end: "2023-03-01" }],
+          question_time_intervals: [
+            { start: "2023-02-01", end: "2023-03-31" },
+            { start: "2020-01-01", end: "2020-03-31" },
+            { start: "2023-02-30", end: "2023-03-01" }
+          ],
           evidence_conditions: [],
           bridge_queries: [],
           directory_labels: [],
@@ -359,7 +363,7 @@ describe("qa-public-navigator", () => {
 
     const coordRecalls = recallCalls.filter((c) => c.query_coordinates !== undefined);
     expect(coordRecalls).toHaveLength(2);
-    expect(coordRecalls[0]?.query_coordinates).toEqual({ question_time: { intervals: [{ start: "2020-01-01", end: "2020-03-31" }] } });
+    expect(coordRecalls[0]?.query_coordinates).toEqual({ question_time: { intervals: [{ start: "2023-02-01", end: "2023-03-31" }] } });
     expect(nav.taskEvidence.contract.temporal_requirement).toEqual({ kind: "any" });
     expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "passage")).toBe(true);
     expect(recallCalls.some((c) => c.response_view === "passage" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
@@ -461,13 +465,11 @@ describe("qa-public-navigator", () => {
     expect(nav.mapInvoked).toBe(true);
     const frontierIdx = nav.distilledPassages.findIndex((p) => p.content.includes("club boatyard")) + 1;
     const rowingIdx = nav.distilledPassages.findIndex((p) => p.content.includes("coastal rowing club")) + 1;
-    const unhitAnchorIdx = nav.distilledPassages.findIndex((p) => p.content.includes("Routine daily log entry number 2")) + 1;
-    const unhitNonAnchorIdx = nav.distilledPassages.findIndex((p) => p.content.includes("Routine daily log entry number 8"));
+    const unhitTier2Idx = nav.distilledPassages.findIndex((p) => p.content.includes("Routine daily log entry number 14"));
     expect(frontierIdx).toBeGreaterThan(0);
     expect(rowingIdx).toBeGreaterThan(0);
-    expect(unhitAnchorIdx).toBe(0);
-    expect(nav.distilledPassages.filter((p) => p.content.includes("Routine daily log entry")).length).toBeLessThanOrEqual(2);
-    expect(unhitNonAnchorIdx).toBe(-1);
+    expect(rowingIdx).toBeLessThanOrEqual(5);
+    expect(unhitTier2Idx).toBe(-1);
     expect(nav.pinnedExcerpts.some((line) => line.startsWith(`[Memory ${frontierIdx} | recorded=`) && line.includes("speaker=Elena]"))).toBe(true);
     expect(nav.pinnedExcerpts.some((line) => line.startsWith(`[Memory ${rowingIdx} | recorded=`) && line.includes("speaker=Elena]"))).toBe(true);
   });
@@ -1282,12 +1284,15 @@ describe("qa-public-navigator", () => {
       "Atlas conference deadline",
       "Atlas venue city"
     ]);
-    for (const c of recallCalls.filter((x) => x.query !== "When is my Atlas deadline?")) {
+    for (const c of recallCalls.filter((x) => x.task_evidence !== undefined)) {
       expect(c.query_coordinates).toEqual({
-        question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-15" }] },
+        question_time: { intervals: [{ start: "2023-06-01", end: "2023-06-12" }] },
         evidence_conditions: [{ statement: "User named work title", speaker: "user", anchors: [] }],
         evidence_relation: "derived"
       });
+    }
+    for (const c of recallCalls.filter((x) => x.task_evidence === undefined && x.query !== "When is my Atlas deadline?")) {
+      expect(c.query_coordinates).toBeUndefined();
     }
     expect(round2OpenCalls).toEqual([]);
     expect(nav.stats.bridgeRecallCalls).toBe(4);
@@ -1709,10 +1714,11 @@ describe("qa-public-navigator", () => {
     expect(nav.mapInvoked).toBe(true);
     expect(nav.pinnedExcerpts.length).toBeGreaterThan(0);
     expect(nav.pinnedExcerpts.join("\n")).toContain("#KP-409");
-    // Top 2 recall anchors stay [0..1], and the Map-quoted rank-40 hit promotes immediately after them at index 2
-    expect(nav.distilledPassages[2]!.objectId).toBe("sha256:compact58-40");
-    expect(nav.distilledPassages.length).toBeLessThanOrEqual(24);
-    expect(nav.distilledPassages.reduce((s, p) => s + p.content.length, 0)).toBeLessThanOrEqual(12_000);
+    // Top 4 recall anchors stay [0..3], and the Map-quoted rank-40 hit promotes immediately after them at index 4
+    expect(nav.distilledPassages[4]!.objectId).toBe("sha256:compact58-40");
+    expect(nav.distilledPassages.some((p) => p.objectId === "sha256:compact58-16")).toBe(false);
+    expect(nav.distilledPassages.length).toBeLessThanOrEqual(22);
+    expect(nav.distilledPassages.reduce((s, p) => s + p.content.length, 0)).toBeLessThanOrEqual(14_000);
   });
 
   it("retains unseen second disjoint span sharing root_id, sourceRank=5, date, and session during compact top-up", async () => {

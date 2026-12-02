@@ -283,7 +283,7 @@ async function evaluateItem(
     runRecall: async (args) => callMcpTool(daemon.mcpClient, "soul.recall", args),
     runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", args)
   });
-  const readerCalculation = selectReaderCalculationDisclosure(nav.finalRecall);
+  const readerCalculation = selectReaderCalculationDisclosure(nav.finalRecall, { conservativeOpenScope: true });
   const receipt = asPublicRecord(nav.finalRecall);
   const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
   const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);

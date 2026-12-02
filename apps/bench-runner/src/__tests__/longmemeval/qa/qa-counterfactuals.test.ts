@@ -397,4 +397,56 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     expect(threwFallback.status).toBe("fallback");
     expect(threwFallback.objective).toEqual({ kind: "open_qa", as_of_iso: "2023-07-05T23:59:59.999Z" });
   });
+
+  it("bounds question_time_intervals to observed workspace dates, normalizes named/assistant speakers, drops open_qa/latest identitySort, and enforces targetSubject", async () => {
+    const plan = await planPublicRecallNavigation({
+      question: "Where did Melanie adopt a dog?",
+      questionDate: "2023-05-30",
+      isoClock: "2023-05-30T00:00:00.000Z",
+      initialRecall: {
+        items: [{
+          kind: "source_passage", rank: 1, label: "R01",
+          source_time: { kind: "known", at: "2023-05-08T10:00:00.000Z" }, payload_available: true,
+          fragments: [{ start_byte: 0, end_byte: 45, text: "User: Caroline: I visited an adoption agency." }]
+        }]
+      },
+      chat: async () => JSON.stringify({
+        question_time_intervals: [
+          { start: "2023-06-02", end: "2023-06-04" },
+          { start: "2020-01-01", end: "2020-12-31" },
+          { start: "2023-05-20", end: "2023-06-02" }
+        ],
+        evidence_conditions: [
+          { statement: "Melanie adopted a dog", speaker: "Caroline", anchors: ["adopt"] },
+          { statement: "Shelter noted dog", speaker: "assistant", anchors: ["dog"] }
+        ],
+        bridge_queries: [], directory_labels: [],
+        objective_kind: "open_qa", identity_sort: "entity",
+        subject_requirement: "attributed_match", target_subject: "Melanie"
+      })
+    });
+    expect(plan.queryCoordinates?.question_time?.intervals).toEqual([{ start: "2023-05-20", end: "2023-05-30" }]);
+    expect(plan.queryCoordinates?.evidence_conditions?.map((c) => c.speaker)).toEqual(["user", "user"]);
+    expect(plan.identitySort).toBeUndefined();
+    expect(plan.targetSubject).toBe("melanie");
+
+    const built = await buildTaskEvidenceProposals({
+      question: "Where did Melanie adopt a dog?",
+      questionDate: "2023-05-30",
+      objective: plan.objective,
+      subjectRequirement: plan.subjectRequirement,
+      ...(plan.targetSubject === undefined ? {} : { targetSubject: plan.targetSubject }),
+      menu: [
+        { ref: "C01", spanId: "sp_1", startByte: 0, endByte: 45, deliveryId: "del-1", label: "R01", speaker: "Caroline", text: "User: Caroline: Looking at Happy Paws agency." },
+        { ref: "C02", spanId: "sp_2", startByte: 0, endByte: 45, deliveryId: "del-1", label: "R02", speaker: "Caroline", text: "User: Caroline: Congrats Melanie on your dog!" }
+      ],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", subject_match: "true", category_match: "true", entity_slug: "happy-paws" },
+          { ref: "C02", subject_match: "true", category_match: "true", holder: "Melanie", entity_slug: "dog" }
+        ]
+      })
+    });
+    expect(built.request.observation_proposals?.map((p) => p.subject_match)).toEqual(["false", "true"]);
+  });
 });

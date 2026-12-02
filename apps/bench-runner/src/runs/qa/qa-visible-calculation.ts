@@ -346,7 +346,10 @@ function sanitizeOpenCalculation(base: QaPublicCalculationDisclosure, synRest: R
 }
 
 /** Exposes Core's verified calculation under closed scope, or payload-relative grounded synthesis under open scope. */
-export function selectReaderCalculationDisclosure(recallResult: unknown): QaPublicCalculationDisclosure | undefined {
+export function selectReaderCalculationDisclosure(
+  recallResult: unknown,
+  options?: Readonly<{ conservativeOpenScope?: boolean }>
+): QaPublicCalculationDisclosure | undefined {
   const receipt = readReaderTaskReceipt(recallResult);
   const base = attachReceiptProofBundle(readPublicCalculationDisclosure(receipt), receipt);
   if (base === undefined) return undefined;
@@ -354,8 +357,18 @@ export function selectReaderCalculationDisclosure(recallResult: unknown): QaPubl
   if (base.scope_status === "exhausted_under_contract") return base;
   if (base.scope_status !== "open") return undefined;
   const syn = asRecord(base.evidence_synthesis);
-  if (!(syn?.has_any_non_disqualified_evidence === true || (Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0))) return undefined;
-  const { abstention_guard: _omittedGuard, ...synRest } = syn!;
+  if (options?.conservativeOpenScope === true) {
+    const rj = asRecord(syn?.relational_join), iq = asRecord(syn?.identity_quotient);
+    const openPositive = base.semantic_status === "certified_complete" && base.task_answer_bounds?.singleton_answer === "true";
+    const hasVerifiedJoinOrDelta = rj !== undefined && ((Array.isArray(rj.joined_bindings) && rj.joined_bindings.length > 0) || typeof rj.goal_pair_day_delta === "number");
+    const hasMultiWeekdayRecurrence = iq?.sort === "recurrence_slot" && Array.isArray(iq.witnessed) && iq.witnessed.length >= 4;
+    const onlyDisqualified = syn?.confirmed_component_count === 0 && syn?.candidate_unknown_component_count === 0 &&
+      Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0;
+    if (!(openPositive || hasVerifiedJoinOrDelta || hasMultiWeekdayRecurrence || onlyDisqualified)) return undefined;
+  } else if (!(syn?.has_any_non_disqualified_evidence === true || (Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0))) {
+    return undefined;
+  }
+  const { abstention_guard: _omittedGuard, ...synRest } = syn ?? {};
   const sanitized = sanitizeOpenCalculation(base, synRest);
   if (bundle !== undefined) CALC_PROOF_BUNDLES.set(sanitized, bundle);
   return sanitized;
