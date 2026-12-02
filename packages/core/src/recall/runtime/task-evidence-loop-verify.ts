@@ -10,12 +10,27 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { ContainerInventoryManifest } from "../conditional-field/observers/observe-ports.js";
 import { verifyDecodedDeliveryWithPlan } from "../observation/delivery-receipt-verifier.js";
-import { reconcileAttachedReceiptWireBudget } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
 import { availableLoopWork, remainingLoopMemoryBytes } from "./task-pinned-hydration.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
+
+type VerificationBudget = Readonly<{ work_units: number; memory_bytes: number }>;
+
+export function createRecallVerificationMeter(budget: VerificationBudget | undefined, spentWork = 0, retainedBytes = 0): SourceSemanticResourceLedger {
+  return new SourceSemanticResourceLedger({
+    work_units: Math.max(0, Math.trunc((budget?.work_units ?? 65_536) - spentWork)),
+    memory_bytes: Math.max(0, Math.trunc((budget?.memory_bytes ?? 16_777_216) - retainedBytes))
+  });
+}
+
+/** Work carries across attempts. Each synchronous attempt releases its verification scratch. */
+export function withRecallVerificationMeter<T>(pool: SourceSemanticResourceLedger, run: (attempt: SourceSemanticResourceLedger) => T): T {
+  const attempt = new SourceSemanticResourceLedger({ work_units: Math.min(65_536, pool.work), memory_bytes: Math.min(16_777_216, pool.bytes) });
+  try { return run(attempt); }
+  finally { pool.charge(attempt.spentWork, 0, "recall receipt verification"); }
+}
 
 /** Re-runs verifyDecodedDeliveryEvidence against the final delivered payload (wire, passage, or compact) with verified Core session & certificate. */
 export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
@@ -33,24 +48,15 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
   maxTotalTokens: number;
   pageBudget: number;
   providerCalls: number | null;
-  requestedBudget?: Readonly<{ work_units: number; memory_bytes: number }>;
+  requestedBudget?: VerificationBudget;
   retainedMemoryBytes?: number;
   meter?: SourceSemanticResourceLedger;
 }>): TaskDeliveryReceipt {
   const { payload, companionWire, priorReceipt } = params;
   const isPassage = "response_view" in payload && payload.response_view === "passage";
-  const alreadySpentWork = priorReceipt?.resource_vector?.work_units_spent ?? 0;
-  const retainedBytes = params.retainedMemoryBytes ?? 0;
-  const meter = params.meter ?? new SourceSemanticResourceLedger({
-    work_units: params.requestedBudget !== undefined
-      ? Math.max(0, Math.min(65_536, Math.trunc(params.requestedBudget.work_units - alreadySpentWork)))
-      : 65_536,
-    memory_bytes: params.requestedBudget !== undefined
-      ? Math.max(0, Math.min(16_777_216, Math.trunc(params.requestedBudget.memory_bytes - retainedBytes)))
-      : 16_777_216
-  });
-  // Evaluate base row/span budget first with wire_bytes=0 so initial.within_wire_budget captures extracted.within_budget_rows.
-  const baseReceipt = verifyDecodedDeliveryWithPlan({
+  const priorWork = priorReceipt?.resource_vector?.work_units_spent ?? 0;
+  const pool = params.meter ?? createRecallVerificationMeter(params.requestedBudget, priorWork, params.retainedMemoryBytes);
+  return withRecallVerificationMeter(pool, (meter) => verifyDecodedDeliveryWithPlan({
     wire: isPassage ? payload : companionWire,
     ...(isPassage ? { companion_wire: companionWire } : {}),
     companion_projection_options: params.companionProjectionOptions,
@@ -72,6 +78,7 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
       ? { container_manifest_verified: true }
       : {}),
     meter,
+    envelope: payload,
     stage_timings_ms: priorReceipt?.stage_timings_ms ?? { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
     resource_vector: {
       wire_bytes: 0,
@@ -80,15 +87,14 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
       max_total_tokens_unit: "utf8_bytes",
       delivered_slot_count: "items" in payload ? payload.items.length : payload.results.length,
       page_budget: params.pageBudget,
-      work_units_spent: priorReceipt?.resource_vector?.work_units_spent ?? 0,
+      work_units_spent: priorWork + pool.spentWork,
       memory_bytes_spent: priorReceipt?.resource_vector?.memory_bytes_spent ?? 0,
       native_bytes_read: priorReceipt?.resource_vector?.native_bytes_read ?? 0,
       provider_calls: params.providerCalls,
       garden_enqueue: 0,
       open_actions_taken: params.verifiedSession?.steps_taken ?? priorReceipt?.resource_vector?.open_actions_taken ?? 0
     }
-  }).receipt;
-  return reconcileAttachedReceiptWireBudget(payload, baseReceipt, params.maxEncodedBytes);
+  }).receipt);
 }
 
 export function queryContainerManifest(

@@ -1,6 +1,7 @@
 import {
   assertRecallProductUpdateCompatibility,
   encodeIndexResults, frameEncodedIndex,
+  createRecallVerificationMeter,
   verifyFinalRecallDeliveryReceipt,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
@@ -293,6 +294,10 @@ async function executeRecall(
             open_actions_taken: basePriorReceipt?.resource_vector?.open_actions_taken ?? 0
           }
         };
+    const requestedBudget = recallResult.execution_receipt?.requested_budget;
+    const retainedMemoryBytes = recallResult.execution_receipt?.actual?.retained_bytes_current;
+    const verificationMeter = createRecallVerificationMeter(requestedBudget,
+      mergedPriorReceipt?.resource_vector?.work_units_spent, retainedMemoryBytes);
     const buildReceipt = (
       payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse,
       companionWire: SoulMemorySearchResponseWire,
@@ -311,8 +316,7 @@ async function executeRecall(
       maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
       pageBudget: request.max_results,
       providerCalls: recallResult.provider_calls ?? null,
-      ...(recallResult.execution_receipt?.requested_budget === undefined ? {} : { requestedBudget: recallResult.execution_receipt.requested_budget }),
-      ...(recallResult.execution_receipt?.actual === undefined ? {} : { retainedMemoryBytes: recallResult.execution_receipt.actual.retained_bytes_current })
+      meter: verificationMeter
     });
     const includeIssuedSpans = request.include_issued_spans === true;
     const preparedPassage = request.response_view === "passage"

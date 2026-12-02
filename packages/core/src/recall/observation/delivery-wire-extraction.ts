@@ -1,4 +1,6 @@
 import {
+  SourceSemanticResourceExhausted,
+  type SourceSemanticResourceLedger,
   canonicalJson,
   decodePageSourceDisclosure,
   indexEntryCacheKey,
@@ -13,6 +15,7 @@ import {
   type SourceExposureDescriptor,
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
+import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import type { DirectoryClueEntry, UnreadSpanHint } from "./task-gap-operator.js";
@@ -32,7 +35,7 @@ export type ExtractedWireDelivery = Readonly<{
   encoder_id: TaskDeliveryReceipt["encoder_id"];
   delivery_id: string;
   delivered_slot_count: number;
-  within_budget_rows: boolean;
+  within_budget_rows: boolean | undefined;
   fragments: readonly DeliveredByteFragment[];
   exposures: readonly SourceExposureDescriptor[];
   unread_spans: readonly UnreadSpanHint[];
@@ -49,8 +52,8 @@ export function isPassageWire(wire: SoulMemorySearchResponseWire | SoulRecallPas
 }
 
 export function extractOrdinaryWire(
-  wire: SoulMemorySearchResponseWire, workspaceId: string,
-  projectionOptions?: ProjectPassageRecallOptions
+  wire: SoulMemorySearchResponseWire, workspaceId: string, meter: SourceSemanticResourceLedger,
+  projectionOptions?: ProjectPassageRecallOptions, companionOnly = false
 ): ExtractedWireDelivery {
   const deltaAllowed = wire.index === undefined || wire.index.representation.disclosure_codec === "page_delta";
   const fragments: DeliveredByteFragment[] = [];
@@ -99,18 +102,22 @@ export function extractOrdinaryWire(
       if (!span.content_complete || span.content_start > 0) unreadSpans.push({ ...pin, ...slot, next_offset: 0 });
       continue;
     }
-    const bytes = Buffer.from(row.content_preview, "utf8");
-    if (bytes.length !== span.content_end - span.content_start) {
+    const expected = span.content_end - span.content_start;
+    if (!matchesUtf8Length(row.content_preview, expected, meter)) {
       disclosureInvalid = true; disclosureError = "span_byte_length_mismatch";
       continue;
     }
+    if (companionOnly) continue;
+    const bytes = copyVerifiedUtf8(row.content_preview, expected, meter);
     fragments.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, bytes });
     exposures.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot });
     if (!span.content_complete || span.content_start > 0) {
       unreadSpans.push({ ...pin, ...slot, next_offset: !span.content_complete ? span.content_end : 0 });
     }
   }
-  const directoryEntries = (wire.member_index ?? []).map((entry): DirectoryClueEntry =>
+  const directory = companionOnly ? [] : wire.member_index ?? [];
+  meter.charge(0, directory.length * 64, "receipt directory entries");
+  const directoryEntries = directory.map((entry): DirectoryClueEntry =>
     extractDirectoryClue(entry, wire.delivery_id, workspaceId, projectionOptions?.directoryAttributionByLabel?.[entry.label], entry.source_target));
   const withinBudgetRows = wire.results.every((r) => r.budget_state.within_budget) && (wire.results.length === 0 || totalRowTokens <= maxRowTokens);
   return {
@@ -121,51 +128,73 @@ export function extractOrdinaryWire(
   };
 }
 
+export function matchesUtf8Length(text: string, expected: number, meter: SourceSemanticResourceLedger): boolean {
+  // UTF-8 needs between one and three bytes per UTF-16 code unit.
+  if (expected < text.length || expected > text.length * 3) return false;
+  meter.charge(RecallEnvelopeFraming.workForBytes(text.length), 0, "receipt UTF-8 length");
+  return Buffer.byteLength(text, "utf8") === expected;
+}
+
+export function copyVerifiedUtf8(text: string, bytes: number, meter: SourceSemanticResourceLedger): Buffer {
+  meter.charge(RecallEnvelopeFraming.workForBytes(bytes), bytes, "receipt UTF-8 materialization");
+  return Buffer.from(text, "utf8");
+}
+
 function verifyCompanionWireForPassage(
   passage: SoulRecallPassageResponse,
   companionWire: SoulMemorySearchResponseWire,
-  workspaceId: string,
+  workspaceId: string, meter: SourceSemanticResourceLedger,
   companionProjectionOptions?: ProjectPassageRecallOptions
-): Readonly<{ ok: boolean; withinBudget: boolean; companion: ExtractedWireDelivery }> {
-  const companion = extractOrdinaryWire(companionWire, workspaceId);
+): Readonly<{ ok: boolean; withinBudget: boolean }> {
+  meter.charge(1 + companionWire.results.length, 64, "receipt companion row decode");
+  const companion = extractOrdinaryWire(companionWire, workspaceId, meter, undefined, true);
   if (companionWire.delivery_id !== passage.delivery_id || companion.disclosure_invalid ||
     companionWire.results.length !== passage.items.length) {
-    return { ok: false, withinBudget: false, companion };
+    return { ok: false, withinBudget: false };
   }
+  const { issueFragmentSpans: _issue, ...projectionData } = companionProjectionOptions ?? {};
+  const framing = new RecallEnvelopeFraming(meter);
+  framing.measure(companionWire);
+  const projectionBytes = framing.measure(projectionData);
+  const passageBytes = framing.measure(passage) - projectionBytes;
   if (companionProjectionOptions?.enrichmentByEntryKey !== undefined) {
     const validEntryKeys = new Set((companionWire.index?.entries ?? []).map((entry) => indexEntryCacheKey(entry)));
     for (const [entryKey, enrichment] of Object.entries(companionProjectionOptions.enrichmentByEntryKey)) {
       const extras = enrichment.extra_fragments;
       if (extras === undefined || extras.length === 0) continue;
-      if (!validEntryKeys.has(entryKey)) return { ok: false, withinBudget: false, companion };
+      if (!validEntryKeys.has(entryKey)) return { ok: false, withinBudget: false };
       for (const ef of extras) {
-        if (ef.end_byte <= ef.start_byte || Buffer.byteLength(ef.text, "utf8") !== ef.end_byte - ef.start_byte) {
-          return { ok: false, withinBudget: false, companion };
+        if (ef.end_byte <= ef.start_byte || !matchesUtf8Length(ef.text, ef.end_byte - ef.start_byte, meter)) {
+          return { ok: false, withinBudget: false };
         }
       }
     }
   }
   try {
+    framing.admitMaterialization(projectionBytes + passageBytes, "receipt companion projection");
     const expectedPassage = projectPassageRecallResponse(companionWire, companionProjectionOptions);
+    const expectedBytes = framing.measure(expectedPassage) - projectionBytes - passageBytes;
+    framing.admitMaterialization(expectedBytes + passageBytes, "receipt companion canonical comparison");
     if (canonicalJson(expectedPassage) !== canonicalJson(passage)) {
-      return { ok: false, withinBudget: false, companion };
+      return { ok: false, withinBudget: false };
     }
-  } catch {
-    return { ok: false, withinBudget: false, companion };
+  } catch (error) {
+    if (error instanceof SourceSemanticResourceExhausted) throw error;
+    return { ok: false, withinBudget: false };
   }
-  return { ok: true, withinBudget: companion.within_budget_rows, companion };
+  return { ok: true, withinBudget: companion.within_budget_rows === true };
 }
 
 export function extractPassageWire(
   passage: SoulRecallPassageResponse,
   companionWire: SoulMemorySearchResponseWire | undefined,
-  workspaceId: string,
+  workspaceId: string, meter: SourceSemanticResourceLedger,
   companionProjectionOptions: ProjectPassageRecallOptions | undefined,
   taskObservations: readonly GroundedObservation[]
 ): ExtractedWireDelivery {
   const compCheck = companionWire === undefined
     ? undefined
-    : verifyCompanionWireForPassage(passage, companionWire, workspaceId, companionProjectionOptions);
+    : verifyCompanionWireForPassage(passage, companionWire, workspaceId, meter, companionProjectionOptions);
   if (compCheck !== undefined && !compCheck.ok) {
     return {
       encoder_id: "passage_v1", delivery_id: passage.delivery_id, delivered_slot_count: passage.items.length,
@@ -173,6 +202,7 @@ export function extractPassageWire(
       disclosure_invalid: true, disclosure_error: "companion_wire_mismatch"
     };
   }
+  meter.charge(0, (passage.directory?.length ?? 0) * 64, "receipt passage directory entries");
   const directoryEntries = (passage.directory ?? []).map((dir, i) =>
     extractDirectoryClue(dir, passage.delivery_id, workspaceId, dir.attribution, companionWire?.member_index?.[i]?.source_target));
   const fragments: DeliveredByteFragment[] = [];
@@ -182,16 +212,18 @@ export function extractPassageWire(
   for (let i = 0; i < passage.items.length; i += 1) {
     const item = passage.items[i]!;
     if (item.kind !== "source_passage") continue;
-    const resolved = resolvePassageItemPin(item, passage, companionWire, workspaceId, i, taskObservations);
+    meter.charge(0, item.fragments.length * 64, "receipt passage fragments");
+    const resolved = resolvePassageItemPin(item, passage, companionWire, workspaceId, i, taskObservations, meter);
     if ("error" in resolved) { disclosureInvalid = true; disclosureError = resolved.error; continue; }
     if (resolved.unpinned) unpinnedPublicPassage = true;
     const { pin } = resolved, cov = item.coverage;
     if (item.payload_available) {
       for (const frag of item.fragments) {
-        const bytes = Buffer.from(frag.text, "utf8");
-        if (frag.end_byte <= frag.start_byte || bytes.length !== frag.end_byte - frag.start_byte) {
+        const expected = frag.end_byte - frag.start_byte;
+        if (expected <= 0 || !matchesUtf8Length(frag.text, expected, meter)) {
           disclosureInvalid = true; disclosureError = "passage_fragment_byte_mismatch"; continue;
         }
+        const bytes = copyVerifiedUtf8(frag.text, expected, meter);
         fragments.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, bytes });
         exposures.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
           more_before: cov.more_before === true && frag === item.fragments[0], more_after: cov.more_after === true && frag === item.fragments.at(-1),
@@ -238,7 +270,7 @@ function resolvePassageItemPin(
   item: Extract<SoulRecallPassageResponse["items"][number], { kind: "source_passage" }>,
   passage: SoulRecallPassageResponse,
   companionWire: SoulMemorySearchResponseWire | undefined,
-  workspaceId: string, index: number, taskObservations: readonly GroundedObservation[]
+  workspaceId: string, index: number, taskObservations: readonly GroundedObservation[], meter: SourceSemanticResourceLedger
 ): Readonly<{ pin: PassagePin; unpinned?: true }> | Readonly<{ error: string }> {
   const compTarget = companionWire?.results[(item.rank ?? index + 1) - 1]?.target;
   if (item.source_target !== undefined) {
@@ -251,6 +283,7 @@ function resolvePassageItemPin(
     return { pin: { workspace_id: compTarget.workspace_id, root_id: compTarget.root_id, source_version: compTarget.source_version, content_digest: compTarget.content_digest } };
   }
   if (companionWire !== undefined) return { error: "passage_source_pin_unbound" };
+  meter.charge(taskObservations.length, 0, "receipt unpinned observation scan");
   const pins = new Map<string, PassagePin>();
   for (const obs of taskObservations) {
     const rt = obs.read_target;
@@ -261,6 +294,8 @@ function resolvePassageItemPin(
   }
   if (pins.size > 1) return { error: "conflicting_public_slot_pins" };
   if (pins.size === 1) return { pin: [...pins.values()][0]!, unpinned: true };
+  const textUnits = item.fragments.reduce((sum, fragment) => sum + fragment.text.length, 0);
+  meter.charge(RecallEnvelopeFraming.workForBytes(textUnits * 3), textUnits * 2, "receipt unpinned passage digest");
   return {
     pin: {
       workspace_id: workspaceId, root_id: `slot:${passage.delivery_id}:${item.label ?? String(index + 1)}`,

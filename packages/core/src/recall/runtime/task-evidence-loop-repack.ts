@@ -59,7 +59,7 @@ type RepackWithAcquiredParams = Readonly<{
   nonSourceEntries: readonly IndexEntry[]; cost: RequestCostLedger;
   finalizationReserve: number; manifestPins?: readonly ScopeInventoryPin[];
   addedRootIds: readonly string[]; newlyCoveredBytes: number; trialAcquiredRootIds: ReadonlySet<string>;
-  fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], extraWorkOverride?: number) => boolean;
+  fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], meter: SourceSemanticResourceLedger) => boolean;
 }>;
 
 /** Verifies encoded wire rows preserve every planned source entry without omission or span truncation. */
@@ -215,9 +215,11 @@ function runRepackSelection(params: Readonly<{
         if (slot !== undefined) selectedSlots.set(c.root_id, slot);
       }
       const trial = assemble(selectedRoots, selectedSlots);
-      repackMeter.charge(verifyWork, 0, "repack fit_pack receipt verification");
-      try { return fitCandidate(trial, selectedRoots); }
-      catch { return false; }
+      try { return fitCandidate(trial, selectedRoots, repackMeter); }
+      catch (err) {
+        if (err instanceof SourceSemanticResourceExhausted) throw err;
+        return false;
+      }
     },
     meter: repackMeter
   });
@@ -300,10 +302,13 @@ function tryIncrementalRepackFallback(params: Readonly<{
         if (fallbackMeter.work < assemblyWork + verifyWork) continue;
         fallbackMeter.charge(assemblyWork, 0, "repack fallback candidate assembly");
         const trial = assemble(trialRoots, slotMap);
-        fallbackMeter.charge(verifyWork, 0, "repack fallback receipt verification");
         syncFallbackWork();
         let fits = false;
-        try { fits = fitCandidate(trial, trialRoots, 0); } catch { fits = false; }
+        try { fits = fitCandidate(trial, trialRoots, fallbackMeter); }
+        catch (err) {
+          if (err instanceof SourceSemanticResourceExhausted) throw err;
+        }
+        syncFallbackWork();
         if (fits) {
           const lowerBoundL = Math.max(0, Math.trunc(scalarUtility(trialScore, taskContext)));
           const upperBoundU = Math.max(lowerBoundL, Math.trunc(selection?.anytime_bounds?.upper_bound_U ?? computeFallbackInterruptedUb(trialCands, maxSourceSlots, taskContext)));

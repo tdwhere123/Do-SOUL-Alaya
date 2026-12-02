@@ -1,6 +1,7 @@
 import type { AlayaDaemonRuntime } from "@do-soul/alaya";
 import {
   bindCallerTaskEvidence,
+  createRecallVerificationMeter,
   encodeIndexResults,
   encodeRecallPageResponse,
   frameEncodedIndex,
@@ -138,6 +139,8 @@ export function buildBenchRecallResponse(
     }
     const maxEncodedBytes = taskReceipt.resource_vector.max_encoded_bytes;
     const maxTotalTokens = taskReceipt.resource_vector.max_total_tokens;
+    const verificationMeter = createRecallVerificationMeter(receipt.requested_budget,
+      taskReceipt.resource_vector.work_units_spent, receipt.actual?.retained_bytes_current);
     const wireEnvelope = encodeRecallPageResponse({
       delivery_id: deliveryId,
       index,
@@ -157,8 +160,7 @@ export function buildBenchRecallResponse(
       priorReceipt: taskReceipt,
       ...(receipt.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: receipt.verified_scope_certificate }),
       ...(receipt.verified_session === undefined ? {} : { verifiedSession: receipt.verified_session }),
-      requestedBudget: receipt.requested_budget,
-      ...(receipt.actual === undefined ? {} : { retainedMemoryBytes: receipt.actual.retained_bytes_current }),
+      meter: verificationMeter,
       maxEncodedBytes,
       maxTotalTokens,
       pageBudget: budget.page_budget,

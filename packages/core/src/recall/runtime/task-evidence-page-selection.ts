@@ -7,7 +7,6 @@ import {
   indexEntryCacheKey,
   projectCompactRecallResponse,
   projectPassageRecallResponse,
-  renderPassageRecallText,
   sourceIndexEntry,
   sourceRecallTarget,
   type BoundedActiveConstraintsResult,
@@ -32,7 +31,7 @@ import type { FieldEngineState } from "../conditional-field/engine/field-engine.
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import { verifyDecodedDeliveryEvidence } from "../observation/delivery-receipt-verifier.js";
 import { mergeVersionedPhysicalIntervals, versionedPinKey } from "../observation/physical-interval-coverage.js";
-import { collectCandidateObligationIds, initializeTaskObservationSession, reconcileAttachedReceiptWireBudget } from "../observation/task-observation-loop.js";
+import { collectCandidateObligationIds, initializeTaskObservationSession } from "../observation/task-observation-loop.js";
 import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
 import { preparedDeliveryId } from "./index-continuation.js";
@@ -46,6 +45,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
+import { createRecallVerificationMeter, withRecallVerificationMeter } from "./task-evidence-loop-verify.js";
 import { slotWindowKey, taskWitnessRanges, witnessSlotVariants, type SelectedTaskWitnessWindow } from "./task-witness-windows.js";
 
 type TaskSelectionDiagnostics = Readonly<{
@@ -334,6 +334,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   directoryAttributionByLabel?: Readonly<Record<string, import("@do-soul/alaya-protocol").PassageDirectoryAttribution>>;
   actual?: RequestActualCost;
   authoritativeBudgetWork?: number;
+  verificationMeter?: SourceSemanticResourceLedger;
   requestDigest: string;
   programKind: string;
   verifiedScopeCertificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
@@ -385,16 +386,13 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   };
   const fallbackPhaseWork = actual === undefined ? 0 : Object.values(actual.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
   const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
-  const receiptMeter = new SourceSemanticResourceLedger({
-    work_units: Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units - workUnitsSpent))),
-    memory_bytes: Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes - (actual?.retained_bytes_current ?? 0))))
-  });
-  const baseReceipt = verifyDecodedDeliveryEvidence({
+  const pool = params.verificationMeter ?? createRecallVerificationMeter(input.budget, workUnitsSpent, actual?.retained_bytes_current);
+  return withRecallVerificationMeter(pool, (meter) => verifyDecodedDeliveryEvidence({
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire }),
     companion_projection_options: projectionOpts,
     workspace_id: input.workspace_id, request_digest: params.requestDigest, snapshot_id: index.snapshot_id,
-    program_kind: params.programKind, selector_mode: input.task_evidence.mode,
+    program_kind: params.programKind, selector_mode: effectiveTaskEvidence.mode,
     ...(sel?.anytime_bounds === undefined ? {} : { anytime_bounds: sel.anytime_bounds }),
     candidate_count: sel?.candidate_count ?? index.entries.length, selected_roots: sel?.selected_roots ?? sourceRoots,
     task_evidence: effectiveTaskEvidence, stage_timings_ms: stageTimingsMs,
@@ -402,22 +400,17 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       && params.verifiedScopeCertificate.closure_basis === "complete_authorized_inventory"
       ? { container_manifest_verified: true }
       : {}),
-    meter: receiptMeter,
+    meter,
+    envelope: deliveredPayload,
     resource_vector: {
       wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
-      page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)),
+      page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)) + pool.spentWork,
       memory_bytes_spent: Math.max(0, Math.trunc(actual?.charged_retained_bytes ?? 0)), native_bytes_read: Math.max(0, Math.trunc(actual?.native_bytes ?? 0)),
       provider_calls: sumPreparedProviderCalls(input.prepared_query),
       garden_enqueue: 0, open_actions_taken: effectiveTaskEvidence.session?.steps_taken ?? 0
     }
-  });
-  const reconciled = reconcileAttachedReceiptWireBudget(deliveredPayload, baseReceipt, budget.max_encoded_bytes);
-  if (passage !== undefined && reconciled.within_wire_budget) {
-    const renderedBytes = Buffer.byteLength(renderPassageRecallText({ ...passage, task_delivery_receipt: reconciled }), "utf8");
-    if (renderedBytes > budget.max_encoded_bytes) return { ...reconciled, within_wire_budget: false };
-  }
-  return reconciled;
+  }));
 }
 
 function candidatePayloadBytes(info: Pick<CandidatePayloadInfo, "preview" | "metadata">): number {
@@ -648,48 +641,32 @@ function checkRealEncoderFit(
     finalizationReserve: 1,
     cancelled: false
   });
-  const baseTrialReceipt = input.task_evidence === undefined ? undefined : verifyDecodedDeliveryEvidence({
+  const trialReceipt = input.task_evidence === undefined ? undefined : withRecallVerificationMeter(packMeter, (meter) => verifyDecodedDeliveryEvidence({
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire }),
     workspace_id: input.workspace_id,
     request_digest: requestDigest,
     snapshot_id: framed.snapshot_id,
     program_kind: input.enumeration_policy ?? "native_query",
-    selector_mode: input.task_evidence.mode,
+    selector_mode: input.task_evidence!.mode,
     anytime_bounds: worstCaseAnytime,
     candidate_count: totalValues,
     selected_roots: selected.map((c) => c.root_id),
-    task_evidence: { ...input.task_evidence, ...(sessionStub === undefined ? {} : { session: sessionStub }) },
+    task_evidence: { ...input.task_evidence!, ...(sessionStub === undefined ? {} : { session: sessionStub }) },
     stage_timings_ms: { compile_ms: 99999, acquire_ms: 99999, observe_ms: 99999, select_ms: 99999, encode_ms: 99999, verify_ms: 99999, total_ms: 599994 },
-    meter: packMeter,
+    meter,
+    envelope: targetPayload,
     resource_vector: {
       wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
       page_budget: input.budget.page_budget, work_units_spent: 999999, memory_bytes_spent: 9999999, native_bytes_read: 9999999,
       provider_calls: 99, garden_enqueue: 0, open_actions_taken: 0
     }
-  });
-  if (baseTrialReceipt?.certificate_assumptions.includes("verification_budget_exhausted")) {
+  }));
+  if (trialReceipt?.certificate_assumptions.includes("verification_budget_exhausted")) {
     throw new SourceSemanticResourceExhausted("trial receipt verification");
   }
-  const trialReceipt = baseTrialReceipt === undefined
-    ? undefined
-    : reconcileAttachedReceiptWireBudget(targetPayload, baseTrialReceipt, budget.max_encoded_bytes);
-  if (trialReceipt !== undefined && !trialReceipt.within_wire_budget) return false;
-  const payloadWithReceipt = trialReceipt === undefined ? targetPayload : { ...targetPayload, task_delivery_receipt: trialReceipt };
-  const measuredBytes = passage === undefined && compact === undefined
-    ? framing.measure(payloadWithReceipt)
-    : (() => {
-        const before = framing.measuredBytes;
-        framing.enterCodec();
-        return framing.measure(payloadWithReceipt) - before;
-      })();
-  if (measuredBytes > budget.max_encoded_bytes) return false;
-  if (passage !== undefined) {
-    const renderedBytes = Buffer.byteLength(renderPassageRecallText(payloadWithReceipt as ReturnType<typeof projectPassageRecallResponse>), "utf8");
-    if (renderedBytes > budget.max_encoded_bytes) return false;
-  }
-  return true;
+  return trialReceipt?.within_wire_budget ?? framing.measure(targetPayload) <= budget.max_encoded_bytes;
 }
 
 /** Measures serialized TaskDeliveryReceipt overhead so page fitting reserves receipt headroom. */
@@ -715,48 +692,48 @@ export function measureTaskDeliveryReceiptOverhead(
       throw error;
     }
   };
-  const rawReceipt = verifyDecodedDeliveryEvidence({
-    wire,
-    workspace_id: input.workspace_id,
-    request_digest: requestDigest,
-    snapshot_id: wire.index?.snapshot_id ?? "snap_unknown",
-    program_kind: input.enumeration_policy ?? "native_query",
-    selector_mode: input.task_evidence.mode,
-    anytime_bounds: {
-      lower_bound_L: wire.results.length, upper_bound_U: Math.max(2, wire.results.length), stop_reason: "budget_interrupted",
-      frontier_summary: { unsplit_nodes: 2, pruned_by_upper_bound: 2, pruned_by_shared_dominance: 0, max_frontier_ub: 2 },
-      encoder_fit_verified: false
-    },
-    candidate_count: Math.max(2, wire.results.length),
-    selected_roots: wire.results.flatMap((r) => (r.target.kind === "source_evidence" ? [r.target.root_id] : [])),
-    task_evidence: {
-      ...input.task_evidence,
-      session: initializeTaskObservationSession({
-        maxObservationSteps: input.task_evidence.max_observation_steps,
-        remainingWorkUnits: 0,
-        finalizationReserve: 1,
-        cancelled: false
-      })
-    },
-    stage_timings_ms: { compile_ms: 10, acquire_ms: 10, observe_ms: 10, select_ms: 10, encode_ms: 10, verify_ms: 10, total_ms: 60 },
-    meter: receiptMeter,
-    resource_vector: {
-      wire_bytes: 0,
-      max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
-      page_budget: input.budget.page_budget, work_units_spent: 100, memory_bytes_spent: 4096, native_bytes_read: 4096,
-      provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
+  try {
+    const rawReceipt = verifyDecodedDeliveryEvidence({
+      wire,
+      workspace_id: input.workspace_id,
+      request_digest: requestDigest,
+      snapshot_id: wire.index?.snapshot_id ?? "snap_unknown",
+      program_kind: input.enumeration_policy ?? "native_query",
+      selector_mode: input.task_evidence.mode,
+      anytime_bounds: {
+        lower_bound_L: wire.results.length, upper_bound_U: Math.max(2, wire.results.length), stop_reason: "budget_interrupted",
+        frontier_summary: { unsplit_nodes: 2, pruned_by_upper_bound: 2, pruned_by_shared_dominance: 0, max_frontier_ub: 2 },
+        encoder_fit_verified: false
+      },
+      candidate_count: Math.max(2, wire.results.length),
+      selected_roots: wire.results.flatMap((r) => (r.target.kind === "source_evidence" ? [r.target.root_id] : [])),
+      task_evidence: {
+        ...input.task_evidence,
+        session: initializeTaskObservationSession({
+          maxObservationSteps: input.task_evidence.max_observation_steps,
+          remainingWorkUnits: 0,
+          finalizationReserve: 1,
+          cancelled: false
+        })
+      },
+      stage_timings_ms: { compile_ms: 10, acquire_ms: 10, observe_ms: 10, select_ms: 10, encode_ms: 10, verify_ms: 10, total_ms: 60 },
+      meter: receiptMeter,
+      envelope: wire,
+      resource_vector: {
+        wire_bytes: 0,
+        max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
+        page_budget: input.budget.page_budget, work_units_spent: 100, memory_bytes_spent: 4096, native_bytes_read: 4096,
+        provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
+      }
+    });
+    if (exhaustedError !== undefined || rawReceipt.certificate_assumptions.includes("verification_budget_exhausted")) {
+      throw exhaustedError ?? new SourceSemanticResourceExhausted("receipt headroom measurement");
     }
-  });
-  if (meter !== undefined && receiptMeter.spentWork > 0) {
-    meter.charge(receiptMeter.spentWork, 0, "receipt headroom measurement");
+    const baseBytes = new RecallEnvelopeFraming(receiptMeter).measure(wire);
+    return Math.max(0, rawReceipt.resource_vector.wire_bytes - baseBytes);
+  } finally {
+    meter?.charge(receiptMeter.spentWork, 0, "receipt headroom measurement");
   }
-  if (exhaustedError !== undefined || rawReceipt.certificate_assumptions.includes("verification_budget_exhausted")) {
-    throw exhaustedError ?? new SourceSemanticResourceExhausted("receipt headroom measurement");
-  }
-  const receipt = reconcileAttachedReceiptWireBudget(wire, rawReceipt, budget.max_encoded_bytes);
-  const baseBytes = Buffer.byteLength(JSON.stringify(wire), "utf8");
-  const withReceiptBytes = Buffer.byteLength(JSON.stringify({ ...wire, task_delivery_receipt: receipt }), "utf8");
-  return Math.max(0, withReceiptBytes - baseBytes);
 }
 
 function materializeOrderedValues(
