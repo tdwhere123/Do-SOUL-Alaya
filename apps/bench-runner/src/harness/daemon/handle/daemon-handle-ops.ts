@@ -3,7 +3,7 @@ import { exposureSlots, FirstExposureSession } from "../../../runs/measurement/f
 import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { AlayaDaemonRuntime } from "@do-soul/alaya";
-import { isRecallFramingResourceInterruption } from "@do-soul/alaya-core";
+import { isRecallFramingResourceInterruption, recordRecallFinalizationCost, resumeRecallFinalization } from "@do-soul/alaya-core";
 import {
   AlayaError,
   indexEntryCacheKey,
@@ -53,7 +53,7 @@ import {
   resolveBenchEmbeddingSchemaVersion,
   shouldRunBenchEdgePlane
 } from "./daemon-handle-ops-support.js";
-import { buildBenchRecallResponse, encodeBenchRecallResults } from "./bench-recall-response.js";
+import { benchFinalizationRefusal, buildBenchRecallResponse, encodeBenchRecallResults } from "./bench-recall-response.js";
 import {
   prepareBenchRecallRequest,
   type BenchRecallInvokeRequest
@@ -168,7 +168,7 @@ export function createBenchRecallOperation(
     const recallService = input.activeRuntime.services.recallService;
     const recallResult = await invokeBoundRecall({
       ...invoke,
-      recallService: opts.task_evidence === undefined ? recallService : {
+      recallService: {
         recall: (params) => recallService.recall({ ...params, defer_delivery: true })
       }
     }).catch((error: unknown) => {
@@ -192,7 +192,10 @@ async function deliverBenchRecallResponse(
   exposureSession: FirstExposureSession,
   opts: BenchRecallOptions
 ): ReturnType<BenchDaemonHandle["recall"]> {
-  const results = encodeBenchRecallResults(
+  const finalization = resumeRecallFinalization(recallResult.execution_receipt);
+  let results: readonly MemorySearchResult[];
+  try {
+  results = encodeBenchRecallResults(
     recallResult,
     invoke.policyOverride,
     invoke.budget,
@@ -203,11 +206,19 @@ async function deliverBenchRecallResponse(
       requestBudget: invoke.budget,
       requestFilters: benchRequestFilters(opts, invoke.policyOverride),
       expectedIndexSnapshotId: opts.continuation?.snapshot_id
-    }
+    },
+    finalization.meter
   );
+  } catch (error) {
+    if (finalization.meter.spentWork === 0 && recallResult.execution_receipt === undefined) throw error;
+    recordRecallFinalizationCost(recallResult.execution_receipt, finalization.priorWork,
+      finalization.meter.spentWork, finalization.meter.spentBytes);
+    throw benchFinalizationRefusal(error, recallResult.execution_receipt);
+  }
   const deliveryId = benchRecallDeliveryId(recallResult);
-  const buildResponse = () => buildBenchRecallResponse(deliveryId, results, recallResult, invoke.budget, opts.task_evidence);
-  const verifiedResponse = opts.task_evidence === undefined ? undefined : buildResponse();
+  const buildResponse = () => buildBenchRecallResponse(deliveryId, results, recallResult, invoke.budget, opts.task_evidence, finalization);
+  const verifiedResponse = opts.task_evidence !== undefined || recallResult.acknowledge_delivery !== undefined
+    ? buildResponse() : undefined;
   if (verifiedResponse?.index !== undefined) {
     const { task_delivery_receipt, verified_session } = verifiedResponse.execution_receipt;
     await recallResult.acknowledge_delivery?.(verifiedResponse.index, new Map(verifiedResponse.index.entries.flatMap((entry, offset) => {

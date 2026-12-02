@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sameRecallProjectionData } from "./mcp-recall-projection-data.js";
 import { type StagedWarningArray } from "../governance/staged-warning.js";
 import type { SourceSemanticResourceLedger } from "../garden/source-semantic-resources.js";
 import { indexEntryCacheKey, type IndexEntry } from "../recall/conditional-field/index-view.js";
@@ -14,6 +15,7 @@ import {
 } from "../recall/source-disclosure.js";
 import {
   buildIndexEntryLookup,
+  alignedRecallIndexEntries,
   CompactByteSpanSchema,
   consumeMatchingIndexEntry,
   toCompactSourceTarget
@@ -80,19 +82,28 @@ export type ProjectPassageOpenPointerOptions =
 export function projectPassageRecallResponse(
   wire: SoulMemorySearchResponseWire,
   options?: ProjectPassageRecallOptions,
-  issuedSpanBase?: SoulRecallPassageResponse
+  issuedSpanBase?: SoulRecallPassageResponse,
+  allocation?: Readonly<{
+    beforeValidation?: (projection: unknown) => void;
+    reuseIssuedSpans?: (spans: readonly PublicIssuedSpan[]) => boolean;
+  }>
 ): SoulRecallPassageResponse {
-  if (issuedSpanBase !== undefined) return projectRecallPassageIssuedSpans(wire, issuedSpanBase, options?.issueFragmentSpans);
-  return SoulRecallPassageResponseSchema.parse(buildRecallPassageProjection(wire, options));
+  if (issuedSpanBase !== undefined) {
+    return projectRecallPassageIssuedSpans(wire, issuedSpanBase, options?.issueFragmentSpans, allocation?.reuseIssuedSpans);
+  }
+  const projection = buildRecallPassageProjection(wire, options);
+  allocation?.beforeValidation?.(projection);
+  return SoulRecallPassageResponseSchema.parse(projection);
 }
 
 function buildRecallPassageProjection(wire: SoulMemorySearchResponseWire, options?: ProjectPassageRecallOptions) {
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
-  const indexLookup = buildIndexEntryLookup(wire.index?.entries);
+  const aligned = alignedRecallIndexEntries(wire);
+  const indexLookup = aligned === undefined ? buildIndexEntryLookup(wire.index?.entries) : undefined;
   const decodedDisclosures = decodeRowDisclosures(wire.results);
-  const sourceLabels = buildVisibleSourceLabelLookup(wire);
   const rawItems = wire.results.map((row, offset) =>
-    projectRecallPassageItem(row, decodedDisclosures[offset], consumeMatchingIndexEntry(row, indexLookup), offset + 1, options)
+    projectRecallPassageItem(row, decodedDisclosures[offset],
+      indexLookup === undefined ? aligned?.[offset] : consumeMatchingIndexEntry(row, indexLookup), offset + 1, options)
   );
   const { shared_qualifiers, items } = hoistSharedQualifiers(rawItems);
   return {
@@ -115,7 +126,7 @@ function buildRecallPassageProjection(wire: SoulMemorySearchResponseWire, option
       continuation: wire.index.continuation
     }),
     ...(wire.product_updates === undefined ? {} : {
-      product_updates: wire.product_updates.map((update) => projectPassageProductUpdate(update, sourceLabels))
+      product_updates: wire.product_updates.map((update) => projectPassageProductUpdate(update, wire))
     }),
     ...(shared_qualifiers === undefined ? {} : { shared_qualifiers }),
     items,
@@ -144,7 +155,8 @@ function buildRecallPassageProjection(wire: SoulMemorySearchResponseWire, option
 function projectRecallPassageIssuedSpans(
   wire: SoulMemorySearchResponseWire,
   base: SoulRecallPassageResponse,
-  issue: FragmentSpanIssuer | undefined
+  issue: FragmentSpanIssuer | undefined,
+  canReuse: ((spans: readonly PublicIssuedSpan[]) => boolean) | undefined
 ): SoulRecallPassageResponse {
   if (issue === undefined) return base;
   if (base.delivery_id !== wire.delivery_id || base.items.length !== wire.results.length) {
@@ -157,7 +169,8 @@ function projectRecallPassageIssuedSpans(
     const pin = { root_id, source_version, content_digest };
     const fragments = item.fragments.map((fragment) => {
       const issued = withIssuedFragmentSpans(fragment, pin, issue);
-      return issued === fragment ? fragment : PassageFragmentSchema.parse(issued);
+      if (issued === fragment) return fragment;
+      return canReuse?.(issued.issued_spans!) === true ? Object.freeze(issued) : PassageFragmentSchema.parse(issued);
     });
     return Object.freeze({ ...item, fragments: Object.freeze(fragments) });
   });
@@ -378,6 +391,17 @@ function projectSourceSliceItem(input: Readonly<{
   };
 }
 
+/** Recompute only the geometry changed by inline enrichment. The row's other
+ * values, including its hoisted qualifiers, are independent of its fragments. */
+export function projectUnenrichedRecallPassageGeometry(row: MemorySearchPageResultWire) {
+  if (row.target.kind !== "source_evidence") throw new TypeError("Passage geometry requires a source row");
+  const span = row.target.span;
+  return deriveCoverageAndFragments({
+    span, payloadAvailable: row.payload_available !== false && span !== undefined,
+    text: span !== undefined && span.content_end > span.content_start ? row.content_preview : null
+  });
+}
+
 function resolveValidOpenAt(openAt: number | undefined, coverage: PassageCoverage): number | undefined {
   if (openAt === undefined) return undefined;
   const insideCovered = coverage.covered_intervals.some(
@@ -538,13 +562,12 @@ function hoistSharedQualifiers(items: readonly PassageItem[]): {
   const sharedKeys = new Map<string, string>(
     Object.entries(sharedDisclosure ?? {}).map(([key, value]) => [key, stableCanonicalStringify(value)])
   );
-  const sharedDepsKey = sharedDeps === undefined ? undefined : stableCanonicalStringify(sharedDeps);
   return {
     shared_qualifiers: {
       ...(sharedDisclosure === undefined ? {} : { source_disclosure: sharedDisclosure }),
       ...(sharedDeps === undefined ? {} : { semantic_dependencies: sharedDeps })
     },
-    items: items.map((item) => stripSharedFromItem(item, sharedKeys, sharedDepsKey))
+    items: items.map((item) => stripSharedFromItem(item, sharedKeys, sharedDeps))
   };
 }
 
@@ -584,9 +607,7 @@ function pickModalValue(
 function hoistSharedDependencies(sourceItems: readonly PassageSourceItem[]): PassageDependencyExposure | undefined {
   const first = sourceItems[0]?.semantic_dependencies;
   if (first === undefined) return undefined;
-  const firstKey = stableCanonicalStringify(first);
-  return sourceItems.every((item) => item.semantic_dependencies !== undefined &&
-    stableCanonicalStringify(item.semantic_dependencies) === firstKey)
+  return sourceItems.every((item) => sameRecallProjectionData(item.semantic_dependencies, first))
     ? first
     : undefined;
 }
@@ -594,7 +615,7 @@ function hoistSharedDependencies(sourceItems: readonly PassageSourceItem[]): Pas
 function stripSharedFromItem(
   item: PassageItem,
   sharedDisclosureKeys: ReadonlyMap<string, string>,
-  sharedDepsKey: string | undefined
+  sharedDeps: PassageDependencyExposure | undefined
 ): PassageItem {
   if (item.kind !== "source_passage") return item;
   const nextDisclosure: Record<string, unknown> = {};
@@ -607,7 +628,7 @@ function stripSharedFromItem(
   }
   const { source_disclosure: _d, semantic_dependencies: _s, ...rest } = item;
   const keepDeps = item.semantic_dependencies !== undefined &&
-    (sharedDepsKey === undefined || stableCanonicalStringify(item.semantic_dependencies) !== sharedDepsKey);
+    (sharedDeps === undefined || !sameRecallProjectionData(item.semantic_dependencies, sharedDeps));
   return {
     ...rest,
     ...(Object.keys(nextDisclosure).length === 0 ? {} : { source_disclosure: nextDisclosure as PassageSourceDisclosure }),
@@ -693,45 +714,23 @@ function sanitizeLookupReason(
   };
 }
 
-function buildVisibleSourceLabelLookup(wire: SoulMemorySearchResponseWire): ReadonlyMap<string, string> {
-  const labels = new Map<string, string>();
-  for (let offset = 0; offset < wire.results.length; offset += 1) {
-    const row = wire.results[offset]!;
-    if (row.target.kind !== "source_evidence") continue;
-    const key = sourceUpdateLookupKey(row.target);
-    if (!labels.has(key)) {
-      labels.set(key, `R${String(offset + 1).padStart(2, "0")}`);
-    }
-  }
-  for (const line of wire.member_index ?? []) {
-    if (line.source_target === undefined) continue;
-    const key = sourceUpdateLookupKey(line.source_target);
-    if (!labels.has(key)) {
-      labels.set(key, line.label);
-    }
-  }
-  return labels;
-}
-
-function sourceUpdateLookupKey(target: Readonly<{
+type SourceUpdateCoordinates = Readonly<{
   readonly root_kind: string;
   readonly root_id: string;
   readonly source_version: string;
   readonly content_digest: string;
   readonly evidence_object_id?: string | null;
-}>): string {
-  return stableCanonicalStringify({
-    root_kind: target.root_kind,
-    root_id: target.root_id,
-    source_version: target.source_version,
-    content_digest: target.content_digest,
-    evidence_object_id: target.evidence_object_id ?? null
-  });
+}>;
+
+function matchesSourceUpdate(left: SourceUpdateCoordinates, right: SourceUpdateCoordinates): boolean {
+  return left.root_kind === right.root_kind && left.root_id === right.root_id
+    && left.source_version === right.source_version && left.content_digest === right.content_digest
+    && (left.evidence_object_id ?? null) === (right.evidence_object_id ?? null);
 }
 
 function projectPassageProductUpdate(
   update: NonNullable<SoulMemorySearchResponseWire["product_updates"]>[number],
-  sourceLabels: ReadonlyMap<string, string>
+  wire: SoulMemorySearchResponseWire
 ): PassageProductUpdate {
   const target = update.product.target;
   if (target.kind === "memory_entry") {
@@ -747,7 +746,9 @@ function projectPassageProductUpdate(
       }
     };
   }
-  const label = sourceLabels.get(sourceUpdateLookupKey(target));
+  const rank = wire.results.findIndex(row => row.target.kind === "source_evidence" && matchesSourceUpdate(row.target, target));
+  const label = rank >= 0 ? `R${String(rank + 1).padStart(2, "0")}` :
+    wire.member_index?.find(line => line.source_target !== undefined && matchesSourceUpdate(line.source_target, target))?.label;
   return {
     ...update,
     product: {

@@ -1,5 +1,6 @@
 import { AlayaError } from "../shared/alaya-error.js";
 import { utf8ByteLength } from "../shared/utf8-byte-length.js";
+import { jsonStringChunks } from "../shared/json-string-chunks.js";
 import { sourceDisclosure } from "../recall/source-disclosure.js";
 import {
   SoulOpenPointerPassageResponseSchema, SoulRecallPassageResponseSchema,
@@ -15,8 +16,30 @@ const SAFE_HEADER_TOKEN_RE = /^[A-Za-z0-9_.:-]+$/u;
 
 /** Wire format for `renderPassageRecallText`: `compact_v2` is current (48.1.0+); `compact_v1` validates 48.0.0 archives; `legacy_v1` validates 47.1.0/47.2.0 archives. */
 type PassageTextFormat = "compact_v2" | "compact_v1" | "legacy_v1";
-export type RenderPassageTextOptions = Readonly<{ readonly format?: PassageTextFormat; readonly writeLine?: (line: string) => void }>;
-type PassageLines = { push(line: string): void };
+export type RenderPassageTextOptions = Readonly<{
+  readonly format?: PassageTextFormat;
+  readonly writeLine?: (line: string) => void;
+  readonly writeChunk?: (chunk: string) => void;
+}>;
+type PassageLines = { push(line: string): void; pushQuoted?: (prefix: string, text: string, suffix: string) => void };
+
+function streamingPassageLines(write: (chunk: string) => void): PassageLines {
+  let first = true;
+  const start = () => { if (!first) write("\n"); first = false; };
+  return {
+    push(line) { start(); write(line); },
+    pushQuoted(prefix, text, suffix) {
+      start(); write(prefix);
+      for (const chunk of jsonStringChunks(text)) write(escapeUnsafeLineAndBidi(chunk));
+      write(suffix);
+    }
+  };
+}
+
+function appendQuotedLine(lines: PassageLines, prefix: string, text: string, suffix = ""): void {
+  if (lines.pushQuoted !== undefined) lines.pushQuoted(prefix, text, suffix);
+  else lines.push(`${prefix}${quotePassageText(text)}${suffix}`);
+}
 
 function escapeUnsafeLineAndBidi(text: string): string {
   return text.replace(UNSAFE_LINE_AND_BIDI_RE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -36,12 +59,20 @@ export function renderPassageRecallText(
   response: SoulRecallPassageResponse,
   options?: RenderPassageTextOptions
 ): string {
-  const validated = SoulRecallPassageResponseSchema.parse(response);
+  return renderValidatedPassageRecallText(SoulRecallPassageResponseSchema.parse(response), options);
+}
+
+/** The recall finalizer can stream a sealed schema result with its typed receipt. */
+export function renderValidatedPassageRecallText(
+  validated: SoulRecallPassageResponse,
+  options?: RenderPassageTextOptions
+): string {
   const format: PassageTextFormat = options?.format ?? "compact_v2";
   const compact = format !== "legacy_v1";
   const handleMode = format === "compact_v2";
   const collected: string[] = [];
-  const lines: PassageLines = options?.writeLine === undefined ? collected : { push: options.writeLine };
+  const lines: PassageLines = options?.writeChunk !== undefined ? streamingPassageLines(options.writeChunk)
+    : options?.writeLine === undefined ? collected : { push: options.writeLine };
   lines.push(formatRecallHeader(validated, handleMode));
   appendRecallMetaLines(lines, validated, compact, handleMode);
   const dir = validated.directory;
@@ -347,13 +378,12 @@ function appendFragmentLines(lines: PassageLines, item: PassageSourceItem): void
       lines.push(`[${fragParts.join(" | ")}]`);
     }
     for (const line of textLines(frag.text)) {
-      lines.push(`  | ${quotePassageText(line)}`);
+      appendQuotedLine(lines, "  | ", line);
     }
     if (frag.issued_spans !== undefined) {
       for (const span of frag.issued_spans) {
-        lines.push(
-          `[SPAN ${headerToken(span.span_id)} | bytes ${span.abs_start}..${span.abs_end} | kind=${headerToken(span.kind)} | text=${quotePassageText(span.text)}]`
-        );
+        appendQuotedLine(lines,
+          `[SPAN ${headerToken(span.span_id)} | bytes ${span.abs_start}..${span.abs_end} | kind=${headerToken(span.kind)} | text=`, span.text, "]");
       }
     }
   }
@@ -406,7 +436,7 @@ function appendGovernedItemLines(lines: PassageLines, item: PassageGovernedItem)
     lines.push(`  ! ${quotePassageText("payload_available: false [payload unavailable]")}`);
   } else if (item.text !== undefined && item.text !== null) {
     for (const line of textLines(item.text)) {
-      lines.push(`  | ${quotePassageText(line)}`);
+      appendQuotedLine(lines, "  | ", line);
     }
   }
   if (item.gist !== undefined && item.gist !== null) {
@@ -486,7 +516,7 @@ function appendDirectoryLines(lines: PassageLines, entry: PassageDirectoryEntry,
   lines.push(`[${parts.join(" | ")}]`);
   if (quotedOpening !== undefined) lines.push(`  | ${quotedOpening}`);
   if (!elideDuplicateLine) {
-    for (const line of textLines(entry.line)) lines.push(`  > ${quotePassageText(line)}`);
+    for (const line of textLines(entry.line)) appendQuotedLine(lines, "  > ", line);
   }
 }
 

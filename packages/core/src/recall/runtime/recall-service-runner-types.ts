@@ -23,6 +23,9 @@ import type { RecallReadSnapshotPort } from "./recall-read-snapshot.js";
 
 export type RecallDiagnosticCapture = "answer_features" | "packet_trace";
 
+/** Work and memory already debited by the caller's trusted proposal admission. */
+export type RecallAdmissionCost = Readonly<{ work_units: number; memory_bytes: number; native_bytes: number }>;
+
 export type ConditionalFieldRecallRequest = Readonly<{
   readonly prepared_query?: Awaited<ReturnType<typeof import("../../source-index/source-index-acquisition.js").SourceIndexAcquisition.prepareQuery>> & {
     readonly bridge_routes?: Readonly<Record<string, Readonly<{
@@ -87,6 +90,7 @@ export interface RecallExecutionParams {
   readonly abortSignal?: AbortSignal;
   readonly continuation?: Continuation | null;
   readonly defer_delivery?: boolean;
+  readonly proposal_admission_cost?: RecallAdmissionCost;
   readonly taskSurface: Readonly<TaskObjectSurface>;
   readonly workspaceId: string;
   readonly strategy: NodeStrategy;

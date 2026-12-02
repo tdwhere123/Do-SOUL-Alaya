@@ -2,7 +2,8 @@ import { performance } from "node:perf_hooks";
 import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
-  canonicalJson,
+  JSON_STRING_CHUNK_UNITS,
+  jsonStringChunks,
   type DeliveryResourceVector,
   type DeliveryStageTimingsMs,
   type GroundedDifferenceEdge,
@@ -20,7 +21,7 @@ import {
   type TaskDeliveryReceipt,
   type TaskEvidenceReduction
 } from "@do-soul/alaya-protocol";
-import { fieldContractSha256 } from "../../shared/field-hash.js";
+import { fieldContractSha256Chunks } from "../../shared/field-hash.js";
 import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
 import { frameVerifiedReceipt, verificationRefusal, type DeliveryReceiptBody } from "./delivery-receipt-framing.js";
 import {
@@ -50,7 +51,20 @@ export function deliveryExposureDigest(
   exposure: Pick<SourceExposureDescriptor, "workspace_id" | "root_id" | "source_version" | "content_digest" | "start_byte" | "end_byte" | "text">
 ): string {
   const { workspace_id, root_id, source_version, content_digest, start_byte, end_byte, text } = exposure;
-  return fieldContractSha256(canonicalJson([workspace_id, root_id, source_version, content_digest, start_byte, end_byte, text]));
+  return fieldContractSha256Chunks(exposureDigestChunks([workspace_id, root_id, source_version, content_digest, start_byte, end_byte, text]));
+}
+
+/** A fixed JSON tuple can stream scalar string escapes without materializing
+ * its potentially long source text or changing its canonical preimage. */
+function* exposureDigestChunks(tuple: readonly (string | number)[]): Generator<string> {
+  yield "[";
+  for (let offset = 0; offset < tuple.length; offset++) {
+    if (offset > 0) yield ",";
+    const value = tuple[offset]!;
+    if (typeof value === "number") yield JSON.stringify(value);
+    else yield* jsonStringChunks(value);
+  }
+  yield "]";
 }
 
 export type VerifyDecodedDeliveryEvidenceInput = Readonly<{
@@ -75,6 +89,10 @@ export type VerifyDecodedDeliveryEvidenceInput = Readonly<{
   meter?: SourceSemanticResourceLedger;
   /** When supplied, measure the attached public envelope on the same allowance as verification. */
   envelope?: Record<string, unknown>;
+  /** Selector trials verify the evidence and measure the fixed-width digest fields without issuing a receipt. */
+  sizing_only?: boolean;
+  /** Intermediate observation checkpoints seal their receipt only if chosen for delivery. */
+  defer_seal?: boolean;
 }>;
 
 export type VerifiedDecodedDelivery = Readonly<{
@@ -85,6 +103,7 @@ export type VerifiedDecodedDelivery = Readonly<{
   verified_intervals?: MergedVersionedIntervalMap;
   verified_session?: RecallTaskEvidenceContext["session"];
   verification_interruption?: "work" | "memory";
+  verification_refusal?: SourceSemanticResourceExhausted;
 }>;
 
 /** Reconstructs delivered bytes strictly from decoded wire surfaces, verifies UTF-8 spans, and mints TaskDeliveryReceipt. */
@@ -114,6 +133,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   let plan!: ReturnType<typeof planTaskObservations>;
   const exposureDigests: string[] = [];
   let interruption: VerifiedDecodedDelivery["verification_interruption"];
+  let refusal: SourceSemanticResourceExhausted | undefined;
   let wireBytes = input.envelope === undefined ? input.resource_vector.wire_bytes : 0;
 
   try {
@@ -122,19 +142,18 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
       ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, meter, input.companion_projection_options,
         input.task_evidence.observations, input.resource_vector.max_total_tokens)
       : extractOrdinaryWire(input.wire, input.workspace_id, meter, input.companion_projection_options);
-    const byPin = indexFragmentsByPin(extracted.fragments, input.workspace_id, meter);
+    let byPin: ReturnType<typeof indexFragmentsByPin> | undefined = indexFragmentsByPin(extracted.fragments, input.workspace_id, meter);
     partitionObservations(input.task_evidence.observations, byPin, input.workspace_id, meter, recoverableObs, droppedObsIds);
     const obsIdSet = new Set(recoverableObs.map((o) => o.observation_id));
     const eqPart = partitionEdges(input.task_evidence.equality_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);
     const diffPart = partitionEdges(input.task_evidence.difference_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);
     const guardPart = partitionGuards(input.task_evidence.guard_constraints ?? [], byPin, input.workspace_id, meter);
+    byPin = undefined;
+    meter.bytes += extracted.fragments.length * 48;
     recoverableEq = eqPart.recoverable;
     recoverableDiff = diffPart.recoverable;
     recoverableGuards = guardPart.recoverable;
-    const deliveredIntervals: PhysicalByteInterval[] = extracted.fragments.map((f) => ({
-      workspace_id: f.workspace_id, root_id: f.root_id, source_version: f.source_version, content_digest: f.content_digest,
-      start_byte: f.start_byte, end_byte: f.end_byte
-    }));
+    const deliveredIntervals: readonly PhysicalByteInterval[] = extracted.fragments;
     const unpinnedPublic = extracted.unpinned_public_passage === true;
     if (input.resource_vector.interval_union_bytes === undefined || !extracted.disclosure_invalid) {
       meter.charge(1 + deliveredIntervals.length, 32, "receipt interval union");
@@ -167,20 +186,30 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
       // Reduction and planning scratch ends here. Framing prices the structured output copy separately.
       meter.bytes = beforeReductionBytes;
     }
-    meter.charge(1 + extracted.directory_entries.length, 32, "receipt directory scan");
-    const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
-    unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
+    if (extracted.directory_entries.length > 0) {
+      meter.charge(1 + extracted.directory_entries.length, 32, "receipt directory scan");
+      const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
+      unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
+    }
     wireBytes ??= new RecallEnvelopeFraming(meter).measure(input.wire);
     const digestFraming = new RecallEnvelopeFraming(meter);
     for (const exposure of extracted.exposures) {
+      if (input.sizing_only === true) {
+        meter.charge(1, 8, "trial exposure digest reference");
+        exposureDigests.push("0".repeat(64));
+        continue;
+      }
       const before = digestFraming.measuredBytes;
       const size = digestFraming.measure([exposure.workspace_id, exposure.root_id, exposure.source_version, exposure.content_digest,
         exposure.start_byte, exposure.end_byte, exposure.text]) - before;
-      exposureDigests.push(digestFraming.withMaterialization(size, "receipt exposure digest",
-        () => deliveryExposureDigest(exposure)));
+      meter.charge(0, 144, "receipt exposure digest row");
+      const chunkHandoffWeight = 16 * Math.ceil(size / JSON_STRING_CHUNK_UNITS);
+      exposureDigests.push(digestFraming.withMaterialization(size + chunkHandoffWeight, "receipt exposure digest",
+        () => deliveryExposureDigest(exposure), 256 + 26 * JSON_STRING_CHUNK_UNITS));
     }
   } catch (err) {
     if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
+    refusal = err;
     interruption = err.constraints?.memory === undefined ? "work" : "memory";
     reduction = budgetExhaustedReduction(input.task_evidence.contract, input.task_evidence.observations.length - droppedObsIds.length);
     verifiedSession = revalidateObservationDelivery(verifiedSession, undefined);
@@ -201,9 +230,10 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   let receipt: TaskDeliveryReceipt | undefined;
   if (interruption === undefined && extracted.within_budget_rows !== undefined) {
     try {
-      receipt = frameVerifiedReceipt(receiptBody, input.envelope, meter);
+      receipt = frameVerifiedReceipt(receiptBody, input.envelope, meter, input.sizing_only === true || input.defer_seal === true);
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+      refusal = error;
       interruption = error.constraints?.memory === undefined ? "work" : "memory";
       verifiedSession = revalidateObservationDelivery(verifiedSession, undefined);
       plan = budgetExhaustedPlan(verifiedSession);
@@ -215,6 +245,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     input.resource_vector.memory_bytes_spent + meter.spentBytes - initialSpentBytes);
   return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries,
     ...(interruption === undefined ? {} : { verification_interruption: interruption }),
+    ...(refusal === undefined ? {} : { verification_refusal: refusal }),
     ...(verifiedIntervals === undefined ? {} : { verified_intervals: verifiedIntervals }),
     ...(verifiedSession === undefined ? {} : { verified_session: verifiedSession }) };
 }

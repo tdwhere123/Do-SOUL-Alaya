@@ -243,7 +243,9 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
     }
     // A refused fit is never a committed delivery, including an empty membership.
     // Resource interruption is separate from a measured oversized envelope.
-    if (fitted.interruption !== undefined) {
+    const canRetryMemory = fitted.interruption === "memory" && candidate.index.entries.length > 1
+      && remaining >= framingReserve(candidate.index.entries.length - 1);
+    if (fitted.interruption !== undefined && !canRetryMemory) {
       if (isPassage) emitPageAttempt(preDepFit);
       return commitInterruptedMembership(current, candidate, remaining, fitted.interruption, fitted.observation);
     }
@@ -315,13 +317,14 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
       droppedNonEmpty = true;
       refusedMembershipFit = fitted.observation;
     }
-    if (width === 0 || candidate.index.entries.length === 0 || fitted.result_count === 0) {
+    if (!canRetryMemory && (width === 0 || candidate.index.entries.length === 0 || fitted.result_count === 0)) {
       throw pageResourceRefusal({ message: "Recall output budget cannot carry its required public envelope",
         fit: refusedMembershipFit ?? fitted.observation });
     }
     // A failed fit commits nothing. Carry the post-fit remaining allowance into the
     // narrower retry so framing and hydration work is never restored or double-spent.
-    width = packing.packed && packing.anyNextExtended
+    width = canRetryMemory ? candidate.index.entries.length - 1
+      : packing.packed && packing.anyNextExtended
       ? width
       : Math.min(width - 1, fitted.result_count, candidate.index.entries.length - 1);
     current = { ...context, state: {

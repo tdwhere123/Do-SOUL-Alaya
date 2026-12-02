@@ -1,33 +1,39 @@
 import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
+  JSON_STRING_CHUNK_UNITS,
   TaskDeliveryReceiptSchema,
   canonicalJsonChunks,
   renderPassageRecallText,
+  renderValidatedPassageRecallText,
   type SoulRecallPassageResponse,
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256Chunks } from "../../shared/field-hash.js";
 import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
+import { hasSealedRecallPassage } from "../runtime/recall-projection-proof.js";
 
 export type DeliveryReceiptBody = Omit<TaskDeliveryReceipt, "receipt_digest">;
 const DIGEST_PLACEHOLDER = "0".repeat(64);
 const ATTACHED_RECEIPT_KEY = '"task_delivery_receipt":';
-type ReceiptFrame = Readonly<{ size: number; maxString: number; traversalWeight: number; attachmentBytes: number; textBytes?: number }>;
+type ReceiptFrame = Readonly<{ size: number; maxString: number; traversalWeight: number; attachmentBytes: number;
+  copyBytes: number; deferredSeal?: boolean; textBytes?: number }>;
 const RECEIPT_FRAMES = new WeakMap<TaskDeliveryReceipt, ReceiptFrame>();
 
 /** Size the envelope once. Only decimal counters and the fit bit can change after sizing. */
 export function reconcileAttachedReceiptWireBudget(
   payload: Record<string, unknown>, baseReceipt: TaskDeliveryReceipt, maxEncodedBytes: number,
-  meter = new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 })
+  meter = new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 }),
+  validate = true,
+  sizingOnly = false
 ): TaskDeliveryReceipt {
   const startedWork = meter.spentWork;
   const startedBytes = meter.spentBytes;
   const framing = new RecallEnvelopeFraming(meter);
   const bare = payload.task_delivery_receipt === undefined ? payload : withoutAttachedReceipt(payload);
-  const payloadBytes = framing.measure(bare);
+  const payloadBytes = framing.measure(bare, bare.response_view === "passage");
   const payloadCopy = framing.structuralCopyBytes;
-  const payloadString = framing.maxStringBytes;
+  const payloadString = framing.maxRenderAtomBytes;
   const attachmentBytes = payloadBytes + ATTACHED_RECEIPT_KEY.length + Number(payloadBytes > 2);
   let receipt = baseReceipt;
   let priorWeight = framing.traversalWeight;
@@ -44,20 +50,28 @@ export function reconcileAttachedReceiptWireBudget(
   let textBytes: number | undefined;
   if (baseReceipt.within_wire_budget && attachmentBytes + receiptBytes <= maxEncodedBytes && bare.response_view === "passage") {
     const envelope = { ...bare, task_delivery_receipt: receipt } as SoulRecallPassageResponse;
-    const renderScratch = payloadCopy + framing.structuralCopyBytes + Math.max(payloadString, framing.maxStringBytes) * 4 + 512;
+    // A sealed page already passed its schema. Its attached receipt is owned
+    // here and contributes only bounded enum tokens and decimal counters.
+    const sealed = hasSealedRecallPassage(bare);
+    const renderScratch = (sealed ? 0 : payloadCopy + framing.structuralCopyBytes)
+      + Math.max(payloadString * 4, JSON_STRING_CHUNK_UNITS * 32) + 512;
+    const render = sealed ? renderValidatedPassageRecallText : renderPassageRecallText;
     textBytes = framing.withMaterialization(attachmentBytes + receiptBytes, "receipt passage text rendering", () => {
-      let bytes = -1;
-      renderPassageRecallText(envelope, { writeLine: line => { bytes += Buffer.byteLength(line, "utf8") + 1; } });
+      let bytes = 0;
+      render(envelope, { writeChunk: chunk => { bytes += Buffer.byteLength(chunk, "utf8"); } });
       return bytes;
     }, renderScratch);
   }
   const maxString = framing.maxStringBytes;
-  const framed = framing.withMaterialization(receiptBytes + 48, "receipt digest and validation", () =>
-    updateMeasuredReceipt(receipt, attachmentBytes + receiptBytes, baseReceipt.within_wire_budget && (textBytes ?? 0) <= maxEncodedBytes, maxEncodedBytes,
+  const update = () => updateMeasuredReceipt(receipt, attachmentBytes + receiptBytes,
+    baseReceipt.within_wire_budget && (textBytes ?? 0) <= maxEncodedBytes, maxEncodedBytes,
       baseReceipt.resource_vector.work_units_spent + meter.spentWork - startedWork,
-      baseReceipt.resource_vector.memory_bytes_spent + meter.spentBytes - startedBytes, true),
-    Math.max(maxString * 2 + 128, framing.structuralCopyBytes));
-  RECEIPT_FRAMES.set(framed, { size: framed.resource_vector.wire_bytes - attachmentBytes, maxString, traversalWeight, attachmentBytes, textBytes });
+      baseReceipt.resource_vector.memory_bytes_spent + meter.spentBytes - startedBytes, validate, sizingOnly);
+  const framed = sizingOnly ? framing.withMaterialization(0, "trial receipt counters", update, 384)
+    : framing.withMaterialization(receiptBytes + 48, "receipt digest and validation", update,
+      validate ? Math.max(maxString * 2 + 128, framing.structuralCopyBytes) : maxString * 2 + 384);
+  RECEIPT_FRAMES.set(framed, { size: framed.resource_vector.wire_bytes - attachmentBytes, maxString, traversalWeight,
+    attachmentBytes, copyBytes: framing.structuralCopyBytes, deferredSeal: sizingOnly, textBytes });
   return framed;
 }
 
@@ -67,11 +81,12 @@ function withoutAttachedReceipt(payload: Record<string, unknown>): Record<string
 }
 
 export function frameVerifiedReceipt(
-  body: DeliveryReceiptBody, payload: Record<string, unknown> | undefined, meter: SourceSemanticResourceLedger
+  body: DeliveryReceiptBody, payload: Record<string, unknown> | undefined, meter: SourceSemanticResourceLedger,
+  sizingOnly = false
 ): TaskDeliveryReceipt {
   const startedWork = meter.spentWork;
   const startedBytes = meter.spentBytes;
-  try { return frameReceiptBody(body, payload, meter); }
+  try { return frameReceiptBody(body, payload, meter, sizingOnly); }
   catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted) || error.constraints?.memory === undefined ||
       body.scope_status !== "open" || body.recoverable_observation_ids.length !== 0 || body.recoverable_edge_ids.length !== 0 ||
@@ -80,14 +95,15 @@ export function frameVerifiedReceipt(
     return frameReceiptBody({ ...core, resource_vector: { ...core.resource_vector,
       work_units_spent: core.resource_vector.work_units_spent + meter.spentWork - startedWork,
       memory_bytes_spent: core.resource_vector.memory_bytes_spent + meter.spentBytes - startedBytes }
-    }, payload, meter);
+    }, payload, meter, sizingOnly);
   }
 }
 
-function frameReceiptBody(body: DeliveryReceiptBody, payload: Record<string, unknown> | undefined, meter: SourceSemanticResourceLedger): TaskDeliveryReceipt {
+function frameReceiptBody(body: DeliveryReceiptBody, payload: Record<string, unknown> | undefined,
+  meter: SourceSemanticResourceLedger, sizingOnly: boolean): TaskDeliveryReceipt {
   if (payload !== undefined) {
     return reconcileAttachedReceiptWireBudget(payload, { ...body, receipt_digest: DIGEST_PLACEHOLDER },
-      body.resource_vector.max_encoded_bytes, meter);
+      body.resource_vector.max_encoded_bytes, meter, !sizingOnly, sizingOnly);
   }
   const workBefore = meter.spentWork;
   const memoryBefore = meter.spentBytes;
@@ -125,9 +141,9 @@ export function framedReceiptRepriceWork(receipt: TaskDeliveryReceipt): number {
 export function repriceFramedReceipt(
   receipt: TaskDeliveryReceipt, spentWork: number, meter: SourceSemanticResourceLedger, stoppedAtActions?: number
 ): TaskDeliveryReceipt {
-  if (receipt.resource_vector.work_units_spent === spentWork && stoppedAtActions === undefined) return receipt;
   const prior = RECEIPT_FRAMES.get(receipt);
   if (prior === undefined) return receipt;
+  if (prior.deferredSeal !== true && receipt.resource_vector.work_units_spent === spentWork && stoppedAtActions === undefined) return receipt;
   const startedWork = meter.spentWork;
   const framing = new RecallEnvelopeFraming(meter);
   const draft = stoppedAtActions === undefined ? receipt : stoppedCheckpoint(receipt, stoppedAtActions);
@@ -135,10 +151,13 @@ export function repriceFramedReceipt(
   const maxString = draft === receipt ? prior.maxString : framing.maxStringBytes;
   const textBytes = prior.textBytes === undefined ? undefined : prior.textBytes + statusFooterBytes(draft) - statusFooterBytes(receipt);
   const maxBytes = receipt.resource_vector.max_encoded_bytes;
+  const copyBytes = draft === receipt ? prior.copyBytes : framing.structuralCopyBytes;
   const framed = framing.withMaterialization(receiptBytes + 48, "receipt checkpoint digest and validation", () =>
     updateMeasuredReceipt(draft, prior.attachmentBytes + receiptBytes, receipt.within_wire_budget && (textBytes ?? 0) <= maxBytes,
-      maxBytes, spentWork + meter.spentWork - startedWork, receipt.resource_vector.memory_bytes_spent, false), maxString * 2 + 256);
-  RECEIPT_FRAMES.set(framed, { ...prior, size: framed.resource_vector.wire_bytes - prior.attachmentBytes, maxString, textBytes,
+      maxBytes, spentWork + meter.spentWork - startedWork, receipt.resource_vector.memory_bytes_spent, prior.deferredSeal === true),
+    Math.max(maxString * 2 + 256, prior.deferredSeal === true ? copyBytes : 0));
+  RECEIPT_FRAMES.set(framed, { ...prior, size: framed.resource_vector.wire_bytes - prior.attachmentBytes,
+    maxString, textBytes, copyBytes, deferredSeal: false,
     traversalWeight: draft === receipt ? prior.traversalWeight : framing.traversalWeight });
   return framed;
 }
@@ -158,7 +177,7 @@ function statusFooterBytes(receipt: TaskDeliveryReceipt): number {
 
 function updateMeasuredReceipt(
   receipt: TaskDeliveryReceipt, measuredBytes: number, contentFits: boolean, maxEncodedBytes: number,
-  spentWork: number, spentBytes: number, validate: boolean
+  spentWork: number, spentBytes: number, validate: boolean, sizingOnly = false
 ): TaskDeliveryReceipt {
   const { receipt_digest: _digest, within_wire_budget: oldFit, resource_vector: old, ...body } = receipt;
   const fixedBytes = measuredBytes - String(old.wire_bytes).length - String(oldFit).length
@@ -167,11 +186,12 @@ function updateMeasuredReceipt(
   // First solve with 'true'. If that cannot fit, 'false' adds one byte and cannot make it fit.
   const fittingBytes = settleWireBytes(fixedBytes + 4);
   const fits = contentFits && fittingBytes <= maxEncodedBytes;
-  return sealDeliveryReceipt({
+  const updated = {
     ...body, within_wire_budget: fits,
     resource_vector: Object.freeze({ ...old, wire_bytes: fits ? fittingBytes : settleWireBytes(fixedBytes + 5),
       work_units_spent: spentWork, memory_bytes_spent: spentBytes })
-  }, validate);
+  };
+  return sizingOnly ? { ...updated, receipt_digest: DIGEST_PLACEHOLDER } : sealDeliveryReceipt(updated, validate);
 }
 
 function settleWireBytes(fixedBytes: number): number {

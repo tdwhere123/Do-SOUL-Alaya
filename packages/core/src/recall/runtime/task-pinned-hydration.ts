@@ -40,7 +40,8 @@ type PinTarget = Readonly<{ root_id: string; source_version: string; content_dig
 const MAX_WINDOWS_PER_PIN = 8;
 
 export function remainingRequestWorkUnits(input: ConditionalFieldRecallRequest, cost: RequestCostLedger): number {
-  return Math.max(0, input.budget.work_units - cost.requestWorkSpent());
+  // Snapshot and bridge preflight work already reduced the execution budget.
+  return Math.max(0, input.budget.work_units - cost.fieldWorkSpent());
 }
 
 export function availableLoopWork(input: ConditionalFieldRecallRequest, cost: RequestCostLedger, finalizationReserve: number): number {

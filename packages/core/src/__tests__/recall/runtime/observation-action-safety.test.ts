@@ -9,7 +9,8 @@ import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.j
 import { framingReserve } from "../../../recall/runtime/recall-page-fit.js";
 import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "../../../recall/runtime/recall-index-commit.js";
 import { readSelectionDiagnostics, recordIndexTaskSelection, selectTaskEvidencePageOrder } from "../../../recall/runtime/task-evidence-page-selection.js";
-import { buildInitialPool, buildWireForAssembly, repackWithAcquiredCandidates } from "../../../recall/runtime/task-evidence-loop-repack.js";
+import { buildInitialPool, repackWithAcquiredCandidates } from "../../../recall/runtime/task-evidence-loop-repack.js";
+import { encodeRecallAssembly } from "../../../recall/runtime/recall-page-encoding.js";
 import { nextFittingWidthTrials } from "../../../recall/runtime/task-repack-width-trials.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { executeGapAction, type PoolSlot } from "../../../recall/runtime/task-observation-actions.js";
@@ -586,8 +587,9 @@ describe("observation action safety invariants", () => {
         continue;
       }
       const partialLoop = runPartial();
-      const wire = buildWireForAssembly(partialLoop.index, captureIndexPreviews(partialLoop.index, {}, "ws-safety"),
-        captureIndexSourceMetadata(partialLoop.index), partialLoop.surface, 8_192, `del-partial-retain-${allowance}`, undefined);
+      const wire = encodeRecallAssembly(partialLoop.index, captureIndexPreviews(partialLoop.index, {}, "ws-safety"),
+        captureIndexSourceMetadata(partialLoop.index), 8_192, `del-partial-retain-${allowance}`, undefined,
+        partialLoop.surface?.member_index, new SourceSemanticResourceLedger({ work_units: 10_000, memory_bytes: 1_000_000 }));
       expect(sourceRootCalls).toEqual(["root-bridge-1"]);
       expect(wire.results.flatMap((row) => row.target.kind === "source_evidence" && row.payload_available === true
         ? [row.target.root_id] : [])).toEqual(expectedRoots);

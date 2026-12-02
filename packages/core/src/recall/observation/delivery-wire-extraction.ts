@@ -2,7 +2,6 @@ import {
   SourceSemanticResourceExhausted,
   type SourceSemanticResourceLedger,
   canonicalJson,
-  canonicalJsonChunks,
   decodePageSourceDisclosure,
   indexEntryCacheKey,
   type GroundedObservation,
@@ -15,9 +14,9 @@ import {
   type SourceExposureDescriptor,
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
-import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
-import { projectRecallPassageWithinAllowance } from "../runtime/recall-final-projection.js";
-import { passageEnrichmentRowCharge } from "../runtime/passage-match-budget.js";
+import { RecallEnvelopeFraming, withRecallScratch } from "../runtime/recall-envelope-framing.js";
+import { measurePassageEnrichmentWithinAllowance, projectRecallPassageWithinAllowance } from "../runtime/recall-final-projection.js";
+import { matchingRecallPassageProof, sameRecallProjectionData } from "../runtime/recall-projection-proof.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import type { DirectoryClueEntry, UnreadSpanHint } from "./task-gap-operator.js";
@@ -91,28 +90,30 @@ export function extractOrdinaryWire(
       continue;
     }
     if (row.target.kind !== "source_evidence") continue;
-    const label = `R${String(i + 1).padStart(2, "0")}`;
     const span = row.target.span;
-    const { workspace_id, root_id, source_version, content_digest } = row.target;
-    const pin = { workspace_id, root_id, source_version, content_digest };
-    const slot = { label, delivery_id: wire.delivery_id };
-    if (row.payload_available !== true || span === undefined) {
-      unreadSpans.push({ ...pin, ...slot, next_offset: 0 });
-      continue;
-    }
-    if (span.content_end === span.content_start) {
-      if (!span.content_complete || span.content_start > 0) unreadSpans.push({ ...pin, ...slot, next_offset: 0 });
-      continue;
-    }
-    const expected = span.content_end - span.content_start;
-    if (!matchesUtf8Length(row.content_preview, expected, meter)) {
+    const nonempty = row.payload_available === true && span !== undefined && span.content_end !== span.content_start;
+    if (nonempty && !matchesUtf8Length(row.content_preview, span.content_end - span.content_start, meter)) {
       disclosureInvalid = true; disclosureError = "span_byte_length_mismatch";
       continue;
     }
     if (companionOnly) continue;
-    fragments.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview });
-    exposures.push({ ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot });
+    const label = `R${String(i + 1).padStart(2, "0")}`;
+    const { workspace_id, root_id, source_version, content_digest } = row.target;
+    const pin = { workspace_id, root_id, source_version, content_digest };
+    const slot = { label, delivery_id: wire.delivery_id };
+    if (!nonempty) {
+      if (row.payload_available !== true || span === undefined || !span.content_complete || span.content_start > 0) {
+        meter.charge(0, 88, "receipt unread source span");
+        unreadSpans.push({ ...pin, ...slot, next_offset: 0 });
+      }
+      continue;
+    }
+    meter.charge(0, 136, "receipt source fragment and exposure");
+    const exposure = { ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot };
+    fragments.push(exposure);
+    exposures.push(exposure);
     if (!span.content_complete || span.content_start > 0) {
+      meter.charge(0, 88, "receipt unread source span");
       unreadSpans.push({ ...pin, ...slot, next_offset: !span.content_complete ? span.content_end : 0 });
     }
   }
@@ -156,8 +157,7 @@ function verifyCompanionWireForPassage(
   }
   const { issueFragmentSpans: _issue, ...projectionData } = companionProjectionOptions ?? {};
   const framing = new RecallEnvelopeFraming(meter);
-  const passageBytes = framing.measure(passage);
-  const suppliedMaxString = framing.maxStringBytes;
+  const proof = matchingRecallPassageProof(passage, companionWire, companionProjectionOptions, meter);
   if (companionProjectionOptions?.enrichmentByEntryKey !== undefined) {
     const validEntryKeys = new Set((companionWire.index?.entries ?? []).map((entry) => indexEntryCacheKey(entry)));
     for (const [entryKey, enrichment] of Object.entries(companionProjectionOptions.enrichmentByEntryKey)) {
@@ -172,10 +172,10 @@ function verifyCompanionWireForPassage(
     }
   }
   try {
-    const expected = projectRecallPassageWithinAllowance(companionWire, companionProjectionOptions, meter);
-    const expectedBytes = framing.measure(expected) - passageBytes;
-    const matches = framing.withMaterialization(expectedBytes + passageBytes, "receipt companion canonical comparison",
-      () => equalCanonicalPassages(expected, passage), 2 * (suppliedMaxString + framing.maxStringBytes) + 256);
+    const matches = proof !== undefined || withRecallScratch(meter, () => {
+      const expected = projectRecallPassageWithinAllowance(companionWire, companionProjectionOptions, meter);
+      return sameRecallProjectionData(expected, passage, framing);
+    });
     if (!matches) {
       return { ok: false, withinBudget: false };
     }
@@ -184,14 +184,14 @@ function verifyCompanionWireForPassage(
     return { ok: false, withinBudget: false };
   }
   const withinBudget = companion.within_budget_rows === true && fitsPassageEnrichmentRows(
-    passage, companionWire, projectionData, passageBytes, maxRowBytes, framing, meter
+    proof?.base ?? passage, companionWire, projectionData, maxRowBytes, meter
   );
   return { ok: true, withinBudget };
 }
 
 function fitsPassageEnrichmentRows(
   passage: SoulRecallPassageResponse, wire: SoulMemorySearchResponseWire, options: ProjectPassageRecallOptions,
-  passageBytes: number, maxRowBytes: number, framing: RecallEnvelopeFraming, meter: SourceSemanticResourceLedger
+  maxRowBytes: number, meter: SourceSemanticResourceLedger
 ): boolean {
   const enrichment = options.enrichmentByEntryKey;
   if (enrichment === undefined) return true;
@@ -207,27 +207,7 @@ function fitsPassageEnrichmentRows(
   }
   if (!hasExtras) return true;
   const rowBytes = wire.results.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
-  const projectSize = (opts: ProjectPassageRecallOptions): number => {
-    const before = framing.measuredBytes;
-    return framing.measure(projectRecallPassageWithinAllowance(wire, opts, meter)) - before;
-  };
-  const carriesSpans = passage.items.some((item) => item.kind === "source_passage"
-    && item.fragments.some((fragment) => fragment.issued_spans !== undefined));
-  return passageEnrichmentRowCharge({
-    enrichment,
-    jsonBytes: carriesSpans ? projectSize(options) : passageBytes,
-    projectBaselineJsonBytes: (addressOnly) => projectSize({ ...options, enrichmentByEntryKey: addressOnly })
-  }) <= Math.max(0, maxRowBytes - rowBytes);
-}
-
-function equalCanonicalPassages(left: SoulRecallPassageResponse, right: SoulRecallPassageResponse): boolean {
-  const expected = canonicalJsonChunks(right);
-  try {
-    for (const chunk of canonicalJsonChunks(left)) {
-      if (expected.next().value !== chunk) return false;
-    }
-    return expected.next().done === true;
-  } finally { expected.return(undefined); }
+  return measurePassageEnrichmentWithinAllowance(passage, wire, enrichment, meter) <= Math.max(0, maxRowBytes - rowBytes);
 }
 
 export function extractPassageWire(
@@ -258,7 +238,7 @@ export function extractPassageWire(
   for (let i = 0; i < passage.items.length; i += 1) {
     const item = passage.items[i]!;
     if (item.kind !== "source_passage") continue;
-    meter.charge(0, item.fragments.length * 64, "receipt passage fragments");
+    meter.charge(0, 56, "receipt passage pin");
     const resolved = resolvePassageItemPin(item, passage, companionWire, workspaceId, i, taskObservations, meter);
     if ("error" in resolved) { disclosureInvalid = true; disclosureError = resolved.error; continue; }
     if (resolved.unpinned) unpinnedPublicPassage = true;
@@ -269,16 +249,19 @@ export function extractPassageWire(
         if (expected <= 0 || !matchesUtf8Length(frag.text, expected, meter)) {
           disclosureInvalid = true; disclosureError = "passage_fragment_byte_mismatch"; continue;
         }
-        fragments.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text });
-        exposures.push({ ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
+        meter.charge(0, 152, "receipt passage fragment and exposure");
+        const exposure = { ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
           more_before: cov.more_before === true && frag === item.fragments[0], more_after: cov.more_after === true && frag === item.fragments.at(-1),
-          ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } }) });
+          ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } }) };
+        fragments.push(exposure);
+        exposures.push(exposure);
       }
     }
     const nextOffset = item.open_at ?? cov.next_offset ?? (!item.payload_available ? 0 : null);
     const hasPrev = item.continuity?.has_prev_turn === true;
     const hasNext = item.continuity?.has_next_turn === true;
     if (nextOffset !== null || hasPrev || hasNext) {
+      meter.charge(0, 112, "receipt unread passage span");
       unreadSpans.push({ ...pin, next_offset: nextOffset, has_prev_turn: hasPrev, has_next_turn: hasNext,
         ...(item.label === undefined ? {} : { label: item.label }), delivery_id: passage.delivery_id,
         ...(resolved.unpinned ? { unpinned_public_slot: true } : {}) });

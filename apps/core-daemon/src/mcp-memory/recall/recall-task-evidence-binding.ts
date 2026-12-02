@@ -1,4 +1,5 @@
 import {
+  DEFAULT_RECALL_REQUEST_ALLOWANCE,
   admitGroundedDifferenceEdge,
   admitGroundedEqualityEdge,
   admitGroundedObservations,
@@ -6,6 +7,7 @@ import {
   bindCallerTaskEvidenceEdges,
   computeExposureSlicePin,
   issuePublicSpansForSlice,
+  measureRecallResidentBytes,
   observationOperandSpans,
   parsePinnedPublicSpanPin,
   prepareVerifiedEdgeCatalogIndex,
@@ -46,6 +48,7 @@ export type ResolvedDaemonTaskEvidence = Readonly<{
   readonly nativeBytesRead: number;
   readonly workUnitsSpent: number;
   readonly memoryBytesSpent: number;
+  readonly retainedMemoryBytes: number;
 }>;
 
 /** Builds the session-scoped delivery key matching context-usage scope rules. */
@@ -73,9 +76,8 @@ export function buildPassageSpanIssuer(workspaceId: string): FragmentSpanIssuer 
 export function attachWireIssuedSpans(
   wire: SoulMemorySearchResponseWire, workspaceId: string, meter: SourceSemanticResourceLedger
 ): SoulMemorySearchResponseWire {
-  const availableBytes = meter.bytes;
   meter.charge(1 + wire.results.length, 128 + wire.results.length * 160, "recall full issued-span rows");
-  try { return {
+  return {
     ...wire,
     results: wire.results.map((row) => {
       if (row.target.kind !== "source_evidence" || row.payload_available !== true) return row;
@@ -93,7 +95,7 @@ export function attachWireIssuedSpans(
         }, meter)
       };
     })
-  }; } finally { meter.bytes = availableBytes; }
+  };
 }
 
 /** Attaches PublicIssuedSpan handles onto full-view open_pointer source_evidence content and adjacent turns. */
@@ -162,11 +164,19 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     observationOperandSpans(obs).some((span) => parsePinnedPublicSpanPin(span.span_id) !== undefined));
   const maxSourceBytes = caller.max_source_bytes ?? DEFAULT_MAX_PROPOSAL_SOURCE_BYTES;
   const meter = new SourceSemanticResourceLedger({
-    work_units: PROPOSAL_WORK_UNITS_BUDGET,
-    memory_bytes: Math.max(524_288, maxSourceBytes * 16)
+    work_units: Math.min(PROPOSAL_WORK_UNITS_BUDGET, DEFAULT_RECALL_REQUEST_ALLOWANCE.work_units),
+    memory_bytes: Math.min(Math.max(524_288, maxSourceBytes * 16), DEFAULT_RECALL_REQUEST_ALLOWANCE.memory_bytes)
   });
   let nativeBytesRead = 0;
   let sliceBytesRead = 0;
+  const retainBoundEvidence = (taskEvidence: RecallTaskEvidenceContext, policyMaxSourceBytes?: number): ResolvedDaemonTaskEvidence => {
+    const retainedMemoryBytes = measureRecallResidentBytes(taskEvidence, meter);
+    // Only the admitted evidence crosses into Core. Catalog buffers, loaded
+    // slices, and proposal indexes have no consumer after this boundary.
+    return { taskEvidence, nativeBytesRead, workUnitsSpent: meter.spentWork,
+      memoryBytesSpent: meter.spentBytes, retainedMemoryBytes,
+      ...(policyMaxSourceBytes === undefined ? {} : { policyMaxSourceBytes }) };
+  };
   const accountSliceAndStorage = {
     reserveSliceBytes(bytes: number, contextLabel: string): void {
       if (sliceBytesRead + bytes > maxSourceBytes) {
@@ -192,11 +202,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   try {
     if (!needsCatalogs) {
       const taskEvidence = bindCallerTaskEvidence(caller, { ...bindOptions, meter });
-      return {
-        taskEvidence,
-        ...(caller.max_source_bytes === undefined ? {} : { policyMaxSourceBytes: caller.max_source_bytes }),
-        nativeBytesRead: 0, workUnitsSpent: meter.spentWork, memoryBytesSpent: meter.spentBytes
-      };
+      return retainBoundEvidence(taskEvidence, caller.max_source_bytes);
     }
     if (input.fieldSource === undefined) {
       throw new AlayaError("UNAVAILABLE", "Source target reader is not available to resolve task_evidence proposals.");
@@ -281,17 +287,14 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       meter
     );
     if (caller.max_source_bytes === undefined) {
-      return { taskEvidence: bound, nativeBytesRead, workUnitsSpent: meter.spentWork, memoryBytesSpent: meter.spentBytes };
+      return retainBoundEvidence(bound);
     }
     const debitedBytes = Math.max(sliceBytesRead, nativeBytesRead);
     const remainingSourceBytes = caller.max_source_bytes - debitedBytes;
     if (remainingSourceBytes <= 0) {
       throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal SQLite reads (${debitedBytes}B) exhausted max_source_bytes (${caller.max_source_bytes}B) before recall delivery`);
     }
-    return {
-      taskEvidence: { ...bound, max_source_bytes: remainingSourceBytes }, policyMaxSourceBytes: remainingSourceBytes,
-      nativeBytesRead, workUnitsSpent: meter.spentWork, memoryBytesSpent: meter.spentBytes
-    };
+    return retainBoundEvidence({ ...bound, max_source_bytes: remainingSourceBytes }, remainingSourceBytes);
   } catch (error) {
     if (error instanceof SourceSemanticResourceExhausted) {
       throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal resolution exhausted resource budget (${error.phase})`);

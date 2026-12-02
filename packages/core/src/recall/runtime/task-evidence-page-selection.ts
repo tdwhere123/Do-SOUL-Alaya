@@ -5,8 +5,6 @@ import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   indexEntryCacheKey,
-  projectCompactRecallResponse,
-  projectPassageRecallResponse,
   sourceIndexEntry,
   sourceRecallTarget,
   type BoundedActiveConstraintsResult,
@@ -29,7 +27,7 @@ import { CoreError } from "../../shared/errors.js";
 import { sourceFactKey } from "../conditional-field/engine/binding-environment.js";
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
-import { verifyDecodedDeliveryEvidence, verifyDecodedDeliveryWithPlan } from "../observation/delivery-receipt-verifier.js";
+import { verifyDecodedDeliveryWithPlan } from "../observation/delivery-receipt-verifier.js";
 import type { NavigationGainProof } from "../observation/task-navigation-settlement.js";
 import { mergeVersionedPhysicalIntervals, versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds, initializeTaskObservationSession } from "../observation/task-observation-loop.js";
@@ -39,9 +37,9 @@ import { preparedDeliveryId } from "./index-continuation.js";
 import { captureIndexPassageEnrichment } from "./recall-index-commit.js";
 import { sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
+import { RecallEnvelopeFraming, withRecallScratch } from "./recall-envelope-framing.js";
 import { projectCompactRecallWithinAllowance, projectRecallPassageWithinAllowance } from "./recall-final-projection.js";
-import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
+import { encodeIndexResults, encodeRecallAssembly, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
 import { deliveryBudgetOf } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
@@ -344,8 +342,8 @@ export function verifyTaskDeliveryForExecution(params: Readonly<{
   verifiedSession?: RecallTaskEvidenceContext["session"];
   verifiedNavigationGains?: NavigationGainProof;
   captureVerifiedSession?: (session: RecallTaskEvidenceContext["session"]) => void;
-}>): FinalRecallDeliveryVerification | Readonly<{ status: "interrupted"; resource: "work" | "memory"; receipt?: never }> | undefined {
-  const { input, index, previews, metadata, governance, memberIndex, actual } = params;
+}>): FinalRecallDeliveryVerification | Readonly<{ status: "interrupted"; resource: "work" | "memory"; receipt?: never; cause: SourceSemanticResourceExhausted }> | undefined {
+  const { input, actual } = params;
   if (input.task_evidence === undefined) return undefined;
   const effectiveTaskEvidence: RecallTaskEvidenceContext = {
     ...input.task_evidence,
@@ -354,46 +352,42 @@ export function verifyTaskDeliveryForExecution(params: Readonly<{
   };
 
   const encodeStartedAt = performance.now();
+  const workUnitsSpent = params.authoritativeBudgetWork
+    ?? spentRecallRequestWork(actual, params.priorReceipt?.resource_vector.work_units_spent);
+  const pool = params.verificationMeter ?? createRecallVerificationMeter(input.budget, workUnitsSpent, actual?.retained_bytes_current);
+  try {
+    return withRecallScratch(pool, () => verifyTaskPage(params, effectiveTaskEvidence, pool, workUnitsSpent, encodeStartedAt));
+  } catch (error) {
+    if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    return { status: "interrupted", resource: error.constraints?.memory === undefined ? "work" : "memory", cause: error };
+  }
+}
+
+function verifyTaskPage(params: Parameters<typeof verifyTaskDeliveryForExecution>[0],
+  effectiveTaskEvidence: RecallTaskEvidenceContext, pool: SourceSemanticResourceLedger, workUnitsSpent: number,
+  encodeStartedAt: number): FinalRecallDeliveryVerification {
+  const { input, index, previews, metadata, governance, memberIndex, actual } = params;
   const budget = deliveryBudgetOf(input);
   const deliveryId = params.deliveryId !== undefined
     ? (params.deliveryId.startsWith("delivery_") ? params.deliveryId : `delivery_${params.deliveryId}`)
     : `delivery_${params.requestDigest.slice(0, 16)}`;
-  const results = encodeIndexResults(index, previews, budget.max_total_tokens, metadata);
-  const framedIndex = frameEncodedIndex(index, results);
-  const wire = encodeRecallPageResponse({
-    delivery_id: deliveryId, index: framedIndex, results,
-    active_constraints: governance?.constraints ?? input.governance?.constraints ?? [],
-    active_constraints_count: governance?.total_count ?? input.governance?.total_count ?? null,
-    active_constraints_completeness: governance?.completeness ?? input.governance?.completeness ?? "incomplete",
-    degradation_reason: null, ...(memberIndex === undefined || memberIndex.length === 0 ? {} : { member_index: memberIndex })
-  });
+  const wire = encodeRecallAssembly(index, previews, metadata, budget.max_total_tokens, deliveryId,
+    governance ?? input.governance, memberIndex, pool);
   const projectionOpts: ProjectPassageRecallOptions = {
     ...(params.continuityByLabel === undefined ? {} : { continuityByLabel: params.continuityByLabel }),
     ...(params.directoryAttributionByLabel === undefined ? {} : { directoryAttributionByLabel: params.directoryAttributionByLabel }),
     ...(params.passageEnrichment === undefined ? {} : { enrichmentByEntryKey: params.passageEnrichment })
   };
-  const workUnitsSpent = params.authoritativeBudgetWork
-    ?? spentRecallRequestWork(actual, params.priorReceipt?.resource_vector.work_units_spent);
-  const pool = params.verificationMeter ?? createRecallVerificationMeter(input.budget, workUnitsSpent, actual?.retained_bytes_current);
-  let passage: ReturnType<typeof projectRecallPassageWithinAllowance> | undefined;
-  let compact: ReturnType<typeof projectCompactRecallWithinAllowance> | undefined;
-  try {
-    if (input.response_view === "passage") {
-      passage = withRecallVerificationMeter(pool, (meter) => projectRecallPassageWithinAllowance(wire, projectionOpts, meter));
-    } else if (input.response_view === "compact") {
-      compact = withRecallVerificationMeter(pool, (meter) => projectCompactRecallWithinAllowance(wire, meter));
-    }
-  } catch (error) {
-    if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
-    return { status: "interrupted", resource: error.constraints?.memory === undefined ? "work" : "memory" };
-  }
+  const passage = input.response_view === "passage" ? projectRecallPassageWithinAllowance(wire, projectionOpts, pool) : undefined;
+  const compact = input.response_view === "compact" ? projectCompactRecallWithinAllowance(wire, pool) : undefined;
   const deliveredPayload = compact ?? passage ?? wire;
   const encodeMs = Math.max(0, performance.now() - encodeStartedAt) + (actual?.phases.payload.inclusive_ms ?? 0);
   const sel = SELECTION_BY_INDEX.get(params.selectionIndex ?? index) ?? (params.priorReceipt === undefined ? undefined : {
     ...(params.priorReceipt.anytime_bounds === undefined ? {} : { anytime_bounds: params.priorReceipt.anytime_bounds }),
     candidate_count: params.priorReceipt.candidate_count, selected_roots: params.priorReceipt.selected_roots, select_ms: params.priorReceipt.stage_timings_ms.select_ms
   });
-  const sourceRoots = [...new Set(index.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : [])))];
+  pool.charge(1 + index.entries.length, 80 + index.entries.length * 32, "recall delivery roots and timings");
+  const sourceRoots = sel?.selected_roots ?? [...new Set(index.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : [])))];
   const stageTimingsMs: DeliveryStageTimingsMs = {
     compile_ms: actual?.phases.compile.inclusive_ms ?? 0, acquire_ms: actual?.phases.acquire?.inclusive_ms ?? 0,
     observe_ms: actual?.phases.observe.inclusive_ms ?? 0, select_ms: sel?.select_ms ?? 0, encode_ms: encodeMs, verify_ms: 0, total_ms: 0
@@ -405,7 +399,7 @@ export function verifyTaskDeliveryForExecution(params: Readonly<{
     workspace_id: input.workspace_id, request_digest: params.requestDigest, snapshot_id: index.snapshot_id,
     program_kind: params.programKind, selector_mode: effectiveTaskEvidence.mode,
     ...(sel?.anytime_bounds === undefined ? {} : { anytime_bounds: sel.anytime_bounds }),
-    candidate_count: sel?.candidate_count ?? index.entries.length, selected_roots: sel?.selected_roots ?? sourceRoots,
+    candidate_count: sel?.candidate_count ?? index.entries.length, selected_roots: sourceRoots,
     task_evidence: effectiveTaskEvidence, stage_timings_ms: stageTimingsMs,
     navigation_gain_proof: params.verifiedNavigationGains,
     ...(params.verifiedScopeCertificate?.status === "exhausted_under_contract"
@@ -576,6 +570,17 @@ function checkRealEncoderFit(
   requestDigest: string, totalValues: number, packMeter: SourceSemanticResourceLedger
 ): boolean {
   if (selected.length === 0) return true;
+  return withRecallScratch(packMeter, () => checkTrialEncoderFit(selected, infoById, input, interpretation,
+    budget, requestDigest, totalValues, packMeter));
+}
+
+function checkTrialEncoderFit(
+  selected: readonly PackCandidatePassage[], infoById: ReadonlyMap<string, CandidatePayloadInfo>,
+  input: ConditionalFieldRecallRequest, interpretation: QueryInterpretation,
+  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>,
+  requestDigest: string, totalValues: number, packMeter: SourceSemanticResourceLedger
+): boolean {
+  packMeter.charge(1, 384 + selected.length * 448, "recall selector trial index");
   const entries = selected.map((c) => {
     const info = infoById.get(c.candidate_id)!;
     const t = info.value.state.target;
@@ -625,9 +630,8 @@ function checkRealEncoderFit(
     representation: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, policy: "construct_index_then_page_then_payload", page_budget: entries.length, identity_tie_break: "serialization", ...(entries.length > 1 ? { disclosure_codec: "page_delta" as const } : {}) }
   };
   const framing = new RecallEnvelopeFraming(packMeter);
-  framing.begin();
-  entries.forEach(() => framing.entry());
-  const encoded = encodeIndexResults(trialIndex, previews, budget.max_total_tokens, trialMetadata, undefined, undefined, { dependency_byte_limit: 0 });
+  const encoded = encodeIndexResults(trialIndex, previews, budget.max_total_tokens, trialMetadata, undefined, undefined,
+    { dependency_byte_limit: 0, meter: packMeter });
   if (encoded.length !== entries.length) return false;
   for (let i = 0; i < encoded.length; i += 1) {
     const row = encoded[i]!;
@@ -635,17 +639,16 @@ function checkRealEncoderFit(
     if (row.payload_available !== true || row.target.kind !== "source_evidence" || row.target.span === undefined) return false;
     if (row.target.span.content_start > info.start_byte || row.target.span.content_end < info.end_byte) return false;
   }
-  const framed = frameEncodedIndex(trialIndex, encoded);
-  framing.enterCodec();
+  const framed = frameEncodedIndex(trialIndex, encoded, packMeter);
   const wire = encodeRecallPageResponse({
     delivery_id: `delivery_${preparedDeliveryId(requestDigest, framed)}`, index: framed, results: encoded,
     active_constraints: input.governance?.constraints ?? [],
     active_constraints_count: input.governance?.total_count ?? null,
     active_constraints_completeness: input.governance?.completeness ?? "incomplete",
     degradation_reason: null
-  });
-  const passage = input.response_view === "passage" ? projectPassageRecallResponse(wire) : undefined;
-  const compact = input.response_view === "compact" ? projectCompactRecallResponse(wire) : undefined;
+  }, packMeter);
+  const passage = input.response_view === "passage" ? projectRecallPassageWithinAllowance(wire, undefined, packMeter) : undefined;
+  const compact = input.response_view === "compact" ? projectCompactRecallWithinAllowance(wire, packMeter) : undefined;
   const targetPayload = compact ?? passage ?? wire;
   const worstCaseAnytime = {
     lower_bound_L: selected.length,
@@ -660,7 +663,7 @@ function checkRealEncoderFit(
     finalizationReserve: 1,
     cancelled: false
   });
-  const trialReceipt = input.task_evidence === undefined ? undefined : withRecallVerificationMeter(packMeter, (meter) => verifyDecodedDeliveryEvidence({
+  const trial = input.task_evidence === undefined ? undefined : withRecallVerificationMeter(packMeter, (meter) => verifyDecodedDeliveryWithPlan({
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire }),
     workspace_id: input.workspace_id,
@@ -674,6 +677,7 @@ function checkRealEncoderFit(
     task_evidence: { ...input.task_evidence!, ...(sessionStub === undefined ? {} : { session: sessionStub }) },
     stage_timings_ms: { compile_ms: 99999, acquire_ms: 99999, observe_ms: 99999, select_ms: 99999, encode_ms: 99999, verify_ms: 99999, total_ms: 599994 },
     meter,
+    sizing_only: true,
     envelope: targetPayload,
     resource_vector: {
       wire_bytes: 0,
@@ -682,10 +686,8 @@ function checkRealEncoderFit(
       provider_calls: 99, garden_enqueue: 0, open_actions_taken: 0
     }
   }));
-  if (trialReceipt?.certificate_assumptions.includes("verification_budget_exhausted")) {
-    throw new SourceSemanticResourceExhausted("trial receipt verification");
-  }
-  return trialReceipt?.within_wire_budget ?? framing.measure(targetPayload) <= budget.max_encoded_bytes;
+  if (trial?.verification_refusal !== undefined) throw trial.verification_refusal;
+  return trial?.receipt.within_wire_budget ?? framing.measure(targetPayload) <= budget.max_encoded_bytes;
 }
 
 /** Measures serialized TaskDeliveryReceipt overhead so page fitting reserves receipt headroom. */
@@ -697,22 +699,12 @@ export function measureTaskDeliveryReceiptOverhead(
 ): number {
   if (input.task_evidence === undefined) return 0;
   const budget = deliveryBudgetOf(input);
-  const receiptMeter = new SourceSemanticResourceLedger({
-    work_units: meter !== undefined ? Math.max(0, Math.min(65_536, Math.trunc(meter.work))) : Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units))),
-    memory_bytes: meter !== undefined ? Math.max(0, Math.min(16_777_216, Math.trunc(meter.bytes))) : Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes)))
+  const receiptMeter = createRecallVerificationMeter(meter === undefined ? input.budget : {
+    work_units: meter.work, memory_bytes: meter.bytes
   });
-  let exhaustedError: SourceSemanticResourceExhausted | undefined;
-  const origReserve = receiptMeter.reserve.bind(receiptMeter);
-  receiptMeter.reserve = (work: number, bytes: number, phase?: string) => {
-    try {
-      origReserve(work, bytes, phase);
-    } catch (error) {
-      if (error instanceof SourceSemanticResourceExhausted) exhaustedError ??= error;
-      throw error;
-    }
-  };
   try {
-    const rawReceipt = verifyDecodedDeliveryEvidence({
+    receiptMeter.charge(1 + wire.results.length, 128 + wire.results.length * 8, "recall receipt headroom inputs");
+    const verified = verifyDecodedDeliveryWithPlan({
       wire,
       workspace_id: input.workspace_id,
       request_digest: requestDigest,
@@ -745,13 +737,14 @@ export function measureTaskDeliveryReceiptOverhead(
         provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
       }
     });
-    if (exhaustedError !== undefined || rawReceipt.certificate_assumptions.includes("verification_budget_exhausted")) {
-      throw exhaustedError ?? new SourceSemanticResourceExhausted("receipt headroom measurement");
+    if (verified.verification_refusal !== undefined) {
+      throw verified.verification_refusal;
     }
     const baseBytes = new RecallEnvelopeFraming(receiptMeter).measure(wire);
-    return Math.max(0, rawReceipt.resource_vector.wire_bytes - baseBytes);
+    return Math.max(0, verified.receipt.resource_vector.wire_bytes - baseBytes);
   } finally {
     meter?.charge(receiptMeter.spentWork, 0, "receipt headroom measurement");
+    if (meter !== undefined) meter.spentBytes += receiptMeter.spentBytes;
   }
 }
 

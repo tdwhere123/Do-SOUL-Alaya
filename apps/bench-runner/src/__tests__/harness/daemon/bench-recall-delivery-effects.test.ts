@@ -133,7 +133,7 @@ function stubEffects(continuation: Continuation | null = token()) {
 }
 
 describe("bench recall delivery effects", () => {
-  it("forwards the prepared request through invokeBoundRecall without defer_delivery", async () => {
+  it("defers issuance before constructing the Bench page even without task evidence", async () => {
     const input = operationInput();
     stubEffects();
     stubs.encode.mockImplementation(() => {
@@ -155,7 +155,7 @@ describe("bench recall delivery effects", () => {
     const forwarded = input.recall.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
     if (forwarded === undefined) throw new Error("expected invokeBoundRecall to forward a recall request");
     expect(Object.hasOwn(forwarded, "sideEffectMode")).toBe(false);
-    expect(Object.hasOwn(forwarded, "defer_delivery")).toBe(false);
+    expect(forwarded.defer_delivery).toBe(true);
     expect(Object.hasOwn(forwarded, "recallService")).toBe(false);
     expect(forwarded.queryText).toBe(prepared.queryText);
     expect(forwarded.workspaceId).toBe(prepared.workspaceId);

@@ -71,6 +71,7 @@ export {
   CompactRecallMemberIndexLineSchema,
   SoulMemorySearchCompactResponseSchema,
   projectCompactRecallResponse,
+  alignedRecallIndexEntries,
   type CompactByteSpan,
   type CompactMemoryEntryTarget,
   type CompactMemorySearchResult,
@@ -78,6 +79,8 @@ export {
   type CompactRecallMemberIndexLine,
   type SoulMemorySearchCompactResponse
 } from "./mcp-memory-search-compact.js";
+export { sameRecallProjectionData } from "./mcp-recall-projection-data.js";
+export { JSON_STRING_CHUNK_UNITS, jsonStringChunks } from "../shared/json-string-chunks.js";
 
 export {
   PassageAdjacentItemSchema,
@@ -128,6 +131,7 @@ export {
 export {
   projectPassageOpenPointerResponse,
   projectPassageRecallResponse,
+  projectUnenrichedRecallPassageGeometry,
   type FragmentSpanIssuer,
   type ProjectPassageOpenPointerOptions,
   type ProjectPassageRecallOptions
@@ -137,6 +141,7 @@ export {
   quotePassageText,
   renderPassageOpenPointerText,
   renderPassageRecallText,
+  renderValidatedPassageRecallText,
   renderPassageToolOutputText
 } from "./mcp-passage-render.js";
 

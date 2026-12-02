@@ -354,8 +354,11 @@ export {
   type BridgePreflightPlanResult
 } from "./recall/observation/bridge-preflight-queries.js";
 export { verifyFinalRecallDeliveryReceipt } from "./recall/runtime/task-evidence-observation-loop.js";
-export { createRecallVerificationMeter, verifyFinalRecallDelivery,
+export { createRecallVerificationMeter, resumeRecallFinalization, verifyFinalRecallDelivery,
   type FinalRecallDeliveryVerification } from "./recall/runtime/task-evidence-loop-verify.js";
 export { spentRecallRequestWork } from "./recall/runtime/request-cost-ledger.js";
-export { materializeRecallWire, measureRecallSurfaceEnvelope, projectCompactRecallWithinAllowance,
+export { materializeRecallWire, measurePassageEnrichmentWithinAllowance, measureRecallResidentBytes, measureRecallSurfaceEnvelope, projectCompactRecallWithinAllowance,
   projectRecallPassageWithinAllowance } from "./recall/runtime/recall-final-projection.js";
+export { attachIncurredExecutionReceipt, recordRecallFinalizationCost } from "./recall/runtime/conditional-field-execution-receipt.js";
+export { recallWireWithoutDirectory } from "./recall/runtime/recall-projection-proof.js";
+export { DEFAULT_RECALL_REQUEST_ALLOWANCE } from "./recall/runtime/recall-service-runner.js";
