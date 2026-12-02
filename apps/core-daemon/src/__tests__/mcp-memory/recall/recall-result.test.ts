@@ -14,12 +14,12 @@ import {
   RECALL_SOURCE_EVIDENCE_INCOMPATIBLE_MESSAGE,
   encodeIndexResults, frameEncodedIndex,
   encodeRecallResult,
-  prepareRecallAcknowledgmentPreviews,
   capableRecallConsumerDeclaration
 } from "@do-soul/alaya-core";
 import { createRecallHandler } from "../../../mcp-memory/recall/recall-usage-handlers.js";
 import { createMcpMemoryToolHandler } from "../../../mcp-memory/tool/tool-handler.js";
 import {
+  prepareRecallAcknowledgmentPreviews,
   resolveMcpDegradationReason,
   selectRecallMcpHonestyDiagnostics
 } from "../../../mcp-memory/recall/recall-result.js";

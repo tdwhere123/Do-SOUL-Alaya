@@ -357,7 +357,6 @@ export { verifyFinalRecallDeliveryReceipt } from "./recall/runtime/task-evidence
 export { createRecallVerificationMeter, resumeRecallFinalization, verifyFinalRecallDelivery,
   type FinalRecallDeliveryVerification } from "./recall/runtime/task-evidence-loop-verify.js";
 export { spentRecallRequestWork } from "./recall/runtime/request-cost-ledger.js";
-export { prepareRecallAcknowledgmentPreviews } from "./recall/runtime/recall-preview-bindings.js";
 export { materializeRecallWire, measurePassageEnrichmentWithinAllowance, measureRecallResidentBytes, measureRecallSurfaceEnvelope, projectCompactRecallWithinAllowance,
   projectRecallPassageWithinAllowance } from "./recall/runtime/recall-final-projection.js";
 export { attachIncurredExecutionReceipt, recordRecallFinalizationCost } from "./recall/runtime/conditional-field-execution-receipt.js";

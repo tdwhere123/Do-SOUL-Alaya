@@ -4,7 +4,6 @@ import {
   attachIncurredExecutionReceipt,
   CoreError,
   isRecallFramingResourceInterruption,
-  prepareRecallAcknowledgmentPreviews,
   recallFramingInterruption,
   recordRecallFinalizationCost,
   resumeRecallFinalization,
@@ -51,6 +50,7 @@ import {
 import { throwIfAborted } from "@do-soul/alaya-engine-gateway";
 import { requireUsageDeliveryScope } from "../../trust/state.js";
 import {
+  prepareRecallAcknowledgmentPreviews,
   sourceMetadataForRecallResult,
   type RecallMcpHonestyDiagnostics
 } from "./recall-result.js";
