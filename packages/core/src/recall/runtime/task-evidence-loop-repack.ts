@@ -503,10 +503,9 @@ export function buildResourceVector(
   openActionsTaken: number
 ) {
   const actual = cost.snapshot();
-  const workUnitsSpent = cost.totalBudgetWork() ?? Object.values(actual.phases).reduce((s, ph) => s + (ph?.budget_work ?? 0), 0);
   return {
     max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes" as const,
-    page_budget: input.budget.page_budget, work_units_spent: Math.max(0, Math.trunc(workUnitsSpent)),
+    page_budget: input.budget.page_budget, work_units_spent: cost.requestWorkSpent(),
     memory_bytes_spent: Math.max(0, Math.trunc(actual.charged_retained_bytes)), native_bytes_read: Math.max(0, Math.trunc(actual.native_bytes)),
     provider_calls: sumPreparedProviderCalls(input.prepared_query),
     garden_enqueue: 0 as const, open_actions_taken: openActionsTaken

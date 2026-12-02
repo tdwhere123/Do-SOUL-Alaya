@@ -44,6 +44,7 @@ const PhaseCost = z.object({
   state_creates: NonNegInt, pending_work: NonNegInt, cache_hits: NonNegInt, cache_misses: NonNegInt
 }).strict().readonly();
 const ActualReceipt = z.object({
+  request_work_units_spent: NonNegInt.optional(),
   native_visits: NonNegInt, native_rows: NonNegInt, native_bytes: NonNegInt,
   charged_retained_bytes: NonNegInt,
   retained_states_current: NonNegInt, retained_bytes_current: NonNegInt,

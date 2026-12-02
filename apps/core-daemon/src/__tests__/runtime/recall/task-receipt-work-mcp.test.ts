@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { capableRecallConsumerDeclaration } from "@do-soul/alaya-core";
+import { capableRecallConsumerDeclaration, spentRecallRequestWork } from "@do-soul/alaya-core";
 import * as protocol from "@do-soul/alaya-protocol";
 import { SoulRecallPassageResponseSchema, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 import { callToolJson, withMcpClient } from "./public-issued-spans-mcp.test-support.js";
@@ -38,10 +38,11 @@ describe("MCP task receipt verification work", () => {
           const actual = execution.actual!;
           preparations++;
           expect(execution.task_delivery_receipt?.within_wire_budget).toBe(true);
-          const spent = Object.values(actual.phases).reduce((sum, phase) => sum + (phase?.budget_work ?? 0), 0);
+          const spent = spentRecallRequestWork(actual);
           return { ...result, execution_receipt: { ...execution, actual: resource === "memory"
             ? { ...actual, retained_bytes_current: input.budget.memory_bytes }
-            : { ...actual, phases: { ...actual.phases, payload: { ...actual.phases.payload,
+            : { ...actual, request_work_units_spent: input.budget.work_units,
+              phases: { ...actual.phases, payload: { ...actual.phases.payload,
               budget_work: (actual.phases.payload.budget_work ?? 0) + input.budget.work_units - spent } } }
           } };
         },

@@ -64,11 +64,12 @@ export function verifyFinalRecallDelivery(params: Readonly<{
   providerCalls: number | null;
   requestedBudget?: VerificationBudget;
   retainedMemoryBytes?: number;
+  priorWorkUnits?: number;
   meter?: SourceSemanticResourceLedger;
 }>): FinalRecallDeliveryVerification {
   const { payload, companionWire, priorReceipt } = params;
   const isPassage = "response_view" in payload && payload.response_view === "passage";
-  const priorWork = priorReceipt?.resource_vector?.work_units_spent ?? 0;
+  const priorWork = params.priorWorkUnits ?? priorReceipt?.resource_vector?.work_units_spent ?? 0;
   const pool = params.meter ?? createRecallVerificationMeter(params.requestedBudget, priorWork, params.retainedMemoryBytes);
   const verified = withRecallVerificationMeter(pool, (meter) => verifyDecodedDeliveryWithPlan({
     wire: isPassage ? payload : companionWire,

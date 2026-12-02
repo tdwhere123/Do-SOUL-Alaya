@@ -442,7 +442,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   }
   const settlementMeter = createRecallVerificationMeter(
     input.budget,
-    input.budget.work_units - remainingRequestWorkUnits(input, cost) + framedReceiptRepriceWork(latestEval.receipt),
+    cost.requestWorkSpent() + framedReceiptRepriceWork(latestEval.receipt),
     cost.snapshot().retained_bytes_current
   );
   const settlement = settleFinalObservationDelivery(
@@ -453,7 +453,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     cost.addFieldBudgetWork(settlementMeter.spentWork);
   }
   if (latestEval.receipt.within_wire_budget) {
-    const spentWork = input.budget.work_units - remainingRequestWorkUnits(input, cost);
+    const spentWork = cost.requestWorkSpent();
     const meter = createRecallVerificationMeter(input.budget, spentWork, cost.snapshot().retained_bytes_current);
     try {
       latestEval = { ...latestEval, receipt: repriceFramedReceipt(latestEval.receipt, spentWork, meter,

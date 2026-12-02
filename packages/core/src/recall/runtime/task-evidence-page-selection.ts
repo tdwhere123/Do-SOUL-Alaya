@@ -45,7 +45,7 @@ import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from 
 import { deliveryBudgetOf } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
-import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
+import { spentRecallRequestWork, type RequestActualCost, type RequestCostLedger } from "./request-cost-ledger.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
 import { createRecallVerificationMeter, finalRecallDeliveryVerification, withRecallVerificationMeter,
   type FinalRecallDeliveryVerification } from "./task-evidence-loop-verify.js";
@@ -372,8 +372,8 @@ export function verifyTaskDeliveryForExecution(params: Readonly<{
     ...(params.directoryAttributionByLabel === undefined ? {} : { directoryAttributionByLabel: params.directoryAttributionByLabel }),
     ...(params.passageEnrichment === undefined ? {} : { enrichmentByEntryKey: params.passageEnrichment })
   };
-  const fallbackPhaseWork = actual === undefined ? 0 : Object.values(actual.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
-  const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
+  const workUnitsSpent = params.authoritativeBudgetWork
+    ?? spentRecallRequestWork(actual, params.priorReceipt?.resource_vector.work_units_spent);
   const pool = params.verificationMeter ?? createRecallVerificationMeter(input.budget, workUnitsSpent, actual?.retained_bytes_current);
   let passage: ReturnType<typeof projectRecallPassageWithinAllowance> | undefined;
   let compact: ReturnType<typeof projectCompactRecallWithinAllowance> | undefined;

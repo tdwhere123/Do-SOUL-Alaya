@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { sourceGoldRootIdentity, sourceRecallTarget, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
+import { QueryViewSchema, sourceGoldRootIdentity, sourceRecallTarget, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
 import type { SourceRootObserverRow } from "../../../recall/conditional-field/observers/observe-ports.js";
+import { compileConditionalFieldQuery } from "../../../recall/conditional-field/query/compile-query.js";
+import { observeField } from "../../../recall/runtime/conditional-field-observe.js";
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
 import { executeGapAction, type PoolSlot } from "../../../recall/runtime/task-observation-actions.js";
@@ -35,6 +37,58 @@ function sourceRow(rootId: string, content: string, offset = 0): SourceRootObser
 }
 
 describe("bounded native observation actions", () => {
+  it.each(["ordinary", "request"] as const)("spends bridge work only when the prior %s acquisition leaves funds", (funding) => {
+    const root = sourceTarget("bridge-target");
+    const resources = { work: 200, memory_bytes: 0, native_bytes: 400, sql_internal_work: "unknown" } as const;
+    const capture = {
+      result: {
+        policy: "source-index-interleaved-prefix.v1", navigation_digest: DIGEST, completion: "complete",
+        nominations: [], resources, resource_refusals: [], limitations: [],
+        accounting: { attempted: 0, admitted: 0, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0,
+          resource_refused: 0, stale: 0, nomination_limit: 0 },
+        lexical: { completion: "complete", index_coverage: "partial", reason: null, limitations: [], tokenization: null },
+        vector: { completion: "not_run", state: null, reason: null, inspected_windows: 0, invalid_windows: 0,
+          validation: "not_run", ranking: "exact_over_inspected_subset", input: { status: "unavailable", reason: "test" } }
+      },
+      witness: []
+    } as const;
+    const bridgeNomination = vi.fn(() => ({
+      ...capture, admitted_roots: [root], result: { ...capture.result, resources: { ...resources, work: 3, native_bytes: 0 } }
+    }));
+    const read = vi.fn(() => ({ row: sourceRow(root.root_id, "witness"), unavailable: false, rowsRead: 1, nativeWork: 5, bytesRead: 7 }));
+    const input = {
+      ...request({
+        nominateSources: (args) => args.funding === "request" ? bridgeNomination() : funding === "ordinary"
+          ? { ...capture, charged_by_caller: true, acquisition_resources: resources }
+          : capture,
+        sourceRoot: read
+      }),
+      budget: defaultBudget({ work_units: 230, finalization_reserve: 25, page_budget: 2 })
+    };
+    const interpretation = compileConditionalFieldQuery({
+      source: "ordinary", text: input.query_text, budget: input.budget,
+      snapshot_id: input.snapshot_id, interpretation_clock: input.interpretation_clock,
+      view: QueryViewSchema.parse({ schema_version: 1, requested_roles: ["requested", "associated"] })
+    });
+    const cost = new RequestCostLedger();
+    observeField(interpretation, { ...input, as_of: INTERPRETATION_CLOCK, cost });
+    const before = cost.snapshot();
+    expect(before.phases.acquire).toMatchObject({ budget_work: 200, native_bytes: 400 });
+    const action = executeGapAction({ input, gap: BRIDGE, pool: { byRoot: new Map() }, budgetMaxTokens: 3000,
+      finalizationReserve: 25, cost });
+    if (funding === "ordinary") {
+      expect(before.request_work_units_spent).toBeLessThan(200);
+      expect(action).toMatchObject({ outcome: "observed", workCost: 8, addedRootIds: [root.root_id] });
+      expect(cost.requestWorkSpent()).toBe(before.request_work_units_spent! + 8);
+      expect(cost.snapshot().phases.acquire?.budget_work).toBe(203);
+    } else {
+      expect(before.request_work_units_spent).toBeGreaterThanOrEqual(200);
+      expect(action).toMatchObject({ outcome: "resource_limited", workCost: 0 });
+      expect(bridgeNomination).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+    }
+  });
+
   it("skips covered nominations before taking four reads and seeks only the uncovered part of an opening", () => {
     const targets = Array.from({ length: 8 }, (_, index) => sourceTarget(`root-${index + 1}`));
     const read = vi.fn(({ rootId, offset }: { rootId: string; offset?: number }) => ({
