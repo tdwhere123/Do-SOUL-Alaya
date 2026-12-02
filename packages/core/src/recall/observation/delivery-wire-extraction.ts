@@ -5,7 +5,6 @@ import {
   canonicalJsonChunks,
   decodePageSourceDisclosure,
   indexEntryCacheKey,
-  projectPassageRecallResponse,
   type GroundedObservation,
   type PassageDirectoryAttribution,
   type ProjectPassageRecallOptions,
@@ -17,6 +16,7 @@ import {
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
+import { projectRecallPassageWithinAllowance } from "../runtime/recall-final-projection.js";
 import { passageEnrichmentRowCharge } from "../runtime/passage-match-budget.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { readTargetMatchesObsPin } from "./physical-interval-coverage.js";
@@ -156,14 +156,7 @@ function verifyCompanionWireForPassage(
   }
   const { issueFragmentSpans: _issue, ...projectionData } = companionProjectionOptions ?? {};
   const framing = new RecallEnvelopeFraming(meter);
-  framing.measure(companionWire);
-  const companionCopy = framing.structuralCopyBytes;
-  const projectionBytes = framing.measure(projectionData);
-  const passageBytes = framing.measure(passage) - projectionBytes;
-  // The projection borrows text and metadata. It creates lookup slots, new item/directory shells and the validated public shape.
-  const projectionScratch = Math.max(companionCopy, framing.structuralCopyBytes)
-    + (companionWire.index?.entries.length ?? 0) * 64 + companionWire.results.length * 512
-    + (companionWire.member_index?.length ?? 0) * 96;
+  const passageBytes = framing.measure(passage);
   const suppliedMaxString = framing.maxStringBytes;
   if (companionProjectionOptions?.enrichmentByEntryKey !== undefined) {
     const validEntryKeys = new Set((companionWire.index?.entries ?? []).map((entry) => indexEntryCacheKey(entry)));
@@ -179,12 +172,10 @@ function verifyCompanionWireForPassage(
     }
   }
   try {
-    const matches = framing.withMaterialization(projectionBytes + passageBytes, "receipt companion projection", () => {
-      const expected = projectPassageRecallResponse(companionWire, companionProjectionOptions);
-      const expectedBytes = framing.measure(expected) - projectionBytes - passageBytes;
-      return framing.withMaterialization(expectedBytes + passageBytes, "receipt companion canonical comparison",
-        () => equalCanonicalPassages(expected, passage), 2 * (suppliedMaxString + framing.maxStringBytes) + 256);
-    }, projectionScratch);
+    const expected = projectRecallPassageWithinAllowance(companionWire, companionProjectionOptions, meter);
+    const expectedBytes = framing.measure(expected) - passageBytes;
+    const matches = framing.withMaterialization(expectedBytes + passageBytes, "receipt companion canonical comparison",
+      () => equalCanonicalPassages(expected, passage), 2 * (suppliedMaxString + framing.maxStringBytes) + 256);
     if (!matches) {
       return { ok: false, withinBudget: false };
     }
@@ -193,14 +184,14 @@ function verifyCompanionWireForPassage(
     return { ok: false, withinBudget: false };
   }
   const withinBudget = companion.within_budget_rows === true && fitsPassageEnrichmentRows(
-    passage, companionWire, projectionData, projectionBytes, projectionScratch, passageBytes, maxRowBytes, framing
+    passage, companionWire, projectionData, passageBytes, maxRowBytes, framing, meter
   );
   return { ok: true, withinBudget };
 }
 
 function fitsPassageEnrichmentRows(
   passage: SoulRecallPassageResponse, wire: SoulMemorySearchResponseWire, options: ProjectPassageRecallOptions,
-  projectionBytes: number, projectionScratch: number, passageBytes: number, maxRowBytes: number, framing: RecallEnvelopeFraming
+  passageBytes: number, maxRowBytes: number, framing: RecallEnvelopeFraming, meter: SourceSemanticResourceLedger
 ): boolean {
   const enrichment = options.enrichmentByEntryKey;
   if (enrichment === undefined) return true;
@@ -216,11 +207,10 @@ function fitsPassageEnrichmentRows(
   }
   if (!hasExtras) return true;
   const rowBytes = wire.results.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
-  const projectSize = (opts: ProjectPassageRecallOptions): number => framing.withMaterialization(projectionBytes,
-    "receipt passage enrichment projection", () => {
-      const before = framing.measuredBytes;
-      return framing.measure(projectPassageRecallResponse(wire, opts)) - before;
-    }, projectionScratch);
+  const projectSize = (opts: ProjectPassageRecallOptions): number => {
+    const before = framing.measuredBytes;
+    return framing.measure(projectRecallPassageWithinAllowance(wire, opts, meter)) - before;
+  };
   const carriesSpans = passage.items.some((item) => item.kind === "source_passage"
     && item.fragments.some((fragment) => fragment.issued_spans !== undefined));
   return passageEnrichmentRowCharge({

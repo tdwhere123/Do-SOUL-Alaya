@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { type StagedWarningArray } from "../governance/staged-warning.js";
+import type { SourceSemanticResourceLedger } from "../garden/source-semantic-resources.js";
 import { indexEntryCacheKey, type IndexEntry } from "../recall/conditional-field/index-view.js";
 import {
   stableCanonicalStringify,
@@ -52,7 +53,8 @@ type PassageItemEnrichment = Readonly<{
 
 export type FragmentSpanIssuer = (
   fragment: Readonly<{ start_byte: number; end_byte: number; text: string }>,
-  sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>
+  sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>,
+  meter?: SourceSemanticResourceLedger
 ) => readonly PublicIssuedSpan[];
 
 export type ProjectPassageRecallOptions = Readonly<{

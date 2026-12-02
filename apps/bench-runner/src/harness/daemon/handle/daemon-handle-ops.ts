@@ -3,6 +3,7 @@ import { exposureSlots, FirstExposureSession } from "../../../runs/measurement/f
 import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { AlayaDaemonRuntime } from "@do-soul/alaya";
+import { isRecallFramingResourceInterruption } from "@do-soul/alaya-core";
 import {
   AlayaError,
   indexEntryCacheKey,
@@ -170,6 +171,11 @@ export function createBenchRecallOperation(
       recallService: opts.task_evidence === undefined ? recallService : {
         recall: (params) => recallService.recall({ ...params, defer_delivery: true })
       }
+    }).catch((error: unknown) => {
+      if (isRecallFramingResourceInterruption(error)) {
+        throw new AlayaError("RESOURCE_EXHAUSTED", "Bench recall exhausted its allowance before issuing the page", { cause: error });
+      }
+      throw error;
     });
     try { return await deliverBenchRecallResponse(input, invoke, recallResult, exposureSession, opts); }
     catch (error) {
