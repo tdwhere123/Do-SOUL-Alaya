@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
@@ -12,6 +12,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import {
   admitGroundedObservation,
+  createRecallVerificationMeter,
   issueHostSpanCatalog,
   reduceTaskEvidence,
   requireHostSpan,
@@ -176,7 +177,37 @@ describe("temporal coordinate hull, endpoint conditions, receipt allowance, and 
     });
     expect(zeroReceipt.execution_status).toBe("budget_exhausted");
     expect(zeroReceipt.recoverable_observation_ids).toEqual([]);
-    expect(zeroReceipt.dropped_or_stale_observation_ids).toHaveLength(50);
+    expect(zeroReceipt.dropped_or_stale_observation_ids).toEqual([]);
+    expect(zeroReceipt.within_wire_budget).toBe(false);
+    expect(zeroReceipt.certificate_assumptions).toContain("verification_budget_exhausted");
+    expect(zeroReceipt.observed_count_bounds.max).toBe(50);
+
+    const missing = makeExp("missing", "Not on this page", undefined, undefined, "ws-b50");
+    const missingCatalog = catWith(missing, [missing.text]);
+    const partiallyChecked = verifyDecodedDeliveryEvidence({
+      ...baseInput,
+      resource_vector: { ...baseInput.resource_vector, wire_bytes: 0 },
+      task_evidence: { ...baseInput.task_evidence,
+        observations: [mustAdmitObs(missingCatalog, "known-missing", requireHostSpan(missingCatalog, missing.text).span_id), ...observations] },
+      meter: new SourceSemanticResourceLedger({ work_units: 7, memory_bytes: 1_000_000 })
+    });
+    expect(partiallyChecked.execution_status).toBe("budget_exhausted");
+    expect(partiallyChecked.dropped_or_stale_observation_ids).toEqual(["known-missing"]);
+    expect(partiallyChecked.recoverable_observation_ids).toEqual([]);
+
+    const giantText = "測".repeat(150_000);
+    const item = wire.items[0]!;
+    if (item.kind !== "source_passage") throw new Error("expected source passage fixture");
+    const unadmittedWire = { ...wire, items: [{ ...item, fragments: [{ start_byte: 0, end_byte: 450_000, text: giantText }] }] };
+    const from = vi.spyOn(Buffer, "from");
+    try {
+      const refused = verifyDecodedDeliveryEvidence({ ...baseInput, wire: unadmittedWire, envelope: unadmittedWire,
+        meter: new SourceSemanticResourceLedger({ work_units: 4, memory_bytes: 1_000_000 }) });
+      expect(refused.within_wire_budget).toBe(false);
+      expect(refused.certificate_assumptions).toContain("verification_budget_exhausted");
+      expect(refused.dropped_or_stale_observation_ids).toEqual([]);
+      expect(from.mock.calls.some(([value]) => value === giantText)).toBe(false);
+    } finally { from.mockRestore(); }
 
     const fundedReceipt = verifyDecodedDeliveryEvidence({
       ...baseInput,
@@ -281,6 +312,32 @@ describe("temporal coordinate hull, endpoint conditions, receipt allowance, and 
     });
     expect(retainedExhaustedReceipt.execution_status).toBe("budget_exhausted");
     expect(retainedExhaustedReceipt.certificate_assumptions).toContain("verification_budget_exhausted");
+  });
+
+  it("debits repeated final attempts, including the interrupted attempt, from one allowance", () => {
+    const wire: SoulMemorySearchResponseWire = {
+      delivery_id: "del-retry", total_count: 0, results: [], active_constraints: [],
+      active_constraints_count: null, active_constraints_completeness: "incomplete", degradation_reason: null
+    };
+    const params = {
+      payload: wire, companionWire: wire, workspaceId: "ws-retry", snapshotId: "snap-retry",
+      taskEvidence: { mode: "select" as const, contract: contractFor({ kind: "exact_count" }), observations: [] },
+      maxEncodedBytes: 32_768, maxTotalTokens: 4000, pageBudget: 4, providerCalls: 0
+    };
+    const generous = createRecallVerificationMeter({ work_units: 1000, memory_bytes: 1_000_000 });
+    expect(verifyFinalRecallDeliveryReceipt({ ...params, meter: generous }).within_wire_budget).toBe(true);
+    const singleAttemptWork = generous.spentWork;
+    const total = singleAttemptWork * 2 - 2;
+    const pool = createRecallVerificationMeter({ work_units: total, memory_bytes: 1_000_000 });
+    const fitted = verifyFinalRecallDeliveryReceipt({ ...params, meter: pool });
+    expect(fitted.within_wire_budget).toBe(true);
+    const failed = verifyFinalRecallDeliveryReceipt({ ...params, meter: pool });
+    expect(failed.within_wire_budget).toBe(false);
+    expect(failed.certificate_assumptions).toContain("verification_budget_exhausted");
+    expect(failed.resource_vector.work_units_spent).toBe(pool.spentWork);
+    expect(pool.spentWork).toBeGreaterThan(fitted.resource_vector.work_units_spent);
+    expect(pool.spentWork).toBeLessThanOrEqual(total);
+    expect(pool.bytes).toBe(1_000_000);
   });
 
   it("throws SourceSemanticResourceExhausted during conflict-set expansion under tight may-coalesce meter", () => {
