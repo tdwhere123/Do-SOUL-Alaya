@@ -148,6 +148,7 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
   });
 
   let workerReceipt: ConditionalFieldExecutionReceipt | undefined;
+  let workerAck: WorkerOperationPayload<"conditionalField.acknowledge">["verified_delivery"];
   const service = new RecallService({
     ...createDependencies().dependencies, now: () => TIME,
     conditionalFieldPort: {
@@ -162,7 +163,7 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
         return { index: frames, previews: Object.fromEntries(previews), preparation_id: "navigation-prepare",
           execution_receipt: workerReceipt, passage_enrichment: { [indexEntryCacheKey(frames.entries[0]!)]: { open_at: 200 } } };
       },
-      acknowledge: async () => workerReceipt,
+      acknowledge: async (...args) => { workerAck = args[6]; return workerReceipt; },
       discard: async () => undefined
     }
   });
@@ -173,6 +174,8 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
   });
   expect(serviceResult.execution_receipt?.task_delivery_receipt?.recoverable_observation_ids).toEqual(["obs-independent"]);
   expect(serviceResult.execution_receipt?.verified_session).toEqual(clipped.session);
+  expect(workerAck).toEqual({ task_delivery_receipt: serviceResult.execution_receipt?.task_delivery_receipt,
+    verified_session: clipped.session });
 });
 
 it.each(["intact", "clipped", "refused"] as const)("settles the %s production MCP passage at ACK", async (surface) => {

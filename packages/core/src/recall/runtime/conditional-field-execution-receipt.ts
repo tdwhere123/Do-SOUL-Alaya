@@ -31,6 +31,20 @@ export type VerifiedRecallDelivery = Readonly<{
   readonly verified_session?: ConditionalFieldExecutionReceipt["verified_session"];
 }>;
 
+/** Keep the final page and its session together when the Worker returns its preparation costs. */
+export function applyAcknowledgedDelivery(
+  execution: ConditionalFieldExecutionReceipt | undefined,
+  settled: ConditionalFieldExecutionReceipt | void,
+  delivery: VerifiedRecallDelivery | undefined
+): void {
+  if (execution === undefined) return;
+  const receipt = delivery?.task_delivery_receipt ?? execution.task_delivery_receipt;
+  const session = delivery === undefined ? execution.verified_session : delivery.verified_session;
+  Object.assign(execution, settled,
+    receipt === undefined ? {} : { task_delivery_receipt: receipt },
+    delivery === undefined && session === undefined ? {} : { verified_session: session });
+}
+
 /** Preserve the incurred request receipt through the existing refusal boundary.
  * Daemon/library measured work keeps its own authority (`details.worker`,
  * `details.work`); this only adds Core's request ledger and never replaces,

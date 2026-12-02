@@ -56,7 +56,7 @@ import {
   pendingIssuedDeliveryOf
 } from "./recall-index-commit.js";
 import type { ConditionalFieldExecutionReceipt, VerifiedRecallDelivery } from "./conditional-field-execution-receipt.js";
-import { attachIncurredExecutionReceipt } from "./conditional-field-execution-receipt.js";
+import { applyAcknowledgedDelivery, attachIncurredExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
 import { captureRecallData, captureRecallRequest, withRecallEnvironment } from "./captured-recall-request.js";
 import { CoreError } from "../../shared/errors.js";
@@ -218,17 +218,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
             const settled = await port.acknowledge!(
               preparationId, issued, captured, params.abortSignal, settledEnrichment, passageProjection, verifiedDelivery
             );
-            if (executionReceipt !== undefined) {
-              const verifiedTaskReceipt = executionReceipt.task_delivery_receipt;
-              const verifiedSession = executionReceipt.verified_session;
-              Object.assign(
-                executionReceipt,
-                settled,
-                verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt },
-                verifiedSession === undefined ? {} : { verified_session: verifiedSession },
-                verifiedDelivery === undefined ? {} : { ...verifiedDelivery, verified_session: verifiedDelivery.verified_session }
-              );
-            }
+            applyAcknowledgedDelivery(executionReceipt, settled, verifiedDelivery);
           };
           discard = async () => { await port.discard!(preparationId); };
         }
@@ -260,9 +250,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       const effectiveEnrichment = settledEnrichment !== undefined ? settledEnrichment : passageEnrichment;
       issueDeferred?.({ index: issued, previews: captured, metadata: sourceMetadata,
         ...(effectiveEnrichment === undefined ? {} : { passageEnrichment: effectiveEnrichment }) });
-      if (executionReceipt !== undefined && verifiedDelivery !== undefined) {
-        Object.assign(executionReceipt, verifiedDelivery, { verified_session: verifiedDelivery.verified_session });
-      }
+      applyAcknowledgedDelivery(executionReceipt, undefined, verifiedDelivery);
     };
     const settledDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
     const actual = executionReceipt?.actual;
@@ -283,7 +271,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         verifiedNavigationGains: executionReceipt?.verified_navigation_gains,
         captureVerifiedSession: (session) => { finalVerifiedSession = session; }
       });
-    let finalTaskReceipt = executionReceipt?.task_delivery_receipt;
+    let serviceDelivery: VerifiedRecallDelivery | undefined;
     if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
       let final = buildFinalTaskReceipt(settledDeliveryId, memberIndex);
       const first = final;
@@ -291,7 +279,6 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         memberIndex = undefined;
         final = buildFinalTaskReceipt(settledDeliveryId, undefined);
       }
-      finalTaskReceipt = final?.receipt;
       if (actual !== undefined && verificationMeter.spentWork > 0) {
         Object.assign(executionReceipt, { actual: {
           ...actual, phases: { ...actual.phases, payload: { ...actual.phases.payload,
@@ -308,14 +295,13 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
           required_bytes: final.receipt.resource_vector.wire_bytes
         });
       }
-      Object.assign(executionReceipt, { task_delivery_receipt: finalTaskReceipt },
-        finalVerifiedSession === undefined ? {} : { verified_session: finalVerifiedSession });
+      if (final !== undefined) {
+        serviceDelivery = { task_delivery_receipt: final.receipt, verified_session: finalVerifiedSession };
+        Object.assign(executionReceipt, serviceDelivery);
+      }
     }
-    if (!params.defer_delivery) await acknowledge(encoded.index, previews);
+    if (!params.defer_delivery) await acknowledge(encoded.index, previews, undefined, undefined, serviceDelivery);
     const issuedDeliveryId = settledDeliveryId ?? issuedDeliveryIdOf(index);
-    if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
-      Object.assign(executionReceipt, { task_delivery_receipt: finalTaskReceipt });
-    }
     return {
       ...encoded,
       provider_calls: sumPreparedProviderCalls(sent.prepared_query),
