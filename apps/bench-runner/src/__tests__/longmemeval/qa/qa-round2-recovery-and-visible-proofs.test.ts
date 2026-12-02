@@ -12,6 +12,58 @@ import {
 } from "../../../runs/qa/qa-visible-calculation.js";
 
 describe("qa round-2 recovery and visible-proof verification", () => {
+  it.each(["unissued", "failed", "empty", "delivered"])("grounds new handles only from the %s Round 2 read", async (outcome) => {
+    const workspaceId = "round-two", digest = `sha256:${"1".repeat(64)}`;
+    const firstText = "The venue calendar lists a firing date at Bluebell Studio.";
+    const newText = "The kiln firing venue is North Hall.";
+    const page = (delivery_id: string, text: string) => ({
+      response_view: "passage", delivery_id,
+      items: [{ kind: "source_passage", label: "R01", payload_available: true,
+        fragments: [{ start_byte: 0, end_byte: text.length, text, issued_spans: issuePublicSpansForSlice({
+          workspaceId, rootId: delivery_id, sourceVersion: "v1", contentDigest: digest, startByte: 0, endByte: text.length, text
+        }) }] }]
+    });
+    const first = { ...page("first-task", firstText), task_delivery_receipt: {
+      delivery_id: "first-task", semantic_status: "partial_with_bounds", scope_status: "open",
+      unresolved_residuals: [{ kind: "missing_join_counterpart", goal_id: "venue", bound_value: "kiln" }],
+      next_actions: outcome === "unissued" ? [] : [{ kind: "bridge_recall", bridge_tokens: ["North", "Hall"], query_hint: "North Hall" }]
+    } };
+    const second = page("grounded-after-read", newText);
+    const groundingPrompts: string[] = [];
+    const runRecall = vi.fn(async (args: Record<string, unknown>) => {
+      if (args.query === "North Hall") {
+        if (outcome === "failed") throw new AlayaError("RESOURCE_EXHAUSTED", "read budget exhausted");
+        return outcome === "delivered" ? page("receipt-bridge", newText) : { items: [] };
+      }
+      if (args.max_results !== 20) return { items: [] };
+      const task = args.task_evidence as { observation_proposals?: unknown[] };
+      return task.observation_proposals?.length ? second : first;
+    });
+    const result = await runPublicQaNavigation({
+      question: "Where is the kiln firing venue?", questionDate: "2023-07-01", workspaceId, runRecall,
+      runOpenPointer: vi.fn(async () => ({})),
+      chat: vi.fn(async (_system: string, user: string) => {
+        if (user.includes("Directory lines:")) return JSON.stringify({ objective_kind: "open_qa" });
+        groundingPrompts.push(user);
+        return JSON.stringify({ observations: [{ ref: "C01", subject_match: "true", category_match: "true", entity_slug: "North Hall" }] });
+      })
+    });
+
+    const groundedCalls = runRecall.mock.calls.filter(([args]) => args.max_results === 20);
+    expect(groundedCalls).toHaveLength(outcome === "delivered" ? 2 : 1);
+    expect(result.stats.round2PartialRecoveryCode).toBe(outcome === "failed" ? "RESOURCE_EXHAUSTED" : undefined);
+    if (outcome === "delivered") {
+      expect(groundingPrompts).toHaveLength(1);
+      expect(groundingPrompts[0]).toContain(newText);
+      expect(groundingPrompts[0]).not.toContain(firstText);
+      expect(result.finalRecall).toBe(second);
+    } else {
+      expect(groundingPrompts).toEqual([]);
+      expect(result.finalRecall).toBe(first);
+      expect(result.distilledPassages.some(({ content }) => content.includes(firstText))).toBe(true);
+    }
+  });
+
   it("reserves space in mergeTopAnchorsWithMapHits for unquoted rank-10 receipt proof witnesses above 22,000 packed chars", async () => {
     const digest = `sha256:${"d".repeat(64)}`;
     const fillerBody = (idx: number) => `User: Routine filler entry #${idx} about daily chores and weather notes. ${"x".repeat(2_750)}`;

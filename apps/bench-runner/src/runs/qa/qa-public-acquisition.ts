@@ -5,8 +5,6 @@ import {
   collectDirectoryRows,
   collectOpenPointerRows,
   collectPublicRecallRows,
-  collectResponseRows,
-  extractVerifiableRowFragments,
   publicRecallContentText
 } from "./qa-public-recall.js";
 import { coalesceIntervals } from "./qa-session-passage-pack.js";
@@ -38,6 +36,15 @@ export type OpenedSlotCoverage = Readonly<{
   completeFromZero: boolean;
   intervals: readonly { start: number; end: number }[];
 }>;
+
+export interface PublicQaPointerAcquisition {
+  readonly pointerResponses: unknown[];
+  readonly shortTurnResponseIndices: number[];
+  readonly openedSlotKeys: Set<string>;
+  readonly openedSlotRootIds: Map<string, string>;
+  readonly openedSlotCoverage: Map<string, OpenedSlotCoverage>;
+  readonly stats: { -readonly [Key in keyof PublicQaAcquisitionStats]: PublicQaAcquisitionStats[Key] };
+}
 
 export interface PublicQaAcquisitionResult {
   readonly finalRecall: unknown;
@@ -380,15 +387,31 @@ export function planPreferredDirectoryOpens(recall: unknown, labels: readonly st
   return collectDirectoryOpens(collectDirectoryRows(recall), collectDeliveredLabelsForRecall(recall), new Set(), labels, deliveryId, new Set());
 }
 
-function readableSourceFragments(response: unknown): string[] {
-  return collectResponseRows(response).flatMap((row) => extractVerifiableRowFragments(row).map((fragment) => fragment.text));
+export function createPublicQaPointerAcquisition(): PublicQaPointerAcquisition {
+  return {
+    pointerResponses: [], shortTurnResponseIndices: [], openedSlotKeys: new Set(),
+    openedSlotRootIds: new Map(), openedSlotCoverage: new Map(),
+    stats: { openPointerAttempts: 0, openPointerCalls: 0, openPointerFailures: 0, incompleteContinuations: 0, directoryOpens: 0, shortTurnExpansions: 0 }
+  };
 }
 
-/** Label-only passage pages expose literal source text without a physical pin. */
-export function hasNewPublicSourceText(responses: readonly unknown[], prior: readonly unknown[]): boolean {
-  const priorFragments = prior.flatMap(readableSourceFragments);
-  return responses.some((response) => readableSourceFragments(response).some((text) =>
-    text.trim().length > 0 && !priorFragments.some((seen) => seen.includes(text))));
+/** Meters the physical call even when transport rejects it. Callers own placement and recovery. */
+export async function openTrackedPublicQaPointer(
+  state: PublicQaPointerAcquisition, { kind, args }: PlannedOpenPointerCall, runOpenPointer: NonNullable<AcquirePublicQaPassagesInput["runOpenPointer"]>
+): Promise<unknown> {
+  state.stats.openPointerAttempts += 1;
+  try {
+    const response = await runOpenPointer(args);
+    recordOpenedPointerSlot(args, response, state.openedSlotKeys, state.openedSlotRootIds, state.openedSlotCoverage);
+    state.stats.openPointerCalls += 1;
+    if (kind === "continue_incomplete") state.stats.incompleteContinuations += 1;
+    else if (kind === "open_directory") state.stats.directoryOpens += 1;
+    else state.stats.shortTurnExpansions += 1;
+    return response;
+  } catch (error) {
+    state.stats.openPointerFailures += 1;
+    throw error;
+  }
 }
 
 /** Executes bounded deterministic `soul.open_pointer` follow-ups over a public `soul.recall` page. */
@@ -408,50 +431,25 @@ export async function acquirePublicQaPassages(
           ...(input.shortTurnFirst === undefined ? {} : { shortTurnFirst: input.shortTurnFirst })
         }
       );
-  const pointerResponses: unknown[] = [];
-  const shortTurnResponseIndices: number[] = [];
-  const openedSlotKeys = new Set<string>();
-  const openedSlotRootIds = new Map<string, string>();
-  const openedSlotCoverage = new Map<string, OpenedSlotCoverage>();
-  let openPointerFailures = 0;
-  let incompleteContinuations = 0;
-  let directoryOpens = 0;
-  let shortTurnExpansions = 0;
+  const acquisition = createPublicQaPointerAcquisition();
   for (const step of planned) {
     try {
-      const response = await input.runOpenPointer!(step.args);
-      const responseIdx = pointerResponses.length;
-      pointerResponses.push(response);
-      recordOpenedPointerSlot(step.args, response, openedSlotKeys, openedSlotRootIds, openedSlotCoverage);
-      if (step.kind === "continue_incomplete") incompleteContinuations += 1;
-      else if (step.kind === "open_directory") directoryOpens += 1;
-      else {
-        shortTurnExpansions += 1;
-        shortTurnResponseIndices.push(responseIdx);
-      }
+      const response = await openTrackedPublicQaPointer(acquisition, step, input.runOpenPointer!);
+      if (step.kind === "expand_short_turn") acquisition.shortTurnResponseIndices.push(acquisition.pointerResponses.length);
+      acquisition.pointerResponses.push(response);
     } catch {
-      openPointerFailures += 1;
+      // This legacy best-effort batch can still offer the successful sibling reads.
     }
   }
-  return {
-    finalRecall: input.initialRecall,
-    pointerResponses,
-    shortTurnResponseIndices,
-    openedSlotKeys,
-    openedSlotRootIds,
-    openedSlotCoverage,
-    stats: {
-      openPointerAttempts: planned.length,
-      openPointerCalls: pointerResponses.length,
-      openPointerFailures,
-      incompleteContinuations,
-      directoryOpens,
-      shortTurnExpansions
-    }
-  };
+  return { finalRecall: input.initialRecall, ...acquisition };
 }
 
-export function recordOpenedPointerSlot(
+export function openedPointerRootId(response: unknown): string | undefined {
+  const rootId = asPublicRecord(asPublicRecord(response)?.target)?.root_id ?? asPublicRecord(collectOpenPointerRows(response)[0]?.target)?.root_id;
+  return typeof rootId === "string" && rootId.length > 0 ? rootId : undefined;
+}
+
+function recordOpenedPointerSlot(
   args: Record<string, unknown>,
   response: unknown,
   openedSlotKeys: Set<string>,
@@ -463,9 +461,10 @@ export function recordOpenedPointerSlot(
   if (deliveryId === undefined || label === undefined || label.length === 0) return;
   const slotKey = `${deliveryId}:${label}`;
   const primaryRow = collectOpenPointerRows(response)[0];
-  const rootId = asPublicRecord(asPublicRecord(response)?.target)?.root_id ?? asPublicRecord(primaryRow?.target)?.root_id;
-  if (typeof rootId === "string" && rootId.length > 0) openedSlotRootIds.set(slotKey, rootId);
-  if (typeof rootId !== "string" || rootId.length === 0 || primaryRow?.payload_available !== true) return;
+  const rootId = openedPointerRootId(response);
+  if (rootId === undefined) return;
+  openedSlotRootIds.set(slotKey, rootId);
+  if (primaryRow?.payload_available !== true) return;
   const span = asPublicRecord(asPublicRecord(primaryRow.target)?.span) ?? asPublicRecord(asPublicRecord(asPublicRecord(response)?.content)?.span);
   const start = typeof span?.content_start === "number" && Number.isSafeInteger(span.content_start) && span.content_start >= 0 ? span.content_start : undefined;
   const end = typeof span?.content_end === "number" && Number.isSafeInteger(span.content_end) && start !== undefined && span.content_end >= start ? span.content_end : undefined;

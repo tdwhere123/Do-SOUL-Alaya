@@ -1,19 +1,35 @@
-import { versionedPinKey } from "@do-soul/alaya-core";
+import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals, versionedPinKey } from "@do-soul/alaya-core";
 import {
   GapLegalActionSchema, RecallLabelSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
   type GapLegalAction, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
-import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
-import { asPublicRecord, collectOpenPointerRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
+import { openTrackedPublicQaPointer, openedPointerRootId, parseCleanSourceTarget, type PublicQaPointerAcquisition } from "./qa-public-acquisition.js";
+import { asPublicRecord, collectOpenPointerRows, collectPublicRecallRows, collectResponseRows, sourceTargetOf } from "./qa-public-recall.js";
+import { projectReaderSourceRow, receiptExposureDigests } from "./qa-reader-source-proof.js";
 import { calculationProofPins, operandProofPins, readCalculationProofBundle, readReaderTaskReceipt } from "./qa-visible-calculation.js";
 
-const MAX_ROUND2_QUERIES = 4;
+const MAX_RECEIPT_BRIDGE_QUERIES = 4;
+
+export type RecoverableTaskCode = "VALIDATION" | "RESOURCE_EXHAUSTED";
+
+export function isCancellationError(error: unknown): boolean {
+  const record = asPublicRecord(error);
+  return record?.name === "AbortError" || record?.code === "ABORT_ERR" || record?.code === "ABORTED";
+}
+
+export function recoverableTaskCode(error: unknown): RecoverableTaskCode | undefined {
+  if (isCancellationError(error)) return undefined;
+  const code = asPublicRecord(error)?.code;
+  return code === "VALIDATION" || code === "RESOURCE_EXHAUSTED" ? code : undefined;
+}
 
 export interface ParsedTaskDeliveryReceipt {
   readonly workspaceId?: string;
   readonly recoverableOperandPins?: readonly PhysicalByteInterval[];
   readonly recoverableProofPins?: readonly PhysicalByteInterval[];
   readonly semanticStatus?: string;
+  readonly scopeExhaustedWithinBudget: boolean;
+  readonly openActionsTaken?: number;
   readonly rejectedProposals: readonly Record<string, unknown>[];
   readonly recoverableObservationIds: readonly string[];
   readonly droppedOrStaleObservationIds: readonly string[];
@@ -65,11 +81,14 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
   const pins = bundle?.hasOperandPins === true ? operandProofPins(bundle) : undefined;
   const proofPins = bundle === undefined ? [] : calculationProofPins(bundle);
   const hasProofPins = proofPins.length > 0 || bundle?.hasOperandPins === true || bundle?.hasEdgePins === true;
+  const openActionsTaken = asPublicRecord(receipt?.resource_vector)?.open_actions_taken;
   return {
     ...(typeof receipt?.workspace_id === "string" ? { workspaceId: receipt.workspace_id } : {}),
     ...(pins === undefined ? {} : { recoverableOperandPins: pins }),
     ...(hasProofPins ? { recoverableProofPins: proofPins } : {}),
     ...(status.success ? { semanticStatus: status.data } : {}),
+    scopeExhaustedWithinBudget: receipt?.scope_status === "exhausted_under_contract" && receipt.within_wire_budget === true,
+    ...(typeof openActionsTaken === "number" ? { openActionsTaken } : {}),
     rejectedProposals: toRecordArray(receipt?.rejected_observation_proposals),
     recoverableObservationIds: [...recoverable],
     droppedOrStaleObservationIds: toStringArray(receipt?.dropped_or_stale_observation_ids),
@@ -125,7 +144,7 @@ export function collectReceiptReads(input: Readonly<{
   let queryCount = 0;
   const pushQuery = (raw: string): void => {
     const query = raw.trim(), key = query.toLowerCase();
-    if (!query || seenQueries.has(key) || queryCount >= MAX_ROUND2_QUERIES) return;
+    if (!query || seenQueries.has(key) || queryCount >= MAX_RECEIPT_BRIDGE_QUERIES) return;
     seenQueries.add(key);
     queryCount++;
     plans.push({ kind: "bridge_recall", query });
@@ -154,6 +173,70 @@ export function collectReceiptReads(input: Readonly<{
     }
   }
   return plans;
+}
+
+/** Executes issued actions in order. A successful reply can supply the next action's public handle. */
+export async function executeReceiptReads(input: Readonly<{
+  receipt: ParsedTaskDeliveryReceipt; workspaceId: string | undefined; priorQueries: readonly string[]; priorResponses: readonly unknown[];
+  pointers: PublicQaPointerAcquisition; pointerBudget: number;
+  recallBridge: (query: string) => Promise<unknown>; openPointer: (args: Record<string, unknown>) => Promise<unknown>;
+}>) {
+  const { receipt, workspaceId, priorQueries, priorResponses, pointers, pointerBudget, recallBridge, openPointer } = input;
+  const attemptedBridgeQueries: string[] = [];
+  const bridges: Array<{ query: string; response: unknown }> = [];
+  const pointerReads: Array<{ read: ReceiptPointerRead; args: Record<string, unknown>; response: unknown }> = [];
+  const directoryRootIds = new Set<string>();
+  const failures: Array<{ read: ReceiptRead; code: RecoverableTaskCode | "NOT_FOUND" }> = [];
+  const seenResponses = [...priorResponses];
+  for (const read of collectReceiptReads({ actions: receipt.nextActions, workspaceId, openedSlotKeys: pointers.openedSlotKeys, priorQueries })) {
+    try {
+      if (read.kind === "bridge_recall") {
+        attemptedBridgeQueries.push(read.query);
+        const response = await recallBridge(read.query);
+        bridges.push({ query: read.query, response });
+        seenResponses.push(response);
+      } else {
+        if (pointers.stats.openPointerAttempts >= pointerBudget) continue;
+        const args = receiptPointerArgs(read, seenResponses, workspaceId);
+        if (args === undefined) continue;
+        const response = await openTrackedPublicQaPointer(pointers, { kind: read.kind, args }, openPointer);
+        if (response === undefined) continue;
+        pointerReads.push({ read, args, response });
+        seenResponses.push(response);
+        if (read.kind === "open_directory") {
+          const rootId = openedPointerRootId(response);
+          if (rootId !== undefined) directoryRootIds.add(rootId);
+        }
+      }
+    } catch (error) {
+      const code = recoverableTaskCode(error);
+      if (code !== undefined) failures.push({ read, code });
+      else if (read.kind !== "bridge_recall" && !isCancellationError(error) && asPublicRecord(error)?.code === "NOT_FOUND") {
+        failures.push({ read, code: "NOT_FOUND" });
+      } else throw error;
+    }
+  }
+  return { attemptedBridgeQueries, bridges, pointerReads, directoryRootIds, failures };
+}
+
+/** Tests observed navigation progress. A displayed passage with no physical identity still goes to the reader. */
+export function hasNewReceiptSourceIntervals(
+  responses: readonly unknown[], prior: readonly unknown[], workspaceId?: string, receiptPins: readonly PhysicalByteInterval[] = []
+): boolean {
+  const collectIntervals = (pages: readonly unknown[], known: readonly PhysicalByteInterval[]) => pages.flatMap((page) => {
+    const digests = receiptExposureDigests(page);
+    return collectResponseRows(page).flatMap((row) => {
+      const target = sourceTargetOf(row);
+      const verifiedTarget = parseCleanSourceTarget(target) === undefined ? undefined : target;
+      return projectReaderSourceRow(row, verifiedTarget, known, workspaceId, digests).segments;
+    });
+  });
+  // Candidate pins only help resolve server-issued handles. The exact returned fragment supplies the interval.
+  const knownPins = [...receiptPins, ...collectIntervals(prior, []), ...collectIntervals(responses, [])];
+  const coverage = mergeVersionedPhysicalIntervals(collectIntervals(prior, knownPins), workspaceId);
+  return collectIntervals(responses, knownPins).some((span) => !isSpanPhysicallyCovered({
+    ...span, abs_start: span.start_byte, abs_end: span.end_byte
+  }, coverage, workspaceId));
 }
 
 /** Formats a concise `[Receipt gaps]` section for Call-2b over newly collected Round-2 spans. */

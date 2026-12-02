@@ -1,8 +1,9 @@
-import { bindCallerTaskEvidence, fieldContractSha256, verifyDecodedDeliveryEvidence } from "@do-soul/alaya-core";
-import { CallerTaskEvidenceRequestSchema, SoulRecallPassageResponseSchema, bridgeRecallQuery } from "@do-soul/alaya-protocol";
+import { bindCallerTaskEvidence, fieldContractSha256, issuePublicSpansForSlice, verifyDecodedDeliveryEvidence } from "@do-soul/alaya-core";
+import { CallerTaskEvidenceRequestSchema, SoulRecallPassageResponseSchema, bridgeRecallQuery, type PublicIssuedSpan } from "@do-soul/alaya-protocol";
 import { expect, it, vi } from "vitest";
 import { COORDINATE_PLANNER_SYSTEM } from "../../../runs/qa/qa-contract-compiler.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
+import { hasNewReceiptSourceIntervals } from "../../../runs/qa/qa-receipt-feedback.js";
 
 const question = "Which kiln studio did Elena join?";
 const isoClock = "2023-06-20T00:00:00.000Z";
@@ -20,12 +21,13 @@ function target(id: string, text: string) {
   return { root_kind: "source_record" as const, root_id: id, source_version: "v1", content_digest: `sha256:${fieldContractSha256(text)}` };
 }
 
-function page(deliveryId: string, directory: readonly { label: string; line: string }[] = []) {
+function page(deliveryId: string, directory: readonly { label: string; line: string }[] = [], issuedSpans?: readonly PublicIssuedSpan[]) {
   return SoulRecallPassageResponseSchema.parse({
     response_view: "passage", passage_version: 1, passage_kind: "page", delivery_id: deliveryId,
     total_count: 1, items: [{
       kind: "source_passage", label: "R01", payload_available: true,
-      fragments: [{ start_byte: 0, end_byte: seedText.length, text: seedText }],
+      fragments: [{ start_byte: 0, end_byte: seedText.length, text: seedText,
+        ...(issuedSpans === undefined ? {} : { issued_spans: issuedSpans }) }],
       coverage: { covered_intervals: [{ start_byte: 0, end_byte: seedText.length }], retained_extent: "body",
         more_before: false, more_after: false, next_offset: null, original_fidelity: "original_body" }
     }],
@@ -41,6 +43,23 @@ function opened(id: string, text: string) {
         abs_start: 0, abs_end: text.length, text }] }
   };
 }
+
+it("distinguishes physical roots with identical text and excludes already exposed byte intervals", () => {
+  const pin = target("known-source", seedText);
+  const issued = issuePublicSpansForSlice({ workspaceId, rootId: pin.root_id, sourceVersion: pin.source_version,
+    contentDigest: pin.content_digest, startByte: 0, endByte: seedText.length, text: seedText });
+  const seen = page("already-read", [], issued);
+  const splitAt = 17;
+  const differentFragmentLayout = { results: [{ object_kind: "source_evidence", target: { kind: "source_evidence", ...pin },
+    fragments: [
+      { start_byte: 0, end_byte: splitAt, text: seedText.slice(0, splitAt) },
+      { start_byte: splitAt, end_byte: seedText.length, text: seedText.slice(splitAt) }
+    ] }] };
+
+  expect(hasNewReceiptSourceIntervals([differentFragmentLayout], [seen], workspaceId)).toBe(false);
+  expect(hasNewReceiptSourceIntervals([opened("other-source", seedText)], [opened(pin.root_id, seedText)], workspaceId)).toBe(true);
+  expect(hasNewReceiptSourceIntervals([page("unbound")], [seen], workspaceId)).toBe(false);
+});
 
 it.each([true, false])("uses early Core actions before grounding and keeps the fallback for unreadable opens (%s)", async (readable) => {
   const seed = page("seed-page", [
