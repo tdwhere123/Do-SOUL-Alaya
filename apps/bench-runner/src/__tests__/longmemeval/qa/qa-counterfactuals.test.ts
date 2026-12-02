@@ -141,7 +141,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     const digest = `sha256:${"a".repeat(64)}`;
     let round2GroundingPrompt = "";
     const runRecall = vi.fn(async (args: Record<string, unknown>) => {
-      if (args.task_evidence !== undefined) {
+      if (args.task_evidence !== undefined && args.max_results === 20) {
         const te = args.task_evidence as { observation_proposals?: unknown[] };
         if ((te.observation_proposals?.length ?? 0) <= 1) {
           return {
