@@ -353,6 +353,6 @@ export {
 } from "./recall/observation/bridge-preflight-queries.js";
 export { verifyFinalRecallDeliveryReceipt } from "./recall/runtime/task-evidence-observation-loop.js";
 export { createRecallVerificationMeter, verifyFinalRecallDelivery,
-  withRecallVerificationMeter, type FinalRecallDeliveryVerification } from "./recall/runtime/task-evidence-loop-verify.js";
+  type FinalRecallDeliveryVerification } from "./recall/runtime/task-evidence-loop-verify.js";
 export { materializeRecallWire, measureRecallSurfaceEnvelope, projectCompactRecallWithinAllowance,
   projectRecallPassageWithinAllowance } from "./recall/runtime/recall-final-projection.js";
