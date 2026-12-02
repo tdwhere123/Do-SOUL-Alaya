@@ -18,8 +18,10 @@ import { attachIndexSurfaces, stageIssuedDelivery } from "./recall-index-commit.
 import {
   fitProjectedRecallPage,
   framingInterruption,
+  framingReserve,
   pageResourceRefusal,
   type RecallPageFit,
+  type RecallPageFitObservation,
   type RecallPageInterruption
 } from "./recall-page-fit.js";
 import type { RecallProgressDelivery } from "./recall-progress-delivery.js";
@@ -37,6 +39,8 @@ export type ProjectionContext = Readonly<{
   requestDigest: string;
   cost: RequestCostLedger;
   retain: ((state: FieldEngineState) => void) | undefined;
+  /** An attempted page can spend work without producing a retainable state. */
+  recordRemainingWork?: (work: number) => void;
   restored?: FieldEngineState;
   /** Reused across shrink attempts so a failed fit does not re-order the same capture. */
   navigation?: NativeFieldNavigation;
@@ -67,6 +71,10 @@ export function projectPayloadPage(
     try { return payload.finalize([entry], allowance); }
     finally { cost.add("payload", payload.takeWork()); }
   });
+  // The fit receives the request balance after hydration, including an
+  // attempted range read that returned no bytes.
+  const workAfterHydration = total - (allowance - finalized.remaining);
+  context.recordRemainingWork?.(workAfterHydration);
   const assembled = payload.applyDeliveredSpans({
     ...delivered.index,
     entries: [entry],
@@ -75,11 +83,7 @@ export function projectPayloadPage(
     product_updates: [],
     completeness: payloadExpansionCompleteness(delivered.index.completeness, finalized.complete ? "complete" : "partial")
   });
-  // Hydration and the envelope fit share one request allowance: subtract the payload
-  // spend first, then fit from what is left. The two must never be treated as
-  // overlapping allowances whose larger value is retained.
-  const payloadSpent = allowance - finalized.remaining;
-  const fitted = fitPageEnvelope(context, assembled, Math.max(0, total - payloadSpent));
+  const fitted = fitPageEnvelope(context, assembled, workAfterHydration);
   if (fitted.interruption !== undefined) {
     if (context.progress_delivery?.control !== undefined) {
       const control = context.progress_delivery.control;
@@ -87,6 +91,9 @@ export function projectPayloadPage(
       retain?.({ ...state, remaining_memory_bytes: fitted.remaining_memory_bytes + payload.releaseSourceHydration(),
         memory_exhausted: fitted.interruption === "memory", ...remainingWorkFields(state, fitted.remaining_work) });
       return control;
+    }
+    if (fitted.remaining_work < framingReserve(assembled.entries.length)) {
+      throw framingInterruption(fitted.interruption, fitted.observation);
     }
     payload.remainingMemoryBytes = fitted.remaining_memory_bytes;
     const interrupted = withInterruptedPayload(assembled);
@@ -98,21 +105,26 @@ export function projectPayloadPage(
         request: input, request_digest: requestDigest, meter: controlMeter });
     } finally {
       cost.add("index", { budget_work: controlMeter.spentWork, charged_retained_bytes: controlMeter.spentBytes });
+      context.recordRemainingWork?.(controlMeter.work);
     }
     if (control.interruption !== undefined) throw framingInterruption(control.interruption, control.observation);
     if (!control.fits) throw pageResourceRefusal({ message: "Recall interruption cannot fit its public envelope",
       fit: control.observation });
     payload.remainingMemoryBytes = controlMeter.bytes;
     payload.releaseSourceHydration();
-    attachIndexSurfaces(interrupted, new Map(), {});
+    attachIndexSurfaces(control.index, control.previews, control.metadata);
     retain?.({ ...state, remaining_memory_bytes: payload.remainingMemoryBytes,
       memory_exhausted: fitted.interruption === "memory",
       ...remainingWorkFields(state, controlMeter.work) });
-    return interrupted;
+    return control.index;
   }
   const expanded = fitted.index;
-  attachIndexSurfaces(expanded, expanded === assembled ? payload.previews : fitted.previews, payload.sourceMetadata);
-  stageIssuedDelivery(expanded, { query_key: queryKey, request_digest: requestDigest, request: input.continuation });
+  attachIndexSurfaces(expanded, fitted.previews, payload.sourceMetadata);
+  // A budget-limited range with no newly visible bytes remains retryable through
+  // the incoming token. A deliberate zero-byte request may replay its own result.
+  if (input.task_evidence !== undefined || finalized.complete || input.payload_continuation.byte_budget === 0 || fitted.previews.size > 0) {
+    stageIssuedDelivery(expanded, { query_key: queryKey, request_digest: requestDigest, request: input.continuation });
+  }
   payload.releaseSourceHydration();
   retain?.({ ...state, remaining_memory_bytes: payload.remainingMemoryBytes,
     ...remainingWorkFields(state, fitted.remaining_work) });
@@ -129,7 +141,8 @@ function withInterruptedPayload(index: InformationIndex): InformationIndex {
 
 function fitPageEnvelope(context: ProjectionContext, assembled: InformationIndex, work_units: number): Readonly<{
   index: InformationIndex; previews: ReadonlyMap<string, string>;
-  interruption?: RecallPageInterruption; remaining_work: number; remaining_memory_bytes: number;
+  interruption?: RecallPageInterruption; observation: RecallPageFitObservation;
+  remaining_work: number; remaining_memory_bytes: number;
 }> {
   const { input, payload, requestDigest, cost } = context;
   const meter = new SourceSemanticResourceLedger({ work_units, memory_bytes: payload.remainingMemoryBytes });
@@ -139,19 +152,20 @@ function fitPageEnvelope(context: ProjectionContext, assembled: InformationIndex
       metadata: payload.sourceMetadata, request: input, request_digest: requestDigest, meter }));
   } finally {
     cost.add("index", { budget_work: meter.spentWork, charged_retained_bytes: meter.spentBytes });
+    context.recordRemainingWork?.(meter.work);
   }
   payload.remainingMemoryBytes = meter.bytes;
   payload.sourceMetadata = { ...fitted.metadata };
   if (fitted.interruption !== undefined) {
     return { index: assembled, previews: payload.previews, interruption: fitted.interruption,
-      remaining_work: meter.work, remaining_memory_bytes: meter.bytes };
+      observation: fitted.observation, remaining_work: meter.work, remaining_memory_bytes: meter.bytes };
   }
   if (!fitted.fits) {
     throw pageResourceRefusal({ message: "Recall page cannot fit its required public envelope",
       fit: fitted.observation });
   }
   const optional = fitOptionalDependencies(context, payload, fitted, meter.work);
-  return { index: optional.fit.index, previews: optional.fit.previews,
+  return { index: optional.fit.index, previews: optional.fit.previews, observation: optional.fit.observation,
     remaining_work: optional.remaining, remaining_memory_bytes: payload.remainingMemoryBytes };
 }
 

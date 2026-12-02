@@ -310,7 +310,6 @@ export function runConditionalFieldRecallWithReceipt(
   try {
     index = runCompiledConditionalFieldRecall(input, interpretation, cost);
   } catch (error) {
-    cost.invalidateBudgetWork();
     // Request, preparation and projection work already incurred stays visible when
     // the page is refused. Existing measured worker/library snapshots keep their
     // own authority on the same error.
@@ -456,10 +455,11 @@ function runCompiledConditionalFieldRecall(
   cost.add("observe", observedWork);
   // Release the uncommitted retention hold into projection; its commit owner
   // will debit it exactly once for whichever fitted response is acknowledged.
-  const assessed = assessUnknownCause({ ...field,
-    remaining_memory_bytes: field.remaining_memory_bytes + progressDelivery.retention_hold },
-    { ...input, on_retained_progress: () => { observationAdvanced = true; },
-      on_atomic_work_block: recordWorkBlock });
+  const released = { ...field, remaining_memory_bytes: field.remaining_memory_bytes + progressDelivery.retention_hold };
+  // Range expansion preserves the issued product and its support frontier.
+  const assessed = input.payload_continuation !== undefined && input.task_evidence === undefined ? released : assessUnknownCause(released,
+    { ...input, on_retained_progress: () => { observationAdvanced = true; }, on_atomic_work_block: recordWorkBlock });
+  cost.addFieldBudgetWork(field.remaining_exploration - assessed.remaining_exploration);
   const solverAdvanced = (field.solver_retained_work ?? 0) > (reusedCostOwner?.solver_retained_work ?? 0);
   const progress = observedRecallProgressDelivery(progressDelivery, field, { block: observation.block,
     advanced: observationAdvanced || solverAdvanced || observedWork.state_creates > 0,
@@ -515,10 +515,18 @@ function projectMeasuredField(state: FieldEngineState, input: ConditionalFieldRe
   interpretation: QueryInterpretation, cost: RequestCostLedger, restored?: FieldEngineState,
   progressDelivery?: RecallProgressDelivery) {
   let retained = state;
-  const index = projectFromField(state, input, interpretation, next => { retained = next; }, cost, restored, progressDelivery);
-  cost.addFieldBudgetWork(state.remaining_exploration + state.remaining_reserve
-    - retained.remaining_exploration - retained.remaining_reserve);
-  return { index, retained };
+  let remainingWork = state.remaining_exploration + state.remaining_reserve;
+  const retain = (next: FieldEngineState) => {
+    retained = next;
+    remainingWork = next.remaining_exploration + next.remaining_reserve;
+  };
+  try {
+    const index = projectFromField(state, input, interpretation, retain, cost, restored, progressDelivery,
+      remaining => { remainingWork = remaining; });
+    return { index, retained };
+  } finally {
+    cost.addFieldBudgetWork(state.remaining_exploration + state.remaining_reserve - remainingWork);
+  }
 }
 
 export { encodeRecallResult } from "./recall-result-encoding.js";
