@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { SourceSemanticResourceLedger, type EvidenceCondition, type SourceIndexTarget } from "@do-soul/alaya-protocol";
-import { bindEvidenceDemands, evidenceWindow, selectEvidenceWitnesses, quoteStatementAssociation, restrictStatementAssociation,
-  StatementKeyRetention, STATEMENT_ASSOCIATION_KEYS_PER_ROOT, type EvidenceDemands, type StatementAssociation,
-  type StatementWitnessReader } from "../../source-index/statement-association.js";
+import { bindEvidenceDemands, conditionKeyCosines, conditionKeyCosinesPrecomputed, evidenceWindow,
+  selectEvidenceWitnesses, quoteStatementAssociation, restrictStatementAssociation, statementKeyCosine,
+  statementKeyCosineWithNorms, statementVectorNormSq, StatementKeyRetention, STATEMENT_ASSOCIATION_KEYS_PER_ROOT,
+  type EvidenceDemands, type StatementAssociation, type StatementWitnessReader } from "../../source-index/statement-association.js";
 import { orderNativeFieldAccess, type NativeRouteLane } from "../../recall/runtime/native-route-opportunity.js";
 import { sourceEmbeddingInputDigest } from "../../embedding-recall/source-embedding-runtime.js";
 
@@ -594,5 +595,32 @@ describe("contiguous joint-lane original prefix head exchange", () => {
     const result = orderNativeFieldAccess(timed(roots, ["h"], value), meter());
     expect(result).toMatchObject({ record_ids: ["a", "m", "b", "c", "d", "h", "f", "g", "e"],
       evidence_variants: [{ root: "f", statement: 0 }] });
+  });
+
+  it("matches statementKeyCosine and conditionKeyCosines bit-identically with precomputed norms and meter accounting", () => {
+    const embedding = new Float32Array([0.125, -0.375, 0.5, 0.75, -0.25, 0.625, 0.0625, -0.875]);
+    const vectors = [
+      new Float32Array([0.25, 0.5, -0.25, 0.125, 0.75, -0.5, 0.375, 0.125]),
+      new Float32Array([0, 0, 0, 0, 0, 0, 0, 0]),
+      new Float32Array([1, 2, 3]),
+      new Float32Array([-0.5, 0.25, 0.125, -0.75, 0.5, -0.25, 0.125, -0.5])
+    ];
+    const demandNormSqs = Float64Array.from(vectors, statementVectorNormSq);
+    const embNormSq = statementVectorNormSq(embedding);
+    expect(Object.is(
+      statementKeyCosineWithNorms(embedding, embNormSq, vectors[0]!, demandNormSqs[0]!),
+      statementKeyCosine(embedding, vectors[0]!)
+    )).toBe(true);
+
+    const baselineMeter = meter();
+    const fastMeter = meter();
+    const baseline = conditionKeyCosines(embedding, vectors, baselineMeter);
+    const fast = conditionKeyCosinesPrecomputed(embedding, vectors, demandNormSqs, fastMeter);
+    expect(fast).toHaveLength(baseline.length);
+    for (let i = 0; i < baseline.length; i++) {
+      expect(Object.is(fast[i], baseline[i])).toBe(true);
+    }
+    expect(fastMeter.spentWork).toBe(baselineMeter.spentWork);
+    expect(fastMeter.spentBytes).toBe(baselineMeter.spentBytes);
   });
 });

@@ -106,6 +106,7 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
   const parsed: Array<{ entry: StateEntry; key: string; normDim: string; holder: string | undefined; explicit: string | undefined }> = [];
   const dimsWithGroundedHolder = new Set<string>();
   for (const original of entries) {
+    if (original.obs.referent_resolution === "collective_or_deictic" && original.obs.measure === undefined) continue;
     const entry = stateAtCutoff(original, cutoff);
     if (entry === undefined) continue;
     const { obs } = entry;

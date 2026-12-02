@@ -5,7 +5,7 @@ import {
   type SourceIndexVectorRead, type SourceSemanticResourceBudget
 } from "@do-soul/alaya-protocol";
 import { rankOverflowVectorCandidates, recordOverflowVectorCandidate, type ScoredVectorRoot } from "./question-time-preference.js";
-import { conditionKeyCosines, type EvidenceDemands } from "./statement-association.js";
+import { conditionKeyCosinesPrecomputed, statementVectorNormSq, type EvidenceDemands } from "./statement-association.js";
 
 type StatementVectorCursor = Readonly<{ binding: SourceIndexVectorBinding; after_root_key: string }>;
 type StatementVectorCandidate = SourceIndexVectorCandidate & Readonly<{ keyEmbedding?: Float32Array }>;
@@ -203,6 +203,7 @@ function scanStatementVectors(input: DiscoveryInput, reader: ReadStatementVector
   best: Map<string, ScoredVectorRoot>, binding: SourceIndexVectorBinding | undefined,
   keyLane: boolean, state: DiscoveryScanState): SourceIndexVectorBinding | "changed" | undefined {
   const { query, meter, demands } = input;
+  const demandNormSqs = Float64Array.from(demands.vectors, statementVectorNormSq);
   const profileId = demands.profile_id ?? (query.vector.status === "available" ? query.vector.profile_id : undefined);
   let cursor: StatementVectorCursor | null = null;
   while (state.remaining > 0) {
@@ -240,9 +241,11 @@ function scanStatementVectors(input: DiscoveryInput, reader: ReadStatementVector
     }
     binding = current;
     for (const candidate of page.candidates) {
-      const relScores = conditionKeyCosines(candidate.embedding, demands.vectors, meter);
+      const relScores = conditionKeyCosinesPrecomputed(candidate.embedding, demands.vectors, demandNormSqs, meter);
       const keyEmbedding = candidate.keyEmbedding;
-      const keyScores = keyEmbedding !== undefined ? conditionKeyCosines(keyEmbedding, demands.vectors, meter) : undefined;
+      const keyScores = keyEmbedding !== undefined
+        ? conditionKeyCosinesPrecomputed(keyEmbedding, demands.vectors, demandNormSqs, meter)
+        : undefined;
       const conditionScores = keyScores === undefined
         ? relScores
         : relScores.map((rel, index) => Math.max(rel, keyScores[index]!));

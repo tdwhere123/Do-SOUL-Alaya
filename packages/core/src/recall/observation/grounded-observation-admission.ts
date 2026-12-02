@@ -17,8 +17,8 @@ import {
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
-import { reconcileObservationBindings } from "./premise-bindings.js";
-import { verifyCatalogBoundToExposure } from "./span-catalog.js";
+import { normalizeBindingValue, reconcileObservationBindings } from "./premise-bindings.js";
+import { resolveSpanTurnAttribution, verifyCatalogBoundToExposure } from "./span-catalog.js";
 
 const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
 const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
@@ -113,6 +113,9 @@ function admitObservationWithVerifiedCatalog(
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);
+  const subjectMatch = resolveAdmittedSubjectMatch(
+    candidate.subject_match, exposure, mentionSpan, supporting.spans, bindingResult.bindings, options
+  );
 
   const observation = GroundedObservationSchema.parse({
     observation_id: candidate.observation_id, workspace_id: exposure.workspace_id,
@@ -120,7 +123,7 @@ function admitObservationWithVerifiedCatalog(
     mention_span: mentionSpan, supporting_spans: supporting.spans, verbatim_text: mentionSpan.text,
     observation_kind: candidate.observation_kind ?? "instance_mention",
     compatibility_keys: candidate.compatibility_keys ?? [],
-    subject_match: candidate.subject_match, category_match: candidate.category_match, realization_state: candidate.realization_state,
+    subject_match: subjectMatch, category_match: candidate.category_match, realization_state: candidate.realization_state,
     temporal_reading: temporal.reading, read_target: expectedReadTarget(exposure),
     ...(candidate.task_revision === undefined ? {} : { task_revision: candidate.task_revision }),
     ...(candidate.canonical_key === undefined ? {} : { canonical_key: candidate.canonical_key }),
@@ -458,6 +461,29 @@ function checkSpanBoundaries(exposure: SourceExposureDescriptor, span: IssuedSpa
     return reject(observationId, "invalid_utf8_boundary", `span ${span.span_id} has non-UTF-8 boundary offsets`);
   }
   return null;
+}
+
+function resolveAdmittedSubjectMatch(
+  candidateSubjectMatch: GroundedObservationInput["subject_match"],
+  exposure: SourceExposureDescriptor,
+  mentionSpan: IssuedSpanEntry,
+  supportingSpans: readonly IssuedSpanEntry[],
+  bindings: GroundedObservation["bindings"],
+  options?: ObservationAdmissionOptions
+): GroundedObservationInput["subject_match"] {
+  if (options?.verify_proposal_operands !== true || candidateSubjectMatch !== "true") return candidateSubjectMatch;
+  const turnAttr = resolveSpanTurnAttribution(exposure, mentionSpan);
+  const normSpeaker = turnAttr?.speaker !== undefined ? normalizeBindingValue(turnAttr.speaker) : undefined;
+  const rawClaimed = bindings?.actor ?? bindings?.holder;
+  const normClaimed = rawClaimed !== undefined ? normalizeBindingValue(rawClaimed) : undefined;
+  if (normSpeaker !== undefined && normSpeaker !== "user" && normSpeaker !== "assistant" && normSpeaker !== "system"
+      && normClaimed !== undefined && normClaimed !== "user" && normClaimed !== "assistant" && normClaimed !== normSpeaker) {
+    const groundedText = [mentionSpan.text, ...supportingSpans.map((s) => s.text)].join("\n").normalize("NFKC").toLowerCase();
+    if (!groundedText.includes(normClaimed) && !groundedText.includes(normClaimed.replace(/-/gu, " "))) {
+      return "unknown";
+    }
+  }
+  return candidateSubjectMatch;
 }
 
 function reject(observationId: string, reason: ObservationAdmissionRefusalReason, detail: string): ObservationAdmissionResult & { status: "rejected" } {

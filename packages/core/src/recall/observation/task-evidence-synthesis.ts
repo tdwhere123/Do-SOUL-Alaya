@@ -17,6 +17,7 @@ import {
 import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { attributeRelationalProof } from "./relational-proof-dependencies.js";
+import { resolveSpanTurnAttribution } from "./span-catalog.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
 import { isEffectiveSupersession, resolveIntensiveStates } from "./task-state-reduction.js";
@@ -95,11 +96,11 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     const exposures = exposuresByPin.get(versionedPinKey(obs)) ?? [];
     const exposure = exposures.find((exp) => exp.start_byte <= obs.mention_span.abs_start &&
       exp.end_byte >= obs.mention_span.abs_end) ?? exposures[0];
-    const attribution = exposure?.turn_attribution;
-    if (attribution?.speaker !== undefined) return attribution.speaker;
+    const resolved = exposure === undefined ? undefined : resolveSpanTurnAttribution(exposure, obs.mention_span);
+    if (resolved?.speaker !== undefined) return resolved.speaker;
     const actor = obs.bindings?.actor;
     if (actor !== undefined && normalizeBindingValue(actor) === "assistant") return "assistant";
-    return attribution?.host_role ?? null;
+    return resolved?.host_role ?? null;
   };
   const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin);
   const { components, disqualified, canonicalize, superseded, aliasEvidence } = summarizeComponents(

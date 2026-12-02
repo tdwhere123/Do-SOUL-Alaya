@@ -487,4 +487,34 @@ describe("typed evidence algebra", () => {
       expect(reduced.observed_count_bounds.max).toBe(3);
     }
   });
+
+  it("distinguishes multi-weekday occurrences of the same activity under activity_slot and skips unmeasured deictic state overwrites", () => {
+    const recurrenceObs = [
+      observation("z-tue", "Tuesday Zumba", { activity: "zumba-class", recurrence_slot: "weekly", weekday: "2" }),
+      observation("z-thu", "Thursday Zumba", { activity: "zumba-class", recurrence_slot: "weekly", weekday: "4" }),
+      observation("y-wed", "Wednesday Yoga", { activity: "yoga", weekday: "3" }),
+      observation("w-sat", "Saturday Weightlifting", { activity: "weightlifting", recurrence_slot: "weekly", weekday: "6" })
+    ];
+    const recurrence = reduceTaskEvidence({
+      contract: { ...contractFor({ kind: "exact_count" }), identity_sort: { kind: "recurrence_slot", projection: "activity_slot" } },
+      observations: recurrenceObs
+    });
+    expect(recurrence.evidence_synthesis.identity_quotient?.observed_count_range).toEqual([4, 4]);
+
+    const deicticState = {
+      ...observation("s-deictic", "my home country", { entity: "home-country", state_key: "location" }, ["2032-01-05", "2032-01-05"]),
+      state_value: "home-country",
+      referent_resolution: "collective_or_deictic" as const
+    };
+    const concreteState = {
+      ...observation("s-concrete", "moved to Japan", { entity: "alice", state_key: "location" }, ["2032-01-02", "2032-01-02"]),
+      state_value: "Japan"
+    };
+    const stateReduction = reduceTaskEvidence({
+      contract: contractFor({ kind: "latest" }),
+      observations: [concreteState, deicticState]
+    });
+    expect(stateReduction.evidence_synthesis.intensive_state_resolutions).toHaveLength(1);
+    expect(stateReduction.evidence_synthesis.intensive_state_resolutions[0]?.value).toBe("Japan");
+  });
 });

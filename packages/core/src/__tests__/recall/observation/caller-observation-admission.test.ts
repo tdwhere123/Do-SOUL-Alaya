@@ -2,8 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   CallerTaskEvidenceRequestSchema, type GroundedObservationInput, type ObservationMeasure
 } from "@do-soul/alaya-protocol";
-import { admitGroundedObservations, bindCallerTaskEvidence, requireHostSpan } from "../../../index.js";
-import { admitObs, catWith, makeExp } from "./task-selector-fixtures.js";
+import { admitGroundedObservations, bindCallerTaskEvidence, reduceTaskEvidence, requireHostSpan } from "../../../index.js";
+import { resolveSpanTurnAttribution } from "../../../recall/observation/span-catalog.js";
+import { admitObs, catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 const contract = { task_revision: "rev-plan", objective: { kind: "enumerate" } };
 const measure = (value: number): ObservationMeasure => ({ kind: "extensive", unit: "EUR", value });
@@ -90,5 +91,67 @@ describe("caller observation admission", () => {
       { status: "admitted" }, { status: "admitted" }
     ]);
     expect(batch.admitted.map((row) => row.observation_id)).toEqual(["same-row"]);
+  });
+
+  it("resolves span turn attribution from headers and downgrades unmentioned cross-speaker subject claims", () => {
+    const text = [
+      "User: Melanie: We could do a family outing next week.",
+      "Assistant: That sounds lovely!",
+      "User: Caroline: Congrats, Melanie!"
+    ].join("\n");
+    const exp = makeExp("turn-attr", text);
+    const cat = catWith(exp, [
+      "We could do a family outing next week.",
+      "That sounds lovely!",
+      "Congrats, Melanie!"
+    ]);
+    const melSpan = requireHostSpan(cat, "We could do a family outing next week.");
+    const asstSpan = requireHostSpan(cat, "That sounds lovely!");
+    const carSpan = requireHostSpan(cat, "Congrats, Melanie!");
+
+    expect(resolveSpanTurnAttribution(exp, melSpan)).toEqual({ speaker: "Melanie", host_role: "user" });
+    expect(resolveSpanTurnAttribution(exp, asstSpan)).toEqual({ speaker: "assistant", host_role: "assistant" });
+    expect(resolveSpanTurnAttribution(exp, carSpan)).toEqual({ speaker: "Caroline", host_role: "user" });
+
+    const bareText = "Note: summary\nAlice: I went hiking.";
+    const bareExp = makeExp("bare-turn", bareText);
+    const bareCat = catWith(bareExp, ["I went hiking."]);
+    expect(resolveSpanTurnAttribution(bareExp, requireHostSpan(bareCat, "I went hiking."))).toEqual({ speaker: "Alice" });
+
+    const urlText = "User: http://example.com has details";
+    const urlExp = makeExp("url-turn", urlText);
+    const urlCat = catWith(urlExp, ["http://example.com has details"]);
+    expect(resolveSpanTurnAttribution(urlExp, requireHostSpan(urlCat, "http://example.com has details")))
+      .toEqual({ speaker: "user", host_role: "user" });
+
+    const admitted = admitGroundedObservations(cat, [
+      {
+        observation_id: "cross-speaker-false", task_revision: "rev-plan", root_id: exp.root_id,
+        source_version: exp.source_version, content_digest: exp.content_digest,
+        mention_span_id: melSpan.span_id, bindings: { actor: "Caroline" },
+        subject_match: "true", category_match: "true", realization_state: "realized_current",
+        temporal_reading: { kind: "undated" }
+      },
+      {
+        observation_id: "cross-speaker-mentioned", task_revision: "rev-plan", root_id: exp.root_id,
+        source_version: exp.source_version, content_digest: exp.content_digest,
+        mention_span_id: carSpan.span_id, bindings: { actor: "Melanie" },
+        subject_match: "true", category_match: "true", realization_state: "realized_current",
+        temporal_reading: { kind: "undated" }
+      }
+    ], { verify_proposal_operands: true });
+
+    const byId = new Map(admitted.admitted.map((obs) => [obs.observation_id, obs]));
+    expect(byId.get("cross-speaker-false")?.subject_match).toBe("unknown");
+    expect(byId.get("cross-speaker-mentioned")?.subject_match).toBe("true");
+
+    const melObs = byId.get("cross-speaker-mentioned")!;
+    const reduced = reduceTaskEvidence({
+      contract: contractFor({ kind: "enumerate" }),
+      observations: [melObs],
+      exposures: [exp],
+      scope_certificate: closedCert("dom-turn", "rev-plan", [exp], [melObs])
+    });
+    expect(reduced.evidence_synthesis.confirmed_components[0]?.speaker).toBe("Caroline");
   });
 });

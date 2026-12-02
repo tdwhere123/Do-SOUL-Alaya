@@ -156,6 +156,28 @@ export function bindEvidenceDemands(conditions: readonly EvidenceCondition[] | u
     ...(relation === "derived" ? { derived: true } : {}) };
 }
 
+/** Left-to-right Float64 squared Euclidean norm over Float32 values, matching statementKeyCosine. */
+export function statementVectorNormSq(vec: Float32Array): number {
+  let s = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const v = vec[i]!;
+    s += v * v;
+  }
+  return s;
+}
+
+/** Cosine similarity using precomputed squared norms; bit-identical to statementKeyCosine when lengths match. */
+export function statementKeyCosineWithNorms(
+  key: Float32Array,
+  keyNormSq: number,
+  demand: Float32Array,
+  demandNormSq: number
+): number {
+  let dot = 0;
+  for (let i = 0; i < key.length; i++) dot += key[i]! * demand[i]!;
+  return dot / Math.sqrt(keyNormSq * demandNormSq);
+}
+
 /** Same arithmetic as the declared offline rule: one left-to-right Float64 pass over Float32 values. */
 export function statementKeyCosine(key: Float32Array, demand: Float32Array): number {
   let dot = 0, keyNorm = 0, demandNorm = 0;
@@ -172,6 +194,22 @@ export function conditionKeyCosines(embedding: Float32Array, vectors: readonly F
   return vectors.map(vector => {
     if (vector.length !== embedding.length) return -Infinity;
     const cosine = statementKeyCosine(embedding, vector);
+    return Number.isFinite(cosine) ? cosine : -Infinity;
+  });
+}
+
+export function conditionKeyCosinesPrecomputed(
+  embedding: Float32Array,
+  vectors: readonly Float32Array[],
+  vectorNormSqs: Float64Array,
+  meter: SourceSemanticResourceLedger
+): number[] {
+  meter.charge(embedding.length * vectors.length, 0, "statement vector condition scoring");
+  let embNormSq: number | undefined;
+  return vectors.map((vector, index) => {
+    if (vector.length !== embedding.length) return -Infinity;
+    embNormSq ??= statementVectorNormSq(embedding);
+    const cosine = statementKeyCosineWithNorms(embedding, embNormSq, vector, vectorNormSqs[index]!);
     return Number.isFinite(cosine) ? cosine : -Infinity;
   });
 }
@@ -201,10 +239,14 @@ export function scoreRootStatements(
   cells: ((readonly [number, number]) | null)[]; relations: (number | null)[] } {
   const open = Array<boolean>(demands.vectors.length).fill(windowActive && kept.length === 0);
   const derivedCoverage: (number | null)[] = [], cells: ((readonly [number, number]) | null)[] = [], relations: (number | null)[] = [];
+  const demandNormSqs = Float64Array.from(demands.vectors, statementVectorNormSq);
+  const keptNormSqs = Float64Array.from(kept, key => statementVectorNormSq(key.embedding));
+  const overlayNormSqs = overlays === undefined ? undefined : new Array<number | undefined>(kept.length);
   const betterKey = (val: number, rel: number | null, cos: number, curVal: number | null, curRel: number | null, curWin: RetainedKey | undefined) =>
     val > (curVal ?? -Infinity) || val === curVal && ((rel ?? -Infinity) > (curRel ?? -Infinity) || rel === curRel && cos > curWin!.cosine);
   const coverage = demands.vectors.map((vector, index) => {
     const condition = demands.conditions[index]!;
+    const demandNormSq = demandNormSqs[index]!;
     let best: number | null = null, bestRelation: number | null = null, winner: RetainedKey | undefined;
     let derivedBest: number | null = null, derivedBestRelation: number | null = null, derivedWinner: RetainedKey | undefined;
     for (let position = 0; position < kept.length; position++) {
@@ -212,10 +254,20 @@ export function scoreRootStatements(
       if (!matchesCondition(fact, condition, anchorIndex) || time === "violated") continue;
       if (time === "unknown") open[index] = true;
       if (time === "unknown" && !inWindowDerived) continue;
-      const value = statementKeyCosine(key.embedding, vector);
+      const value = key.embedding.length === vector.length
+        ? statementKeyCosineWithNorms(key.embedding, keptNormSqs[position]!, vector, demandNormSq)
+        : statementKeyCosine(key.embedding, vector);
       if (!Number.isFinite(value)) continue;
       const overlay = overlays?.get(key.key.root_key);
-      const relation = overlay === undefined ? null : statementKeyCosine(overlay, vector);
+      let relation: number | null = null;
+      if (overlay !== undefined) {
+        if (overlay.length === vector.length) {
+          const overlayNormSq = overlayNormSqs![position] ?? (overlayNormSqs![position] = statementVectorNormSq(overlay));
+          relation = statementKeyCosineWithNorms(overlay, overlayNormSq, vector, demandNormSq);
+        } else {
+          relation = statementKeyCosine(overlay, vector);
+        }
+      }
       const relationScore = relation !== null && Number.isFinite(relation) ? relation : null;
       if (inWindowDerived && betterKey(value, relationScore, key.cosine, derivedBest, derivedBestRelation, derivedWinner)) {
         derivedBest = value; derivedBestRelation = relationScore; derivedWinner = key;

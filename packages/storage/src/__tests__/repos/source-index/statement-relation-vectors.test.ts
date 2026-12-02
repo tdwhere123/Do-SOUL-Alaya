@@ -343,3 +343,28 @@ it("pages statement relation vector candidates with paired key vectors and skips
   expect(keyPage.completion).toBe("complete");
   expect(keyPage.candidates.map(row => row.source.root_key)).toEqual([targetB.root_key]);
 });
+
+it("batches readStatementRelationVectors across >64 keys while preserving duplicates, invalid key order, and read_budget accounting", () => {
+  const { environment, generation, source, digest } = setupStatement();
+  expect(environment.index.writeStatementRelationVector(WORKSPACE, generation.generation_id, {
+    root_key: source.root_key, input_digest: digest, embedding: VECTOR, token_count: 2
+  })).toEqual({ status: "accepted" });
+  expect(environment.index.activate(WORKSPACE, generation.generation_id)).toEqual({ status: "accepted" });
+
+  const manyMissing = Array.from({ length: 70 }, (_, i) => `missing-key-${i}`);
+  const mixedKeys = [source.root_key, ...manyMissing, source.root_key];
+  const batched = environment.index.readStatementRelationVectors(WORKSPACE, mixedKeys, QUERY);
+  expect(batched.status).toBe("ready");
+  if (batched.status !== "ready") throw new Error(batched.reason);
+  expect(batched.vectors).toHaveLength(mixedKeys.length);
+  expect(batched.vectors[0]).toEqual(VECTOR);
+  expect(batched.vectors[mixedKeys.length - 1]).toEqual(VECTOR);
+  expect(batched.vectors.slice(1, -1).every(v => v === null)).toBe(true);
+
+  const singleHit = environment.index.readStatementRelationVectors(WORKSPACE, [source.root_key], QUERY);
+  expect(environment.index.readStatementRelationVectors(WORKSPACE, [source.root_key, ""], QUERY))
+    .toMatchObject({ status: "unknown", reason: "invalid_relation_key", resources: singleHit.resources });
+  expect(environment.index.readStatementRelationVectors(WORKSPACE, [source.root_key, source.root_key], {
+    work_units: singleHit.resources.work, memory_bytes: singleHit.resources.memory_bytes + 32
+  })).toMatchObject({ status: "unknown", reason: "read_budget", resources: singleHit.resources });
+});

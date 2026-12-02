@@ -11,7 +11,8 @@ import {
   type PhysicalByteInterval,
   type PublicIssuedSpan,
   type SourceExposureDescriptor,
-  type SourceSemanticResourceLedger
+  type SourceSemanticResourceLedger,
+  type TurnAttribution
 } from "@do-soul/alaya-protocol";
 import { assertSpanInContent, isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import { CoreError } from "../../shared/errors.js";
@@ -354,4 +355,53 @@ function verifySpanInIndex(span: IssuedSpanEntry, idx: VerifiedEdgeCatalogIndex,
   const found = idx.exactSpansByJson.get(canonicalJson(normalized)) ?? idx.exactSpansByJson.get(canonicalJson(span));
   if (found !== undefined) return found;
   throw new CoreError("VALIDATION", `supporting span ${span.span_id} (${span.root_id}@${span.source_version}) is not verified in supplied HostSpanCatalogs`);
+}
+
+const ROLE_TURN_HEADER_RE = /(?:^|\r?\n)(User|Assistant|System):[^\S\r\n]*(?:([^:\r\n]{1,32}):\s)?/gu;
+const NON_NAMED_SPEAKER_RE = /^(?:user|assistant|system|http|https)$/iu;
+const BARE_DIALOGUE_TURN_RE = /(?:^|\r?\n)([\p{Lu}][\p{L}\p{M}'’-]{0,24}(?:[^\S\r\n]+[\p{Lu}][\p{L}\p{M}'’-]{0,24})?):\s/gu;
+const STRUCTURAL_LABEL_RE = /^(?:User|Assistant|System|Note|Summary|Example|Step|Day|Week|Month|Date|Time|Question|Answer|Context|Memory|Title|Topic|Location|Source|Status|Result|Output|Input|http|https)$/iu;
+
+/** Resolves effective turn speaker and host_role for a grounded span from exposure metadata or transcript turn headers. */
+export function resolveSpanTurnAttribution(
+  exposure: Pick<SourceExposureDescriptor, "text" | "turn_attribution">,
+  span: Pick<IssuedSpanEntry, "rel_start" | "text">
+): TurnAttribution | undefined {
+  if (exposure.turn_attribution?.speaker !== undefined) return exposure.turn_attribution;
+  const rawBytes = Buffer.from(exposure.text, "utf8");
+  const safeStart = Math.max(0, Math.min(rawBytes.length, span.rel_start));
+  const prefix = rawBytes.subarray(0, safeStart).toString("utf8");
+  const combined = prefix + span.text.slice(0, 64);
+
+  let lastRoleMatch: RegExpExecArray | undefined;
+  for (const match of combined.matchAll(ROLE_TURN_HEADER_RE)) {
+    if (match.index <= prefix.length) lastRoleMatch = match;
+  }
+  if (lastRoleMatch !== undefined) {
+    const role = lastRoleMatch[1]!;
+    const host_role = role.toLowerCase() as "user" | "assistant" | "system";
+    const namedRaw = lastRoleMatch[2]?.trim();
+    const namedOk = namedRaw !== undefined
+      && namedRaw.length >= 1
+      && namedRaw.length <= 32
+      && /\p{L}/u.test(namedRaw)
+      && !NON_NAMED_SPEAKER_RE.test(namedRaw);
+    const speaker = namedOk ? namedRaw : (exposure.turn_attribution?.speaker ?? host_role);
+    return { speaker, host_role };
+  }
+
+  let lastBareSpeaker: string | undefined;
+  for (const match of combined.matchAll(BARE_DIALOGUE_TURN_RE)) {
+    if (match.index > prefix.length) continue;
+    const candidate = match[1]!.trim();
+    if (!STRUCTURAL_LABEL_RE.test(candidate)) lastBareSpeaker = candidate;
+  }
+  if (lastBareSpeaker !== undefined) {
+    return {
+      speaker: lastBareSpeaker,
+      ...(exposure.turn_attribution?.host_role === undefined ? {} : { host_role: exposure.turn_attribution.host_role })
+    };
+  }
+
+  return exposure.turn_attribution;
 }

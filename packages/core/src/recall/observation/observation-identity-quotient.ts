@@ -447,8 +447,10 @@ export function sortedIdentityKey(sort: ObservationIdentitySort, observation: Gr
     const weekday = binding("weekday");
     return weekday !== undefined && /^[1-7]$/u.test(weekday) ? weekday : undefined;
   }
-  const activity = binding("activity"), slot = binding("recurrence_slot");
-  return activity === undefined || slot === undefined ? undefined : canonicalJson([activity, slot]);
+  const activity = binding("activity"), slot = binding("recurrence_slot"), weekday = binding("weekday");
+  const hasIsoWeekday = weekday !== undefined && /^[1-7]$/u.test(weekday);
+  const effectiveSlot = hasIsoWeekday && (slot === undefined || slot === "weekly") ? `weekday:${weekday}` : slot;
+  return activity === undefined || effectiveSlot === undefined ? undefined : canonicalJson([activity, effectiveSlot]);
 }
 
 function recordIdentity(index: Map<string, string[]>, key: string, id: string): void {

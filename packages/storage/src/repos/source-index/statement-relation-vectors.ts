@@ -410,27 +410,51 @@ export function readStatementRelationVectors(database: StorageDatabase, workspac
     }
     const dims = state.state.binding.dimensions, generationId = state.state.binding.generation_id;
     const expectedBytes = dims * 4;
-    const lookup = cachedReadStatement(database, `SELECT dimensions, octet_length(embedding_blob) AS blob_bytes,
+    const lookupBatch = cachedReadStatement(database, `SELECT root_key, dimensions, octet_length(embedding_blob) AS blob_bytes,
       CASE WHEN dimensions = ? AND octet_length(embedding_blob) = ? THEN embedding_blob ELSE NULL END AS embedding_blob
-      FROM ${RELATION_TABLE} WHERE workspace_id=? AND generation_id=? AND root_key=?`);
+      FROM ${RELATION_TABLE} WHERE workspace_id=? AND generation_id=? AND root_key IN (SELECT value FROM json_each(?))`);
     const vectors: (Float32Array | null)[] = [];
-    for (const key of captured.keys) {
-      if (typeof key !== "string" || key.length < 1 || key.length > 2048) return unknown("invalid_relation_key");
-      meter.ledger.reserve(1, 32 + expectedBytes);
-      meter.read(1, 0);
-      const raw = lookup.get(dims, expectedBytes, workspaceId, generationId, key);
-      if (raw === undefined) { vectors.push(null); continue; }
-      const row = readRecord(raw, "statement relation vector");
-      const blob = row.embedding_blob;
-      if (readIntegerField(row, "dimensions") !== dims || readIntegerField(row, "blob_bytes") !== expectedBytes
-          || !Buffer.isBuffer(blob)) {
-        return unknown("statement_relation_vector_dimension_mismatch");
+    let pos = 0;
+    while (pos < captured.keys.length) {
+      const uniqueKeys: string[] = [];
+      const seenKeys = new Set<string>();
+      let end = pos;
+      const maxBatchKeys = Math.min(64, Math.max(1, meter.ledger.work));
+      while (end < captured.keys.length) {
+        const key = captured.keys[end]!;
+        if (typeof key !== "string" || key.length < 1 || key.length > 2048) break;
+        if (!seenKeys.has(key)) {
+          if (uniqueKeys.length >= maxBatchKeys) break;
+          seenKeys.add(key);
+          uniqueKeys.push(key);
+        }
+        end++;
       }
-      meter.read(1, expectedBytes);
-      meter.ledger.charge(dims, expectedBytes, "statement relation vector decode");
-      const embedding = decodeValidEmbeddingBlob(blob, dims);
-      if (embedding === null) return unknown("statement_relation_invalid_vector");
-      vectors.push(embedding);
+      if (end === pos) return unknown("invalid_relation_key");
+      meter.ledger.reserve(1, 32 + expectedBytes);
+      const byKey = new Map<string, Record<string, unknown>>();
+      for (const raw of lookupBatch.all(dims, expectedBytes, workspaceId, generationId, JSON.stringify(uniqueKeys))) {
+        const row = readRecord(raw, "statement relation vector");
+        byKey.set(readStringField(row, "root_key"), row);
+      }
+      for (let i = pos; i < end; i++) {
+        const key = captured.keys[i]!;
+        meter.ledger.reserve(1, 32 + expectedBytes);
+        meter.read(1, 0);
+        const row = byKey.get(key);
+        if (row === undefined) { vectors.push(null); continue; }
+        const blob = row.embedding_blob;
+        if (readIntegerField(row, "dimensions") !== dims || readIntegerField(row, "blob_bytes") !== expectedBytes
+            || !Buffer.isBuffer(blob)) {
+          return unknown("statement_relation_vector_dimension_mismatch");
+        }
+        meter.read(1, expectedBytes);
+        meter.ledger.charge(dims, expectedBytes, "statement relation vector decode");
+        const embedding = decodeValidEmbeddingBlob(blob, dims);
+        if (embedding === null) return unknown("statement_relation_invalid_vector");
+        vectors.push(embedding);
+      }
+      pos = end;
     }
     return ready(vectors);
   } catch (error) {
