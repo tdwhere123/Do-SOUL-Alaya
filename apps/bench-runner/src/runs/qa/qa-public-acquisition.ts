@@ -11,7 +11,7 @@ import { coalesceIntervals } from "./qa-session-passage-pack.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const SHORT_TURN_MAX_UTF8_BYTES = 900;
-const CONTINUATION_BYTE_BUDGET = 24_576;
+export const CONTINUATION_BYTE_BUDGET = 24_576;
 const DEFAULT_MAX_OPEN_POINTER_CALLS = 10;
 const MAX_INCOMPLETE_CONTINUATIONS = 6;
 const MAX_DIRECTORY_OPENS = 5;
@@ -58,7 +58,7 @@ export interface PublicQaAcquisitionResult {
 
 export type SkipPublicQaCandidate = (
   candidate:
-    | Readonly<{ kind: "continue_incomplete"; row: Record<string, unknown>; startOffset: number; unreadOffset: number }>
+    | Readonly<{ kind: "continue_incomplete"; row: Record<string, unknown>; startOffset: number }>
     | Readonly<{ kind: "expand_short_turn"; row: Record<string, unknown> }>
 ) => boolean;
 
@@ -100,9 +100,7 @@ function hasPositiveWireContinuity(row: Record<string, unknown>): boolean {
   return c?.has_prev_turn === true || c?.has_next_turn === true;
 }
 
-function continuationStartOffsets(
-  row: Record<string, unknown>, preferZeroStartUnderBytes: number
-): readonly { readonly startOffset: number; readonly unreadOffset: number }[] {
+function continuationStartOffsets(row: Record<string, unknown>, preferZeroStartUnderBytes: number): readonly number[] {
   const openAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0
     ? row.open_at
     : undefined;
@@ -127,13 +125,11 @@ function continuationStartOffsets(
     nextOffset === 0 ||
     (firstFragStart !== undefined && firstFragStart > 0);
   if (missingPrefix) {
-    return openAt !== undefined && openAt >= CONTINUATION_BYTE_BUDGET
-      ? [{ startOffset: 0, unreadOffset: 0 }, { startOffset: openAt, unreadOffset: openAt }]
-      : [{ startOffset: 0, unreadOffset: 0 }];
+    return openAt !== undefined && openAt >= CONTINUATION_BYTE_BUDGET ? [0, openAt] : [0];
   }
   const rawOffset = openAt ?? fallbackOffset;
   if (rawOffset === undefined || !Number.isSafeInteger(rawOffset) || rawOffset < 0) return [];
-  return [{ startOffset: preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset, unreadOffset: rawOffset }];
+  return [preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset];
 }
 
 function collectIncompleteContinuations(
@@ -148,8 +144,8 @@ function collectIncompleteContinuations(
     if (offsets.length === 0) continue;
     const hasOpenAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0;
     const includeAdjacent = !requireWireContinuity || hasPositiveWireContinuity(row);
-    for (const { startOffset, unreadOffset } of offsets) {
-      if (skipCandidate?.({ kind: "continue_incomplete", row, startOffset, unreadOffset }) === true) continue;
+    for (const startOffset of offsets) {
+      if (skipCandidate?.({ kind: "continue_incomplete", row, startOffset }) === true) continue;
       candidates.push({ label, startOffset, hasOpenAt, includeAdjacent, rank: index });
     }
   }

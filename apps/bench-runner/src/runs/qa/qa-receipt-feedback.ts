@@ -3,7 +3,10 @@ import {
   GapLegalActionSchema, RecallLabelSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
   type GapLegalAction, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
-import { openTrackedPublicQaPointer, openedPointerRootId, parseCleanSourceTarget, type PublicQaPointerAcquisition } from "./qa-public-acquisition.js";
+import {
+  CONTINUATION_BYTE_BUDGET, openTrackedPublicQaPointer, openedPointerRootId, parseCleanSourceTarget,
+  type PublicQaPointerAcquisition, type SkipPublicQaCandidate
+} from "./qa-public-acquisition.js";
 import { asPublicRecord, collectOpenPointerRows, collectPublicRecallRows, collectResponseRows, sourceTargetOf } from "./qa-public-recall.js";
 import { projectReaderSourceRow, receiptExposureDigests } from "./qa-reader-source-proof.js";
 import { calculationProofPins, operandProofPins, readCalculationProofBundle, readReaderTaskReceipt } from "./qa-visible-calculation.js";
@@ -238,6 +241,77 @@ export function hasNewReceiptSourceIntervals(
   return collectIntervals(responses, knownPins).some((span) => !isSpanPhysicallyCovered({
     ...span, abs_start: span.start_byte, abs_end: span.end_byte
   }, coverage, workspaceId));
+}
+
+function hasVerifiedAdjacentCoverage(
+  pinKey: string, continuity: Record<string, unknown> | undefined, pointerResponses: readonly unknown[],
+  adjacentPointerActions: ReadonlyMap<unknown, Record<string, unknown>>,
+  project: (row: Record<string, unknown>, known: readonly PhysicalByteInterval[], digests?: ReadonlySet<string>) => ReturnType<typeof projectReaderSourceRow>,
+  knownPins: readonly PhysicalByteInterval[], workspaceId?: string
+): boolean {
+  for (const resp of pointerResponses) {
+    const req = adjacentPointerActions.get(resp);
+    if (typeof req?.adjacent_turns !== "number" || req.adjacent_turns < 2 ||
+      (req.start_offset !== undefined && req.start_offset !== 0) || typeof req.byte_budget !== "number") continue;
+    const ptrRows = collectOpenPointerRows(resp), primary = ptrRows[0];
+    if (primary === undefined) continue;
+    const primaryProj = project(primary, knownPins), pSpan = asPublicRecord(sourceTargetOf(primary)?.span);
+    if (primaryProj.pin === undefined || !primaryProj.allFragmentsPinned ||
+      versionedPinKey(primaryProj.pin, workspaceId) !== pinKey || pSpan?.content_start !== 0 || pSpan.content_complete !== true) continue;
+    let totalBytes = primaryProj.segments.reduce((s, seg) => s + (seg.end_byte - seg.start_byte), 0), adjComplete = true;
+    const adjRows = ptrRows.slice(1);
+    for (const adjRow of adjRows) {
+      const adjProj = project(adjRow, knownPins), aSpan = asPublicRecord(sourceTargetOf(adjRow)?.span);
+      if (adjProj.pin === undefined || !adjProj.allFragmentsPinned || aSpan?.content_start !== 0 || aSpan.content_complete !== true) {
+        adjComplete = false; break;
+      }
+      totalBytes += adjProj.segments.reduce((s, seg) => s + (seg.end_byte - seg.start_byte), 0);
+    }
+    if (!adjComplete || totalBytes >= req.byte_budget) continue;
+    if (continuity?.has_prev_turn === true && !adjRows.some((r) => r.relation === "prev_round_in_session" && r.step === 1)) continue;
+    if (continuity?.has_next_turn === true && !adjRows.some((r) => r.relation === "next_round_in_session" && r.step === 1)) continue;
+    return true;
+  }
+  return false;
+}
+
+/** Skips bridge continuation or short-turn opens only when prior reads verifiably cover the requested window or adjacency. */
+export function buildBridgeRowSkipper(input: Readonly<{
+  priorPages: readonly unknown[]; currentPage: unknown; pointerResponses: readonly unknown[];
+  adjacentPointerActions: ReadonlyMap<unknown, Record<string, unknown>>;
+  workspaceId?: string | undefined; receiptPins?: readonly PhysicalByteInterval[];
+}>): SkipPublicQaCandidate {
+  const { priorPages, currentPage, pointerResponses, adjacentPointerActions, workspaceId, receiptPins = [] } = input;
+  const project = (row: Record<string, unknown>, known: readonly PhysicalByteInterval[], digests?: ReadonlySet<string>) => {
+    const t = sourceTargetOf(row);
+    return projectReaderSourceRow(row, parseCleanSourceTarget(t) === undefined ? undefined : t, known, workspaceId, digests);
+  };
+  const collectSegs = (pages: readonly unknown[], known: readonly PhysicalByteInterval[]) =>
+    pages.flatMap((p) => { const d = receiptExposureDigests(p); return collectResponseRows(p).flatMap((r) => project(r, known, d).segments); });
+  const knownPins = [...receiptPins, ...collectSegs(priorPages, []), ...collectSegs([currentPage], [])];
+  const priorCoverage = mergeVersionedPhysicalIntervals(collectSegs(priorPages, knownPins), workspaceId);
+  const verifiedEnds = new Map<string, number>();
+  for (const page of priorPages) {
+    const digests = receiptExposureDigests(page);
+    for (const r of collectResponseRows(page)) {
+      const proj = project(r, knownPins, digests), span = asPublicRecord(sourceTargetOf(r)?.span);
+      if (proj.pin === undefined || !proj.allFragmentsPinned || span?.content_complete !== true || typeof span.content_end !== "number") continue;
+      if (proj.segments.some((s) => s.end_byte === span.content_end)) verifiedEnds.set(versionedPinKey(proj.pin, workspaceId), span.content_end);
+    }
+  }
+  const currentDigests = receiptExposureDigests(currentPage);
+  return (candidate) => {
+    if (currentDigests !== undefined && currentDigests.size === 0) return true;
+    const projected = project(candidate.row, knownPins, currentDigests);
+    if (projected.pin === undefined) return false;
+    const pinKey = versionedPinKey(projected.pin, workspaceId);
+    if (candidate.kind === "continue_incomplete") {
+      const startOffset = candidate.startOffset ?? 0, verifiedEnd = verifiedEnds.get(pinKey);
+      const targetEnd = verifiedEnd === undefined ? startOffset + CONTINUATION_BYTE_BUDGET : Math.min(startOffset + CONTINUATION_BYTE_BUDGET, verifiedEnd);
+      return targetEnd <= startOffset || isSpanPhysicallyCovered({ ...projected.pin, abs_start: startOffset, abs_end: targetEnd }, priorCoverage, workspaceId);
+    }
+    return hasVerifiedAdjacentCoverage(pinKey, asPublicRecord(candidate.row.continuity), pointerResponses, adjacentPointerActions, project, knownPins, workspaceId);
+  };
 }
 
 /** Formats a concise `[Receipt gaps]` section for Call-2b over newly collected Round-2 spans. */

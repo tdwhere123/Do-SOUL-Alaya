@@ -1,7 +1,6 @@
-import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals } from "@do-soul/alaya-core";
 import {
   CallerTaskEvidenceRequestSchema, bridgeRecallQuery,
-  type CallerQueryCoordinates, type CallerTaskEvidenceRequest, type PhysicalByteInterval, type PremiseGoal
+  type CallerQueryCoordinates, type CallerTaskEvidenceRequest, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import { convergeQaCandidates } from "./qa-chunked-reader.js";
@@ -10,14 +9,13 @@ import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { buildPostMergePinnedExcerpts, compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin } from "./qa-navigator-pack.js";
 import {
   acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, createPublicQaPointerAcquisition,
-  openedPointerRootId, openTrackedPublicQaPointer, parseCleanSourceTarget, planAdjacentFrontierContinuations, planPreferredDirectoryOpens,
+  openedPointerRootId, openTrackedPublicQaPointer, planAdjacentFrontierContinuations, planPreferredDirectoryOpens,
   type PlannedOpenPointerCall, type PublicQaAcquisitionStats, type PublicQaPointerAcquisition
 } from "./qa-public-acquisition.js";
-import { asPublicRecord, collectResponseRows, sourceTargetOf } from "./qa-public-recall.js";
-import { projectReaderSourceRow, receiptExposureDigests } from "./qa-reader-source-proof.js";
+import { asPublicRecord } from "./qa-public-recall.js";
 import {
-  executeReceiptReads, formatReceiptGapsBlock, hasNewReceiptSourceIntervals, inspectTaskDeliveryReceipt, isCancellationError,
-  isRound1ReceiptSettled, recoverableTaskCode, type ParsedTaskDeliveryReceipt, type RecoverableTaskCode
+  buildBridgeRowSkipper, executeReceiptReads, formatReceiptGapsBlock, hasNewReceiptSourceIntervals, inspectTaskDeliveryReceipt,
+  isCancellationError, isRound1ReceiptSettled, recoverableTaskCode, type ParsedTaskDeliveryReceipt, type RecoverableTaskCode
 } from "./qa-receipt-feedback.js";
 import { packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet, type UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
@@ -252,33 +250,9 @@ async function readFirstTaskPage(input: RunPublicQaNavigationInput, plan: Naviga
   }
 }
 
-function buildBridgeRowSkipper(
-  priorPages: readonly unknown[], currentPage: unknown, workspaceId: string | undefined, receiptPins: readonly PhysicalByteInterval[]
-): NonNullable<Parameters<typeof acquirePublicQaPassages>[0]["skipCandidate"]> {
-  const project = (row: Record<string, unknown>, known: readonly PhysicalByteInterval[], digests?: ReadonlySet<string>) => {
-    const t = sourceTargetOf(row);
-    return projectReaderSourceRow(row, parseCleanSourceTarget(t) === undefined ? undefined : t, known, workspaceId, digests);
-  };
-  const collectSegs = (pages: readonly unknown[], known: readonly PhysicalByteInterval[]) =>
-    pages.flatMap((p) => { const d = receiptExposureDigests(p); return collectResponseRows(p).flatMap((r) => project(r, known, d).segments); });
-  const knownPins = [...receiptPins, ...collectSegs(priorPages, []), ...collectSegs([currentPage], [])];
-  const priorCoverage = mergeVersionedPhysicalIntervals(collectSegs(priorPages, knownPins), workspaceId);
-  const currentDigests = receiptExposureDigests(currentPage);
-  return (candidate) => {
-    if (currentDigests !== undefined && currentDigests.size === 0) return true;
-    const projected = project(candidate.row, knownPins, currentDigests);
-    if (projected.pin === undefined) return false;
-    if (candidate.kind === "continue_incomplete") {
-      return isSpanPhysicallyCovered({ ...projected.pin, abs_start: candidate.unreadOffset, abs_end: candidate.unreadOffset + 1 }, priorCoverage, workspaceId);
-    }
-    return projected.segments.length > 0 && projected.segments.every((seg) =>
-      isSpanPhysicallyCovered({ ...seg, abs_start: seg.start_byte, abs_end: seg.end_byte }, priorCoverage, workspaceId));
-  };
-}
-
 async function acquireFirstRound(
   input: RunPublicQaNavigationInput, initialRecall: unknown, plan: NavigationPlan, coords: CallerQueryCoordinates | undefined,
-  recallBridge: (query: string) => Promise<unknown>, openFullPointer: RunPublicQaNavigationInput["runOpenPointer"]
+  recallBridge: (query: string) => Promise<unknown>, openFullPointer: RunPublicQaNavigationInput["runOpenPointer"], adjacentPointerActions: ReadonlyMap<unknown, Record<string, unknown>>
 ) {
   const taskPage = await readFirstTaskPage(input, plan, coords);
   const round1Queries: string[] = taskPage === undefined ? [] : [input.question];
@@ -316,14 +290,19 @@ async function acquireFirstRound(
       await openFallbackPointer(pointerAcq, args, kind, openFullPointer);
     }
     if (!receipt.scopeExhaustedWithinBudget) {
+      const seenBridgePages: unknown[] = [];
       for (const br of [...receiptBridgeResponses, ...plannerBridgeResponses]) {
         const rem = MAX_OPEN_POINTER_TOTAL - 10 - pointerAcq.stats.openPointerAttempts;
         if (rem <= 0) break;
-        const skipCandidate = buildBridgeRowSkipper([taskPage, ...pointerAcq.pointerResponses], br, workspaceId, receipt.recoverableProofPins ?? []);
+        const skipCandidate = buildBridgeRowSkipper({
+          priorPages: [initialRecall, taskPage, ...seenBridgePages, ...pointerAcq.pointerResponses], currentPage: br, pointerResponses: pointerAcq.pointerResponses,
+          adjacentPointerActions, workspaceId, ...(receipt.recoverableProofPins === undefined ? {} : { receiptPins: receipt.recoverableProofPins })
+        });
         mergeAcquisitionState(pointerAcq, await acquirePublicQaPassages({
           question: input.question, initialRecall: br, preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
           maxOpenPointerCalls: Math.min(2, rem), maxDirectoryOpens: 0, shortTurnFirst: true, onlyWireSignaledContinuity: true, skipCandidate, runOpenPointer: openFullPointer
         }));
+        seenBridgePages.push(br);
       }
       await expandTwoAndThreeHopFrontier(pointerAcq, PRE_GROUNDING_POINTER_BUDGET, 0, openFullPointer);
     }
@@ -367,7 +346,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     return response;
   };
   const { round1Queries, bridgeResponses, pointerAcq, firstDirectoryRootIds, focusTokens } =
-    await acquireFirstRound(input, initialRecall, plan, finalCoords, recallBridge, openFullPointer);
+    await acquireFirstRound(input, initialRecall, plan, finalCoords, recallBridge, openFullPointer, adjacentPointerActions);
   const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens, undefined, undefined, adjacentPointerActions);
   const proposalContractOpts = plan;
   const proposed = await buildTaskEvidenceProposals({

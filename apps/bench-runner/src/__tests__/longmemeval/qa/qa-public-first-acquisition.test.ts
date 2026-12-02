@@ -5,8 +5,9 @@ import {
 } from "@do-soul/alaya-protocol";
 import { expect, it, vi } from "vitest";
 import { COORDINATE_PLANNER_SYSTEM } from "../../../runs/qa/qa-contract-compiler.js";
+import { acquirePublicQaPassages } from "../../../runs/qa/qa-public-acquisition.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
-import { hasNewReceiptSourceIntervals } from "../../../runs/qa/qa-receipt-feedback.js";
+import { buildBridgeRowSkipper, hasNewReceiptSourceIntervals } from "../../../runs/qa/qa-receipt-feedback.js";
 
 const question = "Which kiln studio did Elena join?";
 const isoClock = "2023-06-20T00:00:00.000Z";
@@ -272,7 +273,9 @@ it("expands newly issued continuity-signaled bridge turns and step-2 frontier ta
     runOpenPointer: vi.fn(async (args) => {
       pointerCalls.push(args);
       if (args.delivery_id === "contract-page" && args.label === "R17") {
-        return openedSessionTurn("contract-open", nativeText);
+        return openedSessionTurn("contract-open", nativeText, [
+          { step: 1, rootId: "contract-next", text: "Assistant: Membership confirmed." }
+        ]);
       }
       if (args.delivery_id === "incomplete-bridge" && args.label === "R01") {
         expect(args.adjacent_turns).toBeUndefined();
@@ -307,4 +310,60 @@ it("expands newly issued continuity-signaled bridge turns and step-2 frontier ta
     expect.objectContaining({ source_target: target("bridge-turn-4", turn4Text) })
   ]);
   expect(nav.distilledPassages.map((candidate) => candidate.content)).toContain(turn4Text);
+});
+
+it("still expands open_at-only short turns and partial-prefix continuations while skipping verified complete bounds", async () => {
+  const shortText = "User: Did Elena sign the glaze locker sheet?";
+  const shortPin = target("open-at-turn", shortText), shortBytes = Buffer.byteLength(shortText, "utf8");
+  const openAtOnlyResp = {
+    object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...shortPin },
+    content: { content: shortText, span: { content_start: 0, content_end: shortBytes, content_complete: true },
+      issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: shortPin.root_id, sourceVersion: shortPin.source_version, contentDigest: shortPin.content_digest, startByte: 0, endByte: shortBytes, text: shortText }) }
+  };
+  const bridgeShortPage = SoulRecallPassageResponseSchema.parse({
+    response_view: "passage", passage_version: 1, passage_kind: "page", delivery_id: "open-at-bridge", total_count: 1,
+    items: [{ kind: "source_passage", label: "R01", payload_available: true, continuity: { has_next_turn: true },
+      fragments: [{ start_byte: 0, end_byte: shortBytes, text: shortText,
+        issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: shortPin.root_id, sourceVersion: shortPin.source_version, contentDigest: shortPin.content_digest, startByte: 0, endByte: shortBytes, text: shortText }) }],
+      coverage: { covered_intervals: [{ start_byte: 0, end_byte: shortBytes }], retained_extent: "body", more_before: false, more_after: false, next_offset: null, original_fidelity: "original_body" } }]
+  });
+  const openAtCalls: Record<string, unknown>[] = [];
+  await acquirePublicQaPassages({
+    question, initialRecall: bridgeShortPage, preferZeroStartUnderBytes: 18_432, maxOpenPointerCalls: 2,
+    maxDirectoryOpens: 0, shortTurnFirst: true, onlyWireSignaledContinuity: true,
+    skipCandidate: buildBridgeRowSkipper({
+      priorPages: [openAtOnlyResp], currentPage: bridgeShortPage, pointerResponses: [openAtOnlyResp],
+      adjacentPointerActions: new Map(), workspaceId
+    }),
+    runOpenPointer: async (args) => { openAtCalls.push(args); return openAtOnlyResp; }
+  });
+  expect(openAtCalls).toEqual([{ delivery_id: "open-at-bridge", label: "R01", byte_budget: 24_576, adjacent_turns: 2 }]);
+
+  const full32 = "0123456789abcdef0123456789abcdef", prefix16 = full32.slice(0, 16), docPin = target("doc-32", full32);
+  const bridgeInc16 = SoulRecallPassageResponseSchema.parse({
+    response_view: "passage", passage_version: 1, passage_kind: "page", delivery_id: "inc-16", total_count: 1,
+    items: [{ kind: "source_passage", label: "R01", payload_available: true,
+      fragments: [{ start_byte: 0, end_byte: 16, text: prefix16,
+        issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: docPin.root_id, sourceVersion: docPin.source_version, contentDigest: docPin.content_digest, startByte: 0, endByte: 16, text: prefix16 }) }],
+      coverage: { covered_intervals: [{ start_byte: 0, end_byte: 16 }], retained_extent: "body", more_before: false, more_after: true, next_offset: 16, original_fidelity: "original_body" } }]
+  });
+  const makePrior32 = (complete: boolean) => ({
+    object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...docPin },
+    content: { content: full32, span: { content_start: 0, content_end: 32, content_complete: complete },
+      issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: docPin.root_id, sourceVersion: docPin.source_version, contentDigest: docPin.content_digest, startByte: 0, endByte: 32, text: full32 }) }
+  });
+  const runInc = async (complete: boolean) => {
+    const calls: Record<string, unknown>[] = [], prior = makePrior32(complete);
+    await acquirePublicQaPassages({
+      question, initialRecall: bridgeInc16, preferZeroStartUnderBytes: 18_432, maxOpenPointerCalls: 2,
+      maxDirectoryOpens: 0, shortTurnFirst: true, onlyWireSignaledContinuity: true,
+      skipCandidate: buildBridgeRowSkipper({
+        priorPages: [prior], currentPage: bridgeInc16, pointerResponses: [prior], adjacentPointerActions: new Map(), workspaceId
+      }),
+      runOpenPointer: async (args) => { calls.push(args); return prior; }
+    });
+    return calls;
+  };
+  expect(await runInc(false)).toEqual([{ delivery_id: "inc-16", label: "R01", start_offset: 0, byte_budget: 24_576 }]);
+  expect(await runInc(true)).toEqual([]);
 });
