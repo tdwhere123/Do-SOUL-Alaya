@@ -244,6 +244,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       semantic_status: "partial_with_bounds",
       selected_roots: ["root-a"],
       recoverable_observation_ids: ["obs-1", "obs-2", "obs-uncovered"],
+      dropped_or_stale_observation_ids: ["obs-stale-at-delivery"],
       operand_pins: [
         { observation_id: "obs-1", spans: [{ root_id: "root-a", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: 10 }] },
         { observation_id: "obs-2", spans: [{ root_id: "root-a", source_version: "v1", content_digest: digest, start_byte: 10, end_byte: 20 }] },
@@ -291,9 +292,12 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
                 { goal_id: "g1", observation_id: "obs-1", day_interval: ["2023-07-01", "2023-07-01"] },
                 { goal_id: "g2", observation_id: "obs-2", day_interval: ["2023-07-04", "2023-07-06"] }
               ],
-              premises: [{ goal_id: "host_check", observation_id: "obs-uncovered" }]
+              premises: [{ goal_id: "host_check", observation_id: "obs-uncovered" }],
+              guards: [{ kind: "category_match", observation_id: "obs-1", required_value: true }]
             }
-          ]
+          ].map(alternative => ({ ...alternative, proof_dependencies: {
+            observation_ids: [], edge_ids: [], guard_condition_indices: []
+          } }))
         }
       }
     };
@@ -301,8 +305,11 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     const bundle = getCalculationProofBundle(calc)!;
     const visible = [{ root_id: "root-a", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: 20 }];
     const filtered = verifyAndFilterCalculationForVisibleBytes(calc, bundle, visible);
+    const near = rawReceipt.evidence_synthesis.relational_join.conditional_endpoint_alternatives[0]!;
     expect(filtered?.evidence_synthesis).toMatchObject({
-      relational_join: { conditional_endpoint_alternatives: [rawReceipt.evidence_synthesis.relational_join.conditional_endpoint_alternatives[0]] }
+      relational_join: { conditional_endpoint_alternatives: [{
+        bindings: near.bindings, day_range: near.day_range, endpoints: near.endpoints, guards: near.guards
+      }] }
     });
     expect(filtered?.evidence_synthesis).not.toHaveProperty("relational_join.partial_bindings");
 
@@ -315,7 +322,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     const altLine = receipt.context.split("\n").find((l) => l.startsWith("evidence_synthesis.relational_join.conditional_endpoint_alternatives="));
     expect(altLine).toBeDefined();
     expect(altLine).not.toContain("obs-uncovered");
-    expect(receipt.context).toContain('unresolved.dropped_or_stale_observation_ids=["obs-uncovered"]');
+    expect(receipt.context).toContain('unresolved.dropped_or_stale_observation_ids=["obs-stale-at-delivery"]');
     expect(receipt.context).toContain('unresolved.recoverable_observation_ids=["obs-1","obs-2"]');
   });
 

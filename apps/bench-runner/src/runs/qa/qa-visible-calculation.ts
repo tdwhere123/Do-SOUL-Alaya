@@ -461,14 +461,15 @@ export function verifyAndFilterCalculationForVisibleBytes(
       const keepJoin = join === undefined ? undefined : filterRelationalJoin(join, syn, allRecoverableOk, obsCovered, coveredAlts);
       nextSyn = { ...(confirmed.length ? { confirmed_components: confirmed } : {}), ...(candidates.length ? { candidate_components: candidates } : {}), ...(timeline.length ? { chronological_timeline: timeline } : {}), ...(disqualified.length ? { disqualified_mentions: disqualified } : {}), ...(keepJoin !== undefined ? { relational_join: keepJoin } : {}) };
     }
-    const unres = asRecord(calculation.unresolved);
-    const nextUnres = unres !== undefined ? (() => {
-      const rec = Array.isArray(unres.recoverable_observation_ids) ? unres.recoverable_observation_ids.filter((id): id is string => typeof id === "string") : [];
-      const dropped = Array.isArray(unres.dropped_or_stale_observation_ids) ? unres.dropped_or_stale_observation_ids.filter((id): id is string => typeof id === "string") : [];
-      return { ...unres, recoverable_observation_ids: rec.filter(obsCovered), dropped_or_stale_observation_ids: [...new Set([...dropped, ...rec.filter((id) => !obsCovered(id))])] };
-    })() : undefined;
+    const recoverableIds = calculation.unresolved?.recoverable_observation_ids;
     const { observed_count_bounds: _ob, task_answer_bounds: _tb, evidence_synthesis: _es, has_informative_bound: _ib, semantic_status: _ss, ...rest } = calculation;
-    next = { ...rest, ...(nextSyn !== undefined && Object.keys(nextSyn).length > 0 ? { evidence_synthesis: nextSyn } : {}), ...(nextUnres !== undefined ? { unresolved: nextUnres } : {}) };
+    next = {
+      ...rest,
+      ...(nextSyn !== undefined && Object.keys(nextSyn).length > 0 ? { evidence_synthesis: nextSyn } : {}),
+      ...(recoverableIds === undefined ? {} : {
+        unresolved: { ...calculation.unresolved, recoverable_observation_ids: recoverableIds.filter(obsCovered) }
+      })
+    };
   }
   if (next.scope_status === "exhausted_under_contract" && !closedIntact) {
     const { abstention_guard: _g, ...synRest } = asRecord(next.evidence_synthesis) ?? {};

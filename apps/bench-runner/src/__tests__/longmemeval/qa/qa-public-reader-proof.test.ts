@@ -413,12 +413,15 @@ describe("public reader proof projection", () => {
     ], { kind: "exact_count" });
     expect(page.task_delivery_receipt?.has_informative_bound).toBe(true);
     expect(page.task_delivery_receipt?.task_answer_bounds).not.toHaveProperty("singleton_answer");
+    expect(page.task_delivery_receipt?.recoverable_observation_ids).toContain("orchid");
+    expect(page.task_delivery_receipt?.dropped_or_stale_observation_ids).toEqual([]);
     const { passages } = packDeliveredPassagesForReader({ finalRecall: page });
     const calculation = selectReaderCalculationDisclosure(page)!;
     const output = buildQaAnswerContextReceipt(passages.filter((passage) => passage.content.includes(UNKNOWN)), { calculation });
     expect(output.calculationDisclosed).toBe(true);
     expect(output.context).toContain("candidate_components");
-    expect(output.context).toContain('unresolved.dropped_or_stale_observation_ids=["orchid"]');
+    expect(output.context).toContain('unresolved.recoverable_observation_ids=["tentative"]');
+    expect(output.context).not.toMatch(/unresolved\.dropped_or_stale_observation_ids=[^\n]*"orchid"/u);
     expect(output.context).not.toMatch(/has_informative_bound|task_answer_bounds|observed_count_bounds/);
     expect(output.context).not.toContain(FLOWER);
   });
