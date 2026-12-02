@@ -354,8 +354,9 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         const downgradedParsed = SoulMemorySearchResponseSchema.parse(downgradedRaw);
         expect(downgradedParsed.task_delivery_receipt?.semantic_status).toBe("partial_with_bounds");
         expect(downgradedParsed.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 2 });
+        // One transaction can have either recorded amount. Two distinct transactions total 200 EUR.
         expect(downgradedParsed.task_delivery_receipt?.evidence_synthesis?.extensive_sums[0]).toMatchObject({
-          total: null, lower_bound: 120, upper_bound: 200
+          total: null, lower_bound: 80, upper_bound: 200
         });
 
         // Open-scope sum through full, compact, and passage views

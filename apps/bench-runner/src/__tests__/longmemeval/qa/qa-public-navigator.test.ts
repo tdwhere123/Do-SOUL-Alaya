@@ -1620,7 +1620,9 @@ describe("qa-public-navigator", () => {
     })));
     const admittedObs = weekdayBatch.results.flatMap((r) => (r.status === "admitted" ? [r.observation] : []));
     expect(admittedObs).toHaveLength(3);
-    const bound = bindCallerTaskEvidence({ mode: "select", contract: nav.taskEvidence.contract }, { queryText: "workout days", resolvedObservations: admittedObs });
+    const bound = bindCallerTaskEvidence({ mode: "select", contract: nav.taskEvidence.contract }, {
+      queryText: "workout days", resolvedObservationAdmissions: weekdayBatch.results
+    });
     const reduction = reduceTaskEvidence({ contract: bound.contract, observations: bound.observations, exposures: [catalog.exposure] });
     expect(reduction.observed_count_bounds).toMatchObject({ min: 2, max: 2, bound_status: "exact_chromatic" });
     expect(reduction.evidence_synthesis?.confirmed_component_count).toBe(3);
@@ -2846,7 +2848,7 @@ describe("qa-public-navigator", () => {
     expect(admittedBatch.results[1]).toMatchObject({ status: "rejected", reason: "conflicting_bindings" });
     const bound = bindCallerTaskEvidence(
       { mode: "select", contract: weekdayBuilt.request.contract },
-      { queryText: "class days", resolvedObservations: admittedObs }
+      { queryText: "class days", resolvedObservationAdmissions: admittedBatch.results }
     );
     const reduction = reduceTaskEvidence({ contract: bound.contract, observations: bound.observations, exposures: [catalog.exposure] });
     expect(reduction.evidence_synthesis?.identity_quotient).toEqual({
