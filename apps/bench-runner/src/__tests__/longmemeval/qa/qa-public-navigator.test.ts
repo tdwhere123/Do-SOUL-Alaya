@@ -170,7 +170,7 @@ describe("qa-public-navigator", () => {
     };
 
     const runRecall = vi.fn(async (args: Record<string, unknown>) => {
-      if (args.task_evidence !== undefined) return finalRecall;
+      if (args.task_evidence !== undefined && args.max_results === 20) return finalRecall;
       if (args.query === "Caroline home country") return bridgeRecall;
       return initialRecall;
     });
@@ -290,6 +290,12 @@ describe("qa-public-navigator", () => {
     const bridgeArgs = recallArgs.find((c) => c.query === "Caroline home country");
     expect(bridgeArgs?.query_coordinates).toEqual(expectedCoords);
     expect(recallArgs.filter((c) => c.task_evidence !== undefined)).toEqual([
+      expect.objectContaining({
+        response_view: "passage",
+        max_results: 24,
+        query_coordinates: expectedCoords,
+        task_evidence: expect.not.objectContaining({ observation_proposals: expect.anything() })
+      }),
       expect.objectContaining({
         response_view: "passage",
         max_results: 20,
@@ -1083,7 +1089,7 @@ describe("qa-public-navigator", () => {
       questionDate: "2023-06-01T00:00:00.000Z",
       chat,
       runRecall: vi.fn(async (args: Record<string, unknown>) => {
-        if (args.task_evidence !== undefined) {
+        if (args.task_evidence !== undefined && args.max_results === 20) {
           return {
             ...initialRecall,
             task_delivery_receipt: {
@@ -1204,7 +1210,7 @@ describe("qa-public-navigator", () => {
     let sawRound1Receipt = false;
     const runRecall = vi.fn(async (args: Record<string, unknown>) => {
       recallCalls.push(args);
-      if (args.task_evidence !== undefined) {
+      if (args.task_evidence !== undefined && args.max_results === 20) {
         sawRound1Receipt = true;
         return {
           response_view: "passage",
@@ -1271,7 +1277,6 @@ describe("qa-public-navigator", () => {
     });
     const queries = recallCalls.filter((c) => c.task_evidence === undefined).map((c) => c.query);
     expect(queries).toEqual([
-      "When is my Atlas deadline?",
       "When is my Atlas deadline?",
       "project milestone notebook",
       "Atlas conference deadline",
@@ -2373,7 +2378,7 @@ describe("qa-public-navigator", () => {
       runRecall: vi.fn(async (args) => {
         const te = args.task_evidence as { observation_proposals?: unknown[]; equality_proposals?: unknown[] } | undefined;
         recallCalls.push({ query: args.query, hasTaskEvidence: te !== undefined, obsCount: te?.observation_proposals?.length ?? 0 });
-        if (te !== undefined) {
+        if (te !== undefined && args.max_results === 20) {
           if ((te.observation_proposals?.length ?? 0) === 1) {
             return {
               response_view: "passage",
@@ -2435,7 +2440,7 @@ describe("qa-public-navigator", () => {
     expect(call2Prompts[1]).toContain("[Receipt gaps]");
     expect(call2Prompts[1]).toContain("missing_premise_goals=g2(unwitnessed)");
     expect(call2Prompts[1]).not.toContain("Elena liked Art Cube studio.");
-    expect(recallCalls.filter((c) => c.hasTaskEvidence).map((c) => c.obsCount)).toEqual([1, 2]);
+    expect(recallCalls.filter((c) => c.hasTaskEvidence).map((c) => c.obsCount)).toEqual([0, 1, 2]);
     if (failure !== undefined) {
       expect(nav.stats).toMatchObject({ proposalRecovery: "retained_first_round", proposalRecoveryCode: failure });
       expect(nav.taskEvidence.observation_proposals).toHaveLength(1);
@@ -2618,7 +2623,7 @@ describe("qa-public-navigator", () => {
       runRecall: vi.fn(async (args) => {
         const te = args.task_evidence as { observation_proposals?: unknown[] } | undefined;
         recallCalls.push({ query: args.query, hasTaskEvidence: te !== undefined, obsCount: te?.observation_proposals?.length ?? 0 });
-        if (te !== undefined) {
+        if (te !== undefined && args.max_results === 20) {
           if ((te.observation_proposals?.length ?? 0) === 1) {
             sawRound1Receipt = true;
             return {
@@ -2703,7 +2708,7 @@ describe("qa-public-navigator", () => {
     expect(call2Prompts).toHaveLength(2);
     expect(call2Prompts[1]).toContain("[Receipt gaps]");
     expect(call2Prompts[1]).toContain("next_actions=");
-    expect(recallCalls.filter((c) => c.hasTaskEvidence).map((c) => c.obsCount)).toEqual([1, 2]);
+    expect(recallCalls.filter((c) => c.hasTaskEvidence).map((c) => c.obsCount)).toEqual([0, 1, 2]);
     expect((nav.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r2-final");
   });
 

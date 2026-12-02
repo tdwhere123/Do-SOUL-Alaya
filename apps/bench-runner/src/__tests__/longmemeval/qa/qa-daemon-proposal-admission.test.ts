@@ -544,6 +544,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
     try {
       await withSemanticChainDaemon(liveSnap.config, join(liveSnap.root, "daemon-live-receipt-loop"), async (daemon) => {
         const call2Prompts: string[] = [];
+        const earlyTaskReceipts: Array<ReturnType<typeof SoulRecallPassageResponseSchema.parse>["task_delivery_receipt"]> = [];
         const round1TaskReceipts: Array<ReturnType<typeof SoulRecallPassageResponseSchema.parse>["task_delivery_receipt"]> = [];
         const round2RecallQueries: unknown[] = [];
         const round2RecallResponses: unknown[] = [];
@@ -625,7 +626,10 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
             const resp = await callMcpTool(daemon.mcpClient, "soul.recall", args);
             if (args.task_evidence !== undefined) {
               const parsed = SoulRecallPassageResponseSchema.parse(resp);
-              if (!sawRound1Receipt) {
+              if (args.max_results === 24) {
+                expect(call2Prompts).toHaveLength(0);
+                earlyTaskReceipts.push(parsed.task_delivery_receipt);
+              } else if (!sawRound1Receipt) {
                 sawRound1Receipt = true;
                 round1TaskReceipts.push(parsed.task_delivery_receipt);
               }
@@ -642,6 +646,8 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
           }
         });
 
+        expect(earlyTaskReceipts).toHaveLength(1);
+        expect(earlyTaskReceipts[0]?.recoverable_observation_ids).toEqual([]);
         expect(round1TaskReceipts).toHaveLength(1);
         const r1Receipt = round1TaskReceipts[0]!;
         expect(r1Receipt).toBeDefined();

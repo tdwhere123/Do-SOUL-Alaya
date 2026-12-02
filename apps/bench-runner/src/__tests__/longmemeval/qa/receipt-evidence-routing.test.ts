@@ -54,7 +54,7 @@ describe("receipt-directed evidence routing", () => {
         ] })
         : JSON.stringify({ directory_refs: ["D01"], followup_queries: ["extra caller query"], observations: [] }),
       runRecall: async (args) => {
-        if (args.task_evidence !== undefined) {
+        if (args.task_evidence !== undefined && args.max_results === 20) {
           sawReceipt = true;
           return { response_view: "passage", delivery_id: "task", items: [], task_delivery_receipt: receipt };
         }
