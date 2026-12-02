@@ -36,6 +36,8 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
   sent: ConditionalFieldRecallRequest, port: ConditionalFieldRecallPort | undefined,
   runLocal: typeof runConditionalFieldRecallWithReceipt): Promise<ConditionalFieldRecallResult> {
   let previews = new Map<string, string>();
+  let preparedPreviewKeys: ConditionalFieldRecallResult["prepared_preview_keys"];
+  let retainedKeySlots = 0;
   let sourceMetadata: Readonly<Record<string, RecallSourceMetadata>> = {};
   let governance: BoundedActiveConstraintsResult | undefined;
   let executionReceipt: ConditionalFieldExecutionReceipt | undefined;
@@ -86,8 +88,10 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
         preparedActual = response.execution_receipt?.actual;
         executionReceipt = banked(response.execution_receipt);
         finalization = resumeRecallFinalization(executionReceipt, governed.budget);
-        const recalled = portIndexAndPreviews(response, finalization.meter);
+        const recalled = portIndexAndPreviews(response, finalization.meter, params.defer_delivery === true);
         previews = recalled.previews;
+        preparedPreviewKeys = recalled.previewKeys;
+        retainedKeySlots = recalled.keySlotBytes;
         sourceMetadata = recalled.source_metadata;
         memberIndex = response.member_index;
         passageEnrichment = response.passage_enrichment;
@@ -165,7 +169,7 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
     const encoded = encodeRecallResult(index, previews, governance, sourceMetadata, verificationMeter);
     const resultBytes = beforeResult - verificationMeter.bytes;
     recordRecallFinalizationCost(executionReceipt, priorVerificationWork, verificationMeter.spentWork,
-      verificationMeter.spentBytes, resultBytes);
+      verificationMeter.spentBytes, resultBytes + retainedKeySlots);
     finalization = undefined;
     if (!params.defer_delivery) await acknowledge(encoded.index, previews, undefined, undefined, serviceDelivery);
     const issuedDeliveryId = settledDeliveryId ?? issuedDeliveryIdOf(index);
@@ -173,6 +177,7 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
       ...encoded,
       provider_calls: sumPreparedProviderCalls(sent.prepared_query),
       execution_receipt: executionReceipt,
+      ...(preparedPreviewKeys === undefined ? {} : { prepared_preview_keys: preparedPreviewKeys }),
       ...(params.defer_delivery ? { acknowledge_delivery: acknowledge, discard_delivery: discard ?? (async () => {}) } : {}),
       ...(issuedDeliveryId === undefined ? {} : { issued_delivery_id: issuedDeliveryId }),
       ...(memberIndex === undefined ? {} : { member_index: memberIndex }),
@@ -200,23 +205,32 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
 }
 
 function portIndexAndPreviews(
-  recalled: ConditionalFieldRecallPortResult, meter: SourceSemanticResourceLedger
+  recalled: ConditionalFieldRecallPortResult, meter: SourceSemanticResourceLedger, retainPreviewKeys: boolean
 ): Readonly<{ readonly index: InformationIndex; readonly previews: Map<string, string>;
+  readonly previewKeys?: ConditionalFieldRecallResult["prepared_preview_keys"]; readonly keySlotBytes: number;
   readonly source_metadata: Readonly<Record<string, RecallSourceMetadata>> }> {
-  meter.charge(1 + recalled.index.entries.length, 64 + recalled.index.entries.length * 64, "recall worker preview lookup");
+  const entries = recalled.index.entries;
+  const keySlotBytes = retainPreviewKeys ? 64 + entries.length * 8 : 0;
+  meter.charge(1 + entries.length, 64 + entries.length * 64 + keySlotBytes, "recall worker preview lookup");
   if (recalled.issued_delivery_id !== undefined) {
     bindIssuedDeliveryId(recalled.index, recalled.issued_delivery_id);
   }
   const previews = new Map<string, string>();
-  for (const entry of recalled.index.entries) {
+  const keys = retainPreviewKeys ? new Array<string | undefined>(entries.length) : undefined;
+  for (const [slot, entry] of entries.entries()) {
     const key = indexEntryCacheKey(entry);
     const id = indexMemoryObjectId(entry);
     const preview = recalled.previews[key] ?? (id === undefined ? undefined : recalled.previews[id]);
-    if (typeof preview === "string") previews.set(key, preview);
+    if (typeof preview === "string") {
+      previews.set(key, preview);
+      if (keys !== undefined) keys[slot] = key;
+    }
   }
   return {
     index: recalled.index,
     previews,
+    keySlotBytes,
+    ...(keys === undefined ? {} : { previewKeys: Object.freeze({ entries, keys: Object.freeze(keys), previews }) }),
     source_metadata: recalled.source_metadata ?? {}
   };
 }

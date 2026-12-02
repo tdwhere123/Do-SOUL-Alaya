@@ -2,6 +2,7 @@ import {
   assertRecallProductUpdateCompatibility,
   encodeIndexResults, frameEncodedIndex,
   attachIncurredExecutionReceipt,
+  CoreError,
   isRecallFramingResourceInterruption,
   recallFramingInterruption,
   recordRecallFinalizationCost,
@@ -49,6 +50,7 @@ import {
 import { throwIfAborted } from "@do-soul/alaya-engine-gateway";
 import { requireUsageDeliveryScope } from "../../trust/state.js";
 import {
+  prepareRecallAcknowledgmentPreviews,
   sourceMetadataForRecallResult,
   type RecallMcpHonestyDiagnostics
 } from "./recall-result.js";
@@ -133,6 +135,7 @@ export interface RecallUsageHandlerDependencies {
       readonly provider_calls?: number | null;
       readonly garden_enqueue?: 0;
       readonly issued_delivery_id?: string;
+      readonly prepared_preview_keys?: ConditionalFieldRecallResult["prepared_preview_keys"];
       readonly member_index?: readonly import("@do-soul/alaya-protocol").RecallMemberIndexLine[];
       readonly passage_enrichment?: NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>["enrichmentByEntryKey"];
       readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
@@ -376,20 +379,19 @@ async function executeRecall(
     const finalReceipt = finalEnvelope.task_delivery_receipt;
     const verifiedDelivery = finalReceipt === undefined ? undefined : verifiedDeliveries.get(finalReceipt);
     if (finalReceipt !== undefined && verifiedDelivery === undefined) {
-      throw new AlayaError("CONFLICT", "Recall selected a task receipt without its final verification");
+      throw new CoreError("CONFLICT", "Recall selected a task receipt without its final verification");
     }
     throwIfAborted(context.abortSignal);
-    const ackRows = index.entries.length + response.results.length + recallResult.active_constraints.length;
-    verificationMeter.charge(1 + ackRows, 192 + ackRows * 64, "recall public delivery acknowledgment inputs");
+    const deliveryRows = response.results.length + recallResult.active_constraints.length;
+    verificationMeter.charge(1 + deliveryRows, 192 + deliveryRows * 64, "recall public delivery record");
+    const ackPreviews = recallResult.acknowledge_delivery === undefined ? undefined :
+      prepareRecallAcknowledgmentPreviews(recallResult.index, response.results, verificationMeter, recallResult.prepared_preview_keys);
     const delivery = buildRecallDelivery(params, context, response.results, { ...recallResult, index }, deliveryId);
     recordRecallFinalizationCost(recallResult.execution_receipt, priorWorkUnits, verificationMeter.spentWork, verificationMeter.spentBytes);
     finalizationRecorded = true;
     await recallResult.acknowledge_delivery?.(
       index,
-      new Map(index.entries.flatMap((entry, offset) => {
-        const result = response.results[offset];
-        return result?.payload_available !== true ? [] : [[indexEntryCacheKey(entry), result.content_preview] as const];
-      })),
+      ackPreviews!,
       preparedPassage === undefined ? undefined : (preparedPassage.enrichment ?? null),
       preparedPassage === undefined
         ? undefined

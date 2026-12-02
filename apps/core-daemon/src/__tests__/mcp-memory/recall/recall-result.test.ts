@@ -4,6 +4,7 @@ import {
   SoulMemorySearchRequestSchema,
   SoulMemorySearchResponseSchema,
   SourceLookupReasonsSchema,
+  SourceSemanticResourceLedger,
   indexEntryCacheKey,
   sourceIndexEntry,
   type InformationIndex
@@ -18,6 +19,7 @@ import {
 import { createRecallHandler } from "../../../mcp-memory/recall/recall-usage-handlers.js";
 import { createMcpMemoryToolHandler } from "../../../mcp-memory/tool/tool-handler.js";
 import {
+  prepareRecallAcknowledgmentPreviews,
   resolveMcpDegradationReason,
   selectRecallMcpHonestyDiagnostics
 } from "../../../mcp-memory/recall/recall-result.js";
@@ -29,6 +31,21 @@ function memoryEntry(objectId = "memory-1") {
 }
 
 describe("conditional-field result encoding", () => {
+  it("borrows the prepared keys only for the same slot order and acknowledges each issued preview", () => {
+    const index = stubRecallIndex(["left", "right"]);
+    const keys = index.entries.map(indexEntryCacheKey);
+    const previews = new Map([[keys[0]!, "left body"], [keys[1]!, "right body"]]);
+    const prepared = { entries: index.entries, keys, previews };
+    const meter = (bytes: number) => new SourceSemanticResourceLedger({ work_units: 1000, memory_bytes: bytes });
+    const rows = ["left body", "right body"].map(content_preview => ({ payload_available: true, content_preview }));
+    expect(prepareRecallAcknowledgmentPreviews(index, rows, meter(0), prepared)).toBe(previews);
+    const clipped = [{ payload_available: false, content_preview: "" }, { payload_available: true, content_preview: "right" }];
+    expect([...prepareRecallAcknowledgmentPreviews(index, clipped, meter(128), prepared)]).toEqual([[keys[1], "right"]]);
+    const reordered = { ...index, entries: [...index.entries].reverse() };
+    expect(() => prepareRecallAcknowledgmentPreviews(reordered, clipped, meter(128), prepared)).toThrow();
+    expect([...prepareRecallAcknowledgmentPreviews(reordered, clipped, meter(8192), prepared)]).toEqual([[keys[0], "right"]]);
+  });
+
   it.each(["literal", "unavailable", "historical"] as const)(
     "preserves %s payload state through the Core encoder, MCP dispatch, and delivery acknowledgment", async mode => {
       const entry = sourceIndexEntry({ workspace_id: context.workspaceId, root_kind: "source_record", root_id: "marker-source",

@@ -20,6 +20,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import {
   buildMemorySearchRecallPolicy,
+  CoreError,
   createRecallVerificationMeter,
   encodeRecallPageResponse,
   measureRecallSurfaceEnvelope,
@@ -210,7 +211,7 @@ function filterPassageEnrichment(
 
 function issuedSpansFit(view: "page" | "passage", fits: boolean): void {
   if (fits) return;
-  throw new AlayaError("VALIDATION", `Requested issued_spans exceed max_encoded_bytes for the selected recall ${view}; omit include_issued_spans or reduce max_results`);
+  throw new CoreError("VALIDATION", `Requested issued_spans exceed max_encoded_bytes for the selected recall ${view}; omit include_issued_spans or reduce max_results`);
 }
 
 export function prepareFinalPassageResponse(input: RecallWirePreparation & Readonly<{
@@ -357,7 +358,7 @@ export function prepareFinalPassageResponse(input: RecallWirePreparation & Reado
   }
   if (interrupted !== undefined) throw interrupted;
   // Never acknowledge, record, or return an oversized or unprojectable base passage.
-  throw new AlayaError("CONFLICT", "Recall passage output budget cannot carry its required public envelope");
+  throw new CoreError("CONFLICT", "Recall passage output budget cannot carry its required public envelope");
 }
 
 export function prepareFinalStandardResponse(input: RecallWirePreparation & Readonly<{
@@ -399,7 +400,7 @@ export function prepareFinalStandardResponse(input: RecallWirePreparation & Read
     });
   }
   if (interrupted !== undefined) throw interrupted;
-  throw new AlayaError("CONFLICT", "Recall output budget cannot carry its required public envelope");
+  throw new CoreError("CONFLICT", "Recall output budget cannot carry its required public envelope");
 }
 
 function materializeIssuedSpans<T>(issue: () => T): T {

@@ -223,7 +223,8 @@ describe("bench recall delivery effects", () => {
     const finalReceipt = { receipt_digest: "verified-page", recoverable_observation_ids: ["independent"] };
     input.recall.mockImplementationOnce(async () => {
       input.order.push("recall");
-      return { active_constraints: [], acknowledge_delivery: acknowledge, execution_receipt: { verified_session: priorSession } };
+      return { active_constraints: [], index: searchResponse("prepared").index, acknowledge_delivery: acknowledge,
+        execution_receipt: { verified_session: priorSession } };
     });
     stubs.encode.mockReturnValue(encodedResults());
     stubs.build.mockImplementationOnce((deliveryId: string) => ({
@@ -236,6 +237,23 @@ describe("bench recall delivery effects", () => {
     });
     expect(input.order).toEqual(["recall", "acknowledge", "delivery"]);
     expect(result.execution_receipt.verified_session).toEqual(verifiedSession);
+  });
+
+  it("discards a page when the remaining work cannot prepare its ACK inputs", async () => {
+    const input = operationInput();
+    const acknowledge = vi.fn();
+    const discard = vi.fn();
+    const budget = { work_units: 0, memory_bytes: 1024 };
+    input.recall.mockImplementationOnce(async () => ({ active_constraints: [], index: searchResponse("prepared").index,
+      acknowledge_delivery: acknowledge, discard_delivery: discard,
+      execution_receipt: { requested_budget: budget, effective_budget: budget } }));
+    stubs.encode.mockReturnValue(encodedResults());
+    stubs.build.mockImplementationOnce((id: string) => ({ ...searchResponse(id), execution_receipt: {} }));
+    await expect(createBenchRecallOperation(input)("needle")).rejects.toMatchObject({ code: "RESOURCE_EXHAUSTED" });
+    expect(acknowledge).not.toHaveBeenCalled();
+    expect(discard).toHaveBeenCalledOnce();
+    expect(input.recordDelivery).not.toHaveBeenCalled();
+    expect(stubs.emit).not.toHaveBeenCalled();
   });
 
   it("stops before the lens event when delivery persistence fails", async () => {

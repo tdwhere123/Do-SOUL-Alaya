@@ -1,5 +1,43 @@
-import type { RecallCandidate, SoulMemorySearchDegradationReason, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
-import { mapEmbeddingProviderDiagnosticToMcpReason, type RecallPageSourceMetadata } from "@do-soul/alaya-core";
+import { indexEntryCacheKey, type InformationIndex, type MemorySearchResult, type RecallCandidate,
+  type SoulMemorySearchDegradationReason, type SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
+import { mapEmbeddingProviderDiagnosticToMcpReason, measureRecallSurfaceEnvelope,
+  type ConditionalFieldRecallResult, type RecallPageSourceMetadata } from "@do-soul/alaya-core";
+
+/** ACK borrows the issued strings and owns the map and its canonical identity keys. */
+export function prepareRecallAcknowledgmentPreviews(index: InformationIndex, results: readonly Pick<MemorySearchResult, "payload_available" | "content_preview">[],
+  meter: SourceSemanticResourceLedger, prepared?: ConditionalFieldRecallResult["prepared_preview_keys"]): ReadonlyMap<string, string> {
+  const phase = "recall acknowledgment previews";
+  meter.charge(1 + index.entries.length, 0, phase);
+  const keys = prepared?.entries === index.entries ? prepared.keys : undefined;
+  if (keys !== undefined && prepared !== undefined && index.entries.every((_, offset) => {
+    const row = results[offset], key = keys[offset];
+    if (row?.payload_available !== true) return key === undefined;
+    meter.charge(Math.ceil(row.content_preview.length / 1024), 0, phase);
+    return key !== undefined && prepared.previews.get(key) === row.content_preview;
+  })) return prepared.previews;
+  meter.charge(1, 64, phase);
+  const previews = new Map<string, string>();
+  for (const [offset, entry] of index.entries.entries()) {
+    const row = results[offset];
+    if (row?.payload_available !== true) continue;
+    meter.charge(1, 64, phase);
+    const retainedKey = keys?.[offset];
+    if (retainedKey !== undefined) {
+      previews.set(retainedKey, row.content_preview);
+      continue;
+    }
+    let keyAllocation = 0;
+    const key = indexEntryCacheKey(entry, fields => {
+      const { jsonBytes } = measureRecallSurfaceEnvelope(fields, meter);
+      // Sorting changes key order only. Fund serialization scratch and the retained UTF-16 key together.
+      keyAllocation = 128 + jsonBytes * 6;
+      meter.charge(1 + Math.ceil(jsonBytes / 1024), keyAllocation, phase);
+    });
+    meter.bytes += keyAllocation - key.length * 2;
+    previews.set(key, row.content_preview);
+  }
+  return previews;
+}
 
 /** Diagnostics slice needed for honest MCP degradation_reason. */
 export type RecallMcpHonestyDiagnostics = Readonly<{

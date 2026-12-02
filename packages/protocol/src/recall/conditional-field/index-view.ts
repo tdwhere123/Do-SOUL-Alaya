@@ -313,11 +313,13 @@ function indexEntryTimeState(entry: IndexEntry): string {
   return entry.time_state ?? "as_of";
 }
 
-export function canonicalIndexEntryIdentity(entry: IndexEntry): string {
+export function indexEntryCacheKey(entry: IndexEntry): string;
+export function indexEntryCacheKey(entry: IndexEntry, admit: (fields: Readonly<Record<string, unknown>>) => void): string;
+export function indexEntryCacheKey(entry: IndexEntry, admit?: (fields: Readonly<Record<string, unknown>>) => void): string {
   const target = entry.target.kind === "source_evidence"
     ? sourceEvidenceRootTarget(entry.target)
     : entry.target;
-  return stableCanonicalStringify({
+  const fields = {
     identity_version: "product-identity.v1",
     target,
     ...(entry.interpretation_node === undefined ? {} : { interpretation_node: entry.interpretation_node }),
@@ -325,7 +327,14 @@ export function canonicalIndexEntryIdentity(entry: IndexEntry): string {
     output_binding: entry.output_binding,
     program_state: indexEntryProgramState(entry),
     time_state: indexEntryTimeState(entry)
-  });
+  };
+  // Array.map also supplies a numeric index to single-argument callers.
+  if (typeof admit === "function") admit(fields);
+  return stableCanonicalStringify(fields);
+}
+
+export function canonicalIndexEntryIdentity(entry: IndexEntry): string {
+  return indexEntryCacheKey(entry);
 }
 
 export function productStateKeyFromIndexEntry(entry: IndexEntry): ProductStateKey {
@@ -452,10 +461,6 @@ export function sourceIndexEntry(input: Readonly<{
     ...(input.program_state === undefined ? {} : { program_state: input.program_state }),
     ...(input.time_state === undefined ? {} : { time_state: input.time_state })
   });
-}
-
-export function indexEntryCacheKey(entry: IndexEntry): string {
-  return canonicalIndexEntryIdentity(entry);
 }
 
 export function canonicalProductIdentityOfEntry(entry: IndexEntry): string {
