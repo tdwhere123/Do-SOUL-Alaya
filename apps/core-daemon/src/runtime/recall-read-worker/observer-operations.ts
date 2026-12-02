@@ -88,6 +88,13 @@ export function runConditionalFieldWorkerRecall(
     throw new Error("conditional field governance snapshot mismatch");
   }
   const authorizedScopes = authorizedScopesFromAdmission(payload.authorized_scopes).authorized_scopes;
+  const sourceFilters = {
+    ...(payload.since === undefined ? {} : { since: payload.since }),
+    ...(payload.until === undefined ? {} : { until: payload.until }),
+    ...(payload.time_field === undefined ? {} : { time_field: payload.time_field }),
+    ...(payload.dimension_filter === undefined ? {} : { dimension_filter: payload.dimension_filter }),
+    ...(payload.domain_tag_filter === undefined ? {} : { domain_tag_filter: payload.domain_tag_filter })
+  };
   const inReadSnapshot = <T>(fn: () => T): T =>
     runtime.database.connection.inTransaction ? fn() : runtime.database.connection.transaction(fn)();
   const measured = withWorkerActualCost(readers, (instrumented, recordExternalRead) => {
@@ -103,6 +110,7 @@ export function runConditionalFieldWorkerRecall(
           runtime.database,
           {
             workspaceId, asOf: payload.as_of, sourceId: payload.source_id, authorizedScopes,
+            sourceFilters, readSourceRoot: instrumented.sourceRoot,
             delivered: new Set(deliveredSourceEntries.map((entry) => entry.rootId)), shown: shownCount,
             memberInputs: isPassage ? { ...inputs, includeAttribution: true } : inputs
           }
@@ -164,11 +172,7 @@ export function runConditionalFieldWorkerRecall(
       expires_at: payload.expires_at,
       ...(payload.lifetime_now === undefined ? {} : { lifetime_now: payload.lifetime_now }),
       readers: readersWithSurface,
-      ...(payload.since === undefined ? {} : { since: payload.since }),
-      ...(payload.until === undefined ? {} : { until: payload.until }),
-      ...(payload.time_field === undefined ? {} : { time_field: payload.time_field }),
-      ...(payload.dimension_filter === undefined ? {} : { dimension_filter: payload.dimension_filter }),
-      ...(payload.domain_tag_filter === undefined ? {} : { domain_tag_filter: payload.domain_tag_filter }),
+      ...sourceFilters,
       continuation: payload.continuation ?? null,
       cancelled: payload.cancelled === true,
       ...authorizedScopesFromAdmission(payload.authorized_scopes),

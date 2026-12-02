@@ -149,8 +149,10 @@ export * from "./governance/reconciliation/reconciliation-service.js";
 export * from "./recall/recall-service.js";
 export {
   encodeAuthorizedScopesAdmission,
-  authorizedScopesFromAdmission
+  authorizedScopesFromAdmission,
+  sourceObservationRowEligible
 } from "./recall/conditional-field/observers/observation-admission.js";
+export { sourceFactsSatisfyFilters, type OrdinarySourceFilters } from "./recall/conditional-field/query/ordinary-language.js";
 export { reserveSnapshotPinWork } from "./recall/runtime/snapshot-pin-budget.js";
 export * from "./recall/field/field-identity.js";
 export * from "./shared/query-fact-frame-extraction-port.js";

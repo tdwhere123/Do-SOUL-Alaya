@@ -4,9 +4,11 @@ import {
   fieldContractSha256,
   rankFieldSessionNeighbors,
   RecallService,
+  sourceFactsSatisfyFilters,
   type DiscourseAnchorSeed,
   type DiscourseRoundEdge,
-  type DiscourseTurnSignals
+  type DiscourseTurnSignals,
+  type OrdinarySourceFilters
 } from "@do-soul/alaya-core";
 import {
   compareUtcInstants, isRelationValidityActiveAt, sourceIndexTarget, sourceRecallTarget,
@@ -27,6 +29,7 @@ export type StructuralMemberScope = Readonly<{
   asOf: string;
   authorizedScopes?: readonly string[] | null;
   sourceId?: string;
+  sourceFilters?: OrdinarySourceFilters;
 }>;
 
 type NeighborInput = StructuralMemberScope & Readonly<{
@@ -34,6 +37,8 @@ type NeighborInput = StructuralMemberScope & Readonly<{
   exclude: ReadonlySet<string>;
   limit?: number;
 }>;
+
+type StructuralTarget = Readonly<{ source: SourceIndexTarget; eventTime: string | null }>;
 
 /** Propagates session discourse hyperedges under the same bounded read ledger at every hop. */
 export function collectSoftStructuralNeighbors(database: StorageDatabase, input: NeighborInput): readonly SourceIndexTarget[] {
@@ -47,7 +52,7 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
   const edges: DiscourseRoundEdge[] = [];
   const turns = new Map<string, DiscourseTurnSignals>();
   const neighbors: SourceIndexTarget[] = [];
-  const targets = new Map<string, SourceIndexTarget>();
+  const targets = new Map<string, StructuralTarget>();
   const targetCap = input.limit ?? NEIGHBOR_CAP;
   try {
     for (const [anchorRank, anchor] of [...new Set(input.anchors)].slice(0, ANCHOR_CAP).entries()) {
@@ -83,12 +88,21 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     }
+    const exclude = new Set(input.exclude);
+    // A turn can connect the bounded traversal even if it cannot appear in the directory.
+    if (input.sourceFilters !== undefined) {
+      for (const [rootId, target] of targets) {
+        if (sourceFactsSatisfyFilters(input.sourceFilters, {
+          root_kind: "source_record", event_time: target.eventTime
+        }) !== "true") exclude.add(rootId);
+      }
+    }
     const ranked = rankFieldSessionNeighbors({
-      anchors, turns, edges, exclude: input.exclude, limit: targetCap * 2, max_hops: MEMBER_MAX_HOPS, meter: ledger
+      anchors, turns, edges, exclude, limit: targetCap * 2, max_hops: MEMBER_MAX_HOPS, meter: ledger
     });
     for (const candidate of ranked) {
-      const source = targets.get(candidate.root_id);
-      if (source !== undefined) neighbors.push(source);
+      const target = targets.get(candidate.root_id);
+      if (target !== undefined) neighbors.push(target.source);
       if (neighbors.length === targetCap) break;
     }
   } catch (error) {
@@ -102,7 +116,7 @@ function readTurnSignals(
   input: NeighborInput,
   rootId: string,
   cache: Map<string, DiscourseTurnSignals>,
-  targets: Map<string, SourceIndexTarget>,
+  targets: Map<string, StructuralTarget>,
   ledger: SourceSemanticResourceLedger
 ): DiscourseTurnSignals | null {
   const cached = cache.get(rootId);
@@ -125,7 +139,7 @@ function readTurnSignals(
   try { authorizeSourceIndexScope(row.scope_class, source, input.authorizedScopes ?? null); }
   catch { return null; }
 
-  targets.set(rootId, source);
+  targets.set(rootId, { source, eventTime: row.event_time });
   const signals = extractDiscourseTurnSignals(rootId, read.record.source_body, read.bodyBytes, row.speaker);
   cache.set(rootId, signals);
   return signals;
