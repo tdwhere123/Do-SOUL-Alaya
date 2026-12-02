@@ -59,7 +59,7 @@ export function isDistinctiveInCorpus(t: string, stats: CorpusTokenStats): boole
   return stats.n < 4 || (stats.df.get(t) ?? 0) * 2 < stats.n;
 }
 
-export function filterDistinctive(tokens: readonly string[], stats: CorpusTokenStats): string[] {
+function filterDistinctive(tokens: readonly string[], stats: CorpusTokenStats): string[] {
   const uniq = [...new Set(tokens)], kept = uniq.filter((t) => isDistinctiveInCorpus(t, stats));
   return kept.length > 0 || uniq.length === 0 ? kept : [uniq.reduce((a, b) => ((stats.df.get(a) ?? 0) <= (stats.df.get(b) ?? 0) ? a : b))];
 }
