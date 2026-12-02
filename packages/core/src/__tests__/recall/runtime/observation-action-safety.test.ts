@@ -473,29 +473,33 @@ describe("observation action safety invariants", () => {
     // (c2) Gap-action (executeBridgeRecall) as_of cutoff: only obsSeed in observations so while loop genuinely runs executeBridgeRecall
     const reserve2C2 = framingReserve(2);
     bridgeSourceRootCalls.length = 0;
-    const gapAsOfCutoff = runTaskEvidenceObservationLoop({
-      input: {
-        ...asOfBase,
-        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 20, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
-        task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
-      } as unknown as ConditionalFieldRecallRequest,
+    const gapCutoffInput = {
+      ...asOfBase,
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 512, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
+      task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
+    } as const satisfies ConditionalFieldRecallRequest;
+    const gapCutoffArgs = {
+      input: gapCutoffInput,
       initialIndex: cloneIndexWithAsOf("2023-11-01T00:00:00.000Z"),
       cost: new RequestCostLedger(),
       executionReceipt: seedRun.execution_receipt,
       deliveryId: "del-asof-c2-cutoff",
       requestDigest: "req-asof-c2-cutoff"
-    });
+    };
+    expect(() => runTaskEvidenceObservationLoop({ ...gapCutoffArgs, cost: new RequestCostLedger(),
+      input: { ...gapCutoffInput, budget: { ...gapCutoffInput.budget, work_units: reserve2C2 + 20 } }
+    })).toThrow("Recall public envelope framing interrupted");
+    expect(bridgeSourceRootCalls).toEqual([]);
+    const gapAsOfCutoff = runTaskEvidenceObservationLoop(gapCutoffArgs);
     expect(bridgeSourceRootCalls).toEqual(["root-future-bridge"]);
     expect(gapAsOfCutoff.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
 
     bridgeSourceRootCalls.length = 0;
     const gapAsOfPos = runTaskEvidenceObservationLoop({
       input: {
-        ...asOfBase,
+        ...gapCutoffInput,
         as_of: "2023-11-01T00:00:00.000Z",
-        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2C2 + 20, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2C2, min_envelope: 2 },
-        task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
-      } as unknown as ConditionalFieldRecallRequest,
+      },
       initialIndex: cloneIndexWithAsOf("2023-11-01T00:00:00.000Z"),
       cost: new RequestCostLedger(),
       executionReceipt: seedRun.execution_receipt,
@@ -832,10 +836,11 @@ describe("observation action safety invariants", () => {
       source_version: "v1", content_digest: DIG_P, evidence_object_id: null
     });
     const reserve2 = framingReserve(2);
-    const loopRes = runTaskEvidenceObservationLoop({
+    const calls: string[] = [];
+    const fitArgs = {
       input: {
         workspace_id: "ws-safety", query_text: "bridge", authorized_scopes: ["project"],
-        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2 + 7, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2, min_envelope: 2 },
+        budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: reserve2 + 176, memory_bytes: 256_000, page_budget: 2, finalization_reserve: reserve2, min_envelope: 2 },
         delivery_budget: { max_total_tokens: 320, max_encoded_bytes: 32_768 },
         snapshot_id: seedRun.index.snapshot_id, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
         enumeration_policy: "native_query", response_view: "full",
@@ -844,22 +849,29 @@ describe("observation action safety invariants", () => {
             result: null, witness: [], admitted_roots: [target2],
             acquisition_resources: { work: 1, memory_bytes: 64, native_bytes: 64, sql_internal_work: "unknown" }
           }),
-          sourceRoot: (req: { rootId: string }) => ({
-            row: {
+          sourceRoot: (req: { rootId: string }) => {
+            calls.push(req.rootId);
+            return { row: {
               kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
               revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
               content: req.rootId === "root-seed" ? seedText : longTargetText,
               content_start: 0, content_end: req.rootId === "root-seed" ? Buffer.byteLength(seedText, "utf8") : Buffer.byteLength(longTargetText, "utf8"),
               content_complete: true, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
             },
-            unavailable: false, rowsRead: 1, nativeWork: 5, bytesRead: 64
-          })
+            unavailable: false, rowsRead: 1, nativeWork: 5, bytesRead: 64 };
+          }
         },
         task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 2 }
       } as unknown as ConditionalFieldRecallRequest,
       initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
       deliveryId: "del-sol2", requestDigest: "req-sol2"
-    });
+    };
+    expect(() => runTaskEvidenceObservationLoop({ ...fitArgs, cost: new RequestCostLedger(),
+      input: { ...fitArgs.input, budget: { ...fitArgs.input.budget, work_units: reserve2 + 7 } }
+    })).toThrow("Recall public envelope framing interrupted");
+    expect(calls).toEqual([]);
+    const loopRes = runTaskEvidenceObservationLoop(fitArgs);
+    expect(calls).toContain(target2.root_id);
     expect(loopRes.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
     expect(loopRes.execution_receipt.task_delivery_receipt?.selected_roots).toEqual(["root-seed"]);
     expect(loopRes.execution_receipt.task_delivery_receipt?.within_wire_budget).toBe(true);

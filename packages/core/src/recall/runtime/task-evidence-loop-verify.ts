@@ -21,7 +21,7 @@ type VerificationBudget = Readonly<{ work_units: number; memory_bytes: number }>
 
 export function createRecallVerificationMeter(budget: VerificationBudget | undefined, spentWork = 0, retainedBytes = 0): SourceSemanticResourceLedger {
   return new SourceSemanticResourceLedger({
-    work_units: Math.max(0, Math.trunc((budget?.work_units ?? 65_536) - spentWork)),
+    work_units: budget === undefined ? 65_536 : Math.max(0, Math.trunc(budget.work_units - spentWork)),
     memory_bytes: Math.max(0, Math.trunc((budget?.memory_bytes ?? 16_777_216) - retainedBytes))
   });
 }

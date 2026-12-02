@@ -26,7 +26,7 @@ import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execu
 import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, committedRevisionRetentionBytes, discardPreparedIndexState, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
-import { deliveryBudgetOf, framingReserve, pageResourceRefusal } from "./recall-page-fit.js";
+import { deliveryBudgetOf, framingInterruption, framingReserve, pageResourceRefusal } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
@@ -38,7 +38,6 @@ import {
   buildStageTimings,
   buildWireForAssembly,
   clonePoolByRoot,
-  fitsPassageHandlerEnvelope,
   refreshMemberSurface,
   repackWithAcquiredCandidates,
   restorePoolByRoot,
@@ -204,12 +203,12 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     try {
       let rawEval = withRecallVerificationMeter(verifyPool, (meter) =>
         verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert, undefined, meter, resourceVector)));
-      if (baseTask.contract.declared_scope.scope_kind === "frozen_authorized_subset" && manifest !== undefined) {
+      if (baseTask.contract.declared_scope.scope_kind === "frozen_authorized_subset" && manifest !== undefined
+        && rawEval.verified_intervals !== undefined) {
         const nextCert = buildVerifiedContainerScopeCertificate({
           contract: baseTask.contract, manifestStatus: manifest.status, manifestPins: manifest.pins,
           pendingRoundCount: manifest.pendingRoundCount, exposures: rawEval.exposures, observations: baseTask.observations, checkedThroughIso: input.as_of
         });
-        if (updateCert) verifiedCert = nextCert;
         rawEval = withRecallVerificationMeter(verifyPool, (meter) => verifyDecodedDeliveryWithPlan(buildVerifyInput(
           nextCert,
           manifest.status === "verified_complete",
@@ -219,12 +218,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
             work_units_spent: resourceVector.work_units_spent + verifyPool.spentWork
           }
         )));
+        if (updateCert && rawEval.receipt.within_wire_budget) verifiedCert = nextCert;
       }
       let { receipt } = rawEval;
       if (idx !== initialIndex && !wirePreservesPlannedEntries(idx, wire)) {
-        receipt = { ...receipt, within_wire_budget: false };
-      }
-      if (passage !== undefined && receipt.within_wire_budget && !fitsPassageHandlerEnvelope(wire, passage, surface, enrichment, receipt, budget)) {
         receipt = { ...receipt, within_wire_budget: false };
       }
       return { ...rawEval, receipt };
@@ -258,9 +255,14 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     verifiedCert = cp.certificate;
   };
 
+  let initialEval = runEval();
+  if (!initialEval.receipt.within_wire_budget && currentSurface !== undefined) {
+    currentSurface = undefined;
+    initialEval = runEval();
+  }
   const initialCheckpoint = captureCheckpoint();
-  const initialEval = runEval();
   let latestEval = initialEval;
+  let stoppedOnCheckpoint = false;
   if (initialEval.receipt.within_wire_budget) {
     session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, framedReceiptRepriceWork(initialEval.receipt)) };
   }
@@ -298,7 +300,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       currentPreviews = preRepacked.assembled.previews; currentMetadata = preRepacked.assembled.metadata; currentEnrichment = preRepacked.assembled.enrichment;
       const repackedEval = runEval(session.finalization_reserve);
       if (repackedEval.receipt.within_wire_budget) latestEval = repackedEval;
-      else restoreCheckpoint(initialCheckpoint, false);
+      else {
+        restoreCheckpoint(initialCheckpoint, false);
+        stoppedOnCheckpoint = true;
+      }
     }
     session = initializeTaskObservationSession({
       maxObservationSteps: baseTask.max_observation_steps,
@@ -312,7 +317,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   }
   const initialProgress = decodedDeliveryProgress(latestEval);
   const observationAttempts: ObservationDeliveryAttempt[] = [];
-  while (latestEval.plan.execution_status === "action_available") {
+  while (!stoppedOnCheckpoint && latestEval.plan.execution_status === "action_available") {
     const gap = pickNextObservationAction(latestEval.plan, session, latestEval.exposures, latestEval.directory_entries);
     if (gap === undefined) break;
     const actionIdentity = navigationActionIdentity(latestEval.directory_entries, [input.workspace_id])(gap.legal_action);
@@ -382,6 +387,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     if (prevFitsBudget && !latestEval.receipt.within_wire_budget) {
       restoreCheckpoint(stepBackup, true);
       latestEval = stepBackupEval;
+      stoppedOnCheckpoint = true;
       break;
     } else if (repackedAccepted) {
       for (const id of stepOutcome.addedRootIds) acquiredRootIds.add(id);
@@ -395,6 +401,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     if (!latestEval.receipt.within_wire_budget) {
       restoreCheckpoint(initialCheckpoint, false);
       latestEval = initialEval;
+      stoppedOnCheckpoint = true;
     } else {
       const prevRevisionBytes = committedRevisionRetentionBytes(initialIndex);
       const transferred = transferPreparedIndexStateWithRollback(initialIndex, currentIndex);
@@ -419,6 +426,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         transferred.rollback();
         restoreCheckpoint(initialCheckpoint, false);
         latestEval = initialEval;
+        stoppedOnCheckpoint = true;
       } else {
         if (retentionDelta > 0) {
           cost.add("index", { charged_retained_bytes: retentionDelta });
@@ -431,10 +439,6 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         latestEval = trialEval;
       }
     }
-  }
-  if (!latestEval.receipt.within_wire_budget && currentSurface !== undefined) {
-    currentSurface = undefined;
-    latestEval = runEval();
   }
   const settlementMeter = createRecallVerificationMeter(
     input.budget,
@@ -452,25 +456,28 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     const spentWork = input.budget.work_units - remainingRequestWorkUnits(input, cost);
     const meter = createRecallVerificationMeter(input.budget, spentWork, cost.snapshot().retained_bytes_current);
     try {
-      latestEval = { ...latestEval, receipt: repriceFramedReceipt(latestEval.receipt, spentWork, meter) };
+      latestEval = { ...latestEval, receipt: repriceFramedReceipt(latestEval.receipt, spentWork, meter,
+        stoppedOnCheckpoint ? session.steps_taken : undefined) };
       cost.add("payload", { budget_work: meter.spentWork });
       cost.addFieldBudgetWork(meter.spentWork);
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       discardPreparedIndexState(currentIndex);
-      throw pageResourceRefusal({ message: "Recall output budget cannot carry its required public envelope",
-        available_bytes: budget.max_encoded_bytes, required_bytes: latestEval.receipt.resource_vector.wire_bytes });
+      throw framingInterruption(error.constraints?.memory === undefined ? "work" : "memory");
     }
   }
   if (!latestEval.receipt.within_wire_budget) {
     discardPreparedIndexState(currentIndex);
+    if (latestEval.verification_interruption !== undefined) throw framingInterruption(latestEval.verification_interruption);
     throw pageResourceRefusal({
       message: "Recall output budget cannot carry its required public envelope",
       available_bytes: budget.max_encoded_bytes,
       required_bytes: latestEval.receipt.resource_vector.wire_bytes
     });
   }
-  session = settlement.session;
+  const remaining = remainingRequestWorkUnits(input, cost);
+  session = { ...settlement.session, remaining_budget: remaining, total_budget: settlement.session.spent_budget + remaining,
+    ...(stoppedOnCheckpoint ? { resource_limited: true } : {}) };
   attachIndexSurfaces(currentIndex, currentPreviews, currentMetadata, currentEnrichment);
   if (selectionDiagnostics !== undefined) recordSelectionDiagnostics(currentIndex, selectionDiagnostics);
 

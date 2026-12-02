@@ -3,8 +3,6 @@ import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   indexEntryCacheKey,
-  projectPassageRecallResponse,
-  renderPassageRecallText,
   type BoundedActiveConstraintsResult,
   type DeliveryStageTimingsMs,
   type IndexEntry,
@@ -13,9 +11,7 @@ import {
   type ProjectPassageRecallOptions,
   type RecallTaskEvidenceContext,
   type ScopeInventoryPin,
-  type SoulMemorySearchResponseWire,
-  type SoulRecallPassageResponse,
-  type TaskDeliveryReceipt
+  type SoulMemorySearchResponseWire
 } from "@do-soul/alaya-protocol";
 import type { ObserverMemberIndexSurface } from "../conditional-field/observers/observe-ports.js";
 import {
@@ -29,7 +25,6 @@ import {
 } from "../observation/interval-union-pack-selector.js";
 import { hasExplicitEndpointOrder, scalarUtility } from "../observation/pack-score-evaluation.js";
 import { versionedPinKey } from "../observation/physical-interval-coverage.js";
-import { passageEnrichmentRowCharge } from "./passage-match-budget.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation } from "./recall-index-commit.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
@@ -333,39 +328,6 @@ function tryIncrementalRepackFallback(params: Readonly<{
     syncFallbackWork();
   }
   return { extraWork: syncedWork };
-}
-
-/** Verifies rendered passage text and passage enrichment charges fit within the encoded envelope budget. */
-export function fitsPassageHandlerEnvelope(
-  wire: SoulMemorySearchResponseWire,
-  passage: SoulRecallPassageResponse,
-  surface: ObserverMemberIndexSurface | undefined,
-  enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined,
-  receipt: TaskDeliveryReceipt,
-  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>
-): boolean {
-  const envelope = { ...passage, task_delivery_receipt: receipt };
-  if (Buffer.byteLength(renderPassageRecallText(envelope), "utf8") > budget.max_encoded_bytes) return false;
-  if (enrichment !== undefined) {
-    const entries = wire.index?.entries ?? [];
-    for (const [i, entry] of entries.entries()) {
-      const extras = enrichment[indexEntryCacheKey(entry)]?.extra_fragments;
-      if (extras === undefined || extras.length === 0) continue;
-      const item = passage.items[i];
-      if (item?.kind !== "source_passage" || extras.some((extra) => !item.fragments.some((fragment) =>
-        fragment.start_byte === extra.start_byte && fragment.end_byte === extra.end_byte && fragment.text === extra.text))) return false;
-    }
-    const baseUsedRowBytes = wire.results.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
-    const remainingRowBytes = Math.max(0, budget.max_total_tokens - baseUsedRowBytes);
-    const enrichCharge = passageEnrichmentRowCharge({
-      enrichment,
-      jsonBytes: Buffer.byteLength(JSON.stringify(passage), "utf8"),
-      projectBaselineJsonBytes: (addressOnly) =>
-        Buffer.byteLength(JSON.stringify(projectPassageRecallResponse(wire, buildProjectionOpts(addressOnly, surface))), "utf8")
-    });
-    if (enrichCharge > remainingRowBytes) return false;
-  }
-  return true;
 }
 
 function captureOpenAtByPin(
