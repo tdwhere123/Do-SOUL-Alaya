@@ -1,5 +1,6 @@
 import {
   assertRecallProductUpdateCompatibility,
+  CoreError,
   encodeIndexResults, frameEncodedIndex,
   createRecallVerificationMeter,
   verifyFinalRecallDeliveryReceipt,
@@ -213,7 +214,16 @@ export function createRecallHandler(params: Readonly<{
     request: SoulMemorySearchRequest,
     context: RecallUsageToolCallContext
   ) {
-    return await executeRecall(params, request, context);
+    try {
+      return await executeRecall(params, request, context);
+    } catch (error) {
+      if (error instanceof CoreError && error.code === "CONFLICT" &&
+        error.details?.reason === "framing_interrupted" && error.details.outcome === "resource_exhausted" &&
+        (error.details.resource === "framing_work" || error.details.resource === "framing_memory")) {
+        throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its allowance before issuing the page", { cause: error });
+      }
+      throw error;
+    }
   }) as RecallHandler;
 }
 
