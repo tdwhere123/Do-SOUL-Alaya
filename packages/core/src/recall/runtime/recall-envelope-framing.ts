@@ -16,6 +16,7 @@ export class RecallEnvelopeFraming {
 
   get interrupted(): boolean { return this.refused; }
   get measuredBytes(): number { return this.bytes; }
+  get traversalWeight(): number { return this.work; }
   get maxStringBytes(): number { return this.largestString; }
 
   constructor(private readonly meter: SourceSemanticResourceLedger) {}

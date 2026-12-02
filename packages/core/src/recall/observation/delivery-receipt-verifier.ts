@@ -22,7 +22,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
-import { reconcileAttachedReceiptWireBudget, sealDeliveryReceipt } from "./delivery-receipt-framing.js";
+import { frameVerifiedReceipt, sealDeliveryReceipt, type DeliveryReceiptBody } from "./delivery-receipt-framing.js";
 import {
   copyVerifiedUtf8,
   extractOrdinaryWire,
@@ -81,6 +81,7 @@ export type VerifiedDecodedDelivery = Readonly<{
   exposures: readonly SourceExposureDescriptor[];
   directory_entries: readonly DirectoryClueEntry[];
   verified_intervals?: MergedVersionedIntervalMap;
+  verification_interruption?: "work" | "memory";
 }>;
 
 /** Reconstructs delivered bytes strictly from decoded wire surfaces, verifies UTF-8 spans, and mints TaskDeliveryReceipt. */
@@ -108,12 +109,14 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   let reduction!: TaskEvidenceReduction;
   let plan!: ReturnType<typeof planTaskObservations>;
   const exposureDigests: string[] = [];
+  let interruption: VerifiedDecodedDelivery["verification_interruption"];
   let wireBytes = input.envelope === undefined ? input.resource_vector.wire_bytes : 0;
 
   try {
     meter.charge(1 + rawSlotCount, 64 + rawSlotCount * 32, "receipt wire decode");
     extracted = isPassageWire(input.wire)
-      ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, meter, input.companion_projection_options, input.task_evidence.observations)
+      ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, meter, input.companion_projection_options,
+        input.task_evidence.observations, input.resource_vector.max_total_tokens)
       : extractOrdinaryWire(input.wire, input.workspace_id, meter, input.companion_projection_options);
     const byPin = indexFragmentsByPin(extracted.fragments, input.workspace_id, meter);
     partitionObservations(input.task_evidence.observations, byPin, input.workspace_id, meter, recoverableObs, droppedObsIds);
@@ -167,6 +170,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     }
   } catch (err) {
     if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
+    interruption = err.constraints?.memory === undefined ? "work" : "memory";
     reduction = budgetExhaustedReduction(input.task_evidence.contract, input.task_evidence.observations.length - droppedObsIds.length);
     plan = budgetExhaustedPlan(input.task_evidence.session);
     unopenedLabels = [];
@@ -176,28 +180,44 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   const verifyMs = Math.max(0, performance.now() - startedAt);
   const { compile_ms, acquire_ms, observe_ms, select_ms, encode_ms, total_ms } = input.stage_timings_ms;
   const totalMs = Math.max(total_ms, compile_ms + acquire_ms + observe_ms + select_ms + encode_ms + verifyMs);
-  let receipt = buildFinalDeliveryReceipt({
+  const receiptBody = buildDeliveryReceiptBody({
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds,
     unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs, recoverableGuards, exposureDigests,
     verificationWorkUnits: Math.max(0, meter.spentWork - initialSpentWork),
     verificationMemoryBytes: Math.max(0, meter.spentBytes - initialSpentBytes)
   });
-  if (input.envelope !== undefined && extracted.within_budget_rows !== undefined) {
+  let receipt: TaskDeliveryReceipt | undefined;
+  if (extracted.within_budget_rows !== undefined) {
     try {
-      receipt = reconcileAttachedReceiptWireBudget(input.envelope, receipt, input.resource_vector.max_encoded_bytes, meter);
+      receipt = frameVerifiedReceipt(receiptBody, input.envelope, meter);
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
-      const { receipt_digest: _digest, next_actions: _actions, ...body } = receipt;
-      receipt = sealDeliveryReceipt({ ...body, within_wire_budget: false, execution_status: "budget_exhausted",
-        execution_stop_reason: "budget_exhausted",
-        certificate_assumptions: [...new Set([...receipt.certificate_assumptions, "verification_budget_exhausted"])],
-        resource_vector: { ...body.resource_vector, work_units_spent: input.resource_vector.work_units_spent + meter.spentWork - initialSpentWork,
-          memory_bytes_spent: input.resource_vector.memory_bytes_spent + meter.spentBytes - initialSpentBytes } });
+      interruption = error.constraints?.memory === undefined ? "work" : "memory";
       plan = budgetExhaustedPlan(input.task_evidence.session);
     }
   }
+  receipt ??= verificationRefusal(receiptBody,
+    input.task_evidence.observations.length - droppedObsIds.length,
+    input.resource_vector.work_units_spent + meter.spentWork - initialSpentWork,
+    input.resource_vector.memory_bytes_spent + meter.spentBytes - initialSpentBytes);
   return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries,
+    ...(interruption === undefined ? {} : { verification_interruption: interruption }),
     ...(verifiedIntervals === undefined ? {} : { verified_intervals: verifiedIntervals }) };
+}
+
+function verificationRefusal(body: DeliveryReceiptBody, maxPossible: number, spentWork: number, spentBytes: number): TaskDeliveryReceipt {
+  const {
+    anytime_bounds: _anytime, evidence_synthesis: _synthesis, next_actions: _actions,
+    rejected_observation_proposals: _rejected, operand_pins: _operands, edge_pins: _edges,
+    guard_conditions: _guards, unresolved_residuals: _gaps, scope_inventory_pins: _pins, ...summary
+  } = body;
+  // Only fixed metadata and identifiers already paid for during evidence partition survive refusal.
+  return sealDeliveryReceipt({ ...summary, within_wire_budget: false, selected_roots: [], unopened_directory_labels: [],
+    execution_status: "budget_exhausted", execution_stop_reason: "budget_exhausted", semantic_status: "partial_with_bounds",
+    has_informative_bound: false, scope_status: "open", observed_count_bounds: { min: 0, max: maxPossible, bound_status: "clique_lower_bound" },
+    task_answer_bounds: { min: 0, max: "unbounded" }, certificate_assumptions: ["scope_status:open", "verification_budget_exhausted"],
+    resource_vector: { ...summary.resource_vector, work_units_spent: spentWork, memory_bytes_spent: spentBytes }
+  });
 }
 
 function emptyExtractedFallback(
@@ -277,7 +297,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
   return { reduction, plan };
 }
 
-function buildFinalDeliveryReceipt(args: Readonly<{
+function buildDeliveryReceiptBody(args: Readonly<{
   input: VerifyDecodedDeliveryEvidenceInput; extracted: ExtractedWireDelivery;
   recoverableObs: readonly GroundedObservation[]; recoverableEq: readonly GroundedEqualityEdge[];
   recoverableDiff: readonly GroundedDifferenceEdge[]; recoverableGuards: readonly GuardConstraint[]; droppedObsIds: readonly string[];
@@ -286,13 +306,13 @@ function buildFinalDeliveryReceipt(args: Readonly<{
   plan: ReturnType<typeof planTaskObservations>; wireBytes: number | undefined; intervalUnionBytes: number; verifyMs: number; totalMs: number;
   exposureDigests: string[];
   verificationWorkUnits: number; verificationMemoryBytes: number;
-}>): TaskDeliveryReceipt {
+}>): DeliveryReceiptBody {
   const {
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards, droppedObsIds,
     unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs,
     verificationWorkUnits, verificationMemoryBytes, exposureDigests
   } = args;
-  const receiptBody = {
+  return {
     schema_version: 1 as const,
     workspace_id: input.workspace_id,
     request_digest: input.request_digest,
@@ -307,7 +327,7 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     within_wire_budget: wireBytes !== undefined && wireBytes <= input.resource_vector.max_encoded_bytes && extracted.within_budget_rows === true,
     exposure_digests: exposureDigests,
     candidate_count: input.candidate_count,
-    selected_roots: [...input.selected_roots],
+    selected_roots: input.selected_roots,
     ...(input.anytime_bounds === undefined ? {} : { anytime_bounds: input.anytime_bounds }),
     recoverable_observation_ids: recoverableObs.map((o) => o.observation_id).sort(),
     ...(input.task_evidence.rejected_observation_proposals === undefined ? {} : {
@@ -359,7 +379,6 @@ function buildFinalDeliveryReceipt(args: Readonly<{
       memory_bytes_spent: input.resource_vector.memory_bytes_spent + verificationMemoryBytes
     }
   };
-  return sealDeliveryReceipt(receiptBody);
 }
 
 function indexFragmentsByPin(
