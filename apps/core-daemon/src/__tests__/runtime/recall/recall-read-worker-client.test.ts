@@ -665,7 +665,7 @@ describe("RecallReadWorkerClient", () => {
             }
           };
           const out = await client.conditionalFieldPort.withPreparedExecution!(
-            baseReq as unknown as Parameters<NonNullable<typeof client.conditionalFieldPort.withPreparedExecution>>[0],
+            baseReq,
             async (captured) => await withRecallReadSnapshot(client.readSnapshot, async () =>
               await client.conditionalFieldPort.recall(captured)
             )
@@ -677,7 +677,8 @@ describe("RecallReadWorkerClient", () => {
           expect(out.execution_receipt?.task_delivery_receipt?.resource_vector.open_actions_taken).toBeGreaterThanOrEqual(1);
           expect(fixture.repository instanceof SqliteSourceIndexRepository).toBe(true);
 
-          // P2: Sub-threshold or borderline request budget (work_units - finalization_reserve < 65_536 + 4_096) skips bridge prepareSourceQuery calls before snapshot start.
+          // Both budgets are below bridge-vector admission. The field spends its
+          // allowance on the index, leaving the control page without a verified receipt.
           const subThresholdQueries: string[] = [];
           const subClient = createRecallReadWorkerClient({
             databaseFilename: fixture.filename,
@@ -690,24 +691,20 @@ describe("RecallReadWorkerClient", () => {
           })!;
           try {
             await subClient.ready();
-            await subClient.conditionalFieldPort.withPreparedExecution!(
-              {
-                ...baseReq,
-                budget: { ...baseReq.budget, work_units: 60_000 }
-              } as unknown as Parameters<NonNullable<typeof subClient.conditionalFieldPort.withPreparedExecution>>[0],
-              async (captured) => await withRecallReadSnapshot(subClient.readSnapshot, async () =>
-                await subClient.conditionalFieldPort.recall(captured)
-              )
-            );
-            await subClient.conditionalFieldPort.withPreparedExecution!(
-              {
-                ...baseReq,
-                budget: { ...baseReq.budget, work_units: 65_536 }
-              } as unknown as Parameters<NonNullable<typeof subClient.conditionalFieldPort.withPreparedExecution>>[0],
-              async (captured) => await withRecallReadSnapshot(subClient.readSnapshot, async () =>
-                await subClient.conditionalFieldPort.recall(captured)
-              )
-            );
+            for (const work_units of [60_000, 65_536]) {
+              const request = { ...baseReq, budget: { ...baseReq.budget, work_units } };
+              const port = subClient.conditionalFieldPort;
+              await expect(port.withPreparedExecution!(
+                request,
+                captured => withRecallReadSnapshot(subClient.readSnapshot, () => port.recall(captured))
+              )).rejects.toMatchObject({ details: {
+                outcome: "resource_exhausted", resource: "framing_work", reason: "framing_interrupted",
+                execution_receipt: { actual: {
+                  request_work_units_spent: expect.any(Number),
+                  phases: { acquire: { budget_work: expect.any(Number) }, index: { budget_work: expect.any(Number) } }
+                } }
+              } });
+            }
             expect(subThresholdQueries).toEqual(["initial seed", "initial seed"]);
           } finally {
             await subClient.close();
@@ -730,7 +727,7 @@ describe("RecallReadWorkerClient", () => {
           try {
             await apiClient.ready();
             const sumOut = await apiClient.conditionalFieldPort.withPreparedExecution!(
-              baseReq as unknown as Parameters<NonNullable<typeof apiClient.conditionalFieldPort.withPreparedExecution>>[0],
+              baseReq,
               async (captured) => await withRecallReadSnapshot(apiClient.readSnapshot, async () =>
                 await apiClient.conditionalFieldPort.recall(captured)
               )
@@ -759,7 +756,7 @@ describe("RecallReadWorkerClient", () => {
           try {
             await nullClient.ready();
             const nullOut = await nullClient.conditionalFieldPort.withPreparedExecution!(
-              baseReq as unknown as Parameters<NonNullable<typeof nullClient.conditionalFieldPort.withPreparedExecution>>[0],
+              baseReq,
               async (captured) => await withRecallReadSnapshot(nullClient.readSnapshot, async () =>
                 await nullClient.conditionalFieldPort.recall(captured)
               )
