@@ -161,12 +161,10 @@ function reduceExtensiveGroup(
   });
   const bounds = measureWorldBounds(operands, identity, meter);
   if (bounds === null) return null;
-  const { min, max, coalesced } = bounds;
+  const [min, max] = bounds;
   const deduped = groups.length < terms.length;
   const { unit, state_key } = terms[0]!.measure;
-  // Preserve the witnessed positive batch subtotal under possible count containment.
-  const batchOnlyAmbiguity = !coalesced && amounts.every(([lo, hi]) => lo === hi && lo >= 0);
-  const total = min === max || batchOnlyAmbiguity ? min : null;
+  const total = min === max ? min : null;
   return {
     unit, ...(state_key === undefined ? {} : { state_key }), total, lower_bound: min, upper_bound: max,
     terms: groups.map(([term]) => {
@@ -187,7 +185,7 @@ type Operand = Readonly<{ ids: readonly string[]; amounts: AmountRange; optional
  */
 function measureWorldBounds(
   operands: readonly Operand[], identity: ExtensiveIdentity, meter: SourceSemanticResourceLedger
-): Readonly<{ min: number; max: number; coalesced: boolean }> | null {
+): AmountRange | null {
   const { mustEqual, mustDiffer, mayEqual, mayDiffer, guardModel } = identity;
   const mustPairs: Pair[] = mustEqual.map(edgePair);
   for (const { ids } of operands) {
@@ -214,16 +212,14 @@ function measureWorldBounds(
   // Keep components that can change a measured partition or invalidate a world.
   // A difference in another component can still constrain a shared guard.
   const choices = possible.filter(({ pair: [a] }) => relevant.has(connected.find(a)));
-  let lower = Infinity, upper = -Infinity, coalesced = false;
+  let lower = Infinity, upper = -Infinity;
   const evaluate = (active: readonly Pair[], feasible: (conflicts: readonly GuardedPair[]) => boolean): void => {
     meter.charge(1 + active.length + constraints.length + operands.length,
       32 * (active.length + operands.length), "extensive world evaluation");
     const world = buildPairUnionFind(roots, active, meter);
     const conflicts = constraints.filter(({ pair: [a, b] }) => world.find(a) === world.find(b));
     if (!feasible(conflicts)) return;
-    const partition = roots.map(world.find);
-    coalesced ||= new Set(partition).size < roots.length;
-    const [min, max] = measurePartition(operands, partition);
+    const [min, max] = measurePartition(operands, roots.map(world.find));
     lower = Math.min(lower, min);
     upper = Math.max(upper, max);
   };
@@ -238,7 +234,7 @@ function measureWorldBounds(
   } else {
     visitMeasureSubgraphs(choices, guardModel, meter, evaluate);
   }
-  return Number.isFinite(lower) && Number.isFinite(upper) ? { min: lower, max: upper, coalesced } : null;
+  return Number.isFinite(lower) && Number.isFinite(upper) ? [lower, upper] : null;
 }
 
 function edgePair(edge: GroundedEqualityEdge | GroundedDifferenceEdge): Pair {
