@@ -29,7 +29,8 @@ import { CoreError } from "../../shared/errors.js";
 import { sourceFactKey } from "../conditional-field/engine/binding-environment.js";
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
-import { verifyDecodedDeliveryEvidence } from "../observation/delivery-receipt-verifier.js";
+import { verifyDecodedDeliveryEvidence, verifyDecodedDeliveryWithPlan } from "../observation/delivery-receipt-verifier.js";
+import type { NavigationGainProof } from "../observation/task-navigation-settlement.js";
 import { mergeVersionedPhysicalIntervals, versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds, initializeTaskObservationSession } from "../observation/task-observation-loop.js";
 import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
@@ -339,6 +340,8 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   programKind: string;
   verifiedScopeCertificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
   verifiedSession?: RecallTaskEvidenceContext["session"];
+  verifiedNavigationGains?: NavigationGainProof;
+  captureVerifiedSession?: (session: RecallTaskEvidenceContext["session"]) => void;
 }>): TaskDeliveryReceipt | undefined {
   const { input, index, previews, metadata, governance, memberIndex, actual } = params;
   if (input.task_evidence === undefined) return undefined;
@@ -387,7 +390,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   const fallbackPhaseWork = actual === undefined ? 0 : Object.values(actual.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
   const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
   const pool = params.verificationMeter ?? createRecallVerificationMeter(input.budget, workUnitsSpent, actual?.retained_bytes_current);
-  return withRecallVerificationMeter(pool, (meter) => verifyDecodedDeliveryEvidence({
+  const verified = withRecallVerificationMeter(pool, (meter) => verifyDecodedDeliveryWithPlan({
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire }),
     companion_projection_options: projectionOpts,
@@ -396,6 +399,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
     ...(sel?.anytime_bounds === undefined ? {} : { anytime_bounds: sel.anytime_bounds }),
     candidate_count: sel?.candidate_count ?? index.entries.length, selected_roots: sel?.selected_roots ?? sourceRoots,
     task_evidence: effectiveTaskEvidence, stage_timings_ms: stageTimingsMs,
+    navigation_gain_proof: params.verifiedNavigationGains,
     ...(params.verifiedScopeCertificate?.status === "exhausted_under_contract"
       && params.verifiedScopeCertificate.closure_basis === "complete_authorized_inventory"
       ? { container_manifest_verified: true }
@@ -411,6 +415,8 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       garden_enqueue: 0, open_actions_taken: effectiveTaskEvidence.session?.steps_taken ?? 0
     }
   }));
+  if (verified.receipt.within_wire_budget) params.captureVerifiedSession?.(verified.verified_session);
+  return verified.receipt;
 }
 
 function candidatePayloadBytes(info: Pick<CandidatePayloadInfo, "preview" | "metadata">): number {

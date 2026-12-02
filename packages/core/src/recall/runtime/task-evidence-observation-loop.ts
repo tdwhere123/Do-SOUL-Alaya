@@ -436,6 +436,18 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     currentSurface = undefined;
     latestEval = runEval();
   }
+  const settlementMeter = createRecallVerificationMeter(
+    input.budget,
+    input.budget.work_units - remainingRequestWorkUnits(input, cost) + framedReceiptRepriceWork(latestEval.receipt),
+    cost.snapshot().retained_bytes_current
+  );
+  const settlement = settleFinalObservationDelivery(
+    session, initialProgress, observationAttempts, decodedDeliveryProgress(latestEval), settlementMeter
+  );
+  if (settlementMeter.spentWork > 0) {
+    cost.add("payload", { budget_work: settlementMeter.spentWork });
+    cost.addFieldBudgetWork(settlementMeter.spentWork);
+  }
   if (latestEval.receipt.within_wire_budget) {
     const spentWork = input.budget.work_units - remainingRequestWorkUnits(input, cost);
     const meter = createRecallVerificationMeter(input.budget, spentWork, cost.snapshot().retained_bytes_current);
@@ -458,7 +470,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       required_bytes: latestEval.receipt.resource_vector.wire_bytes
     });
   }
-  session = settleFinalObservationDelivery(session, initialProgress, observationAttempts, decodedDeliveryProgress(latestEval));
+  session = settlement.session;
   attachIndexSurfaces(currentIndex, currentPreviews, currentMetadata, currentEnrichment);
   if (selectionDiagnostics !== undefined) recordSelectionDiagnostics(currentIndex, selectionDiagnostics);
 
@@ -469,6 +481,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       actual: cost.snapshot(),
       ...(verifiedCert === undefined ? {} : { verified_scope_certificate: verifiedCert }),
       verified_session: session,
+      ...(settlement.proof.length === 0 ? {} : { verified_navigation_gains: settlement.proof }),
       task_delivery_receipt: latestEval.receipt
     },
     ...(currentSurface === undefined ? {} : { surface: currentSurface })

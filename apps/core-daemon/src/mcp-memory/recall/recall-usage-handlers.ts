@@ -312,6 +312,7 @@ async function executeRecall(
       priorReceipt: mergedPriorReceipt,
       verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
       verifiedSession: recallResult.execution_receipt?.verified_session,
+      verifiedNavigationGains: recallResult.execution_receipt?.verified_navigation_gains,
       maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
       maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
       pageBudget: request.max_results,

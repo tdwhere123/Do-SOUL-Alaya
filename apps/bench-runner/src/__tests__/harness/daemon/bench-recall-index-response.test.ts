@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ASSOCIATION_DOMAIN_ID,
+  CallerTaskEvidenceRequestSchema,
   HARD_IDENTITY_TRANSFER_ID,
   HARD_IDENTITY_TRANSFER_VERSION,
   IDENTITY_NORMALIZATION_ID,
@@ -8,8 +9,10 @@ import {
   RecallCandidateSchema,
   unavailableSourceQueryPreparation
 } from "@do-soul/alaya-protocol";
-import { runConditionalFieldRecallWithReceipt } from "@do-soul/alaya-core";
-import { encodeIndexResults, frameEncodedIndex } from "@do-soul/alaya-core";
+import {
+  advanceTaskObservationSession, bindCallerTaskEvidence, createTaskObservationSession, encodeIndexResults,
+  encodeRecallPageResponse, frameEncodedIndex, runConditionalFieldRecallWithReceipt, verifyDecodedDeliveryEvidence
+} from "@do-soul/alaya-core";
 import { buildBenchDiagnosticRecallPolicy } from "../../../harness/daemon/daemon-support.js";
 import {
   buildBenchRecallResponse,
@@ -86,6 +89,34 @@ describe("bench conditional field index response", () => {
     expect(response.garden_enqueue).toBe(0);
     expect(response.request_budget).toEqual(budget);
     expect(response).not.toHaveProperty("strategy_mix");
+  });
+
+  it("revalidates the bench session against its delivered bytes and omits private gain provenance", () => {
+    const base = fixture();
+    const rows = encodeBenchRecallResults(base, policy);
+    const callerTask = CallerTaskEvidenceRequestSchema.parse({ mode: "produce_only", contract: { objective: { kind: "open_qa" } } });
+    const wire = encodeRecallPageResponse({ delivery_id: "delivery", results: rows,
+      index: frameEncodedIndex(base.index, rows), active_constraints: [], active_constraints_count: null,
+      active_constraints_completeness: "incomplete", degradation_reason: null });
+    const session = advanceTaskObservationSession(createTaskObservationSession({ total_budget: 20, max_steps: 4 }), {
+      action_key: "tail", cost: 3, outcome: "observed", newly_covered_bytes: 5, newly_admitted_count: 0
+    });
+    const receipt = verifyDecodedDeliveryEvidence({
+      wire, workspace_id: "workspace", request_digest: "navigation", snapshot_id: base.index.snapshot_id, program_kind: "native_query",
+      selector_mode: "produce_only", candidate_count: 2, selected_roots: [], task_evidence: bindCallerTaskEvidence(callerTask),
+      stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+      resource_vector: { max_encoded_bytes: 100_000, max_total_tokens: 4_096, max_total_tokens_unit: "utf8_bytes",
+        page_budget: 2, work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: 0, provider_calls: 0,
+        garden_enqueue: 0, open_actions_taken: 1 }
+    });
+    const result: Result = { ...base, execution_receipt: { ...base.execution_receipt!, task_delivery_receipt: receipt,
+      verified_session: session, verified_navigation_gains: [{ action_key: "tail", observation_ids: [],
+        intervals: [{ pin_key: JSON.stringify(["workspace", "removed-source", "1", "digest"]), ranges: [{ start_byte: 10, end_byte: 15 }] }] }] } };
+    const response = buildBenchRecallResponse("delivery", rows, result, budget, callerTask);
+    expect(response.execution_receipt).not.toHaveProperty("verified_navigation_gains");
+    expect(response.execution_receipt.verified_session).toMatchObject({
+      settled_action_keys: [], delivered_action_gains: [], attempted_action_keys: ["tail"], spent_budget: 3
+    });
   });
 
   it("keeps the raw logical index when the payload budget truncates encoding", () => {

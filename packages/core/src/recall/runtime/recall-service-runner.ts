@@ -218,10 +218,12 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
             );
             if (settled !== undefined && executionReceipt !== undefined) {
               const verifiedTaskReceipt = executionReceipt.task_delivery_receipt;
+              const verifiedSession = executionReceipt.verified_session;
               Object.assign(
                 executionReceipt,
                 settled,
-                verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt }
+                verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt },
+                verifiedSession === undefined ? {} : { verified_session: verifiedSession }
               );
             }
           };
@@ -261,6 +263,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
     const priorVerificationWork = Math.max(executionReceipt?.task_delivery_receipt?.resource_vector.work_units_spent ?? 0,
       Object.values(actual?.phases ?? {}).reduce((sum, phase) => sum + (phase?.budget_work ?? 0), 0));
     const verificationMeter = createRecallVerificationMeter(governedRequest.budget, priorVerificationWork, actual?.retained_bytes_current);
+    let finalVerifiedSession = executionReceipt?.verified_session;
     const buildFinalTaskReceipt = (deliveryId: string | undefined, dir: typeof memberIndex) =>
       buildTaskDeliveryReceiptForExecution({
         input: governedRequest, index: encoded.index, selectionIndex: index, priorReceipt: executionReceipt?.task_delivery_receipt,
@@ -270,7 +273,9 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         requestDigest: executionReceipt?.task_delivery_receipt?.request_digest ?? recallDeliveryIdentity(governedRequest).request_digest,
         programKind: governedRequest.enumeration_policy ?? "native_query",
         ...(executionReceipt?.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: executionReceipt.verified_scope_certificate }),
-        ...(executionReceipt?.verified_session === undefined ? {} : { verifiedSession: executionReceipt.verified_session })
+        ...(executionReceipt?.verified_session === undefined ? {} : { verifiedSession: executionReceipt.verified_session }),
+        verifiedNavigationGains: executionReceipt?.verified_navigation_gains,
+        captureVerifiedSession: (session) => { finalVerifiedSession = session; }
       });
     let finalTaskReceipt = executionReceipt?.task_delivery_receipt;
     if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
@@ -293,7 +298,8 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
           required_bytes: finalTaskReceipt.resource_vector.wire_bytes
         });
       }
-      Object.assign(executionReceipt, { task_delivery_receipt: finalTaskReceipt });
+      Object.assign(executionReceipt, { task_delivery_receipt: finalTaskReceipt },
+        finalVerifiedSession === undefined ? {} : { verified_session: finalVerifiedSession });
     }
     if (!params.defer_delivery) await acknowledge(encoded.index, previews);
     const issuedDeliveryId = settledDeliveryId ?? issuedDeliveryIdOf(index);

@@ -10,6 +10,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { ContainerInventoryManifest } from "../conditional-field/observers/observe-ports.js";
 import { verifyDecodedDeliveryWithPlan } from "../observation/delivery-receipt-verifier.js";
+import { revalidateObservationDelivery, type NavigationGainProof } from "../observation/task-navigation-settlement.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
 import { availableLoopWork, remainingLoopMemoryBytes } from "./task-pinned-hydration.js";
@@ -44,6 +45,8 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
     & Partial<Pick<TaskDeliveryReceipt, "anytime_bounds" | "stage_timings_ms" | "resource_vector">>;
   verifiedScopeCertificate?: ScopeCertificate;
   verifiedSession?: TaskObservationSession;
+  verifiedNavigationGains?: NavigationGainProof;
+  captureVerifiedSession?: (session: TaskObservationSession | undefined) => void;
   maxEncodedBytes: number;
   maxTotalTokens: number;
   pageBudget: number;
@@ -56,7 +59,7 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
   const isPassage = "response_view" in payload && payload.response_view === "passage";
   const priorWork = priorReceipt?.resource_vector?.work_units_spent ?? 0;
   const pool = params.meter ?? createRecallVerificationMeter(params.requestedBudget, priorWork, params.retainedMemoryBytes);
-  return withRecallVerificationMeter(pool, (meter) => verifyDecodedDeliveryWithPlan({
+  const verified = withRecallVerificationMeter(pool, (meter) => verifyDecodedDeliveryWithPlan({
     wire: isPassage ? payload : companionWire,
     ...(isPassage ? { companion_wire: companionWire } : {}),
     companion_projection_options: params.companionProjectionOptions,
@@ -73,6 +76,7 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
       ...(params.verifiedScopeCertificate === undefined ? {} : { scope_certificate: params.verifiedScopeCertificate }),
       ...(params.verifiedSession === undefined ? {} : { session: params.verifiedSession })
     },
+    navigation_gain_proof: params.verifiedNavigationGains,
     ...(params.verifiedScopeCertificate?.status === "exhausted_under_contract"
       && params.verifiedScopeCertificate.closure_basis === "complete_authorized_inventory"
       ? { container_manifest_verified: true }
@@ -94,7 +98,10 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
       garden_enqueue: 0,
       open_actions_taken: params.verifiedSession?.steps_taken ?? priorReceipt?.resource_vector?.open_actions_taken ?? 0
     }
-  }).receipt);
+  }));
+  params.captureVerifiedSession?.(verified.receipt.within_wire_budget
+    ? verified.verified_session : revalidateObservationDelivery(verified.verified_session, undefined));
+  return verified.receipt;
 }
 
 export function queryContainerManifest(

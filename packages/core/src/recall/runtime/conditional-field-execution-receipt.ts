@@ -22,6 +22,7 @@ export interface ConditionalFieldExecutionReceipt {
   readonly task_delivery_receipt?: import("@do-soul/alaya-protocol").TaskDeliveryReceipt;
   readonly verified_scope_certificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
   readonly verified_session?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext["session"];
+  readonly verified_navigation_gains?: import("../observation/task-navigation-settlement.js").NavigationGainProof;
 }
 
 /** Preserve the incurred request receipt through the existing refusal boundary.

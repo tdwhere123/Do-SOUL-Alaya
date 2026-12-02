@@ -43,9 +43,10 @@ export function sampleBenchHandleRss(): Readonly<{
 
 function receiptWithHandleRss(receipt: unknown): unknown {
   if (receipt === null || typeof receipt !== "object") return receipt;
-  const row = receipt as Record<string, unknown>;
+  // Strip the verifier's internal provenance before validating the bench receipt.
+  const { verified_navigation_gains: _privateProof, ...row } = receipt as Record<string, unknown>;
   if (typeof row.rss_bytes === "number" && row.rss_sampling_method === BENCH_RSS_SAMPLING_METHOD) {
-    return receipt;
+    return row;
   }
   const sample = sampleBenchHandleRss();
   return {
@@ -130,6 +131,7 @@ export function buildBenchRecallResponse(
     ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
   };
   let verifiedTaskReceipt = taskReceipt;
+  let verifiedSession = receipt?.verified_session;
   if (taskReceipt !== undefined && receipt !== undefined) {
     if (taskReceipt.delivery_id !== deliveryId) {
       throw new AlayaError("CONFLICT", `bench recall delivery_id (${deliveryId}) contradicts task_delivery_receipt (${taskReceipt.delivery_id})`);
@@ -160,6 +162,8 @@ export function buildBenchRecallResponse(
       priorReceipt: taskReceipt,
       ...(receipt.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: receipt.verified_scope_certificate }),
       ...(receipt.verified_session === undefined ? {} : { verifiedSession: receipt.verified_session }),
+      verifiedNavigationGains: receipt.verified_navigation_gains,
+      captureVerifiedSession: (session) => { verifiedSession = session; },
       meter: verificationMeter,
       maxEncodedBytes,
       maxTotalTokens,
@@ -175,7 +179,8 @@ export function buildBenchRecallResponse(
   const parsedExecutionReceipt = ConditionalFieldExecutionReceiptSchema.parse(
     receiptWithHandleRss(verifiedTaskReceipt === undefined || recallResult.execution_receipt === undefined
       ? recallResult.execution_receipt
-      : { ...recallResult.execution_receipt, task_delivery_receipt: verifiedTaskReceipt })
+      : { ...recallResult.execution_receipt, task_delivery_receipt: verifiedTaskReceipt,
+        ...(verifiedSession === undefined ? {} : { verified_session: verifiedSession }) })
   );
   return {
     ...parsed,

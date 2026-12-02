@@ -43,6 +43,7 @@ import {
   planTaskObservations,
   type DirectoryClueEntry
 } from "./task-gap-operator.js";
+import { revalidateObservationDelivery, type NavigationGainProof } from "./task-navigation-settlement.js";
 
 /** Commits a delivered exposure's versioned coordinates and exact UTF-8 text to its receipt. */
 export function deliveryExposureDigest(
@@ -65,6 +66,7 @@ export type VerifyDecodedDeliveryEvidenceInput = Readonly<{
   candidate_count: number;
   selected_roots: readonly string[];
   task_evidence: RecallTaskEvidenceContext;
+  navigation_gain_proof?: NavigationGainProof;
   stage_timings_ms: DeliveryStageTimingsMs;
   resource_vector: Omit<DeliveryResourceVector, "wire_bytes" | "delivered_slot_count" | "interval_union_bytes"> &
     Partial<Pick<DeliveryResourceVector, "wire_bytes" | "delivered_slot_count" | "interval_union_bytes">>;
@@ -81,6 +83,7 @@ export type VerifiedDecodedDelivery = Readonly<{
   exposures: readonly SourceExposureDescriptor[];
   directory_entries: readonly DirectoryClueEntry[];
   verified_intervals?: MergedVersionedIntervalMap;
+  verified_session?: RecallTaskEvidenceContext["session"];
 }>;
 
 /** Reconstructs delivered bytes strictly from decoded wire surfaces, verifies UTF-8 spans, and mints TaskDeliveryReceipt. */
@@ -105,6 +108,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   let unopenedLabels: string[] = [];
   let intervalUnionBytes = input.resource_vector.interval_union_bytes ?? 0;
   let verifiedIntervals: MergedVersionedIntervalMap | undefined;
+  let verifiedSession = input.task_evidence.session;
   let reduction!: TaskEvidenceReduction;
   let plan!: ReturnType<typeof planTaskObservations>;
   const exposureDigests: string[] = [];
@@ -129,6 +133,13 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
       start_byte: f.start_byte, end_byte: f.end_byte
     }));
     const unpinnedPublic = extracted.unpinned_public_passage === true;
+    if (input.resource_vector.interval_union_bytes === undefined || !extracted.disclosure_invalid) {
+      meter.charge(1 + deliveredIntervals.length, 32, "receipt interval union");
+      const intervals = mergeVersionedPhysicalIntervals(deliveredIntervals, input.workspace_id);
+      if (!extracted.disclosure_invalid && !unpinnedPublic) verifiedIntervals = intervals;
+      if (input.resource_vector.interval_union_bytes === undefined) intervalUnionBytes = computeMergedByteLength(intervals);
+    }
+    verifiedSession = revalidateObservationDelivery(verifiedSession, input.navigation_gain_proof, verifiedIntervals, obsIdSet, meter);
     const forcedOpen = extracted.disclosure_invalid
       ? { status: "open" as const, reason: extracted.disclosure_error ?? "disclosure_decode_failed" }
       : unpinnedPublic ? { status: "open" as const, reason: "public_passage_without_source_target" } : undefined;
@@ -145,17 +156,11 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     ({ reduction, plan } = reduceAndPlanWithMeter({
       input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
       droppedObsIds, droppedEq: eqPart.droppedCount, droppedDiff: diffPart.droppedCount, droppedGuards: guardPart.droppedCount,
-      deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
+      deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter, verifiedSession
     }));
     meter.charge(1 + extracted.directory_entries.length, 32, "receipt directory scan");
     const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
     unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
-    if (input.resource_vector.interval_union_bytes === undefined || !extracted.disclosure_invalid) {
-      meter.charge(1 + deliveredIntervals.length, 32, "receipt interval union");
-      const intervals = mergeVersionedPhysicalIntervals(deliveredIntervals, input.workspace_id);
-      if (!extracted.disclosure_invalid && !unpinnedPublic) verifiedIntervals = intervals;
-      if (input.resource_vector.interval_union_bytes === undefined) intervalUnionBytes = computeMergedByteLength(intervals);
-    }
     wireBytes ??= new RecallEnvelopeFraming(meter).measure(input.wire);
     const digestFraming = new RecallEnvelopeFraming(meter);
     for (const exposure of extracted.exposures) {
@@ -168,7 +173,8 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   } catch (err) {
     if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
     reduction = budgetExhaustedReduction(input.task_evidence.contract, input.task_evidence.observations.length - droppedObsIds.length);
-    plan = budgetExhaustedPlan(input.task_evidence.session);
+    verifiedSession = revalidateObservationDelivery(verifiedSession, undefined);
+    plan = budgetExhaustedPlan(verifiedSession);
     unopenedLabels = [];
     intervalUnionBytes = input.resource_vector.interval_union_bytes ?? 0;
   }
@@ -193,11 +199,13 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
         certificate_assumptions: [...new Set([...receipt.certificate_assumptions, "verification_budget_exhausted"])],
         resource_vector: { ...body.resource_vector, work_units_spent: input.resource_vector.work_units_spent + meter.spentWork - initialSpentWork,
           memory_bytes_spent: input.resource_vector.memory_bytes_spent + meter.spentBytes - initialSpentBytes } });
-      plan = budgetExhaustedPlan(input.task_evidence.session);
+      verifiedSession = revalidateObservationDelivery(verifiedSession, undefined);
+      plan = budgetExhaustedPlan(verifiedSession);
     }
   }
   return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries,
-    ...(verifiedIntervals === undefined ? {} : { verified_intervals: verifiedIntervals }) };
+    ...(verifiedIntervals === undefined ? {} : { verified_intervals: verifiedIntervals }),
+    ...(verifiedSession === undefined ? {} : { verified_session: verifiedSession }) };
 }
 
 function emptyExtractedFallback(
@@ -241,10 +249,11 @@ function reduceAndPlanWithMeter(args: Readonly<{
   deliveredIntervals: readonly PhysicalByteInterval[];
   effectiveCert: RecallTaskEvidenceContext["scope_certificate"]; certExposures: readonly SourceExposureDescriptor[];
   hasInvalidation: boolean; unpinnedPublic: boolean; meter: SourceSemanticResourceLedger;
+  verifiedSession?: RecallTaskEvidenceContext["session"];
 }>): Readonly<{ reduction: TaskEvidenceReduction; plan: ReturnType<typeof planTaskObservations> }> {
   const {
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
-    droppedObsIds, deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
+    droppedObsIds, deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter, verifiedSession
   } = args;
   let reduction = reduceTaskEvidence({
     contract: input.task_evidence.contract,
@@ -271,7 +280,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
     unread_spans: extracted.unread_spans,
     directory_entries: extracted.directory_entries,
     equality_edges: recoverableEq,
-    ...(input.task_evidence.session === undefined ? {} : { session: input.task_evidence.session }),
+    ...(verifiedSession === undefined ? {} : { session: verifiedSession }),
     meter
   });
   return { reduction, plan };
