@@ -162,8 +162,8 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
       const before = digestFraming.measuredBytes;
       const size = digestFraming.measure([exposure.workspace_id, exposure.root_id, exposure.source_version, exposure.content_digest,
         exposure.start_byte, exposure.end_byte, exposure.text]) - before;
-      digestFraming.admitMaterialization(size, "receipt exposure digest");
-      exposureDigests.push(deliveryExposureDigest(exposure));
+      exposureDigests.push(digestFraming.withMaterialization(size, "receipt exposure digest",
+        () => deliveryExposureDigest(exposure)));
     }
   } catch (err) {
     if (!(err instanceof SourceSemanticResourceExhausted)) throw err;

@@ -2,6 +2,7 @@ import {
   SourceSemanticResourceExhausted,
   type SourceSemanticResourceLedger,
   canonicalJson,
+  canonicalJsonChunks,
   decodePageSourceDisclosure,
   indexEntryCacheKey,
   projectPassageRecallResponse,
@@ -157,6 +158,7 @@ function verifyCompanionWireForPassage(
   framing.measure(companionWire);
   const projectionBytes = framing.measure(projectionData);
   const passageBytes = framing.measure(passage) - projectionBytes;
+  const suppliedMaxString = framing.maxStringBytes;
   if (companionProjectionOptions?.enrichmentByEntryKey !== undefined) {
     const validEntryKeys = new Set((companionWire.index?.entries ?? []).map((entry) => indexEntryCacheKey(entry)));
     for (const [entryKey, enrichment] of Object.entries(companionProjectionOptions.enrichmentByEntryKey)) {
@@ -171,11 +173,13 @@ function verifyCompanionWireForPassage(
     }
   }
   try {
-    framing.admitMaterialization(projectionBytes + passageBytes, "receipt companion projection");
-    const expectedPassage = projectPassageRecallResponse(companionWire, companionProjectionOptions);
-    const expectedBytes = framing.measure(expectedPassage) - projectionBytes - passageBytes;
-    framing.admitMaterialization(expectedBytes + passageBytes, "receipt companion canonical comparison");
-    if (canonicalJson(expectedPassage) !== canonicalJson(passage)) {
+    const matches = framing.withMaterialization(projectionBytes + passageBytes, "receipt companion projection", () => {
+      const expected = projectPassageRecallResponse(companionWire, companionProjectionOptions);
+      const expectedBytes = framing.measure(expected) - projectionBytes - passageBytes;
+      return framing.withMaterialization(expectedBytes + passageBytes, "receipt companion canonical comparison",
+        () => equalCanonicalPassages(expected, passage), 2 * (suppliedMaxString + framing.maxStringBytes) + 256);
+    });
+    if (!matches) {
       return { ok: false, withinBudget: false };
     }
   } catch (error) {
@@ -183,6 +187,16 @@ function verifyCompanionWireForPassage(
     return { ok: false, withinBudget: false };
   }
   return { ok: true, withinBudget: companion.within_budget_rows === true };
+}
+
+function equalCanonicalPassages(left: SoulRecallPassageResponse, right: SoulRecallPassageResponse): boolean {
+  const expected = canonicalJsonChunks(right);
+  try {
+    for (const chunk of canonicalJsonChunks(left)) {
+      if (expected.next().value !== chunk) return false;
+    }
+    return expected.next().done === true;
+  } finally { expected.return(undefined); }
 }
 
 export function extractPassageWire(

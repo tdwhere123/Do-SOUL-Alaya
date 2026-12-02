@@ -10,11 +10,13 @@ export class RecallEnvelopeFraming {
   private bytes = 0;
   private admittedWork = 0;
   private work = 0;
+  private largestString = 0;
   private readonly ancestors = new Set<object>();
   private refused = false;
 
   get interrupted(): boolean { return this.refused; }
   get measuredBytes(): number { return this.bytes; }
+  get maxStringBytes(): number { return this.largestString; }
 
   constructor(private readonly meter: SourceSemanticResourceLedger) {}
 
@@ -36,13 +38,15 @@ export class RecallEnvelopeFraming {
 
   measure(value: unknown): number {
     if (omitted(value)) throw new TypeError("Recall page codec returned no JSON envelope");
+    this.largestString = 0;
     this.value(value);
     return this.bytes;
   }
 
-  /** Bound a materializing codec by its already measured JSON input. */
-  admitMaterialization(bytes: number, phase: string): void {
-    this.meter.charge(RecallEnvelopeFraming.workForBytes(bytes), bytes * 2, phase);
+  withMaterialization<T>(bytes: number, phase: string, materialize: () => T, scratchBytes = bytes * 2): T {
+    this.meter.charge(RecallEnvelopeFraming.workForBytes(bytes), scratchBytes, phase);
+    try { return materialize(); }
+    finally { this.meter.bytes += scratchBytes; }
   }
 
   private account(work: number): void {
@@ -61,6 +65,7 @@ export class RecallEnvelopeFraming {
   }
 
   private string(value: string): void {
+    const before = this.bytes;
     this.emit(1);
     for (let offset = 0; offset < value.length; offset++) {
       const code = value.charCodeAt(offset);
@@ -74,6 +79,7 @@ export class RecallEnvelopeFraming {
       else this.emit(code < 0x80 ? 1 : code < 0x800 ? 2 : 3);
     }
     this.emit(1);
+    this.largestString = Math.max(this.largestString, this.bytes - before);
   }
 
   private value(value: unknown): void {
