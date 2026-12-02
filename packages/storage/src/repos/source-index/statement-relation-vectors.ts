@@ -419,7 +419,7 @@ export function readStatementRelationVectors(database: StorageDatabase, workspac
       const uniqueKeys: string[] = [];
       const seenKeys = new Set<string>();
       let end = pos;
-      const maxBatchKeys = Math.min(64, Math.max(1, meter.ledger.work));
+      const maxBatchKeys = Math.min(64, Math.max(1, meter.ledger.work), Math.max(1, Math.floor(meter.ledger.bytes / Math.max(1, 32 + expectedBytes))));
       while (end < captured.keys.length) {
         const key = captured.keys[end]!;
         if (typeof key !== "string" || key.length < 1 || key.length > 2048) break;

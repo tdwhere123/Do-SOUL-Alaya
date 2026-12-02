@@ -72,13 +72,13 @@ function buildPublicRecallArgs(
 
 async function runRecallWithSpanFallback(
   runRecall: RunPublicQaNavigationInput["runRecall"], query: string, isoClock: string | undefined, maxResults: number,
-  options?: Readonly<{ queryCoordinates?: CallerQueryCoordinates; taskEvidence?: CallerTaskEvidenceRequest }>
+  options?: Readonly<{ queryCoordinates?: CallerQueryCoordinates; taskEvidence?: CallerTaskEvidenceRequest; responseView?: "passage" }>
 ): Promise<unknown> {
   try {
     return await runRecall(buildPublicRecallArgs(query, isoClock, maxResults, { ...options, includeIssuedSpans: true }));
   } catch (err) {
     const code = recoverableTaskCode(err);
-    if (code !== "RESOURCE_EXHAUSTED" && code !== "VALIDATION") throw err;
+    if (code !== "RESOURCE_EXHAUSTED" && (code !== "VALIDATION" || options?.taskEvidence !== undefined)) throw err;
     return runRecall(buildPublicRecallArgs(query, isoClock, Math.min(maxResults, 16), { ...options, includeIssuedSpans: false }));
   }
 }
@@ -88,18 +88,21 @@ type TaskRecallRun = Readonly<{ response: unknown; effective: CallerTaskEvidence
 async function runTaskEvidenceRecallWithContractFallback(
   input: RunPublicQaNavigationInput, taskEvidence: CallerTaskEvidenceRequest, coords: CallerQueryCoordinates | undefined, previous?: TaskRecallRun
 ): Promise<TaskRecallRun> {
-  const opts = { includeIssuedSpans: true, responseView: "passage" as const, ...(coords === undefined ? {} : { queryCoordinates: coords }) };
+  const opts = { responseView: "passage" as const, ...(coords === undefined ? {} : { queryCoordinates: coords }) };
   try {
-    return { response: await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...opts, taskEvidence })), effective: taskEvidence };
+    const response = previous !== undefined
+      ? await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...opts, includeIssuedSpans: true, taskEvidence }))
+      : await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 20, { ...opts, taskEvidence });
+    return { response, effective: taskEvidence };
   } catch (error) {
     const code = recoverableTaskCode(error);
     if (previous !== undefined && code !== undefined) {
       return { ...previous, recovery: { proposalRecovery: "retained_first_round", proposalRecoveryCode: code, retained_first_round: true } };
     }
-    if (code !== "VALIDATION" || !taskEvidence.observation_proposals?.length) throw error;
+    if ((code !== "VALIDATION" && code !== "RESOURCE_EXHAUSTED") || !taskEvidence.observation_proposals?.length) throw error;
     const contractOnly = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: taskEvidence.contract });
     return {
-      response: await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 20, { ...opts, taskEvidence: contractOnly })),
+      response: await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 20, { ...opts, taskEvidence: contractOnly }),
       effective: contractOnly, recovery: { proposalRecovery: "contract_only", proposalRecoveryCode: code }
     };
   }
