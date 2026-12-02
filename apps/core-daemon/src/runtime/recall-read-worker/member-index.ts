@@ -1,4 +1,7 @@
-import { fieldContractSha256, statementKeyCosine } from "@do-soul/alaya-core";
+import {
+  fieldContractSha256, sourceFactsSatisfyFilters, sourceObservationRowEligible, statementKeyCosine,
+  type ObserverReaders, type OrdinarySourceFilters
+} from "@do-soul/alaya-core";
 import {
   SourceSemanticResourceExhausted, SourceSemanticResourceLedger,
   type PassageDirectoryAttribution, type RecallMemberIndexLine, type SourceIndexTarget, type SourceSemanticResourceBudget
@@ -169,7 +172,7 @@ function resolveStatementsAttribution(displayedStatements: readonly Statement[])
   };
 }
 
-/** Members after the delivered page: remaining pool, then Soft 1-hop neighbors, then overflow. */
+/** Members after the delivered page: remaining pool, then Soft structural neighbors, then overflow. */
 export function renderMemberIndex(repository: Pick<SqliteSourceIndexRepository, "readMemberListing">, inputs: MemberIndexInputs,
   delivered: ReadonlySet<string>, shown: number): readonly RecallMemberIndexLine[] {
   return renderMemberIndexWithAttribution(repository, inputs, delivered, shown).lines;
@@ -179,12 +182,12 @@ export function renderMemberIndexWithAttribution(
   repository: Pick<SqliteSourceIndexRepository, "readMemberListing">,
   inputs: MemberIndexInputs,
   delivered: ReadonlySet<string>,
-  shown: number
+  shown: number,
+  ledger = new SourceSemanticResourceLedger(MEMBER_INDEX_BUDGET)
 ): Readonly<{
   readonly lines: readonly RecallMemberIndexLine[];
   readonly attributionByLabel: Readonly<Record<string, PassageDirectoryAttribution>>;
 }> {
-  const ledger = new SourceSemanticResourceLedger(MEMBER_INDEX_BUDGET);
   const rootOf = (source: SourceIndexTarget) => source.target.kind === "source_evidence" ? source.target.root_id : null;
   const members: { source: SourceIndexTarget; pool: boolean }[] = [], seen = new Set(delivered);
   for (const [sources, pool] of [
@@ -249,10 +252,40 @@ function retainedSourceText(database: StorageDatabase | undefined, source: Sourc
     ? row.source_body?.trim() ?? "" : "";
 }
 
+type PageMemberIndexInput = StructuralMemberScope & Readonly<{
+  delivered: ReadonlySet<string>;
+  shown: number;
+  memberInputs: MemberIndexInputs;
+  readSourceRoot?: ObserverReaders["sourceRoot"];
+}>;
+
+function filterPinnedMembers(
+  sources: readonly SourceIndexTarget[], input: PageMemberIndexInput, filters: OrdinarySourceFilters,
+  ledger: SourceSemanticResourceLedger
+): readonly SourceIndexTarget[] {
+  const eligible: SourceIndexTarget[] = [];
+  for (const source of sources) {
+    const target = source.target;
+    if (target.kind !== "source_evidence" || target.workspace_id !== input.workspaceId) continue;
+    const page = input.readSourceRoot?.({
+      workspaceId: input.workspaceId, rootKind: target.root_kind, rootId: target.root_id,
+      revision: target.source_version, digest: target.content_digest, evidenceObjectId: target.evidence_object_id,
+      byteLimit: 1, workLimit: ledger.work, nativeByteLimit: ledger.bytes
+    });
+    if (page === undefined) break;
+    ledger.charge(Math.max(1, page.nativeWork ?? page.rowsRead),
+      Math.max(page.nativeBytes ?? 0, page.bytesRead + (page.metadataBytes ?? 0)), "member source filter facts");
+    if (page.unavailable || page.row === null || !sourceObservationRowEligible(input.authorizedScopes, input.asOf, page.row)) continue;
+    const { kind, event_time } = page.row;
+    if (sourceFactsSatisfyFilters(filters, { root_kind: kind, event_time }) === "true") eligible.push(source);
+  }
+  return eligible;
+}
+
 export function renderPageMemberIndex(
   repository: Pick<SqliteSourceIndexRepository, "readMemberListing">,
   database: StorageDatabase,
-  input: StructuralMemberScope & Readonly<{ delivered: ReadonlySet<string>; shown: number; memberInputs: MemberIndexInputs }>
+  input: PageMemberIndexInput
 ): readonly RecallMemberIndexLine[] {
   return renderPageMemberIndexWithAttribution(repository, database, input).lines;
 }
@@ -260,18 +293,34 @@ export function renderPageMemberIndex(
 export function renderPageMemberIndexWithAttribution(
   repository: Pick<SqliteSourceIndexRepository, "readMemberListing">,
   database: StorageDatabase,
-  input: StructuralMemberScope & Readonly<{ delivered: ReadonlySet<string>; shown: number; memberInputs: MemberIndexInputs }>
+  input: PageMemberIndexInput
 ): Readonly<{
   readonly lines: readonly RecallMemberIndexLine[];
   readonly attributionByLabel: Readonly<Record<string, PassageDirectoryAttribution>>;
 }> {
-  const poolRoots = input.memberInputs.pool.flatMap(source =>
-    source.target.kind === "source_evidence" ? [source.target.root_id] : []);
-  const exclude = new Set([...input.delivered, ...poolRoots]);
   const inReadSnapshot = <T>(fn: () => T): T =>
     database.connection.inTransaction ? fn() : database.connection.transaction(fn)();
   return inReadSnapshot(() => {
-    const neighbors = collectSoftStructuralNeighbors(database, { ...input, anchors: [...exclude], exclude });
-    return renderMemberIndexWithAttribution(repository, { ...input.memberInputs, neighbors, database }, input.delivered, input.shown);
+    const ledger = new SourceSemanticResourceLedger(MEMBER_INDEX_BUDGET);
+    const filters = input.sourceFilters;
+    const hasFilters = filters !== undefined && (filters.since !== undefined || filters.until !== undefined
+      || (filters.dimension_filter?.length ?? 0) > 0 || (filters.domain_tag_filter?.length ?? 0) > 0);
+    let { pool, overflow } = input.memberInputs;
+    if (hasFilters) {
+      try {
+        pool = filterPinnedMembers(pool, input, filters, ledger);
+        overflow = filterPinnedMembers(overflow, input, filters, ledger);
+      } catch (error) {
+        if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+        return { lines: [], attributionByLabel: {} };
+      }
+    }
+    const poolRoots = pool.flatMap(source => source.target.kind === "source_evidence" ? [source.target.root_id] : []);
+    const exclude = new Set([...input.delivered, ...poolRoots]);
+    const neighbors = collectSoftStructuralNeighbors(database, {
+      ...input, sourceFilters: hasFilters ? filters : undefined, anchors: [...exclude], exclude
+    });
+    return renderMemberIndexWithAttribution(repository, { ...input.memberInputs, pool, neighbors, overflow, database },
+      input.delivered, input.shown, ledger);
   });
 }

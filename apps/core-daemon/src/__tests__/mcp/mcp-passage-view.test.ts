@@ -476,8 +476,8 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
       },
       {
         id: "host-session:conv:turn-1",
-        text: "Assistant: Middle turn in session.",
-        eventTime: "2026-09-11T10:00:00.000Z",
+        text: "Assistant: The middle turn mentions a brass key.",
+        eventTime: "2026-09-10T11:00:00.000Z",
         vector: [0.5, 0.5, 0]
       },
       {
@@ -485,6 +485,12 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
         text: "User: Off-page two-hop reply about oolong tea.",
         eventTime: "2026-09-12T10:00:00.000Z",
         vector: [0, 1, 0]
+      },
+      {
+        id: "host-session:in-window:note",
+        text: "User: Lantern Archive note about a blue envelope.",
+        eventTime: "2026-09-10T12:00:00.000Z",
+        vector: [0.96, 0.04, 0]
       },
       ...filler
     ];
@@ -549,24 +555,43 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
       await client.connect(clientTransport);
 
       try {
+        const recallArguments = {
+          ...capableRecallConsumerDeclaration(),
+          query: "UniqueBeacon Lantern Archive",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 1,
+          result_kind_view: "source_only",
+          response_view: "passage"
+        };
+        const unfilteredCall = await client.callTool({ name: "soul.recall", arguments: recallArguments });
+        const unfiltered = SoulRecallPassageResponseSchema.parse(
+          (unfilteredCall.structuredContent as { output: unknown }).output
+        );
+        expect(unfiltered.directory?.find((entry) => entry.line.includes("oolong tea")))
+          .toMatchObject({ in_pool: false });
+        expect(unfiltered.directory?.some((entry) => entry.in_pool && entry.line.includes("Filler"))).toBe(true);
+        expect(unfiltered.directory?.some((entry) => !entry.in_pool && entry.line.includes("Filler"))).toBe(true);
+
         const recallCall = await client.callTool({
           name: "soul.recall",
           arguments: {
-            ...capableRecallConsumerDeclaration(),
-            query: "UniqueBeacon Lantern Archive",
-            scope_class: "project",
-            dimension: null,
-            domain_tags: null,
-            max_results: 1,
-            result_kind_view: "source_only",
-            response_view: "passage"
+            ...recallArguments,
+            since: "2026-09-10T00:00:00.000Z",
+            until: "2026-09-10T23:59:59.999Z"
           }
         });
         const page = SoulRecallPassageResponseSchema.parse(
           (recallCall.structuredContent as { output: unknown }).output
         );
         expect(page.items).toHaveLength(1);
+        expect(page.directory?.find((entry) => entry.line.includes("blue envelope")))
+          .toMatchObject({ in_pool: true });
+        expect(page.directory?.find((entry) => entry.line.includes("brass key")))
+          .toMatchObject({ in_pool: false });
         expect((page.directory ?? []).some((d) => d.line.includes("oolong tea"))).toBe(false);
+        expect((page.directory ?? []).some((d) => d.line.includes("Filler"))).toBe(false);
 
         const openWithAdj = await client.callTool({
           name: "soul.open_pointer",
