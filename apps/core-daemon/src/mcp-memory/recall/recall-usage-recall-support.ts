@@ -228,6 +228,15 @@ export function prepareFinalPassageResponse(input: Readonly<{
   let wireWithDir: SoulMemorySearchResponseWire | undefined;
   let interrupted: "work" | "memory" | undefined;
   const attemptedVariants = new Set<string>();
+  const hasContinuity = Object.keys(recallResult.continuity_by_label ?? {}).length > 0;
+  const hasAttribution = Object.keys(recallResult.directory_attribution_by_label ?? {}).length > 0;
+  let hasOpenAt = false;
+  let hasFragments = false;
+  for (const key in recallResult.passage_enrichment) {
+    const item = recallResult.passage_enrichment[key]!;
+    hasOpenAt ||= item.open_at !== undefined;
+    hasFragments ||= (item.extra_fragments?.length ?? 0) > 0;
+  }
 
   const measureBase = (opts: Readonly<{
     readonly includeDirectory: boolean;
@@ -242,9 +251,14 @@ export function prepareFinalPassageResponse(input: Readonly<{
     readonly receipt?: TaskDeliveryReceipt;
     readonly enrichment: RecallServiceResult["passage_enrichment"];
   }> | undefined => {
+    const withDirectory = opts.includeDirectory && recallResult.member_index !== undefined;
+    const variant = [withDirectory, hasContinuity && opts.includeContinuity, withDirectory && hasAttribution && opts.includeAttribution,
+      hasOpenAt && opts.includeOpenAt, hasFragments && opts.includeFragments].join(",");
+    if (attemptedVariants.has(variant)) return undefined;
+    attemptedVariants.add(variant);
     try {
       meter.reserve(1, 256, "recall passage preparation");
-      const wire = opts.includeDirectory && recallResult.member_index !== undefined
+      const wire = withDirectory
         ? (wireWithDir ??= buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex }, explainabilityPartial))
         : (wireWithoutDir ??= buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex, member_index: undefined }, explainabilityPartial));
       const enrichment = filterPassageEnrichment(recallResult.passage_enrichment, opts.includeFragments, opts.includeOpenAt);
@@ -255,16 +269,6 @@ export function prepareFinalPassageResponse(input: Readonly<{
           ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
         ...(enrichment === undefined ? {} : { enrichmentByEntryKey: enrichment })
       };
-      const enrichmentItems = Object.values(enrichment ?? {});
-      const variant = [
-        wire.member_index !== undefined,
-        Object.keys(baseProjectionOptions.continuityByLabel ?? {}).length > 0,
-        Object.keys(baseProjectionOptions.directoryAttributionByLabel ?? {}).length > 0,
-        enrichmentItems.some((item) => item.open_at !== undefined),
-        enrichmentItems.some((item) => (item.extra_fragments?.length ?? 0) > 0)
-      ].join(",");
-      if (attemptedVariants.has(variant)) return undefined;
-      attemptedVariants.add(variant);
       const passage = projectRecallPassageWithinAllowance(wire, baseProjectionOptions, meter);
       const verification = buildReceipt?.(passage, wire, baseProjectionOptions);
       if (verification !== undefined && verification.status !== "fit") {
