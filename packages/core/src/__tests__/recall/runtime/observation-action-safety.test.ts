@@ -249,17 +249,20 @@ describe("observation action safety invariants", () => {
     expect(pool.byRoot.has(futureTarget.root_id)).toBe(false);
   });
 
-  it("charges metadataBytes on sourceRoots enumeration and surfaces resourceLimited as outcome='resource_limited'", () => {
-    const sourceRootSpy = vi.fn();
+  it("hydrates the usable bridge prefix of interrupted enumeration with the reserved work", () => {
+    const row = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-partial",
+      revision: "v1", digest: DIG_C, evidence_object_id: null, scope_class: "project" as const,
+      content: "bridge partial", event_time: INTERPRETATION_CLOCK
+    };
+    const sourceRootSpy = vi.fn((_req: SourceRootRequest) => ({
+      row, rowsRead: 1, bytesRead: 14, nativeWork: 5, unavailable: false
+    }));
     const cost = new RequestCostLedger();
     const input = makeBaseInput({
       sourceRoots: () => ({
-        rows: [{
-          kind: "source_record", workspace_id: "ws-safety", root_id: "root-partial",
-          revision: "v1", digest: DIG_C, evidence_object_id: null, scope_class: "project",
-          content: "bridge partial", event_time: INTERPRETATION_CLOCK
-        }],
-        nativeVisits: 1, nativeBytes: 14, rowsRead: 1, bytesRead: 14, metadataBytes: 240,
+        rows: [row],
+        nativeVisits: 58, nativeBytes: 14, rowsRead: 1, bytesRead: 14, metadataBytes: 240,
         truncated: true, unavailable: false, resourceLimited: true
       }),
       sourceRoot: sourceRootSpy
@@ -271,9 +274,12 @@ describe("observation action safety invariants", () => {
       budgetMaxTokens: 4096,
       cost
     });
-    expect(result.outcome).toBe("resource_limited");
-    expect(cost.snapshot().native_bytes).toBe(254);
-    expect(sourceRootSpy).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      outcome: "observed", interruptedByResourceLimit: true, workCost: 63,
+      newlyCoveredBytes: 14, addedRootIds: [row.root_id]
+    });
+    expect(cost.snapshot().native_bytes).toBe(268);
+    expect(sourceRootSpy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rootId: row.root_id, workLimit: 6 }));
   });
 
   it("skips runTaskEvidenceObservationLoop and containerInventory on stale-snapshot invalidated continuations", () => {

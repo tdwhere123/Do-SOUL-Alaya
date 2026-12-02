@@ -76,6 +76,7 @@ export type SourceRootHydratePage = Readonly<{
   readonly nativeWork?: number;
   readonly unavailable: boolean;
   readonly resourceLimited?: boolean;
+  readonly contentWindowClipped?: boolean;
 }>;
 
 export type SourceRootPageInput = Readonly<{
@@ -182,6 +183,7 @@ export class SqliteSourceRootRecallReader {
     authorizedScopes?: readonly string[] | null;
     onRead?: (read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>) => void;
     onResourceLimited?: () => void;
+    onUnavailable?: () => void;
     allowance?: SourceRecordReadAllowance;
   }) {
     return readAdjacentSourceRoots({ ...input, records: this.records, relations: this.relations,
@@ -317,7 +319,7 @@ export class SqliteSourceRootRecallReader {
       metadataBytes: capsuleMetadataBytes(capsule),
       nativeWork: 2,
       unavailable: false,
-      ...(mapped.content_complete ? {} : { resourceLimited: true })
+      ...(mapped.content_complete ? {} : { resourceLimited: true, contentWindowClipped: true })
     };
   }
 
@@ -628,7 +630,7 @@ function hydrateMapped(
     rowsRead: 1,
     bytesRead: fallbackBytes,
     unavailable: false,
-    ...(mapped.content_complete ? {} : { resourceLimited: true })
+    ...(mapped.content_complete ? {} : { resourceLimited: true, contentWindowClipped: true })
   };
 }
 
