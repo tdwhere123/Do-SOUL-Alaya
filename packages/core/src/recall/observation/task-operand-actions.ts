@@ -48,7 +48,7 @@ export function scoreOperandActions(input: OperandRoute): Readonly<{
     }
     const goal = gap.goal_id === null ? undefined : byGoal.get(gap.goal_id);
     const routed = routeOperand(input, gap, goal, byId, collectiveReadsByGoal, counterpartProbesByGoal, urgentHint);
-    if ((gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart") &&
+    if ((gap.kind === "unwitnessed_premise_goal" || gap.kind === "missing_join_counterpart" || gap.kind === "open_scope_discovery_obligation") &&
       routed.some(({ action }) => action.kind === "bridge_recall" && !route.isSettled(action))) hasTargetedProbe = true;
     opportunities.push(...routed);
   }
@@ -76,7 +76,7 @@ function routeTruncatedBoundary(
   obs: GroundedObservation | undefined, incidences: Map<string, number>
 ): ObservationOpportunity | null {
   if (obs === undefined) return null;
-  const exposures = input.route.exposuresByPin.get(versionedPinKey(obs)) ?? [];
+  const exposures = input.route.exposuresByPin.get(versionedPinKey(obs, input.route.defaultWorkspaceId)) ?? [];
   const exposure = exposures.find((exp) => gap.direction === "before"
     ? exp.more_before === true && exp.start_byte === obs.mention_span.abs_start
     : exp.more_after === true && exp.end_byte === obs.mention_span.abs_end);
@@ -84,7 +84,7 @@ function routeTruncatedBoundary(
   const offset = gap.direction === "before" ? 0 : exposure.end_byte;
   const action = GapLegalActionSchema.parse({
     kind: "open_at", root_id: obs.root_id, byte_offset: offset,
-    target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: offset })
+    target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: offset }, obs.workspace_id || input.route.defaultWorkspaceId)
   });
   if (input.route.isSettled(action)) return null;
   const actionKey = computeActionKey(action);
@@ -119,10 +119,11 @@ function routeOperand(
       distinction: "category_qualification", disagreement: ["premise_witnessed", "premise_unwitnessed"], incidence
     }];
   }
+  if (gap.kind === "open_scope_discovery_obligation") return routeOpenScopeDiscovery(input, gap);
   if (gap.kind !== "unresolved_collective_or_deictic_referent") return [];
   const obs = byId.get(gap.observation_id);
   if (obs === undefined) return [];
-  const exposures = input.route.exposuresByPin.get(versionedPinKey(obs)) ?? [];
+  const exposures = input.route.exposuresByPin.get(versionedPinKey(obs, input.route.defaultWorkspaceId)) ?? [];
   const base = {
     cited: [obs.observation_id], obligation: canonicalJson(["collective_referent", gap.goal_id]), distinction: "holder_attribution" as const,
     disagreement: ["referent_resolved", "referent_unresolved"] as const
@@ -132,7 +133,7 @@ function routeOperand(
   if (exposure !== undefined) {
     const action = GapLegalActionSchema.parse({
       kind: "adjacent_turns", root_id: obs.root_id, adjacent_turns: 2,
-      target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: -1 })
+      target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: -1 }, obs.workspace_id || input.route.defaultWorkspaceId)
     });
     const reads = collectiveReadsByGoal.get(gap.goal_id) ?? new Set<string>();
     collectiveReadsByGoal.set(gap.goal_id, reads);
@@ -147,6 +148,30 @@ function routeOperand(
     : [...tokenizeNeutral(obs.canonical_key ?? obs.verbatim_text), ...input.route.queryTokens]);
   if (bridge !== null) actions.push({ ...base, action: bridge, incidence: 0.74 });
   return actions;
+}
+
+function routeOpenScopeDiscovery(
+  input: OperandRoute,
+  gap: Extract<TaskOperandGap, { kind: "open_scope_discovery_obligation" }>
+): ObservationOpportunity[] {
+  if (input.reduction.scope_status !== "open" || input.observations.length === 0 || (input.hints?.length ?? 0) > 0) return [];
+  const viable = input.observations.filter((o) => o.subject_match !== "false" && o.category_match !== "false");
+  if (viable.length === 0) return [];
+  const queryTokenSet = new Set((input.contract.query_tokens ?? []).flatMap(tokenizeNeutral));
+  const isGenericRole = (t: string): boolean => t === "caller" || t === "user" || t === "assistant";
+  const actorOrHolderTokens = viable.flatMap((o) => [o.bindings?.actor, o.bindings?.holder]
+    .flatMap((v) => (v === undefined ? [] : tokenizeNeutral(v)))
+    .filter((t) => !isGenericRole(t)));
+  const classTokens = viable.flatMap((o) => [o.bindings?.item_class, o.bindings?.activity, o.bindings?.state_key]
+    .flatMap((v) => (v === undefined ? [] : tokenizeNeutral(v)))
+    .filter((t) => !queryTokenSet.has(t) && !isGenericRole(t)));
+  if (classTokens.length === 0) return [];
+  const action = bridgeAction([...actorOrHolderTokens, ...classTokens, ...queryTokenSet]);
+  if (action === null) return [];
+  return [{
+    obligation: gap.gap_id, action, cited: viable.map((o) => o.observation_id),
+    distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: 0.86, tieScore: 8
+  }];
 }
 
 function goalTokens(goal: PremiseGoal | undefined, boundValue?: string): readonly string[] {

@@ -8,7 +8,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { evaluateTemporalReading } from "./mention-component-contraction.js";
-import { versionedPinKey } from "./physical-interval-coverage.js";
+import { inferDefaultWorkspaceId, versionedPinKey } from "./physical-interval-coverage.js";
 import { navigationActionIdentity, navigationSettlement } from "./task-navigation-settlement.js";
 import { scoreOperandActions, UNREAD_DISAGREEMENT, type ObservationOpportunity } from "./task-operand-actions.js";
 import { assertFiniteNonNegative, checkObservationReservation, createTaskObservationSession } from "./task-observation-session.js";
@@ -57,15 +57,18 @@ type PlannedResidual = Readonly<{ item: ResidualItem; action: GapLegalAction }>;
 
 /** Single authoritative discovery helper shared by reducer and planner for unopened matching directory clues. */
 export function findUnopenedMatchingDirectoryClues(
-  contract: TaskContract, exposures: readonly SourceExposureDescriptor[], directoryEntries: readonly DirectoryClueEntry[]
+  contract: TaskContract, exposures: readonly SourceExposureDescriptor[], directoryEntries: readonly DirectoryClueEntry[],
+  defaultWorkspaceId = ""
 ): Readonly<{
   routable: readonly Readonly<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[]; score: number; has_distinctive: boolean }>[];
   unaddressable: readonly UnaddressableClue[];
 }> {
   const rawQuery = directoryQueryTokens(contract);
   if (directoryEntries.length === 0 || rawQuery.length === 0) return { routable: [], unaddressable: [] };
-  const stats = buildCorpusTokenStats(exposures, directoryEntries), exposedSlots = buildExposedSlotKeySet(exposures), exposureWorkspaces = [...new Set(exposures.map((e) => e.workspace_id))];
-  const exposuresByPin = groupBy(exposures, versionedPinKey);
+  const effWs = defaultWorkspaceId || inferDefaultWorkspaceId([], exposures);
+  const stats = buildCorpusTokenStats(exposures, directoryEntries), exposedSlots = buildExposedSlotKeySet(exposures, effWs);
+  const exposureWorkspaces = [...new Set(exposures.map((e) => e.workspace_id ?? effWs).filter((w): w is string => typeof w === "string" && w.length > 0))];
+  const exposuresByPin = groupBy(exposures, (e) => versionedPinKey(e, effWs));
   const scored: Array<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[]; score: number; has_distinctive: boolean; index: number }> = [];
   const unaddressable: UnaddressableClue[] = [];
   directoryEntries.forEach((entry, index) => {
@@ -74,7 +77,7 @@ export function findUnopenedMatchingDirectoryClues(
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces);
     if ("reason" in resolved) { unaddressable.push(resolved); return; }
     if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label])) ||
-      isDirectoryOpeningExposed(entry, exposuresByPin)) return;
+      isDirectoryOpeningExposed(entry, exposuresByPin, effWs)) return;
     scored.push({ entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, matched_tokens: m.matched, score: m.score, has_distinctive: m.hasDistinctive, index });
   });
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
@@ -117,15 +120,21 @@ function planUnsettledActions(
   const queryTokens = [...new Set((contract.query_tokens ?? []).flatMap(tokenizeNeutral))];
   const directoryEntries = input.directory_entries ?? [];
   const stats = buildCorpusTokenStats(input.exposures, directoryEntries);
-  const exposuresByPin = groupBy(input.exposures, versionedPinKey);
-  const exposureWorkspaces = [...new Set(input.exposures.map((e) => e.workspace_id))];
+  const defaultWs = inferDefaultWorkspaceId(
+    input.observations, [...input.exposures, ...(contract.declared_scope.authorized_inventory_pins ?? [])]
+  );
+  const exposuresByPin = groupBy(input.exposures, (e) => versionedPinKey(e, defaultWs));
+  const exposureWorkspaces = [...new Set([
+    ...input.exposures.map((e) => e.workspace_id ?? defaultWs),
+    ...(defaultWs ? [defaultWs] : [])
+  ].filter((w): w is string => typeof w === "string" && w.length > 0))];
   const actionIdentity = navigationActionIdentity(directoryEntries, exposureWorkspaces);
   const route: RouteCtx = {
     queryTokens, unreadByRoot: groupBy(input.unread_spans ?? [], (u) => u.root_id),
-    exposuresByPin, exposedSlots: buildExposedSlotKeySet(input.exposures),
+    exposuresByPin, exposedSlots: buildExposedSlotKeySet(input.exposures, defaultWs),
     exposureWorkspaces,
     directoryEntries, isSettled: navigationSettlement(session, actionIdentity), actionIdentity,
-    unaddressableClues, stats
+    unaddressableClues, stats, defaultWorkspaceId: defaultWs
   };
   const residual = collectResidualObservationGaps(input, stats, queryTokens);
   const operands = scoreOperandActions({ contract, reduction: input.reduction, route, observations: input.observations,
@@ -251,7 +260,7 @@ function collectResidualObservationGaps(
 function resolveResidualGaps(route: RouteCtx, items: readonly ResidualItem[]): Readonly<{ local: PlannedResidual[]; bridge: PlannedResidual[] }> {
   const local: PlannedResidual[] = [], bridge: PlannedResidual[] = [];
   for (const item of items) {
-    const obsPinExposures = route.exposuresByPin.get(versionedPinKey(item.obs)) ?? [];
+    const obsPinExposures = route.exposuresByPin.get(versionedPinKey(item.obs, route.defaultWorkspaceId)) ?? [];
     const extracted = extractObservationAnchorTokens(item.obs, route.queryTokens, obsPinExposures);
     const chosen = selectRoutableActions({ obs: item.obs, distinction: item.distinction, anchorTokens: extracted.anchors, keySet: extracted.keySet, route });
     if (chosen.local !== null) local.push({ item, action: chosen.local });
@@ -263,19 +272,19 @@ function resolveResidualGaps(route: RouteCtx, items: readonly ResidualItem[]): R
 function collectScoredUnreadAndDirectoryGaps(
   input: PlanTaskObservationsInput, contract: TaskContract, route: RouteCtx, hasTargetedProbe: boolean
 ): readonly NavigationMatch[] {
-  const obsByPin = groupBy(input.observations, versionedPinKey);
+  const obsByPin = groupBy(input.observations, (o) => versionedPinKey(o, route.defaultWorkspaceId));
   const candidates: NavigationMatch[] = [];
   const query = directoryQueryTokens(contract);
   const representativesByRoot = groupBy([...route.exposuresByPin.values()].map((exposures) => exposures[0]!), (e) => e.root_id);
   for (const unread of input.unread_spans ?? []) {
-    const targetWithPin = buildUnreadTarget(unread);
+    const targetWithPin = buildUnreadTarget(unread, undefined, route.defaultWorkspaceId);
     const targets = targetWithPin !== undefined ? [targetWithPin] : (representativesByRoot.get(unread.root_id) ?? [])
-      .filter((e) => (unread.workspace_id === undefined || e.workspace_id === unread.workspace_id) &&
+      .filter((e) => (unread.workspace_id === undefined || (e.workspace_id ?? route.defaultWorkspaceId) === unread.workspace_id) &&
         (unread.source_version === undefined || e.source_version === unread.source_version) &&
         (unread.content_digest === undefined || e.content_digest === unread.content_digest))
-      .flatMap((e) => buildUnreadTarget(unread, e) ?? []);
+      .flatMap((e) => buildUnreadTarget(unread, e, route.defaultWorkspaceId) ?? []);
     for (const target of targets) {
-      const pinKey = target.kind === "pinned_source" ? versionedPinKey(target) : undefined;
+      const pinKey = target.kind === "pinned_source" ? versionedPinKey(target, route.defaultWorkspaceId) : undefined;
       const exposures = pinKey === undefined ? [] : route.exposuresByPin.get(pinKey) ?? [];
       const obsOnPin = pinKey === undefined ? [] : obsByPin.get(pinKey) ?? [];
       const match = scoreQueryMatch(new Set(exposures.flatMap((e) => tokenizeNeutral(e.text))), query, route.stats);
@@ -293,7 +302,7 @@ function collectScoredUnreadAndDirectoryGaps(
       }
     }
   }
-  const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? []);
+  const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? [], route.defaultWorkspaceId);
   route.unaddressableClues.push(...unopened.unaddressable);
   for (const item of unopened.routable) {
     const action = GapLegalActionSchema.parse({

@@ -34,6 +34,7 @@ export type RouteCtx = Readonly<{
   exposureWorkspaces: readonly string[]; directoryEntries: readonly DirectoryClueLike[];
   isSettled: (action: GapLegalAction) => boolean; actionIdentity: (action: GapLegalAction) => string;
   unaddressableClues: UnaddressableClue[]; stats: CorpusTokenStats;
+  defaultWorkspaceId?: string;
 }>;
 
 export function tokenizeNeutral(text: string): readonly string[] {
@@ -138,12 +139,13 @@ export function directoryOpeningActionKey(entry: DirectoryClueLike): string | un
 }
 
 export function isDirectoryOpeningExposed(
-  entry: DirectoryClueLike, exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
+  entry: DirectoryClueLike, exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>,
+  defaultWorkspaceId = ""
 ): boolean {
   const opening = entry.opening;
   if (opening?.end_byte === undefined || opening.end_byte <= opening.start_byte) return false;
   const { start_byte, end_byte } = opening;
-  return mergeExposureRanges(exposuresByPin.get(versionedPinKey(opening.pin)) ?? [])
+  return mergeExposureRanges(exposuresByPin.get(versionedPinKey(opening.pin, defaultWorkspaceId)) ?? [])
     .some((range) => range.start_byte <= start_byte && end_byte <= range.end_byte);
 }
 
@@ -167,7 +169,7 @@ export function selectRoutableActions(params: Readonly<{
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces.length > 0 ? exposureWorkspaces : [obs.workspace_id]);
     if ("reason" in resolved) { unaddressableClues.push(resolved); return; }
     if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label])) ||
-      isDirectoryOpeningExposed(entry, exposuresByPin)) return;
+      isDirectoryOpeningExposed(entry, exposuresByPin, route.defaultWorkspaceId)) return;
     dirHits.push({
       action: GapLegalActionSchema.parse({ kind: "open_directory_entry", label: entry.label, matched_tokens: matched.slice(0, 64), target: { kind: "delivery_slot", workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, label: entry.label } }),
       score: idfScore(matched, stats, effectiveKeySet), index
@@ -175,13 +177,13 @@ export function selectRoutableActions(params: Readonly<{
   });
   dirHits.sort((a, b) => b.score - a.score || a.index - b.index);
   const dirActions = dirHits.map((h) => h.action), openList: GapLegalAction[] = [], adjList: GapLegalAction[] = [];
-  const obsPinExposures = exposuresByPin.get(canonicalJson([obs.workspace_id, obs.root_id, obs.source_version, obs.content_digest])) ?? [];
+  const obsPinExposures = exposuresByPin.get(versionedPinKey(obs, route.defaultWorkspaceId)) ?? [];
   const obsUnread = (unreadByRoot.get(obs.root_id) ?? []).filter((u) => (u.workspace_id === undefined || u.workspace_id === obs.workspace_id) &&
     (u.source_version === undefined || u.source_version === obs.source_version) && (u.content_digest === undefined || u.content_digest === obs.content_digest));
   for (const unread of obsUnread) {
     const exposure = obsPinExposures[0];
     if (exposure === undefined) continue;
-    const target = buildUnreadTarget(unread, exposure);
+    const target = buildUnreadTarget(unread, exposure, route.defaultWorkspaceId || obs.workspace_id);
     if (target === undefined) continue;
     const offset = unread.next_offset;
     if (offset !== null && offset >= 0 && !mergeExposureRanges(obsPinExposures).some((e) => offset >= e.start_byte && offset < e.end_byte)) {
@@ -206,25 +208,29 @@ export function selectRoutableActions(params: Readonly<{
   return { local, bridge };
 }
 
-export function buildPinnedTarget(pin: NavigationPin & Pick<SourceExposureDescriptor, "delivery_slot">, unread: UnreadSpanLike): RoutableObservationReadTarget {
+export function buildPinnedTarget(
+  pin: NavigationPin & Pick<SourceExposureDescriptor, "delivery_slot">, unread: UnreadSpanLike, defaultWorkspaceId = ""
+): RoutableObservationReadTarget {
   const atomicSlot = unread.delivery_id !== undefined && unread.label !== undefined
     ? { delivery_id: unread.delivery_id, label: unread.label } : pin.delivery_slot;
   return {
-    kind: "pinned_source", workspace_id: pin.workspace_id, root_id: pin.root_id,
+    kind: "pinned_source", workspace_id: pin.workspace_id || defaultWorkspaceId, root_id: pin.root_id,
     source_version: pin.source_version, content_digest: pin.content_digest,
     ...(atomicSlot === undefined ? {} : { delivery_id: atomicSlot.delivery_id, label: atomicSlot.label })
   };
 }
 
-export function buildUnreadTarget(unread: UnreadSpanLike, exposure?: SourceExposureDescriptor): RoutableObservationReadTarget | undefined {
+export function buildUnreadTarget(
+  unread: UnreadSpanLike, exposure?: SourceExposureDescriptor, defaultWorkspaceId = ""
+): RoutableObservationReadTarget | undefined {
   if (unread.unpinned_public_slot === true) {
     return unread.workspace_id === undefined || unread.delivery_id === undefined || unread.label === undefined ? undefined
       : { kind: "delivery_slot", workspace_id: unread.workspace_id, delivery_id: unread.delivery_id, label: unread.label };
   }
-  if (exposure !== undefined) return buildPinnedTarget(exposure, unread);
+  if (exposure !== undefined) return buildPinnedTarget(exposure, unread, defaultWorkspaceId);
   if (unread.workspace_id === undefined || unread.source_version === undefined || unread.content_digest === undefined) return undefined;
   return buildPinnedTarget({ ...unread, workspace_id: unread.workspace_id,
-    source_version: unread.source_version, content_digest: unread.content_digest }, unread);
+    source_version: unread.source_version, content_digest: unread.content_digest }, unread, defaultWorkspaceId);
 }
 
 export function resolveDirectorySlotIdentity(
@@ -236,10 +242,10 @@ export function resolveDirectorySlotIdentity(
   return { kind: "unaddressable_clue", label: entry.label, reason: exposureWorkspaces.length === 0 ? "missing_workspace_id" : "ambiguous_workspace_id" };
 }
 
-export function buildExposedSlotKeySet(exposures: readonly SourceExposureDescriptor[]): Set<string> {
+export function buildExposedSlotKeySet(exposures: readonly SourceExposureDescriptor[], defaultWorkspaceId = ""): Set<string> {
   const set = new Set<string>();
   for (const exp of exposures) {
-    if (exp.delivery_slot !== undefined) set.add(canonicalJson([exp.workspace_id, exp.delivery_slot.delivery_id, exp.delivery_slot.label]));
+    if (exp.delivery_slot !== undefined) set.add(canonicalJson([exp.workspace_id ?? defaultWorkspaceId, exp.delivery_slot.delivery_id, exp.delivery_slot.label]));
   }
   return set;
 }

@@ -2,7 +2,7 @@ import {
   canonicalJson, type GroundedObservation, type PremiseGoal, type SourceExposureDescriptor,
   type TaskContract, type TaskEvidenceReduction, type TaskOperandGap
 } from "@do-soul/alaya-protocol";
-import { versionedPinKey } from "./physical-interval-coverage.js";
+import { inferDefaultWorkspaceId, versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
 import {
   observationDayWindow, selectEndpointGoals, type GoalRelation, type RelationalComponent
@@ -42,16 +42,17 @@ export function deriveOperandGaps(
   const hasEndpointEvidence = goals.some((goal) => goal.endpoint_order !== undefined) ||
     relations.some((relation) => endpoints?.some((goal) => goal.goal_id === relation.goal_id) &&
       relation.rows.some((row) => row.windows.length > 0));
+  const defaultWs = inferDefaultWorkspaceId(viable, exposures);
   const exposureByPin = new Map<string, SourceExposureDescriptor[]>();
   for (const exposure of exposures) {
-    const key = versionedPinKey(exposure), group = exposureByPin.get(key) ?? [];
+    const key = versionedPinKey(exposure, defaultWs), group = exposureByPin.get(key) ?? [];
     group.push(exposure);
     exposureByPin.set(key, group);
   }
   for (const obs of viable) {
     const matched = goals.filter((goal) => evaluatePremiseGoalRow(obs, goal, goals).status !== "unwitnessed");
     obligations.push(...observationObligations(obs, matched, goals, hasEndpointEvidence ? endpoints : null, contract));
-    const pinExposures = exposureByPin.get(versionedPinKey(obs)) ?? [];
+    const pinExposures = exposureByPin.get(versionedPinKey(obs, defaultWs)) ?? [];
     for (const direction of ["before", "after"] as const) {
       if (!truncatesObservation(obs, pinExposures, direction)) continue;
       obligations.push({
