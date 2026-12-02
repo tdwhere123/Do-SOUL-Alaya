@@ -1,11 +1,9 @@
 import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals, versionedPinKey } from "@do-soul/alaya-core";
 import {
-  normalizeObservationInstantToUtc, PhysicalByteIntervalSchema, ScopeInventoryPinSchema,
+  PhysicalByteIntervalSchema, ScopeInventoryPinSchema,
   type PhysicalByteInterval, type ScopeInventoryPin
 } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate, QaVerbatimSourceSegment } from "./qa-harness.js";
-
-const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
 export interface QaObservedCountBounds { readonly min: number; readonly max: number; readonly bound_status?: string; readonly feasible_counts?: readonly number[] }
 export interface QaTaskAnswerBounds { readonly min: number; readonly max: number | "unbounded"; readonly singleton_answer?: unknown }
@@ -39,17 +37,6 @@ const optBool = (r: Record<string, unknown>, k: string): boolean | undefined => 
 const optNum = (r: Record<string, unknown>, k: string): number | undefined => typeof r[k] === "number" && Number.isFinite(r[k]) ? (r[k] as number) : undefined;
 const optStrList = (v: unknown): readonly string[] | undefined => Array.isArray(v) && v.every((i) => typeof i === "string") ? v : undefined;
 const optNumList = (v: unknown): readonly number[] | undefined => Array.isArray(v) && v.every((i) => typeof i === "number" && Number.isFinite(i)) ? v : undefined;
-
-export function formatIsoWithUtcWeekday(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return undefined;
-  const utc = normalizeObservationInstantToUtc(trimmed);
-  if (utc === undefined) return raw;
-  const d = utc.slice(0, 10);
-  const weekday = UTC_WEEKDAYS[new Date(Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10))).getUTCDay()];
-  return weekday === undefined ? raw : `${raw} (${d} ${weekday})`;
-}
 
 /** Adjusts a UTF-16 code-unit index so slicing never splits a surrogate pair. */
 export function clampHighSurrogateBoundary(text: string, index: number, direction: "floor" | "ceil"): number {
@@ -414,13 +401,13 @@ function filterRelationalJoin(
   const sat = Array.isArray(rj.goal_satisfaction) ? rj.goal_satisfaction : [], partial = Array.isArray(rj.partial_bindings) ? rj.partial_bindings : [], alts = Array.isArray(rj.conditional_endpoint_alternatives) ? rj.conditional_endpoint_alternatives : [];
   const satOk = sat.every((g) => { const gr = asRecord(g); return gr?.status === "unwitnessed" || (Array.isArray(gr?.component_ids) && gr.component_ids.every(compOk)); });
   const partOk = partial.every((p) => compOk(asRecord(p)?.component_id));
-  const coveredAlts = alts.filter((a) => {
-    const ar = asRecord(a);
-    return conditionalAlternativeCovered(ar, obsCovered);
-  });
+  const coveredAlts = alts.filter((a) => conditionalAlternativeCovered(asRecord(a), obsCovered));
   const hasWitnessed = sat.some((g) => Array.isArray(asRecord(g)?.component_ids) && (asRecord(g)!.component_ids as unknown[]).length > 0) || partial.length > 0;
   const needsWitnessed = (Array.isArray(rj.joined_bindings) && rj.joined_bindings.length > 0) || rj.goal_pair_day_delta != null || rj.goal_pair_day_range != null;
-  if (!satOk || !partOk || (needsWitnessed && !hasWitnessed)) return undefined;
+  if (!satOk || !partOk || (needsWitnessed && !hasWitnessed)) {
+    // Each Core alternative identifies its own proof. Other missing rows only invalidate the whole-join fields.
+    return coveredAlts.length > 0 ? { conditional_endpoint_alternatives: coveredAlts } : undefined;
+  }
   if (alts.length === 0) return rj;
   if (coveredAlts.length > 0) return { ...rj, conditional_endpoint_alternatives: coveredAlts };
   const { conditional_endpoint_alternatives: _droppedAlts, ...rjRest } = rj;

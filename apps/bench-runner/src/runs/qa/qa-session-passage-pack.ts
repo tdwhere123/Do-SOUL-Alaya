@@ -1,4 +1,4 @@
-import { SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema, decodePageSourceDisclosure, sourceDisclosure, type PhysicalByteInterval, type SourceDisclosure } from "@do-soul/alaya-protocol";
+import { SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema, decodePageSourceDisclosure, normalizeObservationInstantToUtc, sourceDisclosure, type PhysicalByteInterval, type SourceDisclosure } from "@do-soul/alaya-protocol";
 import { mergeVersionedPhysicalIntervals, versionedPinKey } from "@do-soul/alaya-core";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { resolveDialogueSpeaker } from "./qa-answer-context.js";
@@ -6,10 +6,21 @@ import { asPublicRecord, collectResponseRows, extractVerifiableRowFragments, sou
 import { projectReaderSourceRow, receiptExposureDigests } from "./qa-reader-source-proof.js";
 import {
   areSourceSegmentsPhysicallySubsumed, calculationProofPins, candidateCoversProofPin, clampHighSurrogateBoundary, compactTextWithSegments,
-  extractProtectedProofCharRanges, formatIsoWithUtcWeekday, projectSegmentsThroughContentEdit, readCalculationProofBundle, readReaderTaskReceipt, type QaContentKeptRange
+  extractProtectedProofCharRanges, projectSegmentsThroughContentEdit, readCalculationProofBundle, readReaderTaskReceipt, type QaContentKeptRange
 } from "./qa-visible-calculation.js";
 
-export { formatIsoWithUtcWeekday };
+const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+export function formatIsoWithUtcWeekday(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const utc = normalizeObservationInstantToUtc(trimmed);
+  if (utc === undefined) return raw;
+  const d = utc.slice(0, 10);
+  const weekday = UTC_WEEKDAYS[new Date(Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10))).getUTCDay()];
+  return weekday === undefined ? raw : `${raw} (${d} ${weekday})`;
+}
 
 const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
 const SPEAKER_TURN_SPLIT_RE = /(?=\n(?:User|Assistant):\s)/u;

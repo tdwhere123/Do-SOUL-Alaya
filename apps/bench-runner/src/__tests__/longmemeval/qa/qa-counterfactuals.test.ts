@@ -251,10 +251,18 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       ],
       evidence_synthesis: {
         has_any_non_disqualified_evidence: true,
+        candidate_components: [
+          { component_id: "start", observation_ids: ["obs-1"] },
+          { component_id: "near-end", observation_ids: ["obs-2"] },
+          { component_id: "far-end", observation_ids: ["obs-uncovered"] }
+        ],
         relational_join: {
-          goal_satisfaction: [{ goal_id: "g1", status: "unwitnessed", component_ids: [] }, { goal_id: "g2", status: "unwitnessed", component_ids: [] }],
+          goal_satisfaction: [
+            { goal_id: "g1", status: "candidate", component_ids: ["start"] },
+            { goal_id: "g2", status: "candidate", component_ids: ["near-end", "far-end"] }
+          ],
           joined_bindings: [],
-          partial_bindings: [],
+          partial_bindings: [{ goal_id: "g2", status: "candidate", component_id: "far-end", bindings: { actor: "ada" } }],
           goal_pair_day_delta: null,
           goal_pair_day_range: null,
           conditional_endpoint_alternatives: [
@@ -293,8 +301,10 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     const bundle = getCalculationProofBundle(calc)!;
     const visible = [{ root_id: "root-a", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: 20 }];
     const filtered = verifyAndFilterCalculationForVisibleBytes(calc, bundle, visible);
-    const filteredAlts = (filtered?.evidence_synthesis as { relational_join?: { conditional_endpoint_alternatives?: unknown[] } })?.relational_join?.conditional_endpoint_alternatives;
-    expect(filteredAlts).toHaveLength(1);
+    expect(filtered?.evidence_synthesis).toMatchObject({
+      relational_join: { conditional_endpoint_alternatives: [rawReceipt.evidence_synthesis.relational_join.conditional_endpoint_alternatives[0]] }
+    });
+    expect(filtered?.evidence_synthesis).not.toHaveProperty("relational_join.partial_bindings");
 
     const extras = publicRecallReaderExtras({ task_delivery_receipt: rawReceipt });
     const receipt = buildQaAnswerContextReceipt([{
