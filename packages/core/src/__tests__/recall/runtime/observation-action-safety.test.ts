@@ -1623,7 +1623,7 @@ describe("observation action safety invariants", () => {
     });
     expect(exhaustFitCalls).toBe(0);
     expect(exhaustedOneUnit.spentWork).toBeLessThanOrEqual(1);
-    expect(exhaustCost.totalBudgetWork()).toBe(exhaustedOneUnit.spentWork);
+    expect(exhaustCost.snapshot().phases.index?.budget_work ?? 0).toBe(exhaustedOneUnit.spentWork);
     expect(exhaustedOneUnit.retainIncumbentBackup).toBe(true);
     expect(exhaustedOneUnit.selectedRootIds).toEqual(["root-inc-a"]);
 
