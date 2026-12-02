@@ -182,6 +182,9 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
     });
     const tightReceipt = TaskDeliveryReceiptSchema.parse(tightRes.execution_receipt?.task_delivery_receipt);
     expect(tightReceipt.within_wire_budget).toBe(true);
+    expect(tightRes.index?.entries).toHaveLength(4);
+    expect(tightRes.candidates.every(candidate => candidate.payload_available)).toBe(true);
+    expect(tightRes.execution_receipt?.actual?.retained_bytes_current).toBeLessThanOrEqual(96_000);
 
     // 2. When >100 source roots are observed in the field, buildCandidateInfos bounds hydration to 48 + referenced roots and selects lateRec (index 110).
     sourceRootReads = 0;
@@ -217,6 +220,7 @@ describe("task-evidence selection retention & candidate hydration budget", () =>
     });
     const tinyReceipt = TaskDeliveryReceiptSchema.parse(tinyRes.execution_receipt?.task_delivery_receipt);
     expect(tinyReceipt.within_wire_budget).toBe(true);
+    expect(tinyReceipt.resource_vector.delivered_slot_count).toBeGreaterThan(0);
   });
 
   it("charges positive repacked retention delta within memory_bytes and rolls back without leaking cost when over memory_bytes", async () => {
