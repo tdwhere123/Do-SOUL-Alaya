@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { collectReceiptReads, inspectTaskDeliveryReceipt, isRound1ReceiptSettled } from "../../../runs/qa/qa-receipt-feedback.js";
+import { collectReceiptReads, executeReceiptReads, inspectTaskDeliveryReceipt, isRound1ReceiptSettled } from "../../../runs/qa/qa-receipt-feedback.js";
+import { createPublicQaPointerAcquisition } from "../../../runs/qa/qa-public-acquisition.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { packDeliveredPassagesForReader } from "../../../runs/qa/qa-session-passage-pack.js";
 
@@ -80,6 +81,32 @@ describe("receipt-directed evidence routing", () => {
       "Friday schedule",
       expect.objectContaining({ source_target: { root_kind: "evidence_capsule", root_id: "root", source_version: "v2", content_digest: newDigest, evidence_object_id: "capsule" }, start_offset: 36 })
     ] : []);
+  });
+
+  it("opens a label-addressed capsule at the offset issued in its pinned receipt action", async () => {
+    const target = { kind: "pinned_source", workspace_id: "work", root_id: "capsule", source_version: "v2",
+      content_digest: `sha256:${"a".repeat(64)}`, delivery_id: "page", label: "R01" };
+    const prefix = "Opening hours: ", tail = "Friday.";
+    const action = { kind: "open_at", root_id: target.root_id, byte_offset: prefix.length, target };
+    const receipt = inspectTaskDeliveryReceipt({ task_delivery_receipt: { next_actions: [action] } });
+    const page = { response_view: "passage", delivery_id: "page", items: [{ kind: "source_passage", rank: 1, label: "R01",
+      open_at: prefix.length, fragments: [{ start_byte: 0, end_byte: prefix.length, text: prefix }] }] };
+    const result = await executeReceiptReads({
+      receipt, workspaceId: "work", priorQueries: [], priorResponses: [page], pointers: createPublicQaPointerAcquisition(),
+      pointerBudget: 1, recallBridge: async () => { throw new Error("unexpected bridge"); },
+      openPointer: async (args) => {
+        if (args.delivery_id !== "page" || args.label !== "R01" || args.start_offset !== prefix.length) {
+          throw Object.assign(new Error("capsule is bound to the issued slot"), { code: "NOT_FOUND" });
+        }
+        return { object_kind: "source_evidence", target: { ...target, kind: "source_evidence", root_kind: "evidence_capsule" },
+          content: { content: tail } };
+      }
+    });
+    expect(result.failures).toEqual([]);
+    expect(result.pointerReads.map(({ args, response }) => [args, response])).toEqual([[
+      { delivery_id: "page", label: "R01", start_offset: prefix.length, byte_budget: 24_576 },
+      expect.objectContaining({ content: { content: tail } })
+    ]]);
   });
 
   it("preserves equal byte coordinates from different source versions and prioritizes the recoverable operand", () => {
