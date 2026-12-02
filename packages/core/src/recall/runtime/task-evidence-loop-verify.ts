@@ -14,17 +14,20 @@ import { verifyDecodedDeliveryWithPlan, type VerifiedDecodedDelivery } from "../
 import { revalidateObservationDelivery, type NavigationGainProof } from "../observation/task-navigation-settlement.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import { spentRecallRequestWork, type RequestCostLedger } from "./request-cost-ledger.js";
-import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
+import { recordRecallFinalizationCost, type ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { availableLoopWork, remainingLoopMemoryBytes } from "./task-pinned-hydration.js";
 import { hasSealedRecallPassage, matchingRecallPassageProof, sameRecallProjectionData, sealRecallPassageReceipt } from "./recall-projection-proof.js";
-import { reconcileAttachedReceiptWireBudget } from "../observation/delivery-receipt-framing.js";
+import { reconcileAttachedReceiptWireBudget, verificationRefusal } from "../observation/delivery-receipt-framing.js";
 import { RecallEnvelopeFraming, withRecallScratch } from "./recall-envelope-framing.js";
 import { materializeRecallWire } from "./recall-final-projection.js";
 import { captureRecallData } from "./captured-recall-request.js";
+import { admitTaskDeliveryRetention } from "./task-delivery-retention.js";
 
 type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
 
 type VerificationBudget = Readonly<{ work_units: number; memory_bytes: number }>;
+export type RecallTaskDeliveryPrior = Pick<TaskDeliveryReceipt, "request_digest" | "program_kind" | "selector_mode" |
+  "candidate_count" | "selected_roots" | "anytime_bounds" | "stage_timings_ms" | "resource_vector">;
 
 export function createRecallVerificationMeter(budget: VerificationBudget | undefined, spentWork = 0, retainedBytes = 0): SourceSemanticResourceLedger {
   return new SourceSemanticResourceLedger({
@@ -33,7 +36,8 @@ export function createRecallVerificationMeter(budget: VerificationBudget | undef
   });
 }
 
-export function resumeRecallFinalization(receipt: ConditionalFieldExecutionReceipt | undefined, governed?: VerificationBudget) {
+export function resumeRecallFinalization(receipt: ConditionalFieldExecutionReceipt | undefined, governed?: VerificationBudget,
+  options?: Readonly<{ takeTaskPrior: boolean }>) {
   const priorWork = spentRecallRequestWork(receipt?.actual, receipt?.task_delivery_receipt?.resource_vector.work_units_spent);
   const effective = governed ?? receipt?.effective_budget ?? receipt?.compile_input?.budget;
   const budget = effective === undefined ? undefined : {
@@ -41,7 +45,36 @@ export function resumeRecallFinalization(receipt: ConditionalFieldExecutionRecei
     memory_bytes: Math.min(effective.memory_bytes, receipt?.requested_budget?.memory_bytes ?? Infinity)
   };
   const meter = createRecallVerificationMeter(budget, priorWork, receipt?.actual?.retained_bytes_current);
-  return { priorWork, meter };
+  const taskPrior = options?.takeTaskPrior === true ? takeTaskDeliveryPrior(receipt, priorWork, meter) : undefined;
+  return { priorWork, meter, taskPrior };
+}
+
+/** The next verifier uses selection authority and the session. Taking those
+ * references retires the earlier receipt's evidence and wire data. */
+function takeTaskDeliveryPrior(execution: ConditionalFieldExecutionReceipt | undefined, priorWork: number,
+  meter: SourceSemanticResourceLedger) {
+  const previous = execution?.task_delivery_receipt;
+  const owned = execution?.task_delivery_retained_bytes;
+  if (execution === undefined || previous === undefined || owned === undefined) return previous;
+  const { request_digest, program_kind, selector_mode, candidate_count, selected_roots,
+    anytime_bounds, stage_timings_ms, resource_vector } = previous;
+  const prior = { request_digest, program_kind, selector_mode, candidate_count, selected_roots,
+    anytime_bounds, stage_timings_ms, resource_vector };
+  const retention = (() => {
+    try {
+      return admitTaskDeliveryRetention(meter, {
+        task_delivery_receipt: prior, verified_session: execution.verified_session
+      }, execution);
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+      return undefined;
+    }
+  })();
+  if (retention === undefined) return previous;
+  meter.bytes += owned - retention.shared;
+  recordRecallFinalizationCost(execution, priorWork, 0, 0, retention.retained - owned);
+  Object.assign(execution, { task_delivery_receipt: undefined, task_delivery_retained_bytes: retention.retained });
+  return prior;
 }
 
 /** Work carries across attempts. Each synchronous attempt releases its verification scratch. */
@@ -55,7 +88,8 @@ export function withRecallVerificationMeter<T>(pool: SourceSemanticResourceLedge
 }
 
 export type FinalRecallDeliveryVerification =
-  | Readonly<{ status: "fit" | "overflow"; receipt: TaskDeliveryReceipt }>
+  | Readonly<{ status: "fit"; receipt: TaskDeliveryReceipt }>
+  | Readonly<{ status: "overflow"; receipt: TaskDeliveryReceipt }>
   | Readonly<{ status: "interrupted"; resource: "work" | "memory"; receipt: TaskDeliveryReceipt; cause?: SourceSemanticResourceExhausted }>;
 
 export function finalRecallDeliveryVerification(verified: VerifiedDecodedDelivery): FinalRecallDeliveryVerification {
@@ -146,7 +180,9 @@ export function verifyFinalRecallDelivery(params: Readonly<{
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       return { status: "interrupted", resource: error.constraints?.memory === undefined ? "work" : "memory",
-        receipt: result.receipt, cause: error };
+        receipt: verificationRefusal(result.receipt, params.taskEvidence.observations.length,
+          priorWork + pool.spentWork, (priorReceipt?.resource_vector?.memory_bytes_spent ?? 0) + pool.spentBytes),
+        cause: error };
     }
   }
   if (result.status === "fit" && isPassage && params.expectIssuedSpanOverlay === true && hasSealedRecallPassage(payload)) {
@@ -214,7 +250,8 @@ function verifyIssuedOverlay(params: Parameters<typeof verifyFinalRecallDelivery
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     return { status: "interrupted", resource: error.constraints?.memory === undefined ? "work" : "memory",
-      cause: error, receipt: previous.receipt };
+      cause: error, receipt: verificationRefusal(previous.receipt, params.taskEvidence.observations.length,
+        priorWork + meter.spentWork, (params.priorReceipt?.resource_vector?.memory_bytes_spent ?? 0) + meter.spentBytes) };
   }
 }
 

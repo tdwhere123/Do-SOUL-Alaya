@@ -336,13 +336,20 @@ describe("temporal coordinate hull, endpoint conditions, receipt allowance, and 
     const pool = createRecallVerificationMeter({ work_units: total, memory_bytes: 1_000_000 });
     const fitted = verifyFinalRecallDeliveryReceipt({ ...params, meter: pool });
     expect(fitted.within_wire_budget).toBe(true);
+    const afterFit = pool.remaining();
     const failed = verifyFinalRecallDeliveryReceipt({ ...params, meter: pool });
     expect(failed.within_wire_budget).toBe(false);
     expect(failed.certificate_assumptions).toContain("verification_budget_exhausted");
     expect(failed.resource_vector.work_units_spent).toBe(pool.spentWork);
-    expect(pool.spentWork).toBeGreaterThan(fitted.resource_vector.work_units_spent);
+    expect(pool.work).toBeLessThan(afterFit.work_units);
     expect(pool.spentWork).toBeLessThanOrEqual(total);
-    expect(pool.bytes).toBe(1_000_000);
+    expect(pool.bytes).toBe(afterFit.memory_bytes);
+    expect(pool.bytes).toBeLessThan(1_000_000);
+
+    const funded = createRecallVerificationMeter({ work_units: 2 * singleAttemptWork, memory_bytes: 1_000_000 });
+    expect(verifyFinalRecallDeliveryReceipt({ ...params, meter: funded }).within_wire_budget).toBe(true);
+    expect(verifyFinalRecallDeliveryReceipt({ ...params, meter: funded }).within_wire_budget).toBe(true);
+    expect(funded.work).toBe(0);
   });
 
   it("throws SourceSemanticResourceExhausted during conflict-set expansion under tight may-coalesce meter", () => {

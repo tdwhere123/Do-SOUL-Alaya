@@ -280,7 +280,8 @@ async function executeRecall(
       native_bytes: resolvedEvidenceBundle.nativeBytesRead
     } })
   });
-  const { priorWork: priorWorkUnits, meter: verificationMeter } = resumeRecallFinalization(recallResult.execution_receipt);
+  const { priorWork: priorWorkUnits, meter: verificationMeter, taskPrior: basePriorReceipt } =
+    resumeRecallFinalization(recallResult.execution_receipt, undefined, { takeTaskPrior: resolvedTaskEvidence !== undefined });
   let finalizationRecorded = false;
   try {
     throwIfAborted(context.abortSignal);
@@ -290,7 +291,6 @@ async function executeRecall(
     const index = baseWire.index!;
     assertRecallProductUpdateCompatibility(request, index.product_updates);
     const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
-    const basePriorReceipt = recallResult.execution_receipt?.task_delivery_receipt;
     const mergedPriorReceipt = resolvedEvidenceBundle === undefined || (
       resolvedEvidenceBundle.nativeBytesRead === 0 && resolvedEvidenceBundle.workUnitsSpent === 0 && resolvedEvidenceBundle.memoryBytesSpent === 0
     )

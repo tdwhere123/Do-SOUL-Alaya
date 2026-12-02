@@ -223,6 +223,8 @@ describe("MCP task receipt verification work", () => {
         task_evidence: { mode: "select", contract: { objective: { kind: "exact_count" } } }
       };
       const catalog = vi.spyOn(protocol.HostSpanCatalogSchema, "parse");
+      const publicSpan = vi.spyOn(protocol.PublicIssuedSpanSchema, "parse");
+      let hostHeadroom = response_view === "full" ? 9_000 : 12_000;
       let acknowledged = 0;
       await withMcpClient(fixture, async (client, setSession) => {
         const plain = await client.callTool({ name: "soul.recall", arguments: args });
@@ -233,11 +235,19 @@ describe("MCP task receipt verification work", () => {
         const requested = await client.callTool({ name: "soul.recall", arguments: { ...args, include_issued_spans: true } });
         expect(requested.structuredContent).toMatchObject({ ok: false, error: { code: "RESOURCE_EXHAUSTED" } });
         expect(acknowledged).toBe(1);
+        expect(publicSpan).not.toHaveBeenCalled();
+
+        hostHeadroom = 48_000;
+        setSession("public-spans-memory-funded");
+        const funded = await callToolJson(client, "soul.recall", { ...args, include_issued_spans: true });
+        expect(funded).toMatchObject({ task_delivery_receipt: { within_wire_budget: true } });
+        expect(publicSpan).toHaveBeenCalled();
+        expect(acknowledged).toBe(2);
       }, (result) => {
         const execution = result.execution_receipt!;
         catalog.mockClear();
         return { ...result, execution_receipt: { ...execution, requested_budget: {
-          ...execution.requested_budget, memory_bytes: execution.actual!.retained_bytes_current + 12_000
+          ...execution.requested_budget, memory_bytes: execution.actual!.retained_bytes_current + hostHeadroom
         } }, acknowledge_delivery: async (...args) => {
           acknowledged++;
           await result.acknowledge_delivery?.(...args);

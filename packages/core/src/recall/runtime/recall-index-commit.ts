@@ -40,7 +40,10 @@ const INDEX_PASSAGE_ENRICHMENT = new WeakMap<InformationIndex, Readonly<Record<s
 const PENDING_ISSUE = new WeakMap<InformationIndex, PendingIssuedDelivery>();
 const PREPARED_FIELD = new WeakMap<InformationIndex, () => void>();
 const PREPARED_FIELD_REBIND = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => InformationIndex>();
-const PREPARED_CONTINUATION_PREVIEW = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => Continuation | null>();
+const PREPARED_CONTINUATION_PREVIEW = new WeakMap<InformationIndex, (nextIndex: InformationIndex) => {
+  continuation: Continuation | null; revisionBytes: number;
+}>();
+const REPACK_REVISION_DELTA = new WeakMap<InformationIndex, number>();
 const PREPARED_BYTES = new WeakMap<InformationIndex, number>();
 const COMMITTED_REVISION_BYTES = new WeakMap<InformationIndex, number>();
 const PREPARED_WORKSPACE = new WeakMap<InformationIndex, string>();
@@ -212,7 +215,8 @@ export function stageIndexField(index: InformationIndex, commit: () => void, sta
     };
     PREPARED_CONTINUATION_PREVIEW.set(index, (nextIndex) => {
       const plan = computeReboundPlan(nextIndex);
-      return plan.needsContinuation ? { ...plan.unsealedControl, capability: `cap_${"0".repeat(32)}` } : null;
+      return { continuation: plan.needsContinuation ? { ...plan.unsealedControl, capability: `cap_${"0".repeat(32)}` } : null,
+        revisionBytes: plan.nextRevisionBytes };
     });
     PREPARED_FIELD_REBIND.set(index, (nextIndex) => {
       const plan = computeReboundPlan(nextIndex);
@@ -313,10 +317,16 @@ export function stageIssuedDelivery(index: InformationIndex, pending: PendingIss
 export function previewPreparedIndexContinuation(fromIndex: InformationIndex, candidateIndex: InformationIndex): InformationIndex {
   const preview = PREPARED_CONTINUATION_PREVIEW.get(fromIndex);
   if (preview === undefined) return candidateIndex;
-  const nextContinuation = preview(candidateIndex);
-  return nextContinuation === candidateIndex.continuation
+  const { continuation, revisionBytes } = preview(candidateIndex);
+  const index = continuation === candidateIndex.continuation
     ? candidateIndex
-    : { ...candidateIndex, continuation: nextContinuation };
+    : { ...candidateIndex, continuation };
+  REPACK_REVISION_DELTA.set(index, Math.max(0, revisionBytes - committedRevisionRetentionBytes(fromIndex)));
+  return index;
+}
+
+export function preparedIndexRevisionDelta(index: InformationIndex): number {
+  return REPACK_REVISION_DELTA.get(index) ?? 0;
 }
 
 /** Transfers prepared commit/validation/retention bindings with a lossless rollback handle. */

@@ -127,7 +127,8 @@ export function projectFromField(
       ? {}
       : { payloadContinuation }) });
   const context = { state, input, interpretation, snapshot, payload, projectionProgress, queryKey, requestDigest, retain, cost, restored,
-    progress_delivery: progressDelivery, preparation_origin: state };
+    progress_delivery: progressDelivery, preparation_origin: state,
+    ...(input.task_evidence === undefined ? {} : { navigationScratch: { bytes: 0 } }) };
   return input.payload_continuation === undefined
     ? projectMembershipPage(context)
     : projectPayloadPage(context, annotatePublicIndex, invalidatedPublicIndex);
@@ -293,6 +294,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
       const enrichmentRetention = enriched !== undefined && Object.keys(enriched.enrichmentByEntryKey).length > 0
         ? enriched.retentionBytes
         : 0;
+      releaseNavigationScratch(current, fitted.index);
       const committed = commitPreparedIndex({
         prepared: {
           ...prepared,
@@ -365,6 +367,7 @@ function commitInterruptedMembership(context: ProjectionContext,
       generation: paid.control_generation!,
       available_bytes: candidate.payload.remainingMemoryBytes + candidate.payload.releasableSourceBytes,
       queryKey: context.queryKey, requestDigest: context.requestDigest, request: context.input.continuation });
+    releaseNavigationScratch(context, paid.control);
     const committed = commitPreparedIndex({ prepared, index: paid.control, previews: new Map(),
       payload: candidate.payload, cost: context.cost });
     context.retain?.(committed.retained);
@@ -399,6 +402,7 @@ function commitInterruptedMembership(context: ProjectionContext,
   if (!fitted.fits) throw pageResourceRefusal({ message: "Recall interruption cannot fit its public envelope",
     fit: fitted.observation });
   control.payload.remainingMemoryBytes = meter.bytes + prepared.retention_bytes;
+  releaseNavigationScratch(context, fitted.index);
   const committed = commitPreparedIndex({ prepared: { ...prepared, retained: {
     ...prepared.retained, ...remainingWorkFields(prepared.retained, meter.work) } },
     index: fitted.index, previews: fitted.previews, payload: control.payload, cost: context.cost });
@@ -469,6 +473,7 @@ function prepareMembershipNavigation(context: ProjectionContext) {
       && projectionProgress.offset < snapshot.values.length
       ? context.navigation
         ?? cost.time("index", () => nativeNavigationProjection(state, snapshot.values, navigationMeter, input.observe_navigation)) : undefined;
+    if (context.navigationScratch !== undefined) context.navigationScratch.bytes += navigationMeter.spentBytes;
     const targetSlots = Math.max(1, Math.min(input.budget.page_budget, snapshot.values.length));
     orderedValues = selectTaskEvidencePageOrder({
       originState: context.preparation_origin,
@@ -491,6 +496,16 @@ function prepareMembershipNavigation(context: ProjectionContext) {
   const frameWidth = Math.max(0, navigationMeter.work - framingReserve(0) - (1 + MEMORY_PAYLOAD_READ_RESERVE));
   const framing = Math.min(framingReserve(Math.min(input.budget.page_budget, population, frameWidth)), navigationMeter.work);
   return { navigation, orderedValues, framing, remaining: navigationMeter.work };
+}
+
+/** Native ordering tables and rejected witnesses end with membership projection.
+ * An emitted entry can still borrow its navigation witness. */
+function releaseNavigationScratch(context: ProjectionContext, index: InformationIndex): void {
+  const scratch = context.navigationScratch;
+  if (scratch === undefined) return;
+  const emitted = index.entries.filter(entry => entry.navigation !== undefined).length;
+  context.payload.remainingMemoryBytes += Math.max(0, scratch.bytes - emitted * 128);
+  scratch.bytes = 0;
 }
 
 function projectMembershipCandidate(context: ProjectionContext) {

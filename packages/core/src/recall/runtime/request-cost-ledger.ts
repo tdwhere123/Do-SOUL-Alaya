@@ -200,6 +200,12 @@ export class RequestCostLedger {
     this.sampleRss();
   }
 
+  public adjustRetainedBytes(delta: number): void {
+    const bytes = this.retainedBytesCurrent + delta;
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new CoreError("OBLIGATION_VIOLATION", "Invalid recall retention balance");
+    this.retainedBytesCurrent = bytes;
+  }
+
   public snapshot(): RequestActualCost {
     const phases = {} as Record<RequestCostPhase, RequestPhaseCost>;
     let native_visits = 0;

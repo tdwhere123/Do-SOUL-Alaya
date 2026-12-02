@@ -539,7 +539,7 @@ describe("observation action safety invariants", () => {
     const reserve2 = framingReserve(2);
     for (const { allowance, expectedRoots } of [
       { allowance: 23, expectedRoots: [] },
-      { allowance: 64, expectedRoots: ["root-seed"] },
+      { allowance: 84, expectedRoots: ["root-seed"] },
       { allowance: 512, expectedRoots: ["root-seed", "root-bridge-1"] }
     ]) {
       const sourceRootCalls: string[] = [];
@@ -590,7 +590,7 @@ describe("observation action safety invariants", () => {
       const wire = encodeRecallAssembly(partialLoop.index, captureIndexPreviews(partialLoop.index, {}, "ws-safety"),
         captureIndexSourceMetadata(partialLoop.index), 8_192, `del-partial-retain-${allowance}`, undefined,
         partialLoop.surface?.member_index, new SourceSemanticResourceLedger({ work_units: 10_000, memory_bytes: 1_000_000 }));
-      expect(sourceRootCalls).toEqual(["root-bridge-1"]);
+      expect(sourceRootCalls, String(allowance)).toEqual(["root-bridge-1"]);
       expect(wire.results.flatMap((row) => row.target.kind === "source_evidence" && row.payload_available === true
         ? [row.target.root_id] : [])).toEqual(expectedRoots);
       expect(wire.results.some((row) => row.content_preview.includes(b1Text))).toBe(expectedRoots.length > 1);
@@ -1688,7 +1688,7 @@ describe("observation action safety invariants", () => {
       newlyCoveredBytes: textB.length,
       trialAcquiredRootIds: new Set(["root-inc-b"]),
       fitCandidate: (_trial, roots, meter) => {
-        fitWorkDebits.push(cost.snapshot().phases.index?.budget_work ?? 0);
+        fitWorkDebits.push(meter.spentWork);
         meter.charge(roots.length, 0, "inspect candidate roots");
         return false;
       }
@@ -1700,6 +1700,43 @@ describe("observation action safety invariants", () => {
     expect(repacked.spentWork).toBeLessThanOrEqual(fundedFallbackWork);
     expect(repacked.retainIncumbentBackup).toBe(true);
     expect(repacked.selectedRootIds).toEqual(["root-inc-a"]);
+
+    const tryFitWithLiveBytes = (work: number, liveBytes: number) => {
+      const cost = new RequestCostLedger();
+      cost.recordRetainedLevels({ retained_bytes_current: meteredReq.budget.memory_bytes - liveBytes,
+        retained_states_current: 1 });
+      const fitWidths: number[] = [];
+      const result = repackWithAcquiredCandidates({
+        input: { ...meteredReq, budget: { ...meteredReq.budget, work_units: finalizationReserve + work } },
+        baseTask: meteredReq.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
+        pool, incumbentRoots: ["root-inc-a"], budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
+        nonSourceEntries: pool.nonSourceEntries, cost, finalizationReserve,
+        addedRootIds: ["root-inc-b"], newlyCoveredBytes: textB.length, trialAcquiredRootIds: new Set(["root-inc-b"]),
+        fitCandidate: (trial, roots, meter) => {
+          fitWidths.push(trial.index.entries.length);
+          meter.charge(roots.length, 40, "inspect assembled candidate");
+          meter.bytes += 40;
+          return true;
+        }
+      });
+      return { result, fitWidths, spentWork: cost.fieldWorkSpent() };
+    };
+    for (const work of [fundedFallbackWork, 4000]) {
+      // Both selector and fallback must fund 608 assembly bytes and then
+      // verify on the remaining allowance.
+      for (const headroom of [607, 640]) {
+        const refused = tryFitWithLiveBytes(work, headroom);
+        expect(refused.result.selectedRootIds).toEqual(["root-inc-a"]);
+        expect(refused.result.retainIncumbentBackup).toBe(true);
+        if (headroom < 608) expect(refused.fitWidths).not.toContain(2);
+        expect(refused.spentWork).toBeLessThanOrEqual(work);
+      }
+      const funded = tryFitWithLiveBytes(work, 8192);
+      expect(funded.result.selectedRootIds).toEqual(["root-inc-a", "root-inc-b"]);
+      expect(funded.result.assembled?.index.entries).toHaveLength(2);
+      expect(funded.fitWidths).toContain(2);
+      expect(funded.spentWork).toBeLessThanOrEqual(work);
+    }
 
     // Offer one unit less than the observed debit at fit entry, including the new reduction charges.
     const partialFitWork = fitWorkDebits[0]! - 1;
