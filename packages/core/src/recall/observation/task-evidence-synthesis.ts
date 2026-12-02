@@ -14,7 +14,7 @@ import {
 import {
   buildComponentAliasCanonicalizer, buildMayCoalesceChecker, projectIdentityQuotient, sortedIdentityKey, sortStructuralEdges, type BindingCanonicalizer
 } from "./observation-identity-quotient.js";
-import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
+import { inferDefaultWorkspaceId, mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { attributeRelationalProof } from "./relational-proof-dependencies.js";
 import { resolveSpanTurnAttribution } from "./span-catalog.js";
@@ -85,15 +85,16 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
       : evalGuard3(edge.guard, guardModel.forcedLiterals) !== "false";
   });
   const ctx = synthesisContext(guardModel);
+  const defaultWorkspaceId = inferDefaultWorkspaceId(input.observations, input.exposures);
   const exposuresByPin = new Map<string, SourceExposureDescriptor[]>();
   for (const exposure of input.exposures) {
-    const key = versionedPinKey(exposure);
+    const key = versionedPinKey(exposure, defaultWorkspaceId);
     const group = exposuresByPin.get(key) ?? [];
     group.push(exposure);
     exposuresByPin.set(key, group);
   }
   const speakerFor = (obs: GroundedObservation): string | null => {
-    const exposures = exposuresByPin.get(versionedPinKey(obs)) ?? [];
+    const exposures = exposuresByPin.get(versionedPinKey(obs, defaultWorkspaceId)) ?? [];
     const exposure = exposures.find((exp) => exp.start_byte <= obs.mention_span.abs_start &&
       exp.end_byte >= obs.mention_span.abs_end) ?? exposures[0];
     const resolved = exposure === undefined ? undefined : resolveSpanTurnAttribution(exposure, obs.mention_span);
@@ -102,7 +103,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     if (actor !== undefined && normalizeBindingValue(actor) === "assistant") return "assistant";
     return resolved?.host_role ?? null;
   };
-  const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin);
+  const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin, defaultWorkspaceId);
   const { components, disqualified, canonicalize, superseded, aliasEvidence } = summarizeComponents(
     contract, observations, postCutoffObservations, eqEdges, diffEdges, ctx, speakerFor, quoteFor
   );
@@ -444,10 +445,11 @@ function selectRepresentative(
 /** Slices verified quote bytes from delivered exposures when covered, never raw untrusted verbatim_text. */
 function verifiedDeliveredQuote(
   obs: GroundedObservation,
-  exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>
+  exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>,
+  defaultWorkspaceId: string
 ): string {
   const span = obs.mention_span;
-  const exps = exposuresByPin.get(versionedPinKey(span, obs.workspace_id)) ?? [];
+  const exps = exposuresByPin.get(versionedPinKey(span, obs.workspace_id || defaultWorkspaceId)) ?? [];
   if (exps.length > 0 && span.abs_end > span.abs_start) {
     const overlaps = exps.flatMap((exp) => {
       const start_byte = Math.max(span.abs_start, exp.start_byte);

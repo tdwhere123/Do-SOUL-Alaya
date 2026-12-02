@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
-  CallerTaskEvidenceRequestSchema, type GroundedObservationInput, type ObservationMeasure
+  CallerTaskEvidenceRequestSchema, type GroundedObservationInput, type ObservationMeasure, type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 import { admitGroundedObservations, bindCallerTaskEvidence, reduceTaskEvidence, requireHostSpan } from "../../../index.js";
+import type { GuardWorldModel } from "../../../recall/observation/guard-model.js";
 import { resolveSpanTurnAttribution } from "../../../recall/observation/span-catalog.js";
+import { assembleEvidenceSynthesis } from "../../../recall/observation/task-evidence-synthesis.js";
 import { admitObs, catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 const contract = { task_revision: "rev-plan", objective: { kind: "enumerate" } };
@@ -181,5 +183,44 @@ describe("caller observation admission", () => {
       temporal_reading: { kind: "undated" }
     }], { verify_proposal_operands: true });
     expect(gradRes.results[0]?.status).toBe("admitted");
+  });
+
+  it("attributes speakers and slices verified quotes when exposure omits workspace_id", () => {
+    const guardModel: GuardWorldModel = { mode: "exact_under_guard_model", variables: [], worlds: [new Map()] };
+    const runWithOmittedExposureWorkspace = (rootId: string, text: string, phrase: string) => {
+      const exp = makeExp(rootId, text, undefined, undefined, "ws-prod");
+      const cat = catWith(exp, [phrase]);
+      const rawObs = admitObs(cat, `obs-${rootId}`, phrase);
+      const obs = { ...rawObs, mention_span: { ...rawObs.mention_span, text: "unverified-fallback" } };
+      const exposure = { ...exp, workspace_id: undefined } as unknown as SourceExposureDescriptor;
+      return assembleEvidenceSynthesis({
+        contract: contractFor({ kind: "enumerate" }),
+        observations: [obs],
+        eqEdges: [],
+        diffEdges: [],
+        exposures: [exposure],
+        guardModel,
+        feasibleGuardModel: guardModel,
+        constraints: [],
+        semanticStatus: "certified_complete",
+        scopeStatus: "exhausted_under_contract"
+      }).evidence_synthesis;
+    };
+
+    const melSynth = runWithOmittedExposureWorkspace(
+      "mel-yoga",
+      "User: Melanie: I started taking yoga on Wednesdays.\n",
+      "taking yoga on Wednesdays"
+    );
+    expect(melSynth.confirmed_components[0]?.speaker).toBe("Melanie");
+    expect(melSynth.confirmed_components[0]?.representative_quote).toBe("taking yoga on Wednesdays");
+
+    const userSynth = runWithOmittedExposureWorkspace(
+      "user-zumba",
+      "User: I attend Zumba on Tuesdays.\n",
+      "attend Zumba on Tuesdays"
+    );
+    expect(userSynth.confirmed_components[0]?.speaker).toBe("user");
+    expect(userSynth.confirmed_components[0]?.representative_quote).toBe("attend Zumba on Tuesdays");
   });
 });
