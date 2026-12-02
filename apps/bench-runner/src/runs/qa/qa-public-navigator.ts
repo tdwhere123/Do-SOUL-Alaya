@@ -16,8 +16,8 @@ import {
 } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectOpenPointerRows } from "./qa-public-recall.js";
 import {
-  collectReceiptFollowupQueries, collectReceiptOpenPointerPlans, formatReceiptGapsBlock,
-  inspectTaskDeliveryReceipt, isRound1ReceiptSettled, type ParsedTaskDeliveryReceipt
+  collectReceiptReads, formatReceiptGapsBlock,
+  inspectTaskDeliveryReceipt, isRound1ReceiptSettled, receiptPointerArgs, type ParsedTaskDeliveryReceipt
 } from "./qa-receipt-feedback.js";
 import { packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet, type UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
@@ -370,31 +370,40 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     const onRound2PointerFailure = (code: RecoverablePointerCode): void => {
       if (code === "VALIDATION" || code === "RESOURCE_EXHAUSTED") round2TaskFailures.push(code);
     };
-    const round2Queries = collectReceiptFollowupQueries(receipt1, proposed, plan.premiseGoals, [input.question, ...round1Queries]);
-    const round2Recalls: Array<{ readonly query: string; readonly response: unknown }> = [];
-    for (const fq of round2Queries) {
-      const coords = adaptCoordinatesForQuery(queryCoordinates, fq);
-      try {
-        const resp = await input.runRecall(buildPublicRecallArgs(fq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) }));
-        bridgeResponses.push(resp); round2Recalls.push({ query: fq, response: resp });
-      } catch (error) {
-        const code = recoverableTaskCode(error);
-        if (code === undefined) throw error;
-        round2TaskFailures.push(code);
-      }
-    }
-    const openedRootIds = collectZeroPrefixCoveredRootIds(pointerAcq.pointerResponses, pointerAcq.openedSlotRootIds, pointerAcq.openedSlotCoverage);
-    const receiptPlans = collectReceiptOpenPointerPlans({
-      receipt: receipt1, proposals1: proposed, dirMenu, recalls: [round1Run.response, ...bridgeResponses, initialRecall],
-      openedSlotKeys: pointerAcq.openedSlotKeys, openedRootIds
+    const workspaceId = input.workspaceId ?? receipt1.workspaceId;
+    const reads = collectReceiptReads({
+      actions: receipt1.nextActions, proposals: proposed, dirMenu, workspaceId,
+      openedSlotKeys: pointerAcq.openedSlotKeys, priorQueries: [input.question, ...round1Queries]
     });
+    const seenResponses = [round1Run.response, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses];
+    const round2Queries: string[] = [];
+    const round2Recalls: Array<{ readonly query: string; readonly response: unknown }> = [];
     const round2DirPrepended: unknown[] = [], round2OtherPtrs: unknown[] = [];
-    for (const rp of receiptPlans) {
-      if (pointerAcq.stats.openPointerAttempts >= MAX_OPEN_POINTER_TOTAL) break;
-      const dest = rp.isDirectory ? round2DirPrepended : round2OtherPtrs;
-      const resp = await tryOpenTrackedPointer(pointerAcq, rp.args, rp.kind, openFullPointer, dest, onRound2PointerFailure);
-      if (resp !== undefined && rp.isDirectory) {
-        const rid = extractResponseRootId(pointerAcq, rp.args, resp);
+    for (const read of reads) {
+      if (read.kind === "bridge_recall") {
+        round2Queries.push(read.query);
+        const coords = adaptCoordinatesForQuery(queryCoordinates, read.query);
+        try {
+          const resp = await input.runRecall(buildPublicRecallArgs(read.query, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) }));
+          bridgeResponses.push(resp);
+          seenResponses.push(resp);
+          round2Recalls.push({ query: read.query, response: resp });
+        } catch (error) {
+          const code = recoverableTaskCode(error);
+          if (code === undefined) throw error;
+          round2TaskFailures.push(code);
+        }
+        continue;
+      }
+      if (pointerAcq.stats.openPointerAttempts >= MAX_OPEN_POINTER_TOTAL) continue;
+      const args = receiptPointerArgs(read, seenResponses, workspaceId);
+      if (args === undefined) continue;
+      const dest = read.kind === "open_directory" ? round2DirPrepended : round2OtherPtrs;
+      const resp = await tryOpenTrackedPointer(pointerAcq, args, read.kind, openFullPointer, dest, onRound2PointerFailure);
+      if (resp === undefined) continue;
+      seenResponses.push(resp);
+      if (read.kind === "open_directory") {
+        const rid = extractResponseRootId(pointerAcq, args, resp);
         if (rid !== undefined) round2RootIds.add(rid);
       }
     }

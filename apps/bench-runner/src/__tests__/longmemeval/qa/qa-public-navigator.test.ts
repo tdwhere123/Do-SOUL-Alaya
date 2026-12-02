@@ -16,7 +16,7 @@ import { adaptCoordinatesForQuery, runPublicQaNavigation } from "../../../runs/q
 import { COORDINATE_PLANNER_SYSTEM, planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
 import { isProduciblePremiseVarKey, normalizePremiseVarKey } from "../../../runs/qa/qa-proposal-grounding.js";
 import {
-  collectReceiptFollowupQueries, collectReceiptOpenPointerPlans, inspectTaskDeliveryReceipt
+  collectReceiptReads, inspectTaskDeliveryReceipt
 } from "../../../runs/qa/qa-receipt-feedback.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
 import {
@@ -2501,6 +2501,8 @@ describe("qa-public-navigator", () => {
                 semantic_status: "partial_with_bounds",
                 scope_status: "open",
                 unopened_directory_labels: ["R15"],
+                next_actions: [{ kind: "open_directory_entry", label: "R15", matched_tokens: ["studio"],
+                  target: { kind: "delivery_slot", workspace_id: "ws-qa", delivery_id: "del-r1-task", label: "R15" } }],
                 dropped_or_stale_observation_ids: [],
                 unresolved_residuals: [{ kind: "unwitnessed_premise_goal", goal_id: "g2", missing_bindings: ["referent"], missing_output_vars: [], candidate_observation_ids: [] }],
                 evidence_synthesis: {
@@ -2683,20 +2685,15 @@ describe("qa-public-navigator", () => {
 
     const parsedReceipt = inspectTaskDeliveryReceipt({ task_delivery_receipt: schemaValidReceipt });
     expect(parsedReceipt.nextActions.map((a) => a.kind)).toEqual(["open_at", "adjacent_turns", "open_directory_entry", "bridge_recall"]);
-    const emptyProposals = {
-      request: { mode: "select" as const, contract: { objective: { kind: "open_qa" as const }, subject_requirement: "any" as const, temporal_requirement: { kind: "any" as const }, allowed_realization_states: ["realized_current" as const], declared_scope: { domain_id: "recall-open", scope_kind: "open_corpus" as const }, contract_version: 1 as const, task_revision: "caller-task-1" } },
-      status: "ok" as const, count: 1, directoryRefs: [], followupQueries: []
-    };
-    expect(collectReceiptFollowupQueries(parsedReceipt, emptyProposals, undefined, ["When is kiln firing?"])).toEqual([
-      "pottery kiln"
-    ]);
-    const directPlans = collectReceiptOpenPointerPlans({
-      receipt: parsedReceipt, proposals1: emptyProposals, dirMenu: [], recalls: [], openedSlotKeys: new Set(), openedRootIds: new Set()
+    const directPlans = collectReceiptReads({
+      actions: parsedReceipt.nextActions, proposals: { directoryRefs: [], followupQueries: [] },
+      priorQueries: ["When is kiln firing?"], dirMenu: [], openedSlotKeys: new Set()
     });
     expect(directPlans).toEqual([
-      { kind: "continue_incomplete", isDirectory: false, args: { source_target: { root_kind: "source_record", root_id: "sha256:root-cont", source_version: "v1", content_digest: digest }, start_offset: 1024, byte_budget: 24_576 } },
-      { kind: "expand_short_turn", isDirectory: false, args: { source_target: { root_kind: "source_record", root_id: "sha256:root-adj", source_version: "v1", content_digest: digest }, adjacent_turns: 1, byte_budget: 24_576 } },
-      { kind: "open_directory", isDirectory: true, slotKey: "del-r1-task:R19", args: { delivery_id: "del-r1-task", label: "R19", byte_budget: 24_576, adjacent_turns: 2 } }
+      { kind: "continue_incomplete", target: { kind: "pinned_source", workspace_id: "ws-qa", root_id: "sha256:root-cont", source_version: "v1", content_digest: digest }, window: { start_offset: 1024 } },
+      { kind: "expand_short_turn", target: { kind: "pinned_source", workspace_id: "ws-qa", root_id: "sha256:root-adj", source_version: "v1", content_digest: digest }, window: { adjacent_turns: 1 } },
+      { kind: "open_directory", target: { kind: "delivery_slot", workspace_id: "ws-qa", delivery_id: "del-r1-task", label: "R19" }, window: { adjacent_turns: 2 } },
+      { kind: "bridge_recall", query: "pottery kiln" }
     ]);
 
     const call2Prompts: string[] = [];
@@ -3041,7 +3038,7 @@ describe("qa-public-navigator", () => {
     expect(weekdaySoleBuilt.request.observation_proposals?.[1]).toMatchObject({ bindings: { entity: "yoga", weekday: "1" }, binding_assertions: { weekday: "5" } });
   });
 
-  it("dispatches nonzero delivery_slot open_at continuation in collectReceiptOpenPointerPlans and runPublicQaNavigation", async () => {
+  it("dispatches a nonzero continuation offset for a delivered slot", async () => {
     const digest = `sha256:${"f".repeat(64)}`;
     const schemaValidReceipt = TaskDeliveryReceiptSchema.parse({
       schema_version: 1,
@@ -3104,18 +3101,14 @@ describe("qa-public-navigator", () => {
     });
 
     const parsedReceipt = inspectTaskDeliveryReceipt({ task_delivery_receipt: schemaValidReceipt });
-    const emptyProposals = {
-      request: { mode: "select" as const, contract: { objective: { kind: "open_qa" as const }, subject_requirement: "any" as const, temporal_requirement: { kind: "any" as const }, allowed_realization_states: ["realized_current" as const], declared_scope: { domain_id: "recall-open", scope_kind: "open_corpus" as const }, contract_version: 1 as const, task_revision: "caller-task-1" } },
-      status: "ok" as const, count: 1, directoryRefs: [], followupQueries: []
-    };
-    const slotPlans = collectReceiptOpenPointerPlans({
-      receipt: parsedReceipt, proposals1: emptyProposals, dirMenu: [], recalls: [], openedSlotKeys: new Set(), openedRootIds: new Set()
+    const slotPlans = collectReceiptReads({
+      actions: parsedReceipt.nextActions, proposals: { directoryRefs: [], followupQueries: [] },
+      priorQueries: [], dirMenu: [], openedSlotKeys: new Set()
     });
     expect(slotPlans).toEqual([
       {
         kind: "continue_incomplete",
-        isDirectory: false,
-        args: { delivery_id: "del-r1-task", label: "R01", start_offset: 1024, byte_budget: 24_576 }
+        target: { kind: "delivery_slot", workspace_id: "ws-qa", delivery_id: "del-r1-task", label: "R01" }, window: { start_offset: 1024 }
       }
     ]);
 

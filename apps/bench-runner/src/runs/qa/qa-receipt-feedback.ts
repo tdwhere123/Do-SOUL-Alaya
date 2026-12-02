@@ -1,18 +1,17 @@
+import { versionedPinKey } from "@do-soul/alaya-core";
 import {
-  GapLegalActionSchema, PhysicalByteIntervalSchema, ScopeInventoryPinSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
+  GapLegalActionSchema, PhysicalByteIntervalSchema, RecallLabelSchema, ScopeInventoryPinSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
   type GapLegalAction, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
-import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
+import { asPublicRecord, collectOpenPointerRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
 import type { UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
 import type { BuiltTaskEvidenceProposals } from "./qa-task-evidence-proposals.js";
 import { parseGuardWitnessSpans } from "./qa-visible-calculation.js";
 
-const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_ROUND2_QUERIES = 4;
 
 export interface ParsedTaskDeliveryReceipt {
-  readonly deliveryId?: string;
   readonly workspaceId?: string;
   readonly recoverableOperandPins?: readonly PhysicalByteInterval[];
   readonly recoverableProofPins?: readonly PhysicalByteInterval[];
@@ -27,12 +26,14 @@ export interface ParsedTaskDeliveryReceipt {
   readonly nextActions: readonly GapLegalAction[];
 }
 
-export interface ReceiptOpenPointerPlan {
+type ActionTarget = Exclude<GapLegalAction, { kind: "bridge_recall" }>["target"];
+interface ReceiptPointerRead {
   readonly kind: "continue_incomplete" | "open_directory" | "expand_short_turn";
-  readonly isDirectory: boolean;
-  readonly slotKey?: string;
-  readonly args: Record<string, unknown>;
+  readonly target: Extract<ActionTarget, { kind: "pinned_source" }> | Readonly<{ kind: "delivery_slot"; workspace_id?: string; delivery_id: string; label: string }>;
+  readonly window: { readonly start_offset: number } | { readonly adjacent_turns: number };
 }
+
+type ReceiptRead = ReceiptPointerRead | Readonly<{ kind: "bridge_recall"; query: string }>;
 
 const toStringArray = (raw: unknown): string[] =>
   Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((s) => s.trim()) : [];
@@ -62,7 +63,6 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
   const synthesis = asPublicRecord(receipt?.evidence_synthesis);
   const relJoin = asPublicRecord(synthesis?.relational_join);
   const status = SemanticStatusSchema.safeParse(receipt?.semantic_status);
-  const deliveryId = receipt?.delivery_id ?? top?.delivery_id;
   const recoverable = new Set(toStringArray(receipt?.recoverable_observation_ids));
   const recoverableEdges = new Set(toStringArray(receipt?.recoverable_edge_ids));
   const collectPinnedSpans = (rawEntries: unknown, idField: string, allowedIds: ReadonlySet<string>): PhysicalByteInterval[] | undefined =>
@@ -92,7 +92,6 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
     ? undefined
     : [...(pins ?? []), ...(edgePins ?? []), ...guardPins, ...inventoryPins];
   return {
-    ...(typeof deliveryId === "string" ? { deliveryId } : {}),
     ...(typeof receipt?.workspace_id === "string" ? { workspaceId: receipt.workspace_id } : {}),
     ...(pins === undefined ? {} : { recoverableOperandPins: pins }),
     ...(proofPins === undefined ? {} : { recoverableProofPins: proofPins }),
@@ -121,146 +120,74 @@ export function isRound1ReceiptSettled(receipt: ParsedTaskDeliveryReceipt, propo
     receipt.nextActions.length === 0;
 }
 
-/** Collects deduplicated Round-2 recall queries from Call-2a followups, receipt next_actions, and missing premise gaps. */
-export function collectReceiptFollowupQueries(
-  receipt: ParsedTaskDeliveryReceipt, proposals1: BuiltTaskEvidenceProposals,
-  premiseGoals: readonly PremiseGoal[] | undefined, priorQueries: readonly string[]
-): readonly string[] {
-  const seen = new Set(priorQueries.map((q) => q.trim().toLowerCase()));
-  const out: string[] = [];
-  const pushQuery = (raw: string): void => {
-    const cleaned = raw.trim();
-    if (out.length >= MAX_ROUND2_QUERIES || cleaned.length === 0 || seen.has(cleaned.toLowerCase())) return;
-    seen.add(cleaned.toLowerCase());
-    out.push(cleaned);
-  };
-  for (const action of receipt.nextActions) {
-    if (action.kind !== "bridge_recall") continue;
-    pushQuery(bridgeRecallQuery(action));
-  }
-  if (out.length === 0) {
-    const goalById = new Map((premiseGoals ?? []).map((g) => [g.goal_id, g]));
-    for (const gap of receipt.unresolvedResiduals) {
-      if (gap.kind !== "missing_join_counterpart" && gap.kind !== "unwitnessed_premise_goal") continue;
-      const goal = typeof gap.goal_id === "string" ? goalById.get(gap.goal_id) : undefined;
-      const goalText = goal?.predicate ?? goal?.focus_tokens?.join(" ") ?? "";
-      const bound = typeof gap.bound_value === "string" ? gap.bound_value : "";
-      pushQuery(`${bound} ${goalText}`.trim());
+/** A pinned action omits root_kind. Use a public handle for the same physical pin, including one delivered by an earlier read. */
+export function receiptPointerArgs(read: ReceiptPointerRead, responses: readonly unknown[], workspaceId?: string): Record<string, unknown> | undefined {
+  const { target } = read, window = { ...read.window, byte_budget: 24_576 };
+  if (target.kind === "delivery_slot") return { delivery_id: target.delivery_id, label: target.label, ...window };
+  const key = versionedPinKey(target);
+  for (const response of responses) {
+    const rows = collectPublicRecallRows(response);
+    for (const row of rows.length > 0 ? rows : collectOpenPointerRows(response)) {
+      const raw = sourceTargetOf(row);
+      if (raw?.root_id !== target.root_id) continue;
+      const handle = parseCleanSourceTarget(raw);
+      const ws = typeof raw.workspace_id === "string" ? raw.workspace_id : workspaceId ?? target.workspace_id;
+      if (handle !== undefined && versionedPinKey(handle, ws) === key) return { source_target: handle, ...window };
     }
   }
-  for (const fq of proposals1.followupQueries) pushQuery(fq);
-  return out;
+  const handle = parseCleanSourceTarget({ ...target, root_kind: "source_record" });
+  if (handle !== undefined) return { source_target: handle, ...window };
+  return target.delivery_id !== undefined && RecallLabelSchema.safeParse(target.label).success
+    ? { delivery_id: target.delivery_id, label: target.label, ...window } : undefined;
 }
 
-function buildPointerArgsFromTarget(
-  rawTarget: unknown, rootKindById: ReadonlyMap<string, string>, extra: Record<string, unknown>
-): Record<string, unknown> | undefined {
-  const target = asPublicRecord(rawTarget);
-  if (target === undefined) return undefined;
-  const deliveryId = typeof target.delivery_id === "string" && target.delivery_id.length > 0 ? target.delivery_id : undefined;
-  const label = typeof target.label === "string" && RECALL_LABEL_RE.test(target.label) ? target.label : undefined;
-  const isDeliverySlot = target.kind === "delivery_slot";
-  if (deliveryId !== undefined && label !== undefined && isDeliverySlot) {
-    return { delivery_id: deliveryId, label, ...extra };
-  }
-  const cleanTarget = parseCleanSourceTarget({
-    ...target,
-    ...(typeof target.root_kind === "string" ? {} : { root_kind: rootKindById.get(String(target.root_id ?? "")) ?? "source_record" })
-  });
-  if (cleanTarget !== undefined) return { source_target: cleanTarget, ...extra };
-  return deliveryId !== undefined && label !== undefined ? { delivery_id: deliveryId, label, ...extra } : undefined;
-}
-
-/** Plans Round-2 pointer opens from Call-2a directoryRefs, receipt unopened_directory_labels, next_actions, and residual gaps. */
-export function collectReceiptOpenPointerPlans(input: Readonly<{
-  receipt: ParsedTaskDeliveryReceipt; proposals1: BuiltTaskEvidenceProposals;
-  dirMenu: readonly UnopenedDirectoryMenuEntry[]; recalls: readonly unknown[];
-  openedSlotKeys: ReadonlySet<string>; openedRootIds: ReadonlySet<string>;
-}>): readonly ReceiptOpenPointerPlan[] {
+/** Dispatch Core's ordered actions first. A residual describes missing evidence and may have no routable target. */
+export function collectReceiptReads(input: Readonly<{
+  actions: readonly GapLegalAction[];
+  proposals: Pick<BuiltTaskEvidenceProposals, "followupQueries" | "directoryRefs">;
+  priorQueries: readonly string[];
+  workspaceId?: string | undefined;
+  dirMenu: readonly UnopenedDirectoryMenuEntry[];
+  openedSlotKeys: ReadonlySet<string>;
+}>): readonly ReceiptRead[] {
   const dirByRef = new Map(input.dirMenu.map((d) => [d.ref, d]));
-  const rootKindById = new Map<string, string>();
-  const rowByRootId = new Map<string, { deliveryId?: string; row: Record<string, unknown> }>();
-  const deliveriesByLabel = new Map<string, Set<string>>();
-  const rememberSlot = (label: string, delivery: string): void => {
-    const deliveries = deliveriesByLabel.get(label) ?? new Set<string>();
-    deliveries.add(delivery);
-    deliveriesByLabel.set(label, deliveries);
+  const plans: ReceiptRead[] = [], seenCallKeys = new Set<string>();
+  const seenQueries = new Set(input.priorQueries.map((q) => q.trim().toLowerCase()));
+  let queryCount = 0;
+  const pushQuery = (raw: string): void => {
+    const query = raw.trim(), key = query.toLowerCase();
+    if (!query || seenQueries.has(key) || queryCount >= MAX_ROUND2_QUERIES) return;
+    seenQueries.add(key);
+    queryCount++;
+    plans.push({ kind: "bridge_recall", query });
   };
-  for (const entry of input.dirMenu) rememberSlot(entry.label, entry.deliveryId);
-  for (const recall of input.recalls) {
-    const rec = asPublicRecord(recall);
-    const deliveryId = typeof rec?.delivery_id === "string" && rec.delivery_id.length > 0 ? rec.delivery_id : undefined;
-    for (const row of collectPublicRecallRows(recall)) {
-      const target = sourceTargetOf(row);
-      if (typeof target?.root_id === "string" && typeof target?.root_kind === "string") rootKindById.set(target.root_id, target.root_kind);
-      if (typeof target?.root_id === "string" && !rowByRootId.has(target.root_id)) rowByRootId.set(target.root_id, { ...(deliveryId === undefined ? {} : { deliveryId }), row });
-    }
-    if (deliveryId !== undefined) {
-      for (const entry of collectDirectoryRows(recall)) {
-        const lbl = typeof entry.label === "string" && RECALL_LABEL_RE.test(entry.label) ? entry.label : undefined;
-        if (lbl !== undefined) rememberSlot(lbl, deliveryId);
-      }
-    }
-  }
-
-  const plans: ReceiptOpenPointerPlan[] = [], seenCallKeys = new Set<string>();
-  const pushPlan = (plan: ReceiptOpenPointerPlan): void => {
-    if (plan.slotKey !== undefined && input.openedSlotKeys.has(plan.slotKey)) return;
-    const key = JSON.stringify(plan.args);
+  const pushPlan = (kind: ReceiptPointerRead["kind"], target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"]): void => {
+    if (input.workspaceId !== undefined && target.workspace_id !== undefined && target.workspace_id !== input.workspaceId) return;
+    if (target.kind === "delivery_slot" && !RecallLabelSchema.safeParse(target.label).success) return;
+    const slotKey = kind === "open_directory" && target.kind === "delivery_slot" ? `${target.delivery_id}:${target.label}` : undefined;
+    if (slotKey !== undefined && input.openedSlotKeys.has(slotKey)) return;
+    const address = target.kind === "delivery_slot" ? [target.delivery_id, target.label] : versionedPinKey(target);
+    const key = JSON.stringify([address, window]);
     if (seenCallKeys.has(key)) return;
     seenCallKeys.add(key);
-    plans.push(plan);
-  };
-  const pushDirectorySlot = (deliveryId: string, label: string): void => {
-    if (!RECALL_LABEL_RE.test(label)) return;
-    pushPlan({
-      kind: "open_directory", isDirectory: true, slotKey: `${deliveryId}:${label}`,
-      args: { delivery_id: deliveryId, label, byte_budget: 24_576, adjacent_turns: 2 }
-    });
+    plans.push({ kind, target, window });
   };
 
-  for (const action of input.receipt.nextActions) {
-    if (action.kind === "open_directory_entry") {
-      const deliveryId = action.target.delivery_id;
-      const label = action.target.label ?? action.label;
-      if (action.target.kind === "pinned_source") {
-        const args = buildPointerArgsFromTarget(action.target, rootKindById, { adjacent_turns: 2, byte_budget: 24_576 });
-        if (args !== undefined) pushPlan({ kind: "open_directory", isDirectory: true, args });
-      } else if (deliveryId !== undefined && RECALL_LABEL_RE.test(label)) {
-        pushDirectorySlot(deliveryId, label);
-      }
+  for (const action of input.actions) {
+    if (action.kind === "bridge_recall") {
+      pushQuery(bridgeRecallQuery(action));
+    } else if (action.kind === "open_directory_entry") {
+      pushPlan("open_directory", action.target, { adjacent_turns: 2 });
     } else if (action.kind === "adjacent_turns") {
-      const args = buildPointerArgsFromTarget(action.target, rootKindById, { adjacent_turns: action.adjacent_turns, byte_budget: 24_576 });
-      if (args !== undefined) pushPlan({ kind: "expand_short_turn", isDirectory: false, args });
+      pushPlan("expand_short_turn", action.target, { adjacent_turns: action.adjacent_turns });
     } else if (action.kind === "open_at") {
-      const args = buildPointerArgsFromTarget(action.target, rootKindById, { start_offset: action.byte_offset, byte_budget: 24_576 });
-      if (args !== undefined) pushPlan({ kind: "continue_incomplete", isDirectory: false, args });
+      pushPlan("continue_incomplete", action.target, { start_offset: action.byte_offset });
     }
   }
-  for (const gap of input.receipt.unresolvedResiduals) {
-    const rootId = typeof gap.root_id === "string" ? gap.root_id : "";
-    const hit = rootId.length > 0 ? rowByRootId.get(rootId) : undefined;
-    if (hit === undefined) continue;
-    const target = sourceTargetOf(hit.row);
-    if (gap.kind === "truncated_carrier_boundary") {
-      const cov = asPublicRecord(hit.row.coverage);
-      const offset = gap.direction === "before" ? 0 : typeof cov?.next_offset === "number" ? cov.next_offset : undefined;
-      if (offset === undefined || (offset === 0 && input.openedRootIds.has(rootId))) continue;
-      const args = buildPointerArgsFromTarget(target, rootKindById, { start_offset: offset, byte_budget: 24_576 });
-      if (args !== undefined) pushPlan({ kind: "continue_incomplete", isDirectory: false, args });
-    } else if (gap.kind === "unresolved_collective_or_deictic_referent") {
-      const args = buildPointerArgsFromTarget(target, rootKindById, { adjacent_turns: 2, byte_budget: 24_576 });
-      if (args !== undefined) pushPlan({ kind: "expand_short_turn", isDirectory: false, args });
-    }
-  }
-  for (const label of input.receipt.unopenedDirectoryLabels) {
-    const possible = deliveriesByLabel.get(label);
-    const delivery = input.receipt.deliveryId ?? (possible?.size === 1 ? [...possible][0] : undefined);
-    if (delivery !== undefined) pushDirectorySlot(delivery, label);
-  }
-  for (const ref of input.proposals1.directoryRefs) {
+  for (const query of input.proposals.followupQueries) pushQuery(query);
+  for (const ref of input.proposals.directoryRefs) {
     const entry = dirByRef.get(ref);
-    if (entry !== undefined) pushDirectorySlot(entry.deliveryId, entry.label);
+    if (entry !== undefined) pushPlan("open_directory", { kind: "delivery_slot", delivery_id: entry.deliveryId, label: entry.label }, { adjacent_turns: 2 });
   }
   return plans;
 }

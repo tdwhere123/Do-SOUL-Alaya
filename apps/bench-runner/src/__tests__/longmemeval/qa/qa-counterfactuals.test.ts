@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { CallerTaskEvidenceRequestSchema } from "@do-soul/alaya-protocol";
 import { buildQaAnswerContextReceipt, publicRecallReaderExtras } from "../../../runs/qa/qa-answer-context.js";
 import { extractExplicitAsOfDate, parseNavigationPlan, planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
 import { planDeterministicOpenPointers } from "../../../runs/qa/qa-public-acquisition.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
-import { collectReceiptOpenPointerPlans, inspectTaskDeliveryReceipt } from "../../../runs/qa/qa-receipt-feedback.js";
+import { collectReceiptReads } from "../../../runs/qa/qa-receipt-feedback.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
 import { buildTaskEvidenceProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 import { readPublicCalculationDisclosure, verifyAndFilterCalculationForVisibleBytes, getCalculationProofBundle } from "../../../runs/qa/qa-visible-calculation.js";
@@ -105,25 +104,12 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     const dirMenu = collectUnopenedDirectoryMenu([initialRecall], new Set());
     expect(dirMenu.map((d) => `${d.ref}:${d.label}`)).toEqual(["D01:R17", "D02:R26"]);
 
-    const receiptPlans = collectReceiptOpenPointerPlans({
-      receipt: {
-        deliveryId: "del-pool",
-        rejectedProposals: [],
-        recoverableObservationIds: [],
-        droppedOrStaleObservationIds: [],
-        unopenedDirectoryLabels: ["R17"],
-        unresolvedResiduals: [],
-        partialBindings: [],
-        goalSatisfaction: [],
-        nextActions: []
-      },
-      proposals1: { request: CallerTaskEvidenceRequestSchema.parse({ mode: "select", contract: { objective: { kind: "open_qa" } } }), status: "empty", count: 0, directoryRefs: [], followupQueries: [] },
-      dirMenu: [],
-      recalls: [initialRecall],
-      openedSlotKeys: new Set(),
-      openedRootIds: new Set()
+    const receiptPlans = collectReceiptReads({
+      actions: [{ kind: "open_directory_entry", label: "R17", matched_tokens: ["Berlin"],
+        target: { kind: "delivery_slot", workspace_id: "work", delivery_id: "del-pool", label: "R17" } }],
+      proposals: { directoryRefs: [], followupQueries: [] }, priorQueries: [], dirMenu, openedSlotKeys: new Set()
     });
-    expect(receiptPlans.some((p) => p.kind === "open_directory" && p.args.label === "R17")).toBe(true);
+    expect(receiptPlans.some((p) => p.kind === "open_directory" && p.target.delivery_id === "del-pool" && p.target.label === "R17")).toBe(true);
   });
 
   it("Counterfactual #4.2: carries Round-2 bridge query tokens into collectCandidateSpanMenu (capped at 32) and triggers Round-2 grounding", async () => {
@@ -233,7 +219,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
 
     expect(round2GroundingPrompt).toContain("Quasar opens Fridays.");
     expect(nav.taskEvidence.observation_proposals).toHaveLength(2);
-    expect(inspectTaskDeliveryReceipt(nav.finalRecall).deliveryId).toBe("del-r2-final");
+    expect(nav.finalRecall).toMatchObject({ delivery_id: "del-r2-final" });
   });
 
   it("Counterfactual #5.1: serializes referent_resolution, preserves distinct interpretations on one span, and filters/renders conditional_endpoint_alternatives", async () => {
