@@ -1,6 +1,7 @@
 import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals, versionedPinKey } from "@do-soul/alaya-core";
 import {
-  GapLegalActionSchema, RecallLabelSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
+  GapLegalActionSchema, PassageSourceDisclosureSchema, RecallLabelSchema, SemanticStatusSchema, SourceDisclosureSchema,
+  TaskObservationGapSchema, bridgeRecallQuery, sourceDisclosure,
   type GapLegalAction, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import {
@@ -243,18 +244,44 @@ export function hasNewReceiptSourceIntervals(
   }, coverage, workspaceId));
 }
 
-function hasVerifiedAdjacentCoverage(
-  pinKey: string, continuity: Record<string, unknown> | undefined, pointerResponses: readonly unknown[],
-  adjacentPointerActions: ReadonlyMap<unknown, Record<string, unknown>>,
-  project: (row: Record<string, unknown>, known: readonly PhysicalByteInterval[], digests?: ReadonlySet<string>) => ReturnType<typeof projectReaderSourceRow>,
-  knownPins: readonly PhysicalByteInterval[], workspaceId?: string
-): boolean {
+function extractDisclosureAsOf(raw: unknown): string | undefined {
+  const passage = PassageSourceDisclosureSchema.safeParse(raw);
+  if (passage.success) return passage.data.evaluated_as_of;
+  const tuple = SourceDisclosureSchema.safeParse(raw);
+  return tuple.success ? sourceDisclosure(tuple.data).evaluated_as_of : undefined;
+}
+
+function extractEvaluatedAsOf(page: unknown, row?: Record<string, unknown>): string | undefined {
+  const rec = asPublicRecord(page);
+  const nonEmpty = (v: unknown) => (typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined);
+  const direct = nonEmpty(rec?.as_of) ?? nonEmpty(asPublicRecord(rec?.index)?.as_of) ??
+    extractDisclosureAsOf(row?.source_disclosure) ?? extractDisclosureAsOf(asPublicRecord(rec?.shared_qualifiers)?.source_disclosure);
+  if (direct !== undefined) return direct;
+  for (const r of collectResponseRows(page)) {
+    const asOf = extractDisclosureAsOf(r.source_disclosure);
+    if (asOf !== undefined) return asOf;
+  }
+  return undefined;
+}
+
+function hasVerifiedAdjacentCoverage(input: Readonly<{
+  pinKey: string; requiredRadius: number; bridgeAsOf: string | undefined; continuity: Record<string, unknown> | undefined;
+  pointerResponses: readonly unknown[]; adjacentPointerActions: ReadonlyMap<unknown, Record<string, unknown>>;
+  deliveryAsOfById: ReadonlyMap<string, string>; knownPins: readonly PhysicalByteInterval[]; workspaceId?: string | undefined;
+  project: (row: Record<string, unknown>, known: readonly PhysicalByteInterval[], digests?: ReadonlySet<string>) => ReturnType<typeof projectReaderSourceRow>;
+}>): boolean {
+  const { pinKey, requiredRadius, bridgeAsOf, continuity, pointerResponses, adjacentPointerActions, deliveryAsOfById, knownPins, workspaceId, project } = input;
+  if (bridgeAsOf === undefined) return false;
   for (const resp of pointerResponses) {
     const req = adjacentPointerActions.get(resp);
-    if (typeof req?.adjacent_turns !== "number" || req.adjacent_turns < 2 ||
+    if (typeof req?.adjacent_turns !== "number" || req.adjacent_turns < requiredRadius ||
       (req.start_offset !== undefined && req.start_offset !== 0) || typeof req.byte_budget !== "number") continue;
     const ptrRows = collectOpenPointerRows(resp), primary = ptrRows[0];
     if (primary === undefined) continue;
+    const respAsOf = typeof req.delivery_id === "string"
+      ? (extractEvaluatedAsOf(resp, primary) ?? deliveryAsOfById.get(req.delivery_id))
+      : extractEvaluatedAsOf(resp, primary);
+    if (respAsOf !== bridgeAsOf) continue;
     const primaryProj = project(primary, knownPins), pSpan = asPublicRecord(sourceTargetOf(primary)?.span);
     if (primaryProj.pin === undefined || !primaryProj.allFragmentsPinned ||
       versionedPinKey(primaryProj.pin, workspaceId) !== pinKey || pSpan?.content_start !== 0 || pSpan.content_complete !== true) continue;
@@ -262,12 +289,10 @@ function hasVerifiedAdjacentCoverage(
     const adjRows = ptrRows.slice(1);
     for (const adjRow of adjRows) {
       const adjProj = project(adjRow, knownPins), aSpan = asPublicRecord(sourceTargetOf(adjRow)?.span);
-      if (adjProj.pin === undefined || !adjProj.allFragmentsPinned || aSpan?.content_start !== 0 || aSpan.content_complete !== true) {
-        adjComplete = false; break;
-      }
+      if (adjProj.pin === undefined || !adjProj.allFragmentsPinned || aSpan?.content_start !== 0 || aSpan.content_complete !== true) { adjComplete = false; break; }
       totalBytes += adjProj.segments.reduce((s, seg) => s + (seg.end_byte - seg.start_byte), 0);
     }
-    if (!adjComplete || totalBytes >= req.byte_budget) continue;
+    if (!adjComplete || req.byte_budget - totalBytes < 4) continue;
     if (continuity?.has_prev_turn === true && !adjRows.some((r) => r.relation === "prev_round_in_session" && r.step === 1)) continue;
     if (continuity?.has_next_turn === true && !adjRows.some((r) => r.relation === "next_round_in_session" && r.step === 1)) continue;
     return true;
@@ -275,7 +300,7 @@ function hasVerifiedAdjacentCoverage(
   return false;
 }
 
-/** Skips bridge continuation or short-turn opens only when prior reads verifiably cover the requested window or adjacency. */
+/** Skips bridge continuation or short-turn opens only when prior reads verifiably cover the requested window and adjacency. */
 export function buildBridgeRowSkipper(input: Readonly<{
   priorPages: readonly unknown[]; currentPage: unknown; pointerResponses: readonly unknown[];
   adjacentPointerActions: ReadonlyMap<unknown, Record<string, unknown>>;
@@ -290,8 +315,10 @@ export function buildBridgeRowSkipper(input: Readonly<{
     pages.flatMap((p) => { const d = receiptExposureDigests(p); return collectResponseRows(p).flatMap((r) => project(r, known, d).segments); });
   const knownPins = [...receiptPins, ...collectSegs(priorPages, []), ...collectSegs([currentPage], [])];
   const priorCoverage = mergeVersionedPhysicalIntervals(collectSegs(priorPages, knownPins), workspaceId);
-  const verifiedEnds = new Map<string, number>();
+  const verifiedEnds = new Map<string, number>(), deliveryAsOfById = new Map<string, string>();
   for (const page of priorPages) {
+    const deliveryId = asPublicRecord(page)?.delivery_id, pageAsOf = extractEvaluatedAsOf(page);
+    if (typeof deliveryId === "string" && deliveryId.length > 0 && pageAsOf !== undefined) deliveryAsOfById.set(deliveryId, pageAsOf);
     const digests = receiptExposureDigests(page);
     for (const r of collectResponseRows(page)) {
       const proj = project(r, knownPins, digests), span = asPublicRecord(sourceTargetOf(r)?.span);
@@ -304,13 +331,18 @@ export function buildBridgeRowSkipper(input: Readonly<{
     if (currentDigests !== undefined && currentDigests.size === 0) return true;
     const projected = project(candidate.row, knownPins, currentDigests);
     if (projected.pin === undefined) return false;
-    const pinKey = versionedPinKey(projected.pin, workspaceId);
+    const pinKey = versionedPinKey(projected.pin, workspaceId), bridgeAsOf = extractEvaluatedAsOf(currentPage, candidate.row);
+    const checkAdj = (requiredRadius: number) => hasVerifiedAdjacentCoverage({
+      pinKey, requiredRadius, bridgeAsOf, continuity: asPublicRecord(candidate.row.continuity),
+      pointerResponses, adjacentPointerActions, deliveryAsOfById, knownPins, workspaceId, project
+    });
     if (candidate.kind === "continue_incomplete") {
       const startOffset = candidate.startOffset ?? 0, verifiedEnd = verifiedEnds.get(pinKey);
       const targetEnd = verifiedEnd === undefined ? startOffset + CONTINUATION_BYTE_BUDGET : Math.min(startOffset + CONTINUATION_BYTE_BUDGET, verifiedEnd);
-      return targetEnd <= startOffset || isSpanPhysicallyCovered({ ...projected.pin, abs_start: startOffset, abs_end: targetEnd }, priorCoverage, workspaceId);
+      const bytesCovered = targetEnd <= startOffset || isSpanPhysicallyCovered({ ...projected.pin, abs_start: startOffset, abs_end: targetEnd }, priorCoverage, workspaceId);
+      return bytesCovered && (candidate.adjacentTurns === undefined || checkAdj(candidate.adjacentTurns));
     }
-    return hasVerifiedAdjacentCoverage(pinKey, asPublicRecord(candidate.row.continuity), pointerResponses, adjacentPointerActions, project, knownPins, workspaceId);
+    return checkAdj(2);
   };
 }
 

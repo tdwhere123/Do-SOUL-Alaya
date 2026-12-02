@@ -58,7 +58,7 @@ export interface PublicQaAcquisitionResult {
 
 export type SkipPublicQaCandidate = (
   candidate:
-    | Readonly<{ kind: "continue_incomplete"; row: Record<string, unknown>; startOffset: number }>
+    | Readonly<{ kind: "continue_incomplete"; row: Record<string, unknown>; startOffset: number; adjacentTurns?: number }>
     | Readonly<{ kind: "expand_short_turn"; row: Record<string, unknown> }>
 ) => boolean;
 
@@ -136,17 +136,17 @@ function collectIncompleteContinuations(
   rows: readonly Record<string, unknown>[], deliveryId: string, usedLabels: Set<string>,
   preferZeroStartUnderBytes = 0, requireWireContinuity = false, skipCandidate?: SkipPublicQaCandidate
 ): PlannedOpenPointerCall[] {
-  const candidates: Array<{ readonly label: string; readonly startOffset: number; readonly hasOpenAt: boolean; readonly includeAdjacent: boolean; readonly rank: number }> = [];
+  const candidates: Array<{ readonly label: string; readonly startOffset: number; readonly hasOpenAt: boolean; readonly adjacentTurns?: number; readonly rank: number }> = [];
   for (const [index, row] of rows.entries()) {
     const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
     if (usedLabels.has(label)) continue;
     const offsets = continuationStartOffsets(row, preferZeroStartUnderBytes);
     if (offsets.length === 0) continue;
     const hasOpenAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0;
-    const includeAdjacent = !requireWireContinuity || hasPositiveWireContinuity(row);
+    const adjacentTurns = !requireWireContinuity || hasPositiveWireContinuity(row) ? 2 : undefined;
     for (const startOffset of offsets) {
-      if (skipCandidate?.({ kind: "continue_incomplete", row, startOffset }) === true) continue;
-      candidates.push({ label, startOffset, hasOpenAt, includeAdjacent, rank: index });
+      if (skipCandidate?.({ kind: "continue_incomplete", row, startOffset, ...(adjacentTurns === undefined ? {} : { adjacentTurns }) }) === true) continue;
+      candidates.push({ label, startOffset, hasOpenAt, ...(adjacentTurns === undefined ? {} : { adjacentTurns }), rank: index });
     }
   }
   candidates.sort((a, b) => Number(b.hasOpenAt) - Number(a.hasOpenAt) || a.rank - b.rank || a.startOffset - b.startOffset);
@@ -157,7 +157,7 @@ function collectIncompleteContinuations(
       kind: "continue_incomplete",
       args: {
         delivery_id: deliveryId, label: cand.label, start_offset: cand.startOffset, byte_budget: CONTINUATION_BYTE_BUDGET,
-        ...(cand.includeAdjacent ? { adjacent_turns: 2 } : {})
+        ...(cand.adjacentTurns === undefined ? {} : { adjacent_turns: cand.adjacentTurns })
       }
     });
   }

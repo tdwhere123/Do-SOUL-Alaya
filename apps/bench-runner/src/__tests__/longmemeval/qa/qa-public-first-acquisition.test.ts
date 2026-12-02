@@ -204,17 +204,19 @@ it("expands newly issued continuity-signaled bridge turns and step-2 frontier ta
     { delivery_id: deliveryId, total_count: rows.length, results: rows.map((r) => wireRow(r.rootId, r.text, r.complete ?? true)) },
     { issueFragmentSpans, ...(continuityByLabel === undefined ? {} : { continuityByLabel }), ...(openAtByLabel === undefined ? {} : { enrichmentByLabel: openAtByLabel }) }
   );
-  const openedSessionTurn = (rootId: string, text: string, adjacent: readonly { step: 1 | 2; rootId: string; text: string }[] = []) => {
+  const disclosureAt = (at: string) => [1, "original_body", "checked_record", null, at, { kind: "known", at },
+    { kind: "open", from: at }, "within_interval", { kind: "source_only", qualification: "not_current_proof" }] as const;
+  const openedSessionTurn = (rootId: string, text: string, adjacent: readonly { step: 1 | 2; rootId: string; text: string }[] = [], at = isoClock) => {
     const pin = target(rootId, text), bytes = Buffer.byteLength(text, "utf8");
     return {
       object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...pin },
-      content: { content: text, span: { content_start: 0, content_end: bytes, content_complete: true },
+      content: { content: text, span: { content_start: 0, content_end: bytes, content_complete: true }, source_disclosure: disclosureAt(at),
         issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: pin.root_id, sourceVersion: pin.source_version, contentDigest: pin.content_digest, startByte: 0, endByte: bytes, text }) },
       adjacent_context: adjacent.map((adj) => {
         const adjPin = target(adj.rootId, adj.text), adjBytes = Buffer.byteLength(adj.text, "utf8");
         return { step: adj.step, relation: "next_round_in_session" as const,
           target: { kind: "source_evidence", workspace_id: workspaceId, ...adjPin },
-          content: adj.text, span: { content_start: 0, content_end: adjBytes, content_complete: true },
+          content: adj.text, span: { content_start: 0, content_end: adjBytes, content_complete: true }, source_disclosure: disclosureAt(at),
           issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: adjPin.root_id, sourceVersion: adjPin.source_version, contentDigest: adjPin.content_digest, startByte: 0, endByte: adjBytes, text: adj.text }) };
       })
     };
@@ -366,4 +368,67 @@ it("still expands open_at-only short turns and partial-prefix continuations whil
   };
   expect(await runInc(false)).toEqual([{ delivery_id: "inc-16", label: "R01", start_offset: 0, byte_budget: 24_576 }]);
   expect(await runInc(true)).toEqual([]);
+
+  const long2400 = "L".repeat(2400), prefix1200 = long2400.slice(0, 1200), longPin = target("long-turn", long2400);
+  const priorLongOpenAt = {
+    object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...longPin },
+    content: { content: long2400, span: { content_start: 0, content_end: 2400, content_complete: true },
+      issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: longPin.root_id, sourceVersion: longPin.source_version, contentDigest: longPin.content_digest, startByte: 0, endByte: 2400, text: long2400 }) }
+  };
+  const bridgeLongInc = SoulRecallPassageResponseSchema.parse({
+    response_view: "passage", passage_version: 1, passage_kind: "page", delivery_id: "inc-adj", as_of: isoClock, total_count: 1,
+    items: [{ kind: "source_passage", label: "R01", payload_available: true, continuity: { has_next_turn: true },
+      fragments: [{ start_byte: 0, end_byte: 1200, text: prefix1200,
+        issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: longPin.root_id, sourceVersion: longPin.source_version, contentDigest: longPin.content_digest, startByte: 0, endByte: 1200, text: prefix1200 }) }],
+      coverage: { covered_intervals: [{ start_byte: 0, end_byte: 1200 }], retained_extent: "body", more_before: false, more_after: true, next_offset: 1200, original_fidelity: "original_body" } }]
+  });
+  const longAdjCalls: Record<string, unknown>[] = [];
+  const longNeighborText = "Assistant: Elena picked shelf B12.";
+  const longRes = await acquirePublicQaPassages({
+    question, initialRecall: bridgeLongInc, preferZeroStartUnderBytes: 18_432, maxOpenPointerCalls: 2,
+    maxDirectoryOpens: 0, shortTurnFirst: true, onlyWireSignaledContinuity: true,
+    skipCandidate: buildBridgeRowSkipper({
+      priorPages: [priorLongOpenAt], currentPage: bridgeLongInc, pointerResponses: [priorLongOpenAt], adjacentPointerActions: new Map(), workspaceId
+    }),
+    runOpenPointer: async (args) => {
+      longAdjCalls.push(args);
+      return { ...priorLongOpenAt, adjacent_context: [{ step: 1, relation: "next_round_in_session",
+        target: { kind: "source_evidence", workspace_id: workspaceId, ...target("long-next", longNeighborText) },
+        content: longNeighborText, span: { content_start: 0, content_end: longNeighborText.length, content_complete: true } }] };
+    }
+  });
+  expect(longAdjCalls).toEqual([{ delivery_id: "inc-adj", label: "R01", start_offset: 0, byte_budget: 24_576, adjacent_turns: 2 }]);
+  expect(longRes.pointerResponses).toHaveLength(1);
+
+  const earlierClock = "2023-06-01T00:00:00.000Z", step1Text = "Assistant: Checking schedule.", step2Text = "User: Confirmed Lantern Clay.";
+  const mkDisc = (at: string) => [1, "original_body", "checked_record", null, at, { kind: "known", at },
+    { kind: "open", from: at }, "within_interval", { kind: "source_only", qualification: "not_current_proof" }];
+  const staleDirectResp = {
+    object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...shortPin },
+    content: { content: shortText, span: { content_start: 0, content_end: shortBytes, content_complete: true }, source_disclosure: mkDisc(earlierClock),
+      issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: shortPin.root_id, sourceVersion: shortPin.source_version, contentDigest: shortPin.content_digest, startByte: 0, endByte: shortBytes, text: shortText }) },
+    adjacent_context: [{ step: 1, relation: "next_round_in_session",
+      target: { kind: "source_evidence", workspace_id: workspaceId, ...target("clock-step-1", step1Text) },
+      content: step1Text, span: { content_start: 0, content_end: step1Text.length, content_complete: true }, source_disclosure: mkDisc(earlierClock),
+      issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: "clock-step-1", sourceVersion: "v1", contentDigest: target("clock-step-1", step1Text).content_digest, startByte: 0, endByte: step1Text.length, text: step1Text }) }]
+  };
+  const clockBridge = SoulRecallPassageResponseSchema.parse({ ...bridgeShortPage, delivery_id: "clock-bridge", as_of: isoClock });
+  const staleActions = new Map<unknown, Record<string, unknown>>([[staleDirectResp, { source_target: shortPin, byte_budget: 24_576, adjacent_turns: 2 }]]);
+  const clockCalls: Record<string, unknown>[] = [];
+  const clockRes = await acquirePublicQaPassages({
+    question, initialRecall: clockBridge, preferZeroStartUnderBytes: 18_432, maxOpenPointerCalls: 2,
+    maxDirectoryOpens: 0, shortTurnFirst: true, onlyWireSignaledContinuity: true,
+    skipCandidate: buildBridgeRowSkipper({
+      priorPages: [staleDirectResp], currentPage: clockBridge, pointerResponses: [staleDirectResp], adjacentPointerActions: staleActions, workspaceId
+    }),
+    runOpenPointer: async (args) => {
+      clockCalls.push(args);
+      return { ...staleDirectResp, content: { ...staleDirectResp.content, source_disclosure: mkDisc(isoClock) },
+        adjacent_context: [...staleDirectResp.adjacent_context, { step: 2, relation: "next_round_in_session",
+          target: { kind: "source_evidence", workspace_id: workspaceId, ...target("clock-step-2", step2Text) },
+          content: step2Text, span: { content_start: 0, content_end: step2Text.length, content_complete: true }, source_disclosure: mkDisc(isoClock) }] };
+    }
+  });
+  expect(clockCalls).toEqual([{ delivery_id: "clock-bridge", label: "R01", byte_budget: 24_576, adjacent_turns: 2 }]);
+  expect((clockRes.pointerResponses[0] as { adjacent_context: unknown[] }).adjacent_context).toHaveLength(2);
 });
