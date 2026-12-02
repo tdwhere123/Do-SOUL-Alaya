@@ -243,7 +243,8 @@ export { sourceSemanticSupportExtent } from "./memory/evidence-create/source-sem
 export { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex, type RecallPageSourceMetadata } from "./recall/runtime/recall-page-encoding.js";
 export { passageEnrichmentRowCharge } from "./recall/runtime/passage-match-budget.js";
 export { RecallEnvelopeFraming } from "./recall/runtime/recall-envelope-framing.js";
-export { framingInterruption as recallFramingInterruption, pageResourceRefusal as recallPageResourceRefusal } from "./recall/runtime/recall-page-fit.js";
+export { framingInterruption as recallFramingInterruption, isRecallFramingResourceInterruption,
+  pageResourceRefusal as recallPageResourceRefusal } from "./recall/runtime/recall-page-fit.js";
 export {
   SOURCE_SEMANTIC_LIBRARY_ORDER, assembleSourceSemanticLibraryIndex, encodeSourceSemanticLibraryResults,
   proofEntriesFromBranch, proofForLibraryEntry, slotQualifiersFor, sourceGoldRootIdentity, sourceSemanticLibrarySourceEntry,
@@ -351,4 +352,7 @@ export {
   type BridgePreflightPlanResult
 } from "./recall/observation/bridge-preflight-queries.js";
 export { verifyFinalRecallDeliveryReceipt } from "./recall/runtime/task-evidence-observation-loop.js";
-export { createRecallVerificationMeter } from "./recall/runtime/task-evidence-loop-verify.js";
+export { createRecallVerificationMeter, verifyFinalRecallDelivery,
+  withRecallVerificationMeter, type FinalRecallDeliveryVerification } from "./recall/runtime/task-evidence-loop-verify.js";
+export { materializeRecallWire, measureRecallSurfaceEnvelope, projectCompactRecallWithinAllowance,
+  projectRecallPassageWithinAllowance } from "./recall/runtime/recall-final-projection.js";

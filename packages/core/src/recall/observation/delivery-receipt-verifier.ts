@@ -199,7 +199,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     verificationMemoryBytes: Math.max(0, meter.spentBytes - initialSpentBytes)
   });
   let receipt: TaskDeliveryReceipt | undefined;
-  if (extracted.within_budget_rows !== undefined) {
+  if (interruption === undefined && extracted.within_budget_rows !== undefined) {
     try {
       receipt = frameVerifiedReceipt(receiptBody, input.envelope, meter);
     } catch (error) {

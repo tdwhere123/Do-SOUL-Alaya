@@ -21,7 +21,7 @@ import {
 import { type ObserverReaders } from "../conditional-field/observers/observe.js";
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { projectFromField, annotatePublicIndex, invalidatedPublicIndex } from "./recall-field-projection.js";
-import { deliveryBudgetOf, pageResourceRefusal } from "./recall-page-fit.js";
+import { deliveryBudgetOf, framingInterruption, pageResourceRefusal } from "./recall-page-fit.js";
 import { observedRecallProgressDelivery, prepareRecallProgressDelivery, progressExecutionBudget,
   type RecallObservationWorkBlock, type RecallProgressDelivery } from "./recall-progress-delivery.js";
 import {
@@ -83,7 +83,7 @@ import {
   assertRecallConsumerCompatibility,
   recallConsumerViewIdentity
 } from "./recall-consumer-compatibility.js";
-import { buildTaskDeliveryReceiptForExecution } from "./task-evidence-page-selection.js";
+import { verifyTaskDeliveryForExecution } from "./task-evidence-page-selection.js";
 import { runTaskEvidenceObservationLoop } from "./task-evidence-observation-loop.js";
 import { createRecallVerificationMeter } from "./task-evidence-loop-verify.js";
 import { sourceNominationCoordinates } from "./source-delivery-prefix.js";
@@ -271,7 +271,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
     const verificationMeter = createRecallVerificationMeter(governedRequest.budget, priorVerificationWork, actual?.retained_bytes_current);
     let finalVerifiedSession = executionReceipt?.verified_session;
     const buildFinalTaskReceipt = (deliveryId: string | undefined, dir: typeof memberIndex) =>
-      buildTaskDeliveryReceiptForExecution({
+      verifyTaskDeliveryForExecution({
         input: governedRequest, index: encoded.index, selectionIndex: index, priorReceipt: executionReceipt?.task_delivery_receipt,
         previews, metadata: sourceMetadata, governance,
         deliveryId, memberIndex: dir, passageEnrichment, continuityByLabel,
@@ -285,23 +285,27 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       });
     let finalTaskReceipt = executionReceipt?.task_delivery_receipt;
     if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
-      finalTaskReceipt = buildFinalTaskReceipt(settledDeliveryId, memberIndex);
-      if (finalTaskReceipt !== undefined && !finalTaskReceipt.within_wire_budget && memberIndex !== undefined) {
+      let final = buildFinalTaskReceipt(settledDeliveryId, memberIndex);
+      const first = final;
+      if (final !== undefined && final.status !== "fit" && (memberIndex?.length ?? 0) > 0) {
         memberIndex = undefined;
-        finalTaskReceipt = buildFinalTaskReceipt(settledDeliveryId, undefined);
+        final = buildFinalTaskReceipt(settledDeliveryId, undefined);
       }
+      finalTaskReceipt = final?.receipt;
       if (actual !== undefined && verificationMeter.spentWork > 0) {
         Object.assign(executionReceipt, { actual: {
           ...actual, phases: { ...actual.phases, payload: { ...actual.phases.payload,
             budget_work: (actual.phases.payload.budget_work ?? 0) + verificationMeter.spentWork } }
         } });
       }
-      if (finalTaskReceipt !== undefined && !finalTaskReceipt.within_wire_budget) {
+      if (final !== undefined && final.status !== "fit") {
         if (discard === undefined) discardPreparedIndexState(index);
+        if (final.status === "interrupted") throw framingInterruption(final.resource);
+        if (first?.status === "interrupted") throw framingInterruption(first.resource);
         throw pageResourceRefusal({
           message: "Recall output budget cannot carry its required public envelope",
-          available_bytes: finalTaskReceipt.resource_vector.max_encoded_bytes,
-          required_bytes: finalTaskReceipt.resource_vector.wire_bytes
+          available_bytes: final.receipt.resource_vector.max_encoded_bytes,
+          required_bytes: final.receipt.resource_vector.wire_bytes
         });
       }
       Object.assign(executionReceipt, { task_delivery_receipt: finalTaskReceipt },
